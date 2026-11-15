@@ -847,7 +847,11 @@ public:
         if (!valid.success)
             return valid;
         const auto* descriptor = this->owners()->desc().snapshot->descriptorSet();
-        return validateRecordPayload(*descriptor);
+        const auto payload = validateRecordPayload(*descriptor);
+        if (!payload.success)
+            return payload;
+        const auto& desc = this->owners()->desc();
+        return rhi::validateDescriptorSetBinding(desc.pipeline->layout(), desc.snapshot->setIndex(), *descriptor);
     }
 
 private:
@@ -855,9 +859,9 @@ private:
     {
         const auto& desc = this->owners()->desc();
         const auto livePipeline = vulkanRhiNativePayload(*desc.pipeline);
-        const auto liveSet = rhi::semantics::OriginalBindlessPreparationLowering::hasImageCellBindingPlan(desc.plan)
-            ? prepareVulkanOriginalImageCellDescriptors(*desc.snapshot)
-            : vulkanRhiNativePayload(descriptor);
+        // Image-cell proof and layout were checked before this immutable binding
+        // was issued. The snapshot gate checked current resource proofs once.
+        const auto liveSet = vulkanRhiNativePayload(descriptor);
         if (desc.plan.execution != rhi::BindlessExecution::Native
             || (!desc.plan.executable
                 && !rhi::semantics::OriginalBindlessPreparationLowering::hasPlan(desc.plan, 6u)
@@ -876,8 +880,7 @@ private:
             return {false,
                 rhi::bindlessBindingDiagnostic(
                     Domain, rhi::BindlessBindingDiagnostic::PayloadMismatch)};
-        return rhi::validateDescriptorSetBinding(
-            desc.pipeline->layout(), desc.snapshot->setIndex(), descriptor);
+        return {true, {}};
     }
 
 public:

@@ -375,7 +375,7 @@ const WebGpuNativeCommandPayload::Impl::BoundDescriptorSet* findBoundDescriptorS
 bool appendNativeBindGroupEntry(const WebGpuNativeDescriptorGroupPayload& group,
     std::uint32_t logicalBinding,
     std::uint32_t physicalBinding,
-    WGPUBindGroupEntry& entry,
+    WGPUBindGroupEntry* entry,
     std::pmr::string& diagnostics)
 {
     if (const auto* id = group.ordinaryShapeDiagnostic()) {
@@ -387,8 +387,10 @@ bool appendNativeBindGroupEntry(const WebGpuNativeDescriptorGroupPayload& group,
         diagnostics = "RHI-WEBGPU-DESCRIPTOR-ARRAY-PAYLOAD-MISSING";
         return false;
     }
-    entry = WGPU_BIND_GROUP_ENTRY_INIT;
-    entry.binding = physicalBinding;
+    if (entry) {
+        *entry = WGPU_BIND_GROUP_ENTRY_INIT;
+        entry->binding = physicalBinding;
+    }
     const auto physicalType = payload->binding.type == rhi::DescriptorType::InputAttachment
         ? payload->write.physicalLowering.enabled ? payload->write.physicalLowering.physicalType
                                                   : rhi::DescriptorType::InputAttachment
@@ -413,9 +415,11 @@ bool appendNativeBindGroupEntry(const WebGpuNativeDescriptorGroupPayload& group,
             diagnostics = "RHI-WEBGPU-DESCRIPTOR-BUFFER-PAYLOAD-MISSING";
             return false;
         }
-        entry.buffer = payload->buffer->buffer;
-        entry.offset = 0u;
-        entry.size = WGPU_WHOLE_SIZE;
+        if (entry) {
+            entry->buffer = payload->buffer->buffer;
+            entry->offset = 0u;
+            entry->size = WGPU_WHOLE_SIZE;
+        }
         return true;
     case rhi::DescriptorType::SampledTexture:
     case rhi::DescriptorType::StorageTexture:
@@ -432,14 +436,16 @@ bool appendNativeBindGroupEntry(const WebGpuNativeDescriptorGroupPayload& group,
             diagnostics = id;
             return false;
         }
-        entry.textureView = payload->textureView->view;
+        if (entry)
+            entry->textureView = payload->textureView->view;
         return true;
     case rhi::DescriptorType::Sampler:
         if (!payload->sampler || !payload->sampler->sampler) {
             diagnostics = "RHI-WEBGPU-DESCRIPTOR-SAMPLER-PAYLOAD-MISSING";
             return false;
         }
-        entry.sampler = payload->sampler->sampler;
+        if (entry)
+            entry->sampler = payload->sampler->sampler;
         return true;
     case rhi::DescriptorType::InputAttachment:
         break;
@@ -461,7 +467,7 @@ bool appendPhysicalDescriptorEntry(const WebGpuNativePhysicalDescriptorBinding& 
     const WebGpuNativeDescriptorGroupPayload& payload,
     const std::uint32_t* offsets,
     std::uint32_t offsetCount,
-    core::pmr::Vector<WGPUBindGroupEntry>& entries,
+    core::pmr::Vector<WGPUBindGroupEntry>* entries,
     core::pmr::Vector<std::uint32_t>& physicalOffsets,
     std::pmr::string& diagnostics)
 {
@@ -469,11 +475,11 @@ bool appendPhysicalDescriptorEntry(const WebGpuNativePhysicalDescriptorBinding& 
         diagnostics = "RHI-WEBGPU-COMPACT-REMAP-DYNAMIC-OFFSET-COUNT-MISMATCH";
         return false;
     }
-    WGPUBindGroupEntry entry = WGPU_BIND_GROUP_ENTRY_INIT;
+    WGPUBindGroupEntry entry;
     if (!appendNativeBindGroupEntry(payload,
             physical.mapping.logicalBinding,
             physical.mapping.webGpuBinding,
-            entry,
+            entries ? &entry : nullptr,
             diagnostics))
         return false;
     if (physical.dynamicOffsetIndex != UINT32_MAX) {
@@ -496,7 +502,8 @@ bool appendPhysicalDescriptorEntry(const WebGpuNativePhysicalDescriptorBinding& 
             return false;
         physicalOffsets.push_back(offsets[index]);
     }
-    entries.push_back(entry);
+    if (entries)
+        entries->push_back(entry);
     return true;
 }
 
@@ -1311,8 +1318,63 @@ bool recordWebGpuNativeRenderBundleDescriptorSet(
         published.payload = descriptorGroup;
         if (!sameOffsets)
             published.dynamicOffsets.swap(candidateOffsets);
-        bundle->retainedDescriptorGroups.push_back(descriptorGroup);
+        // Keep every distinct owner until completion, including superseded
+        // versions. Logical command/quota accounting remains at the encoder.
+        const auto retained = std::find_if(bundle->retainedDescriptorGroups.begin(),
+            bundle->retainedDescriptorGroups.end(), [&](const auto& owner) {
+                return owner == descriptorGroup && descriptorGroup->sharedOwnerMatches(owner);
+            });
+        if (retained == bundle->retainedDescriptorGroups.end())
+            bundle->retainedDescriptorGroups.push_back(descriptorGroup);
     };
+
+    // An active group was built for exactly these immutable logical payloads.
+    // Pipeline rebinding clears this state. Reuse still checks current native
+    // resources/content and every physical dynamic offset before native binding.
+    if (destination < bundle->boundDescriptorSets.size()
+        && bundle->boundDescriptorSets[destination].payload == descriptorGroup
+        && descriptorGroup->sharedOwnerMatches(bundle->boundDescriptorSets[destination].payload)
+        && physicalGroup < bundle->activeDescriptorGroups.size()
+        && bundle->activeDescriptorGroups[physicalGroup]) {
+        auto& physicalOffsets = bundle->candidateDescriptorOffsets;
+        physicalOffsets.clear();
+        for (const auto& physical : pipeline.issuedContract()->physicalBindings()) {
+            if (physical.mapping.webGpuGroup != physicalGroup)
+                continue;
+            const auto* selectedPayload = descriptorGroup.get();
+            const auto* selectedOffsets = dynamicOffsets;
+            auto selectedCount = dynamicOffsetCount;
+            if (physical.mapping.logicalSet != set) {
+                const auto selected = std::find_if(bundle->boundDescriptorSets.begin(),
+                    bundle->boundDescriptorSets.end(), [&](const auto& bound) {
+                        return bound.logicalSet == physical.mapping.logicalSet;
+                    });
+                if (selected == bundle->boundDescriptorSets.end() || !selected->payload) {
+                    diagnostics = "RHI-WEBGPU-RENDER-BUNDLE-DESCRIPTOR-SET-INCOMPLETE";
+                    return false;
+                }
+                selectedPayload = selected->payload.get();
+                selectedOffsets = selected->dynamicOffsets.data();
+                selectedCount = static_cast<std::uint32_t>(selected->dynamicOffsets.size());
+            }
+            if (const auto* id = selectedPayload->ordinaryTextureAccessDiagnostic()) {
+                diagnostics = id;
+                return false;
+            }
+            if (!appendPhysicalDescriptorEntry(physical, *selectedPayload,
+                    selectedOffsets, selectedCount, nullptr, physicalOffsets, diagnostics))
+                return false;
+        }
+        if (!setWebGpuBindGroupFixed(bundle->encoder, physicalGroup,
+                bundle->activeDescriptorGroups[physicalGroup],
+                static_cast<std::uint32_t>(physicalOffsets.size()),
+                physicalOffsets.empty() ? nullptr : physicalOffsets.data())) {
+            diagnostics = "RHI-WEBGPU-DYNAMIC-OFFSETS-NATIVE-BIND";
+            return false;
+        }
+        commitBinding();
+        return true;
+    }
 
     // A compact physical group is emitted only after every logical set mapped
     // to it has been supplied. This mirrors the primary render-pass lowering;
@@ -1392,7 +1454,7 @@ bool recordWebGpuNativeRenderBundleDescriptorSet(
                 *selectedPayload,
                 offsets,
                 offsetCount,
-                entries,
+                &entries,
                 physicalDynamicOffsets,
                 diagnostics))
             return false;
@@ -1400,24 +1462,6 @@ bool recordWebGpuNativeRenderBundleDescriptorSet(
     if (entries.empty()) {
         diagnostics = "RHI-WEBGPU-RENDER-BUNDLE-COMPACT-REMAP-GROUP-EMPTY";
         return false;
-    }
-    // Entries and live offset/content checks above run even when the immutable
-    // resources permit reusing the current native group. No cross-pipeline cache.
-    if (destination < bundle->boundDescriptorSets.size()
-        && bundle->boundDescriptorSets[destination].payload == descriptorGroup
-        && descriptorGroup->sharedOwnerMatches(bundle->boundDescriptorSets[destination].payload)
-        && physicalGroup < bundle->activeDescriptorGroups.size()
-        && bundle->activeDescriptorGroups[physicalGroup]) {
-        if (!setWebGpuBindGroupFixed(bundle->encoder,
-                physicalGroup,
-                bundle->activeDescriptorGroups[physicalGroup],
-                static_cast<std::uint32_t>(physicalDynamicOffsets.size()),
-                physicalDynamicOffsets.empty() ? nullptr : physicalDynamicOffsets.data())) {
-            diagnostics = "RHI-WEBGPU-DYNAMIC-OFFSETS-NATIVE-BIND";
-            return false;
-        }
-        commitBinding();
-        return true;
     }
     auto* device = emscripten_webgpu_get_device();
     if (!device || !pipeline.pipeline) {
