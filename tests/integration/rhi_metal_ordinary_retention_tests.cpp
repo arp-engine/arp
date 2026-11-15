@@ -35,7 +35,7 @@ public:
         desc.memoryBudgetBytes = 1024u * 1024u;
         desc.uploadStagingPageSizeBytes = 4096u;
         desc.uploadStagingMaxPageCount = 1u;
-        device = createMetalRhiDevice(desc);
+        device = createMetalRhiDevice(desc).takeValue();
         assert(device && device->capabilities().commandRetention.contractVersion == 0u);
         registry = metalRhiIssuingResourceRegistry(*device);
         assert(registry);
@@ -64,7 +64,7 @@ public:
                 sourceLayout.bindings[1]); // offsets still sorted by logical binding
             layoutDesc.descriptorLayouts[0] = sourceLayout;
         }
-        layout = device->createPipelineLayout(layoutDesc);
+        layout = device->createPipelineLayout(layoutDesc).takeValue();
         assert(layout);
         const core::pmr::String prefix = arrays ? ARP_COMPUTE_SHADER_DIR "/descriptor_compute"
                                                 : ARP_UNIFORM_SHADER_DIR "/ddgi_uniform_consumer";
@@ -90,14 +90,14 @@ public:
         pipelineDesc.layout = layout.get();
         pipelineDesc.shaderPackage = &package;
         pipelineDesc.computeShader = package.entrypoints[0];
-        pipeline = device->createComputePipeline(pipelineDesc);
+        pipeline = device->createComputePipeline(pipelineDesc).takeValue();
         assert(pipeline);
         for (auto& output : outputs) {
             output = buffer("OrdinaryOutput",
                 outputBytes(),
                 ResourceUsage::StorageBuffer,
                 ResourceState::ShaderWrite);
-            assert(device->writeBuffer(*output, zeros.data(), outputBytes()).success);
+            assert(device->writeBuffer(*output, zeros.data(), outputBytes()).ok());
         }
         if (arrays)
             initializeTextures();
@@ -114,7 +114,7 @@ public:
                     assert(device
                             ->writeBuffer(
                                 *uniforms[i], values.data() + (i ? 6u * 4u : 0u), expectedBytes)
-                            .success);
+                            .ok());
                     continue;
                 }
                 MetalRhiNativeArgumentBindingPayload logical;
@@ -156,7 +156,7 @@ public:
                     std::memcpy(
                         bytes.data() + offsetB[i] + j * sizeof(float), &changed, sizeof(float));
                 }
-                assert(device->writeBuffer(*uniforms[i], bytes.data(), bytes.size()).success);
+                assert(device->writeBuffer(*uniforms[i], bytes.data(), bytes.size()).ok());
                 std::printf(
                     "ordinaryOffsetNativeFact: logical=%u physical=%u alignment=%llu span=%llu A=%u B=%u\n",
                     i,
@@ -167,11 +167,13 @@ public:
                     offsetB[i]);
             }
         }
-        arena = device->createDescriptorArena({"OrdinaryArena", arrays ? 3u : 2u, 6u});
+        arena = device->createDescriptorArena({"OrdinaryArena", arrays ? 3u : 2u, 6u}).takeValue();
         assert(arena);
         for (unsigned i = 0u; i < (arrays ? 3u : 2u); ++i) {
-            sets[i] = arena->allocateDescriptorSet(
-                {"OrdinarySet", arrays && i ? outputLayout : sourceLayout});
+            sets[i] = arena
+                          ->allocateDescriptorSet(
+                              {"OrdinarySet", arrays && i ? outputLayout : sourceLayout})
+                          .takeValue();
             assert(sets[i]);
             if (arrays && i)
                 check(sets[i]->write({0u,
@@ -197,8 +199,10 @@ public:
     core::UniquePtr<GpuBuffer> buffer(
         const char* name, std::uint64_t bytes, ResourceUsage usage, ResourceState state)
     {
-        auto result = device->createBuffer(
-            {core::toPmrString(name), bytes, usage, MemoryUsage::CpuToGpu, state});
+        auto result = device
+                          ->createBuffer(
+                              {core::toPmrString(name), bytes, usage, MemoryUsage::CpuToGpu, state})
+                          .takeValue();
         assert(result);
         return result;
     }
@@ -218,18 +222,22 @@ public:
                     &bits,
                     sizeof(bits));
             }
-            textures[i] = device->createTexture({"OrdinaryInput",
-                {1u, 1u, 1u},
-                TextureFormat::Rgba16Float,
-                TextureUsage::CopyDst | TextureUsage::Sampled,
-                MemoryUsage::GpuOnly,
-                ResourceState::Undefined});
+            textures[i] = device
+                              ->createTexture({"OrdinaryInput",
+                                  {1u, 1u, 1u},
+                                  TextureFormat::Rgba16Float,
+                                  TextureUsage::CopyDst | TextureUsage::Sampled,
+                                  MemoryUsage::GpuOnly,
+                                  ResourceState::Undefined})
+                              .takeValue();
             assert(textures[i]);
-            views[i] = device->createTextureView(
-                *textures[i], {"OrdinaryView", TextureFormat::Rgba16Float, TextureUsage::Sampled});
+            views[i] = device
+                           ->createTextureView(*textures[i],
+                               {"OrdinaryView", TextureFormat::Rgba16Float, TextureUsage::Sampled})
+                           .takeValue();
             assert(views[i]);
         }
-        assert(device->writeBuffer(*packed, bytes.data(), bytes.size()).success);
+        assert(device->writeBuffer(*packed, bytes.data(), bytes.size()).ok());
         auto command =
             createMetalRhiNativeCommandPayload("OrdinaryTextureInitialize", registry, &diagnostic);
         assert(command);
@@ -324,7 +332,7 @@ public:
         auto completion = command->preparedCompletionState();
         MetalRhiNativeQueueStats queue;
         assert(command->submit(queue, completion, {}, 0u, {}, 0u, diagnostic));
-        completion->wait();
+        completion->wait().requireSuccess();
     }
 
     void dispatch(const std::shared_ptr<MetalRhiNativeCommandPayload>& command)
@@ -392,7 +400,7 @@ public:
         PipelineLayoutDesc layout;
         layout.descriptorLayouts = {descriptors};
         layout.descriptorSets = {{0u, descriptors.name}};
-        f.layout = f.device->createPipelineLayout(layout);
+        f.layout = f.device->createPipelineLayout(layout).takeValue();
         assert(f.layout);
         const core::pmr::String prefix = ARP_ATLAS_SHADER_DIR "/ddgi_atlas_fill";
         f.package = {};
@@ -413,37 +421,40 @@ public:
         pipeline.layout = f.layout.get();
         pipeline.shaderPackage = &f.package;
         pipeline.computeShader = f.package.entrypoints[0];
-        f.pipeline = f.device->createComputePipeline(pipeline);
+        f.pipeline = f.device->createComputePipeline(pipeline).takeValue();
         assert(f.pipeline);
-        f.arena = f.device->createDescriptorArena({descriptors.name, 2u, 4u});
+        f.arena = f.device->createDescriptorArena({descriptors.name, 2u, 4u}).takeValue();
         assert(f.arena);
         for (unsigned i = 0u; i < 2u; ++i) {
-            f.textures[i] = f.device->createTexture({"OrdinaryStorage",
-                extent,
-                TextureFormat::Rgba16Float,
-                TextureUsage::Storage | TextureUsage::CopySrc,
-                MemoryUsage::GpuOnly,
-                ResourceState::ShaderWrite});
+            f.textures[i] = f.device
+                                ->createTexture({"OrdinaryStorage",
+                                    extent,
+                                    TextureFormat::Rgba16Float,
+                                    TextureUsage::Storage | TextureUsage::CopySrc,
+                                    MemoryUsage::GpuOnly,
+                                    ResourceState::ShaderWrite})
+                                .takeValue();
             assert(f.textures[i]);
-            f.views[i] = f.device->createTextureView(*f.textures[i],
-                {"OrdinaryStorageView",
-                    TextureFormat::Rgba16Float,
-                    TextureUsage::Storage | TextureUsage::CopySrc});
+            f.views[i] = f.device
+                             ->createTextureView(*f.textures[i],
+                                 {"OrdinaryStorageView",
+                                     TextureFormat::Rgba16Float,
+                                     TextureUsage::Storage | TextureUsage::CopySrc})
+                             .takeValue();
             assert(f.views[i]);
             f.uniforms[i] = f.buffer("OrdinaryStorageValue",
                 sizeof(values[i]),
                 ResourceUsage::UniformBuffer,
                 ResourceState::ShaderRead);
-            assert(
-                f.device->writeBuffer(*f.uniforms[i], values[i].data(), sizeof(values[i])).success);
+            assert(f.device->writeBuffer(*f.uniforms[i], values[i].data(), sizeof(values[i])).ok());
             f.outputs[i] = f.buffer("OrdinaryStorageReadback",
                 readbackBytes,
                 ResourceUsage::CopyDst,
                 ResourceState::CopyDst);
             std::array<std::uint8_t, readbackBytes> sentinel;
             sentinel.fill(0xa5u);
-            assert(f.device->writeBuffer(*f.outputs[i], sentinel.data(), sentinel.size()).success);
-            f.sets[i] = f.arena->allocateDescriptorSet({descriptors.name, descriptors});
+            assert(f.device->writeBuffer(*f.outputs[i], sentinel.data(), sentinel.size()).ok());
+            f.sets[i] = f.arena->allocateDescriptorSet({descriptors.name, descriptors}).takeValue();
             assert(f.sets[i]);
             f.check(f.sets[i]->write({0u,
                 DescriptorType::StorageTexture,
@@ -526,7 +537,7 @@ public:
         layout.descriptorLayouts = {descriptors};
         layout.descriptorSets = {{0u, descriptors.name}};
         layout.pushConstantRanges = {{ShaderStage::Compute, 0u, sizeof(TracePushConstants)}};
-        f.layout = f.device->createPipelineLayout(layout);
+        f.layout = f.device->createPipelineLayout(layout).takeValue();
         assert(f.layout);
         const core::pmr::String prefix = ARP_TRACE_SHADER_DIR "/ddgi_bvh_trace_consumer";
         f.package = {};
@@ -547,7 +558,7 @@ public:
         pipeline.layout = f.layout.get();
         pipeline.shaderPackage = &f.package;
         pipeline.computeShader = f.package.entrypoints[0];
-        f.pipeline = f.device->createComputePipeline(pipeline);
+        f.pipeline = f.device->createComputePipeline(pipeline).takeValue();
         assert(f.pipeline);
         // A one-triangle native DDGI tree, using the production GPU ABI structs.
         // leftChild UINT32_MAX selects a leaf; rightChild0 selects triangle0.
@@ -572,12 +583,13 @@ public:
                 sizes[i],
                 ResourceUsage::StorageBuffer,
                 ResourceState::ShaderRead);
-            assert(f.device->writeBuffer(*sources[i], data[i], sizes[i]).success);
+            assert(f.device->writeBuffer(*sources[i], data[i], sizes[i]).ok());
         }
-        f.arena = f.device->createDescriptorArena({"OrdinaryTraceArena", 2u, 16u});
+        f.arena = f.device->createDescriptorArena({"OrdinaryTraceArena", 2u, 16u}).takeValue();
         assert(f.arena);
         for (unsigned output = 0u; output < 2u; ++output) {
-            f.sets[output] = f.arena->allocateDescriptorSet({"OrdinaryTraceSet", descriptors});
+            f.sets[output] =
+                f.arena->allocateDescriptorSet({"OrdinaryTraceSet", descriptors}).takeValue();
             assert(f.sets[output]);
             f.check(f.sets[output]->write({6u,
                 DescriptorType::StorageBuffer,
@@ -688,7 +700,7 @@ void verifyExecution(bool arrays, bool dropCommand)
     if (dropCommand)
         command.reset();
     signalMetalRhiNativeSharedEvent(gate, 1u);
-    completion->wait();
+    completion->wait().requireSuccess();
     assert(pipeline.expired() && view.expired() && uniform.expired());
     f.verify(0u);
     f.verify(1u, true);
@@ -919,7 +931,7 @@ void verifyPreviouslyBoundSetsAndPipelineSwitch()
     desc.layout = f.layout.get();
     desc.shaderPackage = &f.package;
     desc.computeShader = f.package.entrypoints[0];
-    auto pipeline = f.device->createComputePipeline(desc);
+    auto pipeline = f.device->createComputePipeline(desc).takeValue();
     assert(pipeline);
     auto next = prepareMetalRhiOrdinaryComputeBinding(
         *pipeline, *f.sets[0], 0u, f.registry, f.bindingBudget(), f.quota, f.diagnostic);
@@ -1066,7 +1078,7 @@ void verifyStorageImageExecution(bool dropCommand)
     if (dropCommand)
         command.reset();
     signalMetalRhiNativeSharedEvent(gate, 1u);
-    completion->wait();
+    completion->wait().requireSuccess();
     for (unsigned i = 0u; i < 2u; ++i) {
         assert(views[i].expired() && allocationsHeld[i].expired());
         image.verify(i);
@@ -1092,15 +1104,20 @@ void verifyStorageImageRejectionAndCancellation()
     {
         StorageImageFixture image;
         auto& f = image.f;
-        auto wrong = f.device->createTexture({"WrongStorageFormat",
-            StorageImageFixture::extent,
-            TextureFormat::R32Float,
-            TextureUsage::Storage,
-            MemoryUsage::GpuOnly,
-            ResourceState::ShaderWrite});
+        auto wrong = f.device
+                         ->createTexture({"WrongStorageFormat",
+                             StorageImageFixture::extent,
+                             TextureFormat::R32Float,
+                             TextureUsage::Storage,
+                             MemoryUsage::GpuOnly,
+                             ResourceState::ShaderWrite})
+                         .takeValue();
         assert(wrong);
-        auto view = f.device->createTextureView(
-            *wrong, {"WrongStorageFormatView", TextureFormat::R32Float, TextureUsage::Storage});
+        auto view =
+            f.device
+                ->createTextureView(*wrong,
+                    {"WrongStorageFormatView", TextureFormat::R32Float, TextureUsage::Storage})
+                .takeValue();
         assert(view);
         f.check(f.sets[1]->write(
             {0u, DescriptorType::StorageTexture, view->id(), DescriptorResourceKind::TextureView}));
@@ -1299,7 +1316,7 @@ void verifyPreparedPushExecution(bool dropCommand)
     if (dropCommand)
         command.reset();
     signalMetalRhiNativeSharedEvent(gate, 1u);
-    completion->wait();
+    completion->wait().requireSuccess();
     assert(observedA.expired() && observedB.expired());
     t.verify(0u, 5.0f);
     t.verify(1u, 7.0f);
@@ -1477,7 +1494,7 @@ void verifyPushAtomicAdmissionAndLifecycle()
     desc.layout = f.layout.get();
     desc.shaderPackage = &f.package;
     desc.computeShader = f.package.entrypoints[0];
-    auto pipeline = f.device->createComputePipeline(desc);
+    auto pipeline = f.device->createComputePipeline(desc).takeValue();
     assert(pipeline);
     auto otherBinding = prepareMetalRhiOrdinaryComputeBinding(
         *pipeline, *f.sets[0], 0u, f.registry, f.bindingBudget(), f.quota, f.diagnostic);
@@ -1589,7 +1606,7 @@ void verifyDynamicUniformOffsets(bool dropCommand)
     if (dropCommand)
         command.reset();
     signalMetalRhiNativeSharedEvent(gate, 1u);
-    completion->wait();
+    completion->wait().requireSuccess();
     assert(observed.expired());
     f.verify(0u);
     f.verify(1u, false, false, 2.0f);
@@ -1750,21 +1767,28 @@ void verifyNativeIdentities(bool arrays, bool dropped)
         if (buffer)
             replacementBytes = std::max(replacementBytes, buffer->desc().sizeBytes);
     assert(replacementBytes);
-    auto replacementBuffer = f.device->createBuffer({"IdentityReplacement",
-        replacementBytes,
-        ResourceUsage::UniformBuffer | ResourceUsage::StorageBuffer,
-        MemoryUsage::CpuToGpu,
-        ResourceState::ShaderRead});
+    auto replacementBuffer = f.device
+                                 ->createBuffer({"IdentityReplacement",
+                                     replacementBytes,
+                                     ResourceUsage::UniformBuffer | ResourceUsage::StorageBuffer,
+                                     MemoryUsage::CpuToGpu,
+                                     ResourceState::ShaderRead})
+                                 .takeValue();
     assert(replacementBuffer);
-    auto replacementTexture = f.device->createTexture({"IdentityTexture",
-        {1u, 1u, 1u},
-        TextureFormat::Rgba8Unorm,
-        TextureUsage::Sampled,
-        MemoryUsage::GpuOnly,
-        ResourceState::ShaderRead});
+    auto replacementTexture = f.device
+                                  ->createTexture({"IdentityTexture",
+                                      {1u, 1u, 1u},
+                                      TextureFormat::Rgba8Unorm,
+                                      TextureUsage::Sampled,
+                                      MemoryUsage::GpuOnly,
+                                      ResourceState::ShaderRead})
+                                  .takeValue();
     assert(replacementTexture);
-    auto replacementView = f.device->createTextureView(
-        *replacementTexture, {"IdentityView", TextureFormat::Rgba8Unorm, TextureUsage::Sampled});
+    auto replacementView =
+        f.device
+            ->createTextureView(*replacementTexture,
+                {"IdentityView", TextureFormat::Rgba8Unorm, TextureUsage::Sampled})
+            .takeValue();
     assert(replacementView);
     const auto bufferNative = metalRhiNativePayloadFor(*replacementBuffer);
     const auto viewNative = metalRhiNativePayloadFor(*replacementView);
@@ -1890,7 +1914,7 @@ void verifyNativeIdentities(bool arrays, bool dropped)
     for (const auto& object : oldObjects)
         assert(!object.expired());
     signalMetalRhiNativeSharedEvent(gate, 1u);
-    done->wait();
+    done->wait().requireSuccess();
     for (const auto& object : oldObjects)
         assert(object.expired());
     f.verify(0u);

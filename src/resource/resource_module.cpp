@@ -7,7 +7,7 @@
 
 namespace arp::reflection::generated {
 bool register_arp_resources_reflection(
-    arp::scriptvm::ModuleRegistration*, const arp::reflection::object*);
+    arp::script::ModuleRegistration*, const arp::reflection::object*);
 }
 
 namespace arp::resource {
@@ -20,7 +20,7 @@ struct ResourceOperationCallbackState {
 
 } // namespace arp::resource
 
-namespace arp::scriptvm {
+namespace arp::script {
 
 namespace {
 
@@ -90,7 +90,7 @@ arp::reflection::object makeResourceAwaitable(const resource::ResourceOperation&
 
 } // namespace
 
-} // namespace arp::scriptvm
+} // namespace arp::script
 
 namespace arp::resource {
 
@@ -158,7 +158,7 @@ bool ResourceOperation::destroy()
 bool ResourceOperation::startEnvelope(const core::pmr::String& path)
 {
     if (owner_ == nullptr || runtime_ == nullptr || !runtime_->valid()) {
-        arp::scriptvm::failResourceOperation(data_, "resource async runtime is unavailable");
+        arp::script::failResourceOperation(data_, "resource async runtime is unavailable");
         return false;
     }
     auto callbackState = core::makeUnique<resource::ResourceOperationCallbackState>();
@@ -169,9 +169,9 @@ bool ResourceOperation::startEnvelope(const core::pmr::String& path)
     request.envelopeFile.path = path;
     const auto status = owner_->loadEnvelopeFileAsync(runtime_->fileService(),
         request,
-        resource::ResourceAsyncLoadCompletion{&arp::scriptvm::completeResourceOperation, raw});
+        resource::ResourceAsyncLoadCompletion{&arp::script::completeResourceOperation, raw});
     if (status != core::io::FileIoStatus::Accepted) {
-        arp::scriptvm::failResourceOperation(data_, "resource async load could not be scheduled");
+        arp::script::failResourceOperation(data_, "resource async load could not be scheduled");
         return false;
     }
     callbackState.release();
@@ -180,7 +180,7 @@ bool ResourceOperation::startEnvelope(const core::pmr::String& path)
 
 arp::reflection::object ResourceOperation::makeAwaitableNative() const
 {
-    return arp::scriptvm::makeResourceAwaitable(*this);
+    return arp::script::makeResourceAwaitable(*this);
 }
 
 ResourceOperation* ResourceManager::createOperation()
@@ -214,7 +214,7 @@ arp::reflection::object ResourceManager::load_async(const core::pmr::String& pat
 
 } // namespace arp::resource
 
-namespace arp::scriptvm {
+namespace arp::script {
 
 int registerResourceScriptPlugin(ArpScriptPluginHostV2* host)
 {
@@ -236,4 +236,4 @@ int registerResourceScriptPlugin(ArpScriptPluginHostV2* host)
         : 0;
 }
 
-} // namespace arp::scriptvm
+} // namespace arp::script

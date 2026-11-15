@@ -3,9 +3,9 @@
 #include "renderer/bindless/bindless_pbr_material.h"
 #include "renderer/bindless/bindless_terrain_geometry.h"
 #include "renderer/bindless/bindless_terrain_material.h"
-#include "rhi/frontend/bindless_initialized_graphics.h"
-#include "rhi/frontend/command_geometry_content.h"
-#include "rhi/frontend/command_recording.h"
+#include "rhi/frontend/bindless/bindless_initialized_graphics.h"
+#include "rhi/frontend/command/command_geometry_content.h"
+#include "rhi/frontend/command/command_recording.h"
 
 #include <cstring>
 

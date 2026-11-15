@@ -11,7 +11,7 @@
 namespace arp::rhi {
 class PrototypeCommandBatchContract final {
 public:
-    static constexpr std::uint32_t version = 2;
+    static constexpr std::uint32_t version = 5;
 
     struct Decision {
         bool executable = false;
@@ -22,7 +22,7 @@ public:
 
     static const char* validate(const PrototypeCommandBatchBudget& b) noexcept
     {
-        if (b.contractVersion != version)
+        if (b.contractVersion < 2 || b.contractVersion > version)
             return "RHI-PROTOTYPE-BATCH-VERSION";
         if (!b.optIn)
             return "RHI-PROTOTYPE-BATCH-OPT-IN";
@@ -56,7 +56,9 @@ public:
         default:
             return result;
         }
-        if (caps.contractVersion != version || caps.mode != PrototypeCommandBatchMode::Prototype)
+        if ((caps.contractVersion < 2 || caps.contractVersion > version)
+            || caps.contractVersion < budget.contractVersion
+            || caps.mode != PrototypeCommandBatchMode::Prototype)
             return result;
         if (!caps.boundedRecording || !caps.nativeCompletion || !caps.passBoundaryOrdering
             || !caps.acquiredImageLeaseValidation) {
@@ -85,6 +87,12 @@ public:
 
     static constexpr Decision lowering(Backend backend, std::uint32_t version = 1u) noexcept
     {
+        if (backend == Backend::WebGPU) {
+            Decision unavailable{};
+            unavailable.diagnostic = "RHI-WEBGPU-BINDLESS-UNSUPPORTED";
+            return unavailable;
+        }
+
         if (version != 1u && version != 2u)
             return {version,
                 CapabilityMode::DiagnosticFailure,
@@ -104,13 +112,12 @@ public:
             return {version, CapabilityMode::Native, true, false, false, nullptr};
         case Backend::Metal:
             return {version, CapabilityMode::Native, true, false, false, nullptr};
-        case Backend::WebGPU:
-            return {version,
-                CapabilityMode::DiagnosticFailure,
-                false,
-                false,
-                false,
-                "RHI-BINDLESS-GRAPHICS-PASS-WEBGPU-UNAVAILABLE"};
+
+        case Backend::WebGPU: {
+            Decision unavailable{};
+            unavailable.diagnostic = "RHI-WEBGPU-BINDLESS-UNSUPPORTED";
+            return unavailable;
+        }
         case Backend::WebGL:
             break;
         }
@@ -131,6 +138,12 @@ public:
 
     static constexpr Decision lowering(Backend backend, std::uint32_t version = 1u) noexcept
     {
+        if (backend == Backend::WebGPU) {
+            Decision unavailable{};
+            unavailable.diagnostic = "RHI-WEBGPU-BINDLESS-UNSUPPORTED";
+            return unavailable;
+        }
+
         if (version < 1u || version > 21u)
             return {version,
                 CapabilityMode::DiagnosticFailure,
@@ -150,8 +163,12 @@ public:
             case Backend::Vulkan:
             case Backend::Metal:
                 return {version, CapabilityMode::Native, true, false, false, nullptr};
-            case Backend::WebGPU:
-                return {version, CapabilityMode::Equivalent, true, false, false, nullptr};
+
+            case Backend::WebGPU: {
+                Decision unavailable{};
+                unavailable.diagnostic = "RHI-WEBGPU-BINDLESS-UNSUPPORTED";
+                return unavailable;
+            }
             case Backend::WebGL:
                 return {version,
                     CapabilityMode::DiagnosticFailure,
@@ -171,8 +188,12 @@ public:
                     true,
                     false,
                     "RHI-BINDLESS-CANONICAL-DEPTH-CLOSURE-NULL-VALIDATOR-ONLY"};
-            case Backend::WebGPU:
-                return {version, CapabilityMode::Equivalent, true, false, false, nullptr};
+
+            case Backend::WebGPU: {
+                Decision unavailable{};
+                unavailable.diagnostic = "RHI-WEBGPU-BINDLESS-UNSUPPORTED";
+                return unavailable;
+            }
             case Backend::Vulkan:
                 return {version,
                     CapabilityMode::DiagnosticFailure,
@@ -206,8 +227,12 @@ public:
                     true,
                     false,
                     "RHI-BINDLESS-CANONICAL-COLOR-CLOSURE-NULL-VALIDATOR-ONLY"};
-            case Backend::WebGPU:
-                return {version, CapabilityMode::Equivalent, true, false, false, nullptr};
+
+            case Backend::WebGPU: {
+                Decision unavailable{};
+                unavailable.diagnostic = "RHI-WEBGPU-BINDLESS-UNSUPPORTED";
+                return unavailable;
+            }
             case Backend::Vulkan:
                 return {version,
                     CapabilityMode::DiagnosticFailure,
@@ -244,13 +269,12 @@ public:
             case Backend::Vulkan:
             case Backend::Metal:
                 return {version, CapabilityMode::Native, true, false, false, nullptr};
-            case Backend::WebGPU:
-                return {version,
-                    CapabilityMode::DiagnosticFailure,
-                    false,
-                    false,
-                    false,
-                    "RHI-WEBGPU-BINDLESS-ORDINARY-DEPTH-CLOSURE-UNAVAILABLE"};
+
+            case Backend::WebGPU: {
+                Decision unavailable{};
+                unavailable.diagnostic = "RHI-WEBGPU-BINDLESS-UNSUPPORTED";
+                return unavailable;
+            }
             case Backend::WebGL:
                 return {version,
                     CapabilityMode::DiagnosticFailure,
@@ -275,10 +299,12 @@ public:
                 if (version == 14u)
                     return {version, CapabilityMode::Native, true, false, false, nullptr};
                 break;
-            case Backend::WebGPU:
-                if (version == 15u)
-                    return {version, CapabilityMode::Equivalent, true, false, false, nullptr};
-                break;
+
+            case Backend::WebGPU: {
+                Decision unavailable{};
+                unavailable.diagnostic = "RHI-WEBGPU-BINDLESS-UNSUPPORTED";
+                return unavailable;
+            }
             case Backend::WebGL:
                 break;
             }
@@ -301,8 +327,12 @@ public:
             case Backend::Vulkan:
             case Backend::Metal:
                 return {version, CapabilityMode::Native, true, false, false, nullptr};
-            case Backend::WebGPU:
-                return {version, CapabilityMode::Equivalent, true, false, false, nullptr};
+
+            case Backend::WebGPU: {
+                Decision unavailable{};
+                unavailable.diagnostic = "RHI-WEBGPU-BINDLESS-UNSUPPORTED";
+                return unavailable;
+            }
             case Backend::WebGL:
                 break;
             }
@@ -331,8 +361,12 @@ public:
                     false,
                     false,
                     "RHI-BINDLESS-ROOT-STORAGE-METAL-CALLBACK-PROFILE"};
-            case Backend::WebGPU:
-                return {version, CapabilityMode::Equivalent, true, false, false, nullptr};
+
+            case Backend::WebGPU: {
+                Decision unavailable{};
+                unavailable.diagnostic = "RHI-WEBGPU-BINDLESS-UNSUPPORTED";
+                return unavailable;
+            }
             case Backend::WebGL:
                 break;
             }
@@ -351,13 +385,12 @@ public:
                 return {version, CapabilityMode::Native, true, false, false, nullptr};
             case Backend::Metal:
                 return {version, CapabilityMode::Native, true, false, false, nullptr};
-            case Backend::WebGPU:
-                return {version,
-                    CapabilityMode::DiagnosticFailure,
-                    false,
-                    false,
-                    false,
-                    "RHI-BINDLESS-ROOT-STORAGE-WEBGPU-EXECUTION-UNAVAILABLE"};
+
+            case Backend::WebGPU: {
+                Decision unavailable{};
+                unavailable.diagnostic = "RHI-WEBGPU-BINDLESS-UNSUPPORTED";
+                return unavailable;
+            }
             case Backend::WebGL:
                 break;
             }
@@ -375,8 +408,12 @@ public:
             case Backend::Vulkan:
             case Backend::Metal:
                 return {version, CapabilityMode::Native, true, false, false, nullptr};
-            case Backend::WebGPU:
-                return {version, CapabilityMode::Equivalent, true, false, false, nullptr};
+
+            case Backend::WebGPU: {
+                Decision unavailable{};
+                unavailable.diagnostic = "RHI-WEBGPU-BINDLESS-UNSUPPORTED";
+                return unavailable;
+            }
             case Backend::WebGL:
                 break;
             }
@@ -395,13 +432,12 @@ public:
                 return {version, CapabilityMode::Native, true, false, false, nullptr};
             case Backend::Metal:
                 return {version, CapabilityMode::Native, true, false, false, nullptr};
-            case Backend::WebGPU:
-                return {version,
-                    CapabilityMode::DiagnosticFailure,
-                    false,
-                    false,
-                    false,
-                    "RHI-BINDLESS-ROOT-DEPTH-WEBGPU-PROFILE"};
+
+            case Backend::WebGPU: {
+                Decision unavailable{};
+                unavailable.diagnostic = "RHI-WEBGPU-BINDLESS-UNSUPPORTED";
+                return unavailable;
+            }
             case Backend::WebGL:
                 break;
             }
@@ -430,8 +466,12 @@ public:
                     false,
                     false,
                     "RHI-BINDLESS-ROOT-DEPTH-METAL-UNAVAILABLE"};
-            case Backend::WebGPU:
-                return {version, CapabilityMode::Equivalent, true, false, false, nullptr};
+
+            case Backend::WebGPU: {
+                Decision unavailable{};
+                unavailable.diagnostic = "RHI-WEBGPU-BINDLESS-UNSUPPORTED";
+                return unavailable;
+            }
             case Backend::WebGL:
                 break;
             }
@@ -460,8 +500,12 @@ public:
                     false,
                     false,
                     "RHI-BINDLESS-ROOT-SAMPLED-METAL-UNAVAILABLE"};
-            case Backend::WebGPU:
-                return {version, CapabilityMode::Equivalent, true, false, false, nullptr};
+
+            case Backend::WebGPU: {
+                Decision unavailable{};
+                unavailable.diagnostic = "RHI-WEBGPU-BINDLESS-UNSUPPORTED";
+                return unavailable;
+            }
             case Backend::WebGL:
                 break;
             }
@@ -490,8 +534,12 @@ public:
                     false,
                     false,
                     "RHI-BINDLESS-ROOT-ATTACHMENT-METAL-UNAVAILABLE"};
-            case Backend::WebGPU:
-                return {4u, CapabilityMode::Equivalent, true, false, false, nullptr};
+
+            case Backend::WebGPU: {
+                Decision unavailable{};
+                unavailable.diagnostic = "RHI-WEBGPU-BINDLESS-UNSUPPORTED";
+                return unavailable;
+            }
             case Backend::WebGL:
                 break;
             }
@@ -510,8 +558,12 @@ public:
                 return {3u, CapabilityMode::Native, true, false, false, nullptr};
             case Backend::Metal:
                 return {3u, CapabilityMode::Native, true, false, false, nullptr};
-            case Backend::WebGPU:
-                return {3u, CapabilityMode::Equivalent, true, false, false, nullptr};
+
+            case Backend::WebGPU: {
+                Decision unavailable{};
+                unavailable.diagnostic = "RHI-WEBGPU-BINDLESS-UNSUPPORTED";
+                return unavailable;
+            }
             case Backend::WebGL:
                 break;
             }
@@ -535,13 +587,12 @@ public:
                     false,
                     false,
                     "RHI-BINDLESS-ROOT-GEOMETRY-CLOSURE-METAL-UNAVAILABLE"};
-            case Backend::WebGPU:
-                return {2u,
-                    CapabilityMode::DiagnosticFailure,
-                    false,
-                    false,
-                    false,
-                    "RHI-BINDLESS-ROOT-GEOMETRY-CLOSURE-WEBGPU-UNAVAILABLE"};
+
+            case Backend::WebGPU: {
+                Decision unavailable{};
+                unavailable.diagnostic = "RHI-WEBGPU-BINDLESS-UNSUPPORTED";
+                return unavailable;
+            }
             case Backend::WebGL:
                 break;
             }
@@ -563,10 +614,12 @@ public:
             // retained too. Image execution needs its independent content and
             // completion contract; correspondence never grants that authority.
             return {1u, CapabilityMode::Native, true, false, false, nullptr};
-        case Backend::WebGPU:
-            // OriginalPreparation/1: buffer-only Compute correspondence.
-            // Recording/submission authority remains unavailable.
-            return {1u, CapabilityMode::Equivalent, true, false, false, nullptr};
+
+        case Backend::WebGPU: {
+            Decision unavailable{};
+            unavailable.diagnostic = "RHI-WEBGPU-BINDLESS-UNSUPPORTED";
+            return unavailable;
+        }
         case Backend::WebGL:
             break;
         }
@@ -586,6 +639,9 @@ public:
     static constexpr const char* nativeClosureDiagnostic(
         Backend backend, std::uint32_t version) noexcept
     {
+        if (backend == Backend::WebGPU)
+            return "RHI-WEBGPU-BINDLESS-UNSUPPORTED";
+
         // Both native closures can freeze authentic ordinary scalar buffers.
         // This correspondence never authorizes recording or completion.
         return (backend == Backend::Vulkan || backend == Backend::Metal
@@ -604,6 +660,12 @@ public:
 
     static constexpr Decision lowering(Backend backend, std::uint32_t version = 1u) noexcept
     {
+        if (backend == Backend::WebGPU) {
+            Decision unavailable{};
+            unavailable.diagnostic = "RHI-WEBGPU-BINDLESS-UNSUPPORTED";
+            return unavailable;
+        }
+
         if (version != 1u && version != 2u)
             return {version,
                 CapabilityMode::DiagnosticFailure,
@@ -614,8 +676,13 @@ public:
         case Backend::Null:
         case Backend::Vulkan:
         case Backend::Metal:
-        case Backend::WebGPU:
+
             return {version, CapabilityMode::Equivalent, true, false, nullptr};
+        case Backend::WebGPU: {
+            Decision unavailable{};
+            unavailable.diagnostic = "RHI-WEBGPU-BINDLESS-UNSUPPORTED";
+            return unavailable;
+        }
         case Backend::WebGL:
             break;
         }
@@ -634,13 +701,24 @@ public:
 
     static constexpr Decision lowering(Backend backend) noexcept
     {
+        if (backend == Backend::WebGPU) {
+            Decision unavailable{};
+            unavailable.diagnostic = "RHI-WEBGPU-BINDLESS-UNSUPPORTED";
+            return unavailable;
+        }
+
         switch (backend) {
         case Backend::Null:
             return {1u, CapabilityMode::Equivalent, true, true, false, nullptr};
         case Backend::Vulkan:
         case Backend::Metal:
-        case Backend::WebGPU:
+
             return {1u, CapabilityMode::Equivalent, true, false, false, nullptr};
+        case Backend::WebGPU: {
+            Decision unavailable{};
+            unavailable.diagnostic = "RHI-WEBGPU-BINDLESS-UNSUPPORTED";
+            return unavailable;
+        }
         case Backend::WebGL:
             break;
         }
@@ -1762,14 +1840,25 @@ public:
 
     static constexpr Decision lowering(Backend backend, std::uint32_t version = 1u) noexcept
     {
+        if (backend == Backend::WebGPU) {
+            Decision unavailable{};
+            unavailable.diagnostic = "RHI-WEBGPU-BINDLESS-UNSUPPORTED";
+            return unavailable;
+        }
+
         if (version == 7u) {
             switch (backend) {
             case Backend::Null:
                 return {false, "RHI-BINDLESS-PRODUCED-GEOMETRY-COLD-NULL-VALIDATOR"};
             case Backend::Vulkan:
             case Backend::Metal:
-            case Backend::WebGPU:
+
                 return {false, "RHI-BINDLESS-PRODUCED-GEOMETRY-NATIVE-ADMISSION-REQUIRED"};
+            case Backend::WebGPU: {
+                Decision unavailable{};
+                unavailable.diagnostic = "RHI-WEBGPU-BINDLESS-UNSUPPORTED";
+                return unavailable;
+            }
             case Backend::WebGL:
                 return {false, "RHI-WEBGL1-BINDLESS-PRODUCED-GEOMETRY-UNSUPPORTED"};
             }
@@ -1785,8 +1874,12 @@ public:
             return {false, "RHI-ORIGINAL-ROOT-CALLBACK-COLD-VULKAN-PROFILE"};
         case Backend::Metal:
             return {false, "RHI-ORIGINAL-ROOT-CALLBACK-COLD-METAL-UNAVAILABLE"};
-        case Backend::WebGPU:
-            return {true, nullptr};
+
+        case Backend::WebGPU: {
+            Decision unavailable{};
+            unavailable.diagnostic = "RHI-WEBGPU-BINDLESS-UNSUPPORTED";
+            return unavailable;
+        }
         case Backend::WebGL:
             return {false, "RHI-WEBGL1-BINDLESS-ROOT-CALLBACK-COLD-UNSUPPORTED"};
         }
@@ -1803,6 +1896,12 @@ public:
 
     static constexpr Decision lowering(Backend backend, std::uint32_t version = 1u) noexcept
     {
+        if (backend == Backend::WebGPU) {
+            Decision unavailable{};
+            unavailable.diagnostic = "RHI-WEBGPU-BINDLESS-UNSUPPORTED";
+            return unavailable;
+        }
+
         if (version != 1u && version != 2u)
             return {false, false, "RHI-ORIGINAL-ROOT-COLD-COMMAND-VERSION"};
         switch (backend) {
@@ -1812,8 +1911,12 @@ public:
             return {false, false, "RHI-ORIGINAL-ROOT-COLD-COMMAND-VULKAN-PROFILE"};
         case Backend::Metal:
             return {false, false, "RHI-ORIGINAL-ROOT-COLD-COMMAND-METAL-UNAVAILABLE"};
-        case Backend::WebGPU:
-            return {true, false, nullptr};
+
+        case Backend::WebGPU: {
+            Decision unavailable{};
+            unavailable.diagnostic = "RHI-WEBGPU-BINDLESS-UNSUPPORTED";
+            return unavailable;
+        }
         case Backend::WebGL:
             break;
         }
@@ -1830,6 +1933,12 @@ public:
 
     static constexpr Decision lowering(Backend backend, std::uint32_t version = 1u) noexcept
     {
+        if (backend == Backend::WebGPU) {
+            Decision unavailable{};
+            unavailable.diagnostic = "RHI-WEBGPU-BINDLESS-UNSUPPORTED";
+            return unavailable;
+        }
+
         if (version != 1u)
             return {false, false, "RHI-ORIGINAL-ROOT-CALLBACK-CUSTODY-VERSION"};
         switch (backend) {
@@ -1839,8 +1948,12 @@ public:
             return {false, false, "RHI-ORIGINAL-ROOT-CALLBACK-CUSTODY-VULKAN-PROFILE"};
         case Backend::Metal:
             return {false, false, "RHI-ORIGINAL-ROOT-CALLBACK-CUSTODY-METAL-UNAVAILABLE"};
-        case Backend::WebGPU:
-            return {true, false, nullptr};
+
+        case Backend::WebGPU: {
+            Decision unavailable{};
+            unavailable.diagnostic = "RHI-WEBGPU-BINDLESS-UNSUPPORTED";
+            return unavailable;
+        }
         case Backend::WebGL:
             break;
         }
@@ -1857,6 +1970,12 @@ public:
 
     static constexpr Decision lowering(Backend backend, std::uint32_t version = 1u) noexcept
     {
+        if (backend == Backend::WebGPU) {
+            Decision unavailable{};
+            unavailable.diagnostic = "RHI-WEBGPU-BINDLESS-UNSUPPORTED";
+            return unavailable;
+        }
+
         if (version != 1u)
             return {false, false, false, "RHI-ORIGINAL-ROOT-ISSUER-VERSION"};
         switch (backend) {
@@ -1866,8 +1985,12 @@ public:
             return {false, false, false, "RHI-ORIGINAL-ROOT-ISSUER-VULKAN-PROFILE"};
         case Backend::Metal:
             return {false, false, false, "RHI-ORIGINAL-ROOT-ISSUER-METAL-UNAVAILABLE"};
-        case Backend::WebGPU:
-            return {true, false, false, nullptr};
+
+        case Backend::WebGPU: {
+            Decision unavailable{};
+            unavailable.diagnostic = "RHI-WEBGPU-BINDLESS-UNSUPPORTED";
+            return unavailable;
+        }
         case Backend::WebGL:
             break;
         }

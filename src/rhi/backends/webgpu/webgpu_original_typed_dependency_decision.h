@@ -1,6 +1,6 @@
 #pragma once
 #include "rhi/backends/webgpu/webgpu_canonical_native_closure.h"
-#include "rhi/frontend/command_usage_projection.h"
+#include "rhi/frontend/command/command_usage_projection.h"
 
 namespace arp::rhi_webgpu {
 // Backend-private frozen original positional clauses, rooted in the genuine

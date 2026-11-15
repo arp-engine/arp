@@ -1,5 +1,5 @@
 // Contract tests for the shared staging upload pool helpers in
-// rhi/frontend/memory_staging_upload_pool.h.
+// rhi/frontend/memory/memory_staging_upload_pool.h.
 //
 // These helpers consolidate the boilerplate that was previously duplicated
 // verbatim across vulkan_staging_upload_pool.cpp and
@@ -11,8 +11,8 @@
 // Status: Contract Complete.
 
 #include "core/memory/cpu_allocator.h"
-#include "rhi/frontend/memory_staging_upload_pool.h"
-#include "rhi/frontend/page_slice_allocator.h"
+#include "rhi/frontend/memory/memory_staging_upload_pool.h"
+#include "rhi/frontend/memory/page_slice_allocator.h"
 
 #include <cassert>
 #include <cstdint>

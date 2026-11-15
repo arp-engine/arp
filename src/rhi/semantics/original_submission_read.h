@@ -1,6 +1,6 @@
 #pragma once
 
-#include "rhi/frontend/resource_access_scope.h"
+#include "rhi/frontend/model/resource_access_scope.h"
 
 namespace arp::rhi::semantics {
 

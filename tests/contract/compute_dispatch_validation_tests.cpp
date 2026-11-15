@@ -1,13 +1,11 @@
 #include "core/memory/cpu_allocator.h"
-#include "rhi/frontend/compute_dispatch_validation.h"
-#include "rhi/frontend/compute_dispatch_validation_domain.h"
-#include "rhi/frontend/compute_dispatch_validation_preparation.h"
-#include "rhi/frontend/compute_dispatch_validation_session.h"
-#include "rhi/frontend/descriptor_buffer_write_validation.h"
-#include "rhi/frontend/pipeline_creation_validation.h"
-#include "rhi/frontend/pipeline_synchronous_compute_creation.h"
-#include "rhi/frontend/pipeline_synchronous_graphics_creation.h"
-#include "rhi/frontend/resource_loss_validation.h"
+#include "rhi/frontend/command/compute_dispatch_validation.h"
+#include "rhi/frontend/command/compute_dispatch_validation_domain.h"
+#include "rhi/frontend/command/compute_dispatch_validation_preparation.h"
+#include "rhi/frontend/command/compute_dispatch_validation_session.h"
+#include "rhi/frontend/descriptor/descriptor_buffer_write_validation.h"
+#include "rhi/frontend/pipeline/pipeline_creation_validation.h"
+#include "rhi/frontend/resource/resource_loss_validation.h"
 #include "rhi/semantics/command_lowering.h"
 
 #include <cassert>
@@ -465,7 +463,7 @@ int main()
     descriptorKindLimits();
     {
         using Graphics = OriginalSynchronousGraphicsCreationContract;
-        constexpr Graphics::Budget b{1u, true, 1024u, 32u, 4096u, 4096u};
+        constexpr OriginalSynchronousGraphicsCreationBudget b{1u, true, 1024u, 32u, 4096u, 4096u};
         const auto allocations = core::defaultCpuAllocator().stats().allocationCount;
         for (auto backend : {Backend::Null,
                  Backend::Vulkan,
@@ -508,7 +506,7 @@ int main()
     }
     {
         using Creation = OriginalSynchronousComputeCreationContract;
-        constexpr Creation::Budget b{1u, true, 1024u, 32u, 4096u, 4096u};
+        constexpr OriginalSynchronousComputeCreationBudget b{1u, true, 1024u, 32u, 4096u, 4096u};
         const auto allocations = core::defaultCpuAllocator().stats().allocationCount;
         for (auto backend :
             {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGPU, Backend::WebGL}) {

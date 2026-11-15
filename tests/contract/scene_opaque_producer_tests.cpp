@@ -1,5 +1,8 @@
 #include "rhi/backends/null/null_backend.h"
-#include "rhi/backends/null/null_hidden_frame_smoke.h"
+#include "rhi/frontend/resource/resource_device_validation.h"
+#include "tests/fixtures/capability_override_device.h"
+#include "tests/fixtures/generated_shader_package_fixture.h"
+#include "tests/fixtures/null_hidden_frame_fixture.h"
 #include "tests/fixtures/scene_opaque_fixture.h"
 
 #include <cassert>
@@ -29,6 +32,7 @@ void geometry()
     f.item.baseColorTint = {.5f, 1.f, 1.f, 1.f};
     std::shared_ptr<const SceneOpaqueGeometry> original;
     assert(!f.create(original));
+    const auto originalPacket = f.publishedPacket;
     const auto v = original->vertices()[0];
     assert(
         v.position.x == 12.f && v.position.y == 2.f && v.position.z == 3.f && v.position.w == 1.f);
@@ -104,35 +108,39 @@ void geometry()
         f.budget.quota = quota;
         f.budget.maxCpuBytes = quota->limitBytes();
     }
-    std::array bindings{f.binding()};
-    assert(!original->validateCurrent(f.queue(), bindings));
-    ++bindings[0].profile.maxVertices;
-    expect(original->validateCurrent(f.queue(), bindings), "SCENE-OPAQUE-SNAPSHOT-PROFILE");
-    bindings[0] = f.binding();
-    bindings[0].mesh = core::makeShared<assets::MeshAsset>(*f.mesh);
-    expect(original->validateCurrent(f.queue(), bindings), "SCENE-OPAQUE-SNAPSHOT-OWNER");
-    bindings[0] = f.binding();
-    ++f.item.worldTransform.translation.x;
-    expect(original->validateCurrent(f.queue(), bindings), "SCENE-OPAQUE-SNAPSHOT-CHANGED");
-    --f.item.worldTransform.translation.x;
-    const auto queue = f.queue();
+    assert(!original->validateCurrent(originalPacket));
+    auto changed = originalPacket;
+    std::get<MeshProxy>(changed.proxies[0].payload).mesh =
+        std::get<MeshProxy>(f.packet().proxies[0].payload).mesh;
+    expect(original->validateCurrent(changed), "SCENE-OPAQUE-SNAPSHOT-OWNER");
+    changed = originalPacket;
+    ++changed.proxies[0].properties.worldTransform.m[3];
+    expect(original->validateCurrent(changed), "SCENE-OPAQUE-SNAPSHOT-CHANGED");
+    changed = originalPacket;
+    ++changed.proxies[0].properties.id.generation;
+    expect(original->validateCurrent(changed), "SCENE-OPAQUE-SNAPSHOT-CHANGED");
     std::shared_ptr<const SceneOpaqueGeometry> output = original;
-    expect(SceneOpaqueGeometry::create(queue, {}, f.shader, f.shaderId, f.budget, output),
+    RenderDrawPacket empty(2u);
+    expect(SceneOpaqueGeometry::create(empty, f.shader, f.shaderId, f.budget, output),
         "SCENE-OPAQUE-BINDING-COVERAGE");
-    auto pair = queue;
-    auto second = f.item;
-    second.objectId = scene::GameObjectId::fromValue(2u);
-    second.kind = scene3d::Scene3DRenderItemKind::Terrain;
-    second.terrain = {2u};
-    pair.addItem(second);
-    std::array two{f.binding(), f.binding()};
-    expect(SceneOpaqueGeometry::create(pair, two, f.shader, f.shaderId, f.budget, output),
-        "SCENE-OPAQUE-BINDING-DUPLICATE");
-    two[1].itemIndex = 1u;
-    assert(!SceneOpaqueGeometry::create(pair, two, f.shader, f.shaderId, f.budget, output));
+    auto pair = originalPacket;
+    pair.proxies.push_back(pair.proxies.front());
+    expect(SceneOpaqueGeometry::create(pair, f.shader, f.shaderId, f.budget, output),
+        "SCENE-OPAQUE-OBJECT-DUPLICATE");
+    auto& second = pair.proxies[1];
+    second.properties.id = {1u, 1u};
+    const auto& surface = std::get<MeshProxy>(second.payload);
+    TerrainProxy terrain;
+    terrain.terrain = {{2u, 1u, 1u},
+        core::makeShared<SurfaceMeshResource>(*f.mesh, f.profile, RenderResourceKind::Terrain)};
+    terrain.material = surface.material;
+    terrain.baseColorTint = surface.baseColorTint;
+    second.payload = std::move(terrain);
+    assert(!SceneOpaqueGeometry::create(pair, f.shader, f.shaderId, f.budget, output));
     assert(output->vertices().size() == 6u);
-    std::swap(two[0], two[1]);
-    assert(!output->validateCurrent(pair, two));
+    assert(!output->validateCurrent(pair));
+    std::swap(pair.proxies[0], pair.proxies[1]);
+    expect(output->validateCurrent(pair), "SCENE-OPAQUE-SNAPSHOT-CHANGED");
     output.reset();
     original.reset();
     assert(f.budget.quota->liveBytes() == 0u);
@@ -165,10 +173,11 @@ void nullSmoke()
     SceneOpaqueProducer producer;
     std::shared_ptr<const SceneOpaqueFrame> frame;
     BasicForwardLighting light{1u, 1u, 0u, {}, 0.f, {}, {.25f, .25f, .25f}};
-    expect(producer.prepareFrame(core::Mat4::identity(), light, frame), "SCENE-OPAQUE-NOT-CREATED");
+    expect(producer.prepareFrame(core::Mat4::identity(), light, frame).diagnosticId(),
+        "SCENE-OPAQUE-NOT-CREATED");
     assert(!frame);
     SceneOpaqueProducerBudget b;
-    expect(producer.create(*device, geometry, b), "SCENE-OPAQUE-PRODUCER-PROFILE");
+    expect(producer.create(*device, geometry, b).diagnosticId(), "SCENE-OPAQUE-PRODUCER-PROFILE");
     b.contractVersion = 1u;
     b.prototypeOptIn = true;
     b.maxCpuBytes = b.maxGpuBytes = 65536u;
@@ -177,14 +186,69 @@ void nullSmoke()
     b.retainedGpuBytes = core::makeShared<core::AtomicCapacityBudget>(b.maxGpuBytes);
     b.shaderSourceSha256.fill('a');
     // A Null device is not native ordinary buffer/pipeline execution authority.
-    const auto* diagnostic = producer.create(*device, geometry, b);
-    assert(diagnostic && !producer.geometryBuffer() && b.retainedGpuBytes->used() == 0u);
-    rhi::NullHiddenFrameSmokeRunner runner(*device);
-    const auto smoke =
-        runner.run({"SceneOpaque.NullContract", {32u, 24u}, rhi::TextureFormat::Bgra8Unorm, 2u});
+    const auto refused = producer.create(*device, geometry, b);
+    assert(!refused && !producer.geometryBuffer() && b.retainedGpuBytes->used() == 0u);
+    arp::test::NullHiddenFrameFixture runner(*device);
+    const auto package = rhi::test::GeneratedShaderPackageFixture::nullHiddenFrame();
+    arp::test::NullHiddenFrameSmokeConfig config{
+        "SceneOpaque.NullContract", {32u, 24u}, rhi::TextureFormat::Bgra8Unorm, 2u};
+    config.shaderPackage = &package;
+    const auto smoke = runner.run(config);
     assert(smoke.success && smoke.submittedFrameCount == 2u);
-    std::cout << "SceneOpaque Null hidden-frame contract; native producer refused: " << diagnostic
-              << '\n';
+    std::cout << "SceneOpaque Null hidden-frame contract; native producer refused: "
+              << refused.diagnosticId() << '\n';
+}
+
+void factoryFailureCustody()
+{
+    rhi::Status retained;
+    {
+        tests::SceneOpaqueFixture f;
+        std::shared_ptr<const SceneOpaqueGeometry> geometry;
+        assert(!f.create(geometry));
+        auto device = rhi::createNullDevice();
+        tests::CapabilityOverrideDevice proxy(*device, nullptr);
+        SceneOpaqueProducerBudget b;
+        b.contractVersion = 1u;
+        b.prototypeOptIn = true;
+        b.maxCpuBytes = b.maxGpuBytes = 65536u;
+        b.quota = core::makeShared<core::CpuMemoryQuota>(b.maxCpuBytes);
+        b.sourceQuota = core::makeShared<core::CpuMemoryQuota>(b.maxCpuBytes);
+        b.retainedGpuBytes = core::makeShared<core::AtomicCapacityBudget>(b.maxGpuBytes);
+        b.shaderSourceSha256.fill('a');
+        auto lifetimeQuota = core::makeShared<core::CpuMemoryQuota>(b.maxCpuBytes);
+        proxy
+            .prepareOriginalDeviceLifetime(
+                {1u,
+                    true,
+                    1u,
+                    rhi::OriginalDeviceLifetimeContract::retainedOwnerCount,
+                    b.maxCpuBytes},
+                lifetimeQuota)
+            .requireSuccess();
+        SceneOpaqueProducer producer;
+        const auto before = device->memoryStats();
+        proxy.failObjectCreation("SceneOpaque.Immutable");
+        retained = producer.create(proxy, geometry, b);
+        expect(retained.diagnosticId(), "TEST-OBJECT-CREATE-FAILED");
+        assert(!producer.geometry() && !producer.geometryBuffer());
+        assert(proxy.bufferCreateAttempts() == 1u && proxy.bufferWriteAttempts() == 0u);
+        assert(proxy.objectCreationsAfterFailure() == 0u);
+        assert(b.retainedGpuBytes->used() == 0u && b.quota->liveBytes() == 0u
+            && b.sourceQuota->liveBytes() == 0u);
+        assert(device->memoryStats().allocatedBytes == before.allocatedBytes
+            && device->memoryStats().liveResourceCount == before.liveResourceCount);
+        proxy.failObjectCreation({});
+        // Retrying the unchanged producer reaches the real Null registration
+        // refusal; the negative fixture grants no successful native authority.
+        const auto retry = producer.create(proxy, geometry, b);
+        assert(!retry && retry.diagnosticIdView() != retained.diagnosticIdView());
+        assert(proxy.bufferCreateAttempts() == 2u && proxy.bufferWriteAttempts() == 0u);
+        assert(!producer.geometryBuffer() && b.retainedGpuBytes->used() == 0u);
+        assert(device->memoryStats().allocatedBytes == before.allocatedBytes
+            && device->memoryStats().liveResourceCount == before.liveResourceCount);
+    }
+    expect(retained.diagnosticId(), "TEST-OBJECT-CREATE-FAILED");
 }
 
 void pipelineContract()
@@ -199,7 +263,7 @@ void pipelineContract()
     rhi::PipelineLayoutDesc ld;
     ld.descriptorLayouts.push_back(bindings);
     ld.descriptorSets.push_back({0u, bindings.name});
-    auto layout = device->createPipelineLayout(ld);
+    auto layout = device->createPipelineLayout(ld).takeValue();
     assert(layout);
     rhi::ShaderPackageDesc shader;
     for (const auto& binding : bindings.bindings)
@@ -240,6 +304,7 @@ int main(int argc, char** argv)
         geometry();
         lighting();
         pipelineContract();
+        factoryFailureCustody();
     }
     std::cout << "SceneOpaqueProducer/1 contract passed\n";
 }

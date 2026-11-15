@@ -38,13 +38,17 @@ class WebGpuCanonicalReadbackJoinsFixture final {
             assert(device);
             for (auto& q : quotas)
                 q = core::makeShared<core::CpuMemoryQuota>(bytes);
-            assert(!device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, quotas[5]));
-            assert(!device->prepareOriginalDeviceNativeLoss(
-                {{1u, true, 1u, 1u, bytes}, 1u}, quotas[7]));
+            assert(
+                device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, quotas[5]).ok());
+            assert(
+                device->prepareOriginalDeviceNativeLoss({{1u, true, 1u, 1u, bytes}, 1u}, quotas[7])
+                    .ok());
             const auto owners = rhi::OriginalResourceRegistrationContract::fixedOwnerCount
                 + 2u * rhi::OriginalResourceRegistrationContract::perResourceOwnerCount;
-            assert(!device->prepareOriginalResourceRegistration(
-                {1u, true, 1u, 1u, 0u, owners, bytes}, quotas[6]));
+            assert(device
+                    ->prepareOriginalResourceRegistration(
+                        {1u, true, 1u, 1u, 0u, owners, bytes}, quotas[6])
+                    .ok());
         }
 
         std::shared_ptr<Root> prepare(rhi::MemoryUsage memory,
@@ -116,12 +120,12 @@ class WebGpuCanonicalReadbackJoinsFixture final {
             joins = Joins::prepareOriginal(
                 root, *context.device, entries.data(), 2u, joinBudget, diagnostic);
             assert(joins);
-            const auto loss = context.device->observeOriginalDeviceNativeLoss(diagnostic);
-            assert(loss && !diagnostic);
+            const auto loss = context.device->observeOriginalDeviceNativeLoss();
+            assert(loss);
             auto closure = rhi_webgpu::WebGpuCanonicalNativeClosure::prepareOriginalLossBound(root,
                 *context.device,
                 {1u, true, 2u, 2u, root->retainedOwnerCount() + 2u + 2u * 3u, 788u, bytes},
-                *loss,
+                loss.value(),
                 diagnostic);
             assert(closure);
             using Seal = rhi::OriginalCommandRecordingSeal;
@@ -621,7 +625,7 @@ public:
                     rhi_webgpu::webGpuNativePayloadFor(*source->originalSource()->originalObject());
                 const auto target = rhi_webgpu::webGpuNativePayloadFor(
                     *source->originalDestinationLease()->originalObject());
-                auto observer = p.custody->originalStateForInspection();
+                std::weak_ptr<const void> observer = p.custody->state_;
                 ExecutionObservation observation{&p, false, false, true};
                 assert(!CpuQuotaFactoryFixture::verifyHotNoAllocation(
                     quotas, [&]() noexcept -> const char* {
@@ -766,7 +770,7 @@ public:
                 WebGpuNativeReadbackSeedFixture::seed(
                     p.queue, nativeSource->texture, *layout, expected.data(), expected.size());
                 assert(wait(p.queue));
-                auto stateObserver = p.custody->originalStateForInspection();
+                std::weak_ptr<const void> stateObserver = p.custody->state_;
                 ExecutionObservation observation{&p, false, false, true};
                 assert(!CpuQuotaFactoryFixture::verifyHotNoAllocation(
                     quotas, [&]() noexcept -> const char* {

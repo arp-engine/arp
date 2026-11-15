@@ -66,12 +66,13 @@ void test_lifecycle_keepalive()
     auto device = arp::rhi::createNullDevice();
     arp::render_graph::FrameGraph graph(*device);
 
-    auto ownerTexture = std::shared_ptr<arp::rhi::GpuTexture>(
-        std::move(device->createTexture(textureDesc("BorrowedShadowMap",
-            {2048, 2048, 1},
-            arp::rhi::TextureFormat::D32Float,
-            arp::rhi::TextureUsage::RenderAttachment | arp::rhi::TextureUsage::Sampled,
-            arp::rhi::ResourceState::DepthAttachment))));
+    auto ownerTexture = std::shared_ptr<arp::rhi::GpuTexture>(std::move(device
+            ->createTexture(textureDesc("BorrowedShadowMap",
+                {2048, 2048, 1},
+                arp::rhi::TextureFormat::D32Float,
+                arp::rhi::TextureUsage::RenderAttachment | arp::rhi::TextureUsage::Sampled,
+                arp::rhi::ResourceState::DepthAttachment))
+            .takeValue()));
 
     const auto rawPtrBefore = ownerTexture.get();
     require(ownerTexture.use_count() == 1, "initial refcount should be 1");
@@ -83,7 +84,7 @@ void test_lifecycle_keepalive()
     require(repeated.id == handle.id, "one borrowed texture must have one graph identity");
     require(ownerTexture.use_count() == 2, "duplicate import must not add another lease");
     auto distinct = std::shared_ptr<arp::rhi::GpuTexture>(
-        std::move(device->createTexture(ownerTexture->desc())));
+        std::move(device->createTexture(ownerTexture->desc()).takeValue()));
     require(graph.importTextureRef(distinct).id != handle.id,
         "equal descriptors on distinct texture objects must not alias");
 
@@ -119,12 +120,13 @@ void test_reset_releases_borrow()
     {
         arp::render_graph::FrameGraph graph(*device);
 
-        auto ownerTexture = std::shared_ptr<arp::rhi::GpuTexture>(
-            std::move(device->createTexture(textureDesc("BorrowedAtlas",
-                {1024, 1024, 1},
-                arp::rhi::TextureFormat::Rgba8Unorm,
-                arp::rhi::TextureUsage::Sampled,
-                arp::rhi::ResourceState::ShaderRead))));
+        auto ownerTexture = std::shared_ptr<arp::rhi::GpuTexture>(std::move(device
+                ->createTexture(textureDesc("BorrowedAtlas",
+                    {1024, 1024, 1},
+                    arp::rhi::TextureFormat::Rgba8Unorm,
+                    arp::rhi::TextureUsage::Sampled,
+                    arp::rhi::ResourceState::ShaderRead))
+                .takeValue()));
 
         graph.importTextureRef(ownerTexture);
         firstWeak = ownerTexture;
@@ -140,12 +142,13 @@ void test_reset_releases_borrow()
 
         // Capture a weak ref to observe final destruction when graph goes
         // out of scope. We re-create a borrowed texture to get a weak handle.
-        auto probe = std::shared_ptr<arp::rhi::GpuTexture>(
-            std::move(device->createTexture(textureDesc("BorrowedProbe",
-                {64, 64, 1},
-                arp::rhi::TextureFormat::Rgba8Unorm,
-                arp::rhi::TextureUsage::Sampled,
-                arp::rhi::ResourceState::ShaderRead))));
+        auto probe = std::shared_ptr<arp::rhi::GpuTexture>(std::move(device
+                ->createTexture(textureDesc("BorrowedProbe",
+                    {64, 64, 1},
+                    arp::rhi::TextureFormat::Rgba8Unorm,
+                    arp::rhi::TextureUsage::Sampled,
+                    arp::rhi::ResourceState::ShaderRead))
+                .takeValue()));
         graph.importTextureRef(probe);
         probeWeak = probe;
         probe.reset();
@@ -167,12 +170,13 @@ void test_graph_destruction_releases_borrow()
     {
         arp::render_graph::FrameGraph graph(*device);
 
-        auto ownerTexture = std::shared_ptr<arp::rhi::GpuTexture>(
-            std::move(device->createTexture(textureDesc("BorrowedPersistent",
-                {512, 512, 1},
-                arp::rhi::TextureFormat::Rgba16Float,
-                arp::rhi::TextureUsage::Sampled,
-                arp::rhi::ResourceState::ShaderRead))));
+        auto ownerTexture = std::shared_ptr<arp::rhi::GpuTexture>(std::move(device
+                ->createTexture(textureDesc("BorrowedPersistent",
+                    {512, 512, 1},
+                    arp::rhi::TextureFormat::Rgba16Float,
+                    arp::rhi::TextureUsage::Sampled,
+                    arp::rhi::ResourceState::ShaderRead))
+                .takeValue()));
 
         graph.importTextureRef(ownerTexture);
         weak = ownerTexture;
@@ -214,12 +218,13 @@ void test_resolve_precedence_between_owned_and_borrowed()
         arp::rhi::TextureUsage::RenderAttachment,
         arp::rhi::ResourceState::ColorAttachment));
 
-    auto borrowedOwner = std::shared_ptr<arp::rhi::GpuTexture>(
-        std::move(device->createTexture(textureDesc("BorrowedDepth",
-            {256, 256, 1},
-            arp::rhi::TextureFormat::D32Float,
-            arp::rhi::TextureUsage::RenderAttachment,
-            arp::rhi::ResourceState::DepthAttachment))));
+    auto borrowedOwner = std::shared_ptr<arp::rhi::GpuTexture>(std::move(device
+            ->createTexture(textureDesc("BorrowedDepth",
+                {256, 256, 1},
+                arp::rhi::TextureFormat::D32Float,
+                arp::rhi::TextureUsage::RenderAttachment,
+                arp::rhi::ResourceState::DepthAttachment))
+            .takeValue()));
     const auto* borrowedRaw = borrowedOwner.get();
 
     const auto borrowed = graph.importTextureRef(borrowedOwner);
@@ -243,12 +248,13 @@ void test_imported_flag_set_on_borrowed_record()
     auto device = arp::rhi::createNullDevice();
     arp::render_graph::FrameGraph graph(*device);
 
-    auto borrowedOwner = std::shared_ptr<arp::rhi::GpuTexture>(
-        std::move(device->createTexture(textureDesc("BorrowedFlagCheck",
-            {128, 128, 1},
-            arp::rhi::TextureFormat::Rgba8Unorm,
-            arp::rhi::TextureUsage::Sampled,
-            arp::rhi::ResourceState::ShaderRead))));
+    auto borrowedOwner = std::shared_ptr<arp::rhi::GpuTexture>(std::move(device
+            ->createTexture(textureDesc("BorrowedFlagCheck",
+                {128, 128, 1},
+                arp::rhi::TextureFormat::Rgba8Unorm,
+                arp::rhi::TextureUsage::Sampled,
+                arp::rhi::ResourceState::ShaderRead))
+            .takeValue()));
 
     const auto handle = graph.importTextureRef(borrowedOwner);
     require(!graph.isTransient(handle), "borrowed texture must not be transient");
@@ -265,12 +271,13 @@ void test_discarded_import_orders_future_writer_before_reader()
 {
     auto device = arp::rhi::createNullDevice();
     arp::render_graph::FrameGraph graph(*device);
-    auto texture = std::shared_ptr<arp::rhi::GpuTexture>(
-        std::move(device->createTexture(textureDesc("CurrentFrameGi",
-            {64, 64, 1},
-            arp::rhi::TextureFormat::Rgba16Float,
-            arp::rhi::TextureUsage::Sampled | arp::rhi::TextureUsage::Storage,
-            arp::rhi::ResourceState::ShaderRead))));
+    auto texture = std::shared_ptr<arp::rhi::GpuTexture>(std::move(device
+            ->createTexture(textureDesc("CurrentFrameGi",
+                {64, 64, 1},
+                arp::rhi::TextureFormat::Rgba16Float,
+                arp::rhi::TextureUsage::Sampled | arp::rhi::TextureUsage::Storage,
+                arp::rhi::ResourceState::ShaderRead))
+            .takeValue()));
     const auto handle = graph.importTextureRef(texture);
     graph.discardImportedContentsBeforeFirstWrite(handle);
     graph.addPass("SceneConsumer")
@@ -306,17 +313,19 @@ void test_persistent_buffer_import()
             rejected = std::string_view(e.what()) == "RG-IMPORT-BUFFER-NULL";
         }
         require(rejected, "null buffer import must reject");
-        auto owner = core::shareUnique(device->createBuffer({"PersistentInstances",
-            64,
-            rhi::ResourceUsage::StorageBuffer | rhi::ResourceUsage::IndirectBuffer,
-            rhi::MemoryUsage::GpuOnly,
-            rhi::ResourceState::ShaderRead}));
+        auto owner = core::shareUnique(device
+                ->createBuffer({"PersistentInstances",
+                    64,
+                    rhi::ResourceUsage::StorageBuffer | rhi::ResourceUsage::IndirectBuffer,
+                    rhi::MemoryUsage::GpuOnly,
+                    rhi::ResourceState::ShaderRead})
+                .takeValue());
         observed = owner;
         const auto handle = graph.importBufferRef(owner);
         const auto repeated = graph.importBufferRef(owner);
         require(repeated.id == handle.id && owner.use_count() == 2,
             "repeated buffer imports must share one hazard/lifetime chain");
-        auto other = core::shareUnique(device->createBuffer(owner->desc()));
+        auto other = core::shareUnique(device->createBuffer(owner->desc()).takeValue());
         require(
             graph.importBufferRef(other).id != handle.id, "equal buffer descriptors do not alias");
         require(!graph.isTransient(handle), "persistent import cannot be transient");
@@ -359,11 +368,13 @@ void test_persistent_buffer_import()
     require(observed.expired(), "graph destruction releases final buffer owner");
     {
         render_graph::FrameGraph graph(*device);
-        auto uninitialized = core::shareUnique(device->createBuffer({"UndefinedImport",
-            16,
-            rhi::ResourceUsage::StorageBuffer,
-            rhi::MemoryUsage::GpuOnly,
-            rhi::ResourceState::Undefined}));
+        auto uninitialized = core::shareUnique(device
+                ->createBuffer({"UndefinedImport",
+                    16,
+                    rhi::ResourceUsage::StorageBuffer,
+                    rhi::MemoryUsage::GpuOnly,
+                    rhi::ResourceState::Undefined})
+                .takeValue());
         const auto handle = graph.importBufferRef(uninitialized);
         graph.addPass("InvalidRead").read(handle, rhi::ResourceState::ShaderRead);
         bool rejected = false;
@@ -382,11 +393,13 @@ void test_ordinary_read_import_retains_dependency()
     auto device = rhi::createNullDevice();
     render_graph::FrameGraph graph(*device);
     graph.setPassCullingEnabled(false);
-    auto texture = core::shareUnique(device->createTexture(textureDesc("OrdinaryRead",
-        {4u, 4u, 1u},
-        rhi::TextureFormat::Rgba8Unorm,
-        rhi::TextureUsage::Sampled | rhi::TextureUsage::Storage,
-        rhi::ResourceState::ShaderRead)));
+    auto texture = core::shareUnique(device
+            ->createTexture(textureDesc("OrdinaryRead",
+                {4u, 4u, 1u},
+                rhi::TextureFormat::Rgba8Unorm,
+                rhi::TextureUsage::Sampled | rhi::TextureUsage::Storage,
+                rhi::ResourceState::ShaderRead))
+            .takeValue());
     const auto handle = graph.importTextureRef(texture);
     graph.addPass("Read").access(handle,
         {rhi::ResourceState::ShaderRead,
@@ -421,7 +434,7 @@ void test_handle_allocation_after_sparse_reset()
     // Transient records disappear on reset; shared imports survive in the
     // middle of the ID range. New allocations must not overwrite survivors.
     graph.createTransientTexture(desc);
-    auto persistent = core::shareUnique(device->createTexture(desc));
+    auto persistent = core::shareUnique(device->createTexture(desc).takeValue());
     const auto retained = graph.importTextureRef(persistent);
     for (unsigned i = 0; i < 2048; ++i)
         graph.createTransientTexture(desc);
@@ -438,7 +451,7 @@ void test_handle_allocation_after_sparse_reset()
         rhi::MemoryUsage::CpuToGpu,
         rhi::ResourceState::ShaderRead};
     graph.createTransientBuffer(bufferDesc);
-    auto buffer = core::shareUnique(device->createBuffer(bufferDesc));
+    auto buffer = core::shareUnique(device->createBuffer(bufferDesc).takeValue());
     const auto retainedBuffer = graph.importBufferRef(buffer);
     for (unsigned i = 0; i < 128; ++i)
         graph.createTransientBuffer(bufferDesc);

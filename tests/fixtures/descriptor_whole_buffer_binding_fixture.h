@@ -1,6 +1,6 @@
 #pragma once
 
-#include "rhi/frontend/descriptor_whole_buffer_binding.h"
+#include "rhi/frontend/descriptor/descriptor_whole_buffer_binding.h"
 
 #include <array>
 #include <cassert>

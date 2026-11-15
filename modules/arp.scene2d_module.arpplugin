@@ -10,7 +10,7 @@ requiredServices:
     version: 1
 reflectionHeaders:
   - src/core/math/math.h
-  - src/scriptvm/bindings/script_math.h
+  - src/script/bindings/script_math.h
   - src/core/math/seeded_random.h
   - src/core/time/game_clock.h
   - src/physics/2d/physics_world_2d.h

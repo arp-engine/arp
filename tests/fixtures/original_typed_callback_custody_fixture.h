@@ -5,6 +5,9 @@
 #include "original_typed_shader_dependency_probe_fixture.h"
 #include "rhi/backends/webgpu/webgpu_canonical_readback_result_storage.h"
 #include "rhi/backends/webgpu/webgpu_original_typed_callback_custody.h"
+#include "rhi/frontend/pipeline/pipeline_single_entry_input.h"
+#include "rhi/frontend/resource/resource_device_validation.h"
+#include "rhi/frontend/resource/resource_loss_validation.h"
 #include "rhi/semantics/command_lowering.h"
 #if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)                                             \
     && defined(WGPU_POP_ERROR_SCOPE_CALLBACK_INFO_INIT)
@@ -428,7 +431,8 @@ private:
         live->context->ready();
         const char* id = nullptr;
         auto pipeline =
-            rhi::OriginalRegisteredPipeline::shareAcceptedOriginal(live->context->publish(), id);
+            rhi::OriginalRegisteredPipeline::shareAcceptedOriginal(live->context->publish())
+                .takeValue();
         assert(pipeline);
         live->sourceQuota = core::makeShared<core::CpuMemoryQuota>(bytes);
         live->graphQuota = core::makeShared<core::CpuMemoryQuota>(bytes);
@@ -446,7 +450,7 @@ private:
             core::UniquePtr<rhi::GpuBuffer> object;
             {
                 core::CpuMemoryQuotaScope scope(live->context->quotas[2]);
-                object = live->context->device->createBuffer(desc);
+                object = live->context->device->createBuffer(desc).takeValue();
             }
             assert(object);
             buffers[i] =
@@ -471,9 +475,9 @@ private:
                 false,
                 false,
                 {1u, true, 1u, 1u, true, true, 2u, 4u});
-        auto observation = live->context->device->observeOriginalDeviceNativeLoss(id);
+        auto observation = live->context->device->observeOriginalDeviceNativeLoss();
         assert(observation);
-        live->observation.emplace(*observation);
+        live->observation.emplace(observation.value());
         live->bind();
         return live;
     }
@@ -859,7 +863,7 @@ public:
         }
         const auto owners = live.command->retainedOwnerCount() + C::additionalOwners(live.request)
             + rhi::OriginalTypedIssuerPreparationContract::additionalOwners;
-        std::weak_ptr<const void> state = live.custody->stateForInspection();
+        std::weak_ptr<const void> state = live.custody->state_;
         const rhi::OriginalTypedNativeExecutionRequest recording{
             3u, true, rhi::OriginalTypedSynchronizationPolicy::FrozenOriginalScopeVisibility1};
         is(Issuers::submitOriginal(live.coldIssuers, recording),
@@ -1017,7 +1021,7 @@ public:
             }
             auto custody = factory();
             assert(custody && !id); // Last failed allocation has not claimed the seal.
-            std::weak_ptr<const void> state = custody->stateForInspection();
+            std::weak_ptr<const void> state = custody->state_;
             custody.reset();
             assert(state.expired());
             state.reset();

@@ -2,7 +2,7 @@
 
 #include "core/io/file_read_contract.h"
 #include "core/io/filesystem_path.h"
-#include "scriptvm/compile/parser.h"
+#include "script/compile/parser.h"
 #include "tools/asset_importer/script_diagnostics.h"
 
 #include <algorithm>
@@ -59,7 +59,7 @@ ToolScriptSourceTask::ToolScriptSourceTask(FileService& files, const ToolScriptS
     // Member assignment preserves the explicitly selected core resources;
     // PMR copy construction would select the process default resource.
     s.desc = desc;
-    if (s.desc.contractVersion != 1 || !scriptvm::ScriptSourceSnapshot::validBudget(s.desc.budget)
+    if (s.desc.contractVersion != 1 || !script::ScriptSourceSnapshot::validBudget(s.desc.budget)
         || !s.desc.maxNames || s.desc.maxNames > std::max(Limits::maxNames, s.desc.budget.maxFiles)
         || s.desc.budget.maxFiles > s.desc.maxNames || s.desc.entry.contractVersion != 1
         || s.desc.entry.range.mode != FileReadRangeMode::WholeFile
@@ -115,8 +115,8 @@ bool ToolScriptSourceTask::consume(State& s)
     }
     const auto remainingRaw = s.desc.budget.maxSourceBytes - output.sourceBytes_;
     const auto remainingText = s.desc.budget.maxTextBytes - output.textBytes_;
-    auto snapshot = core::makeShared<scriptvm::ScriptSourceSnapshot>(
-        scriptvm::ScriptSourceBudget{1, s.desc.budget.maxFileBytes, remainingRaw, remainingText});
+    auto snapshot = core::makeShared<script::ScriptSourceSnapshot>(
+        script::ScriptSourceBudget{1, s.desc.budget.maxFileBytes, remainingRaw, remainingText});
     const char* diagnostic = nullptr;
     if (!snapshot->add(module.name, s.binding, std::move(s.result), diagnostic)
         || !snapshot->seal(diagnostic)) {
@@ -124,7 +124,7 @@ bool ToolScriptSourceTask::consume(State& s)
         return false;
     }
     const auto* source = snapshot->find(module.name);
-    const auto parsed = scriptvm::parseSource(source->text, module.displayName);
+    const auto parsed = script::parseSource(source->text, module.displayName);
     if (!parsed.ok() || !parsed.module) {
         s.message = detail::diagnosticText(parsed.error);
         fail(s, "TOOL-SOURCE-PARSE");
@@ -137,7 +137,7 @@ bool ToolScriptSourceTask::consume(State& s)
     // Discovery only. Preserve the original top-level import/class-expansion
     // grammar; do not run sema, user initialization or retain an analyzed AST.
     for (const auto& declaration : parsed.module->decls) {
-        if (declaration->kind != scriptvm::StmtKind::ImportDecl)
+        if (declaration->kind != script::StmtKind::ImportDecl)
             continue;
         const auto& name = declaration->importModule;
         if (!validModuleName(name)) {

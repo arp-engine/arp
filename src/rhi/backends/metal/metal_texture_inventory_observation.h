@@ -1,7 +1,7 @@
 #pragma once
 #include "core/ownership/shared_owner_projection.h"
 #include "rhi/backends/metal/metal_backend_objects.h"
-#include "rhi/frontend/bindless_image_and_indirect_validation.h"
+#include "rhi/frontend/bindless/bindless_image_and_indirect_validation.h"
 
 namespace arp::rhi_metal {
 // Borrowed logical wrappers, owned native storage. Destruction and observation

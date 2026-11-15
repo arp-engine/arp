@@ -1,0 +1,596 @@
+type: JimaoSourceMaterialCatalog
+contractVersion: 1
+sourceSha256: 9e55b5200b088adaf8e1152da04efc0d3b25e236e6baf2dee96f81e23e084966
+generatorKinds: [asphalt, concrete, brick, epoxy, paint, hazard, hull, galv, metal, brushed, rust, diamond, corrugated, chainlink, gunmetal, polymer, carbon, fabric, armor, wood, plastic, tarp, cardboard, rope, tire, glass, water]
+textureSets:
+  asphalt:
+    fn: asphalt
+    size: 1
+    tile: 2
+    bump: 1.6
+    hero: true
+  concrete:
+    fn: concrete
+    size: 1
+    tile: 3
+    bump: 2.5
+  brick:
+    fn: brick
+    size: 0.5
+    tile: 1.8
+    bump: 6
+  epoxy:
+    fn: epoxy
+    size: 0.5
+    tile: 4
+    bump: 3
+  paint:
+    fn: paint
+    size: 1
+    tile: 2.5
+    bump: 2.5
+    p: [0.5]
+  hull:
+    fn: hull
+    size: 0.5
+    tile: 4
+    bump: 12
+  galv:
+    fn: galv
+    size: 0.5
+    tile: 1
+    bump: 0.8
+  metal:
+    fn: metal
+    size: 0.5
+    tile: 1
+    bump: 0.5
+    p: [1]
+  brushed:
+    fn: brushed
+    size: 0.5
+    tile: 0.5
+    bump: 0.4
+  rust:
+    fn: rust
+    size: 0.5
+    tile: 1.2
+    bump: 3
+  diamond:
+    fn: diamond
+    size: 0.5
+    tile: 0.5
+    bump: 2
+  corrugated:
+    fn: corrugated
+    size: 0.5
+    tile: [0.762, 2.286]
+    bump: 19
+  chainlink:
+    fn: chainlink
+    size: 0.5
+    tile: 0.5
+    bump: 5
+  hazard:
+    fn: hazard
+    size: 0.5
+    tile: 1
+    bump: 2.5
+  gunmetal:
+    fn: gunmetal
+    size: 0.5
+    tile: 0.25
+    bump: 0.3
+    p: [0.6]
+  anodized:
+    fn: gunmetal
+    size: 0.5
+    tile: 0.25
+    bump: 0.25
+    p: [0.2]
+    seed: 11
+  polymer:
+    fn: polymer
+    size: 0.25
+    tile: 0.1
+    bump: 0.4
+  carbon:
+    fn: carbon
+    size: 0.25
+    tile: 0.05
+    bump: 0.5
+  fabric:
+    fn: fabric
+    size: 0.25
+    tile: 0.05
+    bump: 0.4
+  armor:
+    fn: armor
+    size: 0.5
+    tile: 0.5
+    bump: 0.8
+  wood:
+    fn: wood
+    size: 0.5
+    tile: 1.2
+    bump: 2.6
+  plastic:
+    fn: plastic
+    size: 0.5
+    tile: 1
+    bump: 1
+  tarp:
+    fn: tarp
+    size: 0.5
+    tile: 1.5
+    bump: 20
+  cardboard:
+    fn: cardboard
+    size: 0.5
+    tile: 1
+    bump: 0.8
+  rope:
+    fn: rope
+    size: 0.25
+    tile: 0.1
+    bump: 4
+  tire:
+    fn: tire
+    size: 0.5
+    tile: [0.5, 0.3]
+    bump: 7
+  glass:
+    fn: glass
+    size: 0.5
+    tile: 1.5
+    bump: 1.5
+    p: [0.3]
+  glass_dirty:
+    fn: glass
+    size: 0.5
+    tile: 1.5
+    bump: 1.5
+    p: [1]
+    seed: 40
+  water:
+    fn: water
+    size: 0.25
+    tile: 4
+    bump: 30
+materials:
+  asphalt:
+    set: asphalt
+    tint: 0
+    color: 16777215
+    rough: 1
+    metal: 1
+    wet: [0.45, 0.3, 0.5, 0]
+    macro: [0.22, 0.12, 0.35, 0.35]
+    nrm: 1
+  concrete:
+    set: concrete
+    tint: 0
+    color: 16777215
+    rough: 1
+    metal: 1
+    wet: [0.42, 0.38, 0.5, 0]
+    macro: [0.22, 0.12, 0.35, 0.35]
+    nrm: 1
+  concrete_dirty:
+    set: concrete
+    tint: 0
+    color: 13616822
+    rough: 1
+    metal: 1
+    wet: [0.42, 0.38, 0.5, 0]
+    macro: [0.3, 0.15, 0.35, 0.9]
+    nrm: 1
+  concrete_painted:
+    set: concrete
+    tint: 2
+    color: 9343638
+    rough: 0.9
+    metal: 1
+    wet: [0.15, 0.55, 0.6, 0.3]
+    macro: [0.14, 0.1, 0.5, 0.3]
+    nrm: 1
+  brick:
+    set: brick
+    tint: 0
+    color: 16777215
+    rough: 1
+    metal: 1
+    wet: [0.42, 0.38, 0.5, 0]
+    macro: [0.14, 0.1, 0.8, 0.2]
+    nrm: 1
+  floor_epoxy:
+    set: epoxy
+    tint: 0
+    color: 16777215
+    rough: 1
+    metal: 1
+    wet: [0.04, 0.75, 0.4, 0]
+    macro: [0.12, 0.2, 0.45, 0.25]
+    nrm: 1
+  paint_red:
+    set: paint
+    tint: 1
+    color: 8200729
+    rough: 1
+    metal: 1
+    wet: [0.05, 0.62, 0.65, 0.7]
+    macro: [0.2, 0.16, 0.4, 0.45]
+    nrm: 1
+  paint_blue:
+    set: paint
+    tint: 1
+    color: 2047846
+    rough: 1
+    metal: 1
+    wet: [0.05, 0.62, 0.65, 0.7]
+    macro: [0.2, 0.16, 0.4, 0.45]
+    nrm: 1
+  paint_green:
+    set: paint
+    tint: 1
+    color: 2906692
+    rough: 1
+    metal: 1
+    wet: [0.05, 0.62, 0.65, 0.7]
+    macro: [0.2, 0.16, 0.4, 0.45]
+    nrm: 1
+  paint_yellow:
+    set: paint
+    tint: 1
+    color: 12159516
+    rough: 1
+    metal: 1
+    wet: [0.05, 0.62, 0.65, 0.7]
+    macro: [0.2, 0.16, 0.4, 0.45]
+    nrm: 1
+  paint_orange:
+    set: paint
+    tint: 1
+    color: 11751962
+    rough: 1
+    metal: 1
+    wet: [0.05, 0.62, 0.65, 0.7]
+    macro: [0.2, 0.16, 0.4, 0.45]
+    nrm: 1
+  paint_white:
+    set: paint
+    tint: 1
+    color: 12172214
+    rough: 1
+    metal: 1
+    wet: [0.05, 0.62, 0.65, 0.7]
+    macro: [0.2, 0.16, 0.4, 0.45]
+    nrm: 1
+  paint_grey:
+    set: paint
+    tint: 1
+    color: 5922920
+    rough: 1
+    metal: 1
+    wet: [0.05, 0.62, 0.65, 0.7]
+    macro: [0.2, 0.16, 0.4, 0.45]
+    nrm: 1
+  paint_teal:
+    set: paint
+    tint: 1
+    color: 2055523
+    rough: 1
+    metal: 1
+    wet: [0.05, 0.62, 0.65, 0.7]
+    macro: [0.2, 0.16, 0.4, 0.45]
+    nrm: 1
+  steel_galv:
+    set: galv
+    tint: 0
+    color: 16777215
+    rough: 1
+    metal: 1
+    wet: [0, 0.7, 0.55, 0.5]
+    macro: [0.14, 0.1, 0.8, 0.2]
+    nrm: 1
+  steel_dark:
+    set: metal
+    tint: 1
+    color: 4014406
+    rough: 1.15
+    metal: 1
+    wet: [0, 0.7, 0.55, 0.5]
+    macro: [0.14, 0.1, 0.8, 0.2]
+    nrm: 1
+  steel_worn:
+    set: metal
+    tint: 1
+    color: 9080466
+    rough: 0.9
+    metal: 1
+    wet: [0, 0.7, 0.55, 0.5]
+    macro: [0.14, 0.1, 0.8, 0.2]
+    nrm: 1
+  steel_bare:
+    set: brushed
+    tint: 1
+    color: 11843771
+    rough: 1
+    metal: 1
+    wet: [0, 0.7, 0.55, 0.5]
+    macro: [0.07, 0.06, 3, 0]
+    nrm: 1
+  steel_rust:
+    set: rust
+    tint: 0
+    color: 16777215
+    rough: 1
+    metal: 1
+    wet: [0.3, 0.6, 0.55, 0]
+    macro: [0.14, 0.1, 0.8, 0.2]
+    nrm: 1
+  diamond_plate:
+    set: diamond
+    tint: 0
+    color: 16777215
+    rough: 1
+    metal: 1
+    wet: [0, 0.7, 0.55, 0.5]
+    macro: [0.14, 0.1, 0.8, 0.2]
+    nrm: 1
+  corrugated_roof:
+    set: corrugated
+    tint: 0
+    color: 16777215
+    rough: 1
+    metal: 1
+    wet: [0, 0.7, 0.55, 0.5]
+    macro: [0.14, 0.1, 0.8, 0.2]
+    nrm: 1
+  chainlink:
+    set: chainlink
+    tint: 3
+    color: 16777215
+    rough: 1
+    metal: 1
+    wet: [0, 1, 0, 0]
+    macro: [0, 0, 1, 0]
+    nrm: 1
+    alphaCut: true
+    side: 2
+  aluminium:
+    set: brushed
+    tint: 1
+    color: 12896459
+    rough: 1.15
+    metal: 1
+    wet: [0, 0.7, 0.55, 0.5]
+    macro: [0.07, 0.06, 3, 0]
+    nrm: 1
+  brass:
+    set: brushed
+    tint: 1
+    color: 12753477
+    rough: 0.9
+    metal: 1
+    wet: [0, 0.7, 0.55, 0.5]
+    macro: [0.1, 0.08, 20, 0]
+    nrm: 1
+  hazard_stripes:
+    set: hazard
+    tint: 0
+    color: 16777215
+    rough: 1
+    metal: 1
+    wet: [0.05, 0.62, 0.65, 0.7]
+    macro: [0.14, 0.1, 0.8, 0.2]
+    nrm: 1
+  gunmetal:
+    set: gunmetal
+    tint: 1
+    color: 2764081
+    rough: 1
+    metal: 1
+    wet: [0, 0.75, 0.6, 0.5]
+    macro: [0.08, 0.06, 6, 0]
+    nrm: 1
+  anodized_black:
+    set: anodized
+    tint: 1
+    color: 1184790
+    rough: 0.72
+    metal: 0.9
+    wet: [0, 0.75, 0.6, 0.5]
+    macro: [0.06, 0.05, 6, 0]
+    nrm: 1
+  polymer_black:
+    set: polymer
+    tint: 1
+    color: 1513498
+    rough: 1
+    metal: 1
+    wet: [0, 0.7, 0.6, 0.5]
+    macro: [0.06, 0.06, 6, 0]
+    nrm: 1
+  polymer_tan:
+    set: polymer
+    tint: 1
+    color: 7299144
+    rough: 1
+    metal: 1
+    wet: [0, 0.7, 0.6, 0.5]
+    macro: [0.06, 0.06, 6, 0]
+    nrm: 1
+  rubber:
+    set: polymer
+    tint: 1
+    color: 1052688
+    rough: 1.4
+    metal: 1
+    wet: [0.05, 0.6, 0.6, 0.4]
+    macro: [0.06, 0.06, 6, 0]
+    nrm: 1
+  carbon:
+    set: carbon
+    tint: 0
+    color: 16777215
+    rough: 1
+    metal: 1
+    wet: [0, 0.8, 0.6, 0.5]
+    macro: [0.05, 0.05, 6, 0]
+    nrm: 1
+  glove_fabric:
+    set: fabric
+    tint: 1
+    color: 2303530
+    rough: 1
+    metal: 1
+    wet: [0.3, 0.7, 0.6, 0]
+    macro: [0.08, 0.04, 8, 0]
+    nrm: 1
+  armor_white:
+    set: armor
+    tint: 1
+    color: 11449528
+    rough: 1
+    metal: 1
+    wet: [0.05, 0.62, 0.65, 0.7]
+    macro: [0.08, 0.08, 2.5, 0.15]
+    nrm: 1
+  armor_orange:
+    set: armor
+    tint: 1
+    color: 12670234
+    rough: 1
+    metal: 1
+    wet: [0.05, 0.62, 0.65, 0.7]
+    macro: [0.08, 0.08, 2.5, 0.15]
+    nrm: 1
+  wood_pallet:
+    set: wood
+    tint: 0
+    color: 16777215
+    rough: 1
+    metal: 1
+    wet: [0.4, 0.5, 0.6, 0]
+    macro: [0.2, 0.1, 0.9, 0.4]
+    nrm: 1
+  wood_dark:
+    set: wood
+    tint: 0
+    color: 9074794
+    rough: 1
+    metal: 1
+    wet: [0.4, 0.5, 0.6, 0]
+    macro: [0.2, 0.1, 0.9, 0.4]
+    nrm: 1
+  plastic_blue:
+    set: plastic
+    tint: 1
+    color: 1920134
+    rough: 1
+    metal: 1
+    wet: [0.08, 0.62, 0.6, 0.5]
+    macro: [0.14, 0.1, 0.8, 0.2]
+    nrm: 1
+  plastic_red:
+    set: plastic
+    tint: 1
+    color: 9314074
+    rough: 1
+    metal: 1
+    wet: [0.08, 0.62, 0.6, 0.5]
+    macro: [0.14, 0.1, 0.8, 0.2]
+    nrm: 1
+  plastic_grey:
+    set: plastic
+    tint: 1
+    color: 4935508
+    rough: 1
+    metal: 1
+    wet: [0.08, 0.62, 0.6, 0.5]
+    macro: [0.14, 0.1, 0.8, 0.2]
+    nrm: 1
+  tarp:
+    set: tarp
+    tint: 1
+    color: 3885626
+    rough: 1
+    metal: 1
+    wet: [0.08, 0.62, 0.6, 0.5]
+    macro: [0.1, 0.1, 1.2, 0.2]
+    nrm: 1
+  cardboard:
+    set: cardboard
+    tint: 0
+    color: 16777215
+    rough: 1
+    metal: 1
+    wet: [0.4, 0.75, 0.6, 0]
+    macro: [0.14, 0.1, 0.8, 0.2]
+    nrm: 1
+  rope:
+    set: rope
+    tint: 0
+    color: 16777215
+    rough: 1
+    metal: 1
+    wet: [0.42, 0.38, 0.5, 0]
+    macro: [0.07, 0.06, 3, 0]
+    nrm: 1
+  tire:
+    set: tire
+    tint: 0
+    color: 16777215
+    rough: 1
+    metal: 1
+    wet: [0.1, 0.6, 0.6, 0.3]
+    macro: [0.07, 0.06, 3, 0]
+    nrm: 1
+  glass:
+    set: glass
+    tint: 3
+    color: 16777215
+    rough: 1
+    metal: 1
+    wet: [0, 1, 0, 0]
+    macro: [0, 0, 1, 0]
+    nrm: 1
+    transparent: true
+  glass_dirty:
+    set: glass_dirty
+    tint: 3
+    color: 16777215
+    rough: 1
+    metal: 1
+    wet: [0, 1, 0, 0]
+    macro: [0, 0, 1, 0]
+    nrm: 1
+    transparent: true
+  hull_paint:
+    set: hull
+    tint: 1
+    color: 1778219
+    rough: 1
+    metal: 1
+    wet: [0.05, 0.62, 0.65, 0.7]
+    macro: [0.22, 0.12, 0.35, 0.35]
+    nrm: 1
+  hull_red:
+    set: hull
+    tint: 1
+    color: 6233880
+    rough: 1
+    metal: 1
+    wet: [0.05, 0.62, 0.65, 0.7]
+    macro: [0.22, 0.12, 0.35, 0.35]
+    nrm: 1
+  water_dark:
+    set: water
+    tint: 0
+    color: 16777215
+    rough: 1
+    metal: 1
+    wet: [0, 1, 0, 0]
+    macro: [0, 0, 1, 0]
+    nrm: 1

@@ -4,7 +4,8 @@
 #include "original_command_ordered_upload_contract_fixture.h"
 #include "original_command_recording_budget_fixture.h"
 #include "original_command_upload_staging_contract_fixture.h"
-#include "rhi/frontend/command_recording.h"
+#include "rhi/backends/null/null_backend.h"
+#include "rhi/frontend/command/command_recording.h"
 #include "rhi/semantics/command_lowering.h"
 
 #include <cstdio>
@@ -44,6 +45,16 @@ class OriginalCommandStreamProgramFixture final {
 public:
     static void verifyContract()
     {
+        {
+            auto device = rhi::createNullDevice();
+            Program::Preparation preparation;
+            const char* diagnostic = nullptr;
+            const auto allocations = core::defaultCpuAllocator().stats().allocationCount;
+            assert(!Program::prepareRecording(*device, {}, preparation, {}, {}, {}, diagnostic));
+            assert(
+                diagnostic && core::defaultCpuAllocator().stats().allocationCount == allocations);
+        }
+
         auto b = exactBudget({1u}, 1u);
         assert(!rhi::OriginalCommandStreamContract::validateIntent(b));
         auto invalid = b;
@@ -177,7 +188,8 @@ public:
             is(diagnostic, "RHI-ORIGINAL-STREAM-ALLOCATION");
         }
         auto program = make();
-        assert(program && !diagnostic && !program->validate());
+        assert(
+            program && !diagnostic && !program->validate() && !program->validateCorrespondence());
         program = OriginalCommandRecordingBudgetFixture::verify(
             program, 0u, [&](const rhi::CommandRecordingBudget& recording, const char*& id) {
                 return Program::prepareRecordingBoundOriginal(inputs, b, recording, quota, id);
@@ -192,6 +204,9 @@ public:
         assert(!Program::prepareOriginal(forgedInputs, b, quota, diagnostic));
         is(diagnostic, "RHI-ORIGINAL-INPUTS-OWNER");
         is(program->compareOriginalInputs(forgedInputs), "RHI-ORIGINAL-STREAM-INPUTS");
+        is(Program::validateOriginalInputs(program, forgedInputs), "RHI-ORIGINAL-STREAM-INPUTS");
+        is(Program::validateOriginalInputs(forged, inputs), "RHI-ORIGINAL-STREAM-OWNER");
+        assert(!Program::validateOriginalInputs(program, inputs));
         forgedInputs.reset();
         is(program->compareOriginalInputs({}), "RHI-ORIGINAL-STREAM-INPUTS");
         for (const auto& alias :

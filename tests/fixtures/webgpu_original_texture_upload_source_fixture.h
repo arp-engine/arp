@@ -1,5 +1,5 @@
 #pragma once
-#include "rhi/backends/webgpu/webgpu_original_texture_upload_copy_validation.h"
+#include "rhi/backends/webgpu/webgpu_native_original_texture_upload_lowering.h"
 #include "rhi/backends/webgpu/webgpu_original_texture_upload_transaction.h"
 #include "rhi/backends/webgpu/webgpu_upload_preparation.h"
 #include "texture_readback_owned_preparation_fixture.h"
@@ -2925,7 +2925,8 @@ private:
         d.memory = MemoryUsage::GpuToCpu;
         d.initialState = ResourceState::CopyDst;
         auto competitor = createWebGpuRhiBuffer(
-            s->bufferSource()->reservedResourceId(), d, a, {true, true}, c.authoring.registry);
+            s->bufferSource()->reservedResourceId(), d, a, {true, true}, c.authoring.registry)
+                              .takeValue();
         assert(competitor);
         c.authoring.registry->registerBuffer(*competitor);
         EM_ASM({
@@ -2976,7 +2977,8 @@ private:
         d.usage = ResourceUsage::CopyDst;
         d.memory = MemoryUsage::GpuToCpu;
         d.initialState = ResourceState::CopyDst;
-        auto replacement = createWebGpuRhiBuffer(id, d, a, {true, true}, c.authoring.registry);
+        auto replacement =
+            createWebGpuRhiBuffer(id, d, a, {true, true}, c.authoring.registry).takeValue();
         assert(replacement);
         c.authoring.registry->registerBuffer(*replacement);
         assert(s->validate());

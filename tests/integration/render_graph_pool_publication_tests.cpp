@@ -1,3 +1,4 @@
+#include "tests/fixtures/validator_completion.h"
 #include "renderer/render_graph/frame_graph_resource_pool.h"
 #include "rhi/backends/null/null_backend.h"
 
@@ -25,14 +26,15 @@ AliasedFixture makeAliasedFixture(arp::rhi::GpuDevice& device,
         {}};
     result.group.heaps.reserve(1u);
     result.group.textures.reserve(count);
-    const auto requirements = device.queryTexturePlacementRequirements(desc);
-    auto heap = device.createMemoryHeap(
+    const auto requirements = device.queryTexturePlacementRequirements(desc).takeValue();
+    auto heapCreation = device.createMemoryHeap(
         requirements.sizeBytes, requirements.alignmentBytes, rhi::MemoryUsage::Transient);
+    auto heap = heapCreation ? std::move(heapCreation).takeValue() : nullptr;
     assert(heap);
     result.layout.heapSizes.push_back(requirements.sizeBytes);
     result.layout.heapAlignments.push_back(requirements.alignmentBytes);
     for (unsigned i = 0u; i < count; ++i) {
-        auto placed = device.createPlacedTexture(desc, *heap, 0u);
+        auto placed = device.createPlacedTexture(desc, *heap, 0u).takeValue();
         assert(placed);
         result.layout.textureDescs.push_back(desc);
         result.layout.textureHeapIndices.push_back(0u);
@@ -65,7 +67,7 @@ void aliasEvictionPreservesAllocatorIdentity()
     auto first = makeAliasedFixture(*device, desc, &firstResource, 1u);
     auto second = makeAliasedFixture(*device, desc, &secondResource, 2u);
     const auto secondData = second.group.textures.data();
-    auto fence = core::shareUnique(device->createFence());
+    auto fence = core::makeShared<arp::tests::ValidatorCompletion>();
     assert(fence);
     fence->signal();
     pool.releaseDeferredAliasedGroup(std::move(first.group), std::move(first.layout), fence);
@@ -119,12 +121,12 @@ void mixed_publication_preserves_failed_suffix()
         rhi::ResourceCacheAccounting::requireLogicalBytes(device->backend(), thirdDesc);
     const auto total = 2u * firstBytes + secondBytes + thirdBytes;
     pool.configureForCompiledGraph(total, 4u);
-    pool.releaseTexture(device->createTexture(firstDesc));
-    pool.releaseTexture(device->createTexture(firstDesc));
+    pool.releaseTexture(device->createTexture(firstDesc).takeValue());
+    pool.releaseTexture(device->createTexture(firstDesc).takeValue());
     auto first = pool.acquireTexture(firstDesc);
     auto second = pool.acquireTexture(secondDesc);
     auto third = pool.acquireTexture(thirdDesc);
-    auto fence = core::shareUnique(device->createFence());
+    auto fence = core::makeShared<arp::tests::ValidatorCompletion>();
     assert(first && second && third && fence);
     pool.releaseDeferred(std::move(first), fence);
     pool.releaseDeferred(std::move(second), fence);
@@ -177,8 +179,8 @@ int main(int argc, char** argv)
     auto device = rhi::createNullDevice();
     render_graph::FrameGraphResourcePool pool(*device);
     pool.configureForCompiledGraph(128u, 1u);
-    auto fence = core::shareUnique(device->createFence());
-    assert(fence && !fence->isSignaled());
+    auto fence = core::makeShared<arp::tests::ValidatorCompletion>();
+    assert(fence && !fence->completed());
     rhi::TextureDesc desc;
     desc.extent = {8u, 4u, 1u};
     desc.format = rhi::TextureFormat::Rgba8Unorm;
@@ -195,10 +197,10 @@ int main(int argc, char** argv)
         rhi::BufferDesc bufferDesc;
         bufferDesc.sizeBytes = 128u;
         bufferDesc.usage = rhi::ResourceUsage::StorageBuffer;
-        buffer = device->createBuffer(bufferDesc);
+        buffer = device->createBuffer(bufferDesc).takeValue();
         assert(buffer);
     } else {
-        texture = device->createTexture(desc);
+        texture = device->createTexture(desc).takeValue();
         assert(texture);
     }
     if (recycle) {

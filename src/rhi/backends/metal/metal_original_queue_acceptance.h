@@ -1,6 +1,6 @@
 #pragma once
 
-#include "rhi/frontend/resource_device_lifetime.h"
+#include "rhi/frontend/resource/resource_device_lifetime.h"
 
 namespace arp::rhi {
 class OriginalCommandStreamProgram;
@@ -35,7 +35,7 @@ public:
 
 private:
     std::weak_ptr<const MetalOriginalQueueAcceptance> self_;
-    rhi::OriginalDeviceLifetime::Ticket device_;
+    rhi::OriginalDeviceLifetimeTicket device_;
     std::shared_ptr<void> queue_;
     std::weak_ptr<MetalRhiResourceRegistry> registry_;
     std::weak_ptr<const rhi::OriginalCommandStreamProgram> program_;

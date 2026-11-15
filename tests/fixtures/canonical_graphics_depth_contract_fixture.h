@@ -1,5 +1,6 @@
 #pragma once
-#include "rhi/frontend/command_sources.h"
+#include "rhi/frontend/command/command_sources.h"
+#include "rhi/frontend/resource/completed_depth_texture_source.h"
 #include "rhi/semantics/bindless_original_execution_lowering.h"
 
 #include <cassert>
@@ -78,7 +79,7 @@ public:
             assert(Contract::canonicalGraphicsDepthProfileDiagnostic(invalid, 2u, true, true));
         }
         for (const auto backend :
-            {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGPU, Backend::WebGL}) {
+            {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGL}) {
             const auto decision =
                 semantics::OriginalBindlessRootNativeClosureLowering::lowering(backend, 19u);
             assert(decision.contractVersion == 19u
@@ -89,8 +90,11 @@ public:
             const auto input = OriginalCompletedDepthReadInputContract::lowering(backend, 1u);
             assert(input.nativeInputValidationAvailable == (backend == Backend::WebGPU)
                 && !input.executionAvailable);
-            assert(!semantics::OriginalBindlessRootNativeClosureLowering::lowering(backend, 21u)
-                    .nativeCorrespondenceAvailable);
+            const auto produced =
+                semantics::OriginalBindlessRootNativeClosureLowering::lowering(backend, 21u);
+            assert(produced.nativeCorrespondenceAvailable
+                == (backend == Backend::Vulkan || backend == Backend::Metal));
+            assert(!produced.executionAvailable);
         }
         // Ordinary native depth and canonical color profiles retain their own
         // plan/budget gates; the new closure is never an execution request.

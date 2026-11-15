@@ -77,7 +77,7 @@ int main()
     test::OriginalGeneralFiniteGraphicsContentContractFixture::verify();
     test::OriginalGeneralFiniteGraphicsSourceFixture::verifyActual(
         [&] {
-            return rhi_webgpu::createWebGpuRhiDevice(desc);
+            return rhi_webgpu::createWebGpuRhiDevice(desc).takeValue();
         },
         readOnly,
         whole,

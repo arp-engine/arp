@@ -3,9 +3,9 @@
 #include "3d/scene_3d.h"
 #include "animation/animation.h"
 #include "input/input.h"
-#include "renderer/scene_runtime_frame.h"
 #include "renderer/scene_runtime_frame_rhi_planner.h"
 #include "scene/camera.h"
+#include "scene/presentation/scene_runtime_metadata.h"
 #include "scene/scene.h"
 #include "ui/ui.h"
 

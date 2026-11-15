@@ -1,7 +1,7 @@
 #pragma once
 #include "original_typed_cold_admission_fixture.h"
 #include "rhi/backends/webgpu/webgpu_original_typed_issuer_preparation.h"
-#include "rhi/frontend/command_recording.h"
+#include "rhi/frontend/command/command_recording.h"
 #if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)                                             \
     && defined(WGPU_POP_ERROR_SCOPE_CALLBACK_INFO_INIT)
 #include "webgpu_async_wait_fixture.h"

@@ -5,7 +5,7 @@ namespace arp::rhi_webgpu {
 // Only the common recorder consumes exact original decisions into its encoder.
 class WebGpuNativeOriginalTextureReadbackLowering final {
     friend class WebGpuOrdinaryRecording;
-    friend class WebGpuConformanceClearFrame;
+
 #if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
     static const char* emit(WGPUCommandEncoder encoder,
         const std::shared_ptr<const WebGpuOriginalTextureReadbackCopies>& copies,

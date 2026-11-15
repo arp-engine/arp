@@ -8,9 +8,10 @@
 #include "rhi/backends/webgpu/webgpu_backend_objects.h"
 #include "rhi/backends/webgpu/webgpu_canonical_native_closure.h"
 #include "rhi/backends/webgpu/webgpu_native_payloads.h"
-#include "rhi/frontend/command_state.h"
-#include "rhi/frontend/command_usage_projection.h"
-#include "rhi/frontend/descriptor_table_publication.h"
+#include "rhi/frontend/command/command_state.h"
+#include "rhi/frontend/command/command_usage_projection.h"
+#include "rhi/frontend/descriptor/descriptor_table_publication.h"
+#include "rhi/frontend/pipeline/pipeline_creation_authority.h"
 #include "webgpu_async_wait_fixture.h"
 
 namespace arp::test {
@@ -1646,7 +1647,7 @@ public:
         rhi::DescriptorArenaDesc ad;
         ad.maxSets = 1u;
         ad.maxDescriptors = 3u;
-        auto arena = core::shareUnique(device->createDescriptorArena(ad));
+        auto arena = core::shareUnique(device->createDescriptorArena(ad).takeValue());
         assert(arena);
         rhi::DescriptorTableDesc td;
         td.label = "Inputs";
@@ -1654,7 +1655,7 @@ public:
         td.stages = rhi::ShaderStage::Compute;
         td.depthTexture = true;
         td.textureViewDimensionConstrained = true;
-        auto table = arena->allocateDescriptorTable(td);
+        auto table = arena->allocateDescriptorTable(td).takeValue();
         assert(table);
         const auto revision = table->contentRevision();
         const auto allocations = core::defaultCpuAllocator().stats().allocationCount;
@@ -1711,15 +1712,18 @@ public:
             core::UniquePtr<rhi::GpuTextureView> view;
             {
                 core::CpuMemoryQuotaScope scope(sourceQuota);
-                parent = contentCells
+                auto parentCreation = contentCells
                     ? device.createOriginalContentTexture(
-                          td, {2u, true, 1u, 1u, 1008u, 16u, bytes, 9u}, contentQuota, id)
+                          td, {2u, true, 1u, 1u, 1008u, 16u, bytes, 9u}, contentQuota)
+
                     : device.createTexture(td);
+                parent = parentCreation ? std::move(parentCreation).takeValue()
+                                        : core::UniquePtr<rhi::GpuTexture>{};
                 if (!parent)
                     std::fprintf(stderr,
                         "depth-table parent registration: %.*s\n",
-                        int(device.lastOriginalResourceRegistrationDiagnostic().size()),
-                        device.lastOriginalResourceRegistrationDiagnostic().data());
+                        int(parentCreation.status().diagnosticIdView().size()),
+                        parentCreation.status().diagnosticIdView().data());
                 assert(parent);
                 rhi::TextureViewDesc vd;
                 vd.label = "Original Table depth view";
@@ -1728,7 +1732,7 @@ public:
                 vd.aspect = rhi::TextureAspect::Depth;
                 vd.baseMipLevel = i;
                 vd.baseArrayLayer = i;
-                view = device.createTextureView(*parent, vd);
+                view = device.createTextureView(*parent, vd).takeValue();
                 assert(view);
             }
             assert(!device.validateOriginalResourceRegistration(*parent)
@@ -1757,7 +1761,8 @@ public:
                 core::UniquePtr<rhi::GpuTextureView> attachment;
                 {
                     core::CpuMemoryQuotaScope scope(sourceQuota);
-                    attachment = device.createTextureView(*parentLease->originalObject(), vd);
+                    attachment =
+                        device.createTextureView(*parentLease->originalObject(), vd).takeValue();
                 }
                 assert(attachment && !device.validateOriginalResourceRegistration(*attachment));
                 auto lease = rhi::OriginalCommandTextureViewLease::prepareOriginal(
@@ -1912,17 +1917,18 @@ public:
             {
                 core::CpuMemoryQuotaScope scope(sourceQuota);
                 parent = contentCells
-                    ? device.createOriginalContentTexture(td,
-                          {2u, true, 1u, 1u, retainedReadback ? 64u : 32u, 16u, bytes, 1u},
-                          contentQuota,
-                          id)
-                    : device.createTexture(td);
+                    ? device
+                          .createOriginalContentTexture(td,
+                              {2u, true, 1u, 1u, retainedReadback ? 64u : 32u, 16u, bytes, 1u},
+                              contentQuota)
+                          .takeValue()
+                    : device.createTexture(td).takeValue();
                 assert(parent);
                 rhi::TextureViewDesc vd;
                 vd.label = "Original Table positional attachment";
                 vd.format = td.format;
                 vd.usage = rhi::TextureUsage::RenderAttachment;
-                view = device.createTextureView(*parent, vd);
+                view = device.createTextureView(*parent, vd).takeValue();
                 assert(view);
             }
             const auto parentLease = rhi::OriginalCommandTextureLease::prepareOriginal(
@@ -1949,7 +1955,7 @@ public:
                 core::UniquePtr<rhi::GpuBuffer> object;
                 {
                     core::CpuMemoryQuotaScope scope(sourceQuota);
-                    object = device.createBuffer(bd);
+                    object = device.createBuffer(bd).takeValue();
                 }
                 auto destination = rhi::OriginalCommandBufferLease::prepareOriginal(
                     object, leaseBudget, sourceQuota, id);

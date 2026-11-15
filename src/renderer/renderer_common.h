@@ -203,18 +203,23 @@ inline rhi::RenderPipelineDesc makeRenderPipelineDesc(const std::pmr::string& la
     return desc;
 }
 
-inline RendererResult submitEncodedFrame(
-    rhi::GpuDevice& device, arp::core::UniquePtr<rhi::CommandEncoder> encoder)
+inline RendererResult submitEncodedFrame(rhi::GpuDevice& device,
+    arp::core::UniquePtr<rhi::CommandEncoder> encoder,
+    core::SharedPtr<const rhi::GpuCompletion>* completion = nullptr)
 {
     if (!encoder) {
         return RendererResult{false, "RHI command encoder creation failed"};
     }
     auto commandBuffer = encoder->finish();
     if (!commandBuffer) {
-        return RendererResult{false, encoder->lastValidation().diagnostics};
+        return RendererResult{false,
+            arp::core::pmr::String(
+                commandBuffer.status().diagnosticIdView(), &arp::core::defaultCpuMemoryResource())};
     }
-    const auto submitted = device.queue().submit(*commandBuffer);
-    return RendererResult{submitted.success, submitted.diagnostics};
+    const auto submitted = device.queue().submit(*commandBuffer.value());
+    if (completion && submitted.accepted())
+        *completion = submitted.completion();
+    return RendererResult{submitted.success, core::pmr::String(submitted.diagnostics)};
 }
 
 } // namespace detail

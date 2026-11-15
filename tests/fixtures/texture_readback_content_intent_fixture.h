@@ -1,6 +1,6 @@
 #pragma once
 #include "core/memory/cpu_allocator.h"
-#include "rhi/frontend/transfer_readback_content_intent.h"
+#include "rhi/frontend/transfer/transfer_readback_content_intent.h"
 
 #include <cassert>
 #include <cstdio>

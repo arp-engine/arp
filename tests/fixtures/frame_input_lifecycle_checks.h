@@ -89,7 +89,7 @@ inline void verifyFrameInputLifecycle(
         return true;
     });
     assert(restored.success && swapchain.isFrameAcquired(restored));
-    assert(swapchain.present(restored).success);
+    assert(swapchain.discardFrame(restored).success);
     assert(!swapchain.isFrameAcquired(restored));
     std::puts("Frame input lifecycle: loss/resize/reconfigure invalidation, cancel, recovery PASS");
 }

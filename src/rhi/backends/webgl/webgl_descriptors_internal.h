@@ -1,6 +1,6 @@
 #pragma once
 #include "rhi/backends/webgl/webgl_resources_internal.h"
-#include "rhi/frontend/descriptor_state_copy.h"
+#include "rhi/frontend/descriptor/descriptor_state_copy.h"
 #include "rhi/semantics/webgl_descriptor_creation.h"
 
 namespace arp::rhi::webgl {

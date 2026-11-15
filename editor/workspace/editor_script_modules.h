@@ -21,7 +21,7 @@ public:
         ProjectScriptModule declaration;
         core::pmr::String source;
         core::pmr::Vector<Import> imports;
-        core::SharedPtr<scriptvm::ScriptComponentModule> module;
+        core::SharedPtr<script::ScriptComponentModule> module;
     };
 
     // Caller supplies an actual prepared domain registry. No filesystem import
@@ -30,7 +30,7 @@ public:
     // sessions/components. Retaining exports does not retain their Scene owner.
     static bool prepare(const std::filesystem::path& root,
         const ProjectManifest&,
-        scriptvm::ModuleRegistry&,
+        script::ModuleRegistry&,
         core::SharedPtr<const EditorScriptModules>& destination,
         core::pmr::String& diagnostic);
 
@@ -38,7 +38,7 @@ public:
         core::io::FileService&,
         std::uint64_t currentEpoch,
         const ProjectManifest&,
-        scriptvm::ModuleRegistry&,
+        script::ModuleRegistry&,
         core::SharedPtr<const EditorScriptModules>& destination,
         core::pmr::String& diagnostic);
 
@@ -46,7 +46,7 @@ public:
 
     const core::pmr::Vector<ProjectInputBinding>& sources() const noexcept { return sources_; }
 
-    scriptvm::ScriptComponentModule* find(const scriptvm::ScriptComponentIdentity&) const noexcept;
+    script::ScriptComponentModule* find(const script::ScriptComponentIdentity&) const noexcept;
     // Retained declaration comparison only; source freshness is a separate cold
     // admission. Reuse the Project codec for every module and budget field.
     bool matchesManifest(const ProjectManifest&) const;
@@ -61,7 +61,7 @@ private:
         const ProjectScriptModule&, core::pmr::String&, ProjectInputSnapshot&, core::pmr::String&)>;
     using SourceVerifier = core::Callback<bool(core::pmr::String&)>;
     static bool prepareUsing(const ProjectManifest&,
-        scriptvm::ModuleRegistry&,
+        script::ModuleRegistry&,
         core::SharedPtr<const EditorScriptModules>&,
         core::pmr::String&,
         ProjectInputSnapshot&,

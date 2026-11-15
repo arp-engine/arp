@@ -2,7 +2,7 @@
 #include "cpu_quota_factory_fixture.h"
 #include "original_descriptor_buffer_binding_fixture.h"
 #include "rhi/backends/webgpu/webgpu_native_payloads.h"
-#include "rhi/frontend/descriptor_validation.h"
+#include "rhi/frontend/descriptor/descriptor_validation.h"
 
 namespace arp::test {
 class OriginalDescriptorNativeIdentityFixture final {
@@ -78,7 +78,10 @@ public:
         const std::shared_ptr<rhi_webgpu::WebGpuNativeDescriptorGroupPayload>& payload,
         Reject&& reject)
     {
-        assert(payload && payload->group && payload->layout && !payload->bindings.empty());
+        assert(payload && payload->group && payload->layout
+            && !const_cast<core::pmr::Vector<rhi_webgpu::WebGpuNativeDescriptorBindingPayload>&>(
+                payload->bindingPayloads())
+                .empty());
         const auto g = payload->group;
         const auto l = payload->layout;
         payload->group = nullptr;
@@ -106,15 +109,16 @@ public:
         ++payload->shaderPackageHash;
         reject();
         --payload->shaderPackageHash;
-        ++payload->dynamicOffsetCount;
+        ++const_cast<std::uint32_t&>(payload->dynamicCount());
         reject();
-        --payload->dynamicOffsetCount;
-        if (!payload->dynamicOffsetBindings.empty()) {
-            ++payload->dynamicOffsetBindings[0];
+        --const_cast<std::uint32_t&>(payload->dynamicCount());
+        if (!const_cast<core::pmr::Vector<std::uint32_t>&>(payload->dynamicBindings()).empty()) {
+            ++const_cast<core::pmr::Vector<std::uint32_t>&>(payload->dynamicBindings())[0];
             reject();
-            --payload->dynamicOffsetBindings[0];
+            --const_cast<core::pmr::Vector<std::uint32_t>&>(payload->dynamicBindings())[0];
         }
-        auto& b = payload->bindings[0];
+        auto& b = const_cast<core::pmr::Vector<rhi_webgpu::WebGpuNativeDescriptorBindingPayload>&>(
+            payload->bindingPayloads())[0];
         const auto resource = b.write.resource;
         b.write.resource = {};
         reject();
@@ -152,7 +156,10 @@ public:
         Diagnose&& diagnose,
         bool report = true)
     {
-        assert(payload && payload->group && payload->layout && !payload->bindings.empty());
+        assert(payload && payload->group && payload->layout
+            && !const_cast<core::pmr::Vector<rhi_webgpu::WebGpuNativeDescriptorBindingPayload>&>(
+                payload->bindingPayloads())
+                .empty());
         assert(!payload->diagnoseOriginalNativeIdentity(finite) && !diagnose());
         OriginalDescriptorBufferBindingFixture::verifyNoHotQueries([&] {
             assert(!CpuQuotaFactoryFixture::verifyHotNoAllocation(

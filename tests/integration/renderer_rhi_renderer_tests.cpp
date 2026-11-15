@@ -486,13 +486,14 @@ void rhi_scene_renderer_records_scene_plan_through_abstract_rhi()
 
     arp::core::Camera camera;
     camera.setPerspective(60.0f, 16.0f / 9.0f, 0.1f, 1000.0f);
-    const auto scene = arp::renderer::SceneConstants::fromCamera(camera);
+    const auto scene = arp::renderer::SceneConstants::fromCameraValues(
+        camera.position, camera.nearPlane, camera.farPlane);
     arp::rhi::Texture frameColor{
         "ProvidedBackbuffer",
         {640, 360},
         arp::rhi::ResourceState::Present,
         arp::rhi::TextureFormat::Bgra8Unorm,
-        arp::rhi::TextureUsage::ColorAttachment,
+        arp::rhi::TextureUsage::RenderAttachment,
         1,
     };
     arp::rhi::DepthTargetView depthView{
@@ -548,13 +549,14 @@ void rhi_scene_renderer_records_pika_runtime_pass_pipelines()
 
     arp::core::Camera camera;
     camera.setPerspective(60.0f, 16.0f / 9.0f, 0.1f, 1000.0f);
-    const auto scene = arp::renderer::SceneConstants::fromCamera(camera);
+    const auto scene = arp::renderer::SceneConstants::fromCameraValues(
+        camera.position, camera.nearPlane, camera.farPlane);
     arp::rhi::Texture frameColor{
         "ProvidedPikaBackbuffer",
         {640, 360},
         arp::rhi::ResourceState::Present,
         arp::rhi::TextureFormat::Bgra8Unorm,
-        arp::rhi::TextureUsage::ColorAttachment,
+        arp::rhi::TextureUsage::RenderAttachment,
         1,
     };
     arp::rhi::Texture frameDepth{
@@ -615,13 +617,14 @@ void rhi_scene_renderer_records_gi_compute_when_enabled()
 
     arp::core::Camera camera;
     camera.setPerspective(60.0f, 16.0f / 9.0f, 0.1f, 1000.0f);
-    const auto scene = arp::renderer::SceneConstants::fromCamera(camera);
+    const auto scene = arp::renderer::SceneConstants::fromCameraValues(
+        camera.position, camera.nearPlane, camera.farPlane);
     arp::rhi::Texture frameColor{
         "ProvidedGiBackbuffer",
         {640, 360},
         arp::rhi::ResourceState::Present,
         arp::rhi::TextureFormat::Bgra8Unorm,
-        arp::rhi::TextureUsage::ColorAttachment,
+        arp::rhi::TextureUsage::RenderAttachment,
         1,
     };
     arp::rhi::Texture frameDepth{
@@ -691,7 +694,8 @@ void rhi_scene_renderer_uploads_shadow_params_from_render_settings()
 
     arp::core::Camera camera;
     camera.setPerspective(60.0f, 16.0f / 9.0f, 0.1f, 1000.0f);
-    const auto scene = arp::renderer::SceneConstants::fromCamera(camera);
+    const auto scene = arp::renderer::SceneConstants::fromCameraValues(
+        camera.position, camera.nearPlane, camera.farPlane);
     auto settings = arp::samples::stylized::StylizedSceneRenderSettings{};
     settings.shadowsEnabled = true;
     settings.shadowCascades = arp::samples::stylized::ShadowCascadeSet::forCamera(
@@ -704,7 +708,7 @@ void rhi_scene_renderer_uploads_shadow_params_from_render_settings()
         {640, 360},
         arp::rhi::ResourceState::Present,
         arp::rhi::TextureFormat::Bgra8Unorm,
-        arp::rhi::TextureUsage::ColorAttachment,
+        arp::rhi::TextureUsage::RenderAttachment,
         1,
     };
     arp::rhi::Texture frameDepth{
@@ -798,13 +802,14 @@ void rhi_scene_renderer_uploads_and_binds_material_textures_by_slot()
     materials.slots.push_back(testCharacterMaterialSlot(20));
     arp::core::Camera camera;
     camera.setPerspective(60.0f, 16.0f / 9.0f, 0.1f, 1000.0f);
-    const auto scene = arp::renderer::SceneConstants::fromCamera(camera);
+    const auto scene = arp::renderer::SceneConstants::fromCameraValues(
+        camera.position, camera.nearPlane, camera.farPlane);
     arp::rhi::Texture frameColor{
         "ProvidedMaterialBackbuffer",
         {640, 360},
         arp::rhi::ResourceState::Present,
         arp::rhi::TextureFormat::Bgra8Unorm,
-        arp::rhi::TextureUsage::ColorAttachment,
+        arp::rhi::TextureUsage::RenderAttachment,
         1,
     };
 
@@ -941,13 +946,14 @@ void rhi_scene_renderer_uploads_pika_material_textures_by_slot()
     assert(mesh.success);
     arp::core::Camera camera;
     camera.setPerspective(60.0f, 16.0f / 9.0f, 0.1f, 1000.0f);
-    const auto scene = arp::renderer::SceneConstants::fromCamera(camera);
+    const auto scene = arp::renderer::SceneConstants::fromCameraValues(
+        camera.position, camera.nearPlane, camera.farPlane);
     arp::rhi::Texture frameColor{
         "ProvidedPikaTextureBackbuffer",
         {640, 360},
         arp::rhi::ResourceState::Present,
         arp::rhi::TextureFormat::Bgra8Unorm,
-        arp::rhi::TextureUsage::ColorAttachment,
+        arp::rhi::TextureUsage::RenderAttachment,
         1,
     };
 
@@ -1042,7 +1048,7 @@ void rhi_gui_renderer_records_gui_plan_through_abstract_rhi()
         {640, 360},
         arp::rhi::ResourceState::Present,
         arp::rhi::TextureFormat::Bgra8Unorm,
-        arp::rhi::TextureUsage::ColorAttachment,
+        arp::rhi::TextureUsage::RenderAttachment,
         1,
     };
     const auto drawn = renderer.drawFrame(testFrameContext(&frameColor), DrawData);
@@ -1058,55 +1064,8 @@ void rhi_gui_renderer_records_gui_plan_through_abstract_rhi()
     assert(device.stats.lastDrawVertexCount == 6);
 }
 
-void rhi_particle_renderer_records_particle_plan_through_abstract_rhi()
-{
-    CountingDevice device;
-    arp::renderer::ParticleRenderer renderer(device);
-    const auto created = renderer.create(arp::renderer::ParticleRendererDesc{
-        writeShaderFixture("rhi_particle_renderer_test_shader.bin"),
-        arp::rhi::TextureFormat::Bgra8Unorm,
-        {640, 360},
-        64,
-    });
-    assert(created.success);
-    assert(device.stats.shaderCreates == 1);
-    assert(device.stats.graphicsPipelineCreates == 1);
-    assert(renderer.graphicsPipeline());
-    assert(renderer.graphicsPipeline()->alphaBlendEnabled());
-
-    std::pmr::vector<arp::renderer::ParticleInstance> particles;
-    arp::renderer::ParticleInstance particle;
-    particle.position = {0.0f, 1.0f, 2.0f};
-    particle.color = {1.0f, 0.6f, 0.2f, 0.8f};
-    particle.size = 0.5f;
-    particle.lifetimeSeconds = 1.0f;
-    particles.push_back(particle);
-
-    arp::core::Camera camera;
-    camera.setPerspective(60.0f, 16.0f / 9.0f, 0.1f, 1000.0f);
-    const auto scene = arp::renderer::SceneConstants::fromCamera(camera);
-    arp::rhi::Texture frameColor{
-        "ProvidedParticleBackbuffer",
-        {640, 360},
-        arp::rhi::ResourceState::Present,
-        arp::rhi::TextureFormat::Bgra8Unorm,
-        arp::rhi::TextureUsage::ColorAttachment,
-        1,
-    };
-
-    const auto drawn = renderer.drawFrame(testFrameContext(&frameColor), particles, scene);
-
-    assert(drawn.success);
-    assert(device.stats.bufferCreates == 1);
-    assert(device.stats.commandListCreates == 1);
-    assert(device.stats.submitCalls == 1);
-    assert(device.stats.renderPassBegins == 1);
-    assert(device.stats.graphicsPipelineBinds == 1);
-    assert(device.stats.vertexBufferBinds == 1);
-    assert(device.stats.pushConstantCalls == 1);
-    assert(device.stats.drawCalls == 1);
-    assert(device.stats.lastDrawVertexCount == 6);
-}
+// Particle recording coverage migrated to the real Null prepared-only smoke
+// and particle_scene_draw_input contract/hidden-frame tests.
 
 void rhi_fxaa_renderer_records_postprocess_through_abstract_rhi()
 {
@@ -1131,7 +1090,7 @@ void rhi_fxaa_renderer_records_postprocess_through_abstract_rhi()
         {640, 360},
         arp::rhi::ResourceState::ColorAttachment,
         arp::rhi::TextureFormat::Bgra8Unorm,
-        arp::rhi::TextureUsage::ColorAttachment | arp::rhi::TextureUsage::Sampled,
+        arp::rhi::TextureUsage::RenderAttachment | arp::rhi::TextureUsage::Sampled,
         1,
     };
     arp::rhi::Texture frameColor{
@@ -1139,7 +1098,7 @@ void rhi_fxaa_renderer_records_postprocess_through_abstract_rhi()
         {640, 360},
         arp::rhi::ResourceState::Present,
         arp::rhi::TextureFormat::Bgra8Unorm,
-        arp::rhi::TextureUsage::ColorAttachment,
+        arp::rhi::TextureUsage::RenderAttachment,
         1,
     };
 
@@ -1179,9 +1138,7 @@ int main()
     rhi_scene_renderer_uploads_pika_material_textures_by_slot();
     rhi_scene_renderer_reuses_duplicate_material_texture_sources();
     rhi_gui_renderer_records_gui_plan_through_abstract_rhi();
-    rhi_particle_renderer_records_particle_plan_through_abstract_rhi();
     rhi_particle_draw_plan_set_groups_by_visual_family();
-    rhi_particle_renderer_selects_correct_pipeline_per_family();
     rhi_fxaa_renderer_records_postprocess_through_abstract_rhi();
     return 0;
 }

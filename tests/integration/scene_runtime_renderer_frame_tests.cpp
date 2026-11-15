@@ -1,7 +1,7 @@
 #include "2d/scene_2d.h"
 #include "3d/scene_3d.h"
-#include "renderer/scene_runtime_frame.h"
 #include "scene/camera.h"
+#include "scene/presentation/scene_runtime_metadata.h"
 #include "scene/scene.h"
 #include "ui/ui.h"
 

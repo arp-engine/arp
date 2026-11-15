@@ -1,8 +1,8 @@
 #pragma once
 
 #include "rhi/backends/metal/metal_native_features.h"
-#include "rhi/frontend/bindless_image_and_indirect_validation.h"
-#include "rhi/frontend/bindless_shader_package.h"
+#include "rhi/frontend/bindless/bindless_image_and_indirect_validation.h"
+#include "rhi/frontend/bindless/bindless_shader_package.h"
 #include "rhi/semantics/bindless_completed_image_lowering.h"
 #include "rhi/semantics/bindless_fragment_store_lowering.h"
 #include "rhi/semantics/bindless_ordinary_color_domain.h"

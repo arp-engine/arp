@@ -1,5 +1,6 @@
 #pragma once
 
+#include "rhi/frontend/resource/resource_loss_validation.h"
 #include "rhi/gpu_device.h"
 
 #include <cassert>

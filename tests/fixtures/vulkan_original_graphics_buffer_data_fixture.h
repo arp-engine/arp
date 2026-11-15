@@ -1,7 +1,7 @@
 #pragma once
 #include "original_mixed_depth_storage_plan_fixture.h"
 #include "rhi/backends/vulkan/vulkan_native_resources.h"
-#include "rhi/frontend/command_sources.h"
+#include "rhi/frontend/command/command_sources.h"
 
 #include <array>
 #include <cstring>

@@ -1,74 +1,53 @@
 #include "core/hash/sha256.h"
 #include "core/io/file_io.h"
-#include "rhi/backends/webgpu/webgpu_original_canvas.h"
-#include "rhi/conformance/clear_execution.h"
+#include "rhi/backends/webgpu/webgpu_native_runtime.h"
 #include "rhi/conformance/clear_workload.h"
 #include "rhi/conformance/matrix.h"
-#include "rhi/frontend/resource_texture_resource_layout.h"
+#include "rhi/frontend/resource/resource_texture_resource_layout.h"
+#include "rhi/semantics/command_lowering.h"
 #include "rhi/semantics/conformance_evidence_admission.h"
 
 #include <cassert>
 #include <cstring>
-#include <type_traits>
+#include <string_view>
 
 using namespace arp;
 
 int main()
 {
-    static_assert(!std::is_default_constructible_v<rhi_webgpu::WebGpuOriginalCanvas>);
-    static_assert(!std::is_copy_constructible_v<rhi_webgpu::WebGpuOriginalCanvas>);
     rhi::SwapchainDesc surface;
     surface.extent = {48, 32};
     surface.format = rhi::TextureFormat::Bgra8Unorm;
-    const auto canvas = rhi_webgpu::WebGpuCanvasTextureContract::describe(surface);
+    const auto canvas = rhi_webgpu::WebGpuNativeSwapchainPayload::describeTexture(surface);
     assert(canvas.extent.width == 48 && canvas.extent.height == 32 && canvas.extent.depth == 1);
     assert(canvas.format == surface.format && canvas.initialState == rhi::ResourceState::Undefined);
     assert(canvas.usage == (rhi::TextureUsage::RenderAttachment | rhi::TextureUsage::CopySrc));
     assert((canvas.usage & rhi::TextureUsage::CopyDst) == rhi::TextureUsage::None);
+    assert(canvas.memory == rhi::MemoryUsage::GpuOnly);
+    assert(canvas.mipLevelCount == 1 && canvas.arrayLayerCount == 1 && canvas.sampleCount == 1);
+    assert(!canvas.cubeCompatible);
     assert(rhi::TextureResourceLayout::capture(canvas).matches(canvas));
-    static_assert(!std::is_default_constructible_v<rhi::OriginalConformanceRun>);
-    static_assert(!std::is_copy_constructible_v<rhi::OriginalConformanceRun>);
-    static_assert(!std::is_move_constructible_v<rhi::OriginalConformanceRun>);
-    const auto absent = rhi::RhiConformanceRunner::auditOriginal(nullptr);
-    assert(!absent.originalOutputValidated && !absent.productionReady && absent.diagnostic);
-    rhi::OriginalConformanceRequest observation{1, 3, true, 4096 * 4 * 3, 256 * 1024};
-    assert(!rhi::OriginalConformanceContract::validate(observation));
-    rhi::ConformanceClearExecutionRequest native{observation, 1024 * 1024, 5000000000};
-    assert(!rhi::ConformanceClearExecutionContract::validate(native));
-    auto invalidNative = native;
-    invalidNative.maxNativeReadbackBytes = 0;
-    assert(rhi::ConformanceClearExecutionContract::validate(invalidNative));
-    invalidNative = native;
-    invalidNative.completionTimeoutNanoseconds = 0;
-    assert(rhi::ConformanceClearExecutionContract::validate(invalidNative));
-    invalidNative.completionTimeoutNanoseconds = UINT64_MAX;
-    assert(rhi::ConformanceClearExecutionContract::validate(invalidNative));
+    // The clear runner selects an existing public profile explicitly. Pure
+    // decisions here are not native execution/output evidence.
+    rhi::PrototypeCommandBatchBudget recording{
+        3u, true, 4u, 1024u * 1024u, 1024u * 1024u, 5000000000u};
+    assert(!rhi::PrototypeCommandBatchContract::validate(recording));
+    auto denied = recording;
+    denied.optIn = false;
+    assert(std::string_view(rhi::PrototypeCommandBatchContract::validate(denied))
+        == "RHI-PROTOTYPE-BATCH-OPT-IN");
+    denied = recording;
+    denied.maxRetainedGpuBytes = 0u;
+    assert(rhi::PrototypeCommandBatchContract::validate(denied));
+    denied = recording;
+    denied.timeoutNanoseconds = UINT64_MAX;
+    assert(rhi::PrototypeCommandBatchContract::validate(denied));
     for (const auto backend : {rhi::Backend::Null,
+             rhi::Backend::Vulkan,
              rhi::Backend::Metal,
-             rhi::Backend::WebGL,
-             static_cast<rhi::Backend>(255)})
-        assert(rhi::ConformanceClearExecutionContract::loweringDiagnostic(backend));
-    assert(!rhi::ConformanceClearExecutionContract::loweringDiagnostic(rhi::Backend::Vulkan));
-    assert(!rhi::ConformanceClearExecutionContract::loweringDiagnostic(rhi::Backend::WebGPU));
-    for (int field = 0; field < 5; ++field) {
-        auto invalid = observation;
-        if (field == 0)
-            invalid.contractVersion = 0;
-        if (field == 1)
-            invalid.prototypeOptIn = false;
-        if (field == 2)
-            invalid.maxFrames = 0;
-        if (field == 3)
-            invalid.maxOutputBytes = 0;
-        if (field == 4)
-            invalid.maxCpuMetadataBytes = 0;
-        assert(rhi::OriginalConformanceContract::validate(invalid));
-    }
-    for (auto backend :
-        {rhi::Backend::Null, rhi::Backend::Vulkan, rhi::Backend::Metal, rhi::Backend::WebGPU})
-        assert(rhi::OriginalConformanceContract::sourceDiagnostic(backend));
-    assert(!rhi::OriginalConformanceContract::sourceDiagnostic(rhi::Backend::WebGL));
-    assert(rhi::OriginalConformanceContract::sourceDiagnostic(static_cast<rhi::Backend>(255)));
+             rhi::Backend::WebGPU,
+             rhi::Backend::WebGL})
+        assert(!rhi::PrototypeCommandBatchContract::lowering(backend, recording, {}).executable);
     constexpr rhi::ConformanceWorkloadBudget budget{8192, 4096, 3};
     const auto input = core::readTextFile(
         ARP_SOURCE_DIR "/tests/fixtures/rhi_conformance_clear.yaml", budget.maxYamlBytes);

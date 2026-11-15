@@ -295,7 +295,7 @@ public:
                 && message == "RHI-WEBGPU-ORDINARY-RECORDING-OWNER-REQUIRED");
             assert(!graph.command()->finish(message)
                 && message == "RHI-WEBGPU-ORDINARY-RECORDING-OWNER-REQUIRED");
-            WebGpuNativeBufferPayload buffer;
+            WebGpuNativeBufferPayload buffer{arp::rhi::ResourceState::Undefined};
             WebGpuNativeTexturePayload texture;
             assert(!graph.command()->recordBufferCopy(buffer, buffer, {}, message)
                 && message == "RHI-WEBGPU-ORDINARY-RECORDING-OWNER-REQUIRED");

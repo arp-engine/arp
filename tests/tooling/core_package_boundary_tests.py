@@ -48,7 +48,7 @@ class CorePackageBoundaryTests(unittest.TestCase):
                     self.assertEqual(dependencies, [], str(path))
 
     def test_scanner_rejects_domain_dependencies(self):
-        for domain in ('rhi', 'renderer', 'reflection', 'scriptvm', 'assets', 'scene'):
+        for domain in ('rhi', 'renderer', 'reflection', 'script', 'assets', 'scene'):
             self.assertEqual(upward_dependencies(f'#include "{domain}/test.h"'), [f'{domain}/test.h'])
         self.assertEqual(upward_dependencies('#include "core/math/math.h"\n#include <vector>'), [])
 
@@ -90,16 +90,17 @@ class CorePackageBoundaryTests(unittest.TestCase):
         self.assertFalse((ROOT / 'src/tooling').exists())
         self.assertTrue(modules['arp_core'].srcs)
         self.assertTrue(all(name.startswith('src/core/') for name in modules['arp_core'].srcs))
-        self.assertTrue(all(name.startswith('src/scriptvm/plugin/')
-                            for name in modules['arp_scriptvm_plugin_build'].srcs))
-        self.assertEqual(modules['arp_scriptvm_plugin_build'].deps, ['arp_core'])
+        self.assertTrue(all(name.startswith('src/script/plugin/')
+                            for name in modules['arp_script_plugin_build'].srcs))
+        self.assertEqual(modules['arp_script_plugin_build'].deps, ['arp_core'])
         self.assertEqual(set(modules['arp_ui_font'].srcs), {
             'src/ui/ui_font.cpp', 'src/ui/ui_font_face_cache.cpp',
             'src/ui/ui_font_source.cpp', 'src/ui/detail/ui_freetype_memory.cpp',
         })
         self.assertTrue(set(modules['arp_ui_font'].srcs).isdisjoint(modules['arp_ui_runtime'].srcs))
-        self.assertIn('arp_scriptvm_plugin_build', modules['arp_scriptvm_runtime'].deps)
-        self.assertTrue(all(name.startswith('src/pcg/') for name in modules['arp_pcg'].srcs))
+        self.assertIn('arp_script_plugin_build', modules['arp_script_runtime'].deps)
+        self.assertNotIn('arp_pcg', modules)
+        self.assertFalse((ROOT / 'src/pcg').exists())
 
     def test_domain_policy_definitions_cannot_return_to_core(self):
         forbidden = r'\b(?:Camera|FrameTelemetry|MobilePerformanceBudget|FrameRetiredPageSliceAllocator|ScreenDiameterLod|RadianceCube)\s*\{'

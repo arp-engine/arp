@@ -10,8 +10,8 @@ inline core::UniquePtr<rhi::GpuDevice> createWebGpuContractDevice(
     const rhi_webgpu::WebGpuRhiDeviceDesc& desc)
 {
     return rhi_webgpu::webGpuNativeDeviceAvailable()
-        ? rhi_webgpu::createWebGpuRhiDevice(desc)
-        : rhi_webgpu::createWebGpuRhiHostDiagnosticDevice(desc, 1u);
+        ? rhi_webgpu::createWebGpuRhiDevice(desc).takeValue()
+        : rhi_webgpu::createWebGpuRhiHostDiagnosticDevice(desc, 1u).takeValue();
 }
 
 } // namespace arp::tests

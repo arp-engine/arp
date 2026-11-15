@@ -4,9 +4,6 @@
 namespace arp::rhi {
 struct OriginalCommandNativeColdCommandBudget;
 struct OriginalTypedNativeColdCommandRequest;
-struct OriginalBindlessRootColdCommandRequest;
-struct OriginalBindlessRootExecutionInputs;
-struct OriginalBindlessRootExecutionBudget;
 } // namespace arp::rhi
 
 namespace arp::rhi_webgpu {
@@ -14,9 +11,6 @@ class WebGpuCanonicalColdAdmission;
 class WebGpuCanonicalColdCommand;
 class WebGpuOriginalTypedColdAdmission;
 class WebGpuOriginalTypedColdCommand;
-class WebGpuBindlessRootColdAdmission;
-class WebGpuBindlessRootColdCommand;
-class WebGpuBindlessRootNativeProgram;
 class WebGpuCanonicalReadbackResultStorage;
 class WebGpuRhiAllocator;
 
@@ -38,16 +32,6 @@ public:
         const rhi::OriginalTypedNativeColdCommandRequest&,
         const char*& diagnostic);
     static const char* validateTypedOriginal(const WebGpuOriginalTypedColdCommand&) noexcept;
-    static const char* preflightBindlessRootPushUpload(
-        const rhi::OriginalBindlessRootExecutionInputs&,
-        const rhi::OriginalBindlessRootExecutionBudget&) noexcept;
-    static std::shared_ptr<const WebGpuBindlessRootColdCommand> prepareBindlessRoot(
-        std::shared_ptr<const WebGpuBindlessRootColdAdmission>,
-        std::shared_ptr<const WebGpuCanonicalReadbackResultStorage>,
-        const rhi::OriginalBindlessRootColdCommandRequest&,
-        const char*&,
-        WebGpuRhiAllocator* = nullptr);
-    static const char* validateBindlessRoot(const WebGpuBindlessRootColdCommand&) noexcept;
     static const char* validateTypedAdmissionRetained(
         const std::shared_ptr<const WebGpuOriginalTypedColdAdmission>&) noexcept;
     static bool open(WebGpuNativeCommandPayload&,
@@ -66,19 +50,6 @@ private:
     static const char* inspectTypedColdCommand(
         const std::shared_ptr<const WebGpuOriginalTypedColdAdmission>&,
         const rhi::OriginalTypedNativeColdCommandRequest&) noexcept;
-    static const char* inspectBindlessRootColdCommand(
-        const std::shared_ptr<const WebGpuBindlessRootColdAdmission>&,
-        const std::shared_ptr<const WebGpuCanonicalReadbackResultStorage>&,
-        const rhi::OriginalBindlessRootColdCommandRequest&) noexcept;
-    static const char* validateBindlessRootUnclaimed(const WebGpuBindlessRootColdCommand&) noexcept;
-    static const char* prepareBindlessRootProgram(WebGpuBindlessRootColdCommand&) noexcept;
-    static const char* prepareBindlessRootPushUpload(
-        WebGpuBindlessRootColdCommand&, WebGpuRhiAllocator*);
-    static const char* validateBindlessRootProgram(const WebGpuBindlessRootColdCommand&) noexcept;
-    static const char* validateBindlessRootDepthPending(
-        const WebGpuBindlessRootColdCommand&) noexcept;
-    static const char* inspectBindlessRootProgram(const WebGpuBindlessRootColdCommand&,
-        WebGpuBindlessRootNativeProgram* destination) noexcept;
     friend class WebGpuCanonicalCallbackCustody;
     static const char* validateTypedRetained(const WebGpuOriginalTypedColdCommand&) noexcept;
     static const char* validateTypedUnclaimed(const WebGpuOriginalTypedColdCommand&) noexcept;

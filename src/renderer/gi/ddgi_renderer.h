@@ -1,5 +1,7 @@
 #pragma once
 
+#include "renderer/gi/software_bvh_capability.h"
+
 // DdgiRenderer - engine dynamic diffuse global illumination renderer.
 //
 // Owns the compute pipelines, descriptor sets, ping-pong probe-irradiance
@@ -480,1013 +482,1017 @@ public:
         bool geometryOnly = false)
     {
         reset();
-        DdgiBakedTerrainGrid bakedTerrain;
-        std::uint64_t terrainGeneration = 0u;
-        if (geometryOnly) {
-            // A tiny descriptor-only payload keeps the fixed shader ABI valid.
-            // Its hierarchy bounds are inverted below, so no shader path can
-            // interpret these values as an analytic surface.
-            bakedTerrain.bounds = {0.0f, 1.0f, 0.0f, 1.0f};
-            bakedTerrain.samplesX = 2u;
-            bakedTerrain.samplesZ = 2u;
-            bakedTerrain.heights.assign(4u, 0.0f);
-            terrainGeneration = 1u;
-        } else {
-            core::pmr::String terrainDiagnostics{&core::defaultCpuMemoryResource()};
-            if (!buildDdgiBakedTerrainGrid(terrainInput, bakedTerrain, terrainDiagnostics)) {
-                return {false, terrainDiagnostics};
+        auto result = [&]() -> RendererResult {
+            DdgiBakedTerrainGrid bakedTerrain;
+            std::uint64_t terrainGeneration = 0u;
+            if (geometryOnly) {
+                // A tiny descriptor-only payload keeps the fixed shader ABI valid.
+                // Its hierarchy bounds are inverted below, so no shader path can
+                // interpret these values as an analytic surface.
+                bakedTerrain.bounds = {0.0f, 1.0f, 0.0f, 1.0f};
+                bakedTerrain.samplesX = 2u;
+                bakedTerrain.samplesZ = 2u;
+                bakedTerrain.heights.assign(4u, 0.0f);
+                terrainGeneration = 1u;
+            } else {
+                core::pmr::String terrainDiagnostics{&core::defaultCpuMemoryResource()};
+                if (!buildDdgiBakedTerrainGrid(terrainInput, bakedTerrain, terrainDiagnostics)) {
+                    return {false, terrainDiagnostics};
+                }
+                terrainGeneration = terrainInput.surface->generation();
             }
-            terrainGeneration = terrainInput.surface->generation();
-        }
 
-        // Capability gate (AGENTS.md fail-closed): DDGI requires compute
-        // dispatch + storage texture binding. On Vulkan both are Native as of
-        // Phase 1 (vulkanNativeFeatures declares them). On Metal both are
-        // DiagnosticFailure (recordDispatch is a stat-only stub; descriptor
-        // binding path is stubbed). On WebGPU both are runtime-probed. On Null
-        // both are Native (reference validator). Previously DDGI relied on
-        // createComputePipeline returning nullptr to silently disable DDGI on
-        // unsupported backends; the explicit gate makes the failure mode
-        // diagnostic per AGENTS.md fail-closed contract.
-        const auto& caps = device_.capabilities();
-        if (!rhi::isFeatureSupported(caps, rhi::EngineFeature::ComputeDispatch)) {
-            return {false, "DDGI requires EngineFeature::ComputeDispatch"};
-        }
-        if (!rhi::isFeatureSupported(caps, rhi::EngineFeature::StorageTextureBinding)) {
-            return {false, "DDGI requires EngineFeature::StorageTextureBinding"};
-        }
-        // Phase 2 uses a portable Rgba16Float storage texture for the depth
-        // moments atlas. Only .xy carry mean depth and mean depth squared; the
-        // extra lanes are explicit padding required by WebGPU's format set.
-        if (!rhi::isFeatureSupported(caps, rhi::EngineFeature::Rgba16FloatStorageTexture)) {
-            return {false,
-                "DDGI Phase 2 requires EngineFeature::Rgba16FloatStorageTexture "
-                "(depth moments atlas); this backend does not support Rgba16Float "
-                "storage textures"};
-        }
-        momentsFormat_ = rhi::TextureFormat::Rgba16Float;
+            // Capability gate (AGENTS.md fail-closed): DDGI requires compute
+            // dispatch + storage texture binding. On Vulkan both are Native as of
+            // Phase 1 (vulkanNativeFeatures declares them). On Metal both are
+            // DiagnosticFailure (recordDispatch is a stat-only stub; descriptor
+            // binding path is stubbed). On WebGPU both are runtime-probed. On Null
+            // both are Native (reference validator). Previously DDGI relied on
+            // createComputePipeline returning nullptr to silently disable DDGI on
+            // unsupported backends; the explicit gate makes the failure mode
+            // diagnostic per AGENTS.md fail-closed contract.
+            const auto& caps = device_.capabilities();
+            if (!rhi::isFeatureSupported(caps, rhi::EngineFeature::ComputeDispatch)) {
+                return {false, "DDGI requires EngineFeature::ComputeDispatch"};
+            }
+            if (!rhi::isFeatureSupported(caps, rhi::EngineFeature::StorageTextureBinding)) {
+                return {false, "DDGI requires EngineFeature::StorageTextureBinding"};
+            }
+            // Phase 2 uses a portable Rgba16Float storage texture for the depth
+            // moments atlas. Only .xy carry mean depth and mean depth squared; the
+            // extra lanes are explicit padding required by WebGPU's format set.
+            if (!rhi::isFeatureSupported(caps, rhi::EngineFeature::Rgba16FloatStorageTexture)) {
+                return {false,
+                    "DDGI Phase 2 requires EngineFeature::Rgba16FloatStorageTexture "
+                    "(depth moments atlas); this backend does not support Rgba16Float "
+                    "storage textures"};
+            }
+            momentsFormat_ = rhi::TextureFormat::Rgba16Float;
 
-        // Phase 3 capability gate: probe relocation requires a storage buffer
-        // (SSBO) to hold per-probe offset/status, authored by the ProbeRelocate
-        // compute pass and read by probe-update + resolve. Native on Vulkan
-        // (core since 1.0) and Null; WebGPU storage buffers are core; Metal
-        // is DiagnosticFailure (compute dispatch + descriptor binding stubs,
-        // same gap as ComputeDispatch).
-        if (!rhi::isFeatureSupported(caps, rhi::EngineFeature::StorageBufferBinding)) {
-            return {false,
-                "DDGI Phase 3 requires EngineFeature::StorageBufferBinding "
-                "(probe state SSBO); this backend does not support storage "
-                "buffer binding in compute shaders"};
-        }
+            // Phase 3 capability gate: probe relocation requires a storage buffer
+            // (SSBO) to hold per-probe offset/status, authored by the ProbeRelocate
+            // compute pass and read by probe-update + resolve. Native on Vulkan
+            // (core since 1.0) and Null; WebGPU storage buffers are core; Metal
+            // is DiagnosticFailure (compute dispatch + descriptor binding stubs,
+            // same gap as ComputeDispatch).
+            if (!rhi::isFeatureSupported(caps, rhi::EngineFeature::StorageBufferBinding)) {
+                return {false,
+                    "DDGI Phase 3 requires EngineFeature::StorageBufferBinding "
+                    "(probe state SSBO); this backend does not support storage "
+                    "buffer binding in compute shaders"};
+            }
 
-        // Phase 4 capability gate: scene geometry ray query via software BVH.
-        // Lowers to SSBO (binding 10/11) + compute dispatch traversal, so it is
-        // Native only when both StorageBufferBinding and ComputeDispatch are
-        // Native. No degraded mode - the analytic-terrain fallback is handled
-        // in-shader via the per-frame sceneBvhParams.x flag (0 = BVH empty,
-        // fall back to marchTerrain), not as a capability lowering. Metal and
-        // unsupported WebGPU profiles fail closed through their concrete
-        // upstream capability gates.
-        // Null passes (reference validator). When this gate fails, the update
-        // pass still runs (Phase 4 is additive - it never disables DDGI), but
-        // the pipeline must leave sceneBvhParams.x = 0 so the shader uses the
-        // analytic-terrain fallback path.
-        sceneGeometryRayQuerySupported_ =
-            rhi::isFeatureSupported(caps, rhi::EngineFeature::SceneGeometryRayQuery);
+            // Phase 4 capability gate: scene geometry ray query via software BVH.
+            // Lowers to SSBO (binding 10/11) + compute dispatch traversal, so it is
+            // Native only when both StorageBufferBinding and ComputeDispatch are
+            // Native. No degraded mode - the analytic-terrain fallback is handled
+            // in-shader via the per-frame sceneBvhParams.x flag (0 = BVH empty,
+            // fall back to marchTerrain), not as a capability lowering. Metal and
+            // unsupported WebGPU profiles fail closed through their concrete
+            // upstream capability gates.
+            // Null passes (reference validator). When this gate fails, the update
+            // pass still runs (Phase 4 is additive - it never disables DDGI), but
+            // the pipeline must leave sceneBvhParams.x = 0 so the shader uses the
+            // analytic-terrain fallback path.
+            sceneGeometryRayQuerySupported_ = SoftwareBvhCapability::supportsSubstrate(caps);
 
-        probeCount_[0] = probeCountX;
-        probeCount_[1] = probeCountY;
-        probeCount_[2] = probeCountZ;
+            probeCount_[0] = probeCountX;
+            probeCount_[1] = probeCountY;
+            probeCount_[2] = probeCountZ;
 
-        const auto probeTexWidth = probeCountX * kIrradiancePhysicalTexels;
-        const auto probeTexHeight = probeCountY * probeCountZ * kIrradiancePhysicalTexels;
-        const auto distanceTexWidth = probeCountX * kDistancePhysicalTexels;
-        const auto distanceTexHeight = probeCountY * probeCountZ * kDistancePhysicalTexels;
-        probeTextureSize_[0] = probeTexWidth;
-        probeTextureSize_[1] = probeTexHeight;
+            const auto probeTexWidth = probeCountX * kIrradiancePhysicalTexels;
+            const auto probeTexHeight = probeCountY * probeCountZ * kIrradiancePhysicalTexels;
+            const auto distanceTexWidth = probeCountX * kDistancePhysicalTexels;
+            const auto distanceTexHeight = probeCountY * probeCountZ * kDistancePhysicalTexels;
+            probeTextureSize_[0] = probeTexWidth;
+            probeTextureSize_[1] = probeTexHeight;
 
-        giOutputSize_[0] = giOutputWidth;
-        giOutputSize_[1] = giOutputHeight;
+            giOutputSize_[0] = giOutputWidth;
+            giOutputSize_[1] = giOutputHeight;
 
-        // --- Pipeline layout: set 0 with all DDGI bindings ---
-        // StorageTexture bindings MUST declare storageTextureFormat for the
-        // WebGPU lowering (WGPUBindGroupLayoutEntry.storageTexture.format is
-        // not inferable from the bound view at layout creation time). Both
-        // ProbeIrradianceOut and GiIrradianceOutput are Rgba16Float, matching
-        // the texture creation at createProbeIrradiance/createGiOutput.
-        // ProbeDepthMomentsOut is Rgba16Float (Phase 2 depth moments atlas;
-        // mean and mean-square occupy .xy).
-        auto sceneDepthBinding = rhi::DescriptorBindingDesc{
-            5u, rhi::DescriptorType::SampledTexture, rhi::ShaderStage::Compute};
-        // The DDGI Slang ABI declares Texture2D<float> rather than an HLSL
-        // depth-texture type. Keep this metadata aligned with generated
-        // reflection; the view aspect is selected when the scene input is
-        // bound by ensureSceneDepthView().
-        sceneDepthBinding.depthTexture = true;
-        sceneDepthBinding.sampledTextureFilterable = false;
-        auto sceneNormalBinding = rhi::DescriptorBindingDesc{
-            18u, rhi::DescriptorType::SampledTexture, rhi::ShaderStage::Compute};
-        sceneNormalBinding.sampledTextureFilterable = false;
-        auto csmShadowBinding = rhi::DescriptorBindingDesc{
-            29u, rhi::DescriptorType::SampledTexture, rhi::ShaderStage::Compute};
-        csmShadowBinding.depthTexture = true;
-        csmShadowBinding.sampledTextureFilterable = false;
-        auto csmShadowSamplerBinding = rhi::DescriptorBindingDesc{
-            30u, rhi::DescriptorType::Sampler, rhi::ShaderStage::Compute};
-        // The CSM shader performs an explicit depth comparison after a
-        // SampleLevel load. WebGPU therefore requires a non-filtering sampler
-        // paired with the depth texture (a comparison sampler would require
-        // textureSampleCompare in WGSL).
-        csmShadowSamplerBinding.sampledTextureFilterable = false;
-        rhi::DescriptorLayoutDesc ddgiSetLayout;
-        ddgiSetLayout.name = "DdgiSet";
-        ddgiSetLayout.bindings = {
-            {0u,
-                rhi::DescriptorType::StorageTexture,
+            // --- Pipeline layout: set 0 with all DDGI bindings ---
+            // StorageTexture bindings MUST declare storageTextureFormat for the
+            // WebGPU lowering (WGPUBindGroupLayoutEntry.storageTexture.format is
+            // not inferable from the bound view at layout creation time). Both
+            // ProbeIrradianceOut and GiIrradianceOutput are Rgba16Float, matching
+            // the texture creation at createProbeIrradiance/createGiOutput.
+            // ProbeDepthMomentsOut is Rgba16Float (Phase 2 depth moments atlas;
+            // mean and mean-square occupy .xy).
+            auto sceneDepthBinding = rhi::DescriptorBindingDesc{
+                5u, rhi::DescriptorType::SampledTexture, rhi::ShaderStage::Compute};
+            // The DDGI Slang ABI declares Texture2D<float> rather than an HLSL
+            // depth-texture type. Keep this metadata aligned with generated
+            // reflection; the view aspect is selected when the scene input is
+            // bound by ensureSceneDepthView().
+            sceneDepthBinding.depthTexture = true;
+            sceneDepthBinding.sampledTextureFilterable = false;
+            auto sceneNormalBinding = rhi::DescriptorBindingDesc{
+                18u, rhi::DescriptorType::SampledTexture, rhi::ShaderStage::Compute};
+            sceneNormalBinding.sampledTextureFilterable = false;
+            auto csmShadowBinding = rhi::DescriptorBindingDesc{
+                29u, rhi::DescriptorType::SampledTexture, rhi::ShaderStage::Compute};
+            csmShadowBinding.depthTexture = true;
+            csmShadowBinding.sampledTextureFilterable = false;
+            auto csmShadowSamplerBinding = rhi::DescriptorBindingDesc{
+                30u, rhi::DescriptorType::Sampler, rhi::ShaderStage::Compute};
+            // The CSM shader performs an explicit depth comparison after a
+            // SampleLevel load. WebGPU therefore requires a non-filtering sampler
+            // paired with the depth texture (a comparison sampler would require
+            // textureSampleCompare in WGSL).
+            csmShadowSamplerBinding.sampledTextureFilterable = false;
+            rhi::DescriptorLayoutDesc ddgiSetLayout;
+            ddgiSetLayout.name = "DdgiSet";
+            ddgiSetLayout.bindings = {
+                {0u,
+                    rhi::DescriptorType::StorageTexture,
+                    rhi::ShaderStage::Compute,
+                    1u,
+                    false,
+                    false,
+                    false,
+                    rhi::TextureViewDimension::Texture2D,
+                    false,
+                    rhi::TextureFormat::Rgba16Float}, // ProbeIrradianceOut
+                {1u,
+                    rhi::DescriptorType::SampledTexture,
+                    rhi::ShaderStage::Compute}, // ProbeIrradianceHistory
+                {2u, rhi::DescriptorType::Sampler, rhi::ShaderStage::Compute}, // ProbeSampler
+                {3u,
+                    rhi::DescriptorType::StorageTexture,
+                    rhi::ShaderStage::Compute,
+                    1u,
+                    false,
+                    false,
+                    false,
+                    rhi::TextureViewDimension::Texture2D,
+                    false,
+                    momentsFormat_}, // ProbeDepthMomentsOut
+                {4u,
+                    rhi::DescriptorType::StorageTexture,
+                    rhi::ShaderStage::Compute,
+                    1u,
+                    false,
+                    false,
+                    false,
+                    rhi::TextureViewDimension::Texture2D,
+                    false,
+                    rhi::TextureFormat::Rgba16Float}, // GiIrradianceOutput
+                sceneDepthBinding,                    // SceneDepth
+                {7u,
+                    rhi::DescriptorType::SampledTexture,
+                    rhi::ShaderStage::Compute}, // BakedTerrainHeight
+                {8u,
+                    rhi::DescriptorType::SampledTexture,
+                    rhi::ShaderStage::Compute}, // ProbeDepthMomentsHistory
+                {9u,
+                    rhi::DescriptorType::StorageBuffer,
+                    rhi::ShaderStage::Compute}, // ProbeStateBuffer (Phase 3)
+                // Phase 4: scene BVH SSBOs (bindings 10, 11). Declared in the
+                // layout even on backends where the software-BVH substrate gate fails
+                // (Metal/WebGPU) because the shader module still references them -
+                // the descriptor layout must match the SPIR-V module's declared
+                // set. On those backends the pipeline never dispatches DDGI (the
+                // earlier concrete-format / ComputeDispatch gates fail closed first),
+                // so the descriptors are never written or consumed. On Vulkan and
+                // Null the gate passes and updateSceneBvh populates the SSBOs.
+                {10u,
+                    rhi::DescriptorType::ReadOnlyStorageBuffer,
+                    rhi::ShaderStage::Compute}, // SceneBvhNodes (Phase 4)
+                {11u,
+                    rhi::DescriptorType::ReadOnlyStorageBuffer,
+                    rhi::ShaderStage::Compute}, // SceneBvhLeaves (Phase 4)
+                {12u,
+                    rhi::DescriptorType::SampledTexture,
+                    rhi::ShaderStage::Compute}, // DdgiTerrainAlbedo
+                {13u,
+                    rhi::DescriptorType::SampledTexture,
+                    rhi::ShaderStage::Compute}, // DdgiStaticAlbedo
+                {14u,
+                    rhi::DescriptorType::SampledTexture,
+                    rhi::ShaderStage::Compute}, // DdgiPlayerAlbedo
+                {15u,
+                    rhi::DescriptorType::SampledTexture,
+                    rhi::ShaderStage::Compute}, // DdgiRoadAlbedo
+                {16u,
+                    rhi::DescriptorType::Sampler,
+                    rhi::ShaderStage::Compute}, // DdgiMaterialSampler
+                {17u,
+                    rhi::DescriptorType::ReadOnlyStorageBuffer,
+                    rhi::ShaderStage::Compute}, // ProbeUpdateList
+                sceneNormalBinding,
+                {19u,
+                    rhi::DescriptorType::UniformBuffer,
+                    rhi::ShaderStage::Compute}, // DdgiSkyEnvironment
+                {20u,
+                    rhi::DescriptorType::ReadOnlyStorageBuffer,
+                    rhi::ShaderStage::Compute}, // DdgiLocalLights
+                {21u,
+                    rhi::DescriptorType::ReadOnlyStorageBuffer,
+                    rhi::ShaderStage::Compute}, // ProbeLocalLightInfluences
+                {22u,
+                    rhi::DescriptorType::ReadOnlyStorageBuffer,
+                    rhi::ShaderStage::Compute}, // SceneBvhEmissive
+                {23u,
+                    rhi::DescriptorType::ReadOnlyStorageBuffer,
+                    rhi::ShaderStage::Compute}, // TerrainHeightMinMax
+                {24u,
+                    rhi::DescriptorType::ReadOnlyStorageBuffer,
+                    rhi::ShaderStage::Compute}, // DynamicTlasNodes
+                {25u,
+                    rhi::DescriptorType::ReadOnlyStorageBuffer,
+                    rhi::ShaderStage::Compute}, // DynamicTlasLeaves
+                {26u,
+                    rhi::DescriptorType::ReadOnlyStorageBuffer,
+                    rhi::ShaderStage::Compute}, // DynamicTlasEmissive
+                {27u,
+                    rhi::DescriptorType::ReadOnlyStorageBuffer,
+                    rhi::ShaderStage::Compute}, // SceneBvhInstances
+                {31u,
+                    rhi::DescriptorType::StorageBuffer,
+                    rhi::ShaderStage::Compute}, // ProbeTraceRecords
+                {32u,
+                    rhi::DescriptorType::ReadOnlyStorageBuffer,
+                    rhi::ShaderStage::Compute}, // SceneMaterials/1
+                {28u,
+                    rhi::DescriptorType::UniformBuffer,
+                    rhi::ShaderStage::Compute}, // DdgiCsmShadow
+                csmShadowBinding,               // DdgiCsmShadowMap
+                csmShadowSamplerBinding,        // DdgiCsmShadowSampler
+            };
+
+            rhi::PipelineLayoutDesc layoutDesc;
+            layoutDesc.descriptorLayouts.push_back(ddgiSetLayout);
+            layoutDesc.descriptorSets.push_back({0u, ddgiSetLayout.name});
+            layoutDesc.pushConstantRanges.push_back({
                 rhi::ShaderStage::Compute,
-                1u,
-                false,
-                false,
-                false,
-                rhi::TextureViewDimension::Texture2D,
-                false,
-                rhi::TextureFormat::Rgba16Float}, // ProbeIrradianceOut
-            {1u,
-                rhi::DescriptorType::SampledTexture,
-                rhi::ShaderStage::Compute},                                // ProbeIrradianceHistory
-            {2u, rhi::DescriptorType::Sampler, rhi::ShaderStage::Compute}, // ProbeSampler
-            {3u,
-                rhi::DescriptorType::StorageTexture,
+                0,
+                arp::shader::gen::kDdgiPushConstantsSize,
+            });
+
+            auto objectCreation0 = device_.createPipelineLayout(layoutDesc);
+            if (!objectCreation0)
+                return {false, objectCreation0.status().diagnosticId()};
+            pipelineLayout_ = std::move(objectCreation0).takeValue();
+
+            // --- Shader package ---
+            shaderPackage_.label = "DdgiShaderPackage";
+            shaderPackage_.slangModulePath = shaderPath;
+            shaderPackage_.entrypoints.push_back({shaderPath,
+                "giProbeUpdateComputeMain",
                 rhi::ShaderStage::Compute,
-                1u,
-                false,
-                false,
-                false,
-                rhi::TextureViewDimension::Texture2D,
-                false,
-                momentsFormat_}, // ProbeDepthMomentsOut
-            {4u,
-                rhi::DescriptorType::StorageTexture,
+                rhi::ShaderSourceLanguage::Slang});
+            shaderPackage_.entrypoints.push_back({shaderPath,
+                "giProbeTraceComputeMain",
                 rhi::ShaderStage::Compute,
-                1u,
-                false,
-                false,
-                false,
-                rhi::TextureViewDimension::Texture2D,
-                false,
-                rhi::TextureFormat::Rgba16Float}, // GiIrradianceOutput
-            sceneDepthBinding,                    // SceneDepth
-            {7u,
-                rhi::DescriptorType::SampledTexture,
-                rhi::ShaderStage::Compute}, // BakedTerrainHeight
-            {8u,
-                rhi::DescriptorType::SampledTexture,
-                rhi::ShaderStage::Compute}, // ProbeDepthMomentsHistory
-            {9u,
-                rhi::DescriptorType::StorageBuffer,
-                rhi::ShaderStage::Compute}, // ProbeStateBuffer (Phase 3)
-            // Phase 4: scene BVH SSBOs (bindings 10, 11). Declared in the
-            // layout even on backends where SceneGeometryRayQuery fails
-            // (Metal/WebGPU) because the shader module still references them -
-            // the descriptor layout must match the SPIR-V module's declared
-            // set. On those backends the pipeline never dispatches DDGI (the
-            // earlier concrete-format / ComputeDispatch gates fail closed first),
-            // so the descriptors are never written or consumed. On Vulkan and
-            // Null the gate passes and updateSceneBvh populates the SSBOs.
-            {10u,
-                rhi::DescriptorType::ReadOnlyStorageBuffer,
-                rhi::ShaderStage::Compute}, // SceneBvhNodes (Phase 4)
-            {11u,
-                rhi::DescriptorType::ReadOnlyStorageBuffer,
-                rhi::ShaderStage::Compute}, // SceneBvhLeaves (Phase 4)
-            {12u,
-                rhi::DescriptorType::SampledTexture,
-                rhi::ShaderStage::Compute}, // DdgiTerrainAlbedo
-            {13u,
-                rhi::DescriptorType::SampledTexture,
-                rhi::ShaderStage::Compute}, // DdgiStaticAlbedo
-            {14u,
-                rhi::DescriptorType::SampledTexture,
-                rhi::ShaderStage::Compute}, // DdgiPlayerAlbedo
-            {15u, rhi::DescriptorType::SampledTexture, rhi::ShaderStage::Compute}, // DdgiRoadAlbedo
-            {16u, rhi::DescriptorType::Sampler, rhi::ShaderStage::Compute}, // DdgiMaterialSampler
-            {17u,
-                rhi::DescriptorType::ReadOnlyStorageBuffer,
-                rhi::ShaderStage::Compute}, // ProbeUpdateList
-            sceneNormalBinding,
-            {19u,
-                rhi::DescriptorType::UniformBuffer,
-                rhi::ShaderStage::Compute}, // DdgiSkyEnvironment
-            {20u,
-                rhi::DescriptorType::ReadOnlyStorageBuffer,
-                rhi::ShaderStage::Compute}, // DdgiLocalLights
-            {21u,
-                rhi::DescriptorType::ReadOnlyStorageBuffer,
-                rhi::ShaderStage::Compute}, // ProbeLocalLightInfluences
-            {22u,
-                rhi::DescriptorType::ReadOnlyStorageBuffer,
-                rhi::ShaderStage::Compute}, // SceneBvhEmissive
-            {23u,
-                rhi::DescriptorType::ReadOnlyStorageBuffer,
-                rhi::ShaderStage::Compute}, // TerrainHeightMinMax
-            {24u,
-                rhi::DescriptorType::ReadOnlyStorageBuffer,
-                rhi::ShaderStage::Compute}, // DynamicTlasNodes
-            {25u,
-                rhi::DescriptorType::ReadOnlyStorageBuffer,
-                rhi::ShaderStage::Compute}, // DynamicTlasLeaves
-            {26u,
-                rhi::DescriptorType::ReadOnlyStorageBuffer,
-                rhi::ShaderStage::Compute}, // DynamicTlasEmissive
-            {27u,
-                rhi::DescriptorType::ReadOnlyStorageBuffer,
-                rhi::ShaderStage::Compute}, // SceneBvhInstances
-            {31u,
-                rhi::DescriptorType::StorageBuffer,
-                rhi::ShaderStage::Compute}, // ProbeTraceRecords
-            {32u,
-                rhi::DescriptorType::ReadOnlyStorageBuffer,
-                rhi::ShaderStage::Compute}, // SceneMaterials/1
-            {28u, rhi::DescriptorType::UniformBuffer, rhi::ShaderStage::Compute}, // DdgiCsmShadow
-            csmShadowBinding,        // DdgiCsmShadowMap
-            csmShadowSamplerBinding, // DdgiCsmShadowSampler
-        };
-
-        rhi::PipelineLayoutDesc layoutDesc;
-        layoutDesc.descriptorLayouts.push_back(ddgiSetLayout);
-        layoutDesc.descriptorSets.push_back({0u, ddgiSetLayout.name});
-        layoutDesc.pushConstantRanges.push_back({
-            rhi::ShaderStage::Compute,
-            0,
-            arp::shader::gen::kDdgiPushConstantsSize,
-        });
-
-        pipelineLayout_ = device_.createPipelineLayout(layoutDesc);
-        if (!pipelineLayout_) {
-            return {false, "DDGI pipeline layout creation failed"};
-        }
-
-        // --- Shader package ---
-        shaderPackage_.label = "DdgiShaderPackage";
-        shaderPackage_.slangModulePath = shaderPath;
-        shaderPackage_.entrypoints.push_back({shaderPath,
-            "giProbeUpdateComputeMain",
-            rhi::ShaderStage::Compute,
-            rhi::ShaderSourceLanguage::Slang});
-        shaderPackage_.entrypoints.push_back({shaderPath,
-            "giProbeTraceComputeMain",
-            rhi::ShaderStage::Compute,
-            rhi::ShaderSourceLanguage::Slang});
-        shaderPackage_.entrypoints.push_back({shaderPath,
-            "giProbeBlendIrradianceComputeMain",
-            rhi::ShaderStage::Compute,
-            rhi::ShaderSourceLanguage::Slang});
-        shaderPackage_.entrypoints.push_back({shaderPath,
-            "giProbeBlendDistanceComputeMain",
-            rhi::ShaderStage::Compute,
-            rhi::ShaderSourceLanguage::Slang});
-        shaderPackage_.entrypoints.push_back({shaderPath,
-            "giProbeBorderUpdateComputeMain",
-            rhi::ShaderStage::Compute,
-            rhi::ShaderSourceLanguage::Slang});
-        shaderPackage_.entrypoints.push_back({shaderPath,
-            "giIrradianceResolveComputeMain",
-            rhi::ShaderStage::Compute,
-            rhi::ShaderSourceLanguage::Slang});
-        shaderPackage_.entrypoints.push_back({shaderPath,
-            "giProbeRelocateComputeMain",
-            rhi::ShaderStage::Compute,
-            rhi::ShaderSourceLanguage::Slang});
-        shaderPackage_.artifacts.spirvPath = replaceExt(shaderPath, ".spv");
-        shaderPackage_.artifacts.mslPath = replaceExt(shaderPath, ".metal");
-        shaderPackage_.artifacts.reflectionPath = replaceExt(shaderPath, ".reflection.yaml");
-        shaderPackage_.reflection.pushConstantByteCount = arp::shader::gen::kDdgiPushConstantsSize;
-        shaderPackage_.reflection.pushConstantContractVersion = "AtomicFullBlockPush/1";
-        shaderPackage_.reflection.pushConstantStages = "CS";
-        shaderPackage_.artifacts.wgslPath = replaceExt(shaderPath, ".wgsl");
-        for (const auto& b : ddgiSetLayout.bindings) {
-            shaderPackage_.reflection.descriptorBindings.push_back(
-                rhi::makeShaderReflectionBinding(0u, b));
-        }
-
-        renderer::hydrateShaderPackageReflectionFromArtifact(shaderPackage_);
-
-        const auto shaderValidation = rhi::validateShaderPackage(shaderPackage_);
-        if (!shaderValidation.success) {
-            return {false, shaderValidation.diagnostics};
-        }
-
-        // --- Compute pipelines (one per entry point) ---
-        rhi::ComputePipelineDesc traceDesc;
-        traceDesc.label = "DdgiProbeTracePipeline";
-        traceDesc.layout = pipelineLayout_.get();
-        traceDesc.shaderPackage = &shaderPackage_;
-        traceDesc.computeShader = {shaderPath,
-            "giProbeTraceComputeMain",
-            rhi::ShaderStage::Compute,
-            rhi::ShaderSourceLanguage::Slang};
-        const auto traceValidation = device_.validateComputePipeline(traceDesc);
-        if (!traceValidation.success)
-            return {false, traceValidation.diagnostics};
-        probeTracePipeline_ = device_.createComputePipeline(traceDesc);
-        if (!probeTracePipeline_)
-            return {false, "DDGI probe trace pipeline creation failed"};
-
-        rhi::ComputePipelineDesc blendIrradianceDesc;
-        blendIrradianceDesc.label = "DdgiProbeBlendIrradiancePipeline";
-        blendIrradianceDesc.layout = pipelineLayout_.get();
-        blendIrradianceDesc.shaderPackage = &shaderPackage_;
-        blendIrradianceDesc.computeShader = {shaderPath,
-            "giProbeBlendIrradianceComputeMain",
-            rhi::ShaderStage::Compute,
-            rhi::ShaderSourceLanguage::Slang};
-        const auto blendIrradianceValidation = device_.validateComputePipeline(blendIrradianceDesc);
-        if (!blendIrradianceValidation.success)
-            return {false, blendIrradianceValidation.diagnostics};
-        probeBlendIrradiancePipeline_ = device_.createComputePipeline(blendIrradianceDesc);
-        if (!probeBlendIrradiancePipeline_)
-            return {false, "DDGI probe irradiance blend pipeline creation failed"};
-
-        rhi::ComputePipelineDesc blendDistanceDesc;
-        blendDistanceDesc.label = "DdgiProbeBlendDistancePipeline";
-        blendDistanceDesc.layout = pipelineLayout_.get();
-        blendDistanceDesc.shaderPackage = &shaderPackage_;
-        blendDistanceDesc.computeShader = {shaderPath,
-            "giProbeBlendDistanceComputeMain",
-            rhi::ShaderStage::Compute,
-            rhi::ShaderSourceLanguage::Slang};
-        const auto blendDistanceValidation = device_.validateComputePipeline(blendDistanceDesc);
-        if (!blendDistanceValidation.success)
-            return {false, blendDistanceValidation.diagnostics};
-        probeBlendDistancePipeline_ = device_.createComputePipeline(blendDistanceDesc);
-        if (!probeBlendDistancePipeline_)
-            return {false, "DDGI probe distance blend pipeline creation failed"};
-
-        rhi::ComputePipelineDesc borderUpdateDesc;
-        borderUpdateDesc.label = "DdgiProbeBorderUpdatePipeline";
-        borderUpdateDesc.layout = pipelineLayout_.get();
-        borderUpdateDesc.shaderPackage = &shaderPackage_;
-        borderUpdateDesc.computeShader = {shaderPath,
-            "giProbeBorderUpdateComputeMain",
-            rhi::ShaderStage::Compute,
-            rhi::ShaderSourceLanguage::Slang};
-        const auto borderUpdateValidation = device_.validateComputePipeline(borderUpdateDesc);
-        if (!borderUpdateValidation.success) {
-            std::cerr << "[ddgi] border update compute validation failed: "
-                      << borderUpdateValidation.diagnostics.c_str() << '\n';
-            return {false, borderUpdateValidation.diagnostics};
-        }
-        probeBorderUpdatePipeline_ = device_.createComputePipeline(borderUpdateDesc);
-        if (!probeBorderUpdatePipeline_) {
-            return {false, "DDGI probe border update compute pipeline creation failed"};
-        }
-
-        rhi::ComputePipelineDesc resolveDesc;
-        resolveDesc.label = "DdgiResolvePipeline";
-        resolveDesc.layout = pipelineLayout_.get();
-        resolveDesc.shaderPackage = &shaderPackage_;
-        resolveDesc.computeShader = {shaderPath,
-            "giIrradianceResolveComputeMain",
-            rhi::ShaderStage::Compute,
-            rhi::ShaderSourceLanguage::Slang};
-        const auto resolveValidation = device_.validateComputePipeline(resolveDesc);
-        if (!resolveValidation.success) {
-            std::cerr << "[ddgi] resolve compute validation failed: "
-                      << resolveValidation.diagnostics.c_str() << '\n';
-            return {false, resolveValidation.diagnostics};
-        }
-        resolvePipeline_ = device_.createComputePipeline(resolveDesc);
-        if (!resolvePipeline_) {
-            return {false, "DDGI resolve compute pipeline creation failed"};
-        }
-
-        // Phase 3: ProbeRelocate pipeline. Shares the same pipeline layout
-        // (binding 9 ProbeStateBuffer is declared in the set). Writes offsets
-        // into the SSBO; update/resolve read them via probeWorldPos.
-        rhi::ComputePipelineDesc relocateDesc;
-        relocateDesc.label = "DdgiProbeRelocatePipeline";
-        relocateDesc.layout = pipelineLayout_.get();
-        relocateDesc.shaderPackage = &shaderPackage_;
-        relocateDesc.computeShader = {shaderPath,
-            "giProbeRelocateComputeMain",
-            rhi::ShaderStage::Compute,
-            rhi::ShaderSourceLanguage::Slang};
-        const auto relocateValidation = device_.validateComputePipeline(relocateDesc);
-        if (!relocateValidation.success) {
-            std::cerr << "[ddgi] relocate compute validation failed: "
-                      << relocateValidation.diagnostics.c_str() << '\n';
-            return {false, relocateValidation.diagnostics};
-        }
-        probeRelocatePipeline_ = device_.createComputePipeline(relocateDesc);
-        if (!probeRelocatePipeline_) {
-            return {false, "DDGI probe relocate compute pipeline creation failed"};
-        }
-
-        // --- Descriptor arena (double-buffered: 2 slots x 3 descriptor sets = 6) ---
-        // Each set has 32 active bindings (0-5 and 7-32; binding 6 was the
-        // removed depth sampler) incl. ProbeStateBuffer, Phase 4
-        // SceneBvhNodes/SceneBvhLeaves, shared sky environment, and bounded
-        // local-light influence data. BorderUpdate reuses ProbeUpdate's set;
-        // the three descriptor-set classes each remain double-buffered to
-        // avoid stomping an in-flight frame's writes.
-        descriptorArena_ = device_.createDescriptorArena({
-            "DdgiDescriptorArena",
-            kDdgiDescriptorSetSlots * 3u,
-            kDdgiDescriptorSetSlots * 3u * 32u,
-        });
-        if (!descriptorArena_) {
-            return {false, "DDGI descriptor arena creation failed"};
-        }
-        for (std::uint32_t slot = 0; slot < kDdgiDescriptorSetSlots; ++slot) {
-            relocateSets_[slot] = descriptorArena_->allocateDescriptorSet({
-                "DdgiProbeRelocateSet",
-                ddgiSetLayout,
-            });
-            probeUpdateSets_[slot] = descriptorArena_->allocateDescriptorSet({
-                "DdgiProbeUpdateSet",
-                ddgiSetLayout,
-            });
-            resolveSets_[slot] = descriptorArena_->allocateDescriptorSet({
-                "DdgiResolveSet",
-                ddgiSetLayout,
-            });
-            if (!relocateSets_[slot] || !probeUpdateSets_[slot] || !resolveSets_[slot]) {
-                return {false, "DDGI descriptor set allocation failed"};
+                rhi::ShaderSourceLanguage::Slang});
+            shaderPackage_.entrypoints.push_back({shaderPath,
+                "giProbeBlendIrradianceComputeMain",
+                rhi::ShaderStage::Compute,
+                rhi::ShaderSourceLanguage::Slang});
+            shaderPackage_.entrypoints.push_back({shaderPath,
+                "giProbeBlendDistanceComputeMain",
+                rhi::ShaderStage::Compute,
+                rhi::ShaderSourceLanguage::Slang});
+            shaderPackage_.entrypoints.push_back({shaderPath,
+                "giProbeBorderUpdateComputeMain",
+                rhi::ShaderStage::Compute,
+                rhi::ShaderSourceLanguage::Slang});
+            shaderPackage_.entrypoints.push_back({shaderPath,
+                "giIrradianceResolveComputeMain",
+                rhi::ShaderStage::Compute,
+                rhi::ShaderSourceLanguage::Slang});
+            shaderPackage_.entrypoints.push_back({shaderPath,
+                "giProbeRelocateComputeMain",
+                rhi::ShaderStage::Compute,
+                rhi::ShaderSourceLanguage::Slang});
+            shaderPackage_.artifacts.spirvPath = replaceExt(shaderPath, ".spv");
+            shaderPackage_.artifacts.mslPath = replaceExt(shaderPath, ".metal");
+            shaderPackage_.artifacts.reflectionPath = replaceExt(shaderPath, ".reflection.yaml");
+            shaderPackage_.reflection.pushConstantByteCount =
+                arp::shader::gen::kDdgiPushConstantsSize;
+            shaderPackage_.reflection.pushConstantContractVersion = "AtomicFullBlockPush/1";
+            shaderPackage_.reflection.pushConstantStages = "CS";
+            shaderPackage_.artifacts.wgslPath = replaceExt(shaderPath, ".wgsl");
+            for (const auto& b : ddgiSetLayout.bindings) {
+                shaderPackage_.reflection.descriptorBindings.push_back(
+                    rhi::makeShaderReflectionBinding(0u, b));
             }
-        }
 
-        // --- Samplers ---
-        probeSampler_ = device_.createSampler({
-            "DdgiProbeSampler",
-            rhi::SamplerFilter::Linear,
-            rhi::SamplerFilter::Linear,
-            rhi::SamplerAddressMode::ClampToEdge,
-            rhi::SamplerAddressMode::ClampToEdge,
-            rhi::SamplerAddressMode::ClampToEdge,
-        });
-        if (!probeSampler_) {
-            return {false, "DDGI sampler creation failed"};
-        }
+            renderer::hydrateShaderPackageReflectionFromArtifact(shaderPackage_);
 
-        const auto terrainUpload = terrainPayload_.create(device_, bakedTerrain, terrainGeneration);
-        if (!terrainUpload.success) {
-            return {false, terrainUpload.diagnostics};
-        }
+            const auto shaderValidation = rhi::validateShaderPackage(shaderPackage_);
+            if (!shaderValidation.success) {
+                return {false, shaderValidation.diagnostics};
+            }
 
-        // --- Terrain min/max hierarchy (binding 23) ---
-        // The hierarchy is persistent scene data. Level-0 cells carry
-        // conservative sampled bounds; coarser levels aggregate child bounds
-        // so the shader can reject impossible ray segments before refinement.
-        terrainMinMaxHierarchyBuffer_ = device_.createBuffer({
-            "DdgiTerrainMinMaxHierarchy",
-            static_cast<std::uint64_t>(DdgiTerrainMinMaxHierarchyLayout{}.totalRecordCount())
-                * sizeof(std::array<float, 4>),
-            rhi::ResourceUsage::StorageBuffer | rhi::ResourceUsage::CopyDst,
-            rhi::MemoryUsage::CpuToGpu,
-            rhi::ResourceState::Undefined,
-        });
-        if (!terrainMinMaxHierarchyBuffer_) {
-            return {false, "DDGI terrain min/max hierarchy creation failed"};
-        }
-        auto terrainHierarchy = buildDdgiTerrainMinMaxHierarchy(bakedTerrain);
-        if (geometryOnly) {
-            // minX > maxX and minZ > maxZ form the explicit no-analytic-
-            // surface sentinel. terrainContains() and marchTerrain() then
-            // short-circuit; probe rays use scene BVH geometry and sky misses.
-            terrainHierarchy[0] = {1.0f, 1.0f, -1.0f, -1.0f};
-        }
-        const auto hierarchyWritten = device_.writeBuffer(*terrainMinMaxHierarchyBuffer_,
-            terrainHierarchy.data(),
-            terrainHierarchy.size() * sizeof(std::array<float, 4>));
-        if (!hierarchyWritten.success) {
-            return {false,
-                "DDGI terrain min/max hierarchy upload failed: " + hierarchyWritten.diagnostics};
-        }
+            // --- Compute pipelines (one per entry point) ---
+            rhi::ComputePipelineDesc traceDesc;
+            traceDesc.label = "DdgiProbeTracePipeline";
+            traceDesc.layout = pipelineLayout_.get();
+            traceDesc.shaderPackage = &shaderPackage_;
+            traceDesc.computeShader = {shaderPath,
+                "giProbeTraceComputeMain",
+                rhi::ShaderStage::Compute,
+                rhi::ShaderSourceLanguage::Slang};
+            auto objectCreation1 = device_.createComputePipeline(traceDesc);
+            if (!objectCreation1)
+                return {false, objectCreation1.status().diagnosticId()};
+            probeTracePipeline_ = std::move(objectCreation1).takeValue();
 
-        // --- Shared sky environment UBO (binding 19) ---
-        // Sky colors, angular sun terms, and pre-exposure are scene-owned
-        // inputs. The default contract is deliberately black so a missing
-        // host upload cannot inject plausible-looking daylight into probes.
-        skyEnvironmentUbo_ = device_.createBuffer({
-            "DdgiSkyEnvironmentUbo",
-            sizeof(DdgiSkyEnvironmentGpu),
-            rhi::ResourceUsage::UniformBuffer | rhi::ResourceUsage::CopyDst,
-            rhi::MemoryUsage::CpuToGpu,
-            rhi::ResourceState::Undefined,
-        });
-        if (!skyEnvironmentUbo_) {
-            return {false, "DDGI sky-environment UBO creation failed"};
-        }
-        const auto skyEnvironmentGpu = packDdgiSkyEnvironment(DdgiSkyEnvironmentDesc{});
-        const auto skyEnvironmentWritten =
-            device_.writeBuffer(*skyEnvironmentUbo_, &skyEnvironmentGpu, sizeof(skyEnvironmentGpu));
-        if (!skyEnvironmentWritten.success) {
-            return {false,
-                "DDGI sky-environment UBO upload failed: " + skyEnvironmentWritten.diagnostics};
-        }
-        cachedSkyEnvironment_ = skyEnvironmentGpu;
-        skyEnvironmentUploadValid_ = true;
+            rhi::ComputePipelineDesc blendIrradianceDesc;
+            blendIrradianceDesc.label = "DdgiProbeBlendIrradiancePipeline";
+            blendIrradianceDesc.layout = pipelineLayout_.get();
+            blendIrradianceDesc.shaderPackage = &shaderPackage_;
+            blendIrradianceDesc.computeShader = {shaderPath,
+                "giProbeBlendIrradianceComputeMain",
+                rhi::ShaderStage::Compute,
+                rhi::ShaderSourceLanguage::Slang};
+            auto objectCreation2 = device_.createComputePipeline(blendIrradianceDesc);
+            if (!objectCreation2)
+                return {false, objectCreation2.status().diagnosticId()};
+            probeBlendIrradiancePipeline_ = std::move(objectCreation2).takeValue();
 
-        // --- Directional CSM contract (bindings 28-30) ---
-        // The default shadow block is disabled, but all three resources are
-        // real backend-owned objects so every shared DDGI descriptor set is
-        // executable on Vulkan, Null, and a Metal/WebGPU lowering path.
-        csmShadowUbo_ = device_.createBuffer({
-            "DdgiCsmShadowUbo",
-            sizeof(DdgiCsmShadowDesc),
-            rhi::ResourceUsage::UniformBuffer | rhi::ResourceUsage::CopyDst,
-            rhi::MemoryUsage::CpuToGpu,
-            rhi::ResourceState::Undefined,
-        });
-        if (!csmShadowUbo_) {
-            return {false, "DDGI CSM shadow UBO creation failed"};
-        }
-        DdgiCsmShadowDesc defaultCsm;
-        defaultCsm.shadowParams[0] = 0.0f;
-        const auto csmWritten =
-            device_.writeBuffer(*csmShadowUbo_, &defaultCsm, sizeof(defaultCsm));
-        if (!csmWritten.success) {
-            return {false, "DDGI CSM shadow UBO initialization failed: " + csmWritten.diagnostics};
-        }
-        cachedCsmShadow_ = defaultCsm;
-        csmShadowUploadValid_ = true;
-        csmShadowTexture_ = device_.createTexture({
-            "DdgiCsmShadowMap",
-            {1u, 1u, 1u},
-            rhi::TextureFormat::D32Float,
-            rhi::TextureUsage::Sampled | rhi::TextureUsage::CopyDst,
-            rhi::MemoryUsage::GpuOnly,
-            rhi::ResourceState::Undefined,
-        });
-        if (!csmShadowTexture_) {
-            return {false, "DDGI CSM shadow map creation failed"};
-        }
-        csmShadowView_ = device_.createTextureView(*csmShadowTexture_,
-            {
-                "DdgiCsmShadowMapView",
-                rhi::TextureFormat::D32Float,
-                rhi::TextureUsage::Sampled,
-                rhi::TextureViewDimension::Texture2D,
-                0u,
-                1u,
-                0u,
-                1u,
-                rhi::TextureAspect::Depth,
+            rhi::ComputePipelineDesc blendDistanceDesc;
+            blendDistanceDesc.label = "DdgiProbeBlendDistancePipeline";
+            blendDistanceDesc.layout = pipelineLayout_.get();
+            blendDistanceDesc.shaderPackage = &shaderPackage_;
+            blendDistanceDesc.computeShader = {shaderPath,
+                "giProbeBlendDistanceComputeMain",
+                rhi::ShaderStage::Compute,
+                rhi::ShaderSourceLanguage::Slang};
+            auto objectCreation3 = device_.createComputePipeline(blendDistanceDesc);
+            if (!objectCreation3)
+                return {false, objectCreation3.status().diagnosticId()};
+            probeBlendDistancePipeline_ = std::move(objectCreation3).takeValue();
+
+            rhi::ComputePipelineDesc borderUpdateDesc;
+            borderUpdateDesc.label = "DdgiProbeBorderUpdatePipeline";
+            borderUpdateDesc.layout = pipelineLayout_.get();
+            borderUpdateDesc.shaderPackage = &shaderPackage_;
+            borderUpdateDesc.computeShader = {shaderPath,
+                "giProbeBorderUpdateComputeMain",
+                rhi::ShaderStage::Compute,
+                rhi::ShaderSourceLanguage::Slang};
+            auto objectCreation4 = device_.createComputePipeline(borderUpdateDesc);
+            if (!objectCreation4)
+                return {false, objectCreation4.status().diagnosticId()};
+            probeBorderUpdatePipeline_ = std::move(objectCreation4).takeValue();
+
+            rhi::ComputePipelineDesc resolveDesc;
+            resolveDesc.label = "DdgiResolvePipeline";
+            resolveDesc.layout = pipelineLayout_.get();
+            resolveDesc.shaderPackage = &shaderPackage_;
+            resolveDesc.computeShader = {shaderPath,
+                "giIrradianceResolveComputeMain",
+                rhi::ShaderStage::Compute,
+                rhi::ShaderSourceLanguage::Slang};
+            auto objectCreation5 = device_.createComputePipeline(resolveDesc);
+            if (!objectCreation5)
+                return {false, objectCreation5.status().diagnosticId()};
+            resolvePipeline_ = std::move(objectCreation5).takeValue();
+
+            // Phase 3: ProbeRelocate pipeline. Shares the same pipeline layout
+            // (binding 9 ProbeStateBuffer is declared in the set). Writes offsets
+            // into the SSBO; update/resolve read them via probeWorldPos.
+            rhi::ComputePipelineDesc relocateDesc;
+            relocateDesc.label = "DdgiProbeRelocatePipeline";
+            relocateDesc.layout = pipelineLayout_.get();
+            relocateDesc.shaderPackage = &shaderPackage_;
+            relocateDesc.computeShader = {shaderPath,
+                "giProbeRelocateComputeMain",
+                rhi::ShaderStage::Compute,
+                rhi::ShaderSourceLanguage::Slang};
+            auto objectCreation6 = device_.createComputePipeline(relocateDesc);
+            if (!objectCreation6)
+                return {false, objectCreation6.status().diagnosticId()};
+            probeRelocatePipeline_ = std::move(objectCreation6).takeValue();
+
+            // --- Descriptor arena (double-buffered: 2 slots x 3 descriptor sets = 6) ---
+            // Each set has 32 active bindings (0-5 and 7-32; binding 6 was the
+            // removed depth sampler) incl. ProbeStateBuffer, Phase 4
+            // SceneBvhNodes/SceneBvhLeaves, shared sky environment, and bounded
+            // local-light influence data. BorderUpdate reuses ProbeUpdate's set;
+            // the three descriptor-set classes each remain double-buffered to
+            // avoid stomping an in-flight frame's writes.
+            auto objectCreation7 = device_.createDescriptorArena({
+                "DdgiDescriptorArena",
+                kDdgiDescriptorSetSlots * 3u,
+                kDdgiDescriptorSetSlots * 3u * 32u,
             });
-        rhi::SamplerDesc csmSamplerDesc{
-            "DdgiCsmShadowSampler",
-            rhi::SamplerFilter::Nearest,
-            rhi::SamplerFilter::Nearest,
-            rhi::SamplerAddressMode::ClampToEdge,
-            rhi::SamplerAddressMode::ClampToEdge,
-            rhi::SamplerAddressMode::ClampToEdge,
-        };
-        csmSamplerDesc.mipFilter = rhi::SamplerMipFilter::Nearest;
-        csmShadowSampler_ = device_.createSampler(csmSamplerDesc);
-        if (!csmShadowView_ || !csmShadowSampler_) {
-            return {false, "DDGI CSM shadow resource view creation failed"};
-        }
-
-        // Explicit neutral reflectance for legacy categories without authored input.
-        neutralAlbedoTexture_ = device_.createTexture({"DdgiNeutralAlbedo",
-            {1u, 1u, 1u},
-            rhi::TextureFormat::Rgba8Unorm,
-            rhi::TextureUsage::Sampled | rhi::TextureUsage::CopyDst,
-            rhi::MemoryUsage::GpuOnly,
-            rhi::ResourceState::Undefined});
-        if (!neutralAlbedoTexture_)
-            return {false, "DDGI-NEUTRAL-ALBEDO-CREATE-FAILED"};
-        neutralAlbedoView_ = device_.createTextureView(*neutralAlbedoTexture_,
-            {"DdgiNeutralAlbedoView",
-                rhi::TextureFormat::Rgba8Unorm,
-                rhi::TextureUsage::Sampled,
-                rhi::TextureViewDimension::Texture2D});
-        if (!neutralAlbedoView_)
-            return {false, "DDGI-NEUTRAL-ALBEDO-VIEW-FAILED"};
-        std::array<std::uint8_t, rhi::kTextureUploadRowPitchAlignment> neutralPixels{};
-        neutralPixels[0] = neutralPixels[1] = neutralPixels[2] = 128u;
-        neutralPixels[3] = 255u;
-        const auto neutralUpload = uploadTextureRgba8(device_,
-            *neutralAlbedoTexture_,
-            neutralPixels.data(),
-            1u,
-            1u,
-            neutralPixels.size(),
-            1u);
-        if (!neutralUpload.success)
-            return neutralUpload;
-        const auto emptyMaterials = DdgiSceneMaterials{}.pack();
-        const auto materialUpload = setSceneMaterials(emptyMaterials);
-        if (!materialUpload.success)
-            return materialUpload;
-
-        // --- Bounded local-light buffers (bindings 20/21) ---
-        localLightBuffer_ = device_.createBuffer({
-            "DdgiLocalLights",
-            kDdgiMaxLocalLights * sizeof(DdgiLocalLightGpu),
-            rhi::ResourceUsage::StorageBuffer | rhi::ResourceUsage::CopyDst,
-            rhi::MemoryUsage::CpuToGpu,
-            rhi::ResourceState::Undefined,
-        });
-        const auto totalProbeCount =
-            static_cast<std::size_t>(probeCountX) * probeCountY * probeCountZ;
-        probeLocalLightInfluenceBuffer_ = device_.createBuffer({
-            "DdgiProbeLocalLightInfluences",
-            totalProbeCount * kDdgiMaxLocalLightsPerProbe * sizeof(std::uint32_t),
-            rhi::ResourceUsage::StorageBuffer | rhi::ResourceUsage::CopyDst,
-            rhi::MemoryUsage::CpuToGpu,
-            rhi::ResourceState::Undefined,
-        });
-        if (!localLightBuffer_ || !probeLocalLightInfluenceBuffer_) {
-            return {false, "DDGI local-light buffer creation failed"};
-        }
-        arp::core::pmr::Vector<DdgiLocalLightGpu> zeroLights(
-            kDdgiMaxLocalLights, DdgiLocalLightGpu{}, &arp::core::defaultCpuMemoryResource());
-        const auto lightsWritten = device_.writeBuffer(
-            *localLightBuffer_, zeroLights.data(), zeroLights.size() * sizeof(DdgiLocalLightGpu));
-        if (!lightsWritten.success) {
-            return {false,
-                "DDGI local-light buffer initialization failed: " + lightsWritten.diagnostics};
-        }
-        arp::core::pmr::Vector<std::uint32_t> emptyInfluences(
-            totalProbeCount * kDdgiMaxLocalLightsPerProbe,
-            kDdgiInvalidLocalLightIndex,
-            &arp::core::defaultCpuMemoryResource());
-        const auto influencesWritten = device_.writeBuffer(*probeLocalLightInfluenceBuffer_,
-            emptyInfluences.data(),
-            emptyInfluences.size() * sizeof(std::uint32_t));
-        if (!influencesWritten.success) {
-            return {false,
-                "DDGI local-light influence initialization failed: "
-                    + influencesWritten.diagnostics};
-        }
-
-        // --- Probe-state SSBO (Phase 3, persistent) ---
-        // Per-probe relocation offset/status, authored by the ProbeRelocate
-        // compute pass and read by probe-update + resolve via probeWorldPos.
-        // Not imported into the FrameGraph (no importBufferRef API) - bound
-        // directly like the baked terrain payload. Initial state Undefined; the first
-        // ProbeRelocate pass writes before any consumer reads. Zero-initialized
-        // so all probes start grid-aligned (offset=0, status=None).
-        const std::uint32_t probeStateCount = probeCountX * probeCountY * probeCountZ;
-        for (int stateIndex = 0; stateIndex < 2; ++stateIndex) {
-            probeStateBuffer_[stateIndex] = arp::core::shareUnique(device_.createBuffer({
-                stateIndex == 0 ? "DdgiProbeState0" : "DdgiProbeState1",
-                probeStateCount * sizeof(ProbeState),
-                rhi::ResourceUsage::StorageBuffer | rhi::ResourceUsage::CopySrc
-                    | rhi::ResourceUsage::CopyDst,
-                rhi::MemoryUsage::CpuToGpu,
-                rhi::ResourceState::ShaderRead,
-            }));
-            if (!probeStateBuffer_[stateIndex]) {
-                return {false, "DDGI probe-state SSBO creation failed"};
+            if (!objectCreation7)
+                return {false, objectCreation7.status().diagnosticId()};
+            descriptorArena_ = std::move(objectCreation7).takeValue();
+            for (std::uint32_t slot = 0; slot < kDdgiDescriptorSetSlots; ++slot) {
+                auto relocate = descriptorArena_->allocateDescriptorSet(
+                    {"DdgiProbeRelocateSet", ddgiSetLayout});
+                if (!relocate)
+                    return {false, relocate.status().diagnosticId()};
+                relocateSets_[slot] = std::move(relocate).takeValue();
+                auto update =
+                    descriptorArena_->allocateDescriptorSet({"DdgiProbeUpdateSet", ddgiSetLayout});
+                if (!update)
+                    return {false, update.status().diagnosticId()};
+                probeUpdateSets_[slot] = std::move(update).takeValue();
+                auto resolve =
+                    descriptorArena_->allocateDescriptorSet({"DdgiResolveSet", ddgiSetLayout});
+                if (!resolve)
+                    return {false, resolve.status().diagnosticId()};
+                resolveSets_[slot] = std::move(resolve).takeValue();
             }
-            arp::core::pmr::Vector<ProbeState> zeroStates(
-                probeStateCount, std::pmr::get_default_resource());
-            for (auto& s : zeroStates) {
-                s = ProbeState{};
-            }
-            const auto stateWritten = device_.writeBuffer(*probeStateBuffer_[stateIndex],
-                zeroStates.data(),
-                probeStateCount * sizeof(ProbeState));
-            if (!stateWritten.success) {
-                return {
-                    false, "DDGI probe-state SSBO zero-init failed: " + stateWritten.diagnostics};
-            }
-        }
 
-        // Split ProbeTrace transient: one radiance/distance float4 per
-        // bounded ray and logical probe. Blend stages consume it before the
-        // current frame's distance moments are committed.
-        probeTraceBuffer_ = device_.createBuffer({
-            "DdgiProbeTraceRecords",
-            static_cast<std::size_t>(probeStateCount) * kMaximumRaysPerProbe * sizeof(float[4]),
-            rhi::ResourceUsage::StorageBuffer | rhi::ResourceUsage::CopyDst,
-            rhi::MemoryUsage::CpuToGpu,
-            rhi::ResourceState::Undefined,
-        });
-        if (!probeTraceBuffer_) {
-            return {false, "DDGI probe trace transient buffer creation failed"};
-        }
+            // --- Samplers ---
+            auto probeSamplerCreation = device_.createSampler({
+                "DdgiProbeSampler",
+                rhi::SamplerFilter::Linear,
+                rhi::SamplerFilter::Linear,
+                rhi::SamplerAddressMode::ClampToEdge,
+                rhi::SamplerAddressMode::ClampToEdge,
+                rhi::SamplerAddressMode::ClampToEdge,
+            });
+            if (!probeSamplerCreation)
+                return {false, probeSamplerCreation.status().diagnosticId()};
+            probeSampler_ = std::move(probeSamplerCreation).takeValue();
 
-        // --- Phase 4: scene BVH SSBOs (bindings 10, 11, persistent) ---
-        // Three SSBOs: GpuBvhNodeData[] (32B each) for the flat AABB tree,
-        // GpuBvhLeafData[] (96B each) for triangle leaves, and a float4
-        // emissive record per leaf. All are rebuilt each frame by
-        // updateSceneBvh() from the active scene
-        // payload and uploaded via writeBuffer. Initial allocation uses a
-        // conservative estimate (256 nodes + 128 triangles); the buffers are
-        // recreated if a frame's geometry exceeds the current capacity. The
-        // first frame leaves them empty (triangleCount=0), so the shader
-        // falls back to marchTerrain - DDGI is never dark on frame 1.
-        //
-        // Not imported into the FrameGraph (no importBufferRef API) - bound
-        // directly like the baked terrain payload / probeStateBuffer_. Initial state
-        // Undefined; the first updateSceneBvh writes before any consumer
-        // reads. CpuToGpu memory is required because GpuDevice::writeBuffer
-        // writes through the Vulkan RHI's native mapped allocation.
-        if (sceneGeometryRayQuerySupported_) {
-            sceneBvhNodesBuffer_ = device_.createBuffer({
-                "DdgiSceneBvhNodes",
-                kInitialBvhNodeCapacity * sizeof(GpuBvhNodeData),
+            const auto terrainUpload =
+                terrainPayload_.create(device_, bakedTerrain, terrainGeneration);
+            if (!terrainUpload.success) {
+                return {false, terrainUpload.diagnostics};
+            }
+
+            // --- Terrain min/max hierarchy (binding 23) ---
+            // The hierarchy is persistent scene data. Level-0 cells carry
+            // conservative sampled bounds; coarser levels aggregate child bounds
+            // so the shader can reject impossible ray segments before refinement.
+            auto bufferCreation0 = device_.createBuffer({
+                "DdgiTerrainMinMaxHierarchy",
+                static_cast<std::uint64_t>(DdgiTerrainMinMaxHierarchyLayout{}.totalRecordCount())
+                    * sizeof(std::array<float, 4>),
                 rhi::ResourceUsage::StorageBuffer | rhi::ResourceUsage::CopyDst,
                 rhi::MemoryUsage::CpuToGpu,
                 rhi::ResourceState::Undefined,
             });
-            sceneBvhLeavesBuffer_ = device_.createBuffer({
-                "DdgiSceneBvhLeaves",
-                kInitialBvhLeafCapacity * sizeof(GpuBvhLeafData),
-                rhi::ResourceUsage::StorageBuffer | rhi::ResourceUsage::CopyDst,
-                rhi::MemoryUsage::CpuToGpu,
-                rhi::ResourceState::Undefined,
-            });
-            sceneBvhEmissiveBuffer_ = device_.createBuffer({
-                "DdgiSceneBvhEmissive",
-                kInitialBvhLeafCapacity * sizeof(GpuBvhEmissiveData),
-                rhi::ResourceUsage::StorageBuffer | rhi::ResourceUsage::CopyDst,
-                rhi::MemoryUsage::CpuToGpu,
-                rhi::ResourceState::Undefined,
-            });
-            sceneBvhDynamicNodesBuffer_ = device_.createBuffer({
-                "DdgiDynamicTlasNodes",
-                kInitialBvhNodeCapacity * sizeof(GpuBvhNodeData),
-                rhi::ResourceUsage::StorageBuffer | rhi::ResourceUsage::CopyDst,
-                rhi::MemoryUsage::CpuToGpu,
-                rhi::ResourceState::Undefined,
-            });
-            sceneBvhDynamicLeavesBuffer_ = device_.createBuffer({
-                "DdgiDynamicTlasLeaves",
-                kInitialBvhLeafCapacity * sizeof(GpuBvhLeafData),
-                rhi::ResourceUsage::StorageBuffer | rhi::ResourceUsage::CopyDst,
-                rhi::MemoryUsage::CpuToGpu,
-                rhi::ResourceState::Undefined,
-            });
-            sceneBvhDynamicEmissiveBuffer_ = device_.createBuffer({
-                "DdgiDynamicTlasEmissive",
-                kInitialBvhLeafCapacity * sizeof(GpuBvhEmissiveData),
-                rhi::ResourceUsage::StorageBuffer | rhi::ResourceUsage::CopyDst,
-                rhi::MemoryUsage::CpuToGpu,
-                rhi::ResourceState::Undefined,
-            });
-            sceneBvhInstanceBuffer_ = device_.createBuffer({
-                "DdgiSceneBvhInstances",
-                kMaximumSceneBvhInstances * sizeof(DdgiSceneBvhInstance),
-                rhi::ResourceUsage::StorageBuffer | rhi::ResourceUsage::CopyDst,
-                rhi::MemoryUsage::CpuToGpu,
-                rhi::ResourceState::Undefined,
-            });
-            if (!sceneBvhNodesBuffer_ || !sceneBvhLeavesBuffer_ || !sceneBvhEmissiveBuffer_
-                || !sceneBvhDynamicNodesBuffer_ || !sceneBvhDynamicLeavesBuffer_
-                || !sceneBvhDynamicEmissiveBuffer_ || !sceneBvhInstanceBuffer_) {
-                return {false, "DDGI Phase 4 scene BVH SSBO creation failed"};
+            if (!bufferCreation0)
+                return {false, bufferCreation0.status().diagnosticId()};
+            terrainMinMaxHierarchyBuffer_ = std::move(bufferCreation0).takeValue();
+            auto terrainHierarchy = buildDdgiTerrainMinMaxHierarchy(bakedTerrain);
+            if (geometryOnly) {
+                // minX > maxX and minZ > maxZ form the explicit no-analytic-
+                // surface sentinel. terrainContains() and marchTerrain() then
+                // short-circuit; probe rays use scene BVH geometry and sky misses.
+                terrainHierarchy[0] = {1.0f, 1.0f, -1.0f, -1.0f};
             }
-            sceneBvhNodeCapacity_ = kInitialBvhNodeCapacity;
-            sceneBvhLeafCapacity_ = kInitialBvhLeafCapacity;
-            sceneBvhDynamicNodeCapacity_ = kInitialBvhNodeCapacity;
-            sceneBvhDynamicLeafCapacity_ = kInitialBvhLeafCapacity;
-            // Zero-init one node so binding 10 has a valid (empty) root and
-            // the shader's traceSceneBvh sees triangleCount=0 from the PC.
-            // The pipeline sets sceneBvhParams.x to 0 until the first
-            // updateSceneBvh call populates real geometry.
-            GpuBvhNodeData zeroNode{};
-            zeroNode.leftChild = 0xFFFFFFFFu; // leaf marker
-            zeroNode.rightChild = 0u;         // leaf index 0 (also zeroed)
-            const auto nodesWritten =
-                device_.writeBuffer(*sceneBvhNodesBuffer_, &zeroNode, sizeof(GpuBvhNodeData));
-            if (!nodesWritten.success) {
-                return {false,
-                    "DDGI Phase 4 scene BVH nodes zero-init failed: " + nodesWritten.diagnostics};
+            const auto hierarchyWritten = device_.writeBuffer(*terrainMinMaxHierarchyBuffer_,
+                terrainHierarchy.data(),
+                terrainHierarchy.size() * sizeof(std::array<float, 4>));
+            if (!hierarchyWritten.ok()) {
+                return {false, hierarchyWritten.diagnosticId()};
             }
-            GpuBvhLeafData zeroLeaf{};
-            const auto leavesWritten =
-                device_.writeBuffer(*sceneBvhLeavesBuffer_, &zeroLeaf, sizeof(GpuBvhLeafData));
-            if (!leavesWritten.success) {
-                return {false,
-                    "DDGI Phase 4 scene BVH leaves zero-init failed: " + leavesWritten.diagnostics};
-            }
-            GpuBvhEmissiveData zeroEmissive{};
-            const auto emissiveWritten = device_.writeBuffer(
-                *sceneBvhEmissiveBuffer_, &zeroEmissive, sizeof(GpuBvhEmissiveData));
-            if (!emissiveWritten.success) {
-                return {false,
-                    "DDGI Phase 5 emissive buffer zero-init failed: "
-                        + emissiveWritten.diagnostics};
-            }
-            const auto identityInstance = identityBvhInstance();
-            const auto instanceWritten = device_.writeBuffer(
-                *sceneBvhInstanceBuffer_, &identityInstance, sizeof(identityInstance));
-            if (!instanceWritten.success) {
-                return {false,
-                    "DDGI scene instance table initialization failed: "
-                        + instanceWritten.diagnostics};
-            }
-        }
 
-        // --- Ping-pong probe irradiance textures (persistent) ---
-        // Rgba16Float, Storage|Sampled, GpuOnly. Two textures for temporal
-        // hysteresis: read previous frame, write current frame, swap at end.
-        // Initial state Undefined; the probe-update shader handles first-frame
-        // hysteresis gracefully (history contribution clamped to valid range).
-        for (int i = 0; i < 2; ++i) {
-            const auto label = (i == 0) ? "DdgiProbeIrradianceA" : "DdgiProbeIrradianceB";
-            rhi::TextureDesc texDesc;
-            texDesc.label = label;
-            texDesc.extent = {probeTexWidth, probeTexHeight, 1u};
-            texDesc.format = rhi::TextureFormat::Rgba16Float;
-            texDesc.usage = rhi::TextureUsage::Storage | rhi::TextureUsage::Sampled
-                | rhi::TextureUsage::CopySrc | rhi::TextureUsage::CopyDst;
-            texDesc.memory = rhi::MemoryUsage::GpuOnly;
-            texDesc.initialState = rhi::ResourceState::Undefined;
-            texDesc.mipLevelCount = 1u;
-            texDesc.arrayLayerCount = 1u;
-            texDesc.cubeCompatible = false;
-            auto tex = device_.createTexture(texDesc);
-            if (!tex) {
-                return {false, "DDGI probe irradiance texture creation failed"};
-            }
-            rhi::TextureViewDesc viewDesc;
-            viewDesc.label = std::pmr::string(label) + "View";
-            viewDesc.format = rhi::TextureFormat::Rgba16Float;
-            viewDesc.usage = rhi::TextureUsage::Storage | rhi::TextureUsage::Sampled;
-            viewDesc.dimension = rhi::TextureViewDimension::Texture2D;
-            viewDesc.baseMipLevel = 0u;
-            viewDesc.mipLevelCount = 1u;
-            viewDesc.baseArrayLayer = 0u;
-            viewDesc.arrayLayerCount = 1u;
-            viewDesc.aspect = rhi::TextureAspect::Color;
-            auto view = device_.createTextureView(*tex, viewDesc);
-            if (!view) {
-                return {false, "DDGI probe irradiance texture view creation failed"};
-            }
-            probeIrradiance_[i] = std::shared_ptr<rhi::GpuTexture>(std::move(tex));
-            probeIrradianceView_[i] = std::move(view);
-        }
-
-        // --- Ping-pong probe depth moments textures (Phase 2) ---
-        // Rgba16Float (mean depth, mean depth^2 in .xy), Storage|Sampled, GpuOnly. Same
-        // ping-pong structure as irradiance: read previous frame's moments
-        // (ProbeDepthMomentsHistory), write current frame's (ProbeDepthMomentsOut),
-        // swap at end of frame. The variance E[d^2]-E[d]^2 consumed by the
-        // Chebyshev AO in the resolve is only valid if both moments come from
-        // the same frame, so the hysteresis blend in the shader applies the
-        // same factor to both channels. Format is fixed by the capability gate
-        // above (Rgba16Float storage must be Native; no degraded fallback).
-        for (int i = 0; i < 2; ++i) {
-            const auto label = (i == 0) ? "DdgiProbeMomentsA" : "DdgiProbeMomentsB";
-            rhi::TextureDesc texDesc;
-            texDesc.label = label;
-            texDesc.extent = {distanceTexWidth, distanceTexHeight, 1u};
-            texDesc.format = momentsFormat_;
-            texDesc.usage = rhi::TextureUsage::Storage | rhi::TextureUsage::Sampled
-                | rhi::TextureUsage::CopySrc | rhi::TextureUsage::CopyDst;
-            texDesc.memory = rhi::MemoryUsage::GpuOnly;
-            texDesc.initialState = rhi::ResourceState::Undefined;
-            texDesc.mipLevelCount = 1u;
-            texDesc.arrayLayerCount = 1u;
-            texDesc.cubeCompatible = false;
-            auto tex = device_.createTexture(texDesc);
-            if (!tex) {
-                return {false, "DDGI probe depth moments texture creation failed"};
-            }
-            rhi::TextureViewDesc viewDesc;
-            viewDesc.label = std::pmr::string(label) + "View";
-            viewDesc.format = momentsFormat_;
-            viewDesc.usage = rhi::TextureUsage::Storage | rhi::TextureUsage::Sampled;
-            viewDesc.dimension = rhi::TextureViewDimension::Texture2D;
-            viewDesc.baseMipLevel = 0u;
-            viewDesc.mipLevelCount = 1u;
-            viewDesc.baseArrayLayer = 0u;
-            viewDesc.arrayLayerCount = 1u;
-            viewDesc.aspect = rhi::TextureAspect::Color;
-            auto view = device_.createTextureView(*tex, viewDesc);
-            if (!view) {
-                return {false, "DDGI probe depth moments texture view creation failed"};
-            }
-            probeDepthMoments_[i] = std::shared_ptr<rhi::GpuTexture>(std::move(tex));
-            probeDepthMomentsView_[i] = std::move(view);
-        }
-
-        // --- Ping-pong half-res GI output textures (persistent) ---
-        for (int i = 0; i < 2; ++i) {
-            const auto label = (i == 0) ? "DdgiGiOutputA" : "DdgiGiOutputB";
-            rhi::TextureDesc texDesc;
-            texDesc.label = label;
-            texDesc.extent = {giOutputWidth, giOutputHeight, 1u};
-            texDesc.format = rhi::TextureFormat::Rgba16Float;
-            texDesc.usage = rhi::TextureUsage::Storage | rhi::TextureUsage::Sampled
-                | rhi::TextureUsage::CopySrc;
-            texDesc.memory = rhi::MemoryUsage::GpuOnly;
-            texDesc.initialState = rhi::ResourceState::Undefined;
-            texDesc.mipLevelCount = 1u;
-            texDesc.arrayLayerCount = 1u;
-            texDesc.cubeCompatible = false;
-            auto tex = device_.createTexture(texDesc);
-            if (!tex) {
-                return {false, "DDGI GI output texture creation failed"};
-            }
-            rhi::TextureViewDesc viewDesc;
-            viewDesc.label = std::pmr::string(label) + "View";
-            viewDesc.format = rhi::TextureFormat::Rgba16Float;
-            viewDesc.usage = rhi::TextureUsage::Storage | rhi::TextureUsage::Sampled;
-            viewDesc.dimension = rhi::TextureViewDimension::Texture2D;
-            viewDesc.baseMipLevel = 0u;
-            viewDesc.mipLevelCount = 1u;
-            viewDesc.baseArrayLayer = 0u;
-            viewDesc.arrayLayerCount = 1u;
-            viewDesc.aspect = rhi::TextureAspect::Color;
-            auto view = device_.createTextureView(*tex, viewDesc);
-            if (!view) {
-                return {false, "DDGI GI output texture view creation failed"};
-            }
-            giOutput_[i] = std::shared_ptr<rhi::GpuTexture>(std::move(tex));
-            giOutputView_[i] = std::move(view);
-        }
-
-        // Resolve's shared DDGI layout retains two storage-texture bindings
-        // that the resolve entry point does not access. WebGPU still validates
-        // their writable usage and forbids aliasing with sampled history or
-        // another writable binding, so give each slot an independent 1x1
-        // storage dummy rather than reusing a live atlas/output view.
-        for (std::uint32_t i = 0u; i < resolveDummyStorage_.size(); ++i) {
-            const auto label = i == 0u ? "DdgiResolveStorageDummy0" : "DdgiResolveStorageDummy1";
-            rhi::TextureDesc texDesc;
-            texDesc.label = label;
-            texDesc.extent = {1u, 1u, 1u};
-            texDesc.format = rhi::TextureFormat::Rgba16Float;
-            texDesc.usage = rhi::TextureUsage::Storage;
-            texDesc.memory = rhi::MemoryUsage::GpuOnly;
-            texDesc.initialState = rhi::ResourceState::Undefined;
-            auto tex = device_.createTexture(texDesc);
-            if (!tex) {
-                return {false, "DDGI resolve storage dummy creation failed"};
-            }
-            rhi::TextureViewDesc viewDesc;
-            viewDesc.label = std::pmr::string(label) + "View";
-            viewDesc.format = rhi::TextureFormat::Rgba16Float;
-            viewDesc.usage = rhi::TextureUsage::Storage;
-            viewDesc.dimension = rhi::TextureViewDimension::Texture2D;
-            viewDesc.baseMipLevel = 0u;
-            viewDesc.mipLevelCount = 1u;
-            viewDesc.baseArrayLayer = 0u;
-            viewDesc.arrayLayerCount = 1u;
-            viewDesc.aspect = rhi::TextureAspect::Color;
-            auto view = device_.createTextureView(*tex, viewDesc);
-            if (!view) {
-                return {false, "DDGI resolve storage dummy view creation failed"};
-            }
-            resolveDummyStorage_[i] = std::shared_ptr<rhi::GpuTexture>(std::move(tex));
-            resolveDummyStorageView_[i] = std::move(view);
-        }
-
-        // Hard-budgeted logical probe indices authored by the CPU scheduler.
-        // One buffer per in-flight descriptor slot avoids overwriting a list
-        // still consumed by the GPU on the preceding frame.
-        for (std::uint32_t slot = 0u; slot < kDdgiDescriptorSetSlots; ++slot) {
-            probeUpdateListBuffer_[slot] = device_.createBuffer({
-                slot == 0u ? "DdgiProbeUpdateList0" : "DdgiProbeUpdateList1",
-                probeStateCount * sizeof(std::uint32_t),
-                rhi::ResourceUsage::StorageBuffer | rhi::ResourceUsage::CopyDst,
-                rhi::MemoryUsage::CpuToGpu,
-                rhi::ResourceState::Undefined,
-            });
-            if (!probeUpdateListBuffer_[slot]) {
-                return {false, "DDGI probe update-list SSBO creation failed"};
-            }
-            const std::uint32_t zeroIndex = 0u;
-            const auto initialized =
-                device_.writeBuffer(*probeUpdateListBuffer_[slot], &zeroIndex, sizeof(zeroIndex));
-            if (!initialized.success) {
-                return {
-                    false, "DDGI probe update-list SSBO init failed: " + initialized.diagnostics};
-            }
-        }
-        probeScheduler_ = arp::core::makeUnique<DdgiProbeScheduler>(
-            std::array<std::uint32_t, 3>{probeCountX, probeCountY, probeCountZ}, probeStateCount);
-        for (std::uint32_t slot = 0u; slot < kDdgiDescriptorSetSlots; ++slot) {
-            samplingConstantsBuffer_[slot] = arp::core::shareUnique(device_.createBuffer({
-                slot == 0u ? "DdgiSamplingConstants0" : "DdgiSamplingConstants1",
-                sizeof(DdgiSamplingConstantsGpu),
+            // --- Shared sky environment UBO (binding 19) ---
+            // Sky colors, angular sun terms, and pre-exposure are scene-owned
+            // inputs. The default contract is deliberately black so a missing
+            // host upload cannot inject plausible-looking daylight into probes.
+            auto bufferCreation1 = device_.createBuffer({
+                "DdgiSkyEnvironmentUbo",
+                sizeof(DdgiSkyEnvironmentGpu),
                 rhi::ResourceUsage::UniformBuffer | rhi::ResourceUsage::CopyDst,
                 rhi::MemoryUsage::CpuToGpu,
-                rhi::ResourceState::ShaderRead,
-            }));
-            if (!samplingConstantsBuffer_[slot]) {
-                return {false, "DDGI sampling constants UBO creation failed"};
+                rhi::ResourceState::Undefined,
+            });
+            if (!bufferCreation1)
+                return {false, bufferCreation1.status().diagnosticId()};
+            skyEnvironmentUbo_ = std::move(bufferCreation1).takeValue();
+            const auto skyEnvironmentGpu = packDdgiSkyEnvironment(DdgiSkyEnvironmentDesc{});
+            const auto skyEnvironmentWritten = device_.writeBuffer(
+                *skyEnvironmentUbo_, &skyEnvironmentGpu, sizeof(skyEnvironmentGpu));
+            if (!skyEnvironmentWritten.ok()) {
+                return {false, skyEnvironmentWritten.diagnosticId()};
             }
-        }
+            cachedSkyEnvironment_ = skyEnvironmentGpu;
+            skyEnvironmentUploadValid_ = true;
 
-        telemetry_.capabilityMode = DdgiCapabilityMode::Equivalent;
-        const std::uint64_t probeCount =
-            static_cast<std::uint64_t>(probeCountX) * probeCountY * probeCountZ;
-        telemetry_.atlasBytes = 2u * 8u
-                * (static_cast<std::uint64_t>(probeTextureSize_[0]) * probeTextureSize_[1]
-                    + static_cast<std::uint64_t>(probeCountX * kDistancePhysicalTexels)
-                        * (probeCountY * probeCountZ * kDistancePhysicalTexels)
-                    + static_cast<std::uint64_t>(giOutputWidth) * giOutputHeight)
-            + 2u * probeCount * sizeof(ProbeState);
+            // --- Directional CSM contract (bindings 28-30) ---
+            // The default shadow block is disabled, but all three resources are
+            // real backend-owned objects so every shared DDGI descriptor set is
+            // executable on Vulkan, Null, and a Metal/WebGPU lowering path.
+            auto bufferCreation2 = device_.createBuffer({
+                "DdgiCsmShadowUbo",
+                sizeof(DdgiCsmShadowDesc),
+                rhi::ResourceUsage::UniformBuffer | rhi::ResourceUsage::CopyDst,
+                rhi::MemoryUsage::CpuToGpu,
+                rhi::ResourceState::Undefined,
+            });
+            if (!bufferCreation2)
+                return {false, bufferCreation2.status().diagnosticId()};
+            csmShadowUbo_ = std::move(bufferCreation2).takeValue();
+            DdgiCsmShadowDesc defaultCsm;
+            defaultCsm.shadowParams[0] = 0.0f;
+            const auto csmWritten =
+                device_.writeBuffer(*csmShadowUbo_, &defaultCsm, sizeof(defaultCsm));
+            if (!csmWritten.ok()) {
+                return {false, csmWritten.diagnosticId()};
+            }
+            cachedCsmShadow_ = defaultCsm;
+            csmShadowUploadValid_ = true;
+            auto textureCreation0 = device_.createTexture({
+                "DdgiCsmShadowMap",
+                {1u, 1u, 1u},
+                rhi::TextureFormat::D32Float,
+                rhi::TextureUsage::Sampled | rhi::TextureUsage::CopyDst,
+                rhi::MemoryUsage::GpuOnly,
+                rhi::ResourceState::Undefined,
+            });
+            if (!textureCreation0)
+                return {false, textureCreation0.status().diagnosticId()};
+            csmShadowTexture_ = std::move(textureCreation0).takeValue();
+            auto textureCreation1 = device_.createTextureView(*csmShadowTexture_,
+                {
+                    "DdgiCsmShadowMapView",
+                    rhi::TextureFormat::D32Float,
+                    rhi::TextureUsage::Sampled,
+                    rhi::TextureViewDimension::Texture2D,
+                    0u,
+                    1u,
+                    0u,
+                    1u,
+                    rhi::TextureAspect::Depth,
+                });
+            if (!textureCreation1)
+                return {false, textureCreation1.status().diagnosticId()};
+            csmShadowView_ = std::move(textureCreation1).takeValue();
+            rhi::SamplerDesc csmSamplerDesc{
+                "DdgiCsmShadowSampler",
+                rhi::SamplerFilter::Nearest,
+                rhi::SamplerFilter::Nearest,
+                rhi::SamplerAddressMode::ClampToEdge,
+                rhi::SamplerAddressMode::ClampToEdge,
+                rhi::SamplerAddressMode::ClampToEdge,
+            };
+            csmSamplerDesc.mipFilter = rhi::SamplerMipFilter::Nearest;
+            auto csmShadowSamplerCreation = device_.createSampler(csmSamplerDesc);
+            if (!csmShadowSamplerCreation)
+                return {false, csmShadowSamplerCreation.status().diagnosticId()};
+            csmShadowSampler_ = std::move(csmShadowSamplerCreation).takeValue();
 
-        recordingReady_ = true;
-        return {true, ""};
+            // Explicit neutral reflectance for legacy categories without authored input.
+            auto textureCreation2 = device_.createTexture({"DdgiNeutralAlbedo",
+                {1u, 1u, 1u},
+                rhi::TextureFormat::Rgba8Unorm,
+                rhi::TextureUsage::Sampled | rhi::TextureUsage::CopyDst,
+                rhi::MemoryUsage::GpuOnly,
+                rhi::ResourceState::Undefined});
+            if (!textureCreation2)
+                return {false, textureCreation2.status().diagnosticId()};
+            neutralAlbedoTexture_ = std::move(textureCreation2).takeValue();
+            auto textureCreation3 = device_.createTextureView(*neutralAlbedoTexture_,
+                {"DdgiNeutralAlbedoView",
+                    rhi::TextureFormat::Rgba8Unorm,
+                    rhi::TextureUsage::Sampled,
+                    rhi::TextureViewDimension::Texture2D});
+            if (!textureCreation3)
+                return {false, textureCreation3.status().diagnosticId()};
+            neutralAlbedoView_ = std::move(textureCreation3).takeValue();
+            std::array<std::uint8_t, rhi::kTextureUploadRowPitchAlignment> neutralPixels{};
+            neutralPixels[0] = neutralPixels[1] = neutralPixels[2] = 128u;
+            neutralPixels[3] = 255u;
+            const auto neutralUpload = uploadTextureRgba8(device_,
+                *neutralAlbedoTexture_,
+                neutralPixels.data(),
+                1u,
+                1u,
+                neutralPixels.size(),
+                1u);
+            if (!neutralUpload.success)
+                return neutralUpload;
+            const auto emptyMaterials = DdgiSceneMaterials{}.pack();
+            const auto materialUpload = setSceneMaterials(emptyMaterials);
+            if (!materialUpload.success)
+                return materialUpload;
+
+            // --- Bounded local-light buffers (bindings 20/21) ---
+            auto bufferCreation3 = device_.createBuffer({
+                "DdgiLocalLights",
+                kDdgiMaxLocalLights * sizeof(DdgiLocalLightGpu),
+                rhi::ResourceUsage::StorageBuffer | rhi::ResourceUsage::CopyDst,
+                rhi::MemoryUsage::CpuToGpu,
+                rhi::ResourceState::Undefined,
+            });
+            if (!bufferCreation3)
+                return {false, bufferCreation3.status().diagnosticId()};
+            localLightBuffer_ = std::move(bufferCreation3).takeValue();
+            const auto totalProbeCount =
+                static_cast<std::size_t>(probeCountX) * probeCountY * probeCountZ;
+            auto bufferCreation4 = device_.createBuffer({
+                "DdgiProbeLocalLightInfluences",
+                totalProbeCount * kDdgiMaxLocalLightsPerProbe * sizeof(std::uint32_t),
+                rhi::ResourceUsage::StorageBuffer | rhi::ResourceUsage::CopyDst,
+                rhi::MemoryUsage::CpuToGpu,
+                rhi::ResourceState::Undefined,
+            });
+            if (!bufferCreation4)
+                return {false, bufferCreation4.status().diagnosticId()};
+            probeLocalLightInfluenceBuffer_ = std::move(bufferCreation4).takeValue();
+            arp::core::pmr::Vector<DdgiLocalLightGpu> zeroLights(
+                kDdgiMaxLocalLights, DdgiLocalLightGpu{}, &arp::core::defaultCpuMemoryResource());
+            const auto lightsWritten = device_.writeBuffer(*localLightBuffer_,
+                zeroLights.data(),
+                zeroLights.size() * sizeof(DdgiLocalLightGpu));
+            if (!lightsWritten.ok()) {
+                return {false, lightsWritten.diagnosticId()};
+            }
+            arp::core::pmr::Vector<std::uint32_t> emptyInfluences(
+                totalProbeCount * kDdgiMaxLocalLightsPerProbe,
+                kDdgiInvalidLocalLightIndex,
+                &arp::core::defaultCpuMemoryResource());
+            const auto influencesWritten = device_.writeBuffer(*probeLocalLightInfluenceBuffer_,
+                emptyInfluences.data(),
+                emptyInfluences.size() * sizeof(std::uint32_t));
+            if (!influencesWritten.ok()) {
+                return {false, influencesWritten.diagnosticId()};
+            }
+
+            // --- Probe-state SSBO (Phase 3, persistent) ---
+            // Per-probe relocation offset/status, authored by the ProbeRelocate
+            // compute pass and read by probe-update + resolve via probeWorldPos.
+            // Not imported into the FrameGraph (no importBufferRef API) - bound
+            // directly like the baked terrain payload. Initial state Undefined; the first
+            // ProbeRelocate pass writes before any consumer reads. Zero-initialized
+            // so all probes start grid-aligned (offset=0, status=None).
+            const std::uint32_t probeStateCount = probeCountX * probeCountY * probeCountZ;
+            for (int stateIndex = 0; stateIndex < 2; ++stateIndex) {
+                auto bufferCreation5 = device_.createBuffer({
+                    stateIndex == 0 ? "DdgiProbeState0" : "DdgiProbeState1",
+                    probeStateCount * sizeof(ProbeState),
+                    rhi::ResourceUsage::StorageBuffer | rhi::ResourceUsage::CopySrc
+                        | rhi::ResourceUsage::CopyDst,
+                    rhi::MemoryUsage::CpuToGpu,
+                    rhi::ResourceState::ShaderRead,
+                });
+                if (!bufferCreation5)
+                    return {false, bufferCreation5.status().diagnosticId()};
+                probeStateBuffer_[stateIndex] =
+                    arp::core::shareUnique(std::move(bufferCreation5).takeValue());
+                arp::core::pmr::Vector<ProbeState> zeroStates(
+                    probeStateCount, &core::defaultCpuMemoryResource());
+                for (auto& s : zeroStates) {
+                    s = ProbeState{};
+                }
+                const auto stateWritten = device_.writeBuffer(*probeStateBuffer_[stateIndex],
+                    zeroStates.data(),
+                    probeStateCount * sizeof(ProbeState));
+                if (!stateWritten.ok()) {
+                    return {false, stateWritten.diagnosticId()};
+                }
+            }
+
+            // Split ProbeTrace transient: one radiance/distance float4 per
+            // bounded ray and logical probe. Blend stages consume it before the
+            // current frame's distance moments are committed.
+            auto bufferCreation6 = device_.createBuffer({
+                "DdgiProbeTraceRecords",
+                static_cast<std::size_t>(probeStateCount) * kMaximumRaysPerProbe * sizeof(float[4]),
+                rhi::ResourceUsage::StorageBuffer | rhi::ResourceUsage::CopyDst,
+                rhi::MemoryUsage::CpuToGpu,
+                rhi::ResourceState::Undefined,
+            });
+            if (!bufferCreation6)
+                return {false, bufferCreation6.status().diagnosticId()};
+            probeTraceBuffer_ = std::move(bufferCreation6).takeValue();
+
+            // --- Phase 4: scene BVH SSBOs (bindings 10, 11, persistent) ---
+            // Three SSBOs: GpuBvhNodeData[] (32B each) for the flat AABB tree,
+            // GpuBvhLeafData[] (96B each) for triangle leaves, and a float4
+            // emissive record per leaf. All are rebuilt each frame by
+            // updateSceneBvh() from the active scene
+            // payload and uploaded via writeBuffer. Initial allocation uses a
+            // conservative estimate (256 nodes + 128 triangles); the buffers are
+            // recreated if a frame's geometry exceeds the current capacity. The
+            // first frame leaves them empty (triangleCount=0), so the shader
+            // falls back to marchTerrain - DDGI is never dark on frame 1.
+            //
+            // Not imported into the FrameGraph (no importBufferRef API) - bound
+            // directly like the baked terrain payload / probeStateBuffer_. Initial state
+            // Undefined; the first updateSceneBvh writes before any consumer
+            // reads. CpuToGpu memory is required because GpuDevice::writeBuffer
+            // writes through the Vulkan RHI's native mapped allocation.
+            if (sceneGeometryRayQuerySupported_) {
+                auto bufferCreation7 = device_.createBuffer({
+                    "DdgiSceneBvhNodes",
+                    kInitialBvhNodeCapacity * sizeof(GpuBvhNodeData),
+                    rhi::ResourceUsage::StorageBuffer | rhi::ResourceUsage::CopyDst,
+                    rhi::MemoryUsage::CpuToGpu,
+                    rhi::ResourceState::Undefined,
+                });
+                if (!bufferCreation7)
+                    return {false, bufferCreation7.status().diagnosticId()};
+                sceneBvhNodesBuffer_ = std::move(bufferCreation7).takeValue();
+                auto bufferCreation8 = device_.createBuffer({
+                    "DdgiSceneBvhLeaves",
+                    kInitialBvhLeafCapacity * sizeof(GpuBvhLeafData),
+                    rhi::ResourceUsage::StorageBuffer | rhi::ResourceUsage::CopyDst,
+                    rhi::MemoryUsage::CpuToGpu,
+                    rhi::ResourceState::Undefined,
+                });
+                if (!bufferCreation8)
+                    return {false, bufferCreation8.status().diagnosticId()};
+                sceneBvhLeavesBuffer_ = std::move(bufferCreation8).takeValue();
+                auto bufferCreation9 = device_.createBuffer({
+                    "DdgiSceneBvhEmissive",
+                    kInitialBvhLeafCapacity * sizeof(GpuBvhEmissiveData),
+                    rhi::ResourceUsage::StorageBuffer | rhi::ResourceUsage::CopyDst,
+                    rhi::MemoryUsage::CpuToGpu,
+                    rhi::ResourceState::Undefined,
+                });
+                if (!bufferCreation9)
+                    return {false, bufferCreation9.status().diagnosticId()};
+                sceneBvhEmissiveBuffer_ = std::move(bufferCreation9).takeValue();
+                auto bufferCreation10 = device_.createBuffer({
+                    "DdgiDynamicTlasNodes",
+                    kInitialBvhNodeCapacity * sizeof(GpuBvhNodeData),
+                    rhi::ResourceUsage::StorageBuffer | rhi::ResourceUsage::CopyDst,
+                    rhi::MemoryUsage::CpuToGpu,
+                    rhi::ResourceState::Undefined,
+                });
+                if (!bufferCreation10)
+                    return {false, bufferCreation10.status().diagnosticId()};
+                sceneBvhDynamicNodesBuffer_ = std::move(bufferCreation10).takeValue();
+                auto bufferCreation11 = device_.createBuffer({
+                    "DdgiDynamicTlasLeaves",
+                    kInitialBvhLeafCapacity * sizeof(GpuBvhLeafData),
+                    rhi::ResourceUsage::StorageBuffer | rhi::ResourceUsage::CopyDst,
+                    rhi::MemoryUsage::CpuToGpu,
+                    rhi::ResourceState::Undefined,
+                });
+                if (!bufferCreation11)
+                    return {false, bufferCreation11.status().diagnosticId()};
+                sceneBvhDynamicLeavesBuffer_ = std::move(bufferCreation11).takeValue();
+                auto bufferCreation12 = device_.createBuffer({
+                    "DdgiDynamicTlasEmissive",
+                    kInitialBvhLeafCapacity * sizeof(GpuBvhEmissiveData),
+                    rhi::ResourceUsage::StorageBuffer | rhi::ResourceUsage::CopyDst,
+                    rhi::MemoryUsage::CpuToGpu,
+                    rhi::ResourceState::Undefined,
+                });
+                if (!bufferCreation12)
+                    return {false, bufferCreation12.status().diagnosticId()};
+                sceneBvhDynamicEmissiveBuffer_ = std::move(bufferCreation12).takeValue();
+                auto bufferCreation13 = device_.createBuffer({
+                    "DdgiSceneBvhInstances",
+                    kMaximumSceneBvhInstances * sizeof(DdgiSceneBvhInstance),
+                    rhi::ResourceUsage::StorageBuffer | rhi::ResourceUsage::CopyDst,
+                    rhi::MemoryUsage::CpuToGpu,
+                    rhi::ResourceState::Undefined,
+                });
+                if (!bufferCreation13)
+                    return {false, bufferCreation13.status().diagnosticId()};
+                sceneBvhInstanceBuffer_ = std::move(bufferCreation13).takeValue();
+                sceneBvhNodeCapacity_ = kInitialBvhNodeCapacity;
+                sceneBvhLeafCapacity_ = kInitialBvhLeafCapacity;
+                sceneBvhDynamicNodeCapacity_ = kInitialBvhNodeCapacity;
+                sceneBvhDynamicLeafCapacity_ = kInitialBvhLeafCapacity;
+                // Zero-init one node so binding 10 has a valid (empty) root and
+                // the shader's traceSceneBvh sees triangleCount=0 from the PC.
+                // The pipeline sets sceneBvhParams.x to 0 until the first
+                // updateSceneBvh call populates real geometry.
+                GpuBvhNodeData zeroNode{};
+                zeroNode.leftChild = 0xFFFFFFFFu; // leaf marker
+                zeroNode.rightChild = 0u;         // leaf index 0 (also zeroed)
+                const auto nodesWritten =
+                    device_.writeBuffer(*sceneBvhNodesBuffer_, &zeroNode, sizeof(GpuBvhNodeData));
+                if (!nodesWritten.ok()) {
+                    return {false, nodesWritten.diagnosticId()};
+                }
+                GpuBvhLeafData zeroLeaf{};
+                const auto leavesWritten =
+                    device_.writeBuffer(*sceneBvhLeavesBuffer_, &zeroLeaf, sizeof(GpuBvhLeafData));
+                if (!leavesWritten.ok()) {
+                    return {false, leavesWritten.diagnosticId()};
+                }
+                GpuBvhEmissiveData zeroEmissive{};
+                const auto emissiveWritten = device_.writeBuffer(
+                    *sceneBvhEmissiveBuffer_, &zeroEmissive, sizeof(GpuBvhEmissiveData));
+                if (!emissiveWritten.ok()) {
+                    return {false, emissiveWritten.diagnosticId()};
+                }
+                const auto identityInstance = identityBvhInstance();
+                const auto instanceWritten = device_.writeBuffer(
+                    *sceneBvhInstanceBuffer_, &identityInstance, sizeof(identityInstance));
+                if (!instanceWritten.ok()) {
+                    return {false, instanceWritten.diagnosticId()};
+                }
+            }
+
+            // --- Ping-pong probe irradiance textures (persistent) ---
+            // Rgba16Float, Storage|Sampled, GpuOnly. Two textures for temporal
+            // hysteresis: read previous frame, write current frame, swap at end.
+            // Initial state Undefined; the probe-update shader handles first-frame
+            // hysteresis gracefully (history contribution clamped to valid range).
+            for (int i = 0; i < 2; ++i) {
+                const auto label = (i == 0) ? "DdgiProbeIrradianceA" : "DdgiProbeIrradianceB";
+                rhi::TextureDesc texDesc;
+                texDesc.label = label;
+                texDesc.extent = {probeTexWidth, probeTexHeight, 1u};
+                texDesc.format = rhi::TextureFormat::Rgba16Float;
+                texDesc.usage = rhi::TextureUsage::Storage | rhi::TextureUsage::Sampled
+                    | rhi::TextureUsage::CopySrc | rhi::TextureUsage::CopyDst;
+                texDesc.memory = rhi::MemoryUsage::GpuOnly;
+                texDesc.initialState = rhi::ResourceState::Undefined;
+                texDesc.mipLevelCount = 1u;
+                texDesc.arrayLayerCount = 1u;
+                texDesc.cubeCompatible = false;
+                auto textureCreation4 = device_.createTexture(texDesc);
+                if (!textureCreation4)
+                    return {false, textureCreation4.status().diagnosticId()};
+                auto tex = std::move(textureCreation4).takeValue();
+                rhi::TextureViewDesc viewDesc;
+                viewDesc.label = std::pmr::string(label) + "View";
+                viewDesc.format = rhi::TextureFormat::Rgba16Float;
+                viewDesc.usage = rhi::TextureUsage::Storage | rhi::TextureUsage::Sampled;
+                viewDesc.dimension = rhi::TextureViewDimension::Texture2D;
+                viewDesc.baseMipLevel = 0u;
+                viewDesc.mipLevelCount = 1u;
+                viewDesc.baseArrayLayer = 0u;
+                viewDesc.arrayLayerCount = 1u;
+                viewDesc.aspect = rhi::TextureAspect::Color;
+                auto textureCreation5 = device_.createTextureView(*tex, viewDesc);
+                if (!textureCreation5)
+                    return {false, textureCreation5.status().diagnosticId()};
+                auto view = std::move(textureCreation5).takeValue();
+                probeIrradiance_[i] = core::shareUnique(std::move(tex));
+                probeIrradianceView_[i] = std::move(view);
+            }
+
+            // --- Ping-pong probe depth moments textures (Phase 2) ---
+            // Rgba16Float (mean depth, mean depth^2 in .xy), Storage|Sampled, GpuOnly. Same
+            // ping-pong structure as irradiance: read previous frame's moments
+            // (ProbeDepthMomentsHistory), write current frame's (ProbeDepthMomentsOut),
+            // swap at end of frame. The variance E[d^2]-E[d]^2 consumed by the
+            // Chebyshev AO in the resolve is only valid if both moments come from
+            // the same frame, so the hysteresis blend in the shader applies the
+            // same factor to both channels. Format is fixed by the capability gate
+            // above (Rgba16Float storage must be Native; no degraded fallback).
+            for (int i = 0; i < 2; ++i) {
+                const auto label = (i == 0) ? "DdgiProbeMomentsA" : "DdgiProbeMomentsB";
+                rhi::TextureDesc texDesc;
+                texDesc.label = label;
+                texDesc.extent = {distanceTexWidth, distanceTexHeight, 1u};
+                texDesc.format = momentsFormat_;
+                texDesc.usage = rhi::TextureUsage::Storage | rhi::TextureUsage::Sampled
+                    | rhi::TextureUsage::CopySrc | rhi::TextureUsage::CopyDst;
+                texDesc.memory = rhi::MemoryUsage::GpuOnly;
+                texDesc.initialState = rhi::ResourceState::Undefined;
+                texDesc.mipLevelCount = 1u;
+                texDesc.arrayLayerCount = 1u;
+                texDesc.cubeCompatible = false;
+                auto textureCreation6 = device_.createTexture(texDesc);
+                if (!textureCreation6)
+                    return {false, textureCreation6.status().diagnosticId()};
+                auto tex = std::move(textureCreation6).takeValue();
+                rhi::TextureViewDesc viewDesc;
+                viewDesc.label = std::pmr::string(label) + "View";
+                viewDesc.format = momentsFormat_;
+                viewDesc.usage = rhi::TextureUsage::Storage | rhi::TextureUsage::Sampled;
+                viewDesc.dimension = rhi::TextureViewDimension::Texture2D;
+                viewDesc.baseMipLevel = 0u;
+                viewDesc.mipLevelCount = 1u;
+                viewDesc.baseArrayLayer = 0u;
+                viewDesc.arrayLayerCount = 1u;
+                viewDesc.aspect = rhi::TextureAspect::Color;
+                auto textureCreation7 = device_.createTextureView(*tex, viewDesc);
+                if (!textureCreation7)
+                    return {false, textureCreation7.status().diagnosticId()};
+                auto view = std::move(textureCreation7).takeValue();
+                probeDepthMoments_[i] = core::shareUnique(std::move(tex));
+                probeDepthMomentsView_[i] = std::move(view);
+            }
+
+            // --- Ping-pong half-res GI output textures (persistent) ---
+            for (int i = 0; i < 2; ++i) {
+                const auto label = (i == 0) ? "DdgiGiOutputA" : "DdgiGiOutputB";
+                rhi::TextureDesc texDesc;
+                texDesc.label = label;
+                texDesc.extent = {giOutputWidth, giOutputHeight, 1u};
+                texDesc.format = rhi::TextureFormat::Rgba16Float;
+                texDesc.usage = rhi::TextureUsage::Storage | rhi::TextureUsage::Sampled
+                    | rhi::TextureUsage::CopySrc;
+                texDesc.memory = rhi::MemoryUsage::GpuOnly;
+                texDesc.initialState = rhi::ResourceState::Undefined;
+                texDesc.mipLevelCount = 1u;
+                texDesc.arrayLayerCount = 1u;
+                texDesc.cubeCompatible = false;
+                auto textureCreation8 = device_.createTexture(texDesc);
+                if (!textureCreation8)
+                    return {false, textureCreation8.status().diagnosticId()};
+                auto tex = std::move(textureCreation8).takeValue();
+                rhi::TextureViewDesc viewDesc;
+                viewDesc.label = std::pmr::string(label) + "View";
+                viewDesc.format = rhi::TextureFormat::Rgba16Float;
+                viewDesc.usage = rhi::TextureUsage::Storage | rhi::TextureUsage::Sampled;
+                viewDesc.dimension = rhi::TextureViewDimension::Texture2D;
+                viewDesc.baseMipLevel = 0u;
+                viewDesc.mipLevelCount = 1u;
+                viewDesc.baseArrayLayer = 0u;
+                viewDesc.arrayLayerCount = 1u;
+                viewDesc.aspect = rhi::TextureAspect::Color;
+                auto textureCreation9 = device_.createTextureView(*tex, viewDesc);
+                if (!textureCreation9)
+                    return {false, textureCreation9.status().diagnosticId()};
+                auto view = std::move(textureCreation9).takeValue();
+                giOutput_[i] = core::shareUnique(std::move(tex));
+                giOutputView_[i] = std::move(view);
+            }
+
+            // Resolve's shared DDGI layout retains two storage-texture bindings
+            // that the resolve entry point does not access. WebGPU still validates
+            // their writable usage and forbids aliasing with sampled history or
+            // another writable binding, so give each slot an independent 1x1
+            // storage dummy rather than reusing a live atlas/output view.
+            for (std::uint32_t i = 0u; i < resolveDummyStorage_.size(); ++i) {
+                const auto label =
+                    i == 0u ? "DdgiResolveStorageDummy0" : "DdgiResolveStorageDummy1";
+                rhi::TextureDesc texDesc;
+                texDesc.label = label;
+                texDesc.extent = {1u, 1u, 1u};
+                texDesc.format = rhi::TextureFormat::Rgba16Float;
+                texDesc.usage = rhi::TextureUsage::Storage;
+                texDesc.memory = rhi::MemoryUsage::GpuOnly;
+                texDesc.initialState = rhi::ResourceState::Undefined;
+                auto textureCreation10 = device_.createTexture(texDesc);
+                if (!textureCreation10)
+                    return {false, textureCreation10.status().diagnosticId()};
+                auto tex = std::move(textureCreation10).takeValue();
+                rhi::TextureViewDesc viewDesc;
+                viewDesc.label = std::pmr::string(label) + "View";
+                viewDesc.format = rhi::TextureFormat::Rgba16Float;
+                viewDesc.usage = rhi::TextureUsage::Storage;
+                viewDesc.dimension = rhi::TextureViewDimension::Texture2D;
+                viewDesc.baseMipLevel = 0u;
+                viewDesc.mipLevelCount = 1u;
+                viewDesc.baseArrayLayer = 0u;
+                viewDesc.arrayLayerCount = 1u;
+                viewDesc.aspect = rhi::TextureAspect::Color;
+                auto textureCreation11 = device_.createTextureView(*tex, viewDesc);
+                if (!textureCreation11)
+                    return {false, textureCreation11.status().diagnosticId()};
+                auto view = std::move(textureCreation11).takeValue();
+                resolveDummyStorage_[i] = core::shareUnique(std::move(tex));
+                resolveDummyStorageView_[i] = std::move(view);
+            }
+
+            // Hard-budgeted logical probe indices authored by the CPU scheduler.
+            // One buffer per in-flight descriptor slot avoids overwriting a list
+            // still consumed by the GPU on the preceding frame.
+            for (std::uint32_t slot = 0u; slot < kDdgiDescriptorSetSlots; ++slot) {
+                auto bufferCreation14 = device_.createBuffer({
+                    slot == 0u ? "DdgiProbeUpdateList0" : "DdgiProbeUpdateList1",
+                    probeStateCount * sizeof(std::uint32_t),
+                    rhi::ResourceUsage::StorageBuffer | rhi::ResourceUsage::CopyDst,
+                    rhi::MemoryUsage::CpuToGpu,
+                    rhi::ResourceState::Undefined,
+                });
+                if (!bufferCreation14)
+                    return {false, bufferCreation14.status().diagnosticId()};
+                probeUpdateListBuffer_[slot] = std::move(bufferCreation14).takeValue();
+                const std::uint32_t zeroIndex = 0u;
+                const auto initialized = device_.writeBuffer(
+                    *probeUpdateListBuffer_[slot], &zeroIndex, sizeof(zeroIndex));
+                if (!initialized.ok()) {
+                    return {false, initialized.diagnosticId()};
+                }
+            }
+            probeScheduler_ = arp::core::makeUnique<DdgiProbeScheduler>(
+                std::array<std::uint32_t, 3>{probeCountX, probeCountY, probeCountZ},
+                probeStateCount);
+            for (std::uint32_t slot = 0u; slot < kDdgiDescriptorSetSlots; ++slot) {
+                auto bufferCreation15 = device_.createBuffer({
+                    slot == 0u ? "DdgiSamplingConstants0" : "DdgiSamplingConstants1",
+                    sizeof(DdgiSamplingConstantsGpu),
+                    rhi::ResourceUsage::UniformBuffer | rhi::ResourceUsage::CopyDst,
+                    rhi::MemoryUsage::CpuToGpu,
+                    rhi::ResourceState::ShaderRead,
+                });
+                if (!bufferCreation15)
+                    return {false, bufferCreation15.status().diagnosticId()};
+                samplingConstantsBuffer_[slot] =
+                    arp::core::shareUnique(std::move(bufferCreation15).takeValue());
+            }
+
+            telemetry_.capabilityMode = DdgiCapabilityMode::Equivalent;
+            const std::uint64_t probeCount =
+                static_cast<std::uint64_t>(probeCountX) * probeCountY * probeCountZ;
+            telemetry_.atlasBytes = 2u * 8u
+                    * (static_cast<std::uint64_t>(probeTextureSize_[0]) * probeTextureSize_[1]
+                        + static_cast<std::uint64_t>(probeCountX * kDistancePhysicalTexels)
+                            * (probeCountY * probeCountZ * kDistancePhysicalTexels)
+                        + static_cast<std::uint64_t>(giOutputWidth) * giOutputHeight)
+                + 2u * probeCount * sizeof(ProbeState);
+
+            recordingReady_ = true;
+            return {true, ""};
+        }();
+        if (!result.success)
+            reset();
+        return result;
     }
 
     void destroy() { reset(); }
@@ -1505,22 +1511,25 @@ public:
         std::array<std::shared_ptr<rhi::GpuTexture>, 2> textures;
         std::array<core::UniquePtr<rhi::GpuTextureView>, 2> views;
         for (std::uint32_t i = 0; i < 2u; ++i) {
-            auto texture = device_.createTexture({i == 0u ? "DdgiGiOutputA" : "DdgiGiOutputB",
-                {width, height, 1u},
-                rhi::TextureFormat::Rgba16Float,
-                rhi::TextureUsage::Storage | rhi::TextureUsage::Sampled
-                    | rhi::TextureUsage::CopySrc,
-                rhi::MemoryUsage::GpuOnly,
-                rhi::ResourceState::Undefined,
-                1u});
-            if (!texture)
-                return {false, "DDGI-RESOLVE-RESIZE-ALLOCATION-FAILED"};
-            views[i] = device_.createTextureView(*texture,
+            auto textureCreation12 =
+                device_.createTexture({i == 0u ? "DdgiGiOutputA" : "DdgiGiOutputB",
+                    {width, height, 1u},
+                    rhi::TextureFormat::Rgba16Float,
+                    rhi::TextureUsage::Storage | rhi::TextureUsage::Sampled
+                        | rhi::TextureUsage::CopySrc,
+                    rhi::MemoryUsage::GpuOnly,
+                    rhi::ResourceState::Undefined,
+                    1u});
+            if (!textureCreation12)
+                return {false, textureCreation12.status().diagnosticId()};
+            auto texture = std::move(textureCreation12).takeValue();
+            auto textureCreation13 = device_.createTextureView(*texture,
                 {"DdgiResolveResizedView",
                     rhi::TextureFormat::Rgba16Float,
                     rhi::TextureUsage::Storage | rhi::TextureUsage::Sampled});
-            if (!views[i])
-                return {false, "DDGI-RESOLVE-RESIZE-VIEW-FAILED"};
+            if (!textureCreation13)
+                return {false, textureCreation13.status().diagnosticId()};
+            views[i] = std::move(textureCreation13).takeValue();
             textures[i] = core::shareUnique(std::move(texture));
         }
         telemetry_.atlasBytes -= 2u * 8u * std::uint64_t(giOutputSize_[0]) * giOutputSize_[1];
@@ -1629,7 +1638,7 @@ public:
     }
 
     bool acceptPreparedInput(render_graph::PassSubmissionToken token,
-        const std::shared_ptr<const rhi::GpuFence>& completion) noexcept
+        const std::shared_ptr<const rhi::GpuCompletion>& completion) noexcept
     {
         if (!canAcceptPreparedInput(token, completion))
             return false;
@@ -1646,7 +1655,7 @@ public:
 
     // Called only at queue acceptance with the graph's exact copied identity.
     bool acceptPreparedHistory(render_graph::PassSubmissionToken token,
-        const std::shared_ptr<const rhi::GpuFence>& completion) noexcept
+        const std::shared_ptr<const rhi::GpuCompletion>& completion) noexcept
     {
         if (!matchesPreparedHistory(token) || !canAcceptPreparedInput(token, completion)
             || !probeScheduler_->commit(preparedSchedule_))
@@ -1695,16 +1704,17 @@ public:
         const auto limit = device_.capabilities().computeResources.maxStorageBufferBindingSizeBytes;
         if (limit == 0u || words.size_bytes() > limit)
             return {false, "DDGI-MATERIAL-STORAGE-LIMIT"};
-        auto candidate = device_.createBuffer({"DdgiSceneMaterials",
+        auto bufferCreation16 = device_.createBuffer({"DdgiSceneMaterials",
             words.size_bytes(),
             rhi::ResourceUsage::StorageBuffer | rhi::ResourceUsage::CopyDst,
             rhi::MemoryUsage::CpuToGpu,
             rhi::ResourceState::Undefined});
-        if (!candidate)
-            return {false, "DDGI-MATERIAL-BUFFER-CREATE-FAILED"};
+        if (!bufferCreation16)
+            return {false, bufferCreation16.status().diagnosticId()};
+        auto candidate = std::move(bufferCreation16).takeValue();
         const auto written = device_.writeBuffer(*candidate, words.data(), words.size_bytes());
-        if (!written.success)
-            return {false, written.diagnostics};
+        if (!written.ok())
+            return {false, written.diagnosticId()};
         sceneMaterialBuffer_ = std::move(candidate);
         sceneMaterialCount_ = words[0];
         return {true, ""};
@@ -1947,17 +1957,18 @@ public:
         if (nodeCount > sceneBvhNodeCapacity_) {
             sceneBvhNodesBuffer_.reset();
             sceneBvhNodeCapacity_ = static_cast<std::uint32_t>(nodeCount);
-            sceneBvhNodesBuffer_ = device_.createBuffer({
+            auto bufferCreation17 = device_.createBuffer({
                 "DdgiSceneBvhNodes",
                 sceneBvhNodeCapacity_ * sizeof(GpuBvhNodeData),
                 rhi::ResourceUsage::StorageBuffer | rhi::ResourceUsage::CopyDst,
                 rhi::MemoryUsage::CpuToGpu,
                 rhi::ResourceState::Undefined,
             });
-            if (!sceneBvhNodesBuffer_) {
+            if (!bufferCreation17) {
                 sceneBvhNodeCapacity_ = 0u;
-                return {false, "DDGI-BVH-NODE-ALLOCATION-FAILED"};
+                return {false, bufferCreation17.status().diagnosticId()};
             }
+            sceneBvhNodesBuffer_ = std::move(bufferCreation17).takeValue();
             nodeBufferRecreated = true;
             cachedGpuBvhNodes_.clear();
         }
@@ -1965,24 +1976,30 @@ public:
             sceneBvhLeavesBuffer_.reset();
             sceneBvhEmissiveBuffer_.reset();
             sceneBvhLeafCapacity_ = static_cast<std::uint32_t>(leafCount);
-            sceneBvhLeavesBuffer_ = device_.createBuffer({
+            auto bufferCreation18 = device_.createBuffer({
                 "DdgiSceneBvhLeaves",
                 sceneBvhLeafCapacity_ * sizeof(GpuBvhLeafData),
                 rhi::ResourceUsage::StorageBuffer | rhi::ResourceUsage::CopyDst,
                 rhi::MemoryUsage::CpuToGpu,
                 rhi::ResourceState::Undefined,
             });
-            sceneBvhEmissiveBuffer_ = device_.createBuffer({
+            if (!bufferCreation18) {
+                sceneBvhLeafCapacity_ = 0u;
+                return {false, bufferCreation18.status().diagnosticId()};
+            }
+            auto bufferCreation19 = device_.createBuffer({
                 "DdgiSceneBvhEmissive",
                 sceneBvhLeafCapacity_ * sizeof(GpuBvhEmissiveData),
                 rhi::ResourceUsage::StorageBuffer | rhi::ResourceUsage::CopyDst,
                 rhi::MemoryUsage::CpuToGpu,
                 rhi::ResourceState::Undefined,
             });
-            if (!sceneBvhLeavesBuffer_ || !sceneBvhEmissiveBuffer_) {
+            if (!bufferCreation19) {
                 sceneBvhLeafCapacity_ = 0u;
-                return {false, "DDGI-BVH-LEAF-ALLOCATION-FAILED"};
+                return {false, bufferCreation19.status().diagnosticId()};
             }
+            sceneBvhLeavesBuffer_ = std::move(bufferCreation18).takeValue();
+            sceneBvhEmissiveBuffer_ = std::move(bufferCreation19).takeValue();
             leafBufferRecreated = true;
             cachedGpuBvhLeaves_.clear();
             cachedGpuBvhEmissive_.clear();
@@ -2012,8 +2029,8 @@ public:
                 serializedGpuNodes.data() + range.firstElement,
                 sizeBytes,
                 offsetBytes);
-            if (!nodesWritten.success) {
-                return {false, "DDGI-BVH-NODE-UPLOAD-FAILED: " + nodesWritten.diagnostics};
+            if (!nodesWritten.ok()) {
+                return {false, nodesWritten.diagnosticId()};
             }
             result.uploadBytes += sizeBytes;
             ++result.uploadRangeCount;
@@ -2123,8 +2140,8 @@ public:
                 gpuLeaves.data() + range.firstElement,
                 sizeBytes,
                 offsetBytes);
-            if (!leavesWritten.success) {
-                return {false, "DDGI-BVH-LEAF-UPLOAD-FAILED: " + leavesWritten.diagnostics};
+            if (!leavesWritten.ok()) {
+                return {false, leavesWritten.diagnosticId()};
             }
             result.uploadBytes += sizeBytes;
             ++result.uploadRangeCount;
@@ -2147,8 +2164,8 @@ public:
                 gpuEmissive.data() + range.firstElement,
                 sizeBytes,
                 offsetBytes);
-            if (!emissiveWritten.success) {
-                return {false, "DDGI-BVH-EMISSIVE-UPLOAD-FAILED: " + emissiveWritten.diagnostics};
+            if (!emissiveWritten.ok()) {
+                return {false, emissiveWritten.diagnosticId()};
             }
             result.uploadBytes += sizeBytes;
             ++result.uploadRangeCount;
@@ -2158,8 +2175,8 @@ public:
             const auto identityInstance = identityBvhInstance();
             const auto written = device_.writeBuffer(
                 *sceneBvhInstanceBuffer_, &identityInstance, sizeof(identityInstance));
-            if (!written.success)
-                return {false, "DDGI-INSTANCE-TABLE-UPLOAD-FAILED: " + written.diagnostics};
+            if (!written.ok())
+                return {false, written.diagnosticId()};
             result.uploadBytes += sizeof(identityInstance);
             ++result.uploadRangeCount;
         }
@@ -2234,8 +2251,8 @@ public:
         invalidatePreparedInput();
         skyEnvironmentUploadValid_ = false;
         const auto written = device_.writeBuffer(*skyEnvironmentUbo_, &gpu, sizeof(gpu));
-        if (!written.success) {
-            return {false, "DDGI sky-environment UBO upload failed: " + written.diagnostics};
+        if (!written.ok()) {
+            return {false, written.diagnosticId()};
         }
         cachedSkyEnvironment_ = gpu;
         skyEnvironmentUploadValid_ = true;
@@ -2257,8 +2274,8 @@ public:
         invalidatePreparedInput();
         csmShadowUploadValid_ = false;
         const auto written = device_.writeBuffer(*csmShadowUbo_, &shadow, sizeof(shadow));
-        if (!written.success) {
-            return {false, "DDGI CSM shadow UBO upload failed: " + written.diagnostics};
+        if (!written.ok()) {
+            return {false, written.diagnosticId()};
         }
         cachedCsmShadow_ = shadow;
         csmShadowUploadValid_ = true;
@@ -2403,9 +2420,9 @@ public:
         const auto bytes = schedule.logicalProbeIndices->size() * sizeof(std::uint32_t);
         const auto written = device_.writeBuffer(
             *probeUpdateListBuffer_[slot], schedule.logicalProbeIndices->data(), bytes);
-        if (!written.success) {
+        if (!written.ok()) {
             probeScheduler_->discard(schedule);
-            return {false, "DDGI probe update-list upload failed: " + written.diagnostics};
+            return {false, written.diagnosticId()};
         }
         DdgiSamplingConstantsGpu samplingConstants;
         for (std::uint32_t axis = 0u; axis < 3u; ++axis) {
@@ -2418,10 +2435,9 @@ public:
         samplingConstants.spacingViewBias[3] = pc.diagnosticParams[3];
         const auto constantsWritten = device_.writeBuffer(
             *samplingConstantsBuffer_[slot], &samplingConstants, sizeof(samplingConstants));
-        if (!constantsWritten.success) {
+        if (!constantsWritten.ok()) {
             probeScheduler_->discard(schedule);
-            return {
-                false, "DDGI sampling constants upload failed: " + constantsWritten.diagnostics};
+            return {false, constantsWritten.diagnosticId()};
         }
         scheduledProbeCount_[slot] =
             static_cast<std::uint32_t>(schedule.logicalProbeIndices->size());
@@ -2455,38 +2471,34 @@ public:
         const auto readTransition = context.commands().transition(*probeStateBuffer_[readIdx],
             probeStateBuffer_[readIdx]->state(),
             rhi::ResourceState::CopySrc);
-        core::requireSuccessfulResult(readTransition, "DDGI-RESOURCE-TRANSITION-FAILED");
+        (readTransition).status().requireSuccess();
         const auto writeTransition = context.commands().transition(*probeStateBuffer_[writeIdx],
             probeStateBuffer_[writeIdx]->state(),
             rhi::ResourceState::CopyDst);
-        core::requireSuccessfulResult(writeTransition, "DDGI-RESOURCE-TRANSITION-FAILED");
+        (writeTransition).status().requireSuccess();
 
         static const rhi::TransferPassDesc kHistoryCopyPassDesc{"DdgiHistoryCopy"};
         auto transfer = context.commands().beginTransferPass(kHistoryCopyPassDesc);
-        if (!transfer) {
-            core::requireSuccessfulResult(
-                context.commands().lastValidation(), "DDGI-TRANSFER-BEGIN-FAILED");
-            throw core::DiagnosticError("DDGI-TRANSFER-BEGIN-FAILED");
-        }
+        transfer.status().requireSuccess();
         const auto colorRange =
             rhi::TextureSubresourceRange{0u, 1u, 0u, 1u, rhi::TextureAspect::Color};
-        const auto irradianceCopied = transfer->copyTextureToTexture({
+        const auto irradianceCopied = transfer.value()->copyTextureToTexture({
             irradianceRead.id(),
             irradianceWrite.id(),
             colorRange,
             colorRange,
             irradianceRead.desc().extent,
         });
-        core::requireSuccessfulResult(irradianceCopied, "DDGI-COPY-FAILED");
-        const auto momentsCopied = transfer->copyTextureToTexture({
+        (irradianceCopied).status().requireSuccess();
+        const auto momentsCopied = transfer.value()->copyTextureToTexture({
             momentsRead.id(),
             momentsWrite.id(),
             colorRange,
             colorRange,
             momentsRead.desc().extent,
         });
-        core::requireSuccessfulResult(momentsCopied, "DDGI-COPY-FAILED");
-        const auto stateCopied = transfer->copyBufferToBuffer({
+        (momentsCopied).status().requireSuccess();
+        const auto stateCopied = transfer.value()->copyBufferToBuffer({
             probeStateBuffer_[readIdx]->id(),
             probeStateBuffer_[writeIdx]->id(),
             0u,
@@ -2494,8 +2506,8 @@ public:
             static_cast<std::uint64_t>(probeCount_[0]) * probeCount_[1] * probeCount_[2]
                 * sizeof(ProbeState),
         });
-        core::requireSuccessfulResult(stateCopied, "DDGI-COPY-FAILED");
-        core::requireSuccessfulResult(transfer->end(), "DDGI-TRANSFER-END-FAILED");
+        (stateCopied).status().requireSuccess();
+        (transfer.value()->end()).status().requireSuccess();
     }
 
     // BorderUpdate samples the completed interiors through the opposite
@@ -2514,49 +2526,45 @@ public:
         if (irradianceSource.state() != rhi::ResourceState::CopySrc) {
             const auto result = context.commands().transition(
                 irradianceSource, irradianceSource.state(), rhi::ResourceState::CopySrc);
-            core::requireSuccessfulResult(result, "DDGI-RESOURCE-TRANSITION-FAILED");
+            (result).status().requireSuccess();
         }
         if (irradianceSample.state() != rhi::ResourceState::CopyDst) {
             const auto result = context.commands().transition(
                 irradianceSample, irradianceSample.state(), rhi::ResourceState::CopyDst);
-            core::requireSuccessfulResult(result, "DDGI-RESOURCE-TRANSITION-FAILED");
+            (result).status().requireSuccess();
         }
         if (momentsSource.state() != rhi::ResourceState::CopySrc) {
             const auto result = context.commands().transition(
                 momentsSource, momentsSource.state(), rhi::ResourceState::CopySrc);
-            core::requireSuccessfulResult(result, "DDGI-RESOURCE-TRANSITION-FAILED");
+            (result).status().requireSuccess();
         }
         if (momentsSample.state() != rhi::ResourceState::CopyDst) {
             const auto result = context.commands().transition(
                 momentsSample, momentsSample.state(), rhi::ResourceState::CopyDst);
-            core::requireSuccessfulResult(result, "DDGI-RESOURCE-TRANSITION-FAILED");
+            (result).status().requireSuccess();
         }
         static const rhi::TransferPassDesc kBorderSourceCopyPassDesc{"DdgiBorderSourceCopy"};
         auto transfer = context.commands().beginTransferPass(kBorderSourceCopyPassDesc);
-        if (!transfer) {
-            core::requireSuccessfulResult(
-                context.commands().lastValidation(), "DDGI-TRANSFER-BEGIN-FAILED");
-            throw core::DiagnosticError("DDGI-TRANSFER-BEGIN-FAILED");
-        }
+        transfer.status().requireSuccess();
         const auto colorRange =
             rhi::TextureSubresourceRange{0u, 1u, 0u, 1u, rhi::TextureAspect::Color};
-        const auto irradianceCopied = transfer->copyTextureToTexture({
+        const auto irradianceCopied = transfer.value()->copyTextureToTexture({
             irradianceSource.id(),
             irradianceSample.id(),
             colorRange,
             colorRange,
             irradianceSource.desc().extent,
         });
-        core::requireSuccessfulResult(irradianceCopied, "DDGI-COPY-FAILED");
-        const auto momentsCopied = transfer->copyTextureToTexture({
+        (irradianceCopied).status().requireSuccess();
+        const auto momentsCopied = transfer.value()->copyTextureToTexture({
             momentsSource.id(),
             momentsSample.id(),
             colorRange,
             colorRange,
             momentsSource.desc().extent,
         });
-        core::requireSuccessfulResult(momentsCopied, "DDGI-COPY-FAILED");
-        core::requireSuccessfulResult(transfer->end(), "DDGI-TRANSFER-END-FAILED");
+        (momentsCopied).status().requireSuccess();
+        (transfer.value()->end()).status().requireSuccess();
     }
 
     // Record the probe relocate compute pass (Phase 3). Called from a
@@ -2587,7 +2595,7 @@ public:
         const auto stateBefore = probeStateBuffer_[writeIdx]->state();
         const auto stateTransition = context.commands().transition(
             *probeStateBuffer_[writeIdx], stateBefore, rhi::ResourceState::ShaderWrite);
-        core::requireSuccessfulResult(stateTransition, "DDGI-RESOURCE-TRANSITION-FAILED");
+        (stateTransition).status().requireSuccess();
 
         // The relocate entry point reads the baked terrain height page (binding 7) and
         // writes ProbeStateBuffer (binding 9). All other bindings must still
@@ -2746,37 +2754,32 @@ public:
 
         static const rhi::ComputePassDesc kProbeRelocatePassDesc{"DdgiProbeRelocate"};
         auto computePass = context.commands().beginComputePass(kProbeRelocatePassDesc);
-        if (!computePass) {
-            core::requireSuccessfulResult(
-                context.commands().lastValidation(), "DDGI-COMPUTE-BEGIN-FAILED");
-            throw core::DiagnosticError("DDGI-COMPUTE-BEGIN-FAILED");
-        }
+        computePass.status().requireSuccess();
         if (const auto* timingPool = context.gpuTimingPool()) {
-            core::requireSuccessfulResult(
-                computePass->writeTimestamp(*timingPool, context.gpuTimingBeginQuery()),
-                "DDGI-WRITE-TIMESTAMP-FAILED");
+            (computePass.value()->writeTimestamp(*timingPool, context.gpuTimingBeginQuery()))
+                .status()
+                .requireSuccess();
         }
-        core::requireSuccessfulResult(
-            computePass->setPipeline(*probeRelocatePipeline_), "DDGI-SET-PIPELINE-FAILED");
-        core::requireSuccessfulResult(computePass->bindDescriptorSet(0u, *relocateSets_[slot]),
-            "DDGI-BIND-DESCRIPTOR-SET-FAILED");
-        core::requireSuccessfulResult(
-            computePass->pushConstants(
-                rhi::ShaderStage::Compute, 0u, sizeof(DdgiPushConstants), &pc),
-            "DDGI-PUSH-CONSTANTS-FAILED");
+        (computePass.value()->setPipeline(*probeRelocatePipeline_)).status().requireSuccess();
+        (computePass.value()->bindDescriptorSet(0u, *relocateSets_[slot]))
+            .status()
+            .requireSuccess();
+        (computePass.value()->pushConstants(
+             rhi::ShaderStage::Compute, 0u, sizeof(DdgiPushConstants), &pc))
+            .status()
+            .requireSuccess();
         // Dispatch: [numthreads(8,1,8)] -> one group per 8x1x8 probe slab.
         // gridX = ceil(countX/8), gridY = countY, gridZ = ceil(countZ/8).
         const std::uint32_t groupX = (probeCount_[0] + 7u) / 8u;
         const std::uint32_t groupY = probeCount_[1];
         const std::uint32_t groupZ = (probeCount_[2] + 7u) / 8u;
-        core::requireSuccessfulResult(
-            computePass->dispatch(groupX, groupY, groupZ), "DDGI-DISPATCH-FAILED");
+        (computePass.value()->dispatch(groupX, groupY, groupZ)).status().requireSuccess();
         if (const auto* timingPool = context.gpuTimingPool()) {
-            core::requireSuccessfulResult(
-                computePass->writeTimestamp(*timingPool, context.gpuTimingEndQuery()),
-                "DDGI-WRITE-TIMESTAMP-FAILED");
+            (computePass.value()->writeTimestamp(*timingPool, context.gpuTimingEndQuery()))
+                .status()
+                .requireSuccess();
         }
-        core::requireSuccessfulResult(computePass->end(), "DDGI-END-FAILED");
+        (computePass.value()->end()).status().requireSuccess();
     }
 
     // Record the ProbeTrace compute pass. Called from a FrameGraph
@@ -2803,11 +2806,11 @@ public:
         const auto traceBefore = probeTraceBuffer_->state();
         const auto traceTransition = context.commands().transition(
             *probeTraceBuffer_, traceBefore, rhi::ResourceState::ShaderWrite);
-        core::requireSuccessfulResult(traceTransition, "DDGI-RESOURCE-TRANSITION-FAILED");
+        (traceTransition).status().requireSuccess();
         const auto stateBefore = probeStateBuffer_[writeIdx]->state();
         const auto stateTransition = context.commands().transition(
             *probeStateBuffer_[writeIdx], stateBefore, rhi::ResourceState::ShaderRead);
-        core::requireSuccessfulResult(stateTransition, "DDGI-RESOURCE-TRANSITION-FAILED");
+        (stateTransition).status().requireSuccess();
 
         // Write descriptor set: all declared bindings must be populated
         // (Vulkan requires every binding in the layout to have a valid
@@ -2970,34 +2973,31 @@ public:
 
         static const rhi::ComputePassDesc kProbeTracePassDesc{"DdgiProbeTrace"};
         auto computePass = context.commands().beginComputePass(kProbeTracePassDesc);
-        if (!computePass) {
-            core::requireSuccessfulResult(
-                context.commands().lastValidation(), "DDGI-COMPUTE-BEGIN-FAILED");
-            throw core::DiagnosticError("DDGI-COMPUTE-BEGIN-FAILED");
-        }
+        computePass.status().requireSuccess();
         if (const auto* timingPool = context.gpuTimingPool()) {
-            core::requireSuccessfulResult(
-                computePass->writeTimestamp(*timingPool, context.gpuTimingBeginQuery()),
-                "DDGI-WRITE-TIMESTAMP-FAILED");
+            (computePass.value()->writeTimestamp(*timingPool, context.gpuTimingBeginQuery()))
+                .status()
+                .requireSuccess();
         }
-        core::requireSuccessfulResult(
-            computePass->setPipeline(*probeTracePipeline_), "DDGI-SET-PIPELINE-FAILED");
-        core::requireSuccessfulResult(computePass->bindDescriptorSet(0u, *probeUpdateSets_[slot]),
-            "DDGI-BIND-DESCRIPTOR-SET-FAILED");
-        core::requireSuccessfulResult(
-            computePass->pushConstants(
-                rhi::ShaderStage::Compute, 0u, sizeof(DdgiPushConstants), &pc),
-            "DDGI-PUSH-CONSTANTS-FAILED");
+        (computePass.value()->setPipeline(*probeTracePipeline_)).status().requireSuccess();
+        (computePass.value()->bindDescriptorSet(0u, *probeUpdateSets_[slot]))
+            .status()
+            .requireSuccess();
+        (computePass.value()->pushConstants(
+             rhi::ShaderStage::Compute, 0u, sizeof(DdgiPushConstants), &pc))
+            .status()
+            .requireSuccess();
         // Dispatch only the uploaded list. One 16x16 group owns one probe;
         // unscheduled atlas tiles were preserved by DdgiHistoryCopyPass.
-        core::requireSuccessfulResult(
-            computePass->dispatch(scheduledProbeCount_[slot], 1u, 1u), "DDGI-DISPATCH-FAILED");
+        (computePass.value()->dispatch(scheduledProbeCount_[slot], 1u, 1u))
+            .status()
+            .requireSuccess();
         if (const auto* timingPool = context.gpuTimingPool()) {
-            core::requireSuccessfulResult(
-                computePass->writeTimestamp(*timingPool, context.gpuTimingEndQuery()),
-                "DDGI-WRITE-TIMESTAMP-FAILED");
+            (computePass.value()->writeTimestamp(*timingPool, context.gpuTimingEndQuery()))
+                .status()
+                .requireSuccess();
         }
-        core::requireSuccessfulResult(computePass->end(), "DDGI-END-FAILED");
+        (computePass.value()->end()).status().requireSuccess();
     }
 
     // Compatibility alias for callers that still use the pre-decomposition
@@ -3022,36 +3022,35 @@ public:
         if (traceBefore != rhi::ResourceState::ShaderRead) {
             const auto traceTransition = context.commands().transition(
                 *probeTraceBuffer_, traceBefore, rhi::ResourceState::ShaderRead);
-            core::requireSuccessfulResult(traceTransition, "DDGI-RESOURCE-TRANSITION-FAILED");
+            (traceTransition).status().requireSuccess();
         }
         static const rhi::ComputePassDesc kProbeBlendIrradiancePassDesc{"DdgiProbeBlendIrradiance"};
         auto computePass = context.commands().beginComputePass(kProbeBlendIrradiancePassDesc);
-        if (!computePass) {
-            core::requireSuccessfulResult(
-                context.commands().lastValidation(), "DDGI-COMPUTE-BEGIN-FAILED");
-            throw core::DiagnosticError("DDGI-COMPUTE-BEGIN-FAILED");
-        }
+        computePass.status().requireSuccess();
         if (const auto* timingPool = context.gpuTimingPool()) {
-            core::requireSuccessfulResult(
-                computePass->writeTimestamp(*timingPool, context.gpuTimingBeginQuery()),
-                "DDGI-WRITE-TIMESTAMP-FAILED");
+            (computePass.value()->writeTimestamp(*timingPool, context.gpuTimingBeginQuery()))
+                .status()
+                .requireSuccess();
         }
-        core::requireSuccessfulResult(
-            computePass->setPipeline(*probeBlendIrradiancePipeline_), "DDGI-SET-PIPELINE-FAILED");
-        core::requireSuccessfulResult(computePass->bindDescriptorSet(0u, *probeUpdateSets_[slot]),
-            "DDGI-BIND-DESCRIPTOR-SET-FAILED");
-        core::requireSuccessfulResult(
-            computePass->pushConstants(
-                rhi::ShaderStage::Compute, 0u, sizeof(DdgiPushConstants), &pc),
-            "DDGI-PUSH-CONSTANTS-FAILED");
-        core::requireSuccessfulResult(
-            computePass->dispatch(scheduledProbeCount_[slot], 1u, 1u), "DDGI-DISPATCH-FAILED");
+        (computePass.value()->setPipeline(*probeBlendIrradiancePipeline_))
+            .status()
+            .requireSuccess();
+        (computePass.value()->bindDescriptorSet(0u, *probeUpdateSets_[slot]))
+            .status()
+            .requireSuccess();
+        (computePass.value()->pushConstants(
+             rhi::ShaderStage::Compute, 0u, sizeof(DdgiPushConstants), &pc))
+            .status()
+            .requireSuccess();
+        (computePass.value()->dispatch(scheduledProbeCount_[slot], 1u, 1u))
+            .status()
+            .requireSuccess();
         if (const auto* timingPool = context.gpuTimingPool()) {
-            core::requireSuccessfulResult(
-                computePass->writeTimestamp(*timingPool, context.gpuTimingEndQuery()),
-                "DDGI-WRITE-TIMESTAMP-FAILED");
+            (computePass.value()->writeTimestamp(*timingPool, context.gpuTimingEndQuery()))
+                .status()
+                .requireSuccess();
         }
-        core::requireSuccessfulResult(computePass->end(), "DDGI-END-FAILED");
+        (computePass.value()->end()).status().requireSuccess();
     }
 
     void recordProbeBlendDistancePass(
@@ -3065,40 +3064,37 @@ public:
         if (traceBefore != rhi::ResourceState::ShaderRead) {
             const auto traceTransition = context.commands().transition(
                 *probeTraceBuffer_, traceBefore, rhi::ResourceState::ShaderRead);
-            core::requireSuccessfulResult(traceTransition, "DDGI-RESOURCE-TRANSITION-FAILED");
+            (traceTransition).status().requireSuccess();
         }
         const auto stateTransition = context.commands().transition(*probeStateBuffer_[writeIdx],
             probeStateBuffer_[writeIdx]->state(),
             rhi::ResourceState::ShaderWrite);
-        core::requireSuccessfulResult(stateTransition, "DDGI-RESOURCE-TRANSITION-FAILED");
+        (stateTransition).status().requireSuccess();
         static const rhi::ComputePassDesc kProbeBlendDistancePassDesc{"DdgiProbeBlendDistance"};
         auto computePass = context.commands().beginComputePass(kProbeBlendDistancePassDesc);
-        if (!computePass) {
-            core::requireSuccessfulResult(
-                context.commands().lastValidation(), "DDGI-COMPUTE-BEGIN-FAILED");
-            throw core::DiagnosticError("DDGI-COMPUTE-BEGIN-FAILED");
-        }
+        computePass.status().requireSuccess();
         if (const auto* timingPool = context.gpuTimingPool()) {
-            core::requireSuccessfulResult(
-                computePass->writeTimestamp(*timingPool, context.gpuTimingBeginQuery()),
-                "DDGI-WRITE-TIMESTAMP-FAILED");
+            (computePass.value()->writeTimestamp(*timingPool, context.gpuTimingBeginQuery()))
+                .status()
+                .requireSuccess();
         }
-        core::requireSuccessfulResult(
-            computePass->setPipeline(*probeBlendDistancePipeline_), "DDGI-SET-PIPELINE-FAILED");
-        core::requireSuccessfulResult(computePass->bindDescriptorSet(0u, *probeUpdateSets_[slot]),
-            "DDGI-BIND-DESCRIPTOR-SET-FAILED");
-        core::requireSuccessfulResult(
-            computePass->pushConstants(
-                rhi::ShaderStage::Compute, 0u, sizeof(DdgiPushConstants), &pc),
-            "DDGI-PUSH-CONSTANTS-FAILED");
-        core::requireSuccessfulResult(
-            computePass->dispatch(scheduledProbeCount_[slot], 1u, 1u), "DDGI-DISPATCH-FAILED");
+        (computePass.value()->setPipeline(*probeBlendDistancePipeline_)).status().requireSuccess();
+        (computePass.value()->bindDescriptorSet(0u, *probeUpdateSets_[slot]))
+            .status()
+            .requireSuccess();
+        (computePass.value()->pushConstants(
+             rhi::ShaderStage::Compute, 0u, sizeof(DdgiPushConstants), &pc))
+            .status()
+            .requireSuccess();
+        (computePass.value()->dispatch(scheduledProbeCount_[slot], 1u, 1u))
+            .status()
+            .requireSuccess();
         if (const auto* timingPool = context.gpuTimingPool()) {
-            core::requireSuccessfulResult(
-                computePass->writeTimestamp(*timingPool, context.gpuTimingEndQuery()),
-                "DDGI-WRITE-TIMESTAMP-FAILED");
+            (computePass.value()->writeTimestamp(*timingPool, context.gpuTimingEndQuery()))
+                .status()
+                .requireSuccess();
         }
-        core::requireSuccessfulResult(computePass->end(), "DDGI-END-FAILED");
+        (computePass.value()->end()).status().requireSuccess();
     }
 
     // Record the independent atlas border update. This pass must follow
@@ -3113,32 +3109,29 @@ public:
         ensureCsmShadowReadable(context);
         static const rhi::ComputePassDesc kProbeBorderUpdatePassDesc{"DdgiProbeBorderUpdate"};
         auto computePass = context.commands().beginComputePass(kProbeBorderUpdatePassDesc);
-        if (!computePass) {
-            core::requireSuccessfulResult(
-                context.commands().lastValidation(), "DDGI-COMPUTE-BEGIN-FAILED");
-            throw core::DiagnosticError("DDGI-COMPUTE-BEGIN-FAILED");
-        }
+        computePass.status().requireSuccess();
         if (const auto* timingPool = context.gpuTimingPool()) {
-            core::requireSuccessfulResult(
-                computePass->writeTimestamp(*timingPool, context.gpuTimingBeginQuery()),
-                "DDGI-WRITE-TIMESTAMP-FAILED");
+            (computePass.value()->writeTimestamp(*timingPool, context.gpuTimingBeginQuery()))
+                .status()
+                .requireSuccess();
         }
-        core::requireSuccessfulResult(
-            computePass->setPipeline(*probeBorderUpdatePipeline_), "DDGI-SET-PIPELINE-FAILED");
-        core::requireSuccessfulResult(computePass->bindDescriptorSet(0u, *probeUpdateSets_[slot]),
-            "DDGI-BIND-DESCRIPTOR-SET-FAILED");
-        core::requireSuccessfulResult(
-            computePass->pushConstants(
-                rhi::ShaderStage::Compute, 0u, sizeof(DdgiPushConstants), &pc),
-            "DDGI-PUSH-CONSTANTS-FAILED");
-        core::requireSuccessfulResult(
-            computePass->dispatch(scheduledProbeCount_[slot], 1u, 1u), "DDGI-DISPATCH-FAILED");
+        (computePass.value()->setPipeline(*probeBorderUpdatePipeline_)).status().requireSuccess();
+        (computePass.value()->bindDescriptorSet(0u, *probeUpdateSets_[slot]))
+            .status()
+            .requireSuccess();
+        (computePass.value()->pushConstants(
+             rhi::ShaderStage::Compute, 0u, sizeof(DdgiPushConstants), &pc))
+            .status()
+            .requireSuccess();
+        (computePass.value()->dispatch(scheduledProbeCount_[slot], 1u, 1u))
+            .status()
+            .requireSuccess();
         if (const auto* timingPool = context.gpuTimingPool()) {
-            core::requireSuccessfulResult(
-                computePass->writeTimestamp(*timingPool, context.gpuTimingEndQuery()),
-                "DDGI-WRITE-TIMESTAMP-FAILED");
+            (computePass.value()->writeTimestamp(*timingPool, context.gpuTimingEndQuery()))
+                .status()
+                .requireSuccess();
         }
-        core::requireSuccessfulResult(computePass->end(), "DDGI-END-FAILED");
+        (computePass.value()->end()).status().requireSuccess();
     }
 
     // Record the irradiance resolve compute pass. Called from a FrameGraph
@@ -3167,7 +3160,7 @@ public:
         if (stateBefore != rhi::ResourceState::ShaderRead) {
             const auto stateTransition = context.commands().transition(
                 *probeStateBuffer_[writeIdx], stateBefore, rhi::ResourceState::ShaderRead);
-            core::requireSuccessfulResult(stateTransition, "DDGI-RESOURCE-TRANSITION-FAILED");
+            (stateTransition).status().requireSuccess();
         }
 
         ensureSceneDepthView(sceneDepth);
@@ -3348,35 +3341,28 @@ public:
 
         static const rhi::ComputePassDesc kIrradianceResolvePassDesc{"DdgiIrradianceResolve"};
         auto computePass = context.commands().beginComputePass(kIrradianceResolvePassDesc);
-        if (!computePass) {
-            core::requireSuccessfulResult(
-                context.commands().lastValidation(), "DDGI-COMPUTE-BEGIN-FAILED");
-            throw core::DiagnosticError("DDGI-COMPUTE-BEGIN-FAILED");
-        }
+        computePass.status().requireSuccess();
         if (const auto* timingPool = context.gpuTimingPool()) {
-            core::requireSuccessfulResult(
-                computePass->writeTimestamp(*timingPool, context.gpuTimingBeginQuery()),
-                "DDGI-WRITE-TIMESTAMP-FAILED");
+            (computePass.value()->writeTimestamp(*timingPool, context.gpuTimingBeginQuery()))
+                .status()
+                .requireSuccess();
         }
-        core::requireSuccessfulResult(
-            computePass->setPipeline(*resolvePipeline_), "DDGI-SET-PIPELINE-FAILED");
-        core::requireSuccessfulResult(computePass->bindDescriptorSet(0u, *resolveSets_[slot]),
-            "DDGI-BIND-DESCRIPTOR-SET-FAILED");
-        core::requireSuccessfulResult(
-            computePass->pushConstants(
-                rhi::ShaderStage::Compute, 0u, sizeof(DdgiPushConstants), &pc),
-            "DDGI-PUSH-CONSTANTS-FAILED");
+        (computePass.value()->setPipeline(*resolvePipeline_)).status().requireSuccess();
+        (computePass.value()->bindDescriptorSet(0u, *resolveSets_[slot])).status().requireSuccess();
+        (computePass.value()->pushConstants(
+             rhi::ShaderStage::Compute, 0u, sizeof(DdgiPushConstants), &pc))
+            .status()
+            .requireSuccess();
         // Dispatch: one group per 8x8 tile of half-res pixels.
         const std::uint32_t groupX = (giOutputSize_[0] + 7u) / 8u;
         const std::uint32_t groupY = (giOutputSize_[1] + 7u) / 8u;
-        core::requireSuccessfulResult(
-            computePass->dispatch(groupX, groupY, 1u), "DDGI-DISPATCH-FAILED");
+        (computePass.value()->dispatch(groupX, groupY, 1u)).status().requireSuccess();
         if (const auto* timingPool = context.gpuTimingPool()) {
-            core::requireSuccessfulResult(
-                computePass->writeTimestamp(*timingPool, context.gpuTimingEndQuery()),
-                "DDGI-WRITE-TIMESTAMP-FAILED");
+            (computePass.value()->writeTimestamp(*timingPool, context.gpuTimingEndQuery()))
+                .status()
+                .requireSuccess();
         }
-        core::requireSuccessfulResult(computePass->end(), "DDGI-END-FAILED");
+        (computePass.value()->end()).status().requireSuccess();
     }
 
 private:
@@ -3612,17 +3598,19 @@ private:
             if (!nodeBuffer || nodeCount > nodeCapacity) {
                 nodeBuffer.reset();
                 nodeCapacity = static_cast<std::uint32_t>(nodeCount);
-                nodeBuffer = device_.createBuffer({
+                auto bufferCreation20 = device_.createBuffer({
                     "DdgiSplitBvhNodes",
                     nodeCapacity * sizeof(GpuBvhNodeData),
                     rhi::ResourceUsage::StorageBuffer | rhi::ResourceUsage::CopyDst,
                     rhi::MemoryUsage::CpuToGpu,
                     rhi::ResourceState::Undefined,
                 });
-                if (!nodeBuffer) {
-                    uploadDiagnostic = "DDGI-BVH-NODE-ALLOCATION-FAILED";
+                if (!bufferCreation20) {
+                    nodeCapacity = 0u;
+                    uploadDiagnostic = bufferCreation20.status().diagnosticId();
                     return false;
                 }
+                nodeBuffer = std::move(bufferCreation20).takeValue();
                 cachedNodes.clear();
                 nodeBufferRecreated = true;
             }
@@ -3630,24 +3618,32 @@ private:
                 leafBuffer.reset();
                 emissiveBuffer.reset();
                 leafCapacity = static_cast<std::uint32_t>(leafCount);
-                leafBuffer = device_.createBuffer({
+                auto bufferCreation21 = device_.createBuffer({
                     "DdgiSplitBvhLeaves",
                     leafCapacity * sizeof(GpuBvhLeafData),
                     rhi::ResourceUsage::StorageBuffer | rhi::ResourceUsage::CopyDst,
                     rhi::MemoryUsage::CpuToGpu,
                     rhi::ResourceState::Undefined,
                 });
-                emissiveBuffer = device_.createBuffer({
+                if (!bufferCreation21) {
+                    leafCapacity = 0u;
+                    uploadDiagnostic = bufferCreation21.status().diagnosticId();
+                    return false;
+                }
+                auto bufferCreation22 = device_.createBuffer({
                     "DdgiSplitBvhEmissive",
                     leafCapacity * sizeof(GpuBvhEmissiveData),
                     rhi::ResourceUsage::StorageBuffer | rhi::ResourceUsage::CopyDst,
                     rhi::MemoryUsage::CpuToGpu,
                     rhi::ResourceState::Undefined,
                 });
-                if (!leafBuffer || !emissiveBuffer) {
-                    uploadDiagnostic = "DDGI-BVH-LEAF-ALLOCATION-FAILED";
+                if (!bufferCreation22) {
+                    leafCapacity = 0u;
+                    uploadDiagnostic = bufferCreation22.status().diagnosticId();
                     return false;
                 }
+                leafBuffer = std::move(bufferCreation21).takeValue();
+                emissiveBuffer = std::move(bufferCreation22).takeValue();
                 cachedLeaves.clear();
                 cachedEmissive.clear();
                 leafBufferRecreated = true;
@@ -3667,8 +3663,8 @@ private:
                     serializedNodes.data() + range.firstElement,
                     bytes,
                     range.firstElement * sizeof(GpuBvhNodeData));
-                if (!written.success) {
-                    uploadDiagnostic = written.diagnostics;
+                if (!written.ok()) {
+                    uploadDiagnostic = written.diagnosticId();
                     return false;
                 }
                 result.uploadBytes += bytes;
@@ -3742,8 +3738,8 @@ private:
                     leavesGpu.data() + range.firstElement,
                     bytes,
                     range.firstElement * sizeof(GpuBvhLeafData));
-                if (!written.success) {
-                    uploadDiagnostic = written.diagnostics;
+                if (!written.ok()) {
+                    uploadDiagnostic = written.diagnosticId();
                     return false;
                 }
                 result.uploadBytes += bytes;
@@ -3761,8 +3757,8 @@ private:
                     emissiveGpu.data() + range.firstElement,
                     bytes,
                     range.firstElement * sizeof(GpuBvhEmissiveData));
-                if (!written.success) {
-                    uploadDiagnostic = written.diagnostics;
+                if (!written.ok()) {
+                    uploadDiagnostic = written.diagnosticId();
                     return false;
                 }
                 result.uploadBytes += bytes;
@@ -3868,9 +3864,10 @@ private:
             const auto written = device_.writeBuffer(*sceneBvhInstanceBuffer_,
                 instances.data(),
                 instances.size() * sizeof(DdgiSceneBvhInstance));
-            if (!written.success) {
+            if (!written.ok()) {
                 result.success = false;
-                result.diagnostic = "DDGI-INSTANCE-TABLE-UPLOAD-FAILED: " + written.diagnostics;
+                result.diagnostic = "DDGI-INSTANCE-TABLE-UPLOAD-FAILED: "
+                    + core::pmr::String(written.diagnosticId());
                 return result;
             }
             result.uploadBytes += instances.size() * sizeof(DdgiSceneBvhInstance);
@@ -4039,7 +4036,7 @@ private:
     void ensureSceneDepthView(rhi::GpuTexture& sceneDepth)
     {
         if (!cachedDepthView_ || lastDepthTextureId_.value != sceneDepth.id().value) {
-            cachedDepthView_ = device_.createTextureView(sceneDepth,
+            auto textureCreation14 = device_.createTextureView(sceneDepth,
                 {
                     "DdgiSceneDepthView",
                     sceneDepth.desc().format,
@@ -4051,16 +4048,16 @@ private:
                     1u,
                     rhi::TextureAspect::Depth,
                 });
+            textureCreation14.status().requireSuccess();
+            cachedDepthView_ = std::move(textureCreation14).takeValue();
             lastDepthTextureId_ = sceneDepth.id();
         }
-        if (!cachedDepthView_)
-            throw core::DiagnosticError("DDGI-SCENE-DEPTH-VIEW-CREATE-FAILED");
     }
 
     void ensureSceneNormalView(rhi::GpuTexture& sceneNormal)
     {
         if (!cachedNormalView_ || lastNormalTextureId_.value != sceneNormal.id().value) {
-            cachedNormalView_ = device_.createTextureView(sceneNormal,
+            auto textureCreation15 = device_.createTextureView(sceneNormal,
                 {
                     "DdgiSceneNormalView",
                     sceneNormal.desc().format,
@@ -4072,10 +4069,10 @@ private:
                     1u,
                     rhi::TextureAspect::Color,
                 });
+            textureCreation15.status().requireSuccess();
+            cachedNormalView_ = std::move(textureCreation15).takeValue();
             lastNormalTextureId_ = sceneNormal.id();
         }
-        if (!cachedNormalView_)
-            throw core::DiagnosticError("DDGI-SCENE-NORMAL-VIEW-CREATE-FAILED");
     }
 
     void ensureCsmShadowReadable(render_graph::RenderContext& context)
@@ -4086,17 +4083,16 @@ private:
             throw core::DiagnosticError("DDGI-MATERIAL-BUFFER-MISSING");
         const auto materialBefore = sceneMaterialBuffer_->state();
         if (materialBefore != rhi::ResourceState::ShaderRead)
-            core::requireSuccessfulResult(
-                context.commands().transition(
-                    *sceneMaterialBuffer_, materialBefore, rhi::ResourceState::ShaderRead),
-                "DDGI-MATERIAL-TRANSITION-FAILED");
+            (context.commands().transition(
+                 *sceneMaterialBuffer_, materialBefore, rhi::ResourceState::ShaderRead))
+                .status()
+                .requireSuccess();
         const auto before = csmShadowTexture_->state();
         if (before == rhi::ResourceState::ShaderRead)
             return;
-        core::requireSuccessfulResult(
-            context.commands().transition(
-                *csmShadowTexture_, before, rhi::ResourceState::ShaderRead),
-            "DDGI-CSM-SHADOW-TRANSITION-FAILED");
+        (context.commands().transition(*csmShadowTexture_, before, rhi::ResourceState::ShaderRead))
+            .status()
+            .requireSuccess();
     }
 
     static std::pmr::string replaceExt(const std::pmr::string& path, const char* ext)
@@ -4224,15 +4220,14 @@ private:
         localLightInfluenceCacheValid_ = false;
         const auto lightsWritten = device_.writeBuffer(
             *localLightBuffer_, gpuLights.data(), gpuLights.size() * sizeof(DdgiLocalLightGpu));
-        if (!lightsWritten.success) {
-            return {false, "DDGI local-light upload failed: " + lightsWritten.diagnostics};
+        if (!lightsWritten.ok()) {
+            return {false, lightsWritten.diagnosticId()};
         }
         const auto influencesWritten = device_.writeBuffer(*probeLocalLightInfluenceBuffer_,
             influences.data(),
             influences.size() * sizeof(std::uint32_t));
-        if (!influencesWritten.success) {
-            return {false,
-                "DDGI local-light influence upload failed: " + influencesWritten.diagnostics};
+        if (!influencesWritten.ok()) {
+            return {false, influencesWritten.diagnosticId()};
         }
         localLightGridOrigin_ = origin;
         localLightGridSpacing_ = spacing;
@@ -4257,7 +4252,7 @@ private:
     }
 
     bool canAcceptPreparedInput(render_graph::PassSubmissionToken token,
-        const std::shared_ptr<const rhi::GpuFence>& completion) const noexcept
+        const std::shared_ptr<const rhi::GpuCompletion>& completion) const noexcept
     {
         if (!recordingReady_ || !matchesPreparedInput(token) || !completion)
             return false;
@@ -4290,6 +4285,7 @@ private:
         terrainMinMaxHierarchyBuffer_.reset();
         skyEnvironmentUbo_.reset();
         sceneMaterialBuffer_.reset();
+        sceneMaterialCount_ = 0u;
         neutralAlbedoView_.reset();
         neutralAlbedoTexture_.reset();
         csmShadowUbo_.reset();
@@ -4463,7 +4459,7 @@ private:
     bool localLightInfluenceCacheValid_ = false;
     // Phase 4: persistent scene BVH SSBOs (bindings 10, 11). Rebuilt each
     // frame by updateSceneBvh from the pipeline-collected triangle list.
-    // Null when the SceneGeometryRayQuery feature gate failed (the shader
+    // Null when the renderer software-BVH substrate gate failed (the shader
     // uses the analytic-terrain fallback in that case).
     arp::core::UniquePtr<rhi::GpuBuffer> sceneBvhNodesBuffer_;
     arp::core::UniquePtr<rhi::GpuBuffer> sceneBvhLeavesBuffer_;
@@ -4478,7 +4474,7 @@ private:
     std::uint32_t sceneBvhDynamicLeafCapacity_ = 0u;
     // Phase 4: cached feature-gate result. Captured once in create() so
     // updateSceneBvh and the pass recorders can cheaply skip the BVH path
-    // when the backend lacks SceneGeometryRayQuery support.
+    // when the backend lacks software-BVH substrate support.
     bool sceneGeometryRayQuerySupported_ = false;
     std::array<rhi::GpuResourceId, kMaterialCategoryCount> materialAlbedoViewIds_{};
     rhi::GpuResourceId materialAlbedoSamplerId_;

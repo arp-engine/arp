@@ -168,10 +168,37 @@ public:
         const bool exactCompletionRetained =
             state->graphicsCompleted() && observedCommand.expired();
         idleMode_ = IdleMode::Missing;
-        const auto missing = pollVulkanLegacyPresentRetirement(native.runtime(), state);
+        const auto missingRuntime = native.createSiblingRuntime();
+        auto missingState = core::makeShared<State>(missingRuntime);
+        VulkanRhiNativeResourceAllocator missingResources(missingRuntime);
+        const auto missingCommand =
+            createVulkanRhiNativeCommandPayload(missingResources, diagnostic, {"missing idle"});
+        assert(missingCommand);
+        VkSemaphore missingAcquire = VK_NULL_HANDLE, missingFinished = VK_NULL_HANDLE;
+        assert(vkCreateSemaphore(native.device(), &binaryInfo, nullptr, &missingAcquire)
+            == VK_SUCCESS);
+        assert(vkCreateSemaphore(native.device(), &binaryInfo, nullptr, &missingFinished)
+            == VK_SUCCESS);
+        ImageSync missingImage(missingAcquire, missingFinished, missingState);
+        signalAcquire.pSignalSemaphores = &missingAcquire;
+        assert(vkQueueSubmit(missingRuntime->graphicsQueue(), 1u, &signalAcquire, VK_NULL_HANDLE)
+            == VK_SUCCESS);
+        assert(missingCommand->bindSwapchainFrameSync(
+            missingImage, rhi::ResourceState::ColorAttachment, diagnostic));
+        // No GPU work is needed to check entrypoint availability: the state must
+        // first have genuine completion, supplied by a separate empty submission.
+        assert(missingCommand->end(diagnostic) && missingCommand->submit(diagnostic));
+        assert(missingCommand->waitSubmittedFenceUntil(
+            std::chrono::steady_clock::now() + std::chrono::seconds(5), diagnostic));
+        const auto missing = pollVulkanLegacyPresentRetirement(missingRuntime, missingState);
         const bool missingRejected = missing.status == Status::Failed && idleCalls_ == 0
             && std::strcmp(missing.diagnosticId, "RHI-VULKAN-PRESENT-RETIREMENT-IDLE-UNAVAILABLE")
                 == 0;
+        idleMode_ = IdleMode::Real;
+        assert(vkQueueWaitIdle(missingRuntime->graphicsQueue()) == VK_SUCCESS);
+        retireCompletedVulkanRhiSubmittedCommands(*missingRuntime);
+        vkDestroySemaphore(native.device(), missingAcquire, nullptr);
+        vkDestroySemaphore(native.device(), missingFinished, nullptr);
         idleMode_ = IdleMode::Failed;
         const auto failed = pollVulkanLegacyPresentRetirement(native.runtime(), state);
         const bool failureRejected = failed.status == Status::Failed && idleCalls_ == 1
@@ -189,7 +216,7 @@ public:
         retireCompletedVulkanRhiSubmittedCommands(*native.runtime());
         VulkanRhiRuntimeDesc validatorDesc;
         validatorDesc.enableSyntheticRuntime = true;
-        auto synthetic = createVulkanRhiRuntime(validatorDesc);
+        auto synthetic = createVulkanRhiRuntime(validatorDesc).takeValue();
         VulkanRhiNativeResourceAllocator syntheticResources(synthetic);
         auto syntheticState = core::makeShared<State>(synthetic);
         ImageSync syntheticImage(VK_NULL_HANDLE, VK_NULL_HANDLE, syntheticState);

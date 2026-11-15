@@ -3,7 +3,7 @@
 #include "rhi/backends/metal/metal_device.h"
 #include "rhi/backends/metal/metal_native_runtime.h"
 #include "rhi/backends/metal/metal_staging_upload_pool.h"
-#include "rhi/frontend/memory_upload_staging_budget.h"
+#include "rhi/frontend/memory/memory_upload_staging_budget.h"
 #include "rhi/semantics/native_backend_capabilities.h"
 
 #include <array>
@@ -12,11 +12,32 @@
 #include <filesystem>
 #include <fstream>
 #include <sstream>
-#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 
+#if defined(NDEBUG)
+#error "Staging upload pool contract tests require active assertions"
+#endif
+
 namespace {
+
+template <typename Pool> constexpr bool exposesSerialCompletion = requires(Pool & pool)
+{
+    pool.retireCompletedFrames(std::uint64_t{});
+}
+
+|| requires(Pool& pool)
+{
+    pool.completedSubmissionSerial();
+}
+
+|| requires(Pool& pool)
+{
+    pool.beginSubmission();
+};
+
+static_assert(!exposesSerialCompletion<arp::rhi_metal::MetalRhiStagingUploadPool>);
 
 std::pmr::string readText(const std::filesystem::path& path)
 {
@@ -54,11 +75,11 @@ void assertMetalUploadPoolIsBackendPrivate()
         root / "src" / "rhi" / "backends" / "metal" / "metal_staging_upload_pool.h";
     const auto appleSourcePath =
         root / "src" / "rhi" / "backends" / "metal" / "metal_staging_upload_pool.mm";
-    const auto fallbackSourcePath =
-        root / "src" / "rhi" / "backends" / "metal" / "metal_staging_upload_pool.cpp";
+    const auto stubSourcePath =
+        root / "src" / "rhi" / "backends" / "metal" / "metal_staging_upload_pool_stub.cpp";
     assert(std::filesystem::exists(headerPath));
     assert(std::filesystem::exists(appleSourcePath));
-    assert(std::filesystem::exists(fallbackSourcePath));
+    assert(std::filesystem::exists(stubSourcePath));
 
     const auto publicCommands = readText(root / "src" / "rhi" / "gpu_commands.h");
     assert(publicCommands.find("MetalRhiStagingUploadPool") == std::pmr::string::npos);
@@ -83,16 +104,17 @@ void assertMetalPoolSuballocatesAndRetiresExactCommand()
     poolDesc.maxPageCount = 2;
     poolDesc.alignmentBytes = 256;
     poolDesc.preferSharedMemory = true;
+    poolDesc.metadata = {2u, 64u * 1024u};
 
     MetalRhiStagingUploadPool pool(poolDesc);
 
-    auto first = pool.allocate({"first", 96, 256, 1});
+    auto first = pool.allocate({"first", 96, 256});
     assert(first.success);
     assert(first.offsetBytes == 0);
     assert(first.sizeBytes == 96);
     assert(!first.nativeHandleExposedToUpperLayer);
 
-    auto second = pool.allocate({"second", 256, 256, 1});
+    auto second = pool.allocate({"second", 256, 256});
     assert(second.success);
     assert(second.offsetBytes == 256);
 
@@ -105,16 +127,24 @@ void assertMetalPoolSuballocatesAndRetiresExactCommand()
     assert(beforeRetire.sharedOrManagedUploadMemory);
 
     arp::rhi::RecordedStagingUploadJournal completed;
-    assert(pool.enlist(
-        completed, {first.pageIndex, first.offsetBytes, first.sizeBytes, first.frameSerial}));
-    assert(pool.enlist(
-        completed, {second.pageIndex, second.offsetBytes, second.sizeBytes, second.frameSerial}));
+    assert(!completed.prepareBounded(
+        2u, arp::rhi::RecordedStagingUploadJournal::metadataBytesRequired(2u)));
+    auto pressure = arp::core::makeShared<arp::core::CpuMemoryQuota>(1u);
+    const auto allocations = arp::core::defaultCpuAllocator().stats().allocationCount;
+    {
+        arp::core::CpuMemoryQuotaScope scope(pressure);
+        assert(pool.enlist(
+            completed, {first.pageIndex, first.offsetBytes, first.sizeBytes, first.frameSerial}));
+        assert(pool.enlist(completed,
+            {second.pageIndex, second.offsetBytes, second.sizeBytes, second.frameSerial}));
+    }
+    assert(arp::core::defaultCpuAllocator().stats().allocationCount == allocations);
     assert(completed.retireCompleted());
     const auto afterRetire = pool.stats();
     assert(afterRetire.liveSliceCount == 0u);
     assert(afterRetire.retiredSliceCount == 2u);
 
-    auto oversized = pool.allocate({"oversized-texture", 8192, 256, 2});
+    auto oversized = pool.allocate({"oversized-texture", 8192, 256});
     assert(!oversized.success);
     assert(oversized.diagnostics.find("capacity") != std::pmr::string::npos);
     assert(oversized.diagnosticId == arp::core::kFrameRetiredPageSliceDiagnosticRequestExceedsPage);
@@ -138,16 +168,30 @@ void assertReducedWorkloadPoolCapacity()
         workload.pageSizeBytes,
         workload.maxPageCount,
         workload.alignmentBytes,
-        true});
+        true,
+        {2u, 64u * 1024u}});
     assert(!pool.stats().allocatedBytes);
     const auto oversized = pool.allocate(
-        {"one byte over request", workload.maxRequestBytes + 1u, workload.alignmentBytes, 1u});
+        {"one byte over request", workload.maxRequestBytes + 1u, workload.alignmentBytes});
     assert(!oversized.success && !pool.stats().allocatedBytes);
     assert(oversized.diagnosticId == arp::core::kFrameRetiredPageSliceDiagnosticRequestExceedsPage);
+    if (!describeMetalRhiNativeRuntimeBoundary().runtimeAvailableOnThisPlatform) {
+        auto slice = pool.allocate(
+            {"stub metadata only", workload.maxRequestBytes, workload.alignmentBytes});
+        assert(slice.success && !slice.mappedData && !slice.payload);
+        std::pmr::string diagnostic;
+        assert(!prepareMetalRhiNativeStagingBufferForGpu(
+                   slice.payload, 0u, slice.sizeBytes, diagnostic)
+            && diagnostic == "RHI-METAL-STAGING-BUFFER-NATIVE-RUNTIME-UNAVAILABLE");
+        assert(pool.cancel(slice) && !pool.stats().liveSliceCount);
+        std::puts(
+            "Metal reduced staging: metadata validator only; native mapping unavailable on this platform");
+        return;
+    }
     std::array<MetalRhiStagingUploadSlice, workload.maxPageCount> slices;
     for (std::size_t i = 0; i < slices.size(); ++i) {
-        slices[i] = pool.allocate(
-            {"exact request", workload.maxRequestBytes, workload.alignmentBytes, i + 1u});
+        slices[i] =
+            pool.allocate({"exact request", workload.maxRequestBytes, workload.alignmentBytes});
         assert(slices[i].success && slices[i].mappedData);
         if (describeMetalRhiNativeRuntimeBoundary().runtimeAvailableOnThisPlatform) {
             const auto native = inspectMetalRhiNativeStagingBuffer(slices[i].payload);
@@ -159,12 +203,12 @@ void assertReducedWorkloadPoolCapacity()
     assert(occupied.allocatedPageCount == workload.maxPageCount
         && occupied.allocatedBytes == workload.totalCapacityBytes
         && occupied.liveSliceCount == workload.maxPageCount);
-    assert(!pool.allocate({"capacity exhausted", 1u, workload.alignmentBytes, 4u}).success);
+    assert(!pool.allocate({"capacity exhausted", 1u, workload.alignmentBytes}).success);
     // Only unaccepted staging is cancelled here; this is native page/mapping
     // evidence on Apple, not GPU execution or a replacement completion receipt.
     assert(pool.cancel(slices[1]));
-    auto replacement = pool.allocate(
-        {"retry cancelled page", workload.maxRequestBytes, workload.alignmentBytes, 5u});
+    auto replacement =
+        pool.allocate({"retry cancelled page", workload.maxRequestBytes, workload.alignmentBytes});
     assert(replacement.success && replacement.pageIndex == slices[1].pageIndex);
     for (const auto i : {0u, 2u}) {
         const auto* data = static_cast<const unsigned char*>(slices[i].mappedData);
@@ -175,25 +219,66 @@ void assertReducedWorkloadPoolCapacity()
     assert(pool.stats().allocatedBytes == workload.totalCapacityBytes);
 }
 
+void assertMetadataCountAndCpuQuota()
+{
+    using namespace arp;
+    using namespace rhi_metal;
+    MetalRhiStagingUploadPoolDesc desc{"metadata admission", 1024u, 1u, 256u, true};
+    {
+        MetalRhiStagingUploadPool missing(desc);
+        const auto before = core::defaultCpuAllocator().stats().allocationCount;
+        const auto absent = missing.allocate({{}, 8u, 256u});
+        assert(!absent.success && absent.storageDiagnostic
+            && std::string_view(absent.storageDiagnostic) == "RHI-STAGING-METADATA-SLICE-CAPACITY"
+            && !missing.stats().allocatedPageCount);
+        assert(core::defaultCpuAllocator().stats().allocationCount == before);
+    }
+    desc.metadata = {2u, 1u};
+    MetalRhiStagingUploadPool starved(desc);
+    const auto beforeStarved = core::defaultCpuAllocator().stats().allocationCount;
+    const auto refused = starved.allocate({{}, 8u, 256u});
+    assert(!refused.success && refused.storageDiagnostic
+        && std::string_view(refused.storageDiagnostic) == "RHI-STAGING-METADATA-CPU-ALLOCATION"
+        && !starved.stats().allocatedPageCount && !starved.stats().liveSliceCount);
+    assert(core::defaultCpuAllocator().stats().allocationCount == beforeStarved);
+    desc.metadata = {2u, 64u * 1024u};
+    MetalRhiStagingUploadPool pool(desc);
+    const auto first = pool.allocate({{}, 8u, 256u});
+    const auto second = pool.allocate({{}, 8u, 256u});
+    assert(first.success && second.success && pool.stats().allocatedPageCount == 1u);
+    const auto before = core::defaultCpuAllocator().stats().allocationCount;
+    const auto full = pool.allocate({{}, 8u, 256u});
+    assert(!full.success
+        && std::string_view(full.storageDiagnostic)
+            == core::kFrameRetiredPageSliceDiagnosticSliceCount
+        && pool.stats().liveSliceCount == 2u);
+    assert(core::defaultCpuAllocator().stats().allocationCount == before);
+    assert(pool.cancel(first));
+    const auto replacement = pool.allocate({{}, 8u, 256u});
+    assert(replacement.success && replacement.offsetBytes == 512u
+        && replacement.frameSerial != first.frameSerial && !pool.cancel(first));
+    assert(pool.cancel(second) && pool.cancel(replacement));
+}
+
 void assertMetalPoolCancelsExactUnacceptedSlice()
 {
     using namespace arp::rhi_metal;
 
-    MetalRhiStagingUploadPool pool({"MetalExactCancel", 1024u, 1u, 256u, true});
-    const auto first = pool.allocate({"first", 96u, 256u, 1u});
-    const auto second = pool.allocate({"second", 256u, 256u, 2u});
+    MetalRhiStagingUploadPool pool({"MetalExactCancel", 1024u, 1u, 256u, true, {2u, 64u * 1024u}});
+    const auto first = pool.allocate({"first", 96u, 256u});
+    const auto second = pool.allocate({"second", 256u, 256u});
     assert(first.success && first.offsetBytes == 0u);
     assert(second.success && second.offsetBytes == 256u);
 
     assert(pool.cancel(first));
     assert(pool.stats().liveSliceCount == 1u);
-    const auto third = pool.allocate({"third", 256u, 256u, 3u});
+    const auto third = pool.allocate({"third", 256u, 256u});
     assert(third.success && third.offsetBytes == 512u);
     assert(pool.cancel(third));
     assert(pool.cancel(second));
     assert(pool.stats().liveSliceCount == 0u);
 
-    const auto reclaimed = pool.allocate({"reclaimed", 256u, 256u, 4u});
+    const auto reclaimed = pool.allocate({"reclaimed", 256u, 256u});
     assert(reclaimed.success && reclaimed.offsetBytes == 0u);
     assert(pool.cancel(reclaimed));
 }
@@ -204,54 +289,47 @@ void assertMetalUploadRetirementPolicyIsExplicit()
     const auto commandSource =
         readText(root / "src" / "rhi" / "backends" / "metal" / "metal_backend_commands.cpp");
     assert(commandSource.find("retireCompletedFrames(frameSerial - 1u)") == std::pmr::string::npos);
-    assert(commandSource.find("beginSubmission()") != std::pmr::string::npos);
+    assert(commandSource.find("beginSubmission()") == std::pmr::string::npos);
     assert(commandSource.find("completedSubmissionSerial()") == std::pmr::string::npos);
     assert(commandSource.find("completedSubmissionEpoch()") != std::pmr::string::npos);
     assert(commandSource.find("markStagingUpload") != std::pmr::string::npos);
 
     arp::rhi_metal::MetalRhiStagingUploadPool pool(
-        {"MetalCompletionTicket", 4096u, 1u, 256u, true});
-    const auto firstTicket = pool.beginSubmission();
-    const auto first = pool.allocate({"first-ticket", 4096u, 256u, firstTicket});
+        {"MetalCompletionTicket", 4096u, 1u, 256u, true, {2u, 64u * 1024u}});
+    const auto first = pool.allocate({"first-ticket", 4096u, 256u});
     assert(first.success);
-    const auto deferred = pool.allocate({"deferred-ticket", 4096u, 256u, pool.beginSubmission()});
+    const auto forgedEpoch = first.frameSerial;
+    const auto deferred = pool.allocate({"deferred-ticket", 4096u, 256u});
     assert(!deferred.success);
     assert(deferred.diagnosticId == arp::core::kFrameRetiredPageSliceDiagnosticPageCount);
-    pool.completedSubmissionSerial()->store(firstTicket, std::memory_order_release);
-    assert(!pool.allocate({"forged-counter", 4096u, 256u, pool.beginSubmission()}).success);
+    pool.completedSubmissionEpoch()->store(forgedEpoch, std::memory_order_release);
+    assert(!pool.allocate({"forged-counter", 4096u, 256u}).success);
     arp::rhi::RecordedStagingUploadJournal journal;
+    assert(!journal.prepareBounded(
+        1u, arp::rhi::RecordedStagingUploadJournal::metadataBytesRequired(1u)));
     assert(pool.enlist(
         journal, {first.pageIndex, first.offsetBytes, first.sizeBytes, first.frameSerial}));
     assert(journal.retireCompleted());
-    const auto recovered = pool.allocate({"recovered-ticket", 4096u, 256u, pool.beginSubmission()});
-    assert(recovered.success);
-    // Readiness is not a submission serial. A discarded encoder may reserve
-    // a later ticket without preventing an actual completion from publishing
-    // a new retry credential.
-    assert(pool.completedSubmissionEpoch()->load(std::memory_order_acquire) == 0u);
+    const auto recovered = pool.allocate({"recovered-ticket", 4096u, 256u});
+    assert(recovered.success && recovered.frameSerial != first.frameSerial);
+    // Retry telemetry remains independent of the exact allocation identity.
+    // Only the original journal retired the first allocation.
+    assert(pool.completedSubmissionEpoch()->load(std::memory_order_acquire) == forgedEpoch);
     pool.completedSubmissionEpoch()->fetch_add(1u, std::memory_order_release);
-    assert(pool.completedSubmissionEpoch()->load(std::memory_order_acquire) == 1u);
+    assert(pool.completedSubmissionEpoch()->load(std::memory_order_acquire) == forgedEpoch + 1u);
 }
 
 void assertUnprovenCompletionCannotRetireEarlierRecording()
 {
     using namespace arp::rhi_metal;
-    MetalRhiStagingUploadPool pool({"UnorderedRecording", 512u, 1u, 256u, true});
-    const auto earlier = pool.allocate({"unsubmitted", 256u, 256u, pool.beginSubmission()});
-    const auto later = pool.allocate({"later", 256u, 256u, pool.beginSubmission()});
+    MetalRhiStagingUploadPool pool({"UnorderedRecording", 512u, 1u, 256u, true, {2u, 64u * 1024u}});
+    const auto earlier = pool.allocate({"unsubmitted", 256u, 256u});
+    const auto later = pool.allocate({"later", 256u, 256u});
     assert(earlier.success && later.success);
-    // A public serial/epoch is not the original command's completion proof.
-    pool.completedSubmissionSerial()->store(later.frameSerial, std::memory_order_release);
+    // Retry telemetry is not the original command's completion proof. There
+    // is no serial-retirement API to turn either recording's number into one.
     pool.completedSubmissionEpoch()->fetch_add(1u, std::memory_order_release);
-    bool rejected = false;
-    try {
-        pool.retireCompletedFrames(later.frameSerial);
-    } catch (const std::logic_error& e) {
-        rejected =
-            std::string_view(e.what()) == "RHI-METAL-STAGING-SERIAL-COMPLETION-UNAUTHENTICATED";
-    }
-    assert(rejected);
-    const auto overlap = pool.allocate({"must-remain-full", 256u, 256u, pool.beginSubmission()});
+    const auto overlap = pool.allocate({"must-remain-full", 256u, 256u});
     assert(!overlap.success);
     assert(pool.stats().liveSliceCount == 2u);
     assert(pool.cancel(later) && pool.cancel(earlier));
@@ -262,10 +340,14 @@ void assertExactCompletionAndFacadeLifetime()
     using namespace arp;
     using namespace rhi_metal;
     rhi::RecordedStagingUploadJournal firstJournal, secondJournal;
+    assert(!firstJournal.prepareBounded(
+        1u, arp::rhi::RecordedStagingUploadJournal::metadataBytesRequired(1u)));
+    assert(!secondJournal.prepareBounded(
+        1u, arp::rhi::RecordedStagingUploadJournal::metadataBytesRequired(1u)));
     auto pool = core::makeUnique<MetalRhiStagingUploadPool>(
-        MetalRhiStagingUploadPoolDesc{"ExactCompletion", 512u, 1u, 256u, true});
-    const auto first = pool->allocate({"unsubmitted", 256u, 256u, 1u});
-    const auto second = pool->allocate({"submitted-first", 256u, 256u, 1u});
+        MetalRhiStagingUploadPoolDesc{"ExactCompletion", 512u, 1u, 256u, true, {2u, 64u * 1024u}});
+    const auto first = pool->allocate({"unsubmitted", 256u, 256u});
+    const auto second = pool->allocate({"submitted-first", 256u, 256u});
     assert(first.success && second.success && first.frameSerial != second.frameSerial);
     assert(pool->enlist(
         firstJournal, {first.pageIndex, first.offsetBytes, first.sizeBytes, first.frameSerial}));
@@ -278,11 +360,11 @@ void assertExactCompletionAndFacadeLifetime()
     });
     completion.join();
     assert(pool->stats().liveSliceCount == 1u && pool->stats().retiredSliceCount == 1u);
-    const auto reused = pool->allocate({"reuse-tail-only", 256u, 256u, 1u});
+    const auto reused = pool->allocate({"reuse-tail-only", 256u, 256u});
     assert(
         reused.success && reused.offsetBytes == 256u && reused.frameSerial != second.frameSerial);
     assert(!pool->cancel(second));
-    assert(!pool->allocate({"earlier-still-live", 256u, 256u, 1u}).success);
+    assert(!pool->allocate({"earlier-still-live", 256u, 256u}).success);
     assert(pool->cancel(reused));
     pool.reset();
     // No borrowed wrapper or allocator is dereferenced after facade destruction.
@@ -328,12 +410,22 @@ void assertMetalTextureUploadsRejectInvalidLayout()
         return;
     }
 
-    auto encoder = createMetalRhiCommandEncoder({"MetalTextureUploadLayout"});
+    MetalRhiDeviceDesc desc;
+    desc.label = "MetalTextureUploadLayout";
+    desc.memoryBudgetBytes = 1024u * 1024u;
+    desc.capabilityContract = semantics::nativeBackendCapabilityContract(Backend::Metal);
+    desc.capabilityContract.queriedFromNativeDevice = true;
+    desc.capabilityContract.queriedExtendedFeatures = true;
+    desc.uploadStagingPageSizeBytes = 4096u;
+    desc.uploadStagingMaxPageCount = 1u;
+    auto device = createMetalRhiDevice(desc).takeValue();
+    assert(device);
+    auto encoder = device->createCommandEncoder({"MetalTextureUploadLayout"}).takeValue();
     assert(encoder);
     auto transfer = encoder->beginTransferPass({"MetalTextureUploadLayout"});
     assert(transfer);
 
-    assert(!transfer
+    assert(!transfer.value()
             ->copyBufferToTexture({
                 {1},
                 {2},
@@ -343,8 +435,8 @@ void assertMetalTextureUploadsRejectInvalidLayout()
                 {0, 1, 0, 1, TextureAspect::Color},
                 {4, 4, 1},
             })
-            .success);
-    assert(!transfer
+            .ok());
+    assert(!transfer.value()
             ->copyBufferToTexture({
                 {1},
                 {2},
@@ -354,8 +446,8 @@ void assertMetalTextureUploadsRejectInvalidLayout()
                 {0, 1, 0, 1, TextureAspect::Color},
                 {4, 4, 1},
             })
-            .success);
-    const auto validLayoutWithoutResources = transfer->copyBufferToTexture({
+            .ok());
+    const auto validLayoutWithoutResources = transfer.value()->copyBufferToTexture({
         {1},
         {2},
         0,
@@ -367,7 +459,7 @@ void assertMetalTextureUploadsRejectInvalidLayout()
     // Resource lookup/native payload validation is a separate contract. This
     // fixture intentionally has no registered native resources, so a layout
     // that passes the pitch checks must still fail closed at that boundary.
-    assert(!validLayoutWithoutResources.success);
+    assert(!validLayoutWithoutResources.ok());
 }
 
 void assertMetalMemoryBarrierPreservesState()
@@ -387,18 +479,20 @@ void assertMetalMemoryBarrierPreservesState()
     desc.capabilityContract.queriedExtendedFeatures = true;
     desc.uploadStagingPageSizeBytes = 4096u;
     desc.uploadStagingMaxPageCount = 1u;
-    auto device = createMetalRhiDevice(desc);
+    auto device = createMetalRhiDevice(desc).takeValue();
     assert(device);
 
-    auto buffer = device->createBuffer({
-        "MetalMemoryBarrierBuffer",
-        256u,
-        ResourceUsage::StorageBuffer,
-        MemoryUsage::GpuOnly,
-        ResourceState::ShaderWrite,
-    });
+    auto buffer = device
+                      ->createBuffer({
+                          "MetalMemoryBarrierBuffer",
+                          256u,
+                          ResourceUsage::StorageBuffer,
+                          MemoryUsage::GpuOnly,
+                          ResourceState::ShaderWrite,
+                      })
+                      .takeValue();
     assert(buffer);
-    auto encoder = device->createCommandEncoder({"MetalMemoryBarrier"});
+    auto encoder = device->createCommandEncoder({"MetalMemoryBarrier"}).takeValue();
     assert(encoder);
     const auto originalState = buffer->state();
     const auto result = encoder->memoryBarrier(*buffer,
@@ -409,14 +503,14 @@ void assertMetalMemoryBarrierPreservesState()
             ResourceAccess::ShaderWrite,
             ResourceAccess::ShaderRead | ResourceAccess::ShaderWrite,
         });
-    assert(result.success);
+    assert(result.ok());
     assert(result.stageAccessAware);
     assert(result.before == originalState && result.after == originalState);
     assert(buffer->state() == originalState);
 
     const auto commands = encoder->finish();
     assert(commands);
-    assert(device->queue().submit(*commands).success);
+    assert(device->queue().submit(*commands.value()).success);
     device->waitIdle();
 }
 
@@ -424,6 +518,7 @@ void assertMetalMemoryBarrierPreservesState()
 
 int main()
 {
+    assertMetadataCountAndCpuQuota();
     assertExactCompletionAndFacadeLifetime();
     assertUnprovenCompletionCannotRetireEarlierRecording();
     assertMetalUploadPoolIsBackendPrivate();

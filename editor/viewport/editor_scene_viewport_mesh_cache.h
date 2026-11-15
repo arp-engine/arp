@@ -2,7 +2,7 @@
 
 #include "editor/viewport/editor_scene_viewport_resource_resolver.h"
 #include "renderer/mesh/mesh_gpu_buffer.h"
-#include "rhi/frontend/ordered_graphics_execution.h"
+#include "rhi/frontend/command/ordered_graphics_execution.h"
 #include "rhi/gpu_device.h"
 
 namespace arp::editor {

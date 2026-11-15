@@ -13,38 +13,48 @@ int main()
     using namespace arp::rhi_l1;
 
     auto device = createNullDevice();
-    auto gbuffer0 = device->createTexture({
-        "GBufferAlbedo",
-        {64, 64, 1},
-        TextureFormat::Bgra8Unorm,
-        TextureUsage::RenderAttachment | TextureUsage::CopySrc | TextureUsage::CopyDst,
-        MemoryUsage::GpuOnly,
-        ResourceState::Undefined,
-    });
-    auto gbuffer1 = device->createTexture({
-        "GBufferNormal",
-        {64, 64, 1},
-        TextureFormat::Bgra8Unorm,
-        TextureUsage::RenderAttachment | TextureUsage::CopySrc | TextureUsage::CopyDst,
-        MemoryUsage::GpuOnly,
-        ResourceState::Undefined,
-    });
-    auto resolveTarget = device->createTexture({
-        "GBufferResolve",
-        {64, 64, 1},
-        TextureFormat::Bgra8Unorm,
-        TextureUsage::RenderAttachment | TextureUsage::CopySrc,
-        MemoryUsage::GpuOnly,
-        ResourceState::Undefined,
-    });
-    auto depthStencil = device->createTexture({
-        "DepthStencil",
-        {64, 64, 1},
-        TextureFormat::Depth24Stencil8,
-        TextureUsage::RenderAttachment,
-        MemoryUsage::GpuOnly,
-        ResourceState::Undefined,
-    });
+    auto gbuffer0 =
+        device
+            ->createTexture({
+                "GBufferAlbedo",
+                {64, 64, 1},
+                TextureFormat::Bgra8Unorm,
+                TextureUsage::RenderAttachment | TextureUsage::CopySrc | TextureUsage::CopyDst,
+                MemoryUsage::GpuOnly,
+                ResourceState::Undefined,
+            })
+            .takeValue();
+    auto gbuffer1 =
+        device
+            ->createTexture({
+                "GBufferNormal",
+                {64, 64, 1},
+                TextureFormat::Bgra8Unorm,
+                TextureUsage::RenderAttachment | TextureUsage::CopySrc | TextureUsage::CopyDst,
+                MemoryUsage::GpuOnly,
+                ResourceState::Undefined,
+            })
+            .takeValue();
+    auto resolveTarget = device
+                             ->createTexture({
+                                 "GBufferResolve",
+                                 {64, 64, 1},
+                                 TextureFormat::Bgra8Unorm,
+                                 TextureUsage::RenderAttachment | TextureUsage::CopySrc,
+                                 MemoryUsage::GpuOnly,
+                                 ResourceState::Undefined,
+                             })
+                             .takeValue();
+    auto depthStencil = device
+                            ->createTexture({
+                                "DepthStencil",
+                                {64, 64, 1},
+                                TextureFormat::Depth24Stencil8,
+                                TextureUsage::RenderAttachment,
+                                MemoryUsage::GpuOnly,
+                                ResourceState::Undefined,
+                            })
+                            .takeValue();
     assert(gbuffer0 && gbuffer1 && resolveTarget && depthStencil);
 
     RenderPassDesc passDesc;
@@ -88,33 +98,37 @@ int main()
     assert(passDesc.colorAttachments.front().clearColor.b == 0.31f);
     assert(passDesc.colorAttachments.front().clearColor.a == 1.0f);
 
-    auto passEncoder = device->createCommandEncoder({"PassContract"});
+    auto passEncoder = device->createCommandEncoder({"PassContract"}).takeValue();
     auto pass = passEncoder->beginRenderPass(passDesc);
     assert(pass);
-    assert(pass->end().success);
+    assert(pass.value()->end().ok());
     auto passCommands = passEncoder->finish();
     assert(passCommands);
-    assert(passCommands->commandCount() == 2u);
+    assert(passCommands.value()->commandCount() == 2u);
 
-    auto upload = device->createBuffer({
-        "UploadBuffer",
-        4096,
-        ResourceUsage::CopySrc,
-        MemoryUsage::CpuToGpu,
-        ResourceState::CopySrc,
-    });
-    auto readback = device->createBuffer({
-        "ReadbackBuffer",
-        4096,
-        ResourceUsage::CopyDst,
-        MemoryUsage::GpuToCpu,
-        ResourceState::CopyDst,
-    });
+    auto upload = device
+                      ->createBuffer({
+                          "UploadBuffer",
+                          4096,
+                          ResourceUsage::CopySrc,
+                          MemoryUsage::CpuToGpu,
+                          ResourceState::CopySrc,
+                      })
+                      .takeValue();
+    auto readback = device
+                        ->createBuffer({
+                            "ReadbackBuffer",
+                            4096,
+                            ResourceUsage::CopyDst,
+                            MemoryUsage::GpuToCpu,
+                            ResourceState::CopyDst,
+                        })
+                        .takeValue();
     assert(upload && readback);
 
-    auto transferEncoder = device->createCommandEncoder({"TransferContract"});
+    auto transferEncoder = device->createCommandEncoder({"TransferContract"}).takeValue();
     auto transfer = transferEncoder->beginTransferPass({"CopiesUploadReadback"});
-    assert(transfer
+    assert(transfer.value()
             ->copyBufferToBuffer({
                 upload->id(),
                 readback->id(),
@@ -122,8 +136,8 @@ int main()
                 256,
                 512,
             })
-            .success);
-    assert(transfer
+            .ok());
+    assert(transfer.value()
             ->copyBufferToTexture({
                 upload->id(),
                 gbuffer0->id(),
@@ -133,8 +147,8 @@ int main()
                 {0, 1, 0, 1, TextureAspect::Color},
                 {32, 32, 1},
             })
-            .success);
-    assert(!transfer
+            .ok());
+    assert(!transfer.value()
             ->copyBufferToTexture({
                 upload->id(),
                 gbuffer0->id(),
@@ -144,8 +158,8 @@ int main()
                 {0, 1, 0, 1, TextureAspect::Color},
                 {32, 32, 1},
             })
-            .success);
-    assert(transfer
+            .ok());
+    assert(transfer.value()
             ->copyTextureToBuffer({
                 gbuffer0->id(),
                 readback->id(),
@@ -155,8 +169,8 @@ int main()
                 64,
                 {32, 32, 1},
             })
-            .success);
-    assert(transfer
+            .ok());
+    assert(transfer.value()
             ->copyTextureToTexture({
                 gbuffer0->id(),
                 gbuffer1->id(),
@@ -164,8 +178,8 @@ int main()
                 {0, 1, 0, 1, TextureAspect::Color},
                 {16, 16, 1},
             })
-            .success);
-    assert(transfer
+            .ok());
+    assert(transfer.value()
             ->uploadBuffer({
                 "UploadIntent",
                 upload->id(),
@@ -174,8 +188,8 @@ int main()
                 StagingIntent::Upload,
                 true,
             })
-            .success);
-    assert(transfer
+            .ok());
+    assert(transfer.value()
             ->readbackTexture({
                 "ReadbackIntent",
                 gbuffer1->id(),
@@ -184,13 +198,13 @@ int main()
                 StagingIntent::Readback,
                 true,
             })
-            .success);
-    assert(transfer->end().success);
+            .ok());
+    assert(transfer.value()->end().ok());
     auto transferCommands = transferEncoder->finish();
     assert(transferCommands);
-    assert(transferCommands->commandCount() == 8u);
+    assert(transferCommands.value()->commandCount() == 8u);
 
-    auto barrierEncoder = device->createCommandEncoder({"BarrierContract"});
+    auto barrierEncoder = device->createCommandEncoder({"BarrierContract"}).takeValue();
     ResourceBarrierDesc barrier;
     barrier.resource = gbuffer0->id();
     barrier.textureSubresources = {0, 1, 0, 1, TextureAspect::Color};
@@ -201,7 +215,7 @@ int main()
     barrier.sourceAccess = ResourceAccess::None;
     barrier.destinationAccess = ResourceAccess::TransferWrite;
     auto barrierResult = barrierEncoder->transition(*gbuffer0, barrier);
-    assert(barrierResult.success);
+    assert(barrierResult.ok());
     assert(barrierResult.resource == gbuffer0->id());
     assert(barrierResult.subresourceAware);
     assert(barrierResult.stageAccessAware);
@@ -214,8 +228,9 @@ int main()
     invalidBarrier.after = ResourceState::ShaderRead;
     invalidBarrier.destinationStages = PipelineStage::None;
     auto invalidBarrierResult = barrierEncoder->transition(*gbuffer0, invalidBarrier);
-    assert(!invalidBarrierResult.success);
-    assert(invalidBarrierResult.diagnostics.find("stage") != std::pmr::string::npos);
+    assert(!invalidBarrierResult.ok());
+    assert(
+        invalidBarrierResult.status().diagnosticIdView().find("stage") != std::pmr::string::npos);
 
     // FrameInFlightSyncDesc / validateFrameInFlightSync removed during RHI
     // collapse — sync now backend-owned, validated at device creation.

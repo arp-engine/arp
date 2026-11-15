@@ -52,6 +52,7 @@ SHADER_TARGET = "arp_compile_shaders"
 
 # Game executables (all in games/), each links arp_engine transitively.
 GAME_TARGETS = {
+    "jimao":              "arp_jimao_source",
     "survivors":          "arp_survivors",
     "pika":               "arp_pika",
     "wocc":               "arp_world_of_claudecraft",
@@ -68,12 +69,12 @@ GAME_TARGETS = {
 SMOKE_TESTS = [
     "arp_rhi_null_hidden_frame_smoke_tests",
     "arp_render_graph_resource_management_smoke_tests",
-    "arp_scriptvm_aot_v5_generated_smoke",
-    "arp_scriptvm_aot_v5_cross_backend_smoke",
+    "arp_script_aot_v5_generated_smoke",
+    "arp_script_aot_v5_cross_backend_smoke",
 ]
 WEB_SMOKE_TESTS = [
-    "arp_scriptvm_aot_v5_generated_smoke",
-    "arp_scriptvm_aot_v5_cross_backend_smoke",
+    "arp_script_aot_v5_generated_smoke",
+    "arp_script_aot_v5_cross_backend_smoke",
 ]
 
 # CTest-only checks may still consume generated build artifacts. Keep those
@@ -128,7 +129,7 @@ CTEST_BUILD_DEPENDENCIES = {
     "arp_core_workspace_file_wire_smoke": ["arp_core_workspace_file_wire_tests"],
     "arp_network_http_authenticated_transfer_tests": ["arp_network_http_authenticated_transfer_tests"],
     "arp_network_http_authenticated_fetch_smoke": ["arp_network_http_authenticated_fetch_smoke"],
-    "arp_scriptvm_native_class_argument_tests": ["arp_scriptvm_semantic_runtime_tests"],
+    "arp_script_native_class_argument_tests": ["arp_script_semantic_runtime_tests"],
     "arp_asset_glb_source_script_smoke": ["arp_asset_glb_source_script_tests"],
     "arp_asset_glb_source_binding_smoke": ["arp_asset_glb_source_binding_tests"],
     "arp_build_a_queen_source_smoke": ["arp_build_a_queen_source_tests"],
@@ -270,7 +271,7 @@ CTEST_BUILD_DEPENDENCIES = {
     "arp_editor_project_source_native_smoke": ["arp_editor_project_source_tests"],
     "arp_editor_project_source_quick_tests": ["arp_editor_project_source_tests"],
     "arp_plugin_host_text_quick_tests": ["arp_plugin_host_text_tests"],
-    "arp_scriptvm_aot_host_text_smoke": ["arp_scriptvm_aot_v5_dynamic_package_smoke"],
+    "arp_script_aot_host_text_smoke": ["arp_script_aot_v5_dynamic_package_smoke"],
     "arp_scene_document_source_http_smoke": ["arp_scene_document_source_tests"],
     "arp_script_package_source_http_smoke": ["arp_script_package_source_tests"],
     "arp_script_package_source_quick_tests": ["arp_script_package_source_tests"],
@@ -546,32 +547,32 @@ CTEST_BUILD_DEPENDENCIES = {
         "arp_script_plugin_resources_static",
         "arp_script_plugin_network_static",
     ],
-    "arp_scriptvm_stress_web_performance_corpus": [
-        "arp_scriptvm_stress_benchmark",
+    "arp_script_stress_web_performance_corpus": [
+        "arp_script_stress_benchmark",
     ],
-    "arp_scriptvm_python_benchmark_smoke": [
-        "arp_scriptvm_stress_benchmark",
+    "arp_script_python_benchmark_smoke": [
+        "arp_script_stress_benchmark",
     ],
-    "arp_scriptvm_stress_differential": [
-        "arp_scriptvm_stress_benchmark",
+    "arp_script_stress_differential": [
+        "arp_script_stress_benchmark",
     ],
-    "arp_scriptvm_stress_release_performance_corpus": [
-        "arp_scriptvm_stress_benchmark",
+    "arp_script_stress_release_performance_corpus": [
+        "arp_script_stress_benchmark",
     ],
-    "arp_scriptvm_aot_v5_randomized_differential": [
-        "arp_scriptvm_aot_v5_randomized_differential_tests",
+    "arp_script_aot_v5_randomized_differential": [
+        "arp_script_aot_v5_randomized_differential_tests",
     ],
-    "arp_scriptvm_aot_v5_endurance_smoke": [
-        "arp_scriptvm_aot_v5_randomized_differential_tests",
+    "arp_script_aot_v5_endurance_smoke": [
+        "arp_script_aot_v5_randomized_differential_tests",
     ],
-    "arp_scriptvm_benchmark_frontend_tests": [
+    "arp_script_benchmark_frontend_tests": [
         "arp_script_aotc",
     ],
-    "arp_scriptvm_aot_v5_release_audit": [
-        "arp_scriptvm_aot_v5_generated_smoke",
+    "arp_script_aot_v5_release_audit": [
+        "arp_script_aot_v5_generated_smoke",
     ],
-    "arp_scriptvm_aot_v5_browser_smoke": [
-        "arp_scriptvm_aot_v5_generated_smoke",
+    "arp_script_aot_v5_browser_smoke": [
+        "arp_script_aot_v5_generated_smoke",
     ],
 }
 

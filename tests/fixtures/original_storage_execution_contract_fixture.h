@@ -1,5 +1,5 @@
 #pragma once
-#include "rhi/frontend/bindless_root_fence_execution.h"
+#include "rhi/frontend/bindless/bindless_root_fence_execution.h"
 #include "rhi/semantics/bindless_original_execution_lowering.h"
 
 namespace arp::test {
@@ -49,7 +49,7 @@ public:
             9u, false, false, 14u, true));
         assert(OriginalGeneralSubmissionCompletionContract::validateProfile(
             9u, false, false, 13u, false));
-        for (auto backend : {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGPU}) {
+        for (auto backend : {Backend::Null, Backend::Vulkan, Backend::Metal}) {
             const bool native = backend == Backend::Metal || backend == Backend::Vulkan;
             const auto e = semantics::OriginalBindlessExecutionLowering::lowering(backend, 9u);
             const auto l =

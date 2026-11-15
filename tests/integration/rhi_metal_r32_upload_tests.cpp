@@ -4,8 +4,9 @@
 #include "rhi/backends/metal/metal_device.h"
 #include "rhi/backends/metal/metal_native_runtime.h"
 #include "rhi/backends/metal/metal_texture_inventory_observation.h"
-#include "rhi/frontend/transfer_readback_statistics.h"
-#include "rhi/frontend/transfer_texture_readback_batch.h"
+#include "rhi/frontend/memory/memory_physical_budget_ledger.h"
+#include "rhi/frontend/transfer/transfer_readback_statistics.h"
+#include "rhi/frontend/transfer/transfer_texture_readback_batch.h"
 #include "rhi/gpu_extensions.h"
 #include "tests/fixtures/capability_override_device.h"
 #include "tests/fixtures/metal_native_identity_fixture.h"
@@ -13,6 +14,7 @@
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <utility>
 
 void verifyMetalStorageTextureUsage(arp::rhi::GpuDevice& device);
 
@@ -27,22 +29,24 @@ std::shared_ptr<arp::core::CpuMemoryQuota> verifyGuardedTextureInventory(
     using Observation = MetalRhiTextureInventoryObservation;
     auto quota = core::makeShared<core::CpuMemoryQuota>(deviceDesc.memoryBudgetBytes);
     core::CpuMemoryQuotaScope scope(quota);
-    auto device = createMetalRhiDevice(deviceDesc);
+    auto device = createMetalRhiDevice(deviceDesc).takeValue();
     assert(device);
     const auto registry = metalRhiIssuingResourceRegistry(*device);
-    auto texture = device->createTexture({"GuardedInventory",
-        {4u, 2u, 1u},
-        TextureFormat::Rgba8Unorm,
-        TextureUsage::Sampled,
-        MemoryUsage::GpuOnly,
-        ResourceState::ShaderRead,
-        3u,
-        1u,
-        1u});
+    auto texture = device
+                       ->createTexture({"GuardedInventory",
+                           {4u, 2u, 1u},
+                           TextureFormat::Rgba8Unorm,
+                           TextureUsage::Sampled,
+                           MemoryUsage::GpuOnly,
+                           ResourceState::ShaderRead,
+                           3u,
+                           1u,
+                           1u})
+                       .takeValue();
     assert(texture);
     TextureViewDesc viewDesc{"GuardedMipView", TextureFormat::Rgba8Unorm, TextureUsage::Sampled};
     viewDesc.baseMipLevel = 1u;
-    auto view = device->createTextureView(*texture, viewDesc);
+    auto view = device->createTextureView(*texture, viewDesc).takeValue();
     assert(view);
     const auto nativeDevice = metalRhiNativePayloadFor(*texture)->resource.nativeDevice;
     Observation observed;
@@ -63,14 +67,16 @@ std::shared_ptr<arp::core::CpuMemoryQuota> verifyGuardedTextureInventory(
         && !failed.values().view.isValid());
     assert(
         Observation::capture(registry, {}, view->id(), failed) && !failed.values().view.isValid());
-    auto foreign = createMetalRhiDevice(deviceDesc);
+    auto foreign = createMetalRhiDevice(deviceDesc).takeValue();
     assert(foreign);
-    auto other = foreign->createTexture({"Foreign",
-        {4u, 2u, 1u},
-        TextureFormat::Rgba8Unorm,
-        TextureUsage::Sampled,
-        MemoryUsage::GpuOnly,
-        ResourceState::ShaderRead});
+    auto other = foreign
+                     ->createTexture({"Foreign",
+                         {4u, 2u, 1u},
+                         TextureFormat::Rgba8Unorm,
+                         TextureUsage::Sampled,
+                         MemoryUsage::GpuOnly,
+                         ResourceState::ShaderRead})
+                     .takeValue();
     assert(other);
     assert(Observation::capture(
                metalRhiIssuingResourceRegistry(*foreign), nativeDevice, view->id(), failed)
@@ -115,9 +121,9 @@ std::shared_ptr<arp::core::CpuMemoryQuota> verifyGuardedTextureInventory(
         });
     ResourceBarrierDesc barrier{
         texture->id(), observed.values().range, ResourceState::ShaderRead, ResourceState::CopySrc};
-    assert(setMetalRhiTextureStateForBarrier(*texture, barrier).success && observed.validate());
+    assert(setMetalRhiTextureStateForBarrier(*texture, barrier).ok() && observed.validate());
     std::swap(barrier.before, barrier.after);
-    assert(setMetalRhiTextureStateForBarrier(*texture, barrier).success && !observed.validate());
+    assert(setMetalRhiTextureStateForBarrier(*texture, barrier).ok() && !observed.validate());
     registry->unregisterResource(view->id());
     assert(observed.validate());
     registry->registerTextureView(*view);
@@ -208,36 +214,46 @@ void verifyUpload(arp::rhi::GpuDevice& device,
     const auto expectedStatistics =
         analyzeTextureReadback(format, bytes.data(), bytes.size(), width, height, pitch);
     assert(expectedStatistics.valid);
-    auto texture = device.createTexture({"R32UploadTexture",
-        {width, height, 1u},
-        format,
-        TextureUsage::Sampled | TextureUsage::CopyDst | TextureUsage::CopySrc,
-        MemoryUsage::GpuOnly,
-        ResourceState::Undefined});
+    auto texture = device
+                       .createTexture({"R32UploadTexture",
+                           {width, height, 1u},
+                           format,
+                           TextureUsage::Sampled | TextureUsage::CopyDst | TextureUsage::CopySrc,
+                           MemoryUsage::GpuOnly,
+                           ResourceState::Undefined})
+                       .takeValue();
     assert(texture && inspectMetalRhiNativePayload(*texture).nativeRuntimeBacked);
     TextureViewDesc viewDesc;
     viewDesc.format = format;
     viewDesc.usage = TextureUsage::Sampled;
-    auto view = device.createTextureView(*texture, viewDesc);
+    auto view = device.createTextureView(*texture, viewDesc).takeValue();
     assert(view && inspectMetalRhiNativePayload(*view).nativeRuntimeBacked);
-    auto copiedTexture = device.createTexture({"TextureCopyDestination",
-        {width, height, 1u},
-        format,
-        TextureUsage::CopyDst | TextureUsage::CopySrc,
-        MemoryUsage::GpuOnly,
-        ResourceState::Undefined});
+    auto copiedTexture = device
+                             .createTexture({"TextureCopyDestination",
+                                 {width, height, 1u},
+                                 format,
+                                 TextureUsage::CopyDst | TextureUsage::CopySrc,
+                                 MemoryUsage::GpuOnly,
+                                 ResourceState::Undefined})
+                             .takeValue();
     assert(copiedTexture && inspectMetalRhiNativePayload(*copiedTexture).nativeRuntimeBacked);
-    auto readback = device.createBuffer({"R32UploadReadback",
-        bytes.size(),
-        ResourceUsage::CopyDst,
-        MemoryUsage::GpuToCpu,
-        ResourceState::CopyDst});
+    auto readback = device
+                        .createBuffer({"R32UploadReadback",
+                            bytes.size(),
+                            ResourceUsage::CopyDst,
+                            MemoryUsage::GpuToCpu,
+                            ResourceState::CopyDst})
+                        .takeValue();
     assert(readback);
     const TextureSubresourceRange range{0u, 1u, 0u, 1u, TextureAspect::Color};
-    auto encoder = device.createCommandEncoder({"R32Upload"});
+    CommandEncoderDesc recording{"R32Upload"};
+    recording.maxStagingUploads = 1u;
+    recording.maxStagingUploadMetadataBytes =
+        CommandEncoderDesc::stagingUploadMetadataBytesRequired(recording.maxStagingUploads);
+    auto encoder = device.createCommandEncoder(recording).takeValue();
     assert(encoder);
     assert(encoder->transition(*texture, range, ResourceState::Undefined, ResourceState::CopyDst)
-            .success);
+            .ok());
     auto transfer = encoder->beginTransferPass({"R32UploadTransfer"});
     assert(transfer);
     UploadTextureDesc upload;
@@ -252,30 +268,30 @@ void verifyUpload(arp::rhi::GpuDevice& device,
     upload.backendOwnedStaging = true;
     upload.frameSerial = serial;
     upload.resourceGeneration = serial;
-    assert(transfer->uploadTexture(upload).success);
+    assert(transfer.value()->uploadTexture(upload).ok());
     // Recording must own the upload bytes before the producer reuses them.
     std::memset(bytes.data(), 0xcd, bytes.size());
-    assert(transfer->end().success);
+    assert(transfer.value()->end().ok());
     assert(encoder->transition(*texture, range, ResourceState::CopyDst, ResourceState::ShaderRead)
-            .success);
+            .ok());
     assert(encoder->transition(*texture, range, ResourceState::ShaderRead, ResourceState::CopySrc)
-            .success);
+            .ok());
     assert(
         encoder->transition(*copiedTexture, range, ResourceState::Undefined, ResourceState::CopyDst)
-            .success);
+            .ok());
     transfer = encoder->beginTransferPass({"TextureCopyTransfer"});
     assert(transfer);
-    assert(transfer
+    assert(transfer.value()
             ->copyTextureToTexture(
                 {texture->id(), copiedTexture->id(), range, range, {width, height, 1u}})
-            .success);
-    assert(transfer->end().success);
+            .ok());
+    assert(transfer.value()->end().ok());
     assert(
         encoder->transition(*copiedTexture, range, ResourceState::CopyDst, ResourceState::CopySrc)
-            .success);
+            .ok());
     transfer = encoder->beginTransferPass({"R32ReadbackTransfer"});
     assert(transfer);
-    assert(transfer
+    assert(transfer.value()
             ->copyTextureToBuffer({copiedTexture->id(),
                 readback->id(),
                 range,
@@ -283,8 +299,8 @@ void verifyUpload(arp::rhi::GpuDevice& device,
                 pitch,
                 height,
                 {width, height, 1u}})
-            .success);
-    assert(transfer->end().success);
+            .ok());
+    assert(transfer.value()->end().ok());
     auto* extension =
         static_cast<TextureReadbackExtension*>(device.queryInterface(kExtensionTextureReadback));
     assert(extension);
@@ -333,7 +349,7 @@ void verifyUpload(arp::rhi::GpuDevice& device,
     assert(readbackBudget.rejectionCount == pendingRejected.budgetRejectionCount);
     assert(readbackBudget.liveCount == pendingRejected.pendingRequestCount);
     auto commands = encoder->finish();
-    assert(commands && device.queue().submit(*commands).success);
+    assert(commands && device.queue().submit(*commands.value()).success);
     device.waitIdle();
     assert(extension->poll(extensionSample));
     const auto drainedReadback = extension->budgetStats();
@@ -359,7 +375,7 @@ void verifyUpload(arp::rhi::GpuDevice& device,
         && extensionSample.sampleHash == expectedStatistics.sampleHash);
     assert(!extension->poll(extensionSample));
     assert(extension->supportsTrackedRequests());
-    auto tracked = device.createCommandEncoder({"TrackedReadback"});
+    auto tracked = device.createCommandEncoder({"TrackedReadback"}).takeValue();
     TextureReadbackBatch<1> batch;
     assert(batch.begin(serial + 100u, serial + 200u));
     assert(batch.expect("tracked", *texture) && batch.seal());
@@ -372,7 +388,7 @@ void verifyUpload(arp::rhi::GpuDevice& device,
     assert(budgetDiagnostic == "RHI-READBACK-IDENTITY-DUPLICATE");
     assert(!extension->poll(extensionSample));
     auto trackedCommands = tracked->finish();
-    assert(trackedCommands && device.queue().submit(*trackedCommands).success);
+    assert(trackedCommands && device.queue().submit(*trackedCommands.value()).success);
     device.waitIdle();
     assert(extension->poll(extensionSample));
     assert(extensionSample.identity == identity && extensionSample.source == texture->id());
@@ -385,7 +401,7 @@ void verifyUpload(arp::rhi::GpuDevice& device,
     assert(batch.complete() == expectedValid && batch.finish() == expectedValid);
     assert(!extension->poll(extensionSample));
     if (serial == 1u) {
-        auto abandoned = device.createCommandEncoder({"AbandonedReadback"});
+        auto abandoned = device.createCommandEncoder({"AbandonedReadback"}).takeValue();
         TextureReadbackBatch<1> abandonedBatch;
         assert(abandonedBatch.begin(identity.frameSerial, identity.resourceGeneration));
         assert(abandonedBatch.expect("abandoned", *texture) && abandonedBatch.seal());
@@ -406,12 +422,12 @@ void verifyUpload(arp::rhi::GpuDevice& device,
         assert(first.expect("cross-batch", *texture) && first.seal());
         assert(second.expect("cross-batch", *texture) && second.seal());
         assert(first.requestIdentity(0u).requestId != second.requestIdentity(0u).requestId);
-        auto sharedCommands = device.createCommandEncoder({"TwoReadbackBatches"});
+        auto sharedCommands = device.createCommandEncoder({"TwoReadbackBatches"}).takeValue();
         assert(sharedCommands);
         assert(first.schedule(*extension, *sharedCommands, 0u, *texture));
         assert(second.schedule(*extension, *sharedCommands, 0u, *texture));
         auto sharedSubmission = sharedCommands->finish();
-        assert(sharedSubmission && device.queue().submit(*sharedSubmission).success);
+        assert(sharedSubmission && device.queue().submit(*sharedSubmission.value()).success);
         device.waitIdle();
         TextureReadbackSample firstResult, secondResult;
         assert(extension->poll(firstResult) && extension->poll(secondResult));
@@ -433,7 +449,7 @@ void verifyUpload(arp::rhi::GpuDevice& device,
             assert(discardedBatch.begin(identity.frameSerial, identity.resourceGeneration));
             assert(discardedBatch.expect("discard-a", *texture));
             assert(discardedBatch.expect("discard-b", *texture) && discardedBatch.seal());
-            auto recording = device.createCommandEncoder({"MultiReadbackOwnership"});
+            auto recording = device.createCommandEncoder({"MultiReadbackOwnership"}).takeValue();
             auto nativeObserver = metalRhiNativePayloadFor(*recording);
             assert(discardedBatch.schedule(*extension, *recording, 0u, *texture));
             assert(discardedBatch.schedule(*extension, *recording, 1u, *texture));
@@ -448,9 +464,9 @@ void verifyUpload(arp::rhi::GpuDevice& device,
                     assert(!extension->poll(extensionSample));
                 }
                 if (mode == 3u) {
-                    assert(device.queue().submit(*finished).success);
+                    assert(device.queue().submit(*finished.value()).success);
                 }
-                finished.reset();
+                std::move(finished).takeValue().reset();
                 if (mode == 3u)
                     device.waitIdle();
             }
@@ -510,44 +526,52 @@ void verifyRenderedCopy(arp::rhi::GpuDevice& device, bool placed)
         TextureUsage::RenderAttachment | TextureUsage::CopySrc,
         placed ? MemoryUsage::Transient : MemoryUsage::GpuOnly,
         ResourceState::Undefined};
-    const auto requirements = device.queryTexturePlacementRequirements(desc);
-    auto heap = placed
-        ? device.createMemoryHeap(
-              requirements.sizeBytes, requirements.alignmentBytes, MemoryUsage::Transient)
-        : nullptr;
+    const auto requirements = device.queryTexturePlacementRequirements(desc).takeValue();
+    arp::core::UniquePtr<GpuMemoryHeap> heap;
+    if (placed) {
+        auto creation = device.createMemoryHeap(
+            requirements.sizeBytes, requirements.alignmentBytes, MemoryUsage::Transient);
+        assert(creation);
+        heap = std::move(creation).takeValue();
+    }
     assert(!placed || heap);
-    auto source = placed ? device.createPlacedTexture(desc, *heap, 0u) : device.createTexture(desc);
+    auto source = placed ? device.createPlacedTexture(desc, *heap, 0u).takeValue()
+                         : device.createTexture(desc).takeValue();
     if (!source)
         std::fprintf(stderr,
             "placed source failed size=%llu alignment=%llu\n",
             static_cast<unsigned long long>(requirements.sizeBytes),
             static_cast<unsigned long long>(requirements.alignmentBytes));
     assert(source);
-    auto alias = placed ? device.createPlacedTexture(desc, *heap, 0u) : nullptr;
+    auto alias = placed ? device.createPlacedTexture(desc, *heap, 0u).takeValue() : nullptr;
     assert(!placed || alias);
-    auto destination = device.createTexture({"RenderedCopyDestination",
-        desc.extent,
-        desc.format,
-        TextureUsage::CopyDst | TextureUsage::CopySrc,
-        MemoryUsage::GpuOnly,
-        ResourceState::Undefined});
-    auto buffer = device.createBuffer({"RenderedCopyReadback",
-        pitch * height,
-        ResourceUsage::CopyDst,
-        MemoryUsage::GpuToCpu,
-        ResourceState::CopyDst});
+    auto destination = device
+                           .createTexture({"RenderedCopyDestination",
+                               desc.extent,
+                               desc.format,
+                               TextureUsage::CopyDst | TextureUsage::CopySrc,
+                               MemoryUsage::GpuOnly,
+                               ResourceState::Undefined})
+                           .takeValue();
+    auto buffer = device
+                      .createBuffer({"RenderedCopyReadback",
+                          pitch * height,
+                          ResourceUsage::CopyDst,
+                          MemoryUsage::GpuToCpu,
+                          ResourceState::CopyDst})
+                      .takeValue();
     assert(destination && buffer);
     const TextureSubresourceRange range{0u, 1u, 0u, 1u, TextureAspect::Color};
     arp::core::pmr::Vector<std::uint8_t> bytes(pitch * height);
     for (unsigned iteration = 0; iteration < (placed ? 1u : 16u); ++iteration) {
-        auto encoder = device.createCommandEncoder({"RenderedCopy"});
+        auto encoder = device.createCommandEncoder({"RenderedCopy"}).takeValue();
         assert(encoder);
         assert(encoder
                 ->transition(*source,
                     range,
                     iteration ? ResourceState::CopySrc : ResourceState::Undefined,
                     ResourceState::ColorAttachment)
-                .success);
+                .ok());
         RenderPassDesc render;
         render.label = "RenderedCopyClear";
         RenderPassColorAttachmentDesc attachment;
@@ -558,25 +582,25 @@ void verifyRenderedCopy(arp::rhi::GpuDevice& device, bool placed)
         attachment.clearColor = {iteration % 2 ? 0.5f : 0.25f, 0.5f, 0.75f, 1.0f};
         render.colorAttachments.push_back(attachment);
         auto pass = encoder->beginRenderPass(render);
-        assert(pass && pass->end().success);
+        assert(pass && pass.value()->end().ok());
         assert(encoder
                 ->transition(*source, range, ResourceState::ColorAttachment, ResourceState::CopySrc)
-                .success);
+                .ok());
         assert(encoder
                 ->transition(*destination,
                     range,
                     iteration ? ResourceState::CopySrc : ResourceState::Undefined,
                     ResourceState::CopyDst)
-                .success);
+                .ok());
         auto transfer = encoder->beginTransferPass({"RenderedTextureCopy"});
         assert(transfer
-            && transfer
+            && transfer.value()
                 ->copyTextureToTexture({source->id(), destination->id(), range, range, desc.extent})
-                .success);
-        assert(transfer->end().success);
+                .ok());
+        assert(transfer.value()->end().ok());
         assert(
             encoder->transition(*destination, range, ResourceState::CopyDst, ResourceState::CopySrc)
-                .success);
+                .ok());
         if (alias) {
             // Reuse the source storage after its final copy read. The snapshot
             // must retain the first color even when the alias is overwritten.
@@ -588,25 +612,25 @@ void verifyRenderedCopy(arp::rhi::GpuDevice& device, bool placed)
             barrier.destinationStages = PipelineStage::ColorAttachmentOutput;
             barrier.sourceAccess = ResourceAccess::TransferRead;
             barrier.destinationAccess = ResourceAccess::ColorAttachmentWrite;
-            assert(encoder->aliasBarrier(barrier).success);
+            assert(encoder->aliasBarrier(barrier).ok());
             assert(encoder
                     ->transition(
                         *alias, range, ResourceState::Undefined, ResourceState::ColorAttachment)
-                    .success);
+                    .ok());
             render.colorAttachments[0].target = alias->id();
             render.colorAttachments[0].clearColor = {1.0f, 0.0f, 0.0f, 1.0f};
             pass = encoder->beginRenderPass(render);
-            assert(pass && pass->end().success);
+            assert(pass && pass.value()->end().ok());
         }
         transfer = encoder->beginTransferPass({"RenderedTextureReadback"});
         assert(transfer
-            && transfer
+            && transfer.value()
                 ->copyTextureToBuffer(
                     {destination->id(), buffer->id(), range, 0u, pitch, height, desc.extent})
-                .success);
-        assert(transfer->end().success);
+                .ok());
+        assert(transfer.value()->end().ok());
         auto commands = encoder->finish();
-        assert(commands && device.queue().submit(*commands).success);
+        assert(commands && device.queue().submit(*commands.value()).success);
         device.waitIdle();
         arp::core::pmr::String diagnostic;
         assert(readMetalRhiNativeBuffer(metalRhiNativePayloadFor(*buffer),
@@ -647,30 +671,34 @@ void verifyDepthAttachmentInput(arp::rhi::GpuDevice& device)
     assert(aligned.success && aligned.alignedValue <= UINT32_MAX);
     const auto pitch = static_cast<std::uint32_t>(aligned.alignedValue);
     const auto readbackBytes = pitch * height;
-    auto depth = device.createTexture({"DepthStencilInputClear",
-        {width, height, 1u},
-        TextureFormat::D32Float,
-        TextureUsage::RenderAttachment | TextureUsage::CopySrc,
-        MemoryUsage::GpuOnly,
-        ResourceState::Undefined});
-    auto output = device.createBuffer({"DepthStencilInputReadback",
-        readbackBytes,
-        ResourceUsage::CopyDst,
-        MemoryUsage::GpuToCpu,
-        ResourceState::CopyDst});
+    auto depth = device
+                     .createTexture({"DepthStencilInputClear",
+                         {width, height, 1u},
+                         TextureFormat::D32Float,
+                         TextureUsage::RenderAttachment | TextureUsage::CopySrc,
+                         MemoryUsage::GpuOnly,
+                         ResourceState::Undefined})
+                     .takeValue();
+    auto output = device
+                      .createBuffer({"DepthStencilInputReadback",
+                          readbackBytes,
+                          ResourceUsage::CopyDst,
+                          MemoryUsage::GpuToCpu,
+                          ResourceState::CopyDst})
+                      .takeValue();
     assert(depth && output && inspectMetalRhiNativePayload(*depth).nativeRuntimeBacked);
     const TextureSubresourceRange range{0u, 1u, 0u, 1u, TextureAspect::Depth};
     arp::core::pmr::Vector<std::uint8_t> bytes(readbackBytes);
     bool first = true;
     for (const auto expected : {0.125f, 0.375f, 0.875f}) {
-        auto encoder = device.createCommandEncoder({"DepthStencilInputClearReadback"});
+        auto encoder = device.createCommandEncoder({"DepthStencilInputClearReadback"}).takeValue();
         assert(encoder);
         assert(encoder
                 ->transition(*depth,
                     range,
                     first ? ResourceState::Undefined : ResourceState::CopySrc,
                     ResourceState::DepthAttachment)
-                .success);
+                .ok());
         RenderPassDesc pass;
         pass.hasDepthStencilAttachment = true;
         pass.depthStencilAttachment.target = depth->id();
@@ -682,19 +710,19 @@ void verifyDepthAttachmentInput(arp::rhi::GpuDevice& device)
         pass.depthStencilAttachment.depthClearValue = 1.0f;
         assert(!frozen->matches(pass));
         auto render = encoder->beginRenderPass(frozen->desc());
-        assert(render && render->end().success);
+        assert(render && render.value()->end().ok());
         assert(encoder
                 ->transition(*depth, range, ResourceState::DepthAttachment, ResourceState::CopySrc)
-                .success);
+                .ok());
         auto transfer = encoder->beginTransferPass({"DepthStencilInputCopy"});
         assert(transfer);
-        assert(transfer
+        assert(transfer.value()
                 ->copyTextureToBuffer(
                     {depth->id(), output->id(), range, 0u, pitch, height, {width, height, 1u}})
-                .success);
-        assert(transfer->end().success);
+                .ok());
+        assert(transfer.value()->end().ok());
         auto commands = encoder->finish();
-        assert(commands && device.queue().submit(*commands).hasAcceptedWork());
+        assert(commands && device.queue().submit(*commands.value()).accepted());
         device.waitIdle();
         arp::core::pmr::String diagnostic;
         assert(readMetalRhiNativeBuffer(metalRhiNativePayloadFor(*output),
@@ -731,16 +759,17 @@ void verifyHeapBudget(arp::rhi_metal::MetalRhiDeviceDesc desc)
     assert(nativeHeap && nativeHeap->allocationSizeBytes >= requirements.sizeBytes);
     const auto chargedBytes = nativeHeap->allocationSizeBytes;
     desc.memoryBudgetBytes = chargedBytes - 1u;
-    auto insufficient = createMetalRhiDevice(desc);
+    auto insufficient = createMetalRhiDevice(desc).takeValue();
     assert(insufficient);
     assert(!insufficient->createMemoryHeap(
         requirements.sizeBytes, requirements.alignmentBytes, MemoryUsage::Transient));
     assert(insufficient->memoryStats().allocatedBytes == 0u);
     desc.memoryBudgetBytes = chargedBytes;
-    auto exact = createMetalRhiDevice(desc);
+    auto exact = createMetalRhiDevice(desc).takeValue();
     assert(exact);
-    auto heap = exact->createMemoryHeap(
+    auto heapCreation = exact->createMemoryHeap(
         requirements.sizeBytes, requirements.alignmentBytes, MemoryUsage::Transient);
+    auto heap = heapCreation ? std::move(heapCreation).takeValue() : nullptr;
     assert(heap && heap->sizeBytes() == requirements.sizeBytes);
     assert(exact->memoryStats().allocatedBytes == chargedBytes);
     assert(!exact->createMemoryHeap(
@@ -761,29 +790,33 @@ void verifyRetainedAllocationBudget(arp::rhi_metal::MetalRhiDeviceDesc desc)
     constexpr std::uint64_t bytes = 256u;
     const auto originalBudget = desc.memoryBudgetBytes;
     desc.memoryBudgetBytes = bytes * 2u;
-    auto device = createMetalRhiDevice(desc);
+    auto device = createMetalRhiDevice(desc).takeValue();
     assert(device);
-    auto source = device->createBuffer({"RetainedSource",
-        bytes,
-        ResourceUsage::CopySrc,
-        MemoryUsage::CpuToGpu,
-        ResourceState::CopySrc});
-    auto target = device->createBuffer({"RetainedTarget",
-        bytes,
-        ResourceUsage::CopyDst,
-        MemoryUsage::GpuToCpu,
-        ResourceState::CopyDst});
+    auto source = device
+                      ->createBuffer({"RetainedSource",
+                          bytes,
+                          ResourceUsage::CopySrc,
+                          MemoryUsage::CpuToGpu,
+                          ResourceState::CopySrc})
+                      .takeValue();
+    auto target = device
+                      ->createBuffer({"RetainedTarget",
+                          bytes,
+                          ResourceUsage::CopyDst,
+                          MemoryUsage::GpuToCpu,
+                          ResourceState::CopyDst})
+                      .takeValue();
     assert(source && target);
     std::array<std::uint8_t, bytes> input{};
     for (std::size_t i = 0; i < input.size(); ++i)
         input[i] = static_cast<std::uint8_t>(i);
-    assert(device->writeBuffer(*source, input.data(), input.size()).success);
-    auto encoder = device->createCommandEncoder({"RetainedCopy"});
+    assert(device->writeBuffer(*source, input.data(), input.size()).ok());
+    auto encoder = device->createCommandEncoder({"RetainedCopy"}).takeValue();
     auto transfer = encoder->beginTransferPass({"RetainedCopy"});
     assert(transfer
-        && transfer->copyBufferToBuffer({source->id(), target->id(), 0, 0, bytes}).success);
-    assert(transfer->end().success);
-    transfer.reset();
+        && transfer.value()->copyBufferToBuffer({source->id(), target->id(), 0, 0, bytes}).ok());
+    assert(transfer.value()->end().ok());
+    std::move(transfer).takeValue().reset();
     auto commands = encoder->finish();
     assert(commands);
     source.reset();
@@ -797,7 +830,7 @@ void verifyRetainedAllocationBudget(arp::rhi_metal::MetalRhiDeviceDesc desc)
         ResourceUsage::CopyDst,
         MemoryUsage::GpuToCpu,
         ResourceState::CopyDst}));
-    assert(device->queue().submit(*commands).success);
+    assert(device->queue().submit(*commands.value()).success);
     device->waitIdle();
     std::array<std::uint8_t, bytes> output{};
     arp::core::pmr::String diagnostic;
@@ -809,13 +842,13 @@ void verifyRetainedAllocationBudget(arp::rhi_metal::MetalRhiDeviceDesc desc)
         diagnostic));
     assert(input == output);
     encoder.reset();
-    commands.reset();
+    std::move(commands).takeValue().reset();
     assert(device->memoryStats().allocatedBytes == bytes);
     target.reset();
     assert(device->memoryStats().allocatedBytes == 0u);
 
     desc.memoryBudgetBytes = originalBudget;
-    device = createMetalRhiDevice(desc);
+    device = createMetalRhiDevice(desc).takeValue();
     assert(device);
     TextureDesc textureDesc{"RetainedTexture",
         {8u, 8u, 1u},
@@ -823,9 +856,9 @@ void verifyRetainedAllocationBudget(arp::rhi_metal::MetalRhiDeviceDesc desc)
         TextureUsage::Sampled | TextureUsage::RenderAttachment | TextureUsage::CopySrc,
         MemoryUsage::GpuOnly,
         ResourceState::Undefined};
-    auto texture = device->createTexture(textureDesc);
+    auto texture = device->createTexture(textureDesc).takeValue();
     assert(texture);
-    auto view = device->createTextureView(*texture, {"RetainedView"});
+    auto view = device->createTextureView(*texture, {"RetainedView"}).takeValue();
     assert(view && inspectMetalRhiNativePayload(*view).nativeRuntimeBacked);
     const auto textureCharge = device->memoryStats().allocatedBytes;
     assert(textureCharge > 0u);
@@ -837,22 +870,27 @@ void verifyRetainedAllocationBudget(arp::rhi_metal::MetalRhiDeviceDesc desc)
     textureDesc.memory = MemoryUsage::Transient;
     TexturePlacementRequirements requirements;
     assert(queryMetalRhiNativeTexturePlacementRequirements(textureDesc, requirements));
-    auto heap = device->createMemoryHeap(
+    auto heapCreation = device->createMemoryHeap(
         requirements.sizeBytes, requirements.alignmentBytes, MemoryUsage::Transient);
+    auto heap = heapCreation ? std::move(heapCreation).takeValue() : nullptr;
     assert(heap);
     const auto heapCharge = device->memoryStats().allocatedBytes;
-    texture = device->createPlacedTexture(textureDesc, *heap, 0u);
+    texture = device->createPlacedTexture(textureDesc, *heap, 0u).takeValue();
     assert(texture);
-    view = device->createTextureView(*texture, {"PlacedRetainedView"});
+    view = device->createTextureView(*texture, {"PlacedRetainedView"}).takeValue();
     assert(view);
-    auto parentArena = device->createDescriptorArena({"PlacedParentArena", 2u, 2u});
+    auto parentArena = device->createDescriptorArena({"PlacedParentArena", 2u, 2u}).takeValue();
     assert(parentArena);
     DescriptorLayoutDesc parentLayout;
     parentLayout.name = "PlacedParent";
     parentLayout.bindings.push_back({0u, DescriptorType::SampledTexture, ShaderStage::Fragment});
-    auto parentSet = parentArena->allocateDescriptorSet({"PlacedParentSet", parentLayout});
-    auto parentTable = parentArena->allocateDescriptorTable(
-        {"PlacedParentTable", DescriptorType::SampledTexture, ShaderStage::Fragment, 1u});
+    auto parentSet =
+        parentArena->allocateDescriptorSet({"PlacedParentSet", parentLayout}).takeValue();
+    auto parentTable =
+        parentArena
+            ->allocateDescriptorTable(
+                {"PlacedParentTable", DescriptorType::SampledTexture, ShaderStage::Fragment, 1u})
+            .takeValue();
     assert(parentSet && parentTable);
     const DescriptorBindingWrite parentWrite{
         0u, DescriptorType::SampledTexture, view->id(), DescriptorResourceKind::TextureView};
@@ -918,6 +956,7 @@ int main(int argc, char** argv)
     // staging page suffices because every upload waits for completion.
     desc.uploadStagingPageSizeBytes = 2048u;
     desc.uploadStagingMaxPageCount = 1u;
+    desc.uploadStagingMetadata = {1u, 64u * 1024u}; // one upload per completed recording
     desc.memoryBudgetBytes = 64u * 1024u;
     if (argc == 2 && std::strcmp(argv[1], "--guarded-texture-inventory") == 0) {
         const auto quota = verifyGuardedTextureInventory(desc);
@@ -928,7 +967,7 @@ int main(int argc, char** argv)
         verifyRetainedAllocationBudget(desc);
         return 0;
     }
-    auto device = arp::rhi_metal::createMetalRhiDevice(desc);
+    auto device = arp::rhi_metal::createMetalRhiDevice(desc).takeValue();
     assert(device);
     assert(device->capabilities().features.r32FloatSampledUpload);
     verifyMetalStorageTextureUsage(*device);

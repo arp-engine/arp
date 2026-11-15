@@ -11,8 +11,8 @@ inline core::UniquePtr<rhi::GpuDevice> createMetalContractDevice(
     const rhi_metal::MetalRhiDeviceDesc& desc)
 {
     return rhi_metal::describeMetalRhiNativeRuntimeBoundary().runtimeAvailableOnThisPlatform
-        ? rhi_metal::createMetalRhiDevice(desc)
-        : rhi_metal::createMetalRhiHostDiagnosticDevice(desc, 1u);
+        ? rhi_metal::createMetalRhiDevice(desc).takeValue()
+        : rhi_metal::createMetalRhiHostDiagnosticDevice(desc, 1u).takeValue();
 }
 
 } // namespace arp::tests

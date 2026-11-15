@@ -5,17 +5,6 @@
 
 namespace arp::rhi::semantics {
 
-class WebGpuCanvasLifecycleBridge {
-public:
-    explicit WebGpuCanvasLifecycleBridge(rhi::WebGpuRuntimeProfile profile);
-
-    NativePlatformLifecycleLoweringDecision lower(const platform::PlatformLifecycleState& state,
-        platform::PlatformLifecycleEvent event) const;
-
-private:
-    rhi::WebGpuRuntimeProfile profile_;
-};
-
 platform::PlatformLifecycleState makeWebGpuCanvasLifecycleState(
     const rhi::WebGpuRuntimeProfile& profile);
 

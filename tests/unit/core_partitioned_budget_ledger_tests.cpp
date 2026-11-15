@@ -4,6 +4,7 @@
 #include <cassert>
 #include <cstdio>
 #include <limits>
+#include <string_view>
 #include <thread>
 
 namespace {
@@ -31,6 +32,92 @@ struct Value {
 
     unsigned& destroyed;
 };
+
+struct IdentifiedValue final : SharedObjectIdentity {
+    explicit IdentifiedValue(bool fail = false)
+    {
+        if (fail)
+            throw DiagnosticError("TEST-IDENTITY-CONSTRUCTION");
+    }
+};
+
+void sharedIdentityAllocation(
+    Ledger& ledger, const Counters& one, const std::shared_ptr<CpuMemoryQuota>& quota)
+{
+    const auto baseline = quota->liveBytes();
+    {
+        CpuMemoryQuotaScope scope(quota);
+        auto value = allocateShared<IdentifiedValue>(
+            std::pmr::polymorphic_allocator<IdentifiedValue>{&defaultCpuMemoryResource()});
+        std::shared_ptr<const SharedObjectIdentity> base(value, value.get());
+        auto unrelated = makeShared<unsigned>(0u);
+        const std::shared_ptr<IdentifiedValue> foreign(unrelated, value.get());
+        const std::shared_ptr<IdentifiedValue> ownerless(std::shared_ptr<void>{}, value.get());
+        assert(
+            !arp::test::CpuQuotaFactoryFixture::verifyHotNoAllocation<1>({quota}, [&]() noexcept {
+                for (unsigned i = 0u; i < 10000u; ++i) {
+                    if (!value->sharedOwnerMatches(value) || !value->sharedOwnerMatches(base)
+                        || value->sharedOwnerMatches(foreign)
+                        || value->sharedOwnerMatches(ownerless))
+                        return "canonical shared identity mismatch";
+                }
+                return static_cast<const char*>(nullptr);
+            }));
+    }
+    assert(quota->liveBytes() == baseline);
+    const char* diagnostic = nullptr;
+    auto lease = ledger.reserve(one, 1u, diagnostic);
+    assert(lease && !diagnostic);
+    std::shared_ptr<IdentifiedValue> value;
+    {
+        CpuMemoryQuotaScope scope(quota);
+        value = ledger.makeSharedTracked<IdentifiedValue>(lease);
+    }
+    lease.detach();
+    assert(value->sharedOwnerMatches(value));
+    std::weak_ptr<IdentifiedValue> weak(value);
+    const auto charged = quota->liveBytes();
+    assert(charged > baseline && ledger.snapshot().usage[1u].a == one.a);
+    std::thread lastStrong([&] {
+        value.reset();
+    });
+    lastStrong.join();
+    assert(weak.expired() && quota->liveBytes() == charged);
+    assert(ledger.snapshot().liveOwners == 1u);
+    std::thread lastWeak([&] {
+        weak.reset();
+    });
+    lastWeak.join();
+    assert(quota->liveBytes() == baseline && !ledger.snapshot().liveOwners);
+    for (bool constructionFailure : {false, true}) {
+        auto failedLease = ledger.reserve(one, 0u, diagnostic);
+        assert(failedLease && !diagnostic);
+        bool failed = false;
+        {
+            CpuMemoryQuotaScope scope(quota);
+            CpuMemoryQuotaLease pressure;
+            if (!constructionFailure) {
+                pressure = CpuMemoryQuotaLease(quota, quota->limitBytes() - quota->liveBytes());
+                assert(pressure.charged());
+            }
+            try {
+                ledger.makeSharedTracked<IdentifiedValue>(failedLease, constructionFailure);
+            } catch (const std::bad_alloc&) {
+                assert(!constructionFailure);
+                failed = true;
+            } catch (const DiagnosticError& error) {
+                assert(constructionFailure);
+                assert(std::string_view(error.what()) == "TEST-IDENTITY-CONSTRUCTION");
+                failed = true;
+            }
+        }
+        assert(failed);
+        failedLease.reset();
+        assert(!ledger.snapshot().liveOwners && quota->liveBytes() == baseline);
+        auto retry = ledger.reserve(one, 0u, diagnostic);
+        assert(retry && !diagnostic);
+    }
+}
 } // namespace
 
 int main()
@@ -72,6 +159,7 @@ int main()
     assert(!ledger->reserve({}, 0u, diagnostic) && diagnostic);
     Counters one;
     one.a = 1u;
+    sharedIdentityAllocation(*ledger, one, quota);
     assert(!ledger->reserve(one, 4u, diagnostic) && diagnostic);
     // A projection observes exactly one original generation, without release
     // authority or an allocation-owner reference of its own.

@@ -38,8 +38,8 @@ public:
     bool rollbackRecorded(std::uint32_t queryIndex);
     void markAvailable(std::uint32_t queryIndex);
     void markDiagnosticFailure(std::uint32_t queryIndex);
-    rhi::CommandValidationResult reset();
-    rhi::QueryExecutionStatus executionStatus() const;
+    rhi::Status reset();
+    rhi::Result<rhi::QueryExecutionStatus> executionStatus() const;
 
 private:
 #if defined(ARP_RHI_WEBGPU_QUERY_POOL_HAS_NATIVE)
@@ -53,7 +53,7 @@ private:
     };
     mutable std::mutex mutex_;
 
-    friend arp::core::UniquePtr<rhi::QueryPool> createWebGpuRhiQueryPool(
+    friend rhi::Result<core::UniquePtr<rhi::QueryPool>> createWebGpuRhiQueryPool(
         const rhi::QueryPoolDesc& desc,
         const rhi::semantics::NativeBackendCapabilityContract& capabilityContract);
 };
@@ -66,9 +66,6 @@ public:
 
     rhi::QueryType type() const override { return desc_.type; }
 
-    rhi::QueryExecutionStatus executionStatus() const override;
-    rhi::CommandValidationResult reset() override;
-
 #if defined(ARP_RHI_WEBGPU_QUERY_POOL_HAS_NATIVE)
     WGPUQuerySet nativeQuerySet() const noexcept
     {
@@ -78,11 +75,15 @@ public:
     const std::shared_ptr<WebGpuRhiQueryPoolPayload>& payload() const noexcept { return payload_; }
 
 private:
+    rhi::Status executeReset() override;
+    rhi::Result<rhi::QueryExecutionStatus> executeStatusObservation() const override;
+
     std::shared_ptr<WebGpuRhiQueryPoolPayload> payload_;
     rhi::QueryPoolDesc desc_;
 };
 
-arp::core::UniquePtr<rhi::QueryPool> createWebGpuRhiQueryPool(const rhi::QueryPoolDesc& desc,
+rhi::Result<core::UniquePtr<rhi::QueryPool>> createWebGpuRhiQueryPool(
+    const rhi::QueryPoolDesc& desc,
     const rhi::semantics::NativeBackendCapabilityContract& capabilityContract);
 
 const WebGpuRhiQueryPool* asWebGpuRhiQueryPool(const rhi::QueryPool& pool);

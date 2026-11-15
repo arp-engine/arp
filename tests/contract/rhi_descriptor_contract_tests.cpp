@@ -7,11 +7,11 @@
 #include "core/memory/cpu_allocator.h"
 #include "core/runtime/creation_receipt_lifecycle.h"
 #include "rhi/backends/null/null_backend.h"
-#include "rhi/frontend/command_attachment_validation.h"
-#include "rhi/frontend/descriptor_bound_descriptor_slots.h"
-#include "rhi/frontend/descriptor_buffer_write_validation.h"
-#include "rhi/frontend/descriptor_resource_validation.h"
-#include "rhi/frontend/descriptor_set_validation.h"
+#include "rhi/frontend/command/command_attachment_validation.h"
+#include "rhi/frontend/descriptor/descriptor_bound_descriptor_slots.h"
+#include "rhi/frontend/descriptor/descriptor_buffer_write_validation.h"
+#include "rhi/frontend/descriptor/descriptor_resource_validation.h"
+#include "rhi/frontend/descriptor/descriptor_set_validation.h"
 #include "rhi/gpu_descriptors.h"
 #include "rhi/gpu_resources.h"
 
@@ -37,22 +37,32 @@ public:
         return live;
     }
 
-    bool hasWrittenBinding(std::uint32_t) const override { return true; }
+    bool hasWrittenBinding(std::uint32_t) const override
+    {
+        ++writtenChecks;
+        return written;
+    }
 
-    bool hasWrittenBindingElement(std::uint32_t, std::uint32_t) const override { return true; }
+    bool hasWrittenBindingElement(std::uint32_t, std::uint32_t) const override { return written; }
 
-    arp::rhi::ValidationResult validateBinding(std::uint32_t) const override { return {true, {}}; }
+    arp::rhi::ValidationResult validateBinding(std::uint32_t binding) const override
+    {
+        ++bindingChecks;
+        return written ? validateBindingElement(binding, 0u)
+                       : arp::rhi::ValidationResult{false, "COUNTING-DESCRIPTOR-NOT-WRITTEN"};
+    }
 
     arp::rhi::ValidationResult validateBindingElement(std::uint32_t, std::uint32_t) const override
     {
         ++elementChecks;
-        return {true, {}};
+        return resourceLive ? arp::rhi::ValidationResult{true, {}}
+                            : arp::rhi::ValidationResult{false, "COUNTING-RESOURCE-NOT-LIVE"};
     }
 
     arp::rhi::DescriptorSetStats stats() const override { return {}; }
 
-    mutable unsigned arenaChecks = 0u, elementChecks = 0u;
-    bool live = true;
+    mutable unsigned arenaChecks = 0u, elementChecks = 0u, bindingChecks = 0u, writtenChecks = 0u;
+    bool live = true, written = true, resourceLive = true;
 
 private:
     arp::rhi::ValidationResult writeImpl(const arp::rhi::DescriptorBindingWrite&) override
@@ -64,11 +74,111 @@ private:
     arp::rhi::DescriptorLayoutDesc layout_;
 };
 
+void contextual_descriptor_consumption()
+{
+    using namespace arp::rhi;
+    for (auto mode : {CommandValidationMode::Runtime, CommandValidationMode::Full}) {
+        CountingDescriptorSet set;
+        BoundDescriptorSlots slots(mode);
+        PipelineLayoutDesc layout;
+        layout.descriptorSets.push_back({0u, "Required"});
+        ShaderReflectionDesc reflection;
+        ShaderReflectionBinding required;
+        required.set = required.binding = 0u;
+        required.stages = ShaderStage::Vertex;
+        reflection.descriptorBindings.push_back(required);
+        assert(slots.bindSet(0u, set, nullptr, 0u).success);
+        unsigned visits = 0u;
+        auto inspect = [&](const auto& object) {
+            ++visits;
+            return validateDescriptorResources(
+                object, DescriptorContentRequirement::WrittenElements);
+        };
+        for (unsigned i = 1u; i <= 10u; ++i) {
+            assert(slots.validateForExecution(layout, reflection, ShaderStage::Vertex, inspect)
+                    .success);
+            assert(visits == i && set.elementChecks == i);
+        }
+        set.resourceLive = false;
+        assert(
+            !slots.validateForExecution(layout, reflection, ShaderStage::Vertex, inspect).success);
+        set.resourceLive = true;
+        assert(set.write({}).success);
+        assert(
+            !slots.validateForExecution(layout, reflection, ShaderStage::Vertex, inspect).success);
+        assert(slots.bindSet(0u, set, nullptr, 0u).success);
+        assert(
+            slots.validateForExecution(layout, reflection, ShaderStage::Vertex, inspect).success);
+        set.live = false;
+        assert(
+            !slots.validateForExecution(layout, reflection, ShaderStage::Vertex, inspect).success);
+    }
+}
+
+void execution_caches_only_fixed_completeness()
+{
+    using namespace arp::rhi;
+    CountingDescriptorSet set;
+    PipelineLayoutDesc layout;
+    layout.descriptorSets.push_back({0u, "Required"});
+    ShaderReflectionDesc reflection;
+    ShaderReflectionBinding requirement;
+    requirement.binding = 0u;
+    requirement.set = 0u;
+    requirement.stages = ShaderStage::Vertex;
+    reflection.descriptorBindings.push_back(requirement);
+    BoundDescriptorSlots runtime(CommandValidationMode::Runtime);
+    assert(runtime.bindSet(0u, set, nullptr, 0u).success);
+    assert(runtime.validateForExecution(layout, reflection, ShaderStage::Vertex).success);
+    const auto writes = set.writtenChecks;
+    const auto allocations = arp::core::defaultCpuAllocator().stats().allocationCount;
+    for (unsigned i = 0u; i != 1000u; ++i)
+        assert(runtime.validateForExecution(layout, reflection, ShaderStage::Vertex).success);
+    assert(set.writtenChecks == writes);
+    assert(set.elementChecks == 1001u);
+    assert(arp::core::defaultCpuAllocator().stats().allocationCount == allocations);
+    // A fixed-fact cache never suppresses a destroyed resource or arena.
+    set.resourceLive = false;
+    assert(!runtime.validateForExecution(layout, reflection, ShaderStage::Vertex).success);
+    set.resourceLive = true;
+    assert(runtime.validateForExecution(layout, reflection, ShaderStage::Vertex).success);
+    set.live = false;
+    assert(!runtime.validateForExecution(layout, reflection, ShaderStage::Vertex).success);
+    set.live = true;
+    assert(runtime.validateForExecution(layout, reflection, ShaderStage::Vertex).success);
+    // Successful writes advance content revision; cached execution still rejects
+    // consuming the old binding until explicit rebind.
+    assert(set.write({}).success);
+    const auto stale = runtime.validateForExecution(layout, reflection, ShaderStage::Vertex);
+    assert(!stale.success && stale.diagnostics.find("CONTENT-CHANGED") != std::pmr::string::npos);
+    assert(runtime.bindSet(0u, set, nullptr, 0u).success);
+    assert(runtime.validateForExecution(layout, reflection, ShaderStage::Vertex).success);
+    const auto rebound = set.writtenChecks;
+    assert(rebound > writes);
+    // Stage and pipeline metadata changes never inherit another result.
+    assert(runtime.validateForExecution(layout, reflection, ShaderStage::Fragment).success);
+    assert(runtime.validateForExecution(layout, reflection, ShaderStage::Vertex).success);
+    assert(set.writtenChecks > rebound);
+    PipelineLayoutDesc changed;
+    assert(!runtime.validateForExecution(changed, reflection, ShaderStage::Vertex).success);
+    runtime.reset();
+    assert(!runtime.validateForExecution(layout, reflection, ShaderStage::Vertex).success);
+    BoundDescriptorSlots full(CommandValidationMode::Full);
+    assert(full.bindSet(0u, set, nullptr, 0u).success);
+    assert(full.validateForExecution(layout, reflection, ShaderStage::Vertex).success);
+    const auto beforeFull = set.writtenChecks;
+    assert(full.validateForExecution(layout, reflection, ShaderStage::Vertex).success);
+    assert(set.writtenChecks > beforeFull);
+    // Explicit validation remains complete regardless of execution-cache state.
+    set.written = false;
+    assert(!full.validateForExecution(layout, reflection, ShaderStage::Vertex).success);
+}
+
 void complete_metadata_delegation_observes_live_bindings_once()
 {
     using namespace arp::rhi;
     auto device = createNullDevice();
-    auto layout = device->createPipelineLayout({});
+    auto layout = device->createPipelineLayout({}).takeValue();
     assert(layout);
     CountingDescriptorSet set;
     BoundDescriptorSlots bound;
@@ -86,11 +196,60 @@ void complete_metadata_delegation_observes_live_bindings_once()
     assert(!missing.success
         && missing.diagnostics.find("pipeline must be bound") != std::pmr::string::npos);
 }
+
+void required_bindings_do_not_repeat_resource_validation()
+{
+    using namespace arp::rhi;
+    CountingDescriptorSet set;
+    PipelineLayoutDesc layout;
+    layout.descriptorSets.push_back({0u, "Required"});
+    ShaderReflectionDesc reflection;
+    ShaderReflectionBinding binding;
+    binding.set = 0u;
+    binding.binding = 0u;
+    binding.type = DescriptorType::UniformBuffer;
+    binding.stages = ShaderStage::Vertex;
+    reflection.descriptorBindings.push_back(binding);
+    BoundDescriptorSlots slots;
+    // A missing set is a completeness error even though nothing is stale.
+    assert(!slots.validateComplete(layout, reflection, ShaderStage::Vertex).success);
+    assert(slots.bindSet(0u, set, nullptr, 0u).success);
+    assert(slots.validateComplete(layout, reflection, ShaderStage::Vertex).success);
+    assert(set.elementChecks == 1u && set.bindingChecks == 0u);
+    // Liveness is dynamic: a later consumption must check the resource again.
+    set.resourceLive = false;
+    const auto stale = slots.validateComplete(layout, reflection, ShaderStage::Vertex);
+    assert(!stale.success && stale.diagnostics == "COUNTING-RESOURCE-NOT-LIVE");
+    assert(set.elementChecks == 2u && set.bindingChecks == 0u);
+    set.resourceLive = true;
+    set.written = false;
+    const auto missing = slots.validateComplete(layout, reflection, ShaderStage::Vertex);
+    assert(!missing.success && missing.diagnostics == "COUNTING-DESCRIPTOR-NOT-WRITTEN");
+    assert(set.elementChecks == 2u && set.bindingChecks == 1u);
+    // Only shader stages consumed by this command require their bindings.
+    assert(slots.validateComplete(layout, reflection, ShaderStage::Fragment).success);
+    assert(set.elementChecks == 2u && set.bindingChecks == 1u);
+}
 } // namespace
 
 int main()
 {
+    contextual_descriptor_consumption();
+    {
+        using Requirement = arp::rhi::DescriptorContentRequirement;
+        CountingDescriptorSet set;
+        set.written = false;
+        set.resourceLive = false;
+        assert(set.validateResources(Requirement::WrittenElements).success && !set.elementChecks);
+        assert(
+            !set.validateResources(Requirement::CompleteLayout).success && set.elementChecks == 1u);
+        set.live = false;
+        assert(!set.validateResources(Requirement::WrittenElements).success
+            && set.elementChecks == 1u);
+    }
+    execution_caches_only_fixed_completeness();
     complete_metadata_delegation_observes_live_bindings_once();
+    required_bindings_do_not_repeat_resource_validation();
     arp::test::DescriptorSlotShapeFixture::verify();
     arp::test::DescriptorBufferBindingRangeFixture::verifyContract();
     {
@@ -237,7 +396,7 @@ int main()
         invalid.colorAttachments.emplace_back();
         invalid.colorAttachments[0].loadOp = static_cast<LoadOp>(255);
         assert(!semantics::validateRenderPassAttachmentOperations(invalid).success);
-        auto command = device->createCommandEncoder({"InvalidAttachmentPolicy"});
+        auto command = device->createCommandEncoder({"InvalidAttachmentPolicy"}).takeValue();
         assert(command);
         assert(!command->beginRenderPass(invalid));
         invalid.colorAttachments.clear();
@@ -250,7 +409,7 @@ int main()
     frameBufferDesc.sizeBytes = 256;
     frameBufferDesc.usage = ResourceUsage::UniformBuffer | ResourceUsage::CopyDst;
     frameBufferDesc.memory = MemoryUsage::CpuToGpu;
-    auto frameBuffer = device->createBuffer(frameBufferDesc);
+    auto frameBuffer = device->createBuffer(frameBufferDesc).takeValue();
     assert(frameBuffer);
 
     TextureDesc materialTextureDesc;
@@ -259,49 +418,58 @@ int main()
     materialTextureDesc.format = TextureFormat::Bgra8Unorm;
     materialTextureDesc.usage = TextureUsage::Sampled | TextureUsage::CopyDst;
     materialTextureDesc.memory = MemoryUsage::GpuOnly;
-    auto materialTexture = device->createTexture(materialTextureDesc);
+    auto materialTexture = device->createTexture(materialTextureDesc).takeValue();
     assert(materialTexture);
 
-    auto materialTextureView = device->createTextureView(
-        *materialTexture, {"MaterialBaseColorView", TextureFormat::Bgra8Unorm});
+    auto materialTextureView = device
+                                   ->createTextureView(*materialTexture,
+                                       {"MaterialBaseColorView", TextureFormat::Bgra8Unorm})
+                                   .takeValue();
     assert(materialTextureView);
     assert(materialTextureView->id().isValid());
     assert(materialTextureView->textureId().value == materialTexture->id().value);
 
-    auto storageBuffer = device->createBuffer({
-        "StorageRecords",
-        256,
-        ResourceUsage::StorageBuffer | ResourceUsage::CopyDst,
-        MemoryUsage::GpuOnly,
-        ResourceState::Undefined,
-    });
+    auto storageBuffer = device
+                             ->createBuffer({
+                                 "StorageRecords",
+                                 256,
+                                 ResourceUsage::StorageBuffer | ResourceUsage::CopyDst,
+                                 MemoryUsage::GpuOnly,
+                                 ResourceState::Undefined,
+                             })
+                             .takeValue();
     assert(storageBuffer);
 
-    auto storageTexture = device->createTexture({
-        "StorageImage",
-        {16, 16, 1},
-        TextureFormat::Bgra8Unorm,
-        TextureUsage::Storage | TextureUsage::CopyDst,
-        MemoryUsage::GpuOnly,
-        ResourceState::Undefined,
-    });
+    auto storageTexture = device
+                              ->createTexture({
+                                  "StorageImage",
+                                  {16, 16, 1},
+                                  TextureFormat::Bgra8Unorm,
+                                  TextureUsage::Storage | TextureUsage::CopyDst,
+                                  MemoryUsage::GpuOnly,
+                                  ResourceState::Undefined,
+                              })
+                              .takeValue();
     assert(storageTexture);
     auto storageTextureView =
-        device->createTextureView(*storageTexture, {"StorageImageView", TextureFormat::Bgra8Unorm});
+        device->createTextureView(*storageTexture, {"StorageImageView", TextureFormat::Bgra8Unorm})
+            .takeValue();
     assert(storageTextureView);
 
-    auto materialSampler = device->createSampler({
-        "MaterialSampler",
-        SamplerFilter::Linear,
-        SamplerFilter::Linear,
-        SamplerAddressMode::Repeat,
-        SamplerAddressMode::Repeat,
-        SamplerAddressMode::ClampToEdge,
-    });
+    auto materialSampler = device
+                               ->createSampler({
+                                   "MaterialSampler",
+                                   SamplerFilter::Linear,
+                                   SamplerFilter::Linear,
+                                   SamplerAddressMode::Repeat,
+                                   SamplerAddressMode::Repeat,
+                                   SamplerAddressMode::ClampToEdge,
+                               })
+                               .takeValue();
     assert(materialSampler);
     assert(materialSampler->id().isValid());
 
-    auto arena = device->createDescriptorArena({"FrameDescriptorArena", 2, 5});
+    auto arena = device->createDescriptorArena({"FrameDescriptorArena", 2, 5}).takeValue();
     assert(arena);
 
     DescriptorLayoutDesc frameSetLayout;
@@ -313,17 +481,17 @@ int main()
     DescriptorSetDesc setDesc;
     setDesc.label = "FrameDescriptorSet";
     setDesc.layout = frameSetLayout;
-    auto set = arena->allocateDescriptorSet(setDesc);
+    auto set = arena->allocateDescriptorSet(setDesc).takeValue();
     {
         auto quota = arp::core::makeShared<arp::core::CpuMemoryQuota>(65536u);
-        const auto* diagnostic =
-            device->diagnoseOriginalFiniteDescriptorSource({1u, true, 1u, 65536u},
-                *set,
-                std::shared_ptr<const ComputePipeline>{},
-                0u,
-                nullptr,
-                0u,
-                quota);
+        const auto* diagnostic = device->diagnoseOriginalFiniteDescriptorSource(
+            OriginalFiniteDescriptorSourceDiagnosticRequest{1u, true, 1u, 65536u},
+            *set,
+            std::shared_ptr<const ComputePipeline>{},
+            0u,
+            nullptr,
+            0u,
+            quota);
         assert(diagnostic
             && std::string_view(diagnostic) == "RHI-ORIGINAL-FINITE-WRITE-NULL-VALIDATOR-ONLY");
         OriginalCommandDescriptorSourceBudget budget{3u,
@@ -481,7 +649,8 @@ int main()
     assert(!missingBinding.success);
     assert(missingBinding.diagnostics.find("descriptor binding") != std::pmr::string::npos);
 
-    auto semanticArena = device->createDescriptorArena({"SemanticDescriptorArena", 2, 5});
+    auto semanticArena =
+        device->createDescriptorArena({"SemanticDescriptorArena", 2, 5}).takeValue();
     assert(semanticArena);
     DescriptorLayoutDesc semanticLayout;
     semanticLayout.name = "SemanticDescriptors";
@@ -491,10 +660,12 @@ int main()
     semanticLayout.bindings.push_back({3, DescriptorType::StorageTexture, ShaderStage::Compute});
     semanticLayout.bindings.push_back(
         {4, DescriptorType::ReadOnlyStorageBuffer, ShaderStage::Compute});
-    auto semanticSet = semanticArena->allocateDescriptorSet({
-        "SemanticDescriptorSet",
-        semanticLayout,
-    });
+    auto semanticSet = semanticArena
+                           ->allocateDescriptorSet({
+                               "SemanticDescriptorSet",
+                               semanticLayout,
+                           })
+                           .takeValue();
     assert(semanticSet);
 
     const auto unknownResource = semanticSet->write({
@@ -544,17 +715,21 @@ int main()
 
     arp::core::UniquePtr<GpuTextureView> orphanedTextureView;
     {
-        auto temporaryTexture = device->createTexture({
-            "TemporaryTextureForView",
-            {8, 8, 1},
-            TextureFormat::Bgra8Unorm,
-            TextureUsage::Sampled,
-            MemoryUsage::GpuOnly,
-            ResourceState::Undefined,
-        });
+        auto temporaryTexture = device
+                                    ->createTexture({
+                                        "TemporaryTextureForView",
+                                        {8, 8, 1},
+                                        TextureFormat::Bgra8Unorm,
+                                        TextureUsage::Sampled,
+                                        MemoryUsage::GpuOnly,
+                                        ResourceState::Undefined,
+                                    })
+                                    .takeValue();
         assert(temporaryTexture);
-        orphanedTextureView = device->createTextureView(
-            *temporaryTexture, {"OrphanedTextureView", TextureFormat::Bgra8Unorm});
+        orphanedTextureView = device
+                                  ->createTextureView(*temporaryTexture,
+                                      {"OrphanedTextureView", TextureFormat::Bgra8Unorm})
+                                  .takeValue();
         assert(orphanedTextureView);
     }
     const auto orphanedTextureViewWrite = semanticSet->write({
@@ -588,40 +763,44 @@ int main()
     });
     assert(storageTextureBinding.success);
 
-    auto cubeTexture = device->createTexture({
-        "IblCube",
-        {1, 1, 1},
-        TextureFormat::Rgba16Float,
-        TextureUsage::Sampled | TextureUsage::CopyDst,
-        MemoryUsage::GpuOnly,
-        ResourceState::Undefined,
-        1,    // mipLevelCount
-        6,    // arrayLayerCount
-        1,    // sampleCount
-        true, // cubeCompatible
-    });
+    auto cubeTexture = device
+                           ->createTexture({
+                               "IblCube",
+                               {1, 1, 1},
+                               TextureFormat::Rgba16Float,
+                               TextureUsage::Sampled | TextureUsage::CopyDst,
+                               MemoryUsage::GpuOnly,
+                               ResourceState::Undefined,
+                               1,    // mipLevelCount
+                               6,    // arrayLayerCount
+                               1,    // sampleCount
+                               true, // cubeCompatible
+                           })
+                           .takeValue();
     assert(cubeTexture);
-    auto cubeTextureView = device->createTextureView(*cubeTexture,
-        {
-            "IblCubeView",
-            TextureFormat::Rgba16Float,
-            TextureUsage::Sampled,
-            TextureViewDimension::TextureCube,
-            0,
-            1,
-            0,
-            6,
-            TextureAspect::Color,
-        });
+    auto cubeTextureView = device
+                               ->createTextureView(*cubeTexture,
+                                   {
+                                       "IblCubeView",
+                                       TextureFormat::Rgba16Float,
+                                       TextureUsage::Sampled,
+                                       TextureViewDimension::TextureCube,
+                                       0,
+                                       1,
+                                       0,
+                                       6,
+                                       TextureAspect::Color,
+                                   })
+                               .takeValue();
     assert(cubeTextureView);
     DescriptorLayoutDesc cubeLayout;
     cubeLayout.name = "CubeDescriptors";
     cubeLayout.bindings.push_back({0, DescriptorType::SampledTexture, ShaderStage::Fragment});
     cubeLayout.bindings.back().textureViewDimensionConstrained = true;
     cubeLayout.bindings.back().textureViewDimension = TextureViewDimension::TextureCube;
-    auto cubeArena = device->createDescriptorArena({"CubeDescriptorArena", 1, 1});
+    auto cubeArena = device->createDescriptorArena({"CubeDescriptorArena", 1, 1}).takeValue();
     assert(cubeArena);
-    auto cubeSet = cubeArena->allocateDescriptorSet({"CubeDescriptorSet", cubeLayout});
+    auto cubeSet = cubeArena->allocateDescriptorSet({"CubeDescriptorSet", cubeLayout}).takeValue();
     assert(cubeSet);
     const auto twoDViewForCubeBinding = cubeSet->write({
         0,
@@ -655,7 +834,7 @@ int main()
     assert(arena->stats().allocatedTables == 0u);
     assert(arena->stats().allocatedDescriptors == 3u);
 
-    auto table = arena->allocateDescriptorTable(tableDesc);
+    auto table = arena->allocateDescriptorTable(tableDesc).takeValue();
     assert(table);
     assert(table->allocation().success);
     assert(table->allocation().tableIndex == 1u);
@@ -714,11 +893,13 @@ int main()
     assert(!tableOutOfRange.success);
     assert(tableOutOfRange.diagnostics.find("capacity") != std::pmr::string::npos);
 
-    auto accountingArena = device->createDescriptorArena({
-        "DescriptorAccountingArena",
-        2,
-        0xffffffffu,
-    });
+    auto accountingArena = device
+                               ->createDescriptorArena({
+                                   "DescriptorAccountingArena",
+                                   2,
+                                   0xffffffffu,
+                               })
+                               .takeValue();
     assert(accountingArena);
     DescriptorTableDesc accountingTableDesc;
     accountingTableDesc.label = "AccountingTable";
@@ -773,7 +954,7 @@ int main()
     assert(!staleTableWrite.success);
     assert(staleTableWrite.diagnostics.find("reset") != std::pmr::string::npos);
 
-    auto recycledSet = arena->allocateDescriptorSet(setDesc);
+    auto recycledSet = arena->allocateDescriptorSet(setDesc).takeValue();
     assert(recycledSet);
     assert(recycledSet->allocation().success);
     assert(recycledSet->allocation().setIndex == 0u);

@@ -12,11 +12,11 @@ if(NOT audit_result EQUAL 0)
 endif()
 
 set(forbidden_patterns
-    "scriptvm/aot/legacy/"
+    "script/aot/legacy/"
     "AotModuleDescriptorV1"
     "AotFunctionDescriptorV1"
-    "arp::scriptvm::HybridExecutionDispatcher"
-    "arp::scriptvm::AotModuleRegistry"
+    "arp::script::HybridExecutionDispatcher"
+    "arp::script::AotModuleRegistry"
     "executeAotFunction"
     "executeAotNativeValueFrameMachine"
     "IrExecutorPrototypeLegacy"
@@ -24,15 +24,15 @@ set(forbidden_patterns
     "TypedIrExecutor")
 if(NOT ALLOW_FRONTEND)
     list(APPEND forbidden_patterns
-        "arp::scriptvm::Lexer"
-        "arp::scriptvm::Parser"
-        "arp::scriptvm::Compiler"
-        "arp::scriptvm::ScriptFrontend"
-        "arp::scriptvm::ScriptLowerer"
-        "arp::scriptvm::parseSource")
+        "arp::script::Lexer"
+        "arp::script::Parser"
+        "arp::script::Compiler"
+        "arp::script::ScriptFrontend"
+        "arp::script::ScriptLowerer"
+        "arp::script::parseSource")
 endif()
 if(NOT ALLOW_COMPILER_RUNTIME)
-    list(APPEND forbidden_patterns "arp::scriptvm::Vm::")
+    list(APPEND forbidden_patterns "arp::script::Vm::")
 endif()
 foreach(pattern IN LISTS forbidden_patterns)
     string(FIND "${symbols}" "${pattern}" found_at)

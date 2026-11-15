@@ -2,7 +2,7 @@
 
 #include "normalized_texture_state_creation_fixture.h"
 #include "rhi/backends/webgpu/webgpu_canonical_copy_pass_lowering.h"
-#include "rhi/frontend/command_transfer_validation.h"
+#include "rhi/frontend/command/command_transfer_validation.h"
 #include "rhi/semantics/command_lowering.h"
 #include "transfer_copy_projection_fixture.h"
 #include "webgpu_canonical_callback_custody_fixture.h"

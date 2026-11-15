@@ -1,6 +1,6 @@
 #pragma once
 #include "rhi/backends/metal/metal_graphics_preparation.h"
-#include "rhi/frontend/command_draw_validation.h"
+#include "rhi/frontend/command/command_draw_validation.h"
 #include "shader/vertex_location_input_proof.h"
 
 namespace arp::rhi_metal {

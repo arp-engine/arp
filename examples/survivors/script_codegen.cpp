@@ -1,8 +1,8 @@
 #include "codegen_io.h"
 #include "native_plugins.h"
-#include "scriptvm/aot/aot_codegen_v5.h"
-#include "scriptvm/plugin/plugin_runtime_scope.h"
-#include "scriptvm/runtime/script_session.h"
+#include "script/aot/aot_codegen_v5.h"
+#include "script/plugin/plugin_runtime_scope.h"
+#include "script/runtime/script_session.h"
 
 #include <charconv>
 #include <cstdio>
@@ -68,11 +68,11 @@ public:
         physics2d::PhysicsWorld2D world(config.physics);
         scene::Scene scene;
         scene::MainSceneRegistry scenes;
-        scriptvm::ScriptPluginRuntimeScope scope;
+        script::ScriptPluginRuntimeScope scope;
         if (!survivors::installNativePlugins(scope, scene, scenes, world))
             return 1;
         auto& modules = scope.modules();
-        scriptvm::ScriptComponentModule module;
+        script::ScriptComponentModule module;
         if (!module.load(rules.source(),
                 "survivors",
                 "20000000-0000-4000-8000-000000009001",
@@ -88,18 +88,18 @@ public:
             std::puts("PASS canonical component module compilation");
             return 0;
         }
-        scriptvm::DirectNativeCodegenOptionsV5 options;
+        script::DirectNativeCodegenOptionsV5 options;
         options.packageId = "survivors";
         options.packageIdentity = "survivors@1";
         options.sourceHash = core::Sha256::hexDigest(
-            core::StringView(scriptvm::ScriptComponentModule::compose(rules.source())));
+            core::StringView(script::ScriptComponentModule::compose(rules.source())));
         options.dependencyGraphHash =
             core::Sha256::hexDigest(core::StringView("arp_scene/1;arp_scene2d/1"));
         core::pmr::String contracts(&core::defaultCpuMemoryResource());
         for (const char* name : {"arp_scene", "arp_scene2d"}) {
             auto exports = modules.loadModule(name);
             contracts += exports->reflectionRegistryHash + exports->exportContractHash;
-            scriptvm::AotPluginDependencyManifestV5 dependency;
+            script::AotPluginDependencyManifestV5 dependency;
             dependency.moduleId = name;
             dependency.moduleVersion = 1;
             dependency.exportContractHash = exports->exportContractHash;
@@ -109,16 +109,15 @@ public:
         options.reflectionRegistryHash = core::Sha256::hexDigest(core::StringView(contracts));
         options.hostContractHash = options.reflectionRegistryHash;
         options.registrationSymbol = "arp_register_survivors_v5";
-        options.platforms = scriptvm::currentAotPlatform();
+        options.platforms = script::currentAotPlatform();
         options.budget = config.executionBudget;
-        auto generated =
-            scriptvm::generateDirectNativeModuleV5(module.session().typedIr(), options);
+        auto generated = script::generateDirectNativeModuleV5(module.session().typedIr(), options);
         if (!generated.ok()) {
             std::fprintf(stderr, "%s\n", generated.error.message.c_str());
             for (const auto& f : module.session().typedIr().functions)
                 for (const auto& block : f.blocks)
                     for (const auto& op : block.operations)
-                        if (op.opcode == scriptvm::TypedIrOpcode::CallValue
+                        if (op.opcode == script::TypedIrOpcode::CallValue
                             && op.callableBindingId.empty() && op.closureTargetFunctionId.empty())
                             std::fprintf(stderr,
                                 "unbound %s line=%d target=%s\n",

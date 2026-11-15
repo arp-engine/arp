@@ -2,7 +2,7 @@
 #include "rhi/backends/metal/metal_closed_consumer_geometry.h"
 #include "rhi/backends/metal/metal_immutable_texture_revision.h"
 #include "rhi/backends/metal/metal_texture_inventory_observation.h"
-#include "rhi/frontend/bindless_image_and_indirect_validation.h"
+#include "rhi/frontend/bindless/bindless_image_and_indirect_validation.h"
 
 namespace arp::rhi_metal {
 // Private fresh immutable native image root; never a consumer execution ticket.

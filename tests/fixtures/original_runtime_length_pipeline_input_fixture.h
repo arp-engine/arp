@@ -1,9 +1,11 @@
 #pragma once
 #include "original_runtime_length_fixture.h"
-#include "rhi/frontend/descriptor_buffer_declaration_validation.h"
-#include "rhi/frontend/pipeline_creation_validation.h"
-#include "rhi/frontend/pipeline_shader_interface_validation.h"
-#include "rhi/frontend/pipeline_state_copy.h"
+#include "rhi/frontend/descriptor/descriptor_buffer_declaration_validation.h"
+#include "rhi/frontend/pipeline/pipeline_creation_validation.h"
+#include "rhi/frontend/pipeline/pipeline_graphics_input.h"
+#include "rhi/frontend/pipeline/pipeline_shader_interface_validation.h"
+#include "rhi/frontend/pipeline/pipeline_single_entry_input.h"
+#include "rhi/frontend/pipeline/pipeline_state_copy.h"
 
 namespace arp::test {
 class OriginalRuntimeLengthPipelineInputFixture final {

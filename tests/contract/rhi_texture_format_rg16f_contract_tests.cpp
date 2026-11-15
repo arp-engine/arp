@@ -20,12 +20,11 @@
 
 #include "core/memory/cpu_allocator.h"
 #include "rhi/backends/null/null_backend.h"
+#include "rhi/frontend/device/fallback_planner.h"
 #include "rhi/gpu_capabilities.h"
 #include "rhi/gpu_common.h"
 #include "rhi/gpu_resources.h"
-#include "rhi/semantics/fallback_plan.h"
 #include "rhi/semantics/native_backend_capabilities.h"
-#include "rhi/semantics/native_engine_fallback_bridge.h"
 
 #include <cassert>
 #include <cstdint>
@@ -277,7 +276,7 @@ int main()
         desc.arrayLayerCount = 1u;
         desc.cubeCompatible = false;
 
-        auto texture = device->createTexture(desc);
+        auto texture = device->createTexture(desc).takeValue();
         assert(texture);
         assert(texture->id().isValid());
         assert(texture->desc().format == TextureFormat::Rg16Float);
@@ -296,7 +295,7 @@ int main()
         viewDesc.baseArrayLayer = 0;
         viewDesc.arrayLayerCount = 1;
         viewDesc.aspect = TextureAspect::Color;
-        auto view = device->createTextureView(*texture, viewDesc);
+        auto view = device->createTextureView(*texture, viewDesc).takeValue();
         assert(view);
         assert(view->id().isValid());
         std::printf("[ok] Null createTexture(RG16F, Storage|Sampled) + view: size=%llu\n",

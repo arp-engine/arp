@@ -1,6 +1,8 @@
 #include "renderer/render_graph/frame_graph_resource_pool.h"
 #include "renderer/render_graph/render_graph.h"
 #include "rhi/backends/null/null_backend.h"
+#include "rhi/frontend/memory/allocation_lifetime.h"
+#include "rhi/frontend/resource/resource_device_validation.h"
 #include "tests/fixtures/cpu_quota_factory_fixture.h"
 
 #ifdef ARP_TEST_VULKAN
@@ -29,9 +31,10 @@ auto quota()
 
 void prepare(rhi::GpuDevice& device)
 {
-    assert(!device.prepareOriginalDeviceLifetime({1u, true, 1u, 2u, cpuBytes}, quota()));
-    assert(!device.prepareOriginalResourceRegistration(
-        {1u, true, 4u, 4u, 0u, 19u, cpuBytes}, quota()));
+    assert(device.prepareOriginalDeviceLifetime({1u, true, 1u, 2u, cpuBytes}, quota()).ok());
+    assert(
+        device.prepareOriginalResourceRegistration({1u, true, 4u, 4u, 0u, 19u, cpuBytes}, quota())
+            .ok());
 }
 
 auto partitionBudget()
@@ -84,7 +87,7 @@ void partitions(rhi::GpuDevice& device)
     Pool pool(device);
     auto metadata = quota();
     auto b = partitionBudget();
-    assert(!pool.prepareAllocationAccounting(b, metadata));
+    assert(pool.prepareAllocationAccounting(b, metadata).ok());
     auto baseline = pool.allocationAccountingReport();
     assert(!baseline.partitionDiagnostic && baseline.partitionContractVersion == 1u);
     assert(baseline.partitions.reserved.cpuMetadataBytes == metadata->liveBytes());
@@ -124,7 +127,7 @@ void partitions(rhi::GpuDevice& device)
         == baseline.partitions.reserved.cpuMetadataBytes);
     assert(metadata->liveBytes() == baseline.allocatedCpuMetadataBytes);
     b.partitions.capacity.logicalBufferBytes = 63u;
-    assert(!pool.prepareAllocationAccounting(b, quota()));
+    assert(pool.prepareAllocationAccounting(b, quota()).ok());
     rejects(
         [&] {
             pool.acquireBuffer(bufferDesc());
@@ -133,7 +136,7 @@ void partitions(rhi::GpuDevice& device)
     assert(!pool.allocationAccountingReport().buffers);
     b = partitionBudget();
     b.partitions.maxResourceOwners = 1u;
-    assert(!pool.prepareAllocationAccounting(b, quota()));
+    assert(pool.prepareAllocationAccounting(b, quota()).ok());
     buffer = pool.acquireBuffer(bufferDesc());
     rejects(
         [&] {
@@ -143,10 +146,10 @@ void partitions(rhi::GpuDevice& device)
     buffer.reset();
     assert(!pool.allocationAccountingReport().partitionDiagnostic);
     b = partitionBudget();
-    assert(!pool.prepareAllocationAccounting(b, quota()));
+    assert(pool.prepareAllocationAccounting(b, quota()).ok());
     const auto fixedBytes = pool.allocationAccountingReport().allocatedCpuMetadataBytes;
     b.partitions.capacity.cpuMetadataBytes = fixedBytes;
-    assert(!pool.prepareAllocationAccounting(b, quota()));
+    assert(pool.prepareAllocationAccounting(b, quota()).ok());
     const auto beforeFailure = pool.bufferMissCount();
     rejects(
         [&] {
@@ -165,8 +168,8 @@ void graphEntry(rhi::GpuDevice& device)
     for (const bool partitions : {false, true}) {
         auto pool = core::makeShared<Pool>(device);
         auto metadata = quota();
-        assert(
-            !pool->prepareAllocationAccounting(partitions ? partitionBudget() : budget, metadata));
+        assert(pool->prepareAllocationAccounting(partitions ? partitionBudget() : budget, metadata)
+                .ok());
         const auto bytesBefore = metadata->liveBytes();
         const auto deviceBefore = device.memoryStats().allocatedBytes;
         rejects(
@@ -189,8 +192,9 @@ void graphActive(rhi::GpuDevice& device)
         auto metadata = quota();
         const auto request = partitions ? partitionBudget() : budget;
         const auto refuses = [&] {
-            const auto* id = pool->prepareAllocationAccounting(request, metadata);
-            assert(id && std::string_view(id) == "RG-POOL-ALLOCATION-GRAPH-ACTIVE");
+            const auto status = pool->prepareAllocationAccounting(request, metadata);
+            assert(!status
+                && std::string_view(status.diagnosticId()) == "RG-POOL-ALLOCATION-GRAPH-ACTIVE");
             assert(!metadata->liveBytes() && !pool->allocationAccountingReport().contractVersion);
         };
         {
@@ -205,7 +209,7 @@ void graphActive(rhi::GpuDevice& device)
             // Destroying one graph is insufficient; reset is not destruction.
             refuses();
         }
-        assert(!pool->prepareAllocationAccounting(request, metadata));
+        assert(pool->prepareAllocationAccounting(request, metadata).ok());
         assert(pool->allocationAccountingReport().contractVersion == 1u);
     }
 }
@@ -272,8 +276,7 @@ void contracts()
     b.partitions.capacity.cpuMetadataBytes = 0u;
     assert(Contract::validateIntent(b));
     static_assert(!std::is_copy_constructible_v<rhi::OriginalPoolAllocationReceipt>);
-    static_assert(
-        !std::is_default_constructible_v<rhi::OriginalPoolAllocationReceipt::ConstructionKey>);
+    static_assert(!std::is_default_constructible_v<rhi::OriginalAllocationAccountingRegistration>);
 }
 
 void ordinary(rhi::GpuDevice& device)
@@ -281,14 +284,15 @@ void ordinary(rhi::GpuDevice& device)
     prepare(device);
     Pool pool(device), foreign(device);
     auto metadata = quota();
-    assert(!pool.prepareAllocationAccounting(budget, metadata));
-    assert(!foreign.prepareAllocationAccounting(budget, quota()));
+    assert(pool.prepareAllocationAccounting(budget, metadata).ok());
+    assert(foreign.prepareAllocationAccounting(budget, quota()).ok());
     const auto baseline = metadata->liveBytes();
     auto a = pool.acquireBuffer(bufferDesc());
     auto t = pool.acquireTexture(textureDesc());
-    assert(!pool.validateAllocationAccounting(*a) && !pool.validateAllocationAccounting(*t));
-    assert(foreign.validateAllocationAccounting(*a));
-    assert(pool.prepareAllocationAccounting(budget, quota()));
+    assert(
+        pool.validateAllocationAccounting(*a).ok() && pool.validateAllocationAccounting(*t).ok());
+    assert(!foreign.validateAllocationAccounting(*a).ok());
+    assert(!pool.prepareAllocationAccounting(budget, quota()).ok());
     auto report = pool.allocationAccountingReport();
     assert(report.contractVersion == 1u && report.lowering.allocationOwnerAvailable
         && !report.lowering.nativeExecutionProven);
@@ -315,8 +319,8 @@ void ordinary(rhi::GpuDevice& device)
     assert(
         !pool.allocationAccountingReport().buffers && !pool.allocationAccountingReport().textures);
     assert(metadata->liveBytes() == baseline);
-    auto unbound = device.createBuffer(bufferDesc());
-    assert(unbound && pool.validateAllocationAccounting(*unbound));
+    auto unbound = device.createBuffer(bufferDesc()).takeValue();
+    assert(unbound && !pool.validateAllocationAccounting(*unbound).ok());
     auto charged = pool.acquireBuffer(bufferDesc());
     Pool legacy(device);
     rejects(
@@ -324,10 +328,10 @@ void ordinary(rhi::GpuDevice& device)
             legacy.releaseBuffer(std::move(charged));
         },
         "RG-POOL-ALLOCATION-RETURN-UNAVAILABLE");
-    assert(!pool.prepareAllocationAccounting(budget, quota()));
+    assert(pool.prepareAllocationAccounting(budget, quota()).ok());
     auto live = pool.acquireBuffer(bufferDesc());
     device.retireOriginalDeviceLifetime();
-    assert(pool.validateAllocationAccounting(*live));
+    assert(!pool.validateAllocationAccounting(*live).ok());
     rejects(
         [&] {
             pool.acquireBuffer(bufferDesc());
@@ -340,47 +344,51 @@ void negative()
 {
     auto device = rhi::createNullDevice();
     Pool pool(*device);
-    assert(pool.prepareAllocationAccounting(budget, quota()));
+    assert(!pool.prepareAllocationAccounting(budget, quota()).ok());
     auto domain = quota(), registration = quota(), metadata = quota();
-    assert(!device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, cpuBytes}, domain));
-    assert(pool.prepareAllocationAccounting(budget, metadata));
-    assert(!device->prepareOriginalResourceRegistration(
-        {1u, true, 4u, 4u, 0u, 19u, cpuBytes}, registration));
-    assert(pool.prepareAllocationAccounting(budget, domain));
-    assert(pool.prepareAllocationAccounting(budget, registration));
-    assert(!pool.prepareAllocationAccounting(budget, metadata));
+    assert(device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, cpuBytes}, domain).ok());
+    assert(!pool.prepareAllocationAccounting(budget, metadata).ok());
+    assert(device
+            ->prepareOriginalResourceRegistration(
+                {1u, true, 4u, 4u, 0u, 19u, cpuBytes}, registration)
+            .ok());
+    assert(!pool.prepareAllocationAccounting(budget, domain).ok());
+    assert(!pool.prepareAllocationAccounting(budget, registration).ok());
+    assert(pool.prepareAllocationAccounting(budget, metadata).ok());
 
     Pool prior(*device);
     auto old = prior.acquireBuffer(bufferDesc());
-    assert(prior.prepareAllocationAccounting(budget, quota()));
+    assert(!prior.prepareAllocationAccounting(budget, quota()).ok());
     old.reset();
-    assert(prior.prepareAllocationAccounting(budget, quota()));
+    assert(!prior.prepareAllocationAccounting(budget, quota()).ok());
 
     auto foreignDevice = rhi::createNullDevice();
     prepare(*foreignDevice);
-    auto foreignResource = foreignDevice->createBuffer(bufferDesc());
-    assert(pool.validateAllocationAccounting(*foreignResource));
+    auto foreignResource = foreignDevice->createBuffer(bufferDesc()).takeValue();
+    assert(!pool.validateAllocationAccounting(*foreignResource).ok());
     auto first = pool.acquireBuffer(bufferDesc());
-    auto unbound = device->createBuffer(bufferDesc());
-    assert(pool.validateAllocationAccounting(*unbound));
-    const char* diagnostic = nullptr;
-    const auto* observed = device->originalPoolAllocationReceipt(*first, diagnostic);
-    assert(observed && !diagnostic && !observed->nativeExecutionProven());
+    auto unbound = device->createBuffer(bufferDesc()).takeValue();
+    assert(!pool.validateAllocationAccounting(*unbound).ok());
+    const auto observation = device->originalPoolAllocationReceipt(*first);
+    assert(observation);
+    const auto* observed = observation.value();
+    assert(observed && !observed->nativeExecutionProven());
     // An invented alias owner cannot bind a receipt to a different factory
     // resource or replace the original allocation's already occupied slot.
     std::shared_ptr<const rhi::OriginalPoolAllocationReceipt> invented(quota(), observed);
-    assert(std::string_view(device->bindOriginalPoolAllocationReceipt(*first, invented))
+    assert(
+        std::string_view(device->bindOriginalPoolAllocationReceipt(*first, invented).diagnosticId())
         == "RG-POOL-ALLOCATION-ALREADY-BOUND");
-    assert(std::string_view(device->bindOriginalPoolAllocationReceipt(*unbound, invented))
+    assert(std::string_view(
+               device->bindOriginalPoolAllocationReceipt(*unbound, invented).diagnosticId())
         == "RG-POOL-ALLOCATION-RECEIPT-RESOURCE");
-    assert(device->bindOriginalPoolAllocationReceipt(*unbound, {}));
-    assert(foreignDevice->bindOriginalPoolAllocationReceipt(*first, invented));
+    assert(!device->bindOriginalPoolAllocationReceipt(*unbound, {}));
+    assert(!foreignDevice->bindOriginalPoolAllocationReceipt(*first, invented));
     invented.reset();
     assert(!test::CpuQuotaFactoryFixture::verifyHotNoAllocation(
         std::array{metadata}, [&]() noexcept -> const char* {
             for (unsigned i = 0u; i < 10000u; ++i)
-                if (const auto* id = pool.validateAllocationAccounting(*first))
-                    return id;
+                assert(pool.validateAllocationAccounting(*first));
             first.reset();
             return nullptr;
         }));
@@ -389,7 +397,7 @@ void negative()
     // Independently exercise the byte gate and count gate before factory work.
     auto constrained = budget;
     constrained.maxLogicalBufferBytes = 64u;
-    assert(!pool.prepareAllocationAccounting(constrained, quota()));
+    assert(pool.prepareAllocationAccounting(constrained, quota()).ok());
     first = pool.acquireBuffer(bufferDesc());
     const auto live = device->memoryStats().allocatedBytes;
     const auto misses = pool.bufferMissCount();
@@ -402,7 +410,7 @@ void negative()
     first.reset();
     constrained = budget;
     constrained.maxBuffers = 1u;
-    assert(!pool.prepareAllocationAccounting(constrained, quota()));
+    assert(pool.prepareAllocationAccounting(constrained, quota()).ok());
     first = pool.acquireBuffer(bufferDesc());
     rejects(
         [&] {
@@ -431,13 +439,13 @@ void negative()
     rejects(
         [&] {
             pool.releaseDeferred(
-                pool.acquireTexture(textureDesc()), std::shared_ptr<rhi::GpuFence>{});
+                pool.acquireTexture(textureDesc()), std::shared_ptr<const rhi::GpuCompletion>{});
         },
         "RG-POOL-ALLOCATION-RETURN-UNAVAILABLE");
     rejects(
         [&] {
             prior.releaseDeferred(
-                pool.acquireTexture(textureDesc()), core::UniquePtr<rhi::GpuFence>{});
+                pool.acquireTexture(textureDesc()), std::shared_ptr<const rhi::GpuCompletion>{});
         },
         "RG-POOL-ALLOCATION-RETURN-UNAVAILABLE");
     rejects(
@@ -471,7 +479,7 @@ void negative()
     {
         core::pmr::Vector<core::UniquePtr<rhi::GpuBuffer>> blockers;
         for (unsigned i = 0u; i < 3u; ++i) {
-            blockers.push_back(device->createBuffer(bufferDesc()));
+            blockers.push_back(device->createBuffer(bufferDesc()).takeValue());
             assert(blockers.back());
         }
         const auto bytes = device->memoryStats().allocatedBytes;
@@ -480,9 +488,10 @@ void negative()
             [&] {
                 pool.acquireBuffer(bufferDesc());
             },
-            "RG-POOL-ALLOCATION-FACTORY-FAILED");
-        assert(device->lastOriginalResourceRegistrationDiagnostic()
-            == "RHI-ORIGINAL-REGISTRATION-KIND-CAPACITY");
+            "RG-POOL-ALLOCATION-FACTORY-FAILED: RHI-ORIGINAL-REGISTRATION-KIND-CAPACITY");
+        auto exhausted = device->createBuffer(bufferDesc());
+        assert(!exhausted
+            && exhausted.status().diagnosticIdView() == "RHI-ORIGINAL-REGISTRATION-KIND-CAPACITY");
         assert(device->memoryStats().allocatedBytes == bytes && pool.bufferMissCount() == before);
         assert(!pool.allocationAccountingReport().buffers);
     }
@@ -495,17 +504,17 @@ void facadeLifetime()
     auto lifetime = device->originalDeviceLifetimeTicket();
     auto pool = core::makeUnique<Pool>(*device);
     auto metadata = quota();
-    assert(!pool->prepareAllocationAccounting(budget, metadata));
+    assert(pool->prepareAllocationAccounting(budget, metadata).ok());
     auto resource = pool->acquireBuffer(bufferDesc());
     device.reset();
     const auto* diagnostic = lifetime.diagnostic();
-    assert(diagnostic && pool->validateAllocationAccounting(*resource));
+    assert(diagnostic && !pool->validateAllocationAccounting(*resource).ok());
     rejects(
         [&] {
             pool->acquireBuffer(bufferDesc());
         },
         diagnostic);
-    assert(pool->prepareAllocationAccounting(budget, quota()));
+    assert(!pool->prepareAllocationAccounting(budget, quota()).ok());
     pool.reset();
     assert(metadata->liveBytes() != 0u);
     resource.reset();
@@ -523,7 +532,7 @@ void quotas(bool partitionOwners = false)
     test::CpuQuotaFactoryFixture pressure(metadata);
     // Cold replacement is transactional at every quota boundary.
     const auto factory = [&]() {
-        return pool.prepareAllocationAccounting(originalBudget, metadata) == nullptr;
+        return pool.prepareAllocationAccounting(originalBudget, metadata).ok();
     };
     assert(factory());
     const auto baseline = metadata->liveBytes();
@@ -534,7 +543,7 @@ void quotas(bool partitionOwners = false)
     {
         core::CpuMemoryQuotaLease full(metadata, cpuBytes - baseline);
         assert(full.charged());
-        assert(pool.prepareAllocationAccounting(changed, metadata));
+        assert(!pool.prepareAllocationAccounting(changed, metadata).ok());
     }
     {
         auto first = pool.acquireBuffer(bufferDesc());
@@ -546,7 +555,7 @@ void quotas(bool partitionOwners = false)
             "RG-POOL-ALLOCATION-RESOURCE-CAPACITY");
     }
     metadata->setLimitBytes(baseline);
-    assert(pool.prepareAllocationAccounting(originalBudget, metadata));
+    assert(!pool.prepareAllocationAccounting(originalBudget, metadata).ok());
     metadata->setLimitBytes(cpuBytes);
     const auto acquire = [&]() -> core::UniquePtr<rhi::GpuBuffer> {
         try {
@@ -572,7 +581,7 @@ void quotas(bool partitionOwners = false)
         test::CpuQuotaFactoryFixture cold(coldQuota);
         const auto replacement = [&] {
             Pool candidate(*device);
-            return candidate.prepareAllocationAccounting(originalBudget, coldQuota) == nullptr;
+            return candidate.prepareAllocationAccounting(originalBudget, coldQuota).ok();
         };
         const auto exact = cold.measureSingleUse([] {}, replacement);
         for (std::uint64_t available = 0u; available <= exact; ++available) {
@@ -653,8 +662,8 @@ int native(bool partitionOwners = false)
     prepare(*device);
     auto metadata = quota();
     auto pool = core::makeUnique<Pool>(*device);
-    assert(
-        !pool->prepareAllocationAccounting(partitionOwners ? partitionBudget() : budget, metadata));
+    assert(pool->prepareAllocationAccounting(partitionOwners ? partitionBudget() : budget, metadata)
+            .ok());
     for (bool texture : {false, true}) {
         std::shared_ptr<rhi_vulkan::VulkanRhiNativeResourcePayload> payload;
         rhi::OriginalResourceRegistrationTicket ticket;
@@ -675,7 +684,7 @@ int native(bool partitionOwners = false)
             assert(texture ? report.partitions.inUse.textureCount == 1u
                            : report.partitions.inUse.bufferCount == 1u);
         }
-        assert(pool->prepareAllocationAccounting(budget, quota()));
+        assert(!pool->prepareAllocationAccounting(budget, quota()).ok());
         payload.reset();
         assert(!pool->allocationAccountingReport().buffers
             && !pool->allocationAccountingReport().textures);

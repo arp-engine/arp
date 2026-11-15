@@ -27,6 +27,7 @@
 
 #include "core/memory/cpu_allocator.h"
 #include "rhi/backends/null/null_backend.h"
+#include "rhi/frontend/pipeline/pipeline_lowering_input.h"
 #include "rhi/gpu_pipeline.h"
 #include "rhi/semantics/native_backend_capabilities.h"
 #include "rhi/semantics/native_pipeline_state_lowering.h"
@@ -136,7 +137,7 @@ int main()
     assert(device);
     PipelineLayoutDesc layoutDesc;
     layoutDesc.pushConstantRanges.push_back({ShaderStage::Vertex | ShaderStage::Fragment, 0, 64});
-    auto layout = device->createPipelineLayout(layoutDesc);
+    auto layout = device->createPipelineLayout(layoutDesc).takeValue();
     assert(layout);
     auto shaderPackage = makeDepthBiasClampShaderPackage();
     assert(validateShaderPackage(shaderPackage).success);
@@ -152,7 +153,8 @@ int main()
         assert(!vulkanFallbackContract.depthBiasClampSupported);
 
         auto desc = makeDepthBiasPipelineDesc(*layout, shaderPackage, 0.5f);
-        const auto decision = lowerRenderPipelineState(vulkanFallbackContract, desc);
+        const auto decision = lowerRenderPipelineState(
+            vulkanFallbackContract, ::arp::rhi::buildRenderPipelineLoweringInput(desc));
 
         assert(!decision.success);
         assert(decision.fallbackMode == FallbackMode::DiagnosticFailure);
@@ -170,17 +172,20 @@ int main()
         auto desc = makeDepthBiasPipelineDesc(*layout, shaderPackage, 0.5f);
 
         const auto metalDecision =
-            lowerRenderPipelineState(nativeBackendCapabilityContract(Backend::Metal), desc);
+            lowerRenderPipelineState(nativeBackendCapabilityContract(Backend::Metal),
+                ::arp::rhi::buildRenderPipelineLoweringInput(desc));
         assert(metalDecision.success);
         assert(metalDecision.depthBiasStateLowered);
 
         const auto webGpuDecision =
-            lowerRenderPipelineState(nativeBackendCapabilityContract(Backend::WebGPU), desc);
+            lowerRenderPipelineState(nativeBackendCapabilityContract(Backend::WebGPU),
+                ::arp::rhi::buildRenderPipelineLoweringInput(desc));
         assert(webGpuDecision.success);
         assert(webGpuDecision.depthBiasStateLowered);
 
         const auto nullDecision =
-            lowerRenderPipelineState(nativeBackendCapabilityContract(Backend::Null), desc);
+            lowerRenderPipelineState(nativeBackendCapabilityContract(Backend::Null),
+                ::arp::rhi::buildRenderPipelineLoweringInput(desc));
         assert(nullDecision.success);
         assert(nullDecision.depthBiasStateLowered);
     }
@@ -198,7 +203,8 @@ int main()
         assert(!vulkanFallbackContract.depthBiasClampSupported);
 
         auto desc = makeDepthBiasPipelineDesc(*layout, shaderPackage, 0.0f);
-        const auto decision = lowerRenderPipelineState(vulkanFallbackContract, desc);
+        const auto decision = lowerRenderPipelineState(
+            vulkanFallbackContract, ::arp::rhi::buildRenderPipelineLoweringInput(desc));
 
         assert(decision.success);
         assert(decision.fallbackMode == FallbackMode::Native);
@@ -215,7 +221,8 @@ int main()
 
         auto desc = makeDepthBiasPipelineDesc(*layout, shaderPackage, 0.5f);
         desc.depthStencil.depthBiasEnabled = false;
-        const auto decision = lowerRenderPipelineState(vulkanFallbackContract, desc);
+        const auto decision = lowerRenderPipelineState(
+            vulkanFallbackContract, ::arp::rhi::buildRenderPipelineLoweringInput(desc));
 
         assert(decision.success);
         assert(decision.fallbackMode == FallbackMode::Native);
@@ -226,8 +233,8 @@ int main()
     for (const auto backend : {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGPU}) {
         auto desc = makeDepthBiasPipelineDesc(*layout, shaderPackage, 0.5f);
         desc.depthStencil.depthBiasEnabled = false;
-        const auto decision =
-            lowerRenderPipelineState(nativeBackendCapabilityContract(backend), desc);
+        const auto decision = lowerRenderPipelineState(nativeBackendCapabilityContract(backend),
+            ::arp::rhi::buildRenderPipelineLoweringInput(desc));
         assert(decision.success && !decision.depthBiasStateLowered);
     }
 

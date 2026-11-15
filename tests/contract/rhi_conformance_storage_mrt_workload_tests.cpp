@@ -1,7 +1,8 @@
 #include "core/hash/sha256.h"
 #include "core/io/file_io.h"
-#include "rhi/conformance/storage_mrt_execution.h"
 #include "rhi/conformance/storage_mrt_workload.h"
+#include "rhi/frontend/command/prototype_command_batch_validation.h"
+#include "rhi/semantics/command_lowering.h"
 
 #include <cassert>
 #include <cstring>
@@ -9,52 +10,22 @@
 int main()
 {
     using namespace arp;
-    rhi::ConformanceStorageMrtExecutionRequest request{
-        {{1, 3, true, 196608, 4194304}, 1048576, 5000000000}, 1048576, 1048576};
-    assert(!rhi::ConformanceStorageMrtExecutionContract::validate(request));
+    const rhi::PrototypeCommandBatchBudget request{
+        3u, true, 64u, 4u * 1024u * 1024u, 4u * 1024u * 1024u, 5000000000u};
+    assert(!rhi::PrototypeCommandBatchContract::validate(request));
     auto invalidRequest = request;
-    invalidRequest.maxNativeTextureBytes = 0;
-    assert(rhi::ConformanceStorageMrtExecutionContract::validate(invalidRequest));
+    invalidRequest.maxRetainedGpuBytes = 0u;
+    assert(rhi::PrototypeCommandBatchContract::validate(invalidRequest));
     invalidRequest = request;
-    invalidRequest.maxNativeInputBufferBytes = 0;
-    assert(rhi::ConformanceStorageMrtExecutionContract::validate(invalidRequest));
-    invalidRequest = request;
-    invalidRequest.execution.observation.prototypeOptIn = false;
-    assert(rhi::ConformanceStorageMrtExecutionContract::validate(invalidRequest));
-    assert(!rhi::ConformanceStorageMrtExecutionContract::loweringDiagnostic(rhi::Backend::Vulkan));
-    assert(!rhi::ConformanceStorageMrtExecutionContract::loweringDiagnostic(rhi::Backend::WebGPU));
-    assert(rhi::ConformanceStorageMrtExecutionContract::validateWebGpu(request));
-    request.artifacts = {1, 65536, 65536, 65536, 65536, 65536, 65536, 512, 5000000000};
-    assert(!rhi::ConformanceStorageMrtExecutionContract::validateWebGpu(request));
-    for (int field = 0; field < 10; ++field) {
-        auto invalid = request;
-        if (field == 0)
-            invalid.artifacts.contractVersion = 2;
-        if (field == 1)
-            invalid.artifacts.inputMetadataBytes = 0;
-        if (field == 2)
-            invalid.artifacts.creationOwnerBytes = 0;
-        if (field == 3)
-            invalid.artifacts.nativeMetadataBytes = 0;
-        if (field == 4)
-            invalid.artifacts.callbackBytes = 0;
-        if (field == 5)
-            invalid.artifacts.wrapperBytes = 0;
-        if (field == 6)
-            invalid.artifacts.targetBytes = 0;
-        if (field == 7)
-            invalid.artifacts.diagnosticBytes = 0;
-        if (field == 8)
-            invalid.artifacts.pipelineCreationTimeoutNanoseconds = 0;
-        if (field == 9)
-            invalid.artifacts.pipelineCreationTimeoutNanoseconds = UINT64_MAX;
-        assert(rhi::ConformanceStorageMrtExecutionContract::validateWebGpu(invalid));
-    }
+    invalidRequest.optIn = false;
+    assert(rhi::PrototypeCommandBatchContract::validate(invalidRequest));
+    // A backend name alone cannot authorize an executable profile.
     for (const auto backend : {rhi::Backend::Null,
+             rhi::Backend::Vulkan,
              rhi::Backend::Metal,
-             rhi::Backend::WebGL,
-             static_cast<rhi::Backend>(255)})
-        assert(rhi::ConformanceStorageMrtExecutionContract::loweringDiagnostic(backend));
+             rhi::Backend::WebGPU,
+             rhi::Backend::WebGL})
+        assert(!rhi::PrototypeCommandBatchContract::lowering(backend, request, {}).executable);
     constexpr rhi::ConformanceWorkloadBudget budget{16384, 4096, 3};
     const auto source = core::readTextFile(
         ARP_SOURCE_DIR "/tests/fixtures/rhi_conformance_storage_mrt.yaml", budget.maxYamlBytes);

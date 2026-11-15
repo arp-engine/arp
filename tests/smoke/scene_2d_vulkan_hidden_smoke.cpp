@@ -1,9 +1,14 @@
 #include "2d/scene_component_persistence.h"
 #include "2d/sprite_animator.h"
+#include "2d/sprite_render_publisher.h"
 #include "2d/tile_map_resource_component.h"
 #include "platform/render_system.h"
 #include "renderer/scene_2d_pipeline.h"
+#include "renderer/sprites/sprite_scene_packet.h"
+#include "renderer/world/proxy_render_runtime.h"
+#include "renderer/world/render_world.h"
 #include "scene/scene_asset_resource.h"
+#include "tests/fixtures/capability_override_device.h"
 #include "tests/fixtures/physics2d_scene.h"
 #include "tests/fixtures/renderdoc_capture.h"
 #include "tests/fixtures/scene_2d_fixture.h"
@@ -15,6 +20,34 @@
 #include <fstream>
 
 namespace {
+void rendererFailureRecovery(arp::rhi::GpuDevice& device,
+    const arp::renderer::Scene2DRendererDesc& desc,
+    arp::renderer::SpriteAtlasLease atlas)
+{
+    using namespace arp;
+    tests::CapabilityOverrideDevice proxy(device, nullptr);
+    renderer::Scene2DRenderer renderer(proxy);
+    for (const auto* label : {"Scene2D", "SpriteNearest", "SpriteInstances"}) {
+        proxy.failObjectCreation(label);
+        const auto failed = renderer.create(desc);
+        assert(!failed.success && failed.diagnostics == "TEST-OBJECT-CREATE-FAILED");
+        assert(proxy.objectCreationsAfterFailure() == 0u && !renderer.readyForFrame(0u));
+    }
+    proxy.failObjectCreation({});
+    assert(renderer.create(desc).success && renderer.readyForFrame(0u));
+    for (const auto* label : {"SpriteAtlasView", "SpriteAtlasArena"}) {
+        proxy.failObjectCreation(label);
+        const auto failed = renderer.prepareAtlas(atlas);
+        assert(!failed.success && failed.diagnostics == "TEST-OBJECT-CREATE-FAILED");
+        assert(proxy.objectCreationsAfterFailure() == 0u);
+    }
+    proxy.failObjectCreation({});
+    assert(renderer.prepareAtlas(atlas).success);
+    // A successful cached atlas must not repeat native construction.
+    proxy.failObjectCreation("SpriteAtlasView");
+    assert(renderer.prepareAtlas(atlas).success);
+}
+
 arp::core::UniquePtr<arp::scene::Scene> persistedScene(const arp::scene::Scene& source,
     arp::resource::ResourceManager& resources,
     arp::core::SharedPtr<arp::physics2d::PhysicsWorld2D> world)
@@ -155,7 +188,11 @@ int main(int argc, char** argv)
     desc.maxInstances = 16;
     desc.maxAtlases = 2;
     desc.frameSlots = 2;
-    renderer::Scene2DRenderPipeline renderer(resources, desc);
+    if (!physics && !animation && !tiles)
+        rendererFailureRecovery(device,
+            desc,
+            resources.find<scene2d::SpriteAtlasResource>(tests::atlasA).get()->renderImage());
+    renderer::Scene2DRenderPipeline renderer(desc);
     auto result =
         renderer.create({device, system.colorFormat(), rhi::TextureFormat::Unknown, {1280, 720}});
     if (!result.success) {
@@ -163,7 +200,8 @@ int main(int argc, char** argv)
         return 1;
     }
     for (auto id : {tests::atlasA, tests::atlasB}) {
-        result = renderer.prepareAtlas(resources.find<scene2d::SpriteAtlasResource>(id));
+        result = renderer.prepareAtlas(
+            resources.find<scene2d::SpriteAtlasResource>(id).get()->renderImage());
         if (!result.success) {
             std::fprintf(stderr, "atlas: %s\n", result.diagnostics.c_str());
             return 1;
@@ -178,14 +216,39 @@ int main(int argc, char** argv)
     auto image = system.swapchain()->acquiredImage(frame);
     if (!image.success || !image.texture)
         return 1;
-    renderer::Scene2DFramePayload payload{&plan, mapping, {}, 80};
+    renderer::RenderResourceRegistry versions({2, 2, 2 * 65536});
+    std::array<renderer::RenderResourceLease, 2> textures;
+    for (std::size_t i = 0; i < textures.size(); ++i) {
+        const auto atlas =
+            resources.find<scene2d::SpriteAtlasResource>(i ? tests::atlasB : tests::atlasA);
+        auto published = versions.publish({std::uint32_t(i), 1, 1}, atlas.get()->renderImage());
+        assert(published.status == renderer::RenderResourceStatus::Success);
+        textures[i] = std::move(published.lease);
+    }
+    renderer::SceneRenderExchange exchange(4);
+    scene2d::SpriteRenderPublisher publisher({1, 16, 2}, exchange);
+    renderer::ProxyRenderRuntime runtime({16, 32, 128}, &versions);
+    renderer::
+        RenderWorld<renderer::RenderState, renderer::RenderEvents, renderer::ProxyRenderRuntime>
+            world({1, 4, 4}, exchange, runtime);
+    assert(publisher.publishState(plan, {textures.data(), textures.size()}, 1, .05));
+    // No resource-manager generation is consulted by GPU preparation/drawing.
+    assert(resources.unload(tests::atlasA).success);
+    assert(resources.unload(tests::atlasB).success);
+    assert(world.update(0) == renderer::RenderWorldUpdateStatus::Committed);
+    renderer::RenderView renderView;
+    renderView.cull = false;
+    renderer::RenderDrawPacket proxyPacket(16);
+    assert(runtime.renderScene().buildDrawPacket(renderView, proxyPacket)
+        == renderer::RenderSceneStatus::Success);
+    renderer::SpriteDrawPacket packet(16);
+    renderer::SpriteScenePacketBuilder packetBuilder(16);
+    assert(!packetBuilder.buildDrawPacket(proxyPacket, packet));
     renderer::RenderFrameRequest request;
-    request.pipelinePayload = &payload;
-    request.pipelinePayloadContractName = renderer::Scene2DFramePayload::contract;
-    request.pipelinePayloadContractVersion = renderer::Scene2DFramePayload::version;
     renderer::RenderPipelineContext context{
         frame, {}, nullptr, image.texture.get(), nullptr, request};
-    result = renderer.render(context);
+    assert(renderer.render(context).diagnostics == "ARP-2D-TYPED-FRAME-REQUIRED");
+    result = renderer.renderFrame(context, packet, mapping, {}, 80);
     if (!result.success) {
         std::fprintf(stderr, "draw: %s\n", result.diagnostics.c_str());
         return 1;
@@ -198,7 +261,6 @@ int main(int argc, char** argv)
     system.waitGpuIdle();
     capture.end();
     assert(renderer.lastDrawCount() == (physics || animation ? 1u : 3u));
-    assert(resources.unload(tests::atlasA).success);
     assert(!plan.build(resources, extractor.items()) || animation);
     std::printf("PASS: Vulkan %s, scene extraction, %zu instances, %u batches, atlas lifecycle\n",
         tiles           ? "tiles"

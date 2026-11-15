@@ -1,7 +1,9 @@
+#include "rhi/frontend/memory/memory_shutdown_drain.h"
 // Shared native RenderSystem machinery for the WebGPU (Emscripten) and
 // Metal (Apple) backends. Device creation, surface naming and native
 // telemetry live in the per-backend translation units; everything else
 // — RenderSystem::Impl and the L2 frame-graph path — lives here.
+#include "platform/native/acquired_frame_submission.h"
 #include "platform/native/render_system_native_shared.h"
 
 #include <algorithm>
@@ -19,37 +21,6 @@ renderer::RendererResult rendererResult(bool success, std::pmr::string diagnosti
 {
     return renderer::RendererResult{success, std::move(diagnostics)};
 }
-
-class AcquiredFrameDiscardGuard {
-public:
-    AcquiredFrameDiscardGuard(rhi::Swapchain& swapchain,
-        rhi::AcquiredFrame& currentFrame,
-        const rhi::AcquiredFrame& frame)
-        : swapchain_(swapchain), currentFrame_(currentFrame), frame_(frame)
-    {}
-
-    ~AcquiredFrameDiscardGuard() noexcept
-    {
-        if (committed_) {
-            return;
-        }
-        const auto discarded = swapchain_.discardFrame(frame_);
-        currentFrame_ = {};
-        if (!discarded.success) {
-            std::fprintf(stderr,
-                "[render-system] failed to discard WebGPU frame after render failure: %s\n",
-                discarded.diagnostics.c_str());
-        }
-    }
-
-    void commit() noexcept { committed_ = true; }
-
-private:
-    rhi::Swapchain& swapchain_;
-    rhi::AcquiredFrame& currentFrame_;
-    const rhi::AcquiredFrame& frame_;
-    bool committed_ = false;
-};
 
 void captureFrameGraphTrace(
     const render_graph::FrameGraph& graph, RenderSystemSceneRuntimeCustomGraphFrameReport& report)
@@ -279,10 +250,8 @@ RenderSystem& RenderSystem::operator=(RenderSystem&& other) noexcept
         return *this;
     }
 
-    // WebGPU has no blocking CPU wait primitive in the L2 contract.  Keep the
-    // explicit teardown boundary nevertheless: the backend-owned device
-    // hook is a safe no-op today, while resource payload destructors still
-    // release every native object before the old implementation is replaced.
+    // Preserve the cold completion boundary before replacing native owners.
+    // Browser backends may cooperatively suspend while their queue drains.
     waitGpuIdle();
     impl_ = std::move(other.impl_);
     return *this;
@@ -290,18 +259,14 @@ RenderSystem& RenderSystem::operator=(RenderSystem&& other) noexcept
 
 RenderSystem::~RenderSystem()
 {
-    // See waitGpuIdle(): WebGPU cannot synchronously drain browser work, but
-    // teardown must still pass through the named lifecycle boundary so the
-    // contract is not accidentally weakened when the backend gains one.
+    // The backend must observe completion before implementation owners retire.
     waitGpuIdle();
 }
 
 void RenderSystem::waitGpuIdle() const
 {
     if (impl_ && impl_->device) {
-        // This dispatch remains backend-owned. Browser queue completion is
-        // asynchronous; waitIdle does not establish a synchronous drain proof.
-        // The shutdown contract below reports the actual drain availability.
+        // Normal return establishes the backend-owned cold completion boundary.
         impl_->device->waitIdle();
     }
 }
@@ -655,8 +620,9 @@ rhi::AcquiredFrame RenderSystem::acquireFrame()
     return frame;
 }
 
-renderer::RendererResult RenderSystem::renderGraphFrame(
-    const rhi::AcquiredFrame& frame, const renderer::CustomRenderFrameWorkload& workload)
+renderer::RendererResult RenderSystem::renderGraphFrame(const rhi::AcquiredFrame& frame,
+    const renderer::CustomRenderFrameWorkload& workload,
+    const rhi::CommandEncoderDesc& recording)
 {
     if (!valid()) {
         return rendererResult(false, "render system is not valid");
@@ -664,8 +630,10 @@ renderer::RendererResult RenderSystem::renderGraphFrame(
     if (!sameFrame(frame, impl_->currentFrame)) {
         return rendererResult(false, "frame is not drawable");
     }
-    impl_->currentFramePresentationCompletion.reset();
-    AcquiredFrameDiscardGuard frameDiscardGuard(*impl_->swapchain, impl_->currentFrame, frame);
+    if (impl_->currentFramePresentationCompletion)
+        return rendererResult(false, "PLATFORM-FRAME-ALREADY-SUBMITTED");
+    AcquiredFrameSubmission frameSubmission(
+        *impl_->swapchain, impl_->currentFrame, frame, impl_->currentFramePresentationCompletion);
     if (frame.frameSerial != workload.frameSerial()) {
         return rendererResult(false, "frame serial does not match CustomRenderFrameWorkload");
     }
@@ -715,10 +683,8 @@ renderer::RendererResult RenderSystem::renderGraphFrame(
     pipelineRequest.view.extent = impl_->extent;
     pipelineRequest.view.colorFormat = impl_->colorFormat;
     pipelineRequest.view.frameIndex = frame.frameIndex;
-    pipelineRequest.pipelinePayload =
-        workload.scene().enabled() ? workload.scene().payload().object : nullptr;
-    pipelineRequest.pipelinePayloadContractName = workload.scenePayloadContractName();
-    pipelineRequest.pipelinePayloadContractVersion = workload.scenePayloadContractVersion();
+    pipelineRequest.ownedPayload =
+        workload.scene().enabled() ? workload.scene().payload() : renderer::OwnedRenderPayload{};
 
     if (workload.particles().enabled()) {
         const auto* particlePayload =
@@ -729,8 +695,17 @@ renderer::RendererResult RenderSystem::renderGraphFrame(
         if (!impl_->particleRenderer) {
             return rendererResult(false, "particle renderer is not ready");
         }
+        if (particlePayload->preparation.allowPrototypeMesh
+            && !workload.allowsPrototypeLegacyFallback())
+            return rendererResult(false, "PARTICLE-PREPARE-MESH-PROTOTYPE-RESOURCE-CONTRACT");
+        renderer::PreparedParticleFrame preparedParticles;
+        const auto particlePrepared = impl_->particleRenderer->prepareFrame(
+            particlePayload->draws, particlePayload->preparation, preparedParticles);
+        if (!particlePrepared.success)
+            return rendererResult(false, particlePrepared.diagnostics);
         frameFeatures.particlesWithColor =
-            [&](render_graph::RenderContext& graphContext,
+            [&, preparedParticles = std::move(preparedParticles)](
+                render_graph::RenderContext& graphContext,
                 const renderer::RenderGraphColorTargetContext& particleTarget) {
                 if (!particleTarget.valid()) {
                     throw std::runtime_error("Custom graph particle color target is invalid");
@@ -742,23 +717,8 @@ renderer::RendererResult RenderSystem::renderGraphFrame(
                     particleTarget.colorTexture,
                     nullptr,
                 };
-                renderer::ParticleRenderer::ParticleTextureBinding textureBinding;
-                const renderer::ParticleRenderer::ParticleTextureBinding* textureBindingPtr =
-                    nullptr;
-                if (particlePayload->textureBinding.valid()) {
-                    textureBinding.texture = particlePayload->textureBinding.texture;
-                    textureBinding.textureResource =
-                        particlePayload->textureBinding.textureResource;
-                    textureBinding.resourceId = particlePayload->textureBinding.resourceId;
-                    textureBinding.explicitUpload = particlePayload->textureBinding.explicitUpload;
-                    textureBindingPtr = &textureBinding;
-                }
-                throwIfFailed(impl_->particleRenderer->recordPass(graphContext,
-                                  frameContext,
-                                  particlePayload->particleInstances(),
-                                  *particlePayload->scene,
-                                  true,
-                                  textureBindingPtr),
+                throwIfFailed(impl_->particleRenderer->recordPass(
+                                  graphContext, frameContext, preparedParticles),
                     "Custom graph particle pass failed: ");
             };
     }
@@ -772,39 +732,39 @@ renderer::RendererResult RenderSystem::renderGraphFrame(
         if (!impl_->guiRenderer) {
             return rendererResult(false, "UI renderer is not ready");
         }
-        // Keep the callback's payload references valid through graph
-        // execution; the workload wrapper itself is stack-local here.
-        frameFeatures.gui = [&, guiPayload, uiPayload](render_graph::RenderContext& graphContext) {
+        auto draws = guiPayload ? guiPayload->draws : uiPayload->draws;
+        frameFeatures.gui = [&, draws = std::move(draws)](
+                                render_graph::RenderContext& graphContext) {
             const auto frameContext =
                 makeFrameContext(frame, *backbufferTexture, impl_->extent, impl_->colorFormat);
-            if (uiPayload != nullptr && uiPayload->loweredPlan != nullptr) {
-                throwIfFailed(impl_->guiRenderer->recordPass(
-                                  graphContext, frameContext, uiPayload->loweredPlan->commands()),
-                    "Custom graph UI pass failed: ");
-            } else if (guiPayload != nullptr) {
-                throwIfFailed(impl_->guiRenderer->recordPass(
-                                  graphContext, frameContext, *guiPayload->DebugDrawData),
-                    "Custom graph GUI pass failed: ");
-            }
-            if (uiPayload != nullptr && uiPayload->debugDrawData != nullptr) {
-                throwIfFailed(impl_->guiRenderer->recordPass(
-                                  graphContext, frameContext, *uiPayload->debugDrawData),
-                    "Custom graph debug overlay pass failed: ");
+            for (const auto& block : draws.blocks()) {
+                if (const auto* commands = block.draws->commands())
+                    throwIfFailed(
+                        impl_->guiRenderer->recordPass(graphContext, frameContext, *commands),
+                        "Custom graph UI pass failed: ");
+                if (const auto* debug = block.draws->debugDraws())
+                    throwIfFailed(
+                        impl_->guiRenderer->recordPass(graphContext, frameContext, *debug),
+                        "Custom graph debug overlay pass failed: ");
             }
         };
-    }
-
-    if (workload.globalIllumination().enabled()) {
-        frameFeatures.globalIllumination =
-            renderer::globalIlluminationDescForProfile(renderer::QualityProfile::Medium);
-    } else {
-        frameFeatures.globalIllumination =
-            renderer::globalIlluminationDescForProfile(renderer::QualityProfile::Low);
     }
 
     try {
         backbufferTexture = &graph.texture(backbuffer);
         renderer::RenderFramePreparedRendererFrameConfig preparedRendererFrame;
+        preparedRendererFrame.preparedFramePlan = impl_->preparedRendererFramePrepareReport.success
+            ? &impl_->preparedRendererFramePlan
+            : nullptr;
+        preparedRendererFrame.framePlanBridge = impl_->preparedRendererFramePlanBridge;
+        preparedRendererFrame.maxDrawCommandsPerPass =
+            impl_->preparedRendererFrameMaxDrawCommandsPerPass;
+        preparedRendererFrame.shaderArtifactRootPolicy =
+            impl_->preparedRendererFrameShaderArtifactRoot.empty()
+            ? "DefaultRendererRhiShaderArtifactRoot"
+            : impl_->preparedRendererFrameShaderArtifactRoot;
+        preparedRendererFrame.nativeHandleExposedToUpperLayer =
+            impl_->preparedRendererFramePrepareReport.nativeHandleExposedToUpperLayer;
         renderer::RenderFrameDirectorRequest directorRequest{
             workload,
             graph,
@@ -847,6 +807,8 @@ renderer::RendererResult RenderSystem::renderGraphFrame(
 
             auto submitted =
                 impl_->preparedRendererFramePath->submit(*impl_->device, *backbufferTexture);
+            if (submitted.rhiQueueSubmitted)
+                frameSubmission.onSubmitted({}, submitted.completion);
             applySceneRuntimeSubmitReport(impl_->lastSceneRuntimeCustomGraphFrameReport,
                 submitted,
                 sceneRuntimePrepareReportFrom(impl_->preparedRendererFramePrepareReport));
@@ -856,33 +818,25 @@ renderer::RendererResult RenderSystem::renderGraphFrame(
             }
             impl_->sceneRuntimeCustomGraphPendingPresent = true;
             impl_->sceneRuntimeCustomGraphPendingPresentSerial = frame.frameSerial;
-            frameDiscardGuard.commit();
             return rendererResult(true, "");
         }
 
-        class FramePresentationCompletionObserver final
-            : public render_graph::PassSubmissionObserver {
-        public:
-            void onSubmitted(render_graph::PassSubmissionToken,
-                const std::shared_ptr<const rhi::GpuFence>& completion) noexcept override
-            {
-                completion_ = completion;
-            }
-
-            std::shared_ptr<const rhi::GpuFence> completion_;
-        } framePresentationCompletionObserver;
-
+        // Callback work is opaque to graph resource declarations. Its complete
+        // recording ceiling belongs to the caller, including graph overhead.
+        if (!recording.maxRecordedCommandCount || !recording.maxVertexBufferSlots
+            || !recording.maxDescriptorStorageBytes
+            || (impl_->device->capabilities().explicitFeatures.ordinaryResourceOwnerReservation
+                && !recording.maxResourceOwners))
+            return rendererResult(false, "PLATFORM-GRAPH-RECORDING-BUDGET-REQUIRED");
+        graph.setCommandEncoderDesc(recording);
         graph.addPass("PlatformFramePresentationCompletion")
             .externalSideEffects()
-            .onSubmitted(framePresentationCompletionObserver)
+            .onSubmitted(frameSubmission)
             .execute([](render_graph::RenderContext&) {});
         graph.execute();
-        if (!framePresentationCompletionObserver.completion_) {
+        if (!impl_->currentFramePresentationCompletion) {
             return rendererResult(false, "PLATFORM-FRAME-PRESENT-COMPLETION-MISSING");
         }
-        impl_->currentFramePresentationCompletion =
-            std::move(framePresentationCompletionObserver.completion_);
-        frameDiscardGuard.commit();
         captureFrameGraphTrace(graph, impl_->lastSceneRuntimeCustomGraphFrameReport);
         impl_->lastSceneRuntimeCustomGraphFrameReport.success = true;
         impl_->lastSceneRuntimeCustomGraphFrameReport.renderGraphFrameUsed = true;
@@ -908,7 +862,40 @@ renderer::RendererResult RenderSystem::renderGraphFrame(
     return rendererResult(true, "");
 }
 
+void RenderSystem::executeFrameGraph(const rhi::AcquiredFrame& frame,
+    render_graph::FrameGraph& graph,
+    const render_graph::CompiledFrameGraph& compiled)
+{
+    if (!valid() || !impl_->swapchain || !sameFrame(frame, impl_->currentFrame))
+        throw std::runtime_error("PLATFORM-FRAME-NOT-ACQUIRED");
+    if (impl_->currentFramePresentationCompletion)
+        throw std::runtime_error("PLATFORM-FRAME-ALREADY-SUBMITTED");
+    AcquiredFrameSubmission submission(
+        *impl_->swapchain, impl_->currentFrame, frame, impl_->currentFramePresentationCompletion);
+    submission.executeGraph(graph, compiled);
+}
+
+rhi::FrameDiscardResult RenderSystem::discardFrame(const rhi::AcquiredFrame& frame)
+{
+    if (!valid() || !impl_->swapchain || !sameFrame(frame, impl_->currentFrame))
+        return rhi::makeFrameDiscardFailureResult(
+            "PLATFORM-FRAME-NOT-ACQUIRED", frame.frameSerial, frame.frameIndex);
+    if (impl_->currentFramePresentationCompletion)
+        return rhi::makeFrameDiscardFailureResult(
+            "PLATFORM-FRAME-ALREADY-SUBMITTED", frame.frameSerial, frame.frameIndex);
+    const auto result = impl_->swapchain->discardFrame(frame);
+    if (result.success)
+        impl_->currentFrame = {};
+    return result;
+}
+
 rhi::PresentResult RenderSystem::presentFrame(const rhi::AcquiredFrame& frame)
+{
+    return presentFrame(frame, {});
+}
+
+rhi::PresentResult RenderSystem::presentFrame(
+    const rhi::AcquiredFrame& frame, const rhi::FramePresentationCompletion& completion)
 {
     if (!valid() || !impl_->swapchain) {
         return rhi::makePresentFailureResult(
@@ -918,17 +905,11 @@ rhi::PresentResult RenderSystem::presentFrame(const rhi::AcquiredFrame& frame)
         return rhi::makePresentFailureResult(
             "present failure: frame is not presentable", frame.frameSerial, frame.frameIndex);
     }
-    auto presented = impl_->swapchain->present(frame, {impl_->currentFramePresentationCompletion});
+    auto presented = AcquiredFrameSubmission::presentFrame(*impl_->swapchain,
+        impl_->currentFrame,
+        impl_->currentFramePresentationCompletion,
+        completion);
     if (!presented.success) {
-        if (!(presented.recoverable && presented.swapchainRebuildRequired)) {
-            const auto discarded = impl_->swapchain->discardFrame(frame);
-            if (!discarded.success && !discarded.diagnostics.empty()) {
-                presented.diagnostics += "; frame discard after present failure failed: ";
-                presented.diagnostics += discarded.diagnostics;
-            }
-        }
-        impl_->currentFrame = {};
-        impl_->currentFramePresentationCompletion.reset();
         presented.diagnostics = "present failure: " + presented.diagnostics;
         return presented;
     }
@@ -942,8 +923,6 @@ rhi::PresentResult RenderSystem::presentFrame(const rhi::AcquiredFrame& frame)
         impl_->sceneRuntimeCustomGraphPendingPresent = false;
         impl_->sceneRuntimeCustomGraphPendingPresentSerial = 0u;
     }
-    impl_->currentFrame = {};
-    impl_->currentFramePresentationCompletion.reset();
     return presented;
 }
 

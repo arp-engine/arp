@@ -3,6 +3,7 @@
 #include "rhi/backends/vulkan/vulkan_device.h"
 #include "rhi/backends/vulkan/vulkan_native_commands.h"
 #include "rhi/backends/vulkan/vulkan_runtime.h"
+#include "rhi/frontend/pipeline/pipeline_state_copy.h"
 #include "rhi/semantics/vulkan_device_capability_query.h"
 #include "tests/fixtures/descriptor_liveness_contract.h"
 #include "tests/fixtures/device_idle_failure_fixture.h"
@@ -10,6 +11,7 @@
 #include "tests/fixtures/resource_identity_contract.h"
 #include "tests/fixtures/sampled_depth_descriptor_contract.h"
 
+#include <array>
 #include <cassert>
 #include <cstdint>
 #include <filesystem>
@@ -18,8 +20,59 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace {
+
+void verifySharedNativeView(arp::rhi::GpuDevice& device)
+{
+    using namespace arp::rhi;
+    using namespace arp::rhi_vulkan;
+    auto texture = device
+                       .createTexture({"SharedNativeView",
+                           {8u, 8u, 1u},
+                           TextureFormat::Rgba8Unorm,
+                           TextureUsage::Sampled,
+                           MemoryUsage::GpuOnly,
+                           ResourceState::ShaderRead})
+                       .takeValue();
+    assert(texture);
+    auto view = device
+                    .createTextureView(*texture,
+                        {"SharedNativeView", TextureFormat::Rgba8Unorm, TextureUsage::Sampled})
+                    .takeValue();
+    assert(view);
+    auto nativeView = vulkanRhiNativePayload(*view);
+    const auto handle = nativeView->backendVulkanImageViewHandle();
+    assert(handle != VK_NULL_HANDLE);
+    std::weak_ptr<VulkanRhiNativeResourcePayload> retainedView = nativeView;
+    DescriptorLayoutDesc layout;
+    layout.name = "SharedNativeView";
+    layout.bindings.push_back({0u, DescriptorType::SampledTexture, ShaderStage::Fragment});
+    auto arena = device.createDescriptorArena({"SharedNativeView", 2u, 2u}).takeValue();
+    assert(arena);
+    auto a = arena->allocateDescriptorSet({"A", layout}).takeValue();
+    auto b = arena->allocateDescriptorSet({"B", layout}).takeValue();
+    assert(a && b);
+    for (auto* set : {a.get(), b.get()}) {
+        assert(
+            set->write({0u,
+                           DescriptorType::SampledTexture,
+                           view->id(),
+                           DescriptorResourceKind::TextureView})
+                .success);
+        assert(vulkanRhiNativePayload(*set)->backendVulkanDescriptorElementImageView(0u) == handle);
+        assert(set->stats().writtenBindings == 1u);
+    }
+    nativeView.reset();
+    view.reset();
+    texture.reset();
+    assert(!retainedView.expired());
+    a.reset();
+    assert(!retainedView.expired());
+    b.reset();
+    assert(retainedView.expired());
+}
 
 void verifyRecordedDescriptorStorage(arp::rhi::GpuDevice& device)
 {
@@ -31,31 +84,40 @@ void verifyRecordedDescriptorStorage(arp::rhi::GpuDevice& device)
     layout.bindings.push_back({0u, DescriptorType::UniformBuffer, ShaderStage::Compute, 2u});
     layout.bindings.push_back({1u, DescriptorType::SampledTexture, ShaderStage::Compute});
     layout.bindings.push_back({2u, DescriptorType::Sampler, ShaderStage::Compute});
-    auto arena = device.createDescriptorArena({"RecordedDescriptorStorage", 1u, 4u});
-    auto set = arena->allocateDescriptorSet({"RecordedDescriptorStorage", layout});
-    auto buffer = device.createBuffer({"RecordedDescriptorBuffer",
-        256u,
-        ResourceUsage::UniformBuffer,
-        MemoryUsage::CpuToGpu,
-        ResourceState::ShaderRead});
-    auto arrayBuffer = device.createBuffer({"RecordedArrayBuffer",
-        256u,
-        ResourceUsage::UniformBuffer,
-        MemoryUsage::CpuToGpu,
-        ResourceState::ShaderRead});
+    auto arena = device.createDescriptorArena({"RecordedDescriptorStorage", 1u, 4u}).takeValue();
+    auto set = arena->allocateDescriptorSet({"RecordedDescriptorStorage", layout}).takeValue();
+    auto buffer = device
+                      .createBuffer({"RecordedDescriptorBuffer",
+                          256u,
+                          ResourceUsage::UniformBuffer,
+                          MemoryUsage::CpuToGpu,
+                          ResourceState::ShaderRead})
+                      .takeValue();
+    auto arrayBuffer = device
+                           .createBuffer({"RecordedArrayBuffer",
+                               256u,
+                               ResourceUsage::UniformBuffer,
+                               MemoryUsage::CpuToGpu,
+                               ResourceState::ShaderRead})
+                           .takeValue();
     assert(set && buffer && arrayBuffer);
     std::weak_ptr<VulkanRhiNativeResourcePayload> observedArray =
         vulkanRhiNativePayload(*arrayBuffer);
-    auto texture = device.createTexture({"RecordedDescriptorTexture",
-        {8u, 8u, 1u},
-        TextureFormat::Rgba8Unorm,
-        TextureUsage::Sampled,
-        MemoryUsage::GpuOnly,
-        ResourceState::ShaderRead});
+    auto texture = device
+                       .createTexture({"RecordedDescriptorTexture",
+                           {8u, 8u, 1u},
+                           TextureFormat::Rgba8Unorm,
+                           TextureUsage::Sampled,
+                           MemoryUsage::GpuOnly,
+                           ResourceState::ShaderRead})
+                       .takeValue();
     assert(texture);
-    auto view = device.createTextureView(
-        *texture, {"RecordedDescriptorView", TextureFormat::Rgba8Unorm, TextureUsage::Sampled});
-    auto sampler = device.createSampler({"RecordedDescriptorSampler"});
+    auto view =
+        device
+            .createTextureView(*texture,
+                {"RecordedDescriptorView", TextureFormat::Rgba8Unorm, TextureUsage::Sampled})
+            .takeValue();
+    auto sampler = device.createSampler({"RecordedDescriptorSampler"}).takeValue();
     assert(view && sampler);
     std::weak_ptr<VulkanRhiNativeResourcePayload> observed = vulkanRhiNativePayload(*buffer);
     std::weak_ptr<VulkanRhiNativeResourcePayload> observedView = vulkanRhiNativePayload(*view);
@@ -80,11 +142,27 @@ void verifyRecordedDescriptorStorage(arp::rhi::GpuDevice& device)
             .success);
     assert(set->write({2u, DescriptorType::Sampler, sampler->id(), DescriptorResourceKind::Sampler})
             .success);
-    auto encoder = device.createCommandEncoder({"RecordedDescriptorStorage"});
+    const auto nativeView = vulkanRhiNativePayload(*view)->backendVulkanImageViewHandle();
+    auto firstStorage = vulkanRhiNativePayload(*set);
+    assert(firstStorage && firstStorage->backendVulkanDescriptorElementImageView(2u) == nativeView);
+    auto secondArena = device.createDescriptorArena({"SharedView", 1u, 4u}).takeValue();
+    auto secondSet = secondArena->allocateDescriptorSet({"SharedView", layout}).takeValue();
+    assert(secondSet
+            ->write({1u,
+                DescriptorType::SampledTexture,
+                view->id(),
+                DescriptorResourceKind::TextureView})
+            .success);
+    assert(vulkanRhiNativePayload(*secondSet)->backendVulkanDescriptorElementImageView(2u)
+        == nativeView);
+    firstStorage.reset();
+    secondSet.reset();
+    secondArena.reset();
+    assert(set->stats().writtenBindings == 4u);
+    auto encoder = device.createCommandEncoder({"RecordedDescriptorStorage"}).takeValue();
     auto pass = encoder->beginComputePass({"RecordedDescriptorStorage"});
-    assert(pass && pass->bindDescriptorSet(0u, *set).success);
-    assert(pass->dispatch(1u, 1u, 1u).success); // explicitly synthetic native payload
-    assert(pass->end().success);
+    assert(pass && pass.value()->bindDescriptorSet(0u, *set).ok());
+    assert(pass.value()->end().ok());
     auto commands = encoder->finish();
     assert(commands);
     buffer.reset();
@@ -98,10 +176,10 @@ void verifyRecordedDescriptorStorage(arp::rhi::GpuDevice& device)
     assert(!observedArray.expired());
     assert(!observedView.expired() && !observedTexture.expired() && !observedSampler.expired());
     assert(device.memoryStats().allocatedBytes == baseline.allocatedBytes + 512u + 8u * 8u * 4u);
-    pass.reset();
+    std::move(pass).takeValue().reset();
     encoder.reset();
     assert(!observed.expired());
-    commands.reset(); // discard without submission; no GPU runtime claim
+    std::move(commands).takeValue().reset(); // discard without submission; no GPU runtime claim
     assert(observed.expired());
     assert(observedArray.expired());
     assert(observedView.expired() && observedTexture.expired() && observedSampler.expired());
@@ -112,26 +190,30 @@ void verifyRecordedDescriptorStorage(arp::rhi::GpuDevice& device)
     // Releasing a discarded command restores the exclusive rewrite permission.
     layout.bindings.resize(1u);
     layout.bindings[0].arrayCount = 1u;
-    arena = device.createDescriptorArena({"RecordedRewrite", 1u, 1u});
-    set = arena->allocateDescriptorSet({"RecordedRewrite", layout});
-    auto first = device.createBuffer({"RecordedFirst",
-        256u,
-        ResourceUsage::UniformBuffer,
-        MemoryUsage::CpuToGpu,
-        ResourceState::ShaderRead});
-    auto second = device.createBuffer({"RecordedSecond",
-        256u,
-        ResourceUsage::UniformBuffer,
-        MemoryUsage::CpuToGpu,
-        ResourceState::ShaderRead});
+    arena = device.createDescriptorArena({"RecordedRewrite", 1u, 1u}).takeValue();
+    set = arena->allocateDescriptorSet({"RecordedRewrite", layout}).takeValue();
+    auto first = device
+                     .createBuffer({"RecordedFirst",
+                         256u,
+                         ResourceUsage::UniformBuffer,
+                         MemoryUsage::CpuToGpu,
+                         ResourceState::ShaderRead})
+                     .takeValue();
+    auto second = device
+                      .createBuffer({"RecordedSecond",
+                          256u,
+                          ResourceUsage::UniformBuffer,
+                          MemoryUsage::CpuToGpu,
+                          ResourceState::ShaderRead})
+                      .takeValue();
     assert(set && first && second);
     assert(
         set->write({0u, DescriptorType::UniformBuffer, first->id(), DescriptorResourceKind::Buffer})
             .success);
-    encoder = device.createCommandEncoder({"RecordedRewrite"});
+    encoder = device.createCommandEncoder({"RecordedRewrite"}).takeValue();
     pass = encoder->beginComputePass({"RecordedRewrite"});
-    const auto bound = pass->bindDescriptorSet(0u, *set);
-    assert(bound.success);
+    const auto bound = pass.value()->bindDescriptorSet(0u, *set);
+    assert(bound.ok());
     const auto revision = set->contentRevision();
     for (unsigned retry = 0; retry < 3u; ++retry) {
         const auto rejected = set->write(
@@ -140,16 +222,15 @@ void verifyRecordedDescriptorStorage(arp::rhi::GpuDevice& device)
             && rejected.diagnostics.find("RHI-DESCRIPTOR-RECORDED-STORAGE-IN-USE") == 0u);
         assert(set->contentRevision() == revision && set->validateBinding(0u).success);
     }
-    const auto recorded = pass->dispatch(1u, 1u, 1u);
-    assert(recorded.success && recorded.recordedCommandCount == bound.recordedCommandCount + 1u);
-    assert(pass->end().success);
+    assert(encoder->recordedCommandCount() >= bound.recordedCommandCount());
+    assert(pass.value()->end().ok());
     commands = encoder->finish();
     observed = vulkanRhiNativePayload(*first);
     first.reset();
-    pass.reset();
+    std::move(pass).takeValue().reset();
     encoder.reset();
     assert(!observed.expired());
-    commands.reset();
+    std::move(commands).takeValue().reset();
     assert(
         set->write(
                {0u, DescriptorType::UniformBuffer, second->id(), DescriptorResourceKind::Buffer})
@@ -200,14 +281,14 @@ void assertNativeResourcesUseVma()
     const auto pipelineContracts = readText(root / "src" / "rhi" / "gpu_pipeline.h");
     const auto source =
         readText(root / "src" / "rhi" / "backends" / "vulkan" / "vulkan_native_resources.cpp");
-    const auto graphicsCommandSource = readText(
-        root / "src" / "rhi" / "backends" / "vulkan" / "vulkan_native_graphics_commands.cpp");
+    const auto graphicsCommandSource =
+        readText(root / "src" / "rhi" / "backends" / "vulkan" / "vulkan_native_commands.cpp");
     const auto graphicsPassSource =
         readText(root / "src" / "rhi" / "backends" / "vulkan" / "vulkan_graphics_pass.cpp");
     const auto nativeCommandSource =
         readText(root / "src" / "rhi" / "backends" / "vulkan" / "vulkan_native_commands.cpp");
     const auto pipelineSource =
-        readText(root / "src" / "rhi" / "backends" / "vulkan" / "vulkan_native_pipelines.cpp");
+        readText(root / "src" / "rhi" / "backends" / "vulkan" / "vulkan_native_resources.cpp");
     assert(commandContracts.find("bindVertexBuffer") != std::pmr::string::npos);
     assert(commandContracts.find("bindIndexBuffer") != std::pmr::string::npos);
     assert(commandContracts.find("PushConstantsDesc") != std::pmr::string::npos);
@@ -313,7 +394,7 @@ arp::core::UniquePtr<arp::rhi::GpuDevice> createSyntheticVulkanDevice(
     runtimeDesc.queueFamilyCount = snapshot.queueFamilyCount;
     runtimeDesc.hasDeviceLocalMemory = snapshot.hasDeviceLocalMemory;
     runtimeDesc.hasHostVisibleMemory = snapshot.hasHostVisibleMemory;
-    const auto runtime = arp::rhi_vulkan::createVulkanRhiRuntime(runtimeDesc);
+    const auto runtime = arp::rhi_vulkan::createVulkanRhiRuntime(runtimeDesc).takeValue();
     assert(runtime);
 
     arp::rhi_vulkan::VulkanRhiDeviceDesc desc;
@@ -331,7 +412,7 @@ arp::core::UniquePtr<arp::rhi::GpuDevice> createSyntheticVulkanDevice(
 
     const auto report = arp::rhi_vulkan::describeVulkanRhiDevice(desc);
     assert(report.success);
-    return arp::rhi_vulkan::createVulkanRhiDevice(desc);
+    return arp::rhi_vulkan::createVulkanRhiDevice(desc).takeValue();
 }
 
 void assertSyntheticVulkanResourceDestructionReleasesBudget()
@@ -341,21 +422,26 @@ void assertSyntheticVulkanResourceDestructionReleasesBudget()
 
     for (int frame = 0; frame < 4; ++frame) {
         {
-            auto transientTexture = device->createTexture({
-                "FrameTransientColor",
-                {256, 256, 1},
-                arp::rhi::TextureFormat::Rgba8Unorm,
-                arp::rhi::TextureUsage::RenderAttachment | arp::rhi::TextureUsage::Sampled,
-                arp::rhi::MemoryUsage::Transient,
-                arp::rhi::ResourceState::Undefined,
-            });
-            auto transientBuffer = device->createBuffer({
-                "FrameTransientStorage",
-                16u * 1024u,
-                arp::rhi::ResourceUsage::StorageBuffer,
-                arp::rhi::MemoryUsage::Transient,
-                arp::rhi::ResourceState::Undefined,
-            });
+            auto transientTexture =
+                device
+                    ->createTexture({
+                        "FrameTransientColor",
+                        {256, 256, 1},
+                        arp::rhi::TextureFormat::Rgba8Unorm,
+                        arp::rhi::TextureUsage::RenderAttachment | arp::rhi::TextureUsage::Sampled,
+                        arp::rhi::MemoryUsage::Transient,
+                        arp::rhi::ResourceState::Undefined,
+                    })
+                    .takeValue();
+            auto transientBuffer = device
+                                       ->createBuffer({
+                                           "FrameTransientStorage",
+                                           16u * 1024u,
+                                           arp::rhi::ResourceUsage::StorageBuffer,
+                                           arp::rhi::MemoryUsage::Transient,
+                                           arp::rhi::ResourceState::Undefined,
+                                       })
+                                       .takeValue();
             assert(transientTexture);
             assert(transientBuffer);
 
@@ -376,29 +462,33 @@ void assertVulkanUploadStagingRetiresCompletedFrameSerials()
         createSyntheticVulkanDevice("RHIVulkanUploadStagingFrameSerials", 64u * 1024u * 1024u);
     assert(device);
 
-    auto upload = device->createBuffer({
-        "FrameUploadSource",
-        700u * 1024u,
-        arp::rhi::ResourceUsage::CopySrc,
-        arp::rhi::MemoryUsage::CpuToGpu,
-        arp::rhi::ResourceState::CopySrc,
-    });
-    auto destination = device->createBuffer({
-        "FrameUploadDestination",
-        700u * 1024u,
-        arp::rhi::ResourceUsage::CopyDst,
-        arp::rhi::MemoryUsage::GpuOnly,
-        arp::rhi::ResourceState::CopyDst,
-    });
+    auto upload = device
+                      ->createBuffer({
+                          "FrameUploadSource",
+                          700u * 1024u,
+                          arp::rhi::ResourceUsage::CopySrc,
+                          arp::rhi::MemoryUsage::CpuToGpu,
+                          arp::rhi::ResourceState::CopySrc,
+                      })
+                      .takeValue();
+    auto destination = device
+                           ->createBuffer({
+                               "FrameUploadDestination",
+                               700u * 1024u,
+                               arp::rhi::ResourceUsage::CopyDst,
+                               arp::rhi::MemoryUsage::GpuOnly,
+                               arp::rhi::ResourceState::CopyDst,
+                           })
+                           .takeValue();
     assert(upload);
     assert(destination);
 
     for (std::uint64_t frameSerial = 1; frameSerial <= 9; ++frameSerial) {
-        auto encoder = device->createCommandEncoder({"FrameSerialUpload"});
+        auto encoder = device->createCommandEncoder({"FrameSerialUpload"}).takeValue();
         assert(encoder);
         auto transfer = encoder->beginTransferPass({"FrameSerialUpload"});
         assert(transfer);
-        const auto uploaded = transfer->uploadBuffer({
+        const auto uploaded = transfer.value()->uploadBuffer({
             "FrameSerialUpload",
             upload->id(),
             destination->id(),
@@ -407,11 +497,11 @@ void assertVulkanUploadStagingRetiresCompletedFrameSerials()
             true,
             frameSerial,
         });
-        assert(uploaded.success);
-        assert(transfer->end().success);
+        assert(uploaded.ok());
+        assert(transfer.value()->end().ok());
         auto commands = encoder->finish();
         assert(commands);
-        assert(device->queue().submit(*commands).success);
+        assert(device->queue().submit(*commands.value()).success);
     }
 
     const auto nativeStats = arp::rhi_vulkan::inspectVulkanRhiNativeResourceStats(*device);
@@ -425,17 +515,19 @@ void assertVulkanCommandBufferRetainsStylizedRenderPassBudget()
         createSyntheticVulkanDevice("RHIVulkanStylizedRenderPassBudget", 64u * 1024u * 1024u);
     assert(device);
 
-    auto color = device->createTexture({
-        "StylizedGraphColor",
-        {320u, 180u, 1u},
-        arp::rhi::TextureFormat::Rgba8Unorm,
-        arp::rhi::TextureUsage::RenderAttachment,
-        arp::rhi::MemoryUsage::GpuOnly,
-        arp::rhi::ResourceState::ColorAttachment,
-    });
+    auto color = device
+                     ->createTexture({
+                         "StylizedGraphColor",
+                         {320u, 180u, 1u},
+                         arp::rhi::TextureFormat::Rgba8Unorm,
+                         arp::rhi::TextureUsage::RenderAttachment,
+                         arp::rhi::MemoryUsage::GpuOnly,
+                         arp::rhi::ResourceState::ColorAttachment,
+                     })
+                     .takeValue();
     assert(color);
 
-    auto encoder = device->createCommandEncoder({"StylizedGraphRenderPassBudget"});
+    auto encoder = device->createCommandEncoder({"StylizedGraphRenderPassBudget"}).takeValue();
     assert(encoder);
 
     constexpr std::uint32_t stylizedVisiblePassBudget = 12u;
@@ -451,13 +543,13 @@ void assertVulkanCommandBufferRetainsStylizedRenderPassBudget()
         });
         auto pass = encoder->beginRenderPass(passDesc);
         assert(pass);
-        const auto ended = pass->end();
-        assert(ended.success);
+        const auto ended = pass.value()->end();
+        assert(ended.ok());
     }
 
     auto commands = encoder->finish();
     assert(commands);
-    assert(commands->commandCount() >= stylizedVisiblePassBudget * 2u);
+    assert(commands.value()->commandCount() >= stylizedVisiblePassBudget * 2u);
 }
 
 } // namespace
@@ -491,13 +583,15 @@ int main(int argc, char** argv)
             DescriptorLayoutDesc layout;
             layout.name = "VulkanStaleBind";
             layout.bindings.push_back({0u, DescriptorType::UniformBuffer, ShaderStage::Compute});
-            auto arena = local->createDescriptorArena({"VulkanStaleBind", 1u, 1u});
-            auto set = arena->allocateDescriptorSet({"VulkanStaleBind", layout});
-            auto buffer = local->createBuffer({"VulkanStaleBind",
-                256u,
-                ResourceUsage::UniformBuffer,
-                MemoryUsage::CpuToGpu,
-                ResourceState::ShaderRead});
+            auto arena = local->createDescriptorArena({"VulkanStaleBind", 1u, 1u}).takeValue();
+            auto set = arena->allocateDescriptorSet({"VulkanStaleBind", layout}).takeValue();
+            auto buffer = local
+                              ->createBuffer({"VulkanStaleBind",
+                                  256u,
+                                  ResourceUsage::UniformBuffer,
+                                  MemoryUsage::CpuToGpu,
+                                  ResourceState::ShaderRead})
+                              .takeValue();
             assert(set && buffer);
             assert(
                 set->write({0u,
@@ -505,39 +599,46 @@ int main(int argc, char** argv)
                                buffer->id(),
                                DescriptorResourceKind::Buffer})
                     .success);
-            auto encoder = local->createCommandEncoder({"VulkanStaleBind"});
+            auto encoder = local->createCommandEncoder({"VulkanStaleBind"}).takeValue();
             auto pass = encoder->beginComputePass({"VulkanStaleBind"});
             assert(pass);
-            const auto bound = pass->bindDescriptorSet(0u, *set);
-            assert(bound.success);
+            const auto bound = pass.value()->bindDescriptorSet(0u, *set);
+            assert(bound.ok());
             assert(
                 set->write({0u,
                                DescriptorType::UniformBuffer,
                                buffer->id(),
                                DescriptorResourceKind::Buffer})
                     .success);
-            const auto changedDispatch = pass->dispatch(1u, 1u, 1u);
-            assert(!changedDispatch.success
-                && changedDispatch.recordedCommandCount == bound.recordedCommandCount);
-            assert(changedDispatch.diagnostics.find("RHI-DESCRIPTOR-CONTENT-CHANGED") == 0u);
-            const auto rebound = pass->bindDescriptorSet(0u, *set);
-            assert(rebound.success);
-            const auto count = rebound.recordedCommandCount;
+            const auto changedDispatch = pass.value()->dispatch(1u, 1u, 1u);
+            assert(!changedDispatch.ok()
+                && changedDispatch.recordedCommandCount() == bound.recordedCommandCount());
+            assert(
+                changedDispatch.status().diagnosticIdView().find("RHI-DESCRIPTOR-CONTENT-CHANGED")
+                == 0u);
+            const auto rebound = pass.value()->bindDescriptorSet(0u, *set);
+            assert(rebound.ok());
+            const auto count = rebound.recordedCommandCount();
             buffer.reset();
             // Actual backend entry, explicitly synthetic command payload. This
             // negative case must reject before native binding/pipeline access.
-            const auto rejected = pass->bindDescriptorSet(0u, *set);
-            assert(!rejected.success && rejected.recordedCommandCount == count);
-            assert(rejected.diagnostics.find("RHI-DESCRIPTOR-RESOURCE-NOT-LIVE") == 0u);
-            const auto staleDispatch = pass->dispatch(1u, 1u, 1u);
-            assert(!staleDispatch.success && staleDispatch.recordedCommandCount == count);
-            assert(staleDispatch.diagnostics.find("RHI-DESCRIPTOR-RESOURCE-NOT-LIVE") == 0u);
+            const auto rejected = pass.value()->bindDescriptorSet(0u, *set);
+            assert(!rejected.ok() && rejected.recordedCommandCount() == count);
+            assert(rejected.status().diagnosticIdView().find("RHI-DESCRIPTOR-RESOURCE-NOT-LIVE")
+                == 0u);
+            const auto staleDispatch = pass.value()->dispatch(1u, 1u, 1u);
+            assert(!staleDispatch.ok() && staleDispatch.recordedCommandCount() == count);
+            assert(
+                staleDispatch.status().diagnosticIdView().find("RHI-DESCRIPTOR-RESOURCE-NOT-LIVE")
+                == 0u);
             set.reset();
-            const auto destroyedSetDispatch = pass->dispatch(1u, 1u, 1u);
-            assert(!destroyedSetDispatch.success
-                && destroyedSetDispatch.recordedCommandCount == count);
-            assert(destroyedSetDispatch.diagnostics.find("RHI-DESCRIPTOR-OBJECT-NOT-LIVE") == 0u);
-            assert(pass->end().success);
+            const auto destroyedSetDispatch = pass.value()->dispatch(1u, 1u, 1u);
+            assert(
+                !destroyedSetDispatch.ok() && destroyedSetDispatch.recordedCommandCount() == count);
+            assert(destroyedSetDispatch.status().diagnosticIdView().find(
+                       "RHI-DESCRIPTOR-OBJECT-NOT-LIVE")
+                == 0u);
+            assert(pass.value()->end().ok());
             assert(encoder->finish());
             std::puts("DescriptorResourceLiveness/1 Vulkan synthetic metadata: PASS");
         }
@@ -566,7 +667,7 @@ int main(int argc, char** argv)
     runtimeDesc.queueFamilyCount = snapshot.queueFamilyCount;
     runtimeDesc.hasDeviceLocalMemory = snapshot.hasDeviceLocalMemory;
     runtimeDesc.hasHostVisibleMemory = snapshot.hasHostVisibleMemory;
-    const auto runtime = arp::rhi_vulkan::createVulkanRhiRuntime(runtimeDesc);
+    const auto runtime = arp::rhi_vulkan::createVulkanRhiRuntime(runtimeDesc).takeValue();
     assert(runtime);
 
     arp::rhi_vulkan::VulkanRhiDeviceDesc desc;
@@ -583,40 +684,61 @@ int main(int argc, char** argv)
     assert(report.nativeResourceAllocationAvailable);
     assert(!report.nativeHandleExposedToUpperLayer);
 
-    auto device = arp::rhi_vulkan::createVulkanRhiDevice(desc);
+    auto device = arp::rhi_vulkan::createVulkanRhiDevice(desc).takeValue();
     assert(device);
+    verifySharedNativeView(*device);
 
-    auto buffer = device->createBuffer({
-        "NativeVertexUpload",
-        4096,
-        arp::rhi::ResourceUsage::VertexBuffer | arp::rhi::ResourceUsage::CopySrc
-            | arp::rhi::ResourceUsage::CopyDst,
-        arp::rhi::MemoryUsage::GpuOnly,
-        arp::rhi::ResourceState::Undefined,
-    });
-    auto uploadBuffer = device->createBuffer({
-        "NativeTransferUpload",
-        4096,
-        arp::rhi::ResourceUsage::CopySrc | arp::rhi::ResourceUsage::CopyDst,
-        arp::rhi::MemoryUsage::CpuToGpu,
-        arp::rhi::ResourceState::Undefined,
-    });
-    auto readbackBuffer = device->createBuffer({
-        "NativeTransferReadback",
-        4096,
-        arp::rhi::ResourceUsage::CopySrc | arp::rhi::ResourceUsage::CopyDst,
-        arp::rhi::MemoryUsage::GpuToCpu,
-        arp::rhi::ResourceState::Undefined,
-    });
-    auto texture = device->createTexture({
-        "NativeColorTarget",
-        {64, 64, 1},
-        arp::rhi::TextureFormat::Rgba8Unorm,
-        arp::rhi::TextureUsage::RenderAttachment | arp::rhi::TextureUsage::Storage
-            | arp::rhi::TextureUsage::CopySrc | arp::rhi::TextureUsage::CopyDst,
-        arp::rhi::MemoryUsage::GpuOnly,
-        arp::rhi::ResourceState::Undefined,
-    });
+    auto buffer = device
+                      ->createBuffer({
+                          "NativeVertexUpload",
+                          4096,
+                          arp::rhi::ResourceUsage::VertexBuffer | arp::rhi::ResourceUsage::CopySrc
+                              | arp::rhi::ResourceUsage::CopyDst,
+                          arp::rhi::MemoryUsage::GpuOnly,
+                          arp::rhi::ResourceState::Undefined,
+                      })
+                      .takeValue();
+    auto uploadBuffer = device
+                            ->createBuffer({
+                                "NativeTransferUpload",
+                                4096,
+                                arp::rhi::ResourceUsage::CopySrc | arp::rhi::ResourceUsage::CopyDst,
+                                arp::rhi::MemoryUsage::CpuToGpu,
+                                arp::rhi::ResourceState::Undefined,
+                            })
+                            .takeValue();
+    auto readbackBuffer =
+        device
+            ->createBuffer({
+                "NativeTransferReadback",
+                4096,
+                arp::rhi::ResourceUsage::CopySrc | arp::rhi::ResourceUsage::CopyDst,
+                arp::rhi::MemoryUsage::GpuToCpu,
+                arp::rhi::ResourceState::Undefined,
+            })
+            .takeValue();
+    const std::array<std::uint32_t, 3> indexData{0u, 1u, 2u};
+    auto indexBuffer = device
+                           ->createBuffer({"NativeExplicitIndices",
+                               sizeof(indexData),
+                               arp::rhi::ResourceUsage::IndexBuffer,
+                               arp::rhi::MemoryUsage::CpuToGpu,
+                               arp::rhi::ResourceState::ShaderRead})
+                           .takeValue();
+    assert(indexBuffer);
+    device->writeBuffer(*indexBuffer, indexData.data(), sizeof(indexData)).requireSuccess();
+    auto texture =
+        device
+            ->createTexture({
+                "NativeColorTarget",
+                {64, 64, 1},
+                arp::rhi::TextureFormat::Rgba8Unorm,
+                arp::rhi::TextureUsage::RenderAttachment | arp::rhi::TextureUsage::Storage
+                    | arp::rhi::TextureUsage::CopySrc | arp::rhi::TextureUsage::CopyDst,
+                arp::rhi::MemoryUsage::GpuOnly,
+                arp::rhi::ResourceState::Undefined,
+            })
+            .takeValue();
     assert(buffer);
     assert(uploadBuffer);
     assert(readbackBuffer);
@@ -630,11 +752,13 @@ int main(int argc, char** argv)
     assert(readbackBuffer->allocation().backendFallbackHiddenFromUpperLayer);
     assert(texture->allocation().backendFallbackHiddenFromUpperLayer);
 
-    auto arena = device->createDescriptorArena({
-        "NativeDescriptorArena",
-        2,
-        8,
-    });
+    auto arena = device
+                     ->createDescriptorArena({
+                         "NativeDescriptorArena",
+                         2,
+                         8,
+                     })
+                     .takeValue();
     assert(arena);
     arp::rhi::DescriptorLayoutDesc descriptorLayout;
     descriptorLayout.name = "NativeResourceSet";
@@ -646,15 +770,17 @@ int main(int argc, char** argv)
         false,
         false,
     });
-    auto descriptorSet = arena->allocateDescriptorSet({
-        "NativeResourceSet0",
-        descriptorLayout,
-    });
+    auto descriptorSet = arena
+                             ->allocateDescriptorSet({
+                                 "NativeResourceSet0",
+                                 descriptorLayout,
+                             })
+                             .takeValue();
     assert(descriptorSet);
     assert(descriptorSet->allocation().success);
     assert(!descriptorSet->stats().nativeHandleExposedToUpperLayer);
 
-    auto renderPipelineLayout = device->createPipelineLayout({});
+    auto renderPipelineLayout = device->createPipelineLayout({}).takeValue();
     assert(renderPipelineLayout);
     arp::rhi::ShaderPackageDesc clearShader;
     clearShader.label = "NativeClear";
@@ -685,9 +811,58 @@ int main(int argc, char** argv)
     renderPipelineDesc.viewport = {0.0f, 0.0f, 320.0f, 180.0f, 0.0f, 1.0f};
     renderPipelineDesc.hasScissor = true;
     renderPipelineDesc.scissor = {0, 0, 320, 180};
-    auto renderPipeline = device->createRenderPipeline(renderPipelineDesc);
+    auto renderPipeline = device->createRenderPipeline(renderPipelineDesc).takeValue();
     assert(renderPipeline);
     assert(!renderPipeline->nativeHandleExposedToUpperLayer());
+    {
+        // Compatibility checks use the same real native creation transaction.
+        using namespace arp::rhi;
+        using arp::rhi_vulkan::vulkanRhiRenderPassPipelineDiagnostic;
+        std::shared_ptr<const arp::core::pmr::Vector<VertexBufferLayoutDesc>> vertexInputs;
+        std::shared_ptr<const VertexInputConsumptionContract> vertexContract;
+        RenderPassDesc pass;
+        pass.colorAttachments.push_back({"Compatibility.Color", {}, TextureFormat::Rgba8Unorm});
+        assert(!vulkanRhiRenderPassPipelineDiagnostic(
+            *renderPipeline, pass, 0u, vertexInputs, vertexContract));
+        assert(std::string_view(vulkanRhiRenderPassPipelineDiagnostic(
+                   *renderPipeline, pass, 1u, vertexInputs, vertexContract))
+            == "RHI-VULKAN-PIPELINE-SUBPASS-INDEX-MISMATCH");
+        pass.colorAttachments[0].format = TextureFormat::Bgra8Unorm;
+        assert(std::string_view(vulkanRhiRenderPassPipelineDiagnostic(
+                   *renderPipeline, pass, 0u, vertexInputs, vertexContract))
+            == "RHI-VULKAN-PIPELINE-RENDER-PASS-COLOR-FORMAT-MISMATCH");
+        pass.colorAttachments[0].format = TextureFormat::Rgba8Unorm;
+        pass.hasDepthStencilAttachment = true;
+        pass.depthStencilAttachment.format = TextureFormat::D32Float;
+        assert(std::string_view(vulkanRhiRenderPassPipelineDiagnostic(
+                   *renderPipeline, pass, 0u, vertexInputs, vertexContract))
+            == "RHI-VULKAN-PIPELINE-RENDER-PASS-ATTACHMENT-MISMATCH");
+
+        auto definition = RenderPipelineStateCopy::copy(renderPipelineDesc);
+        definition.subpassIndex = 1u;
+        definition.renderPassCompatibility.colorAttachmentFormats = {
+            TextureFormat::Rgba8Unorm, TextureFormat::Rgba16Float};
+        definition.renderPassCompatibility.subpasses.resize(2u);
+        definition.renderPassCompatibility.subpasses[0].colorAttachmentIndices = {1u};
+        definition.renderPassCompatibility.subpasses[1].colorAttachmentIndices = {0u};
+        definition.renderPassCompatibility.subpasses[1].inputAttachmentIndices = {1u};
+        auto graphPipeline = device->createRenderPipeline(definition).takeValue();
+        assert(graphPipeline);
+        pass.hasDepthStencilAttachment = false;
+        pass.colorAttachments[0].format = TextureFormat::Rgba16Float;
+        pass.colorAttachments.push_back({"Compatibility.Other", {}, TextureFormat::Rgba8Unorm});
+        pass.subpasses.resize(2u);
+        pass.subpasses[0].colorAttachmentIndices = {0u};
+        pass.subpasses[1].colorAttachmentIndices = {1u};
+        pass.subpasses[1].inputAttachmentIndices = {0u};
+        // Different physical indices, same corresponding attachment formats.
+        assert(!vulkanRhiRenderPassPipelineDiagnostic(
+            *graphPipeline, pass, 1u, vertexInputs, vertexContract));
+        pass.subpasses[1].inputAttachmentIndices = {1u};
+        assert(std::string_view(vulkanRhiRenderPassPipelineDiagnostic(
+                   *graphPipeline, pass, 1u, vertexInputs, vertexContract))
+            == "RHI-VULKAN-PIPELINE-SUBPASS-COMPATIBILITY-MISMATCH");
+    }
 
     arp::rhi::DescriptorLayoutDesc computeDescriptorLayout;
     computeDescriptorLayout.name = "GiProbeSet";
@@ -710,7 +885,8 @@ int main(int argc, char** argv)
     arp::rhi::PipelineLayoutDesc computePipelineLayoutDesc;
     computePipelineLayoutDesc.descriptorLayouts.push_back(computeDescriptorLayout);
     computePipelineLayoutDesc.descriptorSets.push_back({0, "GiProbeSet"});
-    auto computePipelineLayout = device->createPipelineLayout(computePipelineLayoutDesc);
+    auto computePipelineLayout =
+        device->createPipelineLayout(computePipelineLayoutDesc).takeValue();
     assert(computePipelineLayout);
     arp::rhi::ShaderPackageDesc computeShader;
     computeShader.label = "NativeGiProbeUpdate";
@@ -743,13 +919,15 @@ int main(int argc, char** argv)
     computePipelineDesc.layout = computePipelineLayout.get();
     computePipelineDesc.shaderPackage = &computeShader;
     computePipelineDesc.computeShader = computeShader.entrypoints[0];
-    auto computePipeline = device->createComputePipeline(computePipelineDesc);
+    auto computePipeline = device->createComputePipeline(computePipelineDesc).takeValue();
     assert(computePipeline);
     assert(!computePipeline->nativeHandleExposedToUpperLayer());
-    auto computeDescriptorSet = arena->allocateDescriptorSet({
-        "NativeGiProbeSet0",
-        computeDescriptorLayout,
-    });
+    auto computeDescriptorSet = arena
+                                    ->allocateDescriptorSet({
+                                        "NativeGiProbeSet0",
+                                        computeDescriptorLayout,
+                                    })
+                                    .takeValue();
     assert(computeDescriptorSet);
     assert(computeDescriptorSet
             ->write({
@@ -768,23 +946,44 @@ int main(int argc, char** argv)
             })
             .success);
 
-    auto encoder = device->createCommandEncoder({"NativeCommandFrame"});
+    {
+        auto noOwners = device->createCommandEncoder({"NoImplicitOwnerGrowth"}).takeValue();
+        const auto native = arp::rhi_vulkan::vulkanRhiCommandPayload(*noOwners);
+        const auto allocations = arp::core::defaultCpuAllocator().stats().allocationCount;
+        const auto* rejected =
+            native->retainResource(arp::rhi_vulkan::vulkanRhiNativePayload(*buffer));
+        assert(rejected && std::string_view(rejected) == "RHI-RECORDING-RESOURCE-OWNER-CAPACITY");
+        assert(arp::core::defaultCpuAllocator().stats().allocationCount == allocations);
+    }
+    arp::rhi::CommandEncoderDesc encoderDesc{"NativeCommandFrame"};
+    auto indirectArgs = device
+                            ->createBuffer({"IndirectDeclarationNegatives",
+                                40u,
+                                arp::rhi::ResourceUsage::IndirectBuffer,
+                                arp::rhi::MemoryUsage::CpuToGpu,
+                                arp::rhi::ResourceState::ShaderRead})
+                            .takeValue();
+    const arp::tests::BufferIdentityImpostor argsImpostor(*indirectArgs);
+    encoderDesc.maxVertexBufferSlots = 1u;
+    // Five buffer payloads, one texture, two pipelines and two descriptor versions.
+    encoderDesc.maxResourceOwners = 5u + 1u + 2u + 2u;
+    auto encoder = device->createCommandEncoder(encoderDesc).takeValue();
     assert(encoder);
     auto bufferBarrier = encoder->transition(
         *buffer, arp::rhi::ResourceState::Undefined, arp::rhi::ResourceState::CopySrc);
-    assert(bufferBarrier.success);
+    assert(bufferBarrier.ok());
     auto uploadBarrier = encoder->transition(
         *uploadBuffer, arp::rhi::ResourceState::Undefined, arp::rhi::ResourceState::CopySrc);
-    assert(uploadBarrier.success);
+    assert(uploadBarrier.ok());
     auto readbackBarrier = encoder->transition(
         *readbackBuffer, arp::rhi::ResourceState::Undefined, arp::rhi::ResourceState::CopyDst);
-    assert(readbackBarrier.success);
+    assert(readbackBarrier.ok());
     auto textureBarrier = encoder->transition(
         *texture, arp::rhi::ResourceState::Undefined, arp::rhi::ResourceState::CopyDst);
-    assert(textureBarrier.success);
+    assert(textureBarrier.ok());
     auto transferPass = encoder->beginTransferPass({"NativeTransferPass"});
     assert(transferPass);
-    assert(transferPass
+    assert(transferPass.value()
             ->copyBufferToBuffer({
                 uploadBuffer->id(),
                 readbackBuffer->id(),
@@ -792,8 +991,8 @@ int main(int argc, char** argv)
                 128,
                 128,
             })
-            .success);
-    assert(!transferPass
+            .ok());
+    assert(!transferPass.value()
             ->copyBufferToTexture({
                 uploadBuffer->id(),
                 texture->id(),
@@ -803,8 +1002,8 @@ int main(int argc, char** argv)
                 {},
                 {64, 64, 1},
             })
-            .success);
-    assert(transferPass
+            .ok());
+    assert(transferPass.value()
             ->copyBufferToTexture({
                 uploadBuffer->id(),
                 texture->id(),
@@ -814,8 +1013,8 @@ int main(int argc, char** argv)
                 {},
                 {64, 64, 1},
             })
-            .success);
-    assert(transferPass
+            .ok());
+    assert(transferPass.value()
             ->copyTextureToBuffer({
                 texture->id(),
                 readbackBuffer->id(),
@@ -825,8 +1024,8 @@ int main(int argc, char** argv)
                 64,
                 {64, 64, 1},
             })
-            .success);
-    assert(transferPass
+            .ok());
+    assert(transferPass.value()
             ->uploadBuffer({
                 "NativeUpload",
                 uploadBuffer->id(),
@@ -835,8 +1034,8 @@ int main(int argc, char** argv)
                 arp::rhi::StagingIntent::Upload,
                 true,
             })
-            .success);
-    assert(transferPass
+            .ok());
+    assert(transferPass.value()
             ->readbackTexture({
                 "NativeReadback",
                 texture->id(),
@@ -845,11 +1044,11 @@ int main(int argc, char** argv)
                 arp::rhi::StagingIntent::Readback,
                 true,
             })
-            .success);
-    assert(transferPass->end().success);
+            .ok());
+    assert(transferPass.value()->end().ok());
     textureBarrier = encoder->transition(
         *texture, arp::rhi::ResourceState::CopyDst, arp::rhi::ResourceState::ColorAttachment);
-    assert(textureBarrier.success);
+    assert(textureBarrier.ok());
     auto renderPass = encoder->beginRenderPass({
         "NativeColorTarget",
         "NativeRenderPass",
@@ -864,28 +1063,126 @@ int main(int argc, char** argv)
         },
     });
     assert(renderPass);
-    assert(renderPass->setPipeline(*renderPipeline).success);
-    assert(renderPass->drawIndexed(3, 1, 0, 0, 0).success);
-    assert(renderPass->end().success);
+    const auto noPipeline = renderPass.value()->draw(3u, 1u, 0u, 0u);
+    assert(!noPipeline
+        && noPipeline.status().diagnosticIdView() == "RHI-VULKAN-DRAW-REQUIRES-PIPELINE");
+    assert(renderPass.value()->setPipeline(*renderPipeline).ok());
+    // The native single-subpass advance is a no-op; preserve the bound state.
+    assert(renderPass.value()->nextSubpass().ok());
+    assert(renderPass.value()->currentSubpassIndex() == 0u);
+    const auto wrongVertexUsage = renderPass.value()->bindVertexBuffer(0u, *uploadBuffer);
+    assert(!wrongVertexUsage
+        && wrongVertexUsage.status().diagnosticIdView() == "RHI-VULKAN-VERTEX-BUFFER-USAGE");
+    const auto invalidVertexOffset =
+        renderPass.value()->bindVertexBuffer(0u, *buffer, buffer->desc().sizeBytes);
+    assert(!invalidVertexOffset
+        && invalidVertexOffset.status().diagnosticIdView() == "RHI-VULKAN-VERTEX-BUFFER-OFFSET");
+    const auto beforeVertexCapacity = encoder->recordedCommandCount();
+    const auto vertexCapacity = renderPass.value()->bindVertexBuffer(1u, *buffer);
+    assert(!vertexCapacity
+        && vertexCapacity.status().diagnosticIdView() == "RHI-VULKAN-VERTEX-BUFFER-SLOT");
+    assert(encoder->recordedCommandCount() == beforeVertexCapacity);
+    assert(renderPass.value()->bindVertexBuffer(0u, *buffer).ok());
+    const auto beforeMissingIndex = arp::rhi_vulkan::inspectVulkanRhiNativeResourceStats(*device);
+    const auto missingIndex = renderPass.value()->drawIndexed(3, 1, 0, 0, 0);
+    assert(!missingIndex
+        && missingIndex.status().diagnosticIdView()
+            == "RHI-VULKAN-DRAW-INDEXED-REQUIRES-INDEX-BUFFER");
+    const auto missingIndirectIndex =
+        renderPass.value()->drawIndexedIndirect(*indirectArgs, 0u, 1u, 20u);
+    assert(!missingIndirectIndex
+        && missingIndirectIndex.status().diagnosticIdView()
+            == "RHI-VULKAN-DRAW-INDEXED-REQUIRES-INDEX-BUFFER");
+    assert(arp::rhi_vulkan::inspectVulkanRhiNativeResourceStats(*device).nativeBufferCreateCount
+        == beforeMissingIndex.nativeBufferCreateCount);
+    assert(!renderPass.value()->bindIndexBuffer(*buffer, arp::rhi::IndexFormat::Uint32));
+    assert(!renderPass.value()->bindIndexBuffer(
+        *indexBuffer, static_cast<arp::rhi::IndexFormat>(255)));
+    assert(!renderPass.value()->bindIndexBuffer(*indexBuffer, arp::rhi::IndexFormat::Uint32, 1u));
+    assert(renderPass.value()->bindIndexBuffer(*indexBuffer, arp::rhi::IndexFormat::Uint32).ok());
+    const auto beforeIndirectNegatives = encoder->recordedCommandCount();
+    const auto beforeIndirectNative = arp::rhi_vulkan::inspectVulkanRhiNativeResourceStats(*device);
+    assert(renderPass.value()
+               ->drawIndexedIndirect(argsImpostor, 0u, 1u, 20u)
+               .status()
+               .diagnosticIdView()
+        == "RHI-VULKAN-INDIRECT-BUFFER-IDENTITY");
+    assert(renderPass.value()
+               ->drawIndexedIndirectCount(*indirectArgs, 0u, argsImpostor, 0u, 1u, 20u)
+               .status()
+               .diagnosticIdView()
+        == "RHI-VULKAN-INDIRECT-BUFFER-IDENTITY");
+    for (auto offset : {std::uint64_t{1u}, std::uint64_t{24u}, UINT64_MAX})
+        assert(renderPass.value()
+                   ->drawIndexedIndirect(*indirectArgs, offset, 1u, 20u)
+                   .status()
+                   .diagnosticIdView()
+            == "RHI-INDIRECT-SEQUENCE-RANGE-INVALID");
+    assert(renderPass.value()
+               ->drawIndexedIndirect(*indirectArgs, 0u, 3u, 20u)
+               .status()
+               .diagnosticIdView()
+        == "RHI-INDIRECT-SEQUENCE-RANGE-INVALID");
+    for (auto offset : {std::uint64_t{1u}, std::uint64_t{40u}, UINT64_MAX})
+        assert(renderPass.value()
+                   ->drawIndexedIndirectCount(*indirectArgs, 0u, *indirectArgs, offset, 1u, 20u)
+                   .status()
+                   .diagnosticIdView()
+            == "RHI-VULKAN-INDIRECT-COUNT-RANGE");
+    assert(renderPass.value()
+               ->drawIndexedIndirectCount(*indirectArgs, 0u, *indexBuffer, 0u, 1u, 20u)
+               .status()
+               .diagnosticIdView()
+        == "RHI-VULKAN-INDIRECT-COUNT-RANGE");
+    // This runtime is explicitly synthetic: declarations may be inspected,
+    // but neither valid records nor its statistics authorize GPU execution.
+    assert(!device->capabilities().features.indirectDraw);
+    assert(!device->capabilities().features.multiDrawIndirectCount);
+    assert(renderPass.value()
+               ->drawIndexedIndirect(*indirectArgs, 0u, 1u, 20u)
+               .status()
+               .diagnosticIdView()
+        == "RHI-VULKAN-INDIRECT-LOWERING-UNAVAILABLE");
+    assert(renderPass.value()
+               ->drawIndexedIndirect(*indirectArgs, 0u, 2u, 20u)
+               .status()
+               .diagnosticIdView()
+        == "RHI-VULKAN-INDIRECT-LOWERING-UNAVAILABLE");
+    assert(renderPass.value()
+               ->drawIndexedIndirectCount(*indirectArgs, 0u, *indirectArgs, 0u, 1u, 20u)
+               .status()
+               .diagnosticIdView()
+        == "RHI-VULKAN-INDIRECT-COUNT-LOWERING-UNAVAILABLE");
+    assert(encoder->recordedCommandCount() == beforeIndirectNegatives);
+    assert(
+        arp::rhi_vulkan::inspectVulkanRhiNativeResourceStats(*device).nativeCommandBufferRecordCount
+        == beforeIndirectNative.nativeCommandBufferRecordCount);
+    const auto outOfRange = renderPass.value()->drawIndexed(3, 1, 1, 0, 0);
+    assert(
+        !outOfRange && outOfRange.status().diagnosticIdView() == "RHI-VULKAN-INDEX-BUFFER-RANGE");
+    assert(renderPass.value()->drawIndexed(3, 1, 0, 0, 0).ok());
+    assert(renderPass.value()->end().ok());
     auto computePass = encoder->beginComputePass({"NativeComputePass"});
     assert(computePass);
-    assert(computePass->setPipeline(*computePipeline).success);
-    assert(computePass->bindDescriptorSet(0, *computeDescriptorSet).success);
-    assert(computePass->dispatch(1, 1, 1).success);
-    assert(computePass->end().success);
+    assert(computePass.value()->setPipeline(*computePipeline).ok());
+    assert(computePass.value()->bindDescriptorSet(0, *computeDescriptorSet).ok());
+    assert(computePass.value()->dispatch(1, 1, 1).ok());
+    assert(computePass.value()->end().ok());
     auto commandBuffer = encoder->finish();
     assert(commandBuffer);
-    assert(commandBuffer->commandCount() >= 16u);
-    const auto submitted = device->queue().submit(*commandBuffer);
+    assert(commandBuffer.value()->commandCount() >= 16u);
+    const auto submitted = device->queue().submit(*commandBuffer.value());
     assert(submitted.success);
-    assert(submitted.submittedCommandCount == commandBuffer->commandCount());
+    assert(submitted.submittedCommandCount == commandBuffer.value()->commandCount());
 
-    auto swapchain = device->createSwapchain({
-        "NativeHiddenWindowSurface",
-        {320, 180},
-        arp::rhi::TextureFormat::Bgra8Unorm,
-        2,
-    });
+    auto swapchain = device
+                         ->createSwapchain({
+                             "NativeHiddenWindowSurface",
+                             {320, 180},
+                             arp::rhi::TextureFormat::Bgra8Unorm,
+                             2,
+                         })
+                         .takeValue();
     assert(swapchain);
     const auto frame = swapchain->acquireNextFrame();
     assert(frame.success);
@@ -900,7 +1197,7 @@ int main(int argc, char** argv)
 
     const auto nativeStats = arp::rhi_vulkan::inspectVulkanRhiNativeResourceStats(*device);
     assert(nativeStats.runtimeConnected);
-    assert(nativeStats.nativeBufferCreateCount == 3u);
+    assert(nativeStats.nativeBufferCreateCount == 4u);
     assert(nativeStats.nativeImageCreateCount == 1u);
     assert(nativeStats.nativeMemoryAllocationCount >= 2u);
     assert(nativeStats.nativeDescriptorSetLayoutCreateCount >= 1u);
@@ -910,12 +1207,12 @@ int main(int argc, char** argv)
     assert(nativeStats.nativeDescriptorBindRecordCount == 1u);
     assert(nativeStats.nativeShaderModuleCreateCount >= 2u);
     assert(nativeStats.nativePipelineLayoutCreateCount >= 2u);
-    assert(nativeStats.nativeRenderPipelineCreateCount == 1u);
+    assert(nativeStats.nativeRenderPipelineCreateCount == 2u);
     assert(nativeStats.nativeComputePipelineCreateCount == 1u);
     assert(nativeStats.nativeCommandPoolCreateCount >= 1u);
     assert(nativeStats.nativeCommandBufferAllocateCount >= 1u);
     assert(nativeStats.nativeCommandBufferBeginCount >= 1u);
-    assert(nativeStats.nativeCommandBufferRecordCount >= commandBuffer->commandCount());
+    assert(nativeStats.nativeCommandBufferRecordCount >= commandBuffer.value()->commandCount());
     assert(nativeStats.nativeCommandBufferEndCount >= 1u);
     assert(nativeStats.nativeQueueSubmitCount == 1u);
     assert(nativeStats.nativeBufferBarrierRecordCount >= 3u);

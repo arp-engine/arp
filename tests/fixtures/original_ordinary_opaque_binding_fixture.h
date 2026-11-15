@@ -1,7 +1,7 @@
 #pragma once
 #include "cpu_quota_factory_fixture.h"
-#include "rhi/frontend/bindless_ordinary_opaque_binding.h"
-#include "rhi/frontend/command_sources.h"
+#include "rhi/frontend/bindless/bindless_ordinary_opaque_binding.h"
+#include "rhi/frontend/command/command_sources.h"
 #include "rhi/semantics/bindless_ordinary_color_domain.h"
 #include "rhi/semantics/bindless_ordinary_depth_domain.h"
 #include "rhi/semantics/bindless_ordinary_opaque_lowering.h"
@@ -48,8 +48,7 @@ struct OriginalOrdinaryOpaqueBindingFixture {
             return;
         }
         observedRoot = root;
-        for (const auto backend :
-            {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGPU}) {
+        for (const auto backend : {Backend::Null, Backend::Vulkan, Backend::Metal}) {
             const auto decision = Lowering::lowering(backend);
             assert(decision.inspectionAvailable && !decision.executionAvailable
                 && decision.validatorOnly == (backend == Backend::Null) && !decision.diagnostic);

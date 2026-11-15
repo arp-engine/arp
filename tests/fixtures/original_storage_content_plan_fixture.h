@@ -3,7 +3,7 @@
 #include "original_command_upload_stream_builder_fixture.h"
 #include "original_storage_pipeline_fixture.h"
 #include "original_storage_snapshot_fixture.h"
-#include "rhi/frontend/command_state.h"
+#include "rhi/frontend/command/command_state.h"
 
 namespace arp::test {
 class OriginalStorageContentPlanFixture final {
@@ -187,7 +187,7 @@ public:
         core::UniquePtr<GpuTextureView> view;
         {
             core::CpuMemoryQuotaScope allocation(resourceQuota);
-            view = device.createTextureView(*texture, vd);
+            view = device.createTextureView(*texture, vd).takeValue();
         }
         assert(view);
         auto parent =

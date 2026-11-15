@@ -1,9 +1,9 @@
 #pragma once
 
 #include "network/network_module.h"
-#include "scriptvm/aot/script_value_memory_accountant.h"
+#include "script/aot/script_value_memory_accountant.h"
 
-namespace arp::scriptvm {
+namespace arp::script {
 
 // Install on the host's DirectNative context/dispatcher. Native references
 // retain their invalidation control, not their runtime-owned referents. Owned
@@ -63,4 +63,4 @@ inline bool describeNetworkScriptValue(
     return value.is<HttpScriptServerConfig>();
 }
 
-} // namespace arp::scriptvm
+} // namespace arp::script

@@ -7,14 +7,15 @@
 #include "rhi/semantics/webgpu_runtime_capability_bridge.h"
 
 #include <cassert>
+#include <string_view>
 
 namespace {
 
 using namespace arp;
 
-void assertContains(const std::pmr::string& haystack, const char* needle)
+void assertContains(std::string_view haystack, const char* needle)
 {
-    assert(haystack.find(needle) != std::pmr::string::npos);
+    assert(haystack.find(needle) != std::string_view::npos);
 }
 
 constexpr std::uint8_t kTestPixelData[64] = {
@@ -134,34 +135,36 @@ void assertNullUploadTextureValidationAndRecording()
     auto device = rhi::createNullDevice();
     assert(device);
 
-    auto texture = device->createTexture({
-        "NullUploadTexture",
-        {4u, 4u, 1u},
-        rhi::TextureFormat::Rgba8Unorm,
-        rhi::TextureUsage::CopyDst | rhi::TextureUsage::Sampled,
-        rhi::MemoryUsage::GpuOnly,
-        rhi::ResourceState::CopyDst,
-    });
+    auto texture = device
+                       ->createTexture({
+                           "NullUploadTexture",
+                           {4u, 4u, 1u},
+                           rhi::TextureFormat::Rgba8Unorm,
+                           rhi::TextureUsage::CopyDst | rhi::TextureUsage::Sampled,
+                           rhi::MemoryUsage::GpuOnly,
+                           rhi::ResourceState::CopyDst,
+                       })
+                       .takeValue();
     assert(texture);
 
-    auto encoder = device->createCommandEncoder({"NullUploadTexture"});
+    auto encoder = device->createCommandEncoder({"NullUploadTexture"}).takeValue();
     assert(encoder);
     auto transfer = encoder->beginTransferPass({"NullUploadTexture"});
     assert(transfer);
 
     auto invalid = makeUploadDesc(texture->id());
     invalid.bytesPerRow = 0u;
-    const auto rejected = transfer->uploadTexture(invalid);
-    assert(!rejected.success);
-    assertContains(rejected.diagnostics, "bytesPerRow");
+    const auto rejected = transfer.value()->uploadTexture(invalid);
+    assert(!rejected.ok());
+    assertContains(rejected.status().diagnosticIdView(), "bytesPerRow");
 
-    const auto accepted = transfer->uploadTexture(makeUploadDesc(texture->id()));
-    assert(accepted.success);
-    assert(transfer->end().success);
+    const auto accepted = transfer.value()->uploadTexture(makeUploadDesc(texture->id()));
+    assert(accepted.ok());
+    assert(transfer.value()->end().ok());
 
     auto commands = encoder->finish();
     assert(commands);
-    assert(commands->commandCount() == 3u);
+    assert(commands.value()->commandCount() == 3u);
 }
 
 // Sub-rect uploads (dynamic glyph atlas updates) must set destinationOffset so
@@ -172,17 +175,19 @@ void assertNullSubRectUploadAcceptsDestinationOffset()
     auto device = rhi::createNullDevice();
     assert(device);
 
-    auto texture = device->createTexture({
-        "NullSubRectUploadTexture",
-        {64u, 64u, 1u},
-        rhi::TextureFormat::Rgba8Unorm,
-        rhi::TextureUsage::CopyDst | rhi::TextureUsage::Sampled,
-        rhi::MemoryUsage::GpuOnly,
-        rhi::ResourceState::CopyDst,
-    });
+    auto texture = device
+                       ->createTexture({
+                           "NullSubRectUploadTexture",
+                           {64u, 64u, 1u},
+                           rhi::TextureFormat::Rgba8Unorm,
+                           rhi::TextureUsage::CopyDst | rhi::TextureUsage::Sampled,
+                           rhi::MemoryUsage::GpuOnly,
+                           rhi::ResourceState::CopyDst,
+                       })
+                       .takeValue();
     assert(texture);
 
-    auto encoder = device->createCommandEncoder({"NullSubRectUpload"});
+    auto encoder = device->createCommandEncoder({"NullSubRectUpload"}).takeValue();
     assert(encoder);
     auto transfer = encoder->beginTransferPass({"NullSubRectUpload"});
     assert(transfer);
@@ -191,65 +196,69 @@ void assertNullSubRectUploadAcceptsDestinationOffset()
     subRect.destinationOffset = {24u, 16u, 0u}; // glyph slot at (24,16)
     subRect.extent = {8u, 8u, 1u};
     subRect.pixelDataSize = static_cast<std::uint32_t>(sizeof(kTestPixelData));
-    const auto accepted = transfer->uploadTexture(subRect);
-    assert(accepted.success);
-    assert(transfer->end().success);
+    const auto accepted = transfer.value()->uploadTexture(subRect);
+    assert(accepted.ok());
+    assert(transfer.value()->end().ok());
 
     auto commands = encoder->finish();
     assert(commands);
-    assert(commands->commandCount() == 3u);
+    assert(commands.value()->commandCount() == 3u);
 }
 
 void assertMetalUploadTextureReportsDeterministicDiagnostic()
 {
-    auto device = rhi_metal::createMetalRhiDevice(makeMetalDeviceDesc());
+    auto device = rhi_metal::createMetalRhiDevice(makeMetalDeviceDesc()).takeValue();
     assert(device);
 
-    auto texture = device->createTexture({
-        "MetalUploadTexture",
-        {4u, 4u, 1u},
-        rhi::TextureFormat::Rgba8Unorm,
-        rhi::TextureUsage::CopyDst | rhi::TextureUsage::Sampled,
-        rhi::MemoryUsage::GpuOnly,
-        rhi::ResourceState::CopyDst,
-    });
+    auto texture = device
+                       ->createTexture({
+                           "MetalUploadTexture",
+                           {4u, 4u, 1u},
+                           rhi::TextureFormat::Rgba8Unorm,
+                           rhi::TextureUsage::CopyDst | rhi::TextureUsage::Sampled,
+                           rhi::MemoryUsage::GpuOnly,
+                           rhi::ResourceState::CopyDst,
+                       })
+                       .takeValue();
     assert(texture);
 
-    auto encoder = device->createCommandEncoder({"MetalUploadTexture"});
+    auto encoder = device->createCommandEncoder({"MetalUploadTexture"}).takeValue();
     assert(encoder);
     auto transfer = encoder->beginTransferPass({"MetalUploadTexture"});
     assert(transfer);
 
-    const auto result = transfer->uploadTexture(makeUploadDesc(texture->id()));
-    assert(!result.success);
-    assertContains(result.diagnostics, "not backend-validated");
-    assertContains(result.diagnostics, "deterministic diagnostic");
+    const auto result = transfer.value()->uploadTexture(makeUploadDesc(texture->id()));
+    assert(!result.ok());
+    assertContains(result.status().diagnosticIdView(), "not backend-validated");
+    assertContains(result.status().diagnosticIdView(), "deterministic diagnostic");
 }
 
 void assertWebGpuUploadTextureReportsDeterministicDiagnostic()
 {
-    auto device = rhi_webgpu::createWebGpuRhiDevice(makeWebGpuDeviceDesc());
+    auto device = rhi_webgpu::createWebGpuRhiDevice(makeWebGpuDeviceDesc()).takeValue();
     assert(device);
 
-    auto texture = device->createTexture({
-        "WebGpuUploadTexture",
-        {4u, 4u, 1u},
-        rhi::TextureFormat::Rgba8Unorm,
-        rhi::TextureUsage::CopyDst | rhi::TextureUsage::Sampled,
-        rhi::MemoryUsage::GpuOnly,
-        rhi::ResourceState::CopyDst,
-    });
+    auto texture = device
+                       ->createTexture({
+                           "WebGpuUploadTexture",
+                           {4u, 4u, 1u},
+                           rhi::TextureFormat::Rgba8Unorm,
+                           rhi::TextureUsage::CopyDst | rhi::TextureUsage::Sampled,
+                           rhi::MemoryUsage::GpuOnly,
+                           rhi::ResourceState::CopyDst,
+                       })
+                       .takeValue();
     assert(texture);
 
-    auto encoder = device->createCommandEncoder({"WebGpuUploadTexture"});
+    auto encoder = device->createCommandEncoder({"WebGpuUploadTexture"}).takeValue();
     assert(encoder);
     auto transfer = encoder->beginTransferPass({"WebGpuUploadTexture"});
     assert(transfer);
 
-    const auto result = transfer->uploadTexture(makeUploadDesc(texture->id()));
-    assert(!result.success);
-    assertContains(result.diagnostics, "not backend-validated");
-    assertContains(result.diagnostics, "deterministic diagnostic");
+    const auto result = transfer.value()->uploadTexture(makeUploadDesc(texture->id()));
+    assert(!result.ok());
+    assertContains(result.status().diagnosticIdView(), "not backend-validated");
+    assertContains(result.status().diagnosticIdView(), "deterministic diagnostic");
 }
 
 } // namespace

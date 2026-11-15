@@ -1,6 +1,6 @@
 #pragma once
 #include "cpu_quota_factory_fixture.h"
-#include "rhi/frontend/transfer_readback_input.h"
+#include "rhi/frontend/transfer/transfer_readback_input.h"
 
 #include <array>
 #include <cassert>

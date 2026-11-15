@@ -2,8 +2,8 @@
 
 #include "rhi/backends/vulkan/vulkan_native_resources.h"
 #include "rhi/backends/vulkan/vulkan_original_geometry_content.h"
-#include "rhi/frontend/bindless_root_initialized_shader.h"
-#include "rhi/frontend/command_sources.h"
+#include "rhi/frontend/bindless/bindless_root_initialized_shader.h"
+#include "rhi/frontend/command/command_sources.h"
 
 namespace arp::rhi_vulkan {
 

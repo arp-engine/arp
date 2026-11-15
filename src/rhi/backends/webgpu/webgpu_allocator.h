@@ -1,7 +1,7 @@
 #pragma once
 
 #include "core/memory/cpu_allocator.h"
-#include "rhi/frontend/memory_budget_ledger.h"
+#include "rhi/frontend/memory/memory_budget_ledger.h"
 #include "rhi/gpu_resources.h"
 
 #include <cstdint>

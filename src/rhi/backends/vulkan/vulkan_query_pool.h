@@ -2,8 +2,8 @@
 
 #include "core/memory/cpu_allocator.h"
 #include "rhi/backends/vulkan/vulkan_runtime.h"
-#include "rhi/frontend/query_creation.h"
-#include "rhi/frontend/query_slot_declaration_control.h"
+#include "rhi/frontend/query/query_creation.h"
+#include "rhi/frontend/query/query_slot_declaration_control.h"
 #include "rhi/gpu_device.h"
 
 #include <mutex>
@@ -71,12 +71,12 @@ public:
     void markCompleted(const VulkanRhiRuntime& runtime, std::uint32_t queryIndex);
     bool rollbackRecorded(std::uint32_t queryIndex);
     void markDiagnosticFailure(std::uint32_t queryIndex, const char* diagnostic);
-    rhi::CommandValidationResult reset();
-    rhi::QueryExecutionStatus executionStatus() const;
+    rhi::Status reset();
+    rhi::Result<rhi::QueryExecutionStatus> executionStatus() const;
 
 private:
     friend class VulkanRhiQueryPool;
-    friend core::UniquePtr<rhi::QueryPool> createVulkanRhiQueryPool(
+    friend rhi::Result<core::UniquePtr<rhi::QueryPool>> createVulkanRhiQueryPool(
         const std::shared_ptr<VulkanRhiRuntime>&, const rhi::QueryPoolDesc&);
 
     const char* createNativePool(std::uint32_t count) noexcept;
@@ -107,23 +107,23 @@ public:
     VulkanRhiQueryPool& operator=(const VulkanRhiQueryPool&) = delete;
     std::uint32_t count() const override;
     rhi::QueryType type() const override;
-    rhi::CommandValidationResult reset() override;
-    rhi::QueryExecutionStatus executionStatus() const override;
     VkQueryPool nativeHandle() const;
     const std::shared_ptr<VulkanRhiQueryPoolPayload>& payload() const;
     static const char* validateOriginalBudget(const VulkanOriginalQueryPoolBudget&) noexcept;
-    static std::shared_ptr<VulkanRhiQueryPool> prepareOriginal(
+    static rhi::Result<std::shared_ptr<VulkanRhiQueryPool>> prepareOriginal(
         const std::shared_ptr<VulkanRhiRuntime>& runtime,
         std::shared_ptr<const rhi::QueryPoolInputSnapshot> input,
         const VulkanOriginalQueryPoolBudget& budget,
-        std::shared_ptr<core::CpuMemoryQuota> quota,
-        const char*& diagnostic);
+        std::shared_ptr<core::CpuMemoryQuota> quota);
     static const char* validateOriginal(const std::shared_ptr<const VulkanRhiQueryPool>& self,
         const VulkanRhiRuntime& runtime) noexcept;
     std::shared_ptr<const rhi::QueryPoolInputSnapshot> originalInput() const noexcept override;
     const char* validateOriginalInput(const rhi::QueryPoolOriginalInputArguments&) const noexcept;
 
 private:
+    rhi::Status executeReset() override;
+    rhi::Result<rhi::QueryExecutionStatus> executeStatusObservation() const override;
+
     struct OriginalCreation {
         rhi::semantics::OriginalQueryCreationLowering::Decision decision;
         VulkanOriginalQueryPoolBudget budget;
@@ -134,7 +134,7 @@ private:
     rhi::QueryPoolDesc desc_;
 };
 
-arp::core::UniquePtr<rhi::QueryPool> createVulkanRhiQueryPool(
+rhi::Result<core::UniquePtr<rhi::QueryPool>> createVulkanRhiQueryPool(
     const std::shared_ptr<VulkanRhiRuntime>& runtime, const rhi::QueryPoolDesc& desc);
 
 const VulkanRhiQueryPool* asVulkanRhiQueryPool(const rhi::QueryPool& pool);

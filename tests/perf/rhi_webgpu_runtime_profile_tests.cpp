@@ -46,7 +46,7 @@ int main()
         != std::pmr::string::npos);
     assert(!browserProfile.optionalFeatures.computeDispatch);
     assert(!browserProfile.optionalFeatures.storageTextureBinding);
-    assert(!browserProfile.optionalFeatures.sceneGeometryRayQuery);
+    assert(!browserProfile.optionalFeatures.structuredStorageBufferPair);
     assert(browserProfile.requiredFeatures.sampledTextures);
     assert(browserProfile.requiredFeatures.cpuToGpuUploads);
     assert(browserProfile.requiredFeatures.depthTestedIndexedDraw);
@@ -69,7 +69,7 @@ int main()
     promotedProbe.computeDispatch = true;
     promotedProbe.storageTextureBinding = true;
     promotedProbe.storageBuffer = true;
-    promotedProbe.sceneGeometryRayQuery = true;
+    promotedProbe.structuredStorageBufferPair = true;
     promotedProbe.bgra8UnormStorage = true;
     promotedProbe.rgba16FloatStorage = true;
     promotedProbe.maxTexture2DSize = 8192;
@@ -86,12 +86,23 @@ int main()
     assert(promotedProfile.optionalFeatures.computeDispatch);
     assert(promotedProfile.optionalFeatures.storageTextureBinding);
     assert(promotedProfile.optionalFeatures.storageBuffer);
-    assert(promotedProfile.optionalFeatures.sceneGeometryRayQuery);
+    assert(promotedProfile.optionalFeatures.structuredStorageBufferPair);
     assert(promotedProfile.optionalFeatures.bgra8UnormStorage);
     assert(promotedProfile.limits.maxTexture2DSize == 8192u);
     assert(promotedProfile.limits.maxColorAttachments == 4u);
     assert(promotedProfile.limits.maxDescriptorBindings == 64u);
     assert(promotedProfile.limits.maxSampledTexturesPerShaderStage == 16u);
+
+    // A pair probe remains independent of generic compute/storage facts.
+    for (unsigned missing = 0u; missing < 2u; ++missing) {
+        auto independentPairProbe = promotedProbe;
+        independentPairProbe.computeDispatch = missing != 0u;
+        independentPairProbe.storageBuffer = missing != 1u;
+        const auto independentPair = buildWebGpuRuntimeProfile(independentPairProbe);
+        assert(independentPair.optionalFeatures.structuredStorageBufferPair);
+        assert(!independentPair.optionalFeatures.computeDispatch
+            || !independentPair.optionalFeatures.storageBuffer);
+    }
 
     const auto computeRequirements = webGpuComputeFrameFeatureRequirements(promotedProfile);
     assert(computeRequirements.features.size() == 5u);
@@ -127,7 +138,7 @@ int main()
     const auto independentStorageProfile = buildWebGpuRuntimeProfile(independentStorageProbe);
     assert(independentStorageProfile.optionalFeatures.storageBuffer);
     assert(!independentStorageProfile.optionalFeatures.storageTextureBinding);
-    assert(!independentStorageProfile.optionalFeatures.sceneGeometryRayQuery);
+    assert(!independentStorageProfile.optionalFeatures.structuredStorageBufferPair);
 
     EngineFeatureRequirementSet storageBufferRequirements = defaultRequirements;
     storageBufferRequirements.maxFeatureDecisions = 2u;
@@ -167,7 +178,7 @@ int main()
     partialPromotionProbe.nativeDevice = true;
     partialPromotionProbe.computeDispatch = true;
     const auto partialPromotionProfile = buildWebGpuRuntimeProfile(partialPromotionProbe);
-    assert(!partialPromotionProfile.optionalFeatures.sceneGeometryRayQuery);
+    assert(!partialPromotionProfile.optionalFeatures.structuredStorageBufferPair);
     const auto partialPromotionRequirements =
         webGpuComputeFrameFeatureRequirements(partialPromotionProfile);
     const auto partialPromotionReport = validateWebGpuComputeStoragePromotion(

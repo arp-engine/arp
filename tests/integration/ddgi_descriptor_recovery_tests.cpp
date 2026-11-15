@@ -21,43 +21,51 @@ void recover(unsigned domain, unsigned failure, unsigned slot)
                     4u,
                     4u)
                 .success);
-        auto depth = device->createTexture({"Depth",
-            {4u, 4u, 1u},
-            rhi::TextureFormat::D32Float,
-            rhi::TextureUsage::Sampled | rhi::TextureUsage::RenderAttachment,
-            rhi::MemoryUsage::GpuOnly,
-            rhi::ResourceState::ShaderRead});
-        auto normal = device->createTexture({"Normal",
-            {4u, 4u, 1u},
-            rhi::TextureFormat::Rgba16Float,
-            rhi::TextureUsage::Sampled,
-            rhi::MemoryUsage::GpuOnly,
-            rhi::ResourceState::ShaderRead});
+        auto depth = device
+                         ->createTexture({"Depth",
+                             {4u, 4u, 1u},
+                             rhi::TextureFormat::D32Float,
+                             rhi::TextureUsage::Sampled | rhi::TextureUsage::RenderAttachment,
+                             rhi::MemoryUsage::GpuOnly,
+                             rhi::ResourceState::ShaderRead})
+                         .takeValue();
+        auto normal = device
+                          ->createTexture({"Normal",
+                              {4u, 4u, 1u},
+                              rhi::TextureFormat::Rgba16Float,
+                              rhi::TextureUsage::Sampled,
+                              rhi::MemoryUsage::GpuOnly,
+                              rhi::ResourceState::ShaderRead})
+                          .takeValue();
         auto& originalParent = domain == 0u ? depth : normal;
         const auto format = originalParent->desc().format;
         const auto aspect = domain == 0u ? rhi::TextureAspect::Depth : rhi::TextureAspect::Color;
-        auto original = device->createTextureView(*originalParent,
-            {"OriginalBinding",
-                format,
-                rhi::TextureUsage::Sampled,
-                rhi::TextureViewDimension::Texture2D,
-                0u,
-                1u,
-                0u,
-                1u,
-                aspect});
-        auto replacementParent = device->createTexture(originalParent->desc());
+        auto original = device
+                            ->createTextureView(*originalParent,
+                                {"OriginalBinding",
+                                    format,
+                                    rhi::TextureUsage::Sampled,
+                                    rhi::TextureViewDimension::Texture2D,
+                                    0u,
+                                    1u,
+                                    0u,
+                                    1u,
+                                    aspect})
+                            .takeValue();
+        auto replacementParent = device->createTexture(originalParent->desc()).takeValue();
         assert(replacementParent);
-        auto replacement = device->createTextureView(*replacementParent,
-            {"PartialBinding",
-                format,
-                rhi::TextureUsage::Sampled,
-                rhi::TextureViewDimension::Texture2D,
-                0u,
-                1u,
-                0u,
-                1u,
-                aspect});
+        auto replacement = device
+                               ->createTextureView(*replacementParent,
+                                   {"PartialBinding",
+                                       format,
+                                       rhi::TextureUsage::Sampled,
+                                       rhi::TextureViewDimension::Texture2D,
+                                       0u,
+                                       1u,
+                                       0u,
+                                       1u,
+                                       aspect})
+                               .takeValue();
         rhi::SamplerDesc samplerDesc{"CsmTestSampler",
             rhi::SamplerFilter::Nearest,
             rhi::SamplerFilter::Nearest,
@@ -65,8 +73,8 @@ void recover(unsigned domain, unsigned failure, unsigned slot)
             rhi::SamplerAddressMode::ClampToEdge,
             rhi::SamplerAddressMode::ClampToEdge};
         samplerDesc.mipFilter = rhi::SamplerMipFilter::Nearest;
-        auto sampler = device->createSampler(samplerDesc);
-        auto expiredSampler = device->createSampler(samplerDesc);
+        auto sampler = device->createSampler(samplerDesc).takeValue();
+        auto expiredSampler = device->createSampler(samplerDesc).takeValue();
         assert(depth && normal && original && replacement && sampler && expiredSampler);
         const auto bind = [&](const rhi::GpuTextureView& view, const rhi::GpuSampler& sample) {
             if (domain == 0u)
@@ -75,12 +83,12 @@ void recover(unsigned domain, unsigned failure, unsigned slot)
                 ddgi.setMaterialAlbedo(domain - 1u, view, sample);
         };
         const auto record = [&] {
-            auto encoder = device->createCommandEncoder({"CsmCacheRecovery"});
+            auto encoder = device->createCommandEncoder({"CsmCacheRecovery"}).takeValue();
             render_graph::RenderContext context(*device, *encoder);
             renderer::DdgiPushConstants pc{};
             ddgi.recordResolvePass(context, *depth, *normal, pc, slot);
             auto commands = encoder->finish();
-            assert(commands && commands->commandCount() > 0u);
+            assert(commands && commands.value()->commandCount() > 0u);
         };
         bind(*original, *sampler);
         record();

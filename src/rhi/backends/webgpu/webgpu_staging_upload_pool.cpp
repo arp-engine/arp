@@ -3,8 +3,8 @@
 #include "core/diagnostics/diagnostic_error.h"
 #include "core/memory/cpu_allocator.h"
 #include "rhi/backends/webgpu/webgpu_upload_preparation.h"
-#include "rhi/frontend/memory_upload_staging_readiness.h"
-#include "rhi/frontend/transfer_upload_destination_validation.h"
+#include "rhi/frontend/model/transfer_policy.h"
+#include "rhi/semantics/transfer_upload_destination_validation.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -13,240 +13,101 @@
 
 namespace arp::rhi_webgpu {
 
-namespace {
-
-std::uint64_t nonZeroAlignment(std::uint64_t alignment)
-{
-    return alignment == 0 ? 1 : alignment;
-}
-
-} // namespace
-
 WebGpuRhiStagingUploadPool::WebGpuRhiStagingUploadPool(WebGpuRhiStagingUploadPoolDesc desc)
-    : desc_(std::move(desc)),
+    : desc_(std::move(desc)), metadataLowering_(rhi::semantics::lowerUploadStagingMetadata(
+                                  rhi::Backend::WebGPU, desc_.metadata)),
       originalSourceAllocator_({{}, desc_.maxOriginalSourceGpuBytes, false}),
-      slices_({desc_.byteCapacity, 1}),
-      completedSubmissionSerial_(core::makeShared<std::atomic<std::uint64_t>>(0u))
+      mappedUploadAllocator_({{}, desc_.byteCapacity, false})
 {
-    desc_.alignmentBytes = nonZeroAlignment(desc_.alignmentBytes);
-    maxLiveSliceCount_ = desc_.byteCapacity / desc_.alignmentBytes;
-    if (maxLiveSliceCount_ == 0) {
-        maxLiveSliceCount_ = 1;
-    }
-    maxLiveSliceCount_ = std::min<std::uint64_t>(maxLiveSliceCount_, 4096);
+    if (!desc_.alignmentBytes)
+        desc_.alignmentBytes = 1u;
 }
 
-WebGpuRhiStagingUploadSlice WebGpuRhiStagingUploadPool::allocate(
-    const WebGpuRhiStagingUploadRequest& request)
+rhi::Result<std::uint64_t> WebGpuRhiStagingUploadPool::reserveImmediateQueueWrite(
+    std::uint64_t sizeBytes, std::uint64_t alignmentBytes)
 {
-    // A queue completion callback updates this serial asynchronously. Read it
-    // before every allocation so the ring can reclaim only GPU-complete work.
-    retireCompletedFrames(completedSubmissionSerial_->load(std::memory_order_acquire));
+    using Output = rhi::Result<std::uint64_t>;
+    const auto fail = [this](const char* diagnostic) {
+        ++failedWriteCount_;
+        return Output::failure(diagnostic);
+    };
+    if (metadataLowering_.diagnostic)
+        return fail(metadataLowering_.diagnostic);
+    if (metadataLowering_.storage != rhi::semantics::UploadStagingMetadataStorage::ImmediateCopy)
+        return fail("RHI-STAGING-METADATA-LOWERING");
+    if (!desc_.preferQueueWrite)
+        return fail(core::kFrameRetiredPageSliceDiagnosticNoCapacity);
+    if (!sizeBytes)
+        return fail(core::kFrameRetiredPageSliceDiagnosticSizeZero);
+    if (!desc_.byteCapacity)
+        return fail(core::kFrameRetiredPageSliceDiagnosticNoCapacity);
 
-    // The backend-owned WebGPU upload ring maps successful slices to queue.writeBuffer
-    // or wgpuQueueWriteBuffer only when explicit upload bytes are available.
-    if (request.sizeBytes == 0) {
-        return fail("WebGPU RHI upload staging write size must be greater than zero",
-            core::kFrameRetiredPageSliceDiagnosticSizeZero);
-    }
-    if (desc_.byteCapacity == 0) {
-        return fail("WebGPU RHI upload staging has no bounded capacity",
-            core::kFrameRetiredPageSliceDiagnosticNoCapacity);
-    }
-    if (slices_.stats().liveSliceCount >= maxLiveSliceCount_) {
-        return fail("WebGPU RHI upload staging live slice count exceeds bounded capacity",
-            rhi::semantics::kUploadStagingInFlightCapacityDiagnostic);
-    }
-
-    const auto alignment = nonZeroAlignment(
-        request.alignmentBytes == 0 ? desc_.alignmentBytes : request.alignmentBytes);
-    const auto accountedBytes = alignUp(request.sizeBytes, alignment);
-    const auto currentStats = slices_.stats();
-    if (accountedBytes > desc_.byteCapacity) {
-        return fail("WebGPU RHI upload staging write exceeds bounded capacity",
-            core::kFrameRetiredPageSliceDiagnosticRequestExceedsPage);
-    }
-    if (currentStats.liveBytes > desc_.byteCapacity - accountedBytes) {
-        return fail("WebGPU RHI upload staging write exceeds bounded capacity",
-            rhi::semantics::kUploadStagingInFlightCapacityDiagnostic);
-    }
-
-    const auto allocation = slices_.allocate(
-        core::FrameRetiredPageSliceRequest{accountedBytes, alignment, request.frameSerial},
-        [](std::uint32_t pageIndex, std::uint64_t) {
-            return pageIndex == 0;
-        });
-    if (!allocation.success) {
-        const auto diagnostics = currentStats.liveSliceCount == 0
-            ? "WebGPU RHI upload staging write exceeds bounded capacity"
-            : "WebGPU RHI upload staging ring cannot wrap before frame retirement";
-        return fail(diagnostics,
-            currentStats.liveSliceCount == 0
-                ? core::kFrameRetiredPageSliceDiagnosticPageCapacity
-                : rhi::semantics::kUploadStagingInFlightCapacityDiagnostic);
-    }
-
-    peakLiveBytes_ =
-        std::max(peakLiveBytes_, slices_.stats().liveBytes + immediateQueueWriteLiveBytes_);
-
-    WebGpuRhiStagingUploadSlice slice;
-    slice.success = true;
-    slice.offsetBytes = allocation.offsetBytes;
-    slice.sizeBytes = request.sizeBytes;
-    slice.accountedBytes = accountedBytes;
-    slice.frameSerial = allocation.frameSerial;
-    slice.pageIndex = allocation.pageIndex;
-    slice.nativeHandleExposedToUpperLayer = false;
-    slice.queueWritePath = desc_.preferQueueWrite;
-    return slice;
-}
-
-bool WebGpuRhiStagingUploadPool::cancel(const WebGpuRhiStagingUploadSlice& slice)
-{
-    if (!slice.success || slice.immediateQueueWrite)
-        return false;
-    return cancel({
-        slice.pageIndex,
-        slice.offsetBytes,
-        slice.accountedBytes,
-        slice.frameSerial,
-    });
-}
-
-bool WebGpuRhiStagingUploadPool::cancel(const rhi::RecordedStagingUploadSlice& slice)
-{
-    return slices_.cancelAllocation({
-        true,
-        nullptr,
-        slice.pageIndex,
-        slice.offsetBytes,
-        slice.sizeBytes,
-        slice.frameSerial,
-        nullptr,
-    });
-}
-
-WebGpuRhiStagingUploadSlice WebGpuRhiStagingUploadPool::reserveImmediateQueueWrite(
-    const WebGpuRhiStagingUploadRequest& request)
-{
-    retireCompletedFrames(completedSubmissionSerial_->load(std::memory_order_acquire));
-
-    if (!desc_.preferQueueWrite) {
-        return fail("WebGPU RHI immediate queue-write reservation requires the queue-write path",
-            core::kFrameRetiredPageSliceDiagnosticNoCapacity);
-    }
-    if (request.sizeBytes == 0) {
-        return fail("WebGPU RHI queue-write staging size must be greater than zero",
-            core::kFrameRetiredPageSliceDiagnosticSizeZero);
-    }
-    if (desc_.byteCapacity == 0) {
-        return fail("WebGPU RHI queue-write staging has no bounded capacity",
-            core::kFrameRetiredPageSliceDiagnosticNoCapacity);
-    }
-
-    const auto alignment = nonZeroAlignment(
-        request.alignmentBytes == 0 ? desc_.alignmentBytes : request.alignmentBytes);
-    const auto accountedBytes = alignUp(request.sizeBytes, alignment);
-    const auto liveBytes = slices_.stats().liveBytes + immediateQueueWriteLiveBytes_;
-    if (accountedBytes > desc_.byteCapacity) {
-        return fail("WebGPU RHI queue-write staging exceeds bounded capacity",
-            core::kFrameRetiredPageSliceDiagnosticRequestExceedsPage);
-    }
-    if (liveBytes > desc_.byteCapacity - accountedBytes) {
-        return fail("WebGPU RHI queue-write staging exceeds bounded capacity",
-            rhi::semantics::kUploadStagingInFlightCapacityDiagnostic);
-    }
+    const auto alignment = alignmentBytes ? alignmentBytes : desc_.alignmentBytes;
+    const auto remainder = sizeBytes % alignment;
+    const auto padding = remainder ? alignment - remainder : 0u;
+    if (sizeBytes > std::numeric_limits<std::uint64_t>::max() - padding)
+        return fail(core::kFrameRetiredPageSliceDiagnosticAlignmentRange);
+    const auto accountedBytes = sizeBytes + padding;
+    if (accountedBytes > desc_.byteCapacity)
+        return fail(core::kFrameRetiredPageSliceDiagnosticRequestExceedsPage);
+    if (mappedUploadAllocator_.memoryStats().allocatedBytes > desc_.byteCapacity - accountedBytes
+        || immediateQueueWriteLiveBytes_ > desc_.byteCapacity - accountedBytes
+                - mappedUploadAllocator_.memoryStats().allocatedBytes)
+        return fail(rhi::semantics::kUploadStagingInFlightCapacityDiagnostic);
 
     immediateQueueWriteLiveBytes_ += accountedBytes;
-    peakImmediateQueueWriteBytes_ =
-        std::max(peakImmediateQueueWriteBytes_, immediateQueueWriteLiveBytes_);
-    peakLiveBytes_ = std::max(peakLiveBytes_, liveBytes + accountedBytes);
-    ++immediateQueueWriteCount_;
-
-    WebGpuRhiStagingUploadSlice slice;
-    slice.success = true;
-    slice.sizeBytes = request.sizeBytes;
-    slice.accountedBytes = accountedBytes;
-    slice.frameSerial = request.frameSerial;
-    slice.nativeHandleExposedToUpperLayer = false;
-    slice.queueWritePath = true;
-    slice.immediateQueueWrite = true;
-    return slice;
+    peakLiveBytes_ = std::max(peakLiveBytes_, immediateQueueWriteLiveBytes_);
+    ++writeCount_;
+    ++liveWriteCount_;
+    return Output::success(accountedBytes);
 }
 
-void WebGpuRhiStagingUploadPool::releaseImmediateQueueWrite(
-    const WebGpuRhiStagingUploadSlice& slice)
+rhi::Result<std::shared_ptr<WebGpuNativeBufferPayload>>
+WebGpuRhiStagingUploadPool::prepareMappedUpload(
+    std::uint64_t bytes, const WebGpuNativeBufferInitializer& initializer)
 {
-    if (!slice.success || !slice.immediateQueueWrite) {
-        return;
-    }
-    immediateQueueWriteLiveBytes_ = slice.accountedBytes > immediateQueueWriteLiveBytes_
-        ? 0u
-        : immediateQueueWriteLiveBytes_ - slice.accountedBytes;
+    using Output = rhi::Result<std::shared_ptr<WebGpuNativeBufferPayload>>;
+    if (!bytes || bytes > desc_.byteCapacity
+        || mappedUploadAllocator_.memoryStats().allocatedBytes > desc_.byteCapacity - bytes
+        || immediateQueueWriteLiveBytes_
+            > desc_.byteCapacity - bytes - mappedUploadAllocator_.memoryStats().allocatedBytes)
+        return Output::failure("RHI-PROTOTYPE-TEXTURE-UPLOAD-STAGING-BUDGET");
+    auto allocation = mappedUploadAllocator_.allocate(
+        {"PrototypeTextureUpload", bytes, rhi::MemoryUsage::CpuToGpu});
+    if (!allocation.success)
+        return Output::failure("RHI-PROTOTYPE-TEXTURE-UPLOAD-STAGING-BUDGET");
+    auto created = createWebGpuNativeBufferPayload({"PrototypeTextureUpload",
+                                                       bytes,
+                                                       rhi::ResourceUsage::CopySrc,
+                                                       rhi::MemoryUsage::CpuToGpu,
+                                                       rhi::ResourceState::CopySrc},
+        initializer);
+    if (!created)
+        return created;
+    created.value()->allocationReleaseToken = std::move(allocation.releaseToken);
+    peakLiveBytes_ = std::max(peakLiveBytes_,
+        immediateQueueWriteLiveBytes_ + mappedUploadAllocator_.memoryStats().allocatedBytes);
+    return created;
 }
 
-std::uint64_t WebGpuRhiStagingUploadPool::beginSubmission()
+void WebGpuRhiStagingUploadPool::releaseImmediateQueueWrite(std::uint64_t accountedBytes) noexcept
 {
-    return nextSubmissionSerial_.fetch_add(1u, std::memory_order_relaxed) + 1u;
-}
-
-std::shared_ptr<std::atomic<std::uint64_t>>
-WebGpuRhiStagingUploadPool::completedSubmissionSerial() const
-{
-    return completedSubmissionSerial_;
-}
-
-void WebGpuRhiStagingUploadPool::retireCompletedFrames(std::uint64_t completedFrameSerial)
-{
-    slices_.retireCompletedFrames(completedFrameSerial);
+    immediateQueueWriteLiveBytes_ -= accountedBytes;
+    --liveWriteCount_;
+    ++releasedWriteCount_;
 }
 
 WebGpuRhiStagingUploadPoolStats WebGpuRhiStagingUploadPool::stats() const
 {
-    return buildStats();
-}
-
-std::uint64_t WebGpuRhiStagingUploadPool::alignUp(std::uint64_t value, std::uint64_t alignment)
-{
-    const auto nonZero = nonZeroAlignment(alignment);
-    const auto remainder = value % nonZero;
-    if (remainder == 0) {
-        return value;
-    }
-    const auto increment = nonZero - remainder;
-    return value > std::numeric_limits<std::uint64_t>::max() - increment
-        ? std::numeric_limits<std::uint64_t>::max()
-        : value + increment;
-}
-
-WebGpuRhiStagingUploadSlice WebGpuRhiStagingUploadPool::fail(
-    const std::pmr::string& diagnostics, const char* diagnosticId)
-{
-    ++failedWriteCount_;
-    WebGpuRhiStagingUploadSlice slice;
-    slice.diagnostics = diagnostics;
-    if (diagnosticId != nullptr)
-        slice.diagnosticId = diagnosticId;
-    slice.queueWritePath = desc_.preferQueueWrite;
-    return slice;
-}
-
-WebGpuRhiStagingUploadPoolStats WebGpuRhiStagingUploadPool::buildStats() const
-{
-    const auto coreStats = slices_.stats();
     WebGpuRhiStagingUploadPoolStats stats;
-    stats.writeCount = coreStats.successfulAllocationCount + immediateQueueWriteCount_;
-    stats.liveSliceCount = coreStats.liveSliceCount;
-    stats.retiredSliceCount = coreStats.retiredSliceCount;
+    stats.metadataStorage = metadataLowering_.storage;
+    stats.writeCount = writeCount_;
+    stats.liveWriteCount = liveWriteCount_;
+    stats.releasedWriteCount = releasedWriteCount_;
     stats.failedWriteCount = failedWriteCount_;
-    stats.liveBytes = coreStats.liveBytes + immediateQueueWriteLiveBytes_;
-    stats.peakBytes = std::max(coreStats.peakLiveBytes, peakLiveBytes_);
-    stats.liveImmediateQueueWriteBytes = immediateQueueWriteLiveBytes_;
-    stats.peakImmediateQueueWriteBytes = peakImmediateQueueWriteBytes_;
-    stats.immediateQueueWriteCount = immediateQueueWriteCount_;
-    stats.boundedCapacity = coreStats.boundedCapacity;
-    stats.nativeHandlesHiddenFromUpperLayer = true;
-    stats.queueWritePath = desc_.preferQueueWrite;
+    stats.liveBytes =
+        immediateQueueWriteLiveBytes_ + mappedUploadAllocator_.memoryStats().allocatedBytes;
+    stats.peakBytes = peakLiveBytes_;
     return stats;
 }
 
@@ -501,10 +362,12 @@ void WebGpuOriginalBufferUploadSource::start(
         desc.usage = rhi::ResourceUsage::CopySrc | rhi::ResourceUsage::CopyDst;
         desc.memory = rhi::MemoryUsage::CpuToGpu;
         desc.initialState = rhi::ResourceState::CopySrc;
-        buffer_ = createWebGpuRhiBuffer(resourceId_, desc, allocation_, {true, true}, registry_);
-        if (!buffer_)
+        auto created =
+            createWebGpuRhiBuffer(resourceId_, desc, allocation_, {true, true}, registry_);
+        if (!created)
             failure_ = "RHI-WEBGPU-UPLOAD-SOURCE-NATIVE-CREATE";
         else {
+            buffer_ = std::move(created).takeValue();
             buffer_->sealWrites();
             if (!registry_->tryRegisterFreshBuffer(*buffer_))
                 failure_ = "RHI-WEBGPU-UPLOAD-SOURCE-ID-OCCUPIED";
@@ -515,10 +378,14 @@ void WebGpuOriginalBufferUploadSource::start(
                 failure_ = registry_->observeOrdinaryResources(&id, 1u, &registeredObservation_);
             if (!failure_)
                 failure_ = validateOriginalSource();
-            if (!failure_
-                && !writeWebGpuNativeBufferPayload(
-                    *observation_.buffer, payload_.data(), payload_.size(), 0u, nativeDiagnostic_))
-                failure_ = "RHI-WEBGPU-UPLOAD-SOURCE-NATIVE-WRITE";
+            if (!failure_) {
+                const auto written = writeWebGpuNativeBufferPayload(
+                    *observation_.buffer, payload_.data(), payload_.size(), 0u);
+                if (!written) {
+                    nativeDiagnostic_ = written.diagnosticId();
+                    failure_ = "RHI-WEBGPU-UPLOAD-SOURCE-NATIVE-WRITE";
+                }
+            }
         }
     } catch (const std::bad_alloc&) {
         failure_ = "RHI-WEBGPU-UPLOAD-SOURCE-RESOURCE-ALLOCATION";

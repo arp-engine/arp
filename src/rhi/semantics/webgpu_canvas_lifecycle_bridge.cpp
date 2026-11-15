@@ -5,19 +5,7 @@
 #include "rhi/semantics/frame_lifecycle_transition.h"
 #include "rhi/semantics/webgpu_runtime_capability_bridge.h"
 
-#include <utility>
-
 namespace arp::rhi::semantics {
-
-WebGpuCanvasLifecycleBridge::WebGpuCanvasLifecycleBridge(rhi::WebGpuRuntimeProfile profile)
-    : profile_(std::move(profile))
-{}
-
-NativePlatformLifecycleLoweringDecision WebGpuCanvasLifecycleBridge::lower(
-    const platform::PlatformLifecycleState& state, platform::PlatformLifecycleEvent event) const
-{
-    return lowerWebGpuCanvasLifecycleEvent(profile_, state, event);
-}
 
 platform::PlatformLifecycleState makeWebGpuCanvasLifecycleState(
     const rhi::WebGpuRuntimeProfile& profile)

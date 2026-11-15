@@ -27,33 +27,33 @@ resource::ResourceHandle<scene2d::SpriteAnimationResource> Content::animation(
     return {};
 }
 
-scriptvm::Value Content::spriteIds() const
+script::Value Content::spriteIds() const
 {
     reflection::hdict values;
     for (const auto& s : sprites_)
-        values.emplace(scriptvm::makeString(s.name), scriptvm::makeString(s.handle.id()));
-    return scriptvm::Value{std::move(values)};
+        values.emplace(script::makeString(s.name), script::makeString(s.handle.id()));
+    return script::Value{std::move(values)};
 }
 
-scriptvm::Value Content::animationIds() const
+script::Value Content::animationIds() const
 {
     reflection::hdict values;
     for (const auto& a : animations_)
-        values.emplace(scriptvm::makeString(a.name), scriptvm::makeString(a.handle.id()));
-    return scriptvm::Value{std::move(values)};
+        values.emplace(script::makeString(a.name), script::makeString(a.handle.id()));
+    return script::Value{std::move(values)};
 }
 
-scriptvm::Value Content::soundIds() const
+script::Value Content::soundIds() const
 {
     reflection::hlist values;
     for (const auto& sound : sounds)
-        values.push_back(scriptvm::makeString(sound.id()));
-    return scriptvm::Value{std::move(values)};
+        values.push_back(script::makeString(sound.id()));
+    return script::Value{std::move(values)};
 }
 
-core::SharedPtr<const core::pmr::Vector<renderer::ui::SpriteGlyph>> Content::font() const
+core::SharedPtr<const core::pmr::Vector<scene2d::SpriteGlyph>> Content::font() const
 {
-    auto values = core::makeShared<core::pmr::Vector<renderer::ui::SpriteGlyph>>();
+    auto values = core::makeShared<core::pmr::Vector<scene2d::SpriteGlyph>>();
     for (unsigned code = 32; code < 128; ++code) {
         char name[32];
         std::snprintf(name, sizeof(name), "glyph_%u", code);

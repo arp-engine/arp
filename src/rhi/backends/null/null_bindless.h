@@ -1,8 +1,8 @@
 #pragma once
-#include "rhi/frontend/bindless_compute_binding.h"
-#include "rhi/frontend/bindless_graphics_binding.h"
-#include "rhi/frontend/bindless_shader_package.h"
-#include "rhi/frontend/bindless_snapshot.h"
+#include "rhi/frontend/bindless/bindless_compute_binding.h"
+#include "rhi/frontend/bindless/bindless_graphics_binding.h"
+#include "rhi/frontend/bindless/bindless_shader_package.h"
+#include "rhi/frontend/bindless/bindless_snapshot.h"
 #include "rhi/gpu_bindless.h"
 
 namespace arp::rhi::null_backend {

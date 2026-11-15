@@ -2,7 +2,7 @@
 #include "core/ownership/lifetime_epoch.h"
 #include "core/ownership/mutation_journal.h"
 #include "null_backend_internal.h"
-#include "rhi/frontend/descriptor_state_copy.h"
+#include "rhi/frontend/descriptor/descriptor_state_copy.h"
 
 #include <utility>
 #include <vector>
@@ -401,20 +401,26 @@ public:
         return {true, "", setIndex, descriptorCount};
     }
 
-    arp::core::UniquePtr<DescriptorSet> allocateDescriptorSet(
+    ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::DescriptorSet>> allocateDescriptorSet(
         const DescriptorSetDesc& desc) override
-    {
+    try {
+        using Output = ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::DescriptorSet>>;
         auto copied = arp::rhi::DescriptorStateCopy::copy(desc);
-        return core::withMutationRollback(
-            [&]() -> core::UniquePtr<DescriptorSet> {
-                auto allocation = allocateSet(copied.layout);
-                if (!allocation.success) {
-                    return nullptr;
-                }
-                return arp::core::makeUnique<NullDescriptorSet>(
-                    std::move(copied), std::move(allocation), registry_, generation_);
-            },
-            stats_);
+        core::MutationSnapshot snapshot0(stats_);
+        core::MutationJournal journal;
+        if (!(snapshot0.prepare(journal)))
+            throw core::DiagnosticError("RHI-DESCRIPTOR-ALLOCATION-JOURNAL");
+        auto allocation = allocateSet(copied.layout);
+        if (!allocation.success) {
+            return Output::failure(allocation.diagnostics.c_str());
+        }
+        auto candidate = arp::core::makeUnique<NullDescriptorSet>(
+            std::move(copied), std::move(allocation), registry_, generation_);
+        journal.commit();
+        return Output::success(std::move(candidate));
+    } catch (const std::bad_alloc&) {
+        return ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::DescriptorSet>>::failure(
+            "RHI-DESCRIPTOR-ALLOCATION-CPU-ALLOCATION");
     }
 
     DescriptorTableAllocation allocateTable(const DescriptorTableDesc& desc) override
@@ -447,20 +453,26 @@ public:
         return {true, "", tableIndex, desc.capacity};
     }
 
-    arp::core::UniquePtr<DescriptorTable> allocateDescriptorTable(
+    ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::DescriptorTable>> allocateDescriptorTable(
         const DescriptorTableDesc& desc) override
-    {
+    try {
+        using Output = ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::DescriptorTable>>;
         auto copied = arp::rhi::DescriptorStateCopy::copy(desc);
-        return core::withMutationRollback(
-            [&]() -> core::UniquePtr<DescriptorTable> {
-                auto allocation = allocateTable(copied);
-                if (!allocation.success) {
-                    return nullptr;
-                }
-                return arp::core::makeUnique<NullDescriptorTable>(
-                    std::move(copied), std::move(allocation), registry_, generation_);
-            },
-            stats_);
+        core::MutationSnapshot snapshot0(stats_);
+        core::MutationJournal journal;
+        if (!(snapshot0.prepare(journal)))
+            throw core::DiagnosticError("RHI-DESCRIPTOR-ALLOCATION-JOURNAL");
+        auto allocation = allocateTable(copied);
+        if (!allocation.success) {
+            return Output::failure(allocation.diagnostics.c_str());
+        }
+        auto candidate = arp::core::makeUnique<NullDescriptorTable>(
+            std::move(copied), std::move(allocation), registry_, generation_);
+        journal.commit();
+        return Output::success(std::move(candidate));
+    } catch (const std::bad_alloc&) {
+        return ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::DescriptorTable>>::failure(
+            "RHI-DESCRIPTOR-ALLOCATION-CPU-ALLOCATION");
     }
 
     DescriptorArenaStats stats() const override
@@ -471,12 +483,14 @@ public:
         return result;
     }
 
-    void reset() override
+    Status reset() override
     {
         stats_.allocatedSets = 0;
         stats_.allocatedTables = 0;
         stats_.allocatedDescriptors = 0;
         generation_.advance();
+        return generation_.isActive() ? Status::success()
+                                      : Status::failure("RHI-DESCRIPTOR-GENERATION-EXHAUSTED");
     }
 
     core::LifetimeEpoch::Ticket allocationEpochTicket() const noexcept override

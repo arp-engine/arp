@@ -1,6 +1,6 @@
 #pragma once
 #include "core/memory/cpu_allocator.h"
-#include "rhi/frontend/query_slot_declaration_control.h"
+#include "rhi/frontend/query/query_slot_declaration_control.h"
 
 #include <array>
 #include <cassert>

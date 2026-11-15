@@ -4,9 +4,9 @@
 #include "core/ownership/shared_identity_projection.h"
 #include "rhi/backends/vulkan/vulkan_backend_objects.h"
 #include "rhi/backends/vulkan/vulkan_bindless.h"
-#include "rhi/frontend/bindless_graphics_depth_content.h"
-#include "rhi/frontend/bindless_root_callback.h"
-#include "rhi/frontend/completed_color_texture_view.h"
+#include "rhi/frontend/bindless/bindless_graphics_depth_content.h"
+#include "rhi/frontend/bindless/bindless_root_callback.h"
+#include "rhi/frontend/model/completed_color_texture_view.h"
 #include "rhi/semantics/bindless_original_preparation_lowering.h"
 
 namespace arp::rhi_vulkan {

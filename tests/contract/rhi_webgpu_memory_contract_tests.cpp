@@ -6,7 +6,7 @@
 // sequences use the project PMR containers instead.
 
 #include "core/memory/cpu_allocator.h"
-#include "rhi/frontend/transfer_validation.h"
+#include "rhi/semantics/transfer_validation.h"
 
 #include <cassert>
 #include <cstdint>
@@ -96,7 +96,7 @@ int main()
     // contract, so a BC7 upload must derive its final byte range through
     // copyRowCount() rather than multiplying by the texel height.
     const auto backendCommands = readText(backendRoot / "webgpu_backend_commands.cpp");
-    const auto nativeTransfer = readText(backendRoot / "webgpu_native_transfer_commands.cpp");
+    const auto nativeTransfer = readText(backendRoot / "webgpu_native_commands.cpp");
     assert(backendCommands.find("copyRowCount(") != std::pmr::string::npos);
     assert(
         backendCommands.find(

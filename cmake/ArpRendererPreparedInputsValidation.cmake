@@ -4,9 +4,12 @@ function(arp_add_renderer_prepared_inputs_validation)
     endif()
     set(directory "${CMAKE_CURRENT_BINARY_DIR}/renderer-prepared-input-fixture")
     set(publications)
+    # The five renderers with production prepared-input entry points.
+    # Mixed compute/graphics SSR execution stays in the postprocess fixture.
     foreach(module IN ITEMS fxaa wocc_taa ssao display_transfer scene_2d_sprites)
         set(publication "${directory}/${module}.artifact-set.yaml")
         add_custom_command(OUTPUT "${publication}"
+            BYPRODUCTS "${directory}/${module}.shader_bindings.h"
             COMMAND "${Python3_EXECUTABLE}" -X utf8 "${CMAKE_CURRENT_SOURCE_DIR}/scripts/compile_shaders.py" ${ARP_SHADER_TOOL_INPUT_ARGS}
                 --slangc "${SLANGC_EXECUTABLE}" --spirv-reflect "${SPIRV_REFLECT_EXECUTABLE}"
                 --out-dir "${directory}" --module "${module}"
@@ -28,16 +31,17 @@ function(arp_add_renderer_prepared_inputs_validation)
         VERBATIM)
     add_custom_target(arp_renderer_prepared_input_fixture DEPENDS ${publications} "${stageProof}")
     add_executable(arp_renderer_prepared_inputs_tests tests/contract/renderer_prepared_inputs_tests.cpp)
-    target_include_directories(arp_renderer_prepared_inputs_tests PRIVATE . src)
+    target_include_directories(arp_renderer_prepared_inputs_tests PRIVATE . src "${directory}")
     target_compile_definitions(arp_renderer_prepared_inputs_tests PRIVATE ARP_PREPARED_FIXTURE_DIR="${directory}")
     if(APPLE)
         target_link_libraries(arp_renderer_prepared_inputs_tests PRIVATE arp_renderer arp_2d_renderer
-            arp_ui_runtime arp_resource arp_scriptvm_host_plugin_runtime arp_3d
+            arp_ui_runtime arp_resource arp_script_host_plugin_runtime arp_3d
             arp_renderer_rhi_contracts arp_rhi arp_rhi_semantics)
+        target_link_libraries(arp_renderer_prepared_inputs_tests PRIVATE arp_rhi_null)
     else()
         target_link_libraries(arp_renderer_prepared_inputs_tests PRIVATE arp_renderer arp_2d_renderer
-            "$<LINK_GROUP:RESCAN,arp_ui_runtime,arp_resource,arp_scriptvm_host_plugin_runtime,arp_3d>"
-            "$<LINK_GROUP:RESCAN,arp_renderer_rhi_contracts,arp_rhi,arp_rhi_semantics>")
+            "$<LINK_GROUP:RESCAN,arp_ui_runtime,arp_resource,arp_script_host_plugin_runtime,arp_3d,arp_ui_render_resources,arp_sprite_resources>"
+            "$<LINK_GROUP:RESCAN,arp_renderer_rhi_contracts,arp_rhi,arp_rhi_semantics,arp_rhi_null,arp_rhi_conformance>")
     endif()
     target_compile_options(arp_renderer_prepared_inputs_tests PRIVATE -UNDEBUG)
     arp_add_mingw_static_runtime(arp_renderer_prepared_inputs_tests)
@@ -64,9 +68,10 @@ function(arp_add_renderer_prepared_inputs_validation)
         endif()
         target_compile_options(arp_renderer_prepared_inputs_vulkan_smoke PRIVATE -UNDEBUG)
         target_link_libraries(arp_renderer_prepared_inputs_vulkan_smoke PRIVATE arp_scene_assets arp_renderer
-            arp_2d_renderer arp_physics2d arp_platform arp_rhi arp_rhi_semantics
-            "$<LINK_GROUP:RESCAN,arp_gui,arp_ui_runtime,arp_resource,arp_scriptvm_host_plugin_runtime,arp_3d>"
-            arp_scriptvm_runtime arp_scriptvm_ir arp_scriptvm_frontend arp_scriptvm_interpreter arp_scriptvm_aot_tooling)
+            arp_2d_renderer arp_2d_resources arp_physics2d arp_platform arp_rhi arp_rhi_semantics
+            "$<LINK_GROUP:RESCAN,arp_gui,arp_ui_runtime,arp_resource,arp_script_host_plugin_runtime,arp_3d,arp_ui_render_resources,arp_sprite_resources>"
+            arp_script_runtime arp_script_ir arp_script_frontend arp_script_interpreter arp_script_aot_tooling)
+        target_link_libraries(arp_renderer_prepared_inputs_vulkan_smoke PRIVATE arp_rhi_null)
         arp_add_mingw_static_runtime(arp_renderer_prepared_inputs_vulkan_smoke)
         add_dependencies(arp_renderer_prepared_inputs_vulkan_smoke arp_renderer_prepared_input_fixture arp_compile_shaders)
         add_test(NAME arp_renderer_prepared_inputs_vulkan_smoke COMMAND arp_renderer_prepared_inputs_vulkan_smoke)

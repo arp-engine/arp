@@ -1,6 +1,7 @@
 #include "renderer/render_graph/compiled_frame_graph.h"
 #include "renderer/render_graph/frame_graph_resource_pool.h"
 #include "renderer/render_graph/render_graph.h"
+#include "rhi/frontend/memory/memory_physical_budget_ledger.h"
 #include "tests/fixtures/capability_override_device.h"
 #include "tests/fixtures/vulkan_heap_owner_fixture.h"
 

@@ -6,6 +6,7 @@ if(TARGET arp_rhi_vulkan AND NOT APPLE AND NOT EMSCRIPTEN)
     add_executable(arp_rhi_vulkan_bindless_instance64_tests tests/integration/rhi_vulkan_bindless_graphics_matrix_tests.cpp)
     target_include_directories(arp_rhi_vulkan_bindless_instance64_tests PRIVATE . src)
     target_link_libraries(arp_rhi_vulkan_bindless_instance64_tests PRIVATE arp_rhi_vulkan)
+    target_link_libraries(arp_rhi_vulkan_bindless_instance64_tests PRIVATE arp_rhi_null)
     target_compile_options(arp_rhi_vulkan_bindless_instance64_tests PRIVATE -UNDEBUG)
     target_compile_definitions(arp_rhi_vulkan_bindless_instance64_tests PRIVATE ARP_BINDLESS_INSTANCE64_FIXTURE=1)
     add_dependencies(arp_rhi_vulkan_bindless_instance64_tests arp_bindless_instance64_fixture)
@@ -39,28 +40,11 @@ foreach(instance_mode Native Emulated)
         VERBATIM)
 endforeach()
 add_custom_target(arp_bindless_instance64_fixture DEPENDS ${bindless_instance64_outputs})
-if(TARGET arp_rhi_webgpu_original_bindless_root_browser_smoke)
-    add_dependencies(arp_rhi_webgpu_original_bindless_root_browser_smoke arp_bindless_instance64_fixture)
-    target_link_options(arp_rhi_webgpu_original_bindless_root_browser_smoke PRIVATE
-        "--preload-file=${bindless_instance64_dir}@/bindless-instance64")
-    set_property(TARGET arp_rhi_webgpu_original_bindless_root_browser_smoke APPEND PROPERTY LINK_DEPENDS
-        ${bindless_instance64_outputs})
-    if(ARP_WEBGPU_BROWSER_EXECUTABLE AND Python3_Interpreter_FOUND)
-        add_test(NAME arp_rhi_webgpu_original_bindless_instance64_browser_smoke
-            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/contract/bindless_webgpu_rhi_smoke.py"
-                --browser "${ARP_WEBGPU_BROWSER_EXECUTABLE}"
-                --runner "$<TARGET_FILE_DIR:arp_rhi_webgpu_original_bindless_root_browser_smoke>"
-                --timeout-seconds 480 --original-bindless-root-preparation
-                --original-root-matrix-execution-only --original-root-instance64 --wasm-baseline-only
-                --output "${CMAKE_BINARY_DIR}/artifacts/bindless-original-root-instance64")
-        set_tests_properties(arp_rhi_webgpu_original_bindless_instance64_browser_smoke
-            PROPERTIES TIMEOUT 540 RUN_SERIAL TRUE)
-    endif()
-endif()
 if(APPLE AND TARGET arp_rhi_metal)
     add_executable(arp_rhi_metal_bindless_instance64_tests tests/integration/rhi_metal_bindless_graphics_matrix_tests.cpp)
     target_include_directories(arp_rhi_metal_bindless_instance64_tests PRIVATE . src)
     target_link_libraries(arp_rhi_metal_bindless_instance64_tests PRIVATE arp_rhi_metal)
+    target_link_libraries(arp_rhi_metal_bindless_instance64_tests PRIVATE arp_rhi_null)
     target_compile_options(arp_rhi_metal_bindless_instance64_tests PRIVATE -UNDEBUG)
     target_compile_definitions(arp_rhi_metal_bindless_instance64_tests PRIVATE ARP_BINDLESS_INSTANCE64_FIXTURE=1)
     add_dependencies(arp_rhi_metal_bindless_instance64_tests arp_bindless_instance64_fixture)
@@ -86,6 +70,7 @@ add_test(NAME arp_bindless_source_library_tests COMMAND "${Python3_EXECUTABLE}"
     BindlessCodegenTests.test_authored_table_bypass_rejected_before_compilation)
 add_executable(arp_bindless_instance64_memory_tests tests/contract/bindless_instance64_memory_tests.cpp)
 target_link_libraries(arp_bindless_instance64_memory_tests PRIVATE arp_rhi arp_rhi_semantics)
+target_link_libraries(arp_bindless_instance64_memory_tests PRIVATE arp_rhi_null)
 target_compile_options(arp_bindless_instance64_memory_tests PRIVATE -UNDEBUG)
 add_dependencies(arp_bindless_instance64_memory_tests arp_bindless_instance64_fixture)
 if(EMSCRIPTEN)

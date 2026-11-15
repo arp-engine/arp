@@ -38,14 +38,18 @@ class VulkanHeadlessRuntime final {
 
 public:
     explicit VulkanHeadlessRuntime(bool enableDescriptorIndexing = false,
-        PFN_vkGetDeviceProcAddr deviceResolver = vkGetDeviceProcAddr,
+        PFN_vkGetDeviceProcAddr deviceResolver = nullptr,
         bool useGraphicsQueueForPresent = false,
         bool enableHostQueryReset = true,
         bool enableShaderDrawParameters = true,
         bool reportShaderDrawParameters = true,
-        PFN_vkGetInstanceProcAddr instanceResolver = vkGetInstanceProcAddr)
+        PFN_vkGetInstanceProcAddr instanceResolver = nullptr)
         : owner_(core::makeShared<NativeOwner>())
     {
+        if (rhi_vulkan::VulkanRhiRuntime::initializeLoader() != VK_SUCCESS) {
+            std::fprintf(stderr, "RHI-VULKAN-LOADER-INITIALIZATION-FAILED\n");
+            return;
+        }
         VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
         app.pApplicationName = "ArpNativeCompletionFixture";
         app.apiVersion = VK_API_VERSION_1_2;
@@ -57,6 +61,11 @@ public:
                 stderr, "Native fixture vkCreateInstance failed: %d\n", int(instanceResult));
             return;
         }
+        volkLoadInstance(owner_->instance);
+        if (!deviceResolver)
+            deviceResolver = vkGetDeviceProcAddr;
+        if (!instanceResolver)
+            instanceResolver = vkGetInstanceProcAddr;
         std::uint32_t count = 0;
         const auto countResult = vkEnumeratePhysicalDevices(owner_->instance, &count, nullptr);
         if (countResult != VK_SUCCESS) {
@@ -173,13 +182,19 @@ public:
                 desc.indirectFirstInstanceEnablementReported = true;
                 desc.indirectFirstInstanceEnabled =
                     enabled.features.drawIndirectFirstInstance == VK_TRUE;
+                desc.indirectDrawEnablementReported = true;
+                desc.multiDrawIndirectEnabled = enabled.features.multiDrawIndirect == VK_TRUE;
+                desc.drawIndirectCountEnabled = enabled12.drawIndirectCount == VK_TRUE;
                 desc.shaderDrawParametersEnablementReported = reportShaderDrawParameters;
                 desc.shaderDrawParametersEnabled = enabled11.shaderDrawParameters == VK_TRUE;
                 desc.timelineSemaphoreEnablementReported = true;
                 desc.timelineSemaphoreEnabled = true;
                 desc.hostQueryResetEnablementReported = true;
                 desc.hostQueryResetEnabled = enabled12.hostQueryReset == VK_TRUE;
-                runtime_ = rhi_vulkan::createVulkanRhiRuntime(desc);
+                runtimeDesc_ = desc;
+                auto runtimeCreation = rhi_vulkan::createVulkanRhiRuntime(desc);
+                if (runtimeCreation)
+                    runtime_ = std::move(runtimeCreation).takeValue();
                 if (!runtime_)
                     std::fprintf(stderr,
                         "Native fixture createVulkanRhiRuntime failed: device=%s family=%u\n",
@@ -200,11 +215,21 @@ public:
 
     const std::shared_ptr<rhi_vulkan::VulkanRhiRuntime>& runtime() const { return runtime_; }
 
+    // Fault injection must precede runtime publication. A sibling preserves all
+    // queried enablement and native custody; it never mutates the live dispatch.
+    std::shared_ptr<rhi_vulkan::VulkanRhiRuntime> createSiblingRuntime() const
+    {
+        auto result = rhi_vulkan::createVulkanRhiRuntime(runtimeDesc_);
+        result.status().requireSuccess();
+        return std::move(result).takeValue();
+    }
+
     VkDevice device() const { return owner_->device; }
 
     std::weak_ptr<rhi_vulkan::VulkanRhiNativeRuntimeOwner> nativeOwner() const { return owner_; }
 
 private:
+    rhi_vulkan::VulkanRhiRuntimeDesc runtimeDesc_;
     std::shared_ptr<NativeOwner> owner_;
     std::shared_ptr<rhi_vulkan::VulkanRhiRuntime> runtime_;
 };

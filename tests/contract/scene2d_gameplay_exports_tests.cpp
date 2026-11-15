@@ -8,7 +8,7 @@
 namespace {
 using namespace arp;
 
-bool exported(scriptvm::ModuleRegistry& modules, const char* type, const char* member, int arity)
+bool exported(script::ModuleRegistry& modules, const char* type, const char* member, int arity)
 {
     const auto* info = modules.findType("arp_scene2d", type);
     const auto name = core::pmr::String(type) + "." + member;

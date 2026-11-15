@@ -68,6 +68,17 @@
 
     _runtimeSmokeExecuted = YES;
     arp::rhi_metal::MetalRhiAppleRuntimeSmokeDesc desc;
+    // Device creation verifies this declared contract against the native probe,
+    // just as the desktop Metal RenderSystem does before publishing capabilities.
+    desc.deviceDesc.capabilityContract =
+        arp::rhi::semantics::nativeBackendCapabilityContract(arp::rhi::Backend::Metal);
+    desc.deviceDesc.capabilityContract.queriedFromNativeDevice = true;
+    desc.deviceDesc.capabilityContract.queriedExtendedFeatures = true;
+    // The smoke records one 1024-byte texture upload and observes completion.
+    desc.deviceDesc.memoryBudgetBytes = 16u * 1024u * 1024u;
+    desc.deviceDesc.uploadStagingPageSizeBytes = 1024u;
+    desc.deviceDesc.uploadStagingMaxPageCount = 1u;
+    desc.deviceDesc.uploadStagingMetadata = {1u, 64u * 1024u};
     desc.surfaceName = "ArpIosSmokeLayer";
     desc.extent = {320u, 180u};
     const auto report = arp::rhi_metal::runMetalRhiAppleRuntimeSmoke(desc);

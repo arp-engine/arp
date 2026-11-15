@@ -9,12 +9,12 @@
 #include "rhi/backends/webgpu/webgpu_readback_results.h"
 #include "rhi/backends/webgpu/webgpu_texture_readback_cold_budget_lowering.h"
 #include "rhi/backends/webgpu/webgpu_upload_preparation.h"
-#include "rhi/frontend/bindless_image_and_indirect_validation.h"
-#include "rhi/frontend/bindless_recording_validation.h"
-#include "rhi/frontend/general_initialized_buffer_content.h"
-#include "rhi/frontend/pipeline_creation_validation.h"
-#include "rhi/frontend/pipeline_depth_table_lowering_validation.h"
-#include "rhi/frontend/pipeline_shader_interface_validation.h"
+#include "rhi/frontend/bindless/bindless_image_and_indirect_validation.h"
+#include "rhi/frontend/bindless/bindless_recording_validation.h"
+#include "rhi/frontend/pipeline/pipeline_creation_validation.h"
+#include "rhi/frontend/pipeline/pipeline_depth_table_lowering_validation.h"
+#include "rhi/frontend/pipeline/pipeline_shader_interface_validation.h"
+#include "rhi/frontend/resource/general_initialized_buffer_content.h"
 #include "rhi/semantics/bindless_completed_image_lowering.h"
 #include "rhi/semantics/bindless_entry_access.h"
 #include "rhi/semantics/bindless_graphics_execution_lowering.h"
@@ -23,8 +23,7 @@
 #include "rhi/semantics/bindless_pipeline_interface.h"
 #include "rhi/semantics/bindless_storage_image_lowering.h"
 #include "rhi/semantics/command_lowering.h"
-#include "rhi/semantics/original_artifact_compute_creation_lowering.h"
-#include "rhi/semantics/original_artifact_graphics_creation_lowering.h"
+#include "rhi/semantics/pipeline_creation_lowering.h"
 #include "rhi/semantics/render_target_coordinates.h"
 #include "tests/fixtures/rhi_webgl_dispatch_decision_assertions.h"
 #include "tests/fixtures/webgpu_original_query_source_gate_fixture.h"
@@ -845,13 +844,13 @@ void composedGates()
             const semantics::OriginalArtifactCreationLowering::Facts facts{
                 fact, fact, fact, fact, fact, fact, fact};
             dispatch_test::verify("graphics creation",
-                semantics::OriginalArtifactGraphicsCreationLowering::decide(backend, facts),
+                semantics::OriginalArtifactCreationLowering::decideGraphics(backend, facts),
                 true,
                 false);
-            const semantics::OriginalArtifactComputeCreationLowering::Facts computeFacts{
+            const semantics::OriginalArtifactCreationLowering::Facts computeFacts{
                 fact, fact, fact, fact, fact, fact, fact};
             dispatch_test::verify("compute creation",
-                semantics::OriginalArtifactComputeCreationLowering::decide(backend, computeFacts),
+                semantics::OriginalArtifactCreationLowering::decideCompute(backend, computeFacts),
                 true,
                 false);
             const auto preflight = Preflight::lowering(backend,

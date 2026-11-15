@@ -1,13 +1,142 @@
 #pragma once
 #include "rhi/backends/webgpu/webgpu_command_inputs.h"
-#include "rhi/backends/webgpu/webgpu_original_buffer_upload_validation.h"
-#include "rhi/backends/webgpu/webgpu_original_texture_readback_validation.h"
-#include "rhi/backends/webgpu/webgpu_original_texture_upload_validation.h"
 #include "rhi/backends/webgpu/webgpu_transfer_copy_validation.h"
-#include "rhi/frontend/command_arguments.h"
-#include "rhi/frontend/command_model.h"
+#include "rhi/frontend/command/command_arguments.h"
+#include "rhi/frontend/model/command_model.h"
+#include "rhi/frontend/transfer/transfer_upload_input.h"
 
 namespace arp::rhi_webgpu {
+// Exact source/descriptor/positional metadata binding. No native authority.
+class WebGpuOriginalBufferUploadValidation final {
+public:
+    static const char* validate(const WebGpuGenericCommandProjection& graph,
+        const rhi::BufferUploadArguments& arguments,
+        std::size_t firstReference) noexcept
+    {
+        if (const auto* id = graph.validate())
+            return id;
+        const auto& references = graph.references();
+        if (firstReference > references.size() || references.size() - firstReference < 3u)
+            return "RHI-WEBGPU-ORIGINAL-UPLOAD-REFERENCE";
+        using D = WebGpuCommandReferenceDomain;
+        using S = WebGpuCommandReferenceSource;
+        const auto& source = references[firstReference];
+        const auto& destination = references[firstReference + 1u];
+        const auto& upload = references[firstReference + 2u];
+        if (source.domain != D::Buffer || destination.domain != D::Buffer
+            || upload.domain != D::Upload || source.source != S::Transfer
+            || destination.source != S::Transfer || upload.source != S::OriginalBufferUpload
+            || source.sourceIndex || destination.sourceIndex
+            || source.resource != arguments.source()
+            || destination.resource != arguments.destination()
+            || upload.resource != arguments.source()
+            || upload.sourceIndex >= graph.originalUploads().size())
+            return "RHI-WEBGPU-ORIGINAL-UPLOAD-REFERENCE";
+        const auto& original = *graph.originalUploads()[upload.sourceIndex];
+        if (!arguments.backendOwnedStaging()
+            || arguments.stagingIntent() != rhi::StagingIntent::Upload)
+            return "RHI-WEBGPU-ORIGINAL-UPLOAD-STAGING-INTENT";
+        rhi::BufferCopyDesc copy;
+        if (!arguments.copyArguments().write(copy))
+            return "RHI-WEBGPU-ORIGINAL-UPLOAD-KIND";
+        if (copy.sizeBytes != original.sizeBytes()
+            || arguments.frameSerial() != original.frameSerial())
+            return "RHI-WEBGPU-ORIGINAL-UPLOAD-SOURCE-FACTS";
+        // Graph validation has already proved the exact source capsule/Transfer
+        // native payload, allocation owner and readiness join.
+        return WebGpuTransferCopyValidation::validate(*graph.transfer(), arguments.copyArguments());
+    }
+};
+
+// Full positional original input binding only, without privileged native writes.
+class WebGpuOriginalTextureUploadValidation final {
+public:
+    static const char* validate(const WebGpuGenericCommandProjection& graph,
+        const rhi::TextureUploadOriginalInputArguments& arguments,
+        std::size_t firstReference) noexcept
+    {
+        if (const auto* id = graph.validate())
+            return id;
+        const auto& input = arguments.originalInput();
+        if (!input || !input->hasQuotaBoundSharedOwner(input))
+            return "RHI-WEBGPU-ORIGINAL-TEXTURE-UPLOAD-INPUT";
+        const auto& references = graph.references();
+        if (firstReference > references.size() || references.size() - firstReference < 2u)
+            return "RHI-WEBGPU-ORIGINAL-TEXTURE-UPLOAD-REFERENCE";
+        using D = WebGpuCommandReferenceDomain;
+        using S = WebGpuCommandReferenceSource;
+        const auto& texture = references[firstReference];
+        const auto& upload = references[firstReference + 1u];
+        rhi::UploadTextureDesc fields;
+        input->scalarFields().writeScalarFields(fields);
+        if (texture.domain != D::Texture || upload.domain != D::Upload
+            || texture.source != S::OriginalTextureUpload
+            || upload.source != S::OriginalTextureUpload
+            || texture.sourceIndex != upload.sourceIndex
+            || upload.sourceIndex >= graph.originalTextureUploads().size()
+            || texture.resource != fields.destinationTexture
+            || upload.resource != fields.destinationTexture)
+            return "RHI-WEBGPU-ORIGINAL-TEXTURE-UPLOAD-REFERENCE";
+        const auto& source = graph.originalTextureUploads()[upload.sourceIndex];
+        for (std::size_t i = 0u; i < source->packing()->mipLayouts().size(); ++i) {
+            rhi::semantics::TextureUploadPackedCopy mapped;
+            if (const auto* id = WebGpuOriginalTextureUploadSource::mapPackedCopyOriginal(
+                    source, input, i, mapped))
+                return id;
+        }
+        return nullptr;
+    }
+};
+
+// Full positional original input/pair binding only. No privileged copy/map
+// operation or current pending state proof is issued by this validator.
+class WebGpuOriginalTextureReadbackValidation final {
+public:
+    static const char* validate(const WebGpuGenericCommandProjection& graph,
+        const rhi::TextureReadbackOriginalInputArguments& arguments,
+        std::size_t firstReference) noexcept
+    {
+        if (const auto* id = graph.validate())
+            return id;
+        const auto& input = arguments.originalInput();
+        if (!input || !input->hasQuotaBoundSharedOwner(input))
+            return "RHI-WEBGPU-ORIGINAL-READBACK-INPUT";
+        const auto& references = graph.references();
+        if (firstReference > references.size() || references.size() - firstReference < 2u)
+            return "RHI-WEBGPU-ORIGINAL-READBACK-REFERENCE";
+        using D = WebGpuCommandReferenceDomain;
+        using S = WebGpuCommandReferenceSource;
+        const auto& texture = references[firstReference];
+        const auto& readback = references[firstReference + 1u];
+        rhi::ReadbackTextureDesc fields;
+        input->scalarFields().writeScalarFields(fields);
+        if (texture.domain != D::Texture || readback.domain != D::Readback
+            || texture.source != S::OriginalTextureReadback
+            || readback.source != S::OriginalTextureReadback
+            || texture.sourceIndex != readback.sourceIndex
+            || readback.sourceIndex >= graph.originalReadbacks().size()
+            || texture.resource != fields.sourceResource
+            || readback.resource != fields.destinationReadbackBuffer)
+            return "RHI-WEBGPU-ORIGINAL-READBACK-REFERENCE";
+        const auto& pair = graph.originalReadbacks()[readback.sourceIndex];
+        if (!core::SharedOwnerProjection::sameOwner(input, pair->layout()->inputOwner()))
+            return "RHI-WEBGPU-ORIGINAL-READBACK-FOREIGN-INPUT";
+        for (std::size_t i = 0u; i < pair->layout()->mipCopies().size(); ++i) {
+            const auto& original = pair->layout()->mipCopies()[i];
+            rhi::TextureReadbackLayout::Mip output;
+#if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
+            void* device = pair->destination()->nativeResource()->ownerDevice;
+#else
+            void* device = nullptr;
+#endif
+            if (const auto* id = WebGpuOriginalTextureReadbackPairProjection::mapMipOriginal(
+                    pair, input, i, original, device, output))
+                return id;
+        }
+        return nullptr;
+    }
+};
+
 struct WebGpuOriginalCommandInputsBudget {
     std::uint32_t contractVersion = 0u;
     bool prototypeOptIn = false;

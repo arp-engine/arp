@@ -1,0 +1,1 @@
+window.JimaoSurfaceKinds=["asphalt", "concrete", "brick", "epoxy", "paint", "hazard", "hull", "galv", "metal", "brushed", "rust", "diamond", "corrugated", "chainlink", "gunmetal", "polymer", "carbon", "fabric", "armor", "wood", "plastic", "tarp", "cardboard", "rope", "tire", "glass", "water"];

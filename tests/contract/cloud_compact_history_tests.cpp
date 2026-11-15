@@ -1,6 +1,6 @@
+#include "../fixtures/null_hidden_frame_fixture.h"
 #include "renderer/volumetric_cloud/cloud_prepared_pipelines.h"
 #include "rhi/backends/null/null_backend.h"
-#include "rhi/backends/null/null_hidden_frame_smoke.h"
 #include "tests/fixtures/cloud/cloud_fixture.h"
 
 #include <cassert>
@@ -110,10 +110,10 @@ int main(int argc, char** argv)
     desc.memory = rhi::MemoryUsage::CpuToGpu;
     desc.initialState = rhi::ResourceState::ShaderWrite;
     const auto before = device->memoryStats();
-    auto buffer = device->createBuffer(desc);
+    auto buffer = device->createBuffer(desc).takeValue();
     assert(buffer && buffer->desc().sizeBytes == 120u);
     buffer.reset();
     assert(device->memoryStats().allocatedBytes == before.allocatedBytes);
     if (argc == 2 && !std::strcmp(argv[1], "--null-hidden-frame"))
-        assert(rhi::NullHiddenFrameSmokeRunner(*device).run({}).success);
+        assert(arp::test::NullHiddenFrameFixture::run(*device).success);
 }

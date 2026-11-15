@@ -1,8 +1,8 @@
 #pragma once
 #include "rhi/backends/webgl/webgl_program_internal.h"
-#include "rhi/frontend/command_draw_validation.h"
-#include "rhi/frontend/pipeline_state_copy.h"
-#include "rhi/frontend/vertex_input_validation.h"
+#include "rhi/frontend/command/command_draw_validation.h"
+#include "rhi/frontend/pipeline/pipeline_state_copy.h"
+#include "rhi/semantics/vertex_input_validation.h"
 
 namespace arp::rhi::webgl {
 class WebGlPipelineLayout final : public PipelineLayout {
@@ -47,11 +47,16 @@ public:
         RenderPipelineDesc definition;
         VertexInputConsumptionContract vertexInput;
         ShaderPackageDesc package;
+        semantics::PushConstantBindingFacts pushBinding;
         semantics::WebGlPipelineCreationRequest request;
         PipelineValidationReport report;
     };
 
-    WebGlRenderPipeline(WebGlResourceFactoryKey, std::shared_ptr<Impl> p) : impl(std::move(p)) {}
+    WebGlRenderPipeline(WebGlResourceFactoryKey, std::shared_ptr<Impl> p)
+        : RenderPipeline(p->layout.get(), &p->package.reflection), impl(std::move(p))
+    {
+        impl->pushBinding = pushConstantBinding();
+    }
 
     const PipelineLayout* layout() const override { return impl->layout.get(); }
 

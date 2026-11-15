@@ -6,7 +6,7 @@
 #include "rhi/backends/webgpu/webgpu_original_state_transaction.h"
 #include "rhi/backends/webgpu/webgpu_original_texture_readback_copies.h"
 #include "rhi/backends/webgpu/webgpu_original_texture_upload_transaction.h"
-#include "rhi/frontend/transfer_readback_cold_budget.h"
+#include "rhi/frontend/transfer/transfer_readback_cold_budget.h"
 
 namespace arp::test {
 class WebGpuOriginalDeviceLossRegistrationFixture;

@@ -1,12 +1,15 @@
 #include "renderer/terrain_vegetation_submission.h"
 
+#include "rhi/frontend/memory/memory_shutdown_drain.h"
+#include "rhi/gpu_diagnostics.h"
+
 namespace arp::renderer {
 
 TerrainVegetationSubmission::~TerrainVegetationSubmission()
 {
     if (state_ == State::Attempted
-        || (state_ == State::Accepted && (!completion_ || !completion_->isSignaled())))
-        rhi::RhiErrorHandler::get().fatal("VEGETATION-SUBMISSION-DESTROY-BEFORE-COMPLETION");
+        || (state_ == State::Accepted && (!completion_ || !completion_->completed())))
+        rhi::fatalInvariant("VEGETATION-SUBMISSION-DESTROY-BEFORE-COMPLETION");
 }
 
 TerrainVegetationSubmission::Result TerrainVegetationSubmission::prepare(
@@ -74,13 +77,13 @@ const char* TerrainVegetationSubmission::beginUse(
 }
 
 void TerrainVegetationSubmission::onSubmitted(render_graph::PassSubmissionToken value,
-    const std::shared_ptr<const rhi::GpuFence>& completion) noexcept
+    const std::shared_ptr<const rhi::GpuCompletion>& completion) noexcept
 {
     if (!matches(value) || !completion || (state_ != State::Attempted && state_ != State::Accepted)
         || (state_ == State::Accepted
             && (completion_ != completion || completion_.owner_before(completion)
                 || completion.owner_before(completion_))))
-        rhi::RhiErrorHandler::get().fatal("VEGETATION-SUBMISSION-COMPLETION-CONFLICT");
+        rhi::fatalInvariant("VEGETATION-SUBMISSION-COMPLETION-CONFLICT");
     completion_ = completion;
     state_ = State::Accepted;
 }
@@ -97,7 +100,7 @@ bool TerrainVegetationSubmission::poll() noexcept
 {
     if (state_ == State::Completed)
         return true;
-    if (state_ != State::Accepted || !completion_ || !completion_->isSignaled())
+    if (state_ != State::Accepted || !completion_ || !completion_->completed())
         return false;
     release(State::Completed);
     return true;

@@ -65,38 +65,4 @@ FogResult planFog(
     return {};
 }
 
-FogResult buildFogVolumes(
-    const scene3d::Scene3DRenderQueue& queue, core::pmr::Vector<FogGpuVolume>& output)
-{
-    output.clear();
-    if (queue.hasFog() && !scene3d::validFog(queue.fog()))
-        return FogResult::failure("FOG-INVALID-GLOBAL");
-    for (const auto& v : queue.fogVolumes()) {
-        if (!scene3d::validFog(v.desc))
-            return FogResult::failure("FOG-INVALID-VOLUME");
-        if (!scene3d::validFogTransform(v.worldTransform))
-            return FogResult::failure("FOG-SINGULAR-TRANSFORM");
-        const auto& t = v.worldTransform;
-        const auto matrix = core::multiply(core::multiply(core::Mat4::translation(t.translation),
-                                               core::Mat4::rotation(t.rotation)),
-            core::Mat4::scale(t.scale));
-        const auto inv = core::inverse(matrix);
-        const auto check = core::multiply(matrix, inv);
-        for (std::size_t i = 0; i < 16; ++i)
-            if (!std::isfinite(check.m[i])
-                || std::fabs(check.m[i] - (i % 5 == 0 ? 1.0f : 0.0f)) > 0.001f)
-                return FogResult::failure("FOG-SINGULAR-TRANSFORM");
-        const auto& d = v.desc;
-        output.push_back({inv,
-            {d.scatteringColor.x, d.scatteringColor.y, d.scatteringColor.z, d.density},
-            {float(d.shape == scene3d::FogVolumeShape::Sphere),
-                d.edgeSoftness,
-                d.noiseScale,
-                d.noiseStrength},
-            {d.noiseVelocity.x, d.noiseVelocity.y, d.noiseVelocity.z, d.noiseContrast},
-            {d.noiseSeed, 0, 0, 0}});
-    }
-    return {};
-}
-
 } // namespace arp::renderer::fog

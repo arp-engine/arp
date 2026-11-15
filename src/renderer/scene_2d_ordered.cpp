@@ -1,12 +1,12 @@
-#include "2d/sprite_vertex_draw_plan.h"
 #include "core/diagnostics/diagnostic_error.h"
 #include "renderer/scene_2d_renderer.h"
-#include "rhi/frontend/descriptor_set_validation.h"
+#include "renderer/sprites/sprite_vertex_draw_plan.h"
+#include "rhi/frontend/descriptor/descriptor_set_validation.h"
 
 namespace arp::renderer {
 struct Scene2DRenderer::OrderedState {
     struct Atlas {
-        resource::ResourceHandle<scene2d::SpriteAtlasResource> source;
+        SpriteAtlasLease source;
         std::shared_ptr<rhi::GpuTexture> texture;
         std::shared_ptr<rhi::GpuSampler> sampler;
         core::UniquePtr<rhi::GpuTextureView> view;
@@ -32,7 +32,7 @@ struct Scene2DRenderer::OrderedState {
     std::shared_ptr<rhi::OriginalOrderedGraphicsExecution> execution;
     std::shared_ptr<rhi::RenderPipeline> pipeline;
     std::uint32_t maxAtlases;
-    scene2d::SpriteVertexDrawPlan vertices;
+    SpriteVertexDrawPlan vertices;
     std::shared_ptr<rhi::GpuSampler> sampler;
     core::pmr::Vector<std::shared_ptr<Atlas>> atlases{&core::defaultCpuMemoryResource()};
     core::pmr::Vector<std::shared_ptr<Slot>> slots{&core::defaultCpuMemoryResource()};
@@ -43,11 +43,12 @@ RendererResult Scene2DRenderer::createOrdered(const Scene2DOrderedRendererDesc& 
     if (pipeline_ || ordered_ || d.contractVersion != 1 || !d.execution || !d.pipeline
         || !d.maxSprites || !d.maxAtlases || !d.frameSlots)
         return {false, "ARP-2D-ORDERED-CONFIG"};
-    const char* id = d.execution->diagnostic(device_);
-    const auto* definition = id ? nullptr : d.execution->pipelineDefinition(*d.pipeline, id);
+    if (const auto* id = d.execution->diagnostic(device_))
+        return {false, id};
+    const auto definition = d.execution->pipelineDefinition(*d.pipeline);
     if (!definition)
-        return {false, id ? id : "ARP-2D-ORDERED-PIPELINE-OWNER"};
-    const auto& p = *definition;
+        return {false, definition.status().diagnosticId()};
+    const auto& p = *definition.value();
     if (d.shaderSourceSha256.size() != 64
         || !std::all_of(d.shaderSourceSha256.begin(),
             d.shaderSourceSha256.end(),
@@ -80,7 +81,7 @@ RendererResult Scene2DRenderer::createOrdered(const Scene2DOrderedRendererDesc& 
         || color.writeMask != rhi::ColorWriteMask::All || color.resolveTargetRequired)
         return {false, "ARP-2D-ORDERED-BLEND-CONTRACT"};
     const auto& stream = p.vertexBuffers[0];
-    if (stream.slot != 0 || stream.strideBytes != sizeof(scene2d::SpriteVertex)
+    if (stream.slot != 0 || stream.strideBytes != sizeof(SpriteVertex)
         || stream.inputRate != rhi::VertexInputRate::Vertex || stream.attributes.size() != 3)
         return {false, "ARP-2D-ORDERED-VERTEX-CONTRACT"};
     const std::array formats{
@@ -103,22 +104,24 @@ RendererResult Scene2DRenderer::createOrdered(const Scene2DOrderedRendererDesc& 
         sampler.label = "SpriteOrderedNearest";
         sampler.minFilter = sampler.magFilter = rhi::SamplerFilter::Nearest;
         sampler.mipFilter = rhi::SamplerMipFilter::None;
-        state->sampler = core::shareUnique(device_.createSampler(sampler));
-        if (!state->sampler)
-            return {false, "ARP-2D-ORDERED-SAMPLER"};
+        auto stateSamplerCreation = device_.createSampler(sampler);
+        if (!stateSamplerCreation)
+            return {false, stateSamplerCreation.status().diagnosticId()};
+        state->sampler = core::shareUnique(std::move(stateSamplerCreation).takeValue());
         state->atlases.reserve(d.maxAtlases);
         state->slots.reserve(d.frameSlots);
         for (std::uint32_t i = 0; i < d.frameSlots; ++i) {
             auto slot = core::makeShared<OrderedState::Slot>();
             slot->draws.reserve(d.maxSprites);
-            slot->buffer = core::shareUnique(device_.createBuffer({"SpriteOrderedVertices",
+            auto bufferCreation0 = device_.createBuffer({"SpriteOrderedVertices",
                 std::uint64_t{d.maxSprites} * core::QuadTriangleTopology::vertexCount
-                    * sizeof(scene2d::SpriteVertex),
+                    * sizeof(SpriteVertex),
                 rhi::ResourceUsage::VertexBuffer | rhi::ResourceUsage::CopyDst,
                 rhi::MemoryUsage::CpuToGpu,
-                rhi::ResourceState::ShaderRead}));
-            if (!slot->buffer)
-                return {false, "ARP-2D-ORDERED-FRAME-SLOT"};
+                rhi::ResourceState::ShaderRead});
+            if (!bufferCreation0)
+                return {false, bufferCreation0.status().diagnosticId()};
+            slot->buffer = core::shareUnique(std::move(bufferCreation0).takeValue());
             state->slots.push_back(std::move(slot));
         }
         ordered_ = std::move(state);
@@ -154,13 +157,12 @@ bool Scene2DRenderer::releaseOrderedReferences() noexcept
     return true;
 }
 
-bool Scene2DRenderer::unloadOrderedAtlas(resource::NameView id) noexcept
+bool Scene2DRenderer::retireOrderedAtlas(const SpriteAtlasLease& image) noexcept
 {
     auto& state = *ordered_;
     const auto found =
         std::find_if(state.atlases.begin(), state.atlases.end(), [&](const auto& atlas) {
-            const auto* source = atlas->source.get();
-            return source && source->reference().id == id;
+            return atlas->source == image;
         });
     if (found == state.atlases.end())
         return true;
@@ -170,54 +172,61 @@ bool Scene2DRenderer::unloadOrderedAtlas(resource::NameView id) noexcept
     return true;
 }
 
-RendererResult Scene2DRenderer::prepareOrderedAtlas(
-    resource::ResourceHandle<scene2d::SpriteAtlasResource> source)
+RendererResult Scene2DRenderer::prepareOrderedAtlas(SpriteAtlasLease source)
 try {
     auto& state = *ordered_;
     if (const auto* id = state.execution->diagnostic(device_))
         return {false, id};
-    if (!source.ready())
+    if (!source)
         return {false, "ARP-2D-ATLAS-NOT-READY"};
     for (const auto& atlas : state.atlases)
         if (atlas->source.get() == source.get())
             return {true, {}};
     if (state.atlases.size() >= state.maxAtlases)
         return {false, "ARP-2D-ATLAS-CAPACITY"};
-    const auto& image = source.get()->image();
+    const auto& image = source->image();
     if (image.srgb || !image.width || !image.height || image.width > UINT32_MAX / 4
         || image.rgba8.size() != std::uint64_t{image.width} * image.height * 4)
         return {false, "ARP-2D-ORDERED-ATLAS-LINEAR-RGBA8-REQUIRED"};
     auto atlas = core::makeShared<OrderedState::Atlas>();
     atlas->source = source;
     atlas->sampler = state.sampler;
-    atlas->texture = core::shareUnique(device_.createTexture({source.id(),
+    auto textureCreation0 = device_.createTexture({source->label(),
         {image.width, image.height, 1},
         rhi::TextureFormat::Rgba8Unorm,
         rhi::TextureUsage::Sampled | rhi::TextureUsage::CopyDst,
         rhi::MemoryUsage::GpuOnly,
-        rhi::ResourceState::ShaderRead}));
-    if (!atlas->texture)
-        return {false, "ARP-2D-ATLAS-TEXTURE"};
+        rhi::ResourceState::ShaderRead});
+    if (!textureCreation0)
+        return {false, textureCreation0.status().diagnosticId()};
+    atlas->texture = core::shareUnique(std::move(textureCreation0).takeValue());
     rhi::semantics::ClientTextureUpload upload;
     upload.contractVersion = 1;
     upload.extent = {image.width, image.height, 1};
     upload.bytesPerRow = image.width * 4;
     upload.bytes = image.rgba8;
     const auto uploaded = state.execution->uploadTexture(*atlas->texture, upload);
-    if (!uploaded.success)
-        return {false, uploaded.diagnostics};
-    atlas->view = device_.createTextureView(*atlas->texture,
+    if (!uploaded.ok())
+        return {false,
+            arp::core::pmr::String(
+                uploaded.status().diagnosticIdView(), &arp::core::defaultCpuMemoryResource())};
+    auto textureCreation1 = device_.createTextureView(*atlas->texture,
         {"SpriteOrderedAtlasView",
             rhi::TextureFormat::Rgba8Unorm,
             rhi::TextureUsage::Sampled,
             rhi::TextureViewDimension::Texture2D});
-    atlas->arena = device_.createDescriptorArena({"SpriteOrderedAtlasArena", 1, 2});
-    if (!atlas->view || !atlas->arena)
-        return {false, "ARP-2D-ATLAS-BINDING"};
-    atlas->set = atlas->arena->allocateDescriptorSet(
+    if (!textureCreation1)
+        return {false, textureCreation1.status().diagnosticId()};
+    atlas->view = std::move(textureCreation1).takeValue();
+    auto objectCreation0 = device_.createDescriptorArena({"SpriteOrderedAtlasArena", 1, 2});
+    if (!objectCreation0)
+        return {false, objectCreation0.status().diagnosticId()};
+    atlas->arena = std::move(objectCreation0).takeValue();
+    auto descriptorCreation0 = atlas->arena->allocateDescriptorSet(
         {"SpriteAtlasSet", state.pipeline->layout()->desc().descriptorLayouts[0]});
-    if (!atlas->set)
-        return {false, "ARP-2D-ATLAS-BINDING"};
+    if (!descriptorCreation0)
+        return {false, descriptorCreation0.status().diagnosticId()};
+    atlas->set = std::move(descriptorCreation0).takeValue();
     auto status = atlas->set->write({0,
         rhi::DescriptorType::SampledTexture,
         atlas->view->id(),
@@ -239,7 +248,7 @@ try {
 
 RendererResult Scene2DRenderer::addOrderedPass(render_graph::FrameGraph& graph,
     render_graph::TextureHandle target,
-    const scene2d::SpriteDrawPlan& plan,
+    const SpriteDrawPacket& plan,
     const Scene2DOrderedFrame& frame,
     rhi::LoadOp load,
     rhi::Color clear)
@@ -275,9 +284,9 @@ RendererResult Scene2DRenderer::addOrderedPass(render_graph::FrameGraph& graph,
     if (!state.vertices.vertices().empty()) {
         const auto written = device_.writeBuffer(*slot->buffer,
             state.vertices.vertices().data(),
-            state.vertices.vertices().size() * sizeof(scene2d::SpriteVertex));
-        if (!written.success)
-            return {false, written.diagnostics};
+            state.vertices.vertices().size() * sizeof(SpriteVertex));
+        if (!written.ok())
+            return {false, written.diagnosticId()};
     }
     const auto vertex = graph.importBufferRef(slot->buffer);
     auto pass = graph.addPass("Scene2DOrdered");
@@ -296,24 +305,19 @@ RendererResult Scene2DRenderer::addOrderedPass(render_graph::FrameGraph& graph,
     pass.executeRenderPass([slot = std::move(slot), pipeline, issuer, frame, extent](
                                render_graph::RenderPassContext& context) {
         auto& encoder = context.renderPass();
-        core::requireSuccessfulResult(encoder.setPipeline(*pipeline), "ARP-2D-ORDERED-PIPELINE");
-        core::requireSuccessfulResult(
-            encoder.setViewport({0, 0, float(extent.width), float(extent.height), 0, 1}),
-            "ARP-2D-ORDERED-VIEWPORT");
-        core::requireSuccessfulResult(encoder.setScissor(frame.clip), "ARP-2D-ORDERED-CLIP");
-        core::requireSuccessfulResult(
-            encoder.pushConstants(
-                rhi::ShaderStage::Vertex, 0, sizeof(frame.projection), &frame.projection),
-            "ARP-2D-ORDERED-PROJECTION");
-        core::requireSuccessfulResult(
-            encoder.bindVertexBuffer(0, *slot->buffer), "ARP-2D-ORDERED-VERTEX");
+        (encoder.setPipeline(*pipeline)).status().requireSuccess();
+        (encoder.setViewport({0, 0, float(extent.width), float(extent.height), 0, 1}))
+            .status()
+            .requireSuccess();
+        (encoder.setScissor(frame.clip)).status().requireSuccess();
+        (encoder.pushConstants(
+             rhi::ShaderStage::Vertex, 0, sizeof(frame.projection), &frame.projection))
+            .status()
+            .requireSuccess();
+        (encoder.bindVertexBuffer(0, *slot->buffer)).status().requireSuccess();
         for (const auto& draw : slot->draws) {
-            if (!draw.atlas->source.ready())
-                throw core::DiagnosticError("ARP-2D-DRAW-ATLAS-STALE");
-            core::requireSuccessfulResult(
-                encoder.bindDescriptorSet(0, *draw.atlas->set), "ARP-2D-ORDERED-ATLAS");
-            core::requireSuccessfulResult(
-                encoder.draw(draw.count, 1, draw.first, 0), "ARP-2D-ORDERED-DRAW");
+            (encoder.bindDescriptorSet(0, *draw.atlas->set)).status().requireSuccess();
+            (encoder.draw(draw.count, 1, draw.first, 0)).status().requireSuccess();
         }
     });
     lastDrawCount_ = static_cast<std::uint32_t>(state.vertices.batches().size());

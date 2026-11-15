@@ -10,10 +10,10 @@
 
 #include <initializer_list>
 
-namespace arp::scriptvm {
+namespace arp::script {
 class ScriptComponentModule;
 struct ScriptComponentIdentity;
-} // namespace arp::scriptvm
+} // namespace arp::script
 
 namespace arp::scene {
 
@@ -314,12 +314,12 @@ public:
     // factory. Identity is explicit; ordinary create keeps its duplicate gate.
     ScriptBehaviorComponent& restoreScriptComponent(GameObjectId owner,
         ComponentId,
-        scriptvm::ScriptComponentModule&,
-        const scriptvm::ScriptComponentIdentity&,
+        script::ScriptComponentModule&,
+        const script::ScriptComponentIdentity&,
         std::size_t componentIndex);
     ScriptBehaviorComponent& createScriptComponent(GameObjectId owner,
-        scriptvm::ScriptComponentModule&,
-        const scriptvm::ScriptComponentIdentity&,
+        script::ScriptComponentModule&,
+        const script::ScriptComponentIdentity&,
         std::size_t componentIndex);
     GameObject* resolveObject(GameObjectId) const noexcept;
     Component* resolveComponent(GameObjectId owner, ComponentId) const noexcept;

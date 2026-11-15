@@ -122,7 +122,7 @@ RendererSceneRuntimeFrameRhiPlanRequest sceneRuntimeRhiPlanRequestFromPayload(
     const SceneRuntimePipelinePayload& payload)
 {
     RendererSceneRuntimeFrameRhiPlanRequest request;
-    request.frame = payload.rendererFrame;
+    request.frame = payload.rendererFrame ? &*payload.rendererFrame : nullptr;
     request.requiresMultiplePhysicalPasses = payload.requiresMultiplePhysicalPasses;
     request.hasExplicitAttachmentContract = payload.hasExplicitAttachmentContract;
     request.hasExplicitPostprocessContract = payload.hasExplicitPostprocessContract;

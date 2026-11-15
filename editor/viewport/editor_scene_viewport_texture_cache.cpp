@@ -105,7 +105,9 @@ EditorSceneViewportTextureCacheResult EditorSceneViewportTextureCache::acquire(
     textureDesc.memory = rhi::MemoryUsage::GpuOnly;
     textureDesc.initialState =
         execution_ ? rhi::ResourceState::ShaderRead : rhi::ResourceState::Undefined;
-    auto texture = device.createTexture(textureDesc);
+    auto textureCreation0 = device.createTexture(textureDesc);
+    auto texture = (textureCreation0 ? std::move(textureCreation0).takeValue()
+                                     : decltype(std::move(textureCreation0).takeValue()){});
     if (!texture)
         return failure(Diagnostic::TextureCreateFailed, "RHI texture creation failed");
 
@@ -113,7 +115,9 @@ EditorSceneViewportTextureCacheResult EditorSceneViewportTextureCache::acquire(
     viewDesc.label = "EditorViewportTextureView";
     viewDesc.format = textureDesc.format;
     viewDesc.usage = rhi::TextureUsage::Sampled;
-    auto view = device.createTextureView(*texture, viewDesc);
+    auto textureCreation1 = device.createTextureView(*texture, viewDesc);
+    auto view = (textureCreation1 ? std::move(textureCreation1).takeValue()
+                                  : decltype(std::move(textureCreation1).takeValue()){});
     if (!view)
         return failure(Diagnostic::ViewCreateFailed, "RHI sampled texture view creation failed");
 
@@ -128,7 +132,11 @@ EditorSceneViewportTextureCacheResult EditorSceneViewportTextureCache::acquire(
         samplerDesc.addressU = rhi::SamplerAddressMode::Repeat;
         samplerDesc.addressV = rhi::SamplerAddressMode::Repeat;
         samplerDesc.addressW = rhi::SamplerAddressMode::ClampToEdge;
-        samplerCandidate = device.createSampler(samplerDesc);
+        auto samplerCandidateCreation = device.createSampler(samplerDesc);
+        if (!samplerCandidateCreation)
+            return failure(
+                Diagnostic::SamplerCreateFailed, samplerCandidateCreation.status().diagnosticId());
+        samplerCandidate = std::move(samplerCandidateCreation).takeValue();
         if (!samplerCandidate)
             return failure(Diagnostic::SamplerCreateFailed, "RHI PBR sampler creation failed");
     }
@@ -148,7 +156,9 @@ EditorSceneViewportTextureCacheResult EditorSceneViewportTextureCache::acquire(
         upload.bytesPerRow = packedRows.bytesPerRow;
         upload.bytes = packedRows.pixels;
         const auto result = execution_->uploadTexture(*texture, upload);
-        uploaded = {result.success, result.diagnostics};
+        uploaded = {result.ok(),
+            core::pmr::String(
+                result.status().diagnosticIdView(), &core::defaultCpuMemoryResource())};
     } else {
         uploaded = renderer::uploadTextureRgba8(device,
             *texture,

@@ -6,8 +6,8 @@
 namespace arp::scene {
 
 ScriptBehaviorComponent& Scene::IdentityRestoration::createScriptComponent(GameObjectId owner,
-    scriptvm::ScriptComponentModule& module,
-    const scriptvm::ScriptComponentIdentity& identity,
+    script::ScriptComponentModule& module,
+    const script::ScriptComponentIdentity& identity,
     std::size_t componentIndex)
 {
     return restoreScriptComponent(
@@ -16,8 +16,8 @@ ScriptBehaviorComponent& Scene::IdentityRestoration::createScriptComponent(GameO
 
 ScriptBehaviorComponent& Scene::IdentityRestoration::restoreScriptComponent(GameObjectId ownerId,
     ComponentId id,
-    scriptvm::ScriptComponentModule& module,
-    const scriptvm::ScriptComponentIdentity& identity,
+    script::ScriptComponentModule& module,
+    const script::ScriptComponentIdentity& identity,
     std::size_t componentIndex)
 {
     requirePreparing();

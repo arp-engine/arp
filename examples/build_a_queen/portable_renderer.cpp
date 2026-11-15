@@ -7,14 +7,6 @@
 namespace arp::build_a_queen {
 using namespace rhi;
 
-namespace {
-
-template <class Result> void require(const Result& r)
-{
-    core::requireSuccessfulResult(r, "QUEEN-ORDERED-DRAW");
-}
-} // namespace
-
 PortableQueenRenderer::PortableQueenRenderer(GpuDevice& device, PortableQueenDesc desc)
     : device_(device), config_(std::move(desc)), gui_(device)
 {}
@@ -22,12 +14,15 @@ PortableQueenRenderer::PortableQueenRenderer(GpuDevice& device, PortableQueenDes
 std::shared_ptr<GpuTexture> PortableQueenRenderer::target(
     const char* name, Extent2D extent, bool depth)
 {
-    auto texture = core::shareUnique(device_.createTexture({name,
+    auto textureCreation0 = device_.createTexture({name,
         {extent.width, extent.height, 1},
         depth ? TextureFormat::Depth24Stencil8 : TextureFormat::Rgba8Unorm,
         TextureUsage::RenderAttachment | TextureUsage::Sampled,
         MemoryUsage::GpuOnly,
-        ResourceState::Undefined}));
+        ResourceState::Undefined});
+    auto texture =
+        core::shareUnique((textureCreation0 ? std::move(textureCreation0).takeValue()
+                                            : decltype(std::move(textureCreation0).takeValue()){}));
     if (!texture)
         throw core::DiagnosticError("QUEEN-ORDERED-TARGET");
     return texture;
@@ -53,11 +48,14 @@ try {
     if (!result.success)
         return result;
     const auto buffer = [&](const char* name, std::size_t count, std::size_t stride) {
-        auto resource = core::shareUnique(device_.createBuffer({name,
+        auto bufferCreation0 = device_.createBuffer({name,
             count * stride,
             ResourceUsage::VertexBuffer | ResourceUsage::CopyDst,
             MemoryUsage::CpuToGpu,
-            ResourceState::ShaderRead}));
+            ResourceState::ShaderRead});
+        auto resource = core::shareUnique(
+            (bufferCreation0 ? std::move(bufferCreation0).takeValue()
+                             : decltype(std::move(bufferCreation0).takeValue()){}));
         if (!resource)
             throw core::DiagnosticError("QUEEN-ORDERED-VERTEX-BUFFER");
         return resource;
@@ -67,9 +65,11 @@ try {
         buffer("QueenPreview", content_.previewVertexCapacity(), sizeof(SceneContent::Vertex));
     corners_ =
         buffer("QueenSkyCorners", core::QuadTriangleTopology::corners.size(), sizeof(core::Vec2));
-    require(device_.writeBuffer(*corners_,
-        core::QuadTriangleTopology::corners.data(),
-        sizeof(core::QuadTriangleTopology::corners)));
+    device_
+        .writeBuffer(*corners_,
+            core::QuadTriangleTopology::corners.data(),
+            sizeof(core::QuadTriangleTopology::corners))
+        .requireSuccess();
     color_ = target("QueenColor", PortableQueenDesc::kExtent, false);
     depth_ = target("QueenDepth", PortableQueenDesc::kExtent, true);
     previewColor_ = target("QueenPreviewColor", {300, 184}, false);
@@ -82,24 +82,34 @@ try {
     view.format = TextureFormat::Depth24Stencil8;
     view.usage = TextureUsage::Sampled;
     view.aspect = TextureAspect::Depth;
-    shadowView_ = device_.createTextureView(*shadowDepth_, view);
+    auto textureCreation1 = device_.createTextureView(*shadowDepth_, view);
+    shadowView_ = (textureCreation1 ? std::move(textureCreation1).takeValue()
+                                    : decltype(std::move(textureCreation1).takeValue()){});
     SamplerDesc sampler;
     sampler.minFilter = sampler.magFilter = SamplerFilter::Nearest;
     sampler.mipFilter = SamplerMipFilter::None;
-    shadowSampler_ = device_.createSampler(sampler);
-    shadowArena_ = device_.createDescriptorArena({"QueenShadowArena", 1, 2});
+    auto shadowSamplerCreation = device_.createSampler(sampler);
+    if (!shadowSamplerCreation)
+        return {false, shadowSamplerCreation.status().diagnosticId()};
+    shadowSampler_ = std::move(shadowSamplerCreation).takeValue();
+    auto objectCreation0 = device_.createDescriptorArena({"QueenShadowArena", 1, 2});
+    shadowArena_ = (objectCreation0 ? std::move(objectCreation0).takeValue()
+                                    : decltype(std::move(objectCreation0).takeValue()){});
     if (!shadowView_ || !shadowSampler_ || !shadowArena_)
         return {false, "QUEEN-ORDERED-SHADOW-RESOURCES"};
-    shadowSet_ = shadowArena_->allocateDescriptorSet(
+    auto descriptorCreation0 = shadowArena_->allocateDescriptorSet(
         {"QueenShadowReceiverSet", config_.pipelines[2]->layout()->desc().descriptorLayouts[0]});
+    shadowSet_ = (descriptorCreation0 ? std::move(descriptorCreation0).takeValue()
+                                      : decltype(std::move(descriptorCreation0).takeValue()){});
     if (!shadowSet_)
         return {false, "QUEEN-ORDERED-SHADOW-SET"};
-    require(shadowSet_->write({0,
+    core::requireSuccessfulResult(shadowSet_->write({0,
         DescriptorType::SampledTexture,
         shadowView_->id(),
-        DescriptorResourceKind::TextureView}));
-    require(shadowSet_->write(
-        {1, DescriptorType::Sampler, shadowSampler_->id(), DescriptorResourceKind::Sampler}));
+        DescriptorResourceKind::TextureView}), "QUEEN-ORDERED-DRAW");
+    core::requireSuccessfulResult(shadowSet_->write(
+        {1, DescriptorType::Sampler, shadowSampler_->id(), DescriptorResourceKind::Sampler}),
+        "QUEEN-ORDERED-DRAW");
 
     auto quota = core::makeShared<core::CpuMemoryQuota>(4 * 1024 * 1024);
     result = gui_.create({1,
@@ -120,12 +130,15 @@ try {
     result = gui_.registerBitmapFont(*font_);
     if (!result.success)
         return result;
-    auto white = core::shareUnique(device_.createTexture({"QueenUiSolidWhite",
+    auto textureCreation2 = device_.createTexture({"QueenUiSolidWhite",
         {1, 1, 1},
         TextureFormat::Rgba8Unorm,
         TextureUsage::Sampled | TextureUsage::CopyDst,
         MemoryUsage::GpuOnly,
-        ResourceState::ShaderRead}));
+        ResourceState::ShaderRead});
+    auto white =
+        core::shareUnique((textureCreation2 ? std::move(textureCreation2).takeValue()
+                                            : decltype(std::move(textureCreation2).takeValue()){}));
     if (!white)
         return {false, "QUEEN-UI-SOLID-TEXTURE"};
     const std::array<std::uint8_t, 4> pixel{255, 255, 255, 255};
@@ -134,7 +147,7 @@ try {
     upload.extent = {1, 1, 1};
     upload.bytesPerRow = 4;
     upload.bytes = pixel;
-    require(config_.execution->uploadTexture(*white, upload));
+    config_.execution->uploadTexture(*white, upload).status().requireSuccess();
     core::requireSuccessfulResult(gui_.registerTexture({"white", white}), "QUEEN-UI-WHITE");
     for (const auto& binding : std::array<std::pair<const char*, std::shared_ptr<GpuTexture>>, 2>{
              std::pair{"world", color_}, std::pair{"preview", previewColor_}})
@@ -173,12 +186,12 @@ renderer::RendererResult PortableQueenRenderer::update(const Game& game, float s
         return {false, id};
     const auto world = device_.writeBuffer(
         *world_, frame_.world.data(), frame_.world.size() * sizeof(SceneContent::Vertex));
-    if (!world.success)
-        return {false, world.diagnostics};
+    if (!world.ok())
+        return {false, world.diagnosticId()};
     const auto preview = device_.writeBuffer(
         *preview_, frame_.preview.data(), frame_.preview.size() * sizeof(SceneContent::Vertex));
-    if (!preview.success)
-        return {false, preview.diagnostics};
+    if (!preview.ok())
+        return {false, preview.diagnosticId()};
     const auto hud = hud_.prepareHud(game.snapshot(), game.levelDesc());
     if (!hud.success)
         return hud;
@@ -200,12 +213,12 @@ void PortableQueenRenderer::draw(render_graph::RenderPassContext& context,
     Extent2D extent)
 {
     auto& pass = context.renderPass();
-    require(pass.setPipeline(*config_.pipelines[pipeline]));
-    require(pass.setViewport({0, 0, float(extent.width), float(extent.height), 0, 1}));
-    require(pass.setScissor({0, 0, extent.width, extent.height}));
-    require(pass.bindVertexBuffer(0, vertices, 0));
+    pass.setPipeline(*config_.pipelines[pipeline]).status().requireSuccess();
+    pass.setViewport({0, 0, float(extent.width), float(extent.height), 0, 1}).status().requireSuccess();
+    pass.setScissor({0, 0, extent.width, extent.height}).status().requireSuccess();
+    pass.bindVertexBuffer(0, vertices, 0).status().requireSuccess();
     if (pipeline == 1)
-        require(pass.pushConstants(ShaderStage::Vertex, 0, sizeof(camera), &camera));
+        pass.pushConstants(ShaderStage::Vertex, 0, sizeof(camera), &camera).status().requireSuccess();
     if (pipeline == 2) {
         struct Push {
             core::Mat4 camera, light;
@@ -219,10 +232,10 @@ void PortableQueenRenderer::draw(render_graph::RenderPassContext& context,
                 1.0f / PortableQueenDesc::kShadowSize,
                 shadows ? 1.0f : 0.0f,
                 config_.attachmentSampleFlipY ? 1.0f : 0.0f}};
-        require(pass.bindDescriptorSet(0, *shadowSet_));
-        require(pass.pushConstants(ShaderStage::Vertex, 0, sizeof(push), &push));
+        pass.bindDescriptorSet(0, *shadowSet_).status().requireSuccess();
+        pass.pushConstants(ShaderStage::Vertex, 0, sizeof(push), &push).status().requireSuccess();
     }
-    require(pass.draw(count, 1, 0, 0));
+    pass.draw(count, 1, 0, 0).status().requireSuccess();
 }
 
 void PortableQueenRenderer::build(

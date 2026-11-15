@@ -36,6 +36,7 @@ struct ForwardPlusFeatureOutputs {
 struct ForwardPlusFeatureResult {
     bool success = false;
     ForwardPlusDiagnostic diagnostic;
+    rhi::Status cause;
 };
 
 enum class ForwardPlusLightList : std::uint8_t {

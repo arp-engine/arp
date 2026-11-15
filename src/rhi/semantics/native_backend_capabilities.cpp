@@ -81,7 +81,7 @@ std::pmr::vector<NativeBackendFeature> vulkanNativeFeatures()
         NativeBackendFeature::StorageBufferBinding,
         // Software BVH ray query (DDGI Phase 4) lowers to SSBO + compute
         // dispatch, both Native on Vulkan. No per-device probe needed.
-        NativeBackendFeature::SceneGeometryRayQuery,
+        NativeBackendFeature::StructuredStorageBufferPair,
         // Indirect draw (vkCmdDrawIndexedIndirect) is core since Vulkan 1.0.
         NativeBackendFeature::IndirectDraw,
     };
@@ -116,7 +116,7 @@ std::pmr::vector<NativeBackendFeature> metalNativeFeatures()
     features.push_back(NativeBackendFeature::FramebufferFetch);
     features.push_back(NativeBackendFeature::Rg16FloatStorageTexture);
     features.push_back(NativeBackendFeature::Rgba16FloatStorageTexture);
-    features.push_back(NativeBackendFeature::SceneGeometryRayQuery);
+    features.push_back(NativeBackendFeature::StructuredStorageBufferPair);
 #endif
     return features;
 }
@@ -378,16 +378,13 @@ rhi::FeatureFallbackDecision chooseFeatureFallback(
             null || hasExecutableNativeFeature(contract, NativeBackendFeature::StorageBufferBinding)
                 ? NATIVE(StorageBufferBinding)
                 : FAIL);
-    case rhi::EngineFeature::SceneGeometryRayQuery:
-        // Binary Native/DiagnosticFailure. This is an engine-level software
-        // BVH lowering, not a native ray-query API. Backend-specific probing
-        // and profile composition publish one explicit contract fact; the
-        // fallback layer must consume that fact rather than re-deriving it
-        // from generic compute/storage capabilities.
+    case rhi::EngineFeature::StructuredStorageBufferPair:
+        // Consume only the versioned backend shader/binding probe fact.
+        // Renderer owns composition with compute/storage and BVH contracts.
         return d(null
                     || hasExecutableNativeFeature(
-                        contract, NativeBackendFeature::SceneGeometryRayQuery)
-                ? NATIVE(SceneGeometryRayQuery)
+                        contract, NativeBackendFeature::StructuredStorageBufferPair)
+                ? NATIVE(StructuredStorageBufferPair)
                 : FAIL);
     case rhi::EngineFeature::NativeSync:
         return d(null || hasExecutableNativeFeature(contract, NativeBackendFeature::NativeSync)

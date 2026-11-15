@@ -2,6 +2,7 @@
 
 #include "core/memory/cpu_allocator.h"
 #include "rhi/gpu_common.h"
+#include "rhi/gpu_result.h"
 
 #include <array>
 #include <chrono>
@@ -10,15 +11,37 @@
 #include <string>
 #include <type_traits>
 #include <vector>
-#include <vulkan/vulkan.h>
+#include <volk.h>
 
 // region Vulkan runtime
 namespace arp::rhi::semantics {
 struct OriginalQueryCreationFacts;
-}
+struct VulkanIndirectDrawFacts;
+} // namespace arp::rhi::semantics
 
 namespace arp::rhi_vulkan {
 class VulkanRhiCommandDomain;
+
+// Backend-owned immutable dispatch, populated only during native initialization.
+class VulkanInstanceDispatch final {
+public:
+    VulkanInstanceDispatch() = default;
+    VulkanInstanceDispatch(VkInstance, PFN_vkGetInstanceProcAddr);
+    PFN_vkVoidFunction find(const char*) const noexcept;
+
+private:
+    VolkInstanceTable table_{};
+};
+
+class VulkanDeviceDispatch final {
+public:
+    VulkanDeviceDispatch() = default;
+    VulkanDeviceDispatch(VkDevice, PFN_vkGetDeviceProcAddr);
+    PFN_vkVoidFunction find(const char*) const noexcept;
+
+private:
+    VolkDeviceTable table_{};
+};
 
 // Backend-private capture of the feature bits actually passed to vkCreateDevice.
 // SampledImage also covers separately indexed samplers. RO/RW buffers share one
@@ -105,6 +128,9 @@ struct VulkanRhiRuntimeDesc {
     VulkanDescriptorIndexingFeatures descriptorIndexingEnabled;
     bool indirectFirstInstanceEnablementReported = false;
     bool indirectFirstInstanceEnabled = false;
+    bool indirectDrawEnablementReported = false;
+    bool multiDrawIndirectEnabled = false;
+    bool drawIndirectCountEnabled = false;
     bool shaderDrawParametersEnablementReported = false;
     bool shaderDrawParametersEnabled = false;
     bool timelineSemaphoreEnablementReported = false;
@@ -153,10 +179,15 @@ struct VulkanRhiCommandDispatch {
 
 class VulkanRhiRuntime final {
 public:
+    // System startup only; the loader remains resident until process exit.
+    static VkResult initializeLoader() noexcept;
+    static PFN_vkGetInstanceProcAddr instanceResolver() noexcept;
+
     explicit VulkanRhiRuntime(const VulkanRhiRuntimeDesc& desc);
     VulkanRhiCommandDomain& commandDomain() const noexcept;
 
     bool valid() const;
+    bool deviceLost() const noexcept;
     const char* admissionDiagnostic() const noexcept;
     bool syntheticRuntime() const;
     bool nativeHandlesPrivate() const;
@@ -166,6 +197,7 @@ public:
     const std::pmr::string& label() const;
     VkInstance instance() const;
     PFN_vkGetInstanceProcAddr getInstanceProcAddr() const;
+    PFN_vkVoidFunction getInstanceProcAddr(const char* name) const;
     PFN_vkGetDeviceProcAddr getDeviceProcAddr() const;
     PFN_vkVoidFunction getDeviceProcAddr(const char* name) const;
     const VulkanRhiCommandDispatch& commandDispatch() const noexcept;
@@ -193,6 +225,7 @@ public:
     std::uint32_t queueFamilyCount() const;
     bool refreshSurfaceDetails();
     const VkPhysicalDeviceMemoryProperties& memoryProperties() const;
+    rhi::Status memoryPropertiesStatus() const noexcept;
     const VkPhysicalDeviceLimits& nativeLimits() const noexcept;
     /// Device upper bound for anisotropic filtering
     /// (VkPhysicalDeviceLimits::maxSamplerAnisotropy). Returns 1.0 when the
@@ -200,6 +233,7 @@ public:
     float maxSamplerAnisotropy() const;
     const VulkanDescriptorIndexingInspection& descriptorIndexing() const;
     bool indirectFirstInstanceEnabled() const noexcept;
+    const rhi::semantics::VulkanIndirectDrawFacts& indirectDrawFacts() const noexcept;
     bool shaderDrawParametersEnabled() const noexcept;
     bool timelineSemaphoreEnabled() const noexcept;
     bool timestampQueriesEnabled() const noexcept;
@@ -233,7 +267,8 @@ private:
     std::shared_ptr<Impl> impl_;
 };
 
-std::shared_ptr<VulkanRhiRuntime> createVulkanRhiRuntime(const VulkanRhiRuntimeDesc& desc);
+rhi::Result<std::shared_ptr<VulkanRhiRuntime>> createVulkanRhiRuntime(
+    const VulkanRhiRuntimeDesc& desc);
 
 VulkanRhiRuntimeInspection inspectVulkanRhiRuntime(const VulkanRhiRuntime& runtime);
 

@@ -1,13 +1,13 @@
 #include "arp_import_host_module.h"
 
 #include "core/memory/cpu_allocator.h"
-#include "scriptvm/plugin/cpp_plugin_api.h"
-#include "scriptvm/runtime/value.h"
+#include "script/plugin/cpp_plugin_api.h"
+#include "script/runtime/value.h"
 
 #include <filesystem>
 #include <utility>
 
-namespace arp::scriptvm::plugins::import_host {
+namespace arp::script::plugins::import_host {
 
 using arp::core::pmr::String;
 
@@ -53,10 +53,10 @@ String pathReplaceExtension(const String& path, const String& extension)
     return String(value.generic_string(), &arp::core::defaultCpuMemoryResource());
 }
 
-} // namespace arp::scriptvm::plugins::import_host
+} // namespace arp::script::plugins::import_host
 
 namespace arp::reflection::generated {
-bool register_arp_import_host_reflection(arp::scriptvm::ModuleRegistration* module);
+bool register_arp_import_host_reflection(arp::script::ModuleRegistration* module);
 } // namespace arp::reflection::generated
 
 extern "C" ARP_SCRIPT_PLUGIN_EXPORT int arp_register_import_host(ArpScriptPluginHostV2* host)

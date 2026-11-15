@@ -2,7 +2,7 @@
 #include "rhi/backends/webgpu/webgpu_original_render_pass_payload.h"
 #include "rhi/backends/webgpu/webgpu_original_typed_dependency_decision.h"
 #include "rhi/backends/webgpu/webgpu_transfer_copy_validation.h"
-#include "rhi/frontend/command_shader_validation.h"
+#include "rhi/frontend/command/command_shader_validation.h"
 
 namespace arp::rhi_webgpu {
 // Immutable actual native inputs over the same loss-bound Closure2/3/4/6/7/8/9. Preparation

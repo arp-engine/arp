@@ -4,7 +4,7 @@
 #include "rhi/backends/webgpu/webgpu_canonical_native_closure.h"
 #include "rhi/backends/webgpu/webgpu_canonical_readback_joins.h"
 #include "rhi/backends/webgpu/webgpu_canonical_upload_joins.h"
-#include "rhi/frontend/command_recording.h"
+#include "rhi/frontend/command/command_recording.h"
 #include "rhi/semantics/command_lowering.h"
 
 namespace arp::rhi_webgpu {

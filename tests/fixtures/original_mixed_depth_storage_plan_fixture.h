@@ -129,23 +129,24 @@ public:
             std::uint64_t texels = 0u;
             assert(!semantics::TextureUploadDestinationValidation::footprint(d, texels));
             const auto allocation =
-                native ? device.queryOriginalContentTextureAllocation(d, id, 6u) : texels;
+                native ? device.queryOriginalContentTextureAllocation(d, 6u).takeValue() : texels;
             assert(allocation && !id);
             core::UniquePtr<GpuTexture> texture;
             {
                 core::CpuMemoryQuotaScope resources(q[0]);
-                texture = device.createOriginalContentTexture(d,
-                    {native ? 6u : 7u,
-                        true,
-                        1u,
-                        1u,
-                        texels,
-                        4u,
-                        bytes,
-                        3u,
-                        native ? allocation : 0u},
-                    q[1],
-                    id);
+                texture = device
+                              .createOriginalContentTexture(d,
+                                  {native ? 6u : 7u,
+                                      true,
+                                      1u,
+                                      1u,
+                                      texels,
+                                      4u,
+                                      bytes,
+                                      3u,
+                                      native ? allocation : 0u},
+                                  q[1])
+                              .takeValue();
             }
             assert(texture && !id);
             auto parent = OriginalCommandTextureLease::prepareOriginal(

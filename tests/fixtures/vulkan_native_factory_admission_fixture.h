@@ -96,7 +96,7 @@ public:
         layout.name = "NativeFactoryLayout";
         layout.bindings.push_back(
             {0u, rhi::DescriptorType::UniformBuffer, rhi::ShaderStage::Vertex, 1u});
-        auto arena = device->createDescriptorArena({"NativeFactoryArena", 1u, 1u});
+        auto arena = device->createDescriptorArena({"NativeFactoryArena", 1u, 1u}).takeValue();
         assert(arena);
         for (const auto failure :
             {Failure::Buffer, Failure::Image, Failure::Sampler, Failure::DescriptorPool}) {
@@ -125,10 +125,10 @@ public:
             assert(device->memoryStats().liveResourceCount == memory.liveResourceCount);
         }
         failure_ = Failure::None;
-        auto buffer = device->createBuffer(bufferDesc);
-        auto texture = device->createTexture(imageDesc);
-        auto sampler = device->createSampler({});
-        auto set = arena->allocateDescriptorSet({"NativeRetrySet", layout});
+        auto buffer = device->createBuffer(bufferDesc).takeValue();
+        auto texture = device->createTexture(imageDesc).takeValue();
+        auto sampler = device->createSampler({}).takeValue();
+        auto set = arena->allocateDescriptorSet({"NativeRetrySet", layout}).takeValue();
         assert(buffer && texture && sampler && set);
         assert(rhi_vulkan::vulkanRhiNativePayload(*buffer)->backendVulkanBufferHandle());
         assert(rhi_vulkan::vulkanRhiNativePayload(*texture)->backendVulkanImageHandle());

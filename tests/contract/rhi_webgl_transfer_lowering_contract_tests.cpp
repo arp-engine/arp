@@ -1,10 +1,10 @@
-#include "rhi/frontend/transfer_buffer_readback.h"
-#include "rhi/frontend/transfer_readback_borrowed_retirement.h"
-#include "rhi/frontend/transfer_readback_copy.h"
-#include "rhi/frontend/transfer_readback_coverage.h"
-#include "rhi/frontend/transfer_readback_owned_preparation.h"
-#include "rhi/frontend/transfer_upload_copy.h"
-#include "rhi/frontend/transfer_upload_generation_validation.h"
+#include "rhi/frontend/transfer/transfer_buffer_readback.h"
+#include "rhi/frontend/transfer/transfer_readback_borrowed_retirement.h"
+#include "rhi/frontend/transfer/transfer_readback_copy.h"
+#include "rhi/frontend/transfer/transfer_readback_coverage.h"
+#include "rhi/frontend/transfer/transfer_readback_owned_preparation.h"
+#include "rhi/frontend/transfer/transfer_upload_copy.h"
+#include "rhi/frontend/transfer/transfer_upload_generation_validation.h"
 
 #include <array>
 #include <cassert>

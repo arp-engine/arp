@@ -94,7 +94,7 @@ int main()
         deviceDesc.memoryBudgetBytes = 1024u * 1024u;
         deviceDesc.uploadStagingPageSizeBytes = 4096u;
         deviceDesc.uploadStagingMaxPageCount = 1u;
-        auto publicDevice = createMetalRhiDevice(deviceDesc);
+        auto publicDevice = createMetalRhiDevice(deviceDesc).takeValue();
         assert(publicDevice);
         assert(arp::rhi::validateQueryPoolDesc(desc).success);
         if (!timestamps) {

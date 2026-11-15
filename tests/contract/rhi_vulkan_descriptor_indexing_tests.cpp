@@ -93,24 +93,24 @@ void contract()
     desc.getInstanceProcAddr = instanceProc;
     desc.getDeviceProcAddr = deviceProc;
     desc.nativeOwner = arp::core::makeShared<arp::tests::VulkanQueryOnlyRuntimeOwner>(desc);
-    auto runtime = createVulkanRhiRuntime(desc);
+    auto runtime = createVulkanRhiRuntime(desc).takeValue();
     assert(runtime && runtime->descriptorIndexing().queried
         && !runtime->descriptorIndexing().enablementVerified());
     assert(std::string_view(runtime->descriptorIndexing().diagnosticId)
         == "RHI-VULKAN-INDEXING-ENABLEMENT-MISSING");
     desc.descriptorIndexingEnablementReported = true;
-    runtime = createVulkanRhiRuntime(desc);
+    runtime = createVulkanRhiRuntime(desc).takeValue();
     assert(runtime->descriptorIndexing().enablementVerified());
     assert(!runtime->descriptorIndexing().enabled.descriptorIndexing);
     desc.descriptorIndexingEnabled = physicalFeatures;
-    runtime = createVulkanRhiRuntime(desc);
+    runtime = createVulkanRhiRuntime(desc).takeValue();
     const auto& queried = runtime->descriptorIndexing();
     assert(queried.enablementVerified() && queried.enabled.nonUniform[3]);
     assert(queried.limits.maxPerStageDescriptorSamplers == 53
         && queried.limits.maxDescriptorSetStorageBuffers == 127
         && queried.limits.minStorageBufferOffsetAlignment == 256);
     physicalFeatures.nonUniform[2] = false;
-    runtime = createVulkanRhiRuntime(desc);
+    runtime = createVulkanRhiRuntime(desc).takeValue();
     assert(!runtime->descriptorIndexing().enablementVerified());
     assert(std::string_view(runtime->descriptorIndexing().diagnosticId)
         == "RHI-VULKAN-INDEXING-ENABLEMENT-UNSUPPORTED");
@@ -119,7 +119,7 @@ void contract()
         propertiesQueryAvailable = missing != 1;
         apiVersion = missing == 2 ? VK_API_VERSION_1_1 : VK_API_VERSION_1_2;
         const auto before = featureQueries;
-        runtime = createVulkanRhiRuntime(desc);
+        runtime = createVulkanRhiRuntime(desc).takeValue();
         assert(!runtime->descriptorIndexing().queried
             && !runtime->descriptorIndexing().enablementVerified());
         assert(!runtime->descriptorIndexing().limits.maxDescriptorSetStorageBuffers
@@ -129,7 +129,7 @@ void contract()
     apiVersion = VK_API_VERSION_1_2;
     desc.enableSyntheticRuntime = true;
     const auto before = featureQueries;
-    runtime = createVulkanRhiRuntime(desc);
+    runtime = createVulkanRhiRuntime(desc).takeValue();
     assert(!runtime->descriptorIndexing().queried
         && !runtime->descriptorIndexing().enablementVerified() && before == featureQueries);
 }

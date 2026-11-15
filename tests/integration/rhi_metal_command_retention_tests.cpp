@@ -1,6 +1,7 @@
 #include "core/memory/cpu_allocator.h"
 #include "rhi/backends/metal/metal_backend_objects.h"
 #include "rhi/backends/metal/metal_device.h"
+#include "rhi/backends/metal/metal_native_queries.h"
 #include "rhi/backends/metal/metal_native_sync.h"
 #include "rhi/backends/metal/metal_staging_upload_pool.h"
 
@@ -30,23 +31,27 @@ public:
         desc.memoryBudgetBytes = 1024u * 1024u;
         desc.uploadStagingPageSizeBytes = 4096u;
         desc.uploadStagingMaxPageCount = 1u;
-        device = createMetalRhiDevice(desc);
+        device = createMetalRhiDevice(desc).takeValue();
         assert(device);
         assert(device->capabilities().commandRetention.contractVersion == 0u);
         registry = core::makeShared<MetalRhiResourceRegistry>();
-        source = device->createBuffer({"BudgetSource",
-            sizeof(input),
-            ResourceUsage::CopySrc,
-            MemoryUsage::CpuToGpu,
-            ResourceState::CopySrc});
-        destination = device->createBuffer({"BudgetDestination",
-            sizeof(input),
-            ResourceUsage::CopyDst,
-            MemoryUsage::CpuToGpu,
-            ResourceState::CopyDst});
+        source = device
+                     ->createBuffer({"BudgetSource",
+                         sizeof(input),
+                         ResourceUsage::CopySrc,
+                         MemoryUsage::CpuToGpu,
+                         ResourceState::CopySrc})
+                     .takeValue();
+        destination = device
+                          ->createBuffer({"BudgetDestination",
+                              sizeof(input),
+                              ResourceUsage::CopyDst,
+                              MemoryUsage::CpuToGpu,
+                              ResourceState::CopyDst})
+                          .takeValue();
         assert(source && destination);
-        assert(device->writeBuffer(*source, input.data(), sizeof(input)).success);
-        assert(device->writeBuffer(*destination, sentinel.data(), sizeof(sentinel)).success);
+        assert(device->writeBuffer(*source, input.data(), sizeof(input)).ok());
+        assert(device->writeBuffer(*destination, sentinel.data(), sizeof(sentinel)).ok());
         registry->registerBuffer(*source);
         registry->registerBuffer(*destination);
         copy = {source->id(), destination->id(), 0u, 0u, sizeof(input)};
@@ -122,25 +127,31 @@ public:
                         pixels[offsets[mip] + layer * pitch * extents[mip].height + row * pitch
                             + col] = static_cast<std::uint8_t>(1u + mip * 61u + layer * 29u
                             + row * 7u + col);
-        input = context.device->createBuffer({"TextureTransferInput",
-            byteCount,
-            ResourceUsage::CopySrc,
-            MemoryUsage::CpuToGpu,
-            ResourceState::CopySrc});
-        output = context.device->createBuffer({"TextureTransferOutput",
-            byteCount,
-            ResourceUsage::CopyDst,
-            MemoryUsage::CpuToGpu,
-            ResourceState::CopyDst});
-        clear = context.device->createBuffer({"TextureTransferClear",
-            byteCount,
-            ResourceUsage::CopySrc,
-            MemoryUsage::CpuToGpu,
-            ResourceState::CopySrc});
+        input = context.device
+                    ->createBuffer({"TextureTransferInput",
+                        byteCount,
+                        ResourceUsage::CopySrc,
+                        MemoryUsage::CpuToGpu,
+                        ResourceState::CopySrc})
+                    .takeValue();
+        output = context.device
+                     ->createBuffer({"TextureTransferOutput",
+                         byteCount,
+                         ResourceUsage::CopyDst,
+                         MemoryUsage::CpuToGpu,
+                         ResourceState::CopyDst})
+                     .takeValue();
+        clear = context.device
+                    ->createBuffer({"TextureTransferClear",
+                        byteCount,
+                        ResourceUsage::CopySrc,
+                        MemoryUsage::CpuToGpu,
+                        ResourceState::CopySrc})
+                    .takeValue();
         assert(input && output && clear);
-        assert(context.device->writeBuffer(*input, pixels.data(), byteCount).success);
-        assert(context.device->writeBuffer(*output, sentinel.data(), byteCount).success);
-        assert(context.device->writeBuffer(*clear, sentinel.data(), byteCount).success);
+        assert(context.device->writeBuffer(*input, pixels.data(), byteCount).ok());
+        assert(context.device->writeBuffer(*output, sentinel.data(), byteCount).ok());
+        assert(context.device->writeBuffer(*clear, sentinel.data(), byteCount).ok());
         context.registry->registerBuffer(*input);
         context.registry->registerBuffer(*output);
         context.registry->registerBuffer(*clear);
@@ -155,14 +166,16 @@ public:
                 2u};
             if (texture == &source && placed) {
                 desc.memory = MemoryUsage::Transient;
-                const auto requirements = context.device->queryTexturePlacementRequirements(desc);
+                const auto requirements =
+                    context.device->queryTexturePlacementRequirements(desc).takeValue();
                 assert(requirements.sizeBytes && requirements.alignmentBytes);
-                heap = context.device->createMemoryHeap(
+                auto heapCreation = context.device->createMemoryHeap(
                     requirements.sizeBytes, requirements.alignmentBytes, MemoryUsage::Transient);
+                heap = heapCreation ? std::move(heapCreation).takeValue() : nullptr;
                 assert(heap);
-                *texture = context.device->createPlacedTexture(desc, *heap, 0u);
+                *texture = context.device->createPlacedTexture(desc, *heap, 0u).takeValue();
             } else
-                *texture = context.device->createTexture(desc);
+                *texture = context.device->createTexture(desc).takeValue();
             assert(*texture);
             context.registry->registerTexture(**texture);
         }
@@ -203,10 +216,10 @@ public:
         assert(setup->recordBlitBufferToTexture(initialize, context.diagnostic));
         complete(setup);
         pool = core::makeUnique<MetalRhiStagingUploadPool>(MetalRhiStagingUploadPoolDesc{
-            "TextureTransferStaging", byteCount + pitch, 1u, pitch, true});
-        prefix = pool->allocate({"StagingPrefix", pitch, pitch, 1u});
+            "TextureTransferStaging", byteCount + pitch, 1u, pitch, true, {2u, 64u * 1024u}});
+        prefix = pool->allocate({"StagingPrefix", pitch, pitch});
         assert(prefix.success);
-        slice = pool->allocate({"TextureTransferSlice", byteCount, pitch, 1u});
+        slice = pool->allocate({"TextureTransferSlice", byteCount, pitch});
         assert(slice.success && slice.offsetBytes == pitch);
         std::memcpy(slice.mappedData, pixels.data(), byteCount);
         assert(prepareMetalRhiNativeStagingBufferForGpu(
@@ -228,7 +241,7 @@ public:
         auto completion = command->preparedCompletionState();
         MetalRhiNativeQueueStats queue;
         assert(command->submit(queue, completion, {}, 0u, {}, 0u, context.diagnostic));
-        completion->wait();
+        completion->wait().requireSuccess();
     }
 
     unsigned ownerCount() const
@@ -370,7 +383,7 @@ void verifyTextureTransfers()
             if (dropPayload)
                 command.reset();
             signalMetalRhiNativeSharedEvent(gate, 1u);
-            completion->wait();
+            completion->wait().requireSuccess();
             assert(observed.expired());
             assert(originalObject.expired() && originalToken.expired());
             fixture.verify(fixture.pixels);
@@ -581,7 +594,7 @@ void verifyPlacedTransferOwners()
         assert(
             !completion->isComplete() && !object.expired() && !token.expired() && !heap.expired());
         signalMetalRhiNativeSharedEvent(gate, 1u);
-        completion->wait();
+        completion->wait().requireSuccess();
         assert(observed.expired() && object.expired() && token.expired() && heap.expired());
         f.verify(f.pixels);
     }
@@ -604,9 +617,11 @@ void verifyTextureViewTransfers()
                 2u,
                 1u,
                 1u};
-            auto sourceView = fixture.context.device->createTextureView(*fixture.source, viewDesc);
+            auto sourceView =
+                fixture.context.device->createTextureView(*fixture.source, viewDesc).takeValue();
             auto destinationView =
-                fixture.context.device->createTextureView(*fixture.destination, viewDesc);
+                fixture.context.device->createTextureView(*fixture.destination, viewDesc)
+                    .takeValue();
             assert(sourceView && destinationView);
             fixture.context.registry->registerTextureView(*sourceView);
             fixture.context.registry->registerTextureView(*destinationView);
@@ -648,7 +663,7 @@ void verifyTextureViewTransfers()
                 }
             }
             assert(fixture.context.device->writeBuffer(*fixture.input, packed.data(), packed.size())
-                    .success);
+                    .ok());
             std::memcpy(fixture.slice.mappedData, packed.data(), packed.size());
             assert(prepareMetalRhiNativeStagingBufferForGpu(fixture.slice.payload,
                 fixture.slice.offsetBytes,
@@ -704,7 +719,7 @@ void verifyTextureViewTransfers()
             if (lifetime == 1u)
                 command.reset();
             signalMetalRhiNativeSharedEvent(gate, 1u);
-            completion->wait();
+            completion->wait().requireSuccess();
             assert(view.expired() && allocation.expired() && originalObject.expired());
             if (kind == Kind::TextureBuffer)
                 fixture.verify(packed);
@@ -763,6 +778,111 @@ void verifyTextureTransferExhaustionAndSeals()
         "textureExhaustion: full owner storage rejects new batches atomically; sealed transfer buffers remain unchanged");
 }
 
+void verifyOrdinaryOwnerAllocationFailure()
+{
+    // One byte refuses the first owner; one owner slot permits the source but
+    // refuses growth for the destination. Both fail before any native copy.
+    for (const auto allowance : {std::size_t{1u}, sizeof(std::shared_ptr<void>)})
+        for (const bool retry : {false, true}) {
+            CopyFixture fixture;
+            auto payload = createMetalRhiNativeCommandPayload(
+                "OrdinaryOwnerAllocation", fixture.registry, &fixture.diagnostic);
+            assert(payload && payload->recordBlitPassBegin(fixture.diagnostic));
+            auto quota = core::makeShared<core::CpuMemoryQuota>(allowance);
+            std::weak_ptr<MetalRhiNativeBufferPayload> observed =
+                metalRhiNativePayloadFor(*fixture.source);
+            {
+                core::CpuMemoryQuotaScope pressure(quota);
+                assert(!payload->recordBlitCopy(fixture.copy, fixture.diagnostic));
+            }
+            assert(fixture.diagnostic == "RHI-RECORDING-CPU-ALLOCATION"
+                && !payload->stats()->nativeBlitCopyEncoded);
+            fixture.verify(fixture.sentinel);
+            if (retry) {
+                assert(payload->recordBlitCopy(fixture.copy, fixture.diagnostic));
+                fixture.source.reset();
+                assert(!observed.expired());
+            } else {
+                fixture.source.reset();
+                assert(observed.expired());
+            }
+            assert(payload->recordBlitPassEnd(fixture.diagnostic)
+                && payload->finish(fixture.diagnostic));
+            auto completion = payload->preparedCompletionState();
+            MetalRhiNativeQueueStats queue;
+            assert(payload->submit(queue, completion, {}, 0u, {}, 0u, fixture.diagnostic));
+            completion->wait().requireSuccess();
+            fixture.verify(retry ? fixture.input : fixture.sentinel);
+            assert(observed.expired());
+            payload.reset();
+            completion.reset();
+        }
+
+    // A later refusal cannot discard owners of an earlier real native copy.
+    CopyFixture fixture;
+    auto payload = createMetalRhiNativeCommandPayload(
+        "OrdinaryOwnerPreservation", fixture.registry, &fixture.diagnostic);
+    assert(payload && payload->recordBlitPassBegin(fixture.diagnostic)
+        && payload->recordBlitCopy(fixture.copy, fixture.diagnostic));
+    auto extra = fixture.device
+                     ->createBuffer({"RefusedCopySource",
+                         sizeof(fixture.input),
+                         ResourceUsage::CopySrc,
+                         MemoryUsage::CpuToGpu,
+                         ResourceState::CopySrc})
+                     .takeValue();
+    assert(extra);
+    assert(fixture.device->writeBuffer(*extra, fixture.sentinel.data(), sizeof(fixture.sentinel))
+            .ok());
+    fixture.registry->registerBuffer(*extra);
+    auto refusedCopy = fixture.copy;
+    refusedCopy.sourceBuffer = extra->id();
+    auto quota = core::makeShared<core::CpuMemoryQuota>(1u);
+    std::weak_ptr<MetalRhiNativeBufferPayload> refused = metalRhiNativePayloadFor(*extra);
+    std::weak_ptr<MetalRhiNativeBufferPayload> accepted = metalRhiNativePayloadFor(*fixture.source);
+    {
+        core::CpuMemoryQuotaScope pressure(quota);
+        assert(!payload->recordBlitCopy(refusedCopy, fixture.diagnostic));
+    }
+    assert(fixture.diagnostic == "RHI-RECORDING-CPU-ALLOCATION");
+    extra.reset();
+    fixture.source.reset();
+    assert(refused.expired() && !accepted.expired());
+    assert(payload->recordBlitPassEnd(fixture.diagnostic) && payload->finish(fixture.diagnostic));
+    auto completion = payload->preparedCompletionState();
+    MetalRhiNativeQueueStats queue;
+    assert(payload->submit(queue, completion, {}, 0u, {}, 0u, fixture.diagnostic));
+    completion->wait().requireSuccess();
+    fixture.verify(fixture.input);
+    assert(accepted.expired() && !quota->liveBytes());
+}
+
+void verifyOrdinaryStagingAllocationFailure()
+{
+    using Kind = TextureTransferFixture::Kind;
+    for (const auto kind : {Kind::StagingBuffer, Kind::StagingTexture})
+        for (const auto allowance : {std::size_t{1u}, sizeof(std::shared_ptr<void>)})
+            for (const bool retry : {false, true}) {
+                TextureTransferFixture fixture(kind);
+                auto payload = fixture.ordinary();
+                assert(payload->recordBlitPassBegin(fixture.context.diagnostic));
+                auto quota = core::makeShared<core::CpuMemoryQuota>(allowance);
+                {
+                    core::CpuMemoryQuotaScope pressure(quota);
+                    assert(!fixture.record(payload));
+                }
+                assert(fixture.context.diagnostic == "RHI-RECORDING-CPU-ALLOCATION"
+                    && !payload->stats()->nativeBlitCopyEncoded);
+                if (retry)
+                    assert(fixture.record(payload));
+                const auto observed = fixture.dropSource();
+                assert(observed.expired() != retry);
+                fixture.complete(payload);
+                fixture.verify(retry ? fixture.pixels : fixture.sentinel);
+                assert(observed.expired());
+            }
+}
+
 void verifyCountRejection()
 {
     for (const auto count : {0u, 1u, 7u}) {
@@ -778,7 +898,7 @@ void verifyCountRejection()
         auto completion = payload->preparedCompletionState();
         MetalRhiNativeQueueStats queue;
         assert(payload->submit(queue, completion, {}, 0u, {}, 0u, fixture.diagnostic));
-        completion->wait();
+        completion->wait().requireSuccess();
         fixture.verify(fixture.sentinel);
     }
     std::puts(
@@ -804,7 +924,7 @@ void verifySealedDestination()
         auto completion = payload->preparedCompletionState();
         MetalRhiNativeQueueStats queue;
         assert(payload->submit(queue, completion, {}, 0u, {}, 0u, fixture.diagnostic));
-        completion->wait();
+        completion->wait().requireSuccess();
         fixture.verify(fixture.sentinel);
     }
 }
@@ -841,14 +961,16 @@ void verifyCopyAndCompletion(bool delayed, bool dropPayload)
     assert(payload->retentionStorage()->resourceOwnerCount() == 8u);
     assert(fixture.quota->liveBytes() == charged
         && core::defaultCpuAllocator().stats().allocationCount == allocations);
-    auto excess = fixture.device->createBuffer({"ExcessCopySource",
-        sizeof(fixture.sentinel),
-        ResourceUsage::CopySrc,
-        MemoryUsage::CpuToGpu,
-        ResourceState::CopySrc});
+    auto excess = fixture.device
+                      ->createBuffer({"ExcessCopySource",
+                          sizeof(fixture.sentinel),
+                          ResourceUsage::CopySrc,
+                          MemoryUsage::CpuToGpu,
+                          ResourceState::CopySrc})
+                      .takeValue();
     assert(excess);
     assert(fixture.device->writeBuffer(*excess, fixture.sentinel.data(), sizeof(fixture.sentinel))
-            .success);
+            .ok());
     fixture.registry->registerBuffer(*excess);
     auto excessCopy = fixture.copy;
     excessCopy.sourceBuffer = excess->id();
@@ -890,7 +1012,7 @@ void verifyCopyAndCompletion(bool delayed, bool dropPayload)
         payload.reset();
     if (delayed)
         signalMetalRhiNativeSharedEvent(gate, 1u);
-    completion->wait();
+    completion->wait().requireSuccess();
     assert(observed.expired() && originalObject.expired() && originalToken.expired());
     fixture.verify(fixture.input);
     assert(!payload || payload->readbackCompletionStatus() == MetalReadbackCompletion::Completed);
@@ -1031,15 +1153,88 @@ void verifyPreparationAndQuotaGates()
         && !payload->readbackWasSubmitted());
     fixture.quota->setLimitBytes(limit);
     assert(payload->submit(queue, completion, {}, 0u, {}, 0u, fixture.diagnostic));
-    completion->wait();
+    completion->wait().requireSuccess();
     fixture.verify(fixture.input);
     std::puts(
         "preparationGates: closed/prefilled/changed-quota/indexed requests reject before native creation; changed quota cannot relax recording or submission budget");
+}
+
+void verifyQueryCancellationAndLateContentFailure()
+{
+    CopyFixture f;
+    if (!f.device->capabilities().features.timestampQueries) {
+        std::puts(
+            "SKIP: native Metal timestamp sampling unavailable; query cancellation unvalidated");
+        return;
+    }
+    QueryPoolDesc queryDesc;
+    queryDesc.type = QueryType::Timestamp;
+    queryDesc.count = 1u;
+    auto pool = createMetalRhiNativeQueryPoolPayload(queryDesc);
+    assert(pool && pool->nativeRuntimeBacked && pool->nativeCounterSampleBuffer);
+    auto indices = f.device
+                       ->createBuffer({"QueryCancellationIndex",
+                           8u,
+                           ResourceUsage::IndexBuffer | ResourceUsage::CopyDst,
+                           MemoryUsage::CpuToGpu,
+                           ResourceState::ShaderRead})
+                       .takeValue();
+    const std::array<std::uint16_t, 4u> content{0u, 2u, 1u, 0u};
+    CommandEncoderDesc desc{"QueryCancellation"};
+    desc.maxIndexContentObservations = 1u;
+    desc.maxIndexContentMetadataBytes = CommandEncoderDesc::indexContentMetadataBytesRequired(1u);
+    const auto record = [&] {
+        assert(f.device->writeIndexBuffer(
+            *indices, content.data(), sizeof(content), IndexFormat::Uint16, content.size()));
+        const char* id = nullptr;
+        auto storage = common::CommandRetentionStorage::prepareIndexContents(desc, id);
+        assert(storage && !id && !storage->retainIndexContent(*indices->initializedIndexContent()));
+        auto command = createMetalRhiNativeCommandPayload(
+            desc.label, f.registry, &f.diagnostic, 0u, 0u, 0u, std::move(storage));
+        assert(command && command->recordComputePassBegin(f.diagnostic)
+            && command->recordTimestamp(pool, 0u, f.diagnostic)
+            && command->recordComputePassEnd(f.diagnostic) && command->finish(f.diagnostic));
+        assert(pool->timestampStates[0] == MetalRhiNativeQueryState::Recorded);
+        return command;
+    };
+    for (unsigned mode = 0u; mode != 4u; ++mode) {
+        auto command = record();
+        if (mode == 0u)
+            command->abandonUnsubmitted();
+        else if (mode == 1u)
+            command->poisonRecording("TEST-UNSUBMITTED-QUERY-CANCELLATION");
+        else if (mode == 2u)
+            command.reset();
+        else {
+            // This invalidates the captured content after real native query
+            // recording. Submission marks the query before discovering it.
+            assert(f.device->writeIndexBuffer(
+                *indices, content.data(), sizeof(content), IndexFormat::Uint16, content.size()));
+            MetalRhiNativeQueueStats queue;
+            auto completion = command->preparedCompletionState();
+            assert(!command->submit(queue, completion, {}, 0u, {}, 0u, f.diagnostic)
+                && f.diagnostic == "RHI-INDEX-CONTENT-STALE" && !queue.nativeQueueSubmitCount
+                && !completion->wait().ok());
+            assert(command->retentionStorage()->state()
+                == common::CommandRetentionStorage::State::Retired);
+        }
+        assert(pool->timestampStates[0] == MetalRhiNativeQueryState::NotRecorded);
+        assert(resetMetalRhiNativeQueryPool(pool));
+    }
+    auto command = record();
+    auto completion = command->preparedCompletionState();
+    MetalRhiNativeQueueStats queue;
+    assert(command->submit(queue, completion, {}, 0u, {}, 0u, f.diagnostic));
+    completion->wait().requireSuccess();
+    assert(pool->timestampStates[0] == MetalRhiNativeQueryState::Available);
+    assert(resetMetalRhiNativeQueryPool(pool));
 }
 } // namespace
 
 int main()
 {
+    verifyOrdinaryOwnerAllocationFailure();
+    verifyOrdinaryStagingAllocationFailure();
     verifyCountRejection();
     verifySealedDestination();
     verifyCopyAndCompletion(false, false);
@@ -1047,6 +1242,7 @@ int main()
     verifyCopyAndCompletion(true, true);
     verifyCancellationAndBudgetFailures();
     verifyPreparationAndQuotaGates();
+    verifyQueryCancellationAndLateContentFailure();
     verifyTextureTransfers();
     verifyTextureTransferRejections();
     verifyPlacedTransferOwners();

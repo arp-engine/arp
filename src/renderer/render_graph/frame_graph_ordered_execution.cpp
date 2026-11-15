@@ -15,6 +15,8 @@ TextureHandle FrameGraph::importOrderedSwapchainTexture(rhi::Swapchain& swapchai
         throw core::DiagnosticError("RG-ORDERED-ISSUER-MISSING");
     if (const auto* id = execution->diagnostic(device_))
         throw core::DiagnosticError(id);
+    if (const auto state = device_.availability(); !state.active())
+        throw core::DiagnosticError(state.diagnosticId);
     if (orderedExecution_ && orderedExecution_ != execution)
         throw core::DiagnosticError("RG-ORDERED-ISSUER-MISMATCH");
     if (!swapchain.isFrameAcquired(frame))
@@ -70,6 +72,8 @@ void FrameGraph::executeOrdered(
         throw core::DiagnosticError("RG-ORDERED-ISSUER-MISSING");
     if (const auto* id = execution->diagnostic(device_))
         throw core::DiagnosticError(id);
+    if (const auto state = device_.availability(); !state.active())
+        throw core::DiagnosticError(state.diagnosticId);
     if (orderedExecution_ && orderedExecution_ != execution)
         throw core::DiagnosticError("RG-ORDERED-ISSUER-MISMATCH");
     if (const auto* id = rhi::semantics::PreparedGraphicsCommandsContract::validate(request))
@@ -163,15 +167,14 @@ void FrameGraph::executeOrdered(
             }))
             targets.push_back(target);
     }
-    const char* diagnostic = nullptr;
     compileMeasurement.finish();
     core::CpuWorkMeasurementScope prepareMeasurement(
         measurements ? &measurements->prepare : nullptr,
         measurements ? measurements->preparationObserver : nullptr);
-    auto encoder = execution->prepare(pipelines, targets, request, commandQuota, diagnostic);
+    auto prepared = execution->prepare(pipelines, targets, request, commandQuota);
     prepareMeasurement.finish();
-    if (!encoder)
-        throw core::DiagnosticError(diagnostic ? diagnostic : "RG-ORDERED-ENCODER-MISSING");
+    prepared.status().requireSuccess();
+    auto encoder = std::move(prepared).takeValue();
     // Only the original native issuer can reach the no-fence executor branch.
     orderedExecution_ = execution;
     FrameGraphExecutor(*this).executeImpl(
@@ -188,7 +191,7 @@ void FrameGraphResourcePool::releaseOrdered(core::UniquePtr<rhi::GpuTexture>& te
         return;
     const auto* id = issuer ? issuer->diagnostic(device_) : "RG-ORDERED-ISSUER-MISSING";
     if (!id)
-        id = issuer->payload_->reuseDiagnostic(*texture);
+        id = issuer->resourceReuseDiagnostic(*texture);
     if (id) {
         ++reuseFailureCount_;
         orderedReturnDiagnostic_ = id;
@@ -211,7 +214,7 @@ void FrameGraphResourcePool::releaseOrdered(core::UniquePtr<rhi::GpuBuffer>& buf
         return;
     const auto* id = issuer ? issuer->diagnostic(device_) : "RG-ORDERED-ISSUER-MISSING";
     if (!id)
-        id = issuer->payload_->reuseDiagnostic(*buffer);
+        id = issuer->resourceReuseDiagnostic(*buffer);
     if (id) {
         ++reuseFailureCount_;
         orderedReturnDiagnostic_ = id;

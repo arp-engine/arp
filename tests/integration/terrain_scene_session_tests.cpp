@@ -83,7 +83,7 @@ void validatesStepContract()
     static_assert(!std::is_copy_constructible_v<Session> && !std::is_move_constructible_v<Session>);
     static_assert(physics::PhysicsWorld::maximumStepDeltaSeconds > 0.0f);
     resource::ResourceManager resources;
-    renderer::RuntimeScene runtime;
+    scene::SceneResourceBindings runtime;
     renderer::MaterialHandle material;
     const auto desc = description(material);
     auto world = makeWorld();
@@ -151,7 +151,7 @@ void validatesResourceSession(const std::filesystem::path& package)
 {
     resource::ResourceManager resources;
     assert(resource::InternalAssetPackageReader().load(package, resources).success);
-    renderer::RuntimeScene runtime;
+    scene::SceneResourceBindings runtime;
     auto material = runtime.addMaterial("explicit-cpu-session-fixture");
     const auto desc = description(material);
     const auto options = stepOptions();
@@ -285,7 +285,7 @@ void validatesResourceSession(const std::filesystem::path& package)
 void validatesHostBoundary()
 {
     resource::ResourceManager resources;
-    renderer::RuntimeScene runtime;
+    scene::SceneResourceBindings runtime;
     auto world = makeWorld();
     scene::Scene scene("host-boundary");
     auto& callback = scene.addComponent<FixedCallback>();
@@ -338,7 +338,7 @@ void validatesQueryOnlyPackage(const std::filesystem::path& package)
 {
     resource::ResourceManager resources;
     assert(resource::InternalAssetPackageReader().load(package, resources).success);
-    renderer::RuntimeScene runtime;
+    scene::SceneResourceBindings runtime;
     auto world = makeWorld();
     scene::Scene scene("independent-render-owner");
     auto& object = scene.createObject("Terrain");

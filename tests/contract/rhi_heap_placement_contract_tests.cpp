@@ -1,6 +1,6 @@
 #include "rhi/backends/null/null_backend.h"
 #include "rhi/backends/null/null_backend_internal.h"
-#include "rhi/frontend/heap_placement_contract.h"
+#include "rhi/frontend/memory/heap_placement_contract.h"
 
 #include <cassert>
 #include <cstdio>
@@ -70,21 +70,24 @@ int main(int argc, char** argv)
     auto device = createNullDevice();
     auto other = createNullDevice();
     if (mode == "all" || mode == "admission") {
-        assert(!device->createMemoryHeap(1024u, 0u, MemoryUsage::Transient));
-        assert(device->lastMemoryHeapCreationDiagnostic() == "RHI-HEAP-ALIGNMENT-INVALID");
-        assert(!device->createMemoryHeap(1024u, 256u, MemoryUsage::CpuToGpu));
-        assert(device->lastMemoryHeapCreationDiagnostic() == "RHI-HEAP-MEMORY-INTENT");
+        auto heapFailure0 = device->createMemoryHeap(1024u, 0u, MemoryUsage::Transient);
+        assert(!heapFailure0);
+        assert(
+            std::string_view(heapFailure0.status().diagnosticId()) == "RHI-HEAP-ALIGNMENT-INVALID");
+        auto heapFailure1 = device->createMemoryHeap(1024u, 256u, MemoryUsage::CpuToGpu);
+        assert(!heapFailure1);
+        assert(std::string_view(heapFailure1.status().diagnosticId()) == "RHI-HEAP-MEMORY-INTENT");
     }
-    auto heap = device->createMemoryHeap(1024u, 256u, MemoryUsage::Transient);
+    auto heapCreation = device->createMemoryHeap(1024u, 256u, MemoryUsage::Transient);
+    auto heap = heapCreation ? std::move(heapCreation).takeValue() : nullptr;
     assert(heap && !heap->supportsAliasing());
-    assert(device->lastMemoryHeapCreationDiagnostic().empty());
     if (mode == "all" || mode == "owner")
         assert(!other->createPlacedTexture(desc, *heap, 0u));
     if (mode == "all" || mode == "range") {
         assert(!device->createPlacedTexture(desc, *heap, 1u));
         assert(!device->createPlacedTexture(desc, *heap, 1024u));
     }
-    auto texture = device->createPlacedTexture(desc, *heap, 256u);
+    auto texture = device->createPlacedTexture(desc, *heap, 256u).takeValue();
     assert(texture);
     heap.reset();
     if (mode == "all" || mode == "custody")
@@ -95,11 +98,12 @@ int main(int argc, char** argv)
     layered.mipLevelCount = 3u;
     layered.arrayLayerCount = 2u;
     layered.memory = MemoryUsage::Transient;
-    const auto queried = device->queryTexturePlacementRequirements(layered);
+    const auto queried = device->queryTexturePlacementRequirements(layered).takeValue();
     assert(queried.sizeBytes == 168u && queried.alignmentBytes == 256u);
-    assert(device->queryTexturePlacementRequirements(invalid).sizeBytes == 0u);
-    auto layeredHeap = device->createMemoryHeap(1024u, 256u, MemoryUsage::Transient);
-    auto layeredTexture = device->createPlacedTexture(layered, *layeredHeap, 256u);
+    assert(!device->queryTexturePlacementRequirements(invalid));
+    auto layeredHeapCreation = device->createMemoryHeap(1024u, 256u, MemoryUsage::Transient);
+    auto layeredHeap = layeredHeapCreation ? std::move(layeredHeapCreation).takeValue() : nullptr;
+    auto layeredTexture = device->createPlacedTexture(layered, *layeredHeap, 256u).takeValue();
     assert(layeredTexture && layeredTexture->allocation().estimatedSizeBytes == 168u);
     assert(device->memoryStats().allocatedBytes == 1192u);
     layeredHeap.reset();
@@ -109,9 +113,10 @@ int main(int argc, char** argv)
     auto quota = core::makeShared<core::CpuMemoryQuota>(1u);
     {
         core::CpuMemoryQuotaScope scope(quota);
-        assert(!device->createMemoryHeap(1024u, 256u, MemoryUsage::Transient));
-        assert(
-            device->lastMemoryHeapCreationDiagnostic() == "RHI-NULL-HEAP-HOST-ALLOCATION-FAILED");
+        auto heapFailure2 = device->createMemoryHeap(1024u, 256u, MemoryUsage::Transient);
+        assert(!heapFailure2);
+        assert(std::string_view(heapFailure2.status().diagnosticId())
+            == "RHI-NULL-HEAP-HOST-ALLOCATION-FAILED");
     }
     assert(device->memoryStats().allocatedBytes == 0u && quota->liveBytes() == 0u);
     // Force registry publication to throw after construction has charged the

@@ -1,8 +1,9 @@
 #pragma once
 #include "cpu_quota_factory_fixture.h"
 #include "rhi/backends/null/null_backend.h"
-#include "rhi/frontend/bindless_original_workload_resources.h"
-#include "rhi/frontend/bindless_workload_device_preflight.h"
+#include "rhi/frontend/bindless/bindless_original_workload_resources.h"
+#include "rhi/frontend/bindless/bindless_workload_device_preflight.h"
+#include "rhi/frontend/resource/resource_device_validation.h"
 
 #include <cassert>
 #include <cstdio>
@@ -152,8 +153,10 @@ public:
         // descriptors and compatible validator capabilities cannot substitute.
         auto foreign = rhi::createNullDevice();
         const auto cpuBytes = inventory->originalMetadataQuota()->limitBytes();
-        assert(!foreign->prepareOriginalDeviceLifetime(
-            {1u, true, 1u, 2u, cpuBytes}, core::makeShared<core::CpuMemoryQuota>(cpuBytes)));
+        assert(foreign
+                ->prepareOriginalDeviceLifetime(
+                    {1u, true, 1u, 2u, cpuBytes}, core::makeShared<core::CpuMemoryQuota>(cpuBytes))
+                .ok());
         rhi::OriginalResourceRegistrationBudget foreignRegistration{1u,
             true,
             1u,
@@ -162,8 +165,10 @@ public:
             rhi::OriginalResourceRegistrationContract::fixedOwnerCount
                 + rhi::OriginalResourceRegistrationContract::perResourceOwnerCount,
             cpuBytes};
-        assert(!foreign->prepareOriginalResourceRegistration(
-            foreignRegistration, core::makeShared<core::CpuMemoryQuota>(cpuBytes)));
+        assert(foreign
+                ->prepareOriginalResourceRegistration(
+                    foreignRegistration, core::makeShared<core::CpuMemoryQuota>(cpuBytes))
+                .ok());
         const auto empty = [](const Report& value) {
             const auto& d = value.demand;
             return !value.sourceVisits && !value.bufferVisits && !value.textureVisits

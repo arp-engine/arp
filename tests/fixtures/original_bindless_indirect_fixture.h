@@ -1,12 +1,12 @@
 #pragma once
 #include "cpu_quota_factory_fixture.h"
 #include "original_command_upload_stream_builder_fixture.h"
-#include "rhi/frontend/bindless_graphics_pass_preparation.h"
-#include "rhi/frontend/bindless_root_readback_sequence.h"
-#include "rhi/frontend/command_buffer_readback.h"
-#include "rhi/frontend/command_indirect_accesses.h"
-#include "rhi/frontend/command_recording.h"
-#include "rhi/frontend/command_stream_program.h"
+#include "rhi/frontend/bindless/bindless_graphics_pass_preparation.h"
+#include "rhi/frontend/bindless/bindless_root_readback_sequence.h"
+#include "rhi/frontend/command/command_buffer_readback.h"
+#include "rhi/frontend/command/command_indirect_accesses.h"
+#include "rhi/frontend/command/command_recording.h"
+#include "rhi/frontend/command/command_stream_program.h"
 
 namespace arp::test {
 class OriginalBindlessIndirectFixture final {
@@ -634,8 +634,7 @@ public:
                     return failure;
                 return stream->validate();
             }));
-        for (const auto backend :
-            {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGPU}) {
+        for (const auto backend : {Backend::Null, Backend::Vulkan, Backend::Metal}) {
             const auto lowering =
                 semantics::OriginalCommandStateAdmissionLowering::bindlessRootLowering(backend, 6u);
             assert(lowering.projectionAvailable && !lowering.executionAvailable

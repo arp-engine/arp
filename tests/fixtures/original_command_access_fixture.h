@@ -1,7 +1,8 @@
 #pragma once
-
 #include "cpu_quota_factory_fixture.h"
-#include "rhi/frontend/command_state.h"
+#include "rhi/frontend/command/command_state.h"
+#include "rhi/frontend/resource/resource_device_validation.h"
+#include "rhi/frontend/resource/resource_loss_validation.h"
 #include "rhi/semantics/command_lowering.h"
 
 #include <cstdio>
@@ -76,24 +77,29 @@ class OriginalCommandAccessFixture final {
         {
             const char* diagnostic = nullptr;
             assert(device);
-            assert(!device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, quotas[0]));
+            assert(
+                device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, quotas[0]).ok());
             if (nativeLoss) {
                 nativeLossQuota = quota();
-                assert(!device->prepareOriginalDeviceNativeLoss(
-                    {{1u, true, 1u, 1u, bytes}, 1u}, nativeLossQuota));
-                auto observation = device->observeOriginalDeviceNativeLoss(diagnostic);
-                assert(observation && !diagnostic);
-                nativeLossObservation.emplace(*observation);
+                assert(device
+                        ->prepareOriginalDeviceNativeLoss(
+                            {{1u, true, 1u, 1u, bytes}, 1u}, nativeLossQuota)
+                        .ok());
+                auto observation = device->observeOriginalDeviceNativeLoss();
+                assert(observation);
+                nativeLossObservation.emplace(observation.value());
             }
-            assert(!device->prepareOriginalResourceRegistration(
-                {1u, true, 2u, 2u, 1u, 13u, bytes}, quotas[1]));
+            assert(device
+                    ->prepareOriginalResourceRegistration(
+                        {1u, true, 2u, 2u, 1u, 13u, bytes}, quotas[1])
+                    .ok());
             rhi::BufferDesc buffer;
             buffer.sizeBytes = 2048u;
             buffer.initialState = S::CopySrc;
             buffer.usage = rhi::ResourceUsage::CopySrc | rhi::ResourceUsage::CopyDst;
-            auto src = device->createBuffer(buffer);
+            auto src = device->createBuffer(buffer).takeValue();
             buffer.initialState = S::CopyDst;
-            auto dst = device->createBuffer(buffer);
+            auto dst = device->createBuffer(buffer).takeValue();
             assert(src && dst);
             auto bs = rhi::OriginalCommandBufferLease::prepareOriginal(
                 src, {1u, true, 2u, bytes}, quotas[2], diagnostic);
@@ -108,14 +114,14 @@ class OriginalCommandAccessFixture final {
             texture.initialState = S::CopySrc;
             texture.usage = rhi::TextureUsage::CopySrc | rhi::TextureUsage::CopyDst
                 | rhi::TextureUsage::Sampled | rhi::TextureUsage::RenderAttachment;
-            auto ts = device->createTexture(texture);
+            auto ts = device->createTexture(texture).takeValue();
             texture.initialState = S::CopyDst;
-            auto td = device->createTexture(texture);
+            auto td = device->createTexture(texture).takeValue();
             assert(ts && td);
             rhi::TextureViewDesc view;
             view.format = texture.format;
             view.usage = rhi::TextureUsage::RenderAttachment;
-            auto target = device->createTextureView(*td, view);
+            auto target = device->createTextureView(*td, view).takeValue();
             assert(target);
             auto sl = rhi::OriginalCommandTextureLease::prepareOriginal(
                 ts, {1u, true, 2u, bytes}, quotas[2], diagnostic);

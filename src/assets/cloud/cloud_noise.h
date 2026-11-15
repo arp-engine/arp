@@ -1,11 +1,11 @@
 #pragma once
 #include "assets/cloud/cloud_asset.h"
-#include "pcg/simplex_noise.h"
+#include "assets/cloud/simplex_noise.h"
 
 #include <algorithm>
 
 namespace arp::assets::cloud::detail {
-// Assets own periodic fields, channels, fBm and cell order; PCG owns simplex.
+// Assets own periodic fields, channels, fBm and cell order; the cloud noise implementation owns simplex.
 template <class Noise> class CloudNoiseField final {
     static float periodicSimplex(core::Vec3 uvw, float frequency, const Noise& noise) noexcept
     {
@@ -40,7 +40,7 @@ template <class Noise> class CloudNoiseField final {
             weight *= 0.5f;
             scale *= 2;
         }
-        // pcg::simplex3D already returns [0,1]. Only the normalized weighted sum
+        // noise::simplex3D already returns [0,1]. Only the normalized weighted sum
         // belongs here; applying another signed-to-unorm remap biases every field.
         return std::clamp(sum / total, 0.0f, 1.0f);
     }

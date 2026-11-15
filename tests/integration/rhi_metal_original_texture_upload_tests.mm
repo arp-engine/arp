@@ -78,10 +78,12 @@ void verify(std::uint32_t layers, unsigned terminal)
         desc.memoryBudgetBytes = 16u * 1024u * 1024u;
         desc.uploadStagingPageSizeBytes = 4096u;
         desc.uploadStagingMaxPageCount = 1u;
-        auto device = createMetalRhiDevice(desc);
+        auto device = createMetalRhiDevice(desc).takeValue();
         assert(device);
-        require(device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, cpuBytes}, q[0]));
-        require(device->prepareOriginalDeviceNativeResultLoss({1u, true, 1u, 2u, cpuBytes}, q[1]));
+        require(device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, cpuBytes}, q[0])
+                .diagnosticId());
+        require(device->prepareOriginalDeviceNativeResultLoss({1u, true, 1u, 2u, cpuBytes}, q[1])
+                .diagnosticId());
         OriginalResourceRegistrationBudget registration{9u,
             true,
             1u,
@@ -94,12 +96,13 @@ void verify(std::uint32_t layers, unsigned terminal)
                         + OriginalResourceRegistrationContract::perDescriptorOwnerCount),
             cpuBytes};
         registration.maxDescriptorArenas = registration.maxDescriptorSets = 1u;
-        const char* registrationIssue = nullptr;
-        const auto loss = device->observeOriginalDeviceNativeLoss(registrationIssue);
-        require(registrationIssue);
+        const auto loss = device->observeOriginalDeviceNativeLoss();
+        loss.status().requireSuccess();
         assert(loss);
-        require(device->prepareOriginalDescriptorNativeLossRegistration(
-            {1u, true}, registration, q[2], *loss));
+        require(device
+                ->prepareOriginalDescriptorNativeLossRegistration(
+                    {1u, true}, registration, q[2], loss.value())
+                .diagnosticId());
         const auto gpuBaseline = device->memoryStats().allocatedBytes;
         {
             const char* issue = nullptr;
@@ -110,16 +113,17 @@ void verify(std::uint32_t layers, unsigned terminal)
             td.mipLevelCount = 3u;
             td.cubeCompatible = layers == 6u;
             td.usage = TextureUsage::Sampled | TextureUsage::CopyDst | TextureUsage::CopySrc;
-            const auto nativeBytes = device->queryOriginalContentTextureAllocation(td, issue);
+            const auto nativeBytes = device->queryOriginalContentTextureAllocation(td).takeValue();
             require(issue);
             assert(nativeBytes);
             core::UniquePtr<GpuTexture> texture;
             {
                 core::CpuMemoryQuotaScope scope(q[3]);
-                texture = device->createOriginalContentTexture(td,
-                    {3u, true, 1u, 1u, 84u * layers, 6u, cpuBytes, 0u, nativeBytes},
-                    q[4],
-                    issue);
+                texture = device
+                              ->createOriginalContentTexture(td,
+                                  {3u, true, 1u, 1u, 84u * layers, 6u, cpuBytes, 0u, nativeBytes},
+                                  q[4])
+                              .takeValue();
             }
             require(issue);
             assert(texture);
@@ -142,7 +146,7 @@ void verify(std::uint32_t layers, unsigned terminal)
             core::UniquePtr<DescriptorSet> set;
             {
                 core::CpuMemoryQuotaScope scope(q[6]);
-                view = device->createTextureView(*object, vd);
+                view = device->createTextureView(*object, vd).takeValue();
                 assert(view);
                 DescriptorBindingDesc binding{
                     0u, DescriptorType::SampledTexture, ShaderStage::Compute, 1u};
@@ -151,10 +155,11 @@ void verify(std::uint32_t layers, unsigned terminal)
                 DescriptorLayoutDesc layout;
                 layout.name = "Metal completed original upload";
                 layout.bindings.push_back(binding);
-                arena =
-                    core::shareUnique(device->createOriginalDescriptorArena({layout.name, 1u, 1u}));
+                arena = core::shareUnique(
+                    device->createOriginalDescriptorArena({layout.name, 1u, 1u}).takeValue());
                 assert(arena);
-                set = device->allocateOriginalDescriptorSet(arena, {layout.name, layout});
+                set =
+                    device->allocateOriginalDescriptorSet(arena, {layout.name, layout}).takeValue();
                 assert(set);
             }
             auto viewLease = OriginalCommandTextureViewLease::prepareOriginal(
@@ -581,7 +586,7 @@ int main(int argc, char** argv)
                     test::MetalOriginalStorageExecutionFixture::fault = fault;
                     test::MetalOriginalStorageExecutionFixture::terminal = terminal;
                     test::OriginalStorageTextureCreationFixture::verifyDevice(
-                        createMetalRhiDevice(storageDesc),
+                        createMetalRhiDevice(storageDesc).takeValue(),
                         [](const DescriptorSet& set) {
                             assert(!metalRhiNativePayloadFor(set));
                         },
@@ -595,7 +600,7 @@ int main(int argc, char** argv)
             return 0;
         }
         test::OriginalStorageTextureCreationFixture::verifyDevice(
-            createMetalRhiDevice(storageDesc),
+            createMetalRhiDevice(storageDesc).takeValue(),
             [](const DescriptorSet& set) {
                 assert(!metalRhiNativePayloadFor(set));
             },

@@ -1,7 +1,7 @@
 #pragma once
 
-#include "rhi/frontend/resource_texture_content_access.h"
-#include "rhi/frontend/resource_texture_validation.h"
+#include "rhi/frontend/resource/resource_texture_content_access.h"
+#include "rhi/frontend/resource/resource_texture_validation.h"
 
 #include <cassert>
 #include <cstring>

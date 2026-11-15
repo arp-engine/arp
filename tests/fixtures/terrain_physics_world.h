@@ -1,7 +1,7 @@
 #pragma once
 
 #include "physics/3d/physics_world.h"
-#include "renderer/runtime_scene.h"
+#include "renderer/runtime_handles.h"
 
 #include <cassert>
 #include <cmath>

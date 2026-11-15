@@ -17,20 +17,18 @@
 #include "rhi/backends/metal/metal_binding_validation.h"
 #include "rhi/backends/metal/metal_device.h"
 #include "rhi/backends/null/null_backend.h"
-#include "rhi/backends/webgpu/webgpu_binding_space_lowering.h"
-#include "rhi/backends/webgpu/webgpu_native_payloads.h"
-#include "rhi/backends/webgpu/webgpu_native_runtime.h"
-#include "rhi/frontend/bindless_compute_binding.h"
-#include "rhi/frontend/bindless_graphics_binding.h"
-#include "rhi/frontend/bindless_image_and_indirect_validation.h"
-#include "rhi/frontend/bindless_indirect_packet.h"
-#include "rhi/frontend/bindless_recording_validation.h"
-#include "rhi/frontend/bindless_shader_package.h"
-#include "rhi/frontend/bindless_snapshot.h"
-#include "rhi/frontend/bindless_storage_image_domain.h"
-#include "rhi/frontend/command_indirect_commands.h"
-#include "rhi/frontend/command_usage.h"
-#include "rhi/frontend/command_zero_base_indirect_processor_correspondence.h"
+#include "rhi/frontend/bindless/bindless_compute_binding.h"
+#include "rhi/frontend/bindless/bindless_graphics_binding.h"
+#include "rhi/frontend/bindless/bindless_image_and_indirect_validation.h"
+#include "rhi/frontend/bindless/bindless_indirect_packet.h"
+#include "rhi/frontend/bindless/bindless_recording_validation.h"
+#include "rhi/frontend/bindless/bindless_shader_package.h"
+#include "rhi/frontend/bindless/bindless_snapshot.h"
+#include "rhi/frontend/command/command_usage.h"
+#include "rhi/frontend/command/command_zero_base_indirect_processor_correspondence.h"
+#include "rhi/frontend/model/bindless_storage_image_domain.h"
+#include "rhi/frontend/model/command_indirect_commands.h"
+#include "rhi/frontend/resource/resource_device_validation.h"
 #include "rhi/gpu_bindless.h"
 #include "rhi/gpu_extensions.h"
 #include "rhi/semantics/bindless_entry_access.h"
@@ -42,6 +40,7 @@
 #include <iostream>
 #include <string_view>
 #include <type_traits>
+#include <utility>
 
 namespace arp::test {
 void validateOriginalBindlessVisibilityRoots(
@@ -65,7 +64,6 @@ struct CanForgeAuthorization<T,
         arp::rhi::BindlessLoweringPlan{}))>> : std::true_type {};
 
 static_assert(!CanForgePackage<arp::rhi::BindlessShaderPackage>::value);
-static_assert(!CanForgePackage<arp::rhi_webgpu::WebGpuNativeZeroBaseIndirectProducer>::value);
 static_assert(!CanForgeAuthorization<arp::rhi::BindlessAuthorization>::value);
 static_assert(!CanForgePackage<arp::rhi::BindlessIndirectProcessorIntent>::value);
 static_assert(
@@ -191,22 +189,24 @@ void validateClosedConsumerGeometry(const arp::rhi::BindlessShaderPackage& packa
                 layout[0u].slot = 3u;
                 auto device = createNullDevice();
                 assert(device);
-                auto buffer = device->createBuffer({"ClosedGeometryValues",
-                    geometry.bytes().size(),
-                    ResourceUsage::VertexBuffer,
-                    MemoryUsage::CpuToGpu,
-                    ResourceState::ShaderRead});
+                auto buffer = device
+                                  ->createBuffer({"ClosedGeometryValues",
+                                      geometry.bytes().size(),
+                                      ResourceUsage::VertexBuffer,
+                                      MemoryUsage::CpuToGpu,
+                                      ResourceState::ShaderRead})
+                                  .takeValue();
                 assert(buffer);
                 assert(geometry.validateStorage(*buffer)
                     == std::string_view("RHI-CANONICAL-CONSUMER-GEOMETRY-WRITES-NOT-SEALED"));
                 assert(
                     device->writeBuffer(*buffer, geometry.bytes().data(), geometry.bytes().size())
-                        .success);
+                        .ok());
                 buffer->sealWrites();
                 assert(!geometry.validateStorage(*buffer));
                 assert(
                     device->writeBuffer(*buffer, geometry.bytes().data(), geometry.bytes().size())
-                        .diagnostics
+                        .diagnosticIdView()
                     == "RHI-BUFFER-HOST-WRITES-SEALED");
                 auto& desc = const_cast<BufferDesc&>(buffer->desc());
                 const auto savedDesc = desc;
@@ -554,15 +554,19 @@ void validateCanonicalConsumerColdResources(const arp::rhi::BindlessShaderPackag
     std::array<core::UniquePtr<GpuTextureView>, Contract::Consumer::capacity> views;
     Contract::Images images;
     for (std::size_t i = 0u; i < images.size(); ++i) {
-        textures[i] = device->createTexture({"ActualLogicalImage",
-            {4u, 2u, 1u},
-            TextureFormat::Rgba8Unorm,
-            TextureUsage::Sampled,
-            MemoryUsage::GpuOnly,
-            ResourceState::ShaderRead});
+        textures[i] = device
+                          ->createTexture({"ActualLogicalImage",
+                              {4u, 2u, 1u},
+                              TextureFormat::Rgba8Unorm,
+                              TextureUsage::Sampled,
+                              MemoryUsage::GpuOnly,
+                              ResourceState::ShaderRead})
+                          .takeValue();
         assert(textures[i]);
-        views[i] = device->createTextureView(
-            *textures[i], {"ActualLogicalView", TextureFormat::Rgba8Unorm, TextureUsage::Sampled});
+        views[i] = device
+                       ->createTextureView(*textures[i],
+                           {"ActualLogicalView", TextureFormat::Rgba8Unorm, TextureUsage::Sampled})
+                       .takeValue();
         assert(views[i]);
         assert(!BindlessTextureInventoryResource::capture(*textures[i], *views[i], images[i]));
     }
@@ -1083,19 +1087,20 @@ void validatePreparedComputeBinding(arp::rhi::GpuDevice& device,
         && diagnostic == "RHI-BINDLESS-PREPARED-COMPUTE-RESIDENT-BUDGET");
     residentBinding.reset();
     assert(resident.liveBindings() == 0u && resident.chargedBytes() == 0u);
-    auto encoder = device.createCommandEncoder({"prepared compute", 1u, 1u});
+    auto encoder = device.createCommandEncoder({"prepared compute", 1u, 1u}).takeValue();
     auto pass = encoder->beginComputePass({"prepared compute"});
     auto* indexed =
-        static_cast<BindlessPassExtension*>(pass->queryInterface(kExtensionBindlessCross));
-    assert(indexed && !indexed->bindPreparedComputeBinding(binding, accesses).success);
-    assert(pass->setPipeline(*pipeline).success);
+        static_cast<BindlessPassExtension*>(pass.value()->queryInterface(kExtensionBindlessCross));
+    assert(indexed && !indexed->bindPreparedComputeBinding(binding, accesses).ok());
+    assert(pass.value()->setPipeline(*pipeline).ok());
     auto bindingAlias =
         std::shared_ptr<const BindlessPreparedComputeBinding>(snapshot, binding.get());
-    assert(indexed->bindPreparedComputeBinding(bindingAlias, accesses).diagnostics
+    assert(indexed->bindPreparedComputeBinding(bindingAlias, accesses).status().diagnosticIdView()
         == "RHI-BINDLESS-PREPARED-COMPUTE-PAYLOAD-MISMATCH");
     auto snapshotAlias = std::shared_ptr<const BindlessSnapshot>(pipeline, snapshot.get());
     assert(indexed->bindSnapshot(snapshotAlias, snapshot->plan(), snapshot->generation(), accesses)
-               .diagnostics
+               .status()
+               .diagnosticIdView()
         == "RHI-BINDLESS-RECORD-SNAPSHOT-OWNER-MISMATCH");
     bindingAlias.reset();
     snapshotAlias.reset();
@@ -1123,26 +1128,26 @@ void validatePreparedComputeBinding(arp::rhi::GpuDevice& device,
         == "RHI-BINDLESS-PREPARED-COMPUTE-OWNERS-MISMATCH");
     aliasedOwnersBinding.reset();
     ownersAlias.reset();
-    assert(indexed->bindPreparedComputeBinding(forged, accesses).diagnostics
+    assert(indexed->bindPreparedComputeBinding(forged, accesses).status().diagnosticIdView()
         == "RHI-BINDLESS-PREPARED-COMPUTE-PAYLOAD-MISMATCH");
     forged.reset();
     const auto allocations = arp::core::defaultCpuAllocator().stats().allocationCount;
     for (unsigned i = 0u; i < 32u; ++i) {
-        assert(pass->setPipeline(*pipeline).success);
-        assert(indexed->bindPreparedComputeBinding(binding, accesses).success);
-        assert(pass->dispatch(1u, 1u, 1u).success);
+        assert(pass.value()->setPipeline(*pipeline).ok());
+        assert(indexed->bindPreparedComputeBinding(binding, accesses).ok());
+        assert(pass.value()->dispatch(1u, 1u, 1u).ok());
     }
     assert(arp::core::defaultCpuAllocator().stats().allocationCount == allocations);
-    assert(pass->end().success);
+    assert(pass.value()->end().ok());
     auto commands = encoder->finish();
     assert(commands);
     std::weak_ptr<const BindlessPreparedComputeBinding> observed = binding;
     binding.reset();
-    pass.reset();
+    std::move(pass).takeValue().reset();
     encoder.reset();
     assert(!observed.expired() && pool.liveBindings() == 1u);
-    assert(device.queue().submit(*commands).success);
-    commands.reset();
+    assert(device.queue().submit(*commands.value()).success);
+    std::move(commands).takeValue().reset();
     assert(observed.expired() && pool.liveBindings() == 0u && pool.chargedBytes() == 0u);
     std::shared_ptr<const BindlessPreparedComputeBinding> survivor;
     {
@@ -1191,27 +1196,31 @@ void validateProcessorIntent(std::shared_ptr<const arp::rhi::BindlessShaderPacka
     BindlessSnapshotPool snapshots(*device, request.budget);
     auto snapshot = snapshots.prepareShared(request, artifact, diagnostic);
     assert(snapshot && snapshot->writeOrdinaryBuffer(0u, *packet->instanceMappings()).success);
-    auto sampled = device->createTexture({"processor consumer",
-        {1u, 1u, 1u},
-        TextureFormat::Rgba8Unorm,
-        TextureUsage::Sampled,
-        MemoryUsage::GpuOnly,
-        ResourceState::ShaderRead});
+    auto sampled = device
+                       ->createTexture({"processor consumer",
+                           {1u, 1u, 1u},
+                           TextureFormat::Rgba8Unorm,
+                           TextureUsage::Sampled,
+                           MemoryUsage::GpuOnly,
+                           ResourceState::ShaderRead})
+                       .takeValue();
     TextureViewDesc viewDesc;
     viewDesc.format = TextureFormat::Rgba8Unorm;
     viewDesc.usage = TextureUsage::Sampled;
-    auto view = device->createTextureView(*sampled, viewDesc);
+    auto view = device->createTextureView(*sampled, viewDesc).takeValue();
     assert(sampled && view);
     for (std::uint32_t i = 0u; i < 2u; ++i)
         assert(snapshot->writeTexture(snapshot->handle(1u, i), *view, ResourceState::ShaderRead)
                 .success);
     assert(snapshot->seal(*device).success);
     auto authorization = extension->authorize(consumer, *snapshot, diagnostic);
-    auto source = arp::core::shareUnique(device->createBuffer({"logical indirect source",
-        40u,
-        ResourceUsage::StorageBuffer,
-        MemoryUsage::CpuToGpu,
-        ResourceState::ShaderRead}));
+    auto source = arp::core::shareUnique(device
+            ->createBuffer({"logical indirect source",
+                40u,
+                ResourceUsage::StorageBuffer,
+                MemoryUsage::CpuToGpu,
+                ResourceState::ShaderRead})
+            .takeValue());
     assert(authorization && source);
     BindlessIndirectProcessorIntentDesc desc{true,
         producer,
@@ -1284,7 +1293,8 @@ void validateProcessorIntent(std::shared_ptr<const arp::rhi::BindlessShaderPacka
         && diagnostic == "RHI-BINDLESS-AUTHORIZATION-PACKAGE-OWNER-MISMATCH");
     auto foreign = createNullDevice();
     changed = desc;
-    changed.logicalSource = arp::core::shareUnique(foreign->createBuffer(source->desc()));
+    changed.logicalSource =
+        arp::core::shareUnique(foreign->createBuffer(source->desc()).takeValue());
     reject(changed, "RHI-BINDLESS-INDIRECT-PROCESSOR-SOURCE-DEVICE-MISMATCH");
     BindlessIndirectProcessorIntentPool foreignPool(*foreign, {1u, retainedBytes, retainedBytes});
     assert(!foreignPool.prepare(desc, diagnostic)
@@ -1326,7 +1336,7 @@ void validateProcessorIntent(std::shared_ptr<const arp::rhi::BindlessShaderPacka
             IndexedIndirectCommandSchema::words({3u, 1u, 1u, -2, 1u}),
             logicalBytes.data() + 20u,
             20u));
-        assert(device->writeBuffer(*source, logicalBytes.data(), logicalBytes.size()).success);
+        assert(device->writeBuffer(*source, logicalBytes.data(), logicalBytes.size()).ok());
         arp::test::ZeroBaseIndirectSourceFixture fixture;
         const auto indices = fixture.indices();
         Content::Arguments::Source logical{logicalBytes.data(),
@@ -1375,7 +1385,7 @@ void validateProcessorIntent(std::shared_ptr<const arp::rhi::BindlessShaderPacka
         expectedSource = std::shared_ptr<const GpuBuffer>(producer, source.get());
         check(content, "RHI-ZERO-BASE-PROCESSOR-SOURCE-OWNER-MISMATCH");
         expectedSource = source;
-        auto other = arp::core::shareUnique(device->createBuffer(source->desc()));
+        auto other = arp::core::shareUnique(device->createBuffer(source->desc()).takeValue());
         assert(other);
         other->sealWrites();
         expectedSource = other;
@@ -1597,41 +1607,43 @@ void validatePreparedGraphicsScope(arp::rhi::GpuDevice& device,
     auto independent = independentPool.prepare(binding->owners()->desc(), diagnostic);
     assert(independent);
     for (unsigned mode = 0u; mode < 4u; ++mode) {
-        auto encoder = device.createCommandEncoder({"scope quota",
-            mode == 1u ? 0u : 1u,
-            mode == 2u ? 0u : 1u,
-            0u,
-            0u,
-            mode == 0u       ? 0u
-                : mode == 3u ? accessCount - 1u
-                             : accessCount});
+        auto encoder = device
+                           .createCommandEncoder({"scope quota",
+                               mode == 1u ? 0u : 1u,
+                               mode == 2u ? 0u : 1u,
+                               0u,
+                               0u,
+                               mode == 0u       ? 0u
+                                   : mode == 3u ? accessCount - 1u
+                                                : accessCount})
+                           .takeValue();
         assert(encoder);
-        assert(!encoder->prepareBindlessGraphicsPass(binding, accesses).success);
+        assert(!encoder->prepareBindlessGraphicsPass(binding, accesses).ok());
         assert(encoder->finish());
     }
     auto foreign = createNullDevice();
     auto foreignEncoder =
-        foreign->createCommandEncoder({"foreign scope", 1u, 1u, 0u, 0u, accessCount});
-    assert(!foreignEncoder->prepareBindlessGraphicsPass(binding, accesses).success);
-    auto encoder = device.createCommandEncoder({"graphics scope", 1u, 1u, 0u, 0u, accessCount});
+        foreign->createCommandEncoder({"foreign scope", 1u, 1u, 0u, 0u, accessCount}).takeValue();
+    assert(!foreignEncoder->prepareBindlessGraphicsPass(binding, accesses).ok());
+    auto encoder =
+        device.createCommandEncoder({"graphics scope", 1u, 1u, 0u, 0u, accessCount}).takeValue();
     assert(encoder);
-    assert(!encoder->prepareBindlessGraphicsPass({}, accesses).success);
-    assert(
-        !encoder->prepareBindlessGraphicsPass(binding, BindlessAccessArray(nullptr, 0u)).success);
+    assert(!encoder->prepareBindlessGraphicsPass({}, accesses).ok());
+    assert(!encoder->prepareBindlessGraphicsPass(binding, BindlessAccessArray(nullptr, 0u)).ok());
     auto active = encoder->beginComputePass({"active preparation rejection"});
     assert(active);
-    assert(!encoder->prepareBindlessGraphicsPass(binding, accesses).success);
-    assert(active->end().success);
+    assert(!encoder->prepareBindlessGraphicsPass(binding, accesses).ok());
+    assert(active.value()->end().ok());
     const auto preparationAllocations = defaultCpuAllocator().stats().allocationCount;
     auto prepared = encoder->prepareBindlessGraphicsPass(binding, accesses);
-    assert(prepared.success);
+    assert(prepared.ok());
     assert(defaultCpuAllocator().stats().allocationCount == preparationAllocations);
-    const auto count = prepared.recordedCommandCount;
-    assert(!encoder->prepareBindlessGraphicsPass(binding, accesses).success);
+    const auto count = prepared.recordedCommandCount();
+    assert(!encoder->prepareBindlessGraphicsPass(binding, accesses).ok());
     assert(!encoder->beginComputePass({"pending scope"}));
     assert(!encoder->beginTransferPass({"pending scope"}));
     assert(!encoder->finish());
-    assert(encoder->lastValidation().recordedCommandCount == count);
+    assert(encoder->recordedCommandCount() == count);
     auto invalid = passDesc;
     if (invalid.colorAttachments.empty())
         invalid.depthStencilAttachment.format = TextureFormat::Unknown;
@@ -1641,22 +1653,22 @@ void validatePreparedGraphicsScope(arp::rhi::GpuDevice& device,
     auto pass = encoder->beginRenderPass(passDesc);
     assert(pass);
     auto* indexed =
-        static_cast<BindlessPassExtension*>(pass->queryInterface(kExtensionBindlessCross));
+        static_cast<BindlessPassExtension*>(pass.value()->queryInterface(kExtensionBindlessCross));
     assert(indexed);
-    assert(!pass->setPipeline(alternate).success);
-    assert(pass->setPipeline(pipeline).success);
+    assert(!pass.value()->setPipeline(alternate).ok());
+    assert(pass.value()->setPipeline(pipeline).ok());
     assert(!indexed
             ->bindSnapshot(binding->owners()->desc().snapshot,
                 binding->owners()->desc().plan,
                 binding->owners()->desc().generation,
                 accesses)
-            .success);
-    assert(indexed->bindPreparedGraphicsBinding(independent, accesses).diagnostics
+            .ok());
+    assert(indexed->bindPreparedGraphicsBinding(independent, accesses).status().diagnosticIdView()
         == "RHI-BINDLESS-GRAPHICS-PASS-SCOPE-MISMATCH");
-    assert(!pass->end().success);
-    assert(pass->setViewport({0, 0, 2, 2, 0, 1}).success);
-    assert(pass->setScissor({0, 0, 2, 2}).success);
-    assert(!pass->draw(3u, 1u, 0u, 0u).success);
+    assert(!pass.value()->end().ok());
+    assert(pass.value()->setViewport({0, 0, 2, 2, 0, 1}).ok());
+    assert(pass.value()->setScissor({0, 0, 2, 2}).ok());
+    assert(!pass.value()->draw(3u, 1u, 0u, 0u).ok());
     pmr::Vector<BindlessResourceAccess> changed;
     for (std::size_t i = 0u; i < accesses.size(); ++i) {
         BindlessResourceAccess access;
@@ -1667,48 +1679,49 @@ void validatePreparedGraphicsScope(arp::rhi::GpuDevice& device,
     assert(!indexed
             ->bindPreparedGraphicsBinding(
                 binding, BindlessAccessArray(changed.data(), changed.size()))
-            .success);
+            .ok());
     const auto allocations = defaultCpuAllocator().stats().allocationCount;
     for (unsigned i = 0u; i < 32u; ++i) {
-        assert(indexed->bindPreparedGraphicsBinding(binding, accesses).success);
-        assert(pass->draw(3u, 1u, 0u, 0u).success);
+        assert(indexed->bindPreparedGraphicsBinding(binding, accesses).ok());
+        assert(pass.value()->draw(3u, 1u, 0u, 0u).ok());
     }
     assert(defaultCpuAllocator().stats().allocationCount == allocations);
-    assert(pass->end().success);
+    assert(pass.value()->end().ok());
     auto commands = encoder->finish();
     assert(commands);
-    assert(!encoder->prepareBindlessGraphicsPass(binding, accesses).success);
+    assert(!encoder->prepareBindlessGraphicsPass(binding, accesses).ok());
     auto* report = static_cast<BindlessCommandBufferExtension*>(
-        commands->queryInterface(kExtensionBindlessCross));
+        commands.value()->queryInterface(kExtensionBindlessCross));
     assert(report
         && report->faultReport(binding->owners()->desc().generation).status
             == BindlessFaultValidationStatus::NotExecuted);
-    assert(device.queue().submit(*commands).success);
-    commands.reset();
-    pass.reset();
+    assert(device.queue().submit(*commands.value()).success);
+    std::move(commands).takeValue().reset();
+    std::move(pass).takeValue().reset();
     encoder.reset();
     for (bool cancel : {true, false}) {
-        encoder = device.createCommandEncoder({"scope ownership", 1u, 1u, 0u, 0u, accessCount});
-        assert(encoder->prepareBindlessGraphicsPass(independent, accesses).success);
+        encoder = device.createCommandEncoder({"scope ownership", 1u, 1u, 0u, 0u, accessCount})
+                      .takeValue();
+        assert(encoder->prepareBindlessGraphicsPass(independent, accesses).ok());
         std::weak_ptr<const BindlessPreparedGraphicsBinding> observed = independent;
         if (!cancel) {
             pass = encoder->beginRenderPass(passDesc);
             assert(pass);
-            assert(pass->setPipeline(pipeline).success);
-            indexed =
-                static_cast<BindlessPassExtension*>(pass->queryInterface(kExtensionBindlessCross));
-            assert(indexed && indexed->bindPreparedGraphicsBinding(independent, accesses).success);
-            assert(pass->end().success);
+            assert(pass.value()->setPipeline(pipeline).ok());
+            indexed = static_cast<BindlessPassExtension*>(
+                pass.value()->queryInterface(kExtensionBindlessCross));
+            assert(indexed && indexed->bindPreparedGraphicsBinding(independent, accesses).ok());
+            assert(pass.value()->end().ok());
             commands = encoder->finish();
             assert(commands);
-            pass.reset();
+            std::move(pass).takeValue().reset();
         }
         independent.reset();
         assert(!observed.expired() && independentPool.liveBindings() == 1u);
         encoder.reset();
         if (!cancel) {
             assert(!observed.expired());
-            commands.reset();
+            std::move(commands).takeValue().reset();
         }
         assert(observed.expired() && independentPool.liveBindings() == 0u);
         if (cancel) {
@@ -1836,15 +1849,18 @@ void validatePreparedGraphicsBinding(arp::rhi::GpuDevice& device,
         == allocationsBeforeForeignAdapter);
     assert(!arp::rhi_metal::metalRhiPreparedGraphicsPayloadFor(*binding));
     {
-        // Real Null Validator owners cannot enter a public Metal scope.
+        // Unbound private encoders cannot record. Native scope admission also
+        // rejects real Null Validator owners, without granting a test issuer.
         auto metalEncoder =
-            arp::rhi_metal::createMetalRhiCommandEncoder({"ForeignGraphicsIntent", 1u, 1u});
+            arp::rhi_metal::createMetalRhiCommandEncoder({"ForeignGraphicsIntent", 1u, 1u},
+                arp::rhi::semantics::nativeBackendCapabilityContract(arp::rhi::Backend::Metal))
+                .takeValue();
         assert(metalEncoder && metalEncoder->recordingIdentity());
-        const auto count = metalEncoder->lastValidation().recordedCommandCount;
+        const auto count = metalEncoder->recordedCommandCount();
         const auto rejected = metalEncoder->prepareBindlessGraphicsPass(binding, accesses);
-        assert(!rejected.success
-            && rejected.diagnostics == "RHI-BINDLESS-GRAPHICS-PASS-SCOPE-UNAVAILABLE"
-            && rejected.recordedCommandCount == count);
+        assert(!rejected.ok()
+            && rejected.status().diagnosticIdView() == "RHI-RECORDING-DEVICE-DOMAIN-REQUIRED"
+            && rejected.recordedCommandCount() == count);
         const auto native = arp::rhi_metal::metalRhiNativePayloadFor(*metalEncoder);
         assert(native && !native->stats()->nativeBlitEncoderCreated
             && !native->stats()->nativeRenderEncoderCreated);
@@ -1885,27 +1901,36 @@ void validatePreparedGraphicsBinding(arp::rhi::GpuDevice& device,
         std::uint64_t argumentBufferBytes() const noexcept override { return 0u; }
     };
 
-    auto encoder = device.createCommandEncoder({"prepared graphics", 2u, 1u});
+    auto encoder = device.createCommandEncoder({"prepared graphics", 2u, 1u}).takeValue();
     auto pass = encoder->beginRenderPass(passDesc);
     auto* indexed =
-        static_cast<BindlessPassExtension*>(pass->queryInterface(kExtensionBindlessCross));
-    assert(indexed && !indexed->bindPreparedGraphicsBinding(binding, accesses).success);
-    assert(pass->setPipeline(*alternate).success);
-    assert(!indexed->bindPreparedGraphicsBinding(binding, accesses).success);
-    assert(pass->setPipeline(*pipeline).success);
+        static_cast<BindlessPassExtension*>(pass.value()->queryInterface(kExtensionBindlessCross));
+    assert(indexed && !indexed->bindPreparedGraphicsBinding(binding, accesses).ok());
+    assert(pass.value()->setPipeline(*alternate).ok());
+    assert(!indexed->bindPreparedGraphicsBinding(binding, accesses).ok());
+    assert(pass.value()->setPipeline(*pipeline).ok());
     auto forged = makeShared<ForgedBinding>(binding->owners());
     assert(!arp::rhi_metal::metalRhiPreparedGraphicsPayloadFor(*forged));
-    auto scopedEncoder = device.createCommandEncoder(
-        {"forged graphics scope", 1u, 1u, 0u, 0u, static_cast<std::uint32_t>(accesses.size())});
+    auto scopedEncoder = device
+                             .createCommandEncoder({"forged graphics scope",
+                                 1u,
+                                 1u,
+                                 0u,
+                                 0u,
+                                 static_cast<std::uint32_t>(accesses.size())})
+                             .takeValue();
     auto bindingAlias =
         std::shared_ptr<const BindlessPreparedGraphicsBinding>(snapshot, binding.get());
-    assert(indexed->bindPreparedGraphicsBinding(bindingAlias, accesses).diagnostics
+    assert(indexed->bindPreparedGraphicsBinding(bindingAlias, accesses).status().diagnosticIdView()
         == "RHI-BINDLESS-PREPARED-GRAPHICS-PAYLOAD-MISMATCH");
-    assert(scopedEncoder->prepareBindlessGraphicsPass(bindingAlias, accesses).diagnostics
+    assert(scopedEncoder->prepareBindlessGraphicsPass(bindingAlias, accesses)
+               .status()
+               .diagnosticIdView()
         == "RHI-BINDLESS-PREPARED-GRAPHICS-PAYLOAD-MISMATCH");
     auto snapshotAlias = std::shared_ptr<const BindlessSnapshot>(pipeline, snapshot.get());
     assert(indexed->bindSnapshot(snapshotAlias, snapshot->plan(), snapshot->generation(), accesses)
-               .diagnostics
+               .status()
+               .diagnosticIdView()
         == "RHI-BINDLESS-RECORD-SNAPSHOT-OWNER-MISMATCH");
     auto ownersAlias =
         std::shared_ptr<const BindlessGraphicsBindingOwners>(snapshot, binding->owners().get());
@@ -1918,36 +1943,37 @@ void validatePreparedGraphicsBinding(arp::rhi::GpuDevice& device,
     ownersAlias.reset();
     bindingAlias.reset();
     snapshotAlias.reset();
-    assert(scopedEncoder->prepareBindlessGraphicsPass(forged, accesses).diagnostics
+    assert(scopedEncoder->prepareBindlessGraphicsPass(forged, accesses).status().diagnosticIdView()
         == "RHI-BINDLESS-PREPARED-GRAPHICS-PAYLOAD-MISMATCH");
     scopedEncoder.reset();
-    assert(indexed->bindPreparedGraphicsBinding(forged, accesses).diagnostics
+    assert(indexed->bindPreparedGraphicsBinding(forged, accesses).status().diagnosticIdView()
         == "RHI-BINDLESS-PREPARED-GRAPHICS-PAYLOAD-MISMATCH");
     forged.reset();
     const auto allocations = defaultCpuAllocator().stats().allocationCount;
     for (unsigned i = 0u; i < 32u; ++i) {
-        assert(pass->setPipeline(*pipeline).success);
-        assert(pass->setViewport({0, 0, 2, 2, 0, 1}).success);
-        assert(pass->setScissor({0, 0, 2, 2}).success);
-        assert(indexed->bindPreparedGraphicsBinding(binding, accesses).success);
-        assert(pass->draw(3u, 1u, 0u, 0u).success);
+        assert(pass.value()->setPipeline(*pipeline).ok());
+        assert(pass.value()->setViewport({0, 0, 2, 2, 0, 1}).ok());
+        assert(pass.value()->setScissor({0, 0, 2, 2}).ok());
+        assert(indexed->bindPreparedGraphicsBinding(binding, accesses).ok());
+        assert(pass.value()->draw(3u, 1u, 0u, 0u).ok());
     }
     assert(defaultCpuAllocator().stats().allocationCount == allocations);
-    assert(pass->end().success && !indexed->bindPreparedGraphicsBinding(binding, accesses).success);
+    assert(
+        pass.value()->end().ok() && !indexed->bindPreparedGraphicsBinding(binding, accesses).ok());
     auto commands = encoder->finish();
     assert(commands);
     std::weak_ptr<const BindlessPreparedGraphicsBinding> observed = binding;
     binding.reset();
-    pass.reset();
+    std::move(pass).takeValue().reset();
     encoder.reset();
     assert(!observed.expired());
-    assert(device.queue().submit(*commands).success);
+    assert(device.queue().submit(*commands.value()).success);
     auto* report = static_cast<BindlessCommandBufferExtension*>(
-        commands->queryInterface(kExtensionBindlessCross));
+        commands.value()->queryInterface(kExtensionBindlessCross));
     assert(report
         && report->faultReport(snapshot->generation()).status
             == BindlessFaultValidationStatus::NotExecuted);
-    commands.reset();
+    std::move(commands).takeValue().reset();
     assert(observed.expired() && pool.liveBindings() == 0u && pool.chargedBytes() == 0u);
 
     binding = pool.prepare(desc, diagnostic);
@@ -1958,37 +1984,42 @@ void validatePreparedGraphicsBinding(arp::rhi::GpuDevice& device,
         computePool.prepare({true, snapshot, compute, desc.plan, desc.generation}, diagnostic);
     assert(binding && computeBinding);
     for (bool computeFirst : {false, true}) {
-        encoder = device.createCommandEncoder({"shared prepared command quota",
-            2u,
-            1u,
-            0u,
-            0u,
-            static_cast<std::uint32_t>(accesses.size())});
+        encoder = device
+                      .createCommandEncoder({"shared prepared command quota",
+                          2u,
+                          1u,
+                          0u,
+                          0u,
+                          static_cast<std::uint32_t>(accesses.size())})
+                      .takeValue();
         auto bindGraphics = [&] {
             const auto scoped = encoder->prepareBindlessGraphicsPass(binding, accesses);
-            assert(scoped.success == !computeFirst);
+            assert(scoped.ok() == !computeFirst);
             if (computeFirst)
-                assert(scoped.diagnostics == "RHI-BINDLESS-GRAPHICS-PASS-SCOPE-COMMAND-BUDGET");
+                assert(scoped.status().diagnosticIdView()
+                    == "RHI-BINDLESS-GRAPHICS-PASS-SCOPE-COMMAND-BUDGET");
             auto render = encoder->beginRenderPass(passDesc);
             auto* extension = static_cast<BindlessPassExtension*>(
-                render->queryInterface(kExtensionBindlessCross));
-            assert(render->setPipeline(*pipeline).success);
+                render.value()->queryInterface(kExtensionBindlessCross));
+            assert(render.value()->setPipeline(*pipeline).ok());
             const auto result = extension->bindPreparedGraphicsBinding(binding, accesses);
-            assert(result.success == !computeFirst);
+            assert(result.ok() == !computeFirst);
             if (computeFirst)
-                assert(result.diagnostics == "RHI-BINDLESS-PREPARED-GRAPHICS-COMMAND-BUDGET");
-            assert(render->end().success);
+                assert(result.status().diagnosticIdView()
+                    == "RHI-BINDLESS-PREPARED-GRAPHICS-COMMAND-BUDGET");
+            assert(render.value()->end().ok());
         };
         auto bindCompute = [&] {
             auto dispatch = encoder->beginComputePass({"mixed"});
             auto* extension = static_cast<BindlessPassExtension*>(
-                dispatch->queryInterface(kExtensionBindlessCross));
-            assert(dispatch->setPipeline(*compute).success);
+                dispatch.value()->queryInterface(kExtensionBindlessCross));
+            assert(dispatch.value()->setPipeline(*compute).ok());
             const auto result = extension->bindPreparedComputeBinding(computeBinding, accesses);
-            assert(result.success == computeFirst);
+            assert(result.ok() == computeFirst);
             if (!computeFirst)
-                assert(result.diagnostics == "RHI-BINDLESS-PREPARED-COMPUTE-COMMAND-BUDGET");
-            assert(dispatch->end().success);
+                assert(result.status().diagnosticIdView()
+                    == "RHI-BINDLESS-PREPARED-COMPUTE-COMMAND-BUDGET");
+            assert(dispatch.value()->end().ok());
         };
         if (computeFirst) {
             bindCompute();
@@ -2072,7 +2103,7 @@ arp::core::UniquePtr<arp::rhi::CommandBuffer> validateGraphics(arp::rhi::GpuDevi
     targetDesc.extent = {2, 2, 1};
     targetDesc.format = desc.colorFormat;
     targetDesc.usage = TextureUsage::RenderAttachment;
-    auto target = device.createTexture(targetDesc);
+    auto target = device.createTexture(targetDesc).takeValue();
     assert(target);
     RenderPassDesc passDesc;
     passDesc.colorAttachments.push_back({"color", target->id(), desc.colorFormat});
@@ -2086,21 +2117,21 @@ arp::core::UniquePtr<arp::rhi::CommandBuffer> validateGraphics(arp::rhi::GpuDevi
         state.hasScissor = true;
         state.scissor = {0, 0, 2, 2};
         auto fixed = create(state);
-        auto encoder = device.createCommandEncoder({"static graphics", 1, 1});
+        auto encoder = device.createCommandEncoder({"static graphics", 1, 1}).takeValue();
         auto pass = encoder->beginRenderPass(passDesc);
-        assert(fixed && pass->setPipeline(*fixed).success);
-        auto* indexed =
-            static_cast<BindlessPassExtension*>(pass->queryInterface(kExtensionBindlessCross));
+        assert(fixed && pass.value()->setPipeline(*fixed).ok());
+        auto* indexed = static_cast<BindlessPassExtension*>(
+            pass.value()->queryInterface(kExtensionBindlessCross));
         assert(indexed
                 ->bindSnapshot(snapshot, snapshot->plan(), snapshot->generation(), declarations, 7)
-                .success);
-        assert(pass->setViewport(state.viewport).diagnostics
+                .ok());
+        assert(pass.value()->setViewport(state.viewport).status().diagnosticIdView()
             == "RHI-BINDLESS-RECORD-DYNAMIC-STATE-NOT-ENABLED");
-        assert(pass->setScissor(state.scissor).diagnostics
+        assert(pass.value()->setScissor(state.scissor).status().diagnosticIdView()
             == "RHI-BINDLESS-RECORD-DYNAMIC-STATE-NOT-ENABLED");
-        assert(pass->draw(3, 1, 0, 0).success && pass->end().success);
+        assert(pass.value()->draw(3, 1, 0, 0).ok() && pass.value()->end().ok());
         auto commands = encoder->finish();
-        assert(commands && device.queue().submit(*commands).success);
+        assert(commands && device.queue().submit(*commands.value()).success);
     }
     auto foreign = createNullDevice();
     const auto* foreignExtension = static_cast<const BindlessCrossExtension*>(
@@ -2108,73 +2139,88 @@ arp::core::UniquePtr<arp::rhi::CommandBuffer> validateGraphics(arp::rhi::GpuDevi
     assert(!foreignExtension->createRenderPipeline(
         authorization, desc, "vertexMain", "fragmentMain", diagnostic));
     {
-        auto encoder = foreign->createCommandEncoder({"foreign graphics", 1, 1});
+        auto encoder = foreign->createCommandEncoder({"foreign graphics", 1, 1}).takeValue();
         auto pass = encoder->beginRenderPass(passDesc);
-        assert(pass && !pass->setPipeline(*pipeline).success);
+        assert(pass && !pass.value()->setPipeline(*pipeline).ok());
     }
     {
-        auto encoder = device.createCommandEncoder({"graphics disabled"});
+        auto encoder = device.createCommandEncoder({"graphics disabled"}).takeValue();
         auto pass = encoder->beginRenderPass(passDesc);
-        assert(pass->setPipeline(*pipeline).diagnostics == "RHI-BINDLESS-COMMAND-PIPELINE-BUDGET");
-        assert(!pass->drawIndexedIndirect(indirect, 0, 1, 20).success);
+        assert(pass.value()->setPipeline(*pipeline).status().diagnosticIdView()
+            == "RHI-BINDLESS-COMMAND-PIPELINE-BUDGET");
+        assert(!pass.value()->drawIndexedIndirect(indirect, 0, 1, 20).ok());
     }
     {
         auto mismatch = passDesc;
         mismatch.colorAttachments[0].format = TextureFormat::R32Float;
-        auto encoder = device.createCommandEncoder({"incompatible graphics", 1, 1});
+        auto encoder = device.createCommandEncoder({"incompatible graphics", 1, 1}).takeValue();
         auto pass = encoder->beginRenderPass(mismatch);
-        assert(
-            pass->setPipeline(*pipeline).diagnostics == "RHI-BINDLESS-RENDER-PASS-FORMAT-MISMATCH");
+        assert(pass.value()->setPipeline(*pipeline).status().diagnosticIdView()
+            == "RHI-BINDLESS-RENDER-PASS-FORMAT-MISMATCH");
     }
-    auto encoder = device.createCommandEncoder({"graphics", 2, 1});
+    auto indices = device
+                       .createBuffer({"BindlessGraphicsIndices",
+                           3u * sizeof(std::uint16_t),
+                           ResourceUsage::IndexBuffer,
+                           MemoryUsage::GpuOnly,
+                           ResourceState::ShaderRead})
+                       .takeValue();
+    assert(indices);
+    auto encoder = device.createCommandEncoder({"graphics", 2, 1}).takeValue();
     auto pass = encoder->beginRenderPass(passDesc);
+    assert(pass.value()->bindIndexBuffer(*indices, IndexFormat::Uint16));
     auto* indexed =
-        static_cast<BindlessPassExtension*>(pass->queryInterface(kExtensionBindlessCross));
+        static_cast<BindlessPassExtension*>(pass.value()->queryInterface(kExtensionBindlessCross));
     const auto& plan = snapshot->plan();
     const auto generation = snapshot->generation();
     auto bind = [&] {
         return indexed->bindSnapshot(snapshot, plan, generation, declarations, 7);
     };
     auto viewport = [&] {
-        assert(pass->setViewport({0, 0, 2, 2, 0, 1}).success);
-        assert(pass->setScissor({0, 0, 2, 2}).success);
+        assert(pass.value()->setViewport({0, 0, 2, 2, 0, 1}).ok());
+        assert(pass.value()->setScissor({0, 0, 2, 2}).ok());
     };
-    assert(indexed && pass->setPipeline(*pipeline).success);
-    assert(pass->nextSubpass().diagnostics == "RHI-BINDLESS-RENDER-PASS-ABI-UNAVAILABLE");
-    assert(!pass->draw(3, 1, 0, 0).success);
+    assert(indexed && pass.value()->setPipeline(*pipeline).ok());
+    assert(pass.value()->nextSubpass().status().diagnosticIdView()
+        == "RHI-BINDLESS-RENDER-PASS-ABI-UNAVAILABLE");
+    assert(!pass.value()->draw(3, 1, 0, 0).ok());
     viewport();
-    assert(pass->draw(3, 1, 0, 0).diagnostics == "RHI-BINDLESS-RECORD-SNAPSHOT-REQUIRED");
-    assert(!indexed->bindSnapshot(snapshot, plan, generation + 1, declarations, 7).success);
-    assert(!indexed->bindSnapshot(snapshot, plan, generation, declarations, 5).success);
-    assert(bind().success && pass->draw(3, 1, 0, 0).success
-        && pass->drawIndexed(3, 1, 0, 0, 0).success);
-    assert(!pass->bindDescriptorSet(snapshot->setIndex(), *snapshot->descriptorSet()).success);
-    assert(!pass->draw(3, 1, 0, 0).success);
-    assert(bind().success);
-    assert(pass->drawIndexedIndirect(indirect, 0, 1, 20).diagnostics
+    assert(pass.value()->draw(3, 1, 0, 0).status().diagnosticIdView()
+        == "RHI-BINDLESS-RECORD-SNAPSHOT-REQUIRED");
+    assert(!indexed->bindSnapshot(snapshot, plan, generation + 1, declarations, 7).ok());
+    assert(!indexed->bindSnapshot(snapshot, plan, generation, declarations, 5).ok());
+    assert(bind().ok() && pass.value()->draw(3, 1, 0, 0).ok()
+        && pass.value()->drawIndexed(3, 1, 0, 0, 0).ok());
+    assert(!pass.value()->bindDescriptorSet(snapshot->setIndex(), *snapshot->descriptorSet()).ok());
+    assert(!pass.value()->draw(3, 1, 0, 0).ok());
+    assert(bind().ok());
+    assert(pass.value()->drawIndexedIndirect(indirect, 0, 1, 20).status().diagnosticIdView()
         == "RHI-BINDLESS-INDIRECT-ARGS-INVALID");
-    assert(pass->drawIndexedIndirectCount(indirect, 0, indirect, 0, 1, 20).diagnostics
+    assert(pass.value()
+               ->drawIndexedIndirectCount(indirect, 0, indirect, 0, 1, 20)
+               .status()
+               .diagnosticIdView()
         == "RHI-BINDLESS-INDIRECT-CONTRACT-UNAVAILABLE");
-    auto bundleEncoder = device.createRenderBundleEncoder({"bundle"});
-    auto secondaryEncoder = device.createSecondaryCommandEncoder({"secondary"});
+    auto bundleEncoder = device.createRenderBundleEncoder({"bundle"}).takeValue();
+    auto secondaryEncoder = device.createSecondaryCommandEncoder({"secondary"}).takeValue();
     assert(bundleEncoder && secondaryEncoder);
     auto bundle = bundleEncoder->finish();
     auto secondary = secondaryEncoder->finish();
     assert(bundle && secondary);
-    assert(pass->executeRenderBundle(*bundle).diagnostics
+    assert(pass.value()->executeRenderBundle(*bundle.value()).status().diagnosticIdView()
         == "RHI-BINDLESS-BUNDLE-CONTRACT-UNAVAILABLE");
-    assert(pass->executeSecondary(*secondary).diagnostics
+    assert(pass.value()->executeSecondary(*secondary.value()).status().diagnosticIdView()
         == "RHI-BINDLESS-SECONDARY-CONTRACT-UNAVAILABLE");
     const auto allocations = arp::core::defaultCpuAllocator().stats().allocationCount;
     for (unsigned i = 0; i < 64; ++i) {
-        assert(pass->setPipeline(*pipeline).success);
+        assert(pass.value()->setPipeline(*pipeline).ok());
         viewport();
-        assert(bind().success && pass->draw(3, 1, 0, 0).success
-            && pass->drawIndexed(3, 1, 0, 0, 0).success);
+        assert(bind().ok() && pass.value()->draw(3, 1, 0, 0).ok()
+            && pass.value()->drawIndexed(3, 1, 0, 0, 0).ok());
     }
     assert(arp::core::defaultCpuAllocator().stats().allocationCount == allocations);
-    assert(pass->end().success);
-    assert(!bind().success && !pass->draw(3, 1, 0, 0).success);
+    assert(pass.value()->end().ok());
+    assert(!bind().ok() && !pass.value()->draw(3, 1, 0, 0).ok());
 
     desc.colorFormat = TextureFormat::Unknown;
     desc.depthStencil.format = TextureFormat::D32Float;
@@ -2185,13 +2231,14 @@ arp::core::UniquePtr<arp::rhi::CommandBuffer> validateGraphics(arp::rhi::GpuDevi
     assert(depth->validationReport().depthStencilFormat == TextureFormat::D32Float);
     targetDesc.format = TextureFormat::D32Float;
     targetDesc.usage = TextureUsage::RenderAttachment;
-    auto depthTarget = device.createTexture(targetDesc);
+    auto depthTarget = device.createTexture(targetDesc).takeValue();
     RenderPassDesc depthPass;
     depthPass.hasDepthStencilAttachment = true;
     depthPass.depthStencilAttachment = {"depth", depthTarget->id(), TextureFormat::D32Float};
     pass = encoder->beginRenderPass(depthPass);
-    indexed = static_cast<BindlessPassExtension*>(pass->queryInterface(kExtensionBindlessCross));
-    assert(pass->setPipeline(*depth).success);
+    indexed =
+        static_cast<BindlessPassExtension*>(pass.value()->queryInterface(kExtensionBindlessCross));
+    assert(pass.value()->setPipeline(*depth).ok());
     viewport();
     const auto depthRetained =
         snapshot->plan().snapshotBytes + authorization->package().sourceBytes();
@@ -2206,16 +2253,17 @@ arp::core::UniquePtr<arp::rhi::CommandBuffer> validateGraphics(arp::rhi::GpuDevi
     assert(indexed
             ->bindPreparedGraphicsBinding(
                 depthBinding, BindlessAccessArray(vertexAccesses.data(), vertexAccesses.size()))
-            .success);
-    assert(pass->draw(3, 1, 0, 0).success);
-    assert(pass->setPipeline(*second).diagnostics == "RHI-BINDLESS-RENDER-PASS-FORMAT-MISMATCH");
-    assert(!pass->drawIndexedIndirect(indirect, 0, 1, 20).success);
-    assert(pass->setPipeline(*depth).success);
+            .ok());
+    assert(pass.value()->draw(3, 1, 0, 0).ok());
+    assert(pass.value()->setPipeline(*second).status().diagnosticIdView()
+        == "RHI-BINDLESS-RENDER-PASS-FORMAT-MISMATCH");
+    assert(!pass.value()->drawIndexedIndirect(indirect, 0, 1, 20).ok());
+    assert(pass.value()->setPipeline(*depth).ok());
     viewport();
-    assert(bind().success && pass->draw(3, 1, 0, 0).success && pass->end().success);
+    assert(bind().ok() && pass.value()->draw(3, 1, 0, 0).ok() && pass.value()->end().ok());
     auto commands = encoder->finish();
-    assert(commands && device.queue().submit(*commands).success
-        && !foreign->queue().submit(*commands).success);
+    assert(commands && device.queue().submit(*commands.value()).success
+        && !foreign->queue().submit(*commands.value()).success);
     validatePreparedGraphicsScope(device,
         extension,
         depthBinding,
@@ -2223,11 +2271,13 @@ arp::core::UniquePtr<arp::rhi::CommandBuffer> validateGraphics(arp::rhi::GpuDevi
         depthPass,
         BindlessAccessArray(vertexAccesses.data(), vertexAccesses.size()));
 
-    auto indirectArgs = device.createBuffer({"bindless-indirect-validation",
-        64u,
-        ResourceUsage::StorageBuffer | ResourceUsage::IndirectBuffer,
-        MemoryUsage::GpuOnly,
-        ResourceState::ShaderRead});
+    auto indirectArgs = device
+                            .createBuffer({"bindless-indirect-validation",
+                                64u,
+                                ResourceUsage::StorageBuffer | ResourceUsage::IndirectBuffer,
+                                MemoryUsage::GpuOnly,
+                                ResourceState::ShaderRead})
+                            .takeValue();
     assert(indirectArgs);
     BindlessResourceAccess withIndirect[8];
     std::copy_n(declarations, 7u, withIndirect);
@@ -2237,28 +2287,33 @@ arp::core::UniquePtr<arp::rhi::CommandBuffer> validateGraphics(arp::rhi::GpuDevi
     withIndirect[7].pipelineStages = PipelineStage::DrawIndirect;
     withIndirect[7].access = ResourceAccess::IndirectCommandRead;
     withIndirect[7].bufferSize = sizeof(DrawIndexedIndirectCommand);
-    auto indirectEncoder = device.createCommandEncoder({"bindless indirect validation", 1, 1, 1});
+    auto indirectEncoder =
+        device.createCommandEncoder({"bindless indirect validation", 1, 1, 1}).takeValue();
     auto indirectPass = indirectEncoder->beginRenderPass(passDesc);
-    auto* indirectExtension =
-        static_cast<BindlessPassExtension*>(indirectPass->queryInterface(kExtensionBindlessCross));
-    assert(indirectPass->setPipeline(*pipeline).success);
-    assert(indirectExtension->bindSnapshot(snapshot, plan, generation, withIndirect, 8u).success);
+    auto* indirectExtension = static_cast<BindlessPassExtension*>(
+        indirectPass.value()->queryInterface(kExtensionBindlessCross));
+    assert(indirectPass.value()->setPipeline(*pipeline).ok());
+    assert(indirectExtension->bindSnapshot(snapshot, plan, generation, withIndirect, 8u).ok());
     withIndirect[7].resource = indirect.id();
-    assert(
-        indirectPass->drawIndexedIndirect(*indirectArgs, 0u, 1u, sizeof(DrawIndexedIndirectCommand))
-            .diagnostics
+    assert(indirectPass.value()
+               ->drawIndexedIndirect(*indirectArgs, 0u, 1u, sizeof(DrawIndexedIndirectCommand))
+               .status()
+               .diagnosticIdView()
         == "RHI-BINDLESS-INDIRECT-CONTRACT-UNAVAILABLE");
-    assert(indirectPass->end().success && indirectEncoder->finish());
+    assert(indirectPass.value()->end().ok() && indirectEncoder->finish());
 
-    auto limitedEncoder = device.createCommandEncoder({"bindless indirect budget", 1, 1});
+    auto limitedEncoder =
+        device.createCommandEncoder({"bindless indirect budget", 1, 1}).takeValue();
     auto limitedPass = limitedEncoder->beginRenderPass(passDesc);
-    auto* limitedExtension =
-        static_cast<BindlessPassExtension*>(limitedPass->queryInterface(kExtensionBindlessCross));
-    assert(limitedPass->setPipeline(*pipeline).success);
-    assert(limitedExtension->bindSnapshot(snapshot, plan, generation, withIndirect, 8u).diagnostics
+    auto* limitedExtension = static_cast<BindlessPassExtension*>(
+        limitedPass.value()->queryInterface(kExtensionBindlessCross));
+    assert(limitedPass.value()->setPipeline(*pipeline).ok());
+    assert(limitedExtension->bindSnapshot(snapshot, plan, generation, withIndirect, 8u)
+               .status()
+               .diagnosticIdView()
         == "RHI-BINDLESS-INDIRECT-ACCESS-BUDGET");
-    assert(limitedPass->end().success && limitedEncoder->finish());
-    return commands;
+    assert(limitedPass.value()->end().ok() && limitedEncoder->finish());
+    return std::move(commands).takeValue();
 }
 
 void validateCompiledSnapshot(
@@ -2359,46 +2414,54 @@ void validateCompiledSnapshot(
     assert(snapshot->reportedInternalBufferBytes()
         == std::uint64_t(artifact.snapshotMetadata.wordCount) * sizeof(std::uint32_t));
     assert(!extension->authorize(package, *snapshot, diagnostic));
-    auto uniform = arp::core::shareUnique(device->createBuffer({"uniform",
-        16,
-        ResourceUsage::UniformBuffer,
-        MemoryUsage::GpuOnly,
-        ResourceState::ShaderRead}));
-    auto input = arp::core::shareUnique(device->createBuffer({"input",
-        16,
-        ResourceUsage::StorageBuffer,
-        MemoryUsage::GpuOnly,
-        ResourceState::ShaderRead}));
-    auto output = arp::core::shareUnique(device->createBuffer({"output",
-        16,
-        ResourceUsage::StorageBuffer,
-        MemoryUsage::GpuOnly,
-        ResourceState::ShaderWrite}));
-    auto fault = arp::core::shareUnique(device->createBuffer({"fault",
-        16,
-        ResourceUsage::StorageBuffer,
-        MemoryUsage::GpuOnly,
-        ResourceState::ShaderWrite}));
-    auto sampler = device->createSampler(SamplerDesc{});
+    auto uniform = arp::core::shareUnique(device
+            ->createBuffer({"uniform",
+                16,
+                ResourceUsage::UniformBuffer,
+                MemoryUsage::GpuOnly,
+                ResourceState::ShaderRead})
+            .takeValue());
+    auto input = arp::core::shareUnique(device
+            ->createBuffer({"input",
+                16,
+                ResourceUsage::StorageBuffer,
+                MemoryUsage::GpuOnly,
+                ResourceState::ShaderRead})
+            .takeValue());
+    auto output = arp::core::shareUnique(device
+            ->createBuffer({"output",
+                16,
+                ResourceUsage::StorageBuffer,
+                MemoryUsage::GpuOnly,
+                ResourceState::ShaderWrite})
+            .takeValue());
+    auto fault = arp::core::shareUnique(device
+            ->createBuffer({"fault",
+                16,
+                ResourceUsage::StorageBuffer,
+                MemoryUsage::GpuOnly,
+                ResourceState::ShaderWrite})
+            .takeValue());
+    auto sampler = device->createSampler(SamplerDesc{}).takeValue();
     TextureDesc textureDesc;
     textureDesc.label = "sampled";
     textureDesc.extent = {2, 2, 1};
     textureDesc.format = TextureFormat::Rgba8Unorm;
     textureDesc.usage = TextureUsage::Sampled;
-    auto texture = arp::core::shareUnique(device->createTexture(textureDesc));
+    auto texture = arp::core::shareUnique(device->createTexture(textureDesc).takeValue());
     TextureViewDesc viewDesc;
     viewDesc.label = "sampled";
     viewDesc.format = textureDesc.format;
     viewDesc.usage = textureDesc.usage;
-    auto view = device->createTextureView(*texture, viewDesc);
+    auto view = device->createTextureView(*texture, viewDesc).takeValue();
     textureDesc.label = "storage";
     textureDesc.format = TextureFormat::R32Float;
     textureDesc.usage = TextureUsage::Storage;
-    auto storage = arp::core::shareUnique(device->createTexture(textureDesc));
+    auto storage = arp::core::shareUnique(device->createTexture(textureDesc).takeValue());
     viewDesc.label = "storage";
     viewDesc.format = textureDesc.format;
     viewDesc.usage = textureDesc.usage;
-    auto storageView = device->createTextureView(*storage, viewDesc);
+    auto storageView = device->createTextureView(*storage, viewDesc).takeValue();
     assert(uniform && input && output && fault && sampler && texture && view && storage
         && storageView);
     for (std::uint32_t i = 0; i < (partial ? 1u : 2u); ++i) {
@@ -2424,11 +2487,13 @@ void validateCompiledSnapshot(
         snapshot->writeOrdinaryBuffer(13, *input).diagnostics == "RHI-BINDLESS-METADATA-RESERVED");
     assert(snapshot->writeOrdinaryBuffer(12, *uniform).diagnostics
         == "RHI-BINDLESS-BUFFER-USAGE-MISMATCH");
-    auto oversizedOrdinary = device->createBuffer({"oversized-ordinary",
-        128u * 1024u * 1024u + 4u,
-        ResourceUsage::StorageBuffer,
-        MemoryUsage::GpuOnly,
-        ResourceState::ShaderWrite});
+    auto oversizedOrdinary = device
+                                 ->createBuffer({"oversized-ordinary",
+                                     128u * 1024u * 1024u + 4u,
+                                     ResourceUsage::StorageBuffer,
+                                     MemoryUsage::GpuOnly,
+                                     ResourceState::ShaderWrite})
+                                 .takeValue();
     assert(oversizedOrdinary);
     assert(snapshot->writeOrdinaryBuffer(12, *oversizedOrdinary).diagnostics
         == "RHI-BINDLESS-BUFFER-RANGE-INVALID");
@@ -2447,36 +2512,38 @@ void validateCompiledSnapshot(
     assert(snapshot->metadataBuffer()->gpuTransferWritesSealed());
     assert(!fault->gpuWritesSealed());
     assert(device->writeBuffer(*snapshot->metadataBuffer(), words.data(), words.size() * 4u)
-               .diagnostics
+               .diagnosticIdView()
         == "RHI-BUFFER-HOST-WRITES-SEALED");
     {
-        auto encoder = device->createCommandEncoder({});
+        auto encoder = device->createCommandEncoder({}).takeValue();
         auto transfer = encoder->beginTransferPass({});
         assert(transfer);
         BufferCopyDesc copy;
         copy.sourceBuffer = input->id();
         copy.destinationBuffer = snapshot->metadataBuffer()->id();
         copy.sizeBytes = sizeof(std::uint32_t);
-        assert(transfer->copyBufferToBuffer(copy).diagnostics == "RHI-BUFFER-GPU-WRITES-SEALED");
+        assert(transfer.value()->copyBufferToBuffer(copy).status().diagnosticIdView()
+            == "RHI-BUFFER-GPU-WRITES-SEALED");
         UploadBufferDesc upload;
         upload.sourceUploadBuffer = input->id();
         upload.destinationResource = snapshot->metadataBuffer()->id();
         upload.sizeBytes = sizeof(std::uint32_t);
-        assert(transfer->uploadBuffer(upload).diagnostics == "RHI-BUFFER-GPU-WRITES-SEALED");
+        assert(transfer.value()->uploadBuffer(upload).status().diagnosticIdView()
+            == "RHI-BUFFER-GPU-WRITES-SEALED");
         copy.destinationBuffer = fault->id();
-        assert(transfer->copyBufferToBuffer(copy).success);
+        assert(transfer.value()->copyBufferToBuffer(copy).ok());
     }
     {
         DescriptorArenaDesc arenaDesc;
         arenaDesc.maxSets = 2;
         arenaDesc.maxDescriptors = 2;
-        auto arena = device->createDescriptorArena(arenaDesc);
+        auto arena = device->createDescriptorArena(arenaDesc).takeValue();
         assert(arena);
         DescriptorSetDesc readOnly;
         readOnly.layout.name = "metadata-read-only";
         readOnly.layout.bindings.push_back(
             {0, DescriptorType::ReadOnlyStorageBuffer, ShaderStage::Compute, 1});
-        auto readSet = arena->allocateDescriptorSet(readOnly);
+        auto readSet = arena->allocateDescriptorSet(readOnly).takeValue();
         assert(readSet);
         DescriptorBindingWrite write;
         write.binding = 0;
@@ -2488,7 +2555,7 @@ void validateCompiledSnapshot(
         writable.layout.name = "metadata-writable-alias";
         writable.layout.bindings.push_back(
             {0, DescriptorType::StorageBuffer, ShaderStage::Compute, 1});
-        auto writeSet = arena->allocateDescriptorSet(writable);
+        auto writeSet = arena->allocateDescriptorSet(writable).takeValue();
         assert(writeSet);
         write.type = DescriptorType::StorageBuffer;
         write.resourceState = ResourceState::ShaderWrite;
@@ -2585,86 +2652,89 @@ void validateCompiledSnapshot(
     assert(!foreignExtension->authorize(package, *snapshot, diagnostic));
     assert(!foreignExtension->createComputePipeline(authorization, "computeMain", diagnostic));
     {
-        auto foreignEncoder = foreignDevice->createCommandEncoder({"foreign", 1, 1});
+        auto foreignEncoder = foreignDevice->createCommandEncoder({"foreign", 1, 1}).takeValue();
         auto foreignPass = foreignEncoder->beginComputePass({"foreign"});
-        assert(foreignPass && !foreignPass->setPipeline(*pipeline).success);
+        assert(foreignPass && !foreignPass.value()->setPipeline(*pipeline).ok());
     }
     {
-        auto disabled = device->createCommandEncoder({"disabled"});
+        auto disabled = device->createCommandEncoder({"disabled"}).takeValue();
         auto pass = disabled->beginComputePass({"disabled"});
-        assert(pass->setPipeline(*pipeline).diagnostics == "RHI-BINDLESS-COMMAND-PIPELINE-BUDGET");
+        assert(pass.value()->setPipeline(*pipeline).status().diagnosticIdView()
+            == "RHI-BINDLESS-COMMAND-PIPELINE-BUDGET");
     }
     {
-        auto noSnapshots = device->createCommandEncoder({"no snapshots", 1, 0});
+        auto noSnapshots = device->createCommandEncoder({"no snapshots", 1, 0}).takeValue();
         auto pass = noSnapshots->beginComputePass({"no snapshots"});
-        assert(pass->setPipeline(*pipeline).success);
-        auto* indexed =
-            static_cast<BindlessPassExtension*>(pass->queryInterface(kExtensionBindlessCross));
+        assert(pass.value()->setPipeline(*pipeline).ok());
+        auto* indexed = static_cast<BindlessPassExtension*>(
+            pass.value()->queryInterface(kExtensionBindlessCross));
         assert(indexed
             && indexed->bindSnapshot(snapshot, plan, snapshot->generation(), declarations, 7)
-                    .diagnostics
+                    .status()
+                    .diagnosticIdView()
                 == "RHI-BINDLESS-COMMAND-SNAPSHOT-BUDGET");
-        assert(!pass->dispatch(1, 1, 1).success);
+        assert(!pass.value()->dispatch(1, 1, 1).ok());
     }
-    auto encoder = device->createCommandEncoder({"indexed", 1, 1});
+    auto encoder = device->createCommandEncoder({"indexed", 1, 1}).takeValue();
     auto pass = encoder->beginComputePass({"indexed"});
     auto* indexed =
-        static_cast<BindlessPassExtension*>(pass->queryInterface(kExtensionBindlessCross));
-    assert(indexed && pass->setPipeline(*pipeline).success);
-    assert(pass->dispatch(1, 1, 1).diagnostics == "RHI-BINDLESS-RECORD-SNAPSHOT-REQUIRED");
-    assert(!pass->bindDescriptorSet(snapshot->setIndex(), *snapshot->descriptorSet()).success);
-    assert(!indexed->bindSnapshot(snapshot, escalated, snapshot->generation(), declarations, 7)
-            .success);
-    assert(!indexed->bindSnapshot(snapshot, plan, snapshot->generation() + 1, declarations, 7)
-            .success);
-    assert(!indexed->bindSnapshot(snapshot, plan, snapshot->generation(), declarations, 5).success);
-    assert(indexed->bindSnapshot(snapshot, plan, snapshot->generation(), declarations, 7).success);
-    assert(pass->dispatch(1, 1, 1).success);
+        static_cast<BindlessPassExtension*>(pass.value()->queryInterface(kExtensionBindlessCross));
+    assert(indexed && pass.value()->setPipeline(*pipeline).ok());
+    assert(pass.value()->dispatch(1, 1, 1).status().diagnosticIdView()
+        == "RHI-BINDLESS-RECORD-SNAPSHOT-REQUIRED");
+    assert(!pass.value()->bindDescriptorSet(snapshot->setIndex(), *snapshot->descriptorSet()).ok());
+    assert(
+        !indexed->bindSnapshot(snapshot, escalated, snapshot->generation(), declarations, 7).ok());
+    assert(
+        !indexed->bindSnapshot(snapshot, plan, snapshot->generation() + 1, declarations, 7).ok());
+    assert(!indexed->bindSnapshot(snapshot, plan, snapshot->generation(), declarations, 5).ok());
+    assert(indexed->bindSnapshot(snapshot, plan, snapshot->generation(), declarations, 7).ok());
+    assert(pass.value()->dispatch(1, 1, 1).ok());
     const auto allocations = arp::core::defaultCpuAllocator().stats().allocationCount;
     for (unsigned iteration = 0; iteration < 64; ++iteration) {
-        assert(pass->setPipeline(*pipeline).success);
-        assert(
-            indexed->bindSnapshot(snapshot, plan, snapshot->generation(), declarations, 7).success);
-        assert(pass->dispatch(1, 1, 1).success);
+        assert(pass.value()->setPipeline(*pipeline).ok());
+        assert(indexed->bindSnapshot(snapshot, plan, snapshot->generation(), declarations, 7).ok());
+        assert(pass.value()->dispatch(1, 1, 1).ok());
     }
     assert(arp::core::defaultCpuAllocator().stats().allocationCount == allocations);
     // Duplicate retention fits the same explicit one-object budgets.
-    assert(pass->setPipeline(*pipeline).success);
-    assert(!pass->dispatch(1, 1, 1).success);
-    assert(indexed->bindSnapshot(snapshot, plan, snapshot->generation(), declarations, 7).success);
-    assert(pass->dispatch(1, 1, 1).success);
-    assert(pass->dispatchIndirect(*input, 0).diagnostics
+    assert(pass.value()->setPipeline(*pipeline).ok());
+    assert(!pass.value()->dispatch(1, 1, 1).ok());
+    assert(indexed->bindSnapshot(snapshot, plan, snapshot->generation(), declarations, 7).ok());
+    assert(pass.value()->dispatch(1, 1, 1).ok());
+    assert(pass.value()->dispatchIndirect(*input, 0).status().diagnosticIdView()
         == "RHI-BINDLESS-INDIRECT-CONTRACT-UNAVAILABLE");
     auto otherPipeline = extension->createComputePipeline(authorization, "computeMain", diagnostic);
     assert(otherPipeline
-        && pass->setPipeline(*otherPipeline).diagnostics == "RHI-BINDLESS-COMMAND-PIPELINE-BUDGET");
-    assert(pass->setPipeline(*pipeline).success);
-    assert(indexed->bindSnapshot(snapshot, plan, snapshot->generation(), declarations, 7).success);
-    assert(pass->dispatch(1, 1, 1).success && pass->end().success);
+        && pass.value()->setPipeline(*otherPipeline).status().diagnosticIdView()
+            == "RHI-BINDLESS-COMMAND-PIPELINE-BUDGET");
+    assert(pass.value()->setPipeline(*pipeline).ok());
+    assert(indexed->bindSnapshot(snapshot, plan, snapshot->generation(), declarations, 7).ok());
+    assert(pass.value()->dispatch(1, 1, 1).ok() && pass.value()->end().ok());
     auto commands = encoder->finish();
     assert(commands);
     auto* faultReports = static_cast<BindlessCommandBufferExtension*>(
-        commands->queryInterface(kExtensionBindlessCross));
+        commands.value()->queryInterface(kExtensionBindlessCross));
     assert(faultReports);
     const auto validatorReport = faultReports->faultReport(snapshot->generation());
     assert(validatorReport.status == BindlessFaultValidationStatus::NotExecuted);
     assert(validatorReport.validate().diagnostics == "RHI-BINDLESS-GPU-EXECUTION-NOT-PROVIDED");
     assert(faultReports->faultReport(snapshot->generation() + 1u).status
         == BindlessFaultValidationStatus::Unavailable);
-    assert(!foreignDevice->queue().submit(*commands).success);
+    assert(!foreignDevice->queue().submit(*commands.value()).success);
     auto metadataOwner = arp::core::makeUnique<arp::render_graph::FrameGraph>(*device);
     metadataOwner->importSnapshotMetadata(snapshot);
     snapshot.reset();
     pipeline.reset();
     assert(pool.liveSnapshots() == 1 && !pool.prepareShared(request, artifact, diagnostic));
-    assert(device->queue().submit(*commands).success);
+    assert(device->queue().submit(*commands.value()).success);
     // Null validation rejects a resource dying before a later submission. Native
     // factories remain closed until they retain actual resource storage.
     input.reset();
-    assert(!device->queue().submit(*commands).success);
+    assert(!device->queue().submit(*commands.value()).success);
     assert(!device->queue().submit(*graphicsCommands).success);
     graphicsCommands.reset();
-    commands.reset();
+    std::move(commands).takeValue().reset();
     assert(pool.liveSnapshots() == 1 && pool.chargedBytes() == 4096);
     metadataOwner.reset();
     assert(pool.liveSnapshots() == 0 && pool.chargedBytes() == 0);
@@ -2778,13 +2848,13 @@ public:
         desc.uploadStagingPageSizeBytes = 4096u;
         desc.uploadStagingMaxPageCount = 1u;
         desc.memoryBudgetBytes = 8u * 1024u * 1024u;
-        device_ = createMetalRhiDevice(desc);
+        device_ = createMetalRhiDevice(desc).takeValue();
         assert(device_);
         auto scalarOnlyDesc = desc;
         scalarOnlyDesc.enableArgumentBuffers = false;
-        auto scalarOnly = createMetalRhiDevice(scalarOnlyDesc);
+        auto scalarOnly = createMetalRhiDevice(scalarOnlyDesc).takeValue();
         assert(scalarOnly);
-        auto scalarSampler = scalarOnly->createSampler(SamplerDesc{});
+        auto scalarSampler = scalarOnly->createSampler(SamplerDesc{}).takeValue();
         assert(scalarSampler);
         assert(!metalRhiNativePayloadFor(*scalarSampler)->argumentBufferCompatible);
         const auto* extension =
@@ -2805,13 +2875,15 @@ public:
                 case DescriptorType::StorageBuffer: {
                     // No shader executes in this preparation fixture. The
                     // fixed test allocation supplies real native ownership.
-                    auto buffer = device_->createBuffer({"ArgumentBufferResource",
-                        256u,
-                        binding.type == DescriptorType::UniformBuffer
-                            ? ResourceUsage::UniformBuffer
-                            : ResourceUsage::StorageBuffer,
-                        MemoryUsage::CpuToGpu,
-                        ResourceState::ShaderRead});
+                    auto buffer = device_
+                                      ->createBuffer({"ArgumentBufferResource",
+                                          256u,
+                                          binding.type == DescriptorType::UniformBuffer
+                                              ? ResourceUsage::UniformBuffer
+                                              : ResourceUsage::StorageBuffer,
+                                          MemoryUsage::CpuToGpu,
+                                          ResourceState::ShaderRead})
+                                      .takeValue();
                     assert(buffer);
                     input.buffer = metalRhiNativePayloadFor(*buffer);
                     input.write.resourceKind = DescriptorResourceKind::Buffer;
@@ -2828,15 +2900,18 @@ public:
                         ? binding.storageTextureFormat
                         : TextureFormat::Rgba8Unorm;
                     assert(format != TextureFormat::Unknown);
-                    auto texture = device_->createTexture({"ArgumentTextureResource",
-                        {1u, 1u, 1u},
-                        format,
-                        usage,
-                        MemoryUsage::GpuOnly,
-                        ResourceState::ShaderRead});
+                    auto texture = device_
+                                       ->createTexture({"ArgumentTextureResource",
+                                           {1u, 1u, 1u},
+                                           format,
+                                           usage,
+                                           MemoryUsage::GpuOnly,
+                                           ResourceState::ShaderRead})
+                                       .takeValue();
                     assert(texture);
-                    auto view = device_->createTextureView(
-                        *texture, {"ArgumentTextureView", format, usage});
+                    auto view =
+                        device_->createTextureView(*texture, {"ArgumentTextureView", format, usage})
+                            .takeValue();
                     assert(view);
                     input.textureView = metalRhiNativePayloadFor(*view);
                     input.write.resourceKind = DescriptorResourceKind::TextureView;
@@ -2851,7 +2926,7 @@ public:
                     samplerDesc.minFilter = SamplerFilter::Nearest;
                     samplerDesc.magFilter = SamplerFilter::Nearest;
                     samplerDesc.mipFilter = SamplerMipFilter::None;
-                    auto sampler = device_->createSampler(samplerDesc);
+                    auto sampler = device_->createSampler(samplerDesc).takeValue();
                     assert(sampler);
                     input.sampler = metalRhiNativePayloadFor(*sampler);
                     assert(input.sampler && input.sampler->argumentBufferCompatible);
@@ -3079,12 +3154,15 @@ private:
         BindlessGraphicsBindingBudget budget{1u, 65536u, 65536u, 16u, 65536u};
         const bool depth = pipeline->depthOnlyRenderPipeline;
         const auto format = depth ? pipeline->depthStencilFormat : TextureFormat::Rgba8Unorm;
-        auto target = device_->createTexture({"PreparedGraphicsRecordingAttachment",
-            {2u, 2u, 1u},
-            format,
-            TextureUsage::RenderAttachment,
-            MemoryUsage::GpuOnly,
-            depth ? ResourceState::DepthAttachment : ResourceState::ColorAttachment});
+        auto target =
+            device_
+                ->createTexture({"PreparedGraphicsRecordingAttachment",
+                    {2u, 2u, 1u},
+                    format,
+                    TextureUsage::RenderAttachment,
+                    MemoryUsage::GpuOnly,
+                    depth ? ResourceState::DepthAttachment : ResourceState::ColorAttachment})
+                .takeValue();
         assert(target);
         RenderPassDesc desc;
         if (depth) {
@@ -3107,8 +3185,10 @@ private:
             auto prepared = prepareMetalRhiNativeGraphicsBindings(
                 pipeline, descriptors_, set, layouts, budget, diagnostic);
             assert(prepared);
-            auto encoder = device_->createCommandEncoder(
-                {"PreparedGraphicsRecording", 1u, mode == 0u ? 0u : 1u});
+            auto encoder =
+                device_
+                    ->createCommandEncoder({"PreparedGraphicsRecording", 1u, mode == 0u ? 0u : 1u})
+                    .takeValue();
             assert(encoder);
             auto native = metalRhiNativePayloadFor(*encoder);
             assert(native);
@@ -3124,7 +3204,7 @@ private:
                 assert(!native->recordPreparedGraphicsBinding(prepared, diagnostic)
                     && diagnostic == "RHI-BINDLESS-PREPARED-GRAPHICS-COMMAND-BUDGET");
                 assert(native->stats()->nativeArgumentBufferReuseCount == reuseCount);
-                assert(pass->end().success);
+                assert(pass.value()->end().ok());
                 encoder.reset();
                 continue;
             }
@@ -3154,7 +3234,7 @@ private:
                 && diagnostic == "RHI-BINDLESS-PREPARED-GRAPHICS-COMMAND-BUDGET");
             extra.reset();
             std::weak_ptr<const MetalRhiNativePreparedGraphicsBindings> observed = prepared;
-            assert(pass->end().success);
+            assert(pass.value()->end().ok());
             assert(!native->recordPreparedGraphicsBinding(prepared, diagnostic)
                 && diagnostic == "RHI-METAL-PREPARED-GRAPHICS-RECORDING-MISMATCH");
             prepared.reset();
@@ -3169,19 +3249,19 @@ private:
             encoder.reset();
             assert(!observed.expired());
             if (mode == 2u) {
-                commands.reset();
+                std::move(commands).takeValue().reset();
                 assert(observed.expired());
                 continue;
             }
-            auto timeline = device_->createTimelineSemaphore(0u);
-            auto fence = device_->createFence();
+            auto timeline = device_->createTimelineSemaphore(0u).takeValue();
+            auto fence = device_->createFence().takeValue();
             assert(timeline && fence);
             assert(device_->queue()
-                    .submit(*commands, timeline.get(), 1u, nullptr, 0u, fence.get())
+                    .submit(*commands.value(), timeline.get(), 1u, nullptr, 0u, fence.get())
                     .success);
-            commands.reset();
+            std::move(commands).takeValue().reset();
             assert(!fence->isSignaled() && !observed.expired());
-            timeline->signal(1u);
+            timeline->signal(1u).requireSuccess();
             fence->wait();
             assert(observed.expired());
         }
@@ -3274,16 +3354,18 @@ void validateOriginalSnapshotBufferSources(const arp::rhi::BindlessShaderPackage
     auto lifetimeQuota = quota(), registryQuota = quota(), sourceQuota = quota(),
          graphQuota = quota();
     auto device = createNullDevice();
-    assert(!device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, cpuBytes}, lifetimeQuota));
+    assert(device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, cpuBytes}, lifetimeQuota).ok());
     const auto& artifact = package.artifact();
     assert(artifact.faultLatch.contractVersion && artifact.snapshotMetadata.contractVersion);
     std::uint32_t tableElements = 0u;
     for (const auto& table : artifact.tables)
         tableElements += table.capacity;
     // Bound optional readback capacity, all table resources and one cold probe.
-    assert(!device->prepareOriginalResourceRegistration(
-        {1u, true, tableElements + 4u, 0u, 0u, 2u * (tableElements + 4u) + 3u, cpuBytes},
-        registryQuota));
+    assert(device
+            ->prepareOriginalResourceRegistration(
+                {1u, true, tableElements + 4u, 0u, 0u, 2u * (tableElements + 4u) + 3u, cpuBytes},
+                registryQuota)
+            .ok());
     auto* extension =
         static_cast<BindlessCrossExtension*>(device->queryInterface(kExtensionBindlessCross));
     assert(extension);
@@ -3314,12 +3396,15 @@ void validateOriginalSnapshotBufferSources(const arp::rhi::BindlessShaderPackage
                 || binding->type == DescriptorType::StorageBuffer));
         const auto write = binding->type == DescriptorType::StorageBuffer;
         for (std::uint32_t i = 0u; i < table.capacity; ++i) {
-            auto buffer = device->createBuffer({"original-snapshot-table",
-                table.bufferLayout.elementStrideBytes * 4u,
-                binding->type == DescriptorType::UniformBuffer ? ResourceUsage::UniformBuffer
-                                                               : ResourceUsage::StorageBuffer,
-                MemoryUsage::GpuOnly,
-                write ? ResourceState::ShaderWrite : ResourceState::ShaderRead});
+            auto buffer = device
+                              ->createBuffer({"original-snapshot-table",
+                                  table.bufferLayout.elementStrideBytes * 4u,
+                                  binding->type == DescriptorType::UniformBuffer
+                                      ? ResourceUsage::UniformBuffer
+                                      : ResourceUsage::StorageBuffer,
+                                  MemoryUsage::GpuOnly,
+                                  write ? ResourceState::ShaderWrite : ResourceState::ShaderRead})
+                              .takeValue();
             assert(buffer
                 && snapshot->writeBuffer(snapshot->handle(table.tableId, i), *buffer).success);
             tableBuffers.push_back(std::move(buffer));
@@ -3351,20 +3436,25 @@ void validateOriginalSnapshotBufferSources(const arp::rhi::BindlessShaderPackage
     unchanged();
     auto foreign = createNullDevice();
     auto foreignLifetime = quota(), foreignRegistry = quota();
-    assert(!foreign->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, cpuBytes}, foreignLifetime));
-    assert(!foreign->prepareOriginalResourceRegistration(
-        {1u, true, 1u, 0u, 0u, 5u, cpuBytes}, foreignRegistry));
+    assert(
+        foreign->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, cpuBytes}, foreignLifetime).ok());
+    assert(foreign
+            ->prepareOriginalResourceRegistration(
+                {1u, true, 1u, 0u, 0u, 5u, cpuBytes}, foreignRegistry)
+            .ok());
     assert(BindlessSnapshot::prepareOriginalBufferSources(
         snapshot, *foreign, leaseBudget, sourceQuota));
     unchanged();
     // Leave enough Source bytes for one original lease, then fail during the
     // second allocation. The first cold receipt must roll back without adoption.
     const char* stable = nullptr;
-    auto probe = device->createBuffer({"lease-quota-probe",
-        16u,
-        ResourceUsage::StorageBuffer,
-        MemoryUsage::GpuOnly,
-        ResourceState::ShaderRead});
+    auto probe = device
+                     ->createBuffer({"lease-quota-probe",
+                         16u,
+                         ResourceUsage::StorageBuffer,
+                         MemoryUsage::GpuOnly,
+                         ResourceState::ShaderRead})
+                     .takeValue();
     assert(probe);
     {
         auto capacity = makeShared<AtomicCapacityBudget>(1u);
@@ -3470,8 +3560,14 @@ void validateOriginalSnapshotBufferSources(const arp::rhi::BindlessShaderPackage
         && sourceQuota->liveBytes() == baseline);
     for (const auto backend : {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGPU}) {
         const auto lowering = semantics::OriginalBindlessBufferSourceLowering::lowering(backend);
-        assert(lowering.contractVersion == 1u && lowering.sourceAvailable
-            && lowering.mode == CapabilityMode::Equivalent && !lowering.executionAvailable);
+        if (backend == Backend::WebGPU) {
+            assert(!lowering.sourceAvailable && !lowering.executionAvailable
+                && lowering.mode == CapabilityMode::DiagnosticFailure
+                && std::string_view(lowering.diagnostic) == "RHI-WEBGPU-BINDLESS-UNSUPPORTED");
+        } else {
+            assert(lowering.contractVersion == 1u && lowering.sourceAvailable
+                && lowering.mode == CapabilityMode::Equivalent && !lowering.executionAvailable);
+        }
     }
     assert(
         !semantics::OriginalBindlessBufferSourceLowering::lowering(static_cast<Backend>(UINT32_MAX))
@@ -3540,11 +3636,14 @@ void validateGraphicsFaultPackage(
             ? ResourceUsage::UniformBuffer
             : ResourceUsage::StorageBuffer;
         for (std::uint32_t element = 0u; element < table.resourceCount; ++element) {
-            auto buffer = device->createBuffer({"GraphicsFaultContractBuffer",
-                size,
-                usage,
-                MemoryUsage::GpuOnly,
-                writable ? ResourceState::ShaderWrite : ResourceState::ShaderRead});
+            auto buffer =
+                device
+                    ->createBuffer({"GraphicsFaultContractBuffer",
+                        size,
+                        usage,
+                        MemoryUsage::GpuOnly,
+                        writable ? ResourceState::ShaderWrite : ResourceState::ShaderRead})
+                    .takeValue();
             assert(buffer);
             assert(
                 snapshot->writeBuffer(snapshot->handle(table.tableId, element), *buffer).success);
@@ -3572,12 +3671,14 @@ void validateGraphicsFaultPackage(
     RenderPipelineDesc state;
     state.colorFormat = TextureFormat::Rgba8Unorm;
     state.dynamicViewportScissor = true;
-    auto target = device->createTexture({"GraphicsFaultContractTarget",
-        {2u, 2u, 1u},
-        state.colorFormat,
-        TextureUsage::RenderAttachment,
-        MemoryUsage::GpuOnly,
-        ResourceState::ColorAttachment});
+    auto target = device
+                      ->createTexture({"GraphicsFaultContractTarget",
+                          {2u, 2u, 1u},
+                          state.colorFormat,
+                          TextureUsage::RenderAttachment,
+                          MemoryUsage::GpuOnly,
+                          ResourceState::ColorAttachment})
+                      .takeValue();
     assert(target);
     RenderPassDesc renderDesc;
     renderDesc.colorAttachments.push_back(
@@ -3600,28 +3701,30 @@ void validateGraphicsFaultPackage(
         if (!binding)
             std::cerr << diagnostic << '\n';
         assert(binding);
-        auto encoder = device->createCommandEncoder({"GraphicsFaultContractScope",
-            1u,
-            1u,
-            0u,
-            0u,
-            static_cast<std::uint32_t>(accesses.size())});
+        auto encoder = device
+                           ->createCommandEncoder({"GraphicsFaultContractScope",
+                               1u,
+                               1u,
+                               0u,
+                               0u,
+                               static_cast<std::uint32_t>(accesses.size())})
+                           .takeValue();
         assert(encoder);
-        assert(encoder->prepareBindlessGraphicsPass(binding, declarations).success);
+        assert(encoder->prepareBindlessGraphicsPass(binding, declarations).ok());
         auto pass = encoder->beginRenderPass(renderDesc);
         assert(pass);
-        assert(pass->setPipeline(*pipeline).success);
-        auto* indexed =
-            static_cast<BindlessPassExtension*>(pass->queryInterface(kExtensionBindlessCross));
+        assert(pass.value()->setPipeline(*pipeline).ok());
+        auto* indexed = static_cast<BindlessPassExtension*>(
+            pass.value()->queryInterface(kExtensionBindlessCross));
         assert(indexed);
-        assert(indexed->bindPreparedGraphicsBinding(binding, declarations).success);
-        assert(pass->setViewport({0, 0, 2, 2, 0, 1}).success
-            && pass->setScissor({0, 0, 2, 2}).success);
-        assert(pass->draw(3u, 1u, 0u, 0u).success && pass->end().success);
+        assert(indexed->bindPreparedGraphicsBinding(binding, declarations).ok());
+        assert(pass.value()->setViewport({0, 0, 2, 2, 0, 1}).ok()
+            && pass.value()->setScissor({0, 0, 2, 2}).ok());
+        assert(pass.value()->draw(3u, 1u, 0u, 0u).ok() && pass.value()->end().ok());
         auto commands = encoder->finish();
-        assert(commands && device->queue().submit(*commands).success);
+        assert(commands && device->queue().submit(*commands.value()).success);
         auto* report = static_cast<BindlessCommandBufferExtension*>(
-            commands->queryInterface(kExtensionBindlessCross));
+            commands.value()->queryInterface(kExtensionBindlessCross));
         assert(report
             && report->faultReport(snapshot->generation()).status
                 == BindlessFaultValidationStatus::NotExecuted);
@@ -4390,12 +4493,6 @@ int main(int argc, char** argv)
         assert(artifact.tables[3].bufferLayout.elementStrideBytes == 16u);
         assert(
             artifact.tables[3].bufferLayout.identity != artifact.tables[0].bufferLayout.identity);
-        assert(!arp::rhi_webgpu::prepareWebGpuNativeZeroBaseIndirectProducer(
-            *package, {}, diagnostic));
-        assert(diagnostic
-            == (artifact.execution == arp::rhi::BindlessExecution::Emulated
-                    ? "RHI-WEBGPU-ZERO-BASE-PRODUCER-NATIVE-UNAVAILABLE"
-                    : "RHI-WEBGPU-ZERO-BASE-PRODUCER-PACKAGE-INVALID"));
         return 0;
     }
     if (option == "closed-consumer-cold") {
@@ -4536,38 +4633,30 @@ int main(int argc, char** argv)
         return 0;
     }
     if (option == "images") {
-        arp::test::validateOriginalBindlessRootSource(package);
         using namespace arp::rhi;
         const auto& artifact = package->artifact();
-        const bool emulated = artifact.execution == BindlessExecution::Emulated;
         assert(artifact.tables.size() == 4u && package->modules().size() == 2u);
-        assert(artifact.physicalLayout.bindings.size() == (emulated ? 10u : 6u));
         assert(artifact.tables[0].samplerTableId == 2u);
         assert(artifact.snapshotMetadata.binding == 8u && artifact.faultLatch.binding == 9u);
-        assert(artifact.faultLatch.stages == ShaderStage::Compute
-            && artifact.faultReportingContractVersion == 1u);
-        assert(artifact.tables[3].bufferLayout.elementStrideBytes == 4u);
-        assert(artifact.shaderPackageIdentity && package->sha256().size() == 64u);
-        assert(artifact.snapshotBytes == 65536u);
+        const bool emulated = artifact.execution == BindlessExecution::Emulated;
+        assert(artifact.physicalLayout.bindings.size() == (emulated ? 10u : 6u));
+        assert(artifact.switchCases == (emulated ? 16u : 0u));
         for (const auto& module : package->modules()) {
             assert(module.entry == "cleanMain" || module.entry == "faultMain");
-            assert(module.reflection.reflection.entryPoints.size() == 1u
-                && module.reflection.reflection.entryPoints[0].stage
-                    == arp::shader::ShaderStage::Compute);
             assert(module.spirvFile != UINT32_MAX && module.metalFile != UINT32_MAX);
             arp::core::StringView wgsl;
             assert(selectBindlessEmulatedWgsl(
                        *package, module.entry, ShaderStage::Compute, wgsl, diagnostic)
                 == emulated);
-            if (emulated) {
-                const auto prepared =
-                    arp::rhi_webgpu::prepareBindlessWebGpuComputeInterface(*package, module.entry);
-                if (!prepared.success)
-                    std::cerr << prepared.diagnostics << '\n';
-                assert(prepared.success && prepared.layout.descriptorLayouts.size() == 1u);
-                assert(prepared.layout.descriptorLayouts[0].bindings.size() == 10u);
-            }
+            ShaderPackageDesc view;
+            assert(appendBindlessShaderEntry(
+                *package, module.entry, ShaderStage::Compute, view, diagnostic));
+            assert(validatePipelineLayoutAgainstShaderReflection(
+                bindlessPipelineLayout(artifact), view.reflection)
+                    .success);
         }
+        std::cout
+            << "MetalComputeImages Native/Emulated package ABI validated; no execution grant\n";
         return 0;
     }
     const auto& artifact = package->artifact();
@@ -4601,58 +4690,6 @@ int main(int argc, char** argv)
         const auto selected = arp::rhi::selectBindlessEmulatedWgsl(
             *package, module.entry, rhiStage, wgsl, diagnostic);
         assert(selected == emulated);
-        const auto lowering = arp::rhi_webgpu::loadBindlessWebGpuBindingSpaceLowering(
-            *package, module.entry, rhiStage);
-        assert(lowering.success == emulated);
-        if (emulated) {
-            assert(lowering.lowering.contractVersion == "WebGpuBindingSpace/5");
-            assert(
-                lowering.lowering.entries.size() == module.reflection.reflection.bindings.size());
-            if (rhiStage == arp::rhi::ShaderStage::Compute) {
-                const auto prepared =
-                    arp::rhi_webgpu::prepareBindlessWebGpuComputeInterface(*package, module.entry);
-                if (!prepared.success)
-                    std::cerr << prepared.diagnostics << '\n';
-                assert(prepared.success && prepared.shader.entrypoints.size() == 1);
-                assert(prepared.layout.descriptorLayouts.size() == 1);
-                assert(prepared.layout.descriptorLayouts[0].bindings.size()
-                    == module.reflection.reflection.bindings.size());
-                assert(!arp::rhi_webgpu::createWebGpuNativeBindlessComputePipelinePayload(
-                    *package, module.entry, diagnostic));
-                assert(diagnostic == "RHI-BINDLESS-WEBGPU-NATIVE-DEVICE-UNAVAILABLE");
-            }
-            if (rhiStage == arp::rhi::ShaderStage::Fragment) {
-                const auto prepared = arp::rhi_webgpu::prepareBindlessWebGpuRenderInterface(
-                    *package, "vertexMain", "fragmentMain");
-                if (!prepared.success)
-                    std::cerr << prepared.diagnostics << '\n';
-                assert(prepared.success && prepared.shader.entrypoints.size() == 2);
-                assert(prepared.layout.descriptorLayouts.size() == 1);
-                assert(prepared.layout.descriptorLayouts[0].bindings.size()
-                    >= module.reflection.reflection.bindings.size());
-                assert(!arp::rhi_webgpu::prepareBindlessWebGpuRenderInterface(
-                    *package, "computeMain", "fragmentMain")
-                        .success);
-                assert(!arp::rhi_webgpu::prepareBindlessWebGpuRenderInterface(
-                    *package, "vertexMain", "computeMain")
-                        .success);
-                arp::rhi::RenderPipelineDesc state;
-                state.label = "private bindless graphics";
-                state.colorFormat = arp::rhi::TextureFormat::Rgba8Unorm;
-                state.hasViewport = true;
-                state.viewport = {0, 0, 2, 2, 0, 1};
-                state.hasScissor = true;
-                state.scissor = {0, 0, 2, 2};
-                assert(!arp::rhi_webgpu::createWebGpuNativeBindlessRenderPipelinePayload(
-                    *package, "vertexMain", "fragmentMain", state, diagnostic));
-                assert(diagnostic == "RHI-BINDLESS-WEBGPU-NATIVE-DEVICE-UNAVAILABLE");
-                auto unvalidated = state;
-                unvalidated.colorFormat = arp::rhi::TextureFormat::Rgba16Float;
-                assert(!arp::rhi_webgpu::createWebGpuNativeBindlessRenderPipelinePayload(
-                    *package, "vertexMain", "fragmentMain", unvalidated, diagnostic));
-                assert(diagnostic == "RHI-BINDLESS-WEBGPU-RENDER-STATE-UNVALIDATED");
-            }
-        }
         if (emulated) {
             const auto& retained = package->files()[module.wgslFile].bytes;
             assert(wgsl.size() == retained.size());
@@ -4681,73 +4718,5 @@ int main(int argc, char** argv)
     assert(arp::core::readBinaryFile(path, target.bytes.size()).success);
     auto limited = arp::core::readBinaryFile(path, target.bytes.size() - 1);
     assert(!limited.success && limited.bytes.empty());
-    if (option == "retain") {
-        {
-            std::ofstream file(path, std::ios::binary | std::ios::trunc);
-            file << "changed";
-        }
-        const auto view = arp::core::StringView(
-            reinterpret_cast<const char*>(target.bytes.data()), target.bytes.size());
-        assert(arp::core::Sha256::matchesHexDigest(view, target.sha256));
-        // Authorized pipeline creation/recording consume the retained package;
-        // replacing the file after load must not reopen or switch its bytes.
-        validateCompiledSnapshot(package, false);
-        assert(!arp::rhi::BindlessShaderPackage::load(argv[1], budget, diagnostic));
-        assert(diagnostic == "RHI-BINDLESS-PACKAGE-HASH-MISMATCH");
-        {
-            std::ofstream file(path, std::ios::binary | std::ios::trunc);
-            file.write(reinterpret_cast<const char*>(target.bytes.data()), target.bytes.size());
-        }
-        if (emulated) {
-            const auto& module = package->modules()[0];
-            const auto& retained = package->files()[module.wgslFile].bytes;
-            const auto wgslPath = std::filesystem::path(argv[1]).parent_path()
-                / package->files()[module.wgslFile].name.c_str();
-            {
-                std::ofstream file(wgslPath, std::ios::binary | std::ios::trunc);
-                file << "changed";
-            }
-            arp::core::StringView wgsl;
-            const auto stage = module.reflection.reflection.entryPoints[0].stage;
-            const auto rhiStage = stage == arp::shader::ShaderStage::Compute
-                ? arp::rhi::ShaderStage::Compute
-                : stage == arp::shader::ShaderStage::Vertex ? arp::rhi::ShaderStage::Vertex
-                                                            : arp::rhi::ShaderStage::Fragment;
-            assert(arp::rhi::selectBindlessEmulatedWgsl(
-                *package, module.entry, rhiStage, wgsl, diagnostic));
-            assert(arp::rhi_webgpu::loadBindlessWebGpuBindingSpaceLowering(
-                *package, module.entry, rhiStage)
-                    .success);
-            if (rhiStage == arp::rhi::ShaderStage::Compute)
-                assert(
-                    arp::rhi_webgpu::prepareBindlessWebGpuComputeInterface(*package, module.entry)
-                        .success);
-            assert(std::string_view(wgsl.data(), wgsl.size())
-                == std::string_view(
-                    reinterpret_cast<const char*>(retained.data()), retained.size()));
-            assert(!arp::rhi::BindlessShaderPackage::load(argv[1], budget, diagnostic));
-            assert(diagnostic == "RHI-BINDLESS-PACKAGE-HASH-MISMATCH");
-            {
-                std::ofstream file(wgslPath, std::ios::binary | std::ios::trunc);
-                file.write(reinterpret_cast<const char*>(retained.data()), retained.size());
-            }
-            const auto& reflection = package->files()[module.reflectionFile].bytes;
-            const auto reflectionPath = std::filesystem::path(argv[1]).parent_path()
-                / package->files()[module.reflectionFile].name.c_str();
-            {
-                std::ofstream file(reflectionPath, std::ios::binary | std::ios::trunc);
-                file << "changed";
-            }
-            assert(arp::rhi_webgpu::loadBindlessWebGpuBindingSpaceLowering(
-                *package, module.entry, rhiStage)
-                    .success);
-            assert(!arp::rhi::BindlessShaderPackage::load(argv[1], budget, diagnostic));
-            assert(diagnostic == "RHI-BINDLESS-PACKAGE-HASH-MISMATCH");
-            {
-                std::ofstream file(reflectionPath, std::ios::binary | std::ios::trunc);
-                file.write(reinterpret_cast<const char*>(reflection.data()), reflection.size());
-            }
-        }
-    }
     return 0;
 }

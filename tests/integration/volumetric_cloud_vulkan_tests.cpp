@@ -1,6 +1,8 @@
 #include "core/math/half_float.h"
 #include "renderer/volumetric_cloud/cloud_reference.h"
 #include "renderer/volumetric_cloud/volumetric_cloud_feature.h"
+#include "rhi/frontend/diagnostics/telemetry_direct_objects.h"
+#include "rhi/frontend/memory/memory_physical_budget_ledger.h"
 #include "rhi/semantics/render_target_coordinates.h"
 #include "tests/fixtures/cloud/cloud_fixture.h"
 #include "tests/fixtures/renderdoc_capture.h"
@@ -85,16 +87,20 @@ int main()
         };
         verifyDirectBudget();
         const auto bytes = feature.plan().sampleBufferBytes;
-        auto staging = core::shareUnique(device->createBuffer({"Cloud.TestReadback",
-            bytes,
-            rhi::ResourceUsage::CopyDst,
-            rhi::MemoryUsage::GpuToCpu}));
+        auto staging = core::shareUnique(device
+                ->createBuffer({"Cloud.TestReadback",
+                    bytes,
+                    rhi::ResourceUsage::CopyDst,
+                    rhi::MemoryUsage::GpuToCpu})
+                .takeValue());
         assert(staging);
         const auto colorBytes = std::uint64_t(extent.width) * extent.height * 8u;
-        auto colorStaging = core::shareUnique(device->createBuffer({"Cloud.TestColorReadback",
-            colorBytes,
-            rhi::ResourceUsage::CopyDst,
-            rhi::MemoryUsage::GpuToCpu}));
+        auto colorStaging = core::shareUnique(device
+                ->createBuffer({"Cloud.TestColorReadback",
+                    colorBytes,
+                    rhi::ResourceUsage::CopyDst,
+                    rhi::MemoryUsage::GpuToCpu})
+                .takeValue());
         assert(colorStaging);
         const auto layer = tests::cloud::layer();
         CloudReference reference;
@@ -147,7 +153,7 @@ int main()
                             rhi::StoreOp::Store};
                         pass.depthStencilAttachment.depthClearValue = depthValue;
                         auto encoder = rc.commands().beginRenderPass(pass);
-                        assert(encoder && encoder->end().success);
+                        assert(encoder && encoder.value()->end().ok());
                     });
             CloudGraphContext c{graph, color, depth};
             c.layer = layer;
@@ -192,11 +198,11 @@ int main()
                 .execute([&](render_graph::RenderContext& rc) {
                     auto transfer = rc.commands().beginTransferPass({"Cloud.TestCopySamples"});
                     assert(transfer
-                        && transfer
+                        && transfer.value()
                             ->copyBufferToBuffer(
                                 {graph.buffer(output.samples).id(), staging->id(), 0, 0, bytes})
-                            .success);
-                    assert(transfer->end().success);
+                            .ok());
+                    assert(transfer.value()->end().ok());
                 });
             graph.addPass("Cloud.TestKeepColor")
                 .read(output.color, rhi::ResourceState::CopySrc)
@@ -210,8 +216,8 @@ int main()
                     copy.bytesPerRow = extent.width * 8u;
                     copy.rowsPerImage = extent.height;
                     copy.extent = {extent.width, extent.height, 1u};
-                    assert(transfer && transfer->copyTextureToBuffer(copy).success
-                        && transfer->end().success);
+                    assert(transfer && transfer.value()->copyTextureToBuffer(copy).ok()
+                        && transfer.value()->end().ok());
                 });
             graph.execute();
             device->waitIdle(); // Test-only readback synchronization.

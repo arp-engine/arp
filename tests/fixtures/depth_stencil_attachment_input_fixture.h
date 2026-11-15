@@ -1,7 +1,7 @@
 #pragma once
 
 #include "core/io/file_io.h"
-#include "rhi/frontend/command_attachment_validation.h"
+#include "rhi/frontend/command/command_attachment_validation.h"
 #include "rhi/gpu_device.h"
 
 #include <cassert>
@@ -62,7 +62,7 @@ public:
     {
 #if defined(ARP_SOURCE_DIR) && !defined(__EMSCRIPTEN__)
         const auto root = std::filesystem::path(ARP_SOURCE_DIR) / "src/rhi/backends";
-        const auto vulkan = core::readTextFile(root / "vulkan/vulkan_native_graphics_commands.cpp");
+        const auto vulkan = core::readTextFile(root / "vulkan/vulkan_native_commands.cpp");
         const auto metal = core::readTextFile(root / "metal/metal_native_commands.mm");
         const auto webgpu =
             core::readTextFile(root / "webgpu/webgpu_attachment_operation_lowering.h");
@@ -95,13 +95,12 @@ public:
         pass.depthStencilAttachment.target = allocateGpuResourceId();
         pass.depthStencilAttachment.format = TextureFormat::D32Float;
         const auto reject = [&](const char* id) {
-            auto encoder = device.createCommandEncoder({"DepthStencilInputNegative"});
+            auto encoder = device.createCommandEncoder({"DepthStencilInputNegative"}).takeValue();
             assert(encoder);
-            const auto count = encoder->lastValidation().recordedCommandCount;
-            assert(!encoder->beginRenderPass(pass));
-            const auto result = encoder->lastValidation();
-            assert(!result.success && result.diagnostics == id
-                && result.recordedCommandCount == count);
+            const auto count = encoder->recordedCommandCount();
+            const auto result = encoder->beginRenderPass(pass);
+            assert(!result && result.status().diagnosticIdView() == id
+                && encoder->recordedCommandCount() == count);
         };
         pass.depthStencilAttachment.depthClearValue = std::numeric_limits<float>::quiet_NaN();
         reject("RHI-RENDER-PASS-DEPTH-CLEAR-INVALID");

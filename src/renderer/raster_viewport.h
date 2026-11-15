@@ -22,17 +22,17 @@ inline rhi::CommandValidationResult bindRasterPipeline(
     rhi::RenderPassEncoder& pass, const rhi::RenderPipeline& pipeline, rhi::Extent2D extent)
 {
     if (extent.width == 0u || extent.height == 0u) {
-        return {false, "RENDERER-RASTER-EXTENT-INVALID", 0u};
+        return arp::rhi::CommandValidationResult::failure("RENDERER-RASTER-EXTENT-INVALID", 0u);
     }
     auto result = pass.setPipeline(pipeline);
-    if (result.success)
+    if (result.ok())
         result = pass.setViewport({0.0f,
             0.0f,
             static_cast<float>(extent.width),
             static_cast<float>(extent.height),
             0.0f,
             1.0f});
-    if (result.success)
+    if (result.ok())
         result = pass.setScissor({0, 0, extent.width, extent.height});
     return result;
 }
@@ -49,10 +49,10 @@ public:
     rhi::CommandValidationResult pipeline(Pass& pass, const rhi::RenderPipeline& value)
     {
         if (pipeline_ == &value)
-            return {true, {}, 0u};
+            return arp::rhi::CommandValidationResult::recorded(0u);
         invalidate();
         auto result = pass.setPipeline(value);
-        if (result.success)
+        if (result.ok())
             pipeline_ = &value;
         return result;
     }
@@ -62,12 +62,12 @@ public:
         Pass& pass, const rhi::RenderPipeline& value, rhi::Extent2D extent)
     {
         if (extent.width == 0u || extent.height == 0u)
-            return {false, "RENDERER-RASTER-EXTENT-INVALID", 0u};
+            return arp::rhi::CommandValidationResult::failure("RENDERER-RASTER-EXTENT-INVALID", 0u);
         if (pipeline_ == &value && extent_.width == extent.width && extent_.height == extent.height)
-            return {true, {}, 0u};
+            return arp::rhi::CommandValidationResult::recorded(0u);
         invalidate();
         auto result = bindRasterPipeline(pass, value, extent);
-        if (result.success) {
+        if (result.ok()) {
             pipeline_ = &value;
             extent_ = extent;
         }
@@ -79,12 +79,13 @@ public:
         Pass& pass, std::uint32_t index, const rhi::DescriptorSet& value)
     {
         if (index >= SetCount)
-            return {false, "RENDERER-PASS-BINDING-CACHE-SET-OUT-OF-RANGE", 0u};
+            return arp::rhi::CommandValidationResult::failure(
+                "RENDERER-PASS-BINDING-CACHE-SET-OUT-OF-RANGE", 0u);
         if (sets_[index] == &value)
-            return {true, {}, 0u};
+            return arp::rhi::CommandValidationResult::recorded(0u);
         sets_[index] = nullptr;
         auto result = pass.bindDescriptorSet(index, value);
-        if (result.success)
+        if (result.ok())
             sets_[index] = &value;
         return result;
     }
@@ -94,13 +95,14 @@ public:
         Pass& pass, std::uint32_t slot, const rhi::GpuBuffer& value, std::uint64_t offset)
     {
         if (slot >= VertexSlotCount)
-            return {false, "RENDERER-PASS-BINDING-CACHE-VERTEX-SLOT-OUT-OF-RANGE", 0u};
+            return arp::rhi::CommandValidationResult::failure(
+                "RENDERER-PASS-BINDING-CACHE-VERTEX-SLOT-OUT-OF-RANGE", 0u);
         auto& bound = vertices_[slot];
         if (bound.buffer == &value && bound.offset == offset)
-            return {true, {}, 0u};
+            return arp::rhi::CommandValidationResult::recorded(0u);
         bound = {};
         auto result = pass.bindVertexBuffer(slot, value, offset);
-        if (result.success)
+        if (result.ok())
             bound = {&value, offset};
         return result;
     }
@@ -110,10 +112,10 @@ public:
         Pass& pass, const rhi::GpuBuffer& value, rhi::IndexFormat format, std::uint64_t offset)
     {
         if (index_.buffer == &value && index_.offset == offset && indexFormat_ == format)
-            return {true, {}, 0u};
+            return arp::rhi::CommandValidationResult::recorded(0u);
         index_ = {};
         auto result = pass.bindIndexBuffer(value, format, offset);
-        if (result.success) {
+        if (result.ok()) {
             index_ = {&value, offset};
             indexFormat_ = format;
         }

@@ -108,10 +108,20 @@ public:
         }
         WebGlFormatRequest request{
             1u, TextureFormat::Rgba8Unorm, WebGlFormatRole::Texture2DClientUpload, 1u};
-        for (auto version : {0u, 2u, std::numeric_limits<std::uint32_t>::max()}) {
+        auto version2 = probe;
+        version2.formats.contractVersion = 2u;
+        const auto version2Profile = WebGlRuntimeProfile::fromProbe(version2);
+        assert(version2Profile.valid() && version2Profile.admitFormat(request).compatible);
+        assert(!version2Profile
+                .admitFormat(
+                    {1u, TextureFormat::Rgba8UnormSrgb, WebGlFormatRole::Texture2DSampled, 1u})
+                .compatible);
+        for (auto version : {0u, 3u, std::numeric_limits<std::uint32_t>::max()}) {
             auto invalid = probe;
             invalid.formats.contractVersion = version;
             assert(!WebGlRuntimeProfile::fromProbe(invalid).valid());
+        }
+        for (auto version : {0u, 2u, std::numeric_limits<std::uint32_t>::max()}) {
             request.contractVersion = version;
             assert(std::strcmp(
                        profile.admitFormat(request).diagnostic, "RHI-WEBGL1-FORMAT-REQUEST-VERSION")

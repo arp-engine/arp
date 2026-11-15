@@ -32,7 +32,7 @@
 //      over the header; this test does not re-assert it.
 
 #include "renderer/runtime/gpu_resource_retire_queue.h"
-#include "rhi/frontend/memory_retirement_budget.h"
+#include "rhi/frontend/memory/memory_retirement_budget.h"
 
 #include <cassert>
 #include <cstdint>

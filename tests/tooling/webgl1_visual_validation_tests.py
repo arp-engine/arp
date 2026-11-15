@@ -131,6 +131,24 @@ class NativeStateNegativeTests(unittest.TestCase):
     def test_first_opaque_mesh_contract(self):
         self.assertIs(WebGlProductNativeState.validate(self.mesh(), 'basic-forward', 0, [64, 64]).get('depth')['enabled'], True)
 
+    def test_versioned_angle_uniform_names(self):
+        state = self.mesh()
+        for shader in state['shaders']:
+            for block in shader['constantBlocks']:
+                block['variables'] = ['_u' + name[1:] for name in block['variables']]
+        state['uniformNameContract'] = WebGlProductNativeState.uniform_name_contract(state['shaders'], 'basic-forward', 0)
+        self.assertEqual(state['uniformNameContract'], 'ANGLE-D3D11-UniformNames/2')
+        WebGlProductNativeState.validate(state, 'basic-forward', 0, [64, 64])
+        state['uniformNameContract'] = 'ANGLE-D3D11-UniformNames/1'
+        with self.assertRaisesRegex(RuntimeError, 'REFLECTION-CONSTANTS'):
+            WebGlProductNativeState.validate(state, 'basic-forward', 0, [64, 64])
+        state['shaders'][0]['constantBlocks'][0]['variables'] = ['_arpUbo_0_0']
+        with self.assertRaisesRegex(RuntimeError, 'REFLECTION-CONSTANTS'):
+            WebGlProductNativeState.uniform_name_contract(state['shaders'], 'basic-forward', 0)
+        state['shaders'][0]['constantBlocks'][0]['variables'] = ['_uarpUbo_0_0_unknown']
+        with self.assertRaisesRegex(RuntimeError, 'REFLECTION-CONSTANTS'):
+            WebGlProductNativeState.uniform_name_contract(state['shaders'], 'basic-forward', 0)
+
     def test_wrong_raster_depth_blend_viewport_and_reflection_reject(self):
         mutations = [('raster', 'frontCCW', False), ('raster', 'cull', 'CullMode.Front'),
             ('raster', 'scissorEnabled', False), ('depth', 'writeMask', False),

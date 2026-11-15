@@ -67,7 +67,7 @@ public:
             std::shared_ptr<const Root::Reservation>(reservation->preparation(), reservation.get());
         reject("RHI-METAL-CLOSED-CONSUMER-NATIVE-ORIGINAL-OWNER");
         selected = reservation;
-        auto foreign = createMetalRhiDevice(OrdinaryGraphicsFixture::deviceDesc());
+        auto foreign = createMetalRhiDevice(OrdinaryGraphicsFixture::deviceDesc()).takeValue();
         assert(foreign);
         assert(!Root::prepare(reservation, *foreign, input, budget, f_.diagnostic)
             && f_.diagnostic == "RHI-METAL-CLOSED-CONSUMER-NATIVE-ISSUER");
@@ -78,11 +78,13 @@ public:
         assert(f_.diagnostic == "RHI-METAL-CLOSED-CONSUMER-NATIVE-ALLOCATION-FAILED");
         const auto capacity = f_.device->memoryStats().budgetCapacityBytes;
         for (const auto available : {512u, 511u}) {
-            auto pressure = f_.device->createBuffer({"NativeConsumerGpuBudget",
-                capacity - gpu - available,
-                ResourceUsage::StorageBuffer,
-                MemoryUsage::CpuToGpu,
-                ResourceState::ShaderRead});
+            auto pressure = f_.device
+                                ->createBuffer({"NativeConsumerGpuBudget",
+                                    capacity - gpu - available,
+                                    ResourceUsage::StorageBuffer,
+                                    MemoryUsage::CpuToGpu,
+                                    ResourceState::ShaderRead})
+                                .takeValue();
             assert(pressure);
             auto candidate = prepare();
             if (available == 512u)
@@ -192,8 +194,8 @@ public:
         assert(completion
             && core::SharedOwnerProjection::sameOwner(
                 completion, command->preparedCompletionState()));
-        completion->complete(true);
-        assert(!root->validate() && reservation->status() == Root::Reservation::Status::Cold);
+        assert(!completion->isComplete() && !root->validate()
+            && reservation->status() == Root::Reservation::Status::Cold);
         assert(!BindlessFaultSubmissionLease::acquire(
                    reservation->preparation()->issuance()->cold()->producer()->faultDomain(),
                    f_.diagnostic)
@@ -201,7 +203,6 @@ public:
             && !BindlessFaultSubmissionLease::acquire(
                 reservation->preparation()->issuance()->cold()->faultDomain(), f_.diagnostic)
                 .valid());
-        completion->reset();
         completion.reset();
         assert(!command->stats()->nativeDispatchEncoded
             && !command->stats()->nativeIndexedDrawEncoded

@@ -1,7 +1,7 @@
 #include "rhi/backends/metal/metal_texture_readback.h"
 
-#include "rhi/frontend/transfer_readback_borrowed_retirement.h"
-#include "rhi/frontend/transfer_readback_statistics.h"
+#include "rhi/frontend/transfer/transfer_readback_borrowed_retirement.h"
+#include "rhi/frontend/transfer/transfer_readback_statistics.h"
 
 #include <charconv>
 #include <limits>
@@ -135,13 +135,14 @@ bool MetalTextureReadback::scheduleImpl(rhi::CommandEncoder& commands,
     if (command->stats()->nativeCommandBufferFinished || command->recordingPoisoned())
         return fail("RHI-READBACK-COMMAND-NOT-RECORDING");
     Pending pending;
-    pending.buffer = device_.createBuffer({"MetalTextureReadback",
+    auto buffer = device_.createBuffer({"MetalTextureReadback",
         size,
         rhi::ResourceUsage::CopyDst,
         rhi::MemoryUsage::GpuToCpu,
         rhi::ResourceState::CopyDst});
-    if (!pending.buffer)
+    if (!buffer)
         return fail("RHI-READBACK-BUFFER-CREATE-FAILED");
+    pending.buffer = std::move(buffer).takeValue();
     pending.command = std::move(command);
     pending.label.assign(label.data(), label.size());
     pending.format = desc.format;
@@ -156,19 +157,19 @@ bool MetalTextureReadback::scheduleImpl(rhi::CommandEncoder& commands,
     auto transfer = commands.beginTransferPass({"MetalTextureReadback"});
     if (!transfer)
         return fail("RHI-READBACK-TRANSFER-BEGIN-FAILED");
-    auto copied = transfer->copyTextureToBuffer({texture.id(),
+    auto copied = transfer.value()->copyTextureToBuffer({texture.id(),
         pending.buffer->id(),
         range,
         0u,
         pending.pitch,
         pending.height,
         desc.extent});
-    const auto ended = transfer->end();
-    if (copied.success)
-        copied = ended;
-    if (!copied.success) {
-        pending.command->poisonRecording(copied.diagnostics);
-        diagnostic.assign(copied.diagnostics.data(), copied.diagnostics.size());
+    if (copied.ok())
+        copied = transfer.value()->end();
+    if (!copied.ok()) {
+        pending.command->poisonRecording(copied.status().diagnosticIdView());
+        diagnostic.assign(
+            copied.status().diagnosticIdView().data(), copied.status().diagnosticIdView().size());
         return false;
     }
     charged_ += pending.charge;

@@ -1,10 +1,10 @@
 #pragma once
 
 #include "core/io/memory_file_backend.h"
-#include "renderer/ui/ui_startup_bundle_resource.h"
 #include "resource/resource_graph_executor.h"
 #include "tests/fixtures/ui_atlas_pixels.h"
 #include "tests/fixtures/ui_font_fixture.h"
+#include "ui/presentation/ui_startup_bundle_resource.h"
 
 #include <cassert>
 #include <cstdio>

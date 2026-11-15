@@ -2,7 +2,7 @@
 #include "rhi/backends/webgpu/webgpu_native_command_payload_impl.h"
 #include "rhi/backends/webgpu/webgpu_transfer_copy_validation.h"
 #include "rhi/backends/webgpu/webgpu_upload_preparation.h"
-#include "rhi/frontend/transfer_upload_destination_validation.h"
+#include "rhi/semantics/transfer_upload_destination_validation.h"
 #include "texture_upload_packing_fixture.h"
 #include "webgpu_async_wait_fixture.h"
 #include "webgpu_error_scope_handoff_fixture.h"
@@ -490,7 +490,7 @@ private:
         using namespace rhi;
         using namespace rhi_webgpu;
         auto payload = original.resource().texture;
-        WebGpuNativeBufferPayload dummyBuffer;
+        WebGpuNativeBufferPayload dummyBuffer{arp::rhi::ResourceState::Undefined};
         WebGpuTransferResourceObservation dummy;
         const auto rejectId = "RHI-TEXTURE-CONTENT-EXCLUSIVE-USE";
         assert(std::string_view(WebGpuTransferCopyValidation::validate(
@@ -545,7 +545,8 @@ private:
             *original.texture(),
             viewDesc,
             {true, true},
-            original.registry());
+            original.registry())
+                        .takeValue();
         assert(view);
         original.registry()->registerTextureView(*view);
         auto arena = createWebGpuRhiDescriptorArena(
@@ -553,7 +554,7 @@ private:
         DescriptorSetDesc desc;
         desc.layout = {
             "exclusive sample", {{0u, DescriptorType::SampledTexture, ShaderStage::Compute}}};
-        auto set = arena->allocateDescriptorSet(desc);
+        auto set = arena->allocateDescriptorSet(desc).takeValue();
         assert(set);
         const auto revision = set->contentRevision();
         auto result = set->write(
@@ -565,7 +566,7 @@ private:
         tableDesc.stages = ShaderStage::Compute;
         tableDesc.type = DescriptorType::SampledTexture;
         tableDesc.capacity = 1u;
-        auto table = arena->allocateDescriptorTable(tableDesc);
+        auto table = arena->allocateDescriptorTable(tableDesc).takeValue();
         assert(table);
         result = table->write(
             {0u, DescriptorType::SampledTexture, view->id(), DescriptorResourceKind::TextureView});
@@ -575,22 +576,22 @@ private:
             "exclusive storage", {{0u, DescriptorType::StorageTexture, ShaderStage::Compute}}};
         storageDesc.layout.bindings[0].storageTextureFormat = original.texture()->desc().format;
         storageDesc.layout.bindings[0].textureViewDimensionConstrained = true;
-        auto storageSet = arena->allocateDescriptorSet(storageDesc);
+        auto storageSet = arena->allocateDescriptorSet(storageDesc).takeValue();
         assert(storageSet);
         const auto storageRevision = storageSet->contentRevision();
         result = storageSet->write(
             {0u, DescriptorType::StorageTexture, view->id(), DescriptorResourceKind::TextureView});
         assert(!result.success && result.diagnostics == rejectId
             && storageSet->contentRevision() == storageRevision);
-        auto group = core::makeShared<WebGpuNativeDescriptorGroupPayload>();
         WebGpuNativeDescriptorBindingPayload binding;
         binding.binding = desc.layout.bindings.front();
         binding.write = {
             0u, DescriptorType::SampledTexture, view->id(), DescriptorResourceKind::TextureView};
         binding.textureView = webGpuNativePayloadFor(*view);
-        group->bindings.push_back(binding);
+        auto group = core::makeShared<WebGpuNativeDescriptorGroupPayload>(
+            core::pmr::Vector<WebGpuNativeDescriptorBindingPayload>{binding});
         assert(std::string_view(group->ordinaryTextureAccessDiagnostic()) == rejectId);
-        assert(!createWebGpuNativeDescriptorGroupPayload(desc.layout, group->bindings));
+        assert(!createWebGpuNativeDescriptorGroupPayload(desc.layout, group->bindingPayloads()));
         auto storageBinding = binding;
         storageBinding.binding = storageDesc.layout.bindings[0];
         storageBinding.write.type = DescriptorType::StorageTexture;
@@ -609,8 +610,7 @@ private:
         barrier.before = ResourceState::CopyDst;
         barrier.after = ResourceState::CopySrc;
         result.success =
-            transitionWebGpuRhiTexture(*const_cast<GpuTexture*>(original.texture()), barrier)
-                .success;
+            transitionWebGpuRhiTexture(*const_cast<GpuTexture*>(original.texture()), barrier).ok();
         assert(!result.success && original.texture()->state() == ResourceState::CopyDst);
         assert(!stats->nativeCommandRecordCount && !stats->nativeTextureCopyRecordCount
             && !stats->nativeDescriptorBindRecordCount);

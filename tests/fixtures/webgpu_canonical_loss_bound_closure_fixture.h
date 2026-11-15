@@ -1,4 +1,6 @@
 #pragma once
+
+#include "rhi/frontend/resource/resource_loss_validation.h"
 #include "webgpu_canonical_native_closure_fixture.h"
 
 namespace arp::test {
@@ -20,13 +22,16 @@ public:
             assert(!Closure::prepareOriginalLossBound(
                 root, *context.device, budget, unissued, diagnostic));
             is(diagnostic, "RHI-ORIGINAL-DEVICE-LOSS-OBSERVATION-UNISSUED");
-            assert(!context.device->observeOriginalDeviceNativeLoss(diagnostic));
-            is(diagnostic, "RHI-ORIGINAL-DEVICE-LOSS-UNPREPARED");
+            const auto missing = context.device->observeOriginalDeviceNativeLoss();
+            assert(!missing);
+            is(missing.status().diagnosticId(), "RHI-ORIGINAL-DEVICE-LOSS-UNPREPARED");
             auto subscription = core::makeShared<core::CpuMemoryQuota>(65536u);
             const auto lowering =
                 rhi::OriginalDeviceNativeLossContract::lowering(context.device->backend());
-            is(context.device->prepareOriginalDeviceNativeLoss(
-                   {{1u, true, 1u, 1u, 65536u}, 1u}, subscription),
+            is(context.device
+                    ->prepareOriginalDeviceNativeLoss(
+                        {{1u, true, 1u, 1u, 65536u}, 1u}, subscription)
+                    .diagnosticId(),
                 lowering.diagnostic ? lowering.diagnostic
                                     : "RHI-ORIGINAL-DEVICE-LOSS-REGISTRY-ALREADY-PREPARED");
             assert(root->journalEmpty() && !root->validate());
@@ -55,15 +60,18 @@ public:
                 assert(foreign);
                 auto domain = core::makeShared<core::CpuMemoryQuota>(65536u),
                      subscription = core::makeShared<core::CpuMemoryQuota>(65536u);
-                assert(!foreign->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, 65536u}, domain));
-                assert(!foreign->prepareOriginalDeviceNativeLoss(
-                    {{1u, true, 1u, 1u, 65536u}, 1u}, subscription));
-                auto other = foreign->observeOriginalDeviceNativeLoss(diagnostic);
+                assert(foreign->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, 65536u}, domain)
+                        .ok());
+                assert(foreign
+                        ->prepareOriginalDeviceNativeLoss(
+                            {{1u, true, 1u, 1u, 65536u}, 1u}, subscription)
+                        .ok());
+                auto other = foreign->observeOriginalDeviceNativeLoss();
                 assert(other);
                 assert(!Closure::prepareOriginalLossBound(
-                    root, *context.device, budget, *other, diagnostic));
+                    root, *context.device, budget, other.value(), diagnostic));
                 is(diagnostic, "RHI-ORIGINAL-DEVICE-LOSS-OBSERVATION-FOREIGN");
-                other.reset();
+                static_cast<void>(std::move(other).takeValue());
                 foreign.reset();
                 assert(!domain->liveBytes() && !subscription->liveBytes());
                 auto closure = make();

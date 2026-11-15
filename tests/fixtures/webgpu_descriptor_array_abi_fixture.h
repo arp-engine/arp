@@ -1,5 +1,7 @@
 #pragma once
 #include "rhi/backends/webgpu/native_validation.h"
+#include "rhi/frontend/pipeline/pipeline_graphics_input.h"
+#include "rhi/frontend/pipeline/pipeline_single_entry_input.h"
 #include "rhi/gpu_pipeline.h"
 
 #include <cassert>
@@ -9,7 +11,7 @@
 #if defined(__EMSCRIPTEN__)
 #include "rhi/backends/webgpu/webgpu_backend_objects.h"
 #include "rhi/backends/webgpu/webgpu_pipeline_preparation.h"
-#include "rhi/frontend/bindless_shader_package.h"
+#include "rhi/frontend/bindless/bindless_shader_package.h"
 #include "webgpu_async_wait_fixture.h"
 #include "webgpu_ordinary_pipeline_fixture.h"
 #endif

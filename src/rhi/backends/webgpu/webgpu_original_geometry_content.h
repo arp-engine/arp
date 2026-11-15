@@ -1,6 +1,6 @@
 #pragma once
 #include "rhi/backends/webgpu/webgpu_transfer_retention.h"
-#include "rhi/frontend/command_geometry_content.h"
+#include "rhi/frontend/command/command_geometry_content.h"
 
 namespace arp::rhi {
 class OriginalCommandRecordingSeal;
@@ -47,6 +47,9 @@ public:
         const std::shared_ptr<const rhi::OriginalCommandRecordingSeal>&,
         const rhi::GpuBuffer::CommittedStateObservation&) noexcept;
     const char* validate() const noexcept;
+
+    static std::shared_ptr<const WebGpuOriginalGeometryContent> forPayload(
+        const std::shared_ptr<WebGpuNativeBufferPayload>&) noexcept;
 
     const std::shared_ptr<const Lease>& originalLease() const noexcept override { return lease_; }
 

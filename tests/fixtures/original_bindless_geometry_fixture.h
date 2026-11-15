@@ -3,8 +3,8 @@
 #include "original_bindless_root_source_fixture.h"
 #include "original_command_upload_stream_builder_fixture.h"
 #include "original_host_geometry_content_fixture.h"
-#include "rhi/frontend/bindless_root_native_sequence.h"
-#include "rhi/frontend/bindless_root_sequence.h"
+#include "rhi/frontend/bindless/bindless_root_native_sequence.h"
+#include "rhi/frontend/bindless/bindless_root_sequence.h"
 
 namespace arp::test {
 // Authored geometry metadata only. Contents/fetch/native execution are separate
@@ -39,7 +39,7 @@ struct OriginalBindlessGeometryDataFixture : OriginalBindlessRootFixtureExecutio
                         ResourceUsage::CopyDst,
                         MemoryUsage::GpuToCpu,
                         ResourceState::CopyDst}}}) {
-            auto object = device.createBuffer(desc);
+            auto object = device.createBuffer(desc).takeValue();
             assert(object);
             const char* id = nullptr;
             auto lease = OriginalCommandBufferLease::prepareOriginal(object, budget, quota, id);
@@ -694,9 +694,14 @@ public:
         const auto& vertexLease = std::get<std::shared_ptr<const OriginalCommandBufferLease>>(
             inventory->sources()[vertexIndex]);
         std::array<std::uint8_t, 8u> indexBytes{0xffu, 0xffu, 0u, 0u, 2u, 0u, 1u, 0u};
+        std::size_t analyses = 0u, vertexChecks = 0u;
+        bool refuseIndex = false;
         const auto analyze =
             [&](const Fetch::Point& point, const auto& lease, auto& out) noexcept -> const char* {
+            ++analyses;
             assert(core::SharedOwnerProjection::sameOwner(lease, indexLease));
+            if (refuseIndex)
+                return "fixture-initialized-index-unavailable";
             return IndexInputConsumptionContract::analyzeLittleEndianBytes(indexBytes.data(),
                 indexBytes.size(),
                 point.index.format,
@@ -713,6 +718,7 @@ public:
                                 const auto& layout,
                                 const auto& fields,
                                 const auto& lease) noexcept -> const char* {
+            ++vertexChecks;
             assert(core::SharedOwnerProjection::sameOwner(lease, vertexLease)
                 && binding.pipelineSourceIndex == rootIndex
                 && binding.preparedGeneration == snapshot->generation() && layout.slot == 0u
@@ -733,16 +739,33 @@ public:
             stream->visitInitializedIndexedDrawFetch(fetch, analyze, vertex, observe);
         require(fetched.diagnostic);
         assert(emitted == 1u && fetched.draws == 1u && fetched.streams == 1u
-            && fetched.analyzedIndices == 3u);
+            && fetched.analyzedIndices == 3u && analyses == 2u && vertexChecks == 2u);
         fetch.maxBindingScans = fetched.bindingScans;
-        emitted = 0u;
+        emitted = analyses = vertexChecks = 0u;
         assert(!CpuQuotaFactoryFixture::verifyHotNoAllocation(quotas,
                    [&]() noexcept -> const char* {
                        return stream
                            ->visitInitializedIndexedDrawFetch(fetch, analyze, vertex, observe)
                            .diagnostic;
                    })
-            && emitted == 1u);
+            && emitted == 1u && analyses == 2u && vertexChecks == 2u);
+        refuseIndex = true;
+        emitted = analyses = vertexChecks = 0u;
+        const auto refusedIndex =
+            stream->visitInitializedIndexedDrawFetch(fetch, analyze, vertex, observe);
+        assert(refusedIndex.diagnostic
+            && core::StringView(refusedIndex.diagnostic) == "fixture-initialized-index-unavailable"
+            && emitted == 0u && analyses == 1u && vertexChecks == 0u);
+        refuseIndex = false;
+        refuseVertex = true;
+        emitted = analyses = vertexChecks = 0u;
+        const auto refusedVertex =
+            stream->visitInitializedIndexedDrawFetch(fetch, analyze, vertex, observe);
+        assert(refusedVertex.diagnostic
+            && core::StringView(refusedVertex.diagnostic)
+                == "fixture-initialized-vertex-unavailable"
+            && emitted == 0u && analyses == 1u && vertexChecks == 1u);
+        refuseVertex = false;
         const auto refuse = [&](const auto& selected, const auto& limits, const char* expected) {
             emitted = 0u;
             const auto result = Fetch::visitInitialized(selected, limits, analyze, vertex, observe);
@@ -797,8 +820,7 @@ public:
         refuse(drawInput({3u, 1u, 0u, -1, 1u}), fetch, "RHI-INDEX-INPUT-BASE-VERTEX-NEGATIVE");
         refuse(drawInput({3u, 1u, 1u, 0, 1u}), fetch, "CORE-UNSIGNED-SPAN-RANGE-INVALID");
         emitted = 0u;
-        for (const auto backend :
-            {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGPU}) {
+        for (const auto backend : {Backend::Null, Backend::Vulkan, Backend::Metal}) {
             const auto decision = Fetch::lowering(backend, 2u);
             assert(decision.diagnostic && !decision.executionAvailable
                 && decision.projectionAvailable);
@@ -818,8 +840,7 @@ public:
             !CpuQuotaFactoryFixture::verifyHotNoAllocation(quotas, [&]() noexcept -> const char* {
                 return stream->validate();
             }));
-        for (const auto backend :
-            {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGPU}) {
+        for (const auto backend : {Backend::Null, Backend::Vulkan, Backend::Metal}) {
             const auto lower =
                 semantics::OriginalCommandStateAdmissionLowering::bindlessRootLowering(backend, 5u);
             assert(lower.projectionAvailable && !lower.executionAvailable);

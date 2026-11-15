@@ -4,7 +4,6 @@
 #include "renderer/render_frame.h"
 
 #include <stdexcept>
-#include <string>
 #include <utility>
 
 namespace arp::renderer {
@@ -51,56 +50,6 @@ render_graph::PassBuilder& writeDepthAttachment(render_graph::PassBuilder& pass,
 }
 
 } // namespace
-
-RenderPipelineBuilder::RenderPipelineBuilder(render_graph::FrameGraph& graph,
-    render_graph::TextureHandle backbuffer,
-    RenderPipelineDesc desc)
-    : graph_(graph), backbuffer_(backbuffer), desc_(std::move(desc))
-{}
-
-render_graph::FrameGraph& RenderPipelineBuilder::graph()
-{
-    return graph_;
-}
-
-render_graph::TextureHandle RenderPipelineBuilder::backbuffer() const
-{
-    return backbuffer_;
-}
-
-const RenderPipelineDesc& RenderPipelineBuilder::desc() const
-{
-    return desc_;
-}
-
-render_graph::TextureHandle RenderPipelineBuilder::createTransientColor(
-    const std::pmr::string& name)
-{
-    return graph_.createTransientTexture(rhi::TextureDesc{
-        name,
-        {desc_.extent.width, desc_.extent.height, 1u},
-        desc_.colorFormat,
-        rhi::TextureUsage::RenderAttachment | rhi::TextureUsage::Sampled,
-        rhi::MemoryUsage::Transient,
-        rhi::ResourceState::ColorAttachment,
-        1,
-    });
-}
-
-void RenderPipelineBuilder::addGraphicsPass(const std::pmr::string& name,
-    const std::pmr::vector<RenderTargetRead>& reads,
-    const std::pmr::vector<RenderTargetWrite>& writes,
-    ExecuteCallback callback)
-{
-    auto pass = graph_.addPass(name);
-    for (const auto& read : reads) {
-        pass.read(read.texture, read.state);
-    }
-    for (const auto& write : writes) {
-        pass.write(write.texture, write.state);
-    }
-    pass.execute(std::move(callback));
-}
 
 RendererResult RenderPipeline::recordGraph(render_graph::RenderContext&, RenderPipelineContext&)
 {
@@ -165,9 +114,9 @@ RendererResult RenderPipeline::composeGraph(render_graph::FrameGraph& graph,
             };
             const auto recorded = recordGraph(graphContext, pipelineContext);
             if (!recorded.success) {
-                std::string message = "Custom graph scene pass failed: ";
+                core::pmr::String message = "Custom graph scene pass failed: ";
                 message += recorded.diagnostics.c_str();
-                throw std::runtime_error(message);
+                throw std::runtime_error(message.c_str());
             }
         });
     }

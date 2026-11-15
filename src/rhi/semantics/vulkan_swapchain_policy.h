@@ -1,7 +1,7 @@
 #pragma once
 
 #include "core/memory/cpu_allocator.h"
-#include "rhi/gpu_swapchain.h"
+#include "rhi/frontend/model/presentation_types.h"
 
 #include <algorithm>
 #include <cstdint>

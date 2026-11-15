@@ -1,8 +1,8 @@
 #pragma once
 
 #include "cpu_quota_factory_fixture.h"
-#include "rhi/frontend/command_model.h"
-#include "rhi/frontend/transfer_readback_input.h"
+#include "rhi/frontend/model/command_model.h"
+#include "rhi/frontend/transfer/transfer_readback_input.h"
 #include "rhi/gpu_device.h"
 #include "rhi/semantics/command_lowering.h"
 
@@ -28,13 +28,13 @@ public:
         physical.format = rhi::TextureFormat::Rgba8Unorm;
         physical.usage = rhi::TextureUsage::CopySrc;
         physical.mipLevelCount = 2u;
-        auto texture = device.createTexture(physical);
+        auto texture = device.createTexture(physical).takeValue();
         assert(texture);
         const auto* original = texture.get();
         rhi::BufferDesc buffer;
         buffer.sizeBytes = 768u;
         buffer.usage = rhi::ResourceUsage::CopyDst;
-        auto destination = device.createBuffer(buffer);
+        auto destination = device.createBuffer(buffer).takeValue();
         assert(destination);
         rhi::ReadbackTextureDesc desc;
         desc.sourceResource = texture->id();

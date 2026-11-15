@@ -1,7 +1,7 @@
 #pragma once
 
 #include "rhi/backends/metal/metal_graphics_preparation.h"
-#include "rhi/frontend/command_draw_validation.h"
+#include "rhi/frontend/command/command_draw_validation.h"
 #include "shader/fragment_atomic_write_proof.h"
 
 namespace arp::rhi_metal {

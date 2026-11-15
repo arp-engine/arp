@@ -11,7 +11,7 @@ void fail(
     AotCliPreparedSources& result, core::StringView message, const std::filesystem::path& file = {})
 {
     result.sources.reset();
-    result.loaded.error.code = scriptvm::ScriptDiagnosticCode::AotArtifactInvalid;
+    result.loaded.error.code = script::ScriptDiagnosticCode::AotArtifactInvalid;
     result.loaded.error.message = message;
     result.loaded.error.file = core::FilePath::utf8(file);
 }
@@ -20,10 +20,10 @@ void fail(
 core::UniquePtr<AotCliPreparedSources> AotCliSourcePreparation::load(
     const std::filesystem::path& manifest,
     std::uint64_t manifestBytes,
-    scriptvm::ScriptSourceBudget budget)
+    script::ScriptSourceBudget budget)
 {
     using namespace core::io;
-    using scriptvm::ScriptSourceSnapshot;
+    using script::ScriptSourceSnapshot;
     auto result = core::makeUnique<AotCliPreparedSources>();
     if (!ScriptSourceSnapshot::validBudget(budget)
         || !ScriptSourceSnapshot::validBudget({1, manifestBytes, manifestBytes, manifestBytes})
@@ -46,7 +46,7 @@ core::UniquePtr<AotCliPreparedSources> AotCliSourcePreparation::load(
         request.path = core::FilePath::utf8(std::filesystem::absolute(manifest).lexically_normal());
         request.maxBytes = manifestBytes;
         result->loaded =
-            scriptvm::ScriptAotPackageBuilder::load(request, files.read(request), manifestBytes);
+            script::ScriptAotPackageBuilder::load(request, files.read(request), manifestBytes);
         if (result->loaded.ok()) {
             if (result->loaded.package.modules.size() > budget.maxFiles)
                 fail(*result, "ARP-SCRIPT-SOURCE-BUDGET");

@@ -1,370 +1,478 @@
 #pragma once
+#include "resource_identity_contract.h"
+#include "rhi/frontend/model/command_indirect_commands.h"
+#include "rhi/frontend/pipeline/pipeline_state_copy.h"
+#include "tests/fixtures/conformance_clear_fixture.h"
+#include "tests/fixtures/conformance_graph_recorder.h"
 
-#include "conformance_native_frame_lease.h"
-#include "core/diagnostics/diagnostic_error.h"
-#include "renderer/render_graph/conformance_sampled_recorder.h"
-#include "rhi/frontend/command_encoder_base.h"
-#include "rhi/gpu_device.h"
-
+#include <array>
 #include <cassert>
 #include <cstdio>
-#include <cstring>
+#include <utility>
+
+#if defined(__EMSCRIPTEN__)
+#include "rhi/backends/webgpu/webgpu_backend_objects.h"
+#include "rhi/backends/webgpu/webgpu_device.h"
+#include "rhi/backends/webgpu/webgpu_native_payloads.h"
+#include "rhi/frontend/model/command_indirect_commands.h"
+#endif
 
 namespace arp::tests {
+// Real production gates only. Authored colors, exact draw counts and cloned
+// same-device objects are workload expectations, never backend authority.
 class ConformanceSampledNativeNegatives final {
-    using FrameLease = ConformanceNativeFrameLease;
-
 public:
+    static rhi::CommandEncoderDesc profile(const rhi::GpuDevice& device)
+    {
+        rhi::CommandEncoderDesc desc{"ConformanceSampled.Production"};
+        desc.maxVertexBufferSlots = 4u; // Explicit authored slot 3.
+        if (device.backend() == rhi::Backend::WebGPU)
+            desc.prototypeBatch = rhi::PrototypeCommandBatchBudget{
+                3u, true, 128u, 4u * 1024u * 1024u, 4u * 1024u * 1024u, 5000000000u};
+        else {
+            // Three input buffers, optional indirect buffer, two source textures/views,
+            // sampler, color target, pipeline and descriptor encoding.
+            desc.maxResourceOwners = 3u + 1u + 2u * 2u + 1u + 1u + 1u + 1u;
+            desc.maxIndexContentObservations = 1u;
+            desc.maxIndexContentMetadataBytes =
+                rhi::CommandEncoderDesc::indexContentMetadataBytesRequired(1u);
+        }
+        return desc;
+    }
+
     static void verify(rhi::GpuDevice& device,
         rhi::Swapchain& surface,
-        core::StringView yaml,
+        const rhi::ConformanceSampledWorkload& workload,
         const rhi::RenderPipelineDesc& state,
-        const std::shared_ptr<const shader::GraphicsShaderModuleArtifact>& artifact,
-        rhi::ConformanceSampledArtifactBudget artifacts = {},
         void (*advance)() = nullptr,
+        void (*beforeTimeout)() = nullptr,
         void (*acceptedTimeout)() = nullptr,
         bool timeoutOnly = false)
     {
         using namespace rhi;
-        core::pmr::String authored(yaml.data(), yaml.size(), &core::defaultCpuMemoryResource());
-        // Exercise genuine explicit Uint16 geometry in the first acquired frame.
-        const auto indexed = authored.find("indexed: false");
-        assert(indexed != core::pmr::String::npos);
-        authored.replace(indexed, std::strlen("indexed: false"), "indexed: true");
-        auto sharedAcquired = advance ? AcquiredFrame{} : surface.acquireNextFrame();
-        assert(advance || sharedAcquired.success);
-        auto sharedTarget =
-            advance ? AcquiredSwapchainImage{} : surface.acquiredImage(sharedAcquired);
-        assert(advance || (sharedTarget.success && sharedTarget.texture));
-        // The accepted deadline case presents this one acquisition; run it last.
-        for (const int fault : {0,
-                 1,
-                 2,
-                 3,
-                 4,
-                 5,
-                 6,
-                 7,
-                 8,
-                 9,
-                 10,
-                 11,
-                 12,
-                 13,
-                 14,
-                 15,
-                 16,
-                 17,
-                 18,
-                 19,
-                 21,
-                 22,
-                 23,
-                 20}) {
-            if (timeoutOnly && fault != 20)
-                continue;
-            FrameLease lease;
-            lease.advance = advance;
-            const auto& acquired = advance ? lease.acquired : sharedAcquired;
-            auto& target = advance ? lease.target : sharedTarget;
-            constexpr std::uint64_t metadata = 4 * 1024 * 1024;
-            const char* id = nullptr;
-            auto workload = ConformanceSampledWorkload::parse(authored, {16384, 4096, 3, 4}, id);
-            assert(workload && !id);
-            const auto& frame = workload->frames()[0];
-            const auto& input = frame;
-            auto quota = core::makeShared<core::CpuMemoryQuota>(metadata);
-            lease.quota = quota;
-            ConformanceSampledExecutionRequest request{
-                {{1, 3, true, 49152, metadata}, 1048576, 5000000000}, 1048576};
-            request.artifacts = artifacts;
-            if (fault == 0)
-                request.maxNativeInputBufferBytes = 0;
-            if (fault == 1)
-                request.maxNativeInputBufferBytes = 1;
-            if (fault == 20)
-                request.execution.completionTimeoutNanoseconds = 1;
-            const auto before = device.queue().submitCount();
-            auto execution =
-                device.createConformanceSampledExecution(std::move(workload), request, quota, id);
-            if (fault == 0) {
-                assert(!execution && id);
-                std::fprintf(stderr, "[sampled-negative-%d] input budget rejected\n", fault);
-                continue;
+        const auto& input = workload.frames()[0];
+        // A shader declaration cannot be omitted at a public pipeline factory.
+        if (!timeoutOnly) {
+            auto incomplete = RenderPipelineStateCopy::copy(state);
+            incomplete.shaderPackage = nullptr;
+            assert(!device.createRenderPipeline(incomplete));
+            // The factory owns its diagnostic, including quota exhaustion.
+            SamplerDesc samplerDesc{"Sampled.QuotaFailure"};
+            auto retained = Status::success();
+            {
+                auto quota = core::makeShared<core::CpuMemoryQuota>(1u);
+                core::CpuMemoryQuotaScope scope(quota);
+                auto rejected = device.createSampler(samplerDesc);
+                assert(!rejected);
+                retained = rejected.status();
             }
-            assert(execution && !id);
+            assert(retained.diagnosticIdView() == "RHI-ORIGINAL-REGISTRATION-ALLOCATION");
+            std::puts("sampledProductionFactoryNegatives: missingShader ownedAllocationDiagnostic");
+        }
+        // One accepted command also exercises legal fresh same-device resources
+        // and redundant pipeline binds/draws. Neither needs an issuer identity.
+        for (const int fault : {0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 5}) {
+            if (timeoutOnly && fault != 5)
+                continue;
+            if (fault == 5 && !beforeTimeout)
+                continue; // Native Vulkan has no Prototype deadline profile.
+            if (fault == 4 && device.backend() != Backend::WebGPU)
+                continue;
             auto definition = RenderPipelineStateCopy::copy(state);
-            if (fault == 3)
-                definition.cullMode = CullMode::Back;
-            auto pipeline =
-                execution->preparePipeline(definition, fault == 2 ? nullptr : artifact, id);
-            if (fault == 2 || fault == 3) {
-                assert(!pipeline && id && device.queue().submitCount() == before);
-                std::fprintf(
-                    stderr, "[sampled-negative-%d] artifact/pipeline rejected: %s\n", fault, id);
-                continue;
+            if (fault == 8) {
+                const auto incompatible =
+                    effectiveColorTargetAt(definition, 0u).format == TextureFormat::Bgra8Unorm
+                    ? TextureFormat::Rgba8Unorm
+                    : TextureFormat::Bgra8Unorm;
+                definition.colorFormat = incompatible;
+                if (!definition.colorTargets.empty())
+                    definition.colorTargets[0].format = incompatible;
             }
-            if (!pipeline || id)
-                std::printf(
-                    "sampled-negative-%d pipeline diagnostic=%s\n", fault, id ? id : "missing");
-            assert(pipeline && !id);
-            auto vertices = execution->prepareInput(ConformanceSampledInput::Vertices, 0, id);
-            if (fault == 1) {
-                assert(!vertices && id && device.queue().submitCount() == before);
-                std::fprintf(
-                    stderr, "[sampled-negative-%d] native allocation budget rejected\n", fault);
-                continue;
+            auto pipelineCreation = device.createRenderPipeline(definition);
+            pipelineCreation.status().requireSuccess();
+            auto pipeline = std::move(pipelineCreation).takeValue();
+            const std::array<std::uint16_t, 4> indexUpload{
+                workload.indices()[0], workload.indices()[1], workload.indices()[2], 0u};
+            auto vertices = device
+                                .createBuffer({"Sampled.Vertices",
+                                    sizeof(workload.vertices()),
+                                    ResourceUsage::VertexBuffer | ResourceUsage::CopyDst,
+                                    MemoryUsage::CpuToGpu,
+                                    ResourceState::ShaderRead})
+                                .takeValue();
+            auto indices = device
+                               .createBuffer({"Sampled.Indices",
+                                   sizeof(indexUpload),
+                                   ResourceUsage::IndexBuffer | ResourceUsage::CopyDst,
+                                   MemoryUsage::CpuToGpu,
+                                   ResourceState::ShaderRead})
+                               .takeValue();
+            auto uniform = device
+                               .createBuffer({"Sampled.Uniforms",
+                                   sizeof(input.uniforms),
+                                   ResourceUsage::UniformBuffer | ResourceUsage::CopyDst,
+                                   MemoryUsage::CpuToGpu,
+                                   ResourceState::ShaderRead})
+                               .takeValue();
+            device.writeBuffer(*vertices, workload.vertices().data(), sizeof(workload.vertices()))
+                .requireSuccess();
+            device
+                .writeIndexBuffer(*indices,
+                    indexUpload.data(),
+                    sizeof(indexUpload),
+                    IndexFormat::Uint16,
+                    indexUpload.size())
+                .requireSuccess();
+            device.writeBuffer(*uniform, input.uniforms.data(), sizeof(input.uniforms))
+                .requireSuccess();
+            core::UniquePtr<GpuBuffer> indirectArgs;
+            if (fault == 0 && device.backend() == Backend::Vulkan) {
+                const std::array<DrawIndexedIndirectCommand, 2u> records{
+                    DrawIndexedIndirectCommand{3u, 1u, 0u, 0, 0u},
+                    DrawIndexedIndirectCommand{3u, 1u, 0u, 0, 0u}};
+                indirectArgs = device
+                                   .createBuffer({"Sampled.IndirectAdmission",
+                                       sizeof(records),
+                                       ResourceUsage::IndirectBuffer,
+                                       MemoryUsage::CpuToGpu,
+                                       ResourceState::ShaderRead})
+                                   .takeValue();
+                device.writeBuffer(*indirectArgs, records.data(), sizeof(records)).requireSuccess();
             }
-            auto indices = execution->prepareInput(ConformanceSampledInput::Indices, 0, id);
-            auto uniform = execution->prepareInput(ConformanceSampledInput::Uniforms, 0, id);
-            auto sampler = execution->prepareSampler(id);
-            assert(vertices && indices && uniform && sampler && !id);
-            const auto clone = [&](const std::shared_ptr<GpuBuffer>& original,
-                                   const void* bytes,
-                                   std::size_t size) {
-                auto copy = core::shareUnique(device.createBuffer(original->desc()));
-                core::ByteBuffer padded(
-                    copy->desc().sizeBytes, 0, &core::defaultCpuMemoryResource());
-                assert(size <= padded.size());
-                std::memcpy(padded.data(), bytes, size);
-                assert(copy && device.writeBuffer(*copy, padded.data(), padded.size()).success);
-                copy->sealWrites();
-                return copy;
-            };
-            const auto parsed =
-                ConformanceSampledWorkload::parse(authored, {16384, 4096, 3, 4}, id);
-            if (fault == 4)
-                vertices = clone(vertices, parsed->vertices().data(), sizeof(parsed->vertices()));
-            if (fault == 5)
-                uniform = clone(uniform, input.uniforms.data(), sizeof(input.uniforms));
-            if (fault == 6)
-                indices = clone(indices, parsed->indices().data(), sizeof(parsed->indices()));
-            if (fault == 17) {
-                auto incompatible = RenderPipelineStateCopy::copy(state);
-                incompatible.colorFormat = state.colorFormat == TextureFormat::Rgba8Unorm
-                    ? TextureFormat::Bgra8Unorm
-                    : TextureFormat::Rgba8Unorm;
-                incompatible.colorTargets[0].format = incompatible.colorFormat;
-                pipeline = execution->preparePipeline(incompatible, artifact, id);
-                assert(pipeline && !id);
-            }
-            core::UniquePtr<OriginalConformanceSampledExecution> foreign;
-            if (fault == 7) {
-                if (advance) {
-                    auto foreignQuota = core::makeShared<core::CpuMemoryQuota>(metadata);
-                    foreign = device.createConformanceSampledExecution(
-                        ConformanceSampledWorkload::parse(authored, {16384, 4096, 3, 4}, id),
-                        request,
-                        foreignQuota,
-                        id);
-                    assert(foreign);
-                    pipeline = foreign->preparePipeline(state, artifact, id);
-                } else
-                    pipeline = core::shareUnique(device.createRenderPipeline(state));
-                assert(pipeline);
-            }
-            if (fault == 8)
-                sampler = core::shareUnique(device.createSampler(sampler->desc()));
+            auto sampler = device
+                               .createSampler({"Sampled.NearestClamp",
+                                   SamplerFilter::Nearest,
+                                   SamplerFilter::Nearest,
+                                   SamplerAddressMode::ClampToEdge,
+                                   SamplerAddressMode::ClampToEdge,
+                                   SamplerAddressMode::ClampToEdge,
+                                   CompareOp::Never,
+                                   SamplerMipFilter::None,
+                                   0})
+                               .takeValue();
             std::array<core::UniquePtr<GpuTexture>, 2> sources;
             std::array<core::UniquePtr<GpuTextureView>, 2> views;
-            for (std::size_t t = 0; t < 2; ++t) {
-                sources[t] = device.createTexture({"Conformance.Negative.Source",
-                    {input.extent.width, input.extent.height, 1},
-                    TextureFormat::Rgba8Unorm,
-                    TextureUsage::RenderAttachment | TextureUsage::Sampled,
-                    MemoryUsage::GpuOnly,
-                    ResourceState::Undefined});
+            for (std::size_t i = 0; i < sources.size(); ++i) {
+                sources[i] = device
+                                 .createTexture({"Sampled.Source",
+                                     {input.extent.width, input.extent.height, 1u},
+                                     TextureFormat::Rgba8Unorm,
+                                     TextureUsage::RenderAttachment | TextureUsage::Sampled,
+                                     MemoryUsage::GpuOnly,
+                                     ResourceState::Undefined})
+                                 .takeValue();
                 TextureViewDesc view;
                 view.format = TextureFormat::Rgba8Unorm;
                 view.usage = TextureUsage::Sampled;
-                views[t] = device.createTextureView(*sources[t], view);
-                assert(sources[t] && views[t]);
+                views[i] = device.createTextureView(*sources[i], view).takeValue();
             }
-            auto arena = device.createDescriptorArena({"Conformance.Negative", 1, 5});
+            auto arena = device.createDescriptorArena({"Sampled.Descriptors", 1u, 5u}).takeValue();
             DescriptorSetDesc set;
-            set.layout = pipeline->layout()->desc().descriptorLayouts[0];
-            auto descriptors = arena->allocateDescriptorSet(set);
+            set.layout = state.layout->desc().descriptorLayouts[0];
+            auto descriptors = arena->allocateDescriptorSet(set).takeValue();
             assert(descriptors
-                && descriptors
                     ->write({0,
                         DescriptorType::UniformBuffer,
                         uniform->id(),
                         DescriptorResourceKind::Buffer})
                     .success);
-            for (std::uint32_t t = 0; t < 2; ++t) {
+            for (std::uint32_t i = 0; i < sources.size(); ++i) {
                 assert(descriptors
-                        ->write({1 + t * 2,
+                        ->write({1u + i * 2u,
                             DescriptorType::SampledTexture,
-                            views[fault == 12 ? 1 - t : t]->id(),
+                            views[i]->id(),
                             DescriptorResourceKind::TextureView})
                         .success);
                 assert(descriptors
-                        ->write({2 + t * 2,
+                        ->write({2u + i * 2u,
                             DescriptorType::Sampler,
                             sampler->id(),
                             DescriptorResourceKind::Sampler})
                         .success);
             }
-            // Canvas textures expire at the next browser rendering update.
-            // Finish every cold asynchronous creation before acquiring it.
+            // Finish cold asynchronous factories before acquiring a canvas lease.
             if (advance)
-                lease.acquire(surface);
-            auto encoder = execution->prepare({}, *target.texture, id);
-            assert(encoder && !id);
-            if (fault == 19) {
-                execution.reset();
-                const auto stopped = encoder->transition(
-                    *sources[0], ResourceState::Undefined, ResourceState::ColorAttachment);
-                assert(!stopped.success && device.queue().submitCount() == before);
-                std::fprintf(stderr,
-                    "[sampled-negative-19] issuer retirement rejected under retained encoder\n");
+                advance();
+            const auto acquired = surface.acquireNextFrame();
+            assert(acquired.success);
+            auto target = surface.acquiredImage(acquired);
+            assert(target.success && target.texture);
+            auto desc = profile(device);
+            if (fault == 4)
+                desc.prototypeBatch->contractVersion = 0u;
+            if (fault == 5) {
+                desc.prototypeBatch->timeoutNanoseconds = 1u;
+                beforeTimeout();
+            }
+            const auto before = device.queue().submitCount();
+            auto encoderCreation = device.createCommandEncoder(desc);
+            if (fault == 4) {
+                assert(!encoderCreation
+                    && encoderCreation.status().diagnosticIdView() == "RHI-PROTOTYPE-BATCH-VERSION"
+                    && device.queue().submitCount() == before);
+                ConformanceClearFixture::completeAcquiredFrame(device,
+                    surface,
+                    acquired,
+                    *target.texture,
+                    {input.extent, input.sourceA},
+                    profile(device));
                 continue;
             }
+            encoderCreation.status().requireSuccess();
+            auto encoder = std::move(encoderCreation).takeValue();
+#if defined(__EMSCRIPTEN__)
+            const auto encodingBefore = rhi_webgpu::inspectWebGpuRhiNativeCommandStats(device);
+#endif
             bool rejected = false;
             try {
-                if (fault == 14) {
-                    assert(!encoder->beginComputePass({}));
-                    rejected = true;
-                } else {
-                    for (std::size_t t = 0; t < 2; ++t) {
-                        core::requireSuccessfulResult(encoder->transition(*sources[t],
-                                                          ResourceState::Undefined,
-                                                          ResourceState::ColorAttachment),
-                            "NEGATIVE-SOURCE-BARRIER");
-                        RenderPassDesc pass;
-                        RenderPassColorAttachmentDesc color;
-                        color.target = sources[t]->id();
-                        color.format = TextureFormat::Rgba8Unorm;
-                        color.loadOp = LoadOp::Clear;
-                        color.storeOp = StoreOp::Store;
-                        color.clearColor =
-                            ConformanceClearFrame{input.extent, t ? input.sourceB : input.sourceA}
-                                .clearColor();
-                        pass.colorAttachments.push_back(color);
-                        auto render = encoder->beginRenderPass(pass);
-                        if (!render)
-                            throw core::DiagnosticError("NEGATIVE-SOURCE-PASS");
-                        core::requireSuccessfulResult(render->end(), "NEGATIVE-SOURCE-END");
-                    }
-                    for (const auto& texture : sources) {
-                        auto barrier = makeInferredResourceBarrier(texture->id(),
-                            defaultTextureSubresourceRange(texture->desc()),
-                            ResourceState::ColorAttachment,
-                            ResourceState::ShaderRead);
-                        if (fault == 21)
-                            barrier.destinationStages = PipelineStage::ComputeShader;
-                        core::requireSuccessfulResult(
-                            encoder->transition(*texture, barrier), "NEGATIVE-SAMPLE-BARRIER");
-                    }
-                    core::requireSuccessfulResult(encoder->transition(*target.texture,
-                                                      target.texture->state(),
-                                                      ResourceState::ColorAttachment),
-                        "NEGATIVE-TARGET-BARRIER");
-                    RenderPassDesc pass;
-                    RenderPassColorAttachmentDesc color;
-                    color.target = target.texture->id();
-                    color.format = target.texture->desc().format;
-                    color.loadOp = LoadOp::Clear;
-                    color.storeOp = StoreOp::Store;
-                    color.clearColor = {0, 0, 0, 1};
-                    pass.colorAttachments.push_back(color);
-                    auto render = encoder->beginRenderPass(pass);
-                    if (!render)
-                        throw core::DiagnosticError("NEGATIVE-OUTPUT-PASS");
-                    core::requireSuccessfulResult(
-                        render->setPipeline(*pipeline), "NEGATIVE-PIPELINE");
-                    if (fault == 22)
-                        core::requireSuccessfulResult(
-                            render->setPipeline(*pipeline), "NEGATIVE-DUPLICATE-PIPELINE");
-                    core::requireSuccessfulResult(
-                        render->setViewport({0,
-                            0,
-                            float(input.extent.width - (fault == 10 ? 1 : 0)),
-                            float(input.extent.height),
-                            0,
-                            1}),
-                        "NEGATIVE-VIEWPORT");
-                    core::requireSuccessfulResult(render->setScissor({0,
-                                                      0,
-                                                      input.extent.width - (fault == 18 ? 1 : 0),
-                                                      input.extent.height}),
-                        "NEGATIVE-SCISSOR");
-                    core::requireSuccessfulResult(
-                        render->bindVertexBuffer(3, *vertices), "NEGATIVE-VERTEX");
-                    core::requireSuccessfulResult(
-                        render->bindIndexBuffer(
-                            *indices, fault == 16 ? IndexFormat::Uint32 : IndexFormat::Uint16),
-                        "NEGATIVE-INDEX");
-                    core::requireSuccessfulResult(
-                        render->bindDescriptorSet(0, *descriptors), "NEGATIVE-DESCRIPTOR");
-                    auto push = input.draws[0].push;
-                    if (fault == 9)
-                        push[0] += 1;
-                    core::requireSuccessfulResult(
-                        render->pushConstants(ShaderStage::Vertex | ShaderStage::Fragment,
-                            0,
-                            sizeof(push),
-                            push.data()),
-                        "NEGATIVE-PUSH");
-                    core::requireSuccessfulResult(
-                        render->drawIndexed(fault == 11 ? 2 : 3, 1, 0, 0, 0), "NEGATIVE-DRAW");
-                    if (fault == 23)
-                        core::requireSuccessfulResult(
-                            render->drawIndexed(3, 1, 0, 0, 0), "NEGATIVE-EXTRA-DRAW");
-                    core::requireSuccessfulResult(render->end(), "NEGATIVE-END");
-                    if (fault != 15)
-                        core::requireSuccessfulResult(encoder->transition(*target.texture,
-                                                          ResourceState::ColorAttachment,
-                                                          ResourceState::Present),
-                            "NEGATIVE-PRESENT-BARRIER");
+                for (std::size_t i = 0; i < sources.size(); ++i) {
+                    encoder
+                        ->transition(
+                            *sources[i], ResourceState::Undefined, ResourceState::ColorAttachment)
+                        .status()
+                        .requireSuccess();
+                    auto pass =
+                        encoder
+                            ->beginRenderPass(ConformanceClearFixture::passDescription(
+                                *sources[i], {input.extent, i ? input.sourceB : input.sourceA}))
+                            .takeValue();
+                    pass->end().status().requireSuccess();
+                    encoder
+                        ->transition(
+                            *sources[i], ResourceState::ColorAttachment, ResourceState::ShaderRead)
+                        .status()
+                        .requireSuccess();
                 }
-            } catch (const core::DiagnosticError& error) {
-                rejected = true;
-                std::fprintf(stderr, "[sampled-negative-%d] %s\n", fault, error.what());
-            }
-            auto command = encoder->finish();
-            if (command) {
-                const auto result = fault == 13 ? device.queue().submit(*command)
-                                                : execution->submit(*command, nullptr);
-                if (fault == 20) {
-                    std::printf("sampledAcceptedTimeout success=%d accepted=%d diagnostic=%s\n",
-                        result.success,
-                        result.hasAcceptedWork(),
-                        result.diagnostics.c_str());
-                    assert(!result.success && result.hasAcceptedWork()
-                        && (advance || device.queue().submitCount() == before + 1));
-                    if (advance) {
-                        assert(result.diagnostics == "RHI-CONFORMANCE-CLEAR-NATIVE-DEADLINE");
-                        assert(!surface.discardFrame(acquired).success);
-                        command.reset();
-                        encoder.reset();
-                        execution.reset();
-                        assert(quota->liveBytes());
-                        if (acceptedTimeout)
-                            acceptedTimeout();
-                        std::fprintf(stderr,
-                            "[sampled-negative-%d] accepted GPU work retained, real callback drain required\n",
-                            fault);
-                        continue;
-                    }
-                    device.waitIdle();
-                    assert(surface.present(acquired).success);
-                    assert(execution->finalizePresented());
-                    assert(!OriginalConformanceAudit::inspect(execution->run())
-                            .originalOutputValidated);
-                    std::fprintf(stderr,
-                        "[sampled-negative-%d] accepted GPU work preserved after deadline\n",
-                        fault);
+                encoder
+                    ->transition(
+                        *target.texture, target.texture->state(), ResourceState::ColorAttachment)
+                    .status()
+                    .requireSuccess();
+                auto passDesc = ConformanceClearFixture::passDescription(
+                    *target.texture, {input.extent, {0u, 0u, 0u, 255u}});
+                if (fault == 2)
+                    passDesc.colorAttachments[0].target = {UINT64_MAX};
+                auto pass = encoder->beginRenderPass(passDesc).takeValue();
+                if (fault == 8) {
+                    const auto incompatible = pass->setPipeline(*pipeline);
+                    assert(!incompatible);
+                    assert(incompatible.status().diagnosticIdView()
+                        == (device.backend() == Backend::Vulkan
+                                ? "RHI-VULKAN-PIPELINE-RENDER-PASS-COLOR-FORMAT-MISMATCH"
+                                : "RHI-WEBGPU-PIPELINE-RENDER-PASS-ATTACHMENT-MISMATCH"));
+                    rejected = true;
+                    // No submission and no attempt to draw with the rejected state.
+                    pass.reset();
+                    encoder.reset();
+                    assert(device.queue().submitCount() == before);
+                    ConformanceClearFixture::completeAcquiredFrame(device,
+                        surface,
+                        acquired,
+                        *target.texture,
+                        {input.extent, input.sourceA},
+                        profile(device));
                     continue;
                 }
-                assert(!result.success && !result.hasAcceptedWork());
+                pass->setPipeline(*pipeline).status().requireSuccess();
+                if (fault == 0) {
+                    // Genuine native recording fixture: a same-ID wrapper must
+                    // not borrow this pass's native resource authority.
+                    const BufferIdentityImpostor vertexImpostor(*vertices);
+                    const BufferIdentityImpostor indexImpostor(*indices);
+                    pass->bindDescriptorSet(0u, *descriptors).status().requireSuccess();
+                    const auto commands = encoder->recordedCommandCount();
+                    const auto vertex = pass->bindVertexBuffer(3u, vertexImpostor);
+                    const auto index = pass->bindIndexBuffer(indexImpostor, IndexFormat::Uint16);
+                    const auto indirect = pass->drawIndexedIndirect(
+                        indexImpostor, 0u, 1u, sizeof(DrawIndexedIndirectCommand));
+                    assert(!vertex
+                        && vertex.status().diagnosticIdView()
+                            == (device.backend() == Backend::Vulkan
+                                    ? "RHI-VULKAN-VERTEX-BUFFER-IDENTITY"
+                                    : "RHI-WEBGPU-VERTEX-BUFFER-IDENTITY"));
+                    assert(!index
+                        && index.status().diagnosticIdView()
+                            == (device.backend() == Backend::Vulkan
+                                    ? "RHI-VULKAN-INDEX-BUFFER-IDENTITY"
+                                    : "RHI-WEBGPU-INDEX-BUFFER-IDENTITY"));
+                    assert(!indirect
+                        && indirect.status().diagnosticIdView()
+                            == (device.backend() == Backend::Vulkan
+                                    ? "RHI-VULKAN-INDIRECT-BUFFER-IDENTITY"
+                                    : "RHI-WEBGPU-INDIRECT-BUFFER-IDENTITY"));
+                    assert(encoder->recordedCommandCount() == commands);
+                }
+                pass->setViewport(
+                        {0, 0, float(input.extent.width), float(input.extent.height), 0, 1})
+                    .status()
+                    .requireSuccess();
+                pass->setScissor({0, 0, input.extent.width, input.extent.height})
+                    .status()
+                    .requireSuccess();
+                if (fault == 3) {
+                    assert(!encoder->beginRenderPass(passDesc));
+                    rejected = true;
+                } else {
+                    if (fault != 11)
+                        pass->bindVertexBuffer(3u,
+                                *vertices,
+                                fault == 12 ? vertices->desc().sizeBytes - sizeof(float) : 0u)
+                            .status()
+                            .requireSuccess();
+                    if (fault != 6)
+                        pass->bindIndexBuffer(*indices, IndexFormat::Uint16)
+                            .status()
+                            .requireSuccess();
+                    pass->bindDescriptorSet(0u, *descriptors).status().requireSuccess();
+                    const auto& push = input.draws[0].push;
+                    const auto pushed = pass->pushConstants(
+                        ShaderStage::Vertex | ShaderStage::Fragment, 0u, sizeof(push), push.data());
+                    pushed.status().requireSuccess();
+                    if (indirectArgs) {
+                        // The production Vulkan bootstrap leaves native multi-draw
+                        // disabled. Real resources/recording must reject it before
+                        // execution; maxDrawIndirectCount may itself be only one.
+                        const auto recorded = encoder->recordedCommandCount();
+                        const auto multiple = pass->drawIndexedIndirect(
+                            *indirectArgs, 0u, 2u, sizeof(DrawIndexedIndirectCommand));
+                        assert(!multiple);
+                        const auto id = multiple.status().diagnosticIdView();
+                        assert(id == "RHI-VULKAN-INDIRECT-MULTIDRAW-NOT-ENABLED"
+                            || id == "RHI-VULKAN-INDIRECT-DRAW-COUNT-RANGE");
+                        const auto counted = pass->drawIndexedIndirectCount(*indirectArgs,
+                            0u,
+                            *indirectArgs,
+                            0u,
+                            2u,
+                            sizeof(DrawIndexedIndirectCommand));
+                        assert(!counted);
+                        if (device.capabilities().features.multiDrawIndirectCount)
+                            assert(counted.status().diagnosticIdView() == id);
+                        else
+                            assert(counted.status().diagnosticIdView()
+                                == "RHI-VULKAN-INDIRECT-COUNT-LOWERING-UNAVAILABLE");
+                        assert(encoder->recordedCommandCount() == recorded);
+                        // Rejection leaves push/bindings usable by the ordinary
+                        // draw path below; this is no indirect execution claim.
+                    }
+                    if (fault >= 9 && fault <= 12) {
+                        const auto invalid = fault == 11 || fault == 12
+                            ? pass->drawIndexed(3u, 1u, 0u, 0, 0u)
+                            : pass->draw(fault == 9 ? 4u : 3u, 1u, fault == 10 ? 1u : 0u, 0u);
+                        assert(!invalid);
+                        assert(invalid.recordedCommandCount() == pushed.recordedCommandCount());
+                        assert(invalid.status().diagnosticIdView()
+                            == (fault == 11       ? "RHI-VERTEX-INPUT-BINDING-MISSING"
+                                    : fault == 12 ? "RHI-VERTEX-INPUT-BUFFER-RANGE"
+                                                  : "RHI-VERTEX-INPUT-FETCH-RANGE"));
+                        pass.reset();
+                        encoder.reset();
+                        assert(device.queue().submitCount() == before);
+                        ConformanceClearFixture::completeAcquiredFrame(device,
+                            surface,
+                            acquired,
+                            *target.texture,
+                            {input.extent, input.sourceA},
+                            profile(device));
+                        continue;
+                    } else if (fault == 6 || fault == 7) {
+                        const auto invalid = pass->drawIndexed(fault == 7 ? 5u : 3u, 1u, 0u, 0, 0u);
+                        assert(!invalid);
+                        rejected = true;
+                    } else if (fault == 1) {
+                        assert(!pass->drawIndexed(0u, 1u, 0u, 0, 0u));
+                        rejected = true;
+                    } else {
+                        pass->bindVertexBuffer(3u, *vertices).status().requireSuccess();
+                        pass->draw(3u, 1u, 0u, 0u).status().requireSuccess();
+                        pass->drawIndexed(3u, 1u, 0u, 0, 0u).status().requireSuccess();
+                        pass->drawIndexed(3u, 1u, 0u, 0, 0u).status().requireSuccess();
+                    }
+                }
+                pass->end().status().requireSuccess();
+                encoder
+                    ->transition(
+                        *target.texture, ResourceState::ColorAttachment, ResourceState::Present)
+                    .status()
+                    .requireSuccess();
+            } catch (const core::DiagnosticError& error) {
+                assert(fault == 1 || fault == 2 || fault == 3 || fault == 4 || fault == 6
+                    || fault == 7);
                 rejected = true;
+                std::fprintf(stderr, "[sampled-production-%d] %s\n", fault, error.what());
             }
-            assert(rejected || fault == 15 || fault == 16);
-            assert(device.queue().submitCount() == before);
-            assert(!OriginalConformanceAudit::inspect(execution->run()).originalOutputValidated);
-            std::fprintf(stderr, "[sampled-negative-%d] rejected before queue acceptance\n", fault);
+            auto command = encoder->finish();
+            if ((fault >= 1 && fault <= 4) || fault == 6 || fault == 7) {
+                assert(rejected || !command);
+                assert(device.queue().submitCount() == before);
+                command = Result<core::UniquePtr<CommandBuffer>>::failure("TEST-DISCARDED");
+                encoder.reset();
+                ConformanceClearFixture::completeAcquiredFrame(device,
+                    surface,
+                    acquired,
+                    *target.texture,
+                    {input.extent, input.sourceA},
+                    profile(device));
+                continue;
+            }
+            assert(command && !rejected);
+#if defined(__EMSCRIPTEN__)
+            std::weak_ptr<rhi_webgpu::WebGpuNativeCommandPayload> native =
+                rhi_webgpu::webGpuNativePayloadFor(*command.value());
+            std::weak_ptr<rhi_webgpu::WebGpuNativeBufferPayload> nativeInput =
+                rhi_webgpu::webGpuNativePayloadFor(*vertices);
+#endif
+            auto submitted = device.queue().submit(*command.value());
+            assert(submitted.accepted() && submitted.completion()
+                && device.queue().submitCount() == before + 1u);
+            if (fault == 5) {
+                assert(!submitted.ok() && submitted.diagnostics == "RHI-PROTOTYPE-BATCH-DEADLINE");
+                std::move(command).takeValue().reset();
+                encoder.reset();
+                descriptors.reset();
+                arena.reset();
+                views = {};
+                sources = {};
+                vertices.reset();
+                indices.reset();
+                uniform.reset();
+                sampler.reset();
+                pipeline.reset();
+                target.texture.reset();
+#if defined(__EMSCRIPTEN__)
+                assert(!native.expired() && !nativeInput.expired());
+#endif
+                assert(acceptedTimeout && advance);
+                acceptedTimeout();
+#if defined(__EMSCRIPTEN__)
+                for (unsigned i = 0; (!native.expired() || !nativeInput.expired()) && i < 120u; ++i)
+                    advance();
+                assert(native.expired() && nativeInput.expired());
+#endif
+                assert(submitted.completion()->poll().state == GpuCompletionState::Failed);
+                assert(!submitted.completion()->wait().ok());
+                assert(surface.discardFrame(acquired).success);
+                std::puts(
+                    "sampledAcceptedDeadline: accepted1 callbackDrain completionFailed retainedNativeCommand");
+            } else {
+                submitted.status().requireSuccess();
+#if defined(__EMSCRIPTEN__)
+                if (fault == 0 && device.backend() == Backend::WebGPU) {
+                    const auto encodingAfter =
+                        rhi_webgpu::inspectWebGpuRhiNativeCommandStats(device);
+                    assert(encodingAfter.nativeCompactBindGroupCreateCount
+                        == encodingBefore.nativeCompactBindGroupCreateCount + 1u);
+                    assert(encodingAfter.nativeCompactBindGroupReuseCount
+                        >= encodingBefore.nativeCompactBindGroupReuseCount + 1u);
+                }
+#endif
+
+                submitted.completion()->wait().requireSuccess();
+                assert(surface.present(acquired, {submitted.completion()}).success);
+            }
         }
+        std::puts(
+            "sampledProductionNegatives: emptyIndexedDraw forgedAttachment nestedPass profileVersion missingIndex indexOverrun attachmentFormat vertexOverrun firstVertex missingVertex vertexFootprint legalFreshResources repeatedPipelineAndDraw");
     }
 };
 } // namespace arp::tests

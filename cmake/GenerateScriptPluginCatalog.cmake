@@ -59,11 +59,11 @@ string(REGEX REPLACE "[^A-Za-z0-9_]" "_" _symbol "${_module}")
 set(_content "")
 string(APPEND _content
     "#include <utility>\n"
-    "#include \"scriptvm/plugin/static_plugin_catalog.h\"\n"
-    "#include \"scriptvm/plugin/cpp_plugin_api.h\"\n"
+    "#include \"script/plugin/static_plugin_catalog.h\"\n"
+    "#include \"script/plugin/cpp_plugin_api.h\"\n"
     "extern \"C\" int ${_entry}(ArpScriptPluginHostV2*);\n"
-    "bool arp_add_${_symbol}_static_plugin(arp::scriptvm::StaticPluginCatalog& catalog) {\n"
-    "    arp::scriptvm::ScriptPluginDescriptor descriptor;\n"
+    "bool arp_add_${_symbol}_static_plugin(arp::script::StaticPluginCatalog& catalog) {\n"
+    "    arp::script::ScriptPluginDescriptor descriptor;\n"
     "    descriptor.module = arp::core::pmr::String(\"${_module}\", &arp::core::defaultCpuMemoryResource());\n"
     "    descriptor.contractVersion = 2u;\n"
     "    descriptor.moduleVersion = ${_module_version}u;\n"
@@ -76,7 +76,7 @@ foreach(_service IN LISTS _services)
     list(GET _parts 0 _id)
     list(GET _parts 1 _version)
     string(APPEND _content
-        "    { arp::scriptvm::ScriptPluginServiceRequirement service; service.serviceId = arp::core::pmr::String(\"${_id}\", &arp::core::defaultCpuMemoryResource()); service.version = ${_version}u; descriptor.requiredServices.push_back(std::move(service)); }\n")
+        "    { arp::script::ScriptPluginServiceRequirement service; service.serviceId = arp::core::pmr::String(\"${_id}\", &arp::core::defaultCpuMemoryResource()); service.version = ${_version}u; descriptor.requiredServices.push_back(std::move(service)); }\n")
 endforeach()
 
 string(APPEND _content

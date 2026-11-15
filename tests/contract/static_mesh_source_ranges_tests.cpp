@@ -1,8 +1,10 @@
+#include "../fixtures/null_hidden_frame_fixture.h"
 #include "assets/mesh_section_grouping.h"
 #include "renderer/mesh/mesh_gpu_buffer.h"
 #include "renderer/mesh/static_mesh_range_selection.h"
 #include "rhi/backends/null/null_backend.h"
-#include "rhi/backends/null/null_hidden_frame_smoke.h"
+#include "rhi/frontend/command/command_retention_storage.h"
+#include "tests/fixtures/capability_override_device.h"
 
 #include <array>
 #include <cassert>
@@ -46,6 +48,122 @@ template <class Function> void rejects(Function&& function, const char* id)
         failed = std::strstr(error.what(), id) != nullptr;
     }
     assert(failed);
+}
+
+void uploadFailureRecovery()
+{
+    auto null = rhi::createNullDevice();
+    tests::CapabilityOverrideDevice device(*null, nullptr);
+    const auto mesh = assets::MeshAsset::debugTriangle();
+    for (const auto* label : {"MeshVertices", "MeshIndices"}) {
+        const auto before = device.memoryStats().allocatedBytes;
+        device.failObjectCreation(label);
+        const auto refused = renderer::uploadMeshToRhi(device, mesh);
+        assert(!refused.success && refused.diagnostics == "TEST-OBJECT-CREATE-FAILED");
+        assert(!refused.mesh.validForIndexedDraw() && device.objectCreationsAfterFailure() == 0u);
+        assert(device.memoryStats().allocatedBytes == before);
+        device.failObjectCreation({});
+        {
+            auto retried = renderer::uploadMeshToRhi(device, mesh);
+            assert(retried.success && retried.mesh.validForIndexedDraw());
+        }
+        assert(device.memoryStats().allocatedBytes == before);
+    }
+    {
+        auto uploaded = renderer::uploadMeshToRhi(device, mesh);
+        assert(uploaded.success);
+        auto changed = mesh;
+        changed.vertices.push_back(mesh.vertices.front());
+        const auto oldVertex = uploaded.mesh.vertexBuffer().id();
+        const auto oldIndex = uploaded.mesh.indexBuffer().id();
+        const auto before = device.memoryStats().allocatedBytes;
+        device.failObjectCreation("MeshIndices");
+        const auto refused = renderer::uploadOrUpdateMeshToRhi(device, changed, uploaded.mesh);
+        assert(!refused.success && refused.diagnostics == "TEST-OBJECT-CREATE-FAILED");
+        assert(uploaded.mesh.vertexBuffer().id() == oldVertex
+            && uploaded.mesh.indexBuffer().id() == oldIndex);
+        assert(device.memoryStats().allocatedBytes == before
+            && device.objectCreationsAfterFailure() == 0u);
+        device.failObjectCreation({});
+        assert(renderer::uploadOrUpdateMeshToRhi(device, changed, uploaded.mesh).success);
+        assert(uploaded.mesh.vertexCount() == changed.vertices.size());
+    }
+}
+
+void ordinaryIndexVersions()
+{
+    auto device = rhi::createNullDevice();
+    auto mesh = assets::MeshAsset::debugTriangle();
+    auto uploaded = renderer::uploadMeshToRhi(*device, mesh);
+    assert(uploaded.success && uploaded.mesh.indexBuffer().initializedIndexContent());
+    const auto first = *uploaded.mesh.indexBuffer().initializedIndexContent();
+    const auto identity = uploaded.mesh.indexBuffer().id();
+    rhi::IndexDrawRange range;
+    assert(!first.analyze(rhi::IndexFormat::Uint32, 0u, 0u, mesh.indices.size(), 0, range));
+    assert(range.firstVertex == 0u && range.vertexCount == mesh.vertices.size());
+    std::swap(mesh.indices.front(), mesh.indices.back());
+    const auto updated = renderer::uploadOrUpdateMeshToRhi(*device, mesh, uploaded.mesh);
+    assert(updated.success && updated.reusedExistingBuffers);
+    assert(uploaded.mesh.indexBuffer().id() == identity);
+    assert(std::string_view(first.diagnostic()) == "RHI-INDEX-CONTENT-STALE");
+    const auto fresh = *uploaded.mesh.indexBuffer().initializedIndexContent();
+    assert(!fresh.analyze(rhi::IndexFormat::Uint32, 0u, 0u, 1u, 0, range));
+    assert(range.firstVertex == mesh.indices.front() && range.vertexCount == 1u);
+    assert(uploaded.mesh.indexBuffer().gpuWritesSealed()
+        && !uploaded.mesh.indexBuffer().hostWritesSealed());
+    uploaded.mesh.indexBuffer().sealHostWrites();
+    const auto sealed = renderer::uploadOrUpdateMeshToRhi(*device, mesh, uploaded.mesh);
+    assert(!sealed.success && sealed.diagnostics == "MESH-IMMUTABLE-UPDATE");
+    assert(!fresh.diagnostic());
+}
+
+void meshUpdateFailureAndIndexedReaders()
+{
+    auto null = rhi::createNullDevice();
+    tests::CapabilityOverrideDevice device(*null, nullptr);
+    device.observeBuffer("MeshVertices");
+    const auto mesh = assets::MeshAsset::debugTriangle();
+    auto uploaded = renderer::uploadMeshToRhi(device, mesh);
+    assert(uploaded.success);
+    rhi::CommandEncoderDesc reservation;
+    reservation.maxIndexContentObservations = 1u;
+    reservation.maxIndexContentMetadataBytes =
+        rhi::CommandEncoderDesc::indexContentMetadataBytesRequired(1u);
+    const char* id = nullptr;
+    auto reader = rhi::common::CommandRetentionStorage::prepareIndexContents(reservation, id);
+    assert(reader && !id);
+    const auto content = *uploaded.mesh.indexBuffer().initializedIndexContent();
+    assert(!reader->retainIndexContent(content));
+    assert(reader->sealForSubmission() && reader->markSubmitted());
+    const auto vertexWrites = device.observedBufferWriteAttempts();
+    const auto blocked = renderer::uploadOrUpdateMeshToRhi(device, mesh, uploaded.mesh);
+    assert(!blocked.success && blocked.diagnostics == "RHI-SUBMISSION-READ-PINNED");
+    assert(uploaded.mesh.validForIndexedDraw() && !content.diagnostic());
+    assert(device.observedBufferWriteAttempts() == vertexWrites);
+    // CPU custody fixture only; this does not prove native GPU completion.
+    assert(reader->retireAfterCompletion(true));
+    assert(renderer::uploadOrUpdateMeshToRhi(device, mesh, uploaded.mesh).success);
+
+    for (const auto* label : {"MeshIndices", "MeshVertices"}) {
+        for (bool afterWrite : {false, true}) {
+            auto candidate = renderer::uploadMeshToRhi(device, mesh);
+            assert(candidate.success);
+            const auto vertex = candidate.mesh.vertexBuffer().id();
+            const auto index = candidate.mesh.indexBuffer().id();
+            const auto before = device.memoryStats().allocatedBytes;
+            device.failBufferWrites(label, afterWrite);
+            const auto refused = renderer::uploadOrUpdateMeshToRhi(device, mesh, candidate.mesh);
+            assert(!refused.success && refused.reusedExistingBuffers);
+            assert(!candidate.mesh.validForIndexedDraw());
+            assert(candidate.mesh.vertexBuffer().id() == vertex
+                && candidate.mesh.indexBuffer().id() == index);
+            assert(device.memoryStats().allocatedBytes == before);
+            device.failBufferWrites({});
+            const auto recovered = renderer::uploadOrUpdateMeshToRhi(device, mesh, candidate.mesh);
+            assert(recovered.success && !recovered.reusedExistingBuffers);
+            assert(candidate.mesh.validForIndexedDraw());
+        }
+    }
 }
 
 void clipArithmetic()
@@ -136,6 +254,8 @@ void clipArithmetic()
 
 int main()
 {
+    meshUpdateFailureAndIndexedReaders();
+    ordinaryIndexVersions();
     auto mesh = fixture();
     const auto original = mesh;
     assets::groupMeshSectionsByMaterial(mesh, true);
@@ -246,11 +366,12 @@ int main()
     invalid = mesh;
     invalid.vertices[0].position[0] = 100.f;
     assert(!renderer::uploadMeshToRhi(*device, invalid).success);
-    rhi::NullHiddenFrameSmokeRunner runner(*device);
-    const auto smoke = runner.run({});
+
+    const auto smoke = arp::test::NullHiddenFrameFixture::run(*device);
     assert(smoke.success && smoke.submittedFrameCount == 2u);
     assert(smoke.descriptorCompletenessValidated && smoke.resourceStats.pendingDestroyCount == 0u);
     for (const auto& frame : smoke.frames)
         assert(frame.presentSucceeded && frame.diagnostics.empty());
+    uploadFailureRecovery();
     clipArithmetic();
 }

@@ -4,9 +4,11 @@
 #include "original_depth_table_expansion_pipeline_fixture.h"
 #include "rhi/backends/webgpu/webgpu_binding_space_lowering.h"
 #include "rhi/backends/webgpu/webgpu_original_depth_table_expansion_binding_space.h"
-#include "rhi/frontend/command_usage.h"
-#include "rhi/frontend/pipeline_shader_interface_validation.h"
-#include "rhi/frontend/pipeline_state_copy.h"
+#include "rhi/frontend/command/command_usage.h"
+#include "rhi/frontend/pipeline/pipeline_graphics_input.h"
+#include "rhi/frontend/pipeline/pipeline_shader_interface_validation.h"
+#include "rhi/frontend/pipeline/pipeline_single_entry_input.h"
+#include "rhi/frontend/pipeline/pipeline_state_copy.h"
 #include "rhi/semantics/command_lowering.h"
 
 #include <cstdio>

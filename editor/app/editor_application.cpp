@@ -1713,7 +1713,19 @@ int EditorApplication::run(bool hidden,
         if (!routed.ok())
             return fail("HOVER", routed.diagnostic.message);
     }
-    auto system = platform::createDefaultRenderSystem(platform, window, "ArpEditor");
+#if defined(__EMSCRIPTEN__)
+    // The browser application uses immediate source-copy uploads, with no pool.
+    const rhi::semantics::UploadStagingMetadataBudget* stagingMetadata = nullptr;
+#else
+    const auto* stagingMetadata = &editor::EditorUiAssets::uploadStagingMetadata;
+#endif
+    auto system = platform::createDefaultRenderSystem(platform,
+        window,
+        "ArpEditor",
+        rhi::PresentationMode::Auto,
+        nullptr,
+        nullptr,
+        stagingMetadata);
     if (!system.valid())
         return fail("RENDER-SYSTEM", system.diagnostics());
 #if defined(ARP_RENDERDOC_APP_AVAILABLE)
@@ -2107,6 +2119,7 @@ int EditorApplication::run(bool hidden,
     desc.extent = {unsigned(window.pixelWidth()), unsigned(window.pixelHeight())};
     desc.atlasTexture = atlas.atlas();
     desc.hasAtlasTexture = true;
+    desc.atlasUploadRowsPerRequest = editor::EditorUiAssets::atlasUploadRowsPerRequest;
     auto created = renderer.create(desc);
     if (!created.success)
         return fail("RENDERER", created.diagnostics);
@@ -2294,6 +2307,24 @@ int EditorApplication::run(bool hidden,
             return fail("IMAGE", image.diagnostics);
         }
         render_graph::FrameGraph graph(*system.gpuDevice());
+        rhi::CommandEncoderDesc uiRecording{"ArpEditorUI"};
+        uiRecording.maxVertexBufferSlots = 0u;
+        // Target, pipeline and immutable index buffer; each texture set owns
+        // its sampled view, parent texture and sampler (atlas plus viewport).
+        const std::uint32_t textureSets = 1u + (viewportSession.valid() ? 1u : 0u);
+        uiRecording.maxResourceOwners = 3u + 3u * textureSets;
+        uiRecording.maxDescriptorStorageBytes = 0u;
+        uiRecording.maxIndexContentObservations = 1u;
+        uiRecording.maxIndexContentMetadataBytes =
+            rhi::CommandEncoderDesc::indexContentMetadataBytesRequired(1u);
+        // Two target barriers and clear begin/end, GUI begin/end/pipeline/set/
+        // index, then at most a texture switch, push and draw per authored quad.
+        if (commands.size() > (UINT32_MAX - 9u) / 3u) {
+            swapchain->discardFrame(acquired);
+            return fail("PASS", "ARP-EDITOR-UI-RECORDING-CAPACITY");
+        }
+        uiRecording.maxRecordedCommandCount = 9u + 3u * commands.size();
+        graph.setCommandEncoderDesc(std::move(uiRecording));
         auto target = graph.importSwapchainTexture(std::move(image.texture), image.ref);
         renderer::RendererResult recorded;
         graph.addPass("ArpEditorUI")
@@ -2321,8 +2352,17 @@ int EditorApplication::run(bool hidden,
                 } else {
                     recorded = renderer.recordPass(ctx, frame, commands);
                 }
+                // A refused recording is abandoned before finish/submit. Keep
+                // its first diagnostic instead of replacing it with pass state.
+                if (!recorded.success)
+                    throw core::DiagnosticError(recorded.diagnostics);
             });
-        graph.execute();
+        try {
+            graph.execute();
+        } catch (const core::DiagnosticError& error) {
+            swapchain->discardFrame(acquired);
+            return fail("PASS", error.what());
+        }
         if (!recorded.success) {
             swapchain->discardFrame(acquired);
             return fail("PASS", recorded.diagnostics);

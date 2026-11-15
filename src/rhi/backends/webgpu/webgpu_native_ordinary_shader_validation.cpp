@@ -1,6 +1,7 @@
 #include "rhi/backends/webgpu/webgpu_native_ordinary_shader_validation.h"
 
 #include "core/ownership/external_object_slot.h"
+#include "rhi/backends/webgpu/webgpu_native_dynamic_offsets.h"
 #include "rhi/backends/webgpu/webgpu_native_string_view.h"
 
 namespace arp::rhi_webgpu {
@@ -275,11 +276,12 @@ std::shared_ptr<WebGpuOrdinaryShaderSizeValidation> WebGpuOrdinaryShaderSizeVali
                 wgpuRenderBundleEncoderSetPipeline(native, owner->pipeline_->graphics()->pipeline);
                 for (std::uint32_t i = 0u; i < groups->groups_.size(); ++i) {
                     const auto& group = groups->groups_[i];
-                    wgpuRenderBundleEncoderSetBindGroup(native,
-                        i,
-                        group.originalGroup,
-                        group.offsets.size(),
-                        group.offsets.empty() ? nullptr : group.offsets.data());
+                    if (!setWebGpuBindGroupFixed(native,
+                            i,
+                            group.originalGroup,
+                            group.offsets.size(),
+                            group.offsets.empty() ? nullptr : group.offsets.data()))
+                        result->failure_ = "RHI-WEBGPU-DYNAMIC-OFFSETS-NATIVE-BIND";
                 }
                 for (std::uint32_t i = 0u; i < count; ++i) {
                     const auto& vertex = result->vertices_->find(ids[i])->backing();
@@ -314,11 +316,12 @@ std::shared_ptr<WebGpuOrdinaryShaderSizeValidation> WebGpuOrdinaryShaderSizeVali
                         compute, owner->pipeline_->compute()->pipeline);
                     for (std::uint32_t i = 0u; i < groups->groups_.size(); ++i) {
                         const auto& group = groups->groups_[i];
-                        wgpuComputePassEncoderSetBindGroup(compute,
-                            i,
-                            group.originalGroup,
-                            group.offsets.size(),
-                            group.offsets.empty() ? nullptr : group.offsets.data());
+                        if (!setWebGpuBindGroupFixed(compute,
+                                i,
+                                group.originalGroup,
+                                group.offsets.size(),
+                                group.offsets.empty() ? nullptr : group.offsets.data()))
+                            result->failure_ = "RHI-WEBGPU-DYNAMIC-OFFSETS-NATIVE-BIND";
                     }
                     wgpuComputePassEncoderDispatchWorkgroups(compute, 0u, 0u, 0u);
                     wgpuComputePassEncoderEnd(compute);

@@ -43,24 +43,24 @@ class ARP_API DummyTimelineSemaphore final : public GpuTimelineSemaphore {
 public:
     explicit DummyTimelineSemaphore(uint64_t initialValue = 0) : value_(initialValue) {}
 
-    void signal(uint64_t value) override
+    Status signal(uint64_t value) override
     {
         if (value > value_)
             value_ = value;
+        return Status::success();
     }
 
-    void wait(uint64_t value) override
+    Status wait(uint64_t value) override { return hostWait(value, UINT64_MAX); }
+
+    Result<std::uint64_t> getValue() const override
     {
-        if (value > value_)
-            value_ = value;
+        return Result<std::uint64_t>::success(value_);
     }
 
-    uint64_t getValue() const override { return value_; }
-
-    void hostWait(uint64_t value, uint64_t /*timeoutNs*/) override
+    Status hostWait(uint64_t value, uint64_t /*timeoutNs*/) override
     {
-        if (value > value_)
-            value_ = value;
+        // Explicit Null validator semantics only; never a native completion proof.
+        return signal(value);
     }
 
 private:

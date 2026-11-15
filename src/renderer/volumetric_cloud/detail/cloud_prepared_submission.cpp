@@ -68,7 +68,7 @@ const char* CloudPreparedSubmission::validateSubmission(
 }
 
 void CloudPreparedSubmission::onSubmitted(render_graph::PassSubmissionToken value,
-    const std::shared_ptr<const rhi::GpuFence>& completion) noexcept
+    const std::shared_ptr<const rhi::GpuCompletion>& completion) noexcept
 {
     if (validateSubmission(value))
         return;

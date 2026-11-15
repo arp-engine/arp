@@ -2,15 +2,16 @@
 
 #include "3d/authoring_components.h"
 #include "3d/components.h"
+#include "renderer/scene/light_proxy.h"
 
 #include <cmath>
 
-namespace arp::scriptvm {
+namespace arp::script {
 class ModuleRegistration;
 }
 
 namespace arp::reflection::generated {
-bool register_scene3d_authoring_reflection(arp::scriptvm::ModuleRegistration*);
+bool register_scene3d_authoring_reflection(arp::script::ModuleRegistration*);
 }
 
 namespace arp::scene3d {
@@ -32,13 +33,24 @@ bool direction(core::Vec3 v)
 
 bool lightValid(const LightComponentDesc& d)
 {
-    return (d.type == LightType::Directional || d.type == LightType::Point
-               || d.type == LightType::Spot)
-        && color(d.color) && direction(d.direction) && std::isfinite(d.intensity)
-        && d.intensity >= 0 && std::isfinite(d.range) && d.range >= 0 && std::isfinite(d.decay)
-        && d.decay >= 0 && std::isfinite(d.spotConeAngle) && d.spotConeAngle > 0
-        && d.spotConeAngle < std::acos(-1.0f) && std::isfinite(d.spotPenumbra)
-        && d.spotPenumbra >= 0 && d.spotPenumbra <= 1;
+    renderer::LightProxy proxy{d.color, d.direction, d.intensity, d.range};
+    switch (d.type) {
+    case LightType::Directional:
+        proxy.kind = renderer::LightKind::Directional;
+        break;
+    case LightType::Point:
+        proxy.kind = renderer::LightKind::Point;
+        break;
+    case LightType::Spot:
+        proxy.kind = renderer::LightKind::Spot;
+        break;
+    default:
+        return false;
+    }
+    proxy.decay = d.decay;
+    proxy.spotConeAngle = d.spotConeAngle;
+    proxy.spotPenumbra = d.spotPenumbra;
+    return !renderer::validateLightProxy(proxy);
 }
 
 bool skyValid(const SkyEditorProperties& d)

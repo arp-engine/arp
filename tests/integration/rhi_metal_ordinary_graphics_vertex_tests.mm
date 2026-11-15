@@ -62,11 +62,13 @@ void negatives(const char* vs, const char* fs)
     reject(*s.buffers[0], 3u, 36u, "BUFFER-RANGE");
     auto foreign = core::makeShared<MetalRhiResourceRegistry>();
     reject(*s.buffers[0], 3u, 0u, "RESOURCE-MISMATCH", foreign);
-    auto wrong = f.device->createBuffer({"WrongVertexUsage",
-        40u,
-        ResourceUsage::StorageBuffer,
-        MemoryUsage::CpuToGpu,
-        ResourceState::ShaderRead});
+    auto wrong = f.device
+                     ->createBuffer({"WrongVertexUsage",
+                         40u,
+                         ResourceUsage::StorageBuffer,
+                         MemoryUsage::CpuToGpu,
+                         ResourceState::ShaderRead})
+                     .takeValue();
     assert(wrong);
     reject(*wrong, 3u, 0u, "RESOURCE-MISMATCH");
     const auto charged = f.quota->liveBytes();
@@ -151,7 +153,7 @@ void boundaries(const char* vs, const char* fs)
     PipelineLayoutDesc authored;
     authored.descriptorLayouts = {f.inputs};
     authored.descriptorSets = {{0u, f.inputs.name}};
-    auto layout = f.device->createPipelineLayout(authored);
+    auto layout = f.device->createPipelineLayout(authored).takeValue();
     assert(layout);
     RenderPipelineDesc state;
     state.layout = layout.get();
@@ -206,7 +208,7 @@ void boundaries(const char* vs, const char* fs)
     auto done = command->preparedCompletionState();
     MetalRhiNativeQueueStats queue;
     assert(command->submit(queue, done, {}, 0u, {}, 0u, f.diagnostic));
-    done->wait();
+    done->wait().requireSuccess();
     s.pass.verifyColor({255, 0, 0, 255});
     std::puts("provider and pass boundaries require fresh prepared vertex streams: PASS");
 }
@@ -270,11 +272,13 @@ void execute(const char* vs, const char* fs, bool transition, bool dropped)
         std::pmr::set_default_resource(previous);
     }
     assert(command->finish(f.diagnostic));
-    auto replacement = f.device->createBuffer({"VertexIdentityReplacement",
-        96u,
-        ResourceUsage::VertexBuffer,
-        MemoryUsage::CpuToGpu,
-        ResourceState::ShaderRead});
+    auto replacement = f.device
+                           ->createBuffer({"VertexIdentityReplacement",
+                               96u,
+                               ResourceUsage::VertexBuffer,
+                               MemoryUsage::CpuToGpu,
+                               ResourceState::ShaderRead})
+                           .takeValue();
     assert(replacement);
     std::array<std::weak_ptr<void>, 2> objects, tokens;
     for (std::size_t i = 0; i < 2; ++i) {
@@ -299,7 +303,7 @@ void execute(const char* vs, const char* fs, bool transition, bool dropped)
     for (std::size_t i = 0; i < 2; ++i)
         assert(!objects[i].expired() && !tokens[i].expired());
     signalMetalRhiNativeSharedEvent(gate, 1u);
-    done->wait();
+    done->wait().requireSuccess();
     for (std::size_t i = 0; i < 2; ++i)
         assert(objects[i].expired() && tokens[i].expired());
     s.pass.verifyColor(transition ? std::array<std::uint8_t, 4>{0, 0, 255, 255}
@@ -326,7 +330,7 @@ void instances(const char* vs, const char* fs)
         auto done = command->preparedCompletionState();
         MetalRhiNativeQueueStats queue;
         assert(command->submit(queue, done, {}, {}, {}, {}, f.diagnostic));
-        done->wait();
+        done->wait().requireSuccess();
         s.pass.verifyColor({0, 255, 0, 255});
     }
 }
@@ -414,11 +418,12 @@ void indexPreparation(const char* vs, const char* fs)
         assert(std::equal(
             index->content().bytes().begin(), index->content().bytes().end(), actual.begin()));
         auto& buffer = const_cast<GpuBuffer&>(index->resource());
-        assert(!f.device->writeBuffer(buffer, source, bytes).success);
+        assert(!f.device->writeBuffer(buffer, source, bytes).ok());
         DescriptorLayoutDesc storageLayout;
         storageLayout.name = "IndexWritableProbe";
         storageLayout.bindings = {{0u, DescriptorType::StorageBuffer, ShaderStage::Compute}};
-        auto storageSet = f.arena->allocateDescriptorSet({"IndexWritableProbe", storageLayout});
+        auto storageSet =
+            f.arena->allocateDescriptorSet({"IndexWritableProbe", storageLayout}).takeValue();
         assert(storageSet);
         const auto writable = storageSet->write(
             {0u, DescriptorType::StorageBuffer, buffer.id(), DescriptorResourceKind::Buffer});
@@ -501,11 +506,13 @@ void indexPreparation(const char* vs, const char* fs)
             assert(f.diagnostic.find("PREPARATION-ALLOCATION-FAILED") != f.diagnostic.npos
                 && f.quota->liveBytes() == f.cpuBytes);
         }
-        auto replacement = f.device->createBuffer({"IndexIdentityReplacement",
-            bytes,
-            ResourceUsage::IndexBuffer,
-            MemoryUsage::CpuToGpu,
-            ResourceState::ShaderRead});
+        auto replacement = f.device
+                               ->createBuffer({"IndexIdentityReplacement",
+                                   bytes,
+                                   ResourceUsage::IndexBuffer,
+                                   MemoryUsage::CpuToGpu,
+                                   ResourceState::ShaderRead})
+                               .takeValue();
         assert(replacement);
         test::MetalNativeIdentityMutationProbe::verify(
             index->buffer()->resource, metalRhiNativePayloadFor(*replacement)->resource, [&] {
@@ -638,11 +645,12 @@ void indirectPreparation(const char* vs, const char* fs)
             && unchanged == actual);
         source = saved;
         auto& buffer = const_cast<GpuBuffer&>(root->resource());
-        assert(!f.device->writeBuffer(buffer, source.data(), 40u).success);
+        assert(!f.device->writeBuffer(buffer, source.data(), 40u).ok());
         DescriptorLayoutDesc writable;
         writable.name = "IndirectWritableProbe";
         writable.bindings = {{0u, DescriptorType::StorageBuffer, ShaderStage::Compute}};
-        auto writableSet = f.arena->allocateDescriptorSet({"IndirectWritableProbe", writable});
+        auto writableSet =
+            f.arena->allocateDescriptorSet({"IndirectWritableProbe", writable}).takeValue();
         assert(writableSet);
         assert(!writableSet
                 ->write({0u,
@@ -693,11 +701,13 @@ void indirectPreparation(const char* vs, const char* fs)
         for (const auto available : {argumentBytes, argumentBytes - 1u}) {
             const auto reserveBytes =
                 f.device->memoryStats().budgetCapacityBytes - gpuBefore - available;
-            auto reserve = f.device->createBuffer({"IndirectGpuBudgetProbe",
-                reserveBytes,
-                ResourceUsage::CopySrc,
-                MemoryUsage::CpuToGpu,
-                ResourceState::CopySrc});
+            auto reserve = f.device
+                               ->createBuffer({"IndirectGpuBudgetProbe",
+                                   reserveBytes,
+                                   ResourceUsage::CopySrc,
+                                   MemoryUsage::CpuToGpu,
+                                   ResourceState::CopySrc})
+                               .takeValue();
             assert(reserve);
             auto candidate = factory();
             assert(static_cast<bool>(candidate) == (available == argumentBytes));
@@ -720,11 +730,13 @@ void indirectPreparation(const char* vs, const char* fs)
         command.reset();
         preparedPass.reset();
         binding.reset();
-        auto replacement = f.device->createBuffer({"IndirectIdentityReplacement",
-            40u,
-            ResourceUsage::IndirectBuffer,
-            MemoryUsage::CpuToGpu,
-            ResourceState::ShaderRead});
+        auto replacement = f.device
+                               ->createBuffer({"IndirectIdentityReplacement",
+                                   40u,
+                                   ResourceUsage::IndirectBuffer,
+                                   MemoryUsage::CpuToGpu,
+                                   ResourceState::ShaderRead})
+                               .takeValue();
         assert(replacement);
         const auto replacementNative = metalRhiNativePayloadFor(*replacement);
         test::MetalNativeIdentityMutationProbe::verify(
@@ -770,11 +782,11 @@ void indirectPreparation(const char* vs, const char* fs)
         barrier.before = ResourceState::ShaderRead;
         barrier.after = ResourceState::CopySrc;
         const auto state = setMetalRhiBufferStateForBarrier(buffer, barrier);
-        assert(state.success && root->validate()
+        assert(state.ok() && root->validate()
             && std::strcmp(root->validate(), "RHI-METAL-ORDINARY-INDIRECT-STATE-MISMATCH") == 0);
         barrier.before = ResourceState::CopySrc;
         barrier.after = ResourceState::ShaderRead;
-        assert(setMetalRhiBufferStateForBarrier(buffer, barrier).success);
+        assert(setMetalRhiBufferStateForBarrier(buffer, barrier).ok());
         assert(!root->validate());
         const auto allocations = core::defaultCpuAllocator().stats().allocationCount;
         {
@@ -861,11 +873,13 @@ void indexedExecution(
         std::pmr::set_default_resource(previous);
     }
     assert(command->finish(f.diagnostic));
-    auto replacement = f.device->createBuffer({"IndexedNativeReplacement",
-        24u,
-        ResourceUsage::IndexBuffer,
-        MemoryUsage::CpuToGpu,
-        ResourceState::ShaderRead});
+    auto replacement = f.device
+                           ->createBuffer({"IndexedNativeReplacement",
+                               24u,
+                               ResourceUsage::IndexBuffer,
+                               MemoryUsage::CpuToGpu,
+                               ResourceState::ShaderRead})
+                           .takeValue();
     assert(replacement);
     std::weak_ptr<void> object, token;
     const auto& executed = transition ? second : first;
@@ -889,7 +903,7 @@ void indexedExecution(
         command.reset();
     assert(!done->isComplete() && !object.expired() && !token.expired());
     signalMetalRhiNativeSharedEvent(gate, 1u);
-    done->wait();
+    done->wait().requireSuccess();
     assert(object.expired() && token.expired());
     s.pass.verifyColor(transition ? std::array<std::uint8_t, 4>{0, 255, 0, 255}
                                   : std::array<std::uint8_t, 4>{255, 0, 0, 255});
@@ -925,11 +939,13 @@ void indexedNegativesAndCancellation(const char* vs, const char* fs)
         assert(instance);
         assert(!command->recordOrdinaryPreparedIndexedDraw(instance, f.diagnostic)
             && f.diagnostic == "RHI-VERTEX-INPUT-FETCH-RANGE");
-        auto replacement = f.device->createBuffer({"IndexObservationReplacement",
-            24u,
-            ResourceUsage::IndexBuffer,
-            MemoryUsage::CpuToGpu,
-            ResourceState::ShaderRead});
+        auto replacement = f.device
+                               ->createBuffer({"IndexObservationReplacement",
+                                   24u,
+                                   ResourceUsage::IndexBuffer,
+                                   MemoryUsage::CpuToGpu,
+                                   ResourceState::ShaderRead})
+                               .takeValue();
         assert(replacement);
         const auto owners = command->retentionStorage()->resourceOwnerCount();
         test::MetalNativeIdentityMutationProbe::verify(draw->index()->buffer()->resource,
@@ -975,7 +991,7 @@ void indexedInstancing(const char* vs, const char* fs)
         auto done = command->preparedCompletionState();
         MetalRhiNativeQueueStats queue;
         assert(command->submit(queue, done, {}, 0u, {}, 0u, f.diagnostic));
-        done->wait();
+        done->wait().requireSuccess();
         s.pass.verifyColor({0, 255, 0, 255});
     }
 }
@@ -1038,11 +1054,13 @@ void indirectExecution(
     }
     // Freeze original argument/index identities, then replace mutable native
     // observation fields after encoding. Completion must own the originals.
-    auto replacement = f.device->createBuffer({"IndirectLifetimeReplacement",
-        80u,
-        ResourceUsage::IndirectBuffer,
-        MemoryUsage::CpuToGpu,
-        ResourceState::ShaderRead});
+    auto replacement = f.device
+                           ->createBuffer({"IndirectLifetimeReplacement",
+                               80u,
+                               ResourceUsage::IndirectBuffer,
+                               MemoryUsage::CpuToGpu,
+                               ResourceState::ShaderRead})
+                           .takeValue();
     assert(replacement);
     std::array<std::weak_ptr<void>, 4> originals{args->buffer()->resource.nativeObject,
         args->buffer()->resource.allocationReleaseToken,
@@ -1069,7 +1087,7 @@ void indirectExecution(
     for (const auto& weak : originals)
         assert(!weak.expired());
     signalMetalRhiNativeSharedEvent(gate, 1u);
-    done->wait();
+    done->wait().requireSuccess();
     assert(
         done->outcome() == MetalRhiCompletionState::Outcome::Completed && observedRoot.expired());
     for (const auto& weak : originals)
@@ -1159,11 +1177,13 @@ void indirectNegatives(const char* vs, const char* fs)
     reject(foreignArgs,
         foreignArgs->content().requiredAccess(foreignArgs->resource().id()),
         "RECORDING-MISMATCH");
-    auto replacement = f.device->createBuffer({"IndirectRejectReplacement",
-        40u,
-        ResourceUsage::IndirectBuffer,
-        MemoryUsage::CpuToGpu,
-        ResourceState::ShaderRead});
+    auto replacement = f.device
+                           ->createBuffer({"IndirectRejectReplacement",
+                               40u,
+                               ResourceUsage::IndirectBuffer,
+                               MemoryUsage::CpuToGpu,
+                               ResourceState::ShaderRead})
+                           .takeValue();
     assert(replacement);
     for (auto* native : {&args->buffer()->resource,
              &args->index()->buffer()->resource,
@@ -1192,11 +1212,11 @@ void indirectNegatives(const char* vs, const char* fs)
         barrier.resource = buffer.id();
         barrier.before = ResourceState::ShaderRead;
         barrier.after = ResourceState::CopySrc;
-        assert(setMetalRhiBufferStateForBarrier(buffer, barrier).success);
+        assert(setMetalRhiBufferStateForBarrier(buffer, barrier).ok());
         reject(args, access, "STATE");
         barrier.before = ResourceState::CopySrc;
         barrier.after = ResourceState::ShaderRead;
-        assert(setMetalRhiBufferStateForBarrier(buffer, barrier).success);
+        assert(setMetalRhiBufferStateForBarrier(buffer, barrier).ok());
     }
     assert(!command->recordDraw(3u, 1u, 1u, 1u, f.diagnostic));
     assert(!command->recordOrdinaryPreparedIndexedDraw(
@@ -1219,7 +1239,7 @@ void indirectNegatives(const char* vs, const char* fs)
     MetalRhiNativeQueueStats queue;
     auto done = command->preparedCompletionState();
     assert(command->submit(queue, done, {}, 0u, {}, 0u, f.diagnostic));
-    done->wait();
+    done->wait().requireSuccess();
     assert(done->outcome() == MetalRhiCompletionState::Outcome::Completed);
     s.pass.verifyColor({51u, 102u, 153u, 204u});
     for (const auto budget : {rhi::IndirectRecordingBudget{1u, true, 5u, 2u, 4u},
@@ -1300,7 +1320,7 @@ void indirectTransitions(const char* vs, const char* fs, bool admitted)
     auto done = command->preparedCompletionState();
     MetalRhiNativeQueueStats queue;
     assert(command->submit(queue, done, {}, 0u, {}, 0u, f.diagnostic));
-    done->wait();
+    done->wait().requireSuccess();
     assert(done->outcome() == MetalRhiCompletionState::Outcome::Completed);
     s.pass.verifyColor(admitted ? std::array<std::uint8_t, 4>{0u, 255u, 0u, 255u}
                                 : std::array<std::uint8_t, 4>{255u, 0u, 0u, 255u});
@@ -1387,7 +1407,7 @@ void indirectRestartAudit(const char* vs, const char* fs)
         auto done = command->preparedCompletionState();
         MetalRhiNativeQueueStats queue;
         assert(command->submit(queue, done, {}, 0u, {}, 0u, f.diagnostic));
-        done->wait();
+        done->wait().requireSuccess();
         assert(done->outcome() == MetalRhiCompletionState::Outcome::Completed);
         const auto pixels = s.pass.readback();
         std::printf(

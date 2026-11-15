@@ -400,6 +400,7 @@ public:
     /// Platform Vulkan loader entry point (vkGetInstanceProcAddr) as a
     /// type-erased void* so this header stays free of Vulkan headers; null
     /// when the loader is unavailable. Null on Apple / Emscripten.
+    /// Reads startup state only; never loads a library or resolves symbols.
     void* vulkanGetInstanceProcAddr() const;
 
 private:

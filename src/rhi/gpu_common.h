@@ -1,7 +1,7 @@
 #pragma once
 
 #include "core/memory/cpu_allocator.h"
-#include "rhi/frontend/command_retention_budget.h"
+#include "rhi/frontend/command/command_retention_budget.h"
 #include "rhi/gpu_execution_status.h"
 #include "rhi/gpu_texture_format.h"
 
@@ -22,29 +22,6 @@ namespace arp::rhi {
 /// contract must never be silently expanded to match it — doing so would
 /// break the cross-backend portability guarantee.
 inline constexpr std::uint32_t kL2AtomicPushConstantLimitBytes = 256;
-
-enum class RhiSeverity {
-    Info,
-    Warning,
-    Error,
-    Fatal // handler must not return; default calls std::abort()
-};
-
-using RhiErrorCallback = void (*)(RhiSeverity severity, const char* message, void* userData);
-
-class RhiErrorHandler {
-public:
-    static RhiErrorHandler& get();
-
-    void setCallback(RhiErrorCallback callback, void* userData = nullptr);
-    void report(RhiSeverity severity, const char* message);
-    [[noreturn]] void fatal(const char* message);
-
-private:
-    RhiErrorCallback callback_ = nullptr;
-    void* userData_ = nullptr;
-    static void defaultReport(RhiSeverity severity, const char* message);
-};
 
 enum class Backend { Null = 0, Vulkan = 1, Metal = 2, WebGPU = 3, WebGL = 4 };
 
@@ -93,6 +70,28 @@ struct PrototypeCommandBatchCapabilities {
     bool acquiredImageLeaseValidation = false;
 };
 
+struct OwnedTransferCommandBatchCapabilities {
+    std::uint32_t contractVersion = 0u;
+    CapabilityMode mode = CapabilityMode::DiagnosticFailure;
+    bool ownedRecordingPayload = false;
+    bool nonblockingFinishSubmit = false;
+    bool nativeCompletion = false;
+    bool resourceIdentityAndSealValidation = false;
+    bool bufferCopies = false;
+    bool ownedTextureStaging = false;
+};
+
+struct OwnedGraphicsCommandBatchCapabilities {
+    std::uint32_t contractVersion = 0u;
+    CapabilityMode mode = CapabilityMode::DiagnosticFailure;
+    bool ownedRecordingPayload = false;
+    bool immutableDescriptorCapture = false;
+    bool initializedIndexValidation = false;
+    bool nonblockingFinishSubmit = false;
+    bool nativeCompletion = false;
+    bool acquiredImageLeaseValidation = false;
+};
+
 /// Numeric compute/resource facts required by algorithms such as Forward+.
 /// Zero is never interpreted as a default: it means the backend did not
 /// publish a queried or specification-guaranteed limit and consumers fail
@@ -122,6 +121,8 @@ struct ExplicitCapabilities {
     bool pushConstants = false;
     bool secondaryCommandBuffers = false;
     bool explicitBarriers = false;
+    // RecordingLifecycle/1 ordinary owner ceiling; grants no execution profile.
+    bool ordinaryResourceOwnerReservation = false;
 };
 
 struct SwapchainCapabilities {
@@ -180,11 +181,9 @@ struct RuntimeFeatureCapabilities {
     /// DDGI Phase 3 probe-state buffer. Binary Native/DiagnosticFailure (see
     /// EngineFeature::StorageBufferBinding docs).
     bool storageBufferBinding = false;
-    /// Scene geometry ray query via software BVH. Required by DDGI Phase 4
-    /// probe tracing (terrain + static meshes participate in ray intersection
-    /// instead of the analytic terrain-only march). Binary
-    /// Native/DiagnosticFailure (see EngineFeature::SceneGeometryRayQuery docs).
-    bool sceneGeometryRayQuery = false;
+    /// Exact backend structured storage-buffer pair probe. This fact alone
+    /// grants no scene/BVH execution or shader contract authority.
+    bool structuredStorageBufferPair = false;
     /// Indirect draw via drawIndexedIndirect. Required by P5 GPU-driven
     /// vegetation cull. Native on Vulkan, Metal, WebGPU, and Null. Binary
     /// Native/DiagnosticFailure.
@@ -374,6 +373,8 @@ struct DeviceCapabilities {
     RuntimeFeatureCapabilities features;
     CommandRetentionCapabilities commandRetention;
     PrototypeCommandBatchCapabilities prototypeCommandBatch;
+    OwnedGraphicsCommandBatchCapabilities ownedGraphicsCommandBatch;
+    OwnedTransferCommandBatchCapabilities ownedTransferCommandBatch;
 
     /// Full planner result, kept separate from boolean feature compatibility
     /// fields so Native/Emulated/CpuReplay remain distinguishable.

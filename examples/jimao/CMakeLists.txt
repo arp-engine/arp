@@ -1,0 +1,36 @@
+cmake_minimum_required(VERSION 3.24)
+project(ArpJimao LANGUAGES C CXX)
+set(CMAKE_CXX_STANDARD 17)
+get_filename_component(ARP_ROOT "${CMAKE_CURRENT_LIST_DIR}/../.." ABSOLUTE)
+enable_testing()
+if(NOT EMSCRIPTEN)
+    if(WIN32 AND NOT CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        message(FATAL_ERROR "JIMAO-NATIVE-REQUIRES-MINGW")
+    endif()
+    set(ARP_THIRD_PARTY_DIR "${ARP_ROOT}/3rd")
+    include("${ARP_ROOT}/cmake/ArpMimalloc.cmake")
+    add_executable(arp_jimao_game_tests tests/game_tests.cpp game.cpp
+        "${ARP_ROOT}/src/core/memory/cpu_allocator.cpp"
+        "${ARP_ROOT}/src/core/io/file_io.cpp"
+        "${ARP_ROOT}/src/core/io/blocking_file_reader.cpp"
+        "${ARP_ROOT}/src/core/encoding/base64.cpp")
+    target_include_directories(arp_jimao_game_tests PRIVATE "${ARP_ROOT}/src" "${ARP_ROOT}/3rd/fkYAML/include")
+    target_compile_definitions(arp_jimao_game_tests PRIVATE ARP_STATIC_LINK=1)
+    target_compile_options(arp_jimao_game_tests PRIVATE -UNDEBUG)
+    target_link_libraries(arp_jimao_game_tests PRIVATE arp_mimalloc)
+    target_link_options(arp_jimao_game_tests PRIVATE -static -static-libgcc -static-libstdc++)
+    add_test(NAME arp_jimao_contract COMMAND arp_jimao_game_tests "${CMAKE_CURRENT_LIST_DIR}/assets/level.yaml")
+    add_test(NAME arp_jimao_mission_smoke COMMAND arp_jimao_game_tests "${CMAKE_CURRENT_LIST_DIR}/assets/level.yaml" --smoke)
+    # Original algorithm is a test oracle, never a production physics implementation.
+    add_executable(arp_jimao_native_physics_tests tests/native_physics_tests.cpp tests/reference/source_physics.cpp
+        "${ARP_ROOT}/src/core/memory/cpu_allocator.cpp")
+    target_include_directories(arp_jimao_native_physics_tests PRIVATE "${ARP_ROOT}/src")
+    target_compile_definitions(arp_jimao_native_physics_tests PRIVATE ARP_STATIC_LINK=1)
+    target_compile_options(arp_jimao_native_physics_tests PRIVATE -UNDEBUG -ffp-contract=off)
+    target_link_libraries(arp_jimao_native_physics_tests PRIVATE arp_mimalloc)
+    target_link_options(arp_jimao_native_physics_tests PRIVATE -static -static-libgcc -static-libstdc++)
+    add_test(NAME arp_jimao_native_physics_unit COMMAND arp_jimao_native_physics_tests)
+    add_test(NAME arp_jimao_native_physics_hidden_smoke COMMAND arp_jimao_native_physics_tests --smoke)
+    return()
+endif()
+message(FATAL_ERROR "Use root web-webgpu preset and target arp_jimao; this standalone project is native game tests only.")

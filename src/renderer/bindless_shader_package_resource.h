@@ -1,7 +1,7 @@
 #pragma once
 
 #include "resource/resource_manager.h"
-#include "rhi/frontend/bindless_shader_package.h"
+#include "rhi/frontend/bindless/bindless_shader_package.h"
 
 #include <filesystem>
 

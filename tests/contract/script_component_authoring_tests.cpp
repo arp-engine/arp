@@ -12,7 +12,7 @@
 
 namespace {
 using namespace arp;
-using namespace arp::scriptvm;
+using namespace arp::script;
 using Y = core::YamlContract;
 using Node = Y::Node;
 constexpr const char* assetId = "00000000-0000-4000-8000-000000000095";

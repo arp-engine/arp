@@ -63,12 +63,20 @@ inline RendererResult validateFxaaDrawDesc(const FxaaRhiDrawDesc& desc)
     return RendererResult{true, ""};
 }
 
-inline RendererResult recordFxaaDrawCommands(
-    rhi::CommandEncoder& encoder, const FxaaRhiDrawDesc& desc)
+// FrameGraph owns its input transitions; standalone recording owns them here.
+inline RendererResult recordFxaaPass(
+    rhi::CommandEncoder& encoder, const FxaaRhiDrawDesc& desc, bool transitionInputs = true)
 {
     const auto validated = validateFxaaDrawDesc(desc);
     if (!validated.success) {
         return validated;
+    }
+
+    if (transitionInputs && desc.inputColor.state() != rhi::ResourceState::ShaderRead) {
+        const auto transition = encoder.transition(
+            desc.inputColor, desc.inputColor.state(), rhi::ResourceState::ShaderRead);
+        if (!transition.ok())
+            return RendererResult{false, transition.status().diagnosticId()};
     }
 
     rhi::RenderPassDesc passDesc;
@@ -83,55 +91,49 @@ inline RendererResult recordFxaaDrawCommands(
     });
     auto pass = encoder.beginRenderPass(passDesc);
     if (!pass) {
-        return RendererResult{false, encoder.lastValidation().diagnostics};
+        return RendererResult{false,
+            arp::core::pmr::String(
+                pass.status().diagnosticIdView(), &arp::core::defaultCpuMemoryResource())};
     }
     const auto pipeline = desc.dynamicViewportScissor
-        ? bindRasterPipeline(*pass,
+        ? bindRasterPipeline(*pass.value(),
               desc.pipeline,
               {desc.outputColor.desc().extent.width, desc.outputColor.desc().extent.height})
-        : pass->setPipeline(desc.pipeline);
-    if (!pipeline.success) {
-        pass->end();
-        return RendererResult{false, pipeline.diagnostics};
+        : pass.value()->setPipeline(desc.pipeline);
+    if (!pipeline.ok()) {
+        pass.value()->end();
+        return RendererResult{false,
+            arp::core::pmr::String(
+                pipeline.status().diagnosticIdView(), &arp::core::defaultCpuMemoryResource())};
     }
-    const auto descriptor = pass->bindDescriptorSet(kFxaaInputSetIndex, desc.descriptorSet);
-    if (!descriptor.success) {
-        pass->end();
-        return RendererResult{false, descriptor.diagnostics};
+    const auto descriptor = pass.value()->bindDescriptorSet(kFxaaInputSetIndex, desc.descriptorSet);
+    if (!descriptor.ok()) {
+        pass.value()->end();
+        return RendererResult{false,
+            arp::core::pmr::String(
+                descriptor.status().diagnosticIdView(), &arp::core::defaultCpuMemoryResource())};
     }
-    const auto push = pass->pushConstants(rhi::ShaderStage::Vertex | rhi::ShaderStage::Fragment,
-        0,
-        sizeof(FxaaPushConstants),
-        &desc.pushConstants);
-    if (!push.success) {
-        pass->end();
-        return RendererResult{false, push.diagnostics};
+    const auto push =
+        pass.value()->pushConstants(rhi::ShaderStage::Vertex | rhi::ShaderStage::Fragment,
+            0,
+            sizeof(FxaaPushConstants),
+            &desc.pushConstants);
+    if (!push.ok()) {
+        pass.value()->end();
+        return RendererResult{false,
+            arp::core::pmr::String(
+                push.status().diagnosticIdView(), &arp::core::defaultCpuMemoryResource())};
     }
-    const auto draw = pass->draw(3, 1, 0, 0);
-    if (!draw.success) {
-        pass->end();
-        return RendererResult{false, draw.diagnostics};
+    const auto draw = pass.value()->draw(3, 1, 0, 0);
+    if (!draw.ok()) {
+        pass.value()->end();
+        return RendererResult{false,
+            arp::core::pmr::String(
+                draw.status().diagnosticIdView(), &arp::core::defaultCpuMemoryResource())};
     }
-    const auto end = pass->end();
-    return RendererResult{end.success, end.diagnostics};
-}
-
-inline RendererResult recordFxaaPass(rhi::CommandEncoder& encoder, const FxaaRhiDrawDesc& desc)
-{
-    const auto validated = validateFxaaDrawDesc(desc);
-    if (!validated.success) {
-        return validated;
-    }
-
-    if (desc.inputColor.state() != rhi::ResourceState::ShaderRead) {
-        const auto transition = encoder.transition(
-            desc.inputColor, desc.inputColor.state(), rhi::ResourceState::ShaderRead);
-        if (!transition.success) {
-            return RendererResult{false, transition.diagnostics};
-        }
-    }
-
-    return recordFxaaDrawCommands(encoder, desc);
+    const auto end = pass.value()->end();
+    return RendererResult{end.ok(),
+        core::pmr::String(end.status().diagnosticIdView(), &core::defaultCpuMemoryResource())};
 }
 
 } // namespace arp::renderer

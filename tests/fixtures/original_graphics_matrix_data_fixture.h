@@ -1,6 +1,6 @@
 #pragma once
 #include "core/math/math.h"
-#include "rhi/frontend/command_sources.h"
+#include "rhi/frontend/command/command_sources.h"
 
 #include <array>
 #include <cassert>

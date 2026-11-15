@@ -1,0 +1,1088 @@
+# Explicit source-layout reconstruction. Dimensions in metres, yaw in radians.
+type: JimaoLevel
+contractVersion: 2
+status: Prototype
+start:
+- -32
+- 0
+- 6
+extraction:
+- 29
+- 0
+- 20
+relays:
+- - 1.5
+  - 0
+  - 7.5
+- - -2
+  - 0
+  - -19.5
+- - 23
+  - 0
+  - 0
+boxes:
+- center:
+  - -19.45
+  - 1.295
+  - -5.12
+  size:
+  - 6.06
+  - 2.59
+  - 2.44
+  color: &id008
+  - 0.12
+  - 0.23
+  - 0.16
+  solid: true
+  kind: Container
+  yaw: 0
+- center:
+  - -19.45
+  - 3.885
+  - -5.12
+  size:
+  - 6.06
+  - 2.59
+  - 2.44
+  color: &id002
+  - 0.3
+  - 0.34
+  - 0.33
+  solid: true
+  kind: Container
+  yaw: 0
+- center:
+  - -19.45
+  - 6.475
+  - -5.12
+  size:
+  - 6.06
+  - 2.59
+  - 2.44
+  color: &id004
+  - 0.57
+  - 0.22
+  - 0.075
+  solid: true
+  kind: Container
+  yaw: 0
+- center:
+  - -13.3
+  - 1.295
+  - -5.12
+  size:
+  - 6.06
+  - 2.59
+  - 2.44
+  color: &id001
+  - 0.6
+  - 0.65
+  - 0.61
+  solid: true
+  kind: Container
+  yaw: 0
+- center:
+  - 3.7
+  - 1.295
+  - -5.12
+  size:
+  - 6.06
+  - 2.59
+  - 2.44
+  color: &id003
+  - 0.09
+  - 0.22
+  - 0.32
+  solid: true
+  kind: Container
+  yaw: 0
+- center:
+  - 3.7
+  - 3.885
+  - -5.12
+  size:
+  - 6.06
+  - 2.59
+  - 2.44
+  color: *id001
+  solid: true
+  kind: Container
+  yaw: 0
+- center:
+  - 13.53
+  - 1.295
+  - -5.12
+  size:
+  - 6.06
+  - 2.59
+  - 2.44
+  color: &id005
+  - 0.08
+  - 0.28
+  - 0.29
+  solid: true
+  kind: Container
+  yaw: 0
+- center:
+  - 13.53
+  - 3.885
+  - -5.12
+  size:
+  - 6.06
+  - 2.59
+  - 2.44
+  color: *id002
+  solid: true
+  kind: Container
+  yaw: 0
+- center:
+  - -19.45
+  - 1.295
+  - 2.08
+  size:
+  - 6.06
+  - 2.59
+  - 2.44
+  color: *id003
+  solid: true
+  kind: Container
+  yaw: 0
+- center:
+  - -13.35
+  - 1.295
+  - 2.08
+  size:
+  - 6.06
+  - 2.59
+  - 2.44
+  color: &id006
+  - 0.4
+  - 0.105
+  - 0.08
+  solid: true
+  kind: Container
+  yaw: 0
+- center:
+  - 0.8
+  - 1.295
+  - 2.08
+  size:
+  - 12.19
+  - 2.59
+  - 2.44
+  color: *id004
+  solid: true
+  kind: Container
+  yaw: 0
+- center:
+  - 0.8
+  - 3.885
+  - 2.08
+  size:
+  - 12.19
+  - 2.59
+  - 2.44
+  color: *id005
+  solid: true
+  kind: Container
+  yaw: 0
+- center:
+  - 3.8
+  - 6.475
+  - 2.08
+  size:
+  - 6.06
+  - 2.59
+  - 2.44
+  color: *id003
+  solid: true
+  kind: Container
+  yaw: 0
+- center:
+  - 12.3
+  - 1.295
+  - 2.08
+  size:
+  - 6.06
+  - 2.59
+  - 2.44
+  color: *id006
+  solid: true
+  kind: Container
+  yaw: 0
+- center:
+  - 12.3
+  - 3.885
+  - 2.08
+  size:
+  - 6.06
+  - 2.59
+  - 2.44
+  color: &id007
+  - 0.62
+  - 0.44
+  - 0.12
+  solid: true
+  kind: Container
+  yaw: 0
+- center:
+  - -21.1
+  - 1.595
+  - 9.92
+  size:
+  - 6.06
+  - 2.59
+  - 2.44
+  color: *id007
+  solid: true
+  kind: Container
+  yaw: 0
+- center:
+  - -13.6
+  - 1.595
+  - 9.92
+  size:
+  - 6.06
+  - 2.59
+  - 2.44
+  color: *id008
+  solid: true
+  kind: Container
+  yaw: 0
+- center:
+  - -13.6
+  - 4.185
+  - 9.92
+  size:
+  - 6.06
+  - 2.59
+  - 2.44
+  color: *id003
+  solid: true
+  kind: Container
+  yaw: 0
+- center:
+  - -13.6
+  - 6.7749999999999995
+  - 9.92
+  size:
+  - 6.06
+  - 2.59
+  - 2.44
+  color: *id004
+  solid: true
+  kind: Container
+  yaw: 0
+- center:
+  - -21.6
+  - 1.595
+  - 12.42
+  size:
+  - 6.06
+  - 2.59
+  - 2.44
+  color: *id006
+  solid: true
+  kind: Container
+  yaw: 0
+- center:
+  - -21.6
+  - 4.185
+  - 12.42
+  size:
+  - 6.06
+  - 2.59
+  - 2.44
+  color: *id001
+  solid: true
+  kind: Container
+  yaw: 0
+- center:
+  - -21.6
+  - 6.7749999999999995
+  - 12.42
+  size:
+  - 6.06
+  - 2.59
+  - 2.44
+  color: *id005
+  solid: true
+  kind: Container
+  yaw: 0
+- center:
+  - -15.4
+  - 1.595
+  - 12.42
+  size:
+  - 6.06
+  - 2.59
+  - 2.44
+  color: *id002
+  solid: true
+  kind: Container
+  yaw: 0
+- center:
+  - 4.43
+  - 1.295
+  - 12.42
+  size:
+  - 6.06
+  - 2.59
+  - 2.44
+  color: *id003
+  solid: true
+  kind: Container
+  yaw: 0
+- center:
+  - 13.53
+  - 1.295
+  - 12.42
+  size:
+  - 6.06
+  - 2.59
+  - 2.44
+  color: *id008
+  solid: true
+  kind: Container
+  yaw: 0
+- center:
+  - -16.4
+  - 1.295
+  - 20.12
+  size:
+  - 12.19
+  - 2.59
+  - 2.44
+  color: *id002
+  solid: true
+  kind: Container
+  yaw: 0
+- center:
+  - -16.4
+  - 3.885
+  - 20.12
+  size:
+  - 12.19
+  - 2.59
+  - 2.44
+  color: *id008
+  solid: true
+  kind: Container
+  yaw: 0
+- center:
+  - -2.25
+  - 1.295
+  - 20.12
+  size:
+  - 6.06
+  - 2.59
+  - 2.44
+  color: *id006
+  solid: true
+  kind: Container
+  yaw: 0
+- center:
+  - 3.85
+  - 1.295
+  - 20.12
+  size:
+  - 6.06
+  - 2.59
+  - 2.44
+  color: *id001
+  solid: true
+  kind: Container
+  yaw: 0
+- center:
+  - 3.85
+  - 3.885
+  - 20.12
+  size:
+  - 6.06
+  - 2.59
+  - 2.44
+  color: *id003
+  solid: true
+  kind: Container
+  yaw: 0
+- center:
+  - 13.53
+  - 1.295
+  - 20.12
+  size:
+  - 6.06
+  - 2.59
+  - 2.44
+  color: *id004
+  solid: true
+  kind: Container
+  yaw: 0
+- center:
+  - 13.53
+  - 3.885
+  - 20.12
+  size:
+  - 6.06
+  - 2.59
+  - 2.44
+  color: *id005
+  solid: true
+  kind: Container
+  yaw: 0
+- center:
+  - 13.53
+  - 6.475
+  - 20.12
+  size:
+  - 6.06
+  - 2.59
+  - 2.44
+  color: *id006
+  solid: true
+  kind: Container
+  yaw: 0
+- center:
+  - -16.4
+  - 1.445
+  - 22.62
+  size:
+  - 12.19
+  - 2.89
+  - 2.44
+  color: *id005
+  solid: true
+  kind: Container
+  yaw: 0
+- center:
+  - -16.4
+  - 4.1850000000000005
+  - 22.62
+  size:
+  - 12.19
+  - 2.59
+  - 2.44
+  color: *id007
+  solid: true
+  kind: Container
+  yaw: 0
+- center:
+  - -16.4
+  - 6.775
+  - 22.62
+  size:
+  - 12.19
+  - 2.59
+  - 2.44
+  color: *id003
+  solid: true
+  kind: Container
+  yaw: 0
+- center:
+  - 0.8
+  - 1.295
+  - 22.62
+  size:
+  - 12.19
+  - 2.59
+  - 2.44
+  color: *id008
+  solid: true
+  kind: Container
+  yaw: 0
+- center:
+  - 0.8
+  - 4.035
+  - 22.62
+  size:
+  - 12.19
+  - 2.89
+  - 2.44
+  color: *id004
+  solid: true
+  kind: Container
+  yaw: 0
+- center:
+  - 13.53
+  - 1.295
+  - 22.62
+  size:
+  - 6.06
+  - 2.59
+  - 2.44
+  color: *id002
+  solid: true
+  kind: Container
+  yaw: 0
+- center:
+  - -31.2
+  - 1.295
+  - 24.7
+  size:
+  - 12.19
+  - 2.59
+  - 2.44
+  color: *id005
+  solid: true
+  kind: Container
+  yaw: 0
+- center:
+  - -31.2
+  - 3.885
+  - 24.7
+  size:
+  - 12.19
+  - 2.59
+  - 2.44
+  color: *id004
+  solid: true
+  kind: Container
+  yaw: 0
+- center:
+  - -22.6
+  - 1.295
+  - -19.2
+  size:
+  - 12.19
+  - 2.59
+  - 2.44
+  color: *id006
+  solid: true
+  kind: Container
+  yaw: 1.5707963267948966
+- center:
+  - -22.6
+  - 3.885
+  - -19.2
+  size:
+  - 12.19
+  - 2.59
+  - 2.44
+  color: *id001
+  solid: true
+  kind: Container
+  yaw: 1.5707963267948966
+- center:
+  - -30.2
+  - 1.295
+  - -18.4
+  size:
+  - 6.06
+  - 2.59
+  - 2.44
+  color: *id007
+  solid: true
+  kind: Container
+  yaw: 0.35
+- center:
+  - -2
+  - 3.5
+  - -28
+  size:
+  - 28
+  - 7
+  - 0.25
+  color: &id009
+  - 0.26
+  - 0.3
+  - 0.29
+  solid: true
+  kind: Structure
+  yaw: 0
+- center:
+  - -16
+  - 3.5
+  - -19.5
+  size:
+  - 0.25
+  - 7
+  - 17
+  color: *id009
+  solid: true
+  kind: Structure
+  yaw: 0
+- center:
+  - -11
+  - 3.5
+  - -11
+  size:
+  - 10
+  - 7
+  - 0.25
+  color: *id009
+  solid: true
+  kind: Structure
+  yaw: 0
+- center:
+  - 5.5
+  - 3.5
+  - -11
+  size:
+  - 13
+  - 7
+  - 0.25
+  color: *id009
+  solid: true
+  kind: Structure
+  yaw: 0
+- center:
+  - -3.5
+  - 6
+  - -11
+  size:
+  - 5
+  - 2
+  - 0.25
+  color: *id009
+  solid: true
+  kind: Structure
+  yaw: 0
+- center:
+  - 12
+  - 3.5
+  - -25
+  size:
+  - 0.25
+  - 7
+  - 6
+  color: *id009
+  solid: true
+  kind: Structure
+  yaw: 0
+- center:
+  - 12
+  - 3.5
+  - -14
+  size:
+  - 0.25
+  - 7
+  - 6
+  color: *id009
+  solid: true
+  kind: Structure
+  yaw: 0
+- center:
+  - 12
+  - 5.75
+  - -19.5
+  size:
+  - 0.25
+  - 2.5
+  - 5
+  color: *id009
+  solid: true
+  kind: Structure
+  yaw: 0
+- center:
+  - -35.2
+  - 1.35
+  - 0.35
+  size:
+  - 3
+  - 2.7
+  - 3.1
+  color:
+  - 0.28
+  - 0.33
+  - 0.3
+  solid: true
+  kind: Structure
+  yaw: 0
+- center:
+  - -28
+  - 0.6
+  - 12
+  size:
+  - 1.2
+  - 1.2
+  - 1.1
+  color:
+  - 0.3
+  - 0.22
+  - 0.13
+  solid: true
+  kind: Crate
+  yaw: 0
+- center:
+  - -26
+  - 0.6
+  - -5
+  size:
+  - 1.2
+  - 1.2
+  - 1.1
+  color:
+  - 0.3
+  - 0.22
+  - 0.13
+  solid: true
+  kind: Crate
+  yaw: 0
+- center:
+  - -10
+  - 0.6
+  - -24
+  size:
+  - 1.2
+  - 1.2
+  - 1.1
+  color:
+  - 0.3
+  - 0.22
+  - 0.13
+  solid: true
+  kind: Crate
+  yaw: 0
+- center:
+  - 6
+  - 0.6
+  - -24
+  size:
+  - 1.2
+  - 1.2
+  - 1.1
+  color:
+  - 0.3
+  - 0.22
+  - 0.13
+  solid: true
+  kind: Crate
+  yaw: 0
+- center:
+  - 19.9
+  - 0.6
+  - -22.6
+  size:
+  - 1.2
+  - 1.2
+  - 1.1
+  color:
+  - 0.3
+  - 0.22
+  - 0.13
+  solid: true
+  kind: Crate
+  yaw: 0
+- center:
+  - 26.4
+  - 0.6
+  - 23.6
+  size:
+  - 1.2
+  - 1.2
+  - 1.1
+  color:
+  - 0.3
+  - 0.22
+  - 0.13
+  solid: true
+  kind: Crate
+  yaw: 0
+- center:
+  - 22.1
+  - 0.6
+  - 6.1
+  size:
+  - 1.2
+  - 1.2
+  - 1.1
+  color:
+  - 0.3
+  - 0.22
+  - 0.13
+  solid: true
+  kind: Crate
+  yaw: 0
+- center:
+  - -24
+  - 0.48
+  - 1
+  size:
+  - 0.58
+  - 0.96
+  - 0.58
+  color: *id006
+  solid: true
+  kind: Barrel
+  yaw: 0
+- center:
+  - -23
+  - 0.48
+  - 1.2
+  size:
+  - 0.58
+  - 0.96
+  - 0.58
+  color: *id003
+  solid: true
+  kind: Barrel
+  yaw: 0
+- center:
+  - 26.5
+  - 0.48
+  - -1.7
+  size:
+  - 0.58
+  - 0.96
+  - 0.58
+  color: *id006
+  solid: true
+  kind: Barrel
+  yaw: 0
+- center:
+  - 26.9
+  - 0.48
+  - -1.05
+  size:
+  - 0.58
+  - 0.96
+  - 0.58
+  color: *id002
+  solid: true
+  kind: Barrel
+  yaw: 0
+- center:
+  - 22.6
+  - 0.48
+  - 20.3
+  size:
+  - 0.58
+  - 0.96
+  - 0.58
+  color: *id007
+  solid: true
+  kind: Barrel
+  yaw: 0
+- center:
+  - 23.4
+  - 0.48
+  - 20.4
+  size:
+  - 0.58
+  - 0.96
+  - 0.58
+  color: *id002
+  solid: true
+  kind: Barrel
+  yaw: 0
+- center:
+  - 12.75
+  - 0.48
+  - -23.3
+  size:
+  - 0.58
+  - 0.96
+  - 0.58
+  color: *id003
+  solid: true
+  kind: Barrel
+  yaw: 0
+- center:
+  - -2.9
+  - 0.47
+  - 5.3
+  size:
+  - 2.4
+  - 0.94
+  - 0.5
+  color:
+  - 0.48
+  - 0.48
+  - 0.38
+  solid: true
+  kind: Barrier
+  yaw: 0
+- center:
+  - 5.6
+  - 0.47
+  - 5
+  size:
+  - 2.4
+  - 0.94
+  - 0.5
+  color:
+  - 0.48
+  - 0.48
+  - 0.38
+  solid: true
+  kind: Barrier
+  yaw: 0
+- center:
+  - 25.3
+  - 0.47
+  - 3.1
+  size:
+  - 2.4
+  - 0.94
+  - 0.5
+  color:
+  - 0.48
+  - 0.48
+  - 0.38
+  solid: true
+  kind: Barrier
+  yaw: 0
+- center:
+  - 21.1
+  - 0.47
+  - -4.2
+  size:
+  - 2.4
+  - 0.94
+  - 0.5
+  color:
+  - 0.48
+  - 0.48
+  - 0.38
+  solid: true
+  kind: Barrier
+  yaw: 0
+- center:
+  - -0.1
+  - 0.14
+  - 15.4
+  size:
+  - 1.25
+  - 0.28
+  - 0.32
+  color:
+  - 0.22
+  - 0.26
+  - 0.25
+  solid: true
+  kind: Structure
+  yaw: 0
+- center:
+  - -0.1
+  - 0.28
+  - 15.08
+  size:
+  - 1.25
+  - 0.56
+  - 0.32
+  color:
+  - 0.22
+  - 0.26
+  - 0.25
+  solid: true
+  kind: Structure
+  yaw: 0
+- center:
+  - -0.1
+  - 0.42000000000000004
+  - 14.76
+  size:
+  - 1.25
+  - 0.8400000000000001
+  - 0.32
+  color:
+  - 0.22
+  - 0.26
+  - 0.25
+  solid: true
+  kind: Structure
+  yaw: 0
+- center:
+  - -0.1
+  - 0.56
+  - 14.440000000000001
+  size:
+  - 1.25
+  - 1.12
+  - 0.32
+  color:
+  - 0.22
+  - 0.26
+  - 0.25
+  solid: true
+  kind: Structure
+  yaw: 0
+- center:
+  - -0.1
+  - 0.7000000000000001
+  - 14.120000000000001
+  size:
+  - 1.25
+  - 1.4000000000000001
+  - 0.32
+  color:
+  - 0.22
+  - 0.26
+  - 0.25
+  solid: true
+  kind: Structure
+  yaw: 0
+- center:
+  - -0.1
+  - 0.8400000000000001
+  - 13.8
+  size:
+  - 1.25
+  - 1.6800000000000002
+  - 0.32
+  color:
+  - 0.22
+  - 0.26
+  - 0.25
+  solid: true
+  kind: Structure
+  yaw: 0
+- center:
+  - -0.1
+  - 0.9800000000000001
+  - 13.48
+  size:
+  - 1.25
+  - 1.9600000000000002
+  - 0.32
+  color:
+  - 0.22
+  - 0.26
+  - 0.25
+  solid: true
+  kind: Structure
+  yaw: 0
+- center:
+  - -0.1
+  - 1.12
+  - 13.16
+  size:
+  - 1.25
+  - 2.24
+  - 0.32
+  color:
+  - 0.22
+  - 0.26
+  - 0.25
+  solid: true
+  kind: Structure
+  yaw: 0
+- center:
+  - -0.1
+  - 1.2600000000000002
+  - 12.84
+  size:
+  - 1.25
+  - 2.5200000000000005
+  - 0.32
+  color:
+  - 0.22
+  - 0.26
+  - 0.25
+  solid: true
+  kind: Structure
+  yaw: 0
+- center:
+  - 8.98
+  - 2.54
+  - 12.42
+  size:
+  - 3.1
+  - 0.16
+  - 1.15
+  color:
+  - 0.25
+  - 0.29
+  - 0.28
+  solid: true
+  kind: Structure
+  yaw: 0

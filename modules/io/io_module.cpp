@@ -3,8 +3,8 @@
 #include "core/hash/stable_hash.h"
 #include "core/io/file_io.h"
 #include "core/text/utf8.h"
-#include "scriptvm/plugin/cpp_plugin_api.h"
-#include "scriptvm/runtime/value.h"
+#include "script/plugin/cpp_plugin_api.h"
+#include "script/runtime/value.h"
 
 #include <algorithm>
 #include <charconv>
@@ -14,9 +14,9 @@
 #include <optional>
 #include <utility>
 
-namespace arp::scriptvm::plugins::io {
+namespace arp::script::plugins::io {
 
-using arp::scriptvm::Value;
+using arp::script::Value;
 
 IoFileList::IoFileList()
     : diagnostics(&arp::core::defaultCpuMemoryResource()),
@@ -52,7 +52,7 @@ IoBytesResult makeBytesResult(const arp::core::BinaryFileReadResult& read)
     result.diagnostics = read.diagnostics;
     result.bytes.reserve(read.bytes.size());
     for (const auto byte : read.bytes) {
-        result.bytes.emplace_back(arp::scriptvm::makeInt(static_cast<int>(byte)));
+        result.bytes.emplace_back(arp::script::makeInt(static_cast<int>(byte)));
     }
     return result;
 }
@@ -67,14 +67,14 @@ IoBytesResult readBytes(const String& path)
     return makeBytesResult(arp::core::readBinaryFile(std::filesystem::path(path.c_str())));
 }
 
-arp::scriptvm::Value IoBinaryResult::data() const
+arp::script::Value IoBinaryResult::data() const
 {
     return bytes;
 }
 
 std::int64_t IoBinaryResult::byteCount() const
 {
-    const auto* source = arp::scriptvm::asScriptBytes(bytes);
+    const auto* source = arp::script::asScriptBytes(bytes);
     return source ? static_cast<std::int64_t>(source->data.size()) : 0;
 }
 
@@ -109,7 +109,7 @@ IoBinaryResult readBinaryLocal(
             result.diagnostics = std::move(read.diagnostics);
             return result;
         }
-        result.bytes = arp::scriptvm::makeBytes(std::move(read.bytes));
+        result.bytes = arp::script::makeBytes(std::move(read.bytes));
         result.success = true;
         return result;
     } catch (const std::bad_alloc&) {
@@ -146,7 +146,7 @@ IoOperationResult writeBytes(const String& path, const hlist& values)
     }
     for (const auto& value : values) {
         int byte = 0;
-        if (!arp::scriptvm::tryGetInt(value, byte) || byte < 0 || byte > 255) {
+        if (!arp::script::tryGetInt(value, byte) || byte < 0 || byte > 255) {
             result.diagnostics = String(
                 "io.write_bytes received a non-byte value", &arp::core::defaultCpuMemoryResource());
             return result;
@@ -293,10 +293,10 @@ IoHashResult hashText(const String& text)
     return result;
 }
 
-} // namespace arp::scriptvm::plugins::io
+} // namespace arp::script::plugins::io
 
 namespace arp::reflection::generated {
-bool register_io_reflection(arp::scriptvm::ModuleRegistration* module);
+bool register_io_reflection(arp::script::ModuleRegistration* module);
 } // namespace arp::reflection::generated
 
 extern "C" ARP_SCRIPT_PLUGIN_EXPORT int arp_register_io(ArpScriptPluginHostV2* host)

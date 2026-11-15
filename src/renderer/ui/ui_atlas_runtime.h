@@ -3,6 +3,7 @@
 #include "core/memory/cpu_allocator.h"
 #include "core/text/utf8.h"
 #include "renderer/render_frame.h"
+#include "renderer/ui/ui_atlas_frame_budget.h"
 #include "renderer/ui/ui_text_layout.h"
 #include "ui/ui_font.h"
 #include "ui/ui_font_face_cache.h"
@@ -13,6 +14,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
+#include <stdexcept>
+#include <thread>
 #include <utility>
 
 namespace arp::renderer::ui {
@@ -240,12 +243,15 @@ public:
         // pointer still points at the (now-moved-from) source's
         // fontFaceCache_. Re-point it to *this.
         textLayout_.setFontFaceCache(&fontFaceCache_);
+        other.prepared_ = false;
         other.ok_ = false;
     }
 
     UnifiedUiAtlasRuntime& operator=(UnifiedUiAtlasRuntime&& other) noexcept
     {
         if (this != &other) {
+            prepared_ = false;
+            other.prepared_ = false;
             ok_ = other.ok_;
             baseAtlas_ = std::move(other.baseAtlas_);
             combinedAtlas_ = std::move(other.combinedAtlas_);
@@ -292,6 +298,8 @@ public:
     UnifiedUiAtlasResolveResult resolveTextFast(
         const arp::core::pmr::Vector<UiDrawCommand>& commands) const
     {
+        requireOwner();
+        discardPreparedFrame();
         if (!ok_) {
             return UnifiedUiAtlasResolveResult::failure(diagnostics_);
         }
@@ -435,6 +443,8 @@ public:
 
     void recordUploadsCompleted(std::size_t count) const
     {
+        requireOwner();
+        discardPreparedFrame();
         telemetry_.uploadsCompleted += count;
         glyphAtlas_.clearPendingUploads();
     }
@@ -527,6 +537,98 @@ public:
     void resolveInto(const arp::core::pmr::Vector<UiDrawCommand>& commands,
         UnifiedUiAtlasResolveResult& result) const
     {
+        requireOwner();
+        discardPreparedFrame();
+        resolveCommandsInto(commands, result, nullptr);
+    }
+
+    // Preparation leaves committed glyph entries, page cursors, pixels,
+    // uploads, telemetry and the caller's previous draw result untouched.
+    // Font/layout caches may warm as non-authoritative CPU memoization.
+    const UnifiedUiAtlasResolveResult& prepareFrame(
+        const arp::core::pmr::Vector<UiDrawCommand>& commands,
+        const UnifiedUiAtlasFrameBudget& budget) const
+    {
+        if (owner_ != std::this_thread::get_id())
+            throw std::runtime_error("UI-ATLAS-PREPARE-OWNER");
+        discardPreparedFrame();
+        preparedPatches_.clear();
+        preparedPixels_.clear();
+        preparedTelemetry_ = telemetry_;
+        if (!budget.maxInputCommands || !budget.maxResolvedCommands || !budget.maxTextBytes
+            || !budget.maxNewGlyphs || !budget.maxPatchBytes
+            || commands.size() > budget.maxInputCommands) {
+            preparedResult_.ok_ = false;
+            preparedResult_.diagnostics_ = text("UI-ATLAS-FRAME-BUDGET");
+            return preparedResult_;
+        }
+        std::size_t textBytes = 0;
+        for (const auto& command : commands) {
+            if (command.text.size() > budget.maxTextBytes - textBytes) {
+                preparedResult_.ok_ = false;
+                preparedResult_.diagnostics_ = text("UI-ATLAS-FRAME-TEXT-BUDGET");
+                return preparedResult_;
+            }
+            textBytes += command.text.size();
+        }
+        preparedGlyphAtlas_.beginPreparedFrame(glyphAtlas_, frameSequence_ + 1u);
+        preparedGlyphAtlas_.desc_.dynamicGlyphBudgetPerFrame =
+            std::min(glyphAtlas_.desc().dynamicGlyphBudgetPerFrame, budget.maxNewGlyphs);
+        resolveCommandsInto(commands, preparedResult_, &budget);
+        if (preparedResult_.ok()) {
+            // Only capacities change here. Commit appends owning records and
+            // copies already-rasterized patches without allocating/calling UI.
+            glyphAtlas_.reservePreparedAppend(preparedGlyphAtlas_);
+            prepared_ = true;
+        }
+        return preparedResult_;
+    }
+
+    bool hasPreparedFrame() const noexcept
+    {
+        return owner_ == std::this_thread::get_id() && prepared_;
+    }
+
+    bool commitPreparedFrame(UnifiedUiAtlasResolveResult& result) const noexcept
+    {
+        if (!hasPreparedFrame() || &result == &preparedResult_)
+            return false;
+        for (const auto& patch : preparedPatches_)
+            for (std::uint32_t y = 0; y < patch.height; ++y) {
+                const auto target =
+                    (std::size_t(patch.y + y) * combinedAtlas_.extent.width + patch.x) * 4u;
+                const auto source = patch.offset + std::size_t(y) * patch.width * 4u;
+                std::copy_n(preparedPixels_.begin() + source,
+                    std::size_t(patch.width) * 4u,
+                    combinedAtlas_.rgba8.begin() + target);
+            }
+        glyphAtlas_.commitPreparedAppend(preparedGlyphAtlas_);
+        telemetry_ = preparedTelemetry_;
+        ++frameSequence_;
+        result.commands_.swap(preparedResult_.commands_);
+        result.diagnostics_.swap(preparedResult_.diagnostics_);
+        std::swap(result.ok_, preparedResult_.ok_);
+        prepared_ = false;
+        return true;
+    }
+
+    void discardPreparedFrame() const noexcept
+    {
+        if (owner_ == std::this_thread::get_id())
+            prepared_ = false;
+    }
+
+private:
+    void requireOwner() const
+    {
+        if (owner_ != std::this_thread::get_id())
+            throw std::runtime_error("UI-ATLAS-PREPARE-OWNER");
+    }
+
+    void resolveCommandsInto(const arp::core::pmr::Vector<UiDrawCommand>& commands,
+        UnifiedUiAtlasResolveResult& result,
+        const UnifiedUiAtlasFrameBudget* budget) const
+    {
         const auto fail = [&](const arp::core::pmr::String& diagnostic) {
             result.ok_ = false;
             result.diagnostics_ = diagnostic;
@@ -552,10 +654,17 @@ public:
             return slot;
         };
         resolved.reserve(commands.size());
-        glyphAtlas_.beginFrame(++frameSequence_);
+        auto& glyphCache = budget ? preparedGlyphAtlas_ : glyphAtlas_;
+        auto& telemetry = budget ? preparedTelemetry_ : telemetry_;
+        if (!budget)
+            glyphCache.beginFrame(++frameSequence_);
 
         for (const auto& command : commands) {
             if (command.kind != UiDrawCommandKind::Text) {
+                if (budget && count >= budget->maxResolvedCommands) {
+                    fail(text("UI-ATLAS-FRAME-DRAW-BUDGET"));
+                    return;
+                }
                 append(command);
                 continue;
             }
@@ -563,30 +672,32 @@ public:
             const auto layout = textLayout_.resolveBorrowed(layoutKeyFor(command));
             if (!layout.ok()) {
                 if (layout.diagnostics().find("shaping") != arp::core::pmr::String::npos) {
-                    ++telemetry_.unsupportedScriptCount;
+                    ++telemetry.unsupportedScriptCount;
                 }
                 fail(layout.diagnostics());
                 return;
             }
 
             for (const auto& quad : layout.run().glyphQuads) {
-                const auto glyph = glyphAtlas_.resolveGlyphBorrowed({
+                const GlyphAtlasBorrowRequest request{
                     quad.glyph,
                     dimensionFor(quad.localRect.width),
                     dimensionFor(quad.localRect.height),
                     quad.advanceX,
                     quad.rasterOriginX,
                     quad.rasterOriginY,
-                });
+                };
+                const auto glyph = budget ? glyphCache.prepareGlyphBorrowed(request, glyphAtlas_)
+                                          : glyphCache.resolveGlyphBorrowed(request);
                 if (!glyph.ok()) {
                     fail(glyph.diagnostics());
                     return;
                 }
                 if (glyph.cacheHit()) {
-                    ++telemetry_.glyphHits;
+                    ++telemetry.glyphHits;
                 } else {
-                    ++telemetry_.glyphMisses;
-                    const auto written = writeGlyphPixels(command, quad, glyph.entry());
+                    ++telemetry.glyphMisses;
+                    const auto written = writeGlyphPixels(command, quad, glyph.entry(), budget);
                     if (!written.ok()) {
                         fail(written.diagnostics());
                         return;
@@ -615,7 +726,7 @@ public:
                             combinedAtlas_.extent.height);
                     }
                 }
-                telemetry_.pageCount = glyphAtlas_.pageCount();
+                telemetry.pageCount = glyphCache.pageCount();
 
                 // SDF glyphs: the quad geometry (localRect, advanceX) is in
                 // raster-space pixels (kSdfSampleSizePx, e.g. 48px) because
@@ -657,6 +768,10 @@ public:
                 glyphCommand.color[3] = command.color[3];
                 if (!clipGlyphCommand(glyphCommand)) {
                     continue;
+                }
+                if (budget && count >= budget->maxResolvedCommands) {
+                    fail(text("UI-ATLAS-FRAME-DRAW-BUDGET"));
+                    return;
                 }
                 auto& slot = append(glyphCommand);
                 slot.textureResourceId = logicalAtlasResourceId_;
@@ -847,9 +962,27 @@ private:
         return command.textureSourceRect.valid();
     }
 
-    WriteGlyphResult writeGlyphPixels(
-        const UiDrawCommand& command, const GlyphQuad& quad, const GlyphAtlasEntry& entry) const
+    WriteGlyphResult writeGlyphPixels(const UiDrawCommand& command,
+        const GlyphQuad& quad,
+        const GlyphAtlasEntry& entry,
+        const UnifiedUiAtlasFrameBudget* budget = nullptr) const
     {
+        if (budget
+            && (!entry.atlasRect.valid() || !std::isfinite(entry.atlasRect.x)
+                || !std::isfinite(entry.atlasRect.y) || !std::isfinite(entry.atlasRect.width)
+                || !std::isfinite(entry.atlasRect.height) || entry.atlasRect.x < 0
+                || entry.atlasRect.y < 0
+                || double(entry.atlasRect.x) + entry.atlasRect.width > combinedAtlas_.extent.width
+                || double(glyphPageOriginY_) + entry.atlasRect.y + entry.atlasRect.height
+                    > combinedAtlas_.extent.height))
+            return {false, text("UI-ATLAS-FRAME-PATCH-BOUNDS")};
+        const auto width = static_cast<std::uint32_t>(entry.atlasRect.width);
+        const auto height = static_cast<std::uint32_t>(entry.atlasRect.height);
+        const auto patchBytes = std::uint64_t(width) * height * 4u;
+        if (budget
+            && (patchBytes > budget->maxPatchBytes
+                || preparedPixels_.size() > budget->maxPatchBytes - patchBytes))
+            return {false, text("UI-ATLAS-FRAME-PATCH-BUDGET")};
         arp::ui::UiFontRasterizeDesc rasterDesc;
         WriteGlyphResult result;
         rasterDesc.face = resolveFontFace(quad, result);
@@ -873,6 +1006,17 @@ private:
         const auto rasterized = arp::ui::UiFontTextRasterizer(fontFaceCache_).rasterize(rasterDesc);
         if (!rasterized.ok()) {
             return {false, rasterized.diagnostic().message};
+        }
+        PixelPatch patch;
+        if (budget) {
+            patch = {static_cast<std::uint32_t>(entry.atlasRect.x),
+                glyphPageOriginY_ + static_cast<std::uint32_t>(entry.atlasRect.y),
+                width,
+                height,
+                preparedPixels_.size()};
+            preparedPixels_.resize(
+                preparedPixels_.size() + static_cast<std::size_t>(patchBytes), 0);
+            preparedPatches_.push_back(patch);
         }
         for (const auto& pixel : rasterized.text().pixels) {
             const auto alpha = static_cast<std::uint8_t>(
@@ -898,12 +1042,24 @@ private:
                     std::ceil(static_cast<float>(y0) + std::max(1.0f, pixel.height))));
             for (std::uint32_t y = y0; y < y1; ++y) {
                 for (std::uint32_t x = x0; x < x1; ++x) {
-                    const auto offset =
-                        (static_cast<std::size_t>(y) * combinedAtlas_.extent.width + x) * 4u;
-                    combinedAtlas_.rgba8[offset + 0u] = 255u;
-                    combinedAtlas_.rgba8[offset + 1u] = 255u;
-                    combinedAtlas_.rgba8[offset + 2u] = 255u;
-                    combinedAtlas_.rgba8[offset + 3u] = alpha;
+                    if (budget) {
+                        if (x < patch.x || y < patch.y || x - patch.x >= patch.width
+                            || y - patch.y >= patch.height)
+                            continue;
+                        const auto offset = patch.offset
+                            + (std::size_t(y - patch.y) * patch.width + x - patch.x) * 4u;
+                        preparedPixels_[offset + 0u] = 255u;
+                        preparedPixels_[offset + 1u] = 255u;
+                        preparedPixels_[offset + 2u] = 255u;
+                        preparedPixels_[offset + 3u] = alpha;
+                    } else {
+                        const auto offset =
+                            (static_cast<std::size_t>(y) * combinedAtlas_.extent.width + x) * 4u;
+                        combinedAtlas_.rgba8[offset + 0u] = 255u;
+                        combinedAtlas_.rgba8[offset + 1u] = 255u;
+                        combinedAtlas_.rgba8[offset + 2u] = 255u;
+                        combinedAtlas_.rgba8[offset + 3u] = alpha;
+                    }
                 }
             }
         }
@@ -930,6 +1086,21 @@ private:
     arp::core::pmr::Vector<arp::ui::UiFontFaceDesc> fontFaces_{
         &arp::core::defaultCpuMemoryResource()};
     mutable GlyphAtlasCache glyphAtlas_{{1u, 1u, 1u}};
+
+    struct PixelPatch {
+        std::uint32_t x = 0, y = 0, width = 0, height = 0;
+        std::size_t offset = 0;
+    };
+
+    std::thread::id owner_ = std::this_thread::get_id();
+    mutable bool prepared_ = false;
+    mutable UnifiedUiAtlasResolveResult preparedResult_;
+    mutable GlyphAtlasCache preparedGlyphAtlas_{{1u, 1u, 1u}};
+    mutable UnifiedUiAtlasRuntimeTelemetry preparedTelemetry_;
+    mutable arp::core::pmr::Vector<PixelPatch> preparedPatches_{
+        &arp::core::defaultCpuMemoryResource()};
+    mutable arp::core::pmr::Vector<std::uint8_t> preparedPixels_{
+        &arp::core::defaultCpuMemoryResource()};
 };
 
 } // namespace arp::renderer::ui

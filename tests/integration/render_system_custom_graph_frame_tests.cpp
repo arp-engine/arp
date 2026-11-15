@@ -5,6 +5,7 @@
 #include "rhi/backends/null/null_backend.h"
 #include "rhi/gpu_resources.h"
 #include "rhi/gpu_swapchain.h"
+#include "tests/fixtures/owned_render_payload.h"
 
 #include <cassert>
 #include <filesystem>
@@ -13,6 +14,10 @@
 #include <string>
 
 namespace {
+
+struct SceneTag {
+    static constexpr auto name = "tests/render_system_custom_graph_frame/ScenePayload";
+};
 
 std::filesystem::path projectRoot()
 {
@@ -43,27 +48,24 @@ void forbidText(const std::pmr::string& text, const std::pmr::string& token)
 
 arp::renderer::CustomRenderFrameWorkload makeWorkload(std::uint64_t frameSerial)
 {
-    static int scenePayload = 0;
-
     arp::renderer::CustomRenderFrameWorkloadDesc desc;
     desc.extent = arp::rhi::Extent2D{320, 180};
     desc.colorFormat = arp::rhi::TextureFormat::Bgra8Unorm;
     desc.frameSerial = frameSerial;
     desc.backbufferState = arp::rhi::ResourceState::Present;
-    desc.scene = arp::renderer::CustomWorkloadSection::enabled({
-        arp::renderer::CustomWorkloadPayloadKind::SceneDrawPlan,
-        &scenePayload,
-        "tests/render_system_custom_graph_frame/ScenePayload",
-        1u,
-    });
+    desc.scene = arp::renderer::CustomWorkloadSection::enabled(arp::test::captureRenderPayload(
+        arp::test::RenderPayloadToken<arp::renderer::CustomWorkloadPayloadKind::SceneDrawPlan,
+            SceneTag>{}));
     return arp::renderer::CustomRenderFrameWorkload(desc);
 }
 
 void assertInvalidRuntimeReportsNotValid()
 {
     arp::platform::RenderSystem runtime;
-    const auto result = runtime.renderGraphFrame(
-        arp::rhi::AcquiredFrame{false, "not acquired", 7u, 0u}, makeWorkload(7u));
+    const auto result =
+        runtime.renderGraphFrame(arp::rhi::AcquiredFrame{false, "not acquired", 7u, 0u},
+            makeWorkload(7u),
+            arp::rhi::CommandEncoderDesc{"InvalidRuntime"});
     assert(!result.success);
     assert(result.diagnostics.find("render system is not valid") != std::pmr::string::npos);
 }
@@ -180,19 +182,17 @@ void assertPlatformSourceUsesRhiFrameContract(
     forbidText(text, "renderer::addCustomPipelineComposition");
     forbidText(text, "impl_->pipeline->populateCustomGraphComposition");
     requireText(text, "renderer::RenderPipelineGraphCompositionContext");
-    requireText(text, "pipelineRequest.pipelinePayload");
-    requireText(text, "pipelineRequest.pipelinePayloadContractName");
-    requireText(text, "pipelineRequest.pipelinePayloadContractVersion");
-    requireText(text, "workload.scenePayloadContractName()");
-    requireText(text, "workload.scenePayloadContractVersion()");
+    requireText(text, "pipelineRequest.ownedPayload");
+    forbidText(text, "pipelineRequest.pipelinePayload");
     forbidText(text, "impl_->pipeline->recordGraph(graphContext");
     forbidText(text, "impl_->pipeline->supportsGraphPostprocess");
     forbidText(text, "impl_->pipeline->recordGraphPostprocess");
     forbidText(text, "supportsGraphScenePass");
     forbidText(text, "recordGraphScenePass");
     forbidText(text, "PiKa");
-    requireText(text, "textureBinding.explicitUpload");
-    requireText(text, "textureBinding.textureResource");
+    requireText(text, "particleRenderer->prepareFrame(");
+    requireText(text, "particlePayload->preparation");
+    requireText(text, "preparedParticles = std::move(preparedParticles)");
     requireText(text, "impl_->particleRenderer->recordPass");
     requireText(text, "impl_->guiRenderer->recordPass");
     requireText(text, "graph.execute()");

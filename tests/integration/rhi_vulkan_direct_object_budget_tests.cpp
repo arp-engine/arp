@@ -2,6 +2,8 @@
 #include "renderer/volumetric_cloud/cloud_gpu_contract.h"
 #include "rhi/backends/vulkan/vulkan_backend_objects.h"
 #include "rhi/backends/vulkan/vulkan_native_commands.h"
+#include "rhi/frontend/diagnostics/telemetry_direct_objects.h"
+#include "rhi/frontend/memory/memory_physical_budget_ledger.h"
 #include "tests/fixtures/vulkan_heap_owner_fixture.h"
 
 #include <array>
@@ -9,6 +11,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string_view>
+#include <utility>
 
 namespace {
 using namespace arp;
@@ -40,16 +43,27 @@ void contract()
             invalid.directObjectBudget.descriptorCapacity = 0;
         const auto report = rhi_vulkan::describeVulkanRhiDevice(invalid);
         assert(!report.success && report.diagnostics == "RHI-DIRECT-OBJECT-BUDGET-INVALID");
-        assert(!rhi_vulkan::createVulkanRhiDevice(invalid));
+        const auto rejected = rhi_vulkan::createVulkanRhiDevice(invalid);
+        assert(!rejected
+            && rejected.status().diagnosticIdView() == "RHI-DIRECT-OBJECT-BUDGET-INVALID"
+            && report.creationStatus.diagnosticIdView() == rejected.status().diagnosticIdView());
     }
-    auto device = rhi_vulkan::createVulkanRhiDevice(desc);
+    auto constructionQuota = core::makeShared<core::CpuMemoryQuota>(1u);
+    {
+        core::CpuMemoryQuotaScope scope(constructionQuota);
+        const auto rejected = rhi_vulkan::createVulkanRhiDevice(desc);
+        assert(
+            !rejected && rejected.status().diagnosticIdView() == "RHI-DEVICE-CREATION-ALLOCATION");
+    }
+    assert(!constructionQuota->liveBytes());
+    auto device = rhi_vulkan::createVulkanRhiDevice(desc).takeValue();
     assert(device);
     // Vulkan staging pages are allocated by this same resource allocator.
     // Their category must not be added to ResourceAllocation a second time.
     assert(observation(*device, PhysicalBudgetCategory::UploadStaging).chargeRelation
         == PhysicalBudgetChargeRelation::OverlapsResourceAllocation);
-    auto first = device->createPipelineLayout({});
-    auto second = device->createPipelineLayout({});
+    auto first = device->createPipelineLayout({}).takeValue();
+    auto second = device->createPipelineLayout({}).takeValue();
     assert(first && second && !device->createPipelineLayout({}));
     auto pipelines = observation(*device, PhysicalBudgetCategory::DirectPipelineObjects);
     assert(pipelines.current == 2 && pipelines.peak == 2 && pipelines.rejectionCount == 1);
@@ -61,14 +75,18 @@ void contract()
     assert(!observation(*device, PhysicalBudgetCategory::DirectPipelineObjects).current);
 
     // Metadata-only host contract: no native payload or completion claim.
-    auto arena = device->createDescriptorArena({"generation A", 2, 2});
-    auto other = device->createDescriptorArena({"generation B", 2, 2});
-    assert(arena && other && !device->createDescriptorArena({"exhausted", 1, 1}));
+    auto arena = device->createDescriptorArena({"generation A", 2, 2}).takeValue();
+    auto other = device->createDescriptorArena({"generation B", 2, 2}).takeValue();
+    assert(arena && other);
+    const auto exhausted = device->createDescriptorArena({"exhausted", 1, 1});
+    assert(!exhausted && exhausted.status().diagnosticIdView() == "RHI-DIRECT-DESCRIPTOR-BUDGET");
     DescriptorTableDesc tableDesc{
         "retained host table", DescriptorType::UniformBuffer, ShaderStage::Compute, 1};
-    auto table = arena->allocateDescriptorTable(tableDesc);
+    auto table = arena->allocateDescriptorTable(tableDesc).takeValue();
     assert(table && table->isCurrentAllocation());
-    arena->reset();
+    const auto resetFailure = arena->reset();
+    assert(!resetFailure
+        && resetFailure.diagnosticIdView() == "RHI-DIRECT-DESCRIPTOR-GENERATION-BUDGET");
     assert(!table->isCurrentAllocation());
     const auto refused = arena->allocateTable(tableDesc);
     assert(!refused.success && refused.diagnostics == "RHI-DIRECT-DESCRIPTOR-GENERATION-BUDGET");
@@ -83,11 +101,12 @@ void contract()
     other.reset();
     assert(!observation(*device, PhysicalBudgetCategory::DirectDescriptorArenas).current);
     // Explicit slack admits overlapping generations, each charged once.
-    arena = device->createDescriptorArena({"overlapping generations", 1, 2});
-    auto old = arena->allocateDescriptorTable(tableDesc);
+    arena = device->createDescriptorArena({"overlapping generations", 1, 2}).takeValue();
+    assert(exhausted.status().diagnosticIdView() == "RHI-DIRECT-DESCRIPTOR-BUDGET");
+    auto old = arena->allocateDescriptorTable(tableDesc).takeValue();
     assert(old);
     arena->reset();
-    auto next = arena->allocateDescriptorTable(tableDesc);
+    auto next = arena->allocateDescriptorTable(tableDesc).takeValue();
     auto generations = observation(*device, PhysicalBudgetCategory::DirectDescriptorArenas);
     assert(next && !old->isCurrentAllocation() && generations.current == 4
         && generations.liveCount == 2);
@@ -101,7 +120,7 @@ void contract()
     assert(!observation(*device, PhysicalBudgetCategory::DirectDescriptorArenas).current);
     auto unconfigured = desc;
     unconfigured.directObjectBudget = {};
-    auto legacy = rhi_vulkan::createVulkanRhiDevice(unconfigured);
+    auto legacy = rhi_vulkan::createVulkanRhiDevice(unconfigured).takeValue();
     assert(legacy
         && !legacy->physicalBudgetLedger()
             .category(PhysicalBudgetCategory::DirectPipelineObjects)
@@ -180,7 +199,7 @@ int native()
     PipelineLayoutDesc layoutDesc;
     layoutDesc.descriptorLayouts.push_back(bindings);
     layoutDesc.descriptorSets.push_back({0, bindings.name});
-    auto layout = device->createPipelineLayout(layoutDesc);
+    auto layout = device->createPipelineLayout(layoutDesc).takeValue();
     assert(layout);
     ShaderPackageDesc package;
     package.label = "cloud_temporal";
@@ -203,7 +222,7 @@ int native()
     failPipeline = true;
     assert(!device->createComputePipeline(definition) && !failPipeline);
     assert(observation(*device, PhysicalBudgetCategory::DirectPipelineObjects).current == 1);
-    auto pipeline = device->createComputePipeline(definition);
+    auto pipeline = device->createComputePipeline(definition).takeValue();
     assert(pipeline
         && rhi_vulkan::vulkanRhiNativePayload(*pipeline)->backendVulkanComputePipelineHandle());
     const auto before = rhi_vulkan::inspectVulkanRhiNativeResourceStats(*device);
@@ -211,37 +230,43 @@ int native()
     const auto after = rhi_vulkan::inspectVulkanRhiNativeResourceStats(*device);
     assert(after.nativeShaderModuleCreateCount == before.nativeShaderModuleCreateCount
         && after.nativeComputePipelineCreateCount == before.nativeComputePipelineCreateCount);
-    auto arena = device->createDescriptorArena({"retained native generation", 1, 4});
+    auto arena = device->createDescriptorArena({"retained native generation", 1, 4}).takeValue();
     assert(arena);
     failDescriptors = true;
     assert(!arena->allocateDescriptorSet({bindings.name, bindings}) && !failDescriptors);
     assert(!arena->stats().allocatedSets && !arena->stats().allocatedDescriptors);
     assert(observation(*device, PhysicalBudgetCategory::DirectDescriptorArenas).current == 4);
-    auto set = arena->allocateDescriptorSet({bindings.name, bindings});
+    auto set = arena->allocateDescriptorSet({bindings.name, bindings}).takeValue();
     assert(set && rhi_vulkan::vulkanRhiNativePayload(*set)->backendVulkanDescriptorSetHandle());
     std::array<core::UniquePtr<GpuBuffer>, 4> buffers;
     for (std::uint32_t i = 0; i < buffers.size(); ++i) {
-        buffers[i] = device->createBuffer({"retention binding",
-            sizeof(renderer::cloud::CloudGpuConstants),
-            i == 0 ? ResourceUsage::UniformBuffer : ResourceUsage::StorageBuffer,
-            MemoryUsage::CpuToGpu,
-            i == 3 ? ResourceState::ShaderWrite : ResourceState::ShaderRead});
+        buffers[i] = device
+                         ->createBuffer({"retention binding",
+                             sizeof(renderer::cloud::CloudGpuConstants),
+                             i == 0 ? ResourceUsage::UniformBuffer : ResourceUsage::StorageBuffer,
+                             MemoryUsage::CpuToGpu,
+                             i == 3 ? ResourceState::ShaderWrite : ResourceState::ShaderRead})
+                         .takeValue();
         assert(buffers[i]
             && set->write({i, types[i], buffers[i]->id(), DescriptorResourceKind::Buffer}).success);
     }
-    auto encoder = device->createCommandEncoder({"NativeRetainedDirectObjects"});
+    CommandEncoderDesc recording{"NativeRetainedDirectObjects"};
+    recording.maxResourceOwners =
+        static_cast<std::uint32_t>(buffers.size() + 2u); // pipeline and set version
+    auto encoder = device->createCommandEncoder(recording).takeValue();
     auto pass = encoder->beginComputePass({"record native bindings"});
-    assert(pass && pass->setPipeline(*pipeline).success && pass->bindDescriptorSet(0, *set).success
-        && pass->end().success);
-    pass.reset();
+    assert(pass && pass.value()->setPipeline(*pipeline).ok()
+        && pass.value()->bindDescriptorSet(0, *set).ok() && pass.value()->end().ok());
+    std::move(pass).takeValue().reset();
     auto command = encoder->finish();
-    auto gate = device->createTimelineSemaphore(0);
-    auto fence = device->createFence();
+    auto gate = device->createTimelineSemaphore(0).takeValue();
+    auto fence = device->createFence().takeValue();
     assert(command && gate && fence);
-    const auto submitted = device->queue().submit(*command, gate.get(), 1, nullptr, 0, fence.get());
+    const auto submitted =
+        device->queue().submit(*command.value(), gate.get(), 1, nullptr, 0, fence.get());
     assert(submitted.success && !fence->isSignaled());
     encoder.reset();
-    command.reset();
+    std::move(command).takeValue().reset();
     pipeline.reset();
     arena->reset();
     assert(!set->isCurrentAllocation());
@@ -260,7 +285,7 @@ int native()
     assert(observation(*device, PhysicalBudgetCategory::DirectPipelineObjects).current == 1);
     assert(!observation(*device, PhysicalBudgetCategory::DirectDescriptorArenas).current);
     arena->reset();
-    auto recovered = arena->allocateDescriptorSet({bindings.name, bindings});
+    auto recovered = arena->allocateDescriptorSet({bindings.name, bindings}).takeValue();
     assert(recovered);
     recovered.reset();
     arena.reset();
@@ -270,11 +295,11 @@ int native()
     assert(!observation(*device, PhysicalBudgetCategory::DirectDescriptorArenas).current);
     // Last native owners can outlive the device wrapper. Their charge tokens
     // must survive too, then disappear with native payload destruction.
-    layout = device->createPipelineLayout(layoutDesc);
+    layout = device->createPipelineLayout(layoutDesc).takeValue();
     definition.layout = layout.get();
-    pipeline = device->createComputePipeline(definition);
-    arena = device->createDescriptorArena({"beyond device wrapper", 1, 4});
-    set = arena->allocateDescriptorSet({bindings.name, bindings});
+    pipeline = device->createComputePipeline(definition).takeValue();
+    arena = device->createDescriptorArena({"beyond device wrapper", 1, 4}).takeValue();
+    set = arena->allocateDescriptorSet({bindings.name, bindings}).takeValue();
     assert(pipeline && set);
     auto pipelinePayload = rhi_vulkan::vulkanRhiNativePayload(*pipeline);
     auto descriptorPayload = rhi_vulkan::vulkanRhiNativePayload(*set);

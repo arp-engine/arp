@@ -1,14 +1,14 @@
 #pragma once
 #include "physics/2d/physics_world_2d.h"
 #include "scene/transform.h"
-#include "scriptvm/aot/script_value_memory_accountant.h"
+#include "script/aot/script_value_memory_accountant.h"
 
 namespace arp::scene2d {
 template <class T>
 inline bool describeScalarScriptValue(
-    const scriptvm::Value& value, scriptvm::ScriptValueMemoryDescriptor& out) noexcept
+    const script::Value& value, script::ScriptValueMemoryDescriptor& out) noexcept
 {
-    if (const auto* data = scriptvm::checkedOwnedValuePayload<T>(value)) {
+    if (const auto* data = script::checkedOwnedValuePayload<T>(value)) {
         out.allocationIdentity = data;
         out.retainedBytes = 0;
         return true;
@@ -19,11 +19,11 @@ inline bool describeScalarScriptValue(
 // Owned native values embed scalar fields in their allocator-accounted Value
 // carrier. ShapeDesc additionally owns one explicit PMR point buffer.
 inline bool describeScriptValueMemory(
-    void*, const scriptvm::Value& value, scriptvm::ScriptValueMemoryDescriptor& out) noexcept
+    void*, const script::Value& value, script::ScriptValueMemoryDescriptor& out) noexcept
 {
     if (value.is_native_reference())
         return false;
-    if (const auto* shape = scriptvm::checkedOwnedValuePayload<physics2d::ShapeDesc>(value)) {
+    if (const auto* shape = script::checkedOwnedValuePayload<physics2d::ShapeDesc>(value)) {
         out.allocationIdentity = shape->points.capacity()
             ? static_cast<const void*>(shape->points.data())
             : static_cast<const void*>(shape);

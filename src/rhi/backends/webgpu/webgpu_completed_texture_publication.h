@@ -2,9 +2,9 @@
 #include "rhi/backends/webgpu/webgpu_backend_objects.h"
 #include "rhi/backends/webgpu/webgpu_native_payloads.h"
 #include "rhi/backends/webgpu/webgpu_ordinary_resource_retention.h"
-#include "rhi/frontend/completed_depth_texture_source.h"
-#include "rhi/frontend/descriptor_completed_texture.h"
-#include "rhi/frontend/resource_leases.h"
+#include "rhi/frontend/descriptor/descriptor_completed_texture.h"
+#include "rhi/frontend/resource/completed_depth_texture_source.h"
+#include "rhi/frontend/resource/resource_leases.h"
 
 namespace arp::rhi_webgpu {
 // CompletedTextureDescriptor2 authorizes retained metadata only. The original

@@ -1,6 +1,6 @@
 #pragma once
 #include "rhi/backends/metal/metal_zero_base_indirect_packet_storage.h"
-#include "rhi/frontend/bindless_recording_validation.h"
+#include "rhi/frontend/bindless/bindless_recording_validation.h"
 
 namespace arp::rhi_metal {
 // Exact cold native correspondence; no encoder, dispatch or writer authority.

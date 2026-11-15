@@ -6,12 +6,13 @@
 
 namespace arp::rhi_metal {
 
-arp::core::UniquePtr<rhi::QueryPool> createMetalRhiQueryPool(const rhi::QueryPoolDesc& desc,
+rhi::Result<core::UniquePtr<rhi::QueryPool>> createMetalRhiQueryPool(const rhi::QueryPoolDesc& desc,
     const rhi::semantics::NativeBackendCapabilityContract& capabilityContract)
 {
+    using QueryResult = rhi::Result<core::UniquePtr<rhi::QueryPool>>;
     const auto descriptorValidation = rhi::validateQueryPoolDesc(desc);
     if (!descriptorValidation.success) {
-        return {};
+        return QueryResult::failure(descriptorValidation.diagnostics);
     }
     const bool timestamp = desc.type == rhi::QueryType::Timestamp;
     const bool pipelineStatistics = desc.type == rhi::QueryType::PipelineStatistics;
@@ -19,19 +20,19 @@ arp::core::UniquePtr<rhi::QueryPool> createMetalRhiQueryPool(const rhi::QueryPoo
         && (!rhi::semantics::hasExecutableOptionalNativeFeature(
                 capabilityContract, rhi::semantics::NativeBackendFeature::TimestampQueries)
             || !metalRhiNativeTimestampQueriesAvailable())) {
-        return {};
+        return QueryResult::failure("RHI-METAL-TIMESTAMP-QUERY-API-UNAVAILABLE");
     }
     if (pipelineStatistics
         && (!rhi::semantics::hasExecutableOptionalNativeFeature(
                 capabilityContract, rhi::semantics::NativeBackendFeature::PipelineStatisticsQueries)
             || !metalRhiNativePipelineStatisticsQueriesAvailable())) {
-        return {};
+        return QueryResult::failure("RHI-METAL-PIPELINE-STATISTICS-QUERY-API-UNAVAILABLE");
     }
     auto payload = createMetalRhiNativeQueryPoolPayload(desc);
     if (!payload || !payload->nativeRuntimeBacked) {
-        return {};
+        return QueryResult::failure("RHI-METAL-QUERY-POOL-NATIVE-RUNTIME-UNAVAILABLE");
     }
-    return arp::core::makeUnique<MetalRhiQueryPool>(std::move(payload), desc);
+    return QueryResult::success(arp::core::makeUnique<MetalRhiQueryPool>(std::move(payload), desc));
 }
 
 const MetalRhiQueryPool* asMetalRhiQueryPool(const rhi::QueryPool& pool)

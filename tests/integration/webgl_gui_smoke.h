@@ -2,8 +2,12 @@
 #include "platform/render_system.h"
 #include "platform/render_system_ordered_graphics.h"
 #include "renderer/gui/gui_ordered_renderer.h"
+#include "tests/fixtures/pool_reuse_result_fixture.h"
 #include "tests/fixtures/scene_2d_fixture.h"
 #include "webgl_product_performance.h"
+
+#include <cstdio>
+#include <string_view>
 
 namespace arp::rhi::webgl::test {
 EM_JS(int, guiMode, (), {
@@ -46,7 +50,7 @@ public:
 
     void build(render_graph::FrameGraph& graph, render_graph::TextureHandle target) override
     {
-        const auto& extent = graph.texture(target).desc().extent;
+        const auto extent = graph.textureDesc(target).extent;
         const auto source = graph.importTextureRef(offscreen_);
         graph.addPass("GuiOffscreenColor")
             .writeAttachment(source,
@@ -107,8 +111,14 @@ public:
         const auto reject = [&](const char* diagnostic) {
             const auto result =
                 renderer_.addPass(graph, target, commands, "image", 0, LoadOp::Clear);
-            if (result.success || result.diagnostics != diagnostic)
+            if (result.success || result.diagnostics != diagnostic) {
+                std::fprintf(stderr,
+                    "GUI negative expected %s, received success=%d diagnostic=%s\n",
+                    diagnostic,
+                    result.success,
+                    result.diagnostics.c_str());
                 throw core::DiagnosticError("GUI-NEGATIVE-DIAGNOSTIC");
+            }
         };
         if (validationChecks) {
             commands[2].sdfMode = true;
@@ -187,7 +197,7 @@ public:
                     {1, DescriptorType::Sampler, ShaderStage::Fragment}}});
             definition.descriptorSets.push_back({0, "GuiBitmapSet"});
             definition.pushConstantRanges.push_back({ShaderStage::Vertex, 0, 64});
-            auto layout = core::shareUnique(device->createPipelineLayout(definition));
+            auto layout = core::shareUnique(device->createPipelineLayout(definition).takeValue());
             const char* id = nullptr;
             if (!layout
                 || (id = device->selectPipelineInputs(layout, artifact, {1, {1, 1024, 4096}, {}})))
@@ -208,7 +218,7 @@ public:
             stream.strideBytes = 8;
             stream.attributes = {{0, 0, VertexFormat::Float32x2}};
             state.vertexBuffers.push_back(std::move(stream));
-            auto pipeline = core::shareUnique(device->createRenderPipeline(state));
+            auto pipeline = core::shareUnique(device->createRenderPipeline(state).takeValue());
             if (!pipeline)
                 throw core::DiagnosticError(device->diagnostic());
             OrderedGraphicsExecutionRequest request;
@@ -218,9 +228,10 @@ public:
             request.maxCpuMetadataBytes = 256 * 1024;
             request.requirements = {1, 1, 64, 64, 1, 16, 8, 0, 1};
             auto quota = core::makeShared<core::CpuMemoryQuota>(request.maxCpuMetadataBytes);
-            auto execution =
-                core::shareUnique(device->createOrderedGraphicsExecution(request, quota, id));
-            if (!execution || (id = device->enableSurfaceLifecycle({1, true, 8})))
+            auto createdExecution = device->createOrderedGraphicsExecution(request, quota);
+            createdExecution.status().requireSuccess();
+            auto execution = core::shareUnique(std::move(createdExecution).takeValue());
+            if ((id = device->enableSurfaceLifecycle({1, true, 8})))
                 throw core::DiagnosticError(id);
             resource::ResourceManager resources;
             if (!arp::tests::loadSpriteFixture(resources))
@@ -246,12 +257,14 @@ public:
             const auto upload = [&](const char* resourceId) {
                 const auto& image =
                     resources.find<scene2d::SpriteAtlasResource>(resourceId).get()->image();
-                auto texture = core::shareUnique(device->createTexture({resourceId,
-                    {image.width, image.height, 1},
-                    TextureFormat::Rgba8Unorm,
-                    TextureUsage::Sampled | TextureUsage::CopyDst,
-                    MemoryUsage::GpuOnly,
-                    ResourceState::ShaderRead}));
+                auto texture = core::shareUnique(device
+                        ->createTexture({resourceId,
+                            {image.width, image.height, 1},
+                            TextureFormat::Rgba8Unorm,
+                            TextureUsage::Sampled | TextureUsage::CopyDst,
+                            MemoryUsage::GpuOnly,
+                            ResourceState::ShaderRead})
+                        .takeValue());
                 if (!texture)
                     throw core::DiagnosticError(device->diagnostic());
                 semantics::ClientTextureUpload data;
@@ -259,17 +272,18 @@ public:
                 data.extent = {image.width, image.height, 1};
                 data.bytesPerRow = image.width * 4;
                 data.bytes = image.rgba8;
-                core::requireSuccessfulResult(
-                    execution->uploadTexture(*texture, data), "GUI-RESOURCE-UPLOAD");
+                (execution->uploadTexture(*texture, data)).status().requireSuccess();
                 return texture;
             };
             auto image = upload(arp::tests::atlasA);
-            auto offscreen = core::shareUnique(device->createTexture({"GuiOffscreen",
-                {64, 64, 1},
-                TextureFormat::Rgba8Unorm,
-                TextureUsage::Sampled | TextureUsage::RenderAttachment,
-                MemoryUsage::GpuOnly,
-                ResourceState::Undefined}));
+            auto offscreen = core::shareUnique(device
+                    ->createTexture({"GuiOffscreen",
+                        {64, 64, 1},
+                        TextureFormat::Rgba8Unorm,
+                        TextureUsage::Sampled | TextureUsage::RenderAttachment,
+                        MemoryUsage::GpuOnly,
+                        ResourceState::Undefined})
+                    .takeValue());
             if (!offscreen)
                 throw core::DiagnosticError(device->diagnostic());
             platform::RenderSystemOrderedGraphicsDesc desc;
@@ -282,10 +296,10 @@ public:
             desc.frameQuota = core::makeShared<core::CpuMemoryQuota>(desc.maxFrameCpuMetadataBytes);
             desc.commandQuota =
                 core::makeShared<core::CpuMemoryQuota>(desc.commands.issue.maxCpuMetadataBytes);
-            auto path = platform::RenderSystem::createOrderedGraphicsPath(
-                std::move(device), execution, desc, id);
-            if (!path)
-                throw core::DiagnosticError(id);
+            auto createdPath = platform::RenderSystem::createOrderedGraphicsPath(
+                std::move(device), execution, desc);
+            createdPath.status().requireSuccess();
+            auto path = std::move(createdPath).takeValue();
             auto rendererOwner = core::makeUnique<renderer::GuiOrderedRenderer>(path->device());
             auto& renderer = *rendererOwner;
             auto guiQuota = core::makeShared<core::CpuMemoryQuota>(256 * 1024);
@@ -300,6 +314,32 @@ public:
                                               package.reflection.sourceSha256,
                                               {1, false, false}}),
                 "GUI-CREATE");
+            {
+                // A copied identity has no original texture payload. Reuse
+                // the existing negative fixture; do not grant test authority.
+                auto copied =
+                    core::makeShared<arp::tests::PoolReuseResultFixture::CopiedTexture>(*image);
+                const auto source = path->device().createTextureView(*copied,
+                    {"image",
+                        TextureFormat::Rgba8Unorm,
+                        TextureUsage::Sampled,
+                        TextureViewDimension::Texture2D});
+                if (source)
+                    throw core::DiagnosticError("GUI-FOREIGN-TEXTURE-ACCEPTED");
+                const auto cpu = guiQuota->liveBytes();
+                const auto gpu = path->device().memoryStats().allocatedBytes;
+                {
+                    const auto refused = renderer.registerTexture({"image", copied});
+                    if (refused.success
+                        || std::string_view(refused.diagnostics)
+                            != source.status().diagnosticIdView())
+                        throw core::DiagnosticError("GUI-FACTORY-DIAGNOSTIC-LOST");
+                }
+                if (guiQuota->liveBytes() != cpu
+                    || path->device().memoryStats().allocatedBytes != gpu)
+                    throw core::DiagnosticError("GUI-FAILED-TEXTURE-RETAINED");
+            }
+            // The failed registration did not publish the resource ID.
             core::requireSuccessfulResult(renderer.registerTexture({"image", image}), "GUI-IMAGE");
             core::requireSuccessfulResult(renderer.registerBitmapFont(font), "GUI-GLYPH");
             core::requireSuccessfulResult(renderer.registerTexture({"offscreen",
@@ -312,12 +352,14 @@ public:
                 "GUI-EXTERNAL");
             GuiWorkload workload(renderer, pipeline, offscreen, font);
             {
-                auto target = core::shareUnique(path->device().createTexture({"CancelledGui",
-                    {64, 64, 1},
-                    TextureFormat::Rgba8Unorm,
-                    TextureUsage::RenderAttachment,
-                    MemoryUsage::GpuOnly,
-                    ResourceState::Undefined}));
+                auto target = core::shareUnique(path->device()
+                        .createTexture({"CancelledGui",
+                            {64, 64, 1},
+                            TextureFormat::Rgba8Unorm,
+                            TextureUsage::RenderAttachment,
+                            MemoryUsage::GpuOnly,
+                            ResourceState::Undefined})
+                        .takeValue());
                 if (!target)
                     throw core::DiagnosticError("GUI-CANCEL-TARGET");
                 render_graph::FrameGraph cancelled(path->device());
@@ -325,6 +367,22 @@ public:
             }
             if (!renderer.readyForFrame(0))
                 throw core::DiagnosticError("GUI-CANCELLED-SLOT-RESERVED");
+            {
+                // Build against a deferred target too: recording declarations
+                // must not require materializing a transient GPU texture.
+                render_graph::FrameGraph cancelled(path->device());
+                const auto target = cancelled.createTransientTexture({"CancelledTransientGui",
+                    {64, 64, 1},
+                    TextureFormat::Rgba8Unorm,
+                    TextureUsage::RenderAttachment,
+                    MemoryUsage::GpuOnly,
+                    ResourceState::Undefined});
+                workload.build(cancelled, target);
+                if (renderer.readyForFrame(0))
+                    throw core::DiagnosticError("GUI-TRANSIENT-SLOT-NOT-RESERVED");
+            }
+            if (!renderer.readyForFrame(0))
+                throw core::DiagnosticError("GUI-TRANSIENT-CANCELLED-SLOT-RESERVED");
             performance.setupFinished();
             auto render = [&](unsigned w, unsigned h, bool verify = true) {
                 core::CpuWorkMeasurementScope inputs(performance.inputs());
@@ -337,7 +395,7 @@ public:
                     w, h, desc.frameQuota, desc.commandQuota, workload.validationChecks);
                 if (!report.success)
                     throw core::DiagnosticError(report.diagnostics);
-                if (!report.presented || !report.recycled || report.gpuCompletionClaimed
+                if (!report.presented || !report.recycled
                     || (rendererOwner && !rendererOwner->readyForFrame(0)))
                     throw core::DiagnosticError("GUI-FRAME-RESULT");
                 if (!verify) {

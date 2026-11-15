@@ -63,7 +63,7 @@ SceneRenderer::~SceneRenderer()
 {
     for (auto& slot : slots_)
         if (slot.pending)
-            slot.completion->hostWait(slot.submittedValue, UINT64_MAX);
+            slot.completion->wait().requireSuccess();
 }
 
 renderer::RendererResult SceneRenderer::create(const core::pmr::String& shaderPath,
@@ -122,8 +122,8 @@ renderer::RendererResult SceneRenderer::createImpl(const core::pmr::String& shad
     const auto content = sources ? createContent(*sources) : createContent(characterDirectory);
     if (!content.success)
         return content;
-    const auto capabilities = device_.capabilities();
-    if (!capabilities.core.graphics || !capabilities.features.timelineSync)
+    const auto& capabilities = device_.capabilities();
+    if (!capabilities.core.graphics)
         return fail("ARP-QUEEN-3D-EXECUTION-CAPABILITY");
 
     colorFormat_ = colorFormat;
@@ -143,7 +143,9 @@ renderer::RendererResult SceneRenderer::createImpl(const core::pmr::String& shad
     layoutDesc.pushConstantRanges.push_back(
         {rhi::ShaderStage::Vertex | rhi::ShaderStage::Fragment, 0, sizeof(core::Mat4) * 2u});
     layoutDesc.descriptorSets.push_back({0u, shadowReceiverLayout.name});
-    layout_ = device_.createPipelineLayout(layoutDesc);
+    auto objectCreation0 = device_.createPipelineLayout(layoutDesc);
+    layout_ = (objectCreation0 ? std::move(objectCreation0).takeValue()
+                               : decltype(std::move(objectCreation0).takeValue()){});
     if (!layout_)
         return fail("ARP-QUEEN-3D-PIPELINE-LAYOUT");
 
@@ -205,7 +207,9 @@ renderer::RendererResult SceneRenderer::createImpl(const core::pmr::String& shad
     stream.attributes.push_back({1, offsetof(Vertex, normal), rhi::VertexFormat::Float32x3});
     stream.attributes.push_back({2, offsetof(Vertex, color), rhi::VertexFormat::Float32x4});
     pipelineDesc.vertexBuffers.push_back(std::move(stream));
-    pipeline_ = device_.createRenderPipeline(pipelineDesc);
+    auto objectCreation1 = device_.createRenderPipeline(pipelineDesc);
+    pipeline_ = (objectCreation1 ? std::move(objectCreation1).takeValue()
+                                 : decltype(std::move(objectCreation1).takeValue()){});
     if (!pipeline_)
         return fail("ARP-QUEEN-3D-PIPELINE");
 
@@ -215,7 +219,9 @@ renderer::RendererResult SceneRenderer::createImpl(const core::pmr::String& shad
         return fail("ARP-QUEEN-3D-SKY-SHADER-PATH");
     skyShaderPath.replace(sceneShaderName, 11u, "queen_sky");
     rhi::PipelineLayoutDesc skyLayoutDesc;
-    skyLayout_ = device_.createPipelineLayout(skyLayoutDesc);
+    auto objectCreation2 = device_.createPipelineLayout(skyLayoutDesc);
+    skyLayout_ = (objectCreation2 ? std::move(objectCreation2).takeValue()
+                                  : decltype(std::move(objectCreation2).takeValue()){});
     if (!skyLayout_)
         return fail("ARP-QUEEN-3D-SKY-PIPELINE-LAYOUT");
     const auto preparedProgram1 = preparePackage(skyShaderPackage_,
@@ -256,7 +262,9 @@ renderer::RendererResult SceneRenderer::createImpl(const core::pmr::String& shad
         0.0f,
         0.0f};
     skyPipelineDesc.colorTargets.push_back(color);
-    skyPipeline_ = device_.createRenderPipeline(skyPipelineDesc);
+    auto objectCreation3 = device_.createRenderPipeline(skyPipelineDesc);
+    skyPipeline_ = (objectCreation3 ? std::move(objectCreation3).takeValue()
+                                    : decltype(std::move(objectCreation3).takeValue()){});
     if (!skyPipeline_)
         return fail("ARP-QUEEN-3D-SKY-PIPELINE");
 
@@ -276,7 +284,9 @@ renderer::RendererResult SceneRenderer::createImpl(const core::pmr::String& shad
     skinnedPipelineLayoutDesc.descriptorSets.push_back({1u, shadowReceiverLayout.name});
     skinnedPipelineLayoutDesc.pushConstantRanges.push_back(
         {rhi::ShaderStage::Vertex | rhi::ShaderStage::Fragment, 0u, 160u});
-    skinnedLayout_ = device_.createPipelineLayout(skinnedPipelineLayoutDesc);
+    auto objectCreation4 = device_.createPipelineLayout(skinnedPipelineLayoutDesc);
+    skinnedLayout_ = (objectCreation4 ? std::move(objectCreation4).takeValue()
+                                      : decltype(std::move(objectCreation4).takeValue()){});
     if (!skinnedLayout_)
         return fail("ARP-QUEEN-3D-SKINNED-PIPELINE-LAYOUT");
     const auto preparedProgram2 = preparePackage(skinnedShaderPackage_,
@@ -326,7 +336,9 @@ renderer::RendererResult SceneRenderer::createImpl(const core::pmr::String& shad
     skinnedStream.attributes.push_back(
         {4, offsetof(Vertex, weights), rhi::VertexFormat::Float32x4});
     skinnedPipelineDesc.vertexBuffers.push_back(std::move(skinnedStream));
-    skinnedPipeline_ = device_.createRenderPipeline(skinnedPipelineDesc);
+    auto objectCreation5 = device_.createRenderPipeline(skinnedPipelineDesc);
+    skinnedPipeline_ = (objectCreation5 ? std::move(objectCreation5).takeValue()
+                                        : decltype(std::move(objectCreation5).takeValue()){});
     if (!skinnedPipeline_)
         return fail("ARP-QUEEN-3D-SKINNED-PIPELINE");
 
@@ -352,7 +364,9 @@ renderer::RendererResult SceneRenderer::createImpl(const core::pmr::String& shad
     skinnedShadowLayoutDesc.descriptorSets.push_back({0u, skinningLayoutDesc.name});
     skinnedShadowLayoutDesc.pushConstantRanges.push_back(
         {rhi::ShaderStage::Vertex | rhi::ShaderStage::Fragment, 0u, 160u});
-    skinnedShadowLayout_ = device_.createPipelineLayout(skinnedShadowLayoutDesc);
+    auto objectCreation6 = device_.createPipelineLayout(skinnedShadowLayoutDesc);
+    skinnedShadowLayout_ = (objectCreation6 ? std::move(objectCreation6).takeValue()
+                                            : decltype(std::move(objectCreation6).takeValue()){});
     if (!skinnedShadowLayout_)
         return fail("ARP-QUEEN-SKINNED-SHADOW-PIPELINE-LAYOUT");
     auto skinnedShadowDesc = renderer::detail::makeRenderPipelineDesc(
@@ -372,7 +386,9 @@ renderer::RendererResult SceneRenderer::createImpl(const core::pmr::String& shad
     skinnedShadowDesc.depthFormat = rhi::TextureFormat::D32Float;
     skinnedShadowDesc.depthStencil = pipelineDesc.depthStencil;
     skinnedShadowDesc.vertexBuffers = skinnedPipelineDesc.vertexBuffers;
-    skinnedShadowPipeline_ = device_.createRenderPipeline(skinnedShadowDesc);
+    auto objectCreation7 = device_.createRenderPipeline(skinnedShadowDesc);
+    skinnedShadowPipeline_ = (objectCreation7 ? std::move(objectCreation7).takeValue()
+                                              : decltype(std::move(objectCreation7).takeValue()){});
     if (!skinnedShadowPipeline_)
         return fail("ARP-QUEEN-SKINNED-SHADOW-PIPELINE");
 
@@ -384,7 +400,9 @@ renderer::RendererResult SceneRenderer::createImpl(const core::pmr::String& shad
     rhi::PipelineLayoutDesc shadowLayoutDesc;
     shadowLayoutDesc.pushConstantRanges.push_back(
         {rhi::ShaderStage::Vertex | rhi::ShaderStage::Fragment, 0u, 64u});
-    shadowLayout_ = device_.createPipelineLayout(shadowLayoutDesc);
+    auto objectCreation8 = device_.createPipelineLayout(shadowLayoutDesc);
+    shadowLayout_ = (objectCreation8 ? std::move(objectCreation8).takeValue()
+                                     : decltype(std::move(objectCreation8).takeValue()){});
     if (!shadowLayout_)
         return fail("ARP-QUEEN-SHADOW-PIPELINE-LAYOUT");
     const auto preparedProgram4 = preparePackage(shadowShaderPackage_,
@@ -415,49 +433,61 @@ renderer::RendererResult SceneRenderer::createImpl(const core::pmr::String& shad
     shadowPipelineDesc.depthFormat = rhi::TextureFormat::D32Float;
     shadowPipelineDesc.depthStencil = pipelineDesc.depthStencil;
     shadowPipelineDesc.vertexBuffers.push_back(pipelineDesc.vertexBuffers[0]);
-    shadowPipeline_ = device_.createRenderPipeline(shadowPipelineDesc);
+    auto objectCreation9 = device_.createRenderPipeline(shadowPipelineDesc);
+    shadowPipeline_ = (objectCreation9 ? std::move(objectCreation9).takeValue()
+                                       : decltype(std::move(objectCreation9).takeValue()){});
     if (!shadowPipeline_)
         return fail("ARP-QUEEN-SHADOW-PIPELINE");
 
-    skinningDescriptorArena_ = device_.createDescriptorArena(
+    auto objectCreation10 = device_.createDescriptorArena(
         {"QueenSkinningDescriptors", kFrameSlots * 3u, kFrameSlots * 3u});
+    skinningDescriptorArena_ =
+        (objectCreation10 ? std::move(objectCreation10).takeValue()
+                          : decltype(std::move(objectCreation10).takeValue()){});
     if (!skinningDescriptorArena_)
         return fail("ARP-QUEEN-3D-SKINNED-DESCRIPTOR-ARENA");
 
     for (auto& character : animatedCharacters_) {
         if (!character.player || !character.player->valid())
             return fail("ARP-QUEEN-3D-SKINNED-PLAYER");
-        character.vertexBuffer = device_.createBuffer({"QueenSkinnedCharacterVertices",
+        auto bufferCreation0 = device_.createBuffer({"QueenSkinnedCharacterVertices",
             character.vertices.size() * sizeof(Vertex),
             rhi::ResourceUsage::VertexBuffer | rhi::ResourceUsage::CopyDst,
             rhi::MemoryUsage::CpuToGpu,
             rhi::ResourceState::ShaderRead});
+        character.vertexBuffer =
+            (bufferCreation0 ? std::move(bufferCreation0).takeValue()
+                             : decltype(std::move(bufferCreation0).takeValue()){});
         if (!character.vertexBuffer
             || !device_
                 .writeBuffer(*character.vertexBuffer,
                     character.vertices.data(),
                     character.vertices.size() * sizeof(Vertex))
-                .success)
+                .ok())
             return fail("ARP-QUEEN-3D-SKINNED-VERTEX-BUFFER");
     }
-    depth_ = device_.createTexture({"QueenDepth",
+    auto textureCreation0 = device_.createTexture({"QueenDepth",
         {extent.width, extent.height, 1},
         rhi::TextureFormat::D32Float,
         rhi::TextureUsage::RenderAttachment,
         rhi::MemoryUsage::GpuOnly,
         rhi::ResourceState::Undefined});
+    depth_ = (textureCreation0 ? std::move(textureCreation0).takeValue()
+                               : decltype(std::move(textureCreation0).takeValue()){});
     if (!depth_)
         return fail("ARP-QUEEN-3D-DEPTH-TARGET");
 
-    shadowDepth_ = device_.createTexture({"QueenShadowDepth",
+    auto textureCreation1 = device_.createTexture({"QueenShadowDepth",
         {extent.width, extent.height, 1u},
         rhi::TextureFormat::D32Float,
         rhi::TextureUsage::RenderAttachment | rhi::TextureUsage::Sampled,
         rhi::MemoryUsage::GpuOnly,
         rhi::ResourceState::Undefined});
+    shadowDepth_ = (textureCreation1 ? std::move(textureCreation1).takeValue()
+                                     : decltype(std::move(textureCreation1).takeValue()){});
     if (!shadowDepth_)
         return fail("ARP-QUEEN-SHADOW-DEPTH-TARGET");
-    shadowView_ = device_.createTextureView(*shadowDepth_,
+    auto textureCreation2 = device_.createTextureView(*shadowDepth_,
         {"QueenShadowDepthView",
             rhi::TextureFormat::D32Float,
             rhi::TextureUsage::Sampled,
@@ -467,17 +497,28 @@ renderer::RendererResult SceneRenderer::createImpl(const core::pmr::String& shad
             0u,
             1u,
             rhi::TextureAspect::Depth});
+    shadowView_ = (textureCreation2 ? std::move(textureCreation2).takeValue()
+                                    : decltype(std::move(textureCreation2).takeValue()){});
     rhi::SamplerDesc shadowSamplerDesc;
     shadowSamplerDesc.label = "QueenShadowSampler";
     shadowSamplerDesc.minFilter = rhi::SamplerFilter::Nearest;
     shadowSamplerDesc.magFilter = rhi::SamplerFilter::Nearest;
     shadowSamplerDesc.mipFilter = rhi::SamplerMipFilter::None;
-    shadowSampler_ = device_.createSampler(shadowSamplerDesc);
-    shadowDescriptorArena_ = device_.createDescriptorArena({"QueenShadowDescriptors", 2u, 2u});
+    auto shadowSamplerCreation = device_.createSampler(shadowSamplerDesc);
+    if (!shadowSamplerCreation)
+        return fail(shadowSamplerCreation.status().diagnosticId());
+    shadowSampler_ = std::move(shadowSamplerCreation).takeValue();
+    auto objectCreation11 = device_.createDescriptorArena({"QueenShadowDescriptors", 2u, 2u});
+    shadowDescriptorArena_ =
+        (objectCreation11 ? std::move(objectCreation11).takeValue()
+                          : decltype(std::move(objectCreation11).takeValue()){});
     if (!shadowView_ || !shadowSampler_ || !shadowDescriptorArena_)
         return fail("ARP-QUEEN-SHADOW-RESOURCES");
-    shadowDescriptorSet_ = shadowDescriptorArena_->allocateDescriptorSet(
+    auto descriptorCreation0 = shadowDescriptorArena_->allocateDescriptorSet(
         {"QueenShadowReceiverSet", shadowReceiverLayout});
+    shadowDescriptorSet_ =
+        (descriptorCreation0 ? std::move(descriptorCreation0).takeValue()
+                             : decltype(std::move(descriptorCreation0).takeValue()){});
     if (!shadowDescriptorSet_
         || !shadowDescriptorSet_
             ->write({0u,
@@ -495,42 +536,54 @@ renderer::RendererResult SceneRenderer::createImpl(const core::pmr::String& shad
 
     for (std::uint32_t index = 0; index < kFrameSlots; ++index) {
         FrameSlot slot;
-        slot.vertices = device_.createBuffer({"Queen3DVertices",
+        auto bufferCreation1 = device_.createBuffer({"Queen3DVertices",
             std::uint64_t(vertexCapacity_) * sizeof(Vertex),
             rhi::ResourceUsage::VertexBuffer | rhi::ResourceUsage::CopyDst,
             rhi::MemoryUsage::CpuToGpu,
             rhi::ResourceState::ShaderRead});
-        slot.completion = device_.createTimelineSemaphore();
-        if (!slot.vertices || !slot.completion)
+        slot.vertices = (bufferCreation1 ? std::move(bufferCreation1).takeValue()
+                                         : decltype(std::move(bufferCreation1).takeValue()){});
+        if (!slot.vertices)
             return fail("ARP-QUEEN-3D-FRAME-SLOT");
         const auto& playerVertices = animatedCharacters_[0].vertices;
         slot.playerAppearanceVertices.assign(playerVertices.begin(), playerVertices.end());
-        slot.playerAppearanceBuffer = device_.createBuffer({"QueenPlayerAppearanceVertices",
+        auto bufferCreation2 = device_.createBuffer({"QueenPlayerAppearanceVertices",
             std::uint64_t(playerVertices.size()) * sizeof(Vertex),
             rhi::ResourceUsage::VertexBuffer | rhi::ResourceUsage::CopyDst,
             rhi::MemoryUsage::CpuToGpu,
             rhi::ResourceState::ShaderRead});
+        slot.playerAppearanceBuffer =
+            (bufferCreation2 ? std::move(bufferCreation2).takeValue()
+                             : decltype(std::move(bufferCreation2).takeValue()){});
         if (!slot.playerAppearanceBuffer)
             return fail("ARP-QUEEN-PLAYER-APPEARANCE-BUFFER");
         slot.targetAppearanceVertices.assign(playerVertices.begin(), playerVertices.end());
-        slot.targetAppearanceBuffer = device_.createBuffer({"QueenTargetAppearanceVertices",
+        auto bufferCreation3 = device_.createBuffer({"QueenTargetAppearanceVertices",
             std::uint64_t(playerVertices.size()) * sizeof(Vertex),
             rhi::ResourceUsage::VertexBuffer | rhi::ResourceUsage::CopyDst,
             rhi::MemoryUsage::CpuToGpu,
             rhi::ResourceState::ShaderRead});
+        slot.targetAppearanceBuffer =
+            (bufferCreation3 ? std::move(bufferCreation3).takeValue()
+                             : decltype(std::move(bufferCreation3).takeValue()){});
         if (!slot.targetAppearanceBuffer)
             return fail("ARP-QUEEN-TARGET-APPEARANCE-BUFFER");
         for (std::size_t characterIndex = 0; characterIndex < 3u; ++characterIndex) {
             auto& palette = slot.skinningPalettes[characterIndex];
-            palette = device_.createBuffer({"QueenSkinningPalette",
+            auto bufferCreation4 = device_.createBuffer({"QueenSkinningPalette",
                 sizeof(renderer::GpuSkinningPalette),
                 rhi::ResourceUsage::UniformBuffer | rhi::ResourceUsage::CopyDst,
                 rhi::MemoryUsage::CpuToGpu,
                 rhi::ResourceState::ShaderRead});
+            palette = (bufferCreation4 ? std::move(bufferCreation4).takeValue()
+                                       : decltype(std::move(bufferCreation4).takeValue()){});
             if (!palette)
                 return fail("ARP-QUEEN-3D-SKINNED-PALETTE");
-            slot.skinningSets[characterIndex] = skinningDescriptorArena_->allocateDescriptorSet(
+            auto descriptorCreation1 = skinningDescriptorArena_->allocateDescriptorSet(
                 {"QueenSkinningPaletteSet", skinningLayoutDesc});
+            slot.skinningSets[characterIndex] =
+                (descriptorCreation1 ? std::move(descriptorCreation1).takeValue()
+                                     : decltype(std::move(descriptorCreation1).takeValue()){});
             if (!slot.skinningSets[characterIndex]
                 || !slot.skinningSets[characterIndex]
                     ->write({0u,
@@ -552,27 +605,31 @@ renderer::RendererResult SceneRenderer::resize(rhi::Extent2D extent)
     if (extent.width == extent_.width && extent.height == extent_.height)
         return {true, {}};
     for (const auto& slot : slots_)
-        if (slot.pending && slot.completion->getValue() < slot.submittedValue)
+        if (slot.pending && !slot.completion->completed())
             return renderer::RendererResult::deferred(
                 "Queen depth target resize waits for in-flight frames",
                 "ARP-QUEEN-3D-RESIZE-PENDING");
-    auto depth = device_.createTexture({"QueenDepth",
+    auto textureCreation3 = device_.createTexture({"QueenDepth",
         {extent.width, extent.height, 1},
         rhi::TextureFormat::D32Float,
         rhi::TextureUsage::RenderAttachment,
         rhi::MemoryUsage::GpuOnly,
         rhi::ResourceState::Undefined});
+    auto depth = (textureCreation3 ? std::move(textureCreation3).takeValue()
+                                   : decltype(std::move(textureCreation3).takeValue()){});
     if (!depth)
         return fail("ARP-QUEEN-3D-DEPTH-RESIZE");
-    auto shadowDepth = device_.createTexture({"QueenShadowDepth",
+    auto textureCreation4 = device_.createTexture({"QueenShadowDepth",
         {extent.width, extent.height, 1u},
         rhi::TextureFormat::D32Float,
         rhi::TextureUsage::RenderAttachment | rhi::TextureUsage::Sampled,
         rhi::MemoryUsage::GpuOnly,
         rhi::ResourceState::Undefined});
+    auto shadowDepth = (textureCreation4 ? std::move(textureCreation4).takeValue()
+                                         : decltype(std::move(textureCreation4).takeValue()){});
     if (!shadowDepth)
         return fail("ARP-QUEEN-SHADOW-DEPTH-RESIZE");
-    auto shadowView = device_.createTextureView(*shadowDepth,
+    auto textureCreation5 = device_.createTextureView(*shadowDepth,
         {"QueenShadowDepthView",
             rhi::TextureFormat::D32Float,
             rhi::TextureUsage::Sampled,
@@ -582,6 +639,8 @@ renderer::RendererResult SceneRenderer::resize(rhi::Extent2D extent)
             0u,
             1u,
             rhi::TextureAspect::Depth});
+    auto shadowView = (textureCreation5 ? std::move(textureCreation5).takeValue()
+                                        : decltype(std::move(textureCreation5).takeValue()){});
     if (!shadowView
         || !shadowDescriptorSet_
             ->write({0u,
@@ -602,7 +661,7 @@ bool SceneRenderer::readyForFrame(std::uint64_t frameIndex) const
     if (slots_.empty())
         return false;
     const auto& slot = slots_[frameIndex % slots_.size()];
-    return !slot.pending || slot.completion->getValue() >= slot.submittedValue;
+    return !slot.pending || slot.completion->completed();
 }
 
 renderer::RendererResult SceneRenderer::draw(rhi::GpuTexture& target,
@@ -622,10 +681,11 @@ renderer::RendererResult SceneRenderer::draw(rhi::GpuTexture& target,
         || (pickupCount > 0 && (pickups == nullptr || resolvedPickups == nullptr)))
         return fail("ARP-QUEEN-3D-DRAW-CONFIG");
     auto& slot = slots_[frameIndex % slots_.size()];
-    if (slot.pending && slot.completion->getValue() < slot.submittedValue)
+    if (slot.pending && !slot.completion->completed())
         return renderer::RendererResult::deferred(
             "Queen vertex frame slot is still in flight", "ARP-QUEEN-3D-FRAME-PENDING");
     slot.commands.reset();
+    slot.completion.reset();
     slot.pending = false;
     if (!buildScene(state, pickups, resolvedPickups, pickupCount))
         return fail("ARP-QUEEN-3D-SCENE-VERTEX-BUDGET");
@@ -659,21 +719,78 @@ renderer::RendererResult SceneRenderer::draw(rhi::GpuTexture& target,
     const auto appearanceUpload = device_.writeBuffer(*slot.playerAppearanceBuffer,
         slot.playerAppearanceVertices.data(),
         slot.playerAppearanceVertices.size() * sizeof(Vertex));
-    if (!appearanceUpload.success)
-        return {false, appearanceUpload.diagnostics};
+    if (!appearanceUpload.ok())
+        return {false, appearanceUpload.diagnosticId()};
     const auto targetAppearanceUpload = device_.writeBuffer(*slot.targetAppearanceBuffer,
         slot.targetAppearanceVertices.data(),
         slot.targetAppearanceVertices.size() * sizeof(Vertex));
-    if (!targetAppearanceUpload.success)
-        return {false, targetAppearanceUpload.diagnostics};
+    if (!targetAppearanceUpload.ok())
+        return {false, targetAppearanceUpload.diagnosticId()};
     const auto written =
         device_.writeBuffer(*slot.vertices, vertices_.data(), vertices_.size() * sizeof(Vertex));
-    if (!written.success)
-        return {false, written.diagnostics};
+    if (!written.ok())
+        return {false, written.diagnosticId()};
 
-    auto encoder = device_.createCommandEncoder({"BuildAQueen3D"});
-    if (!encoder)
-        return fail("ARP-QUEEN-3D-ENCODER");
+    const bool showRival = state.phase == Phase::RunwayBattle || state.phase == Phase::Result;
+    const bool showFinalLooks = state.phase == Phase::Result;
+    auto& playerModel = animatedCharacters_[0];
+    const float playerX = (static_cast<float>(state.lane) - 1.0f) * 1.88f;
+    const float playerDrawX = showFinalLooks ? -1.15f : playerX;
+    const float playerDrawZ = showFinalLooks ? 2.0f : 0.0f;
+    const float characterScale = showFinalLooks ? 1.35f : 1.0f;
+    const auto animationTime = static_cast<float>(frameIndex) / 60.0f;
+    // Shadow and main passes consume one pose. The preview has its own Idle
+    // palette; finish every CPU write before any of these buffers is recorded.
+    for (std::size_t paletteIndex = 0; paletteIndex < slot.skinningPalettes.size();
+        ++paletteIndex) {
+        if (paletteIndex == 1u && !showRival)
+            continue;
+        auto& character = paletteIndex == 1u ? animatedCharacters_[1] : playerModel;
+        const auto* failure = paletteIndex == 0u ? "ARP-QUEEN-PLAYER-SHADOW-DRAW"
+            : paletteIndex == 1u                 ? "ARP-QUEEN-RIVAL-SHADOW-DRAW"
+                                                 : "ARP-QUEEN-3D-TARGET-PREVIEW-DRAW";
+        const core::pmr::String clip(paletteIndex == 0u && state.phase == Phase::Running ? "Run"
+                : paletteIndex == 1u && showFinalLooks                                   ? "Wave"
+                                                                                         : "Idle",
+            &core::defaultCpuMemoryResource());
+        if (!character.player)
+            return fail(failure);
+        const bool poseUpdated = clip == "Run" || clip == "Idle"
+            ? character.player->updateLooping(clip, animationTime)
+            : character.player->update(clip, animationTime);
+        if (!poseUpdated)
+            return fail(failure);
+        const auto& matrices = character.player->skinMatrices();
+        if (matrices.empty() || matrices.size() > renderer::kMaxGpuSkinningJoints)
+            return fail(failure);
+        renderer::GpuSkinningPalette palette{};
+        palette.jointCount = static_cast<std::uint32_t>(matrices.size());
+        for (std::size_t joint = 0; joint < matrices.size(); ++joint)
+            renderer::packColumnMajorMatrixForShader(
+                palette.skinMatrices[joint], matrices[joint].m);
+        const auto written =
+            device_.writeBuffer(*slot.skinningPalettes[paletteIndex], &palette, sizeof(palette));
+        if (!written.ok())
+            return fail(written.diagnosticId());
+    }
+    const std::uint32_t characters = showRival ? 2u : 1u;
+    rhi::CommandEncoderDesc recording{"BuildAQueen3D"};
+    recording.maxVertexBufferSlots = 1u;
+    // Five transitions + shadow/main scaffolding (8/15), five commands per
+    // shadow character, six per main character and the target-look preview.
+    recording.maxRecordedCommandCount = 28u + 5u * characters + 6u * (characters + 1u);
+    recording.maxDescriptorStorageBytes = 0u;
+    // Three attachments, five pipelines, three appearance/scene streams,
+    // two player/preview palettes, shadow view/sampler; rival adds stream/palette.
+    if (device_.capabilities().explicitFeatures.ordinaryResourceOwnerReservation)
+        recording.maxResourceOwners = 15u + (showRival ? 2u : 0u);
+    const auto hudPrepared = hud.prepareFrame(state, level, recording);
+    if (!hudPrepared.success)
+        return hudPrepared;
+    auto objectCreation13 = device_.createCommandEncoder(recording);
+    if (!objectCreation13)
+        return fail(objectCreation13.status().diagnosticId());
+    auto encoder = std::move(objectCreation13).takeValue();
     const auto eye = core::Vec3{0.0f, 4.8f, -7.5f};
     const auto focus = core::Vec3{0.0f, 1.0f, 3.0f};
     const auto view = core::lookAt(eye, focus);
@@ -687,17 +804,62 @@ renderer::RendererResult SceneRenderer::draw(rhi::GpuTexture& target,
     const auto lightProjection = core::orthographic(8.0f, 12.0f, 0.1f, 40.0f);
     lightViewProjection_ = core::multiply(lightProjection, lightView);
 
+    const auto drawCharacter = [&](rhi::RenderPassEncoder& pass,
+                                   const AnimatedCharacter& character,
+                                   rhi::GpuBuffer& appearance,
+                                   std::size_t paletteIndex,
+                                   float x,
+                                   float z,
+                                   float scale,
+                                   float yaw,
+                                   const core::Mat4& projection,
+                                   bool shadow) {
+        struct SkinnedPushConstants {
+            core::Mat4 viewProjection;
+            core::Mat4 lightViewProjection;
+            float modelTranslationScale[4];
+            float modelOriginYaw[4];
+        } push{projection,
+            lightViewProjection_,
+            {x, 0.0f, z, character.scale * scale},
+            {character.origin.x, character.origin.y, character.origin.z, yaw}};
+        static_assert(sizeof(SkinnedPushConstants) == 160u);
+        auto status = pass.setPipeline(shadow ? *skinnedShadowPipeline_ : *skinnedPipeline_);
+        if (status.ok())
+            status = pass.bindVertexBuffer(0u, appearance, 0u);
+        if (status.ok())
+            status = pass.bindDescriptorSet(0u, *slot.skinningSets[paletteIndex]);
+        if (status.ok() && !shadow)
+            status = pass.bindDescriptorSet(1u, *shadowDescriptorSet_);
+        if (status.ok())
+            status =
+                pass.pushConstants(shadow ? rhi::ShaderStage::Vertex
+                                          : rhi::ShaderStage::Vertex | rhi::ShaderStage::Fragment,
+                    0u,
+                    sizeof(push),
+                    &push);
+        if (status.ok())
+            status = pass.draw(character.vertexCount, 1u, 0u, 0u);
+        return status;
+    };
+
     auto transition =
         encoder->transition(target, target.state(), rhi::ResourceState::ColorAttachment);
-    if (!transition.success)
-        return {false, transition.diagnostics};
+    if (!transition.ok())
+        return {false,
+            arp::core::pmr::String(
+                transition.status().diagnosticIdView(), &arp::core::defaultCpuMemoryResource())};
     transition = encoder->transition(*depth_, depth_->state(), rhi::ResourceState::DepthAttachment);
-    if (!transition.success)
-        return {false, transition.diagnostics};
+    if (!transition.ok())
+        return {false,
+            arp::core::pmr::String(
+                transition.status().diagnosticIdView(), &arp::core::defaultCpuMemoryResource())};
     transition = encoder->transition(
         *shadowDepth_, shadowDepth_->state(), rhi::ResourceState::DepthAttachment);
-    if (!transition.success)
-        return {false, transition.diagnostics};
+    if (!transition.ok())
+        return {false,
+            arp::core::pmr::String(
+                transition.status().diagnosticIdView(), &arp::core::defaultCpuMemoryResource())};
 
     rhi::RenderPassDesc shadowPassDesc;
     shadowPassDesc.label = "BuildAQueenShadowDepth";
@@ -713,76 +875,65 @@ renderer::RendererResult SceneRenderer::draw(rhi::GpuTexture& target,
         0};
     auto shadowPass = encoder->beginRenderPass(shadowPassDesc);
     if (!shadowPass)
-        return {false, encoder->lastValidation().diagnostics};
-    auto shadowStatus = shadowPass->setPipeline(*shadowPipeline_);
-    if (shadowStatus.success)
-        shadowStatus = shadowPass->setViewport(
+        return {false,
+            arp::core::pmr::String(
+                shadowPass.status().diagnosticIdView(), &arp::core::defaultCpuMemoryResource())};
+    auto shadowStatus = shadowPass.value()->setPipeline(*shadowPipeline_);
+    if (shadowStatus.ok())
+        shadowStatus = shadowPass.value()->setViewport(
             {0.0f, 0.0f, float(extent_.width), float(extent_.height), 0.0f, 1.0f});
-    if (shadowStatus.success)
-        shadowStatus = shadowPass->setScissor({0u, 0u, extent_.width, extent_.height});
-    if (shadowStatus.success)
-        shadowStatus = shadowPass->bindVertexBuffer(0u, *slot.vertices, 0u);
-    if (shadowStatus.success)
-        shadowStatus = shadowPass->pushConstants(
+    if (shadowStatus.ok())
+        shadowStatus = shadowPass.value()->setScissor({0u, 0u, extent_.width, extent_.height});
+    if (shadowStatus.ok())
+        shadowStatus = shadowPass.value()->bindVertexBuffer(0u, *slot.vertices, 0u);
+    if (shadowStatus.ok())
+        shadowStatus = shadowPass.value()->pushConstants(
             rhi::ShaderStage::Vertex, 0u, sizeof(lightViewProjection_), &lightViewProjection_);
-    if (shadowStatus.success)
-        shadowStatus = shadowPass->draw(static_cast<std::uint32_t>(vertices_.size()), 1u, 0u, 0u);
-    if (!shadowStatus.success)
-        return {false, shadowStatus.diagnostics};
+    if (shadowStatus.ok())
+        shadowStatus =
+            shadowPass.value()->draw(static_cast<std::uint32_t>(vertices_.size()), 1u, 0u, 0u);
+    if (!shadowStatus.ok())
+        return {false,
+            arp::core::pmr::String(
+                shadowStatus.status().diagnosticIdView(), &arp::core::defaultCpuMemoryResource())};
 
-    auto& playerModel = animatedCharacters_[0];
-    const float playerX = (static_cast<float>(state.lane) - 1.0f) * 1.88f;
-    const bool showRival = state.phase == Phase::RunwayBattle || state.phase == Phase::Result;
-    const bool showFinalLooks = state.phase == Phase::Result;
-    const float playerDrawX = showFinalLooks ? -1.15f : playerX;
-    const float playerDrawZ = showFinalLooks ? 2.0f : 0.0f;
-    const float characterScale = showFinalLooks ? 1.35f : 1.0f;
-    const auto animationTime = static_cast<float>(frameIndex) / 60.0f;
-    if (shadowStatus.success
-        && !drawAnimatedCharacter(*shadowPass,
+    if (shadowStatus.ok())
+        shadowStatus = drawCharacter(*shadowPass.value(),
             playerModel,
-            0u,
+            *slot.playerAppearanceBuffer,
             0u,
             playerDrawX,
             playerDrawZ,
             characterScale,
             showFinalLooks ? kPi : 0.0f,
-            state.phase == Phase::Running ? "Run" : "Idle",
-            animationTime,
             viewProjection,
-            lightViewProjection_,
-            true,
-            slot)) {
-        shadowStatus.success = false;
-        shadowStatus.diagnostics = "ARP-QUEEN-PLAYER-SHADOW-DRAW";
-    }
-    if (shadowStatus.success && showRival
-        && !drawAnimatedCharacter(*shadowPass,
+            true);
+    if (shadowStatus.ok() && showRival)
+        shadowStatus = drawCharacter(*shadowPass.value(),
             animatedCharacters_[1],
-            1u,
+            *animatedCharacters_[1].vertexBuffer,
             1u,
             showFinalLooks ? 1.15f : 1.2f,
             showFinalLooks ? 2.0f : 1.8f,
             characterScale,
             kPi,
-            state.phase == Phase::Result ? "Wave" : "Idle",
-            animationTime,
             viewProjection,
-            lightViewProjection_,
-            true,
-            slot)) {
-        shadowStatus.success = false;
-        shadowStatus.diagnostics = "ARP-QUEEN-RIVAL-SHADOW-DRAW";
-    }
-    const auto shadowEnded = shadowPass->end();
-    if (!shadowStatus.success)
-        return {false, shadowStatus.diagnostics};
-    if (!shadowEnded.success)
-        return {false, shadowEnded.diagnostics};
+            true);
+    const auto shadowEnded = shadowPass.value()->end();
+    if (!shadowStatus.ok())
+        return {false,
+            arp::core::pmr::String(
+                shadowStatus.status().diagnosticIdView(), &arp::core::defaultCpuMemoryResource())};
+    if (!shadowEnded.ok())
+        return {false,
+            arp::core::pmr::String(
+                shadowEnded.status().diagnosticIdView(), &arp::core::defaultCpuMemoryResource())};
     transition = encoder->transition(
         *shadowDepth_, rhi::ResourceState::DepthAttachment, rhi::ResourceState::ShaderRead);
-    if (!transition.success)
-        return {false, transition.diagnostics};
+    if (!transition.ok())
+        return {false,
+            arp::core::pmr::String(
+                transition.status().diagnosticIdView(), &arp::core::defaultCpuMemoryResource())};
 
     rhi::RenderPassDesc passDesc;
     passDesc.label = "BuildAQueen3D";
@@ -807,79 +958,69 @@ renderer::RendererResult SceneRenderer::draw(rhi::GpuTexture& target,
         0};
     auto pass = encoder->beginRenderPass(passDesc);
     if (!pass)
-        return {false, encoder->lastValidation().diagnostics};
+        return {false,
+            arp::core::pmr::String(
+                pass.status().diagnosticIdView(), &arp::core::defaultCpuMemoryResource())};
 
-    auto status = pass->setPipeline(*skyPipeline_);
-    if (status.success)
-        status = pass->setViewport(
+    auto status = pass.value()->setPipeline(*skyPipeline_);
+    if (status.ok())
+        status = pass.value()->setViewport(
             {0.0f, 0.0f, float(extent_.width), float(extent_.height), 0.0f, 1.0f});
-    if (status.success)
-        status = pass->setScissor({0, 0, extent_.width, extent_.height});
-    if (status.success)
-        status = pass->draw(3u, 1u, 0u, 0u);
-    if (!status.success)
-        return {false, status.diagnostics};
+    if (status.ok())
+        status = pass.value()->setScissor({0, 0, extent_.width, extent_.height});
+    if (status.ok())
+        status = pass.value()->draw(3u, 1u, 0u, 0u);
+    if (!status.ok())
+        return {false,
+            arp::core::pmr::String(
+                status.status().diagnosticIdView(), &arp::core::defaultCpuMemoryResource())};
 
-    status = pass->setPipeline(*pipeline_);
-    if (status.success)
-        status = pass->setViewport(
+    status = pass.value()->setPipeline(*pipeline_);
+    if (status.ok())
+        status = pass.value()->setViewport(
             {0.0f, 0.0f, float(extent_.width), float(extent_.height), 0.0f, 1.0f});
-    if (status.success)
-        status = pass->setScissor({0, 0, extent_.width, extent_.height});
-    if (status.success)
-        status = pass->bindVertexBuffer(0, *slot.vertices, 0);
-    if (status.success)
-        status = pass->bindDescriptorSet(0u, *shadowDescriptorSet_);
+    if (status.ok())
+        status = pass.value()->setScissor({0, 0, extent_.width, extent_.height});
+    if (status.ok())
+        status = pass.value()->bindVertexBuffer(0, *slot.vertices, 0);
+    if (status.ok())
+        status = pass.value()->bindDescriptorSet(0u, *shadowDescriptorSet_);
 
     struct ScenePushConstants {
         core::Mat4 viewProjection;
         core::Mat4 lightViewProjection;
     } scenePush{viewProjection, lightViewProjection_};
 
-    if (status.success)
-        status = pass->pushConstants(rhi::ShaderStage::Vertex | rhi::ShaderStage::Fragment,
+    if (status.ok())
+        status = pass.value()->pushConstants(rhi::ShaderStage::Vertex | rhi::ShaderStage::Fragment,
             0u,
             sizeof(scenePush),
             &scenePush);
-    if (status.success)
-        status = pass->draw(static_cast<std::uint32_t>(vertices_.size()), 1, 0, 0);
-    if (status.success
-        && !drawAnimatedCharacter(*pass,
+    if (status.ok())
+        status = pass.value()->draw(static_cast<std::uint32_t>(vertices_.size()), 1, 0, 0);
+    if (status.ok())
+        status = drawCharacter(*pass.value(),
             playerModel,
-            0u,
+            *slot.playerAppearanceBuffer,
             0u,
             playerDrawX,
             playerDrawZ,
             characterScale,
             showFinalLooks ? kPi : 0.0f,
-            state.phase == Phase::Running ? "Run" : "Idle",
-            animationTime,
             viewProjection,
-            lightViewProjection_,
-            false,
-            slot)) {
-        status.success = false;
-        status.diagnostics = "ARP-QUEEN-3D-PLAYER-ANIMATION-DRAW";
-    }
-    if (status.success && showRival
-        && !drawAnimatedCharacter(*pass,
+            false);
+    if (status.ok() && showRival)
+        status = drawCharacter(*pass.value(),
             animatedCharacters_[1],
-            1u,
+            *animatedCharacters_[1].vertexBuffer,
             1u,
             showFinalLooks ? 1.15f : 1.2f,
             showFinalLooks ? 2.0f : 1.8f,
             characterScale,
             kPi,
-            state.phase == Phase::Result ? "Wave" : "Idle",
-            animationTime,
             viewProjection,
-            lightViewProjection_,
-            false,
-            slot)) {
-        status.success = false;
-        status.diagnostics = "ARP-QUEEN-3D-RIVAL-ANIMATION-DRAW";
-    }
-    if (status.success) {
+            false);
+    if (status.ok()) {
         const auto previewViewport = hud.targetPreviewViewport();
         const auto previewScissor = hud.targetPreviewScissor();
         const auto previewEye = core::Vec3{0.0f, 1.4f, -3.4f};
@@ -890,119 +1031,51 @@ renderer::RendererResult SceneRenderer::draw(rhi::GpuTexture& target,
         if (rhi::semantics::projectionRequiresYFlip(device_.backend()))
             previewProjection.m[5] = -previewProjection.m[5];
         const auto previewViewProjection = core::multiply(previewProjection, previewView);
-        status = pass->setViewport(previewViewport);
-        if (status.success)
-            status = pass->setScissor(previewScissor);
-        if (status.success
-            && !drawAnimatedCharacter(*pass,
+        status = pass.value()->setViewport(previewViewport);
+        if (status.ok())
+            status = pass.value()->setScissor(previewScissor);
+        if (status.ok())
+            status = drawCharacter(*pass.value(),
                 playerModel,
-                0u,
+                *slot.targetAppearanceBuffer,
                 2u,
                 0.0f,
                 0.0f,
                 1.0f,
                 kPi,
-                "Idle",
-                animationTime,
                 previewViewProjection,
-                lightViewProjection_,
-                false,
-                slot,
-                slot.targetAppearanceBuffer.get())) {
-            status.success = false;
-            status.diagnostics = "ARP-QUEEN-3D-TARGET-PREVIEW-DRAW";
-        }
+                false);
     }
-    const auto ended = pass->end();
-    if (!status.success)
-        return {false, status.diagnostics};
-    if (!ended.success)
-        return {false, ended.diagnostics};
-    const auto hudResult = hud.record(*encoder, target, acquiredFrame, state, level);
+    const auto ended = pass.value()->end();
+    if (!status.ok())
+        return {false,
+            arp::core::pmr::String(
+                status.status().diagnosticIdView(), &arp::core::defaultCpuMemoryResource())};
+    if (!ended.ok())
+        return {false,
+            arp::core::pmr::String(
+                ended.status().diagnosticIdView(), &arp::core::defaultCpuMemoryResource())};
+    const auto hudResult = hud.record(*encoder, target, acquiredFrame);
     if (!hudResult.success)
         return hudResult;
     transition = encoder->transition(
         target, rhi::ResourceState::ColorAttachment, rhi::ResourceState::Present);
-    if (!transition.success)
-        return {false, transition.diagnostics};
+    if (!transition.ok())
+        return {false,
+            arp::core::pmr::String(
+                transition.status().diagnosticIdView(), &arp::core::defaultCpuMemoryResource())};
 
-    slot.commands = encoder->finish();
-    if (!slot.commands)
-        return {false, encoder->lastValidation().diagnostics};
-    const auto submitted = device_.queue().submit(
-        *slot.commands, nullptr, 0, slot.completion.get(), ++slot.submittedValue);
-    slot.pending = submitted.hasAcceptedWork();
+    auto finished = encoder->finish();
+    if (!finished)
+        return {false, finished.status().diagnosticId()};
+    slot.commands = std::move(finished).takeValue();
+    const auto submitted = device_.queue().submit(*slot.commands);
+    slot.pending = submitted.accepted();
+    if (slot.pending)
+        slot.completion = submitted.completion();
     lastVertexCount_ = static_cast<std::uint32_t>(vertices_.size());
-    return {submitted.success, submitted.diagnostics};
-}
-
-bool SceneRenderer::drawAnimatedCharacter(rhi::RenderPassEncoder& pass,
-    AnimatedCharacter& character,
-    std::size_t characterIndex,
-    std::size_t paletteIndex,
-    float x,
-    float z,
-    float scaleMultiplier,
-    float yawRadians,
-    const char* clip,
-    float timeSeconds,
-    const core::Mat4& viewProjection,
-    const core::Mat4& lightViewProjection,
-    bool shadowPass,
-    FrameSlot& slot,
-    rhi::GpuBuffer* appearanceBuffer)
-{
-    if (!character.player || characterIndex >= slot.skinningPalettes.size()
-        || paletteIndex >= slot.skinningPalettes.size())
-        return false;
-    const core::pmr::String clipName(clip, &core::defaultCpuMemoryResource());
-    const bool loopingClip = clipName == "Run" || clipName == "Idle";
-    const bool poseUpdated = loopingClip ? character.player->updateLooping(clipName, timeSeconds)
-                                         : character.player->update(clipName, timeSeconds);
-    if (!poseUpdated)
-        return false;
-    const auto& matrices = character.player->skinMatrices();
-    if (matrices.empty() || matrices.size() > renderer::kMaxGpuSkinningJoints)
-        return false;
-    renderer::GpuSkinningPalette palette{};
-    palette.jointCount = static_cast<std::uint32_t>(matrices.size());
-    for (std::size_t joint = 0; joint < matrices.size(); ++joint)
-        renderer::packColumnMajorMatrixForShader(palette.skinMatrices[joint], matrices[joint].m);
-    const auto paletteWrite =
-        device_.writeBuffer(*slot.skinningPalettes[paletteIndex], &palette, sizeof(palette));
-    if (!paletteWrite.success)
-        return false;
-
-    struct SkinnedPushConstants {
-        core::Mat4 viewProjection;
-        core::Mat4 lightViewProjection;
-        float modelTranslationScale[4];
-        float modelOriginYaw[4];
-    } push{viewProjection,
-        lightViewProjection,
-        {x, 0.0f, z, character.scale * scaleMultiplier},
-        {character.origin.x, character.origin.y, character.origin.z, yawRadians}};
-
-    static_assert(sizeof(SkinnedPushConstants) == 160u);
-
-    auto status = pass.setPipeline(shadowPass ? *skinnedShadowPipeline_ : *skinnedPipeline_);
-    if (status.success)
-        status = pass.bindVertexBuffer(0u,
-            appearanceBuffer != nullptr
-                ? *appearanceBuffer
-                : (characterIndex == 0u ? *slot.playerAppearanceBuffer : *character.vertexBuffer),
-            0u);
-    if (status.success)
-        status = pass.bindDescriptorSet(0u, *slot.skinningSets[paletteIndex]);
-    if (status.success)
-        status = shadowPass ? pass.pushConstants(rhi::ShaderStage::Vertex, 0u, sizeof(push), &push)
-                            : pass.bindDescriptorSet(1u, *shadowDescriptorSet_);
-    if (status.success && !shadowPass)
-        status = pass.pushConstants(
-            rhi::ShaderStage::Vertex | rhi::ShaderStage::Fragment, 0u, sizeof(push), &push);
-    if (status.success)
-        status = pass.draw(character.vertexCount, 1u, 0u, 0u);
-    return status.success;
+    return {submitted.success,
+        core::pmr::String(submitted.diagnostics, &core::defaultCpuMemoryResource())};
 }
 
 } // namespace arp::build_a_queen

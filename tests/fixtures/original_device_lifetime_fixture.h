@@ -3,7 +3,8 @@
 #include "cpu_quota_factory_fixture.h"
 #include "original_device_native_loss_contract_fixture.h"
 #include "original_state_domain_fixture.h"
-#include "rhi/frontend/command_model.h"
+#include "rhi/frontend/model/command_model.h"
+#include "rhi/frontend/resource/resource_device_validation.h"
 #include "rhi/gpu_device.h"
 #include "rhi/semantics/command_lowering.h"
 
@@ -19,7 +20,7 @@ public:
         OriginalDeviceNativeLossContractFixture::verify();
         OriginalStateDomainFixture::verify(createActualDevice);
         using Contract = rhi::OriginalDeviceLifetimeContract;
-        using Ticket = rhi::OriginalDeviceLifetime::Ticket;
+        using Ticket = rhi::OriginalDeviceLifetimeTicket;
         static_assert(!std::is_copy_constructible_v<rhi::GpuDevice>);
         static_assert(!std::is_move_constructible_v<rhi::GpuDevice>);
         static_assert(!std::is_default_constructible_v<rhi::OriginalDeviceLifetime>);
@@ -43,7 +44,8 @@ public:
             // Actual device factory runs outside the domain's quota scope.
             auto device = createActualDevice();
             assert(device);
-            const auto* id = device->prepareOriginalDeviceLifetime(budget, quota);
+            const auto idStatus = device->prepareOriginalDeviceLifetime(budget, quota);
+            const auto* id = idStatus.diagnosticId();
             if (id) {
                 is(id, "RHI-ORIGINAL-DEVICE-LIFETIME-ALLOCATION");
                 device.reset();
@@ -65,7 +67,7 @@ public:
             const auto invalid = [&](auto change, const char* expected) {
                 auto changed = budget;
                 change(changed);
-                is(device->prepareOriginalDeviceLifetime(changed, quota), expected);
+                is(device->prepareOriginalDeviceLifetime(changed, quota).diagnosticId(), expected);
                 assert(!quota->liveBytes());
             };
             invalid(
@@ -98,21 +100,21 @@ public:
                     b.maxCpuMetadataBytes = 0u;
                 },
                 "RHI-ORIGINAL-DEVICE-LIFETIME-CPU-BUDGET");
-            is(device->prepareOriginalDeviceLifetime(budget, {}),
+            is(device->prepareOriginalDeviceLifetime(budget, {}).diagnosticId(),
                 "RHI-ORIGINAL-DEVICE-LIFETIME-QUOTA");
             auto wrong = core::makeShared<core::CpuMemoryQuota>(budget.maxCpuMetadataBytes - 1u);
-            is(device->prepareOriginalDeviceLifetime(budget, wrong),
+            is(device->prepareOriginalDeviceLifetime(budget, wrong).diagnosticId(),
                 "RHI-ORIGINAL-DEVICE-LIFETIME-QUOTA");
             // Exhaustion fails without attaching a domain or consuming device ownership.
             {
                 core::CpuMemoryQuotaLease pressure(quota, quota->limitBytes());
                 assert(pressure.charged());
-                is(device->prepareOriginalDeviceLifetime(budget, quota),
+                is(device->prepareOriginalDeviceLifetime(budget, quota).diagnosticId(),
                     "RHI-ORIGINAL-DEVICE-LIFETIME-ALLOCATION");
                 is(device->originalDeviceLifetimeTicket().diagnostic(),
                     "RHI-ORIGINAL-DEVICE-LIFETIME-EXPIRED");
             }
-            assert(!device->prepareOriginalDeviceLifetime(budget, quota));
+            assert(device->prepareOriginalDeviceLifetime(budget, quota).ok());
             OriginalDeviceNativeLossContractFixture::verifyDeviceGate(*device);
             auto ticket = device->originalDeviceLifetimeTicket();
             auto copy = ticket;
@@ -126,10 +128,10 @@ public:
             is(foreign->validateOriginalDeviceLifetime(ticket),
                 "RHI-ORIGINAL-DEVICE-LIFETIME-FOREIGN-DEVICE");
             auto foreignQuota = core::makeShared<core::CpuMemoryQuota>(budget.maxCpuMetadataBytes);
-            assert(!foreign->prepareOriginalDeviceLifetime(budget, foreignQuota));
+            assert(foreign->prepareOriginalDeviceLifetime(budget, foreignQuota).ok());
             is(foreign->validateOriginalDeviceLifetime(copy),
                 "RHI-ORIGINAL-DEVICE-LIFETIME-FOREIGN-DEVICE");
-            is(device->prepareOriginalDeviceLifetime(budget, foreignQuota),
+            is(device->prepareOriginalDeviceLifetime(budget, foreignQuota).diagnosticId(),
                 "RHI-ORIGINAL-DEVICE-LIFETIME-ALREADY-PREPARED");
             // No allocation, lock wait or IO to issue/copy/validate/retire tickets.
             assert(!CpuQuotaFactoryFixture::verifyHotNoAllocation(
@@ -147,7 +149,7 @@ public:
                         ? nullptr
                         : "TEST-DEVICE-RETIREMENT";
                 }));
-            is(device->prepareOriginalDeviceLifetime(budget, quota),
+            is(device->prepareOriginalDeviceLifetime(budget, quota).diagnosticId(),
                 "RHI-ORIGINAL-DEVICE-LIFETIME-ALREADY-PREPARED");
             is(device->originalDeviceLifetimeTicket().diagnostic(),
                 "RHI-ORIGINAL-DEVICE-LIFETIME-EXPIRED");

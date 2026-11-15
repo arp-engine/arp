@@ -3,19 +3,16 @@
 #include "core/runtime/completion_evidence_batch.h"
 #include "rhi/backends/webgpu/webgpu_canonical_callback_custody.h"
 #include "rhi/backends/webgpu/webgpu_native_completion_receipt.h"
+#include "rhi/backends/webgpu/webgpu_native_original_texture_upload_lowering.h"
 #include "rhi/backends/webgpu/webgpu_ordinary_graphics_attachments.h"
-#include "rhi/backends/webgpu/webgpu_original_buffer_upload_stream_validation.h"
 #include "rhi/backends/webgpu/webgpu_original_graphics_stream_validation.h"
 #include "rhi/backends/webgpu/webgpu_original_texture_readback_copies.h"
-#include "rhi/backends/webgpu/webgpu_original_texture_upload_copy_validation.h"
 #include "rhi/backends/webgpu/webgpu_original_transfer_dependency_validation.h"
-#include "rhi/backends/webgpu/webgpu_original_transfer_stream_validation.h"
+#include "rhi/backends/webgpu/webgpu_original_transfer_state_validation.h"
 #include "rhi/backends/webgpu/webgpu_recorded_command_proof.h"
 
 namespace arp::rhi_webgpu {
 class WebGpuOriginalTypedNativePayload;
-class WebGpuBindlessRootNativeProgram;
-class WebGpuBindlessRootNativeClosure;
 
 struct WebGpuOrdinaryComputeRecordingBudget {
     std::uint32_t contractVersion = 0u;
@@ -87,19 +84,8 @@ struct WebGpuOriginalTextureReadbackRecordingBudget {
 };
 
 class WebGpuOrdinaryRecording final : public WebGpuRecordedCommandProof {
-    friend class WebGpuBindlessRootIssuerPreparation;
-    static const char* recordRoot(std::shared_ptr<WebGpuOrdinaryRecording>) noexcept;
 
-    struct RootEmission {
-        WebGpuOrdinaryRecording* self;
-        const WebGpuBindlessRootNativeProgram* program;
-        const WebGpuBindlessRootNativeClosure* closure;
-    };
-
-    static void emitRoot(void*) noexcept;
-    const char* validateRootLive() const noexcept;
     using TypedState = WebGpuCanonicalCallbackCustody::RuntimeState<WebGpuOriginalTypedColdCommand>;
-    using RootState = WebGpuCanonicalCallbackCustody::RuntimeState<WebGpuBindlessRootColdCommand>;
 
     class ConstructionKey {
         friend class WebGpuOrdinaryRecording;
@@ -165,13 +151,6 @@ public:
     {}
 
     ~WebGpuOrdinaryRecording() override;
-
-    WebGpuOrdinaryRecording(ConstructionKey,
-        std::shared_ptr<WebGpuNativeCommandPayload> command,
-        std::weak_ptr<RootState> state)
-        : WebGpuRecordedCommandProof(std::move(command)), canonicalState_(std::move(state)),
-          canonicalMode_(true), rootCanonicalMode_(true), status_(Status::Prepared)
-    {}
 
     static const char* validateBudget(const WebGpuOrdinaryComputeRecordingBudget& budget) noexcept
     {
@@ -453,15 +432,10 @@ private:
         std::weak_ptr<WebGpuCanonicalCallbackCustody::State>);
     std::shared_ptr<WebGpuCanonicalCallbackCustody::State> legacyCanonicalState() const noexcept;
     std::shared_ptr<TypedState> typedCanonicalState() const noexcept;
-    std::shared_ptr<RootState> rootCanonicalState() const noexcept;
-    static std::shared_ptr<WebGpuOrdinaryRecording> allocateRoot(
-        std::shared_ptr<WebGpuNativeCommandPayload>, std::weak_ptr<RootState>);
-    static void completeRoot(void*, WebGpuNativeCompletionReceipt::Outcome) noexcept;
     template <class State>
     static void completePrepared(void*,
         WebGpuNativeCompletionReceipt::Outcome,
         WebGpuNativeCompletionReceipt::Callback) noexcept;
-    const char* rootColdDiagnostic() const noexcept;
     static std::shared_ptr<WebGpuOrdinaryRecording> allocateTyped(
         std::shared_ptr<WebGpuNativeCommandPayload>, std::weak_ptr<TypedState>);
     static void completeTyped(void*, WebGpuNativeCompletionReceipt::Outcome) noexcept;
@@ -473,7 +447,7 @@ private:
         const WebGpuOriginalTypedNativePayload* payload;
     };
 
-    static void emitTyped(void*) noexcept;
+    static void emitTyped(void*);
     const char* validateTypedLive() const noexcept;
     const char* typedColdDiagnostic() const noexcept;
     Status canonicalStatus() const noexcept;
@@ -534,7 +508,6 @@ private:
     const std::weak_ptr<void> canonicalState_;
     const bool canonicalMode_ = false;
     const bool typedCanonicalMode_ = false;
-    const bool rootCanonicalMode_ = false;
     core::runtime::CompletionEvidenceBatch canonicalEvidence_{scopeCount};
     bool canonicalIssuanceComplete_ = false;
     std::shared_ptr<core::runtime::CompletionDrainConsumer> readbackDrainConsumer_;

@@ -4,7 +4,7 @@ set(ARP_TOOL_SCRIPT_SOURCE_FILES
     "${CMAKE_CURRENT_SOURCE_DIR}/tools/asset_importer/tool_script_source_host.cpp")
 add_library(arp_tool_script_sources STATIC ${ARP_TOOL_SCRIPT_SOURCE_FILES})
 target_include_directories(arp_tool_script_sources PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/src")
-target_link_libraries(arp_tool_script_sources PUBLIC arp_scriptvm_runtime arp_scriptvm_frontend)
+target_link_libraries(arp_tool_script_sources PUBLIC arp_script_runtime arp_script_frontend)
 set(tool_source_identity "${CMAKE_CURRENT_BINARY_DIR}/tool_source_identity.h")
 add_custom_target(arp_tool_script_source_identity
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/tool_source_identity.py"
@@ -26,19 +26,19 @@ if(NOT ARP_SCRIPT_AOT_ONLY_RELEASE)
                 # Resolve the archive's foundation calls from the original DLL
                 # before considering static dependencies. No second allocator.
                 target_link_libraries(${tool} PRIVATE
-                    "$<LINK_GROUP:RESCAN,arp_engine,arp_scriptvm_plugin_build>")
+                    "$<LINK_GROUP:RESCAN,arp_engine,arp_script_plugin_build>")
                 add_test(NAME ${tool}_source_link_contract
                     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/tool_script_link_contract.py"
                         --executable "$<TARGET_FILE:${tool}>" --nm "${CMAKE_NM}" --objdump "${CMAKE_OBJDUMP}")
                 set_tests_properties(${tool}_source_link_contract PROPERTIES TIMEOUT 90 LABELS "tools;io;contract")
             else()
-                target_link_libraries(${tool} PRIVATE arp_scriptvm_plugin_build)
+                target_link_libraries(${tool} PRIVATE arp_script_plugin_build)
             endif()
         endif()
     endforeach()
     if(TARGET arp_script_source_dependency_tests)
         target_link_libraries(arp_script_source_dependency_tests PRIVATE
-            arp_scriptvm_frontend arp_scriptvm_ir arp_scriptvm_interpreter)
+            arp_script_frontend arp_script_ir arp_script_interpreter)
     endif()
 endif()
 if(NOT EMSCRIPTEN)
@@ -49,7 +49,7 @@ if(NOT EMSCRIPTEN)
     add_test(NAME arp_tool_script_source_tests COMMAND arp_tool_script_source_tests)
     add_test(NAME arp_tool_script_source_smoke COMMAND arp_tool_script_source_tests --smoke)
     set_tests_properties(arp_tool_script_source_tests arp_tool_script_source_smoke PROPERTIES
-        TIMEOUT 60 LABELS "tools;scriptvm;io;smoke")
+        TIMEOUT 60 LABELS "tools;script;io;smoke")
     target_compile_definitions(arp_tool_script_source_lifecycle PRIVATE ARP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
     arp_add_mingw_static_runtime(arp_tool_script_source_lifecycle)
     add_test(NAME arp_tool_script_source_native_smoke COMMAND arp_tool_script_source_lifecycle --native)
@@ -58,7 +58,7 @@ if(NOT EMSCRIPTEN)
             --executable "$<TARGET_FILE:arp_tool_script_source_lifecycle>"
             --output "${CMAKE_CURRENT_BINARY_DIR}/tool-script-source-http")
     set_tests_properties(arp_tool_script_source_native_smoke arp_tool_script_source_http_smoke PROPERTIES
-        TIMEOUT 180 LABELS "tools;scriptvm;io;smoke")
+        TIMEOUT 180 LABELS "tools;script;io;smoke")
 else()
     target_link_options(arp_tool_script_source_lifecycle PRIVATE
         -sASSERTIONS=1 -sEXIT_RUNTIME=0 -sINITIAL_MEMORY=268435456 -sALLOW_MEMORY_GROWTH=0
@@ -75,6 +75,6 @@ else()
                 --directory "${CMAKE_CURRENT_BINARY_DIR}" --browser "${ARP_TOOL_SCRIPT_SOURCE_BROWSER}"
                 --output "${CMAKE_CURRENT_BINARY_DIR}/tool-script-source-fetch")
         set_tests_properties(arp_tool_script_source_fetch_smoke PROPERTIES
-            TIMEOUT 900 RUN_SERIAL TRUE LABELS "tools;scriptvm;io;browser-native;smoke")
+            TIMEOUT 900 RUN_SERIAL TRUE LABELS "tools;script;io;browser-native;smoke")
     endif()
 endif()

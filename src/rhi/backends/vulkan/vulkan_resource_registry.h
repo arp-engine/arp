@@ -14,12 +14,18 @@ namespace arp::rhi_vulkan {
 
 class VulkanRhiResourceRegistry {
 public:
-    // One synchronous descriptor observation. Never cache this across writes,
+    // One synchronous registered-resource observation. Never cache this across writes,
     // commands or public-object destruction; each use obtains a fresh result.
-    struct DescriptorResource {
+    struct ResourceObservation {
         std::shared_ptr<VulkanRhiNativeResourcePayload> resource;
         bool textureViewParentLive = false;
         bool bufferGpuWritesSealed = false;
+        bool bufferGpuTransferWritesSealed = false;
+        // Synchronous borrowed observations, under the same serialized public
+        // object/recording contract as native registry lookup. Destruction
+        // unregisters the object; never cache these across command calls.
+        const rhi::GpuBuffer* buffer = nullptr;
+        const rhi::GpuTexture* texture = nullptr;
     };
 
     /// Construct with an explicit CPU memory resource. When omitted, the
@@ -56,8 +62,10 @@ public:
     void registerBufferObject(rhi::GpuResourceId id, const rhi::GpuBuffer& buffer)
     {
         std::scoped_lock lock(mutex_);
-        if (auto entry = entries_.find(id.value); entry != entries_.end())
+        if (auto entry = entries_.find(id.value); entry != entries_.end()) {
             entry->second.gpuWriteSeal = buffer.gpuWriteSealToken();
+            entry->second.bufferObjectIdentity = &buffer;
+        }
     }
 
     void registerTextureObject(rhi::GpuResourceId id, const rhi::GpuTexture& texture)
@@ -141,27 +149,33 @@ public:
         return resolved;
     }
 
-    DescriptorResource descriptorResource(rhi::GpuResourceId id, rhi::DescriptorType type) const
+    ResourceObservation observeResource(rhi::GpuResourceId id) const
     {
         std::scoped_lock lock(mutex_);
         const auto found = entries_.find(id.value);
         if (found == entries_.end())
             return {};
         const auto& entry = found->second;
-        DescriptorResource result;
+        ResourceObservation result;
         result.resource = entry.payload.lock();
         if (!result.resource) {
             entries_.erase(found);
             return {};
         }
-        if (type == rhi::DescriptorType::StorageBuffer)
-            if (const auto seal = entry.gpuWriteSeal.lock())
-                result.bufferGpuWritesSealed = seal->writableDescriptorSealed();
+        result.buffer = entry.bufferObjectIdentity;
+        if (const auto seal = entry.gpuWriteSeal.lock()) {
+            result.bufferGpuWritesSealed = seal->writableDescriptorSealed();
+            result.bufferGpuTransferWritesSealed = seal->transferWritesSealed();
+        }
+        if (entry.textureObject)
+            result.texture = entry.textureObjectIdentity;
         if (entry.parentTexture.isValid()
             && result.resource->backendVulkanTextureViewDescAvailable()) {
             const auto parent = entries_.find(entry.parentTexture.value);
-            if (parent != entries_.end() && parent->second.textureObject)
+            if (parent != entries_.end() && parent->second.textureObject) {
                 result.textureViewParentLive = bool(parent->second.payload.lock());
+                result.texture = parent->second.textureObjectIdentity;
+            }
         }
         return result;
     }
@@ -187,6 +201,7 @@ private:
         std::weak_ptr<VulkanRhiNativeResourcePayload> payload;
         rhi::GpuResourceId parentTexture;
         bool textureObject = false;
+        const rhi::GpuBuffer* bufferObjectIdentity = nullptr;
         const rhi::GpuTexture* textureObjectIdentity = nullptr;
         std::weak_ptr<const rhi::GpuBufferWriteSealState> gpuWriteSeal;
     };

@@ -1,0 +1,11 @@
+<!doctype html><meta charset="utf-8"><link rel="icon" href="data:,"><title>Cold texture native contract</title>
+<canvas id="canvas" width="64" height="64"></canvas><script>
+const messages=[],errors=[];let sent=false;
+function finish(code){if(sent)return;sent=true;
+fetch('/result',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
+success:code===0 && !errors.length,messages,errors,scope:'ColdTextureInitialization/1 and /2; query reporting and explicit availability outcomes; PoolReuseResult/1 ownership and PoolReuseStateAdmission/1 logical pending/nonuniform refusal; OrdinaryBufferWriteResult/1 native bytes, refusal and physical-loss admission; DevicePreparationResult/1 native callback subscription, lost registration admission and cleanup diagnostics; no in-flight reuse or completion proof'})});}
+var Module={canvas:document.getElementById('canvas'),print:s=>messages.push(String(s)),
+printErr:s=>errors.push(String(s)),onExit:finish,onAbort:s=>{errors.push(String(s));errors.push(String(new Error('cold texture abort stack').stack));finish(1);}};
+window.addEventListener('error',e=>{errors.push(e.message);finish(1);});
+window.addEventListener('unhandledrejection',e=>{errors.push(String(e.reason));finish(1);});
+</script><script src="arp_cold_texture_initialization_browser_smoke.js"></script>

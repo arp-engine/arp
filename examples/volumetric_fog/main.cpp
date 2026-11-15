@@ -1,10 +1,15 @@
+#include "3d/fog_render_capture.h"
+#include "3d/light_render_capture.h"
 #include "3d/scene_3d.h"
 #include "platform/render_system.h"
 #include "platform/renderdoc_capture_scope.h"
 #include "renderer/raster_viewport.h"
 #include "renderer/renderer_common.h"
+#include "renderer/scene/render_scene.h"
 #include "renderer/shader_package_reflection.h"
 #include "renderer/volumetric_fog/volumetric_fog_feature.h"
+#include "renderer/world/proxy_render_runtime.h"
+#include "renderer/world/render_world.h"
 #include "rhi/backends/null/null_backend.h"
 #include "rhi/gpu_extensions.h"
 #include "rhi/semantics/command_lowering.h"
@@ -12,6 +17,7 @@
 
 #include <array>
 #include <charconv>
+#include <chrono>
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
@@ -26,6 +32,11 @@ using namespace arp;
 namespace fog = renderer::fog;
 
 namespace {
+void require(const rhi::CommandValidationResult& result)
+{
+    result.status().requireSuccess();
+}
+
 template <class T> void require(const T& result)
 {
     if (!result.success)
@@ -189,7 +200,9 @@ struct Pipeline {
         rhi::PipelineLayoutDesc ld;
         ld.descriptorLayouts.push_back(bindings);
         ld.descriptorSets.push_back({0, bindings.name});
-        layout = device.createPipelineLayout(ld);
+        auto objectCreation0 = device.createPipelineLayout(ld);
+        layout = (objectCreation0 ? std::move(objectCreation0).takeValue()
+                                  : decltype(std::move(objectCreation0).takeValue()){});
         if (!layout)
             throw std::runtime_error("demo pipeline layout");
         auto pd = renderer::detail::makeRenderPipelineDesc(name, *layout, package, color, extent);
@@ -211,15 +224,21 @@ struct Pipeline {
             target.alphaBlend = {
                 rhi::BlendFactor::One, rhi::BlendFactor::OneMinusSrcAlpha, rhi::BlendOp::Add};
         }
-        pipeline = device.createRenderPipeline(pd);
+        auto objectCreation1 = device.createRenderPipeline(pd);
+        pipeline = (objectCreation1 ? std::move(objectCreation1).takeValue()
+                                    : decltype(std::move(objectCreation1).takeValue()){});
         if (!pipeline)
             throw std::runtime_error("demo graphics pipeline");
-        arena =
+        auto objectCreation2 =
             device.createDescriptorArena({name, 2u, std::uint32_t(bindings.bindings.size()) * 2u});
+        arena = (objectCreation2 ? std::move(objectCreation2).takeValue()
+                                 : decltype(std::move(objectCreation2).takeValue()){});
         if (!arena)
             throw std::runtime_error("demo descriptor arena");
         for (auto& set : sets) {
-            set = arena->allocateDescriptorSet({name, bindings});
+            auto descriptorCreation0 = arena->allocateDescriptorSet({name, bindings});
+            set = (descriptorCreation0 ? std::move(descriptorCreation0).takeValue()
+                                       : decltype(std::move(descriptorCreation0).takeValue()){});
             if (!set)
                 throw std::runtime_error("demo descriptor");
         }
@@ -228,16 +247,16 @@ struct Pipeline {
 
 struct Flight final : render_graph::PassSubmissionObserver {
     core::UniquePtr<render_graph::FrameGraph> graph;
-    std::shared_ptr<const rhi::GpuFence> completion;
+    std::shared_ptr<const rhi::GpuCompletion> completion;
     core::UniquePtr<rhi::GpuTextureView> colorView;
 
     void onSubmitted(render_graph::PassSubmissionToken,
-        const std::shared_ptr<const rhi::GpuFence>& fence) noexcept override
+        const std::shared_ptr<const rhi::GpuCompletion>& submitted) noexcept override
     {
-        completion = fence;
+        completion = submitted;
     }
 
-    bool ready() const { return !completion || completion->isSignaled(); }
+    bool ready() const { return !completion || completion->completed(); }
 };
 
 int run(Options o)
@@ -289,53 +308,97 @@ int run(Options o)
     fog::VolumetricFogFeature feature;
     if (o.enabled)
         requireFog(feature.create({*device, extent, config, ARP_FOG_SHADER_DIR}));
-    scene::Scene authored;
-    auto& environment = authored.createObject("Fog environment");
-    scene3d::VolumetricFogDesc fd;
-    fd.density = 0.018f;
-    fd.heightFalloff = 0.2f;
-    fd.baseHeight = 1;
-    fd.anisotropy = 0.45f;
-    if (o.homogeneous) {
-        fd.density = 0.04f;
-        fd.heightFalloff = 0;
-        fd.scatteringColor = {0.6f, 0.7f, 0.8f};
-        fd.anisotropy = 0;
+    constexpr std::size_t fogCpuBudget = 64u * 1024u;
+    renderer::RenderResourceRegistry resources({1, 2, fogCpuBudget, 0});
+    renderer::SceneRenderExchange exchange(2);
+    {
+        scene::Scene authored;
+        auto& environment = authored.createObject("Fog environment");
+        scene3d::VolumetricFogDesc fd;
+        fd.density = 0.018f;
+        fd.heightFalloff = 0.2f;
+        fd.baseHeight = 1;
+        fd.anisotropy = 0.45f;
+        if (o.homogeneous) {
+            fd.density = 0.04f;
+            fd.heightFalloff = 0;
+            fd.scatteringColor = {0.6f, 0.7f, 0.8f};
+            fd.anisotropy = 0;
+        }
+        if (o.slits) {
+            fd.density = 0.025f;
+            fd.heightFalloff = 0;
+            fd.scatteringColor = {1, 1, 1};
+            fd.anisotropy = 0.18f;
+        }
+        environment.addComponent<scene3d::VolumetricFogComponent>(fd);
+        for (std::uint32_t i = 0; i < 2 && o.local; ++i) {
+            auto& region = authored.createObject(i == 0 ? "Valley box" : "Ellipsoid fog");
+            scene3d::LocalFogVolumeDesc ld;
+            ld.shape = i == 0 ? scene3d::FogVolumeShape::Box : scene3d::FogVolumeShape::Sphere;
+            ld.density = 0.08f;
+            ld.noiseSeed = o.seed + i;
+            ld.noiseStrength = o.noise ? 0.8f : 0;
+            region.addComponent<scene3d::LocalFogVolumeComponent>(ld);
+            scene::Transform t;
+            t.translation = {i == 0 ? -3.0f : 9.0f, 3, 25};
+            t.scale = {16, 4, 20};
+            region.set_local_transform(t);
+        }
+        auto& sunlight = authored.createObject("Sun");
+        scene3d::LightComponentDesc light;
+        light.type = scene3d::LightType::Directional;
+        light.direction = core::normalize(core::Vec3{-25, -45, -20});
+        if (o.slits)
+            light.direction = core::normalize(core::Vec3{0, -0.35f, -1});
+        light.intensity = 12;
+        light.castShadow = o.shadow;
+        sunlight.addComponent<scene3d::LightComponent>(light);
+        const auto extracted = scene3d::Scene3DRenderExtractor{}.extract(
+            authored, authored.extractTraversalSnapshot({}));
+        if (!extracted.ok())
+            throw std::runtime_error(core::toStdString(extracted.diagnostic().message));
+        renderer::FogResourceCaptureDesc captureDesc{1,
+            config.maxLocalVolumes,
+            fogCpuBudget,
+            core::makeShared<core::CpuMemoryQuota>(fogCpuBudget)};
+        core::SharedPtr<const renderer::RenderFogResource> fogResource;
+        if (const auto* id =
+                scene3d::FogRenderCapture::capture(extracted.queue(), captureDesc, fogResource))
+            throw std::runtime_error(id);
+        const auto published = resources.publish({0, 1, 1}, std::move(fogResource));
+        if (published.status != renderer::RenderResourceStatus::Success)
+            throw std::runtime_error("FOG-DEMO-RESOURCE-PUBLICATION");
+        scene3d::LightRenderCapture lightCapture({1, 1, 0});
+        if (const auto* id = lightCapture.capture(extracted.queue()))
+            throw std::runtime_error(id);
+        renderer::RenderEnvironment renderEnvironment;
+        renderEnvironment.fog = published.lease;
+        scene::SceneRenderPublisher publisher(
+            {1, 1, std::size_t(config.maxLocalVolumes) + 3, 2}, exchange);
+        if (!publisher.publishState(authored, lightCapture.bindings(), 0, 0, renderEnvironment))
+            throw std::runtime_error("FOG-DEMO-PUBLISH-CANCELLED");
     }
-    if (o.slits) {
-        fd.density = 0.025f;
-        fd.heightFalloff = 0;
-        fd.scatteringColor = {1, 1, 1};
-        fd.anisotropy = 0.18f;
-    }
-    environment.addComponent<scene3d::VolumetricFogComponent>(fd);
-    for (std::uint32_t i = 0; i < 2 && o.local; ++i) {
-        auto& region = authored.createObject(i == 0 ? "Valley box" : "Ellipsoid fog");
-        scene3d::LocalFogVolumeDesc ld;
-        ld.shape = i == 0 ? scene3d::FogVolumeShape::Box : scene3d::FogVolumeShape::Sphere;
-        ld.density = 0.08f;
-        ld.noiseSeed = o.seed + i;
-        ld.noiseStrength = o.noise ? 0.8f : 0;
-        region.addComponent<scene3d::LocalFogVolumeComponent>(ld);
-        scene::Transform t;
-        t.translation = {i == 0 ? -3.0f : 9.0f, 3, 25};
-        t.scale = {16, 4, 20};
-        region.set_local_transform(t);
-    }
-    auto& sunlight = authored.createObject("Sun");
-    scene3d::LightComponentDesc light;
-    light.type = scene3d::LightType::Directional;
-    light.direction = core::normalize(core::Vec3{-25, -45, -20});
-    if (o.slits)
-        light.direction = core::normalize(core::Vec3{0, -0.35f, -1});
-    light.intensity = 12;
-    light.castShadow = o.shadow;
-    sunlight.addComponent<scene3d::LightComponent>(light);
-    const auto extracted =
-        scene3d::Scene3DRenderExtractor{}.extract(authored, authored.extractTraversalSnapshot({}));
-    if (!extracted.ok())
-        throw std::runtime_error(core::toStdString(extracted.diagnostic().message));
-    const auto& scene = extracted.queue();
+    // All logical objects, extraction storage and producer adapters are gone.
+    // The display phase consumes only the mailbox and persistent render values.
+    renderer::ProxyRenderRuntime presentationRuntime({1, 2, 2}, &resources);
+    renderer::
+        RenderWorld<renderer::RenderState, renderer::RenderEvents, renderer::ProxyRenderRuntime>
+            presentationWorld({1, 2, 2}, exchange, presentationRuntime);
+    if (presentationWorld.update(0) != renderer::RenderWorldUpdateStatus::Committed)
+        throw std::runtime_error("FOG-DEMO-PRESENTATION-COMMIT");
+    renderer::RenderDrawPacket packet(1);
+    if (presentationRuntime.renderScene().buildDrawPacket({}, packet)
+            != renderer::RenderSceneStatus::Success
+        || packet.proxies.size() != 1)
+        throw std::runtime_error("FOG-DEMO-SCENE-PUBLICATION");
+    const auto& sunValues = std::get<renderer::LightProxy>(packet.proxies.front().payload);
+    if (sunValues.kind != renderer::LightKind::Directional)
+        throw std::runtime_error("FOG-DEMO-DIRECTIONAL-LIGHT-REQUIRED");
+    const fog::FogDirectionalLight renderSun{sunValues.direction,
+        sunValues.color,
+        sunValues.intensity,
+        packet.proxies.front().properties.castsShadow};
     auto eye = o.inside ? core::Vec3{0, 3, 20} : core::Vec3{0, 5, -18};
     auto target = core::Vec3{0, 4, 40};
     if (o.slits) {
@@ -359,20 +422,27 @@ int run(Options o)
     const std::uint32_t shadowSize = o.slits ? 2048u : 1024u;
     const std::uint32_t vertexCount = o.slits ? 5u * 36u : 6144u + 32u * 36u;
     DemoConstants sceneConstants{core::multiply(projection, view),
-        {light.direction.x, light.direction.y, light.direction.z, o.slits ? 1.0f : 0.0f}};
+        {renderSun.direction.x,
+            renderSun.direction.y,
+            renderSun.direction.z,
+            o.slits ? 1.0f : 0.0f}};
     DemoConstants shadowConstants{lightVP, sceneConstants.lightDirection};
-    auto sceneUbo = device->createBuffer({"Demo.Camera",
+    auto bufferCreation0 = device->createBuffer({"Demo.Camera",
         sizeof(DemoConstants),
         rhi::ResourceUsage::UniformBuffer | rhi::ResourceUsage::CopyDst,
         rhi::MemoryUsage::CpuToGpu});
-    auto shadowUbo = device->createBuffer({"Demo.Sun",
+    auto sceneUbo = (bufferCreation0 ? std::move(bufferCreation0).takeValue()
+                                     : decltype(std::move(bufferCreation0).takeValue()){});
+    auto bufferCreation1 = device->createBuffer({"Demo.Sun",
         sizeof(DemoConstants),
         rhi::ResourceUsage::UniformBuffer | rhi::ResourceUsage::CopyDst,
         rhi::MemoryUsage::CpuToGpu});
+    auto shadowUbo = (bufferCreation1 ? std::move(bufferCreation1).takeValue()
+                                      : decltype(std::move(bufferCreation1).takeValue()){});
     if (!sceneUbo || !shadowUbo)
         throw std::runtime_error("demo uniforms");
-    require(device->writeBuffer(*sceneUbo, &sceneConstants, sizeof(sceneConstants)));
-    require(device->writeBuffer(*shadowUbo, &shadowConstants, sizeof(shadowConstants)));
+    device->writeBuffer(*sceneUbo, &sceneConstants, sizeof(sceneConstants)).requireSuccess();
+    device->writeBuffer(*shadowUbo, &shadowConstants, sizeof(shadowConstants)).requireSuccess();
     using D = rhi::DescriptorType;
     using S = rhi::ShaderStage;
     Pipeline opaque, shadow, glass, plainGlass, present;
@@ -426,6 +496,8 @@ int run(Options o)
     platform::RenderDocCaptureScope renderdoc;
     bool capturing = false;
     std::uint32_t historyFrames = 0;
+    std::uint32_t submittedFrames = 0, presentationRetryUpdates = 0;
+    auto lastDisplayTime = std::chrono::steady_clock::now();
     for (std::uint32_t frame = 0; frame < o.frames;) {
         platform::WindowEventBatch events;
         if (swapchain)
@@ -464,7 +536,8 @@ int run(Options o)
                 projection = core::perspective(60, float(extent.width) / extent.height, 0.1f, 180);
                 rhi::semantics::applyProjectionYConvention(projection.m.data(), device->backend());
                 sceneConstants.viewProjection = core::multiply(projection, view);
-                require(device->writeBuffer(*sceneUbo, &sceneConstants, sizeof(sceneConstants)));
+                device->writeBuffer(*sceneUbo, &sceneConstants, sizeof(sceneConstants))
+                    .requireSuccess();
                 o.resizeFrame = UINT32_MAX;
             }
         }
@@ -479,16 +552,28 @@ int run(Options o)
         }
         flight.graph.reset();
         flight.colorView.reset();
+        const auto displayNow = std::chrono::steady_clock::now();
+        const auto displayDelta =
+            std::chrono::duration<double>(displayNow - lastDisplayTime).count();
+        if (presentationWorld.update(displayDelta) != renderer::RenderWorldUpdateStatus::NoNewState)
+            throw std::runtime_error("FOG-DEMO-UNEXPECTED-PRESENTATION-STATE");
+        lastDisplayTime = displayNow;
+        if (presentationRuntime.renderScene().buildDrawPacket({}, packet)
+                != renderer::RenderSceneStatus::Success
+            || packet.proxies.size() != 1)
+            throw std::runtime_error("FOG-DEMO-DISPLAY-PACKET");
         if (o.motion != 0) {
             // The camera UBO is shared by both flights; retire both before writing it.
             if (!flights[0].ready() || !flights[1].ready()) {
+                ++presentationRetryUpdates;
                 std::this_thread::yield();
                 continue;
             }
             eye = initialEye + core::Vec3{o.motion * float(frame), 0, 0};
             view = core::lookAt(eye, target);
             sceneConstants.viewProjection = core::multiply(projection, view);
-            require(device->writeBuffer(*sceneUbo, &sceneConstants, sizeof(sceneConstants)));
+            device->writeBuffer(*sceneUbo, &sceneConstants, sizeof(sceneConstants))
+                .requireSuccess();
         }
         flight.graph = core::makeUnique<render_graph::FrameGraph>(*device);
         auto& graph = *flight.graph;
@@ -552,12 +637,12 @@ int run(Options o)
         fog::FogOutputs fogOutput;
         auto finalColor = color;
         if (o.enabled) {
-            fog::FogGraphContext fc{graph, scene, color, depth};
+            fog::FogGraphContext fc{graph, packet.environment, color, depth};
             fc.view = view;
             fc.projection = projection;
             fc.cameraPosition = eye;
             fc.time = o.fixedTime >= 0 ? o.fixedTime : float(frame) / 60;
-            fc.primaryLight = scene.lights().front();
+            fc.primaryLight = renderSun;
             if (o.shadow) {
                 fc.shadow.depth = shadowDepth;
                 fc.shadow.cascadeCount = 1;
@@ -566,8 +651,10 @@ int run(Options o)
                 fc.shadow.cascadeEnds[0] = 100;
             }
             const auto result = feature.contributeGraph(fc, fogOutput);
-            if (!result.success && result.diagnostic == "FOG-FRAMES-IN-FLIGHT")
+            if (!result.success && result.diagnostic == "FOG-FRAMES-IN-FLIGHT") {
+                ++presentationRetryUpdates;
                 continue;
+            }
             requireFog(result);
             historyFrames += fogOutput.historyUsed ? 1u : 0u;
             finalColor = fogOutput.color;
@@ -632,8 +719,10 @@ int run(Options o)
                 .executeRenderPass([&present, &flight, &graph, finalColor, slot, extent](
                                        render_graph::RenderPassContext& c) {
                     auto& texture = graph.texture(finalColor);
-                    flight.colorView = c.device().createTextureView(texture,
+                    auto viewCreation = c.device().createTextureView(texture,
                         {"Demo.PresentInput", texture.desc().format, rhi::TextureUsage::Sampled});
+                    viewCreation.status().requireSuccess();
+                    flight.colorView = std::move(viewCreation).takeValue();
                     if (!flight.colorView)
                         throw std::runtime_error("present view");
                     require(present.sets[slot]->write({0,
@@ -673,6 +762,7 @@ int run(Options o)
             if (!o.nativeCapture.empty() && !device->endFrameCapture().success())
                 throw std::runtime_error("NATIVE-CAPTURE-END-FAILED");
         }
+        ++submittedFrames;
         ++frame;
 #if defined(__EMSCRIPTEN__)
         emscripten_sleep(1);
@@ -685,6 +775,11 @@ int run(Options o)
             << int(device->capabilities().backend) << "\nframes: " << o.frames
             << "\nhistoryFrames: " << historyFrames
             << "\ngpuBudgetBytes: " << feature.grid().budgetBytes
+            << "\nsubmittedFrames: " << submittedFrames
+            << "\npresentationDisplayFrames: " << presentationRuntime.displayFrames()
+            << "\npresentationRetryUpdates: " << presentationRetryUpdates
+            << "\ncommittedPresentationRevision: " << presentationWorld.committed().revision
+            << "\ncommittedSimulationTime: " << presentationWorld.committed().simulationTime
             << "\nvalidatorOnly: " << (o.backend == "null" ? "true" : "false") << "\n";
         if (!out)
             throw std::runtime_error("report write");

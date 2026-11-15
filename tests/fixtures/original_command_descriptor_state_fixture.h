@@ -8,7 +8,7 @@
 #include "rhi/backends/webgpu/webgpu_canonical_native_closure.h"
 #include "rhi/backends/webgpu/webgpu_original_typed_dependency_decision.h"
 #include "rhi/backends/webgpu/webgpu_original_typed_native_payload.h"
-#include "rhi/frontend/command_state.h"
+#include "rhi/frontend/command/command_state.h"
 #include "rhi/semantics/command_lowering.h"
 
 namespace arp::test {

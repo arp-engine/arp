@@ -1,8 +1,10 @@
 #pragma once
 
 #include "platform/native/vulkan_runtime_bootstrap.h"
-#include "renderer/render_graph/render_graph_resource_management_smoke.h"
+#include "rhi/backends/vulkan/vulkan_native_commands.h"
 #include "rhi/backends/vulkan/vulkan_swapchain_retirement.h"
+#include "rhi/frontend/memory/memory_shutdown_drain.h"
+#include "tests/fixtures/render_graph_resource_management_smoke.h"
 #include "tests/fixtures/vulkan_heap_owner_fixture.h"
 
 #include <algorithm>
@@ -19,6 +21,7 @@ class VulkanWsiFailureRetentionFixture final {
     inline static PFN_vkGetDeviceProcAddr resolver_ = nullptr;
     inline static VkDevice nativeDevice_ = VK_NULL_HANDLE;
     inline static bool failWait_ = false, failIdle_ = false, failPresent_ = false;
+    inline static VkResult createSwapchainFailure_ = VK_SUCCESS;
     inline static unsigned acquireCalls_ = 0, presentCalls_ = 0, idleCalls_ = 0;
     inline static unsigned destroyedSwapchains_ = 0, destroyedSemaphores_ = 0, destroyedFences_ = 0;
     inline static bool watchCreations_ = false;
@@ -110,6 +113,8 @@ class VulkanWsiFailureRetentionFixture final {
         const VkAllocationCallbacks* callbacks,
         VkSwapchainKHR* output)
     {
+        if (createSwapchainFailure_ != VK_SUCCESS)
+            return createSwapchainFailure_;
         const auto result = original<PFN_vkCreateSwapchainKHR>("vkCreateSwapchainKHR")(
             device, info, callbacks, output);
         if (watchCreations_ && result == VK_SUCCESS)
@@ -200,7 +205,7 @@ public:
         // Exercise both legacy and actually enabled maintenance contracts.
         // No enabled feature is inferred from the backend or platform name.
         desc.swapchainMaintenance1Enabled = maintenance;
-        auto runtime = createVulkanRhiRuntime(desc);
+        auto runtime = createVulkanRhiRuntime(desc).takeValue();
         assert(runtime && runtime->valid() && runtime->surface());
         assert(runtime->presentFenceEnabled() == maintenance);
         const std::weak_ptr<VulkanRhiRuntime> observedRuntime = runtime;
@@ -209,11 +214,37 @@ public:
         assert(device);
         const rhi::SwapchainDesc swapchainDesc{
             "OriginalWsiFailureRetention", {320, 180}, rhi::TextureFormat::Bgra8Unorm, 2u};
+        const auto makeSwapchain = [&] {
+            // Independent scenarios share one window. Retire genuinely
+            // completed command owners and their retired swapchain lifetimes
+            // before creating another native swapchain for that window.
+            retireCompletedVulkanRhiSubmittedCommands(*device);
+            const char* retiredDiagnostic = "";
+            assert(retireVulkanRhiSwapchainLifetimes(runtime, retiredDiagnostic) == 0u);
+            auto result = device->createSwapchain(swapchainDesc);
+            result.status().requireSuccess();
+            return std::move(result).takeValue();
+        };
+
+        // Native creation refusal reaches the public Result intact. No success
+        // payload is fabricated; the following acquisition cases prove retry.
+        const auto swapchainDestructions = destroyedSwapchains_;
+        for (const auto failure : {VK_ERROR_OUT_OF_HOST_MEMORY, VK_ERROR_OUT_OF_DEVICE_MEMORY}) {
+            createSwapchainFailure_ = failure;
+            const auto failed = device->createSwapchain(swapchainDesc);
+            createSwapchainFailure_ = VK_SUCCESS;
+            assert(!failed
+                && failed.status().diagnosticIdView()
+                    == (failure == VK_ERROR_OUT_OF_HOST_MEMORY
+                            ? "vkCreateSwapchainKHR failed: -1"
+                            : "vkCreateSwapchainKHR failed: -2"));
+            assert(destroyedSwapchains_ == swapchainDestructions);
+        }
 
         // Unsubmitted discard/present and surface notifications cannot erase a
         // real acquisition or silently consume its binary semaphore.
         {
-            auto swapchain = device->createSwapchain(swapchainDesc);
+            auto swapchain = makeSwapchain();
             assert(swapchain);
             const auto frame = swapchain->acquireNextFrame();
             assert(frame.success);
@@ -229,11 +260,81 @@ public:
             assert(!swapchain->resize({400, 225}).success);
         }
 
+        // Missing or overwritten final transitions must never reach native
+        // presentation. A valid pending state is authorized by the exact
+        // submitted command, without waiting for its fence on the host.
+        for (const unsigned finalState : {0u, 1u, 2u}) {
+            auto swapchain = makeSwapchain();
+            const auto frame = swapchain->acquireNextFrame();
+            assert(frame.success);
+            auto image = swapchain->acquiredImage(frame);
+            assert(image.success && image.texture);
+            auto alias = swapchain->acquiredImage(frame);
+            assert(alias.success && alias.texture && alias.texture->id() != image.texture->id());
+            rhi::CommandEncoderDesc recording{"WsiPresentState"};
+            recording.maxResourceOwners = 2u; // Image and acquired alias.
+            auto encoderResult = device->createCommandEncoder(recording);
+            encoderResult.status().requireSuccess();
+            auto encoder = std::move(encoderResult).takeValue();
+            encoder
+                ->transition(*image.texture,
+                    rhi::ResourceState::Undefined,
+                    rhi::ResourceState::ColorAttachment)
+                .status()
+                .requireSuccess();
+            rhi::RenderPassDesc passDesc;
+            rhi::RenderPassColorAttachmentDesc color;
+            color.target = image.texture->id();
+            color.format = image.texture->desc().format;
+            color.loadOp = rhi::LoadOp::Clear;
+            color.storeOp = rhi::StoreOp::Store;
+            color.clearColor = {0.0f, 0.0f, 0.0f, 1.0f};
+            passDesc.colorAttachments.push_back(color);
+            auto passResult = encoder->beginRenderPass(passDesc);
+            passResult.status().requireSuccess();
+            auto pass = std::move(passResult).takeValue();
+            pass->end().status().requireSuccess();
+            if (finalState != 0u)
+                encoder
+                    ->transition(*image.texture,
+                        rhi::ResourceState::ColorAttachment,
+                        rhi::ResourceState::Present)
+                    .status()
+                    .requireSuccess();
+            if (finalState == 1u)
+                encoder
+                    ->transition(*image.texture,
+                        rhi::ResourceState::Present,
+                        rhi::ResourceState::ColorAttachment)
+                    .status()
+                    .requireSuccess();
+            auto finished = encoder->finish();
+            finished.status().requireSuccess();
+            auto commands = std::move(finished).takeValue();
+            const auto before = presentCalls_;
+            assert(!swapchain->present(frame).success && presentCalls_ == before);
+            const auto submitted = device->queue().submit(*commands);
+            assert(submitted.accepted() && submitted.completion());
+            submitted.status().requireSuccess();
+            assert(alias.texture->state() == image.texture->state());
+            image.texture.reset();
+            alias.texture.reset();
+            const auto presented = swapchain->present(frame, {submitted.completion()});
+            if (finalState != 2u) {
+                assert(!presented.success && presented.diagnostics == "RHI-FRAME-PRESENT-STATE");
+                assert(presentCalls_ == before && swapchain->isFrameAcquired(frame));
+                assert(!swapchain->resize({400u, 225u}).success);
+            } else {
+                assert(presented.success && presentCalls_ == before + 1u);
+            }
+            submitted.completion()->wait().requireSuccess();
+        }
+
         // A native acquire succeeds BEFORE the injected host wait timeout.
         // The failed public acquire cannot free the backend slot or semaphores.
         bool forgedFrameRejected = false;
         {
-            auto swapchain = device->createSwapchain(swapchainDesc);
+            auto swapchain = makeSwapchain();
             assert(swapchain);
             failWait_ = true;
             const auto frame = swapchain->acquireNextFrame();
@@ -275,7 +376,7 @@ public:
 
         // Real submission and present, followed by a pessimistic error return.
         {
-            auto swapchain = device->createSwapchain(swapchainDesc);
+            auto swapchain = makeSwapchain();
             assert(swapchain);
             failPresent_ = true;
             {
@@ -297,7 +398,7 @@ public:
 
         // Retained external image owners must outlive their destroyed facade.
         {
-            auto swapchain = device->createSwapchain(swapchainDesc);
+            auto swapchain = makeSwapchain();
             assert(swapchain);
             const auto frame = swapchain->acquireNextFrame();
             assert(frame.success);
@@ -314,7 +415,7 @@ public:
 
         // Failed final idle retains every original native handle and owner.
         watchCreations_ = true;
-        auto swapchain = device->createSwapchain(swapchainDesc);
+        auto swapchain = makeSwapchain();
         watchCreations_ = false;
         assert(swapchain && swapchain->acquireNextFrame().success);
         assert(watchedSemaphoreCount_ == 4u && watchedFenceCount_ == 2u && watchedSwapchain_);

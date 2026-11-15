@@ -1,6 +1,6 @@
 #include "../fixtures/metal_ordinary_graphics_fixture.h"
 #include "rhi/backends/metal/buffer_validation.h"
-#include "rhi/frontend/command_draw_validation.h"
+#include "rhi/frontend/command/command_draw_validation.h"
 #include "shader/fragment_atomic_write_proof.h"
 
 #import <Metal/Metal.h>
@@ -57,11 +57,13 @@ public:
             fact->elementType,
             static_cast<unsigned long long>(fact->alignment),
             static_cast<unsigned long long>(fact->requiredBytes));
-        auto buffer = f.device->createBuffer({"AtomicQueryOnly",
-            8u,
-            ResourceUsage::StorageBuffer | ResourceUsage::CopySrc,
-            MemoryUsage::CpuToGpu,
-            ResourceState::ShaderWrite});
+        auto buffer = f.device
+                          ->createBuffer({"AtomicQueryOnly",
+                              8u,
+                              ResourceUsage::StorageBuffer | ResourceUsage::CopySrc,
+                              MemoryUsage::CpuToGpu,
+                              ResourceState::ShaderWrite})
+                          .takeValue();
         assert(buffer);
         const auto registered = f.registry->find(buffer->id());
         assert(registered && registered->buffer);

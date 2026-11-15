@@ -1,8 +1,10 @@
 #include "rhi/backends/null/null_bindless.h"
 
 #include "rhi/backends/null/null_backend_internal.h"
-#include "rhi/frontend/bindless_initialized_graphics.h"
-#include "rhi/frontend/pipeline_state_copy.h"
+#include "rhi/frontend/bindless/bindless_initialized_graphics.h"
+#include "rhi/frontend/pipeline/graphics_contract_input.h"
+#include "rhi/frontend/pipeline/pipeline_lowering_input.h"
+#include "rhi/frontend/pipeline/pipeline_state_copy.h"
 #include "rhi/semantics/bindless_pipeline_interface.h"
 #include "rhi/semantics/bindless_scene_raster.h"
 #include "rhi/semantics/native_backend_capabilities.h"
@@ -15,7 +17,7 @@ namespace {
 template <class Base> class BindlessPipelineBase : public Base {
 public:
     explicit BindlessPipelineBase(std::shared_ptr<const BindlessPipelineState> state)
-        : state_(std::move(state))
+        : Base(state->layout.get(), &state->packageView.reflection), state_(std::move(state))
     {}
 
     const PipelineLayout* layout() const override { return state_->layout.get(); }
@@ -116,6 +118,13 @@ public:
         const auto valid = this->validateOwners();
         if (!valid.success)
             return valid;
+        const auto* descriptor = this->owners()->desc().snapshot->descriptorSet();
+        return validateRecordPayload(*descriptor);
+    }
+
+private:
+    ValidationResult validateRecordPayload(const DescriptorSet&) const override
+    {
         return this->owners()->desc().plan.execution == BindlessExecution::Validator
                 && !this->owners()->desc().plan.executable
                 && dynamic_cast<const Pipeline*>(this->owners()->desc().pipeline.get())
@@ -124,6 +133,7 @@ public:
                   bindlessBindingDiagnostic(Domain, BindlessBindingDiagnostic::PayloadMismatch)};
     }
 
+public:
     std::uint32_t argumentBufferCount() const noexcept override { return 0u; }
 
     std::uint64_t argumentBufferBytes() const noexcept override { return 0u; }
@@ -285,7 +295,8 @@ core::UniquePtr<ComputePipeline> createBindlessComputePipeline(const BindlessCro
         &state->packageView,
         state->packageView.entrypoints[0]};
     const auto decision = semantics::lowerComputePipelineState(
-        semantics::nativeBackendCapabilityContract(Backend::Null), desc);
+        semantics::nativeBackendCapabilityContract(Backend::Null),
+        ::arp::rhi::buildComputePipelineLoweringInput(desc));
     if (!decision.success) {
         diagnostic = decision.diagnostics;
         return {};
@@ -324,8 +335,8 @@ core::UniquePtr<RenderPipeline> createBindlessRenderPipeline(const BindlessCross
         return {};
     }
     if (scene.recognized)
-        if (const auto* id =
-                semantics::BindlessSceneRasterContract::inspect(Backend::Null, authored)) {
+        if (const auto* id = semantics::BindlessSceneRasterContract::inspect(
+                Backend::Null, ::arp::rhi::buildGraphicsPipelineStateInput(authored))) {
             diagnostic = id;
             return {};
         }
@@ -381,7 +392,8 @@ core::UniquePtr<RenderPipeline> createBindlessRenderPipeline(const BindlessCross
         return {};
     }
     const auto decision = semantics::lowerRenderPipelineState(
-        semantics::nativeBackendCapabilityContract(Backend::Null), desc);
+        semantics::nativeBackendCapabilityContract(Backend::Null),
+        ::arp::rhi::buildRenderPipelineLoweringInput(desc));
     if (!decision.success) {
         diagnostic = decision.diagnostics;
         return {};

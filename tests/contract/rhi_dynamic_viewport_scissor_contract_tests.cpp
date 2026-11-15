@@ -36,6 +36,7 @@
 
 #include "core/memory/cpu_allocator.h"
 #include "rhi/backends/null/null_backend.h"
+#include "rhi/frontend/pipeline/pipeline_lowering_input.h"
 #include "rhi/gpu_commands.h"
 #include "rhi/semantics/native_backend_capabilities.h"
 #include "rhi/semantics/native_command_lowering.h"
@@ -235,7 +236,7 @@ int main()
     PipelineLayoutDesc pipelineLayoutDesc;
     pipelineLayoutDesc.pushConstantRanges.push_back(
         {ShaderStage::Vertex | ShaderStage::Fragment | ShaderStage::Compute, 0, 128});
-    auto pipelineLayout = device->createPipelineLayout(pipelineLayoutDesc);
+    auto pipelineLayout = device->createPipelineLayout(pipelineLayoutDesc).takeValue();
     assert(pipelineLayout);
     auto shaderPackage = makeDynamicViewportScissorShaderPackage();
     assert(validateShaderPackage(shaderPackage).success);
@@ -246,14 +247,16 @@ int main()
 
         // All four backends must lower successfully and record the L2 opt-in.
         const auto nullDecision =
-            lowerRenderPipelineState(nativeBackendCapabilityContract(Backend::Null), desc);
+            lowerRenderPipelineState(nativeBackendCapabilityContract(Backend::Null),
+                ::arp::rhi::buildRenderPipelineLoweringInput(desc));
         assert(nullDecision.success);
         assert(nullDecision.viewportScissorLowered);
         assert(hasPipelineStateSemantic(
             nullDecision, NativePipelineStateSemantic::L2DynamicViewportScissorOptIn));
 
         const auto vulkanDecision =
-            lowerRenderPipelineState(nativeBackendCapabilityContract(Backend::Vulkan), desc);
+            lowerRenderPipelineState(nativeBackendCapabilityContract(Backend::Vulkan),
+                ::arp::rhi::buildRenderPipelineLoweringInput(desc));
         assert(vulkanDecision.success);
         assert(vulkanDecision.viewportScissorLowered);
         assert(hasPipelineStateSemantic(
@@ -264,14 +267,16 @@ int main()
             vulkanDecision, NativePipelineStateSemantic::VulkanDynamicViewportScissor));
 
         const auto metalDecision =
-            lowerRenderPipelineState(nativeBackendCapabilityContract(Backend::Metal), desc);
+            lowerRenderPipelineState(nativeBackendCapabilityContract(Backend::Metal),
+                ::arp::rhi::buildRenderPipelineLoweringInput(desc));
         assert(metalDecision.success);
         assert(metalDecision.viewportScissorLowered);
         assert(hasPipelineStateSemantic(
             metalDecision, NativePipelineStateSemantic::L2DynamicViewportScissorOptIn));
 
         const auto webGpuDecision =
-            lowerRenderPipelineState(nativeBackendCapabilityContract(Backend::WebGPU), desc);
+            lowerRenderPipelineState(nativeBackendCapabilityContract(Backend::WebGPU),
+                ::arp::rhi::buildRenderPipelineLoweringInput(desc));
         assert(webGpuDecision.success);
         assert(webGpuDecision.viewportScissorLowered);
         assert(hasPipelineStateSemantic(
@@ -286,7 +291,8 @@ int main()
         desc.viewport = {0.0f, 0.0f, 2048.0f, 2048.0f, 0.0f, 1.0f};
 
         const auto decision =
-            lowerRenderPipelineState(nativeBackendCapabilityContract(Backend::Null), desc);
+            lowerRenderPipelineState(nativeBackendCapabilityContract(Backend::Null),
+                ::arp::rhi::buildRenderPipelineLoweringInput(desc));
         assert(!decision.success);
         assert(decision.diagnostics.find("[VS-E017]") != std::pmr::string::npos);
     }
@@ -299,7 +305,8 @@ int main()
         desc.scissor = {0, 0, 2048, 2048};
 
         const auto decision =
-            lowerRenderPipelineState(nativeBackendCapabilityContract(Backend::Null), desc);
+            lowerRenderPipelineState(nativeBackendCapabilityContract(Backend::Null),
+                ::arp::rhi::buildRenderPipelineLoweringInput(desc));
         assert(!decision.success);
         assert(decision.diagnostics.find("[VS-E017]") != std::pmr::string::npos);
     }
@@ -317,15 +324,15 @@ int main()
 
         for (const auto backend :
             {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGPU}) {
-            const auto decision =
-                lowerRenderPipelineState(nativeBackendCapabilityContract(backend), staticDesc);
+            const auto decision = lowerRenderPipelineState(nativeBackendCapabilityContract(backend),
+                ::arp::rhi::buildRenderPipelineLoweringInput(staticDesc));
             assert(decision.success && decision.viewportScissorLowered);
             assert(!hasPipelineStateSemantic(
                 decision, NativePipelineStateSemantic::L2DynamicViewportScissorOptIn));
             auto invalid = staticDesc;
             invalid.dynamicViewportScissor = true;
-            const auto rejected =
-                lowerRenderPipelineState(nativeBackendCapabilityContract(backend), invalid);
+            const auto rejected = lowerRenderPipelineState(nativeBackendCapabilityContract(backend),
+                ::arp::rhi::buildRenderPipelineLoweringInput(invalid));
             assert(!rejected.success);
             assert(rejected.diagnostics.find("[VS-E017]") != std::pmr::string::npos);
         }
@@ -407,117 +414,126 @@ int main()
     // ----------------------------------------------------------------------
     // Build a real Null pipeline so setPipeline sets pipelineBound_=true.
     auto renderPipelineDesc = makeBasePipelineDesc(*pipelineLayout, shaderPackage);
-    auto renderPipeline = device->createRenderPipeline(renderPipelineDesc);
+    auto renderPipeline = device->createRenderPipeline(renderPipelineDesc).takeValue();
     assert(renderPipeline);
 
     // Happy path: setPipeline -> setViewport -> setScissor -> drawIndexed.
     {
-        auto encoder = device->createCommandEncoder({"DynamicViewportHappy"});
+        auto indices = device
+                           ->createBuffer({"DynamicViewportIndices",
+                               36u * sizeof(std::uint16_t),
+                               ResourceUsage::IndexBuffer,
+                               MemoryUsage::GpuOnly,
+                               ResourceState::ShaderRead})
+                           .takeValue();
+        assert(indices);
+        auto encoder = device->createCommandEncoder({"DynamicViewportHappy"}).takeValue();
         auto pass = encoder->beginRenderPass({"MainColor"});
-        const auto setPipelineResult = pass->setPipeline(*renderPipeline);
-        assert(setPipelineResult.success);
+        const auto setPipelineResult = pass.value()->setPipeline(*renderPipeline);
+        assert(setPipelineResult.ok());
 
         const auto setViewportResult =
-            pass->setViewport({0.0f, 0.0f, 2048.0f, 2048.0f, 0.0f, 1.0f});
-        assert(setViewportResult.success);
+            pass.value()->setViewport({0.0f, 0.0f, 2048.0f, 2048.0f, 0.0f, 1.0f});
+        assert(setViewportResult.ok());
 
-        const auto setScissorResult = pass->setScissor({0, 0, 2048, 2048});
-        assert(setScissorResult.success);
+        const auto setScissorResult = pass.value()->setScissor({0, 0, 2048, 2048});
+        assert(setScissorResult.ok());
 
-        const auto pushResult = pass->pushConstants(ShaderStage::Vertex, 0, 128, kDummyPushData);
-        assert(pushResult.success);
+        const auto pushResult =
+            pass.value()->pushConstants(ShaderStage::Vertex, 0, 128, kDummyPushData);
+        assert(pushResult.ok());
+        assert(pass.value()->bindIndexBuffer(*indices, IndexFormat::Uint16));
 
-        const auto drawResult = pass->drawIndexed(36, 1, 0, 0, 0);
-        assert(drawResult.success);
+        const auto drawResult = pass.value()->drawIndexed(36, 1, 0, 0, 0);
+        assert(drawResult.ok());
 
-        const auto endResult = pass->end();
-        assert(endResult.success);
+        const auto endResult = pass.value()->end();
+        assert(endResult.ok());
 
         auto commandBuffer = encoder->finish();
-        // Command count: beginRenderPass(1) + setPipeline(1) + setViewport(1)
-        // + setScissor(1) + pushConstants(1) + drawIndexed(1) + end(1) = 7.
-        // beginRenderPass and end() each call state_->record() (verified by
-        // rhi_command_contract_tests.cpp:140-148, which counts beginRenderPass
-        // as one of its 6 commands). finish() calls succeed() and does NOT
-        // advance the count.
-        assert(commandBuffer->commandCount() == 7u);
+        // Begin, pipeline, viewport, scissor, push, index bind, draw and end.
+        // finish() seals recording without adding another command.
+        assert(commandBuffer.value()->commandCount() == 8u);
     }
 
     // Negative: setViewport before setPipeline -> [VS-E002].
     {
-        auto encoder = device->createCommandEncoder({"ViewportNoPipeline"});
+        auto encoder = device->createCommandEncoder({"ViewportNoPipeline"}).takeValue();
         auto pass = encoder->beginRenderPass({"MainColor"});
-        const auto noPipeline = pass->setViewport({0.0f, 0.0f, 2048.0f, 2048.0f, 0.0f, 1.0f});
-        assert(!noPipeline.success);
-        assert(noPipeline.diagnostics.find("[VS-E002]") != std::pmr::string::npos);
+        const auto noPipeline =
+            pass.value()->setViewport({0.0f, 0.0f, 2048.0f, 2048.0f, 0.0f, 1.0f});
+        assert(!noPipeline.ok());
+        assert(noPipeline.status().diagnosticIdView().find("[VS-E002]") != std::pmr::string::npos);
         // recordedCommandCount must NOT advance on rejection. beginRenderPass
         // already recorded 1 command; the rejected setViewport does not advance.
-        assert(noPipeline.recordedCommandCount == 1u);
-        pass->end();
+        assert(noPipeline.recordedCommandCount() == 1u);
+        pass.value()->end();
         encoder->finish();
     }
 
     // Negative: setScissor before setPipeline -> [VS-E002].
     {
-        auto encoder = device->createCommandEncoder({"ScissorNoPipeline"});
+        auto encoder = device->createCommandEncoder({"ScissorNoPipeline"}).takeValue();
         auto pass = encoder->beginRenderPass({"MainColor"});
-        const auto noPipeline = pass->setScissor({0, 0, 2048, 2048});
-        assert(!noPipeline.success);
-        assert(noPipeline.diagnostics.find("[VS-E002]") != std::pmr::string::npos);
-        assert(noPipeline.recordedCommandCount == 1u);
-        pass->end();
+        const auto noPipeline = pass.value()->setScissor({0, 0, 2048, 2048});
+        assert(!noPipeline.ok());
+        assert(noPipeline.status().diagnosticIdView().find("[VS-E002]") != std::pmr::string::npos);
+        assert(noPipeline.recordedCommandCount() == 1u);
+        pass.value()->end();
         encoder->finish();
     }
 
     // Negative: invalid viewport width=0 -> [VS-E003] (pipeline already bound).
     {
-        auto encoder = device->createCommandEncoder({"ViewportZeroWidth"});
+        auto encoder = device->createCommandEncoder({"ViewportZeroWidth"}).takeValue();
         auto pass = encoder->beginRenderPass({"MainColor"});
-        pass->setPipeline(*renderPipeline);
-        const auto zeroWidth = pass->setViewport({0.0f, 0.0f, 0.0f, 2048.0f, 0.0f, 1.0f});
-        assert(!zeroWidth.success);
-        assert(zeroWidth.diagnostics.find("[VS-E003]") != std::pmr::string::npos);
+        pass.value()->setPipeline(*renderPipeline);
+        const auto zeroWidth = pass.value()->setViewport({0.0f, 0.0f, 0.0f, 2048.0f, 0.0f, 1.0f});
+        assert(!zeroWidth.ok());
+        assert(zeroWidth.status().diagnosticIdView().find("[VS-E003]") != std::pmr::string::npos);
         // beginRenderPass(1) + setPipeline(1) = 2; rejected setViewport does not advance.
-        assert(zeroWidth.recordedCommandCount == 2u);
-        pass->end();
+        assert(zeroWidth.recordedCommandCount() == 2u);
+        pass.value()->end();
         encoder->finish();
     }
 
     // Negative: invalid viewport minDepth>maxDepth -> [VS-E005].
     {
-        auto encoder = device->createCommandEncoder({"ViewportReversedDepth"});
+        auto encoder = device->createCommandEncoder({"ViewportReversedDepth"}).takeValue();
         auto pass = encoder->beginRenderPass({"MainColor"});
-        pass->setPipeline(*renderPipeline);
-        const auto reversedDepth = pass->setViewport({0.0f, 0.0f, 2048.0f, 2048.0f, 0.8f, 0.2f});
-        assert(!reversedDepth.success);
-        assert(reversedDepth.diagnostics.find("[VS-E005]") != std::pmr::string::npos);
-        assert(reversedDepth.recordedCommandCount == 2u);
-        pass->end();
+        pass.value()->setPipeline(*renderPipeline);
+        const auto reversedDepth =
+            pass.value()->setViewport({0.0f, 0.0f, 2048.0f, 2048.0f, 0.8f, 0.2f});
+        assert(!reversedDepth.ok());
+        assert(
+            reversedDepth.status().diagnosticIdView().find("[VS-E005]") != std::pmr::string::npos);
+        assert(reversedDepth.recordedCommandCount() == 2u);
+        pass.value()->end();
         encoder->finish();
     }
 
     // Negative: zero-size scissor -> [VS-E006].
     {
-        auto encoder = device->createCommandEncoder({"ScissorZero"});
+        auto encoder = device->createCommandEncoder({"ScissorZero"}).takeValue();
         auto pass = encoder->beginRenderPass({"MainColor"});
-        pass->setPipeline(*renderPipeline);
-        const auto zeroScissor = pass->setScissor({0, 0, 0, 2048});
-        assert(!zeroScissor.success);
-        assert(zeroScissor.diagnostics.find("[VS-E006]") != std::pmr::string::npos);
-        assert(zeroScissor.recordedCommandCount == 2u);
-        pass->end();
+        pass.value()->setPipeline(*renderPipeline);
+        const auto zeroScissor = pass.value()->setScissor({0, 0, 0, 2048});
+        assert(!zeroScissor.ok());
+        assert(zeroScissor.status().diagnosticIdView().find("[VS-E006]") != std::pmr::string::npos);
+        assert(zeroScissor.recordedCommandCount() == 2u);
+        pass.value()->end();
         encoder->finish();
     }
 
     // Negative: setViewport after end() -> [VS-E001] (pass not open).
     {
-        auto encoder = device->createCommandEncoder({"ViewportAfterEnd"});
+        auto encoder = device->createCommandEncoder({"ViewportAfterEnd"}).takeValue();
         auto pass = encoder->beginRenderPass({"MainColor"});
-        pass->setPipeline(*renderPipeline);
-        pass->end();
-        const auto afterEnd = pass->setViewport({0.0f, 0.0f, 2048.0f, 2048.0f, 0.0f, 1.0f});
-        assert(!afterEnd.success);
-        assert(afterEnd.diagnostics.find("[VS-E001]") != std::pmr::string::npos);
+        pass.value()->setPipeline(*renderPipeline);
+        pass.value()->end();
+        const auto afterEnd = pass.value()->setViewport({0.0f, 0.0f, 2048.0f, 2048.0f, 0.0f, 1.0f});
+        assert(!afterEnd.ok());
+        assert(afterEnd.status().diagnosticIdView().find("[VS-E001]") != std::pmr::string::npos);
         encoder->finish();
     }
 
@@ -525,14 +541,15 @@ int main()
     // not error. The L2 contract explicitly allows this ("a second call
     // overrides the previous one and only affects subsequent draws").
     {
-        auto encoder = device->createCommandEncoder({"ViewportOverride"});
+        auto encoder = device->createCommandEncoder({"ViewportOverride"}).takeValue();
         auto pass = encoder->beginRenderPass({"MainColor"});
-        pass->setPipeline(*renderPipeline);
-        const auto first = pass->setViewport({0.0f, 0.0f, 1024.0f, 1024.0f, 0.0f, 1.0f});
-        assert(first.success);
-        const auto second = pass->setViewport({1024.0f, 0.0f, 1024.0f, 1024.0f, 0.0f, 1.0f});
-        assert(second.success);
-        pass->end();
+        pass.value()->setPipeline(*renderPipeline);
+        const auto first = pass.value()->setViewport({0.0f, 0.0f, 1024.0f, 1024.0f, 0.0f, 1.0f});
+        assert(first.ok());
+        const auto second =
+            pass.value()->setViewport({1024.0f, 0.0f, 1024.0f, 1024.0f, 0.0f, 1.0f});
+        assert(second.ok());
+        pass.value()->end();
         encoder->finish();
     }
 

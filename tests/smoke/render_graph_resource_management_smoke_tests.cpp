@@ -1,5 +1,5 @@
-#include "renderer/render_graph/render_graph_resource_management_smoke.h"
 #include "rhi/backends/null/null_backend.h"
+#include "tests/fixtures/render_graph_resource_management_smoke.h"
 
 #include <cassert>
 #include <cstdio>
@@ -51,7 +51,7 @@ arp::core::UniquePtr<arp::rhi::GpuDevice> createSmokeDevice()
     desc.enableResizeDiagnostics = true;
     desc.enableSurfaceLostDiagnostics = true;
     desc.enableHiddenTabFrameSkipping = true;
-    return arp::rhi_webgpu::createWebGpuRhiDevice(desc);
+    return arp::rhi_webgpu::createWebGpuRhiDevice(desc).takeValue();
 }
 #else
 arp::core::UniquePtr<arp::rhi::GpuDevice> createSmokeDevice()
@@ -68,12 +68,14 @@ int main()
     assert(device);
     arp::core::UniquePtr<arp::rhi::Swapchain> swapchain;
 #if defined(__EMSCRIPTEN__)
-    swapchain = device->createSwapchain({
-        "#RenderGraphResourceManagementSmoke",
-        {64, 64},
-        arp::rhi::TextureFormat::Bgra8Unorm,
-        2,
-    });
+    swapchain = device
+                    ->createSwapchain({
+                        "#RenderGraphResourceManagementSmoke",
+                        {64, 64},
+                        arp::rhi::TextureFormat::Bgra8Unorm,
+                        2,
+                    })
+                    .takeValue();
     assert(swapchain);
 #endif
     arp::render_graph::RenderGraphResourceManagementSmokeRunner runner(*device, swapchain.get());

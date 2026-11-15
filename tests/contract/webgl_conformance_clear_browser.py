@@ -22,10 +22,12 @@ def main():
     source = EmscriptenPreloadPackage(directory / scripts[0]).read('/tests/fixtures/rhi_conformance_clear.yaml')
     result = BrowserContractRunner(args.browser, directory,
         'pipeline.html?conformanceClearOnly=1', args.output, 60).run()
-    if (result.get('type') != 'ConformanceClearExecution' or result.get('contractVersion') != 1
+    if (result.get('type') != 'ConformanceClearExecution' or result.get('contractVersion') != 2
+            or result.get('observationSource') != 'ExternalTestReadPixels/1'
+            or result.get('sealedNativeReceipt') is not False
             or result.get('frames') != 3 or result.get('verifiedPixels') != 9728
             or result.get('workloadSha256') != 'sha256:' + hashlib.sha256(source).hexdigest()
-            or any(result.get(key) is not True for key in ('success', 'webGpuUnavailable', 'subscriptionsRetired', 'sealedOutputValidated', 'retiredAuditRejected'))
+            or any(result.get(key) is not True for key in ('success', 'webGpuUnavailable', 'subscriptionsRetired', 'actualOutputValidated', 'retiredExecutionRejected'))
             or any(result.get(key) is not False for key in
                 ('gpuCompletionClaimed', 'productionReady', 'readinessPromoted', 'validatorOnly'))):
         raise RuntimeError('CONFORMANCE-CLEAR-EXECUTION: ' + repr(result))

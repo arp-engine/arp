@@ -36,14 +36,14 @@
 #include "network/websocket/client.h"
 #include "reflection/object.h"
 #include "reflection/reflection_macros.h"
-#include "scriptvm/plugin/cpp_plugin_api.h"
-#include "scriptvm/runtime/module_registry.h"
-#include "scriptvm/runtime/value.h"
+#include "script/plugin/cpp_plugin_api.h"
+#include "script/runtime/module_registry.h"
+#include "script/runtime/value.h"
 
 #include <memory>
 #include <mutex>
 
-namespace arp::scriptvm {
+namespace arp::script {
 
 class NetworkRuntime;
 class NetworkOperation;
@@ -811,4 +811,4 @@ private:
     arp::reflection::object reflectionObject_;
 };
 
-} // namespace arp::scriptvm
+} // namespace arp::script

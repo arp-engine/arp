@@ -33,7 +33,7 @@ public:
         rhi::DescriptorSetDesc desc;
         desc.layout = {"ordinary observation host layout",
             {{0u, rhi::DescriptorType::UniformBuffer, rhi::ShaderStage::Compute}}};
-        auto descriptor = arena->allocateDescriptorSet(desc);
+        auto descriptor = arena->allocateDescriptorSet(desc).takeValue();
         assert(descriptor);
         auto quota = core::makeShared<core::CpuMemoryQuota>(metadataBytes);
         auto resourceQuota = core::makeShared<core::CpuMemoryQuota>(metadataBytes);
@@ -73,7 +73,7 @@ public:
             {2u, DescriptorType::SampledTexture, ShaderStage::Compute},
             {3u, DescriptorType::Sampler, ShaderStage::Compute}};
         desc.layout.bindings[0].dynamicOffset = true;
-        auto descriptor = arena->allocateDescriptorSet(desc);
+        auto descriptor = arena->allocateDescriptorSet(desc).takeValue();
         assert(descriptor);
         const std::array writes{
             DescriptorBindingWrite{
@@ -188,26 +188,31 @@ public:
         offset = 0u;
         auto payload = webGpuNativePayloadFor(*descriptor);
         WebGpuWholeBufferBindingFixture::verifyActual(payload);
-        const auto sourceWrite = payload->bindings[0].write;
-        const auto originalBuffer = payload->bindings[0].buffer;
+        auto& hostileBindings =
+            const_cast<core::pmr::Vector<WebGpuNativeDescriptorBindingPayload>&>(
+                payload->bindingPayloads());
+        auto& hostileOffsets =
+            const_cast<core::pmr::Vector<std::uint32_t>&>(payload->dynamicBindings());
+        const auto sourceWrite = payload->bindingPayloads()[0].write;
+        const auto originalBuffer = payload->bindingPayloads()[0].buffer;
         const auto allocations = core::defaultCpuAllocator().stats().allocationCount;
         {
             core::CpuMemoryQuotaScope scope(quota);
             core::CpuMemoryQuotaLease pressure(quota, quota->limitBytes() - quota->liveBytes());
             assert(pressure.charged() && !observed->validate());
-            payload->bindings[0].write.resourceState = ResourceState::Undefined;
+            hostileBindings[0].write.resourceState = ResourceState::Undefined;
             assert(
                 std::string_view(observed->validate()) == "RHI-WEBGPU-ORDINARY-DESCRIPTOR-PAYLOAD");
-            payload->bindings[0].write = sourceWrite;
-            payload->bindings[0].buffer =
+            hostileBindings[0].write = sourceWrite;
+            hostileBindings[0].buffer =
                 std::shared_ptr<WebGpuNativeBufferPayload>(payload, originalBuffer.get());
             assert(
                 std::string_view(observed->validate()) == "RHI-WEBGPU-ORDINARY-DESCRIPTOR-PAYLOAD");
-            payload->bindings[0].buffer = originalBuffer;
-            ++payload->dynamicOffsetBindings[0];
+            hostileBindings[0].buffer = originalBuffer;
+            ++hostileOffsets[0];
             assert(
                 std::string_view(observed->validate()) == "RHI-WEBGPU-ORDINARY-DESCRIPTOR-PAYLOAD");
-            --payload->dynamicOffsetBindings[0];
+            --hostileOffsets[0];
             auto& layout = const_cast<DescriptorLayoutDesc&>(descriptor->layout());
             layout.bindings[0].stages = ShaderStage::Fragment;
             assert(
@@ -230,7 +235,7 @@ public:
         assert(std::string_view(observed->validate()) == "RHI-WEBGPU-ORDINARY-DESCRIPTOR-STALE");
         observed.reset();
         descriptor.reset();
-        descriptor = arena->allocateDescriptorSet(desc);
+        descriptor = arena->allocateDescriptorSet(desc).takeValue();
         assert(descriptor);
         for (const auto& write : writes)
             assert(descriptor->write(write).success);
@@ -252,7 +257,7 @@ public:
         DescriptorSetDesc storageDesc;
         storageDesc.layout = {"ordinary writable storage observation",
             {{0u, DescriptorType::StorageBuffer, ShaderStage::Compute}}};
-        auto storage = arena->allocateDescriptorSet(storageDesc);
+        auto storage = arena->allocateDescriptorSet(storageDesc).takeValue();
         assert(storage
             && storage
                 ->write({0u,

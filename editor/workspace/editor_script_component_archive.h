@@ -25,7 +25,7 @@ struct EditorScriptComponentState {
     };
 
     static constexpr std::uint32_t contractVersion = 1;
-    scriptvm::ScriptComponentIdentity identity;
+    script::ScriptComponentIdentity identity;
     core::pmr::String moduleId, sourcePath, sourceFingerprint, fields;
     core::pmr::Vector<EditorScriptModules::Import> imports;
     core::pmr::Vector<Reference> references;
@@ -46,26 +46,26 @@ public:
         const EditorScriptComponentState&, const EditorScriptComponentArchive& previous) const;
     // Complete explicit input is decoded into plain inspection storage. No
     // receiver, instance lease, initializer or implicit default is created.
-    EditorScriptComponentState prepare(const scriptvm::ScriptComponentIdentity&,
+    EditorScriptComponentState prepare(const script::ScriptComponentIdentity&,
         bool enabled,
         std::string_view fields,
         const scene::Scene::IdentityRestoration* transaction = nullptr) const;
     // A form cell is validated by the same descriptor and exact resolver as a
     // complete archive. This does not manufacture values for any other field.
-    core::pmr::String prepareField(const scriptvm::ScriptComponentIdentity&,
+    core::pmr::String prepareField(const script::ScriptComponentIdentity&,
         std::string_view name,
         std::string_view valueYaml) const;
     // A presentation can compose ordinary lists/optional values without
     // implementing YAML traversal or retaining native reference controls.
     // Depth follows only formally declared Optional/Sequence element links.
-    reflection::object readFieldElement(const scriptvm::ScriptComponentIdentity&,
+    reflection::object readFieldElement(const script::ScriptComponentIdentity&,
         std::string_view name,
         std::size_t elementDepth,
         std::string_view valueYaml) const;
-    core::pmr::String writeField(const scriptvm::ScriptComponentIdentity&,
+    core::pmr::String writeField(const script::ScriptComponentIdentity&,
         std::string_view name,
         const reflection::object&) const;
-    core::pmr::String writeFieldElement(const scriptvm::ScriptComponentIdentity&,
+    core::pmr::String writeFieldElement(const script::ScriptComponentIdentity&,
         std::string_view name,
         std::size_t elementDepth,
         const reflection::object&) const;
@@ -90,16 +90,16 @@ public:
 
 private:
     const reflection::SerializationDescriptor& fieldDescriptor(const EditorScriptComponentCatalog&,
-        const scriptvm::ScriptComponentIdentity&,
+        const script::ScriptComponentIdentity&,
         std::string_view,
         std::size_t elementDepth) const;
     core::SharedPtr<const EditorScriptComponentCatalog> catalog() const;
     const EditorScriptModules::Entry& module(
-        const EditorScriptComponentCatalog&, const scriptvm::ScriptComponentIdentity&) const;
+        const EditorScriptComponentCatalog&, const script::ScriptComponentIdentity&) const;
     void validateBinding(
         const EditorScriptComponentCatalog&, const EditorScriptComponentState&) const;
-    EditorScriptComponentState binding(const scriptvm::ScriptComponentIdentity&, bool) const;
-    EditorScriptComponentState prepareValues(const scriptvm::ScriptComponentIdentity&,
+    EditorScriptComponentState binding(const script::ScriptComponentIdentity&, bool) const;
+    EditorScriptComponentState prepareValues(const script::ScriptComponentIdentity&,
         bool,
         std::string_view,
         reflection::object&,

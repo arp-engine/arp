@@ -2,11 +2,11 @@
 #include "rhi/backends/vulkan/vulkan_bindless_root.h"
 #include "rhi/backends/vulkan/vulkan_original_bindless_graphics_pass.h"
 #include "rhi/backends/vulkan/vulkan_original_command_custody.h"
-#include "rhi/frontend/bindless_graphics_pass_sequence.h"
-#include "rhi/frontend/bindless_produced_geometry.h"
-#include "rhi/frontend/bindless_root_native_sequence.h"
-#include "rhi/frontend/bindless_root_readback_sequence.h"
-#include "rhi/frontend/command_buffer_readback.h"
+#include "rhi/frontend/bindless/bindless_graphics_pass_sequence.h"
+#include "rhi/frontend/bindless/bindless_produced_geometry.h"
+#include "rhi/frontend/bindless/bindless_root_native_sequence.h"
+#include "rhi/frontend/bindless/bindless_root_readback_sequence.h"
+#include "rhi/frontend/command/command_buffer_readback.h"
 
 namespace arp::rhi_vulkan {
 class VulkanRhiNativeCommandPayload;
@@ -84,9 +84,15 @@ private:
     const char* validateStoragePasses(bool nativeObjects = true) const noexcept;
     bool prepareStoragePasses(
         const std::shared_ptr<core::AtomicCapacityBudget>&, core::pmr::String&);
-    bool beforeSubmit(const VulkanRhiNativeCommandPayload&, core::pmr::String&) noexcept override;
+    bool beforeSubmit(
+        const VulkanRhiNativeCommandPayload&, core::pmr::String&) const noexcept override;
 
-    const char* maySubmit() noexcept override { return advance(Life::Event::MaySubmit); }
+    const char* maySubmit() noexcept override
+    {
+        if (const auto* id = advance(Life::Event::ReserveSubmission))
+            return id;
+        return advance(Life::Event::MaySubmit);
+    }
 
     void submissionUnproven(const VulkanRhiNativeCommandPayload&) noexcept override;
     void fenceCompleted(const VulkanRhiNativeCommandPayload&) noexcept override;

@@ -6,7 +6,7 @@
 #include "core/time/game_clock.h"
 #include "records.h"
 #include "scene/script_component_module.h"
-#include "scriptvm/plugin/plugin_runtime_scope.h"
+#include "script/plugin/plugin_runtime_scope.h"
 
 namespace arp::survivors {
 enum class RunState { Menu, Fighting, Upgrade, Paused, Victory, Defeat };
@@ -82,6 +82,10 @@ public:
 
     float interpolation() const { return interpolation_; }
 
+    std::uint64_t simulationTicks() const { return clock_.ticks(); }
+
+    double simulationSeconds() const { return clock_.simulationSeconds(); }
+
     const physics2d::PhysicsWorld2D& physics() const { return *world_; }
 
     void forceDefeat();
@@ -115,25 +119,25 @@ public:
 
 private:
     friend struct GameRunTestAccess;
-    bool call(const char*, std::initializer_list<scriptvm::Value> args = {});
+    bool call(const char*, std::initializer_list<script::Value> args = {});
     bool refresh();
     bool hostUpdate(const RunInput&);
     core::SharedPtr<physics2d::PhysicsWorld2D> world_;
     scene2d::TileMapRuntime tiles_;
     core::SeededRandom random_;
     scene::MainSceneRegistry scenes_;
-    scriptvm::ScriptPluginRuntimeScope scope_;
-    scriptvm::ScriptComponentModule module_;
+    script::ScriptPluginRuntimeScope scope_;
+    script::ScriptComponentModule module_;
     core::SharedPtr<scene::SceneComponentFactory> factory_;
     scene2d::SceneSpriteExtractor extractor_;
     std::uint32_t objectBudget_ = 0, componentBudget_ = 0, drawBudget_ = 0;
     core::pmr::Vector<scene2d::SpriteDrawItem> items_;
     core::pmr::Vector<scene::ScriptPhysicsEvent> physicsEvents_;
-    scriptvm::Value state_, result_;
-    core::pmr::Vector<scriptvm::Value> arguments_;
+    script::Value state_, result_;
+    core::pmr::Vector<script::Value> arguments_;
     core::GameClock clock_{1.0 / 60, 4};
     float interpolation_ = 1;
-    scriptvm::Value clockReference_, randomReference_;
+    script::Value clockReference_, randomReference_;
     RunTelemetry telemetry_;
     WeaponLoadout weapons_;
     core::Vec2 player_;

@@ -5,6 +5,7 @@
 #include "rhi/backends/webgpu/webgpu_original_typed_callback_custody.h"
 #include "rhi/backends/webgpu/webgpu_original_typed_cold_admission.h"
 #include "rhi/backends/webgpu/webgpu_original_typed_issuer_preparation.h"
+#include "rhi/frontend/resource/resource_loss_validation.h"
 #include "rhi/semantics/command_lowering.h"
 #include "webgpu_error_scope_handoff_fixture.h"
 
@@ -924,10 +925,10 @@ public:
         auto state = OriginalCommandDescriptorStateFixture::verify<rhi::ComputePipeline>(
             inputs, device, true, false, false, {1u, true, 1u, 1u, true, true, 2u, 4u});
         const char* id = nullptr;
-        auto loss = device.observeOriginalDeviceNativeLoss(id);
+        auto loss = device.observeOriginalDeviceNativeLoss();
         assert(loss);
         const auto freeze = [&](auto& actor) {
-            freezeComputeOriginal(actor, device, *loss, id);
+            freezeComputeOriginal(actor, device, loss.value(), id);
         };
         freeze(state);
         auto request = requestFor(state.typedNativePayload);

@@ -1,8 +1,8 @@
 #pragma once
 #include "rhi/backends/vulkan/vulkan_bindless_root.h"
 #include "rhi/backends/vulkan/vulkan_native_commands_impl.h"
-#include "rhi/frontend/bindless_graphics_pass_preparation.h"
-#include "rhi/frontend/command_stream_program.h"
+#include "rhi/frontend/bindless/bindless_graphics_pass_preparation.h"
+#include "rhi/frontend/command/command_stream_program.h"
 
 namespace arp::rhi_vulkan {
 // Authentic cold pass resources for the original /9 transaction. No native

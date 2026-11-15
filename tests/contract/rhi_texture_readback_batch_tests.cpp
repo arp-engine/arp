@@ -1,6 +1,6 @@
 #include "core/diagnostics/diagnostic_error.h"
 #include "rhi/backends/null/null_backend.h"
-#include "rhi/frontend/transfer_texture_readback_batch.h"
+#include "rhi/frontend/transfer/transfer_texture_readback_batch.h"
 
 #include <cassert>
 #include <type_traits>
@@ -53,13 +53,15 @@ int main()
         assert(std::string_view(error.what()) == "recording failed");
     }
     auto device = createNullDevice();
-    auto texture = device->createTexture({"BatchInput",
-        {2, 1, 1},
-        TextureFormat::Rgba8Unorm,
-        TextureUsage::CopySrc,
-        MemoryUsage::GpuOnly,
-        ResourceState::CopySrc});
-    auto commands = device->createCommandEncoder({"BatchContract"});
+    auto texture = device
+                       ->createTexture({"BatchInput",
+                           {2, 1, 1},
+                           TextureFormat::Rgba8Unorm,
+                           TextureUsage::CopySrc,
+                           MemoryUsage::GpuOnly,
+                           ResourceState::CopySrc})
+                       .takeValue();
+    auto commands = device->createCommandEncoder({"BatchContract"}).takeValue();
     assert(texture && commands);
     ContractExtension extension;
     const auto prepare = [&](auto& batch) {

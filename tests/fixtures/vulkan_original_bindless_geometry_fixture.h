@@ -1,6 +1,7 @@
 #pragma once
 #include "original_bindless_geometry_fixture.h"
 #include "rhi/backends/vulkan/vulkan_bindless_root.h"
+#include "rhi/backends/vulkan/vulkan_graphics_pass.h"
 #include "rhi/backends/vulkan/vulkan_original_geometry_content.h"
 #include "vulkan_completed_texture_root_fixture.h"
 
@@ -116,6 +117,27 @@ struct VulkanOriginalGeometryDataFixture : VulkanCompletedTextureRootFixture {
             }
             assert(!q.metadata->liveBytes() && !q.payload->liveBytes() && !q.resource->liveBytes()
                 && q.lease->liveBytes() == leaseBaseline);
+            {
+                auto transient =
+                    Content::prepareOriginal(device, desc, bytes, desc.sizeBytes, b, q, id);
+                assert(transient && !id);
+                const auto lease = transient->originalLease();
+                const auto payload = rhi_vulkan::vulkanRhiNativePayload(*lease->originalObject());
+                auto boundSource = Content::forPayload(payload);
+                assert(boundSource == transient);
+                const auto sourceMetadataBytes = q.metadata->liveBytes();
+                transient.reset();
+                // A successful binding keeps the authentic initializer and
+                // its immutable bytes alive independently of the caller.
+                assert(Content::forPayload(payload) == boundSource
+                    && q.metadata->liveBytes() == sourceMetadataBytes && q.payload->liveBytes());
+                boundSource.reset();
+                assert(!Content::forPayload(payload) && q.metadata->liveBytes()
+                    && q.metadata->liveBytes() < sourceMetadataBytes && !q.payload->liveBytes()
+                    && q.resource->liveBytes());
+            }
+            assert(!q.metadata->liveBytes() && !q.resource->liveBytes()
+                && q.lease->liveBytes() == leaseBaseline);
             auto* extension = static_cast<BindlessCrossExtension*>(
                 device.queryInterface(kExtensionBindlessCross));
             assert(extension);
@@ -136,8 +158,9 @@ struct VulkanOriginalGeometryDataFixture : VulkanCompletedTextureRootFixture {
             const auto native = rhi_vulkan::vulkanRhiNativePayload(*buffer);
             assert(native && native->backendMappedData()
                 && std::memcmp(native->backendMappedData(), bytes, desc.sizeBytes) == 0);
-            assert(!device.writeBuffer(*const_cast<GpuBuffer*>(buffer), bytes, desc.sizeBytes)
-                    .success);
+            assert(Content::forPayload(native) == actor && !Content::forPayload({}));
+            assert(
+                !device.writeBuffer(*const_cast<GpuBuffer*>(buffer), bytes, desc.sizeBytes).ok());
             assert(!CpuQuotaFactoryFixture::verifyHotNoAllocation(
                 std::array{q.metadata, q.payload, q.resource, q.lease}, [&]() noexcept {
                     return actor->validate();
@@ -161,6 +184,15 @@ struct VulkanOriginalGeometryDataFixture : VulkanCompletedTextureRootFixture {
 class VulkanOriginalBindlessGeometryFixture final : public OriginalBindlessGeometryFixture {
 public:
     std::shared_ptr<VulkanOriginalGeometryDataFixture::Initialized> initialized;
+
+    void configureAdditionalRegistration(rhi::OriginalResourceRegistrationBudget& budget) const
+    {
+        // The ordinary probe owns an attachment and its unproven index negative.
+        ++budget.maxTextures;
+        ++budget.maxBuffers;
+        budget.maxRetainedOwners +=
+            2u * rhi::OriginalResourceRegistrationContract::perResourceOwnerCount;
+    }
 
     void operator()(const std::shared_ptr<const rhi::OriginalCommandBindlessRootSource>& root,
         const std::shared_ptr<const rhi::OriginalCommandResourceSources>& inventory,
@@ -314,18 +346,22 @@ public:
         if (!device) {
             assert(initialized);
             for (std::size_t i = 0u; i < initialized->actors.size(); ++i) {
+                const auto metadataBytes = initialized->quotas[i].metadata->liveBytes();
+                const bool ownedSource = static_cast<bool>(initialized->actors[i]);
                 if (initialized->actors[i])
                     assert(VulkanOriginalGeometryDataFixture::Content::validateOriginal(
                         initialized->actors[i]));
                 else
                     assert(initialized->retired[i].expired());
                 initialized->actors[i].reset();
-                assert(!initialized->quotas[i].metadata->liveBytes()
-                    && !initialized->quotas[i].payload->liveBytes());
+                assert(!initialized->quotas[i].payload->liveBytes());
+                if (ownedSource)
+                    assert(initialized->quotas[i].metadata->liveBytes() < metadataBytes);
             }
             return;
         }
         using C = rhi_vulkan::VulkanBindlessRootNativeClosure;
+        verifyOrdinaryIndexed(*device, root, inventory);
         constexpr std::uint64_t bytes = 65536u;
         const auto quota = core::makeShared<core::CpuMemoryQuota>(bytes);
         const auto entries = static_cast<std::uint32_t>(
@@ -428,7 +464,9 @@ public:
         assert(!quota->liveBytes());
         third = prepareInitialized(budget, initialized->actors);
         assert(third && !id);
+        std::array<std::uint64_t, 2u> sourceMetadataBytes{};
         for (std::size_t i = 0u; i < initialized->actors.size(); ++i) {
+            sourceMetadataBytes[i] = initialized->quotas[i].metadata->liveBytes();
             const auto index =
                 inventory->originalLeaseIndex(initialized->actors[i]->originalLease());
             assert(core::SharedOwnerProjection::sameOwner(
@@ -445,13 +483,117 @@ public:
         assert(!quota->liveBytes());
         for (std::size_t i = 0u; i < initialized->retired.size(); ++i) {
             assert(initialized->retired[i].expired());
-            // Weak control-block storage is independently charged too.
+            // The inventory still owns the buffers and their immutable weak
+            // links. Only source storage and frozen bytes retire here.
             initialized->retired[i].reset();
-            assert(!initialized->quotas[i].metadata->liveBytes()
+            assert(initialized->quotas[i].metadata->liveBytes()
+                && initialized->quotas[i].metadata->liveBytes() < sourceMetadataBytes[i]
                 && !initialized->quotas[i].payload->liveBytes());
         }
         std::puts(
             "BINDLESS_VULKAN_ORIGINAL_ROOT_INITIALIZED_CLOSURE3 1 authentic-actors exact-canonical-leases caller-drop-retained owner-dedup byte-capacity failure-rollback hot0 cold-only pending-and-execution-closed");
+    }
+
+private:
+    void verifyOrdinaryIndexed(rhi::GpuDevice& device,
+        const std::shared_ptr<const rhi::OriginalCommandBindlessRootSource>& root,
+        const std::shared_ptr<const rhi::OriginalCommandResourceSources>& inventory) const
+    {
+        using namespace rhi;
+        const auto* pipeline = OriginalCommandGeometryBindingContract::graphicsPipeline(
+            *inventory, inventory->originalLeaseIndex(root), true);
+        assert(pipeline && initialized->actors[0] && initialized->actors[1]);
+        const auto* vertices = initialized->actors[0]->originalLease()->originalObject();
+        const auto* indices = initialized->actors[1]->originalLease()->originalObject();
+        TextureDesc targetDesc;
+        targetDesc.extent = {2u, 2u, 1u};
+        targetDesc.format = TextureFormat::Rgba8Unorm;
+        targetDesc.usage = TextureUsage::RenderAttachment;
+        auto targetCreation = device.createTexture(targetDesc);
+        targetCreation.status().requireSuccess();
+        auto target = std::move(targetCreation).takeValue();
+        assert(target);
+        {
+            CommandEncoderDesc recording{"ordinary initialized index input", 1u, 1u};
+            recording.maxVertexBufferSlots = 1u;
+            recording.maxIndexContentObservations = 1u;
+            recording.maxIndexContentMetadataBytes =
+                CommandEncoderDesc::indexContentMetadataBytesRequired(1u);
+            auto encoder = device.createCommandEncoder(recording).takeValue();
+            assert(encoder
+                && encoder
+                    ->transition(*target, ResourceState::Undefined, ResourceState::ColorAttachment)
+                    .ok());
+            RenderPassDesc desc;
+            desc.colorAttachments.push_back({"ordinary initialized geometry",
+                target->id(),
+                targetDesc.format,
+                LoadOp::Clear,
+                StoreOp::Store});
+            std::shared_ptr<const core::pmr::Vector<VertexBufferLayoutDesc>> layouts;
+            std::shared_ptr<const VertexInputConsumptionContract> consumption;
+            assert(!rhi_vulkan::vulkanRhiRenderPassPipelineDiagnostic(
+                       *pipeline, desc, 0u, layouts, consumption)
+                && layouts && layouts->size() == 1u && consumption);
+            auto pass = encoder->beginRenderPass(desc).takeValue();
+            assert(pass && pass->setPipeline(*pipeline).ok());
+            auto* binding =
+                static_cast<BindlessPassExtension*>(pass->queryInterface(kExtensionBindlessCross));
+            const auto& snapshot = root->originalSnapshot();
+            assert(binding
+                && binding->bindSnapshot(snapshot, snapshot->plan(), snapshot->generation(), *root)
+                    .ok());
+            assert(pass->setViewport({0, 0, 2, 2, 0, 1}).ok() && pass->setScissor({0, 0, 2, 2}).ok()
+                && pass->bindVertexBuffer(0u, *vertices, 16u).ok());
+
+            auto unproven = device.createBuffer(indices->desc()).takeValue();
+            const std::array<std::uint16_t, 4u> words{0xffffu, 0u, 2u, 1u};
+            assert(unproven && device.writeBuffer(*unproven, words.data(), sizeof(words)).ok()
+                && pass->bindIndexBuffer(*unproven, IndexFormat::Uint16, 2u).ok());
+            const auto rejectedCount = encoder->recordedCommandCount();
+            const auto nativeCount = rhi_vulkan::inspectVulkanRhiNativeResourceStats(device)
+                                         .nativeIndexedDrawRecordCount;
+            assert(pass->drawIndexed(3u, 1u, 0u, 0, 0u).status().diagnosticIdView()
+                == "RHI-VULKAN-INDEX-CONTENT-SOURCE-MISSING");
+            assert(encoder->recordedCommandCount() == rejectedCount
+                && rhi_vulkan::inspectVulkanRhiNativeResourceStats(device)
+                        .nativeIndexedDrawRecordCount
+                    == nativeCount);
+
+            assert(pass->bindIndexBuffer(*indices, IndexFormat::Uint16, 2u).ok());
+            const auto countBeforeBounds = encoder->recordedCommandCount();
+            assert(pass->drawIndexed(3u, 1u, 0u, -1, 0u).status().diagnosticIdView()
+                == "RHI-INDEX-INPUT-BASE-VERTEX-NEGATIVE");
+            if (layouts->front().inputRate == VertexInputRate::Vertex)
+                assert(pass->drawIndexed(3u, 1u, 0u, 1, 0u).status().diagnosticIdView()
+                    == "RHI-VERTEX-INPUT-FETCH-RANGE");
+            else
+                assert(pass->drawIndexed(3u, 1u, 0u, 0, 3u).status().diagnosticIdView()
+                    == "RHI-VERTEX-INPUT-FETCH-RANGE");
+            assert(encoder->recordedCommandCount() == countBeforeBounds);
+            assert(pass->bindIndexBuffer(*indices, IndexFormat::Uint16, 0u).ok());
+            assert(pass->drawIndexed(4u, 1u, 0u, 0, 0u).status().diagnosticIdView()
+                == "RHI-INDEX-INPUT-ANALYSIS-CAPACITY");
+            assert(pass->bindIndexBuffer(*indices, IndexFormat::Uint32, 0u).ok());
+            assert(pass->drawIndexed(1u, 1u, 0u, 0, 0u).status().diagnosticIdView()
+                == "RHI-HOST-GEOMETRY-CONTENT-INDEX-PROFILE");
+            assert(
+                rhi_vulkan::inspectVulkanRhiNativeResourceStats(device).nativeIndexedDrawRecordCount
+                == nativeCount);
+            assert(pass->bindIndexBuffer(*indices, IndexFormat::Uint16, 2u).ok());
+            // Rejected rebinds preserve the previous buffer/content association.
+            assert(!pass->bindIndexBuffer(*indices, IndexFormat::Uint16, 1u).ok());
+            assert(pass->drawIndexed(3u, 1u, 0u, 0, 0u).ok());
+            assert(
+                rhi_vulkan::inspectVulkanRhiNativeResourceStats(device).nativeIndexedDrawRecordCount
+                == nativeCount + 1u);
+            assert(pass->end().ok());
+            auto commands = encoder->finish();
+            assert(commands);
+            // Native recording is tested here. Submission/output is covered by
+            // the genuine workload fixture, never inferred from these counts.
+        }
+        assert(target->state() == ResourceState::Undefined);
     }
 };
 } // namespace arp::test

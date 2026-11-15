@@ -1,5 +1,5 @@
 #pragma once
-#include "rhi/gpu_descriptors.h"
+#include "rhi/frontend/model/descriptor_types.h"
 
 namespace arp::rhi::semantics {
 // ES100 descriptor state is backend-owned metadata, never native descriptor

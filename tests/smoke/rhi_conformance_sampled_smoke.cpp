@@ -1,13 +1,15 @@
+#include "../fixtures/capability_override_device.h"
 #include "../fixtures/conformance_sampled_native_negatives.h"
+#include "../fixtures/generated_shader_package_fixture.h"
 #include "../fixtures/renderdoc_capture.h"
 #include "core/diagnostics/diagnostic_error.h"
-#include "core/hash/sha256.h"
 #include "core/io/file_io.h"
 #include "platform/render_system.h"
 #include "renderer/render_graph/compiled_frame_graph.h"
-#include "renderer/render_graph/conformance_sampled_recorder.h"
 #include "rhi/backends/null/null_backend.h"
+#include "rhi/frontend/memory/memory_shutdown_drain.h"
 #include "shader/graphics_shader_module_artifact.h"
+#include "tests/fixtures/conformance_graph_recorder.h"
 
 #include <cassert>
 #include <chrono>
@@ -18,12 +20,11 @@
 int main(int argc, char** argv)
 {
     using namespace arp;
-    using Recorder = render_graph::ConformanceSampledRecorder;
+    using Recorder = ::arp::tests::ConformanceSampledRecorder;
     assert(argc == 4);
     const bool validator = std::strcmp(argv[1], "--null") == 0;
-    const bool negatives = std::strcmp(argv[1], "--vulkan-original-negative") == 0;
-    const bool certified = negatives || std::strcmp(argv[1], "--vulkan-original") == 0;
-    assert(validator || certified || std::strcmp(argv[1], "--vulkan") == 0);
+    const bool negatives = std::strcmp(argv[1], "--vulkan-negative") == 0;
+    assert(validator || negatives || std::strcmp(argv[1], "--vulkan") == 0);
     constexpr rhi::ConformanceSampledWorkloadBudget budget{16384, 4096, 3, 4};
     const auto source = core::readTextFile(argv[2], budget.maxYamlBytes);
     assert(source.success);
@@ -52,6 +53,10 @@ int main(int argc, char** argv)
         *path = (artifactDirectory / path->c_str()).generic_string().c_str();
     for (auto& entry : package.entrypoints)
         entry.modulePath = package.slangModulePath;
+    const auto publication = std::filesystem::path(package.slangModulePath.c_str())
+                                 .replace_extension(".artifact-set.yaml")
+                                 .generic_string();
+    rhi::test::GeneratedShaderPackageFixture::prepare(package, publication.c_str());
     auto definition = rhi::buildPipelineLayoutDescFromShaderReflection(package.reflection);
     if (!definition.pushConstantRanges.empty())
         definition.pushConstantRanges[0].stages =
@@ -81,7 +86,7 @@ int main(int argc, char** argv)
             return 77;
     }
     auto& device = validator ? *nullDevice : *system.gpuDevice();
-    const auto layout = device.createPipelineLayout(definition);
+    const auto layout = device.createPipelineLayout(definition).takeValue();
     assert(layout);
     const auto state = Recorder::pipelineDefinition(
         *layout, package, validator ? rhi::TextureFormat::Rgba8Unorm : system.colorFormat());
@@ -90,33 +95,13 @@ int main(int argc, char** argv)
         std::fprintf(stderr, "%s\n", validation.diagnostics.c_str());
         return 1;
     }
-    auto domainQuota = core::makeShared<core::CpuMemoryQuota>(65536);
-    auto lossQuota = core::makeShared<core::CpuMemoryQuota>(65536);
-    auto outputQuota = core::makeShared<core::CpuMemoryQuota>(4 * 1024 * 1024);
-    core::UniquePtr<rhi::OriginalConformanceSampledExecution> execution;
-    if (certified) {
-        assert(!device.prepareOriginalDeviceLifetime({1, true, 1, 2, 65536}, domainQuota));
-        assert(!device.prepareOriginalDeviceNativeResultLoss({1, true, 1, 2, 65536}, lossQuota));
-        if (negatives) {
-            tests::ConformanceSampledNativeNegatives::verify(
-                device, *system.swapchain(), source.text, state, artifact);
-            std::printf("nativeOriginalSampledNegatives: 21\nreadinessPromoted: false\n");
-            return 0;
-        }
-        auto original = rhi::ConformanceSampledWorkload::parse(source.text, budget, id);
-        execution = device.createConformanceSampledExecution(std::move(original),
-            {{{1, 3, true, 4096 * 4 * 3, outputQuota->limitBytes()}, 1024 * 1024, 5000000000},
-                1024 * 1024},
-            outputQuota,
-            id);
-        if (id)
-            std::fprintf(stderr, "[sampled-issuer] %s\n", id);
-        assert(execution && !id);
+    if (negatives) {
+        tests::ConformanceSampledNativeNegatives::verify(
+            device, *system.swapchain(), *workload, state);
+        std::printf("sampledProductionNegatives: true\nreadinessPromoted: false\n");
+        return 0;
     }
-    auto pipeline = execution ? execution->preparePipeline(state, artifact, id)
-                              : core::shareUnique(device.createRenderPipeline(state));
-    if (id)
-        std::fprintf(stderr, "[sampled-pipeline] %s\n", id);
+    auto pipeline = core::shareUnique(device.createRenderPipeline(state).takeValue());
     assert(pipeline);
     assert(pipeline->shaderReflection().sourceSha256 == package.reflection.sourceSha256);
     assert(pipeline->shaderReflection().reflectionContractVersion
@@ -130,12 +115,11 @@ int main(int argc, char** argv)
     if (needsIntermediate && state.colorFormat != rhi::TextureFormat::Rgba8Unorm) {
         auto intermediateState =
             Recorder::pipelineDefinition(*layout, package, rhi::TextureFormat::Rgba8Unorm);
-        intermediate = execution
-            ? execution->preparePipeline(intermediateState, artifact, id)
-            : core::shareUnique(device.createRenderPipeline(intermediateState));
-        assert(intermediate && !id);
+        intermediate =
+            core::shareUnique(device.createRenderPipeline(intermediateState).takeValue());
+        assert(intermediate);
     }
-    render_graph::ConformanceSampledRecorderDesc config{1, budget.maxFrames, true, 1024 * 1024};
+    ::arp::tests::ConformanceRecorderDesc config{1, budget.maxFrames, true, 1024 * 1024};
     config.quota = core::makeShared<core::CpuMemoryQuota>(config.maxCpuMetadataBytes);
     if (needsIntermediate && state.colorFormat != rhi::TextureFormat::Rgba8Unorm) {
         assert(!Recorder::prepare(device, pipeline, *workload, config, diagnostic));
@@ -156,8 +140,59 @@ int main(int argc, char** argv)
     const auto changed = rhi::ConformanceSampledWorkload::parse(changedSource, budget, id);
     assert(changed && !Recorder::prepare(device, pipeline, *changed, config, diagnostic));
     assert(diagnostic == "RHI-CONFORMANCE-SAMPLED-SHADER-IDENTITY");
-    auto recorder = Recorder::prepare(
-        device, pipeline, *workload, config, diagnostic, execution.get(), intermediate);
+    if (validator) {
+        tests::CapabilityOverrideDevice proxy(device, nullptr);
+        proxy.observeDescriptorWrites();
+        const auto prepareCandidate = [&] {
+            auto candidateConfig = config;
+            candidateConfig.quota =
+                core::makeShared<core::CpuMemoryQuota>(config.maxCpuMetadataBytes);
+            return Recorder::prepare(proxy, pipeline, *workload, candidateConfig, diagnostic);
+        };
+        const auto checkRefusal = [&](const char* expected) {
+            const auto before = device.memoryStats();
+            const auto submits = device.queue().submitCount();
+            assert(!prepareCandidate() && diagnostic == expected);
+            assert(device.memoryStats().allocatedBytes == before.allocatedBytes
+                && device.memoryStats().liveResourceCount == before.liveResourceCount);
+            assert(device.queue().submitCount() == submits);
+        };
+        for (const auto* label : {"Conformance.Vertices",
+                 "Conformance.Indices",
+                 "Conformance.NearestClamp",
+                 "Conformance.Uniforms",
+                 "Conformance.SourceA",
+                 "Conformance.SourceB",
+                 "Conformance.Descriptors"}) {
+            proxy.failObjectCreation(label);
+            checkRefusal("TEST-OBJECT-CREATE-FAILED");
+            assert(proxy.objectCreationsAfterFailure() == 0u);
+            proxy.failObjectCreation({});
+            assert(prepareCandidate() && diagnostic.empty());
+        }
+        for (std::uint32_t attempt : {0u, 1u}) {
+            proxy.failTextureViewCreation(attempt);
+            checkRefusal("TEST-TEXTURE-VIEW-CREATE-FAILED");
+            assert(proxy.textureViewCreateAttempts() == attempt + 1u);
+            proxy.failTextureViewCreation();
+            assert(prepareCandidate() && diagnostic.empty());
+            proxy.failDescriptorSetAllocation(attempt);
+            checkRefusal("TEST-DESCRIPTOR-SET-ALLOCATION-FAILED");
+            assert(proxy.descriptorSetAllocationAttempts() == attempt + 1u);
+            proxy.failDescriptorSetAllocation();
+            assert(prepareCandidate() && diagnostic.empty());
+        }
+        for (std::uint32_t binding = 0; binding < 5u; ++binding) {
+            proxy.failDescriptorWrites(binding);
+            checkRefusal("TEST-DESCRIPTOR-WRITE-FAILED");
+            assert(proxy.descriptorWriteMask() == (std::uint64_t{1u} << binding) - 1u);
+            proxy.failDescriptorWrites();
+            assert(prepareCandidate() && diagnostic.empty());
+            assert(proxy.descriptorWriteMask() == 31u);
+        }
+    }
+    auto recorder =
+        Recorder::prepare(device, pipeline, *workload, config, diagnostic, intermediate);
     if (!recorder) {
         std::fprintf(stderr, "%s\n", diagnostic.c_str());
         return 1;
@@ -167,8 +202,11 @@ int main(int argc, char** argv)
         const auto& frame = workload->frames()[i];
         core::UniquePtr<rhi::Swapchain> nullSurface;
         if (validator)
-            nullSurface = device.createSwapchain(
-                {"Conformance.Sampled", frame.extent, rhi::TextureFormat::Rgba8Unorm, 2});
+            nullSurface =
+                device
+                    .createSwapchain(
+                        {"Conformance.Sampled", frame.extent, rhi::TextureFormat::Rgba8Unorm, 2})
+                    .takeValue();
         else {
             window.resize(int(frame.extent.width), int(frame.extent.height));
             assert(system.resize(frame.extent).success);
@@ -185,56 +223,20 @@ int main(int argc, char** argv)
             recorder.reset(); // The graph must retain every original resource until execution ends.
         graph.compile();
         try {
-            if (execution)
-                graph.executeConformance(*execution, target);
-            else
-                graph.execute();
+            graph.execute();
         } catch (const core::DiagnosticError& error) {
             std::fprintf(stderr, "[sampled-execution] %s\n", error.what());
             return 1;
         }
         assert(surface.present(acquired).success);
-        if (execution) {
-            const auto* failure = execution->finalizePresented();
-            if (failure)
-                std::fprintf(stderr, "[sampled-present] %s\n", failure);
-            assert(!failure);
-        }
         if (!validator) {
             rhi::semantics::ShutdownDrainRequest drain;
             drain.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
             assert(system.drainGpuForShutdown(drain).completed());
         }
     }
-    if (execution) {
-        const auto report = rhi::OriginalConformanceAudit::inspect(execution->run());
-        if (report.diagnostic)
-            std::fprintf(stderr, "[sampled-audit] %s\n", report.diagnostic);
-        assert(report.originalOutputValidated && report.frames == 3
-            && report.actualOutputBytes == 38912);
-        assert(!report.platformValidated && !report.productionReady
-            && !report.backendReadinessPromoted);
-        for (std::size_t i = 0; i < 3; ++i) {
-            const auto pixels = execution->run()->pixels(i);
-            const auto hash = core::Sha256::hexDigest(
-                {reinterpret_cast<const char*>(pixels.data()), pixels.size()});
-            std::printf("actualFrame%zuSha256: %s\n", i, hash.c_str());
-        }
-        std::printf("sealedOriginalOutputValidated: true\nactualOutputBytes: %zu\n",
-            report.actualOutputBytes);
-        outputQuota->setLimitBytes(outputQuota->limitBytes() - 1);
-        assert(!rhi::OriginalConformanceAudit::inspect(execution->run()).originalOutputValidated);
-        outputQuota->setLimitBytes(outputQuota->limitBytes() + 1);
-        assert(rhi::OriginalConformanceAudit::inspect(execution->run()).originalOutputValidated);
-        artifactQuota->setLimitBytes(load.maxCpuMetadataBytes - 1);
-        assert(!rhi::OriginalConformanceAudit::inspect(execution->run()).originalOutputValidated);
-        artifactQuota->setLimitBytes(load.maxCpuMetadataBytes);
-        assert(rhi::OriginalConformanceAudit::inspect(execution->run()).originalOutputValidated);
-        device.retireOriginalDeviceLifetime();
-        assert(!rhi::OriginalConformanceAudit::inspect(execution->run()).originalOutputValidated);
-    }
     std::printf(
-        "type: ConformanceSampledExecution\ncontractVersion: 1\nworkloadSha256: %.*s\nframes: 3\nvalidatorOnly: %s\noutputEvidenceClaimed: false\nreadinessPromoted: false\n",
+        "type: ConformanceSampledExecution\ncontractVersion: 2\nworkloadSha256: %.*s\nframes: 3\nvalidatorOnly: %s\noutputEvidenceClaimed: false\nsealedNativeReceipt: false\nreadinessPromoted: false\n",
         int(workload->sourceSha256().size()),
         workload->sourceSha256().data(),
         validator ? "true" : "false");

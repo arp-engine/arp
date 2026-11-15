@@ -4,6 +4,7 @@
 #include "rhi/backends/metal/metal_native_resources.h"
 #include "tests/fixtures/capability_override_device.h"
 #include "tests/fixtures/flat_terrain_surface.h"
+#include "tests/fixtures/submission_completion.h"
 
 #include <array>
 #include <cassert>
@@ -18,12 +19,14 @@ using Samples = std::array<std::array<float, 4>, 8>;
 
 core::UniquePtr<GpuTexture> texture(GpuDevice& device, bool depth, bool alternate)
 {
-    auto result = device.createTexture({"DdgiConsumerInput",
-        {4u, 4u, 1u},
-        depth ? TextureFormat::D32Float : TextureFormat::Rgba16Float,
-        TextureUsage::Sampled | TextureUsage::CopyDst,
-        MemoryUsage::GpuOnly,
-        ResourceState::Undefined});
+    auto result = device
+                      .createTexture({"DdgiConsumerInput",
+                          {4u, 4u, 1u},
+                          depth ? TextureFormat::D32Float : TextureFormat::Rgba16Float,
+                          TextureUsage::Sampled | TextureUsage::CopyDst,
+                          MemoryUsage::GpuOnly,
+                          ResourceState::Undefined})
+                      .takeValue();
     assert(result);
     std::array<std::byte, 1024> bytes{};
     const float depthValue = alternate ? 0.f : 1.f;
@@ -39,9 +42,13 @@ core::UniquePtr<GpuTexture> texture(GpuDevice& device, bool depth, bool alternat
         }
     const TextureSubresourceRange range{
         0u, 1u, 0u, 1u, depth ? TextureAspect::Depth : TextureAspect::Color};
-    auto encoder = device.createCommandEncoder({"DdgiConsumerInitialize"});
-    assert(encoder->transition(*result, range, ResourceState::Undefined, ResourceState::CopyDst)
-            .success);
+    CommandEncoderDesc recording{"DdgiConsumerInitialize"};
+    recording.maxStagingUploads = 1u;
+    recording.maxStagingUploadMetadataBytes =
+        CommandEncoderDesc::stagingUploadMetadataBytesRequired(recording.maxStagingUploads);
+    auto encoder = device.createCommandEncoder(recording).takeValue();
+    assert(
+        encoder->transition(*result, range, ResourceState::Undefined, ResourceState::CopyDst).ok());
     auto transfer = encoder->beginTransferPass({"DdgiConsumerInitialize"});
     UploadTextureDesc upload;
     upload.destinationTexture = result->id();
@@ -55,13 +62,14 @@ core::UniquePtr<GpuTexture> texture(GpuDevice& device, bool depth, bool alternat
     upload.backendOwnedStaging = true;
     upload.frameSerial = 1u;
     upload.resourceGeneration = 1u;
-    assert(transfer && transfer->uploadTexture(upload).success && transfer->end().success);
+    assert(
+        transfer && transfer.value()->uploadTexture(upload).ok() && transfer.value()->end().ok());
     assert(encoder->transition(*result, range, ResourceState::CopyDst, ResourceState::ShaderRead)
-            .success);
+            .ok());
     auto commands = encoder->finish();
-    auto done = device.createFence();
-    assert(device.queue().submit(*commands, done.get()).hasAcceptedWork());
-    done->wait();
+    std::shared_ptr<const GpuCompletion> done;
+    assert(tests::submitWithCompletion(device.queue(), *commands.value(), done).accepted());
+    assert(done->wait().ok());
     return result;
 }
 
@@ -97,16 +105,18 @@ bool verify(GpuDevice& device, unsigned category)
     auto colorA = texture(device, false, false), colorB = texture(device, false, true);
     auto lit = texture(device, true, false), shadowed = texture(device, true, true);
     const auto view = [&](const GpuTexture& source, bool depth) {
-        return device.createTextureView(source,
-            {"DdgiConsumerView",
-                source.desc().format,
-                TextureUsage::Sampled,
-                TextureViewDimension::Texture2D,
-                0u,
-                1u,
-                0u,
-                1u,
-                depth ? TextureAspect::Depth : TextureAspect::Color});
+        return device
+            .createTextureView(source,
+                {"DdgiConsumerView",
+                    source.desc().format,
+                    TextureUsage::Sampled,
+                    TextureViewDimension::Texture2D,
+                    0u,
+                    1u,
+                    0u,
+                    1u,
+                    depth ? TextureAspect::Depth : TextureAspect::Color})
+            .takeValue();
     };
     auto colorViewA = view(*colorA, false), colorViewB = view(*colorB, false);
     auto litView = view(*lit, true), shadowView = view(*shadowed, true);
@@ -117,7 +127,7 @@ bool verify(GpuDevice& device, unsigned category)
         SamplerAddressMode::ClampToEdge,
         SamplerAddressMode::ClampToEdge};
     samplerDesc.mipFilter = SamplerMipFilter::Nearest;
-    auto sampler = device.createSampler(samplerDesc);
+    auto sampler = device.createSampler(samplerDesc).takeValue();
     assert(colorViewA && colorViewB && litView && shadowView && sampler);
     renderer::DdgiCsmShadowDesc csm{};
     for (unsigned cascade = 0; cascade < 3u; ++cascade) {
@@ -152,21 +162,19 @@ bool verify(GpuDevice& device, unsigned category)
         ddgi.setMaterialAlbedo(category, albedo, *sampler);
         ddgi.setCsmShadowMap(shadow, *sampler);
         assert(ddgi.prepareProbeUpdateSchedule(pc, 1u).success);
-        auto encoder = device.createCommandEncoder({"ProductionDdgiTrace"});
+        auto encoder = device.createCommandEncoder({"ProductionDdgiTrace"}).takeValue();
         auto* states = observed.observedBuffer(1u);
         assert(states
-            && encoder->transition(*states, states->state(), ResourceState::ShaderWrite).success);
+            && encoder->transition(*states, states->state(), ResourceState::ShaderWrite).ok());
         render_graph::RenderContext context(device, *encoder);
         ddgi.recordProbeTracePass(context, *lit, *colorA, pc, slot);
         auto* traces = observed.observedBuffer(0u);
         assert(traces
             && encoder->transition(*traces, ResourceState::ShaderWrite, ResourceState::ShaderRead)
-                .success);
-        return encoder->finish();
-    };
-    const auto fence = [&] {
-        auto owner = core::makeShared<core::UniquePtr<GpuFence>>(device.createFence());
-        return std::shared_ptr<GpuFence>(owner, owner->get());
+                .ok());
+        auto finished = encoder->finish();
+        finished.status().requireSuccess();
+        return std::move(finished).takeValue();
     };
     const auto read = [&] {
         Samples result{};
@@ -183,10 +191,10 @@ bool verify(GpuDevice& device, unsigned category)
     const auto sample =
         [&](const GpuTextureView& albedo, const GpuTextureView& shadow, unsigned slot = 0u) {
             auto commands = record(albedo, shadow, slot);
-            auto done = fence();
-            assert(device.queue().submit(*commands, done.get()).hasAcceptedWork());
+            std::shared_ptr<const GpuCompletion> done;
+            assert(tests::submitWithCompletion(device.queue(), *commands, done).accepted());
             assert(ddgi.acceptPreparedInput(ddgi.preparedHistoryToken(), done));
-            done->wait();
+            assert(done->wait().ok());
             return read();
         };
     const auto a = sample(*colorViewA, *litView);
@@ -234,26 +242,26 @@ bool verify(GpuDevice& device, unsigned category)
     for (unsigned firstSlot : {0u, 1u}) {
         const auto expectedA = sample(*colorViewA, *litView, firstSlot);
         const auto expectedB = sample(*colorViewB, *shadowView, 1u - firstSlot);
-        auto gate = device.createTimelineSemaphore(0u);
-        auto first = fence(), second = fence();
-        assert(gate && first && second);
+        auto gate = device.createTimelineSemaphore(0u).takeValue();
+        std::shared_ptr<const GpuCompletion> first, second;
+        assert(gate);
         auto commandsA = record(*colorViewA, *litView, firstSlot);
-        assert(device.queue()
-                .submit(*commandsA, gate.get(), 1u, nullptr, 0u, first.get())
-                .hasAcceptedWork());
+        assert(tests::submitWithCompletion(
+            device.queue(), *commandsA, gate.get(), 1u, nullptr, 0u, first)
+                .accepted());
         assert(ddgi.acceptPreparedInput(ddgi.preparedHistoryToken(), first));
         auto commandsB = record(*colorViewB, *shadowView, 1u - firstSlot);
-        assert(device.queue()
-                .submit(*commandsB, gate.get(), 2u, nullptr, 0u, second.get())
-                .hasAcceptedWork());
+        assert(tests::submitWithCompletion(
+            device.queue(), *commandsB, gate.get(), 2u, nullptr, 0u, second)
+                .accepted());
         assert(ddgi.acceptPreparedInput(ddgi.preparedHistoryToken(), second));
-        const bool bothPending = !first->isSignaled() && !second->isSignaled();
+        const bool bothPending = !first->completed() && !second->completed();
         gate->signal(1u);
-        first->wait();
+        assert(first->wait().ok());
         const auto actualA = read();
-        const bool secondPending = !second->isSignaled();
+        const bool secondPending = !second->completed();
         gate->signal(2u);
-        second->wait();
+        assert(second->wait().ok());
         const auto actualB = read();
         const bool matched = actualA == expectedA && actualB == expectedB;
         correct = bothPending && secondPending && matched && correct;
@@ -279,7 +287,8 @@ int main()
     desc.memoryBudgetBytes = 64u * 1024u * 1024u;
     desc.uploadStagingPageSizeBytes = 128u * 1024u;
     desc.uploadStagingMaxPageCount = 8u;
-    auto device = rhi_metal::createMetalRhiDevice(desc);
+    desc.uploadStagingMetadata = {1u, 64u * 1024u}; // initialize() waits for each upload
+    auto device = rhi_metal::createMetalRhiDevice(desc).takeValue();
     assert(device);
     bool correct = true;
     for (unsigned category = 0; category < 4u; ++category)

@@ -13,8 +13,8 @@
 #include "resource/internal_asset_package.h"
 #include "resource/prefab_asset_resources.h"
 #include "resource/resource_manager.h"
-#include "scriptvm/plugin/cpp_plugin_api.h"
-#include "scriptvm/runtime/value.h"
+#include "script/plugin/cpp_plugin_api.h"
+#include "script/runtime/value.h"
 #include "unity_asset_database_bridge.h"
 
 #include <algorithm>
@@ -28,11 +28,11 @@
 #include <stdexcept>
 #include <utility>
 
-namespace arp::scriptvm::plugins::asset {
+namespace arp::script::plugins::asset {
 
 using arp::reflection::hdict;
 using arp::reflection::hlist;
-using arp::scriptvm::Value;
+using arp::script::Value;
 
 using YamlNode = fkyaml::node;
 
@@ -137,7 +137,7 @@ ImportedModel importGlbBytes(
         || sourceLabel.size() > static_cast<std::uint64_t>(options.maxSourceLabelBytes)
         || sourceLabel.find('\0') != String::npos || arp::core::Utf8Decoder::validate(sourceLabel))
         return fail("SCRIPT-GLB-SOURCE-LABEL");
-    const auto* source = arp::scriptvm::checkedOwnedValuePayload<arp::scriptvm::ScriptBytes>(bytes);
+    const auto* source = arp::script::checkedOwnedValuePayload<arp::script::ScriptBytes>(bytes);
     if (!source)
         return fail("SCRIPT-GLB-SOURCE-BYTES-TYPE");
     try {
@@ -243,7 +243,7 @@ template <typename T> Value numberList(const T* values, std::size_t count)
     hlist list((hlist::allocator_type(&arp::core::defaultCpuMemoryResource())));
     list.reserve(count);
     for (std::size_t index = 0; index < count; ++index) {
-        list.emplace_back(arp::scriptvm::makeFloat(values[index]));
+        list.emplace_back(arp::script::makeFloat(values[index]));
     }
     return Value{std::move(list)};
 }
@@ -697,7 +697,7 @@ Value ImportedModel::toRecord() const
     hlist indices((hlist::allocator_type(&arp::core::defaultCpuMemoryResource())));
     indices.reserve(asset.mesh.indices.size());
     for (const auto index : asset.mesh.indices) {
-        indices.emplace_back(arp::scriptvm::makeInt64(index));
+        indices.emplace_back(arp::script::makeInt64(index));
     }
     record[key("indices")] = Value{std::move(indices)};
 
@@ -706,9 +706,9 @@ Value ImportedModel::toRecord() const
     for (const auto& submesh : asset.mesh.submeshes) {
         hdict value{arp::core::pmr::Map<Value, Value>::allocator_type(
             &arp::core::defaultCpuMemoryResource())};
-        value[key("firstIndex")] = arp::scriptvm::makeInt64(submesh.firstIndex);
-        value[key("indexCount")] = arp::scriptvm::makeInt64(submesh.indexCount);
-        value[key("materialSlot")] = arp::scriptvm::makeInt64(submesh.materialSlot);
+        value[key("firstIndex")] = arp::script::makeInt64(submesh.firstIndex);
+        value[key("indexCount")] = arp::script::makeInt64(submesh.indexCount);
+        value[key("materialSlot")] = arp::script::makeInt64(submesh.materialSlot);
         submeshes.emplace_back(std::move(value));
     }
     record[key("submeshes")] = Value{std::move(submeshes)};
@@ -719,7 +719,7 @@ Value ImportedModel::toRecord() const
         hdict value{arp::core::pmr::Map<Value, Value>::allocator_type(
             &arp::core::defaultCpuMemoryResource())};
         value[key("name")] = Value{joint.name};
-        value[key("parentIndex")] = arp::scriptvm::makeInt(joint.parentIndex);
+        value[key("parentIndex")] = arp::script::makeInt(joint.parentIndex);
         value[key("inverseBindMatrix")] = numberList(joint.inverseBindMatrix.m.data(), 16u);
         joints.emplace_back(std::move(value));
     }
@@ -731,8 +731,8 @@ Value ImportedModel::toRecord() const
         hdict value{arp::core::pmr::Map<Value, Value>::allocator_type(
             &arp::core::defaultCpuMemoryResource())};
         value[key("name")] = Value{clip.name};
-        value[key("durationSeconds")] = arp::scriptvm::makeFloat(clip.durationSeconds);
-        value[key("channelCount")] = arp::scriptvm::makeInt64(clip.channels.size());
+        value[key("durationSeconds")] = arp::script::makeFloat(clip.durationSeconds);
+        value[key("channelCount")] = arp::script::makeInt64(clip.channels.size());
         clips.emplace_back(std::move(value));
     }
     record[key("clips")] = Value{std::move(clips)};
@@ -979,7 +979,7 @@ DecodedImageResult decodeImage(const String& path, const String& mime, bool srgb
     result.alpha = decoded.image.alpha;
     result.rgba8.reserve(decoded.image.rgba8.size());
     for (const auto byte : decoded.image.rgba8) {
-        result.rgba8.emplace_back(arp::scriptvm::makeInt(static_cast<int>(byte)));
+        result.rgba8.emplace_back(arp::script::makeInt(static_cast<int>(byte)));
     }
     return result;
 }
@@ -1097,10 +1097,10 @@ AssetPackageWriteResult writePackage(const String& outputDirectory, const String
     }
 }
 
-} // namespace arp::scriptvm::plugins::asset
+} // namespace arp::script::plugins::asset
 
 namespace arp::reflection::generated {
-bool register_asset_reflection(arp::scriptvm::ModuleRegistration* module);
+bool register_asset_reflection(arp::script::ModuleRegistration* module);
 } // namespace arp::reflection::generated
 
 extern "C" ARP_SCRIPT_PLUGIN_EXPORT int arp_register_asset(ArpScriptPluginHostV2* host)

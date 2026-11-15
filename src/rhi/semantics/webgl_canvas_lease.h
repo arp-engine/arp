@@ -1,5 +1,5 @@
 #pragma once
-#include "rhi/gpu_swapchain.h"
+#include "rhi/frontend/model/swapchain_policy_input.h"
 #include "rhi/semantics/webgl_context_ownership.h"
 
 namespace arp::rhi::semantics {
@@ -36,12 +36,15 @@ public:
 class WebGlCanvasLeaseContract final {
 public:
     static const char* validate(Backend backend,
-        const SwapchainDesc& d,
+        const SwapchainPolicyInput& d,
         Extent2D actual,
         std::string_view selector,
         const WebGlContextAttributes& a) noexcept
     {
-        if (d.imageCount || d.presentationMode != PresentationMode::Auto || d.platformSurface)
+        if (d.contractVersion != SwapchainPolicyInput::currentVersion)
+            return "RHI-SWAPCHAIN-POLICY-INPUT-VERSION";
+        if (d.imageCount || d.presentationMode != PresentationMode::Auto
+            || d.platformSurfacePresent)
             return "RHI-WEBGL1-CANVAS-PRESENTATION-POLICY";
         if (d.format != TextureFormat::Rgba8Unorm || !actual.width || !actual.height
             || d.extent.width != actual.width || d.extent.height != actual.height

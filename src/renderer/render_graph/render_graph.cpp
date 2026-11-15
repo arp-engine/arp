@@ -7,9 +7,9 @@
 #include "renderer/render_graph/frame_graph_compiler.h"
 #include "renderer/render_graph/frame_graph_executor.h"
 #include "renderer/render_graph/transient_resource_allocator.h"
-#include "rhi/frontend/original_texture_upload_device.h"
-#include "rhi/frontend/resource_access_usage.h"
-#include "rhi/frontend/resource_cache_accounting.h"
+#include "rhi/frontend/resource/resource_access_usage.h"
+#include "rhi/frontend/resource/resource_cache_accounting.h"
+#include "rhi/frontend/transfer/original_texture_upload_device.h"
 #include "rhi/gpu_capabilities.h"
 #include "rhi/gpu_extensions.h"
 #include "rhi/semantics/gpu_timing_lowering.h"
@@ -254,7 +254,8 @@ rhi::CommandValidationResult RenderContext::bindSnapshot(rhi::BindlessPassExtens
             || pass.recordingIdentity() != commands_.recordingIdentity())) {
         (void)pass.bindSnapshot(
             snapshot, plan, generation, GraphAccessDeclarations(nullptr, nullptr));
-        return {false, "RG-BINDLESS-RECORDING-SCOPE-MISMATCH", 0};
+        return arp::rhi::CommandValidationResult::failure(
+            "RG-BINDLESS-RECORDING-SCOPE-MISMATCH", 0);
     }
     return pass.bindSnapshot(
         std::move(snapshot), plan, generation, GraphAccessDeclarations(graph_, passUses_));
@@ -312,7 +313,7 @@ rhi::CommandValidationResult RenderPassContext::bindSnapshot(
     auto* indexed = static_cast<rhi::BindlessPassExtension*>(
         pass_.queryInterface(rhi::kExtensionBindlessCross));
     if (!indexed)
-        return {false, "RHI-BINDLESS-EXTENSION-UNAVAILABLE", 0};
+        return arp::rhi::CommandValidationResult::failure("RHI-BINDLESS-EXTENSION-UNAVAILABLE", 0);
     return context_.bindSnapshot(*indexed, std::move(snapshot), plan, generation);
 }
 
@@ -2423,7 +2424,10 @@ CompiledFrameGraph FrameGraphCompiler::compile(const FrameGraph& graph) const
             throw core::DiagnosticError(id);
         const auto aliasIt = aliasGroupByHandle.find(texture.handle.id);
         if (aliasIt != aliasGroupByHandle.end()) {
-            const auto placement = graph.device_.queryTexturePlacementRequirements(texture.desc);
+            auto placementQuery = graph.device_.queryTexturePlacementRequirements(texture.desc);
+            if (!placementQuery)
+                throw core::DiagnosticError("RG-TEXTURE-PLACEMENT-REQUIREMENTS-UNAVAILABLE");
+            const auto placement = std::move(placementQuery).takeValue();
             if (!placement.sizeBytes || !core::isPowerOfTwoUnsigned(placement.alignmentBytes))
                 throw core::DiagnosticError("RG-TEXTURE-PLACEMENT-REQUIREMENTS-UNAVAILABLE");
             aliasGroupBytes[aliasIt->second] =
@@ -2474,25 +2478,10 @@ void FrameGraphExecutor::execute(const CompiledFrameGraph& compiled)
     executeImpl(compiled, {}, nullptr);
 }
 
-void FrameGraphExecutor::executeConformance(const CompiledFrameGraph& compiled,
-    rhi::OriginalConformanceClearExecution& execution,
-    rhi::GpuTexture& target)
-{
-    if (const auto* id = execution.diagnostic(graph_.device_))
-        throw core::DiagnosticError(id);
-    const char* id = nullptr;
-    auto encoder = execution.prepare(compiled.commandEncoderDesc(), target, id);
-    if (!encoder)
-        throw core::DiagnosticError(id ? id : "RG-CONFORMANCE-CLEAR-ENCODER");
-    executeImpl(compiled, std::move(encoder), nullptr, nullptr, &execution);
-}
-
 void FrameGraphExecutor::executeImpl(const CompiledFrameGraph& compiled,
     core::UniquePtr<rhi::CommandEncoder> commandEncoder,
     rhi::OriginalOrderedGraphicsExecution* ordered,
     OrderedGraphicsMeasurements* measurements,
-    rhi::OriginalConformanceClearExecution* conformance,
-    std::shared_ptr<rhi::GpuFence> preparedCompletion,
     bool preparedTrace)
 {
     core::CpuWorkMeasurementScope recordMeasurement(measurements ? &measurements->record : nullptr);
@@ -2502,10 +2491,10 @@ void FrameGraphExecutor::executeImpl(const CompiledFrameGraph& compiled,
         throw core::DiagnosticError(id);
     const bool cpuDiag = std::getenv("ARP_FRAME_GRAPH_CPU_DIAG") != nullptr;
     const auto cpuStart = std::chrono::steady_clock::now();
-    if (!commandEncoder)
-        commandEncoder = graph_.device_.createCommandEncoder(compiled.commandEncoderDesc());
     if (!commandEncoder) {
-        throw std::runtime_error("frame graph RHI command encoder creation failed");
+        auto objectCreation0 = graph_.device_.createCommandEncoder(compiled.commandEncoderDesc());
+        objectCreation0.status().requireSuccess();
+        commandEncoder = std::move(objectCreation0).takeValue();
     }
 
     auto& commands = *commandEncoder;
@@ -2546,17 +2535,20 @@ void FrameGraphExecutor::executeImpl(const CompiledFrameGraph& compiled,
     arp::core::UniquePtr<rhi::QueryPool> timingPool;
     if (timingPlan.outcome == rhi::semantics::GpuTimingLoweringOutcome::Native
         && rhi::semantics::gpuTimingPlanValid(timingPlan)) {
-        std::vector<std::uint64_t> scopeIds;
+        core::pmr::Vector<std::uint64_t> scopeIds;
         scopeIds.reserve(timingPlan.slots.size());
         for (const auto& slot : timingPlan.slots)
             scopeIds.push_back(slot.scopeId);
-        timingPool = graph_.device_.createQueryPool({
+        auto creation = graph_.device_.createQueryPool({
             "FrameGraphPassGpuTiming",
             rhi::QueryType::Timestamp,
             timingPlan.queryCount,
             scopeIds.data(),
             static_cast<std::uint32_t>(scopeIds.size()),
         });
+        if (!creation)
+            throw core::DiagnosticError(creation.status().diagnosticId());
+        timingPool = std::move(creation).takeValue();
         if (std::getenv("ARP_FRAME_GRAPH_GPU_TIMING_DIAG") != nullptr) {
             std::cerr << "[frame-graph-gpu-timing] pool="
                       << (timingPool ? "created" : "unavailable") << '\n';
@@ -2647,12 +2639,12 @@ void FrameGraphExecutor::executeImpl(const CompiledFrameGraph& compiled,
         const auto* passSubgraph = findSubgraphForPass(compiledPass.originalPassIndex);
         if (passSubgraph != activeSubgraph) {
             if (activeSubgraph != nullptr) {
-                commands.popDebugGroup();
+                commands.popDebugGroup().requireSuccess();
                 graph_.markerTrace_.push_back(std::pmr::string("pop:") + activeSubgraph->name);
                 activeSubgraph = nullptr;
             }
             if (passSubgraph != nullptr) {
-                commands.pushDebugGroup(passSubgraph->name);
+                commands.pushDebugGroup(passSubgraph->name).requireSuccess();
                 graph_.markerTrace_.push_back(std::pmr::string("push:") + passSubgraph->name);
                 activeSubgraph = passSubgraph;
             }
@@ -2669,91 +2661,53 @@ void FrameGraphExecutor::executeImpl(const CompiledFrameGraph& compiled,
             static_cast<std::uint32_t>(compiledPass.originalPassIndex),
             preparedTrace);
         graph_.recordAttachmentTrace(passRecord);
-        if (passRecord.subpassGroup) {
-            // --- Multi-subpass execution (native path) ---
-            const auto& sg = *passRecord.subpassGroup;
-            auto desc = graph_.renderPassDescFor(passRecord);
-            desc.subpasses = sg.subpassDescs;
-            desc.subpassDependencies = sg.subpassDependencies;
-            auto renderPass = commands.beginRenderPass(desc);
-            if (!renderPass) {
-                throw std::runtime_error(arp::core::toStdString(
-                    std::pmr::string("frame graph subpass render pass begin failed: ")
-                    + commands.lastValidation().diagnostics));
-            }
-            if (timingSlot != nullptr
-                && !renderPass->writeTimestamp(*timingPool, timingSlot->beginQuery).success) {
-                renderPass->end();
-                throw std::runtime_error("frame graph subpass timing begin failed");
-            }
-            for (std::uint32_t sp = 0; sp < sg.subpasses.size(); ++sp) {
-                if (sp > 0) {
-                    const auto advanced = renderPass->nextSubpass();
-                    if (!advanced.success) {
-                        renderPass->end();
-                        throw std::runtime_error(arp::core::toStdString(
-                            std::pmr::string("frame graph nextSubpass failed: ")
-                            + advanced.diagnostics));
-                    }
-                }
-                if (sg.subpasses[sp].callback) {
-                    RenderPassContext renderPassContext(
-                        context, *renderPass, &sg.subpasses[sp].subpassInputBindings);
-                    try {
-                        sg.subpasses[sp].callback(renderPassContext);
-                    } catch (...) {
-                        renderPass->end();
-                        throw;
-                    }
-                }
-            }
-            if (timingSlot != nullptr
-                && !renderPass->writeTimestamp(*timingPool, timingSlot->endQuery).success) {
-                renderPass->end();
-                throw std::runtime_error("frame graph subpass timing end failed");
-            }
-            const auto ended = renderPass->end();
-            if (!ended.success) {
-                throw std::runtime_error(arp::core::toStdString(
-                    std::pmr::string("frame graph subpass render pass end failed: ")
-                    + ended.diagnostics));
-            }
-        } else if (passRecord.renderPassCallback) {
-            const auto dynamicDesc = preparedTrace && passRecord.originalRenderPass
+        if (passRecord.subpassGroup || passRecord.renderPassCallback) {
+            // Prepared passes already own their immutable description. Ordinary
+            // and subpass callbacks share one recording/cleanup transaction.
+            const bool preparedDesc =
+                preparedTrace && passRecord.originalRenderPass && !passRecord.subpassGroup;
+            auto dynamicDesc = preparedDesc
                 ? std::optional<rhi::RenderPassDesc>{}
                 : std::optional<rhi::RenderPassDesc>{graph_.renderPassDescFor(passRecord)};
-            const auto& desc = preparedTrace && passRecord.originalRenderPass
-                ? *passRecord.originalRenderPass
-                : *dynamicDesc;
+            if (passRecord.subpassGroup) {
+                dynamicDesc->subpasses = passRecord.subpassGroup->subpassDescs;
+                dynamicDesc->subpassDependencies = passRecord.subpassGroup->subpassDependencies;
+            }
+            const auto& desc = preparedDesc ? *passRecord.originalRenderPass : *dynamicDesc;
             auto renderPass = commands.beginRenderPass(desc);
-            if (!renderPass) {
-                throw std::runtime_error(arp::core::toStdString(
-                    std::pmr::string("frame graph render pass begin failed [") + passRecord.name
-                    + "]: " + commands.lastValidation().diagnostics));
-            }
-            if (timingSlot != nullptr
-                && !renderPass->writeTimestamp(*timingPool, timingSlot->beginQuery).success) {
-                renderPass->end();
-                throw std::runtime_error("frame graph render-pass timing begin failed");
-            }
-            RenderPassContext renderPassContext(
-                context, *renderPass, &passRecord.subpassInputBindings);
+            renderPass.status().requireSuccess();
             try {
-                passRecord.renderPassCallback(renderPassContext);
+                if (timingSlot)
+                    renderPass.value()
+                        ->writeTimestamp(*timingPool, timingSlot->beginQuery)
+                        .status()
+                        .requireSuccess();
+                if (passRecord.subpassGroup) {
+                    const auto& subpasses = passRecord.subpassGroup->subpasses;
+                    for (std::uint32_t sp = 0; sp < subpasses.size(); ++sp) {
+                        if (sp)
+                            renderPass.value()->nextSubpass().status().requireSuccess();
+                        if (subpasses[sp].callback) {
+                            RenderPassContext renderPassContext(
+                                context, *renderPass.value(), &subpasses[sp].subpassInputBindings);
+                            subpasses[sp].callback(renderPassContext);
+                        }
+                    }
+                } else {
+                    RenderPassContext renderPassContext(
+                        context, *renderPass.value(), &passRecord.subpassInputBindings);
+                    passRecord.renderPassCallback(renderPassContext);
+                }
+                if (timingSlot)
+                    renderPass.value()
+                        ->writeTimestamp(*timingPool, timingSlot->endQuery)
+                        .status()
+                        .requireSuccess();
             } catch (...) {
-                renderPass->end();
+                renderPass.value()->end();
                 throw;
             }
-            if (timingSlot != nullptr
-                && !renderPass->writeTimestamp(*timingPool, timingSlot->endQuery).success) {
-                renderPass->end();
-                throw std::runtime_error("frame graph render-pass timing end failed");
-            }
-            const auto ended = renderPass->end();
-            if (!ended.success) {
-                throw std::runtime_error(arp::core::toStdString(
-                    std::pmr::string("frame graph render pass end failed: ") + ended.diagnostics));
-            }
+            renderPass.value()->end().status().requireSuccess();
         } else {
             context.setGpuTimingScope(timingSlot != nullptr ? timingPool.get() : nullptr,
                 timingSlot != nullptr ? timingSlot->beginQuery : 0u,
@@ -2773,69 +2727,32 @@ void FrameGraphExecutor::executeImpl(const CompiledFrameGraph& compiled,
     const auto passExecutionReady = std::chrono::steady_clock::now();
     // Phase 6: pop any subgraph still active at frame end.
     if (activeSubgraph != nullptr) {
-        commands.popDebugGroup();
+        commands.popDebugGroup().requireSuccess();
         graph_.markerTrace_.push_back(std::pmr::string("pop:") + activeSubgraph->name);
         activeSubgraph = nullptr;
     }
 
     graph_.replayPassBarriers(commands, compiled, UINT32_MAX, preparedTrace);
     auto commandBuffer = commands.finish();
-    if (!commandBuffer) {
-        throw std::runtime_error(arp::core::toStdString(
-            std::pmr::string("frame graph RHI command encoder finish failed: ")
-            + commands.lastValidation().diagnostics));
-    }
+    commandBuffer.status().requireSuccess();
     const auto commandFinished = std::chrono::steady_clock::now();
     // Keep every transient resource alive until the queue has consumed this
     // command buffer. WebGPU command submission is asynchronous; releasing a
     // texture directly from FrameGraph::~FrameGraph() would let the next
     // frame reuse or destroy it while the browser still owns the work.
-    bool issuerOwnedColdCompletion = false;
-    if (conformance) {
-        switch (conformance->submissionCompletion()) {
-        case rhi::ConformanceSubmissionCompletion::ExternalFence:
-            break;
-        case rhi::ConformanceSubmissionCompletion::IssuerOwnedColdObservation:
-            issuerOwnedColdCompletion = true;
-            for (const auto passIndex : compiled.executionOrder())
-                if (!compiled.passes()[passIndex].culled
-                    && graph_.passes_[compiled.passes()[passIndex].originalPassIndex]
-                        .submissionObserver)
-                    throw core::DiagnosticError(
-                        "RG-CONFORMANCE-COLD-COMPLETION-OBSERVER-UNSUPPORTED");
-            break;
-        default:
-            throw core::DiagnosticError("RG-CONFORMANCE-COMPLETION-MODE-UNKNOWN");
-        }
-    }
-    auto submissionFence = commandBuffer->ownedSubmissionFence();
-    if (!submissionFence && preparedCompletion)
-        submissionFence = std::move(preparedCompletion);
-    const bool requiresFence = !ordered && !issuerOwnedColdCompletion && !submissionFence;
-    auto ownedSubmissionFence =
-        requiresFence ? graph_.device_.createFence() : core::UniquePtr<rhi::GpuFence>{};
-    if (requiresFence && !ownedSubmissionFence) {
-        throw std::runtime_error("RG-COMPLETION-FENCE-CREATE-FAILED");
-    }
-    // Prepare the control block before queue acceptance. Aliasing keeps the
-    // core-owned deleter and never allocates after work becomes irrevocable.
-    if (ownedSubmissionFence) {
-        auto fenceOwner =
-            core::makeShared<core::UniquePtr<rhi::GpuFence>>(std::move(ownedSubmissionFence));
-        submissionFence = {fenceOwner, fenceOwner->get()};
-    }
     const auto fenceCreated = std::chrono::steady_clock::now();
     graph_.validateSubmissionObservers(compiled);
+    if (const auto state = graph_.device_.availability(); !state.active())
+        throw core::DiagnosticError(state.diagnosticId);
     recordMeasurement.finish();
     core::CpuWorkMeasurementScope submitMeasurement(measurements ? &measurements->submit : nullptr);
-    const auto submitted = ordered ? ordered->submit(*commandBuffer)
-        : conformance              ? conformance->submit(*commandBuffer, submissionFence.get())
-                      : graph_.device_.queue().submit(*commandBuffer, submissionFence.get());
+    const auto submitted = ordered ? ordered->submit(*commandBuffer.value())
+                                   : graph_.device_.queue().submit(*commandBuffer.value());
     submitMeasurement.finish();
-    if (submitted.hasAcceptedWork()) {
-        graph_.submissionFence_ = std::move(submissionFence);
+    if (submitted.accepted()) {
+        graph_.submissionFence_ = submitted.completion();
         graph_.lastExecutionSubmitted_ = true;
-        const std::shared_ptr<const rhi::GpuFence> completion = graph_.submissionFence_;
+        const std::shared_ptr<const rhi::GpuCompletion> completion = graph_.submissionFence_;
         for (const auto compiledPassIndex : compiled.executionOrder()) {
             const auto& pass = compiled.passes()[compiledPassIndex];
             if (!pass.culled) {
@@ -2845,10 +2762,7 @@ void FrameGraphExecutor::executeImpl(const CompiledFrameGraph& compiled,
             }
         }
     }
-    if (!submitted.success) {
-        throw std::runtime_error(arp::core::toStdString(
-            std::pmr::string("frame graph RHI queue submit failed: ") + submitted.diagnostics));
-    }
+    submitted.status().requireSuccess();
     if (cpuDiag) {
         const auto elapsedMs = [](const auto begin, const auto end) {
             return std::chrono::duration<double, std::milli>(end - begin).count();
@@ -2876,27 +2790,13 @@ void FrameGraph::execute()
 
 void FrameGraph::execute(const CompiledFrameGraph& compiled)
 {
-    executeNative(compiled, nullptr, nullptr);
-}
-
-void FrameGraph::executeConformance(
-    rhi::OriginalConformanceClearExecution& execution, TextureHandle target)
-{
-    auto compiled = compile();
-    executeNative(compiled, &execution, &texture(target));
-    executedCompiledGraph_ = nullptr;
-    reuseCompiledTrace_ = false;
-}
-
-void FrameGraph::executeNative(const CompiledFrameGraph& compiled,
-    rhi::OriginalConformanceClearExecution* conformance,
-    rhi::GpuTexture* target)
-{
     lastExecutionSubmitted_ = false;
     if (orderedExecution_)
         throw core::DiagnosticError("RG-ORDERED-ISSUER-ENTRY-REQUIRED");
     if (const auto* id = compiledRetirementExecutionDiagnostic(compiled))
         throw core::DiagnosticError(id);
+    if (const auto state = device_.availability(); !state.active())
+        throw core::DiagnosticError(state.diagnosticId);
     validateSubmissionObservers(compiled);
     const bool cpuDiag = std::getenv("ARP_FRAME_GRAPH_CPU_DIAG") != nullptr;
     const bool retirementDiag = std::getenv("ARP_FRAME_GRAPH_RETIREMENT_DIAG") != nullptr;
@@ -2924,10 +2824,7 @@ void FrameGraph::executeNative(const CompiledFrameGraph& compiled,
     prepareSubpassInputViews();
     const auto viewsPrepared = std::chrono::steady_clock::now();
     FrameGraphExecutor executor(*this);
-    if (conformance)
-        executor.executeConformance(compiled, *conformance, *target);
-    else
-        executor.execute(compiled);
+    executor.execute(compiled);
     const auto executed = std::chrono::steady_clock::now();
     hasExecutedCompiledGraph_ = true;
     executedCompiledGraph_ = &compiled;
@@ -3006,7 +2903,7 @@ void FrameGraph::prepareSubpassInputViews()
         }
 
         const auto range = rhi::defaultTextureSubresourceRange(record.desc);
-        auto view = device_.createTextureView(*sourceTexture,
+        auto textureCreation0 = device_.createTextureView(*sourceTexture,
             {
                 record.desc.label + std::pmr::string("SubpassInputView"),
                 record.desc.format,
@@ -3018,7 +2915,9 @@ void FrameGraph::prepareSubpassInputViews()
                 range.arrayLayerCount,
                 range.aspect,
             });
-        if (!view || view->textureId() != sourceTexture->id()) {
+        textureCreation0.status().requireSuccess();
+        auto view = std::move(textureCreation0).takeValue();
+        if (view->textureId() != sourceTexture->id()) {
             throw std::runtime_error(arp::core::toStdString(
                 std::pmr::string("subpass input attachment view identity validation failed: ")
                 + record.desc.label));
@@ -3118,7 +3017,10 @@ void FrameGraph::allocateTransientTextures(const CompiledFrameGraph& compiled)
         // path. Capability-gated Metal placement uses its native requirements;
         // WebGPU and any Metal device without the native contract stay on the
         // non-aliasing allocation path.
-        const auto placement = device_.queryTexturePlacementRequirements(record.desc);
+        auto placementQuery = device_.queryTexturePlacementRequirements(record.desc);
+        if (!placementQuery)
+            throw core::DiagnosticError("RG-TEXTURE-PLACEMENT-REQUIREMENTS-UNAVAILABLE");
+        const auto placement = std::move(placementQuery).takeValue();
         if (!placement.sizeBytes || !core::isPowerOfTwoUnsigned(placement.alignmentBytes))
             throw core::DiagnosticError("RG-TEXTURE-PLACEMENT-REQUIREMENTS-UNAVAILABLE");
         TransientTextureSizeInfo info;
@@ -3192,9 +3094,9 @@ void FrameGraph::allocateTransientTextures(const CompiledFrameGraph& compiled)
         if (physAlloc.sizeBytes == 0 || physAlloc.alignmentBytes == 0) {
             throw std::runtime_error("RG-ALIAS-ALLOCATION-METADATA-INVALID");
         }
-        auto heap = device_.createMemoryHeap(
+        auto heapCreation = device_.createMemoryHeap(
             physAlloc.sizeBytes, physAlloc.alignmentBytes, rhi::MemoryUsage::Transient);
-        if (!heap) {
+        if (!heapCreation) {
             throw std::runtime_error(arp::core::toStdString(
                 std::pmr::string("RG-ALIAS-HEAP-CREATE-FAILED: group=")
                 + std::pmr::string(std::to_string(physAlloc.aliasGroup))
@@ -3202,8 +3104,9 @@ void FrameGraph::allocateTransientTextures(const CompiledFrameGraph& compiled)
                 + std::pmr::string(" alignment=")
                 + std::pmr::string(std::to_string(physAlloc.alignmentBytes))
                 + std::pmr::string(" diagnostic=")
-                + std::pmr::string(device_.lastMemoryHeapCreationDiagnostic())));
+                + std::pmr::string(heapCreation.status().diagnosticId())));
         }
+        auto heap = std::move(heapCreation).takeValue();
         heapByGroup[physAlloc.aliasGroup] = heap.get();
         aliasGroup.heaps.push_back(std::move(heap));
     }
@@ -3232,12 +3135,17 @@ void FrameGraph::allocateTransientTextures(const CompiledFrameGraph& compiled)
 
             auto backendDesc = record->desc;
             backendDesc.initialState = rhi::ResourceState::Undefined;
-            auto texture = device_.createPlacedTexture(backendDesc, *heap, member.offsetBytes);
-            if (!texture) {
-                throw std::runtime_error(arp::core::toStdString(
-                    std::pmr::string("RG-ALIAS-PLACED-TEXTURE-CREATE-FAILED: ")
-                    + record->desc.label));
+            auto textureCreation1 =
+                device_.createPlacedTexture(backendDesc, *heap, member.offsetBytes);
+            if (!textureCreation1) {
+                core::pmr::String diagnostic{
+                    "RG-ALIAS-PLACED-TEXTURE-CREATE-FAILED: ", &core::defaultCpuMemoryResource()};
+                diagnostic += textureCreation1.status().diagnosticId();
+                diagnostic += " resource=";
+                diagnostic += record->desc.label;
+                throw core::DiagnosticError(diagnostic);
             }
+            auto texture = std::move(textureCreation1).takeValue();
             record->texture = std::move(texture);
             record->placed = true;
             aliasGroup.textures.push_back(std::move(record->texture));
@@ -3729,9 +3637,10 @@ void FrameGraph::replayPassBarriers(rhi::CommandEncoder& commands,
             static_cast<std::uint32_t>(handoff.queue),
             false,
         });
-        if (!transitioned.success) {
-            throw std::runtime_error(arp::core::toStdString(
-                std::pmr::string("RG-ALIAS-HANDOFF-FAILED: ") + transitioned.diagnostics));
+        if (!transitioned.ok()) {
+            throw std::runtime_error(
+                arp::core::toStdString(std::pmr::string("RG-ALIAS-HANDOFF-FAILED: ")
+                    + transitioned.status().diagnosticId()));
         }
     }
     for (const auto& batch : compiled.passBarrierBatches()) {
@@ -3810,13 +3719,14 @@ void FrameGraph::replayPassBarriers(rhi::CommandEncoder& commands,
                               barrier.dstStage,
                               runtimeSourceAccess,
                               barrier.dstAccess});
-                if (!transitioned.success) {
-                    throw std::runtime_error(arp::core::toStdString(
-                        std::pmr::string("RG-BARRIER-TRANSITION-FAILED: ")
-                        + transitioned.diagnostics + " resource=" + target.desc().label + " pass="
-                        + barrier.passName + " expected=" + resourceStateName(runtimeBefore)
-                        + " actual=" + resourceStateName(target.state())
-                        + " requested=" + resourceStateName(barrier.after)));
+                if (!transitioned.ok()) {
+                    throw std::runtime_error(
+                        arp::core::toStdString(std::pmr::string("RG-BARRIER-TRANSITION-FAILED: ")
+                            + transitioned.status().diagnosticId()
+                            + " resource=" + target.desc().label + " pass=" + barrier.passName
+                            + " expected=" + resourceStateName(runtimeBefore)
+                            + " actual=" + resourceStateName(target.state())
+                            + " requested=" + resourceStateName(barrier.after)));
                 }
             } else {
                 auto& target = buffer(BufferHandle{barrier.handleId});
@@ -3880,13 +3790,14 @@ void FrameGraph::replayPassBarriers(rhi::CommandEncoder& commands,
                               barrier.dstStage,
                               runtimeSourceAccess,
                               barrier.dstAccess});
-                if (!transitioned.success) {
-                    throw std::runtime_error(arp::core::toStdString(
-                        std::pmr::string("RG-BARRIER-TRANSITION-FAILED: ")
-                        + transitioned.diagnostics + " resource=" + target.desc().label + " pass="
-                        + barrier.passName + " expected=" + resourceStateName(runtimeBefore)
-                        + " actual=" + resourceStateName(target.state())
-                        + " requested=" + resourceStateName(barrier.after)));
+                if (!transitioned.ok()) {
+                    throw std::runtime_error(
+                        arp::core::toStdString(std::pmr::string("RG-BARRIER-TRANSITION-FAILED: ")
+                            + transitioned.status().diagnosticId()
+                            + " resource=" + target.desc().label + " pass=" + barrier.passName
+                            + " expected=" + resourceStateName(runtimeBefore)
+                            + " actual=" + resourceStateName(target.state())
+                            + " requested=" + resourceStateName(barrier.after)));
                 }
             }
         }

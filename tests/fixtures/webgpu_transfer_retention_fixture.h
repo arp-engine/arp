@@ -3,7 +3,9 @@
 #include "cpu_quota_factory_fixture.h"
 #include "rhi/backends/webgpu/webgpu_staging_upload_pool.h"
 #include "rhi/backends/webgpu/webgpu_transfer_retention.h"
-#include "rhi/frontend/transfer_validation.h"
+#include "rhi/frontend/device/device_runtime.h"
+#include "rhi/semantics/transfer_validation.h"
+#include "webgpu_original_device_fixture.h"
 
 #include <cassert>
 #include <cstdio>
@@ -107,6 +109,13 @@ public:
         wgpuDeviceRelease(device);
         assert(limits.minUniformBufferOffsetAlignment
             && limits.maxUniformBufferBindingSize <= UINT32_MAX);
+        auto issuer = createWebGpuRhiDevice(
+            WebGpuOriginalDeviceFixture::describe("generic transfer admission",
+                16u,
+                limits.minUniformBufferOffsetAlignment,
+                pixels.size()))
+                          .takeValue();
+        assert(issuer);
         const auto contract = semantics::nativeBackendCapabilityContract(Backend::WebGPU);
         for (bool immediate : {false, true}) {
             auto pool = core::makeShared<WebGpuRhiStagingUploadPool>(WebGpuRhiStagingUploadPoolDesc{
@@ -117,30 +126,29 @@ public:
                 {true, true},
                 stats,
                 contract,
+                issuer->capabilities().prototypeCommandBatch,
                 limits.minUniformBufferOffsetAlignment,
                 static_cast<std::uint32_t>(limits.maxUniformBufferBindingSize),
                 limits.minUniformBufferOffsetAlignment,
-                false,
-                pool);
+                pool)
+                               .takeValue();
             assert(encoder);
-            const auto before = encoder->lastValidation().recordedCommandCount;
+            DeviceRuntime::bindRecording(*encoder, *issuer);
+            const auto before = encoder->recordedCommandCount();
             auto pass = encoder->beginTransferPass({"immediate upload contract"});
             // Unproven generic uploads now reject at pass admission, before
             // exposing a wrapper or touching either declared staging policy.
             assert(!pass);
-            const auto rejected = encoder->lastValidation();
             const auto ledger = pool->stats();
-            assert(!ledger.liveBytes && !ledger.liveSliceCount
-                && !ledger.liveImmediateQueueWriteBytes);
+            assert(!ledger.liveBytes && !ledger.liveWriteCount);
             assert(texture->state() == ResourceState::CopyDst
                 && allocator.memoryStats().allocatedBytes == 16u);
             assert(!stats->nativeQueueSubmitCount);
-            assert(
-                !rejected.success && rejected.diagnostics == webGpuGenericRecordingUsageDiagnostic);
-            assert(rejected.recordedCommandCount == before
+            assert(!pass.status()
+                && pass.status().diagnosticIdView() == webGpuGenericRecordingUsageDiagnostic);
+            assert(encoder->recordedCommandCount() == before
                 && !stats->nativeBufferToTextureCopyRecordCount);
-            assert(!ledger.immediateQueueWriteCount && !ledger.peakBytes
-                && !ledger.peakImmediateQueueWriteBytes);
+            assert(!ledger.writeCount && !ledger.peakBytes);
         }
         std::puts("BINDLESS_RHI_GENERIC_TEXTURE_UPLOAD_ADMISSION_OK");
     }
@@ -168,7 +176,8 @@ public:
             {textureDesc.label, estimateWebGpuRhiTextureBytes(textureDesc), textureDesc.memory});
         assert(bufferAllocation.success && textureAllocation.success);
         auto buffer = createWebGpuRhiBuffer(
-            allocateGpuResourceId(), bufferDesc, bufferAllocation, {true, true}, registry);
+            allocateGpuResourceId(), bufferDesc, bufferAllocation, {true, true}, registry)
+                          .takeValue();
         auto texture = createWebGpuRhiTexture(
             allocateGpuResourceId(), textureDesc, textureAllocation, {true, true}, registry);
         assert(buffer && texture);

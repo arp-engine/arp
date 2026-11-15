@@ -5,7 +5,8 @@
 #include "renderer/volumetric_cloud/cloud_prepared_pipelines.h"
 #include "renderer/volumetric_cloud/cloud_quality.h"
 #include "rhi/backends/null/null_backend.h"
-#include "rhi/backends/null/null_hidden_frame_smoke.h"
+#include "tests/fixtures/generated_shader_package_fixture.h"
+#include "tests/fixtures/null_hidden_frame_fixture.h"
 
 #include <cassert>
 #include <cmath>
@@ -399,8 +400,9 @@ int main(int argc, char**)
         // lifecycle. Cloud GPU execution is introduced and tested in P3.
         auto device = rhi::createNullDevice();
         assert(device);
-        const auto report = rhi::NullHiddenFrameSmokeRunner(*device).run(
-            {"Cloud.Contract.HiddenFrame", {64, 64}, rhi::TextureFormat::Bgra8Unorm, 2u});
+        const auto package = rhi::test::GeneratedShaderPackageFixture::nullHiddenFrame();
+        const auto report = arp::test::NullHiddenFrameFixture(*device).run(
+            {"Cloud.Contract.HiddenFrame", {64, 64}, rhi::TextureFormat::Bgra8Unorm, 2u, &package});
         if (!report.success)
             std::cerr << report.diagnostics << '\n';
         assert(report.success && report.submittedFrameCount == 2u);

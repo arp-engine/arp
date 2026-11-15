@@ -170,7 +170,7 @@ int main()
     desc.memoryBudgetBytes = 1024u * 1024u;
     desc.uploadStagingPageSizeBytes = 4096u;
     desc.uploadStagingMaxPageCount = 1u;
-    auto metalDevice = arp::rhi_metal::createMetalRhiDevice(desc);
+    auto metalDevice = arp::rhi_metal::createMetalRhiDevice(desc).takeValue();
     assert(metalDevice);
     arp::tests::verifySampledDepthDescriptors(*metalDevice);
     std::puts("SampledDepthView/1 native Metal resources: PASS");

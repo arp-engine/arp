@@ -5,17 +5,425 @@
 #include "renderer/render_graph/frame_graph_resource_pool.h"
 #include "renderer/render_graph/frame_graph_uniform_ring_buffer.h"
 #include "renderer/render_graph/render_graph.h"
-#include "renderer/render_graph/rhi_frame_plan.h"
 #include "rhi/backends/null/null_backend.h"
-#include "rhi/backends/null/null_hidden_frame_smoke.h"
-#include "rhi/frontend/resource_access_usage.h"
+#include "rhi/frontend/resource/resource_access_usage.h"
 #include "rhi/gpu_descriptors.h"
+#include "tests/fixtures/frame_graph_rhi_execution_fixture.h"
+#include "tests/fixtures/null_hidden_frame_fixture.h"
+#include "tests/fixtures/validator_completion.h"
 
 #include <cassert>
 #include <iostream>
+#include <optional>
 #include <stdexcept>
+#include <string_view>
 
 namespace {
+
+void test_graph_budget_covers_opaque_callback_dependencies()
+{
+    using namespace arp;
+    auto device = rhi::createNullDevice();
+    render_graph::FrameGraph graph(*device);
+    const rhi::BufferDesc desc{"Graph.Budget.Declared",
+        64u,
+        rhi::ResourceUsage::CopyDst,
+        rhi::MemoryUsage::GpuOnly,
+        rhi::ResourceState::Undefined};
+    const auto declared = graph.createBuffer(desc);
+    auto hiddenDesc = desc;
+    hiddenDesc.label = "Graph.Budget.CallbackOwned";
+    auto callbackOwned = device->createBuffer(hiddenDesc).takeValue();
+    unsigned callbacks = 0u;
+    graph.addPass("Graph.Budget.Callback")
+        .kind(render_graph::PassKind::Copy)
+        .write(declared, rhi::ResourceState::CopyDst)
+        .externalSideEffects()
+        .execute([&](render_graph::RenderContext& context) {
+            ++callbacks;
+            context.commands()
+                .transition(
+                    *callbackOwned, rhi::ResourceState::Undefined, rhi::ResourceState::CopyDst)
+                .status()
+                .requireSuccess();
+        });
+    rhi::CommandEncoderDesc recording{"Graph.Budget.Callback"};
+    recording.maxVertexBufferSlots = 0u;
+    recording.maxDescriptorStorageBytes = 0u;
+    recording.maxResourceOwners = 2u;       // The graph buffer and opaque callback's buffer.
+    recording.maxRecordedCommandCount = 1u; // Only the graph barrier fits.
+    const auto submissions = device->queue().submitCount();
+    const auto rejects = [&](const char* diagnostic) {
+        graph.setCommandEncoderDesc(recording);
+        bool refused = false;
+        try {
+            graph.execute();
+        } catch (const core::DiagnosticError& error) {
+            refused = std::string_view(error.what()) == diagnostic;
+        }
+        assert(refused && !graph.lastExecutionSubmitted());
+        assert(device->queue().submitCount() == submissions);
+        assert(graph.buffer(declared).state() == rhi::ResourceState::Undefined);
+        assert(callbackOwned->state() == rhi::ResourceState::Undefined);
+    };
+    rejects("RHI-RECORDING-COMMAND-CAPACITY");
+    recording.maxRecordedCommandCount = 2u;
+    recording.maxResourceOwners = 1u;
+    rejects("RHI-RECORDING-RESOURCE-OWNER-CAPACITY");
+    assert(callbacks == 2u);
+    recording.maxResourceOwners = 2u;
+    graph.setCommandEncoderDesc(recording);
+    graph.execute();
+    assert(callbacks == 3u && graph.lastExecutionSubmitted());
+    assert(device->queue().submitCount() == submissions + 1u);
+    assert(graph.buffer(declared).state() == rhi::ResourceState::CopyDst);
+    assert(callbackOwned->state() == rhi::ResourceState::CopyDst);
+}
+
+void test_factory_failure_custody_and_retry()
+{
+    using namespace arp;
+    auto inner = rhi::createNullDevice();
+    tests::CapabilityOverrideDevice device(*inner, nullptr);
+    {
+        const auto before = inner->memoryStats();
+        const auto attempts = device.bufferCreateAttempts();
+        device.failObjectCreation("FrameGraphUniformRingSlot1");
+        bool refused = false;
+        try {
+            render_graph::FrameGraphUniformRingBuffer ring(device, 3u, 256u);
+        } catch (const core::DiagnosticError& error) {
+            refused = std::string_view(error.what()) == "TEST-OBJECT-CREATE-FAILED";
+        }
+        assert(refused && device.objectCreationsAfterFailure() == 0u);
+        assert(device.bufferCreateAttempts() - attempts == 2u);
+        assert(inner->memoryStats().allocatedBytes == before.allocatedBytes
+            && inner->memoryStats().liveResourceCount == before.liveResourceCount);
+        device.failObjectCreation({});
+        render_graph::FrameGraphUniformRingBuffer ring(device, 3u, 256u);
+        assert(ring.allocate(2u, 16u).buffer);
+    }
+    {
+        render_graph::FrameGraphResourcePool pool(device);
+        rhi::TextureDesc texture;
+        texture.label = "Graph.FactoryTexture";
+        texture.extent = {4u, 4u, 1u};
+        texture.format = rhi::TextureFormat::Rgba8Unorm;
+        texture.usage = rhi::TextureUsage::Sampled;
+        const rhi::BufferDesc buffer{"Graph.FactoryBuffer",
+            64u,
+            rhi::ResourceUsage::CopySrc,
+            rhi::MemoryUsage::CpuToGpu,
+            rhi::ResourceState::Undefined};
+        for (const bool isTexture : {false, true}) {
+            const auto before = inner->memoryStats();
+            const auto misses = isTexture ? pool.missCount() : pool.bufferMissCount();
+            device.failObjectCreation(isTexture ? "Graph.FactoryTexture" : "Graph.FactoryBuffer");
+            bool refused = false;
+            try {
+                if (isTexture)
+                    (void)pool.acquireTexture(texture);
+                else
+                    (void)pool.acquireBuffer(buffer);
+            } catch (const std::exception& error) {
+                refused = std::string_view(error.what()).find("TEST-OBJECT-CREATE-FAILED")
+                    != std::string_view::npos;
+            }
+            assert(refused && device.objectCreationsAfterFailure() == 0u);
+            assert((isTexture ? pool.missCount() : pool.bufferMissCount()) == misses);
+            assert(inner->memoryStats().allocatedBytes == before.allocatedBytes
+                && inner->memoryStats().liveResourceCount == before.liveResourceCount);
+            device.failObjectCreation({});
+            if (isTexture)
+                assert(pool.acquireTexture(texture));
+            else
+                assert(pool.acquireBuffer(buffer));
+        }
+    }
+    render_graph::FrameGraph graph(device);
+    unsigned callbacks = 0u;
+    graph.addPass("Graph.FactoryEncoder")
+        .externalSideEffects()
+        .execute([&](render_graph::RenderContext&) {
+            ++callbacks;
+        });
+    const auto compiled = graph.compile();
+    render_graph::FrameGraphRhiCommandExecutor executor({2u, 16u, 16u, 16u});
+    const auto submissions = inner->queue().submitCount();
+    device.failCommandEncoderCreation(true);
+    const auto report = executor.execute(compiled, 0u, device);
+    assert(!report.success && report.diagnostics == "TEST-COMMAND-ENCODER-CREATE");
+    assert(!report.commandBufferCount && !report.executedPassCount);
+    bool refused = false;
+    try {
+        graph.execute(compiled);
+    } catch (const core::DiagnosticError& error) {
+        refused = std::string_view(error.what()) == "TEST-COMMAND-ENCODER-CREATE";
+    }
+    assert(refused && callbacks == 0u && inner->queue().submitCount() == submissions);
+    device.failCommandEncoderCreation(false);
+    graph.execute(compiled);
+    assert(callbacks == 1u && inner->queue().submitCount() > submissions);
+}
+
+void test_active_recording_failure_stops_and_retries()
+{
+    using namespace arp;
+    using Point = tests::CommandRecordFailure::Point;
+    auto inner = rhi::createNullDevice();
+    tests::CapabilityOverrideDevice device(*inner, nullptr);
+    render_graph::FrameGraph graph(device);
+    graph.addPass("Graph.FailCompute")
+        .kind(render_graph::PassKind::Compute)
+        .externalSideEffects()
+        .execute([](render_graph::RenderContext&) {});
+    const auto compiled = graph.compile();
+    render_graph::FrameGraphRhiCommandExecutor executor({2u, 16u, 16u, 16u});
+    for (const auto point : {Point::Begin, Point::End}) {
+        device.failComputeRecording("Graph.FailCompute", point);
+        const auto submissions = inner->queue().submitCount();
+        const auto refused = executor.execute(compiled, 0u, device);
+        assert(!refused.success && refused.diagnostics == "TEST-COMPUTE-RECORD-FIRST-FAILURE");
+        assert(device.computeRecordingFailureStats().targetMatched
+            && device.computeRecordingFailureStats().failed);
+        assert(device.computeRecordingFailureStats().attempts == (point == Point::Begin ? 1u : 2u));
+        assert(!refused.commandBufferCount && inner->queue().submitCount() == submissions);
+        device.clearComputeRecordingFailure();
+        assert(executor.execute(compiled, 0u, device).success);
+    }
+}
+
+void test_active_render_pass_failure_preserves_diagnostic(bool subpasses)
+{
+    using namespace arp;
+    using Point = tests::CommandRecordFailure::Point;
+    auto inner = rhi::createNullDevice();
+    tests::CapabilityOverrideDevice device(*inner, nullptr);
+    render_graph::FrameGraph graph(device);
+    graph.setPassCullingEnabled(false);
+    rhi::CommandEncoderDesc budget{"Graph.PassDiagnostic"};
+    budget.maxVertexBufferSlots = 0u;
+    budget.maxDescriptorStorageBytes = 0u;
+    budget.maxResourceOwners = 1u;
+    // One attachment transition, begin/end and optional nextSubpass.
+    budget.maxRecordedCommandCount = subpasses ? 4u : 3u;
+    graph.setCommandEncoderDesc(budget);
+    const auto color = graph.createTexture({"Graph.PassDiagnostic.Color",
+        {4u, 4u, 1u},
+        rhi::TextureFormat::Rgba8Unorm,
+        rhi::TextureUsage::RenderAttachment,
+        rhi::MemoryUsage::GpuOnly,
+        rhi::ResourceState::Undefined});
+    unsigned callbacks = 0u, laterCallbacks = 0u;
+    const auto callback = [&](render_graph::RenderPassContext&) {
+        ++callbacks;
+    };
+    if (subpasses) {
+        auto& group = graph.addSubpassGraph("Graph.PassDiagnostic");
+        const auto target = group.attachment(color,
+            rhi::ResourceState::ColorAttachment,
+            render_graph::AttachmentRole::ColorAttachment);
+        group.subpass("First")
+            .writeAttachment(target, rhi::LoadOp::Clear, rhi::StoreOp::Store)
+            .executeRenderPass(callback);
+        group.subpass("Second")
+            .writeAttachment(target, rhi::LoadOp::Load, rhi::StoreOp::Store)
+            .executeRenderPass(callback);
+    } else {
+        graph.addPass("Graph.PassDiagnostic")
+            .writeAttachment(
+                color, rhi::ResourceState::ColorAttachment, rhi::LoadOp::Clear, rhi::StoreOp::Store)
+            .executeRenderPass(callback);
+    }
+    graph.addPass("Graph.PassDiagnostic.Later")
+        .externalSideEffects()
+        .execute([&](render_graph::RenderContext&) {
+            ++laterCallbacks;
+        });
+    const auto compiled = graph.compile();
+    for (const auto point : {Point::RenderBegin, Point::RenderEnd}) {
+        callbacks = laterCallbacks = 0u;
+        device.failComputeRecording("Graph.PassDiagnostic", point);
+        const auto submissions = inner->queue().submitCount();
+        const auto before = graph.texture(color).state();
+        bool refused = false;
+        try {
+            graph.execute(compiled);
+        } catch (const core::DiagnosticError& error) {
+            refused = std::string_view(error.what()) == "TEST-GRAPHICS-RECORD-FIRST-FAILURE";
+        }
+        assert(refused && !graph.lastExecutionSubmitted());
+        assert(device.computeRecordingFailureStats().failed
+            && device.computeRecordingFailureStats().targetMatched);
+        assert(inner->queue().submitCount() == submissions && laterCallbacks == 0u);
+        assert(callbacks == (point == Point::RenderBegin ? 0u : subpasses ? 2u : 1u));
+        assert(graph.texture(color).state() == before);
+        device.clearComputeRecordingFailure();
+        callbacks = 0u;
+        graph.execute(compiled);
+        assert(graph.lastExecutionSubmitted() && inner->queue().submitCount() == submissions + 1u);
+        assert(callbacks == (subpasses ? 2u : 1u) && laterCallbacks == 1u);
+    }
+}
+
+void test_active_barrier_failure_stops_before_later_resource()
+{
+    using namespace arp;
+    auto device = rhi::createNullDevice();
+    render_graph::FrameGraph graph(*device);
+    const auto first = graph.createBuffer({"Graph.BarrierFirst",
+        64u,
+        rhi::ResourceUsage::CopyDst,
+        rhi::MemoryUsage::GpuOnly,
+        rhi::ResourceState::Undefined});
+    const auto second = graph.createBuffer({"Graph.BarrierSecond",
+        64u,
+        rhi::ResourceUsage::CopyDst,
+        rhi::MemoryUsage::GpuOnly,
+        rhi::ResourceState::Undefined});
+    graph.addPass("Graph.FailBarrier")
+        .write(first, rhi::ResourceState::CopyDst)
+        .write(second, rhi::ResourceState::CopyDst)
+        .externalSideEffects()
+        .execute([](render_graph::RenderContext&) {});
+    const auto compiled = graph.compile();
+    assert(compiled.barrierPlan().size() == 2u);
+    const auto missing = compiled.barrierPlan().front().handleId;
+    const auto later = missing == first.id ? second : first;
+    render_graph::FrameGraphRhiShaderPackageCatalog resources;
+    resources.resources.push_back({later.id, nullptr, &graph.buffer(later)});
+    render_graph::FrameGraphRhiCommandExecutor executor({2u, 16u, 16u, 16u, nullptr, &resources});
+    const auto submissions = device->queue().submitCount();
+    const auto refused = executor.execute(compiled, 0u, *device);
+    assert(!refused.success && refused.diagnostics == "RHI-RG-BARRIER-BUFFER-MISSING");
+    assert(
+        !refused.barrierEmissionCount && !refused.commandBufferCount && !refused.executedPassCount);
+    assert(device->queue().submitCount() == submissions);
+    assert(graph.buffer(later).state() == rhi::ResourceState::Undefined);
+    const auto absent = missing == first.id ? first : second;
+    resources.resources.push_back({absent.id, nullptr, &graph.buffer(absent)});
+    const auto retried = executor.execute(compiled, 0u, *device);
+    assert(retried.success && retried.barrierEmissionCount == 2u);
+    assert(graph.buffer(first).state() == rhi::ResourceState::CopyDst
+        && graph.buffer(second).state() == rhi::ResourceState::CopyDst);
+}
+
+void test_native_timing_payload_failure_prevents_submit()
+{
+    using namespace arp;
+    auto device = rhi::createNullDevice();
+    render_graph::FrameGraph graph(*device);
+    graph.addPass("TimingPayloadFailure")
+        .externalSideEffects()
+        .execute([](render_graph::RenderContext&) {});
+    const auto compiled = graph.compile();
+    // This is a negative payload test: the validator must never make an
+    // explicitly requested native plan succeed by dropping its query pool.
+    const auto timing = rhi::semantics::lowerGpuTimingScopes(
+        rhi::Backend::Vulkan, true, {{1u, "TimingPayloadFailure", true}});
+    assert(rhi::semantics::gpuTimingPlanValid(timing));
+    assert(timing.outcome == rhi::semantics::GpuTimingLoweringOutcome::Native);
+    // RhiFramePlanBuilder requires at least two logical slots. Reach query
+    // admission with a valid frame plan rather than failing slot validation.
+    render_graph::FrameGraphRhiCommandExecutor executor({2u, 16u, 16u, 16u, &timing});
+    const auto submissions = device->queue().submitCount();
+    const auto report = executor.execute(compiled, 0u, *device);
+    assert(report.diagnosticsReport.success);
+    assert(!report.success && report.diagnostics == "RHI-NULL-QUERY-UNAVAILABLE");
+    assert(!report.gpuTimingWriteCount && !report.executedPassCount);
+    assert(!report.commandBufferCount && device->queue().submitCount() == submissions);
+}
+
+void test_timing_observation_failure_prevents_recording()
+{
+    using namespace arp;
+
+    // Validator-only negative payload. It cannot record or submit native queries.
+    class ObservationDevice final : public tests::CapabilityOverrideDevice {
+    public:
+        explicit ObservationDevice(rhi::GpuDevice& inner) : CapabilityOverrideDevice(inner, nullptr)
+        {}
+
+    private:
+        class FailedQuery final : public rhi::QueryPool {
+        public:
+            std::uint32_t count() const override { return 2u; }
+
+            rhi::QueryType type() const override { return rhi::QueryType::Timestamp; }
+
+        private:
+            rhi::Result<rhi::QueryExecutionStatus> executeStatusObservation() const override
+            {
+                return rhi::Result<rhi::QueryExecutionStatus>::failure(
+                    "RHI-TEST-OBSERVATION-FAILED");
+            }
+        };
+
+        rhi::Result<core::UniquePtr<rhi::QueryPool>> executeQueryPoolCreation(
+            const rhi::QueryPoolDesc&) override
+        {
+            return rhi::Result<core::UniquePtr<rhi::QueryPool>>::success(
+                core::makeUnique<FailedQuery>());
+        }
+    };
+
+    auto inner = rhi::createNullDevice();
+    ObservationDevice device(*inner);
+    render_graph::FrameGraph graph(device);
+    graph.addPass("ObservationFailure")
+        .externalSideEffects()
+        .execute([](render_graph::RenderContext&) {});
+    const auto compiled = graph.compile();
+    const auto timing = rhi::semantics::lowerGpuTimingScopes(
+        rhi::Backend::Vulkan, true, {{1u, "ObservationFailure", true}});
+    assert(rhi::semantics::gpuTimingPlanValid(timing));
+    render_graph::FrameGraphRhiCommandExecutor executor({2u, 16u, 16u, 16u, &timing});
+    const auto before = device.queue().submitCount();
+    const auto report = executor.execute(compiled, 0u, device);
+    assert(report.diagnosticsReport.success && !report.success);
+    assert(report.diagnostics == "RHI-TEST-OBSERVATION-FAILED");
+    assert(!report.executedPassCount && !report.gpuTimingWriteCount && !report.commandBufferCount);
+    assert(device.queue().submitCount() == before);
+}
+
+void test_single_queue_report_retains_acceptance()
+{
+    using namespace arp;
+    for (bool accepted : {false, true}) {
+        auto inner = rhi::createNullDevice();
+        tests::CapabilityOverrideDevice device(*inner, nullptr);
+        tests::SubmissionOutcomeQueue queue(inner->queue());
+        queue.reject = !accepted;
+        queue.failAfterAcceptance = accepted;
+        device.overrideQueue(&queue);
+        render_graph::FrameGraph graph(device);
+        const auto buffer = graph.createBuffer({"SingleQueueReport.State",
+            64u,
+            rhi::ResourceUsage::CopyDst,
+            rhi::MemoryUsage::GpuOnly,
+            rhi::ResourceState::Undefined});
+        graph.addPass("SingleQueueReport")
+            .write(buffer, rhi::ResourceState::CopyDst)
+            .externalSideEffects()
+            .execute([](render_graph::RenderContext&) {});
+        const auto compiled = graph.compile();
+        render_graph::FrameGraphRhiShaderPackageCatalog resources;
+        resources.resources.push_back({buffer.id, nullptr, &graph.buffer(buffer)});
+        render_graph::FrameGraphRhiCommandExecutor executor(
+            {2u, 16u, 16u, 16u, nullptr, &resources});
+        const auto report = executor.execute(compiled, 0u, device);
+        assert(report.diagnosticsReport.success && !report.success);
+        assert(report.commandBufferCount == (accepted ? 1u : 0u));
+        assert(report.recordedThroughRhiCommandEncoder == accepted);
+        assert(report.barrierEmissionCount == 1u);
+        assert(graph.buffer(buffer).state()
+            == (accepted ? rhi::ResourceState::CopyDst : rhi::ResourceState::Undefined));
+        assert(report.submittedCommandCount > 0u || !accepted);
+        assert(queue.submitCount() == (accepted ? 1u : 0u));
+        assert(report.diagnostics
+            == (accepted ? "test-post-submit-report-failed" : "test-submit-rejected"));
+    }
+}
 
 void test_whole_packed_depth_stencil_graph()
 {
@@ -56,15 +464,18 @@ public:
         const arp::rhi::BindlessAccessDeclarations& declarations) override
     {
         if (!declarations.valid())
-            return {false, "TEST-ACCESS-DECLARATIONS-INVALID", 0u};
+            return arp::rhi::CommandValidationResult::failure(
+                "TEST-ACCESS-DECLARATIONS-INVALID", 0u);
         accesses.clear();
         for (std::size_t index = 0; index < declarations.size(); ++index) {
             arp::rhi::BindlessResourceAccess access;
             if (!declarations.read(index, access))
-                return {false, "TEST-ACCESS-DECLARATION-READ-FAILED", 0u};
+                return arp::rhi::CommandValidationResult::failure(
+                    "TEST-ACCESS-DECLARATION-READ-FAILED", 0u);
             accesses.push_back(access);
         }
-        return {true, {}, static_cast<std::uint32_t>(accesses.size())};
+        return arp::rhi::CommandValidationResult::recorded(
+            static_cast<std::uint32_t>(accesses.size()));
     }
 
     std::vector<arp::rhi::BindlessResourceAccess> accesses;
@@ -80,23 +491,29 @@ void test_render_graph_forwards_precise_bindless_access_declarations()
     using namespace arp::rhi;
 
     auto device = createNullDevice();
-    auto texture = std::shared_ptr<GpuTexture>(device->createTexture({"BindlessGraph.Texture",
-        {32u, 32u, 1u},
-        TextureFormat::Rgba8Unorm,
-        TextureUsage::Sampled | TextureUsage::Storage,
-        MemoryUsage::GpuOnly,
-        ResourceState::Undefined,
-        4u}));
-    auto buffer = std::shared_ptr<GpuBuffer>(device->createBuffer({"BindlessGraph.Buffer",
-        128u,
-        ResourceUsage::StorageBuffer,
-        MemoryUsage::GpuOnly,
-        ResourceState::Undefined}));
-    auto readback = std::shared_ptr<GpuBuffer>(device->createBuffer({"BindlessGraph.Readback",
-        4u,
-        ResourceUsage::CopyDst,
-        MemoryUsage::GpuToCpu,
-        ResourceState::CopyDst}));
+    auto texture = std::shared_ptr<GpuTexture>(device
+            ->createTexture({"BindlessGraph.Texture",
+                {32u, 32u, 1u},
+                TextureFormat::Rgba8Unorm,
+                TextureUsage::Sampled | TextureUsage::Storage,
+                MemoryUsage::GpuOnly,
+                ResourceState::Undefined,
+                4u})
+            .takeValue());
+    auto buffer = std::shared_ptr<GpuBuffer>(device
+            ->createBuffer({"BindlessGraph.Buffer",
+                128u,
+                ResourceUsage::StorageBuffer,
+                MemoryUsage::GpuOnly,
+                ResourceState::Undefined})
+            .takeValue());
+    auto readback = std::shared_ptr<GpuBuffer>(device
+            ->createBuffer({"BindlessGraph.Readback",
+                4u,
+                ResourceUsage::CopyDst,
+                MemoryUsage::GpuToCpu,
+                ResourceState::CopyDst})
+            .takeValue());
     assert(texture && buffer && readback);
 
     FrameGraph graph(*device);
@@ -119,7 +536,7 @@ void test_render_graph_forwards_precise_bindless_access_declarations()
         .execute([&](RenderContext& context) {
             BindlessAccessCapture pass(context.commands().recordingIdentity());
             const auto result = context.bindSnapshot(pass, {}, {}, 0u);
-            assert(result.success);
+            assert(result.ok());
             captured = pass.accesses;
         });
     graph.execute();
@@ -155,16 +572,17 @@ public:
     explicit SubmissionObserver(arp::render_graph::FrameGraph& graph) : graph_(graph) {}
 
     void onSubmitted(arp::render_graph::PassSubmissionToken,
-        const std::shared_ptr<const arp::rhi::GpuFence>& completion) noexcept override
+        const std::shared_ptr<const arp::rhi::GpuCompletion>& completion) noexcept override
     {
         assert(graph_.lastExecutionSubmitted());
         assert(completion);
+        assert(graph_.submissionCompletion() == completion);
         lastCompletion = completion;
         ++commits;
     }
 
     unsigned commits = 0u;
-    std::shared_ptr<const arp::rhi::GpuFence> lastCompletion;
+    std::shared_ptr<const arp::rhi::GpuCompletion> lastCompletion;
 
 private:
     arp::render_graph::FrameGraph& graph_;
@@ -187,8 +605,8 @@ void test_submission_tokens_bind_the_original_graph()
                 : "TEST-STALE-RECEIPT";
         }
 
-        void onSubmitted(
-            Token token, const std::shared_ptr<const rhi::GpuFence>& completion) noexcept override
+        void onSubmitted(Token token,
+            const std::shared_ptr<const rhi::GpuCompletion>& completion) noexcept override
         {
             assert(validateSubmission(token) == nullptr);
             assert(completion);
@@ -361,11 +779,13 @@ void test_submission_observers_follow_acceptance_not_recording()
     bool failRecord = false;
     bool leavePassOpen = false;
     unsigned records = 0u;
-    auto stateBuffer = native->createBuffer({"SubmissionOutcome.State",
-        64u,
-        rhi::ResourceUsage::CopySrc | rhi::ResourceUsage::CopyDst,
-        rhi::MemoryUsage::GpuOnly,
-        rhi::ResourceState::Undefined});
+    auto stateBuffer = native
+                           ->createBuffer({"SubmissionOutcome.State",
+                               64u,
+                               rhi::ResourceUsage::CopySrc | rhi::ResourceUsage::CopyDst,
+                               rhi::MemoryUsage::GpuOnly,
+                               rhi::ResourceState::Undefined})
+                           .takeValue();
     assert(stateBuffer);
     const auto nextState = [](rhi::ResourceState before) {
         return before == rhi::ResourceState::CopyDst ? rhi::ResourceState::CopySrc
@@ -374,8 +794,9 @@ void test_submission_observers_follow_acceptance_not_recording()
     graph.addPass("History").externalSideEffects().onSubmitted(history).execute(
         [&](render_graph::RenderContext& context) {
             assert(!graph.lastExecutionSubmitted());
+            assert(!graph.submissionCompletion());
             const auto before = stateBuffer->state();
-            assert(context.commands().transition(*stateBuffer, before, nextState(before)).success);
+            assert(context.commands().transition(*stateBuffer, before, nextState(before)).ok());
             ++records;
         });
     graph.addPass("LaterFailure")
@@ -389,35 +810,41 @@ void test_submission_observers_follow_acceptance_not_recording()
             }
         });
     auto compiled = graph.compile();
-    const auto expectFailure = [&](const char* diagnostic, bool accepted) {
+    const auto expectFailure = [&](const char* diagnostic, bool accepted, bool rhiFailure = true) {
         const auto before = stateBuffer->state();
         bool failed = false;
         try {
             graph.execute(compiled);
+        } catch (const core::DiagnosticError& error) {
+            failed = rhiFailure && std::string_view(error.what()) == diagnostic;
         } catch (const std::runtime_error& error) {
-            failed = std::string_view(error.what()).find(diagnostic) != std::string_view::npos;
+            failed = !rhiFailure && std::string_view(error.what()) == diagnostic;
         }
         assert(failed && graph.lastExecutionSubmitted() == accepted);
+        assert(bool(graph.submissionCompletion()) == accepted);
+        if (accepted)
+            assert(graph.submissionCompletion() == history.lastCompletion);
         assert(stateBuffer->state() == (accepted ? nextState(before) : before));
     };
     failRecord = true;
-    expectFailure("test-record-failed", false);
+    expectFailure("test-record-failed", false, false);
     failRecord = false;
     leavePassOpen = true;
     expectFailure("command encoder finish rejected while active pass is open", false);
     leavePassOpen = false;
-    device.failFenceCreation(true);
-    expectFailure("RG-COMPLETION-FENCE-CREATE-FAILED", false);
-    device.failFenceCreation(false);
+    device.failCommandEncoderCreation(true);
+    expectFailure("TEST-COMMAND-ENCODER-CREATE", false);
+    device.failCommandEncoderCreation(false);
     queue.reject = true;
     expectFailure("test-submit-rejected", false);
-    assert(records == 4u && history.commits == 0u && queue.submitCount() == 0u);
+    assert(records == 3u && history.commits == 0u && queue.submitCount() == 0u);
     assert(!history.lastCompletion);
     queue.reject = false;
     graph.execute(compiled);
     assert(stateBuffer->state() == rhi::ResourceState::CopyDst);
     const auto firstCompletion = history.lastCompletion;
-    assert(firstCompletion && firstCompletion->isSignaled());
+    assert(firstCompletion && firstCompletion->completed());
+    assert(graph.submissionCompletion() == firstCompletion);
     graph.execute(compiled);
     assert(stateBuffer->state() == rhi::ResourceState::CopySrc);
     const auto secondCompletion = history.lastCompletion;
@@ -437,8 +864,9 @@ void test_submission_observers_follow_acceptance_not_recording()
     assert(history.lastCompletion == acceptedErrorCompletion);
     graph.reset();
     assert(!graph.lastExecutionSubmitted() && history.commits == 3u);
-    assert(firstCompletion->isSignaled() && secondCompletion->isSignaled()
-        && acceptedErrorCompletion->isSignaled());
+    assert(!graph.submissionCompletion());
+    assert(firstCompletion->completed() && secondCompletion->completed()
+        && acceptedErrorCompletion->completed());
     graph.setPassCullingEnabled(true);
     queue.reject = false;
     auto unused = graph.createTransientTexture({"CulledHistory",
@@ -538,7 +966,7 @@ void test_null_smoke_still_passes()
     auto device = createNullDevice();
     assert(device);
 
-    NullHiddenFrameSmokeRunner runner(*device);
+    arp::test::NullHiddenFrameFixture runner(*device);
     const auto shaderPackage = arp::rhi::test::GeneratedShaderPackageFixture::nullHiddenFrame();
     const auto report = runner.run({
         "Phase4Smoke",
@@ -735,13 +1163,13 @@ void test_descriptor_cache_reuses()
     arenaDesc.maxDescriptors = 64;
 
     // First acquire: cache miss, arena created.
-    auto* arena1 = cache.acquireDescriptorArena(arenaDesc);
+    auto* arena1 = cache.acquireDescriptorArena(arenaDesc).takeValue();
     assert(arena1 != nullptr);
     assert(cache.arenaMissCount() == 1u);
     assert(cache.arenaHitCount() == 0u);
 
     // Second acquire (same config): cache hit.
-    auto* arena2 = cache.acquireDescriptorArena(arenaDesc);
+    auto* arena2 = cache.acquireDescriptorArena(arenaDesc).takeValue();
     assert(arena2 != nullptr);
     assert(arena2 == arena1); // Same cached arena.
     assert(cache.arenaMissCount() == 1u);
@@ -773,7 +1201,7 @@ void test_fence_gated_recycle()
     assert(pool.missCount() == 1u);
     pool.configureForCompiledGraph(estimateTexturePlacementRequirements(desc).sizeBytes, 1u);
 
-    auto fence = device->createFence();
+    auto fence = arp::core::makeShared<arp::tests::ValidatorCompletion>();
     fence->signal(); // Fence is already signaled.
     pool.releaseDeferred(std::move(tex), std::move(fence));
     assert(pool.pendingRecycleCount() == 1u);
@@ -1430,7 +1858,7 @@ void test_imported_geometry_read_scope()
         render_graph::FrameGraph graph(*device);
         const rhi::BufferDesc desc{
             "Geometry", 64, usage, rhi::MemoryUsage::CpuToGpu, R::ShaderRead};
-        auto owner = core::shareUnique(device->createBuffer(desc));
+        auto owner = core::shareUnique(device->createBuffer(desc).takeValue());
         assert(owner);
         const auto handle = graph.importBufferRef(owner);
         const auto access =
@@ -1473,12 +1901,14 @@ void test_imported_read_first_replay_dependency()
     using namespace arp;
     auto device = rhi::createNullDevice();
     render_graph::FrameGraph graph(*device);
-    auto image = core::shareUnique(device->createTexture({"ReadFirst",
-        {4, 4, 1},
-        rhi::TextureFormat::Rgba8Unorm,
-        rhi::TextureUsage::Sampled | rhi::TextureUsage::Storage,
-        rhi::MemoryUsage::GpuOnly,
-        rhi::ResourceState::ShaderRead}));
+    auto image = core::shareUnique(device
+            ->createTexture({"ReadFirst",
+                {4, 4, 1},
+                rhi::TextureFormat::Rgba8Unorm,
+                rhi::TextureUsage::Sampled | rhi::TextureUsage::Storage,
+                rhi::MemoryUsage::GpuOnly,
+                rhi::ResourceState::ShaderRead})
+            .takeValue());
     const auto handle = graph.importTextureRef(image);
     graph.addPass("ReadFirst")
         .access(handle,
@@ -2070,12 +2500,16 @@ void test_subgraph_attachment_loadop_conflict_throws()
 /// Phase 6: subgraph boundary markers. Executing a graph with a non-culled
 /// subgraph produces balanced push/pop debug markers in markerTrace — one
 /// push on entering the subgraph's pass range, one pop on leaving it.
-void test_subgraph_markers_balanced()
+void test_subgraph_markers_balanced(
+    std::optional<arp::tests::CommandRecordFailure::Point> failure = {})
 {
     using namespace arp::render_graph;
 
     auto device = arp::rhi::createNullDevice();
-    FrameGraph graph(*device);
+    arp::tests::CapabilityOverrideDevice injected(*device, nullptr);
+    if (failure)
+        injected.failComputeRecording("SubMarker", *failure);
+    FrameGraph graph(failure ? static_cast<arp::rhi::GpuDevice&>(injected) : *device);
 
     auto inputTex = graph.createTransientTexture({
         "InputTex",
@@ -2136,6 +2570,24 @@ void test_subgraph_markers_balanced()
         .execute([](RenderContext&) {});
 
     graph.compile();
+    const auto submissions = device->queue().submitCount();
+    if (failure) {
+        bool rejected = false;
+        try {
+            graph.execute();
+        } catch (const arp::core::DiagnosticError& error) {
+            rejected = std::string_view(error.what()) == "TEST-COMMAND-DEBUG-FAILED";
+        }
+        assert(rejected && injected.computeRecordingFailureStats().failed);
+        assert(injected.computeRecordingFailureStats().attempts == 1u);
+        assert(device->queue().submitCount() == submissions);
+        const auto& markers = graph.markerTrace();
+        if (*failure == arp::tests::CommandRecordFailure::Point::DebugPush)
+            assert(markers.empty());
+        else
+            assert(markers.size() == 1u && markers[0] == "push:SubMarker");
+        return;
+    }
     graph.execute();
 
     // markerTrace must contain a balanced push/pop pair for SubMarker.
@@ -2413,16 +2865,18 @@ void test_null_backend_next_subpass_bounds_checked()
     using namespace arp::rhi;
 
     auto device = createNullDevice();
-    auto encoder = device->createCommandEncoder({"SubpassBoundsTest"});
+    auto encoder = device->createCommandEncoder({"SubpassBoundsTest"}).takeValue();
 
-    auto colorTex = device->createTexture({
-        "SubpassBoundsColor",
-        {64, 64, 1},
-        TextureFormat::Bgra8Unorm,
-        TextureUsage::RenderAttachment,
-        MemoryUsage::GpuOnly,
-        ResourceState::ColorAttachment,
-    });
+    auto colorTex = device
+                        ->createTexture({
+                            "SubpassBoundsColor",
+                            {64, 64, 1},
+                            TextureFormat::Bgra8Unorm,
+                            TextureUsage::RenderAttachment,
+                            MemoryUsage::GpuOnly,
+                            ResourceState::ColorAttachment,
+                        })
+                        .takeValue();
     assert(colorTex);
 
     RenderPassDesc desc;
@@ -2444,15 +2898,16 @@ void test_null_backend_next_subpass_bounds_checked()
     assert(pass);
 
     // Subpass 0 -> 1: valid advance.
-    const auto advance1 = pass->nextSubpass();
-    assert(advance1.success);
+    const auto advance1 = pass.value()->nextSubpass();
+    assert(advance1.ok());
 
     // Subpass 1 -> 2: exceeds subpass count (2), must fail.
-    const auto advance2 = pass->nextSubpass();
-    assert(!advance2.success);
-    assert(advance2.diagnostics.find("exceeds subpass count") != std::pmr::string::npos);
+    const auto advance2 = pass.value()->nextSubpass();
+    assert(!advance2.ok());
+    assert(advance2.status().diagnosticIdView().find("exceeds subpass count")
+        != std::pmr::string::npos);
 
-    pass->end();
+    pass.value()->end();
     encoder->finish();
 }
 
@@ -2464,16 +2919,18 @@ void test_null_backend_rejects_out_of_range_subpass_attachment()
     using namespace arp::rhi;
 
     auto device = createNullDevice();
-    auto encoder = device->createCommandEncoder({"SubpassRangeTest"});
+    auto encoder = device->createCommandEncoder({"SubpassRangeTest"}).takeValue();
 
-    auto colorTex = device->createTexture({
-        "SubpassRangeColor",
-        {64, 64, 1},
-        TextureFormat::Bgra8Unorm,
-        TextureUsage::RenderAttachment,
-        MemoryUsage::GpuOnly,
-        ResourceState::ColorAttachment,
-    });
+    auto colorTex = device
+                        ->createTexture({
+                            "SubpassRangeColor",
+                            {64, 64, 1},
+                            TextureFormat::Bgra8Unorm,
+                            TextureUsage::RenderAttachment,
+                            MemoryUsage::GpuOnly,
+                            ResourceState::ColorAttachment,
+                        })
+                        .takeValue();
     assert(colorTex);
 
     RenderPassDesc desc;
@@ -2497,6 +2954,35 @@ void test_null_backend_rejects_out_of_range_subpass_attachment()
 
 int main()
 {
+    test_factory_failure_custody_and_retry();
+    test_active_render_pass_failure_preserves_diagnostic(false);
+    test_active_render_pass_failure_preserves_diagnostic(true);
+    test_active_recording_failure_stops_and_retries();
+    test_active_barrier_failure_stops_before_later_resource();
+    {
+        using namespace arp;
+        using namespace arp::render_graph;
+        auto device = rhi::createNullDevice();
+        FrameGraph graph(*device);
+        const auto compiled = graph.compile();
+        const auto* snapshot = &device->capabilities();
+        const auto submissions = device->queue().submitCount();
+        device->retireOriginalDeviceLifetime();
+        FrameGraphRhiCommandExecutor executor({1u, 16u, 16u, 16u});
+        const auto rejected = executor.execute(compiled, 0u, *device);
+        assert(!rejected.success && !rejected.recordedThroughRhiCommandEncoder);
+        assert(rejected.diagnostics == "RHI-DEVICE-RETIRED");
+        bool refused = false;
+        try {
+            graph.execute(compiled);
+        } catch (const core::DiagnosticError& error) {
+            refused = std::string_view(error.what()) == "RHI-DEVICE-RETIRED";
+        }
+        assert(refused);
+        assert(!graph.lastExecutionSubmitted());
+        assert(&device->capabilities() == snapshot);
+        assert(device->queue().submitCount() == submissions);
+    }
     {
         using namespace arp;
         using namespace arp::render_graph;
@@ -2527,10 +3013,14 @@ int main()
     }
     test_render_graph_forwards_precise_bindless_access_declarations();
     test_whole_packed_depth_stencil_graph();
+    test_graph_budget_covers_opaque_callback_dependencies();
     test_segment_failure_preserves_only_accepted_resource_states();
     test_submission_tokens_bind_the_original_graph();
     test_submission_observers_follow_acceptance_not_recording();
     test_active_executor_records_graph_passes();
+    test_native_timing_payload_failure_prevents_submit();
+    test_timing_observation_failure_prevents_recording();
+    test_single_queue_report_retains_acceptance();
     test_barrier_emitted_to_encoder();
     test_null_smoke_still_passes();
     test_active_executor_executes_via_rhi_plan();
@@ -2557,6 +3047,8 @@ int main()
     test_subgraph_alias_scope_allow_cross_scope();
     test_subgraph_attachment_loadop_conflict_throws();
     test_subgraph_markers_balanced();
+    test_subgraph_markers_balanced(arp::tests::CommandRecordFailure::Point::DebugPush);
+    test_subgraph_markers_balanced(arp::tests::CommandRecordFailure::Point::DebugPop);
     test_subpass_graph_native_compile_and_execute();
     test_subpass_graph_degraded_expands_to_separate_passes();
     test_subpass_input_attachment_read_before_write_throws();

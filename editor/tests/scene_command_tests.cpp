@@ -3432,7 +3432,7 @@ int main()
         selectedResourceObject->getComponent<resource::ResourceRequestComponent>();
     assert(resourceRequest);
     const auto resourceProperties = shell.sceneDocument().inspectorProperties(selected);
-    for (const auto* field : {"meshAsset", "terrainRecipe", "pcgProfile"})
+    for (const auto* field : {"meshAsset", "terrainRecipe"})
         assert(std::any_of(
             resourceProperties.begin(), resourceProperties.end(), [&](const auto& property) {
                 return property.componentId == resourceRequest->id().value()

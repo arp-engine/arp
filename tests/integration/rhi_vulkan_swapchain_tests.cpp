@@ -24,7 +24,7 @@ arp::rhi::SwapchainDesc makeSwapchainDesc(const char* label)
 
 void assertTwoFrameSlotLifecycle(arp::rhi::GpuDevice& device, const char* label)
 {
-    auto swapchain = device.createSwapchain(makeSwapchainDesc(label));
+    auto swapchain = device.createSwapchain(makeSwapchainDesc(label)).takeValue();
     assert(swapchain);
     assert(swapchain->imageCount() >= 2u);
     assert(swapchain->maxFramesInFlight() == 2u);
@@ -65,7 +65,7 @@ void assertTwoFrameSlotLifecycle(arp::rhi::GpuDevice& device, const char* label)
 
 void assertAcquiredSwapchainImageContract(arp::rhi::GpuDevice& device, const char* label)
 {
-    auto swapchain = device.createSwapchain(makeSwapchainDesc(label));
+    auto swapchain = device.createSwapchain(makeSwapchainDesc(label)).takeValue();
     assert(swapchain);
 
     arp::rhi::RhiFrameContractValidator validator({2u});
@@ -89,8 +89,44 @@ void assertAcquiredSwapchainImageContract(arp::rhi::GpuDevice& device, const cha
     assert(image.ref.format == arp::rhi::TextureFormat::Bgra8Unorm);
     assert(image.ref.state == arp::rhi::ResourceState::Present);
 
-    const auto presented = swapchain->present(frame);
-    assert(validator.validatePresentResult(frame, presented).success);
+    // Null validates a real initialized state journal. Synthetic Vulkan has
+    // no native acquired-image closure and must reject ordinary Present intent.
+    const auto releaseAcquired = [&](const arp::rhi::AcquiredFrame& acquired,
+                                     arp::rhi::GpuTexture& texture) {
+        using namespace arp::rhi;
+        auto encoder = device.createCommandEncoder({"SwapchainState"}).takeValue();
+        if (device.backend() == Backend::Vulkan) {
+            const auto denied =
+                encoder->transition(texture, texture.state(), ResourceState::Present);
+            assert(!denied.ok()
+                && denied.status().diagnosticIdView() == "RHI-ORIGINAL-ACCESS-TEXTURE-USAGE");
+            assert(swapchain->isFrameAcquired(acquired));
+            assert(swapchain->discardFrame(acquired).success);
+            return;
+        }
+        encoder->transition(texture, texture.state(), ResourceState::ColorAttachment)
+            .status()
+            .requireSuccess();
+        RenderPassDesc clear;
+        clear.colorAttachments.push_back({texture.desc().label,
+            texture.id(),
+            texture.desc().format,
+            LoadOp::Clear,
+            StoreOp::Store});
+        auto pass = encoder->beginRenderPass(clear);
+        assert(pass);
+        pass.value()->end().status().requireSuccess();
+        encoder->transition(texture, ResourceState::ColorAttachment, ResourceState::Present)
+            .status()
+            .requireSuccess();
+        auto commands = encoder->finish().takeValue();
+        const auto submitted = device.queue().submit(*commands);
+        assert(submitted.accepted());
+        submitted.status().requireSuccess();
+        const auto presented = swapchain->present(acquired, {submitted.completion()});
+        assert(validator.validatePresentResult(acquired, presented).success);
+    };
+    releaseAcquired(frame, *image.texture);
 
     auto staleImage = swapchain->acquiredImage(frame);
     assert(!staleImage.success);
@@ -108,7 +144,7 @@ void assertAcquiredSwapchainImageContract(arp::rhi::GpuDevice& device, const cha
         assert(subsequentIds[i] != image.texture->id());
         for (std::size_t j = 0u; j < i; ++j)
             assert(subsequentIds[j] != subsequentIds[i]);
-        assert(swapchain->present(nextFrame).success);
+        releaseAcquired(nextFrame, *nextImage.texture);
     }
 }
 
@@ -138,7 +174,7 @@ arp::core::UniquePtr<arp::rhi::GpuDevice> makeSyntheticVulkanDevice()
     runtimeDesc.queueFamilyCount = snapshot.queueFamilyCount;
     runtimeDesc.hasDeviceLocalMemory = snapshot.hasDeviceLocalMemory;
     runtimeDesc.hasHostVisibleMemory = snapshot.hasHostVisibleMemory;
-    const auto runtime = arp::rhi_vulkan::createVulkanRhiRuntime(runtimeDesc);
+    const auto runtime = arp::rhi_vulkan::createVulkanRhiRuntime(runtimeDesc).takeValue();
     assert(runtime);
 
     arp::rhi_vulkan::VulkanRhiDeviceDesc desc;
@@ -158,7 +194,7 @@ arp::core::UniquePtr<arp::rhi::GpuDevice> makeSyntheticVulkanDevice()
     assert(report.backendOwnedSwapchain);
     assert(!report.nativeHandleExposedToUpperLayer);
 
-    return arp::rhi_vulkan::createVulkanRhiDevice(desc);
+    return arp::rhi_vulkan::createVulkanRhiDevice(desc).takeValue();
 }
 
 arp::core::UniquePtr<arp::rhi::GpuDevice> makeSemanticVulkanDevice()
@@ -181,12 +217,12 @@ arp::core::UniquePtr<arp::rhi::GpuDevice> makeSemanticVulkanDevice()
     assert(report.backendOwnedSwapchain);
     assert(!report.nativeHandleExposedToUpperLayer);
 
-    return arp::rhi_vulkan::createVulkanRhiDevice(desc);
+    return arp::rhi_vulkan::createVulkanRhiDevice(desc).takeValue();
 }
 
 void assertResizeAndSurfaceLifecycle(arp::rhi::GpuDevice& device, const char* label)
 {
-    auto swapchain = device.createSwapchain(makeSwapchainDesc(label));
+    auto swapchain = device.createSwapchain(makeSwapchainDesc(label)).takeValue();
     assert(swapchain);
 
     const auto frame = swapchain->acquireNextFrame();
@@ -235,7 +271,8 @@ void assertInvalidResizePreservesLifecycleExtent()
     auto device = makeSyntheticVulkanDevice();
     assert(device);
 
-    auto swapchain = device->createSwapchain(makeSwapchainDesc("RHIVulkanSemanticInvalidResize"));
+    auto swapchain =
+        device->createSwapchain(makeSwapchainDesc("RHIVulkanSemanticInvalidResize")).takeValue();
     assert(swapchain);
 
     const auto invalidResize = swapchain->resize({0u, 360u});
@@ -254,7 +291,8 @@ void assertVulkanSwapchainStatsUseBackendOwnedPath()
     auto device = makeSyntheticVulkanDevice();
     assert(device);
 
-    auto swapchain = device->createSwapchain(makeSwapchainDesc("RHIVulkanSwapchainStats"));
+    auto swapchain =
+        device->createSwapchain(makeSwapchainDesc("RHIVulkanSwapchainStats")).takeValue();
     assert(swapchain);
 
     const auto frame0 = swapchain->acquireNextFrame();

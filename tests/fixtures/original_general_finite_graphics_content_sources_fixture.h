@@ -3,8 +3,8 @@
 #include "original_completed_sampled_input_fixture.h"
 #include "original_general_output_readback_inputs_fixture.h"
 #include "rhi/backends/webgpu/webgpu_canonical_native_closure.h"
-#include "rhi/frontend/command_sources.h"
-#include "rhi/frontend/finite_graphics_content_validation.h"
+#include "rhi/frontend/command/command_sources.h"
+#include "rhi/frontend/command/finite_graphics_content_validation.h"
 
 namespace arp::test {
 // Real initialization and exclusive attachment custody on the caller's
@@ -59,7 +59,7 @@ public:
             view.format = parent->originalObject()->desc().format;
             view.usage = rhi::TextureUsage::Sampled;
             view.mipLevelCount = 2u;
-            sampledView = device.createTextureView(*parent->originalObject(), view);
+            sampledView = device.createTextureView(*parent->originalObject(), view).takeValue();
             assert(sampledView);
         }
         auto viewLease = rhi::OriginalCommandTextureViewLease::prepareOriginal(
@@ -80,21 +80,25 @@ public:
             2u, true, 1u, 1u, 8u, 1u, bytes, 1u};
         const auto create = [&](const auto& budget, const auto& quota) {
             core::CpuMemoryQuotaScope scope(resource);
-            return device.createOriginalContentTexture(desc, budget, quota, id);
+            return device.createOriginalContentTexture(desc, budget, quota);
         };
         const auto allocations = core::defaultCpuAllocator().stats().allocationCount;
         auto less = creation;
         --less.maxTexelBytes;
-        assert(!create(less, attachmentQuota_) && id);
-        assert(!create(creation, resource) && id);
+        const auto footprintRefusal = create(less, attachmentQuota_);
+        assert(!footprintRefusal && !footprintRefusal.status().ok());
+        const auto ownershipRefusal = create(creation, resource);
+        assert(!ownershipRefusal && !ownershipRefusal.status().ok());
         assert(core::defaultCpuAllocator().stats().allocationCount == allocations
             && !attachmentQuota_->liveBytes());
         {
             core::CpuMemoryQuotaLease full(attachmentQuota_, bytes);
-            assert(full.charged() && !create(creation, attachmentQuota_) && id);
+            assert(full.charged());
+            const auto allocationRefusal = create(creation, attachmentQuota_);
+            assert(!allocationRefusal && !allocationRefusal.status().ok());
         }
         assert(!attachmentQuota_->liveBytes());
-        auto attachment = create(creation, attachmentQuota_);
+        auto attachment = create(creation, attachmentQuota_).takeValue();
         require(id);
         assert(attachment);
         core::UniquePtr<rhi::GpuTextureView> attachmentView;
@@ -103,7 +107,7 @@ public:
             rhi::TextureViewDesc view;
             view.format = desc.format;
             view.usage = rhi::TextureUsage::RenderAttachment;
-            attachmentView = device.createTextureView(*attachment, view);
+            attachmentView = device.createTextureView(*attachment, view).takeValue();
             assert(attachmentView);
         }
         std::uint64_t footprint = 0u;

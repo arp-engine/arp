@@ -2,7 +2,9 @@
 
 #include "core/memory/cpu_allocator.h"
 #include "rhi/backends/metal/metal_allocator.h"
+#include "rhi/frontend/resource/resource_texture_state_control.h"
 #include "rhi/gpu_resources.h"
+#include "rhi/gpu_result.h"
 
 #include <cstdint>
 #include <memory>
@@ -15,6 +17,7 @@ struct BindlessTextureInventoryResource;
 namespace arp::rhi_metal {
 class MetalRhiImmutableTextureRevision;
 class MetalRhiClosedConsumerImages;
+class MetalOriginalGeometryContent;
 struct MetalRhiNativeTextureViewPayload;
 struct MetalRhiNativeTexturePayload;
 
@@ -60,6 +63,10 @@ struct MetalRhiNativeBufferPayload {
 
 private:
     friend class MetalRhiDevice;
+    friend class MetalOriginalGeometryContent;
+    // Factory-published once, then immutable. No reverse strong ownership.
+    // The metadata quota retains only the weak block after source destruction.
+    std::weak_ptr<const MetalOriginalGeometryContent> originalGeometryContent_;
     const rhi::GpuBuffer* originalHostInitializedObject_ = nullptr;
     std::uint64_t originalHostInitializedBytes_ = 0u;
     std::optional<rhi::GpuBuffer::CommittedStateObservation> originalHostInitialization_;
@@ -120,6 +127,9 @@ struct MetalRhiNativeTexturePayload {
     std::uint32_t arrayLayerCount = 0;
     std::uint32_t sampleCount = 0;
     bool cubeCompatible = false;
+    // Only acquired drawables use backend-owned state; ordinary textures keep
+    // their existing wrapper-owned control. No second state is mirrored here.
+    std::optional<rhi::common::RecordedTextureStateControl> presentationState;
 
     const auto& immutableRevision() const noexcept { return immutableRevision_; }
 
@@ -200,17 +210,16 @@ std::shared_ptr<void> createMetalRhiTrackedNativeBufferObject(
     MetalRhiNativeStorageMode storage,
     core::pmr::String& diagnostics);
 
-std::shared_ptr<MetalRhiNativeBufferPayload> createMetalRhiNativeBufferPayload(
+rhi::Result<std::shared_ptr<MetalRhiNativeBufferPayload>> createMetalRhiNativeBufferPayload(
     const rhi::BufferDesc& desc, MetalRhiMemoryPolicy policy);
 
 /// Writes CPU data into a native shared/managed buffer. Private and
 /// memoryless buffers cannot be directly written by the CPU and fail closed.
-bool writeMetalRhiNativeBuffer(const std::shared_ptr<MetalRhiNativeBufferPayload>& buffer,
+rhi::Status writeMetalRhiNativeBuffer(const std::shared_ptr<MetalRhiNativeBufferPayload>& buffer,
     const void* data,
     std::uint64_t sizeBytes,
     std::uint64_t offsetBytes,
-    std::uint64_t bufferSizeBytes,
-    std::pmr::string& diagnostics);
+    std::uint64_t bufferSizeBytes);
 
 /// Reads CPU-visible bytes from a shared/managed buffer after the caller has
 /// crossed an explicit GPU completion boundary. Native objects stay private

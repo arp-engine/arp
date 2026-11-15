@@ -2,11 +2,11 @@
 
 #include "core/memory/atomic_capacity.h"
 #include "rhi/backends/webgpu/webgpu_native_runtime.h"
-#include "rhi/backends/webgpu/webgpu_original_canvas.h"
-#include "rhi/frontend/resource_state_control.h"
-#include "rhi/frontend/resource_texture_content_access.h"
-#include "rhi/frontend/resource_texture_validation.h"
-#include "rhi/frontend/resource_whole_state_view.h"
+#include "rhi/frontend/resource/resource_state_control.h"
+#include "rhi/frontend/resource/resource_texture_content_access.h"
+#include "rhi/frontend/resource/resource_texture_validation.h"
+#include "rhi/frontend/resource/resource_whole_state_view.h"
+#include "rhi/semantics/vertex_input_validation.h"
 
 #include <algorithm>
 #include <array>
@@ -19,7 +19,7 @@
 #endif
 
 #include "rhi/backends/webgpu/webgpu_pipeline_ownership.h"
-#include "rhi/frontend/descriptor_validation.h"
+#include "rhi/frontend/descriptor/descriptor_validation.h"
 
 namespace arp::rhi {
 class GpuBuffer;
@@ -43,13 +43,10 @@ struct OriginalWholeDescriptorBufferWrite;
 
 namespace arp::rhi_webgpu {
 class WebGpuRhiDescriptorSet;
+class WebGpuOriginalGeometryContent;
 template <class Actor> class WebGpuArtifactCreationScopeCallbacks;
 
 struct WebGpuNativeBufferPayload : core::SharedObjectIdentity {
-    // Default construction is reserved for negative fixtures. Real native
-    // factories always pass their explicit L2 creation state.
-    WebGpuNativeBufferPayload() : WebGpuNativeBufferPayload(rhi::ResourceState::Undefined) {}
-
     explicit WebGpuNativeBufferPayload(rhi::ResourceState initial) noexcept
         : creationState_(initial), state_(initial)
     {}
@@ -68,6 +65,10 @@ struct WebGpuNativeBufferPayload : core::SharedObjectIdentity {
 
 private:
     friend class rhi::GpuBuffer;
+    friend class WebGpuOriginalGeometryContent;
+    // Factory-published once, then immutable. No reverse strong ownership.
+    // The metadata quota retains only the weak block after source destruction.
+    std::weak_ptr<const WebGpuOriginalGeometryContent> originalGeometryContent_;
 
     auto& originalRecordedStateForBinding() noexcept { return state_; }
 
@@ -133,6 +134,9 @@ struct WebGpuNativeTextureViewCacheEntry {
 };
 
 struct WebGpuNativeTexturePayload : core::SharedObjectIdentity {
+    rhi::TextureFormat rhiFormat = rhi::TextureFormat::Unknown;
+    std::uint32_t sampleCount = 1u;
+
     class OriginalUploadKey {
         friend class WebGpuNativeTextureFactory;
         OriginalUploadKey() = default;
@@ -169,8 +173,6 @@ struct WebGpuNativeTexturePayload : core::SharedObjectIdentity {
 
     const char* ordinaryContentAccessDiagnostic() const noexcept
     {
-        if (originalCanvas_ && originalCanvas_->claimed_)
-            return "RHI-WEBGPU-ORIGINAL-CANVAS-EXCLUSIVE-USE";
         return accessPolicy_.ordinaryAccessDiagnostic();
     }
 
@@ -211,10 +213,6 @@ struct WebGpuNativeTexturePayload : core::SharedObjectIdentity {
 
 private:
     friend class rhi::GpuTexture;
-    friend class WebGpuRhiSwapchain;
-    friend class WebGpuConformanceClearExecution;
-    friend class WebGpuConformanceClearFrame;
-    std::shared_ptr<class WebGpuOriginalCanvas> originalCanvas_;
 
     auto& originalRecordedStateForBinding() noexcept { return *state_; }
 
@@ -236,11 +234,9 @@ public:
     bool acquiredImageValid = false;
     WGPUTextureFormat format = WGPUTextureFormat_Undefined;
     WGPUTextureDimension dimension = WGPUTextureDimension_2D;
-    rhi::TextureFormat rhiFormat = rhi::TextureFormat::Unknown;
     rhi::Extent3D extent;
     std::uint32_t mipLevelCount = 1u;
     std::uint32_t arrayLayerCount = 1u;
-    std::uint32_t sampleCount = 1u;
 #endif
     // Entries are created cold and live only as long as their views. Per-view
     // nodes release their quota on retirement; a vector's spare capacity would
@@ -566,17 +562,38 @@ public:
     /// InputAttachment lowering. The command path compares this with the
     /// active pipeline's shader-package identity before binding.
     std::uint64_t shaderPackageHash = 0;
-    /// Number of buffer bindings declared with dynamicOffset=true. WebGPU
-    /// requires the exact count on every setBindGroup call.
+    WebGpuNativeDescriptorGroupPayload() = default;
+    explicit WebGpuNativeDescriptorGroupPayload(
+        core::pmr::Vector<WebGpuNativeDescriptorBindingPayload> values);
+
+    const auto& bindingPayloads() const noexcept { return bindings; }
+
+    const auto& dynamicBindings() const noexcept { return dynamicOffsetBindings; }
+
+    const std::uint32_t& dynamicCount() const noexcept { return dynamicOffsetCount; }
+
+    const char* ordinaryShapeDiagnostic() const noexcept { return ordinaryShapeDiagnostic_; }
+
+    const WebGpuNativeDescriptorBindingPayload* findOrdinaryBinding(
+        std::uint32_t binding) const noexcept
+    {
+        const auto found = std::lower_bound(
+            bindings.begin(), bindings.end(), binding, [](const auto& value, std::uint32_t key) {
+                return value.binding.binding < key;
+            });
+        return found != bindings.end() && found->binding.binding == binding ? &*found : nullptr;
+    }
+
+private:
+    // Original builders are existing private member/friend transactions. An
+    // ordinary candidate can only publish a frozen, sorted scalar projection.
     std::uint32_t dynamicOffsetCount = 0u;
-    /// Binding numbers corresponding to the dynamic offset array, retained
-    /// as explicit backend metadata for the canonical ordering contract.
     core::pmr::Vector<std::uint32_t> dynamicOffsetBindings{&core::defaultCpuMemoryResource()};
-    // Retain the backend-owned resource payloads so a versioned compact
-    // lowering can assemble one physical bind group from multiple logical
-    // descriptor sets.  The opaque WGPUBindGroup alone cannot be merged.
     core::pmr::Vector<WebGpuNativeDescriptorBindingPayload> bindings{
         &core::defaultCpuMemoryResource()};
+    const char* ordinaryShapeDiagnostic_ = "RHI-WEBGPU-DESCRIPTOR-ARRAY-PAYLOAD-MISSING";
+
+public:
     core::pmr::Vector<WebGpuCompletedTexturePublication> completedTexturePublications{
         &core::defaultCpuMemoryResource()};
 
@@ -624,24 +641,18 @@ public:
 
 class WebGpuNativeShaderModulePayload final {
 public:
+public:
     class ConstructionKey {
         friend class WebGpuOriginalArtifactComputeFactory;
         friend class WebGpuOriginalArtifactGraphicsFactory;
         friend std::shared_ptr<WebGpuNativeShaderModulePayload>
         createWebGpuNativeShaderModulePayload(const rhi::ShaderPackageDesc&);
-        friend std::shared_ptr<WebGpuNativeShaderModulePayload>
-        createWebGpuNativeBindlessShaderModulePayload(const rhi::BindlessShaderPackage&,
-            std::string_view,
-            rhi::ShaderStage,
-            core::pmr::String&,
-            bool);
         ConstructionKey() = default;
 
     public:
         ConstructionKey(const ConstructionKey&) = default;
     };
 
-public:
     WebGpuNativeShaderModulePayload(ConstructionKey, core::StringView source)
         : sourceBytes_(source.size())
     {
@@ -670,6 +681,7 @@ private:
 };
 
 struct WebGpuNativeRenderPipelinePayload : WebGpuNativePipelineOwnership {
+    std::weak_ptr<WebGpuRhiResourceRegistry> creationRegistry;
     bool hasViewport = false;
     rhi::ViewportState viewport;
     bool hasScissor = false;
@@ -683,6 +695,8 @@ struct WebGpuNativeRenderPipelinePayload : WebGpuNativePipelineOwnership {
     std::uint32_t bindGroupCount = 0u;
     rhi::PrimitiveTopology primitiveTopology = rhi::PrimitiveTopology::TriangleList;
     std::uint32_t vertexBufferCount = 0u;
+    core::pmr::Vector<rhi::VertexInputStreamInspection> vertexInputStreams{
+        &core::defaultCpuMemoryResource()};
     core::pmr::Vector<rhi::TextureFormat> colorFormats{&core::defaultCpuMemoryResource()};
     rhi::TextureFormat depthStencilFormat = rhi::TextureFormat::Unknown;
     std::uint32_t sampleCount = 1u;
@@ -695,10 +709,15 @@ struct WebGpuNativeRenderPipelinePayload : WebGpuNativePipelineOwnership {
 #if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
     WGPURenderPipeline pipeline = nullptr;
     WGPUPipelineLayout layout = nullptr;
+    core::pmr::Vector<WGPUBindGroupLayout> groupLayouts{&core::defaultCpuMemoryResource()};
+    std::uint32_t requiredDescriptorGroups = 0u;
 #endif
     ~WebGpuNativeRenderPipelinePayload()
     {
 #if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
+        for (const auto group : groupLayouts)
+            if (group)
+                wgpuBindGroupLayoutRelease(group);
         if (pipeline) {
             wgpuRenderPipelineRelease(pipeline);
         }
@@ -726,10 +745,15 @@ struct WebGpuNativeComputePipelinePayload : WebGpuNativePipelineOwnership {
 #if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
     WGPUComputePipeline pipeline = nullptr;
     WGPUPipelineLayout layout = nullptr;
+    core::pmr::Vector<WGPUBindGroupLayout> groupLayouts{&core::defaultCpuMemoryResource()};
+    std::uint32_t requiredDescriptorGroups = 0u;
 #endif
     ~WebGpuNativeComputePipelinePayload()
     {
 #if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
+        for (const auto group : groupLayouts)
+            if (group)
+                wgpuBindGroupLayoutRelease(group);
         if (pipeline) {
             wgpuComputePipelineRelease(pipeline);
         }
@@ -740,45 +764,6 @@ struct WebGpuNativeComputePipelinePayload : WebGpuNativePipelineOwnership {
     }
 };
 
-class WebGpuNativeZeroBaseIndirectProducer final {
-    class ConstructionKey {
-        friend std::shared_ptr<WebGpuNativeZeroBaseIndirectProducer>
-        prepareWebGpuNativeZeroBaseIndirectProducer(const rhi::BindlessShaderPackage&,
-            const std::shared_ptr<WebGpuNativeDescriptorGroupPayload>&,
-            core::pmr::String&);
-
-        ConstructionKey() {}
-
-    public:
-        ConstructionKey(const ConstructionKey&) = default;
-    };
-
-    friend std::shared_ptr<WebGpuNativeZeroBaseIndirectProducer>
-    prepareWebGpuNativeZeroBaseIndirectProducer(const rhi::BindlessShaderPackage&,
-        const std::shared_ptr<WebGpuNativeDescriptorGroupPayload>&,
-        core::pmr::String&);
-    friend struct WebGpuNativeCommandPayload;
-    friend struct WebGpuRetainedZeroBaseProducer;
-    friend class WebGpuNativeIndirectProcessorPool;
-
-public:
-    explicit WebGpuNativeZeroBaseIndirectProducer(ConstructionKey) {}
-
-    ~WebGpuNativeZeroBaseIndirectProducer();
-    WebGpuNativeZeroBaseIndirectProducer(const WebGpuNativeZeroBaseIndirectProducer&) = delete;
-
-private:
-    std::shared_ptr<WebGpuNativeComputePipelinePayload> pipeline_;
-    std::array<std::shared_ptr<WebGpuNativeBufferPayload>, 6> resources_;
-    std::shared_ptr<WebGpuNativeBufferPayload> faultLatch_;
-    mutable core::AtomicCapacityBudget recordings_{1u};
-#if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
-    WGPUDevice device_ = nullptr;
-    WGPUBindGroupLayout layout_ = nullptr;
-    WGPUBindGroup group_ = nullptr;
-#endif
-};
-
 /// A native WebGPU render bundle owns the encoder-produced bundle object and
 /// retains every backend payload referenced while recording. The RHI bundle
 /// object never exposes these handles; the consuming render-pass payload is
@@ -786,17 +771,31 @@ private:
 struct WebGpuNativeRenderBundlePayload {
     bool nativeRuntimeBacked = false;
     bool finished = false;
-    bool pipelineBound = false;
-    bool indexBufferBound = false;
     std::uint32_t commandCount = 0u;
+    std::uint32_t maxCommandCount = 0u;
+    WebGpuNativeDeviceLimits limits;
+    std::optional<rhi::ViewportState> requiredViewport;
+    std::optional<rhi::ScissorState> requiredScissor;
     rhi::PrimitiveTopology primitiveTopology = rhi::PrimitiveTopology::TriangleList;
     core::pmr::Vector<rhi::TextureFormat> colorFormats{&core::defaultCpuMemoryResource()};
     rhi::TextureFormat depthStencilFormat = rhi::TextureFormat::Unknown;
     std::uint32_t sampleCount = 1u;
-    std::shared_ptr<WebGpuNativeRenderPipelinePayload> retainedPipeline;
-    core::pmr::Vector<WebGpuNativeDescriptorSetGroupLowering> requiredDescriptorSets{
+    core::pmr::Vector<std::shared_ptr<WebGpuNativeRenderPipelinePayload>> retainedPipelines{
         &core::defaultCpuMemoryResource()};
+
+    struct BoundVertexBuffer {
+        std::uint64_t sizeBytes = 0u, offsetBytes = 0u;
+    };
+
+    core::pmr::Vector<BoundVertexBuffer> boundVertexBuffers{&core::defaultCpuMemoryResource()};
+    std::uint64_t remainingIndices = 0u;
+    std::shared_ptr<const WebGpuOriginalGeometryContent> indexContent;
+    std::optional<rhi::GpuBuffer::InitializedIndexContent> ordinaryIndexContent;
+    std::uint64_t indexOffset = 0u;
+    rhi::IndexFormat indexFormat = rhi::IndexFormat::Uint16;
     core::pmr::Vector<std::shared_ptr<WebGpuNativeBufferPayload>> retainedBuffers{
+        &core::defaultCpuMemoryResource()};
+    core::pmr::Vector<rhi::GpuBuffer::InitializedIndexContent> consumedIndexContents{
         &core::defaultCpuMemoryResource()};
     core::pmr::Vector<std::shared_ptr<WebGpuNativeDescriptorGroupPayload>> retainedDescriptorGroups{
         &core::defaultCpuMemoryResource()};
@@ -808,9 +807,15 @@ struct WebGpuNativeRenderBundlePayload {
     };
 
     core::pmr::Vector<BoundDescriptorSet> boundDescriptorSets{&core::defaultCpuMemoryResource()};
+    core::pmr::Vector<std::uint32_t> candidateLogicalOffsets{&core::defaultCpuMemoryResource()};
 #if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
+    // Borrowed from retainedNativeDescriptorGroups; invalidated on every pipeline bind.
+    core::pmr::Vector<WGPUBindGroup> activeDescriptorGroups{&core::defaultCpuMemoryResource()};
     core::pmr::Vector<WGPUBindGroup> retainedNativeDescriptorGroups{
         &core::defaultCpuMemoryResource()};
+    core::pmr::Vector<WGPUBindGroupEntry> candidateDescriptorEntries{
+        &core::defaultCpuMemoryResource()};
+    core::pmr::Vector<std::uint32_t> candidateDescriptorOffsets{&core::defaultCpuMemoryResource()};
     WGPURenderBundleEncoder encoder = nullptr;
     WGPURenderBundle bundle = nullptr;
 #endif

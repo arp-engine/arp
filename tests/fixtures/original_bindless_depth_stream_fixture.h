@@ -1,7 +1,7 @@
 #pragma once
 #include "original_command_upload_stream_builder_fixture.h"
-#include "rhi/frontend/command_buffer_readback.h"
-#include "rhi/frontend/command_state.h"
+#include "rhi/frontend/command/command_buffer_readback.h"
+#include "rhi/frontend/command/command_state.h"
 
 namespace arp::test {
 // Same inventory, graph, stream and journal as the public depth Root.

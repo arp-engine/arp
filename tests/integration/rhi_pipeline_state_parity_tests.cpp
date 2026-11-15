@@ -1,5 +1,6 @@
 #include "core/memory/cpu_allocator.h"
 #include "rhi/backends/null/null_backend.h"
+#include "rhi/frontend/pipeline/pipeline_lowering_input.h"
 #include "rhi/gpu_pipeline.h"
 #include "rhi/semantics/native_pipeline_state_lowering.h"
 
@@ -257,7 +258,7 @@ std::pmr::string readSourceFile(const char* relativePath)
 void assertVulkanNativeDepthStateIsLowered()
 {
     const auto pipelineSource =
-        readSourceFile("src/rhi/backends/vulkan/vulkan_native_pipelines.cpp");
+        readSourceFile("src/rhi/backends/vulkan/vulkan_native_resources.cpp");
     assert(pipelineSource.find("VkPipelineDepthStencilStateCreateInfo depthStencil")
         != std::pmr::string::npos);
     assert(pipelineSource.find("depthStencil.depthTestEnable = desc.depthStencil.depthTestEnabled")
@@ -272,7 +273,7 @@ void assertVulkanNativeDepthStateIsLowered()
         != std::pmr::string::npos);
 
     const auto commandsSource =
-        readSourceFile("src/rhi/backends/vulkan/vulkan_native_graphics_commands.cpp");
+        readSourceFile("src/rhi/backends/vulkan/vulkan_native_commands.cpp");
     assert(commandsSource.find("desc.hasDepthStencilAttachment") != std::pmr::string::npos);
     assert(commandsSource.find("subpass.pDepthStencilAttachment = &depthAttachmentRef")
         != std::pmr::string::npos);
@@ -366,7 +367,7 @@ void assertMetalNativeDepthStateIsDiagnosed()
 void assertNativeDepthOnlyRenderPassLoweringIsSourceVisible()
 {
     const auto vulkanCommands =
-        readSourceFile("src/rhi/backends/vulkan/vulkan_native_graphics_commands.cpp");
+        readSourceFile("src/rhi/backends/vulkan/vulkan_native_commands.cpp");
     assert(
         vulkanCommands.find(
             "const bool depthOnlyRenderPass = desc.colorAttachments.empty() && desc.hasDepthStencilAttachment")
@@ -418,7 +419,7 @@ void assertTaaMrtFormatLoweringIsSourceVisible()
     const auto vulkanResources =
         readSourceFile("src/rhi/backends/vulkan/vulkan_native_resources.cpp");
     const auto vulkanPipelines =
-        readSourceFile("src/rhi/backends/vulkan/vulkan_native_pipelines.cpp");
+        readSourceFile("src/rhi/backends/vulkan/vulkan_native_resources.cpp");
     assert(vulkanResources.find("TextureFormat::R8Unorm") != std::pmr::string::npos);
     assert(vulkanResources.find("VK_FORMAT_R8_UNORM") != std::pmr::string::npos);
     assert(vulkanResources.find("TextureFormat::Rg16Float") != std::pmr::string::npos);
@@ -459,7 +460,7 @@ void assertTaaMrtFormatLoweringIsSourceVisible()
     assert(webGpuPipelines.find("return WGPUBlendOperation_Max;") != std::pmr::string::npos);
 
     const auto vulkanPipelinesForBlend =
-        readSourceFile("src/rhi/backends/vulkan/vulkan_native_pipelines.cpp");
+        readSourceFile("src/rhi/backends/vulkan/vulkan_native_resources.cpp");
     assert(vulkanPipelinesForBlend.find("case rhi::BlendOp::Max:") != std::pmr::string::npos);
     assert(vulkanPipelinesForBlend.find("return VK_BLEND_OP_MAX;") != std::pmr::string::npos);
 }
@@ -474,7 +475,7 @@ int main()
     auto device = createNullDevice();
     PipelineLayoutDesc layoutDesc;
     layoutDesc.pushConstantRanges.push_back({ShaderStage::Vertex | ShaderStage::Fragment, 0, 64});
-    auto layout = device->createPipelineLayout(layoutDesc);
+    auto layout = device->createPipelineLayout(layoutDesc).takeValue();
     assert(layout);
     auto shaderPackage = makePipelineStateShaderPackage();
     assert(validateShaderPackage(shaderPackage).success);
@@ -510,7 +511,7 @@ int main()
     assert(parityReport.viewportScissorStateValidated);
     assert(parityReport.pipelineCacheKey == stableKey);
     assert(parityReport.pipelineCacheKeyStable);
-    auto pipeline = device->createRenderPipeline(parityDesc);
+    auto pipeline = device->createRenderPipeline(parityDesc).takeValue();
     assert(pipeline);
     assert(pipeline->validationReport().pipelineCacheKey == stableKey);
     assert(!pipeline->nativeHandleExposedToUpperLayer());
@@ -540,7 +541,7 @@ int main()
     assert(depthOnlyReport.rasterStateValidated);
     assert(depthOnlyReport.viewportScissorStateValidated);
     assert(depthOnlyReport.pipelineCacheKey == depthOnlyKey);
-    auto depthOnlyPipeline = device->createRenderPipeline(depthOnlyDesc);
+    auto depthOnlyPipeline = device->createRenderPipeline(depthOnlyDesc).takeValue();
     assert(depthOnlyPipeline);
     assert(depthOnlyPipeline->validationReport().colorTargetCount == 0u);
 
@@ -554,7 +555,8 @@ int main()
         != std::pmr::string::npos);
 
     const auto nullDepthOnlyDecision =
-        lowerRenderPipelineState(nativeBackendCapabilityContract(Backend::Null), depthOnlyDesc);
+        lowerRenderPipelineState(nativeBackendCapabilityContract(Backend::Null),
+            ::arp::rhi::buildRenderPipelineLoweringInput(depthOnlyDesc));
     assert(nullDepthOnlyDecision.success);
     assert(nullDepthOnlyDecision.colorTargetCount == 0u);
     assert(nullDepthOnlyDecision.depthOnlyStateLowered);
@@ -565,7 +567,8 @@ int main()
         nullDepthOnlyDecision, NativePipelineStateSemantic::NullDepthOnlyRenderPassState));
 
     const auto vulkanDepthOnlyDecision =
-        lowerRenderPipelineState(nativeBackendCapabilityContract(Backend::Vulkan), depthOnlyDesc);
+        lowerRenderPipelineState(nativeBackendCapabilityContract(Backend::Vulkan),
+            ::arp::rhi::buildRenderPipelineLoweringInput(depthOnlyDesc));
     assert(vulkanDepthOnlyDecision.success);
     assert(vulkanDepthOnlyDecision.depthOnlyStateLowered);
     assert(hasSemantic(
@@ -578,7 +581,8 @@ int main()
         vulkanDepthOnlyDecision, NativePipelineStateSemantic::VulkanDynamicViewportScissor));
 
     const auto metalDepthOnlyDecision =
-        lowerRenderPipelineState(nativeBackendCapabilityContract(Backend::Metal), depthOnlyDesc);
+        lowerRenderPipelineState(nativeBackendCapabilityContract(Backend::Metal),
+            ::arp::rhi::buildRenderPipelineLoweringInput(depthOnlyDesc));
     assert(metalDepthOnlyDecision.success);
     assert(metalDepthOnlyDecision.depthOnlyStateLowered);
     assert(hasSemantic(
@@ -589,7 +593,8 @@ int main()
         metalDepthOnlyDecision, NativePipelineStateSemantic::MetalDepthStencilDescriptor));
 
     const auto webGpuDepthOnlyDecision =
-        lowerRenderPipelineState(nativeBackendCapabilityContract(Backend::WebGPU), depthOnlyDesc);
+        lowerRenderPipelineState(nativeBackendCapabilityContract(Backend::WebGPU),
+            ::arp::rhi::buildRenderPipelineLoweringInput(depthOnlyDesc));
     assert(webGpuDepthOnlyDecision.success);
     assert(webGpuDepthOnlyDecision.depthOnlyStateLowered);
     assert(hasSemantic(
@@ -632,7 +637,8 @@ int main()
     assert(unsupportedTopologyReport.diagnostics.find("topology") != std::pmr::string::npos);
 
     const auto nullDecision =
-        lowerRenderPipelineState(nativeBackendCapabilityContract(Backend::Null), parityDesc);
+        lowerRenderPipelineState(nativeBackendCapabilityContract(Backend::Null),
+            ::arp::rhi::buildRenderPipelineLoweringInput(parityDesc));
     assert(nullDecision.success);
     assert(nullDecision.backend == Backend::Null);
     assert(nullDecision.pipelineCacheKey == stableKey);
@@ -649,7 +655,8 @@ int main()
     assert(hasSemantic(nullDecision, NativePipelineStateSemantic::NullRecordedPipelineState));
 
     const auto vulkanDecision =
-        lowerRenderPipelineState(nativeBackendCapabilityContract(Backend::Vulkan), parityDesc);
+        lowerRenderPipelineState(nativeBackendCapabilityContract(Backend::Vulkan),
+            ::arp::rhi::buildRenderPipelineLoweringInput(parityDesc));
     assert(vulkanDecision.success);
     assert(vulkanDecision.fallbackMode == FallbackMode::Native);
     assert(vulkanDecision.pipelineCacheKey == stableKey);
@@ -661,7 +668,8 @@ int main()
     assert(hasSemantic(vulkanDecision, NativePipelineStateSemantic::VulkanMsaaResolveState));
 
     const auto metalDecision =
-        lowerRenderPipelineState(nativeBackendCapabilityContract(Backend::Metal), parityDesc);
+        lowerRenderPipelineState(nativeBackendCapabilityContract(Backend::Metal),
+            ::arp::rhi::buildRenderPipelineLoweringInput(parityDesc));
     assert(metalDecision.success);
     assert(metalDecision.backendVocabularyHiddenFromUpperLayer);
     assert(hasSemantic(metalDecision, NativePipelineStateSemantic::MetalRenderPipelineDescriptor));
@@ -671,7 +679,8 @@ int main()
     assert(hasSemantic(metalDecision, NativePipelineStateSemantic::MetalMsaaResolveState));
 
     const auto webGpuDecision =
-        lowerRenderPipelineState(nativeBackendCapabilityContract(Backend::WebGPU), parityDesc);
+        lowerRenderPipelineState(nativeBackendCapabilityContract(Backend::WebGPU),
+            ::arp::rhi::buildRenderPipelineLoweringInput(parityDesc));
     assert(webGpuDecision.success);
     assert(webGpuDecision.backendVocabularyHiddenFromUpperLayer);
     assert(
@@ -681,8 +690,9 @@ int main()
     assert(hasSemantic(webGpuDecision, NativePipelineStateSemantic::WebGpuViewportScissorState));
     assert(hasSemantic(webGpuDecision, NativePipelineStateSemantic::WebGpuMsaaResolveState));
 
-    const auto unsupportedDecision = lowerRenderPipelineState(
-        nativeBackendCapabilityContract(Backend::Vulkan), unsupportedTopology);
+    const auto unsupportedDecision =
+        lowerRenderPipelineState(nativeBackendCapabilityContract(Backend::Vulkan),
+            ::arp::rhi::buildRenderPipelineLoweringInput(unsupportedTopology));
     assert(!unsupportedDecision.success);
     assert(unsupportedDecision.fallbackMode == FallbackMode::DiagnosticFailure);
     assert(unsupportedDecision.diagnostics.find("topology") != std::pmr::string::npos);
@@ -726,27 +736,31 @@ int main()
     assert(instanceRateState.vertexInputStateValidated);
 
     const auto nullVertexInputDecision =
-        lowerRenderPipelineState(nativeBackendCapabilityContract(Backend::Null), instanceRateDesc);
+        lowerRenderPipelineState(nativeBackendCapabilityContract(Backend::Null),
+            ::arp::rhi::buildRenderPipelineLoweringInput(instanceRateDesc));
     assert(nullVertexInputDecision.success);
     assert(nullVertexInputDecision.vertexInputStateLowered);
     assert(hasSemantic(nullVertexInputDecision, NativePipelineStateSemantic::NullVertexInputState));
 
-    const auto vulkanVertexInputDecision = lowerRenderPipelineState(
-        nativeBackendCapabilityContract(Backend::Vulkan), instanceRateDesc);
+    const auto vulkanVertexInputDecision =
+        lowerRenderPipelineState(nativeBackendCapabilityContract(Backend::Vulkan),
+            ::arp::rhi::buildRenderPipelineLoweringInput(instanceRateDesc));
     assert(vulkanVertexInputDecision.success);
     assert(vulkanVertexInputDecision.vertexInputStateLowered);
     assert(hasSemantic(
         vulkanVertexInputDecision, NativePipelineStateSemantic::VulkanVertexInputState));
 
     const auto metalVertexInputDecision =
-        lowerRenderPipelineState(nativeBackendCapabilityContract(Backend::Metal), instanceRateDesc);
+        lowerRenderPipelineState(nativeBackendCapabilityContract(Backend::Metal),
+            ::arp::rhi::buildRenderPipelineLoweringInput(instanceRateDesc));
     assert(metalVertexInputDecision.success);
     assert(metalVertexInputDecision.vertexInputStateLowered);
     assert(hasSemantic(
         metalVertexInputDecision, NativePipelineStateSemantic::MetalVertexDescriptorState));
 
-    const auto webGpuVertexInputDecision = lowerRenderPipelineState(
-        nativeBackendCapabilityContract(Backend::WebGPU), instanceRateDesc);
+    const auto webGpuVertexInputDecision =
+        lowerRenderPipelineState(nativeBackendCapabilityContract(Backend::WebGPU),
+            ::arp::rhi::buildRenderPipelineLoweringInput(instanceRateDesc));
     assert(webGpuVertexInputDecision.success);
     assert(webGpuVertexInputDecision.vertexInputStateLowered);
     assert(hasSemantic(webGpuVertexInputDecision, NativePipelineStateSemantic::WebGpuVertexState));
@@ -766,28 +780,31 @@ int main()
         // == false (only a real device query overwrites it to true). Use it
         // directly to exercise the fail-closed path without a live device.
         assert(!vulkanFallbackContract.depthBiasClampSupported);
-        const auto gateDecision =
-            lowerRenderPipelineState(vulkanFallbackContract, depthBiasClampDesc);
+        const auto gateDecision = lowerRenderPipelineState(vulkanFallbackContract,
+            ::arp::rhi::buildRenderPipelineLoweringInput(depthBiasClampDesc));
         assert(!gateDecision.success);
         assert(gateDecision.fallbackMode == FallbackMode::DiagnosticFailure);
         assert(hasSemantic(gateDecision, NativePipelineStateSemantic::UnsupportedStateDiagnostic));
         assert(gateDecision.diagnostics.find("depthBiasClamp") != std::pmr::string::npos);
     }
     {
-        const auto metalGateDecision = lowerRenderPipelineState(
-            nativeBackendCapabilityContract(Backend::Metal), depthBiasClampDesc);
+        const auto metalGateDecision =
+            lowerRenderPipelineState(nativeBackendCapabilityContract(Backend::Metal),
+                ::arp::rhi::buildRenderPipelineLoweringInput(depthBiasClampDesc));
         assert(metalGateDecision.success);
         assert(metalGateDecision.depthBiasStateLowered);
     }
     {
-        const auto webGpuGateDecision = lowerRenderPipelineState(
-            nativeBackendCapabilityContract(Backend::WebGPU), depthBiasClampDesc);
+        const auto webGpuGateDecision =
+            lowerRenderPipelineState(nativeBackendCapabilityContract(Backend::WebGPU),
+                ::arp::rhi::buildRenderPipelineLoweringInput(depthBiasClampDesc));
         assert(webGpuGateDecision.success);
         assert(webGpuGateDecision.depthBiasStateLowered);
     }
     {
-        const auto nullGateDecision = lowerRenderPipelineState(
-            nativeBackendCapabilityContract(Backend::Null), depthBiasClampDesc);
+        const auto nullGateDecision =
+            lowerRenderPipelineState(nativeBackendCapabilityContract(Backend::Null),
+                ::arp::rhi::buildRenderPipelineLoweringInput(depthBiasClampDesc));
         assert(nullGateDecision.success);
         assert(nullGateDecision.depthBiasStateLowered);
     }
@@ -814,7 +831,8 @@ int main()
 
     {
         const auto nullComputeDecision =
-            lowerComputePipelineState(nativeBackendCapabilityContract(Backend::Null), computeDesc);
+            lowerComputePipelineState(nativeBackendCapabilityContract(Backend::Null),
+                ::arp::rhi::buildComputePipelineLoweringInput(computeDesc));
         assert(nullComputeDecision.success);
         assert(nullComputeDecision.shaderStateLowered);
         assert(nullComputeDecision.layoutStateLowered);
@@ -827,8 +845,9 @@ int main()
             NativeComputePipelineStateSemantic::NullRecordedComputePipelineState));
     }
     {
-        const auto vulkanComputeDecision = lowerComputePipelineState(
-            nativeBackendCapabilityContract(Backend::Vulkan), computeDesc);
+        const auto vulkanComputeDecision =
+            lowerComputePipelineState(nativeBackendCapabilityContract(Backend::Vulkan),
+                ::arp::rhi::buildComputePipelineLoweringInput(computeDesc));
         assert(vulkanComputeDecision.success);
         assert(vulkanComputeDecision.shaderStateLowered);
         assert(vulkanComputeDecision.layoutStateLowered);
@@ -841,7 +860,8 @@ int main()
     }
     {
         const auto metalComputeDecision =
-            lowerComputePipelineState(nativeBackendCapabilityContract(Backend::Metal), computeDesc);
+            lowerComputePipelineState(nativeBackendCapabilityContract(Backend::Metal),
+                ::arp::rhi::buildComputePipelineLoweringInput(computeDesc));
         assert(metalComputeDecision.success);
         assert(metalComputeDecision.shaderStateLowered);
         assert(hasComputeSemantic(
@@ -852,8 +872,9 @@ int main()
             metalComputeDecision, NativeComputePipelineStateSemantic::MetalComputePipelineLayout));
     }
     {
-        const auto webGpuComputeDecision = lowerComputePipelineState(
-            nativeBackendCapabilityContract(Backend::WebGPU), computeDesc);
+        const auto webGpuComputeDecision =
+            lowerComputePipelineState(nativeBackendCapabilityContract(Backend::WebGPU),
+                ::arp::rhi::buildComputePipelineLoweringInput(computeDesc));
         assert(webGpuComputeDecision.success);
         assert(webGpuComputeDecision.shaderStateLowered);
         assert(hasComputeSemantic(webGpuComputeDecision,
@@ -868,7 +889,8 @@ int main()
     auto invalidCompute = computeDesc;
     invalidCompute.layout = nullptr;
     const auto invalidComputeDecision =
-        lowerComputePipelineState(nativeBackendCapabilityContract(Backend::Null), invalidCompute);
+        lowerComputePipelineState(nativeBackendCapabilityContract(Backend::Null),
+            ::arp::rhi::buildComputePipelineLoweringInput(invalidCompute));
     assert(!invalidComputeDecision.success);
     assert(invalidComputeDecision.fallbackMode == FallbackMode::DiagnosticFailure);
     assert(hasComputeSemantic(invalidComputeDecision,

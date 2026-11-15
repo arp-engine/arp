@@ -177,7 +177,7 @@ private:
         const auto complete = rhi::semantics::WebGpuTimestampCommandPointFacts{
             true, true, true, true, true, true, true, true, true};
         {
-            const auto completeDecision = rhi::semantics::OriginalQuerySourceLowering::decide(
+            const auto completeDecision = rhi::OriginalQuerySourcePreparation::decide(
                 rhi::Backend::WebGPU, 1u, true, binding->originalCommand(), complete);
             assert(!completeDecision.nativeSourceSupported()
                 && std::string_view(completeDecision.diagnostic())

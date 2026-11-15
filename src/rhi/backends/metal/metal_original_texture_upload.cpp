@@ -2,7 +2,7 @@
 
 #include "rhi/backends/metal/metal_backend_objects.h"
 #include "rhi/backends/metal/metal_device.h"
-#include "rhi/frontend/transfer_upload_copy_mapping.h"
+#include "rhi/frontend/transfer/transfer_upload_copy_mapping.h"
 
 namespace arp::rhi_metal {
 using namespace rhi;
@@ -106,10 +106,11 @@ MetalOriginalTextureUploadStaging::prepareOriginal(
             d.memory = MemoryUsage::CpuToGpu;
             d.usage = ResourceUsage::CopySrc;
             d.initialState = ResourceState::CopySrc;
-            object = device.createBuffer(d);
+            auto buffer = device.createBuffer(d);
+            if (!buffer)
+                return reject("RHI-METAL-TEXTURE-STAGING-CREATE");
+            object = std::move(buffer).takeValue();
         }
-        if (!object)
-            return reject("RHI-METAL-TEXTURE-STAGING-CREATE");
         if (!object->allocation().estimatedSizeBytes
             || object->allocation().estimatedSizeBytes > b.maxNativeStagingBytes)
             return reject("RHI-ORIGINAL-TEXTURE-STAGING-BYTE-CAPACITY");
@@ -126,7 +127,7 @@ MetalOriginalTextureUploadStaging::prepareOriginal(
         // writeBuffer performs the actual shared write or managed flush. No
         // source-created initialized flag or unflushed CPU shadow is admitted.
         const auto written = device.writeBuffer(*object, packed.data(), packed.size());
-        if (!written.success)
+        if (!written.ok())
             return reject("RHI-METAL-TEXTURE-STAGING-WRITE-FLUSH");
         object->sealWrites();
         if (const auto* id = Contract::validateBuffer(*object, packed.size(), b))

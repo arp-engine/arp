@@ -1,6 +1,6 @@
 #pragma once
 
-#include "rhi/gpu_descriptors.h"
+#include "rhi/frontend/model/shader_types.h"
 
 #include <array>
 
@@ -54,18 +54,22 @@ inline constexpr bool metalIndirectCommandSupportsDirectBinding(DescriptorType t
 // InputAttachment uses framebuffer-fetch, never a direct resource slot.
 // Null validates logical bindings; Vulkan retains set/binding; WebGPU uses
 // its group/binding lowering. None inherits Metal's physical slot limits.
+inline constexpr std::uint32_t metalBufferBindingSlotCount = 31u;
+inline constexpr std::uint32_t metalTextureBindingSlotCount = 128u;
+inline constexpr std::uint32_t metalSamplerBindingSlotCount = 16u;
+
 inline constexpr bool validMetalDirectBindingSlot(DescriptorType type, std::uint32_t slot)
 {
     switch (type) {
     case DescriptorType::UniformBuffer:
     case DescriptorType::StorageBuffer:
     case DescriptorType::ReadOnlyStorageBuffer:
-        return slot < 31u;
+        return slot < metalBufferBindingSlotCount;
     case DescriptorType::SampledTexture:
     case DescriptorType::StorageTexture:
-        return slot < 128u;
+        return slot < metalTextureBindingSlotCount;
     case DescriptorType::Sampler:
-        return slot < 16u;
+        return slot < metalSamplerBindingSlotCount;
     case DescriptorType::InputAttachment:
         return false;
     }
@@ -127,9 +131,9 @@ private:
         return nullptr;
     }
 
-    std::array<ShaderStage, 31> buffers_{};
-    std::array<ShaderStage, 128> textures_{};
-    std::array<ShaderStage, 16> samplers_{};
+    std::array<ShaderStage, metalBufferBindingSlotCount> buffers_{};
+    std::array<ShaderStage, metalTextureBindingSlotCount> textures_{};
+    std::array<ShaderStage, metalSamplerBindingSlotCount> samplers_{};
 };
 
 } // namespace arp::rhi::semantics

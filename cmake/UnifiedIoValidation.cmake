@@ -1,22 +1,22 @@
 # The CPU consumer stays registered when the full example is disabled.
 include("${CMAKE_CURRENT_LIST_DIR}/ArpQueenShaderSourceValidation.cmake")
-add_test(NAME arp_scriptvm_native_class_argument_tests
-    COMMAND arp_scriptvm_semantic_runtime_tests --native-class-argument)
-set_tests_properties(arp_scriptvm_native_class_argument_tests
+add_test(NAME arp_script_native_class_argument_tests
+    COMMAND arp_script_semantic_runtime_tests --native-class-argument)
+set_tests_properties(arp_script_native_class_argument_tests
     PROPERTIES TIMEOUT 30 LABELS "script;io;contract")
 
 arp_add_script_plugin(MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/modules/io/io.arpplugin"
-    TARGET arp_io_source_plugin LINK_LIBRARIES arp_scriptvm_runtime arp_core)
+    TARGET arp_io_source_plugin LINK_LIBRARIES arp_script_runtime arp_core)
 arp_add_script_plugin(MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/modules/asset/asset.arpplugin"
-    TARGET arp_asset_source_plugin LINK_LIBRARIES arp_assets arp_resource arp_scriptvm_runtime)
+    TARGET arp_asset_source_plugin LINK_LIBRARIES arp_assets arp_resource arp_script_runtime)
 add_executable(arp_asset_glb_source_binding_tests tests/contract/asset_glb_source_binding_tests.cpp
     $<TARGET_OBJECTS:arp_io_source_plugin_static> $<TARGET_OBJECTS:arp_asset_source_plugin_static>)
 target_include_directories(arp_asset_glb_source_binding_tests PRIVATE . src)
 if(EMSCRIPTEN OR APPLE)
-    target_link_libraries(arp_asset_glb_source_binding_tests PRIVATE arp_resource arp_3d arp_scriptvm_host_plugin_runtime)
+    target_link_libraries(arp_asset_glb_source_binding_tests PRIVATE arp_resource arp_3d arp_script_host_plugin_runtime)
 else()
     target_link_libraries(arp_asset_glb_source_binding_tests PRIVATE
-        "$<LINK_GROUP:RESCAN,arp_resource,arp_3d,arp_scriptvm_host_plugin_runtime>")
+        "$<LINK_GROUP:RESCAN,arp_resource,arp_3d,arp_script_host_plugin_runtime,arp_ui_render_resources,arp_sprite_resources>")
 endif()
 if(NOT MSVC)
     target_compile_options(arp_asset_glb_source_binding_tests PRIVATE -UNDEBUG)
@@ -152,10 +152,10 @@ set_tests_properties(arp_glb_skeletal_source_tests arp_glb_skeletal_source_smoke
 add_executable(arp_animation_interpolation_tests tests/contract/animation_interpolation_tests.cpp)
 target_include_directories(arp_animation_interpolation_tests PRIVATE . src)
 if(EMSCRIPTEN OR APPLE)
-    target_link_libraries(arp_animation_interpolation_tests PRIVATE arp_resource arp_scriptvm_host_plugin_runtime arp_3d)
+    target_link_libraries(arp_animation_interpolation_tests PRIVATE arp_resource arp_script_host_plugin_runtime arp_3d)
 else()
     target_link_libraries(arp_animation_interpolation_tests PRIVATE
-        "$<LINK_GROUP:RESCAN,arp_resource,arp_scriptvm_host_plugin_runtime,arp_3d>")
+        "$<LINK_GROUP:RESCAN,arp_resource,arp_script_host_plugin_runtime,arp_3d,arp_ui_render_resources,arp_sprite_resources>")
 endif()
 if(NOT MSVC)
     target_compile_options(arp_animation_interpolation_tests PRIVATE -UNDEBUG)
@@ -241,10 +241,10 @@ endforeach()
 add_executable(arp_vegetation_catalog_source_tests tests/contract/vegetation_catalog_source_tests.cpp)
 target_include_directories(arp_vegetation_catalog_source_tests PRIVATE . src)
 if(EMSCRIPTEN OR APPLE)
-    target_link_libraries(arp_vegetation_catalog_source_tests PRIVATE arp_resource arp_scriptvm_host_plugin_runtime arp_3d)
+    target_link_libraries(arp_vegetation_catalog_source_tests PRIVATE arp_resource arp_script_host_plugin_runtime arp_3d)
 else()
     target_link_libraries(arp_vegetation_catalog_source_tests PRIVATE
-        "$<LINK_GROUP:RESCAN,arp_resource,arp_scriptvm_host_plugin_runtime,arp_3d>")
+        "$<LINK_GROUP:RESCAN,arp_resource,arp_script_host_plugin_runtime,arp_3d,arp_ui_render_resources,arp_sprite_resources>")
 endif()
 if(NOT MSVC)
     target_compile_options(arp_vegetation_catalog_source_tests PRIVATE -UNDEBUG)
@@ -277,10 +277,10 @@ set_tests_properties(arp_static_scene_glb_source_tests arp_static_scene_glb_sour
 add_executable(arp_environment_lod_source_tests tests/contract/environment_lod_source_tests.cpp)
 target_include_directories(arp_environment_lod_source_tests PRIVATE . src)
 if(EMSCRIPTEN OR APPLE)
-    target_link_libraries(arp_environment_lod_source_tests PRIVATE arp_resource arp_scriptvm_host_plugin_runtime arp_3d)
+    target_link_libraries(arp_environment_lod_source_tests PRIVATE arp_resource arp_script_host_plugin_runtime arp_3d)
 else()
     target_link_libraries(arp_environment_lod_source_tests PRIVATE
-        "$<LINK_GROUP:RESCAN,arp_resource,arp_scriptvm_host_plugin_runtime,arp_3d>")
+        "$<LINK_GROUP:RESCAN,arp_resource,arp_script_host_plugin_runtime,arp_3d,arp_ui_render_resources,arp_sprite_resources>")
 endif()
 if(NOT MSVC)
     target_compile_options(arp_environment_lod_source_tests PRIVATE -UNDEBUG)
@@ -308,10 +308,10 @@ endif()
 add_executable(arp_named_glb_source_tests tests/contract/named_glb_source_tests.cpp)
 target_include_directories(arp_named_glb_source_tests PRIVATE . src)
 if(EMSCRIPTEN OR APPLE)
-    target_link_libraries(arp_named_glb_source_tests PRIVATE arp_resource arp_scriptvm_host_plugin_runtime arp_3d)
+    target_link_libraries(arp_named_glb_source_tests PRIVATE arp_resource arp_script_host_plugin_runtime arp_3d)
 else()
     target_link_libraries(arp_named_glb_source_tests PRIVATE
-        "$<LINK_GROUP:RESCAN,arp_resource,arp_scriptvm_host_plugin_runtime,arp_3d>")
+        "$<LINK_GROUP:RESCAN,arp_resource,arp_script_host_plugin_runtime,arp_3d,arp_ui_render_resources,arp_sprite_resources>")
 endif()
 if(NOT MSVC)
     target_compile_options(arp_named_glb_source_tests PRIVATE -UNDEBUG)
@@ -336,10 +336,10 @@ endif()
 add_executable(arp_vegetation_authoring_source_tests tests/contract/vegetation_authoring_source_tests.cpp)
 target_include_directories(arp_vegetation_authoring_source_tests PRIVATE . src)
 if(EMSCRIPTEN OR APPLE)
-    target_link_libraries(arp_vegetation_authoring_source_tests PRIVATE arp_resource arp_scriptvm_host_plugin_runtime arp_3d)
+    target_link_libraries(arp_vegetation_authoring_source_tests PRIVATE arp_resource arp_script_host_plugin_runtime arp_3d)
 else()
     target_link_libraries(arp_vegetation_authoring_source_tests PRIVATE
-        "$<LINK_GROUP:RESCAN,arp_resource,arp_scriptvm_host_plugin_runtime,arp_3d>")
+        "$<LINK_GROUP:RESCAN,arp_resource,arp_script_host_plugin_runtime,arp_3d,arp_ui_render_resources,arp_sprite_resources>")
 endif()
 if(NOT MSVC)
     target_compile_options(arp_vegetation_authoring_source_tests PRIVATE -UNDEBUG)
@@ -361,10 +361,10 @@ endif()
 add_executable(arp_shadow_lod_source_tests tests/contract/shadow_lod_source_tests.cpp)
 target_include_directories(arp_shadow_lod_source_tests PRIVATE . src)
 if(EMSCRIPTEN OR APPLE)
-    target_link_libraries(arp_shadow_lod_source_tests PRIVATE arp_resource arp_scriptvm_host_plugin_runtime arp_3d)
+    target_link_libraries(arp_shadow_lod_source_tests PRIVATE arp_resource arp_script_host_plugin_runtime arp_3d)
 else()
     target_link_libraries(arp_shadow_lod_source_tests PRIVATE
-        "$<LINK_GROUP:RESCAN,arp_resource,arp_scriptvm_host_plugin_runtime,arp_3d>")
+        "$<LINK_GROUP:RESCAN,arp_resource,arp_script_host_plugin_runtime,arp_3d,arp_ui_render_resources,arp_sprite_resources>")
 endif()
 if(NOT MSVC)
     target_compile_options(arp_shadow_lod_source_tests PRIVATE -UNDEBUG)
@@ -386,10 +386,10 @@ endif()
 add_executable(arp_mesh_glb_source_tests tests/contract/mesh_glb_source_tests.cpp)
 target_include_directories(arp_mesh_glb_source_tests PRIVATE . src)
 if(EMSCRIPTEN OR APPLE)
-    target_link_libraries(arp_mesh_glb_source_tests PRIVATE arp_resource arp_scriptvm_host_plugin_runtime arp_3d)
+    target_link_libraries(arp_mesh_glb_source_tests PRIVATE arp_resource arp_script_host_plugin_runtime arp_3d)
 else()
     target_link_libraries(arp_mesh_glb_source_tests PRIVATE
-        "$<LINK_GROUP:RESCAN,arp_resource,arp_scriptvm_host_plugin_runtime,arp_3d>")
+        "$<LINK_GROUP:RESCAN,arp_resource,arp_script_host_plugin_runtime,arp_3d,arp_ui_render_resources,arp_sprite_resources>")
 endif()
 if(NOT MSVC)
     target_compile_options(arp_mesh_glb_source_tests PRIVATE -UNDEBUG)
@@ -429,10 +429,10 @@ set_tests_properties(arp_glb_source_bytes_tests arp_glb_source_bytes_smoke
 add_executable(arp_scene_2d_source_tests tests/contract/scene_2d_source_tests.cpp)
 target_include_directories(arp_scene_2d_source_tests PRIVATE . src)
 if(EMSCRIPTEN OR APPLE)
-    target_link_libraries(arp_scene_2d_source_tests PRIVATE arp_2d_resources arp_2d arp_resource arp_scriptvm_host_plugin_runtime arp_3d)
+    target_link_libraries(arp_scene_2d_source_tests PRIVATE arp_2d_resources arp_2d arp_resource arp_script_host_plugin_runtime arp_3d)
 else()
     target_link_libraries(arp_scene_2d_source_tests PRIVATE
-        "$<LINK_GROUP:RESCAN,arp_2d_resources,arp_2d,arp_resource,arp_scriptvm_host_plugin_runtime,arp_3d>")
+        "$<LINK_GROUP:RESCAN,arp_2d_resources,arp_2d,arp_resource,arp_script_host_plugin_runtime,arp_3d,arp_ui_render_resources,arp_sprite_resources>")
 endif()
 if(NOT MSVC)
     target_compile_options(arp_scene_2d_source_tests PRIVATE -UNDEBUG)
@@ -482,16 +482,33 @@ if(SLANGC_EXECUTABLE AND SPIRV_REFLECT_EXECUTABLE)
     foreach(target IN ITEMS arp_build_a_queen arp_survivors)
         if(TARGET ${target})
             add_dependencies(${target} arp_generated_contract_shader_fixtures)
+            # Samples load their cold Null validation package beside the
+            # executable, which may live below the top-level build directory.
+            foreach(extension IN ITEMS slang spv metal wgsl reflection.yaml artifact-set.yaml)
+                set(fixture "${CMAKE_BINARY_DIR}/null_hidden_frame_smoke.${extension}")
+                add_custom_command(TARGET ${target} POST_BUILD
+                    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${fixture}"
+                        "$<TARGET_FILE_DIR:${target}>/null_hidden_frame_smoke.${extension}"
+                    VERBATIM)
+                set_property(TARGET ${target} APPEND PROPERTY LINK_DEPENDS "${fixture}")
+            endforeach()
         endif()
     endforeach()
-    foreach(target IN ITEMS arp_rhi_null_hidden_frame_smoke_tests arp_allocator_backing_tests arp_rhi_pipeline_contract_tests
+    foreach(target IN ITEMS arp_sprite_render_publisher_tests arp_independent_render_world_tests arp_scene_render_publisher_tests arp_surface_render_capture_tests arp_rhi_null_hidden_frame_smoke_tests arp_rhi_vulkan_original_graphics_tests
+        arp_allocator_backing_tests arp_rhi_pipeline_contract_tests
         arp_rhi_command_contract_tests arp_rhi_dynamic_viewport_scissor_contract_tests
         arp_rhi_depth_bias_clamp_contract_tests arp_rhi_webgl_profile_contract_tests arp_render_graph_tests
         arp_render_graph_rhi_execution_tests
-        arp_rhi_cache_budget_tests arp_rhi_bindless_contract_tests arp_rhi_webgpu_device_contract_tests)
+        arp_rhi_cache_budget_tests arp_rhi_bindless_contract_tests arp_rhi_webgpu_device_contract_tests
+        arp_rhi_webgpu_ordinary_pipeline_browser_smoke
+        arp_rhi_buffer_placement_tests arp_cloud_compact_history_tests arp_cloud_scene_binding_tests
+        arp_perspective_surface_error_projection_tests
+        arp_query_native_loss_tests arp_query_pass_timing_tests arp_scene_opaque_producer_tests arp_scene_pbr_producer_tests arp_rhi_render_pass_storage_tests
+        arp_static_mesh_source_ranges_tests)
         if(TARGET ${target})
             add_dependencies(${target} arp_generated_contract_shader_fixtures)
             if(EMSCRIPTEN)
+                set_property(TARGET ${target} APPEND PROPERTY LINK_DEPENDS ${arp_contract_shader_outputs})
                 foreach(output IN LISTS arp_contract_shader_outputs)
                     get_filename_component(name "${output}" NAME)
                     target_link_options(${target} PRIVATE "SHELL:--preload-file \"${output}@/${name}\"")
@@ -503,20 +520,35 @@ if(SLANGC_EXECUTABLE AND SPIRV_REFLECT_EXECUTABLE)
             endif()
         endif()
     endforeach()
+    foreach(test IN ITEMS arp_rhi_buffer_placement_contract arp_rhi_buffer_placement_null_smoke
+        arp_cloud_compact_history_contract arp_cloud_compact_history_null_smoke
+        arp_cloud_scene_binding_contract arp_cloud_scene_binding_null_smoke
+        arp_query_native_loss_contract arp_query_native_loss_null_smoke
+        arp_query_pass_timing_contract arp_query_pass_timing_null_smoke
+        arp_rhi_render_pass_storage_contract arp_rhi_render_pass_storage_null_smoke)
+        if(TEST ${test} AND NOT EMSCRIPTEN)
+            set_tests_properties(${test} PROPERTIES WORKING_DIRECTORY "${CMAKE_BINARY_DIR}")
+        endif()
+    endforeach()
 endif()
 
 add_test(NAME arp_generated_shader_publication_tests
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/tooling/generated_shader_publication_tests.py")
 set_tests_properties(arp_generated_shader_publication_tests PROPERTIES TIMEOUT 30 LABELS "shader;io;tooling")
+
+add_test(NAME arp_legacy_surface_vertex_tests
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/tooling/legacy_surface_vertex_tests.py")
+set_tests_properties(arp_legacy_surface_vertex_tests PROPERTIES TIMEOUT 30 LABELS "shader;tooling")
 add_executable(arp_generated_shader_artifact_set_tests tests/contract/generated_shader_artifact_set_tests.cpp)
 target_include_directories(arp_generated_shader_artifact_set_tests PRIVATE . src)
 if(EMSCRIPTEN OR APPLE)
-    target_link_libraries(arp_generated_shader_artifact_set_tests PRIVATE arp_renderer arp_rhi arp_rhi_semantics arp_resource arp_scriptvm_host_plugin_runtime arp_3d)
+    target_link_libraries(arp_generated_shader_artifact_set_tests PRIVATE arp_renderer arp_rhi arp_rhi_semantics arp_resource arp_script_host_plugin_runtime arp_3d)
 else()
     target_link_libraries(arp_generated_shader_artifact_set_tests PRIVATE
-        arp_renderer "$<LINK_GROUP:RESCAN,arp_ui_runtime,arp_resource,arp_scriptvm_host_plugin_runtime,arp_3d>"
+        arp_renderer "$<LINK_GROUP:RESCAN,arp_ui_runtime,arp_resource,arp_script_host_plugin_runtime,arp_3d,arp_ui_render_resources,arp_sprite_resources>"
         "$<LINK_GROUP:RESCAN,arp_rhi,arp_rhi_semantics>")
 endif()
+target_link_libraries(arp_generated_shader_artifact_set_tests PRIVATE arp_rhi_null)
 if(NOT MSVC)
     target_compile_options(arp_generated_shader_artifact_set_tests PRIVATE -UNDEBUG)
 endif()
@@ -568,9 +600,9 @@ foreach(source IN ITEMS tests/contract/ui_document_source_tests.cpp
     add_executable(${target} "${source}")
     target_include_directories(${target} PRIVATE . src)
     if(EMSCRIPTEN OR APPLE)
-        target_link_libraries(${target} PRIVATE arp_ui_runtime arp_resource arp_scriptvm_host_plugin_runtime arp_3d)
+        target_link_libraries(${target} PRIVATE arp_ui_runtime arp_resource arp_script_host_plugin_runtime arp_3d)
     else()
-        target_link_libraries(${target} PRIVATE "$<LINK_GROUP:RESCAN,arp_ui_runtime,arp_resource,arp_scriptvm_host_plugin_runtime,arp_3d>")
+        target_link_libraries(${target} PRIVATE "$<LINK_GROUP:RESCAN,arp_ui_runtime,arp_resource,arp_script_host_plugin_runtime,arp_3d,arp_ui_render_resources,arp_sprite_resources>")
     endif()
     if(MSVC)
         target_compile_options(${target} PRIVATE /UNDEBUG)
@@ -593,10 +625,10 @@ if(NOT EMSCRIPTEN)
     target_include_directories(arp_ui_atlas_metadata_resource_tests PRIVATE . src)
     if(APPLE)
         target_link_libraries(arp_ui_atlas_metadata_resource_tests PRIVATE
-            arp_ui_runtime arp_resource arp_scriptvm_host_plugin_runtime arp_3d)
+            arp_ui_runtime arp_resource arp_script_host_plugin_runtime arp_3d)
     else()
         target_link_libraries(arp_ui_atlas_metadata_resource_tests PRIVATE arp_ui_runtime
-            "$<LINK_GROUP:RESCAN,arp_resource,arp_scriptvm_host_plugin_runtime,arp_3d>")
+            "$<LINK_GROUP:RESCAN,arp_resource,arp_script_host_plugin_runtime,arp_3d,arp_ui_render_resources,arp_sprite_resources>")
     endif()
     target_compile_options(arp_ui_atlas_metadata_resource_tests PRIVATE -UNDEBUG)
     arp_add_mingw_static_runtime(arp_ui_atlas_metadata_resource_tests)
@@ -607,13 +639,14 @@ endif()
 add_executable(arp_ui_startup_bundle_resource_tests
     tests/integration/ui_startup_bundle_resource_tests.cpp)
 target_include_directories(arp_ui_startup_bundle_resource_tests PRIVATE . src)
+target_link_libraries(arp_ui_startup_bundle_resource_tests PRIVATE arp_ui_presentation_resources)
 if(EMSCRIPTEN OR APPLE)
     target_link_libraries(arp_ui_startup_bundle_resource_tests PRIVATE
-        arp_renderer arp_resource arp_scriptvm_host_plugin_runtime arp_3d)
+        arp_renderer arp_resource arp_script_host_plugin_runtime arp_3d)
 else()
     target_link_libraries(arp_ui_startup_bundle_resource_tests PRIVATE
         arp_renderer
-        "$<LINK_GROUP:RESCAN,arp_ui_runtime,arp_resource,arp_scriptvm_host_plugin_runtime,arp_3d>"
+        "$<LINK_GROUP:RESCAN,arp_ui_runtime,arp_resource,arp_script_host_plugin_runtime,arp_3d,arp_ui_render_resources,arp_sprite_resources>"
         "$<LINK_GROUP:RESCAN,arp_rhi,arp_rhi_semantics>")
 endif()
 if(NOT MSVC)
@@ -626,13 +659,14 @@ set_tests_properties(arp_ui_startup_bundle_resource_tests PROPERTIES TIMEOUT 60 
 add_executable(arp_ui_resource_reload_tests
     tests/contract/ui_resource_reload_tests.cpp)
 target_include_directories(arp_ui_resource_reload_tests PRIVATE . src)
+target_link_libraries(arp_ui_resource_reload_tests PRIVATE arp_ui_presentation_resources)
 if(EMSCRIPTEN OR APPLE)
     target_link_libraries(arp_ui_resource_reload_tests PRIVATE
-        arp_renderer arp_resource arp_scriptvm_host_plugin_runtime arp_3d)
+        arp_renderer arp_resource arp_script_host_plugin_runtime arp_3d)
 else()
     target_link_libraries(arp_ui_resource_reload_tests PRIVATE
         arp_renderer
-        "$<LINK_GROUP:RESCAN,arp_ui_runtime,arp_resource,arp_scriptvm_host_plugin_runtime,arp_3d>"
+        "$<LINK_GROUP:RESCAN,arp_ui_runtime,arp_resource,arp_script_host_plugin_runtime,arp_3d,arp_ui_render_resources,arp_sprite_resources>"
         "$<LINK_GROUP:RESCAN,arp_rhi,arp_rhi_semantics>")
 endif()
 if(NOT MSVC)
@@ -649,12 +683,13 @@ add_executable(arp_bindless_package_source_tests tests/contract/bindless_package
 target_include_directories(arp_bindless_package_source_tests PRIVATE . src)
 if(EMSCRIPTEN OR APPLE)
     target_link_libraries(arp_bindless_package_source_tests PRIVATE arp_renderer
-        arp_resource arp_scriptvm_host_plugin_runtime arp_3d)
+        arp_resource arp_script_host_plugin_runtime arp_3d)
 else()
     target_link_libraries(arp_bindless_package_source_tests PRIVATE arp_renderer
-        "$<LINK_GROUP:RESCAN,arp_ui_runtime,arp_resource,arp_scriptvm_host_plugin_runtime,arp_3d>"
+        "$<LINK_GROUP:RESCAN,arp_ui_runtime,arp_resource,arp_script_host_plugin_runtime,arp_3d,arp_ui_render_resources,arp_sprite_resources>"
         "$<LINK_GROUP:RESCAN,arp_rhi,arp_rhi_semantics>")
 endif()
+target_link_libraries(arp_bindless_package_source_tests PRIVATE arp_rhi_null)
 if(NOT MSVC)
     target_compile_options(arp_bindless_package_source_tests PRIVATE -UNDEBUG)
 endif()
@@ -718,9 +753,9 @@ endforeach()
 foreach(target IN ITEMS arp_scene_2d_resource_tests arp_ui_bitmap_font_resource_tests)
     if(TARGET ${target})
         if(EMSCRIPTEN OR APPLE)
-            target_link_libraries(${target} PRIVATE arp_scriptvm_host_plugin_runtime)
+            target_link_libraries(${target} PRIVATE arp_script_host_plugin_runtime)
         else()
-            target_link_libraries(${target} PRIVATE "$<LINK_GROUP:RESCAN,arp_resource,arp_scriptvm_host_plugin_runtime,arp_3d>")
+            target_link_libraries(${target} PRIVATE "$<LINK_GROUP:RESCAN,arp_resource,arp_script_host_plugin_runtime,arp_3d,arp_ui_render_resources,arp_sprite_resources>")
         endif()
     endif()
 endforeach()
@@ -745,9 +780,9 @@ foreach(source IN ITEMS
         add_executable(${target} "${source}")
         target_include_directories(${target} PRIVATE . src)
         if(EMSCRIPTEN OR APPLE)
-            target_link_libraries(${target} PRIVATE arp_resource arp_scriptvm_host_plugin_runtime arp_3d)
+            target_link_libraries(${target} PRIVATE arp_resource arp_script_host_plugin_runtime arp_3d)
         else()
-            target_link_libraries(${target} PRIVATE "$<LINK_GROUP:RESCAN,arp_resource,arp_scriptvm_host_plugin_runtime,arp_3d>")
+            target_link_libraries(${target} PRIVATE "$<LINK_GROUP:RESCAN,arp_resource,arp_script_host_plugin_runtime,arp_3d,arp_ui_render_resources,arp_sprite_resources>")
         endif()
         if(MSVC)
             target_compile_options(${target} PRIVATE /UNDEBUG)
@@ -782,34 +817,34 @@ set_tests_properties(arp_resource_manager_owner_admission_quick_tests
 
 add_executable(arp_plugin_host_text_tests tests/contract/plugin_host_text_tests.cpp)
 target_include_directories(arp_plugin_host_text_tests PRIVATE . src)
-target_link_libraries(arp_plugin_host_text_tests PRIVATE arp_scriptvm_plugin_build)
+target_link_libraries(arp_plugin_host_text_tests PRIVATE arp_script_plugin_build)
 target_compile_options(arp_plugin_host_text_tests PRIVATE -UNDEBUG)
 arp_add_mingw_static_runtime(arp_plugin_host_text_tests)
 add_test(NAME arp_plugin_host_text_tests COMMAND arp_plugin_host_text_tests)
 add_test(NAME arp_plugin_host_text_quick_tests COMMAND arp_plugin_host_text_tests --quick)
 set_tests_properties(arp_plugin_host_text_tests arp_plugin_host_text_quick_tests
-    PROPERTIES TIMEOUT 120 LABELS "scriptvm;io")
-if(TARGET arp_scriptvm_aot_v5_dynamic_package_smoke)
-    add_test(NAME arp_scriptvm_aot_host_text_smoke
-        COMMAND arp_scriptvm_aot_v5_dynamic_package_smoke --host-text-smoke)
-    set_tests_properties(arp_scriptvm_aot_host_text_smoke PROPERTIES TIMEOUT 600 LABELS "scriptvm;io;smoke")
+    PROPERTIES TIMEOUT 120 LABELS "script;io")
+if(TARGET arp_script_aot_v5_dynamic_package_smoke)
+    add_test(NAME arp_script_aot_host_text_smoke
+        COMMAND arp_script_aot_v5_dynamic_package_smoke --host-text-smoke)
+    set_tests_properties(arp_script_aot_host_text_smoke PROPERTIES TIMEOUT 600 LABELS "script;io;smoke")
 endif()
 
 add_executable(arp_module_source_resolution_tests tests/contract/module_source_resolution_tests.cpp)
 target_include_directories(arp_module_source_resolution_tests PRIVATE . src)
-target_link_libraries(arp_module_source_resolution_tests PRIVATE arp_scriptvm_runtime
-    arp_scriptvm_ir arp_scriptvm_frontend arp_scriptvm_interpreter arp_scriptvm_aot_tooling)
+target_link_libraries(arp_module_source_resolution_tests PRIVATE arp_script_runtime
+    arp_script_ir arp_script_frontend arp_script_interpreter arp_script_aot_tooling)
 target_compile_options(arp_module_source_resolution_tests PRIVATE -UNDEBUG)
 arp_add_mingw_static_runtime(arp_module_source_resolution_tests)
 add_test(NAME arp_module_source_resolution_tests COMMAND arp_module_source_resolution_tests)
 add_test(NAME arp_module_source_resolution_quick_tests COMMAND arp_module_source_resolution_tests --quick)
 set_tests_properties(arp_module_source_resolution_tests arp_module_source_resolution_quick_tests
-    PROPERTIES TIMEOUT 120 LABELS "scriptvm;io")
+    PROPERTIES TIMEOUT 120 LABELS "script;io")
 
 add_executable(arp_script_package_source_tests tests/contract/script_package_source_tests.cpp)
 target_include_directories(arp_script_package_source_tests PRIVATE . src)
-target_link_libraries(arp_script_package_source_tests PRIVATE arp_scriptvm_runtime
-    arp_scriptvm_ir arp_scriptvm_frontend arp_scriptvm_interpreter arp_scriptvm_aot_tooling)
+target_link_libraries(arp_script_package_source_tests PRIVATE arp_script_runtime
+    arp_script_ir arp_script_frontend arp_script_interpreter arp_script_aot_tooling)
 target_compile_options(arp_script_package_source_tests PRIVATE -UNDEBUG)
 arp_add_mingw_static_runtime(arp_script_package_source_tests)
 set(script_source_manifest "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/aot/basic.package.yaml")
@@ -825,7 +860,7 @@ endif()
 add_test(NAME arp_script_package_source_tests COMMAND arp_script_package_source_tests)
 add_test(NAME arp_script_package_source_quick_tests COMMAND arp_script_package_source_tests --quick)
 set_tests_properties(arp_script_package_source_tests arp_script_package_source_quick_tests
-    PROPERTIES TIMEOUT 120 LABELS "scriptvm;io")
+    PROPERTIES TIMEOUT 120 LABELS "script;io")
 
 add_executable(arp_scene_document_source_tests tests/contract/scene_document_source_tests.cpp)
 target_include_directories(arp_scene_document_source_tests PRIVATE . src)
@@ -879,13 +914,13 @@ if(WIN32 AND NOT EMSCRIPTEN)
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/script_package_source_cli_tests.py"
             "$<TARGET_FILE:arp_script_aotc>" "$<TARGET_FILE:arp_script_package_source_tests>")
     set_tests_properties(arp_script_package_source_cli_tests PROPERTIES
-        TIMEOUT 120 LABELS "scriptvm;io;tooling")
+        TIMEOUT 120 LABELS "script;io;tooling")
     add_test(NAME arp_script_package_source_http_smoke
         COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/script_package_source_http_smoke.py"
             "$<TARGET_FILE:arp_script_package_source_tests>")
     set_tests_properties(arp_script_package_source_http_smoke PROPERTIES
-        TIMEOUT 120 LABELS "scriptvm;io;smoke")
+        TIMEOUT 120 LABELS "script;io;smoke")
     add_test(NAME arp_scene_document_source_http_smoke
         COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/scene_document_source_http_smoke.py"

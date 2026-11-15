@@ -10,11 +10,11 @@
 #include "rhi/backends/webgpu/webgpu_native_error_scope_batch.h"
 #include "rhi/backends/webgpu/webgpu_native_transfer_copy_lowering.h"
 #include "rhi/backends/webgpu/webgpu_transfer_retention.h"
-#include "rhi/frontend/memory_budget_ledger.h"
-#include "rhi/frontend/transfer_readback_cold_budget.h"
-#include "rhi/frontend/transfer_readback_content_intent.h"
-#include "rhi/frontend/transfer_readback_coverage.h"
-#include "rhi/frontend/transfer_readback_input.h"
+#include "rhi/frontend/memory/memory_budget_ledger.h"
+#include "rhi/frontend/transfer/transfer_readback_cold_budget.h"
+#include "rhi/frontend/transfer/transfer_readback_content_intent.h"
+#include "rhi/frontend/transfer/transfer_readback_coverage.h"
+#include "rhi/frontend/transfer/transfer_readback_input.h"
 
 #include <limits>
 

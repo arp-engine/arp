@@ -11,7 +11,10 @@
 #include "rhi/backends/metal/metal_original_bindless_graphics_pass.h"
 #include "rhi/backends/metal/metal_original_device_native_loss.h"
 #include "rhi/backends/metal/metal_original_texture_upload.h"
-#include "rhi/semantics/push_constant_validation.h"
+#include "rhi/frontend/memory/memory_shutdown_drain.h"
+#include "rhi/frontend/model/command_recording_state.h"
+#include "rhi/gpu_pipeline.h"
+#include "rhi/semantics/push_constant_validation_values.h"
 
 namespace arp::rhi_metal {
 std::shared_ptr<const MetalOriginalQueueAcceptance>
@@ -511,9 +514,6 @@ MetalRhiNativeCommandPayload::MetalRhiNativeCommandPayload(
       nativeCommandBuffer_(std::move(nativeCommandBuffer)),
       resourceRegistry_(std::move(resourceRegistry)),
       retainedResourcePayloads_(&core::defaultCpuMemoryResource()),
-      retainedResourcePayloadIdentities_(&core::defaultCpuMemoryResource()),
-      retainedStagingPayloads_(&core::defaultCpuMemoryResource()),
-      retainedArgumentBuffers_(&core::defaultCpuMemoryResource()),
       retainedBindlessPipelines_(maxBindlessPipelines),
       retainedBindlessSnapshots_(maxBindlessSnapshots),
       retainedPreparedBindings_(maxBindlessSnapshots),
@@ -573,7 +573,8 @@ bool MetalRhiNativeCommandPayload::recordVertexBufferBind(std::uint32_t,
     return false;
 }
 
-bool MetalRhiNativeCommandPayload::validateVertexStreams(std::pmr::string& diagnostics) const
+bool MetalRhiNativeCommandPayload::validateVertexStreams(
+    std::pmr::string& diagnostics, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t) const
 {
     if (!renderPipeline_ || !renderPipeline_->vertexStreams.success) {
         diagnostics = "RHI-METAL-VERTEX-STREAM-LOWERING-MISSING";
@@ -593,7 +594,8 @@ bool MetalRhiNativeCommandPayload::recordIndexBufferBind(
     const std::shared_ptr<MetalRhiNativeBufferPayload>&,
     rhi::IndexFormat,
     std::uint64_t,
-    std::pmr::string& diagnostics)
+    std::pmr::string& diagnostics,
+    const rhi::GpuBuffer::InitializedIndexContent*)
 {
     diagnostics = "RHI-METAL-INDEX-BUFFER-NATIVE-RUNTIME-UNAVAILABLE";
     return false;
@@ -672,8 +674,10 @@ bool MetalRhiNativeCommandPayload::recordDrawIndexed(std::uint32_t indexCount,
     std::uint32_t,
     std::int32_t,
     std::uint32_t,
-    std::pmr::string& diagnostics)
+    std::pmr::string& diagnostics,
+    rhi::CommandValidationMode validationMode)
 {
+    (void)validationMode;
     (void)indexCount;
     diagnostics = "RHI-METAL-DRAW-INDEXED-NATIVE-RUNTIME-UNAVAILABLE";
     return false;
@@ -710,15 +714,6 @@ bool MetalRhiNativeCommandPayload::recordDrawIndexedIndirect(
     std::pmr::string& diagnostics)
 {
     diagnostics = "RHI-METAL-DRAW-INDEXED-INDIRECT-NATIVE-RUNTIME-UNAVAILABLE";
-    return false;
-}
-
-bool MetalRhiNativeCommandPayload::recordGpuCountedIndirectCountBuffer(
-    const std::shared_ptr<MetalRhiNativeBufferPayload>&,
-    std::uint64_t,
-    std::pmr::string& diagnostics)
-{
-    diagnostics = "RHI-METAL-GPU-COUNTED-INDIRECT-NATIVE-RUNTIME-UNAVAILABLE";
     return false;
 }
 
@@ -1003,9 +998,11 @@ std::shared_ptr<MetalRhiNativeCommandPayload> createMetalRhiNativeCommandPayload
     std::uint32_t maxBindlessPipelines,
     std::uint32_t maxBindlessSnapshots,
     std::uint32_t maxBindlessGraphicsAccesses,
-    core::UniquePtr<rhi::common::CommandRetentionStorage> preparedRetention)
+    core::UniquePtr<rhi::common::CommandRetentionStorage> preparedRetention,
+    std::optional<std::uint32_t> maxResourceOwners,
+    std::optional<std::uint64_t> maxDescriptorStorageBytes)
 {
-    if (preparedRetention) {
+    if (preparedRetention || maxResourceOwners || maxDescriptorStorageBytes) {
         if (diagnostics)
             *diagnostics = "RHI-METAL-COMMAND-RETENTION-NATIVE-RUNTIME-UNAVAILABLE";
         return {};

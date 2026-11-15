@@ -1,7 +1,7 @@
 #pragma once
 
 #include "original_command_resource_states_fixture.h"
-#include "rhi/frontend/resource_texture_state_control.h"
+#include "rhi/frontend/resource/resource_texture_state_control.h"
 #include "rhi/gpu_device.h"
 #include "rhi/semantics/command_lowering.h"
 #include "versioned_mutation_array_fixture.h"
@@ -85,18 +85,21 @@ public:
             desc.initialState = S::CopySrc;
             const auto whole = rhi::defaultTextureSubresourceRange(desc);
             const R part{0u, 1u, 0u, 1u, A::Color}, other{1u, 1u, 1u, 1u, A::Color};
-            auto ordinary = device->createTexture(desc);
+            auto ordinary = device->createTexture(desc).takeValue();
             assert(ordinary && !ordinary->observeOriginalCommittedState(whole));
-            assert(!device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, domain));
-            assert(!device->prepareOriginalResourceRegistration(
-                {1u, true, 0u, 2u, 0u, 7u, bytes}, registry));
+            assert(device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, domain).ok());
+            assert(device
+                    ->prepareOriginalResourceRegistration(
+                        {1u, true, 0u, 2u, 0u, 7u, bytes}, registry)
+                    .ok());
             ordinary.reset();
             const auto make = [&]() {
                 try {
                     core::CpuMemoryQuotaScope scope(resources);
                     return device->createTexture(desc);
                 } catch (const std::bad_alloc&) {
-                    return core::UniquePtr<rhi::GpuTexture>{};
+                    return rhi::Result<core::UniquePtr<rhi::GpuTexture>>::failure(
+                        "RHI-ORIGINAL-REGISTRATION-ALLOCATION");
                 }
             };
             CpuQuotaFactoryFixture pressure(resources);
@@ -108,7 +111,7 @@ public:
                 assert(full.charged() && !make());
             }
             assert(device->memoryStats().allocatedBytes == memory);
-            auto a = make(), b = make();
+            auto a = make().takeValue(), b = make().takeValue();
             assert(a && b);
             auto first = a->observeOriginalCommittedState(whole),
                  equal = b->observeOriginalCommittedState(whole);
@@ -128,7 +131,7 @@ public:
             if (normalized) {
                 auto untouched = a->observeOriginalCommittedState(other);
                 assert(untouched);
-                assert(transition(*a, part, S::CopySrc, S::CopyDst, nullptr).success);
+                assert(transition(*a, part, S::CopySrc, S::CopyDst, nullptr).ok());
                 assert(a->subresourceState(part) == S::CopyDst
                     && a->subresourceState(other) == S::CopySrc);
                 assert(!a->observeOriginalCommittedState(whole));
@@ -136,56 +139,56 @@ public:
                 is(untouched->diagnostic(), "RHI-ORIGINAL-TEXTURE-STATE-STALE");
                 const auto beforeMixed = a->observeOriginalCommittedState(part);
                 assert(beforeMixed);
-                assert(!transition(*a, whole, S::Undefined, S::CopyDst, nullptr).success);
+                assert(!transition(*a, whole, S::Undefined, S::CopyDst, nullptr).ok());
                 assert(!a->validateOriginalCommittedState(*beforeMixed));
-                assert(transition(*a, part, S::CopyDst, S::CopySrc, nullptr).success);
+                assert(transition(*a, part, S::CopyDst, S::CopySrc, nullptr).ok());
                 is(first->diagnostic(), "RHI-ORIGINAL-TEXTURE-STATE-STALE");
                 const R vertical{0u, 2u, 0u, 1u, A::Color}, intersection{1u, 1u, 0u, 1u, A::Color},
                     horizontal{1u, 1u, 0u, 2u, A::Color};
-                assert(transition(*a, vertical, S::CopySrc, S::CopyDst, nullptr).success);
+                assert(transition(*a, vertical, S::CopySrc, S::CopyDst, nullptr).ok());
                 assert(a->subresourceState(intersection) == S::CopyDst
                     && a->subresourceState(other) == S::CopySrc);
                 is(a->originalCommittedStateDiagnostic(horizontal),
                     "RHI-ORIGINAL-TEXTURE-STATE-NONUNIFORM");
-                assert(transition(*a, intersection, S::CopyDst, S::ShaderRead, nullptr).success);
+                assert(transition(*a, intersection, S::CopyDst, S::ShaderRead, nullptr).ok());
                 is(a->originalCommittedStateDiagnostic(vertical),
                     "RHI-ORIGINAL-TEXTURE-STATE-NONUNIFORM");
-                assert(transition(*a, intersection, S::ShaderRead, S::CopyDst, nullptr).success);
-                assert(transition(*a, vertical, S::CopyDst, S::CopySrc, nullptr).success);
+                assert(transition(*a, intersection, S::ShaderRead, S::CopyDst, nullptr).ok());
+                assert(transition(*a, vertical, S::CopyDst, S::CopySrc, nullptr).ok());
             } else {
                 assert(!a->observeOriginalCommittedState(part));
                 is(a->originalCommittedStateDiagnostic(part),
                     "RHI-ORIGINAL-TEXTURE-STATE-PARTIAL-CONTROL-UNPROVEN");
-                assert(!transition(*a, part, S::CopySrc, S::CopyDst, nullptr).success
+                assert(!transition(*a, part, S::CopySrc, S::CopyDst, nullptr).ok()
                     && !a->validateOriginalCommittedState(*first));
             }
             auto current = a->observeOriginalCommittedState(whole);
             assert(current);
             core::MutationJournal journal, foreign;
-            assert(transition(*a, whole, S::CopySrc, S::CopyDst, &journal).success);
+            assert(transition(*a, whole, S::CopySrc, S::CopyDst, &journal).ok());
             assert(!a->observeOriginalCommittedState(whole));
             is(current->diagnostic(), "RHI-ORIGINAL-TEXTURE-STATE-PENDING");
-            assert(!transition(*a, whole, S::CopyDst, S::CopySrc, &foreign).success
-                && foreign.empty());
-            assert(!transition(*a, whole, S::CopyDst, S::CopySrc, nullptr).success);
+            assert(
+                !transition(*a, whole, S::CopyDst, S::CopySrc, &foreign).ok() && foreign.empty());
+            assert(!transition(*a, whole, S::CopyDst, S::CopySrc, nullptr).ok());
             journal.rollback();
             assert(a->subresourceState(whole) == S::CopySrc);
             is(current->diagnostic(), "RHI-ORIGINAL-TEXTURE-STATE-STALE");
             auto restored = a->observeOriginalCommittedState(whole);
             assert(restored);
-            assert(transition(*a, whole, S::CopySrc, S::CopyDst, &journal).success);
+            assert(transition(*a, whole, S::CopySrc, S::CopyDst, &journal).ok());
             journal.commit();
             is(restored->diagnostic(), "RHI-ORIGINAL-TEXTURE-STATE-STALE");
             const auto committed = a->observeOriginalCommittedState(whole);
             assert(committed && committed->state() == S::CopyDst);
-            assert(!transition(*a, whole, S::CopyDst, static_cast<S>(UINT32_MAX), nullptr).success
+            assert(!transition(*a, whole, S::CopyDst, static_cast<S>(UINT32_MAX), nullptr).ok()
                 && !committed->diagnostic());
             assert(!CpuQuotaFactoryFixture::verifyHotNoAllocation(
                 std::array{domain, registry, resources}, [&]() noexcept {
                     auto copy = *committed;
                     if (copy.diagnostic() || a->validateOriginalCommittedState(copy))
                         return "TEST-TEXTURE-COPY";
-                    if (!transition(*a, whole, S::CopyDst, S::CopySrc, &journal).success)
+                    if (!transition(*a, whole, S::CopyDst, S::CopySrc, &journal).ok())
                         return "TEST-TEXTURE-WRITE";
                     if (a->observeOriginalCommittedState(whole))
                         return "TEST-TEXTURE-PENDING";
@@ -196,24 +199,24 @@ public:
                 }));
             auto dying = b->observeOriginalCommittedState(whole);
             assert(dying);
-            assert(transition(*b, whole, S::CopySrc, S::CopyDst, &journal).success);
+            assert(transition(*b, whole, S::CopySrc, S::CopyDst, &journal).ok());
             b.reset();
             assert(journal.empty());
             is(dying->diagnostic(), "RHI-ORIGINAL-REGISTRATION-EXPIRED");
             auto terminal = a->observeOriginalCommittedState(whole);
             assert(terminal);
-            assert(transition(*a, whole, S::CopyDst, S::CopySrc, &journal).success);
+            assert(transition(*a, whole, S::CopyDst, S::CopySrc, &journal).ok());
             device->retireOriginalDeviceLifetime();
             // Legacy barrier results own PMR diagnostic strings. Their error
             // construction is tested without exhausted quotas; control entry
             // points and rollback have separate hot allocation0 coverage.
-            assert(!transition(*a, whole, S::CopySrc, S::CopyDst, nullptr).success);
-            assert(!transition(*a, whole, S::CopySrc, S::CopyDst, &foreign).success
-                && foreign.empty());
+            assert(!transition(*a, whole, S::CopySrc, S::CopyDst, nullptr).ok());
+            assert(
+                !transition(*a, whole, S::CopySrc, S::CopyDst, &foreign).ok() && foreign.empty());
             journal.rollback();
             assert(a->subresourceState(whole) == S::CopyDst
                 && !a->observeOriginalCommittedState(whole));
-            assert(!transition(*a, whole, S::CopyDst, S::CopySrc, nullptr).success);
+            assert(!transition(*a, whole, S::CopyDst, S::CopySrc, nullptr).ok());
             is(terminal->diagnostic(), "RHI-ORIGINAL-DEVICE-LIFETIME-RETIRED");
             a.reset();
             is(terminal->diagnostic(), "RHI-ORIGINAL-REGISTRATION-EXPIRED");
@@ -223,27 +226,29 @@ public:
         {
             auto device = create();
             assert(device);
-            assert(!device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, domain));
-            assert(!device->prepareOriginalResourceRegistration(
-                {1u, true, 0u, 1u, 0u, 5u, bytes}, registry));
+            assert(device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, domain).ok());
+            assert(device
+                    ->prepareOriginalResourceRegistration(
+                        {1u, true, 0u, 1u, 0u, 5u, bytes}, registry)
+                    .ok());
             rhi::TextureDesc desc;
             desc.extent = {2u, 2u, 1u};
             desc.format = rhi::TextureFormat::Rgba8Unorm;
             desc.usage = rhi::TextureUsage::CopySrc | rhi::TextureUsage::CopyDst;
             desc.initialState = S::CopySrc;
             core::CpuMemoryQuotaScope scope(resources);
-            auto texture = device->createTexture(desc);
+            auto texture = device->createTexture(desc).takeValue();
             assert(texture);
             const auto range = rhi::defaultTextureSubresourceRange(desc);
             core::MutationJournal journal, foreign;
-            assert(transition(*texture, range, S::CopySrc, S::CopyDst, &journal).success);
+            assert(transition(*texture, range, S::CopySrc, S::CopyDst, &journal).ok());
             device.reset();
-            assert(!transition(*texture, range, S::CopyDst, S::CopySrc, &foreign).success
+            assert(!transition(*texture, range, S::CopyDst, S::CopySrc, &foreign).ok()
                 && foreign.empty());
             journal.rollback();
             assert(texture->subresourceState(range) == S::CopySrc
                 && !texture->observeOriginalCommittedState(range));
-            assert(!transition(*texture, range, S::CopySrc, S::CopyDst, nullptr).success);
+            assert(!transition(*texture, range, S::CopySrc, S::CopyDst, nullptr).ok());
             is(texture->originalCommittedStateDiagnostic(range),
                 "RHI-ORIGINAL-DEVICE-LIFETIME-SHUTDOWN");
         }

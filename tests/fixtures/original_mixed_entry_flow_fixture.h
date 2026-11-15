@@ -1,7 +1,8 @@
 #pragma once
-#include "rhi/frontend/bindless_mixed_entry_flow.h"
-#include "rhi/frontend/bindless_root_callback.h"
-#include "rhi/frontend/bindless_root_fence_execution.h"
+#include "rhi/frontend/bindless/bindless_mixed_entry_flow.h"
+#include "rhi/frontend/bindless/bindless_root_callback.h"
+#include "rhi/frontend/bindless/bindless_root_fence_execution.h"
+#include "rhi/frontend/resource/completed_depth_texture_source.h"
 #include "rhi/semantics/bindless_original_execution_lowering.h"
 #include "rhi/semantics/bindless_root_program_lowering.h"
 
@@ -19,8 +20,7 @@ public:
         assert(Flow::validateIntent({2u, true, 1u}));
         assert(Flow::validateIntent({1u, false, 1u}));
         assert(Flow::validateIntent({1u, true, 0u}));
-        for (const auto backend :
-            {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGPU}) {
+        for (const auto backend : {Backend::Null, Backend::Vulkan, Backend::Metal}) {
             const auto d = Flow::lowering(backend);
             assert(d.validationAvailable && !d.diagnostic
                 && d.validatorOnly == (backend == Backend::Null));
@@ -93,8 +93,7 @@ public:
             wrong = b;
             wrong.maxAttachmentViews = 0u;
             assert(OriginalBindlessRootNativeClosureContract::validateBudget(wrong));
-            for (const auto backend :
-                {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGPU}) {
+            for (const auto backend : {Backend::Null, Backend::Vulkan, Backend::Metal}) {
                 const auto e =
                     semantics::OriginalBindlessExecutionLowering::lowering(backend, execution);
                 const auto l =
@@ -231,7 +230,7 @@ public:
             assert(bad.validate());
         }
         for (const auto backend :
-            {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGPU, Backend::WebGL}) {
+            {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGL}) {
             const auto cold =
                 semantics::OriginalBindlessRootCallbackColdLowering::lowering(backend, 5u);
             assert(cold.preparationAvailable == (backend == Backend::WebGPU));

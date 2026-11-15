@@ -149,12 +149,22 @@ struct TerrainPhysicsBounds {
     bool valid() const noexcept { return minX < maxX && minZ < maxZ; }
 };
 
+/// Borrowed synchronous scene-query predicate. Implementations must not allocate,
+/// throw, or mutate the world/metadata while a query is active. Only L2 handles
+/// cross this boundary; a backend must reject unmapped handles.
+class PhysicsBodyQueryFilter {
+public:
+    virtual ~PhysicsBodyQueryFilter() = default;
+    virtual bool accepts(PhysicsBodyHandle body) const noexcept = 0;
+};
+
 /// Shared filtering contract for scene queries. `layerMask` uses one bit per
 /// CollisionLayer value. Sensors are excluded unless explicitly requested.
 struct PhysicsQueryFilter {
     std::uint32_t layerMask = (1u << static_cast<std::uint32_t>(CollisionLayer::Count)) - 1u;
     PhysicsBodyHandle ignoredBody;
     bool includeTriggers = false;
+    const PhysicsBodyQueryFilter* bodyFilter = nullptr;
 };
 
 struct RaycastQuery {

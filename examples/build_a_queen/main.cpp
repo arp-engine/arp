@@ -10,8 +10,8 @@
 #include "platform/render_system.h"
 #include "platform/renderdoc_capture_scope.h"
 #include "rhi/backends/null/null_backend.h"
-#include "rhi/backends/null/null_hidden_frame_smoke.h"
 #include "scene_renderer.h"
+#include "tests/fixtures/null_hidden_frame_fixture.h"
 #include "ui/ui_font_source.h"
 
 #include <algorithm>
@@ -168,7 +168,7 @@ int runNullSmoke(const std::filesystem::path& executableDirectory)
         std::fprintf(stderr, "ARP-QUEEN-NULL-SHADER-PACKAGE\n");
         return 1;
     }
-    const auto report = rhi::NullHiddenFrameSmokeRunner(*device).run(
+    const auto report = test::NullHiddenFrameFixture(*device).run(
         {"BuildAQueenContract", {1280, 720}, rhi::TextureFormat::Bgra8Unorm, 2, &package});
     if (!report.success) {
         std::fprintf(stderr, "%s\n", report.diagnostics.c_str());
@@ -260,8 +260,19 @@ try {
         return 1;
     auto shaderSources = prepareShaders(windows, executableDir / "shaders", shaderBaseUrl);
     auto hudSources = prepareHud(windows, executableDir / "assets/native", hudBaseUrl);
-    auto renderSystem = platform::createDefaultRenderSystem(
-        windows, window, "Build A Queen", rhi::PresentationMode::VSync);
+#if defined(__EMSCRIPTEN__)
+    // Browser uploads copy the source immediately and request no persistent pool.
+    const rhi::semantics::UploadStagingMetadataBudget* stagingMetadata = nullptr;
+#else
+    const auto* stagingMetadata = &build_a_queen::HudRenderer::uploadStagingMetadata;
+#endif
+    auto renderSystem = platform::createDefaultRenderSystem(windows,
+        window,
+        "Build A Queen",
+        rhi::PresentationMode::VSync,
+        nullptr,
+        nullptr,
+        stagingMetadata);
     if (!renderSystem.valid()) {
         std::fprintf(stderr, "%s\n", renderSystem.diagnostics().c_str());
         return 1;

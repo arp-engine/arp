@@ -1,7 +1,7 @@
 #pragma once
 #include "core/runtime/bounded_terminal_observers.h"
 #include "rhi/backends/webgpu/webgpu_original_device_native_loss.h"
-#include "rhi/frontend/resource_device_validation.h"
+#include "rhi/frontend/resource/resource_device_validation.h"
 
 namespace arp::test {
 class OriginalObservedNativeLossBindingFixture;
@@ -27,20 +27,24 @@ class WebGpuOriginalObservedNativeLoss final : public WebGpuOriginalDeviceNative
 
 public:
     WebGpuOriginalObservedNativeLoss(ConstructionKey,
-        const rhi::OriginalDeviceLifetime::NativeLossReceiver& receiver,
+        const rhi::OriginalDeviceNativeLossReceiver& receiver,
         const rhi::OriginalDeviceNativeLossBudget& original,
-        const Contract::Request& request)
-        : WebGpuOriginalDeviceNativeLoss(
-              WebGpuOriginalDeviceNativeLoss::ConstructionKey{}, receiver, original),
+        const Contract::Request& request,
+        std::shared_ptr<const rhi::DeviceDiagnosticChannel> diagnostics = {})
+        : WebGpuOriginalDeviceNativeLoss(WebGpuOriginalDeviceNativeLoss::ConstructionKey{},
+              receiver,
+              original,
+              std::move(diagnostics)),
           request_(request), observers_(request.maxObserverSlots)
     {}
 
     static std::shared_ptr<rhi::OriginalDeviceNativeLossBinding> prepare(void* device,
-        const rhi::OriginalDeviceLifetime::NativeLossReceiver& receiver,
+        const rhi::OriginalDeviceNativeLossReceiver& receiver,
         const rhi::OriginalDeviceNativeLossBudget& original,
         const Contract::Request& request,
         std::shared_ptr<core::CpuMemoryQuota> quota,
-        const char*& diagnostic)
+        const char*& diagnostic,
+        std::shared_ptr<const rhi::DeviceDiagnosticChannel> diagnostics = {})
     {
         Contract::Requirements required;
         if ((diagnostic = Contract::inspect(
@@ -55,7 +59,7 @@ public:
         try {
             core::CpuMemoryQuotaScope scope(quota);
             auto binding = shareOriginal(core::makeUnique<WebGpuOriginalObservedNativeLoss>(
-                ConstructionKey{}, receiver, original, request));
+                ConstructionKey{}, receiver, original, request, std::move(diagnostics)));
             if (!binding->observers_.accepting()) {
                 diagnostic = "RHI-ORIGINAL-LOSS-OBSERVER-IDENTITY-EXHAUSTED";
                 return {};
@@ -164,13 +168,13 @@ private:
 
 inline std::shared_ptr<rhi::OriginalDeviceNativeLossBinding>
 WebGpuOriginalDeviceLossSource::prepareObserved(
-    const rhi::OriginalDeviceLifetime::NativeLossReceiver& receiver,
+    const rhi::OriginalDeviceNativeLossReceiver& receiver,
     const rhi::OriginalDeviceNativeLossBudget& original,
     const rhi::OriginalDeviceNativeLossObserverRequest& request,
     std::shared_ptr<core::CpuMemoryQuota> quota,
     const char*& diagnostic) const
 {
     return WebGpuOriginalObservedNativeLoss::prepare(
-        device_, receiver, original, request, std::move(quota), diagnostic);
+        device_, receiver, original, request, std::move(quota), diagnostic, diagnostics_);
 }
 } // namespace arp::rhi_webgpu

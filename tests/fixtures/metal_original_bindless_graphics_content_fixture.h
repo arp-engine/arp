@@ -10,7 +10,7 @@
 #include "rhi/backends/metal/metal_device.h"
 #include "rhi/backends/metal/metal_native_sync.h"
 #include "rhi/backends/metal/metal_original_bindless_graphics_pass.h"
-#include "rhi/frontend/bindless_graphics_execution.h"
+#include "rhi/frontend/bindless/bindless_graphics_execution.h"
 
 #include <chrono>
 #include <cstring>
@@ -213,7 +213,8 @@ public:
             const auto prepared = std::get<std::shared_ptr<const BindlessPreparedGraphicsBinding>>(
                 root->originalPrepared());
             auto encoder =
-                device->createCommandEncoder({"Completed Graphics standalone refusal", 1u, 1u});
+                device->createCommandEncoder({"Completed Graphics standalone refusal", 1u, 1u})
+                    .takeValue();
             assert(encoder);
             const auto native = rhi_metal::metalRhiNativePayloadFor(*encoder);
             assert(native);
@@ -815,7 +816,7 @@ public:
                         verifyAdditionalBuffers(*root);
                     else if (!depth)
                         MetalOriginalGraphicsBufferDataFixture::verify(*root);
-                    blocked->wait();
+                    blocked->wait().requireSuccess();
                     blocker.reset();
                     std::printf(
                         "BINDLESS_METAL_PUBLIC_ROOT_GRAPHICS1 root=%u fault=%u drop=%d retire-device=%d %s completion=real hot-completion0\n",

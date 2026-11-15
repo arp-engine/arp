@@ -1,4 +1,4 @@
-"""Original payload/output join: real browser rejection before and after submit."""
+"""Production execution and external pixels; test validation grants no authority."""
 import argparse
 import json
 from pathlib import Path
@@ -14,7 +14,6 @@ def main():
         parser.add_argument('--' + name, required=True)
     args = parser.parse_args()
     output = Path(args.output)
-    prefix = 'frame graph RHI queue submit failed: '
     cases = [
         (1, 'CLEAR', 0, False),
         (2, 'UNIFORM-SNAPSHOT', 0, False),
@@ -39,26 +38,34 @@ def main():
         result = BrowserContractRunner(args.browser, args.directory,
             f'pipeline.html?conformanceSampledOnly=1&conformanceSampledVersion={version}&conformanceFault={fault}',
             output / f'fault-{fault:02}', 60).run()
-        diagnostic = (prefix if fault < 10 or fault == 16 else '') + 'RHI-CONFORMANCE-ORIGINAL-' + label
+        diagnostic = 'RHI-CONFORMANCE-ORIGINAL-' + label
         if fault == 14:
             diagnostic = label
+        rejection_source = ('ExternalPixels' if fault == 5 else
+                            'TestWorkloadValidation' if fault < 10 or fault == 16 else
+                            'TestObservationAdmission')
         if (result.get('success') is not False or result.get('diagnostic') != diagnostic
                 or result.get('frames') != frames or result.get('rejectedAfterSubmit') is not accepted
+                or result.get('contractVersion') != 2
+                or result.get('observationSource') != 'ExternalTestReadPixels/1'
+                or result.get('rejectionSource') != rejection_source
                 or result.get('subscriptionsRetired') is not True
                 or any(result.get(k) is not False for k in
-                    ('sealedOutputValidated', 'gpuCompletionClaimed', 'productionReady', 'readinessPromoted'))):
+                    ('actualOutputValidated', 'sealedNativeReceipt', 'gpuCompletionClaimed', 'productionReady', 'readinessPromoted'))):
             raise RuntimeError(f'CONFORMANCE-ORIGINAL-FAULT-{fault}: {result!r}')
         summaries.append(dict(fault=fault, diagnostic=diagnostic, frames=frames,
-            rejectedAfterSubmit=accepted, sealedOutputValidated=False))
+            rejectedAfterSubmit=accepted, rejectionSource=rejection_source, actualOutputValidated=False))
     lost = BrowserContractRunner(args.browser, args.directory,
         'pipeline.html?conformanceSampledOnly=1&conformanceFault=17', output / 'context-loss', 60).run()
-    if (any(lost.get(k) is not True for k in ('success', 'sealedOutputValidated',
-            'contextLossAuditRejected', 'retiredAuditRejected', 'subscriptionsRetired'))
-            or any(lost.get(k) is not False for k in ('productionReady', 'gpuCompletionClaimed', 'readinessPromoted'))):
+    if (any(lost.get(k) is not True for k in ('success', 'actualOutputValidated',
+            'contextLossExecutionRejected', 'retiredExecutionRejected', 'subscriptionsRetired'))
+            or lost.get('contractVersion') != 2
+            or lost.get('observationSource') != 'ExternalTestReadPixels/1'
+            or any(lost.get(k) is not False for k in ('sealedNativeReceipt', 'productionReady', 'gpuCompletionClaimed', 'readinessPromoted'))):
         raise RuntimeError(f'CONFORMANCE-ORIGINAL-CONTEXT-LOSS: {lost!r}')
-    summaries.append(dict(contextLossAuditRejected=True, retiredAuditRejected=True))
+    summaries.append(dict(contextLossExecutionRejected=True, retiredExecutionRejected=True))
     (output / 'negative-summary.json').write_text(json.dumps(summaries, indent=2), encoding='utf8')
-    print('Original conformance: 16 native browser negative cases rejected; accepted output mismatch retained')
+    print('External conformance: 16 input/observation negatives; accepted native pixel mismatch retained')
 
 
 if __name__ == '__main__':

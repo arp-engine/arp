@@ -3,12 +3,17 @@
 #include "core/api.h"
 #include "core/memory/cpu_allocator.h"
 #include "core/ownership/lifetime_epoch.h"
-#include "rhi/frontend/descriptor_buffer_binding_range.h"
-#include "rhi/frontend/descriptor_completed_texture.h"
-#include "rhi/frontend/descriptor_original_buffer_range.h"
-#include "rhi/frontend/descriptor_texture_cell.h"
-#include "rhi/frontend/memory_cache_budget.h"
+#include "rhi/frontend/descriptor/descriptor_completed_texture.h"
+#include "rhi/frontend/descriptor/descriptor_original_buffer_range.h"
+#include "rhi/frontend/descriptor/descriptor_texture_cell.h"
+#include "rhi/frontend/model/descriptor_buffer_binding_range.h"
+#include "rhi/frontend/model/descriptor_types.h"
+#include "rhi/frontend/model/descriptor_write.h"
+#include "rhi/frontend/model/memory_cache_budget.h"
+#include "rhi/frontend/model/shader_types.h"
+#include "rhi/frontend/model/validation_result.h"
 #include "rhi/gpu_resources.h"
+#include "rhi/gpu_result.h"
 
 #include <cstdint>
 #include <memory>
@@ -17,114 +22,6 @@
 #include <vector>
 
 namespace arp::rhi {
-
-enum class DescriptorType {
-    SampledTexture,
-    StorageTexture,
-    Sampler,
-    UniformBuffer,
-    StorageBuffer,
-    /// Read-only storage buffer. WebGPU encodes this access mode in the
-    /// bind-group layout; Vulkan/Metal/Null retain their storage-buffer form.
-    ReadOnlyStorageBuffer,
-    /// Tile-local attachment read within a render pass (Vulkan input
-    /// attachment / Metal framebuffer fetch). On backends without subpass
-    /// support (WebGPU), the FrameGraph compiler auto-lowers this to a
-    /// cross-pass sampled texture binding.
-    InputAttachment
-};
-
-enum class ShaderStage : std::uint32_t {
-    None = 0,
-    Vertex = 1u << 0,
-    Fragment = 1u << 1,
-    Compute = 1u << 2,
-    TessellationControl = 1u << 3,
-    TessellationEvaluation = 1u << 4
-};
-
-enum class StorageTextureAccess : std::uint8_t {
-    WriteOnly,
-    ReadOnly,
-    ReadWrite,
-};
-
-inline ShaderStage operator|(ShaderStage lhs, ShaderStage rhs)
-{
-    return static_cast<ShaderStage>(
-        static_cast<std::uint32_t>(lhs) | static_cast<std::uint32_t>(rhs));
-}
-
-inline ShaderStage operator&(ShaderStage lhs, ShaderStage rhs)
-{
-    return static_cast<ShaderStage>(
-        static_cast<std::uint32_t>(lhs) & static_cast<std::uint32_t>(rhs));
-}
-
-struct ValidationResult {
-    ValidationResult() = default;
-
-    ValidationResult(bool valid, std::string_view message)
-        : success(valid), diagnostics(message.empty() ? "" : message.data(),
-                              message.size(),
-                              &core::defaultCpuMemoryResource())
-    {}
-
-    ValidationResult(const ValidationResult& other)
-        : success(other.success), diagnostics(other.diagnostics, &core::defaultCpuMemoryResource())
-    {}
-
-    ValidationResult(ValidationResult&&) noexcept = default;
-    ValidationResult& operator=(const ValidationResult&) = default;
-    ValidationResult& operator=(ValidationResult&&) noexcept = default;
-    bool success = false;
-    core::pmr::String diagnostics{&core::defaultCpuMemoryResource()};
-};
-
-struct DescriptorBindingDesc {
-    std::uint32_t binding = 0;
-    DescriptorType type = DescriptorType::SampledTexture;
-    ShaderStage stages = ShaderStage::None;
-    std::uint32_t arrayCount = 1;
-    bool tableBacked = false;
-    bool dynamicOffset = false;
-    bool textureViewDimensionConstrained = false;
-    TextureViewDimension textureViewDimension = TextureViewDimension::Texture2D;
-    /// SampledDepthView/1: true requires a depth-format, depth-aspect sampled
-    /// view on every backend. False adds no depth requirement. InputAttachment
-    /// retains its separate depth/color identity contract. Null validates;
-    /// Vulkan/Metal validate before native binding; WebGPU also lowers this
-    /// requirement to its depth sample type. No backend may bind color as depth.
-    bool depthTexture = false;
-    /// Storage texture format for StorageTexture bindings. WebGPU requires
-    /// the bind group layout to declare a concrete WGPUTextureFormat (it
-    /// cannot be inferred from the bound view at bind-group creation time),
-    /// so this field is the L2 contract source for the WebGPU lowering.
-    /// Vulkan/Metal/Null ignore it - they derive the format from the bound
-    /// texture view. Default Unknown is a contract error for StorageTexture
-    /// bindings on WebGPU (caught at bind group layout creation).
-    TextureFormat storageTextureFormat = TextureFormat::Unknown;
-    /// A sampled texture is filterable unless its L2 declaration says
-    /// otherwise. For Sampler bindings this same flag declares whether the
-    /// sampler is filtering; WebGPU uses it to reject invalid pairings with
-    /// depth or unfilterable-float textures. Backends that do not distinguish
-    /// the types retain their native sampled-texture lowering. Kept last to
-    /// preserve positional aggregate initializers used by existing
-    /// descriptor declarations.
-    bool sampledTextureFilterable = true;
-    /// A sampler used with textureSampleCompare / texture_depth_* resources.
-    /// WebGPU validates this at bind-group-layout creation, while Vulkan and
-    /// Metal derive it from the sampler state at descriptor binding time.
-    bool comparisonSampler = false;
-    // Native storage images may support both directions. WebGPU's explicit
-    // bind-group layout must match the compiled WGSL access declaration.
-    StorageTextureAccess storageTextureAccess = StorageTextureAccess::WriteOnly;
-};
-
-struct DescriptorLayoutDesc {
-    std::pmr::string name;
-    std::pmr::vector<DescriptorBindingDesc> bindings;
-};
 
 inline std::uint32_t dynamicOffsetBindingCount(const DescriptorLayoutDesc& layout)
 {
@@ -174,23 +71,11 @@ struct DescriptorTableSlotDesc {
     bool depthTexture = false;
 };
 
-struct PushConstantRange {
-    ShaderStage stages = ShaderStage::None;
-    std::uint32_t offsetBytes = 0;
-    std::uint32_t sizeBytes = 0;
-};
-
 struct PipelineLayoutDesc {
     std::pmr::vector<DescriptorLayoutDesc> descriptorLayouts;
     std::pmr::vector<DescriptorSetSlotDesc> descriptorSets;
     std::pmr::vector<DescriptorTableSlotDesc> descriptorTables;
     std::pmr::vector<PushConstantRange> pushConstantRanges;
-};
-
-struct DescriptorArenaDesc {
-    std::pmr::string label;
-    std::uint32_t maxSets = 0;
-    std::uint32_t maxDescriptors = 0;
 };
 
 struct DescriptorSetAllocation {
@@ -215,53 +100,6 @@ struct DescriptorTableDesc {
     TextureViewDimension textureViewDimension = TextureViewDimension::Texture2D;
     bool depthTexture = false;
 };
-
-enum class DescriptorResourceKind { Buffer, TextureView, Sampler };
-
-struct DescriptorBindingWrite {
-    std::uint32_t binding = 0;
-    DescriptorType type = DescriptorType::SampledTexture;
-    GpuResourceId resource;
-    DescriptorResourceKind resourceKind = DescriptorResourceKind::TextureView;
-    // The image layout required while this descriptor is consumed. Sampled
-    // reads normally use ShaderRead, but a texture can legally be sampled
-    // from GENERAL while another mip is bound for storage in the same pass.
-    // Keeping this explicit prevents backend-specific layout guessing.
-    ResourceState resourceState = ResourceState::ShaderRead;
-
-    /// The logical descriptor type remains `type`. When enabled, the RHI
-    /// backend must validate and consume `physicalType` for the resource
-    /// payload. This is the only code-level escape from logical type equality
-    /// and is reserved for an explicit lowering context.
-    struct PhysicalLowering {
-        bool enabled = false;
-        DescriptorType physicalType = DescriptorType::SampledTexture;
-        std::uint32_t logicalAttachmentIndex = UINT32_MAX;
-        /// Stable identity of the validated shader package that authorized
-        /// this physical lowering. Zero is invalid for an enabled ticket.
-        std::uint64_t shaderPackageHash = 0;
-    } physicalLowering;
-
-    /// Element selected by this write for an array binding. Scalar bindings
-    /// must use element zero. One write per element keeps resource identity
-    /// explicit and lets backends lower arrays without inferring a physical
-    /// slot from the logical binding number.
-    std::uint32_t arrayElement = 0;
-    DescriptorBufferBindingRange bufferBindingRange;
-};
-
-/// A descriptor write plus its logical descriptor-set identity. FrameGraph
-/// uses this value to route a lowered input attachment to the correct set
-/// without asking a backend to infer a set from a resource or name.
-struct SubpassInputDescriptorWrite {
-    std::uint32_t set = 0;
-    DescriptorBindingWrite write;
-};
-
-inline DescriptorType physicalDescriptorType(const DescriptorBindingWrite& write) noexcept
-{
-    return write.physicalLowering.enabled ? write.physicalLowering.physicalType : write.type;
-}
 
 inline ValidationResult validateDescriptorWriteLowering(const DescriptorBindingWrite& write)
 {
@@ -486,6 +324,8 @@ private:
 /// reject new use, including identical/cached writes. Retained native storage
 /// keeps already recorded work safe; it does not keep a public ID bindable.
 /// Consumers validate required elements again before recording their use.
+enum class DescriptorContentRequirement { WrittenElements, CompleteLayout };
+
 class ARP_API DescriptorSet : public DescriptorObject {
     friend class GpuDevice;
 
@@ -637,6 +477,9 @@ public:
             ? validateBinding(binding)
             : ValidationResult{false, "descriptor array element is not written"};
     }
+
+    // Backends may share publication checks across elements in one consumption.
+    virtual ValidationResult validateResources(DescriptorContentRequirement content) const;
 
     virtual DescriptorSetStats stats() const = 0;
 
@@ -1213,13 +1056,15 @@ public:
 
     virtual ~DescriptorArena() = default;
     virtual DescriptorSetAllocation allocateSet(const DescriptorLayoutDesc& layout) = 0;
-    virtual arp::core::UniquePtr<DescriptorSet> allocateDescriptorSet(
+    virtual Result<core::UniquePtr<DescriptorSet>> allocateDescriptorSet(
         const DescriptorSetDesc& desc) = 0;
     virtual DescriptorTableAllocation allocateTable(const DescriptorTableDesc& desc) = 0;
-    virtual arp::core::UniquePtr<DescriptorTable> allocateDescriptorTable(
+    virtual Result<core::UniquePtr<DescriptorTable>> allocateDescriptorTable(
         const DescriptorTableDesc& desc) = 0;
     virtual DescriptorArenaStats stats() const = 0;
-    virtual void reset() = 0;
+    // Reset invalidates the old generation even when a replacement reservation
+    // fails. Retained native storage remains owned by the old descriptors.
+    virtual Status reset() = 0;
 
     virtual core::LifetimeEpoch::Ticket allocationEpochTicket() const noexcept { return {}; }
 };
@@ -1277,16 +1122,16 @@ public:
     DescriptorCache& operator=(const DescriptorCache&) = delete;
 
     /// Acquire a descriptor arena matching the given config. Returns a cached
-    /// arena on hit (after calling reset() to clear allocations), or creates
-    /// and caches a new one on miss. Returns nullptr if the device cannot
-    /// create the arena.
-    DescriptorArena* acquireDescriptorArena(const DescriptorArenaDesc& desc);
+    /// arena on hit without resetting live allocations, or creates and caches
+    /// a new one on miss. Failure owns its operation diagnostic.
+    Result<DescriptorArena*> acquireDescriptorArena(const DescriptorArenaDesc& desc);
 
     /// Acquire a descriptor set from the given arena with the specified
     /// layout. On hit, the cached set is returned (the bindings must be
     /// rebound). On miss, a new set is allocated from the arena and cached.
-    /// Returns nullptr on allocation failure.
-    DescriptorSet* acquireDescriptorSet(const DescriptorSetDesc& desc, DescriptorArena* arena);
+    /// Returns a failed Result on allocation failure.
+    Result<DescriptorSet*> acquireDescriptorSet(
+        const DescriptorSetDesc& desc, DescriptorArena* arena);
 
     /// Mark the current frame as complete. All entries have their
     /// lastUsedFrameSerial updated.
@@ -1310,10 +1155,8 @@ public:
     std::uint32_t entryCount() const noexcept;
     /// Descriptor capacity is charged from each cached arena's declared
     /// maxDescriptors before the backend creates that arena.
-    bool configureBudget(const semantics::CacheBudget& budget) noexcept;
+    Status configureBudget(const semantics::CacheBudget& budget) noexcept;
     semantics::CacheBudgetStats budgetStats() const noexcept;
-
-    const char* lastBudgetDiagnostic() const noexcept { return lastBudgetDiagnostic_; }
 
     /// Reset all telemetry counters (for testing).
     void resetTelemetry();
@@ -1355,7 +1198,7 @@ private:
     std::uint64_t chargedDescriptors_ = 0u;
     std::uint64_t peakChargedDescriptors_ = 0u;
     std::uint64_t budgetRejectionCount_ = 0u;
-    const char* lastBudgetDiagnostic_ = nullptr;
+    Status failure(Status status) const noexcept;
 };
 
 } // namespace arp::rhi

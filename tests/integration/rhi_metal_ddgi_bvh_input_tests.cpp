@@ -5,6 +5,7 @@
 #include "rhi/backends/metal/metal_native_resources.h"
 #include "tests/fixtures/capability_override_device.h"
 #include "tests/fixtures/flat_terrain_surface.h"
+#include "tests/fixtures/submission_completion.h"
 
 #include <array>
 #include <cassert>
@@ -73,7 +74,7 @@ bool verifyBvh(arp::rhi::GpuDevice& device, Domain domain, bool mutate)
     PipelineLayoutDesc layoutDesc;
     layoutDesc.descriptorLayouts.push_back(descriptors);
     layoutDesc.descriptorSets.push_back({0u, descriptors.name});
-    auto layout = device.createPipelineLayout(layoutDesc);
+    auto layout = device.createPipelineLayout(layoutDesc).takeValue();
     assert(layout);
     const core::pmr::String prefix = ARP_INPUT_SHADER_DIR "/ddgi_bvh_input_consumer";
     ShaderPackageDesc package;
@@ -95,20 +96,24 @@ bool verifyBvh(arp::rhi::GpuDevice& device, Domain domain, bool mutate)
     pipelineDesc.layout = layout.get();
     pipelineDesc.shaderPackage = &package;
     pipelineDesc.computeShader = package.entrypoints[0];
-    auto pipeline = device.createComputePipeline(pipelineDesc);
-    auto output = device.createBuffer({"BvhOutput",
-        64u,
-        ResourceUsage::StorageBuffer | ResourceUsage::CopySrc,
-        MemoryUsage::GpuOnly,
-        ResourceState::Undefined});
-    auto readback = device.createBuffer({"BvhReadback",
-        64u,
-        ResourceUsage::CopyDst,
-        MemoryUsage::GpuToCpu,
-        ResourceState::CopyDst});
-    auto arena = device.createDescriptorArena({"BvhInputConsumer", 1u, 3u});
+    auto pipeline = device.createComputePipeline(pipelineDesc).takeValue();
+    auto output = device
+                      .createBuffer({"BvhOutput",
+                          64u,
+                          ResourceUsage::StorageBuffer | ResourceUsage::CopySrc,
+                          MemoryUsage::GpuOnly,
+                          ResourceState::Undefined})
+                      .takeValue();
+    auto readback = device
+                        .createBuffer({"BvhReadback",
+                            64u,
+                            ResourceUsage::CopyDst,
+                            MemoryUsage::GpuToCpu,
+                            ResourceState::CopyDst})
+                        .takeValue();
+    auto arena = device.createDescriptorArena({"BvhInputConsumer", 1u, 3u}).takeValue();
     assert(pipeline && output && readback && arena);
-    auto set = arena->allocateDescriptorSet({"BvhInputConsumer", descriptors});
+    auto set = arena->allocateDescriptorSet({"BvhInputConsumer", descriptors}).takeValue();
     assert(set);
     assert(
         set->write({0u,
@@ -127,35 +132,35 @@ bool verifyBvh(arp::rhi::GpuDevice& device, Domain domain, bool mutate)
                        DescriptorResourceKind::Buffer})
             .success);
     const auto record = [&] {
-        auto encoder = device.createCommandEncoder({"BvhInputConsumer"});
+        auto encoder = device.createCommandEncoder({"BvhInputConsumer"}).takeValue();
         assert(encoder);
         for (auto* input : {&leafBuffer, &nodeBuffer})
             if (input->state() != ResourceState::ShaderRead)
-                assert(
-                    encoder->transition(*input, input->state(), ResourceState::ShaderRead).success);
-        assert(encoder->transition(*output, output->state(), ResourceState::ShaderWrite).success);
+                assert(encoder->transition(*input, input->state(), ResourceState::ShaderRead).ok());
+        assert(encoder->transition(*output, output->state(), ResourceState::ShaderWrite).ok());
         auto pass = encoder->beginComputePass({"BvhInputConsumer"});
-        assert(pass && pass->setPipeline(*pipeline).success);
-        assert(pass->bindDescriptorSet(0u, *set).success);
-        assert(pass->dispatch(1u, 1u, 1u).success && pass->end().success);
-        assert(encoder->transition(*output, ResourceState::ShaderWrite, ResourceState::CopySrc)
-                .success);
-        auto copy = encoder->beginTransferPass({"BvhReadback"});
+        assert(pass && pass.value()->setPipeline(*pipeline).ok());
+        assert(pass.value()->bindDescriptorSet(0u, *set).ok());
+        assert(pass.value()->dispatch(1u, 1u, 1u).ok() && pass.value()->end().ok());
         assert(
-            copy && copy->copyBufferToBuffer({output->id(), readback->id(), 0u, 0u, 64u}).success);
-        assert(copy->end().success);
-        return encoder->finish();
+            encoder->transition(*output, ResourceState::ShaderWrite, ResourceState::CopySrc).ok());
+        auto copy = encoder->beginTransferPass({"BvhReadback"});
+        assert(copy
+            && copy.value()->copyBufferToBuffer({output->id(), readback->id(), 0u, 0u, 64u}).ok());
+        assert(copy.value()->end().ok());
+        auto finished = encoder->finish();
+        finished.status().requireSuccess();
+        return std::move(finished).takeValue();
     };
     auto commands = record();
-    auto fenceOwner = core::makeShared<core::UniquePtr<GpuFence>>(device.createFence());
-    const std::shared_ptr<GpuFence> completion(fenceOwner, fenceOwner->get());
-    auto gate = device.createTimelineSemaphore(0u);
-    assert(commands && completion && gate);
-    assert(device.queue()
-            .submit(*commands, gate.get(), 1u, nullptr, 0u, completion.get())
-            .hasAcceptedWork());
+    std::shared_ptr<const GpuCompletion> completion;
+    auto gate = device.createTimelineSemaphore(0u).takeValue();
+    assert(commands && gate);
+    assert(tests::submitWithCompletion(
+        device.queue(), *commands, gate.get(), 1u, nullptr, 0u, completion)
+            .accepted());
     const bool accepted = ddgi.acceptPreparedInput(token, completion);
-    const bool pending = !completion->isSignaled();
+    const bool pending = !completion->completed();
     const bool otherSlot = ddgi.inputSlotReady(1u);
     const auto reuse = ddgi.updateSceneBvh(bvh);
     const bool reused = reuse.success && reuse.reused && reuse.uploadBytes == 0u;
@@ -170,7 +175,7 @@ bool verifyBvh(arp::rhi::GpuDevice& device, Domain domain, bool mutate)
         changed = ddgi.updateSceneBvh(bvh);
     }
     gate->signal(1u);
-    completion->wait();
+    assert(completion->wait().ok());
     device.waitIdle();
     std::array<float, 16> sampled{};
     core::pmr::String diagnostic;
@@ -205,11 +210,10 @@ bool verifyBvh(arp::rhi::GpuDevice& device, Domain domain, bool mutate)
         push.scrollOffsetFrame[3] = 1.0f;
         assert(ddgi.prepareProbeUpdateSchedule(push, 2u).success);
         auto commandsB = record();
-        auto ownerB = core::makeShared<core::UniquePtr<GpuFence>>(device.createFence());
-        const std::shared_ptr<GpuFence> completionB(ownerB, ownerB->get());
-        assert(device.queue().submit(*commandsB, completionB.get()).hasAcceptedWork());
+        std::shared_ptr<const GpuCompletion> completionB;
+        assert(tests::submitWithCompletion(device.queue(), *commandsB, completionB).accepted());
         assert(ddgi.acceptPreparedInput(ddgi.preparedHistoryToken(), completionB));
-        completionB->wait();
+        assert(completionB->wait().ok());
         device.waitIdle();
         assert(rhi_metal::readMetalRhiNativeBuffer(rhi_metal::metalRhiNativePayloadFor(*readback),
             sampled.data(),
@@ -241,7 +245,7 @@ int main()
     desc.memoryBudgetBytes = 64u * 1024u * 1024u;
     desc.uploadStagingPageSizeBytes = 128u * 1024u;
     desc.uploadStagingMaxPageCount = 8u;
-    auto device = rhi_metal::createMetalRhiDevice(desc);
+    auto device = rhi_metal::createMetalRhiDevice(desc).takeValue();
     assert(device);
     bool controls = true, mutations = true;
     for (const auto domain : {Domain::Flat, Domain::Static, Domain::Dynamic}) {

@@ -137,7 +137,6 @@ public:
 private:
     TerrainGpuRhiUploaderResult failure(
         TerrainGpuPageBackendStatus status, const char* message) const;
-    bool backendCanExecute(core::pmr::String& diagnostics) const;
 
     struct OwnedPageTableSnapshot final {
         std::uint64_t generation = 0u;

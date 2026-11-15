@@ -16,9 +16,7 @@ struct WebGpuOrdinarySubmissionBudget {
 
 // WebOrdinaryClosedQueueSubmission/1. Generic/staging/upload remains closed.
 class WebGpuOrdinarySubmission final : public core::QuotaBoundSharedObjectIdentity {
-    friend class WebGpuBindlessRootIssuerPreparation;
     using TypedState = WebGpuCanonicalCallbackCustody::RuntimeState<WebGpuOriginalTypedColdCommand>;
-    using RootState = WebGpuCanonicalCallbackCustody::RuntimeState<WebGpuBindlessRootColdCommand>;
 
     class ConstructionKey {
         friend class WebGpuOrdinarySubmission;
@@ -56,13 +54,6 @@ public:
     {}
 
     ~WebGpuOrdinarySubmission();
-
-    WebGpuOrdinarySubmission(ConstructionKey,
-        std::shared_ptr<const WebGpuRecordedCommandProof> recording,
-        std::weak_ptr<RootState> state)
-        : recording_(std::move(recording)), canonicalState_(std::move(state)), canonicalMode_(true),
-          rootCanonicalMode_(true)
-    {}
 
     static const char* validateBudget(const WebGpuOrdinarySubmissionBudget& budget) noexcept
     {
@@ -113,15 +104,10 @@ private:
         std::weak_ptr<WebGpuCanonicalCallbackCustody::State>);
     std::shared_ptr<WebGpuCanonicalCallbackCustody::State> legacyCanonicalState() const noexcept;
     std::shared_ptr<TypedState> typedCanonicalState() const noexcept;
-    std::shared_ptr<RootState> rootCanonicalState() const noexcept;
-    static std::shared_ptr<WebGpuOrdinarySubmission> allocateRoot(
-        std::shared_ptr<const WebGpuRecordedCommandProof>, std::weak_ptr<RootState>);
-    static void completeRoot(void*, WebGpuNativeCompletionReceipt::Outcome) noexcept;
     template <class State>
     static void completePrepared(void*,
         WebGpuNativeCompletionReceipt::Outcome,
         WebGpuNativeCompletionReceipt::Callback) noexcept;
-    const char* rootColdDiagnostic() const noexcept;
     static std::shared_ptr<WebGpuOrdinarySubmission> allocateTyped(
         std::shared_ptr<const WebGpuRecordedCommandProof>, std::weak_ptr<TypedState>);
     static void completeTyped(void*, WebGpuNativeCompletionReceipt::Outcome) noexcept;
@@ -145,7 +131,6 @@ private:
     const std::weak_ptr<void> canonicalState_;
     const bool canonicalMode_ = false;
     const bool typedCanonicalMode_ = false;
-    const bool rootCanonicalMode_ = false;
     std::array<core::UniquePtr<Callback>, callbackCount> callbacks_;
     core::runtime::CompletionEvidenceBatch evidence_{callbackCount};
     Status status_ = Status::Ready;

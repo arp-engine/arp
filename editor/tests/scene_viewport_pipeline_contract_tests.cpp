@@ -95,17 +95,21 @@ int main()
     textureDesc.format = rhi::TextureFormat::Rgba8Unorm;
     textureDesc.usage = rhi::TextureUsage::Sampled;
     textureDesc.initialState = rhi::ResourceState::ShaderRead;
-    auto sampledTexture = nullDevice->createTexture(textureDesc);
+    auto textureCreation0 = nullDevice->createTexture(textureDesc);
+    auto sampledTexture = (textureCreation0 ? std::move(textureCreation0).takeValue()
+                                            : decltype(std::move(textureCreation0).takeValue()){});
     assert(sampledTexture);
     rhi::TextureViewDesc viewDesc;
     viewDesc.label = "DescriptorContractView";
     viewDesc.format = textureDesc.format;
     viewDesc.usage = rhi::TextureUsage::Sampled;
-    auto sampledView = nullDevice->createTextureView(*sampledTexture, viewDesc);
+    auto textureCreation1 = nullDevice->createTextureView(*sampledTexture, viewDesc);
+    auto sampledView = (textureCreation1 ? std::move(textureCreation1).takeValue()
+                                         : decltype(std::move(textureCreation1).takeValue()){});
     assert(sampledView);
     rhi::SamplerDesc samplerDesc;
     samplerDesc.label = "DescriptorContractSampler";
-    auto sampler = nullDevice->createSampler(samplerDesc);
+    auto sampler = nullDevice->createSampler(samplerDesc).takeValue();
     assert(sampler);
     for (std::size_t index = 0u; index < material.textures.size(); ++index) {
         material.textures[index].semantic =

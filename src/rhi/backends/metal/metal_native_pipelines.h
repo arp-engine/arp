@@ -5,6 +5,8 @@
 #include "rhi/gpu_pipeline.h"
 #include "rhi/semantics/metal_direct_binding_validation.h"
 #include "rhi/semantics/metal_vertex_stream_lowering.h"
+#include "rhi/semantics/native_command_lowering.h"
+#include "rhi/semantics/vertex_input_validation.h"
 #include "shader/spirv_msl_buffer_memory_lowering.h"
 
 #include <cstdint>
@@ -69,6 +71,13 @@ struct MetalRhiNativeStageBufferMemberMemory {
 };
 
 struct MetalRhiNativePipelinePayload {
+    // Initialized before publication, consumed without replanning at record time.
+    void prepareCommandLowering(const rhi::semantics::NativeBackendCapabilityContract&);
+    rhi::ValidationResult viewportScissorLowering{
+        false, "RHI-METAL-RENDER-PIPELINE-NATIVE-PAYLOAD-MISSING"};
+    std::array<rhi::ValidationResult, 2u> indirectLowering{{
+        {false, "RHI-METAL-RENDER-PIPELINE-NATIVE-PAYLOAD-MISSING"},
+        {false, "RHI-METAL-RENDER-PIPELINE-NATIVE-PAYLOAD-MISSING"}}};
     std::shared_ptr<void> nativeDevice;
     bool shaderModulePayloadPresent = false;
     bool renderPipelinePayloadPresent = false;
@@ -105,6 +114,8 @@ struct MetalRhiNativePipelinePayload {
     // binding is not necessarily the same slot in the MSL artifact.
     std::uint32_t pushConstantMetalBufferIndex = UINT32_MAX;
     rhi::semantics::MetalVertexStreamMapping vertexStreams;
+    core::pmr::Vector<rhi::VertexInputStreamInspection> vertexInputStreams{
+        &core::defaultCpuMemoryResource()};
     MetalRhiVertexInputFacts vertexInputFacts;
     rhi::semantics::MetalPhysicalBindingStages nativeBindingStages;
     core::pmr::Vector<MetalRhiNativeBindingSlot> metalBindingSpace{

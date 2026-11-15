@@ -2,7 +2,65 @@
 
 #include "rhi/gpu_common.h"
 
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+
 namespace arp::rhi::semantics {
+
+// Ordinary pool metadata is independent of GPU capacity and cold Prototype
+// authorization. Zero capacity admits no ordinary slice allocation.
+struct UploadStagingMetadataBudget {
+    std::uint32_t maxLiveSlicesPerPage = 0u;
+    std::uint64_t maxCpuMetadataBytes = 0u;
+};
+
+inline constexpr const char* validateUploadStagingMetadataBudget(
+    const UploadStagingMetadataBudget& budget, std::uint32_t maxPageCount) noexcept
+{
+    if (!maxPageCount || !budget.maxLiveSlicesPerPage
+        || budget.maxLiveSlicesPerPage > std::numeric_limits<std::uint32_t>::max() / maxPageCount)
+        return "RHI-STAGING-METADATA-SLICE-CAPACITY";
+    if (!budget.maxCpuMetadataBytes
+        || budget.maxCpuMetadataBytes > std::numeric_limits<std::size_t>::max())
+        return "RHI-STAGING-METADATA-CPU-CAPACITY";
+    return nullptr;
+}
+
+// Upload staging metadata lowering / 1. Immediate copies retain no ordinary
+// page slices; accepting their ceiling does not authorize upload execution.
+enum class UploadStagingMetadataStorage { ValidationOnly, RetainedPageSlices, ImmediateCopy };
+
+struct UploadStagingMetadataLowering {
+    UploadStagingMetadataStorage storage = UploadStagingMetadataStorage::ValidationOnly;
+    const char* diagnostic = nullptr;
+};
+
+inline constexpr UploadStagingMetadataLowering lowerUploadStagingMetadata(Backend backend,
+    const UploadStagingMetadataBudget& budget,
+    std::uint32_t maxPageCount = 1u) noexcept
+{
+    using Storage = UploadStagingMetadataStorage;
+    switch (backend) {
+    case Backend::Vulkan:
+    case Backend::Metal:
+        return {
+            Storage::RetainedPageSlices, validateUploadStagingMetadataBudget(budget, maxPageCount)};
+    case Backend::Null:
+    case Backend::WebGPU:
+        return {backend == Backend::Null ? Storage::ValidationOnly : Storage::ImmediateCopy,
+            budget.maxLiveSlicesPerPage || budget.maxCpuMetadataBytes
+                ? validateUploadStagingMetadataBudget(budget, 1u)
+                : nullptr};
+    case Backend::WebGL:
+        return {Storage::ValidationOnly,
+            budget.maxLiveSlicesPerPage || budget.maxCpuMetadataBytes
+                ? "RHI-UPLOAD-STAGING-METADATA-WEBGL-UNSUPPORTED"
+                : nullptr};
+    }
+    return {Storage::ValidationOnly, "RHI-STAGING-METADATA-BACKEND"};
+}
+
 class MemoryAdmissionLowering final {
 public:
     template <class Disposition>

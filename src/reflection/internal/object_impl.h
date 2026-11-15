@@ -4,7 +4,7 @@
 //
 // Key differences from the original:
 //  - std::make_shared -> core::makeShared (PMR constraint)
-//  - alog_fatal -> throw std::bad_cast (scriptvm tryGet* depends on this)
+//  - alog_fatal -> throw std::bad_cast (script tryGet* depends on this)
 //  - can_safe_cast: no alogf_debug, just return false
 //  - ptr<T>(): no void special-case (original doesn't have one)
 //  - object specializations for is<>/cast<> retained

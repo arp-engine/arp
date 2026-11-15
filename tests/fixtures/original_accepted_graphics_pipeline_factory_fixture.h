@@ -1,13 +1,19 @@
-#include "original_descriptor_buffer_binding_fixture.h"
 #pragma once
+
 #include "../rhi_shader_package_test_helpers.h"
 #include "original_accepted_pipeline_wrapper_seal_fixture.h"
 #include "original_artifact_graphics_creation_fixture.h"
 #include "original_command_pipeline_source_fixture.h"
+#include "original_descriptor_buffer_binding_fixture.h"
 #include "rhi/backends/null/null_backend.h"
 #include "rhi/backends/webgpu/webgpu_pipeline_preparation.h"
-#include "rhi/frontend/pipeline_creation_validation.h"
-#include "rhi/frontend/pipeline_definition_identity.h"
+#include "rhi/frontend/pipeline/pipeline_creation_authority.h"
+#include "rhi/frontend/pipeline/pipeline_creation_validation.h"
+#include "rhi/frontend/pipeline/pipeline_definition_identity.h"
+#include "rhi/frontend/pipeline/pipeline_graphics_input.h"
+#include "rhi/frontend/pipeline/pipeline_state_copy.h"
+#include "rhi/frontend/resource/resource_device_validation.h"
+#include "rhi/frontend/resource/resource_loss_validation.h"
 #include "rhi/gpu_device.h"
 #include "rhi/semantics/native_pipeline_state_lowering.h"
 
@@ -22,7 +28,7 @@ public:
         static_assert(!std::is_default_constructible_v<rhi::OriginalGraphicsPipelineCreation>);
         static_assert(!std::is_copy_constructible_v<rhi::OriginalGraphicsPipelineCreation>);
         assert(Contract::validateBudget({}));
-        Contract::Budget b{1u, true, bytes};
+        rhi::OriginalAcceptedPipelineFactoryBudget b{1u, true, bytes};
         assert(!Contract::validateBudget(b));
         b.contractVersion = 0u;
         assert(Contract::validateBudget(b));
@@ -61,7 +67,7 @@ public:
                  wrapper = core::makeShared<core::CpuMemoryQuota>(bytes);
             auto device = rhi::createNullDevice();
             assert(device);
-            assert(!device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, domain));
+            assert(device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, domain).ok());
             rhi::OriginalResourceRegistrationBudget registry;
             registry.contractVersion = 6u;
             registry.prototypeOptIn = true;
@@ -69,14 +75,21 @@ public:
             registry.maxGraphicsPipelines = 1u;
             registry.maxRetainedOwners = 11u;
             registry.maxCpuMetadataBytes = bytes;
-            assert(!device->prepareOriginalResourceRegistration(registry, metadata));
+            assert(device->prepareOriginalResourceRegistration(registry, metadata).ok());
             const auto before = core::defaultCpuAllocator().stats().allocationCount;
-            assert(!device->createOriginalArtifactGraphicsPipeline({}, {1u, true, bytes}, wrapper));
-            assert(device->lastOriginalResourceRegistrationDiagnostic()
-                == "RHI-ORIGINAL-GRAPHICS-CREATION-OWNER");
-            assert(!device->createOriginalRenderPipeline({}, {}));
-            assert(device->lastOriginalResourceRegistrationDiagnostic()
-                == "RHI-ACCEPTED-GRAPHICS-FACTORY-CREATION-MISSING");
+            {
+                auto failure =
+                    device->createOriginalArtifactGraphicsPipeline({}, {1u, true, bytes}, wrapper);
+                assert(!failure);
+                assert(
+                    failure.status().diagnosticIdView() == "RHI-ORIGINAL-GRAPHICS-CREATION-OWNER");
+            }
+            {
+                auto failure = device->createOriginalRenderPipeline({}, {});
+                assert(!failure);
+                assert(failure.status().diagnosticIdView()
+                    == "RHI-ACCEPTED-GRAPHICS-FACTORY-CREATION-MISSING");
+            }
             assert(before == core::defaultCpuAllocator().stats().allocationCount);
             device.reset();
             assert(!domain->liveBytes() && !metadata->liveBytes() && !wrapper->liveBytes());
@@ -127,7 +140,8 @@ private:
                 q = core::makeShared<core::CpuMemoryQuota>(bytes);
             device = create();
             assert(device);
-            assert(!device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, quotas[0]));
+            assert(
+                device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, quotas[0]).ok());
             rhi::OriginalResourceRegistrationBudget registry;
             registry.contractVersion = version;
             registry.prototypeOptIn = true;
@@ -166,19 +180,25 @@ private:
                     : core::makeShared<core::CpuMemoryQuota>(bytes);
                 const rhi::OriginalDeviceNativeLossBudget lossBudget{{1u, true, 1u, 1u, bytes}, 1u};
                 assert(!(observedRequest
-                        ? device->prepareOriginalDeviceNativeLoss(
-                              lossBudget, *observedRequest, lossQuota)
-                        : device->prepareOriginalDeviceNativeLoss(lossBudget, lossQuota)));
-                const char* diagnostic = nullptr;
-                auto loss = device->observeOriginalDeviceNativeLoss(diagnostic);
-                assert(loss && !diagnostic);
-                assert(!device->prepareOriginalTypedNativeLossRegistration(
-                    {1u, true}, registry, quotas[1], *loss));
+                        ? device
+                              ->prepareOriginalDeviceNativeLoss(
+                                  lossBudget, *observedRequest, lossQuota)
+                              .diagnosticId()
+                        : device->prepareOriginalDeviceNativeLoss(lossBudget, lossQuota)
+                              .diagnosticId()));
+
+                auto loss = device->observeOriginalDeviceNativeLoss();
+                assert(loss);
+                assert(device
+                        ->prepareOriginalTypedNativeLossRegistration(
+                            {1u, true}, registry, quotas[1], loss.value())
+                        .ok());
             } else
-                assert(!device->prepareOriginalResourceRegistration(registry, quotas[1]));
+                assert(device->prepareOriginalResourceRegistration(registry, quotas[1]).ok());
             {
                 core::CpuMemoryQuotaScope scope(quotas[2]);
-                layout = core::shareUnique(device->createOriginalPipelineLayout(layoutDesc));
+                layout =
+                    core::shareUnique(device->createOriginalPipelineLayout(layoutDesc).takeValue());
             }
             assert(layout);
             Owner::Budget b{1u,
@@ -378,46 +398,63 @@ public:
                     return positional.publish();
                 },
                 positional.quotas[2]);
-            const char* diagnostic = nullptr;
-            assert(!positional.device->observeOriginalDeviceNativeLoss(diagnostic));
-            assert(diagnostic
-                && std::string_view(diagnostic) == "RHI-ORIGINAL-DEVICE-LOSS-UNPREPARED");
+            const auto missing = positional.device->observeOriginalDeviceNativeLoss();
+            assert(!missing
+                && missing.status().diagnosticIdView() == "RHI-ORIGINAL-DEVICE-LOSS-UNPREPARED");
             positional.retire();
         }
         Context c(create, input, layoutDesc, state);
-        const auto expected = [&](const char* id) {
-            assert(c.device->lastOriginalResourceRegistrationDiagnostic() == id);
-        };
-        assert(!c.publish());
-        expected("RHI-GRAPHICS-CREATION-UNINITIALIZED");
+        {
+            auto failure = c.publish();
+            assert(!failure);
+            assert(failure.status().diagnosticIdView() == "RHI-GRAPHICS-CREATION-UNINITIALIZED");
+        }
         Promises::holdScopes();
         assert(!Owner::initialize(c.receipt));
         Promises::restoreScopes();
         Promises::waitHeldScopes();
-        assert(!c.publish());
-        expected("RHI-GRAPHICS-CREATION-PENDING");
+        {
+            auto failure = c.publish();
+            assert(!failure);
+            assert(failure.status().diagnosticIdView() == "RHI-GRAPHICS-CREATION-PENDING");
+        }
         Promises::releaseScopes();
         wait(c.receipt);
         assert(!c.receipt->validate());
         auto genuine = c.receipt;
         c.receipt = std::shared_ptr<Owner>(c.quotas[3], genuine.get());
-        assert(!c.publish());
-        expected("RHI-ORIGINAL-GRAPHICS-CREATION-OWNER");
+        {
+            auto failure = c.publish();
+            assert(!failure);
+            assert(failure.status().diagnosticIdView() == "RHI-ORIGINAL-GRAPHICS-CREATION-OWNER");
+        }
         c.receipt = genuine;
         genuine.reset();
-        assert(
-            !c.device->createOriginalArtifactGraphicsPipeline({}, {1u, true, bytes}, c.quotas[6]));
-        expected("RHI-ORIGINAL-GRAPHICS-CREATION-OWNER");
-        assert(!c.device->createOriginalRenderPipeline(c.receipt->definition(), c.layout));
-        expected("RHI-ACCEPTED-GRAPHICS-FACTORY-CREATION-MISSING");
-        assert(!c.device->createOriginalArtifactGraphicsPipeline(
-            c.receipt, {1u, true, bytes}, c.quotas[4]));
-        expected("RHI-ACCEPTED-GRAPHICS-FACTORY-QUOTA-DOMAIN");
+        {
+            auto failure = c.device->createOriginalArtifactGraphicsPipeline(
+                {}, {1u, true, bytes}, c.quotas[6]);
+            assert(!failure);
+            assert(failure.status().diagnosticIdView() == "RHI-ORIGINAL-GRAPHICS-CREATION-OWNER");
+        }
+        {
+            auto failure =
+                c.device->createOriginalRenderPipeline(c.receipt->definition(), c.layout);
+            assert(!failure);
+            assert(failure.status().diagnosticIdView()
+                == "RHI-ACCEPTED-GRAPHICS-FACTORY-CREATION-MISSING");
+        }
+        {
+            auto failure = c.device->createOriginalArtifactGraphicsPipeline(
+                c.receipt, {1u, true, bytes}, c.quotas[4]);
+            assert(!failure);
+            assert(failure.status().diagnosticIdView()
+                == "RHI-ACCEPTED-GRAPHICS-FACTORY-QUOTA-DOMAIN");
+        }
         auto foreign = create();
         assert(foreign);
         auto lifetime = core::makeShared<core::CpuMemoryQuota>(bytes),
              metadata = core::makeShared<core::CpuMemoryQuota>(bytes);
-        assert(!foreign->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, lifetime));
+        assert(foreign->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, lifetime).ok());
         rhi::OriginalResourceRegistrationBudget b;
         b.contractVersion = 6u;
         b.prototypeOptIn = true;
@@ -425,11 +462,14 @@ public:
         b.maxGraphicsPipelines = 1u;
         b.maxRetainedOwners = 11u;
         b.maxCpuMetadataBytes = bytes;
-        assert(!foreign->prepareOriginalResourceRegistration(b, metadata));
-        assert(!foreign->createOriginalArtifactGraphicsPipeline(
-            c.receipt, {1u, true, bytes}, c.quotas[6]));
-        assert(foreign->lastOriginalResourceRegistrationDiagnostic()
-            == "RHI-ORIGINAL-REGISTRATION-FOREIGN-DEVICE");
+        assert(foreign->prepareOriginalResourceRegistration(b, metadata).ok());
+        {
+            auto failure = foreign->createOriginalArtifactGraphicsPipeline(
+                c.receipt, {1u, true, bytes}, c.quotas[6]);
+            assert(!failure);
+            assert(
+                failure.status().diagnosticIdView() == "RHI-ORIGINAL-REGISTRATION-FOREIGN-DEVICE");
+        }
         foreign.reset();
         assert(!metadata->liveBytes() && !lifetime->liveBytes());
         // Backend-private callers must also match the exact accepted definition.
@@ -464,16 +504,26 @@ public:
             // clang-format on
         });
         // clang-format on
-        auto first = c.publish();
+        auto firstResult = c.publish();
+        if (!firstResult)
+            std::fprintf(
+                stderr, "pipeline publication failed %s\n", firstResult.status().diagnosticId());
+        assert(firstResult);
+        auto first = std::move(firstResult).takeValue();
         if (!first)
             std::fprintf(stderr,
                 "accepted graphics first publish failed %s\n",
-                c.device->lastOriginalResourceRegistrationDiagnostic().data());
+                firstResult.status().diagnosticId());
         assert(first);
         auto firstNative = rhi_webgpu::webGpuNativePayloadFor(*first);
         assert(firstNative);
         first.reset(); // The authored registry has capacity for one wrapper.
-        auto second = c.publish();
+        auto secondResult = c.publish();
+        if (!secondResult)
+            std::fprintf(
+                stderr, "pipeline publication failed %s\n", secondResult.status().diagnosticId());
+        assert(secondResult);
+        auto second = std::move(secondResult).takeValue();
         assert(second);
         assert(core::SharedOwnerProjection::sameOwner(
             firstNative, rhi_webgpu::webGpuNativePayloadFor(*second)));
@@ -497,14 +547,27 @@ public:
             assert(!c.receipt->validate());
             assert(factory());
         }
-        OriginalDescriptorBufferBindingFixture::verifyCaptures(factory, "graphics");
+        const std::array limitPublicationBytes{c.quotas[1]->liveBytes(), c.quotas[6]->liveBytes()};
+        OriginalDescriptorBufferBindingFixture::verifyCaptures(
+            factory,
+            [&] {
+                assert(c.quotas[1]->liveBytes() == limitPublicationBytes[0]
+                    && c.quotas[6]->liveBytes() == limitPublicationBytes[1]);
+                return;
+            },
+            "graphics");
         auto* previous = std::pmr::set_default_resource(std::pmr::null_memory_resource());
-        auto pipeline = factory();
+        auto pipelineResult = factory();
+        if (!pipelineResult)
+            std::fprintf(
+                stderr, "pipeline publication failed %s\n", pipelineResult.status().diagnosticId());
+        assert(pipelineResult);
+        auto pipeline = std::move(pipelineResult).takeValue();
         std::pmr::set_default_resource(previous);
         if (!pipeline)
             std::fprintf(stderr,
                 "accepted graphics publish failed %s\n",
-                c.device->lastOriginalResourceRegistrationDiagnostic().data());
+                pipelineResult.status().diagnosticId());
         assert(pipeline);
         assert(!pipeline->originalArtifactGraphicsDiagnostic()
             && !c.device->validateOriginalResourceRegistration(*pipeline));
@@ -564,17 +627,22 @@ public:
             auto result = capacity.publish();
             assert(bool(result) == (count == 11u));
             if (!result)
-                assert(capacity.device->lastOriginalResourceRegistrationDiagnostic()
+                assert(result.status().diagnosticIdView()
                     == "RHI-ORIGINAL-REGISTRATION-OWNER-CAPACITY");
-            result.reset();
+            if (result) {
+                auto owner = std::move(result).takeValue();
+            }
             capacity.retire();
         }
         {
             Context older(create, input, layoutDesc, state, 11u, 5u);
             older.ready();
-            assert(!older.publish());
-            assert(older.device->lastOriginalResourceRegistrationDiagnostic()
-                == "RHI-ACCEPTED-GRAPHICS-FACTORY-REGISTRY-VERSION");
+            {
+                auto failure = older.publish();
+                assert(!failure);
+                assert(failure.status().diagnosticIdView()
+                    == "RHI-ACCEPTED-GRAPHICS-FACTORY-REGISTRY-VERSION");
+            }
             older.retire();
         }
         {
@@ -640,9 +708,8 @@ public:
         });
         // clang-format on
         loss_->ready();
-        const char* publicationDiagnostic = nullptr;
-        lossPipeline_ = rhi::OriginalRegisteredPipeline::shareAcceptedOriginal(
-            loss_->publish(), publicationDiagnostic);
+        lossPipeline_ =
+            rhi::OriginalRegisteredPipeline::shareAcceptedOriginal(loss_->publish()).takeValue();
         assert(lossPipeline_);
         OriginalCommandPipelineSourceFixture::retainForLoss(
             lossPipeline_, *loss_->device, loss_->quotas[2]);
@@ -688,9 +755,11 @@ public:
         assert(loss_ && lossPipeline_ && rhi_webgpu::webGpuNativeDeviceLost());
         assert(std::string_view(lossPipeline_->originalArtifactGraphicsDiagnostic())
             == "RHI-GRAPHICS-CREATION-DEVICE-LOST");
-        assert(!loss_->publish()
-            && loss_->device->lastOriginalResourceRegistrationDiagnostic()
-                == "RHI-GRAPHICS-CREATION-DEVICE-LOST");
+        {
+            auto failure = loss_->publish();
+            assert(!failure);
+            assert(failure.status().diagnosticIdView() == "RHI-DEVICE-LOST");
+        }
         OriginalDescriptorBufferBindingFixture::verifyLoss(lossPipeline_);
         OriginalCommandPipelineSourceFixture::verifyLoss<rhi::RenderPipeline>();
         lossPipeline_.reset();

@@ -312,16 +312,13 @@ public:
     template <class T, class... Args>
     std::shared_ptr<T> makeSharedTracked(Lease& lease, Args&&... args)
     {
-        // This helper deliberately handles plain metadata only. Objects with
-        // core shared identity must use its binding-aware allocation entry.
-        static_assert(!std::is_base_of_v<SharedObjectIdentity, T>);
         if (const auto* id = validate(lease))
             throw DiagnosticError(id);
         auto& entry = *state_->entries.get(lease.ticket_);
         if (entry.tracked)
             throw DiagnosticError("CORE-PARTITION-ALREADY-TRACKED");
         entry.tracked = true;
-        return std::allocate_shared<T>(
+        return allocateShared<T>(
             TrackedAllocator<T>(state_, lease.ticket_), std::forward<Args>(args)...);
     }
 

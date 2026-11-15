@@ -1,7 +1,7 @@
 #pragma once
 #include "cpu_quota_factory_fixture.h"
-#include "rhi/frontend/descriptor_set_validation.h"
-#include "rhi/frontend/pipeline_state_copy.h"
+#include "rhi/frontend/descriptor/descriptor_set_validation.h"
+#include "rhi/frontend/pipeline/pipeline_state_copy.h"
 
 #include <cassert>
 #include <cstdio>

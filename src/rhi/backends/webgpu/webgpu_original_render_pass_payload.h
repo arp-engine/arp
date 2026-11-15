@@ -8,7 +8,7 @@
 #include "rhi/backends/webgpu/webgpu_native_string_view.h"
 #endif
 #include "core/container/bounded_sequence.h"
-#include "rhi/frontend/command_arguments.h"
+#include "rhi/frontend/command/command_arguments.h"
 
 namespace arp::rhi_webgpu {
 // Shared original attachment builder. The caller owns the authentic arguments

@@ -1,3 +1,4 @@
+#include "tests/fixtures/validator_completion.h"
 #pragma once
 
 #include "rhi/gpu_device.h"
@@ -9,44 +10,50 @@ namespace arp::tests {
 // Explicit Null-only lifecycle fixture; signaling below is never native evidence.
 class DelayedValidatorQueue final : public rhi::GpuQueue {
 public:
+    DelayedValidatorQueue() = default;
+
     bool rejected = false, acceptedError = false, throws = false;
-    rhi::GpuFence* pending = nullptr;
+    std::shared_ptr<ValidatorCompletion> pending;
 
     rhi::GpuQueueRole role() const override { return rhi::GpuQueueRole::Graphics; }
 
     std::uint32_t submitCount() const override { return pending ? 1u : 0u; }
 
-    rhi::QueueSubmitResult submit(const rhi::CommandBuffer& c) override
+    rhi::SubmitResult executeSubmit(const rhi::CommandBuffer& c) override
     {
-        return submit(c, nullptr);
+        return executeSubmit(c, nullptr);
     }
 
-    rhi::QueueSubmitResult submit(const rhi::CommandBuffer&, rhi::GpuFence* fence) override
+    rhi::SubmitResult executeSubmit(const rhi::CommandBuffer&, rhi::GpuFence* fence) override
     {
-        assert(!pending && fence);
+        assert(!pending);
+        (void)fence;
         if (rejected)
-            return {false, "FIXTURE-REJECTED", 0u, false};
-        pending = fence;
+            return rhi::SubmitResult::rejected(rhi::Status::failure("FIXTURE-REJECTED"), 0u);
+        pending = core::makeShared<ValidatorCompletion>();
         if (throws)
             throw core::DiagnosticError("FIXTURE-SUBMIT-THREW");
-        return {!acceptedError, acceptedError ? "FIXTURE-ACCEPTED-ERROR" : "", 1u, true};
+        return rhi::SubmitResult::accepted(pending,
+            1u,
+            acceptedError ? rhi::Status::failure("FIXTURE-ACCEPTED-ERROR")
+                          : rhi::Status::success());
     }
 
-    rhi::QueueSubmitResult submit(const rhi::CommandBuffer& c,
+    rhi::SubmitResult executeSubmit(const rhi::CommandBuffer& c,
         rhi::GpuTimelineSemaphore*,
         std::uint64_t,
         rhi::GpuTimelineSemaphore*,
         std::uint64_t,
         rhi::GpuFence* fence) override
     {
-        return submit(c, fence);
+        return executeSubmit(c, fence);
     }
 
     void complete()
     {
         assert(pending);
         pending->signal();
-        pending = nullptr;
+        pending.reset();
     }
 };
 

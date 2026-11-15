@@ -2,7 +2,7 @@
 #include "rhi/backends/metal/metal_texture_inventory_observation.h"
 #include "rhi/backends/metal/metal_zero_base_indirect_cold_bindings.h"
 #include "rhi/backends/metal/metal_zero_base_indirect_consumer_pipeline.h"
-#include "rhi/frontend/bindless_recording_validation.h"
+#include "rhi/frontend/bindless/bindless_recording_validation.h"
 
 namespace arp::rhi_metal {
 // Cold correspondence only. The original mapping remains protected ShaderWrite.

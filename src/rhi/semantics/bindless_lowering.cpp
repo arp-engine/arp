@@ -1,6 +1,5 @@
 #include "core/hash/stable_hash.h"
-#include "rhi/gpu_bindless.h"
-#include "rhi/gpu_commands.h"
+#include "rhi/frontend/model/bindless_types.h"
 #include "rhi/semantics/bindless_original_execution_lowering.h"
 #include "rhi/semantics/bindless_original_preparation_lowering.h"
 #include "rhi/semantics/bindless_pipeline_interface.h"
@@ -70,68 +69,6 @@ ValidationResult BindlessFaultReport::validate() const noexcept
             && faultBits != 0u))
         return {false, "RHI-BINDLESS-GPU-FAULT-REPORT-INCONSISTENT"};
     return validateBindlessFaultStatus(status);
-}
-
-namespace {
-template <class ColorAt>
-ValidationResult inspectBindlessRenderPass(std::size_t colors,
-    ColorAt colorAt,
-    TextureFormat depth,
-    std::uint32_t samples,
-    bool complex,
-    const RenderPassDesc& pass)
-{
-    if (!pass.subpasses.empty() || !pass.subpassDependencies.empty() || pass.layeredRendering
-        || complex || samples != 1u)
-        return {false, "RHI-BINDLESS-RENDER-PASS-ABI-UNAVAILABLE"};
-    if (colors != pass.colorAttachments.size()
-        || depth
-            != (pass.hasDepthStencilAttachment ? pass.depthStencilAttachment.format
-                                               : TextureFormat::Unknown))
-        return {false, "RHI-BINDLESS-RENDER-PASS-FORMAT-MISMATCH"};
-    for (std::size_t i = 0; i < pass.colorAttachments.size(); ++i) {
-        const auto& attachment = pass.colorAttachments[i];
-        if (!attachment.target.isValid() || attachment.format != colorAt(i))
-            return {false, "RHI-BINDLESS-RENDER-PASS-FORMAT-MISMATCH"};
-        if (attachment.hasResolveTarget)
-            return {false, "RHI-BINDLESS-RENDER-PASS-ABI-UNAVAILABLE"};
-    }
-    if ((pass.hasDepthStencilAttachment && !pass.depthStencilAttachment.target.isValid())
-        || (pass.colorAttachments.empty() && !pass.hasDepthStencilAttachment))
-        return {false, "RHI-BINDLESS-RENDER-PASS-FORMAT-MISMATCH"};
-    return {true, {}};
-}
-} // namespace
-
-ValidationResult validateBindlessRenderPass(
-    const RenderPipelineDesc& pipeline, const RenderPassDesc& pass)
-{
-    return inspectBindlessRenderPass(
-        effectiveColorTargetCount(pipeline),
-        [&](std::size_t i) {
-            return effectiveColorTargetAt(pipeline, i).format;
-        },
-        effectiveDepthStencilFormat(pipeline),
-        pipeline.multisample.sampleCount,
-        pipeline.subpassIndex || pipeline.renderPassCompatibility.enabled(),
-        pass);
-}
-
-ValidationResult validateBindlessRenderPass(
-    const PipelineValidationReport& pipeline, const RenderPassDesc& pass)
-{
-    // Only an already validated direct pipeline may use this recording view.
-    if (!pipeline.success || pipeline.colorTargetCount != pipeline.colorFormats.size())
-        return {false, "RHI-BINDLESS-PIPELINE-REPORT-INVALID"};
-    return inspectBindlessRenderPass(
-        pipeline.colorFormats.size(),
-        [&](std::size_t i) {
-            return pipeline.colorFormats[i];
-        },
-        pipeline.depthStencilFormat,
-        pipeline.sampleCount,
-        false,
-        pass);
 }
 
 std::size_t bindlessResourceClass(DescriptorType type) noexcept
@@ -407,16 +344,16 @@ static BindlessLoweringPlan planBindlessResolved(const BindlessCapabilities& cap
                     && request.originalExecution.empty()
                     && OriginalBindlessPreparationLowering::capabilityAvailable(caps, 12u)
                     && (OriginalBindlessOrdinaryColorDomain::acceptsGraphicsBinding(binding)
-                        || !OriginalBindlessOrdinaryDepthPipelineDeclaration::inspect(
-                            Backend::WebGPU, binding));
+                        || (binding.stages == ShaderStage::Fragment
+                            && OriginalBindlessOrdinaryDepthDomain::acceptsBinding(binding)));
                 const bool executableOrdinaryDepthImage =
                     request.originalExecution.contractVersion == 14u
                     && request.originalExecution.prototypeOptIn
                     && request.originalPreparation.empty()
                     && OriginalBindlessExecutionLowering::capabilityAvailable(caps, 14u)
                     && (OriginalBindlessOrdinaryColorDomain::acceptsGraphicsBinding(binding)
-                        || !OriginalBindlessOrdinaryDepthPipelineDeclaration::inspect(
-                            Backend::WebGPU, binding));
+                        || (binding.stages == ShaderStage::Fragment
+                            && OriginalBindlessOrdinaryDepthDomain::acceptsBinding(binding)));
                 if (kind >= kBindlessResourceClasses
                     || (!caps.ordinaryDescriptorDomains[kind] && !coldOrdinaryImage
                         && !executableOrdinaryImage && !coldOrdinaryDepthImage

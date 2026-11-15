@@ -6,8 +6,9 @@
 #include "core/memory/cpu_allocator.h"
 #include "core/memory/partitioned_budget_ledger.h"
 #include "core/ownership/bounded_retainer.h"
-#include "rhi/frontend/ordered_graphics_execution.h"
-#include "rhi/frontend/resource_cache_accounting.h"
+#include "rhi/frontend/command/ordered_graphics_execution.h"
+#include "rhi/frontend/memory/memory_physical_budget_ledger.h"
+#include "rhi/frontend/resource/resource_cache_accounting.h"
 #include "rhi/gpu_device.h"
 #include "rhi/gpu_resources.h"
 #include "rhi/semantics/frame_graph_retirement_budget.h"
@@ -138,13 +139,13 @@ public:
         rhi::semantics::FrameGraphRetirementUsage partitions;
     };
 
-    const char* prepareAllocationAccounting(
+    rhi::Status prepareAllocationAccounting(
         const rhi::semantics::FrameGraphPoolAllocationBudget& budget,
         std::shared_ptr<core::CpuMemoryQuota> quota);
     AllocationAccountingReport allocationAccountingReport() const noexcept;
-    const char* validateAllocationAccounting(const rhi::GpuBuffer& resource) const noexcept;
-    const char* validateAllocationAccounting(const rhi::GpuTexture& resource) const noexcept;
-    const char* validateAllocationAccounting(const rhi::GpuMemoryHeap& heap) const noexcept;
+    rhi::Status validateAllocationAccounting(const rhi::GpuBuffer& resource) const noexcept;
+    rhi::Status validateAllocationAccounting(const rhi::GpuTexture& resource) const noexcept;
+    rhi::Status validateAllocationAccounting(const rhi::GpuMemoryHeap& heap) const noexcept;
 
     // Independent explicit heapLeases opt-in. Charges declared logical heap
     // reservation size until the last placement-lease owner dies, not VRAM.
@@ -192,18 +193,16 @@ public:
     /// is called and the fence is signaled, at which point it is moved
     /// into the normal pool cache. This prevents destroying resources
     /// that are still referenced by in-flight GPU work.
-    void releaseDeferred(
-        arp::core::UniquePtr<rhi::GpuTexture> texture, arp::core::UniquePtr<rhi::GpuFence> fence);
 
     /// Shared-fence form used when one submitted frame owns multiple
     /// transient resources. Every resource keeps the same completion fence
     /// alive until the queue has finished consuming the frame.
-    void releaseDeferred(
-        arp::core::UniquePtr<rhi::GpuTexture> texture, std::shared_ptr<rhi::GpuFence> fence);
+    void releaseDeferred(arp::core::UniquePtr<rhi::GpuTexture> texture,
+        std::shared_ptr<const rhi::GpuCompletion> fence);
 
     /// Buffer equivalent of the fence-gated texture release.
-    void releaseDeferredBuffer(
-        arp::core::UniquePtr<rhi::GpuBuffer> buffer, std::shared_ptr<rhi::GpuFence> fence);
+    void releaseDeferredBuffer(arp::core::UniquePtr<rhi::GpuBuffer> buffer,
+        std::shared_ptr<const rhi::GpuCompletion> fence);
 
     /// Retire one physical alias allocation as an indivisible completion-gated
     /// group. Textures are destroyed before their backing heaps, and neither
@@ -211,7 +210,7 @@ public:
     void releaseDeferredAliasedGroup(
         core::pmr::Vector<arp::core::UniquePtr<rhi::GpuTexture>> textures,
         core::pmr::Vector<arp::core::UniquePtr<rhi::GpuMemoryHeap>> heaps,
-        std::shared_ptr<rhi::GpuFence> fence);
+        std::shared_ptr<const rhi::GpuCompletion> fence);
 
     /// Recover an exact completed alias layout. A miss leaves group empty;
     /// callers create the requested placement objects through GpuDevice.
@@ -221,7 +220,7 @@ public:
     /// Completion-gated retirement for a complete physical alias layout.
     void releaseDeferredAliasedGroup(FrameGraphAliasedResourceGroup group,
         FrameGraphAliasedResourceLayout layout,
-        std::shared_ptr<rhi::GpuFence> fence);
+        std::shared_ptr<const rhi::GpuCompletion> fence);
 
     /// Recycle deferred textures whose fences have signaled. Moves
     /// completed entries from the pending queue into the normal pool
@@ -249,7 +248,7 @@ private:
         const std::shared_ptr<rhi::OriginalOrderedGraphicsExecution>&) noexcept;
     bool ownsGraphResources() const noexcept;
     const char* validateGraphAllocationDevice(const rhi::GpuDevice& device) const noexcept;
-    const char* adoptRetirementFrameOwners(RetirementMetadataReservation& token,
+    rhi::Status adoptRetirementFrameOwners(RetirementMetadataReservation& token,
         FrameGraph& graph,
         const std::shared_ptr<const void>& source);
     core::BoundedRetainer<void>* pinRetirementFrameReferences(
@@ -331,8 +330,8 @@ private:
             rhi::semantics::FrameGraphRetirementCounters::dimensionCount,
             4u>;
     template <class T> void bindAllocationReceipt(T& resource, AllocationPartitions::Lease& lease);
-    template <class T> const char* validateAllocationReceipt(const T& resource) const noexcept;
-    template <class T> const char* validateGraphAllocationReceipt(const T& resource) const noexcept;
+    template <class T> rhi::Status validateAllocationReceipt(const T& resource) const noexcept;
+    template <class T> rhi::Status validateGraphAllocationReceipt(const T& resource) const noexcept;
     AllocationPartitions::Lease preflightAllocation(
         rhi::OriginalRegisteredResourceKind kind, std::uint64_t bytes) const;
     void rejectUnjoinedAllocationReturn(bool charged = false) const;
@@ -390,7 +389,7 @@ private:
 
     struct DeferredEntry {
         arp::core::UniquePtr<rhi::GpuTexture> texture;
-        std::shared_ptr<rhi::GpuFence> fence;
+        std::shared_ptr<const rhi::GpuCompletion> fence;
     };
 
     core::pmr::Vector<DeferredEntry> pendingRecycle_;
@@ -398,7 +397,7 @@ private:
 
     struct DeferredBufferEntry {
         arp::core::UniquePtr<rhi::GpuBuffer> buffer;
-        std::shared_ptr<rhi::GpuFence> fence;
+        std::shared_ptr<const rhi::GpuCompletion> fence;
     };
 
     core::pmr::Vector<DeferredBufferEntry> pendingBufferRecycle_;
@@ -409,7 +408,7 @@ private:
         // must release before their backing heaps.
         core::pmr::Vector<arp::core::UniquePtr<rhi::GpuMemoryHeap>> heaps;
         core::pmr::Vector<arp::core::UniquePtr<rhi::GpuTexture>> textures;
-        std::shared_ptr<rhi::GpuFence> fence;
+        std::shared_ptr<const rhi::GpuCompletion> fence;
         std::uint64_t bytes = 0;
         std::uint32_t resourceCount = 0;
         FrameGraphAliasedResourceLayout layout;

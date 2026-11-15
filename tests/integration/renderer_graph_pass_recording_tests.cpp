@@ -231,7 +231,7 @@ arp::render_graph::TextureHandle importBackbuffer(arp::render_graph::FrameGraph&
         arp::rhi::Extent2D{640u, 360u},
         arp::rhi::ResourceState::Present,
         arp::rhi::TextureFormat::Bgra8Unorm,
-        arp::rhi::TextureUsage::ColorAttachment | arp::rhi::TextureUsage::Sampled,
+        arp::rhi::TextureUsage::RenderAttachment | arp::rhi::TextureUsage::Sampled,
         1u));
 }
 
@@ -281,53 +281,8 @@ void gui_graph_pass_records_without_internal_command_list_or_submit()
     assert(device.stats.drawCalls == 1u);
 }
 
-void particle_graph_pass_records_without_internal_command_list_or_submit()
-{
-    RecordingDevice device;
-    arp::renderer::ParticleRenderer renderer(device);
-    const auto created = renderer.create(arp::renderer::ParticleRendererDesc{
-        writeShaderFixture("renderer_graph_pass_particle_shader.bin"),
-        arp::rhi::TextureFormat::Bgra8Unorm,
-        {640u, 360u},
-        16u,
-    });
-    assert(created.success);
-
-    std::pmr::vector<arp::renderer::ParticleInstance> particles;
-    arp::renderer::ParticleInstance particle;
-    particle.position = {0.0f, 1.0f, 2.0f};
-    particle.color = {1.0f, 0.6f, 0.2f, 0.8f};
-    particle.size = 0.5f;
-    particle.lifetimeSeconds = 1.0f;
-    particles.push_back(particle);
-
-    arp::core::Camera camera;
-    camera.setPerspective(60.0f, 16.0f / 9.0f, 0.1f, 1000.0f);
-    const auto scene = arp::renderer::SceneConstants::fromCamera(camera);
-
-    arp::render_graph::FrameGraph graph(device);
-    const auto backbuffer = importBackbuffer(graph);
-    const auto commandListsBefore = device.stats.commandListCreates;
-    const auto submitsBefore = device.stats.submitCalls;
-    const auto buffersBefore = device.stats.bufferCreates;
-    graph.addPass("Particles")
-        .writeAttachment(backbuffer,
-            arp::rhi::ResourceState::ColorAttachment,
-            arp::rhi::LoadOp::Load,
-            arp::rhi::StoreOp::Store)
-        .execute([&](arp::render_graph::RenderContext& context) {
-            const auto recorded = renderer.recordPass(
-                context, graphFrameContext(graph.texture(backbuffer)), particles, scene);
-            assert(recorded.success);
-        });
-
-    graph.execute();
-    assertGraphOwnedSubmissionOnly(device.stats, commandListsBefore, submitsBefore);
-    assert(device.stats.bufferCreates == buffersBefore);
-    assert(device.stats.bufferUploads == 1u);
-    assert(device.stats.vertexBufferBinds == 1u);
-    assert(device.stats.drawCalls == 1u);
-}
+// Particle recording coverage migrated to the real Null prepared-only smoke
+// and particle_scene_draw_input contract/hidden-frame tests.
 
 void fxaa_graph_pass_records_without_internal_command_list_or_submit()
 {
@@ -345,7 +300,7 @@ void fxaa_graph_pass_records_without_internal_command_list_or_submit()
         {640u, 360u},
         arp::rhi::ResourceState::ColorAttachment,
         arp::rhi::TextureFormat::Bgra8Unorm,
-        arp::rhi::TextureUsage::ColorAttachment | arp::rhi::TextureUsage::Sampled,
+        arp::rhi::TextureUsage::RenderAttachment | arp::rhi::TextureUsage::Sampled,
         1u,
     });
     assert(sceneColor);
@@ -390,7 +345,8 @@ void scene_graph_pass_records_without_internal_command_list_or_submit()
 
     arp::core::Camera camera;
     camera.setPerspective(60.0f, 16.0f / 9.0f, 0.1f, 1000.0f);
-    const auto scene = arp::renderer::SceneConstants::fromCamera(camera);
+    const auto scene = arp::renderer::SceneConstants::fromCameraValues(
+        camera.position, camera.nearPlane, camera.farPlane);
     auto depth = device.createTexture(arp::rhi::TextureDesc{
         "GraphDepth",
         {640u, 360u},
@@ -438,7 +394,6 @@ void scene_graph_pass_records_without_internal_command_list_or_submit()
 int main()
 {
     gui_graph_pass_records_without_internal_command_list_or_submit();
-    particle_graph_pass_records_without_internal_command_list_or_submit();
     fxaa_graph_pass_records_without_internal_command_list_or_submit();
     scene_graph_pass_records_without_internal_command_list_or_submit();
     return 0;

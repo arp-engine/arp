@@ -2,22 +2,25 @@
 #include "rhi/backends/webgpu/webgpu_attachment_operation_lowering.h"
 #include "rhi/backends/webgpu/webgpu_backend_objects.h"
 #include "rhi/backends/webgpu/webgpu_binding_space_lowering.h"
-#include "rhi/backends/webgpu/webgpu_conformance_clear.h"
 #include "rhi/backends/webgpu/webgpu_descriptor_dynamic_offset_validation.h"
 #include "rhi/backends/webgpu/webgpu_native_command_payload_impl.h"
 #include "rhi/backends/webgpu/webgpu_native_command_preparation.h"
-#include "rhi/backends/webgpu/webgpu_native_indirect_processor.h"
+#include "rhi/backends/webgpu/webgpu_native_dynamic_offsets.h"
 #include "rhi/backends/webgpu/webgpu_native_string_view.h"
 #include "rhi/backends/webgpu/webgpu_ordinary_completion_retention.h"
-#include "rhi/frontend/bindless_snapshot_metadata.h"
-#include "rhi/frontend/command_indirect_commands.h"
-#include "rhi/frontend/prototype_command_batch_validation.h"
-#include "rhi/frontend/transfer_readback_borrowed_retirement.h"
+#include "rhi/backends/webgpu/webgpu_original_geometry_content.h"
+#include "rhi/frontend/command/command_draw_validation.h"
+#include "rhi/frontend/command/prototype_command_batch_validation.h"
+#include "rhi/frontend/model/command_indirect_commands.h"
+#include "rhi/frontend/model/command_recording_state.h"
+#include "rhi/frontend/transfer/transfer_readback_borrowed_retirement.h"
 #include "rhi/gpu_common.h"
 #include "rhi/gpu_extensions.h"
+#include "rhi/gpu_pipeline.h"
 #include "rhi/semantics/command_state_lowering.h"
 #include "rhi/semantics/push_constant_upload.h"
-#include "rhi/semantics/push_constant_validation.h"
+#include "rhi/semantics/push_constant_validation_values.h"
+#include "rhi/semantics/viewport_scissor_validation.h"
 
 #include <algorithm>
 #include <array>
@@ -31,6 +34,46 @@
 #include <emscripten/emscripten.h>
 #endif
 
+#include "core/diagnostics/diagnostic_error.h"
+#include "rhi/backends/webgpu/webgpu_command_batch.h"
+#include "rhi/backends/webgpu/webgpu_native_command_payload_impl.h"
+#include "rhi/backends/webgpu/webgpu_native_string_view.h"
+#include "rhi/backends/webgpu/webgpu_original_geometry_content.h"
+#include "rhi/backends/webgpu/webgpu_staging_upload_pool.h"
+#include "rhi/backends/webgpu/webgpu_transfer_copy_validation.h"
+#include "rhi/frontend/command/command_attachment_validation.h"
+#include "rhi/frontend/command/prototype_command_batch_validation.h"
+#include "rhi/semantics/command_lowering.h"
+#include "rhi/semantics/prototype_texture_upload.h"
+
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+
+#if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
+#include <emscripten/emscripten.h>
+#endif
+
+#include "core/math/unsigned_range.h"
+#include "core/memory/cpu_allocator.h"
+#include "rhi/backends/webgpu/webgpu_command_batch.h"
+#include "rhi/backends/webgpu/webgpu_native_command_payload_impl.h"
+#include "rhi/backends/webgpu/webgpu_native_texture_upload.h"
+#include "rhi/backends/webgpu/webgpu_native_transfer_copy_lowering.h"
+#include "rhi/backends/webgpu/webgpu_ordinary_resource_retention.h"
+#include "rhi/backends/webgpu/webgpu_transfer_retention.h"
+#include "rhi/frontend/transfer/transfer_upload_layout_validation.h"
+#include "rhi/semantics/transfer_validation.h"
+
+#include <cstring>
+
+#if defined(__EMSCRIPTEN__)
+#include <cstdint>
+#include <emscripten/emscripten.h>
+#endif
+
+// Webgpu native commands
 namespace arp::rhi_webgpu {
 
 namespace {
@@ -145,7 +188,7 @@ void releaseDevice(WGPUDevice& device)
     }
 }
 
-void recordCommand(const std::shared_ptr<WebGpuNativeCommandStats>& stats)
+void webgpuNativeCommandsRecordCommand(const std::shared_ptr<WebGpuNativeCommandStats>& stats)
 {
     if (stats) {
         ++stats->nativeCommandRecordCount;
@@ -175,30 +218,10 @@ struct WebGpuTimestampReadbackCallbackState {
     std::uint32_t queryIndex = 0u;
 };
 
-void completeWebGpuZeroBaseProducerRetention(
-    WGPUQueueWorkDoneStatus status, WGPUStringView, void* userdata, void*)
-{
-    auto* callback = static_cast<WebGpuProducerCompletionCallback*>(userdata);
-    if (!callback)
-        return;
-    if (callback->owner) {
-        callback->owner->retained.resolve(
-            callback->ticket, status == WGPUQueueWorkDoneStatus_Success);
-        if (status != WGPUQueueWorkDoneStatus_Success)
-            EM_ASM({
-                // clang-format off
-                Module.webGpuPreparedProducerDiagnostic = "RHI-WEBGPU-PRODUCER-COMPLETION-UNPROVEN";
-                // clang-format on
-            });
-    }
-    core::destroyCpuAllocatedUnique<WebGpuProducerCompletionCallback>(callback);
-}
-
 void completeWebGpuProducerDeviceLoss(void* userdata)
 {
     auto* observer = static_cast<std::shared_ptr<WebGpuProducerCompletionOwner>*>(userdata);
     if (observer && *observer) {
-        (*observer)->retained.invalidate();
         (*observer)->ordinaryTransfers.invalidate();
     }
     core::destroyCpuAllocatedUnique<std::shared_ptr<WebGpuProducerCompletionOwner>>(observer);
@@ -235,57 +258,6 @@ void completeWebGpuOrdinaryCompletionDeviceLoss(void* userdata)
             graph.quarantineState();
         });
     core::destroyCpuAllocatedUnique<std::shared_ptr<WebGpuOrdinaryCompletionOwner>>(observer);
-}
-
-void completeWebGpuBindlessFaultReadback(
-    WGPUMapAsyncStatus status, WGPUStringView, void* userdata1, void*)
-{
-    auto* state = static_cast<WebGpuBindlessFaultReadbackCallbackState*>(userdata1);
-    std::uint32_t bits = 0u;
-    const bool read = state && state->destination && status == WGPUMapAsyncStatus_Success
-        && wgpuBufferReadMappedRange(state->destination, 0u, &bits, sizeof(bits))
-            == WGPUStatus_Success;
-    if (state) {
-        if (status == WGPUMapAsyncStatus_Success && state->destination)
-            wgpuBufferUnmap(state->destination);
-        state->lease.release();
-        state->latch.reset();
-        releaseBuffer(state->destination);
-        if (state->result) {
-            if (read)
-                state->result->complete(bits);
-            else
-                state->result->fail();
-        }
-        core::destroyCpuAllocatedUnique<WebGpuBindlessFaultReadbackCallbackState>(state);
-    }
-}
-
-void completeWebGpuBindlessFaultQueue(
-    WGPUQueueWorkDoneStatus status, WGPUStringView, void* userdata1, void*)
-{
-    auto* state = static_cast<WebGpuBindlessFaultReadbackCallbackState*>(userdata1);
-    if (!state)
-        return;
-    if (status != WGPUQueueWorkDoneStatus_Success || !state->destination) {
-        state->lease.release();
-        state->latch.reset();
-        releaseBuffer(state->destination);
-        if (state->result)
-            state->result->fail();
-        core::destroyCpuAllocatedUnique<WebGpuBindlessFaultReadbackCallbackState>(state);
-        return;
-    }
-    state->lease.markFaultReadbackCompleted();
-    auto callbackInfo = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
-    callbackInfo.mode = WGPUCallbackMode_AllowSpontaneous;
-    callbackInfo.callback = &completeWebGpuBindlessFaultReadback;
-    callbackInfo.userdata1 = state;
-    // Pinned Emdawn validates this explicit mode and transfers MapAsyncEvent
-    // ownership before returning. A callback can be synchronous; only that
-    // callback may free state. A missing callback leaves validation Pending.
-    (void)wgpuBufferMapAsync(
-        state->destination, WGPUMapMode_Read, 0u, sizeof(std::uint32_t), callbackInfo);
 }
 
 void completeWebGpuTimestampReadback(
@@ -326,6 +298,11 @@ WGPUBindGroup createPersistentPushConstantBindGroup(WebGpuNativeCommandPayload::
         diagnostics += "WebGPU B2 push-constant group requires a bounded dynamic binding";
         return nullptr;
     }
+    if (impl.pushConstantBindGroup && impl.pushConstantBindGroupLayout == layout
+        && impl.pushConstantBinding == binding) {
+        wgpuBindGroupAddRef(impl.pushConstantBindGroup);
+        return impl.pushConstantBindGroup;
+    }
     auto entry = WGPU_BIND_GROUP_ENTRY_INIT;
     entry.binding = binding;
     entry.buffer = impl.pushConstantUploadRing;
@@ -337,6 +314,8 @@ WGPUBindGroup createPersistentPushConstantBindGroup(WebGpuNativeCommandPayload::
     groupDesc.entryCount = 1u;
     groupDesc.entries = &entry;
     auto group = wgpuDeviceCreateBindGroup(impl.device, &groupDesc);
+    if (group && impl.stats)
+        ++impl.stats->nativePushConstantBindGroupCreateCount;
     if (!group) {
         diagnostics = rhi::semantics::PushConstantDiagCode::kNativeBindGroup;
         diagnostics += "WebGPU B2 persistent push-constant bind-group creation failed";
@@ -344,8 +323,7 @@ WGPUBindGroup createPersistentPushConstantBindGroup(WebGpuNativeCommandPayload::
     return group;
 }
 
-bool physicalGroupForCurrentPipeline(
-    const core::pmr::Vector<WebGpuNativeDescriptorSetGroupLowering>& groups,
+bool physicalGroupForCurrentPipeline(core::ArrayView<WebGpuNativeDescriptorSetGroupLowering> groups,
     std::uint32_t logicalSet,
     std::uint32_t& physicalGroup)
 {
@@ -359,7 +337,7 @@ bool physicalGroupForCurrentPipeline(
 }
 
 const WebGpuNativeDescriptorBindingLowering* findDescriptorBindingLowering(
-    const core::pmr::Vector<WebGpuNativeDescriptorBindingLowering>& bindings,
+    core::ArrayView<WebGpuNativeDescriptorBindingLowering> bindings,
     std::uint32_t logicalSet,
     std::uint32_t logicalBinding)
 {
@@ -372,7 +350,7 @@ const WebGpuNativeDescriptorBindingLowering* findDescriptorBindingLowering(
 }
 
 const WebGpuNativeDescriptorTableLowering* findDescriptorTableLowering(
-    const core::pmr::Vector<WebGpuNativeDescriptorTableLowering>& tables, std::uint32_t logicalSet)
+    core::ArrayView<WebGpuNativeDescriptorTableLowering> tables, std::uint32_t logicalSet)
 {
     for (const auto& table : tables) {
         if (table.logicalSet == logicalSet) {
@@ -394,46 +372,20 @@ const WebGpuNativeCommandPayload::Impl::BoundDescriptorSet* findBoundDescriptorS
     return nullptr;
 }
 
-struct NativeBindGroupResourceArray {
-    core::pmr::Vector<WGPUBuffer> buffers{&core::defaultCpuMemoryResource()};
-    core::pmr::Vector<WGPUTextureView> textureViews{&core::defaultCpuMemoryResource()};
-    core::pmr::Vector<WGPUSampler> samplers{&core::defaultCpuMemoryResource()};
-};
-
-bool appendNativeBindGroupEntry(
-    const core::pmr::Vector<const WebGpuNativeDescriptorBindingPayload*>& payloads,
+bool appendNativeBindGroupEntry(const WebGpuNativeDescriptorGroupPayload& group,
+    std::uint32_t logicalBinding,
     std::uint32_t physicalBinding,
     WGPUBindGroupEntry& entry,
-    NativeBindGroupResourceArray& resources,
     std::pmr::string& diagnostics)
 {
-    if (payloads.empty()) {
+    if (const auto* id = group.ordinaryShapeDiagnostic()) {
+        diagnostics = id;
+        return false;
+    }
+    const auto* payload = group.findOrdinaryBinding(logicalBinding);
+    if (!payload) {
         diagnostics = "RHI-WEBGPU-DESCRIPTOR-ARRAY-PAYLOAD-MISSING";
         return false;
-    }
-    const auto* payload = payloads.front();
-    const auto expectedCapacity = payload->binding.arrayCount;
-    // The emdawnwebgpu header available to the Emscripten build exposes the
-    // stable single-resource WGPUBindGroupEntry ABI. Binding arrays require
-    // a newer optional descriptor-array extension, so reject them explicitly
-    // instead of compiling against non-existent count/pointer fields.
-    if (expectedCapacity > 1u) {
-        diagnostics = "RHI-WEBGPU-DESCRIPTOR-ARRAY-ABI-UNAVAILABLE";
-        return false;
-    }
-    if (expectedCapacity != payloads.size()) {
-        diagnostics = "RHI-WEBGPU-DESCRIPTOR-ARRAY-INCOMPLETE";
-        return false;
-    }
-    for (std::uint32_t element = 0u; element < expectedCapacity; ++element) {
-        const auto found =
-            std::find_if(payloads.begin(), payloads.end(), [element](const auto* candidate) {
-                return candidate->arrayElement == element;
-            });
-        if (found == payloads.end()) {
-            diagnostics = "RHI-WEBGPU-DESCRIPTOR-ARRAY-ELEMENT-MISSING";
-            return false;
-        }
     }
     entry = WGPU_BIND_GROUP_ENTRY_INIT;
     entry.binding = physicalBinding;
@@ -452,55 +404,42 @@ bool appendNativeBindGroupEntry(
     case rhi::DescriptorType::UniformBuffer:
     case rhi::DescriptorType::StorageBuffer:
     case rhi::DescriptorType::ReadOnlyStorageBuffer:
-        for (const auto* element : payloads)
-            if (const auto* id = rhi::DescriptorBufferBindingRangeContract::writeDiagnostic(
-                    element->write.bufferBindingRange, true)) {
-                diagnostics = id;
-                return false;
-            }
-        resources.buffers.reserve(payloads.size());
-        for (const auto* element : payloads) {
-            if (!element->buffer || !element->buffer->buffer) {
-                diagnostics = "RHI-WEBGPU-DESCRIPTOR-BUFFER-PAYLOAD-MISSING";
-                return false;
-            }
-            resources.buffers.push_back(element->buffer->buffer);
+        if (const auto* id = rhi::DescriptorBufferBindingRangeContract::writeDiagnostic(
+                payload->write.bufferBindingRange, true)) {
+            diagnostics = id;
+            return false;
         }
-        entry.buffer = resources.buffers.front();
+        if (!payload->buffer || !payload->buffer->buffer) {
+            diagnostics = "RHI-WEBGPU-DESCRIPTOR-BUFFER-PAYLOAD-MISSING";
+            return false;
+        }
+        entry.buffer = payload->buffer->buffer;
         entry.offset = 0u;
         entry.size = WGPU_WHOLE_SIZE;
         return true;
     case rhi::DescriptorType::SampledTexture:
     case rhi::DescriptorType::StorageTexture:
-        resources.textureViews.reserve(payloads.size());
-        for (const auto* element : payloads) {
-            if (!element->textureView || !element->textureView->view) {
-                diagnostics = "RHI-WEBGPU-DESCRIPTOR-TEXTURE-PAYLOAD-MISSING";
-                return false;
-            }
-            if (!element->textureView->parentTexture) {
-                diagnostics = "RHI-WEBGPU-DESCRIPTOR-TEXTURE-PARENT-MISSING";
-                return false;
-            }
-            if (const auto* id = element->textureView->parentTexture->contentAccessPolicy()
-                    .ordinaryAccessDiagnostic()) {
-                diagnostics = id;
-                return false;
-            }
-            resources.textureViews.push_back(element->textureView->view);
+        if (!payload->textureView || !payload->textureView->view) {
+            diagnostics = "RHI-WEBGPU-DESCRIPTOR-TEXTURE-PAYLOAD-MISSING";
+            return false;
         }
-        entry.textureView = resources.textureViews.front();
+        if (!payload->textureView->parentTexture) {
+            diagnostics = "RHI-WEBGPU-DESCRIPTOR-TEXTURE-PARENT-MISSING";
+            return false;
+        }
+        if (const auto* id = payload->textureView->parentTexture->contentAccessPolicy()
+                .ordinaryAccessDiagnostic()) {
+            diagnostics = id;
+            return false;
+        }
+        entry.textureView = payload->textureView->view;
         return true;
     case rhi::DescriptorType::Sampler:
-        resources.samplers.reserve(payloads.size());
-        for (const auto* element : payloads) {
-            if (!element->sampler || !element->sampler->sampler) {
-                diagnostics = "RHI-WEBGPU-DESCRIPTOR-SAMPLER-PAYLOAD-MISSING";
-                return false;
-            }
-            resources.samplers.push_back(element->sampler->sampler);
+        if (!payload->sampler || !payload->sampler->sampler) {
+            diagnostics = "RHI-WEBGPU-DESCRIPTOR-SAMPLER-PAYLOAD-MISSING";
+            return false;
         }
-        entry.sampler = resources.samplers.front();
+        entry.sampler = payload->sampler->sampler;
         return true;
     case rhi::DescriptorType::InputAttachment:
         break;
@@ -513,7 +452,53 @@ bool validateDynamicOffsetValue(const WebGpuNativeDescriptorGroupPayload& descri
     std::uint32_t binding,
     std::uint32_t dynamicOffset,
     std::string_view diagnosticPrefix,
-    std::pmr::string& diagnostics);
+    std::pmr::string& diagnostics,
+    const WebGpuNativeDeviceLimits& limits);
+
+// The pipeline fixes physical order and dynamic ordinals at creation. Resource
+// payload, offset values and texture content remain live checks at each bind.
+bool appendPhysicalDescriptorEntry(const WebGpuNativePhysicalDescriptorBinding& physical,
+    const WebGpuNativeDescriptorGroupPayload& payload,
+    const std::uint32_t* offsets,
+    std::uint32_t offsetCount,
+    core::pmr::Vector<WGPUBindGroupEntry>& entries,
+    core::pmr::Vector<std::uint32_t>& physicalOffsets,
+    std::pmr::string& diagnostics)
+{
+    if (offsetCount != payload.dynamicCount() || (offsetCount && !offsets)) {
+        diagnostics = "RHI-WEBGPU-COMPACT-REMAP-DYNAMIC-OFFSET-COUNT-MISMATCH";
+        return false;
+    }
+    WGPUBindGroupEntry entry = WGPU_BIND_GROUP_ENTRY_INIT;
+    if (!appendNativeBindGroupEntry(payload,
+            physical.mapping.logicalBinding,
+            physical.mapping.webGpuBinding,
+            entry,
+            diagnostics))
+        return false;
+    if (physical.dynamicOffsetIndex != UINT32_MAX) {
+        const auto index = physical.dynamicOffsetIndex;
+        if (payload.tableBacked) {
+            diagnostics = "RHI-WEBGPU-COMPACT-REMAP-TABLE-DYNAMIC-OFFSET-UNSUPPORTED";
+            return false;
+        }
+        if (index >= offsetCount || index >= payload.dynamicBindings().size()
+            || payload.dynamicBindings()[index] != physical.mapping.logicalBinding) {
+            diagnostics = "RHI-WEBGPU-COMPACT-REMAP-DYNAMIC-OFFSET-METADATA-MISSING";
+            return false;
+        }
+        if (!validateDynamicOffsetValue(payload,
+                physical.mapping.logicalBinding,
+                offsets[index],
+                "RHI-WEBGPU-COMPACT-REMAP-DYNAMIC-OFFSET",
+                diagnostics,
+                webGpuNativeDeviceLimits()))
+            return false;
+        physicalOffsets.push_back(offsets[index]);
+    }
+    entries.push_back(entry);
+    return true;
+}
 
 // Build a bind group for one compact physical group.  A missing logical set
 // is a normal intermediate state while the caller records several L2 binds;
@@ -537,28 +522,34 @@ bool buildCompactDescriptorGroup(WebGpuNativeCommandPayload::Impl& impl,
         return false;
     }
 
-    struct SelectedSet {
-        std::uint32_t logicalSet = 0u;
-        const WebGpuNativeDescriptorGroupPayload* payload = nullptr;
-        const std::uint32_t* dynamicOffsets = nullptr;
-        std::uint32_t dynamicOffsetCount = 0u;
-    };
+    const auto* previous = findBoundDescriptorSet(impl.boundDescriptorSets, logicalSet);
+    if (previous && previous->payload.get() == &replacement
+        && replacement.sharedOwnerMatches(previous->payload)
+        && previous->dynamicOffsets.size() == dynamicOffsetCount
+        && (!dynamicOffsetCount
+            || (dynamicOffsets
+                && std::equal(previous->dynamicOffsets.begin(),
+                    previous->dynamicOffsets.end(),
+                    dynamicOffsets)))
+        && impl.activeDescriptorGroups[physicalGroup]) {
+        candidateDynamicOffsets = impl.activeDescriptorOffsets[physicalGroup];
+        candidateGroup = impl.activeDescriptorGroups[physicalGroup];
+        wgpuBindGroupAddRef(candidateGroup);
+        if (impl.stats)
+            ++impl.stats->nativeCompactBindGroupReuseCount;
+        return true;
+    }
 
-    core::pmr::Vector<SelectedSet> selected;
-    for (const auto& mapping : impl.activeDescriptorBindings) {
-        if (mapping.webGpuGroup != physicalGroup) {
+    auto& entries = impl.candidateDescriptorEntries;
+    entries.clear();
+    for (const auto& physical : impl.activePhysicalBindings) {
+        const auto& mapping = physical.mapping;
+        if (mapping.webGpuGroup != physicalGroup)
             continue;
-        }
-        bool alreadySelected = false;
-        for (const auto& set : selected) {
-            alreadySelected = alreadySelected || set.logicalSet == mapping.logicalSet;
-        }
-        if (alreadySelected) {
-            continue;
-        }
-        if (mapping.logicalSet == logicalSet) {
-            selected.push_back({logicalSet, &replacement, dynamicOffsets, dynamicOffsetCount});
-        } else {
+        const auto* payload = &replacement;
+        auto* offsets = dynamicOffsets;
+        auto offsetCount = dynamicOffsetCount;
+        if (mapping.logicalSet != logicalSet) {
             const auto* bound =
                 findBoundDescriptorSet(impl.boundDescriptorSets, mapping.logicalSet);
             if (!bound || !bound->payload) {
@@ -568,121 +559,23 @@ bool buildCompactDescriptorGroup(WebGpuNativeCommandPayload::Impl& impl,
                 diagnostics += std::to_string(mapping.logicalSet).c_str();
                 return true;
             }
-            selected.push_back({
-                mapping.logicalSet,
-                bound->payload.get(),
-                bound->dynamicOffsets.data(),
-                static_cast<std::uint32_t>(bound->dynamicOffsets.size()),
-            });
+            payload = bound->payload.get();
+            offsets = bound->dynamicOffsets.data();
+            offsetCount = static_cast<std::uint32_t>(bound->dynamicOffsets.size());
         }
-    }
-
-    core::pmr::Vector<WGPUBindGroupEntry> entries;
-    core::pmr::Vector<NativeBindGroupResourceArray> resourceArrays;
-    entries.reserve(impl.activeDescriptorBindings.size());
-    resourceArrays.reserve(impl.activeDescriptorBindings.size());
-    core::pmr::Vector<std::pair<std::uint32_t, std::uint32_t>> offsetPairs;
-    for (const auto& set : selected) {
-        if (set.dynamicOffsetCount != set.payload->dynamicOffsetCount
-            || (set.dynamicOffsetCount > 0u && !set.dynamicOffsets)) {
-            diagnostics = "RHI-WEBGPU-COMPACT-REMAP-DYNAMIC-OFFSET-COUNT-MISMATCH";
+        if (payload->tableBacked
+            && !findDescriptorTableLowering(impl.activeDescriptorTables, mapping.logicalSet)) {
+            diagnostics = "RHI-WEBGPU-COMPACT-REMAP-TABLE-MISSING";
             return false;
         }
-        for (const auto& binding : set.payload->bindings) {
-            const auto* tableMapping = set.payload->tableBacked
-                ? findDescriptorTableLowering(impl.activeDescriptorTables, set.logicalSet)
-                : nullptr;
-            if (set.payload->tableBacked && !tableMapping) {
-                diagnostics = "RHI-WEBGPU-COMPACT-REMAP-TABLE-MISSING";
-                return false;
-            }
-            const auto* lowering = tableMapping
-                ? nullptr
-                : findDescriptorBindingLowering(
-                      impl.activeDescriptorBindings, set.logicalSet, binding.binding.binding);
-            // A sealed bindless snapshot contains bindings for every package
-            // entry. The active pipeline layout contains only this entry's
-            // stage, so other stages must not enter its native bind group.
-            if ((!tableMapping && !lowering)
-                || (tableMapping && tableMapping->webGpuGroup != physicalGroup)
-                || (lowering && lowering->webGpuGroup != physicalGroup)) {
-                continue;
-            }
-            const auto physicalBinding =
-                tableMapping ? tableMapping->webGpuBinding : lowering->webGpuBinding;
-            bool alreadyEmitted = false;
-            for (const auto& emitted : entries) {
-                if (emitted.binding == physicalBinding) {
-                    alreadyEmitted = true;
-                    break;
-                }
-            }
-            if (alreadyEmitted) {
-                continue;
-            }
-            core::pmr::Vector<const WebGpuNativeDescriptorBindingPayload*> elements;
-            for (const auto& candidate : set.payload->bindings) {
-                if (candidate.binding.binding == binding.binding.binding) {
-                    elements.push_back(&candidate);
-                }
-            }
-            WGPUBindGroupEntry entry = WGPU_BIND_GROUP_ENTRY_INIT;
-            resourceArrays.emplace_back();
-            if (!appendNativeBindGroupEntry(
-                    elements, physicalBinding, entry, resourceArrays.back(), diagnostics)) {
-                return false;
-            }
-            entries.push_back(entry);
-            if (binding.binding.dynamicOffset) {
-                if (set.payload->tableBacked) {
-                    diagnostics = "RHI-WEBGPU-COMPACT-REMAP-TABLE-DYNAMIC-OFFSET-UNSUPPORTED";
-                    return false;
-                }
-                auto offsetIt = std::find(set.payload->dynamicOffsetBindings.begin(),
-                    set.payload->dynamicOffsetBindings.end(),
-                    binding.binding.binding);
-                if (offsetIt == set.payload->dynamicOffsetBindings.end()) {
-                    diagnostics = "RHI-WEBGPU-COMPACT-REMAP-DYNAMIC-OFFSET-METADATA-MISSING";
-                    return false;
-                }
-                const auto offsetIndex =
-                    static_cast<std::size_t>(offsetIt - set.payload->dynamicOffsetBindings.begin());
-                if (!validateDynamicOffsetValue(*set.payload,
-                        binding.binding.binding,
-                        set.dynamicOffsets[offsetIndex],
-                        "RHI-WEBGPU-COMPACT-REMAP-DYNAMIC-OFFSET",
-                        diagnostics)) {
-                    return false;
-                }
-                offsetPairs.push_back({
-                    lowering->webGpuBinding,
-                    set.dynamicOffsets[offsetIndex],
-                });
-            }
-        }
-    }
-    std::sort(offsetPairs.begin(), offsetPairs.end(), [](const auto& lhs, const auto& rhs) {
-        return lhs.first < rhs.first;
-    });
-    for (std::size_t index = 1u; index < offsetPairs.size(); ++index) {
-        if (offsetPairs[index - 1u].first >= offsetPairs[index].first) {
-            diagnostics = "RHI-WEBGPU-COMPACT-REMAP-DYNAMIC-OFFSET-ORDER-INVALID";
+        if (!appendPhysicalDescriptorEntry(physical,
+                *payload,
+                offsets,
+                offsetCount,
+                entries,
+                candidateDynamicOffsets,
+                diagnostics))
             return false;
-        }
-    }
-    for (const auto& pair : offsetPairs) {
-        candidateDynamicOffsets.push_back(pair.second);
-    }
-    for (const auto& mapping : impl.activeDescriptorBindings) {
-        if (mapping.webGpuGroup != physicalGroup)
-            continue;
-        const auto found = std::find_if(entries.begin(), entries.end(), [&](const auto& entry) {
-            return entry.binding == mapping.webGpuBinding;
-        });
-        if (found == entries.end()) {
-            diagnostics = "RHI-WEBGPU-COMPACT-REMAP-ACTIVE-BINDING-MISSING";
-            return false;
-        }
     }
     if (entries.empty()) {
         diagnostics = "RHI-WEBGPU-COMPACT-REMAP-GROUP-EMPTY";
@@ -693,7 +586,18 @@ bool buildCompactDescriptorGroup(WebGpuNativeCommandPayload::Impl& impl,
     groupDesc.layout = impl.activeDescriptorGroupLayouts[physicalGroup];
     groupDesc.entryCount = static_cast<std::uint32_t>(entries.size());
     groupDesc.entries = entries.data();
+    if (previous && previous->payload.get() == &replacement
+        && replacement.sharedOwnerMatches(previous->payload)
+        && impl.activeDescriptorGroups[physicalGroup]) {
+        candidateGroup = impl.activeDescriptorGroups[physicalGroup];
+        wgpuBindGroupAddRef(candidateGroup);
+        if (impl.stats)
+            ++impl.stats->nativeCompactBindGroupReuseCount;
+        return true;
+    }
     candidateGroup = wgpuDeviceCreateBindGroup(impl.device, &groupDesc);
+    if (candidateGroup && impl.stats)
+        ++impl.stats->nativeCompactBindGroupCreateCount;
     if (!candidateGroup) {
         diagnostics = "RHI-WEBGPU-COMPACT-REMAP-BIND-GROUP-CREATE-FAILED";
         return false;
@@ -734,19 +638,25 @@ void clearActiveDescriptorState(WebGpuNativeCommandPayload::Impl& impl)
     for (auto& group : impl.activeDescriptorGroups) {
         releaseBindGroup(group);
     }
-    for (auto& layout : impl.activeDescriptorGroupLayouts) {
-        releaseBindGroupLayout(layout);
-    }
     impl.activeDescriptorGroups.clear();
-    impl.activeDescriptorGroupLayouts.clear();
-    impl.activeDescriptorBindings.clear();
-    impl.activeDescriptorTables.clear();
+    for (auto& offsets : impl.activeDescriptorOffsets)
+        offsets.clear();
+    impl.missingDescriptorGroups = 0u;
+    impl.activeDescriptorGroupLayouts = {};
+    impl.activeDescriptorBindings = {};
+    impl.activeDescriptorTables = {};
+    impl.activePhysicalBindings = {};
     impl.boundDescriptorSets.clear();
+    impl.activeDescriptorSetGroups = {};
+    impl.activePipelineOwner.reset();
+    impl.activeRenderPipeline = nullptr;
 }
 
 bool descriptorGroupsComplete(
     const WebGpuNativeCommandPayload::Impl& impl, std::pmr::string& diagnostics)
 {
+    if (!impl.missingDescriptorGroups)
+        return true;
     for (const auto& binding : impl.activeDescriptorBindings) {
         if (binding.webGpuGroup >= impl.activeDescriptorGroups.size()
             || !impl.activeDescriptorGroups[binding.webGpuGroup]) {
@@ -767,50 +677,12 @@ bool descriptorGroupsComplete(
 } // namespace
 
 #if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
-WebGpuBindlessFaultReadbackCallbackState::~WebGpuBindlessFaultReadbackCallbackState()
-{
-    releaseBuffer(destination);
-    lease.release();
-    if (result)
-        result->abandon();
-}
 #endif
 
 WebGpuProducerCompletionOwner::~WebGpuProducerCompletionOwner()
 {
 #if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
     releaseDevice(device);
-#endif
-}
-
-std::shared_ptr<WebGpuProducerCompletionOwner> prepareWebGpuProducerCompletionOwner(
-    std::uint32_t maxPendingSubmissions, core::pmr::String& diagnostics)
-{
-    diagnostics.clear();
-    if (!maxPendingSubmissions) {
-        diagnostics = "RHI-WEBGPU-PRODUCER-COMPLETION-BUDGET";
-        return {};
-    }
-#if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
-    if (!browserWebGpuEnvironmentAvailable()) {
-        diagnostics = "RHI-WEBGPU-PRODUCER-COMPLETION-NATIVE-UNAVAILABLE";
-        return {};
-    }
-    auto owner = core::makeShared<WebGpuProducerCompletionOwner>(maxPendingSubmissions);
-    owner->device = emscripten_webgpu_get_device();
-    if (!owner->device) {
-        diagnostics = "RHI-WEBGPU-PRODUCER-COMPLETION-DEVICE-MISSING";
-        return {};
-    }
-    if (!observeWebGpuNativeOwnerDeviceLoss(
-            owner, owner->device, &completeWebGpuProducerDeviceLoss)) {
-        diagnostics = "RHI-WEBGPU-PRODUCER-COMPLETION-LOSS-OBSERVER-MISSING";
-        return {};
-    }
-    return owner;
-#else
-    diagnostics = "RHI-WEBGPU-PRODUCER-COMPLETION-NATIVE-UNAVAILABLE";
-    return {};
 #endif
 }
 
@@ -836,8 +708,7 @@ std::shared_ptr<WebGpuProducerCompletionOwner> prepareWebGpuOrdinaryTransferComp
     }
     try {
         core::CpuMemoryQuotaScope scope(quota);
-        auto owner =
-            core::makeShared<WebGpuProducerCompletionOwner>(0u, budget.maxPendingSubmissions);
+        auto owner = core::makeShared<WebGpuProducerCompletionOwner>(budget.maxPendingSubmissions);
         owner->transferPreparationQuota = std::move(quota);
         owner->device = emscripten_webgpu_get_device();
         if (!owner->device
@@ -1048,445 +919,6 @@ std::shared_ptr<WebGpuOrdinaryCompletionOwner> prepareWebGpuOrdinaryCompletionOw
 #endif
 }
 
-WebGpuNativeZeroBaseIndirectProducer::~WebGpuNativeZeroBaseIndirectProducer()
-{
-#if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
-    releaseBindGroup(group_);
-    releaseBindGroupLayout(layout_);
-    releaseDevice(device_);
-#endif
-}
-
-std::shared_ptr<WebGpuNativeZeroBaseIndirectProducer> prepareWebGpuNativeZeroBaseIndirectProducer(
-    const rhi::BindlessShaderPackage& package,
-    const std::shared_ptr<WebGpuNativeDescriptorGroupPayload>& descriptors,
-    core::pmr::String& diagnostic)
-{
-    diagnostic.clear();
-    const auto& artifact = package.artifact();
-    if (artifact.execution != rhi::BindlessExecution::Emulated
-        || artifact.zeroBaseIndirectProducerContractVersion != 1u) {
-        diagnostic = "RHI-WEBGPU-ZERO-BASE-PRODUCER-PACKAGE-INVALID";
-        return {};
-    }
-#if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
-    if (!descriptors || descriptors->tableBacked || descriptors->dynamicOffsetCount
-        || descriptors->bindings.size() != artifact.physicalLayout.bindings.size()) {
-        diagnostic = "RHI-WEBGPU-ZERO-BASE-PRODUCER-DESCRIPTORS-INVALID";
-        return {};
-    }
-    auto result = core::makeShared<WebGpuNativeZeroBaseIndirectProducer>(
-        WebGpuNativeZeroBaseIndirectProducer::ConstructionKey{});
-    result->device_ = emscripten_webgpu_get_device();
-    if (!result->device_ || webGpuNativeDeviceLost()) {
-        diagnostic = "RHI-WEBGPU-ZERO-BASE-PRODUCER-DEVICE-UNAVAILABLE";
-        return {};
-    }
-    const auto limits = webGpuNativeDeviceLimits();
-    if (!limits.maxBindGroups || !limits.maxDescriptorBindings
-        || !limits.maxUniformBufferBindingSize || !limits.maxStorageBufferBindingSize
-        || !limits.maxUniformBuffersPerShaderStage || !limits.maxStorageBuffersPerShaderStage) {
-        diagnostic = "RHI-WEBGPU-ZERO-BASE-PRODUCER-LIMITS-MISSING";
-        return {};
-    }
-    if (artifact.physicalLayout.bindings.size() != result->resources_.size()) {
-        diagnostic = "RHI-WEBGPU-ZERO-BASE-PRODUCER-DESCRIPTORS-INVALID";
-        return {};
-    }
-    std::uint32_t storageCount = 0u, uniformCount = 0u;
-    for (const auto& binding : artifact.physicalLayout.bindings) {
-        if (binding.type == rhi::DescriptorType::UniformBuffer)
-            ++uniformCount;
-        else
-            ++storageCount;
-    }
-    if (artifact.physicalLayout.bindings.size() > limits.maxDescriptorBindings
-        || uniformCount > limits.maxUniformBuffersPerShaderStage
-        || storageCount > limits.maxStorageBuffersPerShaderStage) {
-        diagnostic = "RHI-WEBGPU-ZERO-BASE-PRODUCER-BINDING-LIMIT";
-        return {};
-    }
-    for (std::size_t i = 0u; i < artifact.physicalLayout.bindings.size(); ++i) {
-        const auto& expected = artifact.physicalLayout.bindings[i];
-        const auto found = std::find_if(
-            descriptors->bindings.begin(), descriptors->bindings.end(), [&](const auto& entry) {
-                return entry.binding.binding == expected.binding;
-            });
-        if (found == descriptors->bindings.end() || found->binding.type != expected.type
-            || found->binding.stages != expected.stages || found->binding.arrayCount != 1u
-            || found->binding.dynamicOffset || found->arrayElement || found->write.arrayElement
-            || found->write.binding != expected.binding || found->write.type != expected.type
-            || found->write.resourceKind != rhi::DescriptorResourceKind::Buffer
-            || found->write.physicalLowering.enabled || !found->buffer || !found->buffer->buffer) {
-            diagnostic = "RHI-WEBGPU-ZERO-BASE-PRODUCER-DESCRIPTORS-INVALID";
-            return {};
-        }
-        const auto& buffer = *found->buffer;
-        auto requiredUsage = expected.type == rhi::DescriptorType::UniformBuffer
-            ? WGPUBufferUsage_Uniform
-            : WGPUBufferUsage_Storage;
-        std::uint64_t requiredBytes = 0u;
-        if (expected.binding == artifact.snapshotMetadata.binding)
-            requiredBytes =
-                std::uint64_t{artifact.snapshotMetadata.wordCount} * sizeof(std::uint32_t);
-        else if (expected.binding == artifact.faultLatch.binding) {
-            requiredBytes = sizeof(std::uint32_t);
-            requiredUsage |= WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst;
-            result->faultLatch_ = found->buffer;
-        } else {
-            const auto table = std::find_if(
-                artifact.tables.begin(), artifact.tables.end(), [&](const auto& value) {
-                    return value.firstBinding == expected.binding;
-                });
-            if (table == artifact.tables.end()) {
-                diagnostic = "RHI-WEBGPU-ZERO-BASE-PRODUCER-DESCRIPTORS-INVALID";
-                return {};
-            }
-            if (table->tableId == 1u) {
-                if (!buffer.sizeBytes || buffer.sizeBytes % sizeof(std::uint32_t)
-                    || buffer.sizeBytes / sizeof(std::uint32_t) > UINT32_MAX) {
-                    diagnostic = "RHI-WEBGPU-ZERO-BASE-PRODUCER-BUFFER-INVALID";
-                    return {};
-                }
-            } else if (table->tableId == 2u) {
-                requiredBytes = sizeof(rhi::DrawIndexedIndirectCommand);
-                requiredUsage |= WGPUBufferUsage_CopySrc;
-            } else if (table->tableId == 3u) {
-                requiredBytes = sizeof(rhi::IndirectInstanceBase);
-                requiredUsage |= WGPUBufferUsage_CopySrc;
-            } else if (table->tableId == 4u)
-                requiredBytes = sizeof(rhi::ZeroBaseIndirectProducerParams);
-            else {
-                diagnostic = "RHI-WEBGPU-ZERO-BASE-PRODUCER-DESCRIPTORS-INVALID";
-                return {};
-            }
-        }
-        if (buffer.ownerDevice != result->device_) {
-            diagnostic = "RHI-WEBGPU-ZERO-BASE-PRODUCER-DEVICE-MISMATCH";
-            return {};
-        }
-        for (std::size_t previous = 0u; previous < i; ++previous)
-            if (result->resources_[previous]->buffer == buffer.buffer) {
-                diagnostic = "RHI-WEBGPU-ZERO-BASE-PRODUCER-ALIAS-UNSUPPORTED";
-                return {};
-            }
-        if (buffer.sizeBytes != wgpuBufferGetSize(buffer.buffer)
-            || (requiredBytes && buffer.sizeBytes != requiredBytes)
-            || buffer.sizeBytes > (expected.type == rhi::DescriptorType::UniformBuffer
-                       ? limits.maxUniformBufferBindingSize
-                       : limits.maxStorageBufferBindingSize)
-            || (wgpuBufferGetUsage(buffer.buffer) & requiredUsage) != requiredUsage) {
-            diagnostic = "RHI-WEBGPU-ZERO-BASE-PRODUCER-BUFFER-INVALID";
-            return {};
-        }
-        result->resources_[i] = found->buffer;
-    }
-    result->pipeline_ = createWebGpuNativeBindlessComputePipelinePayload(
-        package, "arpZeroBaseIndirectMain", diagnostic);
-    if (!result->pipeline_)
-        return {};
-    const auto& pipeline = *result->pipeline_;
-    if (pipeline.usesPushConstantGroup || pipeline.bindGroupCount != 1u
-        || !pipeline.descriptorTables.empty()
-        || std::any_of(pipeline.descriptorBindings.begin(),
-            pipeline.descriptorBindings.end(),
-            [&](const auto& binding) {
-                return binding.logicalSet != artifact.set || binding.webGpuGroup != 0u;
-            })) {
-        diagnostic = "RHI-WEBGPU-ZERO-BASE-PRODUCER-LOWERING-INVALID";
-        return {};
-    }
-    result->layout_ = wgpuComputePipelineGetBindGroupLayout(pipeline.pipeline, 0u);
-    if (!result->layout_) {
-        diagnostic = "RHI-WEBGPU-ZERO-BASE-PRODUCER-LAYOUT-MISSING";
-        return {};
-    }
-    WebGpuNativeCommandPayload::Impl preparation;
-    preparation.device = result->device_;
-    preparation.activeDescriptorBindings = pipeline.descriptorBindings;
-    preparation.activeDescriptorGroupLayouts.push_back(result->layout_);
-    core::pmr::Vector<std::uint32_t> dynamicOffsets;
-    if (!buildCompactDescriptorGroup(preparation,
-            artifact.set,
-            *descriptors,
-            nullptr,
-            0u,
-            0u,
-            result->group_,
-            dynamicOffsets,
-            diagnostic)
-        || !result->group_ || !dynamicOffsets.empty()) {
-        if (diagnostic.empty())
-            diagnostic = "RHI-WEBGPU-ZERO-BASE-PRODUCER-GROUP-MISSING";
-        return {};
-    }
-    return result;
-#else
-    (void)descriptors;
-    diagnostic = "RHI-WEBGPU-ZERO-BASE-PRODUCER-NATIVE-UNAVAILABLE";
-    return {};
-#endif
-}
-
-WebGpuNativeIndirectProcessorPool::WebGpuNativeIndirectProcessorPool(
-    rhi::GpuDevice& device, WebGpuIndirectProcessorBudget budget)
-    : device_(device), budget_(budget),
-      counts_(core::makeShared<core::AtomicCapacityBudget>(budget.maxProcessors)),
-      bytes_(core::makeShared<core::AtomicCapacityBudget>(budget.maxResidentBytes))
-{}
-
-rhi::ValidationResult WebGpuNativeIndirectProcessor::validate() const
-{
-    if (!intent_)
-        return {false, "RHI-WEBGPU-INDIRECT-PROCESSOR-INTENT-MISSING"};
-    const auto live = intent_->validate();
-    if (!live.success)
-        return live;
-#if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
-    if (webGpuNativeDeviceLost() || !producer_ || !countLease_ || !countLease_->charged()
-        || !byteLease_ || !byteLease_->charged())
-        return {false, "RHI-WEBGPU-INDIRECT-PROCESSOR-PAYLOAD-UNAVAILABLE"};
-    const auto& artifact = intent_->desc().producer->artifact();
-    const auto& desc = intent_->desc();
-    const auto source = webGpuNativePayloadFor(*desc.logicalSource);
-    if (!source || !source->buffer || source->sizeBytes != desc.logicalSource->desc().sizeBytes
-        || source->sizeBytes != wgpuBufferGetSize(source->buffer)
-        || (wgpuBufferGetUsage(source->buffer) & WGPUBufferUsage_Storage) == 0u)
-        return {false, "RHI-WEBGPU-INDIRECT-PROCESSOR-SOURCE-INVALID"};
-    const std::array<std::uint64_t, 4> sizes{
-        std::uint64_t{artifact.snapshotMetadata.wordCount} * 4u,
-        sizeof(std::uint32_t),
-        sizeof(rhi::DrawIndexedIndirectCommand),
-        sizeof(rhi::IndirectInstanceBase)};
-    for (std::size_t i = 0u; i < buffers_.size(); ++i) {
-        const auto& native = nativeBuffers_[i];
-        if (!buffers_[i] || !native || !native->buffer || buffers_[i]->desc().sizeBytes != sizes[i]
-            || native->sizeBytes != sizes[i] || wgpuBufferGetSize(native->buffer) != sizes[i]
-            || native->ownerDevice != source->ownerDevice || !buffers_[i]->hostWritesSealed()
-            || !buffers_[i]->gpuWritesSealed() || !buffers_[i]->gpuTransferWritesSealed())
-            return {false, "RHI-WEBGPU-INDIRECT-PROCESSOR-PAYLOAD-INVALID"};
-    }
-    const std::array<const rhi::GpuBuffer*, 2> outputs{
-        desc.packet->physicalArgs(), desc.packet->instanceMappings()};
-    for (std::size_t i = 0u; i < outputs.size(); ++i) {
-        const auto& native = destinations_[i];
-        if (!native || !native->buffer || native != webGpuNativePayloadFor(*outputs[i])
-            || native->ownerDevice != source->ownerDevice || native->sizeBytes != sizes[i + 2u]
-            || wgpuBufferGetSize(native->buffer) != sizes[i + 2u]
-            || (wgpuBufferGetUsage(native->buffer) & WGPUBufferUsage_CopyDst) == 0u
-            || !outputs[i]->hostWritesSealed() || !outputs[i]->gpuWritesSealed()
-            || !outputs[i]->gpuTransferWritesSealed())
-            return {false, "RHI-WEBGPU-INDIRECT-PROCESSOR-PAYLOAD-INVALID"};
-    }
-    return {true, {}};
-#else
-    return {false, "RHI-WEBGPU-INDIRECT-PROCESSOR-NATIVE-UNAVAILABLE"};
-#endif
-}
-
-std::shared_ptr<const WebGpuNativeIndirectProcessor> WebGpuNativeIndirectProcessorPool::prepare(
-    std::shared_ptr<const rhi::BindlessIndirectProcessorIntent> intent,
-    core::pmr::String& diagnostic)
-{
-    diagnostic.clear();
-    if (!budget_.maxProcessors || !budget_.maxBytesPerProcessor || !budget_.maxResidentBytes
-        || budget_.maxBytesPerProcessor > budget_.maxResidentBytes) {
-        diagnostic = "RHI-WEBGPU-INDIRECT-PROCESSOR-BUDGET";
-        return {};
-    }
-    if (!intent) {
-        diagnostic = "RHI-WEBGPU-INDIRECT-PROCESSOR-INTENT-MISSING";
-        return {};
-    }
-    const auto valid = intent->validate();
-    if (!valid.success) {
-        diagnostic = valid.diagnostics;
-        return {};
-    }
-    const auto& desc = intent->desc();
-    const auto* extension = static_cast<const rhi::BindlessCrossExtension*>(
-        device_.queryInterface(rhi::kExtensionBindlessCross));
-    if (!extension || !desc.consumerAuthorization->issuedBy(extension, desc.consumerAuthorization)
-        || extension->capabilities().deviceIdentity != desc.consumerPlan.deviceIdentity) {
-        diagnostic = "RHI-WEBGPU-INDIRECT-PROCESSOR-DEVICE-MISMATCH";
-        return {};
-    }
-    if (desc.producer->artifact().execution != rhi::BindlessExecution::Emulated) {
-        diagnostic = "RHI-WEBGPU-INDIRECT-PROCESSOR-PACKAGE-INVALID";
-        return {};
-    }
-#if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
-    if (!webGpuNativeDeviceAvailable() || webGpuNativeDeviceLost()) {
-        diagnostic = "RHI-WEBGPU-INDIRECT-PROCESSOR-NATIVE-UNAVAILABLE";
-        return {};
-    }
-    const auto& artifact = desc.producer->artifact();
-    const auto source = webGpuNativePayloadFor(*desc.logicalSource);
-    const auto parameters = webGpuNativePayloadFor(*desc.packet->producerParameters());
-    if (!source || !source->buffer || !parameters || !parameters->buffer) {
-        diagnostic = "RHI-WEBGPU-INDIRECT-PROCESSOR-PAYLOAD-INVALID";
-        return {};
-    }
-    if (source->sizeBytes != desc.logicalSource->desc().sizeBytes
-        || source->sizeBytes != wgpuBufferGetSize(source->buffer) || !source->sizeBytes
-        || source->sizeBytes % sizeof(std::uint32_t)
-        || source->sizeBytes / sizeof(std::uint32_t) > UINT32_MAX) {
-        diagnostic = "RHI-WEBGPU-INDIRECT-PROCESSOR-SOURCE-INVALID";
-        return {};
-    }
-    const std::array<std::uint64_t, 4> sizes{
-        std::uint64_t{artifact.snapshotMetadata.wordCount} * 4u,
-        sizeof(std::uint32_t),
-        sizeof(rhi::DrawIndexedIndirectCommand),
-        sizeof(rhi::IndirectInstanceBase)};
-    std::uint64_t minimumBytes = intent->retainedBytes();
-    for (const auto size : sizes) {
-        if (minimumBytes > budget_.maxBytesPerProcessor
-            || size > budget_.maxBytesPerProcessor - minimumBytes) {
-            diagnostic = "RHI-WEBGPU-INDIRECT-PROCESSOR-FOOTPRINT-EXCEEDED";
-            return {};
-        }
-        minimumBytes += size;
-    }
-    auto result = core::makeShared<WebGpuNativeIndirectProcessor>(
-        WebGpuNativeIndirectProcessor::ConstructionKey{});
-    result->countLease_ = core::makeUnique<core::AtomicCapacityLease>(counts_, 1u);
-    if (!result->countLease_->charged()) {
-        diagnostic = "RHI-WEBGPU-INDIRECT-PROCESSOR-POOL-FULL";
-        return {};
-    }
-    // Reserve the explicit ceiling before allocating any GPU payload. Actual
-    // reported bytes must fit it; the reservation is intentionally conservative.
-    result->byteLease_ =
-        core::makeUnique<core::AtomicCapacityLease>(bytes_, budget_.maxBytesPerProcessor);
-    if (!result->byteLease_->charged()) {
-        diagnostic = "RHI-WEBGPU-INDIRECT-PROCESSOR-RESIDENT-BUDGET";
-        return {};
-    }
-    result->retainedBytes_ = intent->retainedBytes();
-    result->intent_ = std::move(intent);
-    constexpr std::array<const char*, 4> labels{"Indirect processor metadata",
-        "Indirect processor fault",
-        "Indirect processor arguments",
-        "Indirect processor mapping"};
-    for (std::size_t i = 0u; i < sizes.size(); ++i) {
-        result->buffers_[i] = device_.createBuffer({labels[i],
-            sizes[i],
-            rhi::ResourceUsage::StorageBuffer | rhi::ResourceUsage::CopyDst
-                | rhi::ResourceUsage::CopySrc,
-            rhi::MemoryUsage::CpuToGpu,
-            i < 1u ? rhi::ResourceState::ShaderRead : rhi::ResourceState::ShaderWrite});
-        auto& buffer = result->buffers_[i];
-        if (!buffer) {
-            diagnostic = "RHI-WEBGPU-INDIRECT-PROCESSOR-BUFFER-CREATION-FAILED";
-            return {};
-        }
-        const auto reported = buffer->allocation().estimatedSizeBytes;
-        if (reported < sizes[i]
-            || reported > budget_.maxBytesPerProcessor - result->retainedBytes_) {
-            diagnostic = "RHI-WEBGPU-INDIRECT-PROCESSOR-FOOTPRINT-EXCEEDED";
-            return {};
-        }
-        result->retainedBytes_ += reported;
-        result->ownedBufferBytes_ += reported;
-        result->nativeBuffers_[i] = webGpuNativePayloadFor(*buffer);
-    }
-    result->destinations_[0] = webGpuNativePayloadFor(*desc.packet->physicalArgs());
-    result->destinations_[1] = webGpuNativePayloadFor(*desc.packet->instanceMappings());
-    for (const auto& destination : result->destinations_)
-        if (!destination || !destination->buffer
-            || destination->ownerDevice != source->ownerDevice) {
-            diagnostic = "RHI-WEBGPU-INDIRECT-PROCESSOR-PAYLOAD-INVALID";
-            return {};
-        }
-    const std::array<rhi::BindlessMetadataBufferResource, 4u> metadataResources{
-        {{1u, desc.logicalSource->id(), source->sizeBytes},
-            {2u, result->buffers_[2]->id(), result->buffers_[2]->desc().sizeBytes},
-            {3u, result->buffers_[3]->id(), result->buffers_[3]->desc().sizeBytes},
-            {4u, desc.packet->producerParameters()->id(), parameters->sizeBytes}}};
-    rhi::BindlessSingleBufferMetadataSource metadataSource(artifact.tables.data(),
-        artifact.tables.size(),
-        metadataResources.data(),
-        metadataResources.size());
-    core::pmr::Vector<std::uint32_t> words;
-    words.resize(artifact.snapshotMetadata.wordCount);
-    const auto metadata = rhi::buildBindlessSnapshotMetadata(artifact.snapshotMetadata,
-        desc.consumerGeneration,
-        metadataSource,
-        words.data(),
-        words.size());
-    if (!metadata.success) {
-        diagnostic = metadata.diagnostics;
-        return {};
-    }
-    if (!device_.writeBuffer(*result->buffers_[0], words.data(), sizes[0]).success) {
-        diagnostic = "RHI-WEBGPU-INDIRECT-PROCESSOR-INITIALIZATION-FAILED";
-        return {};
-    }
-    constexpr std::array<std::uint32_t, 5> zero{};
-    for (std::size_t i = 1u; i < sizes.size(); ++i)
-        if (!device_.writeBuffer(*result->buffers_[i], zero.data(), sizes[i]).success) {
-            diagnostic = "RHI-WEBGPU-INDIRECT-PROCESSOR-INITIALIZATION-FAILED";
-            return {};
-        }
-    auto descriptors = core::makeShared<WebGpuNativeDescriptorGroupPayload>();
-    for (const auto& binding : artifact.physicalLayout.bindings) {
-        WebGpuNativeDescriptorBindingPayload entry;
-        entry.binding = binding;
-        entry.write.binding = binding.binding;
-        entry.write.type = binding.type;
-        entry.write.resourceKind = rhi::DescriptorResourceKind::Buffer;
-        if (binding.binding == artifact.snapshotMetadata.binding)
-            entry.buffer = result->nativeBuffers_[0];
-        else if (binding.binding == artifact.faultLatch.binding)
-            entry.buffer = result->nativeBuffers_[1];
-        else {
-            const auto table = std::find_if(
-                artifact.tables.begin(), artifact.tables.end(), [&](const auto& value) {
-                    return value.firstBinding == binding.binding;
-                });
-            if (table == artifact.tables.end()) {
-                diagnostic = "RHI-WEBGPU-INDIRECT-PROCESSOR-PACKAGE-INVALID";
-                return {};
-            }
-            switch (table->tableId) {
-            case 1u:
-                entry.buffer = source;
-                break;
-            case 2u:
-                entry.buffer = result->nativeBuffers_[2];
-                break;
-            case 3u:
-                entry.buffer = result->nativeBuffers_[3];
-                break;
-            case 4u:
-                entry.buffer = parameters;
-                break;
-            default:
-                diagnostic = "RHI-WEBGPU-INDIRECT-PROCESSOR-PACKAGE-INVALID";
-                return {};
-            }
-        }
-        descriptors->bindings.push_back(std::move(entry));
-    }
-    result->producer_ =
-        prepareWebGpuNativeZeroBaseIndirectProducer(*desc.producer, descriptors, diagnostic);
-    if (!result->producer_)
-        return {};
-    for (auto& buffer : result->buffers_)
-        buffer->sealWrites();
-    const auto prepared = result->validate();
-    if (!prepared.success) {
-        diagnostic = prepared.diagnostics;
-        return {};
-    }
-    return result;
-#else
-    diagnostic = "RHI-WEBGPU-INDIRECT-PROCESSOR-NATIVE-UNAVAILABLE";
-    return {};
-#endif
-}
-
 std::shared_ptr<WebGpuNativeRenderBundlePayload> createWebGpuNativeRenderBundlePayload(
     const rhi::RenderBundleDesc& desc, std::pmr::string& diagnostics)
 {
@@ -1518,11 +950,6 @@ std::shared_ptr<WebGpuNativeRenderBundlePayload> createWebGpuNativeRenderBundleP
         diagnostics = "RHI-WEBGPU-RENDER-BUNDLE-NATIVE-RUNTIME-UNAVAILABLE";
         return nullptr;
     }
-    auto* device = emscripten_webgpu_get_device();
-    if (!device) {
-        diagnostics = "RHI-WEBGPU-RENDER-BUNDLE-NATIVE-DEVICE-MISSING";
-        return nullptr;
-    }
     auto encoderDesc = WGPU_RENDER_BUNDLE_ENCODER_DESCRIPTOR_INIT;
     encoderDesc.label = webGpuNativeStringView(desc.label);
     encoderDesc.colorFormatCount = static_cast<std::uint32_t>(colorFormats.size());
@@ -1534,6 +961,24 @@ std::shared_ptr<WebGpuNativeRenderBundlePayload> createWebGpuNativeRenderBundleP
     payload->colorFormats = desc.colorFormats;
     payload->depthStencilFormat = desc.depthStencilFormat;
     payload->sampleCount = desc.sampleCount;
+    payload->maxCommandCount = desc.maxCommandCount;
+    payload->limits = webGpuNativeDeviceLimits();
+    if (!payload->limits.maxVertexBuffers) {
+        diagnostics = "RHI-WEBGPU-RENDER-BUNDLE-VERTEX-LIMIT-UNAVAILABLE";
+        return nullptr;
+    }
+    payload->boundVertexBuffers.resize(payload->limits.maxVertexBuffers);
+    payload->retainedPipelines.reserve(desc.maxCommandCount);
+    payload->retainedBuffers.reserve(desc.maxCommandCount);
+    payload->consumedIndexContents.reserve(desc.maxCommandCount);
+    payload->retainedDescriptorGroups.reserve(desc.maxCommandCount);
+    payload->retainedNativeDescriptorGroups.reserve(desc.maxCommandCount);
+    payload->boundDescriptorSets.reserve(desc.maxCommandCount);
+    auto* device = emscripten_webgpu_get_device();
+    if (!device) {
+        diagnostics = "RHI-WEBGPU-RENDER-BUNDLE-NATIVE-DEVICE-MISSING";
+        return nullptr;
+    }
     payload->encoder = wgpuDeviceCreateRenderBundleEncoder(device, &encoderDesc);
     wgpuDeviceRelease(device);
     if (!payload->encoder) {
@@ -1566,10 +1011,11 @@ bool validateDynamicOffsetValue(const WebGpuNativeDescriptorGroupPayload& descri
     std::uint32_t binding,
     std::uint32_t dynamicOffset,
     std::string_view diagnosticPrefix,
-    std::pmr::string& diagnostics)
+    std::pmr::string& diagnostics,
+    const WebGpuNativeDeviceLimits& limits)
 {
     if (const auto* id = WebGpuDescriptorDynamicOffsetValidation::validateBinding(
-            descriptorGroup, binding, dynamicOffset, webGpuNativeDeviceLimits())) {
+            descriptorGroup, binding, dynamicOffset, limits)) {
         diagnostics.assign(diagnosticPrefix.data(), diagnosticPrefix.size());
         diagnostics += " ";
         diagnostics += id;
@@ -1581,27 +1027,22 @@ bool validateDynamicOffsetValue(const WebGpuNativeDescriptorGroupPayload& descri
 bool descriptorDynamicOffsetsValid(const WebGpuNativeDescriptorGroupPayload& descriptorGroup,
     const std::uint32_t* dynamicOffsets,
     std::uint32_t dynamicOffsetCount,
+    const WebGpuNativeDeviceLimits& limits,
     std::pmr::string& diagnostics)
 {
-    if (dynamicOffsetCount != descriptorGroup.dynamicOffsetCount
+    if (dynamicOffsetCount != descriptorGroup.dynamicCount()
         || (dynamicOffsetCount > 0u && !dynamicOffsets)
-        || descriptorGroup.dynamicOffsetBindings.size() != dynamicOffsetCount) {
+        || descriptorGroup.dynamicBindings().size() != dynamicOffsetCount) {
         diagnostics = "RHI-WEBGPU-RENDER-BUNDLE-DYNAMIC-OFFSET-COUNT-INVALID";
         return false;
     }
-    for (std::size_t index = 1u; index < descriptorGroup.dynamicOffsetBindings.size(); ++index) {
-        if (descriptorGroup.dynamicOffsetBindings[index - 1u]
-            >= descriptorGroup.dynamicOffsetBindings[index]) {
-            diagnostics = "RHI-WEBGPU-RENDER-BUNDLE-DYNAMIC-OFFSET-ORDER-INVALID";
-            return false;
-        }
-    }
     for (std::uint32_t index = 0u; index < dynamicOffsetCount; ++index) {
         if (!validateDynamicOffsetValue(descriptorGroup,
-                descriptorGroup.dynamicOffsetBindings[index],
+                descriptorGroup.dynamicBindings()[index],
                 dynamicOffsets[index],
                 "RHI-WEBGPU-RENDER-BUNDLE-DYNAMIC-OFFSET",
-                diagnostics)) {
+                diagnostics,
+                limits)) {
             return false;
         }
     }
@@ -1611,7 +1052,7 @@ bool descriptorDynamicOffsetsValid(const WebGpuNativeDescriptorGroupPayload& des
 bool renderBundleDescriptorStateComplete(
     const WebGpuNativeRenderBundlePayload& bundle, std::pmr::string& diagnostics)
 {
-    for (const auto& required : bundle.requiredDescriptorSets) {
+    for (const auto& required : bundle.retainedPipelines.back()->descriptorSetGroups) {
         bool found = false;
         for (const auto& bound : bundle.boundDescriptorSets) {
             if (bound.logicalSet == required.logicalSet && bound.payload != nullptr) {
@@ -1626,42 +1067,84 @@ bool renderBundleDescriptorStateComplete(
     }
     return true;
 }
+
+const char* renderBundleVertexRangeDiagnostic(const WebGpuNativeRenderBundlePayload& bundle,
+    std::uint64_t vertexCount,
+    std::uint64_t firstVertex,
+    std::uint64_t instanceCount,
+    std::uint64_t firstInstance) noexcept
+{
+    for (const auto& stream : bundle.retainedPipelines.back()->vertexInputStreams) {
+        if (stream.slot >= bundle.boundVertexBuffers.size()
+            || !bundle.boundVertexBuffers[stream.slot].sizeBytes)
+            return "RHI-VERTEX-INPUT-BINDING-MISSING";
+        const auto& bound = bundle.boundVertexBuffers[stream.slot];
+        if (const auto* id = rhi::VertexInputValidation::validateStreamRange(stream,
+                bound.sizeBytes,
+                bound.offsetBytes,
+                vertexCount,
+                firstVertex,
+                instanceCount,
+                firstInstance))
+            return id;
+    }
+    return nullptr;
+}
+
+const char* captureRenderBundleRasterState(WebGpuNativeRenderBundlePayload& bundle) noexcept
+{
+    const auto& pipeline = *bundle.retainedPipelines.back();
+    if ((pipeline.hasViewport && bundle.requiredViewport
+            && !rhi::semantics::viewportStatesEqual(pipeline.viewport, *bundle.requiredViewport))
+        || (pipeline.hasScissor && bundle.requiredScissor
+            && !rhi::semantics::scissorStatesEqual(pipeline.scissor, *bundle.requiredScissor)))
+        return "RHI-WEBGPU-RENDER-BUNDLE-INHERITED-RASTER-STATE-MISMATCH";
+    // Last fallible draw preflight: record only actually consumed state.
+    if (pipeline.hasViewport)
+        bundle.requiredViewport = pipeline.viewport;
+    if (pipeline.hasScissor)
+        bundle.requiredScissor = pipeline.scissor;
+    return nullptr;
+}
 #endif
 
 } // namespace
 
 bool recordWebGpuNativeRenderBundlePipeline(
     const std::shared_ptr<WebGpuNativeRenderBundlePayload>& bundle,
-    const WebGpuNativeRenderPipelinePayload& pipeline,
+    const std::shared_ptr<WebGpuNativeRenderPipelinePayload>& pipeline,
     std::pmr::string& diagnostics)
 {
 #if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
-    if (!validRenderBundlePayload(bundle, diagnostics) || !pipeline.pipeline) {
+    if (!validRenderBundlePayload(bundle, diagnostics) || !pipeline || !pipeline->pipeline) {
         if (diagnostics.empty()) {
             diagnostics = "RHI-WEBGPU-RENDER-BUNDLE-PIPELINE-PAYLOAD-MISSING";
         }
         return false;
     }
-    if (pipeline.usesPushConstantGroup) {
+    if (pipeline->usesPushConstantGroup) {
         diagnostics = "RHI-WEBGPU-RENDER-BUNDLE-PUSH-CONSTANTS-NOT-LOWERED";
         return false;
     }
-    if (pipeline.primitiveTopology != bundle->primitiveTopology
-        || pipeline.sampleCount != bundle->sampleCount
-        || pipeline.depthStencilFormat != bundle->depthStencilFormat
-        || pipeline.colorFormats.size() != bundle->colorFormats.size()) {
+    if (pipeline->primitiveTopology != bundle->primitiveTopology
+        || pipeline->sampleCount != bundle->sampleCount
+        || pipeline->depthStencilFormat != bundle->depthStencilFormat
+        || pipeline->colorFormats.size() != bundle->colorFormats.size()) {
         diagnostics = "RHI-WEBGPU-RENDER-BUNDLE-PIPELINE-TOPOLOGY-MISMATCH";
         return false;
     }
-    for (std::size_t index = 0; index < pipeline.colorFormats.size(); ++index) {
-        if (pipeline.colorFormats[index] != bundle->colorFormats[index]) {
+    for (std::size_t index = 0; index < pipeline->colorFormats.size(); ++index) {
+        if (pipeline->colorFormats[index] != bundle->colorFormats[index]) {
             diagnostics = "RHI-WEBGPU-RENDER-BUNDLE-ATTACHMENT-FORMAT-MISMATCH";
             return false;
         }
     }
-    wgpuRenderBundleEncoderSetPipeline(bundle->encoder, pipeline.pipeline);
-    bundle->requiredDescriptorSets = pipeline.descriptorSetGroups;
-    bundle->pipelineBound = true;
+    bundle->activeDescriptorGroups.assign(pipeline->bindGroupCount, nullptr);
+    bundle->candidateDescriptorEntries.reserve(pipeline->descriptorBindings.size());
+    bundle->candidateDescriptorOffsets.reserve(pipeline->descriptorBindings.size());
+    bundle->retainedPipelines.push_back(pipeline);
+    wgpuRenderBundleEncoderSetPipeline(bundle->encoder, pipeline->pipeline);
+    bundle->boundDescriptorSets.clear();
     return true;
 #else
     (void)bundle;
@@ -1679,20 +1162,21 @@ bool recordWebGpuNativeRenderBundleVertexBuffer(
     std::pmr::string& diagnostics)
 {
 #if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
-    if (!validRenderBundlePayload(bundle, diagnostics) || !bundle->pipelineBound || !buffer
-        || !buffer->buffer) {
+    if (!validRenderBundlePayload(bundle, diagnostics) || bundle->retainedPipelines.empty()
+        || !buffer || !buffer->buffer) {
         if (diagnostics.empty()) {
             diagnostics = "RHI-WEBGPU-RENDER-BUNDLE-VERTEX-PAYLOAD-MISSING";
         }
         return false;
     }
-    if (bundle->retainedPipeline && slot >= bundle->retainedPipeline->vertexBufferCount) {
+    if (slot >= bundle->boundVertexBuffers.size()) {
         diagnostics = "RHI-WEBGPU-RENDER-BUNDLE-VERTEX-SLOT-OUT-OF-RANGE";
         return false;
     }
     wgpuRenderBundleEncoderSetVertexBuffer(
         bundle->encoder, slot, buffer->buffer, offsetBytes, WGPU_WHOLE_SIZE);
     bundle->retainedBuffers.push_back(buffer);
+    bundle->boundVertexBuffers[slot] = {buffer->sizeBytes, offsetBytes};
     return true;
 #else
     (void)bundle;
@@ -1709,14 +1193,25 @@ bool recordWebGpuNativeRenderBundleIndexBuffer(
     const std::shared_ptr<WebGpuNativeBufferPayload>& buffer,
     rhi::IndexFormat format,
     std::uint64_t offsetBytes,
-    std::pmr::string& diagnostics)
+    std::pmr::string& diagnostics,
+    const rhi::GpuBuffer::InitializedIndexContent* content)
 {
 #if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
-    if (!validRenderBundlePayload(bundle, diagnostics) || !bundle->pipelineBound || !buffer
-        || !buffer->buffer) {
+    if (!validRenderBundlePayload(bundle, diagnostics) || bundle->retainedPipelines.empty()
+        || !buffer || !buffer->buffer) {
         if (diagnostics.empty()) {
             diagnostics = "RHI-WEBGPU-RENDER-BUNDLE-INDEX-PAYLOAD-MISSING";
         }
+        return false;
+    }
+    const auto elementBytes = rhi::IndexInputConsumptionContract::elementBytes(format);
+    if (!elementBytes) {
+        diagnostics = "RHI-INDEX-INPUT-FORMAT-UNKNOWN";
+        return false;
+    }
+    if (offsetBytes >= buffer->sizeBytes || offsetBytes % elementBytes
+        || buffer->sizeBytes - offsetBytes < elementBytes) {
+        diagnostics = "RHI-WEBGPU-RENDER-BUNDLE-INDEX-BIND-ARGUMENTS-INVALID";
         return false;
     }
     wgpuRenderBundleEncoderSetIndexBuffer(bundle->encoder,
@@ -1724,7 +1219,11 @@ bool recordWebGpuNativeRenderBundleIndexBuffer(
         format == rhi::IndexFormat::Uint16 ? WGPUIndexFormat_Uint16 : WGPUIndexFormat_Uint32,
         offsetBytes,
         WGPU_WHOLE_SIZE);
-    bundle->indexBufferBound = true;
+    bundle->remainingIndices = (buffer->sizeBytes - offsetBytes) / elementBytes;
+    bundle->indexContent = WebGpuOriginalGeometryContent::forPayload(buffer);
+    bundle->ordinaryIndexContent = content ? std::optional{*content} : std::nullopt;
+    bundle->indexOffset = offsetBytes;
+    bundle->indexFormat = format;
     bundle->retainedBuffers.push_back(buffer);
     return true;
 #else
@@ -1732,6 +1231,7 @@ bool recordWebGpuNativeRenderBundleIndexBuffer(
     (void)buffer;
     (void)format;
     (void)offsetBytes;
+    (void)content;
     diagnostics = "RHI-WEBGPU-RENDER-BUNDLE-NATIVE-RUNTIME-UNAVAILABLE";
     return false;
 #endif
@@ -1752,15 +1252,19 @@ bool recordWebGpuNativeRenderBundleDescriptorSet(
             return false;
         }
 #if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
-    if (!validRenderBundlePayload(bundle, diagnostics) || !bundle->pipelineBound || !descriptorGroup
-        || !descriptorGroup->group) {
+    if (!validRenderBundlePayload(bundle, diagnostics) || bundle->retainedPipelines.empty()
+        || bundle->retainedPipelines.back().get() != &pipeline || !descriptorGroup
+        || descriptorGroup->bindingPayloads().empty()) {
         if (diagnostics.empty()) {
             diagnostics = "RHI-WEBGPU-RENDER-BUNDLE-DESCRIPTOR-PAYLOAD-MISSING";
         }
         return false;
     }
+    // Logical descriptor payloads retain validated native resources. The physical
+    // group is created below against the selected pipeline; a standalone logical
+    // group is intentionally absent after binding-space lowering.
     if (!descriptorDynamicOffsetsValid(
-            *descriptorGroup, dynamicOffsets, dynamicOffsetCount, diagnostics)) {
+            *descriptorGroup, dynamicOffsets, dynamicOffsetCount, bundle->limits, diagnostics)) {
         return false;
     }
     std::uint32_t physicalGroup = UINT32_MAX;
@@ -1775,30 +1279,40 @@ bool recordWebGpuNativeRenderBundleDescriptorSet(
         diagnostics = "RHI-WEBGPU-RENDER-BUNDLE-DESCRIPTOR-GROUP-LOWERING-MISSING";
         return false;
     }
-    bool descriptorSetWasRetained = false;
-    for (auto& bound : bundle->boundDescriptorSets) {
-        if (bound.logicalSet != set) {
-            continue;
+    auto destination = bundle->boundDescriptorSets.size();
+    for (std::size_t i = 0u; i < bundle->boundDescriptorSets.size(); ++i)
+        if (bundle->boundDescriptorSets[i].logicalSet == set) {
+            destination = i;
+            break;
         }
-        bound.payload = descriptorGroup;
-        bound.dynamicOffsets.clear();
-        if (dynamicOffsetCount > 0u) {
-            bound.dynamicOffsets.insert(
-                bound.dynamicOffsets.end(), dynamicOffsets, dynamicOffsets + dynamicOffsetCount);
-        }
-        descriptorSetWasRetained = true;
-        break;
+    if (destination == bundle->boundDescriptorSets.size()
+        && destination >= bundle->maxCommandCount) {
+        diagnostics = "RHI-WEBGPU-RENDER-BUNDLE-COMMAND-BUDGET";
+        return false;
     }
-    if (!descriptorSetWasRetained) {
-        WebGpuNativeRenderBundlePayload::BoundDescriptorSet bound;
-        bound.logicalSet = set;
-        bound.payload = descriptorGroup;
-        if (dynamicOffsetCount > 0u) {
-            bound.dynamicOffsets.insert(
-                bound.dynamicOffsets.end(), dynamicOffsets, dynamicOffsets + dynamicOffsetCount);
-        }
-        bundle->boundDescriptorSets.push_back(std::move(bound));
+    const bool sameOffsets = destination < bundle->boundDescriptorSets.size()
+        && bundle->boundDescriptorSets[destination].dynamicOffsets.size() == dynamicOffsetCount
+        && (!dynamicOffsetCount
+            || std::equal(bundle->boundDescriptorSets[destination].dynamicOffsets.begin(),
+                bundle->boundDescriptorSets[destination].dynamicOffsets.end(),
+                dynamicOffsets));
+    auto& candidateOffsets = bundle->candidateLogicalOffsets;
+    if (!sameOffsets) {
+        candidateOffsets.clear();
+        if (dynamicOffsetCount)
+            candidateOffsets.assign(dynamicOffsets, dynamicOffsets + dynamicOffsetCount);
     }
+    // Publish only after successful lowering. Scratch owns no rejected resource.
+    const auto commitBinding = [&] {
+        if (destination == bundle->boundDescriptorSets.size())
+            bundle->boundDescriptorSets.emplace_back();
+        auto& published = bundle->boundDescriptorSets[destination];
+        published.logicalSet = set;
+        published.payload = descriptorGroup;
+        if (!sameOffsets)
+            published.dynamicOffsets.swap(candidateOffsets);
+        bundle->retainedDescriptorGroups.push_back(descriptorGroup);
+    };
 
     // A compact physical group is emitted only after every logical set mapped
     // to it has been supplied. This mirrors the primary render-pass lowering;
@@ -1807,7 +1321,7 @@ bool recordWebGpuNativeRenderBundleDescriptorSet(
         if (mapping.webGpuGroup != physicalGroup) {
             continue;
         }
-        bool found = false;
+        bool found = mapping.logicalSet == set;
         for (const auto& bound : bundle->boundDescriptorSets) {
             if (bound.logicalSet == mapping.logicalSet && bound.payload) {
                 found = true;
@@ -1815,147 +1329,104 @@ bool recordWebGpuNativeRenderBundleDescriptorSet(
             }
         }
         if (!found) {
+            commitBinding();
             return true;
         }
     }
 
-    struct SelectedSet {
-        std::uint32_t logicalSet = 0u;
-        const WebGpuNativeDescriptorGroupPayload* payload = nullptr;
-        const std::uint32_t* dynamicOffsets = nullptr;
-        std::uint32_t dynamicOffsetCount = 0u;
-    };
-
-    core::pmr::Vector<SelectedSet> selected;
+    auto& entries = bundle->candidateDescriptorEntries;
+    auto& physicalDynamicOffsets = bundle->candidateDescriptorOffsets;
+    entries.clear();
+    physicalDynamicOffsets.clear();
+    entries.reserve(pipeline.issuedContract()->physicalBindings().size());
+    physicalDynamicOffsets.reserve(pipeline.issuedContract()->physicalBindings().size());
     for (const auto& mapping : pipeline.descriptorSetGroups) {
-        if (mapping.webGpuGroup != physicalGroup) {
+        if (mapping.webGpuGroup != physicalGroup)
             continue;
-        }
-        for (const auto& bound : bundle->boundDescriptorSets) {
-            if (bound.logicalSet == mapping.logicalSet) {
-                selected.push_back({
-                    bound.logicalSet,
-                    bound.payload.get(),
-                    bound.dynamicOffsets.empty() ? nullptr : bound.dynamicOffsets.data(),
-                    static_cast<std::uint32_t>(bound.dynamicOffsets.size()),
+        const auto* selectedPayload = descriptorGroup.get();
+        if (mapping.logicalSet != set) {
+            const auto selected = std::find_if(bundle->boundDescriptorSets.begin(),
+                bundle->boundDescriptorSets.end(),
+                [&](const auto& bound) {
+                    return bound.logicalSet == mapping.logicalSet;
                 });
-                break;
-            }
+            selectedPayload = selected->payload.get();
         }
-    }
-    core::pmr::Vector<WGPUBindGroupEntry> entries;
-    core::pmr::Vector<NativeBindGroupResourceArray> resourceArrays;
-    entries.reserve(pipeline.descriptorBindings.size());
-    resourceArrays.reserve(pipeline.descriptorBindings.size());
-    core::pmr::Vector<std::pair<std::uint32_t, std::uint32_t>> offsetPairs;
-    for (const auto& selectedSet : selected) {
-        if (!descriptorDynamicOffsetsValid(*selectedSet.payload,
-                selectedSet.dynamicOffsets,
-                selectedSet.dynamicOffsetCount,
-                diagnostics)) {
-            return false;
-        }
-        if (selectedSet.payload->containsLoweredInputAttachment
-            && (selectedSet.payload->shaderPackageHash == 0 || pipeline.shaderPackageHash == 0
-                || selectedSet.payload->shaderPackageHash != pipeline.shaderPackageHash)) {
+        const auto& payload = *selectedPayload;
+        if (payload.containsLoweredInputAttachment
+            && (!payload.shaderPackageHash || !pipeline.shaderPackageHash
+                || payload.shaderPackageHash != pipeline.shaderPackageHash)) {
             diagnostics = "RHI-WEBGPU-RENDER-BUNDLE-INPUT-ATTACHMENT-IDENTITY-MISMATCH";
             return false;
         }
-        for (const auto& binding : selectedSet.payload->bindings) {
-            const auto* tableMapping = selectedSet.payload->tableBacked
-                ? findDescriptorTableLowering(pipeline.descriptorTables, selectedSet.logicalSet)
-                : nullptr;
-            if (selectedSet.payload->tableBacked && !tableMapping) {
-                diagnostics = "RHI-WEBGPU-RENDER-BUNDLE-COMPACT-REMAP-TABLE-MISSING";
-                return false;
-            }
-            const auto* lowering = selectedSet.payload->tableBacked
-                ? nullptr
-                : findDescriptorBindingLowering(
-                      pipeline.descriptorBindings, selectedSet.logicalSet, binding.binding.binding);
-            const auto physicalBinding = tableMapping ? tableMapping->webGpuBinding
-                : lowering                            ? lowering->webGpuBinding
-                                                      : UINT32_MAX;
-            if (physicalBinding == UINT32_MAX
-                || (lowering && lowering->webGpuGroup != physicalGroup)
-                || (tableMapping && tableMapping->webGpuGroup != physicalGroup)) {
+        if (payload.tableBacked
+            && !findDescriptorTableLowering(pipeline.descriptorTables, mapping.logicalSet)) {
+            diagnostics = "RHI-WEBGPU-RENDER-BUNDLE-COMPACT-REMAP-TABLE-MISSING";
+            return false;
+        }
+        // Bundle admission rejects payload fields outside the selected entry.
+        for (const auto& binding : payload.bindingPayloads())
+            if (!findDescriptorBindingLowering(
+                    pipeline.descriptorBindings, mapping.logicalSet, binding.binding.binding)) {
                 diagnostics = "RHI-WEBGPU-RENDER-BUNDLE-COMPACT-REMAP-BINDING-MISSING";
                 return false;
             }
-            bool alreadyEmitted = false;
-            for (const auto& existing : entries) {
-                if (existing.binding == physicalBinding) {
-                    alreadyEmitted = true;
-                    break;
-                }
-            }
-            if (alreadyEmitted) {
-                continue;
-            }
-            core::pmr::Vector<const WebGpuNativeDescriptorBindingPayload*> elements;
-            for (const auto& candidate : selectedSet.payload->bindings) {
-                if (candidate.binding.binding == binding.binding.binding) {
-                    elements.push_back(&candidate);
-                }
-            }
-            WGPUBindGroupEntry entry = WGPU_BIND_GROUP_ENTRY_INIT;
-            resourceArrays.emplace_back();
-            if (!appendNativeBindGroupEntry(
-                    elements, physicalBinding, entry, resourceArrays.back(), diagnostics)) {
-                return false;
-            }
-            entries.push_back(entry);
-            if (binding.binding.dynamicOffset && selectedSet.payload->tableBacked) {
-                diagnostics = "RHI-WEBGPU-RENDER-BUNDLE-TABLE-DYNAMIC-OFFSET-UNSUPPORTED";
-                return false;
-            }
-            if (binding.binding.dynamicOffset) {
-                const auto offsetIt = std::find(selectedSet.payload->dynamicOffsetBindings.begin(),
-                    selectedSet.payload->dynamicOffsetBindings.end(),
-                    binding.binding.binding);
-                if (offsetIt == selectedSet.payload->dynamicOffsetBindings.end()) {
-                    diagnostics = "RHI-WEBGPU-RENDER-BUNDLE-DYNAMIC-OFFSET-METADATA-MISSING";
-                    return false;
-                }
-                const auto offsetIndex = static_cast<std::size_t>(
-                    offsetIt - selectedSet.payload->dynamicOffsetBindings.begin());
-                if (!validateDynamicOffsetValue(*selectedSet.payload,
-                        binding.binding.binding,
-                        selectedSet.dynamicOffsets[offsetIndex],
-                        "RHI-WEBGPU-RENDER-BUNDLE-DYNAMIC-OFFSET",
-                        diagnostics)) {
-                    return false;
-                }
-                offsetPairs.push_back({
-                    physicalBinding,
-                    selectedSet.dynamicOffsets[offsetIndex],
+    }
+    for (const auto& physical : pipeline.issuedContract()->physicalBindings()) {
+        if (physical.mapping.webGpuGroup != physicalGroup)
+            continue;
+        const auto* selectedPayload = descriptorGroup.get();
+        const auto* offsets = dynamicOffsets;
+        auto offsetCount = dynamicOffsetCount;
+        if (physical.mapping.logicalSet != set) {
+            const auto selected = std::find_if(bundle->boundDescriptorSets.begin(),
+                bundle->boundDescriptorSets.end(),
+                [&](const auto& bound) {
+                    return bound.logicalSet == physical.mapping.logicalSet;
                 });
-            }
+            selectedPayload = selected->payload.get();
+            offsets = selected->dynamicOffsets.data();
+            offsetCount = static_cast<std::uint32_t>(selected->dynamicOffsets.size());
         }
-    }
-    std::sort(offsetPairs.begin(), offsetPairs.end(), [](const auto& lhs, const auto& rhs) {
-        return lhs.first < rhs.first;
-    });
-    core::pmr::Vector<std::uint32_t> physicalDynamicOffsets;
-    for (std::size_t index = 1u; index < offsetPairs.size(); ++index) {
-        if (offsetPairs[index - 1u].first >= offsetPairs[index].first) {
-            diagnostics = "RHI-WEBGPU-RENDER-BUNDLE-DYNAMIC-OFFSET-ORDER-INVALID";
+        if (!appendPhysicalDescriptorEntry(physical,
+                *selectedPayload,
+                offsets,
+                offsetCount,
+                entries,
+                physicalDynamicOffsets,
+                diagnostics))
             return false;
-        }
-    }
-    for (const auto& pair : offsetPairs) {
-        physicalDynamicOffsets.push_back(pair.second);
     }
     if (entries.empty()) {
         diagnostics = "RHI-WEBGPU-RENDER-BUNDLE-COMPACT-REMAP-GROUP-EMPTY";
         return false;
+    }
+    // Entries and live offset/content checks above run even when the immutable
+    // resources permit reusing the current native group. No cross-pipeline cache.
+    if (destination < bundle->boundDescriptorSets.size()
+        && bundle->boundDescriptorSets[destination].payload == descriptorGroup
+        && descriptorGroup->sharedOwnerMatches(bundle->boundDescriptorSets[destination].payload)
+        && physicalGroup < bundle->activeDescriptorGroups.size()
+        && bundle->activeDescriptorGroups[physicalGroup]) {
+        if (!setWebGpuBindGroupFixed(bundle->encoder,
+                physicalGroup,
+                bundle->activeDescriptorGroups[physicalGroup],
+                static_cast<std::uint32_t>(physicalDynamicOffsets.size()),
+                physicalDynamicOffsets.empty() ? nullptr : physicalDynamicOffsets.data())) {
+            diagnostics = "RHI-WEBGPU-DYNAMIC-OFFSETS-NATIVE-BIND";
+            return false;
+        }
+        commitBinding();
+        return true;
     }
     auto* device = emscripten_webgpu_get_device();
     if (!device || !pipeline.pipeline) {
         diagnostics = "RHI-WEBGPU-RENDER-BUNDLE-DESCRIPTOR-DEVICE-MISSING";
         return false;
     }
-    auto layout = wgpuRenderPipelineGetBindGroupLayout(pipeline.pipeline, physicalGroup);
+    auto layout = physicalGroup < pipeline.groupLayouts.size()
+        ? pipeline.groupLayouts[physicalGroup]
+        : nullptr;
     if (!layout) {
         if (!webGpuNativeDeviceLost())
             wgpuDeviceRelease(device);
@@ -1967,7 +1438,6 @@ bool recordWebGpuNativeRenderBundleDescriptorSet(
     groupDesc.entryCount = static_cast<std::uint32_t>(entries.size());
     groupDesc.entries = entries.data();
     auto mergedGroup = wgpuDeviceCreateBindGroup(device, &groupDesc);
-    wgpuBindGroupLayoutRelease(layout);
     if (!webGpuNativeDeviceLost()) {
         wgpuDeviceRelease(device);
     }
@@ -1975,13 +1445,18 @@ bool recordWebGpuNativeRenderBundleDescriptorSet(
         diagnostics = "RHI-WEBGPU-RENDER-BUNDLE-COMPACT-REMAP-BIND-GROUP-CREATE-FAILED";
         return false;
     }
-    wgpuRenderBundleEncoderSetBindGroup(bundle->encoder,
-        physicalGroup,
-        mergedGroup,
-        static_cast<std::uint32_t>(physicalDynamicOffsets.size()),
-        physicalDynamicOffsets.empty() ? nullptr : physicalDynamicOffsets.data());
+    if (!setWebGpuBindGroupFixed(bundle->encoder,
+            physicalGroup,
+            mergedGroup,
+            static_cast<std::uint32_t>(physicalDynamicOffsets.size()),
+            physicalDynamicOffsets.empty() ? nullptr : physicalDynamicOffsets.data())) {
+        wgpuBindGroupRelease(mergedGroup);
+        diagnostics = "RHI-WEBGPU-DYNAMIC-OFFSETS-NATIVE-BIND";
+        return false;
+    }
     bundle->retainedNativeDescriptorGroups.push_back(mergedGroup);
-    bundle->retainedDescriptorGroups.push_back(descriptorGroup);
+    bundle->activeDescriptorGroups[physicalGroup] = mergedGroup;
+    commitBinding();
     return true;
 #else
     (void)bundle;
@@ -2005,14 +1480,58 @@ bool recordWebGpuNativeRenderBundleDrawIndexed(
     std::pmr::string& diagnostics)
 {
 #if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
-    if (!validRenderBundlePayload(bundle, diagnostics) || !bundle->pipelineBound
-        || !bundle->indexBufferBound || indexCount == 0u || instanceCount == 0u) {
+    if (!validRenderBundlePayload(bundle, diagnostics) || bundle->retainedPipelines.empty()
+        || !bundle->remainingIndices || indexCount == 0u || instanceCount == 0u) {
         diagnostics = "RHI-WEBGPU-RENDER-BUNDLE-INDEXED-DRAW-STATE-INVALID";
         return false;
     }
     if (!renderBundleDescriptorStateComplete(*bundle, diagnostics)) {
         return false;
     }
+    if (firstIndex > bundle->remainingIndices
+        || indexCount > bundle->remainingIndices - firstIndex) {
+        diagnostics = "RHI-INDEX-INPUT-DRAW-RANGE";
+        return false;
+    }
+    rhi::IndexInputConsumptionContract::DrawRange fetch;
+    if (!bundle->retainedPipelines.back()->vertexInputStreams.empty()) {
+        if (bundle->ordinaryIndexContent) {
+            if (const auto* id = bundle->ordinaryIndexContent->analyze(bundle->indexFormat,
+                    bundle->indexOffset,
+                    firstIndex,
+                    indexCount,
+                    vertexOffset,
+                    fetch)) {
+                diagnostics = id;
+                return false;
+            }
+        } else if (!bundle->indexContent) {
+            diagnostics = "RHI-WEBGPU-INDEX-CONTENT-SOURCE-MISSING";
+            return false;
+        } else if (const auto* id = WebGpuOriginalGeometryContent::analyzeInitializedIndices(
+                       bundle->indexContent,
+                       bundle->indexContent->originalLease(),
+                       bundle->indexFormat,
+                       bundle->indexOffset,
+                       firstIndex,
+                       indexCount,
+                       vertexOffset,
+                       fetch)) {
+            diagnostics = id;
+            return false;
+        }
+    }
+    if (const auto* id = renderBundleVertexRangeDiagnostic(
+            *bundle, fetch.vertexCount, fetch.firstVertex, instanceCount, firstInstance)) {
+        diagnostics = id;
+        return false;
+    }
+    if (const auto* id = captureRenderBundleRasterState(*bundle)) {
+        diagnostics = id;
+        return false;
+    }
+    if (bundle->ordinaryIndexContent)
+        bundle->consumedIndexContents.push_back(*bundle->ordinaryIndexContent);
     wgpuRenderBundleEncoderDrawIndexed(
         bundle->encoder, indexCount, instanceCount, firstIndex, vertexOffset, firstInstance);
     ++bundle->commandCount;
@@ -2038,12 +1557,21 @@ bool recordWebGpuNativeRenderBundleDraw(
     std::pmr::string& diagnostics)
 {
 #if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
-    if (!validRenderBundlePayload(bundle, diagnostics) || !bundle->pipelineBound
+    if (!validRenderBundlePayload(bundle, diagnostics) || bundle->retainedPipelines.empty()
         || vertexCount == 0u || instanceCount == 0u) {
         diagnostics = "RHI-WEBGPU-RENDER-BUNDLE-DRAW-STATE-INVALID";
         return false;
     }
     if (!renderBundleDescriptorStateComplete(*bundle, diagnostics)) {
+        return false;
+    }
+    if (const auto* id = renderBundleVertexRangeDiagnostic(
+            *bundle, vertexCount, firstVertex, instanceCount, firstInstance)) {
+        diagnostics = id;
+        return false;
+    }
+    if (const auto* id = captureRenderBundleRasterState(*bundle)) {
+        diagnostics = id;
         return false;
     }
     wgpuRenderBundleEncoderDraw(
@@ -2065,7 +1593,7 @@ bool finishWebGpuNativeRenderBundle(
     const std::shared_ptr<WebGpuNativeRenderBundlePayload>& bundle, std::pmr::string& diagnostics)
 {
 #if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
-    if (!validRenderBundlePayload(bundle, diagnostics) || !bundle->pipelineBound
+    if (!validRenderBundlePayload(bundle, diagnostics) || bundle->retainedPipelines.empty()
         || bundle->commandCount == 0u) {
         diagnostics = "RHI-WEBGPU-RENDER-BUNDLE-FINISH-STATE-INVALID";
         return false;
@@ -2116,12 +1644,6 @@ WebGpuNativeCommandPayload::~WebGpuNativeCommandPayload()
         releaseBuffer(pending.resolveBuffer);
         releaseBuffer(pending.readbackBuffer);
     }
-    for (auto& pending : impl_->pendingBindlessFaultReadbacks) {
-        pending.lease.release();
-        if (pending.result)
-            pending.result->abandon();
-        releaseBuffer(pending.destination);
-    }
     releaseComputePass(impl_->computePass);
     releaseRenderPass(impl_->renderPass);
     releaseBuffer(impl_->timingResolveBuffer);
@@ -2129,9 +1651,6 @@ WebGpuNativeCommandPayload::~WebGpuNativeCommandPayload()
     releaseQuerySet(impl_->timingQuerySet);
     for (auto& group : impl_->activeDescriptorGroups) {
         releaseBindGroup(group);
-    }
-    for (auto& layout : impl_->activeDescriptorGroupLayouts) {
-        releaseBindGroupLayout(layout);
     }
     releaseCommandBuffer(impl_->commandBuffer);
     releaseCommandEncoder(impl_->encoder);
@@ -2166,8 +1685,8 @@ const char* WebGpuNativeCommandPayload::restrictedRecordingDiagnostic() const no
 
 const char* WebGpuNativeCommandPayload::preparedRecordingDiagnostic() const noexcept
 {
-    if (impl_ && impl_->prototypeBatch) {
-        auto& b = *impl_->prototypeBatch;
+    if (impl_ && impl_->commandBatch) {
+        auto& b = *impl_->commandBatch;
         if (b.diagnostic())
             return b.diagnostic();
         return b.replaying() ? nullptr : b.latch("RHI-PROTOTYPE-BATCH-UNSUPPORTED-COMMAND");
@@ -2179,19 +1698,24 @@ const char* WebGpuNativeCommandPayload::preparedRecordingDiagnostic() const noex
 
 const char* WebGpuNativeCommandPayload::nonTransferRecordingDiagnostic() const noexcept
 {
-    if (impl_ && impl_->prototypeBatch)
-        return impl_->prototypeBatch->diagnostic();
-    if (impl_ && impl_->conformanceClear)
-        return impl_->conformanceClear->failure_;
+    if (impl_ && impl_->commandBatch)
+        return impl_->commandBatch->diagnostic();
     return restrictedRecordingDiagnostic();
+}
+
+const char* WebGpuNativeCommandPayload::bufferTransferRecordingDiagnostic() const noexcept
+{
+    if (impl_ && impl_->commandBatch
+        && (impl_->commandBatch->domain() == WebGpuCommandBatch::Domain::BufferTransfer
+            || impl_->commandBatch->domain() == WebGpuCommandBatch::Domain::TextureUpload))
+        return impl_->commandBatch->diagnostic();
+    return preparedRecordingDiagnostic();
 }
 
 const char* WebGpuNativeCommandPayload::transitionRecordingDiagnostic() const noexcept
 {
-    if (impl_ && impl_->prototypeBatch)
-        return impl_->prototypeBatch->diagnostic();
-    if (impl_ && impl_->conformanceClear)
-        return impl_->conformanceClear->failure_;
+    if (impl_ && impl_->commandBatch)
+        return impl_->commandBatch->diagnostic();
     if (const auto* id = restrictedRecordingDiagnostic())
         return id;
     return "RHI-WEBGPU-BARRIER-LOWERING-UNPROVEN";
@@ -2200,17 +1724,18 @@ const char* WebGpuNativeCommandPayload::transitionRecordingDiagnostic() const no
 const char* WebGpuNativeCommandPayload::sampledGeometryBarrierDiagnostic(
     const rhi::ResourceBarrierDesc& desc) const noexcept
 {
-    if (impl_ && impl_->conformanceClear
-        && (impl_->conformanceClear->sampled_ || impl_->conformanceClear->storageMrt_))
-        return impl_->conformanceClear->failure_;
+    if (impl_ && impl_->commandBatch
+        && (impl_->commandBatch->domain() == WebGpuCommandBatch::Domain::Graphics
+            || impl_->commandBatch->domain() == WebGpuCommandBatch::Domain::BufferTransfer))
+        return impl_->commandBatch->diagnostic();
     return rhi::semantics::GeometryInputAccessLowering::geometryInputBarrierDiagnostic(
         rhi::Backend::WebGPU, desc);
 }
 
 const char* WebGpuNativeCommandPayload::memoryBarrierRecordingDiagnostic() const noexcept
 {
-    if (impl_ && impl_->prototypeBatch)
-        return impl_->prototypeBatch->diagnostic();
+    if (impl_ && impl_->commandBatch)
+        return impl_->commandBatch->diagnostic();
     if (const auto* id = restrictedRecordingDiagnostic())
         return id;
     return "RHI-WEBGPU-MEMORY-BARRIER-LOWERING-UNPROVEN";
@@ -2219,9 +1744,10 @@ const char* WebGpuNativeCommandPayload::memoryBarrierRecordingDiagnostic() const
 const char* WebGpuNativeCommandPayload::sampledGeometryBarrierDiagnostic(
     const rhi::ResourceMemoryBarrierDesc& desc) const noexcept
 {
-    if (impl_ && impl_->conformanceClear
-        && (impl_->conformanceClear->sampled_ || impl_->conformanceClear->storageMrt_))
-        return impl_->conformanceClear->failure_;
+    if (impl_ && impl_->commandBatch
+        && (impl_->commandBatch->domain() == WebGpuCommandBatch::Domain::Graphics
+            || impl_->commandBatch->domain() == WebGpuCommandBatch::Domain::BufferTransfer))
+        return impl_->commandBatch->diagnostic();
     return rhi::semantics::GeometryInputAccessLowering::geometryInputBarrierDiagnostic(
         rhi::Backend::WebGPU, desc);
 }
@@ -2236,380 +1762,6 @@ bool WebGpuNativeCommandPayload::completionDeviceMatches(void* nativeDevice) con
 #else
     (void)nativeDevice;
     return false;
-#endif
-}
-
-bool WebGpuNativeCommandPayload::recordBindlessFaultLatchClear(
-    std::shared_ptr<WebGpuNativeBufferPayload> latch, std::pmr::string& diagnostics)
-{
-    if (const auto* id = restrictedRecordingDiagnostic()) {
-        diagnostics = id;
-        return false;
-    }
-#if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
-    if (!impl_ || !impl_->encoder || impl_->finished || impl_->submitted) {
-        diagnostics = "RHI-WEBGPU-BINDLESS-FAULT-CLEAR-NOT-RECORDING";
-        return false;
-    }
-    const auto required =
-        WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst;
-    if (!latch || !latch->buffer || latch->sizeBytes != sizeof(std::uint32_t)
-        || wgpuBufferGetSize(latch->buffer) != sizeof(std::uint32_t)
-        || (wgpuBufferGetUsage(latch->buffer) & required) != required) {
-        diagnostics = "RHI-WEBGPU-BINDLESS-FAULT-CLEAR-BUFFER-INVALID";
-        return false;
-    }
-    if (latch->ownerDevice != impl_->device) {
-        diagnostics = "RHI-WEBGPU-BINDLESS-FAULT-CLEAR-DEVICE-MISMATCH";
-        return false;
-    }
-    if (impl_->retainedBindlessFaultLatches.size()
-        == impl_->retainedBindlessFaultLatches.capacity()) {
-        diagnostics = "RHI-WEBGPU-BINDLESS-FAULT-CLEAR-CAPACITY";
-        return false;
-    }
-    for (const auto& retained : impl_->retainedBindlessFaultLatches) {
-        if (retained->buffer == latch->buffer) {
-            diagnostics = "RHI-WEBGPU-BINDLESS-FAULT-CLEAR-DUPLICATE";
-            return false;
-        }
-    }
-    impl_->retainedBindlessFaultLatches.push_back(std::move(latch));
-    recordCommand(impl_->stats);
-    diagnostics.clear();
-    return true;
-#else
-    (void)latch;
-    diagnostics = "RHI-WEBGPU-BINDLESS-FAULT-NATIVE-RUNTIME-UNAVAILABLE";
-    return false;
-#endif
-}
-
-bool WebGpuNativeCommandPayload::recordBindlessFaultLatchClear(
-    std::shared_ptr<const rhi::BindlessSnapshot> snapshot, std::pmr::string& diagnostics)
-{
-    if (const auto* id = restrictedRecordingDiagnostic()) {
-        diagnostics = id;
-        return {};
-    }
-#if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
-    if (!impl_
-        || impl_->leasedBindlessFaultLatches.size()
-            == impl_->leasedBindlessFaultLatches.capacity()) {
-        diagnostics = "RHI-WEBGPU-BINDLESS-FAULT-LEASE-CAPACITY";
-        return false;
-    }
-    auto lease = rhi::BindlessFaultSubmissionLease::acquire(snapshot, diagnostics);
-    if (!lease.valid())
-        return false;
-    const auto* buffer = lease.faultLatchBuffer();
-    auto native = buffer ? webGpuNativePayloadFor(*buffer) : nullptr;
-    if (!native || !native->buffer) {
-        diagnostics = "RHI-WEBGPU-BINDLESS-FAULT-LEASE-PAYLOAD-MISSING";
-        return false;
-    }
-    if (!recordBindlessFaultLatchClear(native, diagnostics))
-        return false;
-    impl_->leasedBindlessFaultLatches.push_back({std::move(snapshot), std::move(lease)});
-    return true;
-#else
-    (void)snapshot;
-    diagnostics = "RHI-WEBGPU-BINDLESS-FAULT-NATIVE-RUNTIME-UNAVAILABLE";
-    return false;
-#endif
-}
-
-bool WebGpuNativeCommandPayload::retainIndexedPipeline(const std::shared_ptr<const void>& object,
-    std::shared_ptr<const rhi::BindlessAuthorization> authorization,
-    std::pmr::string& diagnostics)
-{
-    if (const auto* id = restrictedRecordingDiagnostic()) {
-        diagnostics = id;
-        return {};
-    }
-#if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
-    if (!impl_ || impl_->finished || impl_->submitted) {
-        diagnostics = "RHI-WEBGPU-BINDLESS-RETENTION-NOT-RECORDING";
-        return false;
-    }
-    if (!object) {
-        diagnostics = "RHI-WEBGPU-BINDLESS-RETENTION-PAYLOAD-MISSING";
-        return false;
-    }
-    if (!authorization || !authorization->current(authorization)) {
-        diagnostics = "RHI-BINDLESS-PIPELINE-AUTHORIZATION-INVALID";
-        return false;
-    }
-    for (const auto& retained : impl_->retainedBindlessPipelines) {
-        if (retained.pipeline.get() == object.get()) {
-            if (retained.authorization.get() != authorization.get()) {
-                diagnostics = "RHI-BINDLESS-PIPELINE-AUTHORIZATION-MISMATCH";
-                return false;
-            }
-            diagnostics.clear();
-            return true;
-        }
-    }
-    if (impl_->retainedBindlessPipelines.size() == impl_->retainedBindlessPipelines.capacity()) {
-        diagnostics = "RHI-BINDLESS-COMMAND-PIPELINE-BUDGET";
-        return false;
-    }
-    impl_->retainedBindlessPipelines.push_back({object, std::move(authorization)});
-    diagnostics.clear();
-    return true;
-#else
-    (void)object;
-    (void)authorization;
-    diagnostics = "RHI-WEBGPU-BINDLESS-NATIVE-RUNTIME-UNAVAILABLE";
-    return false;
-#endif
-}
-
-bool WebGpuNativeCommandPayload::retainIndexedSnapshot(
-    const std::shared_ptr<const void>& object, std::pmr::string& diagnostics)
-{
-    if (const auto* id = restrictedRecordingDiagnostic()) {
-        diagnostics = id;
-        return {};
-    }
-#if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
-    if (!impl_ || impl_->finished || impl_->submitted) {
-        diagnostics = "RHI-WEBGPU-BINDLESS-RETENTION-NOT-RECORDING";
-        return false;
-    }
-    if (!object) {
-        diagnostics = "RHI-WEBGPU-BINDLESS-RETENTION-PAYLOAD-MISSING";
-        return false;
-    }
-    for (const auto& retained : impl_->retainedBindlessSnapshots) {
-        if (retained.get() == object.get()) {
-            diagnostics.clear();
-            return true;
-        }
-    }
-    if (impl_->retainedBindlessSnapshots.size() == impl_->retainedBindlessSnapshots.capacity()) {
-        diagnostics = "RHI-BINDLESS-COMMAND-SNAPSHOT-BUDGET";
-        return false;
-    }
-    impl_->retainedBindlessSnapshots.push_back(object);
-    diagnostics.clear();
-    return true;
-#else
-    (void)object;
-    diagnostics = "RHI-WEBGPU-BINDLESS-NATIVE-RUNTIME-UNAVAILABLE";
-    return false;
-#endif
-}
-
-bool WebGpuNativeCommandPayload::recordPreparedZeroBaseIndirectProducer(
-    std::shared_ptr<const WebGpuNativeZeroBaseIndirectProducer> producer,
-    std::pmr::string& diagnostics)
-{
-    if (const auto* id = restrictedRecordingDiagnostic()) {
-        diagnostics = id;
-        return {};
-    }
-#if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
-    if (!impl_ || !impl_->computePass || impl_->renderPass || impl_->finished || impl_->submitted) {
-        diagnostics = "RHI-WEBGPU-ZERO-BASE-PRODUCER-NOT-RECORDING";
-        return false;
-    }
-    if (!producer || !producer->pipeline_ || !producer->pipeline_->pipeline || !producer->group_) {
-        diagnostics = "RHI-WEBGPU-ZERO-BASE-PRODUCER-PAYLOAD-MISSING";
-        return false;
-    }
-    if (producer->device_ != impl_->device) {
-        diagnostics = "RHI-WEBGPU-ZERO-BASE-PRODUCER-DEVICE-MISMATCH";
-        return false;
-    }
-    auto* retention = impl_->producerCompletion && impl_->producerCompletion->owner
-        ? impl_->producerCompletion->owner->retained.get(impl_->producerCompletion->ticket)
-        : nullptr;
-    if (impl_->producerCompletion && !impl_->producerCompletion->owner->retained.accepting()) {
-        diagnostics = "RHI-WEBGPU-PRODUCER-COMPLETION-CLOSED";
-        return false;
-    }
-    if (!retention || retention->producers.size() == retention->producers.capacity()) {
-        diagnostics = "RHI-WEBGPU-ZERO-BASE-PRODUCER-COMMAND-BUDGET";
-        return false;
-    }
-    const auto cleared = std::find_if(impl_->retainedBindlessFaultLatches.begin(),
-        impl_->retainedBindlessFaultLatches.end(),
-        [&](const auto& latch) {
-            return producer->faultLatch_ && latch->buffer == producer->faultLatch_->buffer;
-        });
-    if (cleared == impl_->retainedBindlessFaultLatches.end()) {
-        diagnostics = "RHI-WEBGPU-ZERO-BASE-PRODUCER-FAULT-NOT-CLEARED";
-        return false;
-    }
-    for (const auto& previous : retention->producers) {
-        if (previous.producer->faultLatch_->buffer == producer->faultLatch_->buffer) {
-            diagnostics = "RHI-WEBGPU-ZERO-BASE-PRODUCER-FAULT-ALIAS";
-            return false;
-        }
-    }
-    if (!producer->recordings_.tryAcquire(1u)) {
-        diagnostics = "RHI-WEBGPU-ZERO-BASE-PRODUCER-IN-FLIGHT";
-        return false;
-    }
-    auto& retained = retention->producers;
-    retained.emplace_back(std::move(producer));
-    const auto& prepared = *retained.back().producer;
-    clearActiveDescriptorState(*impl_);
-    impl_->pushConstantGroup = UINT32_MAX;
-    impl_->pushConstantBinding = UINT32_MAX;
-    impl_->activeShaderPackageHash = prepared.pipeline_->shaderPackageHash;
-    wgpuComputePassEncoderSetPipeline(impl_->computePass, prepared.pipeline_->pipeline);
-    wgpuComputePassEncoderSetBindGroup(impl_->computePass, 0u, prepared.group_, 0u, nullptr);
-    wgpuComputePassEncoderDispatchWorkgroups(impl_->computePass, 1u, 1u, 1u);
-    recordCommand(impl_->stats);
-    diagnostics.clear();
-    return true;
-#else
-    (void)producer;
-    diagnostics = "RHI-WEBGPU-ZERO-BASE-PRODUCER-NATIVE-UNAVAILABLE";
-    return false;
-#endif
-}
-
-bool WebGpuNativeCommandPayload::recordPreparedIndirectProcessor(
-    std::shared_ptr<const WebGpuNativeIndirectProcessor> processor,
-    const rhi::BindlessAccessDeclarations& producerAccess,
-    const rhi::BindlessAccessDeclarations& consumerAccess,
-    core::pmr::String& diagnostic,
-    bool consumerRequired)
-{
-    if (const auto* id = restrictedRecordingDiagnostic()) {
-        diagnostic = id;
-        return {};
-    }
-#if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
-    if (!impl_ || !impl_->encoder || impl_->computePass || impl_->renderPass || impl_->finished
-        || impl_->submitted) {
-        diagnostic = "RHI-WEBGPU-INDIRECT-PROCESSOR-NOT-RECORDING";
-        return false;
-    }
-    if (!processor) {
-        diagnostic = "RHI-WEBGPU-INDIRECT-PROCESSOR-PAYLOAD-MISSING";
-        return false;
-    }
-    const auto prepared = processor->validate();
-    if (!prepared.success) {
-        diagnostic = prepared.diagnostics;
-        return false;
-    }
-    const auto& producer = processor->producer_;
-    if (producer->device_ != impl_->device) {
-        diagnostic = "RHI-WEBGPU-INDIRECT-PROCESSOR-DEVICE-MISMATCH";
-        return false;
-    }
-    auto* retention = impl_->producerCompletion && impl_->producerCompletion->owner
-        ? impl_->producerCompletion->owner->retained.get(impl_->producerCompletion->ticket)
-        : nullptr;
-    if (!retention || !impl_->producerCompletion->owner->retained.accepting()
-        || retention->processors.size() == retention->processors.capacity()
-        || retention->producers.size() == retention->producers.capacity()) {
-        diagnostic = "RHI-WEBGPU-INDIRECT-PROCESSOR-COMMAND-BUDGET";
-        return false;
-    }
-    if (impl_->retainedBindlessFaultLatches.size()
-        == impl_->retainedBindlessFaultLatches.capacity()) {
-        diagnostic = "RHI-WEBGPU-BINDLESS-FAULT-CLEAR-CAPACITY";
-        return false;
-    }
-    for (const auto& latch : impl_->retainedBindlessFaultLatches)
-        if (latch->buffer == processor->nativeBuffers_[1]->buffer) {
-            diagnostic = "RHI-WEBGPU-BINDLESS-FAULT-CLEAR-DUPLICATE";
-            return false;
-        }
-    // All fallible L2 validation and both exclusive reservations precede native
-    // mutation. The identity belongs to this encoder, never to the caller.
-    auto lease = rhi::BindlessIndirectProcessorRecordingLease::acquire(
-        processor->intent_, impl_->recordingIdentity, producerAccess, consumerAccess, diagnostic);
-    if (!lease.valid())
-        return false;
-    if (!producer->recordings_.tryAcquire(1u)) {
-        diagnostic = "RHI-WEBGPU-ZERO-BASE-PRODUCER-IN-FLIGHT";
-        return false;
-    }
-    WebGpuRetainedZeroBaseProducer retainedProducer(producer);
-    auto desc = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
-    constexpr char label[] = "Closed indirect processor";
-    desc.label = {label, sizeof(label) - 1u};
-    auto pass = wgpuCommandEncoderBeginComputePass(impl_->encoder, &desc);
-    if (!pass) {
-        diagnostic = "RHI-WEBGPU-INDIRECT-PROCESSOR-PASS-CREATION-FAILED";
-        return false;
-    }
-    impl_->retainedBindlessFaultLatches.push_back(processor->nativeBuffers_[1]);
-    wgpuComputePassEncoderSetPipeline(pass, producer->pipeline_->pipeline);
-    wgpuComputePassEncoderSetBindGroup(pass, 0u, producer->group_, 0u, nullptr);
-    wgpuComputePassEncoderDispatchWorkgroups(pass, 1u, 1u, 1u);
-    wgpuComputePassEncoderEnd(pass);
-    wgpuComputePassEncoderRelease(pass);
-    // This is the only protected-write bypass: destinations and sources are
-    // immutable processor-owned payloads, with exact contract-owned extents.
-    wgpuCommandEncoderCopyBufferToBuffer(impl_->encoder,
-        processor->nativeBuffers_[2]->buffer,
-        0u,
-        processor->destinations_[0]->buffer,
-        0u,
-        sizeof(rhi::DrawIndexedIndirectCommand));
-    wgpuCommandEncoderCopyBufferToBuffer(impl_->encoder,
-        processor->nativeBuffers_[3]->buffer,
-        0u,
-        processor->destinations_[1]->buffer,
-        0u,
-        sizeof(rhi::IndirectInstanceBase));
-    retention->producers.push_back(std::move(retainedProducer));
-    retention->processors.push_back(
-        {std::move(processor), std::move(lease), consumerRequired, false});
-    for (unsigned i = 0u; i < 5u; ++i)
-        recordCommand(impl_->stats);
-    if (impl_->stats) {
-        ++impl_->stats->nativeComputePassBeginRecordCount;
-        ++impl_->stats->nativeComputePassEndRecordCount;
-        impl_->stats->nativeBufferCopyRecordCount += 2u;
-    }
-    diagnostic.clear();
-    return true;
-#else
-    (void)processor;
-    (void)producerAccess;
-    (void)consumerAccess;
-    (void)consumerRequired;
-    diagnostic = "RHI-WEBGPU-INDIRECT-PROCESSOR-NATIVE-UNAVAILABLE";
-    return false;
-#endif
-}
-
-std::shared_ptr<WebGpuRhiBindlessFaultReadback>
-WebGpuNativeCommandPayload::scheduleIndirectProcessorFaultReadback(
-    const WebGpuNativeIndirectProcessor& processor, core::pmr::String& diagnostic)
-{
-    if (const auto* id = restrictedRecordingDiagnostic()) {
-        diagnostic = id;
-        return {};
-    }
-    const auto live = processor.validate();
-    if (!live.success) {
-        diagnostic = live.diagnostics;
-        return {};
-    }
-#if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
-    if (!impl_
-        || impl_->processorFaultOutcomes.size() == impl_->processorFaultOutcomes.capacity()) {
-        diagnostic = "RHI-WEBGPU-INDIRECT-PROCESSOR-FAULT-BUDGET";
-        return {};
-    }
-    auto result = scheduleBindlessFaultReadback(processor.nativeBuffers_[1], diagnostic);
-    if (result)
-        impl_->processorFaultOutcomes.push_back(
-            {processor.identity(), processor.intent().desc().consumerGeneration, result});
-    return result;
-#else
-    diagnostic = "RHI-WEBGPU-INDIRECT-PROCESSOR-NATIVE-UNAVAILABLE";
-    return {};
 #endif
 }
 
@@ -2639,192 +1791,27 @@ WebGpuNativeCommandPayload::originalReadbackCopies() const noexcept
                  : std::shared_ptr<const WebGpuOriginalTextureReadbackCopies>{};
 }
 
-rhi::BindlessFaultReport WebGpuNativeCommandPayload::processorFaultReport(
-    std::uint64_t identity) const noexcept
-{
-#if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
-    if (impl_)
-        for (const auto& outcome : impl_->processorFaultOutcomes)
-            if (outcome.identity == identity && outcome.result)
-                return {outcome.snapshotGeneration,
-                    outcome.result->status(),
-                    outcome.result->faultBits()};
-#else
-    (void)identity;
-#endif
-    return {0u, rhi::BindlessFaultValidationStatus::Unavailable, 0u};
-}
-
-std::shared_ptr<WebGpuRhiBindlessFaultReadback>
-WebGpuNativeCommandPayload::scheduleBindlessFaultReadback(
-    std::shared_ptr<WebGpuNativeBufferPayload> latch, std::pmr::string& diagnostics)
-{
-    if (const auto* id = restrictedRecordingDiagnostic()) {
-        diagnostics = id;
-        return {};
-    }
-#if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
-    if (!impl_ || !impl_->encoder || impl_->finished || impl_->submitted || impl_->computePass
-        || impl_->renderPass) {
-        diagnostics = "RHI-WEBGPU-BINDLESS-FAULT-READBACK-NOT-RECORDING";
-        return {};
-    }
-    if (!latch || !latch->buffer || latch->sizeBytes != sizeof(std::uint32_t)
-        || wgpuBufferGetSize(latch->buffer) != sizeof(std::uint32_t)
-        || (wgpuBufferGetUsage(latch->buffer) & WGPUBufferUsage_CopySrc) == 0u) {
-        diagnostics = "RHI-WEBGPU-BINDLESS-FAULT-READBACK-BUFFER-INVALID";
-        return {};
-    }
-    if (latch->ownerDevice != impl_->device) {
-        diagnostics = "RHI-WEBGPU-BINDLESS-FAULT-READBACK-DEVICE-MISMATCH";
-        return {};
-    }
-    if (impl_->pendingBindlessFaultReadbacks.size()
-        == impl_->pendingBindlessFaultReadbacks.capacity()) {
-        diagnostics = "RHI-WEBGPU-BINDLESS-FAULT-READBACK-CAPACITY";
-        return {};
-    }
-    const auto cleared = std::find_if(impl_->retainedBindlessFaultLatches.begin(),
-        impl_->retainedBindlessFaultLatches.end(),
-        [&](const auto& retained) {
-            return retained->buffer == latch->buffer;
-        });
-    if (cleared == impl_->retainedBindlessFaultLatches.end()) {
-        diagnostics = "RHI-WEBGPU-BINDLESS-FAULT-READBACK-NOT-CLEARED";
-        return {};
-    }
-    for (const auto& pending : impl_->pendingBindlessFaultReadbacks) {
-        if (pending.latch->buffer == latch->buffer) {
-            diagnostics = "RHI-WEBGPU-BINDLESS-FAULT-READBACK-DUPLICATE";
-            return {};
-        }
-    }
-    const auto slot = impl_->pendingBindlessFaultReadbacks.size();
-    if (slot >= impl_->preparedBindlessFaultReadbacks.size()
-        || !impl_->preparedBindlessFaultReadbacks[slot]
-        || !impl_->preparedBindlessFaultReadbacks[slot]->destination
-        || !impl_->preparedBindlessFaultReadbacks[slot]->result) {
-        diagnostics = "RHI-WEBGPU-BINDLESS-FAULT-READBACK-CAPACITY";
-        return {};
-    }
-    auto callback = std::move(impl_->preparedBindlessFaultReadbacks[slot]);
-    auto destination = std::exchange(callback->destination, nullptr);
-    auto result = callback->result;
-    wgpuCommandEncoderCopyBufferToBuffer(
-        impl_->encoder, latch->buffer, 0u, destination, 0u, sizeof(std::uint32_t));
-    impl_->pendingBindlessFaultReadbacks.push_back(
-        {std::move(latch), destination, result, {}, 0u, std::move(callback)});
-    recordCommand(impl_->stats);
-    diagnostics.clear();
-    return result;
-#else
-    (void)latch;
-    diagnostics = "RHI-WEBGPU-BINDLESS-FAULT-NATIVE-RUNTIME-UNAVAILABLE";
-    return {};
-#endif
-}
-
-std::shared_ptr<WebGpuRhiBindlessFaultReadback>
-WebGpuNativeCommandPayload::scheduleBindlessFaultReadback(
-    std::shared_ptr<const rhi::BindlessSnapshot> snapshot, std::pmr::string& diagnostics)
-{
-    if (const auto* id = restrictedRecordingDiagnostic()) {
-        diagnostics = id;
-        return {};
-    }
-#if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
-    if (!impl_ || !snapshot) {
-        diagnostics = "RHI-WEBGPU-BINDLESS-FAULT-LEASE-SNAPSHOT-MISSING";
-        return {};
-    }
-    auto lease = std::find_if(impl_->leasedBindlessFaultLatches.begin(),
-        impl_->leasedBindlessFaultLatches.end(),
-        [&](const auto& pending) {
-            return pending.snapshot.get() == snapshot.get();
-        });
-    if (lease == impl_->leasedBindlessFaultLatches.end()) {
-        diagnostics = "RHI-WEBGPU-BINDLESS-FAULT-LEASE-NOT-CLEARED";
-        return {};
-    }
-    const auto* buffer = lease->lease.faultLatchBuffer();
-    auto native = buffer ? webGpuNativePayloadFor(*buffer) : nullptr;
-    if (!native || !native->buffer) {
-        diagnostics = "RHI-WEBGPU-BINDLESS-FAULT-LEASE-PAYLOAD-MISSING";
-        return {};
-    }
-    if (impl_->bindlessFaultOutcomes.size() == impl_->bindlessFaultOutcomes.capacity()) {
-        diagnostics = "RHI-WEBGPU-BINDLESS-FAULT-OUTCOME-CAPACITY";
-        return {};
-    }
-    const auto generation = snapshot->generation();
-    for (const auto& outcome : impl_->bindlessFaultOutcomes) {
-        if (outcome.snapshotGeneration == generation) {
-            diagnostics = "RHI-WEBGPU-BINDLESS-FAULT-GENERATION-DUPLICATE";
-            return {};
-        }
-    }
-    auto result = scheduleBindlessFaultReadback(std::move(native), diagnostics);
-    if (!result)
-        return {};
-    impl_->pendingBindlessFaultReadbacks.back().lease = std::move(lease->lease);
-    impl_->pendingBindlessFaultReadbacks.back().snapshotGeneration = generation;
-    impl_->bindlessFaultOutcomes.push_back({generation, result});
-    impl_->leasedBindlessFaultLatches.erase(lease);
-    return result;
-#else
-    (void)snapshot;
-    diagnostics = "RHI-WEBGPU-BINDLESS-FAULT-NATIVE-RUNTIME-UNAVAILABLE";
-    return {};
-#endif
-}
-
-rhi::BindlessFaultReport WebGpuNativeCommandPayload::bindlessFaultReport(
-    std::uint64_t snapshotGeneration) const noexcept
-{
-#if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
-    if (impl_) {
-        for (const auto& outcome : impl_->bindlessFaultOutcomes) {
-            if (outcome.snapshotGeneration == snapshotGeneration && outcome.result) {
-                rhi::BindlessFaultReport report{
-                    snapshotGeneration, outcome.result->status(), outcome.result->faultBits()};
-                for (const auto& producer : impl_->processorFaultOutcomes)
-                    if (producer.snapshotGeneration == snapshotGeneration && producer.result)
-                        report = rhi::mergeBindlessFaultReports(report,
-                            {snapshotGeneration,
-                                producer.result->status(),
-                                producer.result->faultBits()});
-                return report;
-            }
-        }
-    }
-#else
-    (void)snapshotGeneration;
-#endif
-    return {snapshotGeneration, rhi::BindlessFaultValidationStatus::Unavailable, 0u};
-}
-
 bool WebGpuNativeCommandPayload::recordBufferBarrier(const WebGpuNativeBufferPayload& buffer,
     const rhi::ResourceBarrierDesc& desc,
     std::pmr::string& diagnostics)
 {
-    if (impl_ && impl_->prototypeBatch && impl_->prototypeBatch->capturing()) {
-        auto& b = *impl_->prototypeBatch;
+    if (impl_ && impl_->commandBatch && impl_->commandBatch->capturing()) {
+        auto& b = *impl_->commandBatch;
         return b.capture(
-            WebGpuPrototypeBatch::Op::BufferBarrier,
+            WebGpuCommandBatch::Op::BufferBarrier,
             [&](auto& r) {
                 r.barrier = desc;
                 return b.resource(r, desc.resource, &buffer, false, diagnostics);
             },
             diagnostics);
     }
-    if (impl_ && impl_->prototypeBatch && impl_->prototypeBatch->replaying()) {
+    if (impl_ && impl_->commandBatch && impl_->commandBatch->replaying()) {
 #if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
-        if (const auto* id =
-                rhi::semantics::PrototypeCommandBatchBarrierLowering::transition(desc, false)) {
-            diagnostics = impl_->prototypeBatch->latch(id);
+        if (const auto* id = impl_->commandBatch->transitionDiagnostic(desc, false)) {
+            diagnostics = impl_->commandBatch->latch(id);
             return false;
         }
-        recordCommand(impl_->stats);
+        webgpuNativeCommandsRecordCommand(impl_->stats);
         return true;
 #else
         diagnostics = "RHI-PROTOTYPE-BATCH-NATIVE-UNAVAILABLE";
@@ -2832,8 +1819,6 @@ bool WebGpuNativeCommandPayload::recordBufferBarrier(const WebGpuNativeBufferPay
 #endif
     }
 
-    if (impl_ && impl_->conformanceClear)
-        return impl_->conformanceClear->bufferBarrier(buffer, desc, diagnostics);
     (void)buffer;
     (void)desc;
     diagnostics = transitionRecordingDiagnostic();
@@ -2844,24 +1829,23 @@ bool WebGpuNativeCommandPayload::recordTextureBarrier(const WebGpuNativeTextureP
     const rhi::ResourceBarrierDesc& desc,
     std::pmr::string& diagnostics)
 {
-    if (impl_ && impl_->prototypeBatch && impl_->prototypeBatch->capturing()) {
-        auto& b = *impl_->prototypeBatch;
+    if (impl_ && impl_->commandBatch && impl_->commandBatch->capturing()) {
+        auto& b = *impl_->commandBatch;
         return b.capture(
-            WebGpuPrototypeBatch::Op::TextureBarrier,
+            WebGpuCommandBatch::Op::TextureBarrier,
             [&](auto& r) {
                 r.barrier = desc;
                 return b.resource(r, desc.resource, &texture, true, diagnostics);
             },
             diagnostics);
     }
-    if (impl_ && impl_->prototypeBatch && impl_->prototypeBatch->replaying()) {
+    if (impl_ && impl_->commandBatch && impl_->commandBatch->replaying()) {
 #if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
-        if (const auto* id =
-                rhi::semantics::PrototypeCommandBatchBarrierLowering::transition(desc, true)) {
-            diagnostics = impl_->prototypeBatch->latch(id);
+        if (const auto* id = impl_->commandBatch->transitionDiagnostic(desc, true)) {
+            diagnostics = impl_->commandBatch->latch(id);
             return false;
         }
-        recordCommand(impl_->stats);
+        webgpuNativeCommandsRecordCommand(impl_->stats);
         return true;
 #else
         diagnostics = "RHI-PROTOTYPE-BATCH-NATIVE-UNAVAILABLE";
@@ -2869,8 +1853,6 @@ bool WebGpuNativeCommandPayload::recordTextureBarrier(const WebGpuNativeTextureP
 #endif
     }
 
-    if (impl_ && impl_->conformanceClear)
-        return impl_->conformanceClear->transition(*this, texture, desc, diagnostics);
     if (const auto* id = texture.contentAccessPolicy().ordinaryAccessDiagnostic()) {
         diagnostics = id;
         return false;
@@ -2885,10 +1867,10 @@ bool WebGpuNativeCommandPayload::recordBufferMemoryBarrier(const WebGpuNativeBuf
     const rhi::ResourceMemoryBarrierDesc& desc,
     std::pmr::string& diagnostics)
 {
-    if (impl_ && impl_->prototypeBatch && impl_->prototypeBatch->capturing()) {
-        auto& b = *impl_->prototypeBatch;
+    if (impl_ && impl_->commandBatch && impl_->commandBatch->capturing()) {
+        auto& b = *impl_->commandBatch;
         return b.capture(
-            WebGpuPrototypeBatch::Op::BufferMemory,
+            WebGpuCommandBatch::Op::BufferMemory,
             [&](auto& r) {
                 r.memory = desc;
                 r.memoryState = buffer.recordedState().state();
@@ -2896,14 +1878,14 @@ bool WebGpuNativeCommandPayload::recordBufferMemoryBarrier(const WebGpuNativeBuf
             },
             diagnostics);
     }
-    if (impl_ && impl_->prototypeBatch && impl_->prototypeBatch->replaying()) {
+    if (impl_ && impl_->commandBatch && impl_->commandBatch->replaying()) {
 #if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
-        if (const auto* id = rhi::semantics::PrototypeCommandBatchBarrierLowering::memory(
-                desc, impl_->prototypeBatch->replayMemoryState(), false)) {
-            diagnostics = impl_->prototypeBatch->latch(id);
+        if (const auto* id = impl_->commandBatch->memoryDiagnostic(
+                desc, impl_->commandBatch->replayMemoryState(), false)) {
+            diagnostics = impl_->commandBatch->latch(id);
             return false;
         }
-        recordCommand(impl_->stats);
+        webgpuNativeCommandsRecordCommand(impl_->stats);
         return true;
 #else
         diagnostics = "RHI-PROTOTYPE-BATCH-NATIVE-UNAVAILABLE";
@@ -2911,17 +1893,6 @@ bool WebGpuNativeCommandPayload::recordBufferMemoryBarrier(const WebGpuNativeBuf
 #endif
     }
 
-    if (impl_ && impl_->conformanceClear
-        && (impl_->conformanceClear->sampled_ || impl_->conformanceClear->storageMrt_)) {
-        rhi::ResourceBarrierDesc dependency;
-        dependency.resource = desc.resource;
-        dependency.before = dependency.after = rhi::ResourceState::ShaderRead;
-        dependency.sourceStages = desc.sourceStages;
-        dependency.destinationStages = desc.destinationStages;
-        dependency.sourceAccess = desc.sourceAccess;
-        dependency.destinationAccess = desc.destinationAccess;
-        return impl_->conformanceClear->bufferBarrier(buffer, dependency, diagnostics);
-    }
     (void)buffer;
     (void)desc;
     diagnostics = memoryBarrierRecordingDiagnostic();
@@ -2933,10 +1904,10 @@ bool WebGpuNativeCommandPayload::recordTextureMemoryBarrier(
     const rhi::ResourceMemoryBarrierDesc& desc,
     std::pmr::string& diagnostics)
 {
-    if (impl_ && impl_->prototypeBatch && impl_->prototypeBatch->capturing()) {
-        auto& b = *impl_->prototypeBatch;
+    if (impl_ && impl_->commandBatch && impl_->commandBatch->capturing()) {
+        auto& b = *impl_->commandBatch;
         return b.capture(
-            WebGpuPrototypeBatch::Op::TextureMemory,
+            WebGpuCommandBatch::Op::TextureMemory,
             [&](auto& r) {
                 r.memory = desc;
                 r.memoryState = texture.recordedState().state();
@@ -2944,14 +1915,14 @@ bool WebGpuNativeCommandPayload::recordTextureMemoryBarrier(
             },
             diagnostics);
     }
-    if (impl_ && impl_->prototypeBatch && impl_->prototypeBatch->replaying()) {
+    if (impl_ && impl_->commandBatch && impl_->commandBatch->replaying()) {
 #if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
-        if (const auto* id = rhi::semantics::PrototypeCommandBatchBarrierLowering::memory(
-                desc, impl_->prototypeBatch->replayMemoryState(), true)) {
-            diagnostics = impl_->prototypeBatch->latch(id);
+        if (const auto* id = impl_->commandBatch->memoryDiagnostic(
+                desc, impl_->commandBatch->replayMemoryState(), true)) {
+            diagnostics = impl_->commandBatch->latch(id);
             return false;
         }
-        recordCommand(impl_->stats);
+        webgpuNativeCommandsRecordCommand(impl_->stats);
         return true;
 #else
         diagnostics = "RHI-PROTOTYPE-BATCH-NATIVE-UNAVAILABLE";
@@ -2975,17 +1946,17 @@ bool WebGpuNativeCommandPayload::recordRenderPassBegin(const rhi::RenderPassDesc
     const WebGpuNativeTexturePayload* depthTarget,
     std::pmr::string& diagnostics)
 {
-    if (impl_ && impl_->prototypeBatch && impl_->prototypeBatch->capturing()) {
-        auto& b = *impl_->prototypeBatch;
+    if (impl_ && impl_->commandBatch && impl_->commandBatch->capturing()) {
+        auto& b = *impl_->commandBatch;
         return b.capture(
-            WebGpuPrototypeBatch::Op::RenderBegin,
+            WebGpuCommandBatch::Op::RenderBegin,
             [&](auto& r) {
                 r.render = desc;
                 if (colorTargets.size() != desc.colorAttachments.size()
                     || resolveTargets.size() != colorTargets.size())
                     return b.reject("RHI-PROTOTYPE-BATCH-ATTACHMENT-COUNT", diagnostics);
                 for (std::size_t i = 0; i < colorTargets.size(); ++i) {
-                    WebGpuPrototypeBatch::Record resource{WebGpuPrototypeBatch::Op::TextureBarrier};
+                    WebGpuCommandBatch::Record resource{WebGpuCommandBatch::Op::TextureBarrier};
                     if (!b.resource(resource,
                             desc.colorAttachments[i].target,
                             colorTargets[i],
@@ -3013,10 +1984,6 @@ bool WebGpuNativeCommandPayload::recordRenderPassBegin(const rhi::RenderPassDesc
             diagnostics);
     }
 
-    if (impl_ && impl_->conformanceClear
-        && !impl_->conformanceClear->begin(
-            desc, colorTargets, resolveTargets, depthTarget, diagnostics))
-        return false;
     for (const auto* target : colorTargets)
         if (target)
             if (const auto* id = target->contentAccessPolicy().ordinaryAccessDiagnostic()) {
@@ -3035,8 +2002,7 @@ bool WebGpuNativeCommandPayload::recordRenderPassBegin(const rhi::RenderPassDesc
             return false;
         }
 
-    if (const auto* id =
-            impl_ && impl_->conformanceClear ? nullptr : restrictedRecordingDiagnostic()) {
+    if (const auto* id = restrictedRecordingDiagnostic()) {
         diagnostics = id;
         return {};
     }
@@ -3151,13 +2117,14 @@ bool WebGpuNativeCommandPayload::recordRenderPassBegin(const rhi::RenderPassDesc
             viewDesc.usage = rhi::TextureUsage::RenderAttachment;
             viewDesc.dimension = rhi::TextureViewDimension::Texture2D;
             viewDesc.aspect = rhi::TextureAspect::Color;
-            auto colorViewPayload =
+            auto colorViewResult =
                 getOrCreateWebGpuNativeTextureViewPayload(*colorTarget, viewDesc);
-            auto colorView = colorViewPayload ? colorViewPayload->view : nullptr;
-            if (!colorView) {
-                diagnostics = "WebGPU RHI native render pass failed to create color view";
+            if (!colorViewResult) {
+                diagnostics = colorViewResult.status().diagnosticId();
                 return false;
             }
+            auto colorViewPayload = std::move(colorViewResult).takeValue();
+            auto colorView = colorViewPayload->view;
             impl_->retainedTextureViews.push_back(std::move(colorViewPayload));
             auto& colorAttachment = colorAttachments[index];
             colorAttachment.view = colorView;
@@ -3183,13 +2150,14 @@ bool WebGpuNativeCommandPayload::recordRenderPassBegin(const rhi::RenderPassDesc
                 resolveViewDesc.usage = rhi::TextureUsage::RenderAttachment;
                 resolveViewDesc.dimension = rhi::TextureViewDimension::Texture2D;
                 resolveViewDesc.aspect = rhi::TextureAspect::Color;
-                auto resolveViewPayload =
+                auto resolveViewResult =
                     getOrCreateWebGpuNativeTextureViewPayload(*resolveTarget, resolveViewDesc);
-                auto resolveView = resolveViewPayload ? resolveViewPayload->view : nullptr;
-                if (!resolveView) {
-                    diagnostics = "WebGPU RHI native render pass failed to create resolve view";
+                if (!resolveViewResult) {
+                    diagnostics = resolveViewResult.status().diagnosticId();
                     return false;
                 }
+                auto resolveViewPayload = std::move(resolveViewResult).takeValue();
+                auto resolveView = resolveViewPayload->view;
                 impl_->retainedTextureViews.push_back(std::move(resolveViewPayload));
                 colorAttachment.resolveTarget = resolveView;
             } else if (resolveTarget) {
@@ -3209,13 +2177,14 @@ bool WebGpuNativeCommandPayload::recordRenderPassBegin(const rhi::RenderPassDesc
         depthViewDesc.usage = rhi::TextureUsage::RenderAttachment;
         depthViewDesc.dimension = rhi::TextureViewDimension::Texture2D;
         depthViewDesc.aspect = rhi::TextureAspect::Depth;
-        auto depthViewPayload =
+        auto depthViewResult =
             getOrCreateWebGpuNativeTextureViewPayload(*depthTarget, depthViewDesc);
-        depthView = depthViewPayload ? depthViewPayload->view : nullptr;
-        if (!depthView) {
-            diagnostics = "WebGPU RHI native render pass failed to create depth view";
+        if (!depthViewResult) {
+            diagnostics = depthViewResult.status().diagnosticId();
             return false;
         }
+        auto depthViewPayload = std::move(depthViewResult).takeValue();
+        depthView = depthViewPayload->view;
         impl_->retainedTextureViews.push_back(std::move(depthViewPayload));
         if (const auto* id =
                 WebGpuAttachmentOperationLowering::depthStencil(desc.depthStencilAttachment,
@@ -3243,7 +2212,9 @@ bool WebGpuNativeCommandPayload::recordRenderPassBegin(const rhi::RenderPassDesc
         diagnostics = "WebGPU RHI native render pass creation failed";
         return false;
     }
-    recordCommand(impl_->stats);
+    impl_->activeViewport.reset();
+    impl_->activeScissor.reset();
+    webgpuNativeCommandsRecordCommand(impl_->stats);
     if (impl_->stats) {
         ++impl_->stats->nativeRenderPassBeginRecordCount;
     }
@@ -3259,68 +2230,54 @@ bool WebGpuNativeCommandPayload::recordRenderPassBegin(const rhi::RenderPassDesc
 }
 
 bool WebGpuNativeCommandPayload::recordGraphicsPipelineBind(
-    const WebGpuNativeRenderPipelinePayload& pipeline, std::pmr::string& diagnostics)
+    const std::shared_ptr<WebGpuNativeRenderPipelinePayload>& owner, std::pmr::string& diagnostics)
 {
-    if (impl_ && impl_->conformanceClear
-        && !impl_->conformanceClear->pipeline(pipeline, diagnostics))
-        return false;
-    if (const auto* id =
-            impl_ && impl_->conformanceClear ? nullptr : restrictedRecordingDiagnostic()) {
+    if (commandBatchPrepared() && impl_->commandBatch->capturing()) {
+        auto& b = *impl_->commandBatch;
+        return b.capture(
+            WebGpuCommandBatch::Op::GraphicsPipeline,
+            [&](auto& r) {
+                r.graphics = owner;
+                return true;
+            },
+            diagnostics);
+    }
+
+    if (const auto* id = restrictedRecordingDiagnostic()) {
         diagnostics = id;
         return {};
     }
+    if (!owner || !owner->sharedOwnerMatches(owner) || !owner->issuedContract()) {
+        diagnostics = "RHI-WEBGPU-ORDINARY-PIPELINE-ORIGINAL-OWNER";
+        return false;
+    }
+    const auto& pipeline = *owner;
 #if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
     if (!impl_ || !impl_->renderPass || !pipeline.pipeline) {
         diagnostics = "WebGPU RHI native graphics bind requires render pass and pipeline";
         return false;
     }
-    std::uint32_t highestGroup = 0u;
-    bool hasGroup = false;
-    if (pipeline.usesPushConstantGroup) {
-        if (pipeline.pushConstantGroup == UINT32_MAX || pipeline.pushConstantBinding == UINT32_MAX
-            || pipeline.bindGroupCount == 0u
-            || pipeline.pushConstantGroup >= pipeline.bindGroupCount) {
-            diagnostics = "RHI-WEBGPU-COMPACT-REMAP-PUSH-CONSTANT-GROUP-INVALID";
-            return false;
-        }
-        highestGroup = pipeline.pushConstantGroup;
-        hasGroup = true;
+    if (pipeline.colorFormats != impl_->activeRenderPassColorFormats
+        || pipeline.depthStencilFormat != impl_->activeRenderPassDepthStencilFormat
+        || pipeline.sampleCount != impl_->activeRenderPassSampleCount) {
+        diagnostics = "RHI-WEBGPU-PIPELINE-RENDER-PASS-ATTACHMENT-MISMATCH";
+        return false;
     }
-    for (const auto& binding : pipeline.descriptorBindings) {
-        if (binding.webGpuGroup == UINT32_MAX || pipeline.bindGroupCount == 0u
-            || binding.webGpuGroup >= pipeline.bindGroupCount) {
-            diagnostics = "RHI-WEBGPU-COMPACT-REMAP-DESCRIPTOR-GROUP-INVALID";
-            return false;
-        }
-        highestGroup = std::max(highestGroup, binding.webGpuGroup);
-        hasGroup = true;
-    }
-    core::pmr::Vector<WGPUBindGroupLayout> newDescriptorLayouts;
-    newDescriptorLayouts.resize(hasGroup ? highestGroup + 1u : 0u, nullptr);
-    for (const auto& binding : pipeline.descriptorBindings) {
-        if (binding.webGpuGroup == pipeline.pushConstantGroup
-            || newDescriptorLayouts[binding.webGpuGroup]) {
-            continue;
-        }
-        newDescriptorLayouts[binding.webGpuGroup] =
-            wgpuRenderPipelineGetBindGroupLayout(pipeline.pipeline, binding.webGpuGroup);
-        if (!newDescriptorLayouts[binding.webGpuGroup]) {
-            for (auto& layout : newDescriptorLayouts) {
-                releaseBindGroupLayout(layout);
-            }
-            diagnostics = "RHI-WEBGPU-COMPACT-REMAP-DESCRIPTOR-GROUP-LAYOUT-MISSING";
-            return false;
-        }
-    }
+    // These handles and remap facts were resolved while creating this pipeline.
+    impl_->activeDescriptorGroups.reserve(pipeline.groupLayouts.size());
+    if (impl_->activeDescriptorOffsets.size() < pipeline.groupLayouts.size())
+        impl_->activeDescriptorOffsets.resize(pipeline.groupLayouts.size());
+    impl_->candidateDescriptorOffsets.reserve(pipeline.descriptorBindings.size());
+    for (auto& offsets : impl_->activeDescriptorOffsets)
+        offsets.reserve(pipeline.descriptorBindings.size());
+    impl_->candidateDescriptorEntries.reserve(pipeline.issuedContract()->physicalBindings().size());
     WGPUBindGroupLayout newPushConstantLayout = nullptr;
     WGPUBindGroup newPushConstantBindGroup = nullptr;
     if (pipeline.usesPushConstantGroup) {
-        newPushConstantLayout =
-            wgpuRenderPipelineGetBindGroupLayout(pipeline.pipeline, pipeline.pushConstantGroup);
+        newPushConstantLayout = pipeline.groupLayouts[pipeline.pushConstantGroup];
+        if (newPushConstantLayout)
+            wgpuBindGroupLayoutAddRef(newPushConstantLayout);
         if (!newPushConstantLayout) {
-            for (auto& layout : newDescriptorLayouts) {
-                releaseBindGroupLayout(layout);
-            }
             diagnostics =
                 "WebGPU RHI native graphics pipeline has no push-constant bind-group layout";
             return false;
@@ -3329,9 +2286,6 @@ bool WebGpuNativeCommandPayload::recordGraphicsPipelineBind(
             *impl_, newPushConstantLayout, pipeline.pushConstantBinding, diagnostics);
         if (!newPushConstantBindGroup) {
             releaseBindGroupLayout(newPushConstantLayout);
-            for (auto& layout : newDescriptorLayouts) {
-                releaseBindGroupLayout(layout);
-            }
             return false;
         }
     }
@@ -3346,6 +2300,7 @@ bool WebGpuNativeCommandPayload::recordGraphicsPipelineBind(
             viewport.height,
             viewport.minDepth,
             viewport.maxDepth);
+        impl_->activeViewport = viewport;
     }
     if (pipeline.hasScissor) {
         const auto& scissor = pipeline.scissor;
@@ -3354,16 +2309,20 @@ bool WebGpuNativeCommandPayload::recordGraphicsPipelineBind(
             static_cast<std::uint32_t>(scissor.y),
             scissor.width,
             scissor.height);
+        impl_->activeScissor = scissor;
     }
     clearActiveDescriptorState(*impl_);
     releaseBindGroup(impl_->pushConstantBindGroup);
     releaseBindGroupLayout(impl_->pushConstantBindGroupLayout);
     impl_->pushConstantGroup = UINT32_MAX;
     impl_->pushConstantBinding = UINT32_MAX;
-    impl_->activeDescriptorGroupLayouts = std::move(newDescriptorLayouts);
+    impl_->activePipelineOwner = owner;
+    impl_->activeDescriptorGroupLayouts = pipeline.groupLayouts;
     impl_->activeDescriptorGroups.resize(impl_->activeDescriptorGroupLayouts.size(), nullptr);
+    impl_->missingDescriptorGroups = pipeline.requiredDescriptorGroups;
     impl_->activeDescriptorBindings = pipeline.descriptorBindings;
     impl_->activeDescriptorTables = pipeline.descriptorTables;
+    impl_->activePhysicalBindings = pipeline.issuedContract()->physicalBindings();
     if (pipeline.usesPushConstantGroup) {
         impl_->pushConstantGroup = pipeline.pushConstantGroup;
         impl_->pushConstantBinding = pipeline.pushConstantBinding;
@@ -3374,7 +2333,7 @@ bool WebGpuNativeCommandPayload::recordGraphicsPipelineBind(
     impl_->activeInputAttachmentLoweringValidated = pipeline.hasValidatedInputAttachmentLowering;
     impl_->activeShaderPackageHash = pipeline.shaderPackageHash;
     impl_->activeRenderPipeline = &pipeline;
-    recordCommand(impl_->stats);
+    webgpuNativeCommandsRecordCommand(impl_->stats);
     if (impl_->stats) {
         ++impl_->stats->nativeGraphicsPipelineBindRecordCount;
     }
@@ -3393,6 +2352,12 @@ bool WebGpuNativeCommandPayload::recordRenderBundleExecute(
         diagnostics = id;
         return {};
     }
+    if (bundle && !bundle->consumedIndexContents.empty()) {
+        // The existing generic bundle execution path has no completion-owned
+        // read-pin storage. Do not turn successful recording into execution.
+        diagnostics = "RHI-INDEX-CONTENT-RETENTION-MISSING";
+        return false;
+    }
 #if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
     if (!impl_ || !impl_->renderPass || !bundle || !bundle->finished || !bundle->bundle) {
         diagnostics = "RHI-WEBGPU-RENDER-BUNDLE-EXECUTE-STATE-INVALID";
@@ -3404,10 +2369,29 @@ bool WebGpuNativeCommandPayload::recordRenderBundleExecute(
         diagnostics = "RHI-WEBGPU-RENDER-BUNDLE-ATTACHMENT-COMPATIBILITY-MISMATCH";
         return false;
     }
+    if ((bundle->requiredViewport
+            && (!impl_->activeViewport
+                || !rhi::semantics::viewportStatesEqual(
+                    *bundle->requiredViewport, *impl_->activeViewport)))
+        || (bundle->requiredScissor
+            && (!impl_->activeScissor
+                || !rhi::semantics::scissorStatesEqual(
+                    *bundle->requiredScissor, *impl_->activeScissor)))) {
+        diagnostics = "RHI-WEBGPU-RENDER-BUNDLE-INHERITED-RASTER-STATE-MISMATCH";
+        return false;
+    }
     auto bundleHandle = bundle->bundle;
-    wgpuRenderPassEncoderExecuteBundles(impl_->renderPass, 1u, &bundleHandle);
-    recordCommand(impl_->stats);
     impl_->retainedRenderBundles.push_back(bundle);
+    wgpuRenderPassEncoderExecuteBundles(impl_->renderPass, 1u, &bundleHandle);
+    clearActiveDescriptorState(*impl_);
+    impl_->activeRenderPipeline = nullptr;
+    impl_->activeDescriptorSetGroups = {};
+    impl_->activeInputAttachmentLoweringValidated = false;
+    impl_->activeShaderPackageHash = 0u;
+    impl_->boundIndexBuffer = nullptr;
+    impl_->boundIndexFormat = WGPUIndexFormat_Undefined;
+    impl_->boundIndexOffset = 0u;
+    webgpuNativeCommandsRecordCommand(impl_->stats);
     return true;
 #else
     (void)bundle;
@@ -3419,10 +2403,10 @@ bool WebGpuNativeCommandPayload::recordRenderBundleExecute(
 bool WebGpuNativeCommandPayload::recordSetViewport(
     const rhi::ViewportState& viewport, std::pmr::string& diagnostics)
 {
-    if (impl_ && impl_->prototypeBatch && impl_->prototypeBatch->capturing()) {
-        auto& b = *impl_->prototypeBatch;
+    if (impl_ && impl_->commandBatch && impl_->commandBatch->capturing()) {
+        auto& b = *impl_->commandBatch;
         return b.capture(
-            WebGpuPrototypeBatch::Op::Viewport,
+            WebGpuCommandBatch::Op::Viewport,
             [&](auto& r) {
                 r.viewport = viewport;
                 return true;
@@ -3430,11 +2414,7 @@ bool WebGpuNativeCommandPayload::recordSetViewport(
             diagnostics);
     }
 
-    if (impl_ && impl_->conformanceClear
-        && !impl_->conformanceClear->viewport(viewport, diagnostics))
-        return false;
-    if (const auto* id =
-            impl_ && impl_->conformanceClear ? nullptr : restrictedRecordingDiagnostic()) {
+    if (const auto* id = restrictedRecordingDiagnostic()) {
         diagnostics = id;
         return {};
     }
@@ -3453,7 +2433,8 @@ bool WebGpuNativeCommandPayload::recordSetViewport(
         viewport.height,
         viewport.minDepth,
         viewport.maxDepth);
-    recordCommand(impl_->stats);
+    impl_->activeViewport = viewport;
+    webgpuNativeCommandsRecordCommand(impl_->stats);
     return true;
 #else
     (void)viewport;
@@ -3465,10 +2446,10 @@ bool WebGpuNativeCommandPayload::recordSetViewport(
 bool WebGpuNativeCommandPayload::recordSetScissor(
     const rhi::ScissorState& scissor, std::pmr::string& diagnostics)
 {
-    if (impl_ && impl_->prototypeBatch && impl_->prototypeBatch->capturing()) {
-        auto& b = *impl_->prototypeBatch;
+    if (impl_ && impl_->commandBatch && impl_->commandBatch->capturing()) {
+        auto& b = *impl_->commandBatch;
         return b.capture(
-            WebGpuPrototypeBatch::Op::Scissor,
+            WebGpuCommandBatch::Op::Scissor,
             [&](auto& r) {
                 r.scissor = scissor;
                 return true;
@@ -3476,10 +2457,7 @@ bool WebGpuNativeCommandPayload::recordSetScissor(
             diagnostics);
     }
 
-    if (impl_ && impl_->conformanceClear && !impl_->conformanceClear->scissor(scissor, diagnostics))
-        return false;
-    if (const auto* id =
-            impl_ && impl_->conformanceClear ? nullptr : restrictedRecordingDiagnostic()) {
+    if (const auto* id = restrictedRecordingDiagnostic()) {
         diagnostics = id;
         return {};
     }
@@ -3494,7 +2472,8 @@ bool WebGpuNativeCommandPayload::recordSetScissor(
         static_cast<std::uint32_t>(scissor.y),
         scissor.width,
         scissor.height);
-    recordCommand(impl_->stats);
+    impl_->activeScissor = scissor;
+    webgpuNativeCommandsRecordCommand(impl_->stats);
     return true;
 #else
     (void)scissor;
@@ -3509,10 +2488,10 @@ bool WebGpuNativeCommandPayload::recordRenderDescriptorSetBind(std::uint32_t set
     std::uint32_t dynamicOffsetCount,
     std::pmr::string& diagnostics)
 {
-    if (impl_ && impl_->prototypeBatch && impl_->prototypeBatch->capturing()) {
-        auto& b = *impl_->prototypeBatch;
+    if (impl_ && impl_->commandBatch && impl_->commandBatch->capturing()) {
+        auto& b = *impl_->commandBatch;
         return b.capture(
-            WebGpuPrototypeBatch::Op::RenderDescriptors,
+            WebGpuCommandBatch::Op::RenderDescriptors,
             [&](auto& r) {
                 r.args[0] = set;
                 r.descriptors = descriptorGroup;
@@ -3530,12 +2509,7 @@ bool WebGpuNativeCommandPayload::recordRenderDescriptorSetBind(std::uint32_t set
             diagnostics = id;
             return false;
         }
-    if (impl_ && impl_->conformanceClear
-        && !impl_->conformanceClear->descriptors(
-            descriptorGroup.get(), set, dynamicOffsetCount, diagnostics))
-        return false;
-    if (const auto* id =
-            impl_ && impl_->conformanceClear ? nullptr : restrictedRecordingDiagnostic()) {
+    if (const auto* id = restrictedRecordingDiagnostic()) {
         diagnostics = id;
         return {};
     }
@@ -3544,30 +2518,23 @@ bool WebGpuNativeCommandPayload::recordRenderDescriptorSetBind(std::uint32_t set
         diagnostics = "WebGPU RHI native render descriptor bind requires render pass and group";
         return false;
     }
-    if (dynamicOffsetCount != descriptorGroup->dynamicOffsetCount
+    if (dynamicOffsetCount != descriptorGroup->dynamicCount()
         || (dynamicOffsetCount > 0u && !dynamicOffsets)) {
         diagnostics = "WebGPU RHI render descriptor bind has invalid dynamic offset count";
         return false;
     }
-    if (descriptorGroup->dynamicOffsetBindings.size() != dynamicOffsetCount) {
+    if (descriptorGroup->dynamicBindings().size() != dynamicOffsetCount) {
         diagnostics =
             "WebGPU RHI render descriptor bind has invalid dynamic offset binding metadata";
         return false;
     }
-    for (std::size_t index = 1u; index < descriptorGroup->dynamicOffsetBindings.size(); ++index) {
-        if (descriptorGroup->dynamicOffsetBindings[index - 1u]
-            >= descriptorGroup->dynamicOffsetBindings[index]) {
-            diagnostics =
-                "WebGPU RHI render descriptor bind dynamic offset metadata is not ordered";
-            return false;
-        }
-    }
     for (std::uint32_t index = 0u; index < dynamicOffsetCount; ++index) {
         if (!validateDynamicOffsetValue(*descriptorGroup,
-                descriptorGroup->dynamicOffsetBindings[index],
+                descriptorGroup->dynamicBindings()[index],
                 dynamicOffsets[index],
                 "WebGPU RHI render descriptor bind",
-                diagnostics)) {
+                diagnostics,
+                webGpuNativeDeviceLimits())) {
             return false;
         }
     }
@@ -3589,7 +2556,7 @@ bool WebGpuNativeCommandPayload::recordRenderDescriptorSetBind(std::uint32_t set
         return false;
     }
     WGPUBindGroup candidateGroup = nullptr;
-    core::pmr::Vector<std::uint32_t> candidateDynamicOffsets;
+    auto& candidateDynamicOffsets = impl_->candidateDescriptorOffsets;
     if (!buildCompactDescriptorGroup(*impl_,
             set,
             *descriptorGroup,
@@ -3602,20 +2569,30 @@ bool WebGpuNativeCommandPayload::recordRenderDescriptorSetBind(std::uint32_t set
         return false;
     }
     if (candidateGroup) {
-        wgpuRenderPassEncoderSetBindGroup(impl_->renderPass,
-            physicalGroup,
-            candidateGroup,
-            static_cast<std::uint32_t>(candidateDynamicOffsets.size()),
-            candidateDynamicOffsets.empty() ? nullptr : candidateDynamicOffsets.data());
+        if (!setWebGpuBindGroupFixed(impl_->renderPass,
+                physicalGroup,
+                candidateGroup,
+                static_cast<std::uint32_t>(candidateDynamicOffsets.size()),
+                candidateDynamicOffsets.empty() ? nullptr : candidateDynamicOffsets.data())) {
+            releaseBindGroup(candidateGroup);
+            diagnostics = "RHI-WEBGPU-DYNAMIC-OFFSETS-NATIVE-BIND";
+            return false;
+        }
+        if (!impl_->activeDescriptorGroups[physicalGroup])
+            --impl_->missingDescriptorGroups;
         releaseBindGroup(impl_->activeDescriptorGroups[physicalGroup]);
         impl_->activeDescriptorGroups[physicalGroup] = candidateGroup;
-        recordCommand(impl_->stats);
+        impl_->activeDescriptorOffsets[physicalGroup].swap(candidateDynamicOffsets);
+        webgpuNativeCommandsRecordCommand(impl_->stats);
         if (impl_->stats) {
             ++impl_->stats->nativeDescriptorBindRecordCount;
         }
     } else {
+        if (impl_->activeDescriptorGroups[physicalGroup])
+            ++impl_->missingDescriptorGroups;
         releaseBindGroup(impl_->activeDescriptorGroups[physicalGroup]);
         impl_->activeDescriptorGroups[physicalGroup] = nullptr;
+        impl_->activeDescriptorOffsets[physicalGroup].clear();
     }
     retainBoundDescriptorSet(*impl_, set, descriptorGroup, dynamicOffsets, dynamicOffsetCount);
     return true;
@@ -3632,13 +2609,24 @@ bool WebGpuNativeCommandPayload::recordRenderDescriptorSetBind(std::uint32_t set
 bool WebGpuNativeCommandPayload::recordIndexBufferBind(const WebGpuNativeBufferPayload& buffer,
     rhi::IndexFormat format,
     std::uint64_t offsetBytes,
-    std::pmr::string& diagnostics)
+    std::pmr::string& diagnostics,
+    rhi::GpuResourceId resource,
+    const rhi::GpuBuffer::InitializedIndexContent* content)
 {
-    if (impl_ && impl_->conformanceClear
-        && !impl_->conformanceClear->index(buffer, format, offsetBytes, diagnostics))
-        return false;
-    if (const auto* id =
-            impl_ && impl_->conformanceClear ? nullptr : restrictedRecordingDiagnostic()) {
+    if (impl_ && impl_->commandBatch && impl_->commandBatch->capturing()) {
+        auto& b = *impl_->commandBatch;
+        return b.capture(
+            WebGpuCommandBatch::Op::IndexBuffer,
+            [&](auto& r) {
+                r.offsetBytes = offsetBytes;
+                r.indexFormat = format;
+                r.ordinaryIndexContent = content ? std::optional{*content} : std::nullopt;
+                return b.geometry(r, resource, buffer, true, diagnostics);
+            },
+            diagnostics);
+    }
+
+    if (const auto* id = restrictedRecordingDiagnostic()) {
         diagnostics = id;
         return {};
     }
@@ -3654,7 +2642,7 @@ bool WebGpuNativeCommandPayload::recordIndexBufferBind(const WebGpuNativeBufferP
     impl_->boundIndexBuffer = buffer.buffer;
     impl_->boundIndexFormat = nativeFormat;
     impl_->boundIndexOffset = offsetBytes;
-    recordCommand(impl_->stats);
+    webgpuNativeCommandsRecordCommand(impl_->stats);
     return true;
 #else
     (void)buffer;
@@ -3668,13 +2656,22 @@ bool WebGpuNativeCommandPayload::recordIndexBufferBind(const WebGpuNativeBufferP
 bool WebGpuNativeCommandPayload::recordVertexBufferBind(std::uint32_t slot,
     const WebGpuNativeBufferPayload& buffer,
     std::uint64_t offsetBytes,
-    std::pmr::string& diagnostics)
+    std::pmr::string& diagnostics,
+    rhi::GpuResourceId resource)
 {
-    if (impl_ && impl_->conformanceClear
-        && !impl_->conformanceClear->vertex(slot, buffer, offsetBytes, diagnostics))
-        return false;
-    if (const auto* id =
-            impl_ && impl_->conformanceClear ? nullptr : restrictedRecordingDiagnostic()) {
+    if (impl_ && impl_->commandBatch && impl_->commandBatch->capturing()) {
+        auto& b = *impl_->commandBatch;
+        return b.capture(
+            WebGpuCommandBatch::Op::VertexBuffer,
+            [&](auto& r) {
+                r.offsetBytes = offsetBytes;
+                r.args[0] = slot;
+                return b.geometry(r, resource, buffer, false, diagnostics);
+            },
+            diagnostics);
+    }
+
+    if (const auto* id = restrictedRecordingDiagnostic()) {
         diagnostics = id;
         return {};
     }
@@ -3685,7 +2682,7 @@ bool WebGpuNativeCommandPayload::recordVertexBufferBind(std::uint32_t slot,
     }
     wgpuRenderPassEncoderSetVertexBuffer(
         impl_->renderPass, slot, buffer.buffer, offsetBytes, WGPU_WHOLE_SIZE);
-    recordCommand(impl_->stats);
+    webgpuNativeCommandsRecordCommand(impl_->stats);
     return true;
 #else
     (void)slot;
@@ -3701,14 +2698,23 @@ bool WebGpuNativeCommandPayload::recordDrawIndexed(std::uint32_t indexCount,
     std::uint32_t firstIndex,
     std::int32_t vertexOffset,
     std::uint32_t firstInstance,
-    std::pmr::string& diagnostics)
+    std::pmr::string& diagnostics,
+    rhi::CommandValidationMode validationMode)
 {
-    if (impl_ && impl_->conformanceClear
-        && !impl_->conformanceClear->draw(
-            true, indexCount, instanceCount, firstIndex, vertexOffset, firstInstance, diagnostics))
-        return false;
-    if (const auto* id =
-            impl_ && impl_->conformanceClear ? nullptr : restrictedRecordingDiagnostic()) {
+    if (impl_ && impl_->commandBatch && impl_->commandBatch->capturing()) {
+        auto& b = *impl_->commandBatch;
+        return b.capture(
+            WebGpuCommandBatch::Op::DrawIndexed,
+            [&](auto& r) {
+                r.args = {indexCount, instanceCount, firstIndex, firstInstance};
+                r.vertexOffset = vertexOffset;
+                r.validationMode = validationMode;
+                return true;
+            },
+            diagnostics);
+    }
+
+    if (const auto* id = restrictedRecordingDiagnostic()) {
         diagnostics = id;
         return {};
     }
@@ -3722,7 +2728,7 @@ bool WebGpuNativeCommandPayload::recordDrawIndexed(std::uint32_t indexCount,
     }
     wgpuRenderPassEncoderDrawIndexed(
         impl_->renderPass, indexCount, instanceCount, firstIndex, vertexOffset, firstInstance);
-    recordCommand(impl_->stats);
+    webgpuNativeCommandsRecordCommand(impl_->stats);
     if (impl_->stats) {
         ++impl_->stats->nativeIndexedDrawRecordCount;
     }
@@ -3738,140 +2744,20 @@ bool WebGpuNativeCommandPayload::recordDrawIndexed(std::uint32_t indexCount,
 #endif
 }
 
-bool WebGpuNativeCommandPayload::recordIndirectProcessorDraw(
-    const WebGpuNativeIndirectProcessor& processor,
-    const rhi::BindlessSnapshot& snapshot,
-    const rhi::BindlessAuthorization& authorization,
-    const rhi::BindlessAccessDeclarations& indirectAccess,
-    core::pmr::String& diagnostic)
-{
-    if (const auto* id = restrictedRecordingDiagnostic()) {
-        diagnostic = id;
-        return {};
-    }
-#if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
-    if (!impl_ || !impl_->renderPass || !impl_->activeRenderPipeline || impl_->finished
-        || impl_->submitted) {
-        diagnostic = "RHI-WEBGPU-INDIRECT-PROCESSOR-CONSUMER-NOT-RECORDING";
-        return false;
-    }
-    const auto valid =
-        rhi::validateBindlessIndirectProcessorConsumer(processor, snapshot, authorization);
-    if (!valid.success) {
-        diagnostic = valid.diagnostics;
-        return false;
-    }
-    auto* retention = impl_->producerCompletion && impl_->producerCompletion->owner
-        ? impl_->producerCompletion->owner->retained.get(impl_->producerCompletion->ticket)
-        : nullptr;
-    if (!retention) {
-        diagnostic = "RHI-WEBGPU-INDIRECT-PROCESSOR-NOT-PRODUCED";
-        return false;
-    }
-    const auto produced = std::find_if(
-        retention->processors.begin(), retention->processors.end(), [&](const auto& entry) {
-            return entry.payload.get() == &processor && entry.lease.valid();
-        });
-    if (produced == retention->processors.end()) {
-        diagnostic = "RHI-WEBGPU-INDIRECT-PROCESSOR-NOT-PRODUCED";
-        return false;
-    }
-    if (produced->consumerDrawRecorded) {
-        diagnostic = "RHI-WEBGPU-INDIRECT-PROCESSOR-ALREADY-CONSUMED";
-        return false;
-    }
-    const auto pipeline = std::find_if(impl_->retainedBindlessPipelines.begin(),
-        impl_->retainedBindlessPipelines.end(),
-        [&](const auto& entry) {
-            return entry.pipeline.get() == impl_->activeRenderPipeline
-                && entry.authorization.get() == &authorization;
-        });
-    const auto nativeDescriptors =
-        snapshot.descriptorSet() ? webGpuNativePayloadFor(*snapshot.descriptorSet()) : nullptr;
-    const auto descriptors = std::find_if(impl_->boundDescriptorSets.begin(),
-        impl_->boundDescriptorSets.end(),
-        [&](const auto& entry) {
-            return entry.logicalSet == snapshot.setIndex() && entry.payload == nativeDescriptors;
-        });
-    if (pipeline == impl_->retainedBindlessPipelines.end() || !nativeDescriptors
-        || descriptors == impl_->boundDescriptorSets.end()) {
-        diagnostic = "RHI-WEBGPU-INDIRECT-PROCESSOR-NATIVE-CONSUMER-MISMATCH";
-        return false;
-    }
-    const auto access =
-        rhi::validateBindlessIndirectDrawAccess(*processor.intent().desc().packet->physicalArgs(),
-            0u,
-            1u,
-            sizeof(rhi::DrawIndexedIndirectCommand),
-            indirectAccess);
-    if (!access.success) {
-        diagnostic = access.diagnostics;
-        return false;
-    }
-    if (!recordDrawIndexedIndirect(*processor.destinations_[0],
-            0u,
-            1u,
-            sizeof(rhi::DrawIndexedIndirectCommand),
-            diagnostic))
-        return false;
-    produced->consumerDrawRecorded = true;
-    return true;
-#else
-    (void)processor;
-    (void)snapshot;
-    (void)authorization;
-    (void)indirectAccess;
-    diagnostic = "RHI-WEBGPU-INDIRECT-PROCESSOR-NATIVE-UNAVAILABLE";
-    return false;
-#endif
-}
-
-bool WebGpuNativeCommandPayload::recordDrawIndexedIndirect(
-    const WebGpuNativeBufferPayload& indirectBuffer,
-    std::uint64_t indirectOffset,
-    std::uint32_t drawCount,
-    std::uint32_t stride,
+bool WebGpuNativeCommandPayload::recordDrawIndexedIndirect(const WebGpuNativeBufferPayload&,
+    std::uint64_t,
+    std::uint32_t,
+    std::uint32_t,
     std::pmr::string& diagnostics)
 {
     if (const auto* id = restrictedRecordingDiagnostic()) {
         diagnostics = id;
-        return {};
-    }
-#if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
-    if (!impl_ || !impl_->renderPass || !indirectBuffer.buffer || drawCount == 0u
-        || stride < sizeof(rhi::DrawIndexedIndirectCommand) || (stride & 3u) != 0u) {
-        diagnostics =
-            "WebGPU RHI native indirect draw requires a pass, args buffer, and valid stride";
         return false;
     }
-    if (!impl_->boundIndexBuffer) {
-        diagnostics = "RHI-WEBGPU-INDIRECT-INDEX-BUFFER-UNBOUND";
-        return false;
-    }
-    if (!descriptorGroupsComplete(*impl_, diagnostics)) {
-        return false;
-    }
-    // WebGPU exposes one indexed indirect record per call. The L2 command
-    // permits a count/stride pair, so lower it to repeated native calls while
-    // retaining GPU-side argument reads and avoiding CPU readback.
-    for (std::uint32_t draw = 0; draw < drawCount; ++draw) {
-        const auto offset = indirectOffset + static_cast<std::uint64_t>(draw) * stride;
-        if (offset < indirectOffset) {
-            diagnostics = "WebGPU RHI native indirect draw offset overflow";
-            return false;
-        }
-        wgpuRenderPassEncoderDrawIndexedIndirect(impl_->renderPass, indirectBuffer.buffer, offset);
-    }
-    recordCommand(impl_->stats);
-    return true;
-#else
-    (void)indirectBuffer;
-    (void)indirectOffset;
-    (void)drawCount;
-    (void)stride;
-    diagnostics = "WebGPU RHI native command lowering requires Emscripten WebGPU";
+    // Prototype replay has no indirect opcode. Approved typed indirect
+    // recording belongs to the existing native command preparation executor.
+    diagnostics = "RHI-PROTOTYPE-BATCH-UNSUPPORTED-COMMAND";
     return false;
-#endif
 }
 
 bool WebGpuNativeCommandPayload::recordDrawIndexedIndirectCount(
@@ -3914,10 +2800,10 @@ bool WebGpuNativeCommandPayload::recordDraw(std::uint32_t vertexCount,
     std::uint32_t firstInstance,
     std::pmr::string& diagnostics)
 {
-    if (impl_ && impl_->prototypeBatch && impl_->prototypeBatch->capturing()) {
-        auto& b = *impl_->prototypeBatch;
+    if (impl_ && impl_->commandBatch && impl_->commandBatch->capturing()) {
+        auto& b = *impl_->commandBatch;
         return b.capture(
-            WebGpuPrototypeBatch::Op::Draw,
+            WebGpuCommandBatch::Op::Draw,
             [&](auto& r) {
                 r.args = {vertexCount, instanceCount, firstVertex, firstInstance};
                 return true;
@@ -3925,12 +2811,7 @@ bool WebGpuNativeCommandPayload::recordDraw(std::uint32_t vertexCount,
             diagnostics);
     }
 
-    if (impl_ && impl_->conformanceClear
-        && !impl_->conformanceClear->draw(
-            false, vertexCount, instanceCount, firstVertex, 0, firstInstance, diagnostics))
-        return false;
-    if (const auto* id =
-            impl_ && impl_->conformanceClear ? nullptr : restrictedRecordingDiagnostic()) {
+    if (const auto* id = restrictedRecordingDiagnostic()) {
         diagnostics = id;
         return {};
     }
@@ -3944,7 +2825,7 @@ bool WebGpuNativeCommandPayload::recordDraw(std::uint32_t vertexCount,
     }
     wgpuRenderPassEncoderDraw(
         impl_->renderPass, vertexCount, instanceCount, firstVertex, firstInstance);
-    recordCommand(impl_->stats);
+    webgpuNativeCommandsRecordCommand(impl_->stats);
     if (impl_->stats) {
         ++impl_->stats->nativeDrawRecordCount;
     }
@@ -4003,7 +2884,7 @@ bool WebGpuNativeCommandPayload::recordTimestamp(
         wgpuComputePassEncoderWriteTimestamp(
             impl_->computePass, nativePool->nativeQuerySet(), queryIndex);
     }
-    recordCommand(impl_->stats);
+    webgpuNativeCommandsRecordCommand(impl_->stats);
     if (impl_->stats)
         ++impl_->stats->nativeTimestampRecordCount;
     return true;
@@ -4017,20 +2898,17 @@ bool WebGpuNativeCommandPayload::recordTimestamp(
 
 bool WebGpuNativeCommandPayload::recordRenderPassEnd(std::pmr::string& diagnostics)
 {
-    if (impl_ && impl_->prototypeBatch && impl_->prototypeBatch->capturing()) {
-        auto& b = *impl_->prototypeBatch;
+    if (impl_ && impl_->commandBatch && impl_->commandBatch->capturing()) {
+        auto& b = *impl_->commandBatch;
         return b.capture(
-            WebGpuPrototypeBatch::Op::RenderEnd,
+            WebGpuCommandBatch::Op::RenderEnd,
             [&](auto& r) {
                 return true;
             },
             diagnostics);
     }
 
-    if (impl_ && impl_->conformanceClear && !impl_->conformanceClear->end(diagnostics))
-        return false;
-    if (const auto* id =
-            impl_ && impl_->conformanceClear ? nullptr : restrictedRecordingDiagnostic()) {
+    if (const auto* id = restrictedRecordingDiagnostic()) {
         diagnostics = id;
         return {};
     }
@@ -4044,7 +2922,7 @@ bool WebGpuNativeCommandPayload::recordRenderPassEnd(std::pmr::string& diagnosti
     impl_->activeRenderPassColorFormats.clear();
     impl_->activeRenderPassDepthStencilFormat = rhi::TextureFormat::Unknown;
     impl_->activeRenderPassSampleCount = 1u;
-    recordCommand(impl_->stats);
+    webgpuNativeCommandsRecordCommand(impl_->stats);
     if (impl_->stats) {
         ++impl_->stats->nativeRenderPassEndRecordCount;
     }
@@ -4058,10 +2936,10 @@ bool WebGpuNativeCommandPayload::recordRenderPassEnd(std::pmr::string& diagnosti
 bool WebGpuNativeCommandPayload::recordComputePassBegin(
     const rhi::ComputePassDesc& desc, std::pmr::string& diagnostics)
 {
-    if (impl_ && impl_->prototypeBatch && impl_->prototypeBatch->capturing()) {
-        auto& b = *impl_->prototypeBatch;
+    if (impl_ && impl_->commandBatch && impl_->commandBatch->capturing()) {
+        auto& b = *impl_->commandBatch;
         return b.capture(
-            WebGpuPrototypeBatch::Op::ComputeBegin,
+            WebGpuCommandBatch::Op::ComputeBegin,
             [&](auto& r) {
                 r.compute = desc;
                 return true;
@@ -4069,11 +2947,7 @@ bool WebGpuNativeCommandPayload::recordComputePassBegin(
             diagnostics);
     }
 
-    if (impl_ && impl_->conformanceClear
-        && !impl_->conformanceClear->computePass(true, diagnostics))
-        return false;
-    if (const auto* id =
-            impl_ && impl_->conformanceClear ? nullptr : restrictedRecordingDiagnostic()) {
+    if (const auto* id = restrictedRecordingDiagnostic()) {
         diagnostics = id;
         return {};
     }
@@ -4089,7 +2963,7 @@ bool WebGpuNativeCommandPayload::recordComputePassBegin(
         diagnostics = "WebGPU RHI native compute pass creation failed";
         return false;
     }
-    recordCommand(impl_->stats);
+    webgpuNativeCommandsRecordCommand(impl_->stats);
     if (impl_->stats) {
         ++impl_->stats->nativeComputePassBeginRecordCount;
     }
@@ -4102,68 +2976,48 @@ bool WebGpuNativeCommandPayload::recordComputePassBegin(
 }
 
 bool WebGpuNativeCommandPayload::recordComputePipelineBind(
-    const WebGpuNativeComputePipelinePayload& pipeline, std::pmr::string& diagnostics)
+    const std::shared_ptr<WebGpuNativeComputePipelinePayload>& owner, std::pmr::string& diagnostics)
 {
-    if (impl_ && impl_->conformanceClear
-        && !impl_->conformanceClear->computePipeline(pipeline, diagnostics))
-        return false;
-    if (const auto* id =
-            impl_ && impl_->conformanceClear ? nullptr : restrictedRecordingDiagnostic()) {
+    if (commandBatchPrepared() && impl_->commandBatch->capturing()) {
+        auto& b = *impl_->commandBatch;
+        return b.capture(
+            WebGpuCommandBatch::Op::ComputePipeline,
+            [&](auto& r) {
+                r.pipeline = owner;
+                return true;
+            },
+            diagnostics);
+    }
+
+    if (const auto* id = restrictedRecordingDiagnostic()) {
         diagnostics = id;
         return {};
     }
+    if (!owner || !owner->sharedOwnerMatches(owner) || !owner->issuedContract()) {
+        diagnostics = "RHI-WEBGPU-ORDINARY-PIPELINE-ORIGINAL-OWNER";
+        return false;
+    }
+    const auto& pipeline = *owner;
 #if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
     if (!impl_ || !impl_->computePass || !pipeline.pipeline) {
         diagnostics = "WebGPU RHI native compute bind requires compute pass and pipeline";
         return false;
     }
-    std::uint32_t highestGroup = 0u;
-    bool hasGroup = false;
-    if (pipeline.usesPushConstantGroup) {
-        if (pipeline.pushConstantGroup == UINT32_MAX || pipeline.pushConstantBinding == UINT32_MAX
-            || pipeline.bindGroupCount == 0u
-            || pipeline.pushConstantGroup >= pipeline.bindGroupCount) {
-            diagnostics = "RHI-WEBGPU-COMPACT-REMAP-PUSH-CONSTANT-GROUP-INVALID";
-            return false;
-        }
-        highestGroup = pipeline.pushConstantGroup;
-        hasGroup = true;
-    }
-    for (const auto& binding : pipeline.descriptorBindings) {
-        if (binding.webGpuGroup == UINT32_MAX || pipeline.bindGroupCount == 0u
-            || binding.webGpuGroup >= pipeline.bindGroupCount) {
-            diagnostics = "RHI-WEBGPU-COMPACT-REMAP-DESCRIPTOR-GROUP-INVALID";
-            return false;
-        }
-        highestGroup = std::max(highestGroup, binding.webGpuGroup);
-        hasGroup = true;
-    }
-    core::pmr::Vector<WGPUBindGroupLayout> newDescriptorLayouts;
-    newDescriptorLayouts.resize(hasGroup ? highestGroup + 1u : 0u, nullptr);
-    for (const auto& binding : pipeline.descriptorBindings) {
-        if (binding.webGpuGroup == pipeline.pushConstantGroup
-            || newDescriptorLayouts[binding.webGpuGroup]) {
-            continue;
-        }
-        newDescriptorLayouts[binding.webGpuGroup] =
-            wgpuComputePipelineGetBindGroupLayout(pipeline.pipeline, binding.webGpuGroup);
-        if (!newDescriptorLayouts[binding.webGpuGroup]) {
-            for (auto& layout : newDescriptorLayouts) {
-                releaseBindGroupLayout(layout);
-            }
-            diagnostics = "RHI-WEBGPU-COMPACT-REMAP-DESCRIPTOR-GROUP-LAYOUT-MISSING";
-            return false;
-        }
-    }
+    // These handles and remap facts were resolved while creating this pipeline.
+    impl_->activeDescriptorGroups.reserve(pipeline.groupLayouts.size());
+    if (impl_->activeDescriptorOffsets.size() < pipeline.groupLayouts.size())
+        impl_->activeDescriptorOffsets.resize(pipeline.groupLayouts.size());
+    impl_->candidateDescriptorOffsets.reserve(pipeline.descriptorBindings.size());
+    for (auto& offsets : impl_->activeDescriptorOffsets)
+        offsets.reserve(pipeline.descriptorBindings.size());
+    impl_->candidateDescriptorEntries.reserve(pipeline.issuedContract()->physicalBindings().size());
     WGPUBindGroupLayout newPushConstantLayout = nullptr;
     WGPUBindGroup newPushConstantBindGroup = nullptr;
     if (pipeline.usesPushConstantGroup) {
-        newPushConstantLayout =
-            wgpuComputePipelineGetBindGroupLayout(pipeline.pipeline, pipeline.pushConstantGroup);
+        newPushConstantLayout = pipeline.groupLayouts[pipeline.pushConstantGroup];
+        if (newPushConstantLayout)
+            wgpuBindGroupLayoutAddRef(newPushConstantLayout);
         if (!newPushConstantLayout) {
-            for (auto& layout : newDescriptorLayouts) {
-                releaseBindGroupLayout(layout);
-            }
             diagnostics =
                 "WebGPU RHI native compute pipeline has no push-constant bind-group layout";
             return false;
@@ -4172,9 +3026,6 @@ bool WebGpuNativeCommandPayload::recordComputePipelineBind(
             *impl_, newPushConstantLayout, pipeline.pushConstantBinding, diagnostics);
         if (!newPushConstantBindGroup) {
             releaseBindGroupLayout(newPushConstantLayout);
-            for (auto& layout : newDescriptorLayouts) {
-                releaseBindGroupLayout(layout);
-            }
             return false;
         }
     }
@@ -4184,10 +3035,13 @@ bool WebGpuNativeCommandPayload::recordComputePipelineBind(
     releaseBindGroupLayout(impl_->pushConstantBindGroupLayout);
     impl_->pushConstantGroup = UINT32_MAX;
     impl_->pushConstantBinding = UINT32_MAX;
-    impl_->activeDescriptorGroupLayouts = std::move(newDescriptorLayouts);
+    impl_->activePipelineOwner = owner;
+    impl_->activeDescriptorGroupLayouts = pipeline.groupLayouts;
     impl_->activeDescriptorGroups.resize(impl_->activeDescriptorGroupLayouts.size(), nullptr);
+    impl_->missingDescriptorGroups = pipeline.requiredDescriptorGroups;
     impl_->activeDescriptorBindings = pipeline.descriptorBindings;
     impl_->activeDescriptorTables = pipeline.descriptorTables;
+    impl_->activePhysicalBindings = pipeline.issuedContract()->physicalBindings();
     if (pipeline.usesPushConstantGroup) {
         impl_->pushConstantGroup = pipeline.pushConstantGroup;
         impl_->pushConstantBinding = pipeline.pushConstantBinding;
@@ -4197,7 +3051,7 @@ bool WebGpuNativeCommandPayload::recordComputePipelineBind(
     impl_->activeDescriptorSetGroups = pipeline.descriptorSetGroups;
     impl_->activeInputAttachmentLoweringValidated = pipeline.hasValidatedInputAttachmentLowering;
     impl_->activeShaderPackageHash = pipeline.shaderPackageHash;
-    recordCommand(impl_->stats);
+    webgpuNativeCommandsRecordCommand(impl_->stats);
     if (impl_->stats) {
         ++impl_->stats->nativeComputePipelineBindRecordCount;
     }
@@ -4215,10 +3069,10 @@ bool WebGpuNativeCommandPayload::recordDescriptorSetBind(std::uint32_t set,
     std::uint32_t dynamicOffsetCount,
     std::pmr::string& diagnostics)
 {
-    if (impl_ && impl_->prototypeBatch && impl_->prototypeBatch->capturing()) {
-        auto& b = *impl_->prototypeBatch;
+    if (impl_ && impl_->commandBatch && impl_->commandBatch->capturing()) {
+        auto& b = *impl_->commandBatch;
         return b.capture(
-            WebGpuPrototypeBatch::Op::ComputeDescriptors,
+            WebGpuCommandBatch::Op::ComputeDescriptors,
             [&](auto& r) {
                 r.args[0] = set;
                 r.descriptors = descriptorGroup;
@@ -4236,12 +3090,7 @@ bool WebGpuNativeCommandPayload::recordDescriptorSetBind(std::uint32_t set,
             diagnostics = id;
             return false;
         }
-    if (impl_ && impl_->conformanceClear
-        && !impl_->conformanceClear->storageDescriptors(
-            descriptorGroup.get(), set, dynamicOffsetCount, diagnostics))
-        return false;
-    if (const auto* id =
-            impl_ && impl_->conformanceClear ? nullptr : restrictedRecordingDiagnostic()) {
+    if (const auto* id = restrictedRecordingDiagnostic()) {
         diagnostics = id;
         return {};
     }
@@ -4250,30 +3099,23 @@ bool WebGpuNativeCommandPayload::recordDescriptorSetBind(std::uint32_t set,
         diagnostics = "WebGPU RHI native descriptor bind requires compute pass and group";
         return false;
     }
-    if (dynamicOffsetCount != descriptorGroup->dynamicOffsetCount
+    if (dynamicOffsetCount != descriptorGroup->dynamicCount()
         || (dynamicOffsetCount > 0u && !dynamicOffsets)) {
         diagnostics = "WebGPU RHI compute descriptor bind has invalid dynamic offset count";
         return false;
     }
-    if (descriptorGroup->dynamicOffsetBindings.size() != dynamicOffsetCount) {
+    if (descriptorGroup->dynamicBindings().size() != dynamicOffsetCount) {
         diagnostics =
             "WebGPU RHI compute descriptor bind has invalid dynamic offset binding metadata";
         return false;
     }
-    for (std::size_t index = 1u; index < descriptorGroup->dynamicOffsetBindings.size(); ++index) {
-        if (descriptorGroup->dynamicOffsetBindings[index - 1u]
-            >= descriptorGroup->dynamicOffsetBindings[index]) {
-            diagnostics =
-                "WebGPU RHI compute descriptor bind dynamic offset metadata is not ordered";
-            return false;
-        }
-    }
     for (std::uint32_t index = 0u; index < dynamicOffsetCount; ++index) {
         if (!validateDynamicOffsetValue(*descriptorGroup,
-                descriptorGroup->dynamicOffsetBindings[index],
+                descriptorGroup->dynamicBindings()[index],
                 dynamicOffsets[index],
                 "WebGPU RHI compute descriptor bind",
-                diagnostics)) {
+                diagnostics,
+                webGpuNativeDeviceLimits())) {
             return false;
         }
     }
@@ -4295,7 +3137,7 @@ bool WebGpuNativeCommandPayload::recordDescriptorSetBind(std::uint32_t set,
         return false;
     }
     WGPUBindGroup candidateGroup = nullptr;
-    core::pmr::Vector<std::uint32_t> candidateDynamicOffsets;
+    auto& candidateDynamicOffsets = impl_->candidateDescriptorOffsets;
     if (!buildCompactDescriptorGroup(*impl_,
             set,
             *descriptorGroup,
@@ -4308,20 +3150,30 @@ bool WebGpuNativeCommandPayload::recordDescriptorSetBind(std::uint32_t set,
         return false;
     }
     if (candidateGroup) {
-        wgpuComputePassEncoderSetBindGroup(impl_->computePass,
-            physicalGroup,
-            candidateGroup,
-            static_cast<std::uint32_t>(candidateDynamicOffsets.size()),
-            candidateDynamicOffsets.empty() ? nullptr : candidateDynamicOffsets.data());
+        if (!setWebGpuBindGroupFixed(impl_->computePass,
+                physicalGroup,
+                candidateGroup,
+                static_cast<std::uint32_t>(candidateDynamicOffsets.size()),
+                candidateDynamicOffsets.empty() ? nullptr : candidateDynamicOffsets.data())) {
+            releaseBindGroup(candidateGroup);
+            diagnostics = "RHI-WEBGPU-DYNAMIC-OFFSETS-NATIVE-BIND";
+            return false;
+        }
+        if (!impl_->activeDescriptorGroups[physicalGroup])
+            --impl_->missingDescriptorGroups;
         releaseBindGroup(impl_->activeDescriptorGroups[physicalGroup]);
         impl_->activeDescriptorGroups[physicalGroup] = candidateGroup;
-        recordCommand(impl_->stats);
+        impl_->activeDescriptorOffsets[physicalGroup].swap(candidateDynamicOffsets);
+        webgpuNativeCommandsRecordCommand(impl_->stats);
         if (impl_->stats) {
             ++impl_->stats->nativeDescriptorBindRecordCount;
         }
     } else {
+        if (impl_->activeDescriptorGroups[physicalGroup])
+            ++impl_->missingDescriptorGroups;
         releaseBindGroup(impl_->activeDescriptorGroups[physicalGroup]);
         impl_->activeDescriptorGroups[physicalGroup] = nullptr;
+        impl_->activeDescriptorOffsets[physicalGroup].clear();
     }
     retainBoundDescriptorSet(*impl_, set, descriptorGroup, dynamicOffsets, dynamicOffsetCount);
     return true;
@@ -4341,10 +3193,10 @@ bool WebGpuNativeCommandPayload::recordPushConstants(rhi::ShaderStage stages,
     const void* data,
     std::pmr::string& diagnostics)
 {
-    if (impl_ && impl_->prototypeBatch && impl_->prototypeBatch->capturing()) {
-        auto& b = *impl_->prototypeBatch;
+    if (impl_ && impl_->commandBatch && impl_->commandBatch->capturing()) {
+        auto& b = *impl_->commandBatch;
         return b.capture(
-            WebGpuPrototypeBatch::Op::Push,
+            WebGpuCommandBatch::Op::Push,
             [&](auto& r) {
                 if (!data || !sizeBytes)
                     return b.reject("RHI-PROTOTYPE-BATCH-PUSH-INPUT", diagnostics);
@@ -4357,11 +3209,7 @@ bool WebGpuNativeCommandPayload::recordPushConstants(rhi::ShaderStage stages,
             diagnostics);
     }
 
-    if (impl_ && impl_->conformanceClear
-        && !impl_->conformanceClear->push(stages, offsetBytes, sizeBytes, data, diagnostics))
-        return false;
-    if (const auto* id =
-            impl_ && impl_->conformanceClear ? nullptr : restrictedRecordingDiagnostic()) {
+    if (const auto* id = restrictedRecordingDiagnostic()) {
         diagnostics = id;
         return {};
     }
@@ -4431,23 +3279,29 @@ bool WebGpuNativeCommandPayload::recordPushConstants(rhi::ShaderStage stages,
     wgpuQueueWriteBuffer(
         impl_->queue, impl_->pushConstantUploadRing, dynamicOffset, data, sizeBytes);
     if (impl_->renderPass) {
-        wgpuRenderPassEncoderSetBindGroup(impl_->renderPass,
-            impl_->pushConstantGroup,
-            impl_->pushConstantBindGroup,
-            1u,
-            &dynamicOffset);
+        if (!setWebGpuBindGroupFixed(impl_->renderPass,
+                impl_->pushConstantGroup,
+                impl_->pushConstantBindGroup,
+                1u,
+                &dynamicOffset)) {
+            diagnostics = "RHI-WEBGPU-DYNAMIC-OFFSETS-NATIVE-BIND";
+            return false;
+        }
     } else if (impl_->computePass) {
-        wgpuComputePassEncoderSetBindGroup(impl_->computePass,
-            impl_->pushConstantGroup,
-            impl_->pushConstantBindGroup,
-            1u,
-            &dynamicOffset);
+        if (!setWebGpuBindGroupFixed(impl_->computePass,
+                impl_->pushConstantGroup,
+                impl_->pushConstantBindGroup,
+                1u,
+                &dynamicOffset)) {
+            diagnostics = "RHI-WEBGPU-DYNAMIC-OFFSETS-NATIVE-BIND";
+            return false;
+        }
     }
     impl_->pushConstantUploadRingOffset = static_cast<std::uint32_t>(slice.writeEnd);
     if (impl_->stats) {
         impl_->stats->pushConstantUsedByteCount = impl_->pushConstantUploadRingOffset;
     }
-    recordCommand(impl_->stats);
+    webgpuNativeCommandsRecordCommand(impl_->stats);
     if (impl_->stats) {
         ++impl_->stats->nativePushConstantUploadRingWriteCount;
         impl_->stats->nativePushConstantUploadRingByteCount += sizeBytes;
@@ -4468,10 +3322,10 @@ bool WebGpuNativeCommandPayload::recordDispatch(std::uint32_t groupCountX,
     std::uint32_t groupCountZ,
     std::pmr::string& diagnostics)
 {
-    if (impl_ && impl_->prototypeBatch && impl_->prototypeBatch->capturing()) {
-        auto& b = *impl_->prototypeBatch;
+    if (impl_ && impl_->commandBatch && impl_->commandBatch->capturing()) {
+        auto& b = *impl_->commandBatch;
         return b.capture(
-            WebGpuPrototypeBatch::Op::Dispatch,
+            WebGpuCommandBatch::Op::Dispatch,
             [&](auto& r) {
                 r.args = {groupCountX, groupCountY, groupCountZ, 0};
                 return true;
@@ -4479,11 +3333,7 @@ bool WebGpuNativeCommandPayload::recordDispatch(std::uint32_t groupCountX,
             diagnostics);
     }
 
-    if (impl_ && impl_->conformanceClear
-        && !impl_->conformanceClear->dispatch(groupCountX, groupCountY, groupCountZ, diagnostics))
-        return false;
-    if (const auto* id =
-            impl_ && impl_->conformanceClear ? nullptr : restrictedRecordingDiagnostic()) {
+    if (const auto* id = restrictedRecordingDiagnostic()) {
         diagnostics = id;
         return {};
     }
@@ -4497,7 +3347,7 @@ bool WebGpuNativeCommandPayload::recordDispatch(std::uint32_t groupCountX,
     }
     wgpuComputePassEncoderDispatchWorkgroups(
         impl_->computePass, groupCountX, groupCountY, groupCountZ);
-    recordCommand(impl_->stats);
+    webgpuNativeCommandsRecordCommand(impl_->stats);
     if (impl_->stats) {
         ++impl_->stats->nativeDispatchRecordCount;
     }
@@ -4531,7 +3381,7 @@ bool WebGpuNativeCommandPayload::recordDispatchIndirect(
     }
     wgpuComputePassEncoderDispatchWorkgroupsIndirect(
         impl_->computePass, indirectBuffer.buffer, indirectOffset);
-    recordCommand(impl_->stats);
+    webgpuNativeCommandsRecordCommand(impl_->stats);
     if (impl_->stats) {
         ++impl_->stats->nativeDispatchIndirectRecordCount;
     }
@@ -4546,21 +3396,17 @@ bool WebGpuNativeCommandPayload::recordDispatchIndirect(
 
 bool WebGpuNativeCommandPayload::recordComputePassEnd(std::pmr::string& diagnostics)
 {
-    if (impl_ && impl_->prototypeBatch && impl_->prototypeBatch->capturing()) {
-        auto& b = *impl_->prototypeBatch;
+    if (impl_ && impl_->commandBatch && impl_->commandBatch->capturing()) {
+        auto& b = *impl_->commandBatch;
         return b.capture(
-            WebGpuPrototypeBatch::Op::ComputeEnd,
+            WebGpuCommandBatch::Op::ComputeEnd,
             [&](auto& r) {
                 return true;
             },
             diagnostics);
     }
 
-    if (impl_ && impl_->conformanceClear
-        && !impl_->conformanceClear->computePass(false, diagnostics))
-        return false;
-    if (const auto* id =
-            impl_ && impl_->conformanceClear ? nullptr : restrictedRecordingDiagnostic()) {
+    if (const auto* id = restrictedRecordingDiagnostic()) {
         diagnostics = id;
         return {};
     }
@@ -4571,7 +3417,7 @@ bool WebGpuNativeCommandPayload::recordComputePassEnd(std::pmr::string& diagnost
     }
     wgpuComputePassEncoderEnd(impl_->computePass);
     releaseComputePass(impl_->computePass);
-    recordCommand(impl_->stats);
+    webgpuNativeCommandsRecordCommand(impl_->stats);
     if (impl_->stats) {
         ++impl_->stats->nativeComputePassEndRecordCount;
     }
@@ -4584,12 +3430,9 @@ bool WebGpuNativeCommandPayload::recordComputePassEnd(std::pmr::string& diagnost
 
 bool WebGpuNativeCommandPayload::finish(std::pmr::string& diagnostics)
 {
-    if (impl_ && impl_->prototypeBatch && !impl_->prototypeBatch->replaying())
-        return impl_->prototypeBatch->replay(*this, diagnostics);
-    if (impl_ && impl_->conformanceClear && !impl_->conformanceClear->finish(diagnostics))
-        return false;
-    if (const auto* id =
-            impl_ && impl_->conformanceClear ? nullptr : preparedRecordingDiagnostic()) {
+    if (impl_ && impl_->commandBatch && !impl_->commandBatch->replaying())
+        return impl_->commandBatch->replay(*this, diagnostics);
+    if (const auto* id = preparedRecordingDiagnostic()) {
         diagnostics = id;
         return false;
     }
@@ -4657,42 +3500,6 @@ bool WebGpuNativeCommandPayload::finish(std::pmr::string& diagnostics)
     }
     if (impl_->finished) {
         return true;
-    }
-    if (impl_->producerCompletion) {
-        const auto* retention =
-            impl_->producerCompletion->owner->retained.get(impl_->producerCompletion->ticket);
-        if (!retention) {
-            diagnostics = "RHI-WEBGPU-PRODUCER-COMPLETION-CLOSED";
-            return false;
-        }
-        for (const auto& processor : retention->processors)
-            if (processor.consumerRequired) {
-                if (!processor.consumerDrawRecorded) {
-                    diagnostics = "RHI-WEBGPU-INDIRECT-PROCESSOR-CONSUMER-DRAW-MISSING";
-                    return false;
-                }
-                const auto& desc = processor.payload->intent().desc();
-                const auto latch =
-                    webGpuNativePayloadFor(*desc.consumerSnapshot->faultLatchBuffer());
-                const auto readback = std::find_if(impl_->pendingBindlessFaultReadbacks.begin(),
-                    impl_->pendingBindlessFaultReadbacks.end(),
-                    [&](const auto& pending) {
-                        return pending.latch == latch && pending.result
-                            && pending.snapshotGeneration == desc.consumerGeneration;
-                    });
-                if (readback == impl_->pendingBindlessFaultReadbacks.end()) {
-                    diagnostics = "RHI-WEBGPU-INDIRECT-PROCESSOR-CONSUMER-FAULT-MISSING";
-                    return false;
-                }
-            }
-    }
-    if (!impl_->leasedBindlessFaultLatches.empty()) {
-        diagnostics = "RHI-WEBGPU-BINDLESS-FAULT-LEASE-READBACK-REQUIRED";
-        return false;
-    }
-    if (impl_->retainedBindlessFaultLatches.size() != impl_->pendingBindlessFaultReadbacks.size()) {
-        diagnostics = "RHI-WEBGPU-BINDLESS-FAULT-READBACK-REQUIRED";
-        return false;
     }
     if (impl_->timingQuerySet) {
         if (!impl_->timingResolveBuffer || !impl_->timingReadbackBuffer
@@ -4828,10 +3635,9 @@ bool WebGpuNativeCommandPayload::finished() const
 void WebGpuNativeCommandPayload::retainTextureForSubmission(
     std::shared_ptr<WebGpuNativeTexturePayload> texture)
 {
-    if (impl_ && impl_->prototypeBatch && impl_->prototypeBatch->capturing())
+    if (impl_ && impl_->commandBatch && impl_->commandBatch->capturing())
         return; // Frozen records retain exact owners.
-    if (impl_ && impl_->conformanceClear ? impl_->conformanceClear->failure_
-                                         : restrictedRecordingDiagnostic()) {
+    if (restrictedRecordingDiagnostic()) {
         if (impl_)
             impl_->ordinaryUnsupported = true;
         return;
@@ -5007,26 +3813,11 @@ std::shared_ptr<WebGpuNativeCommandPayload> createWebGpuNativeCommandPayload(
     std::uint32_t pushConstantUploadRingByteCapacity,
     std::uint32_t pushConstantMaxBindingSize,
     std::uint32_t pushConstantOffsetAlignment,
-    std::uint64_t pushConstantSubmissionSerial,
     std::shared_ptr<WebGpuNativeCommandStats> stats,
     bool enableTimestampQueries,
-    std::pmr::string& diagnostics,
-    std::uint32_t maxBindlessFaultReadbacks,
-    std::uint32_t maxBindlessPipelines,
-    std::uint32_t maxPreparedZeroBaseProducers,
-    std::shared_ptr<WebGpuProducerCompletionOwner> producerCompletionOwner,
-    std::uint32_t maxRetainedBindlessSnapshots)
+    std::pmr::string& diagnostics)
 {
 #if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
-    if (maxPreparedZeroBaseProducers > maxBindlessFaultReadbacks) {
-        diagnostics = "RHI-WEBGPU-ZERO-BASE-PRODUCER-FAULT-BUDGET";
-        return {};
-    }
-    if (maxPreparedZeroBaseProducers
-        && (!producerCompletionOwner || !producerCompletionOwner->retained.accepting())) {
-        diagnostics = "RHI-WEBGPU-PRODUCER-COMPLETION-OWNER-MISSING-OR-CLOSED";
-        return {};
-    }
     if (!browserWebGpuEnvironmentAvailable()) {
         diagnostics = "WebGPU RHI native command payload requires browser WebGPU";
         return nullptr;
@@ -5055,10 +3846,6 @@ std::shared_ptr<WebGpuNativeCommandPayload> createWebGpuNativeCommandPayload(
     if (!device) {
         diagnostics = "WebGPU RHI native command payload requires device and upload ring";
         return nullptr;
-    }
-    if (maxPreparedZeroBaseProducers && producerCompletionOwner->device != device) {
-        diagnostics = "RHI-WEBGPU-PRODUCER-COMPLETION-DEVICE-MISMATCH";
-        return {};
     }
     auto* queue = wgpuDeviceGetQueue(device);
     impl->queue = queue;
@@ -5094,45 +3881,8 @@ std::shared_ptr<WebGpuNativeCommandPayload> createWebGpuNativeCommandPayload(
         impl->pushConstantDynamicBindingSize =
             std::min(pushConstantMaxBindingSize, rhi::kL2AtomicPushConstantLimitBytes);
         impl->pushConstantOffsetAlignment = pushConstantOffsetAlignment;
-        impl->pushConstantSubmissionSerial = pushConstantSubmissionSerial;
-        impl->retainedBindlessFaultLatches.reserve(maxBindlessFaultReadbacks);
-        impl->leasedBindlessFaultLatches.reserve(maxBindlessFaultReadbacks);
-        impl->pendingBindlessFaultReadbacks.reserve(maxBindlessFaultReadbacks);
-        impl->preparedBindlessFaultReadbacks.reserve(maxBindlessFaultReadbacks);
-        for (std::uint32_t slot = 0u; slot < maxBindlessFaultReadbacks; ++slot) {
-            auto callback = core::makeUnique<WebGpuBindlessFaultReadbackCallbackState>();
-            callback->result = core::makeShared<WebGpuRhiBindlessFaultReadback>();
-            auto readbackDesc = WGPU_BUFFER_DESCRIPTOR_INIT;
-            readbackDesc.label = webGpuNativeStringView("RHI WebGPU cold bindless fault readback");
-            readbackDesc.size = sizeof(std::uint32_t);
-            readbackDesc.usage = WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead;
-            callback->destination = wgpuDeviceCreateBuffer(device, &readbackDesc);
-            if (!callback->destination) {
-                diagnostics = "RHI-WEBGPU-BINDLESS-FAULT-READBACK-CREATION-FAILED";
-                return {};
-            }
-            impl->preparedBindlessFaultReadbacks.push_back(std::move(callback));
-        }
-        impl->bindlessFaultOutcomes.reserve(maxBindlessFaultReadbacks);
-        impl->retainedBindlessSnapshots.reserve(maxRetainedBindlessSnapshots);
-        impl->retainedBindlessPipelines.reserve(maxBindlessPipelines);
-        impl->processorFaultOutcomes.reserve(maxPreparedZeroBaseProducers);
-        if (maxPreparedZeroBaseProducers) {
-            auto retention = core::makeUnique<WebGpuZeroBaseProducerRetention>();
-            retention->producers.reserve(maxPreparedZeroBaseProducers);
-            retention->processors.reserve(maxPreparedZeroBaseProducers);
-            auto completion = core::makeUnique<WebGpuProducerCompletionCallback>();
-            completion->owner = std::move(producerCompletionOwner);
-            completion->ticket = completion->owner->retained.reserve(retention);
-            if (!completion->ticket) {
-                diagnostics = "RHI-WEBGPU-PRODUCER-COMPLETION-CAPACITY";
-                return {};
-            }
-            impl->producerCompletion = std::move(completion);
-        }
         if (impl->stats) {
             impl->stats->pushConstantBudgetByteCapacity = pushConstantUploadRingByteCapacity;
-            impl->stats->pushConstantSubmissionSerial = pushConstantSubmissionSerial;
         }
         if (enableTimestampQueries && webGpuNativeTimestampQuerySupported()) {
             auto queryDesc = WGPU_QUERY_SET_DESCRIPTOR_INIT;
@@ -5174,13 +3924,7 @@ std::shared_ptr<WebGpuNativeCommandPayload> createWebGpuNativeCommandPayload(
     (void)pushConstantUploadRingByteCapacity;
     (void)pushConstantMaxBindingSize;
     (void)pushConstantOffsetAlignment;
-    (void)pushConstantSubmissionSerial;
     (void)stats;
-    (void)maxBindlessFaultReadbacks;
-    (void)maxBindlessPipelines;
-    (void)maxPreparedZeroBaseProducers;
-    (void)producerCompletionOwner;
-    (void)maxRetainedBindlessSnapshots;
     diagnostics = "WebGPU RHI native commands require an Emscripten WebGPU build";
     return nullptr;
 #endif
@@ -5191,6 +3935,2087 @@ bool webGpuOrdinaryCompletionOwnerClosed(
 {
     const auto owner = original.lock();
     return !owner || owner->retained.closed();
+}
+
+} // namespace arp::rhi_webgpu
+
+// Webgpu command batch
+namespace arp::rhi_webgpu {
+
+rhi::GpuCompletionObservation WebGpuCommandBatch::Completion::poll() const noexcept
+{
+    if (nativeSuccess)
+        return {rhi::GpuCompletionState::Completed, rhi::Status::success()};
+    if (terminal)
+        return {rhi::GpuCompletionState::Failed, rhi::Status::failure(diagnostic)};
+    return {};
+}
+
+rhi::Status WebGpuCommandBatch::Completion::wait() const
+{
+    if (!accepted && !terminal)
+        return rhi::Status::failure("RHI-PROTOTYPE-BATCH-NOT-SUBMITTED");
+    while (!terminal) {
+#if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
+        emscripten_sleep(0);
+#else
+        return rhi::Status::failure("RHI-PROTOTYPE-BATCH-NATIVE-UNAVAILABLE");
+#endif
+    }
+    return poll().status;
+}
+
+WebGpuCommandBatch::WebGpuCommandBatch(rhi::PrototypeCommandBatchBudget budget,
+    std::shared_ptr<core::CpuMemoryQuota> quota,
+    std::shared_ptr<WebGpuRhiResourceRegistry> registry)
+    : WebGpuCommandBatch(Configuration{rhi::semantics::PrototypeCommandBatchBarrierLowering::domain(
+                                           budget.contractVersion),
+                             false,
+                             budget.contractVersion == 5u,
+                             budget.contractVersion,
+                             budget.maxCommands,
+                             budget.maxCpuBytes,
+                             budget.maxRetainedGpuBytes,
+                             UINT64_MAX,
+                             budget.timeoutNanoseconds},
+          std::move(quota),
+          std::move(registry))
+{}
+
+WebGpuCommandBatch::WebGpuCommandBatch(rhi::OwnedGraphicsCommandBatchBudget budget,
+    std::shared_ptr<core::CpuMemoryQuota> quota,
+    std::shared_ptr<WebGpuRhiResourceRegistry> registry)
+    : WebGpuCommandBatch(Configuration{Domain::Graphics,
+                             true,
+                             true,
+                             0u,
+                             budget.maxCommands,
+                             budget.maxCpuBytes,
+                             budget.maxRetainedResourceBytes,
+                             budget.maxResourceReferences,
+                             0u},
+          std::move(quota),
+          std::move(registry))
+{
+    if (const auto* id = rhi::OwnedGraphicsCommandBatchContract::validate(budget))
+        failure_ = id;
+}
+
+WebGpuCommandBatch::WebGpuCommandBatch(rhi::OwnedTransferCommandBatchBudget b,
+    std::shared_ptr<core::CpuMemoryQuota> q,
+    std::shared_ptr<WebGpuRhiResourceRegistry> registry)
+    : WebGpuCommandBatch(Configuration{b.domain == rhi::OwnedTransferBatchDomain::BufferCopy
+                                 ? Domain::BufferTransfer
+                                 : Domain::TextureUpload,
+                             true,
+                             true,
+                             0u,
+                             b.maxCommands,
+                             b.maxCpuBytes,
+                             b.maxRetainedResourceBytes,
+                             b.maxResourceReferences,
+                             0u},
+          std::move(q),
+          std::move(registry))
+{
+    if (const auto* id = rhi::OwnedTransferCommandBatchContract::validate(b))
+        failure_ = id;
+}
+
+WebGpuCommandBatch::WebGpuCommandBatch(Configuration config,
+    std::shared_ptr<core::CpuMemoryQuota> quota,
+    std::shared_ptr<WebGpuRhiResourceRegistry> registry)
+    : config_(config), quota_(std::move(quota)), registry_(std::move(registry)),
+      records_(config.maxCommands), completion_(core::makeShared<Completion>())
+{
+    if (domain() == Domain::Graphics) {
+        vertexRecords_.reserve(config.maxCommands);
+        rhi::CommandRetentionBudget retention;
+        retention.optIn = true;
+        retention.maxResourceOwners = config.maxCommands;
+        retention.maxCpuMetadataBytes = config.maxCpuBytes;
+        indexRetention_ =
+            rhi::common::CommandRetentionStorage::prepare(retention, quota_, failure_);
+    }
+    for (auto& listener : listeners_)
+        listener.owner = this;
+}
+
+bool WebGpuCommandBatch::fixedStorageFits(std::uint32_t commands, std::uint64_t cpuBytes) noexcept
+{
+    return commands <= cpuBytes / (sizeof(Record) + sizeof(VertexBinding))
+        && commands
+        <= std::numeric_limits<std::size_t>::max() / (sizeof(Record) + sizeof(VertexBinding))
+        && commands
+        <= std::numeric_limits<std::ptrdiff_t>::max() / (sizeof(Record) + sizeof(VertexBinding));
+}
+
+WebGpuCommandBatch::~WebGpuCommandBatch()
+{
+    if (!completion_->terminal) {
+        completion_->terminal = true;
+        completion_->diagnostic = "RHI-PROTOTYPE-BATCH-DISCARDED";
+    }
+    for (auto& listener : listeners_)
+        Receipt::release(listener.receipt);
+    if (lossRegistration_) {
+        detachWebGpuNativeDeviceLossRegistration(lossRegistration_);
+        releaseWebGpuNativeDeviceLossRegistration(lossRegistration_);
+    }
+    if (scopeClaimed_)
+        Receipt::releaseScopeTransaction(device_, this);
+}
+
+bool WebGpuCommandBatch::reject(const char* id, core::pmr::String& message)
+{
+    message = latch(id);
+    completion_->terminal = true;
+    completion_->diagnostic = failure_;
+    return false;
+}
+
+bool WebGpuCommandBatch::textureLeaseValid(
+    const std::shared_ptr<WebGpuNativeTexturePayload>& texture) noexcept
+{
+#if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
+    return !texture || !texture->browserSurfaceTexture
+        || (texture->acquiredImageValid
+            && webGpuNativeExecutionTurnMatches(texture->acquiredExecutionTurn));
+#else
+    (void)texture;
+    return true; // no native image exists on this host; execution remains closed
+#endif
+}
+
+bool WebGpuCommandBatch::validateLeases(core::pmr::String& message)
+{
+    if (indexRetention_)
+        if (const auto* id = indexRetention_->validateIndexContents())
+            return reject(id, message);
+    for (const auto& r : records_.values()) {
+        if (r.copy
+            && (!r.copy->source.matches() || !r.copy->destination.matches()
+                || (r.copy->destination.writeSeal
+                    && r.copy->destination.writeSeal->transferWritesSealed())))
+            return reject("RHI-PROTOTYPE-BATCH-COPY-IDENTITY-OR-SEAL", message);
+        if (r.upload && !r.upload->destination.matches())
+            return reject("RHI-PROTOTYPE-TEXTURE-UPLOAD-IDENTITY", message);
+        if (r.indexContent)
+            if (const auto* id = WebGpuOriginalGeometryContent::validateOriginal(r.indexContent))
+                return reject(id, message);
+        if (!textureLeaseValid(r.texture))
+            return reject("RHI-PROTOTYPE-BATCH-ACQUIRED-IMAGE-EXPIRED", message);
+        for (const auto& texture : r.colors)
+            if (!textureLeaseValid(texture))
+                return reject("RHI-PROTOTYPE-BATCH-ACQUIRED-IMAGE-EXPIRED", message);
+        for (const auto& texture : r.resolves)
+            if (!textureLeaseValid(texture))
+                return reject("RHI-PROTOTYPE-BATCH-ACQUIRED-IMAGE-EXPIRED", message);
+        if (r.descriptors)
+            for (const auto& binding : r.descriptors->bindingPayloads())
+                if (binding.textureView && !textureLeaseValid(binding.textureView->parentTexture))
+                    return reject("RHI-PROTOTYPE-BATCH-ACQUIRED-IMAGE-EXPIRED", message);
+    }
+    return true;
+}
+
+bool WebGpuCommandBatch::charge(std::uint64_t bytes, core::pmr::String& message)
+{
+    if (bytes > config_.maxRetainedBytes - gpuBytes_)
+        return reject(
+            owned() ? "RHI-OWNED-BATCH-RESOURCE-BYTES" : "RHI-PROTOTYPE-BATCH-GPU-BUDGET", message);
+    if (references_ == config_.maxReferences)
+        return reject("RHI-OWNED-BATCH-RESOURCE-REFERENCES", message);
+    ++references_;
+    gpuBytes_ += bytes;
+    return true;
+}
+
+bool WebGpuCommandBatch::resource(Record& r,
+    rhi::GpuResourceId id,
+    const void* original,
+    bool texture,
+    core::pmr::String& message)
+{
+    auto found = registry_ ? registry_->find(id) : std::nullopt;
+    if (!found
+        || (texture ? found->texture.get() : static_cast<const void*>(found->buffer.get()))
+            != original)
+        return reject("RHI-PROTOTYPE-BATCH-ORIGINAL-RESOURCE", message);
+#if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
+    if (!found->registeredNativeDevice
+        || found->registeredNativeDevice != reinterpret_cast<std::uintptr_t>(device_))
+        return reject("RHI-PROTOTYPE-BATCH-RESOURCE-DEVICE", message);
+#endif
+    const bool alreadyRetained = !owned() && domain() == Domain::TextureUpload && texture
+        && records_.findIf([&](const Record& prior) {
+               return prior.texture == found->texture;
+           });
+    if (!alreadyRetained && !charge(found->allocationBytes, message))
+        return false;
+    if (texture) {
+        r.texture = found->texture;
+        if (!r.texture || !r.texture->sharedOwnerMatches(r.texture))
+            return reject("RHI-PROTOTYPE-BATCH-ORIGINAL-RESOURCE", message);
+        if (!textureLeaseValid(r.texture))
+            return reject("RHI-PROTOTYPE-BATCH-ACQUIRED-IMAGE-EXPIRED", message);
+        if (const auto* error = r.texture->contentAccessPolicy().ordinaryAccessDiagnostic())
+            return reject(error, message);
+    } else {
+        r.buffer = found->buffer;
+        if (!r.buffer || !r.buffer->sharedOwnerMatches(r.buffer))
+            return reject("RHI-PROTOTYPE-BATCH-ORIGINAL-RESOURCE", message);
+    }
+    return true;
+}
+
+bool WebGpuCommandBatch::copy(const WebGpuNativeBufferPayload& source,
+    const WebGpuNativeBufferPayload& destination,
+    const rhi::BufferCopyDesc& desc,
+    core::pmr::String& message)
+{
+    if (domain() != Domain::BufferTransfer)
+        return reject("RHI-PROTOTYPE-BATCH-TRANSFER-VERSION", message);
+    return capture(
+        Op::BufferCopy,
+        [&](Record& record) {
+            const auto s = registry_ ? registry_->find(desc.sourceBuffer) : std::nullopt;
+            const auto d = registry_ ? registry_->find(desc.destinationBuffer) : std::nullopt;
+            if (!s || !d || s->buffer.get() != &source || d->buffer.get() != &destination)
+                return reject("RHI-PROTOTYPE-BATCH-ORIGINAL-RESOURCE", message);
+            record.copy = core::makeUnique<BufferCopy>();
+            auto& copy = *record.copy;
+            copy.desc = desc;
+            const char* id = copy.source.capture(desc.sourceBuffer, *s);
+            if (!id)
+                id = copy.destination.capture(desc.destinationBuffer, *d);
+            if (!id)
+                id = WebGpuTransferCopyValidation::validate(copy.source, copy.destination, desc);
+            if (id)
+                return reject(id, message);
+            if (copy.destination.writeSeal && copy.destination.writeSeal->transferWritesSealed())
+                return reject("RHI-BUFFER-GPU-WRITES-SEALED", message);
+            Record destinationOwner{Op::BufferCopy};
+            return resource(record, desc.sourceBuffer, &source, false, message)
+                && resource(destinationOwner, desc.destinationBuffer, &destination, false, message);
+        },
+        message);
+}
+
+bool WebGpuCommandBatch::upload(const WebGpuNativeTexturePayload& destination,
+    const rhi::UploadTextureDesc& desc,
+    std::shared_ptr<WebGpuRhiStagingUploadPool> pool,
+    core::pmr::String& message)
+{
+    if (domain() != Domain::TextureUpload || !pool)
+        return reject("RHI-PROTOTYPE-TEXTURE-UPLOAD-DOMAIN", message);
+    return capture(
+        Op::TextureUpload,
+        [&](Record& record) {
+            const auto found = registry_ ? registry_->find(desc.destinationTexture) : std::nullopt;
+            if (!found || found->texture.get() != &destination)
+                return reject("RHI-PROTOTYPE-BATCH-ORIGINAL-RESOURCE", message);
+            rhi::semantics::TextureRegionUploadContract::Input uploadInput;
+            uploadInput.extent = desc.extent;
+            uploadInput.destinationOffset = desc.destinationOffset;
+            uploadInput.format = desc.format;
+            uploadInput.subresources = desc.subresources;
+            uploadInput.bytesPerRow = desc.bytesPerRow;
+            uploadInput.rowsPerImage = desc.rowsPerImage;
+            uploadInput.mipLevel = desc.mipLevel;
+            uploadInput.arrayLayer = desc.arrayLayer;
+            uploadInput.pixelDataSize = desc.pixelDataSize;
+            uploadInput.stagingIntent = desc.stagingIntent;
+            uploadInput.backendOwnedStaging = desc.backendOwnedStaging;
+            uploadInput.hasPixelData = desc.pixelData != nullptr;
+            uploadInput.hasMipLayouts = !desc.mipLayouts.empty();
+            if (const auto* id = (owned() ? rhi::semantics::TextureRegionUploadContract::inspect(
+                                                found->textureDesc, uploadInput)
+                                          : rhi::semantics::PrototypeTextureUploadContract::inspect(
+                                                found->textureDesc, uploadInput)))
+                return reject(id, message);
+            record.upload = core::makeUnique<TextureUpload>();
+            auto& upload = *record.upload;
+            if (const auto* id = upload.destination.capture(desc.destinationTexture, *found))
+                return reject(id, message);
+            if (!resource(record, desc.destinationTexture, &destination, true, message)
+                || !charge(desc.pixelDataSize, message))
+                return false;
+            upload.desc = desc;
+            upload.desc.pixelData = nullptr;
+            upload.pool = std::move(pool);
+            const auto* bytes = static_cast<const std::uint8_t*>(desc.pixelData);
+            record.bytes.assign(bytes, bytes + desc.pixelDataSize);
+            return true;
+        },
+        message);
+}
+
+bool WebGpuCommandBatch::geometry(Record& record,
+    rhi::GpuResourceId id,
+    const WebGpuNativeBufferPayload& buffer,
+    bool index,
+    core::pmr::String& message)
+{
+    if (domain() != Domain::Graphics)
+        return reject("RHI-PROTOTYPE-BATCH-GEOMETRY-VERSION", message);
+    const auto found = registry_ ? registry_->find(id) : std::nullopt;
+    const auto usage = index ? rhi::ResourceUsage::IndexBuffer : rhi::ResourceUsage::VertexBuffer;
+    if (!found || (found->bufferUsage & usage) != usage || record.offsetBytes % 4
+        || record.offsetBytes >= found->bufferDesc.sizeBytes)
+        return reject("RHI-PROTOTYPE-BATCH-GEOMETRY-BINDING", message);
+    record.barrier.resource = id;
+    if (!resource(record, id, &buffer, false, message))
+        return false;
+    if (index)
+        record.indexContent = WebGpuOriginalGeometryContent::forPayload(record.buffer);
+    return true;
+}
+
+bool WebGpuCommandBatch::append(Record&& r, core::pmr::String& message)
+{
+    if (failure_ || !capturing() || !records_.canAppend())
+        return reject("RHI-PROTOTYPE-BATCH-COMMAND-CAPACITY-OR-STATE", message);
+    if (domain() == Domain::BufferTransfer && r.op != Op::BufferCopy && r.op != Op::BufferBarrier
+        && r.op != Op::BufferMemory && r.op != Op::PushDebug && r.op != Op::PopDebug
+        && r.op != Op::Marker)
+        return reject("RHI-PROTOTYPE-BATCH-TRANSFER-DOMAIN", message);
+    if (domain() == Domain::TextureUpload && r.op != Op::TextureUpload && r.op != Op::TextureBarrier
+        && r.op != Op::TextureMemory && r.op != Op::PushDebug && r.op != Op::PopDebug
+        && r.op != Op::Marker)
+        return reject("RHI-PROTOTYPE-TEXTURE-UPLOAD-DOMAIN", message);
+    switch (r.op) {
+    case Op::TextureUpload:
+        if (domain() != Domain::TextureUpload || pass_ != Pass::None || !r.upload)
+            return reject("RHI-PROTOTYPE-TEXTURE-UPLOAD-DOMAIN", message);
+        break;
+    case Op::BufferCopy:
+        if (domain() != Domain::BufferTransfer || pass_ != Pass::None || !r.copy)
+            return reject("RHI-PROTOTYPE-BATCH-TRANSFER-DOMAIN", message);
+        break;
+    case Op::RenderBegin:
+        if (const auto* id =
+                (owned() ? rhi::semantics::CommandBatchPassContract::validate(r.render)
+                         : rhi::semantics::PrototypeCommandBatchPassContract::validate(r.render)))
+            return reject(id, message);
+        [[fallthrough]];
+    case Op::ComputeBegin:
+        if (pass_ != Pass::None)
+            return reject("RHI-PROTOTYPE-BATCH-PASS-ORDER", message);
+        pass_ = r.op == Op::RenderBegin ? Pass::Render : Pass::Compute;
+        if (r.op == Op::RenderBegin)
+            renderBeginIndex_ = records_.values().size();
+        pipelineBound_ = false;
+        remainingIndices_ = 0;
+        break;
+    case Op::RenderEnd:
+    case Op::ComputeEnd:
+        if (pass_ != (r.op == Op::RenderEnd ? Pass::Render : Pass::Compute))
+            return reject("RHI-PROTOTYPE-BATCH-PASS-ORDER", message);
+        pass_ = Pass::None;
+        pipelineBound_ = false;
+        remainingIndices_ = 0;
+        break;
+    case Op::GraphicsPipeline:
+    case Op::ComputePipeline:
+        if (pass_ != (r.op == Op::GraphicsPipeline ? Pass::Render : Pass::Compute)
+            || (r.op == Op::GraphicsPipeline && !r.graphics)
+            || (r.op == Op::ComputePipeline && !r.pipeline)
+            || (r.graphics && !r.graphics->sharedOwnerMatches(r.graphics))
+            || (r.pipeline && !r.pipeline->sharedOwnerMatches(r.pipeline)))
+            return reject("RHI-PROTOTYPE-BATCH-PIPELINE-OWNER-OR-ORDER", message);
+        if (r.op == Op::GraphicsPipeline) {
+            const auto& pass = records_.values()[renderBeginIndex_];
+            const auto& pipeline = *r.graphics;
+            if (pipeline.colorFormats.size() != pass.colors.size()
+                || pipeline.depthStencilFormat
+                    != (pass.texture ? pass.texture->rhiFormat : rhi::TextureFormat::Unknown)
+                || (pass.texture && pipeline.sampleCount != pass.texture->sampleCount))
+                return reject("RHI-WEBGPU-PIPELINE-RENDER-PASS-ATTACHMENT-MISMATCH", message);
+            for (std::size_t i = 0u; i < pass.colors.size(); ++i)
+                if (!pass.colors[i] || pipeline.colorFormats[i] != pass.colors[i]->rhiFormat
+                    || pipeline.sampleCount != pass.colors[i]->sampleCount)
+                    return reject("RHI-WEBGPU-PIPELINE-RENDER-PASS-ATTACHMENT-MISMATCH", message);
+        }
+        if (owned() && !charge(0u, message))
+            return false;
+        pipelineBound_ = true;
+        break;
+    case Op::RenderDescriptors:
+    case Op::ComputeDescriptors:
+        if (!pipelineBound_ || !r.descriptors || r.descriptors->tableBacked
+            || !r.descriptors->sharedOwnerMatches(r.descriptors)
+            || pass_ != (r.op == Op::RenderDescriptors ? Pass::Render : Pass::Compute))
+            return reject("RHI-PROTOTYPE-BATCH-DESCRIPTOR-OWNER-OR-ORDER", message);
+        if (owned() && !charge(0u, message))
+            return false;
+        if (const auto* error = r.descriptors->ordinaryTextureAccessDiagnostic())
+            return reject(error, message);
+        for (const auto& binding : r.descriptors->bindingPayloads()) {
+            if (binding.textureView && !textureLeaseValid(binding.textureView->parentTexture))
+                return reject("RHI-PROTOTYPE-BATCH-ACQUIRED-IMAGE-EXPIRED", message);
+            auto found = registry_->find(binding.write.resource);
+            if (!found || (binding.buffer && found->buffer != binding.buffer)
+                || (binding.textureView && found->textureView != binding.textureView)
+                || (binding.sampler && found->sampler != binding.sampler))
+                return reject("RHI-PROTOTYPE-BATCH-DESCRIPTOR-RESOURCE", message);
+#if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
+            if (!found->registeredNativeDevice
+                || found->registeredNativeDevice != reinterpret_cast<std::uintptr_t>(device_))
+                return reject("RHI-PROTOTYPE-BATCH-RESOURCE-DEVICE", message);
+#endif
+            if (!charge(found->allocationBytes, message))
+                return false;
+        }
+        break;
+    case Op::BufferBarrier:
+    case Op::TextureBarrier:
+        if (const auto* id = transitionDiagnostic(r.barrier, r.op == Op::TextureBarrier))
+            return reject(id, message);
+        if (pass_ != Pass::None)
+            return reject("RHI-PROTOTYPE-BATCH-BARRIER-IN-PASS", message);
+        break;
+    case Op::BufferMemory:
+    case Op::TextureMemory:
+        if (const auto* id = memoryDiagnostic(r.memory, r.memoryState, r.op == Op::TextureMemory))
+            return reject(id, message);
+        if (pass_ != Pass::None)
+            return reject("RHI-PROTOTYPE-BATCH-BARRIER-IN-PASS", message);
+        break;
+    case Op::VertexBuffer:
+    case Op::IndexBuffer:
+        if (domain() != Domain::Graphics || pass_ != Pass::Render || !r.buffer
+            || r.offsetBytes >= r.buffer->sizeBytes || r.offsetBytes % 4)
+            return reject("RHI-PROTOTYPE-BATCH-GEOMETRY-BINDING", message);
+        if (r.op == Op::IndexBuffer) {
+            if (r.indexFormat != rhi::IndexFormat::Uint16
+                && r.indexFormat != rhi::IndexFormat::Uint32)
+                return reject("RHI-PROTOTYPE-BATCH-INDEX-FORMAT", message);
+            remainingIndices_ = (r.buffer->sizeBytes - r.offsetBytes)
+                / (r.indexFormat == rhi::IndexFormat::Uint16 ? 2 : 4);
+        }
+        break;
+    case Op::DrawIndexed:
+        if (domain() != Domain::Graphics || !pipelineBound_ || pass_ != Pass::Render || !r.args[0]
+            || !r.args[1] || r.args[2] > remainingIndices_
+            || r.args[0] > remainingIndices_ - r.args[2])
+            return reject("RHI-PROTOTYPE-BATCH-INDEX-RANGE-OR-ORDER", message);
+        break;
+    case Op::Draw:
+    case Op::Dispatch:
+        if (!pipelineBound_ || pass_ != (r.op == Op::Draw ? Pass::Render : Pass::Compute))
+            return reject("RHI-PROTOTYPE-BATCH-WORK-ORDER", message);
+        break;
+    case Op::Viewport:
+    case Op::Scissor:
+        if (pass_ != Pass::Render)
+            return reject("RHI-PROTOTYPE-BATCH-RASTER-ORDER", message);
+        break;
+    case Op::Push:
+        if (!pipelineBound_ || pass_ == Pass::None)
+            return reject("RHI-PROTOTYPE-BATCH-PUSH-ORDER", message);
+        break;
+    case Op::PushDebug:
+        ++debugDepth_;
+        break;
+    case Op::PopDebug:
+        if (!debugDepth_)
+            return reject("RHI-PROTOTYPE-BATCH-DEBUG-ORDER", message);
+        --debugDepth_;
+        break;
+    case Op::Marker:
+        break;
+    }
+    if (r.op == Op::Draw || r.op == Op::DrawIndexed) {
+        const auto& records = records_.values();
+        const auto* pipeline = graphicsRecord_ ? records[*graphicsRecord_].graphics.get() : nullptr;
+        if (!pipeline)
+            return reject("RHI-PROTOTYPE-BATCH-WORK-ORDER", message);
+        rhi::IndexInputConsumptionContract::DrawRange fetch;
+        const auto indexed = r.op == Op::DrawIndexed;
+        const Record* index = indexed && indexRecord_ ? &records[*indexRecord_] : nullptr;
+        if (indexed && !pipeline->vertexInputStreams.empty()) {
+            if (index && index->ordinaryIndexContent) {
+                if (const auto* id = index->ordinaryIndexContent->analyze(index->indexFormat,
+                        index->offsetBytes,
+                        r.args[2],
+                        r.args[0],
+                        r.vertexOffset,
+                        fetch,
+                        r.validationMode))
+                    return reject(id, message);
+            } else if (!index || !index->indexContent) {
+                return reject("RHI-WEBGPU-INDEX-CONTENT-SOURCE-MISSING", message);
+            } else if (const auto* id = WebGpuOriginalGeometryContent::analyzeInitializedIndices(
+                           index->indexContent,
+                           index->indexContent->originalLease(),
+                           index->indexFormat,
+                           index->offsetBytes,
+                           r.args[2],
+                           r.args[0],
+                           r.vertexOffset,
+                           fetch))
+                return reject(id, message);
+        }
+        for (const auto& stream : pipeline->vertexInputStreams) {
+            const auto found = std::find_if(
+                vertexRecords_.begin(), vertexRecords_.end(), [&](const auto& binding) {
+                    return binding.slot == stream.slot;
+                });
+            const Record* bound = found == vertexRecords_.end() ? nullptr : &records[found->record];
+            if (!bound)
+                return reject("RHI-VERTEX-INPUT-BINDING-MISSING", message);
+            if (const auto* id = rhi::VertexInputValidation::validateStreamRange(stream,
+                    bound->buffer->sizeBytes,
+                    bound->offsetBytes,
+                    indexed ? fetch.vertexCount : r.args[0],
+                    indexed ? fetch.firstVertex : r.args[2],
+                    r.args[1],
+                    r.args[3]))
+                return reject(id, message);
+        }
+        if (index && index->ordinaryIndexContent) {
+            const auto* id = indexRetention_
+                ? indexRetention_->retainIndexContent(*index->ordinaryIndexContent)
+                : "RHI-INDEX-CONTENT-RETENTION-MISSING";
+            if (id)
+                return reject(id, message);
+        }
+    }
+    const auto op = r.op;
+    const auto slot = r.args[0];
+    const auto index = records_.values().size();
+    if (!records_.append(std::move(r)))
+        return reject("RHI-PROTOTYPE-BATCH-COMMAND-CAPACITY-OR-STATE", message);
+    // Publish binding indices only after the record owns its payload.
+    if (op == Op::RenderBegin || op == Op::RenderEnd) {
+        graphicsRecord_.reset();
+        indexRecord_.reset();
+        vertexRecords_.clear();
+    } else if (op == Op::GraphicsPipeline) {
+        graphicsRecord_ = index;
+    } else if (op == Op::IndexBuffer) {
+        indexRecord_ = index;
+    } else if (op == Op::VertexBuffer) {
+        const auto found =
+            std::find_if(vertexRecords_.begin(), vertexRecords_.end(), [&](const auto& binding) {
+                return binding.slot == slot;
+            });
+        if (found == vertexRecords_.end())
+            vertexRecords_.push_back({slot, index});
+        else
+            found->record = index;
+    }
+    return true;
+}
+
+bool WebGpuCommandBatch::openScopes(
+    WebGpuNativeCommandPayload& command, std::size_t first, core::pmr::String& message)
+{
+#if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
+    device_ = command.impl_->device;
+    queue_ = command.impl_->queue;
+    if (failure_ || !device_ || !queue_ || webGpuNativeDeviceLost()
+        || !Receipt::claimScopeTransaction(device_, this))
+        return reject("RHI-PROTOTYPE-BATCH-NATIVE-SCOPE-UNAVAILABLE", message);
+    scopeClaimed_ = true;
+    for (std::size_t i = first; i < first + WebGpuErrorScopeContract::count; ++i) {
+        auto& l = listeners_[i];
+        auto prepared = Receipt::prepare(device_, queue_, Receipt::Kind::Scope, &l, &completed);
+        l.receipt = prepared.release();
+        if (!l.receipt)
+            return reject("RHI-PROTOTYPE-BATCH-SCOPE-PREPARATION", message);
+    }
+    if (!Receipt::pushScopes(device_)) {
+        nativeUncertain_ = true;
+        return reject("RHI-PROTOTYPE-BATCH-SCOPE-INVOKE-UNCERTAIN", message);
+    }
+    scopesOpen_ = true;
+    return true;
+#else
+    (void)command;
+    (void)first;
+    return reject("RHI-PROTOTYPE-BATCH-NATIVE-UNAVAILABLE", message);
+#endif
+}
+
+bool WebGpuCommandBatch::closeScopes(std::size_t first, core::pmr::String& message)
+{
+    bool success = true;
+    if (scopesOpen_) {
+        for (std::size_t i = first; i < first + WebGpuErrorScopeContract::count; ++i) {
+            if (!Receipt::bind(listeners_[i].receipt)) {
+                listeners_[i].drained = true;
+                nativeUncertain_ = true;
+                success = reject("RHI-PROTOTYPE-BATCH-SCOPE-BIND", message);
+            }
+        }
+        scopesOpen_ = false;
+    }
+    if (scopeClaimed_) {
+        Receipt::releaseScopeTransaction(device_, this);
+        scopeClaimed_ = false;
+    }
+    return success;
+}
+
+bool WebGpuCommandBatch::wait(std::size_t first, std::size_t count, core::pmr::String& message)
+{
+    const auto start = std::chrono::steady_clock::now();
+    while (true) {
+        bool ready = true;
+        for (std::size_t i = first; i < first + count; ++i)
+            ready = ready && listeners_[i].drained;
+        if (ready)
+            return !failure_ || reject(failure_, message);
+        if (webGpuNativeDeviceLost())
+            return reject("RHI-PROTOTYPE-BATCH-DEVICE-LOST", message);
+        if (std::chrono::steady_clock::now() - start
+            >= std::chrono::nanoseconds(config_.timeoutNanoseconds))
+            return reject("RHI-PROTOTYPE-BATCH-DEADLINE", message);
+#if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
+        emscripten_sleep(0);
+#else
+        return reject("RHI-PROTOTYPE-BATCH-NATIVE-UNAVAILABLE", message);
+#endif
+    }
+}
+
+void WebGpuCommandBatch::completed(void* userdata, Receipt::Outcome outcome) noexcept
+{
+    auto& l = *static_cast<Listener*>(userdata);
+    auto& self = *l.owner;
+    const auto lease = self.callbackLease_;
+    const auto kind = &l == &self.listeners_[0] ? Receipt::Kind::Queue : Receipt::Kind::Scope;
+    if (!Receipt::matchesDelivery(
+            l.receipt, self.device_, self.queue_, kind, &l, &completed, outcome)) {
+        self.failure_ = "RHI-PROTOTYPE-BATCH-CALLBACK-IDENTITY";
+        return;
+    }
+    l.drained = true;
+    if (outcome != Receipt::Outcome::Success)
+        self.failure_ = "RHI-PROTOTYPE-BATCH-NATIVE-VALIDATION";
+    if (self.failure_) {
+        self.completion_->terminal = true;
+        self.completion_->diagnostic = self.failure_;
+    }
+    self.releaseIfDrained();
+}
+
+void WebGpuCommandBatch::releaseIfDrained() noexcept
+{
+    bool drained = true;
+    for (const auto& l : listeners_)
+        drained = drained && (!l.receipt || l.drained);
+    if ((nativeUncertain_ && !physicalLoss_) || !drained
+        || (submitted_ && !listeners_[0].drained && !physicalLoss_))
+        return;
+    if (submitted_ && !completion_->terminal) {
+        completion_->nativeSuccess = !failure_ && !physicalLoss_;
+        completion_->diagnostic = failure_;
+        completion_->terminal = true;
+    }
+    if (lossRegistration_) {
+        detachWebGpuNativeDeviceLossRegistration(lossRegistration_);
+        releaseWebGpuNativeDeviceLossRegistration(lossRegistration_);
+        lossRegistration_ = 0;
+    }
+    if (indexRetention_) {
+        if (submitted_)
+            (void)indexRetention_->retireAfterCompletion(true);
+        else
+            (void)indexRetention_->abandonUnsubmitted();
+    }
+    callbackLease_.reset();
+}
+
+void WebGpuCommandBatch::lost(void* userdata) noexcept
+{
+    auto& self = *static_cast<WebGpuCommandBatch*>(userdata);
+    const auto lease = self.callbackLease_;
+    self.physicalLoss_ = true;
+    if (self.scopeClaimed_) {
+        Receipt::releaseScopeTransaction(self.device_, &self);
+        self.scopeClaimed_ = false;
+    }
+    self.scopesOpen_ = false;
+    self.failure_ = "RHI-PROTOTYPE-BATCH-DEVICE-LOST";
+    self.completion_->terminal = true;
+    self.completion_->diagnostic = self.failure_;
+    for (auto& l : self.listeners_) {
+        Receipt::release(l.receipt);
+        l.receipt = 0;
+        l.drained = true;
+    }
+    self.releaseIfDrained();
+}
+
+bool WebGpuCommandBatch::replay(WebGpuNativeCommandPayload& command, core::pmr::String& message)
+{
+    if (failure_ || sealed_ || pass_ != Pass::None || debugDepth_ || records_.values().empty())
+        return reject("RHI-PROTOTYPE-BATCH-INCOMPLETE", message);
+    if (!validateLeases(message))
+        return false;
+    core::CpuMemoryQuotaScope quota(quota_);
+    sealed_ = true;
+    if (indexRetention_)
+        (void)indexRetention_->sealForSubmission();
+    callbackLease_ = command_.lock();
+#if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
+    device_ = command.nativeQueue() ? command.impl_->device : nullptr;
+    queue_ = command.nativeQueue();
+    lossRegistration_ = prepareWebGpuNativeDeviceLossRegistration(device_, this, &lost);
+    if (!lossRegistration_) {
+        cancelPrepared();
+        return reject("RHI-PROTOTYPE-BATCH-LOSS-PREPARATION", message);
+    }
+    auto& l = listeners_[0];
+    auto prepared = Receipt::prepare(device_, queue_, Receipt::Kind::Queue, &l, &completed);
+    l.receipt = prepared.release();
+    if (!l.receipt || !openScopes(command, 1, message)) {
+        cancelPrepared();
+        return reject("RHI-PROTOTYPE-BATCH-QUEUE-PREPARATION", message);
+    }
+#else
+    callbackLease_.reset();
+    return reject("RHI-PROTOTYPE-BATCH-NATIVE-UNAVAILABLE", message);
+#endif
+    replaying_ = true;
+    bool success = true;
+    try {
+        for (const auto& r : records_.values()) {
+            replayRecord_ = &r;
+            switch (r.op) {
+            case Op::TextureUpload: {
+                const WebGpuNativeBufferInitializer initializer{
+                    &r.bytes, [](const void* input, void* mapped, std::uint64_t bytes) noexcept {
+                        const auto& source = *static_cast<const core::ByteBuffer*>(input);
+                        if (source.size() != bytes)
+                            return false;
+                        std::memcpy(mapped, source.data(), source.size());
+                        return true;
+                    }};
+                auto created = r.upload->pool->prepareMappedUpload(r.bytes.size(), initializer);
+                if (!created) {
+                    message = created.status().diagnosticIdView();
+                    success = false;
+                    break;
+                }
+                r.upload->staging = std::move(created).takeValue();
+                success = command.recordMappedTextureUpload(
+                    *r.upload->staging, *r.upload->destination.texture, r.upload->desc, message);
+                break;
+            }
+            case Op::BufferCopy:
+                success = command.recordBufferCopy(
+                    *r.copy->source.buffer, *r.copy->destination.buffer, r.copy->desc, message);
+                break;
+            case Op::BufferBarrier:
+                success = command.recordBufferBarrier(*r.buffer, r.barrier, message);
+                break;
+            case Op::TextureBarrier:
+                success = command.recordTextureBarrier(*r.texture, r.barrier, message);
+                break;
+            case Op::BufferMemory:
+                success = command.recordBufferMemoryBarrier(*r.buffer, r.memory, message);
+                break;
+            case Op::TextureMemory:
+                success = command.recordTextureMemoryBarrier(*r.texture, r.memory, message);
+                break;
+            case Op::RenderBegin: {
+                core::pmr::Vector<const WebGpuNativeTexturePayload*> colors, resolves;
+                for (const auto& v : r.colors)
+                    colors.push_back(v.get());
+                for (const auto& v : r.resolves)
+                    resolves.push_back(v.get());
+                success = command.recordRenderPassBegin(
+                    r.render, colors, resolves, r.texture.get(), message);
+                break;
+            }
+            case Op::RenderEnd:
+                success = command.recordRenderPassEnd(message);
+                break;
+            case Op::ComputeBegin:
+                success = command.recordComputePassBegin(r.compute, message);
+                break;
+            case Op::ComputeEnd:
+                success = command.recordComputePassEnd(message);
+                break;
+            case Op::GraphicsPipeline:
+                success = command.recordGraphicsPipelineBind(r.graphics, message);
+                break;
+            case Op::ComputePipeline:
+                success = command.recordComputePipelineBind(r.pipeline, message);
+                break;
+            case Op::RenderDescriptors:
+                success = command.recordRenderDescriptorSetBind(
+                    r.args[0], r.descriptors, r.offsets.data(), r.offsets.size(), message);
+                break;
+            case Op::ComputeDescriptors:
+                success = command.recordDescriptorSetBind(
+                    r.args[0], r.descriptors, r.offsets.data(), r.offsets.size(), message);
+                break;
+            case Op::Viewport:
+                success = command.recordSetViewport(r.viewport, message);
+                break;
+            case Op::Scissor:
+                success = command.recordSetScissor(r.scissor, message);
+                break;
+            case Op::Push:
+                success = command.recordPushConstants(
+                    r.stages, r.args[0], r.bytes.size(), r.bytes.data(), message);
+                break;
+            case Op::VertexBuffer:
+                success = command.recordVertexBufferBind(
+                    r.args[0], *r.buffer, r.offsetBytes, message, r.barrier.resource);
+                break;
+            case Op::IndexBuffer:
+                success = command.recordIndexBufferBind(
+                    *r.buffer, r.indexFormat, r.offsetBytes, message, r.barrier.resource);
+                break;
+            case Op::DrawIndexed:
+                success = command.recordDrawIndexed(
+                    r.args[0], r.args[1], r.args[2], r.vertexOffset, r.args[3], message);
+                break;
+            case Op::Draw:
+                success = command.recordDraw(r.args[0], r.args[1], r.args[2], r.args[3], message);
+                break;
+            case Op::Dispatch:
+                success = command.recordDispatch(r.args[0], r.args[1], r.args[2], message);
+                break;
+            case Op::PushDebug:
+                success = command.recordPushDebugGroup(r.label, message);
+                break;
+            case Op::PopDebug:
+                success = command.recordPopDebugGroup(message);
+                break;
+            case Op::Marker:
+                success = command.recordInsertDebugMarker(r.label, message);
+                break;
+            }
+            if (!success) {
+                std::fprintf(stderr,
+                    "RHI-PROTOTYPE-BATCH-REPLAY-FAILED: op=%u: %s\n",
+                    unsigned(r.op),
+                    message.c_str());
+                break;
+            }
+        }
+        if (success)
+            success = command.finish(message);
+    } catch (const std::bad_alloc&) {
+        success = reject("RHI-PROTOTYPE-BATCH-CPU-BUDGET", message);
+    }
+    replaying_ = false;
+    replayRecord_ = nullptr;
+    if (!success && !failure_)
+        failure_ = "RHI-PROTOTYPE-BATCH-REPLAY-FAILED";
+    if (!success) {
+        Receipt::release(listeners_[0].receipt);
+        listeners_[0].receipt = 0;
+        closeScopes(1, message);
+        if (!nonblocking())
+            wait(1, WebGpuErrorScopeContract::count, message);
+        releaseIfDrained();
+    }
+    // No yield here: a browser canvas texture expires at the task boundary.
+    // Submit closes the same scope transaction before the first Asyncify wait.
+    return success;
+}
+
+bool WebGpuCommandBatch::submit(
+    const std::shared_ptr<WebGpuNativeCommandPayload>& command, core::pmr::String& message)
+{
+#if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
+    if (webGpuNativeDeviceLost()) {
+        reject("RHI-PROTOTYPE-BATCH-DEVICE-LOST", message);
+        discard();
+        return false;
+    }
+    if (failure_ || !sealed_ || !command || !command->impl_ || !command->impl_->finished
+        || command->impl_->submitted || submitted_ || !command->impl_->commandBuffer)
+        return reject("RHI-PROTOTYPE-BATCH-SUBMISSION-STATE", message);
+    core::CpuMemoryQuotaScope quota(quota_);
+    auto& l = listeners_[0];
+    if (!lossRegistration_ || !scopesOpen_ || !l.receipt)
+        return reject("RHI-PROTOTYPE-BATCH-SUBMISSION-PREPARATION", message);
+    if (!validateLeases(message)) {
+        discard();
+        return false;
+    }
+    if (indexRetention_) {
+        if (const auto* id = indexRetention_->prepareIndexContentSubmission()) {
+            reject(id, message);
+            discard();
+            return false;
+        }
+        (void)indexRetention_->markSubmitted();
+    }
+    callbackLease_ = command;
+    submitted_ = command->impl_->submitted = true;
+    completion_->accepted = true;
+    if (!Receipt::invoke(queue_, command->impl_->commandBuffer)) {
+        nativeUncertain_ = true;
+        reject("RHI-PROTOTYPE-BATCH-QUEUE-INVOKE-UNCERTAIN", message);
+    }
+    if (!Receipt::bind(l.receipt)) {
+        nativeUncertain_ = true;
+        reject("RHI-PROTOTYPE-BATCH-QUEUE-BIND", message);
+    }
+    closeScopes(1, message);
+    const bool success = nonblocking() ? !failure_ : wait(0, listeners_.size(), message);
+    releaseIfDrained();
+    return success;
+#else
+    (void)command;
+    return reject("RHI-PROTOTYPE-BATCH-NATIVE-UNAVAILABLE", message);
+#endif
+}
+
+void WebGpuCommandBatch::cancelPrepared() noexcept
+{
+    // No submit or callback binding has occurred. A thrown scope invocation
+    // quarantines the exact owners and transaction until physical device loss.
+    if (nativeUncertain_)
+        return;
+    for (auto& l : listeners_) {
+        Receipt::release(l.receipt);
+        l.receipt = 0;
+        l.drained = true;
+    }
+    if (scopeClaimed_) {
+        Receipt::releaseScopeTransaction(device_, this);
+        scopeClaimed_ = false;
+    }
+    releaseIfDrained();
+}
+
+void WebGpuCommandBatch::discard() noexcept
+{
+    if (!submitted_ && !completion_->terminal) {
+        completion_->terminal = true;
+        completion_->diagnostic = "RHI-PROTOTYPE-BATCH-DISCARDED";
+    }
+    if (!sealed_ || submitted_ || !scopesOpen_)
+        return;
+    core::pmr::String message;
+    Receipt::release(listeners_[0].receipt);
+    listeners_[0].receipt = 0;
+    closeScopes(1, message);
+    // Native scope listeners keep their original ownership until genuine drain.
+    releaseIfDrained();
+}
+
+void WebGpuNativeCommandPayload::discardCommandBatch() noexcept
+{
+    if (commandBatchPrepared())
+        impl_->commandBatch->discard();
+}
+
+bool WebGpuNativeCommandPayload::preparePrototypeBatch(
+    const rhi::PrototypeCommandBatchContract::Decision& decision,
+    std::shared_ptr<WebGpuRhiResourceRegistry> registry,
+    core::pmr::String& message,
+    const std::shared_ptr<WebGpuNativeCommandPayload>& self)
+{
+    const auto& b = decision.budget;
+    // The device factory selected this decision from its published snapshot.
+    // Installation checks custody; submit checks live availability/loss.
+    if (!decision.executable || decision.mode != rhi::PrototypeCommandBatchMode::Prototype
+        || decision.diagnostic) {
+        message = "RHI-PROTOTYPE-BATCH-DECISION-REQUIRED";
+        return false;
+    }
+#if !defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
+    message = "RHI-PROTOTYPE-BATCH-NATIVE-UNAVAILABLE";
+    return false;
+#endif
+    if (!impl_ || impl_->commandBatch || !registry || self.get() != this
+        || !sharedOwnerMatches(self)) {
+        message = "RHI-PROTOTYPE-BATCH-PREPARATION-STATE";
+        return false;
+    }
+    try {
+        auto quota = core::makeShared<core::CpuMemoryQuota>(b.maxCpuBytes);
+        core::CpuMemoryQuotaScope scope(quota);
+        impl_->commandBatch = core::makeUnique<WebGpuCommandBatch>(b, quota, std::move(registry));
+        if (const auto* id = impl_->commandBatch->diagnostic()) {
+            message = id;
+            impl_->commandBatch.reset();
+            return false;
+        }
+        impl_->commandBatch->command_ = self;
+#if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
+        impl_->commandBatch->device_ = impl_->device;
+        impl_->commandBatch->queue_ = impl_->queue;
+#endif
+        return true;
+    } catch (const std::bad_alloc&) {
+        message = "RHI-PROTOTYPE-BATCH-CPU-BUDGET";
+        return false;
+    }
+}
+
+bool WebGpuNativeCommandPayload::prepareOwnedGraphicsBatch(
+    const rhi::OwnedGraphicsCommandBatchContract::Decision& decision,
+    std::shared_ptr<WebGpuRhiResourceRegistry> registry,
+    core::pmr::String& message,
+    const std::shared_ptr<WebGpuNativeCommandPayload>& self)
+{
+    const auto& b = decision.budget;
+    // The device factory selected this decision from its published snapshot.
+    // Installation checks custody; submit checks live availability/loss.
+    if (!decision.executable || decision.mode != rhi::CapabilityMode::Native
+        || decision.diagnostic) {
+        message = "RHI-OWNED-BATCH-DECISION-REQUIRED";
+        return false;
+    }
+#if !defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
+    message = "RHI-OWNED-BATCH-NATIVE-UNAVAILABLE";
+    return false;
+#endif
+    if (!impl_ || impl_->commandBatch || !registry || self.get() != this
+        || !sharedOwnerMatches(self)) {
+        message = "RHI-OWNED-BATCH-PREPARATION-STATE";
+        return false;
+    }
+    // Reject impossible fixed storage before vector::reserve can throw a
+    // platform-specific length_error (notably for 32-bit browser capacities).
+    if (!WebGpuCommandBatch::fixedStorageFits(b.maxCommands, b.maxCpuBytes)) {
+        message = "RHI-OWNED-BATCH-CPU-BUDGET";
+        return false;
+    }
+    try {
+        auto quota = core::makeShared<core::CpuMemoryQuota>(b.maxCpuBytes);
+        core::CpuMemoryQuotaScope scope(quota);
+        impl_->commandBatch = core::makeUnique<WebGpuCommandBatch>(b, quota, std::move(registry));
+        if (const auto* id = impl_->commandBatch->diagnostic()) {
+            message = id;
+            impl_->commandBatch.reset();
+            return false;
+        }
+        impl_->commandBatch->command_ = self;
+#if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
+        impl_->commandBatch->device_ = impl_->device;
+        impl_->commandBatch->queue_ = impl_->queue;
+#endif
+        return true;
+    } catch (const std::bad_alloc&) {
+        message = "RHI-OWNED-BATCH-CPU-BUDGET";
+        return false;
+    }
+}
+
+bool WebGpuNativeCommandPayload::prepareOwnedTransferBatch(
+    const rhi::OwnedTransferCommandBatchContract::Decision& decision,
+    std::shared_ptr<WebGpuRhiResourceRegistry> registry,
+    core::pmr::String& message,
+    const std::shared_ptr<WebGpuNativeCommandPayload>& self)
+{
+    const auto& b = decision.budget;
+    // The device factory selected this decision from its published snapshot.
+    // Installation checks custody; submit checks live availability/loss.
+    if (!decision.executable || decision.mode != rhi::CapabilityMode::Native
+        || decision.diagnostic) {
+        message = "RHI-OWNED-TRANSFER-DECISION-REQUIRED";
+        return false;
+    }
+#if !defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
+    message = "RHI-OWNED-TRANSFER-NATIVE-UNAVAILABLE";
+    return false;
+#endif
+    if (!impl_ || impl_->commandBatch || !registry || self.get() != this
+        || !sharedOwnerMatches(self)) {
+        message = "RHI-OWNED-TRANSFER-PREPARATION-STATE";
+        return false;
+    }
+    // Reject impossible fixed storage before vector::reserve can throw a
+    // platform-specific length_error (notably for 32-bit browser capacities).
+    if (!WebGpuCommandBatch::fixedStorageFits(b.maxCommands, b.maxCpuBytes)) {
+        message = "RHI-OWNED-TRANSFER-CPU-BUDGET";
+        return false;
+    }
+    try {
+        auto quota = core::makeShared<core::CpuMemoryQuota>(b.maxCpuBytes);
+        core::CpuMemoryQuotaScope scope(quota);
+        impl_->commandBatch = core::makeUnique<WebGpuCommandBatch>(b, quota, std::move(registry));
+        if (const auto* id = impl_->commandBatch->diagnostic()) {
+            message = id;
+            impl_->commandBatch.reset();
+            return false;
+        }
+        impl_->commandBatch->command_ = self;
+#if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
+        impl_->commandBatch->device_ = impl_->device;
+        impl_->commandBatch->queue_ = impl_->queue;
+#endif
+        return true;
+    } catch (const std::bad_alloc&) {
+        message = "RHI-OWNED-TRANSFER-CPU-BUDGET";
+        return false;
+    }
+}
+
+bool WebGpuNativeCommandPayload::commandBatchPrepared() const noexcept
+{
+    return impl_ && impl_->commandBatch;
+}
+
+bool WebGpuNativeCommandPayload::commandBatchSubmitted() const noexcept
+{
+    return commandBatchPrepared() && impl_->submitted;
+}
+
+std::shared_ptr<const rhi::GpuCompletion> WebGpuNativeCommandPayload::commandBatchCompletion() const
+{
+    return commandBatchPrepared() ? impl_->commandBatch->completion() : nullptr;
+}
+
+bool WebGpuNativeCommandPayload::submitCommandBatch(
+    const std::shared_ptr<WebGpuNativeCommandPayload>& self,
+    const std::shared_ptr<WebGpuNativeCommandStats>& stats,
+    core::pmr::String& message)
+{
+    if (!commandBatchPrepared() || self.get() != this || !sharedOwnerMatches(self)
+        || impl_->stats != stats) {
+        message = "RHI-PROTOTYPE-BATCH-SUBMISSION-OWNER";
+        return false;
+    }
+    return impl_->commandBatch->submit(self, message);
+}
+
+bool WebGpuNativeCommandPayload::recordPushDebugGroup(
+    std::string_view label, core::pmr::String& diagnostic)
+{
+    if (impl_ && impl_->commandBatch && impl_->commandBatch->capturing()) {
+        auto& b = *impl_->commandBatch;
+        return b.capture(
+            WebGpuCommandBatch::Op::PushDebug,
+            [&](auto& r) {
+                r.label = label;
+                return true;
+            },
+            diagnostic);
+    }
+    if (const auto* id = restrictedRecordingDiagnostic()) {
+        diagnostic = id;
+        return false;
+    }
+#if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
+    if (!impl_ || !impl_->encoder) {
+        diagnostic = "RHI-PROTOTYPE-BATCH-MARKER-ENCODER";
+        return false;
+    }
+    if (impl_->renderPass)
+        wgpuRenderPassEncoderPushDebugGroup(impl_->renderPass, webGpuNativeStringView(label));
+    else if (impl_->computePass)
+        wgpuComputePassEncoderPushDebugGroup(impl_->computePass, webGpuNativeStringView(label));
+    else
+        wgpuCommandEncoderPushDebugGroup(impl_->encoder, webGpuNativeStringView(label));
+#endif
+    return true;
+}
+
+bool WebGpuNativeCommandPayload::recordPopDebugGroup(core::pmr::String& diagnostic)
+{
+    if (impl_ && impl_->commandBatch && impl_->commandBatch->capturing()) {
+        auto& b = *impl_->commandBatch;
+        return b.capture(
+            WebGpuCommandBatch::Op::PopDebug,
+            [&](auto& r) {
+                return true;
+            },
+            diagnostic);
+    }
+    if (const auto* id = restrictedRecordingDiagnostic()) {
+        diagnostic = id;
+        return false;
+    }
+#if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
+    if (!impl_ || !impl_->encoder) {
+        diagnostic = "RHI-PROTOTYPE-BATCH-MARKER-ENCODER";
+        return false;
+    }
+    if (impl_->renderPass)
+        wgpuRenderPassEncoderPopDebugGroup(impl_->renderPass);
+    else if (impl_->computePass)
+        wgpuComputePassEncoderPopDebugGroup(impl_->computePass);
+    else
+        wgpuCommandEncoderPopDebugGroup(impl_->encoder);
+#endif
+    return true;
+}
+
+bool WebGpuNativeCommandPayload::recordInsertDebugMarker(
+    std::string_view label, core::pmr::String& diagnostic)
+{
+    if (impl_ && impl_->commandBatch && impl_->commandBatch->capturing()) {
+        auto& b = *impl_->commandBatch;
+        return b.capture(
+            WebGpuCommandBatch::Op::Marker,
+            [&](auto& r) {
+                r.label = label;
+                return true;
+            },
+            diagnostic);
+    }
+    if (const auto* id = restrictedRecordingDiagnostic()) {
+        diagnostic = id;
+        return false;
+    }
+#if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
+    if (!impl_ || !impl_->encoder) {
+        diagnostic = "RHI-PROTOTYPE-BATCH-MARKER-ENCODER";
+        return false;
+    }
+    if (impl_->renderPass)
+        wgpuRenderPassEncoderInsertDebugMarker(impl_->renderPass, webGpuNativeStringView(label));
+    else if (impl_->computePass)
+        wgpuComputePassEncoderInsertDebugMarker(impl_->computePass, webGpuNativeStringView(label));
+    else
+        wgpuCommandEncoderInsertDebugMarker(impl_->encoder, webGpuNativeStringView(label));
+#endif
+    return true;
+}
+} // namespace arp::rhi_webgpu
+
+// Webgpu native transfer commands
+namespace arp::rhi_webgpu {
+
+namespace {
+
+#if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
+class WebGpuOrdinaryTransferRecording final {
+public:
+    explicit WebGpuOrdinaryTransferRecording(WebGpuNativeCommandPayload::Impl& impl) : impl_(impl)
+    {}
+
+    const char* preflight(rhi::GpuResourceId source, rhi::GpuResourceId destination) noexcept
+    {
+        if (!impl_.ordinaryTransfer || impl_.ordinaryUnsupported || impl_.finished
+            || impl_.submitted || !impl_.encoder || !impl_.transferCompletion)
+            return "RHI-WEBGPU-TRANSFER-RECORDING-CLOSED";
+        auto& callback = *impl_.transferCompletion;
+        if (webGpuNativeDeviceLost() || !callback.owner->ordinaryTransfers.accepting())
+            return "RHI-WEBGPU-TRANSFER-COMPLETION-CLOSED";
+        root_ = callback.owner->ordinaryTransfers.get(callback.ticket);
+        if (!root_
+            || root_->storage().state() != rhi::common::CommandRetentionStorage::State::Recording)
+            return "RHI-WEBGPU-TRANSFER-RECORDING-CLOSED";
+        if (!root_->matches()) {
+            impl_.ordinaryUnsupported = true;
+            return "RHI-WEBGPU-TRANSFER-IDENTITY-CHANGED";
+        }
+        source_ = root_->find(source);
+        destination_ = root_->find(destination);
+        if (!source_ || !destination_)
+            return "RHI-WEBGPU-TRANSFER-RESOURCE-NOT-PREPARED";
+        if (source == destination)
+            return "RHI-WEBGPU-TRANSFER-SELF-COPY-UNSUPPORTED";
+        if (destination_->writeSeal && destination_->writeSeal->transferWritesSealed())
+            return "RHI-BUFFER-GPU-WRITES-SEALED";
+        return nullptr;
+    }
+
+    const auto& source() const noexcept { return *source_; }
+
+    const auto& destination() const noexcept { return *destination_; }
+
+    template <class Desc, class NativeCall>
+    bool execute(const Desc& incoming, NativeCall&& nativeCall, core::pmr::String& diagnostic)
+    {
+        Desc frozen;
+        core::OrderedSpanCursor::Ticket ticket;
+        if (impl_.frozenTransferUsage) {
+            const char* id = nullptr;
+            ticket = impl_.frozenTransferUsage->preflight(*root_, incoming, frozen, id);
+            if (!ticket) {
+                diagnostic = id;
+                if (impl_.frozenTransferUsage->validate())
+                    impl_.ordinaryUnsupported = true;
+                return false;
+            }
+        }
+
+        class DispatchScope final {
+        public:
+            explicit DispatchScope(bool& dispatch) : dispatch_(dispatch) { dispatch_ = true; }
+
+            ~DispatchScope() { dispatch_ = false; }
+
+        private:
+            bool& dispatch_;
+        } scope(impl_.ordinaryTransferDispatch);
+
+        const bool recorded = nativeCall(impl_.frozenTransferUsage ? frozen : incoming);
+        if (impl_.frozenTransferUsage) {
+            const char* id = nullptr;
+            if (!recorded || !impl_.frozenTransferUsage->commit(ticket, id)) {
+                impl_.frozenTransferUsage->abort();
+                impl_.ordinaryUnsupported = true;
+                if (id)
+                    diagnostic = id;
+                return false;
+            }
+        }
+        return recorded;
+    }
+
+private:
+    WebGpuNativeCommandPayload::Impl& impl_;
+    WebGpuOrdinaryTransferRetention* root_ = nullptr;
+    const WebGpuTransferResourceObservation* source_ = nullptr;
+    const WebGpuTransferResourceObservation* destination_ = nullptr;
+};
+
+void webgpuNativeTransferCommandsRecordCommand(
+    const std::shared_ptr<WebGpuNativeCommandStats>& stats)
+{
+    if (stats) {
+        ++stats->nativeCommandRecordCount;
+    }
+}
+
+#endif
+
+} // namespace
+
+bool WebGpuNativeCommandPayload::recordRegisteredTransfer(
+    const rhi::BufferCopyDesc& desc, core::pmr::String& diagnostic)
+{
+    if (const auto* id = preparedRecordingDiagnostic()) {
+        diagnostic = id;
+        return false;
+    }
+#if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
+    if (!impl_) {
+        diagnostic = "RHI-WEBGPU-TRANSFER-RECORDING-CLOSED";
+        return false;
+    }
+    WebGpuOrdinaryTransferRecording recording(*impl_);
+    if (const auto* id = recording.preflight(desc.sourceBuffer, desc.destinationBuffer)) {
+        diagnostic = id;
+        return false;
+    }
+    const auto& source = recording.source();
+    const auto& destination = recording.destination();
+    if (const auto* id = WebGpuTransferCopyValidation::validate(source, destination, desc)) {
+        diagnostic = id;
+        return false;
+    }
+    diagnostic.clear();
+    return recording.execute(
+        desc,
+        [&](const rhi::BufferCopyDesc& original) {
+            return recordBufferCopy(*source.buffer, *destination.buffer, original, diagnostic);
+        },
+        diagnostic);
+#else
+    (void)desc;
+    diagnostic = "RHI-WEBGPU-TRANSFER-NATIVE-UNAVAILABLE";
+    return false;
+#endif
+}
+
+bool WebGpuNativeCommandPayload::recordRegisteredTransfer(
+    const rhi::BufferToTextureCopyDesc& desc, core::pmr::String& diagnostic)
+{
+    if (const auto* id = preparedRecordingDiagnostic()) {
+        diagnostic = id;
+        return false;
+    }
+#if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
+    if (!impl_) {
+        diagnostic = "RHI-WEBGPU-TRANSFER-RECORDING-CLOSED";
+        return false;
+    }
+    WebGpuOrdinaryTransferRecording recording(*impl_);
+    if (const auto* id = recording.preflight(desc.sourceBuffer, desc.destinationTexture)) {
+        diagnostic = id;
+        return false;
+    }
+    const auto& source = recording.source();
+    const auto& destination = recording.destination();
+    if (const auto* id = WebGpuTransferCopyValidation::validate(source, destination, desc)) {
+        diagnostic = id;
+        return false;
+    }
+    diagnostic.clear();
+    return recording.execute(
+        desc,
+        [&](const rhi::BufferToTextureCopyDesc& original) {
+            return recordBufferToTextureCopy(
+                *source.buffer, *destination.texture, original, diagnostic);
+        },
+        diagnostic);
+#else
+    (void)desc;
+    diagnostic = "RHI-WEBGPU-TRANSFER-NATIVE-UNAVAILABLE";
+    return false;
+#endif
+}
+
+bool WebGpuNativeCommandPayload::recordRegisteredTransfer(
+    const rhi::TextureToBufferCopyDesc& desc, core::pmr::String& diagnostic)
+{
+    if (const auto* id = preparedRecordingDiagnostic()) {
+        diagnostic = id;
+        return false;
+    }
+#if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
+    if (!impl_) {
+        diagnostic = "RHI-WEBGPU-TRANSFER-RECORDING-CLOSED";
+        return false;
+    }
+    WebGpuOrdinaryTransferRecording recording(*impl_);
+    if (const auto* id = recording.preflight(desc.sourceTexture, desc.destinationBuffer)) {
+        diagnostic = id;
+        return false;
+    }
+    const auto& source = recording.source();
+    const auto& destination = recording.destination();
+    if (const auto* id = WebGpuTransferCopyValidation::validate(source, destination, desc)) {
+        diagnostic = id;
+        return false;
+    }
+    diagnostic.clear();
+    return recording.execute(
+        desc,
+        [&](const rhi::TextureToBufferCopyDesc& original) {
+            return recordTextureToBufferCopy(
+                *source.texture, *destination.buffer, original, diagnostic);
+        },
+        diagnostic);
+#else
+    (void)desc;
+    diagnostic = "RHI-WEBGPU-TRANSFER-NATIVE-UNAVAILABLE";
+    return false;
+#endif
+}
+
+bool WebGpuNativeCommandPayload::recordRegisteredTransfer(
+    const rhi::TextureToTextureCopyDesc& desc, core::pmr::String& diagnostic)
+{
+    if (const auto* id = preparedRecordingDiagnostic()) {
+        diagnostic = id;
+        return false;
+    }
+#if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
+    if (!impl_) {
+        diagnostic = "RHI-WEBGPU-TRANSFER-RECORDING-CLOSED";
+        return false;
+    }
+    WebGpuOrdinaryTransferRecording recording(*impl_);
+    if (const auto* id = recording.preflight(desc.sourceTexture, desc.destinationTexture)) {
+        diagnostic = id;
+        return false;
+    }
+    const auto& source = recording.source();
+    const auto& destination = recording.destination();
+    if (const auto* id = WebGpuTransferCopyValidation::validate(source, destination, desc)) {
+        diagnostic = id;
+        return false;
+    }
+    diagnostic.clear();
+    return recording.execute(
+        desc,
+        [&](const rhi::TextureToTextureCopyDesc& original) {
+            return recordTextureToTextureCopy(
+                *source.texture, *destination.texture, original, diagnostic);
+        },
+        diagnostic);
+#else
+    (void)desc;
+    diagnostic = "RHI-WEBGPU-TRANSFER-NATIVE-UNAVAILABLE";
+    return false;
+#endif
+}
+
+bool WebGpuNativeCommandPayload::recordBufferCopy(const WebGpuNativeBufferPayload& source,
+    const WebGpuNativeBufferPayload& destination,
+    const rhi::BufferCopyDesc& desc,
+    std::pmr::string& diagnostics)
+{
+    if (impl_ && impl_->commandBatch && impl_->commandBatch->capturing()
+        && impl_->commandBatch->domain() == WebGpuCommandBatch::Domain::BufferTransfer)
+        return impl_->commandBatch->copy(source, destination, desc, diagnostics);
+    if (const auto* id = preparedRecordingDiagnostic()) {
+        diagnostics = id;
+        return false;
+    }
+    if (ordinaryTransferOnly()
+        && (!impl_->ordinaryTransferDispatch || impl_->finished || impl_->submitted)) {
+        diagnostics = "RHI-WEBGPU-TRANSFER-UNSUPPORTED-COMMAND";
+        return false;
+    }
+#if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
+    if (!impl_) {
+        diagnostics = "RHI-WEBGPU-TRANSFER-RECORDING-CLOSED";
+        return false;
+    }
+    const char* copyDiagnostic = nullptr;
+    if (!WebGpuNativeTransferCopyLowering::emit(
+            impl_->encoder, source, destination, desc, copyDiagnostic)) {
+        diagnostics = copyDiagnostic;
+        return false;
+    }
+    webgpuNativeTransferCommandsRecordCommand(impl_->stats);
+    if (impl_->stats)
+        ++impl_->stats->nativeBufferCopyRecordCount;
+    return true;
+#else
+    (void)source;
+    (void)destination;
+    (void)desc;
+    diagnostics = "RHI-WEBGPU-TRANSFER-NATIVE-UNAVAILABLE";
+    return false;
+#endif
+}
+
+bool WebGpuNativeCommandPayload::recordBufferToTextureCopy(const WebGpuNativeBufferPayload& source,
+    const WebGpuNativeTexturePayload& destination,
+    const rhi::BufferToTextureCopyDesc& desc,
+    std::pmr::string& diagnostics)
+{
+    if (const auto* id = destination.ordinaryContentAccessDiagnostic()) {
+        diagnostics = id;
+        return false;
+    }
+    if (const auto* id = preparedRecordingDiagnostic()) {
+        diagnostics = id;
+        return false;
+    }
+    if (ordinaryTransferOnly()
+        && (!impl_->ordinaryTransferDispatch || impl_->finished || impl_->submitted)) {
+        diagnostics = "RHI-WEBGPU-TRANSFER-UNSUPPORTED-COMMAND";
+        return false;
+    }
+#if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
+    if (!impl_) {
+        diagnostics = "RHI-WEBGPU-TRANSFER-RECORDING-CLOSED";
+        return false;
+    }
+    const char* copyDiagnostic = nullptr;
+    if (!WebGpuNativeTransferCopyLowering::emit(
+            impl_->encoder, source, destination, desc, copyDiagnostic)) {
+        diagnostics = copyDiagnostic;
+        return false;
+    }
+    webgpuNativeTransferCommandsRecordCommand(impl_->stats);
+    if (impl_->stats)
+        ++impl_->stats->nativeBufferToTextureCopyRecordCount;
+    return true;
+#else
+    (void)source;
+    (void)destination;
+    (void)desc;
+    diagnostics = "RHI-WEBGPU-TRANSFER-NATIVE-UNAVAILABLE";
+    return false;
+#endif
+}
+
+bool WebGpuNativeCommandPayload::owningTextureUpload() const noexcept
+{
+    return impl_ && impl_->commandBatch
+        && impl_->commandBatch->domain() == WebGpuCommandBatch::Domain::TextureUpload;
+}
+
+bool WebGpuNativeCommandPayload::recordOwnedTextureUpload(
+    const WebGpuNativeTexturePayload& destination,
+    const rhi::UploadTextureDesc& desc,
+    std::shared_ptr<WebGpuRhiStagingUploadPool> pool,
+    core::pmr::String& diagnostics)
+{
+    if (!owningTextureUpload() || !impl_->commandBatch->capturing()) {
+        diagnostics = "RHI-PROTOTYPE-TEXTURE-UPLOAD-DOMAIN";
+        return false;
+    }
+    return impl_->commandBatch->upload(destination, desc, std::move(pool), diagnostics);
+}
+
+bool WebGpuNativeCommandPayload::recordMappedTextureUpload(const WebGpuNativeBufferPayload& source,
+    const WebGpuNativeTexturePayload& destination,
+    const rhi::UploadTextureDesc& desc,
+    core::pmr::String& diagnostics)
+{
+    if (!owningTextureUpload() || !impl_->commandBatch->replaying()) {
+        diagnostics = "RHI-PROTOTYPE-TEXTURE-UPLOAD-DOMAIN";
+        return false;
+    }
+#if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE) && defined(WGPU_TEXEL_COPY_BUFFER_INFO_INIT)
+    if (!impl_->encoder || !source.buffer || !destination.texture) {
+        diagnostics = "RHI-PROTOTYPE-TEXTURE-UPLOAD-NATIVE";
+        return false;
+    }
+    auto buffer = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
+    buffer.buffer = source.buffer;
+    buffer.layout.offset = 0u;
+    buffer.layout.bytesPerRow = desc.bytesPerRow;
+    buffer.layout.rowsPerImage = desc.rowsPerImage;
+    auto texture = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+    texture.texture = destination.texture;
+    texture.mipLevel = desc.subresources.baseMipLevel;
+    texture.origin = {
+        desc.destinationOffset.width, desc.destinationOffset.height, desc.destinationOffset.depth};
+    texture.aspect = WGPUTextureAspect_All;
+    const WGPUExtent3D extent{desc.extent.width, desc.extent.height, desc.extent.depth};
+    wgpuCommandEncoderCopyBufferToTexture(impl_->encoder, &buffer, &texture, &extent);
+    webgpuNativeTransferCommandsRecordCommand(impl_->stats);
+    if (impl_->stats)
+        ++impl_->stats->nativeBufferToTextureCopyRecordCount;
+    return true;
+#else
+    diagnostics = "RHI-PROTOTYPE-TEXTURE-UPLOAD-NATIVE";
+    return false;
+#endif
+}
+
+bool WebGpuNativeCommandPayload::recordTextureUpload(const WebGpuNativeTexturePayload& destination,
+    const rhi::UploadTextureDesc& desc,
+    std::pmr::string& diagnostics)
+{
+    if (const auto* id = destination.ordinaryContentAccessDiagnostic()) {
+        diagnostics = id;
+        return false;
+    }
+    if (const auto* id = preparedRecordingDiagnostic()) {
+        diagnostics = id;
+        return false;
+    }
+    if (ordinaryTransferOnly()
+        && (!impl_->ordinaryTransferDispatch || impl_->finished || impl_->submitted)) {
+        diagnostics = "RHI-WEBGPU-TRANSFER-UNSUPPORTED-COMMAND";
+        return false;
+    }
+#if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE) && defined(WGPU_TEXEL_COPY_BUFFER_INFO_INIT)
+    if (!impl_ || !impl_->device || !impl_->encoder || !destination.texture || !desc.pixelData
+        || desc.pixelDataSize == 0
+        || !WebGpuNativeTransferCopyLowering::validCopyExtent(desc.extent) || desc.bytesPerRow == 0
+        || desc.rowsPerImage == 0) {
+        diagnostics = "WebGPU RHI texture upload requires native encoder, texture, pixels, extent "
+                      "and row pitch";
+        return false;
+    }
+    // queue.writeTexture consumes the supplied data directly. Its row pitch
+    // follows the source layout; the 256-byte rule applies to buffer copies.
+    const auto queueBytesPerRow = static_cast<std::uint64_t>(desc.bytesPerRow);
+    if (const auto* id = WebGpuNativeTransferCopyLowering::textureDiagnostic(
+            destination, desc.subresources, desc.extent)) {
+        diagnostics = id;
+        return false;
+    }
+    // rowsPerImage is expressed in texel rows for the RHI/WebGPU copy
+    // contract. A BC texture source, however, contains one physical row per
+    // block row. Do not multiply the required source size by the block
+    // height: a 1024x1024 BC7 mip has 256 rows of blocks, not 1024 rows.
+    const auto blockExtent = rhi::blockExtent(desc.format);
+    const auto sourceRowsPerImage = rhi::isBlockCompressed(desc.format)
+        ? rhi::blocksForExtent(desc.extent.height, blockExtent)
+        : desc.extent.height;
+    const auto sliceCount = WebGpuNativeTransferCopyLowering::nativeCopySliceCount(
+        destination, desc.subresources, desc.extent);
+    const auto rowsPerImage = static_cast<std::uint64_t>(desc.rowsPerImage);
+    const auto sourceRows = static_cast<std::uint64_t>(sourceRowsPerImage);
+    const auto sliceCount64 = static_cast<std::uint64_t>(sliceCount);
+    if (sliceCount64 == 0u || rowsPerImage == 0u || sourceRows == 0u
+        || rowsPerImage > UINT64_MAX / sliceCount64) {
+        diagnostics = "WebGPU RHI texture upload byte range is invalid";
+        return false;
+    }
+    const auto uploadRows = rowsPerImage * sliceCount64;
+    if ((sliceCount64 > 1u && rowsPerImage > UINT64_MAX / (sliceCount64 - 1u))
+        || (sliceCount64 > 1u && rowsPerImage * (sliceCount64 - 1u) > UINT64_MAX - sourceRows)) {
+        diagnostics = "WebGPU RHI texture upload byte range is invalid";
+        return false;
+    }
+    const auto sourceRowsBeforeLast = rowsPerImage * (sliceCount64 - 1u);
+    const auto sourceLastRow = sourceRowsBeforeLast + sourceRows;
+    if (static_cast<std::uint64_t>(desc.bytesPerRow) > UINT64_MAX / sourceLastRow
+        || queueBytesPerRow > UINT64_MAX / uploadRows) {
+        diagnostics = "WebGPU RHI texture upload byte range is invalid";
+        return false;
+    }
+    const auto sourceLastByte = static_cast<std::uint64_t>(desc.bytesPerRow) * sourceLastRow;
+    const auto uploadBytes = queueBytesPerRow * uploadRows;
+    if (uploadBytes == 0 || uploadBytes > UINT32_MAX || sourceLastByte > desc.pixelDataSize) {
+        diagnostics = "WebGPU RHI texture upload byte range is invalid";
+        return false;
+    }
+    const auto effectiveMipLevel =
+        desc.mipLevel != 0 ? desc.mipLevel : desc.subresources.baseMipLevel;
+    const auto effectiveArrayLayer =
+        desc.arrayLayer != 0 ? desc.arrayLayer : desc.subresources.baseArrayLayer;
+    auto destinationInfo = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+    destinationInfo.texture = destination.texture;
+    destinationInfo.mipLevel = effectiveMipLevel;
+    destinationInfo.origin = {
+        desc.destinationOffset.width,
+        desc.destinationOffset.height,
+        desc.destinationOffset.depth
+            + (destination.dimension == WGPUTextureDimension_2D ? effectiveArrayLayer : 0u),
+    };
+    destinationInfo.aspect =
+        WebGpuNativeTransferCopyLowering::nativeTextureAspect(desc.subresources.aspect);
+    // WebGPU validates compressed copy extents in physical block units. The
+    // RHI upload contract remains expressed in logical texels, so a tail mip
+    // such as 2x2 or 1x1 must be rounded up to one complete 4x4 BC block at
+    // the native boundary. The staging row/slice pitch already describes the
+    // corresponding block footprint.
+    WGPUExtent3D extent = WebGpuNativeTransferCopyLowering::nativeCopyExtent(
+        destination, desc.subresources, desc.extent);
+    if (rhi::isBlockCompressed(desc.format)) {
+        const auto blockExtent = rhi::blockExtent(desc.format);
+        if (blockExtent == 0u) {
+            diagnostics = "WebGPU RHI compressed texture upload has no block extent";
+            return false;
+        }
+        extent.width = ((extent.width + blockExtent - 1u) / blockExtent) * blockExtent;
+        extent.height = ((extent.height + blockExtent - 1u) / blockExtent) * blockExtent;
+    }
+    // Queue writes copy the caller-owned bytes immediately into WebGPU's
+    // queue. This avoids creating one mapped native staging buffer per
+    // texture and keeps large startup batches out of the command encoder's
+    // bounded transfer pool.
+    auto dataLayout = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;
+    dataLayout.bytesPerRow = queueBytesPerRow;
+    dataLayout.rowsPerImage = desc.rowsPerImage;
+#if defined(__EMSCRIPTEN__)
+    if (!writeWebGpuTextureFixed(reinterpret_cast<std::uintptr_t>(impl_->queue),
+            reinterpret_cast<std::uintptr_t>(destination.texture),
+            reinterpret_cast<std::uintptr_t>(desc.pixelData),
+            desc.pixelDataSize,
+            destinationInfo.mipLevel,
+            destinationInfo.origin.x,
+            destinationInfo.origin.y,
+            destinationInfo.origin.z,
+            static_cast<std::uint32_t>(destinationInfo.aspect),
+            static_cast<std::uint32_t>(dataLayout.bytesPerRow),
+            static_cast<std::uint32_t>(dataLayout.rowsPerImage),
+            extent.width,
+            extent.height,
+            extent.depthOrArrayLayers)) {
+        diagnostics = "RHI-WEBGPU-TEXTURE-QUEUE-WRITE-FAILED";
+        return false;
+    }
+#else
+    wgpuQueueWriteTexture(
+        impl_->queue, &destinationInfo, desc.pixelData, desc.pixelDataSize, &dataLayout, &extent);
+#endif
+    webgpuNativeTransferCommandsRecordCommand(impl_->stats);
+    if (impl_->stats)
+        ++impl_->stats->nativeBufferToTextureCopyRecordCount;
+    return true;
+#else
+    (void)destination;
+    (void)desc;
+    diagnostics = "WebGPU RHI texture upload requires texel-copy API support";
+    return false;
+#endif
+}
+
+bool WebGpuNativeCommandPayload::recordTextureToBufferCopy(const WebGpuNativeTexturePayload& source,
+    const WebGpuNativeBufferPayload& destination,
+    const rhi::TextureToBufferCopyDesc& desc,
+    std::pmr::string& diagnostics)
+{
+    if (const auto* id = source.ordinaryContentAccessDiagnostic()) {
+        diagnostics = id;
+        return false;
+    }
+    if (const auto* id = preparedRecordingDiagnostic()) {
+        diagnostics = id;
+        return false;
+    }
+    if (ordinaryTransferOnly()
+        && (!impl_->ordinaryTransferDispatch || impl_->finished || impl_->submitted)) {
+        diagnostics = "RHI-WEBGPU-TRANSFER-UNSUPPORTED-COMMAND";
+        return false;
+    }
+#if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
+    if (!impl_) {
+        diagnostics = "RHI-WEBGPU-TRANSFER-RECORDING-CLOSED";
+        return false;
+    }
+    const char* copyDiagnostic = nullptr;
+    if (!WebGpuNativeTransferCopyLowering::emit(
+            impl_->encoder, source, destination, desc, copyDiagnostic)) {
+        diagnostics = copyDiagnostic;
+        return false;
+    }
+    webgpuNativeTransferCommandsRecordCommand(impl_->stats);
+    if (impl_->stats)
+        ++impl_->stats->nativeTextureToBufferCopyRecordCount;
+    return true;
+#else
+    (void)source;
+    (void)destination;
+    (void)desc;
+    diagnostics = "RHI-WEBGPU-TRANSFER-NATIVE-UNAVAILABLE";
+    return false;
+#endif
+}
+
+bool WebGpuNativeCommandPayload::recordTextureToTextureCopy(
+    const WebGpuNativeTexturePayload& source,
+    const WebGpuNativeTexturePayload& destination,
+    const rhi::TextureToTextureCopyDesc& desc,
+    std::pmr::string& diagnostics)
+{
+    if (const auto* id = source.ordinaryContentAccessDiagnostic()) {
+        diagnostics = id;
+        return false;
+    }
+    if (const auto* id = destination.ordinaryContentAccessDiagnostic()) {
+        diagnostics = id;
+        return false;
+    }
+    if (const auto* id = preparedRecordingDiagnostic()) {
+        diagnostics = id;
+        return false;
+    }
+    if (ordinaryTransferOnly()
+        && (!impl_->ordinaryTransferDispatch || impl_->finished || impl_->submitted)) {
+        diagnostics = "RHI-WEBGPU-TRANSFER-UNSUPPORTED-COMMAND";
+        return false;
+    }
+#if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
+    if (!impl_) {
+        diagnostics = "RHI-WEBGPU-TRANSFER-RECORDING-CLOSED";
+        return false;
+    }
+    const char* copyDiagnostic = nullptr;
+    if (!WebGpuNativeTransferCopyLowering::emit(
+            impl_->encoder, source, destination, desc, copyDiagnostic)) {
+        diagnostics = copyDiagnostic;
+        return false;
+    }
+    webgpuNativeTransferCommandsRecordCommand(impl_->stats);
+    if (impl_->stats)
+        ++impl_->stats->nativeTextureCopyRecordCount;
+    return true;
+#else
+    (void)source;
+    (void)destination;
+    (void)desc;
+    diagnostics = "RHI-WEBGPU-TRANSFER-NATIVE-UNAVAILABLE";
+    return false;
+#endif
+}
+
+const char* WebGpuTransferResourceObservation::capture(
+    rhi::GpuResourceId resourceId, const WebGpuRhiRegisteredResource& resource) noexcept
+{
+    if (buffer || texture)
+        return "RHI-WEBGPU-TRANSFER-OBSERVATION-ALREADY-CAPTURED";
+    const bool isBuffer = resource.kind == rhi::DescriptorResourceKind::Buffer && resource.buffer
+        && !resource.texture && !resource.textureView && !resource.sampler;
+    const bool isTexture = resource.kind == rhi::DescriptorResourceKind::TextureView
+        && resource.textureObject && resource.texture && !resource.buffer && !resource.textureView
+        && !resource.sampler;
+    if (!isBuffer && !isTexture)
+        return "RHI-WEBGPU-TRANSFER-NATIVE-OWNER-MISSING";
+    if ((isBuffer
+            && (!resource.buffer->sharedOwnerMatches(resource.buffer)
+                || resource.buffer->creationState() != resource.bufferDesc.initialState))
+        || (isTexture
+            && (!resource.texture->sharedOwnerMatches(resource.texture)
+                || resource.texture->creationState() != resource.textureDesc.initialState)))
+        return "RHI-WEBGPU-TRANSFER-ORIGINAL-STATE-OWNER";
+    const auto& allocation = resource.allocationOwner;
+    if (!allocation || !resource.allocationBytes)
+        return "RHI-WEBGPU-TRANSFER-ALLOCATION-OWNER-MISSING";
+#if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
+    const auto currentAllocation = isBuffer ? resource.buffer->allocationReleaseToken
+                                            : resource.texture->allocationReleaseToken;
+    const auto currentObject = isBuffer
+        ? reinterpret_cast<std::uintptr_t>(resource.buffer->buffer)
+        : reinterpret_cast<std::uintptr_t>(resource.texture->texture);
+    const auto currentDevice = isBuffer
+        ? reinterpret_cast<std::uintptr_t>(resource.buffer->ownerDevice)
+        : reinterpret_cast<std::uintptr_t>(resource.texture->ownerDevice);
+    if (!core::SharedOwnerProjection::sameOwner(allocation, currentAllocation)
+        || resource.registeredNativeObject != currentObject
+        || resource.registeredNativeDevice != currentDevice)
+        return "RHI-WEBGPU-TRANSFER-REGISTERED-IDENTITY-CHANGED";
+    if (isBuffer
+        && (!resource.buffer->buffer || !resource.buffer->ownerDevice
+            || resource.buffer->sizeBytes != resource.bufferDesc.sizeBytes))
+        return "RHI-WEBGPU-TRANSFER-NATIVE-FACTS-MISMATCH";
+    if (isTexture
+        && (!resource.texture->texture || !resource.texture->ownerDevice
+            || resource.texture->browserSurfaceTexture))
+        return "RHI-WEBGPU-TRANSFER-NATIVE-FACTS-MISMATCH";
+    if (isBuffer) {
+        auto seal = resource.gpuWriteSeal.lock();
+        if (!seal)
+            return "RHI-WEBGPU-TRANSFER-WRITE-SEAL-MISSING";
+        writeSeal = std::move(seal);
+        buffer = resource.buffer;
+        bufferDesc.sizeBytes = resource.bufferDesc.sizeBytes;
+        bufferDesc.usage = resource.bufferDesc.usage;
+        bufferDesc.memory = resource.bufferDesc.memory;
+        bufferDesc.initialState = resource.bufferDesc.initialState;
+        nativeBuffer_ = buffer->buffer;
+        device_ = buffer->ownerDevice;
+    } else {
+        texture = resource.texture;
+        textureDesc.extent = resource.textureDesc.extent;
+        textureDesc.format = resource.textureDesc.format;
+        textureDesc.usage = resource.textureDesc.usage;
+        textureDesc.memory = resource.textureDesc.memory;
+        textureDesc.initialState = resource.textureDesc.initialState;
+        textureDesc.mipLevelCount = resource.textureDesc.mipLevelCount;
+        textureDesc.arrayLayerCount = resource.textureDesc.arrayLayerCount;
+        textureDesc.sampleCount = resource.textureDesc.sampleCount;
+        textureDesc.cubeCompatible = resource.textureDesc.cubeCompatible;
+        nativeTexture_ = texture->texture;
+        device_ = texture->ownerDevice;
+    }
+    allocation_ = allocation;
+    allocationBytes = resource.allocationBytes;
+    id = resourceId;
+    if (!matches())
+        return "RHI-WEBGPU-TRANSFER-NATIVE-FACTS-MISMATCH";
+    return nullptr;
+#else
+    (void)resourceId;
+    return "RHI-WEBGPU-TRANSFER-NATIVE-UNAVAILABLE";
+#endif
+}
+
+bool WebGpuTransferResourceObservation::sameOwnersAndLayout(
+    const WebGpuTransferResourceObservation& other) const noexcept
+{
+    if (id != other.id || allocationBytes != other.allocationBytes
+        || ownerCount() != other.ownerCount()
+        || !core::SharedOwnerProjection::sameOwner(buffer, other.buffer)
+        || !core::SharedOwnerProjection::sameOwner(texture, other.texture)
+        || !core::SharedOwnerProjection::sameOwner(writeSeal, other.writeSeal)
+        || !core::SharedOwnerProjection::sameOwner(allocation_, other.allocation_))
+        return false;
+    if (buffer)
+        return bufferDesc.sizeBytes == other.bufferDesc.sizeBytes
+            && bufferDesc.usage == other.bufferDesc.usage
+            && bufferDesc.memory == other.bufferDesc.memory
+            && bufferDesc.initialState == other.bufferDesc.initialState;
+    return rhi::semantics::TextureUploadDestinationLayout::capture(textureDesc)
+        .matches(other.textureDesc);
+}
+
+bool WebGpuTransferResourceObservation::matches() const noexcept
+{
+#if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
+    if (buffer)
+        return !texture && writeSeal && buffer->sharedOwnerMatches(buffer)
+            && buffer->creationState() == bufferDesc.initialState && buffer->buffer == nativeBuffer_
+            && buffer->ownerDevice == device_ && buffer->sizeBytes == bufferDesc.sizeBytes
+            && core::SharedOwnerProjection::sameOwner(allocation_, buffer->allocationReleaseToken);
+    return texture && texture->sharedOwnerMatches(texture)
+        && texture->creationState() == textureDesc.initialState && !texture->browserSurfaceTexture
+        && texture->texture == nativeTexture_ && texture->ownerDevice == device_
+        && texture->rhiFormat == textureDesc.format
+        && texture->extent.width == textureDesc.extent.width
+        && texture->extent.height == textureDesc.extent.height
+        && texture->extent.depth == textureDesc.extent.depth
+        && texture->mipLevelCount == textureDesc.mipLevelCount
+        && texture->arrayLayerCount == textureDesc.arrayLayerCount
+        && texture->sampleCount == textureDesc.sampleCount
+        && texture->dimension
+        == (textureDesc.extent.depth > 1u ? WGPUTextureDimension_3D : WGPUTextureDimension_2D)
+        && core::SharedOwnerProjection::sameOwner(allocation_, texture->allocationReleaseToken);
+#else
+    return false;
+#endif
+}
+
+const char* WebGpuOrdinaryResourceObservation::capture(rhi::GpuResourceId resourceId,
+    const WebGpuRhiRegisteredResource& resource,
+    const WebGpuRhiRegisteredResource* parent) noexcept
+{
+    if (id_.isValid())
+        return "RHI-WEBGPU-ORDINARY-RESOURCE-ALREADY-CAPTURED";
+#if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
+    if (resource.kind == rhi::DescriptorResourceKind::Buffer) {
+        if (!resource.buffer || !resource.buffer->sharedOwnerMatches(resource.buffer))
+            return "RHI-WEBGPU-ORDINARY-RESOURCE-ORIGINAL-OWNER";
+        if (const auto* id = backing_.capture(resourceId, resource))
+            return id;
+        device_ = backing_.buffer->ownerDevice;
+    } else if (resource.kind == rhi::DescriptorResourceKind::TextureView
+        && !resource.textureObject) {
+        if (!parent || !parent->textureObject || !parent->texture || !resource.textureView
+            || !parent->texture->sharedOwnerMatches(parent->texture)
+            || !resource.textureView->sharedOwnerMatches(resource.textureView)
+            || !core::SharedOwnerProjection::sameOwner(resource.parentTextureOwner, parent->texture)
+            || !core::SharedOwnerProjection::sameOwner(
+                resource.textureView->parentTexture, parent->texture)
+            || !core::SharedOwnerProjection::sameOwner(
+                resource.allocationOwner, parent->allocationOwner)
+            || resource.allocationBytes != parent->allocationBytes)
+            return "RHI-WEBGPU-ORDINARY-RESOURCE-ORIGINAL-PARENT";
+        if (!resource.textureView->view
+            || !resource.textureView->matchesDescription(resource.textureViewDesc)
+            || resource.registeredNativeObject
+                != reinterpret_cast<std::uintptr_t>(resource.textureView->view)
+            || resource.registeredNativeDevice
+                != reinterpret_cast<std::uintptr_t>(parent->texture->ownerDevice))
+            return "RHI-WEBGPU-ORDINARY-RESOURCE-REGISTERED-IDENTITY-CHANGED";
+        if (const auto* id = backing_.capture(resource.parentTexture, *parent))
+            return id;
+        viewDesc_.format = resource.textureViewDesc.format;
+        viewDesc_.usage = resource.textureViewDesc.usage;
+        viewDesc_.dimension = resource.textureViewDesc.dimension;
+        viewDesc_.baseMipLevel = resource.textureViewDesc.baseMipLevel;
+        viewDesc_.mipLevelCount = resource.textureViewDesc.mipLevelCount;
+        viewDesc_.baseArrayLayer = resource.textureViewDesc.baseArrayLayer;
+        viewDesc_.arrayLayerCount = resource.textureViewDesc.arrayLayerCount;
+        viewDesc_.aspect = resource.textureViewDesc.aspect;
+        view_ = resource.textureView;
+        nativeView_ = view_->view;
+        device_ = backing_.texture->ownerDevice;
+    } else if (resource.kind == rhi::DescriptorResourceKind::Sampler && resource.sampler) {
+        if (!resource.sampler->sharedOwnerMatches(resource.sampler))
+            return "RHI-WEBGPU-ORDINARY-RESOURCE-ORIGINAL-OWNER";
+        if (!resource.sampler->sampler || !resource.sampler->ownerDevice
+            || resource.registeredNativeObject
+                != reinterpret_cast<std::uintptr_t>(resource.sampler->sampler)
+            || resource.registeredNativeDevice
+                != reinterpret_cast<std::uintptr_t>(resource.sampler->ownerDevice))
+            return "RHI-WEBGPU-ORDINARY-RESOURCE-REGISTERED-IDENTITY-CHANGED";
+        sampler_ = resource.sampler;
+        nativeSampler_ = sampler_->sampler;
+        device_ = sampler_->ownerDevice;
+    } else
+        return "RHI-WEBGPU-ORDINARY-RESOURCE-KIND-UNSUPPORTED";
+    if (!device_)
+        return "RHI-WEBGPU-ORDINARY-RESOURCE-DEVICE-MISSING";
+    id_ = resourceId;
+    return nullptr;
+#else
+    (void)resourceId;
+    (void)resource;
+    (void)parent;
+    return "RHI-WEBGPU-ORDINARY-RESOURCE-NATIVE-UNAVAILABLE";
+#endif
+}
+
+bool WebGpuOrdinaryResourceObservation::matches() const noexcept
+{
+#if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
+    if (!id_.isValid() || !device_)
+        return false;
+    if (sampler_)
+        return sampler_->sampler == nativeSampler_ && sampler_->ownerDevice == device_;
+    if (!backing_.matches())
+        return false;
+    if (!view_)
+        return backing_.buffer && backing_.buffer->ownerDevice == device_;
+    return view_->view == nativeView_ && backing_.texture->ownerDevice == device_
+        && core::SharedOwnerProjection::sameOwner(view_->parentTexture, backing_.texture)
+        && view_->matchesDescription(viewDesc_);
+#else
+    return false;
+#endif
 }
 
 } // namespace arp::rhi_webgpu

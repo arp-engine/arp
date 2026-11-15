@@ -1,8 +1,8 @@
 #include "core/memory/cpu_allocator.h"
+#include "core/ownership/shared_owner_projection.h"
 #include "rhi/backends/webgpu/webgpu_backend_objects.h"
 #include "rhi/backends/webgpu/webgpu_native_payloads.h"
-#include "rhi/backends/webgpu/webgpu_original_canvas.h"
-#include "rhi/frontend/frame_slot_state_machine.h"
+#include "rhi/frontend/frame/frame_slot_state_machine.h"
 
 #include <array>
 #include <cstdio>
@@ -109,7 +109,8 @@ public:
             };
         }
 
-        // Transfer canvas texture ownership from swapchain to a GpuTexture.
+        // The wrapper and frame slot share native ownership. The slot must
+        // observe final state even if the public wrapper is released first.
         auto canvasPayload = nativePayload_->takeCanvasTexture(frame.frameIndex);
         if (!canvasPayload) {
             return {
@@ -133,22 +134,14 @@ public:
         }
         const auto imageId = rhi::allocateGpuResourceId();
 
-        const auto textureDesc = WebGpuCanvasTextureContract::describe(desc_);
+        const auto textureDesc = WebGpuNativeSwapchainPayload::describeTexture(desc_);
 
         WebGpuRhiAllocation allocation;
         allocation.success = true;
         allocation.sizeBytes = 0;
 
-        // Retain the exact backend-issued acquisition beside the native image.
-        auto identity = core::makeShared<WebGpuOriginalCanvas>(WebGpuOriginalCanvas::Key{},
-            surfaceEpoch_.ticket(),
-            imageId,
-            frame.frameIndex,
-            frame.frameSerial);
-        canvasPayload->originalCanvas_ = identity;
-        canvasIdentities_[frame.frameIndex] = std::move(identity);
-        auto texture = createWebGpuRhiTexture(
-            imageId, textureDesc, allocation, std::move(canvasPayload), registry_);
+        auto texture =
+            createWebGpuRhiTexture(imageId, textureDesc, allocation, canvasPayload, registry_);
         if (!texture) {
             return {
                 false,
@@ -160,10 +153,8 @@ public:
         // The acquired canvas texture is an ordinary L2 GpuTexture for the
         // duration of this frame. Register it before command encoding so the
         // public RenderPassDesc resource id lowers to the native attachment.
-        if (!registry_) {
-            return {false, "WebGPU RHI swapchain image has no resource registry", {}, nullptr};
-        }
         registry_->registerTexture(*texture);
+        frameSlotImages_[frame.frameIndex] = std::move(canvasPayload);
 
         return {
             true,
@@ -188,26 +179,21 @@ public:
                 frame.frameSerial,
                 frame.frameIndex);
         }
-        const auto identity = canvasIdentities_[frame.frameIndex];
-        if (identity && identity->claimed_ && identity->submitted_ && !identity->retirementSafe_)
+        if (frameSlotRenderCompletions_[frame.frameIndex])
             return rhi::makeFrameDiscardFailureResult(
                 "RHI-WEBGPU-ORIGINAL-CANVAS-WORK-RETAINED", frame.frameSerial, frame.frameIndex);
         if (nativePayload_) {
             std::pmr::string diagnostics;
             if (!nativePayload_->discardCanvasFrame(frame.frameIndex, diagnostics)) {
-                slots_.clearSlot(frame.frameIndex);
                 return rhi::makeFrameDiscardFailureResult(diagnostics,
                     frame.frameSerial,
                     frame.frameIndex,
                     rhi::FrameDiscardStatus::SurfaceLost);
             }
         }
-        if (auto& identity = canvasIdentities_[frame.frameIndex]) {
-            identity->discarded_ = true;
-            identity.reset();
-        }
         slots_.clearSlot(frame.frameIndex);
         frameSlotRenderCompletions_[frame.frameIndex].reset();
+        frameSlotImages_[frame.frameIndex].reset();
         return rhi::makeFrameDiscardSuccessResult(frame.frameSerial, frame.frameIndex);
     }
 
@@ -227,36 +213,31 @@ public:
                 frame.frameSerial,
                 frame.frameIndex);
         }
-        const auto identity = canvasIdentities_[frame.frameIndex];
-        if (identity && identity->claimed_
-            && (!identity->surface_.isCurrent() || !identity->issuer_.isCurrent()
-                || identity->discarded_ || !identity->submitted_ || !identity->observed_
-                || identity->presented_ || identity->slot_ != frame.frameIndex
-                || identity->serial_ != frame.frameSerial))
+        auto& retained = frameSlotRenderCompletions_[frame.frameIndex];
+        if (retained
+            && !core::SharedOwnerProjection::sameOwner(retained, completion.renderCompletion))
             return rhi::makePresentFailureResult(
-                "RHI-WEBGPU-ORIGINAL-CANVAS-PRESENT-ORDER", frame.frameSerial, frame.frameIndex);
-        if (!slots_.markPresented(frame.frameIndex, frame.frameSerial)) {
-            return rhi::makePresentFailureResult("WebGPU RHI canvas present frame is not acquired",
-                frame.frameSerial,
-                frame.frameIndex);
-        }
+                "RHI-FRAME-PRESENT-COMPLETION-MISMATCH", frame.frameSerial, frame.frameIndex);
+        retained = completion.renderCompletion;
+        const auto& image = frameSlotImages_[frame.frameIndex];
+        if (!image || !image->hasNormalizedRecordedState())
+            return rhi::makePresentFailureResult(
+                "RHI-FRAME-PRESENT-IMAGE-MISSING", frame.frameSerial, frame.frameIndex);
+        if (const auto* id = image->normalizedRecordedState().presentationDiagnostic())
+            return rhi::makePresentFailureResult(id, frame.frameSerial, frame.frameIndex);
         if (nativePayload_) {
             std::pmr::string diagnostics;
             if (!nativePayload_->browserManagedPresent(frame.frameIndex, diagnostics)) {
-                slots_.clearSlot(frame.frameIndex);
                 return rhi::makePresentFailureResult(diagnostics,
                     frame.frameSerial,
                     frame.frameIndex,
                     rhi::PresentStatus::SurfaceLost);
             }
         }
-        if (identity)
-            identity->presented_ = true;
-        canvasIdentities_[frame.frameIndex].reset();
-        if (completion.renderCompletion) {
-            frameSlotRenderCompletions_[frame.frameIndex] = completion.renderCompletion;
-        } else {
+        slots_.markPresented(frame.frameIndex, frame.frameSerial);
+        if (!retained) {
             slots_.clearSlot(frame.frameIndex);
+            frameSlotImages_[frame.frameIndex].reset();
         }
         return rhi::makePresentSuccessResult(frame.frameSerial, frame.frameIndex);
     }
@@ -367,37 +348,33 @@ private:
     void recycleCompletedFrameSlots()
     {
         for (std::uint32_t slot = 0u; slot < frameSlotRenderCompletions_.size(); ++slot) {
-            if (frameSlotRenderCompletions_[slot]
-                && frameSlotRenderCompletions_[slot]->isSignaled()) {
+            if (slots_.slotPresented(slot) && frameSlotRenderCompletions_[slot]
+                && frameSlotRenderCompletions_[slot]->completed()) {
                 slots_.clearSlot(slot);
                 frameSlotRenderCompletions_[slot].reset();
+                frameSlotImages_[slot].reset();
             }
         }
     }
 
     void clearFrameSlots()
     {
-        surfaceEpoch_.advance();
-        for (auto& identity : canvasIdentities_) {
-            if (identity)
-                identity->discarded_ = true;
-            identity.reset();
-        }
         slots_.clearAllSlots();
         for (auto& completion : frameSlotRenderCompletions_) {
             completion.reset();
         }
+        for (auto& image : frameSlotImages_)
+            image.reset();
     }
 
-    core::LifetimeEpoch surfaceEpoch_;
-    std::array<std::shared_ptr<WebGpuOriginalCanvas>, 2> canvasIdentities_;
     rhi::SwapchainDesc desc_;
     std::shared_ptr<WebGpuNativeSwapchainPayload> nativePayload_;
     std::shared_ptr<WebGpuNativeSwapchainStats> swapchainStats_;
     std::shared_ptr<WebGpuRhiResourceRegistry> registry_;
     bool surfaceAvailable_ = true;
     rhi::FrameSlotStateMachine<2> slots_;
-    std::array<std::shared_ptr<const rhi::GpuFence>, 2> frameSlotRenderCompletions_;
+    std::array<std::shared_ptr<const rhi::GpuCompletion>, 2> frameSlotRenderCompletions_;
+    std::array<std::shared_ptr<WebGpuNativeTexturePayload>, 2> frameSlotImages_;
 };
 
 arp::core::UniquePtr<rhi::Swapchain> createWebGpuRhiSwapchain(const rhi::SwapchainDesc& desc,

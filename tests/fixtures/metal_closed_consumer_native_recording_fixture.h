@@ -198,9 +198,7 @@ public:
                     .valid());
         };
         auto completion = command->preparedCompletionState();
-        completion->complete(true);
-        assert(!root->validate());
-        completion->reset();
+        assert(completion && !completion->isComplete() && !root->validate());
         completion.reset();
         assert(
             !command->finish(f_.diagnostic) && f_.diagnostic == Reservation::executionDiagnostic());
@@ -372,15 +370,6 @@ public:
                         && !BindlessFaultSubmissionLease::acquire(
                             cold->faultDomain(), f_.diagnostic)
                             .valid());
-                    done->complete(true);
-                    assert(candidate->reservation->status() == Status::Submitted);
-                    assert(!BindlessFaultSubmissionLease::acquire(
-                               cold->producer()->faultDomain(), f_.diagnostic)
-                               .valid()
-                        && !BindlessFaultSubmissionLease::acquire(
-                            cold->faultDomain(), f_.diagnostic)
-                            .valid());
-                    done->reset();
                     read(args, std::array<std::uint32_t, 5u>{});
                     read(mapping, std::array<std::uint32_t, 4u>{});
                 }
@@ -395,7 +384,7 @@ public:
                     assert(!weak.expired() && !done->isComplete());
                     signalMetalRhiNativeSharedEvent(gate, 1u);
                 }
-                done->wait();
+                done->wait().requireSuccess();
                 assert(done->outcome() == MetalRhiCompletionState::Outcome::Completed);
                 if (dropRoot)
                     assert(weak.expired());
@@ -436,7 +425,7 @@ public:
             selectedIssuance = issuance;
             assert(!pool.livePackets() && !pool.chargedBytes());
             std::printf(
-                "ClosedConsumerNativeCompletion/1: actual native38 source-derived args/mapping/scratch/protected packet and producer fault%u/consumer fault0; four delayed drop-root/drop-command combinations, CPU spoof retains both fault leases, native success retirement, consumed-generation refusal, no-wait exhausted submit allocation0, precommit wait allocation/corrupt input rollback; separate target read-only oracle after completion PASS; private Prototype, RenderDoc visual acceptance pending\n",
+                "ClosedConsumerNativeCompletion/1: actual native38 source-derived args/mapping/scratch/protected packet and producer fault%u/consumer fault0; four delayed drop-root/drop-command combinations, pending native completion retains both fault leases, native success retirement, consumed-generation refusal, no-wait exhausted submit allocation0, precommit wait allocation/corrupt input rollback; separate target read-only oracle after completion PASS; private Prototype, RenderDoc visual acceptance pending\n",
                 expectedFault);
         }
         assert(cpu == f_.quota->liveBytes() && gpu == f_.device->memoryStats().allocatedBytes
@@ -458,14 +447,16 @@ private:
         // This ordinary read-only copy occurs only after native38 completion.
         const auto extent = target.desc().extent;
         const auto pitch = kTextureUploadRowPitchAlignment, bytes = pitch * extent.height;
-        auto output = f_.device->createBuffer({"ClosedTargetOracle",
-            bytes,
-            ResourceUsage::CopyDst,
-            MemoryUsage::GpuToCpu,
-            ResourceState::CopyDst});
+        auto output = f_.device
+                          ->createBuffer({"ClosedTargetOracle",
+                              bytes,
+                              ResourceUsage::CopyDst,
+                              MemoryUsage::GpuToCpu,
+                              ResourceState::CopyDst})
+                          .takeValue();
         assert(output);
         output->sealHostWrites();
-        auto encoder = f_.device->createCommandEncoder({});
+        auto encoder = f_.device->createCommandEncoder({}).takeValue();
         assert(encoder);
         ResourceBarrierDesc dependency;
         dependency.resource = target.id();
@@ -476,12 +467,12 @@ private:
         dependency.destinationStages = PipelineStage::Transfer;
         dependency.destinationAccess = ResourceAccess::TransferRead;
         const auto transition = encoder->transition(target, dependency);
-        if (!transition.success)
+        if (!transition.ok())
             std::fprintf(stderr,
                 "Closed target transition: %s state%u\n",
-                transition.diagnostics.c_str(),
+                transition.status().diagnosticId(),
                 static_cast<unsigned>(target.state()));
-        assert(transition.success);
+        assert(transition.ok());
         auto transfer = encoder->beginTransferPass({});
         assert(transfer);
         TextureToBufferCopyDesc copy;
@@ -490,17 +481,17 @@ private:
         copy.bytesPerRow = pitch;
         copy.rowsPerImage = extent.height;
         copy.extent = extent;
-        assert(transfer->copyTextureToBuffer(copy).success && transfer->end().success);
+        assert(transfer.value()->copyTextureToBuffer(copy).ok() && transfer.value()->end().ok());
         dependency.before = ResourceState::CopySrc;
         dependency.after = ResourceState::ColorAttachment;
         dependency.sourceStages = PipelineStage::Transfer;
         dependency.sourceAccess = ResourceAccess::TransferRead;
         dependency.destinationStages = PipelineStage::ColorAttachmentOutput;
         dependency.destinationAccess = ResourceAccess::ColorAttachmentWrite;
-        assert(encoder->transition(target, dependency).success);
+        assert(encoder->transition(target, dependency).ok());
         auto command = encoder->finish();
-        assert(command && command->commandCount() == 5u);
-        assert(f_.device->queue().submit(*command).success
+        assert(command && command.value()->commandCount() == 5u);
+        assert(f_.device->queue().submit(*command.value()).success
             && waitMetalRhiNativeQueueIdle(f_.diagnostic));
         core::ByteBuffer actual(bytes, std::uint8_t{0xcdu}, &core::defaultCpuMemoryResource());
         assert(readMetalRhiNativeBuffer(

@@ -2,7 +2,7 @@
 
 #include "core/memory/cpu_allocator.h"
 #include "rhi/backends/metal/metal_native_runtime.h"
-#include "rhi/frontend/memory_staging_upload_pool.h"
+#include "rhi/frontend/memory/memory_staging_upload_pool.h"
 
 #include <Metal/Metal.h>
 #include <TargetConditionals.h>
@@ -20,8 +20,12 @@ id<MTLDevice> defaultMetalDevice()
 
 class MetalRhiStagingBufferPayload final {
 public:
-    MetalRhiStagingBufferPayload(id<MTLBuffer> buffer, std::shared_ptr<void> nativeDevice)
-        : buffer_(buffer), nativeDevice_(std::move(nativeDevice))
+    MetalRhiStagingBufferPayload(
+        NSUInteger sizeBytes, MTLResourceOptions options, std::shared_ptr<void> nativeDevice)
+        : buffer_(
+              [reinterpret_cast<id<MTLDevice>>(nativeDevice.get()) newBufferWithLength:sizeBytes
+                                                                               options:options]),
+          nativeDevice_(std::move(nativeDevice))
     {}
 
     ~MetalRhiStagingBufferPayload()
@@ -118,15 +122,16 @@ bool MetalRhiStagingUploadPool::createPage(std::uint32_t pageIndex, std::uint64_
         lastDiagnostics_ = "Metal RHI upload staging capacity exceeds native size range";
         return false;
     }
-    id<MTLBuffer> buffer = [device newBufferWithLength:static_cast<NSUInteger>(capacityBytes)
-                                               options:options];
-    if (buffer == nil) {
+    pages_.reserve(pages_.size() + 1u);
+    // makeShared admits the C++ owner before its constructor creates the
+    // native buffer. CPU allocation failure cannot orphan a retained buffer.
+    auto payload = arp::core::makeShared<MetalRhiStagingBufferPayload>(
+        static_cast<NSUInteger>(capacityBytes), options, metalRhiNativeDeviceIdentity());
+    if (payload->buffer() == nil) {
         lastDiagnostics_ = "Metal RHI upload staging failed to allocate MTLBuffer";
         return false;
     }
 
-    auto payload =
-        arp::core::makeShared<MetalRhiStagingBufferPayload>(buffer, metalRhiNativeDeviceIdentity());
     if (payload->mappedData() == nullptr) {
         lastDiagnostics_ = "Metal RHI upload staging buffer is not CPU-mappable";
         return false;
@@ -140,5 +145,3 @@ bool MetalRhiStagingUploadPool::createPage(std::uint32_t pageIndex, std::uint64_
 }
 
 } // namespace arp::rhi_metal
-
-#include "rhi/backends/metal/metal_staging_upload_pool_common.inl"

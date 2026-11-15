@@ -67,7 +67,7 @@ void MetalOriginalDeviceNativeResultLossSource::observeDeviceRemoval(
 }
 
 MetalOriginalDeviceNativeResultLoss::MetalOriginalDeviceNativeResultLoss(ConstructionKey,
-    const rhi::OriginalDeviceLifetime::NativeLossReceiver& receiver,
+    const rhi::OriginalDeviceNativeLossReceiver& receiver,
     rhi::OriginalDeviceNativeResultLossBudget budget,
     std::shared_ptr<MetalOriginalDeviceNativeResultLossSource> source)
     : receiver_(receiver), budget_(budget), source_(std::move(source))
@@ -80,7 +80,7 @@ MetalOriginalDeviceNativeResultLoss::~MetalOriginalDeviceNativeResultLoss()
 
 std::shared_ptr<rhi::OriginalDeviceNativeLossBinding> MetalOriginalDeviceNativeResultLoss::prepare(
     std::shared_ptr<MetalOriginalDeviceNativeResultLossSource> source,
-    const rhi::OriginalDeviceLifetime::NativeLossReceiver& receiver,
+    const rhi::OriginalDeviceNativeLossReceiver& receiver,
     const rhi::OriginalDeviceNativeResultLossBudget& budget,
     std::shared_ptr<core::CpuMemoryQuota> quota,
     const char*& diagnostic)

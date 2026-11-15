@@ -1,9 +1,10 @@
 #pragma once
-#include "2d/sprite_draw_plan.h"
 #include "renderer/materials/texture_upload.h"
 #include "renderer/render_graph/render_graph.h"
 #include "renderer/renderer_common.h"
-#include "rhi/frontend/ordered_graphics_execution.h"
+#include "renderer/sprites/sprite_draw_packet.h"
+#include "renderer/sprites/sprite_view.h"
+#include "rhi/frontend/command/ordered_graphics_execution.h"
 
 namespace arp::renderer {
 struct Scene2DRendererDesc {
@@ -29,13 +30,9 @@ struct Scene2DOrderedFrame {
     std::uint64_t frameIndex = 0;
 };
 
-class Scene2DRenderer final : public resource::ResourceLifecycleObserver {
+class Scene2DRenderer final {
 public:
-    Scene2DRenderer(rhi::GpuDevice& device, resource::ResourceManager& resources)
-        : device_(device), resources_(resources)
-    {
-        resources_.addLifecycleObserver(*this);
-    }
+    explicit Scene2DRenderer(rhi::GpuDevice& device) : device_(device) {}
 
     ~Scene2DRenderer();
     RendererResult create(const Scene2DRendererDesc&);
@@ -43,21 +40,14 @@ public:
     RendererResult createOrdered(const Scene2DOrderedRendererDesc&);
     RendererResult addOrderedPass(render_graph::FrameGraph&,
         render_graph::TextureHandle target,
-        const scene2d::SpriteDrawPlan&,
+        const SpriteDrawPacket&,
         const Scene2DOrderedFrame&,
         rhi::LoadOp,
         rhi::Color clearColor = {});
-    RendererResult prepareAtlas(resource::ResourceHandle<scene2d::SpriteAtlasResource> atlas);
+    RendererResult prepareAtlas(SpriteAtlasLease atlas);
     RendererResult draw(rhi::GpuTexture& target,
-        const scene2d::SpriteDrawPlan& plan,
-        const scene2d::Viewport2DMapping& mapping,
-        core::Vec2 camera,
-        float pixelsPerUnit,
-        std::uint64_t frameIndex);
-    RendererResult recordInto(rhi::CommandEncoder& encoder,
-        rhi::GpuTexture& target,
-        const scene2d::SpriteDrawPlan& plan,
-        const scene2d::Viewport2DMapping& mapping,
+        const SpriteDrawPacket& plan,
+        const Viewport2DMapping& mapping,
         core::Vec2 camera,
         float pixelsPerUnit,
         std::uint64_t frameIndex);
@@ -69,24 +59,26 @@ public:
         if (slots_.empty())
             return false;
         const auto& slot = slots_[frameIndex % slots_.size()];
-        return !slot.pending || slot.completion->getValue() >= slot.submittedValue;
+        return !slot.pending || slot.completion && slot.completion->completed();
     }
 
     std::uint32_t lastDrawCount() const { return lastDrawCount_; }
 
-    bool beforeResourceUnload(resource::NameView) noexcept override;
-    bool beforeRetiredResourcesRelease() noexcept override;
+    // Explicit cache retirement. A CPU packet release is not GPU completion.
+    // Returns false while recorded/submitted work still references the atlas.
+    bool retireAtlas(const SpriteAtlasLease&) noexcept;
 
 private:
     RendererResult createImpl(const Scene2DRendererDesc&, const rhi::ShaderPackageDesc*);
     struct OrderedState;
     bool readyOrderedFrame(std::uint64_t) const;
     bool releaseOrderedReferences() noexcept;
-    bool unloadOrderedAtlas(resource::NameView) noexcept;
-    RendererResult prepareOrderedAtlas(resource::ResourceHandle<scene2d::SpriteAtlasResource>);
+    bool retireOrderedAtlas(const SpriteAtlasLease&) noexcept;
+    bool releaseCompletedReferences() noexcept;
+    RendererResult prepareOrderedAtlas(SpriteAtlasLease);
 
     struct Atlas {
-        resource::ResourceHandle<scene2d::SpriteAtlasResource> source;
+        SpriteAtlasLease source;
         core::UniquePtr<rhi::GpuTexture> texture;
         core::UniquePtr<rhi::GpuTextureView> view;
         core::UniquePtr<rhi::DescriptorArena> arena;
@@ -95,14 +87,12 @@ private:
 
     struct Slot {
         core::UniquePtr<rhi::GpuBuffer> instances;
-        core::UniquePtr<rhi::GpuTimelineSemaphore> completion;
-        std::uint64_t submittedValue = 0;
+        std::shared_ptr<const rhi::GpuCompletion> completion;
         core::UniquePtr<rhi::CommandBuffer> commands;
         bool pending = false;
     };
 
     rhi::GpuDevice& device_;
-    resource::ResourceManager& resources_;
     Scene2DRendererDesc desc_;
     rhi::ShaderPackageDesc package_;
     core::UniquePtr<rhi::PipelineLayout> layout_;

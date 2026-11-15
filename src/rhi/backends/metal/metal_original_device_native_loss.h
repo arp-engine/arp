@@ -1,6 +1,6 @@
 #pragma once
-#include "rhi/frontend/resource_device_lifetime.h"
-#include "rhi/frontend/resource_device_native_loss.h"
+#include "rhi/frontend/resource/resource_device_lifetime.h"
+#include "rhi/frontend/resource/resource_device_native_loss.h"
 
 #include <atomic>
 #include <mutex>
@@ -75,13 +75,13 @@ class MetalOriginalDeviceNativeResultLoss final : public rhi::OriginalDeviceNati
 
 public:
     MetalOriginalDeviceNativeResultLoss(ConstructionKey,
-        const rhi::OriginalDeviceLifetime::NativeLossReceiver&,
+        const rhi::OriginalDeviceNativeLossReceiver&,
         rhi::OriginalDeviceNativeResultLossBudget,
         std::shared_ptr<MetalOriginalDeviceNativeResultLossSource>);
     ~MetalOriginalDeviceNativeResultLoss() override;
     static std::shared_ptr<rhi::OriginalDeviceNativeLossBinding> prepare(
         std::shared_ptr<MetalOriginalDeviceNativeResultLossSource>,
-        const rhi::OriginalDeviceLifetime::NativeLossReceiver&,
+        const rhi::OriginalDeviceNativeLossReceiver&,
         const rhi::OriginalDeviceNativeResultLossBudget&,
         std::shared_ptr<core::CpuMemoryQuota>,
         const char*&);
@@ -91,7 +91,7 @@ public:
 private:
     void deliverNativeLoss() const noexcept;
     enum class Phase { Unissued, Armed, NativeLost, Detached };
-    const rhi::OriginalDeviceLifetime::NativeLossReceiver receiver_;
+    const rhi::OriginalDeviceNativeLossReceiver receiver_;
     const rhi::OriginalDeviceNativeResultLossBudget budget_;
     const std::shared_ptr<MetalOriginalDeviceNativeResultLossSource> source_;
     mutable std::atomic<Phase> phase_{Phase::Unissued};

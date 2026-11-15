@@ -8,7 +8,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <cstring>
 #include <memory>
 #include <string>
 #include <type_traits>
@@ -63,8 +62,6 @@ public:
 
     std::uint32_t sourceRangesVersion() const { return sourceRangesVersion_; }
 
-    uint64_t backendResourceId() const { return backendResourceId_; }
-
     bool compatibleWith(const MeshAsset& mesh) const
     {
         const auto vertexBytes =
@@ -76,18 +73,9 @@ public:
             && indexBuffer_->desc().sizeBytes == indexBytes;
     }
 
-    void setBackendResourceId(uint64_t id) { backendResourceId_ = id; }
-
-    bool immutable() const noexcept { return immutable_; }
-
-    void markImmutable() noexcept
-    {
-        immutable_ = true;
-        if (vertexBuffer_)
-            vertexBuffer_->sealHostWrites();
-        if (indexBuffer_)
-            indexBuffer_->sealHostWrites();
-    }
+    // Retain allocations after an uncertain update, but never expose mixed
+    // vertex/index contents as a valid draw. Recovery uses the normal upload.
+    void invalidateContents() noexcept { indexCount_ = 0u; }
 
     void reset(arp::core::UniquePtr<rhi::GpuBuffer> vertexBuffer,
         arp::core::UniquePtr<rhi::GpuBuffer> indexBuffer,
@@ -106,7 +94,6 @@ public:
         submeshBounds_ = std::move(submeshBounds);
         sourceRanges_ = std::move(sourceRanges);
         sourceRangesVersion_ = sourceRangesVersion;
-        immutable_ = false;
     }
 
     void updateMetadata(size_t vertexCount,
@@ -125,7 +112,6 @@ public:
     }
 
 private:
-    friend class ImmutableMeshUpload;
     arp::core::UniquePtr<rhi::GpuBuffer> vertexBuffer_;
     arp::core::UniquePtr<rhi::GpuBuffer> indexBuffer_;
     size_t vertexCount_ = 0;
@@ -134,8 +120,6 @@ private:
     std::pmr::vector<SubmeshDrawBounds> submeshBounds_{&core::defaultCpuMemoryResource()};
     core::pmr::Vector<assets::MeshSourceRange> sourceRanges_{&core::defaultCpuMemoryResource()};
     std::uint32_t sourceRangesVersion_ = 0u;
-    uint64_t backendResourceId_ = 0;
-    bool immutable_ = false;
 };
 
 struct MeshGpuBufferResult {
@@ -210,21 +194,9 @@ inline std::pmr::vector<SubmeshDrawBounds> calculateSubmeshDrawBounds(const Mesh
     return bounds;
 }
 
-// Host-visible encoded stream: source vertex order, positions and all index/section
-// metadata remain authoritative. Consumer authors the matching L2 vertex layout.
-template <class Vertex>
-inline MeshGpuBufferResult uploadMeshVertexStreamToRhi(
-    rhi::GpuDevice& device, const MeshAsset& mesh, const core::pmr::Vector<Vertex>& vertices)
+inline MeshGpuBufferResult uploadMeshToRhi(rhi::GpuDevice& device, const MeshAsset& mesh)
 {
-    static_assert(std::is_trivially_copyable_v<Vertex> && sizeof(Vertex) % 4 == 0);
-    static_assert(sizeof(vertices[0].position) == sizeof(mesh.vertices[0].position));
-    if (vertices.size() != mesh.vertices.size())
-        return {false, "MESH-VERTEX-STREAM-COUNT", {}};
-    for (std::size_t i = 0; i < vertices.size(); ++i)
-        if (std::memcmp(
-                vertices[i].position, mesh.vertices[i].position, sizeof(mesh.vertices[i].position))
-            != 0)
-            return {false, "MESH-VERTEX-STREAM-POSITION", {}};
+    static_assert(std::is_trivially_copyable_v<MeshVertex> && sizeof(MeshVertex) % 4 == 0);
     try {
         assets::validateMeshSourceRanges(mesh);
     } catch (const core::DiagnosticError& error) {
@@ -234,33 +206,39 @@ inline MeshGpuBufferResult uploadMeshVertexStreamToRhi(
         return MeshGpuBufferResult{false, "mesh is not valid for indexed draw", {}};
     }
 
-    auto vertexBuffer = device.createBuffer(rhi::BufferDesc{
+    auto bufferCreation0 = device.createBuffer(rhi::BufferDesc{
         "MeshVertices",
-        static_cast<uint64_t>(vertices.size() * sizeof(Vertex)),
+        static_cast<uint64_t>(mesh.vertices.size() * sizeof(MeshVertex)),
         rhi::ResourceUsage::VertexBuffer | rhi::ResourceUsage::CopyDst,
         rhi::MemoryUsage::CpuToGpu,
         rhi::ResourceState::ShaderRead,
     });
-    auto indexBuffer = device.createBuffer(rhi::BufferDesc{
+    if (!bufferCreation0)
+        return {false, bufferCreation0.status().diagnosticId(), {}};
+    auto vertexBuffer = std::move(bufferCreation0).takeValue();
+    auto bufferCreation1 = device.createBuffer(rhi::BufferDesc{
         "MeshIndices",
         static_cast<uint64_t>(mesh.indices.size() * sizeof(uint32_t)),
         rhi::ResourceUsage::IndexBuffer | rhi::ResourceUsage::CopyDst,
         rhi::MemoryUsage::CpuToGpu,
         rhi::ResourceState::ShaderRead,
     });
-    if (!vertexBuffer || !indexBuffer) {
-        return MeshGpuBufferResult{false, "RHI buffer creation failed", {}};
+    if (!bufferCreation1)
+        return {false, bufferCreation1.status().diagnosticId(), {}};
+    auto indexBuffer = std::move(bufferCreation1).takeValue();
+    const auto vertexWritten = device.writeBuffer(*vertexBuffer,
+        mesh.vertices.data(),
+        static_cast<uint64_t>(mesh.vertices.size() * sizeof(MeshVertex)));
+    if (!vertexWritten.ok()) {
+        return MeshGpuBufferResult{false, vertexWritten.diagnosticId(), {}};
     }
-    const auto vertexWritten = device.writeBuffer(
-        *vertexBuffer, vertices.data(), static_cast<uint64_t>(vertices.size() * sizeof(Vertex)));
-    if (!vertexWritten.success) {
-        return MeshGpuBufferResult{false, vertexWritten.diagnostics, {}};
-    }
-    const auto indexWritten = device.writeBuffer(*indexBuffer,
+    const auto indexWritten = device.writeIndexBuffer(*indexBuffer,
         mesh.indices.data(),
-        static_cast<uint64_t>(mesh.indices.size() * sizeof(uint32_t)));
-    if (!indexWritten.success) {
-        return MeshGpuBufferResult{false, indexWritten.diagnostics, {}};
+        static_cast<uint64_t>(mesh.indices.size() * sizeof(uint32_t)),
+        rhi::IndexFormat::Uint32,
+        mesh.indices.size());
+    if (!indexWritten.ok()) {
+        return MeshGpuBufferResult{false, indexWritten.diagnosticId(), {}};
     }
 
     MeshGpuBuffer uploaded;
@@ -275,16 +253,19 @@ inline MeshGpuBufferResult uploadMeshVertexStreamToRhi(
     return MeshGpuBufferResult{true, "", std::move(uploaded)};
 }
 
-inline MeshGpuBufferResult uploadMeshToRhi(rhi::GpuDevice& device, const MeshAsset& mesh)
-{
-    return uploadMeshVertexStreamToRhi(device, mesh, mesh.vertices);
-}
-
 inline MeshGpuBufferUploadResult uploadOrUpdateMeshToRhi(
     rhi::GpuDevice& device, const MeshAsset& mesh, MeshGpuBuffer& output)
 {
-    if (output.immutable())
-        return {false, "IMMUTABLE-MESH-UPDATE-FORBIDDEN", false};
+    if (output.validForIndexedDraw()
+        && (output.vertexBuffer().hostWritesSealed() || output.indexBuffer().hostWritesSealed()))
+        return {false, "MESH-IMMUTABLE-UPDATE", false};
+    if (!output.compatibleWith(mesh)) {
+        auto uploaded = uploadMeshToRhi(device, mesh);
+        if (!uploaded.success)
+            return {false, std::move(uploaded.diagnostics), false};
+        output = std::move(uploaded.mesh);
+        return {true, "", false};
+    }
     try {
         assets::validateMeshSourceRanges(mesh);
     } catch (const core::DiagnosticError& error) {
@@ -294,37 +275,39 @@ inline MeshGpuBufferUploadResult uploadOrUpdateMeshToRhi(
         return MeshGpuBufferUploadResult{false, "mesh is not valid for indexed draw", false};
     }
 
-    if (output.compatibleWith(mesh)) {
-        const auto vertexWritten = device.writeBuffer(output.vertexBuffer(),
-            mesh.vertices.data(),
-            static_cast<std::uint64_t>(mesh.vertices.size() * sizeof(MeshVertex)));
-        if (!vertexWritten.success) {
-            return MeshGpuBufferUploadResult{false, vertexWritten.diagnostics, true};
-        }
-        // Compatibility means the existing allocations have sufficient and
-        // matching capacity. It does not make index order immutable: terrain
-        // LOD stitching changes topology while retaining its index count.
-        const auto indexWritten = device.writeBuffer(output.indexBuffer(),
-            mesh.indices.data(),
-            static_cast<std::uint64_t>(mesh.indices.size() * sizeof(std::uint32_t)));
-        if (!indexWritten.success) {
-            return MeshGpuBufferUploadResult{false, indexWritten.diagnostics, true};
-        }
-        output.updateMetadata(mesh.vertices.size(),
-            mesh.indices.size(),
-            mesh.submeshes,
-            calculateSubmeshDrawBounds(mesh),
-            mesh.sourceRanges,
-            mesh.sourceRangesVersion);
-        return MeshGpuBufferUploadResult{true, "", true};
+    // All fallible CPU preparation precedes mutation of the existing buffers.
+    core::pmr::Vector<Submesh> submeshes(mesh.submeshes, &core::defaultCpuMemoryResource());
+    auto bounds = calculateSubmeshDrawBounds(mesh);
+    core::pmr::Vector<assets::MeshSourceRange> sourceRanges(
+        mesh.sourceRanges, &core::defaultCpuMemoryResource());
+    const auto previousContent = output.indexBuffer().initializedIndexContent();
+    // Compatibility means the existing allocations have sufficient and
+    // matching capacity. It does not make index order immutable: terrain
+    // LOD stitching changes topology while retaining its index count. Admit
+    // the index write first so in-flight indexed readers block both writes.
+    const auto indexWritten = device.writeIndexBuffer(output.indexBuffer(),
+        mesh.indices.data(),
+        static_cast<std::uint64_t>(mesh.indices.size() * sizeof(std::uint32_t)),
+        rhi::IndexFormat::Uint32,
+        mesh.indices.size());
+    if (!indexWritten.ok()) {
+        if (!previousContent || previousContent->diagnostic())
+            output.invalidateContents();
+        return MeshGpuBufferUploadResult{false, indexWritten.diagnosticId(), true};
     }
-
-    auto uploaded = uploadMeshToRhi(device, mesh);
-    if (!uploaded.success) {
-        return MeshGpuBufferUploadResult{false, std::move(uploaded.diagnostics), false};
-    }
-    output = std::move(uploaded.mesh);
-    return MeshGpuBufferUploadResult{true, "", false};
+    output.invalidateContents();
+    const auto vertexWritten = device.writeBuffer(output.vertexBuffer(),
+        mesh.vertices.data(),
+        static_cast<std::uint64_t>(mesh.vertices.size() * sizeof(MeshVertex)));
+    if (!vertexWritten.ok())
+        return MeshGpuBufferUploadResult{false, vertexWritten.diagnosticId(), true};
+    output.updateMetadata(mesh.vertices.size(),
+        mesh.indices.size(),
+        std::move(submeshes),
+        std::move(bounds),
+        std::move(sourceRanges),
+        mesh.sourceRangesVersion);
+    return MeshGpuBufferUploadResult{true, "", true};
 }
 
 } // namespace arp::renderer

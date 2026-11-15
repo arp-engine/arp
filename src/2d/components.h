@@ -2,7 +2,7 @@
 
 #include "2d/bounds.h"
 #include "reflection/reflection_macros.h"
-#include "renderer/runtime_scene.h"
+#include "renderer/runtime_handles.h"
 #include "scene/component.h"
 #include "scene/render_extract.h"
 

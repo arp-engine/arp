@@ -96,7 +96,7 @@ public:
         command.reset();
         assert(!otherQuota->liveBytes());
         otherQuota.reset();
-        auto foreign = createMetalRhiDevice(OrdinaryGraphicsFixture::deviceDesc());
+        auto foreign = createMetalRhiDevice(OrdinaryGraphicsFixture::deviceDesc()).takeValue();
         assert(foreign);
         command = makeCommand(metalRhiIssuingResourceRegistry(*foreign), f_.quota);
         reject("RHI-METAL-CANONICAL-PRODUCER-ISSUER-MISMATCH");
@@ -110,11 +110,13 @@ public:
         const auto gpu = f_.device->memoryStats().allocatedBytes,
                    capacity = f_.device->memoryStats().budgetCapacityBytes;
         for (const auto available : {Root::minimumNewBytes, Root::minimumNewBytes - 1u}) {
-            auto pressure = f_.device->createBuffer({"ClosedAdmissionGpuBudget",
-                capacity - gpu - available,
-                ResourceUsage::StorageBuffer,
-                MemoryUsage::CpuToGpu,
-                ResourceState::ShaderRead});
+            auto pressure = f_.device
+                                ->createBuffer({"ClosedAdmissionGpuBudget",
+                                    capacity - gpu - available,
+                                    ResourceUsage::StorageBuffer,
+                                    MemoryUsage::CpuToGpu,
+                                    ResourceState::ShaderRead})
+                                .takeValue();
             assert(pressure);
             auto candidate = prepare();
             if (available == Root::minimumNewBytes)

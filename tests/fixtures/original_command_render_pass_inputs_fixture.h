@@ -1,8 +1,9 @@
 #pragma once
 #include "cpu_quota_factory_fixture.h"
 #include "rhi/backends/vulkan/vulkan_render_pass_storage.h"
-#include "rhi/frontend/command_render_pass_storage.h"
-#include "rhi/frontend/command_usage.h"
+#include "rhi/frontend/command/command_render_pass_storage.h"
+#include "rhi/frontend/command/command_usage.h"
+#include "rhi/frontend/pipeline/pipeline_state_copy.h"
 #include "rhi/gpu_device.h"
 
 #include <cassert>
@@ -41,13 +42,13 @@ public:
         std::array<Sources::Source, 6> retained{};
         std::array<const rhi::GpuTextureView*, 3> views{};
         for (std::size_t i = 0u; i < physical.size(); ++i) {
-            auto texture = device.createTexture(physical[i]);
+            auto texture = device.createTexture(physical[i]).takeValue();
             assert(texture);
             rhi::TextureViewDesc view;
             view.format = physical[i].format;
             view.usage = rhi::TextureUsage::RenderAttachment;
             view.aspect = i == 2u ? rhi::TextureAspect::Depth : rhi::TextureAspect::Color;
-            auto viewObject = device.createTextureView(*texture, view);
+            auto viewObject = device.createTextureView(*texture, view).takeValue();
             assert(viewObject);
             views[i] = viewObject.get();
             auto parent = rhi::OriginalCommandTextureLease::prepareOriginal(

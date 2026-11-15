@@ -1,7 +1,7 @@
 #pragma once
 
 #include "core/math/unsigned_range.h"
-#include "rhi/frontend/command_indirect_commands.h"
+#include "rhi/frontend/model/command_indirect_commands.h"
 
 namespace arp::rhi::semantics {
 

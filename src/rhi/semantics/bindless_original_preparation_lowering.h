@@ -1,5 +1,5 @@
 #pragma once
-#include "rhi/gpu_bindless.h"
+#include "rhi/frontend/model/bindless_types.h"
 
 namespace arp::rhi::semantics {
 // Cold original scalar buffers: /1 Compute; /2 Fragment with an unindexed
@@ -29,6 +29,12 @@ public:
 
     static constexpr Decision lowering(Backend backend, std::uint32_t version = 1u) noexcept
     {
+        if (backend == Backend::WebGPU) {
+            Decision unavailable{};
+            unavailable.diagnostic = "RHI-WEBGPU-BINDLESS-UNSUPPORTED";
+            return unavailable;
+        }
+
         if (version != 1u && version != 2u && version != 3u && version != 4u && version != 5u
             && version != 6u && version != 7u && version != 8u && version != 9u && version != 10u
             && version != 11u && version != 12u)
@@ -40,8 +46,6 @@ public:
                     true,
                     false,
                     "RHI-BINDLESS-ORDINARY-DEPTH-PREPARATION-NULL-VALIDATOR-ONLY"};
-            case Backend::WebGPU:
-                return {true, false, false, nullptr};
             case Backend::Vulkan:
                 return {
                     false, false, false, "RHI-VULKAN-BINDLESS-ORDINARY-DEPTH-PREPARATION-PROFILE"};
@@ -53,6 +57,8 @@ public:
                     false,
                     false,
                     "RHI-WEBGL1-BINDLESS-ORDINARY-DEPTH-PREPARATION-UNSUPPORTED"};
+            case Backend::WebGPU:
+                break;
             }
             return {};
         }
@@ -63,8 +69,6 @@ public:
                     true,
                     false,
                     "RHI-BINDLESS-ORDINARY-COLOR-PREPARATION-NULL-VALIDATOR-ONLY"};
-            case Backend::WebGPU:
-                return {true, false, false, nullptr};
             case Backend::Vulkan:
                 return {false,
                     false,
@@ -80,6 +84,8 @@ public:
                     false,
                     false,
                     "RHI-WEBGL1-BINDLESS-ORDINARY-COLOR-PREPARATION-UNSUPPORTED"};
+            case Backend::WebGPU:
+                break;
             }
             return {};
         }
@@ -89,9 +95,11 @@ public:
                 return {false, true, false, "RHI-BINDLESS-ORIGINAL-PREPARATION-NULL-PROFILE"};
             case Backend::Vulkan:
             case Backend::Metal:
-            case Backend::WebGPU:
+
                 return {true, false, false, nullptr};
             case Backend::WebGL:
+                break;
+            case Backend::WebGPU:
                 break;
             }
             return {};
@@ -104,9 +112,9 @@ public:
                 return {true, false, false, nullptr};
             case Backend::Metal:
                 return {true, false, false, nullptr};
-            case Backend::WebGPU:
-                return {false, false, false, "RHI-BINDLESS-ORIGINAL-PREPARATION-WEBGPU-PROFILE"};
             case Backend::WebGL:
+                break;
+            case Backend::WebGPU:
                 break;
             }
             return {};
@@ -118,9 +126,9 @@ public:
             return {false, false, false, "RHI-BINDLESS-ORIGINAL-PREPARATION-VULKAN-PROFILE"};
         case Backend::Metal:
             return {false, false, false, "RHI-BINDLESS-ORIGINAL-PREPARATION-METAL-UNAVAILABLE"};
-        case Backend::WebGPU:
-            return {true, false, false, nullptr};
         case Backend::WebGL:
+            break;
+        case Backend::WebGPU:
             break;
         }
         return {};

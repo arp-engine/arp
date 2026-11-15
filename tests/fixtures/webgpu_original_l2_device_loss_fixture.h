@@ -1,10 +1,12 @@
 #pragma once
+
 #include "cpu_quota_factory_fixture.h"
 #include "original_state_transaction_ownership_fixture.h"
 #include "rhi/backends/webgpu/webgpu_backend_objects.h"
 #include "rhi/backends/webgpu/webgpu_canonical_native_closure.h"
 #include "rhi/backends/webgpu/webgpu_device.h"
-#include "rhi/frontend/command_state.h"
+#include "rhi/frontend/command/command_state.h"
+#include "rhi/frontend/resource/resource_loss_validation.h"
 #include "webgpu_async_wait_fixture.h"
 
 #include <cstdio>
@@ -72,7 +74,7 @@ class WebGpuOriginalL2DeviceLossFixture final {
         std::shared_ptr<core::CpuMemoryQuota> recordingQuota = quota();
         std::shared_ptr<rhi::OriginalCommandStateTransaction> transaction;
         std::shared_ptr<const rhi_webgpu::WebGpuCanonicalNativeClosure> canonicalClosure;
-        rhi::OriginalDeviceLifetime::Ticket ticket;
+        rhi::OriginalDeviceLifetimeTicket ticket;
         std::optional<rhi::OriginalDeviceNativeLossObservation> lossObservation;
         rhi::OriginalResourceRegistrationTicket bufferRecord, textureRecord, viewRecord;
         std::optional<rhi::GpuBuffer::CommittedStateObservation> bufferObservation;
@@ -105,8 +107,9 @@ public:
         const auto cold = [&] {
             auto device = create();
             assert(device
-                && !device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, domain));
-            const auto* id = device->prepareOriginalDeviceNativeLoss(request, subscription);
+                && device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, domain).ok());
+            const auto idStatus = device->prepareOriginalDeviceNativeLoss(request, subscription);
+            const auto* id = idStatus.diagnosticId();
             if (id) {
                 is(id, "RHI-ORIGINAL-DEVICE-LOSS-ALLOCATION");
                 device.reset();
@@ -120,53 +123,53 @@ public:
         {
             auto device = create();
             assert(device);
-            is(device->prepareOriginalDeviceNativeLoss(request, subscription),
+            is(device->prepareOriginalDeviceNativeLoss(request, subscription).diagnosticId(),
                 "RHI-ORIGINAL-DEVICE-LOSS-DOMAIN-UNPREPARED");
-            assert(!device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, domain));
-            is(device->prepareOriginalDeviceNativeLoss(request, domain),
+            assert(device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, domain).ok());
+            is(device->prepareOriginalDeviceNativeLoss(request, domain).diagnosticId(),
                 "RHI-ORIGINAL-DEVICE-LOSS-QUOTA-DOMAIN");
             {
                 core::CpuMemoryQuotaLease full(subscription, bytes);
                 assert(full.charged());
-                is(device->prepareOriginalDeviceNativeLoss(request, subscription),
+                is(device->prepareOriginalDeviceNativeLoss(request, subscription).diagnosticId(),
                     "RHI-ORIGINAL-DEVICE-LOSS-ALLOCATION");
             }
             const auto before = subscription->liveBytes();
             captureNext(0u, true);
-            is(device->prepareOriginalDeviceNativeLoss(request, subscription),
+            is(device->prepareOriginalDeviceNativeLoss(request, subscription).diagnosticId(),
                 "RHI-ORIGINAL-DEVICE-LOSS-NATIVE-BINDING");
             restoreCapture();
             assert(subscription->liveBytes() == before);
             captureNext(1u);
-            assert(!device->prepareOriginalDeviceNativeLoss(request, subscription));
+            assert(device->prepareOriginalDeviceNativeLoss(request, subscription).ok());
             restoreCapture();
             assert(!device->originalDeviceNativeLossDiagnostic());
             subscription->setLimitBytes(bytes - 1u);
             is(device->originalDeviceNativeLossDiagnostic(), "RHI-DEVICE-LOSS-REGISTRATION-QUOTA");
             subscription->setLimitBytes(bytes);
             assert(!device->originalDeviceNativeLossDiagnostic());
-            is(device->prepareOriginalDeviceNativeLoss(request, subscription),
+            is(device->prepareOriginalDeviceNativeLoss(request, subscription).diagnosticId(),
                 "RHI-ORIGINAL-DEVICE-LOSS-ALREADY-PREPARED");
             const auto ticket = device->originalDeviceLifetimeTicket();
-            assert(!CpuQuotaFactoryFixture::verifyHotNoAllocation(
+            assert(CpuQuotaFactoryFixture::verifyHotNoAllocation(
                 std::array{domain, subscription}, [&]() noexcept {
                     if (const auto* id = device->originalDeviceNativeLossDiagnostic())
-                        return id;
-                    if (const auto* id = device->detachOriginalDeviceNativeLoss())
-                        return id;
+                        return rhi::Status::failure(id);
+                    if (const auto status = device->detachOriginalDeviceNativeLoss(); !status)
+                        return status;
                     is(ticket.diagnostic(), "RHI-ORIGINAL-DEVICE-LIFETIME-RETIRED");
-                    is(device->detachOriginalDeviceNativeLoss(),
+                    is(device->detachOriginalDeviceNativeLoss().diagnosticId(),
                         "RHI-ORIGINAL-DEVICE-LOSS-RETIRED");
-                    return static_cast<const char*>(nullptr);
+                    return rhi::Status::success();
                 }));
         }
         assert(!domain->liveBytes() && !subscription->liveBytes());
         {
             auto device = create();
             assert(device
-                && !device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, domain));
+                && device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, domain).ok());
             captureNext(2u);
-            assert(!device->prepareOriginalDeviceNativeLoss(request, subscription));
+            assert(device->prepareOriginalDeviceNativeLoss(request, subscription).ok());
             restoreCapture();
             // Actual device destruction suppresses captured userdata without delivery.
             device.reset();
@@ -176,35 +179,39 @@ public:
             auto device = create();
             auto registry = quota();
             assert(device
-                && !device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, domain));
-            assert(!device->prepareOriginalResourceRegistration(
-                {1u, true, 1u, 0u, 0u, 5u, bytes}, registry));
-            is(device->prepareOriginalDeviceNativeLoss(request, subscription),
+                && device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, domain).ok());
+            assert(device
+                    ->prepareOriginalResourceRegistration(
+                        {1u, true, 1u, 0u, 0u, 5u, bytes}, registry)
+                    .ok());
+            is(device->prepareOriginalDeviceNativeLoss(request, subscription).diagnosticId(),
                 "RHI-ORIGINAL-DEVICE-LOSS-REGISTRY-ALREADY-PREPARED");
         }
         live_ = core::makeUnique<Live>();
         auto& live = *live_;
         live.device = create();
         assert(live.device);
-        assert(
-            !live.device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, live.quotas[0]));
+        assert(live.device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, live.quotas[0])
+                .ok());
         captureNext(3u);
-        assert(!live.device->prepareOriginalDeviceNativeLoss(request, live.quotas[1]));
+        assert(live.device->prepareOriginalDeviceNativeLoss(request, live.quotas[1]).ok());
         restoreCapture();
-        const char* lossDiagnostic = nullptr;
-        auto observed = live.device->observeOriginalDeviceNativeLoss(lossDiagnostic);
-        assert(observed && !lossDiagnostic);
-        live.lossObservation.emplace(*observed);
-        observed.reset();
+
+        auto observed = live.device->observeOriginalDeviceNativeLoss();
+        assert(observed);
+        live.lossObservation.emplace(observed.value());
+        static_cast<void>(std::move(observed).takeValue());
         assert(!live.device->validateOriginalDeviceNativeLoss(*live.lossObservation));
-        assert(!live.device->prepareOriginalResourceRegistration(
-            {1u, true, 2u, 1u, 1u, 11u, bytes}, live.quotas[2]));
+        assert(live.device
+                ->prepareOriginalResourceRegistration(
+                    {1u, true, 2u, 1u, 1u, 11u, bytes}, live.quotas[2])
+                .ok());
         live.ticket = live.device->originalDeviceLifetimeTicket();
         rhi::BufferDesc buffer;
         buffer.sizeBytes = 64u;
         buffer.usage = rhi::ResourceUsage::CopySrc | rhi::ResourceUsage::CopyDst;
         buffer.initialState = S::CopySrc;
-        auto b = live.device->createBuffer(buffer);
+        auto b = live.device->createBuffer(buffer).takeValue();
         assert(b);
         live.buffer = b.get();
         rhi::TextureDesc texture;
@@ -213,7 +220,7 @@ public:
         texture.usage = rhi::TextureUsage::CopySrc | rhi::TextureUsage::CopyDst
             | rhi::TextureUsage::RenderAttachment;
         texture.initialState = S::CopySrc;
-        auto t = live.device->createTexture(texture);
+        auto t = live.device->createTexture(texture).takeValue();
         assert(t);
         live.texture = t.get();
         rhi::TextureViewDesc view;
@@ -227,10 +234,10 @@ public:
         parentPayload->ownerDevice = nullptr;
         auto rejectedView = live.device->createTextureView(*t, view);
         assert(!rejectedView);
-        assert(live.device->lastOriginalResourceRegistrationDiagnostic()
+        assert(rejectedView.status().diagnosticIdView()
             == "RHI-ORIGINAL-DEVICE-LOSS-RESOURCE-NATIVE-SOURCE");
         parentPayload->ownerDevice = savedNativeOwner;
-        auto v = live.device->createTextureView(*t, view);
+        auto v = live.device->createTextureView(*t, view).takeValue();
         assert(v);
         const auto viewId = v->id();
         live.bufferRecord = b->originalResourceRegistration();
@@ -357,7 +364,8 @@ public:
         assert(live.transaction->plannedTransitionCount() == 1u);
         auto peer = create();
         auto peerDomain = quota();
-        assert(peer && !peer->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, peerDomain));
+        assert(peer
+            && peer->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, peerDomain).ok());
         is(peer->validateOriginalDeviceLifetime(live.ticket),
             "RHI-ORIGINAL-DEVICE-LIFETIME-FOREIGN-DEVICE");
         EM_ASM({
@@ -404,10 +412,10 @@ public:
         });
         assert(rhi_webgpu::transitionWebGpuRhiBuffer(
             *const_cast<rhi::GpuBuffer*>(live.buffer), bb, &live.journal)
-                .success);
+                .ok());
         assert(rhi_webgpu::transitionWebGpuRhiTexture(
             *const_cast<rhi::GpuTexture*>(live.texture), tb, &live.journal)
-                .success);
+                .ok());
         live.bufferPending = rhi_webgpu::webGpuNativePayloadFor(*live.buffer)
                                  ->recordedState()
                                  .observePending(live.journal);
@@ -448,8 +456,9 @@ public:
             is(live.device->validateOriginalDeviceNativeLoss(*live.lossObservation),
                 "RHI-ORIGINAL-DEVICE-LIFETIME-NATIVE-LOST");
             const char* diagnostic = nullptr;
-            assert(!live.device->observeOriginalDeviceNativeLoss(diagnostic));
-            is(diagnostic, "RHI-ORIGINAL-DEVICE-LIFETIME-NATIVE-LOST");
+            const auto lostObservation = live.device->observeOriginalDeviceNativeLoss();
+            assert(!lostObservation);
+            is(lostObservation.status().diagnosticId(), "RHI-ORIGINAL-DEVICE-LIFETIME-NATIVE-LOST");
             for (const auto* ticket : {&live.bufferRecord, &live.textureRecord, &live.viewRecord})
                 is(ticket->diagnostic(), "RHI-ORIGINAL-DEVICE-LIFETIME-NATIVE-LOST");
             is(live.graph->validate(), "RHI-ORIGINAL-DEVICE-LIFETIME-NATIVE-LOST");

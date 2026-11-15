@@ -1,7 +1,7 @@
 #pragma once
 
 #include "cpu_quota_factory_fixture.h"
-#include "rhi/frontend/command_transfer_validation.h"
+#include "rhi/frontend/command/command_transfer_validation.h"
 #include "rhi/semantics/command_lowering.h"
 
 #include <cstdio>

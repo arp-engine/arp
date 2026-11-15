@@ -1,6 +1,6 @@
 #pragma once
 #include "original_general_finite_state_stream_fixture.h"
-#include "rhi/frontend/command_usage_projection.h"
+#include "rhi/frontend/command/command_usage_projection.h"
 
 namespace arp::test {
 class OriginalGeneralFiniteUsageFixture final {

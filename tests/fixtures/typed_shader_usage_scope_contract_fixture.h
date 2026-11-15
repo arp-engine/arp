@@ -1,7 +1,7 @@
 #pragma once
 #include "cpu_quota_factory_fixture.h"
-#include "rhi/frontend/command_shader_usage_validation.h"
-#include "rhi/frontend/resource_access_usage.h"
+#include "rhi/frontend/command/command_shader_usage_validation.h"
+#include "rhi/frontend/resource/resource_access_usage.h"
 #include "rhi/semantics/command_state_lowering.h"
 
 #include <array>
@@ -682,6 +682,32 @@ private:
         texture.usage = rhi::TextureUsage::CopyDst | rhi::TextureUsage::Sampled;
         is(V::validateGeometryBarrier(texture, transition, R::CopyDst, R::ShaderRead),
             "RHI-ORIGINAL-ACCESS-TEXTURE-USAGE");
+        // Ordinary state-derived barriers keep presentation separate from
+        // resource-source profiles and reject incomplete authored scopes.
+        rhi::TextureDesc acquired;
+        acquired.usage = rhi::TextureUsage::RenderAttachment;
+        rhi::ResourceBarrierDesc present;
+        present.before = R::ColorAttachment;
+        present.after = R::Present;
+        present.sourceStages = S::ColorAttachmentOutput;
+        present.sourceAccess = A::ColorAttachmentWrite;
+        present.destinationStages = S::Present;
+        present.destinationAccess = A::PresentRead;
+        is(V::validateOrdinaryBarrier(acquired, present), "RHI-ORIGINAL-ACCESS-TEXTURE-USAGE");
+        assert(!V::validateOrdinaryBarrier(acquired, present, true));
+        is(V::validate(acquired, A::PresentRead), "RHI-ORIGINAL-ACCESS-TEXTURE-USAGE");
+        present.destinationStages = S::None;
+        is(V::validateOrdinaryBarrier(acquired, present, true), "RHI-STATE-SEQUENCE-STAGE-MISSING");
+        present.sourceStages = present.destinationStages = S::None;
+        present.sourceAccess = present.destinationAccess = A::None;
+        assert(!V::validateOrdinaryBarrier(acquired, present, true));
+        present.before = R::Undefined;
+        is(V::validateOrdinaryBarrier(acquired, present, true),
+            "RHI-STATE-SEQUENCE-UNINITIALIZED-READ");
+        present.after = R::ColorAttachment;
+        assert(!V::validateOrdinaryBarrier(acquired, present, true));
+        present.after = static_cast<R>(~0u);
+        is(V::validateOrdinaryBarrier(acquired, present, true), "RHI-STATE-SEQUENCE-STATE-INVALID");
         rhi::ResourceMemoryBarrierDesc memory;
         memory.sourceStages = S::VertexInput;
         memory.sourceAccess = A::VertexAttributeRead;

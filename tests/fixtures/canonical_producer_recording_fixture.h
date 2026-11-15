@@ -1,8 +1,8 @@
 #pragma once
 #include "bindless_package_request_fixture.h"
 #include "rhi/backends/null/null_backend.h"
-#include "rhi/frontend/bindless_image_and_indirect_validation.h"
-#include "rhi/frontend/bindless_recording_validation.h"
+#include "rhi/frontend/bindless/bindless_image_and_indirect_validation.h"
+#include "rhi/frontend/bindless/bindless_recording_validation.h"
 #include "rhi/gpu_extensions.h"
 #include "zero_base_indirect_source_fixture.h"
 
@@ -56,11 +56,12 @@ public:
                                 rhi::ResourceState state,
                                 bool allSeals) {
             auto buffer = core::shareUnique(
-                device_->createBuffer({"CanonicalRecordingValue", bytes, usage, memory, state}));
+                device_->createBuffer({"CanonicalRecordingValue", bytes, usage, memory, state})
+                    .takeValue());
             assert(buffer);
             if (role == Role::Source)
-                assert(device_->writeBuffer(*buffer, inputs.source->sourceBytes().data(), bytes)
-                        .success);
+                assert(
+                    device_->writeBuffer(*buffer, inputs.source->sourceBytes().data(), bytes).ok());
             if (allSeals)
                 buffer->sealWrites();
             else
@@ -112,16 +113,23 @@ public:
         inputs.buffers[static_cast<std::size_t>(Role::Parameters)] = {
             inputs.packet, inputs.packet->producerParameters()};
         for (std::size_t i = 0u; i < inputs.images.size(); ++i) {
-            textures_[i] = device_->createTexture({"CanonicalImage",
-                {4u, 2u, 1u},
-                rhi::TextureFormat::Rgba8Unorm,
-                uploadImages ? rhi::TextureUsage::Sampled | rhi::TextureUsage::CopyDst
-                             : rhi::TextureUsage::Sampled,
-                rhi::MemoryUsage::GpuOnly,
-                rhi::ResourceState::ShaderRead});
+            textures_[i] =
+                device_
+                    ->createTexture({"CanonicalImage",
+                        {4u, 2u, 1u},
+                        rhi::TextureFormat::Rgba8Unorm,
+                        uploadImages ? rhi::TextureUsage::Sampled | rhi::TextureUsage::CopyDst
+                                     : rhi::TextureUsage::Sampled,
+                        rhi::MemoryUsage::GpuOnly,
+                        rhi::ResourceState::ShaderRead})
+                    .takeValue();
             assert(textures_[i]);
-            views_[i] = device_->createTextureView(*textures_[i],
-                {"CanonicalView", rhi::TextureFormat::Rgba8Unorm, rhi::TextureUsage::Sampled});
+            views_[i] = device_
+                            ->createTextureView(*textures_[i],
+                                {"CanonicalView",
+                                    rhi::TextureFormat::Rgba8Unorm,
+                                    rhi::TextureUsage::Sampled})
+                            .takeValue();
             assert(views_[i]);
             assert(!rhi::BindlessTextureInventoryResource::capture(
                 *textures_[i], *views_[i], inputs.images[i]));
@@ -130,7 +138,7 @@ public:
 
     void transitionOutputs(rhi::ResourceState before, rhi::ResourceState after)
     {
-        auto encoder = device_->createCommandEncoder({"CanonicalLogicalPhase"});
+        auto encoder = device_->createCommandEncoder({"CanonicalLogicalPhase"}).takeValue();
         assert(encoder);
         for (const auto role : {Role::Arguments, Role::Mapping, Role::Latch}) {
             auto& buffer =
@@ -148,12 +156,12 @@ public:
                 toReadback ? rhi::PipelineStage::Transfer : rhi::PipelineStage::ComputeShader;
             intent.destinationAccess =
                 toReadback ? rhi::ResourceAccess::TransferRead : rhi::ResourceAccess::ShaderWrite;
-            assert(encoder->transition(buffer, intent).success);
+            assert(encoder->transition(buffer, intent).ok());
         }
         auto command = encoder->finish();
         assert(command);
         // Null commits only logical journal values; it proves no GPU writes.
-        assert(device_->queue().submit(*command).success);
+        assert(device_->queue().submit(*command.value()).success);
     }
 
     static Contract::Budget budget() noexcept

@@ -213,12 +213,6 @@ RenderSystemRhiActiveFrameLoopReport evaluateRenderSystemRhiActiveFrameLoop(
         platform::planRenderSystemFrameLoopRuntime(
             desc.runtime, input.rendererFramePlan, input.lifecycleState, input.renderSystemState));
 
-    if (!report.runtimePlan.diagnostics.empty()) {
-        rhi::RhiErrorHandler::get().report(
-            report.runtimePlan.success ? rhi::RhiSeverity::Warning : rhi::RhiSeverity::Error,
-            report.runtimePlan.diagnostics.c_str());
-    }
-
     if (!report.backendFallbacksHiddenFromUpperLayer) {
         report.success = false;
         report.activeMode = false;

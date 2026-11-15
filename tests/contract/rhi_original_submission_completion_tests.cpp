@@ -1,8 +1,10 @@
 #include "rhi/backends/null/null_backend.h"
 #include "rhi/backends/null/null_backend_internal.h"
-#include "rhi/frontend/original_submission_completion.h"
-#include "rhi/frontend/original_submitted_buffer_read_pins.h"
-#include "rhi/frontend/resource_state_control.h"
+#include "rhi/frontend/memory/memory_shutdown_drain.h"
+#include "rhi/frontend/resource/resource_device_validation.h"
+#include "rhi/frontend/resource/resource_state_control.h"
+#include "rhi/frontend/submission/original_submission_completion.h"
+#include "rhi/frontend/submission/original_submitted_buffer_read_pins.h"
 #include "tests/fixtures/original_submitted_buffer_read_pins_fixture.h"
 
 #include <array>
@@ -62,7 +64,7 @@ struct Participant final {
     unsigned resolves = 0u, cancels = 0u;
     bool returnSuccess = true;
     Domain* reentry = nullptr; // non-owning, used only during this callback
-    OriginalDeviceLifetime::Ticket retiredTicket;
+    OriginalDeviceLifetimeTicket retiredTicket;
     std::atomic<unsigned>* terminalCounter = nullptr;
 
     Participant()
@@ -111,9 +113,10 @@ struct Fixture final {
 
     Fixture()
     {
-        assert(
-            !device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, budget.maxCpuMetadataBytes},
-                core::makeShared<core::CpuMemoryQuota>(budget.maxCpuMetadataBytes)));
+        assert(device
+                ->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, budget.maxCpuMetadataBytes},
+                    core::makeShared<core::CpuMemoryQuota>(budget.maxCpuMetadataBytes))
+                .ok());
         const char* diagnostic = nullptr;
         domain = Domain::prepareValidator(*device, budget, quota, diagnostic);
         assert(domain && !diagnostic && !Domain::validateOriginal(domain));
@@ -470,8 +473,9 @@ void factoryLifetimeRefusals()
     const char* diagnostic = nullptr;
     assert(!Domain::prepareValidator(*device, budget, quota, diagnostic));
     assert(diagnostic); // no original lifetime prepared
-    assert(!device->prepareOriginalDeviceLifetime(
-        {1u, true, 1u, 2u, budget.maxCpuMetadataBytes}, quota));
+    assert(
+        device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, budget.maxCpuMetadataBytes}, quota)
+            .ok());
     assert(!Domain::prepareValidator(*device, budget, quota, diagnostic));
     expect(diagnostic, "RHI-SUBMISSION-COMPLETION-QUOTA"); // independent ownership
     auto own = core::makeShared<core::CpuMemoryQuota>(budget.maxCpuMetadataBytes);
@@ -486,7 +490,7 @@ void irreversibleRetirementProof()
 {
     Fixture f;
     const auto ticket = f.device->originalDeviceLifetimeTicket();
-    assert(!OriginalDeviceLifetime::Ticket{}.terminallyRevoked());
+    assert(!OriginalDeviceLifetimeTicket{}.terminallyRevoked());
     assert(!ticket.terminallyRevoked());
     expect(
         f.domain->retireValidatorAfterResults(), "RHI-SUBMISSION-COMPLETION-RETIRE-DEVICE-ACTIVE");
@@ -499,7 +503,7 @@ void irreversibleRetirementProof()
     assert(!f.domain->retireValidatorAfterResults());
     f.device.reset();
     assert(ticket.terminallyRevoked());
-    assert(!OriginalDeviceLifetime::Ticket{}.terminallyRevoked());
+    assert(!OriginalDeviceLifetimeTicket{}.terminallyRevoked());
 }
 
 void deferredRetirementCustody()

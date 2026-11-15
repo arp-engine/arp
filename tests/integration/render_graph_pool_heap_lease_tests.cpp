@@ -1,5 +1,7 @@
 #include "renderer/render_graph/frame_graph_resource_pool.h"
 #include "rhi/backends/null/null_backend.h"
+#include "rhi/frontend/memory/allocation_lifetime.h"
+#include "rhi/frontend/resource/resource_device_validation.h"
 #include "tests/fixtures/cpu_quota_factory_fixture.h"
 
 #include <cassert>
@@ -28,11 +30,11 @@ rhi::semantics::FrameGraphPoolAllocationBudget budget()
 
 void prepare(rhi::GpuDevice& device, bool heaps = true)
 {
-    assert(!device.prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, quota()));
+    assert(device.prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, quota()).ok());
     rhi::OriginalResourceRegistrationBudget b{1u, true, 0u, 4u, 0u, 19u, bytes};
     if (heaps)
         b.heaps = {1u, true, 4u};
-    assert(!device.prepareOriginalResourceRegistration(b, quota()));
+    assert(device.prepareOriginalResourceRegistration(b, quota()).ok());
 }
 
 template <class Action> void rejects(Action&& action, const char* expected)
@@ -92,8 +94,8 @@ void ordinary()
     prepare(*device);
     Pool pool(*device), foreign(*device), legacy(*device);
     auto metadata = quota();
-    assert(!pool.prepareAllocationAccounting(budget(), metadata));
-    assert(!foreign.prepareAllocationAccounting(budget(), quota()));
+    assert(pool.prepareAllocationAccounting(budget(), metadata).ok());
+    assert(foreign.prepareAllocationAccounting(budget(), quota()).ok());
     rejects(
         [&] {
             acquire(legacy);
@@ -101,8 +103,9 @@ void ordinary()
         "RG-POOL-HEAP-OPT-IN");
     auto a = acquire(pool), b = acquire(pool);
     assert(a && b && a->originalPoolAllocationCharged());
-    assert(!pool.validateAllocationAccounting(*a) && foreign.validateAllocationAccounting(*a));
-    assert(pool.prepareAllocationAccounting(budget(), quota()));
+    assert(pool.validateAllocationAccounting(*a).ok()
+        && !foreign.validateAllocationAccounting(*a).ok());
+    assert(!pool.prepareAllocationAccounting(budget(), quota()).ok());
     auto report = pool.allocationAccountingReport();
     assert(report.heapLeases == 2u && report.logicalHeapReservationBytes == 256u);
     assert(
@@ -116,7 +119,7 @@ void ordinary()
     auto constrained = budget();
     a.reset();
     constrained.heapLeases.maxHeapLeases = 1u;
-    assert(!pool.prepareAllocationAccounting(constrained, quota()));
+    assert(pool.prepareAllocationAccounting(constrained, quota()).ok());
     a = acquire(pool, 64u);
     rejects(
         [&] {
@@ -126,7 +129,7 @@ void ordinary()
     a.reset();
     constrained = budget();
     constrained.heapLeases.maxLogicalHeapReservationBytes = 128u;
-    assert(!pool.prepareAllocationAccounting(constrained, quota()));
+    assert(pool.prepareAllocationAccounting(constrained, quota()).ok());
     a = acquire(pool);
     rejects(
         [&] {
@@ -160,14 +163,14 @@ void lifetime()
     prepare(*device);
     auto pool = core::makeUnique<Pool>(*device);
     auto metadata = quota();
-    assert(!pool->prepareAllocationAccounting(budget(), metadata));
+    assert(pool->prepareAllocationAccounting(budget(), metadata).ok());
     auto heap = acquire(*pool);
     const auto ticket = heap->originalResourceRegistration();
     rhi::TextureDesc desc;
     desc.extent = {4u, 4u, 1u};
     desc.format = rhi::TextureFormat::Rgba8Unorm;
     desc.usage = rhi::TextureUsage::Sampled;
-    auto texture = device->createPlacedTexture(desc, *heap, 0u);
+    auto texture = device->createPlacedTexture(desc, *heap, 0u).takeValue();
     assert(texture && !texture->originalPoolAllocationCharged());
     heap.reset();
     assert(ticket.diagnostic() && pool->allocationAccountingReport().heapLeases == 1u);
@@ -187,30 +190,46 @@ void negative()
     auto device = rhi::createNullDevice();
     prepare(*device, false);
     Pool missing(*device);
-    assert(std::string_view(missing.prepareAllocationAccounting(budget(), quota()))
+    assert(std::string_view(missing.prepareAllocationAccounting(budget(), quota()).diagnosticId())
         == "RG-POOL-HEAP-REGISTRATION-REQUIRED");
+    const auto destroyedProducer = [&] {
+        auto dying = rhi::createNullDevice();
+        prepare(*dying, false);
+        Pool temporary(*dying);
+        return temporary.prepareAllocationAccounting(budget(), quota());
+    }();
+    assert(!destroyedProducer
+        && std::string_view(destroyedProducer.diagnosticId())
+            == "RG-POOL-HEAP-REGISTRATION-REQUIRED");
     auto other = rhi::createNullDevice();
     prepare(*other);
     Pool a(*other), b(*other);
     auto metadata = quota();
-    assert(!a.prepareAllocationAccounting(budget(), metadata));
-    assert(!b.prepareAllocationAccounting(budget(), quota()));
+    assert(a.prepareAllocationAccounting(budget(), metadata).ok());
+    assert(b.prepareAllocationAccounting(budget(), quota()).ok());
     auto first = acquire(a), second = acquire(b);
-    assert(a.validateAllocationAccounting(*second));
-    const char* diagnostic = nullptr;
-    const auto* receipt = other->originalPoolAllocationReceipt(*first, diagnostic);
-    assert(receipt && !diagnostic && !receipt->nativeExecutionProven());
+    assert(!a.validateAllocationAccounting(*second).ok());
+    const auto destroyedObserver = [&] {
+        Pool temporary(*other);
+        assert(temporary.prepareAllocationAccounting(budget(), quota()));
+        return temporary.validateAllocationAccounting(*first);
+    }();
+    assert(!destroyedObserver
+        && std::string_view(destroyedObserver.diagnosticId()) == "RG-POOL-ALLOCATION-FOREIGN-POOL");
+    const auto observation = other->originalPoolAllocationReceipt(*first);
+    assert(observation);
+    const auto* receipt = observation.value();
+    assert(receipt && !receipt->nativeExecutionProven());
     std::shared_ptr<const rhi::OriginalPoolAllocationReceipt> alias(
         std::shared_ptr<void>{}, receipt);
-    assert(std::string_view(other->bindOriginalPoolAllocationReceipt(*first, alias))
+    assert(std::string_view(other->bindOriginalPoolAllocationReceipt(*first, alias).diagnosticId())
         == "RG-POOL-ALLOCATION-ALREADY-BOUND");
-    assert(std::string_view(other->bindOriginalPoolAllocationReceipt(*second, alias))
+    assert(std::string_view(other->bindOriginalPoolAllocationReceipt(*second, alias).diagnosticId())
         == "RG-POOL-ALLOCATION-RECEIPT-RESOURCE");
-    assert(device->bindOriginalPoolAllocationReceipt(*first, alias));
+    assert(!device->bindOriginalPoolAllocationReceipt(*first, alias));
     assert(!test::CpuQuotaFactoryFixture::verifyHotNoAllocation<1>({metadata}, [&]() noexcept {
         for (unsigned i = 0u; i < 10000u; ++i)
-            if (const auto* id = a.validateAllocationAccounting(*first))
-                return id;
+            assert(a.validateAllocationAccounting(*first));
         first.reset();
         return static_cast<const char*>(nullptr);
     }));
@@ -230,7 +249,7 @@ void quotaBoundaries()
     prepare(*device);
     Pool pool(*device);
     auto metadata = quota();
-    assert(!pool.prepareAllocationAccounting(budget(), metadata));
+    assert(pool.prepareAllocationAccounting(budget(), metadata).ok());
     const auto baseline = metadata->liveBytes();
     const auto attempt = [&]() -> core::UniquePtr<rhi::GpuMemoryHeap> {
         try {
@@ -257,7 +276,7 @@ void quotaBoundaries()
     {
         core::CpuMemoryQuotaLease full(replacement, bytes);
         assert(full.charged());
-        assert(pool.prepareAllocationAccounting(budget(), replacement));
+        assert(!pool.prepareAllocationAccounting(budget(), replacement).ok());
     }
     assert(pool.allocationAccountingReport().allocatedCpuMetadataBytes == baseline);
     std::printf(

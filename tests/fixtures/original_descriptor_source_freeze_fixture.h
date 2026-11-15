@@ -1,7 +1,8 @@
 #pragma once
 
 #include "cpu_quota_factory_fixture.h"
-#include "rhi/frontend/command_sources.h"
+#include "rhi/frontend/command/command_sources.h"
+#include "rhi/frontend/descriptor/descriptor_state_copy.h"
 #include "rhi/semantics/command_lowering.h"
 
 #include <cassert>
@@ -54,13 +55,14 @@ public:
             ad.label = "FrozenOriginalArena";
             ad.maxSets = 2u;
             ad.maxDescriptors = 4u;
-            auto arena = core::shareUnique(device.createOriginalDescriptorArena(ad));
-            auto otherArena = core::shareUnique(device.createOriginalDescriptorArena(ad));
+            auto arena = core::shareUnique(device.createOriginalDescriptorArena(ad).takeValue());
+            auto otherArena =
+                core::shareUnique(device.createOriginalDescriptorArena(ad).takeValue());
             assert(arena && otherArena);
             rhi::DescriptorSetDesc sd{"FrozenOriginalSet", rhi::DescriptorStateCopy::copy(layout)};
             const auto freshSet = [&] {
                 arena->reset();
-                auto object = device.allocateOriginalDescriptorSet(arena, sd);
+                auto object = device.allocateOriginalDescriptorSet(arena, sd).takeValue();
                 assert(object);
                 for (const auto& element : elements)
                     assert(object->write(element.write).success);
@@ -185,7 +187,7 @@ public:
                 diagnostic));
             is(diagnostic, "RHI-ORIGINAL-SOURCES-OWNER");
             // Original observations and equal metadata cannot admit an ordinary wrapper.
-            auto ordinary = arena->allocateDescriptorSet(sd);
+            auto ordinary = arena->allocateDescriptorSet(sd).takeValue();
             assert(ordinary);
             for (const auto& element : elements)
                 assert(ordinary->write(element.write).success);
@@ -211,7 +213,7 @@ public:
             assert(!set);
             const auto freshTable = [&] {
                 arena->reset();
-                auto object = device.allocateOriginalDescriptorTable(arena, td);
+                auto object = device.allocateOriginalDescriptorTable(arena, td).takeValue();
                 assert(object);
                 assert(object->write(tableElement.write).success);
                 return object;

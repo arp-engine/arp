@@ -1,7 +1,7 @@
 #pragma once
 
 #include "renderer/volumetric_cloud/cloud_prepared_resources.h"
-#include "rhi/frontend/descriptor_general_write_validation.h"
+#include "rhi/frontend/descriptor/descriptor_general_write_validation.h"
 #include "rhi/gpu_command_sources.h"
 
 namespace arp::renderer::cloud {

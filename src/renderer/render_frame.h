@@ -1,9 +1,9 @@
 #pragma once
 
 #include "core/memory/cpu_allocator.h"
-#include "gui/gui.h"
+#include "gui/draw_data.h"
 #include "renderer/renderer_result.h"
-#include "renderer/ui/ui_draw_plan.h"
+#include "renderer/ui/ui_draw_commands.h"
 #include "rhi/gpu_device.h"
 #include "rhi/gpu_swapchain.h"
 
@@ -41,10 +41,9 @@ struct GuiAtlasTextureDesc {
 
     bool valid() const
     {
-        const auto expectedBytes = static_cast<std::uint64_t>(extent.width)
-            * static_cast<std::uint64_t>(extent.height) * 4u;
         return !resourceId.empty() && extent.width > 0u && extent.height > 0u
-            && expectedBytes == rgba8.size();
+            && rgba8.size() % 4u == 0u
+            && static_cast<std::uint64_t>(extent.width) * extent.height == rgba8.size() / 4u;
     }
 };
 
@@ -58,6 +57,14 @@ struct GuiRendererDesc {
     // neither GUI creation nor resize reacquires source files in this profile.
     core::pmr::String shaderPublication;
     core::SharedPtr<const shader::GeneratedShaderArtifactSet> preparedShaderArtifacts;
+    // Explicit queued-atlas upload partition. Zero records one full upload;
+    // nonzero records row requests of at most this height, without a fallback.
+    // ColdComplete initialization retains its independent atomic contract.
+    std::uint32_t atlasUploadRowsPerRequest = 0u;
+    // Explicit owned dynamic upload Prototype. Ordinary recording is unchanged.
+    std::optional<rhi::PrototypeCommandBatchBudget> atlasUpdatePrototype;
+    std::uint32_t maxPendingAtlasUpdates = 0u;
+    std::optional<rhi::OwnedTransferCommandBatchBudget> atlasUpdateOwned;
 };
 
 struct FxaaRendererDesc {

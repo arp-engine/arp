@@ -491,11 +491,11 @@ def main():
             "displayTransform": f"Reinhard then sRGB; nearest {scale}x enlargement"}
         root = Path(os.environ["ARP_REPO_ROOT"])
         selected = (
-            "src/rhi/frontend/command_usage.h",
-            "src/rhi/frontend/command_read_only_graphics.h",
+            "src/rhi/frontend/command/command_usage.h",
+            "src/rhi/frontend/command/command_read_only_graphics.h",
             "src/rhi/semantics/opaque_depth_graphics.h",
-            "src/rhi/frontend/command_render_pass_preparation.h",
-            "src/rhi/backends/vulkan/vulkan_render_pass_storage.cpp",
+            "src/rhi/frontend/command/command_render_pass_preparation.h",
+            "src/rhi/backends/vulkan/vulkan_native_commands.cpp",
             "src/rhi/backends/vulkan/vulkan_command_objects.cpp",
             "tests/integration/rhi_vulkan_original_graphics_tests.cpp",
             os.environ.get("ARP_CLOUD_CAPTURE_EXECUTABLE", "build/volumetric-cloud-debug/arp_rhi_vulkan_original_graphics_tests.exe"),
@@ -527,7 +527,8 @@ def main():
             "src/renderer/pipeline/scene_opaque_cloud_composition.cpp",
             "src/renderer/pipeline/scene_runtime_pipeline_payload.h",
             "src/renderer/pipeline/scene_runtime_pipeline_payload.cpp",
-            "src/renderer/pipeline/scene_runtime_render_pipeline.cpp",
+            "src/renderer/scene/render_environment.h",
+            "src/renderer/scene/render_scene.cpp",
             "shaders/renderer/scene_opaque.slang",
             "tests/tools/analyze_ordinary_mixed_cloud_renderdoc.py",
             "shaders/renderer/cloud_common.slang",

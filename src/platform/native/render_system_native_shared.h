@@ -73,7 +73,7 @@ struct RenderSystem::Impl {
     RenderSystemSceneRuntimeCustomGraphFrameReport lastSceneRuntimeCustomGraphFrameReport;
     std::uint64_t sceneRuntimeCustomGraphPendingPresentSerial = 0;
     bool sceneRuntimeCustomGraphPendingPresent = false;
-    std::shared_ptr<const rhi::GpuFence> currentFramePresentationCompletion;
+    core::SharedPtr<const rhi::GpuCompletion> currentFramePresentationCompletion;
     RenderSystemRhiFrameLoopDryRunDesc rhiDryRunDesc;
     RenderSystemRhiFrameLoopDryRunReport lastRhiDryRunReport;
     RenderSystemRhiFrameLoopDryRunSmokeReport lastRhiDryRunSmokeReport;

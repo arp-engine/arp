@@ -1,4 +1,5 @@
 # Production implementation components shared by root runtime and integration validation.
+include("${CMAKE_CURRENT_LIST_DIR}/ArpWebMemoryViews.cmake")
 function(arp_webgl_track_preload_inputs target)
     foreach(directory IN LISTS ARGN)
         if(IS_DIRECTORY "${directory}")
@@ -52,41 +53,58 @@ function(arp_add_webgl_component_libraries)
     target_compile_definitions(arp_core PUBLIC ARP_STATIC_LINK=1)
     target_compile_options(arp_core PUBLIC -fexceptions)
     target_link_options(arp_core PUBLIC -fexceptions)
+    include("${arp_component_root}/cmake/ArpRenderWorldContracts.cmake")
+    arp_add_render_world_contracts()
     add_library(arp_fkyaml_headers INTERFACE)
     target_include_directories(arp_fkyaml_headers INTERFACE "${arp_component_root}/3rd/fkYAML/include")
     include("${arp_component_root}/cmake/ArpShaderLibrary.cmake")
     arp_add_shader_library(arp_shader arp_core arp_fkyaml_headers)
+    include("${arp_component_root}/cmake/ArpRhiContractLibraries.cmake")
+    add_library(arp_rhi_contracts INTERFACE)
+    target_include_directories(arp_rhi_contracts INTERFACE "${arp_component_root}/src")
+    target_link_libraries(arp_rhi_contracts INTERFACE arp_core arp_fkyaml_headers)
+    arp_add_rhi_semantics_library()
     add_library(arp_rhi STATIC
-        "${arp_component_root}/src/rhi/conformance/clear_workload.cpp"
-        "${arp_component_root}/src/rhi/conformance/sampled_workload.cpp"
-        "${arp_component_root}/src/rhi/conformance/storage_mrt_workload.cpp"
-        "${arp_component_root}/src/rhi/frontend/resource_identity.cpp"
-        "${arp_component_root}/src/rhi/frontend/pipeline_package_reflection.cpp"
-        "${arp_component_root}/src/rhi/frontend/generated_shader_package_input.cpp"
-        "${arp_component_root}/src/rhi/frontend/descriptor_descriptors.cpp"
-        "${arp_component_root}/src/rhi/frontend/pipeline_cache.cpp"
-        "${arp_component_root}/src/rhi/frontend/descriptor_cache.cpp"
-        "${arp_component_root}/src/rhi/frontend/command_push_constant_binding.cpp"
-        "${arp_component_root}/src/rhi/semantics/push_constant_validation.cpp")
+        "${arp_component_root}/src/rhi/frontend/device/device_runtime.cpp"
+        "${arp_component_root}/src/rhi/frontend/transfer/index_range_copy.cpp"
+        "${arp_component_root}/src/rhi/frontend/submission/gpu_queue.cpp"
+        "${arp_component_root}/src/rhi/frontend/command/command_recording.cpp"
+        "${arp_component_root}/src/rhi/frontend/pipeline/pipeline_creation.cpp"
+        "${arp_component_root}/src/rhi/frontend/device/device_resource_registration.cpp"
+        "${arp_component_root}/src/rhi/frontend/device/gpu_device.cpp"
+        "${arp_component_root}/src/rhi/frontend/pipeline/pipeline_validation.cpp"
+        "${arp_component_root}/src/rhi/frontend/query/query_observation.cpp"
+        "${arp_component_root}/src/rhi/frontend/pipeline/pipeline_single_entry_input.cpp"
+        "${arp_component_root}/src/rhi/frontend/pipeline/pipeline_graphics_input.cpp"
+        "${arp_component_root}/src/rhi/frontend/pipeline/pipeline_lowering_input.cpp"
+        "${arp_component_root}/src/rhi/frontend/resource/resource_identity.cpp"
+        "${arp_component_root}/src/rhi/frontend/pipeline/pipeline_package_reflection.cpp"
+        "${arp_component_root}/src/rhi/frontend/pipeline/generated_shader_package_input.cpp"
+        "${arp_component_root}/src/rhi/frontend/descriptor/descriptor_descriptors.cpp"
+        "${arp_component_root}/src/rhi/frontend/descriptor/descriptor_completed_texture.cpp"
+        "${arp_component_root}/src/rhi/frontend/descriptor/descriptor_set.cpp"
+        "${arp_component_root}/src/rhi/frontend/descriptor/descriptor_original_buffer_range.cpp"
+        "${arp_component_root}/src/rhi/frontend/pipeline/pipeline_cache.cpp"
+        "${arp_component_root}/src/rhi/frontend/descriptor/descriptor_cache.cpp"
+    )
     target_include_directories(arp_rhi PUBLIC "${arp_component_root}/src")
-    target_link_libraries(arp_rhi PUBLIC arp_core arp_shader)
+    target_link_libraries(arp_rhi PUBLIC arp_rhi_contracts arp_rhi_semantics arp_core)
+    target_link_libraries(arp_rhi PRIVATE arp_shader)
+    arp_add_rhi_conformance_library()
     include("${arp_component_root}/cmake/ArpWebGlRuntime.cmake")
     arp_add_webgl_runtime(arp_core arp_shader)
     target_link_libraries(arp_rhi_webgl PUBLIC arp_rhi)
     add_library(arp_ordered_graphics STATIC
         "${arp_component_root}/src/renderer/render_graph/original_frame_graph_execution.cpp"
-        "${arp_component_root}/src/rhi/semantics/gpu_timing_lowering.cpp"
         "${arp_component_root}/src/renderer/render_graph/compiled_retirement_source.cpp"
         "${arp_component_root}/src/renderer/render_graph/frame_graph_ordered_execution.cpp"
-        "${arp_component_root}/src/renderer/render_graph/conformance_sampled_recorder.cpp"
-        "${arp_component_root}/src/renderer/render_graph/conformance_storage_mrt_recorder.cpp"
         "${arp_component_root}/src/renderer/render_graph/frame_graph_resource_pool.cpp"
         "${arp_component_root}/src/renderer/render_graph/frame_graph_uniform_ring_buffer.cpp"
         "${arp_component_root}/src/renderer/render_graph/render_graph.cpp"
         "${arp_component_root}/src/renderer/render_graph/transient_resource_allocator.cpp"
         "${arp_component_root}/src/platform/common/render_system_ordered_graphics.cpp")
     target_link_libraries(arp_ordered_graphics PUBLIC arp_rhi)
-    target_link_libraries(arp_rhi_webgl PUBLIC arp_ordered_graphics)
+    arp_add_rhi_conformance_graph_fixture(arp_ordered_graphics)
     add_library(arp_platform STATIC
         "${arp_component_root}/src/platform/web/render_system_webgl.cpp")
     target_link_libraries(arp_platform PUBLIC arp_rhi_webgl arp_ordered_graphics)
@@ -102,6 +120,7 @@ function(arp_add_webgl_component_libraries)
         "${arp_component_root}/src/renderer/gui/gui_ordered_renderer.cpp"
         "${arp_component_root}/src/assets/image_decoder.cpp"
         "${arp_component_root}/src/resource/resource_contract.cpp"
+        "${arp_component_root}/src/resource/material_content_fingerprint.cpp"
         "${arp_component_root}/src/resource/resource_manager.cpp"
         "${arp_component_root}/src/resource/resource_domain.cpp"
         "${arp_component_root}/src/resource/resource_graph_plan.cpp"
@@ -111,5 +130,5 @@ function(arp_add_webgl_component_libraries)
         "${arp_component_root}/src/renderer/scene_2d_renderer.cpp"
         "${arp_component_root}/src/renderer/scene_2d_ordered.cpp")
     target_include_directories(arp_sprite_product PRIVATE "${arp_component_root}/3rd/stb")
-    target_link_libraries(arp_sprite_product PUBLIC arp_ordered_graphics arp_reflection)
+    target_link_libraries(arp_sprite_product PUBLIC arp_ordered_graphics arp_reflection arp_render_world_contracts)
 endfunction()

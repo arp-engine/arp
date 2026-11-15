@@ -1,9 +1,14 @@
 #pragma once
+
 #include "cpu_quota_factory_fixture.h"
 #include "original_depth_table_publication_fixture.h"
 #include "rhi/backends/null/null_backend.h"
 #include "rhi/backends/webgpu/webgpu_device.h"
 #include "rhi/backends/webgpu/webgpu_pipeline_preparation.h"
+#include "rhi/frontend/pipeline/pipeline_creation_authority.h"
+#include "rhi/frontend/pipeline/pipeline_creation_validation.h"
+#include "rhi/frontend/pipeline/pipeline_shader_interface_validation.h"
+#include "rhi/frontend/resource/resource_loss_validation.h"
 #include "webgpu_foreign_device_fixture.h"
 #include "webgpu_original_device_fixture.h"
 
@@ -69,9 +74,10 @@ public:
         auto metadata = quota();
         rhi::OriginalDeviceNativeLossObservation unissued;
         const auto count = core::defaultCpuAllocator().stats().allocationCount;
-        is(null->prepareOriginalResourceRegistration(b, metadata),
+        is(null->prepareOriginalResourceRegistration(b, metadata).diagnosticId(),
             "RHI-ORIGINAL-TYPED-LOSS-EXPLICIT-REQUEST-REQUIRED");
-        is(null->prepareOriginalTypedNativeLossRegistration({2u, true}, b, metadata, unissued),
+        is(null->prepareOriginalTypedNativeLossRegistration({2u, true}, b, metadata, unissued)
+                .diagnosticId(),
             "RHI-ORIGINAL-TYPED-LOSS-NULL-VALIDATOR-ONLY");
         assert(
             !metadata->liveBytes() && count == core::defaultCpuAllocator().stats().allocationCount);
@@ -166,13 +172,15 @@ public:
             domain = quota();
         auto deviceDesc = WebGpuOriginalDeviceFixture::describe(
             "Original registered expanded depth table", 8u * 1024u * 1024u, 4096u, 1024u * 1024u);
-        auto device = rhi_webgpu::createWebGpuRhiDevice(deviceDesc);
+        auto device = rhi_webgpu::createWebGpuRhiDevice(deviceDesc).takeValue();
         assert(device);
-        assert(!device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, q[0]));
-        assert(!device->prepareOriginalDeviceNativeLoss(
-            {{1u, true, 1u, 1u, bytes}, 1u}, {1u, true, 1u, 2u, bytes}, q[2]));
-        auto loss = device->observeOriginalDeviceNativeLoss(id);
-        assert(loss && !id);
+        assert(device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, q[0]).ok());
+        assert(device
+                ->prepareOriginalDeviceNativeLoss(
+                    {{1u, true, 1u, 1u, bytes}, 1u}, {1u, true, 1u, 2u, bytes}, q[2])
+                .ok());
+        auto loss = device->observeOriginalDeviceNativeLoss();
+        assert(loss);
         auto b = budget(compute);
         if (publication) {
             b.maxTextures = b.maxTextureViews = compute ? 3u : 4u;
@@ -216,17 +224,21 @@ public:
             b.maxRetainedOwners +=
                 3u * rhi::OriginalResourceRegistrationContract::perResourceOwnerCount;
         }
-        is(device->prepareOriginalTypedNativeLossRegistration({1u, true}, b, q[1], *loss),
+        is(device->prepareOriginalTypedNativeLossRegistration({1u, true}, b, q[1], loss.value())
+                .diagnosticId(),
             "RHI-ORIGINAL-TYPED-LOSS-REGISTRATION-VERSION");
-        is(device->prepareOriginalTypedNativeLossRegistration({2u, true}, b, q[2], *loss),
+        is(device->prepareOriginalTypedNativeLossRegistration({2u, true}, b, q[2], loss.value())
+                .diagnosticId(),
             "RHI-ORIGINAL-TYPED-LOSS-QUOTA-DOMAIN");
-        assert(!device->prepareOriginalTypedNativeLossRegistration({2u, true}, b, q[1], *loss));
+        assert(device->prepareOriginalTypedNativeLossRegistration({2u, true}, b, q[1], loss.value())
+                .ok());
         // The general original issuer intentionally excludes this selected registry.
-        assert(device->validateOriginalTypedNativeLossJoin(*loss));
+        assert(device->validateOriginalTypedNativeLossJoin(loss.value()));
         std::shared_ptr<rhi::PipelineLayout> layout;
         {
             core::CpuMemoryQuotaScope scope(q[3]);
-            layout = core::shareUnique(device->createOriginalPipelineLayout(layoutDesc));
+            layout =
+                core::shareUnique(device->createOriginalPipelineLayout(layoutDesc).takeValue());
         }
         assert(layout && !device->validateOriginalResourceRegistration(*layout));
         Desc desc = original;
@@ -288,11 +300,13 @@ public:
             if constexpr (compute)
                 assert(!device->createOriginalTableExpansionComputePipeline(
                     other, {1u, true, bytes}, q[8]));
-            else
-                assert(!device->createOriginalTableExpansionGraphicsPipeline(
-                    other, {1u, true, bytes}, q[8]));
-            is(device->lastOriginalResourceRegistrationDiagnostic().data(),
-                "RHI-ORIGINAL-TYPED-LOSS-PIPELINE-NATIVE-SOURCE");
+            else {
+                auto failure = device->createOriginalTableExpansionGraphicsPipeline(
+                    other, {1u, true, bytes}, q[8]);
+                assert(!failure);
+                assert(failure.status().diagnosticIdView()
+                    == "RHI-ORIGINAL-TYPED-LOSS-PIPELINE-NATIVE-SOURCE");
+            }
             assert(registryBytes == q[1]->liveBytes() && wrapperBytes == q[8]->liveBytes());
         }
         CpuQuotaFactoryFixture wrapperPressure(q[8]);
@@ -307,11 +321,11 @@ public:
         if (!candidate)
             std::fprintf(stderr,
                 "table registration publication: %.*s\n",
-                int(device->lastOriginalResourceRegistrationDiagnostic().size()),
-                device->lastOriginalResourceRegistrationDiagnostic().data());
+                int(candidate.status().diagnosticIdView().size()),
+                candidate.status().diagnosticId());
         assert(candidate);
-        auto pipeline =
-            rhi::OriginalRegisteredPipeline::shareAcceptedOriginal(std::move(candidate), id);
+        auto pipeline = rhi::OriginalRegisteredPipeline::shareAcceptedOriginal(std::move(candidate))
+                            .takeValue();
         assert(pipeline && !id && !device->validateOriginalResourceRegistration(*pipeline));
         assert(pipeline->originalResourceRegistration().matchesParent(
             layout->originalResourceRegistration()));
@@ -323,8 +337,9 @@ public:
         if (publication) {
             auto equalCandidate = publish();
             assert(equalCandidate);
-            equivalentPipeline = rhi::OriginalRegisteredPipeline::shareAcceptedOriginal(
-                std::move(equalCandidate), id);
+            equivalentPipeline =
+                rhi::OriginalRegisteredPipeline::shareAcceptedOriginal(std::move(equalCandidate))
+                    .takeValue();
             assert(equivalentPipeline && !id && equivalentPipeline.get() != pipeline.get());
         }
         assert(!publish()); // Exact authored kind capacity consumed by live pipelines.
@@ -345,7 +360,7 @@ public:
         ad.maxDescriptors = 3u;
         {
             core::CpuMemoryQuotaScope scope(q[3]);
-            arena = core::shareUnique(device->createOriginalDescriptorArena(ad));
+            arena = core::shareUnique(device->createOriginalDescriptorArena(ad).takeValue());
         }
         assert(arena);
         const auto& slot = layoutDesc.descriptorTables.front();
@@ -358,13 +373,14 @@ public:
             slot.depthTexture};
         auto invalid = td;
         invalid.depthTexture = false;
-        assert(!device->allocateOriginalDescriptorTable(arena, invalid));
-        is(device->lastOriginalResourceRegistrationDiagnostic().data(),
+        auto invalidDepthTableFailure = device->allocateOriginalDescriptorTable(arena, invalid);
+        assert(!invalidDepthTableFailure);
+        is(invalidDepthTableFailure.status().diagnosticId(),
             "RHI-ORIGINAL-TABLE-REGISTRATION-SHAPE");
         core::UniquePtr<rhi::DescriptorTable> table;
         {
             core::CpuMemoryQuotaScope scope(q[3]);
-            table = device->allocateOriginalDescriptorTable(arena, td);
+            table = device->allocateOriginalDescriptorTable(arena, td).takeValue();
         }
         assert(table && !device->validateOriginalResourceRegistration(*table));
         assert(table->originalResourceRegistration().matchesParent(
@@ -426,7 +442,7 @@ public:
         {
             WebGpuForeignDeviceFixture foreign;
             WebGpuForeignDeviceFixture::Scope scope(foreign);
-            auto peer = rhi_webgpu::createWebGpuRhiDevice(deviceDesc);
+            auto peer = rhi_webgpu::createWebGpuRhiDevice(deviceDesc).takeValue();
             assert(peer);
             assert(peer->validateOriginalResourceRegistration(*pipeline));
             if (published.nativeCustody.closure)
@@ -464,7 +480,7 @@ public:
         pipeline.reset();
         native.reset();
         ticket = {};
-        loss.reset();
+        static_cast<void>(std::move(loss).takeValue());
         for (const auto& domain : q)
             assert(!domain->liveBytes());
         for (const auto& domain : published.quotas)

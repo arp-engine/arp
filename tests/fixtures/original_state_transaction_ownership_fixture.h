@@ -1,6 +1,6 @@
 #pragma once
 #include "cpu_quota_factory_fixture.h"
-#include "rhi/frontend/command_state.h"
+#include "rhi/frontend/command/command_state.h"
 
 #include <cstdio>
 #include <string_view>
@@ -39,7 +39,7 @@ public:
         desc.sizeBytes = 64u;
         desc.initialState = rhi::ResourceState::CopySrc;
         desc.usage = rhi::ResourceUsage::CopySrc | rhi::ResourceUsage::CopyDst;
-        auto buffer = device.createBuffer(desc);
+        auto buffer = device.createBuffer(desc).takeValue();
         assert(buffer);
         auto lease = rhi::OriginalCommandBufferLease::prepareOriginal(
             buffer, {1u, true, 2u, bytes}, sourceQuota, diagnostic);
@@ -223,14 +223,14 @@ public:
                    baseline,
                    after,
                    &foreign)
-                   .success
+                   .ok()
             && foreign.empty());
         assert(!transition(*const_cast<rhi::GpuTexture*>(texture),
             textureEntry.point.range,
             baseline,
             after,
             nullptr)
-                .success);
+                .ok());
         assert(!CpuQuotaFactoryFixture::verifyHotNoAllocation(quotas, [&]() noexcept {
             root->abandonOriginalPendingOwnership();
             return root->journalEmpty() && root->status() == Root::Status::Abandoned

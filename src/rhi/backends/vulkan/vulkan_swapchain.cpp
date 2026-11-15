@@ -138,6 +138,8 @@ public:
         retired_ = true;
     }
 
+    VkDevice logicalDevice() const noexcept { return runtime_->logicalDevice(); }
+
     bool retired() const noexcept { return retired_; }
 
     const char* imageDiagnostic() const noexcept
@@ -303,19 +305,19 @@ public:
         VkSemaphore acquireSemaphore,
         VkSemaphore renderFinishedSemaphore,
         std::uint64_t frameSerial,
-        rhi::ResourceState acquiredState,
         std::shared_ptr<VulkanRhiSwapchainFrameSyncState> syncState,
         std::shared_ptr<VulkanSwapchainLifetime> lifetime)
         : image_(image), format_(format), extent_(extent), acquireSemaphore_(acquireSemaphore),
           renderFinishedSemaphore_(renderFinishedSemaphore), frameSerial_(frameSerial),
-          acquiredState_(acquiredState), syncState_(std::move(syncState)),
-          lifetime_(std::move(lifetime))
+          syncState_(std::move(syncState)), lifetime_(std::move(lifetime))
     {}
 
     const char* backendVulkanSwapchainImageDiagnostic() const noexcept override
     {
         return lifetime_->imageDiagnostic();
     }
+
+    VkDevice backendVulkanDeviceHandle() const override { return lifetime_->logicalDevice(); }
 
     VkImage backendVulkanImageHandle() const override { return image_; }
 
@@ -329,11 +331,6 @@ public:
     rhi::Extent3D backendVulkanImageExtent() const override { return extent_; }
 
     bool backendVulkanSwapchainFrameSyncAvailable() const override { return true; }
-
-    rhi::ResourceState backendVulkanSwapchainAcquiredState() const override
-    {
-        return acquiredState_;
-    }
 
     VkSemaphore backendVulkanAcquireSemaphore() const override { return acquireSemaphore_; }
 
@@ -357,7 +354,6 @@ private:
     VkSemaphore acquireSemaphore_ = VK_NULL_HANDLE;
     VkSemaphore renderFinishedSemaphore_ = VK_NULL_HANDLE;
     std::uint64_t frameSerial_ = 0;
-    rhi::ResourceState acquiredState_ = rhi::ResourceState::Undefined;
     std::shared_ptr<VulkanRhiSwapchainFrameSyncState> syncState_;
     std::shared_ptr<VulkanSwapchainLifetime> lifetime_;
 };
@@ -611,7 +607,6 @@ public:
                 imageAvailable_[slot],
                 renderFinished_[slot],
                 frame.frameSerial,
-                acquiredState,
                 frameSyncStates_[slot],
                 lifetime_);
         }
@@ -631,6 +626,8 @@ public:
             1u,
             1u,
         };
+        if (frameSyncStates_[slot] && !frameSyncStates_[slot]->imageState_)
+            frameSyncStates_[slot]->imageState_.emplace(textureDesc, acquiredState);
         VulkanRhiAllocation allocation;
         allocation.success = true;
         allocation.sizeBytes = 0;
@@ -1339,6 +1336,17 @@ private:
             return rhi::makePresentFailureResult("RHI-VULKAN-SWAPCHAIN-UNSUBMITTED-FRAME-RETAINED",
                 frame.frameSerial,
                 frame.frameIndex);
+        const auto* imageState = frameSyncState->recordedImageState();
+        if (!imageState)
+            return rhi::makePresentFailureResult(
+                "RHI-FRAME-PRESENT-IMAGE-MISSING", frame.frameSerial, frame.frameIndex);
+        const auto submittedCommand = frameSyncState->submittedCommand();
+        const auto* stateDiagnostic = submittedCommand
+            ? submittedCommand->presentationStateDiagnostic(*imageState)
+            : imageState->presentationDiagnostic();
+        if (stateDiagnostic)
+            return rhi::makePresentFailureResult(
+                stateDiagnostic, frame.frameSerial, frame.frameIndex);
         VkPresentInfoKHR presentInfo{};
         presentInfo.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
         presentInfo.waitSemaphoreCount = waitForRenderedFrame ? 1u : 0u;
@@ -1549,21 +1557,24 @@ VulkanPresentRetirementResult pollVulkanLegacyPresentRetirement(
     return {Status::Ready, "", result};
 }
 
-arp::core::UniquePtr<rhi::Swapchain> createVulkanRhiSwapchain(const rhi::SwapchainDesc& desc,
+rhi::Result<arp::core::UniquePtr<rhi::Swapchain>> createVulkanRhiSwapchain(
+    const rhi::SwapchainDesc& desc,
     VulkanRhiNativeResourceAllocator nativeResources,
     std::shared_ptr<VulkanRhiResourceRegistry> resourceRegistry)
 {
+    using Output = rhi::Result<arp::core::UniquePtr<rhi::Swapchain>>;
+    const auto runtime = nativeResources.runtime();
+    if (!runtime || !runtime->valid())
+        return Output::failure("RHI-VULKAN-SWAPCHAIN-NATIVE-UNAVAILABLE");
     if (desc.extent.width == 0 || desc.extent.height == 0) {
-        return nullptr;
+        return Output::failure("RHI-VULKAN-SWAPCHAIN-CREATION-FAILED");
     }
     auto swapchain = arp::core::makeUnique<VulkanRhiSwapchain>(
         desc, std::move(nativeResources), std::move(resourceRegistry));
     if (!swapchain->ready()) {
-        rhi::RhiErrorHandler::get().report(
-            rhi::RhiSeverity::Error, swapchain->diagnostics().c_str());
-        return {};
+        return Output::failure(swapchain->diagnostics());
     }
-    return swapchain;
+    return Output::success(std::move(swapchain));
 }
 
 } // namespace arp::rhi_vulkan

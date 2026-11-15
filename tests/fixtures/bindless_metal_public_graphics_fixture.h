@@ -4,13 +4,14 @@
 #include "rhi/backends/metal/metal_backend_objects.h"
 #include "rhi/backends/metal/metal_bindless_validation.h"
 #include "rhi/backends/metal/metal_device.h"
-#include "rhi/frontend/bindless_graphics_binding.h"
+#include "rhi/frontend/bindless/bindless_graphics_binding.h"
 #include "rhi/gpu_extensions.h"
 
 #include <array>
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <utility>
 
 namespace arp::test {
 
@@ -24,7 +25,7 @@ public:
     {
         using namespace rhi;
         using namespace rhi_metal;
-        device_ = createMetalRhiDevice(deviceDesc());
+        device_ = createMetalRhiDevice(deviceDesc()).takeValue();
         assert(device_);
         extension_ =
             static_cast<BindlessCrossExtension*>(device_->queryInterface(kExtensionBindlessCross));
@@ -56,17 +57,22 @@ public:
                     i == 0u ? std::array<float, 4>{1, 0, 0, 1} : std::array<float, 4>{0, 1, 0, 1};
                 assert(table.bufferLayout.minBindingSizeBytes
                     == (uniform ? sizeof(color) : sizeof(value)));
-                auto buffer = device_->createBuffer({"PublicGraphicsInput",
-                    table.bufferLayout.minBindingSizeBytes,
-                    uniform ? ResourceUsage::UniformBuffer
-                            : ResourceUsage::StorageBuffer
-                            | (writable ? ResourceUsage::CopySrc : ResourceUsage::None),
-                    MemoryUsage::CpuToGpu,
-                    writable ? ResourceState::ShaderWrite : ResourceState::ShaderRead});
+                auto buffer =
+                    device_
+                        ->createBuffer({"PublicGraphicsInput",
+                            table.bufferLayout.minBindingSizeBytes,
+                            uniform ? ResourceUsage::UniformBuffer
+                                    : ResourceUsage::StorageBuffer
+                                    | (writable ? ResourceUsage::CopySrc : ResourceUsage::None),
+                            MemoryUsage::CpuToGpu,
+                            writable ? ResourceState::ShaderWrite : ResourceState::ShaderRead})
+                        .takeValue();
                 assert(buffer);
-                check(device_->writeBuffer(*buffer,
-                    uniform ? static_cast<const void*>(color.data()) : &value,
-                    buffer->desc().sizeBytes));
+                device_
+                    ->writeBuffer(*buffer,
+                        uniform ? static_cast<const void*>(color.data()) : &value,
+                        buffer->desc().sizeBytes)
+                    .requireSuccess();
                 check(snapshot_->writeBuffer(snapshot_->handle(table.tableId, i), *buffer));
                 BindlessResourceAccess access;
                 access.resource = buffer->id();
@@ -160,24 +166,30 @@ public:
         assert(row.success && row.alignedValue <= UINT32_MAX);
         const auto rowBytes = static_cast<std::uint32_t>(row.alignedValue),
                    pixelBytes = rowBytes * height;
-        auto target = device_->createTexture({"PublicGraphicsTarget",
-            {width, height, 1u},
-            format,
-            TextureUsage::RenderAttachment | TextureUsage::CopySrc,
-            MemoryUsage::GpuOnly,
-            initial});
-        auto readback = device_->createBuffer({"PublicGraphicsReadback",
-            pixelBytes + sizeof(std::uint32_t) * 2u,
-            ResourceUsage::CopyDst,
-            MemoryUsage::GpuToCpu,
-            ResourceState::CopyDst});
+        auto target = device_
+                          ->createTexture({"PublicGraphicsTarget",
+                              {width, height, 1u},
+                              format,
+                              TextureUsage::RenderAttachment | TextureUsage::CopySrc,
+                              MemoryUsage::GpuOnly,
+                              initial})
+                          .takeValue();
+        auto readback = device_
+                            ->createBuffer({"PublicGraphicsReadback",
+                                pixelBytes + sizeof(std::uint32_t) * 2u,
+                                ResourceUsage::CopyDst,
+                                MemoryUsage::GpuToCpu,
+                                ResourceState::CopyDst})
+                            .takeValue();
         assert(target && readback);
-        auto encoder = device_->createCommandEncoder({"PublicGraphicsExecution",
-            1u,
-            1u,
-            0u,
-            0u,
-            static_cast<std::uint32_t>(accesses_.size())});
+        auto encoder = device_
+                           ->createCommandEncoder({"PublicGraphicsExecution",
+                               1u,
+                               1u,
+                               0u,
+                               0u,
+                               static_cast<std::uint32_t>(accesses_.size())})
+                           .takeValue();
         assert(encoder);
         check(encoder->prepareBindlessGraphicsPass(prepared, declarations));
         RenderPassDesc passDesc;
@@ -199,39 +211,51 @@ public:
         }
         auto pass = encoder->beginRenderPass(passDesc);
         assert(pass);
-        auto* indexed =
-            static_cast<BindlessPassExtension*>(pass->queryInterface(kExtensionBindlessCross));
+        auto* indexed = static_cast<BindlessPassExtension*>(
+            pass.value()->queryInterface(kExtensionBindlessCross));
         assert(indexed);
-        check(pass->setPipeline(*pipeline));
-        check(pass->setViewport({0, 0, float(width), float(height), 0, 1}));
-        check(pass->setScissor({0, 0, width, height}));
+        pass.value()->setPipeline(*pipeline).status().requireSuccess();
+        pass.value()
+            ->setViewport({0, 0, float(width), float(height), 0, 1})
+            .status()
+            .requireSuccess();
+        pass.value()->setScissor({0, 0, width, height}).status().requireSuccess();
         const auto allocations = core::defaultCpuAllocator().stats().allocationCount;
         for (unsigned i = 0u; i < 32u; ++i)
-            check(indexed->bindPreparedGraphicsBinding(prepared, declarations));
+            indexed->bindPreparedGraphicsBinding(prepared, declarations).status().requireSuccess();
         assert(core::defaultCpuAllocator().stats().allocationCount == allocations);
-        check(pass->draw(3u, 1u, 0u, 0u));
+        pass.value()->draw(3u, 1u, 0u, 0u).status().requireSuccess();
         assert(core::defaultCpuAllocator().stats().allocationCount == allocations);
-        check(pass->end());
+        pass.value()->end().status().requireSuccess();
         TextureSubresourceRange range;
         range.aspect = depthOnly ? TextureAspect::Depth : TextureAspect::Color;
-        check(encoder->transition(*target, range, initial, ResourceState::CopySrc));
+        encoder->transition(*target, range, initial, ResourceState::CopySrc)
+            .status()
+            .requireSuccess();
         for (auto* counter : counters_)
-            check(
-                encoder->transition(*counter, ResourceState::ShaderWrite, ResourceState::CopySrc));
+            encoder->transition(*counter, ResourceState::ShaderWrite, ResourceState::CopySrc)
+                .status()
+                .requireSuccess();
         auto copy = encoder->beginTransferPass({"PublicGraphicsReadback"});
         assert(copy);
-        check(copy->copyTextureToBuffer(
-            {target->id(), readback->id(), range, 0u, rowBytes, height, target->desc().extent}));
+        copy.value()
+            ->copyTextureToBuffer(
+                {target->id(), readback->id(), range, 0u, rowBytes, height, target->desc().extent})
+            .status()
+            .requireSuccess();
         for (unsigned i = 0u; i < counters_.size(); ++i)
-            check(copy->copyBufferToBuffer({counters_[i]->id(),
-                readback->id(),
-                0u,
-                pixelBytes + i * sizeof(std::uint32_t),
-                sizeof(std::uint32_t)}));
-        check(copy->end());
+            copy.value()
+                ->copyBufferToBuffer({counters_[i]->id(),
+                    readback->id(),
+                    0u,
+                    pixelBytes + i * sizeof(std::uint32_t),
+                    sizeof(std::uint32_t)})
+                .status()
+                .requireSuccess();
+        copy.value()->end().status().requireSuccess();
         auto commands = encoder->finish();
         assert(commands);
-        auto observedCommand = metalRhiNativePayloadFor(*commands);
+        auto observedCommand = metalRhiNativePayloadFor(*commands.value());
         assert(observedCommand);
         std::weak_ptr<const BindlessPreparedGraphicsBinding> observed = prepared;
         std::weak_ptr<const MetalRhiNativePreparedGraphicsBindings> nativeObserved =
@@ -241,11 +265,11 @@ public:
         prepared.reset();
         desc = {};
         pipeline.reset();
-        pass.reset();
+        std::move(pass).takeValue().reset();
         encoder.reset();
         assert(!observed.expired() && pool->liveBindings() == 1u);
         if (abandon) {
-            commands.reset();
+            std::move(commands).takeValue().reset();
             assert(observed.expired() && nativeObserved.expired() && pool->liveBindings() == 0u
                 && pool->chargedBytes() == 0u);
             assert(observedCommand->bindlessFaultReport(generation).status
@@ -253,11 +277,14 @@ public:
             std::puts("publicGraphicsCancellation: typed/native owners retired; pool budget0");
             return;
         }
-        auto timeline = device_->createTimelineSemaphore(0u);
-        auto fence = device_->createFence();
+        auto timeline = device_->createTimelineSemaphore(0u).takeValue();
+        auto fence = device_->createFence().takeValue();
         assert(timeline && fence);
-        check(device_->queue().submit(*commands, timeline.get(), 1u, nullptr, 0u, fence.get()));
-        commands.reset();
+        device_->queue()
+            .submit(*commands.value(), timeline.get(), 1u, nullptr, 0u, fence.get())
+            .status()
+            .requireSuccess();
+        std::move(commands).takeValue().reset();
         snapshot_.reset();
         snapshots_.reset();
         authorization_.reset();
@@ -266,7 +293,7 @@ public:
         assert(pool->liveBindings() == 1u && pool->chargedBytes() == budget.maxBindingBytes);
         assert(observedCommand->bindlessFaultReport(generation).status
             == BindlessFaultValidationStatus::Pending);
-        timeline->signal(1u);
+        timeline->signal(1u).requireSuccess();
         fence->wait();
         assert(observed.expired() && nativeObserved.expired() && snapshotObserved.expired());
         assert(pool->liveBindings() == 0u && pool->chargedBytes() == 0u);
@@ -357,6 +384,8 @@ public:
         desc.capabilityContract.queriedExtendedFeatures = true;
         desc.uploadStagingPageSizeBytes = 4096u;
         desc.uploadStagingMaxPageCount = 1u;
+        // One scalar plus two array inputs, or the three-image consumer.
+        desc.uploadStagingMetadata = {3u, 64u * 1024u};
         desc.memoryBudgetBytes = 1024u * 1024u;
         desc.enableBindlessGraphics = true;
         return desc;
@@ -379,7 +408,7 @@ private:
         RenderPipelineDesc state;
         state.colorFormat = TextureFormat::Rgba8Unorm;
         state.dynamicViewportScissor = true;
-        auto foreign = createMetalRhiDevice(deviceDesc());
+        auto foreign = createMetalRhiDevice(deviceDesc()).takeValue();
         assert(foreign);
         auto* other =
             static_cast<BindlessCrossExtension*>(foreign->queryInterface(kExtensionBindlessCross));
@@ -390,41 +419,53 @@ private:
         BindlessGraphicsBindingPool otherPool(*other, budget);
         assert(!otherPool.prepare(binding->owners()->desc(), diagnostic_)
             && otherPool.liveBindings() == 0u && otherPool.chargedBytes() == 0u);
-        auto encoder = foreign->createCommandEncoder({"PublicGraphicsForeign",
-            1u,
-            1u,
-            0u,
-            0u,
-            static_cast<std::uint32_t>(accesses_.size())});
+        auto encoder = foreign
+                           ->createCommandEncoder({"PublicGraphicsForeign",
+                               1u,
+                               1u,
+                               0u,
+                               0u,
+                               static_cast<std::uint32_t>(accesses_.size())})
+                           .takeValue();
         assert(encoder);
-        assert(!encoder->prepareBindlessGraphicsPass(binding, accesses).success);
+        assert(!encoder->prepareBindlessGraphicsPass(binding, accesses).ok());
         assert(!metalRhiNativePayloadFor(*encoder)->stats()->nativeBlitEncoderCreated);
-        auto malformed = device_->createCommandEncoder(
-            {"PublicGraphicsAccess", 1u, 1u, 0u, 0u, static_cast<std::uint32_t>(accesses_.size())});
+        auto malformed = device_
+                             ->createCommandEncoder({"PublicGraphicsAccess",
+                                 1u,
+                                 1u,
+                                 0u,
+                                 0u,
+                                 static_cast<std::uint32_t>(accesses_.size())})
+                             .takeValue();
         assert(malformed);
         BindlessAccessArray missing(accesses_.data(), accesses_.size() - 1u);
-        assert(!malformed->prepareBindlessGraphicsPass(binding, missing).success);
+        assert(!malformed->prepareBindlessGraphicsPass(binding, missing).ok());
         auto alias =
             std::shared_ptr<const BindlessPreparedGraphicsBinding>(snapshot_, binding.get());
-        assert(!malformed->prepareBindlessGraphicsPass(alias, accesses).success);
+        assert(!malformed->prepareBindlessGraphicsPass(alias, accesses).ok());
         assert(!metalRhiNativePayloadFor(*malformed)->stats()->nativeBlitEncoderCreated);
         for (unsigned mode = 0u; mode < 3u; ++mode) {
-            auto limited = device_->createCommandEncoder({"PublicGraphicsCapacity",
-                mode == 0u ? 0u : 1u,
-                mode == 1u ? 0u : 1u,
-                0u,
-                0u,
-                mode == 2u ? 0u : static_cast<std::uint32_t>(accesses_.size())});
+            auto limited = device_
+                               ->createCommandEncoder({"PublicGraphicsCapacity",
+                                   mode == 0u ? 0u : 1u,
+                                   mode == 1u ? 0u : 1u,
+                                   0u,
+                                   0u,
+                                   mode == 2u ? 0u : static_cast<std::uint32_t>(accesses_.size())})
+                               .takeValue();
             assert(limited);
-            assert(!limited->prepareBindlessGraphicsPass(binding, accesses).success);
+            assert(!limited->prepareBindlessGraphicsPass(binding, accesses).ok());
             assert(!metalRhiNativePayloadFor(*limited)->stats()->nativeBlitEncoderCreated);
         }
-        auto cancelled = device_->createCommandEncoder({"PublicGraphicsPendingCancel",
-            1u,
-            1u,
-            0u,
-            0u,
-            static_cast<std::uint32_t>(accesses_.size())});
+        auto cancelled = device_
+                             ->createCommandEncoder({"PublicGraphicsPendingCancel",
+                                 1u,
+                                 1u,
+                                 0u,
+                                 0u,
+                                 static_cast<std::uint32_t>(accesses_.size())})
+                             .takeValue();
         assert(cancelled);
         check(cancelled->prepareBindlessGraphicsPass(binding, accesses));
         auto native = metalRhiNativePayloadFor(*cancelled);

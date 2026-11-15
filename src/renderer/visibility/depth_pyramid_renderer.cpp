@@ -2,9 +2,6 @@
 
 #include "renderer/shader_package_reflection.h"
 
-#include <cstring>
-#include <iostream>
-
 namespace arp::renderer::visibility {
 namespace {
 
@@ -84,15 +81,13 @@ RendererResult DepthPyramidRenderer::create(const DepthPyramidCreateContext& con
         return failed("Depth pyramid mip chain exceeds the portable renderer limit");
     }
     device_ = &context.device;
-    extent_ = context.extent;
-    mipLevelCount_ = levels;
 
     const auto execution = createExecutionResources(context.shaderPath);
     if (!execution.success) {
         release();
         return execution;
     }
-    const auto textureCreated = createPyramidTexture();
+    const auto textureCreated = replacePyramidTexture(context.extent, levels);
     if (!textureCreated.success) {
         release();
         return textureCreated;
@@ -108,10 +103,10 @@ RendererResult DepthPyramidRenderer::createExecutionResources(const core::pmr::S
     pipelineLayoutDesc.descriptorSets.push_back({0u, layout.name});
     pipelineLayoutDesc.pushConstantRanges.push_back(
         {rhi::ShaderStage::Compute, 0u, sizeof(DepthPyramidPushConstants)});
-    pipelineLayout_ = device_->createPipelineLayout(pipelineLayoutDesc);
-    if (!pipelineLayout_) {
-        return failed("Depth pyramid pipeline-layout creation failed");
-    }
+    auto objectCreation0 = device_->createPipelineLayout(pipelineLayoutDesc);
+    if (!objectCreation0)
+        return failed(objectCreation0.status().diagnosticId());
+    pipelineLayout_ = std::move(objectCreation0).takeValue();
 
     shaderPackage_.label = "DepthPyramid";
     shaderPackage_.slangModulePath = shaderPath;
@@ -144,65 +139,68 @@ RendererResult DepthPyramidRenderer::createExecutionResources(const core::pmr::S
     pipelineDesc.layout = pipelineLayout_.get();
     pipelineDesc.shaderPackage = &shaderPackage_;
     pipelineDesc.computeShader = shaderPackage_.entrypoints[0];
-    copyPipeline_ = device_->createComputePipeline(pipelineDesc);
-    if (!copyPipeline_) {
-        return failed("Depth pyramid copy pipeline creation failed");
-    }
+    auto objectCreation1 = device_->createComputePipeline(pipelineDesc);
+    if (!objectCreation1)
+        return failed(objectCreation1.status().diagnosticId());
+    copyPipeline_ = std::move(objectCreation1).takeValue();
     pipelineDesc.label = "DepthPyramidReducePipeline";
     pipelineDesc.computeShader = shaderPackage_.entrypoints[1];
-    reducePipeline_ = device_->createComputePipeline(pipelineDesc);
-    if (!reducePipeline_) {
-        return failed("Depth pyramid reduction pipeline creation failed");
-    }
+    auto objectCreation2 = device_->createComputePipeline(pipelineDesc);
+    if (!objectCreation2)
+        return failed(objectCreation2.status().diagnosticId());
+    reducePipeline_ = std::move(objectCreation2).takeValue();
 
-    descriptorArena_ = device_->createDescriptorArena({
+    auto objectCreation3 = device_->createDescriptorArena({
         "DepthPyramidDescriptorArena",
         kFrameSlots * kMaxMipLevels,
         kFrameSlots * kMaxMipLevels * 3u,
     });
-    if (!descriptorArena_) {
-        return failed("Depth pyramid descriptor arena creation failed");
-    }
+    if (!objectCreation3)
+        return failed(objectCreation3.status().diagnosticId());
+    descriptorArena_ = std::move(objectCreation3).takeValue();
     for (std::uint32_t frameSlot = 0u; frameSlot < kFrameSlots; ++frameSlot) {
         for (std::uint32_t mip = 0u; mip < kMaxMipLevels; ++mip) {
-            descriptorSets_[frameSlot][mip] =
+            auto descriptorCreation0 =
                 descriptorArena_->allocateDescriptorSet({"DepthPyramidSet", layout});
-            if (!descriptorSets_[frameSlot][mip]) {
-                return failed("Depth pyramid descriptor-set allocation failed");
-            }
+            if (!descriptorCreation0)
+                return failed(descriptorCreation0.status().diagnosticId());
+            descriptorSets_[frameSlot][mip] = std::move(descriptorCreation0).takeValue();
         }
     }
     return {true, ""};
 }
 
-RendererResult DepthPyramidRenderer::createPyramidTexture()
+RendererResult DepthPyramidRenderer::replacePyramidTexture(
+    DepthPyramidExtent extent, std::uint32_t levels)
 {
     rhi::TextureDesc desc;
     desc.label = "DepthPyramid";
-    desc.extent = {extent_.width, extent_.height, 1u};
+    desc.extent = {extent.width, extent.height, 1u};
     desc.format = rhi::TextureFormat::Rgba16Float;
     desc.usage = rhi::TextureUsage::Sampled | rhi::TextureUsage::Storage;
     desc.memory = rhi::MemoryUsage::GpuOnly;
     desc.initialState = rhi::ResourceState::Undefined;
-    desc.mipLevelCount = mipLevelCount_;
-    auto texture = device_->createTexture(desc);
-    if (!texture) {
-        return failed("Depth pyramid texture creation failed");
-    }
+    desc.mipLevelCount = levels;
+    auto textureCreation0 = device_->createTexture(desc);
+    if (!textureCreation0)
+        return failed(textureCreation0.status().diagnosticId());
+    auto texture = core::shareUnique(std::move(textureCreation0).takeValue());
     rhi::TextureViewDesc wholePyramid;
     wholePyramid.label = "DepthPyramidSampled";
     wholePyramid.format = rhi::TextureFormat::Rgba16Float;
     wholePyramid.usage = rhi::TextureUsage::Sampled;
     wholePyramid.dimension = rhi::TextureViewDimension::Texture2D;
     wholePyramid.baseMipLevel = 0u;
-    wholePyramid.mipLevelCount = mipLevelCount_;
+    wholePyramid.mipLevelCount = levels;
     wholePyramid.arrayLayerCount = 1u;
     wholePyramid.aspect = rhi::TextureAspect::Color;
-    sampledTextureView_ = device_->createTextureView(*texture, wholePyramid);
-    if (!sampledTextureView_) {
-        return failed("Depth pyramid full sampled view creation failed");
-    }
-    for (std::uint32_t mip = 0u; mip < mipLevelCount_; ++mip) {
+    auto textureCreation1 = device_->createTextureView(*texture, wholePyramid);
+    if (!textureCreation1)
+        return failed(textureCreation1.status().diagnosticId());
+    auto wholeView = std::move(textureCreation1).takeValue();
+    decltype(sampledViews_) sampledViews;
+    decltype(storageViews_) storageViews;
+    for (std::uint32_t mip = 0u; mip < levels; ++mip) {
         rhi::TextureViewDesc sampled;
         sampled.label = "DepthPyramidSampledMip";
         sampled.format = rhi::TextureFormat::Rgba16Float;
@@ -212,20 +210,22 @@ RendererResult DepthPyramidRenderer::createPyramidTexture()
         sampled.mipLevelCount = 1u;
         sampled.arrayLayerCount = 1u;
         sampled.aspect = rhi::TextureAspect::Color;
-        auto sampledView = device_->createTextureView(*texture, sampled);
-        if (!sampledView) {
-            return failed("Depth pyramid sampled-mip view creation failed");
-        }
+        auto textureCreation2 = device_->createTextureView(*texture, sampled);
+        if (!textureCreation2)
+            return failed(textureCreation2.status().diagnosticId());
+        auto sampledView = std::move(textureCreation2).takeValue();
         rhi::TextureViewDesc storage = sampled;
         storage.label = "DepthPyramidStorageMip";
         storage.usage = rhi::TextureUsage::Storage;
-        auto storageView = device_->createTextureView(*texture, storage);
-        if (!storageView) {
-            return failed("Depth pyramid storage-mip view creation failed");
-        }
-        sampledViews_[mip] = std::move(sampledView);
-        storageViews_[mip] = std::move(storageView);
+        auto textureCreation3 = device_->createTextureView(*texture, storage);
+        if (!textureCreation3)
+            return failed(textureCreation3.status().diagnosticId());
+        auto storageView = std::move(textureCreation3).takeValue();
+        sampledViews[mip] = std::move(sampledView);
+        storageViews[mip] = std::move(storageView);
     }
+    std::shared_ptr<rhi::GpuTexture> nextDummyTexture;
+    core::UniquePtr<rhi::GpuTextureView> nextDummyView;
     if (!copyDummySampledTexture_) {
         rhi::TextureDesc dummyDesc;
         dummyDesc.label = "DepthPyramidCopyDummySampled";
@@ -236,10 +236,10 @@ RendererResult DepthPyramidRenderer::createPyramidTexture()
         dummyDesc.initialState = rhi::ResourceState::Undefined;
         dummyDesc.mipLevelCount = 1u;
         dummyDesc.arrayLayerCount = 1u;
-        auto dummyTexture = device_->createTexture(dummyDesc);
-        if (!dummyTexture) {
-            return failed("Depth pyramid copy dummy sampled texture creation failed");
-        }
+        auto textureCreation4 = device_->createTexture(dummyDesc);
+        if (!textureCreation4)
+            return failed(textureCreation4.status().diagnosticId());
+        auto dummyTexture = std::move(textureCreation4).takeValue();
         rhi::TextureViewDesc dummyViewDesc;
         dummyViewDesc.label = "DepthPyramidCopyDummySampledView";
         dummyViewDesc.format = rhi::TextureFormat::Rgba16Float;
@@ -248,14 +248,25 @@ RendererResult DepthPyramidRenderer::createPyramidTexture()
         dummyViewDesc.mipLevelCount = 1u;
         dummyViewDesc.arrayLayerCount = 1u;
         dummyViewDesc.aspect = rhi::TextureAspect::Color;
-        auto dummyView = device_->createTextureView(*dummyTexture, dummyViewDesc);
-        if (!dummyView) {
-            return failed("Depth pyramid copy dummy sampled view creation failed");
-        }
-        copyDummySampledTexture_ = std::shared_ptr<rhi::GpuTexture>(std::move(dummyTexture));
-        copyDummySampledView_ = std::move(dummyView);
+        auto textureCreation5 = device_->createTextureView(*dummyTexture, dummyViewDesc);
+        if (!textureCreation5)
+            return failed(textureCreation5.status().diagnosticId());
+        auto dummyView = std::move(textureCreation5).takeValue();
+        nextDummyTexture = core::shareUnique(std::move(dummyTexture));
+        nextDummyView = std::move(dummyView);
     }
-    texture_ = std::shared_ptr<rhi::GpuTexture>(std::move(texture));
+    // All fallible work is complete. Old views retire before their texture;
+    // candidate overlap is charged to ordinary device resource quotas.
+    sampledViews_ = std::move(sampledViews);
+    storageViews_ = std::move(storageViews);
+    sampledTextureView_ = std::move(wholeView);
+    texture_ = std::move(texture);
+    if (nextDummyTexture) {
+        copyDummySampledView_ = std::move(nextDummyView);
+        copyDummySampledTexture_ = std::move(nextDummyTexture);
+    }
+    extent_ = extent;
+    mipLevelCount_ = levels;
     return {true, ""};
 }
 
@@ -274,15 +285,7 @@ RendererResult DepthPyramidRenderer::resize(DepthPyramidExtent extent)
     if (levels > kMaxMipLevels) {
         return failed("Depth pyramid mip chain exceeds the portable renderer limit");
     }
-    for (auto& view : sampledViews_)
-        view.reset();
-    for (auto& view : storageViews_)
-        view.reset();
-    sampledTextureView_.reset();
-    texture_.reset();
-    extent_ = extent;
-    mipLevelCount_ = levels;
-    return createPyramidTexture();
+    return replacePyramidTexture(extent, levels);
 }
 
 RendererResult DepthPyramidRenderer::contributeGraph(
@@ -346,55 +349,62 @@ void DepthPyramidRenderer::recordCopyPass(
     sourceView.mipLevelCount = 1u;
     sourceView.arrayLayerCount = 1u;
     sourceView.aspect = rhi::TextureAspect::Depth;
-    auto nextSourceView = context.device().createTextureView(sourceDepth, sourceView);
-    if (!nextSourceView) {
-        std::cerr << "[depth-pyramid] source depth view creation failed\n";
-        return;
-    }
-    if (!copyDummySampledView_) {
-        std::cerr << "[depth-pyramid] copy dummy sampled view is unavailable\n";
-        return;
-    }
+    auto sourceCreation = context.device().createTextureView(sourceDepth, sourceView);
+    sourceCreation.status().requireSuccess();
+    auto nextSourceView = std::move(sourceCreation).takeValue();
     auto& descriptorSet = *descriptorSets_[frameSlot][0u];
-    const auto depthWrite = descriptorSet.write({0u,
-        rhi::DescriptorType::SampledTexture,
-        nextSourceView->id(),
-        rhi::DescriptorResourceKind::TextureView});
-    // depthPyramidCopyMain does not consume PyramidSource, but the shared
-    // descriptor layout requires binding 1. Binding the destination mip here
-    // makes WebGPU reject the pass as simultaneous sampled/storage use.
-    const auto sourceWrite = descriptorSet.write({1u,
-        rhi::DescriptorType::SampledTexture,
-        copyDummySampledView_->id(),
-        rhi::DescriptorResourceKind::TextureView});
-    const auto destinationWrite = descriptorSet.write({2u,
-        rhi::DescriptorType::StorageTexture,
-        storageViews_[0u]->id(),
-        rhi::DescriptorResourceKind::TextureView});
-    if (!depthWrite.success || !sourceWrite.success || !destinationWrite.success) {
-        std::cerr << "[depth-pyramid] copy descriptor write failed\n";
-        return;
+    // Binding 1 is required by the shared reflected layout but unused by copy.
+    // Keep it disjoint from the storage destination on every backend.
+    const rhi::DescriptorBindingWrite writes[] = {
+        {0u,
+            rhi::DescriptorType::SampledTexture,
+            nextSourceView->id(),
+            rhi::DescriptorResourceKind::TextureView},
+        {1u,
+            rhi::DescriptorType::SampledTexture,
+            copyDummySampledView_->id(),
+            rhi::DescriptorResourceKind::TextureView},
+        {2u,
+            rhi::DescriptorType::StorageTexture,
+            storageViews_[0u]->id(),
+            rhi::DescriptorResourceKind::TextureView},
+    };
+    for (const auto& write : writes) {
+        const auto written = descriptorSet.write(write);
+        if (!written.success)
+            throw core::DiagnosticError(written.diagnostics.c_str());
     }
     sourceDepthViews_[frameSlot] = std::move(nextSourceView);
     const auto destination = depthPyramidMipExtent(extent_, 0u);
     const DepthPyramidPushConstants constants{
         destination.width, destination.height, destination.width, destination.height};
     auto pass = context.commands().beginComputePass({"DepthPyramid.Copy"});
-    if (!pass)
-        return;
+    pass.status().requireSuccess();
     if (const auto* timingPool = context.gpuTimingPool()) {
-        pass->writeTimestamp(*timingPool, context.gpuTimingBeginQuery());
+        pass.value()
+            ->writeTimestamp(*timingPool, context.gpuTimingBeginQuery())
+            .status()
+            .requireSuccess();
     }
-    pass->setPipeline(*copyPipeline_);
-    pass->bindDescriptorSet(0u, descriptorSet);
-    pass->pushConstants(rhi::ShaderStage::Compute, 0u, sizeof(constants), &constants);
-    pass->dispatch(divideRoundUp(destination.width, kWorkgroupSize),
-        divideRoundUp(destination.height, kWorkgroupSize),
-        1u);
+    pass.value()->setPipeline(*copyPipeline_).status().requireSuccess();
+    pass.value()->bindDescriptorSet(0u, descriptorSet).status().requireSuccess();
+    pass.value()
+        ->pushConstants(rhi::ShaderStage::Compute, 0u, sizeof(constants), &constants)
+        .status()
+        .requireSuccess();
+    pass.value()
+        ->dispatch(divideRoundUp(destination.width, kWorkgroupSize),
+            divideRoundUp(destination.height, kWorkgroupSize),
+            1u)
+        .status()
+        .requireSuccess();
     if (const auto* timingPool = context.gpuTimingPool()) {
-        pass->writeTimestamp(*timingPool, context.gpuTimingEndQuery());
+        pass.value()
+            ->writeTimestamp(*timingPool, context.gpuTimingEndQuery())
+            .status()
+            .requireSuccess();
     }
-    pass->end();
+    pass.value()->end().status().requireSuccess();
 }
 
 void DepthPyramidRenderer::recordReducePass(render_graph::RenderContext& context,
@@ -403,40 +413,47 @@ void DepthPyramidRenderer::recordReducePass(render_graph::RenderContext& context
     std::uint32_t frameSlot)
 {
     auto& descriptorSet = *descriptorSets_[frameSlot][destinationMip];
-    const auto depthWrite = descriptorSet.write({0u,
-        rhi::DescriptorType::SampledTexture,
-        sourceDepthViews_[frameSlot]->id(),
-        rhi::DescriptorResourceKind::TextureView});
-    auto sourceDescriptor = rhi::DescriptorBindingWrite{1u,
-        rhi::DescriptorType::SampledTexture,
-        sampledViews_[sourceMip]->id(),
-        rhi::DescriptorResourceKind::TextureView};
-    // The graph keeps the whole pyramid in ShaderWrite while reducing mips;
-    // sampled loads therefore require Vulkan's GENERAL layout for this view.
-    sourceDescriptor.resourceState = rhi::ResourceState::ShaderWrite;
-    const auto sourceWrite = descriptorSet.write(sourceDescriptor);
-    const auto destinationWrite = descriptorSet.write({2u,
-        rhi::DescriptorType::StorageTexture,
-        storageViews_[destinationMip]->id(),
-        rhi::DescriptorResourceKind::TextureView});
-    if (!depthWrite.success || !sourceWrite.success || !destinationWrite.success) {
-        std::cerr << "[depth-pyramid] reduction descriptor write failed\n";
-        return;
+    rhi::DescriptorBindingWrite writes[] = {
+        {0u,
+            rhi::DescriptorType::SampledTexture,
+            sourceDepthViews_[frameSlot]->id(),
+            rhi::DescriptorResourceKind::TextureView},
+        {1u,
+            rhi::DescriptorType::SampledTexture,
+            sampledViews_[sourceMip]->id(),
+            rhi::DescriptorResourceKind::TextureView},
+        {2u,
+            rhi::DescriptorType::StorageTexture,
+            storageViews_[destinationMip]->id(),
+            rhi::DescriptorResourceKind::TextureView},
+    };
+    // The graph keeps the pyramid in ShaderWrite during mip reduction;
+    // Vulkan sampled loads therefore consume GENERAL for the source view.
+    writes[1].resourceState = rhi::ResourceState::ShaderWrite;
+    for (const auto& write : writes) {
+        const auto written = descriptorSet.write(write);
+        if (!written.success)
+            throw core::DiagnosticError(written.diagnostics.c_str());
     }
     const auto source = depthPyramidMipExtent(extent_, sourceMip);
     const auto destination = depthPyramidMipExtent(extent_, destinationMip);
     const DepthPyramidPushConstants constants{
         destination.width, destination.height, source.width, source.height};
     auto pass = context.commands().beginComputePass({"DepthPyramid.Reduce"});
-    if (!pass)
-        return;
-    pass->setPipeline(*reducePipeline_);
-    pass->bindDescriptorSet(0u, descriptorSet);
-    pass->pushConstants(rhi::ShaderStage::Compute, 0u, sizeof(constants), &constants);
-    pass->dispatch(divideRoundUp(destination.width, kWorkgroupSize),
-        divideRoundUp(destination.height, kWorkgroupSize),
-        1u);
-    pass->end();
+    pass.status().requireSuccess();
+    pass.value()->setPipeline(*reducePipeline_).status().requireSuccess();
+    pass.value()->bindDescriptorSet(0u, descriptorSet).status().requireSuccess();
+    pass.value()
+        ->pushConstants(rhi::ShaderStage::Compute, 0u, sizeof(constants), &constants)
+        .status()
+        .requireSuccess();
+    pass.value()
+        ->dispatch(divideRoundUp(destination.width, kWorkgroupSize),
+            divideRoundUp(destination.height, kWorkgroupSize),
+            1u)
+        .status()
+        .requireSuccess();
+    pass.value()->end().status().requireSuccess();
 }
 
 void DepthPyramidRenderer::release() noexcept

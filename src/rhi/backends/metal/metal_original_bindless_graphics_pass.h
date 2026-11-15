@@ -1,7 +1,7 @@
 #pragma once
 #include "rhi/backends/metal/metal_bindless_root.h"
 #include "rhi/backends/metal/metal_graphics_preparation.h"
-#include "rhi/frontend/command_stream_program.h"
+#include "rhi/frontend/command/command_stream_program.h"
 
 namespace arp::rhi_metal {
 // Cold, immutable pass for the same original Content9 transaction. Its private

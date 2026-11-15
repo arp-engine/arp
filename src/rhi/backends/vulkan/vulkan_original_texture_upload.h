@@ -1,8 +1,8 @@
 #pragma once
 #include "rhi/backends/vulkan/vulkan_native_resources.h"
 #include "rhi/backends/vulkan/vulkan_original_command_custody.h"
-#include "rhi/frontend/command_recording.h"
-#include "rhi/frontend/command_texture_upload_staging.h"
+#include "rhi/frontend/command/command_recording.h"
+#include "rhi/frontend/command/command_texture_upload_staging.h"
 
 namespace arp::rhi_vulkan {
 class VulkanOriginalTextureUploadCommand;
@@ -117,9 +117,15 @@ public:
 private:
     const char* advance(Life::Event) noexcept;
     const char* validatePending() const noexcept;
-    bool beforeSubmit(const VulkanRhiNativeCommandPayload&, core::pmr::String&) noexcept override;
+    bool beforeSubmit(
+        const VulkanRhiNativeCommandPayload&, core::pmr::String&) const noexcept override;
 
-    const char* maySubmit() noexcept override { return advance(Life::Event::MaySubmit); }
+    const char* maySubmit() noexcept override
+    {
+        if (const auto* id = advance(Life::Event::ReserveSubmission))
+            return id;
+        return advance(Life::Event::MaySubmit);
+    }
 
     void submissionUnproven(const VulkanRhiNativeCommandPayload&) noexcept override;
     void fenceCompleted(const VulkanRhiNativeCommandPayload&) noexcept override;

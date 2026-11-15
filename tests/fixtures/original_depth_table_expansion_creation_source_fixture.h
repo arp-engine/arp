@@ -1,6 +1,10 @@
 #pragma once
 #include "cpu_quota_factory_fixture.h"
 #include "rhi/backends/webgpu/webgpu_pipeline_preparation.h"
+#include "rhi/frontend/pipeline/pipeline_creation_validation.h"
+#include "rhi/frontend/pipeline/pipeline_graphics_input.h"
+#include "rhi/frontend/pipeline/pipeline_single_entry_input.h"
+#include "rhi/semantics/webgpu_error_scope.h"
 
 #include <cstdio>
 
@@ -29,30 +33,39 @@ public:
             == sizeof(typename Actor::Budget) + sizeof(std::shared_ptr<const Input>));
         Contract::Budget budget{
             1u, true, Actor::callbackCount, 64u, 256u, 65536u, 65536u, {1u, true, 65536u, 65536u}};
-        assert(!Contract::validateBudget(budget) && Contract::validateBudget({}));
+        assert(!Contract::validateBudget(
+                   budget, rhi_webgpu::WebGpuErrorScopeContract::artifactCreationRequirements())
+            && Contract::validateBudget(
+                {}, rhi_webgpu::WebGpuErrorScopeContract::artifactCreationRequirements()));
         auto b = budget;
         b.contractVersion = 2u;
-        assert(Contract::validateBudget(b));
+        assert(Contract::validateBudget(
+            b, rhi_webgpu::WebGpuErrorScopeContract::artifactCreationRequirements()));
         b = budget;
         b.prototypeOptIn = false;
-        assert(Contract::validateBudget(b));
+        assert(Contract::validateBudget(
+            b, rhi_webgpu::WebGpuErrorScopeContract::artifactCreationRequirements()));
         b = budget;
         --b.maxCallbacks;
-        assert(Contract::validateBudget(b));
+        assert(Contract::validateBudget(
+            b, rhi_webgpu::WebGpuErrorScopeContract::artifactCreationRequirements()));
         for (auto field : {&Contract::Budget::maxLabelBytes,
                  &Contract::Budget::maxDiagnosticBytes,
                  &Contract::Budget::maxCpuOwnerBytes,
                  &Contract::Budget::maxCpuCallbackBytes}) {
             b = budget;
             b.*field = 0u;
-            assert(Contract::validateBudget(b));
+            assert(Contract::validateBudget(
+                b, rhi_webgpu::WebGpuErrorScopeContract::artifactCreationRequirements()));
         }
         b = budget;
         b.native.contractVersion = 2u;
-        assert(Contract::validateBudget(b));
+        assert(Contract::validateBudget(
+            b, rhi_webgpu::WebGpuErrorScopeContract::artifactCreationRequirements()));
         b = budget;
         b.native.prototypeOptIn = false;
-        assert(Contract::validateBudget(b));
+        assert(Contract::validateBudget(
+            b, rhi_webgpu::WebGpuErrorScopeContract::artifactCreationRequirements()));
         for (const auto backend :
             {rhi::Backend::Null, rhi::Backend::Vulkan, rhi::Backend::Metal, rhi::Backend::WebGPU}) {
             const rhi::OriginalDepthTableExpansionNativeEmissionContract::Decision emission{

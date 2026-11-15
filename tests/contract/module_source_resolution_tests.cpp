@@ -1,7 +1,7 @@
 #include "core/io/file_io.h"
-#include "scriptvm/plugin/cpp_plugin_api.h"
-#include "scriptvm/plugin/cpp_plugin_importer.h"
-#include "scriptvm/runtime/module_registry.h"
+#include "script/plugin/cpp_plugin_api.h"
+#include "script/plugin/cpp_plugin_importer.h"
+#include "script/runtime/module_registry.h"
 #include "tests/fixtures/unified_io_fixture.h"
 
 #include <cassert>
@@ -10,7 +10,7 @@
 
 namespace {
 using namespace arp;
-using namespace scriptvm;
+using namespace script;
 unsigned staticCalls = 0;
 
 int staticEntry(ArpScriptPluginHostV2* host)

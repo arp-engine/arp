@@ -1,9 +1,9 @@
 #pragma once
 
 #include "cpu_quota_factory_fixture.h"
-#include "rhi/frontend/command_sources.h"
-#include "rhi/frontend/command_usage.h"
-#include "rhi/frontend/resource_leases.h"
+#include "rhi/frontend/command/command_sources.h"
+#include "rhi/frontend/command/command_usage.h"
+#include "rhi/frontend/resource/resource_leases.h"
 #include "rhi/gpu_device.h"
 #include "rhi/semantics/command_lowering.h"
 
@@ -20,7 +20,7 @@ public:
     {
         rhi::SamplerDesc sampler;
         verifySource<rhi::GpuSampler>([&] {
-            return device.createSampler(sampler);
+            return device.createSampler(sampler).takeValue();
         });
     }
 
@@ -34,20 +34,20 @@ public:
         texture.format = rhi::TextureFormat::Rgba8Unorm;
         texture.usage = rhi::TextureUsage::CopySrc | rhi::TextureUsage::CopyDst;
         verifySource<rhi::GpuBuffer>([&] {
-            return device.createBuffer(buffer);
+            return device.createBuffer(buffer).takeValue();
         });
         verifySource<rhi::GpuTexture>([&] {
-            return device.createTexture(texture);
+            return device.createTexture(texture).takeValue();
         });
         auto viewedDesc = texture;
         viewedDesc.usage = viewedDesc.usage | rhi::TextureUsage::Sampled;
-        auto viewedTexture = device.createTexture(viewedDesc);
+        auto viewedTexture = device.createTexture(viewedDesc).takeValue();
         assert(viewedTexture);
         rhi::TextureViewDesc view;
         view.format = texture.format;
         view.usage = rhi::TextureUsage::Sampled;
         verifySource<rhi::GpuTextureView>([&] {
-            return device.createTextureView(*viewedTexture, view);
+            return device.createTextureView(*viewedTexture, view).takeValue();
         });
         verifySamplerLease(device);
         verifySources(device, buffer, texture);
@@ -75,9 +75,10 @@ private:
         budget.maxSourceOwners[static_cast<std::size_t>(rhi::CommandReferenceDomain::Texture)] = 1u;
         const rhi::OriginalCommandResourceLeaseBudget leaseBudget{1u, true, 2u, metadataBytes};
         const char* diagnostic = nullptr;
-        auto firstBuffer = device.createBuffer(buffer), secondBuffer = device.createBuffer(buffer),
-             foreignBuffer = device.createBuffer(buffer);
-        auto originalTexture = device.createTexture(texture);
+        auto firstBuffer = device.createBuffer(buffer).takeValue(),
+             secondBuffer = device.createBuffer(buffer).takeValue(),
+             foreignBuffer = device.createBuffer(buffer).takeValue();
+        auto originalTexture = device.createTexture(texture).takeValue();
         assert(firstBuffer && secondBuffer && foreignBuffer && originalTexture);
         auto first = rhi::OriginalCommandBufferLease::prepareOriginal(
             firstBuffer, leaseBudget, quota, diagnostic);

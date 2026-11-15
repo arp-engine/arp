@@ -1016,7 +1016,7 @@ targets:
     const auto guiRendererSource = readTextFile("src/renderer/ui/gui_renderer.h");
     const auto fxaaRendererSource = readTextFile("src/renderer/postprocess/fxaa_renderer.h");
     assert(rhiRendererFacadeSource.find("buildStylizedSceneDrawPlan") == std::pmr::string::npos);
-    assert(guiRendererSource.find("buildGuiDrawPlan") != std::pmr::string::npos);
+    assert(guiRendererSource.find("updateGuiDrawPlan") != std::pmr::string::npos);
     assert(fxaaRendererSource.find("recordFxaaPass") != std::pmr::string::npos);
     const auto stylizedRendererSource = readTextFile("samples/stylized/stylized_scene_renderer.h");
     assert(stylizedRendererSource.find("buildStylizedSceneDrawPlan") != std::pmr::string::npos);
@@ -1188,6 +1188,10 @@ targets:
     assert(
         guiShaderSource.find("pixel.y / gGui.screenSize.y * 2.0 - 1.0") != std::pmr::string::npos);
     assert(guiShaderSource.find("128.0 / 255.0") != std::pmr::string::npos);
+    assert(guiShaderSource.find("GuiAtlasTexture.Sample(")
+        < guiShaderSource.find("if (input.textured > 0.5)"));
+    assert(guiShaderSource.find("length(float2(ddx(distance), ddy(distance)))")
+        < guiShaderSource.find("if (input.textured > 0.5)"));
     assert(guiShaderSource.find("length(float2(ddx(distance), ddy(distance)))")
         != std::pmr::string::npos);
     assert(guiShaderSource.find("0.5 * max(pixelDistance, 1.0 / 255.0)") != std::pmr::string::npos);

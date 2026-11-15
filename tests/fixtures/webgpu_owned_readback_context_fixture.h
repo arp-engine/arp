@@ -2,6 +2,7 @@
 #include "rhi/backends/webgpu/webgpu_device.h"
 #include "rhi/backends/webgpu/webgpu_owned_texture_readback_context.h"
 #include "rhi/backends/webgpu/webgpu_owned_texture_readback_preparation.h"
+#include "rhi/frontend/transfer/transfer_texture_readback_batch.h"
 #include "tests/fixtures/webgpu_host_diagnostic_device_fixture.h"
 #include "webgpu_error_scope_handoff_fixture.h"
 #include "webgpu_original_device_loss_registration_fixture.h"
@@ -104,7 +105,7 @@ public:
         textureDesc.format = rhi::TextureFormat::Rgba8Unorm;
         textureDesc.usage = rhi::TextureUsage::CopySrc | rhi::TextureUsage::CopyDst;
         textureDesc.initialState = rhi::ResourceState::CopySrc;
-        auto source = device.createTexture(textureDesc);
+        auto source = device.createTexture(textureDesc).takeValue();
         assert(source);
         rhi_webgpu::WebGpuTransferResourceObservation observation;
         const auto sourceId = source->id();
@@ -253,7 +254,7 @@ private:
         const auto& r = c.recipe;
         const auto& q = c.plan->quotas();
         const char* id = nullptr;
-        auto candidate = device.createTexture(desc);
+        auto candidate = device.createTexture(desc).takeValue();
         assert(candidate);
         const auto originalId = candidate->id();
         rhi::ReadbackTextureDesc d;
@@ -372,7 +373,7 @@ private:
         // New source ids require new immutable request/layout owners. Reuse the
         // exact device allocation contract, never mutate frozen resource ids.
         const auto refresh = [&] {
-            candidate = device.createTexture(desc);
+            candidate = device.createTexture(desc).takeValue();
             assert(candidate);
             exact = candidate.get();
             d.sourceResource = candidate->id();

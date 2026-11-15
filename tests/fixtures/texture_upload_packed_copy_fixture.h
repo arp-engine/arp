@@ -1,6 +1,6 @@
 #pragma once
-#include "rhi/frontend/transfer_upload_copy.h"
-#include "rhi/frontend/transfer_upload_copy_mapping.h"
+#include "rhi/frontend/transfer/transfer_upload_copy.h"
+#include "rhi/frontend/transfer/transfer_upload_copy_mapping.h"
 
 #include <array>
 #include <cassert>

@@ -1,8 +1,10 @@
 #pragma once
-
 #include "rhi/backends/vulkan/vulkan_backend_objects.h"
 #include "rhi/backends/vulkan/vulkan_native_commands.h"
-#include "rhi/frontend/bindless_snapshot.h"
+#include "rhi/frontend/bindless/bindless_snapshot.h"
+#include "rhi/frontend/command/recording_lifecycle.h"
+
+#include <optional>
 
 namespace arp::rhi {
 class RenderPassArguments;
@@ -20,7 +22,7 @@ struct VulkanRhiColdFailure {
 // attachment IDs, retain native payloads or authorize any recording operation.
 core::UniquePtr<rhi::RenderPassEncoder> createVulkanRhiColdRenderPassEncoder(
     std::uint32_t& commandCount,
-    bool& active,
+    rhi::RecordingLifecycle& active,
     std::uint64_t recordingIdentity,
     rhi::BindlessIndirectDeclarations& indirectAccesses,
     std::shared_ptr<const rhi::RenderPassArguments> original);
@@ -41,9 +43,9 @@ const char* activateVulkanRhiColdRenderPass(rhi::RenderPassEncoder&,
     std::shared_ptr<VulkanRhiNativeCommandPayload>,
     VulkanRhiColdFailure) noexcept;
 
-arp::core::UniquePtr<rhi::RenderPassEncoder> createVulkanRhiRenderPassEncoder(
+rhi::Result<arp::core::UniquePtr<rhi::RenderPassEncoder>> createVulkanRhiRenderPassEncoder(
     std::uint32_t& commandCount,
-    bool& active,
+    rhi::RecordingLifecycle& active,
     std::uint64_t recordingIdentity,
     bool bindlessExecutable,
     bool indirectFirstInstanceEnabled,
@@ -52,6 +54,6 @@ arp::core::UniquePtr<rhi::RenderPassEncoder> createVulkanRhiRenderPassEncoder(
     std::shared_ptr<VulkanRhiNativeCommandPayload> nativePayload,
     std::shared_ptr<VulkanRhiResourceRegistry> resourceRegistry,
     const rhi::semantics::NativeBackendCapabilityContract* capabilityContract,
-    rhi::CommandValidationResult& validation);
+    std::optional<std::uint32_t> maxVertexBufferSlots = {});
 
 } // namespace arp::rhi_vulkan

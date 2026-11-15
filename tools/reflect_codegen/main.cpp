@@ -1784,9 +1784,9 @@ std::string qualifyUnqualifiedTypeTokens(const std::string& type, const std::str
         if (isBuiltinTypeToken(token)) {
             result += token;
         } else if (token == "Value") {
-            // Value is declared in the parent scriptvm namespace and is
+            // Value is declared in the parent script namespace and is
             // intentionally consumed by several nested plugin namespaces.
-            result += "::arp::scriptvm::Value";
+            result += "::arp::script::Value";
         } else {
             result += namespaceName + "::" + token;
         }
@@ -2206,7 +2206,7 @@ bool writeCpp(const ProgramOptions& options,
     out << "#include \"reflection/reflection.h\"\n\n";
     out << "#include \"reflection/registration_type_binding.h\"\n\n";
     out << "#include \"core/hash/sha256.h\"\n\n";
-    out << "#include \"scriptvm/runtime/module_registration.h\"\n\n";
+    out << "#include \"script/runtime/module_registration.h\"\n\n";
     out << "#include <utility>\n\n";
     out << "namespace arp::reflection::generated {\n\n";
     out << "inline ::arp::core::pmr::String generatedReflectionSignatureHash(const char* seed)\n";
@@ -2227,7 +2227,7 @@ bool writeCpp(const ProgramOptions& options,
             }
         }
     }
-    out << "bool " << functionName << "(::arp::scriptvm::ModuleRegistration* module";
+    out << "bool " << functionName << "(::arp::script::ModuleRegistration* module";
     if (!moduleObjectExport.empty()) {
         out << ", const ::arp::reflection::object* moduleObject";
     }
@@ -2361,7 +2361,7 @@ bool writeCpp(const ProgramOptions& options,
                 out << "        { auto reflectedMethod = cls.info()->get_field(\""
                     << jsonEscape(method.reflectName)
                     << "\").cast<::arp::reflection::function&>();\n";
-                out << "          ::arp::scriptvm::ReflectionCallableContract contract;\n";
+                out << "          ::arp::script::ReflectionCallableContract contract;\n";
                 out << "          contract.bindingId = \"" << jsonEscape(binding) << "\";\n";
                 out << "          contract.targetId = \"" << jsonEscape(target) << "\";\n";
                 out << "          contract.signatureHash = generatedReflectionSignatureHash(\""
@@ -2419,7 +2419,7 @@ bool writeCpp(const ProgramOptions& options,
                 out << "        reflectedFunction.set_default_arguments("
                     << function.defaultArguments << ");\n";
             }
-            out << "        ::arp::scriptvm::ReflectionCallableContract contract;\n";
+            out << "        ::arp::script::ReflectionCallableContract contract;\n";
             out << "        contract.bindingId = \"" << jsonEscape(binding) << "\";\n";
             out << "        contract.targetId = \"" << jsonEscape(target) << "\";\n";
             out << "        contract.signatureHash = generatedReflectionSignatureHash(\""
@@ -2487,7 +2487,7 @@ bool writeCpp(const ProgramOptions& options,
     out << "    return true;\n";
     out << "}\n\n";
     if (!moduleObjectExport.empty()) {
-        out << "bool " << functionName << "(::arp::scriptvm::ModuleRegistration* module)\n";
+        out << "bool " << functionName << "(::arp::script::ModuleRegistration* module)\n";
         out << "{\n";
         out << "    return " << functionName << "(module, nullptr);\n";
         out << "}\n\n";

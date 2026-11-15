@@ -1,6 +1,9 @@
 #include "rhi/backends/vulkan/vulkan_original_compute_pipeline.h"
 
-#include "rhi/frontend/pipeline_state_copy.h"
+#include "rhi/frontend/diagnostics/telemetry_direct_objects.h"
+#include "rhi/frontend/pipeline/pipeline_issuers.h"
+#include "rhi/frontend/pipeline/pipeline_single_entry_input.h"
+#include "rhi/frontend/pipeline/pipeline_state_copy.h"
 #include "shader/spirv_instruction_view.h"
 
 namespace arp::rhi_vulkan {
@@ -64,13 +67,14 @@ VulkanOriginalArtifactComputeCreation::VulkanOriginalArtifactComputeCreation(Con
     Budget budget,
     std::shared_ptr<core::CpuMemoryQuota> nativeQuota,
     std::shared_ptr<VulkanRhiRuntime> runtime)
-    : input_(std::move(input)), layout_(std::move(layout)), budget_(budget),
+    : rhi::OriginalComputePipelineCreation(rhi::PipelineCreationIssuer::compute(layout)),
+      input_(std::move(input)), layout_(std::move(layout)), budget_(budget),
       nativeQuota_(std::move(nativeQuota)), runtime_(std::move(runtime)),
       device_(runtime_->logicalDevice()),
       definition_(rhi::ComputePipelineStateCopy::copy(definition))
 {}
 
-std::shared_ptr<const VulkanOriginalArtifactComputeCreation>
+rhi::Result<std::shared_ptr<const rhi::OriginalComputePipelineCreation>>
 VulkanOriginalArtifactComputeCreation::create(const rhi::GpuDevice& device,
     VulkanRhiNativeResourceAllocator& allocator,
     const std::shared_ptr<const rhi::OriginalSingleEntryPipelineInput>& input,
@@ -79,29 +83,30 @@ VulkanOriginalArtifactComputeCreation::create(const rhi::GpuDevice& device,
     Budget budget,
     const std::shared_ptr<core::CpuMemoryQuota>& ownerQuota,
     const std::shared_ptr<core::CpuMemoryQuota>& nativeQuota,
-    rhi::semantics::DirectObjectBudgetLease lease,
-    const char*& diagnostic)
+    rhi::semantics::DirectObjectBudgetLease lease)
 {
+    using CreationResult = rhi::Result<std::shared_ptr<const rhi::OriginalComputePipelineCreation>>;
+    const char* diagnostic = nullptr;
     diagnostic = Contract::validateBudget(budget);
     if (diagnostic || (diagnostic = rhi::OriginalSingleEntryPipelineInput::validateOriginal(input)))
-        return {};
+        return CreationResult::failure(diagnostic);
     if (input->artifact()->stage() != shader::ShaderStage::Compute || !layout
         || !layout->sharedOwnerMatches(layout) || authored.layout != layout.get()
         || authored.shaderPackage != &input->package()) {
         diagnostic = "RHI-SYNC-COMPUTE-CREATION-INPUT";
-        return {};
+        return CreationResult::failure(diagnostic);
     }
     if ((diagnostic = device.validateOriginalResourceRegistration(*layout))
         || (diagnostic = Contract::validateProfile(authored)))
-        return {};
+        return CreationResult::failure(diagnostic);
     if (authored.label.size() > budget.maxLabelBytes) {
         diagnostic = "RHI-SYNC-COMPUTE-CREATION-LABEL-CAPACITY";
-        return {};
+        return CreationResult::failure(diagnostic);
     }
     if (!ownerQuota || ownerQuota->limitBytes() != budget.maxCpuOwnerBytes || !nativeQuota
         || nativeQuota->limitBytes() != budget.maxCpuNativeBytes) {
         diagnostic = "RHI-SYNC-COMPUTE-CREATION-QUOTA";
-        return {};
+        return CreationResult::failure(diagnostic);
     }
     const std::array domains{ownerQuota, nativeQuota, input->quota(), input->artifact()->quota()};
     if (!core::SharedOwnerProjection::hasIndependentOwners(domains.size(),
@@ -113,7 +118,7 @@ VulkanOriginalArtifactComputeCreation::create(const rhi::GpuDevice& device,
         || layout->originalResourceRegistration().independentCpuQuotaDiagnostic(ownerQuota)
         || layout->originalResourceRegistration().independentCpuQuotaDiagnostic(nativeQuota)) {
         diagnostic = "RHI-SYNC-COMPUTE-CREATION-QUOTA-DOMAIN";
-        return {};
+        return CreationResult::failure(diagnostic);
     }
     const auto runtime = allocator.runtime();
     Contract::Facts facts;
@@ -134,21 +139,21 @@ VulkanOriginalArtifactComputeCreation::create(const rhi::GpuDevice& device,
     const auto decision = Contract::lowering(device.backend(), budget, facts);
     if (!decision.creationEligible) {
         diagnostic = decision.diagnostic;
-        return {};
+        return CreationResult::failure(diagnostic);
     }
     const auto target =
         rhi::OriginalSingleEntryPipelineInput::selectTarget(input, device.backend());
     if (target.diagnostic || !target.bytes || target.validatorOnly) {
         diagnostic = target.diagnostic ? target.diagnostic : "RHI-SYNC-COMPUTE-CREATION-TARGET";
-        return {};
+        return CreationResult::failure(diagnostic);
     }
     if (target.bytes->size() > budget.maxTargetBytes) {
         diagnostic = "RHI-SYNC-COMPUTE-CREATION-TARGET-CAPACITY";
-        return {};
+        return CreationResult::failure(diagnostic);
     }
     if ((diagnostic = validateComputeBinary(
              *target.bytes, authored.computeShader, runtime->nativeLimits())))
-        return {};
+        return CreationResult::failure(diagnostic);
     try {
         core::CpuMemoryQuotaScope ownerScope(ownerQuota);
         auto receipt = core::makeUnique<VulkanOriginalArtifactComputeCreation>(
@@ -159,7 +164,7 @@ VulkanOriginalArtifactComputeCreation::create(const rhi::GpuDevice& device,
                 validateVulkanOriginalComputeDefinition(input, receipt->definition_);
             if (!report.success) {
                 diagnostic = "RHI-SYNC-COMPUTE-CREATION-DEFINITION";
-                return {};
+                return CreationResult::failure(diagnostic);
             }
             auto token =
                 core::makeShared<rhi::semantics::DirectObjectBudgetLease>(std::move(lease));
@@ -175,17 +180,17 @@ VulkanOriginalArtifactComputeCreation::create(const rhi::GpuDevice& device,
                 receipt->definition_, words.data(), words.size());
             if (!native.success || !native.payload) {
                 diagnostic = "RHI-SYNC-COMPUTE-CREATION-NATIVE-FAILED";
-                return {};
+                return CreationResult::failure(diagnostic);
             }
             native.payload->directObjectBudgetReleaseToken = std::move(token);
             receipt->payload_ = std::move(native.payload);
         }
         if ((diagnostic = receipt->validate()))
-            return {};
-        return shareOriginal(std::move(receipt));
+            return CreationResult::failure(diagnostic);
+        return CreationResult::success(shareOriginal(std::move(receipt)));
     } catch (const std::bad_alloc&) {
         diagnostic = "RHI-SYNC-COMPUTE-CREATION-ALLOCATION";
-        return {};
+        return CreationResult::failure(diagnostic);
     }
 }
 

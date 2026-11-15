@@ -2,6 +2,7 @@
 # to renderer; no domain implementation is compiled into core.
 add_executable(arp_rhi_buffer_placement_tests tests/contract/buffer_placement_tests.cpp)
 target_link_libraries(arp_rhi_buffer_placement_tests PRIVATE arp_rhi arp_rhi_semantics)
+target_link_libraries(arp_rhi_buffer_placement_tests PRIVATE arp_rhi_null)
 foreach(placement_backend metal webgpu)
     if(TARGET arp_rhi_${placement_backend})
         target_link_libraries(arp_rhi_buffer_placement_tests PRIVATE arp_rhi_${placement_backend})
@@ -22,6 +23,7 @@ add_test(NAME arp_command_recording_budget_contract COMMAND arp_command_recordin
 
 add_executable(arp_rhi_render_pass_storage_tests tests/contract/rhi_render_pass_storage_tests.cpp)
 target_link_libraries(arp_rhi_render_pass_storage_tests PRIVATE arp_rhi arp_rhi_semantics)
+target_link_libraries(arp_rhi_render_pass_storage_tests PRIVATE arp_rhi_null)
 target_include_directories(arp_rhi_render_pass_storage_tests PRIVATE .)
 target_compile_options(arp_rhi_render_pass_storage_tests PRIVATE -UNDEBUG)
 arp_add_mingw_static_runtime(arp_rhi_render_pass_storage_tests)
@@ -34,6 +36,7 @@ target_sources(arp_renderer PRIVATE src/renderer/volumetric_cloud/cloud_scene_bi
 
 add_executable(arp_cloud_scene_binding_tests tests/contract/cloud_scene_binding_tests.cpp)
 target_link_libraries(arp_cloud_scene_binding_tests PRIVATE arp_renderer arp_rhi)
+target_link_libraries(arp_cloud_scene_binding_tests PRIVATE arp_rhi_null)
 target_include_directories(arp_cloud_scene_binding_tests PRIVATE .)
 target_compile_options(arp_cloud_scene_binding_tests PRIVATE -UNDEBUG)
 arp_add_mingw_static_runtime(arp_cloud_scene_binding_tests)
@@ -98,7 +101,8 @@ endif()
 target_link_libraries(arp_assets PRIVATE arp_fkyaml_headers)
 target_sources(arp_resource PRIVATE src/resource/cloud_asset_cooked.cpp)
 target_sources(arp_resource PRIVATE src/resource/cloud_asset_resource.cpp)
-target_sources(arp_3d PRIVATE src/3d/cloud_types.cpp src/3d/cloud_component.cpp)
+# Cloud value validation is shared without linking the logical 3D world.
+target_sources(arp_3d PRIVATE src/3d/cloud_component.cpp)
 
 add_executable(arp_cloud_asset_tool tools/cloud_asset/main.cpp)
 add_library(arp_cloud_cook_tooling STATIC tools/cloud_asset/cloud_cook_session.cpp
@@ -167,7 +171,8 @@ add_dependencies(arp_volumetric_cloud arp_rhi_original_cloud_graphics_module
 target_compile_definitions(arp_volumetric_cloud PRIVATE
     ARP_CLOUD_PREPARED_COMPUTE_DIR="${original_cloud_compute_dir}"
     ARP_CLOUD_PREPARED_GRAPHICS_DIR="${original_cloud_module_dir}")
-target_link_libraries(arp_volumetric_cloud PRIVATE arp_renderer arp_platform ${ARP_RENDERER_RHI_LINK_LIBS})
+target_link_libraries(arp_volumetric_cloud PRIVATE arp_renderer arp_platform arp_3d ${ARP_RENDERER_RHI_LINK_LIBS})
+target_link_libraries(arp_volumetric_cloud PRIVATE arp_rhi_null)
 if(CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
     target_compile_definitions(arp_volumetric_cloud PRIVATE ARP_CLOUD_SHADER_DIR="shaders/volumetric_cloud")
 else()
@@ -291,6 +296,7 @@ endif()
 
 add_executable(arp_volumetric_cloud_tests tests/contract/volumetric_cloud_tests.cpp)
 target_link_libraries(arp_volumetric_cloud_tests PRIVATE arp_renderer arp_rhi)
+target_link_libraries(arp_volumetric_cloud_tests PRIVATE arp_rhi_null)
 target_include_directories(arp_volumetric_cloud_tests PRIVATE .)
 target_compile_definitions(arp_volumetric_cloud_tests PRIVATE ARP_CLOUD_SHADER_DIR="${cloud_shader_dir}")
 add_dependencies(arp_volumetric_cloud_tests arp_volumetric_cloud_shaders)
@@ -298,7 +304,8 @@ target_compile_options(arp_volumetric_cloud_tests PRIVATE -UNDEBUG)
 add_test(NAME arp_volumetric_cloud_contract COMMAND arp_volumetric_cloud_tests)
 add_test(NAME arp_volumetric_cloud_null_smoke COMMAND arp_volumetric_cloud_tests --smoke)
 add_executable(arp_volumetric_cloud_feature_tests tests/contract/volumetric_cloud_feature_tests.cpp)
-target_link_libraries(arp_volumetric_cloud_feature_tests PRIVATE arp_renderer arp_rhi)
+target_link_libraries(arp_volumetric_cloud_feature_tests PRIVATE arp_renderer arp_rhi arp_3d)
+target_link_libraries(arp_volumetric_cloud_feature_tests PRIVATE arp_rhi_null)
 target_include_directories(arp_volumetric_cloud_feature_tests PRIVATE .)
 target_compile_options(arp_volumetric_cloud_feature_tests PRIVATE -UNDEBUG)
 target_compile_definitions(arp_volumetric_cloud_feature_tests PRIVATE ARP_CLOUD_SHADER_DIR="${cloud_shader_dir}")
@@ -307,12 +314,14 @@ add_test(NAME arp_volumetric_cloud_feature_null_smoke COMMAND arp_volumetric_clo
 
 add_executable(arp_cloud_prepared_history_tests tests/contract/cloud_prepared_history_tests.cpp)
 target_link_libraries(arp_cloud_prepared_history_tests PRIVATE arp_renderer arp_rhi)
+target_link_libraries(arp_cloud_prepared_history_tests PRIVATE arp_rhi_null)
 target_include_directories(arp_cloud_prepared_history_tests PRIVATE .)
 target_compile_options(arp_cloud_prepared_history_tests PRIVATE -UNDEBUG)
 arp_add_mingw_static_runtime(arp_cloud_prepared_history_tests)
 add_test(NAME arp_cloud_prepared_history_contract COMMAND arp_cloud_prepared_history_tests)
 add_executable(arp_cloud_compact_history_tests tests/contract/cloud_compact_history_tests.cpp)
 target_link_libraries(arp_cloud_compact_history_tests PRIVATE arp_renderer arp_rhi)
+target_link_libraries(arp_cloud_compact_history_tests PRIVATE arp_rhi_null)
 target_include_directories(arp_cloud_compact_history_tests PRIVATE .)
 target_compile_options(arp_cloud_compact_history_tests PRIVATE -UNDEBUG)
 target_compile_definitions(arp_cloud_compact_history_tests PRIVATE ARP_CLOUD_TEST_PUBLICATION_ROOT="${CMAKE_CURRENT_BINARY_DIR}")
@@ -342,7 +351,7 @@ foreach(camera inside above)
 endforeach()
 
 add_executable(arp_volumetric_cloud_asset_tests tests/contract/volumetric_cloud_asset_tests.cpp)
-target_link_libraries(arp_volumetric_cloud_asset_tests PRIVATE arp_renderer arp_scriptvm_runtime)
+target_link_libraries(arp_volumetric_cloud_asset_tests PRIVATE arp_renderer arp_script_runtime)
 target_compile_definitions(arp_volumetric_cloud_asset_tests PRIVATE ARP_CLOUD_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 target_compile_options(arp_volumetric_cloud_asset_tests PRIVATE -UNDEBUG)
 set(cloud_reflection_dir "${CMAKE_CURRENT_BINARY_DIR}/generated/reflection/cloud_contract")
@@ -413,7 +422,8 @@ target_sources(arp_renderer PRIVATE src/renderer/pipeline/scene_opaque_producer.
     src/renderer/pipeline/scene_pbr_texture_publication.cpp
     src/renderer/pipeline/scene_pbr_cloud_composition.cpp)
 add_executable(arp_scene_opaque_producer_tests tests/contract/scene_opaque_producer_tests.cpp)
-target_link_libraries(arp_scene_opaque_producer_tests PRIVATE arp_renderer arp_rhi arp_scriptvm_runtime)
+target_link_libraries(arp_scene_opaque_producer_tests PRIVATE arp_renderer arp_rhi arp_script_runtime)
+target_link_libraries(arp_scene_opaque_producer_tests PRIVATE arp_rhi_null)
 target_include_directories(arp_scene_opaque_producer_tests PRIVATE .)
 target_compile_options(arp_scene_opaque_producer_tests PRIVATE -UNDEBUG)
 arp_add_mingw_static_runtime(arp_scene_opaque_producer_tests)
@@ -421,12 +431,26 @@ add_test(NAME arp_scene_opaque_producer_contract COMMAND arp_scene_opaque_produc
 add_test(NAME arp_scene_opaque_producer_null_smoke COMMAND arp_scene_opaque_producer_tests --null-hidden-frame)
 
 add_executable(arp_scene_pbr_producer_tests tests/contract/scene_pbr_producer_tests.cpp)
-target_link_libraries(arp_scene_pbr_producer_tests PRIVATE arp_renderer arp_rhi arp_scriptvm_runtime)
+target_link_libraries(arp_scene_pbr_producer_tests PRIVATE arp_renderer arp_rhi arp_script_runtime)
+target_link_libraries(arp_scene_pbr_producer_tests PRIVATE arp_rhi_null)
 target_include_directories(arp_scene_pbr_producer_tests PRIVATE .)
 target_compile_options(arp_scene_pbr_producer_tests PRIVATE -UNDEBUG)
 arp_add_mingw_static_runtime(arp_scene_pbr_producer_tests)
 add_test(NAME arp_scene_pbr_producer_contract COMMAND arp_scene_pbr_producer_tests)
 add_test(NAME arp_scene_pbr_producer_null_smoke COMMAND arp_scene_pbr_producer_tests --null-hidden-frame)
+
+add_executable(arp_surface_mesh_packet_tests tests/contract/surface_mesh_packet_tests.cpp)
+target_link_libraries(arp_surface_mesh_packet_tests PRIVATE arp_renderer arp_rhi arp_rhi_null arp_script_runtime)
+target_include_directories(arp_surface_mesh_packet_tests PRIVATE .)
+target_compile_options(arp_surface_mesh_packet_tests PRIVATE -UNDEBUG)
+arp_add_mingw_static_runtime(arp_surface_mesh_packet_tests)
+add_test(NAME arp_surface_mesh_packet_contract COMMAND arp_surface_mesh_packet_tests)
+set_tests_properties(arp_surface_mesh_packet_contract PROPERTIES TIMEOUT 30 LABELS "render-world;contract;ownership")
+
+if(NOT EMSCRIPTEN)
+    set_tests_properties(arp_scene_opaque_producer_null_smoke arp_scene_pbr_producer_null_smoke
+        PROPERTIES WORKING_DIRECTORY "${CMAKE_BINARY_DIR}")
+endif()
 
 if(NOT CMAKE_CROSSCOMPILING)
     add_executable(arp_cloud_visual_readback_oracle tests/tools/cloud_visual_readback_oracle.cpp)

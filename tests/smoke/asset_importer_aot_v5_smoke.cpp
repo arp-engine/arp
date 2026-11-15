@@ -1,5 +1,5 @@
 #include "core/memory/cpu_allocator.h"
-#include "scriptvm/runtime/value.h"
+#include "script/runtime/value.h"
 #include "tools/asset_importer/script_runner.h"
 
 #include <cstdio>
@@ -35,28 +35,27 @@ int main(int argc, char** argv)
         return 1;
     }
 
-    arp::core::pmr::Vector<arp::scriptvm::Value> arguments{&arp::core::defaultCpuMemoryResource()};
-    arguments.push_back(arp::scriptvm::makeString(
+    arp::core::pmr::Vector<arp::script::Value> arguments{&arp::core::defaultCpuMemoryResource()};
+    arguments.push_back(arp::script::makeString(
         (root / "tests" / "fixtures" / "asset_importer" / "unity_scene.yaml").generic_string()));
-    arguments.push_back(arp::scriptvm::makeString(root.generic_string()));
+    arguments.push_back(arp::script::makeString(root.generic_string()));
     const auto imported = runner.runFile(
         root / "tests" / "fixtures" / "asset_importer" / "script_unity_import.arp", arguments);
     int status = -1;
-    if (!imported.success || !arp::scriptvm::tryGetInt(imported.value, status) || status != 0) {
+    if (!imported.success || !arp::script::tryGetInt(imported.value, status) || status != 0) {
         std::printf("FAIL: AOT unity import failed: %s (status=%d)\n",
             imported.diagnostics.c_str(),
             status);
         return 2;
     }
 
-    arp::core::pmr::Vector<arp::scriptvm::Value> addArguments{
-        &arp::core::defaultCpuMemoryResource()};
-    addArguments.push_back(arp::scriptvm::makeInt(20));
-    addArguments.push_back(arp::scriptvm::makeInt(22));
+    arp::core::pmr::Vector<arp::script::Value> addArguments{&arp::core::defaultCpuMemoryResource()};
+    addArguments.push_back(arp::script::makeInt(20));
+    addArguments.push_back(arp::script::makeInt(22));
     const auto dynamic = runner.runPackageFunction(
         root / "tests" / "fixtures" / "aot" / "basic.package.yaml", "basic", "add", addArguments);
     int sum = 0;
-    if (!dynamic.success || !arp::scriptvm::tryGetInt(dynamic.value, sum) || sum != 42) {
+    if (!dynamic.success || !arp::script::tryGetInt(dynamic.value, sum) || sum != 42) {
         std::printf("FAIL: dynamic AOT package import failed: %s (sum=%d)\n",
             dynamic.diagnostics.c_str(),
             sum);

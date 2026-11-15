@@ -1,5 +1,9 @@
 #include "renderer/volumetric_cloud/cloud_prepared_pipelines.h"
 
+#include "rhi/frontend/pipeline/pipeline_creation_validation.h"
+#include "rhi/frontend/pipeline/pipeline_graphics_input.h"
+#include "rhi/frontend/pipeline/pipeline_single_entry_input.h"
+
 namespace arp::renderer::cloud {
 namespace {
 using namespace rhi;
@@ -55,7 +59,10 @@ std::shared_ptr<PipelineLayout> createLayout(GpuDevice& device, const ShaderPack
     PipelineLayoutDesc layout;
     layout.descriptorSets.push_back({0u, bindings.name});
     layout.descriptorLayouts.push_back(std::move(bindings));
-    return core::shareUnique(device.createOriginalPipelineLayout(layout));
+    auto result = device.createOriginalPipelineLayout(layout);
+    if (!result)
+        return {};
+    return core::shareUnique(std::move(result).takeValue());
 }
 } // namespace
 
@@ -341,16 +348,18 @@ try {
                         groups))
                 return fail(rejection);
         }
-        const auto creation = c.device.createOriginalSynchronousComputeCreation(
-            input, layout, desc, b.computeCreation, c.quotas[i].owner, c.quotas[i].native, id);
-        if (!creation)
-            return fail(id ? id : "CLOUD-PREPARED-PIPELINE-CREATION");
-        compute[i] = OriginalRegisteredPipeline::shareAcceptedOriginal(
-            c.device.createOriginalArtifactComputePipeline(
-                creation, b.computeWrapper, c.quotas[i].wrapper),
-            id);
-        if (!compute[i])
-            return fail(id ? id : "CLOUD-PREPARED-PIPELINE-WRAPPER");
+        auto publication = OriginalRegisteredPipeline::createCompute(c.device,
+            input,
+            layout,
+            desc,
+            b.computeCreation,
+            b.computeWrapper,
+            c.quotas[i].owner,
+            c.quotas[i].native,
+            c.quotas[i].wrapper);
+        if (!publication)
+            return fail(publication.status().diagnosticId());
+        compute[i] = std::move(publication).takeValue();
     }
     auto layout = createLayout(c.device, graphics->package());
     if (!layout)
@@ -366,20 +375,22 @@ try {
     desc.cullMode = CullMode::None;
     desc.depthStencil.depthTestEnabled = desc.depthStencil.depthWriteEnabled = false;
     desc.dynamicViewportScissor = true;
-    const auto creation = extension->createGraphics(
-        graphics, layout, desc, b.graphicsCreation, c.quotas[2].owner, c.quotas[2].native, id);
-    if (!creation)
-        return fail(id ? id : "CLOUD-PREPARED-PIPELINE-CREATION");
-    auto composite = OriginalRegisteredPipeline::shareAcceptedOriginal(
-        c.device.createOriginalArtifactGraphicsPipeline(
-            creation, b.graphicsWrapper, c.quotas[2].wrapper),
-        id);
+    auto composite = OriginalRegisteredPipeline::createGraphics(c.device,
+        c.preparation,
+        graphics,
+        layout,
+        desc,
+        b.graphicsCreation,
+        b.graphicsWrapper,
+        c.quotas[2].owner,
+        c.quotas[2].native,
+        c.quotas[2].wrapper);
     if (!composite)
-        return fail(id ? id : "CLOUD-PREPARED-PIPELINE-WRAPPER");
+        return fail(composite.status().diagnosticId());
     selection_ = c.selection;
     resources_ = resources;
     compute_ = std::move(compute);
-    composite_ = std::move(composite);
+    composite_ = std::move(composite).takeValue();
     dispatchDomain_ = c.dispatchDomain;
     return {};
 } catch (const std::bad_alloc&) {

@@ -24,9 +24,9 @@ std::uint64_t hashBytes(const std::uint8_t* bytes, std::size_t count)
 }
 
 MetalRhiAppleRuntimeSmokeReport failSmoke(
-    MetalRhiAppleRuntimeSmokeReport report, std::pmr::string diagnostics)
+    MetalRhiAppleRuntimeSmokeReport report, std::string_view diagnostics)
 {
-    report.diagnostics = std::move(diagnostics);
+    report.diagnostics.assign(diagnostics.data(), diagnostics.size());
     return report;
 }
 
@@ -49,34 +49,44 @@ MetalRhiAppleRuntimeSmokeReport runMetalRhiAppleRuntimeSmoke(
         return report;
     }
 
-    auto device = createMetalRhiDevice(desc.deviceDesc);
-    if (!device) {
-        return failSmoke(report, "Metal RHI Apple runtime smoke device creation failed");
+    auto created = createMetalRhiDevice(desc.deviceDesc);
+    if (!created) {
+        return failSmoke(report, created.status().diagnosticIdView());
     }
+    auto device = std::move(created).takeValue();
     report.publicDevicePathExercised = true;
 
-    auto source = device->createBuffer({
+    auto bufferCreation0 = device->createBuffer({
         "MetalRuntimeSmokeSource",
         256,
         rhi::ResourceUsage::CopySrc | rhi::ResourceUsage::CopyDst,
         rhi::MemoryUsage::CpuToGpu,
         rhi::ResourceState::CopySrc,
     });
-    auto destination = device->createBuffer({
+    if (!bufferCreation0)
+        return failSmoke(report, bufferCreation0.status().diagnosticIdView());
+    auto source = std::move(bufferCreation0).takeValue();
+    auto bufferCreation1 = device->createBuffer({
         "MetalRuntimeSmokeDestination",
         256,
         rhi::ResourceUsage::CopyDst | rhi::ResourceUsage::CopySrc,
         rhi::MemoryUsage::GpuToCpu,
         rhi::ResourceState::CopyDst,
     });
-    auto textureReadbackBuffer = device->createBuffer({
+    if (!bufferCreation1)
+        return failSmoke(report, bufferCreation1.status().diagnosticIdView());
+    auto destination = std::move(bufferCreation1).takeValue();
+    auto bufferCreation2 = device->createBuffer({
         "MetalRuntimeSmokeTextureReadback",
         2048,
         rhi::ResourceUsage::CopyDst,
         rhi::MemoryUsage::GpuToCpu,
         rhi::ResourceState::CopyDst,
     });
-    auto texture = device->createTexture({
+    if (!bufferCreation2)
+        return failSmoke(report, bufferCreation2.status().diagnosticIdView());
+    auto textureReadbackBuffer = std::move(bufferCreation2).takeValue();
+    auto textureCreation0 = device->createTexture({
         "MetalRuntimeSmokeColor",
         {4, 4, 1},
         desc.colorFormat,
@@ -85,21 +95,25 @@ MetalRhiAppleRuntimeSmokeReport runMetalRhiAppleRuntimeSmoke(
         rhi::MemoryUsage::GpuOnly,
         rhi::ResourceState::CopyDst,
     });
-    auto textureView = texture ? device->createTextureView(*texture,
-                                     {
-                                         "MetalRuntimeSmokeColorView",
-                                         desc.colorFormat,
-                                         rhi::TextureUsage::Sampled | rhi::TextureUsage::CopySrc
-                                             | rhi::TextureUsage::CopyDst,
-                                         rhi::TextureViewDimension::Texture2D,
-                                         0,
-                                         1,
-                                         0,
-                                         1,
-                                         rhi::TextureAspect::Color,
-                                     })
-                               : nullptr;
-    auto sampler = device->createSampler({
+    if (!textureCreation0)
+        return failSmoke(report, textureCreation0.status().diagnosticIdView());
+    auto texture = std::move(textureCreation0).takeValue();
+    auto viewCreation = device->createTextureView(*texture,
+        {
+            "MetalRuntimeSmokeColorView",
+            desc.colorFormat,
+            rhi::TextureUsage::Sampled | rhi::TextureUsage::CopySrc | rhi::TextureUsage::CopyDst,
+            rhi::TextureViewDimension::Texture2D,
+            0,
+            1,
+            0,
+            1,
+            rhi::TextureAspect::Color,
+        });
+    if (!viewCreation)
+        return failSmoke(report, viewCreation.status().diagnosticIdView());
+    auto textureView = std::move(viewCreation).takeValue();
+    auto samplerCreation = device->createSampler({
         "MetalRuntimeSmokeSampler",
         rhi::SamplerFilter::Linear,
         rhi::SamplerFilter::Linear,
@@ -107,9 +121,9 @@ MetalRhiAppleRuntimeSmokeReport runMetalRhiAppleRuntimeSmoke(
         rhi::SamplerAddressMode::ClampToEdge,
         rhi::SamplerAddressMode::ClampToEdge,
     });
-    if (!source || !destination || !textureReadbackBuffer || !texture || !textureView || !sampler) {
-        return failSmoke(report, "Metal RHI Apple runtime smoke resource creation failed");
-    }
+    if (!samplerCreation)
+        return failSmoke(report, samplerCreation.status().diagnosticId());
+    auto sampler = std::move(samplerCreation).takeValue();
 
     const auto sourcePayload = inspectMetalRhiNativePayload(*source);
     const auto destinationPayload = inspectMetalRhiNativePayload(*destination);
@@ -139,8 +153,8 @@ MetalRhiAppleRuntimeSmokeReport runMetalRhiAppleRuntimeSmoke(
         sourceBytes[index] = static_cast<std::uint8_t>(index);
     }
     const auto wroteSource = device->writeBuffer(*source, sourceBytes.data(), sourceBytes.size());
-    if (!wroteSource.success) {
-        return failSmoke(report, wroteSource.diagnostics);
+    if (!wroteSource.ok()) {
+        return failSmoke(report, wroteSource.diagnosticId());
     }
     std::array<std::uint8_t, 1024> textureBytes{};
     for (std::uint32_t row = 0; row < 4u; ++row) {
@@ -154,19 +168,27 @@ MetalRhiAppleRuntimeSmokeReport runMetalRhiAppleRuntimeSmoke(
         }
     }
 
-    auto encoder = device->createCommandEncoder({"MetalRuntimeSmokeCommands"});
-    auto transfer = encoder ? encoder->beginTransferPass({"MetalRuntimeSmokeBlit"}) : nullptr;
-    if (!encoder || !transfer) {
-        return failSmoke(report, "Metal RHI Apple runtime smoke command encoder failed");
-    }
-    const auto copied = transfer->copyBufferToBuffer({
+    rhi::CommandEncoderDesc recording{"MetalRuntimeSmokeCommands"};
+    recording.maxStagingUploads = 1u;
+    recording.maxStagingUploadMetadataBytes =
+        rhi::CommandEncoderDesc::stagingUploadMetadataBytesRequired(recording.maxStagingUploads);
+    auto objectCreation0 = device->createCommandEncoder(recording);
+    if (!objectCreation0)
+        return failSmoke(report, objectCreation0.status().diagnosticIdView());
+    auto encoder = std::move(objectCreation0).takeValue();
+    auto transfer = encoder->beginTransferPass({"MetalRuntimeSmokeBlit"});
+    if (!transfer)
+        return failSmoke(report, transfer.status().diagnosticIdView());
+    const auto copied = transfer.value()->copyBufferToBuffer({
         source->id(),
         destination->id(),
         0,
         0,
         128,
     });
-    const auto uploaded = transfer->uploadTexture({
+    if (!copied.ok())
+        return failSmoke(report, copied.status().diagnosticIdView());
+    const auto uploaded = transfer.value()->uploadTexture({
         "MetalRuntimeSmokeTextureUpload",
         textureView->id(),
         {4u, 4u, 1u},
@@ -183,7 +205,9 @@ MetalRhiAppleRuntimeSmokeReport runMetalRhiAppleRuntimeSmoke(
         rhi::StagingIntent::Upload,
         true,
     });
-    const auto textureCopied = transfer->copyTextureToBuffer({
+    if (!uploaded.ok())
+        return failSmoke(report, uploaded.status().diagnosticIdView());
+    const auto textureCopied = transfer.value()->copyTextureToBuffer({
         textureView->id(),
         textureReadbackBuffer->id(),
         {0u, 1u, 0u, 1u, rhi::TextureAspect::Color},
@@ -192,74 +216,86 @@ MetalRhiAppleRuntimeSmokeReport runMetalRhiAppleRuntimeSmoke(
         4u,
         {4u, 4u, 1u},
     });
-    if (!copied.success || !uploaded.success || !textureCopied.success
-        || !transfer->end().success) {
-        return failSmoke(report, "Metal RHI Apple runtime smoke command recording failed");
-    }
+    if (!textureCopied.ok())
+        return failSmoke(report, textureCopied.status().diagnosticIdView());
+    const auto ended = transfer.value()->end();
+    if (!ended.ok())
+        return failSmoke(report, ended.status().diagnosticIdView());
     auto commands = encoder->finish();
     if (!commands) {
-        return failSmoke(report, encoder->lastValidation().diagnostics);
+        return failSmoke(report,
+            arp::core::pmr::String(
+                commands.status().diagnosticIdView(), &arp::core::defaultCpuMemoryResource()));
     }
     if (desc.exerciseNativeSync) {
-        auto timeline = device->createTimelineSemaphore();
-        if (!timeline) {
-            return failSmoke(
-                report, "Metal RHI Apple runtime smoke native sync payload creation failed");
-        }
+        auto objectCreation1 = device->createTimelineSemaphore();
+        if (!objectCreation1)
+            return failSmoke(report, objectCreation1.status().diagnosticIdView());
+        auto timeline = std::move(objectCreation1).takeValue();
         report.nativeSyncPayloadCreated = true;
 
         const auto submitted =
-            device->queue().submit(*commands, nullptr, 0u, timeline.get(), 1u, nullptr);
+            device->queue().submit(*commands.value(), nullptr, 0u, timeline.get(), 1u, nullptr);
         if (!submitted.success) {
             return failSmoke(report, submitted.diagnostics);
         }
         report.nativeSyncSignalSubmitObserved = true;
-        timeline->hostWait(1u, 1'000'000'000u);
-        report.nativeSyncCompletedValue = timeline->getValue();
+        if (const auto waited = timeline->hostWait(1u, 1'000'000'000u); !waited)
+            return failSmoke(report, waited.diagnosticIdView());
+        auto observed1 = timeline->getValue();
+        if (!observed1)
+            return failSmoke(report, observed1.status().diagnosticIdView());
+        report.nativeSyncCompletedValue = std::move(observed1).takeValue();
         report.nativeSyncHostWaitObserved = report.nativeSyncCompletedValue >= 1u;
         if (!report.nativeSyncHostWaitObserved) {
             return failSmoke(
                 report, "Metal RHI Apple runtime smoke native sync signal host wait timed out");
         }
 
-        auto syncEncoder = device->createCommandEncoder({"MetalRuntimeSmokeSyncWaitCommands"});
-        auto syncTransfer = syncEncoder
-            ? syncEncoder->beginTransferPass({"MetalRuntimeSmokeSyncWaitBlit"})
-            : nullptr;
-        if (!syncEncoder || !syncTransfer) {
-            return failSmoke(
-                report, "Metal RHI Apple runtime smoke native sync wait encoder failed");
-        }
-        const auto syncCopied = syncTransfer->copyBufferToBuffer({
+        auto objectCreation2 = device->createCommandEncoder({"MetalRuntimeSmokeSyncWaitCommands"});
+        if (!objectCreation2)
+            return failSmoke(report, objectCreation2.status().diagnosticIdView());
+        auto syncEncoder = std::move(objectCreation2).takeValue();
+        auto syncTransfer = syncEncoder->beginTransferPass({"MetalRuntimeSmokeSyncWaitBlit"});
+        if (!syncTransfer)
+            return failSmoke(report, syncTransfer.status().diagnosticIdView());
+        const auto syncCopied = syncTransfer.value()->copyBufferToBuffer({
             source->id(),
             destination->id(),
             0,
             0,
             64,
         });
-        if (!syncCopied.success || !syncTransfer->end().success) {
-            return failSmoke(
-                report, "Metal RHI Apple runtime smoke native sync wait recording failed");
-        }
+        if (!syncCopied.ok())
+            return failSmoke(report, syncCopied.status().diagnosticIdView());
+        const auto syncEnded = syncTransfer.value()->end();
+        if (!syncEnded.ok())
+            return failSmoke(report, syncEnded.status().diagnosticIdView());
         auto syncCommands = syncEncoder->finish();
         if (!syncCommands) {
-            return failSmoke(report, syncEncoder->lastValidation().diagnostics);
+            return failSmoke(report,
+                arp::core::pmr::String(syncCommands.status().diagnosticIdView(),
+                    &arp::core::defaultCpuMemoryResource()));
         }
-        const auto chainedSubmit =
-            device->queue().submit(*syncCommands, timeline.get(), 1u, timeline.get(), 2u, nullptr);
+        const auto chainedSubmit = device->queue().submit(
+            *syncCommands.value(), timeline.get(), 1u, timeline.get(), 2u, nullptr);
         if (!chainedSubmit.success) {
             return failSmoke(report, chainedSubmit.diagnostics);
         }
         report.nativeSyncWaitSubmitObserved = true;
-        timeline->hostWait(2u, 1'000'000'000u);
-        report.nativeSyncCompletedValue = timeline->getValue();
+        if (const auto waited = timeline->hostWait(2u, 1'000'000'000u); !waited)
+            return failSmoke(report, waited.diagnosticIdView());
+        auto observed2 = timeline->getValue();
+        if (!observed2)
+            return failSmoke(report, observed2.status().diagnosticIdView());
+        report.nativeSyncCompletedValue = std::move(observed2).takeValue();
         report.nativeSyncHostWaitObserved = report.nativeSyncCompletedValue >= 2u;
         if (!report.nativeSyncHostWaitObserved) {
             return failSmoke(
                 report, "Metal RHI Apple runtime smoke native sync chained host wait timed out");
         }
     } else {
-        const auto submitted = device->queue().submit(*commands);
+        const auto submitted = device->queue().submit(*commands.value());
         if (!submitted.success) {
             return failSmoke(report, submitted.diagnostics);
         }
@@ -308,7 +344,7 @@ MetalRhiAppleRuntimeSmokeReport runMetalRhiAppleRuntimeSmoke(
         return failSmoke(report, "Metal RHI Apple runtime smoke readback checksum mismatch");
     }
 
-    const auto commandStats = inspectMetalRhiNativeCommandStats(*commands);
+    const auto commandStats = inspectMetalRhiNativeCommandStats(*commands.value());
     report.nativeCommandBufferCreated = commandStats.nativeCommandBufferCreated;
     report.nativeBlitEncoderCreated = commandStats.nativeBlitEncoderCreated;
     report.nativeBlitCopyEncoded = commandStats.nativeBlitCopyEncoded;
@@ -326,15 +362,15 @@ MetalRhiAppleRuntimeSmokeReport runMetalRhiAppleRuntimeSmoke(
     report.nativeHandleExposedToUpperLayer =
         report.nativeHandleExposedToUpperLayer || queueStats.nativeHandleExposedToUpperLayer;
 
-    auto swapchain = device->createSwapchain({
+    auto objectCreation3 = device->createSwapchain({
         desc.surfaceName,
         desc.extent,
         desc.colorFormat,
         2,
     });
-    if (!swapchain) {
-        return failSmoke(report, "Metal RHI Apple runtime smoke swapchain creation failed");
-    }
+    if (!objectCreation3)
+        return failSmoke(report, objectCreation3.status().diagnosticIdView());
+    auto swapchain = std::move(objectCreation3).takeValue();
     auto frame = swapchain->acquireNextFrame();
     const auto presented = frame.success
         ? swapchain->present(frame)

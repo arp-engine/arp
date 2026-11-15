@@ -32,7 +32,7 @@ public:
 
     bool run()
     {
-        semantics::WebGlPreparedCommandsRequest exact;
+        semantics::PreparedGraphicsCommandsRequest exact;
         exact.contractVersion = 2;
         exact.prototypeOptIn = true;
         exact.maxPipelines = 2;
@@ -74,43 +74,53 @@ public:
             }
             auto quota = core::makeShared<core::CpuMemoryQuota>(request.issue.maxCpuMetadataBytes);
             ExecutionAudit audit(device, "command-budget-original-workload");
-            const char* diagnostic = device.prepareCommand(pipelines, target, request, quota);
-            auto encoder =
-                diagnostic ? core::UniquePtr<CommandEncoder>{} : device.createCommandEncoder({});
-            core::UniquePtr<RenderPassEncoder> recording;
-            core::UniquePtr<CommandBuffer> commands;
+            const auto prepared = device.prepareCommand(pipelines, target, request, quota);
+            const char* diagnostic = prepared.diagnosticId();
+            auto encoder = prepared ? device.createCommandEncoder({}).takeValue()
+                                    : core::UniquePtr<CommandEncoder>{};
+            auto recording = arp::rhi::Result<arp::core::UniquePtr<RenderPassEncoder>>::failure(
+                "TEST-RECORDING-NOT-ATTEMPTED");
+            auto commands = arp::rhi::Result<arp::core::UniquePtr<CommandBuffer>>::failure(
+                "TEST-RECORDING-NOT-ATTEMPTED");
+            Status recordingStatus = Status::success();
+            const auto record = [&](const CommandValidationResult& result) {
+                if (!result.ok())
+                    recordingStatus = result.status();
+                return result.ok();
+            };
             bool accepted = false;
             if (encoder) {
                 recording = encoder->beginRenderPass(pass);
-                if (recording && recording->setPipeline(*pipelines[0]).success
-                    && recording->setViewport({0, 0, 64, 64, 0, 1}).success
-                    && recording->setScissor({0, 0, 64, 64}).success
-                    && recording->bindVertexBuffer(3, vertex).success
-                    && recording->bindIndexBuffer(index, IndexFormat::Uint16).success
-                    && recording->bindDescriptorSet(0, descriptors).success
-                    && recording
-                        ->pushConstants(ShaderStage::Vertex | ShaderStage::Fragment,
-                            0,
-                            push.size() * sizeof(float),
-                            push.data())
-                        .success
-                    && recording->drawIndexed(3, 1, 0, 0, 0).success
-                    && recording->setPipeline(*pipelines[1]).success
-                    && recording->draw(3, 1, 0, 0).success) {
+                if (recording && record(recording.value()->setPipeline(*pipelines[0]))
+                    && record(recording.value()->setViewport({0, 0, 64, 64, 0, 1}))
+                    && record(recording.value()->setScissor({0, 0, 64, 64}))
+                    && record(recording.value()->bindVertexBuffer(3, vertex))
+                    && record(recording.value()->bindIndexBuffer(index, IndexFormat::Uint16))
+                    && record(recording.value()->bindDescriptorSet(0, descriptors))
+                    && record(recording.value()->pushConstants(
+                        ShaderStage::Vertex | ShaderStage::Fragment,
+                        0,
+                        push.size() * sizeof(float),
+                        push.data()))
+                    && record(recording.value()->drawIndexed(3, 1, 0, 0, 0))
+                    && record(recording.value()->setPipeline(*pipelines[1]))
+                    && record(recording.value()->draw(3, 1, 0, 0))) {
                     // Exact draw capacity is consumed; the next draw cannot grow storage.
-                    if (recording->draw(3, 1, 0, 0).success)
+                    if (recording.value()->draw(3, 1, 0, 0).ok())
                         return false;
-                    if (recording->end().success)
+                    if (record(recording.value()->end()))
                         commands = encoder->finish();
                     accepted = bool(commands);
                 }
             }
-            const auto budget = commands ? WebGlExecution::commandBudget(*commands)
+            const auto budget = commands ? WebGlExecution::commandBudget(*commands.value())
                                          : WebGlExecution::CommandBudgetReport{};
             core::pmr::String reason{&core::defaultCpuMemoryResource()};
             if (!accepted)
                 reason = diagnostic ? diagnostic
-                    : encoder       ? encoder->lastValidation().diagnosticId.c_str()
+                    : encoder       ? (!recording                ? recording.status().diagnosticId()
+                                              : !recordingStatus ? recordingStatus.diagnosticId()
+                                                                 : commands.status().diagnosticId())
                                     : device.diagnostic();
             if (!audit.finish(true) || accepted != (mode < 2) || (!accepted && reason.empty()))
                 return false;
@@ -127,8 +137,8 @@ public:
                 budget.uniformCapacityBytes,
                 budget.recordedOperations,
                 reason.c_str());
-            commands.reset();
-            recording.reset();
+            commands = decltype(commands)::failure("TEST-RECORDING-RELEASED");
+            recording = decltype(recording)::failure("TEST-RECORDING-RELEASED");
             encoder.reset();
             if (quota->liveBytes())
                 return false;

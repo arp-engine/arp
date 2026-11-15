@@ -282,7 +282,7 @@ void validatesGpuSession(const resource::ResourceManager& resources,
     upload.liveGenerations = core::makeShared<core::AtomicCapacityBudget>(2u);
     upload.liveInstances = core::makeShared<core::AtomicCapacityBudget>(budget.maxInstances * 2u);
     upload.validatorOptIn = true;
-    renderer::RuntimeScene runtime;
+    scene::SceneResourceBindings runtime;
     auto material = runtime.addMaterial("explicit-gpu-publication-fixture");
     auto world = makeWorld();
     scene::Scene scene("gpu-session");
@@ -432,7 +432,7 @@ void validatesPackage(const std::filesystem::path& package)
     {
         // An imported scene explicitly owns vegetation elsewhere. Query-only
         // consumes terrain even with no catalog or vegetation snapshot budget.
-        renderer::RuntimeScene queryRuntime;
+        scene::SceneResourceBindings queryRuntime;
         auto queryWorld = makeWorld();
         scene::Scene queryScene("query-only-with-independent-vegetation");
         auto& component =
@@ -486,7 +486,7 @@ void validatesPackage(const std::filesystem::path& package)
     drawPreparation.clear();
     assert(!drawPreparation.snapshot());
 
-    renderer::RuntimeScene runtime;
+    scene::SceneResourceBindings runtime;
     auto material = runtime.addMaterial("explicit-cpu-vegetation-fixture");
     auto world = makeWorld();
     scene::Scene scene("vegetation-first", scene::SceneId::fromValue(33u));

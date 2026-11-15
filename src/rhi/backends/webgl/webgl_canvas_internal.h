@@ -1,5 +1,6 @@
 #pragma once
 #include "rhi/backends/webgl/webgl_framebuffer_internal.h"
+#include "rhi/gpu_swapchain.h"
 #include "rhi/semantics/webgl_canvas_lease.h"
 
 namespace arp::rhi::webgl {

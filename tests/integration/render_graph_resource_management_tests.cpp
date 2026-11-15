@@ -2,6 +2,9 @@
 #include "renderer/render_graph/frame_graph_resource_pool.h"
 #include "renderer/render_graph/render_graph.h"
 #include "rhi/backends/null/null_backend.h"
+#include "rhi/frontend/memory/memory_physical_budget_ledger.h"
+#include "tests/fixtures/capability_override_device.h"
+#include "tests/fixtures/validator_completion.h"
 
 #include <array>
 #include <atomic>
@@ -15,26 +18,7 @@
 
 namespace {
 
-class ControlledFence final : public arp::rhi::GpuFence {
-public:
-    void signal() override { signaled_.store(true, std::memory_order_release); }
-
-    bool isSignaled() const override
-    {
-        pollCount_.fetch_add(1u, std::memory_order_relaxed);
-        return signaled_.load(std::memory_order_acquire);
-    }
-
-    std::uint64_t pollCount() const noexcept { return pollCount_.load(std::memory_order_relaxed); }
-
-    void wait() override {}
-
-    void reset() override { signaled_.store(false, std::memory_order_release); }
-
-private:
-    std::atomic<bool> signaled_{false};
-    mutable std::atomic<std::uint64_t> pollCount_{0u};
-};
+using ControlledFence = arp::tests::ValidatorCompletion;
 
 void assertSamePoolReport(const arp::render_graph::FrameGraphResourcePoolReport& a,
     const arp::render_graph::FrameGraphResourcePoolReport& b)
@@ -124,8 +108,8 @@ void setterOverflowPreservesConfiguration(bool byteOverflow)
     const auto peak = byteOverflow ? UINT64_MAX / 2u + 1u : bytes;
     const auto count = byteOverflow ? 1u : UINT32_MAX / 2u + 1u;
     pool.configureForCompiledGraph(peak, count);
-    auto cached = device->createTexture(desc);
-    auto pending = device->createTexture(desc);
+    auto cached = device->createTexture(desc).takeValue();
+    auto pending = device->createTexture(desc).takeValue();
     assert(cached && pending);
     const auto cachedId = cached->id();
     pool.releaseTexture(std::move(cached));
@@ -238,13 +222,13 @@ void configurationShrinkPreservesPending()
     desc.usage = rhi::TextureUsage::Sampled;
     const auto bytes = rhi::ResourceCacheAccounting::requireLogicalBytes(device->backend(), desc);
     pool.configureForCompiledGraph(bytes, 1u);
-    auto first = device->createTexture(desc);
-    auto second = device->createTexture(desc);
-    auto pending = device->createTexture(desc);
+    auto first = device->createTexture(desc).takeValue();
+    auto second = device->createTexture(desc).takeValue();
+    auto pending = device->createTexture(desc).takeValue();
     rhi::BufferDesc bufferDesc;
     bufferDesc.sizeBytes = bytes;
     bufferDesc.usage = rhi::ResourceUsage::StorageBuffer;
-    auto pendingBuffer = device->createBuffer(bufferDesc);
+    auto pendingBuffer = device->createBuffer(bufferDesc).takeValue();
     assert(first && second && pending && pendingBuffer);
     const auto retainedId = second->id();
     pool.releaseTexture(std::move(first));
@@ -368,12 +352,12 @@ void transitionTexture(arp::rhi::GpuDevice& device,
     arp::rhi::ResourceState before,
     arp::rhi::ResourceState after)
 {
-    auto commands = device.createCommandEncoder({"ResourceStateSetup"});
+    auto commands = device.createCommandEncoder({"ResourceStateSetup"}).takeValue();
     assert(commands);
     const auto result = commands->transition(texture, before, after);
-    assert(result.success);
+    assert(result.ok());
     auto recorded = commands->finish();
-    assert(recorded && device.queue().submit(*recorded).hasAcceptedWork());
+    assert(recorded && device.queue().submit(*recorded.value()).accepted());
 }
 
 void completion_gates_pool_reuse_and_normalizes_state()
@@ -381,7 +365,7 @@ void completion_gates_pool_reuse_and_normalizes_state()
     auto device = arp::rhi::createNullDevice();
     arp::render_graph::FrameGraphResourcePool pool(*device, 1);
     const auto desc = transientDesc("CompletionGated");
-    auto texture = device->createTexture(desc);
+    auto texture = device->createTexture(desc).takeValue();
     assert(texture);
     const auto id = texture->id();
     const auto bytes = texture->allocation().estimatedSizeBytes;
@@ -413,21 +397,54 @@ void completion_gates_pool_reuse_and_normalizes_state()
 void pool_reuse_normalization_is_idempotent_for_undefined_resources()
 {
     auto device = arp::rhi::createNullDevice();
-    auto texture = device->createTexture(transientDesc("AlreadyUndefined"));
-    auto buffer = device->createBuffer({
-        "AlreadyUndefinedBuffer",
-        256,
-        arp::rhi::ResourceUsage::StorageBuffer,
-        arp::rhi::MemoryUsage::GpuOnly,
-        arp::rhi::ResourceState::Undefined,
-    });
+    auto texture = device->createTexture(transientDesc("AlreadyUndefined")).takeValue();
+    auto buffer = device
+                      ->createBuffer({
+                          "AlreadyUndefinedBuffer",
+                          256,
+                          arp::rhi::ResourceUsage::StorageBuffer,
+                          arp::rhi::MemoryUsage::GpuOnly,
+                          arp::rhi::ResourceState::Undefined,
+                      })
+                      .takeValue();
     assert(texture && buffer);
     const auto texturePrepared = device->prepareTextureForPoolReuse(*texture);
     const auto bufferPrepared = device->prepareBufferForPoolReuse(*buffer);
-    assert(texturePrepared.success);
-    assert(bufferPrepared.success);
+    assert(texturePrepared.ok());
+    assert(bufferPrepared.ok());
     assert(texture->state() == arp::rhi::ResourceState::Undefined);
     assert(buffer->state() == arp::rhi::ResourceState::Undefined);
+}
+
+void failed_normalization_destroys_only_completed_owners()
+{
+    auto inner = arp::rhi::createNullDevice();
+    arp::tests::CapabilityOverrideDevice device(*inner, nullptr);
+    arp::render_graph::FrameGraphResourcePool pool(device, 1u);
+    auto texture = device.createTexture(transientDesc("RetiredPoolTexture")).takeValue();
+    auto buffer = device
+                      .createBuffer({"RetiredPoolBuffer",
+                          256u,
+                          arp::rhi::ResourceUsage::CopyDst,
+                          arp::rhi::MemoryUsage::GpuOnly,
+                          arp::rhi::ResourceState::Undefined})
+                      .takeValue();
+    assert(texture && buffer);
+    const auto bytes = inner->memoryStats().allocatedBytes;
+    auto fence = arp::core::makeShared<ControlledFence>();
+    pool.releaseDeferred(std::move(texture), fence);
+    pool.releaseDeferredBuffer(std::move(buffer), fence);
+    inner->retireOriginalDeviceLifetime();
+    pool.recycleCompleted();
+    assert(pool.report().pendingResourceCount == 2u);
+    assert(pool.report().reuseFailureCount == 0u && inner->memoryStats().allocatedBytes == bytes);
+    fence->signal(); // Validator-only controlled completion, not native evidence.
+    pool.recycleCompleted();
+    const auto report = pool.report();
+    assert(report.pendingResourceCount == 0u && report.cachedResourceCount == 0u);
+    assert(report.reuseFailureCount == 2u);
+    assert(report.lastDiagnostic == "RG-POOL-REUSE-NORMALIZATION-FAILED: RHI-DEVICE-LOST");
+    assert(inner->memoryStats().allocatedBytes == 0u);
 }
 
 void barrier_failure_prevents_submit()
@@ -435,18 +452,21 @@ void barrier_failure_prevents_submit()
     auto device = arp::rhi::createNullDevice();
     arp::render_graph::FrameGraph graph(*device);
     const auto texture = graph.createTexture(transientDesc("BarrierConflict"));
+    graph.addPass("WriteAfterInjectedConflict")
+        .write(texture, arp::rhi::ResourceState::ColorAttachment)
+        .execute([](arp::render_graph::RenderContext&) {});
+    const auto compiled = graph.compile();
+    // Inject the conflict after the compiler snapshots the real owner state.
+    // A transition before compile is valid input, not a stale execution plan.
     transitionTexture(*device,
         graph.texture(texture),
         arp::rhi::ResourceState::Undefined,
         arp::rhi::ResourceState::ShaderRead);
-    graph.addPass("WriteAfterInjectedConflict")
-        .write(texture, arp::rhi::ResourceState::ColorAttachment)
-        .execute([](arp::render_graph::RenderContext&) {});
 
     const auto submitCountBefore = device->queue().submitCount();
     bool rejected = false;
     try {
-        graph.execute();
+        graph.execute(compiled);
     } catch (const std::runtime_error& error) {
         rejected =
             std::string(error.what()).find("RG-BARRIER-TRANSITION-FAILED") != std::string::npos;
@@ -455,14 +475,32 @@ void barrier_failure_prevents_submit()
     assert(device->queue().submitCount() == submitCountBefore);
 }
 
+void compile_observes_existing_resource_state()
+{
+    auto device = arp::rhi::createNullDevice();
+    arp::render_graph::FrameGraph graph(*device);
+    const auto texture = graph.createTexture(transientDesc("CompileCurrentState"));
+    transitionTexture(*device,
+        graph.texture(texture),
+        arp::rhi::ResourceState::Undefined,
+        arp::rhi::ResourceState::ShaderRead);
+    graph.addPass("WriteFromObservedState")
+        .write(texture, arp::rhi::ResourceState::ColorAttachment)
+        .execute([](arp::render_graph::RenderContext&) {});
+    const auto before = device->queue().submitCount();
+    graph.execute();
+    assert(device->queue().submitCount() == before + 1u);
+    assert(graph.texture(texture).state() == arp::rhi::ResourceState::ColorAttachment);
+}
+
 void completed_cache_obeys_exact_budget_and_lru()
 {
     auto device = arp::rhi::createNullDevice();
     arp::render_graph::FrameGraphResourcePool pool(*device, 1);
     const auto firstDesc = transientDesc("LruFirst", 32);
     const auto secondDesc = transientDesc("LruSecond", 32);
-    auto first = device->createTexture(firstDesc);
-    auto second = device->createTexture(secondDesc);
+    auto first = device->createTexture(firstDesc).takeValue();
+    auto second = device->createTexture(secondDesc).takeValue();
     assert(first && second);
     const auto bytes = first->allocation().estimatedSizeBytes;
     pool.configureForCompiledGraph(bytes, 1);
@@ -519,8 +557,9 @@ void completed_aliased_group_is_reused_only_for_the_same_layout()
     layout.textureHeapIndices.push_back(0);
     layout.textureOffsets.push_back(0);
     arp::render_graph::FrameGraphAliasedResourceGroup group;
-    auto texture = device->createTexture(layout.textureDescs.front());
-    auto heap = device->createMemoryHeap(4096, 256, arp::rhi::MemoryUsage::Transient);
+    auto texture = device->createTexture(layout.textureDescs.front()).takeValue();
+    auto heapCreation = device->createMemoryHeap(4096, 256, arp::rhi::MemoryUsage::Transient);
+    auto heap = heapCreation ? std::move(heapCreation).takeValue() : nullptr;
     assert(texture && heap);
     const auto textureId = texture->id();
     const auto heapId = heap->id();
@@ -549,7 +588,7 @@ void ordinary_import_cannot_claim_present_state()
 {
     auto device = arp::rhi::createNullDevice();
     arp::render_graph::FrameGraph graph(*device);
-    auto texture = device->createTexture(transientDesc("NotSwapchainOwned"));
+    auto texture = device->createTexture(transientDesc("NotSwapchainOwned")).takeValue();
     assert(texture);
     const auto imported = graph.importTexture(std::move(texture));
 
@@ -565,12 +604,14 @@ void ordinary_import_cannot_claim_present_state()
 void acquired_swapchain_import_reaches_present_state()
 {
     auto device = arp::rhi::createNullDevice();
-    auto swapchain = device->createSwapchain({
-        "ResourceManagementContractSwapchain",
-        {32, 32},
-        arp::rhi::TextureFormat::Rgba8Unorm,
-        2,
-    });
+    auto swapchain = device
+                         ->createSwapchain({
+                             "ResourceManagementContractSwapchain",
+                             {32, 32},
+                             arp::rhi::TextureFormat::Rgba8Unorm,
+                             2,
+                         })
+                         .takeValue();
     assert(swapchain);
     const auto frame = swapchain->acquireNextFrame();
     assert(frame.success);
@@ -640,20 +681,21 @@ void pool_charges_logical_descriptors_and_preserves_physical_unknown()
     pool.trimCachedResources();
 
     const auto member = transientDesc("LogicalAliasMembers");
-    const auto req = device->queryTexturePlacementRequirements(member);
-    auto heap =
+    const auto req = device->queryTexturePlacementRequirements(member).takeValue();
+    auto heapCreation =
         device->createMemoryHeap(req.sizeBytes, req.alignmentBytes, rhi::MemoryUsage::Transient);
+    auto heap = heapCreation ? std::move(heapCreation).takeValue() : nullptr;
     assert(heap);
     render_graph::FrameGraphAliasedResourceGroup group;
     for (unsigned index = 0u; index < 2u; ++index) {
-        auto placed = device->createPlacedTexture(member, *heap, 0u);
+        auto placed = device->createPlacedTexture(member, *heap, 0u).takeValue();
         assert(placed);
         group.textures.push_back(std::move(placed));
     }
     group.heaps.push_back(std::move(heap));
     const auto groupBytes = 2u * 32u * 32u * 4u;
     pool.configureForCompiledGraph(groupBytes, 2u);
-    fence->reset();
+    fence = core::makeShared<ControlledFence>();
     pool.releaseDeferredAliasedGroup(std::move(group.textures), std::move(group.heaps), fence);
     assert(pool.report().pendingBytes == groupBytes);
     pool.recycleCompleted();
@@ -685,7 +727,9 @@ int main(int argc, char** argv)
     pool_charges_logical_descriptors_and_preserves_physical_unknown();
     completion_gates_pool_reuse_and_normalizes_state();
     pool_reuse_normalization_is_idempotent_for_undefined_resources();
+    failed_normalization_destroys_only_completed_owners();
     barrier_failure_prevents_submit();
+    compile_observes_existing_resource_state();
     completed_cache_obeys_exact_budget_and_lru();
     aliased_group_waits_for_completion_and_destroys_texture_before_heap();
     completed_aliased_group_is_reused_only_for_the_same_layout();

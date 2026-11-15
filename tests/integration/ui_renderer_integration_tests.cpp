@@ -3,6 +3,7 @@
 #include "renderer/ui/ui_text_atlas.h"
 #include "tests/fixtures/ui_document_fixture.h"
 #include "tests/fixtures/ui_prepared_fonts.h"
+#include "ui/draw_plan_lowerer.h"
 #include "ui/ui_document.h"
 
 #include <cassert>
@@ -126,8 +127,7 @@ void renderer_ui_lowering_consumes_unified_ui_draw_plan_contract()
     image.sortKey = 4;
     plan.addRecord(image);
 
-    const auto lowered =
-        arp::renderer::ui::UiDrawPlanLowerer().lower(plan, arp::rhi::Extent2D{320u, 180u});
+    const auto lowered = arp::ui::DrawPlanLowerer().lower(plan, arp::rhi::Extent2D{320u, 180u});
     assert(lowered.ok());
     assert(!lowered.exposesNativeBackendHandles());
     assert(lowered.commands().size() == 2u);

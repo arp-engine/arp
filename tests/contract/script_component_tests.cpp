@@ -9,7 +9,7 @@
 #include <fstream>
 
 using namespace arp;
-using namespace arp::scriptvm;
+using namespace arp::script;
 extern "C" int arp_register_components_v5(AotRegistrationHostV5*);
 
 namespace {

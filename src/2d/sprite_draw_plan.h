@@ -15,12 +15,7 @@ struct SpriteDrawItem {
     bool flipX = false, flipY = false;
 };
 
-// Six float4 fields, identical layout in Slang. No matrix crosses this boundary.
-struct SpriteInstance {
-    core::Vec4 origin, axisX, axisY, uv, color, parameters;
-};
-
-static_assert(sizeof(SpriteInstance) == 96);
+using SpriteInstance = renderer::SpriteInstance;
 
 struct SpriteBatch {
     resource::ResourceHandle<SpriteAtlasResource> atlas;
@@ -35,6 +30,7 @@ public:
         instances_.reserve(capacity);
         batches_.reserve(capacity);
         ids_.reserve(capacity);
+        instanceIds_.reserve(capacity);
     }
 
     bool build(resource::ResourceManager& manager,
@@ -46,6 +42,7 @@ public:
         instances_.clear();
         batches_.clear();
         ids_.clear();
+        instanceIds_.clear();
         culled_ = 0;
         if (visibleWorld
             && (!core::rectHasPositiveArea(*visibleWorld) || !std::isfinite(visibleWorld->x)
@@ -125,6 +122,7 @@ public:
                 batches_.push_back({atlas, static_cast<std::uint32_t>(instances_.size()), 0});
             ++batches_.back().count;
             instances_.push_back(instance);
+            instanceIds_.push_back(item.sorting.objectId);
         }
         return true;
     }
@@ -133,7 +131,34 @@ public:
 
     const auto& batches() const { return batches_; }
 
+    const auto& instanceIds() const { return instanceIds_; }
+
     const char* diagnostic() const { return diagnostic_; }
+
+    struct PacketCopyResult {
+        bool success;
+        const char* diagnostic;
+
+        explicit operator bool() const noexcept { return success; }
+    };
+
+    // Producer-side projection. Validate every source handle before changing
+    // the destination; a rejected source keeps the last valid render packet.
+    PacketCopyResult copyRenderPacket(renderer::SpriteDrawPacket& packet) const
+    {
+        if (diagnostic_)
+            return {false, diagnostic_};
+        if (instances_.size() > packet.capacity() || batches_.size() > packet.capacity())
+            return {false, "ARP-2D-PACKET-CAPACITY"};
+        for (const auto& batch : batches_)
+            if (!batch.atlas.ready() || !batch.atlas.get()->renderImage())
+                return {false, "ARP-2D-PACKET-SOURCE-STALE"};
+        packet.instances = instances_;
+        packet.batches.clear();
+        for (const auto& batch : batches_)
+            packet.batches.push_back({batch.atlas.get()->renderImage(), batch.first, batch.count});
+        return {true, nullptr};
+    }
 
     std::uint32_t culledCount() const { return culled_; }
 
@@ -142,6 +167,7 @@ private:
     {
         instances_.clear();
         batches_.clear();
+        instanceIds_.clear();
         diagnostic_ = text;
         return false;
     }
@@ -153,5 +179,6 @@ private:
     core::pmr::Vector<SpriteInstance> instances_{&core::defaultCpuMemoryResource()};
     core::pmr::Vector<SpriteBatch> batches_{&core::defaultCpuMemoryResource()};
     core::pmr::Vector<std::uint64_t> ids_{&core::defaultCpuMemoryResource()};
+    core::pmr::Vector<std::uint64_t> instanceIds_{&core::defaultCpuMemoryResource()};
 };
 } // namespace arp::scene2d

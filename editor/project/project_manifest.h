@@ -2,7 +2,7 @@
 
 #include "core/memory/cpu_allocator.h"
 #include "physics/2d/physics_world_2d.h"
-#include "scriptvm/aot/aot_v5.h"
+#include "script/aot/aot_v5.h"
 
 #include <filesystem>
 #include <optional>
@@ -27,7 +27,7 @@ struct ProjectScriptAuthoring {
     std::uint64_t maxSourceBytes = 0;
     std::uint64_t preparationBytes = 0;
     std::uint32_t maxInstances = 0;
-    scriptvm::AotExecutionBudgetV5 execution;
+    script::AotExecutionBudgetV5 execution;
     core::pmr::Vector<core::pmr::String> imports;
 };
 

@@ -3,6 +3,8 @@
 #include "core/runtime/creation_receipt_lifecycle.h"
 #include "rhi/backends/webgpu/webgpu_native_error_scope_batch.h"
 #include "rhi/backends/webgpu/webgpu_pipeline_preflight.h"
+#include "rhi/frontend/pipeline/pipeline_creation_authority.h"
+#include "rhi/frontend/pipeline/pipeline_issuers.h"
 #if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
 #include <emscripten/emscripten.h>
 #endif
@@ -12,16 +14,16 @@
 #include "core/ownership/versioned_shared_owner.h"
 #include "rhi/backends/webgpu/webgpu_native_runtime.h"
 #include "rhi/backends/webgpu/webgpu_original_depth_table_expansion_pipeline_definition.h"
-#include "rhi/frontend/pipeline_creation_validation.h"
-#include "rhi/frontend/pipeline_definition_identity.h"
-#include "rhi/frontend/pipeline_depth_table_lowering_validation.h"
-#include "rhi/frontend/pipeline_graphics_input.h"
-#include "rhi/frontend/pipeline_shader_interface_validation.h"
-#include "rhi/frontend/pipeline_single_entry_input.h"
-#include "rhi/frontend/pipeline_state_copy.h"
+#include "rhi/frontend/pipeline/pipeline_creation_validation.h"
+#include "rhi/frontend/pipeline/pipeline_definition_identity.h"
+#include "rhi/frontend/pipeline/pipeline_depth_table_lowering_validation.h"
+#include "rhi/frontend/pipeline/pipeline_graphics_input.h"
+#include "rhi/frontend/pipeline/pipeline_shader_interface_validation.h"
+#include "rhi/frontend/pipeline/pipeline_single_entry_input.h"
+#include "rhi/frontend/pipeline/pipeline_state_copy.h"
 #include "rhi/gpu_pipeline.h"
-#include "rhi/semantics/original_artifact_compute_creation_lowering.h"
-#include "rhi/semantics/original_artifact_graphics_creation_lowering.h"
+#include "rhi/semantics/pipeline_creation_lowering.h"
+#include "rhi/semantics/webgpu_error_scope.h"
 
 // region Webgpu artifact creation scope support
 namespace arp::rhi_webgpu {
@@ -404,7 +406,8 @@ public:
         const std::shared_ptr<rhi::PipelineLayout>& layout,
         const Desc& desc) noexcept
     {
-        if (const auto* id = Contract::validateBudget(b))
+        if (const auto* id = Contract::validateBudget(
+                b, WebGpuErrorScopeContract::artifactCreationRequirements()))
             return id;
         if (const auto* id = Definition::validateOriginal(d))
             return id;
@@ -501,7 +504,7 @@ public:
     using ExpansionBudget = Source::ExpansionBudget;
     using ExpansionDefinition = Source::Definition;
     using ExpansionValidation = WebGpuOriginalDepthTableExpansionCreationValidation;
-    using Lowering = rhi::semantics::OriginalArtifactComputeCreationLowering;
+    using Lowering = rhi::semantics::OriginalArtifactCreationLowering;
     static constexpr auto callbackCount = WebGpuNativeErrorScopeBatch::count;
     using Status = WebGpuArtifactCreationNativeMethods::Status;
 
@@ -512,7 +515,8 @@ public:
         const std::shared_ptr<core::CpuMemoryQuota>& nativeQuota,
         const std::shared_ptr<core::CpuMemoryQuota>& callbackQuota,
         core::StringView label)
-        : source_(budget, std::move(input)), layout_(std::move(layout)), nativeQuota_(nativeQuota),
+        : rhi::OriginalComputePipelineCreation(rhi::PipelineCreationIssuer::compute(layout)),
+          source_(budget, std::move(input)), layout_(std::move(layout)), nativeQuota_(nativeQuota),
           callbackQuota_(callbackQuota), device_(&releaseDevice)
     {
         definition_.label = label;
@@ -527,7 +531,9 @@ public:
         std::shared_ptr<const ExpansionDefinition> definition,
         const std::shared_ptr<core::CpuMemoryQuota>& nativeQuota,
         const std::shared_ptr<core::CpuMemoryQuota>& callbackQuota)
-        : source_(budget, std::move(definition)), layout_(source_.expansionDefinition()->layout()),
+        : rhi::OriginalComputePipelineCreation(
+              rhi::PipelineCreationIssuer::compute(definition->layout())),
+          source_(budget, std::move(definition)), layout_(source_.expansionDefinition()->layout()),
           nativeQuota_(nativeQuota), callbackQuota_(callbackQuota), device_(&releaseDevice)
     {
         definition_ = rhi::ComputePipelineStateCopy::copy(
@@ -538,7 +544,8 @@ public:
 
     static const char* validateBudget(const Budget& budget) noexcept
     {
-        return rhi::OriginalArtifactComputeCreationContract::validateBudget(budget);
+        return rhi::OriginalArtifactComputeCreationContract::validateBudget(
+            budget, WebGpuErrorScopeContract::artifactCreationRequirements());
     }
 
     static Lowering::Facts nativeFacts() noexcept
@@ -600,7 +607,7 @@ public:
             diagnostic = "RHI-ARTIFACT-CREATION-QUOTA-DOMAIN";
             return {};
         }
-        const auto decision = Lowering::decide(rhi::Backend::WebGPU, nativeFacts());
+        const auto decision = Lowering::decideCompute(rhi::Backend::WebGPU, nativeFacts());
         if (!decision.creationEligible) {
             diagnostic = decision.diagnostic;
             return {};
@@ -625,7 +632,8 @@ public:
         const std::shared_ptr<core::CpuMemoryQuota>& callbackQuota,
         const char*& diagnostic)
     {
-        diagnostic = rhi::OriginalDepthTableExpansionCreationContract::validateBudget(budget);
+        diagnostic = rhi::OriginalDepthTableExpansionCreationContract::validateBudget(
+            budget, WebGpuErrorScopeContract::artifactCreationRequirements());
         if (diagnostic)
             return {};
         if (webGpuNativeDeviceLost()) {
@@ -716,7 +724,7 @@ public:
             }
         }
         if (!self->source_.expanded()) {
-            const auto decision = Lowering::decide(rhi::Backend::WebGPU, nativeFacts());
+            const auto decision = Lowering::decideCompute(rhi::Backend::WebGPU, nativeFacts());
             if (!decision.creationEligible)
                 return decision.diagnostic;
         }
@@ -974,7 +982,7 @@ public:
     using ExpansionBudget = Source::ExpansionBudget;
     using ExpansionDefinition = Source::Definition;
     using ExpansionValidation = WebGpuOriginalDepthTableExpansionCreationValidation;
-    using Lowering = rhi::semantics::OriginalArtifactGraphicsCreationLowering;
+    using Lowering = rhi::semantics::OriginalArtifactCreationLowering;
     static constexpr auto callbackCount = WebGpuNativeErrorScopeBatch::count;
     using Status = WebGpuArtifactCreationNativeMethods::Status;
 
@@ -985,7 +993,8 @@ public:
         const std::shared_ptr<core::CpuMemoryQuota>& nativeQuota,
         const std::shared_ptr<core::CpuMemoryQuota>& callbackQuota,
         const rhi::RenderPipelineDesc& authored)
-        : source_(budget, std::move(input)), layout_(std::move(layout)), nativeQuota_(nativeQuota),
+        : rhi::OriginalGraphicsPipelineCreation(rhi::PipelineCreationIssuer::graphics(layout)),
+          source_(budget, std::move(input)), layout_(std::move(layout)), nativeQuota_(nativeQuota),
           callbackQuota_(callbackQuota), device_(&releaseDevice)
     {
         definition_ = rhi::RenderPipelineStateCopy::copy(authored);
@@ -997,7 +1006,9 @@ public:
         std::shared_ptr<const ExpansionDefinition> definition,
         const std::shared_ptr<core::CpuMemoryQuota>& nativeQuota,
         const std::shared_ptr<core::CpuMemoryQuota>& callbackQuota)
-        : source_(budget, std::move(definition)), layout_(source_.expansionDefinition()->layout()),
+        : rhi::OriginalGraphicsPipelineCreation(
+              rhi::PipelineCreationIssuer::graphics(definition->layout())),
+          source_(budget, std::move(definition)), layout_(source_.expansionDefinition()->layout()),
           nativeQuota_(nativeQuota), callbackQuota_(callbackQuota), device_(&releaseDevice)
     {
         definition_ = rhi::RenderPipelineStateCopy::copy(
@@ -1008,7 +1019,8 @@ public:
 
     static const char* validateBudget(const Budget& budget) noexcept
     {
-        return rhi::OriginalArtifactGraphicsCreationContract::validateBudget(budget);
+        return rhi::OriginalArtifactGraphicsCreationContract::validateBudget(
+            budget, WebGpuErrorScopeContract::artifactCreationRequirements());
     }
 
     static Lowering::Facts nativeFacts() noexcept
@@ -1070,7 +1082,7 @@ public:
             diagnostic = "RHI-GRAPHICS-CREATION-INPUT";
             return {};
         }
-        const auto decision = Lowering::decide(rhi::Backend::WebGPU, nativeFacts());
+        const auto decision = Lowering::decideGraphics(rhi::Backend::WebGPU, nativeFacts());
         if (!decision.creationEligible) {
             diagnostic = decision.diagnostic;
             return {};
@@ -1102,7 +1114,8 @@ public:
         const std::shared_ptr<core::CpuMemoryQuota>& callbackQuota,
         const char*& diagnostic)
     {
-        diagnostic = rhi::OriginalDepthTableExpansionCreationContract::validateBudget(budget);
+        diagnostic = rhi::OriginalDepthTableExpansionCreationContract::validateBudget(
+            budget, WebGpuErrorScopeContract::artifactCreationRequirements());
         if (diagnostic)
             return {};
         if (webGpuNativeDeviceLost()) {
@@ -1193,7 +1206,7 @@ public:
             }
         }
         if (!self->source_.expanded()) {
-            const auto decision = Lowering::decide(rhi::Backend::WebGPU, nativeFacts());
+            const auto decision = Lowering::decideGraphics(rhi::Backend::WebGPU, nativeFacts());
             if (!decision.creationEligible)
                 return decision.diagnostic;
         }

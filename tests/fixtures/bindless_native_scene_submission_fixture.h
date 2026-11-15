@@ -87,7 +87,7 @@ public:
             assert(std::chrono::steady_clock::now() < deadline);
             std::this_thread::yield();
         }
-        blocked->wait();
+        blocked->wait().requireSuccess();
 #endif
         execution.reset();
     }

@@ -13,7 +13,7 @@ using namespace arp;
 using namespace core::io;
 using namespace tools::script_aotc;
 constexpr std::uint64_t fileBudget = 1024 * 1024;
-constexpr scriptvm::ScriptSourceBudget budget{16, fileBudget, 4 * fileBudget, 4 * fileBudget};
+constexpr script::ScriptSourceBudget budget{16, fileBudget, 4 * fileBudget, 4 * fileBudget};
 constexpr std::array<const char*, 3> names{"basic.package.yaml", "basic.arp", "math_dep.arp"};
 
 class Fixture final {
@@ -73,10 +73,10 @@ void failures(Fixture& fixture)
     auto result = AotCliSourcePreparation::load(fixture.manifest(), 1, budget);
     assert(!result->ok() && !result->sources);
     for (const auto value :
-        {scriptvm::ScriptSourceBudget{1, fileBudget, 4 * fileBudget, 4 * fileBudget},
-            scriptvm::ScriptSourceBudget{16, 1, 4 * fileBudget, 4 * fileBudget},
-            scriptvm::ScriptSourceBudget{16, fileBudget, 1, 4 * fileBudget},
-            scriptvm::ScriptSourceBudget{16, fileBudget, 4 * fileBudget, 1}}) {
+        {script::ScriptSourceBudget{1, fileBudget, 4 * fileBudget, 4 * fileBudget},
+            script::ScriptSourceBudget{16, 1, 4 * fileBudget, 4 * fileBudget},
+            script::ScriptSourceBudget{16, fileBudget, 1, 4 * fileBudget},
+            script::ScriptSourceBudget{16, fileBudget, 4 * fileBudget, 1}}) {
         result = AotCliSourcePreparation::load(fixture.manifest(), fileBudget, value);
         assert(!result->ok() && !result->sources);
     }
@@ -101,7 +101,7 @@ void retiredBuild(Fixture& fixture)
     // would now encounter invalid content rather than the sealed source.
     for (const auto* name : names)
         fixture.workspace.write(name, "deliberately invalid replacement");
-    const auto built = scriptvm::ScriptAotPackageBuilder{}.build(
+    const auto built = script::ScriptAotPackageBuilder{}.build(
         prepared->loaded.package, *prepared->sources, fixture.workspace.root / "output");
     if (!built.ok())
         std::fprintf(stderr, "%s\n", built.error.message.c_str());

@@ -1,5 +1,8 @@
 #include "renderer/volumetric_cloud/cloud_prepared_descriptors.h"
 
+#include "rhi/frontend/descriptor/descriptor_general_write_validation.h"
+#include "rhi/frontend/pipeline/pipeline_creation_authority.h"
+
 namespace arp::renderer::cloud {
 namespace {
 using namespace rhi;
@@ -250,10 +253,11 @@ CloudResult CloudPreparedDescriptors::publish(
             const auto& layouts = pipeline->originalLayoutOwner()->desc().descriptorLayouts;
             if (layouts.size() != 1u)
                 return "CLOUD-PREPARED-DESCRIPTORS-PIPELINE-LAYOUT";
-            auto set = c.device.allocateOriginalDescriptorSet(
+            auto createdSet = c.device.allocateOriginalDescriptorSet(
                 arena, {layouts.front().name, layouts.front()});
-            if (!set)
+            if (!createdSet)
                 return "CLOUD-PREPARED-DESCRIPTORS-SET-CREATE";
+            auto set = std::move(createdSet).takeValue();
             const auto& declaration = declarations.passes[pass];
             if (const auto* id = c.device.beginOriginalGeneralDescriptorWrite(*set,
                     pipeline,

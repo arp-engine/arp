@@ -3,6 +3,8 @@
 #include "rhi/backends/vulkan/vulkan_device.h"
 #include "rhi/backends/vulkan/vulkan_native_commands.h"
 #include "rhi/backends/vulkan/vulkan_staging_upload_pool.h"
+#include "rhi/frontend/device/device_runtime.h"
+#include "rhi/frontend/memory/memory_shutdown_drain.h"
 #include "rhi/gpu_bindless.h"
 #include "rhi/gpu_extensions.h"
 #include "rhi/semantics/native_backend_capabilities.h"
@@ -21,8 +23,77 @@
 #include <cstring>
 #include <stdexcept>
 #include <thread>
+#include <utility>
 
 namespace {
+void ordinaryIndexCompletionCustody(
+    const std::shared_ptr<arp::rhi_vulkan::VulkanRhiRuntime>& runtime)
+{
+    using namespace arp;
+    using namespace rhi_vulkan;
+    auto device = tests::VulkanHeapOwnerFixture::makeDevice(runtime, false);
+    assert(device);
+    auto buffer = device
+                      ->createBuffer({"OrdinaryIndexCompletion",
+                          8u,
+                          rhi::ResourceUsage::IndexBuffer | rhi::ResourceUsage::CopyDst,
+                          rhi::MemoryUsage::CpuToGpu,
+                          rhi::ResourceState::ShaderRead})
+                      .takeValue();
+    const std::array<std::uint16_t, 4u> indices{0u, 2u, 1u, 0u};
+    assert(device->writeIndexBuffer(
+        *buffer, indices.data(), sizeof(indices), rhi::IndexFormat::Uint16, indices.size()));
+    rhi::CommandEncoderDesc desc{"OrdinaryIndexCompletion"};
+    desc.maxResourceOwners = 1u;
+    desc.maxIndexContentObservations = 1u;
+    desc.maxIndexContentMetadataBytes = rhi::CommandEncoderDesc::indexContentMetadataBytesRequired(
+        desc.maxIndexContentObservations);
+    const auto record = [&] {
+        auto encoder = device->createCommandEncoder(desc).takeValue();
+        auto native = vulkanRhiCommandPayload(*encoder);
+        assert(native && !native->retainIndexContent(*buffer->initializedIndexContent()));
+        native->retainResource(vulkanRhiNativePayload(*buffer));
+        auto commands = encoder->finish().takeValue();
+        return commands;
+    };
+    // This exercises native submit/completion custody of a captured observation,
+    // not shader/index-fetch output. Actual draw fixtures cover that separately.
+    auto stale = record();
+    assert(device->writeBuffer(*buffer, indices.data(), sizeof(std::uint16_t)));
+    const auto submissions = device->queue().submitCount();
+    const auto rejected = device->queue().submit(*stale);
+    assert(
+        !rejected.accepted() && rejected.status().diagnosticIdView() == "RHI-INDEX-CONTENT-STALE");
+    assert(device->queue().submitCount() == submissions);
+    stale.reset();
+    assert(device->writeIndexBuffer(
+        *buffer, indices.data(), sizeof(indices), rhi::IndexFormat::Uint16, indices.size()));
+    auto command = record();
+    core::pmr::String diagnostic;
+    auto timeline = VulkanRhiTimelineSemaphorePayload::create(runtime, 0u, diagnostic);
+    assert(timeline);
+    VulkanRhiTimelineSubmitInfo wait;
+    wait.waitSemaphore = timeline;
+    wait.waitValue = 1u;
+    const auto accepted = submitVulkanRhiCommandBuffer(*command, wait);
+    assert(accepted.accepted());
+    const auto blocked = device->writeBuffer(*buffer, indices.data(), sizeof(std::uint16_t));
+    assert(blocked.diagnosticIdView() == "RHI-SUBMISSION-READ-PINNED");
+    auto native = vulkanRhiCommandPayload(*command);
+    std::weak_ptr<VulkanRhiNativeCommandPayload> observed = native;
+    assert(!native->submittedFenceCompleted());
+    command.reset();
+    native.reset();
+    assert(!observed.expired());
+    VkSemaphoreSignalInfo signal{VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO};
+    signal.semaphore = timeline->nativeHandle();
+    signal.value = 1u;
+    assert(vkSignalSemaphore(runtime->logicalDevice(), &signal) == VK_SUCCESS);
+    assert(drainVulkanRhiSubmittedCommandsUntil(
+        *runtime, std::chrono::steady_clock::now() + std::chrono::seconds(5), diagnostic));
+    assert(device->writeBuffer(*buffer, indices.data(), sizeof(std::uint16_t)));
+}
+
 class VulkanStagingIsolationFixture final {
 public:
     static int runPoolRelease()
@@ -35,8 +106,9 @@ public:
         VulkanRhiAllocator allocator({"pool release", 64u * 1024u * 1024u}, native.runtime());
         VulkanRhiNativeResourceAllocator resources(native.runtime(), &allocator);
         auto pool = core::makeUnique<VulkanRhiStagingUploadPool>(
-            VulkanRhiStagingUploadPoolDesc{"pool release", 1024u, 1u, 256u}, allocator);
-        auto slice = pool->allocate({"pending page", sizeof(std::uint32_t), 256u, 1u});
+            VulkanRhiStagingUploadPoolDesc{"pool release", 1024u, 1u, 256u, 0u, {1u, 64u * 1024u}},
+            allocator);
+        auto slice = pool->allocate({"pending page", sizeof(std::uint32_t), 256u});
         assert(slice.success && slice.mappedData && slice.writeFlusher);
         const std::uint32_t expected = 0x31a72bd9u;
         std::memcpy(static_cast<std::uint8_t*>(slice.mappedData) + slice.offsetBytes,
@@ -52,13 +124,17 @@ public:
             rhi::ResourceState::CopyDst});
         assert(
             destination.success && destination.payload && destination.payload->backendMappedData());
-        auto command = createVulkanRhiNativeCommandPayload(resources, diagnostic, {"page lease"});
+        rhi::CommandEncoderDesc recording{"page lease"};
+        recording.maxResourceOwners = 1u; // Destination; staging page belongs to its journal.
+        auto command = createVulkanRhiNativeCommandPayload(resources, diagnostic, recording);
         assert(command);
         auto journal = core::makeUnique<rhi::RecordedStagingUploadJournal>();
+        assert(!journal->prepareBounded(
+            1u, arp::rhi::RecordedStagingUploadJournal::metadataBytesRequired(1u)));
         assert(pool->enlist(
             *journal, {slice.pageIndex, slice.offsetBytes, slice.sizeBytes, slice.frameSerial}));
         assert(command->retainRecordedStagingUploads(journal, diagnostic) && !journal);
-        command->retainResource(destination.payload);
+        assert(!command->retainResource(destination.payload));
         assert(command->recordUploadStagingBufferCopy(
             slice.buffer, slice.offsetBytes, *destination.payload, sizeof(expected), diagnostic));
         auto timelineOwner =
@@ -110,12 +186,21 @@ public:
         if (!firstNative.runtime() || !firstNative.runtime()->valid() || !secondNative.runtime()
             || !secondNative.runtime()->valid())
             return 77;
+        auto firstDevice = tests::VulkanHeapOwnerFixture::makeDevice(firstNative.runtime(), false);
+        auto secondDevice = tests::VulkanHeapOwnerFixture::makeDevice(
+            differentRuntime ? secondNative.runtime() : firstNative.runtime(), false);
+        assert(firstDevice && secondDevice);
         VulkanRhiAllocator firstAllocator(
             {"first staging", 64u * 1024u * 1024u}, firstNative.runtime());
         VulkanRhiAllocator secondAllocator({"second staging", 64u * 1024u * 1024u},
             differentRuntime ? secondNative.runtime() : firstNative.runtime());
-        VulkanRhiStagingUploadPool firstPool({"first pool", 1024u, 1u, 256u}, firstAllocator);
-        VulkanRhiStagingUploadPool secondPool({"second pool", 1024u, 1u, 256u}, secondAllocator);
+        // The unsubmitted/pending first recording overlaps the second or third.
+        constexpr std::uint32_t overlappingRecordings = 2u;
+        VulkanRhiStagingUploadPool firstPool(
+            {"first pool", 1024u, 1u, 256u, 0u, {overlappingRecordings, 64u * 1024u}},
+            firstAllocator);
+        VulkanRhiStagingUploadPool secondPool(
+            {"second pool", 1024u, 1u, 256u, 0u, {1u, 64u * 1024u}}, secondAllocator);
         VulkanRhiNativeResourceAllocator firstResources(firstNative.runtime(), &firstAllocator);
         VulkanRhiNativeResourceAllocator secondResources(
             differentRuntime ? secondNative.runtime() : firstNative.runtime(), &secondAllocator);
@@ -125,7 +210,8 @@ public:
             rhi::semantics::nativeBackendCapabilityContract(rhi::Backend::Vulkan);
         auto record = [&](VulkanRhiNativeResourceAllocator& resources,
                           const std::shared_ptr<VulkanRhiResourceRegistry>& registry,
-                          VulkanRhiStagingUploadPool& pool) {
+                          VulkanRhiStagingUploadPool& pool,
+                          const rhi::GpuDevice& issuer) {
             const auto source = resources.createBuffer({"upload source",
                 256u,
                 rhi::ResourceUsage::CopySrc,
@@ -141,26 +227,58 @@ public:
             const auto destinationId = rhi::allocateGpuResourceId();
             registry->registerResource(sourceId, source.payload);
             registry->registerResource(destinationId, destination.payload);
+            rhi::CommandEncoderDesc recording{"isolation"};
+            recording.maxResourceOwners = 1u; // Uploaded texture; staging has its own journal.
+            recording.maxStagingUploads = 1u;
+            recording.maxStagingUploadMetadataBytes =
+                rhi::CommandEncoderDesc::stagingUploadMetadataBytesRequired(1u);
             auto encoder = createVulkanRhiCommandEncoder(
-                resources, registry, &pool, capabilities, false, true, {"isolation"});
+                resources, registry, &pool, capabilities, false, true, recording)
+                               .takeValue();
             assert(encoder);
+            rhi::DeviceRuntime::bindRecording(*encoder, issuer);
+            const std::array<std::uint8_t, 256u> pixels{};
+            const rhi::TextureDesc image{"isolation texture",
+                {4u, 1u, 1u},
+                rhi::TextureFormat::Rgba8Unorm,
+                rhi::TextureUsage::CopyDst,
+                rhi::MemoryUsage::GpuOnly,
+                rhi::ResourceState::Undefined};
+            auto texture = resources.createTexture(image);
+            assert(texture.success);
+            const auto textureId = rhi::allocateGpuResourceId();
+            registry->registerTexture(textureId, texture.payload);
+            auto textureObject = createVulkanRhiTexture(
+                textureId, image, texture.allocation, texture.payload, registry);
+            assert(textureObject);
+            assert(encoder
+                    ->transition(
+                        *textureObject, rhi::ResourceState::Undefined, rhi::ResourceState::CopyDst)
+                    .ok());
             auto transfer = encoder->beginTransferPass({"isolation"});
             assert(transfer);
-            assert(transfer
-                    ->uploadBuffer({"isolation",
-                        sourceId,
-                        destinationId,
-                        256u,
-                        rhi::StagingIntent::Upload,
-                        true,
-                        1u})
-                    .success);
-            assert(transfer->end().success);
+            rhi::UploadTextureDesc upload;
+            upload.label = "isolation";
+            upload.destinationTexture = textureId;
+            upload.format = rhi::TextureFormat::Rgba8Unorm;
+            upload.extent = image.extent;
+            upload.pixelData = pixels.data();
+            upload.pixelDataSize = pixels.size();
+            upload.bytesPerRow = pixels.size();
+            upload.rowsPerImage = 1u;
+            upload.backendOwnedStaging = true;
+            upload.stagingIntent = rhi::StagingIntent::Upload;
+            const auto uploaded = transfer.value()->uploadTexture(upload);
+            if (!uploaded.ok())
+                std::fprintf(
+                    stderr, "staging isolation upload: %s\n", uploaded.status().diagnosticId());
+            assert(uploaded.ok());
+            assert(transfer.value()->end().ok());
             auto result = encoder->finish();
             assert(result);
-            return result;
+            return std::move(result).takeValue();
         };
-        auto first = record(firstResources, firstRegistry, firstPool);
+        auto first = record(firstResources, firstRegistry, firstPool, *firstDevice);
         VkSemaphore timeline = VK_NULL_HANDLE;
         std::shared_ptr<VulkanRhiTimelineSemaphorePayload> timelineOwner;
         core::pmr::String diagnostic;
@@ -173,20 +291,21 @@ public:
             VulkanRhiTimelineSubmitInfo wait;
             wait.waitSemaphore = timelineOwner;
             wait.waitValue = 1u;
-            assert(submitVulkanRhiCommandBuffer(*first, wait).workAccepted);
+            assert(submitVulkanRhiCommandBuffer(*first, wait).accepted());
             assert(!vulkanRhiCommandPayload(*first)->submittedFenceCompleted());
         }
         auto second = record(differentRuntime ? secondResources : firstResources,
             differentRuntime ? secondRegistry : firstRegistry,
-            differentRuntime ? secondPool : firstPool);
+            differentRuntime ? secondPool : firstPool,
+            *secondDevice);
         auto secondPayload = vulkanRhiCommandPayload(*second);
-        assert(submitVulkanRhiCommandBuffer(*second).workAccepted);
+        assert(submitVulkanRhiCommandBuffer(*second).accepted());
         second.reset();
         assert(secondPayload->waitSubmittedFenceUntil(
             std::chrono::steady_clock::now() + std::chrono::seconds(5), diagnostic));
         retireCompletedVulkanRhiSubmittedCommands(
             *(differentRuntime ? secondNative.runtime() : firstNative.runtime()));
-        auto third = record(firstResources, firstRegistry, firstPool);
+        auto third = record(firstResources, firstRegistry, firstPool, *firstDevice);
         const auto liveAfterUnrelatedCompletion = firstPool.stats().liveSliceCount;
         const auto epochBeforeCancellation = firstPool.completedSubmissionEpoch();
         third.reset();
@@ -287,8 +406,8 @@ void verifyOriginalPublicFence(const std::shared_ptr<arp::rhi_vulkan::VulkanRhiR
     using namespace arp;
     auto device = tests::VulkanHeapOwnerFixture::makeDevice(runtime, false);
     assert(device);
-    auto fence = device->createFence();
-    auto timeline = device->createTimelineSemaphore(0u);
+    auto fence = device->createFence().takeValue();
+    auto timeline = device->createTimelineSemaphore(0u).takeValue();
     assert(fence && timeline && !fence->isSignaled());
     bool hostRejected = false;
     try {
@@ -297,11 +416,13 @@ void verifyOriginalPublicFence(const std::shared_ptr<arp::rhi_vulkan::VulkanRhiR
         hostRejected = std::string_view(e.what()) == "RHI-VULKAN-FENCE-HOST-SIGNAL-UNAUTHENTICATED";
     }
     assert(hostRejected && !fence->isSignaled());
-    auto encoder = device->createCommandEncoder({"PublicFencePending"});
+    auto encoder = device->createCommandEncoder({"PublicFencePending"}).takeValue();
     assert(encoder);
     auto commands = encoder->finish();
     assert(commands);
-    assert(device->queue().submit(*commands, timeline.get(), 1u, nullptr, 0u, fence.get()).success);
+    assert(device->queue()
+            .submit(*commands.value(), timeline.get(), 1u, nullptr, 0u, fence.get())
+            .success);
     const bool pending = !fence->isSignaled();
     bool resetRejected = false;
     try {
@@ -309,22 +430,22 @@ void verifyOriginalPublicFence(const std::shared_ptr<arp::rhi_vulkan::VulkanRhiR
     } catch (const std::logic_error& e) {
         resetRejected = std::string_view(e.what()) == "RHI-VULKAN-FENCE-RESET-PENDING";
     }
-    auto nextEncoder = device->createCommandEncoder({"MustNotSubmitWithBoundFence"});
+    auto nextEncoder = device->createCommandEncoder({"MustNotSubmitWithBoundFence"}).takeValue();
     assert(nextEncoder);
     auto next = nextEncoder->finish();
     assert(next);
     const auto before = device->queue().submitCount();
-    const auto rejected = device->queue().submit(*next, fence.get());
-    const bool untouched = device->queue().submitCount() == before && !rejected.hasAcceptedWork();
+    const auto rejected = device->queue().submit(*next.value(), fence.get());
+    const bool untouched = device->queue().submitCount() == before && !rejected.accepted();
     // Safe cleanup precedes assertions of negative behavior.
-    timeline->signal(1u);
+    timeline->signal(1u).requireSuccess();
     fence->wait();
     const bool terminal = fence->isSignaled();
     fence->reset();
     assert(hostRejected && pending && resetRejected && untouched && terminal);
     assert(rejected.diagnostics == "RHI-VULKAN-FENCE-ALREADY-BOUND");
     assert(!fence->isSignaled());
-    assert(device->queue().submit(*next, fence.get()).success);
+    assert(device->queue().submit(*next.value(), fence.get()).success);
     fence->wait();
     assert(fence->isSignaled());
     fence->reset();
@@ -390,6 +511,7 @@ int main(int argc, char** argv)
     }
     tests::VulkanHeadlessRuntime independent;
     assert(independent.runtime());
+    ordinaryIndexCompletionCustody(native.runtime());
     std::fprintf(stderr, "completion-stage: public fence\n");
     verifyOriginalPublicFence(native.runtime());
     std::fprintf(stderr, "completion-stage: retention\n");
@@ -457,12 +579,13 @@ int main(int argc, char** argv)
     registry->registerResource(sourceId, source.payload);
     registry->registerResource(destinationId, destination.payload);
     auto arena =
-        createVulkanRhiDescriptorArena({"completion array", 1, 2}, resources, registry, true);
+        createVulkanRhiDescriptorArena({"completion array", 1, 2}, resources, registry, true)
+            .takeValue();
     rhi::DescriptorLayoutDesc layout;
     layout.name = "completion array";
     layout.bindings.push_back(
         {0, rhi::DescriptorType::StorageBuffer, rhi::ShaderStage::Compute, 2});
-    auto descriptors = arena->allocateDescriptorSet({"completion array", layout});
+    auto descriptors = arena->allocateDescriptorSet({"completion array", layout}).takeValue();
     assert(descriptors);
     rhi::DescriptorBindingWrite write;
     write.type = rhi::DescriptorType::StorageBuffer;
@@ -736,7 +859,7 @@ int main(int argc, char** argv)
     unqueriedDesc.capabilityContract =
         rhi::semantics::nativeBackendCapabilityContract(rhi::Backend::Vulkan);
     unqueriedDesc.memoryBudgetBytes = 64u * 1024u * 1024u;
-    auto unqueriedDevice = createVulkanRhiDevice(unqueriedDesc);
+    auto unqueriedDevice = createVulkanRhiDevice(unqueriedDesc).takeValue();
     assert(unqueriedDevice);
     assert(!unqueriedDevice->capabilities().features.timelineSync);
     assert(!unqueriedDevice->createTimelineSemaphore(0u));
@@ -751,14 +874,14 @@ int main(int argc, char** argv)
     headlessDesc.capabilityContract =
         rhi::semantics::vulkan::buildVulkanNativeCapabilityContract(queriedFeatures);
     headlessDesc.memoryBudgetBytes = 64u * 1024u * 1024u;
-    auto headlessDevice = createVulkanRhiDevice(headlessDesc);
+    auto headlessDevice = createVulkanRhiDevice(headlessDesc).takeValue();
     assert(headlessDevice);
     assert(headlessDevice->capabilities().features.timelineSync);
-    auto publicTimeline = headlessDevice->createTimelineSemaphore(0u);
-    assert(publicTimeline && publicTimeline->getValue() == 0u);
-    publicTimeline->signal(2u);
-    publicTimeline->hostWait(2u, 1'000'000'000u);
-    assert(publicTimeline->getValue() == 2u);
+    auto publicTimeline = headlessDevice->createTimelineSemaphore(0u).takeValue();
+    assert(publicTimeline && publicTimeline->getValue().takeValue() == 0u);
+    publicTimeline->signal(2u).requireSuccess();
+    publicTimeline->hostWait(2u, 1'000'000'000u).requireSuccess();
+    assert(publicTimeline->getValue().takeValue() == 2u);
     auto* bindless = static_cast<rhi::BindlessCrossExtension*>(
         headlessDevice->queryInterface(rhi::kExtensionBindlessCross));
     assert(bindless);

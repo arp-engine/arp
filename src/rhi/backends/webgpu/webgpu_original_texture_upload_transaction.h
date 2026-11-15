@@ -1,7 +1,7 @@
 #pragma once
 #include "rhi/backends/webgpu/webgpu_completed_texture_upload_declaration.h"
 #include "rhi/backends/webgpu/webgpu_original_resource_states.h"
-#include "rhi/frontend/transfer_upload_copy.h"
+#include "rhi/frontend/transfer/transfer_upload_copy.h"
 
 namespace arp::rhi_webgpu {
 struct WebGpuOriginalTextureUploadTransactionBudget {

@@ -5,7 +5,7 @@
 #include "original_command_texture_transfer_states_fixture.h"
 #include "original_command_texture_upload_packing_source_fixture.h"
 #include "original_command_upload_stream_builder_fixture.h"
-#include "rhi/frontend/command_usage.h"
+#include "rhi/frontend/command/command_usage.h"
 #include "rhi/gpu_device.h"
 
 #include <cassert>
@@ -210,7 +210,7 @@ public:
         physical.mipLevelCount = 2u;
         physical.initialState =
             requireRegistered ? rhi::ResourceState::CopyDst : rhi::ResourceState::Undefined;
-        auto texture = supplied ? std::move(supplied) : device.createTexture(physical);
+        auto texture = supplied ? std::move(supplied) : device.createTexture(physical).takeValue();
         assert(texture);
         const auto* object = texture.get();
         auto destination = rhi::OriginalCommandTextureLease::prepareOriginal(
@@ -533,7 +533,7 @@ private:
         assert(!Sources::prepareOriginal(
                    duplicated.data(), duplicated.size(), broader, sourceQuota, diagnostic)
             && std::string_view(diagnostic) == "RHI-ORIGINAL-SOURCES-IDENTITY-ALIAS");
-        auto otherObject = device.createTexture(destination->originalObject()->desc());
+        auto otherObject = device.createTexture(destination->originalObject()->desc()).takeValue();
         assert(otherObject);
         auto other = rhi::OriginalCommandTextureLease::prepareOriginal(
             otherObject, {1u, true, 2u, metadataBytes}, sourceQuota, diagnostic);

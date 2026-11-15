@@ -23,29 +23,35 @@
 #include "rhi/backends/metal/metal_original_bindless_command.h"
 #include "rhi/backends/metal/metal_original_bindless_graphics_pass.h"
 #include "rhi/backends/metal/metal_original_device_native_loss.h"
+#include "rhi/backends/metal/metal_original_geometry_content.h"
 #include "rhi/backends/metal/metal_original_ordinary_command.h"
 #include "rhi/backends/metal/metal_original_texture_upload.h"
 #include "rhi/backends/metal/metal_staging_upload_pool.h"
-#include "rhi/frontend/bindless_graphics_binding.h"
-#include "rhi/frontend/bindless_produced_program.h"
-#include "rhi/frontend/bindless_root_callback.h"
-#include "rhi/frontend/command_attachment_validation.h"
-#include "rhi/frontend/command_indirect_commands.h"
-#include "rhi/frontend/command_push_consumption.h"
-#include "rhi/frontend/descriptor_set_validation.h"
-#include "rhi/frontend/transfer_upload_copy_mapping.h"
+#include "rhi/frontend/bindless/bindless_graphics_binding.h"
+#include "rhi/frontend/bindless/bindless_produced_program.h"
+#include "rhi/frontend/bindless/bindless_root_callback.h"
+#include "rhi/frontend/command/command_attachment_validation.h"
+#include "rhi/frontend/command/command_push_consumption.h"
+#include "rhi/frontend/descriptor/descriptor_set_validation.h"
+#include "rhi/frontend/memory/memory_shutdown_drain.h"
+#include "rhi/frontend/model/command_indirect_commands.h"
+#include "rhi/frontend/model/command_recording_state.h"
+#include "rhi/frontend/transfer/transfer_upload_copy_mapping.h"
+#include "rhi/gpu_pipeline.h"
 #include "rhi/semantics/bindless_push_consumption_lowering.h"
 #include "rhi/semantics/metal_direct_binding_validation.h"
 #include "rhi/semantics/native_pipeline_state_lowering.h"
 #include "rhi/semantics/original_submission_read.h"
-#include "rhi/semantics/push_constant_validation.h"
+#include "rhi/semantics/push_constant_validation_values.h"
 
 #include <Metal/Metal.h>
 #include <TargetConditionals.h>
 #include <algorithm>
 #include <cstring>
+#include <initializer_list>
 #include <limits>
 #include <optional>
+#include <stdexcept>
 #include <vector>
 
 namespace arp::rhi_metal {
@@ -157,14 +163,9 @@ bool fitsNSUInteger(std::uint64_t value)
 // released immediately after queue acceptance, so it cannot be the final
 // owner of resources referenced by an in-flight native command buffer.
 struct MetalRhiSubmittedResourceRetention final {
-    MetalRhiSubmittedResourceRetention()
-        : resources(&core::defaultCpuMemoryResource()), staging(&core::defaultCpuMemoryResource()),
-          argumentBuffers(&core::defaultCpuMemoryResource())
-    {}
+    MetalRhiSubmittedResourceRetention() : resources(&core::defaultCpuMemoryResource()) {}
 
     core::pmr::Vector<std::shared_ptr<void>> resources;
-    core::pmr::Vector<std::shared_ptr<void>> staging;
-    core::pmr::Vector<std::shared_ptr<void>> argumentBuffers;
     core::BoundedRetainer<void> bindlessPipelines;
     core::BoundedRetainer<void> bindlessSnapshots;
     core::BoundedRetainer<void> preparedBindings;
@@ -176,13 +177,20 @@ struct MetalRhiSubmittedResourceRetention final {
         // payload here so native resources retire at GPU completion, not at a
         // later logical-command lifetime boundary.
         resources.clear();
-        staging.clear();
-        argumentBuffers.clear();
         bindlessPipelines.clear();
         bindlessSnapshots.clear();
         preparedBindings.clear();
     }
 };
+
+void abandonRecordedQueries(const core::pmr::Vector<MetalRhiRecordedTimestampQuery>& timestamps,
+    const core::pmr::Vector<MetalRhiRecordedPipelineStatisticsQuery>& statistics) noexcept
+{
+    for (const auto& query : timestamps)
+        query.pool->abandonRecorded(query.queryIndex);
+    for (const auto& query : statistics)
+        query.pool->abandonRecorded(query.queryIndex);
+}
 
 bool textureAspectMatchesFormat(rhi::TextureFormat format, rhi::TextureAspect aspect)
 {
@@ -246,27 +254,63 @@ bool commandDeviceMatches(
     return sameNativeDevice(payloadDevice, commandDevice);
 }
 
-template <typename Payload>
-void retainResourcePayload(core::pmr::Vector<std::shared_ptr<void>>& retained,
-    core::pmr::Vector<const void*>& retainedIdentities,
-    const std::shared_ptr<Payload>& payload)
+template <class PayloadsAt>
+bool retainResourceProjection(core::pmr::Vector<std::shared_ptr<void>>& retained,
+    std::optional<std::uint32_t> maxOwners,
+    std::size_t count,
+    PayloadsAt&& payloadsAt,
+    core::pmr::String& diagnostics)
 {
-    if (payload
-        && std::find(retainedIdentities.begin(), retainedIdentities.end(), payload.get())
-            == retainedIdentities.end()) {
-        retainedIdentities.push_back(payload.get());
-        retained.emplace_back(payload);
+    const auto previousSize = retained.size();
+    try {
+        for (std::size_t index = 0u; index < count; ++index) {
+            auto payloads = payloadsAt(index);
+            if (!payloads) {
+                retained.resize(previousSize);
+                return false;
+            }
+            for (auto payload : *payloads) {
+                if (payload
+                    && std::find_if(retained.begin(),
+                           retained.end(),
+                           [&](const auto& owner) {
+                               return owner.get() == payload.get();
+                           })
+                        == retained.end()) {
+                    if (maxOwners && retained.size() == *maxOwners) {
+                        retained.resize(previousSize);
+                        diagnostics = "RHI-RECORDING-RESOURCE-OWNER-CAPACITY";
+                        return false;
+                    }
+                    retained.emplace_back(std::move(payload));
+                }
+            }
+        }
+        return true;
+    } catch (const std::bad_alloc&) {
+        retained.resize(previousSize);
+        diagnostics = "RHI-RECORDING-CPU-ALLOCATION";
+        return false;
+    } catch (const std::length_error&) {
+        retained.resize(previousSize);
+        diagnostics = "RHI-RECORDING-CPU-ALLOCATION";
+        return false;
     }
 }
 
-void retainRegisteredResourcePayloads(core::pmr::Vector<std::shared_ptr<void>>& retained,
-    core::pmr::Vector<const void*>& retainedIdentities,
-    const MetalRhiRegisteredResource& resource)
+bool retainResourcePayloads(core::pmr::Vector<std::shared_ptr<void>>& retained,
+    std::optional<std::uint32_t> maxOwners,
+    std::initializer_list<std::shared_ptr<void>> payloads,
+    core::pmr::String& diagnostics)
 {
-    retainResourcePayload(retained, retainedIdentities, resource.buffer);
-    retainResourcePayload(retained, retainedIdentities, resource.texture);
-    retainResourcePayload(retained, retainedIdentities, resource.textureView);
-    retainResourcePayload(retained, retainedIdentities, resource.sampler);
+    return retainResourceProjection(
+        retained,
+        maxOwners,
+        1u,
+        [&](std::size_t) {
+            return std::optional{payloads};
+        },
+        diagnostics);
 }
 
 bool sameDescriptorGroupSnapshot(const MetalRhiNativeDescriptorGroupPayload& lhs,
@@ -386,30 +430,16 @@ id<MTLSamplerState> nativeSampler(const std::shared_ptr<MetalRhiNativeSamplerPay
 }
 
 struct MetalRhiPreparedArgumentEncoding {
-    id<MTLArgumentEncoder> encoder = nil;
-    id<MTLBuffer> argumentBuffer = nil;
-    std::uint32_t argumentBufferSlot = 0u;
+    std::shared_ptr<void> encoder;
+    std::shared_ptr<void> argumentBuffer;
     rhi::ShaderStage stage = rhi::ShaderStage::None;
+    std::uint64_t storageBytes = 0u;
 };
 
-void releasePreparedArgumentEncodings(
-    core::pmr::Vector<MetalRhiPreparedArgumentEncoding>& encodings)
-{
-    for (auto& encoding : encodings) {
-        if (encoding.encoder != nil) {
-            [encoding.encoder release];
-            encoding.encoder = nil;
-        }
-        if (encoding.argumentBuffer != nil) {
-            [encoding.argumentBuffer release];
-            encoding.argumentBuffer = nil;
-        }
-    }
-}
-
-bool prepareArgumentEncoding(id<MTLFunction> function,
+bool prepareArgumentEncoding(const MetalRhiNativePipelinePayload& pipeline,
     std::uint32_t argumentBufferSlot,
     rhi::ShaderStage stage,
+    std::uint64_t remainingBytes,
     MetalRhiPreparedArgumentEncoding& result,
     std::pmr::string& diagnostics)
 {
@@ -417,30 +447,52 @@ bool prepareArgumentEncoding(id<MTLFunction> function,
         diagnostics = "RHI-METAL-DESCRIPTOR-ARGUMENT-BUFFER-API-UNAVAILABLE";
         return false;
     }
-    if (function == nil || argumentBufferSlot >= 31u) {
+    const auto function = reinterpret_cast<id<MTLFunction>>(
+        (stage == rhi::ShaderStage::Vertex            ? pipeline.vertexFunction
+                : stage == rhi::ShaderStage::Fragment ? pipeline.fragmentFunction
+                                                      : pipeline.computeFunction)
+            .get());
+    if (function == nil || argumentBufferSlot >= rhi::semantics::metalBufferBindingSlotCount) {
         diagnostics = "RHI-METAL-DESCRIPTOR-ARGUMENT-ENCODER-INPUT-INVALID";
         return false;
     }
-    id<MTLArgumentEncoder> encoder =
-        [function newArgumentEncoderWithBufferIndex:argumentBufferSlot];
+    if (!remainingBytes) {
+        diagnostics = "RHI-RECORDING-DESCRIPTOR-STORAGE-CAPACITY";
+        return false;
+    }
+    auto encoderOwner =
+        retainNativeObject([function newArgumentEncoderWithBufferIndex:argumentBufferSlot]);
+    const auto encoder = reinterpret_cast<id<MTLArgumentEncoder>>(encoderOwner.get());
     if (encoder == nil || encoder.encodedLength == 0u) {
-        [encoder release];
         diagnostics = "RHI-METAL-DESCRIPTOR-ARGUMENT-ENCODER-MISSING";
         return false;
     }
-    id<MTLDevice> device = defaultMetalDevice();
-    id<MTLBuffer> argumentBuffer = device != nil
-        ? [device newBufferWithLength:encoder.encodedLength options:MTLResourceStorageModeShared]
-        : nil;
-    if (argumentBuffer == nil) {
-        [encoder release];
+    if (encoder.encodedLength > remainingBytes) {
+        diagnostics = "RHI-RECORDING-DESCRIPTOR-STORAGE-CAPACITY";
+        return false;
+    }
+    const auto device = reinterpret_cast<id<MTLDevice>>(pipeline.nativeDevice.get());
+    auto argumentBuffer =
+        retainNativeObject(device != nil ? [device newBufferWithLength:encoder.encodedLength
+                                                               options:MTLResourceStorageModeShared]
+                                         : nil);
+    if (!argumentBuffer) {
         diagnostics = "RHI-METAL-DESCRIPTOR-ARGUMENT-BUFFER-CREATE-FAILED";
         return false;
     }
-    result.encoder = encoder;
-    result.argumentBuffer = argumentBuffer;
-    result.argumentBufferSlot = argumentBufferSlot;
+    const auto buffer = reinterpret_cast<id<MTLBuffer>>(argumentBuffer.get());
+    if (!buffer.allocatedSize) {
+        diagnostics = "RHI-METAL-DESCRIPTOR-ARGUMENT-BUFFER-ALLOCATION-SIZE-MISSING";
+        return false;
+    }
+    if (buffer.allocatedSize > remainingBytes) {
+        diagnostics = "RHI-RECORDING-DESCRIPTOR-STORAGE-CAPACITY";
+        return false;
+    }
+    result.encoder = std::move(encoderOwner);
+    result.argumentBuffer = std::move(argumentBuffer);
     result.stage = stage;
+    result.storageBytes = buffer.allocatedSize;
     return true;
 }
 
@@ -1893,8 +1945,7 @@ std::shared_ptr<MetalRhiNativeCommandPayload> MetalOriginalBindlessCommand::prep
                     if (const auto* id =
                             pushConsumer.update(inputs->originalScalars()->originalArguments(),
                                 op.commandIndex,
-                                selectedPipeline->layout()->desc(),
-                                selectedPipeline->shaderReflection(),
+                                selectedPipeline->pushConstantBinding(),
                                 ShaderStage::Vertex | ShaderStage::Fragment,
                                 pushBudget,
                                 block))
@@ -2097,9 +2148,11 @@ std::shared_ptr<MetalRhiNativeCommandPayload> MetalOriginalBindlessCommand::prep
                 || !core::SharedOwnerProjection::sameOwner(
                     payload->resource.nativeDevice, custody->closure_->pipeline_->nativeDevice))
                 return reject("RHI-METAL-ROOT-COMMAND-READBACK-DEVICE");
-            retainResourcePayload(command->retainedResourcePayloads_,
-                command->retainedResourcePayloadIdentities_,
-                payload);
+            if (!retainResourcePayloads(command->retainedResourcePayloads_,
+                    command->maxResourceOwners_,
+                    {payload},
+                    diagnostic))
+                return reject("RHI-METAL-ROOT-COMMAND-ALLOCATION");
         }
         custody->encoderSlot_ =
             core::makeShared<core::ExternalObjectSlot>([](void* object) noexcept {
@@ -2108,13 +2161,17 @@ std::shared_ptr<MetalRhiNativeCommandPayload> MetalOriginalBindlessCommand::prep
         // The same cold custody retains every pipeline and buffer that recording
         // can select. Hot binding only finds existing payload identities.
         for (const auto& selected : custody->roots_.closures()) {
-            retainResourcePayload(command->retainedResourcePayloads_,
-                command->retainedResourcePayloadIdentities_,
-                selected->pipeline_);
-            for (const auto& entry : selected->entries_)
-                retainResourcePayload(command->retainedResourcePayloads_,
-                    command->retainedResourcePayloadIdentities_,
-                    entry.buffer);
+            if (!retainResourceProjection(
+                    command->retainedResourcePayloads_,
+                    command->maxResourceOwners_,
+                    selected->entries_.size() + 1u,
+                    [&](std::size_t index) {
+                        return std::optional{std::array<std::shared_ptr<void>, 1u>{index
+                                ? std::shared_ptr<void>(selected->entries_[index - 1u].buffer)
+                                : std::shared_ptr<void>(selected->pipeline_)}};
+                    },
+                    diagnostic))
+                return reject("RHI-METAL-ROOT-COMMAND-ALLOCATION");
         }
         custody->command_ = command.get();
         seal->nativeColdCommandClaimed_ = true;
@@ -2966,9 +3023,6 @@ MetalRhiNativeCommandPayload::MetalRhiNativeCommandPayload(
       nativeCommandBuffer_(std::move(nativeCommandBuffer)),
       resourceRegistry_(std::move(resourceRegistry)),
       retainedResourcePayloads_(&core::defaultCpuMemoryResource()),
-      retainedResourcePayloadIdentities_(&core::defaultCpuMemoryResource()),
-      retainedStagingPayloads_(&core::defaultCpuMemoryResource()),
-      retainedArgumentBuffers_(&core::defaultCpuMemoryResource()),
       retainedBindlessPipelines_(maxBindlessPipelines),
       retainedBindlessSnapshots_(maxBindlessSnapshots),
       retainedPreparedBindings_(maxBindlessSnapshots),
@@ -3056,6 +3110,11 @@ bool MetalRhiNativeCommandPayload::recordAliasingBarrier(const rhi::AliasingBarr
         diagnostics = "RHI-METAL-ALIAS-BARRIER-HEAP-MISMATCH";
         return false;
     }
+    if (!retainResourcePayloads(retainedResourcePayloads_,
+            maxResourceOwners_,
+            {beforeTexture, afterTexture},
+            diagnostics))
+        return false;
     @autoreleasepool {
         id<MTLTexture> before =
             reinterpret_cast<id<MTLTexture>>(beforeTexture->resource.nativeObject.get());
@@ -3067,12 +3126,14 @@ bool MetalRhiNativeCommandPayload::recordAliasingBarrier(const rhi::AliasingBarr
             reinterpret_cast<id<MTLCommandBuffer>>(nativeCommandBuffer_.get());
         id<MTLDevice> device = commandBuffer == nil ? nil : commandBuffer.device;
         id<MTLFence> fence = device == nil ? nil : [device newFence];
+        if (fence == nil) {
+            diagnostics = "RHI-METAL-ALIAS-BARRIER-PRODUCER-ENCODER-FAILED";
+            return false;
+        }
         id<MTLBlitCommandEncoder> producer =
             commandBuffer == nil ? nil : [commandBuffer blitCommandEncoder];
-        if (fence == nil || producer == nil) {
-            if (fence != nil) {
-                [fence release];
-            }
+        if (producer == nil) {
+            [fence release];
             diagnostics = "RHI-METAL-ALIAS-BARRIER-PRODUCER-ENCODER-FAILED";
             return false;
         }
@@ -3089,10 +3150,6 @@ bool MetalRhiNativeCommandPayload::recordAliasingBarrier(const rhi::AliasingBarr
             diagnostics = "RHI-METAL-ALIAS-BARRIER-CONSUMER-ENCODER-FAILED";
             return false;
         }
-        retainResourcePayload(
-            retainedResourcePayloads_, retainedResourcePayloadIdentities_, beforeTexture);
-        retainResourcePayload(
-            retainedResourcePayloads_, retainedResourcePayloadIdentities_, afterTexture);
         [before makeAliasable];
         [consumer waitForFence:fence];
         [consumer endEncoding];
@@ -3625,7 +3682,6 @@ std::shared_ptr<MetalOriginalOrdinaryCommand> MetalOriginalOrdinaryCommand::prep
     if (retainers > SIZE_MAX)
         return reject("RHI-METAL-ORDINARY-RETENTION-CAPACITY");
     command.retainedResourcePayloads_.reserve(static_cast<std::size_t>(retainers));
-    command.retainedResourcePayloadIdentities_.reserve(static_cast<std::size_t>(retainers));
     if (const auto* error = owner->validate())
         return reject(error);
     return owner;
@@ -3697,6 +3753,10 @@ bool MetalRhiNativeCommandPayload::prepareOriginalOrdinary(
             submissionRetention_->defaultCompletion.domain_ = domain;
         }
         owner->journal_ = std::move(journal);
+        submissionRetention_->defaultCompletion.ordinaryJournalOwner_ = owner;
+        submissionRetention_->defaultCompletion.queueAcceptance_ =
+            std::shared_ptr<const MetalOriginalQueueAcceptance>(
+                submissionRetention_, &submissionRetention_->queueAcceptance);
         originalOrdinary_ = owner;
         originalCommandCustody_ = std::move(owner);
         diagnostic.clear();
@@ -3865,7 +3925,10 @@ MetalRhiClosedConsumerNativePreparation::prepare(std::shared_ptr<const Reservati
         return fail("RHI-METAL-CLOSED-CONSUMER-NATIVE-TARGET-BUDGET");
     try {
         core::CpuMemoryQuotaScope scope(source->quota());
-        auto target = core::shareUnique(device.createTexture(expected));
+        auto textureCreation0 = device.createTexture(expected);
+        auto target = core::shareUnique(
+            (textureCreation0 ? std::move(textureCreation0).takeValue()
+                              : decltype(std::move(textureCreation0).takeValue()){}));
         if (!target)
             return fail("RHI-METAL-CLOSED-CONSUMER-NATIVE-TARGET-CREATION-FAILED");
         const auto resource = registry->find(target->id());
@@ -3988,10 +4051,17 @@ bool MetalRhiNativeCommandPayload::recordRenderPassBegin(
     MetalRhiNativeRenderPassPreparation prepared;
     if (!prepareNativeRenderPass(desc, resourceRegistry_, nativeDevice_, prepared, diagnostics))
         return false;
-    for (std::size_t i = 0; i < prepared.attachmentCount; ++i)
-        retainRegisteredResourcePayloads(retainedResourcePayloads_,
-            retainedResourcePayloadIdentities_,
-            prepared.attachments[i].resource);
+    if (!retainResourceProjection(
+            retainedResourcePayloads_,
+            maxResourceOwners_,
+            prepared.attachmentCount,
+            [&](std::size_t index) {
+                const auto& resource = prepared.attachments[index].resource;
+                return std::optional{std::array<std::shared_ptr<void>, 4u>{
+                    resource.buffer, resource.texture, resource.textureView, resource.sampler}};
+            },
+            diagnostics))
+        return false;
     return beginPreparedNativeRenderPass(prepared, {}, diagnostics);
 }
 
@@ -4038,6 +4108,8 @@ bool MetalRhiNativeCommandPayload::beginPreparedNativeRenderPass(
     vertexStreams_ = {};
     ordinaryVertexBindings_ = {};
     indexBuffer_.reset();
+    indexContent_.reset();
+    ordinaryIndexContent_.reset();
     indexFormat_ = rhi::IndexFormat::Uint32;
     indexBufferOffset_ = 0u;
     tessellationFactorBuffer_.reset();
@@ -4149,6 +4221,9 @@ bool MetalRhiNativeCommandPayload::recordGraphicsPipelineBindUnchecked(
     const auto encoder = reinterpret_cast<id<MTLRenderCommandEncoder>>(nativeRenderEncoder_.get());
     const auto state = reinterpret_cast<id<MTLRenderPipelineState>>(pipeline->pipelineState.get());
     const auto tessellationFactor = nativeBuffer(tessellationFactorBuffer_);
+    if (!retainResourcePayloads(
+            retainedResourcePayloads_, maxResourceOwners_, {pipeline}, diagnostics))
+        return false;
     [encoder setRenderPipelineState:state];
     // StaticViewportScissor/1: static L2 state is encoder state on Metal.
     // Restore it on every bind, including after a dynamic pipeline.
@@ -4257,6 +4332,9 @@ bool MetalRhiNativeCommandPayload::recordVertexBufferBind(std::uint32_t slot,
         diagnostics = "RHI-METAL-VERTEX-BUFFER-EXECUTABLE-PAYLOAD-MISSING";
         return false;
     }
+    if (!retainResourcePayloads(
+            retainedResourcePayloads_, maxResourceOwners_, {buffer}, diagnostics))
+        return false;
     vertexStreams_[slot] = {buffer, offsetBytes};
     if (renderPipeline_) {
         const auto physicalSlot = renderPipeline_->vertexStreams.slots[slot];
@@ -4265,7 +4343,6 @@ bool MetalRhiNativeCommandPayload::recordVertexBufferBind(std::uint32_t slot,
                               offset:static_cast<NSUInteger>(offsetBytes)
                              atIndex:physicalSlot];
     }
-    retainResourcePayload(retainedResourcePayloads_, retainedResourcePayloadIdentities_, buffer);
     return true;
 }
 
@@ -4330,7 +4407,11 @@ bool MetalRhiNativeCommandPayload::recordOrdinaryPreparedVertexBinding(
     return true;
 }
 
-bool MetalRhiNativeCommandPayload::validateVertexStreams(std::pmr::string& diagnostics) const
+bool MetalRhiNativeCommandPayload::validateVertexStreams(std::pmr::string& diagnostics,
+    std::uint64_t vertexCount,
+    std::uint64_t firstVertex,
+    std::uint64_t instanceCount,
+    std::uint64_t firstInstance) const
 {
     if (!renderPipeline_ || !renderPipeline_->vertexStreams.success) {
         diagnostics = "RHI-METAL-VERTEX-STREAM-LOWERING-MISSING";
@@ -4343,6 +4424,21 @@ bool MetalRhiNativeCommandPayload::validateVertexStreams(std::pmr::string& diagn
             return false;
         }
     }
+    if (vertexCount)
+        for (const auto& stream : renderPipeline_->vertexInputStreams) {
+            const auto& bound = vertexStreams_[stream.slot];
+            const auto buffer = nativeBuffer(bound.buffer);
+            if (const auto* id = rhi::VertexInputValidation::validateStreamRange(stream,
+                    buffer.length,
+                    bound.offsetBytes,
+                    vertexCount,
+                    firstVertex,
+                    instanceCount,
+                    firstInstance)) {
+                diagnostics = id;
+                return false;
+            }
+        }
     return true;
 }
 
@@ -4350,7 +4446,8 @@ bool MetalRhiNativeCommandPayload::recordIndexBufferBind(
     const std::shared_ptr<MetalRhiNativeBufferPayload>& buffer,
     rhi::IndexFormat format,
     std::uint64_t offsetBytes,
-    std::pmr::string& diagnostics)
+    std::pmr::string& diagnostics,
+    const rhi::GpuBuffer::InitializedIndexContent* content)
 {
     if (!retentionRecordingAllows(false, diagnostics))
         return false;
@@ -4363,10 +4460,14 @@ bool MetalRhiNativeCommandPayload::recordIndexBufferBind(
         diagnostics = "RHI-METAL-INDEX-BUFFER-EXECUTABLE-PAYLOAD-MISSING";
         return false;
     }
+    if (!retainResourcePayloads(
+            retainedResourcePayloads_, maxResourceOwners_, {buffer}, diagnostics))
+        return false;
     indexBuffer_ = buffer;
+    indexContent_ = MetalOriginalGeometryContent::forPayload(buffer);
+    ordinaryIndexContent_ = content ? std::optional{*content} : std::nullopt;
     indexFormat_ = format;
     indexBufferOffset_ = offsetBytes;
-    retainResourcePayload(retainedResourcePayloads_, retainedResourcePayloadIdentities_, buffer);
     return true;
 }
 
@@ -4406,6 +4507,9 @@ bool MetalRhiNativeCommandPayload::recordTessellationFactorBufferBind(
         diagnostics = "RHI-METAL-TESSELLATION-FACTOR-BUFFER-REQUIRES-PATCHLIST";
         return false;
     }
+    if (!retainResourcePayloads(
+            retainedResourcePayloads_, maxResourceOwners_, {buffer}, diagnostics))
+        return false;
     [encoder setTessellationFactorBuffer:native
                                   offset:static_cast<NSUInteger>(offsetBytes)
                           instanceStride:instanceStrideBytes];
@@ -4418,7 +4522,6 @@ bool MetalRhiNativeCommandPayload::recordTessellationFactorBufferBind(
     tessellationFactorBuffer_ = buffer;
     tessellationFactorBufferOffset_ = offsetBytes;
     tessellationFactorInstanceStrideBytes_ = instanceStrideBytes;
-    retainResourcePayload(retainedResourcePayloads_, retainedResourcePayloadIdentities_, buffer);
     return true;
 }
 
@@ -4884,6 +4987,8 @@ bool MetalRhiNativeCommandPayload::encodeOrdinaryPreparedRenderPass(
     vertexStreams_ = {};
     ordinaryVertexBindings_ = {};
     indexBuffer_.reset();
+    indexContent_.reset();
+    ordinaryIndexContent_.reset();
     tessellationFactorBuffer_.reset();
     stats_->nativeRenderEncoderCreated = true;
     ++stats_->nativeViewportSetCount;
@@ -4929,8 +5034,8 @@ bool MetalRhiNativeCommandPayload::recordOrdinaryPreparedWriteDependency(
     }
     const auto state = setMetalRhiBufferStateForBarrier(
         *write->buffer_, write->dependency(), ordinaryWriteStates_.get());
-    if (!state.success) {
-        diagnostic = state.diagnostics;
+    if (!state.ok()) {
+        diagnostic = state.status().diagnosticIdView();
         poisonRecording(diagnostic);
         return false;
     }
@@ -5195,7 +5300,7 @@ bool MetalRhiNativeCommandPayload::validateOrdinaryGraphicsFixed(
         if (!validateOrdinaryGraphicsBinding(binding, diagnostic, write))
             return false;
     }
-    const auto complete = ordinaryGraphicsDescriptors_.validateComplete(
+    const auto complete = ordinaryGraphicsDescriptors_.validateForExecution(
         ordinaryGraphicsContract_->provider()->consumption(),
         renderPipeline_->preparedGraphicsStages);
     if (!complete.success) {
@@ -5794,7 +5899,7 @@ bool MetalRhiNativeCommandPayload::recordDescriptorSetBindContents(std::uint32_t
     std::uint32_t dynamicOffsetCount,
     core::pmr::String& diagnostics,
     bool originalSynchronous)
-{
+try {
     if (!retentionRecordingAllows(false, diagnostics))
         return false;
     if (!originalSynchronous && descriptorSet
@@ -5902,27 +6007,23 @@ bool MetalRhiNativeCommandPayload::recordDescriptorSetBindContents(std::uint32_t
         MetalRhiPreparedArgumentEncoding encoding;
     };
 
-    core::pmr::Vector<PreparedDescriptorArrayEncoding> preparedEncodings{
-        &core::defaultCpuMemoryResource()};
-    if (descriptorSet->bindings.size() > std::numeric_limits<std::size_t>::max() / 2u) {
-        diagnostics = "RHI-METAL-DESCRIPTOR-BINDING-COUNT-OVERFLOW";
-        return false;
-    }
+    // Every active argument root occupies a Metal buffer slot in its stage.
+    // Graphics has vertex+fragment; compute needs only one of those capacities.
+    std::array<PreparedDescriptorArrayEncoding, 2u * rhi::semantics::metalBufferBindingSlotCount>
+        preparedEncodings{};
+    std::size_t preparedCount = 0u;
     const auto findCachedArgumentBuffer = [&](const MetalRhiNativeArgumentBindingPayload& first,
-                                              const MetalRhiNativeArgumentBufferSlot& mapped,
                                               rhi::ShaderStage stage) {
         return std::find_if(cachedArgumentBuffers_.begin(),
             cachedArgumentBuffers_.end(),
             [&](const CachedArgumentBuffer& candidate) {
                 const auto* cachedSnapshot =
-                    static_cast<const MetalRhiNativeDescriptorGroupPayload*>(
-                        candidate.descriptorSnapshot.get());
+                    std::get_if<std::shared_ptr<const MetalRhiNativeDescriptorGroupPayload>>(
+                        &candidate.descriptorSnapshot);
                 return dynamicOffsetCount == 0u && cachedSnapshot
-                    && candidate.pipeline.get() == pipeline.get()
-                    && sameDescriptorGroupSnapshot(*cachedSnapshot, *descriptorSet)
-                    && candidate.set == set && candidate.binding == first.binding
-                    && candidate.argumentBufferSlot == mapped.argumentBufferSlot
-                    && candidate.stage == stage;
+                    && candidate.pipeline.get() == pipeline.get() && candidate.set == set
+                    && candidate.binding == first.binding && candidate.stage == stage
+                    && sameDescriptorGroupSnapshot(**cachedSnapshot, *descriptorSet);
             });
     };
     const auto bindArgumentBuffer = [&](id<MTLBuffer> argumentBuffer,
@@ -5936,20 +6037,7 @@ bool MetalRhiNativeCommandPayload::recordDescriptorSetBindContents(std::uint32_t
             [computeEncoder setBuffer:argumentBuffer offset:0u atIndex:argumentBufferSlot];
         }
     };
-    const auto cleanupPrepared = [&] {
-        for (auto& prepared : preparedEncodings) {
-            if (prepared.encoding.encoder != nil) {
-                [prepared.encoding.encoder release];
-                prepared.encoding.encoder = nil;
-            }
-            if (prepared.encoding.argumentBuffer != nil) {
-                [prepared.encoding.argumentBuffer release];
-                prepared.encoding.argumentBuffer = nil;
-            }
-        }
-    };
     const auto fail = [&](const char* message) {
-        cleanupPrepared();
         diagnostics = message;
         return false;
     };
@@ -5958,8 +6046,9 @@ bool MetalRhiNativeCommandPayload::recordDescriptorSetBindContents(std::uint32_t
         if (first.type == rhi::DescriptorType::InputAttachment) {
             return fail("RHI-METAL-FRAMEBUFFER-FETCH-ARRAY-UNSUPPORTED");
         }
-        if (mapped.argumentBufferSlot >= 31u || mapped.argumentIndex == UINT32_MAX
-            || mapped.capacity != first.arrayCount || first.arrayCount == 0u
+        if (mapped.argumentBufferSlot >= rhi::semantics::metalBufferBindingSlotCount
+            || mapped.argumentIndex == UINT32_MAX || mapped.capacity != first.arrayCount
+            || first.arrayCount == 0u
             || first.arrayCount - 1u > UINT32_MAX - mapped.argumentIndex) {
             return fail("RHI-METAL-DESCRIPTOR-ARRAY-ARGUMENT-MAPPING-INVALID");
         }
@@ -6007,55 +6096,63 @@ bool MetalRhiNativeCommandPayload::recordDescriptorSetBindContents(std::uint32_t
                 break;
             }
         }
-        const auto prepareStage = [&](id<MTLFunction> function, rhi::ShaderStage stage) {
+        const auto selectStage = [&](rhi::ShaderStage stage) {
             if (!hasStage(pipeline->nativeBindingStages.stages(
                               rhi::DescriptorType::UniformBuffer, mapped.argumentBufferSlot)
                         & stages,
                     stage))
                 return true;
-            if (findCachedArgumentBuffer(first, mapped, stage) != cachedArgumentBuffers_.end())
+            if (findCachedArgumentBuffer(first, stage) != cachedArgumentBuffers_.end())
                 return true;
-            preparedEncodings.push_back({&first, &mapped, {}});
-            if (!prepareArgumentEncoding(function,
-                    mapped.argumentBufferSlot,
-                    stage,
-                    preparedEncodings.back().encoding,
-                    diagnostics)) {
-                cleanupPrepared();
-                return false;
-            }
+            if (preparedCount == preparedEncodings.size())
+                return fail("RHI-METAL-DESCRIPTOR-BINDING-COUNT-OVERFLOW");
+            auto& prepared = preparedEncodings[preparedCount];
+            prepared.first = &first;
+            prepared.mapped = &mapped;
+            prepared.encoding.stage = stage;
+            ++preparedCount;
             return true;
         };
         if (renderEncoder != nil) {
-            return prepareStage(reinterpret_cast<id<MTLFunction>>(pipeline->vertexFunction.get()),
-                       rhi::ShaderStage::Vertex)
-                && prepareStage(reinterpret_cast<id<MTLFunction>>(pipeline->fragmentFunction.get()),
-                    rhi::ShaderStage::Fragment);
+            return selectStage(rhi::ShaderStage::Vertex) && selectStage(rhi::ShaderStage::Fragment);
         }
-        return prepareStage(reinterpret_cast<id<MTLFunction>>(pipeline->computeFunction.get()),
-            rhi::ShaderStage::Compute);
+        return selectStage(rhi::ShaderStage::Compute);
     };
+
+    // Vertex, fragment and compute have independent physical slot banks;
+    // argument-buffer roots occupy the same buffer banks as direct buffers.
+    // The existing slot domains bound the
+    // approved mapping domain. Keep same-call mapping results on the stack;
+    // no allocation, persistent cache or additional resource authority.
+    struct ResolvedDescriptorBinding {
+        const MetalRhiNativeArgumentBindingPayload* binding = nullptr;
+        const MetalRhiNativeBindingSlot* direct = nullptr;
+        const MetalRhiNativeArgumentBufferSlot* array = nullptr;
+    };
+
+    constexpr auto mappingCapacity = 3u
+        * (rhi::semantics::metalBufferBindingSlotCount
+            + rhi::semantics::metalTextureBindingSlotCount
+            + rhi::semantics::metalSamplerBindingSlotCount);
+    std::array<ResolvedDescriptorBinding, mappingCapacity> resolvedBindings{};
+    std::size_t resolvedCount = 0u;
     for (const auto& binding : descriptorSet->bindings) {
         if (binding.arrayCount > 1u) {
             if (binding.arrayElement != 0u)
                 continue;
-            const auto mapped = std::find_if(pipeline->metalArgumentBuffer.begin(),
-                pipeline->metalArgumentBuffer.end(),
-                [&](const auto& candidate) {
-                    return candidate.set == set && candidate.binding == binding.binding
-                        && candidate.active && candidate.type == binding.type
-                        && candidate.capacity == binding.arrayCount;
-                });
-            const auto mappedCount = std::count_if(pipeline->metalArgumentBuffer.begin(),
-                pipeline->metalArgumentBuffer.end(),
-                [&](const auto& candidate) {
-                    return candidate.set == set && candidate.binding == binding.binding
-                        && candidate.active && candidate.type == binding.type
-                        && candidate.capacity == binding.arrayCount;
-                });
-            if (mapped == pipeline->metalArgumentBuffer.end() || mappedCount != 1u) {
+            const MetalRhiNativeArgumentBufferSlot* mapped = nullptr;
+            std::size_t mappedCount = 0u;
+            for (const auto& candidate : pipeline->metalArgumentBuffer)
+                if (candidate.set == set && candidate.binding == binding.binding && candidate.active
+                    && candidate.type == binding.type && candidate.capacity == binding.arrayCount) {
+                    mapped = &candidate;
+                    ++mappedCount;
+                }
+            if (mappedCount != 1u)
                 return fail("RHI-METAL-DESCRIPTOR-ARRAY-MISSING-ARGUMENT-MAPPING");
-            }
+            if (resolvedCount == resolvedBindings.size())
+                return fail("RHI-METAL-DESCRIPTOR-BINDING-CAPACITY");
+            resolvedBindings[resolvedCount++] = {&binding, nullptr, mapped};
             if (!preflightArray(binding, *mapped))
                 return false;
             continue;
@@ -6091,6 +6188,9 @@ bool MetalRhiNativeCommandPayload::recordDescriptorSetBindContents(std::uint32_t
             || !rhi::semantics::validMetalDirectBindingSlot(binding.type, physical->metalSlot)) {
             return fail("RHI-METAL-DESCRIPTOR-MISSING-PHYSICAL-BINDING");
         }
+        if (resolvedCount == resolvedBindings.size())
+            return fail("RHI-METAL-DESCRIPTOR-BINDING-CAPACITY");
+        resolvedBindings[resolvedCount++] = {&binding, &*physical, nullptr};
         switch (binding.argumentKind) {
         case MetalRhiArgumentKind::Buffer: {
             const auto buffer = nativeBuffer(binding.buffer);
@@ -6134,6 +6234,48 @@ bool MetalRhiNativeCommandPayload::recordDescriptorSetBindContents(std::uint32_t
             break;
         }
     }
+    const auto cacheCount = (dynamicOffsetCount ? 0u : preparedCount);
+    if (!maxResourceOwners_) {
+        if (cacheCount > cachedArgumentBuffers_.max_size() - cachedArgumentBuffers_.size())
+            return fail("RHI-RECORDING-CPU-ALLOCATION");
+        cachedArgumentBuffers_.reserve(cachedArgumentBuffers_.size() + cacheCount);
+    }
+    const auto bindingCount = descriptorSet->bindings.size();
+    std::uint64_t preparedStorageBytes = 0u;
+    const auto remainingStorageBytes =
+        maxDescriptorStorageBytes_.value_or(UINT64_MAX) - descriptorStorageBytes_;
+    if (!retainResourceProjection(
+            retainedResourcePayloads_,
+            maxResourceOwners_,
+            bindingCount + preparedCount,
+            [&](std::size_t index) -> std::optional<std::array<std::shared_ptr<void>, 3u>> {
+                if (index >= bindingCount) {
+                    if (index == bindingCount && maxResourceOwners_
+                        && preparedCount > *maxResourceOwners_ - retainedResourcePayloads_.size()) {
+                        diagnostics = "RHI-RECORDING-RESOURCE-OWNER-CAPACITY";
+                        return std::nullopt;
+                    }
+                    auto& prepared = preparedEncodings[index - bindingCount];
+                    if (!prepareArgumentEncoding(*pipeline,
+                            prepared.mapped->argumentBufferSlot,
+                            prepared.encoding.stage,
+                            remainingStorageBytes - preparedStorageBytes,
+                            prepared.encoding,
+                            diagnostics))
+                        return std::nullopt;
+                    preparedStorageBytes += prepared.encoding.storageBytes;
+                    return std::array<std::shared_ptr<void>, 3u>{
+                        prepared.encoding.argumentBuffer, {}, {}};
+                }
+                const auto& binding = descriptorSet->bindings[index];
+                return std::array<std::shared_ptr<void>, 3u>{
+                    binding.buffer, binding.textureView, binding.sampler};
+            },
+            diagnostics)) {
+        return false;
+    }
+    descriptorStorageBytes_ += preparedStorageBytes;
+    stats_->nativeArgumentBufferAllocatedBytes = descriptorStorageBytes_;
     auto encodeDescriptorArray = [&](const MetalRhiNativeArgumentBufferSlot& mapped,
                                      const MetalRhiNativeArgumentBindingPayload& first,
                                      rhi::ShaderStage stage) {
@@ -6176,7 +6318,7 @@ bool MetalRhiNativeCommandPayload::recordDescriptorSetBindContents(std::uint32_t
                 [computeEncoder useResource:resource usage:usage];
             }
         }
-        const auto cached = findCachedArgumentBuffer(first, mapped, stage);
+        const auto cached = findCachedArgumentBuffer(first, stage);
         if (cached != cachedArgumentBuffers_.end()) {
             bindArgumentBuffer(reinterpret_cast<id<MTLBuffer>>(cached->argumentBuffer.get()),
                 mapped.argumentBufferSlot,
@@ -6184,13 +6326,15 @@ bool MetalRhiNativeCommandPayload::recordDescriptorSetBindContents(std::uint32_t
             ++stats_->nativeArgumentBufferReuseCount;
             return;
         }
-        auto& preparedEncoding = *std::find_if(
-            preparedEncodings.begin(), preparedEncodings.end(), [&](const auto& candidate) {
-                return candidate.first == &first && candidate.mapped == &mapped
-                    && candidate.encoding.stage == stage;
+        auto& preparedEncoding = *std::find_if(preparedEncodings.begin(),
+            preparedEncodings.begin() + preparedCount,
+            [&](const auto& candidate) {
+                return candidate.first == &first && candidate.encoding.stage == stage;
             });
-        id<MTLArgumentEncoder> encoder = preparedEncoding.encoding.encoder;
-        id<MTLBuffer> argumentBuffer = preparedEncoding.encoding.argumentBuffer;
+        const auto encoder =
+            reinterpret_cast<id<MTLArgumentEncoder>>(preparedEncoding.encoding.encoder.get());
+        const auto argumentBuffer =
+            reinterpret_cast<id<MTLBuffer>>(preparedEncoding.encoding.argumentBuffer.get());
         [encoder setArgumentBuffer:argumentBuffer offset:0u];
         for (std::uint32_t arrayElement = 0; arrayElement < first.arrayCount; ++arrayElement) {
             const auto* element = findArrayElement(first.binding, arrayElement);
@@ -6219,57 +6363,27 @@ bool MetalRhiNativeCommandPayload::recordDescriptorSetBindContents(std::uint32_t
             }
             }
         }
-        const auto retained = retainNativeObject(argumentBuffer);
-        retainedArgumentBuffers_.push_back(retained);
+        const auto& retained = preparedEncoding.encoding.argumentBuffer;
         if (dynamicOffsetCount == 0u) {
-            cachedArgumentBuffers_.push_back({pipeline,
-                descriptorSet,
-                retained,
-                set,
-                first.binding,
-                mapped.argumentBufferSlot,
-                stage});
+            cachedArgumentBuffers_.push_back(
+                {pipeline, descriptorSet, retained, set, first.binding, stage});
         }
         ++stats_->nativeArgumentBufferAllocationCount;
         bindArgumentBuffer(argumentBuffer, mapped.argumentBufferSlot, stage);
-        // retainNativeObject takes ownership of the +1 returned by
-        // newBufferWithLength; keep that ownership in retainedArgumentBuffers_.
-        [encoder release];
-        preparedEncoding.encoding.encoder = nil;
-        preparedEncoding.encoding.argumentBuffer = nil;
     };
-    for (const auto& binding : descriptorSet->bindings) {
-        if (binding.arrayCount > 1u) {
-            if (binding.arrayElement != 0u) {
-                continue;
-            }
-            const auto mapped = std::find_if(pipeline->metalArgumentBuffer.begin(),
-                pipeline->metalArgumentBuffer.end(),
-                [&](const auto& candidate) {
-                    return candidate.set == set && candidate.binding == binding.binding
-                        && candidate.active && candidate.type == binding.type
-                        && candidate.capacity == binding.arrayCount;
-                });
+    for (std::size_t index = 0u; index < resolvedCount; ++index) {
+        const auto& resolved = resolvedBindings[index];
+        const auto& binding = *resolved.binding;
+        if (resolved.array) {
             if (renderEncoder != nil) {
-                encodeDescriptorArray(*mapped, binding, rhi::ShaderStage::Vertex);
-                encodeDescriptorArray(*mapped, binding, rhi::ShaderStage::Fragment);
+                encodeDescriptorArray(*resolved.array, binding, rhi::ShaderStage::Vertex);
+                encodeDescriptorArray(*resolved.array, binding, rhi::ShaderStage::Fragment);
             } else {
-                encodeDescriptorArray(*mapped, binding, rhi::ShaderStage::Compute);
+                encodeDescriptorArray(*resolved.array, binding, rhi::ShaderStage::Compute);
             }
             continue;
         }
-        if (binding.type == rhi::DescriptorType::InputAttachment) {
-            // Framebuffer fetch is a fragment input produced by the active
-            // render attachment. It is deliberately not rebound as a sampled
-            // texture; doing so would violate the native lowering contract.
-            continue;
-        }
-        const auto physical = std::find_if(pipeline->metalBindingSpace.begin(),
-            pipeline->metalBindingSpace.end(),
-            [&](const MetalRhiNativeBindingSlot& candidate) {
-                return candidate.set == set && candidate.binding == binding.binding
-                    && candidate.active;
-            });
+        const auto* physical = resolved.direct;
         const auto metalSlot = physical->metalSlot;
         switch (binding.argumentKind) {
         case MetalRhiArgumentKind::Buffer: {
@@ -6323,23 +6437,21 @@ bool MetalRhiNativeCommandPayload::recordDescriptorSetBindContents(std::uint32_t
         }
         }
     }
-    for (const auto& binding : descriptorSet->bindings) {
-        retainResourcePayload(
-            retainedResourcePayloads_, retainedResourcePayloadIdentities_, binding.buffer);
-        retainResourcePayload(
-            retainedResourcePayloads_, retainedResourcePayloadIdentities_, binding.textureView);
-        retainResourcePayload(
-            retainedResourcePayloads_, retainedResourcePayloadIdentities_, binding.sampler);
-    }
     stats_->nativeDescriptorArgumentBound = true;
     return true;
+} catch (const std::bad_alloc&) {
+    diagnostics = "RHI-RECORDING-CPU-ALLOCATION";
+    return false;
+} catch (const std::length_error&) {
+    diagnostics = "RHI-RECORDING-CPU-ALLOCATION";
+    return false;
 }
 
 bool MetalRhiNativeCommandPayload::recordDescriptorTableBind(std::uint32_t set,
     const std::shared_ptr<MetalRhiNativeDescriptorTablePayload>& descriptorTable,
     rhi::ShaderStage stages,
     std::pmr::string& diagnostics)
-{
+try {
     if (!retentionRecordingAllows(false, diagnostics))
         return false;
     if (activeGraphicsBinding_) {
@@ -6393,9 +6505,9 @@ bool MetalRhiNativeCommandPayload::recordDescriptorTableBind(std::uint32_t set,
         diagnostics = "RHI-METAL-DESCRIPTOR-TABLE-AMBIGUOUS-ARGUMENT-BUFFER-MAPPING";
         return false;
     }
-    if (mapped->argumentBufferSlot >= 31u || mapped->argumentIndex == UINT32_MAX
-        || mapped->capacity != descriptorTable->desc.capacity || mapped->capacity == 0u
-        || mapped->capacity - 1u > UINT32_MAX - mapped->argumentIndex) {
+    if (mapped->argumentBufferSlot >= rhi::semantics::metalBufferBindingSlotCount
+        || mapped->argumentIndex == UINT32_MAX || mapped->capacity != descriptorTable->desc.capacity
+        || mapped->capacity == 0u || mapped->capacity - 1u > UINT32_MAX - mapped->argumentIndex) {
         diagnostics = "RHI-METAL-DESCRIPTOR-TABLE-ARGUMENT-MAPPING-INVALID";
         return false;
     }
@@ -6471,23 +6583,22 @@ bool MetalRhiNativeCommandPayload::recordDescriptorTableBind(std::uint32_t set,
         }
     }
 
-    // Prepare every encoder and argument buffer before touching a native
-    // encoder. The commit phase below has no expected failure points after
-    // this validation, so a rejected table cannot leave partial bindings.
-    core::pmr::Vector<MetalRhiPreparedArgumentEncoding> preparedEncodings{
-        &core::defaultCpuMemoryResource()};
+    // Select uncached encodings first. Resource and argument owner admission
+    // precedes native preparation; all preparation precedes binding commit.
+    // One table can prepare vertex+fragment encodings or one compute encoding.
+    std::array<MetalRhiPreparedArgumentEncoding, 2u> preparedEncodings{};
+    std::size_t preparedCount = 0u;
     const auto findCachedArgumentBuffer = [&](rhi::ShaderStage stage) {
         return std::find_if(cachedArgumentBuffers_.begin(),
             cachedArgumentBuffers_.end(),
             [&](const CachedArgumentBuffer& candidate) {
                 const auto* cachedSnapshot =
-                    static_cast<const MetalRhiNativeDescriptorTablePayload*>(
-                        candidate.descriptorSnapshot.get());
+                    std::get_if<std::shared_ptr<const MetalRhiNativeDescriptorTablePayload>>(
+                        &candidate.descriptorSnapshot);
                 return cachedSnapshot && candidate.pipeline.get() == pipeline.get()
-                    && sameDescriptorTableSnapshot(*cachedSnapshot, *descriptorTable)
                     && candidate.set == set && candidate.binding == mapped->binding
-                    && candidate.argumentBufferSlot == mapped->argumentBufferSlot
-                    && candidate.stage == stage;
+                    && candidate.stage == stage
+                    && sameDescriptorTableSnapshot(**cachedSnapshot, *descriptorTable);
             });
     };
     const auto bindArgumentBuffer = [&](id<MTLBuffer> argumentBuffer, rhi::ShaderStage stage) {
@@ -6504,46 +6615,68 @@ bool MetalRhiNativeCommandPayload::recordDescriptorTableBind(std::uint32_t set,
         }
     };
     const auto fail = [&](const char* message) {
-        releasePreparedArgumentEncodings(preparedEncodings);
         diagnostics = message;
         return false;
     };
-    const auto prepareForFunction = [&](id<MTLFunction> function, rhi::ShaderStage stage) -> bool {
-        if (!hasStage(pipeline->nativeBindingStages.stages(
-                          rhi::DescriptorType::UniformBuffer, mapped->argumentBufferSlot)
-                    & stages,
-                stage))
-            return true;
+    const auto argumentStages = pipeline->nativeBindingStages.stages(
+                                    rhi::DescriptorType::UniformBuffer, mapped->argumentBufferSlot)
+        & effectiveStages;
+    const auto selectStage = [&](rhi::ShaderStage stage) {
+        if (!hasStage(argumentStages, stage))
+            return;
         if (findCachedArgumentBuffer(stage) != cachedArgumentBuffers_.end())
-            return true;
-        preparedEncodings.push_back({});
-        if (!prepareArgumentEncoding(function,
-                mapped->argumentBufferSlot,
-                stage,
-                preparedEncodings.back(),
-                diagnostics)) {
-            releasePreparedArgumentEncodings(preparedEncodings);
-            return false;
-        }
-        return true;
+            return;
+        preparedEncodings[preparedCount++].stage = stage;
     };
     if (renderEncoder != nil) {
-        if (!prepareForFunction(reinterpret_cast<id<MTLFunction>>(pipeline->vertexFunction.get()),
-                rhi::ShaderStage::Vertex)
-            || !prepareForFunction(
-                reinterpret_cast<id<MTLFunction>>(pipeline->fragmentFunction.get()),
-                rhi::ShaderStage::Fragment)) {
-            releasePreparedArgumentEncodings(preparedEncodings);
-            return false;
-        }
-    } else if (!prepareForFunction(
-                   reinterpret_cast<id<MTLFunction>>(pipeline->computeFunction.get()),
-                   rhi::ShaderStage::Compute)) {
-        releasePreparedArgumentEncodings(preparedEncodings);
+        selectStage(rhi::ShaderStage::Vertex);
+        selectStage(rhi::ShaderStage::Fragment);
+    } else {
+        selectStage(rhi::ShaderStage::Compute);
+    }
+    const auto cacheCount = preparedCount;
+    if (!maxResourceOwners_) {
+        if (cacheCount > cachedArgumentBuffers_.max_size() - cachedArgumentBuffers_.size())
+            return fail("RHI-RECORDING-CPU-ALLOCATION");
+        cachedArgumentBuffers_.reserve(cachedArgumentBuffers_.size() + cacheCount);
+    }
+    const auto entryCount = descriptorTable->entries.size();
+    std::uint64_t preparedStorageBytes = 0u;
+    const auto remainingStorageBytes =
+        maxDescriptorStorageBytes_.value_or(UINT64_MAX) - descriptorStorageBytes_;
+    if (!retainResourceProjection(
+            retainedResourcePayloads_,
+            maxResourceOwners_,
+            entryCount + preparedCount,
+            [&](std::size_t index) -> std::optional<std::array<std::shared_ptr<void>, 3u>> {
+                if (index >= entryCount) {
+                    if (index == entryCount && maxResourceOwners_
+                        && preparedCount > *maxResourceOwners_ - retainedResourcePayloads_.size()) {
+                        diagnostics = "RHI-RECORDING-RESOURCE-OWNER-CAPACITY";
+                        return std::nullopt;
+                    }
+                    auto& prepared = preparedEncodings[index - entryCount];
+                    if (!prepareArgumentEncoding(*pipeline,
+                            mapped->argumentBufferSlot,
+                            prepared.stage,
+                            remainingStorageBytes - preparedStorageBytes,
+                            prepared,
+                            diagnostics))
+                        return std::nullopt;
+                    preparedStorageBytes += prepared.storageBytes;
+                    return std::array<std::shared_ptr<void>, 3u>{prepared.argumentBuffer, {}, {}};
+                }
+                const auto& entry = descriptorTable->entries[index];
+                return std::array<std::shared_ptr<void>, 3u>{
+                    entry.buffer, entry.textureView, entry.sampler};
+            },
+            diagnostics)) {
         return false;
     }
+    descriptorStorageBytes_ += preparedStorageBytes;
+    stats_->nativeArgumentBufferAllocatedBytes = descriptorStorageBytes_;
     auto encodeForFunction = [&](rhi::ShaderStage stage) {
-        if (!hasStage(effectiveStages, stage))
+        if (!hasStage(argumentStages, stage))
             return;
         for (const auto& entry : descriptorTable->entries) {
             id<MTLResource> resource = nil;
@@ -6582,12 +6715,13 @@ bool MetalRhiNativeCommandPayload::recordDescriptorTableBind(std::uint32_t set,
             ++stats_->nativeArgumentBufferReuseCount;
             return;
         }
-        auto prepared = std::find_if(
-            preparedEncodings.begin(), preparedEncodings.end(), [&](const auto& candidate) {
+        auto prepared = std::find_if(preparedEncodings.begin(),
+            preparedEncodings.begin() + preparedCount,
+            [&](const auto& candidate) {
                 return candidate.stage == stage;
             });
-        id<MTLArgumentEncoder> encoder = prepared->encoder;
-        id<MTLBuffer> argumentBuffer = prepared->argumentBuffer;
+        const auto encoder = reinterpret_cast<id<MTLArgumentEncoder>>(prepared->encoder.get());
+        const auto argumentBuffer = reinterpret_cast<id<MTLBuffer>>(prepared->argumentBuffer.get());
         [encoder setArgumentBuffer:argumentBuffer offset:0u];
         for (const auto& entry : descriptorTable->entries) {
             const auto index = mapped->argumentIndex + entry.index;
@@ -6603,22 +6737,11 @@ bool MetalRhiNativeCommandPayload::recordDescriptorTableBind(std::uint32_t set,
                 break;
             }
         }
-        const auto retained = retainNativeObject(argumentBuffer);
-        retainedArgumentBuffers_.push_back(retained);
-        cachedArgumentBuffers_.push_back({pipeline,
-            descriptorTable,
-            retained,
-            set,
-            mapped->binding,
-            mapped->argumentBufferSlot,
-            stage});
+        const auto& retained = prepared->argumentBuffer;
+        cachedArgumentBuffers_.push_back(
+            {pipeline, descriptorTable, retained, set, mapped->binding, stage});
         ++stats_->nativeArgumentBufferAllocationCount;
         bindArgumentBuffer(argumentBuffer, stage);
-        // retainNativeObject takes ownership of the +1 returned by
-        // newBufferWithLength; keep that ownership in retainedArgumentBuffers_.
-        [encoder release];
-        prepared->encoder = nil;
-        prepared->argumentBuffer = nil;
     };
 
     if (renderEncoder != nil) {
@@ -6627,16 +6750,14 @@ bool MetalRhiNativeCommandPayload::recordDescriptorTableBind(std::uint32_t set,
     } else {
         encodeForFunction(rhi::ShaderStage::Compute);
     }
-    for (const auto& entry : descriptorTable->entries) {
-        retainResourcePayload(
-            retainedResourcePayloads_, retainedResourcePayloadIdentities_, entry.buffer);
-        retainResourcePayload(
-            retainedResourcePayloads_, retainedResourcePayloadIdentities_, entry.textureView);
-        retainResourcePayload(
-            retainedResourcePayloads_, retainedResourcePayloadIdentities_, entry.sampler);
-    }
     stats_->nativeDescriptorArgumentBound = true;
     return true;
+} catch (const std::bad_alloc&) {
+    diagnostics = "RHI-RECORDING-CPU-ALLOCATION";
+    return false;
+} catch (const std::length_error&) {
+    diagnostics = "RHI-RECORDING-CPU-ALLOCATION";
+    return false;
 }
 
 bool MetalRhiNativeCommandPayload::recordPushConstants(rhi::ShaderStage stages,
@@ -7002,8 +7123,8 @@ bool MetalRhiNativeCommandPayload::recordCanonicalProducer(
         intent.destinationAccess = destAccess;
         const auto result =
             setMetalRhiBufferStateForBarrier(buffer, intent, canonicalProducerStates_.get());
-        if (!result.success) {
-            diagnostic = result.diagnostics;
+        if (!result.ok()) {
+            diagnostic = result.status().diagnosticIdView();
             poisonRecording(diagnostic);
             return false;
         }
@@ -7247,7 +7368,7 @@ bool MetalRhiNativeCommandPayload::recordClosedConsumer(
         intent.destinationStages = destinationStage;
         intent.destinationAccess = destinationAccess;
         const auto result = setMetalRhiBufferStateForBarrier(buffer, intent, root->states().get());
-        if (!result.success)
+        if (!result.ok())
             return fail("RHI-METAL-CLOSED-CONSUMER-STATE-TRANSITION");
         stats_->nativeResourceBarrierEncoded = true;
         return true;
@@ -7746,8 +7867,8 @@ bool MetalRhiNativeCommandPayload::recordProtectedIndirectExecution(
     // hazard ordering. The existing journal owns the L2 state transition.
     const auto state = setMetalRhiBufferStateForBarrier(
         *output.storage_.buffer, dependency, indirectOutputStates_.get());
-    if (!state.success) {
-        diagnostic = state.diagnostics;
+    if (!state.ok()) {
+        diagnostic = state.status().diagnosticIdView();
         poisonRecording(diagnostic);
         return false;
     }
@@ -7896,7 +8017,8 @@ bool MetalRhiNativeCommandPayload::recordDrawIndexed(std::uint32_t indexCount,
     std::uint32_t firstIndex,
     std::int32_t vertexOffset,
     std::uint32_t firstInstance,
-    std::pmr::string& diagnostics)
+    std::pmr::string& diagnostics,
+    rhi::CommandValidationMode validationMode)
 {
     if (!retentionRecordingAllows(false, diagnostics))
         return false;
@@ -7910,8 +8032,6 @@ bool MetalRhiNativeCommandPayload::recordDrawIndexed(std::uint32_t indexCount,
         diagnostics = "RHI-METAL-DRAW-INDEXED-EXECUTABLE-PAYLOAD-MISSING";
         return false;
     }
-    if (!validateVertexStreams(diagnostics))
-        return false;
     const std::uint64_t indexSize = indexFormat_ == rhi::IndexFormat::Uint16 ? 2u : 4u;
     if (firstIndex > (std::numeric_limits<std::uint64_t>::max() - indexBufferOffset_) / indexSize
         || indexCount > (std::numeric_limits<std::uint64_t>::max() - indexBufferOffset_
@@ -7926,6 +8046,47 @@ bool MetalRhiNativeCommandPayload::recordDrawIndexed(std::uint32_t indexCount,
         || indexBytes > indexBuffer.length - offset || instanceCount == 0) {
         diagnostics = "RHI-METAL-DRAW-INDEXED-ARGUMENTS-INVALID";
         return false;
+    }
+    rhi::IndexInputConsumptionContract::DrawRange fetch;
+    if (!renderPipeline_->vertexInputStreams.empty()) {
+        if (ordinaryIndexContent_) {
+            if (const auto* id = ordinaryIndexContent_->analyze(indexFormat_,
+                    indexBufferOffset_,
+                    firstIndex,
+                    indexCount,
+                    vertexOffset,
+                    fetch,
+                    validationMode)) {
+                diagnostics = id;
+                return false;
+            }
+        } else if (!indexContent_) {
+            diagnostics = "RHI-METAL-INDEX-CONTENT-SOURCE-MISSING";
+            return false;
+        } else if (const auto* id =
+                       MetalOriginalGeometryContent::analyzeInitializedIndices(indexContent_,
+                           indexContent_->originalLease(),
+                           indexFormat_,
+                           indexBufferOffset_,
+                           firstIndex,
+                           indexCount,
+                           vertexOffset,
+                           fetch)) {
+            diagnostics = id;
+            return false;
+        }
+    }
+    if (!validateVertexStreams(
+            diagnostics, fetch.vertexCount, fetch.firstVertex, instanceCount, firstInstance))
+        return false;
+    if (ordinaryIndexContent_) {
+        const auto* id = recordingRetention_
+            ? recordingRetention_->retainIndexContent(*ordinaryIndexContent_)
+            : "RHI-INDEX-CONTENT-RETENTION-MISSING";
+        if (id) {
+            diagnostics = id;
+            return false;
+        }
     }
     if (renderPipeline_->primitiveTopology == rhi::PrimitiveTopology::PatchList) {
         if (!@available(macOS 10.13, iOS 11.0, *)) {
@@ -7985,11 +8146,14 @@ bool MetalRhiNativeCommandPayload::recordDraw(std::uint32_t vertexCount,
         diagnostics = "RHI-METAL-DRAW-EXECUTABLE-PAYLOAD-MISSING";
         return false;
     }
-    if (recordingRetention_
+    if (recordingRetention_ && !recordingRetention_->indexContentOnly()
         && !validateOrdinaryGraphicsDraw(
             diagnostics, vertexCount, firstVertex, instanceCount, firstInstance))
         return false;
-    if (!validateVertexStreams(diagnostics))
+    // Prepared graphics already checks its authentic stream bindings/ranges.
+    if ((!recordingRetention_ || recordingRetention_->indexContentOnly())
+        && !validateVertexStreams(
+            diagnostics, vertexCount, firstVertex, instanceCount, firstInstance))
         return false;
     if (renderPipeline_->primitiveTopology == rhi::PrimitiveTopology::PatchList) {
         if (!@available(macOS 10.13, iOS 11.0, *)) {
@@ -8088,6 +8252,10 @@ bool MetalRhiNativeCommandPayload::recordDrawIndexedIndirect(
         diagnostics = "RHI-METAL-PATCH-INDIRECT-DRAW-LOWERING-UNAVAILABLE";
         return false;
     }
+    // Complete ownership preparation before the first irreversible draw.
+    if (!retainResourcePayloads(
+            retainedResourcePayloads_, maxResourceOwners_, {indirectBuffer}, diagnostics))
+        return false;
     for (std::uint32_t drawIndex = 0; drawIndex < drawCount; ++drawIndex) {
         const auto offset = indirectOffset + static_cast<std::uint64_t>(drawIndex) * stride;
         [encoder drawIndexedPrimitives:static_cast<MTLPrimitiveType>(renderPipeline_->primitiveType)
@@ -8097,39 +8265,7 @@ bool MetalRhiNativeCommandPayload::recordDrawIndexedIndirect(
                         indirectBuffer:indirect
                   indirectBufferOffset:static_cast<NSUInteger>(offset)];
     }
-    retainResourcePayload(
-        retainedResourcePayloads_, retainedResourcePayloadIdentities_, indirectBuffer);
     stats_->nativeIndexedDrawEncoded = true;
-    return true;
-}
-
-bool MetalRhiNativeCommandPayload::recordGpuCountedIndirectCountBuffer(
-    const std::shared_ptr<MetalRhiNativeBufferPayload>& countBuffer,
-    std::uint64_t countOffset,
-    std::pmr::string& diagnostics)
-{
-    if (!retentionRecordingAllows(false, diagnostics))
-        return false;
-    auto* encoder = reinterpret_cast<id<MTLRenderCommandEncoder>>(nativeRenderEncoder_.get());
-    id<MTLBuffer> count = nativeBuffer(countBuffer);
-    if (encoder == nil || count == nil || renderPipeline_ == nullptr
-        || renderPipeline_->metalGpuCountedIndirectCountBufferIndex >= 31u
-        || !commandDeviceMatches(
-            nativeDevice_, countBuffer ? countBuffer->resource.nativeDevice : nullptr)
-        || renderPipeline_->metalGpuCountedIndirectContractVersion
-            != rhi::kMetalGpuCountedIndirectContractVersion
-        || renderPipeline_->metalGpuCountedIndirectStatus != "Available"
-        || !renderPipeline_->metalGpuCountedIndirectUsesDrawId
-        || !renderPipeline_->metalGpuCountedIndirectMasksOutOfRange || countOffset > count.length
-        || count.length - countOffset < sizeof(std::uint32_t) || !fitsNSUInteger(countOffset)) {
-        diagnostics = "RHI-METAL-GPU-COUNTED-INDIRECT-MASK-ABI-MISSING";
-        return false;
-    }
-    [encoder setVertexBuffer:count
-                      offset:static_cast<NSUInteger>(countOffset)
-                     atIndex:renderPipeline_->metalGpuCountedIndirectCountBufferIndex];
-    retainResourcePayload(
-        retainedResourcePayloads_, retainedResourcePayloadIdentities_, countBuffer);
     return true;
 }
 
@@ -8188,21 +8324,25 @@ bool MetalRhiNativeCommandPayload::recordDrawIndexedIndirectCount(
         return false;
     }
     id<MTLBuffer> indexBuffer = nativeBuffer(indexBuffer_);
-    for (std::uint32_t drawIndex = 0u; drawIndex < maxDrawCount; ++drawIndex) {
-        const auto offset = argsOffset + static_cast<std::uint64_t>(drawIndex) * stride;
-        if (!fitsNSUInteger(offset)) {
-            diagnostics = "RHI-METAL-DRAW-INDEXED-INDIRECT-COUNT-OFFSET-OVERFLOW";
-            return false;
-        }
-    }
-    // Bind the reflected count-mask input only after every validation that
-    // precedes the native draw loop has succeeded. This keeps a failed
-    // counted-indirect command from leaving native vertex state behind.
-    if (!recordGpuCountedIndirectCountBuffer(countBuffer, countOffset, diagnostics)) {
+    // Positive stride and the checked complete extent make the last address
+    // the largest. There is no need to scan every address before recording.
+    const auto lastOffset = argsOffset + static_cast<std::uint64_t>(maxDrawCount - 1u) * stride;
+    if (!fitsNSUInteger(lastOffset)) {
+        diagnostics = "RHI-METAL-DRAW-INDEXED-INDIRECT-COUNT-OFFSET-OVERFLOW";
         return false;
     }
-    retainResourcePayload(
-        retainedResourcePayloads_, retainedResourcePayloadIdentities_, argsBuffer);
+    if (!fitsNSUInteger(countOffset)) {
+        diagnostics = "RHI-METAL-GPU-COUNTED-INDIRECT-MASK-ABI-MISSING";
+        return false;
+    }
+    // Retain both inputs before changing native state. The count-mask ABI and
+    // device have already been checked by this operation's admission above.
+    if (!retainResourcePayloads(
+            retainedResourcePayloads_, maxResourceOwners_, {argsBuffer, countBuffer}, diagnostics))
+        return false;
+    [encoder setVertexBuffer:count
+                      offset:static_cast<NSUInteger>(countOffset)
+                     atIndex:renderPipeline_->metalGpuCountedIndirectCountBufferIndex];
     for (std::uint32_t drawIndex = 0u; drawIndex < maxDrawCount; ++drawIndex) {
         const auto offset = argsOffset + static_cast<std::uint64_t>(drawIndex) * stride;
         [encoder drawIndexedPrimitives:static_cast<MTLPrimitiveType>(renderPipeline_->primitiveType)
@@ -8323,7 +8463,9 @@ bool MetalRhiNativeCommandPayload::executeSecondary(
     // The consuming command buffer owns the ICB and every resource retained
     // by it until GPU completion. The caller may release the secondary
     // command object immediately after recording this execute operation.
-    retainResourcePayload(retainedResourcePayloads_, retainedResourcePayloadIdentities_, secondary);
+    if (!retainResourcePayloads(
+            retainedResourcePayloads_, maxResourceOwners_, {secondary}, diagnostics))
+        return false;
     return executeMetalRhiNativeSecondary(nativeRenderEncoder_, secondary, diagnostics);
 }
 
@@ -8358,7 +8500,9 @@ bool MetalRhiNativeCommandPayload::executeSecondaryCommand(
             secondary->maxTessellationInstanceCount, diagnostics)) {
         return false;
     }
-    retainResourcePayload(retainedResourcePayloads_, retainedResourcePayloadIdentities_, secondary);
+    if (!retainResourcePayloads(
+            retainedResourcePayloads_, maxResourceOwners_, {secondary}, diagnostics))
+        return false;
     return executeMetalRhiNativeSecondaryCommand(
         nativeRenderEncoder_, secondary, commandIndex, diagnostics);
 }
@@ -8455,6 +8599,8 @@ bool MetalRhiNativeCommandPayload::recordRenderPassEnd(std::pmr::string& diagnos
     vertexStreams_ = {};
     ordinaryVertexBindings_ = {};
     indexBuffer_.reset();
+    indexContent_.reset();
+    ordinaryIndexContent_.reset();
     indexFormat_ = rhi::IndexFormat::Uint32;
     indexBufferOffset_ = 0u;
     tessellationFactorBuffer_.reset();
@@ -8558,7 +8704,7 @@ bool MetalRhiNativeCommandPayload::beginPreparedNativeComputePass(
         }
         try {
             std::optional<core::CpuMemoryQuotaScope> quotaScope;
-            if (recordingRetention_)
+            if (recordingRetention_ && !recordingRetention_->indexContentOnly())
                 quotaScope.emplace(recordingRetention_->quota());
             if (slot) {
                 [encoder retain];
@@ -8596,8 +8742,10 @@ bool MetalRhiNativeCommandPayload::recordComputePipelineBind(
         diagnostics = "RHI-METAL-COMPUTE-PIPELINE-EXECUTABLE-PAYLOAD-MISSING";
         return false;
     }
+    if (!retainResourcePayloads(
+            retainedResourcePayloads_, maxResourceOwners_, {pipeline}, diagnostics))
+        return false;
     [encoder setComputePipelineState:state];
-    retainResourcePayload(retainedResourcePayloads_, retainedResourcePayloadIdentities_, pipeline);
     computePipeline_ = pipeline;
     stats_->nativeComputePipelineBound = true;
     return true;
@@ -8736,6 +8884,9 @@ bool MetalRhiNativeCommandPayload::recordBindlessFaultLatchClearAt(
     }
     if (!retainIndexedSnapshot(snapshot, diagnostics))
         return false;
+    if (!retainResourcePayloads(
+            retainedResourcePayloads_, maxResourceOwners_, {nativeLatch}, diagnostics))
+        return false;
 
     // Only the existing Compute contract permits ending/resuming an encoder.
     // Graphics preparation reaches this point with no attachment work open.
@@ -8768,8 +8919,6 @@ bool MetalRhiNativeCommandPayload::recordBindlessFaultLatchClearAt(
         [resumed setComputePipelineState:pipelineState];
         nativeComputeEncoder_ = retainBorrowedNativeObject(resumed);
     }
-    retainResourcePayload(
-        retainedResourcePayloads_, retainedResourcePayloadIdentities_, nativeLatch);
     leasedBindlessFaults_.push_back({std::move(snapshot), std::move(lease)});
     stats_->nativeBlitEncoderCreated = true;
     stats_->nativeBlitCopyEncoded = true;
@@ -8922,7 +9071,7 @@ bool MetalRhiNativeCommandPayload::recordDispatch(
         diagnostics = "RHI-METAL-DISPATCH-MISSING-WORKGROUP-LOWERING-METADATA";
         return false;
     }
-    if (recordingRetention_) {
+    if (recordingRetention_ && !recordingRetention_->indexContentOnly()) {
         if (!ordinaryComputeContract_
             || ordinaryComputeContract_->function().pipeline != computePipeline_) {
             diagnostics = "RHI-METAL-ORDINARY-PREPARED-BINDING-REQUIRED";
@@ -8966,7 +9115,7 @@ bool MetalRhiNativeCommandPayload::recordDispatch(
                 return false;
             }
         }
-        const auto complete = ordinaryComputeDescriptors_.validateComplete(
+        const auto complete = ordinaryComputeDescriptors_.validateForExecution(
             ordinaryComputeContract_->consumption(), rhi::ShaderStage::Compute);
         if (!complete.success) {
             diagnostics = complete.diagnostics;
@@ -8978,7 +9127,7 @@ bool MetalRhiNativeCommandPayload::recordDispatch(
         computePipeline_->computeWorkgroupSizeY,
         computePipeline_->computeWorkgroupSizeZ);
     [encoder dispatchThreadgroups:groups threadsPerThreadgroup:threads];
-    if (recordingRetention_)
+    if (recordingRetention_ && !recordingRetention_->indexContentOnly())
         ordinaryComputePushState_.onConsume();
     stats_->nativeDispatchEncoded = true;
     return true;
@@ -9008,11 +9157,12 @@ bool MetalRhiNativeCommandPayload::recordDispatchIndirect(
     const MTLSize threads = MTLSizeMake(computePipeline_->computeWorkgroupSizeX,
         computePipeline_->computeWorkgroupSizeY,
         computePipeline_->computeWorkgroupSizeZ);
+    if (!retainResourcePayloads(
+            retainedResourcePayloads_, maxResourceOwners_, {indirectBuffer}, diagnostics))
+        return false;
     [encoder dispatchThreadgroupsWithIndirectBuffer:indirect
                                indirectBufferOffset:static_cast<NSUInteger>(indirectOffset)
                               threadsPerThreadgroup:threads];
-    retainResourcePayload(
-        retainedResourcePayloads_, retainedResourcePayloadIdentities_, indirectBuffer);
     stats_->nativeDispatchEncoded = true;
     return true;
 }
@@ -9070,7 +9220,7 @@ bool MetalRhiNativeCommandPayload::beginPreparedNativeBlitPass(
         }
         try {
             std::optional<core::CpuMemoryQuotaScope> quotaScope;
-            if (recordingRetention_)
+            if (recordingRetention_ && !recordingRetention_->indexContentOnly())
                 quotaScope.emplace(recordingRetention_->quota());
             if (slot) {
                 [encoder retain];
@@ -9104,7 +9254,7 @@ bool MetalRhiNativeCommandPayload::retainTransferResources(const MetalRhiRegiste
         diagnostics = "RHI-METAL-TRANSFER-PAYLOAD-OWNER-INVALID";
         return false;
     }
-    if (recordingRetention_) {
+    if (recordingRetention_ && !recordingRetention_->indexContentOnly()) {
         // Fixed schema slots, compacted by nonnull ownership; no dynamic list.
         constexpr auto ownerSlots =
             2u * std::tuple_size<MetalRhiResourceOwnerProjection::Owners>::value + 1u;
@@ -9144,13 +9294,19 @@ bool MetalRhiNativeCommandPayload::retainTransferResources(const MetalRhiRegiste
             return false;
         }
     } else {
-        if (source)
-            retainRegisteredResourcePayloads(
-                retainedResourcePayloads_, retainedResourcePayloadIdentities_, *source);
-        else
-            retainedStagingPayloads_.push_back(staging);
-        retainRegisteredResourcePayloads(
-            retainedResourcePayloads_, retainedResourcePayloadIdentities_, destination);
+        if (!retainResourcePayloads(retainedResourcePayloads_,
+                maxResourceOwners_,
+                {source ? source->buffer : nullptr,
+                    source ? source->texture : nullptr,
+                    source ? source->textureView : nullptr,
+                    source ? source->sampler : nullptr,
+                    destination.buffer,
+                    destination.texture,
+                    destination.textureView,
+                    destination.sampler,
+                    staging},
+                diagnostics))
+            return false;
     }
     return true;
 }
@@ -10181,6 +10337,9 @@ void MetalRhiNativeCommandPayload::abandonUnsubmitted()
         fault.lease.release();
     leasedBindlessFaults_.clear();
     nativeCommandBuffer_.reset();
+    renderPipeline_.reset();
+    cachedArgumentBuffers_.clear();
+    retainedResourcePayloads_.clear();
     ordinaryReadConsumer_.reset();
     ordinaryWriteReadback_.reset();
     ordinaryWrite_.reset();
@@ -10190,6 +10349,7 @@ void MetalRhiNativeCommandPayload::abandonUnsubmitted()
     retainedBindlessPipelines_.clear();
     retainedBindlessSnapshots_.clear();
     retainedPreparedBindings_.clear();
+    abandonRecordedQueries(recordedTimestampQueries_, recordedPipelineStatisticsQueries_);
     recordedTimestampQueries_.clear();
     recordedPipelineStatisticsQueries_.clear();
     retainedQueryPools_.clear();
@@ -10256,6 +10416,7 @@ void MetalRhiNativeCommandPayload::poisonRecording(std::string_view)
     retainedBindlessPipelines_.clear();
     retainedBindlessSnapshots_.clear();
     retainedPreparedBindings_.clear();
+    abandonRecordedQueries(recordedTimestampQueries_, recordedPipelineStatisticsQueries_);
     recordedTimestampQueries_.clear();
     recordedPipelineStatisticsQueries_.clear();
     retainedQueryPools_.clear();
@@ -10342,21 +10503,15 @@ bool MetalRhiNativeCommandPayload::submit(MetalRhiNativeQueueStats& queueStats,
         diagnostics = "RHI-METAL-COMMAND-BUFFER-ALREADY-SUBMITTED";
         return false;
     }
+    const auto preparedCompletion = preparedCompletionState();
     // Once this protected sequence is encoded, any submit admission rejection
     // discards it. Never leave a failed submit holding the generation lease.
     const auto rejectBeforeCommit = [&]() {
-        if (originalCommandCustody_) {
+        if (originalCommandCustody_ || indirectExecution_ || canonicalProducer_
+            || closedConsumerReservation_) {
             poisonRecording(diagnostics);
-            if (completion)
-                completion->complete(false);
-        }
-        if (indirectExecution_ || canonicalProducer_ || closedConsumerReservation_) {
-            poisonRecording(diagnostics);
-            const auto prepared = preparedCompletionState();
-            if (prepared)
-                prepared->complete(false);
-            if (completion && completion != prepared)
-                completion->complete(false);
+            if (preparedCompletion)
+                preparedCompletion->complete(false);
         }
         return false;
     };
@@ -10450,8 +10605,8 @@ bool MetalRhiNativeCommandPayload::submit(MetalRhiNativeQueueStats& queueStats,
         diagnostics = "RHI-METAL-COMPLETION-PAYLOAD-MISSING";
         return rejectBeforeCommit();
     }
-    if (originalOrdinary_
-        && !core::SharedOwnerProjection::sameOwner(completion, preparedCompletionState())) {
+    if (completion.get() != preparedCompletion.get()
+        || !core::SharedOwnerProjection::sameOwner(completion, preparedCompletion)) {
         diagnostics = "RHI-QUEUE-ACCEPTANCE-COMPLETION-OWNER";
         return rejectBeforeCommit();
     }
@@ -10481,11 +10636,6 @@ bool MetalRhiNativeCommandPayload::submit(MetalRhiNativeQueueStats& queueStats,
             && (!signalEvent->nativeRuntimeBacked || !signalEvent->nativeEvent
                 || !signalEvent->nativeListener || !signalEvent->state))) {
         diagnostics = "RHI-METAL-SHARED-EVENT-PAYLOAD-MISSING";
-        return rejectBeforeCommit();
-    }
-    if ((waitEvent && !commandDeviceMatches(nativeDevice_, waitEvent->nativeDevice))
-        || (signalEvent && !commandDeviceMatches(nativeDevice_, signalEvent->nativeDevice))) {
-        diagnostics = "RHI-METAL-SHARED-EVENT-DEVICE-MISMATCH";
         return rejectBeforeCommit();
     }
     if (!submissionRetention_) {
@@ -10543,13 +10693,46 @@ bool MetalRhiNativeCommandPayload::submit(MetalRhiNativeQueueStats& queueStats,
         diagnostics = "RHI-METAL-COMMAND-BUFFER-ALREADY-SUBMITTED";
         return false;
     }
+    std::size_t markedTimestampQueryCount = 0u;
+    std::size_t markedPipelineStatisticsQueryCount = 0u;
+    bool queriesTransferred = false;
+    const auto rollbackMarkedQueries = [&]() {
+        const auto& timestamps =
+            queriesTransferred ? submittedQueries->timestamps() : recordedTimestampQueries_;
+        const auto& statistics = queriesTransferred ? submittedQueries->statistics()
+                                                    : recordedPipelineStatisticsQueries_;
+        const auto appendRollbackDiagnostic = [&](const std::pmr::string& value) {
+            if (!value.empty()) {
+                if (!diagnostics.empty())
+                    diagnostics += "; ";
+                diagnostics += value;
+            }
+        };
+        for (std::size_t index = 0u; index < markedTimestampQueryCount; ++index) {
+            std::pmr::string rollbackDiagnostics;
+            if (!rollbackMetalRhiNativeTimestampQuerySubmitted(
+                    timestamps[index].pool, timestamps[index].queryIndex, rollbackDiagnostics))
+                appendRollbackDiagnostic(rollbackDiagnostics);
+        }
+        for (std::size_t index = 0u; index < markedPipelineStatisticsQueryCount; ++index) {
+            std::pmr::string rollbackDiagnostics;
+            if (!rollbackMetalRhiNativePipelineStatisticsQuerySubmitted(
+                    statistics[index].pool, statistics[index].queryIndex, rollbackDiagnostics))
+                appendRollbackDiagnostic(rollbackDiagnostics);
+        }
+    };
     // Once native encoding begins, this command buffer is terminal even when
     // validation of a later pre-commit operation fails.  A Metal command
     // buffer cannot be safely rewound for retry, so publish a completed
     // failure state instead of leaving a fence permanently pending.
-    completion->reset();
     const auto failBeforeCommit = [&]() {
         closeUnsubmittedNativeScopes();
+        rollbackMarkedQueries();
+        abandonRecordedQueries(
+            queriesTransferred ? submittedQueries->timestamps() : recordedTimestampQueries_,
+            queriesTransferred ? submittedQueries->statistics()
+                               : recordedPipelineStatisticsQueries_);
+        submittedQueries->releaseAfterResolution();
         if (submissionDomain_)
             (void)submissionDomain_->storage_->cancelValidator(submissionTicket_);
         stagingUploads_.reset();
@@ -10605,7 +10788,7 @@ bool MetalRhiNativeCommandPayload::submit(MetalRhiNativeQueueStats& queueStats,
                 }
                 waitCommand.label = @"ARP submit wait";
                 std::optional<core::CpuMemoryQuotaScope> quotaScope;
-                if (recordingRetention_)
+                if (recordingRetention_ && !recordingRetention_->indexContentOnly())
                     quotaScope.emplace(recordingRetention_->quota());
                 nativeSubmitWaitCommandBuffer_ = retainBorrowedNativeObject(waitCommand);
                 if (!encodeMetalRhiNativeSharedEventWait(
@@ -10623,81 +10806,45 @@ bool MetalRhiNativeCommandPayload::submit(MetalRhiNativeQueueStats& queueStats,
             nativeCommandBuffer_, signalEvent, signalValue, diagnostics)) {
         return failBeforeCommit();
     }
-    std::size_t markedTimestampQueryCount = 0u;
-    std::size_t markedPipelineStatisticsQueryCount = 0u;
-    const auto rollbackMarkedQueries = [&]() {
-        bool rollbackSuccess = true;
-        const auto appendRollbackDiagnostic = [&](const std::pmr::string& value) {
-            if (value.empty()) {
-                return;
-            }
-            if (!diagnostics.empty()) {
-                diagnostics += "; ";
-            }
-            diagnostics += value;
-        };
-        for (std::size_t index = 0u; index < markedTimestampQueryCount; ++index) {
-            std::pmr::string rollbackDiagnostics;
-            if (!rollbackMetalRhiNativeTimestampQuerySubmitted(
-                    recordedTimestampQueries_[index].pool,
-                    recordedTimestampQueries_[index].queryIndex,
-                    rollbackDiagnostics)) {
-                rollbackSuccess = false;
-                appendRollbackDiagnostic(rollbackDiagnostics);
-            }
-        }
-        for (std::size_t index = 0u; index < markedPipelineStatisticsQueryCount; ++index) {
-            std::pmr::string rollbackDiagnostics;
-            if (!rollbackMetalRhiNativePipelineStatisticsQuerySubmitted(
-                    recordedPipelineStatisticsQueries_[index].pool,
-                    recordedPipelineStatisticsQueries_[index].queryIndex,
-                    rollbackDiagnostics)) {
-                rollbackSuccess = false;
-                appendRollbackDiagnostic(rollbackDiagnostics);
-            }
-        }
-        return rollbackSuccess;
-    };
     for (const auto& query : recordedTimestampQueries_) {
         if (!markMetalRhiNativeTimestampQuerySubmitted(query.pool, query.queryIndex, diagnostics)) {
-            (void)rollbackMarkedQueries();
             return failBeforeCommit();
         }
         ++markedTimestampQueryCount;
     }
     for (const auto& query : recordedPipelineStatisticsQueries_) {
         if (!markMetalRhiNativeQueryPoolSubmitted(query.pool, query.queryIndex, diagnostics)) {
-            (void)rollbackMarkedQueries();
             return failBeforeCommit();
         }
         ++markedPipelineStatisticsQueryCount;
     }
-    // Transfer every allocation-owning payload into the native completion
-    // closure before commit. This removes duplicate payload references from
-    // the recorded command object while preserving the exact GPU lifetime.
-    // Aliasing pointers share the one preparation-time control block. The
-    // callback owns its contents without retaining this command payload.
-    if (!submittedQueries->takeRecorded(
-            retainedQueryPools_, recordedTimestampQueries_, recordedPipelineStatisticsQueries_)) {
-        diagnostics = "RHI-METAL-QUERY-RETENTION-TRANSFER-INVALID";
-        (void)rollbackMarkedQueries();
-        return failBeforeCommit();
-    }
-    if (recordingRetention_ && !recordingRetention_->markSubmitted()) {
-        submittedQueries->releaseAfterResolution();
-        diagnostics = "RHI-COMMAND-RETENTION-RECORDING-CLOSED";
-        return failBeforeCommit();
-    }
+    if (recordingRetention_)
+        if (const auto* id = recordingRetention_->prepareIndexContentSubmission()) {
+            diagnostics = id;
+            return failBeforeCommit();
+        }
     if (originalCommandCustody_)
         if (const auto* id = originalCommandCustody_->beforeNativeCommit()) {
             diagnostics = id;
             return failBeforeCommit();
         }
+    // Keep query records available to the one pre-commit rollback path until
+    // the final content/custody checks pass, then move their existing storage.
+    if (!submittedQueries->takeRecorded(
+            retainedQueryPools_, recordedTimestampQueries_, recordedPipelineStatisticsQueries_)) {
+        diagnostics = "RHI-METAL-QUERY-RETENTION-TRANSFER-INVALID";
+        return failBeforeCommit();
+    }
+    queriesTransferred = true;
     if (submissionDomain_)
         if (const auto* id = submissionDomain_->storage_->acceptValidator(submissionTicket_)) {
             diagnostics = id;
             return failBeforeCommit();
         }
+    if (recordingRetention_ && !recordingRetention_->markSubmitted()) {
+        diagnostics = "RHI-COMMAND-RETENTION-RECORDING-CLOSED";
+        return failBeforeCommit();
+    }
     submissionRetention_->originalCommandCustody = std::move(originalCommandCustody_);
     const auto submittedOriginal = std::shared_ptr<std::shared_ptr<MetalOriginalCommandCustody>>(
         submissionRetention_, &submissionRetention_->originalCommandCustody);
@@ -10708,8 +10855,6 @@ bool MetalRhiNativeCommandPayload::submit(MetalRhiNativeQueueStats& queueStats,
     const auto submittedResources = std::shared_ptr<MetalRhiSubmittedResourceRetention>(
         submissionRetention_, &submissionRetention_->resources);
     submittedResources->resources = std::move(retainedResourcePayloads_);
-    submittedResources->staging = std::move(retainedStagingPayloads_);
-    submittedResources->argumentBuffers = std::move(retainedArgumentBuffers_);
     submittedResources->bindlessPipelines = std::move(retainedBindlessPipelines_);
     submittedResources->bindlessSnapshots = std::move(retainedBindlessSnapshots_);
     submittedResources->preparedBindings = std::move(retainedPreparedBindings_);
@@ -10717,7 +10862,6 @@ bool MetalRhiNativeCommandPayload::submit(MetalRhiNativeQueueStats& queueStats,
     // work. Drop recording-only cache references before commit so they cannot
     // extend an in-flight lifetime past completion.
     cachedArgumentBuffers_.clear();
-    retainedResourcePayloadIdentities_.clear();
     const auto timingFrameSerial = timingFrameSerial_;
     const auto completionState = completion;
     const auto stagingCompletedEpoch = stagingCompletedEpoch_;
@@ -10967,7 +11111,9 @@ bool MetalRhiNativeCommandPayload::submit(MetalRhiNativeQueueStats& queueStats,
     ordinaryWrite_.reset();
     ++queueStats.nativeQueueSubmitCount;
     queueStats.boundedCompletionTelemetry = true;
-    return stats_->nativeCommandBufferFinished;
+    // Native commit above is the irreversible acceptance boundary. Telemetry
+    // cannot turn accepted work into a rejected submission.
+    return true;
 }
 
 std::shared_ptr<MetalRhiNativeCommandPayload> createMetalRhiOrdinaryWriteNativeCommandPayload(
@@ -11115,10 +11261,21 @@ std::shared_ptr<MetalRhiNativeCommandPayload> createMetalRhiNativeCommandPayload
     std::uint32_t maxBindlessPipelines,
     std::uint32_t maxBindlessSnapshots,
     std::uint32_t maxBindlessGraphicsAccesses,
-    core::UniquePtr<rhi::common::CommandRetentionStorage> preparedRetention)
+    core::UniquePtr<rhi::common::CommandRetentionStorage> preparedRetention,
+    std::optional<std::uint32_t> maxResourceOwners,
+    std::optional<std::uint64_t> maxDescriptorStorageBytes)
 {
     @autoreleasepool {
         try {
+            if ((maxResourceOwners || maxDescriptorStorageBytes)
+                && ((preparedRetention && !preparedRetention->indexContentOnly())
+                    || maxBindlessPipelines || maxBindlessSnapshots
+                    || maxBindlessGraphicsAccesses)) {
+                if (diagnostics)
+                    *diagnostics = maxResourceOwners ? "RHI-RECORDING-RESOURCE-OWNER-PROFILE"
+                                                     : "RHI-RECORDING-DESCRIPTOR-STORAGE-PROFILE";
+                return {};
+            }
             if (preparedRetention
                 && (preparedRetention->state()
                         != rhi::common::CommandRetentionStorage::State::Recording
@@ -11128,7 +11285,9 @@ std::shared_ptr<MetalRhiNativeCommandPayload> createMetalRhiNativeCommandPayload
                     || !preparedRetention->statistics().empty()
                     || preparedRetention->quota()->limitBytes()
                         != preparedRetention->budget().maxCpuMetadataBytes
-                    || maxBindlessPipelines || maxBindlessSnapshots || maxBindlessGraphicsAccesses
+                    || (!preparedRetention->indexContentOnly()
+                        && (maxBindlessPipelines || maxBindlessSnapshots
+                            || maxBindlessGraphicsAccesses))
                     || !resourceRegistry)) {
                 if (diagnostics)
                     *diagnostics = "RHI-METAL-COMMAND-RETENTION-PREPARATION-INVALID";
@@ -11143,7 +11302,7 @@ std::shared_ptr<MetalRhiNativeCommandPayload> createMetalRhiNativeCommandPayload
             // quota too; only this command's lease belongs to command metadata.
             const auto sharedCapacity = sharedMetalRhiCommandCapacityBudget();
             std::optional<core::CpuMemoryQuotaScope> quotaScope;
-            if (preparedRetention)
+            if (preparedRetention && !preparedRetention->indexContentOnly())
                 quotaScope.emplace(preparedRetention->quota());
             std::pmr::string capacityDiagnostics;
             auto reservation = reserveSharedMetalRhiCommandCapacity(
@@ -11152,6 +11311,19 @@ std::shared_ptr<MetalRhiNativeCommandPayload> createMetalRhiNativeCommandPayload
                 if (diagnostics)
                     *diagnostics = capacityDiagnostics;
                 return {};
+            }
+            if ((!preparedRetention || preparedRetention->indexContentOnly())
+                && !maxBindlessPipelines && !maxBindlessSnapshots && !maxBindlessGraphicsAccesses) {
+                maxResourceOwners = maxResourceOwners.value_or(0u);
+                maxDescriptorStorageBytes = maxDescriptorStorageBytes.value_or(0u);
+            }
+            core::pmr::Vector<std::shared_ptr<void>> resourceOwners{
+                &core::defaultCpuMemoryResource()};
+            core::pmr::Vector<MetalRhiNativeCommandPayload::CachedArgumentBuffer> argumentCache{
+                &core::defaultCpuMemoryResource()};
+            if (maxResourceOwners) {
+                resourceOwners.reserve(*maxResourceOwners);
+                argumentCache.reserve(*maxResourceOwners);
             }
             auto stats = arp::core::makeShared<MetalRhiNativeCommandStats>();
             stats->backendPayloadPresent = true;
@@ -11175,7 +11347,13 @@ std::shared_ptr<MetalRhiNativeCommandPayload> createMetalRhiNativeCommandPayload
                 maxBindlessPipelines,
                 maxBindlessSnapshots,
                 maxBindlessGraphicsAccesses);
-            if (preparedRetention)
+            payload->maxResourceOwners_ = maxResourceOwners;
+            payload->maxDescriptorStorageBytes_ = maxDescriptorStorageBytes;
+            if (maxResourceOwners) {
+                payload->retainedResourcePayloads_ = std::move(resourceOwners);
+                payload->cachedArgumentBuffers_ = std::move(argumentCache);
+            }
+            if (preparedRetention && !preparedRetention->indexContentOnly())
                 payload->preparedRenderEncoderSlot_ =
                     core::makeShared<core::ExternalObjectSlot>([](void* object) noexcept {
                         [reinterpret_cast<id>(object) release];
@@ -11190,6 +11368,10 @@ std::shared_ptr<MetalRhiNativeCommandPayload> createMetalRhiNativeCommandPayload
             }
             return payload;
         } catch (const std::bad_alloc&) {
+            if (diagnostics)
+                *diagnostics = "RHI-COMMAND-RETENTION-PREPARATION-ALLOCATION-FAILED";
+            return {};
+        } catch (const std::length_error&) {
             if (diagnostics)
                 *diagnostics = "RHI-COMMAND-RETENTION-PREPARATION-ALLOCATION-FAILED";
             return {};

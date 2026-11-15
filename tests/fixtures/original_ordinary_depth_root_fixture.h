@@ -3,10 +3,12 @@
 #include "cpu_quota_factory_fixture.h"
 #include "original_bindless_graphics_stream_fixture.h"
 #include "original_bindless_root_assembly_fixture.h"
-#include "rhi/frontend/bindless_ordinary_opaque_binding.h"
-#include "rhi/frontend/completed_depth_read_input.h"
-#include "rhi/frontend/transfer_upload_destination_validation.h"
+#include "original_workload_resource_inspection_fixture.h"
+#include "rhi/frontend/bindless/bindless_ordinary_opaque_binding.h"
+#include "rhi/frontend/resource/completed_depth_read_input.h"
+#include "rhi/frontend/resource/completed_depth_texture_source.h"
 #include "rhi/semantics/bindless_ordinary_depth_domain.h"
+#include "rhi/semantics/transfer_upload_destination_validation.h"
 
 #include <cassert>
 #include <cstdio>
@@ -73,11 +75,13 @@ public:
             depth->originalParentLease(), depth, color->originalParentLease(), color};
         const auto& table = artifact.tables.front();
         assert(table.tableId == 1u && table.capacity == 1u);
-        auto output = device.createBuffer({"ordinary depth/color Results40",
-            40u * sizeof(std::uint32_t),
-            ResourceUsage::StorageBuffer | ResourceUsage::CopySrc,
-            MemoryUsage::CpuToGpu,
-            ResourceState::ShaderWrite});
+        auto output = device
+                          .createBuffer({"ordinary depth/color Results40",
+                              40u * sizeof(std::uint32_t),
+                              ResourceUsage::StorageBuffer | ResourceUsage::CopySrc,
+                              MemoryUsage::CpuToGpu,
+                              ResourceState::ShaderWrite})
+                          .takeValue();
         assert(output);
         assert(snapshot->writeBuffer(snapshot->handle(table.tableId, 0u), *output).success);
         auto outputLease =
@@ -100,8 +104,9 @@ public:
         targetDesc.format = TextureFormat::Rgba8Unorm;
         targetDesc.usage = TextureUsage::RenderAttachment | TextureUsage::CopySrc;
         targetDesc.initialState = ResourceState::Undefined;
-        const auto required =
-            canonicalCold ? 0u : device.queryOriginalContentTextureAllocation(targetDesc, id, 4u);
+        const auto required = canonicalCold
+            ? 0u
+            : device.queryOriginalContentTextureAllocation(targetDesc, 4u).takeValue();
         require(id);
         assert(canonicalCold || required);
         std::uint64_t targetBytes = 0u;
@@ -111,25 +116,26 @@ public:
         core::UniquePtr<GpuTexture> target;
         {
             core::CpuMemoryQuotaScope allocation(quota);
-            target = device.createOriginalContentTexture(targetDesc,
-                {canonicalCold ? 5u : 4u,
-                    true,
-                    1u,
-                    1u,
-                    targetBytes,
-                    attachmentGenerations,
-                    bytes,
-                    1u,
-                    required},
-                targetContentQuota,
-                id);
+            target = device
+                         .createOriginalContentTexture(targetDesc,
+                             {canonicalCold ? 5u : 4u,
+                                 true,
+                                 1u,
+                                 1u,
+                                 targetBytes,
+                                 attachmentGenerations,
+                                 bytes,
+                                 1u,
+                                 required},
+                             targetContentQuota)
+                         .takeValue();
         }
         require(id);
         assert(target);
         TextureViewDesc targetViewDesc;
         targetViewDesc.format = targetDesc.format;
         targetViewDesc.usage = TextureUsage::RenderAttachment;
-        auto targetView = device.createTextureView(*target, targetViewDesc);
+        auto targetView = device.createTextureView(*target, targetViewDesc).takeValue();
         assert(targetView);
         auto targetParent =
             OriginalCommandTextureLease::prepareOriginal(target, leaseBudget, quota, id);
@@ -168,11 +174,15 @@ public:
         std::shared_ptr<DescriptorArena> arena;
         {
             core::CpuMemoryQuotaScope allocation(quota);
-            arena = core::shareUnique(device.createOriginalDescriptorArena(
-                {"ordinary depth/color", 1u, static_cast<std::uint32_t>(layout.bindings.size())}));
+            arena = core::shareUnique(device
+                    .createOriginalDescriptorArena({"ordinary depth/color",
+                        1u,
+                        static_cast<std::uint32_t>(layout.bindings.size())})
+                    .takeValue());
         }
         assert(arena);
-        auto set = device.allocateOriginalDescriptorSet(arena, {"ordinary depth/color", layout});
+        auto set = device.allocateOriginalDescriptorSet(arena, {"ordinary depth/color", layout})
+                       .takeValue();
         assert(set);
         core::pmr::Vector<OriginalCommandDescriptorSetElement> elements;
         core::pmr::Vector<std::shared_ptr<const OriginalCompletedDepthTextureSource>> depths;
@@ -188,7 +198,7 @@ public:
                 desc.compareOp = !shape.comparisonSampler ? CompareOp::Never
                     : shape.binding == 3u                 ? CompareOp::Less
                                                           : CompareOp::Greater;
-                auto object = device.createSampler(desc);
+                auto object = device.createSampler(desc).takeValue();
                 assert(object);
                 auto lease =
                     OriginalCommandSamplerLease::prepareOriginal(object, leaseBudget, quota, id);
@@ -392,6 +402,11 @@ public:
         std::printf(
             "BINDLESS_ORDINARY_DEPTH_ROOT2_OK Source6 Input%u exact-physical-proof selected-fragment color comparison-samplers2 exact-less-root-budget unchanged-failure hot0 no-execution-grant\n",
             canonicalCold ? 1u : 3u);
+        // Use the same exact, quota-tested retention preparation as other
+        // executable roots, before any graph or transaction caches its owners.
+        const auto retention =
+            OriginalWorkloadResourceInspectionFixture::prepareRetention(inventory, device);
+        assert(retention && !OriginalBindlessWorkloadRetention::validate(inventory));
         return {std::move(root), std::move(inventory)};
     }
 

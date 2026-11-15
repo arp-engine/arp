@@ -1,5 +1,5 @@
 #pragma once
-#include "rhi/gpu_pipeline.h"
+#include "rhi/frontend/model/graphics_contract_input.h"
 
 #include <cmath>
 
@@ -18,6 +18,12 @@ public:
 
     static constexpr Decision lowering(Backend backend, std::uint32_t requested = version) noexcept
     {
+        if (backend == Backend::WebGPU) {
+            Decision unavailable{};
+            unavailable.diagnostic = "RHI-WEBGPU-BINDLESS-UNSUPPORTED";
+            return unavailable;
+        }
+
         if (requested != version)
             return {false, false, false, "RHI-BINDLESS-SCENE-RASTER-VERSION"};
         switch (backend) {
@@ -25,10 +31,12 @@ public:
             return {true, true, false, nullptr};
         case Backend::Vulkan:
         case Backend::Metal:
-        case Backend::WebGPU:
+
             return {true, false, false, nullptr};
         case Backend::WebGL:
             return {false, false, false, "RHI-WEBGL1-BINDLESS-SCENE-RASTER-UNSUPPORTED"};
+        case Backend::WebGPU:
+            break;
         }
         return {};
     }
@@ -36,14 +44,19 @@ public:
     // Called in addition to the complete shared pipeline-state validator.
     // No native default, color-format substitution or depth bias rounding.
     static const char* inspect(Backend backend,
-        const RenderPipelineDesc& state,
+        const GraphicsPipelineStateInput& state,
         std::uint32_t requested = version) noexcept
     {
+        if (backend == Backend::WebGPU)
+            return "RHI-WEBGPU-BINDLESS-UNSUPPORTED";
+
         const auto decision = lowering(backend, requested);
         if (!decision.preparationAvailable)
             return decision.diagnostic;
-        const auto count = effectiveColorTargetCount(state);
-        const auto depth = effectiveDepthStencilFormat(state);
+        if (state.contractVersion != GraphicsPipelineStateInput::currentVersion)
+            return "RHI-GRAPHICS-CONTRACT-INPUT-VERSION";
+        const auto count = state.effectiveColorTargetCount;
+        const auto depth = state.effectiveDepthStencilFormat;
         if (count > 1u || (depth != TextureFormat::Unknown && depth != TextureFormat::D32Float)
             || (!count && depth == TextureFormat::Unknown)
             || state.topology != PrimitiveTopology::TriangleList
@@ -51,7 +64,7 @@ public:
             || !(state.multisample.sampleMask & 1u) || state.depthStencil.stencilEnabled)
             return "RHI-BINDLESS-SCENE-RASTER-SCOPE";
         if (count) {
-            const auto color = effectiveColorTargetAt(state, 0u);
+            const auto color = state.effectiveFirstColorTarget;
             if ((color.format != TextureFormat::Rgba8Unorm
                     && color.format != TextureFormat::Rgba16Float)
                 || color.resolveTargetRequired)

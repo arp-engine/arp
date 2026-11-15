@@ -12,6 +12,10 @@
 #include "rhi/backends/metal/metal_native_sync.h"
 #include "rhi/backends/metal/metal_original_device_native_loss.h"
 #include "rhi/backends/metal/metal_original_pipeline.h"
+#include "rhi/frontend/command/compute_dispatch_validation_preparation.h"
+#include "rhi/frontend/device/compute_dispatch_domain_issuer.h"
+#include "rhi/frontend/pipeline/pipeline_single_entry_input.h"
+#include "rhi/frontend/resource/resource_loss_validation.h"
 
 #import <Metal/Metal.h>
 #include <chrono>
@@ -84,7 +88,7 @@ struct MetalDispatchValidationSession::State {
     State(const rhi::ComputeDispatchValidationRequest& request,
         Budget budget,
         Quotas quotas,
-        rhi::OriginalDeviceLifetime::Ticket lifetime,
+        rhi::OriginalDeviceLifetimeTicket lifetime,
         rhi::OriginalDeviceNativeLossObservation loss,
         Clock::time_point started)
         : progress(request), budget(budget), quotas(std::move(quotas)),
@@ -164,7 +168,7 @@ struct MetalDispatchValidationSession::State {
     rhi::ComputeDispatchValidationProgress progress;
     const Budget budget;
     const Quotas quotas;
-    const rhi::OriginalDeviceLifetime::Ticket lifetime;
+    const rhi::OriginalDeviceLifetimeTicket lifetime;
     const rhi::OriginalDeviceNativeLossObservation loss;
     const Clock::time_point started;
     const std::thread::id owner = std::this_thread::get_id();
@@ -181,158 +185,135 @@ struct MetalDispatchValidationSession::State {
 
 MetalDispatchValidationSession::~MetalDispatchValidationSession() = default;
 
-std::shared_ptr<rhi::OriginalComputeDispatchValidation> MetalDispatchValidationSession::prepareL2(
-    rhi::GpuDevice& device,
+rhi::Result<std::shared_ptr<rhi::OriginalComputeDispatchValidation>>
+MetalDispatchValidationSession::prepareL2(rhi::GpuDevice& device,
     const rhi::ComputeDispatchValidationRequest& request,
     const Budget& budget,
-    Quotas quotas,
-    const char*& diagnostic)
+    Quotas quotas)
 {
-    auto session = prepare(device, request, budget, std::move(quotas), diagnostic);
-    return session ? wrapL2(std::move(session), diagnostic) : nullptr;
+    auto session = prepare(device, request, budget, std::move(quotas));
+    if (!session)
+        return rhi::Result<std::shared_ptr<rhi::OriginalComputeDispatchValidation>>::failure(
+            session.status());
+    return wrapL2(device, std::move(session).takeValue());
 }
 
-std::shared_ptr<rhi::OriginalComputeDispatchValidation> MetalDispatchValidationSession::wrapL2(
-    std::shared_ptr<MetalDispatchValidationSession> session, const char*& diagnostic)
+rhi::Result<std::shared_ptr<rhi::OriginalComputeDispatchValidation>>
+MetalDispatchValidationSession::wrapL2(
+    rhi::GpuDevice& device, std::shared_ptr<MetalDispatchValidationSession> session)
 {
     using Facade = rhi::OriginalComputeDispatchValidation;
-    diagnostic = nullptr;
+    using Output = rhi::Result<std::shared_ptr<Facade>>;
+    const char* diagnostic = nullptr;
     if (!session || !session->sharedOwnerMatches(session)) {
         diagnostic = "RHI-DISPATCH-PREPARATION-OWNER";
-        return {};
+        return Output::failure(diagnostic);
     }
     const auto& s = *session->state_;
     if ((diagnostic = s.currentDiagnostic()))
-        return {};
-    const Facade::Operations operations{
-        [](void* owner) {
-            return static_cast<MetalDispatchValidationSession*>(owner)->advance();
-        },
-        [](void* owner) noexcept {
-            return static_cast<MetalDispatchValidationSession*>(owner)->cancel();
-        },
-        [](const void* owner) noexcept {
-            const auto native =
-                static_cast<const MetalDispatchValidationSession*>(owner)->observe();
-            return Facade::Observation{
-                native.diagnostic, native.checkedRows, native.pending, native.verified};
-        },
-        [](const void* owner,
-            rhi::GpuDevice& device,
-            const rhi::ComputeDispatchValidationDomainBudget& budget,
-            std::shared_ptr<core::CpuMemoryQuota> quota,
-            const char*& id) {
-            return static_cast<const MetalDispatchValidationSession*>(owner)->issueDomain(
-                device, budget, std::move(quota), id);
-        }};
-    try {
-        core::CpuMemoryQuotaScope scope(s.quotas.session);
-        // The facade is metadata in the original session budget. Its private
-        // payload is the same native session, never another completion graph.
-        return core::makeShared<Facade>(
-            Facade::ConstructionKey{}, s.lifetime, s.quotas.session, session, operations);
-    } catch (const std::bad_alloc&) {
-        session->cancel();
-        diagnostic = "RHI-DISPATCH-PREPARATION-CPU-ALLOCATION";
-        return {};
-    }
+        return Output::failure(diagnostic);
+    const rhi::ComputeDispatchDomainIssuer issuer(device,
+        s.progress.request(),
+        s.lifetime,
+        s.loss,
+        session->state_,
+        [](const void* proof) noexcept {
+            return static_cast<const State*>(proof)->retainedProofDiagnostic();
+        });
+    return issuer.wrapSession(std::move(session), s.quotas.session);
 }
 
-std::shared_ptr<const rhi::ComputeDispatchValidationDomain>
+rhi::Result<std::shared_ptr<const rhi::ComputeDispatchValidationDomain>>
 MetalDispatchValidationSession::issueDomain(rhi::GpuDevice& device,
     const rhi::ComputeDispatchValidationDomainBudget& budget,
-    std::shared_ptr<core::CpuMemoryQuota> quota,
-    const char*& diagnostic) const
+    std::shared_ptr<core::CpuMemoryQuota> quota) const
 {
+    using Output = rhi::Result<std::shared_ptr<const rhi::ComputeDispatchValidationDomain>>;
     const auto& s = *state_;
-    diagnostic = s.threadDiagnostic();
+    const char* diagnostic = s.threadDiagnostic();
     if (diagnostic)
-        return {};
+        return Output::failure(diagnostic);
     if (!metalRhiIssuingResourceRegistry(device)) {
         diagnostic = "RHI-DISPATCH-SESSION-ORIGINAL-DEVICE";
-        return {};
+        return Output::failure(diagnostic);
     }
     if ((diagnostic = device.validateOriginalDeviceLifetime(s.lifetime))
         || (diagnostic = device.validateOriginalDeviceNativeLoss(s.loss))
         || (diagnostic = s.proofDiagnostic()))
-        return {};
+        return Output::failure(diagnostic);
     for (const auto& original :
         {s.quotas.session, s.quotas.artifact, s.quotas.input, s.quotas.pipeline})
         if (core::SharedOwnerProjection::overlapsOwner(original, quota)) {
             diagnostic = "RHI-DISPATCH-DOMAIN-QUOTA-OVERLAP";
-            return {};
+            return Output::failure(diagnostic);
         }
-    return device.issueOriginalComputeDispatchDomain(
-        s.progress.request(),
-        s.lifetime,
-        s.loss,
-        budget,
-        std::move(quota),
-        state_,
-        [](const void* proof) noexcept {
+    const rhi::ComputeDispatchDomainIssuer issuer(
+        device, s.progress.request(), s.lifetime, s.loss, state_, [](const void* proof) noexcept {
             return static_cast<const State*>(proof)->retainedProofDiagnostic();
-        },
-        diagnostic);
+        });
+    return issuer.issue(budget, std::move(quota));
 }
 
-std::shared_ptr<MetalDispatchValidationSession> MetalDispatchValidationSession::prepare(
-    rhi::GpuDevice& device,
+rhi::Result<std::shared_ptr<MetalDispatchValidationSession>>
+MetalDispatchValidationSession::prepare(rhi::GpuDevice& device,
+    const rhi::ComputeDispatchValidationRequest& request,
+    const Budget& budget,
+    Quotas quotas)
+{
+    return prepareImpl(device, request, budget, std::move(quotas), {});
+}
+
+rhi::Result<std::shared_ptr<MetalDispatchValidationSession>>
+MetalDispatchValidationSession::prepareImpl(rhi::GpuDevice& device,
     const rhi::ComputeDispatchValidationRequest& request,
     const Budget& budget,
     Quotas quotas,
-    const char*& diagnostic)
+    std::shared_ptr<MetalRhiNativeSharedEventPayload> gate)
 {
-    return prepareImpl(device, request, budget, std::move(quotas), {}, diagnostic);
-}
-
-std::shared_ptr<MetalDispatchValidationSession> MetalDispatchValidationSession::prepareImpl(
-    rhi::GpuDevice& device,
-    const rhi::ComputeDispatchValidationRequest& request,
-    const Budget& budget,
-    Quotas quotas,
-    std::shared_ptr<MetalRhiNativeSharedEventPayload> gate,
-    const char*& diagnostic)
-{
+    using Output = rhi::Result<std::shared_ptr<MetalDispatchValidationSession>>;
     const auto started = Clock::now();
-    diagnostic = rhi::ComputeDispatchValidationSessionContract::inspect(request, budget);
+    const char* diagnostic =
+        rhi::ComputeDispatchValidationSessionContract::inspect(request, budget);
     if (diagnostic || (diagnostic = quotaDiagnostic(budget, quotas)))
-        return {};
+        return Output::failure(diagnostic);
     if (device.backend() != rhi::Backend::Metal || !metalRhiIssuingResourceRegistry(device)) {
         diagnostic = "RHI-DISPATCH-SESSION-ORIGINAL-DEVICE";
-        return {};
+        return Output::failure(diagnostic);
     }
     const auto lifetime = device.originalDeviceLifetimeTicket();
     if ((diagnostic = device.validateOriginalDeviceLifetime(lifetime)))
-        return {};
-    const auto loss = device.observeOriginalDeviceNativeLoss(diagnostic);
+        return Output::failure(diagnostic);
+    const auto loss = device.observeOriginalDeviceNativeLoss();
     if (!loss)
-        return {};
+        return Output::failure(loss.status());
     for (const auto& quota : {quotas.session, quotas.artifact, quotas.input, quotas.pipeline})
         if (device.overlapsOriginalDeviceCpuOwner(quota)) {
             diagnostic = "RHI-DISPATCH-SESSION-DEVICE-QUOTA-OVERLAP";
-            return {};
+            return Output::failure(diagnostic);
         }
-    auto slot = device.reserveOriginalComputeDispatchValidation(
-        request, budget, quotas.session, diagnostic);
+    const rhi::ComputeDispatchDomainIssuer issuer(
+        device, request, lifetime, loss.value(), {}, nullptr);
+    auto slot = issuer.reserve(budget, quotas.session);
     if (!slot)
-        return {};
+        return Output::failure(slot.status());
     @autoreleasepool {
         try {
             core::CpuMemoryQuotaScope scope(quotas.session);
-            auto state = core::makeShared<State>(request, budget, quotas, lifetime, *loss, started);
+            auto state =
+                core::makeShared<State>(request, budget, quotas, lifetime, loss.value(), started);
             state->lossSource = sharedMetalRhiOriginalResultLossSource();
             const auto nativeDevice = metalRhiNativeDeviceIdentity();
             if (!state->lossSource || state->lossSource->lost()
                 || !core::SharedOwnerProjection::sameOwner(
                     state->lossSource->device(), nativeDevice)) {
                 diagnostic = "RHI-DISPATCH-SESSION-NATIVE-DEVICE";
-                return {};
+                return Output::failure(diagnostic);
             }
             if (gate
                 && (!gate->nativeRuntimeBacked || !gate->nativeEvent
                     || !core::SharedOwnerProjection::sameOwner(gate->nativeDevice, nativeDevice))) {
                 diagnostic = "RHI-DISPATCH-SESSION-GATE-DEVICE";
-                return {};
+                return Output::failure(diagnostic);
             }
             core::pmr::String detail{&core::defaultCpuMemoryResource()};
             const auto artifact =
@@ -346,13 +327,13 @@ std::shared_ptr<MetalDispatchValidationSession> MetalDispatchValidationSession::
             const bool probePinned = artifact && pinnedProbe(*artifact);
             if (!probePinned) {
                 diagnostic = "RHI-DISPATCH-VALIDATION-PROBE-CUSTODY";
-                return {};
+                return Output::failure(diagnostic);
             }
             const auto input = rhi::OriginalSingleEntryPipelineInput::prepare(
                 artifact, {1u, budget.maxInputCpuBytes}, quotas.input, detail);
             if (!input) {
                 diagnostic = "RHI-DISPATCH-SESSION-INPUT";
-                return {};
+                return Output::failure(diagnostic);
             }
             auto probe = core::makeShared<Probe>();
             {
@@ -362,7 +343,7 @@ std::shared_ptr<MetalDispatchValidationSession> MetalDispatchValidationSession::
                     rhi::buildPipelineLayoutDescFromShaderReflection(package.reflection));
                 if (!probe->layout) {
                     diagnostic = "RHI-DISPATCH-SESSION-LAYOUT";
-                    return {};
+                    return Output::failure(diagnostic);
                 }
                 rhi::ComputePipelineDesc desc;
                 desc.layout = probe->layout.get();
@@ -383,7 +364,7 @@ std::shared_ptr<MetalDispatchValidationSession> MetalDispatchValidationSession::
                     diagnostic);
             }
             if (!probe->pipeline)
-                return {};
+                return Output::failure(diagnostic);
             probe->native = metalRhiNativePayloadFor(*probe->pipeline);
             const auto& native = probe->native;
             if (!native || !native->nativeRuntimeBacked || !native->pipelineState
@@ -391,7 +372,7 @@ std::shared_ptr<MetalDispatchValidationSession> MetalDispatchValidationSession::
                 || native->computeWorkgroupSizeX != 8u || native->computeWorkgroupSizeY != 8u
                 || native->computeWorkgroupSizeZ != 1u || native->computeBufferFactsVersion != 1u) {
                 diagnostic = "RHI-DISPATCH-SESSION-PIPELINE";
-                return {};
+                return Output::failure(diagnostic);
             }
             for (const auto& binding : native->metalBindingSpace)
                 if (binding.set == 0u && binding.active) {
@@ -408,7 +389,7 @@ std::shared_ptr<MetalDispatchValidationSession> MetalDispatchValidationSession::
             if (!aligned || probe->uniformSlot == UINT32_MAX || probe->outputSlot == UINT32_MAX
                 || probe->uniformSlot == probe->outputSlot) {
                 diagnostic = "RHI-DISPATCH-SESSION-BUFFER-ABI";
-                return {};
+                return Output::failure(diagnostic);
             }
             state->ledger = NativeLedger::prepareCold({budget.maxNativeAllocationBytes},
                 {&NativeReservation::bytes},
@@ -416,13 +397,13 @@ std::shared_ptr<MetalDispatchValidationSession> MetalDispatchValidationSession::
                 quotas.session,
                 diagnostic);
             if (!state->ledger)
-                return {};
+                return Output::failure(diagnostic);
             auto result = core::makeShared<ResultOwners>();
-            result->deviceSlot = std::move(slot);
+            result->deviceSlot = std::move(slot).takeValue();
             result->reservation =
                 state->ledger->reserve({budget.maxNativeAllocationBytes}, 0u, diagnostic);
             if (!result->reservation)
-                return {};
+                return Output::failure(diagnostic);
             result->probe = std::move(probe);
             result->gate = std::move(gate);
             result->buffer = createMetalRhiTrackedNativeBufferObject(nativeDevice,
@@ -438,13 +419,13 @@ std::shared_ptr<MetalDispatchValidationSession> MetalDispatchValidationSession::
                 || !actualBuffer.allocatedSize
                 || actualBuffer.allocatedSize > budget.maxNativeAllocationBytes) {
                 diagnostic = "RHI-DISPATCH-SESSION-NATIVE-ALLOCATION";
-                return {};
+                return Output::failure(diagnostic);
             }
             state->actualBytes = result->actualBytes = actualBuffer.allocatedSize;
             result->queue = [actualDevice newCommandQueue];
             if (!result->queue || result->queue.device != actualDevice) {
                 diagnostic = "RHI-DISPATCH-SESSION-QUEUE";
-                return {};
+                return Output::failure(diagnostic);
             }
             state->lowering = rhi::semantics::ComputeDispatchValidationLowering::decide(
                 device.backend(),
@@ -456,16 +437,16 @@ std::shared_ptr<MetalDispatchValidationSession> MetalDispatchValidationSession::
                     bool(result->probe->pipeline) && bool(result->buffer) && bool(result->queue)});
             if (!state->lowering.coldValidationEligible || state->lowering.diagnostic) {
                 diagnostic = state->lowering.diagnostic;
-                return {};
+                return Output::failure(diagnostic);
             }
             state->result = std::move(result);
             auto session = core::makeShared<MetalDispatchValidationSession>(
                 ConstructionKey{}, std::move(state));
             diagnostic = session->advance();
-            return diagnostic ? nullptr : session;
+            return diagnostic ? Output::failure(diagnostic) : Output::success(std::move(session));
         } catch (const std::bad_alloc&) {
             diagnostic = "RHI-DISPATCH-SESSION-CPU-ALLOCATION";
-            return {};
+            return Output::failure(diagnostic);
         }
     }
 }

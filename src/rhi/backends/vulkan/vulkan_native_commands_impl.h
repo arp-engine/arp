@@ -9,10 +9,10 @@
 #include "rhi/backends/vulkan/vulkan_render_pass_resources.h"
 #include "rhi/backends/vulkan/vulkan_runtime.h"
 #include "rhi/backends/vulkan/vulkan_staging_upload_pool.h"
-#include "rhi/frontend/bindless_binding_preparation.h"
-#include "rhi/frontend/bindless_snapshot.h"
-#include "rhi/frontend/command_retention_storage.h"
-#include "rhi/frontend/transfer_recorded_staging_upload.h"
+#include "rhi/frontend/bindless/bindless_binding_preparation.h"
+#include "rhi/frontend/bindless/bindless_snapshot.h"
+#include "rhi/frontend/command/command_retention_storage.h"
+#include "rhi/frontend/transfer/transfer_recorded_staging_upload.h"
 
 #include <algorithm>
 #include <array>
@@ -24,7 +24,6 @@ namespace arp::rhi_vulkan {
 
 class VulkanRhiQueryPoolPayload;
 class VulkanOriginalCommandCustody;
-class VulkanConformanceClearFrame;
 
 struct VulkanRhiOrdinaryRenderPassContent;
 
@@ -66,9 +65,25 @@ struct VulkanRhiNativeCommandPayload::Impl {
           indexedSnapshots(retention.maxBindlessSnapshots),
           indexedFaultLatches(retention.maxBindlessSnapshots)
     {
+        maxResourceOwners = retention.maxResourceOwners;
+        if (!device.syntheticRuntime() && !storage && !retention.retentionBudget
+            && !retention.maxBindlessPipelines && !retention.maxBindlessSnapshots
+            && !retention.maxBindlessIndirectAccesses && !retention.maxBindlessIndirectProcessors
+            && !retention.maxBindlessGraphicsAccesses)
+            maxResourceOwners = retention.maxResourceOwners.value_or(0u);
+        if (maxResourceOwners)
+            retainedResources.reserve(*maxResourceOwners);
         pendingBindlessFaults.reserve(retention.maxBindlessSnapshots);
         bindlessFaultOutcomes.reserve(retention.maxBindlessSnapshots);
         leasedBindlessFaultLatches.reserve(retention.maxBindlessSnapshots);
+        maxRecordedCommands = retention.maxRecordedCommandCount;
+        if (!storage && maxRecordedCommands) {
+            // Each ordinary barrier command appends one entry to one array.
+            // Reserve the declared command ceiling for each existing kind.
+            pendingBufferBarriers.reserve(*maxRecordedCommands);
+            pendingImageBarriers.reserve(*maxRecordedCommands);
+            pendingMemoryBarriers.reserve(*maxRecordedCommands);
+        }
         if (storage) {
             recordingStorage = *storage;
             pendingBufferBarriers.reserve(storage->bufferBarriers);
@@ -116,32 +131,18 @@ struct VulkanRhiNativeCommandPayload::Impl {
     core::pmr::Vector<VkBufferMemoryBarrier> pendingBufferBarriers;
     core::pmr::Vector<VkMemoryBarrier> pendingMemoryBarriers;
     std::optional<VulkanRhiRecordingStorageLimits> recordingStorage;
+    std::optional<std::uint32_t> maxRecordedCommands;
     std::size_t recordedBufferBarriers = 0u, recordedImageBarriers = 0u,
                 recordedMemoryBarriers = 0u;
     const char* recordingStorageFailure = nullptr;
     VkPipelineStageFlags pendingSourceStages = 0;
     VkPipelineStageFlags pendingDestinationStages = 0;
-    VkBuffer scratchIndexBuffer = VK_NULL_HANDLE;
-    std::shared_ptr<void> scratchIndexAllocationPayload;
-    std::uint32_t scratchIndexCapacity = 0;
     core::pmr::Vector<std::shared_ptr<VulkanRhiNativeResourcePayload>> retainedResources;
+    std::size_t lastRetainedResourceIndex = 0u;
+    std::optional<std::uint32_t> maxResourceOwners;
     // Logical references remain charged per recording operation, even when
     // only one owner of an exact physical resource version needs to be pinned.
     std::size_t retainedResourceReferenceCount = 0u;
-
-    template <class Owner> void retainResourceVersion(Owner&& owner)
-    {
-        const auto less = [](const auto& lhs, const auto& rhs) {
-            if (lhs.get() != rhs.get())
-                return std::less<const VulkanRhiNativeResourcePayload*>{}(lhs.get(), rhs.get());
-            return lhs.owner_before(rhs);
-        };
-        const auto position =
-            std::lower_bound(retainedResources.begin(), retainedResources.end(), owner, less);
-        if (position == retainedResources.end() || less(owner, *position))
-            retainedResources.insert(position, std::forward<Owner>(owner));
-        ++retainedResourceReferenceCount;
-    }
 
     core::UniquePtr<rhi::common::CommandRetentionStorage> recordingRetention;
     core::UniquePtr<core::MutationJournal> retainedResourceStates;
@@ -234,7 +235,7 @@ struct VulkanRhiNativeCommandPayload::Impl {
     bool timestampResolved = false;
     bool hasSwapchainFrameSync = false;
     std::shared_ptr<VulkanOriginalCommandCustody> originalBindlessCustody;
-    std::shared_ptr<VulkanConformanceClearFrame> conformanceClear;
+
     // Unknown queue invocation is retained; an unsignalled fence is not a
     // completion proof. Explicit drain reports the quarantine until resolved.
     bool originalSubmissionUnproven = false;

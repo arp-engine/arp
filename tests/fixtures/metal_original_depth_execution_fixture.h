@@ -4,7 +4,7 @@
 #include "original_mixed_depth_storage_plan_fixture.h"
 #include "original_native_depth_root_preparation_fixture.h"
 #include "rhi/backends/metal/metal_original_bindless_command.h"
-#include "rhi/frontend/completed_depth_texture_source.h"
+#include "rhi/frontend/resource/completed_depth_texture_source.h"
 
 #include <cmath>
 
@@ -30,16 +30,17 @@ struct MetalDepthRootBackendFixture {
         bool execute)
     {
         using namespace rhi;
-        auto encoder = device.createCommandEncoder({"depth standalone refusal", 1u, 1u});
+        auto encoder =
+            device.createCommandEncoder({"depth standalone refusal", 1u, 1u}).takeValue();
         assert(encoder);
         auto pass = encoder->beginComputePass({"depth standalone refusal"});
         assert(pass);
-        const auto selected = pass->setPipeline(*pipeline);
-        assert(!selected.success
-            && selected.diagnostics
+        const auto selected = pass.value()->setPipeline(*pipeline);
+        assert(!selected.ok()
+            && selected.status().diagnosticIdView()
                 == (execute ? "RHI-BINDLESS-ORIGINAL-EXECUTION-PUBLIC-ROOT-REQUIRED"
                             : "RHI-BINDLESS-ORIGINAL-PREPARATION-NOT-EXECUTABLE"));
-        assert(pass->end().success);
+        assert(pass.value()->end().ok());
     }
 
     template <class Root, class Snapshot, class Proof>
@@ -272,7 +273,7 @@ struct MetalDepthRootBackendFixture {
                             }
                             return nullptr;
                         }));
-                    blocked->wait();
+                    blocked->wait().requireSuccess();
                     assert(tx->status()
                         == (terminal == 2u ? Tx::Status::Invalidated : Tx::Status::Committed));
                     assert(bool(result->publishedBytes()) == (terminal != 2u));
@@ -373,7 +374,8 @@ public:
             {
                 core::CpuMemoryQuotaScope allocation(quota);
                 object =
-                    device->createTextureView(*target->originalParentLease()->originalObject(), vd);
+                    device->createTextureView(*target->originalParentLease()->originalObject(), vd)
+                        .takeValue();
             }
             assert(object);
             auto lease = OriginalCommandTextureViewLease::prepareOriginal(

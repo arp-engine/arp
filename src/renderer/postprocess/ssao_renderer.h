@@ -44,68 +44,67 @@ private:
         const SsaoRendererDesc& desc, const rhi::ShaderPackageDesc* preparedPackage)
     {
         reset();
-
-        const auto validated =
-            detail::validateRendererCreateDesc(desc.shaderPath, desc.colorFormat, desc.extent);
-        if (!validated.success) {
-            return validated;
-        }
-
-        auto layoutDesc = ssaoPipelineLayoutDesc("SsaoInputSet");
-        pipelineLayout_ = device_.createPipelineLayout(layoutDesc);
-        if (!pipelineLayout_) {
-            return RendererResult{false, "SSAO RHI pipeline layout creation failed"};
-        }
-
-        shaderPackage_ = preparedPackage
-            ? *preparedPackage
-            : detail::makeGraphicsShaderPackage(
-                  "SsaoRhi", desc.shaderPath, sizeof(SsaoPushConstants));
-        const auto reflectionHydration =
-            detail::validateGeneratedReflectionHydration(shaderPackage_);
-        if (!reflectionHydration.success) {
-            return reflectionHydration;
-        }
-        for (const auto& binding : layoutDesc.descriptorLayouts.front().bindings) {
-            shaderPackage_.reflection.descriptorBindings.push_back(
-                rhi::makeShaderReflectionBinding(kSsaoInputSetIndex, binding));
-        }
-        const auto shaderValidation = rhi::validateShaderPackage(shaderPackage_);
-        if (!shaderValidation.success) {
-            return RendererResult{false, shaderValidation.diagnostics};
-        }
-
-        auto pipelineDesc = detail::makeRenderPipelineDesc(
-            "SsaoRhiPipeline", *pipelineLayout_, shaderPackage_, desc.colorFormat, desc.extent);
-        useDynamicRasterViewport(pipelineDesc);
-        pipeline_ = device_.createRenderPipeline(pipelineDesc);
-        if (!pipeline_) {
-            const auto validation = device_.validateRenderPipeline(pipelineDesc);
-            return RendererResult{
-                false,
-                validation.diagnostics.empty() ? "SSAO RHI render pipeline creation failed"
-                                               : validation.diagnostics,
-            };
-        }
-
-        descriptorArena_ = device_.createDescriptorArena({
-            "SsaoDescriptorArena",
-            kSsaoDescriptorSetSlots,
-            kSsaoDescriptorSetSlots,
-        });
-        if (!descriptorArena_) {
-            return RendererResult{false, "SSAO RHI descriptor arena creation failed"};
-        }
-        for (std::uint32_t slot = 0; slot < kSsaoDescriptorSetSlots; ++slot) {
-            descriptorSets_[slot] = descriptorArena_->allocateDescriptorSet({
-                "SsaoInputSet",
-                layoutDesc.descriptorLayouts[0],
-            });
-            if (!descriptorSets_[slot]) {
-                return RendererResult{false, "SSAO RHI descriptor set allocation failed"};
+        auto result = [&]() -> RendererResult {
+            const auto validated =
+                detail::validateRendererCreateDesc(desc.shaderPath, desc.colorFormat, desc.extent);
+            if (!validated.success) {
+                return validated;
             }
-        }
-        return RendererResult{true, ""};
+
+            auto layoutDesc = ssaoPipelineLayoutDesc("SsaoInputSet");
+            auto objectCreation0 = device_.createPipelineLayout(layoutDesc);
+            if (!objectCreation0)
+                return RendererResult{false, objectCreation0.status().diagnosticId()};
+            pipelineLayout_ = std::move(objectCreation0).takeValue();
+
+            shaderPackage_ = preparedPackage
+                ? *preparedPackage
+                : detail::makeGraphicsShaderPackage(
+                      "SsaoRhi", desc.shaderPath, sizeof(SsaoPushConstants));
+            const auto reflectionHydration =
+                detail::validateGeneratedReflectionHydration(shaderPackage_);
+            if (!reflectionHydration.success) {
+                return reflectionHydration;
+            }
+            for (const auto& binding : layoutDesc.descriptorLayouts.front().bindings) {
+                shaderPackage_.reflection.descriptorBindings.push_back(
+                    rhi::makeShaderReflectionBinding(kSsaoInputSetIndex, binding));
+            }
+            const auto shaderValidation = rhi::validateShaderPackage(shaderPackage_);
+            if (!shaderValidation.success) {
+                return RendererResult{false, shaderValidation.diagnostics};
+            }
+
+            auto pipelineDesc = detail::makeRenderPipelineDesc(
+                "SsaoRhiPipeline", *pipelineLayout_, shaderPackage_, desc.colorFormat, desc.extent);
+            useDynamicRasterViewport(pipelineDesc);
+            auto objectCreation1 = device_.createRenderPipeline(pipelineDesc);
+            if (!objectCreation1)
+                return RendererResult{false, objectCreation1.status().diagnosticId()};
+            pipeline_ = std::move(objectCreation1).takeValue();
+
+            auto objectCreation2 = device_.createDescriptorArena({
+                "SsaoDescriptorArena",
+                kSsaoDescriptorSetSlots,
+                kSsaoDescriptorSetSlots,
+            });
+            if (!objectCreation2)
+                return RendererResult{false, objectCreation2.status().diagnosticId()};
+            descriptorArena_ = std::move(objectCreation2).takeValue();
+            for (std::uint32_t slot = 0; slot < kSsaoDescriptorSetSlots; ++slot) {
+                auto descriptorCreation0 = descriptorArena_->allocateDescriptorSet({
+                    "SsaoInputSet",
+                    layoutDesc.descriptorLayouts[0],
+                });
+                if (!descriptorCreation0)
+                    return RendererResult{false, descriptorCreation0.status().diagnosticId()};
+                descriptorSets_[slot] = std::move(descriptorCreation0).takeValue();
+            }
+            return RendererResult{true, ""};
+        }();
+        if (!result.success)
+            reset();
+        return result;
     }
 
 public:
@@ -113,11 +112,32 @@ public:
         rhi::GpuTexture& sourceDepth,
         const SsaoSettings& settings = {})
     {
-        auto encoder = device_.createCommandEncoder({"SsaoRenderer"});
-        if (!encoder) {
-            return RendererResult{false, "SSAO RHI command encoder creation failed"};
+        rhi::CommandEncoderDesc recording{"SsaoRenderer"};
+        recording.maxVertexBufferSlots = 0u;
+        // One input transition and eight pass/bind/raster/push/draw commands.
+        recording.maxRecordedCommandCount = 9u;
+        recording.maxDescriptorStorageBytes = 0u;
+        if (device_.capabilities().explicitFeatures.ordinaryResourceOwnerReservation)
+            recording.maxResourceOwners = 4u; // Output, pipeline and depth view/parent.
+        auto objectCreation3 = device_.createCommandEncoder(recording);
+        if (!objectCreation3)
+            return RendererResult{false, objectCreation3.status().diagnosticId()};
+        auto encoder = std::move(objectCreation3).takeValue();
+        std::uint32_t slot = 0;
+        const auto prepared = prepareFrame(frame, sourceDepth, slot);
+        if (!prepared.success) {
+            return prepared;
         }
-        const auto recorded = recordStandaloneFrame(*encoder, frame, sourceDepth, settings);
+
+        const auto recorded = recordSsaoPass(*encoder,
+            SsaoRhiDrawDesc{
+                sourceDepth,
+                *frame.colorTexture,
+                *pipeline_,
+                *descriptorSets_[slot],
+                buildSsaoPushConstants(detail::extent2D(sourceDepth.desc().extent), settings),
+                true,
+            });
         if (!recorded.success) {
             return recorded;
         }
@@ -129,7 +149,22 @@ public:
         rhi::GpuTexture& sourceDepth,
         const SsaoSettings& settings = {})
     {
-        return recordGraphFrame(context.commands(), frame, sourceDepth, settings);
+        std::uint32_t slot = 0;
+        const auto prepared = prepareFrame(frame, sourceDepth, slot);
+        if (!prepared.success) {
+            return prepared;
+        }
+
+        return recordSsaoPass(context.commands(),
+            SsaoRhiDrawDesc{
+                sourceDepth,
+                *frame.colorTexture,
+                *pipeline_,
+                *descriptorSets_[slot],
+                buildSsaoPushConstants(detail::extent2D(sourceDepth.desc().extent), settings),
+                true,
+            },
+            false); // FrameGraph owns input transitions.
     }
 
     const rhi::RenderPipeline* graphicsPipeline() const { return pipeline_.get(); }
@@ -161,7 +196,7 @@ private:
             return RendererResult{true, ""};
         }
 
-        auto nextDepthInputView = device_.createTextureView(sourceDepth,
+        auto textureCreation0 = device_.createTextureView(sourceDepth,
             {
                 "SsaoSceneDepthInput",
                 sourceDepth.desc().format,
@@ -173,9 +208,10 @@ private:
                 1u,
                 rhi::TextureAspect::Depth,
             });
-        if (!nextDepthInputView) {
-            return RendererResult{false, "SSAO RHI depth input texture view creation failed"};
-        }
+        if (!textureCreation0)
+            return RendererResult{false, textureCreation0.status().diagnosticId()};
+        auto nextDepthInputView = std::move(textureCreation0).takeValue();
+        boundInputDepths_[slot] = {};
         const auto depthWritten = descriptorSets_[slot]->write({
             0,
             rhi::DescriptorType::SampledTexture,
@@ -207,50 +243,6 @@ private:
             return descriptorReady;
         }
         return RendererResult{true, ""};
-    }
-
-    RendererResult recordGraphFrame(rhi::CommandEncoder& encoder,
-        const RenderFrameContext& frame,
-        rhi::GpuTexture& sourceDepth,
-        const SsaoSettings& settings)
-    {
-        std::uint32_t slot = 0;
-        const auto prepared = prepareFrame(frame, sourceDepth, slot);
-        if (!prepared.success) {
-            return prepared;
-        }
-
-        return recordSsaoDrawCommands(encoder,
-            SsaoRhiDrawDesc{
-                sourceDepth,
-                *frame.colorTexture,
-                *pipeline_,
-                *descriptorSets_[slot],
-                buildSsaoPushConstants(detail::extent2D(sourceDepth.desc().extent), settings),
-                true,
-            });
-    }
-
-    RendererResult recordStandaloneFrame(rhi::CommandEncoder& encoder,
-        const RenderFrameContext& frame,
-        rhi::GpuTexture& sourceDepth,
-        const SsaoSettings& settings)
-    {
-        std::uint32_t slot = 0;
-        const auto prepared = prepareFrame(frame, sourceDepth, slot);
-        if (!prepared.success) {
-            return prepared;
-        }
-
-        return recordSsaoPass(encoder,
-            SsaoRhiDrawDesc{
-                sourceDepth,
-                *frame.colorTexture,
-                *pipeline_,
-                *descriptorSets_[slot],
-                buildSsaoPushConstants(detail::extent2D(sourceDepth.desc().extent), settings),
-                true,
-            });
     }
 
     rhi::GpuDevice& device_;

@@ -6,62 +6,62 @@ namespace arp::renderer::detail {
 // Shared scene-raster contracts; resource/material interpretation stays in renderer.
 class SceneMeshContract final {
 public:
-    static bool sameProfile(const BasicWorldMeshProfile& a, const BasicWorldMeshProfile& b) noexcept
+    struct Surface {
+        const RenderResourceLease* mesh = nullptr;
+        const RenderResourceLease* material = nullptr;
+        core::Vec4 tint{1, 1, 1, 1};
+    };
+
+    static Surface surface(const RenderProxy& proxy) noexcept
     {
-        return a.contractVersion == b.contractVersion && a.worldSpaceStatic == b.worldSpaceStatic
-            && a.indexPolicy == b.indexPolicy && a.maxVertices == b.maxVertices
-            && a.maxIndices == b.maxIndices && a.maxSections == b.maxSections
-            && a.materialCount == b.materialCount && a.instanceCount == b.instanceCount
-            && a.maxVertexBytes == b.maxVertexBytes && a.maxIndexBytes == b.maxIndexBytes;
+        if (const auto* p = std::get_if<MeshProxy>(&proxy.payload))
+            return {&p->mesh, &p->material, p->baseColorTint};
+        if (const auto* p = std::get_if<TerrainProxy>(&proxy.payload))
+            return {&p->terrain, &p->material, p->baseColorTint};
+        return {};
     }
 
-    static bool sameItem(
-        const scene3d::Scene3DRenderItem& a, const scene3d::Scene3DRenderItem& b) noexcept
+    static const char* validateItem(const RenderProxy& proxy) noexcept
     {
-        const auto& x = a.worldTransform;
-        const auto& y = b.worldTransform;
-        return a.kind == b.kind && a.objectId == b.objectId && a.mesh == b.mesh
-            && a.terrain == b.terrain && a.material == b.material
-            && x.translation.x == y.translation.x && x.translation.y == y.translation.y
-            && x.translation.z == y.translation.z && x.scale.x == y.scale.x
-            && x.scale.y == y.scale.y && x.scale.z == y.scale.z && x.rotation.x == y.rotation.x
-            && x.rotation.y == y.rotation.y && x.rotation.z == y.rotation.z
-            && x.rotation.w == y.rotation.w && a.baseColorTint.x == b.baseColorTint.x
-            && a.baseColorTint.y == b.baseColorTint.y && a.baseColorTint.z == b.baseColorTint.z
-            && a.baseColorTint.w == b.baseColorTint.w;
-    }
-
-    static const char* validateItem(const scene3d::Scene3DRenderItem& item) noexcept
-    {
-        const auto& t = item.worldTransform;
-        if (!item.objectId.valid() || !item.material.valid()
-            || (item.kind == scene3d::Scene3DRenderItemKind::Mesh && !item.mesh.valid())
-            || (item.kind == scene3d::Scene3DRenderItemKind::Terrain && !item.terrain.valid()))
-            return "SCENE-OPAQUE-ITEM-IDENTITY";
-        if (item.kind != scene3d::Scene3DRenderItemKind::Mesh
-            && item.kind != scene3d::Scene3DRenderItemKind::Terrain)
+        const auto s = surface(proxy);
+        if (!s.mesh)
             return "SCENE-OPAQUE-ITEM-KIND";
-        for (const auto value : {t.translation.x,
-                 t.translation.y,
-                 t.translation.z,
-                 t.scale.x,
-                 t.scale.y,
-                 t.scale.z,
-                 t.rotation.x,
-                 t.rotation.y,
-                 t.rotation.z,
-                 t.rotation.w})
-            if (!std::isfinite(value))
-                return "SCENE-OPAQUE-TRANSFORM-NONFINITE";
-        const auto rotationLength = t.rotation.x * t.rotation.x + t.rotation.y * t.rotation.y
-            + t.rotation.z * t.rotation.z + t.rotation.w * t.rotation.w;
-        if (!std::isfinite(rotationLength) || rotationLength <= 0.f || t.scale.x == 0.f
-            || t.scale.y == 0.f || t.scale.z == 0.f)
-            return "SCENE-OPAQUE-TRANSFORM-SINGULAR";
-        for (const auto value : {item.baseColorTint.x, item.baseColorTint.y, item.baseColorTint.z})
-            if (!std::isfinite(value) || value < 0.f || value > 1.f)
+        const auto kind = std::holds_alternative<MeshProxy>(proxy.payload)
+            ? RenderResourceKind::Mesh
+            : RenderResourceKind::Terrain;
+        if (!proxy.properties.id.valid() || !s.mesh->valid(kind)
+            || !s.material->valid(RenderResourceKind::Material))
+            return "SCENE-OPAQUE-ITEM-IDENTITY";
+        if (!dynamic_cast<const SurfaceMeshResource*>(s.mesh->data.get())
+            || !dynamic_cast<const SurfaceMaterialSetResource*>(s.material->data.get()))
+            return "SCENE-OPAQUE-RESOURCE-TYPE";
+        for (float f : {s.tint.x, s.tint.y, s.tint.z})
+            if (!std::isfinite(f) || f < 0.f || f > 1.f)
                 return "SCENE-OPAQUE-TINT";
-        return item.baseColorTint.w == 1.f ? nullptr : "SCENE-OPAQUE-TINT";
+        return s.tint.w == 1.f ? nullptr : "SCENE-OPAQUE-TINT";
+    }
+
+    static bool sameItem(const RenderProxy& a, const RenderProxy& b) noexcept
+    {
+        const auto x = surface(a), y = surface(b);
+        return x.mesh && y.mesh && a.payload.index() == b.payload.index()
+            && a.properties.id == b.properties.id
+            && a.properties.worldTransform.m == b.properties.worldTransform.m
+            && x.tint.x == y.tint.x && x.tint.y == y.tint.y && x.tint.z == y.tint.z
+            && x.tint.w == y.tint.w;
+    }
+
+    static bool sameResources(const RenderProxy& a, const RenderProxy& b) noexcept
+    {
+        const auto x = surface(a), y = surface(b);
+        if (!x.mesh || !y.mesh)
+            return false;
+        const auto same = [](const RenderResourceLease& x, const RenderResourceLease& y) {
+            return x.id.slot == y.id.slot && x.id.generation == y.id.generation
+                && x.id.version == y.id.version
+                && core::SharedOwnerProjection::sameOwner(x.data, y.data);
+        };
+        return same(*x.mesh, *y.mesh) && same(*x.material, *y.material);
     }
 };
 
@@ -85,30 +85,32 @@ public:
         return nullptr;
     }
 
-    static const char* makeBuffer(rhi::GpuDevice& device,
+    static rhi::Result<std::shared_ptr<const rhi::OriginalCommandBufferLease>> makeBuffer(
+        rhi::GpuDevice& device,
         const void* data,
         std::uint64_t size,
         rhi::ResourceUsage usage,
-        const SceneOpaqueProducerBudget& budget,
-        std::shared_ptr<const rhi::OriginalCommandBufferLease>& output)
+        const SceneOpaqueProducerBudget& budget)
     {
         using namespace rhi;
         using Lease = OriginalCommandBufferLease;
+        using Output = Result<std::shared_ptr<const Lease>>;
         auto capacity = core::makeShared<core::AtomicCapacityLease>(budget.retainedGpuBytes, size);
         if (!capacity->charged())
-            return "SCENE-OPAQUE-GPU-BUDGET";
-        auto object = device.createBuffer({"SceneOpaque.Immutable",
+            return Output::failure("SCENE-OPAQUE-GPU-BUDGET");
+        auto bufferCreation0 = device.createBuffer({"SceneOpaque.Immutable",
             size,
             usage,
             MemoryUsage::CpuToGpu,
             ResourceState::ShaderRead});
-        if (!object)
-            return "SCENE-OPAQUE-BUFFER-CREATE";
+        if (!bufferCreation0)
+            return Output::failure(bufferCreation0.status());
+        auto object = std::move(bufferCreation0).takeValue();
         if (const auto* id = device.validateOriginalResourceRegistration(*object))
-            return id;
+            return Output::failure(id);
         const auto initialized = device.writeBuffer(*object, data, size);
-        if (!initialized.success)
-            return "SCENE-OPAQUE-BUFFER-INITIALIZATION";
+        if (!initialized.ok())
+            return Output::failure(initialized);
         object->sealWrites();
         const char* id = nullptr;
         auto lease = Lease::prepareColdOriginal(object,
@@ -116,10 +118,11 @@ public:
             budget.sourceQuota,
             id,
             {capacity, {}});
-        if (!lease || (id = Lease::adoptOriginal(lease, object)))
-            return id ? id : "SCENE-OPAQUE-BUFFER-LEASE";
-        output = std::move(lease);
-        return nullptr;
+        if (!lease)
+            return Output::failure(id ? id : "SCENE-OPAQUE-BUFFER-LEASE");
+        if (const auto* adopted = Lease::adoptOriginal(lease, object))
+            return Output::failure(adopted);
+        return Output::success(std::move(lease));
     }
 };
 } // namespace arp::renderer::detail

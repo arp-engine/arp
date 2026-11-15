@@ -2,40 +2,36 @@
 #include "core/ownership/bounded_retainer.h"
 #include "null_backend_internal.h"
 #include "null_bindless.h"
-#include "rhi/frontend/command_attachment_validation.h"
-#include "rhi/frontend/command_recorded_state.h"
-#include "rhi/frontend/command_retention_validation.h"
-#include "rhi/frontend/descriptor_bound_descriptor_slots.h"
-#include "rhi/frontend/descriptor_resource_validation.h"
-#include "rhi/frontend/descriptor_set_validation.h"
-#include "rhi/frontend/resource_access_usage.h"
-#include "rhi/frontend/resource_memory_barrier.h"
+#include "rhi/frontend/command/command_attachment_validation.h"
+#include "rhi/frontend/command/command_draw_validation.h"
+#include "rhi/frontend/command/command_recorded_state.h"
+#include "rhi/frontend/command/command_retention_storage.h"
+#include "rhi/frontend/command/recording_lifecycle.h"
+#include "rhi/frontend/descriptor/descriptor_bound_descriptor_slots.h"
+#include "rhi/frontend/descriptor/descriptor_resource_validation.h"
+#include "rhi/frontend/descriptor/descriptor_set_validation.h"
+#include "rhi/frontend/model/command_recording_state.h"
+#include "rhi/frontend/model/indirect_sequence_range.h"
+#include "rhi/frontend/pipeline/pipeline_state_copy.h"
+#include "rhi/frontend/resource/resource_access_usage.h"
 #include "rhi/gpu_extensions.h"
 #include "rhi/gpu_pipeline.h"
-#include "rhi/semantics/push_constant_validation.h"
+#include "rhi/semantics/command_retention_validation.h"
+#include "rhi/semantics/compute_dispatch_recording.h"
+#include "rhi/semantics/push_constant_validation_values.h"
+#include "rhi/semantics/resource_memory_barrier.h"
 #include "rhi/semantics/viewport_scissor_validation.h"
 
+#include <algorithm>
 #include <array>
+#include <initializer_list>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 
 // region Null command validation
 namespace arp::rhi::null_backend {
-
-namespace {
-
-bool coversStages(ShaderStage available, ShaderStage required)
-{
-    return (available & required) == required;
-}
-
-bool pushConstantUpdateEndOverflows(std::uint32_t offsetBytes, std::uint32_t sizeBytes)
-{
-    return offsetBytes + sizeBytes < offsetBytes;
-}
-
-} // namespace
 
 ValidationResult validateDescriptorTableBinding(
     const PipelineLayout* pipelineLayout, std::uint32_t set, const DescriptorTable& descriptorTable)
@@ -55,42 +51,6 @@ ValidationResult validateDescriptorTableBinding(
         descriptorTable, DescriptorContentRequirement::WrittenElements);
 }
 
-ValidationResult validatePushConstantBinding(const PipelineLayout* pipelineLayout,
-    ShaderStage allowedStages,
-    ShaderStage stages,
-    std::uint32_t offsetBytes,
-    std::uint32_t sizeBytes)
-{
-    if (!pipelineLayout) {
-        return {false, "pipeline must be bound before push constant update"};
-    }
-    if (stages == ShaderStage::None) {
-        return {false, "push constant update requires shader stage visibility"};
-    }
-    if (!coversStages(allowedStages, stages)) {
-        return {false, "push constant shader stage does not match command pass"};
-    }
-    if (sizeBytes == 0) {
-        return {false, "push constant update size is empty"};
-    }
-    if (pushConstantUpdateEndOverflows(offsetBytes, sizeBytes)) {
-        return {false, "push constant update offset and size overflow"};
-    }
-
-    const auto requestedEnd =
-        static_cast<std::uint64_t>(offsetBytes) + static_cast<std::uint64_t>(sizeBytes);
-    for (const auto& range : pipelineLayout->desc().pushConstantRanges) {
-        const auto rangeEnd = static_cast<std::uint64_t>(range.offsetBytes)
-            + static_cast<std::uint64_t>(range.sizeBytes);
-        if (coversStages(range.stages, stages) && offsetBytes >= range.offsetBytes
-            && requestedEnd <= rangeEnd) {
-            return {true, ""};
-        }
-    }
-
-    return {false, "push constant update is not covered by pipeline layout"};
-}
-
 // endregion Null command validation
 
 // region Null commands
@@ -105,30 +65,50 @@ enum class ActivePassKind {
 };
 
 struct RecorderState {
-    RecorderState(const CommandEncoderDesc& desc, const BindlessCrossExtension* owner)
-        : issuer(owner), retainedPipelines(desc.maxBindlessPipelines),
+    struct VertexBinding {
+        std::uint64_t bufferBytes, offsetBytes;
+    };
+
+    RecorderState(const CommandEncoderDesc& desc,
+        const BindlessCrossExtension* owner,
+        ResourceRegistryPtr resources,
+        core::UniquePtr<common::CommandRetentionStorage> indices)
+        : issuer(owner), registry(std::move(resources)), indexContents(std::move(indices)),
+          retainedPipelines(desc.maxBindlessPipelines),
           retainedSnapshots(desc.maxBindlessSnapshots),
           indirectAccesses(desc.maxBindlessIndirectAccesses),
           retainedBindings(desc.maxBindlessSnapshots),
-          graphicsAccesses(desc.maxBindlessGraphicsAccesses, BindlessAccessRetention::GraphicsPass)
-    {}
+          graphicsAccesses(desc.maxBindlessGraphicsAccesses, BindlessAccessRetention::GraphicsPass),
+          maxResourceOwners(desc.maxResourceOwners)
+    {
+        vertexBindings.resize(desc.maxVertexBufferSlots.value_or(0u));
+        if (maxResourceOwners)
+            resourceOwners.reserve(*maxResourceOwners);
+        lifecycle.observeCommandCount(commandCount);
+    }
 
     const BindlessCrossExtension* issuer = nullptr;
+    ResourceRegistryPtr registry;
+    core::UniquePtr<common::CommandRetentionStorage> indexContents;
     std::uint64_t recordingIdentity = allocateGpuResourceId().value;
     core::BoundedRetainer<BindlessPipelineState> retainedPipelines;
     core::BoundedRetainer<BindlessSnapshot> retainedSnapshots;
     BindlessIndirectDeclarations indirectAccesses;
     core::BoundedRetainer<BindlessPreparedBinding> retainedBindings;
     BindlessRetainedDeclarations graphicsAccesses;
+    std::optional<std::uint32_t> maxResourceOwners;
+    core::pmr::Vector<std::uint64_t> resourceOwners{&core::defaultCpuMemoryResource()};
+    core::pmr::Vector<std::optional<VertexBinding>> vertexBindings{
+        &core::defaultCpuMemoryResource()};
     std::shared_ptr<const BindlessPreparedGraphicsBinding> pendingGraphics;
     std::uint32_t commandCount = 0;
-    bool finished = false;
+    RecordingLifecycle lifecycle;
     ActivePassKind activePass = ActivePassKind::None;
-    CommandValidationResult lastValidation{true, "", 0, CommandValidationStatus::Success, ""};
+    CommandValidationResult lastValidation = arp::rhi::CommandValidationResult::recorded(0);
 
     CommandValidationResult succeed()
     {
-        lastValidation = {true, "", commandCount, CommandValidationStatus::Success, ""};
+        lastValidation = arp::rhi::CommandValidationResult::recorded(commandCount);
         return lastValidation;
     }
 
@@ -138,13 +118,140 @@ struct RecorderState {
         return succeed();
     }
 
-    CommandValidationResult fail(std::pmr::string diagnostics)
+    CommandValidationResult fail(std::string_view diagnosticId)
     {
-        lastValidation = {false, std::move(diagnostics), commandCount};
+        lastValidation = CommandValidationResult::failure(diagnosticId, commandCount);
         return lastValidation;
     }
 
-    bool hasActivePass() const { return activePass != ActivePassKind::None; }
+    bool hasActivePass() const { return lifecycle.active(); }
+
+    // Null models dependency slots only. Native ownership stays with native
+    // backends. A complete dependency batch rolls back its appended suffix on
+    // failure, before any command/state/binding is published.
+    template <class DependenciesAt>
+    bool admitOwners(std::size_t count, DependenciesAt dependenciesAt)
+    {
+        if (!maxResourceOwners)
+            return true;
+        const auto originalSize = resourceOwners.size();
+        const auto reject = [&](const char* id) {
+            resourceOwners.resize(originalSize);
+            lifecycle.fail();
+            fail(id);
+            return false;
+        };
+        for (std::size_t i = 0u; i < count; ++i) {
+            const auto dependencies = dependenciesAt(i);
+            if (!dependencies)
+                return reject("RHI-NULL-RESOURCE-OWNER-IDENTITY");
+            for (const auto id : *dependencies) {
+                if (!id
+                    || std::find(resourceOwners.begin(), resourceOwners.end(), id)
+                        != resourceOwners.end())
+                    continue;
+                if (resourceOwners.size() == *maxResourceOwners)
+                    return reject("RHI-RECORDING-RESOURCE-OWNER-CAPACITY");
+                resourceOwners.push_back(id);
+            }
+        }
+        return true;
+    }
+
+    bool admitResources(std::initializer_list<GpuResourceId> resources)
+    {
+        return admitOwners(resources.size(), [&](std::size_t i) {
+            return registry ? registry->recordingDependencies(resources.begin()[i])
+                            : std::optional<std::array<std::uint64_t, 2u>>{};
+        });
+    }
+
+    bool admitUpload(GpuResourceId destination)
+    {
+        if (!maxResourceOwners)
+            return true;
+        const auto staging = allocateGpuResourceId().value;
+        return admitOwners(2u, [&](std::size_t i) -> std::optional<std::array<std::uint64_t, 2u>> {
+            if (i == 0u)
+                return registry ? registry->recordingDependencies(destination)
+                                : std::optional<std::array<std::uint64_t, 2u>>{};
+            if (!staging)
+                return {};
+            return std::array<std::uint64_t, 2u>{staging, 0u};
+        });
+    }
+
+    template <class Pipeline> bool admitPipeline(const Pipeline& pipeline)
+    {
+        return admitOwners(1u, [&](std::size_t) -> std::optional<std::array<std::uint64_t, 2u>> {
+            const auto id = ordinaryPipelineRecordingIdentity(pipeline, registry);
+            if (!id)
+                return {};
+            return std::array<std::uint64_t, 2u>{id, 0u};
+        });
+    }
+
+    bool admitDescriptor(const DescriptorSet& set)
+    {
+        return admitOwners(set.allocation().descriptorCapacity,
+            [&](std::size_t i) -> std::optional<std::array<std::uint64_t, 2u>> {
+                for (const auto& binding : set.layout().bindings) {
+                    if (i >= binding.arrayCount) {
+                        i -= binding.arrayCount;
+                        continue;
+                    }
+                    if (!set.hasWrittenBindingElement(
+                            binding.binding, static_cast<std::uint32_t>(i)))
+                        return std::array<std::uint64_t, 2u>{};
+                    const char* id = nullptr;
+                    const auto write = set.observeSuccessfulBindingWrite(
+                        binding.binding, static_cast<std::uint32_t>(i), id);
+                    return write && registry
+                        ? registry->recordingDependencies(write->write().resource)
+                        : std::optional<std::array<std::uint64_t, 2u>>{};
+                }
+                return std::array<std::uint64_t, 2u>{};
+            });
+    }
+
+    bool admitDescriptor(const DescriptorTable& table)
+    {
+        return admitOwners(table.desc().capacity,
+            [&](std::size_t i) -> std::optional<std::array<std::uint64_t, 2u>> {
+                if (!table.hasWrittenDescriptor(static_cast<std::uint32_t>(i)))
+                    return std::array<std::uint64_t, 2u>{};
+                const char* id = nullptr;
+                const auto write =
+                    table.observeSuccessfulDescriptorWrite(static_cast<std::uint32_t>(i), id);
+                return write && registry ? registry->recordingDependencies(write->write().resource)
+                                         : std::optional<std::array<std::uint64_t, 2u>>{};
+            });
+    }
+
+    bool admitAttachments(const RenderPassDesc& desc)
+    {
+        if (!maxResourceOwners)
+            return true;
+        if (desc.colorAttachments.empty() && !desc.colorTargetName.empty()) {
+            fail("RHI-NULL-RESOURCE-OWNER-IDENTITY");
+            return false;
+        }
+        const auto colorCount = desc.colorAttachments.size();
+        return admitOwners(colorCount * 2u + (desc.hasDepthStencilAttachment ? 1u : 0u),
+            [&](std::size_t i) -> std::optional<std::array<std::uint64_t, 2u>> {
+                GpuResourceId target;
+                if (i < colorCount * 2u) {
+                    const auto& color = desc.colorAttachments[i / 2u];
+                    if (i % 2u && !color.hasResolveTarget)
+                        return std::array<std::uint64_t, 2u>{};
+                    target = i % 2u ? color.resolveTarget : color.target;
+                } else {
+                    target = desc.depthStencilAttachment.target;
+                }
+                return registry ? registry->recordingDependencies(target)
+                                : std::optional<std::array<std::uint64_t, 2u>>{};
+            });
+    }
 };
 
 using RecorderStatePtr = std::shared_ptr<RecorderState>;
@@ -155,12 +262,12 @@ ResourceBarrierResult transitionStatefulResource(core::MutationJournal& journal,
     ResourceState after)
 {
     if (!resource) {
-        return {false, "resource state transition rejected non-Null resource"};
+        return {arp::rhi::Status::failure("resource state transition rejected non-Null resource")};
     }
     if (auto* texture = dynamic_cast<StatefulTextureResource*>(resource))
         return texture->transitionState(before, after, &journal);
     if (!resource->beginStateRecording(journal))
-        return {false, "RHI-RESOURCE-STATE-RECORDING-CONFLICT"};
+        return {arp::rhi::Status::failure("RHI-RESOURCE-STATE-RECORDING-CONFLICT")};
     return resource->transitionState(before, after, &journal);
 }
 
@@ -171,7 +278,8 @@ ResourceBarrierResult transitionStatefulTextureSubresource(core::MutationJournal
     ResourceState after)
 {
     if (!resource) {
-        return {false, "texture subresource state transition rejected non-Null resource"};
+        return {arp::rhi::Status::failure(
+            "texture subresource state transition rejected non-Null resource")};
     }
     return resource->transitionSubresourceState(range, before, after, &journal);
 }
@@ -279,20 +387,41 @@ ResourceBarrierResult applyBarrierMetadata(
     return result;
 }
 
-CommandValidationResult validatePassOpen(
-    const RecorderStatePtr& state, bool ended, ActivePassKind expectedPass)
+CommandValidationResult validatePassOpen(const RecorderStatePtr& state,
+    bool ended,
+    ActivePassKind expectedPass,
+    const char* invalidScopePrefix = nullptr,
+    std::uint32_t additionalCommands = 1u)
 {
-    if (ended) {
-        return state->fail("command pass already ended");
+    const char* invalidScope = ended        ? "command pass already ended"
+        : state->lifecycle.terminal()       ? "command encoder already finished"
+        : state->activePass != expectedPass ? "command pass is not active"
+                                            : nullptr;
+    if (invalidScope) {
+        if (!invalidScopePrefix)
+            return state->fail(invalidScope);
+        core::pmr::String diagnostic(invalidScopePrefix, &core::defaultCpuMemoryResource());
+        diagnostic.append(invalidScope);
+        return state->fail(diagnostic);
     }
-    if (state->finished) {
-        return state->fail("command encoder already finished");
-    }
-    if (state->activePass != expectedPass) {
-        return state->fail("command pass is not active");
+    if (const auto available = state->lifecycle.availability(additionalCommands); !available) {
+        state->lastValidation = CommandValidationResult::failure(available, state->commandCount);
+        return state->lastValidation;
     }
     return state->succeed();
 }
+
+class NullSubmissionCompletion final : public GpuCompletion {
+public:
+    GpuCompletionKind kind() const noexcept override { return GpuCompletionKind::Validator; }
+
+    GpuCompletionObservation poll() const noexcept override
+    {
+        return {GpuCompletionState::Completed, Status::success()};
+    }
+
+    Status wait() const override { return Status::success(); }
+};
 
 class NullCommandBuffer final : public RecordedStateCommandBuffer,
                                 public BindlessCommandBufferExtension {
@@ -301,11 +430,14 @@ public:
         core::UniquePtr<core::MutationJournal> states,
         core::BoundedRetainer<BindlessPipelineState> pipelines,
         core::BoundedRetainer<BindlessSnapshot> snapshots,
-        core::BoundedRetainer<BindlessPreparedBinding> bindings)
+        core::BoundedRetainer<BindlessPreparedBinding> bindings,
+        core::UniquePtr<common::CommandRetentionStorage> indices)
         : RecordedStateCommandBuffer(std::move(states)), commandCount_(commandCount),
           pipelines_(std::move(pipelines)), snapshots_(std::move(snapshots)),
-          bindings_(std::move(bindings))
+          bindings_(std::move(bindings)), indexContents_(std::move(indices))
     {}
+
+    std::shared_ptr<const GpuCompletion> completion() const noexcept { return completion_; }
 
     std::uint32_t commandCount() const override { return commandCount_; }
 
@@ -342,14 +474,23 @@ public:
                 || !binding->authorization()->issuedBy(issuer, binding->authorization()))
                 return {false, "RHI-BINDLESS-SUBMIT-AUTHORIZATION-INVALID"};
         }
+        if (indexContents_) {
+            if (const auto* id = indexContents_->prepareIndexContentSubmission())
+                return {false, id};
+            // Validator work completes synchronously and proves no GPU work.
+            indexContents_->cancelIndexContentSubmission();
+        }
         return {true, {}};
     }
 
 private:
+    const std::shared_ptr<const GpuCompletion> completion_ =
+        core::makeShared<NullSubmissionCompletion>();
     std::uint32_t commandCount_ = 0;
     core::BoundedRetainer<BindlessPipelineState> pipelines_;
     core::BoundedRetainer<BindlessSnapshot> snapshots_;
     core::BoundedRetainer<BindlessPreparedBinding> bindings_;
+    core::UniquePtr<common::CommandRetentionStorage> indexContents_;
 };
 
 class NullRenderBundle final : public RenderBundle {
@@ -414,7 +555,8 @@ CommandValidationResult bindIndexedSnapshot(const RecorderStatePtr& state,
     std::shared_ptr<const BindlessSnapshot> snapshot,
     const BindlessLoweringPlan& selected,
     std::uint64_t generation,
-    const BindlessAccessDeclarations& accesses)
+    const BindlessAccessDeclarations& accesses,
+    const DescriptorSet* descriptors = nullptr)
 {
     boundSnapshot.reset();
     if (!indexed || !indexed->authorization->issuedBy(state->issuer, indexed->authorization))
@@ -423,16 +565,18 @@ CommandValidationResult bindIndexedSnapshot(const RecorderStatePtr& state,
         return state->fail("RHI-BINDLESS-RECORD-SNAPSHOT-MISSING");
     if (!snapshot->sharedOwnerMatches(snapshot))
         return state->fail("RHI-BINDLESS-RECORD-SNAPSHOT-OWNER-MISMATCH");
-    auto valid = snapshot->validateForRecord(selected, generation, accesses, indexed->activeStages);
-    if (!valid.success)
-        return state->fail(valid.diagnostics);
-    valid = snapshot->validateForRecord(
-        indexed->authorization->plan(), generation, accesses, indexed->activeStages);
+    ValidationResult valid{true, {}};
+    if (!descriptors)
+        valid = snapshot->descriptorForRecord(selected,
+            indexed->authorization->plan(),
+            generation,
+            accesses,
+            indexed->activeStages,
+            descriptors);
     if (!valid.success)
         return state->fail(valid.diagnostics);
     if (!state->retainedSnapshots.canRetain(snapshot))
         return state->fail("RHI-BINDLESS-COMMAND-SNAPSHOT-BUDGET");
-    const auto* descriptors = snapshot->descriptorSet();
     if (!descriptors)
         return state->fail("RHI-BINDLESS-RECORD-SNAPSHOT-INVALID");
     valid = validateDescriptorSetBinding(pipelineLayout, snapshot->setIndex(), *descriptors);
@@ -469,7 +613,7 @@ public:
         const BindlessAccessDeclarations& accesses) override
     {
         const auto pass = validatePassOpen(state_, ended_, ActivePassKind::Render);
-        if (!pass.success)
+        if (!pass.ok())
             return pass;
         if (!binding || !binding->sharedOwnerMatches(binding)
             || !isPreparedGraphicsBinding(*binding))
@@ -478,15 +622,16 @@ public:
             return state_->fail("RHI-BINDLESS-GRAPHICS-PASS-SCOPE-MISMATCH");
         if (!activePipeline_ || binding->owners()->desc().pipeline.get() != activePipeline_)
             return state_->fail("RHI-BINDLESS-PREPARED-GRAPHICS-PIPELINE-MISMATCH");
-        const auto valid = binding->validateForRecord(*activePipeline_, accesses);
+        const DescriptorSet* descriptors = nullptr;
+        const auto valid = binding->descriptorForRecord(*activePipeline_, accesses, descriptors);
         if (!valid.success)
             return state_->fail(valid.diagnostics);
         if (!state_->retainedBindings.canRetain(binding))
             return state_->fail("RHI-BINDLESS-PREPARED-GRAPHICS-COMMAND-BUDGET");
         const auto& desc = binding->owners()->desc();
-        const auto result =
-            bindSnapshotImpl(desc.snapshot, desc.plan, desc.generation, accesses, true);
-        if (result.success) {
+        const auto result = bindSnapshotImpl(
+            desc.snapshot, desc.plan, desc.generation, accesses, true, descriptors);
+        if (result.ok()) {
             state_->retainedBindings.retain(std::move(binding));
             scopeBound_ = true;
         }
@@ -499,9 +644,12 @@ public:
         std::uint32_t subpassCount,
         const RenderPassDesc& desc,
         std::shared_ptr<const BindlessPreparedGraphicsBinding> scope)
-        : state_(std::move(state)), passDesc_(desc), subpassCount_(subpassCount),
+        : state_(std::move(state)), boundDescriptors_(state_->lifecycle),
+          passDesc_(RenderPassStateCopy::copy(desc)), subpassCount_(subpassCount),
           scope_(std::move(scope))
-    {}
+    {
+        std::fill(state_->vertexBindings.begin(), state_->vertexBindings.end(), std::nullopt);
+    }
 
     void* queryInterface(std::string_view extension) noexcept override
     {
@@ -514,17 +662,20 @@ public:
         std::uint64_t generation,
         const BindlessAccessDeclarations& accesses) override
     {
-        return bindSnapshotImpl(std::move(snapshot), selected, generation, accesses, false);
+        return bindSnapshotImpl(
+            std::move(snapshot), selected, generation, accesses, false, nullptr);
     }
 
+private:
     CommandValidationResult bindSnapshotImpl(std::shared_ptr<const BindlessSnapshot> snapshot,
         const BindlessLoweringPlan& selected,
         std::uint64_t generation,
         const BindlessAccessDeclarations& accesses,
-        bool prepared)
+        bool prepared,
+        const DescriptorSet* descriptors)
     {
         const auto pass = validatePassOpen(state_, ended_, ActivePassKind::Render);
-        if (!pass.success)
+        if (!pass.ok())
             return pass;
         if (scope_ && !prepared)
             return state_->fail("RHI-BINDLESS-GRAPHICS-PASS-SCOPE-PREPARED-BINDING-REQUIRED");
@@ -541,27 +692,40 @@ public:
             std::move(snapshot),
             selected,
             generation,
-            accesses);
-        if (!bound.success)
+            accesses,
+            descriptors);
+        if (!bound.ok())
             state_->indirectAccesses.clear();
         return bound;
     }
 
+public:
     CommandValidationResult setPipeline(const RenderPipeline& pipeline) override
     {
         const auto validation = validatePassOpen(state_, ended_, ActivePassKind::Render);
-        if (!validation.success) {
+        if (!validation.ok()) {
             return validation;
         }
         if (scope_ && scope_->owners()->desc().pipeline.get() != &pipeline)
             return state_->fail("RHI-BINDLESS-GRAPHICS-PASS-SCOPE-PIPELINE-MISMATCH");
+        auto indexed = bindlessState(pipeline);
+        const auto* vertexLayouts = indexed ? &indexed->renderState.vertexBuffers : nullptr;
+        if (!indexed) {
+            if (!pipeline.shaderReflection().bindlessContractVersion.empty())
+                return state_->fail("RHI-BINDLESS-RECORD-AUTHORIZATION-INVALID");
+            if (const auto* id =
+                    renderPipelinePassDiagnostic(pipeline, passDesc_, subpassIndex_, vertexLayouts))
+                return state_->fail(id);
+        }
+        for (const auto& layout : *vertexLayouts)
+            if (layout.slot >= state_->vertexBindings.size())
+                return state_->fail("RHI-VERTEX-INPUT-SLOT-CAPACITY");
         pipelineBound_ = false;
         activePipeline_ = nullptr;
         scopeBound_ = false;
         boundSnapshot_.reset();
         indexed_.reset();
         state_->indirectAccesses.clear();
-        auto indexed = bindlessState(pipeline);
         if (indexed) {
             const auto compatible = validateBindlessRenderPass(indexed->renderState, passDesc_);
             if (!compatible.success)
@@ -572,18 +736,20 @@ public:
                 return state_->fail("RHI-BINDLESS-RECORD-AUTHORIZATION-INVALID");
             if (!state_->retainedPipelines.canRetain(indexed))
                 return state_->fail("RHI-BINDLESS-COMMAND-PIPELINE-BUDGET");
-        } else if (!pipeline.shaderReflection().bindlessContractVersion.empty()) {
-            return state_->fail("RHI-BINDLESS-RECORD-AUTHORIZATION-INVALID");
         }
         if (!pipeline.layout()) {
             return state_->fail("render pipeline has no pipeline layout");
         }
+        if (!state_->admitPipeline(pipeline))
+            return state_->lastValidation;
         pipelineLayout_ = pipeline.layout();
         shaderReflection_ = &pipeline.shaderReflection();
+        pushBinding_ = pipeline.pushConstantBinding();
         pipeline_usesPatchListTessellation_ = pipeline.usesPatchListTessellation();
         boundDescriptors_.reset();
         pipelineBound_ = true;
         activePipeline_ = &pipeline;
+        vertexLayouts_ = vertexLayouts;
         if (indexed) {
             state_->retainedPipelines.retain(indexed);
             indexed_ = std::move(indexed);
@@ -593,15 +759,12 @@ public:
 
     CommandValidationResult setViewport(const ViewportState& viewport) override
     {
-        const auto validation = validatePassOpen(state_, ended_, ActivePassKind::Render);
-        if (!validation.success) {
-            // Wrap the backend's generic pass-not-open diagnostic with the
-            // stable [VS-E001] prefix so the contract test can assert on a
-            // backend-agnostic code (AGENTS.md: stable diagnostic id).
-            return state_->fail(
-                std::pmr::string(rhi::semantics::ViewportScissorDiagCode::kPassNotOpen)
-                + validation.diagnostics);
-        }
+        const auto validation = validatePassOpen(state_,
+            ended_,
+            ActivePassKind::Render,
+            semantics::ViewportScissorDiagCode::kPassNotOpen);
+        if (!validation.ok())
+            return validation;
         // L2 invariant: pipeline must be bound before dynamic viewport state.
         // Matches the gate drawIndexed applies; prevents setting rasterizer
         // state with no pipeline to anchor it to (AGENTS.md RHI Rule 4: no
@@ -624,12 +787,12 @@ public:
 
     CommandValidationResult setScissor(const ScissorState& scissor) override
     {
-        const auto validation = validatePassOpen(state_, ended_, ActivePassKind::Render);
-        if (!validation.success) {
-            return state_->fail(
-                std::pmr::string(rhi::semantics::ViewportScissorDiagCode::kPassNotOpen)
-                + validation.diagnostics);
-        }
+        const auto validation = validatePassOpen(state_,
+            ended_,
+            ActivePassKind::Render,
+            semantics::ViewportScissorDiagCode::kPassNotOpen);
+        if (!validation.ok())
+            return validation;
         if (!pipelineBound_) {
             return state_->fail(
                 std::pmr::string(rhi::semantics::ViewportScissorDiagCode::kNoPipeline)
@@ -646,16 +809,48 @@ public:
     }
 
     CommandValidationResult bindVertexBuffer(
-        std::uint32_t, const GpuBuffer&, std::uint64_t) override
+        std::uint32_t slot, const GpuBuffer& buffer, std::uint64_t offsetBytes) override
     {
         const auto validation = validatePassOpen(state_, ended_, ActivePassKind::Render);
-        return validation.success ? state_->record() : validation;
+        if (!validation.ok())
+            return validation;
+        if (!resourceRegistryMatches(buffer, state_->registry))
+            return state_->fail("RHI-NULL-VERTEX-BUFFER-IDENTITY");
+        if ((buffer.desc().usage & ResourceUsage::VertexBuffer) == ResourceUsage::None)
+            return state_->fail("RHI-NULL-VERTEX-BUFFER-USAGE");
+        if (offsetBytes >= buffer.desc().sizeBytes)
+            return state_->fail("RHI-NULL-VERTEX-BUFFER-OFFSET");
+        if (slot >= state_->vertexBindings.size())
+            return state_->fail("RHI-VERTEX-INPUT-SLOT-CAPACITY");
+        if (!state_->admitResources({buffer.id()}))
+            return state_->lastValidation;
+        state_->vertexBindings[slot] =
+            RecorderState::VertexBinding{buffer.desc().sizeBytes, offsetBytes};
+        return state_->record();
     }
 
-    CommandValidationResult bindIndexBuffer(const GpuBuffer&, IndexFormat, std::uint64_t) override
+    CommandValidationResult bindIndexBuffer(
+        const GpuBuffer& buffer, IndexFormat format, std::uint64_t offsetBytes) override
     {
         const auto validation = validatePassOpen(state_, ended_, ActivePassKind::Render);
-        return validation.success ? state_->record() : validation;
+        if (!validation.ok())
+            return validation;
+        if (!resourceRegistryMatches(buffer, state_->registry))
+            return state_->fail("RHI-NULL-INDEX-BUFFER-IDENTITY");
+        if ((buffer.desc().usage & ResourceUsage::IndexBuffer) == ResourceUsage::None)
+            return state_->fail("RHI-NULL-INDEX-BUFFER-USAGE");
+        const auto elementBytes = IndexInputConsumptionContract::elementBytes(format);
+        if (!elementBytes)
+            return state_->fail("RHI-INDEX-INPUT-FORMAT-UNKNOWN");
+        if (offsetBytes >= buffer.desc().sizeBytes || offsetBytes % elementBytes)
+            return state_->fail("RHI-NULL-INDEX-BUFFER-OFFSET");
+        if (!state_->admitResources({buffer.id()}))
+            return state_->lastValidation;
+        indexElements_ = (buffer.desc().sizeBytes - offsetBytes) / elementBytes;
+        indexContent_ = buffer.initializedIndexContent();
+        indexFormat_ = format;
+        indexOffset_ = offsetBytes;
+        return state_->record();
     }
 
     CommandValidationResult bindTessellationFactorBuffer(const GpuBuffer& buffer,
@@ -663,7 +858,7 @@ public:
         std::uint32_t instanceStrideBytes) override
     {
         const auto validation = validatePassOpen(state_, ended_, ActivePassKind::Render);
-        if (!validation.success) {
+        if (!validation.ok()) {
             return validation;
         }
         if (pipelineBound_ && !pipeline_usesPatchListTessellation_) {
@@ -675,6 +870,8 @@ public:
             || buffer.desc().sizeBytes - offsetBytes < sizeof(std::uint32_t)) {
             return state_->fail("RHI-NULL-TESSELLATION-FACTOR-BUFFER-DESC-INVALID");
         }
+        if (!state_->admitResources({buffer.id()}))
+            return state_->lastValidation;
         tessellationFactorBufferBound_ = true;
         return state_->record();
     }
@@ -685,7 +882,7 @@ public:
         std::uint32_t dynamicOffsetCount) override
     {
         const auto validation = validatePassOpen(state_, ended_, ActivePassKind::Render);
-        if (!validation.success) {
+        if (!validation.ok()) {
             return validation;
         }
         if (indexed_) {
@@ -697,6 +894,8 @@ public:
         if (!bindingValidation.success) {
             return state_->fail(bindingValidation.diagnostics);
         }
+        if (!state_->admitDescriptor(descriptorSet))
+            return state_->lastValidation;
         const auto trackingValidation =
             boundDescriptors_.bindSet(set, descriptorSet, dynamicOffsets, dynamicOffsetCount);
         if (!trackingValidation.success) {
@@ -709,7 +908,7 @@ public:
         std::uint32_t set, const DescriptorTable& descriptorTable) override
     {
         const auto validation = validatePassOpen(state_, ended_, ActivePassKind::Render);
-        if (!validation.success) {
+        if (!validation.ok()) {
             return validation;
         }
         if (indexed_) {
@@ -721,6 +920,8 @@ public:
         if (!bindingValidation.success) {
             return state_->fail(bindingValidation.diagnostics);
         }
+        if (!state_->admitDescriptor(descriptorTable))
+            return state_->lastValidation;
         const auto trackingValidation = boundDescriptors_.bindTable(set, descriptorTable);
         if (!trackingValidation.success) {
             return state_->fail(trackingValidation.diagnostics);
@@ -734,7 +935,7 @@ public:
         const void* data) override
     {
         const auto validation = validatePassOpen(state_, ended_, ActivePassKind::Render);
-        if (!validation.success) {
+        if (!validation.ok()) {
             return validation;
         }
         auto pcCmdResult =
@@ -742,12 +943,14 @@ public:
         if (!pcCmdResult.success) {
             return state_->fail(pcCmdResult.diagnostics);
         }
-        auto pcBindResult = rhi::semantics::validatePushConstantBinding(pipelineLayout_,
+        auto pcBindResult = rhi::semantics::validatePushConstantBinding(pushBinding_,
+            pipelineLayout_,
             ShaderStage::Vertex | ShaderStage::Fragment,
             stages,
             offsetBytes,
             sizeBytes,
-            shaderReflection_);
+            shaderReflection_,
+            state_->lifecycle.validationMode());
         if (!pcBindResult.success) {
             return state_->fail(pcBindResult.diagnostics);
         }
@@ -762,13 +965,19 @@ public:
 
     CommandValidationResult executeSecondary(const SecondaryCommandBuffer& commandBuffer) override
     {
+        if (const auto status = state_->lifecycle.validateConsumption(commandBuffer); !status)
+            return state_->fail(status.diagnosticIdView());
+        if (state_->maxResourceOwners)
+            return state_->fail("RHI-NULL-RESOURCE-OWNER-SECONDARY-UNMODELED");
         if (indexed_)
             return state_->fail("RHI-BINDLESS-SECONDARY-CONTRACT-UNAVAILABLE");
-        const auto descriptorUse = boundDescriptors_.validateLiveBindings();
+        const auto descriptorUse = boundDescriptors_.validateForExecution(
+            pipelineLayout_, shaderReflection_, ShaderStage::Vertex | ShaderStage::Fragment);
         if (!descriptorUse.success)
             return state_->fail(descriptorUse.diagnostics);
-        const auto validation = validatePassOpen(state_, ended_, ActivePassKind::Render);
-        if (!validation.success) {
+        const auto validation = validatePassOpen(
+            state_, ended_, ActivePassKind::Render, nullptr, commandBuffer.commandCount());
+        if (!validation.ok()) {
             return validation;
         }
         if (!pipelineBound_) {
@@ -794,19 +1003,22 @@ public:
 
     CommandValidationResult executeRenderBundle(const RenderBundle& bundle) override
     {
+        if (const auto status = state_->lifecycle.validateConsumption(bundle); !status)
+            return state_->fail(status.diagnosticIdView());
+        if (state_->maxResourceOwners)
+            return state_->fail("RHI-NULL-RESOURCE-OWNER-BUNDLE-UNMODELED");
         if (!pipelineBound_)
             return state_->fail("RHI-BINDLESS-RECORD-PIPELINE-REQUIRED");
         if (indexed_)
             return state_->fail("RHI-BINDLESS-BUNDLE-CONTRACT-UNAVAILABLE");
-        const auto descriptorUse = boundDescriptors_.validateLiveBindings();
+        const auto descriptorUse = boundDescriptors_.validateForExecution(
+            pipelineLayout_, shaderReflection_, ShaderStage::Vertex | ShaderStage::Fragment);
         if (!descriptorUse.success)
             return state_->fail(descriptorUse.diagnostics);
-        const auto validation = validatePassOpen(state_, ended_, ActivePassKind::Render);
-        if (!validation.success) {
+        const auto validation = validatePassOpen(
+            state_, ended_, ActivePassKind::Render, nullptr, bundle.commandCount());
+        if (!validation.ok()) {
             return validation;
-        }
-        if (!pipelineBound_) {
-            return state_->fail("render pipeline must be bound before executeRenderBundle");
         }
         const auto* renderBundle = dynamic_cast<const NullRenderBundle*>(&bundle);
         if (!renderBundle) {
@@ -826,30 +1038,52 @@ public:
         return state_->succeed();
     }
 
-    CommandValidationResult drawIndexed(
-        std::uint32_t, std::uint32_t, std::uint32_t, std::int32_t, std::uint32_t) override
+    CommandValidationResult drawIndexed(std::uint32_t indexCount,
+        std::uint32_t instanceCount,
+        std::uint32_t firstIndex,
+        std::int32_t baseVertex,
+        std::uint32_t firstInstance) override
     {
         const auto validation = validatePassOpen(state_, ended_, ActivePassKind::Render);
-        if (!validation.success) {
+        if (!validation.ok()) {
             return validation;
         }
         if (!pipelineBound_) {
             return state_->fail("render pipeline must be bound before drawIndexed");
         }
-        if (pipeline_usesPatchListTessellation_ && !tessellationFactorBufferBound_) {
-            return state_->fail("RHI-NULL-PATCH-DRAW-REQUIRES-TESSELLATION-FACTOR-BUFFER");
+        if (const auto resources = validateDrawResources(); !resources)
+            return resources;
+        if (!indexElements_)
+            return state_->fail("RHI-NULL-DRAW-INDEXED-REQUIRES-INDEX-BUFFER");
+        if (!indexCount)
+            return state_->fail("RHI-INDEX-INPUT-DRAW-EMPTY");
+        if (!core::containsUnsignedRange(std::uint64_t{0u},
+                *indexElements_,
+                std::uint64_t{firstIndex},
+                std::uint64_t{indexCount}))
+            return state_->fail("RHI-NULL-INDEX-BUFFER-RANGE");
+        IndexDrawRange fetch;
+        if (!vertexLayouts_->empty()) {
+            if (!indexContent_)
+                return state_->fail("RHI-NULL-INDEX-CONTENT-SOURCE-MISSING");
+            if (const auto* id = indexContent_->analyze(indexFormat_,
+                    indexOffset_,
+                    firstIndex,
+                    indexCount,
+                    baseVertex,
+                    fetch,
+                    state_->lifecycle.validationMode()))
+                return state_->fail(id);
         }
-        if (indexed_ && indexed_->renderState.dynamicViewportScissor
-            && (!viewportSet_ || !scissorSet_))
-            return state_->fail("RHI-BINDLESS-RECORD-VIEWPORT-SCISSOR-REQUIRED");
-        const auto indexedUse =
-            validateIndexedUse(state_, indexed_, boundSnapshot_, !scope_ || scopeBound_);
-        if (!indexedUse.success)
-            return state_->fail(indexedUse.diagnostics);
-        const auto descriptorValidation = boundDescriptors_.validateComplete(
-            pipelineLayout_, shaderReflection_, ShaderStage::Vertex | ShaderStage::Fragment);
-        if (!descriptorValidation.success) {
-            return state_->fail(descriptorValidation.diagnostics);
+        if (const auto* id = validateVertexConsumption(
+                fetch.vertexCount, fetch.firstVertex, instanceCount, firstInstance))
+            return state_->fail(id);
+        if (indexContent_) {
+            const auto* id = state_->indexContents
+                ? state_->indexContents->retainIndexContent(*indexContent_)
+                : "RHI-INDEX-CONTENT-RETENTION-MISSING";
+            if (id)
+                return state_->fail(id);
         }
         pushState_.onConsume();
         return state_->record();
@@ -870,84 +1104,104 @@ public:
             return state_->fail("RHI-BINDLESS-INDIRECT-CONTRACT-UNAVAILABLE");
         }
         const auto pass = validatePassOpen(state_, ended_, ActivePassKind::Render);
-        if (!pass.success)
+        if (!pass.ok())
             return pass;
-        const auto descriptors = boundDescriptors_.validateLiveBindings();
-        if (!descriptors.success)
-            return state_->fail(descriptors.diagnostics);
+        if (const auto resources = validateDrawResources(); !resources)
+            return resources;
+        if (const auto* id = indirectInputDiagnostic(indirect, offset, count, stride))
+            return state_->fail(id);
+        if (!state_->admitResources({indirect.id()}))
+            return state_->lastValidation;
         pushState_.onConsume();
         return state_->record();
     }
 
-    CommandValidationResult drawIndexedIndirectCount(const GpuBuffer&,
-        std::uint64_t,
-        const GpuBuffer&,
-        std::uint64_t,
-        std::uint32_t,
-        std::uint32_t) override
+    CommandValidationResult drawIndexedIndirectCount(const GpuBuffer& args,
+        std::uint64_t argsOffset,
+        const GpuBuffer& count,
+        std::uint64_t countOffset,
+        std::uint32_t maxDrawCount,
+        std::uint32_t stride) override
     {
         if (!pipelineBound_)
             return state_->fail("RHI-BINDLESS-RECORD-PIPELINE-REQUIRED");
         if (indexed_)
             return state_->fail("RHI-BINDLESS-INDIRECT-CONTRACT-UNAVAILABLE");
         const auto pass = validatePassOpen(state_, ended_, ActivePassKind::Render);
-        if (!pass.success)
+        if (!pass.ok())
             return pass;
-        const auto descriptors = boundDescriptors_.validateLiveBindings();
-        if (!descriptors.success)
-            return state_->fail(descriptors.diagnostics);
+        if (const auto resources = validateDrawResources(); !resources)
+            return resources;
+        if (const auto* id = indirectInputDiagnostic(args, argsOffset, maxDrawCount, stride))
+            return state_->fail(id);
+        if (!resourceRegistryMatches(count, state_->registry))
+            return state_->fail("RHI-NULL-INDIRECT-BUFFER-IDENTITY");
+        if ((count.desc().usage & ResourceUsage::IndirectBuffer) == ResourceUsage::None
+            || countOffset % sizeof(std::uint32_t)
+            || !core::containsUnsignedRange(std::uint64_t{0u},
+                count.desc().sizeBytes,
+                countOffset,
+                std::uint64_t{sizeof(std::uint32_t)}))
+            return state_->fail("RHI-NULL-INDIRECT-COUNT-RANGE");
+        if (!state_->admitResources({args.id(), count.id()}))
+            return state_->lastValidation;
         pushState_.onConsume();
         return state_->record();
     }
 
-    CommandValidationResult draw(
-        std::uint32_t vertexCount, std::uint32_t, std::uint32_t, std::uint32_t) override
+    CommandValidationResult draw(std::uint32_t vertexCount,
+        std::uint32_t instanceCount,
+        std::uint32_t firstVertex,
+        std::uint32_t firstInstance) override
     {
         const auto validation = validatePassOpen(state_, ended_, ActivePassKind::Render);
-        if (!validation.success) {
+        if (!validation.ok()) {
             return validation;
         }
         if (!pipelineBound_) {
             return state_->fail("render pipeline must be bound before draw");
         }
-        if (pipeline_usesPatchListTessellation_ && !tessellationFactorBufferBound_) {
-            return state_->fail("RHI-NULL-PATCH-DRAW-REQUIRES-TESSELLATION-FACTOR-BUFFER");
-        }
         if (vertexCount == 0) {
             return state_->fail("draw requires vertexCount > 0");
         }
-        if (indexed_ && indexed_->renderState.dynamicViewportScissor
-            && (!viewportSet_ || !scissorSet_))
-            return state_->fail("RHI-BINDLESS-RECORD-VIEWPORT-SCISSOR-REQUIRED");
-        const auto indexedUse =
-            validateIndexedUse(state_, indexed_, boundSnapshot_, !scope_ || scopeBound_);
-        if (!indexedUse.success)
-            return state_->fail(indexedUse.diagnostics);
-        const auto descriptorValidation = boundDescriptors_.validateComplete(
-            pipelineLayout_, shaderReflection_, ShaderStage::Vertex | ShaderStage::Fragment);
-        if (!descriptorValidation.success) {
-            return state_->fail(descriptorValidation.diagnostics);
-        }
+        if (const auto resources = validateDrawResources(); !resources)
+            return resources;
+        if (const auto* id =
+                validateVertexConsumption(vertexCount, firstVertex, instanceCount, firstInstance))
+            return state_->fail(id);
         pushState_.onConsume();
         return state_->record();
     }
 
-    CommandValidationResult writeTimestamp(const QueryPool&, std::uint32_t) override { return {}; }
+    CommandValidationResult writeTimestamp(const QueryPool&, std::uint32_t) override
+    {
+        return CommandValidationResult::failure(
+            "RHI-NULL-TIMESTAMP-UNSUPPORTED", state_->commandCount);
+    }
 
     CommandValidationResult nextSubpass() override
     {
         const auto validation = validatePassOpen(state_, ended_, ActivePassKind::Render);
-        if (!validation.success) {
+        if (!validation.ok()) {
             return validation;
         }
         if (indexed_)
             return state_->fail("RHI-BINDLESS-RENDER-PASS-ABI-UNAVAILABLE");
+        if (subpassCount_ <= 1u)
+            return state_->succeed();
         // Bounds check: reject advancing past the last declared subpass.
         // Matches the Vulkan backend's nextSubpass bounds check.
         if (subpassCount_ > 1 && subpassIndex_ + 1 >= subpassCount_) {
             return state_->fail("null backend nextSubpass exceeds subpass count");
         }
         ++subpassIndex_;
+        pipelineBound_ = false;
+        activePipeline_ = nullptr;
+        vertexLayouts_ = nullptr;
+        pipelineLayout_ = nullptr;
+        shaderReflection_ = nullptr;
+        boundDescriptors_.reset();
+        state_->indirectAccesses.clear();
         // L2 invariant: dynamic viewport/scissor does NOT persist across
         // subpass boundaries. Each subpass must re-issue setViewport /
         // setScissor if it needs a non-default rect. Resetting the tracking
@@ -965,13 +1219,14 @@ public:
     CommandValidationResult end() override
     {
         const auto validation = validatePassOpen(state_, ended_, ActivePassKind::Render);
-        if (!validation.success) {
+        if (!validation.ok()) {
             return validation;
         }
         if (scope_ && !scopeBound_)
             return state_->fail("RHI-BINDLESS-GRAPHICS-PASS-SCOPE-NOT-BOUND");
         ended_ = true;
         state_->activePass = ActivePassKind::None;
+        state_->lifecycle.endPass();
         pushState_.onPassEnd();
         boundDescriptors_.reset();
         boundSnapshot_.reset();
@@ -983,23 +1238,89 @@ public:
     }
 
 private:
+    CommandValidationResult validateDrawResources()
+    {
+        if (pipeline_usesPatchListTessellation_ && !tessellationFactorBufferBound_) {
+            return state_->fail("RHI-NULL-PATCH-DRAW-REQUIRES-TESSELLATION-FACTOR-BUFFER");
+        }
+        if (indexed_ && indexed_->renderState.dynamicViewportScissor
+            && (!viewportSet_ || !scissorSet_))
+            return state_->fail("RHI-BINDLESS-RECORD-VIEWPORT-SCISSOR-REQUIRED");
+        const auto indexedUse =
+            validateIndexedUse(state_, indexed_, boundSnapshot_, !scope_ || scopeBound_);
+        if (!indexedUse.success)
+            return state_->fail(indexedUse.diagnostics);
+        const auto descriptorValidation = boundDescriptors_.validateForExecution(
+            pipelineLayout_, shaderReflection_, ShaderStage::Vertex | ShaderStage::Fragment);
+        if (!descriptorValidation.success) {
+            return state_->fail(descriptorValidation.diagnostics);
+        }
+        return state_->succeed();
+    }
+
+    const char* indirectInputDiagnostic(const GpuBuffer& args,
+        std::uint64_t offset,
+        std::uint32_t count,
+        std::uint32_t stride) const noexcept
+    {
+        if (!resourceRegistryMatches(args, state_->registry))
+            return "RHI-NULL-INDIRECT-BUFFER-IDENTITY";
+        if (!IndexedIndirectSequenceRange(args.desc(), offset, count, stride).valid())
+            return "RHI-INDIRECT-SEQUENCE-RANGE-INVALID";
+        if (!indexElements_)
+            return "RHI-NULL-DRAW-INDEXED-REQUIRES-INDEX-BUFFER";
+        return validateVertexConsumption(1u, 0u, 1u, 0u);
+    }
+
+    const char* validateVertexConsumption(std::uint64_t vertexCount,
+        std::uint64_t firstVertex,
+        std::uint32_t instanceCount,
+        std::uint32_t firstInstance) const noexcept
+    {
+        if (!instanceCount)
+            return "RHI-VERTEX-INPUT-DRAW-EMPTY";
+        for (const auto& layout : *vertexLayouts_) {
+            const auto& bound = state_->vertexBindings[layout.slot];
+            if (!bound)
+                return "RHI-VERTEX-INPUT-BINDING-MISSING";
+            VertexInputStreamInspection stream{};
+            if (const auto* id = VertexInputValidation::inspectStream(layout, stream))
+                return id;
+            if (const auto* id = VertexInputValidation::validateStreamRange(stream,
+                    bound->bufferBytes,
+                    bound->offsetBytes,
+                    vertexCount,
+                    firstVertex,
+                    instanceCount,
+                    firstInstance))
+                return id;
+        }
+        return nullptr;
+    }
+
     RecorderStatePtr state_;
     RenderPassDesc passDesc_;
     std::shared_ptr<const BindlessPipelineState> indexed_;
     std::shared_ptr<const BindlessSnapshot> boundSnapshot_;
     const PipelineLayout* pipelineLayout_ = nullptr;
     const ShaderReflectionDesc* shaderReflection_ = nullptr;
+    rhi::semantics::PushConstantBindingFacts pushBinding_;
     BoundDescriptorSlots boundDescriptors_;
     rhi::semantics::PushConstantConsumptionState pushState_;
     bool ended_ = false;
     bool pipelineBound_ = false;
     const RenderPipeline* activePipeline_ = nullptr;
+    const core::pmr::Vector<VertexBufferLayoutDesc>* vertexLayouts_ = nullptr;
     bool pipeline_usesPatchListTessellation_ = false;
     bool tessellationFactorBufferBound_ = false;
     bool viewportSet_ = false; // tracks setViewport for nextSubpass reset
     bool scissorSet_ = false;  // tracks setScissor for nextSubpass reset
     std::uint32_t subpassIndex_ = 0;
     std::uint32_t subpassCount_ = 1;
+    std::optional<std::uint64_t> indexElements_;
+    std::optional<GpuBuffer::InitializedIndexContent> indexContent_;
+    IndexFormat indexFormat_ = IndexFormat::Uint16;
+    std::uint64_t indexOffset_ = 0u;
     std::shared_ptr<const BindlessPreparedGraphicsBinding> scope_;
     bool scopeBound_ = false;
 };
@@ -1011,29 +1332,41 @@ public:
         const BindlessAccessDeclarations& accesses) override
     {
         const auto pass = validatePassOpen(state_, ended_, ActivePassKind::Compute);
-        if (!pass.success)
+        if (!pass.ok())
             return pass;
         if (!binding || !binding->sharedOwnerMatches(binding)
             || !isPreparedComputeBinding(*binding))
             return state_->fail("RHI-BINDLESS-PREPARED-COMPUTE-PAYLOAD-MISMATCH");
         if (!activePipeline_ || binding->owners()->desc().pipeline.get() != activePipeline_)
             return state_->fail("RHI-BINDLESS-PREPARED-COMPUTE-PIPELINE-MISMATCH");
-        const auto valid =
-            binding->validateForRecord(*binding->owners()->desc().pipeline, accesses);
+        const DescriptorSet* descriptors = nullptr;
+        const auto valid = binding->descriptorForRecord(
+            *binding->owners()->desc().pipeline, accesses, descriptors);
         if (!valid.success)
             return state_->fail(valid.diagnostics);
         if (!state_->retainedBindings.canRetain(binding))
             return state_->fail("RHI-BINDLESS-PREPARED-COMPUTE-COMMAND-BUDGET");
         const auto& desc = binding->owners()->desc();
-        const auto result = bindSnapshot(desc.snapshot, desc.plan, desc.generation, accesses);
-        if (result.success)
+        const auto result = bindIndexedSnapshot(state_,
+            indexed_,
+            boundSnapshot_,
+            pipelineLayout_,
+            boundDescriptors_,
+            desc.snapshot,
+            desc.plan,
+            desc.generation,
+            accesses,
+            descriptors);
+        if (result.ok())
             state_->retainedBindings.retain(std::move(binding));
         return result;
     }
 
     std::uint64_t recordingIdentity() const noexcept override { return state_->recordingIdentity; }
 
-    explicit NullComputePassEncoder(RecorderStatePtr state) : state_(std::move(state)) {}
+    explicit NullComputePassEncoder(RecorderStatePtr state)
+        : state_(std::move(state)), boundDescriptors_(state_->lifecycle)
+    {}
 
     void* queryInterface(std::string_view extension) noexcept override
     {
@@ -1047,7 +1380,7 @@ public:
         const BindlessAccessDeclarations& accesses) override
     {
         const auto pass = validatePassOpen(state_, ended_, ActivePassKind::Compute);
-        if (!pass.success)
+        if (!pass.ok())
             return pass;
         return bindIndexedSnapshot(state_,
             indexed_,
@@ -1063,7 +1396,7 @@ public:
     CommandValidationResult setPipeline(const ComputePipeline& pipeline) override
     {
         const auto validation = validatePassOpen(state_, ended_, ActivePassKind::Compute);
-        if (!validation.success) {
+        if (!validation.ok()) {
             return validation;
         }
         pipelineBound_ = false;
@@ -1082,8 +1415,11 @@ public:
         if (!pipeline.layout()) {
             return state_->fail("compute pipeline has no pipeline layout");
         }
+        if (!state_->admitPipeline(pipeline))
+            return state_->lastValidation;
         pipelineLayout_ = pipeline.layout();
         shaderReflection_ = &pipeline.shaderReflection();
+        pushBinding_ = pipeline.pushConstantBinding();
         boundDescriptors_.reset();
         pipelineBound_ = true;
         if (indexed) {
@@ -1100,7 +1436,7 @@ public:
         std::uint32_t dynamicOffsetCount) override
     {
         const auto validation = validatePassOpen(state_, ended_, ActivePassKind::Compute);
-        if (!validation.success) {
+        if (!validation.ok()) {
             return validation;
         }
         if (indexed_) {
@@ -1112,6 +1448,8 @@ public:
         if (!bindingValidation.success) {
             return state_->fail(bindingValidation.diagnostics);
         }
+        if (!state_->admitDescriptor(descriptorSet))
+            return state_->lastValidation;
         const auto trackingValidation =
             boundDescriptors_.bindSet(set, descriptorSet, dynamicOffsets, dynamicOffsetCount);
         if (!trackingValidation.success) {
@@ -1124,7 +1462,7 @@ public:
         std::uint32_t set, const DescriptorTable& descriptorTable) override
     {
         const auto validation = validatePassOpen(state_, ended_, ActivePassKind::Compute);
-        if (!validation.success) {
+        if (!validation.ok()) {
             return validation;
         }
         if (indexed_) {
@@ -1136,6 +1474,8 @@ public:
         if (!bindingValidation.success) {
             return state_->fail(bindingValidation.diagnostics);
         }
+        if (!state_->admitDescriptor(descriptorTable))
+            return state_->lastValidation;
         const auto trackingValidation = boundDescriptors_.bindTable(set, descriptorTable);
         if (!trackingValidation.success) {
             return state_->fail(trackingValidation.diagnostics);
@@ -1149,7 +1489,7 @@ public:
         const void* data) override
     {
         const auto validation = validatePassOpen(state_, ended_, ActivePassKind::Compute);
-        if (!validation.success) {
+        if (!validation.ok()) {
             return validation;
         }
         auto pcCmdResult =
@@ -1157,12 +1497,14 @@ public:
         if (!pcCmdResult.success) {
             return state_->fail(pcCmdResult.diagnostics);
         }
-        auto pcBindResult = rhi::semantics::validatePushConstantBinding(pipelineLayout_,
+        auto pcBindResult = rhi::semantics::validatePushConstantBinding(pushBinding_,
+            pipelineLayout_,
             ShaderStage::Compute,
             stages,
             offsetBytes,
             sizeBytes,
-            shaderReflection_);
+            shaderReflection_,
+            state_->lifecycle.validationMode());
         if (!pcBindResult.success) {
             return state_->fail(pcBindResult.diagnostics);
         }
@@ -1175,10 +1517,10 @@ public:
         return state_->record();
     }
 
-    CommandValidationResult dispatch(std::uint32_t, std::uint32_t, std::uint32_t) override
+    CommandValidationResult dispatch(std::uint32_t x, std::uint32_t y, std::uint32_t z) override
     {
         const auto validation = validatePassOpen(state_, ended_, ActivePassKind::Compute);
-        if (!validation.success) {
+        if (!validation.ok()) {
             return validation;
         }
         if (!pipelineBound_) {
@@ -1187,41 +1529,58 @@ public:
         const auto indexedUse = validateIndexedUse(state_, indexed_, boundSnapshot_);
         if (!indexedUse.success)
             return state_->fail(indexedUse.diagnostics);
-        const auto descriptorValidation = boundDescriptors_.validateComplete(
+        const auto descriptorValidation = boundDescriptors_.validateForExecution(
             pipelineLayout_, shaderReflection_, ShaderStage::Compute);
         if (!descriptorValidation.success) {
             return state_->fail(descriptorValidation.diagnostics);
         }
+        if (const auto groups = state_->lifecycle.validateDispatchGroups({x, y, z}); !groups)
+            return state_->fail(groups.diagnosticIdView());
         pushState_.onConsume();
         return state_->record();
     }
 
-    CommandValidationResult dispatchIndirect(const GpuBuffer&, std::uint64_t) override
+    CommandValidationResult dispatchIndirect(
+        const GpuBuffer& arguments, std::uint64_t offset) override
     {
         const auto pass = validatePassOpen(state_, ended_, ActivePassKind::Compute);
-        if (!pass.success)
+        if (!pass.ok())
             return pass;
         if (!pipelineBound_)
             return state_->fail("RHI-BINDLESS-RECORD-PIPELINE-REQUIRED");
         if (indexed_)
             return state_->fail("RHI-BINDLESS-INDIRECT-CONTRACT-UNAVAILABLE");
-        const auto descriptors = boundDescriptors_.validateLiveBindings();
+        const auto descriptors = boundDescriptors_.validateForExecution(
+            pipelineLayout_, shaderReflection_, ShaderStage::Compute);
         if (!descriptors.success)
             return state_->fail(descriptors.diagnostics);
-        pushState_.onConsume();
-        return state_->record();
+        if (!resourceRegistryMatches(arguments, state_->registry))
+            return state_->fail("RHI-NULL-INDIRECT-BUFFER-IDENTITY");
+        if ((arguments.desc().usage & ResourceUsage::IndirectBuffer) == ResourceUsage::None
+            || offset % sizeof(std::uint32_t)
+            || !core::containsUnsignedRange(std::uint64_t{0u},
+                arguments.desc().sizeBytes,
+                offset,
+                std::uint64_t{3u * sizeof(std::uint32_t)}))
+            return state_->fail("RHI-INDIRECT-DISPATCH-RANGE");
+        return state_->fail(semantics::kIndirectDispatchContentUnproven);
     }
 
-    CommandValidationResult writeTimestamp(const QueryPool&, std::uint32_t) override { return {}; }
+    CommandValidationResult writeTimestamp(const QueryPool&, std::uint32_t) override
+    {
+        return CommandValidationResult::failure(
+            "RHI-NULL-TIMESTAMP-UNSUPPORTED", state_->commandCount);
+    }
 
     CommandValidationResult end() override
     {
         const auto validation = validatePassOpen(state_, ended_, ActivePassKind::Compute);
-        if (!validation.success) {
+        if (!validation.ok()) {
             return validation;
         }
         ended_ = true;
         state_->activePass = ActivePassKind::None;
+        state_->lifecycle.endPass();
         pushState_.onPassEnd();
         boundDescriptors_.reset();
         boundSnapshot_.reset();
@@ -1236,6 +1595,7 @@ private:
     const ComputePipeline* activePipeline_ = nullptr;
     const PipelineLayout* pipelineLayout_ = nullptr;
     const ShaderReflectionDesc* shaderReflection_ = nullptr;
+    rhi::semantics::PushConstantBindingFacts pushBinding_;
     BoundDescriptorSlots boundDescriptors_;
     rhi::semantics::PushConstantConsumptionState pushState_;
     bool ended_ = false;
@@ -1244,41 +1604,45 @@ private:
 
 class NullTransferPassEncoder final : public TransferPassEncoder {
 public:
-    explicit NullTransferPassEncoder(RecorderStatePtr state, ResourceRegistryPtr registry)
-        : state_(std::move(state)), registry_(std::move(registry))
-    {}
+    explicit NullTransferPassEncoder(RecorderStatePtr state) : state_(std::move(state)) {}
 
     CommandValidationResult copyBufferToBuffer(std::uint64_t sizeBytes) override
     {
-        const auto validation = validatePassOpen(state_, ended_, ActivePassKind::Transfer);
-        if (!validation.success) {
+        const auto validation = validatePassOpen(
+            state_, ended_, ActivePassKind::Transfer, nullptr, sizeBytes ? 1u : 0u);
+        if (!validation.ok()) {
             return validation;
         }
         if (sizeBytes == 0) {
             return state_->succeed();
         }
+        if (state_->maxResourceOwners)
+            return state_->fail("RHI-NULL-RESOURCE-OWNER-IDENTITY");
         return state_->record();
     }
 
     CommandValidationResult copyBufferToBuffer(const BufferCopyDesc& desc) override
     {
         const auto validation = validateTransferOpen();
-        if (!validation.success) {
+        if (!validation.ok()) {
             return validation;
         }
         if (!desc.sourceBuffer.isValid() || !desc.destinationBuffer.isValid()
             || desc.sizeBytes == 0) {
             return state_->fail("buffer-to-buffer copy requires valid buffers and size");
         }
-        if (registry_ && registry_->bufferGpuTransferWritesSealed(desc.destinationBuffer))
+        if (state_->registry
+            && state_->registry->bufferGpuTransferWritesSealed(desc.destinationBuffer))
             return state_->fail("RHI-BUFFER-GPU-WRITES-SEALED");
+        if (!state_->admitResources({desc.sourceBuffer, desc.destinationBuffer}))
+            return state_->lastValidation;
         return state_->record();
     }
 
     CommandValidationResult copyBufferToTexture(const BufferToTextureCopyDesc& desc) override
     {
         const auto validation = validateTransferOpen();
-        if (!validation.success) {
+        if (!validation.ok()) {
             return validation;
         }
         if (!desc.mipLayouts.empty() || !desc.sourceBuffer.isValid()
@@ -1288,13 +1652,15 @@ public:
             return state_->fail(
                 "buffer-to-texture copy requires valid resources, layout, and extent");
         }
+        if (!state_->admitResources({desc.sourceBuffer, desc.destinationTexture}))
+            return state_->lastValidation;
         return state_->record();
     }
 
     CommandValidationResult copyTextureToBuffer(const TextureToBufferCopyDesc& desc) override
     {
         const auto validation = validateTransferOpen();
-        if (!validation.success) {
+        if (!validation.ok()) {
             return validation;
         }
         if (!desc.mipLayouts.empty() || !desc.sourceTexture.isValid()
@@ -1303,15 +1669,18 @@ public:
             return state_->fail(
                 "texture-to-buffer copy requires valid resources, layout, and extent");
         }
-        if (registry_ && registry_->bufferGpuTransferWritesSealed(desc.destinationBuffer))
+        if (state_->registry
+            && state_->registry->bufferGpuTransferWritesSealed(desc.destinationBuffer))
             return state_->fail("RHI-BUFFER-GPU-WRITES-SEALED");
+        if (!state_->admitResources({desc.sourceTexture, desc.destinationBuffer}))
+            return state_->lastValidation;
         return state_->record();
     }
 
     CommandValidationResult copyTextureToTexture(const TextureToTextureCopyDesc& desc) override
     {
         const auto validation = validateTransferOpen();
-        if (!validation.success) {
+        if (!validation.ok()) {
             return validation;
         }
         if (!desc.mipLayouts.empty() || !desc.sourceTexture.isValid()
@@ -1320,13 +1689,15 @@ public:
             return state_->fail(
                 "texture-to-texture copy requires valid resources, subresources, and extent");
         }
+        if (!state_->admitResources({desc.sourceTexture, desc.destinationTexture}))
+            return state_->lastValidation;
         return state_->record();
     }
 
     CommandValidationResult uploadBuffer(const UploadBufferDesc& desc) override
     {
         const auto validation = validateTransferOpen();
-        if (!validation.success) {
+        if (!validation.ok()) {
             return validation;
         }
         if (!desc.sourceUploadBuffer.isValid() || !desc.destinationResource.isValid()
@@ -1334,15 +1705,18 @@ public:
             || !desc.backendOwnedStaging) {
             return state_->fail("upload command requires backend-owned upload staging intent");
         }
-        if (registry_ && registry_->bufferGpuTransferWritesSealed(desc.destinationResource))
+        if (state_->registry
+            && state_->registry->bufferGpuTransferWritesSealed(desc.destinationResource))
             return state_->fail("RHI-BUFFER-GPU-WRITES-SEALED");
+        if (!state_->admitResources({desc.sourceUploadBuffer, desc.destinationResource}))
+            return state_->lastValidation;
         return state_->record();
     }
 
     CommandValidationResult uploadTexture(const UploadTextureDesc& desc) override
     {
         const auto validation = validateTransferOpen();
-        if (!validation.success) {
+        if (!validation.ok()) {
             return validation;
         }
         if (!desc.destinationTexture.isValid()) {
@@ -1373,6 +1747,8 @@ public:
             && desc.subresources.baseMipLevel != desc.mipLevel) {
             return state_->fail("uploadTexture: mipLevel must match subresources.baseMipLevel");
         }
+        if (!state_->admitUpload(desc.destinationTexture))
+            return state_->lastValidation;
         // destinationOffset is the L2 sub-rect origin (default (0,0,0) for
         // full-texture uploads). Null does not track destination texture
         // extent, so it cannot bounds-check offset+extent, but it accepts the
@@ -1384,7 +1760,7 @@ public:
     CommandValidationResult readbackTexture(const ReadbackTextureDesc& desc) override
     {
         const auto validation = validateTransferOpen();
-        if (!validation.success) {
+        if (!validation.ok()) {
             return validation;
         }
         if (!desc.sourceResource.isValid() || !desc.destinationReadbackBuffer.isValid()
@@ -1399,17 +1775,20 @@ public:
             || desc.sourceSubresources.arrayLayerCount != 0u) {
             return state_->fail("RHI-NULL-EXPLICIT-READBACK-LAYOUT-NOT-MODELED");
         }
+        if (!state_->admitResources({desc.sourceResource, desc.destinationReadbackBuffer}))
+            return state_->lastValidation;
         return state_->record();
     }
 
     CommandValidationResult end() override
     {
         const auto validation = validatePassOpen(state_, ended_, ActivePassKind::Transfer);
-        if (!validation.success) {
+        if (!validation.ok()) {
             return validation;
         }
         ended_ = true;
         state_->activePass = ActivePassKind::None;
+        state_->lifecycle.endPass();
         return state_->record();
     }
 
@@ -1420,7 +1799,6 @@ private:
     }
 
     RecorderStatePtr state_;
-    ResourceRegistryPtr registry_;
     bool ended_ = false;
 };
 
@@ -1432,33 +1810,38 @@ public:
         std::uint64_t offsetBytes,
         std::uint32_t instanceStrideBytes) override
     {
-        if (finished_) {
-            return {false, "render bundle encoder already finished", commandCount_};
+        if (const auto status = recordingAvailability(); !status)
+            return rhi::CommandValidationResult::failure(status, commandCount_);
+        if (recording_.terminal()) {
+            return arp::rhi::CommandValidationResult::failure(
+                "render bundle encoder already finished", commandCount_);
         }
         if (desc_.primitiveTopology != PrimitiveTopology::PatchList
             || desc_.patchControlPointCount == 0u) {
-            return {false,
+            return arp::rhi::CommandValidationResult::failure(
                 "RHI-NULL-RENDER-BUNDLE-TESSELLATION-FACTOR-BUFFER-REQUIRES-PATCHLIST",
-                commandCount_};
+                commandCount_);
         }
         if ((buffer.desc().usage & ResourceUsage::StorageBuffer) == ResourceUsage::None
             || instanceStrideBytes == 0u || (offsetBytes & 3u) != 0u
             || (instanceStrideBytes & 3u) != 0u || offsetBytes > buffer.desc().sizeBytes
             || buffer.desc().sizeBytes - offsetBytes < sizeof(std::uint32_t)) {
-            return {false,
-                "RHI-NULL-RENDER-BUNDLE-TESSELLATION-FACTOR-BUFFER-DESC-INVALID",
-                commandCount_};
+            return arp::rhi::CommandValidationResult::failure(
+                "RHI-NULL-RENDER-BUNDLE-TESSELLATION-FACTOR-BUFFER-DESC-INVALID", commandCount_);
         }
         tessellationFactorBufferBound_ = true;
-        return {true, "", commandCount_};
+        return arp::rhi::CommandValidationResult::recorded(commandCount_);
     }
 
     CommandValidationResult bindIndexBuffer(const GpuBuffer&, IndexFormat, std::uint64_t) override
     {
-        if (finished_) {
-            return {false, "render bundle encoder already finished", commandCount_};
+        if (const auto status = recordingAvailability(); !status)
+            return rhi::CommandValidationResult::failure(status, commandCount_);
+        if (recording_.terminal()) {
+            return arp::rhi::CommandValidationResult::failure(
+                "render bundle encoder already finished", commandCount_);
         }
-        return {true, "", commandCount_};
+        return arp::rhi::CommandValidationResult::recorded(commandCount_);
     }
 
     CommandValidationResult drawIndexed(std::uint32_t indexCount,
@@ -1467,50 +1850,62 @@ public:
         std::int32_t,
         std::uint32_t) override
     {
-        if (finished_) {
-            return {false, "render bundle encoder already finished", commandCount_};
+        if (const auto status = recordingAvailability(); !status)
+            return rhi::CommandValidationResult::failure(status, commandCount_);
+        if (recording_.terminal()) {
+            return arp::rhi::CommandValidationResult::failure(
+                "render bundle encoder already finished", commandCount_);
         }
         if (desc_.primitiveTopology == PrimitiveTopology::PatchList
             && (!tessellationFactorBufferBound_ || desc_.patchControlPointCount == 0u
                 || (indexCount % desc_.patchControlPointCount) != 0u)) {
-            return {false, "RHI-NULL-RENDER-BUNDLE-PATCH-DRAW-CONTRACT-INVALID", commandCount_};
+            return arp::rhi::CommandValidationResult::failure(
+                "RHI-NULL-RENDER-BUNDLE-PATCH-DRAW-CONTRACT-INVALID", commandCount_);
         }
         ++commandCount_;
-        return {true, "", commandCount_};
+        return arp::rhi::CommandValidationResult::recorded(commandCount_);
     }
 
     CommandValidationResult draw(
         std::uint32_t vertexCount, std::uint32_t, std::uint32_t firstVertex, std::uint32_t) override
     {
-        if (finished_) {
-            return {false, "render bundle encoder already finished", commandCount_};
+        if (const auto status = recordingAvailability(); !status)
+            return rhi::CommandValidationResult::failure(status, commandCount_);
+        if (recording_.terminal()) {
+            return arp::rhi::CommandValidationResult::failure(
+                "render bundle encoder already finished", commandCount_);
         }
         if (desc_.primitiveTopology == PrimitiveTopology::PatchList
             && (!tessellationFactorBufferBound_ || desc_.patchControlPointCount == 0u
                 || (vertexCount % desc_.patchControlPointCount) != 0u
                 || (firstVertex % desc_.patchControlPointCount) != 0u)) {
-            return {false, "RHI-NULL-RENDER-BUNDLE-PATCH-DRAW-CONTRACT-INVALID", commandCount_};
+            return arp::rhi::CommandValidationResult::failure(
+                "RHI-NULL-RENDER-BUNDLE-PATCH-DRAW-CONTRACT-INVALID", commandCount_);
         }
         ++commandCount_;
-        return {true, "", commandCount_};
+        return arp::rhi::CommandValidationResult::recorded(commandCount_);
     }
 
-    arp::core::UniquePtr<RenderBundle> finish() override
+    Result<core::UniquePtr<RenderBundle>> executeFinish() override
     {
-        if (finished_) {
-            return nullptr;
+        using Output = Result<core::UniquePtr<RenderBundle>>;
+        if (recording_.terminal()) {
+            return Output::failure("RHI-RENDER-BUNDLE-ENCODER-FINISHED");
         }
-        finished_ = true;
-        return arp::core::makeUnique<NullRenderBundle>(commandCount_,
+        if (!recording_.beginFinish())
+            return Output::failure("RHI-COMMAND-PASS-RESERVATION-ACTIVE");
+        auto result = arp::core::makeUnique<NullRenderBundle>(commandCount_,
             desc_.primitiveTopology == PrimitiveTopology::PatchList,
             desc_.patchControlPointCount,
             tessellationFactorBufferBound_);
+        recording_.finish();
+        return Output::success(std::move(result));
     }
 
 private:
     RenderBundleDesc desc_;
     std::uint32_t commandCount_ = 0;
-    bool finished_ = false;
+    rhi::RecordingLifecycle recording_;
     bool tessellationFactorBufferBound_ = false;
 };
 
@@ -1522,46 +1917,53 @@ public:
     CommandValidationResult pushConstants(
         ShaderStage, std::uint32_t, std::uint32_t, const void*) override
     {
-        if (finished_) {
-            return {false, "secondary command encoder already finished", commandCount_};
+        if (const auto status = recordingAvailability(); !status)
+            return rhi::CommandValidationResult::failure(status, commandCount_);
+        if (recording_.terminal()) {
+            return arp::rhi::CommandValidationResult::failure(
+                "secondary command encoder already finished", commandCount_);
         }
         // A-04: secondary push recording not supported in this profile.
-        return {false,
+        return arp::rhi::CommandValidationResult::failure(
             rhi::semantics::PushConstantDiagCode::kSecondaryNotSupported
                 + std::pmr::string("secondary push-constant recording is not supported"),
-            commandCount_};
+            commandCount_);
     }
 
     CommandValidationResult bindIndexBuffer(const GpuBuffer&, IndexFormat, std::uint64_t) override
     {
-        return finished_ ? CommandValidationResult{false,
-                               "secondary command encoder already finished",
-                               commandCount_}
-                         : CommandValidationResult{true, "", commandCount_};
+        if (const auto status = recordingAvailability(); !status)
+            return rhi::CommandValidationResult::failure(status, commandCount_);
+        return recording_.terminal()
+            ? arp::rhi::CommandValidationResult::failure(
+                  "secondary command encoder already finished", commandCount_)
+            : arp::rhi::CommandValidationResult::recorded(commandCount_);
     }
 
     CommandValidationResult bindTessellationFactorBuffer(const GpuBuffer& buffer,
         std::uint64_t offsetBytes,
         std::uint32_t instanceStrideBytes) override
     {
-        if (finished_) {
-            return {false, "secondary command encoder already finished", commandCount_};
+        if (const auto status = recordingAvailability(); !status)
+            return rhi::CommandValidationResult::failure(status, commandCount_);
+        if (recording_.terminal()) {
+            return arp::rhi::CommandValidationResult::failure(
+                "secondary command encoder already finished", commandCount_);
         }
         if (desc_.primitiveTopology != PrimitiveTopology::PatchList
             || desc_.patchControlPointCount == 0u) {
-            return {false,
-                "RHI-NULL-SECONDARY-TESSELLATION-FACTOR-BUFFER-REQUIRES-PATCHLIST",
-                commandCount_};
+            return arp::rhi::CommandValidationResult::failure(
+                "RHI-NULL-SECONDARY-TESSELLATION-FACTOR-BUFFER-REQUIRES-PATCHLIST", commandCount_);
         }
         if ((buffer.desc().usage & ResourceUsage::StorageBuffer) == ResourceUsage::None
             || instanceStrideBytes == 0u || (offsetBytes & 3u) != 0u
             || (instanceStrideBytes & 3u) != 0u || offsetBytes > buffer.desc().sizeBytes
             || buffer.desc().sizeBytes - offsetBytes < sizeof(std::uint32_t)) {
-            return {
-                false, "RHI-NULL-SECONDARY-TESSELLATION-FACTOR-BUFFER-DESC-INVALID", commandCount_};
+            return arp::rhi::CommandValidationResult::failure(
+                "RHI-NULL-SECONDARY-TESSELLATION-FACTOR-BUFFER-DESC-INVALID", commandCount_);
         }
         tessellationFactorBufferBound_ = true;
-        return {true, "", commandCount_};
+        return arp::rhi::CommandValidationResult::recorded(commandCount_);
     }
 
     CommandValidationResult drawIndexed(std::uint32_t indexCount,
@@ -1570,50 +1972,62 @@ public:
         std::int32_t,
         std::uint32_t) override
     {
-        if (finished_) {
-            return {false, "secondary command encoder already finished", commandCount_};
+        if (const auto status = recordingAvailability(); !status)
+            return rhi::CommandValidationResult::failure(status, commandCount_);
+        if (recording_.terminal()) {
+            return arp::rhi::CommandValidationResult::failure(
+                "secondary command encoder already finished", commandCount_);
         }
         if (desc_.primitiveTopology == PrimitiveTopology::PatchList
             && (!tessellationFactorBufferBound_ || desc_.patchControlPointCount == 0u
                 || (indexCount % desc_.patchControlPointCount) != 0u)) {
-            return {false, "RHI-NULL-SECONDARY-PATCH-DRAW-CONTRACT-INVALID", commandCount_};
+            return arp::rhi::CommandValidationResult::failure(
+                "RHI-NULL-SECONDARY-PATCH-DRAW-CONTRACT-INVALID", commandCount_);
         }
         ++commandCount_;
-        return {true, "", commandCount_};
+        return arp::rhi::CommandValidationResult::recorded(commandCount_);
     }
 
     CommandValidationResult draw(
         std::uint32_t vertexCount, std::uint32_t, std::uint32_t firstVertex, std::uint32_t) override
     {
-        if (finished_) {
-            return {false, "secondary command encoder already finished", commandCount_};
+        if (const auto status = recordingAvailability(); !status)
+            return rhi::CommandValidationResult::failure(status, commandCount_);
+        if (recording_.terminal()) {
+            return arp::rhi::CommandValidationResult::failure(
+                "secondary command encoder already finished", commandCount_);
         }
         if (desc_.primitiveTopology == PrimitiveTopology::PatchList
             && (!tessellationFactorBufferBound_ || desc_.patchControlPointCount == 0u
                 || (vertexCount % desc_.patchControlPointCount) != 0u
                 || (firstVertex % desc_.patchControlPointCount) != 0u)) {
-            return {false, "RHI-NULL-SECONDARY-PATCH-DRAW-CONTRACT-INVALID", commandCount_};
+            return arp::rhi::CommandValidationResult::failure(
+                "RHI-NULL-SECONDARY-PATCH-DRAW-CONTRACT-INVALID", commandCount_);
         }
         ++commandCount_;
-        return {true, "", commandCount_};
+        return arp::rhi::CommandValidationResult::recorded(commandCount_);
     }
 
-    arp::core::UniquePtr<SecondaryCommandBuffer> finish() override
+    Result<core::UniquePtr<SecondaryCommandBuffer>> executeFinish() override
     {
-        if (finished_) {
-            return nullptr;
+        using Output = Result<core::UniquePtr<SecondaryCommandBuffer>>;
+        if (recording_.terminal()) {
+            return Output::failure("RHI-SECONDARY-COMMAND-ENCODER-FINISHED");
         }
-        finished_ = true;
-        return arp::core::makeUnique<NullSecondaryCommandBuffer>(commandCount_,
+        if (!recording_.beginFinish())
+            return Output::failure("RHI-COMMAND-PASS-RESERVATION-ACTIVE");
+        auto result = arp::core::makeUnique<NullSecondaryCommandBuffer>(commandCount_,
             desc_.primitiveTopology == PrimitiveTopology::PatchList,
             desc_.patchControlPointCount,
             tessellationFactorBufferBound_);
+        recording_.finish();
+        return Output::success(std::move(result));
     }
 
 private:
     SecondaryCommandEncoderDesc desc_;
     std::uint32_t commandCount_ = 0;
-    bool finished_ = false;
+    rhi::RecordingLifecycle recording_;
     bool tessellationFactorBufferBound_ = false;
 };
 
@@ -1623,7 +2037,9 @@ public:
         std::shared_ptr<const BindlessPreparedGraphicsBinding> binding,
         const BindlessAccessDeclarations& accesses) override
     {
-        if (state_->finished || state_->hasActivePass() || state_->pendingGraphics)
+        if (const auto status = recordingAvailability(); !status)
+            return rhi::CommandValidationResult::failure(status, recordedCommandCount());
+        if (state_->lifecycle.terminal() || state_->hasActivePass() || state_->pendingGraphics)
             return state_->fail("RHI-BINDLESS-GRAPHICS-PASS-SCOPE-RECORDING-INVALID");
         if (!state_->issuer)
             return state_->fail("RHI-BINDLESS-GRAPHICS-PASS-SCOPE-UNAVAILABLE");
@@ -1653,30 +2069,38 @@ public:
 
     std::uint64_t recordingIdentity() const noexcept override { return state_->recordingIdentity; }
 
-    explicit NullCommandEncoder(
-        CommandEncoderDesc desc, const BindlessCrossExtension* issuer, ResourceRegistryPtr registry)
-        : desc_(std::move(desc)), state_(arp::core::makeShared<RecorderState>(desc_, issuer)),
-          registry_(std::move(registry))
-    {}
+    explicit NullCommandEncoder(const CommandEncoderDesc& desc,
+        const BindlessCrossExtension* issuer,
+        ResourceRegistryPtr registry,
+        core::UniquePtr<common::CommandRetentionStorage> indices)
+        : state_(arp::core::makeShared<RecorderState>(
+              desc, issuer, std::move(registry), std::move(indices)))
+    {
+        attachRecordingLifecycle(state_->lifecycle);
+    }
 
     ResourceBarrierResult transition(
         GpuBuffer& buffer, ResourceState before, ResourceState after) override
     {
-        if (state_->finished) {
+        if (const auto status = recordingAvailability(); !status)
+            return rhi::ResourceBarrierResult{status};
+        if (state_->lifecycle.terminal()) {
             state_->fail("resource state transition rejected after command encoder finish");
-            return {false, state_->lastValidation.diagnostics};
+            return {state_->lastValidation.status()};
         }
         if (state_->hasActivePass()) {
             state_->fail("resource state transition rejected while active pass is open");
-            return {false, state_->lastValidation.diagnostics};
+            return {state_->lastValidation.status()};
         }
 
+        if (!state_->admitResources({buffer.id()}))
+            return {state_->lastValidation.status()};
         auto result = transitionStatefulResource(
             *recordedStates_, dynamic_cast<StatefulResource*>(&buffer), before, after);
-        if (result.success) {
+        if (result.ok()) {
             state_->record();
         } else {
-            state_->fail(result.diagnostics);
+            state_->fail(result.status().diagnosticIdView());
         }
         return result;
     }
@@ -1684,21 +2108,25 @@ public:
     ResourceBarrierResult transition(
         GpuTexture& texture, ResourceState before, ResourceState after) override
     {
-        if (state_->finished) {
+        if (const auto status = recordingAvailability(); !status)
+            return rhi::ResourceBarrierResult{status};
+        if (state_->lifecycle.terminal()) {
             state_->fail("resource state transition rejected after command encoder finish");
-            return {false, state_->lastValidation.diagnostics};
+            return {state_->lastValidation.status()};
         }
         if (state_->hasActivePass()) {
             state_->fail("resource state transition rejected while active pass is open");
-            return {false, state_->lastValidation.diagnostics};
+            return {state_->lastValidation.status()};
         }
 
+        if (!state_->admitResources({texture.id()}))
+            return {state_->lastValidation.status()};
         auto result = transitionStatefulResource(
             *recordedStates_, dynamic_cast<StatefulResource*>(&texture), before, after);
-        if (result.success) {
+        if (result.ok()) {
             state_->record();
         } else {
-            state_->fail(result.diagnostics);
+            state_->fail(result.status().diagnosticIdView());
         }
         return result;
     }
@@ -1708,94 +2136,112 @@ public:
         ResourceState before,
         ResourceState after) override
     {
-        if (state_->finished) {
+        if (const auto status = recordingAvailability(); !status)
+            return rhi::ResourceBarrierResult{status};
+        if (state_->lifecycle.terminal()) {
             state_->fail(
                 "texture subresource state transition rejected after command encoder finish");
-            return {false, state_->lastValidation.diagnostics};
+            return {state_->lastValidation.status()};
         }
         if (state_->hasActivePass()) {
             state_->fail("texture subresource state transition rejected while active pass is open");
-            return {false, state_->lastValidation.diagnostics};
+            return {state_->lastValidation.status()};
         }
 
+        if (!state_->admitResources({texture.id()}))
+            return {state_->lastValidation.status()};
         auto result = transitionStatefulTextureSubresource(*recordedStates_,
             dynamic_cast<StatefulTextureResource*>(&texture),
             range,
             before,
             after);
-        if (result.success) {
+        if (result.ok()) {
             state_->record();
         } else {
-            state_->fail(result.diagnostics);
+            state_->fail(result.status().diagnosticIdView());
         }
         return result;
     }
 
     ResourceBarrierResult transition(GpuBuffer& buffer, const ResourceBarrierDesc& desc) override
     {
+        if (const auto status = recordingAvailability(); !status)
+            return rhi::ResourceBarrierResult{status};
         if (const auto* id = rhi::semantics::ResourceAccessUsageValidation::validateGeometryBarrier(
                 buffer.desc(), desc, desc.before, desc.after)) {
             state_->fail(id);
-            return {false, state_->lastValidation.diagnostics};
+            return {state_->lastValidation.status()};
         }
-        if (state_->finished) {
+        if (state_->lifecycle.terminal()) {
             state_->fail("resource barrier rejected after command encoder finish");
-            return {false, state_->lastValidation.diagnostics};
+            return {state_->lastValidation.status()};
         }
         if (state_->hasActivePass()) {
             state_->fail("resource barrier rejected while active pass is open");
-            return {false, state_->lastValidation.diagnostics};
+            return {state_->lastValidation.status()};
         }
 
         const auto barrierValidation = validateBarrierDesc(desc, buffer.id(), false);
         if (!barrierValidation.success) {
             state_->fail(barrierValidation.diagnostics);
-            return {false, barrierValidation.diagnostics, buffer.id(), desc.before, desc.after};
+            return {arp::rhi::Status::failure(barrierValidation.diagnostics),
+                buffer.id(),
+                desc.before,
+                desc.after};
         }
 
+        if (!state_->admitResources({buffer.id()}))
+            return {state_->lastValidation.status()};
         auto result = transitionStatefulResource(
             *recordedStates_, dynamic_cast<StatefulResource*>(&buffer), desc.before, desc.after);
         result = applyBarrierMetadata(result, desc, false);
-        if (result.success) {
+        if (result.ok()) {
             state_->record();
         } else {
-            state_->fail(result.diagnostics);
+            state_->fail(result.status().diagnosticIdView());
         }
         return result;
     }
 
     ResourceBarrierResult transition(GpuTexture& texture, const ResourceBarrierDesc& desc) override
     {
+        if (const auto status = recordingAvailability(); !status)
+            return rhi::ResourceBarrierResult{status};
         if (const auto* id = rhi::semantics::ResourceAccessUsageValidation::validateGeometryBarrier(
                 texture.desc(), desc, desc.before, desc.after)) {
             state_->fail(id);
-            return {false, state_->lastValidation.diagnostics};
+            return {state_->lastValidation.status()};
         }
-        if (state_->finished) {
+        if (state_->lifecycle.terminal()) {
             state_->fail("texture resource barrier rejected after command encoder finish");
-            return {false, state_->lastValidation.diagnostics};
+            return {state_->lastValidation.status()};
         }
         if (state_->hasActivePass()) {
             state_->fail("texture resource barrier rejected while active pass is open");
-            return {false, state_->lastValidation.diagnostics};
+            return {state_->lastValidation.status()};
         }
 
         const auto barrierValidation = validateBarrierDesc(desc, texture.id(), true);
         if (!barrierValidation.success) {
             state_->fail(barrierValidation.diagnostics);
-            return {false, barrierValidation.diagnostics, texture.id(), desc.before, desc.after};
+            return {arp::rhi::Status::failure(barrierValidation.diagnostics),
+                texture.id(),
+                desc.before,
+                desc.after};
         }
 
+        if (!state_->admitResources({texture.id()}))
+            return {state_->lastValidation.status()};
         auto result = transitionStatefulTextureSubresource(*recordedStates_,
             dynamic_cast<StatefulTextureResource*>(&texture),
             desc.textureSubresources,
             desc.before,
             desc.after);
         result = applyBarrierMetadata(result, desc, true);
-        if (result.success) {
+        if (result.ok()) {
             state_->record();
         } else {
-            state_->fail(result.diagnostics);
+            state_->fail(result.status().diagnosticIdView());
         }
         return result;
     }
@@ -1803,34 +2249,37 @@ public:
     ResourceBarrierResult memoryBarrier(
         GpuBuffer& buffer, const ResourceMemoryBarrierDesc& desc) override
     {
+        if (const auto status = recordingAvailability(); !status)
+            return rhi::ResourceBarrierResult{status};
         if (const auto* id = rhi::semantics::ResourceAccessUsageValidation::validateGeometryBarrier(
                 buffer.desc(), desc, buffer.state(), buffer.state())) {
             state_->fail(id);
-            return {false, state_->lastValidation.diagnostics};
+            return {state_->lastValidation.status()};
         }
-        if (state_->finished) {
+        if (state_->lifecycle.terminal()) {
             state_->fail("RHI-RESOURCE-MEMORY-BARRIER-RECORDING-FINISHED");
-            return {false, state_->lastValidation.diagnostics};
+            return {state_->lastValidation.status()};
         }
         if (state_->hasActivePass()) {
             state_->fail("RHI-RESOURCE-MEMORY-BARRIER-ACTIVE-PASS");
-            return {false, state_->lastValidation.diagnostics};
+            return {state_->lastValidation.status()};
         }
         if (const auto* diagnostics =
                 rhi::semantics::validateResourceMemoryBarrierDesc(desc, buffer.id())) {
             state_->fail(diagnostics);
-            return {false, diagnostics, buffer.id(), buffer.state(), buffer.state()};
-        }
-        if (dynamic_cast<StatefulResource*>(&buffer) == nullptr) {
-            state_->fail("RHI-RESOURCE-MEMORY-BARRIER-BACKEND-RESOURCE-MISSING");
-            return {false,
-                state_->lastValidation.diagnostics,
+            return {arp::rhi::Status::failure(diagnostics),
                 buffer.id(),
                 buffer.state(),
                 buffer.state()};
         }
-        ResourceBarrierResult result;
-        result.success = true;
+        if (dynamic_cast<StatefulResource*>(&buffer) == nullptr) {
+            state_->fail("RHI-RESOURCE-MEMORY-BARRIER-BACKEND-RESOURCE-MISSING");
+            return {state_->lastValidation.status(), buffer.id(), buffer.state(), buffer.state()};
+        }
+        if (!state_->admitResources({buffer.id()}))
+            return {state_->lastValidation.status()};
+        ResourceBarrierResult result{arp::rhi::Status::success()};
+
         result.resource = buffer.id();
         result.before = buffer.state();
         result.after = buffer.state();
@@ -1846,38 +2295,43 @@ public:
     ResourceBarrierResult memoryBarrier(
         GpuTexture& texture, const ResourceMemoryBarrierDesc& desc) override
     {
+        if (const auto status = recordingAvailability(); !status)
+            return rhi::ResourceBarrierResult{status};
         if (const auto* id = rhi::semantics::ResourceAccessUsageValidation::validateGeometryBarrier(
                 texture.desc(), desc, texture.state(), texture.state())) {
             state_->fail(id);
-            return {false, state_->lastValidation.diagnostics};
+            return {state_->lastValidation.status()};
         }
-        if (state_->finished) {
+        if (state_->lifecycle.terminal()) {
             state_->fail("RHI-RESOURCE-MEMORY-BARRIER-RECORDING-FINISHED");
-            return {false, state_->lastValidation.diagnostics};
+            return {state_->lastValidation.status()};
         }
         if (state_->hasActivePass()) {
             state_->fail("RHI-RESOURCE-MEMORY-BARRIER-ACTIVE-PASS");
-            return {false, state_->lastValidation.diagnostics};
+            return {state_->lastValidation.status()};
         }
         if (const auto* diagnostics =
                 rhi::semantics::validateResourceMemoryBarrierDesc(desc, texture.id())) {
             state_->fail(diagnostics);
-            return {false, diagnostics, texture.id(), texture.state(), texture.state()};
-        }
-        if (!registry_ || !registry_->ownsResource(texture.id(), RegisteredResourceKind::Texture)) {
-            state_->fail("RHI-RESOURCE-MEMORY-BARRIER-FOREIGN-RESOURCE");
-            return {false, state_->lastValidation.diagnostics};
-        }
-        if (dynamic_cast<StatefulTextureResource*>(&texture) == nullptr) {
-            state_->fail("RHI-RESOURCE-MEMORY-BARRIER-BACKEND-RESOURCE-MISSING");
-            return {false,
-                state_->lastValidation.diagnostics,
+            return {arp::rhi::Status::failure(diagnostics),
                 texture.id(),
                 texture.state(),
                 texture.state()};
         }
-        ResourceBarrierResult result;
-        result.success = true;
+        if (!state_->registry
+            || !state_->registry->ownsResource(texture.id(), RegisteredResourceKind::Texture)) {
+            state_->fail("RHI-RESOURCE-MEMORY-BARRIER-FOREIGN-RESOURCE");
+            return {state_->lastValidation.status()};
+        }
+        if (dynamic_cast<StatefulTextureResource*>(&texture) == nullptr) {
+            state_->fail("RHI-RESOURCE-MEMORY-BARRIER-BACKEND-RESOURCE-MISSING");
+            return {
+                state_->lastValidation.status(), texture.id(), texture.state(), texture.state()};
+        }
+        if (!state_->admitResources({texture.id()}))
+            return {state_->lastValidation.status()};
+        ResourceBarrierResult result{arp::rhi::Status::success()};
+
         result.resource = texture.id();
         result.before = texture.state();
         result.after = texture.state();
@@ -1890,18 +2344,21 @@ public:
         return result;
     }
 
-    arp::core::UniquePtr<RenderPassEncoder> beginRenderPass(const RenderPassDesc& desc) override
+    rhi::Result<arp::core::UniquePtr<RenderPassEncoder>> executeBeginRenderPass(
+        const RenderPassDesc& desc) override
     {
         const auto renderPassValidation = validateRenderPassDesc(desc);
         if (!renderPassValidation.success) {
             state_->fail(renderPassValidation.diagnostics);
-            return nullptr;
+            return rhi::Result<arp::core::UniquePtr<RenderPassEncoder>>::failure(
+                state_->lastValidation.status());
         }
         if (state_->pendingGraphics) {
             const auto valid = state_->pendingGraphics->validateOwners();
             if (!valid.success) {
                 state_->fail(valid.diagnostics);
-                return nullptr;
+                return rhi::Result<arp::core::UniquePtr<RenderPassEncoder>>::failure(
+                    state_->lastValidation.status());
             }
             const auto indexed = bindlessState(*state_->pendingGraphics->owners()->desc().pipeline);
             const auto compatible = indexed
@@ -1909,102 +2366,174 @@ public:
                 : ValidationResult{false, "RHI-BINDLESS-PREPARED-GRAPHICS-PAYLOAD-MISMATCH"};
             if (!compatible.success) {
                 state_->fail(compatible.diagnostics);
-                return nullptr;
+                return rhi::Result<arp::core::UniquePtr<RenderPassEncoder>>::failure(
+                    state_->lastValidation.status());
             }
         }
-        if (!beginPass(ActivePassKind::Render, "render")) {
-            return nullptr;
+        auto reservation = beginPass(
+            ActivePassKind::Render, "render pass begin rejected while another active pass is open");
+        if (!reservation) {
+            return rhi::Result<arp::core::UniquePtr<RenderPassEncoder>>::failure(
+                state_->lastValidation.status());
         }
         const auto subpassCount =
             desc.subpasses.empty() ? 1u : static_cast<std::uint32_t>(desc.subpasses.size());
-        return arp::core::makeUnique<NullRenderPassEncoder>(
-            state_, subpassCount, desc, std::exchange(state_->pendingGraphics, {}));
+        auto pass = arp::core::makeUnique<NullRenderPassEncoder>(
+            state_, subpassCount, desc, state_->pendingGraphics);
+        if (!state_->admitAttachments(desc))
+            return rhi::Result<core::UniquePtr<RenderPassEncoder>>::failure(
+                state_->lastValidation.status());
+        state_->pendingGraphics.reset();
+        state_->activePass = ActivePassKind::Render;
+        reservation.commit();
+        state_->record();
+        return rhi::Result<arp::core::UniquePtr<RenderPassEncoder>>::success(std::move(pass));
     }
 
-    arp::core::UniquePtr<ComputePassEncoder> beginComputePass(const ComputePassDesc&) override
+    rhi::Result<arp::core::UniquePtr<ComputePassEncoder>> executeBeginComputePass(
+        const ComputePassDesc&) override
     {
-        if (!beginPass(ActivePassKind::Compute, "compute")) {
-            return nullptr;
+        auto reservation = beginPass(ActivePassKind::Compute,
+            "compute pass begin rejected while another active pass is open");
+        if (!reservation) {
+            return rhi::Result<arp::core::UniquePtr<ComputePassEncoder>>::failure(
+                state_->lastValidation.status());
         }
-        return arp::core::makeUnique<NullComputePassEncoder>(state_);
+        auto pass = arp::core::makeUnique<NullComputePassEncoder>(state_);
+        state_->activePass = ActivePassKind::Compute;
+        reservation.commit();
+        state_->record();
+        return rhi::Result<arp::core::UniquePtr<ComputePassEncoder>>::success(std::move(pass));
     }
 
-    arp::core::UniquePtr<TransferPassEncoder> beginTransferPass(const TransferPassDesc&) override
+    rhi::Result<arp::core::UniquePtr<TransferPassEncoder>> executeBeginTransferPass(
+        const TransferPassDesc&) override
     {
-        if (!beginPass(ActivePassKind::Transfer, "transfer")) {
-            return nullptr;
+        auto reservation = beginPass(ActivePassKind::Transfer,
+            "transfer pass begin rejected while another active pass is open");
+        if (!reservation) {
+            return rhi::Result<arp::core::UniquePtr<TransferPassEncoder>>::failure(
+                state_->lastValidation.status());
         }
-        return arp::core::makeUnique<NullTransferPassEncoder>(state_, registry_);
+        auto pass = arp::core::makeUnique<NullTransferPassEncoder>(state_);
+        state_->activePass = ActivePassKind::Transfer;
+        reservation.commit();
+        state_->record();
+        return rhi::Result<arp::core::UniquePtr<TransferPassEncoder>>::success(std::move(pass));
     }
 
-    arp::core::UniquePtr<CommandBuffer> finish() override
+    rhi::Result<arp::core::UniquePtr<CommandBuffer>> executeFinish() override
     {
-        if (state_->finished) {
+        if (state_->lifecycle.terminal()) {
             state_->fail("command encoder already finished");
-            return nullptr;
+            return rhi::Result<arp::core::UniquePtr<CommandBuffer>>::failure(
+                state_->lastValidation.status());
         }
         if (state_->hasActivePass()) {
             state_->fail("command encoder finish rejected while active pass is open");
-            return nullptr;
+            return rhi::Result<arp::core::UniquePtr<CommandBuffer>>::failure(
+                state_->lastValidation.status());
         }
         if (state_->pendingGraphics) {
             state_->fail("RHI-BINDLESS-GRAPHICS-PASS-SCOPE-NOT-CONSUMED");
-            return nullptr;
+            return rhi::Result<arp::core::UniquePtr<CommandBuffer>>::failure(
+                state_->lastValidation.status());
         }
-        state_->finished = true;
+        if (!state_->lifecycle.beginFinish())
+            return rhi::Result<arp::core::UniquePtr<CommandBuffer>>::failure(
+                "RHI-COMMAND-PASS-RESERVATION-ACTIVE");
+        if (state_->indexContents)
+            (void)state_->indexContents->sealForSubmission();
         state_->succeed();
-        return arp::core::makeUnique<NullCommandBuffer>(state_->commandCount,
+        auto commands = arp::core::makeUnique<NullCommandBuffer>(state_->commandCount,
             std::move(recordedStates_),
             std::move(state_->retainedPipelines),
             std::move(state_->retainedSnapshots),
-            std::move(state_->retainedBindings));
+            std::move(state_->retainedBindings),
+            std::move(state_->indexContents));
+        state_->lifecycle.finish();
+        return rhi::Result<arp::core::UniquePtr<CommandBuffer>>::success(std::move(commands));
     }
 
-    void pushDebugGroup(std::string_view) override {}
+    rhi::Status pushDebugGroup(std::string_view) override
+    {
+        if (const auto status = recordingAvailability(0u); !status)
+            return status;
+        if (state_->lifecycle.terminal())
+            return rhi::Status::failure("RHI-COMMAND-ENCODER-FAILED");
+        return rhi::Status::success();
+    }
 
-    void popDebugGroup() override {}
+    rhi::Status popDebugGroup() override
+    {
+        if (const auto status = recordingAvailability(0u); !status)
+            return status;
+        if (state_->lifecycle.terminal())
+            return rhi::Status::failure("RHI-COMMAND-ENCODER-FAILED");
+        return rhi::Status::success();
+    }
 
-    void insertDebugMarker(std::string_view) override {}
+    rhi::Status insertDebugMarker(std::string_view) override
+    {
+        if (const auto status = recordingAvailability(0u); !status)
+            return status;
+        if (state_->lifecycle.terminal())
+            return rhi::Status::failure("RHI-COMMAND-ENCODER-FAILED");
+        return rhi::Status::success();
+    }
 
-    CommandValidationResult lastValidation() const override { return state_->lastValidation; }
+    std::uint32_t recordedCommandCount() const noexcept override { return state_->commandCount; }
 
 private:
-    bool beginPass(ActivePassKind passKind, const char* passName)
+    RecordingLifecycle::PassReservation beginPass(
+        ActivePassKind passKind, const char* activeDiagnostic)
     {
-        if (state_->finished) {
+        if (state_->lifecycle.terminal()) {
             state_->fail("command pass begin rejected after command encoder finish");
-            return false;
+            return {};
         }
         if (state_->hasActivePass()) {
-            state_->fail(std::pmr::string(passName)
-                + " pass begin rejected while another active pass is open");
-            return false;
+            state_->fail(activeDiagnostic);
+            return {};
         }
         if (state_->pendingGraphics && passKind != ActivePassKind::Render) {
             state_->fail("RHI-BINDLESS-GRAPHICS-PASS-SCOPE-NOT-CONSUMED");
-            return false;
+            return {};
         }
-        state_->activePass = passKind;
-        state_->record();
-        return true;
+        auto reservation = state_->lifecycle.reservePass(&state_->commandCount);
+        if (!reservation)
+            state_->fail("RHI-COMMAND-PASS-RESERVATION-ACTIVE");
+        return reservation;
     }
 
-    CommandEncoderDesc desc_;
     RecorderStatePtr state_;
-    ResourceRegistryPtr registry_;
     core::UniquePtr<core::MutationJournal> recordedStates_ =
         core::makeUnique<core::MutationJournal>();
 };
 
 } // namespace
 
-arp::core::UniquePtr<CommandEncoder> createCommandEncoder(const CommandEncoderDesc& desc,
+::arp::rhi::Result<core::UniquePtr<::arp::rhi::CommandEncoder>> createCommandEncoder(
+    const CommandEncoderDesc& desc,
     const BindlessCrossExtension* issuer,
     ResourceRegistryPtr registry)
 {
-    if (!semantics::commandRetentionRequestAllowed(desc, CommandRetentionCapabilities{}))
-        return {};
-    return arp::core::makeUnique<NullCommandEncoder>(desc, issuer, std::move(registry));
+    using Output = ::arp::rhi::Result<core::UniquePtr<::arp::rhi::CommandEncoder>>;
+    if (const auto* id = ::arp::rhi::semantics::commandRetentionRequestDiagnostic(
+            desc, CommandRetentionCapabilities{}))
+        return Output::failure(id);
+    const char* diagnostic = nullptr;
+    auto indices = common::CommandRetentionStorage::prepareIndexContents(desc, diagnostic);
+    if (diagnostic)
+        return Output::failure(diagnostic);
+    return Output::success(arp::core::makeUnique<NullCommandEncoder>(
+        desc, issuer, std::move(registry), std::move(indices)));
+}
+
+std::shared_ptr<const GpuCompletion> submissionCompletion(const CommandBuffer& commands) noexcept
+{
+    const auto* buffer = dynamic_cast<const NullCommandBuffer*>(&commands);
+    return buffer ? buffer->completion() : nullptr;
 }
 
 ValidationResult validateBindlessSubmission(

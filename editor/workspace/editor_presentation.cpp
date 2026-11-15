@@ -10,6 +10,7 @@
 #include "editor/workspace/editor_shell.h"
 #include "editor/workspace/editor_shell_internal.h"
 #include "resource/mesh_asset_resources.h"
+#include "ui/draw_plan_lowerer.h"
 #include "ui/scrollbar_geometry.h"
 
 #include <algorithm>
@@ -364,7 +365,7 @@ renderer::ui::UiDrawPlanLowerResult EditorShell::drawCommands(
         c.color[3] = p.alpha;
         desc.styleColors.push_back(std::move(c));
     }
-    auto lowered = renderer::ui::UiDrawPlanLowerer().lower(planned.plan(), desc);
+    auto lowered = ui::DrawPlanLowerer().lower(planned.plan(), desc);
     if (!lowered.ok())
         return lowered;
     auto commands = lowered.commands();

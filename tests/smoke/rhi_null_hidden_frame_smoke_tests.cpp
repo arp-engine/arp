@@ -1,24 +1,12 @@
+#include "../fixtures/capability_override_device.h"
 #include "../fixtures/generated_shader_package_fixture.h"
-#include "../fixtures/original_command_sampler_custody_fixture.h"
 #include "../fixtures/original_command_typed_source_contract_fixture.h"
-#include "../fixtures/original_descriptor_native_identity_fixture.h"
-#include "../fixtures/original_device_native_loss_observer_contract_fixture.h"
-#include "../fixtures/original_geometry_readback_composition_fixture.h"
-#include "../fixtures/original_observed_native_loss_binding_fixture.h"
-#include "../fixtures/original_typed_attachment_dependency_probe_fixture.h"
-#include "../fixtures/original_typed_cold_command_fixture.h"
-#include "../fixtures/original_typed_issuer_preparation_fixture.h"
-#include "../fixtures/original_typed_native_cold_contract_fixture.h"
-#include "../fixtures/original_typed_native_execution_fixture.h"
-#include "../fixtures/original_typed_native_loss_registration_fixture.h"
-#include "../fixtures/original_typed_usage_projection_fixture.h"
 #include "../fixtures/original_whole_descriptor_write_fixture.h"
-#include "../fixtures/typed_shader_usage_scope_contract_fixture.h"
-#include "../fixtures/webgpu_canonical_cold_admission_fixture.h"
 #include "rhi/backends/null/null_backend.h"
-#include "rhi/backends/null/null_hidden_frame_smoke.h"
 #include "rhi/gpu_swapchain.h"
+#include "tests/fixtures/null_hidden_frame_fixture.h"
 
+#include <array>
 #include <cassert>
 #include <cstdio>
 #include <string>
@@ -27,36 +15,26 @@
 #error "Null hidden-frame smoke tests require active assertions"
 #endif
 
+namespace arp::test {
+void verifyNullHiddenFrameContracts0();
+void verifyNullHiddenFrameContracts1();
+void verifyNullHiddenFrameContracts2();
+void verifyNullHiddenFrameContracts3();
+void verifyNullHiddenFrameContracts4();
+} // namespace arp::test
+
 int main()
 {
-    arp::test::OriginalCommandSamplerCustodyFixture::verify([]() {
-        return arp::rhi::createNullDevice();
-    });
-    arp::test::OriginalTypedDependencyDecisionFixture::verifyContract();
-    arp::test::OriginalTypedNativePayloadFixture::verifyContract();
-    arp::test::OriginalTypedColdAdmissionFixture::verifyContract();
-    arp::test::OriginalTypedColdCommandFixture::verifyContract();
-    arp::test::OriginalDeviceNativeLossObserverContractFixture::verify();
-    arp::test::OriginalObservedNativeLossBindingFixture::verifyContract();
-    arp::test::OriginalTypedIssuerPreparationFixture::verifyContract();
-    arp::test::OriginalTypedNativeExecutionFixture::verifyContract();
-    arp::test::OriginalTypedAttachmentDependencyProbeFixture::verifyContract();
-    arp::test::OriginalTypedNativeColdContractFixture::verifyContract();
-    arp::test::OriginalGeometryReadbackCompositionFixture::verifyContract();
-    arp::test::TypedShaderUsageScopeContractFixture::verifyContract();
-    arp::test::OriginalTypedUsageProjectionFixture::verifyContract();
-    arp::test::OriginalTypedNativeLossRegistrationFixture::verifyContract();
-    arp::test::OriginalTypedNativeLossRegistrationFixture::verifyGate([]() {
-        return arp::rhi::createNullDevice();
-    });
-    arp::test::OriginalDescriptorNativeIdentityFixture::verifyContract();
-    arp::test::OriginalWholeDescriptorWriteFixture::verifyContract();
-    arp::test::WebGpuCanonicalColdAdmissionFixture::verifyContract();
+    arp::test::verifyNullHiddenFrameContracts0();
+    arp::test::verifyNullHiddenFrameContracts1();
+    arp::test::verifyNullHiddenFrameContracts2();
+    arp::test::verifyNullHiddenFrameContracts3();
+    arp::test::verifyNullHiddenFrameContracts4();
     using namespace arp::rhi;
     {
         auto validator = createNullDevice();
         assert(validator);
-        OriginalTargetMemoryIntervalContract::Observation out;
+        OriginalTargetMemoryIntervalObservation out;
         out.minimumBindingBytes = UINT64_MAX;
         out.stageMask = UINT32_MAX;
         const auto* id = validator->diagnoseOriginalTargetMemoryBufferInterval({1u, true},
@@ -82,16 +60,81 @@ int main()
     auto device = createNullDevice();
     assert(device);
     arp::test::OriginalWholeDescriptorWriteFixture::verifyValidator(*device);
+    {
+        auto foreignDevice = createNullDevice();
+        auto surface =
+            device->createSwapchain({"BoundedSwapchain", {16u, 16u}, TextureFormat::Rgba8Unorm, 2u})
+                .takeValue();
+        const auto acquired = surface->acquireNextFrame();
+        auto image = surface->acquiredImage(acquired);
+        assert(image.success && image.texture);
+        CommandEncoderDesc recording{"SwapchainOwnership"};
+        recording.maxResourceOwners = 1u;
+        auto foreign = foreignDevice->createCommandEncoder(recording).takeValue();
+        assert(!foreign
+                ->transition(
+                    *image.texture, ResourceState::Undefined, ResourceState::ColorAttachment)
+                .ok());
+        auto local = device->createCommandEncoder(recording).takeValue();
+        assert(local
+                ->transition(
+                    *image.texture, ResourceState::Undefined, ResourceState::ColorAttachment)
+                .ok());
+        local.reset();
+        assert(image.texture->state() == ResourceState::Undefined);
+        assert(surface->discardFrame(acquired).success);
+    }
 
     const auto smokePackage = test::GeneratedShaderPackageFixture::nullHiddenFrame();
-    NullHiddenFrameSmokeRunner runner(*device);
-    const auto report = runner.run({
-        "NullHiddenFrameSmoke",
-        {320, 180},
-        TextureFormat::Bgra8Unorm,
-        2u,
-        &smokePackage,
-    });
+    const arp::test::NullHiddenFrameSmokeConfig config{
+        "NullHiddenFrameSmoke", {320, 180}, TextureFormat::Bgra8Unorm, 2u, &smokePackage};
+    {
+        // Existing proxy forwards real Null work; failures must stop the runner
+        // before later factories/commands, and release unpublished resources.
+        auto inner = createNullDevice();
+        arp::tests::CapabilityOverrideDevice failing(*inner, nullptr);
+        arp::test::NullHiddenFrameFixture negative(failing);
+        const auto allocated = inner->memoryStats().allocatedBytes;
+        for (const auto label : std::array<std::string_view, 5>{"NullHiddenFrameSmokePipeline",
+                 "NullHiddenFrameSmokeDescriptorArena",
+                 "NullHiddenFrameSmokeFrameConstants",
+                 "NullHiddenFrameSmokeIndices",
+                 "NullHiddenFrameSmoke"}) {
+            failing.failObjectCreation(label);
+            const auto refused = negative.run(config);
+            assert(!refused.success && refused.submittedFrameCount == 0u);
+            assert(refused.diagnostics == "TEST-OBJECT-CREATE-FAILED");
+            assert(!failing.objectCreationsAfterFailure()
+                && inner->memoryStats().allocatedBytes == allocated
+                && !inner->queue().submitCount());
+            failing.failObjectCreation({});
+        }
+        failing.failCommandEncoderCreation(true);
+        const auto encoderRefused = negative.run(config);
+        assert(!encoderRefused.success
+            && encoderRefused.diagnostics == "TEST-COMMAND-ENCODER-CREATE"
+            && !inner->queue().submitCount());
+        failing.failCommandEncoderCreation(false);
+        using Point = arp::tests::CommandRecordFailure::Point;
+        for (const auto point : {Point::RenderPipeline,
+                 Point::RenderDescriptor,
+                 Point::RenderPushConstants,
+                 Point::Draw,
+                 Point::RenderEnd}) {
+            failing.failComputeRecording("HiddenBackbuffer", point);
+            const auto refused = negative.run(config);
+            assert(!refused.success && refused.submittedFrameCount == 0u);
+            assert(failing.computeRecordingFailureStats().targetMatched
+                && failing.computeRecordingFailureStats().failed && !inner->queue().submitCount());
+            assert(inner->memoryStats().allocatedBytes == allocated);
+        }
+        failing.clearComputeRecordingFailure();
+        const auto recovered = negative.run(config);
+        assert(recovered.success && recovered.submittedFrameCount == 2u);
+        assert(inner->memoryStats().allocatedBytes == allocated);
+    }
+    arp::test::NullHiddenFrameFixture runner(*device);
+    const auto report = runner.run(config);
 
     if (!report.success) {
         std::fprintf(stderr, "Null hidden-frame smoke failed: %s\n", report.diagnostics.c_str());

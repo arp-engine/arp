@@ -3,7 +3,7 @@
 #include "rhi/backends/webgpu/webgpu_native_ordinary_recording.h"
 #include "rhi/backends/webgpu/webgpu_native_ordinary_submission.h"
 #include "rhi/backends/webgpu/webgpu_readback_results.h"
-#include "rhi/frontend/transfer_readback_cold_budget.h"
+#include "rhi/frontend/transfer/transfer_readback_cold_budget.h"
 
 namespace arp::rhi_webgpu {
 class WebGpuTextureReadbackColdBudgetLowering final {

@@ -72,8 +72,7 @@ struct EditorScriptInspector::Session {
                   document, *expected, EditorSceneScriptPolicy::fields()))
         {}
 
-        Entry(
-            const EditorSceneDocument& document, const scriptvm::ScriptComponentIdentity& identity)
+        Entry(const EditorSceneDocument& document, const script::ScriptComponentIdentity& identity)
             : form(EditorScriptComponentForm::create(
                   document, identity, true, EditorSceneScriptPolicy::fields()))
         {}
@@ -97,7 +96,7 @@ struct EditorScriptInspector::Session {
         std::size_t entry = 0, node = 0, element = 0;
         Action action = Action::Edit;
         // BeginAdd resolves this exact retained identity, not the displayed name.
-        scriptvm::ScriptComponentIdentity identity;
+        script::ScriptComponentIdentity identity;
         // Choice admission is exact, including canonical reference YAML.
         core::pmr::Vector<SceneInspectorEnumOption> choices;
     };

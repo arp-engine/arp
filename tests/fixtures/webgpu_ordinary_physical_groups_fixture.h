@@ -1,5 +1,6 @@
 #pragma once
 #include "cpu_quota_factory_fixture.h"
+#include "original_descriptor_buffer_binding_fixture.h"
 #include "rhi/backends/webgpu/webgpu_native_ordinary_physical_groups.h"
 #include "webgpu_generic_command_projection_fixture.h"
 #include "webgpu_ordinary_shader_validation_fixture.h"
@@ -57,6 +58,29 @@ public:
         }
         assert(pipeline && pipeline->hasQuotaBoundSharedOwner(pipeline));
         const auto& issued = pipeline->contract();
+        const auto verifyPhysicalOrder = [&](const auto& native) {
+            assert(native.issuedContract()->physicalBindings().size() == issued.bindings().size());
+            for (std::size_t i = 0u; i < native.issuedContract()->physicalBindings().size(); ++i) {
+                const auto& physical = native.issuedContract()->physicalBindings()[i];
+                if (i) {
+                    const auto& previous =
+                        native.issuedContract()->physicalBindings()[i - 1u].mapping;
+                    assert(previous.webGpuGroup < physical.mapping.webGpuGroup
+                        || (previous.webGpuGroup == physical.mapping.webGpuGroup
+                            && previous.webGpuBinding < physical.mapping.webGpuBinding));
+                }
+                const auto fact = std::find_if(
+                    issued.facts().begin(), issued.facts().end(), [&](const auto& value) {
+                        return value.mapping == physical.mapping;
+                    });
+                assert(fact != issued.facts().end());
+                assert((physical.dynamicOffsetIndex != UINT32_MAX) == fact->shape.dynamicOffset);
+            }
+        };
+        if (pipeline->graphics())
+            verifyPhysicalOrder(*pipeline->graphics());
+        else
+            verifyPhysicalOrder(*pipeline->compute());
         const bool empty = issued.facts().empty();
         assert(issued.sets().size() <= 1u);
         const auto bindingCount = static_cast<std::uint32_t>(issued.facts().size());
@@ -71,7 +95,8 @@ public:
         auto allocation =
             allocator.allocate({bufferDesc.label, bufferDesc.sizeBytes, bufferDesc.memory});
         auto buffer = createWebGpuRhiBuffer(
-            allocateGpuResourceId(), bufferDesc, allocation, {true, true}, registry);
+            allocateGpuResourceId(), bufferDesc, allocation, {true, true}, registry)
+                          .takeValue();
         assert(buffer);
         registry->registerBuffer(*buffer);
         allocation.releaseToken.reset();
@@ -110,7 +135,7 @@ public:
             desc.layout.name = "ordinary physical exact descriptor shape";
             for (const auto& fact : issued.facts())
                 desc.layout.bindings.push_back(fact.shape);
-            descriptor = arena->allocateDescriptorSet(desc);
+            descriptor = arena->allocateDescriptorSet(desc).takeValue();
             assert(descriptor);
             for (const auto& fact : issued.facts())
                 assert(descriptor
@@ -245,7 +270,7 @@ public:
             auto wrongDesc = desc;
             wrongDesc.layout.bindings[0].type = DescriptorType::UniformBuffer;
             wrongDesc.layout.bindings[0].dynamicOffset = false;
-            auto wrong = arena->allocateDescriptorSet(wrongDesc);
+            auto wrong = arena->allocateDescriptorSet(wrongDesc).takeValue();
             assert(wrong
                 && wrong
                     ->write({wrongDesc.layout.bindings[0].binding,
@@ -262,6 +287,166 @@ public:
                         .success);
             auto wrongObservation = observeDescriptor(*wrong);
             assert(wrongObservation);
+            if (pipeline->graphics() && !pipeline->graphics()->usesPushConstantGroup
+                && !expectedNativeFailure) {
+                // Real native groups, with one deliberately corrupted source
+                // identity. Failed lowering must not publish that replacement.
+                const auto& graphics = pipeline->graphics();
+                RenderBundleDesc bundleDesc;
+                bundleDesc.colorFormats = graphics->colorFormats;
+                bundleDesc.depthStencilFormat = graphics->depthStencilFormat;
+                bundleDesc.sampleCount = graphics->sampleCount;
+                bundleDesc.primitiveTopology = graphics->primitiveTopology;
+                bundleDesc.maxCommandCount = 16u;
+                core::pmr::String message;
+                auto bundle = createWebGpuNativeRenderBundlePayload(bundleDesc, message);
+                assert(bundle && recordWebGpuNativeRenderBundlePipeline(bundle, graphics, message));
+                auto originalGroup = webGpuNativePayloadFor(*descriptor);
+                auto wrongGroup = webGpuNativePayloadFor(*wrong);
+                assert(originalGroup && wrongGroup);
+                // Logical metadata has no standalone executable group. The
+                // bundle must build its physical group from actual native resources.
+                assert(!originalGroup->group && !originalGroup->bindingPayloads().empty());
+                const auto logicalSet = issued.sets()[0].logicalSet;
+                assert(!recordWebGpuNativeRenderBundleDescriptorSet(
+                    bundle, logicalSet, *graphics, {}, nullptr, 0u, message));
+                assert(message == "RHI-WEBGPU-RENDER-BUNDLE-DESCRIPTOR-PAYLOAD-MISSING");
+                assert(bundle->boundDescriptorSets.empty());
+                auto emptyGroup = core::makeShared<WebGpuNativeDescriptorGroupPayload>();
+                message.clear();
+                assert(!recordWebGpuNativeRenderBundleDescriptorSet(
+                    bundle, logicalSet, *graphics, emptyGroup, nullptr, 0u, message));
+                assert(message == "RHI-WEBGPU-RENDER-BUNDLE-DESCRIPTOR-PAYLOAD-MISSING");
+                assert(bundle->boundDescriptorSets.empty());
+                message.clear();
+                const auto offsets = descriptor->layout().bindings[0].dynamicOffset ? 1u : 0u;
+                OriginalDescriptorBufferBindingFixture::verifyNoHotQueries([&] {
+                    const auto recorded = recordWebGpuNativeRenderBundleDescriptorSet(bundle,
+                        logicalSet,
+                        *graphics,
+                        originalGroup,
+                        offsets ? &zeroOffset : nullptr,
+                        offsets,
+                        message);
+                    if (!recorded)
+                        std::fprintf(
+                            stderr, "ordinary physical bundle %s: %s\n", name, message.c_str());
+                    assert(recorded);
+                });
+                const auto retained = bundle->retainedDescriptorGroups.size();
+                const auto nativeGroups = bundle->retainedNativeDescriptorGroups.size();
+                const auto activeGroups = bundle->activeDescriptorGroups;
+                // Exercise scalar entry lowering with real retained resources.
+                // Each hostile candidate is private and rejected before any native
+                // group creation; immutable published payloads are never edited.
+                for (const auto fault : {0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u}) {
+                    auto values = originalGroup->bindingPayloads();
+                    // All cases must reach scalar lowering, including layouts
+                    // whose original buffer was dynamic. No candidate is executed.
+                    for (auto& binding : values)
+                        binding.binding.dynamicOffset = false;
+                    auto& binding = values.front();
+                    const char* expected = nullptr;
+                    switch (fault) {
+                    case 0u:
+                        binding.binding.arrayCount = 2u;
+                        expected = "RHI-WEBGPU-DESCRIPTOR-ARRAY-ABI-UNAVAILABLE";
+                        break;
+                    case 1u:
+                        binding.binding.arrayCount = 0u;
+                        expected = "RHI-WEBGPU-DESCRIPTOR-ARRAY-INCOMPLETE";
+                        break;
+                    case 2u:
+                        binding.arrayElement = 1u;
+                        expected = "RHI-WEBGPU-DESCRIPTOR-ARRAY-ELEMENT-MISSING";
+                        break;
+                    case 3u: {
+                        const auto duplicate = binding;
+                        values.push_back(duplicate);
+                        expected = "RHI-WEBGPU-DESCRIPTOR-ARRAY-INCOMPLETE";
+                        break;
+                    }
+                    case 4u:
+                        binding.buffer.reset();
+                        expected = "RHI-WEBGPU-DESCRIPTOR-BUFFER-PAYLOAD-MISSING";
+                        break;
+                    case 5u:
+                        binding.binding.type = DescriptorType::SampledTexture;
+                        binding.textureView.reset();
+                        expected = "RHI-WEBGPU-DESCRIPTOR-TEXTURE-PAYLOAD-MISSING";
+                        break;
+                    case 6u:
+                        binding.binding.type = DescriptorType::Sampler;
+                        binding.sampler.reset();
+                        expected = "RHI-WEBGPU-DESCRIPTOR-SAMPLER-PAYLOAD-MISSING";
+                        break;
+                    case 7u:
+                        binding.binding.type = DescriptorType::InputAttachment;
+                        binding.write.physicalLowering.enabled = false;
+                        expected = "RHI-WEBGPU-LOWERING-INPUT-ATTACHMENT-TICKET-MISSING";
+                        break;
+                    }
+                    auto malformed =
+                        core::makeShared<WebGpuNativeDescriptorGroupPayload>(std::move(values));
+                    message.clear();
+                    assert(!recordWebGpuNativeRenderBundleDescriptorSet(
+                        bundle, logicalSet, *graphics, malformed, nullptr, 0u, message));
+                    assert(message == expected);
+                    assert(bundle->boundDescriptorSets.size() == 1u
+                        && bundle->boundDescriptorSets[0].payload == originalGroup
+                        && bundle->retainedDescriptorGroups.size() == retained
+                        && bundle->retainedNativeDescriptorGroups.size() == nativeGroups
+                        && bundle->activeDescriptorGroups == activeGroups);
+                }
+                std::puts(
+                    "WEBGPU_SCALAR_ENTRY_NEGATIVES_OK array-capacity element duplicate buffer texture sampler lowering-ticket unchanged-publication");
+                const auto inputAttachment = wrongGroup->containsLoweredInputAttachment;
+                const auto packageHash = wrongGroup->shaderPackageHash;
+                wrongGroup->containsLoweredInputAttachment = true;
+                wrongGroup->shaderPackageHash = 0u;
+                assert(!recordWebGpuNativeRenderBundleDescriptorSet(
+                    bundle, logicalSet, *graphics, wrongGroup, nullptr, 0u, message));
+                assert(message == "RHI-WEBGPU-RENDER-BUNDLE-INPUT-ATTACHMENT-IDENTITY-MISMATCH");
+                wrongGroup->containsLoweredInputAttachment = inputAttachment;
+                wrongGroup->shaderPackageHash = packageHash;
+                assert(bundle->boundDescriptorSets.size() == 1u
+                    && bundle->boundDescriptorSets[0].payload == originalGroup
+                    && bundle->retainedDescriptorGroups.size() == retained
+                    && bundle->retainedNativeDescriptorGroups.size() == nativeGroups
+                    && bundle->activeDescriptorGroups == activeGroups);
+                message.clear();
+                const auto repeatAllocations = core::defaultCpuAllocator().stats().allocationCount;
+                assert(recordWebGpuNativeRenderBundleDescriptorSet(bundle,
+                    logicalSet,
+                    *graphics,
+                    originalGroup,
+                    offsets ? &zeroOffset : nullptr,
+                    offsets,
+                    message));
+                assert(core::defaultCpuAllocator().stats().allocationCount == repeatAllocations);
+                assert(bundle->retainedNativeDescriptorGroups.size() == nativeGroups
+                    && bundle->activeDescriptorGroups == activeGroups);
+                // Dynamic validation must still run on the reuse path.
+                const std::uint32_t invalidOffset = UINT32_MAX;
+                assert(!recordWebGpuNativeRenderBundleDescriptorSet(
+                    bundle, logicalSet, *graphics, originalGroup, &invalidOffset, 1u, message));
+                assert(bundle->retainedNativeDescriptorGroups.size() == nativeGroups
+                    && bundle->activeDescriptorGroups == activeGroups);
+                message.clear();
+                assert(recordWebGpuNativeRenderBundlePipeline(bundle, graphics, message));
+                for (const auto group : bundle->activeDescriptorGroups)
+                    assert(!group);
+                assert(recordWebGpuNativeRenderBundleDescriptorSet(bundle,
+                    logicalSet,
+                    *graphics,
+                    originalGroup,
+                    offsets ? &zeroOffset : nullptr,
+                    offsets,
+                    message));
+                assert(bundle->retainedNativeDescriptorGroups.size() == nativeGroups + 1u);
+                std::puts(
+                    "WEBGPU_BUNDLE_REUSE_OK zero-allocation rejected-offset pipeline-invalidation");
+            }
             canonical = sets[0].observation;
             sets[0].observation = wrongObservation;
             expect("RHI-WEBGPU-ORDINARY-GROUP-BINDING-SHAPE");

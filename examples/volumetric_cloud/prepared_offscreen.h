@@ -1,5 +1,6 @@
 #pragma once
 
+#include "renderer/scene/render_scene.h"
 #include "renderer/volumetric_cloud/volumetric_cloud_feature.h"
 
 namespace arp::cloud_demo {
@@ -20,9 +21,7 @@ struct PreparedOffscreenRequest {
     std::uint32_t warmupFrames = 0u;
     bool hostDeviceBuffers = false;
     bool compactHistory = false;
-    std::shared_ptr<const renderer::cloud::CloudSceneBinding> sceneBinding;
-    const scene3d::Scene3DRenderQueue* sceneQueue = nullptr;
-    const resource::ResourceManager* sceneResources = nullptr;
+    renderer::RenderDrawPacket scenePacket{0};
 };
 
 int runPreparedOffscreen(const PreparedOffscreenRequest&);

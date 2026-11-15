@@ -2,6 +2,7 @@
 #include "rhi/backends/webgpu/webgpu_device.h"
 #include "rhi/backends/webgpu/webgpu_owned_texture_readback_context.h"
 #include "rhi/backends/webgpu/webgpu_owned_texture_readback_preparation.h"
+#include "rhi/frontend/transfer/transfer_texture_readback_batch.h"
 #include "texture_readback_cold_budget_fixture.h"
 #include "webgpu_error_scope_handoff_fixture.h"
 #include "webgpu_map_handoff_fixture.h"
@@ -70,7 +71,7 @@ class WebGpuOwnedReadbackAdvancementFixture final {
         texture.format = rhi::TextureFormat::Rgba8Unorm;
         texture.usage = rhi::TextureUsage::CopySrc | rhi::TextureUsage::CopyDst;
         texture.initialState = rhi::ResourceState::CopySrc;
-        result.source = device.createTexture(texture);
+        result.source = device.createTexture(texture).takeValue();
         assert(result.source);
         rhi::ReadbackTextureDesc d;
         d.label = "owned 原始";
@@ -157,7 +158,7 @@ class WebGpuOwnedReadbackAdvancementFixture final {
                 TextureReadbackColdBudgetFixture::budget(),
             rhi::TextureReadbackIdentity identity = {})
         {
-            device = rhi_webgpu::createWebGpuRhiDevice(desc);
+            device = rhi_webgpu::createWebGpuRhiDevice(desc).takeValue();
             assert(device);
             extension = dynamic_cast<Extension*>(
                 static_cast<rhi::TextureReadbackOwnedPreparationExtension*>(

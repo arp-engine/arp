@@ -1,8 +1,9 @@
 #pragma once
 #include "cpu_quota_factory_fixture.h"
 #include "original_command_upload_stream_builder_fixture.h"
-#include "rhi/frontend/command_recording.h"
-#include "rhi/frontend/command_state.h"
+#include "rhi/frontend/command/command_recording.h"
+#include "rhi/frontend/command/command_state.h"
+#include "rhi/frontend/pipeline/pipeline_state_copy.h"
 #include "texture_readback_source_lease_fixture.h"
 
 namespace arp::test {
@@ -40,7 +41,7 @@ public:
         core::UniquePtr<rhi::GpuTextureView> view;
         {
             core::CpuMemoryQuotaScope allocation(resourceQuota);
-            view = device.createTextureView(*texture, vd);
+            view = device.createTextureView(*texture, vd).takeValue();
         }
         assert(view);
         auto sourceQuota = core::makeShared<core::CpuMemoryQuota>(bytes);
@@ -328,15 +329,17 @@ private:
         core::UniquePtr<rhi::GpuTextureView> view;
         {
             core::CpuMemoryQuotaScope allocation(resourceQuota);
-            texture = device.createOriginalContentTexture(
-                td, {2u, true, 1u, 1u, 1008u, 4u, bytes, 9u}, contentQuota, id);
+            texture = device
+                          .createOriginalContentTexture(
+                              td, {2u, true, 1u, 1u, 1008u, 4u, bytes, 9u}, contentQuota)
+                          .takeValue();
             assert(texture && !id);
             rhi::TextureViewDesc vd;
             vd.format = td.format;
             vd.usage = rhi::TextureUsage::RenderAttachment;
             vd.baseMipLevel = range.baseMipLevel;
             vd.baseArrayLayer = range.baseArrayLayer;
-            view = device.createTextureView(*texture, vd);
+            view = device.createTextureView(*texture, vd).takeValue();
             assert(view);
         }
         auto parent = rhi::OriginalCommandTextureLease::prepareOriginal(
@@ -354,7 +357,7 @@ private:
         core::UniquePtr<rhi::GpuBuffer> buffer;
         {
             core::CpuMemoryQuotaScope allocation(resourceQuota);
-            buffer = device.createBuffer(bufferDesc);
+            buffer = device.createBuffer(bufferDesc).takeValue();
         }
         assert(buffer);
         auto destination = rhi::OriginalCommandBufferLease::prepareOriginal(

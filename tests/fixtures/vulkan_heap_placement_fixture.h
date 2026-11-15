@@ -1,7 +1,7 @@
 #pragma once
-
 #include "core/math/unsigned_range.h"
 #include "rhi/backends/vulkan/vulkan_heap_placement.h"
+#include "rhi/frontend/resource/resource_device_validation.h"
 #include "tests/fixtures/cpu_quota_factory_fixture.h"
 #include "tests/fixtures/vulkan_heap_owner_fixture.h"
 
@@ -206,10 +206,10 @@ class VulkanHeapPlacementFixture final {
         auto domain = core::makeShared<core::CpuMemoryQuota>(cpuBytes);
         auto registrations = core::makeShared<core::CpuMemoryQuota>(cpuBytes);
         auto metadata = core::makeShared<core::CpuMemoryQuota>(cpuBytes);
-        assert(!device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, cpuBytes}, domain));
+        assert(device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, cpuBytes}, domain).ok());
         rhi::OriginalResourceRegistrationBudget registration{1u, true, 0u, 4u, 0u, 19u, cpuBytes};
         registration.heaps = {1u, true, 4u};
-        assert(!device->prepareOriginalResourceRegistration(registration, registrations));
+        assert(device->prepareOriginalResourceRegistration(registration, registrations).ok());
         rhi::semantics::FrameGraphPoolAllocationBudget b;
         b.contractVersion = 1u;
         b.prototypeOptIn = true;
@@ -221,7 +221,7 @@ class VulkanHeapPlacementFixture final {
             b.partitions.capacity.cpuMetadataBytes = cpuBytes;
         }
         auto pool = core::makeUnique<Pool>(*device);
-        assert(!pool->prepareAllocationAccounting(b, metadata));
+        assert(pool->prepareAllocationAccounting(b, metadata).ok());
         const auto baseline = metadata->liveBytes();
         const auto checkPartitions = [&](std::uint64_t heapOwners,
                                          std::uint64_t externalBytes = 0u) {
@@ -295,17 +295,18 @@ class VulkanHeapPlacementFixture final {
         }
         auto foreignMetadata = core::makeShared<core::CpuMemoryQuota>(cpuBytes);
         auto foreign = core::makeUnique<Pool>(*device);
-        assert(!foreign->prepareAllocationAccounting(b, foreignMetadata));
+        assert(foreign->prepareAllocationAccounting(b, foreignMetadata).ok());
         auto heap = acquire();
         const auto ticket = heap->originalResourceRegistration();
         const auto generation = ticket.generation();
-        assert(heap->originalPoolAllocationCharged() && !pool->validateAllocationAccounting(*heap));
-        assert(foreign->validateAllocationAccounting(*heap));
+        assert(heap->originalPoolAllocationCharged()
+            && pool->validateAllocationAccounting(*heap).ok());
+        assert(!foreign->validateAllocationAccounting(*heap).ok());
         const auto attempts = o.allocationAttempts;
         rejectCapacity();
         assert(o.allocationAttempts == attempts);
-        auto first = device->createPlacedTexture(desc, *heap, 0u);
-        auto second = device->createPlacedTexture(desc, *heap, stride);
+        auto first = device->createPlacedTexture(desc, *heap, 0u).takeValue();
+        auto second = device->createPlacedTexture(desc, *heap, stride).takeValue();
         assert(first && second && !first->originalPoolAllocationCharged());
         auto firstPayload = rhi_vulkan::vulkanRhiNativePayload(*first);
         auto secondPayload = rhi_vulkan::vulkanRhiNativePayload(*second);
@@ -315,7 +316,8 @@ class VulkanHeapPlacementFixture final {
         assert(ticket.diagnostic() && pool->allocationAccountingReport().heapLeases == 1u);
         checkPartitions(1u);
         assert(
-            pool->prepareAllocationAccounting(b, core::makeShared<core::CpuMemoryQuota>(cpuBytes)));
+            !pool->prepareAllocationAccounting(b, core::makeShared<core::CpuMemoryQuota>(cpuBytes))
+                .ok());
         rejectCapacity();
         firstPayload.reset();
         assert(pool->allocationAccountingReport().heapLeases == 1u);
@@ -330,11 +332,11 @@ class VulkanHeapPlacementFixture final {
         auto foreignHeap =
             foreign->acquireMemoryHeap(stride, req.alignmentBytes, rhi::MemoryUsage::Transient);
         assert(foreignHeap && o.allocated == 2);
-        assert(pool->validateAllocationAccounting(*foreignHeap));
+        assert(!pool->validateAllocationAccounting(*foreignHeap).ok());
         foreignHeap.reset();
         assert(!foreign->allocationAccountingReport().heapLeases
             && pool->allocationAccountingReport().heapLeases == 1u);
-        auto texture = device->createPlacedTexture(desc, *heap, 0u);
+        auto texture = device->createPlacedTexture(desc, *heap, 0u).takeValue();
         assert(texture);
         auto payload = rhi_vulkan::vulkanRhiNativePayload(*texture);
         texture.reset();
@@ -387,7 +389,7 @@ public:
         desc.extent = {4u, 4u, 1u};
         desc.format = rhi::TextureFormat::Rgba8Unorm;
         desc.usage = rhi::TextureUsage::Sampled;
-        const auto req = device->queryTexturePlacementRequirements(desc);
+        const auto req = device->queryTexturePlacementRequirements(desc).takeValue();
         assert(req.sizeBytes && req.alignmentBytes && o.created == o.destroyed);
         std::uint64_t stride = 0u;
         assert(core::roundUpUnsigned(req.sizeBytes, req.alignmentBytes, stride));
@@ -411,19 +413,21 @@ public:
             if (mode == "native-provenance" || mode == "native-provenance-publication") {
                 auto domain = core::makeShared<core::CpuMemoryQuota>(65536u);
                 originalMetadata = core::makeShared<core::CpuMemoryQuota>(65536u);
-                assert(!device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, 65536u}, domain));
+                assert(
+                    device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, 65536u}, domain).ok());
                 rhi::OriginalResourceRegistrationBudget b{1u, true, 0u, 2u, 0u, 11u, 65536u};
                 b.heaps = {1u, true, 1u};
-                assert(!device->prepareOriginalResourceRegistration(b, originalMetadata));
+                assert(device->prepareOriginalResourceRegistration(b, originalMetadata).ok());
             }
             const auto originalBaseline = originalMetadata ? originalMetadata->liveBytes() : 0u;
             if (mode == "native-provenance-publication")
                 o.sealAfterAllocate = originalMetadata;
-            heap = device->createMemoryHeap(
+            auto heapCreation = device->createMemoryHeap(
                 stride * 2u, req.alignmentBytes, rhi::MemoryUsage::Transient);
+            heap = heapCreation ? std::move(heapCreation).takeValue() : nullptr;
             if (mode == "native-provenance-publication") {
                 assert(!heap && o.allocated == 1 && o.freed == 0);
-                assert(device->lastMemoryHeapCreationDiagnostic()
+                assert(std::string_view(heapCreation.status().diagnosticId())
                     == "RHI-ORIGINAL-REGISTRATION-QUOTA");
                 assert(originalMetadata->liveBytes() == originalBaseline);
                 // Backend cache accounting remains charged for its real allocation.
@@ -431,14 +435,15 @@ public:
                 assert(device->memoryStats().allocatedBytes == stride * 2u);
                 o.sealAfterAllocate.reset();
                 originalMetadata->setLimitBytes(65536u);
-                heap = device->createMemoryHeap(
+                auto heapCreation = device->createMemoryHeap(
                     stride * 2u, req.alignmentBytes, rhi::MemoryUsage::Transient);
+                heap = heapCreation ? std::move(heapCreation).takeValue() : nullptr;
                 assert(heap && o.allocationAttempts == 1);
             }
             assert(heap && o.allocated == 1 && device->memoryStats().allocatedBytes == stride * 2u);
             if (mode == "native-provenance-publication") {
                 assert(!device->validateOriginalResourceRegistration(*heap));
-                auto texture = device->createPlacedTexture(desc, *heap, 0u);
+                auto texture = device->createPlacedTexture(desc, *heap, 0u).takeValue();
                 assert(texture && o.binds == 1 && !o.unsafeBinds);
                 texture.reset();
                 heap.reset();
@@ -453,7 +458,7 @@ public:
                 assert(!device->createMemoryHeap(
                     stride, req.alignmentBytes, rhi::MemoryUsage::Transient));
                 assert(o.allocationAttempts == attempts && o.imageAttempts == images);
-                auto texture = device->createPlacedTexture(desc, *heap, 0u);
+                auto texture = device->createPlacedTexture(desc, *heap, 0u).takeValue();
                 assert(texture && o.binds == 1 && o.unsafeBinds == 0);
                 auto payload = rhi_vulkan::vulkanRhiNativePayload(*texture);
                 texture.reset();
@@ -461,15 +466,17 @@ public:
                 assert(ticket.diagnostic() && o.freed == 0);
                 // The cached physical allocation cannot be reused while the image
                 // still owns it. Provenance loss does not certify completion.
-                auto next = device->createMemoryHeap(
+                auto nextCreation = device->createMemoryHeap(
                     stride * 2u, req.alignmentBytes, rhi::MemoryUsage::Transient);
+                auto next = nextCreation ? std::move(nextCreation).takeValue() : nullptr;
                 assert(next && o.allocated == 2);
                 const auto generation = next->originalResourceRegistration().generation();
                 assert(generation && !device->validateOriginalResourceRegistration(*next));
                 payload.reset();
                 next.reset();
-                auto reused = device->createMemoryHeap(
+                auto reusedCreation = device->createMemoryHeap(
                     stride * 2u, req.alignmentBytes, rhi::MemoryUsage::Transient);
+                auto reused = reusedCreation ? std::move(reusedCreation).takeValue() : nullptr;
                 assert(reused && o.allocated == 2);
                 assert(reused->originalResourceRegistration().generation() > generation);
                 reused.reset();
@@ -484,16 +491,17 @@ public:
                 assert(originalMetadata->liveBytes() == baseline);
                 foreign.reset();
             } else if (mode == "native-positive") {
-                auto first = device->createPlacedTexture(desc, *heap, 0u);
-                auto second = device->createPlacedTexture(desc, *heap, stride);
+                auto first = device->createPlacedTexture(desc, *heap, 0u).takeValue();
+                auto second = device->createPlacedTexture(desc, *heap, stride).takeValue();
                 assert(first && second && o.binds == 2 && o.unsafeBinds == 0);
                 first.reset();
                 second.reset();
                 heap.reset();
-                auto reused = device->createMemoryHeap(
+                auto reusedCreation = device->createMemoryHeap(
                     stride * 2u, req.alignmentBytes, rhi::MemoryUsage::GpuOnly);
+                auto reused = reusedCreation ? std::move(reusedCreation).takeValue() : nullptr;
                 assert(reused && o.allocated == 1);
-                auto texture = device->createPlacedTexture(desc, *reused, stride);
+                auto texture = device->createPlacedTexture(desc, *reused, stride).takeValue();
                 assert(texture);
                 auto payload = rhi_vulkan::vulkanRhiNativePayload(*texture);
                 texture.reset();
@@ -517,8 +525,9 @@ public:
                 VulkanHeadlessRuntime other;
                 assert(other.runtime() && other.runtime()->valid());
                 auto otherDevice = VulkanHeapOwnerFixture::makeDevice(other.runtime());
-                auto foreign = otherDevice->createMemoryHeap(
+                auto foreignCreation = otherDevice->createMemoryHeap(
                     stride * 2u, req.alignmentBytes, rhi::MemoryUsage::Transient);
+                auto foreign = foreignCreation ? std::move(foreignCreation).takeValue() : nullptr;
                 assert(foreign && !device->createPlacedTexture(desc, *foreign, 0u));
                 assert(o.imageAttempts == beforeCreates && o.binds == beforeBinds);
                 auto tooLarge = desc;
@@ -526,17 +535,17 @@ public:
                 assert(!device->createPlacedTexture(tooLarge, *heap, 0u));
                 o.dedicated = true;
                 assert(!device->createPlacedTexture(desc, *heap, 0u));
-                assert(!device->queryTexturePlacementRequirements(desc).sizeBytes);
+                assert(!device->queryTexturePlacementRequirements(desc));
                 o.dedicated = false;
                 o.wrongType = true;
                 assert(!device->createPlacedTexture(desc, *heap, 0u));
-                assert(!device->queryTexturePlacementRequirements(desc).sizeBytes);
+                assert(!device->queryTexturePlacementRequirements(desc));
                 o.wrongType = false;
                 assert(o.binds == beforeBinds && o.created == o.destroyed);
             } else if (mode == "native-publication-rollback") {
                 auto quota = core::makeShared<core::CpuMemoryQuota>(65536u);
                 const auto baseline = device->memoryStats();
-                const auto factory = [&]() -> core::UniquePtr<rhi::GpuTexture> {
+                const auto factory = [&]() -> rhi::Result<core::UniquePtr<rhi::GpuTexture>> {
                     core::CpuMemoryQuotaScope scope(quota);
                     return device->createPlacedTexture(desc, *heap, 0u);
                 };
@@ -554,15 +563,16 @@ public:
                     o.destroyed);
             } else if (mode == "native-faults") {
                 o.failAllocate = true;
-                assert(!device->createMemoryHeap(
-                    stride * 3u, req.alignmentBytes, rhi::MemoryUsage::Transient));
-                assert(device->lastMemoryHeapCreationDiagnostic()
+                auto heapFailure0 = device->createMemoryHeap(
+                    stride * 3u, req.alignmentBytes, rhi::MemoryUsage::Transient);
+                assert(!heapFailure0);
+                assert(std::string_view(heapFailure0.status().diagnosticId())
                     == "RHI-VULKAN-HEAP-NATIVE-ALLOCATION-FAILED");
                 assert(o.allocated == 1 && o.freed == 0
                     && device->memoryStats().allocatedBytes == stride * 2u);
                 o.failAllocate = false;
                 o.failCreate = true;
-                assert(!device->queryTexturePlacementRequirements(desc).sizeBytes);
+                assert(!device->queryTexturePlacementRequirements(desc));
                 assert(!device->createPlacedTexture(desc, *heap, 0u));
                 assert(o.created == o.destroyed);
                 o.failCreate = false;
@@ -574,11 +584,12 @@ public:
                 const auto imagesBefore = o.imageAttempts, allocationsBefore = o.allocationAttempts;
                 {
                     core::CpuMemoryQuotaScope scope(quota);
-                    assert(!device->createMemoryHeap(
-                        stride * 3u, req.alignmentBytes, rhi::MemoryUsage::Transient));
-                    assert(device->lastMemoryHeapCreationDiagnostic()
+                    auto heapFailure1 = device->createMemoryHeap(
+                        stride * 3u, req.alignmentBytes, rhi::MemoryUsage::Transient);
+                    assert(!heapFailure1);
+                    assert(std::string_view(heapFailure1.status().diagnosticId())
                         == "RHI-VULKAN-HEAP-HOST-ALLOCATION-FAILED");
-                    assert(!device->queryTexturePlacementRequirements(desc).sizeBytes);
+                    assert(!device->queryTexturePlacementRequirements(desc));
                     assert(!device->createPlacedTexture(desc, *heap, 0u));
                 }
                 assert(quota->liveBytes() == 0u && o.imageAttempts == imagesBefore
@@ -587,8 +598,10 @@ public:
                 o.sealAfterAllocate = quota;
                 {
                     core::CpuMemoryQuotaScope scope(quota);
-                    auto committed = device->createMemoryHeap(
+                    auto committedCreation = device->createMemoryHeap(
                         stride * 3u, req.alignmentBytes, rhi::MemoryUsage::Transient);
+                    auto committed =
+                        committedCreation ? std::move(committedCreation).takeValue() : nullptr;
                     assert(committed); // No throwing host allocation after native allocation.
                 }
                 o.sealAfterAllocate.reset();
@@ -602,7 +615,7 @@ public:
                 o.sealAfterBind.reset();
                 quota->setLimitBytes(0u);
                 assert(o.created == o.destroyed && o.unsafeBinds == 0);
-                auto retry = device->createPlacedTexture(desc, *heap, 0u);
+                auto retry = device->createPlacedTexture(desc, *heap, 0u).takeValue();
                 assert(retry);
             } else {
                 assert(mode == "native-entrypoints");
@@ -636,8 +649,15 @@ public:
                          "vkGetImageMemoryRequirements2",
                          "vkBindImageMemory"}) {
                     o.missing = name;
+                    auto missingRuntime = native->createSiblingRuntime();
+                    o.missing = nullptr;
+                    assert(missingRuntime && !missingRuntime->getDeviceProcAddr(name)
+                        && runtime->getDeviceProcAddr(name));
+                    rhi_vulkan::VulkanRhiAllocator missingAllocator(
+                        {"missing entrypoint fixture", 64u * 1024u * 1024u, true, false},
+                        missingRuntime);
                     rhi_vulkan::VulkanRhiHeapPlacement unavailable(
-                        runtime, allocator, true, 64u * 1024u * 1024u);
+                        missingRuntime, missingAllocator, true, 64u * 1024u * 1024u);
                     assert(std::string_view(unavailable.admissionDiagnostic())
                         == "RHI-VULKAN-HEAP-ENTRYPOINT-UNAVAILABLE");
                     const char* diagnostic = nullptr;
@@ -650,15 +670,17 @@ public:
                 }
                 o.missing = nullptr;
                 o.failAllocate = o.lost = true;
-                assert(!device->createMemoryHeap(
-                    stride * 3u, req.alignmentBytes, rhi::MemoryUsage::Transient));
-                assert(device->lastMemoryHeapCreationDiagnostic() == "RHI-VULKAN-HEAP-DEVICE-LOST");
+                auto heapFailure2 = device->createMemoryHeap(
+                    stride * 3u, req.alignmentBytes, rhi::MemoryUsage::Transient);
+                assert(!heapFailure2);
+                assert(std::string_view(heapFailure2.status().diagnosticId())
+                    == "RHI-VULKAN-HEAP-DEVICE-LOST");
                 assert(runtime->coreQueueCapabilityDiagnostic()
                     && !runtime->nativeLimits().maxMemoryAllocationCount);
                 const auto attempts = o.allocationAttempts;
                 assert(!device->createMemoryHeap(
                     stride, req.alignmentBytes, rhi::MemoryUsage::Transient));
-                assert(!device->queryTexturePlacementRequirements(desc).sizeBytes);
+                assert(!device->queryTexturePlacementRequirements(desc));
                 assert(!device->createPlacedTexture(desc, *heap, 0u));
                 assert(o.allocationAttempts == attempts);
             }

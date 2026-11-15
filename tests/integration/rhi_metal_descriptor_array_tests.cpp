@@ -1,17 +1,22 @@
+#include "../fixtures/cpu_quota_factory_fixture.h"
 #include "core/math/half_float.h"
 #include "renderer/shader_package_reflection.h"
 #include "rhi/backends/metal/metal_backend_objects.h"
 #include "rhi/backends/metal/metal_device.h"
+#include "rhi/backends/metal/metal_native_commands.h"
 #include "rhi/backends/metal/metal_native_features.h"
 #include "rhi/backends/metal/metal_native_resources.h"
-#include "rhi/frontend/command_indirect_commands.h"
+#include "rhi/frontend/model/command_indirect_commands.h"
 
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <optional>
 #include <string_view>
+#include <utility>
 
 int main(int argc, char** argv)
 {
@@ -57,10 +62,12 @@ int main(int argc, char** argv)
     deviceDesc.uploadStagingMaxPageCount = 1u;
     const unsigned sourceCount =
         depthTable ? 4u : 3u; // one replacement depth source for post-bind parent death
+    deviceDesc.uploadStagingMetadata = {
+        depthTable ? sourceCount : 0u, depthTable ? 64u * 1024u : 0u};
     deviceDesc.memoryBudgetBytes = sourceCount * (depthTable ? 4u : 8u)
         + width * height * outputPixelBytes + readbackCount * pitch * height
         + (indexedIndirect ? sizeof(indices) + sizeof(indirectRecords) : 0u);
-    auto device = createMetalRhiDevice(deviceDesc);
+    auto device = createMetalRhiDevice(deviceDesc).takeValue();
     assert(device);
     DescriptorLayoutDesc setLayout;
     setLayout.name = "ArrayElements";
@@ -94,7 +101,7 @@ int main(int argc, char** argv)
         layoutDesc.descriptorLayouts.push_back(outputLayout);
         layoutDesc.descriptorSets.push_back({1u, outputLayout.name});
     }
-    auto layout = device->createPipelineLayout(layoutDesc);
+    auto layout = device->createPipelineLayout(layoutDesc).takeValue();
     assert(layout);
     const core::pmr::String prefix = compute
         ? (depthTable ? ARP_DEPTH_COMPUTE_SHADER_DIR "/descriptor_depth_compute"
@@ -133,7 +140,7 @@ int main(int argc, char** argv)
         pipelineDesc.shaderPackage = &package;
         pipelineDesc.computeShader = package.entrypoints[0];
         check(device->validateComputePipeline(pipelineDesc));
-        computePipeline = device->createComputePipeline(pipelineDesc);
+        computePipeline = device->createComputePipeline(pipelineDesc).takeValue();
         assert(computePipeline);
     } else {
         RenderPipelineDesc pipelineDesc;
@@ -148,7 +155,7 @@ int main(int argc, char** argv)
         pipelineDesc.viewport = {0, 0, width, height, 0, 1};
         pipelineDesc.hasScissor = true;
         pipelineDesc.scissor = {0, 0, width, height};
-        pipeline = device->createRenderPipeline(pipelineDesc);
+        pipeline = device->createRenderPipeline(pipelineDesc).takeValue();
         assert(pipeline);
     }
     constexpr float colors[3][4]{
@@ -159,59 +166,78 @@ int main(int argc, char** argv)
     core::UniquePtr<GpuBuffer> computeOutput;
     core::UniquePtr<GpuBuffer> indexBuffer, indirectBuffer;
     if (indexedIndirect) {
-        indexBuffer = device->createBuffer({"ArrayIndices",
-            sizeof(indices),
-            ResourceUsage::IndexBuffer,
-            MemoryUsage::CpuToGpu,
-            ResourceState::ShaderRead});
-        indirectBuffer = device->createBuffer({"ArrayIndirect",
-            sizeof(indirectRecords),
-            ResourceUsage::IndirectBuffer,
-            MemoryUsage::CpuToGpu,
-            ResourceState::ShaderRead});
+        indexBuffer = device
+                          ->createBuffer({"ArrayIndices",
+                              sizeof(indices),
+                              ResourceUsage::IndexBuffer,
+                              MemoryUsage::CpuToGpu,
+                              ResourceState::ShaderRead})
+                          .takeValue();
+        indirectBuffer = device
+                             ->createBuffer({"ArrayIndirect",
+                                 sizeof(indirectRecords),
+                                 ResourceUsage::IndirectBuffer,
+                                 MemoryUsage::CpuToGpu,
+                                 ResourceState::ShaderRead})
+                             .takeValue();
         assert(indexBuffer && indirectBuffer);
-        check(device->writeBuffer(*indexBuffer, indices.data(), sizeof(indices)));
-        check(
-            device->writeBuffer(*indirectBuffer, indirectRecords.data(), sizeof(indirectRecords)));
+        device->writeBuffer(*indexBuffer, indices.data(), sizeof(indices)).requireSuccess();
+
+        device->writeBuffer(*indirectBuffer, indirectRecords.data(), sizeof(indirectRecords))
+            .requireSuccess();
     }
     if (compute) {
-        computeOutput = device->createBuffer({"ComputeArrayOutput",
-            width * height * outputPixelBytes,
-            ResourceUsage::StorageBuffer | ResourceUsage::CopySrc,
-            MemoryUsage::GpuOnly,
-            ResourceState::Undefined});
+        computeOutput = device
+                            ->createBuffer({"ComputeArrayOutput",
+                                width * height * outputPixelBytes,
+                                ResourceUsage::StorageBuffer | ResourceUsage::CopySrc,
+                                MemoryUsage::GpuOnly,
+                                ResourceState::Undefined})
+                            .takeValue();
         assert(computeOutput);
     } else {
-        target = device->createTexture({"ArrayOutput",
-            {width, height, 1u},
-            TextureFormat::Rgba16Float,
-            TextureUsage::RenderAttachment | TextureUsage::CopySrc,
-            MemoryUsage::GpuOnly,
-            ResourceState::Undefined});
+        target = device
+                     ->createTexture({"ArrayOutput",
+                         {width, height, 1u},
+                         TextureFormat::Rgba16Float,
+                         TextureUsage::RenderAttachment | TextureUsage::CopySrc,
+                         MemoryUsage::GpuOnly,
+                         ResourceState::Undefined})
+                     .takeValue();
         assert(target);
     }
-    auto readback = device->createBuffer({"ArrayReadback",
-        readbackCount * pitch * height,
-        ResourceUsage::CopyDst,
-        MemoryUsage::GpuToCpu,
-        ResourceState::CopyDst});
+    auto readback = device
+                        ->createBuffer({"ArrayReadback",
+                            readbackCount * pitch * height,
+                            ResourceUsage::CopyDst,
+                            MemoryUsage::GpuToCpu,
+                            ResourceState::CopyDst})
+                        .takeValue();
     assert(readback);
     const TextureSubresourceRange range{0u, 1u, 0u, 1u, TextureAspect::Color};
     {
-        auto initialize = device->createCommandEncoder({"ArrayInitialize"});
+        CommandEncoderDesc initialization{"ArrayInitialize"};
+        initialization.maxStagingUploads = depthTable ? sourceCount : 0u;
+        initialization.maxStagingUploadMetadataBytes =
+            CommandEncoderDesc::stagingUploadMetadataBytesRequired(
+                initialization.maxStagingUploads);
+        auto initialize = device->createCommandEncoder(initialization).takeValue();
         assert(initialize);
         for (unsigned i = 0; i < sourceCount; ++i) {
-            sources[i] = device->createTexture({"ArraySource",
-                {1u, 1u, 1u},
-                sourceFormat,
-                TextureUsage::Sampled
-                    | (depthTable ? TextureUsage::CopyDst : TextureUsage::RenderAttachment),
-                MemoryUsage::GpuOnly,
-                ResourceState::Undefined});
+            sources[i] =
+                device
+                    ->createTexture({"ArraySource",
+                        {1u, 1u, 1u},
+                        sourceFormat,
+                        TextureUsage::Sampled
+                            | (depthTable ? TextureUsage::CopyDst : TextureUsage::RenderAttachment),
+                        MemoryUsage::GpuOnly,
+                        ResourceState::Undefined})
+                    .takeValue();
             assert(sources[i]);
             TextureViewDesc viewDesc{"ArrayView", sourceFormat, TextureUsage::Sampled};
             viewDesc.aspect = depthTable ? TextureAspect::Depth : TextureAspect::Color;
-            views[i] = device->createTextureView(*sources[i], viewDesc);
+            views[i] = device->createTextureView(*sources[i], viewDesc).takeValue();
             assert(views[i]);
             if (depthTable) {
                 const TextureSubresourceRange depthRange{0u, 1u, 0u, 1u, TextureAspect::Depth};
@@ -232,8 +258,8 @@ int main(int argc, char** argv)
                 upload.pixelDataSize = bytes.size();
                 upload.frameSerial = 1u;
                 upload.resourceGeneration = 1u;
-                check(transfer->uploadTexture(upload));
-                check(transfer->end());
+                check(transfer.value()->uploadTexture(upload));
+                check(transfer.value()->end());
                 check(initialize->transition(
                     *sources[i], depthRange, ResourceState::CopyDst, ResourceState::ShaderRead));
                 continue;
@@ -250,26 +276,28 @@ int main(int argc, char** argv)
             passDesc.colorAttachments.push_back(color);
             auto pass = initialize->beginRenderPass(passDesc);
             assert(pass);
-            check(pass->end());
+            check(pass.value()->end());
             check(initialize->transition(
                 *sources[i], range, ResourceState::ColorAttachment, ResourceState::ShaderRead));
         }
         auto commands = initialize->finish();
         assert(commands);
-        check(device->queue().submit(*commands));
+        check(device->queue().submit(*commands.value()));
         device->waitIdle();
     }
-    auto arena = device->createDescriptorArena({"ArrayFixtureArena",
-        (depthTable ? 2u : 1u) + (compute ? 1u : 0u),
-        (depthTable ? 6u : 4u) + (compute ? 1u : 0u)});
+    auto arena = device
+                     ->createDescriptorArena({"ArrayFixtureArena",
+                         (depthTable ? 2u : 1u) + (compute ? 1u : 0u),
+                         (depthTable ? 6u : 4u) + (compute ? 1u : 0u)})
+                     .takeValue();
     assert(arena);
     core::UniquePtr<DescriptorSet> set, outputSet;
     core::UniquePtr<DescriptorTable> table, wrongShapeTable;
     if (depthTable) {
-        table = arena->allocateDescriptorTable(tableDesc);
+        table = arena->allocateDescriptorTable(tableDesc).takeValue();
         assert(table);
         tableDesc.depthTexture = false;
-        wrongShapeTable = arena->allocateDescriptorTable(tableDesc);
+        wrongShapeTable = arena->allocateDescriptorTable(tableDesc).takeValue();
         assert(wrongShapeTable);
         for (unsigned i = 0u; i < 3u; ++i)
             check(wrongShapeTable->write({i,
@@ -277,11 +305,11 @@ int main(int argc, char** argv)
                 views[i]->id(),
                 DescriptorResourceKind::TextureView}));
     } else {
-        set = arena->allocateDescriptorSet({"ArrayFixtureSet", setLayout});
+        set = arena->allocateDescriptorSet({"ArrayFixtureSet", setLayout}).takeValue();
         assert(set);
     }
     if (compute) {
-        outputSet = arena->allocateDescriptorSet({"ComputeOutput", outputLayout});
+        outputSet = arena->allocateDescriptorSet({"ComputeOutput", outputLayout}).takeValue();
         assert(outputSet);
         check(outputSet->write({0u,
             DescriptorType::StorageBuffer,
@@ -306,13 +334,22 @@ int main(int argc, char** argv)
         return depthTable ? pass.bindDescriptorTable(0u, *table) : pass.bindDescriptorSet(0u, *set);
     };
     check(writeElement(2u, views[2]->id()));
-    auto record = device->createCommandEncoder({"ArrayAB"});
+    constexpr std::uint32_t recordingIterations = 2u;
+    // Each iteration binds one complete snapshot; compute/indirect then
+    // explicitly rewrites and rebinds it. The depth-parent replacement adds
+    // one more snapshot. Each can require VS+FS or one compute argument root.
+    const auto arrayVersions =
+        recordingIterations * (compute || indexedIndirect ? 2u : 1u) + (depthTable ? 1u : 0u);
+    const auto argumentOwners = arrayVersions * (compute ? 1u : 2u);
+    // View payloads include their native parent ownership. Other ordinary
+    // owners are pipeline, target/output, readback, and optional index/args.
+    const auto resourceOwners =
+        static_cast<std::uint32_t>(views.size()) + 3u + (indexedIndirect ? 2u : 0u);
+    CommandEncoderDesc arrayRecording{"ArrayAB"};
+    arrayRecording.maxResourceOwners = resourceOwners + argumentOwners;
+    auto record = device->createCommandEncoder(arrayRecording).takeValue();
     assert(record);
-    const auto beginGraphics = [&](bool first) {
-        check(record->transition(*target,
-            range,
-            first ? ResourceState::Undefined : ResourceState::CopySrc,
-            ResourceState::ColorAttachment));
+    const auto graphicsPass = [&] {
         RenderPassDesc passDesc;
         RenderPassColorAttachmentDesc color;
         color.target = target->id();
@@ -321,14 +358,21 @@ int main(int argc, char** argv)
         color.storeOp = StoreOp::Store;
         color.clearColor = {0.0f, 0.0f, 0.0f, 0.0f};
         passDesc.colorAttachments.push_back(color);
-        auto pass = record->beginRenderPass(passDesc);
+        return passDesc;
+    };
+    const auto beginGraphics = [&](bool first) {
+        check(record->transition(*target,
+            range,
+            first ? ResourceState::Undefined : ResourceState::CopySrc,
+            ResourceState::ColorAttachment));
+        auto pass = record->beginRenderPass(graphicsPass());
         assert(pass);
-        check(pass->setPipeline(*pipeline));
-        return pass;
+        check(pass.value()->setPipeline(*pipeline));
+        return std::move(pass).takeValue();
     };
     const auto recordBindings = [&](auto& pass, unsigned iteration, const auto& consume) {
         if (!iteration)
-            assert(!bind(pass).success);
+            assert(!bind(pass).ok());
         for (unsigned element = 0u; element < 3u; ++element) {
             check(writeElement(element, views[iteration ? 2u - element : element]->id()));
         }
@@ -337,6 +381,212 @@ int main(int argc, char** argv)
                 DescriptorType::SampledTexture,
                 views[1]->id(),
                 DescriptorResourceKind::TextureView}));
+        if (!iteration) {
+            // Isolate the native bind from public snapshot publication. Each
+            // quota attempt starts with a fresh real command and no cached
+            // argument buffers; the normal workflow below verifies its output.
+            auto quota = core::makeShared<core::CpuMemoryQuota>(64u * 1024u);
+            test::CpuQuotaFactoryFixture pressure(quota);
+            core::UniquePtr<CommandEncoder> probeEncoder;
+            std::shared_ptr<MetalRhiNativeCommandPayload> probe;
+            const auto group = set ? metalRhiNativePayloadFor(*set) : nullptr;
+            const auto tableSnapshot = table ? metalRhiNativePayloadFor(*table) : nullptr;
+            core::pmr::String diagnostic;
+            diagnostic.reserve(256u);
+            std::optional<std::uint32_t> ownerLimit;
+            std::optional<std::uint64_t> storageLimit;
+            const auto prepare = [&] {
+                probe.reset();
+                probeEncoder.reset();
+                CommandEncoderDesc probeDesc{"ArgumentAdmissionProbe"};
+                probeDesc.maxResourceOwners = ownerLimit;
+                probeDesc.maxDescriptorStorageBytes = storageLimit;
+                probeEncoder = device->createCommandEncoder(probeDesc).takeValue();
+                assert(probeEncoder);
+                probe = metalRhiNativePayloadFor(*probeEncoder);
+                assert(probe);
+                if (compute) {
+                    assert(probe->recordComputePassBegin(diagnostic)
+                        && probe->recordComputePipelineBind(
+                            metalRhiNativePayloadFor(*computePipeline), diagnostic));
+                } else {
+                    assert(probe->recordRenderPassBegin(graphicsPass(), diagnostic)
+                        && probe->recordGraphicsPipelineBind(
+                            metalRhiNativePayloadFor(*pipeline), diagnostic));
+                }
+            };
+            const auto bindNative = [&] {
+                return depthTable
+                    ? probe->recordDescriptorTableBind(0u, tableSnapshot, stages, diagnostic)
+                    : probe->recordDescriptorSetBind(0u, group, stages, nullptr, 0u, diagnostic);
+            };
+            const auto bindUnderPressure = [&] {
+                bool accepted = false;
+                {
+                    core::CpuMemoryQuotaScope scope(quota);
+                    accepted = bindNative();
+                }
+                if (!accepted) {
+                    assert(diagnostic == "RHI-RECORDING-CPU-ALLOCATION"
+                        && !probe->stats()->nativeDescriptorArgumentBound
+                        && !probe->stats()->nativeArgumentBufferAllocationCount
+                        && !probe->stats()->nativeArgumentBufferAllocatedBytes
+                        && !probe->stats()->nativeArgumentBufferReuseCount);
+                }
+                probe->abandonUnsubmitted();
+                probe.reset();
+                probeEncoder.reset();
+                return accepted;
+            };
+            const auto minimum = pressure.measureSingleUse(prepare, bindUnderPressure);
+            pressure.verifySingleUse(minimum, prepare, bindUnderPressure);
+
+            // A native argument buffer is an owner too. Derive the exact
+            // resource part from this real snapshot, not a fixture constant.
+            core::pmr::Vector<std::shared_ptr<void>> owners{&core::defaultCpuMemoryResource()};
+            const auto includeOwner = [&](const std::shared_ptr<void>& owner) {
+                if (owner && std::none_of(owners.begin(), owners.end(), [&](const auto& other) {
+                        return other.get() == owner.get();
+                    }))
+                    owners.push_back(owner);
+            };
+            if (compute) {
+                includeOwner(metalRhiNativePayloadFor(*computePipeline));
+            } else {
+                includeOwner(metalRhiNativePayloadFor(*pipeline));
+                includeOwner(metalRhiNativePayloadFor(*target));
+            }
+            if (depthTable) {
+                for (const auto& entry : tableSnapshot->entries) {
+                    includeOwner(entry.buffer);
+                    includeOwner(entry.textureView);
+                    includeOwner(entry.sampler);
+                }
+            } else {
+                for (const auto& binding : group->bindings) {
+                    includeOwner(binding.buffer);
+                    includeOwner(binding.textureView);
+                    includeOwner(binding.sampler);
+                }
+            }
+            const auto resourceCount = static_cast<std::uint32_t>(owners.size());
+            auto exhausted = core::makeShared<core::CpuMemoryQuota>(1u);
+            std::uint64_t argumentBytes = 0u;
+            for (const auto capacity : {resourceCount - 1u, resourceCount, resourceCount + 1u}) {
+                ownerLimit = capacity;
+                core::pmr::Vector<long> idleOwners{&core::defaultCpuMemoryResource()};
+                for (const auto& owner : owners)
+                    idleOwners.push_back(owner.use_count());
+                prepare();
+                core::pmr::Vector<long> before{&core::defaultCpuMemoryResource()};
+                for (const auto& owner : owners)
+                    before.push_back(owner.use_count());
+                bool accepted = false;
+                const auto allocations = core::defaultCpuAllocator().stats().allocationCount;
+                if (capacity <= resourceCount) {
+                    // Capacity must win before native argument preparation,
+                    // even when allocating its shared owner would fail.
+                    core::CpuMemoryQuotaScope scope(exhausted);
+                    accepted = bindNative();
+                } else {
+                    accepted = bindNative();
+                }
+                assert(accepted == (capacity == resourceCount + 1u));
+                if (!accepted) {
+                    assert(core::defaultCpuAllocator().stats().allocationCount == allocations);
+                    assert(diagnostic == "RHI-RECORDING-RESOURCE-OWNER-CAPACITY"
+                        && !probe->stats()->nativeDescriptorArgumentBound
+                        && !probe->stats()->nativeArgumentBufferAllocationCount
+                        && !probe->stats()->nativeArgumentBufferAllocatedBytes
+                        && !probe->stats()->nativeArgumentBufferReuseCount);
+                    for (std::size_t index = 0u; index < owners.size(); ++index)
+                        assert(owners[index].use_count() == before[index]);
+                } else {
+                    assert(probe->stats()->nativeArgumentBufferAllocationCount == 1u);
+                    argumentBytes = probe->stats()->nativeArgumentBufferAllocatedBytes;
+                    assert(argumentBytes);
+                    const auto allocations = core::defaultCpuAllocator().stats().allocationCount;
+                    {
+                        core::CpuMemoryQuotaScope scope(exhausted);
+                        assert(bindNative());
+                    }
+                    assert(core::defaultCpuAllocator().stats().allocationCount == allocations);
+                    assert(probe->stats()->nativeArgumentBufferAllocationCount == 1u
+                        && probe->stats()->nativeArgumentBufferAllocatedBytes == argumentBytes
+                        && probe->stats()->nativeArgumentBufferReuseCount == 1u);
+                }
+                probe->abandonUnsubmitted();
+                // Explicit abandonment must release recording custody while
+                // both the logical encoder and the native payload still live.
+                for (std::size_t index = 0u; index < owners.size(); ++index)
+                    assert(owners[index].use_count() == idleOwners[index]);
+                probe->abandonUnsubmitted();
+                for (std::size_t index = 0u; index < owners.size(); ++index)
+                    assert(owners[index].use_count() == idleOwners[index]);
+                probe.reset();
+                probeEncoder.reset();
+            }
+            // Derive storage boundaries from the real allocation above. One
+            // extra owner slot isolates storage exhaustion after a rewrite.
+            ownerLimit = resourceCount + 2u;
+            for (const auto capacity :
+                std::array<std::uint64_t, 3u>{0u, argumentBytes - 1u, argumentBytes}) {
+                storageLimit = capacity;
+                prepare();
+                core::pmr::Vector<long> before{&core::defaultCpuMemoryResource()};
+                for (const auto& owner : owners)
+                    before.push_back(owner.use_count());
+                const auto allocations = core::defaultCpuAllocator().stats().allocationCount;
+                bool accepted;
+                if (!capacity) {
+                    core::CpuMemoryQuotaScope scope(exhausted);
+                    accepted = bindNative();
+                } else {
+                    accepted = bindNative();
+                }
+                assert(accepted == (capacity == argumentBytes));
+                if (!accepted) {
+                    assert(diagnostic == "RHI-RECORDING-DESCRIPTOR-STORAGE-CAPACITY"
+                        && !probe->stats()->nativeDescriptorArgumentBound
+                        && !probe->stats()->nativeArgumentBufferAllocationCount
+                        && !probe->stats()->nativeArgumentBufferAllocatedBytes
+                        && !probe->stats()->nativeArgumentBufferReuseCount);
+                    if (!capacity)
+                        assert(core::defaultCpuAllocator().stats().allocationCount == allocations);
+                    for (std::size_t index = 0u; index < owners.size(); ++index)
+                        assert(owners[index].use_count() == before[index]);
+                } else {
+                    assert(probe->stats()->nativeArgumentBufferAllocationCount == 1u
+                        && probe->stats()->nativeArgumentBufferAllocatedBytes == argumentBytes);
+                    const auto repeatAllocations =
+                        core::defaultCpuAllocator().stats().allocationCount;
+                    {
+                        core::CpuMemoryQuotaScope scope(exhausted);
+                        assert(bindNative());
+                    }
+                    assert(core::defaultCpuAllocator().stats().allocationCount == repeatAllocations
+                        && probe->stats()->nativeArgumentBufferReuseCount == 1u
+                        && probe->stats()->nativeArgumentBufferAllocatedBytes == argumentBytes);
+                    check(writeElement(0u, views[1]->id()));
+                    const auto rewritten = depthTable
+                        ? probe->recordDescriptorTableBind(
+                              0u, metalRhiNativePayloadFor(*table), stages, diagnostic)
+                        : probe->recordDescriptorSetBind(
+                              0u, metalRhiNativePayloadFor(*set), stages, nullptr, 0u, diagnostic);
+                    assert(!rewritten && diagnostic == "RHI-RECORDING-DESCRIPTOR-STORAGE-CAPACITY"
+                        && probe->stats()->nativeArgumentBufferAllocationCount == 1u
+                        && probe->stats()->nativeArgumentBufferAllocatedBytes == argumentBytes
+                        && probe->stats()->nativeArgumentBufferReuseCount == 1u);
+                    // Rejection preserves the accepted immutable cache entry.
+                    assert(bindNative() && probe->stats()->nativeArgumentBufferReuseCount == 2u
+                        && probe->stats()->nativeArgumentBufferAllocatedBytes == argumentBytes);
+                    check(writeElement(0u, views[0]->id()));
+                }
+                probe->abandonUnsubmitted();
+                probe.reset();
+                probeEncoder.reset();
+            }
+        }
         auto bound = bind(pass);
         check(bound);
         // The second bind is the same immutable descriptor snapshot. It must
@@ -347,14 +597,14 @@ int main(int argc, char** argv)
         if (depthTable) {
             const auto rejected = pass.bindDescriptorTable(0u, *wrongShapeTable);
             assert(
-                !rejected.success && rejected.recordedCommandCount == bound.recordedCommandCount);
+                !rejected.ok() && rejected.recordedCommandCount() == bound.recordedCommandCount());
         }
         const auto revision = revisionOf();
         assert(!writeElement(3u, views[0]->id()).success && revisionOf() == revision);
         if (compute || indexedIndirect) {
             check(writeElement(0u, views[1]->id()));
             const auto stale = consume();
-            assert(!stale.success && stale.recordedCommandCount == bound.recordedCommandCount);
+            assert(!stale.success && stale.recordedCommandCount == bound.recordedCommandCount());
             check(writeElement(0u, views[iteration ? 2u : 0u]->id()));
             bound = bind(pass);
             check(bound);
@@ -365,7 +615,7 @@ int main(int argc, char** argv)
             assert(device->memoryStats().allocatedBytes == retainedBytes);
             const auto rejected = consume();
             assert(
-                !rejected.success && rejected.recordedCommandCount == bound.recordedCommandCount);
+                !rejected.success && rejected.recordedCommandCount == bound.recordedCommandCount());
             assert(!table->validateDescriptor(2u).success);
             check(writeElement(2u, views[3]->id()));
             check(bind(pass));
@@ -373,17 +623,17 @@ int main(int argc, char** argv)
         check(consume());
         check(pass.end());
     };
-    for (unsigned iteration = 0u; iteration < 2u; ++iteration) {
+    for (unsigned iteration = 0u; iteration < recordingIterations; ++iteration) {
         if (compute) {
             check(record->transition(*computeOutput,
                 iteration ? ResourceState::CopySrc : ResourceState::Undefined,
                 ResourceState::ShaderWrite));
             auto pass = record->beginComputePass({"ArrayCompute"});
             assert(pass);
-            check(pass->setPipeline(*computePipeline));
-            check(pass->bindDescriptorSet(1u, *outputSet));
-            recordBindings(*pass, iteration, [&] {
-                return pass->dispatch(6u, height, 1u);
+            check(pass.value()->setPipeline(*computePipeline));
+            check(pass.value()->bindDescriptorSet(1u, *outputSet));
+            recordBindings(*pass.value(), iteration, [&] {
+                return pass.value()->dispatch(6u, height, 1u);
             });
             check(record->transition(
                 *computeOutput, ResourceState::ShaderWrite, ResourceState::CopySrc));
@@ -394,8 +644,9 @@ int main(int argc, char** argv)
                     sizeof(DrawIndexedIndirectCommand),
                     1u,
                     sizeof(DrawIndexedIndirectCommand));
-                assert(!missingIndex.success
-                    && missingIndex.diagnostics == "RHI-METAL-INDIRECT-DRAW-REQUIRES-INDEX-BUFFER");
+                assert(!missingIndex.ok()
+                    && missingIndex.status().diagnosticIdView()
+                        == "RHI-METAL-INDIRECT-DRAW-REQUIRES-INDEX-BUFFER");
                 const auto indexBound = pass->bindIndexBuffer(*indexBuffer, IndexFormat::Uint32);
                 check(indexBound);
                 const auto rejectArguments = [&](const GpuBuffer& args,
@@ -403,8 +654,8 @@ int main(int argc, char** argv)
                                                  std::uint32_t count,
                                                  std::uint32_t stride) {
                     const auto rejected = pass->drawIndexedIndirect(args, offset, count, stride);
-                    assert(!rejected.success
-                        && rejected.recordedCommandCount == indexBound.recordedCommandCount);
+                    assert(!rejected.ok()
+                        && rejected.recordedCommandCount() == indexBound.recordedCommandCount());
                 };
                 rejectArguments(*readback, 0u, 1u, sizeof(DrawIndexedIndirectCommand));
                 rejectArguments(*indirectBuffer, 1u, 1u, sizeof(DrawIndexedIndirectCommand));
@@ -432,20 +683,20 @@ int main(int argc, char** argv)
         auto copy = record->beginTransferPass({"ArrayCopy"});
         assert(copy);
         if (compute)
-            check(copy->copyBufferToBuffer({computeOutput->id(),
+            check(copy.value()->copyBufferToBuffer({computeOutput->id(),
                 readback->id(),
                 0u,
                 iteration * pitch * height,
                 pitch * height}));
         else
-            check(copy->copyTextureToBuffer({target->id(),
+            check(copy.value()->copyTextureToBuffer({target->id(),
                 readback->id(),
                 range,
                 iteration * pitch * height,
                 pitch,
                 height,
                 target->desc().extent}));
-        check(copy->end());
+        check(copy.value()->end());
     }
     if (indexedIndirect) {
         auto pass = beginGraphics(false);
@@ -460,28 +711,28 @@ int main(int argc, char** argv)
             *target, range, ResourceState::ColorAttachment, ResourceState::CopySrc));
         auto copy = record->beginTransferPass({"ArrayZeroIndirectCopy"});
         assert(copy);
-        check(copy->copyTextureToBuffer({target->id(),
+        check(copy.value()->copyTextureToBuffer({target->id(),
             readback->id(),
             range,
             2u * pitch * height,
             pitch,
             height,
             target->desc().extent}));
-        check(copy->end());
+        check(copy.value()->end());
     }
     auto commands = record->finish();
     assert(commands);
-    const auto commandStats = inspectMetalRhiNativeCommandStats(*commands);
+    const auto commandStats = inspectMetalRhiNativeCommandStats(*commands.value());
     assert(commandStats.nativeArgumentBufferAllocationCount > 0u);
     assert(commandStats.nativeArgumentBufferReuseCount > 0u);
     core::UniquePtr<GpuTimelineSemaphore> gate;
     core::UniquePtr<GpuFence> fence;
     bool inFlightMutationValid = true;
     if (inFlight) {
-        gate = device->createTimelineSemaphore(0u);
-        fence = device->createFence();
+        gate = device->createTimelineSemaphore(0u).takeValue();
+        fence = device->createFence().takeValue();
         assert(gate && fence);
-        check(device->queue().submit(*commands, gate.get(), 1u, nullptr, 0u, fence.get()));
+        check(device->queue().submit(*commands.value(), gate.get(), 1u, nullptr, 0u, fence.get()));
         // QueueSubmitStartOrder/1 proves this nonempty submit gate prevents
         // work execution. Keep both old recordings pending while writing C.
         try {
@@ -521,7 +772,7 @@ int main(int argc, char** argv)
     if (inFlight)
         gate->signal(1u);
     else
-        check(device->queue().submit(*commands));
+        check(device->queue().submit(*commands.value()));
     device->waitIdle();
     assert(inFlightMutationValid && (!inFlight || fence->isSignaled()));
     core::pmr::Vector<std::uint8_t> bytes(readbackCount * pitch * height);
@@ -568,7 +819,7 @@ int main(int argc, char** argv)
                     assert(core::halfToFloat(bits) == 0.0f);
                 }
     }
-    commands.reset();
+    std::move(commands).takeValue().reset();
     record.reset();
     target.reset();
     computeOutput.reset();

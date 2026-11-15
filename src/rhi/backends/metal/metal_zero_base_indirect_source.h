@@ -1,8 +1,8 @@
 #pragma once
 #include "rhi/backends/metal/metal_graphics_preparation.h"
 #include "rhi/backends/metal/metal_sealed_buffer_upload.h"
-#include "rhi/frontend/bindless_image_and_indirect_validation.h"
-#include "rhi/frontend/command_zero_base_indirect_processor_correspondence.h"
+#include "rhi/frontend/bindless/bindless_image_and_indirect_validation.h"
+#include "rhi/frontend/command/command_zero_base_indirect_processor_correspondence.h"
 
 namespace arp::rhi_metal {
 // Private cold byte/ownership prerequisite. No generation or execution ticket.

@@ -1,6 +1,6 @@
 #pragma once
 #include "cpu_quota_factory_fixture.h"
-#include "rhi/frontend/transfer_copy.h"
+#include "rhi/frontend/transfer/transfer_copy.h"
 
 #include <cstdio>
 #include <string_view>

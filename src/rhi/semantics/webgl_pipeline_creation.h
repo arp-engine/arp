@@ -1,5 +1,7 @@
 #pragma once
-#include "rhi/frontend/vertex_input_validation.h"
+#include "rhi/frontend/model/graphics_contract_input.h"
+#include "rhi/semantics/blend_state_contract.h"
+#include "rhi/semantics/vertex_input_validation.h"
 #include "rhi/semantics/webgl_program_creation.h"
 #include "rhi/semantics/webgl_runtime_profile.h"
 
@@ -15,13 +17,15 @@ struct WebGlPipelineCreationRequest {
 class WebGlPipelineCreationContract final {
 public:
     static const char* state(Backend backend,
-        const RenderPipelineDesc& d,
+        const GraphicsPipelineStateInput& d,
         const WebGlPipelineCreationRequest& request) noexcept
     {
         if (request.contractVersion != 1)
             return "RHI-WEBGL1-PIPELINE-CREATION-VERSION";
         if (const auto* id = WebGlProgramCreationContract::validate(backend, request.program))
             return id;
+        if (d.contractVersion != GraphicsPipelineStateInput::currentVersion)
+            return "RHI-GRAPHICS-CONTRACT-INPUT-VERSION";
         if (d.colorTargets.size() != 1 || d.colorTargets[0].format != TextureFormat::Rgba8Unorm
             || d.colorFormat != d.colorTargets[0].format || d.colorTargets[0].resolveTargetRequired)
             return "RHI-WEBGL1-PIPELINE-COLOR-LAYOUT";
@@ -38,7 +42,7 @@ public:
         if (d.multisample.sampleCount != 1 || d.multisample.sampleMask != UINT64_MAX
             || d.multisample.alphaToCoverageEnabled)
             return "RHI-WEBGL1-PIPELINE-MULTISAMPLE";
-        if (d.subpassIndex || d.renderPassCompatibility.enabled()
+        if (d.subpassIndex || d.renderPassCompatibilityEnabled
             || d.topology != PrimitiveTopology::TriangleList || d.patchControlPointCount
             || d.tessellationControlShader.stage != ShaderStage::None
             || !d.tessellationControlShader.entryPoint.empty()

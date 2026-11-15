@@ -146,24 +146,32 @@ private:
 
 class QueryBodyFilter final : public JPH::BodyFilter {
 public:
-    QueryBodyFilter(const JPH::BodyID ignored, const bool includeTriggers)
-        : ignored_(ignored), includeTriggers_(includeTriggers)
+    QueryBodyFilter(
+        const JPH::BodyID ignored, const PhysicsQueryFilter& filter, const JoltBodyIdMap& idMap)
+        : ignored_(ignored), includeTriggers_(filter.includeTriggers),
+          predicate_(filter.bodyFilter), idMap_(idMap)
     {}
 
     bool ShouldCollide(const JPH::BodyID& bodyId) const override
     {
-        return ignored_.IsInvalid() || bodyId != ignored_;
+        if (!ignored_.IsInvalid() && bodyId == ignored_)
+            return false;
+        if (!predicate_)
+            return true;
+        const auto handle = idMap_.resolve(bodyId);
+        return handle.valid() && predicate_->accepts(handle);
     }
 
     bool ShouldCollideLocked(const JPH::Body& body) const override
     {
-        return (ignored_.IsInvalid() || body.GetID() != ignored_)
-            && (includeTriggers_ || !body.IsSensor());
+        return ShouldCollide(body.GetID()) && (includeTriggers_ || !body.IsSensor());
     }
 
 private:
     JPH::BodyID ignored_;
     bool includeTriggers_ = false;
+    const PhysicsBodyQueryFilter* predicate_ = nullptr;
+    const JoltBodyIdMap& idMap_;
 };
 
 bool validQueryFilter(const PhysicsQueryFilter& filter)
@@ -460,7 +468,7 @@ bool JoltPhysicsWorld::raycast(const RaycastQuery& query, RaycastHit& outHit)
         JPH::RVec3(query.origin.x, query.origin.y, query.origin.z), displacement);
     const QueryObjectLayerFilter objectFilter(query.filter);
     const QueryBodyFilter bodyFilter(
-        resolveJoltBodyId(query.filter.ignoredBody), query.filter.includeTriggers);
+        resolveJoltBodyId(query.filter.ignoredBody), query.filter, bodyIdMap_);
     JPH::RayCastResult nativeHit;
     const bool hit =
         physicsSystem_->GetNarrowPhaseQuery().CastRay(ray, nativeHit, {}, objectFilter, bodyFilter);
@@ -494,7 +502,8 @@ bool JoltPhysicsWorld::sweepCapsule(const CapsuleSweepQuery& query, CapsuleSweep
     const float displacementLengthSq = query.displacement.x * query.displacement.x
         + query.displacement.y * query.displacement.y + query.displacement.z * query.displacement.z;
     if (!validQueryFilter(query.filter) || query.radius <= 0.0f || query.halfHeight <= 0.0f
-        || displacementLengthSq <= 1.0e-8f) {
+        || displacementLengthSq <= PhysicsWorld::minimumCapsuleSweepDistance
+                * PhysicsWorld::minimumCapsuleSweepDistance) {
         diagnostic_.code = PhysicsWorldDiagnostic::Code::InvalidArgument;
         diagnostic_.message =
             "capsule sweep requires positive dimensions, displacement and valid layer mask";
@@ -510,7 +519,7 @@ bool JoltPhysicsWorld::sweepCapsule(const CapsuleSweepQuery& query, CapsuleSweep
     JPH::ClosestHitCollisionCollector<JPH::CastShapeCollector> collector;
     const QueryObjectLayerFilter objectFilter(query.filter);
     const QueryBodyFilter bodyFilter(
-        resolveJoltBodyId(query.filter.ignoredBody), query.filter.includeTriggers);
+        resolveJoltBodyId(query.filter.ignoredBody), query.filter, bodyIdMap_);
     physicsSystem_->GetNarrowPhaseQuery().CastShape(
         cast, settings, JPH::RVec3::sZero(), collector, {}, objectFilter, bodyFilter);
     diagnostic_.code = PhysicsWorldDiagnostic::Code::None;
@@ -552,7 +561,7 @@ bool JoltPhysicsWorld::overlapsCapsule(const CapsuleOverlapQuery& query)
     JPH::AnyHitCollisionCollector<JPH::CollideShapeCollector> collector;
     const QueryObjectLayerFilter objectFilter(query.filter);
     const QueryBodyFilter bodyFilter(
-        resolveJoltBodyId(query.filter.ignoredBody), query.filter.includeTriggers);
+        resolveJoltBodyId(query.filter.ignoredBody), query.filter, bodyIdMap_);
     physicsSystem_->GetNarrowPhaseQuery().CollideShape(&shape,
         JPH::Vec3::sReplicate(1.0f),
         transform,

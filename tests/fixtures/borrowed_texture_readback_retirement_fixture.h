@@ -1,5 +1,5 @@
 #pragma once
-#include "rhi/frontend/transfer_readback_borrowed_retirement.h"
+#include "rhi/frontend/transfer/transfer_readback_borrowed_retirement.h"
 #include "rhi/gpu_device.h"
 
 #include <cassert>
@@ -15,14 +15,14 @@ public:
         extension_ = static_cast<rhi::TextureReadbackExtension*>(
             device.queryInterface(rhi::kExtensionTextureReadback));
         assert(extension_);
-        encoder_ = device.createCommandEncoder({"retired borrowed readback"});
+        encoder_ = device.createCommandEncoder({"retired borrowed readback"}).takeValue();
         assert(encoder_);
         rhi::TextureDesc desc;
         desc.extent = {2u, 2u, 1u};
         desc.format = rhi::TextureFormat::Rgba8Unorm;
         desc.usage = rhi::TextureUsage::CopySrc;
         desc.initialState = rhi::ResourceState::CopySrc;
-        source_ = device.createTexture(desc);
+        source_ = device.createTexture(desc).takeValue();
         assert(source_);
     }
 
@@ -55,7 +55,7 @@ private:
         output.sampleHash = 43u;
         output.valid = true;
         output.completion = rhi::TextureReadbackCompletion::Unavailable;
-        const auto count = commands.lastValidation().recordedCommandCount;
+        const auto count = commands.recordedCommandCount();
         const auto allocations = core::defaultCpuAllocator().stats().allocationCount;
         assert(!extension.schedule(commands, texture, "borrowed", diagnostic));
         assert(diagnostic
@@ -68,7 +68,7 @@ private:
         assert(!extension.budgetStats().configured && !extension.supportsTrackedRequests());
         assert(!extension.scheduleTracked(commands, texture, "borrowed", {}, boundedDiagnostic)
             && boundedDiagnostic == "RHI-READBACK-TRACKED-MODE-UNSUPPORTED");
-        assert(commands.lastValidation().recordedCommandCount == count
+        assert(commands.recordedCommandCount() == count
             && core::defaultCpuAllocator().stats().allocationCount == allocations);
     }
 };

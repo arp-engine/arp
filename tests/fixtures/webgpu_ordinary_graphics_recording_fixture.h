@@ -190,7 +190,8 @@ public:
             "original attachment mip1", TextureFormat::Rgba8Unorm, TextureUsage::RenderAttachment};
         viewDesc.baseMipLevel = 1u;
         auto view = createWebGpuRhiTextureView(
-            allocateGpuResourceId(), texture->id(), *texture, viewDesc, {true, true}, registry);
+            allocateGpuResourceId(), texture->id(), *texture, viewDesc, {true, true}, registry)
+                        .takeValue();
         assert(view);
         registry->registerTextureView(*view);
         RenderPassDesc pass;

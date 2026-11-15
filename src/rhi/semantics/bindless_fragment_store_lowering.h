@@ -1,5 +1,5 @@
 #pragma once
-#include "rhi/gpu_bindless.h"
+#include "rhi/frontend/model/bindless_types.h"
 
 namespace arp::rhi::semantics {
 // Fragment scalar storage-buffer Store/1 preserves the existing table-index,
@@ -18,6 +18,12 @@ public:
         DescriptorType type,
         std::uint32_t version = 1u) noexcept
     {
+        if (backend == Backend::WebGPU) {
+            Decision unavailable{};
+            unavailable.diagnostic = "RHI-WEBGPU-BINDLESS-UNSUPPORTED";
+            return unavailable;
+        }
+
         if (version != 1u)
             return {BindlessExecution::DiagnosticFailure, "RHI-BINDLESS-FRAGMENT-STORE-VERSION"};
         if (stage != ShaderStage::Fragment || type != DescriptorType::StorageBuffer)
@@ -28,11 +34,11 @@ public:
         case Backend::Vulkan:
         case Backend::Metal:
             return {BindlessExecution::Native, nullptr};
-        case Backend::WebGPU:
-            return {BindlessExecution::Emulated, nullptr};
         case Backend::WebGL:
             return {BindlessExecution::DiagnosticFailure,
                 "RHI-WEBGL1-BINDLESS-FRAGMENT-STORE-UNSUPPORTED"};
+        case Backend::WebGPU:
+            break;
         }
         return {};
     }

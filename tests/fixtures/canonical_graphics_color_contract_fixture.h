@@ -1,8 +1,8 @@
 #pragma once
-#include "rhi/frontend/command_sources.h"
-#include "rhi/frontend/descriptor_completed_texture.h"
-#include "rhi/frontend/finite_graphics_content_validation.h"
-#include "rhi/frontend/resource_texture_validation.h"
+#include "rhi/frontend/command/command_sources.h"
+#include "rhi/frontend/command/finite_graphics_content_validation.h"
+#include "rhi/frontend/descriptor/descriptor_completed_texture.h"
+#include "rhi/frontend/resource/resource_texture_validation.h"
 #include "rhi/semantics/bindless_ordinary_color_domain.h"
 #include "rhi/semantics/bindless_original_execution_lowering.h"
 #include "rhi/semantics/bindless_original_preparation_lowering.h"
@@ -115,7 +115,7 @@ public:
         for (const auto control : {0u, 2u, 3u, 4u, 7u})
             assert(Publication::validateControl(control, 6u));
         for (const auto backend :
-            {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGPU, Backend::WebGL}) {
+            {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGL}) {
             const auto native =
                 semantics::OriginalBindlessRootNativeClosureLowering::lowering(backend, 17u);
             assert(native.nativeCorrespondenceAvailable == (backend == Backend::WebGPU)

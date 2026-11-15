@@ -133,33 +133,37 @@ inline void validateGraphSnapshot(rhi::GpuDevice& device,
                 pass.execute([&](RenderContext& context) {
                     auto encoder = context.commands().beginComputePass({"IndexedGraphFixture"});
                     assert(encoder);
-                    const auto selected = encoder->setPipeline(*pipeline);
+                    const auto selected = encoder.value()->setPipeline(*pipeline);
                     if (test == Case::NoRetention) {
-                        assert(!selected.success
-                            && selected.diagnostics == "RHI-BINDLESS-COMMAND-PIPELINE-BUDGET");
-                        assert(encoder->end().success);
+                        assert(!selected.ok()
+                            && selected.status().diagnosticIdView()
+                                == "RHI-BINDLESS-COMMAND-PIPELINE-BUDGET");
+                        assert(encoder.value()->end().ok());
                         return;
                     }
-                    assert(selected.success);
+                    assert(selected.ok());
                     auto* indexed = static_cast<BindlessPassExtension*>(
-                        encoder->queryInterface(kExtensionBindlessCross));
+                        encoder.value()->queryInterface(kExtensionBindlessCross));
                     assert(indexed);
                     if (test == Case::ForeignEncoder) {
-                        auto other = device.createCommandEncoder({"ForeignIndexedEncoder", 1, 1});
+                        auto other = device.createCommandEncoder({"ForeignIndexedEncoder", 1, 1})
+                                         .takeValue();
                         auto otherPass = other->beginComputePass({"ForeignIndexedPass"});
-                        assert(otherPass && otherPass->setPipeline(*pipeline).success);
+                        assert(otherPass && otherPass.value()->setPipeline(*pipeline).ok());
                         auto* foreign = static_cast<BindlessPassExtension*>(
-                            otherPass->queryInterface(kExtensionBindlessCross));
+                            otherPass.value()->queryInterface(kExtensionBindlessCross));
                         assert(foreign
                             && context
                                     .bindSnapshot(*foreign,
                                         snapshot,
                                         snapshot->plan(),
                                         snapshot->generation())
-                                    .diagnostics
+                                    .status()
+                                    .diagnosticIdView()
                                 == "RG-BINDLESS-RECORDING-SCOPE-MISMATCH");
-                        assert(!otherPass->dispatch(1, 1, 1).success && otherPass->end().success);
-                        assert(encoder->end().success);
+                        assert(!otherPass.value()->dispatch(1, 1, 1).ok()
+                            && otherPass.value()->end().ok());
+                        assert(encoder.value()->end().ok());
                         return;
                     }
                     RenderContext standalone(device, context.commands());
@@ -169,7 +173,7 @@ inline void validateGraphSnapshot(rhi::GpuDevice& device,
                         snapshot->plan(),
                         snapshot->generation() + (test == Case::StaleGeneration ? 1u : 0u));
                     if (test == Case::Complete) {
-                        assert(bound.success && encoder->dispatch(1, 1, 1).success);
+                        assert(bound.ok() && encoder.value()->dispatch(1, 1, 1).ok());
                         const auto allocations =
                             core::defaultCpuAllocator().stats().allocationCount;
                         for (unsigned i = 0; i < 32; ++i)
@@ -178,18 +182,18 @@ inline void validateGraphSnapshot(rhi::GpuDevice& device,
                                         snapshot,
                                         snapshot->plan(),
                                         snapshot->generation())
-                                    .success);
+                                    .ok());
                         assert(core::defaultCpuAllocator().stats().allocationCount == allocations);
                         ++records;
                     } else {
-                        assert(!bound.success && !encoder->dispatch(1, 1, 1).success);
-                        assert(bound.diagnostics
+                        assert(!bound.ok() && !encoder.value()->dispatch(1, 1, 1).ok());
+                        assert(bound.status().diagnosticIdView()
                             == (test == Case::StaleGeneration ? "RHI-BINDLESS-RECORD-PLAN-MISMATCH"
                                     : test == Case::NoGraphScope
                                     ? "RHI-BINDLESS-ACCESS-SET-INVALID"
                                     : "RHI-BINDLESS-ACCESS-SET-INCOMPLETE"));
                     }
-                    assert(encoder->end().success);
+                    assert(encoder.value()->end().ok());
                 });
             else {
                 const auto target = graph.createTexture({"IndexedGraphTarget",
@@ -205,12 +209,13 @@ inline void validateGraphSnapshot(rhi::GpuDevice& device,
                         auto& encoder = context.renderPass();
                         const auto selected = encoder.setPipeline(*graphics);
                         if (test == Case::NoRetention) {
-                            assert(!selected.success
-                                && selected.diagnostics == "RHI-BINDLESS-COMMAND-PIPELINE-BUDGET");
+                            assert(!selected.ok()
+                                && selected.status().diagnosticIdView()
+                                    == "RHI-BINDLESS-COMMAND-PIPELINE-BUDGET");
                             return;
                         }
-                        assert(selected.success && encoder.setViewport({0, 0, 2, 2, 0, 1}).success
-                            && encoder.setScissor({0, 0, 2, 2}).success);
+                        assert(selected.ok() && encoder.setViewport({0, 0, 2, 2, 0, 1}).ok()
+                            && encoder.setScissor({0, 0, 2, 2}).ok());
                         auto* indexed = static_cast<BindlessPassExtension*>(
                             encoder.queryInterface(kExtensionBindlessCross));
                         assert(indexed);
@@ -222,7 +227,7 @@ inline void validateGraphSnapshot(rhi::GpuDevice& device,
                                   *indexed, snapshot, snapshot->plan(), generation)
                             : context.bindSnapshot(snapshot, snapshot->plan(), generation);
                         if (test == Case::Complete) {
-                            assert(bound.success && encoder.draw(3, 1, 0, 0).success);
+                            assert(bound.ok() && encoder.draw(3, 1, 0, 0).ok());
                             ++records;
                             const auto allocations =
                                 core::defaultCpuAllocator().stats().allocationCount;
@@ -230,12 +235,12 @@ inline void validateGraphSnapshot(rhi::GpuDevice& device,
                                 assert(context
                                         .bindSnapshot(
                                             snapshot, snapshot->plan(), snapshot->generation())
-                                        .success);
+                                        .ok());
                             assert(
                                 core::defaultCpuAllocator().stats().allocationCount == allocations);
                         } else {
-                            assert(!bound.success && !encoder.draw(3, 1, 0, 0).success);
-                            assert(bound.diagnostics
+                            assert(!bound.ok() && !encoder.draw(3, 1, 0, 0).ok());
+                            assert(bound.status().diagnosticIdView()
                                 == (test == Case::StaleGeneration
                                         ? "RHI-BINDLESS-RECORD-PLAN-MISMATCH"
                                         : test == Case::NoGraphScope

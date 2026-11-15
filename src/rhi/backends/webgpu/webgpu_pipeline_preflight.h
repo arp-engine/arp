@@ -2,14 +2,15 @@
 
 #include "core/runtime/creation_receipt_lifecycle.h"
 #include "rhi/backends/webgpu/webgpu_native_runtime.h"
-#include "rhi/semantics/original_artifact_creation_lowering.h"
+#include "rhi/frontend/pipeline/pipeline_single_entry_input.h"
+#include "rhi/semantics/pipeline_creation_lowering.h"
 #if defined(__EMSCRIPTEN__)
 #include <emscripten/emscripten.h>
 #endif
 
 #include "rhi/backends/webgpu/webgpu_original_depth_table_expansion_binding_space.h"
-#include "rhi/frontend/pipeline_depth_table_lowering_validation.h"
-#include "rhi/frontend/pipeline_shader_interface_validation.h"
+#include "rhi/frontend/pipeline/pipeline_depth_table_lowering_validation.h"
+#include "rhi/frontend/pipeline/pipeline_shader_interface_validation.h"
 
 #include <type_traits>
 

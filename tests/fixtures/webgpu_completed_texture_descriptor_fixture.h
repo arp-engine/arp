@@ -42,7 +42,8 @@ public:
                     desc.format = TextureFormat::Rgba8Unorm;
                     desc.usage = TextureUsage::Sampled;
                     desc.mipLevelCount = 2u;
-                    auto view = context.device->createTextureView(*parent->originalObject(), desc);
+                    auto view = context.device->createTextureView(*parent->originalObject(), desc)
+                                    .takeValue();
                     assert(view);
                     const char* id = nullptr;
                     auto lease = OriginalCommandTextureViewLease::prepareOriginal(
@@ -60,10 +61,12 @@ public:
                     binding.textureViewDimension = TextureViewDimension::Texture2D;
                     layout.bindings.push_back(binding);
                     auto arena = core::shareUnique(
-                        context.device->createOriginalDescriptorArena({layout.name, 1u, 1u}));
+                        context.device->createOriginalDescriptorArena({layout.name, 1u, 1u})
+                            .takeValue());
                     assert(arena);
                     auto set =
-                        context.device->allocateOriginalDescriptorSet(arena, {layout.name, layout});
+                        context.device->allocateOriginalDescriptorSet(arena, {layout.name, layout})
+                            .takeValue();
                     assert(set);
                     DescriptorBindingWrite write;
                     write.binding = 0u;

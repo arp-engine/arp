@@ -1,7 +1,7 @@
 #pragma once
 
 #include "core/memory/cpu_allocator.h"
-#include "ui/ui.h"
+#include "ui/layout_geometry.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -340,6 +340,61 @@ public:
     bool exposesNativeBackendHandles() const { return false; }
 
 private:
+    friend class UnifiedUiAtlasRuntime;
+
+    // A preparation cache contains only new entries and a small copy of page
+    // cursors. Existing glyph identities remain in the committed cache.
+    void beginPreparedFrame(const GlyphAtlasCache& committed, std::uint64_t sequence)
+    {
+        desc_ = committed.desc_;
+        pages_ = committed.pages_;
+        entries_.clear();
+        pendingUploads_.clear();
+        nextEntryId_ = committed.nextEntryId_;
+        currentFrameSequence_ = sequence;
+        currentGeneration_ = committed.currentGeneration_;
+        dynamicGlyphsThisFrame_ = 0u;
+        cacheHitCount_ = cacheMissCount_ = 0u;
+    }
+
+    GlyphAtlasBorrowResult prepareGlyphBorrowed(
+        const GlyphAtlasBorrowRequest& request, const GlyphAtlasCache& committed)
+    {
+        const auto found = std::find_if(committed.entries_.begin(),
+            committed.entries_.end(),
+            [&](const GlyphAtlasEntry& entry) {
+                return entry.key == request.key;
+            });
+        if (found != committed.entries_.end()) {
+            ++cacheHitCount_;
+            return GlyphAtlasBorrowResult::success(*found, true);
+        }
+        return resolveGlyphBorrowed(request);
+    }
+
+    void reservePreparedAppend(const GlyphAtlasCache& delta)
+    {
+        entries_.reserve(entries_.size() + delta.entries_.size());
+        pendingUploads_.reserve(pendingUploads_.size() + delta.pendingUploads_.size());
+    }
+
+    void commitPreparedAppend(GlyphAtlasCache& delta) noexcept
+    {
+        // reservePreparedAppend ran before publication. Entry strings transfer
+        // their owning core storage; no glyph lookup/rasterization occurs here.
+        for (auto& entry : delta.entries_)
+            entries_.push_back(std::move(entry));
+        for (const auto& upload : delta.pendingUploads_)
+            pendingUploads_.push_back(upload);
+        pages_.swap(delta.pages_);
+        nextEntryId_ = delta.nextEntryId_;
+        currentFrameSequence_ = delta.currentFrameSequence_;
+        currentGeneration_ = delta.currentGeneration_;
+        dynamicGlyphsThisFrame_ = delta.dynamicGlyphsThisFrame_;
+        cacheHitCount_ += delta.cacheHitCount_;
+        cacheMissCount_ += delta.cacheMissCount_;
+    }
+
     static arp::core::pmr::String text(const char* value)
     {
         return arp::core::pmr::String(value, &arp::core::defaultCpuMemoryResource());

@@ -5,6 +5,7 @@
 
 #include <cassert>
 #include <cstdio>
+#include <string_view>
 
 namespace arp::rhi::test {
 // Real offline compiler output for declaration/Null fixtures. Preparation is
@@ -25,6 +26,25 @@ public:
             {0, 0, DescriptorType::UniformBuffer, ShaderStage::Vertex | ShaderStage::Fragment}};
         prepare(package, "null_hidden_frame_smoke.artifact-set.yaml");
         return package;
+    }
+
+    // The caller supplies the mounted directory and exact publication. Roles
+    // originate in offline metadata and prepare() verifies every binding.
+    static void prepareInDirectory(
+        ShaderPackageDesc& package, std::string_view directory, const char* publication)
+    {
+        assert(!directory.empty() && directory.back() == '/');
+        for (auto* path : {&package.slangModulePath,
+                 &package.artifacts.spirvPath,
+                 &package.artifacts.mslPath,
+                 &package.artifacts.wgslPath,
+                 &package.artifacts.reflectionPath}) {
+            assert(path->find_first_of("/\\") == core::pmr::String::npos);
+            *path = core::pmr::String(directory) + *path;
+        }
+        for (auto& entry : package.entrypoints)
+            entry.modulePath = package.slangModulePath;
+        prepare(package, publication);
     }
 
     static void prepare(ShaderPackageDesc& package, const char* publication)

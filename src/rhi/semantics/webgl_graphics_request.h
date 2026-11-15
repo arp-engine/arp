@@ -1,9 +1,10 @@
 #pragma once
-
 #include "core/container/array_view.h"
 #include "core/math/unsigned_range.h"
-#include "rhi/gpu_commands.h"
-#include "rhi/gpu_swapchain.h"
+#include "rhi/frontend/model/command_scalar_types.h"
+#include "rhi/frontend/model/pipeline_state.h"
+#include "rhi/frontend/model/presentation_types.h"
+#include "rhi/gpu_resource_types.h"
 #include "rhi/semantics/webgl_runtime_profile.h"
 
 #include <algorithm>

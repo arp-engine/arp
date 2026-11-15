@@ -2,8 +2,9 @@
 #include "renderer/gi/ddgi_renderer.h"
 #include "rhi/backends/null/null_backend.h"
 #include "tests/fixtures/capability_override_device.h"
-#include "tests/fixtures/compute_record_failure.h"
+#include "tests/fixtures/command_record_failure.h"
 #include "tests/fixtures/flat_terrain_surface.h"
+#include "tests/fixtures/validator_completion.h"
 
 #include <cassert>
 #include <iostream>
@@ -11,27 +12,134 @@
 
 namespace {
 
+arp::renderer::RendererResult createDdgi(arp::renderer::DdgiRenderer& ddgi)
+{
+    return ddgi.create(ARP_SHADER_DIR "/ddgi.slang",
+        {arp::core::makeShared<arp::tests::FlatTerrainSurface>(), 2u, 2u},
+        2u,
+        2u,
+        2u,
+        4u,
+        4u);
+}
+
+void failed_initialization_stops_and_releases_its_prefix()
+{
+    using namespace arp;
+    for (const auto* label : {"DdgiProbeTracePipeline",
+             "DdgiResolvePipeline",
+             "DdgiDescriptorArena",
+             "DdgiProbeSampler",
+             "DdgiCsmShadowMapView",
+             "DdgiLocalLights",
+             "DdgiSceneBvhLeaves",
+             "DdgiGiOutputBView",
+             "DdgiSamplingConstants1"}) {
+        auto device = rhi::createNullDevice();
+        tests::CapabilityOverrideDevice proxy(*device, nullptr);
+        renderer::DdgiRenderer ddgi(proxy);
+        proxy.failObjectCreation(label);
+        const auto failed = createDdgi(ddgi);
+        assert(!failed.success && failed.diagnostics == "TEST-OBJECT-CREATE-FAILED");
+        assert(proxy.objectCreationsAfterFailure() == 0u);
+        assert(!ddgi.giOutput(0) && !ddgi.giOutput(1) && !ddgi.probeIrradiance(0));
+        assert(device->memoryStats().allocatedBytes == 0u);
+        const auto unready = ddgi.prepareProbeUpdateSchedule({}, 0u);
+        assert(!unready.success && unready.diagnostics == "DDGI-RECORDING-NOT-READY");
+        proxy.failObjectCreation({});
+        assert(createDdgi(ddgi).success);
+        ddgi.destroy();
+        assert(device->memoryStats().allocatedBytes == 0u);
+    }
+    for (bool afterWrite : {false, true}) {
+        auto device = rhi::createNullDevice();
+        tests::CapabilityOverrideDevice proxy(*device, nullptr);
+        renderer::DdgiRenderer ddgi(proxy);
+        proxy.failBufferWrites("DdgiSkyEnvironmentUbo", afterWrite);
+        const auto failed = createDdgi(ddgi);
+        assert(!failed.success
+            && failed.diagnostics
+                == (afterWrite ? "TEST-BUFFER-UPLOAD-FAILED-AFTER-WRITE"
+                               : "TEST-BUFFER-UPLOAD-FAILED"));
+        assert(!ddgi.giOutput(0) && device->memoryStats().allocatedBytes == 0u);
+        proxy.failBufferWrites({});
+        assert(createDdgi(ddgi).success);
+    }
+    {
+        auto device = rhi::createNullDevice();
+        tests::CapabilityOverrideDevice proxy(*device, nullptr);
+        renderer::DdgiRenderer ddgi(proxy);
+        proxy.failCommandEncoderCreation(true);
+        const auto failed = createDdgi(ddgi);
+        assert(!failed.success && failed.diagnostics == "TEST-COMMAND-ENCODER-CREATE");
+        assert(!ddgi.giOutput(0) && device->memoryStats().allocatedBytes == 0u);
+        proxy.failCommandEncoderCreation(false);
+        assert(createDdgi(ddgi).success);
+    }
+}
+
+void failed_replacements_preserve_published_resources()
+{
+    using namespace arp;
+    auto device = rhi::createNullDevice();
+    tests::CapabilityOverrideDevice proxy(*device, nullptr);
+    renderer::DdgiRenderer ddgi(proxy);
+    assert(createDdgi(ddgi).success);
+    const auto firstOutput = ddgi.giOutput(0);
+    const auto secondOutput = ddgi.giOutput(1);
+    const auto bytes = device->memoryStats().allocatedBytes;
+    const auto atlasBytes = ddgi.telemetry().atlasBytes;
+    for (const auto* label : {"DdgiGiOutputB", "DdgiResolveResizedView"}) {
+        proxy.failObjectCreation(label);
+        const auto failed = ddgi.resizeResolveOutput(8u, 8u);
+        assert(!failed.success && failed.diagnostics == "TEST-OBJECT-CREATE-FAILED");
+        assert(proxy.objectCreationsAfterFailure() == 0u);
+        assert(ddgi.giOutput(0) == firstOutput && ddgi.giOutput(1) == secondOutput);
+        assert(ddgi.telemetry().atlasBytes == atlasBytes);
+        assert(device->memoryStats().allocatedBytes == bytes);
+    }
+    proxy.failObjectCreation("DdgiSceneMaterials");
+    const auto emptyMaterials = renderer::DdgiSceneMaterials{}.pack();
+    const auto failedMaterial = ddgi.setSceneMaterials(emptyMaterials);
+    assert(!failedMaterial.success && failedMaterial.diagnostics == "TEST-OBJECT-CREATE-FAILED");
+    assert(device->memoryStats().allocatedBytes == bytes);
+    proxy.failObjectCreation({});
+    proxy.failBufferWrites("DdgiSceneMaterials", true);
+    const auto failedWrite = ddgi.setSceneMaterials(emptyMaterials);
+    assert(
+        !failedWrite.success && failedWrite.diagnostics == "TEST-BUFFER-UPLOAD-FAILED-AFTER-WRITE");
+    assert(device->memoryStats().allocatedBytes == bytes);
+    proxy.failBufferWrites({});
+    assert(ddgi.setSceneMaterials(emptyMaterials).success);
+    assert(ddgi.resizeResolveOutput(8u, 8u).success);
+    assert(ddgi.giOutput(0) != firstOutput && ddgi.giOutput(1) != secondOutput);
+    assert(ddgi.giOutput(0)->desc().extent.width == 8u
+        && ddgi.giOutput(1)->desc().extent.height == 8u);
+}
+
 void diagnostic_owns_first_failure()
 {
     using namespace arp;
-    core::requireSuccessfulResult(rhi::CommandValidationResult{true, "warning", 0u}, "fallback");
+    rhi::CommandValidationResult::recorded().status().requireSuccess();
     bool continued = false;
     try {
-        rhi::CommandValidationResult result{false, "original-command-failure", 0u};
-        core::requireSuccessfulResult(result, "must-not-replace-original");
+        rhi::CommandValidationResult result =
+            arp::rhi::CommandValidationResult::failure("original-command-failure", 0u);
+        result.status().requireSuccess();
         continued = true;
     } catch (const core::DiagnosticError& error) {
         // The producer result and its string have already been destroyed.
         assert(std::string_view(error.what()) == "original-command-failure");
     }
     assert(!continued);
-    bool fallbackCaught = false;
+    bool missingIdentityRejected = false;
     try {
-        core::requireSuccessfulResult(rhi::CommandValidationResult{}, "empty-producer-failure");
+        rhi::CommandValidationResult::failure("");
     } catch (const core::DiagnosticError& error) {
-        fallbackCaught = std::string_view(error.what()) == "empty-producer-failure";
+        missingIdentityRejected =
+            std::string_view(error.what()) == "RHI-RESULT-DIAGNOSTIC-ID-CONTRACT";
     }
-    assert(fallbackCaught);
+    assert(missingIdentityRejected);
 }
 
 void all_recording_entries_reject_unready_renderer()
@@ -41,12 +149,14 @@ void all_recording_entries_reject_unready_renderer()
     assert(device);
     tests::CapabilityOverrideDevice wrapper(*device, nullptr);
     renderer::DdgiRenderer ddgi(wrapper);
-    auto texture = device->createTexture({"RecordGuard",
-        {4u, 4u, 1u},
-        rhi::TextureFormat::Rgba16Float,
-        rhi::TextureUsage::Sampled | rhi::TextureUsage::Storage,
-        rhi::MemoryUsage::GpuOnly,
-        rhi::ResourceState::Undefined});
+    auto texture = device
+                       ->createTexture({"RecordGuard",
+                           {4u, 4u, 1u},
+                           rhi::TextureFormat::Rgba16Float,
+                           rhi::TextureUsage::Sampled | rhi::TextureUsage::Storage,
+                           rhi::MemoryUsage::GpuOnly,
+                           rhi::ResourceState::Undefined})
+                       .takeValue();
     assert(texture);
     renderer::DdgiPushConstants pc{};
     for (unsigned lifecycle = 0; lifecycle != 6; ++lifecycle) {
@@ -107,7 +217,7 @@ void all_recording_entries_reject_unready_renderer()
         if (lifecycle < 3)
             assert(submittedBefore == 0u);
         for (unsigned entry = 0; entry != 9; ++entry) {
-            auto encoder = device->createCommandEncoder({"DdgiRecordingGuard"});
+            auto encoder = device->createCommandEncoder({"DdgiRecordingGuard"}).takeValue();
             assert(encoder);
             render_graph::RenderContext context(*device, *encoder);
             const auto history = ddgi.currentReadIndex();
@@ -154,7 +264,7 @@ void all_recording_entries_reject_unready_renderer()
             assert(ddgi.currentReadIndex() == history);
             assert(texture->state() == rhi::ResourceState::Undefined);
             auto commands = encoder->finish();
-            assert(commands && commands->commandCount() == 0u);
+            assert(commands && commands.value()->commandCount() == 0u);
             assert(device->queue().submitCount() == submittedBefore);
         }
     }
@@ -178,8 +288,8 @@ void partial_material_write_must_not_publish_cache_success()
         std::cerr << created.diagnostics << '\n';
     assert(created.success);
     renderer::DdgiPushConstants scheduleInput{};
-    auto completionOwner = core::makeShared<core::UniquePtr<rhi::GpuFence>>(device->createFence());
-    std::shared_ptr<rhi::GpuFence> completion(completionOwner, completionOwner->get());
+    auto completionOwner = core::makeShared<arp::tests::ValidatorCompletion>();
+    auto completion = completionOwner;
     assert(completion);
     completion->signal(); // Explicit Null acceptance/completion simulation below.
     for (unsigned axis = 0u; axis != 3u; ++axis)
@@ -199,37 +309,50 @@ void partial_material_write_must_not_publish_cache_success()
     assert(ddgi.isPreparedHistory(preparedReceipt));
     assert(ddgi.telemetry().newlyExposedProbeCount == 8u);
     assert(ddgi.acceptedProbeScheduleGeneration() == 0u);
-    auto depth = device->createTexture({"Depth",
-        {4u, 4u, 1u},
-        rhi::TextureFormat::D32Float,
-        rhi::TextureUsage::Sampled | rhi::TextureUsage::RenderAttachment,
-        rhi::MemoryUsage::GpuOnly,
-        rhi::ResourceState::ShaderRead});
-    auto normal = device->createTexture({"Normal",
-        {4u, 4u, 1u},
-        rhi::TextureFormat::Rgba16Float,
-        rhi::TextureUsage::Sampled,
-        rhi::MemoryUsage::GpuOnly,
-        rhi::ResourceState::ShaderRead});
+    auto depth = device
+                     ->createTexture({"Depth",
+                         {4u, 4u, 1u},
+                         rhi::TextureFormat::D32Float,
+                         rhi::TextureUsage::Sampled | rhi::TextureUsage::RenderAttachment,
+                         rhi::MemoryUsage::GpuOnly,
+                         rhi::ResourceState::ShaderRead})
+                     .takeValue();
+    auto normal = device
+                      ->createTexture({"Normal",
+                          {4u, 4u, 1u},
+                          rhi::TextureFormat::Rgba16Float,
+                          rhi::TextureUsage::Sampled,
+                          rhi::MemoryUsage::GpuOnly,
+                          rhi::ResourceState::ShaderRead})
+                      .takeValue();
     assert(depth && normal);
-    auto original = device->createTextureView(
-        *normal, {"OriginalMaterial", rhi::TextureFormat::Rgba16Float, rhi::TextureUsage::Sampled});
-    auto replacement = device->createTextureView(*normal,
-        {"PartialReplacement", rhi::TextureFormat::Rgba16Float, rhi::TextureUsage::Sampled});
-    auto invalid = device->createTextureView(
-        *normal, {"ExpiredMaterial", rhi::TextureFormat::Rgba16Float, rhi::TextureUsage::Sampled});
-    auto sampler = device->createSampler({});
+    auto original =
+        device
+            ->createTextureView(*normal,
+                {"OriginalMaterial", rhi::TextureFormat::Rgba16Float, rhi::TextureUsage::Sampled})
+            .takeValue();
+    auto replacement =
+        device
+            ->createTextureView(*normal,
+                {"PartialReplacement", rhi::TextureFormat::Rgba16Float, rhi::TextureUsage::Sampled})
+            .takeValue();
+    auto invalid =
+        device
+            ->createTextureView(*normal,
+                {"ExpiredMaterial", rhi::TextureFormat::Rgba16Float, rhi::TextureUsage::Sampled})
+            .takeValue();
+    auto sampler = device->createSampler({}).takeValue();
     assert(original && replacement && invalid && sampler);
     ddgi.setMaterialAlbedo(0u, *original, *sampler);
     ddgi.setMaterialAlbedo(1u, *original, *sampler);
     renderer::DdgiPushConstants pc{};
     const auto record = [&] {
-        auto encoder = device->createCommandEncoder({"ResolveRetry"});
+        auto encoder = device->createCommandEncoder({"ResolveRetry"}).takeValue();
         assert(encoder);
         render_graph::RenderContext context(*device, *encoder);
         ddgi.recordResolvePass(context, *depth, *normal, pc, 0u);
         auto commands = encoder->finish();
-        assert(commands && commands->commandCount() > 0u);
+        assert(commands && commands.value()->commandCount() > 0u);
     };
     record(); // Establish the original descriptor signature and material cache.
     ddgi.setMaterialAlbedo(0u, *replacement, *sampler);
@@ -254,9 +377,9 @@ void partial_material_write_must_not_publish_cache_success()
     assert(ddgi.currentReadIndex() == 0);
     const auto initialSubmits = device->queue().submitCount();
     for (unsigned point = 0; point != 6; ++point) {
-        auto inner = device->createCommandEncoder({"RealEncoderForFailure"});
-        tests::ComputeRecordFailure commands(
-            *inner, static_cast<tests::ComputeRecordFailure::Point>(point));
+        auto inner = device->createCommandEncoder({"RealEncoderForFailure"}).takeValue();
+        tests::CommandRecordFailure commands(
+            *device, *inner, static_cast<tests::CommandRecordFailure::Point>(point));
         render_graph::RenderContext context(*device, commands);
         bool caught = false;
         try {
@@ -334,8 +457,8 @@ void input_slots_wait_for_their_actual_consumer()
                 4u)
             .success);
     const auto fence = [&] {
-        auto owner = core::makeShared<core::UniquePtr<rhi::GpuFence>>(device->createFence());
-        return std::shared_ptr<rhi::GpuFence>(owner, owner->get());
+        auto owner = core::makeShared<arp::tests::ValidatorCompletion>();
+        return owner;
     };
     auto first = fence();
     auto second = fence();
@@ -400,8 +523,8 @@ void shared_lights_wait_for_every_slot_reader()
                     4u)
                 .success);
         const auto fence = [&] {
-            auto owner = core::makeShared<core::UniquePtr<rhi::GpuFence>>(device->createFence());
-            return std::shared_ptr<rhi::GpuFence>(owner, owner->get());
+            auto owner = core::makeShared<arp::tests::ValidatorCompletion>();
+            return owner;
         };
         auto first = fence();
         auto second = fence();
@@ -494,6 +617,8 @@ void failed_shared_upload_invalidates_the_previous_cache_key()
 
 int main()
 {
+    failed_initialization_stops_and_releases_its_prefix();
+    failed_replacements_preserve_published_resources();
     diagnostic_owns_first_failure();
     all_recording_entries_reject_unready_renderer();
     partial_material_write_must_not_publish_cache_success();

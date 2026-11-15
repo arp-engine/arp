@@ -2,9 +2,9 @@
 
 #include "original_command_access_fixture.h"
 #include "rhi/backends/null/null_backend.h"
-#include "rhi/frontend/bindless_root_callback.h"
-#include "rhi/frontend/bindless_root_execution.h"
-#include "rhi/frontend/command_recording.h"
+#include "rhi/frontend/bindless/bindless_root_callback.h"
+#include "rhi/frontend/bindless/bindless_root_execution.h"
+#include "rhi/frontend/command/command_recording.h"
 #include "rhi/gpu_extensions.h"
 #include "rhi/semantics/bindless_root_program_lowering.h"
 #include "rhi/semantics/command_lowering.h"
@@ -128,8 +128,7 @@ public:
         ++invalidRootCapacity.callbackRegistrations;
         is(Contract::validateCapacityRequest(invalidRootCapacity, rootCallback),
             "RHI-ORIGINAL-LIFECYCLE-CAPACITY-REGISTRATION-BUDGET");
-        for (const auto backend :
-            {rhi::Backend::Null, rhi::Backend::Vulkan, rhi::Backend::Metal, rhi::Backend::WebGPU}) {
+        for (const auto backend : {rhi::Backend::Null, rhi::Backend::Vulkan, rhi::Backend::Metal}) {
             const auto live = Lowering::lowering(backend, 11u);
             assert(live.executionAvailable == (backend == rhi::Backend::WebGPU)
                 && live.sealedIssuerAvailable == (backend == rhi::Backend::WebGPU));
@@ -208,8 +207,7 @@ public:
         auto storageOwners = bufferStorage;
         --storageOwners.maxRetainedOwners;
         assert(Storage::validateBufferRequirements(bufferResult, 10u, storageOwners));
-        for (const auto backend :
-            {rhi::Backend::Null, rhi::Backend::Vulkan, rhi::Backend::Metal, rhi::Backend::WebGPU}) {
+        for (const auto backend : {rhi::Backend::Null, rhi::Backend::Vulkan, rhi::Backend::Metal}) {
             const auto d =
                 rhi::semantics::OriginalCommandReadbackResultStorageLowering::bufferLowering(
                     backend, 3u);
@@ -301,8 +299,7 @@ public:
         wrongLifecycle.contractVersion = 1u;
         is(RootCommand::validateOwners(88u, rootCommand, rootCommandSource, wrongLifecycle),
             "RHI-ORIGINAL-ROOT-COLD-COMMAND-LIFECYCLE");
-        for (const auto backend :
-            {rhi::Backend::Null, rhi::Backend::Vulkan, rhi::Backend::Metal, rhi::Backend::WebGPU}) {
+        for (const auto backend : {rhi::Backend::Null, rhi::Backend::Vulkan, rhi::Backend::Metal}) {
             const auto d =
                 rhi::semantics::OriginalBindlessRootColdCommandLowering::lowering(backend);
             assert(d.preparationAvailable == (backend == rhi::Backend::WebGPU)
@@ -373,8 +370,7 @@ public:
         invalidIssuer = rootIssuer;
         invalidIssuer.maxRecordingIssuers = 2u;
         assert(RootIssuer::validateIntent(invalidIssuer));
-        for (const auto backend :
-            {rhi::Backend::Null, rhi::Backend::Vulkan, rhi::Backend::Metal, rhi::Backend::WebGPU}) {
+        for (const auto backend : {rhi::Backend::Null, rhi::Backend::Vulkan, rhi::Backend::Metal}) {
             const auto d = rhi::semantics::OriginalBindlessRootIssuerLowering::lowering(backend);
             assert(d.preparationAvailable == (backend == rhi::Backend::WebGPU)
                 && !d.executionAvailable && !d.completionAvailable
@@ -403,16 +399,14 @@ public:
         --invalidCustody.maxCpuCallbackBytes;
         assert(RootCustody::validateRequirements(
             90u, rootCapacity, rootCommandSource, rootCallback, invalidCustody));
-        for (const auto backend :
-            {rhi::Backend::Null, rhi::Backend::Vulkan, rhi::Backend::Metal, rhi::Backend::WebGPU}) {
+        for (const auto backend : {rhi::Backend::Null, rhi::Backend::Vulkan, rhi::Backend::Metal}) {
             const auto d =
                 rhi::semantics::OriginalBindlessRootCallbackCustodyLowering::lowering(backend);
             assert(d.preparationAvailable == (backend == rhi::Backend::WebGPU)
                 && !d.executionAvailable
                 && bool(d.diagnostic) == (backend != rhi::Backend::WebGPU));
         }
-        for (const auto backend :
-            {rhi::Backend::Null, rhi::Backend::Vulkan, rhi::Backend::Metal, rhi::Backend::WebGPU}) {
+        for (const auto backend : {rhi::Backend::Null, rhi::Backend::Vulkan, rhi::Backend::Metal}) {
             for (const auto version : {6u, 7u, 8u, 9u}) {
                 const auto idle = Lowering::deviceIdleLowering(backend, version);
                 assert(idle.completionAvailable == (backend == rhi::Backend::Vulkan));
@@ -447,8 +441,7 @@ public:
         foreignFence = fence;
         foreignFence.maxPendingSubmissions = 0u;
         assert(Contract::validateIntent(foreignFence));
-        for (const auto backend :
-            {rhi::Backend::Null, rhi::Backend::Vulkan, rhi::Backend::Metal, rhi::Backend::WebGPU}) {
+        for (const auto backend : {rhi::Backend::Null, rhi::Backend::Vulkan, rhi::Backend::Metal}) {
             const auto d =
                 rhi::semantics::OriginalCommandNativeLifecycleLowering::lowering(backend, 6u);
             const bool native = backend == rhi::Backend::Vulkan || backend == rhi::Backend::Metal;
@@ -513,8 +506,7 @@ public:
         }
         assert(!Contract::inspectTransition(static_cast<P>(999u), E::Claim).accepted());
         assert(!Contract::inspectTransition(P::Unclaimed, static_cast<E>(999u)).accepted());
-        for (const auto backend :
-            {rhi::Backend::Null, rhi::Backend::Vulkan, rhi::Backend::Metal, rhi::Backend::WebGPU}) {
+        for (const auto backend : {rhi::Backend::Null, rhi::Backend::Vulkan, rhi::Backend::Metal}) {
             const auto decision =
                 arp::rhi::semantics::OriginalCommandNativeLifecycleLowering::lowering(backend);
             assert(!decision.sealedIssuerAvailable && !decision.executionAvailable
@@ -543,8 +535,7 @@ public:
         for (const auto old : {legacy, mixed})
             is(Contract::validateContentProfile(old, 4u),
                 "RHI-ORIGINAL-NATIVE-LIFECYCLE-COMPLETED-READ-PROFILE-UNAVAILABLE");
-        for (const auto backend :
-            {rhi::Backend::Null, rhi::Backend::Vulkan, rhi::Backend::Metal, rhi::Backend::WebGPU}) {
+        for (const auto backend : {rhi::Backend::Null, rhi::Backend::Vulkan, rhi::Backend::Metal}) {
             const auto d =
                 rhi::semantics::OriginalCommandNativeLifecycleLowering::lowering(backend, 3u);
             assert(d.contractVersion == 3u && d.diagnostic && !d.sealedIssuerAvailable

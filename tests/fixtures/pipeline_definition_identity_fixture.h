@@ -1,7 +1,7 @@
 #pragma once
 #include "../rhi_shader_package_test_helpers.h"
-#include "rhi/frontend/pipeline_definition_identity.h"
-#include "rhi/frontend/pipeline_state_copy.h"
+#include "rhi/frontend/pipeline/pipeline_definition_identity.h"
+#include "rhi/frontend/pipeline/pipeline_state_copy.h"
 
 #include <cassert>
 #include <cstdio>

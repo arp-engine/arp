@@ -4,9 +4,9 @@
 #include "rhi/backends/webgpu/webgpu_native_ordinary_recording.h"
 #include "rhi/backends/webgpu/webgpu_native_ordinary_submission.h"
 #include "rhi/backends/webgpu/webgpu_original_texture_readback_copies.h"
-#include "rhi/frontend/transfer_readback_cold_budget.h"
-#include "rhi/frontend/transfer_readback_input.h"
-#include "rhi/frontend/transfer_readback_owned_preparation.h"
+#include "rhi/frontend/transfer/transfer_readback_cold_budget.h"
+#include "rhi/frontend/transfer/transfer_readback_input.h"
+#include "rhi/frontend/transfer/transfer_readback_owned_preparation.h"
 
 #include <cstring>
 

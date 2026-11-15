@@ -16,15 +16,15 @@ from unified_io_semantic_review import ReviewDocumentError, SemanticIoReviews
 
 class UnifiedIoInventoryTests(unittest.TestCase):
     def test_plugin_compiler_audit_does_not_turn_physical_boundaries_into_io_exemptions(self):
-        host = UnifiedIoInventory.classification('src/scriptvm/plugin/plugin_host_text_reader.cpp')
+        host = UnifiedIoInventory.classification('src/script/plugin/plugin_host_text_reader.cpp')
         self.assertEqual(host[-1], 'ReviewedPartialMigration')
         self.assertIn('BlockingAdapter', host[2])
-        snapshot = UnifiedIoInventory.classification('src/scriptvm/plugin/immutable_build_input_snapshot.cpp')
-        self.assertEqual(snapshot[:2], ('scriptvm/plugin', 'M3'))
+        snapshot = UnifiedIoInventory.classification('src/script/plugin/immutable_build_input_snapshot.cpp')
+        self.assertEqual(snapshot[:2], ('script/plugin', 'M3'))
         self.assertEqual(snapshot[-1], 'ReviewedPartialMigration')
         self.assertIn('UnboundedVersionText', snapshot[2])
-        apple = UnifiedIoInventory.classification('src/scriptvm/plugin/detail/apple_clang_toolchain.h')
-        self.assertEqual(apple[:2], ('scriptvm/plugin', 'M3'))
+        apple = UnifiedIoInventory.classification('src/script/plugin/detail/apple_clang_toolchain.h')
+        self.assertEqual(apple[:2], ('script/plugin', 'M3'))
         self.assertEqual(apple[-1], 'ReviewedPartialMigration')
         self.assertIn('UnboundedQueryText', apple[2])
 
@@ -288,8 +288,6 @@ const response = await fetch(url);
                           (4, 'hydrateShaderPackageReflectionFromArtifact'),
                           (5, 'hydrateShaderPackageReflectionFromArtifact')])
         for path in ('src/renderer/shader_package_reflection.cpp',
-                     'src/renderer/postprocess/ssr_renderer.h',
-                     'src/renderer/postprocess/ssr_temporal_renderer.h',
                      'src/renderer/gi/ddgi_renderer.h',
                      'src/renderer/visibility/depth_pyramid_renderer.cpp',
                      'src/renderer/lighting/forward_plus_feature.cpp',

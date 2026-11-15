@@ -2,7 +2,7 @@
 
 #include "original_descriptor_buffer_binding_fixture.h"
 #include "original_general_descriptor_write_fixture.h"
-#include "rhi/frontend/descriptor_general_binding_validation.h"
+#include "rhi/frontend/descriptor/descriptor_general_binding_validation.h"
 #if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
 #include "rhi/backends/webgpu/webgpu_original_general_binding_lowering.h"
 #endif

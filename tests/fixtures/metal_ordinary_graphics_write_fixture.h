@@ -23,15 +23,17 @@ public:
         auto& f = pass.graphics;
         {
             core::CpuMemoryQuotaScope scope(f.quota);
-            buffer = core::shareUnique(f.device->createBuffer({"OwnedWriter",
-                sizeof(initial),
-                ResourceUsage::StorageBuffer | ResourceUsage::CopySrc
-                    | (selection == Consumer::UniformShader ? ResourceUsage::UniformBuffer
-                                                            : ResourceUsage::None),
-                MemoryUsage::CpuToGpu,
-                ResourceState::ShaderWrite}));
+            buffer = core::shareUnique(f.device
+                    ->createBuffer({"OwnedWriter",
+                        sizeof(initial),
+                        ResourceUsage::StorageBuffer | ResourceUsage::CopySrc
+                            | (selection == Consumer::UniformShader ? ResourceUsage::UniformBuffer
+                                                                    : ResourceUsage::None),
+                        MemoryUsage::CpuToGpu,
+                        ResourceState::ShaderWrite})
+                    .takeValue());
         }
-        assert(buffer && f.device->writeBuffer(*buffer, initial.data(), sizeof(initial)).success);
+        assert(buffer && f.device->writeBuffer(*buffer, initial.data(), sizeof(initial)).ok());
         assert(f.set
                 ->write({3u,
                     DescriptorType::StorageBuffer,

@@ -1,7 +1,7 @@
 #pragma once
 
 #include "core/memory/cpu_allocator.h"
-#include "rhi/frontend/command_arguments.h"
+#include "rhi/frontend/command/command_arguments.h"
 
 #include <array>
 #include <cassert>

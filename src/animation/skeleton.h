@@ -55,4 +55,13 @@ ARP_API std::pmr::vector<Mat4> buildModelPose(
 ARP_API std::pmr::vector<Mat4> buildSkinMatrices(
     const Skeleton& skeleton, const std::pmr::vector<Mat4>& modelPose);
 
+// Allocation-free variants for prepared playback buffers. Output must already
+// have exactly jointCount entries; invalid shapes leave it unchanged.
+ARP_API bool buildModelPose(const Skeleton& skeleton,
+    const std::pmr::vector<LocalTransform>& localPose,
+    std::pmr::vector<Mat4>& output);
+ARP_API bool buildSkinMatrices(const Skeleton& skeleton,
+    const std::pmr::vector<Mat4>& modelPose,
+    std::pmr::vector<Mat4>& output);
+
 } // namespace animation

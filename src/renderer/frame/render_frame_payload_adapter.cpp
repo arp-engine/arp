@@ -49,17 +49,16 @@ RenderFramePayloadAdapterResult adapterFailure(
     return result;
 }
 
-bool keyMatchesPayload(
-    const RenderFramePayloadAdapterKey& key, const CustomWorkloadPayloadRef& payload)
+bool keyMatchesPayload(const RenderFramePayloadAdapterKey& key, const OwnedRenderPayload& payload)
 {
-    return key.kind == payload.kind && sameContractName(key.contractName, payload.contractName)
-        && key.contractVersion == payload.contractVersion;
+    return key.kind == payload.kind() && sameContractName(key.contractName, payload.contractName())
+        && key.contractVersion == payload.contractVersion();
 }
 
 bool keyMatchesPayloadContractIgnoringVersion(
-    const RenderFramePayloadAdapterKey& key, const CustomWorkloadPayloadRef& payload)
+    const RenderFramePayloadAdapterKey& key, const OwnedRenderPayload& payload)
 {
-    return key.kind == payload.kind && sameContractName(key.contractName, payload.contractName);
+    return key.kind == payload.kind() && sameContractName(key.contractName, payload.contractName());
 }
 
 } // namespace
@@ -89,13 +88,16 @@ RenderFramePayloadAdapterRegistrationResult RenderFramePayloadAdapterRegistry::r
 }
 
 RenderFramePayloadAdapterResult RenderFramePayloadAdapterRegistry::adaptPayload(
-    const CustomWorkloadPayloadRef& payload) const
+    const OwnedRenderPayload& payload) const
 {
-    if (!hasText(payload.contractName)) {
+    if (!payload.valid())
+        return adapterFailure(RenderFramePayloadAdapterDiagnosticCode::PayloadValidationFailed,
+            "RENDER-ADAPTER-OWNED-PAYLOAD-REQUIRED");
+    if (!hasText(payload.contractName())) {
         return adapterFailure(RenderFramePayloadAdapterDiagnosticCode::MissingContractName,
             "RenderFramePayloadAdapterRegistry requires an explicit payload contract name.");
     }
-    if (payload.contractVersion == 0u) {
+    if (payload.contractVersion() == 0u) {
         return adapterFailure(RenderFramePayloadAdapterDiagnosticCode::MissingContractVersion,
             "RenderFramePayloadAdapterRegistry requires an explicit payload contract version.");
     }

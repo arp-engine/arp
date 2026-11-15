@@ -1,6 +1,6 @@
 #pragma once
 #include "cpu_quota_factory_fixture.h"
-#include "rhi/frontend/command_arguments.h"
+#include "rhi/frontend/command/command_arguments.h"
 
 #include <array>
 #include <cassert>

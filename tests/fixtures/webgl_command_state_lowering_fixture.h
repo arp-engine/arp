@@ -1,6 +1,6 @@
 #pragma once
 
-#include "rhi/frontend/completed_depth_read_input.h"
+#include "rhi/frontend/resource/completed_depth_read_input.h"
 #include "rhi/semantics/command_state_lowering.h"
 
 #include <cassert>
@@ -37,10 +37,11 @@ public:
                 expect(d.diagnostic, "RHI-COMPLETED-DEPTH-READ-INPUT-VERSION");
             }
             const auto geometry = Geometry::geometryInputAccessLowering(backend);
-            const bool mapping = null || backend == Backend::Vulkan;
-            const auto mode = null           ? CapabilityMode::Equivalent
-                : backend == Backend::Vulkan ? CapabilityMode::Native
-                                             : CapabilityMode::DiagnosticFailure;
+            const bool native = backend == Backend::Vulkan || backend == Backend::Metal;
+            const bool mapping = null || native;
+            const auto mode = null ? CapabilityMode::Equivalent
+                : native           ? CapabilityMode::Native
+                                   : CapabilityMode::DiagnosticFailure;
             assert(geometry.contractVersion == 1u && geometry.mode == mode
                 && geometry.validatorOnly == null && geometry.barrierMappingAvailable == mapping);
             assert(bool(geometry.diagnostic) == !mapping);
@@ -133,14 +134,17 @@ private:
             for (auto version : {1u, 2u, 3u, 4u}) {
                 const auto consumption = Consumption::lowering(backend, version);
                 const auto typed = State::typedLowering(backend, version + 1u);
+                const bool projected = webgpu
+                    || (version == 4u && (backend == Backend::Vulkan || backend == Backend::Metal));
                 assert(consumption.mode
-                        == (webgpu ? CapabilityMode::Equivalent : CapabilityMode::DiagnosticFailure)
+                        == (projected ? CapabilityMode::Equivalent
+                                      : CapabilityMode::DiagnosticFailure)
                     && consumption.validatorOnly == null
-                    && consumption.projectionAvailable == webgpu && !consumption.stateAvailable
+                    && consumption.projectionAvailable == projected && !consumption.stateAvailable
                     && !consumption.executionAvailable);
                 assert(typed.contractVersion == version + 1u && typed.mode == consumption.mode
-                    && typed.validatorOnly == null && typed.projectionAvailable == webgpu
-                    && typed.stateAvailable == webgpu && !typed.executionAvailable
+                    && typed.validatorOnly == null && typed.projectionAvailable == projected
+                    && typed.stateAvailable == projected && !typed.executionAvailable
                     && !typed.retainedReadbackStateAvailable);
                 assert(typed.diagnostic == consumption.diagnostic);
                 if (webgl)
@@ -153,10 +157,9 @@ private:
                              : Admission::Disposition::DiagnosticFailure));
             if (webgl)
                 expect(admission.diagnostic, "RHI-WEBGL1-ORIGINAL-COMMAND-UNAVAILABLE");
-            for (auto version : {1u, 2u, 3u, 4u, 5u}) {
+            for (auto version : {1u, 2u, 3u, 4u, 5u, 6u}) {
                 const auto d = State::bindlessRootLowering(backend, version);
-                const bool projection =
-                    !webgl && (version != 5u || null || backend == Backend::Vulkan);
+                const bool projection = !webgl;
                 assert(d.contractVersion == version
                     && d.mode
                         == (projection ? CapabilityMode::Equivalent
@@ -189,9 +192,10 @@ private:
                 if (webgl)
                     expect(d.diagnostic, "RHI-WEBGL1-TEXTURE-TRANSACTION-UNAVAILABLE");
             }
-            for (auto version : {0u, 6u, UINT32_MAX}) {
+            for (auto version : {0u, 7u, UINT32_MAX})
                 expect(State::bindlessRootLowering(backend, version).diagnostic,
                     "RHI-ORIGINAL-BINDLESS-STATE-VERSION");
+            for (auto version : {0u, 6u, UINT32_MAX}) {
                 expect(State::typedLowering(backend, version).diagnostic,
                     "RHI-ORIGINAL-TYPED-STATE-VERSION");
                 expect(State::textureTransactionLowering(backend, version).diagnostic,
@@ -259,9 +263,9 @@ private:
                 if (webgl)
                     expect(d.diagnostic, "RHI-WEBGL1-CONTENT-PLAN-UNAVAILABLE");
             }
-            for (auto geometry : {0u, 1u}) {
+            for (auto geometry : {0u, 1u, 2u}) {
                 const auto d = State::bindlessGraphicsContentPlanLowering(backend, geometry);
-                const bool valid = null || vulkan || ((metal || webgpu) && geometry == 0u);
+                const bool valid = !webgl;
                 assert(d.contractVersion == 9u
                     && d.mode
                         == (valid ? CapabilityMode::Equivalent : CapabilityMode::DiagnosticFailure)
@@ -279,7 +283,7 @@ private:
                 && mixed.rootAvailable == webgpu && !mixed.executionAvailable);
             if (webgl)
                 expect(mixed.diagnostic, "RHI-WEBGL1-FINITE-GRAPHICS-CONTENT-UNAVAILABLE");
-            for (auto version : {1u, 2u, 3u}) {
+            for (auto version : {1u, 2u, 3u, 4u}) {
                 const auto completed = State::bindlessCompletedReadPlanLowering(backend, version);
                 const bool validation = null || (version == 2u ? vulkan || metal : webgpu);
                 assert(completed.contractVersion == 9u
@@ -320,10 +324,10 @@ private:
             for (auto version : {0u, 1u, 5u, 7u, UINT32_MAX})
                 expect(State::finiteGraphicsContentPlanLowering(backend, version).diagnostic,
                     "RHI-FINITE-GRAPHICS-CONTENT-VERSION");
-            for (auto version : {2u, UINT32_MAX})
+            for (auto version : {3u, UINT32_MAX})
                 expect(State::bindlessGraphicsContentPlanLowering(backend, version).diagnostic,
                     "RHI-BINDLESS-GRAPHICS-CONTENT-GEOMETRY-VERSION");
-            for (auto version : {0u, 4u, UINT32_MAX})
+            for (auto version : {0u, 5u, UINT32_MAX})
                 expect(State::bindlessCompletedReadPlanLowering(backend, version).diagnostic,
                     "RHI-BINDLESS-GRAPHICS-COMPLETED-READ-VERSION");
         }

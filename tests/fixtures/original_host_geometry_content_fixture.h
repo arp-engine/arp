@@ -1,5 +1,5 @@
 #pragma once
-#include "rhi/frontend/bindless_root_initialized_shader.h"
+#include "rhi/frontend/bindless/bindless_root_initialized_shader.h"
 
 #include <cassert>
 
@@ -58,7 +58,7 @@ public:
         assert(Sources::validatePublicInputs(bufferOnly, {}));
         assert(Sources::validatePublicInputs(bufferOnly, {nullptr, 0u, &missingShader, 1u}));
         for (const auto backend :
-            {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGPU, Backend::WebGL}) {
+            {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGL}) {
             const auto lowering =
                 semantics::OriginalBindlessInitializedShaderLowering::current(backend);
             assert(!lowering.executionAvailable
@@ -131,8 +131,7 @@ public:
         d.sizeBytes = 8u;
         std::get<C::Staging::IndexContentIntent>(b.definition).shaderReadContractVersion = 1u;
         assert(C::validateDeclaration(d, 8u, b));
-        for (const auto backend :
-            {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGPU}) {
+        for (const auto backend : {Backend::Null, Backend::Vulkan, Backend::Metal}) {
             const auto execution =
                 semantics::OriginalBindlessGeometryExecutionLowering::current(backend);
             assert(execution.executionAvailable

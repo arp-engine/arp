@@ -1,6 +1,6 @@
-#include "rhi/frontend/command_transfer_validation.h"
-#include "rhi/frontend/resource_state_sequence.h"
+#include "rhi/frontend/command/command_transfer_validation.h"
 #include "rhi/semantics/command_lowering.h"
+#include "rhi/semantics/resource_state_sequence.h"
 
 #include <array>
 #include <cassert>

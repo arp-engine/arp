@@ -4,8 +4,9 @@
 #include "../fixtures/native_allocation_observation_contract_fixture.h"
 #include "../fixtures/ordinary_depth_pipeline_contract_fixture.h"
 #include "../fixtures/original_bindless_graphics_depth_content_contract_fixture.h"
-#include "rhi/frontend/bindless_graphics_execution.h"
-#include "rhi/frontend/bindless_root_fence_execution.h"
+#include "rhi/frontend/bindless/bindless_graphics_execution.h"
+#include "rhi/frontend/bindless/bindless_root_fence_execution.h"
+#include "rhi/frontend/resource/completed_depth_texture_source.h"
 #include "rhi/semantics/bindless_ordinary_depth_pipeline.h"
 #include "rhi/semantics/bindless_original_execution_lowering.h"
 
@@ -31,7 +32,9 @@ int main()
     depthDeclaration.textureViewDimension = TextureViewDimension::Texture2D;
     for (const auto backend : {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGPU}) {
         const auto declaration = DepthPipeline::lowering(backend);
-        const bool accepted = true;
+        const bool accepted = backend != Backend::WebGPU;
+        if (!accepted)
+            assert(std::string_view(declaration.diagnostic) == "RHI-WEBGPU-BINDLESS-UNSUPPORTED");
         assert(declaration.declarationAvailable == accepted
             && declaration.validatorOnly == (backend == Backend::Null)
             && !declaration.nativeClosureAvailable && !declaration.executionAvailable);
@@ -81,8 +84,8 @@ int main()
         {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGPU, Backend::WebGL}) {
         const auto decision =
             semantics::OriginalBindlessRootNativeClosureLowering::lowering(backend, 16u);
-        assert(decision.contractVersion == 16u && !decision.executionAvailable
-            && decision.validatorOnly == (backend == Backend::Null)
+        assert(decision.contractVersion == (backend == Backend::WebGPU ? 1u : 16u)
+            && !decision.executionAvailable && decision.validatorOnly == (backend == Backend::Null)
             && decision.nativeCorrespondenceAvailable
                 == (backend == Backend::Vulkan || backend == Backend::Metal)
             && bool(decision.diagnostic)

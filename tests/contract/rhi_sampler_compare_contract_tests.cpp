@@ -39,7 +39,7 @@ int main()
         desc.label = "ShadowCompareSampler";
         desc.compareOp = CompareOp::LessEqual;
 
-        auto sampler = device->createSampler(desc);
+        auto sampler = device->createSampler(desc).takeValue();
         assert(sampler);
         assert(sampler->id().isValid());
         assert(sampler->desc().compareOp == CompareOp::LessEqual);
@@ -66,7 +66,7 @@ int main()
             SamplerDesc desc;
             desc.label = "TestSampler";
             desc.compareOp = allOps[i];
-            auto sampler = device->createSampler(desc);
+            auto sampler = device->createSampler(desc).takeValue();
             assert(sampler);
             assert(sampler->desc().compareOp == allOps[i]);
         }
@@ -81,7 +81,7 @@ int main()
         SamplerDesc desc;
         desc.label = "DefaultSampler";
         // No compareOp set — should default to Never
-        auto sampler = device->createSampler(desc);
+        auto sampler = device->createSampler(desc).takeValue();
         assert(sampler);
         assert(sampler->desc().compareOp == CompareOp::Never);
         std::printf("[ok] Default sampler has compareOp == Never\n");
@@ -94,12 +94,12 @@ int main()
 
         SamplerDesc neverDesc;
         neverDesc.compareOp = CompareOp::Never;
-        auto neverSampler = device->createSampler(neverDesc);
+        auto neverSampler = device->createSampler(neverDesc).takeValue();
         assert(neverSampler);
 
         SamplerDesc leDesc;
         leDesc.compareOp = CompareOp::LessEqual;
-        auto leSampler = device->createSampler(leDesc);
+        auto leSampler = device->createSampler(leDesc).takeValue();
         assert(leSampler);
 
         // Both should succeed regardless of compareOp value

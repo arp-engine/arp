@@ -3,7 +3,7 @@
 #include "rhi/backends/metal/metal_backend_objects.h"
 #include "rhi/backends/metal/metal_device.h"
 #include "rhi/backends/metal/metal_native_runtime.h"
-#include "rhi/frontend/command_recording.h"
+#include "rhi/frontend/command/command_recording.h"
 
 namespace arp::rhi_metal {
 using namespace rhi;
@@ -57,10 +57,11 @@ std::shared_ptr<const MetalOriginalGeometryContent> MetalOriginalGeometryContent
         core::UniquePtr<GpuBuffer> object;
         {
             core::CpuMemoryQuotaScope scope(quotas.resource);
-            object = device.createBuffer(desc);
+            auto buffer = device.createBuffer(desc);
+            if (!buffer)
+                return reject("RHI-METAL-GEOMETRY-CONTENT-CREATE");
+            object = std::move(buffer).takeValue();
         }
-        if (!object)
-            return reject("RHI-METAL-GEOMETRY-CONTENT-CREATE");
         if (const auto* id = device.validateOriginalResourceRegistration(*object))
             return reject(id);
         if (!object->allocation().estimatedSizeBytes
@@ -90,7 +91,7 @@ std::shared_ptr<const MetalOriginalGeometryContent> MetalOriginalGeometryContent
         // Real shared/managed write and didModifyRange occur while the
         // object is still private. Failure publishes no initialized actor.
         const auto written = device.writeBuffer(*object, frozen.data(), frozen.size());
-        if (!written.success)
+        if (!written.ok())
             return reject("RHI-METAL-GEOMETRY-CONTENT-WRITE-FLUSH");
         object->sealWrites();
         auto lease = Lease::prepareOriginal(object,
@@ -110,10 +111,21 @@ std::shared_ptr<const MetalOriginalGeometryContent> MetalOriginalGeometryContent
                 quotas,
                 *state));
         diagnostic = result ? result->validate() : "RHI-METAL-GEOMETRY-CONTENT-ALLOCATION";
-        return diagnostic ? std::shared_ptr<const MetalOriginalGeometryContent>{} : result;
+        if (diagnostic)
+            return {};
+        result->payload_->originalGeometryContent_ = result;
+        return result;
     } catch (const std::bad_alloc&) {
         return reject("RHI-METAL-GEOMETRY-CONTENT-ALLOCATION");
     }
+}
+
+std::shared_ptr<const MetalOriginalGeometryContent> MetalOriginalGeometryContent::forPayload(
+    const std::shared_ptr<MetalRhiNativeBufferPayload>& payload) noexcept
+{
+    if (!payload)
+        return {};
+    return payload->originalGeometryContent_.lock();
 }
 
 const char* MetalOriginalGeometryContent::validateOriginal(

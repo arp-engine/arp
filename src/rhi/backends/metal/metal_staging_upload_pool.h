@@ -1,8 +1,9 @@
 #pragma once
 
 #include "core/memory/cpu_allocator.h"
-#include "rhi/frontend/completion_page_slice_allocator.h"
-#include "rhi/frontend/transfer_recorded_staging_upload.h"
+#include "rhi/frontend/memory/completion_page_slice_allocator.h"
+#include "rhi/frontend/memory/memory_upload_staging_budget.h"
+#include "rhi/frontend/transfer/transfer_recorded_staging_upload.h"
 
 #include <atomic>
 #include <cstdint>
@@ -19,13 +20,13 @@ struct MetalRhiStagingUploadPoolDesc {
     std::uint32_t maxPageCount = 0u;
     std::uint64_t alignmentBytes = 256;
     bool preferSharedMemory = true;
+    rhi::semantics::UploadStagingMetadataBudget metadata;
 };
 
 struct MetalRhiStagingUploadRequest {
     std::pmr::string label;
     std::uint64_t sizeBytes = 0;
     std::uint64_t alignmentBytes = 256;
-    std::uint64_t frameSerial = 0;
 };
 
 struct MetalRhiStagingUploadSlice {
@@ -39,6 +40,7 @@ struct MetalRhiStagingUploadSlice {
     std::uint32_t pageIndex = 0;
     bool nativeHandleExposedToUpperLayer = false;
     std::shared_ptr<void> payload;
+    const char* storageDiagnostic = nullptr;
 };
 
 struct MetalRhiStagingUploadPoolStats {
@@ -75,27 +77,14 @@ bool prepareMetalRhiNativeStagingBufferForGpu(const std::shared_ptr<void>& paylo
 
 class MetalRhiStagingUploadPool {
 public:
-    /// Construct with an explicit CPU memory resource. When omitted, the
-    /// process-wide default resource is used. Threaded through to the pmr
-    /// members so a backend can bind a per-instance intent/budget (e.g.
-    /// RhiHostStaging) instead of silently falling back to the global
-    /// default.
-    explicit MetalRhiStagingUploadPool(MetalRhiStagingUploadPoolDesc desc,
-        std::pmr::memory_resource* memoryResource = &core::defaultCpuMemoryResource());
+    explicit MetalRhiStagingUploadPool(MetalRhiStagingUploadPoolDesc desc);
 
     MetalRhiStagingUploadSlice allocate(const MetalRhiStagingUploadRequest& request);
-    std::uint64_t beginSubmission();
-    // Legacy telemetry only; never completion authority. Exact reservation
-    // tokens belong to the original command, not this public counter.
-    std::shared_ptr<std::atomic<std::uint64_t>> completedSubmissionSerial() const;
     // Retry telemetry only. Even a forged epoch never authorizes storage reuse.
     // The native handler publishes after resolving its exact reservations.
     std::shared_ptr<std::atomic<std::uint64_t>> completedSubmissionEpoch() const;
-    bool rollback(const MetalRhiStagingUploadSlice& slice);
     bool cancel(const MetalRhiStagingUploadSlice& slice);
     bool cancel(const rhi::RecordedStagingUploadSlice& slice);
-    // Legacy serial retirement has no original command proof and always rejects.
-    void retireCompletedFrames(std::uint64_t completedFrameSerial);
     bool enlist(
         rhi::RecordedStagingUploadJournal& journal, const rhi::RecordedStagingUploadSlice& slice);
     MetalRhiStagingUploadPoolStats stats() const;
@@ -111,13 +100,13 @@ private:
     MetalRhiStagingUploadPoolStats buildStats() const;
 
     MetalRhiStagingUploadPoolDesc desc_;
-    std::pmr::memory_resource* memoryResource_;
+    std::shared_ptr<core::CpuMemoryQuota> metadataQuota_;
+    const char* metadataDiagnostic_ = nullptr;
     mutable core::CompletionPageSliceAllocator slices_;
     core::pmr::Vector<Page> pages_;
     std::pmr::string lastDiagnostics_;
-    std::shared_ptr<std::atomic<std::uint64_t>> completedSubmissionSerial_;
     std::shared_ptr<std::atomic<std::uint64_t>> completedSubmissionEpoch_;
-    core::MonotonicIdSequence submissionIdentities_;
+    std::uint32_t metadataRejections_ = 0u;
 };
 
 } // namespace arp::rhi_metal

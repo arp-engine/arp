@@ -9,7 +9,7 @@
 
 namespace {
 using namespace arp;
-using namespace arp::scriptvm;
+using namespace arp::script;
 using Transaction = scene::Scene::IdentityRestoration;
 using Oid = scene::GameObjectId;
 using Cid = scene::ComponentId;

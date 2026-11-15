@@ -93,9 +93,12 @@ public:
         for (std::uint32_t i = 0u; i < capacity; ++i) {
             if (entries_[i].users)
                 continue;
-            if (available == VulkanRhiRenderPassCache::uncached)
+            if (available == VulkanRhiRenderPassCache::uncached
+                || !entries_[i].resources.framebuffer)
                 available = i;
-            if (!entries_[i].resources.framebuffer) {
+            // An expired image owner can never produce another cache hit.
+            // Reuse that slot before retaining more dead owner control blocks.
+            if (entries_[i].resources.framebuffer && !entries_[i].key.valid()) {
                 available = i;
                 break;
             }
@@ -110,13 +113,32 @@ public:
         resources.framebufferCacheSlot = available;
     }
 
-    bool release(std::uint32_t slot, VkFramebuffer framebuffer) noexcept
+    template <class Destroy>
+    bool release(std::uint32_t slot, VkFramebuffer framebuffer, Destroy&& destroy) noexcept
     {
         if (slot >= capacity || !entries_[slot].users
             || entries_[slot].resources.framebuffer != framebuffer)
             return false;
-        --entries_[slot].users;
+        auto& entry = entries_[slot];
+        if (!--entry.users && !entry.key.valid()) {
+            destroy(entry.resources);
+            entry.key = {};
+        }
         return true;
+    }
+
+    template <class Destroy> void retireImage(VkImage image, Destroy&& destroy) noexcept
+    {
+        for (auto& entry : entries_) {
+            if (entry.users)
+                continue;
+            for (std::uint32_t i = 0u; i < entry.key.count; ++i)
+                if (entry.key.attachments[i].image == image) {
+                    destroy(entry.resources);
+                    entry.key = {};
+                    break;
+                }
+        }
     }
 
     template <class Destroy> void clearIdle(Destroy&& destroy) noexcept

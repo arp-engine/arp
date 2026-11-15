@@ -153,7 +153,7 @@ template <class Data, bool Hdr> int runMetalGraphicsGiFixture(int argc, char** a
             auto desc = test::MetalPublicGraphicsFixture::deviceDesc();
             desc.memoryBudgetBytes = 64u * 1024u * 1024u;
             desc.enableBindlessGraphicsImages = true;
-            auto device = rhi_metal::createMetalRhiDevice(desc);
+            auto device = rhi_metal::createMetalRhiDevice(desc).takeValue();
             assert(device);
             test::MetalOriginalBindlessGraphicsContentFixture observer;
             observer.execute = true;

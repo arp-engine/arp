@@ -1,5 +1,6 @@
 add_executable(arp_allocator_backing_tests tests/contract/allocator_backing_tests.cpp)
 target_link_libraries(arp_allocator_backing_tests PRIVATE arp_rhi arp_rhi_semantics)
+target_link_libraries(arp_allocator_backing_tests PRIVATE arp_rhi_null)
 target_compile_options(arp_allocator_backing_tests PRIVATE -UNDEBUG)
 arp_add_mingw_static_runtime(arp_allocator_backing_tests)
 add_test(NAME arp_allocator_backing_contract COMMAND arp_allocator_backing_tests)

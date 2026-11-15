@@ -1,11 +1,13 @@
 #pragma once
+
 #include "core/ownership/mutation_journal.h"
 #include "rhi/backends/vulkan/vulkan_allocator.h"
 #include "rhi/backends/vulkan/vulkan_native_resources.h"
 #include "rhi/backends/vulkan/vulkan_resource_registry.h"
-#include "rhi/frontend/bindless_graphics_pass_preparation.h"
-#include "rhi/frontend/original_texture_upload_device.h"
-#include "rhi/frontend/transfer_upload_recording_validation.h"
+#include "rhi/frontend/bindless/bindless_graphics_pass_preparation.h"
+#include "rhi/frontend/diagnostics/telemetry_direct_objects.h"
+#include "rhi/frontend/transfer/original_texture_upload_device.h"
+#include "rhi/frontend/transfer/transfer_upload_recording_validation.h"
 #include "rhi/gpu_device.h"
 #include "rhi/semantics/native_backend_capabilities.h"
 
@@ -14,6 +16,7 @@
 
 namespace arp::rhi {
 class OriginalCommandStreamProgram;
+class VertexInputConsumptionContract;
 struct OriginalRenderPassPreparationRequest;
 } // namespace arp::rhi
 
@@ -105,6 +108,13 @@ std::shared_ptr<VulkanRhiNativeResourcePayload> vulkanRhiNativePayload(
 arp::core::UniquePtr<rhi::PipelineLayout> createVulkanRhiPipelineLayout(
     const rhi::PipelineLayoutDesc& desc, rhi::semantics::DirectObjectBudgetLease budgetLease = {});
 
+// Ordinary consumption checks the current logical access and the exact
+// recording journal; descriptor shape/revision validation remains shared.
+rhi::ValidationResult validateVulkanDescriptorConsumption(
+    const rhi::DescriptorSet&, const core::MutationJournal*, const char*&);
+rhi::ValidationResult validateVulkanDescriptorConsumption(
+    const rhi::DescriptorTable&, const core::MutationJournal*, const char*&);
+
 rhi::PipelineValidationReport validateVulkanRhiRenderPipeline(const rhi::RenderPipelineDesc& desc);
 
 rhi::PipelineValidationReport validateVulkanRhiComputePipeline(
@@ -116,11 +126,10 @@ rhi::PipelineValidationReport validateVulkanRhiAuthorizedBindlessComputePipeline
 rhi::PipelineValidationReport validateVulkanRhiAuthorizedBindlessRenderPipeline(
     const rhi::RenderPipelineDesc& desc);
 
-arp::core::UniquePtr<rhi::RenderPipeline> createVulkanRhiRenderPipeline(
+rhi::Result<core::UniquePtr<rhi::RenderPipeline>> createVulkanRhiRenderPipeline(
     const rhi::RenderPipelineDesc& desc,
-    std::shared_ptr<VulkanRhiNativeResourcePayload> nativePayload = {},
-    std::shared_ptr<const rhi::BindlessAuthorization> authorization = {},
-    arp::core::UniquePtr<rhi::PipelineLayout> ownedLayout = {});
+    VulkanRhiNativeResourceAllocator& allocator,
+    std::shared_ptr<void> budgetLease = {});
 
 arp::core::UniquePtr<rhi::RenderPipeline> createVulkanRhiAuthorizedBindlessRenderPipeline(
     const rhi::RenderPipelineDesc& desc,
@@ -131,22 +140,16 @@ arp::core::UniquePtr<rhi::RenderPipeline> createVulkanRhiAuthorizedBindlessRende
 const rhi::OriginalBindlessGraphicsPassContract::PipelineState*
 vulkanRhiBindlessGraphicsPassPipelineState(const rhi::RenderPipeline&) noexcept;
 
-// Factory-captured ordinary pipeline facts, independent of canonical bindless
-// authorization. No borrowed definition/package/layout is retained here.
-struct VulkanRhiRetainedGraphicsPipelineState {
-    bool fullscreenColor = false;
-    rhi::TextureFormat color = rhi::TextureFormat::Unknown;
-    rhi::ShaderStage stages = rhi::ShaderStage::None;
-};
+const char* vulkanRhiRenderPassPipelineDiagnostic(const rhi::RenderPipeline&,
+    const rhi::RenderPassDesc&,
+    std::uint32_t subpassIndex,
+    std::shared_ptr<const core::pmr::Vector<rhi::VertexBufferLayoutDesc>>& vertexBuffers,
+    std::shared_ptr<const rhi::VertexInputConsumptionContract>&) noexcept;
 
-const VulkanRhiRetainedGraphicsPipelineState* vulkanRhiRetainedGraphicsPipelineState(
-    const rhi::RenderPipeline&) noexcept;
-
-arp::core::UniquePtr<rhi::ComputePipeline> createVulkanRhiComputePipeline(
+rhi::Result<core::UniquePtr<rhi::ComputePipeline>> createVulkanRhiComputePipeline(
     const rhi::ComputePipelineDesc& desc,
-    std::shared_ptr<VulkanRhiNativeResourcePayload> nativePayload = {},
-    std::shared_ptr<const rhi::BindlessAuthorization> authorization = {},
-    arp::core::UniquePtr<rhi::PipelineLayout> ownedLayout = {});
+    VulkanRhiNativeResourceAllocator& allocator,
+    std::shared_ptr<void> budgetLease = {});
 
 arp::core::UniquePtr<rhi::ComputePipeline> createVulkanRhiAuthorizedBindlessComputePipeline(
     const rhi::ComputePipelineDesc& desc,
@@ -160,7 +163,7 @@ std::shared_ptr<VulkanRhiNativeResourcePayload> vulkanRhiNativePayload(
 std::shared_ptr<VulkanRhiNativeResourcePayload> vulkanRhiNativePayload(
     const rhi::ComputePipeline& pipeline);
 
-arp::core::UniquePtr<rhi::DescriptorArena> createVulkanRhiDescriptorArena(
+rhi::Result<arp::core::UniquePtr<rhi::DescriptorArena>> createVulkanRhiDescriptorArena(
     const rhi::DescriptorArenaDesc& desc,
     VulkanRhiNativeResourceAllocator nativeResources,
     std::shared_ptr<VulkanRhiResourceRegistry> resourceRegistry,
@@ -185,7 +188,7 @@ const char* validateVulkanOriginalDescriptorLossSource(const rhi::DescriptorSet&
     const std::shared_ptr<VulkanRhiRuntime>&,
     const std::shared_ptr<VulkanRhiResourceRegistry>&) noexcept;
 
-arp::core::UniquePtr<rhi::CommandEncoder> createVulkanRhiCommandEncoder(
+::arp::rhi::Result<core::UniquePtr<::arp::rhi::CommandEncoder>> createVulkanRhiCommandEncoder(
     VulkanRhiNativeResourceAllocator nativeResources,
     std::shared_ptr<VulkanRhiResourceRegistry> resourceRegistry,
     VulkanRhiStagingUploadPool* stagingUploadPool,
@@ -241,22 +244,17 @@ core::UniquePtr<rhi::CommandEncoder> createVulkanRhiCommandEncoderWithColdTextur
     const std::shared_ptr<core::CpuMemoryQuota>& = {},
     core::pmr::Vector<std::shared_ptr<const rhi::OriginalTextureUploadPublication>>* = nullptr);
 
-arp::core::UniquePtr<rhi::SecondaryCommandEncoder> createVulkanRhiSecondaryCommandEncoder(
-    const rhi::SecondaryCommandEncoderDesc& desc);
+rhi::SubmitResult submitVulkanRhiCommandBuffer(const rhi::CommandBuffer& commandBuffer);
 
-arp::core::UniquePtr<rhi::RenderBundleEncoder> createVulkanRhiRenderBundleEncoder(
-    const rhi::RenderBundleDesc& desc);
-
-rhi::QueueSubmitResult submitVulkanRhiCommandBuffer(const rhi::CommandBuffer& commandBuffer);
-
-rhi::QueueSubmitResult submitVulkanRhiCommandBuffer(
+rhi::SubmitResult submitVulkanRhiCommandBuffer(
     const rhi::CommandBuffer& commandBuffer, const VulkanRhiTimelineSubmitInfo& timeline);
 
 std::shared_ptr<VulkanRhiNativeCommandPayload> vulkanRhiCommandPayload(
     const rhi::CommandBuffer& commandBuffer);
 std::shared_ptr<VulkanRhiNativeCommandPayload> vulkanRhiCommandPayload(rhi::CommandEncoder&);
 
-arp::core::UniquePtr<rhi::Swapchain> createVulkanRhiSwapchain(const rhi::SwapchainDesc& desc,
+rhi::Result<arp::core::UniquePtr<rhi::Swapchain>> createVulkanRhiSwapchain(
+    const rhi::SwapchainDesc& desc,
     VulkanRhiNativeResourceAllocator nativeResources,
     std::shared_ptr<VulkanRhiResourceRegistry> resourceRegistry);
 

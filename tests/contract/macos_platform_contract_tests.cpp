@@ -1,5 +1,6 @@
 #include "platform/render_system.h"
 #include "platform/window.h"
+#include "rhi/frontend/memory/memory_physical_budget_ledger.h"
 #include "rhi/gpu_device.h"
 
 #include <cassert>

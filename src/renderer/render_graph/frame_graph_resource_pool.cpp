@@ -6,6 +6,7 @@
 #include "core/memory/cpu_allocator.h"
 #include "core/ownership/bounded_retainer.h"
 #include "renderer/render_graph/render_graph.h"
+#include "rhi/frontend/memory/allocation_lifetime.h"
 
 #include <algorithm>
 #include <iostream>
@@ -43,11 +44,12 @@ bool layoutsMatch(
 
 struct FrameGraphResourcePool::AllocationAccountingState {
     AllocationAccountingState(const rhi::semantics::FrameGraphPoolAllocationBudget& budget,
-        rhi::OriginalDeviceLifetime::Ticket device,
+        rhi::OriginalDeviceLifetimeTicket device,
+        rhi::OriginalAllocationAccountingDomain domain,
         rhi::Backend backend,
         std::shared_ptr<core::CpuMemoryQuota> quota) noexcept
-        : budget(budget), device(std::move(device)), backend(backend), quota(std::move(quota)),
-          textures(budget.maxTextures), buffers(budget.maxBuffers),
+        : budget(budget), device(std::move(device)), domain(std::move(domain)), backend(backend),
+          quota(std::move(quota)), textures(budget.maxTextures), buffers(budget.maxBuffers),
           textureBytes(budget.maxLogicalTextureBytes), bufferBytes(budget.maxLogicalBufferBytes),
           heapLeases(budget.heapLeases.maxHeapLeases),
           heapBytes(budget.heapLeases.maxLogicalHeapReservationBytes)
@@ -69,7 +71,8 @@ struct FrameGraphResourcePool::AllocationAccountingState {
     }
 
     const rhi::semantics::FrameGraphPoolAllocationBudget budget;
-    const rhi::OriginalDeviceLifetime::Ticket device;
+    const rhi::OriginalDeviceLifetimeTicket device;
+    const rhi::OriginalAllocationAccountingDomain domain;
     const rhi::Backend backend;
     const std::shared_ptr<core::CpuMemoryQuota> quota;
     core::AtomicCapacityBudget textures, buffers, textureBytes, bufferBytes, heapLeases, heapBytes;
@@ -78,12 +81,11 @@ struct FrameGraphResourcePool::AllocationAccountingState {
 };
 
 struct FrameGraphResourcePool::AllocationReceipt final : rhi::OriginalPoolAllocationReceipt {
-    AllocationReceipt(ConstructionKey key,
+    AllocationReceipt(rhi::OriginalAllocationAccountingRegistration registration,
         const std::shared_ptr<AllocationAccountingState>& state,
-        rhi::OriginalResourceRegistrationTicket registration,
         rhi::OriginalRegisteredResourceKind kind,
         std::uint64_t bytes)
-        : OriginalPoolAllocationReceipt(key, std::move(registration), state.get()),
+        : OriginalPoolAllocationReceipt(std::move(registration)),
           count(std::shared_ptr<core::AtomicCapacityBudget>(state, state->budgets(kind).first), 1u),
           logicalBytes(
               std::shared_ptr<core::AtomicCapacityBudget>(state, state->budgets(kind).second),
@@ -97,64 +99,70 @@ struct FrameGraphResourcePool::AllocationReceipt final : rhi::OriginalPoolAlloca
     AllocationPartitions::Identity partitionIdentity;
 };
 
-const char* FrameGraphResourcePool::prepareAllocationAccounting(
+rhi::Status FrameGraphResourcePool::prepareAllocationAccounting(
     const rhi::semantics::FrameGraphPoolAllocationBudget& budget,
     std::shared_ptr<core::CpuMemoryQuota> quota)
 {
     if (allocationAccounting_) {
         if (allocationAccounting_->partitions)
             if (const auto* id = allocationAccounting_->partitions->threadDiagnostic())
-                return id;
+                return rhi::Status::failure(id);
         if (const auto* id = allocationAccounting_->device.diagnostic())
-            return id;
+            return rhi::Status::failure(id);
         if (allocationAccounting_->partitions) {
             const auto snapshot = allocationAccounting_->partitions->snapshot();
             if (snapshot.diagnostic)
-                return snapshot.diagnostic;
+                return rhi::Status::failure(snapshot.diagnostic);
             if (snapshot.liveOwners > 1u)
-                return "RG-POOL-ALLOCATION-BUSY";
+                return rhi::Status::failure("RG-POOL-ALLOCATION-BUSY");
         }
     }
     using Contract = rhi::semantics::FrameGraphPoolAllocationContract;
     if (const auto* id = Contract::validateIntent(budget))
-        return id;
+        return rhi::Status::failure(id);
     if (graphOwners_.used())
-        return "RG-POOL-ALLOCATION-GRAPH-ACTIVE";
+        return rhi::Status::failure("RG-POOL-ALLOCATION-GRAPH-ACTIVE");
     if (budget.graphOwners.requested())
         if (const auto* id =
                 rhi::semantics::FrameGraphOwnedResourcesContract::lowering(device_.backend())
                     .diagnostic)
-            return id;
+            return rhi::Status::failure(id);
     if (budget.heapLeases.requested()) {
         if (const auto* id =
                 Contract::heapLowering(device_.backend(), budget.heapLeases).diagnostic)
-            return id;
+            return rhi::Status::failure(id);
         if (const auto* id = device_.originalPoolHeapAllocationRegistrationDiagnostic())
-            return id;
+            return rhi::Status::failure(id);
     }
     if (const auto* id = Contract::lowering(device_.backend()).diagnostic)
-        return id;
+        return rhi::Status::failure(id);
     if (!quota || quota->limitBytes() != budget.maxCpuMetadataBytes)
-        return "RG-POOL-ALLOCATION-QUOTA";
+        return rhi::Status::failure("RG-POOL-ALLOCATION-QUOTA");
     if (device_.overlapsOriginalDeviceCpuOwner(quota)
         || overlapsRetirementMetadataQuota(quota, false))
-        return "RG-POOL-ALLOCATION-QUOTA-DOMAIN";
+        return rhi::Status::failure("RG-POOL-ALLOCATION-QUOTA-DOMAIN");
     if (const auto* id = device_.originalPoolAllocationRegistrationDiagnostic())
-        return id;
+        return rhi::Status::failure(id);
     if (allocationAccounting_
         && (allocationAccounting_->textures.used() || allocationAccounting_->buffers.used()
             || allocationAccounting_->heapLeases.used()))
-        return "RG-POOL-ALLOCATION-BUSY";
+        return rhi::Status::failure("RG-POOL-ALLOCATION-BUSY");
     if (!allocationAccounting_ && (missCount_ || bufferMissCount_))
-        return "RG-POOL-ALLOCATION-PRIOR-ACQUIRE";
+        return rhi::Status::failure("RG-POOL-ALLOCATION-PRIOR-ACQUIRE");
     if (poolSize_ || bufferPoolSize_ || pendingRecycleCount_ || pendingBufferRecycleCount_
         || cachedAliasedResourceCount_ || pendingAliasedResourceCount_
         || !cachedAliasedGroups_.empty() || !pendingAliasedGroups_.empty())
-        return "RG-POOL-ALLOCATION-NONEMPTY";
+        return rhi::Status::failure("RG-POOL-ALLOCATION-NONEMPTY");
     try {
         core::CpuMemoryQuotaScope scope(quota);
-        auto replacement = core::makeShared<AllocationAccountingState>(
-            budget, device_.originalDeviceLifetimeTicket(), device_.backend(), quota);
+        auto domain = device_.createOriginalAllocationAccountingDomain();
+        if (!domain)
+            return domain.status();
+        auto replacement = core::makeShared<AllocationAccountingState>(budget,
+            device_.originalDeviceLifetimeTicket(),
+            std::move(domain).takeValue(),
+            device_.backend(),
+            quota);
         if (budget.partitions.requested()) {
             const char* diagnostic = nullptr;
             auto ledger = AllocationPartitions::prepareCold(budget.partitions.capacity,
@@ -163,25 +171,25 @@ const char* FrameGraphResourcePool::prepareAllocationAccounting(
                 quota,
                 diagnostic);
             if (!ledger)
-                return diagnostic;
+                return rhi::Status::failure(diagnostic);
             core::CpuAllocationFootprint footprint(quota);
             footprint.add(replacement.get());
             if (const auto* id = footprint.diagnostic())
-                return id;
+                return rhi::Status::failure(id);
             rhi::semantics::FrameGraphRetirementCounters fixed;
             if (!core::MemoryBudgetLedger::canAdd(
                     footprint.bytes(), ledger->retainedStorageBytes()))
-                return "RG-POOL-PARTITION-CPU-OVERFLOW";
+                return rhi::Status::failure("RG-POOL-PARTITION-CPU-OVERFLOW");
             fixed.cpuMetadataBytes = footprint.bytes() + ledger->retainedStorageBytes();
             replacement->partitions.emplace(std::move(*ledger));
             replacement->fixedStorage = replacement->partitions->reserve(fixed, 1u, diagnostic);
             if (!replacement->fixedStorage)
-                return diagnostic;
+                return rhi::Status::failure(diagnostic);
         }
         allocationAccounting_ = std::move(replacement);
-        return nullptr;
+        return rhi::Status::success();
     } catch (const std::bad_alloc&) {
-        return "RG-POOL-ALLOCATION-ALLOCATION";
+        return rhi::Status::failure("RG-POOL-ALLOCATION-ALLOCATION");
     }
 }
 
@@ -316,10 +324,13 @@ void FrameGraphResourcePool::bindAllocationReceipt(T& resource, AllocationPartit
                 device_.backend(), resource.desc());
     }();
     core::CpuMemoryQuotaScope scope(allocationAccounting_->quota);
+    auto registration =
+        device_.registerOriginalAllocationAccounting(resource, allocationAccounting_->domain);
+    if (!registration)
+        throw core::DiagnosticError(registration.status().diagnosticId());
     const auto makeReceipt = [&](auto&& factory) {
-        return factory(rhi::OriginalPoolAllocationReceipt::ConstructionKey{},
+        return factory(std::move(registration).takeValue(),
             allocationAccounting_,
-            resource.originalResourceRegistration(),
             rhi::OriginalRegisteredResourceTraits<T>::kind,
             bytes);
     };
@@ -344,8 +355,8 @@ void FrameGraphResourcePool::bindAllocationReceipt(T& resource, AllocationPartit
         if (diagnostic)
             throw core::DiagnosticError(diagnostic);
     }
-    if (const auto* id = device_.bindOriginalPoolAllocationReceipt(resource, receipt))
-        throw core::DiagnosticError(id);
+    if (const auto status = device_.bindOriginalPoolAllocationReceipt(resource, receipt); !status)
+        throw core::DiagnosticError(status.diagnosticId());
     if (partitions) {
         if (const auto* id = partitions->transfer(lease, 1u, 0u))
             throw core::DiagnosticError(id);
@@ -354,43 +365,44 @@ void FrameGraphResourcePool::bindAllocationReceipt(T& resource, AllocationPartit
 }
 
 template <class T>
-const char* FrameGraphResourcePool::validateAllocationReceipt(const T& resource) const noexcept
+rhi::Status FrameGraphResourcePool::validateAllocationReceipt(const T& resource) const noexcept
 {
     if (!allocationAccounting_)
-        return "RG-POOL-ALLOCATION-SOURCE";
+        return rhi::Status::failure("RG-POOL-ALLOCATION-SOURCE");
     if (const auto* id = allocationAccounting_->device.diagnostic())
-        return id;
-    const char* diagnostic = nullptr;
-    const auto* receipt = device_.originalPoolAllocationReceipt(resource, diagnostic);
-    if (diagnostic)
-        return diagnostic;
-    return receipt && receipt->pool_ == allocationAccounting_.get()
-        ? nullptr
-        : "RG-POOL-ALLOCATION-FOREIGN-POOL";
+        return rhi::Status::failure(id);
+    const auto receipt = device_.originalPoolAllocationReceipt(resource);
+    if (!receipt)
+        return receipt.status();
+    return receipt.value()->belongsToAccountingDomain(allocationAccounting_->domain)
+        ? rhi::Status::success()
+        : rhi::Status::failure("RG-POOL-ALLOCATION-FOREIGN-POOL");
 }
 
 template <class T>
-const char* FrameGraphResourcePool::validateGraphAllocationReceipt(const T& resource) const noexcept
+rhi::Status FrameGraphResourcePool::validateGraphAllocationReceipt(const T& resource) const noexcept
 {
-    if (const auto* id = validateAllocationReceipt(resource))
-        return id;
-    const char* diagnostic = nullptr;
-    const auto* base = device_.originalPoolAllocationReceipt(resource, diagnostic);
-    if (diagnostic)
-        return diagnostic;
+    if (const auto status = validateAllocationReceipt(resource); !status)
+        return status;
+    const auto base = device_.originalPoolAllocationReceipt(resource);
+    if (!base)
+        return base.status();
     // The exact original pool identity was checked above; only this pool's
     // private factory can publish receipts carrying that state pointer.
-    const auto* receipt = static_cast<const AllocationReceipt*>(base);
-    return allocationAccounting_->partitions->validatePartition(receipt->partitionIdentity, 0u);
+    const auto* receipt = static_cast<const AllocationReceipt*>(base.value());
+    if (const auto* id =
+            allocationAccounting_->partitions->validatePartition(receipt->partitionIdentity, 0u))
+        return rhi::Status::failure(id);
+    return rhi::Status::success();
 }
 
-const char* FrameGraphResourcePool::validateAllocationAccounting(
+rhi::Status FrameGraphResourcePool::validateAllocationAccounting(
     const rhi::GpuBuffer& resource) const noexcept
 {
     return validateAllocationReceipt(resource);
 }
 
-const char* FrameGraphResourcePool::validateAllocationAccounting(
+rhi::Status FrameGraphResourcePool::validateAllocationAccounting(
     const rhi::GpuTexture& resource) const noexcept
 {
     return validateAllocationReceipt(resource);
@@ -402,7 +414,7 @@ void FrameGraphResourcePool::rejectUnjoinedAllocationReturn(bool charged) const
         throw core::DiagnosticError("RG-POOL-ALLOCATION-RETURN-UNAVAILABLE");
 }
 
-const char* FrameGraphResourcePool::validateAllocationAccounting(
+rhi::Status FrameGraphResourcePool::validateAllocationAccounting(
     const rhi::GpuMemoryHeap& heap) const noexcept
 {
     return validateAllocationReceipt(heap);
@@ -414,9 +426,10 @@ core::UniquePtr<rhi::GpuMemoryHeap> FrameGraphResourcePool::acquireMemoryHeap(
     if (!allocationAccounting_ || !allocationAccounting_->budget.heapLeases.requested())
         throw core::DiagnosticError("RG-POOL-HEAP-OPT-IN");
     auto lease = preflightAllocation(rhi::OriginalRegisteredResourceKind::MemoryHeap, sizeBytes);
-    auto heap = device_.createMemoryHeap(sizeBytes, alignmentBytes, usage);
-    if (!heap)
+    auto creation = device_.createMemoryHeap(sizeBytes, alignmentBytes, usage);
+    if (!creation)
         throw core::DiagnosticError("RG-POOL-HEAP-FACTORY-FAILED");
+    auto heap = std::move(creation).takeValue();
     bindAllocationReceipt(*heap, lease);
     return heap;
 }
@@ -460,13 +473,13 @@ struct FrameGraphResourcePool::RetirementFrameStorage {
 
 struct FrameGraphResourcePool::RetirementMetadataState {
     RetirementMetadataState(RetirementMetadataSlots slots,
-        rhi::OriginalDeviceLifetime::Ticket device,
+        rhi::OriginalDeviceLifetimeTicket device,
         std::shared_ptr<core::CpuMemoryQuota> quota) noexcept
         : slots(std::move(slots)), device(std::move(device)), quota(std::move(quota))
     {}
 
     RetirementMetadataSlots slots;
-    const rhi::OriginalDeviceLifetime::Ticket device;
+    const rhi::OriginalDeviceLifetimeTicket device;
     const std::shared_ptr<core::CpuMemoryQuota> quota;
     std::shared_ptr<RetirementFrameStorage> storage;
 };
@@ -723,58 +736,58 @@ core::BoundedRetainer<void>* FrameGraphResourcePool::pinRetirementFrameReference
     return &token.pinnedBundle_->references;
 }
 
-const char* FrameGraphResourcePool::adoptRetirementFrameOwners(RetirementMetadataReservation& token,
+rhi::Status FrameGraphResourcePool::adoptRetirementFrameOwners(RetirementMetadataReservation& token,
     FrameGraph& graph,
     const std::shared_ptr<const void>& source)
 {
     if (const auto* id = validateGraphAllocationDevice(graph.device_))
-        return id;
+        return rhi::Status::failure(id);
     if (const auto* id = validateRetirementMetadata(token))
-        return id;
+        return rhi::Status::failure(id);
     if (const auto* id = token.frameStorageDiagnostic())
-        return id;
+        return rhi::Status::failure(id);
     const bool mixed = graph.mixedResourceOwnersEnabled();
     const bool materialize = graph.transientResourceOwnersEnabled();
     if (const auto* id = graph.sharedImportSourceDiagnostic())
-        return id;
+        return rhi::Status::failure(id);
     std::size_t textures = 0u, buffers = 0u, references = 0u;
     for (const auto& record : graph.textures_) {
         if (mixed && record.textureRef) {
             if (record.texture || record.bundleTexture || !record.imported || record.placed)
-                return "RG-OWNED-RESOURCES-OWNER-UNAVAILABLE";
+                return rhi::Status::failure("RG-OWNED-RESOURCES-OWNER-UNAVAILABLE");
             ++references;
             continue;
         }
         if (record.textureRef || record.bundleTexture || record.imported || record.placed)
-            return "RG-OWNED-RESOURCES-OWNER-UNAVAILABLE";
+            return rhi::Status::failure("RG-OWNED-RESOURCES-OWNER-UNAVAILABLE");
         if (record.texture) {
-            if (const auto* id = validateGraphAllocationReceipt(*record.texture))
-                return id;
+            if (const auto status = validateGraphAllocationReceipt(*record.texture); !status)
+                return status;
         } else if (!materialize || !record.transient)
-            return "RG-OWNED-RESOURCES-OWNER-UNAVAILABLE";
+            return rhi::Status::failure("RG-OWNED-RESOURCES-OWNER-UNAVAILABLE");
         ++textures;
     }
     for (const auto& record : graph.buffers_) {
         if (mixed && record.bufferRef) {
             if (record.buffer || record.bundleBuffer)
-                return "RG-OWNED-RESOURCES-OWNER-UNAVAILABLE";
+                return rhi::Status::failure("RG-OWNED-RESOURCES-OWNER-UNAVAILABLE");
             ++references;
             continue;
         }
         if (!record.buffer || record.bufferRef || record.bundleBuffer)
-            return "RG-OWNED-RESOURCES-OWNER-UNAVAILABLE";
-        if (const auto* id = validateGraphAllocationReceipt(*record.buffer))
-            return id;
+            return rhi::Status::failure("RG-OWNED-RESOURCES-OWNER-UNAVAILABLE");
+        if (const auto status = validateGraphAllocationReceipt(*record.buffer); !status)
+            return status;
         ++buffers;
     }
     if (const auto* id = validateRetirementFrameStorage(token, textures, buffers, 0u, references))
-        return id;
+        return rhi::Status::failure(id);
     const auto* binding = token.slot_.metadata();
     auto& bundle = **binding;
     if (bundle.importsPinned || !bundle.textures.values().empty()
         || !bundle.buffers.values().empty() || !bundle.references.values().empty()
         || bundle.ownership)
-        return "RG-OWNED-RESOURCES-ALREADY-PUBLISHED";
+        return rhi::Status::failure("RG-OWNED-RESOURCES-ALREADY-PUBLISHED");
     AllocationPartitions::Lease ownership;
     if (mixed) {
         // Actual original inventory, not caller-provided numbers or a second
@@ -786,7 +799,7 @@ const char* FrameGraphResourcePool::adoptRetirementFrameOwners(RetirementMetadat
         const char* diagnostic = nullptr;
         ownership = allocationAccounting_->partitions->reserve(charge, 1u, diagnostic);
         if (!ownership)
-            return diagnostic;
+            return rhi::Status::failure(diagnostic);
     }
     // The original reservation becomes sole provisional owner before any
     // factory call. Failure destroys staged objects without exposing them in
@@ -800,14 +813,14 @@ const char* FrameGraphResourcePool::adoptRetirementFrameOwners(RetirementMetadat
             auto desc = record.desc;
             desc.initialState = rhi::ResourceState::Undefined;
             auto texture = acquireTexture(desc);
-            if (const auto* id = validateGraphAllocationReceipt(*texture))
-                return id;
+            if (const auto status = validateGraphAllocationReceipt(*texture); !status)
+                return status;
             bundle.textures.append(std::move(texture));
         }
     }
     if (ownership)
         if (const auto* id = allocationAccounting_->partitions->transfer(ownership, 1u, 0u))
-            return id;
+            return rhi::Status::failure(id);
     // All fallible work is complete. Bounded containers were allocated cold;
     // moves and aliasing shared_ptr construction do not allocate or throw.
     bundle.importsPinned = true;
@@ -834,7 +847,7 @@ const char* FrameGraphResourcePool::adoptRetirementFrameOwners(RetirementMetadat
         record.bundleBuffer = std::shared_ptr<rhi::GpuBuffer>(source, record.buffer.get());
         bundle.buffers.append(std::move(record.buffer));
     }
-    return nullptr;
+    return rhi::Status::success();
 }
 
 const char* FrameGraphResourcePool::validateRetirementFrameStorage(
@@ -936,7 +949,7 @@ arp::core::UniquePtr<rhi::GpuTexture> FrameGraphResourcePool::acquireTexture(
         if (entry.orderedIssuer) {
             const auto* id = entry.orderedIssuer->diagnostic(device_);
             if (!id)
-                id = entry.orderedIssuer->payload_->reuseDiagnostic(*entry.texture);
+                id = entry.orderedIssuer->resourceReuseDiagnostic(*entry.texture);
             if (id)
                 throw core::DiagnosticError(id);
         }
@@ -951,13 +964,19 @@ arp::core::UniquePtr<rhi::GpuTexture> FrameGraphResourcePool::acquireTexture(
         return texture;
     }
 
-    auto texture = device_.createTexture(desc);
-    if (!texture) {
-        if (allocationAccounting_)
-            throw core::DiagnosticError("RG-POOL-ALLOCATION-FACTORY-FAILED");
+    auto textureCreation0 = device_.createTexture(desc);
+    if (!textureCreation0) {
+        if (allocationAccounting_) {
+            core::pmr::String diagnostic{
+                "RG-POOL-ALLOCATION-FACTORY-FAILED: ", &core::defaultCpuMemoryResource()};
+            diagnostic += textureCreation0.status().diagnosticId();
+            throw core::DiagnosticError(diagnostic);
+        }
         const auto memory = device_.memoryStats();
         auto diagnostic =
             std::pmr::string("frame graph resource pool acquire failed for texture: ");
+        diagnostic += textureCreation0.status().diagnosticId();
+        diagnostic += " resource=";
         diagnostic += desc.label;
         diagnostic += " extent=";
         diagnostic += std::pmr::string(std::to_string(desc.extent.width));
@@ -984,6 +1003,7 @@ arp::core::UniquePtr<rhi::GpuTexture> FrameGraphResourcePool::acquireTexture(
         diagnostic += std::pmr::string(std::to_string(pendingRecycleCount_));
         throw std::runtime_error(arp::core::toStdString(diagnostic));
     }
+    auto texture = std::move(textureCreation0).takeValue();
     bindAllocationReceipt(*texture, lease);
     ++missCount_;
     return texture;
@@ -1046,7 +1066,7 @@ arp::core::UniquePtr<rhi::GpuBuffer> FrameGraphResourcePool::acquireBuffer(
         if (entry.orderedIssuer) {
             const auto* id = entry.orderedIssuer->diagnostic(device_);
             if (!id)
-                id = entry.orderedIssuer->payload_->reuseDiagnostic(*entry.buffer);
+                id = entry.orderedIssuer->resourceReuseDiagnostic(*entry.buffer);
             if (id)
                 throw core::DiagnosticError(id);
         }
@@ -1061,12 +1081,18 @@ arp::core::UniquePtr<rhi::GpuBuffer> FrameGraphResourcePool::acquireBuffer(
         return buffer;
     }
 
-    auto buffer = device_.createBuffer(desc);
-    if (!buffer) {
-        if (allocationAccounting_)
-            throw core::DiagnosticError("RG-POOL-ALLOCATION-FACTORY-FAILED");
+    auto bufferCreation0 = device_.createBuffer(desc);
+    if (!bufferCreation0) {
+        if (allocationAccounting_) {
+            core::pmr::String diagnostic{
+                "RG-POOL-ALLOCATION-FACTORY-FAILED: ", &core::defaultCpuMemoryResource()};
+            diagnostic += bufferCreation0.status().diagnosticId();
+            throw core::DiagnosticError(diagnostic);
+        }
         const auto memory = device_.memoryStats();
         auto diagnostic = std::pmr::string("frame graph resource pool acquire failed for buffer: ");
+        diagnostic += bufferCreation0.status().diagnosticId();
+        diagnostic += " resource=";
         diagnostic += desc.label;
         diagnostic += " requestBytes=";
         diagnostic += std::pmr::string(std::to_string(desc.sizeBytes));
@@ -1080,6 +1106,7 @@ arp::core::UniquePtr<rhi::GpuBuffer> FrameGraphResourcePool::acquireBuffer(
         diagnostic += std::pmr::string(std::to_string(pendingBufferRecycleCount_));
         throw std::runtime_error(arp::core::toStdString(diagnostic));
     }
+    auto buffer = std::move(bufferCreation0).takeValue();
     bindAllocationReceipt(*buffer, lease);
     ++bufferMissCount_;
     return buffer;
@@ -1116,17 +1143,7 @@ void FrameGraphResourcePool::cacheBuffer(arp::core::UniquePtr<rhi::GpuBuffer>& b
 }
 
 void FrameGraphResourcePool::releaseDeferred(
-    arp::core::UniquePtr<rhi::GpuTexture> texture, arp::core::UniquePtr<rhi::GpuFence> fence)
-{
-    if (texture)
-        rejectUnjoinedAllocationReturn(texture->originalPoolAllocationCharged());
-    releaseDeferred(std::move(texture),
-        fence ? std::shared_ptr<rhi::GpuFence>(std::move(fence))
-              : std::shared_ptr<rhi::GpuFence>());
-}
-
-void FrameGraphResourcePool::releaseDeferred(
-    arp::core::UniquePtr<rhi::GpuTexture> texture, std::shared_ptr<rhi::GpuFence> fence)
+    arp::core::UniquePtr<rhi::GpuTexture> texture, std::shared_ptr<const rhi::GpuCompletion> fence)
 {
     if (!texture) {
         return;
@@ -1148,7 +1165,7 @@ void FrameGraphResourcePool::releaseDeferred(
 }
 
 void FrameGraphResourcePool::releaseDeferredBuffer(
-    arp::core::UniquePtr<rhi::GpuBuffer> buffer, std::shared_ptr<rhi::GpuFence> fence)
+    arp::core::UniquePtr<rhi::GpuBuffer> buffer, std::shared_ptr<const rhi::GpuCompletion> fence)
 {
     if (!buffer) {
         return;
@@ -1172,7 +1189,7 @@ void FrameGraphResourcePool::releaseDeferredBuffer(
 void FrameGraphResourcePool::releaseDeferredAliasedGroup(
     core::pmr::Vector<arp::core::UniquePtr<rhi::GpuTexture>> textures,
     core::pmr::Vector<arp::core::UniquePtr<rhi::GpuMemoryHeap>> heaps,
-    std::shared_ptr<rhi::GpuFence> fence)
+    std::shared_ptr<const rhi::GpuCompletion> fence)
 {
     if (textures.empty() && heaps.empty()) {
         return;
@@ -1223,7 +1240,7 @@ bool FrameGraphResourcePool::acquireAliasedGroup(
 
 void FrameGraphResourcePool::releaseDeferredAliasedGroup(FrameGraphAliasedResourceGroup group,
     FrameGraphAliasedResourceLayout layout,
-    std::shared_ptr<rhi::GpuFence> fence)
+    std::shared_ptr<const rhi::GpuCompletion> fence)
 {
     if (group.textures.empty() && group.heaps.empty())
         return;
@@ -1260,16 +1277,16 @@ void FrameGraphResourcePool::releaseDeferredAliasedGroup(FrameGraphAliasedResour
 void FrameGraphResourcePool::recycleCompleted()
 {
     core::StableVectorErase::eraseIf(pendingRecycle_, [this](DeferredEntry& entry) {
-        if (!entry.fence || !entry.fence->isSignaled())
+        if (!entry.fence || !entry.fence->completed())
             return false;
         const auto bytes = rhi::ResourceCacheAccounting::requireLogicalBytes(
             device_.backend(), entry.texture->desc());
         const auto prepared = device_.prepareTextureForPoolReuse(*entry.texture);
-        if (prepared.success) {
+        if (prepared.ok()) {
             cacheTexture(entry.texture);
         } else {
             lastDiagnostic_ =
-                std::pmr::string("RG-POOL-REUSE-NORMALIZATION-FAILED: ") + prepared.diagnostics;
+                std::pmr::string("RG-POOL-REUSE-NORMALIZATION-FAILED: ") + prepared.diagnosticId();
             ++reuseFailureCount_;
             entry.texture.reset();
         }
@@ -1278,16 +1295,16 @@ void FrameGraphResourcePool::recycleCompleted()
         return true;
     });
     core::StableVectorErase::eraseIf(pendingBufferRecycle_, [this](DeferredBufferEntry& entry) {
-        if (!entry.fence || !entry.fence->isSignaled())
+        if (!entry.fence || !entry.fence->completed())
             return false;
         const auto bytes = rhi::ResourceCacheAccounting::requireLogicalBytes(
             device_.backend(), entry.buffer->desc());
         const auto prepared = device_.prepareBufferForPoolReuse(*entry.buffer);
-        if (prepared.success) {
+        if (prepared.ok()) {
             cacheBuffer(entry.buffer);
         } else {
             lastDiagnostic_ =
-                std::pmr::string("RG-POOL-REUSE-NORMALIZATION-FAILED: ") + prepared.diagnostics;
+                std::pmr::string("RG-POOL-REUSE-NORMALIZATION-FAILED: ") + prepared.diagnosticId();
             ++reuseFailureCount_;
             entry.buffer.reset();
         }
@@ -1296,7 +1313,7 @@ void FrameGraphResourcePool::recycleCompleted()
         return true;
     });
     core::StableVectorErase::eraseIf(pendingAliasedGroups_, [this](DeferredAliasedGroup& group) {
-        if (!group.fence || !group.fence->isSignaled())
+        if (!group.fence || !group.fence->completed())
             return false;
         const auto bytes = group.bytes;
         const auto resourceCount = group.resourceCount;
@@ -1304,9 +1321,9 @@ void FrameGraphResourcePool::recycleCompleted()
         if (reusable) {
             for (auto& texture : group.textures) {
                 const auto prepared = device_.prepareTextureForPoolReuse(*texture);
-                if (!prepared.success) {
+                if (!prepared.ok()) {
                     lastDiagnostic_ = std::pmr::string("RG-POOL-REUSE-NORMALIZATION-FAILED: ")
-                        + prepared.diagnostics;
+                        + prepared.diagnosticId();
                     ++reuseFailureCount_;
                     reusable = false;
                     break;

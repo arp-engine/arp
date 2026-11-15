@@ -125,7 +125,8 @@ resource::ResourceLoadResult SpriteAtlasResource::load(
         if (decoded.image.width != width || decoded.image.height != height)
             return outcome(*this, "ARP-2D-ATLAS-EXTENT-MISMATCH");
         slices_ = std::move(slices);
-        image_ = std::move(decoded.image);
+        image_ =
+            core::makeShared<renderer::SpriteAtlasImage>(reference().id, std::move(decoded.image));
         return manager.admitResourceMetadata(*this, c.policy);
     } catch (...) {
         return outcome(*this, "ARP-2D-ATLAS-YAML-INVALID");

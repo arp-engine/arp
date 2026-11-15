@@ -1,7 +1,8 @@
 #include "../fixtures/webgl_command_state_lowering_fixture.h"
 #include "../fixtures/webgl_resource_content_lowering_fixture.h"
-#include "rhi/frontend/command_usage.h"
-#include "rhi/frontend/resource_loss_validation.h"
+#include "rhi/frontend/command/command_usage.h"
+#include "rhi/frontend/resource/resource_device_validation.h"
+#include "rhi/frontend/resource/resource_loss_validation.h"
 
 #include <array>
 #include <cassert>
@@ -167,12 +168,12 @@ static void verifyRequestAndUnknownGates()
     // Generic registration never bypasses its explicit native-loss join.
     for (auto backend :
         {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGPU, Backend::WebGL}) {
-        for (auto version : {7u, 8u, 9u}) {
+        for (auto version : {7u, 8u, 9u, 10u}) {
             const auto d = OriginalResourceRegistrationContract::lowering(backend, version);
             assert(!d.typedLifetimeIssuerAvailable && !d.executionAvailable);
             expect(d.diagnostic, "RHI-ORIGINAL-TYPED-LOSS-EXPLICIT-REQUEST-REQUIRED");
         }
-        for (auto version : {0u, 10u, UINT32_MAX})
+        for (auto version : {0u, 11u, UINT32_MAX})
             expect(OriginalResourceRegistrationContract::lowering(backend, version).diagnostic,
                 "RHI-ORIGINAL-REGISTRATION-VERSION");
         expect(OriginalResourceRegistrationContract::samplerLowering(backend, {}).diagnostic,
@@ -187,12 +188,13 @@ static void verifyRequestAndUnknownGates()
             expect(OriginalDescriptorNativeLossRegistrationContract::lowering(backend, version)
                        .diagnostic,
                 "RHI-ORIGINAL-DESCRIPTOR-LOSS-VERSION");
-        for (auto version : {0u, 3u, UINT32_MAX}) {
+        for (auto version : {0u, 5u, UINT32_MAX}) {
             assert(!OriginalTypedNativeLossJoinContract::lowering(backend, version)
                     .registrationAvailable);
+        }
+        for (auto version : {0u, 4u, UINT32_MAX})
             expect(OriginalSamplerNativeLossJoinContract::lowering(backend, version).diagnostic,
                 "RHI-ORIGINAL-SAMPLER-LOSS-VERSION");
-        }
     }
     constexpr auto unknown = static_cast<Backend>(255u);
     expect(OriginalDeviceLifetimeContract::lowering(unknown).diagnostic,

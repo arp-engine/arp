@@ -7,9 +7,10 @@ ROOT = Path(__file__).resolve().parents[2]
 
 class BindlessL2BoundaryTest(unittest.TestCase):
     def test_frontend_has_no_bindless_backend_matrices(self):
-        for path in (ROOT / "src/rhi/frontend").glob("bindless*"):
-            if path.suffix not in (".h", ".cpp"):
-                continue
+        paths = [path for path in (ROOT / "src/rhi/frontend/bindless").rglob("*")
+                 if path.suffix in (".h", ".cpp")]
+        self.assertTrue(paths, "The bindless boundary must scan actual runtime sources")
+        for path in paths:
             source = path.read_text(encoding="utf-8-sig")
             self.assertNotRegex(source, r"case\s+(?:rhi::)?Backend::", str(path))
 
@@ -31,7 +32,7 @@ class BindlessL2BoundaryTest(unittest.TestCase):
     def test_recording_uses_prepared_pipeline_view(self):
         for file in ("vulkan/vulkan_graphics_pass.cpp", "webgpu/webgpu_backend_commands.cpp"):
             source = (ROOT / "src/rhi/backends" / file).read_text()
-            self.assertIn("validateBindlessRenderPass(activePipelineReport_, passDesc_)", source)
+            self.assertRegex(source, r"validateBindlessRenderPass\s*\(\s*activePipelineReport_\s*,")
             self.assertNotRegex(source, r"colorTargets\.reserve\(activePipelineReport_")
 
 if __name__ == "__main__":

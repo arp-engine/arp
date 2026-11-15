@@ -1,6 +1,7 @@
 #pragma once
 #include "cpu_quota_factory_fixture.h"
 #include "original_descriptor_buffer_binding_fixture.h"
+#include "rhi/backends/webgpu/webgpu_original_device_native_loss.h"
 #include "rhi/gpu_device.h"
 #include "webgpu_foreign_device_fixture.h"
 
@@ -10,6 +11,11 @@ class OriginalTypedNativeLossPipelineFixture final {
 
     static void is(const char* actual, const char* expected)
     {
+        if (!actual || core::StringView(actual) != expected)
+            std::fprintf(stderr,
+                "typed loss pipeline: expected=%s actual=%s\n",
+                expected,
+                actual ? actual : "<success>");
         assert(actual && core::StringView(actual) == expected);
     }
 
@@ -34,7 +40,7 @@ public:
         }
         const char* diagnostic = nullptr;
         auto pipeline =
-            rhi::OriginalRegisteredPipeline::shareAcceptedOriginal(factory(), diagnostic);
+            rhi::OriginalRegisteredPipeline::shareAcceptedOriginal(factory()).takeValue();
         assert(pipeline && !diagnostic);
         assert(!c->device->validateOriginalResourceRegistration(*pipeline));
         assert(pipeline->originalResourceRegistration().matchesParent(
@@ -57,15 +63,20 @@ public:
                     sourceQuota->setLimitBytes(bytes - 1u);
                     is(c->device->validateOriginalResourceRegistration(*pipeline),
                         "RHI-DEVICE-LOSS-REGISTRATION-QUOTA");
-                    assert(!factory()
-                        && c->device->lastOriginalResourceRegistrationDiagnostic()
-                            == "RHI-DEVICE-LOSS-REGISTRATION-QUOTA");
+                    {
+                        auto failure = factory();
+                        assert(!failure);
+                        is(failure.status().diagnosticId(), "RHI-DEVICE-LOSS-REGISTRATION-QUOTA");
+                    }
                     sourceQuota->setLimitBytes(bytes);
                     const auto wrapperQuota = c->quotas[6];
                     c->quotas[6] = sourceQuota;
-                    assert(!factory()
-                        && c->device->lastOriginalResourceRegistrationDiagnostic()
-                            == "RHI-ORIGINAL-TYPED-LOSS-PIPELINE-QUOTA-DOMAIN");
+                    {
+                        auto failure = factory();
+                        assert(!failure);
+                        is(failure.status().diagnosticId(),
+                            "RHI-ORIGINAL-TYPED-LOSS-PIPELINE-QUOTA-DOMAIN");
+                    }
                     c->quotas[6] = wrapperQuota;
                     const auto handle = native->pipeline;
                     native->pipeline = nullptr;
@@ -97,9 +108,12 @@ public:
             auto alias = prepare(true);
             alias->ready();
             const auto before = core::defaultCpuAllocator().stats().allocationCount;
-            assert(!alias->publish());
-            is(alias->device->lastOriginalResourceRegistrationDiagnostic().data(),
-                "RHI-ORIGINAL-TYPED-LOSS-PIPELINE-QUOTA-DOMAIN");
+            {
+                auto failure = alias->publish();
+                assert(!failure);
+                is(failure.status().diagnosticId(),
+                    "RHI-ORIGINAL-TYPED-LOSS-PIPELINE-QUOTA-DOMAIN");
+            }
             assert(before == core::defaultCpuAllocator().stats().allocationCount);
             alias->retire();
         }
@@ -107,35 +121,79 @@ public:
             auto less = prepare(false, 10u);
             less->ready();
             const auto before = core::defaultCpuAllocator().stats().allocationCount;
-            assert(!less->publish());
-            is(less->device->lastOriginalResourceRegistrationDiagnostic().data(),
-                "RHI-ORIGINAL-REGISTRATION-OWNER-CAPACITY");
+            {
+                auto failure = less->publish();
+                assert(!failure);
+                is(failure.status().diagnosticId(), "RHI-ORIGINAL-REGISTRATION-OWNER-CAPACITY");
+            }
             assert(before == core::defaultCpuAllocator().stats().allocationCount);
             less->retire();
         }
         {
-            // The actor is genuinely accepted on another physical device with
-            // unchanged original registered CPU layout. Publication must reject
-            // the captured source join, even though all actor scopes succeeded.
+            // A foreign accepted receipt must fail its original source join
+            // while the publishing device itself remains active.
             WebGpuForeignDeviceFixture foreign;
             auto other = prepare();
             {
                 WebGpuForeignDeviceFixture::Scope scope(foreign);
                 other->ready();
-                const auto metadata = other->quotas[1]->liveBytes(),
-                           wrappers = other->quotas[6]->liveBytes();
-                assert(!other->publish());
-                is(other->device->lastOriginalResourceRegistrationDiagnostic().data(),
-                    "RHI-ORIGINAL-TYPED-LOSS-PIPELINE-NATIVE-SOURCE");
-                assert(other->quotas[1]->liveBytes() == metadata
-                    && other->quotas[6]->liveBytes() == wrappers);
-                other->retire();
             }
+            const auto metadata = other->quotas[1]->liveBytes(),
+                       wrappers = other->quotas[6]->liveBytes();
+            auto failure = other->publish();
+            assert(!failure);
+            is(failure.status().diagnosticId(),
+                std::is_same_v<Pipeline, rhi::ComputePipeline>
+                    ? "RHI-ARTIFACT-CREATION-NATIVE-DEVICE"
+                    : "RHI-ORIGINAL-GRAPHICS-CONSUMPTION-DEVICE-CHANGED");
+            assert(other->device->availability().active());
+            assert(other->quotas[1]->liveBytes() == metadata
+                && other->quotas[6]->liveBytes() == wrappers);
+            other->retire();
+        }
+        {
+            // Test the independent loss-source join with a genuine pipeline
+            // accepted by a foreign device, with that device still current.
+            rhi_webgpu::WebGpuOriginalDeviceLossSource originalSource;
+            WebGpuForeignDeviceFixture foreign;
+            WebGpuForeignDeviceFixture::Scope scope(foreign);
+            auto other = prepare();
+            other->ready();
+            auto pipeline = rhi::OriginalRegisteredPipeline::shareAcceptedOriginal(other->publish())
+                                .takeValue();
+            assert(pipeline && !other->device->validateOriginalResourceRegistration(*pipeline));
+            is(originalSource.validate(*pipeline),
+                "RHI-ORIGINAL-TYPED-LOSS-PIPELINE-NATIVE-SOURCE");
+            pipeline.reset();
+            other->retire();
+        }
+        {
+            // Ambient native-device replacement is a terminal availability
+            // failure before receipt publication; restoring it cannot revive
+            // the old device generation.
+            WebGpuForeignDeviceFixture foreign;
+            auto other = prepare();
+            const auto metadata = other->quotas[1]->liveBytes(),
+                       wrappers = other->quotas[6]->liveBytes();
+            {
+                WebGpuForeignDeviceFixture::Scope scope(foreign);
+                other->ready();
+                auto failure = other->publish();
+                assert(!failure);
+                is(failure.status().diagnosticId(), "RHI-DEVICE-LOST");
+            }
+            auto failure = other->publish();
+            assert(!failure);
+            is(failure.status().diagnosticId(), "RHI-DEVICE-LOST");
+            assert(!other->device->availability().active());
+            assert(other->quotas[1]->liveBytes() == metadata
+                && other->quotas[6]->liveBytes() == wrappers);
+            other->retire();
         }
         auto retained = prepare();
         retained->ready();
         auto bound =
-            rhi::OriginalRegisteredPipeline::shareAcceptedOriginal(retained->publish(), diagnostic);
+            rhi::OriginalRegisteredPipeline::shareAcceptedOriginal(retained->publish()).takeValue();
         assert(bound);
         loss_<Pipeline> = core::makeUnique<Retained<Pipeline>>();
         auto& state = *loss_<Pipeline>;

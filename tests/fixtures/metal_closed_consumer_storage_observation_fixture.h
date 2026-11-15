@@ -81,11 +81,11 @@ public:
                 prepare.sourceAccess = ResourceAccess::ShaderWrite;
                 prepare.destinationStages = PipelineStage::Transfer;
                 prepare.destinationAccess = ResourceAccess::TransferWrite;
-                assert(setMetalRhiBufferStateForBarrier(buffer, prepare, &journal).success);
+                assert(setMetalRhiBufferStateForBarrier(buffer, prepare, &journal).ok());
                 intent.before = ResourceState::CopyDst;
                 assert(packet->validateClosedReadbackReady());
             }
-            assert(setMetalRhiBufferStateForBarrier(buffer, intent, &journal).success);
+            assert(setMetalRhiBufferStateForBarrier(buffer, intent, &journal).ok());
         };
         const auto denied = [&] {
             current = original;
@@ -173,9 +173,8 @@ public:
         readbacks = {};
         auto completion = command->preparedCompletionState();
         assert(completion);
-        completion->complete(true);
+        assert(!completion->isComplete());
         ready();
-        completion->reset();
         assert(!command->finish(f_.diagnostic)
             && f_.diagnostic == MetalRhiClosedConsumerRecordingReservation::executionDiagnostic());
         assert(
@@ -203,7 +202,7 @@ public:
             && !command->stats()->nativeIndexedDrawEncoded
             && !command->stats()->nativeBlitCopyEncoded);
         std::puts(
-            "ClosedConsumerStorageObservation/1: exact original Metal resources, final six states/shared identity/frozen admission; every partial state, native/control-block/registry/owner/cold recapture negatives, journal rollback/spoofed completion/leases and100 exhausted allocation0 PASS; logical state only, no GPU encoding/draw/completion");
+            "ClosedConsumerStorageObservation/1: exact original Metal resources, final six states/shared identity/frozen admission; every partial state, native/control-block/registry/owner/cold recapture negatives, journal rollback/pending completion/leases and100 exhausted allocation0 PASS; logical state only, no GPU encoding/draw/completion");
     }
 
 private:

@@ -4,7 +4,7 @@
 #include "scene/component_factory.h"
 #include "scene/script_component_module.h"
 
-namespace arp::scriptvm {
+namespace arp::script {
 ASTRUCT(Construct = Default, Ownership = Value, Lifecycle = Value)
 
 struct ScriptComponentIdentity {
@@ -37,4 +37,4 @@ core::SharedPtr<reflection::SerializationDescriptor> scriptComponentFieldDescrip
 // TypeNode describes access and type identity only. All YAML walking, numeric
 // checks, budgets and references are handled by SerializationArchive.
 
-} // namespace arp::scriptvm
+} // namespace arp::script

@@ -1,6 +1,6 @@
-#include "renderer/scene_runtime_frame.h"
 #include "renderer/scene_runtime_frame_rhi_planner.h"
 #include "samples/scene_runtime_demo/scene_runtime_demo.h"
+#include "scene/presentation/scene_runtime_metadata.h"
 
 #include <cassert>
 #include <filesystem>

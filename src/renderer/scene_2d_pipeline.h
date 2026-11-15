@@ -2,22 +2,11 @@
 #include "renderer/pipeline/render_pipeline.h"
 #include "renderer/scene_2d_renderer.h"
 
-#include <cstring>
-
 namespace arp::renderer {
-struct Scene2DFramePayload {
-    static constexpr const char* contract = "Scene2DFramePayload";
-    static constexpr std::uint32_t version = 1;
-    const scene2d::SpriteDrawPlan* sprites = nullptr;
-    scene2d::Viewport2DMapping mapping;
-    core::Vec2 camera{};
-    float pixelsPerUnit = 0;
-};
-
 class Scene2DRenderPipeline final : public RenderPipeline {
 public:
-    Scene2DRenderPipeline(resource::ResourceManager& resources, Scene2DRendererDesc configuration)
-        : resources_(resources), configuration_(std::move(configuration))
+    explicit Scene2DRenderPipeline(Scene2DRendererDesc configuration)
+        : configuration_(std::move(configuration))
     {
         desc_.name = "Scene2D";
     }
@@ -29,7 +18,7 @@ public:
         if (renderer_)
             return {false, "ARP-2D-PIPELINE-ALREADY-CREATED"};
         configuration_.colorFormat = context.colorFormat;
-        renderer_ = core::makeUnique<Scene2DRenderer>(context.device, resources_);
+        renderer_ = core::makeUnique<Scene2DRenderer>(context.device);
         auto result = renderer_->create(configuration_);
         if (!result.success) {
             renderer_.reset();
@@ -40,7 +29,7 @@ public:
         return {true, {}};
     }
 
-    RendererResult prepareAtlas(resource::ResourceHandle<scene2d::SpriteAtlasResource> atlas)
+    RendererResult prepareAtlas(SpriteAtlasLease atlas)
     {
         return renderer_ ? renderer_->prepareAtlas(atlas)
                          : RendererResult{false, "ARP-2D-PIPELINE-NOT-CREATED"};
@@ -61,27 +50,29 @@ public:
         return {true, {}};
     }
 
-    RendererResult render(RenderPipelineContext& context) override
+    RendererResult render(RenderPipelineContext&) override
+    {
+        return {false, "ARP-2D-TYPED-FRAME-REQUIRED"};
+    }
+
+    RendererResult renderFrame(RenderPipelineContext& context,
+        const SpriteDrawPacket& sprites,
+        const Viewport2DMapping& mapping,
+        core::Vec2 camera,
+        float pixelsPerUnit)
     {
         const auto& request = context.request;
-        if (!renderer_ || !context.colorTexture || !request.pipelinePayload
-            || !request.pipelinePayloadContractName
-            || std::strcmp(request.pipelinePayloadContractName, Scene2DFramePayload::contract) != 0
-            || request.pipelinePayloadContractVersion != Scene2DFramePayload::version)
-            return {false, "ARP-2D-PIPELINE-PAYLOAD"};
-        const auto& payload = *static_cast<const Scene2DFramePayload*>(request.pipelinePayload);
-        if (!payload.sprites)
-            return {false, "ARP-2D-PIPELINE-PLAN"};
+        if (!renderer_ || !context.colorTexture)
+            return {false, "ARP-2D-PIPELINE-NOT-CREATED"};
         return renderer_->draw(*context.colorTexture,
-            *payload.sprites,
-            payload.mapping,
-            payload.camera,
-            payload.pixelsPerUnit,
+            sprites,
+            mapping,
+            camera,
+            pixelsPerUnit,
             request.view.frameIndex);
     }
 
 private:
-    resource::ResourceManager& resources_;
     Scene2DRendererDesc configuration_;
     RenderPipelineDesc desc_;
     core::UniquePtr<Scene2DRenderer> renderer_;

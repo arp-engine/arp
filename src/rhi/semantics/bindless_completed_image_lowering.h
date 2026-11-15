@@ -1,5 +1,5 @@
 #pragma once
-#include "rhi/frontend/bindless_completed_image_domain.h"
+#include "rhi/frontend/model/bindless_completed_image_domain.h"
 
 namespace arp::rhi::semantics {
 // The Native public Graphics/1 and Compute/8 adapters share only the completed
@@ -16,6 +16,12 @@ public:
         OriginalBindlessCompletedImageScope scope,
         std::uint32_t version = 1u) noexcept
     {
+        if (backend == Backend::WebGPU) {
+            Decision unavailable{};
+            unavailable.diagnostic = "RHI-WEBGPU-BINDLESS-UNSUPPORTED";
+            return unavailable;
+        }
+
         if (version != OriginalBindlessCompletedImageDomain::contractVersion)
             return {false, "RHI-BINDLESS-COMPLETED-IMAGE-VERSION"};
         if (scope != OriginalBindlessCompletedImageScope::ComputeColor8
@@ -27,9 +33,9 @@ public:
         case Backend::Vulkan:
         case Backend::Metal:
             return {true, nullptr};
-        case Backend::WebGPU:
-            return {false, "RHI-BINDLESS-COMPLETED-IMAGE-NATIVE-PROFILE"};
         case Backend::WebGL:
+            break;
+        case Backend::WebGPU:
             break;
         }
         return {};

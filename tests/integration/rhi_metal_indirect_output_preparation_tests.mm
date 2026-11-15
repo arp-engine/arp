@@ -376,7 +376,8 @@ std::shared_ptr<core::CpuMemoryQuota> run(const char* vs, const char* fs, const 
     assert(!Root::prepare(
                otherPipeline, s.index, *f.device, s.streams.data(), 2u, s.budget, f.diagnostic)
         && f.diagnostic == "RHI-COMMAND-RETENTION-CPU-QUOTA-MISMATCH");
-    auto foreignDevice = createMetalRhiDevice(test::OrdinaryGraphicsFixture::deviceDesc());
+    auto foreignDevice =
+        createMetalRhiDevice(test::OrdinaryGraphicsFixture::deviceDesc()).takeValue();
     assert(foreignDevice);
     assert(!Root::prepare(
                s.pipeline, s.index, *foreignDevice, s.streams.data(), 2u, s.budget, f.diagnostic)
@@ -387,11 +388,13 @@ std::shared_ptr<core::CpuMemoryQuota> run(const char* vs, const char* fs, const 
     // ordinary one-element binding, but fails the expected indirect footprint.
     for (std::size_t i = 0u; i < 2u; ++i) {
         const auto slot = i ? 8u : 3u, offset = i ? 24u : 8u;
-        auto shortBuffer = core::shareUnique(f.device->createBuffer({"ShortImmutableFetch",
-            i ? 95u : 31u,
-            ResourceUsage::VertexBuffer,
-            MemoryUsage::CpuToGpu,
-            ResourceState::ShaderRead}));
+        auto shortBuffer = core::shareUnique(f.device
+                ->createBuffer({"ShortImmutableFetch",
+                    i ? 95u : 31u,
+                    ResourceUsage::VertexBuffer,
+                    MemoryUsage::CpuToGpu,
+                    ResourceState::ShaderRead})
+                .takeValue());
         assert(shortBuffer);
         shortBuffer->sealWrites();
         auto binding = s.vertex.prepare(*shortBuffer, slot, offset);
@@ -424,11 +427,13 @@ std::shared_ptr<core::CpuMemoryQuota> run(const char* vs, const char* fs, const 
     assert(gpuCapacity > gpuBaseline + sizeof(DrawIndexedIndirectCommand));
     for (const auto remaining :
         {sizeof(DrawIndexedIndirectCommand), sizeof(DrawIndexedIndirectCommand) - 1u}) {
-        auto pressure = f.device->createBuffer({"ExactGpuOutputBudget",
-            gpuCapacity - gpuBaseline - remaining,
-            ResourceUsage::StorageBuffer,
-            MemoryUsage::CpuToGpu,
-            ResourceState::ShaderRead});
+        auto pressure = f.device
+                            ->createBuffer({"ExactGpuOutputBudget",
+                                gpuCapacity - gpuBaseline - remaining,
+                                ResourceUsage::StorageBuffer,
+                                MemoryUsage::CpuToGpu,
+                                ResourceState::ShaderRead})
+                            .takeValue();
         assert(pressure);
         auto admitted = s.prepare();
         if (remaining == sizeof(DrawIndexedIndirectCommand)) {
@@ -465,11 +470,12 @@ std::shared_ptr<core::CpuMemoryQuota> run(const char* vs, const char* fs, const 
     auto& output = const_cast<GpuBuffer&>(root->resource());
     const auto write =
         f.device->writeBuffer(output, root->expectation().bytes().data(), zeros.size());
-    assert(!write.success && write.diagnostics == "RHI-BUFFER-HOST-WRITES-SEALED");
-    auto arena = f.device->createDescriptorArena({"NoProtectedWrite", 1u, 1u});
+    assert(!write.ok() && write.diagnosticIdView() == "RHI-BUFFER-HOST-WRITES-SEALED");
+    auto arena = f.device->createDescriptorArena({"NoProtectedWrite", 1u, 1u}).takeValue();
     assert(arena);
     auto descriptor =
-        arena->allocateDescriptorSet({"Protected", s.producer.layout.descriptorLayouts.front()});
+        arena->allocateDescriptorSet({"Protected", s.producer.layout.descriptorLayouts.front()})
+            .takeValue();
     assert(descriptor);
     DescriptorBindingWrite writable{
         3u, DescriptorType::StorageBuffer, output.id(), DescriptorResourceKind::Buffer};
@@ -522,10 +528,10 @@ std::shared_ptr<core::CpuMemoryQuota> run(const char* vs, const char* fs, const 
     barrier.resource = output.id();
     barrier.before = ResourceState::ShaderWrite;
     barrier.after = ResourceState::ShaderRead;
-    assert(setMetalRhiBufferStateForBarrier(output, barrier).success && root->validate());
+    assert(setMetalRhiBufferStateForBarrier(output, barrier).ok() && root->validate());
     barrier.before = ResourceState::ShaderRead;
     barrier.after = ResourceState::ShaderWrite;
-    assert(setMetalRhiBufferStateForBarrier(output, barrier).success && !root->validate());
+    assert(setMetalRhiBufferStateForBarrier(output, barrier).ok() && !root->validate());
     for (const auto& stream : s.streams) {
         auto& d = const_cast<BufferDesc&>(stream.wrapper->desc());
         const auto savedBytes = d.sizeBytes;
@@ -535,12 +541,11 @@ std::shared_ptr<core::CpuMemoryQuota> run(const char* vs, const char* fs, const 
         barrier.resource = stream.wrapper->id();
         barrier.before = ResourceState::ShaderRead;
         barrier.after = ResourceState::CopySrc;
-        assert(
-            setMetalRhiBufferStateForBarrier(*stream.wrapper, barrier).success && root->validate());
+        assert(setMetalRhiBufferStateForBarrier(*stream.wrapper, barrier).ok() && root->validate());
         barrier.before = ResourceState::CopySrc;
         barrier.after = ResourceState::ShaderRead;
-        assert(setMetalRhiBufferStateForBarrier(*stream.wrapper, barrier).success
-            && !root->validate());
+        assert(
+            setMetalRhiBufferStateForBarrier(*stream.wrapper, barrier).ok() && !root->validate());
     }
     {
         core::CpuMemoryQuotaScope scope(f.quota);

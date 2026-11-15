@@ -56,17 +56,19 @@ VertexOutput vertexMain(uint vertexId : SV_VertexID)
 [shader("fragment")]
 float4 fragmentMain(VertexOutput input) : SV_Target
 {
+    // Sampling and derivatives must execute for every fragment in the quad.
+    // Interpolated mode flags cannot establish WGSL uniform control flow.
+    float4 sampled = GuiAtlasTexture.Sample(GuiAtlasSampler, input.uv);
+    float distance = sampled.a;
+    float pixelDistance = length(float2(ddx(distance), ddy(distance)));
     if (input.textured > 0.5) {
-        float4 sampled = GuiAtlasTexture.Sample(GuiAtlasSampler, input.uv);
         if (input.sdfMode > 0.5) {
             // SDF mode: the atlas alpha channel stores a normalized signed
             // distance field. FreeType maps zero distance to byte 128.
             // smoothstep takes a HALF-width: using a full screen derivative
             // here softens each edge across two pixels. The Euclidean gradient
             // keeps the one-pixel transition independent of edge orientation.
-            float distance = sampled.a;
             float edge = 128.0 / 255.0;
-            float pixelDistance = length(float2(ddx(distance), ddy(distance)));
             // One alpha-byte interval is the precision floor of the atlas.
             float smoothing = 0.5 * max(pixelDistance, 1.0 / 255.0);
             float alpha = smoothstep(edge - smoothing, edge + smoothing, distance);

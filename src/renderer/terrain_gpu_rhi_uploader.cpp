@@ -2,7 +2,9 @@
 
 #include <array>
 #include <cstring>
+#include <initializer_list>
 #include <limits>
+#include <utility>
 
 namespace arp::renderer {
 namespace {
@@ -47,31 +49,6 @@ TerrainGpuRhiUploaderResult TerrainGpuRhiUploader::failure(
     return result;
 }
 
-bool TerrainGpuRhiUploader::backendCanExecute(core::pmr::String& diagnostics) const
-{
-    if (device_ == nullptr) {
-        diagnostics = text("TerrainAsset GPU uploader has no RHI device");
-        return false;
-    }
-    switch (device_->backend()) {
-    case rhi::Backend::Null:
-    case rhi::Backend::Vulkan:
-    case rhi::Backend::Metal:
-        return true;
-    case rhi::Backend::WebGPU:
-        // WebGPU now uses the same explicit texture-array, transfer-upload,
-        // and page-table path as Vulkan. The RHI binding/layout validation is
-        // exercised by the Web target build and runtime smoke, so do not
-        // fail closed before the actual upload commands are recorded.
-        return true;
-    case rhi::Backend::WebGL:
-        diagnostics = text("TERRAIN-GPU-WEBGL1-EXECUTION-UNAVAILABLE");
-        return false;
-    }
-    diagnostics = text("TERRAIN-GPU-BACKEND-DIAGNOSTIC-FAILURE: unknown RHI backend");
-    return false;
-}
-
 TerrainGpuRhiUploaderResult TerrainGpuRhiUploader::create(
     rhi::GpuDevice& device, const TerrainGpuRhiUploaderDesc& desc)
 {
@@ -80,19 +57,31 @@ TerrainGpuRhiUploaderResult TerrainGpuRhiUploader::create(
         return failure(TerrainGpuPageBackendStatus::DiagnosticFailure,
             "TerrainAsset GPU uploader requires explicit samplesPerEdge and maxTilePages");
     }
+    switch (device.backend()) {
+    case rhi::Backend::Null:
+    case rhi::Backend::Vulkan:
+    case rhi::Backend::Metal:
+    case rhi::Backend::WebGPU:
+        break;
+    case rhi::Backend::WebGL:
+        return failure(TerrainGpuPageBackendStatus::DiagnosticFailure,
+            "TERRAIN-GPU-WEBGL1-EXECUTION-UNAVAILABLE");
+    default:
+        return failure(TerrainGpuPageBackendStatus::DiagnosticFailure,
+            "TERRAIN-GPU-BACKEND-DIAGNOSTIC-FAILURE: unknown RHI backend");
+    }
     device_ = &device;
     desc_ = desc;
-    core::pmr::String diagnostic;
-    if (!backendCanExecute(diagnostic)) {
-        const auto rejectedStatus = device.backend() == rhi::Backend::WebGPU
-            ? TerrainGpuPageBackendStatus::Degraded
-            : TerrainGpuPageBackendStatus::DiagnosticFailure;
-        auto result = failure(rejectedStatus, diagnostic.c_str());
+    const auto reject = [&](const rhi::Status& status) {
+        auto result =
+            failure(TerrainGpuPageBackendStatus::DiagnosticFailure, status.diagnosticId());
         clear();
         return result;
-    }
+    };
 
-    const auto makeTexture = [&](const char* suffix, rhi::TextureFormat format) {
+    const auto makeTexture = [&](core::UniquePtr<rhi::GpuTexture>& destination,
+                                 const char* suffix,
+                                 rhi::TextureFormat format) {
         rhi::TextureDesc texture;
         texture.label = desc_.label + suffix;
         texture.extent = {desc_.samplesPerEdge, desc_.samplesPerEdge, 1u};
@@ -101,18 +90,23 @@ TerrainGpuRhiUploaderResult TerrainGpuRhiUploader::create(
         texture.memory = rhi::MemoryUsage::GpuOnly;
         texture.initialState = rhi::ResourceState::Undefined;
         texture.arrayLayerCount = desc_.maxTilePages;
-        return device_->createTexture(texture);
+        auto created = device_->createTexture(texture);
+        if (!created)
+            return created.status();
+        destination = std::move(created).takeValue();
+        return rhi::Status::success();
     };
-    heightPages_ = makeTexture("HeightPages", rhi::TextureFormat::R32Float);
-    weightPageA_ = makeTexture("WeightPageA", rhi::TextureFormat::Rgba8Unorm);
-    weightPageB_ = makeTexture("WeightPageB", rhi::TextureFormat::Rgba8Unorm);
-    if (!heightPages_ || !weightPageA_ || !weightPageB_) {
-        clear();
-        return failure(TerrainGpuPageBackendStatus::DiagnosticFailure,
-            "TerrainAsset GPU texture-array creation failed");
-    }
+    auto created = makeTexture(heightPages_, "HeightPages", rhi::TextureFormat::R32Float);
+    if (created)
+        created = makeTexture(weightPageA_, "WeightPageA", rhi::TextureFormat::Rgba8Unorm);
+    if (created)
+        created = makeTexture(weightPageB_, "WeightPageB", rhi::TextureFormat::Rgba8Unorm);
+    if (!created)
+        return reject(created);
 
-    const auto makeView = [&](rhi::GpuTexture& texture, const char* suffix) {
+    const auto makeView = [&](core::UniquePtr<rhi::GpuTextureView>& destination,
+                              rhi::GpuTexture& texture,
+                              const char* suffix) {
         rhi::TextureViewDesc view;
         view.label = desc_.label + suffix;
         view.format = texture.desc().format;
@@ -120,45 +114,48 @@ TerrainGpuRhiUploaderResult TerrainGpuRhiUploader::create(
         view.dimension = rhi::TextureViewDimension::Texture2DArray;
         view.mipLevelCount = 1u;
         view.arrayLayerCount = desc_.maxTilePages;
-        return device_->createTextureView(texture, view);
+        auto result = device_->createTextureView(texture, view);
+        if (!result)
+            return result.status();
+        destination = std::move(result).takeValue();
+        return rhi::Status::success();
     };
-    heightPagesView_ = makeView(*heightPages_, "HeightPagesView");
-    weightPageAView_ = makeView(*weightPageA_, "WeightPageAView");
-    weightPageBView_ = makeView(*weightPageB_, "WeightPageBView");
-    if (!heightPagesView_ || !weightPageAView_ || !weightPageBView_) {
-        clear();
-        return failure(TerrainGpuPageBackendStatus::DiagnosticFailure,
-            "TerrainAsset GPU texture-array view creation failed");
-    }
+    created = makeView(heightPagesView_, *heightPages_, "HeightPagesView");
+    if (created)
+        created = makeView(weightPageAView_, *weightPageA_, "WeightPageAView");
+    if (created)
+        created = makeView(weightPageBView_, *weightPageB_, "WeightPageBView");
+    if (!created)
+        return reject(created);
 
     // The PBR descriptor intentionally addresses each complete texture array.
     // Vulkan therefore requires a declared layout for every layer, including
     // unleased layers that the page table never publishes. These layers remain
     // unreferenced and contain no payload; an upload transitions its explicit
     // layer back through CopyDst before that page may enter the table.
-    auto layoutEncoder = device_->createCommandEncoder({desc_.label + "PageArrayInitialLayout"});
-    if (!layoutEncoder) {
-        clear();
-        return failure(TerrainGpuPageBackendStatus::DiagnosticFailure,
-            "TerrainAsset GPU texture-array initial layout command encoder creation failed");
+    rhi::CommandEncoderDesc initialLayout{desc_.label + "PageArrayInitialLayout"};
+    initialLayout.maxVertexBufferSlots = 0u;
+    // One transition for each of the height and two weight arrays.
+    initialLayout.maxRecordedCommandCount = 3u;
+    if (device_->capabilities().explicitFeatures.ordinaryResourceOwnerReservation)
+        initialLayout.maxResourceOwners = 3u; // Height and both weight arrays.
+    initialLayout.maxDescriptorStorageBytes = 0u;
+    auto layoutEncoder = device_->createCommandEncoder(initialLayout);
+    if (!layoutEncoder)
+        return reject(layoutEncoder.status());
+    for (auto* texture : {heightPages_.get(), weightPageA_.get(), weightPageB_.get()}) {
+        const auto range = rhi::defaultTextureSubresourceRange(texture->desc());
+        const auto transitioned = layoutEncoder.value()->transition(
+            *texture, range, texture->subresourceState(range), rhi::ResourceState::ShaderRead);
+        if (!transitioned.ok())
+            return reject(transitioned.status());
     }
-    const auto transitionFullArray = [&](rhi::GpuTexture& texture) {
-        const auto range = rhi::defaultTextureSubresourceRange(texture.desc());
-        return layoutEncoder->transition(
-            texture, range, texture.subresourceState(range), rhi::ResourceState::ShaderRead);
-    };
-    if (!transitionFullArray(*heightPages_).success || !transitionFullArray(*weightPageA_).success
-        || !transitionFullArray(*weightPageB_).success) {
-        clear();
-        return failure(TerrainGpuPageBackendStatus::DiagnosticFailure,
-            "TerrainAsset GPU texture-array initial layout transition failed");
-    }
-    auto layoutCommands = layoutEncoder->finish();
-    if (!layoutCommands || !device_->queue().submit(*layoutCommands).success) {
-        clear();
-        return failure(TerrainGpuPageBackendStatus::DiagnosticFailure,
-            "TerrainAsset GPU texture-array initial layout submission failed");
-    }
+    auto layoutCommands = layoutEncoder.value()->finish();
+    if (!layoutCommands)
+        return reject(layoutCommands.status());
+    const auto submitted = device_->queue().submit(*layoutCommands.value());
+    if (!submitted.ok())
+        return reject(submitted.status());
 
     status_ = device.backend() == rhi::Backend::Null ? TerrainGpuPageBackendStatus::NullValidation
                                                      : TerrainGpuPageBackendStatus::Native;
@@ -176,30 +173,33 @@ TerrainGpuRhiUploaderResult TerrainGpuRhiUploader::upload(
         return failure(TerrainGpuPageBackendStatus::DiagnosticFailure,
             "TerrainAsset tile upload violates the declared page layout or submission serial contract");
     }
-    core::pmr::String diagnostic;
-    if (!backendCanExecute(diagnostic)) {
-        return failure(TerrainGpuPageBackendStatus::Degraded, diagnostic.c_str());
-    }
-    auto encoder = device_->createCommandEncoder({desc_.label + "TileUpload"});
-    if (!encoder) {
-        return failure(TerrainGpuPageBackendStatus::DiagnosticFailure,
-            "TerrainAsset tile upload command encoder creation failed");
-    }
+    rhi::CommandEncoderDesc recording{desc_.label + "TileUpload"};
+    recording.maxVertexBufferSlots = 0u;
+    // Each of the three arrays transitions twice and uploads once, within
+    // a single transfer pass. Finish does not consume a command unit.
+    recording.maxRecordedCommandCount = 3u * (2u + 1u) + 2u;
+    recording.maxDescriptorStorageBytes = 0u;
+    recording.maxStagingUploads = 3u;
+    if (device_->capabilities().explicitFeatures.ordinaryResourceOwnerReservation)
+        recording.maxResourceOwners = 3u + recording.maxStagingUploads;
+    recording.maxStagingUploadMetadataBytes =
+        rhi::CommandEncoderDesc::stagingUploadMetadataBytesRequired(recording.maxStagingUploads);
+    auto encoder = device_->createCommandEncoder(recording);
+    if (!encoder)
+        return failure(
+            TerrainGpuPageBackendStatus::DiagnosticFailure, encoder.status().diagnosticId());
     const rhi::TextureSubresourceRange range{0u, 1u, arrayLayer, 1u, rhi::TextureAspect::Color};
-    const auto transition = [&](rhi::GpuTexture& texture) {
-        return encoder->transition(
-            texture, range, texture.subresourceState(range), rhi::ResourceState::CopyDst);
-    };
-    if (!transition(*heightPages_).success || !transition(*weightPageA_).success
-        || !transition(*weightPageB_).success) {
-        return failure(TerrainGpuPageBackendStatus::DiagnosticFailure,
-            "TerrainAsset tile upload could not transition page textures to CopyDst");
+    for (auto* texture : {heightPages_.get(), weightPageA_.get(), weightPageB_.get()}) {
+        const auto transitioned = encoder.value()->transition(
+            *texture, range, texture->subresourceState(range), rhi::ResourceState::CopyDst);
+        if (!transitioned.ok())
+            return failure(TerrainGpuPageBackendStatus::DiagnosticFailure,
+                transitioned.status().diagnosticId());
     }
-    auto transfer = encoder->beginTransferPass({desc_.label + "TileUploadTransfer"});
-    if (!transfer) {
-        return failure(TerrainGpuPageBackendStatus::DiagnosticFailure,
-            "TerrainAsset tile upload transfer pass creation failed");
-    }
+    auto transfer = encoder.value()->beginTransferPass({desc_.label + "TileUploadTransfer"});
+    if (!transfer)
+        return failure(
+            TerrainGpuPageBackendStatus::DiagnosticFailure, transfer.status().diagnosticId());
     const auto uploadTexture = [&](rhi::GpuTexture& texture,
                                    const char* suffix,
                                    rhi::TextureFormat format,
@@ -211,11 +211,8 @@ TerrainGpuRhiUploaderResult TerrainGpuRhiUploader::upload(
         if (!alignedRowPitch.success
             || alignedRowPitch.alignedValue > std::numeric_limits<std::uint32_t>::max()
             || byteCount != tightRowBytes * desc_.samplesPerEdge) {
-            return rhi::CommandValidationResult{
-                false,
-                "TerrainAsset tile upload cannot pack the declared texture row layout",
-                0u,
-            };
+            return arp::rhi::CommandValidationResult::failure(
+                "TerrainAsset tile upload cannot pack the declared texture row layout", 0u);
         }
         const auto rowPitch = static_cast<std::uint32_t>(alignedRowPitch.alignedValue);
         core::pmr::Vector<std::uint8_t> stagingBytes{&core::defaultCpuMemoryResource()};
@@ -240,52 +237,47 @@ TerrainGpuRhiUploaderResult TerrainGpuRhiUploader::upload(
         request.backendOwnedStaging = true;
         request.frameSerial = submissionSerial;
         request.resourceGeneration = tile.resourceGeneration;
-        return transfer->uploadTexture(request);
+        return transfer.value()->uploadTexture(request);
     };
-    const auto heightUploaded = uploadTexture(*heightPages_,
+    auto uploaded = uploadTexture(*heightPages_,
         "HeightUpload",
         rhi::TextureFormat::R32Float,
         tile.heights,
         tile.heightCount * sizeof(float));
-    const auto pageAUploaded = heightUploaded.success ? uploadTexture(*weightPageA_,
-                                                            "WeightPageAUpload",
-                                                            rhi::TextureFormat::Rgba8Unorm,
-                                                            tile.weightPageA,
-                                                            tile.weightPageAByteCount)
-                                                      : heightUploaded;
-    const auto pageBUploaded = pageAUploaded.success ? uploadTexture(*weightPageB_,
-                                                           "WeightPageBUpload",
-                                                           rhi::TextureFormat::Rgba8Unorm,
-                                                           tile.weightPageB,
-                                                           tile.weightPageBByteCount)
-                                                     : pageAUploaded;
-    if (!pageBUploaded.success) {
-        TerrainGpuRhiUploaderResult result = failure(TerrainGpuPageBackendStatus::DiagnosticFailure,
-            "TerrainAsset tile upload transfer recording failed: ");
-        result.diagnostics += pageBUploaded.diagnostics;
-        return result;
+    if (uploaded.ok())
+        uploaded = uploadTexture(*weightPageA_,
+            "WeightPageAUpload",
+            rhi::TextureFormat::Rgba8Unorm,
+            tile.weightPageA,
+            tile.weightPageAByteCount);
+    if (uploaded.ok())
+        uploaded = uploadTexture(*weightPageB_,
+            "WeightPageBUpload",
+            rhi::TextureFormat::Rgba8Unorm,
+            tile.weightPageB,
+            tile.weightPageBByteCount);
+    if (!uploaded.ok())
+        return failure(
+            TerrainGpuPageBackendStatus::DiagnosticFailure, uploaded.status().diagnosticId());
+    const auto transferEnded = transfer.value()->end();
+    if (!transferEnded.ok())
+        return failure(
+            TerrainGpuPageBackendStatus::DiagnosticFailure, transferEnded.status().diagnosticId());
+    for (auto* texture : {heightPages_.get(), weightPageA_.get(), weightPageB_.get()}) {
+        const auto transitioned = encoder.value()->transition(
+            *texture, range, rhi::ResourceState::CopyDst, rhi::ResourceState::ShaderRead);
+        if (!transitioned.ok())
+            return failure(TerrainGpuPageBackendStatus::DiagnosticFailure,
+                transitioned.status().diagnosticId());
     }
-    const auto transferEnded = transfer->end();
-    if (!transferEnded.success) {
-        TerrainGpuRhiUploaderResult result = failure(TerrainGpuPageBackendStatus::DiagnosticFailure,
-            "TerrainAsset tile upload transfer pass finalization failed: ");
-        result.diagnostics += transferEnded.diagnostics;
-        return result;
-    }
-    const auto transitionToRead = [&](rhi::GpuTexture& texture) {
-        return encoder->transition(
-            texture, range, rhi::ResourceState::CopyDst, rhi::ResourceState::ShaderRead);
-    };
-    if (!transitionToRead(*heightPages_).success || !transitionToRead(*weightPageA_).success
-        || !transitionToRead(*weightPageB_).success) {
-        return failure(TerrainGpuPageBackendStatus::DiagnosticFailure,
-            "TerrainAsset tile upload could not transition page textures to ShaderRead");
-    }
-    auto commands = encoder->finish();
-    if (!commands || !device_->queue().submit(*commands).success) {
-        return failure(TerrainGpuPageBackendStatus::DiagnosticFailure,
-            "TerrainAsset tile upload submission failed");
-    }
+    auto commands = encoder.value()->finish();
+    if (!commands)
+        return failure(
+            TerrainGpuPageBackendStatus::DiagnosticFailure, commands.status().diagnosticId());
+    const auto submitted = device_->queue().submit(*commands.value());
+    if (!submitted.ok())
+        return failure(
+            TerrainGpuPageBackendStatus::DiagnosticFailure, submitted.status().diagnosticId());
     TerrainGpuRhiUploaderResult result;
     result.success = true;
     result.status = status_;
@@ -340,39 +332,42 @@ TerrainGpuRhiUploaderResult TerrainGpuRhiUploader::writePageTable(
     // that invalid host-write request by contract.
     OwnedPageTableSnapshot candidate;
     candidate.generation = nextPageTableGeneration_;
-    candidate.entries = device_->createBuffer({
+    auto bufferCreation0 = device_->createBuffer({
         desc_.label + "PageTableGeneration",
         static_cast<std::uint64_t>(desc_.maxTilePages) * sizeof(TerrainTilePageTableGpuRecord),
         rhi::ResourceUsage::StorageBuffer | rhi::ResourceUsage::CopyDst,
         rhi::MemoryUsage::CpuToGpu,
         rhi::ResourceState::ShaderRead,
     });
-    candidate.params = device_->createBuffer({
+    if (!bufferCreation0)
+        return failure(TerrainGpuPageBackendStatus::DiagnosticFailure,
+            bufferCreation0.status().diagnosticId());
+    candidate.entries = std::move(bufferCreation0).takeValue();
+    auto bufferCreation1 = device_->createBuffer({
         desc_.label + "PageTableParamsGeneration",
         sizeof(TerrainPageTableParamsGpu),
         rhi::ResourceUsage::UniformBuffer | rhi::ResourceUsage::CopyDst,
         rhi::MemoryUsage::CpuToGpu,
         rhi::ResourceState::ShaderRead,
     });
-    if (!candidate.entries || !candidate.params) {
+    if (!bufferCreation1)
         return failure(TerrainGpuPageBackendStatus::DiagnosticFailure,
-            "TerrainAsset page-table snapshot allocation failed");
-    }
-    rhi::CommandValidationResult tableWritten;
-    tableWritten.success = true;
+            bufferCreation1.status().diagnosticId());
+    candidate.params = std::move(bufferCreation1).takeValue();
+    auto tableWritten = rhi::Status::success();
     if (!records.empty()) {
         tableWritten = device_->writeBuffer(*candidate.entries,
             records.data(),
             records.size() * sizeof(TerrainTilePageTableGpuRecord));
     }
     const TerrainPageTableParamsGpu params{static_cast<std::uint32_t>(records.size()), 0u, 0u, 0u};
-    rhi::CommandValidationResult paramsWritten = tableWritten;
-    if (tableWritten.success) {
+    auto paramsWritten = tableWritten;
+    if (tableWritten.ok()) {
         paramsWritten = device_->writeBuffer(*candidate.params, &params, sizeof(params));
     }
-    if (!paramsWritten.success) {
-        return failure(TerrainGpuPageBackendStatus::DiagnosticFailure,
-            "TerrainAsset page-table buffer write failed");
+    if (!paramsWritten.ok()) {
+        return failure(
+            TerrainGpuPageBackendStatus::DiagnosticFailure, paramsWritten.diagnosticId());
     }
     if (activePageTable_.generation != 0u) {
         if (!retiredPageTables_.retire(submissionSerial, std::move(activePageTable_))) {

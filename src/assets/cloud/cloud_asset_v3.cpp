@@ -30,7 +30,7 @@ public:
         hash.appendU64(static_cast<std::uint32_t>(j));
         hash.appendU64(static_cast<std::uint32_t>(k));
         const auto value = hash.value();
-        return pcg::simplex_detail::perm[(value ^ (value >> 32u)) & 255u];
+        return noise::simplex_detail::perm[(value ^ (value >> 32u)) & 255u];
     }
 };
 
@@ -50,7 +50,7 @@ public:
 
     float sample(float x, float y, float z) const noexcept
     {
-        return pcg::Simplex3D<CloudCornerHash>::sample(x, y, z, hash_);
+        return noise::Simplex3D<CloudCornerHash>::sample(x, y, z, hash_);
     }
 };
 } // namespace

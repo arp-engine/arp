@@ -2,8 +2,9 @@
 
 #include "core/memory/cpu_allocator.h"
 #include "rhi/backends/vulkan/vulkan_allocator.h"
-#include "rhi/frontend/page_slice_allocator.h"
-#include "rhi/frontend/transfer_recorded_staging_upload.h"
+#include "rhi/frontend/memory/memory_upload_staging_budget.h"
+#include "rhi/frontend/memory/page_slice_allocator.h"
+#include "rhi/frontend/transfer/transfer_recorded_staging_upload.h"
 
 #include <atomic>
 #include <cstdint>
@@ -32,13 +33,13 @@ struct VulkanRhiStagingUploadPoolDesc {
     std::uint64_t alignmentBytes = 256;
     // Zero uses the explicit page-size bound for legacy backend callers.
     std::uint64_t maxRequestBytes = 0;
+    rhi::semantics::UploadStagingMetadataBudget metadata;
 };
 
 struct VulkanRhiStagingUploadRequest {
     core::pmr::String label{&core::defaultCpuMemoryResource()};
     std::uint64_t sizeBytes = 0;
     std::uint64_t alignmentBytes = 256;
-    std::uint64_t frameSerial = 0;
 };
 
 struct VulkanRhiStagingUploadSlice {
@@ -71,14 +72,7 @@ struct VulkanRhiStagingUploadPoolStats {
 
 class VulkanRhiStagingUploadPool {
 public:
-    /// Construct with an explicit CPU memory resource. When omitted, the
-    /// process-wide default resource is used. Threaded through to the pmr
-    /// pages vector so a backend can bind a per-instance intent/budget
-    /// (e.g. RhiHostStaging) instead of silently falling back to the global
-    /// default.
-    VulkanRhiStagingUploadPool(VulkanRhiStagingUploadPoolDesc desc,
-        VulkanRhiAllocator& allocator,
-        std::pmr::memory_resource* memoryResource = &core::defaultCpuMemoryResource());
+    VulkanRhiStagingUploadPool(VulkanRhiStagingUploadPoolDesc desc, VulkanRhiAllocator& allocator);
     ~VulkanRhiStagingUploadPool();
 
     static core::UniquePtr<VulkanRhiStagingUploadPool> prepareCold(
@@ -102,7 +96,6 @@ public:
         const std::shared_ptr<const rhi::OriginalCommandTextureUploadPackingSource>& packing,
         const rhi::OriginalTexturePoolInitializationBudget& budget,
         rhi::RecordedStagingUploadJournal& journal,
-        std::uint64_t frameSerial,
         rhi::GpuDevice* originalDevice = nullptr) noexcept;
     bool cancel(const VulkanRhiStagingUploadSlice& slice);
     bool cancel(const rhi::RecordedStagingUploadSlice& slice);
@@ -124,7 +117,8 @@ private:
 
     VulkanRhiStagingUploadPoolDesc desc_;
     VulkanRhiAllocator& allocator_;
-    std::pmr::memory_resource* memoryResource_;
+    std::shared_ptr<core::CpuMemoryQuota> metadataQuota_;
+    const char* metadataDiagnostic_ = nullptr;
     std::shared_ptr<Ledger> ledger_;
     core::pmr::Vector<Page> pages_;
     std::uint32_t policyRejections_ = 0;

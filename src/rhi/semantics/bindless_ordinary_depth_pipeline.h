@@ -16,6 +16,12 @@ public:
 
     static constexpr Decision lowering(Backend backend, std::uint32_t version = 1u) noexcept
     {
+        if (backend == Backend::WebGPU) {
+            Decision unavailable{};
+            unavailable.diagnostic = "RHI-WEBGPU-BINDLESS-UNSUPPORTED";
+            return unavailable;
+        }
+
         if (version != 1u)
             return {false, false, false, false, "RHI-BINDLESS-ORDINARY-DEPTH-PIPELINE-VERSION"};
         switch (backend) {
@@ -25,20 +31,23 @@ public:
             return {true, false, false, false, nullptr};
         case Backend::Metal:
             return {true, false, false, false, nullptr};
-        case Backend::WebGPU:
-            return {true, false, false, false, nullptr};
         case Backend::WebGL:
             return {false,
                 false,
                 false,
                 false,
                 "RHI-WEBGL1-BINDLESS-ORDINARY-DEPTH-PIPELINE-UNSUPPORTED"};
+        case Backend::WebGPU:
+            break;
         }
         return {};
     }
 
     static const char* inspect(Backend backend, const DescriptorBindingDesc& binding) noexcept
     {
+        if (backend == Backend::WebGPU)
+            return "RHI-WEBGPU-BINDLESS-UNSUPPORTED";
+
         const auto decision = lowering(backend);
         if (!decision.declarationAvailable)
             return decision.diagnostic;

@@ -22,7 +22,7 @@ int main()
     sceneColorDesc.mipLevelCount = 4;
     sceneColorDesc.arrayLayerCount = 6;
 
-    auto sceneColor = device->createTexture(sceneColorDesc);
+    auto sceneColor = device->createTexture(sceneColorDesc).takeValue();
     assert(sceneColor);
     assert(sceneColor->state() == ResourceState::Undefined);
 
@@ -37,7 +37,7 @@ int main()
     sceneColorViewDesc.arrayLayerCount = 3;
     sceneColorViewDesc.aspect = TextureAspect::Color;
 
-    auto sceneColorView = device->createTextureView(*sceneColor, sceneColorViewDesc);
+    auto sceneColorView = device->createTextureView(*sceneColor, sceneColorViewDesc).takeValue();
     assert(sceneColorView);
     assert(sceneColorView->textureId() == sceneColor->id());
     assert(sceneColorView->desc().baseMipLevel == 1u);
@@ -67,16 +67,18 @@ int main()
     wrongUsageView.usage = TextureUsage::Storage;
     assert(!device->createTextureView(*sceneColor, wrongUsageView));
 
-    auto depthTexture = device->createTexture({
-        "DepthTexture",
-        {128, 128, 1},
-        TextureFormat::D32Float,
-        TextureUsage::RenderAttachment | TextureUsage::Sampled,
-        MemoryUsage::GpuOnly,
-        ResourceState::Undefined,
-        1,
-        1,
-    });
+    auto depthTexture = device
+                            ->createTexture({
+                                "DepthTexture",
+                                {128, 128, 1},
+                                TextureFormat::D32Float,
+                                TextureUsage::RenderAttachment | TextureUsage::Sampled,
+                                MemoryUsage::GpuOnly,
+                                ResourceState::Undefined,
+                                1,
+                                1,
+                            })
+                            .takeValue();
     assert(depthTexture);
     TextureViewDesc depthViewDesc;
     depthViewDesc.label = "DepthView";
@@ -100,7 +102,7 @@ int main()
     uniformBufferDesc.sizeBytes = 1024;
     uniformBufferDesc.usage = ResourceUsage::UniformBuffer | ResourceUsage::StorageBuffer;
     uniformBufferDesc.memory = MemoryUsage::GpuOnly;
-    auto uniformBuffer = device->createBuffer(uniformBufferDesc);
+    auto uniformBuffer = device->createBuffer(uniformBufferDesc).takeValue();
     assert(uniformBuffer);
 
     BufferViewDesc uniformViewDesc;
@@ -109,7 +111,7 @@ int main()
     uniformViewDesc.sizeBytes = 256;
     uniformViewDesc.strideBytes = 16;
     uniformViewDesc.usage = ResourceUsage::UniformBuffer;
-    auto uniformView = device->createBufferView(*uniformBuffer, uniformViewDesc);
+    auto uniformView = device->createBufferView(*uniformBuffer, uniformViewDesc).takeValue();
     assert(uniformView);
     assert(uniformView->bufferId() == uniformBuffer->id());
     assert(uniformView->desc().offsetBytes == 128u);
@@ -132,21 +134,22 @@ int main()
     mipLayerRange.arrayLayerCount = 1;
     mipLayerRange.aspect = TextureAspect::Color;
 
-    auto encoder = device->createCommandEncoder({"SubresourceTransitions"});
+    auto encoder = device->createCommandEncoder({"SubresourceTransitions"}).takeValue();
     const auto subresourceBarrier = encoder->transition(
         *sceneColor, mipLayerRange, ResourceState::Undefined, ResourceState::ShaderRead);
-    assert(subresourceBarrier.success);
+    assert(subresourceBarrier.ok());
     assert(sceneColor->state() == ResourceState::Undefined);
     assert(sceneColor->subresourceState(mipLayerRange) == ResourceState::ShaderRead);
 
     const auto mismatchedSubresourceBarrier = encoder->transition(
         *sceneColor, mipLayerRange, ResourceState::Undefined, ResourceState::ColorAttachment);
-    assert(!mismatchedSubresourceBarrier.success);
-    assert(mismatchedSubresourceBarrier.diagnostics.find("subresource") != std::pmr::string::npos);
+    assert(!mismatchedSubresourceBarrier.ok());
+    assert(mismatchedSubresourceBarrier.status().diagnosticIdView().find("subresource")
+        != std::pmr::string::npos);
 
     const auto commandBuffer = encoder->finish();
     assert(commandBuffer);
-    assert(commandBuffer->commandCount() == 1u);
+    assert(commandBuffer.value()->commandCount() == 1u);
 
     const auto vulkan = nativeBackendCapabilityContract(Backend::Vulkan);
     const auto vulkanTextureView =

@@ -17,7 +17,7 @@
 #include "renderer/render_graph/render_graph.h"
 #include "renderer/render_graph/render_graph_topology_dump.h"
 #include "rhi/backends/null/null_backend.h"
-#include "rhi/frontend/resource_state_sequence.h"
+#include "rhi/semantics/resource_state_sequence.h"
 
 #include <cassert>
 #include <cctype>
@@ -603,9 +603,11 @@ void test_subpass_recompiles_after_reset()
     inputLayout.name = "ResetSubpassInputSet";
     inputLayout.bindings.push_back(
         {0, arp::rhi::DescriptorType::InputAttachment, arp::rhi::ShaderStage::Fragment});
-    auto descriptorArena = device->createDescriptorArena({"ResetSubpassInputArena", 1, 1});
+    auto descriptorArena =
+        device->createDescriptorArena({"ResetSubpassInputArena", 1, 1}).takeValue();
     assert(descriptorArena);
-    auto inputSet = descriptorArena->allocateDescriptorSet({"ResetSubpassInputSet", inputLayout});
+    auto inputSet =
+        descriptorArena->allocateDescriptorSet({"ResetSubpassInputSet", inputLayout}).takeValue();
     assert(inputSet);
     arp::rhi::DescriptorSet* inputSets[] = {inputSet.get()};
     std::uint32_t executionCount = 0;

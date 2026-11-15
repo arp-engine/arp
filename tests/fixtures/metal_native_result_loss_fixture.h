@@ -4,6 +4,7 @@
 #include "rhi/backends/metal/metal_native_commands.h"
 #include "rhi/backends/metal/metal_native_runtime.h"
 #include "rhi/backends/metal/metal_original_device_native_loss.h"
+#include "rhi/frontend/resource/resource_device_validation.h"
 #include "rhi/gpu_device.h"
 
 #include <cstdio>
@@ -32,24 +33,24 @@ public:
         using namespace rhi_metal;
         const OriginalDeviceNativeResultLossBudget budget{1u, true, 1u, 2u, bytes};
         const auto domain = quota(), metadata = quota();
-        auto device = createMetalRhiDevice(desc);
+        auto device = createMetalRhiDevice(desc).takeValue();
         assert(device);
-        require(device->prepareOriginalDeviceNativeResultLoss(budget, metadata),
+        require(device->prepareOriginalDeviceNativeResultLoss(budget, metadata).diagnosticId(),
             "RHI-ORIGINAL-DEVICE-LOSS-DOMAIN-UNPREPARED");
-        assert(!device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, domain));
-        require(device->prepareOriginalDeviceNativeResultLoss(budget, domain),
+        assert(device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, domain).ok());
+        require(device->prepareOriginalDeviceNativeResultLoss(budget, domain).diagnosticId(),
             "RHI-ORIGINAL-DEVICE-LOSS-QUOTA-DOMAIN");
         {
             core::CpuMemoryQuotaLease pressure(metadata, bytes);
             assert(pressure.charged());
-            require(device->prepareOriginalDeviceNativeResultLoss(budget, metadata),
+            require(device->prepareOriginalDeviceNativeResultLoss(budget, metadata).diagnosticId(),
                 "RHI-ORIGINAL-RESULT-LOSS-ALLOCATION");
         }
         assert(!metadata->liveBytes()
-            && !device->prepareOriginalDeviceNativeResultLoss(budget, metadata));
+            && device->prepareOriginalDeviceNativeResultLoss(budget, metadata).ok());
         const char* id = nullptr;
-        auto observation = device->observeOriginalDeviceNativeLoss(id);
-        assert(observation && !id);
+        auto observation = device->observeOriginalDeviceNativeLoss();
+        assert(observation);
         const auto source = sharedMetalRhiOriginalResultLossSource();
         assert(source && !source->lost());
         const auto registryQuota = quota();
@@ -57,19 +58,25 @@ public:
             OriginalResourceRegistrationBudget registration{9u, true, 1u, 1u, 1u, 32u, bytes};
             registration.maxDescriptorArenas = registration.maxDescriptorSets = 1u;
             registration.samplers = {1u, true, 1u};
-            require(device->prepareOriginalDescriptorNativeLossRegistration(
-                        {1u, true}, registration, registryQuota, *observation),
+            require(device
+                        ->prepareOriginalDescriptorNativeLossRegistration(
+                            {1u, true}, registration, registryQuota, observation.value())
+                        .diagnosticId(),
                 "RHI-ORIGINAL-DESCRIPTOR-LOSS-DOMAIN");
-            require(device->prepareOriginalDescriptorNativeLossRegistration(
-                        {2u, true}, registration, metadata, *observation),
+            require(device
+                        ->prepareOriginalDescriptorNativeLossRegistration(
+                            {2u, true}, registration, metadata, observation.value())
+                        .diagnosticId(),
                 "RHI-ORIGINAL-DESCRIPTOR-LOSS-QUOTA-DOMAIN");
-            assert(!device->prepareOriginalDescriptorNativeLossRegistration(
-                {2u, true}, registration, registryQuota, *observation));
+            assert(device
+                    ->prepareOriginalDescriptorNativeLossRegistration(
+                        {2u, true}, registration, registryQuota, observation.value())
+                    .ok());
             const auto gpuBytes = device->memoryStats().allocatedBytes;
             BufferDesc bd;
             bd.sizeBytes = 16u;
             bd.usage = ResourceUsage::StorageBuffer;
-            auto buffer = device->createBuffer(bd);
+            auto buffer = device->createBuffer(bd).takeValue();
             assert(buffer && !device->validateOriginalResourceRegistration(*buffer));
             TextureDesc td;
             td.extent = {2u, 2u, 1u};
@@ -77,7 +84,8 @@ public:
             td.usage =
                 TextureUsage::Sampled | TextureUsage::RenderAttachment | TextureUsage::CopySrc;
             td.initialState = ResourceState::Undefined;
-            const auto nativeBytes = device->queryOriginalContentTextureAllocation(td, id, 4u);
+            const auto nativeBytes =
+                device->queryOriginalContentTextureAllocation(td, 4u).takeValue();
             assert(nativeBytes && !id);
             const auto contentQuota = quota(), wrapperQuota = quota();
             OriginalTextureContentCreationBudget contentBudget{
@@ -88,18 +96,27 @@ public:
                 {
                     core::CpuMemoryQuotaLease pressure(contentQuota, bytes);
                     assert(pressure.charged());
-                    assert(
-                        !device->createOriginalContentTexture(td, contentBudget, contentQuota, id));
-                    require(id, "RHI-CANONICAL-CONTENT-CREATION-ALLOCATION");
+                    const auto contentRefusal98 =
+                        device->createOriginalContentTexture(td, contentBudget, contentQuota);
+                    assert(!contentRefusal98);
+                    require(contentRefusal98.status().diagnosticId(),
+                        "RHI-CANONICAL-CONTENT-CREATION-ALLOCATION");
                 }
-                assert(!device->createOriginalContentTexture(td, contentBudget, wrapperQuota, id));
-                require(id, "RHI-CANONICAL-CONTENT-CREATION-QUOTA-DOMAIN");
+                const auto contentRefusal101 =
+                    device->createOriginalContentTexture(td, contentBudget, wrapperQuota);
+                assert(!contentRefusal101);
+                require(contentRefusal101.status().diagnosticId(),
+                    "RHI-CANONICAL-CONTENT-CREATION-QUOTA-DOMAIN");
                 auto insufficient = contentBudget;
                 --insufficient.maxNativeAllocationBytes;
-                assert(!device->createOriginalContentTexture(td, insufficient, contentQuota, id));
-                require(id, "RHI-METAL-CONTENT-CREATION-NATIVE-BUDGET");
+                const auto contentRefusal105 =
+                    device->createOriginalContentTexture(td, insufficient, contentQuota);
+                assert(!contentRefusal105);
+                require(contentRefusal105.status().diagnosticId(),
+                    "RHI-METAL-CONTENT-CREATION-NATIVE-BUDGET");
                 assert(!contentQuota->liveBytes() && !wrapperQuota->liveBytes());
-                texture = device->createOriginalContentTexture(td, contentBudget, contentQuota, id);
+                texture = device->createOriginalContentTexture(td, contentBudget, contentQuota)
+                              .takeValue();
             }
             if (id)
                 std::fprintf(stderr, "Metal original content: %s\n", id);
@@ -118,7 +135,7 @@ public:
             assert(texture->allocation().estimatedSizeBytes == nativeBytes);
             TextureViewDesc vd;
             vd.format = td.format;
-            auto view = device->createTextureView(*texture, vd);
+            auto view = device->createTextureView(*texture, vd).takeValue();
             assert(view && !device->validateOriginalResourceRegistration(*view));
             assert(nativeTexture->originalContentExclusive()
                 && metalRhiNativePayloadFor(*view)->originalContentExclusive());
@@ -126,12 +143,12 @@ public:
                         metalRhiIssuingResourceRegistry(*device), texture->id()),
                 "RHI-TEXTURE-CONTENT-EXCLUSIVE-USE");
             {
-                auto encoder = device->createCommandEncoder({});
+                auto encoder = device->createCommandEncoder({}).takeValue();
                 assert(encoder);
                 const auto transition = encoder->transition(
                     *texture, ResourceState::Undefined, ResourceState::ColorAttachment);
-                assert(!transition.success);
-                require(transition.diagnostics.c_str(), "RHI-TEXTURE-CONTENT-EXCLUSIVE-USE");
+                assert(!transition.ok());
+                require(transition.status().diagnosticId(), "RHI-TEXTURE-CONTENT-EXCLUSIVE-USE");
                 core::pmr::String message;
                 auto probe = createMetalRhiNativeCommandPayload("Original exclusive denial",
                     metalRhiIssuingResourceRegistry(*device),
@@ -160,12 +177,12 @@ public:
                 require(message.c_str(), "RHI-TEXTURE-CONTENT-EXCLUSIVE-USE");
                 assert(texture->state() == ResourceState::Undefined && !content->diagnostic());
             }
-            auto sampler = device->createSampler({});
+            auto sampler = device->createSampler({}).takeValue();
             assert(sampler && !device->validateOriginalResourceRegistration(*sampler));
             DescriptorArenaDesc ad;
             ad.maxSets = 1u;
             ad.maxDescriptors = 2u;
-            auto arena = core::shareUnique(device->createOriginalDescriptorArena(ad));
+            auto arena = core::shareUnique(device->createOriginalDescriptorArena(ad).takeValue());
             assert(arena);
             DescriptorSetDesc sd;
             sd.label = "Original loss descriptor";
@@ -174,12 +191,11 @@ public:
                 {0u, DescriptorType::StorageBuffer, ShaderStage::Fragment, 1u});
             sd.layout.bindings.push_back(
                 {1u, DescriptorType::SampledTexture, ShaderStage::Fragment, 1u});
-            auto set = device->allocateOriginalDescriptorSet(arena, sd);
-            if (!set)
-                std::fprintf(stderr,
-                    "Metal loss set: %s\n",
-                    device->lastOriginalResourceRegistrationDiagnostic().data());
-            assert(set);
+            auto created = device->allocateOriginalDescriptorSet(arena, sd);
+            if (!created)
+                std::fprintf(stderr, "Metal loss set: %s\n", created.status().diagnosticId());
+            assert(created);
+            auto set = std::move(created).takeValue();
             const auto denied = set->write({1u,
                 DescriptorType::SampledTexture,
                 view->id(),
@@ -209,12 +225,12 @@ public:
                 td.format = format;
                 contentBudget.maxTexelBytes = format == TextureFormat::Rgba16Float ? 32u : 16u;
                 contentBudget.maxNativeAllocationBytes =
-                    device->queryOriginalContentTextureAllocation(td, id, 4u);
+                    device->queryOriginalContentTextureAllocation(td, 4u).takeValue();
                 assert(contentBudget.maxNativeAllocationBytes && !id);
                 {
                     core::CpuMemoryQuotaScope scope(wrapperQuota);
-                    texture =
-                        device->createOriginalContentTexture(td, contentBudget, contentQuota, id);
+                    texture = device->createOriginalContentTexture(td, contentBudget, contentQuota)
+                                  .takeValue();
                 }
                 if (id)
                     std::fprintf(stderr, "Metal original content format: %s\n", id);
@@ -251,7 +267,7 @@ public:
                     assert(!semantics::TextureUploadDestinationValidation::validate(
                         uploadDesc, texelBytes, ResourceState::Undefined));
                     const auto nativeLimit =
-                        device->queryOriginalContentTextureAllocation(uploadDesc, id, 3u);
+                        device->queryOriginalContentTextureAllocation(uploadDesc, 3u).takeValue();
                     if (id)
                         std::fprintf(stderr, "Metal upload creation query: %s\n", id);
                     assert(nativeLimit && !id);
@@ -261,17 +277,23 @@ public:
                         core::CpuMemoryQuotaScope scope(wrapperQuota);
                         auto less = uploadBudget;
                         --less.maxNativeAllocationBytes;
-                        assert(!device->createOriginalContentTexture(
-                            uploadDesc, less, contentQuota, id));
-                        require(id, "RHI-METAL-CONTENT-CREATION-NATIVE-BUDGET");
+                        const auto contentRefusal270 =
+                            device->createOriginalContentTexture(uploadDesc, less, contentQuota);
+                        assert(!contentRefusal270);
+                        require(contentRefusal270.status().diagnosticId(),
+                            "RHI-METAL-CONTENT-CREATION-NATIVE-BUDGET");
                         less = uploadBudget;
                         --less.maxTexelBytes;
-                        assert(!device->createOriginalContentTexture(
-                            uploadDesc, less, contentQuota, id));
-                        require(id, "RHI-CANONICAL-CONTENT-CREATION-BYTE-CAPACITY");
+                        const auto contentRefusal275 =
+                            device->createOriginalContentTexture(uploadDesc, less, contentQuota);
+                        assert(!contentRefusal275);
+                        require(contentRefusal275.status().diagnosticId(),
+                            "RHI-CANONICAL-CONTENT-CREATION-BYTE-CAPACITY");
                         assert(!contentQuota->liveBytes() && !wrapperQuota->liveBytes());
-                        texture = device->createOriginalContentTexture(
-                            uploadDesc, uploadBudget, contentQuota, id);
+                        texture = device
+                                      ->createOriginalContentTexture(
+                                          uploadDesc, uploadBudget, contentQuota)
+                                      .takeValue();
                     }
                     if (id)
                         std::fprintf(stderr, "Metal upload creation: %s\n", id);
@@ -293,17 +315,17 @@ public:
                     uploadView.dimension = dimension;
                     uploadView.mipLevelCount = uploadDesc.mipLevelCount;
                     uploadView.arrayLayerCount = uploadDesc.arrayLayerCount;
-                    view = device->createTextureView(*texture, uploadView);
+                    view = device->createTextureView(*texture, uploadView).takeValue();
                     assert(view && !device->validateOriginalResourceRegistration(*view)
                         && metalRhiNativePayloadFor(*view)->originalContentExclusive());
                     require(metalRhiOriginalTextureAccessDiagnostic(
                                 metalRhiIssuingResourceRegistry(*device), texture->id()),
                         "RHI-TEXTURE-CONTENT-EXCLUSIVE-USE");
-                    auto ordinary = device->createCommandEncoder({});
+                    auto ordinary = device->createCommandEncoder({}).takeValue();
                     assert(ordinary);
                     assert(!ordinary
                             ->transition(*texture, ResourceState::Undefined, ResourceState::CopyDst)
-                            .success);
+                            .ok());
                     assert(!original->diagnostic() && texture->state() == ResourceState::Undefined);
                     ordinary.reset();
                     view.reset();
@@ -322,10 +344,10 @@ public:
                 }
         }
         const auto otherDomain = quota(), otherMetadata = quota();
-        auto other = createMetalRhiDevice(desc);
+        auto other = createMetalRhiDevice(desc).takeValue();
         assert(other);
-        assert(!other->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, otherDomain));
-        require(other->prepareOriginalDeviceNativeResultLoss(budget, otherMetadata),
+        assert(other->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, otherDomain).ok());
+        require(other->prepareOriginalDeviceNativeResultLoss(budget, otherMetadata).diagnosticId(),
             "RHI-METAL-RESULT-LOSS-SOURCE-CAPACITY");
         assert(!otherMetadata->liveBytes());
         {
@@ -337,40 +359,62 @@ public:
             auto done = command->preparedCompletionState();
             MetalRhiNativeQueueStats queue;
             assert(command->submit(queue, done, {}, 0u, {}, 0u, message));
-            done->wait();
-            assert(done->isComplete() && !observation->diagnostic() && !source->lost());
+            done->wait().requireSuccess();
+            assert(done->isComplete() && !observation.value().diagnostic() && !source->lost());
         }
         assert(!CpuQuotaFactoryFixture::verifyHotNoAllocation(
             std::array{domain, metadata}, [&]() noexcept -> const char* {
                 source->observeDeviceRemoval(metadata.get());
-                return observation->diagnostic();
+                return observation.value().diagnostic();
             }));
-        assert(!device->detachOriginalDeviceNativeLoss());
-        require(observation->diagnostic(), "RHI-ORIGINAL-DEVICE-LIFETIME-RETIRED");
+        assert(device->detachOriginalDeviceNativeLoss().ok());
+        require(observation.value().diagnostic(), "RHI-ORIGINAL-DEVICE-LIFETIME-RETIRED");
         device.reset();
-        observation.reset();
+        static_cast<void>(std::move(observation).takeValue());
         assert(!domain->liveBytes() && !metadata->liveBytes() && !registryQuota->liveBytes());
-        assert(!other->prepareOriginalDeviceNativeResultLoss(budget, otherMetadata));
-        auto fresh = other->observeOriginalDeviceNativeLoss(id);
-        assert(fresh && !id);
+        assert(other->prepareOriginalDeviceNativeResultLoss(budget, otherMetadata).ok());
+        auto fresh = other->observeOriginalDeviceNativeLoss();
+        assert(fresh);
+        // Same real native device, with no sink and no Original opt-in. Its
+        // admission must observe the actual backend source independently.
+        auto ordinary = createMetalRhiDevice(desc).takeValue();
+        assert(ordinary);
+        auto ordinaryEncoder =
+            ordinary->createCommandEncoder({"OrdinaryLossAdmission"}).takeValue();
+        const auto* capabilities = &ordinary->capabilities();
+        const auto recorded = ordinaryEncoder->recordedCommandCount();
         // Inject only the negative result consumer, after genuine healthy GPU
         // completion. This is not hardware removal or a native execution proof.
         std::thread worker([&] {
             source->observeDeviceRemoval(source->device().get());
         });
         for (std::size_t i = 0u; i < 1024u; ++i)
-            (void)fresh->diagnostic();
+            (void)fresh.value().diagnostic();
         worker.join();
-        require(fresh->diagnostic(), "RHI-ORIGINAL-DEVICE-LIFETIME-NATIVE-LOST");
+        require(fresh.value().diagnostic(), "RHI-ORIGINAL-DEVICE-LIFETIME-NATIVE-LOST");
+        const auto allocations = core::defaultCpuAllocator().stats().allocationCount;
+        require(ordinaryEncoder->beginComputePass({}).status().diagnosticId(), "RHI-DEVICE-LOST");
+        require(ordinaryEncoder->finish().status().diagnosticId(), "RHI-DEVICE-LOST");
+        for (unsigned i = 0u; i < 1024u; ++i) {
+            assert(ordinary->availability().state == DeviceAvailabilityState::Lost);
+            assert(&ordinary->capabilities() == capabilities);
+        }
+        assert(ordinaryEncoder->recordedCommandCount() == recorded
+            && core::defaultCpuAllocator().stats().allocationCount == allocations);
+        ordinaryEncoder.reset();
+        ordinary.reset();
         other.reset();
-        require(fresh->diagnostic(), "RHI-ORIGINAL-DEVICE-LIFETIME-NATIVE-LOST");
-        fresh.reset();
+        require(fresh.value().diagnostic(), "RHI-ORIGINAL-DEVICE-LIFETIME-NATIVE-LOST");
+        static_cast<void>(std::move(fresh).takeValue());
         assert(!otherDomain->liveBytes() && !otherMetadata->liveBytes());
-        device = createMetalRhiDevice(desc);
+        device = createMetalRhiDevice(desc).takeValue();
         assert(device);
-        assert(!device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, domain));
-        require(device->prepareOriginalDeviceNativeResultLoss(budget, metadata),
-            "RHI-METAL-RESULT-LOSS-DEVICE-LOST");
+        require(
+            device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, domain).diagnosticId(),
+            "RHI-DEVICE-LOST");
+        // The shared facade refuses before preparing a new lifetime. Retain
+        // the source's independent lost-subscription refusal coverage too.
+        require(source->attach({}), "RHI-METAL-RESULT-LOSS-DEVICE-LOST");
         device.reset();
         assert(!domain->liveBytes() && !metadata->liveBytes());
         std::puts(

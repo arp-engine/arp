@@ -3,11 +3,11 @@
 #include "core/memory/cpu_allocator.h"
 #include "reflection/reflection.h"
 #include "reflection/reflection_macros.h"
-#include "scriptvm/runtime/value.h"
+#include "script/runtime/value.h"
 
 #include <cstdint>
 
-namespace arp::scriptvm::plugins::io {
+namespace arp::script::plugins::io {
 
 using arp::core::pmr::String;
 using arp::reflection::hlist;
@@ -71,11 +71,11 @@ struct IoBinaryResult final {
     String diagnostics{&arp::core::defaultCpuMemoryResource()};
 
     AFUNC(Name = "data")
-    arp::scriptvm::Value data() const;
+    arp::script::Value data() const;
     AFUNC(Name = "byte_count")
     std::int64_t byteCount() const;
 
-    arp::scriptvm::Value bytes;
+    arp::script::Value bytes;
 };
 
 ASTRUCT()
@@ -127,4 +127,4 @@ IoHashResult hashFile(const String& path);
 AFUNC(Name = "hash_text")
 IoHashResult hashText(const String& text);
 
-} // namespace arp::scriptvm::plugins::io
+} // namespace arp::script::plugins::io

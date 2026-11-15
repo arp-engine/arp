@@ -18,7 +18,7 @@ inline bool registerScene2DComponents(scene::SceneComponentFactory& factory,
     resource::ResourceManager& resources,
     core::SharedPtr<physics2d::PhysicsWorld2D> world,
     audio::AudioSystem* audio,
-    core::SharedPtr<const core::pmr::Vector<renderer::ui::SpriteGlyph>> font,
+    core::SharedPtr<const core::pmr::Vector<scene2d::SpriteGlyph>> font,
     Scene2DComponentBudget budget)
 {
     if (!world || !world->valid() || !font || !budget.animationEvents || !budget.timerEvents

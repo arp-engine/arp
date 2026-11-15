@@ -3,7 +3,7 @@
 #include "core/memory/cpu_allocator.h"
 #include "core/text/utf8.h"
 #include "renderer/ui/ui_glyph_atlas.h"
-#include "ui/ui.h"
+#include "ui/layout_geometry.h"
 #include "ui/ui_font.h"
 #include "ui/ui_font_face_cache.h"
 

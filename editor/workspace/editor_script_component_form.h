@@ -14,13 +14,13 @@ namespace arp::editor {
 class EditorScriptComponentForm final {
 public:
     static EditorScriptComponentForm create(const EditorSceneDocument&,
-        const scriptvm::ScriptComponentIdentity&,
+        const script::ScriptComponentIdentity&,
         bool enabled,
         EditorScriptArchiveBudget);
     static EditorScriptComponentForm fromState(
         const EditorSceneDocument&, const EditorScriptComponentState&, EditorScriptArchiveBudget);
 
-    const scriptvm::ScriptComponentIdentity& identity() const noexcept { return identity_; }
+    const script::ScriptComponentIdentity& identity() const noexcept { return identity_; }
 
     const core::pmr::String& displayName() const noexcept;
 
@@ -44,13 +44,13 @@ public:
 
 private:
     EditorScriptComponentForm(const EditorSceneDocument&,
-        const scriptvm::ScriptComponentIdentity&,
+        const script::ScriptComponentIdentity&,
         bool,
         EditorScriptArchiveBudget);
     void requireOwner(const EditorSceneDocument&) const;
     core::SharedPtr<const EditorScriptComponentCatalog> catalog_;
     core::LifetimeEpoch::Ticket owner_;
-    scriptvm::ScriptComponentIdentity identity_;
+    script::ScriptComponentIdentity identity_;
     EditorScriptArchiveBudget budget_;
     core::pmr::Vector<std::optional<core::pmr::String>> values_;
     std::size_t valueBytes_ = 0;

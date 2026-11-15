@@ -4,7 +4,7 @@
 #include "original_descriptor_buffer_binding_fixture.h"
 #include "original_typed_dependency_decision_fixture.h"
 #include "rhi/backends/null/null_backend.h"
-#include "rhi/frontend/command_recording.h"
+#include "rhi/frontend/command/command_recording.h"
 #include "rhi/semantics/command_lowering.h"
 
 #include <cstdio>

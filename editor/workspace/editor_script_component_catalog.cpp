@@ -28,13 +28,13 @@ bool EditorScriptComponentCatalog::prepare(core::SharedPtr<const EditorScriptMod
         core::SharedPtr<EditorScriptComponentCatalog> candidate;
         {
             core::CpuMemoryQuotaScope scope(quota);
-            core::pmr::Vector<core::SharedPtr<scriptvm::ScriptComponentModule>> prepared;
+            core::pmr::Vector<core::SharedPtr<script::ScriptComponentModule>> prepared;
             prepared.reserve(modules->entries().size());
             for (const auto& entry : modules->entries())
                 prepared.push_back(entry.module);
             scene::SceneComponentFactory factory;
             if (!prepared.empty()
-                && !scriptvm::registerScriptComponentPersistence(factory,
+                && !script::registerScriptComponentPersistence(factory,
                     std::move(prepared),
                     ProjectManifestBudget{}.maxScriptModules,
                     diagnostic))
@@ -88,7 +88,7 @@ bool EditorScriptComponentCatalog::prepare(core::SharedPtr<const EditorScriptMod
 }
 
 const EditorScriptComponentCatalog::Entry* EditorScriptComponentCatalog::find(
-    const scriptvm::ScriptComponentIdentity& identity) const noexcept
+    const script::ScriptComponentIdentity& identity) const noexcept
 {
     for (const auto& entry : entries_)
         if (entry.identity.scriptResourceId == identity.scriptResourceId

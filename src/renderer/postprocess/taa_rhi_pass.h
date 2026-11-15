@@ -144,12 +144,33 @@ inline RendererResult validateTaaDrawDesc(const TaaRhiDrawDesc& desc)
     return RendererResult{true, ""};
 }
 
-inline RendererResult recordTaaDrawCommands(
-    rhi::CommandEncoder& encoder, const TaaRhiDrawDesc& desc)
+// FrameGraph owns its input transitions; standalone recording owns them here.
+inline RendererResult recordTaaPass(
+    rhi::CommandEncoder& encoder, const TaaRhiDrawDesc& desc, bool transitionInputs = true)
 {
     const auto validated = validateTaaDrawDesc(desc);
     if (!validated.success) {
         return validated;
+    }
+
+    if (transitionInputs) {
+        rhi::GpuTexture* inputs[] = {
+            &desc.currentColor,
+            &desc.historyColor,
+            &desc.velocity,
+            &desc.depth,
+            &desc.reactive,
+            &desc.historyDepth,
+            &desc.historyMoments,
+        };
+        for (auto* texture : inputs) {
+            if (texture->state() == rhi::ResourceState::ShaderRead)
+                continue;
+            const auto transitioned =
+                encoder.transition(*texture, texture->state(), rhi::ResourceState::ShaderRead);
+            if (!transitioned.ok())
+                return RendererResult{false, transitioned.status().diagnosticId()};
+        }
     }
 
     rhi::RenderPassDesc passDesc;
@@ -171,71 +192,47 @@ inline RendererResult recordTaaDrawCommands(
     });
     auto pass = encoder.beginRenderPass(passDesc);
     if (!pass) {
-        return RendererResult{false, encoder.lastValidation().diagnostics};
+        return RendererResult{false,
+            arp::core::pmr::String(
+                pass.status().diagnosticIdView(), &arp::core::defaultCpuMemoryResource())};
     }
     const auto outputExtent = desc.outputColor.desc().extent;
     const auto pipeline =
-        bindRasterPipeline(*pass, desc.pipeline, {outputExtent.width, outputExtent.height});
-    if (!pipeline.success) {
-        pass->end();
-        return RendererResult{false, pipeline.diagnostics};
+        bindRasterPipeline(*pass.value(), desc.pipeline, {outputExtent.width, outputExtent.height});
+    if (!pipeline.ok()) {
+        pass.value()->end();
+        return RendererResult{false,
+            arp::core::pmr::String(
+                pipeline.status().diagnosticIdView(), &arp::core::defaultCpuMemoryResource())};
     }
-    const auto descriptor = pass->bindDescriptorSet(kTaaInputSetIndex, desc.descriptorSet);
-    if (!descriptor.success) {
-        pass->end();
-        return RendererResult{false, descriptor.diagnostics};
+    const auto descriptor = pass.value()->bindDescriptorSet(kTaaInputSetIndex, desc.descriptorSet);
+    if (!descriptor.ok()) {
+        pass.value()->end();
+        return RendererResult{false,
+            arp::core::pmr::String(
+                descriptor.status().diagnosticIdView(), &arp::core::defaultCpuMemoryResource())};
     }
-    const auto push = pass->pushConstants(rhi::ShaderStage::Vertex | rhi::ShaderStage::Fragment,
-        0,
-        sizeof(TaaPushConstants),
-        &desc.pushConstants);
-    if (!push.success) {
-        pass->end();
-        return RendererResult{false, push.diagnostics};
+    const auto push =
+        pass.value()->pushConstants(rhi::ShaderStage::Vertex | rhi::ShaderStage::Fragment,
+            0,
+            sizeof(TaaPushConstants),
+            &desc.pushConstants);
+    if (!push.ok()) {
+        pass.value()->end();
+        return RendererResult{false,
+            arp::core::pmr::String(
+                push.status().diagnosticIdView(), &arp::core::defaultCpuMemoryResource())};
     }
-    const auto draw = pass->draw(3, 1, 0, 0);
-    if (!draw.success) {
-        pass->end();
-        return RendererResult{false, draw.diagnostics};
+    const auto draw = pass.value()->draw(3, 1, 0, 0);
+    if (!draw.ok()) {
+        pass.value()->end();
+        return RendererResult{false,
+            arp::core::pmr::String(
+                draw.status().diagnosticIdView(), &arp::core::defaultCpuMemoryResource())};
     }
-    const auto end = pass->end();
-    return RendererResult{end.success, end.diagnostics};
-}
-
-inline RendererResult recordTaaPass(rhi::CommandEncoder& encoder, const TaaRhiDrawDesc& desc)
-{
-    const auto validated = validateTaaDrawDesc(desc);
-    if (!validated.success) {
-        return validated;
-    }
-
-    // Transition all sampled inputs to ShaderRead. The output stays as a
-    // color attachment (the render pass declares it DontCare -> Store).
-    auto transitionInput = [&](rhi::GpuTexture& tex) -> RendererResult {
-        if (tex.state() != rhi::ResourceState::ShaderRead) {
-            const auto t = encoder.transition(tex, tex.state(), rhi::ResourceState::ShaderRead);
-            if (!t.success) {
-                return RendererResult{false, t.diagnostics};
-            }
-        }
-        return RendererResult{true, ""};
-    };
-    const auto transitions = {
-        transitionInput(desc.currentColor),
-        transitionInput(desc.historyColor),
-        transitionInput(desc.velocity),
-        transitionInput(desc.depth),
-        transitionInput(desc.reactive),
-        transitionInput(desc.historyDepth),
-        transitionInput(desc.historyMoments),
-    };
-    for (const auto& t : transitions) {
-        if (!t.success) {
-            return t;
-        }
-    }
-
-    return recordTaaDrawCommands(encoder, desc);
+    const auto end = pass.value()->end();
+    return RendererResult{end.ok(),
+        core::pmr::String(end.status().diagnosticIdView(), &core::defaultCpuMemoryResource())};
 }
 
 } // namespace arp::renderer

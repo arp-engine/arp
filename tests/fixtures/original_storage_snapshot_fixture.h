@@ -1,7 +1,7 @@
 #pragma once
 #include "original_texture_cell_descriptor_fixture.h"
-#include "rhi/frontend/bindless_snapshot.h"
-#include "rhi/frontend/command_sources.h"
+#include "rhi/frontend/bindless/bindless_snapshot.h"
+#include "rhi/frontend/command/command_sources.h"
 #include "rhi/semantics/bindless_entry_access.h"
 #include "rhi/semantics/bindless_original_preparation_lowering.h"
 #include "rhi/semantics/bindless_pipeline_interface.h"
@@ -81,7 +81,7 @@ public:
         using Lowering = semantics::OriginalBindlessPreparationLowering;
         {
             using C = semantics::OriginalBindlessEntryAccessContract;
-            for (auto backend : {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGPU}) {
+            for (auto backend : {Backend::Null, Backend::Vulkan, Backend::Metal}) {
                 const auto decision = C::lowering(backend);
                 assert(decision.projectionAvailable && !decision.executionAvailable
                     && !decision.diagnostic
@@ -268,8 +268,7 @@ public:
                     bad, BindlessExecution::Native, 0u, 2u, ShaderStage::Compute, active));
             }
         }
-        for (const auto backend :
-            {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGPU}) {
+        for (const auto backend : {Backend::Null, Backend::Vulkan, Backend::Metal}) {
             const auto lower = Lowering::lowering(backend, 7u);
             const auto root = Lowering::lowering(backend, 8u);
             assert(root.preparationAvailable == (backend != Backend::Null)

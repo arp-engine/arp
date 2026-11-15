@@ -1,8 +1,8 @@
 #pragma once
 #include "cpu_quota_factory_fixture.h"
 #include "original_command_upload_stream_builder_fixture.h"
-#include "rhi/frontend/command_recording.h"
-#include "rhi/frontend/command_texture_upload_staging.h"
+#include "rhi/frontend/command/command_recording.h"
+#include "rhi/frontend/command/command_texture_upload_staging.h"
 
 #include <cassert>
 #include <cstdio>

@@ -20,7 +20,7 @@ int main()
     desc.memoryBudgetBytes = 64u * 1024u * 1024u;
     desc.uploadStagingPageSizeBytes = 128u * 1024u;
     desc.uploadStagingMaxPageCount = 8u;
-    auto device = rhi_metal::createMetalRhiDevice(desc);
+    auto device = rhi_metal::createMetalRhiDevice(desc).takeValue();
     assert(device);
     tests::checkRecordedResourceStates(*device);
     auto* readback = static_cast<rhi::TextureReadbackExtension*>(

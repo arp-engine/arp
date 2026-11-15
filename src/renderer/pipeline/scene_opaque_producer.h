@@ -1,8 +1,10 @@
 #pragma once
 
-#include "3d/scene_3d_render_queue.h"
 #include "renderer/pipeline/basic_forward_contract.h"
 #include "renderer/render_graph/original_frame_graph_execution.h"
+#include "renderer/scene/render_scene.h"
+#include "renderer/scene/surface_mesh_resource.h"
+#include "rhi/gpu_result.h"
 
 #include <thread>
 
@@ -22,15 +24,6 @@ struct SceneOpaqueFrameConstants {
 static_assert(sizeof(SceneOpaqueFrameConstants) == 112u);
 static_assert(offsetof(SceneOpaqueFrameConstants, lighting) == 64u);
 
-// All visible items require an explicit binding, including terrain-produced
-// MeshAssets. Material order is the mesh's declared section material-slot ABI.
-struct SceneOpaqueMeshBinding {
-    std::size_t itemIndex = SIZE_MAX;
-    std::shared_ptr<const assets::MeshAsset> mesh;
-    BasicWorldMeshProfile profile;
-    core::ArrayView<std::shared_ptr<const resource::MaterialResource>> materials;
-};
-
 struct SceneOpaqueGeometryBudget {
     std::uint32_t contractVersion = 0u;
     bool prototypeOptIn = false;
@@ -41,28 +34,19 @@ struct SceneOpaqueGeometryBudget {
 
 class ARP_API SceneOpaqueGeometry final {
 public:
-    static const char* create(const scene3d::Scene3DRenderQueue&,
-        core::ArrayView<SceneOpaqueMeshBinding>,
+    static const char* create(const RenderDrawPacket&,
         const resource::ShaderPackageResource&,
         std::string_view shaderId,
         const SceneOpaqueGeometryBudget&,
         std::shared_ptr<const SceneOpaqueGeometry>&);
-    const char* validateCurrent(
-        const scene3d::Scene3DRenderQueue&, core::ArrayView<SceneOpaqueMeshBinding>) const noexcept;
+    const char* validateCurrent(const RenderDrawPacket&) const noexcept;
 
     core::ArrayView<SceneOpaqueVertex> vertices() const noexcept { return vertices_; }
 
 private:
-    struct Snapshot {
-        scene3d::Scene3DRenderItem item;
-        BasicWorldMeshProfile profile;
-        std::shared_ptr<const assets::MeshAsset> mesh;
-        core::pmr::Vector<std::shared_ptr<const resource::MaterialResource>> materials;
-    };
-
     std::shared_ptr<core::CpuMemoryQuota> quota_;
     core::pmr::Vector<SceneOpaqueVertex> vertices_;
-    core::pmr::Vector<Snapshot> snapshots_;
+    core::pmr::Vector<RenderProxy> snapshots_;
 };
 
 struct SceneOpaqueProducerBudget {
@@ -122,10 +106,10 @@ public:
     SceneOpaqueProducer(const SceneOpaqueProducer&) = delete;
     SceneOpaqueProducer& operator=(const SceneOpaqueProducer&) = delete;
     static const char* validatePipeline(const rhi::RenderPipelineDesc&);
-    const char* create(rhi::GpuDevice&,
+    rhi::Status create(rhi::GpuDevice&,
         const std::shared_ptr<const SceneOpaqueGeometry>&,
         const SceneOpaqueProducerBudget&);
-    const char* prepareFrame(const core::Mat4&,
+    rhi::Status prepareFrame(const core::Mat4&,
         const BasicForwardLighting&,
         std::shared_ptr<const SceneOpaqueFrame>&) const;
     const char* contribute(const SceneOpaqueGraphContext&) const;
@@ -136,12 +120,8 @@ public:
     const auto& geometry() const noexcept { return geometry_; }
 
 private:
-    const char* buffer(const void*,
-        std::uint64_t,
-        rhi::ResourceUsage,
-        std::shared_ptr<const rhi::OriginalCommandBufferLease>&) const;
     rhi::GpuDevice* device_ = nullptr;
-    rhi::OriginalDeviceLifetime::Ticket lifetime_;
+    rhi::OriginalDeviceLifetimeTicket lifetime_;
     std::thread::id owner_;
     SceneOpaqueProducerBudget budget_;
     std::shared_ptr<const SceneOpaqueGeometry> geometry_;

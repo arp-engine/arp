@@ -1,6 +1,6 @@
 #pragma once
-#include "rhi/frontend/bindless_shader_package.h"
-#include "rhi/frontend/descriptor_set_validation.h"
+#include "rhi/frontend/bindless/bindless_shader_package.h"
+#include "rhi/frontend/descriptor/descriptor_set_validation.h"
 
 #include <cassert>
 

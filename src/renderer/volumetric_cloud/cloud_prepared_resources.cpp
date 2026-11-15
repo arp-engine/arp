@@ -1,6 +1,7 @@
 #include "renderer/volumetric_cloud/cloud_prepared_resources.h"
 
-#include "rhi/frontend/buffer_placement.h"
+#include "rhi/frontend/command/compute_dispatch_validation_domain.h"
+#include "rhi/frontend/memory/buffer_placement.h"
 
 namespace arp::renderer::cloud {
 using BufferLease = rhi::OriginalCommandBufferLease;
@@ -83,7 +84,7 @@ CloudResult CloudPreparedResources::create(const CloudPreparedResourceCreateCont
         return CloudResult::failure("CLOUD-PREPARED-RESOURCES-CPU-BUDGET");
     try {
         core::CpuMemoryQuotaScope owners(c.ownerQuota);
-        const auto capabilities = c.device.capabilities();
+        const auto& capabilities = c.device.capabilities();
         CloudPreparedResourcePlan plan;
         if (const auto result = validateCreate(c, capabilities, plan); !result.success)
             return result;
@@ -117,13 +118,16 @@ CloudResult CloudPreparedResources::create(const CloudPreparedResourceCreateCont
             desc.hostVisibleDeviceLocal = c.hostVisibleDeviceLocal;
             desc.initialState =
                 writable ? rhi::ResourceState::ShaderWrite : rhi::ResourceState::ShaderRead;
-            auto object = c.device.createBuffer(desc);
-            if (!object)
-                return CloudResult::failure("CLOUD-PREPARED-RESOURCES-BUFFER-CREATE");
+            auto bufferCreation0 = c.device.createBuffer(desc);
+            if (!bufferCreation0)
+                return CloudResult::failure(
+                    "CLOUD-PREPARED-RESOURCES-BUFFER-CREATE", bufferCreation0.status());
+            auto object = std::move(bufferCreation0).takeValue();
             if (const auto* id = c.device.validateOriginalResourceRegistration(*object))
                 return CloudResult::failure(id);
-            if (!c.device.writeBuffer(*object, data, size).success)
-                return CloudResult::failure("CLOUD-PREPARED-RESOURCES-BUFFER-INITIALIZATION");
+            if (const auto written = c.device.writeBuffer(*object, data, size); !written)
+                return CloudResult::failure(
+                    "CLOUD-PREPARED-RESOURCES-BUFFER-INITIALIZATION", written);
             if (writable)
                 object->sealHostWrites();
             else

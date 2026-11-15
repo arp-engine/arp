@@ -1,6 +1,6 @@
 #pragma once
 
-#include "rhi/gpu_commands.h"
+#include "rhi/frontend/model/graphics_contract_input.h"
 
 namespace arp::rhi::semantics {
 
@@ -19,24 +19,24 @@ public:
     }
 
     static const char* validateAttachments(
-        const RenderPipelineDesc& pipeline, const RenderPassDesc& pass, bool admitted) noexcept
+        const OpaqueDepthAttachmentInput& input, bool admitted) noexcept
     {
-        const auto format = effectiveDepthStencilFormat(pipeline);
-        if (format == TextureFormat::Unknown && !pass.hasDepthStencilAttachment)
+        if (input.contractVersion != OpaqueDepthAttachmentInput::currentVersion)
+            return "RHI-GRAPHICS-CONTRACT-INPUT-VERSION";
+        const auto format = input.pipelineFormat;
+        if (format == TextureFormat::Unknown && !input.hasDepthStencilAttachment)
             return nullptr;
         if (!admitted)
             return "RHI-ORDINARY-GRAPHICS-PIPELINE-PASS-PROFILE";
-        const auto& attachment = pass.depthStencilAttachment;
-        const auto& depth = pipeline.depthStencil;
-        if (format != TextureFormat::D32Float || !pass.hasDepthStencilAttachment
-            || attachment.format != format || attachment.depthReadOnly
-            || attachment.depthLoadOp != LoadOp::Clear || attachment.depthStoreOp != StoreOp::Store
-            || attachment.stencilLoadOp != LoadOp::DontCare
-            || attachment.stencilStoreOp != StoreOp::DontCare || !depth.depthTestEnabled
-            || !depth.depthWriteEnabled || depth.depthCompare != CompareOp::Less
-            || depth.stencilEnabled || depth.depthBiasEnabled
-            || depth.depthBiasConstantFactor != 0.f || depth.depthBiasSlopeFactor != 0.f
-            || depth.depthBiasClamp != 0.f)
+        const auto& depth = input.pipelineDepth;
+        if (format != TextureFormat::D32Float || !input.hasDepthStencilAttachment
+            || input.attachmentFormat != format || input.depthReadOnly
+            || input.depthLoadOp != LoadOp::Clear || input.depthStoreOp != StoreOp::Store
+            || input.stencilLoadOp != LoadOp::DontCare || input.stencilStoreOp != StoreOp::DontCare
+            || !depth.depthTestEnabled || !depth.depthWriteEnabled
+            || depth.depthCompare != CompareOp::Less || depth.stencilEnabled
+            || depth.depthBiasEnabled || depth.depthBiasConstantFactor != 0.f
+            || depth.depthBiasSlopeFactor != 0.f || depth.depthBiasClamp != 0.f)
             return "RHI-OPAQUE-DEPTH-GRAPHICS-ATTACHMENT-PROFILE";
         return nullptr;
     }

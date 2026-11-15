@@ -2,7 +2,7 @@
 
 #include "renderer/render_graph/ordered_graphics_measurements.h"
 #include "renderer/render_graph/render_graph.h"
-#include "rhi/frontend/ordered_graphics_execution.h"
+#include "rhi/frontend/command/ordered_graphics_execution.h"
 
 namespace arp::platform {
 class RenderSystem;
@@ -23,9 +23,9 @@ public:
     virtual void build(render_graph::FrameGraph&, render_graph::TextureHandle canvas) = 0;
 };
 
+// Issue/present/recycle observations; this Prototype has no GPU-completion receipt.
 struct RenderSystemOrderedGraphicsFrameReport {
     bool success = false, workAccepted = false, presented = false, recycled = false;
-    bool gpuCompletionClaimed = false;
     std::uint64_t frameSerial = 0;
     std::uint32_t executedPasses = 0;
     core::pmr::String diagnostics{&core::defaultCpuMemoryResource()};
@@ -61,7 +61,7 @@ public:
     render_graph::FrameGraphResourcePoolReport poolReport() const { return pool_->report(); }
 
 private:
-    const char* rebuildCanvas();
+    rhi::Status rebuildCanvas();
     core::UniquePtr<rhi::GpuDevice> device_;
     std::shared_ptr<rhi::OriginalOrderedGraphicsExecution> execution_;
     std::shared_ptr<core::CpuMemoryQuota> frameQuota_, commandQuota_;

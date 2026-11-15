@@ -8,8 +8,8 @@
 
 namespace {
 using namespace arp;
-namespace binding = scriptvm::plugins::asset;
-namespace io = scriptvm::plugins::io;
+namespace binding = script::plugins::asset;
+namespace io = script::plugins::io;
 
 binding::GlbSourceOptions options()
 {
@@ -101,16 +101,16 @@ void cycle()
         rejected(o);
     o = options();
 
-    auto source = scriptvm::makeBytes(tests::AnimatedMeshSourceFixture::bytes());
+    auto source = script::makeBytes(tests::AnimatedMeshSourceFixture::bytes());
     auto imported = binding::importGlbBytes("not-a-host-file", source, o);
     assert(imported.success && imported.asset.mesh.vertices.size() == 9
         && imported.asset.skeleton.jointCount() == 7 && !imported.sourceDiagnosticId);
     const auto point = imported.sampledVertex(0, .5f, 0);
     assert(point.available && std::abs(point.positionX + 26.5f) < .001f);
     assert(core::inspectCpuAllocationCharge(imported.asset.mesh.vertices.data()).quota);
-    assert(!binding::importGlbBytes("x", scriptvm::makeInt(1), o).success);
-    scriptvm::ScriptBytes borrowed(tests::AnimatedMeshSourceFixture::bytes());
-    auto bad = binding::importGlbBytes("x", scriptvm::Value::native_reference(&borrowed), o);
+    assert(!binding::importGlbBytes("x", script::makeInt(1), o).success);
+    script::ScriptBytes borrowed(tests::AnimatedMeshSourceFixture::bytes());
+    auto bad = binding::importGlbBytes("x", script::Value::native_reference(&borrowed), o);
     assert(!bad.success && bad.diagnosticId() == "SCRIPT-GLB-SOURCE-BYTES-TYPE");
     o.maxImportBytes = 1;
     o.maxSourceLabelBytes = 1;
@@ -137,7 +137,7 @@ void acquisition()
     assert(acquired.success && acquired.byteCount() == static_cast<std::int64_t>(bytes.size()));
     auto retained = acquired.data();
     acquired = {};
-    const auto* owner = scriptvm::checkedOwnedValuePayload<scriptvm::ScriptBytes>(retained);
+    const auto* owner = script::checkedOwnedValuePayload<script::ScriptBytes>(retained);
     assert(owner && owner->data == bytes);
     assert(core::inspectCpuAllocationCharge(owner->data.data()).quota);
     auto imported = binding::importGlbBytes("retained-source", retained, options());

@@ -4,12 +4,12 @@
 #include "core/memory/cpu_allocator.h"
 #include "reflection/reflection.h"
 #include "reflection/reflection_macros.h"
-#include "scriptvm/runtime/value.h"
+#include "script/runtime/value.h"
 
 #include <cstddef>
 #include <cstdint>
 
-namespace arp::scriptvm::plugins::asset {
+namespace arp::script::plugins::asset {
 
 using arp::core::pmr::String;
 using arp::reflection::hlist;
@@ -506,4 +506,4 @@ bool isResourceUuid(const String& value);
 AFUNC(Name = "write_package")
 AssetPackageWriteResult writePackage(const String& outputDirectory, const String& manifestYaml);
 
-} // namespace arp::scriptvm::plugins::asset
+} // namespace arp::script::plugins::asset

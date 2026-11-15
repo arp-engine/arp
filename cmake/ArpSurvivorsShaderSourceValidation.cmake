@@ -17,11 +17,11 @@ function(arp_add_survivors_shader_source_validation)
     target_compile_definitions(arp_survivors_shader_sources_tests PRIVATE ARP_SURVIVORS_SOURCE_SHADER_DIR="${directory}")
     if(APPLE)
         target_link_libraries(arp_survivors_shader_sources_tests PRIVATE arp_survivors_shader_sources arp_renderer
-            arp_resource arp_scriptvm_host_plugin_runtime arp_3d arp_renderer_rhi_contracts arp_rhi arp_rhi_semantics)
+            arp_resource arp_script_host_plugin_runtime arp_3d arp_renderer_rhi_contracts arp_rhi arp_rhi_semantics)
     else()
         target_link_libraries(arp_survivors_shader_sources_tests PRIVATE arp_survivors_shader_sources arp_renderer
-            "$<LINK_GROUP:RESCAN,arp_resource,arp_scriptvm_host_plugin_runtime,arp_3d>"
-            "$<LINK_GROUP:RESCAN,arp_renderer_rhi_contracts,arp_rhi,arp_rhi_semantics>")
+            "$<LINK_GROUP:RESCAN,arp_resource,arp_script_host_plugin_runtime,arp_3d,arp_ui_render_resources,arp_sprite_resources>"
+            "$<LINK_GROUP:RESCAN,arp_renderer_rhi_contracts,arp_rhi,arp_rhi_semantics,arp_rhi_null,arp_rhi_conformance>")
     endif()
     target_compile_options(arp_survivors_shader_sources_tests PRIVATE -UNDEBUG)
     arp_add_mingw_static_runtime(arp_survivors_shader_sources_tests)

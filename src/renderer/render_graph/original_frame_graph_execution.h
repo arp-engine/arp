@@ -2,7 +2,7 @@
 
 #include "renderer/render_graph/compiled_frame_graph.h"
 #include "renderer/render_graph/render_graph.h"
-#include "rhi/frontend/original_prepared_command_device.h"
+#include "rhi/frontend/command/original_prepared_command_device.h"
 
 namespace arp::render_graph {
 
@@ -120,7 +120,6 @@ private:
     core::UniquePtr<CompiledFrameGraph> compiled_;
     std::shared_ptr<const rhi::OriginalCommandStreamProgram> program_;
     core::UniquePtr<rhi::CommandEncoder> encoder_;
-    std::shared_ptr<rhi::GpuFence> completion_;
     core::LifetimeEpoch::Ticket graphEpoch_;
     core::pmr::String diagnostic_{&core::defaultCpuMemoryResource()};
     bool executed_ = false;

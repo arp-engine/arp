@@ -3,7 +3,7 @@
 #include "rhi/backends/vulkan/vulkan_backend_objects.h"
 #include "rhi/backends/vulkan/vulkan_bindless.h"
 #include "rhi/backends/vulkan/vulkan_native_commands_impl.h"
-#include "rhi/frontend/transfer_upload_copy_mapping.h"
+#include "rhi/frontend/transfer/transfer_upload_copy_mapping.h"
 
 namespace arp::rhi_vulkan {
 using namespace rhi;
@@ -127,7 +127,9 @@ VulkanOriginalTextureUploadStaging::prepareOriginal(
             d.memory = MemoryUsage::CpuToGpu;
             d.usage = ResourceUsage::CopySrc;
             d.initialState = ResourceState::CopySrc;
-            object = device.createBuffer(d);
+            auto bufferCreation0 = device.createBuffer(d);
+            object = (bufferCreation0 ? std::move(bufferCreation0).takeValue()
+                                      : decltype(std::move(bufferCreation0).takeValue()){});
         }
         if (!object)
             return reject("RHI-VULKAN-TEXTURE-STAGING-CREATE");
@@ -143,7 +145,7 @@ VulkanOriginalTextureUploadStaging::prepareOriginal(
         // writeBuffer performs the actual mapped write and native flush. No
         // source-created initialized flag or unflushed CPU shadow is admitted.
         const auto written = device.writeBuffer(*object, packed.data(), packed.size());
-        if (!written.success)
+        if (!written.ok())
             return reject("RHI-VULKAN-TEXTURE-STAGING-WRITE-FLUSH");
         object->sealWrites();
         if (const auto* id = Contract::validateBuffer(*object, packed.size(), b))
@@ -459,12 +461,12 @@ bool VulkanOriginalTextureUploadCommand::record(
 }
 
 bool VulkanOriginalTextureUploadCommand::beforeSubmit(
-    const VulkanRhiNativeCommandPayload& command, core::pmr::String& diagnostic) noexcept
+    const VulkanRhiNativeCommandPayload& command, core::pmr::String& diagnostic) const noexcept
 {
     const char* id =
         command_ == &command ? validatePending() : "RHI-VULKAN-UPLOAD-FENCE-COMMAND-IDENTITY";
     if (!id)
-        id = advance(Life::Event::ReserveSubmission);
+        id = Life::inspectTransition(phase_, Life::Event::ReserveSubmission).diagnostic;
     if (id) {
         diagnostic = id;
         return false;

@@ -18,7 +18,7 @@ add_executable(arp_editor_web_startup_tests tests/web_startup_sources_tests.cpp
     viewport/editor_scene_viewport_sprite_contract.cpp)
 add_dependencies(arp_editor_web_startup_tests arp_editor_web_startup_identity)
 target_include_directories(arp_editor_web_startup_tests PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
-target_link_libraries(arp_editor_web_startup_tests PRIVATE arp_editor_web_startup_sources arp_scriptvm_runtime)
+target_link_libraries(arp_editor_web_startup_tests PRIVATE arp_editor_web_startup_sources arp_script_runtime)
 target_compile_options(arp_editor_web_startup_tests PRIVATE -UNDEBUG)
 if(EMSCRIPTEN)
     target_link_options(arp_editor_web_startup_tests PRIVATE

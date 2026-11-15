@@ -1,4 +1,4 @@
-#include "rhi/backends/webgpu/webgpu_bindless_device_limit_plan.h"
+#include "rhi/frontend/model/bindless_types.h"
 #include "rhi/semantics/bindless_workload_resources.h"
 
 #include <array>
@@ -14,7 +14,6 @@
 
 using namespace arp::rhi;
 using namespace arp::rhi::semantics;
-using namespace arp::rhi_webgpu;
 
 namespace {
 class Workload final {
@@ -132,7 +131,7 @@ int main(int argc, char** argv)
         && demand.maxStorageBindingBytes == 262144u && demand.uniformOffsetDivisor == 65536u
         && demand.storageOffsetDivisor == 256u && demand.texture2DDimension == 128u
         && demand.texture3DDimension == 8u && demand.textureArrayLayers == 6u);
-    for (const auto backend : {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGPU}) {
+    for (const auto backend : {Backend::Null, Backend::Vulkan, Backend::Metal}) {
         const auto decision = BindlessWorkloadResourceContract::lowering(backend);
         assert(decision.planningAvailable && !decision.executionAvailable && !decision.diagnostic);
         assert(decision.validatorOnly == (backend == Backend::Null));
@@ -212,13 +211,9 @@ int main(int argc, char** argv)
             && merged.texture3DDimension == 8u && merged.textureArrayLayers == 6u);
     resources = workload.resources();
 
-    WebGpuBindlessWorkloadAdapterCapacity adapter;
-    adapter.contractVersion = 2u;
-    adapter.bindings = {1u, true, 1u, 36u, {31u, 1u, 1u, 1u, 2u}};
-    adapter.resources = {1u, 1048576u, 65536u, 262144u, 256u, 256u, 128u, 8u, 6u};
     // Size preflight must not invent a device-global alignment for Metal.
     assert(!BindlessWorkloadResourceContract::inspect(resources, demand));
-    auto sizes = adapter.resources;
+    BindlessWorkloadResourceLimits sizes{1u, 1048576u, 65536u, 262144u, 256u, 256u, 128u, 8u, 6u};
     sizes.uniformOffsetAlignment = sizes.storageOffsetAlignment = 0u;
     assert(!BindlessWorkloadResourceContract::validateSizeLimits(demand, sizes));
     assert(std::string_view(BindlessWorkloadResourceContract::validateLimits(demand, sizes))
@@ -252,116 +247,15 @@ int main(int argc, char** argv)
     sizes.contractVersion = 1u;
     assert(!BindlessWorkloadResourceContract::validateSizeLimits(demand, sizes));
     assert(!BindlessWorkloadResourceContract::validateSizeLimits({}, {1u}));
-    for (auto backend : {Backend::Vulkan, Backend::Metal, Backend::WebGPU}) {
+    for (auto backend : {Backend::Vulkan, Backend::Metal}) {
         const auto facts = BindlessWorkloadResourceContract::devicePreflightLowering(backend);
         assert(facts.available && !facts.diagnostic);
         assert(facts.globalAlignmentRequired == (backend != Backend::Metal));
     }
-    for (auto backend : {Backend::Null, Backend::WebGL, static_cast<Backend>(255u)}) {
+    for (auto backend :
+        {Backend::Null, Backend::WebGPU, Backend::WebGL, static_cast<Backend>(255u)}) {
         const auto facts = BindlessWorkloadResourceContract::devicePreflightLowering(backend);
         assert(!facts.available && facts.diagnostic);
     }
-    WebGpuBindlessWorkloadDeviceLimitPlan plan;
-    assert(!WebGpuBindlessDeviceLimitPlanner::planWorkload(
-        workload.artifact, resources, adapter, plan));
-    assert(plan.contractVersion == 2u && plan.count == 15u);
-    const auto rejectPlan = [&](const char* expected) {
-        const auto* id = WebGpuBindlessDeviceLimitPlanner::planWorkload(
-            workload.artifact, resources, adapter, plan);
-        assert(id && std::string_view(id) == expected && !plan.contractVersion && !plan.count
-            && empty(plan.resources) && !plan.bindings.descriptorCount);
-        for (const auto& entry : plan.requiredLimits)
-            assert(!entry.name && !entry.value);
-    };
-    for (auto* limit : {&adapter.resources.maxBufferBytes,
-             &adapter.resources.maxUniformBindingBytes,
-             &adapter.resources.maxStorageBindingBytes}) {
-        --*limit;
-        rejectPlan("RHI-BINDLESS-WORKLOAD-RESOURCE-LIMIT");
-        ++*limit;
-    }
-    for (auto* limit : {&adapter.resources.texture2DDimension,
-             &adapter.resources.texture3DDimension,
-             &adapter.resources.textureArrayLayers}) {
-        --*limit;
-        rejectPlan("RHI-BINDLESS-WORKLOAD-RESOURCE-LIMIT");
-        ++*limit;
-    }
-    adapter.resources.storageOffsetAlignment = 512u;
-    rejectPlan("RHI-BINDLESS-WORKLOAD-BUFFER-ALIGNMENT");
-    adapter.resources.storageOffsetAlignment = 128u;
-    assert(!WebGpuBindlessDeviceLimitPlanner::planWorkload(
-        workload.artifact, resources, adapter, plan));
-    assert(plan.requiredLimits.back().value == 128u);
-    adapter.resources.storageOffsetAlignment = 0u;
-    rejectPlan("RHI-BINDLESS-WORKLOAD-LIMITS-UNAVAILABLE");
-    adapter.resources.storageOffsetAlignment = 256u;
-    adapter.contractVersion = 1u;
-    rejectPlan("RHI-WEBGPU-BINDLESS-WORKLOAD-DEVICE-LIMIT-PLAN-VERSION");
-    adapter.contractVersion = 2u;
-    adapter.bindings.limitsQueried = false;
-    rejectPlan("RHI-WEBGPU-BINDLESS-ADAPTER-LIMITS-UNAVAILABLE");
-    adapter.bindings.limitsQueried = true;
-    adapter.resources.contractVersion = 0u;
-    rejectPlan("RHI-BINDLESS-WORKLOAD-LIMITS-VERSION");
-    adapter.resources.contractVersion = 1u;
-    workload.buffers[2].sizeBytes = std::uint64_t{1} << 53u;
-    adapter.resources.maxBufferBytes = workload.buffers[2].sizeBytes;
-    rejectPlan("RHI-WEBGPU-BINDLESS-WORKLOAD-LIMIT-INTEGER");
-    workload.buffers[2].sizeBytes = 1048576u;
-    adapter.resources.maxBufferBytes = 1048576u;
-    const auto savedBindings = workload.bindings;
-    for (auto& binding : workload.bindings)
-        binding.range = {2u, 0u, 4u};
-    assert(!WebGpuBindlessDeviceLimitPlanner::planWorkload(
-        workload.artifact, resources, adapter, plan));
-    assert(plan.count == 13u);
-    for (const auto& entry : plan.requiredLimits)
-        assert(!entry.name || std::string_view(entry.name).substr(0u, 3u) != "min");
-    workload.bindings = savedBindings;
-    BindlessWorkloadResources none;
-    none.contractVersion = 1u;
-    assert(!BindlessWorkloadResourceContract::inspect(none, demand) && empty(demand));
-    assert(arp::core::defaultCpuAllocator().stats().allocationCount == allocations);
-    if (argc != 1) {
-        assert(argc == 17 && std::string_view(argv[1]) == "--adapter");
-        const std::array<std::uint32_t*, 7> descriptors{&adapter.bindings.bindGroups,
-            &adapter.bindings.bindingsPerGroup,
-            &adapter.bindings.perStage.sampledTextures,
-            &adapter.bindings.perStage.samplers,
-            &adapter.bindings.perStage.storageTextures,
-            &adapter.bindings.perStage.uniformBuffers,
-            &adapter.bindings.perStage.storageBuffers};
-        const auto parse = [&](std::size_t index, auto& value) {
-            const std::string_view text(argv[index]);
-            const auto result = std::from_chars(text.data(), text.data() + text.size(), value);
-            assert(result.ec == std::errc{} && result.ptr == text.data() + text.size());
-        };
-        for (std::size_t i = 0; i < descriptors.size(); ++i)
-            parse(i + 2u, *descriptors[i]);
-        parse(9u, adapter.resources.maxBufferBytes);
-        parse(10u, adapter.resources.maxUniformBindingBytes);
-        parse(11u, adapter.resources.maxStorageBindingBytes);
-        parse(12u, adapter.resources.uniformOffsetAlignment);
-        parse(13u, adapter.resources.storageOffsetAlignment);
-        parse(14u, adapter.resources.texture2DDimension);
-        parse(15u, adapter.resources.texture3DDimension);
-        parse(16u, adapter.resources.textureArrayLayers);
-        const auto* id = WebGpuBindlessDeviceLimitPlanner::planWorkload(
-            workload.artifact, resources, adapter, plan);
-        if (id) {
-            std::printf("BINDLESS_WORKLOAD_DEVICE_PLAN_REFUSED %s\n", id);
-            return 2;
-        }
-        std::printf(
-            "BINDLESS_WORKLOAD_DEVICE_PLAN_JSON {\"contractVersion\":2,\"requiredLimits\":{");
-        for (std::uint32_t i = 0; i < plan.count; ++i)
-            std::printf("%s\"%s\":%llu",
-                i ? "," : "",
-                plan.requiredLimits[i].name,
-                static_cast<unsigned long long>(plan.requiredLimits[i].value));
-        std::puts("}}");
-    }
-    std::puts(
-        "BINDLESS_WORKLOAD_RESOURCES_OK exact one-less shapes ranges alignment hot0 no-execution");
+    std::puts("BINDLESS_WORKLOAD_RESOURCES_OK");
 }

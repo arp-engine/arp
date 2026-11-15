@@ -1,7 +1,8 @@
 #pragma once
-
 #include "cpu_quota_factory_fixture.h"
-#include "rhi/frontend/command_usage.h"
+#include "rhi/frontend/command/command_usage.h"
+#include "rhi/frontend/descriptor/descriptor_set_validation.h"
+#include "rhi/frontend/descriptor/descriptor_state_copy.h"
 
 #include <array>
 #include <cassert>

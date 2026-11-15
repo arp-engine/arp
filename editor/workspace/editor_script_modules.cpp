@@ -35,7 +35,7 @@ bool decodeScriptInput(const ProjectScriptModule& declaration,
 
 bool EditorScriptModules::prepare(const std::filesystem::path& root,
     const ProjectManifest& manifest,
-    scriptvm::ModuleRegistry& registry,
+    script::ModuleRegistry& registry,
     core::SharedPtr<const EditorScriptModules>& destination,
     core::pmr::String& diagnostic)
 {
@@ -96,7 +96,7 @@ bool EditorScriptModules::prepareSources(const ProjectSourceSnapshot& snapshot,
     core::io::FileService& files,
     std::uint64_t epoch,
     const ProjectManifest& manifest,
-    scriptvm::ModuleRegistry& registry,
+    script::ModuleRegistry& registry,
     core::SharedPtr<const EditorScriptModules>& destination,
     core::pmr::String& diagnostic)
 {
@@ -144,7 +144,7 @@ bool EditorScriptModules::prepareSources(const ProjectSourceSnapshot& snapshot,
 }
 
 bool EditorScriptModules::prepareUsing(const ProjectManifest& manifest,
-    scriptvm::ModuleRegistry& registry,
+    script::ModuleRegistry& registry,
     core::SharedPtr<const EditorScriptModules>& destination,
     core::pmr::String& diagnostic,
     ProjectInputSnapshot& sources,
@@ -207,7 +207,7 @@ bool EditorScriptModules::prepareUsing(const ProjectManifest& manifest,
             auto quota = core::makeShared<core::CpuMemoryQuota>(authoring.preparationBytes);
             {
                 core::CpuMemoryQuotaScope scope(quota);
-                entry.module = core::makeShared<scriptvm::ScriptComponentModule>();
+                entry.module = core::makeShared<script::ScriptComponentModule>();
                 if (!entry.module->load(entry.source,
                         declaration.id,
                         declaration.resourceId,
@@ -241,8 +241,8 @@ bool EditorScriptModules::prepareUsing(const ProjectManifest& manifest,
     }
 }
 
-scriptvm::ScriptComponentModule* EditorScriptModules::find(
-    const scriptvm::ScriptComponentIdentity& identity) const noexcept
+script::ScriptComponentModule* EditorScriptModules::find(
+    const script::ScriptComponentIdentity& identity) const noexcept
 {
     for (const auto& entry : entries_)
         if (entry.declaration.resourceId == identity.scriptResourceId

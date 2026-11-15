@@ -1,15 +1,17 @@
 #include "renderer/volumetric_cloud/cloud_scene_binding.h"
 
+#include "resource/cloud_asset_resource.h"
+
 namespace arp::renderer::cloud {
 namespace {
 
-CloudResult validateQueue(const scene3d::Scene3DRenderQueue& queue, std::size_t maxBytes)
+CloudResult validateRequest(const CloudResourceRequest& request, std::size_t maxBytes)
 {
-    if (!queue.hasCloud())
+    if (!request.enabled)
         return CloudResult::failure("CLOUD-SCENE-CLOUD-ABSENT");
-    if (const auto* id = scene3d::CloudLayerValidator::diagnostic(queue.cloud().layer))
+    if (const auto* id = scene3d::CloudLayerValidator::diagnostic(request.layer))
         return CloudResult::failure(id);
-    if (queue.cloud().densityResource.empty() || queue.cloud().densityResource.size() > maxBytes)
+    if (request.densityResource.empty() || request.densityResource.size() > maxBytes)
         return CloudResult::failure("CLOUD-SCENE-REFERENCE-BUDGET");
     return {};
 }
@@ -49,7 +51,7 @@ CloudResult ready(const resource::ResourceManager& resources,
 
 } // namespace
 
-CloudResult CloudSceneBinding::create(const scene3d::Scene3DRenderQueue& queue,
+CloudResult CloudSceneBinding::create(const CloudResourceRequest& request,
     const resource::ResourceManager& resources,
     const CloudSceneBindingDesc& desc,
     std::shared_ptr<const CloudSceneBinding>& output)
@@ -62,12 +64,11 @@ try {
     if (!desc.maxReferenceBytes || !desc.maxCpuBytes || !desc.quota
         || desc.quota->limitBytes() != desc.maxCpuBytes)
         return CloudResult::failure("CLOUD-SCENE-BINDING-QUOTA");
-    if (const auto result = validateQueue(queue, desc.maxReferenceBytes); !result.success)
+    if (const auto result = validateRequest(request, desc.maxReferenceBytes); !result.success)
         return result;
     core::CpuMemoryQuotaScope scope(desc.quota);
     core::pmr::String id;
-    if (const auto result =
-            resolve(resources, desc.referenceMode, queue.cloud().densityResource, id);
+    if (const auto result = resolve(resources, desc.referenceMode, request.densityResource, id);
         !result.success)
         return result;
     if (id.size() > desc.maxReferenceBytes)
@@ -81,7 +82,7 @@ try {
     next->maxReferenceBytes_ = desc.maxReferenceBytes;
     next->mode_ = desc.referenceMode;
     next->ownerThread_ = std::this_thread::get_id();
-    next->reference_ = queue.cloud().densityResource;
+    next->reference_ = request.densityResource;
     next->resourceId_ = std::move(id);
     next->generation_ = handle.generation();
     next->asset_ = handle.get()->asset();
@@ -92,7 +93,7 @@ try {
 }
 
 CloudResult CloudSceneBinding::validateCurrent(
-    const scene3d::Scene3DRenderQueue& queue, const resource::ResourceManager& resources) const
+    const CloudResourceRequest& request, const resource::ResourceManager& resources) const
 try {
     if (!asset_)
         return CloudResult::failure("CLOUD-SCENE-BINDING-EMPTY");
@@ -100,9 +101,9 @@ try {
         return CloudResult::failure("CLOUD-SCENE-BINDING-OWNER-THREAD");
     if (!quota_ || quota_->limitBytes() != maxCpuBytes_)
         return CloudResult::failure("CLOUD-SCENE-BINDING-QUOTA");
-    if (const auto result = validateQueue(queue, maxReferenceBytes_); !result.success)
+    if (const auto result = validateRequest(request, maxReferenceBytes_); !result.success)
         return result;
-    if (queue.cloud().densityResource != reference_)
+    if (request.densityResource != reference_)
         return CloudResult::failure("CLOUD-SCENE-REFERENCE-CHANGED");
     core::CpuMemoryQuotaScope scope(quota_);
     core::pmr::String id;

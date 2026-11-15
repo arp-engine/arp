@@ -9,17 +9,6 @@
 #include <limits>
 
 namespace arp::renderer {
-// Optional cold-loading submission policy. The caller owns backpressure and
-// deadlines; recording/staging and native completion remain backend-owned.
-// A policy may retry only when QueueSubmitResult::hasAcceptedWork() is false.
-// Normal frame uploads keep the default single, non-blocking queue submission.
-class TextureUploadSubmissionPolicy {
-public:
-    virtual ~TextureUploadSubmissionPolicy() = default;
-    virtual rhi::QueueSubmitResult submit(
-        rhi::GpuQueue&, const rhi::CommandBuffer&, rhi::GpuFence*) = 0;
-};
-
 struct PackedRgba8TextureRows {
     core::pmr::Vector<std::uint8_t> pixels{&core::defaultCpuMemoryResource()};
     std::uint32_t bytesPerRow = 0u;
@@ -32,7 +21,8 @@ inline PackedRgba8TextureRows packRgba8TextureRows(const std::uint8_t* rgba8,
     std::size_t sourceSizeBytes,
     std::uint32_t width,
     std::uint32_t height,
-    std::uint64_t maxStagingBytes)
+    std::uint64_t maxStagingBytes,
+    std::uint32_t sourceBytesPerRow = 0u)
 {
     PackedRgba8TextureRows result;
     if (rgba8 == nullptr || width == 0u || height == 0u || maxStagingBytes == 0u) {
@@ -42,13 +32,19 @@ inline PackedRgba8TextureRows packRgba8TextureRows(const std::uint8_t* rgba8,
     }
 
     const auto tightRowBytes = static_cast<std::uint64_t>(width) * 4u;
-    if (tightRowBytes > std::numeric_limits<std::uint32_t>::max()
-        || tightRowBytes > std::numeric_limits<std::uint64_t>::max() / height) {
+    if (tightRowBytes > std::numeric_limits<std::uint32_t>::max()) {
         result.diagnostics = "RGBA8 source dimensions exceed the upload contract";
         return result;
     }
     const auto tightSizeBytes = tightRowBytes * height;
-    if (tightSizeBytes != sourceSizeBytes) {
+    // Zero authors tightly packed, exact-size source data. Explicit stride
+    // permits a borrowed subrectangle of a larger atlas, including its last row.
+    const auto sourcePitch = sourceBytesPerRow ? sourceBytesPerRow : tightRowBytes;
+    const bool validSource = sourceBytesPerRow
+        ? sourcePitch >= tightRowBytes && sourceSizeBytes >= tightRowBytes
+            && std::uint64_t(height - 1u) <= (sourceSizeBytes - tightRowBytes) / sourcePitch
+        : tightSizeBytes == sourceSizeBytes;
+    if (!validSource) {
         result.diagnostics = "RGBA8 source size does not match the declared dimensions";
         return result;
     }
@@ -77,10 +73,109 @@ inline PackedRgba8TextureRows packRgba8TextureRows(const std::uint8_t* rgba8,
     }
     for (std::uint32_t row = 0u; row < height; ++row) {
         std::memcpy(result.pixels.data() + static_cast<std::size_t>(row) * result.bytesPerRow,
-            rgba8 + static_cast<std::size_t>(row) * static_cast<std::size_t>(tightRowBytes),
+            rgba8 + static_cast<std::size_t>(row) * static_cast<std::size_t>(sourcePitch),
             static_cast<std::size_t>(tightRowBytes));
     }
     return result;
+}
+
+inline rhi::Result<core::UniquePtr<rhi::CommandBuffer>> recordTextureRgba8Upload(
+    rhi::GpuDevice& device,
+    rhi::GpuTexture& texture,
+    const std::uint8_t* rgba8,
+    std::uint32_t width,
+    std::uint32_t height,
+    std::uint32_t bytesPerRow,
+    std::uint32_t rowsPerImage,
+    std::uint32_t arrayLayer = 0,
+    std::uint32_t rowsPerRequest = 0u)
+{
+    using Recording = rhi::Result<core::UniquePtr<rhi::CommandBuffer>>;
+    if (rgba8 == nullptr || width == 0u || height == 0u || bytesPerRow == 0u
+        || rowsPerImage < height || arrayLayer >= texture.desc().arrayLayerCount) {
+        return Recording::failure(
+            "RGBA8 texture upload requires explicit RGBA8 pixels and upload metadata");
+    }
+
+    const auto uploadSizeBytes =
+        static_cast<std::uint64_t>(bytesPerRow) * static_cast<std::uint64_t>(rowsPerImage);
+    if (uploadSizeBytes == 0u || uploadSizeBytes > std::numeric_limits<std::uint32_t>::max()) {
+        return Recording::failure("RGBA8 texture upload size is outside the supported contract");
+    }
+
+    // The caller authors the partition before recording. Each region is an
+    // ordinary atomic upload; native request limits never choose a partition.
+    const bool partitioned = rowsPerRequest && rowsPerRequest < height;
+    const auto requestRows = partitioned ? rowsPerRequest : height;
+    const auto requestCount = 1u + (height - 1u) / requestRows;
+    if (requestCount > UINT32_MAX - 4u)
+        return Recording::failure("RGBA8 upload request count exceeds the recording contract");
+    rhi::CommandEncoderDesc recording{texture.desc().label + "Upload"};
+    recording.maxVertexBufferSlots = 0u;
+    // Two transitions and transfer begin/end, plus the explicit row requests.
+    recording.maxRecordedCommandCount = 4u + requestCount;
+    if (device.capabilities().explicitFeatures.ordinaryResourceOwnerReservation)
+        recording.maxResourceOwners = 1u + requestCount; // Destination and each staging request.
+    recording.maxDescriptorStorageBytes = 0u;
+    recording.maxStagingUploads = requestCount;
+    recording.maxStagingUploadMetadataBytes =
+        rhi::CommandEncoderDesc::stagingUploadMetadataBytesRequired(recording.maxStagingUploads);
+    auto objectCreation0 = device.createCommandEncoder(recording);
+    if (!objectCreation0)
+        return Recording::failure(objectCreation0.status());
+    auto encoder = std::move(objectCreation0).takeValue();
+
+    const rhi::TextureSubresourceRange range{0, 1, arrayLayer, 1, rhi::TextureAspect::Color};
+    const auto transitionedToCopy = encoder->transition(
+        texture, range, rhi::ResourceState::Undefined, rhi::ResourceState::CopyDst);
+    if (!transitionedToCopy.ok()) {
+        return Recording::failure(transitionedToCopy.status());
+    }
+
+    auto transfer = encoder->beginTransferPass({texture.desc().label + "Upload"});
+    if (!transfer) {
+        return Recording::failure(transfer.status());
+    }
+
+    rhi::UploadTextureDesc uploadDesc;
+    uploadDesc.label = texture.desc().label + "Upload";
+    uploadDesc.destinationTexture = texture.id();
+    uploadDesc.format = texture.desc().format;
+    uploadDesc.bytesPerRow = bytesPerRow;
+    uploadDesc.subresources = range;
+    uploadDesc.arrayLayer = arrayLayer;
+    uploadDesc.backendOwnedStaging = true;
+    for (auto remaining = height; remaining;) {
+        const auto rowCount = remaining < requestRows ? remaining : requestRows;
+        const auto firstRow = height - remaining;
+        uploadDesc.extent = {width, rowCount, 1u};
+        uploadDesc.destinationOffset = {0u, firstRow, 0u};
+        uploadDesc.rowsPerImage = partitioned ? rowCount : rowsPerImage;
+        uploadDesc.pixelData = rgba8 + static_cast<std::size_t>(firstRow) * bytesPerRow;
+        uploadDesc.pixelDataSize =
+            static_cast<std::uint32_t>(std::uint64_t(bytesPerRow) * uploadDesc.rowsPerImage);
+        const auto uploaded = transfer.value()->uploadTexture(uploadDesc);
+        if (!uploaded.ok()) {
+            return Recording::failure(uploaded.status());
+        }
+        remaining -= rowCount;
+    }
+    const auto transferEnded = transfer.value()->end();
+    if (!transferEnded.ok()) {
+        return Recording::failure(transferEnded.status());
+    }
+
+    const auto transitionedToShader = encoder->transition(
+        texture, range, rhi::ResourceState::CopyDst, rhi::ResourceState::ShaderRead);
+    if (!transitionedToShader.ok()) {
+        return Recording::failure(transitionedToShader.status());
+    }
+
+    auto commands = encoder->finish();
+    if (!commands) {
+        return Recording::failure(commands.status());
+    }
+    return commands;
 }
 
 inline RendererResult uploadTextureRgba8(rhi::GpuDevice& device,
@@ -90,93 +185,27 @@ inline RendererResult uploadTextureRgba8(rhi::GpuDevice& device,
     std::uint32_t height,
     std::uint32_t bytesPerRow,
     std::uint32_t rowsPerImage,
-    core::SharedPtr<const rhi::GpuFence>* completion = nullptr,
+    core::SharedPtr<const rhi::GpuCompletion>* completion = nullptr,
     std::uint32_t arrayLayer = 0,
-    TextureUploadSubmissionPolicy* submissionPolicy = nullptr)
+    std::uint32_t rowsPerRequest = 0u)
 {
     if (completion)
         completion->reset();
-    if (rgba8 == nullptr || width == 0u || height == 0u || bytesPerRow == 0u || rowsPerImage == 0u
-        || arrayLayer >= texture.desc().arrayLayerCount) {
-        return RendererResult{
-            false,
-            "RGBA8 texture upload requires explicit RGBA8 pixels and upload metadata",
-        };
-    }
-
-    const auto uploadSizeBytes =
-        static_cast<std::uint64_t>(bytesPerRow) * static_cast<std::uint64_t>(rowsPerImage);
-    if (uploadSizeBytes == 0u || uploadSizeBytes > std::numeric_limits<std::uint32_t>::max()) {
-        return RendererResult{
-            false,
-            "RGBA8 texture upload size is outside the supported contract",
-        };
-    }
-
-    auto encoder = device.createCommandEncoder({texture.desc().label + "Upload"});
-    if (!encoder) {
-        return RendererResult{false, "RGBA8 texture upload encoder creation failed"};
-    }
-
-    const rhi::TextureSubresourceRange range{0, 1, arrayLayer, 1, rhi::TextureAspect::Color};
-    const auto transitionedToCopy = encoder->transition(
-        texture, range, rhi::ResourceState::Undefined, rhi::ResourceState::CopyDst);
-    if (!transitionedToCopy.success) {
-        return RendererResult{false, transitionedToCopy.diagnostics};
-    }
-
-    auto transfer = encoder->beginTransferPass({texture.desc().label + "Upload"});
-    if (!transfer) {
-        return RendererResult{false, encoder->lastValidation().diagnostics};
-    }
-
-    rhi::UploadTextureDesc uploadDesc;
-    uploadDesc.label = texture.desc().label + "Upload";
-    uploadDesc.destinationTexture = texture.id();
-    uploadDesc.extent = {width, height, 1u};
-    uploadDesc.format = texture.desc().format;
-    uploadDesc.bytesPerRow = bytesPerRow;
-    uploadDesc.rowsPerImage = rowsPerImage;
-    uploadDesc.subresources = range;
-    uploadDesc.arrayLayer = arrayLayer;
-    uploadDesc.pixelData = rgba8;
-    uploadDesc.pixelDataSize = static_cast<std::uint32_t>(uploadSizeBytes);
-    uploadDesc.backendOwnedStaging = true;
-    const auto uploaded = transfer->uploadTexture(uploadDesc);
-    if (!uploaded.success) {
-        transfer->end();
-        return RendererResult{false, uploaded.diagnostics};
-    }
-    const auto transferEnded = transfer->end();
-    if (!transferEnded.success) {
-        return RendererResult{false, transferEnded.diagnostics};
-    }
-
-    const auto transitionedToShader = encoder->transition(
-        texture, range, rhi::ResourceState::CopyDst, rhi::ResourceState::ShaderRead);
-    if (!transitionedToShader.success) {
-        return RendererResult{false, transitionedToShader.diagnostics};
-    }
-
-    auto commands = encoder->finish();
-    if (!commands) {
-        return RendererResult{false, encoder->lastValidation().diagnostics};
-    }
-    const auto ownedCompletion = completion ? commands->ownedSubmissionFence() : nullptr;
-    // Both are existing L2 native-completion contracts. Some command paths
-    // own their fence; other paths require an explicitly supplied queue fence.
-    auto suppliedCompletion = completion && !ownedCompletion
-        ? core::shareUnique(device.createFence())
-        : core::SharedPtr<rhi::GpuFence>{};
-    if (completion && !ownedCompletion && !suppliedCompletion)
-        return RendererResult{false, "RGBA8 texture upload command completion is unavailable"};
-    const auto submitted = submissionPolicy
-        ? submissionPolicy->submit(device.queue(), *commands, suppliedCompletion.get())
-        : suppliedCompletion ? device.queue().submit(*commands, suppliedCompletion.get())
-                             : device.queue().submit(*commands);
-    if (submitted.success && completion)
-        *completion = ownedCompletion ? ownedCompletion : suppliedCompletion;
-    return RendererResult{submitted.success, submitted.diagnostics};
+    auto commands = recordTextureRgba8Upload(device,
+        texture,
+        rgba8,
+        width,
+        height,
+        bytesPerRow,
+        rowsPerImage,
+        arrayLayer,
+        rowsPerRequest);
+    if (!commands)
+        return {false, commands.status().diagnosticId()};
+    const auto submitted = device.queue().submit(*commands.value());
+    if (submitted.accepted() && completion)
+        *completion = submitted.completion();
+    return RendererResult{submitted.success, core::pmr::String(submitted.diagnostics)};
 }
 
 } // namespace arp::renderer

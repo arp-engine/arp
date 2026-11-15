@@ -2,7 +2,8 @@
 #include "rhi/backends/metal/metal_native_pipelines.h"
 #include "rhi/backends/metal/metal_native_runtime.h"
 #include "rhi/backends/metal/metal_original_pipeline.h"
-#include "rhi/frontend/compute_dispatch_validation.h"
+#include "rhi/frontend/command/compute_dispatch_validation.h"
+#include "rhi/frontend/pipeline/pipeline_single_entry_input.h"
 
 #import <Metal/Metal.h>
 #include <cassert>

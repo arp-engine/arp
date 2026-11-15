@@ -3,10 +3,10 @@
 #include "network/io_service.h"
 #include "network/network_module.h"
 #include "network/socket_runtime.h"
-#include "scriptvm/interpreter/pipeline.h"
-#include "scriptvm/interpreter/vm.h"
-#include "scriptvm/runtime/module_registry.h"
-#include "scriptvm/runtime/value.h"
+#include "script/interpreter/pipeline.h"
+#include "script/interpreter/vm.h"
+#include "script/runtime/module_registry.h"
+#include "script/runtime/value.h"
 
 #include <charconv>
 #include <chrono>
@@ -15,7 +15,7 @@
 #include <string_view>
 #include <thread>
 
-extern bool arp_add_arp_network_static_plugin(arp::scriptvm::StaticPluginCatalog&);
+extern bool arp_add_arp_network_static_plugin(arp::script::StaticPluginCatalog&);
 
 namespace {
 arp::core::pmr::String environmentValue(const char* name, const char* fallback)
@@ -24,7 +24,7 @@ arp::core::pmr::String environmentValue(const char* name, const char* fallback)
     return arp::core::pmr::String(value ? value : fallback, &arp::core::defaultCpuMemoryResource());
 }
 
-arp::core::pmr::String diagnosticText(const arp::scriptvm::ScriptDiagnostic& error)
+arp::core::pmr::String diagnosticText(const arp::script::ScriptDiagnostic& error)
 {
     arp::core::pmr::String message(&arp::core::defaultCpuMemoryResource());
     if (!error.file.empty()) {
@@ -53,20 +53,20 @@ int main(int argc, char** argv)
 
     network::io_service service;
     network::io_context context(&service);
-    scriptvm::ScriptPluginServiceRegistry services;
-    if (!services.provide(core::pmr::String(scriptvm::kNetworkIoContextService,
-                              &core::defaultCpuMemoryResource()),
-            scriptvm::kNetworkIoContextServiceVersion,
+    script::ScriptPluginServiceRegistry services;
+    if (!services.provide(
+            core::pmr::String(script::kNetworkIoContextService, &core::defaultCpuMemoryResource()),
+            script::kNetworkIoContextServiceVersion,
             &context)) {
         std::fprintf(stderr, "arp_editor_cli: network service registration failed\n");
         return 10;
     }
-    scriptvm::StaticPluginCatalog catalog;
+    script::StaticPluginCatalog catalog;
     if (!arp_add_arp_network_static_plugin(catalog)) {
         std::fprintf(stderr, "arp_editor_cli: network plugin registration failed\n");
         return 10;
     }
-    scriptvm::ModuleRegistry modules;
+    script::ModuleRegistry modules;
     modules.setStaticPluginCatalog(&catalog, &services);
 
     const auto source = editor::EditorCliSource::read(
@@ -77,7 +77,7 @@ int main(int argc, char** argv)
             source.diagnosticId ? source.diagnosticId : "EDITOR-CLI-SOURCE-READ");
         return 10;
     }
-    scriptvm::ScriptInterpreterBuildRequest request;
+    script::ScriptInterpreterBuildRequest request;
     if (!source.bytes.empty())
         request.source.assign(
             reinterpret_cast<const char*>(source.bytes.data()), source.bytes.size());
@@ -89,7 +89,7 @@ int main(int argc, char** argv)
     request.reflectionRegistryHash =
         "sha256:0000000000000000000000000000000000000000000000000000000000000000";
     request.moduleRegistry = &modules;
-    const auto built = scriptvm::ScriptInterpreterPipeline::build(request);
+    const auto built = script::ScriptInterpreterPipeline::build(request);
     if (!built.ok()) {
         const auto message = diagnosticText(built.error);
         std::fprintf(stderr, "arp_editor_cli: %s\n", message.c_str());
@@ -99,15 +99,15 @@ int main(int argc, char** argv)
     reflection::hlist scriptArguments = reflection::makeEmptyHList();
     scriptArguments.reserve(static_cast<std::size_t>(argc > 1 ? argc - 1 : 0));
     for (int index = 1; index < argc; ++index)
-        scriptArguments.push_back(scriptvm::makeString(std::string_view(argv[index])));
-    core::pmr::Vector<scriptvm::Value> arguments(&core::defaultCpuMemoryResource());
-    arguments.push_back(scriptvm::Value(std::move(scriptArguments)));
+        scriptArguments.push_back(script::makeString(std::string_view(argv[index])));
+    core::pmr::Vector<script::Value> arguments(&core::defaultCpuMemoryResource());
+    arguments.push_back(script::Value(std::move(scriptArguments)));
     arguments.push_back(
-        scriptvm::makeString(environmentValue("ARP_EDITOR_REMOTE_URL", "http://127.0.0.1:8765")));
-    arguments.push_back(scriptvm::makeString(environmentValue("ARP_EDITOR_REMOTE_TOKEN", "")));
-    scriptvm::Vm vm;
+        script::makeString(environmentValue("ARP_EDITOR_REMOTE_URL", "http://127.0.0.1:8765")));
+    arguments.push_back(script::makeString(environmentValue("ARP_EDITOR_REMOTE_TOKEN", "")));
+    script::Vm vm;
     vm.setModuleRegistry(&modules);
-    scriptvm::VmError error;
+    script::VmError error;
     auto result = vm.runFunctionByName(built.program, "main", arguments, &error);
     std::thread reactor;
     if (vm.suspended())
@@ -128,14 +128,14 @@ int main(int argc, char** argv)
         std::fprintf(stderr, "arp_editor_cli: request timed out\n");
         return 10;
     }
-    if (error.code != scriptvm::ScriptDiagnosticCode::None) {
+    if (error.code != script::ScriptDiagnosticCode::None) {
         std::fprintf(stderr, "arp_editor_cli: %s\n", error.message.c_str());
         if (!error.traceback.empty())
             std::fprintf(stderr, "%s\n", error.traceback.c_str());
         return 10;
     }
     core::pmr::String output(&core::defaultCpuMemoryResource());
-    if (!scriptvm::tryGetString(result, output)) {
+    if (!script::tryGetString(result, output)) {
         std::fprintf(stderr, "arp_editor_cli: script returned an invalid CLI result\n");
         return 10;
     }

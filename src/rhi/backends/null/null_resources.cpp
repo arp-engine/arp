@@ -1,9 +1,10 @@
 #include "core/memory/cpu_allocator.h"
 #include "null_backend_internal.h"
-#include "rhi/frontend/buffer_placement.h"
-#include "rhi/frontend/descriptor_resource_validation.h"
-#include "rhi/frontend/heap_placement_contract.h"
+#include "rhi/frontend/descriptor/descriptor_resource_validation.h"
+#include "rhi/frontend/memory/buffer_placement.h"
+#include "rhi/frontend/memory/heap_placement_contract.h"
 
+#include <algorithm>
 #include <array>
 #include <limits>
 #include <utility>
@@ -180,12 +181,25 @@ public:
         ResourceState before, ResourceState after, core::MutationJournal* journal) override
     {
         if (before != state_.state())
-            return {false, "resource state transition rejected state mismatch", id_, before, after};
+            return {arp::rhi::Status::failure("resource state transition rejected state mismatch"),
+                id_,
+                before,
+                after};
         if (before == after)
-            return {false, "resource state transition rejected no-op state", id_, before, after};
+            return {arp::rhi::Status::failure("resource state transition rejected no-op state"),
+                id_,
+                before,
+                after};
         if (const auto* diagnostic = state_.writeBuffer(after, journal))
-            return {false, diagnostic, id_, before, after};
-        return {true, "", id_, before, after};
+            return {arp::rhi::Status::failure(diagnostic), id_, before, after};
+        return {arp::rhi::Status::success(), id_, before, after};
+    }
+
+    bool registryMatches(const std::shared_ptr<ResourceRegistry>& registry) const noexcept
+    {
+        const auto owner = registry_;
+        return owner && registry && owner == registry
+            && core::SharedOwnerProjection::sameOwner(owner, registry);
     }
 
 private:
@@ -233,9 +247,12 @@ public:
         ResourceAllocation allocation,
         MemoryLedgerPtr ledger,
         ResourceRegistryPtr registry,
-        std::shared_ptr<const MemoryLedgerLease> placementLease)
+        std::shared_ptr<const MemoryLedgerLease> placementLease,
+        std::shared_ptr<common::RecordedTextureStateControl> presentationState)
         : desc_(std::move(desc)), allocation_(allocation), ledger_(std::move(ledger)),
-          registry_(std::move(registry)), state_(desc_, desc_.initialState),
+          registry_(std::move(registry)), presentationState_(std::move(presentationState)),
+          state_(presentationState_ ? *presentationState_
+                                    : ownedState_.emplace(desc_, desc_.initialState)),
           charge_(ledger_, allocation_.estimatedSizeBytes), id_(charge_.id()),
           placementLease_(std::move(placementLease))
     {
@@ -285,18 +302,26 @@ public:
         ResourceState after,
         core::MutationJournal* journal) override
     {
-        ResourceBarrierResult result{false, "", id_, before, after};
+        ResourceBarrierResult result{arp::rhi::Status::success(), id_, before, after};
         result.subresourceAware = true;
         if (before == after) {
-            result.diagnostics = "resource state transition rejected no-op state";
+            result = result.withFailure(
+                arp::rhi::Status::failure("resource state transition rejected no-op state"));
             return result;
         }
         if (const auto* diagnostic = state_.write(range, before, after, journal)) {
-            result.diagnostics = diagnostic;
+            result = result.withFailure(arp::rhi::Status::failure(diagnostic));
             return result;
         }
-        result.success = true;
+
         return result;
+    }
+
+    bool registryMatches(const std::shared_ptr<ResourceRegistry>& registry) const noexcept
+    {
+        const auto owner = registry_;
+        return owner && registry && owner == registry
+            && core::SharedOwnerProjection::sameOwner(owner, registry);
     }
 
 private:
@@ -304,7 +329,9 @@ private:
     ResourceAllocation allocation_;
     MemoryLedgerPtr ledger_;
     ResourceRegistryPtr registry_;
-    common::RecordedTextureStateControl state_;
+    std::shared_ptr<common::RecordedTextureStateControl> presentationState_;
+    std::optional<common::RecordedTextureStateControl> ownedState_;
+    common::RecordedTextureStateControl& state_;
     MemoryLedgerLease charge_;
     GpuResourceId id_;
     std::shared_ptr<const MemoryLedgerLease> placementLease_;
@@ -406,6 +433,25 @@ bool ResourceRegistry::ownsResource(GpuResourceId id, RegisteredResourceKind kin
         if (resource.id == id && resource.kind == kind)
             return true;
     return false;
+}
+
+std::optional<std::array<std::uint64_t, 2u>> ResourceRegistry::recordingDependencies(
+    GpuResourceId id) const
+{
+    std::scoped_lock lock(mutex_);
+    for (const auto& resource : resources_) {
+        if (resource.id != id)
+            continue;
+        const auto parent =
+            resource.parentBuffer.isValid() ? resource.parentBuffer : resource.parentTexture;
+        if (parent.isValid()
+            && std::none_of(resources_.begin(), resources_.end(), [&](const auto& entry) {
+                   return entry.id == parent;
+               }))
+            return {};
+        return std::array<std::uint64_t, 2u>{id.value, parent.value};
+    }
+    return {};
 }
 
 void ResourceRegistry::registerBuffer(GpuResourceId id,
@@ -608,33 +654,36 @@ ValidationResult ResourceRegistry::validateDescriptorResource(DescriptorType typ
     return {false, "RHI-DESCRIPTOR-RESOURCE-NOT-LIVE: descriptor resource id is not registered"};
 }
 
-arp::core::UniquePtr<GpuBuffer> createBuffer(
+Result<core::UniquePtr<GpuBuffer>> createBuffer(
     const BufferDesc& desc, const MemoryLedgerPtr& ledger, const ResourceRegistryPtr& registry)
 {
+    using BufferResult = Result<core::UniquePtr<GpuBuffer>>;
     if (const auto* id =
             HostVisibleDeviceLocalBufferContract::validate(desc, Backend::Null, false)) {
-        RhiErrorHandler::get().report(RhiSeverity::Error, id);
-        return {};
+        return BufferResult::failure(id);
     }
-    if (desc.sizeBytes == 0 || !hasUsage(desc.usage) || !ledger->canAllocate(desc.sizeBytes)) {
-        return nullptr;
-    }
+    if (desc.sizeBytes == 0 || !hasUsage(desc.usage))
+        return BufferResult::failure("RHI-NULL-BUFFER-DESC");
+    if (!ledger->canAllocate(desc.sizeBytes))
+        return BufferResult::failure("RHI-NULL-BUFFER-BUDGET-REJECTED");
 
     ResourceAllocation allocation;
     allocation.memoryClass = memoryClassFor(desc.memory);
     allocation.estimatedSizeBytes = desc.sizeBytes;
     allocation.nativeHandleExposed = false;
     allocation.backendFallbackHiddenFromUpperLayer = true;
-    return arp::core::makeUnique<NullBuffer>(desc, allocation, ledger, registry);
+    return BufferResult::success(
+        arp::core::makeUnique<NullBuffer>(desc, allocation, ledger, registry));
 }
 
-arp::core::UniquePtr<GpuBufferView> createBufferView(const GpuBuffer& buffer,
+Result<core::UniquePtr<GpuBufferView>> createBufferView(const GpuBuffer& buffer,
     const BufferViewDesc& desc,
     const MemoryLedgerPtr& ledger,
     const ResourceRegistryPtr& registry)
 {
+    using ViewResult = Result<core::UniquePtr<GpuBufferView>>;
     if (!buffer.id().isValid()) {
-        return nullptr;
+        return ViewResult::failure("RHI-NULL-BUFFER-VIEW-DESC");
     }
 
     BufferViewDesc resolved = desc;
@@ -646,22 +695,25 @@ arp::core::UniquePtr<GpuBufferView> createBufferView(const GpuBuffer& buffer,
         || addWouldOverflow(resolved.offsetBytes, resolved.sizeBytes)
         || resolved.offsetBytes + resolved.sizeBytes > buffer.desc().sizeBytes
         || resolved.strideBytes > resolved.sizeBytes) {
-        return nullptr;
+        return ViewResult::failure("RHI-NULL-BUFFER-VIEW-DESC");
     }
 
-    return arp::core::makeUnique<NullBufferView>(buffer.id(), resolved, ledger, registry);
+    return ViewResult::success(
+        arp::core::makeUnique<NullBufferView>(buffer.id(), resolved, ledger, registry));
 }
 
-arp::core::UniquePtr<GpuTexture> createTexture(const TextureDesc& desc,
+Result<core::UniquePtr<GpuTexture>> createTexture(const TextureDesc& desc,
     const MemoryLedgerPtr& ledger,
     const ResourceRegistryPtr& registry,
-    std::shared_ptr<const MemoryLedgerLease> placementLease)
+    std::shared_ptr<const MemoryLedgerLease> placementLease,
+    std::shared_ptr<common::RecordedTextureStateControl> presentationState)
 {
+    using CreationResult = Result<core::UniquePtr<GpuTexture>>;
     std::uint64_t estimatedSize = 0u;
     if (placementLease) {
         if (!placementLease->belongsTo(ledger)
             || HeapPlacementContract::texture(desc, estimatedSize))
-            return nullptr;
+            return CreationResult::failure("RHI-ORIGINAL-REGISTRATION-CANDIDATE-MISSING");
     } else {
         estimatedSize = estimateTextureSize(desc);
     }
@@ -671,7 +723,7 @@ arp::core::UniquePtr<GpuTexture> createTexture(const TextureDesc& desc,
         || (!placementLease && desc.memory == MemoryUsage::Transient
             && !hasTextureUsage(desc.usage, TextureUsage::RenderAttachment))
         || !ledger->canAllocate(estimatedSize)) {
-        return nullptr;
+        return CreationResult::failure("RHI-ORIGINAL-REGISTRATION-CANDIDATE-MISSING");
     }
 
     ResourceAllocation allocation;
@@ -679,17 +731,22 @@ arp::core::UniquePtr<GpuTexture> createTexture(const TextureDesc& desc,
     allocation.estimatedSizeBytes = estimatedSize;
     allocation.nativeHandleExposed = false;
     allocation.backendFallbackHiddenFromUpperLayer = true;
-    return arp::core::makeUnique<NullTexture>(
-        desc, allocation, ledger, registry, std::move(placementLease));
+    return CreationResult::success(arp::core::makeUnique<NullTexture>(desc,
+        allocation,
+        ledger,
+        registry,
+        std::move(placementLease),
+        std::move(presentationState)));
 }
 
-arp::core::UniquePtr<GpuTextureView> createTextureView(const GpuTexture& texture,
+Result<core::UniquePtr<GpuTextureView>> createTextureView(const GpuTexture& texture,
     const TextureViewDesc& desc,
     const MemoryLedgerPtr& ledger,
     const ResourceRegistryPtr& registry)
 {
+    using CreationResult = Result<core::UniquePtr<GpuTextureView>>;
     if (!texture.id().isValid()) {
-        return nullptr;
+        return CreationResult::failure("RHI-ORIGINAL-REGISTRATION-CANDIDATE-MISSING");
     }
     TextureViewDesc resolved = desc;
     if (resolved.format == TextureFormat::Unknown) {
@@ -702,16 +759,30 @@ arp::core::UniquePtr<GpuTextureView> createTextureView(const GpuTexture& texture
         || !hasUsage(resolved.usage) || !hasTextureUsage(texture.desc().usage, resolved.usage)
         || !rangeWithinTexture(texture.desc(), rangeFromViewDesc(resolved))
         || !textureViewDimensionMatches(texture.desc(), resolved)) {
-        return nullptr;
+        return CreationResult::failure("RHI-ORIGINAL-REGISTRATION-CANDIDATE-MISSING");
     }
-    return arp::core::makeUnique<NullTextureView>(
-        texture.id(), resolved.usage, resolved, ledger, registry);
+    return CreationResult::success(arp::core::makeUnique<NullTextureView>(
+        texture.id(), resolved.usage, resolved, ledger, registry));
 }
 
 arp::core::UniquePtr<GpuSampler> createSampler(
     const SamplerDesc& desc, const MemoryLedgerPtr& ledger, const ResourceRegistryPtr& registry)
 {
     return arp::core::makeUnique<NullSampler>(desc, ledger, registry);
+}
+
+bool resourceRegistryMatches(
+    const GpuBuffer& resource, const std::shared_ptr<ResourceRegistry>& registry) noexcept
+{
+    const auto* original = dynamic_cast<const NullBuffer*>(&resource);
+    return original && original->registryMatches(registry);
+}
+
+bool resourceRegistryMatches(
+    const GpuTexture& resource, const std::shared_ptr<ResourceRegistry>& registry) noexcept
+{
+    const auto* original = dynamic_cast<const NullTexture*>(&resource);
+    return original && original->registryMatches(registry);
 }
 
 } // namespace arp::rhi::null_backend

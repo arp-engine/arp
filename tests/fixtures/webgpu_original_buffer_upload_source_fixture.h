@@ -119,7 +119,8 @@ public:
                 desc,
                 allocation,
                 {true, true},
-                lossContext_->registry);
+                lossContext_->registry)
+                              .takeValue();
             assert(lossTarget_);
             lossContext_->registry->registerBuffer(*lossTarget_);
         }
@@ -594,7 +595,8 @@ public:
         d.memory = MemoryUsage::GpuToCpu;
         d.initialState = ResourceState::CopyDst;
         auto target =
-            createWebGpuRhiBuffer(allocateGpuResourceId(), d, allocation, {true, true}, registry);
+            createWebGpuRhiBuffer(allocateGpuResourceId(), d, allocation, {true, true}, registry)
+                .takeValue();
         assert(target);
         registry->registerBuffer(*target);
         const std::array<GpuResourceId, 2> ids{{source->resource().id, target->id()}};
@@ -772,7 +774,8 @@ private:
         targetDesc.memory = MemoryUsage::GpuToCpu;
         targetDesc.initialState = ResourceState::CopyDst;
         auto target = createWebGpuRhiBuffer(
-            allocateGpuResourceId(), targetDesc, allocation, {true, true}, c.registry);
+            allocateGpuResourceId(), targetDesc, allocation, {true, true}, c.registry)
+                          .takeValue();
         assert(target);
         c.registry->registerBuffer(*target);
         const std::array<GpuResourceId, 2> ids{{sourceId, target->id()}};

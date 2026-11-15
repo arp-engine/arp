@@ -10,9 +10,10 @@
 #include "platform/render_system.h"
 #include "platform/renderdoc_capture_scope.h"
 #include "record_session.h"
+#include "render_session.h"
 #include "renderer/scene_2d_pipeline.h"
 #include "rhi/backends/null/null_backend.h"
-#include "rhi/backends/null/null_hidden_frame_smoke.h"
+#include "tests/fixtures/null_hidden_frame_fixture.h"
 
 #include <array>
 #include <charconv>
@@ -142,7 +143,7 @@ int nullSmoke(std::uint64_t seed, const std::filesystem::path& executableDirecto
         std::fprintf(stderr, "ARP-SURVIVORS-NULL-SHADER-PACKAGE\n");
         return 1;
     }
-    const auto report = arp::rhi::NullHiddenFrameSmokeRunner(*device).run(
+    const auto report = arp::test::NullHiddenFrameFixture(*device).run(
         {"SurvivorsP0", {1280, 720}, arp::rhi::TextureFormat::Bgra8Unorm, 2, &package});
     if (!report.success) {
         std::fprintf(stderr, "%s\n", report.diagnostics.c_str());
@@ -386,8 +387,16 @@ int main(int argc, char** argv)
             {"Copperlight Survivors", int(width), int(height), hidden, true});
         if (!window.valid())
             return 1;
-        renderSystem = platform::createDefaultRenderSystem(
-            windowSystem, window, "Copperlight Survivors", rhi::PresentationMode::Immediate);
+        // The Vulkan-only presentation uploads one startup atlas. CPU metadata
+        // has its own authored ceiling, independent of GPU page capacity.
+        constexpr rhi::semantics::UploadStagingMetadataBudget stagingMetadata{1u, 64u * 1024u};
+        renderSystem = platform::createDefaultRenderSystem(windowSystem,
+            window,
+            "Copperlight Survivors",
+            rhi::PresentationMode::Immediate,
+            nullptr,
+            nullptr,
+            &stagingMetadata);
         if (!renderSystem.valid() || renderSystem.backend() != rhi::Backend::Vulkan) {
             std::fprintf(stderr, "%s\n", renderSystem.diagnostics().c_str());
             return 1;
@@ -399,14 +408,13 @@ int main(int argc, char** argv)
         description.maxInstances = config.maxDrawItems;
         description.maxAtlases = 1;
         description.frameSlots = 3;
-        pipeline =
-            core::makeUnique<renderer::Scene2DRenderPipeline>(resources, std::move(description));
+        pipeline = core::makeUnique<renderer::Scene2DRenderPipeline>(std::move(description));
         auto result = pipeline->create({*renderSystem.gpuDevice(),
             renderSystem.colorFormat(),
             rhi::TextureFormat::Unknown,
             {width, height}});
         if (result.success)
-            result = pipeline->prepareAtlas(content.atlas);
+            result = pipeline->prepareAtlas(content.atlas.get()->renderImage());
         if (!result.success) {
             std::fprintf(stderr, "%s\n", result.diagnostics.c_str());
             return 1;
@@ -415,6 +423,17 @@ int main(int argc, char** argv)
     scene2d::Viewport2DMapping mapping;
     scene2d::Camera2D camera;
     scene2d::SpriteDrawPlan plan(config.maxDrawItems);
+    std::uint64_t presentationEpoch = 0;
+    core::UniquePtr<SpriteRenderSession> presentation;
+    auto resetPresentation = [&]() {
+        if (!simulate) {
+            if (presentationEpoch == UINT64_MAX)
+                throw core::DiagnosticError("ARP-SURVIVORS-PRESENTATION-EPOCH");
+            presentation = core::makeUnique<SpriteRenderSession>(
+                ++presentationEpoch, config.maxDrawItems, content.atlas.get()->renderImage());
+        }
+    };
+    resetPresentation();
     platform::WindowEventBatch events;
     events.windowEvents.reserve(64);
     events.inputEvents.reserve(256);
@@ -586,6 +605,7 @@ int main(int argc, char** argv)
             endedAt = -1;
             endedFrame = UINT64_MAX;
             camera.setPosition({});
+            resetPresentation();
         }
         if (!simulate) {
             if (!camera.follow(game->playerPosition(), float(delta), 8)
@@ -595,13 +615,20 @@ int main(int argc, char** argv)
             if (!camera.alignedPosition(config.ppu, mapping.scale(), aligned))
                 return 1;
             if (!game->extract(aligned, game->interpolation())
-                || !plan.build(resources, game->items())) {
+                || !plan.build(resources, game->items())
+                || !presentation->publishState(
+                    plan, game->simulationTicks(), game->simulationSeconds())) {
                 std::fprintf(stderr,
                     "draw: %s %s\n",
                     game->diagnostic().c_str(),
                     plan.diagnostic() ? plan.diagnostic() : "");
                 return 1;
             }
+            if (const auto* diagnostic = presentation->update(delta)) {
+                std::fprintf(stderr, "%s\n", diagnostic);
+                return 1;
+            }
+            const auto& packet = presentation->packet();
             // Keep pumping input/simulation while a frame slot is in flight.
             // No hostWait or busy retry of render()/acquire in the hot path.
             if (!pipeline->readyForFrame(frames)) {
@@ -653,15 +680,11 @@ int main(int argc, char** argv)
             auto image = renderSystem.swapchain()->acquiredImage(frame);
             if (!image.success || !image.texture)
                 return 1;
-            renderer::Scene2DFramePayload payload{&plan, mapping, aligned, config.ppu};
             renderer::RenderFrameRequest request;
             request.view.frameIndex = frames;
-            request.pipelinePayload = &payload;
-            request.pipelinePayloadContractName = renderer::Scene2DFramePayload::contract;
-            request.pipelinePayloadContractVersion = renderer::Scene2DFramePayload::version;
             renderer::RenderPipelineContext context{
                 frame, {}, nullptr, image.texture.get(), nullptr, request};
-            auto result = pipeline->render(context);
+            auto result = pipeline->renderFrame(context, packet, mapping, aligned, config.ppu);
             if (!result.success) {
                 std::fprintf(stderr, "%s\n", result.diagnostics.c_str());
                 return 1;
@@ -732,6 +755,7 @@ int main(int argc, char** argv)
             game = core::makeUnique<GameRun>(resources, content, rules, config, seed, audio.get());
             if (!game->valid() || !game->setRecord(record))
                 return 1;
+            resetPresentation();
             savedRevision = 0;
             const auto t = game->telemetry();
             const auto p = game->physics().telemetry();

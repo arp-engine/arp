@@ -1,6 +1,6 @@
 #include "core/io/filesystem_path.h"
 #include "core/text/ascii_token_cursor.h"
-#include "scriptvm/aot/aot_package.h"
+#include "script/aot/aot_package.h"
 #include "tools/script_aotc/aot_cli_sources.h"
 
 #include <cstdio>
@@ -10,7 +10,7 @@
 
 namespace {
 
-void printDiagnostic(const arp::scriptvm::ScriptDiagnostic& diagnostic)
+void printDiagnostic(const arp::script::ScriptDiagnostic& diagnostic)
 {
     if (!diagnostic.file.empty())
         std::fprintf(
@@ -77,7 +77,7 @@ public:
         // AotCliSourceProfile/1: explicit tooling limits, independent of VM budgets.
         // Each limit can be reduced or raised by its command-line option.
         std::uint32_t maxManifestBytes = 1024u * 1024u;
-        arp::scriptvm::ScriptSourceBudget budget{
+        arp::script::ScriptSourceBudget budget{
             256, 16u * 1024u * 1024u, 64u * 1024u * 1024u, 64u * 1024u * 1024u};
         for (int index = 3; index < argc; ++index) {
             if (arp::core::StringView(argv[index]) == "--output" && index + 1 < argc) {
@@ -127,7 +127,7 @@ public:
             std::printf("valid: %s\n", loaded.package.packageId.c_str());
             return 0;
         }
-        arp::scriptvm::ScriptAotPackageBuilder builder;
+        arp::script::ScriptAotPackageBuilder builder;
         const auto built = builder.build(loaded.package, sources, output);
         if (!built.ok()) {
             printDiagnostic(built.error);

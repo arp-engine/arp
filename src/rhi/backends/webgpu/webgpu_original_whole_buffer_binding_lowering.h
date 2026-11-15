@@ -1,6 +1,6 @@
 #pragma once
 #include "rhi/backends/webgpu/webgpu_backend_objects.h"
-#include "rhi/frontend/descriptor_buffer_write_validation.h"
+#include "rhi/frontend/descriptor/descriptor_buffer_write_validation.h"
 #include "rhi/gpu_device.h"
 
 namespace arp::rhi_webgpu {

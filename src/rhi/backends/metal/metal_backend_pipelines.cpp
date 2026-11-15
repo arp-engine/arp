@@ -8,18 +8,29 @@
 #include "rhi/backends/metal/metal_indirect_preparation.h"
 #include "rhi/backends/metal/metal_native_features.h"
 #include "rhi/backends/metal/metal_native_runtime.h"
-#include "rhi/backends/metal/metal_original_compute_acceptance.h"
 #include "rhi/backends/metal/metal_original_compute_creation.h"
-#include "rhi/backends/metal/metal_original_graphics_acceptance.h"
 #include "rhi/backends/metal/metal_original_graphics_creation.h"
 #include "rhi/backends/metal/metal_original_pipeline.h"
 #include "rhi/backends/metal/metal_zero_base_indirect_consumer_pipeline.h"
 #include "rhi/backends/metal/metal_zero_base_indirect_pipeline.h"
-#include "rhi/frontend/bindless_initialized_graphics.h"
-#include "rhi/frontend/bindless_shader_package.h"
-#include "rhi/frontend/bindless_snapshot.h"
-#include "rhi/frontend/pipeline_push_constant_abi_identity.h"
-#include "rhi/frontend/pipeline_state_copy.h"
+#include "rhi/frontend/bindless/bindless_initialized_graphics.h"
+#include "rhi/frontend/bindless/bindless_shader_package.h"
+#include "rhi/frontend/bindless/bindless_snapshot.h"
+#include "rhi/frontend/descriptor/descriptor_buffer_write_validation.h"
+#include "rhi/frontend/descriptor/descriptor_set_validation.h"
+#include "rhi/frontend/diagnostics/telemetry_direct_objects.h"
+#include "rhi/frontend/model/command_recording_state.h"
+#include "rhi/frontend/pipeline/graphics_contract_input.h"
+#include "rhi/frontend/pipeline/pipeline_creation_authority.h"
+#include "rhi/frontend/pipeline/pipeline_creation_validation.h"
+#include "rhi/frontend/pipeline/pipeline_definition_identity.h"
+#include "rhi/frontend/pipeline/pipeline_graphics_input.h"
+#include "rhi/frontend/pipeline/pipeline_issuers.h"
+#include "rhi/frontend/pipeline/pipeline_lowering_input.h"
+#include "rhi/frontend/pipeline/pipeline_push_constant_abi_identity.h"
+#include "rhi/frontend/pipeline/pipeline_single_entry_input.h"
+#include "rhi/frontend/pipeline/pipeline_state_copy.h"
+#include "rhi/frontend/resource/resource_loss_validation.h"
 #include "rhi/gpu_bindless.h"
 #include "rhi/gpu_common.h"
 #include "rhi/gpu_device.h"
@@ -29,8 +40,8 @@
 #include "rhi/semantics/bindless_scene_raster.h"
 #include "rhi/semantics/metal_direct_binding_validation.h"
 #include "rhi/semantics/native_pipeline_state_lowering.h"
-#include "rhi/semantics/original_synchronous_pipeline_creation_lowering.h"
-#include "rhi/semantics/push_constant_validation.h"
+#include "rhi/semantics/pipeline_creation_lowering.h"
+#include "rhi/semantics/push_constant_validation_values.h"
 #include "shader/generated_shader_artifact_set.h"
 #include "shader/shader_pipeline_reflection_validator.h"
 #include "shader/shader_reflection_cache.h"
@@ -91,11 +102,6 @@ rhi::semantics::MetalVertexStreamMapping lowerVertexStreams(
     return rhi::semantics::lowerMetalVertexStreams(desc.vertexBuffers, reserved);
 }
 
-rhi::DescriptorType metalDescriptorType(shader::BindingType type)
-{
-    return rhi::descriptorTypeFromShaderBinding(type).value_or(rhi::DescriptorType::UniformBuffer);
-}
-
 const shader::ShaderBinding* findCachedBinding(
     const shader::ShaderReflection& reflection, std::uint32_t set, std::uint32_t binding)
 {
@@ -138,7 +144,8 @@ bool descriptorReflectionMatches(
     for (const auto& cachedBinding : cached.bindings) {
         const auto* packageBinding =
             findPackageBinding(package, cachedBinding.set, cachedBinding.binding);
-        if (!packageBinding || metalDescriptorType(cachedBinding.type) != packageBinding->type
+        if (!packageBinding
+            || rhi::descriptorTypeFromShaderBinding(cachedBinding.type) != packageBinding->type
             || cachedBinding.arrayCount != packageBinding->arrayCount
             || cachedBinding.stageMask != static_cast<std::uint32_t>(packageBinding->stages)
             || cachedBinding.subpassAttachmentIndex != packageBinding->subpassAttachmentIndex
@@ -296,7 +303,8 @@ MetalBindingSpaceLoadResult loadMetalBindingSpace(const rhi::ShaderPackageDesc& 
             argumentPhysical != argumentReflection.end() && argumentPhysical->active;
         const bool hasDirectPhysical = physical && physical->active;
         const bool inputAttachment = logical.type == rhi::DescriptorType::InputAttachment;
-        if (!cachedLogical || metalDescriptorType(cachedLogical->type) != logical.type
+        if (!cachedLogical
+            || rhi::descriptorTypeFromShaderBinding(cachedLogical->type) != logical.type
             || cachedLogical->arrayCount != logical.arrayCount
             || cachedLogical->depthTexture != logical.depthTexture
             || (!inputAttachment && !hasDirectPhysical && !hasArgumentPhysical)
@@ -304,12 +312,14 @@ MetalBindingSpaceLoadResult loadMetalBindingSpace(const rhi::ShaderPackageDesc& 
                 && (physical->metalSlot == UINT32_MAX
                     || !rhi::semantics::validMetalDirectBindingSlot(
                         logical.type, physical->metalSlot)
-                    || metalDescriptorType(physical->physicalType) != logical.type))
+                    || rhi::descriptorTypeFromShaderBinding(physical->physicalType)
+                        != logical.type))
             || (!inputAttachment && hasArgumentPhysical
                 && (argumentPhysical->argumentBufferSlot == UINT32_MAX
                     || argumentPhysical->argumentIndex == UINT32_MAX
                     || argumentPhysical->capacity == 0u
-                    || metalDescriptorType(argumentPhysical->physicalType) != logical.type))) {
+                    || rhi::descriptorTypeFromShaderBinding(argumentPhysical->physicalType)
+                        != logical.type))) {
             result.diagnostics =
                 "Metal RHI reflection artifact disagrees with logical descriptor metadata";
             return result;
@@ -344,7 +354,12 @@ MetalBindingSpaceLoadResult loadMetalBindingSpace(const rhi::ShaderPackageDesc& 
                 "Metal RHI package is missing an active reflected descriptor binding";
             return result;
         }
-        const auto type = metalDescriptorType(physical.physicalType);
+        const auto converted = rhi::descriptorTypeFromShaderBinding(physical.physicalType);
+        if (!converted) {
+            result.diagnostics = "RHI-SHADER-BINDING-TYPE-UNSUPPORTED";
+            return result;
+        }
+        const auto type = *converted;
         if (!rhi::semantics::validMetalDirectBindingSlot(type, physical.metalSlot)) {
             result.diagnostics = "Metal RHI reflection artifact uses an out-of-range resource slot";
             return result;
@@ -378,6 +393,11 @@ MetalBindingSpaceLoadResult loadMetalBindingSpace(const rhi::ShaderPackageDesc& 
     for (const auto& physical : argumentReflection) {
         if (!physical.active)
             continue;
+        const auto type = rhi::descriptorTypeFromShaderBinding(physical.physicalType);
+        if (!type) {
+            result.diagnostics = "RHI-SHADER-BINDING-TYPE-UNSUPPORTED";
+            return result;
+        }
         if (physical.argumentBufferSlot == UINT32_MAX || physical.argumentIndex == UINT32_MAX
             || physical.capacity == 0u || physical.argumentBufferSlot >= 31u) {
             result.diagnostics =
@@ -421,7 +441,7 @@ MetalBindingSpaceLoadResult loadMetalBindingSpace(const rhi::ShaderPackageDesc& 
             physical.argumentBufferSlot,
             physical.argumentIndex,
             physical.capacity,
-            metalDescriptorType(physical.physicalType),
+            *type,
             true,
         });
     }
@@ -494,7 +514,8 @@ MetalBindingSpaceLoadResult loadMetalBindingSpace(const rhi::ShaderPackageDesc& 
         const auto* packageBinding =
             findPackageBinding(package.reflection, physical.set, physical.binding);
         if (!logical || !packageBinding
-            || metalDescriptorType(logical->type) != rhi::DescriptorType::InputAttachment
+            || rhi::descriptorTypeFromShaderBinding(logical->type)
+                != rhi::DescriptorType::InputAttachment
             || packageBinding->type != rhi::DescriptorType::InputAttachment
             || logical->subpassAttachmentIndex != physical.logicalAttachmentIndex
             || packageBinding->subpassAttachmentIndex != physical.logicalAttachmentIndex
@@ -773,7 +794,9 @@ public:
         std::shared_ptr<const rhi::BindlessAuthorization> authorization = {},
         rhi::BindlessGraphicsPipelineEntries entries = {},
         std::shared_ptr<const rhi::OriginalGraphicsPipelineInput> originalInput = {})
-        : ownedLayout_(std::move(ownedLayout)), ownedInterface_(std::move(ownedInterface)),
+        : rhi::RenderPipeline(ownedLayout ? ownedLayout.get() : desc.layout,
+              desc.shaderPackage ? &desc.shaderPackage->reflection : nullptr),
+          ownedLayout_(std::move(ownedLayout)), ownedInterface_(std::move(ownedInterface)),
           retainedPackage_(std::move(retainedPackage)), authorization_(std::move(authorization)),
           desc_(std::move(desc)), report_(std::move(report)),
           reflection_(desc_.shaderPackage
@@ -1011,7 +1034,9 @@ public:
         core::UniquePtr<rhi::PipelineLayout> ownedLayout = {},
         core::UniquePtr<rhi::ShaderPackageDesc> ownedInterface = {},
         std::shared_ptr<const rhi::OriginalSingleEntryPipelineInput> originalInput = {})
-        : ownedLayout_(std::move(ownedLayout)), ownedInterface_(std::move(ownedInterface)),
+        : rhi::ComputePipeline(ownedLayout ? ownedLayout.get() : desc.layout,
+              desc.shaderPackage ? &desc.shaderPackage->reflection : nullptr),
+          ownedLayout_(std::move(ownedLayout)), ownedInterface_(std::move(ownedInterface)),
           desc_(std::move(desc)), report_(std::move(report)),
           reflection_(desc_.shaderPackage
                   ? rhi::ShaderReflectionStateCopy::copy(desc_.shaderPackage->reflection)
@@ -1069,7 +1094,9 @@ private:
 static rhi::PipelineValidationReport validateMetalRhiRenderPipelineImpl(
     const rhi::RenderPipelineDesc& desc,
     const rhi::semantics::NativeBackendCapabilityContract& capabilityContract,
-    const shader::ShaderReflection* verifiedPackageReflection)
+    const shader::ShaderReflection* verifiedPackageReflection,
+    MetalBindingSpaceLoadResult* preparedBindings = nullptr,
+    rhi::semantics::MetalVertexStreamMapping* preparedStreams = nullptr)
 {
     auto report = makePipelineReport(desc.layout,
         desc.shaderPackage,
@@ -1085,8 +1112,7 @@ static rhi::PipelineValidationReport validateMetalRhiRenderPipelineImpl(
         return failPipeline(report, packageValidation.diagnostics);
     }
     report.shaderPackageValidated = true;
-    const auto metalBindingSpace =
-        loadMetalBindingSpace(*desc.shaderPackage, verifiedPackageReflection);
+    auto metalBindingSpace = loadMetalBindingSpace(*desc.shaderPackage, verifiedPackageReflection);
     if (!metalBindingSpace.success) {
         return failPipeline(report, metalBindingSpace.diagnostics.c_str());
     }
@@ -1110,7 +1136,7 @@ static rhi::PipelineValidationReport validateMetalRhiRenderPipelineImpl(
     if (!descriptorLowering.success) {
         return failPipeline(report, descriptorLowering.diagnostics);
     }
-    const auto vertexStreams = lowerVertexStreams(desc, metalBindingSpace);
+    auto vertexStreams = lowerVertexStreams(desc, metalBindingSpace);
     if (!vertexStreams.success) {
         return failPipeline(report, vertexStreams.diagnostics);
     }
@@ -1210,6 +1236,10 @@ static rhi::PipelineValidationReport validateMetalRhiRenderPipelineImpl(
     }
     report.reflectionMatched = true;
     report.success = true;
+    if (preparedBindings)
+        *preparedBindings = std::move(metalBindingSpace);
+    if (preparedStreams)
+        *preparedStreams = std::move(vertexStreams);
     return report;
 }
 
@@ -1223,7 +1253,8 @@ static rhi::PipelineValidationReport validateMetalRhiComputePipelineImpl(
     const rhi::ComputePipelineDesc& desc,
     const rhi::semantics::NativeBackendCapabilityContract& capabilityContract,
     bool authorizedBindless,
-    const shader::ShaderReflection* verifiedPackageReflection)
+    const shader::ShaderReflection* verifiedPackageReflection,
+    MetalBindingSpaceLoadResult* preparedBindings = nullptr)
 {
     auto report = makePipelineReport(desc.layout, desc.shaderPackage, 1);
     if (!desc.layout) {
@@ -1239,8 +1270,7 @@ static rhi::PipelineValidationReport validateMetalRhiComputePipelineImpl(
         return failPipeline(report, packageValidation.diagnostics);
     }
     report.shaderPackageValidated = true;
-    const auto metalBindingSpace =
-        loadMetalBindingSpace(*desc.shaderPackage, verifiedPackageReflection);
+    auto metalBindingSpace = loadMetalBindingSpace(*desc.shaderPackage, verifiedPackageReflection);
     const auto descriptorLowering = validateMetalDirectDescriptorLowering(desc.layout->desc(),
         desc.shaderPackage->reflection,
         metalBindingSpace,
@@ -1296,6 +1326,8 @@ static rhi::PipelineValidationReport validateMetalRhiComputePipelineImpl(
     report.pipelineCacheKey = rhi::stableShaderPackageHash(*desc.shaderPackage);
     report.pipelineCacheKeyStable = true;
     report.success = true;
+    if (preparedBindings)
+        *preparedBindings = std::move(metalBindingSpace);
     return report;
 }
 
@@ -1385,7 +1417,8 @@ rhi::PipelineValidationReport MetalOriginalPipeline::validate(const rhi::RenderP
         || !rhi::PipelineDefinitionIdentity::matches(desc.fragmentShader, entries[1])
         || desc.topology == rhi::PrimitiveTopology::PatchList)
         return failPipeline(report, "RHI-ORIGINAL-SYNC-PIPELINE-GRAPHICS-ENTRY");
-    const auto lowered = rhi::semantics::lowerRenderPipelineState(caps, desc);
+    const auto lowered = rhi::semantics::lowerRenderPipelineState(
+        caps, ::arp::rhi::buildRenderPipelineLoweringInput(desc));
     if (!lowered.success)
         return failPipeline(report, lowered.diagnostics);
     return validateMetalRhiRenderPipelineImpl(desc, caps, &input->artifact()->module().reflection);
@@ -1404,7 +1437,8 @@ rhi::PipelineValidationReport MetalOriginalPipeline::validate(const rhi::Compute
     if (input->artifact()->stage() != shader::ShaderStage::Compute || entries.size() != 1
         || !rhi::PipelineDefinitionIdentity::matches(desc.computeShader, entries[0]))
         return failPipeline(report, "RHI-ORIGINAL-SYNC-PIPELINE-COMPUTE-ENTRY");
-    const auto lowered = rhi::semantics::lowerComputePipelineState(caps, desc);
+    const auto lowered = rhi::semantics::lowerComputePipelineState(
+        caps, ::arp::rhi::buildComputePipelineLoweringInput(desc));
     if (!lowered.success)
         return failPipeline(report, lowered.diagnostics);
     // Ordinary original input is not bindless authorization.
@@ -1637,15 +1671,16 @@ MetalOriginalArtifactGraphicsCreation::MetalOriginalArtifactGraphicsCreation(Con
     const rhi::RenderPipelineDesc& desc,
     Budget budget,
     std::shared_ptr<core::CpuMemoryQuota> nativeQuota,
-    rhi::OriginalDeviceLifetime::Ticket lifetime,
+    rhi::OriginalDeviceLifetimeTicket lifetime,
     rhi::OriginalDeviceNativeLossObservation loss,
     rhi::semantics::DirectObjectBudgetLease reservation)
-    : input_(std::move(input)), layout_(std::move(layout)), budget_(budget),
+    : rhi::OriginalGraphicsPipelineCreation(rhi::PipelineCreationIssuer::graphics(layout)),
+      input_(std::move(input)), layout_(std::move(layout)), budget_(budget),
       nativeQuota_(std::move(nativeQuota)), lifetime_(std::move(lifetime)), loss_(std::move(loss)),
       definition_(rhi::RenderPipelineStateCopy::copy(desc)), reservation_(std::move(reservation))
 {}
 
-std::shared_ptr<const MetalOriginalArtifactGraphicsCreation>
+rhi::Result<std::shared_ptr<const rhi::OriginalGraphicsPipelineCreation>>
 MetalOriginalArtifactGraphicsCreation::create(const rhi::GpuDevice& device,
     const rhi::semantics::NativeBackendCapabilityContract& caps,
     const std::shared_ptr<const rhi::OriginalGraphicsPipelineInput>& input,
@@ -1654,29 +1689,31 @@ MetalOriginalArtifactGraphicsCreation::create(const rhi::GpuDevice& device,
     Budget budget,
     const std::shared_ptr<core::CpuMemoryQuota>& ownerQuota,
     const std::shared_ptr<core::CpuMemoryQuota>& nativeQuota,
-    rhi::semantics::DirectObjectBudgetLease reservation,
-    const char*& id)
+    rhi::semantics::DirectObjectBudgetLease reservation)
 {
+    using CreationResult =
+        rhi::Result<std::shared_ptr<const rhi::OriginalGraphicsPipelineCreation>>;
+    const char* id = nullptr;
     using Contract = rhi::OriginalSynchronousGraphicsCreationContract;
     id = Contract::validateBudget(budget);
     if (id || (id = rhi::OriginalGraphicsPipelineInput::validateOriginal(input)))
-        return {};
+        return CreationResult::failure(id);
     if (!layout || !layout->sharedOwnerMatches(layout) || desc.layout != layout.get()
         || desc.shaderPackage != &input->package()) {
         id = "RHI-SYNC-GRAPHICS-CREATION-INPUT";
-        return {};
+        return CreationResult::failure(id);
     }
     if ((id = device.validateOriginalResourceRegistration(*layout))
         || (id = Contract::validateProfile(desc)))
-        return {};
+        return CreationResult::failure(id);
     if (desc.label.size() > budget.maxLabelBytes) {
         id = "RHI-SYNC-GRAPHICS-CREATION-LABEL-CAPACITY";
-        return {};
+        return CreationResult::failure(id);
     }
     if (!ownerQuota || ownerQuota->limitBytes() != budget.maxCpuOwnerBytes || !nativeQuota
         || nativeQuota->limitBytes() != budget.maxCpuNativeBytes) {
         id = "RHI-SYNC-GRAPHICS-CREATION-QUOTA";
-        return {};
+        return CreationResult::failure(id);
     }
     const std::array domains{ownerQuota, nativeQuota, input->quota(), input->artifact()->quota()};
     if (!core::SharedOwnerProjection::hasIndependentOwners(domains.size(),
@@ -1688,29 +1725,29 @@ MetalOriginalArtifactGraphicsCreation::create(const rhi::GpuDevice& device,
         || layout->originalResourceRegistration().independentCpuQuotaDiagnostic(ownerQuota)
         || layout->originalResourceRegistration().independentCpuQuotaDiagnostic(nativeQuota)) {
         id = "RHI-SYNC-GRAPHICS-CREATION-QUOTA-DOMAIN";
-        return {};
+        return CreationResult::failure(id);
     }
     const auto target =
         rhi::OriginalGraphicsPipelineInput::selectTarget(input, rhi::Backend::Metal);
     if ((id = target.diagnostic))
-        return {};
+        return CreationResult::failure(id);
     if (target.sourceCount != 1u || !target.combinedModule || !target.sources[0]
         || target.sources[0]->size() > budget.maxTargetBytes) {
         id = "RHI-SYNC-GRAPHICS-CREATION-TARGET-CAPACITY";
-        return {};
+        return CreationResult::failure(id);
     }
     auto lifetime = device.originalDeviceLifetimeTicket();
     if ((id = device.validateOriginalDeviceLifetime(lifetime)))
-        return {};
-    auto loss = device.observeOriginalDeviceNativeLoss(id);
+        return CreationResult::failure(id);
+    auto loss = device.observeOriginalDeviceNativeLoss();
     if (!loss)
-        return {};
+        return CreationResult::failure(loss.status());
     const auto decision = Contract::lowering(device.backend(),
         budget,
         {caps.queriedFromNativeDevice && bool(metalRhiNativeDeviceIdentity()),
             describeMetalRhiNativeRuntimeBoundary().runtimeAvailableOnThisPlatform});
     if ((id = decision.diagnostic) || !decision.creationEligible)
-        return {};
+        return CreationResult::failure(id);
     try {
         core::CpuMemoryQuotaScope ownerScope(ownerQuota);
         auto receipt = core::makeUnique<MetalOriginalArtifactGraphicsCreation>(ConstructionKey{},
@@ -1720,26 +1757,26 @@ MetalOriginalArtifactGraphicsCreation::create(const rhi::GpuDevice& device,
             budget,
             nativeQuota,
             lifetime,
-            *loss,
+            loss.value(),
             std::move(reservation));
         {
             core::CpuMemoryQuotaScope nativeScope(nativeQuota);
             const auto report = MetalOriginalPipeline::validate(receipt->definition_, input, caps);
             if (!report.success) {
                 id = "RHI-SYNC-GRAPHICS-CREATION-DEFINITION";
-                return {};
+                return CreationResult::failure(id);
             }
             receipt->payload_ = MetalOriginalPipeline::createValidatedGraphicsPayload(
                 receipt->definition_, input, report, nativeQuota, id);
             if (!receipt->payload_)
-                return {};
+                return CreationResult::failure(id);
         }
         if ((id = receipt->validate()))
-            return {};
-        return shareOriginal(std::move(receipt));
+            return CreationResult::failure(id);
+        return CreationResult::success(shareOriginal(std::move(receipt)));
     } catch (const std::bad_alloc&) {
         id = "RHI-SYNC-GRAPHICS-CREATION-ALLOCATION";
-        return {};
+        return CreationResult::failure(id);
     }
 }
 
@@ -1794,15 +1831,16 @@ MetalOriginalArtifactComputeCreation::MetalOriginalArtifactComputeCreation(Const
     const rhi::ComputePipelineDesc& desc,
     Budget budget,
     std::shared_ptr<core::CpuMemoryQuota> nativeQuota,
-    rhi::OriginalDeviceLifetime::Ticket lifetime,
+    rhi::OriginalDeviceLifetimeTicket lifetime,
     rhi::OriginalDeviceNativeLossObservation loss,
     rhi::semantics::DirectObjectBudgetLease reservation)
-    : input_(std::move(input)), layout_(std::move(layout)), budget_(budget),
+    : rhi::OriginalComputePipelineCreation(rhi::PipelineCreationIssuer::compute(layout)),
+      input_(std::move(input)), layout_(std::move(layout)), budget_(budget),
       nativeQuota_(std::move(nativeQuota)), lifetime_(std::move(lifetime)), loss_(std::move(loss)),
       definition_(rhi::ComputePipelineStateCopy::copy(desc)), reservation_(std::move(reservation))
 {}
 
-std::shared_ptr<const MetalOriginalArtifactComputeCreation>
+rhi::Result<std::shared_ptr<const rhi::OriginalComputePipelineCreation>>
 MetalOriginalArtifactComputeCreation::create(const rhi::GpuDevice& device,
     const rhi::semantics::NativeBackendCapabilityContract& caps,
     const std::shared_ptr<const rhi::OriginalSingleEntryPipelineInput>& input,
@@ -1811,29 +1849,30 @@ MetalOriginalArtifactComputeCreation::create(const rhi::GpuDevice& device,
     Budget budget,
     const std::shared_ptr<core::CpuMemoryQuota>& ownerQuota,
     const std::shared_ptr<core::CpuMemoryQuota>& nativeQuota,
-    rhi::semantics::DirectObjectBudgetLease reservation,
-    const char*& id)
+    rhi::semantics::DirectObjectBudgetLease reservation)
 {
+    using CreationResult = rhi::Result<std::shared_ptr<const rhi::OriginalComputePipelineCreation>>;
+    const char* id = nullptr;
     using Contract = rhi::OriginalSynchronousComputeCreationContract;
     id = Contract::validateBudget(budget);
     if (id || (id = rhi::OriginalSingleEntryPipelineInput::validateOriginal(input)))
-        return {};
+        return CreationResult::failure(id);
     if (!layout || !layout->sharedOwnerMatches(layout) || desc.layout != layout.get()
         || desc.shaderPackage != &input->package()) {
         id = "RHI-SYNC-COMPUTE-CREATION-INPUT";
-        return {};
+        return CreationResult::failure(id);
     }
     if ((id = device.validateOriginalResourceRegistration(*layout))
         || (id = Contract::validateProfile(desc)))
-        return {};
+        return CreationResult::failure(id);
     if (desc.label.size() > budget.maxLabelBytes) {
         id = "RHI-SYNC-COMPUTE-CREATION-LABEL-CAPACITY";
-        return {};
+        return CreationResult::failure(id);
     }
     if (!ownerQuota || ownerQuota->limitBytes() != budget.maxCpuOwnerBytes || !nativeQuota
         || nativeQuota->limitBytes() != budget.maxCpuNativeBytes) {
         id = "RHI-SYNC-COMPUTE-CREATION-QUOTA";
-        return {};
+        return CreationResult::failure(id);
     }
     const std::array domains{ownerQuota, nativeQuota, input->quota(), input->artifact()->quota()};
     if (!core::SharedOwnerProjection::hasIndependentOwners(domains.size(),
@@ -1845,28 +1884,28 @@ MetalOriginalArtifactComputeCreation::create(const rhi::GpuDevice& device,
         || layout->originalResourceRegistration().independentCpuQuotaDiagnostic(ownerQuota)
         || layout->originalResourceRegistration().independentCpuQuotaDiagnostic(nativeQuota)) {
         id = "RHI-SYNC-COMPUTE-CREATION-QUOTA-DOMAIN";
-        return {};
+        return CreationResult::failure(id);
     }
     const auto target =
         rhi::OriginalSingleEntryPipelineInput::selectTarget(input, rhi::Backend::Metal);
     if ((id = target.diagnostic))
-        return {};
+        return CreationResult::failure(id);
     if (!target.bytes || target.bytes->size() > budget.maxTargetBytes) {
         id = "RHI-SYNC-COMPUTE-CREATION-TARGET-CAPACITY";
-        return {};
+        return CreationResult::failure(id);
     }
     auto lifetime = device.originalDeviceLifetimeTicket();
     if ((id = device.validateOriginalDeviceLifetime(lifetime)))
-        return {};
-    auto loss = device.observeOriginalDeviceNativeLoss(id);
+        return CreationResult::failure(id);
+    auto loss = device.observeOriginalDeviceNativeLoss();
     if (!loss)
-        return {};
+        return CreationResult::failure(loss.status());
     const auto decision = Contract::lowering(device.backend(),
         budget,
         {caps.queriedFromNativeDevice && bool(metalRhiNativeDeviceIdentity()),
             describeMetalRhiNativeRuntimeBoundary().runtimeAvailableOnThisPlatform});
     if ((id = decision.diagnostic) || !decision.creationEligible)
-        return {};
+        return CreationResult::failure(id);
     try {
         core::CpuMemoryQuotaScope ownerScope(ownerQuota);
         auto receipt = core::makeUnique<MetalOriginalArtifactComputeCreation>(ConstructionKey{},
@@ -1876,26 +1915,26 @@ MetalOriginalArtifactComputeCreation::create(const rhi::GpuDevice& device,
             budget,
             nativeQuota,
             lifetime,
-            *loss,
+            loss.value(),
             std::move(reservation));
         {
             core::CpuMemoryQuotaScope nativeScope(nativeQuota);
             const auto report = MetalOriginalPipeline::validate(receipt->definition_, input, caps);
             if (!report.success) {
                 id = "RHI-SYNC-COMPUTE-CREATION-DEFINITION";
-                return {};
+                return CreationResult::failure(id);
             }
             receipt->payload_ = MetalOriginalPipeline::createValidatedComputePayload(
                 receipt->definition_, input, report, nativeQuota, id);
             if (!receipt->payload_)
-                return {};
+                return CreationResult::failure(id);
         }
         if ((id = receipt->validate()))
-            return {};
-        return shareOriginal(std::move(receipt));
+            return CreationResult::failure(id);
+        return CreationResult::success(shareOriginal(std::move(receipt)));
     } catch (const std::bad_alloc&) {
         id = "RHI-SYNC-COMPUTE-CREATION-ALLOCATION";
-        return {};
+        return CreationResult::failure(id);
     }
 }
 
@@ -1993,8 +2032,8 @@ core::UniquePtr<rhi::ComputePipeline> MetalAcceptedOriginalComputePipelineFactor
             core::UniquePtr<rhi::PipelineLayout>{},
             core::UniquePtr<rhi::ShaderPackageDesc>{},
             receipt->originalInput());
-    wrapper->originalDescriptorBufferLimits_ = limits;
-    wrapper->acceptedComputeWrapperCreation_ = creation;
+    if ((id = rhi::PipelinePublicationIssuer::seal(*wrapper, creation, limits)))
+        return {};
     if ((id = validate(device, *wrapper)))
         return {};
     return wrapper;
@@ -2003,7 +2042,7 @@ core::UniquePtr<rhi::ComputePipeline> MetalAcceptedOriginalComputePipelineFactor
 const char* MetalAcceptedOriginalComputePipelineFactory::validate(
     const rhi::GpuDevice& device, const rhi::ComputePipeline& pipeline) noexcept
 {
-    const auto creation = pipeline.acceptedComputeWrapperCreation_.lock();
+    const auto creation = rhi::PipelinePublicationIssuer::computeCreation(pipeline);
     if (const auto* id = rhi::OriginalComputePipelineCreation::validateOriginal(creation))
         return id;
     const auto* receipt = dynamic_cast<const MetalOriginalArtifactComputeCreation*>(creation.get());
@@ -2017,7 +2056,7 @@ const char* MetalAcceptedOriginalComputePipelineFactory::validate(
         return id;
     if (const auto* id = device.validateOriginalTypedNativeLossJoin(receipt->loss_, {3u, true}))
         return id;
-    return pipeline.acceptedWrapperSealDiagnostic(creation);
+    return rhi::PipelinePublicationIssuer::sealDiagnostic(pipeline, creation);
 }
 
 core::UniquePtr<rhi::RenderPipeline> MetalAcceptedOriginalGraphicsPipelineFactory::create(
@@ -2074,8 +2113,8 @@ core::UniquePtr<rhi::RenderPipeline> MetalAcceptedOriginalGraphicsPipelineFactor
             std::shared_ptr<const rhi::BindlessAuthorization>{},
             rhi::BindlessGraphicsPipelineEntries{},
             receipt->originalInput());
-    wrapper->originalDescriptorBufferLimits_ = limits;
-    wrapper->acceptedGraphicsWrapperCreation_ = creation;
+    if ((id = rhi::PipelinePublicationIssuer::seal(*wrapper, creation, limits)))
+        return {};
     if ((id = validate(device, *wrapper)))
         return {};
     return wrapper;
@@ -2084,7 +2123,7 @@ core::UniquePtr<rhi::RenderPipeline> MetalAcceptedOriginalGraphicsPipelineFactor
 const char* MetalAcceptedOriginalGraphicsPipelineFactory::validate(
     const rhi::GpuDevice& device, const rhi::RenderPipeline& pipeline) noexcept
 {
-    const auto creation = pipeline.acceptedGraphicsWrapperCreation_.lock();
+    const auto creation = rhi::PipelinePublicationIssuer::graphicsCreation(pipeline);
     if (const auto* id = rhi::OriginalGraphicsPipelineCreation::validateOriginal(creation))
         return id;
     const auto* receipt =
@@ -2099,7 +2138,7 @@ const char* MetalAcceptedOriginalGraphicsPipelineFactory::validate(
         return id;
     if (const auto* id = device.validateOriginalTypedNativeLossJoin(receipt->loss_, {3u, true}))
         return id;
-    return pipeline.acceptedWrapperSealDiagnostic(creation);
+    return rhi::PipelinePublicationIssuer::sealDiagnostic(pipeline, creation);
 }
 
 const char* MetalOriginalPipeline::diagnostic(const MetalRhiNativePipelinePayload& native) noexcept
@@ -2606,8 +2645,10 @@ rhi::ValidationResult lowerMetalRhiPreparedGraphicsStage(
         for (const auto& map : reflection.metalBindingSpace) {
             if (map.active)
                 continue;
-            result.direct.push_back(
-                {map.set, map.binding, UINT32_MAX, metalDescriptorType(map.physicalType), false});
+            const auto type = rhi::descriptorTypeFromShaderBinding(map.physicalType);
+            if (!type)
+                return {false, "RHI-SHADER-BINDING-TYPE-UNSUPPORTED"};
+            result.direct.push_back({map.set, map.binding, UINT32_MAX, *type, false});
         }
         output = std::move(result);
         return {true, {}};
@@ -2717,7 +2758,7 @@ const char* MetalRhiZeroBaseIndirectConsumerPipeline::capture(
             const auto* reflected = findMetalBinding(reflection, role.set, role.binding);
             if (!map || !map->active || map->type != role.type || !reflected || !reflected->active
                 || reflected->metalSlot != map->metalSlot
-                || metalDescriptorType(reflected->physicalType) != map->type
+                || rhi::descriptorTypeFromShaderBinding(reflected->physicalType) != map->type
                 || (native.nativeBindingStages.stages(map->type, map->metalSlot) & stage)
                     == rhi::ShaderStage::None)
                 return "RHI-METAL-CLOSED-CONSUMER-STAGE-MAPPING";
@@ -3259,8 +3300,8 @@ core::UniquePtr<rhi::RenderPipeline> buildRetainedMetalGraphicsPipeline(
     if (scene.diagnostic)
         return fail(scene.diagnostic);
     if (scene.recognized)
-        if (const auto* id =
-                rhi::semantics::BindlessSceneRasterContract::inspect(rhi::Backend::Metal, state))
+        if (const auto* id = rhi::semantics::BindlessSceneRasterContract::inspect(
+                rhi::Backend::Metal, ::arp::rhi::buildGraphicsPipelineStateInput(state)))
             return fail(id);
     auto interface = core::makeUnique<rhi::ShaderPackageDesc>();
     interface->label = package->artifact().physicalLayout.name;
@@ -3464,20 +3505,70 @@ core::UniquePtr<rhi::RenderPipeline> createMetalRhiAuthorizedBindlessRenderPipel
         push);
 }
 
-arp::core::UniquePtr<rhi::RenderPipeline> createMetalRhiRenderPipeline(
+void MetalRhiNativePipelinePayload::prepareCommandLowering(
+    const rhi::semantics::NativeBackendCapabilityContract& contract)
+{
+    rhi::semantics::CommandWorkloadDesc viewport;
+    viewport.commandCount = 1u;
+    viewport.usesRenderPass = true;
+    viewport.usesDynamicViewportScissor = true;
+    const auto dynamic = rhi::semantics::lowerCommandWorkload(
+        contract, viewport, rhi::semantics::CommandRecordingIntent::PrimaryCommandBuffer);
+    viewportScissorLowering = {dynamic.success, dynamic.diagnostics};
+    if (viewportScissorLowering.success) {
+        for (const auto& item : {
+                 std::pair{rhi::semantics::NativeCommandSemantic::MetalCommandBuffer, "Metal command buffer"},
+                 std::pair{rhi::semantics::NativeCommandSemantic::MetalRenderCommandEncoder, "Metal render pass"},
+                 std::pair{rhi::semantics::NativeCommandSemantic::MetalSetViewportCommand, "Metal viewport"},
+                 std::pair{rhi::semantics::NativeCommandSemantic::MetalSetScissorCommand, "Metal scissor"}}) {
+            viewportScissorLowering = rhi::semantics::validateNativeCommandLoweringUse(
+                dynamic, item.first, dynamic.fallbackMode, item.second);
+            if (!viewportScissorLowering.success)
+                break;
+        }
+    }
+        for (std::size_t counted = 0u; counted < indirectLowering.size(); ++counted) {
+            rhi::semantics::CommandWorkloadDesc workload;
+            workload.commandCount = 1u;
+            workload.usesRenderPass = true;
+            workload.usesIndirectDraw = true;
+            workload.usesGpuCountedIndirectDraw = counted != 0u;
+            workload.usesPatchListIndirectDraw =
+                primitiveTopology == rhi::PrimitiveTopology::PatchList;
+            workload.usesMetalGpuCountedIndirectMaskAbi = counted
+                && metalGpuCountedIndirectContractVersion
+                    == rhi::kMetalGpuCountedIndirectContractVersion
+                && metalGpuCountedIndirectStatus == "Available"
+                && metalGpuCountedIndirectUsesDrawId
+                && metalGpuCountedIndirectMasksOutOfRange
+                && metalGpuCountedIndirectCountBufferIndex < 31u;
+            const auto decision = rhi::semantics::lowerCommandWorkload(
+                contract, workload, rhi::semantics::CommandRecordingIntent::PrimaryCommandBuffer);
+            indirectLowering[counted] = rhi::semantics::validateNativeCommandLoweringUse(decision,
+                rhi::semantics::NativeCommandSemantic::MetalIndirectDrawCommand,
+                counted ? rhi::FallbackMode::Emulated : rhi::FallbackMode::Native,
+                counted ? "Metal GPU-counted indirect draw" : "Metal indirect draw");
+            if (counted && indirectLowering[counted].success)
+                indirectLowering[counted] = rhi::semantics::validateNativeCommandLoweringUse(decision,
+                    rhi::semantics::NativeCommandSemantic::MetalGpuCountedIndirectMask,
+                    rhi::FallbackMode::Emulated,
+                    "Metal GPU-counted indirect mask");
+        }
+}
+
+rhi::Result<core::UniquePtr<rhi::RenderPipeline>> createMetalRhiRenderPipeline(
     const rhi::RenderPipelineDesc& desc,
     const rhi::semantics::NativeBackendCapabilityContract& capabilityContract,
     std::shared_ptr<rhi::semantics::DirectObjectTelemetryTracker> telemetry,
     rhi::semantics::DirectObjectBudgetLease budgetLease)
 {
-    auto report = validateMetalRhiRenderPipeline(desc, capabilityContract);
-    if (!report.success) {
-        return nullptr;
-    }
-    const auto metalBindingSpace = loadMetalBindingSpace(*desc.shaderPackage);
-    const auto vertexStreams = lowerVertexStreams(desc, metalBindingSpace);
-    if (!vertexStreams.success)
-        return nullptr;
+    using Output = rhi::Result<core::UniquePtr<rhi::RenderPipeline>>;
+    MetalBindingSpaceLoadResult metalBindingSpace;
+    rhi::semantics::MetalVertexStreamMapping vertexStreams;
+    auto report = validateMetalRhiRenderPipelineImpl(
+        desc, capabilityContract, nullptr, &metalBindingSpace, &vertexStreams);
+    if (!report.success)
+        return Output::failure("RHI-METAL-RENDER-PIPELINE-VALIDATION");
     const bool supportsIndirectCommands =
         rhi::semantics::hasExecutableNativeFeature(
             capabilityContract, rhi::semantics::NativeBackendFeature::IndirectCommandBuffers)
@@ -3491,49 +3582,47 @@ arp::core::UniquePtr<rhi::RenderPipeline> createMetalRhiRenderPipeline(
     const auto runtime = describeMetalRhiNativeRuntimeBoundary();
     if (!payload || !metalBindingSpace.success
         || (runtime.runtimeAvailableOnThisPlatform && !payload->nativeRuntimeBacked)) {
-        if (payload && !payload->diagnostics.empty()) {
-            rhi::RhiErrorHandler::get().report(
-                rhi::RhiSeverity::Error, payload->diagnostics.c_str());
-        }
-        return nullptr;
+        return Output::failure("RHI-METAL-RENDER-PIPELINE-NATIVE-PAYLOAD");
     }
-    payload->metalBindingSpace = metalBindingSpace.slots;
-    payload->metalArgumentBuffer = metalBindingSpace.argumentBuffers;
-    payload->metalFramebufferFetch = metalBindingSpace.framebufferFetch;
-    return arp::core::makeUnique<MetalRhiRenderPipeline>(desc,
+    payload->prepareCommandLowering(capabilityContract);
+    payload->metalBindingSpace = std::move(metalBindingSpace.slots);
+    payload->metalArgumentBuffer = std::move(metalBindingSpace.argumentBuffers);
+    payload->metalFramebufferFetch = std::move(metalBindingSpace.framebufferFetch);
+    return Output::success(arp::core::makeUnique<MetalRhiRenderPipeline>(desc,
         report,
         std::move(payload),
         telemetry ? telemetry->acquire(rhi::semantics::DirectObjectKind::RenderPipeline)
                   : rhi::semantics::DirectObjectTelemetryLease{},
-        std::move(budgetLease));
+        std::move(budgetLease)));
 }
 
-arp::core::UniquePtr<rhi::ComputePipeline> createMetalRhiComputePipeline(
+rhi::Result<core::UniquePtr<rhi::ComputePipeline>> createMetalRhiComputePipeline(
     const rhi::ComputePipelineDesc& desc,
     const rhi::semantics::NativeBackendCapabilityContract& capabilityContract,
     std::shared_ptr<rhi::semantics::DirectObjectTelemetryTracker> telemetry,
     rhi::semantics::DirectObjectBudgetLease budgetLease)
 {
-    auto report = validateMetalRhiComputePipeline(desc, capabilityContract);
-    if (!report.success) {
-        return nullptr;
-    }
+    using Output = rhi::Result<core::UniquePtr<rhi::ComputePipeline>>;
+    MetalBindingSpaceLoadResult metalBindingSpace;
+    auto report = validateMetalRhiComputePipelineImpl(
+        desc, capabilityContract, false, nullptr, &metalBindingSpace);
+    if (!report.success)
+        return Output::failure("RHI-METAL-COMPUTE-PIPELINE-VALIDATION");
     auto payload = createMetalRhiNativeComputePipelinePayload(desc, report);
-    const auto metalBindingSpace = loadMetalBindingSpace(*desc.shaderPackage);
     const auto runtime = describeMetalRhiNativeRuntimeBoundary();
     if (!payload || !metalBindingSpace.success
         || (runtime.runtimeAvailableOnThisPlatform && !payload->nativeRuntimeBacked)) {
-        return nullptr;
+        return Output::failure("RHI-METAL-COMPUTE-PIPELINE-NATIVE-PAYLOAD");
     }
-    payload->metalBindingSpace = metalBindingSpace.slots;
-    payload->metalArgumentBuffer = metalBindingSpace.argumentBuffers;
-    payload->metalFramebufferFetch = metalBindingSpace.framebufferFetch;
-    return arp::core::makeUnique<MetalRhiComputePipeline>(desc,
+    payload->metalBindingSpace = std::move(metalBindingSpace.slots);
+    payload->metalArgumentBuffer = std::move(metalBindingSpace.argumentBuffers);
+    payload->metalFramebufferFetch = std::move(metalBindingSpace.framebufferFetch);
+    return Output::success(arp::core::makeUnique<MetalRhiComputePipeline>(desc,
         report,
         std::move(payload),
         telemetry ? telemetry->acquire(rhi::semantics::DirectObjectKind::ComputePipeline)
                   : rhi::semantics::DirectObjectTelemetryLease{},
-        std::move(budgetLease));
+        std::move(budgetLease)));
 }
 
 arp::core::UniquePtr<rhi::ComputePipeline> createMetalRhiAuthorizedBindlessComputePipeline(

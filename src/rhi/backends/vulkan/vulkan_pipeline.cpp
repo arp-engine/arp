@@ -2,14 +2,24 @@
 #include "rhi/backends/vulkan/vulkan_native_resources.h"
 #include "rhi/backends/vulkan/vulkan_original_compute_pipeline.h"
 #include "rhi/backends/vulkan/vulkan_original_graphics_pipeline.h"
-#include "rhi/frontend/bindless_shader_package.h"
-#include "rhi/frontend/bindless_snapshot.h"
-#include "rhi/frontend/pipeline_push_constant_abi_identity.h"
-#include "rhi/frontend/pipeline_shader_interface_validation.h"
-#include "rhi/frontend/pipeline_state_copy.h"
-#include "rhi/frontend/pipeline_validation_report_builder.h"
+#include "rhi/frontend/bindless/bindless_shader_package.h"
+#include "rhi/frontend/bindless/bindless_snapshot.h"
+#include "rhi/frontend/command/command_draw_validation.h"
+#include "rhi/frontend/descriptor/descriptor_buffer_write_validation.h"
+#include "rhi/frontend/diagnostics/telemetry_direct_objects.h"
+#include "rhi/frontend/pipeline/pipeline_creation_authority.h"
+#include "rhi/frontend/pipeline/pipeline_creation_validation.h"
+#include "rhi/frontend/pipeline/pipeline_definition_identity.h"
+#include "rhi/frontend/pipeline/pipeline_graphics_input.h"
+#include "rhi/frontend/pipeline/pipeline_issuers.h"
+#include "rhi/frontend/pipeline/pipeline_push_constant_abi_identity.h"
+#include "rhi/frontend/pipeline/pipeline_shader_interface_validation.h"
+#include "rhi/frontend/pipeline/pipeline_single_entry_input.h"
+#include "rhi/frontend/pipeline/pipeline_state_copy.h"
+#include "rhi/frontend/pipeline/pipeline_validation_report_builder.h"
 #include "rhi/gpu_bindless.h"
 #include "rhi/semantics/bindless_original_preparation_lowering.h"
+#include "rhi/semantics/subpass_input_lowering.h"
 #include "shader/generated_shader_artifact_set.h"
 #include "shader/shader_pipeline_reflection_validator.h"
 #include "shader/shader_reflection_cache.h"
@@ -40,44 +50,6 @@ std::uint32_t countPushConstantBytes(const rhi::PipelineLayoutDesc& desc)
     return total;
 }
 
-rhi::DescriptorType descriptorTypeFromShaderBinding(shader::BindingType type)
-{
-    switch (type) {
-    case shader::BindingType::UniformBuffer:
-        return rhi::DescriptorType::UniformBuffer;
-    case shader::BindingType::StorageBuffer:
-        return rhi::DescriptorType::StorageBuffer;
-    case shader::BindingType::ReadOnlyStorageBuffer:
-        return rhi::DescriptorType::ReadOnlyStorageBuffer;
-    case shader::BindingType::SampledTexture:
-        return rhi::DescriptorType::SampledTexture;
-    case shader::BindingType::StorageTexture:
-        return rhi::DescriptorType::StorageTexture;
-    case shader::BindingType::Sampler:
-        return rhi::DescriptorType::Sampler;
-    case shader::BindingType::InputAttachment:
-        return rhi::DescriptorType::InputAttachment;
-    }
-    return rhi::DescriptorType::UniformBuffer;
-}
-
-bool shaderStageMatches(shader::ShaderStage cached, rhi::ShaderStage package)
-{
-    switch (cached) {
-    case shader::ShaderStage::Vertex:
-        return package == rhi::ShaderStage::Vertex;
-    case shader::ShaderStage::Fragment:
-        return package == rhi::ShaderStage::Fragment;
-    case shader::ShaderStage::Compute:
-        return package == rhi::ShaderStage::Compute;
-    case shader::ShaderStage::TessellationControl:
-        return package == rhi::ShaderStage::TessellationControl;
-    case shader::ShaderStage::TessellationEvaluation:
-        return package == rhi::ShaderStage::TessellationEvaluation;
-    }
-    return false;
-}
-
 rhi::ValidationResult validateVulkanReflectionArtifact(const rhi::ShaderPackageDesc& package)
 {
     const auto input = rhi::validateGeneratedShaderPackageInput(package);
@@ -90,7 +62,7 @@ rhi::ValidationResult validateVulkanReflectionArtifact(const rhi::ShaderPackageD
             cachedReflection.entryPoints.end(),
             [&](const auto& candidate) {
                 return candidate.name == entrypoint.entryPoint
-                    && shaderStageMatches(candidate.stage, entrypoint.stage);
+                    && rhi::shaderStageFromCompilerStage(candidate.stage) == entrypoint.stage;
             });
         if (found == cachedReflection.entryPoints.end()) {
             return {false, "Vulkan RHI reflection artifact is missing a package entrypoint"};
@@ -128,7 +100,7 @@ rhi::ValidationResult validateVulkanReflectionArtifact(const rhi::ShaderPackageD
                     && candidate.binding == cachedBinding.binding;
             });
         if (found == packageReflection.descriptorBindings.end()
-            || descriptorTypeFromShaderBinding(cachedBinding.type) != found->type
+            || rhi::descriptorTypeFromShaderBinding(cachedBinding.type) != found->type
             || cachedBinding.arrayCount != found->arrayCount
             || cachedBinding.stageMask != static_cast<std::uint32_t>(found->stages)
             || cachedBinding.subpassAttachmentIndex != found->subpassAttachmentIndex
@@ -240,28 +212,6 @@ rhi::PipelineValidationReport basePipelineReport(const rhi::PipelineLayout* layo
     return report;
 }
 
-VulkanRhiRetainedGraphicsPipelineState captureRetainedGraphics(
-    const rhi::RenderPipelineDesc& d) noexcept
-{
-    VulkanRhiRetainedGraphicsPipelineState result;
-    result.stages = d.vertexShader.stage
-        | (d.fragmentShader.entryPoint.empty() ? rhi::ShaderStage::None : d.fragmentShader.stage);
-    const auto pass = rhi::OriginalBindlessGraphicsPassContract::capturePipeline(d);
-    result.color = pass.colors[0];
-    const auto color = rhi::effectiveColorTargetAt(d, 0u);
-    result.fullscreenColor = pass.singleSubpass && pass.colorCount == 1u && pass.samples == 1u
-        && pass.depth == rhi::TextureFormat::Unknown && d.vertexBuffers.empty()
-        && d.topology == rhi::PrimitiveTopology::TriangleList && d.cullMode == rhi::CullMode::None
-        && d.dynamicViewportScissor && !d.hasViewport && !d.hasScissor && !color.blendEnabled
-        && color.writeMask == rhi::ColorWriteMask::All && !color.resolveTargetRequired
-        && !d.depthStencil.depthTestEnabled && !d.depthStencil.depthWriteEnabled
-        && !d.depthStencil.stencilEnabled && !d.depthStencil.depthBiasEnabled
-        && !d.multisample.alphaToCoverageEnabled && (d.multisample.sampleMask & 1u)
-        && d.patchControlPointCount == 0u && d.tessellationControlShader.entryPoint.empty()
-        && d.tessellationEvaluationShader.entryPoint.empty();
-    return result;
-}
-
 class VulkanRhiRenderPipeline final : public rhi::RenderPipeline {
 public:
     VulkanRhiRenderPipeline(const rhi::PipelineLayout* layout,
@@ -275,12 +225,17 @@ public:
         rhi::OriginalBindlessGraphicsPassContract::PipelineState passState,
         const rhi::RenderPipelineDesc& definition,
         rhi::BindlessGraphicsPipelineEntries entries)
-        : ownedLayout_(std::move(ownedLayout)), layout_(ownedLayout_ ? ownedLayout_.get() : layout),
+        : rhi::RenderPipeline(ownedLayout ? ownedLayout.get() : layout, &reflection),
+          ownedLayout_(std::move(ownedLayout)), layout_(ownedLayout_ ? ownedLayout_.get() : layout),
           reflection_(std::move(reflection)), report_(std::move(report)),
           nativePayload_(std::move(nativePayload)), authorization_(std::move(authorization)),
           activeStages_(activeStages), topology_(topology), passState_(passState),
-          vertexBuffers_(rhi::RenderPipelineStateCopy::copy(definition).vertexBuffers),
-          graphicsEntries_(entries), retainedGraphics_(captureRetainedGraphics(definition)),
+          vertexBuffers_(core::makeShared<const core::pmr::Vector<rhi::VertexBufferLayoutDesc>>(
+              rhi::RenderPipelineStateCopy::copyVertexBuffers(definition.vertexBuffers))),
+          vertexInput_(core::makeShared<rhi::VertexInputConsumptionContract>(*vertexBuffers_)),
+          compatibility_(
+              rhi::RenderPipelineStateCopy::copyCompatibility(definition.renderPassCompatibility)),
+          subpassIndex_(definition.subpassIndex), graphicsEntries_(entries),
           generatedArtifactSet_(
               definition.shaderPackage ? definition.shaderPackage->generatedArtifactSet : nullptr)
     {}
@@ -327,8 +282,12 @@ public:
     const core::pmr::Vector<rhi::VertexBufferLayoutDesc>* bindlessVertexBuffers(
         std::uint32_t version) const noexcept override
     {
-        return version == 1u && authorization_ ? &vertexBuffers_ : nullptr;
+        return version == 1u && authorization_ ? vertexBuffers_.get() : nullptr;
     }
+
+    const auto& vertexBuffers() const noexcept { return vertexBuffers_; }
+
+    const auto& vertexInput() const noexcept { return vertexInput_; }
 
     const rhi::PipelineValidationReport& validationReport() const override { return report_; }
 
@@ -351,14 +310,33 @@ public:
 
     std::shared_ptr<VulkanRhiNativeResourcePayload> nativePayload() const { return nativePayload_; }
 
-    const auto* retainedGraphicsState() const noexcept
-    {
-        return authorization_ ? nullptr : &retainedGraphics_;
-    }
-
     const auto* originalBindlessPassState() const noexcept
     {
         return authorization_ ? &passState_ : nullptr;
+    }
+
+    const char* passCompatibilityDiagnostic(
+        const rhi::RenderPassDesc& pass, std::uint32_t subpassIndex) const noexcept
+    {
+        if (subpassIndex != subpassIndex_)
+            return "RHI-VULKAN-PIPELINE-SUBPASS-INDEX-MISMATCH";
+        // This recorder's existing VkAttachmentDescription lowering is sample1.
+        // Pipeline creation alone does not authorize a different pass lowering.
+        if (report_.sampleCount != 1u)
+            return "RHI-VULKAN-PIPELINE-RENDER-PASS-ATTACHMENT-MISMATCH";
+        using Issue = rhi::semantics::RenderPassCompatibilityIssue;
+        switch (rhi::semantics::renderPassCompatibilityIssue(
+            compatibility_, report_.colorFormats, report_.depthStencilFormat, pass)) {
+        case Issue::None:
+            return nullptr;
+        case Issue::Attachment:
+            return "RHI-VULKAN-PIPELINE-RENDER-PASS-ATTACHMENT-MISMATCH";
+        case Issue::ColorFormat:
+            return "RHI-VULKAN-PIPELINE-RENDER-PASS-COLOR-FORMAT-MISMATCH";
+        case Issue::SubpassGraph:
+            return "RHI-VULKAN-PIPELINE-SUBPASS-COMPATIBILITY-MISMATCH";
+        }
+        return "RHI-VULKAN-PIPELINE-SUBPASS-COMPATIBILITY-MISMATCH";
     }
 
 private:
@@ -372,9 +350,11 @@ private:
     rhi::ShaderStage activeStages_;
     rhi::PrimitiveTopology topology_;
     const rhi::OriginalBindlessGraphicsPassContract::PipelineState passState_;
-    const core::pmr::Vector<rhi::VertexBufferLayoutDesc> vertexBuffers_;
+    const std::shared_ptr<const core::pmr::Vector<rhi::VertexBufferLayoutDesc>> vertexBuffers_;
+    const std::shared_ptr<const rhi::VertexInputConsumptionContract> vertexInput_;
+    const rhi::RenderPassCompatibilityDesc compatibility_;
+    const std::uint32_t subpassIndex_;
     const rhi::BindlessGraphicsPipelineEntries graphicsEntries_;
-    const VulkanRhiRetainedGraphicsPipelineState retainedGraphics_;
 };
 
 class VulkanRhiComputePipeline final : public rhi::ComputePipeline {
@@ -386,7 +366,8 @@ public:
         std::shared_ptr<const rhi::BindlessAuthorization> authorization,
         arp::core::UniquePtr<rhi::PipelineLayout> ownedLayout,
         core::SharedPtr<const shader::GeneratedShaderArtifactSet> generatedArtifactSet = {})
-        : ownedLayout_(std::move(ownedLayout)), layout_(ownedLayout_ ? ownedLayout_.get() : layout),
+        : rhi::ComputePipeline(ownedLayout ? ownedLayout.get() : layout, &reflection),
+          ownedLayout_(std::move(ownedLayout)), layout_(ownedLayout_ ? ownedLayout_.get() : layout),
           reflection_(std::move(reflection)), report_(std::move(report)),
           generatedArtifactSet_(std::move(generatedArtifactSet)),
           nativePayload_(std::move(nativePayload)), authorization_(std::move(authorization))
@@ -543,15 +524,16 @@ core::UniquePtr<rhi::RenderPipeline> VulkanAcceptedOriginalGraphicsPipelineFacto
         diagnostic = "RHI-ACCEPTED-GRAPHICS-FACTORY-DESCRIPTOR-LIMITS";
         return {};
     }
-    wrapper->originalDescriptorBufferLimits_ = {1u,
+    const rhi::OriginalDescriptorBufferBindingContract::Limits descriptorLimits{1u,
         static_cast<std::uint32_t>(limits.minUniformBufferOffsetAlignment),
         static_cast<std::uint32_t>(limits.minStorageBufferOffsetAlignment),
         limits.maxUniformBufferRange,
         limits.maxStorageBufferRange};
-    if ((diagnostic = rhi::OriginalDescriptorBufferBindingContract::validateLimits(
-             wrapper->originalDescriptorBufferLimits_)))
+    if ((diagnostic =
+                rhi::OriginalDescriptorBufferBindingContract::validateLimits(descriptorLimits)))
         return {};
-    wrapper->acceptedGraphicsWrapperCreation_ = creation;
+    if ((diagnostic = rhi::PipelinePublicationIssuer::seal(*wrapper, creation, descriptorLimits)))
+        return {};
     return wrapper;
 }
 
@@ -635,15 +617,16 @@ core::UniquePtr<rhi::ComputePipeline> VulkanAcceptedOriginalComputePipelineFacto
         diagnostic = "RHI-ACCEPTED-COMPUTE-FACTORY-DESCRIPTOR-LIMITS";
         return {};
     }
-    wrapper->originalDescriptorBufferLimits_ = {1u,
+    const rhi::OriginalDescriptorBufferBindingContract::Limits descriptorLimits{1u,
         static_cast<std::uint32_t>(limits.minUniformBufferOffsetAlignment),
         static_cast<std::uint32_t>(limits.minStorageBufferOffsetAlignment),
         limits.maxUniformBufferRange,
         limits.maxStorageBufferRange};
-    if ((diagnostic = rhi::OriginalDescriptorBufferBindingContract::validateLimits(
-             wrapper->originalDescriptorBufferLimits_)))
+    if ((diagnostic =
+                rhi::OriginalDescriptorBufferBindingContract::validateLimits(descriptorLimits)))
         return {};
-    wrapper->acceptedComputeWrapperCreation_ = creation;
+    if ((diagnostic = rhi::PipelinePublicationIssuer::seal(*wrapper, creation, descriptorLimits)))
+        return {};
     return wrapper;
 }
 
@@ -718,41 +701,34 @@ rhi::PipelineValidationReport validateVulkanRhiAuthorizedBindlessRenderPipeline(
     return report;
 }
 
-arp::core::UniquePtr<rhi::RenderPipeline> createVulkanRhiRenderPipeline(
+rhi::Result<core::UniquePtr<rhi::RenderPipeline>> createVulkanRhiRenderPipeline(
     const rhi::RenderPipelineDesc& desc,
-    std::shared_ptr<VulkanRhiNativeResourcePayload> nativePayload,
-    std::shared_ptr<const rhi::BindlessAuthorization> authorization,
-    arp::core::UniquePtr<rhi::PipelineLayout> ownedLayout)
+    VulkanRhiNativeResourceAllocator& allocator,
+    std::shared_ptr<void> budgetLease)
 {
-    if ((ownedLayout && ownedLayout.get() != desc.layout)
-        || (authorization
-            && (!authorization->current(authorization)
-                || authorization->plan().execution != rhi::BindlessExecution::Native
-                || !authorization->plan().executable)))
-        return nullptr;
+    using Output = rhi::Result<core::UniquePtr<rhi::RenderPipeline>>;
     auto report = validateVulkanRhiRenderPipeline(desc);
-    if (!report.success) {
-        return nullptr;
-    }
-    const auto stages = authorization ? rhi::ShaderStage::Vertex
-            | (desc.fragmentShader.entryPoint.empty() ? rhi::ShaderStage::None
-                                                      : rhi::ShaderStage::Fragment)
-                                      : rhi::ShaderStage::None;
-    rhi::BindlessGraphicsPipelineEntries entries;
-    if (authorization
-        && rhi::BindlessGraphicsPipelineEntries::capture(authorization->package(), desc, entries))
-        return nullptr;
-    return arp::core::makeUnique<VulkanRhiRenderPipeline>(desc.layout,
+    if (!report.success)
+        return Output::failure(report.diagnostics.empty()
+                ? "RHI-VULKAN-RENDER-PIPELINE-CREATION-FAILED"
+                : report.diagnostics.c_str());
+    auto native = allocator.createRenderPipeline(desc);
+    if (!native.success || !native.payload)
+        return Output::failure(native.diagnostics.empty()
+                ? "RHI-VULKAN-RENDER-PIPELINE-CREATION-FAILED"
+                : native.diagnostics.c_str());
+    native.payload->directObjectBudgetReleaseToken = std::move(budgetLease);
+    return Output::success(arp::core::makeUnique<VulkanRhiRenderPipeline>(desc.layout,
         desc.shaderPackage->reflection,
         std::move(report),
-        std::move(nativePayload),
-        std::move(authorization),
-        std::move(ownedLayout),
-        stages,
+        std::move(native.payload),
+        std::shared_ptr<const rhi::BindlessAuthorization>{},
+        core::UniquePtr<rhi::PipelineLayout>{},
+        rhi::ShaderStage::None,
         desc.topology,
         rhi::OriginalBindlessGraphicsPassContract::capturePipeline(desc),
         desc,
-        entries);
+        rhi::BindlessGraphicsPipelineEntries{}));
 }
 
 arp::core::UniquePtr<rhi::RenderPipeline> createVulkanRhiAuthorizedBindlessRenderPipeline(
@@ -793,36 +769,48 @@ vulkanRhiBindlessGraphicsPassPipelineState(const rhi::RenderPipeline& pipeline) 
     return original ? original->originalBindlessPassState() : nullptr;
 }
 
-const VulkanRhiRetainedGraphicsPipelineState* vulkanRhiRetainedGraphicsPipelineState(
-    const rhi::RenderPipeline& pipeline) noexcept
+const char* vulkanRhiRenderPassPipelineDiagnostic(const rhi::RenderPipeline& pipeline,
+    const rhi::RenderPassDesc& pass,
+    std::uint32_t subpassIndex,
+    std::shared_ptr<const core::pmr::Vector<rhi::VertexBufferLayoutDesc>>& vertexBuffers,
+    std::shared_ptr<const rhi::VertexInputConsumptionContract>& vertexInput) noexcept
 {
     const auto* original = dynamic_cast<const VulkanRhiRenderPipeline*>(&pipeline);
-    return original ? original->retainedGraphicsState() : nullptr;
+    if (!original)
+        return "RHI-VULKAN-RENDER-PIPELINE-PAYLOAD-MISMATCH";
+    if (const auto* id = original->passCompatibilityDiagnostic(pass, subpassIndex))
+        return id;
+    if (const auto* id = original->vertexInput()->diagnostic())
+        return id;
+    vertexBuffers = original->vertexBuffers();
+    vertexInput = original->vertexInput();
+    return nullptr;
 }
 
-arp::core::UniquePtr<rhi::ComputePipeline> createVulkanRhiComputePipeline(
+rhi::Result<core::UniquePtr<rhi::ComputePipeline>> createVulkanRhiComputePipeline(
     const rhi::ComputePipelineDesc& desc,
-    std::shared_ptr<VulkanRhiNativeResourcePayload> nativePayload,
-    std::shared_ptr<const rhi::BindlessAuthorization> authorization,
-    arp::core::UniquePtr<rhi::PipelineLayout> ownedLayout)
+    VulkanRhiNativeResourceAllocator& allocator,
+    std::shared_ptr<void> budgetLease)
 {
-    if ((ownedLayout && ownedLayout.get() != desc.layout)
-        || (authorization
-            && (!authorization->current(authorization)
-                || authorization->plan().execution != rhi::BindlessExecution::Native
-                || !authorization->plan().executable)))
-        return nullptr;
+    using Output = rhi::Result<core::UniquePtr<rhi::ComputePipeline>>;
     auto report = validateVulkanRhiComputePipeline(desc);
-    if (!report.success) {
-        return nullptr;
-    }
-    return arp::core::makeUnique<VulkanRhiComputePipeline>(desc.layout,
+    if (!report.success)
+        return Output::failure(report.diagnostics.empty()
+                ? "RHI-VULKAN-COMPUTE-PIPELINE-CREATION-FAILED"
+                : report.diagnostics.c_str());
+    auto native = allocator.createComputePipeline(desc);
+    if (!native.success || !native.payload)
+        return Output::failure(native.diagnostics.empty()
+                ? "RHI-VULKAN-COMPUTE-PIPELINE-CREATION-FAILED"
+                : native.diagnostics.c_str());
+    native.payload->directObjectBudgetReleaseToken = std::move(budgetLease);
+    return Output::success(arp::core::makeUnique<VulkanRhiComputePipeline>(desc.layout,
         desc.shaderPackage->reflection,
         std::move(report),
-        std::move(nativePayload),
-        std::move(authorization),
-        std::move(ownedLayout),
-        desc.shaderPackage->generatedArtifactSet);
+        std::move(native.payload),
+        std::shared_ptr<const rhi::BindlessAuthorization>{},
+        core::UniquePtr<rhi::PipelineLayout>{},
+        desc.shaderPackage->generatedArtifactSet));
 }
 
 arp::core::UniquePtr<rhi::ComputePipeline> createVulkanRhiAuthorizedBindlessComputePipeline(

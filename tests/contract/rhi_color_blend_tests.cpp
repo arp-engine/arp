@@ -1,4 +1,6 @@
 #include "rhi/backends/null/null_backend.h"
+#include "rhi/frontend/pipeline/graphics_contract_input.h"
+#include "rhi/frontend/pipeline/pipeline_lowering_input.h"
 #include "rhi/gpu_pipeline.h"
 #include "rhi/semantics/native_pipeline_state_lowering.h"
 #include "rhi/semantics/webgl_pipeline_creation.h"
@@ -38,6 +40,17 @@ RenderPipelineDesc descriptor()
 int main()
 {
     try {
+        const auto projectedSource = descriptor();
+        const auto allocationCount = arp::core::defaultCpuAllocator().stats().allocationCount;
+        for (unsigned i = 0u; i < 10000u; ++i) {
+            const auto projected = buildGraphicsPipelineStateInput(projectedSource);
+            check(projected.colorTargets.data() == projectedSource.colorTargets.data(),
+                "Decision input must borrow the original declaration");
+            check(projected.effectiveFirstColorTarget.format == TextureFormat::Rgba8Unorm,
+                "Decision input changed the effective attachment format");
+        }
+        check(arp::core::defaultCpuAllocator().stats().allocationCount == allocationCount,
+            "Decision input projection allocated metadata");
         static_assert(static_cast<int>(BlendFactor::OneMinusDstAlpha) == 5);
         static_assert(static_cast<int>(BlendFactor::SrcColor) == 6);
         static_assert(static_cast<int>(BlendFactor::OneMinusDstColor) == 9);
@@ -51,14 +64,17 @@ int main()
             check(validateRenderPipelineState(desc).success, "Valid component factor refused");
             const WebGlPipelineCreationRequest webGlRequest{1, {1, 1024, 4096}, {}};
             check(
-                WebGlPipelineCreationContract::state(Backend::WebGL, desc, webGlRequest) == nullptr,
+                WebGlPipelineCreationContract::state(
+                    Backend::WebGL, ::arp::rhi::buildGraphicsPipelineStateInput(desc), webGlRequest)
+                    == nullptr,
                 "WebGL component factor admission differs from L2");
             keys[value] = stableRenderPipelineStateKey(desc);
             for (std::size_t prior = 0; prior < value; ++prior)
                 check(keys[prior] != keys[value], "Distinct blend factors aliased pipeline keys");
             for (auto backend : backends) {
                 const auto lowered =
-                    lowerRenderPipelineState(nativeBackendCapabilityContract(backend), desc);
+                    lowerRenderPipelineState(nativeBackendCapabilityContract(backend),
+                        ::arp::rhi::buildRenderPipelineLoweringInput(desc));
                 check(lowered.success && lowered.blendWriteMaskLowered
                         && lowered.pipelineCacheKey == keys[value],
                     "Core backend failed component factor lowering");
@@ -82,7 +98,8 @@ int main()
                     "Unknown blend factor accepted");
                 for (auto backend : backends) {
                     const auto lowered =
-                        lowerRenderPipelineState(nativeBackendCapabilityContract(backend), desc);
+                        lowerRenderPipelineState(nativeBackendCapabilityContract(backend),
+                            ::arp::rhi::buildRenderPipelineLoweringInput(desc));
                     check(!lowered.success
                             && lowered.fallbackMode == FallbackMode::DiagnosticFailure
                             && lowered.diagnostics == "RHI-PIPELINE-BLEND-FACTOR",
@@ -98,7 +115,8 @@ int main()
         disabled.colorTargets[0].colorBlend.sourceFactor = BlendFactor::DstColor;
         disabled.colorTargets[0].blendEnabled = false;
         const auto lowered =
-            lowerRenderPipelineState(nativeBackendCapabilityContract(Backend::Null), disabled);
+            lowerRenderPipelineState(nativeBackendCapabilityContract(Backend::Null),
+                ::arp::rhi::buildRenderPipelineLoweringInput(disabled));
         check(lowered.success
                 && !hasNativePipelineStateSemantic(
                     lowered, NativePipelineStateSemantic::L2ComponentColorBlendFactors),

@@ -79,7 +79,7 @@ void assertMappedBufferWritesHaveDeterministicFlushContract()
     assert(nativeResourceHeader.find("Vulkan RHI native payload has no mapped write flush contract")
         != std::pmr::string::npos);
     assert(nativeResourceSource.find("backendFlushMappedWrite") != std::pmr::string::npos);
-    assert(deviceSource.find("backendFlushMappedWrite(offsetBytes, sizeBytes")
+    assert(deviceSource.find("backendFlushMappedWriteBounded(offsetBytes, sizeBytes")
         != std::pmr::string::npos);
     assert(deviceSource.find(
                "std::memcpy(static_cast<unsigned char*>(mapped) + offsetBytes, data, sizeBytes);")

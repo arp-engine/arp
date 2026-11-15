@@ -1,5 +1,7 @@
 #pragma once
+
 #include "rhi/backends/webgpu/webgpu_canonical_issuer_preparation.h"
+#include "rhi/frontend/resource/resource_loss_validation.h"
 #include "webgpu_canonical_copy_pass_lowering_fixture.h"
 #include "webgpu_canonical_submission_fixture.h"
 #include "webgpu_canonical_upload_cold_fixture.h"
@@ -921,8 +923,12 @@ public:
                         core::UniquePtr<rhi::GpuTextureView> candidate;
                         {
                             core::CpuMemoryQuotaScope scope(viewQuota);
-                            candidate = device.createTextureView(
-                                *original->originalDestinationLease()->originalObject(), desc);
+                            candidate =
+                                device
+                                    .createTextureView(
+                                        *original->originalDestinationLease()->originalObject(),
+                                        desc)
+                                    .takeValue();
                         }
                         assert(candidate);
                         const char* id = nullptr;
@@ -1013,8 +1019,12 @@ public:
                         desc.mipLevelCount = 1u;
                         {
                             core::CpuMemoryQuotaScope scope(viewQuota);
-                            candidate = device.createTextureView(
-                                *original->originalDestinationLease()->originalObject(), desc);
+                            candidate =
+                                device
+                                    .createTextureView(
+                                        *original->originalDestinationLease()->originalObject(),
+                                        desc)
+                                    .takeValue();
                         }
                         assert(candidate);
                         auto sublease = rhi::OriginalCommandTextureViewLease::prepareOriginal(

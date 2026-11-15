@@ -1,7 +1,7 @@
 #pragma once
 #include "rhi/backends/webgpu/webgpu_native_transfer_copy_lowering.h"
 #include "rhi/backends/webgpu/webgpu_original_state_transaction.h"
-#include "rhi/frontend/transfer_readback_copy.h"
+#include "rhi/frontend/transfer/transfer_readback_copy.h"
 #include "rhi/semantics/transfer_dependency_lowering.h"
 
 namespace arp::rhi_webgpu {

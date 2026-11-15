@@ -2,7 +2,8 @@
 #include "cpu_quota_factory_fixture.h"
 #include "rhi/backends/null/null_backend.h"
 #include "rhi/backends/webgpu/webgpu_descriptor_dynamic_offset_validation.h"
-#include "rhi/frontend/descriptor_set_validation.h"
+#include "rhi/frontend/descriptor/descriptor_buffer_write_validation.h"
+#include "rhi/frontend/descriptor/descriptor_set_validation.h"
 #include "rhi/gpu_device.h"
 
 #include <cassert>
@@ -29,9 +30,7 @@ public:
         // Backend metadata negative only: an unsupported range must fail before
         // missing native payload or limit facts could obscure its stable cause.
         {
-            rhi_webgpu::WebGpuNativeDescriptorGroupPayload group;
-            group.bindings.emplace_back();
-            auto& binding = group.bindings.back();
+            rhi_webgpu::WebGpuNativeDescriptorBindingPayload binding;
             binding.binding.binding = 7u;
             binding.binding.type = rhi::DescriptorType::StorageBuffer;
             binding.binding.dynamicOffset = true;
@@ -39,15 +38,30 @@ public:
             binding.write.resourceKind = rhi::DescriptorResourceKind::Buffer;
             binding.write.bufferBindingRange = {2u, 4u, 16u};
             is(rhi_webgpu::WebGpuDescriptorDynamicOffsetValidation::validateBinding(
-                   group, 7u, 0u, {}),
+                   rhi_webgpu::WebGpuNativeDescriptorGroupPayload(
+                       core::pmr::Vector<rhi_webgpu::WebGpuNativeDescriptorBindingPayload>{
+                           binding}),
+                   7u,
+                   0u,
+                   {}),
                 "RHI-DESCRIPTOR-BUFFER-SUBRANGE-LOWERING-MISSING");
             binding.write.bufferBindingRange = {99u, 0u, 16u};
             is(rhi_webgpu::WebGpuDescriptorDynamicOffsetValidation::validateBinding(
-                   group, 7u, 0u, {}),
+                   rhi_webgpu::WebGpuNativeDescriptorGroupPayload(
+                       core::pmr::Vector<rhi_webgpu::WebGpuNativeDescriptorBindingPayload>{
+                           binding}),
+                   7u,
+                   0u,
+                   {}),
                 "RHI-DESCRIPTOR-BUFFER-RANGE-VERSION");
             binding.write.bufferBindingRange = {};
             is(rhi_webgpu::WebGpuDescriptorDynamicOffsetValidation::validateBinding(
-                   group, 7u, 0u, {}),
+                   rhi_webgpu::WebGpuNativeDescriptorGroupPayload(
+                       core::pmr::Vector<rhi_webgpu::WebGpuNativeDescriptorBindingPayload>{
+                           binding}),
+                   7u,
+                   0u,
+                   {}),
                 "RHI-WEBGPU-DESCRIPTOR-DYNAMIC-BUFFER-MISSING");
         }
         auto quota = core::makeShared<core::CpuMemoryQuota>(4096u);
@@ -203,7 +217,7 @@ public:
         assert(!quota->liveBytes());
         auto device = rhi::createNullDevice();
         assert(device);
-        rhi::OriginalDescriptorBufferBindingContract::IntervalDiagnosticObservation observation;
+        rhi::OriginalDescriptorBufferIntervalObservation observation;
         observation.range = {99u, 99u};
         observation.runtimeLength = 99u;
         is(device->diagnoseOriginalRuntimeLengthInterval({1u, true},
@@ -226,18 +240,18 @@ public:
         rhi::DescriptorArenaDesc arenaDesc;
         arenaDesc.maxSets = 1u;
         arenaDesc.maxDescriptors = 1u;
-        auto arena = device.createDescriptorArena(arenaDesc);
+        auto arena = device.createDescriptorArena(arenaDesc).takeValue();
         assert(arena);
         rhi::DescriptorSetDesc setDesc;
         setDesc.layout.name = "RangeGate";
         setDesc.layout.bindings.push_back(
             {0u, rhi::DescriptorType::UniformBuffer, rhi::ShaderStage::Compute, 1u});
-        auto set = arena->allocateDescriptorSet(setDesc);
+        auto set = arena->allocateDescriptorSet(setDesc).takeValue();
         assert(set);
         rhi::BufferDesc desc;
         desc.sizeBytes = 64u;
         desc.usage = rhi::ResourceUsage::UniformBuffer;
-        auto buffer = device.createBuffer(desc);
+        auto buffer = device.createBuffer(desc).takeValue();
         assert(buffer);
         rhi::DescriptorBindingWrite write{0u,
             rhi::DescriptorType::UniformBuffer,

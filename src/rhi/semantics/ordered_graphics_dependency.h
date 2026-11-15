@@ -1,7 +1,7 @@
 #pragma once
 
-#include "rhi/frontend/resource_state_sequence.h"
 #include "rhi/semantics/graphics_workload_requirements.h"
+#include "rhi/semantics/resource_state_sequence.h"
 
 namespace arp::rhi::semantics {
 // OrderedGraphicsDependency/1. Same-state whole-attachment dependencies use

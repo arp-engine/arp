@@ -4,6 +4,7 @@
 #include "platform/render_system_ordered_graphics.h"
 #include "rhi/conformance/clear_workload.h"
 #include "rhi/conformance/matrix.h"
+#include "rhi/frontend/pipeline/pipeline_state_copy.h"
 #include "webgl_conformance_observation_faults.h"
 
 namespace arp::rhi::webgl::test {
@@ -19,17 +20,17 @@ EM_JS(void,
         const char* hash,
         int frames,
         int pixels,
-        int sealed,
+        int observed,
         int accepted,
         int retired),
     {
         // clang-format off
     fetch('/result',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
-        type:'ConformanceClearExecution',contractVersion:1,success:!!success,
+        type:'ConformanceClearExecution',contractVersion:2,success:!!success,
         diagnostic:UTF8ToString(diagnostic),workloadSha256:UTF8ToString(hash),frames,
-        verifiedPixels:pixels,sealedOutputValidated:!!sealed,rejectedAfterSubmit:!!accepted,retiredAuditRejected:!!retired,validatorOnly:false,webGpuUnavailable:navigator.gpu===undefined,
+        verifiedPixels:pixels,actualOutputValidated:!!observed,rejectedAfterSubmit:!!accepted,retiredExecutionRejected:!!retired,validatorOnly:false,webGpuUnavailable:navigator.gpu===undefined,
         subscriptionsRetired:Module.webGlOwnedSubscriptions.size===0,
-        gpuCompletionClaimed:false,productionReady:false,readinessPromoted:false})});
+        observationSource:'ExternalTestReadPixels/1',sealedNativeReceipt:false,rejectionSource:success?null:(Module.conformanceRejectionSource||'Production'),gpuCompletionClaimed:false,productionReady:false,readinessPromoted:false})});
     Module.arpWorkloadFinished?.();
         // clang-format on
     });
@@ -64,7 +65,8 @@ class ConformanceClearSmoke final {
 public:
     core::pmr::String diagnostic, hash;
     int frames = 0, verifiedPixels = 0;
-    bool sealedOutputValidated = false, rejectedAfterSubmit = false, retiredAuditRejected = false;
+    bool actualOutputValidated = false, rejectedAfterSubmit = false,
+         retiredExecutionRejected = false;
 
     bool run(core::UniquePtr<WebGlDevice> device,
         const std::shared_ptr<RenderPipeline>& original,
@@ -89,7 +91,7 @@ public:
             state.depthFormat = state.depthStencil.format = TextureFormat::Unknown;
             state.shaderPackage = nullptr;
             ConformanceClearFrameWorkload workload;
-            workload.native[0] = core::shareUnique(device->createRenderPipeline(state));
+            workload.native[0] = core::shareUnique(device->createRenderPipeline(state).takeValue());
             if (!workload.native[0])
                 throw core::DiagnosticError(device->diagnostic());
             if (const auto* error = device->enableSurfaceLifecycle({1, true, budget.maxFrames}))
@@ -102,19 +104,16 @@ public:
             request.requirements = {1, 1, 64, 64, 4, 32, 32, 0, 2};
             auto executionQuota =
                 core::makeShared<core::CpuMemoryQuota>(request.maxCpuMetadataBytes);
-            auto execution = core::shareUnique(
-                device->createOrderedGraphicsExecution(request, executionQuota, id));
-            if (!execution)
-                throw core::DiagnosticError(id);
+            auto createdExecution = device->createOrderedGraphicsExecution(request, executionQuota);
+            createdExecution.status().requireSuccess();
+            auto execution = core::shareUnique(std::move(createdExecution).takeValue());
             const auto observation = ConformanceObservationFaults::request();
             auto observationQuota =
                 core::makeShared<core::CpuMemoryQuota>(observation.maxCpuMetadataBytes);
-            if (const auto* error = execution->beginConformance(
-                    std::move(fixtureOwner), {}, observation, observationQuota))
-                throw core::DiagnosticError(error);
-            if (RhiConformanceRunner::auditOriginal(execution->conformanceRun())
-                    .originalOutputValidated)
-                throw core::DiagnosticError("CONFORMANCE-PREMATURE-AUDIT");
+            ConformanceCanvasObservation observationData(
+                execution, *fixture, observation, observationQuota);
+            if (!observationData.diagnostic())
+                throw core::DiagnosticError("CONFORMANCE-PREMATURE-OBSERVATION");
             platform::RenderSystemOrderedGraphicsDesc desc;
             desc.contractVersion = 1;
             desc.prototypeOptIn = true;
@@ -124,10 +123,10 @@ public:
             desc.frameQuota = core::makeShared<core::CpuMemoryQuota>(desc.maxFrameCpuMetadataBytes);
             desc.commandQuota =
                 core::makeShared<core::CpuMemoryQuota>(desc.commands.issue.maxCpuMetadataBytes);
-            auto path = platform::RenderSystem::createOrderedGraphicsPath(
-                std::move(device), execution, desc, id);
-            if (!path)
-                throw core::DiagnosticError(id);
+            auto createdPath = platform::RenderSystem::createOrderedGraphicsPath(
+                std::move(device), execution, desc);
+            createdPath.status().requireSuccess();
+            auto path = std::move(createdPath).takeValue();
             for (const auto& frame : fixture->frames()) {
                 core::requireSuccessfulResult(
                     path->resize(frame.extent), "CONFORMANCE-CLEAR-RESIZE");
@@ -136,36 +135,32 @@ public:
                 workload.frame = frame;
                 if (conformanceObservationFault() == 1)
                     ++workload.frame.rgba8[0];
+                conformanceObservationSource("Production");
                 const auto result = path->renderFrame(workload);
                 if (!result.success) {
                     rejectedAfterSubmit = result.workAccepted;
                     throw core::DiagnosticError(result.diagnostics);
                 }
                 if (!result.workAccepted || !result.presented || !result.recycled
-                    || result.gpuCompletionClaimed || result.executedPasses != 1)
+                    || result.executedPasses != 1)
                     throw core::DiagnosticError("CONFORMANCE-CLEAR-EXECUTION");
-                // Cold test observation, never production L2 readback or a completion receipt.
-                const auto* sealed = execution->conformanceRun();
-                const auto pixels = sealed->pixels(std::size_t(frames));
-                const auto count = frame.extent.width * frame.extent.height;
-                if (pixels.size() != count * 4
-                    || sealed->observedFrames() != std::size_t(frames + 1))
-                    throw core::DiagnosticError("CONFORMANCE-ORIGINAL-SEALED-OUTPUT");
-                verifiedPixels += int(count);
+                rejectedAfterSubmit = true;
+                observationData.observe(frame.extent, frame.rgba8);
+                rejectedAfterSubmit = false;
+                verifiedPixels += int(frame.extent.width * frame.extent.height);
                 ++frames;
             }
-            const auto audit = RhiConformanceRunner::auditOriginal(execution->conformanceRun());
-            if (!audit.originalOutputValidated || audit.frames != 3
-                || audit.actualOutputBytes != 9728 * 4 || audit.backendReadinessPromoted
-                || audit.platformValidated || audit.productionReady)
-                throw core::DiagnosticError(
-                    audit.diagnostic ? audit.diagnostic : "CONFORMANCE-ORIGINAL-AUDIT");
-            sealedOutputValidated = true;
+            if (const auto* error = observationData.diagnostic())
+                throw core::DiagnosticError(error);
+            if (observationData.observedFrames() != fixture->frames().size()
+                || observationData.observedBytes() != 9728 * 4)
+                throw core::DiagnosticError("CONFORMANCE-EXTERNAL-OUTPUT-SIZE");
+            actualOutputValidated = true;
             path.reset();
-            const auto retired = RhiConformanceRunner::auditOriginal(execution->conformanceRun());
-            retiredAuditRejected = !retired.originalOutputValidated && retired.diagnostic
-                && core::StringView(retired.diagnostic) == "RHI-CONFORMANCE-ORIGINAL-OWNER-RETIRED";
-            if (!retiredAuditRejected)
+            const auto* retired = observationData.diagnostic();
+            retiredExecutionRejected =
+                retired && core::StringView(retired) == "RHI-ORDERED-GRAPHICS-DEVICE-RETIRED";
+            if (!retiredExecutionRejected)
                 throw core::DiagnosticError("CONFORMANCE-RETIRED-AUDIT");
             return true;
         } catch (const std::exception& error) {

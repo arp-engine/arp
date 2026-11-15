@@ -1,7 +1,8 @@
 #pragma once
 #include "original_bindless_root_assembly_fixture.h"
 #include "original_mixed_entry_flow_fixture.h"
-#include "rhi/frontend/completed_depth_read_input.h"
+#include "rhi/frontend/resource/completed_depth_read_input.h"
+#include "rhi/frontend/resource/completed_depth_texture_source.h"
 
 namespace arp::test {
 // Backend-independent custody checks over the same three prepared entries.

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "rhi/frontend/model/pipeline_creation_requirements.h"
+
 #include <array>
 #include <cstdint>
 
@@ -13,6 +15,11 @@ public:
     static constexpr std::uint32_t contractVersion = 1u;
     static constexpr std::array filters{Filter::Internal, Filter::OutOfMemory, Filter::Validation};
     static constexpr std::uint32_t count = static_cast<std::uint32_t>(filters.size());
+
+    static constexpr rhi::PipelineCreationRequirements artifactCreationRequirements() noexcept
+    {
+        return {contractVersion, count};
+    }
 };
 } // namespace arp::rhi_webgpu
 

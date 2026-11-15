@@ -1,6 +1,8 @@
 #include "core/memory/cpu_allocator.h"
 #include "platform/render_system.h"
 #include "platform/window.h"
+#include "rhi/backends/metal/metal_native_commands.h"
+#include "rhi/gpu_device.h"
 
 #include <cstdlib>
 #include <fstream>
@@ -22,6 +24,7 @@ struct Report {
     bool surfaceLoss = false;
     bool destroyRecreate = false;
     bool presentReuseRejected = false;
+    bool presentRefusalRetained = false;
     bool explicitVulkanRejected = false;
     bool explicitWebGpuRejected = false;
     bool emptySurfaceRejected = false;
@@ -106,6 +109,95 @@ bool runFrames(arp::platform::RenderSystem& renderSystem,
     return true;
 }
 
+bool verifyPresentRefusal(arp::platform::RenderSystem& renderSystem)
+{
+    using namespace arp;
+    auto& device = *renderSystem.gpuDevice();
+    auto& swapchain = *renderSystem.swapchain();
+    const auto frame = swapchain.acquireNextFrame();
+    if (!frame.success)
+        return false;
+    auto image = swapchain.acquiredImage(frame);
+    if (!image.success || !image.texture)
+        return false;
+    if (swapchain.present(frame).diagnostics != "RHI-FRAME-PRESENT-STATE")
+        return false;
+    core::SharedPtr<const rhi::GpuCompletion> completion;
+    {
+        auto creation = device.createCommandEncoder({"PresentRefusalClear"});
+        if (!creation)
+            return false;
+        auto encoder = std::move(creation).takeValue();
+        rhi::RenderPassDesc pass;
+        rhi::RenderPassColorAttachmentDesc color;
+        color.target = image.ref.image;
+        color.format = image.ref.format;
+        color.loadOp = rhi::LoadOp::Clear;
+        color.storeOp = rhi::StoreOp::Store;
+        color.clearColor = {0.125f, 0.5f, 0.75f, 1.0f};
+        pass.colorAttachments.push_back(color);
+        if (!encoder
+                ->transition(*image.texture,
+                    rhi::ResourceState::Undefined,
+                    rhi::ResourceState::ColorAttachment)
+                .ok())
+            return false;
+        auto render = encoder->beginRenderPass(pass);
+        if (!render || !render.value()->end().ok()
+            || !encoder
+                ->transition(*image.texture,
+                    rhi::ResourceState::ColorAttachment,
+                    rhi::ResourceState::Present)
+                .ok())
+            return false;
+        auto commands = encoder->finish();
+        if (!commands)
+            return false;
+        if (swapchain.present(frame).diagnostics != "RHI-FRAME-PRESENT-STATE-PENDING")
+            return false;
+        const auto submitted = device.queue().submit(*commands.value());
+        if (!submitted.accepted())
+            return false;
+        completion = submitted.completion();
+        if (!submitted.ok() || !completion || !completion->wait())
+            return false;
+    }
+    // Exhaust the existing native command capacity; the real drawable-present
+    // implementation must refuse before creating/committing its command buffer.
+    core::pmr::String diagnostic;
+    image.texture.reset();
+    device.waitIdle();
+    const auto capacity = rhi_metal::inspectSharedMetalRhiCommandCapacity();
+    if (capacity.charged >= capacity.capacity)
+        return false;
+    auto pressure = rhi_metal::reserveSharedMetalRhiCommandCapacity(
+        capacity.capacity - capacity.charged, diagnostic);
+    if (!pressure)
+        return false;
+    const auto refused = swapchain.present(frame, {completion});
+    if (refused.success || refused.diagnostics != "RHI-METAL-COMMAND-CAPACITY-EXHAUSTED"
+        || !swapchain.isFrameAcquired(frame)
+        || swapchain.discardFrame(frame).diagnostics != "RHI-METAL-DRAWABLE-WORK-RETAINED")
+        return false;
+    auto unrelatedOwner = core::makeShared<unsigned>(0u);
+    const core::SharedPtr<const rhi::GpuCompletion> alias(unrelatedOwner, completion.get());
+    if (swapchain.present(frame).diagnostics != "RHI-FRAME-PRESENT-COMPLETION-MISMATCH"
+        || swapchain.present(frame, {alias}).diagnostics != "RHI-FRAME-PRESENT-COMPLETION-MISMATCH")
+        return false;
+    const auto other = swapchain.acquireNextFrame();
+    if (!other.success || other.frameIndex == frame.frameIndex
+        || swapchain.acquireNextFrame().status != rhi::AcquireStatus::NotReady
+        || !swapchain.discardFrame(other).success)
+        return false;
+    pressure.reset();
+    if (!swapchain.present(frame, {completion}).success || swapchain.isFrameAcquired(frame))
+        return false;
+    device.waitIdle();
+    const auto reused = swapchain.acquireNextFrame();
+    return reused.success && reused.frameIndex == frame.frameIndex
+        && reused.frameSerial != frame.frameSerial && swapchain.discardFrame(reused).success;
+}
+
 bool runWindowScenario(
     arp::platform::WindowSystem& platform, const bool highDensity, Report& report)
 {
@@ -159,6 +251,11 @@ bool runWindowScenario(
         return false;
     }
 
+    report.presentRefusalRetained = verifyPresentRefusal(renderSystem);
+    if (!report.presentRefusalRetained) {
+        setFailure(report, "RHI-METAL-PRESENT-REFUSAL-CUSTODY-FAILED");
+        return false;
+    }
     if (!runFrames(renderSystem, platform, window, report, 120u)) {
         return false;
     }
@@ -272,6 +369,7 @@ void writeReport(const Report& report, const bool success)
             << ",\"surfaceLoss\":" << (report.surfaceLoss ? "true" : "false")
             << ",\"destroyRecreate\":" << (report.destroyRecreate ? "true" : "false")
             << ",\"presentReuseRejected\":" << (report.presentReuseRejected ? "true" : "false")
+            << ",\"presentRefusalRetained\":" << (report.presentRefusalRetained ? "true" : "false")
             << ",\"explicitVulkanRejected\":" << (report.explicitVulkanRejected ? "true" : "false")
             << ",\"explicitWebGpuRejected\":" << (report.explicitWebGpuRejected ? "true" : "false")
             << ",\"emptySurfaceRejected\":" << (report.emptySurfaceRejected ? "true" : "false")

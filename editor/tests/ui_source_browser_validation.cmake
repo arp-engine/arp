@@ -32,7 +32,7 @@ add_custom_command(OUTPUT "${ui_probe_identity}"
     VERBATIM)
 add_executable(arp_editor_ui_source_lifecycle tests/ui_source_lifecycle.cpp "${ui_probe_identity}")
 target_include_directories(arp_editor_ui_source_lifecycle PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
-target_link_libraries(arp_editor_ui_source_lifecycle PRIVATE arp_editor_ui_sources arp_scriptvm_runtime)
+target_link_libraries(arp_editor_ui_source_lifecycle PRIVATE arp_editor_ui_sources arp_script_runtime)
 target_compile_options(arp_editor_ui_source_lifecycle PRIVATE -UNDEBUG)
 target_link_options(arp_editor_ui_source_lifecycle PRIVATE
     -sASSERTIONS=1 -sEXIT_RUNTIME=0 -sINITIAL_MEMORY=${ARP_EDITOR_UI_SOURCE_HEAP_BYTES} -sABORTING_MALLOC=0 -sALLOW_MEMORY_GROWTH=0

@@ -10,11 +10,13 @@ int main()
     using namespace arp::rhi;
     auto device = createNullDevice();
     const auto baseline = device->memoryStats().allocatedBytes;
-    auto buffer = device->createBuffer({"NullOwnedAllocation",
-        256u,
-        ResourceUsage::CopySrc,
-        MemoryUsage::CpuToGpu,
-        ResourceState::CopySrc});
+    auto buffer = device
+                      ->createBuffer({"NullOwnedAllocation",
+                          256u,
+                          ResourceUsage::CopySrc,
+                          MemoryUsage::CpuToGpu,
+                          ResourceState::CopySrc})
+                      .takeValue();
     assert(buffer && device->memoryStats().allocatedBytes == baseline + 256u);
     buffer.reset();
     assert(device->memoryStats().allocatedBytes == baseline);

@@ -1,14 +1,14 @@
 #include "scene/script_component_persistence.h"
 
-#include "scriptvm/runtime/serialization_descriptor.h"
+#include "script/runtime/serialization_descriptor.h"
 
 #include <stdexcept>
 
 namespace arp::reflection::generated {
-bool register_script_component_authoring_reflection(arp::scriptvm::ModuleRegistration*);
+bool register_script_component_authoring_reflection(arp::script::ModuleRegistration*);
 }
 
-namespace arp::scriptvm {
+namespace arp::script {
 using Descriptor = reflection::SerializationDescriptor;
 
 core::SharedPtr<Descriptor> scriptComponentFieldDescriptor(
@@ -236,4 +236,4 @@ bool registerScriptComponentPersistence(scene::SceneComponentFactory& factory,
         return fail("ARP-SCRIPT-COMPONENT-PERSISTENCE-REGISTRATION");
     return true;
 }
-} // namespace arp::scriptvm
+} // namespace arp::script

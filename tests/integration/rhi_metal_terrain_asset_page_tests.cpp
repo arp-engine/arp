@@ -13,7 +13,7 @@ namespace {
 arp::core::UniquePtr<arp::rhi::DescriptorSet> makePageSet(
     arp::rhi::GpuDevice& device, arp::core::UniquePtr<arp::rhi::DescriptorArena>& arena)
 {
-    arena = device.createDescriptorArena({"TerrainAssetMetalDescriptorArena", 1u, 4u});
+    arena = device.createDescriptorArena({"TerrainAssetMetalDescriptorArena", 1u, 4u}).takeValue();
     if (!arena)
         return {};
     arp::rhi::DescriptorLayoutDesc layout;
@@ -36,7 +36,7 @@ arp::core::UniquePtr<arp::rhi::DescriptorSet> makePageSet(
     layout.bindings[0].textureViewDimension = arp::rhi::TextureViewDimension::Texture2DArray;
     layout.bindings[1].textureViewDimensionConstrained = true;
     layout.bindings[1].textureViewDimension = arp::rhi::TextureViewDimension::Texture2DArray;
-    return arena->allocateDescriptorSet({"TerrainAssetMetalPbrPageSet", layout});
+    return arena->allocateDescriptorSet({"TerrainAssetMetalPbrPageSet", layout}).takeValue();
 }
 
 } // namespace
@@ -51,7 +51,7 @@ int main()
     deviceDesc.memoryBudgetBytes = 4u * 1024u * 1024u;
     deviceDesc.uploadStagingPageSizeBytes = 4096u;
     deviceDesc.uploadStagingMaxPageCount = 2u;
-    auto device = arp::rhi_metal::createMetalRhiDevice(deviceDesc);
+    auto device = arp::rhi_metal::createMetalRhiDevice(deviceDesc).takeValue();
     assert(device);
 
     arp::renderer::TerrainGpuRhiUploader uploader;

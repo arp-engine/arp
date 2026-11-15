@@ -61,7 +61,9 @@
       var requiredFeatures = [];
       if (adapter.features
         && typeof adapter.features.has === "function"
-        && adapter.features.has("timestamp-query")) {
+        && adapter.features.has("timestamp-query")
+        && !(typeof location !== "undefined"
+          && new URLSearchParams(location.search).has("disable-timestamp-query"))) {
         requiredFeatures.push("timestamp-query");
       }
       if (adapter.features
@@ -76,20 +78,6 @@
         requiredLimits.maxStorageBuffersPerShaderStage = 16;
       }
       Module.arpWebGpuAdapter = adapter;
-      Module.arpRequestPlannedWebGpuDevice = function (plannedLimits) {
-        if (Module.preinitializedWebGPUDevice)
-          throw new Error("Planned fixture device must precede all RHI work");
-        return adapter.requestDevice({requiredFeatures: requiredFeatures,
-          requiredLimits: plannedLimits}).then(acceptDevice);
-      };
-      // Terrain loads its authenticated package and runs the C++ planner in
-      // main before any GPUDevice exists. Other cohorts retain their bootstrap.
-      if (typeof location !== "undefined"
-        && (new URLSearchParams(location.search).has("original-root-terrain27")
-          || new URLSearchParams(location.search).has("original-root-scene-family"))) {
-        finishBootstrap();
-        return null;
-      }
       return adapter.requestDevice({
         requiredFeatures: requiredFeatures,
         requiredLimits: requiredLimits

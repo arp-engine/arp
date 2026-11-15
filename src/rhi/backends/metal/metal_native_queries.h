@@ -38,6 +38,26 @@ struct MetalRhiNativeQueryPoolPayload {
     bool pipelineStatistics = false;
     bool nativeRuntimeBacked = false;
     bool nativeRuntimeDiagnosticOnly = true;
+
+    // Called only after the owning recording is discarded, never for accepted
+    // native work. A pending query still belongs to its completion owner.
+    void abandonRecorded(std::uint32_t index) noexcept
+    {
+        std::lock_guard lock(pipelineStatisticsMutex);
+        auto& states = pipelineStatistics ? pipelineStatisticsStates : timestampStates;
+        if (index >= states.size() || states[index] != MetalRhiNativeQueryState::Recorded)
+            return;
+        states[index] = MetalRhiNativeQueryState::NotRecorded;
+        if (pipelineStatistics) {
+            pipelineStatisticsResults[index] = {};
+            pipelineStatisticsResults[index].availability =
+                rhi::PipelineStatisticsAvailability::NotRecorded;
+            pipelineStatisticsResults[index].queryIndex = index;
+            pipelineStatisticsResults[index].statisticMask = pipelineStatisticsMask;
+            pipelineStatisticsResults[index].diagnostic =
+                "Metal pipeline-statistics query has not been recorded";
+        }
+    }
 };
 
 struct MetalRhiRecordedTimestampQuery {
@@ -144,10 +164,10 @@ bool rollbackMetalRhiNativePipelineStatisticsQuerySubmitted(
     std::uint32_t queryIndex,
     std::pmr::string& diagnostics);
 
-rhi::CommandValidationResult resetMetalRhiNativeQueryPool(
+rhi::Status resetMetalRhiNativeQueryPool(
     const std::shared_ptr<MetalRhiNativeQueryPoolPayload>& payload);
 
-rhi::QueryExecutionStatus metalRhiNativeQueryPoolExecutionStatus(
+rhi::Result<rhi::QueryExecutionStatus> metalRhiNativeQueryPoolExecutionStatus(
     const std::shared_ptr<MetalRhiNativeQueryPoolPayload>& payload);
 
 rhi::GpuPipelineStatisticsSample readMetalRhiNativePipelineStatistics(

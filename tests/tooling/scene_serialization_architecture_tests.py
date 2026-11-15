@@ -18,11 +18,11 @@ class ArchitectureTests(unittest.TestCase):
         for path in (ROOT / 'src/reflection').rglob('*'):
             if path.suffix not in ('.cpp', '.h'): continue
             self.assertNotRegex(path.read_text(encoding='utf-8-sig'),
-                                r'#include\s+["<](scene|2d|3d|physics|resource|renderer|scriptvm)/', str(path))
+                                r'#include\s+["<](scene|2d|3d|physics|resource|renderer|script)/', str(path))
 
     def test_domain_bindings_do_not_walk_yaml(self):
         for name in ('src/2d/scene_component_persistence.cpp', 'src/scene/script_component_persistence.cpp',
-                     'src/scriptvm/runtime/serialization_descriptor.h'):
+                     'src/script/runtime/serialization_descriptor.h'):
             text = (ROOT / name).read_text(encoding='utf-8-sig')
             self.assertNotRegex(text, r'YamlContract|fkyaml::|Node::|\["fields"\]', name)
 
@@ -34,7 +34,7 @@ class ArchitectureTests(unittest.TestCase):
             self.assertNotRegex(text, r'#include\s+["<](scene|2d|3d|editor)/', name)
         text = (ROOT / 'src/scene/scene_asset_package.cpp').read_text(encoding='utf-8-sig')
         self.assertIn('SerializationArchive', text)
-        self.assertNotRegex(text, r'->construct\(|->prepare\(|ScriptVM|Interpreter')
+        self.assertNotRegex(text, r'->construct\(|->prepare\(|Script|Interpreter')
 
     def test_scene_scheduler_has_no_physics_phases(self):
         text = (ROOT / 'src/scene/scene_reflection_persistence.cpp').read_text(encoding='utf-8-sig')
@@ -42,7 +42,7 @@ class ArchitectureTests(unittest.TestCase):
         self.assertIn('DependencyOrder::resolve', text)
 
     def test_editor_and_vm_use_common_archive(self):
-        for name in ('editor/workspace/editor_scene_authoring_codec.cpp', 'src/scriptvm/runtime/script_value_yaml.h'):
+        for name in ('editor/workspace/editor_scene_authoring_codec.cpp', 'src/script/runtime/script_value_yaml.h'):
             text = (ROOT / name).read_text(encoding='utf-8-sig')
             self.assertIn('SerializationArchive', text)
         text = (ROOT / 'editor/workspace/editor_scene_document.cpp').read_text(encoding='utf-8-sig')

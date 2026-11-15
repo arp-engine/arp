@@ -1,5 +1,8 @@
 #include "renderer/terrain_vegetation_gpu_publication.h"
 
+#include "rhi/frontend/memory/memory_shutdown_drain.h"
+#include "rhi/gpu_diagnostics.h"
+
 namespace arp::renderer {
 
 TerrainVegetationGpuPublication::TerrainVegetationGpuPublication(
@@ -59,7 +62,7 @@ TerrainVegetationGpuPublication::Result TerrainVegetationGpuPublication::stage(
         auto upload = core::makeUnique<TerrainVegetationGpuUpload>();
         const auto gpu = upload->prepareWithQuota(device_, preparation.snapshot(), desc_, quota);
         if (!gpu.success)
-            return {Status::Failed, gpu.diagnostics};
+            return {Status::Failed, gpu.diagnostics, gpu.cause};
         uploadingSource_ = std::move(source);
         upload_ = std::move(upload);
         if (upload_->state() == TerrainVegetationGpuUpload::State::Prepared) {
@@ -69,7 +72,7 @@ TerrainVegetationGpuPublication::Result TerrainVegetationGpuPublication::stage(
                     upload_.reset();
                     uploadingSource_.reset();
                 }
-                return {Status::Failed, submitted.diagnostics};
+                return {Status::Failed, submitted.diagnostics, submitted.cause};
             }
         }
         if (!upload_->poll())
@@ -93,7 +96,7 @@ TerrainVegetationGpuPublication::preparedSource() const noexcept
 void TerrainVegetationGpuPublication::publishPrepared() noexcept
 {
     if (!ready_)
-        rhi::RhiErrorHandler::get().fatal("VEGETATION-GPU-PUBLICATION-NOT-PREPARED");
+        rhi::fatalInvariant("VEGETATION-GPU-PUBLICATION-NOT-PREPARED");
     published_.swap(staged_);
     displaced_.swap(staged_);
     ready_ = false;

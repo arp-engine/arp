@@ -21,7 +21,7 @@ void verifyDescriptorDoesNotRetainDestroyedPlacedResources()
     deviceDesc.memoryBudgetBytes = 4u * 1024u * 1024u;
     deviceDesc.uploadStagingPageSizeBytes = 4096u;
     deviceDesc.uploadStagingMaxPageCount = 1u;
-    auto device = createMetalRhiDevice(deviceDesc);
+    auto device = createMetalRhiDevice(deviceDesc).takeValue();
     assert(device);
     const auto baseline = device->memoryStats();
 
@@ -31,23 +31,29 @@ void verifyDescriptorDoesNotRetainDestroyedPlacedResources()
         TextureUsage::RenderAttachment | TextureUsage::Sampled,
         MemoryUsage::Transient,
         ResourceState::Undefined};
-    const auto requirements = device->queryTexturePlacementRequirements(textureDesc);
+    const auto requirements = device->queryTexturePlacementRequirements(textureDesc).takeValue();
     assert(requirements.sizeBytes != 0u && requirements.alignmentBytes != 0u);
-    auto heap = device->createMemoryHeap(
+    auto heapCreation = device->createMemoryHeap(
         requirements.sizeBytes, requirements.alignmentBytes, MemoryUsage::Transient);
+    auto heap = heapCreation ? std::move(heapCreation).takeValue() : nullptr;
     assert(heap);
-    auto texture = device->createPlacedTexture(textureDesc, *heap, 0u);
+    auto texture = device->createPlacedTexture(textureDesc, *heap, 0u).takeValue();
     assert(texture);
-    auto view = device->createTextureView(*texture,
-        {"DescriptorLivenessPlacedView", TextureFormat::Rgba16Float, TextureUsage::Sampled});
+    auto view =
+        device
+            ->createTextureView(*texture,
+                {"DescriptorLivenessPlacedView", TextureFormat::Rgba16Float, TextureUsage::Sampled})
+            .takeValue();
     assert(view);
 
     DescriptorLayoutDesc layout;
     layout.name = "DescriptorResourceLivenessPlacedLayout";
     layout.bindings.push_back({0u, DescriptorType::SampledTexture, ShaderStage::Fragment});
-    auto arena = device->createDescriptorArena({"DescriptorResourceLivenessPlacedArena", 1u, 1u});
+    auto arena = device->createDescriptorArena({"DescriptorResourceLivenessPlacedArena", 1u, 1u})
+                     .takeValue();
     assert(arena);
-    auto set = arena->allocateDescriptorSet({"DescriptorResourceLivenessPlacedSet", layout});
+    auto set =
+        arena->allocateDescriptorSet({"DescriptorResourceLivenessPlacedSet", layout}).takeValue();
     assert(set);
     const DescriptorBindingWrite write{
         0u, DescriptorType::SampledTexture, view->id(), DescriptorResourceKind::TextureView};

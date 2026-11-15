@@ -2,7 +2,7 @@
 #include "3d/vegetation/foliage_geometry_profile.h"
 #include "3d/vegetation/template.h"
 #include "core/math/math.h"
-#include "rhi/frontend/command_sources.h"
+#include "rhi/frontend/command/command_sources.h"
 
 #include <array>
 #include <cassert>

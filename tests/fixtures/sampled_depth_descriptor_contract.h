@@ -1,6 +1,6 @@
 #pragma once
 
-#include "rhi/frontend/descriptor_resource_validation.h"
+#include "rhi/frontend/descriptor/descriptor_resource_validation.h"
 #include "rhi/gpu_device.h"
 
 #include <cassert>
@@ -18,7 +18,7 @@ inline void verifySampledDepthTableWrites(rhi::DescriptorArena& arena,
         "SampledDepthTable", DescriptorType::SampledTexture, ShaderStage::Fragment, 3u};
     desc.depthTexture = true;
     desc.textureViewDimensionConstrained = true;
-    auto table = arena.allocateDescriptorTable(desc);
+    auto table = arena.allocateDescriptorTable(desc).takeValue();
     assert(table);
     DescriptorTableWrite wrong{
         2u, DescriptorType::SampledTexture, wrongView.id(), DescriptorResourceKind::TextureView};
@@ -64,7 +64,7 @@ inline void verifySampledDepthWrites(rhi::DescriptorArena& arena,
     layout.bindings.push_back({0, DescriptorType::SampledTexture, ShaderStage::Fragment});
     layout.bindings[0].depthTexture = true;
     layout.bindings[0].sampledTextureFilterable = false;
-    auto set = arena.allocateDescriptorSet({"SampledDepthSet", layout});
+    auto set = arena.allocateDescriptorSet({"SampledDepthSet", layout}).takeValue();
     assert(set);
     const DescriptorBindingWrite wrong{
         0, DescriptorType::SampledTexture, colorView.id(), DescriptorResourceKind::TextureView};
@@ -88,31 +88,35 @@ inline void verifySampledDepthWrites(rhi::DescriptorArena& arena,
 inline void verifySampledDepthDescriptors(rhi::GpuDevice& device)
 {
     using namespace rhi;
-    auto color = device.createTexture({"SampledDepthColor",
-        {8, 8, 1},
-        TextureFormat::Rgba8Unorm,
-        TextureUsage::Sampled,
-        MemoryUsage::GpuOnly,
-        ResourceState::ShaderRead});
-    auto depth = device.createTexture({"SampledDepthDepth",
-        {8, 8, 1},
-        TextureFormat::D32Float,
-        TextureUsage::Sampled | TextureUsage::RenderAttachment,
-        MemoryUsage::GpuOnly,
-        ResourceState::ShaderRead});
+    auto color = device
+                     .createTexture({"SampledDepthColor",
+                         {8, 8, 1},
+                         TextureFormat::Rgba8Unorm,
+                         TextureUsage::Sampled,
+                         MemoryUsage::GpuOnly,
+                         ResourceState::ShaderRead})
+                     .takeValue();
+    auto depth = device
+                     .createTexture({"SampledDepthDepth",
+                         {8, 8, 1},
+                         TextureFormat::D32Float,
+                         TextureUsage::Sampled | TextureUsage::RenderAttachment,
+                         MemoryUsage::GpuOnly,
+                         ResourceState::ShaderRead})
+                     .takeValue();
     assert(color && depth);
     TextureViewDesc colorDesc;
     colorDesc.usage = TextureUsage::Sampled;
-    auto colorView = device.createTextureView(*color, colorDesc);
+    auto colorView = device.createTextureView(*color, colorDesc).takeValue();
     auto depthDesc = colorDesc;
     depthDesc.aspect = TextureAspect::Depth;
-    auto depthView = device.createTextureView(*depth, depthDesc);
+    auto depthView = device.createTextureView(*depth, depthDesc).takeValue();
     assert(colorView && depthView);
     auto attachmentDesc = depthDesc;
     attachmentDesc.usage = TextureUsage::RenderAttachment;
-    auto attachmentView = device.createTextureView(*depth, attachmentDesc);
+    auto attachmentView = device.createTextureView(*depth, attachmentDesc).takeValue();
     assert(attachmentView);
-    auto arena = device.createDescriptorArena({"SampledDepthArena", 1, 3});
+    auto arena = device.createDescriptorArena({"SampledDepthArena", 1, 3}).takeValue();
     assert(arena);
     verifySampledDepthWrites(*arena, *colorView, *depthView);
     verifySampledDepthTableWrites(*arena, *colorView, *depthView);
@@ -122,7 +126,7 @@ inline void verifySampledDepthDescriptors(rhi::GpuDevice& device)
     DescriptorTableDesc tableDesc{
         "DepthLifetime", DescriptorType::SampledTexture, ShaderStage::Fragment, 3u};
     tableDesc.depthTexture = true;
-    auto table = arena->allocateDescriptorTable(tableDesc);
+    auto table = arena->allocateDescriptorTable(tableDesc).takeValue();
     assert(table);
     DescriptorTableWrite depthWrite{
         2u, DescriptorType::SampledTexture, depthView->id(), DescriptorResourceKind::TextureView};
@@ -131,14 +135,16 @@ inline void verifySampledDepthDescriptors(rhi::GpuDevice& device)
     depth.reset();
     assert(!table->validateDescriptor(2u).success);
     assert(!table->write(depthWrite).success && table->contentRevision() == revision);
-    auto replacement = device.createTexture({"DepthReplacement",
-        {8u, 8u, 1u},
-        TextureFormat::D32Float,
-        TextureUsage::Sampled,
-        MemoryUsage::GpuOnly,
-        ResourceState::ShaderRead});
+    auto replacement = device
+                           .createTexture({"DepthReplacement",
+                               {8u, 8u, 1u},
+                               TextureFormat::D32Float,
+                               TextureUsage::Sampled,
+                               MemoryUsage::GpuOnly,
+                               ResourceState::ShaderRead})
+                           .takeValue();
     assert(replacement);
-    auto replacementView = device.createTextureView(*replacement, depthDesc);
+    auto replacementView = device.createTextureView(*replacement, depthDesc).takeValue();
     assert(replacementView);
     assert(!table->validateDescriptor(2u).success); // same-shaped parent cannot revive an old view
     depthWrite.resource = replacementView->id();

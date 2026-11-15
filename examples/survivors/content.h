@@ -5,7 +5,7 @@
 #include "gameplay_text.h"
 #include "resource/audio_clip_resource.h"
 #include "scene/scene_asset_resource.h"
-#include "scriptvm/runtime/module_registry.h"
+#include "script/runtime/module_registry.h"
 
 #include <array>
 
@@ -40,10 +40,10 @@ public:
 
     resource::ResourceHandle<scene2d::SpriteResource> sprite(std::string_view) const;
     resource::ResourceHandle<scene2d::SpriteAnimationResource> animation(std::string_view) const;
-    scriptvm::Value spriteIds() const;
-    scriptvm::Value animationIds() const;
-    scriptvm::Value soundIds() const;
-    core::SharedPtr<const core::pmr::Vector<renderer::ui::SpriteGlyph>> font() const;
+    script::Value spriteIds() const;
+    script::Value animationIds() const;
+    script::Value soundIds() const;
+    core::SharedPtr<const core::pmr::Vector<scene2d::SpriteGlyph>> font() const;
     resource::ResourceHandle<scene2d::SpriteAtlasResource> atlas;
     resource::ResourceHandle<scene2d::TileMapResource> map;
     resource::ResourceHandle<scene::ScenePrefabResource> orbitPrefab;

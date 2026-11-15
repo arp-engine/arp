@@ -2,7 +2,7 @@
 
 #include <algorithm>
 
-namespace arp::scriptvm {
+namespace arp::script {
 namespace {
 
 NetworkResult serverResult(const network::http::SessionStatus& status)
@@ -384,4 +384,4 @@ bool NetworkRuntime::destroyHttpServerRequest(HttpScriptIncomingRequest* value)
     return true;
 }
 
-} // namespace arp::scriptvm
+} // namespace arp::script

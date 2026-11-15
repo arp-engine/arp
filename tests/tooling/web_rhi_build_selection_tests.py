@@ -23,6 +23,55 @@ from cmake_presets_document import CMakePresetDocument
 class RootBuildSelectionTests(unittest.TestCase):
     root = Path(__file__).resolve().parents[2]
 
+    def test_generated_web_exception_abi_is_consistent(self):
+        writer = CmakeWriter({}, 'unused-build', 'debug', 'web', 'webgpu',
+                             'gcc', 'g++', 'ninja', '', '')
+        writer._emit_platform_specific()
+        platform = '\n'.join(writer.lines)
+        for requested, expected in (('', '-fexceptions'), ('emscripten', '-fexceptions'),
+                                    ('wasm', '-fwasm-exceptions'), ('invalid', None)):
+            with self.subTest(abi=requested), TemporaryDirectory() as directory:
+                root = Path(directory)
+                selection = f'set(ARP_WEB_EXCEPTION_HANDLING "{requested}")\n' if requested else ''
+                (root / 'CMakeLists.txt').write_text(
+                    'cmake_minimum_required(VERSION 3.24)\nproject(Abi NONE)\n'
+                    'set(CMAKE_SYSTEM_NAME Emscripten)\n' + selection + platform +
+                    '\nget_directory_property(c COMPILE_OPTIONS)\n'
+                    'get_directory_property(l LINK_OPTIONS)\n'
+                    'file(WRITE "${CMAKE_BINARY_DIR}/abi.txt" "${c}\\n${l}")\n',
+                    encoding='utf-8')
+                result = subprocess.run(['cmake', '-S', str(root), '-B', str(root / 'build')],
+                                        capture_output=True, text=True)
+                if expected is None:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn('ARP-WEB-EXCEPTION-ABI', result.stderr)
+                    continue
+                self.assertEqual(result.returncode, 0, result.stderr)
+                flags = (root / 'build/abi.txt').read_text().splitlines()
+                self.assertEqual(len(flags), 2)
+                for line in flags:
+                    self.assertIn(expected, line.split(';'))
+                    rejected = '-fexceptions' if requested == 'wasm' else '-fwasm-exceptions'
+                    self.assertNotIn(rejected, line.split(';'))
+                self.assertEqual('-sDISABLE_EXCEPTION_CATCHING=0' in flags[1], requested != 'wasm')
+
+    def test_explicit_wasm_memory_views_are_confined_to_web(self):
+        policy = (self.root / 'cmake/ArpWebMemoryViews.cmake').as_posix()
+        for system in ('Emscripten', 'Windows', 'Darwin'):
+            with self.subTest(system=system), TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / 'CMakeLists.txt').write_text(
+                    'cmake_minimum_required(VERSION 3.24)\nproject(MemoryViews NONE)\n'
+                    f'set(CMAKE_SYSTEM_NAME {system})\ninclude("{policy}")\n'
+                    'get_directory_property(flags LINK_OPTIONS)\n'
+                    'file(WRITE "${CMAKE_BINARY_DIR}/flags.txt" "${flags}")\n', encoding='utf-8')
+                result = subprocess.run(['cmake', '-S', str(root), '-B', str(root / 'build')],
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                flags = (root / 'build/flags.txt').read_text().split(';')
+                self.assertEqual('-sGROWABLE_ARRAYBUFFERS=0' in flags, system == 'Emscripten')
+                self.assertFalse(any('ALLOW_MEMORY_GROWTH' in flag for flag in flags))
+
     @classmethod
     def setUpClass(cls):
         spec = importlib.util.spec_from_file_location('arp_web_build_selection', cls.root / 'build.py')
@@ -493,6 +542,8 @@ class WebRhiBuildSelectionTests(unittest.TestCase):
             (directory / "cmake").mkdir()
             shutil.copyfile(self.root / "cmake/ArpWebRhiSelection.cmake",
                             directory / "cmake/ArpWebRhiSelection.cmake")
+            shutil.copyfile(self.root / "cmake/ArpWebMemoryViews.cmake",
+                            directory / "cmake/ArpWebMemoryViews.cmake")
             generated = directory / "generated.cmake"
             self.writer().generate(str(generated))
             driver = directory / "driver.cmake"
@@ -523,7 +574,7 @@ class WebRhiBuildSelectionTests(unittest.TestCase):
 
     def test_generated_webgpu_edges_consume_selected_product(self):
         writer = self.writer()
-        attributes = dict(srcs=["src/platform/common/render_system.cpp"], include_dirs=[],
+        attributes = dict(type="library", srcs=["src/platform/common/render_system.cpp"], include_dirs=[],
                           deps=[], compile_defs={}, link_flags=[], platform_link_flags={},
                           platform_deps={}, platform_srcs={}, apple_frameworks=[])
         writer._emit_library(SimpleNamespace(name="arp_rhi_webgpu", **attributes))

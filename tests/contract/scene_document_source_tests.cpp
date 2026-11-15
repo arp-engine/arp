@@ -79,7 +79,7 @@ public:
         assert(domains.install());
         const auto source = core::readTextFile(ARP_SCENE_SCRIPT_IO_FIXTURE, bytesBudget);
         assert(source.success);
-        module = core::makeShared<scriptvm::ScriptComponentModule>();
+        module = core::makeShared<script::ScriptComponentModule>();
         assert(module->load(source.text,
             "scene_source",
             moduleId,
@@ -89,7 +89,7 @@ public:
             tests::ScriptComponentFixture::budget(),
             objectBudget));
         assert(scene::registerScenePersistence(factory));
-        assert(scriptvm::registerScriptComponentPersistence(factory, module));
+        assert(script::registerScriptComponentPersistence(factory, module));
         {
             scene::Scene authored(
                 "source world", scene::SceneId::fromValue(3), scene::SceneExecutionMode::Passive);
@@ -101,13 +101,13 @@ public:
             auto component = module->create(child, "Mover", false);
             assert(component);
             auto* fields = component->scriptInstance().ptr<reflection::instance>();
-            fields->slot("amount") = scriptvm::makeInt(7);
-            fields->slot("speed") = scriptvm::makeFloat(2.5);
+            fields->slot("amount") = script::makeInt(7);
+            fields->slot("speed") = script::makeFloat(2.5);
             fields->slot("labels") = reflection::object(
-                reflection::hlist{scriptvm::makeString(core::StringView("authored"))});
+                reflection::hlist{script::makeString(core::StringView("authored"))});
             fields->slot("target") = parent.nativeReflectionObject();
             fields->slot("native") = parent.transform().nativeReflectionObject();
-            fields->slot("optional") = scriptvm::makeNil();
+            fields->slot("optional") = script::makeNil();
             child.addComponent(std::move(component));
             assert(scene::SceneDocumentResource::encode(
                 authored, factory, "arp.scene-asset", sceneId, sceneText, diagnostic));
@@ -121,7 +121,7 @@ public:
 
     int probes()
     {
-        scriptvm::Value value;
+        script::Value value;
         assert(module->session().call("read_probes", {}, value));
         return value.cast<int>();
     }
@@ -142,7 +142,7 @@ public:
             && labels[0].cast<core::pmr::String>() == (changed ? "changed" : "authored"));
         assert(fields->slot("target").cast<scene::GameObject*>() == parent);
         assert(fields->slot("native").cast<scene::Component*>() == &parent->transform());
-        assert(scriptvm::isNil(fields->slot("optional")));
+        assert(script::isNil(fields->slot("optional")));
     }
 
     void instantiate(ResourceManager& manager, bool prefab, bool changed = false)
@@ -193,7 +193,7 @@ public:
     }
 
     tests::ScriptComponentFixture domains;
-    core::SharedPtr<scriptvm::ScriptComponentModule> module;
+    core::SharedPtr<script::ScriptComponentModule> module;
     scene::SceneComponentFactory factory;
     core::pmr::String sceneText, prefabText, diagnostic;
 };
@@ -493,7 +493,7 @@ void cycle(Fixture& fixture, const char* url)
 {
     // Repeat identical gameplay values. A monotonically increasing probe counter
     // otherwise warms different entries of the VM's documented uint16 cache.
-    scriptvm::Value reset;
+    script::Value reset;
     assert(fixture.module->session().call("reset_probes", {}, reset));
     assert(fixture.probes() == 0);
     if (!url) {

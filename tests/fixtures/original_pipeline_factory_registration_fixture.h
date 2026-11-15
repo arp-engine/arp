@@ -45,8 +45,8 @@ class OriginalPipelineFactoryRegistrationFixture final {
     {
         auto result = rhi::createNullDevice();
         assert(result);
-        assert(!result->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, domain));
-        assert(!result->prepareOriginalResourceRegistration(policy, metadata));
+        assert(result->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, domain).ok());
+        assert(result->prepareOriginalResourceRegistration(policy, metadata).ok());
         return result;
     }
 
@@ -94,11 +94,11 @@ public:
         {
             core::CpuMemoryQuotaLease full(metadata, bytes - baseline);
             assert(full.charged());
-            assert(!factory());
-            is(original->lastOriginalResourceRegistrationDiagnostic().data(),
-                "RHI-ORIGINAL-REGISTRATION-ALLOCATION");
+            auto layoutFailure1 = factory();
+            assert(!layoutFailure1);
+            is(layoutFailure1.status().diagnosticId(), "RHI-ORIGINAL-REGISTRATION-ALLOCATION");
         }
-        auto a = factory(), b = factory();
+        auto a = factory().takeValue(), b = factory().takeValue();
         assert(a && b);
         auto first = a->originalResourceRegistration();
         const auto generation = first.generation();
@@ -109,10 +109,10 @@ public:
         assert(!first.matchesObjectIdentity(a.get(), Kind::GraphicsPipeline));
         assert(!first.matchesIdentity(a.get(), 0u, Kind::PipelineLayout));
         assert(!first.nativeExecutionProven());
-        assert(!factory());
-        is(original->lastOriginalResourceRegistrationDiagnostic().data(),
-            "RHI-ORIGINAL-REGISTRATION-KIND-CAPACITY");
-        auto ordinary = original->createPipelineLayout(desc);
+        auto layoutFailure2 = factory();
+        assert(!layoutFailure2);
+        is(layoutFailure2.status().diagnosticId(), "RHI-ORIGINAL-REGISTRATION-KIND-CAPACITY");
+        auto ordinary = original->createPipelineLayout(desc).takeValue();
         assert(ordinary);
         is(original->validateOriginalResourceRegistration(*ordinary),
             "RHI-ORIGINAL-REGISTRATION-EXPIRED");
@@ -120,12 +120,12 @@ public:
         assert(foreign);
         is(foreign->validateOriginalResourceRegistration(first),
             "RHI-ORIGINAL-REGISTRATION-FOREIGN-DEVICE");
-        assert(!foreign->createOriginalPipelineLayout(desc));
-        is(foreign->lastOriginalResourceRegistrationDiagnostic().data(),
-            "RHI-ORIGINAL-REGISTRATION-UNPREPARED");
+        auto layoutFailure3 = foreign->createOriginalPipelineLayout(desc);
+        assert(!layoutFailure3);
+        is(layoutFailure3.status().diagnosticId(), "RHI-ORIGINAL-REGISTRATION-UNPREPARED");
         a.reset();
         is(first.diagnostic(), "RHI-ORIGINAL-REGISTRATION-EXPIRED");
-        auto replacement = factory();
+        auto replacement = factory().takeValue();
         assert(
             replacement && replacement->originalResourceRegistration().generation() > generation);
         assert(!CpuQuotaFactoryFixture::verifyHotNoAllocation(
@@ -133,9 +133,9 @@ public:
                 return original->validateOriginalResourceRegistration(*replacement);
             }));
         original->retireOriginalDeviceLifetime();
-        assert(!factory());
-        is(original->lastOriginalResourceRegistrationDiagnostic().data(),
-            "RHI-ORIGINAL-DEVICE-LIFETIME-RETIRED");
+        auto layoutFailure4 = factory();
+        assert(!layoutFailure4);
+        is(layoutFailure4.status().diagnosticId(), "RHI-ORIGINAL-DEVICE-LIFETIME-RETIRED");
         replacement.reset();
         b.reset();
         ordinary.reset();
@@ -145,11 +145,11 @@ public:
         policy = budget();
         policy.maxRetainedOwners = 5u;
         original = device(domain, metadata, policy);
-        a = factory();
+        a = factory().takeValue();
         assert(a);
-        assert(!factory());
-        is(original->lastOriginalResourceRegistrationDiagnostic().data(),
-            "RHI-ORIGINAL-REGISTRATION-OWNER-CAPACITY");
+        auto layoutFailure5 = factory();
+        assert(!layoutFailure5);
+        is(layoutFailure5.status().diagnosticId(), "RHI-ORIGINAL-REGISTRATION-OWNER-CAPACITY");
         first = a->originalResourceRegistration();
         original.reset();
         is(first.diagnostic(), "RHI-ORIGINAL-DEVICE-LIFETIME-SHUTDOWN");
@@ -158,9 +158,9 @@ public:
         assert(!domain->liveBytes() && !metadata->liveBytes() && !objects->liveBytes());
         // /1 never adopts typed candidates or enables a pipeline budget.
         original = device(domain, metadata, {1u, true, 1u, 0u, 0u, 5u, bytes});
-        assert(!factory());
-        is(original->lastOriginalResourceRegistrationDiagnostic().data(),
-            "RHI-ORIGINAL-REGISTRATION-TYPED-VERSION");
+        auto layoutFailure6 = factory();
+        assert(!layoutFailure6);
+        is(layoutFailure6.status().diagnosticId(), "RHI-ORIGINAL-REGISTRATION-TYPED-VERSION");
         original.reset();
         assert(!domain->liveBytes() && !metadata->liveBytes());
         std::printf(
@@ -182,7 +182,7 @@ public:
         core::UniquePtr<rhi::PipelineLayout> unique;
         {
             core::CpuMemoryQuotaScope scope(objects);
-            unique = original->createOriginalPipelineLayout(desc);
+            unique = original->createOriginalPipelineLayout(desc).takeValue();
         }
         assert(unique);
         const auto allocation = core::inspectCpuAllocationContaining(unique.get());
@@ -215,43 +215,59 @@ public:
         assert(metadata->liveBytes() == baseline);
         const auto entry = compute.computeShader.entryPoint;
         compute.computeShader.entryPoint = "absentOriginalEntry";
-        assert(!dispatch());
-        is(original->lastOriginalResourceRegistrationDiagnostic().data(),
-            "RHI-ORIGINAL-PIPELINE-FACTORY-FAILED");
+        {
+            auto failure = dispatch();
+            assert(!failure);
+            assert(failure.status().diagnosticIdView()
+                == "shader package does not contain compute entrypoint");
+        }
         assert(metadata->liveBytes() == baseline);
         compute.computeShader.entryPoint = entry;
         compute.shaderPackage = nullptr;
-        assert(!dispatch());
-        is(original->lastOriginalResourceRegistrationDiagnostic().data(),
-            "RHI-ORIGINAL-PIPELINE-PACKAGE-MISSING");
+        {
+            auto failure = dispatch();
+            assert(!failure);
+            assert(failure.status().diagnosticIdView() == "RHI-ORIGINAL-PIPELINE-PACKAGE-MISSING");
+        }
         compute.shaderPackage = &package;
         compute.layout = nullptr;
-        assert(!dispatch());
-        is(original->lastOriginalResourceRegistrationDiagnostic().data(),
-            "RHI-ORIGINAL-PIPELINE-LAYOUT-MISMATCH");
+        {
+            auto failure = dispatch();
+            assert(!failure);
+            assert(failure.status().diagnosticIdView() == "RHI-ORIGINAL-PIPELINE-LAYOUT-MISMATCH");
+        }
         compute.layout = layout.get();
         auto forged = std::shared_ptr<rhi::PipelineLayout>(objects, layout.get());
-        assert(!original->createOriginalComputePipeline(compute, forged));
-        is(original->lastOriginalResourceRegistrationDiagnostic().data(),
-            "RHI-ORIGINAL-PIPELINE-LAYOUT-OWNER");
-        assert(!original->createOriginalComputePipeline(compute, {}));
-        is(original->lastOriginalResourceRegistrationDiagnostic().data(),
-            "RHI-ORIGINAL-PIPELINE-LAYOUT-OWNER");
-        auto ordinary = original->createPipelineLayout(desc);
+        {
+            auto failure = original->createOriginalComputePipeline(compute, forged);
+            assert(!failure);
+            assert(failure.status().diagnosticIdView() == "RHI-ORIGINAL-PIPELINE-LAYOUT-OWNER");
+        }
+        {
+            auto failure = original->createOriginalComputePipeline(compute, {});
+            assert(!failure);
+            assert(failure.status().diagnosticIdView() == "RHI-ORIGINAL-PIPELINE-LAYOUT-OWNER");
+        }
+        auto ordinary = original->createPipelineLayout(desc).takeValue();
         assert(ordinary);
         auto ordinaryOwner = core::shareUnique(std::move(ordinary));
         compute.layout = ordinaryOwner.get();
-        assert(!original->createOriginalComputePipeline(compute, ordinaryOwner));
-        is(original->lastOriginalResourceRegistrationDiagnostic().data(),
-            "RHI-ORIGINAL-REGISTRATION-EXPIRED");
+        {
+            auto failure = original->createOriginalComputePipeline(compute, ordinaryOwner);
+            assert(!failure);
+            assert(failure.status().diagnosticIdView() == "RHI-ORIGINAL-REGISTRATION-EXPIRED");
+        }
         compute.layout = layout.get();
         auto foreignDomain = quota(), foreignMetadata = quota();
         auto foreign = device(foreignDomain, foreignMetadata);
-        assert(!foreign->createOriginalComputePipeline(compute, layout));
-        is(foreign->lastOriginalResourceRegistrationDiagnostic().data(),
-            "RHI-ORIGINAL-REGISTRATION-FOREIGN-DEVICE");
-        auto g = render();
-        auto c = dispatch();
+        {
+            auto failure = foreign->createOriginalComputePipeline(compute, layout);
+            assert(!failure);
+            assert(
+                failure.status().diagnosticIdView() == "RHI-ORIGINAL-REGISTRATION-FOREIGN-DEVICE");
+        }
+        auto g = render().takeValue();
+        auto c = dispatch().takeValue();
         assert(g && c);
         is(g->originalFullDefinitionDiagnostic(), "RHI-ORIGINAL-PIPELINE-FULL-DEFINITION-MISSING");
         is(c->originalFullDefinitionDiagnostic(), "RHI-ORIGINAL-PIPELINE-FULL-DEFINITION-MISSING");
@@ -266,12 +282,18 @@ public:
         assert(frozen && frozen != &package && frozen->label == package.label);
         package.label = "caller-mutated";
         assert(frozen->label != package.label);
-        assert(!render());
-        is(original->lastOriginalResourceRegistrationDiagnostic().data(),
-            "RHI-ORIGINAL-REGISTRATION-KIND-CAPACITY");
-        assert(!dispatch());
-        is(original->lastOriginalResourceRegistrationDiagnostic().data(),
-            "RHI-ORIGINAL-REGISTRATION-KIND-CAPACITY");
+        {
+            auto failure = render();
+            assert(!failure);
+            assert(
+                failure.status().diagnosticIdView() == "RHI-ORIGINAL-REGISTRATION-KIND-CAPACITY");
+        }
+        {
+            auto failure = dispatch();
+            assert(!failure);
+            assert(
+                failure.status().diagnosticIdView() == "RHI-ORIGINAL-REGISTRATION-KIND-CAPACITY");
+        }
         auto parent = layout->originalResourceRegistration();
         auto child = c->originalResourceRegistration();
         layout.reset();
@@ -299,12 +321,15 @@ public:
         auto policy = budget();
         policy.maxRetainedOwners = 8u; // fixed3 + layout2 leaves pipeline one owner short.
         original = device(domain, metadata, policy);
-        layout = core::shareUnique(original->createOriginalPipelineLayout(desc));
+        layout = core::shareUnique(original->createOriginalPipelineLayout(desc).takeValue());
         assert(layout);
         compute.layout = layout.get();
-        assert(!dispatch());
-        is(original->lastOriginalResourceRegistrationDiagnostic().data(),
-            "RHI-ORIGINAL-REGISTRATION-OWNER-CAPACITY");
+        {
+            auto failure = dispatch();
+            assert(!failure);
+            assert(
+                failure.status().diagnosticIdView() == "RHI-ORIGINAL-REGISTRATION-OWNER-CAPACITY");
+        }
         layout.reset();
         original.reset();
         assert(!domain->liveBytes() && !metadata->liveBytes());
@@ -322,14 +347,14 @@ public:
         policy.contractVersion = version;
         auto original = create();
         assert(original && original->backend() == rhi::Backend::WebGPU);
-        assert(!original->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, domain));
-        assert(!original->prepareOriginalResourceRegistration(policy, metadata));
+        assert(original->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, domain).ok());
+        assert(original->prepareOriginalResourceRegistration(policy, metadata).ok());
         rhi::PipelineLayoutDesc desc;
         desc.pushConstantRanges.push_back({rhi::ShaderStage::Compute, 0u, 64u});
         core::UniquePtr<rhi::PipelineLayout> layout;
         {
             core::CpuMemoryQuotaScope scope(objects);
-            layout = original->createOriginalPipelineLayout(desc);
+            layout = original->createOriginalPipelineLayout(desc).takeValue();
         }
         assert(layout && !original->validateOriginalResourceRegistration(*layout));
         auto receipt = layout->originalResourceRegistration();
@@ -345,21 +370,29 @@ public:
         assert(!domain->liveBytes() && !metadata->liveBytes() && !objects->liveBytes());
         original = create();
         assert(original);
-        assert(!original->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, domain));
-        assert(!original->prepareOriginalDeviceNativeLoss(
-            {{1u, true, 1u, 1u, bytes}, 1u}, subscription));
-        assert(!original->prepareOriginalResourceRegistration(policy, metadata));
+        assert(original->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, domain).ok());
+        assert(
+            original->prepareOriginalDeviceNativeLoss({{1u, true, 1u, 1u, bytes}, 1u}, subscription)
+                .ok());
+        assert(original->prepareOriginalResourceRegistration(policy, metadata).ok());
         assert(!CpuQuotaFactoryFixture::verifyHotNoAllocation(
             std::array{domain, metadata, objects}, [&]() noexcept {
-                assert(!original->createOriginalPipelineLayout(desc));
-                is(original->lastOriginalResourceRegistrationDiagnostic().data(),
+                auto layoutFailure = original->createOriginalPipelineLayout(desc);
+                assert(!layoutFailure);
+                is(layoutFailure.status().diagnosticId(),
                     "RHI-ORIGINAL-PIPELINE-NATIVE-LOSS-JOIN-MISSING");
-                assert(!original->createOriginalComputePipeline({}, {}));
-                is(original->lastOriginalResourceRegistrationDiagnostic().data(),
-                    "RHI-ORIGINAL-PIPELINE-NATIVE-LOSS-JOIN-MISSING");
-                assert(!original->createOriginalRenderPipeline({}, {}));
-                is(original->lastOriginalResourceRegistrationDiagnostic().data(),
-                    "RHI-ORIGINAL-PIPELINE-NATIVE-LOSS-JOIN-MISSING");
+                {
+                    auto failure = original->createOriginalComputePipeline({}, {});
+                    assert(!failure);
+                    assert(failure.status().diagnosticIdView()
+                        == "RHI-ORIGINAL-PIPELINE-NATIVE-LOSS-JOIN-MISSING");
+                }
+                {
+                    auto failure = original->createOriginalRenderPipeline({}, {});
+                    assert(!failure);
+                    assert(failure.status().diagnosticIdView()
+                        == "RHI-ORIGINAL-PIPELINE-NATIVE-LOSS-JOIN-MISSING");
+                }
                 return static_cast<const char*>(nullptr);
             }));
         original.reset();

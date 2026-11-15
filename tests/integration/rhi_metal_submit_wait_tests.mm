@@ -164,7 +164,7 @@ bool verifyNativeCreationFailures()
             reserveSharedMetalRhiCommandCapacity(kMetalPrimaryCommandReservation, diagnostics);
         auto payload = arp::core::makeShared<MetalRhiNativeCommandPayload>(
             stats, queueRef, commandRef, nullptr, std::move(reservation));
-        auto completion = arp::core::makeShared<MetalRhiCompletionState>();
+        auto completion = payload->preparedCompletionState();
         MetalRhiNativeQueueStats queueStats;
         if (!payload->finish(diagnostics)) {
             [output release];
@@ -206,7 +206,7 @@ bool waitForCompletion(const std::shared_ptr<arp::rhi_metal::MetalRhiCompletionS
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     while (!completion->isComplete() && std::chrono::steady_clock::now() < deadline)
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    return completion->isComplete();
+    return completion->completed();
 }
 
 bool verifyStartOrder(
@@ -253,7 +253,7 @@ bool verifyStartOrder(
         reserveSharedMetalRhiCommandCapacity(kMetalPrimaryCommandReservation, diagnostics);
     auto payload = arp::core::makeShared<MetalRhiNativeCommandPayload>(
         stats, queueRef, commandRef, nullptr, reservation);
-    auto completion = arp::core::makeShared<MetalRhiCompletionState>();
+    auto completion = payload->preparedCompletionState();
     MetalRhiNativeQueueStats queueStats;
     bool gates = !payload->submit(queueStats, completion, gate, waitValue, nullptr, 0u, diagnostics)
         && diagnostics == "RHI-METAL-COMMAND-BUFFER-MUST-BE-FINISHED-BEFORE-SUBMIT"
@@ -264,11 +264,26 @@ bool verifyStartOrder(
         [queue release];
         return false;
     }
+    // Neither a foreign owner for the exact pointer nor an alias to another
+    // state under the correct owner may replace this command's credential.
+    const auto foreignCompletion = arp::core::makeShared<MetalRhiCompletionState>();
+    for (unsigned variant = 0u; variant < 3u; ++variant) {
+        const auto supplied = variant == 0u ? foreignCompletion
+            : variant == 1u
+            ? std::shared_ptr<MetalRhiCompletionState>(foreignCompletion, completion.get())
+            : std::shared_ptr<MetalRhiCompletionState>(completion, foreignCompletion.get());
+        gates = gates
+            && !payload->submit(queueStats, supplied, gate, waitValue, nullptr, 0u, diagnostics)
+            && diagnostics == "RHI-QUEUE-ACCEPTANCE-COMPLETION-OWNER"
+            && !completion->isComplete() && !foreignCompletion->isComplete()
+            && command.status == MTLCommandBufferStatusNotEnqueued
+            && queueStats.nativeQueueSubmitCount == 0u;
+    }
     // Failure injection uses the same real native object but deliberately omits
     // the private reservation. It must remain uncommitted and fail terminally.
     auto missingReservation =
         arp::core::makeShared<MetalRhiNativeCommandPayload>(stats, queueRef, commandRef, nullptr);
-    auto rejectedCompletion = arp::core::makeShared<MetalRhiCompletionState>();
+    auto rejectedCompletion = missingReservation->preparedCompletionState();
     gates = gates
         && !missingReservation->submit(
             queueStats, rejectedCompletion, gate, waitValue, nullptr, 0u, diagnostics)
@@ -382,7 +397,7 @@ bool verifyCapacityReservation()
     valid = valid && recorded.back() && recorded.back()->finish(diagnostics);
 
     auto gate = createMetalRhiNativeSharedEventPayload("ReservedSubmitGate");
-    auto completion = arp::core::makeShared<MetalRhiCompletionState>();
+    auto completion = recorded.front()->preparedCompletionState();
     MetalRhiNativeQueueStats stats;
     // All count slots are occupied, but the prologue's native slot was already
     // reserved at recording creation. This submit must return without waiting.

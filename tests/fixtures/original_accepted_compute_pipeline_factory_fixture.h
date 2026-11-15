@@ -1,12 +1,19 @@
-#include "original_descriptor_buffer_binding_fixture.h"
 #pragma once
+
 #include "../rhi_shader_package_test_helpers.h"
 #include "original_accepted_pipeline_wrapper_seal_fixture.h"
 #include "original_artifact_compute_creation_fixture.h"
 #include "original_command_pipeline_source_fixture.h"
+#include "original_descriptor_buffer_binding_fixture.h"
 #include "rhi/backends/null/null_backend.h"
 #include "rhi/backends/webgpu/webgpu_pipeline_preparation.h"
-#include "rhi/frontend/pipeline_creation_validation.h"
+#include "rhi/frontend/pipeline/pipeline_creation_authority.h"
+#include "rhi/frontend/pipeline/pipeline_creation_validation.h"
+#include "rhi/frontend/pipeline/pipeline_lowering_input.h"
+#include "rhi/frontend/pipeline/pipeline_single_entry_input.h"
+#include "rhi/frontend/pipeline/pipeline_state_copy.h"
+#include "rhi/frontend/resource/resource_device_validation.h"
+#include "rhi/frontend/resource/resource_loss_validation.h"
 #include "rhi/gpu_device.h"
 #include "rhi/semantics/native_pipeline_state_lowering.h"
 
@@ -23,7 +30,7 @@ public:
         static_assert(!std::is_default_constructible_v<rhi::OriginalComputePipelineCreation>);
         static_assert(!std::is_copy_constructible_v<rhi::OriginalComputePipelineCreation>);
         assert(Contract::validateBudget({}));
-        Contract::Budget b{1u, true, bytes};
+        rhi::OriginalAcceptedPipelineFactoryBudget b{1u, true, bytes};
         assert(!Contract::validateBudget(b));
         b.contractVersion = 0u;
         assert(Contract::validateBudget(b));
@@ -59,7 +66,7 @@ public:
                  wrapper = core::makeShared<core::CpuMemoryQuota>(bytes);
             auto device = rhi::createNullDevice();
             assert(device);
-            assert(!device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, domain));
+            assert(device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, domain).ok());
             rhi::OriginalResourceRegistrationBudget registry;
             registry.contractVersion = 5u;
             registry.prototypeOptIn = true;
@@ -67,14 +74,21 @@ public:
             registry.maxComputePipelines = 1u;
             registry.maxRetainedOwners = 11u;
             registry.maxCpuMetadataBytes = bytes;
-            assert(!device->prepareOriginalResourceRegistration(registry, metadata));
+            assert(device->prepareOriginalResourceRegistration(registry, metadata).ok());
             const auto before = core::defaultCpuAllocator().stats().allocationCount;
-            assert(!device->createOriginalArtifactComputePipeline({}, {1u, true, bytes}, wrapper));
-            assert(device->lastOriginalResourceRegistrationDiagnostic()
-                == "RHI-ORIGINAL-COMPUTE-CREATION-OWNER");
-            assert(!device->createOriginalComputePipeline({}, {}));
-            assert(device->lastOriginalResourceRegistrationDiagnostic()
-                == "RHI-ACCEPTED-COMPUTE-FACTORY-CREATION-MISSING");
+            {
+                auto failure =
+                    device->createOriginalArtifactComputePipeline({}, {1u, true, bytes}, wrapper);
+                assert(!failure);
+                assert(
+                    failure.status().diagnosticIdView() == "RHI-ORIGINAL-COMPUTE-CREATION-OWNER");
+            }
+            {
+                auto failure = device->createOriginalComputePipeline({}, {});
+                assert(!failure);
+                assert(failure.status().diagnosticIdView()
+                    == "RHI-ACCEPTED-COMPUTE-FACTORY-CREATION-MISSING");
+            }
             assert(before == core::defaultCpuAllocator().stats().allocationCount);
             device.reset();
             assert(!domain->liveBytes() && !metadata->liveBytes() && !wrapper->liveBytes());
@@ -93,7 +107,7 @@ public:
                 0u,
                 128u});
         auto device = rhi::createNullDevice();
-        auto layout = device->createPipelineLayout(layoutDesc);
+        auto layout = device->createPipelineLayout(layoutDesc).takeValue();
         assert(layout);
         rhi::ComputePipelineDesc desc;
         desc.layout = layout.get();
@@ -109,11 +123,13 @@ public:
             contract.backend = backend;
             {
                 core::CpuMemoryQuotaScope scope(quota);
-                auto valid = rhi::semantics::lowerComputePipelineState(contract, desc);
+                auto valid = rhi::semantics::lowerComputePipelineState(
+                    contract, ::arp::rhi::buildComputePipelineLoweringInput(desc));
                 assert(valid.success && quota->liveBytes());
                 const auto selected = desc.computeShader.stage;
                 desc.computeShader.stage = rhi::ShaderStage::None;
-                auto invalid = rhi::semantics::lowerComputePipelineState(contract, desc);
+                auto invalid = rhi::semantics::lowerComputePipelineState(
+                    contract, ::arp::rhi::buildComputePipelineLoweringInput(desc));
                 desc.computeShader.stage = selected;
                 assert(!invalid.success && !invalid.diagnostics.empty());
             }
@@ -161,7 +177,8 @@ private:
                 q = core::makeShared<core::CpuMemoryQuota>(bytes);
             device = create();
             assert(device);
-            assert(!device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, quotas[0]));
+            assert(
+                device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, quotas[0]).ok());
             rhi::OriginalResourceRegistrationBudget registry;
             registry.contractVersion = version;
             registry.prototypeOptIn = true;
@@ -194,19 +211,25 @@ private:
                     : core::makeShared<core::CpuMemoryQuota>(bytes);
                 const rhi::OriginalDeviceNativeLossBudget lossBudget{{1u, true, 1u, 1u, bytes}, 1u};
                 assert(!(observedRequest
-                        ? device->prepareOriginalDeviceNativeLoss(
-                              lossBudget, *observedRequest, lossQuota)
-                        : device->prepareOriginalDeviceNativeLoss(lossBudget, lossQuota)));
-                const char* diagnostic = nullptr;
-                auto loss = device->observeOriginalDeviceNativeLoss(diagnostic);
-                assert(loss && !diagnostic);
-                assert(!device->prepareOriginalTypedNativeLossRegistration(
-                    {1u, true}, registry, quotas[1], *loss));
+                        ? device
+                              ->prepareOriginalDeviceNativeLoss(
+                                  lossBudget, *observedRequest, lossQuota)
+                              .diagnosticId()
+                        : device->prepareOriginalDeviceNativeLoss(lossBudget, lossQuota)
+                              .diagnosticId()));
+
+                auto loss = device->observeOriginalDeviceNativeLoss();
+                assert(loss);
+                assert(device
+                        ->prepareOriginalTypedNativeLossRegistration(
+                            {1u, true}, registry, quotas[1], loss.value())
+                        .ok());
             } else
-                assert(!device->prepareOriginalResourceRegistration(registry, quotas[1]));
+                assert(device->prepareOriginalResourceRegistration(registry, quotas[1]).ok());
             {
                 core::CpuMemoryQuotaScope scope(quotas[2]);
-                layout = core::shareUnique(device->createOriginalPipelineLayout(layoutDesc));
+                layout =
+                    core::shareUnique(device->createOriginalPipelineLayout(layoutDesc).takeValue());
             }
             assert(layout);
             Owner::Budget b{1u,
@@ -311,39 +334,57 @@ public:
             assembly.retire();
         }
         Context c(create, input, layoutDesc);
-        const auto expected = [&](const char* id) {
-            assert(c.device->lastOriginalResourceRegistrationDiagnostic() == id);
-        };
-        assert(!c.publish());
-        expected("RHI-ARTIFACT-CREATION-UNINITIALIZED");
+        {
+            auto failure = c.publish();
+            assert(!failure);
+            assert(failure.status().diagnosticIdView() == "RHI-ARTIFACT-CREATION-UNINITIALIZED");
+        }
         Promises::holdScopes();
         assert(!Owner::initialize(c.receipt));
         Promises::restoreScopes();
         Promises::waitHeldScopes();
-        assert(!c.publish());
-        expected("RHI-ARTIFACT-CREATION-PENDING");
+        {
+            auto failure = c.publish();
+            assert(!failure);
+            assert(failure.status().diagnosticIdView() == "RHI-ARTIFACT-CREATION-PENDING");
+        }
         Promises::releaseScopes();
         wait(c.receipt);
         assert(!c.receipt->validate());
         auto genuine = c.receipt;
         c.receipt = std::shared_ptr<Owner>(c.quotas[3], genuine.get());
-        assert(!c.publish());
-        expected("RHI-ORIGINAL-COMPUTE-CREATION-OWNER");
+        {
+            auto failure = c.publish();
+            assert(!failure);
+            assert(failure.status().diagnosticIdView() == "RHI-ORIGINAL-COMPUTE-CREATION-OWNER");
+        }
         c.receipt = genuine;
         genuine.reset();
-        assert(
-            !c.device->createOriginalArtifactComputePipeline({}, {1u, true, bytes}, c.quotas[6]));
-        expected("RHI-ORIGINAL-COMPUTE-CREATION-OWNER");
-        assert(!c.device->createOriginalComputePipeline(c.receipt->definition(), c.layout));
-        expected("RHI-ACCEPTED-COMPUTE-FACTORY-CREATION-MISSING");
-        assert(!c.device->createOriginalArtifactComputePipeline(
-            c.receipt, {1u, true, bytes}, c.quotas[4]));
-        expected("RHI-ACCEPTED-COMPUTE-FACTORY-QUOTA-DOMAIN");
+        {
+            auto failure =
+                c.device->createOriginalArtifactComputePipeline({}, {1u, true, bytes}, c.quotas[6]);
+            assert(!failure);
+            assert(failure.status().diagnosticIdView() == "RHI-ORIGINAL-COMPUTE-CREATION-OWNER");
+        }
+        {
+            auto failure =
+                c.device->createOriginalComputePipeline(c.receipt->definition(), c.layout);
+            assert(!failure);
+            assert(failure.status().diagnosticIdView()
+                == "RHI-ACCEPTED-COMPUTE-FACTORY-CREATION-MISSING");
+        }
+        {
+            auto failure = c.device->createOriginalArtifactComputePipeline(
+                c.receipt, {1u, true, bytes}, c.quotas[4]);
+            assert(!failure);
+            assert(
+                failure.status().diagnosticIdView() == "RHI-ACCEPTED-COMPUTE-FACTORY-QUOTA-DOMAIN");
+        }
         auto foreign = create();
         assert(foreign);
         auto lifetime = core::makeShared<core::CpuMemoryQuota>(bytes),
              metadata = core::makeShared<core::CpuMemoryQuota>(bytes);
-        assert(!foreign->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, lifetime));
+        assert(foreign->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, lifetime).ok());
         rhi::OriginalResourceRegistrationBudget b;
         b.contractVersion = 5u;
         b.prototypeOptIn = true;
@@ -351,11 +392,14 @@ public:
         b.maxComputePipelines = 1u;
         b.maxRetainedOwners = 11u;
         b.maxCpuMetadataBytes = bytes;
-        assert(!foreign->prepareOriginalResourceRegistration(b, metadata));
-        assert(!foreign->createOriginalArtifactComputePipeline(
-            c.receipt, {1u, true, bytes}, c.quotas[6]));
-        assert(foreign->lastOriginalResourceRegistrationDiagnostic()
-            == "RHI-ORIGINAL-REGISTRATION-FOREIGN-DEVICE");
+        assert(foreign->prepareOriginalResourceRegistration(b, metadata).ok());
+        {
+            auto failure = foreign->createOriginalArtifactComputePipeline(
+                c.receipt, {1u, true, bytes}, c.quotas[6]);
+            assert(!failure);
+            assert(
+                failure.status().diagnosticIdView() == "RHI-ORIGINAL-REGISTRATION-FOREIGN-DEVICE");
+        }
         foreign.reset();
         assert(!metadata->liveBytes() && !lifetime->liveBytes());
         // Backend-private callers must also match the exact accepted definition.
@@ -407,14 +451,27 @@ public:
             assert(!c.receipt->validate());
             assert(factory());
         }
-        OriginalDescriptorBufferBindingFixture::verifyCaptures(factory, "compute");
+        const std::array limitPublicationBytes{c.quotas[1]->liveBytes(), c.quotas[6]->liveBytes()};
+        OriginalDescriptorBufferBindingFixture::verifyCaptures(
+            factory,
+            [&] {
+                assert(c.quotas[1]->liveBytes() == limitPublicationBytes[0]
+                    && c.quotas[6]->liveBytes() == limitPublicationBytes[1]);
+                return;
+            },
+            "compute");
         auto* previous = std::pmr::set_default_resource(std::pmr::null_memory_resource());
-        auto pipeline = factory();
+        auto pipelineResult = factory();
+        if (!pipelineResult)
+            std::fprintf(
+                stderr, "pipeline publication failed %s\n", pipelineResult.status().diagnosticId());
+        assert(pipelineResult);
+        auto pipeline = std::move(pipelineResult).takeValue();
         std::pmr::set_default_resource(previous);
         if (!pipeline)
             std::fprintf(stderr,
                 "accepted compute publish failed %s\n",
-                c.device->lastOriginalResourceRegistrationDiagnostic().data());
+                pipelineResult.status().diagnosticId());
         assert(pipeline);
         assert(!pipeline->originalArtifactComputeDiagnostic()
             && !c.device->validateOriginalResourceRegistration(*pipeline));
@@ -470,23 +527,34 @@ public:
             auto result = capacity.publish();
             assert(bool(result) == (count == 11u));
             if (!result)
-                assert(capacity.device->lastOriginalResourceRegistrationDiagnostic()
+                assert(result.status().diagnosticIdView()
                     == "RHI-ORIGINAL-REGISTRATION-OWNER-CAPACITY");
-            result.reset();
+            if (result) {
+                auto owner = std::move(result).takeValue();
+            }
             capacity.retire();
         }
         {
             Context older(create, input, layoutDesc, 11u, 4u);
             older.ready();
-            assert(!older.publish());
-            assert(older.device->lastOriginalResourceRegistrationDiagnostic()
-                == "RHI-ACCEPTED-COMPUTE-FACTORY-REGISTRY-VERSION");
+            {
+                auto failure = older.publish();
+                assert(!failure);
+                assert(failure.status().diagnosticIdView()
+                    == "RHI-ACCEPTED-COMPUTE-FACTORY-REGISTRY-VERSION");
+            }
             older.retire();
         }
         {
             Context newer(create, input, layoutDesc, 11u, 6u);
             newer.ready();
-            auto pipeline = newer.publish();
+            auto pipelineResult = newer.publish();
+            if (!pipelineResult)
+                std::fprintf(stderr,
+                    "pipeline publication failed %s\n",
+                    pipelineResult.status().diagnosticId());
+            assert(pipelineResult);
+            auto pipeline = std::move(pipelineResult).takeValue();
             assert(pipeline && !pipeline->originalArtifactComputeDiagnostic());
             pipeline.reset();
             newer.retire();
@@ -540,9 +608,8 @@ public:
         });
         // clang-format on
         loss_->ready();
-        const char* publicationDiagnostic = nullptr;
-        lossPipeline_ = rhi::OriginalRegisteredPipeline::shareAcceptedOriginal(
-            loss_->publish(), publicationDiagnostic);
+        lossPipeline_ =
+            rhi::OriginalRegisteredPipeline::shareAcceptedOriginal(loss_->publish()).takeValue();
         assert(lossPipeline_);
         OriginalCommandPipelineSourceFixture::retainForLoss(
             lossPipeline_, *loss_->device, loss_->quotas[2]);
@@ -577,9 +644,11 @@ public:
         assert(loss_ && lossPipeline_ && rhi_webgpu::webGpuNativeDeviceLost());
         assert(std::string_view(lossPipeline_->originalArtifactComputeDiagnostic())
             == "RHI-ARTIFACT-CREATION-DEVICE-LOST");
-        assert(!loss_->publish()
-            && loss_->device->lastOriginalResourceRegistrationDiagnostic()
-                == "RHI-ARTIFACT-CREATION-DEVICE-LOST");
+        {
+            auto failure = loss_->publish();
+            assert(!failure);
+            assert(failure.status().diagnosticIdView() == "RHI-DEVICE-LOST");
+        }
         OriginalDescriptorBufferBindingFixture::verifyLoss(lossPipeline_);
         OriginalCommandPipelineSourceFixture::verifyLoss<rhi::ComputePipeline>();
         lossPipeline_.reset();

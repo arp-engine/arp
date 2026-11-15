@@ -1,7 +1,8 @@
 #pragma once
 
 #include "core/memory/cpu_allocator.h"
-#include "rhi/frontend/memory_allocator_backing.h"
+#include "rhi/frontend/memory/allocation_lifetime.h"
+#include "rhi/frontend/memory/memory_allocator_backing.h"
 #include "rhi/gpu_resources.h"
 
 #include <cstdint>

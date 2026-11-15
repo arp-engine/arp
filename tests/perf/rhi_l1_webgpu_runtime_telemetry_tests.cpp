@@ -1,5 +1,5 @@
 #include "core/memory/cpu_allocator.h"
-#include "rhi/frontend/webgpu_runtime_telemetry.h"
+#include "rhi/frontend/diagnostics/webgpu_runtime_telemetry.h"
 #include "rhi/semantics/webgpu_canvas_lifecycle_bridge.h"
 
 #include <cassert>

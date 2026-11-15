@@ -1,19 +1,19 @@
 #include "core/memory/cpu_allocator.h"
 #include "fixtures/reflection_codegen_inheritance_fixture.h"
-#include "scriptvm/runtime/module_registration.h"
+#include "script/runtime/module_registration.h"
 
 #include <cassert>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
 
-namespace arp::scriptvm {
+namespace arp::script {
 class ModuleRegistration;
 }
 
 namespace arp::reflection::generated {
 void register_reflection_codegen_inheritance_reflection();
-bool register_reflection_codegen_inheritance_reflection(arp::scriptvm::ModuleRegistration*);
+bool register_reflection_codegen_inheritance_reflection(arp::script::ModuleRegistration*);
 } // namespace arp::reflection::generated
 
 namespace {
@@ -90,7 +90,7 @@ int main()
     const auto* callback = identity->get_field("add_int").cast<function>().identity();
     RegistrationTransaction reuse("generated-inheritance-reuse");
     reuse.requireDeclaredContracts();
-    arp::scriptvm::ModuleRegistration module("reflection_codegen_inheritance");
+    arp::script::ModuleRegistration module("reflection_codegen_inheritance");
     {
         RegistrationScope scope(reuse);
         assert(generated::register_reflection_codegen_inheritance_reflection(&module));

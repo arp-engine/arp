@@ -12,6 +12,18 @@ parser.add_argument("--build-dir", required=True)
 args = parser.parse_args()
 
 
+def custom_commands(source):
+    # A COMMAND argument list can span lines. Stop at the next command or
+    # custom-command keyword so flags in DEPENDS cannot satisfy this check.
+    boundary = (r'^[ \t]*(?:COMMAND|DEPENDS|BYPRODUCTS|MAIN_DEPENDENCY|'
+                r'WORKING_DIRECTORY|COMMENT|VERBATIM|APPEND|USES_TERMINAL|'
+                r'COMMAND_EXPAND_LISTS|JOB_POOL|JOB_SERVER_AWARE|DEPFILE|'
+                r'IMPLICIT_DEPENDS|CODEGEN|DEPENDS_EXPLICIT_ONLY)\b|^[ \t]*\)')
+    for block in re.split(r'(?m)(?=^[ \t]*COMMAND[ \t]+)', source)[1:]:
+        yield re.split(boundary, block.lstrip()[len('COMMAND'):], maxsplit=1,
+                       flags=re.MULTILINE)[0]
+
+
 class ShaderBuildTests(unittest.TestCase):
     def ninja(self, operation, target):
         return subprocess.check_output([args.ninja, "-C", args.build_dir, "-t", operation, target],
@@ -20,11 +32,23 @@ class ShaderBuildTests(unittest.TestCase):
     def test_every_direct_cmake_compiler_uses_the_shared_explicit_profile(self):
         count = 0
         for path in [ROOT / "CMakeLists.txt", *(ROOT / "cmake").rglob("*.cmake")]:
-            for line in path.read_text(encoding="utf-8").splitlines():
-                if re.search(r'^\s*COMMAND .*?/scripts/compile_shaders\.py"', line):
-                    self.assertIn("${ARP_SHADER_TOOL_INPUT_ARGS}", line, str(path))
+            for command in custom_commands(path.read_text(encoding="utf-8")):
+                if re.search(r'/scripts/compile_shaders\.py"', command):
+                    self.assertIn("${ARP_SHADER_TOOL_INPUT_ARGS}", command, str(path))
                     count += 1
         self.assertGreater(count, 70)
+
+    def test_multiline_command_flags_do_not_leak_between_argument_lists(self):
+        commands = list(custom_commands('''add_custom_command(OUTPUT output
+            COMMAND python "root/scripts/compile_shaders.py"
+                ${ARP_SHADER_TOOL_INPUT_ARGS} --module example
+            COMMAND python "root/scripts/compile_shaders.py"
+            DEPENDS ${ARP_SHADER_TOOL_INPUT_ARGS}
+            VERBATIM)
+        '''))
+        self.assertEqual(len(commands), 2)
+        self.assertIn("${ARP_SHADER_TOOL_INPUT_ARGS}", commands[0])
+        self.assertNotIn("${ARP_SHADER_TOOL_INPUT_ARGS}", commands[1])
 
     def test_real_native_primary_bindless_and_es100_commands_select_file_service(self):
         for target in ("arp_compile_shaders", "arp_bindless_matrix_memory_fixture",

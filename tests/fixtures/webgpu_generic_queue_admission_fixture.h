@@ -19,11 +19,28 @@ class WebGpuGenericQueueAdmissionFixture final {
         std::uint32_t commandCount() const override { return 1u; }
     };
 
+    // Host-controlled test input only. A rejected queue submission must neither
+    // read this as native completion nor change it; it proves no GPU execution.
+    class HostFence final : public rhi::GpuFence {
+    public:
+        void signal() override { signaled_ = true; }
+
+        bool isSignaled() const override { return signaled_; }
+
+        void wait() override { assert(signaled_); }
+
+        void reset() override { signaled_ = false; }
+
+    private:
+        bool signaled_ = false;
+    };
+
 public:
     static void verifyActual(rhi::GpuDevice& device)
     {
         using namespace rhi_webgpu;
-        auto encoder = device.createCommandEncoder({"unprepared generic queue admission"});
+        auto encoder =
+            device.createCommandEncoder({"unprepared generic queue admission"}).takeValue();
         assert(encoder);
         UnpreparedCommand commands;
         const auto limits = webGpuNativeDeviceLimits();
@@ -34,12 +51,16 @@ public:
             limits.uniformBufferOffsetAlignment,
             limits.maxUniformBufferBindingSize,
             limits.uniformBufferOffsetAlignment,
-            1u,
             nativeStats,
             false,
             diagnostic);
-        auto fence = device.createFence();
-        assert(native && fence && !fence->isSignaled());
+        const auto unsupportedFence = device.createFence();
+        assert(!unsupportedFence
+            && unsupportedFence.status().diagnosticIdView()
+                == "RHI-WEBGPU-PUBLIC-FENCE-RESOURCE-GRAPH-UNAVAILABLE");
+        HostFence hostFence;
+        auto* fence = &hostFence;
+        assert(native && !fence->isSignaled());
         WebGpuPublicTransitionAdmissionFixture publicTransitions(device);
         BorrowedTextureReadbackRetirementFixture borrowedReadback(device);
         const auto before = inspectWebGpuRhiNativeCommandStats(device);
@@ -96,36 +117,37 @@ public:
                     }
             // clang-format on
         });
-        const auto assertPublicRecordingRejected = [&] {
-            const auto result = encoder->lastValidation();
-            assert(!result.success
-                && result.status == rhi::CommandValidationStatus::DiagnosticFailure);
-            assert(result.diagnostics == webGpuGenericRecordingUsageDiagnostic
-                && !result.recordedCommandCount);
+        const auto assertPublicRecordingRejected = [&](const rhi::Status& status) {
+            assert(!status && status.diagnosticIdView() == webGpuGenericRecordingUsageDiagnostic);
+            assert(!encoder->recordedCommandCount());
         };
-        encoder->pushDebugGroup("unprepared public debug group");
-        assertPublicRecordingRejected();
-        encoder->popDebugGroup();
-        assertPublicRecordingRejected();
-        encoder->insertDebugMarker("unprepared public debug marker");
-        assertPublicRecordingRejected();
-        assert(!encoder->finish());
-        assert(encoder->lastValidation().diagnostics == webGpuGenericRecordingUsageDiagnostic);
+        assertPublicRecordingRejected(encoder->pushDebugGroup("unprepared public debug group"));
+        assertPublicRecordingRejected(encoder->popDebugGroup());
+        assertPublicRecordingRejected(encoder->insertDebugMarker("unprepared public debug marker"));
+        const auto finished = encoder->finish();
+        assert(!finished);
+        assertPublicRecordingRejected(finished.status());
         publicTransitions.verify();
         borrowedReadback.verify();
         WebGpuGenericRecordingAdmissionFixture::verifyEntries(*native);
-        const auto assertRejected = [&](const rhi::QueueSubmitResult& result) {
-            assert(!result.success && !result.hasAcceptedWork());
-            assert(result.diagnostics == webGpuGenericCompletionResourceGraphDiagnostic);
-            assert(result.submittedCommandCount == commands.commandCount());
+        const auto assertRejected = [&](const rhi::SubmitResult& result,
+                                        std::string_view expectedDiagnostic,
+                                        std::uint32_t expectedCount) {
+            assert(!result.success && !result.accepted());
+            assert(result.diagnostics == expectedDiagnostic);
+            assert(result.submittedCommandCount == expectedCount);
         };
-        assertRejected(device.queue().submit(commands, fence.get()));
+        constexpr std::string_view fenceUnavailable =
+            "RHI-WEBGPU-PUBLIC-FENCE-RESOURCE-GRAPH-UNAVAILABLE";
+        assertRejected(device.queue().submit(commands, fence), fenceUnavailable, 0u);
         assert(!fence->isSignaled());
         fence->signal();
         assert(fence->isSignaled());
-        assertRejected(device.queue().submit(commands, fence.get()));
+        assertRejected(device.queue().submit(commands, fence), fenceUnavailable, 0u);
         assert(fence->isSignaled());
-        assertRejected(device.queue().submit(commands));
+        assertRejected(device.queue().submit(commands),
+            webGpuGenericCompletionResourceGraphDiagnostic,
+            commands.commandCount());
         const auto allocations = core::defaultCpuAllocator().stats().allocationCount;
         assert(!native->submit(diagnostic));
         assert(diagnostic == webGpuGenericCompletionResourceGraphDiagnostic);
@@ -151,8 +173,7 @@ public:
             !nativeStats->nativeCommandRecordCount && !nativeStats->nativeCommandBufferCreateCount);
         auto* extension = static_cast<rhi::BindlessCrossExtension*>(
             device.queryInterface(rhi::kExtensionBindlessCross));
-        assert(extension && !extension->capabilities().executablePayload);
-        assert(extension->capabilities().execution == rhi::BindlessExecution::DiagnosticFailure);
+        assert(!extension);
         std::puts("BINDLESS_RHI_GENERIC_QUEUE_ADMISSION_OK 0 0 0 0");
         std::puts("BINDLESS_RHI_GENERIC_RECORDING_ADMISSION_OK 47 0 0");
     }

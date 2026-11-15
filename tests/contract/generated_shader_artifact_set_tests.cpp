@@ -8,8 +8,8 @@
 #include "resource/resource_graph_executor.h"
 #include "resource/shader_artifact_resource.h"
 #include "rhi/backends/null/null_backend.h"
-#include "rhi/frontend/pipeline_definition_identity.h"
-#include "rhi/frontend/pipeline_state_copy.h"
+#include "rhi/frontend/pipeline/pipeline_definition_identity.h"
+#include "rhi/frontend/pipeline/pipeline_state_copy.h"
 #include "tests/fixtures/pipeline_cache_lifecycle_checks.h"
 
 #include <cassert>
@@ -248,8 +248,10 @@ void verifyPackage(const core::SharedPtr<const shader::GeneratedShaderArtifactSe
     assert(rhi::validateGeneratedShaderPackageInput(portable).success);
 
     auto device = rhi::createNullDevice();
-    auto layout = device->createPipelineLayout(
-        rhi::buildPipelineLayoutDescFromShaderReflection(package.reflection));
+    auto layout = device
+                      ->createPipelineLayout(
+                          rhi::buildPipelineLayoutDescFromShaderReflection(package.reflection))
+                      .takeValue();
     assert(layout);
     rhi::RenderPipelineDesc desc;
     desc.label = "Generated input Null validation smoke";
@@ -261,7 +263,7 @@ void verifyPackage(const core::SharedPtr<const shader::GeneratedShaderArtifactSe
     desc.viewport = {0, 0, 64, 64, 0, 1};
     desc.scissor = {0, 0, 64, 64};
     const auto ownersBefore = owner.use_count();
-    auto pipeline = device->createRenderPipeline(desc);
+    auto pipeline = device->createRenderPipeline(desc).takeValue();
     if (!pipeline) {
         const auto report = device->validateRenderPipeline(desc);
         std::fprintf(stderr, "Null generated input: %s\n", report.diagnostics.c_str());
@@ -283,12 +285,12 @@ void verifyPackage(const core::SharedPtr<const shader::GeneratedShaderArtifactSe
     }
     {
         rhi::PipelineCache cache(*device);
-        auto first = cache.acquireRenderPipelineLease(desc);
+        auto first = cache.acquireRenderPipelineLease(desc).takeValue();
         assert(first);
-        auto secondLayout = device->createPipelineLayout(layout->desc());
+        auto secondLayout = device->createPipelineLayout(layout->desc()).takeValue();
         auto equivalent = desc;
         equivalent.layout = secondLayout.get();
-        auto second = cache.acquireRenderPipelineLease(equivalent);
+        auto second = cache.acquireRenderPipelineLease(equivalent).takeValue();
         assert(second.get() == first.get() && cache.renderPipelineMissCount() == 1
             && cache.renderPipelineHitCount() == 1);
         auto unhydrated = rhi::ShaderPackageStateCopy::copy(package);
@@ -301,7 +303,7 @@ void verifyPackage(const core::SharedPtr<const shader::GeneratedShaderArtifactSe
         collision.label += "/distinct";
         assert(rhi::stableShaderPackageHash(collision) == rhi::stableShaderPackageHash(package));
         equivalent.shaderPackage = &collision;
-        auto distinct = cache.acquireRenderPipelineLease(equivalent);
+        auto distinct = cache.acquireRenderPipelineLease(equivalent).takeValue();
         assert(distinct && distinct.get() != first.get());
         cache.evictStale(100, 1);
         assert(cache.renderPipelineMissCount() == 2 && first->validationReport().success);
@@ -315,7 +317,7 @@ void verifyPackage(const core::SharedPtr<const shader::GeneratedShaderArtifactSe
         rhi::PipelineCache bounded(*device);
         assert(
             bounded.configureBudget({rhi::semantics::kCacheBudgetContractVersion, "LeasedPSO", 2}));
-        auto first = bounded.acquireRenderPipelineLease(desc);
+        auto first = bounded.acquireRenderPipelineLease(desc).takeValue();
         assert(first && bounded.entryCount() == 2);
         auto changed = desc;
         changed.label += "/another-definition";
@@ -324,7 +326,7 @@ void verifyPackage(const core::SharedPtr<const shader::GeneratedShaderArtifactSe
         first.reset();
         bounded.evictStale(100, 1);
         assert(bounded.entryCount() == 0);
-        auto retry = bounded.acquireRenderPipelineLease(changed);
+        auto retry = bounded.acquireRenderPipelineLease(changed).takeValue();
         assert(retry && bounded.renderPipelineMissCount() == 2);
         auto invalid = desc;
         invalid.layout = nullptr;

@@ -1,5 +1,5 @@
 #pragma once
-#include "rhi/frontend/command_usage.h"
+#include "rhi/frontend/command/command_usage.h"
 #include "rhi/semantics/command_lowering.h"
 
 namespace arp::test {

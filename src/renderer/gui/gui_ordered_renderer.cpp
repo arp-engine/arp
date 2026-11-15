@@ -4,7 +4,7 @@
 #include "core/math/quad_geometry.h"
 #include "renderer/gui/gui_ordered_unified_contract.h"
 #include "renderer/ui/ui_atlas_runtime.h"
-#include "rhi/frontend/descriptor_set_validation.h"
+#include "rhi/frontend/descriptor/descriptor_set_validation.h"
 
 namespace arp::renderer {
 struct GuiOrderedRenderer::State {
@@ -27,6 +27,7 @@ struct GuiOrderedRenderer::State {
     };
 
     GuiOrderedRendererDesc desc;
+    GuiDrawPlan drawPlan;
     std::shared_ptr<rhi::GpuBuffer> corners;
     core::pmr::Vector<std::shared_ptr<Texture>> textures{&core::defaultCpuMemoryResource()};
     core::pmr::Vector<std::shared_ptr<Slot>> slots{&core::defaultCpuMemoryResource()};
@@ -42,9 +43,12 @@ try {
     const char* id = d.execution->diagnostic(device_);
     if (!id)
         id = d.execution->metadataQuotaDiagnostic(d.quota);
-    const auto* p = id ? nullptr : d.execution->pipelineDefinition(*d.pipeline, id);
-    if (!p)
-        return {false, id ? id : "GUI-ORDERED-PIPELINE-OWNER"};
+    if (id)
+        return {false, id};
+    const auto definition = d.execution->pipelineDefinition(*d.pipeline);
+    if (!definition)
+        return {false, definition.status().diagnosticId()};
+    const auto* p = definition.value();
     if (d.shaderSourceSha256.size() != 64
         || d.pipeline->shaderReflection().sourceSha256 != d.shaderSourceSha256)
         return {false, "GUI-ORDERED-SOURCE-IDENTITY"};
@@ -87,20 +91,22 @@ try {
     core::CpuMemoryQuotaScope scope(d.quota);
     auto state = core::makeShared<State>();
     state->desc = d;
+    state->drawPlan.commands.reserve(d.maxCommands);
     state->textures.reserve(d.maxTextures);
     state->slots.reserve(d.frameSlots);
-    state->corners = core::shareUnique(device_.createBuffer({"GuiOrderedCorners",
+    auto corners = device_.createBuffer({"GuiOrderedCorners",
         sizeof(core::QuadTriangleTopology::corners),
         rhi::ResourceUsage::VertexBuffer | rhi::ResourceUsage::CopyDst,
         rhi::MemoryUsage::CpuToGpu,
-        rhi::ResourceState::ShaderRead}));
-    if (!state->corners)
-        return {false, "GUI-ORDERED-CORNER-BUFFER"};
+        rhi::ResourceState::ShaderRead});
+    if (!corners)
+        return {false, corners.status().diagnosticId()};
+    state->corners = core::shareUnique(std::move(corners).takeValue());
     const auto written = device_.writeBuffer(*state->corners,
         core::QuadTriangleTopology::corners.data(),
         sizeof(core::QuadTriangleTopology::corners));
-    if (!written.success)
-        return {false, written.diagnostics};
+    if (!written.ok())
+        return {false, written.diagnosticId()};
     for (std::uint32_t i = 0; i < d.frameSlots; ++i) {
         auto slot = core::makeShared<State::Slot>();
         slot->draws.reserve(d.maxCommands);
@@ -145,25 +151,33 @@ try {
     core::CpuMemoryQuotaScope scope(state.desc.quota);
     auto texture = core::makeShared<State::Texture>();
     texture->source = d;
-    texture->view = device_.createTextureView(*d.texture,
+    auto view = device_.createTextureView(*d.texture,
         {d.resourceId,
             rhi::TextureFormat::Rgba8Unorm,
             rhi::TextureUsage::Sampled,
             rhi::TextureViewDimension::Texture2D});
+    if (!view)
+        return {false, view.status().diagnosticId()};
+    texture->view = std::move(view).takeValue();
     rhi::SamplerDesc sampler;
     sampler.label = d.resourceId;
     sampler.minFilter = sampler.magFilter = rhi::SamplerFilter::Nearest;
     if (!d.unifiedFonts.empty())
         sampler.minFilter = sampler.magFilter = rhi::SamplerFilter::Linear;
     sampler.mipFilter = rhi::SamplerMipFilter::None;
-    texture->sampler = device_.createSampler(sampler);
-    texture->arena = device_.createDescriptorArena({d.resourceId, 1, 2});
-    if (!texture->view || !texture->sampler || !texture->arena)
-        return {false, "GUI-ORDERED-TEXTURE-BINDING"};
-    texture->set = texture->arena->allocateDescriptorSet(
+    auto textureSamplerCreation = device_.createSampler(sampler);
+    if (!textureSamplerCreation)
+        return {false, textureSamplerCreation.status().diagnosticId()};
+    texture->sampler = std::move(textureSamplerCreation).takeValue();
+    auto arena = device_.createDescriptorArena({d.resourceId, 1, 2});
+    if (!arena)
+        return {false, arena.status().diagnosticId()};
+    texture->arena = std::move(arena).takeValue();
+    auto set = texture->arena->allocateDescriptorSet(
         {"GuiBitmapSet", state.desc.pipeline->layout()->desc().descriptorLayouts[0]});
-    if (!texture->set)
-        return {false, "GUI-ORDERED-TEXTURE-BINDING"};
+    if (!set)
+        return {false, set.status().diagnosticId()};
+    texture->set = std::move(set).takeValue();
     auto result = texture->set->write({0,
         rhi::DescriptorType::SampledTexture,
         texture->view->id(),
@@ -194,22 +208,25 @@ try {
         return {false, "GUI-ORDERED-UNIFIED-ATLAS-CONTRACT"};
     const auto& image = atlas.atlas();
     core::CpuMemoryQuotaScope scope(state_->desc.quota);
-    auto texture = core::shareUnique(device_.createTexture({image.resourceId,
+    auto creation = device_.createTexture({image.resourceId,
         {image.extent.width, image.extent.height, 1},
         rhi::TextureFormat::Rgba8Unorm,
         rhi::TextureUsage::Sampled | rhi::TextureUsage::CopyDst,
         rhi::MemoryUsage::GpuOnly,
-        rhi::ResourceState::ShaderRead}));
-    if (!texture)
-        return {false, "GUI-ORDERED-UNIFIED-TEXTURE"};
+        rhi::ResourceState::ShaderRead});
+    if (!creation)
+        return {false, creation.status().diagnosticId()};
+    auto texture = core::shareUnique(std::move(creation).takeValue());
     rhi::semantics::ClientTextureUpload upload;
     upload.contractVersion = 1;
     upload.extent = {image.extent.width, image.extent.height, 1};
     upload.bytesPerRow = image.extent.width * 4;
     upload.bytes = image.rgba8;
     auto result = state_->desc.execution->uploadTexture(*texture, upload);
-    if (!result.success)
-        return {false, result.diagnostics};
+    if (!result.ok())
+        return {false,
+            arp::core::pmr::String(
+                result.status().diagnosticIdView(), &arp::core::defaultCpuMemoryResource())};
     GuiOrderedTextureDesc desc;
     desc.resourceId = image.resourceId;
     desc.texture = std::move(texture);
@@ -247,7 +264,9 @@ try {
         upload.bytesPerRow = image.extent.width * 4;
         upload.bytes = image.rgba8;
         const auto result = state_->desc.execution->uploadTexture(*source.texture, upload);
-        return {result.success, result.diagnostics};
+        return {result.ok(),
+            arp::core::pmr::String(
+                result.status().diagnosticIdView(), &arp::core::defaultCpuMemoryResource())};
     }
     return {false, "GUI-ORDERED-TEXTURE-MISSING"};
 } catch (const std::bad_alloc&) {
@@ -263,22 +282,25 @@ try {
         return {false, id};
     core::CpuMemoryQuotaScope scope(state.desc.quota);
     const auto& image = font.atlas().get()->image();
-    auto texture = core::shareUnique(device_.createTexture({font.atlas().id(),
+    auto creation = device_.createTexture({font.atlas().id(),
         {image.width, image.height, 1},
         rhi::TextureFormat::Rgba8Unorm,
         rhi::TextureUsage::Sampled | rhi::TextureUsage::CopyDst,
         rhi::MemoryUsage::GpuOnly,
-        rhi::ResourceState::ShaderRead}));
-    if (!texture)
-        return {false, "GUI-ORDERED-BITMAP-FONT-TEXTURE"};
+        rhi::ResourceState::ShaderRead});
+    if (!creation)
+        return {false, creation.status().diagnosticId()};
+    auto texture = core::shareUnique(std::move(creation).takeValue());
     rhi::semantics::ClientTextureUpload upload;
     upload.contractVersion = 1;
     upload.extent = {image.width, image.height, 1};
     upload.bytesPerRow = image.width * 4;
     upload.bytes = image.rgba8;
     const auto result = state.desc.execution->uploadTexture(*texture, upload);
-    if (!result.success)
-        return {false, result.diagnostics};
+    if (!result.ok())
+        return {false,
+            arp::core::pmr::String(
+                result.status().diagnosticIdView(), &arp::core::defaultCpuMemoryResource())};
     return registerTexture({font.atlas().id(),
         std::move(texture),
         GuiSampleAlpha::Straight,
@@ -327,13 +349,14 @@ try {
     auto& state = *state_;
     if (commands.empty() || commands.size() > state.desc.maxCommands)
         return {false, "GUI-ORDERED-COMMAND-CAPACITY"};
-    const auto& targetDesc = graph.texture(target).desc();
+    const auto& targetDesc = graph.textureDesc(target);
     const rhi::Extent2D extent{targetDesc.extent.width, targetDesc.extent.height};
     if (targetDesc.format != rhi::TextureFormat::Rgba8Unorm || !extent.width || !extent.height)
         return {false, "GUI-ORDERED-TARGET"};
     core::CpuMemoryQuotaScope scope(state.desc.quota);
     // The original lowerer is authoritative for text/image binding and push ABI.
-    const auto plan = buildGuiDrawPlan(commands, extent, state.desc.coordinates);
+    updateGuiDrawPlan(commands, extent, state.desc.coordinates, state.drawPlan);
+    const auto& plan = state.drawPlan;
     if (!plan.success)
         return {false, core::pmr::String(plan.diagnostics, &core::defaultCpuMemoryResource())};
     auto slot = state.slots[frame % state.slots.size()];
@@ -443,25 +466,25 @@ try {
                 graph.importTextureRef(texture->source.texture), rhi::ResourceState::ShaderRead);
     auto pipeline = state.desc.pipeline;
     auto corners = state.corners;
-    pass.executeRenderPass([slot, pipeline, corners, extent](
-                               render_graph::RenderPassContext& context) {
-        auto& encoder = context.renderPass();
-        core::requireSuccessfulResult(encoder.setPipeline(*pipeline), "GUI-ORDERED-PIPELINE");
-        core::requireSuccessfulResult(
-            encoder.setViewport({0, 0, float(extent.width), float(extent.height), 0, 1}),
-            "GUI-ORDERED-VIEWPORT");
-        core::requireSuccessfulResult(encoder.bindVertexBuffer(0, *corners), "GUI-ORDERED-CORNERS");
-        for (const auto& draw : slot->draws) {
-            core::requireSuccessfulResult(encoder.setScissor(draw.clip), "GUI-ORDERED-CLIP");
-            core::requireSuccessfulResult(
-                encoder.bindDescriptorSet(0, *draw.texture->set), "GUI-ORDERED-DESCRIPTORS");
-            core::requireSuccessfulResult(
-                encoder.pushConstants(rhi::ShaderStage::Vertex, 0, sizeof(draw.push), &draw.push),
-                "GUI-ORDERED-PUSH");
-            core::requireSuccessfulResult(
-                encoder.draw(core::QuadTriangleTopology::vertexCount, 1, 0, 0), "GUI-ORDERED-DRAW");
-        }
-    });
+    pass.executeRenderPass(
+        [slot, pipeline, corners, extent](render_graph::RenderPassContext& context) {
+            auto& encoder = context.renderPass();
+            (encoder.setPipeline(*pipeline)).status().requireSuccess();
+            (encoder.setViewport({0, 0, float(extent.width), float(extent.height), 0, 1}))
+                .status()
+                .requireSuccess();
+            (encoder.bindVertexBuffer(0, *corners)).status().requireSuccess();
+            for (const auto& draw : slot->draws) {
+                (encoder.setScissor(draw.clip)).status().requireSuccess();
+                (encoder.bindDescriptorSet(0, *draw.texture->set)).status().requireSuccess();
+                (encoder.pushConstants(rhi::ShaderStage::Vertex, 0, sizeof(draw.push), &draw.push))
+                    .status()
+                    .requireSuccess();
+                (encoder.draw(core::QuadTriangleTopology::vertexCount, 1, 0, 0))
+                    .status()
+                    .requireSuccess();
+            }
+        });
     return {true, {}};
 } catch (const std::bad_alloc&) {
     return {false, "GUI-ORDERED-CPU-ALLOCATION"};

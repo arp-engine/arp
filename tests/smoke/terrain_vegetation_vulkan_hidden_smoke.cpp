@@ -1,5 +1,6 @@
 #include "platform/render_system.h"
 #include "rhi/backends/vulkan/vulkan_device.h"
+#include "rhi/frontend/memory/memory_shutdown_drain.h"
 #include "tests/fixtures/renderdoc_capture.h"
 #include "tests/fixtures/terrain_vegetation_gpu_upload.h"
 
@@ -42,7 +43,7 @@ int main()
     if (!submitted.success || !drained.completed()) {
         std::fprintf(stderr,
             "Vulkan submit/drain failed: %s / %s\n",
-            submitted.diagnostics.c_str(),
+            submitted.diagnostics.data(),
             drained.diagnosticId.c_str());
         if (drained.completed())
             (void)ticket.cancel();

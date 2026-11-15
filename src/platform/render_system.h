@@ -1,4 +1,5 @@
 #pragma once
+
 #include "core/api.h"
 #include "core/memory/cpu_allocator.h"
 #include "platform/render_backend_preference.h"
@@ -8,10 +9,12 @@
 #include "renderer/render_frame.h"
 #include "renderer/renderer_result.h"
 #include "renderer/rhi_draw_plan_bridge.h"
-#include "rhi/frontend/memory_direct_object_budget.h"
-#include "rhi/frontend/memory_shutdown_drain.h"
-#include "rhi/frontend/memory_upload_staging_budget.h"
+#include "rhi/frontend/diagnostics/telemetry_direct_objects.h"
+#include "rhi/frontend/memory/memory_direct_object_budget.h"
+#include "rhi/frontend/memory/memory_shutdown_drain.h"
+#include "rhi/frontend/memory/memory_upload_staging_budget.h"
 #include "rhi/gpu_common.h"
+#include "rhi/gpu_result.h"
 #include "rhi/gpu_swapchain.h"
 #include "rhi/semantics/render_output_observation.h"
 
@@ -26,11 +29,17 @@ struct MeshAsset;
 namespace arp::rhi {
 class GpuDevice;
 class OriginalOrderedGraphicsExecution;
+struct CommandEncoderDesc;
 } // namespace arp::rhi
 
 namespace arp::renderer::ui {
 struct GlyphAtlasUploadSchedule;
 }
+
+namespace arp::render_graph {
+class FrameGraph;
+class CompiledFrameGraph;
+} // namespace arp::render_graph
 
 namespace arp::renderer {
 using MeshAsset = assets::MeshAsset;
@@ -39,7 +48,6 @@ class MeshGpuBuffer;
 class RenderPipeline;
 struct GuiAtlasTextureDesc;
 struct GuiRendererDesc;
-struct SceneConstants;
 } // namespace arp::renderer
 
 namespace arp::platform {
@@ -68,6 +76,9 @@ struct RenderSystemDesc {
     std::pmr::string applicationName = "AnimeRenderPipeline";
     rhi::PresentationMode presentationMode = rhi::PresentationMode::Auto;
     const RenderSystemOrderedProfile* orderedGraphics = nullptr;
+    // Authored CPU metadata/count ceiling for ordinary backend-owned staging.
+    // Zero grants no ordinary pool allocation; unrelated profiles stay separate.
+    rhi::semantics::UploadStagingMetadataBudget uploadStagingMetadata;
 };
 
 struct RuntimeCapabilities {
@@ -236,11 +247,10 @@ struct RenderSystemSceneRuntimeCustomGraphFrameReport {
 
 class ARP_API RenderSystem {
 public:
-    static core::UniquePtr<RenderSystemOrderedGraphicsPath> createOrderedGraphicsPath(
+    static rhi::Result<core::UniquePtr<RenderSystemOrderedGraphicsPath>> createOrderedGraphicsPath(
         core::UniquePtr<rhi::GpuDevice>,
         std::shared_ptr<rhi::OriginalOrderedGraphicsExecution>,
-        const RenderSystemOrderedGraphicsDesc&,
-        const char*& diagnostic);
+        const RenderSystemOrderedGraphicsDesc&);
     RenderSystem();
     RenderSystem(const RenderSystem&) = delete;
     RenderSystem& operator=(const RenderSystem&) = delete;
@@ -301,9 +311,25 @@ public:
     rhi::semantics::ShutdownDrainReport drainGpuForShutdown(
         const rhi::semantics::ShutdownDrainRequest& request) const;
     rhi::AcquiredFrame acquireFrame();
-    renderer::RendererResult renderGraphFrame(
-        const rhi::AcquiredFrame& frame, const renderer::CustomRenderFrameWorkload& workload);
+    /// Ordinary graph execution consumes the caller's complete recording budget,
+    /// including callback commands and graph barriers. PreparedSubmit uses its
+    /// independently admitted plan; this descriptor grants no profile authority.
+    renderer::RendererResult renderGraphFrame(const rhi::AcquiredFrame& frame,
+        const renderer::CustomRenderFrameWorkload& workload,
+        const rhi::CommandEncoderDesc& recording);
     rhi::PresentResult presentFrame(const rhi::AcquiredFrame& frame);
+    // Execute an externally authored graph while retaining acceptance even
+    // when execute throws afterwards; reject/record failure discards the frame.
+    void executeFrameGraph(const rhi::AcquiredFrame& frame,
+        render_graph::FrameGraph& graph,
+        const render_graph::CompiledFrameGraph& compiled);
+    // ExternalGraphPresentationCompletion/1: forward the exact credential of
+    // the external graph using this acquired image. No wait or host signal.
+    rhi::PresentResult presentFrame(
+        const rhi::AcquiredFrame& frame, const rhi::FramePresentationCompletion& completion);
+    // Cancel an acquired frame before queue acceptance (e.g. pending inputs).
+    // Accepted work retains its credential and rejects this entry.
+    rhi::FrameDiscardResult discardFrame(const rhi::AcquiredFrame& frame);
     RenderSystemPreparedRendererFramePrepareReport prepareRendererFrame(
         const RenderSystemPreparedRendererFramePrepareDesc& desc);
     RenderSystemSceneRuntimeCustomGraphPrepareReport prepareSceneRuntimeCustomGraphFrame(
@@ -387,7 +413,8 @@ private:
         const std::pmr::string& applicationName,
         rhi::PresentationMode presentationMode,
         const rhi::semantics::UploadStagingBudgetV1* uploadStagingBudgetOverride,
-        const rhi::semantics::DirectObjectBudget* directObjectBudgetOverride);
+        const rhi::semantics::DirectObjectBudget* directObjectBudgetOverride,
+        const rhi::semantics::UploadStagingMetadataBudget* uploadStagingMetadata);
     friend RenderSystem createRenderSystem(const RenderSystemDesc& desc);
 };
 
@@ -396,7 +423,8 @@ RenderSystem createDefaultRenderSystem(WindowSystem& platform,
     const std::pmr::string& applicationName,
     rhi::PresentationMode presentationMode = rhi::PresentationMode::Auto,
     const rhi::semantics::UploadStagingBudgetV1* uploadStagingBudgetOverride = nullptr,
-    const rhi::semantics::DirectObjectBudget* directObjectBudgetOverride = nullptr);
+    const rhi::semantics::DirectObjectBudget* directObjectBudgetOverride = nullptr,
+    const rhi::semantics::UploadStagingMetadataBudget* uploadStagingMetadata = nullptr);
 
 RenderSystem createRenderSystem(const RenderSystemDesc& desc);
 

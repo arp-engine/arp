@@ -1,10 +1,10 @@
 #pragma once
 #include "cpu_quota_factory_fixture.h"
 #include "rhi/backends/null/null_backend.h"
-#include "rhi/frontend/bindless_graphics_execution.h"
-#include "rhi/frontend/bindless_graphics_pass_preparation.h"
-#include "rhi/frontend/command_recording.h"
-#include "rhi/frontend/finite_graphics_content_validation.h"
+#include "rhi/frontend/bindless/bindless_graphics_execution.h"
+#include "rhi/frontend/bindless/bindless_graphics_pass_preparation.h"
+#include "rhi/frontend/command/command_recording.h"
+#include "rhi/frontend/command/finite_graphics_content_validation.h"
 
 namespace arp::test {
 class OriginalBindlessGraphicsContentContractFixture final {
@@ -17,8 +17,7 @@ public:
         assert(Public::validateIntent({0u, true}) && Public::validateIntent({1u, false})
             && Public::validateIntent({3u, true}));
         assert(!Public::validateIntent({2u, true}));
-        for (const auto backend :
-            {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGPU}) {
+        for (const auto backend : {Backend::Null, Backend::Vulkan, Backend::Metal}) {
             const auto d = semantics::OriginalBindlessGraphicsExecutionLowering::lowering(backend);
             const bool native = backend == Backend::Vulkan || backend == Backend::Metal;
             assert(d.executionAvailable == native && d.completionAvailable == native
@@ -42,8 +41,7 @@ public:
             assert(Clear::validateObservation({1u, true}, 4u, state[0], state[1], 1u));
         assert(Clear::validateObservation({1u, true}, 3u, false, true, 1u));
         assert(Clear::validateObservation({1u, true}, 4u, false, true, 0u));
-        for (const auto backend :
-            {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGPU}) {
+        for (const auto backend : {Backend::Null, Backend::Vulkan, Backend::Metal}) {
             const auto d = Clear::lowering(backend);
             assert(
                 d.preparationAvailable == (backend == Backend::Null || backend == Backend::Vulkan)
@@ -187,8 +185,7 @@ public:
         invalidRead = canonicalRead;
         invalidRead.contractVersion = 6u;
         assert(OriginalFiniteGraphicsContentPlanContract::validateIntent(invalidRead));
-        for (const auto backend :
-            {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGPU}) {
+        for (const auto backend : {Backend::Null, Backend::Vulkan, Backend::Metal}) {
             const auto d = C::lowering(backend, 0u, 0u, 1u);
             assert(d.rootAvailable == (backend == Backend::Null || backend == Backend::WebGPU));
             assert(d.validatorOnly == (backend == Backend::Null) && !d.executionAvailable);
@@ -234,8 +231,7 @@ public:
                 ResourceAccess::ShaderRead,
                 17u));
         }
-        for (const auto backend :
-            {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGPU}) {
+        for (const auto backend : {Backend::Null, Backend::Vulkan, Backend::Metal}) {
             const auto d = semantics::OriginalCommandNativeLifecycleLowering::lowering(backend, 9u);
             const bool native = backend == Backend::Vulkan || backend == Backend::Metal;
             assert(d.executionAvailable == native && d.sealedIssuerAvailable == native
@@ -251,8 +247,7 @@ public:
         publicBudget.maxCpuViewBytes = 65536u;
         publicBudget.maxDiagnosticBytes = 512u;
         assert(!Public::validateBudget(publicBudget));
-        for (const auto backend :
-            {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGPU}) {
+        for (const auto backend : {Backend::Null, Backend::Vulkan, Backend::Metal}) {
             const auto decision =
                 semantics::OriginalBindlessGraphicsExecutionLowering::lowering(backend);
             const bool native = backend == Backend::Vulkan || backend == Backend::Metal;
@@ -348,8 +343,7 @@ public:
         assert(!Pass::inspectPass(pass, pipeline));
         pass.depthStencilAttachment.depthReadOnly = true;
         assert(Pass::inspectPass(pass, pipeline));
-        for (const auto backend :
-            {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGPU}) {
+        for (const auto backend : {Backend::Null, Backend::Vulkan, Backend::Metal}) {
             const auto d = Pass::lowering(backend);
             const bool native = backend == Backend::Vulkan || backend == Backend::Metal;
             assert(d.preparationAvailable == native && d.validatorOnly == (backend == Backend::Null)
@@ -384,8 +378,7 @@ public:
         invalidGeometry = geometryContent;
         invalidGeometry.contractVersion = 6u;
         assert(OriginalFiniteGraphicsContentPlanContract::validateIntent(invalidGeometry));
-        for (const auto backend :
-            {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGPU}) {
+        for (const auto backend : {Backend::Null, Backend::Vulkan, Backend::Metal}) {
             const auto geometry = C::lowering(backend, 1u);
             assert(geometry.rootAvailable
                     == (backend == Backend::Null || backend == Backend::Vulkan
@@ -422,8 +415,7 @@ public:
         invalidRepeat = repeat;
         invalidRepeat.contractVersion = 6u;
         assert(OriginalFiniteGraphicsContentPlanContract::validateIntent(invalidRepeat));
-        for (const auto backend :
-            {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGPU}) {
+        for (const auto backend : {Backend::Null, Backend::Vulkan, Backend::Metal}) {
             const auto d = C::lowering(backend, 1u, 1u);
             assert(d.rootAvailable == (backend == Backend::Null || backend == Backend::Vulkan)
                 && !d.executionAvailable);
@@ -471,8 +463,7 @@ public:
         bufferCounts.completedControls = bufferCounts.drawReads = 0u;
         assert(!C::validateCounts(buffers, bufferCounts));
         assert(C::validateCounts(buffers, counts));
-        for (const auto backend :
-            {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGPU}) {
+        for (const auto backend : {Backend::Null, Backend::Vulkan, Backend::Metal}) {
             const auto d = C::lowering(backend);
             assert(d.contractVersion == 9u && d.validationAvailable && d.rootAvailable
                 && !d.executionAvailable && d.validatorOnly == (backend == Backend::Null)

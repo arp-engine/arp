@@ -2,13 +2,86 @@
 #include "rhi/backends/null/null_backend.h"
 #include "rhi/gpu_device.h"
 #include "rhi/gpu_pipeline.h"
+#include "shader/shader_compiler.h"
 #include "tests/rhi_shader_package_test_helpers.h"
 
 #include <cassert>
 
-int main()
+namespace {
+void frozenPushContract()
 {
     using namespace arp::rhi;
+    const auto stages = ShaderStage::Vertex | ShaderStage::Fragment;
+    PipelineLayoutDesc layout;
+    layout.pushConstantRanges.push_back({stages, 0u, 64u});
+    ShaderReflectionDesc reflection;
+    reflection.pushConstantContractVersion = "AtomicFullBlockPush/1";
+    reflection.pushConstantStages = "VS|FS";
+    reflection.pushConstantByteCount = 64u;
+    const auto frozen =
+        semantics::PushConstantBindingFacts::prepare(layout.pushConstantRanges, &reflection);
+    const auto allocations = arp::core::defaultCpuAllocator().stats().allocationCount;
+    for (unsigned i = 0u; i < 1000u; ++i)
+        assert(!frozen.diagnostic(stages, stages, 0u, 64u));
+    assert(arp::core::defaultCpuAllocator().stats().allocationCount == allocations);
+    for (const auto selected :
+        {ShaderStage::None, ShaderStage::Compute, ShaderStage::Vertex, stages})
+        for (const auto offset : {0u, 4u, UINT32_MAX})
+            for (const auto bytes : {0u, 32u, 64u, UINT32_MAX}) {
+                const auto* expected = semantics::pushConstantBindingDiagnostic(
+                    layout.pushConstantRanges, stages, selected, offset, bytes, &reflection);
+                const auto* actual = frozen.diagnostic(stages, selected, offset, bytes);
+                assert((!expected && !actual)
+                    || (expected && actual && std::string_view(expected) == actual));
+            }
+    // The snapshot survives source changes/destruction. Full checks still audit
+    // malformed current sources rather than inheriting cached acceptance.
+    reflection.pushConstantStages = "VS|INVALID";
+    assert(!frozen.diagnostic(stages, stages, 0u, 64u));
+    assert(semantics::pushConstantBindingDiagnostic(
+        layout.pushConstantRanges, stages, stages, 0u, 64u, &reflection));
+    for (unsigned fault = 0u; fault != 7u; ++fault) {
+        auto ranges = layout.pushConstantRanges;
+        auto bad = reflection;
+        bad.pushConstantStages = "VS|FS";
+        switch (fault) {
+        case 0:
+            ranges.clear();
+            break;
+        case 1:
+            ranges.push_back(ranges[0]);
+            break;
+        case 2:
+            ranges[0].offsetBytes = 4u;
+            break;
+        case 3:
+            bad.pushConstantContractVersion = "invalid";
+            break;
+        case 4:
+            bad.pushConstantByteCount = 32u;
+            break;
+        case 5:
+            bad.pushConstantStages = "VS|VS";
+            break;
+        case 6:
+            bad.pushConstantStages = "CS";
+            break;
+        }
+        const auto candidate = semantics::PushConstantBindingFacts::prepare(ranges, &bad);
+        assert(candidate.diagnostic(stages, stages, 0u, 64u));
+    }
+    assert(semantics::PushConstantBindingFacts{}.diagnostic(stages, stages, 0u, 64u));
+}
+} // namespace
+
+int main()
+{
+    frozenPushContract();
+    using namespace arp::rhi;
+    // Unrepresentable compiler metadata must not become a valid L2 binding or
+    // an absent stage that can accidentally match authored metadata.
+    assert(!descriptorTypeFromShaderBinding(static_cast<arp::shader::BindingType>(-1)));
+    assert(!shaderStageFromCompilerStage(static_cast<arp::shader::ShaderStage>(-1)));
     static const std::uint8_t kPushData[256] = {};
 
     auto device = createNullDevice();
@@ -36,7 +109,7 @@ int main()
         4});
     assert(!validatePipelineLayout(duplicateTableSlot).success);
 
-    auto pipelineLayout = device->createPipelineLayout(layoutDesc);
+    auto pipelineLayout = device->createPipelineLayout(layoutDesc).takeValue();
     assert(pipelineLayout);
     assert(pipelineLayout->descriptorSetCount() == 1u);
     assert(pipelineLayout->descriptorTableCount() == 1u);
@@ -190,7 +263,15 @@ int main()
     assert(renderPipelineReport.pushConstantBytes == 128u);
     assert(renderPipelineReport.backendFallbacksHiddenFromUpperLayer);
     assert(!renderPipelineReport.nativeHandleExposedToUpperLayer);
-    auto renderPipeline = device->createRenderPipeline(renderPipelineDesc);
+    {
+        auto missingEntry = renderPipelineDesc;
+        missingEntry.fragmentShader.entryPoint = "missingFragmentMain";
+        const auto validation = device->validateRenderPipeline(missingEntry);
+        assert(!validation.success);
+        const auto refused = device->createRenderPipeline(missingEntry);
+        assert(!refused && refused.status().diagnosticIdView() == validation.diagnostics);
+    }
+    auto renderPipeline = device->createRenderPipeline(renderPipelineDesc).takeValue();
     assert(renderPipeline);
     assert(renderPipeline->layout() == pipelineLayout.get());
     assert(renderPipeline->shaderSourceLanguage() == ShaderSourceLanguage::Slang);
@@ -215,55 +296,66 @@ int main()
     assert(renderReflection.descriptorBindings.size() == 2u);
     assert(renderReflection.pushConstantByteCount == 128u);
 
-    auto arena = device->createDescriptorArena({"PipelineDescriptorArena", 2, 5});
+    auto arena = device->createDescriptorArena({"PipelineDescriptorArena", 2, 5}).takeValue();
     assert(arena);
     DescriptorSetDesc setDesc;
     setDesc.label = "FrameSet";
     setDesc.layout = frameLayout;
-    auto frameSet = arena->allocateDescriptorSet(setDesc);
+    auto frameSet = arena->allocateDescriptorSet(setDesc).takeValue();
     assert(frameSet);
-    auto materialTable = arena->allocateDescriptorTable({
-        "MaterialTextureTable",
-        DescriptorType::SampledTexture,
-        ShaderStage::Vertex | ShaderStage::Fragment | ShaderStage::Compute,
-        4,
-    });
+    auto materialTable = arena
+                             ->allocateDescriptorTable({
+                                 "MaterialTextureTable",
+                                 DescriptorType::SampledTexture,
+                                 ShaderStage::Vertex | ShaderStage::Fragment | ShaderStage::Compute,
+                                 4,
+                             })
+                             .takeValue();
     assert(materialTable);
 
-    auto frameBuffer = device->createBuffer({
-        "FrameConstants",
-        256,
-        ResourceUsage::UniformBuffer | ResourceUsage::CopyDst,
-        MemoryUsage::CpuToGpu,
-        ResourceState::Undefined,
-    });
+    auto frameBuffer = device
+                           ->createBuffer({
+                               "FrameConstants",
+                               256,
+                               ResourceUsage::UniformBuffer | ResourceUsage::CopyDst,
+                               MemoryUsage::CpuToGpu,
+                               ResourceState::Undefined,
+                           })
+                           .takeValue();
     assert(frameBuffer);
-    auto materialTexture = device->createTexture({
-        "MaterialTexture",
-        {32, 32, 1},
-        TextureFormat::Bgra8Unorm,
-        TextureUsage::Sampled | TextureUsage::CopyDst,
-        MemoryUsage::GpuOnly,
-        ResourceState::Undefined,
-    });
+    auto materialTexture = device
+                               ->createTexture({
+                                   "MaterialTexture",
+                                   {32, 32, 1},
+                                   TextureFormat::Bgra8Unorm,
+                                   TextureUsage::Sampled | TextureUsage::CopyDst,
+                                   MemoryUsage::GpuOnly,
+                                   ResourceState::Undefined,
+                               })
+                               .takeValue();
     assert(materialTexture);
-    auto materialTextureView = device->createTextureView(
-        *materialTexture, {"MaterialTextureView", TextureFormat::Bgra8Unorm});
+    auto materialTextureView = device
+                                   ->createTextureView(*materialTexture,
+                                       {"MaterialTextureView", TextureFormat::Bgra8Unorm})
+                                   .takeValue();
     assert(materialTextureView);
 
-    auto emptyDescriptorContentEncoder = device->createCommandEncoder({"EmptyDescriptorContent"});
+    auto emptyDescriptorContentEncoder =
+        device->createCommandEncoder({"EmptyDescriptorContent"}).takeValue();
     auto emptyDescriptorContentPass =
         emptyDescriptorContentEncoder->beginRenderPass({"Backbuffer"});
-    emptyDescriptorContentPass->setPipeline(*renderPipeline);
-    emptyDescriptorContentPass->bindDescriptorSet(0, *frameSet);
-    emptyDescriptorContentPass->bindDescriptorTable(1, *materialTable);
-    const auto drawWithEmptyDescriptorSet = emptyDescriptorContentPass->drawIndexed(3, 1, 0, 0, 0);
-    assert(!drawWithEmptyDescriptorSet.success);
-    assert(drawWithEmptyDescriptorSet.diagnostics.find("written") != std::pmr::string::npos);
-    assert(drawWithEmptyDescriptorSet.recordedCommandCount == 4u);
-    emptyDescriptorContentPass->end();
+    emptyDescriptorContentPass.value()->setPipeline(*renderPipeline);
+    emptyDescriptorContentPass.value()->bindDescriptorSet(0, *frameSet);
+    emptyDescriptorContentPass.value()->bindDescriptorTable(1, *materialTable);
+    const auto drawWithEmptyDescriptorSet =
+        emptyDescriptorContentPass.value()->drawIndexed(3, 1, 0, 0, 0);
+    assert(!drawWithEmptyDescriptorSet.ok());
+    assert(drawWithEmptyDescriptorSet.status().diagnosticIdView().find("written")
+        != std::pmr::string::npos);
+    assert(drawWithEmptyDescriptorSet.recordedCommandCount() == 4u);
+    emptyDescriptorContentPass.value()->end();
     auto emptyDescriptorContentCommands = emptyDescriptorContentEncoder->finish();
-    assert(emptyDescriptorContentCommands->commandCount() == 5u);
+    assert(emptyDescriptorContentCommands.value()->commandCount() == 5u);
 
     const auto frameSetWrite = frameSet->write({
         0,
@@ -274,19 +366,21 @@ int main()
     assert(frameSetWrite.success);
     assert(frameSet->hasWrittenBinding(0));
 
-    auto emptyTableContentEncoder = device->createCommandEncoder({"EmptyDescriptorTableContent"});
+    auto emptyTableContentEncoder =
+        device->createCommandEncoder({"EmptyDescriptorTableContent"}).takeValue();
     auto emptyTableContentPass = emptyTableContentEncoder->beginRenderPass({"Backbuffer"});
-    emptyTableContentPass->setPipeline(*renderPipeline);
-    emptyTableContentPass->bindDescriptorSet(0, *frameSet);
-    emptyTableContentPass->bindDescriptorTable(1, *materialTable);
-    const auto drawWithEmptyDescriptorTable = emptyTableContentPass->drawIndexed(3, 1, 0, 0, 0);
-    assert(!drawWithEmptyDescriptorTable.success);
-    assert(drawWithEmptyDescriptorTable.diagnostics.find("descriptor table")
+    emptyTableContentPass.value()->setPipeline(*renderPipeline);
+    emptyTableContentPass.value()->bindDescriptorSet(0, *frameSet);
+    emptyTableContentPass.value()->bindDescriptorTable(1, *materialTable);
+    const auto drawWithEmptyDescriptorTable =
+        emptyTableContentPass.value()->drawIndexed(3, 1, 0, 0, 0);
+    assert(!drawWithEmptyDescriptorTable.ok());
+    assert(drawWithEmptyDescriptorTable.status().diagnosticIdView().find("descriptor table")
         != std::pmr::string::npos);
-    assert(drawWithEmptyDescriptorTable.recordedCommandCount == 4u);
-    emptyTableContentPass->end();
+    assert(drawWithEmptyDescriptorTable.recordedCommandCount() == 4u);
+    emptyTableContentPass.value()->end();
     auto emptyTableContentCommands = emptyTableContentEncoder->finish();
-    assert(emptyTableContentCommands->commandCount() == 5u);
+    assert(emptyTableContentCommands.value()->commandCount() == 5u);
 
     const auto materialTableWrite = materialTable->write({
         0,
@@ -306,7 +400,8 @@ int main()
     layoutWithUnusedSlots.descriptorSets.push_back({2, unusedSetLayout.name});
     layoutWithUnusedSlots.descriptorTables.push_back(
         {3, "UnusedTextureTable", DescriptorType::SampledTexture, ShaderStage::Fragment, 2});
-    auto layoutWithUnusedDescriptors = device->createPipelineLayout(layoutWithUnusedSlots);
+    auto layoutWithUnusedDescriptors =
+        device->createPipelineLayout(layoutWithUnusedSlots).takeValue();
     assert(layoutWithUnusedDescriptors);
 
     RenderPipelineDesc renderPipelineWithUnusedSlotsDesc = renderPipelineDesc;
@@ -318,38 +413,53 @@ int main()
     assert(renderPipelineWithUnusedSlotsReport.descriptorSetCount == 2u);
     assert(renderPipelineWithUnusedSlotsReport.descriptorTableCount == 2u);
     auto renderPipelineWithUnusedSlots =
-        device->createRenderPipeline(renderPipelineWithUnusedSlotsDesc);
+        device->createRenderPipeline(renderPipelineWithUnusedSlotsDesc).takeValue();
     assert(renderPipelineWithUnusedSlots);
 
-    auto unusedSlotEncoder = device->createCommandEncoder({"PipelineUnusedDescriptors"});
+    auto unusedSlotEncoder =
+        device->createCommandEncoder({"PipelineUnusedDescriptors"}).takeValue();
+    auto indices = device
+                       ->createBuffer({"PipelineIndices",
+                           3u * sizeof(std::uint16_t),
+                           ResourceUsage::IndexBuffer,
+                           MemoryUsage::GpuOnly,
+                           ResourceState::ShaderRead})
+                       .takeValue();
+    assert(indices);
     auto unusedSlotPass = unusedSlotEncoder->beginRenderPass({"Backbuffer"});
-    unusedSlotPass->setPipeline(*renderPipelineWithUnusedSlots);
-    unusedSlotPass->bindDescriptorSet(0, *frameSet);
-    unusedSlotPass->bindDescriptorTable(1, *materialTable);
-    const auto drawWithOnlyReflectedDescriptors = unusedSlotPass->drawIndexed(3, 1, 0, 0, 0);
-    assert(drawWithOnlyReflectedDescriptors.success);
-    unusedSlotPass->end();
+    unusedSlotPass.value()->setPipeline(*renderPipelineWithUnusedSlots);
+    unusedSlotPass.value()->bindDescriptorSet(0, *frameSet);
+    unusedSlotPass.value()->bindDescriptorTable(1, *materialTable);
+    assert(unusedSlotPass.value()->bindIndexBuffer(*indices, IndexFormat::Uint16));
+    const auto drawWithOnlyReflectedDescriptors =
+        unusedSlotPass.value()->drawIndexed(3, 1, 0, 0, 0);
+    assert(drawWithOnlyReflectedDescriptors.ok());
+    unusedSlotPass.value()->end();
     auto unusedSlotCommands = unusedSlotEncoder->finish();
-    assert(unusedSlotCommands->commandCount() == 6u);
+    assert(unusedSlotCommands.value()->commandCount() == 7u);
 
-    auto missingDescriptorEncoder = device->createCommandEncoder({"MissingPipelineDescriptors"});
+    auto missingDescriptorEncoder =
+        device->createCommandEncoder({"MissingPipelineDescriptors"}).takeValue();
     auto missingDescriptorPass = missingDescriptorEncoder->beginRenderPass({"Backbuffer"});
-    missingDescriptorPass->setPipeline(*renderPipeline);
-    const auto drawWithoutDescriptors = missingDescriptorPass->drawIndexed(3, 1, 0, 0, 0);
-    assert(!drawWithoutDescriptors.success);
-    assert(drawWithoutDescriptors.diagnostics.find("descriptor") != std::pmr::string::npos);
-    assert(drawWithoutDescriptors.recordedCommandCount == 2u);
-    missingDescriptorPass->bindDescriptorSet(0, *frameSet);
-    const auto drawWithoutTable = missingDescriptorPass->drawIndexed(3, 1, 0, 0, 0);
-    assert(!drawWithoutTable.success);
-    assert(drawWithoutTable.diagnostics.find("descriptor table") != std::pmr::string::npos);
-    assert(drawWithoutTable.recordedCommandCount == 3u);
-    missingDescriptorPass->bindDescriptorTable(1, *materialTable);
-    const auto drawAfterDescriptors = missingDescriptorPass->drawIndexed(3, 1, 0, 0, 0);
-    assert(drawAfterDescriptors.success);
-    missingDescriptorPass->end();
+    missingDescriptorPass.value()->setPipeline(*renderPipeline);
+    const auto drawWithoutDescriptors = missingDescriptorPass.value()->drawIndexed(3, 1, 0, 0, 0);
+    assert(!drawWithoutDescriptors.ok());
+    assert(drawWithoutDescriptors.status().diagnosticIdView().find("descriptor")
+        != std::pmr::string::npos);
+    assert(drawWithoutDescriptors.recordedCommandCount() == 2u);
+    missingDescriptorPass.value()->bindDescriptorSet(0, *frameSet);
+    const auto drawWithoutTable = missingDescriptorPass.value()->drawIndexed(3, 1, 0, 0, 0);
+    assert(!drawWithoutTable.ok());
+    assert(drawWithoutTable.status().diagnosticIdView().find("descriptor table")
+        != std::pmr::string::npos);
+    assert(drawWithoutTable.recordedCommandCount() == 3u);
+    missingDescriptorPass.value()->bindDescriptorTable(1, *materialTable);
+    assert(missingDescriptorPass.value()->bindIndexBuffer(*indices, IndexFormat::Uint16));
+    const auto drawAfterDescriptors = missingDescriptorPass.value()->drawIndexed(3, 1, 0, 0, 0);
+    assert(drawAfterDescriptors.ok());
+    missingDescriptorPass.value()->end();
     auto missingDescriptorCommands = missingDescriptorEncoder->finish();
-    assert(missingDescriptorCommands->commandCount() == 6u);
+    assert(missingDescriptorCommands.value()->commandCount() == 7u);
 
     ComputePipelineDesc computePipelineDesc;
     computePipelineDesc.label = "SkinningPipeline";
@@ -371,7 +481,16 @@ int main()
     assert(computePipelineReport.descriptorLayoutCount == 1u);
     assert(computePipelineReport.descriptorSetCount == 1u);
     assert(computePipelineReport.descriptorTableCount == 1u);
-    auto computePipeline = device->createComputePipeline(computePipelineDesc);
+    {
+        auto missingEntry = computePipelineDesc;
+        missingEntry.computeShader.entryPoint = "missingComputeMain";
+        const auto validation = device->validateComputePipeline(missingEntry);
+        assert(!validation.success
+            && validation.diagnostics == "shader package does not contain compute entrypoint");
+        const auto refused = device->createComputePipeline(missingEntry);
+        assert(!refused && refused.status().diagnosticIdView() == validation.diagnostics);
+    }
+    auto computePipeline = device->createComputePipeline(computePipelineDesc).takeValue();
     assert(computePipeline);
     assert(computePipeline->layout() == pipelineLayout.get());
     assert(computePipeline->shaderSourceLanguage() == ShaderSourceLanguage::Slang);
@@ -390,10 +509,68 @@ int main()
     assert(computeReflection.descriptorBindings.empty());
     assert(computeReflection.pushConstantByteCount == 128u);
 
+    // Ordinary owner reservations use exact Null pipeline identities and the
+    // actual written descriptor resources, including a texture view's parent.
+    // These are validator observations, not native storage-retention evidence.
+    {
+        auto replacement = device->createComputePipeline(computePipelineDesc).takeValue();
+        CommandEncoderDesc ownerDesc{"PipelineOwnerCapacity"};
+        ownerDesc.maxResourceOwners = 1u;
+        auto ownerEncoder = device->createCommandEncoder(ownerDesc).takeValue();
+        auto ownerPass = ownerEncoder->beginComputePass({}).takeValue();
+        assert(ownerPass->setPipeline(*computePipeline).ok());
+        assert(ownerPass->setPipeline(*computePipeline).ok());
+        const auto before = ownerEncoder->recordedCommandCount();
+        const auto full = ownerPass->setPipeline(*replacement);
+        assert(!full.ok()
+            && full.status().diagnosticIdView() == "RHI-RECORDING-RESOURCE-OWNER-CAPACITY");
+        assert(ownerEncoder->recordedCommandCount() == before && !ownerEncoder->finish());
+
+        auto foreignDevice = createNullDevice();
+        auto foreignLayout = foreignDevice->createPipelineLayout(layoutDesc).takeValue();
+        auto foreignDesc = computePipelineDesc;
+        foreignDesc.layout = foreignLayout.get();
+        auto foreignPipeline = foreignDevice->createComputePipeline(foreignDesc).takeValue();
+        auto identityEncoder = device->createCommandEncoder(ownerDesc).takeValue();
+        auto identityPass = identityEncoder->beginComputePass({}).takeValue();
+        const auto foreign = identityPass->setPipeline(*foreignPipeline);
+        assert(!foreign.ok()
+            && foreign.status().diagnosticIdView() == "RHI-NULL-RESOURCE-OWNER-IDENTITY");
+        assert(identityEncoder->recordedCommandCount() == 1u && !identityEncoder->finish());
+    }
+    for (const auto capacity : {2u, 3u, 4u}) {
+        CommandEncoderDesc ownerDesc{"DescriptorDependencyCapacity"};
+        ownerDesc.maxResourceOwners = capacity;
+        auto ownerEncoder = device->createCommandEncoder(ownerDesc).takeValue();
+        auto ownerPass = ownerEncoder->beginComputePass({}).takeValue();
+        assert(ownerPass->setPipeline(*computePipeline).ok());
+        assert(ownerPass->bindDescriptorSet(0u, *frameSet).ok());
+        const auto before = ownerEncoder->recordedCommandCount();
+        const auto table = ownerPass->bindDescriptorTable(1u, *materialTable);
+        if (capacity < 4u) {
+            assert(!table.ok()
+                && table.status().diagnosticIdView() == "RHI-RECORDING-RESOURCE-OWNER-CAPACITY");
+            assert(ownerEncoder->recordedCommandCount() == before && !ownerEncoder->finish());
+            continue;
+        }
+        assert(table.ok());
+        auto pressure = arp::core::makeShared<arp::core::CpuMemoryQuota>(1u);
+        const auto allocations = arp::core::defaultCpuAllocator().stats().allocationCount;
+        {
+            arp::core::CpuMemoryQuotaScope scope(pressure);
+            assert(ownerPass->bindDescriptorSet(0u, *frameSet).ok());
+            assert(ownerPass->bindDescriptorTable(1u, *materialTable).ok());
+        }
+        assert(arp::core::defaultCpuAllocator().stats().allocationCount == allocations);
+        assert(ownerPass->end().ok());
+        auto commands = ownerEncoder->finish();
+        assert(commands && device->queue().submit(*commands.value()).accepted());
+    }
+
     PipelineLayoutDesc computeOnlyLayoutDesc = layoutDesc;
     computeOnlyLayoutDesc.descriptorLayouts.clear();
     computeOnlyLayoutDesc.descriptorSets.clear();
-    auto computeOnlyLayout = device->createPipelineLayout(computeOnlyLayoutDesc);
+    auto computeOnlyLayout = device->createPipelineLayout(computeOnlyLayoutDesc).takeValue();
     assert(computeOnlyLayout);
     ComputePipelineDesc computeOnlyPipelineDesc = computePipelineDesc;
     computeOnlyPipelineDesc.layout = computeOnlyLayout.get();
@@ -402,7 +579,7 @@ int main()
     assert(computeOnlyPipelineReport.descriptorBindingCount == 0u);
     assert(computeOnlyPipelineReport.descriptorSetCount == 0u);
     assert(computeOnlyPipelineReport.descriptorTableCount == 1u);
-    auto computeOnlyPipeline = device->createComputePipeline(computeOnlyPipelineDesc);
+    auto computeOnlyPipeline = device->createComputePipeline(computeOnlyPipelineDesc).takeValue();
     assert(computeOnlyPipeline);
     assert(computeOnlyPipeline->shaderReflection().descriptorBindings.empty());
 
@@ -414,15 +591,15 @@ int main()
     assert(renderPipelineWithComputeOnlyLayoutReport.diagnostics.find("descriptor layout")
         != std::pmr::string::npos);
 
-    auto computeOnlyEncoder = device->createCommandEncoder({"ComputeOnlyReflection"});
+    auto computeOnlyEncoder = device->createCommandEncoder({"ComputeOnlyReflection"}).takeValue();
     auto computeOnlyPass = computeOnlyEncoder->beginComputePass({"ComputeOnlyReflection"});
-    computeOnlyPass->setPipeline(*computeOnlyPipeline);
-    computeOnlyPass->bindDescriptorTable(1, *materialTable);
-    const auto computeOnlyDispatch = computeOnlyPass->dispatch(1, 1, 1);
-    assert(computeOnlyDispatch.success);
-    computeOnlyPass->end();
+    computeOnlyPass.value()->setPipeline(*computeOnlyPipeline);
+    computeOnlyPass.value()->bindDescriptorTable(1, *materialTable);
+    const auto computeOnlyDispatch = computeOnlyPass.value()->dispatch(1, 1, 1);
+    assert(computeOnlyDispatch.ok());
+    computeOnlyPass.value()->end();
     auto computeOnlyCommands = computeOnlyEncoder->finish();
-    assert(computeOnlyCommands->commandCount() == 5u);
+    assert(computeOnlyCommands.value()->commandCount() == 5u);
 
     ComputePipelineDesc computePipelineWithUnusedSlotsDesc = computePipelineDesc;
     computePipelineWithUnusedSlotsDesc.layout = layoutWithUnusedDescriptors.get();
@@ -433,128 +610,156 @@ int main()
     assert(computePipelineWithUnusedSlotsReport.descriptorSetCount == 2u);
     assert(computePipelineWithUnusedSlotsReport.descriptorTableCount == 2u);
     auto computePipelineWithUnusedSlots =
-        device->createComputePipeline(computePipelineWithUnusedSlotsDesc);
+        device->createComputePipeline(computePipelineWithUnusedSlotsDesc).takeValue();
     assert(computePipelineWithUnusedSlots);
 
     auto unusedComputeSlotEncoder =
-        device->createCommandEncoder({"PipelineUnusedComputeDescriptors"});
+        device->createCommandEncoder({"PipelineUnusedComputeDescriptors"}).takeValue();
     auto unusedComputeSlotPass =
         unusedComputeSlotEncoder->beginComputePass({"PipelineUnusedComputeDescriptors"});
-    unusedComputeSlotPass->setPipeline(*computePipelineWithUnusedSlots);
-    unusedComputeSlotPass->bindDescriptorTable(1, *materialTable);
+    unusedComputeSlotPass.value()->setPipeline(*computePipelineWithUnusedSlots);
+    unusedComputeSlotPass.value()->bindDescriptorTable(1, *materialTable);
     const auto dispatchWithOnlyReflectedComputeDescriptors =
-        unusedComputeSlotPass->dispatch(1, 1, 1);
-    assert(dispatchWithOnlyReflectedComputeDescriptors.success);
-    unusedComputeSlotPass->end();
+        unusedComputeSlotPass.value()->dispatch(1, 1, 1);
+    assert(dispatchWithOnlyReflectedComputeDescriptors.ok());
+    unusedComputeSlotPass.value()->end();
     auto unusedComputeSlotCommands = unusedComputeSlotEncoder->finish();
-    assert(unusedComputeSlotCommands->commandCount() == 5u);
+    assert(unusedComputeSlotCommands.value()->commandCount() == 5u);
 
     auto missingComputeDescriptorEncoder =
-        device->createCommandEncoder({"MissingComputePipelineDescriptors"});
+        device->createCommandEncoder({"MissingComputePipelineDescriptors"}).takeValue();
     auto missingComputeDescriptorPass =
         missingComputeDescriptorEncoder->beginComputePass({"MissingComputePipelineDescriptors"});
-    missingComputeDescriptorPass->setPipeline(*computePipeline);
-    missingComputeDescriptorPass->bindDescriptorSet(0, *frameSet);
-    const auto dispatchWithoutTable = missingComputeDescriptorPass->dispatch(1, 1, 1);
-    assert(dispatchWithoutTable.success);
-    missingComputeDescriptorPass->bindDescriptorTable(1, *materialTable);
-    const auto dispatchAfterDescriptors = missingComputeDescriptorPass->dispatch(1, 1, 1);
-    assert(dispatchAfterDescriptors.success);
-    missingComputeDescriptorPass->end();
+    missingComputeDescriptorPass.value()->setPipeline(*computePipeline);
+    missingComputeDescriptorPass.value()->bindDescriptorSet(0, *frameSet);
+    const auto dispatchWithoutTable = missingComputeDescriptorPass.value()->dispatch(1, 1, 1);
+    assert(dispatchWithoutTable.ok());
+    missingComputeDescriptorPass.value()->bindDescriptorTable(1, *materialTable);
+    const auto dispatchAfterDescriptors = missingComputeDescriptorPass.value()->dispatch(1, 1, 1);
+    assert(dispatchAfterDescriptors.ok());
+    missingComputeDescriptorPass.value()->end();
     auto missingComputeDescriptorCommands = missingComputeDescriptorEncoder->finish();
-    assert(missingComputeDescriptorCommands->commandCount() == 7u);
+    assert(missingComputeDescriptorCommands.value()->commandCount() == 7u);
 
-    auto encoder = device->createCommandEncoder({"PipelineCommandFrame"});
+    auto encoder = device->createCommandEncoder({"PipelineCommandFrame"}).takeValue();
     auto pass = encoder->beginRenderPass({"Backbuffer"});
-    pass->setPipeline(*renderPipeline);
-    pass->bindDescriptorSet(0, *frameSet);
-    pass->bindDescriptorTable(1, *materialTable);
-    pass->pushConstants(ShaderStage::Vertex, 0, 128, kPushData);
-    pass->drawIndexed(3, 1, 0, 0, 0);
-    pass->end();
+    pass.value()->setPipeline(*renderPipeline);
+    pass.value()->bindDescriptorSet(0, *frameSet);
+    pass.value()->bindDescriptorTable(1, *materialTable);
+    pass.value()->pushConstants(ShaderStage::Vertex, 0, 128, kPushData);
+    assert(pass.value()->bindIndexBuffer(*indices, IndexFormat::Uint16));
+    assert(pass.value()->drawIndexed(3, 1, 0, 0, 0));
+    pass.value()->end();
     auto commands = encoder->finish();
-    assert(commands->commandCount() == 7u);
+    assert(commands.value()->commandCount() == 8u);
 
-    auto invalidArena = device->createDescriptorArena({"InvalidPipelineDescriptorArena", 4, 8});
+    auto invalidArena =
+        device->createDescriptorArena({"InvalidPipelineDescriptorArena", 4, 8}).takeValue();
     assert(invalidArena);
     DescriptorLayoutDesc mismatchedFrameLayoutForBinding = frameLayout;
     mismatchedFrameLayoutForBinding.bindings[0].type = DescriptorType::StorageBuffer;
-    auto wrongFrameSet = invalidArena->allocateDescriptorSet({
-        "WrongFrameSet",
-        mismatchedFrameLayoutForBinding,
-    });
+    auto wrongFrameSet = invalidArena
+                             ->allocateDescriptorSet({
+                                 "WrongFrameSet",
+                                 mismatchedFrameLayoutForBinding,
+                             })
+                             .takeValue();
     assert(wrongFrameSet);
-    auto wrongMaterialTable = invalidArena->allocateDescriptorTable({
-        "MaterialTextureTable",
-        DescriptorType::StorageBuffer,
-        ShaderStage::Vertex | ShaderStage::Fragment | ShaderStage::Compute,
-        4,
-    });
+    auto wrongMaterialTable =
+        invalidArena
+            ->allocateDescriptorTable({
+                "MaterialTextureTable",
+                DescriptorType::StorageBuffer,
+                ShaderStage::Vertex | ShaderStage::Fragment | ShaderStage::Compute,
+                4,
+            })
+            .takeValue();
     assert(wrongMaterialTable);
 
-    auto bindBeforePipelineEncoder = device->createCommandEncoder({"BindBeforePipeline"});
+    auto bindBeforePipelineEncoder =
+        device->createCommandEncoder({"BindBeforePipeline"}).takeValue();
     auto bindBeforePipelinePass = bindBeforePipelineEncoder->beginRenderPass({"Backbuffer"});
-    const auto bindSetBeforePipeline = bindBeforePipelinePass->bindDescriptorSet(0, *frameSet);
-    assert(!bindSetBeforePipeline.success);
-    assert(bindSetBeforePipeline.diagnostics.find("pipeline") != std::pmr::string::npos);
-    assert(bindSetBeforePipeline.recordedCommandCount == 1u);
-    bindBeforePipelinePass->setPipeline(*renderPipeline);
-    bindBeforePipelinePass->end();
+    const auto bindSetBeforePipeline =
+        bindBeforePipelinePass.value()->bindDescriptorSet(0, *frameSet);
+    assert(!bindSetBeforePipeline.ok());
+    assert(bindSetBeforePipeline.status().diagnosticIdView().find("pipeline")
+        != std::pmr::string::npos);
+    assert(bindSetBeforePipeline.recordedCommandCount() == 1u);
+    bindBeforePipelinePass.value()->setPipeline(*renderPipeline);
+    bindBeforePipelinePass.value()->end();
     assert(bindBeforePipelineEncoder->finish());
 
-    auto invalidBindingEncoder = device->createCommandEncoder({"InvalidDescriptorBinding"});
+    auto invalidBindingEncoder =
+        device->createCommandEncoder({"InvalidDescriptorBinding"}).takeValue();
     auto invalidBindingPass = invalidBindingEncoder->beginRenderPass({"Backbuffer"});
-    invalidBindingPass->setPipeline(*renderPipeline);
-    const auto wrongSetBind = invalidBindingPass->bindDescriptorSet(0, *wrongFrameSet);
-    assert(!wrongSetBind.success);
-    assert(wrongSetBind.diagnostics.find("descriptor set") != std::pmr::string::npos);
-    assert(wrongSetBind.recordedCommandCount == 2u);
-    const auto missingSetBind = invalidBindingPass->bindDescriptorSet(7, *frameSet);
-    assert(!missingSetBind.success);
-    assert(missingSetBind.diagnostics.find("descriptor set slot") != std::pmr::string::npos);
-    const auto wrongTableBind = invalidBindingPass->bindDescriptorTable(1, *wrongMaterialTable);
-    assert(!wrongTableBind.success);
-    assert(wrongTableBind.diagnostics.find("descriptor table") != std::pmr::string::npos);
-    invalidBindingPass->end();
+    invalidBindingPass.value()->setPipeline(*renderPipeline);
+    const auto wrongSetBind = invalidBindingPass.value()->bindDescriptorSet(0, *wrongFrameSet);
+    assert(!wrongSetBind.ok());
+    assert(
+        wrongSetBind.status().diagnosticIdView().find("descriptor set") != std::pmr::string::npos);
+    assert(wrongSetBind.recordedCommandCount() == 2u);
+    const auto missingSetBind = invalidBindingPass.value()->bindDescriptorSet(7, *frameSet);
+    assert(!missingSetBind.ok());
+    assert(missingSetBind.status().diagnosticIdView().find("descriptor set slot")
+        != std::pmr::string::npos);
+    const auto wrongTableBind =
+        invalidBindingPass.value()->bindDescriptorTable(1, *wrongMaterialTable);
+    assert(!wrongTableBind.ok());
+    assert(wrongTableBind.status().diagnosticIdView().find("descriptor table")
+        != std::pmr::string::npos);
+    invalidBindingPass.value()->end();
     assert(invalidBindingEncoder->finish());
 
-    auto wrongNamedTableArena = device->createDescriptorArena({
-        "WrongNamedTableDescriptorArena",
-        1,
-        4,
-    });
+    auto wrongNamedTableArena = device
+                                    ->createDescriptorArena({
+                                        "WrongNamedTableDescriptorArena",
+                                        1,
+                                        4,
+                                    })
+                                    .takeValue();
     assert(wrongNamedTableArena);
-    auto wrongNamedMaterialTable = wrongNamedTableArena->allocateDescriptorTable({
-        "WrongNamedMaterialTextureTable",
-        DescriptorType::SampledTexture,
-        ShaderStage::Vertex | ShaderStage::Fragment | ShaderStage::Compute,
-        4,
-    });
+    auto wrongNamedMaterialTable =
+        wrongNamedTableArena
+            ->allocateDescriptorTable({
+                "WrongNamedMaterialTextureTable",
+                DescriptorType::SampledTexture,
+                ShaderStage::Vertex | ShaderStage::Fragment | ShaderStage::Compute,
+                4,
+            })
+            .takeValue();
     assert(wrongNamedMaterialTable);
-    auto wrongNamedTableEncoder = device->createCommandEncoder({"WrongNamedDescriptorTable"});
+    auto wrongNamedTableEncoder =
+        device->createCommandEncoder({"WrongNamedDescriptorTable"}).takeValue();
     auto wrongNamedTablePass = wrongNamedTableEncoder->beginRenderPass({"Backbuffer"});
-    wrongNamedTablePass->setPipeline(*renderPipeline);
+    wrongNamedTablePass.value()->setPipeline(*renderPipeline);
     const auto wrongNamedTableBind =
-        wrongNamedTablePass->bindDescriptorTable(1, *wrongNamedMaterialTable);
-    assert(!wrongNamedTableBind.success);
-    assert(wrongNamedTableBind.diagnostics.find("descriptor table name") != std::pmr::string::npos);
-    assert(wrongNamedTableBind.recordedCommandCount == 2u);
-    wrongNamedTablePass->end();
+        wrongNamedTablePass.value()->bindDescriptorTable(1, *wrongNamedMaterialTable);
+    assert(!wrongNamedTableBind.ok());
+    assert(wrongNamedTableBind.status().diagnosticIdView().find("descriptor table name")
+        != std::pmr::string::npos);
+    assert(wrongNamedTableBind.recordedCommandCount() == 2u);
+    wrongNamedTablePass.value()->end();
     assert(wrongNamedTableEncoder->finish());
 
-    auto staleArena = device->createDescriptorArena({"StalePipelineDescriptorArena", 2, 5});
+    auto staleArena =
+        device->createDescriptorArena({"StalePipelineDescriptorArena", 2, 5}).takeValue();
     assert(staleArena);
-    auto staleFrameSet = staleArena->allocateDescriptorSet({
-        "StaleFrameSet",
-        frameLayout,
-    });
+    auto staleFrameSet = staleArena
+                             ->allocateDescriptorSet({
+                                 "StaleFrameSet",
+                                 frameLayout,
+                             })
+                             .takeValue();
     assert(staleFrameSet);
-    auto staleMaterialTable = staleArena->allocateDescriptorTable({
-        "MaterialTextureTable",
-        DescriptorType::SampledTexture,
-        ShaderStage::Vertex | ShaderStage::Fragment | ShaderStage::Compute,
-        4,
-    });
+    auto staleMaterialTable =
+        staleArena
+            ->allocateDescriptorTable({
+                "MaterialTextureTable",
+                DescriptorType::SampledTexture,
+                ShaderStage::Vertex | ShaderStage::Fragment | ShaderStage::Compute,
+                4,
+            })
+            .takeValue();
     assert(staleMaterialTable);
     assert(staleFrameSet
             ->write({
@@ -574,51 +779,62 @@ int main()
             .success);
     staleArena->reset();
 
-    auto staleSetBindEncoder = device->createCommandEncoder({"StaleDescriptorSetBind"});
+    auto staleSetBindEncoder = device->createCommandEncoder({"StaleDescriptorSetBind"}).takeValue();
     auto staleSetBindPass = staleSetBindEncoder->beginRenderPass({"Backbuffer"});
-    staleSetBindPass->setPipeline(*renderPipeline);
-    const auto staleSetBind = staleSetBindPass->bindDescriptorSet(0, *staleFrameSet);
-    assert(!staleSetBind.success);
-    assert(staleSetBind.diagnostics.find("reset") != std::pmr::string::npos);
-    assert(staleSetBind.recordedCommandCount == 2u);
-    staleSetBindPass->end();
+    staleSetBindPass.value()->setPipeline(*renderPipeline);
+    const auto staleSetBind = staleSetBindPass.value()->bindDescriptorSet(0, *staleFrameSet);
+    assert(!staleSetBind.ok());
+    assert(staleSetBind.status().diagnosticIdView().find("reset") != std::pmr::string::npos);
+    assert(staleSetBind.recordedCommandCount() == 2u);
+    staleSetBindPass.value()->end();
     assert(staleSetBindEncoder->finish());
 
-    auto staleTableBindEncoder = device->createCommandEncoder({"StaleDescriptorTableBind"});
+    auto staleTableBindEncoder =
+        device->createCommandEncoder({"StaleDescriptorTableBind"}).takeValue();
     auto staleTableBindPass = staleTableBindEncoder->beginRenderPass({"Backbuffer"});
-    staleTableBindPass->setPipeline(*renderPipeline);
-    const auto staleTableBind = staleTableBindPass->bindDescriptorTable(1, *staleMaterialTable);
-    assert(!staleTableBind.success);
-    assert(staleTableBind.diagnostics.find("reset") != std::pmr::string::npos);
-    assert(staleTableBind.recordedCommandCount == 2u);
-    staleTableBindPass->end();
+    staleTableBindPass.value()->setPipeline(*renderPipeline);
+    const auto staleTableBind =
+        staleTableBindPass.value()->bindDescriptorTable(1, *staleMaterialTable);
+    assert(!staleTableBind.ok());
+    assert(staleTableBind.status().diagnosticIdView().find("reset") != std::pmr::string::npos);
+    assert(staleTableBind.recordedCommandCount() == 2u);
+    staleTableBindPass.value()->end();
     assert(staleTableBindEncoder->finish());
 
-    auto danglingSetArena = device->createDescriptorArena({
-        "DanglingSetResourceDescriptorArena",
-        2,
-        5,
-    });
+    auto danglingSetArena = device
+                                ->createDescriptorArena({
+                                    "DanglingSetResourceDescriptorArena",
+                                    2,
+                                    5,
+                                })
+                                .takeValue();
     assert(danglingSetArena);
-    auto danglingFrameSet = danglingSetArena->allocateDescriptorSet({
-        "DanglingFrameSet",
-        frameLayout,
-    });
+    auto danglingFrameSet = danglingSetArena
+                                ->allocateDescriptorSet({
+                                    "DanglingFrameSet",
+                                    frameLayout,
+                                })
+                                .takeValue();
     assert(danglingFrameSet);
-    auto danglingMaterialTable = danglingSetArena->allocateDescriptorTable({
-        "MaterialTextureTable",
-        DescriptorType::SampledTexture,
-        ShaderStage::Vertex | ShaderStage::Fragment | ShaderStage::Compute,
-        4,
-    });
+    auto danglingMaterialTable =
+        danglingSetArena
+            ->allocateDescriptorTable({
+                "MaterialTextureTable",
+                DescriptorType::SampledTexture,
+                ShaderStage::Vertex | ShaderStage::Fragment | ShaderStage::Compute,
+                4,
+            })
+            .takeValue();
     assert(danglingMaterialTable);
-    auto destroyedFrameBuffer = device->createBuffer({
-        "DestroyedFrameConstants",
-        256,
-        ResourceUsage::UniformBuffer | ResourceUsage::CopyDst,
-        MemoryUsage::CpuToGpu,
-        ResourceState::Undefined,
-    });
+    auto destroyedFrameBuffer = device
+                                    ->createBuffer({
+                                        "DestroyedFrameConstants",
+                                        256,
+                                        ResourceUsage::UniformBuffer | ResourceUsage::CopyDst,
+                                        MemoryUsage::CpuToGpu,
+                                        ResourceState::Undefined,
+                                    })
+                                    .takeValue();
     assert(destroyedFrameBuffer);
     assert(danglingFrameSet
             ->write({
@@ -636,53 +852,66 @@ int main()
                 DescriptorResourceKind::TextureView,
             })
             .success);
-    auto danglingSetEncoder = device->createCommandEncoder({"DanglingDescriptorSetResource"});
+    auto danglingSetEncoder =
+        device->createCommandEncoder({"DanglingDescriptorSetResource"}).takeValue();
     auto danglingSetPass = danglingSetEncoder->beginRenderPass({"Backbuffer"});
-    danglingSetPass->setPipeline(*renderPipeline);
-    assert(danglingSetPass->bindDescriptorSet(0, *danglingFrameSet).success);
-    assert(danglingSetPass->bindDescriptorTable(1, *danglingMaterialTable).success);
+    danglingSetPass.value()->setPipeline(*renderPipeline);
+    assert(danglingSetPass.value()->bindDescriptorSet(0, *danglingFrameSet).ok());
+    assert(danglingSetPass.value()->bindDescriptorTable(1, *danglingMaterialTable).ok());
     destroyedFrameBuffer.reset();
-    const auto staleSetRebind = danglingSetPass->bindDescriptorSet(0, *danglingFrameSet);
-    assert(!staleSetRebind.success);
-    assert(staleSetRebind.diagnostics.find("RHI-DESCRIPTOR-RESOURCE-NOT-LIVE")
+    const auto staleSetRebind = danglingSetPass.value()->bindDescriptorSet(0, *danglingFrameSet);
+    assert(!staleSetRebind.ok());
+    assert(staleSetRebind.status().diagnosticIdView().find("RHI-DESCRIPTOR-RESOURCE-NOT-LIVE")
         != std::pmr::string::npos);
-    assert(staleSetRebind.recordedCommandCount == 4u);
-    const auto drawWithDestroyedSetResource = danglingSetPass->drawIndexed(3, 1, 0, 0, 0);
-    assert(!drawWithDestroyedSetResource.success);
-    assert(drawWithDestroyedSetResource.diagnostics.find("resource") != std::pmr::string::npos);
-    assert(drawWithDestroyedSetResource.recordedCommandCount == 4u);
-    danglingSetPass->end();
+    assert(staleSetRebind.recordedCommandCount() == 4u);
+    const auto drawWithDestroyedSetResource = danglingSetPass.value()->drawIndexed(3, 1, 0, 0, 0);
+    assert(!drawWithDestroyedSetResource.ok());
+    assert(drawWithDestroyedSetResource.status().diagnosticIdView().find("resource")
+        != std::pmr::string::npos);
+    assert(drawWithDestroyedSetResource.recordedCommandCount() == 4u);
+    danglingSetPass.value()->end();
     assert(danglingSetEncoder->finish());
 
-    auto danglingTableArena = device->createDescriptorArena({
-        "DanglingTableResourceDescriptorArena",
-        2,
-        5,
-    });
+    auto danglingTableArena = device
+                                  ->createDescriptorArena({
+                                      "DanglingTableResourceDescriptorArena",
+                                      2,
+                                      5,
+                                  })
+                                  .takeValue();
     assert(danglingTableArena);
-    auto liveFrameSet = danglingTableArena->allocateDescriptorSet({
-        "LiveFrameSetForDanglingTable",
-        frameLayout,
-    });
+    auto liveFrameSet = danglingTableArena
+                            ->allocateDescriptorSet({
+                                "LiveFrameSetForDanglingTable",
+                                frameLayout,
+                            })
+                            .takeValue();
     assert(liveFrameSet);
-    auto danglingParentTable = danglingTableArena->allocateDescriptorTable({
-        "MaterialTextureTable",
-        DescriptorType::SampledTexture,
-        ShaderStage::Vertex | ShaderStage::Fragment | ShaderStage::Compute,
-        4,
-    });
+    auto danglingParentTable =
+        danglingTableArena
+            ->allocateDescriptorTable({
+                "MaterialTextureTable",
+                DescriptorType::SampledTexture,
+                ShaderStage::Vertex | ShaderStage::Fragment | ShaderStage::Compute,
+                4,
+            })
+            .takeValue();
     assert(danglingParentTable);
-    auto destroyedMaterialTexture = device->createTexture({
-        "DestroyedMaterialTexture",
-        {32, 32, 1},
-        TextureFormat::Bgra8Unorm,
-        TextureUsage::Sampled | TextureUsage::CopyDst,
-        MemoryUsage::GpuOnly,
-        ResourceState::Undefined,
-    });
+    auto destroyedMaterialTexture = device
+                                        ->createTexture({
+                                            "DestroyedMaterialTexture",
+                                            {32, 32, 1},
+                                            TextureFormat::Bgra8Unorm,
+                                            TextureUsage::Sampled | TextureUsage::CopyDst,
+                                            MemoryUsage::GpuOnly,
+                                            ResourceState::Undefined,
+                                        })
+                                        .takeValue();
     assert(destroyedMaterialTexture);
-    auto danglingMaterialView = device->createTextureView(
-        *destroyedMaterialTexture, {"DanglingMaterialView", TextureFormat::Bgra8Unorm});
+    auto danglingMaterialView = device
+                                    ->createTextureView(*destroyedMaterialTexture,
+                                        {"DanglingMaterialView", TextureFormat::Bgra8Unorm})
+                                    .takeValue();
     assert(danglingMaterialView);
     assert(liveFrameSet
             ->write({
@@ -700,44 +929,53 @@ int main()
                 DescriptorResourceKind::TextureView,
             })
             .success);
-    auto danglingTableEncoder = device->createCommandEncoder({"DanglingDescriptorTableResource"});
+    auto danglingTableEncoder =
+        device->createCommandEncoder({"DanglingDescriptorTableResource"}).takeValue();
     auto danglingTablePass = danglingTableEncoder->beginRenderPass({"Backbuffer"});
-    danglingTablePass->setPipeline(*renderPipeline);
-    assert(danglingTablePass->bindDescriptorSet(0, *liveFrameSet).success);
-    assert(danglingTablePass->bindDescriptorTable(1, *danglingParentTable).success);
+    danglingTablePass.value()->setPipeline(*renderPipeline);
+    assert(danglingTablePass.value()->bindDescriptorSet(0, *liveFrameSet).ok());
+    assert(danglingTablePass.value()->bindDescriptorTable(1, *danglingParentTable).ok());
     destroyedMaterialTexture.reset();
-    const auto staleTableRebind = danglingTablePass->bindDescriptorTable(1, *danglingParentTable);
-    assert(!staleTableRebind.success);
-    assert(staleTableRebind.diagnostics.find("parent texture") != std::pmr::string::npos);
-    assert(staleTableRebind.recordedCommandCount == 4u);
-    const auto drawWithDestroyedTableParent = danglingTablePass->drawIndexed(3, 1, 0, 0, 0);
-    assert(!drawWithDestroyedTableParent.success);
-    assert(
-        drawWithDestroyedTableParent.diagnostics.find("parent texture") != std::pmr::string::npos);
-    assert(drawWithDestroyedTableParent.recordedCommandCount == 4u);
-    danglingTablePass->end();
+    const auto staleTableRebind =
+        danglingTablePass.value()->bindDescriptorTable(1, *danglingParentTable);
+    assert(!staleTableRebind.ok());
+    assert(staleTableRebind.status().diagnosticIdView().find("parent texture")
+        != std::pmr::string::npos);
+    assert(staleTableRebind.recordedCommandCount() == 4u);
+    const auto drawWithDestroyedTableParent = danglingTablePass.value()->drawIndexed(3, 1, 0, 0, 0);
+    assert(!drawWithDestroyedTableParent.ok());
+    assert(drawWithDestroyedTableParent.status().diagnosticIdView().find("parent texture")
+        != std::pmr::string::npos);
+    assert(drawWithDestroyedTableParent.recordedCommandCount() == 4u);
+    danglingTablePass.value()->end();
     assert(danglingTableEncoder->finish());
 
-    auto staleComputeEncoder = device->createCommandEncoder({"StaleComputeDescriptors"});
+    auto staleComputeEncoder =
+        device->createCommandEncoder({"StaleComputeDescriptors"}).takeValue();
     auto staleComputePass = staleComputeEncoder->beginComputePass({"StaleComputeDescriptors"});
-    assert(staleComputePass && staleComputePass->setPipeline(*computePipeline).success);
-    const auto staleComputeSet = staleComputePass->bindDescriptorSet(0u, *danglingFrameSet);
-    assert(!staleComputeSet.success && staleComputeSet.recordedCommandCount == 2u);
-    assert(staleComputeSet.diagnostics.find("RHI-DESCRIPTOR-RESOURCE-NOT-LIVE")
+    assert(staleComputePass && staleComputePass.value()->setPipeline(*computePipeline).ok());
+    const auto staleComputeSet = staleComputePass.value()->bindDescriptorSet(0u, *danglingFrameSet);
+    assert(!staleComputeSet.ok() && staleComputeSet.recordedCommandCount() == 2u);
+    assert(staleComputeSet.status().diagnosticIdView().find("RHI-DESCRIPTOR-RESOURCE-NOT-LIVE")
         != std::pmr::string::npos);
-    const auto staleComputeTable = staleComputePass->bindDescriptorTable(1u, *danglingParentTable);
-    assert(!staleComputeTable.success && staleComputeTable.recordedCommandCount == 2u);
-    assert(staleComputeTable.diagnostics.find("parent texture") != std::pmr::string::npos);
-    assert(staleComputePass->bindDescriptorSet(0u, *frameSet).success);
-    assert(staleComputePass->end().success);
+    const auto staleComputeTable =
+        staleComputePass.value()->bindDescriptorTable(1u, *danglingParentTable);
+    assert(!staleComputeTable.ok() && staleComputeTable.recordedCommandCount() == 2u);
+    assert(staleComputeTable.status().diagnosticIdView().find("parent texture")
+        != std::pmr::string::npos);
+    assert(staleComputePass.value()->bindDescriptorSet(0u, *frameSet).ok());
+    assert(staleComputePass.value()->end().ok());
     assert(staleComputeEncoder->finish());
 
-    auto objectArena = device->createDescriptorArena({"DescriptorObjectLifetime", 2u, 5u});
-    auto objectSet = objectArena->allocateDescriptorSet({"ObjectSet", frameLayout});
-    auto objectTable = objectArena->allocateDescriptorTable({"MaterialTextureTable",
-        DescriptorType::SampledTexture,
-        ShaderStage::Vertex | ShaderStage::Fragment | ShaderStage::Compute,
-        4u});
+    auto objectArena =
+        device->createDescriptorArena({"DescriptorObjectLifetime", 2u, 5u}).takeValue();
+    auto objectSet = objectArena->allocateDescriptorSet({"ObjectSet", frameLayout}).takeValue();
+    auto objectTable = objectArena
+                           ->allocateDescriptorTable({"MaterialTextureTable",
+                               DescriptorType::SampledTexture,
+                               ShaderStage::Vertex | ShaderStage::Fragment | ShaderStage::Compute,
+                               4u})
+                           .takeValue();
     assert(objectSet && objectTable);
     assert(objectSet
             ->write({0u,
@@ -751,85 +989,98 @@ int main()
                 materialTextureView->id(),
                 DescriptorResourceKind::TextureView})
             .success);
-    auto objectEncoder = device->createCommandEncoder({"DestroyedSetBeforeDraw"});
+    auto objectEncoder = device->createCommandEncoder({"DestroyedSetBeforeDraw"}).takeValue();
     auto objectPass = objectEncoder->beginRenderPass({"Backbuffer"});
-    assert(objectPass && objectPass->setPipeline(*renderPipeline).success);
-    assert(objectPass->bindDescriptorSet(0u, *objectSet).success);
-    assert(objectPass->bindDescriptorTable(1u, *objectTable).success);
+    assert(objectPass && objectPass.value()->setPipeline(*renderPipeline).ok());
+    assert(objectPass.value()->bindDescriptorSet(0u, *objectSet).ok());
+    assert(objectPass.value()->bindDescriptorTable(1u, *objectTable).ok());
     objectSet.reset();
-    const auto objectDraw = objectPass->drawIndexed(3u, 1u, 0u, 0, 0u);
-    assert(!objectDraw.success && objectDraw.recordedCommandCount == 4u);
-    assert(objectDraw.diagnostics.find("RHI-DESCRIPTOR-OBJECT-NOT-LIVE") == 0u);
-    auto indirectArguments = device->createBuffer({"DescriptorLifetimeIndirect",
-        32u,
-        ResourceUsage::IndirectBuffer,
-        MemoryUsage::CpuToGpu,
-        ResourceState::ShaderRead});
+    const auto objectDraw = objectPass.value()->drawIndexed(3u, 1u, 0u, 0, 0u);
+    assert(!objectDraw.ok() && objectDraw.recordedCommandCount() == 4u);
+    assert(objectDraw.status().diagnosticIdView().find("RHI-DESCRIPTOR-OBJECT-NOT-LIVE") == 0u);
+    auto indirectArguments = device
+                                 ->createBuffer({"DescriptorLifetimeIndirect",
+                                     32u,
+                                     ResourceUsage::IndirectBuffer,
+                                     MemoryUsage::CpuToGpu,
+                                     ResourceState::ShaderRead})
+                                 .takeValue();
     assert(indirectArguments);
-    const auto objectIndirect = objectPass->drawIndexedIndirect(*indirectArguments, 0u, 1u, 20u);
-    assert(!objectIndirect.success && objectIndirect.recordedCommandCount == 4u);
-    assert(objectIndirect.diagnostics.find("RHI-DESCRIPTOR-OBJECT-NOT-LIVE") == 0u);
-    const auto objectCounted = objectPass->drawIndexedIndirectCount(
+    const auto objectIndirect =
+        objectPass.value()->drawIndexedIndirect(*indirectArguments, 0u, 1u, 20u);
+    assert(!objectIndirect.ok() && objectIndirect.recordedCommandCount() == 4u);
+    assert(objectIndirect.status().diagnosticIdView().find("RHI-DESCRIPTOR-OBJECT-NOT-LIVE") == 0u);
+    const auto objectCounted = objectPass.value()->drawIndexedIndirectCount(
         *indirectArguments, 0u, *indirectArguments, 24u, 1u, 20u);
-    assert(!objectCounted.success && objectCounted.recordedCommandCount == 4u);
-    assert(objectCounted.diagnostics.find("RHI-DESCRIPTOR-OBJECT-NOT-LIVE") == 0u);
-    assert(objectPass->end().success && objectEncoder->finish());
-    auto objectComputeEncoder = device->createCommandEncoder({"DestroyedTableBeforeDispatch"});
+    assert(!objectCounted.ok() && objectCounted.recordedCommandCount() == 4u);
+    assert(objectCounted.status().diagnosticIdView().find("RHI-DESCRIPTOR-OBJECT-NOT-LIVE") == 0u);
+    assert(objectPass.value()->end().ok() && objectEncoder->finish());
+    auto objectComputeEncoder =
+        device->createCommandEncoder({"DestroyedTableBeforeDispatch"}).takeValue();
     auto objectCompute = objectComputeEncoder->beginComputePass({"DestroyedTableBeforeDispatch"});
-    assert(objectCompute && objectCompute->setPipeline(*computePipeline).success);
-    assert(objectCompute->bindDescriptorTable(1u, *objectTable).success);
+    assert(objectCompute && objectCompute.value()->setPipeline(*computePipeline).ok());
+    assert(objectCompute.value()->bindDescriptorTable(1u, *objectTable).ok());
     objectTable.reset();
-    const auto objectDispatch = objectCompute->dispatch(1u, 1u, 1u);
-    assert(!objectDispatch.success && objectDispatch.recordedCommandCount == 3u);
-    assert(objectDispatch.diagnostics.find("RHI-DESCRIPTOR-OBJECT-NOT-LIVE") == 0u);
-    const auto objectIndirectDispatch = objectCompute->dispatchIndirect(*indirectArguments, 0u);
-    assert(!objectIndirectDispatch.success && objectIndirectDispatch.recordedCommandCount == 3u);
-    assert(objectIndirectDispatch.diagnostics.find("RHI-DESCRIPTOR-OBJECT-NOT-LIVE") == 0u);
-    assert(objectCompute->end().success && objectComputeEncoder->finish());
+    const auto objectDispatch = objectCompute.value()->dispatch(1u, 1u, 1u);
+    assert(!objectDispatch.ok() && objectDispatch.recordedCommandCount() == 3u);
+    assert(objectDispatch.status().diagnosticIdView().find("RHI-DESCRIPTOR-OBJECT-NOT-LIVE") == 0u);
+    const auto objectIndirectDispatch =
+        objectCompute.value()->dispatchIndirect(*indirectArguments, 0u);
+    assert(!objectIndirectDispatch.ok() && objectIndirectDispatch.recordedCommandCount() == 3u);
+    assert(objectIndirectDispatch.status().diagnosticIdView().find("RHI-DESCRIPTOR-OBJECT-NOT-LIVE")
+        == 0u);
+    assert(objectCompute.value()->end().ok() && objectComputeEncoder->finish());
 
-    auto revisionEncoder = device->createCommandEncoder({"ChangedTableBeforeDispatch"});
+    auto revisionEncoder = device->createCommandEncoder({"ChangedTableBeforeDispatch"}).takeValue();
     auto revisionPass = revisionEncoder->beginComputePass({"ChangedTableBeforeDispatch"});
-    assert(revisionPass && revisionPass->setPipeline(*computePipeline).success);
-    assert(revisionPass->bindDescriptorSet(0u, *frameSet).success);
-    const auto tableBound = revisionPass->bindDescriptorTable(1u, *materialTable);
-    assert(tableBound.success);
+    assert(revisionPass && revisionPass.value()->setPipeline(*computePipeline).ok());
+    assert(revisionPass.value()->bindDescriptorSet(0u, *frameSet).ok());
+    const auto tableBound = revisionPass.value()->bindDescriptorTable(1u, *materialTable);
+    assert(tableBound.ok());
     assert(materialTable
             ->write({0u,
                 DescriptorType::SampledTexture,
                 materialTextureView->id(),
                 DescriptorResourceKind::TextureView})
             .success);
-    const auto changedDispatch = revisionPass->dispatch(1u, 1u, 1u);
-    const auto changedIndirect = revisionPass->dispatchIndirect(*indirectArguments, 0u);
+    const auto changedDispatch = revisionPass.value()->dispatch(1u, 1u, 1u);
+    const auto changedIndirect = revisionPass.value()->dispatchIndirect(*indirectArguments, 0u);
     for (const auto* failure : {&changedDispatch, &changedIndirect}) {
         assert(
-            !failure->success && failure->recordedCommandCount == tableBound.recordedCommandCount);
-        assert(failure->diagnostics.find("RHI-DESCRIPTOR-CONTENT-CHANGED") == 0u);
+            !failure->ok() && failure->recordedCommandCount() == tableBound.recordedCommandCount());
+        assert(failure->status().diagnosticIdView().find("RHI-DESCRIPTOR-CONTENT-CHANGED") == 0u);
     }
-    assert(revisionPass->bindDescriptorTable(1u, *materialTable).success);
-    assert(revisionPass->dispatch(1u, 1u, 1u).success);
-    assert(revisionPass->end().success && revisionEncoder->finish());
+    assert(revisionPass.value()->bindDescriptorTable(1u, *materialTable).ok());
+    assert(revisionPass.value()->dispatch(1u, 1u, 1u).ok());
+    const auto beforeUnproven = revisionEncoder->recordedCommandCount();
+    const auto unprovenDispatch = revisionPass.value()->dispatchIndirect(*indirectArguments, 0u);
+    assert(!unprovenDispatch
+        && unprovenDispatch.status().diagnosticIdView()
+            == "RHI-INDIRECT-DISPATCH-CONTENT-UNPROVEN");
+    assert(revisionEncoder->recordedCommandCount() == beforeUnproven);
+    assert(revisionPass.value()->end().ok() && revisionEncoder->finish());
 
-    auto computeEncoder = device->createCommandEncoder({"PipelineComputeFrame"});
+    auto computeEncoder = device->createCommandEncoder({"PipelineComputeFrame"}).takeValue();
     auto computePass = computeEncoder->beginComputePass({"PipelineComputePass"});
-    computePass->setPipeline(*computePipeline);
-    computePass->bindDescriptorSet(0, *frameSet);
-    computePass->bindDescriptorTable(1, *materialTable);
-    computePass->dispatch(1, 1, 1);
-    computePass->end();
+    computePass.value()->setPipeline(*computePipeline);
+    computePass.value()->bindDescriptorSet(0, *frameSet);
+    computePass.value()->bindDescriptorTable(1, *materialTable);
+    computePass.value()->dispatch(1, 1, 1);
+    computePass.value()->end();
     auto computeCommands = computeEncoder->finish();
-    assert(computeCommands->commandCount() == 6u);
+    assert(computeCommands.value()->commandCount() == 6u);
 
     auto invalidComputeBindingEncoder =
-        device->createCommandEncoder({"InvalidComputeDescriptorBinding"});
+        device->createCommandEncoder({"InvalidComputeDescriptorBinding"}).takeValue();
     auto invalidComputeBindingPass =
         invalidComputeBindingEncoder->beginComputePass({"InvalidComputeDescriptorBindingPass"});
-    invalidComputeBindingPass->setPipeline(*computePipeline);
+    invalidComputeBindingPass.value()->setPipeline(*computePipeline);
     const auto wrongComputeTableBind =
-        invalidComputeBindingPass->bindDescriptorTable(1, *wrongMaterialTable);
-    assert(!wrongComputeTableBind.success);
-    assert(wrongComputeTableBind.diagnostics.find("descriptor table") != std::pmr::string::npos);
-    invalidComputeBindingPass->end();
+        invalidComputeBindingPass.value()->bindDescriptorTable(1, *wrongMaterialTable);
+    assert(!wrongComputeTableBind.ok());
+    assert(wrongComputeTableBind.status().diagnosticIdView().find("descriptor table")
+        != std::pmr::string::npos);
+    invalidComputeBindingPass.value()->end();
     assert(invalidComputeBindingEncoder->finish());
 
     RenderPipelineDesc invalidShaderDesc = renderPipelineDesc;
@@ -861,7 +1112,7 @@ int main()
     mismatchedDescriptorLayoutDesc.descriptorLayouts.clear();
     mismatchedDescriptorLayoutDesc.descriptorLayouts.push_back(mismatchedFrameLayout);
     auto mismatchedDescriptorPipelineLayout =
-        device->createPipelineLayout(mismatchedDescriptorLayoutDesc);
+        device->createPipelineLayout(mismatchedDescriptorLayoutDesc).takeValue();
     assert(mismatchedDescriptorPipelineLayout);
     RenderPipelineDesc mismatchedDescriptorPipelineDesc = renderPipelineDesc;
     mismatchedDescriptorPipelineDesc.layout = mismatchedDescriptorPipelineLayout.get();
@@ -909,7 +1160,7 @@ int main()
         const auto stateValidation = validateRenderPipelineState(instancedPipelineDesc);
         assert(stateValidation.success);
         assert(stateValidation.vertexInputStateValidated);
-        auto instancedPipeline = device->createRenderPipeline(instancedPipelineDesc);
+        auto instancedPipeline = device->createRenderPipeline(instancedPipelineDesc).takeValue();
         assert(instancedPipeline);
         const auto& instancedMetadata = instancedPipeline->validationReport();
         assert(instancedMetadata.success);

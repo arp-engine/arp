@@ -23,7 +23,7 @@ void verifyMetalStorageTextureUsage(arp::rhi::GpuDevice& device)
                 format,
                 usage,
                 MemoryUsage::GpuOnly,
-                ResourceState::Undefined});
+                ResourceState::Undefined}).takeValue();
             assert(texture);
             const auto payload = metalRhiNativePayloadFor(*texture);
             assert(payload && payload->resource.nativeRuntimeBacked);
@@ -39,7 +39,7 @@ void verifyMetalStorageTextureUsage(arp::rhi::GpuDevice& device)
                 (unsigned long)expected);
             assert(native.usage == expected);
             auto view = device.createTextureView(*texture,
-                {"UsageView", format, storage ? TextureUsage::Storage : TextureUsage::Sampled});
+                {"UsageView", format, storage ? TextureUsage::Storage : TextureUsage::Sampled}).takeValue();
             assert(view);
             const auto viewPayload = metalRhiNativePayloadFor(*view);
             assert(viewPayload && viewPayload->resource.nativeRuntimeBacked);

@@ -4,6 +4,9 @@
 #include "original_command_native_closure_typed_fixture.h"
 #include "original_target_memory_fixture.h"
 #include "original_whole_descriptor_write_fixture.h"
+#include "rhi/frontend/descriptor/descriptor_buffer_write_validation.h"
+#include "rhi/frontend/descriptor/descriptor_state_copy.h"
+#include "rhi/frontend/pipeline/pipeline_single_entry_input.h"
 
 namespace arp::test {
 // Two genuine logical slots on one existing original root. The actor comes
@@ -352,7 +355,7 @@ class OriginalCommandDescriptorSlotsFixture final {
             assert(payload && payload->containsOriginalWholeWrite());
             const auto facts = OriginalWholeDescriptorWriteFixture::originalTarget(
                 pipeline, static_cast<std::uint32_t>(slot), 0u);
-            assert(!payload->dynamicOffsetCount);
+            assert(!payload->dynamicCount());
             wgpuComputePassEncoderSetBindGroup(pass, facts.group, payload->group, 0u, nullptr);
         }
         wgpuComputePassEncoderDispatchWorkgroups(pass, 1u, 1u, 1u);
@@ -439,7 +442,8 @@ public:
             context->ready();
             const char* id = nullptr;
             auto pipeline =
-                rhi::OriginalRegisteredPipeline::shareAcceptedOriginal(context->publish(), id);
+                rhi::OriginalRegisteredPipeline::shareAcceptedOriginal(context->publish())
+                    .takeValue();
             assert(pipeline);
             assert(rhi_webgpu::webGpuNativePayloadFor(*pipeline)->issuedContract());
             auto quota = core::makeShared<core::CpuMemoryQuota>(bytes),
@@ -458,7 +462,7 @@ public:
                     core::UniquePtr<rhi::GpuBuffer> object;
                     {
                         core::CpuMemoryQuotaScope scope(context->quotas[2]);
-                        object = context->device->createBuffer(desc);
+                        object = context->device->createBuffer(desc).takeValue();
                     }
                     assert(object);
                     buffers[i] = rhi::OriginalCommandBufferLease::prepareOriginal(
@@ -515,7 +519,8 @@ public:
                     rhi::DescriptorArenaDesc desc;
                     desc.maxSets = 2u;
                     desc.maxDescriptors = 2u;
-                    arena = core::shareUnique(context->device->createOriginalDescriptorArena(desc));
+                    arena = core::shareUnique(
+                        context->device->createOriginalDescriptorArena(desc).takeValue());
                 }
                 assert(arena);
                 std::array<std::shared_ptr<const Source>, 2u> sets;
@@ -527,7 +532,8 @@ public:
                         rhi::DescriptorSetDesc desc;
                         desc.layout =
                             rhi::DescriptorStateCopy::copy(layout.descriptorLayouts[slot]);
-                        object = context->device->allocateOriginalDescriptorSet(arena, desc);
+                        object =
+                            context->device->allocateOriginalDescriptorSet(arena, desc).takeValue();
                     }
                     assert(object);
                     Source::Element e;
@@ -844,17 +850,21 @@ public:
                                 shared ? "whole-slots-shared" : "whole-slots-distinct");
                         const auto owners = state.nativeClosure->retainedOwnerCount();
                         state.nativeClosure.reset();
-                        auto loss = context->device->observeOriginalDeviceNativeLoss(id);
-                        assert(loss && !id);
+                        auto loss = context->device->observeOriginalDeviceNativeLoss();
+                        assert(loss);
                         auto foreign = create();
                         auto foreignDomain = core::makeShared<core::CpuMemoryQuota>(bytes);
                         auto foreignSubscription = core::makeShared<core::CpuMemoryQuota>(bytes);
-                        assert(!foreign->prepareOriginalDeviceLifetime(
-                            {1u, true, 1u, 2u, bytes}, foreignDomain));
-                        assert(!foreign->prepareOriginalDeviceNativeLoss(
-                            {{1u, true, 1u, 1u, bytes}, 1u}, foreignSubscription));
-                        auto foreignLoss = foreign->observeOriginalDeviceNativeLoss(id);
-                        assert(foreignLoss && !id);
+                        assert(foreign
+                                ->prepareOriginalDeviceLifetime(
+                                    {1u, true, 1u, 2u, bytes}, foreignDomain)
+                                .ok());
+                        assert(foreign
+                                ->prepareOriginalDeviceNativeLoss(
+                                    {{1u, true, 1u, 1u, bytes}, 1u}, foreignSubscription)
+                                .ok());
+                        auto foreignLoss = foreign->observeOriginalDeviceNativeLoss();
+                        assert(foreignLoss);
                         OriginalDescriptorBufferBindingFixture::verifyNoHotQueries([&] {
                             assert(!CpuQuotaFactoryFixture::verifyHotNoAllocation(
                                 std::array{
@@ -873,7 +883,7 @@ public:
                                                        bytes,
                                                        1u,
                                                        2u},
-                                                   *foreignLoss,
+                                                   foreignLoss.value(),
                                                    id)
                                         && core::StringView(id)
                                             == "RHI-ORIGINAL-DEVICE-LOSS-OBSERVATION-FOREIGN");
@@ -897,7 +907,7 @@ public:
                                     return nullptr;
                                 }));
                         });
-                        foreignLoss.reset();
+                        static_cast<void>(std::move(foreignLoss).takeValue());
                         foreign.reset();
                         assert(!foreignDomain->liveBytes() && !foreignSubscription->liveBytes());
                         std::array<std::shared_ptr<core::CpuMemoryQuota>, 19u> boundPressure{};
@@ -917,10 +927,10 @@ public:
                                 2u},
                             boundPressure,
                             shared ? "whole-slots-shared" : "whole-slots-distinct",
-                            &*loss,
+                            &loss.value(),
                             shared ? "RHI-TYPED-USAGE-SCOPE-INCOMPATIBLE-BUFFER-USAGE" : nullptr);
                         assert(state.nativeClosure->retainedOwnerCount() == owners + 1u);
-                        loss.reset();
+                        static_cast<void>(std::move(loss).takeValue());
                         verifyRetained(
                             *context, pipeline, buffers, sets, wholeQuotas, inputs, state, false);
                         auto* object = const_cast<rhi::DescriptorSet*>(sets[0]->originalObject());
@@ -966,8 +976,8 @@ public:
                         assert(state.nativeClosure && !state.nativeClosure->validate());
                         if (bound) {
                             state.nativeClosure.reset();
-                            auto loss = context->device->observeOriginalDeviceNativeLoss(id);
-                            assert(loss && !id);
+                            auto loss = context->device->observeOriginalDeviceNativeLoss();
+                            assert(loss);
                             state.nativeClosure = rhi_webgpu::WebGpuCanonicalNativeClosure::
                                 prepareOriginalTypedLossBound(state.transaction,
                                     state.stream.program,
@@ -981,7 +991,7 @@ public:
                                         bytes,
                                         1u,
                                         2u},
-                                    *loss,
+                                    loss.value(),
                                     id);
                             assert(state.nativeClosure && !state.nativeClosure->validate()
                                 && !state.nativeClosure->nativeLossDiagnostic());
@@ -1120,14 +1130,13 @@ public:
         assert(!subscription->liveBytes());
         std::puts(
             "BINDLESS_RHI_TYPED_LOSS_BOUND_CLOSURE_PHYSICAL_LOSS_OK registry7 exact-original-subscription native-lost pending-and-committed-groups plan-reject CPU-cancel journal-empty full-quotas-reclaimed hot0 query0 recording-closed");
-        // This original context uses the accepted creation receipt's physical
-        // loss gate; it does not opt into a logical NativeLossReceiver binding.
+        // The receipt keeps its physical-loss diagnostic. Shared publication and
+        // descriptor joins observe availability first without a logical receiver.
         assert(lossContext_->receipt->status()
                 == rhi_webgpu::WebGpuOriginalArtifactComputeCreation::Status::DeviceLost
             && core::StringView(lossContext_->receipt->validate())
                 == "RHI-ARTIFACT-CREATION-DEVICE-LOST");
-        verifyTerminalRejected(
-            lossState_, lossWholeQuotas_, "RHI-ARTIFACT-CREATION-DEVICE-LOST", true);
+        verifyTerminalRejected(lossState_, lossWholeQuotas_, "RHI-DEVICE-LOST", true);
         assert(lossState_.transaction->commitOriginalPendingOwnership());
         assert(!lossState_.transaction->abandonOriginalPendingOwnership()
             && lossState_.transaction->journalEmpty() && lossState_.transaction->validate());
@@ -1142,11 +1151,8 @@ public:
             && lossTypedState_.nativeClosure->validate());
         assert(lossTypedContext_->receipt->status()
             == rhi_webgpu::WebGpuOriginalArtifactComputeCreation::Status::DeviceLost);
-        verifyTerminalRejected(lossTypedState_,
-            lossTypedWholeQuotas_,
-            "RHI-ARTIFACT-CREATION-DEVICE-LOST",
-            true,
-            false);
+        verifyTerminalRejected(
+            lossTypedState_, lossTypedWholeQuotas_, "RHI-DEVICE-LOST", true, false);
         assert(lossTypedState_.transaction->commitOriginalPendingOwnership());
         assert(!lossTypedState_.transaction->abandonOriginalPendingOwnership()
             && lossTypedState_.transaction->journalEmpty());

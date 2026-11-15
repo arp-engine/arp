@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 
 namespace arp::audio {
 
@@ -83,30 +84,46 @@ struct AudioTelemetry {
     std::array<float, static_cast<std::size_t>(AudioBus::Count)> busVolumes{1.0f, 1.0f, 1.0f, 1.0f};
 };
 
-class ARP_API AudioSystem final {
+namespace detail {
+struct AudioCommandIdentity;
+}
+
+enum class AudioBatchStatus : std::uint8_t {
+    Ready,
+    InvalidConfiguration,
+    InvalidCommand,
+    CapacityExceeded,
+    VoiceIdExhausted,
+    WrongOwner,
+    WrongThread,
+    AlreadySubmitted,
+    QueueFull
+};
+
+// SPSC producer-side candidate. Preparing/discarding has no mixer effects.
+// Clip samples remain caller-owned through actual voice completion, including
+// time spent waiting in a candidate or the command queue.
+class ARP_API AudioCommandBatch final {
 public:
-    explicit AudioSystem(AudioSystemDesc desc = {});
-    ~AudioSystem();
-    AudioSystem(const AudioSystem&) = delete;
-    AudioSystem& operator=(const AudioSystem&) = delete;
-    AudioStatus status() const noexcept;
-    bool startDevice() noexcept;
-    void stopDevice() noexcept;
-    VoiceId play(AudioClipView clip, float volume = 1.0f, bool loop = false) noexcept;
+    AudioCommandBatch(AudioCommandBatch&& other) noexcept;
+    AudioCommandBatch& operator=(AudioCommandBatch&& other) noexcept;
+    AudioCommandBatch(const AudioCommandBatch&) = delete;
+    AudioCommandBatch& operator=(const AudioCommandBatch&) = delete;
+    AudioBatchStatus status() const noexcept;
+
+    std::size_t size() const noexcept { return size_; }
+
     VoiceId play(const AudioPlayRequest& request) noexcept;
-    AudioStatus stop(VoiceId voice) noexcept;
-    AudioStatus setVolume(VoiceId voice, float volume) noexcept;
-    AudioStatus setPosition(VoiceId voice, AudioSpatialParams spatial) noexcept;
-    AudioStatus setBusVolume(AudioBus bus, float volume) noexcept;
-    AudioStatus setListener(AudioListenerState listener) noexcept;
-    bool completionObserved(VoiceId voice) const noexcept;
-    void suspend() noexcept;
-    void resume() noexcept;
-    // Deterministic offline rendering path used by unit and hidden-window smoke tests.
-    void render(float* outputInterleavedStereo, std::uint32_t frameCount) noexcept;
-    AudioTelemetry telemetry() const noexcept;
+    AudioBatchStatus stop(VoiceId voice) noexcept;
+    AudioBatchStatus setVolume(VoiceId voice, float volume) noexcept;
+    AudioBatchStatus setPosition(VoiceId voice, AudioSpatialParams spatial) noexcept;
+    AudioBatchStatus setBusVolume(AudioBus bus, float volume) noexcept;
+    AudioBatchStatus setListener(AudioListenerState listener) noexcept;
+    AudioBatchStatus suspend() noexcept;
+    AudioBatchStatus resume() noexcept;
 
 private:
+    friend class AudioSystem;
     enum class CommandType : std::uint8_t {
         Play,
         Stop,
@@ -126,6 +143,51 @@ private:
         AudioBus bus = AudioBus::Sfx;
         AudioListenerState listener{};
     };
+
+    explicit AudioCommandBatch(core::SharedPtr<detail::AudioCommandIdentity> identity) noexcept;
+    AudioBatchStatus append(const Command& command, bool valid = true) noexcept;
+    core::SharedPtr<detail::AudioCommandIdentity> identity_;
+    std::array<Command, kAudioCommandCapacity - 1u> commands_{};
+    std::size_t size_ = 0u;
+    AudioBatchStatus status_ = AudioBatchStatus::Ready;
+};
+
+class ARP_API AudioSystem final {
+public:
+    explicit AudioSystem(AudioSystemDesc desc = {});
+    ~AudioSystem();
+    AudioSystem(const AudioSystem&) = delete;
+    AudioSystem& operator=(const AudioSystem&) = delete;
+    AudioStatus status() const noexcept;
+    bool startDevice() noexcept;
+    void stopDevice() noexcept;
+    VoiceId play(AudioClipView clip, float volume = 1.0f, bool loop = false) noexcept;
+    VoiceId play(const AudioPlayRequest& request) noexcept;
+    AudioStatus stop(VoiceId voice) noexcept;
+    AudioStatus setVolume(VoiceId voice, float volume) noexcept;
+    AudioStatus setPosition(VoiceId voice, AudioSpatialParams spatial) noexcept;
+    AudioStatus setBusVolume(AudioBus bus, float volume) noexcept;
+    AudioStatus setListener(AudioListenerState listener) noexcept;
+    bool completionObserved(VoiceId voice) const noexcept;
+    void suspend() noexcept;
+    void resume() noexcept;
+    AudioCommandBatch beginCommandBatch() const noexcept;
+    // One release publication exposes the complete batch to the callback.
+    // QueueFull changes neither queue nor candidate; retry on the same producer.
+    // This reserves queue slots, not mixer voices. Voice exhaustion is still
+    // reported by mixer telemetry. All producers must obey the SPSC contract.
+    AudioBatchStatus submitBatch(AudioCommandBatch& batch) noexcept;
+    // Ordered, synchronous views of producer-owned candidates. Validation and
+    // queue admission cover every batch before one release publication. No
+    // candidate pointer crosses into the command queue. Failure consumes none.
+    AudioBatchStatus submitBatches(std::initializer_list<AudioCommandBatch*> batches) noexcept;
+    // Deterministic offline rendering path used by unit and hidden-window smoke tests.
+    void render(float* outputInterleavedStereo, std::uint32_t frameCount) noexcept;
+    AudioTelemetry telemetry() const noexcept;
+
+private:
+    using CommandType = AudioCommandBatch::CommandType;
+    using Command = AudioCommandBatch::Command;
 
     struct Voice {
         VoiceId id{};
@@ -148,7 +210,7 @@ private:
     std::array<Command, kAudioCommandCapacity> commands_{};
     std::atomic<std::uint32_t> commandWrite_{0u};
     std::atomic<std::uint32_t> commandRead_{0u};
-    std::atomic<std::uint64_t> nextVoice_{1u};
+    core::SharedPtr<detail::AudioCommandIdentity> commandIdentity_;
     std::atomic<std::uint64_t> submittedCommands_{0u}, droppedCommands_{0u}, renderedFrames_{0u};
     std::atomic<std::uint32_t> activeVoices_{0u};
     std::array<std::atomic<std::uint64_t>, kMaxAudioVoices> completedVoices_{};

@@ -1,4 +1,6 @@
-#include "rhi/gpu_pipeline.h"
+#include "rhi/frontend/model/shader_reflection.h"
+#include "rhi/frontend/model/validation_result.h"
+#include "rhi/gpu_common.h"
 #include "rhi/semantics/push_constant_validation_values.h"
 
 #include <optional>
@@ -93,13 +95,38 @@ ValidationResult validatePushConstantCommand(
     return {id == nullptr, id ? id : ""};
 }
 
-const char* pushConstantBindingDiagnostic(const core::pmr::Vector<PushConstantRange>& ranges,
-    ShaderStage passType,
-    ShaderStage stages,
-    std::uint32_t offsetBytes,
-    std::uint32_t sizeBytes,
+PushConstantBindingFacts PushConstantBindingFacts::prepare(
+    const core::pmr::Vector<PushConstantRange>& ranges,
     const ShaderReflectionDesc* reflection) noexcept
 {
+    PushConstantBindingFacts result;
+    result.layoutPresent = true;
+    result.rangeCount = ranges.size() == 1u ? 1u : 0u;
+    if (result.rangeCount) {
+        result.rangeOffset = ranges[0].offsetBytes;
+        result.rangeBytes = ranges[0].sizeBytes;
+        result.rangeStages = ranges[0].stages;
+    }
+    if (reflection) {
+        result.reflectionPresent = true;
+        result.reflectionVersionValid =
+            reflection->pushConstantContractVersion == "AtomicFullBlockPush/1";
+        result.reflectionBytes = reflection->pushConstantByteCount;
+        if (const auto stages = parseAtomicFullBlockPushStages(reflection->pushConstantStages)) {
+            result.reflectionStagesValid = true;
+            result.reflectionStages = *stages;
+        }
+    }
+    return result;
+}
+
+const char* PushConstantBindingFacts::diagnostic(ShaderStage passType,
+    ShaderStage stages,
+    std::uint32_t offsetBytes,
+    std::uint32_t sizeBytes) const noexcept
+{
+    if (!layoutPresent)
+        return "[PC-E005] pipeline must be bound before push constant update";
     if (stages == ShaderStage::None) {
         return "[PC-E001] shader stage visibility must not be None";
     }
@@ -117,35 +144,44 @@ const char* pushConstantBindingDiagnostic(const core::pmr::Vector<PushConstantRa
     }
 
     // AtomicFullBlockPush: exactly one range, offset 0, exact size match.
-    if (ranges.size() != 1) {
+    if (rangeCount != 1u) {
         return "[PC-E007] pipeline layout must declare exactly 1 push-constant range";
     }
 
-    const auto& range = ranges[0];
-    if (range.offsetBytes != 0) {
+    if (rangeOffset != 0) {
         return "[PC-E008] sole push-constant range must start at offset 0";
     }
-    if (range.sizeBytes != sizeBytes) {
+    if (rangeBytes != sizeBytes) {
         return "[PC-E009] push size does not match pipeline layout range size";
     }
-    if (!reflection) {
+    if (!reflectionPresent) {
         return "[PC-E015] push-constant binding requires generated reflection";
     }
-    if (reflection->pushConstantContractVersion != "AtomicFullBlockPush/1") {
+    if (!reflectionVersionValid) {
         return "[PC-E015] reflection push-constant contract version is not AtomicFullBlockPush/1";
     }
-    if (reflection->pushConstantByteCount != range.sizeBytes) {
+    if (reflectionBytes != rangeBytes) {
         return "[PC-E009] reflection push-constant size does not match pipeline layout";
     }
-    const auto reflectionStages = parseAtomicFullBlockPushStages(reflection->pushConstantStages);
-    if (!reflectionStages || !coversStages(range.stages, *reflectionStages)
-        || !coversStages(*reflectionStages, stages)) {
+    if (!reflectionStagesValid || !coversStages(rangeStages, reflectionStages)
+        || !coversStages(reflectionStages, stages)) {
         return "[PC-E016] reflection stage visibility does not cover the push request or pipeline layout";
     }
-    if (!coversStages(range.stages, stages)) {
+    if (!coversStages(rangeStages, stages)) {
         return "[PC-E010] requested stages not covered by pipeline push-constant range";
     }
     return nullptr;
+}
+
+const char* pushConstantBindingDiagnostic(const core::pmr::Vector<PushConstantRange>& ranges,
+    ShaderStage passType,
+    ShaderStage stages,
+    std::uint32_t offsetBytes,
+    std::uint32_t sizeBytes,
+    const ShaderReflectionDesc* reflection) noexcept
+{
+    return PushConstantBindingFacts::prepare(ranges, reflection)
+        .diagnostic(passType, stages, offsetBytes, sizeBytes);
 }
 
 ValidationResult validatePushConstantBinding(const core::pmr::Vector<PushConstantRange>& ranges,

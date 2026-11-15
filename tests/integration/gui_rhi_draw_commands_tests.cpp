@@ -26,12 +26,6 @@ arp::rhi::ShaderPackageDesc makeGuiShaderPackage()
     shaderPackage.artifacts.reflectionPath = "gui.reflection.yaml";
     shaderPackage.reflection.pushConstantByteCount = sizeof(arp::renderer::GuiPushConstants);
     shaderPackage.reflection.descriptorBindings.push_back({
-        0,
-        0,
-        arp::rhi::DescriptorType::UniformBuffer,
-        arp::rhi::ShaderStage::Vertex | arp::rhi::ShaderStage::Fragment,
-    });
-    shaderPackage.reflection.descriptorBindings.push_back({
         1,
         0,
         arp::rhi::DescriptorType::SampledTexture,
@@ -118,17 +112,19 @@ void rendererFacadeSourceIsRhiOnly()
     assert(source.find("rhi::RenderPipeline") != std::pmr::string::npos);
     assert(source.find("recordGuiRhiDrawPlan") != std::pmr::string::npos);
     assert(source.find("recordFxaaPass") != std::pmr::string::npos);
-    assert(source.find("recordParticleDrawPlan") != std::pmr::string::npos);
+    assert(source.find("const PreparedParticleFrame& prepared") != std::pmr::string::npos);
+    assert(source.find("recordFrameSet") == std::pmr::string::npos);
     assert(source.find("createCommandList") == std::pmr::string::npos);
 }
 
 void guiRhiDrawCommandsUseExplicitPushConstantData()
 {
     const auto source = readSourceFile(findSourceFile("src/renderer/gui/gui_rhi_draw_commands.h"));
-    assert(source.find("pass->pushConstants") != std::pmr::string::npos);
+    assert(source.find("pass.value()->pushConstants") != std::pmr::string::npos);
     assert(source.find("&command.pushConstants") != std::pmr::string::npos);
     assert(source.find("kGuiQuadIndexCount") != std::pmr::string::npos);
-    assert(source.find("pass->bindIndexBuffer(*desc.indexBuffer, rhi::IndexFormat::Uint32, 0u)")
+    assert(source.find(
+               "pass.value()->bindIndexBuffer(*desc.indexBuffer, rhi::IndexFormat::Uint32, 0u)")
         != std::pmr::string::npos);
     assert(source.find("drawIndexed(\n            kGuiQuadIndexCount") != std::pmr::string::npos);
     assert(source.find("command.firstVertex,\n            0") == std::pmr::string::npos);
@@ -151,14 +147,16 @@ void rendererFacadeRecordsGuiThroughRhiDevice()
     assert(created.success);
     assert(renderer.graphicsPipeline());
 
-    auto colorTarget = device->createTexture({
-        "GuiFacadeBackbuffer",
-        {640, 360, 1},
-        TextureFormat::Bgra8Unorm,
-        TextureUsage::RenderAttachment,
-        MemoryUsage::GpuOnly,
-        ResourceState::ColorAttachment,
-    });
+    auto colorTarget = device
+                           ->createTexture({
+                               "GuiFacadeBackbuffer",
+                               {640, 360, 1},
+                               TextureFormat::Bgra8Unorm,
+                               TextureUsage::RenderAttachment,
+                               MemoryUsage::GpuOnly,
+                               ResourceState::ColorAttachment,
+                           })
+                           .takeValue();
     assert(colorTarget);
 
     RenderFrameContext frame{
@@ -178,6 +176,12 @@ void rendererFacadeRecordsGuiThroughRhiDevice()
     const auto drawn = renderer.drawFrame(frame, makeDrawData());
     assert(drawn.success);
     assert(device->queue().submitCount() == submitCountBeforeDraw + 1u);
+    auto many = makeDrawData();
+    many.quads.resize(64u, many.quads.front());
+    assert(renderer.drawFrame(frame, many).success);
+    assert(device->queue().submitCount() == submitCountBeforeDraw + 2u);
+    const auto empty = renderer.drawFrame(frame, arp::gui::DebugDrawData{});
+    assert(!empty.success && device->queue().submitCount() == submitCountBeforeDraw + 2u);
 }
 
 void guiRendererPipelineUsesExplicitViewportAndScissor()
@@ -203,7 +207,7 @@ void guiRendererPipelineUsesL2AlphaBlendAndVulkanLowersIt()
     const auto particleRendererSource =
         readSourceFile(findSourceFile("src/renderer/particles/particle_renderer.h"));
     const auto vulkanPipelineSource =
-        readSourceFile(findSourceFile("src/rhi/backends/vulkan/vulkan_native_pipelines.cpp"));
+        readSourceFile(findSourceFile("src/rhi/backends/vulkan/vulkan_native_resources.cpp"));
     assert(rendererSource.find("BlendFactor::SrcAlpha") != std::pmr::string::npos);
     assert(rendererSource.find("BlendFactor::OneMinusSrcAlpha") != std::pmr::string::npos);
     assert(rendererSource.find("desc.colorTargets.push_back") != std::pmr::string::npos);
@@ -534,9 +538,9 @@ void guiRendererAtlasDescriptorContractIsExplicit()
     assert(layout.bindings[1].stages == arp::rhi::ShaderStage::Fragment);
 
     const auto pipelineLayout = arp::renderer::detail::guiPipelineLayoutDesc();
-    assert(pipelineLayout.descriptorSets.size() == 2u);
-    assert(pipelineLayout.descriptorSets[0].layoutName == std::pmr::string("GuiFrameSet"));
-    assert(pipelineLayout.descriptorSets[1].layoutName == std::pmr::string("GuiAtlasSet"));
+    assert(pipelineLayout.descriptorSets.size() == 1u);
+    assert(pipelineLayout.descriptorSets[0].set == 1u);
+    assert(pipelineLayout.descriptorSets[0].layoutName == std::pmr::string("GuiAtlasSet"));
 
     const auto source = readSourceFile(findSourceFile("src/renderer/gui/gui_rhi_draw_commands.h"));
     assert(source.find("bindDescriptorSet(1, *desc.atlasDescriptorSet)") != std::pmr::string::npos);
@@ -565,65 +569,40 @@ int main()
     guiRendererAtlasDescriptorContractIsExplicit();
     rendererFacadeRecordsGuiThroughRhiDevice();
 
-    const auto guiPlan = makeDrawPlan();
+    auto guiPlan = makeDrawPlan();
+    guiPlan.commands.back().textured = true;
+    guiPlan.commands.back().pushConstants.flags[0] = 1.0f;
     assert(guiPlan.success);
     assert(guiPlan.commands.size() == 2u);
 
     auto device = createNullDevice();
-    auto colorTarget = device->createTexture({
-        "GuiRhiBackbuffer",
-        {640, 360, 1},
-        TextureFormat::Bgra8Unorm,
-        TextureUsage::RenderAttachment,
-        MemoryUsage::GpuOnly,
-        ResourceState::Undefined,
-    });
-    auto uploadSource = device->createBuffer({
-        "GuiRhiUploadSource",
-        256,
-        ResourceUsage::CopySrc,
-        MemoryUsage::CpuToGpu,
-        ResourceState::Undefined,
-    });
-    auto vertexBuffer = device->createBuffer({
-        "GuiRhiVertices",
-        256,
-        ResourceUsage::VertexBuffer | ResourceUsage::CopyDst,
-        MemoryUsage::GpuOnly,
-        ResourceState::Undefined,
-    });
-    auto indexBuffer = device->createBuffer({
-        "GuiRhiIndices",
-        6u * sizeof(std::uint32_t),
-        ResourceUsage::IndexBuffer,
-        MemoryUsage::CpuToGpu,
-        ResourceState::ShaderRead,
-    });
-    auto frameConstants = device->createBuffer({
-        "GuiRhiFrameConstants",
-        256,
-        ResourceUsage::UniformBuffer | ResourceUsage::CopyDst,
-        MemoryUsage::CpuToGpu,
-        ResourceState::Undefined,
-    });
-    assert(colorTarget && uploadSource && vertexBuffer && indexBuffer && frameConstants);
-
-    DescriptorLayoutDesc frameLayout;
-    frameLayout.name = "GuiFrameSet";
-    frameLayout.bindings.push_back({
-        0,
-        DescriptorType::UniformBuffer,
-        ShaderStage::Vertex | ShaderStage::Fragment,
-    });
+    auto colorTarget = device
+                           ->createTexture({
+                               "GuiRhiBackbuffer",
+                               {640, 360, 1},
+                               TextureFormat::Bgra8Unorm,
+                               TextureUsage::RenderAttachment,
+                               MemoryUsage::GpuOnly,
+                               ResourceState::Undefined,
+                           })
+                           .takeValue();
+    auto indexBuffer = device
+                           ->createBuffer({
+                               "GuiRhiIndices",
+                               6u * sizeof(std::uint32_t),
+                               ResourceUsage::IndexBuffer,
+                               MemoryUsage::CpuToGpu,
+                               ResourceState::ShaderRead,
+                           })
+                           .takeValue();
+    assert(colorTarget && indexBuffer);
     const auto atlasLayout = arp::renderer::detail::guiAtlasDescriptorLayout();
     PipelineLayoutDesc pipelineLayoutDesc;
-    pipelineLayoutDesc.descriptorLayouts.push_back(frameLayout);
     pipelineLayoutDesc.descriptorLayouts.push_back(atlasLayout);
-    pipelineLayoutDesc.descriptorSets.push_back({0, frameLayout.name});
     pipelineLayoutDesc.descriptorSets.push_back({1, atlasLayout.name});
     pipelineLayoutDesc.pushConstantRanges.push_back(
         {ShaderStage::Vertex | ShaderStage::Fragment, 0, sizeof(GuiPushConstants)});
-    auto pipelineLayout = device->createPipelineLayout(pipelineLayoutDesc);
+    auto pipelineLayout = device->createPipelineLayout(pipelineLayoutDesc).takeValue();
     assert(pipelineLayout);
 
     auto shaderPackage = makeGuiShaderPackage();
@@ -636,47 +615,44 @@ int main()
     pipelineDesc.vertexShader = {"gui.slang", "vsMain", ShaderStage::Vertex};
     pipelineDesc.fragmentShader = {"gui.slang", "fsMain", ShaderStage::Fragment};
     pipelineDesc.colorFormat = TextureFormat::Bgra8Unorm;
-    auto pipeline = device->createRenderPipeline(pipelineDesc);
+    auto pipeline = device->createRenderPipeline(pipelineDesc).takeValue();
     assert(pipeline);
 
-    auto atlasTexture = device->createTexture({
-        "GuiRhiAtlas",
-        {1, 1, 1},
-        TextureFormat::Rgba8Unorm,
-        TextureUsage::Sampled,
-        MemoryUsage::GpuOnly,
-        ResourceState::ShaderRead,
-    });
+    auto atlasTexture = device
+                            ->createTexture({
+                                "GuiRhiAtlas",
+                                {1, 1, 1},
+                                TextureFormat::Rgba8Unorm,
+                                TextureUsage::Sampled,
+                                MemoryUsage::GpuOnly,
+                                ResourceState::ShaderRead,
+                            })
+                            .takeValue();
     assert(atlasTexture);
-    auto atlasView = device->createTextureView(*atlasTexture,
-        {
-            "GuiRhiAtlasView",
-            TextureFormat::Rgba8Unorm,
-            TextureUsage::Sampled,
-            TextureViewDimension::Texture2D,
-        });
-    auto atlasSampler = device->createSampler({
-        "GuiRhiAtlasSampler",
-        SamplerFilter::Linear,
-        SamplerFilter::Linear,
-        SamplerAddressMode::ClampToEdge,
-        SamplerAddressMode::ClampToEdge,
-        SamplerAddressMode::ClampToEdge,
-    });
+    auto atlasView = device
+                         ->createTextureView(*atlasTexture,
+                             {
+                                 "GuiRhiAtlasView",
+                                 TextureFormat::Rgba8Unorm,
+                                 TextureUsage::Sampled,
+                                 TextureViewDimension::Texture2D,
+                             })
+                         .takeValue();
+    auto atlasSampler = device
+                            ->createSampler({
+                                "GuiRhiAtlasSampler",
+                                SamplerFilter::Linear,
+                                SamplerFilter::Linear,
+                                SamplerAddressMode::ClampToEdge,
+                                SamplerAddressMode::ClampToEdge,
+                                SamplerAddressMode::ClampToEdge,
+                            })
+                            .takeValue();
     assert(atlasView && atlasSampler);
 
-    auto arena = device->createDescriptorArena({"GuiRhiArena", 2, 3});
+    auto arena = device->createDescriptorArena({"GuiRhiArena", 1, 2}).takeValue();
     assert(arena);
-    auto descriptorSet = arena->allocateDescriptorSet({"GuiFrameSet", frameLayout});
-    assert(descriptorSet);
-    const auto descriptorWritten = descriptorSet->write({
-        0,
-        DescriptorType::UniformBuffer,
-        frameConstants->id(),
-        DescriptorResourceKind::Buffer,
-    });
-    assert(descriptorWritten.success);
-    auto atlasSet = arena->allocateDescriptorSet({"GuiAtlasSet", atlasLayout});
+    auto atlasSet = arena->allocateDescriptorSet({"GuiAtlasSet", atlasLayout}).takeValue();
     assert(atlasSet);
     const auto atlasViewWritten = atlasSet->write({
         0,
@@ -693,82 +669,37 @@ int main()
     });
     assert(atlasSamplerWritten.success);
 
-    auto rejectedEncoder = device->createCommandEncoder({"GuiRhiMissingAtlasSetTest"});
-    assert(rejectedEncoder);
-    auto rejected = recordGuiRhiDrawPlan(*rejectedEncoder,
-        GuiRhiDrawDesc{
-            *colorTarget,
-            *pipeline,
-            guiPlan,
-            {
-                1,
-                "GuiPipelineLayout",
-                sizeof(GuiPushConstants),
-                2,
-                2,
-                0,
-                1,
-                2,
-                "GuiFrameSet",
-                "GuiAtlasSet",
-            },
-            vertexBuffer.get(),
-            indexBuffer.get(),
-            uploadSource.get(),
-            descriptorSet.get(),
-        });
+    GuiRhiDrawDesc draw{*colorTarget, *pipeline, guiPlan};
+    draw.indexBuffer = indexBuffer.get();
+    auto rejectedEncoder =
+        device->createCommandEncoder({"GuiRhiDescriptorRefusalTest"}).takeValue();
+    auto rejected = recordGuiRhiDrawPlan(*rejectedEncoder, draw);
     assert(!rejected.success);
     assert(rejected.diagnostics.find("atlas set") != std::pmr::string::npos);
+    assert(rejectedEncoder->recordedCommandCount() == 0u);
 
-    auto encoder = device->createCommandEncoder({"GuiRhiDrawCommandTest"});
+    draw.atlasDescriptorSet = atlasSet.get();
+    draw.indexBuffer = nullptr;
+    rejected = recordGuiRhiDrawPlan(*rejectedEncoder, draw);
+    assert(!rejected.success);
+    assert(rejected.diagnostics.find("explicit quad index buffer") != std::pmr::string::npos);
+    assert(rejectedEncoder->recordedCommandCount() == 0u);
+    draw.indexBuffer = indexBuffer.get();
+    auto encoder = device->createCommandEncoder({"GuiRhiDrawCommandTest"}).takeValue();
     assert(encoder);
-    auto recorded = recordGuiRhiDrawPlan(*encoder,
-        GuiRhiDrawDesc{
-            *colorTarget,
-            *pipeline,
-            guiPlan,
-            {
-                1,
-                "GuiPipelineLayout",
-                sizeof(GuiPushConstants),
-                2,
-                2,
-                0,
-                1,
-                2,
-                "GuiFrameSet",
-                "GuiAtlasSet",
-            },
-            vertexBuffer.get(),
-            indexBuffer.get(),
-            uploadSource.get(),
-            descriptorSet.get(),
-            atlasSet.get(),
-        });
+    auto recorded = recordGuiRhiDrawPlan(*encoder, draw);
 
     assert(recorded.success);
     assert(recorded.diagnostics.empty());
-    assert(recorded.framePlan.success);
-    assert(recorded.framePlan.plan.passes.size() == 1u);
-    assert(recorded.framePlan.plan.passes[0].descriptorSetCount == 2u);
-    assert(recorded.framePlan.plan.passes[0].descriptorLayoutNameCount == 2u);
-    assert(recorded.framePlan.plan.passes[0].descriptorLayoutNames[0]
-        == std::pmr::string("GuiFrameSet"));
-    assert(recorded.framePlan.plan.passes[0].descriptorLayoutNames[1]
-        == std::pmr::string("GuiAtlasSet"));
-    assert(recorded.descriptorSetBound);
-    assert(recorded.backendOwnedUploadStaging);
-    assert(recorded.recordedUploadCommandCount == 1u);
-    assert(recorded.recordedDrawCommandCount == guiPlan.commands.size());
-    assert(recorded.recordedThroughCommandEncoder);
-    assert(!recorded.usedRemovedModuleCompatibility);
-    assert(!recorded.nativeHandleExposedToRenderer);
+    assert(encoder->recordedCommandCount() == 5u + 2u * guiPlan.commands.size());
+    assert(!colorTarget->allocation().nativeHandleExposed
+        && !pipeline->nativeHandleExposedToUpperLayer());
 
     auto commandBuffer = encoder->finish();
     assert(commandBuffer);
-    const auto submitted = device->queue().submit(*commandBuffer);
+    const auto submitted = device->queue().submit(*commandBuffer.value());
     assert(submitted.success);
-    assert(submitted.submittedCommandCount == commandBuffer->commandCount());
+    assert(submitted.submittedCommandCount == commandBuffer.value()->commandCount());
 
     return 0;
 }

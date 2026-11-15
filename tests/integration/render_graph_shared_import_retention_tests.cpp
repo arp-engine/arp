@@ -3,6 +3,7 @@
 #include "renderer/render_graph/frame_graph_executor.h"
 #include "renderer/render_graph/render_graph.h"
 #include "rhi/backends/null/null_backend.h"
+#include "rhi/frontend/resource/resource_device_validation.h"
 
 #ifdef ARP_TEST_VULKAN
 #include "tests/fixtures/vulkan_heap_owner_fixture.h"
@@ -32,9 +33,10 @@ void expect(const char* actual, const char* expected)
 
 void prepare(rhi::GpuDevice& device)
 {
-    assert(!device.prepareOriginalDeviceLifetime({1u, true, 1u, 2u, cpuBytes}, quota()));
-    assert(!device.prepareOriginalResourceRegistration(
-        {1u, true, 4u, 4u, 0u, 19u, cpuBytes}, quota()));
+    assert(device.prepareOriginalDeviceLifetime({1u, true, 1u, 2u, cpuBytes}, quota()).ok());
+    assert(
+        device.prepareOriginalResourceRegistration({1u, true, 4u, 4u, 0u, 19u, cpuBytes}, quota())
+            .ok());
 }
 
 auto poolFor(rhi::GpuDevice& device)
@@ -131,8 +133,8 @@ void lifetime(rhi::GpuDevice& device)
         std::weak_ptr<rhi::GpuBuffer> observedBuffer;
         {
             Graph graph(device, pool);
-            auto texture = core::shareUnique(device.createTexture(textureDesc()));
-            auto buffer = core::shareUnique(device.createBuffer(bufferDesc()));
+            auto texture = core::shareUnique(device.createTexture(textureDesc()).takeValue());
+            auto buffer = core::shareUnique(device.createBuffer(bufferDesc()).takeValue());
             assert(texture && buffer);
             assert(texture->sharedOwnerMatches(texture) && buffer->sharedOwnerMatches(buffer));
             observedTexture = texture;
@@ -217,8 +219,8 @@ void rejection(rhi::GpuDevice& device, rhi::GpuDevice& foreign)
         auto pool = poolFor(device);
         auto persistent = storage(*pool, failure == 4u ? 1u : 2u);
         Graph graph(device, pool);
-        auto texture = core::shareUnique(device.createTexture(textureDesc()));
-        auto buffer = core::shareUnique(device.createBuffer(bufferDesc()));
+        auto texture = core::shareUnique(device.createTexture(textureDesc()).takeValue());
+        auto buffer = core::shareUnique(device.createBuffer(bufferDesc()).takeValue());
         auto unrelated = core::makeShared<unsigned>(0u);
         if (failure == 0u)
             graph.importTextureRef(std::shared_ptr<rhi::GpuTexture>(unrelated, texture.get()));
@@ -228,7 +230,8 @@ void rejection(rhi::GpuDevice& device, rhi::GpuDevice& foreign)
             graph.importTextureRef(
                 std::shared_ptr<rhi::GpuTexture>(std::shared_ptr<void>{}, texture.get()));
         else if (failure == 3u)
-            graph.importBufferRef(core::shareUnique(foreign.createBuffer(bufferDesc())));
+            graph.importBufferRef(
+                core::shareUnique(foreign.createBuffer(bufferDesc()).takeValue()));
         else if (failure == 4u) {
             graph.importTextureRef(texture);
             graph.importBufferRef(buffer);
@@ -237,7 +240,8 @@ void rejection(rhi::GpuDevice& device, rhi::GpuDevice& foreign)
         else if (failure == 6u)
             graph.createBuffer(bufferDesc());
         else if (failure == 7u)
-            graph.importTextureRef(core::shareUnique(foreign.createTexture(textureDesc())));
+            graph.importTextureRef(
+                core::shareUnique(foreign.createTexture(textureDesc()).takeValue()));
         else if (failure == 8u)
             graph.importBufferRef(
                 std::shared_ptr<rhi::GpuBuffer>(std::shared_ptr<void>{}, buffer.get()));
@@ -245,9 +249,10 @@ void rejection(rhi::GpuDevice& device, rhi::GpuDevice& foreign)
             auto unregistered = rhi::createNullDevice();
             if (failure == 9u)
                 graph.importTextureRef(
-                    core::shareUnique(unregistered->createTexture(textureDesc())));
+                    core::shareUnique(unregistered->createTexture(textureDesc()).takeValue()));
             else
-                graph.importBufferRef(core::shareUnique(unregistered->createBuffer(bufferDesc())));
+                graph.importBufferRef(
+                    core::shareUnique(unregistered->createBuffer(bufferDesc()).takeValue()));
         } else if (failure == 11u) {
             graph.importTextureRef(std::shared_ptr<rhi::GpuTexture>(unrelated, texture.get()));
             texture.reset();
@@ -285,7 +290,7 @@ void rejection(rhi::GpuDevice& device, rhi::GpuDevice& foreign)
     expect(missing.prepareCompiledRetirementSource(invalid, quota()), "RG-SHARED-IMPORTS-VERSION");
     invalid.sharedImports = {1u, false};
     expect(missing.prepareCompiledRetirementSource(invalid, quota()), "RG-SHARED-IMPORTS-OPT-IN");
-    auto stale = core::shareUnique(device.createBuffer(bufferDesc()));
+    auto stale = core::shareUnique(device.createBuffer(bufferDesc()).takeValue());
     missing.importBufferRef(stale);
     assert(!missing.prepareCompiledRetirementSource(budget(), quota()));
     device.retireOriginalDeviceLifetime();
@@ -313,8 +318,8 @@ void nativeOwners()
     Compiled result;
     {
         Graph graph(*device, pool);
-        auto texture = core::shareUnique(device->createTexture(textureDesc()));
-        auto buffer = core::shareUnique(device->createBuffer(bufferDesc()));
+        auto texture = core::shareUnique(device->createTexture(textureDesc()).takeValue());
+        auto buffer = core::shareUnique(device->createBuffer(bufferDesc()).takeValue());
         observedTexture = rhi_vulkan::vulkanRhiNativePayload(*texture);
         observedBuffer = rhi_vulkan::vulkanRhiNativePayload(*buffer);
         graph.importTextureRef(texture);
@@ -358,8 +363,8 @@ void allocationRollback()
     prepare(*device);
     auto pool = poolFor(*device);
     auto persistent = storage(*pool);
-    auto texture = core::shareUnique(device->createTexture(textureDesc()));
-    auto buffer = core::shareUnique(device->createBuffer(bufferDesc()));
+    auto texture = core::shareUnique(device->createTexture(textureDesc()).takeValue());
+    auto buffer = core::shareUnique(device->createBuffer(bufferDesc()).takeValue());
     auto measured = quota();
     {
         Graph graph(*device, pool);

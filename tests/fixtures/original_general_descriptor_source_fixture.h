@@ -1,7 +1,8 @@
 #pragma once
-
 #include "cpu_quota_factory_fixture.h"
-#include "rhi/frontend/command_sources.h"
+#include "rhi/frontend/command/command_sources.h"
+#include "rhi/frontend/resource/completed_depth_texture_source.h"
+#include "rhi/frontend/resource/resource_device_validation.h"
 
 #include <cassert>
 #include <cstdio>
@@ -157,7 +158,7 @@ public:
         auto quota = core::makeShared<core::CpuMemoryQuota>(65536u);
         auto lifetime = core::makeShared<core::CpuMemoryQuota>(65536u);
         auto registry = core::makeShared<core::CpuMemoryQuota>(65536u);
-        assert(!device.prepareOriginalDeviceLifetime({1u, true, 1u, 2u, 65536u}, lifetime));
+        assert(device.prepareOriginalDeviceLifetime({1u, true, 1u, 2u, 65536u}, lifetime).ok());
         rhi::OriginalResourceRegistrationBudget registrations;
         registrations.contractVersion = 3u;
         registrations.prototypeOptIn = true;
@@ -166,12 +167,12 @@ public:
             + rhi::OriginalResourceRegistrationContract::perResourceOwnerCount
             + rhi::OriginalResourceRegistrationContract::perDescriptorOwnerCount;
         registrations.maxCpuMetadataBytes = 65536u;
-        assert(!device.prepareOriginalResourceRegistration(registrations, registry));
+        assert(device.prepareOriginalResourceRegistration(registrations, registry).ok());
         {
             core::CpuMemoryQuotaScope scope(quota);
             rhi::DescriptorArenaDesc ad;
             ad.maxSets = ad.maxDescriptors = 1u;
-            auto arena = core::shareUnique(device.createOriginalDescriptorArena(ad));
+            auto arena = core::shareUnique(device.createOriginalDescriptorArena(ad).takeValue());
             assert(arena);
             rhi::DescriptorSetDesc sd;
             sd.layout.name = "General Source Null validator";
@@ -179,12 +180,13 @@ public:
             b.type = rhi::DescriptorType::UniformBuffer;
             b.stages = rhi::ShaderStage::Compute;
             sd.layout.bindings.push_back(b);
-            auto object = device.allocateOriginalDescriptorSet(arena, sd);
-            if (!object)
+            auto created = device.allocateOriginalDescriptorSet(arena, sd);
+            if (!created)
                 std::fprintf(stderr,
                     "General Source Null allocation: %s\n",
-                    device.lastOriginalResourceRegistrationDiagnostic().data());
-            assert(object);
+                    created.status().diagnosticId());
+            assert(created);
+            auto object = std::move(created).takeValue();
             const auto* original = object.get();
             const auto revision = object->contentRevision();
             const char* diagnostic = nullptr;

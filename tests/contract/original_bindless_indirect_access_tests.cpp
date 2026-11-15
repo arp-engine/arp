@@ -1,10 +1,10 @@
 #include "../fixtures/bindless_produced_program_fixture.h"
-#include "rhi/frontend/bindless_root_callback.h"
-#include "rhi/frontend/bindless_root_sequence.h"
-#include "rhi/frontend/command_indirect_accesses.h"
-#include "rhi/frontend/resource_state_sequence.h"
+#include "rhi/frontend/bindless/bindless_root_callback.h"
+#include "rhi/frontend/bindless/bindless_root_sequence.h"
+#include "rhi/frontend/command/command_indirect_accesses.h"
 #include "rhi/semantics/bindless_root_program_lowering.h"
 #include "rhi/semantics/command_state_lowering.h"
+#include "rhi/semantics/resource_state_sequence.h"
 
 #include <cassert>
 #include <limits>

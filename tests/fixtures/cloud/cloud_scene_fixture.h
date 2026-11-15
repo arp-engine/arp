@@ -1,10 +1,12 @@
 #pragma once
 
+#include "3d/cloud_render_capture.h"
 #include "3d/scene_3d.h"
 #include "cloud_fixture.h"
 #include "core/io/file_io.h"
 #include "renderer/volumetric_cloud/cloud_scene_binding.h"
 #include "resource/cloud_asset_cooked.h"
+#include "resource/cloud_asset_resource.h"
 #include "resource/resource_contract.h"
 
 namespace arp::tests::cloud {
@@ -17,6 +19,8 @@ public:
     scene3d::Scene3DRenderQueue queue;
     renderer::cloud::CloudSceneBindingDesc bindingDesc;
     std::shared_ptr<const renderer::cloud::CloudSceneBinding> binding;
+    renderer::RenderResourceRegistry renderResources{{1, 4, 1024 * 1024, 0}};
+    renderer::RenderResourceLease density;
     core::pmr::String recipe;
     assets::cloud::CloudCookDesc recipeDesc;
 
@@ -60,9 +64,24 @@ public:
         bindingDesc.maxReferenceBytes = 128u;
         bindingDesc.maxCpuBytes = 65536u;
         bindingDesc.quota = core::makeShared<core::CpuMemoryQuota>(bindingDesc.maxCpuBytes);
-        assert(renderer::cloud::CloudSceneBinding::create(queue, resources, bindingDesc, binding)
+        assert(
+            renderer::cloud::CloudSceneBinding::create(request(), resources, bindingDesc, binding)
                 .success);
+        auto result = renderResources.publish({0, 1, 1}, binding);
+        assert(result.status == renderer::RenderResourceStatus::Success);
+        density = std::move(result.lease);
     }
+
+    renderer::cloud::CloudResourceRequest request() const
+    {
+        renderer::cloud::CloudResourceRequest result;
+        assert(scene3d::CloudRenderCapture::captureRequest(
+            queue, bindingDesc.maxReferenceBytes, result)
+                .success);
+        return result;
+    }
+
+    renderer::RenderCloudState cloudState() const { return {queue.cloud().layer, density}; }
 
     resource::ResourceLoadContext context() const
     {

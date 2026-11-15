@@ -3,13 +3,25 @@
 #include "renderer/pipeline/custom_render_frame_workload.h"
 #include "renderer/pipeline/render_pipeline.h"
 #include "renderer/pipeline/scene_runtime_pipeline_payload.h"
-#include "renderer/scene_runtime_frame.h"
+#include "scene/presentation/scene_runtime_metadata.h"
 #include "scene/scene_traversal_snapshot.h"
+#include "tests/fixtures/owned_render_payload.h"
 #include "ui/ui.h"
 
 #include <cassert>
 
 namespace {
+
+struct RuntimeTag {
+    static constexpr auto name = arp::renderer::kSceneRuntimePipelinePayloadContract;
+};
+
+struct WrongTag {
+    static constexpr auto name = "renderer/WrongPayload";
+};
+template <class Tag, std::uint32_t Version = 2>
+using RuntimeToken = arp::test::
+    RenderPayloadToken<arp::renderer::CustomWorkloadPayloadKind::SceneDrawPlan, Tag, Version>;
 
 arp::scene::SceneTraversalSnapshot makeSnapshot()
 {
@@ -79,24 +91,14 @@ arp::renderer::SceneRuntimePipelinePayload makePayload(
     const arp::renderer::RendererSceneRuntimeFrame& frame)
 {
     return {
-        &snapshot,
-        &cameras,
-        &queue3D,
-        &queue2D,
-        &uiQueue,
-        &frame,
+        frame,
     };
 }
 
-arp::renderer::CustomWorkloadPayloadRef makePayloadRef(
+arp::renderer::OwnedRenderPayload makePayloadRef(
     const arp::renderer::SceneRuntimePipelinePayload& payload)
 {
-    return {
-        arp::renderer::CustomWorkloadPayloadKind::SceneDrawPlan,
-        &payload,
-        arp::renderer::kSceneRuntimePipelinePayloadContract,
-        arp::renderer::kSceneRuntimePipelinePayloadVersion,
-    };
+    return arp::test::captureRenderPayload(payload);
 }
 
 void assertContains(const arp::core::pmr::String& haystack, const char* needle)
@@ -106,23 +108,23 @@ void assertContains(const arp::core::pmr::String& haystack, const char* needle)
 
 void render_frame_request_exposes_scene_payload_contract_metadata()
 {
-    static int scenePayloadToken = 0;
-
-    const auto sceneSection = arp::renderer::CustomWorkloadSection::enabled({
-        arp::renderer::CustomWorkloadPayloadKind::SceneDrawPlan,
-        &scenePayloadToken,
-        arp::renderer::kSceneRuntimePipelinePayloadContract,
-        arp::renderer::kSceneRuntimePipelinePayloadVersion,
-    });
-
+    auto snapshot = makeSnapshot();
+    auto cameras = makeCameras();
+    auto queue3D = make3DQueue();
+    arp::scene2d::Scene2DRenderQueue queue2D;
+    arp::ui::RenderQueue uiQueue;
+    const auto frame = makeRendererFrame(snapshot, cameras, queue3D);
+    auto payload = makePayload(snapshot, cameras, queue3D, queue2D, uiQueue, frame);
+    const auto sceneSection =
+        arp::renderer::CustomWorkloadSection::enabled(makePayloadRef(payload));
     arp::renderer::RenderFrameRequest request;
-    request.pipelinePayload = sceneSection.payload().object;
-    request.pipelinePayloadContractName = sceneSection.payload().contractName;
-    request.pipelinePayloadContractVersion = sceneSection.payload().contractVersion;
-
-    assert(request.pipelinePayload == &scenePayloadToken);
-    assert(request.pipelinePayloadContractName != nullptr);
-    assert(request.pipelinePayloadContractVersion == 1u);
+    request.ownedPayload = sceneSection.payload();
+    payload.rendererFrame.reset();
+    const auto* retained = request.ownedPayload.as<arp::renderer::SceneRuntimePipelinePayload>();
+    assert(retained && retained->rendererFrame
+        && retained->rendererFrame->drawItemCount() == frame.drawItemCount());
+    assert(request.ownedPayload.contractVersion()
+        == arp::renderer::kSceneRuntimePipelinePayloadVersion);
 }
 
 void workload_exposes_scene_payload_contract_metadata()
@@ -145,8 +147,9 @@ void workload_exposes_scene_payload_contract_metadata()
     const arp::renderer::CustomRenderFrameWorkload workload(desc);
     const auto validated = workload.validate();
     assert(validated.success);
-    assert(
-        workload.scenePayloadContractName() == arp::renderer::kSceneRuntimePipelinePayloadContract);
+    assert(std::strcmp(workload.scenePayloadContractName(),
+               arp::renderer::kSceneRuntimePipelinePayloadContract)
+        == 0);
     assert(workload.scenePayloadContractVersion()
         == arp::renderer::kSceneRuntimePipelinePayloadVersion);
 }
@@ -167,7 +170,8 @@ void scene_payload_validation_accepts_complete_contract()
     assert(validation.diagnostics.empty());
 
     const auto section = arp::renderer::CustomWorkloadSection::enabled(makePayloadRef(payload));
-    assert(arp::renderer::sceneRuntimePipelinePayloadFrom(section) == &payload);
+    assert(arp::renderer::sceneRuntimePipelinePayloadFrom(section)->rendererFrame->drawItemCount()
+        == frame.drawItemCount());
 }
 
 void scene_payload_validation_reports_deterministic_failures()
@@ -180,54 +184,43 @@ void scene_payload_validation_reports_deterministic_failures()
     const auto frame = makeRendererFrame(snapshot, cameras, queue3D);
     auto payload = makePayload(snapshot, cameras, queue3D, queue2D, uiQueue, frame);
 
-    auto missingObject = makePayloadRef(payload);
-    missingObject.object = nullptr;
+    arp::renderer::OwnedRenderPayload missingObject;
     auto validation = arp::renderer::validateSceneRuntimePipelinePayload(missingObject);
     assert(!validation.success);
     assertContains(validation.diagnostics, "payload object");
 
-    auto missingContractName = makePayloadRef(payload);
-    missingContractName.contractName = nullptr;
-    validation = arp::renderer::validateSceneRuntimePipelinePayload(missingContractName);
-    assert(!validation.success);
-    assertContains(validation.diagnostics, "contract name");
-
-    auto missingVersion = makePayloadRef(payload);
-    missingVersion.contractVersion = 0u;
-    validation = arp::renderer::validateSceneRuntimePipelinePayload(missingVersion);
-    assert(!validation.success);
-    assertContains(validation.diagnostics, "contract version");
-
-    auto wrongName = makePayloadRef(payload);
-    wrongName.contractName = "renderer/WrongPayload";
+    const auto wrongName = arp::test::captureRenderPayload(RuntimeToken<WrongTag>{});
     validation = arp::renderer::validateSceneRuntimePipelinePayload(wrongName);
     assert(!validation.success);
     assertContains(validation.diagnostics, "contract name mismatch");
 
-    auto wrongVersion = makePayloadRef(payload);
-    wrongVersion.contractVersion = 99u;
+    const auto wrongVersion = arp::test::captureRenderPayload(RuntimeToken<RuntimeTag, 99>{});
     validation = arp::renderer::validateSceneRuntimePipelinePayload(wrongVersion);
     assert(!validation.success);
     assertContains(validation.diagnostics, "contract version mismatch");
 
+    const auto spoof = arp::test::captureRenderPayload(RuntimeToken<RuntimeTag>{});
+    validation = arp::renderer::validateSceneRuntimePipelinePayload(spoof);
+    assert(!validation.success);
+    assertContains(validation.diagnostics, "payload type mismatch");
+
     arp::renderer::RendererSceneRuntimeFrame invalidFrame;
     auto invalidFramePayload =
         makePayload(snapshot, cameras, queue3D, queue2D, uiQueue, invalidFrame);
-    validation =
-        arp::renderer::validateSceneRuntimePipelinePayload(makePayloadRef(invalidFramePayload));
+    validation = arp::renderer::validateSceneRuntimePipelinePayload(invalidFramePayload);
     assert(!validation.success);
     assertContains(validation.diagnostics, "RendererSceneRuntimeFrame status");
 
-    payload.resolvedCameras = nullptr;
-    validation = arp::renderer::validateSceneRuntimePipelinePayload(makePayloadRef(payload));
+    payload.rendererFrame.reset();
+    validation = arp::renderer::validateSceneRuntimePipelinePayload(payload);
     assert(!validation.success);
-    assertContains(validation.diagnostics, "resolved cameras");
+    assertContains(validation.diagnostics, "requires a RendererSceneRuntimeFrame");
 
-    payload = makePayload(snapshot, cameras, queue3D, queue2D, uiQueue, frame);
-    payload.scene2DQueue = nullptr;
-    validation = arp::renderer::validateSceneRuntimePipelinePayload(makePayloadRef(payload));
+    // V1's identity cannot make an unrelated storage layout a current payload.
+    const auto old = arp::test::captureRenderPayload(RuntimeToken<RuntimeTag, 1>{});
+    validation = arp::renderer::validateSceneRuntimePipelinePayload(old);
     assert(!validation.success);
-    assertContains(validation.diagnostics, "2D queue");
+    assertContains(validation.diagnostics, "contract version mismatch");
 }
 
 } // namespace

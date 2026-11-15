@@ -1,6 +1,6 @@
 #pragma once
 #include "cpu_quota_factory_fixture.h"
-#include "rhi/frontend/transfer_upload_content_transaction.h"
+#include "rhi/frontend/transfer/transfer_upload_content_transaction.h"
 #include "texture_upload_packing_fixture.h"
 
 #include <array>

@@ -1,8 +1,8 @@
 #pragma once
 
 #include "core/memory/cpu_allocator.h"
+#include "rhi/frontend/model/validation_result.h"
 #include "rhi/gpu_capabilities.h"
-#include "rhi/gpu_descriptors.h"
 #include "rhi/semantics/native_backend_capabilities.h"
 
 #include <cstdint>
@@ -11,6 +11,24 @@
 #include <vector>
 
 namespace arp::rhi::semantics {
+
+// VulkanIndirectDrawAdmission/1. Captured once from queried limits, supported
+// features, actual vkCreateDevice enablement and immutable command dispatch.
+// No resource contents or runtime ownership enter this pure-value rule.
+struct VulkanIndirectDrawFacts {
+    bool queried = false;
+    std::uint32_t maxDrawCount = 0u;
+    bool multiDrawIndirectEnabled = false;
+    bool drawIndirectCountEnabled = false;
+};
+
+const char* vulkanIndirectDrawDiagnostic(
+    const VulkanIndirectDrawFacts& facts, std::uint32_t drawCount, bool gpuCounted) noexcept;
+
+// Intersect declarations with actual execution facts without enabling any
+// feature omitted by the caller's existing contract.
+void applyVulkanIndirectDrawFacts(
+    NativeBackendCapabilityContract& contract, const VulkanIndirectDrawFacts& facts);
 
 enum class CommandRecordingIntent {
     PrimaryCommandBuffer,
@@ -183,5 +201,9 @@ rhi::ValidationResult validateNativeCommandLoweringUse(
     NativeCommandSemantic semantic,
     rhi::FallbackMode expectedFallback,
     std::string_view operation);
+
+// Fixed timestamp capability rule, shared with workload lowering. No temporary
+// workload, container, string or native query is needed to capture this gate.
+const char* timestampCommandDiagnostic(const NativeBackendCapabilityContract&) noexcept;
 
 } // namespace arp::rhi::semantics

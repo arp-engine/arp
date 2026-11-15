@@ -2,7 +2,7 @@
 #include "network/network_module.h"
 #include "tests/fixtures/http_server_fixture.h"
 
-namespace arp::scriptvm::test {
+namespace arp::script::test {
 using core::pmr::String;
 
 class ScriptServerFixture : public arp::network::http::test::ServerFixture {
@@ -25,4 +25,4 @@ public:
     ModuleRegistry modules;
 };
 
-} // namespace arp::scriptvm::test
+} // namespace arp::script::test

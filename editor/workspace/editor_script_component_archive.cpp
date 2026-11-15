@@ -56,7 +56,7 @@ bool sameReloadSchema(
 class ExactReferences final : public reflection::SerializationContext {
 public:
     ExactReferences(const scene::Scene& scene,
-        const scriptvm::ScriptComponentIdentity& identity,
+        const script::ScriptComponentIdentity& identity,
         std::size_t maximum,
         const scene::Scene::IdentityRestoration* transaction = nullptr)
         : scene_(scene), identity_(identity), maximum_(maximum), transaction_(transaction)
@@ -226,13 +226,13 @@ private:
     }
 
     const scene::Scene& scene_;
-    const scriptvm::ScriptComponentIdentity& identity_;
+    const script::ScriptComponentIdentity& identity_;
     std::size_t maximum_;
     const scene::Scene::IdentityRestoration* transaction_;
     mutable core::pmr::Vector<State::Reference> references_;
 };
 
-scriptvm::ScriptComponentIdentity identity(const scene::Component& value)
+script::ScriptComponentIdentity identity(const scene::Component& value)
 {
     const auto* script = dynamic_cast<const scene::ScriptBehaviorComponent*>(&value);
     require(
@@ -248,7 +248,7 @@ struct PreparedValue {
 // Both whole-component archives and form cells use this single domain
 // normalization path. Only SerializationArchive walks nested values/types.
 PreparedValue prepareValue(const scene::Scene& scene,
-    const scriptvm::ScriptComponentIdentity& identity,
+    const script::ScriptComponentIdentity& identity,
     const EditorScriptArchiveBudget& budget,
     const Descriptor& descriptor,
     const Y::Node& node,
@@ -295,7 +295,7 @@ core::SharedPtr<const EditorScriptComponentCatalog> EditorScriptComponentArchive
 
 const EditorScriptModules::Entry& EditorScriptComponentArchive::module(
     const EditorScriptComponentCatalog& catalog,
-    const scriptvm::ScriptComponentIdentity& identity) const
+    const script::ScriptComponentIdentity& identity) const
 {
     require(catalog.find(identity) && catalog.find(identity)->available(),
         "EDITOR-SCRIPT-ARCHIVE-SCHEMA");
@@ -370,7 +370,7 @@ State EditorScriptComponentArchive::capture(
 }
 
 State EditorScriptComponentArchive::binding(
-    const scriptvm::ScriptComponentIdentity& identity, bool enabled) const
+    const script::ScriptComponentIdentity& identity, bool enabled) const
 {
     const auto prepared = catalog();
     const auto& entry = module(*prepared, identity);
@@ -384,7 +384,7 @@ State EditorScriptComponentArchive::binding(
     return state;
 }
 
-State EditorScriptComponentArchive::prepareValues(const scriptvm::ScriptComponentIdentity& identity,
+State EditorScriptComponentArchive::prepareValues(const script::ScriptComponentIdentity& identity,
     bool enabled,
     std::string_view fields,
     reflection::object& values,
@@ -398,7 +398,7 @@ State EditorScriptComponentArchive::prepareValues(const scriptvm::ScriptComponen
     const auto owner = catalog();
     const auto& descriptor = *owner->find(identity)->fields;
     const auto node = Y::parseSingleDocument(fields);
-    values = reflection::object(scriptvm::ScriptComponentInspectionValues{});
+    values = reflection::object(script::ScriptComponentInspectionValues{});
     auto normalized =
         prepareValue(document_.scene(), identity, budget_, descriptor, node, values, transaction);
     state.fields = std::move(normalized.yaml);
@@ -407,7 +407,7 @@ State EditorScriptComponentArchive::prepareValues(const scriptvm::ScriptComponen
     return state;
 }
 
-State EditorScriptComponentArchive::prepare(const scriptvm::ScriptComponentIdentity& identity,
+State EditorScriptComponentArchive::prepare(const script::ScriptComponentIdentity& identity,
     bool enabled,
     std::string_view fields,
     const scene::Scene::IdentityRestoration* transaction) const
@@ -417,7 +417,7 @@ State EditorScriptComponentArchive::prepare(const scriptvm::ScriptComponentIdent
 }
 
 core::pmr::String EditorScriptComponentArchive::prepareField(
-    const scriptvm::ScriptComponentIdentity& identity,
+    const script::ScriptComponentIdentity& identity,
     std::string_view name,
     std::string_view valueYaml) const
 {
@@ -435,7 +435,7 @@ core::pmr::String EditorScriptComponentArchive::prepareField(
 
 const Descriptor& EditorScriptComponentArchive::fieldDescriptor(
     const EditorScriptComponentCatalog& owner,
-    const scriptvm::ScriptComponentIdentity& identity,
+    const script::ScriptComponentIdentity& identity,
     std::string_view name,
     std::size_t depth) const
 {
@@ -458,7 +458,7 @@ const Descriptor& EditorScriptComponentArchive::fieldDescriptor(
 }
 
 reflection::object EditorScriptComponentArchive::readFieldElement(
-    const scriptvm::ScriptComponentIdentity& identity,
+    const script::ScriptComponentIdentity& identity,
     std::string_view name,
     std::size_t depth,
     std::string_view valueYaml) const
@@ -476,7 +476,7 @@ reflection::object EditorScriptComponentArchive::readFieldElement(
 }
 
 core::pmr::String EditorScriptComponentArchive::writeField(
-    const scriptvm::ScriptComponentIdentity& identity,
+    const script::ScriptComponentIdentity& identity,
     std::string_view name,
     const reflection::object& value) const
 {
@@ -484,7 +484,7 @@ core::pmr::String EditorScriptComponentArchive::writeField(
 }
 
 core::pmr::String EditorScriptComponentArchive::writeFieldElement(
-    const scriptvm::ScriptComponentIdentity& identity,
+    const script::ScriptComponentIdentity& identity,
     std::string_view name,
     std::size_t depth,
     const reflection::object& value) const
@@ -532,7 +532,7 @@ bool EditorScriptComponentArchive::replaceFields(
         reflection::object value;
     };
 
-    const auto& fields = values.ptr<scriptvm::ScriptComponentInspectionValues>()->fields;
+    const auto& fields = values.ptr<script::ScriptComponentInspectionValues>()->fields;
     core::pmr::Vector<Write> pending;
     pending.reserve(fields.size());
     for (const auto& field : fields) {
@@ -603,7 +603,7 @@ void EditorScriptComponentArchive::apply(scene::Component& component,
     auto receiver = component.scriptInstance();
     require(receiver.is<reflection::instance>() && receiver.ptr<reflection::instance>()->alive(),
         "EDITOR-SCRIPT-ARCHIVE-CANDIDATE-OWNER");
-    for (const auto& field : values.ptr<scriptvm::ScriptComponentInspectionValues>()->fields)
+    for (const auto& field : values.ptr<script::ScriptComponentInspectionValues>()->fields)
         receiver.ptr<reflection::instance>()->slot(field.first) = field.second;
     component.setEnabled(state.enabled);
     require(

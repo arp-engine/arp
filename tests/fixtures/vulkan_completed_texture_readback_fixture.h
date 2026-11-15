@@ -1,6 +1,6 @@
 #pragma once
 #include "rhi/backends/vulkan/vulkan_backend_objects.h"
-#include "rhi/frontend/transfer_validation.h"
+#include "rhi/semantics/transfer_validation.h"
 
 #include <array>
 #include <cassert>

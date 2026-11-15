@@ -1,21 +1,25 @@
 #pragma once
 #include "cpu_quota_factory_fixture.h"
 #include "device_idle_failure_fixture.h"
+#include "rhi/backends/vulkan/vulkan_native_commands.h"
 #include "rhi/backends/vulkan/vulkan_original_bindless_command.h"
 #include "vulkan_headless_runtime.h"
+#include "vulkan_submission_admission_fixture.h"
 
+#include <algorithm>
+#include <array>
 #include <cstring>
 
 namespace arp::test {
 // Negative observations only. Creation, recording, submission and successful
 // completion use the real driver; these hooks never manufacture success.
 struct RootFenceNegativeObservation {
-    inline static bool withholdCompletion = false, omitQueueEntrypoint = false,
-                       uncertainQueueResult = false, omitIdleEntrypoint = false,
+    inline static bool withholdCompletion = false, uncertainQueueResult = false,
                        uncertainIdleResult = false, rejectQueueInvocation = false,
                        uncertainFenceResult = false;
     inline static VkDevice injectedLostDevice = VK_NULL_HANDLE;
     inline static std::uint64_t queryReadCalls = 0u;
+    inline static std::uint64_t queueSubmitCalls = 0u;
 
     static VKAPI_ATTR VkResult VKAPI_CALL queryResults(VkDevice device,
         VkQueryPool pool,
@@ -33,6 +37,7 @@ struct RootFenceNegativeObservation {
     static VKAPI_ATTR VkResult VKAPI_CALL submit(
         VkQueue queue, std::uint32_t count, const VkSubmitInfo* submissions, VkFence fence)
     {
+        ++queueSubmitCalls;
         if (rejectQueueInvocation)
             return VK_ERROR_UNKNOWN;
         const auto actual = vkQueueSubmit(queue, count, submissions, fence);
@@ -73,12 +78,8 @@ struct RootFenceNegativeObservation {
             return reinterpret_cast<PFN_vkVoidFunction>(&status);
         if (std::strcmp(name, "vkWaitForFences") == 0)
             return reinterpret_cast<PFN_vkVoidFunction>(&wait);
-        if (omitIdleEntrypoint && std::strcmp(name, "vkDeviceWaitIdle") == 0)
-            return nullptr;
         if (std::strcmp(name, "vkDeviceWaitIdle") == 0)
             return reinterpret_cast<PFN_vkVoidFunction>(&idle);
-        if (omitQueueEntrypoint && std::strcmp(name, "vkQueueSubmit") == 0)
-            return nullptr;
         if (std::strcmp(name, "vkQueueSubmit") == 0)
             return reinterpret_cast<PFN_vkVoidFunction>(&submit);
         if (std::strcmp(name, "vkGetQueryPoolResults") == 0)
@@ -92,6 +93,7 @@ struct VulkanOriginalRootTerminalScenario {
     bool deviceIdleDrain = false;
     bool rejectInvocation = false;
     bool uncertainFence = false;
+    bool retirementCapacityRace = false;
 };
 
 // Shared /6 and /8 queue/fence custody checks. The caller supplies its real
@@ -127,7 +129,6 @@ public:
         assert(!scenario.rejectInvocation || scenario.uncertainSubmit);
         assert(!scenario.uncertainFence || scenario.deviceIdleDrain);
         const bool unpublished = scenario.uncertainSubmit || scenario.uncertainFence;
-        const auto queryReadsBefore = Hooks::queryReadCalls;
         const auto& result = binding->originalResult();
         std::weak_ptr<const OriginalCommandRecordingSeal> weakSeal = seal;
         std::weak_ptr<const VulkanBindlessRootNativeClosure> weakClosure = closure;
@@ -137,13 +138,16 @@ public:
                 && root->originalSnapshot()->originalSubmissionBudgetOwner()->used() == 1u);
             checkResources();
         };
-        Hooks::omitQueueEntrypoint = true;
-        bool accepted = true;
-        assert(!command->submit({}, diagnostic, &accepted) && !accepted
-            && diagnostic == "Vulkan RHI native queue submit missing Vulkan entrypoints"
-            && tx->status() == OriginalCommandStateTransaction::Status::Pending);
+        tests::VulkanSubmissionAdmissionFixture::verifyColdMissingEntrypoints();
+        verifyRetirementCapacityRefusal(command, diagnostic);
+        assert(tx->status() == OriginalCommandStateTransaction::Status::Pending);
         checkRetained();
-        Hooks::omitQueueEntrypoint = false;
+        if (scenario.retirementCapacityRace) {
+            verifyRetirementCapacityRefusal(command, diagnostic);
+            assert(tx->status() == OriginalCommandStateTransaction::Status::Pending);
+            checkRetained();
+        }
+        const auto queryReadsBefore = Hooks::queryReadCalls;
         Hooks::withholdCompletion = true;
         Hooks::uncertainQueueResult = scenario.uncertainSubmit;
         Hooks::rejectQueueInvocation = scenario.rejectInvocation;
@@ -197,10 +201,7 @@ public:
                 && !waitIdleAndRetireVulkanRhiSubmittedCommands(foreign.runtime()));
             checkRetained();
             assert(!command->submittedFenceCompleted());
-            Hooks::omitIdleEntrypoint = true;
-            tests::DeviceIdleFailureFixture::verify(
-                device, "RHI-VULKAN-IDLE-COMPLETION-ENTRYPOINT");
-            Hooks::omitIdleEntrypoint = false;
+            tests::VulkanSubmissionAdmissionFixture::verifyColdMissingEntrypoints();
             checkRetained();
             Hooks::uncertainIdleResult = true;
             tests::DeviceIdleFailureFixture::verify(device, "RHI-VULKAN-IDLE-COMPLETION-FAILED");
@@ -238,6 +239,21 @@ public:
         checkResources();
         assert(!command->submit(diagnostic));
         retireCompletedVulkanRhiSubmittedCommands(device);
+    }
+
+private:
+    static void verifyRetirementCapacityRefusal(
+        const std::shared_ptr<rhi_vulkan::VulkanRhiNativeCommandPayload>& command,
+        core::pmr::String& diagnostic)
+    {
+        using namespace rhi_vulkan;
+        using Hooks = RootFenceNegativeObservation;
+        tests::VulkanSubmissionAdmissionFixture pressure(command->runtime());
+        const auto invocations = Hooks::queueSubmitCalls;
+        bool accepted = true;
+        assert(!command->submit({}, diagnostic, &accepted) && !accepted
+            && diagnostic == "RHI-VULKAN-SUBMISSION-RETIREMENT-CAPACITY"
+            && Hooks::queueSubmitCalls == invocations);
     }
 };
 } // namespace arp::test

@@ -1,10 +1,10 @@
 #pragma once
 #include "bindless_package_request_fixture.h"
 #include "original_mixed_root_closure_fixture.h"
-#include "rhi/frontend/bindless_compute_binding.h"
-#include "rhi/frontend/bindless_snapshot.h"
-#include "rhi/frontend/command_sources.h"
-#include "rhi/frontend/completed_depth_texture_source.h"
+#include "rhi/frontend/bindless/bindless_compute_binding.h"
+#include "rhi/frontend/bindless/bindless_snapshot.h"
+#include "rhi/frontend/command/command_sources.h"
+#include "rhi/frontend/resource/completed_depth_texture_source.h"
 #include "rhi/semantics/bindless_entry_access.h"
 #include "rhi/semantics/bindless_original_preparation_lowering.h"
 
@@ -143,14 +143,15 @@ public:
             auto commandQuota = core::makeShared<core::CpuMemoryQuota>(4u * 1024u * 1024u);
             core::CpuMemoryQuotaScope commandScope(commandQuota);
             auto encoder =
-                device.createCommandEncoder({"mixed preparation is not execution", 1u, 1u});
+                device.createCommandEncoder({"mixed preparation is not execution", 1u, 1u})
+                    .takeValue();
             assert(encoder);
             auto pass = encoder->beginComputePass({"mixed preparation is not execution"});
             if (device.backend() == Backend::WebGPU) {
-                assert(!pass && !encoder->lastValidation().success);
+                assert(!pass && !pass.status());
             } else {
-                assert(pass && !pass->setPipeline(*pipeline).success);
-                assert(pass->end().success);
+                assert(pass && !pass.value()->setPipeline(*pipeline).ok());
+                assert(pass.value()->end().ok());
             }
         }
         assert(pool.liveBindings() == prepared.size());
@@ -316,11 +317,13 @@ public:
                             stderr, "mixed snapshot9 cell: %s\n", write.diagnostics.c_str());
                     assert(write.success && !texture.validateOriginalContentIdentity(*before));
                 }
-                auto results = device.createBuffer({"mixed pyramid eight-lane receipt",
-                    8u * sizeof(std::uint32_t),
-                    ResourceUsage::StorageBuffer | ResourceUsage::CopySrc,
-                    MemoryUsage::CpuToGpu,
-                    ResourceState::ShaderWrite});
+                auto results = device
+                                   .createBuffer({"mixed pyramid eight-lane receipt",
+                                       8u * sizeof(std::uint32_t),
+                                       ResourceUsage::StorageBuffer | ResourceUsage::CopySrc,
+                                       MemoryUsage::CpuToGpu,
+                                       ResourceState::ShaderWrite})
+                                   .takeValue();
                 assert(
                     results && snapshot->writeBuffer(snapshot->handle(6u, 0u), *results).success);
                 std::shared_ptr<const OriginalCommandBufferLease> resultSource;
@@ -409,7 +412,7 @@ public:
     {
         using namespace rhi;
         using Lowering = semantics::OriginalBindlessPreparationLowering;
-        for (const auto backend : {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGPU})
+        for (const auto backend : {Backend::Null, Backend::Vulkan, Backend::Metal})
             for (const auto version : {9u, 10u}) {
                 const auto lowering = Lowering::lowering(backend, version);
                 assert(lowering.preparationAvailable == (backend != Backend::Null));
@@ -605,8 +608,7 @@ public:
         assert(
             !OriginalBindlessRootNativeClosureContract::storageProfileDiagnostic(bindingPlan, 13u));
         assert(OriginalBindlessRootNativeClosureContract::storageProfileDiagnostic(plan, 13u));
-        for (const auto backend :
-            {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGPU}) {
+        for (const auto backend : {Backend::Null, Backend::Vulkan, Backend::Metal}) {
             const auto closure =
                 semantics::OriginalBindlessRootNativeClosureLowering::lowering(backend, 13u);
             assert(closure.nativeCorrespondenceAvailable == (backend != Backend::Null));

@@ -1,4 +1,4 @@
-#include "rhi/semantics/webgl_prepared_commands.h"
+#include "rhi/semantics/prepared_graphics_commands.h"
 
 #include <array>
 #include <cassert>
@@ -27,7 +27,7 @@ int main()
              rhi::Backend::Metal,
              rhi::Backend::WebGPU,
              rhi::Backend::WebGL})
-        assert((WebGlPreparedCommandsContract::validate(backend, request) == nullptr)
+        assert((PreparedGraphicsCommandsContract::validate(backend, request) == nullptr)
             == (backend == rhi::Backend::WebGL));
     assert(!PreparedGraphicsCommandsContract::pipelineSwitch(request, false, false));
     assert(PreparedGraphicsCommandsContract::pipelineSwitch(request, false, true));

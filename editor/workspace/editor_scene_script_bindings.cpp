@@ -4,8 +4,8 @@
 
 #include <exception>
 
-bool arp_add_arp_scene_static_plugin(arp::scriptvm::StaticPluginCatalog&);
-bool arp_add_arp_scene2d_static_plugin(arp::scriptvm::StaticPluginCatalog&);
+bool arp_add_arp_scene_static_plugin(arp::script::StaticPluginCatalog&);
+bool arp_add_arp_scene2d_static_plugin(arp::script::StaticPluginCatalog&);
 
 namespace arp::editor {
 core::SharedPtr<EditorSceneScriptBindings> EditorSceneScriptBindings::prepare(

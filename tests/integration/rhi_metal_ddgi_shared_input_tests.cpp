@@ -5,6 +5,7 @@
 #include "rhi/backends/metal/metal_native_resources.h"
 #include "tests/fixtures/capability_override_device.h"
 #include "tests/fixtures/flat_terrain_surface.h"
+#include "tests/fixtures/submission_completion.h"
 
 #include <array>
 #include <cassert>
@@ -74,7 +75,7 @@ bool verifySharedLight(arp::rhi::GpuDevice& device, bool mutateOtherSlot)
     PipelineLayoutDesc layoutDesc;
     layoutDesc.descriptorLayouts.push_back(setLayout);
     layoutDesc.descriptorSets.push_back({0u, setLayout.name});
-    auto layout = device.createPipelineLayout(layoutDesc);
+    auto layout = device.createPipelineLayout(layoutDesc).takeValue();
     assert(layout);
     const core::pmr::String prefix = ARP_INPUT_SHADER_DIR "/ddgi_shared_input_consumer";
     ShaderPackageDesc package;
@@ -96,20 +97,24 @@ bool verifySharedLight(arp::rhi::GpuDevice& device, bool mutateOtherSlot)
     pipelineDesc.layout = layout.get();
     pipelineDesc.shaderPackage = &package;
     pipelineDesc.computeShader = package.entrypoints[0];
-    auto pipeline = device.createComputePipeline(pipelineDesc);
-    auto output = device.createBuffer({"SharedInputOutput",
-        sizeof(SharedLightSample),
-        ResourceUsage::StorageBuffer | ResourceUsage::CopySrc,
-        MemoryUsage::GpuOnly,
-        ResourceState::Undefined});
-    auto readback = device.createBuffer({"SharedInputReadback",
-        sizeof(SharedLightSample),
-        ResourceUsage::CopyDst,
-        MemoryUsage::GpuToCpu,
-        ResourceState::CopyDst});
-    auto arena = device.createDescriptorArena({"SharedInputConsumer", 1u, 3u});
+    auto pipeline = device.createComputePipeline(pipelineDesc).takeValue();
+    auto output = device
+                      .createBuffer({"SharedInputOutput",
+                          sizeof(SharedLightSample),
+                          ResourceUsage::StorageBuffer | ResourceUsage::CopySrc,
+                          MemoryUsage::GpuOnly,
+                          ResourceState::Undefined})
+                      .takeValue();
+    auto readback = device
+                        .createBuffer({"SharedInputReadback",
+                            sizeof(SharedLightSample),
+                            ResourceUsage::CopyDst,
+                            MemoryUsage::GpuToCpu,
+                            ResourceState::CopyDst})
+                        .takeValue();
+    auto arena = device.createDescriptorArena({"SharedInputConsumer", 1u, 3u}).takeValue();
     assert(pipeline && output && readback && arena);
-    auto set = arena->allocateDescriptorSet({"SharedInputConsumer", setLayout});
+    auto set = arena->allocateDescriptorSet({"SharedInputConsumer", setLayout}).takeValue();
     assert(set);
     assert(
         set->write({0u,
@@ -128,42 +133,40 @@ bool verifySharedLight(arp::rhi::GpuDevice& device, bool mutateOtherSlot)
                        DescriptorResourceKind::Buffer})
             .success);
     const auto record = [&] {
-        auto encoder = device.createCommandEncoder({"SharedInputConsumer"});
+        auto encoder = device.createCommandEncoder({"SharedInputConsumer"}).takeValue();
         assert(encoder);
         if (lightBuffer.state() != ResourceState::ShaderRead) {
             const auto lightTransition =
                 encoder->transition(lightBuffer, lightBuffer.state(), ResourceState::ShaderRead);
-            if (!lightTransition.success)
+            if (!lightTransition.ok())
                 std::fprintf(stderr,
                     "Shared light transition state=%u: %s\n",
                     static_cast<unsigned>(lightBuffer.state()),
-                    lightTransition.diagnostics.c_str());
-            assert(lightTransition.success);
+                    lightTransition.status().diagnosticId());
+            assert(lightTransition.ok());
         }
         if (influenceBuffer.state() != ResourceState::ShaderRead)
             assert(encoder
                     ->transition(
                         influenceBuffer, influenceBuffer.state(), ResourceState::ShaderRead)
-                    .success);
-        assert(encoder->transition(*output, output->state(), ResourceState::ShaderWrite).success);
+                    .ok());
+        assert(encoder->transition(*output, output->state(), ResourceState::ShaderWrite).ok());
         auto pass = encoder->beginComputePass({"SharedInputConsumer"});
-        assert(pass && pass->setPipeline(*pipeline).success);
-        assert(pass->bindDescriptorSet(0u, *set).success);
-        assert(pass->dispatch(1u, 1u, 1u).success && pass->end().success);
-        assert(encoder->transition(*output, ResourceState::ShaderWrite, ResourceState::CopySrc)
-                .success);
+        assert(pass && pass.value()->setPipeline(*pipeline).ok());
+        assert(pass.value()->bindDescriptorSet(0u, *set).ok());
+        assert(pass.value()->dispatch(1u, 1u, 1u).ok() && pass.value()->end().ok());
+        assert(
+            encoder->transition(*output, ResourceState::ShaderWrite, ResourceState::CopySrc).ok());
         auto copy = encoder->beginTransferPass({"SharedInputReadback"});
         assert(copy
-            && copy
+            && copy.value()
                 ->copyBufferToBuffer(
                     {output->id(), readback->id(), 0u, 0u, sizeof(SharedLightSample)})
-                .success);
-        assert(copy->end().success);
-        return encoder->finish();
-    };
-    const auto fence = [&] {
-        auto owner = core::makeShared<core::UniquePtr<GpuFence>>(device.createFence());
-        return std::shared_ptr<GpuFence>(owner, owner->get());
+                .ok());
+        assert(copy.value()->end().ok());
+        auto finished = encoder->finish();
+        finished.status().requireSuccess();
+        return std::move(finished).takeValue();
     };
     const auto read = [&] {
         SharedLightSample values{};
@@ -177,14 +180,14 @@ bool verifySharedLight(arp::rhi::GpuDevice& device, bool mutateOtherSlot)
         return values;
     };
     auto commands = record();
-    auto completedA = fence();
-    auto gate = device.createTimelineSemaphore(0u);
-    assert(commands && completedA && gate);
-    assert(device.queue()
-            .submit(*commands, gate.get(), 1u, nullptr, 0u, completedA.get())
-            .hasAcceptedWork());
+    std::shared_ptr<const GpuCompletion> completedA;
+    auto gate = device.createTimelineSemaphore(0u).takeValue();
+    assert(commands && gate);
+    assert(tests::submitWithCompletion(
+        device.queue(), *commands, gate.get(), 1u, nullptr, 0u, completedA)
+            .accepted());
     const bool acceptedA = ddgi.acceptPreparedInput(tokenA, completedA);
-    const bool pendingA = !completedA->isSignaled();
+    const bool pendingA = !completedA->completed();
     const bool otherSlotReady = ddgi.inputSlotReady(1u);
     const auto newlyExposedA = ddgi.telemetry().newlyExposedProbeCount;
     bool changed = false, preparedB = false;
@@ -211,7 +214,7 @@ bool verifySharedLight(arp::rhi::GpuDevice& device, bool mutateOtherSlot)
     // Release the real wait before judging any observation; failed assertions
     // must not leave the native queue hung in the fixture's destructor.
     gate->signal(1u);
-    completedA->wait();
+    assert(completedA->wait().ok());
     device.waitIdle();
     const auto sampled = read();
     const std::array<float, 8> expectedA{-1.0f, 0.0f, 0.0f, 8.0f, 0.25f, 1.0f, 1.0f, 2.0f};
@@ -233,10 +236,10 @@ bool verifySharedLight(arp::rhi::GpuDevice& device, bool mutateOtherSlot)
         assert(ddgi.prepareProbeUpdateSchedule(push, 1u).success);
         const auto tokenB = ddgi.preparedHistoryToken();
         auto commandsB = record();
-        auto completedB = fence();
-        assert(device.queue().submit(*commandsB, completedB.get()).hasAcceptedWork());
+        std::shared_ptr<const GpuCompletion> completedB;
+        assert(tests::submitWithCompletion(device.queue(), *commandsB, completedB).accepted());
         assert(ddgi.acceptPreparedInput(tokenB, completedB));
-        completedB->wait();
+        assert(completedB->wait().ok());
         device.waitIdle();
         auto expectedB = expectedA;
         expectedB[0] = 1.0f;
@@ -261,10 +264,11 @@ bool verifySharedLight(arp::rhi::GpuDevice& device, bool mutateOtherSlot)
         push.probeGridOriginHysteresis[0] = 32.0f;
         assert(ddgi.prepareProbeUpdateSchedule(push, 1u).success);
         auto retryCommands = record();
-        auto retryCompleted = fence();
-        assert(device.queue().submit(*retryCommands, retryCompleted.get()).hasAcceptedWork());
+        std::shared_ptr<const GpuCompletion> retryCompleted;
+        assert(
+            tests::submitWithCompletion(device.queue(), *retryCommands, retryCompleted).accepted());
         assert(ddgi.acceptPreparedInput(ddgi.preparedHistoryToken(), retryCompleted));
-        retryCompleted->wait();
+        assert(retryCompleted->wait().ok());
         device.waitIdle();
         const auto retried = read();
         const bool cacheRestored = retried.lights == expectedB && influencesMatch(retried, false);
@@ -280,10 +284,10 @@ bool verifySharedLight(arp::rhi::GpuDevice& device, bool mutateOtherSlot)
     assert(ddgi.prepareProbeUpdateSchedule(push, 1u).success);
     const auto tokenC = ddgi.preparedHistoryToken();
     auto commandsC = record();
-    auto completedC = fence();
-    assert(device.queue().submit(*commandsC, completedC.get()).hasAcceptedWork());
+    std::shared_ptr<const GpuCompletion> completedC;
+    assert(tests::submitWithCompletion(device.queue(), *commandsC, completedC).accepted());
     assert(ddgi.acceptPreparedInput(tokenC, completedC));
-    completedC->wait();
+    assert(completedC->wait().ok());
     device.waitIdle();
     const auto sampledC = read();
     const bool removed =
@@ -304,7 +308,7 @@ int main()
     desc.memoryBudgetBytes = 64u * 1024u * 1024u;
     desc.uploadStagingPageSizeBytes = 128u * 1024u;
     desc.uploadStagingMaxPageCount = 8u;
-    auto device = rhi_metal::createMetalRhiDevice(desc);
+    auto device = rhi_metal::createMetalRhiDevice(desc).takeValue();
     assert(device);
     const bool control = verifySharedLight(*device, false);
     const bool mutation = verifySharedLight(*device, true);

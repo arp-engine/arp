@@ -3,10 +3,13 @@
 #include "core/memory/cpu_allocator.h"
 #include "core/ownership/mutation_journal.h"
 #include "null_backend.h"
+#include "rhi/frontend/memory/allocation_lifetime.h"
 #include "rhi/gpu_bindless.h"
 
+#include <array>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <vector>
 
 namespace arp::rhi::null_backend {
@@ -62,6 +65,9 @@ public:
     void registerSampler(GpuResourceId id);
     void unregisterResource(GpuResourceId id);
     bool ownsResource(GpuResourceId id, RegisteredResourceKind kind) const;
+    // Validator-only dependency identities. Views include their live parent;
+    // these values retain no native storage and grant no recording authority.
+    std::optional<std::array<std::uint64_t, 2u>> recordingDependencies(GpuResourceId id) const;
     bool bufferGpuWritesSealed(GpuResourceId id) const;
     bool bufferGpuTransferWritesSealed(GpuResourceId id) const;
     ValidationResult validateDescriptorResource(DescriptorType type,
@@ -124,17 +130,18 @@ private:
     GpuResourceId id_;
 };
 
-arp::core::UniquePtr<GpuBuffer> createBuffer(
+Result<core::UniquePtr<GpuBuffer>> createBuffer(
     const BufferDesc& desc, const MemoryLedgerPtr& ledger, const ResourceRegistryPtr& registry);
-arp::core::UniquePtr<GpuBufferView> createBufferView(const GpuBuffer& buffer,
+Result<core::UniquePtr<GpuBufferView>> createBufferView(const GpuBuffer& buffer,
     const BufferViewDesc& desc,
     const MemoryLedgerPtr& ledger,
     const ResourceRegistryPtr& registry);
-arp::core::UniquePtr<GpuTexture> createTexture(const TextureDesc& desc,
+Result<core::UniquePtr<GpuTexture>> createTexture(const TextureDesc& desc,
     const MemoryLedgerPtr& ledger,
     const ResourceRegistryPtr& registry,
-    std::shared_ptr<const MemoryLedgerLease> placementLease = {});
-arp::core::UniquePtr<GpuTextureView> createTextureView(const GpuTexture& texture,
+    std::shared_ptr<const MemoryLedgerLease> placementLease = {},
+    std::shared_ptr<common::RecordedTextureStateControl> presentationState = {});
+Result<core::UniquePtr<GpuTextureView>> createTextureView(const GpuTexture& texture,
     const TextureViewDesc& desc,
     const MemoryLedgerPtr& ledger,
     const ResourceRegistryPtr& registry);
@@ -146,18 +153,37 @@ arp::core::UniquePtr<DescriptorArena> createDescriptorArena(
 
 arp::core::UniquePtr<PipelineLayout> createPipelineLayout(const PipelineLayoutDesc& desc);
 PipelineValidationReport validateRenderPipeline(const RenderPipelineDesc& desc);
+const char* renderPipelinePassDiagnostic(const RenderPipeline&,
+    const RenderPassDesc&,
+    std::uint32_t subpassIndex,
+    const core::pmr::Vector<VertexBufferLayoutDesc>*& vertexLayouts) noexcept;
+std::uint64_t ordinaryPipelineRecordingIdentity(
+    const RenderPipeline&, const ResourceRegistryPtr&) noexcept;
+std::uint64_t ordinaryPipelineRecordingIdentity(
+    const ComputePipeline&, const ResourceRegistryPtr&) noexcept;
 PipelineValidationReport validateComputePipeline(const ComputePipelineDesc& desc);
-arp::core::UniquePtr<RenderPipeline> createRenderPipeline(const RenderPipelineDesc& desc);
+Result<arp::core::UniquePtr<RenderPipeline>> createRenderPipeline(
+    const RenderPipelineDesc& desc, const ResourceRegistryPtr&);
 void applyPipelineStateValidation(PipelineValidationReport&, const PipelineStateValidationResult&);
-arp::core::UniquePtr<ComputePipeline> createComputePipeline(const ComputePipelineDesc& desc);
+Result<core::UniquePtr<ComputePipeline>> createComputePipeline(
+    const ComputePipelineDesc& desc, const ResourceRegistryPtr&);
 
-arp::core::UniquePtr<CommandEncoder> createCommandEncoder(const CommandEncoderDesc& desc,
+::arp::rhi::Result<core::UniquePtr<::arp::rhi::CommandEncoder>> createCommandEncoder(
+    const CommandEncoderDesc& desc,
     const BindlessCrossExtension* issuer = nullptr,
     ResourceRegistryPtr registry = {});
+std::shared_ptr<const GpuCompletion> submissionCompletion(const CommandBuffer&) noexcept;
+
 arp::core::UniquePtr<SecondaryCommandEncoder> createSecondaryCommandEncoder(
     const SecondaryCommandEncoderDesc& desc);
 arp::core::UniquePtr<RenderBundleEncoder> createRenderBundleEncoder(const RenderBundleDesc& desc);
 
-arp::core::UniquePtr<Swapchain> createSwapchain(const SwapchainDesc& desc);
+arp::core::UniquePtr<Swapchain> createSwapchain(
+    const SwapchainDesc& desc, const MemoryLedgerPtr& ledger, const ResourceRegistryPtr& registry);
+
+bool resourceRegistryMatches(
+    const GpuBuffer& resource, const std::shared_ptr<ResourceRegistry>& registry) noexcept;
+bool resourceRegistryMatches(
+    const GpuTexture& resource, const std::shared_ptr<ResourceRegistry>& registry) noexcept;
 
 } // namespace arp::rhi::null_backend

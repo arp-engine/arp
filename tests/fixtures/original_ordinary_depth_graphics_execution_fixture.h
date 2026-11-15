@@ -1,7 +1,7 @@
 #pragma once
 #include "ordinary_depth_comparison_oracle_fixture.h"
 #include "original_ordinary_depth_root_fixture.h"
-#include "rhi/frontend/bindless_graphics_execution.h"
+#include "rhi/frontend/bindless/bindless_graphics_execution.h"
 
 #include <chrono>
 #include <cmath>

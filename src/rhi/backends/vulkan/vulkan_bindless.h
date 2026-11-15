@@ -1,7 +1,8 @@
 #pragma once
 
 #include "rhi/backends/vulkan/vulkan_runtime.h"
-#include "rhi/frontend/memory_direct_object_budget.h"
+#include "rhi/frontend/diagnostics/telemetry_direct_objects.h"
+#include "rhi/frontend/memory/memory_direct_object_budget.h"
 #include "rhi/gpu_bindless.h"
 
 namespace arp::rhi_vulkan {

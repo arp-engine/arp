@@ -1,4 +1,4 @@
-#include "pcg/terrain_asset_baker.h"
+#include "resource/terrain_asset_baker.h"
 #include "tests/fixtures/terrain_domain_asset.h"
 
 #include <cassert>
@@ -12,7 +12,7 @@ bool height(void*, float x, float z, float& out)
     return true;
 }
 
-bool weights(void*, float, float, arp::pcg::TerrainBakeWeights& out)
+bool weights(void*, float, float, arp::resource::TerrainBakeWeights& out)
 {
     out.pageA = {255u, 0u, 0u, 0u};
     out.pageB = {0u, 0u, 0u, 0u};
@@ -23,12 +23,12 @@ bool weights(void*, float, float, arp::pcg::TerrainBakeWeights& out)
 int main(int argc, char** argv)
 {
     assert(argc == 2);
-    arp::pcg::TerrainAssetBakeRequest request;
+    arp::resource::TerrainAssetBakeRequest request;
     request.asset = arp::tests::TerrainDomainAssetFixture::description();
     request.sampleHeight = height;
     request.sampleWeights = weights;
-    const auto baked = arp::pcg::bakeTerrainAsset(request);
-    const auto repeated = arp::pcg::bakeTerrainAsset(request);
+    const auto baked = arp::resource::TerrainAssetBaker().bake(request);
+    const auto repeated = arp::resource::TerrainAssetBaker().bake(request);
     assert(baked.success && repeated.success);
     assert(baked.asset.tiles.size() == 4u);
     for (std::size_t index = 0; index < baked.asset.tiles.size(); ++index) {

@@ -1,5 +1,5 @@
 // Contract tests for the shared swapchain frame-slot state machine in
-// rhi/frontend/frame_slot_state_machine.h.
+// rhi/frontend/frame/frame_slot_state_machine.h.
 //
 // This helper consolidates the double-buffer slot bookkeeping that was
 // previously duplicated verbatim across metal_backend_swapchain.cpp,
@@ -7,9 +7,9 @@
 // state-machine semantics so backend swapchains can rely on the helper's
 // invariants without each re-asserting them.
 //
-// Status: Contract Complete.
+// Status: P3 source migration; consolidated acceptance pending.
 
-#include "rhi/frontend/frame_slot_state_machine.h"
+#include "rhi/frontend/frame/frame_slot_state_machine.h"
 
 #include <cassert>
 #include <cstdint>
@@ -114,7 +114,7 @@ void assertClearAllSlotsResetsEverySlotAndCursor()
     const auto next = sm.acquireSlot();
     assert(next.success);
     assert(next.slot == 0);
-    // The serial counter is NOT reset by clearAllSlots (only by reset()).
+    // A surface reset never reissues an earlier frame serial.
     assert(next.serial == 3);
 }
 
@@ -137,7 +137,10 @@ void assertPresentedFrameRetainsItsPhysicalSlotButNotItsPublicHandle()
     StateMachine sm;
     const auto acquired = sm.acquireSlot();
     assert(sm.slotAcquired(acquired.slot, acquired.serial));
+    assert(!sm.slotPresented(acquired.slot));
     assert(sm.markPresented(acquired.slot, acquired.serial));
+    assert(sm.slotPresented(acquired.slot));
+    assert(!sm.slotPresented(sm.slotCount()));
     assert(sm.slotInFlight(acquired.slot, acquired.serial));
     assert(!sm.slotAcquired(acquired.slot, acquired.serial));
     assert(!sm.markPresented(acquired.slot, acquired.serial));
@@ -147,6 +150,7 @@ void assertPresentedFrameRetainsItsPhysicalSlotButNotItsPublicHandle()
     assert(!sm.acquireSlot().success);
 
     sm.clearSlot(acquired.slot);
+    assert(!sm.slotPresented(acquired.slot));
     assert(!sm.slotInFlight(acquired.slot, acquired.serial));
     const auto recycled = sm.acquireSlot();
     assert(recycled.success && recycled.slot == acquired.slot);
@@ -167,22 +171,6 @@ void assertMarkInFlightStampsExplicitSerialWithoutAdvancingCounter()
     assert(next.slot == 1);
     assert(next.serial == 1);
     assert(sm.frameSerial() == 1);
-}
-
-void assertResetClearsSlotsAndSerial()
-{
-    StateMachine sm;
-    sm.acquireSlot();
-    sm.acquireSlot();
-    assert(sm.frameSerial() == 2);
-
-    sm.reset();
-    assert(!sm.anySlotInFlight());
-    assert(sm.frameSerial() == 0);
-    // After reset the first acquire yields serial 1 again.
-    const auto first = sm.acquireSlot();
-    assert(first.success);
-    assert(first.serial == 1);
 }
 
 void assertRoundRobinCursorWrapsAround()
@@ -236,7 +224,6 @@ int main()
     assertSlotInFlightRejectsStaleSerial();
     assertPresentedFrameRetainsItsPhysicalSlotButNotItsPublicHandle();
     assertMarkInFlightStampsExplicitSerialWithoutAdvancingCounter();
-    assertResetClearsSlotsAndSerial();
     assertRoundRobinCursorWrapsAround();
     assertFourSlotVariantSupportsMoreThanDoubleBuffer();
     return 0;

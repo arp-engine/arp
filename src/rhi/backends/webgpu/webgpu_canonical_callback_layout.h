@@ -1,6 +1,6 @@
 #pragma once
 #include "rhi/backends/webgpu/native_validation.h"
-#include "rhi/frontend/resource_device_native_loss.h"
+#include "rhi/frontend/resource/resource_device_native_loss.h"
 
 namespace arp::rhi_webgpu {
 // Shared by cold admission and the real canonical callback pool. A native scope

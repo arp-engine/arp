@@ -28,11 +28,15 @@ public:
         bufferDesc.sizeBytes = 16u;
         bufferDesc.usage = rhi::ResourceUsage::StorageBuffer;
         bufferDesc.initialState = rhi::ResourceState::ShaderRead;
-        auto buffer = createWebGpuNativeBufferPayload(bufferDesc);
+        auto buffer = createWebGpuNativeBufferPayload(bufferDesc).takeValue();
         assert(buffer && buffer->buffer);
         auto sampler = createWebGpuNativeSamplerPayload(rhi::SamplerDesc{});
         assert(sampler && sampler->sampler);
-        auto group = core::makeShared<WebGpuNativeDescriptorGroupPayload>();
+        WebGpuNativeDescriptorBindingPayload retainedSampler;
+        retainedSampler.binding = {1u, rhi::DescriptorType::Sampler, rhi::ShaderStage::Compute, 1u};
+        retainedSampler.sampler = sampler;
+        auto group = core::makeShared<WebGpuNativeDescriptorGroupPayload>(
+            core::pmr::Vector<WebGpuNativeDescriptorBindingPayload>{retainedSampler});
         auto device = emscripten_webgpu_get_device();
         assert(device);
         std::array<WGPUBindGroupLayoutEntry, 2> layoutEntries{
@@ -67,10 +71,6 @@ public:
         group->group = wgpuDeviceCreateBindGroup(device, &groupDesc);
         assert(group->group);
         wgpuDeviceRelease(device);
-        WebGpuNativeDescriptorBindingPayload retainedSampler;
-        retainedSampler.binding = {1u, rhi::DescriptorType::Sampler, rhi::ShaderStage::Compute, 1u};
-        retainedSampler.sampler = sampler;
-        group->bindings.push_back(std::move(retainedSampler));
         rhi::RenderBundleDesc bundleDesc;
         bundleDesc.label = "retirement empty native bundle";
         bundleDesc.maxCommandCount = 1u;

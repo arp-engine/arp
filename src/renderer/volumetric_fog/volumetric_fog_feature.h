@@ -1,6 +1,7 @@
 #pragma once
 
 #include "renderer/render_graph/render_graph.h"
+#include "renderer/scene/render_environment.h"
 #include "renderer/volumetric_fog/fog_contract.h"
 
 namespace arp::renderer::fog {
@@ -29,9 +30,16 @@ struct FogShadowInput {
     core::Vec3 selectionOrigin{};
 };
 
+// Selected directional light values. No game identity or source queue lookup.
+struct FogDirectionalLight {
+    core::Vec3 direction{0, -1, 0}, color{1, 1, 1};
+    float intensity = 1;
+    bool castShadow = false;
+};
+
 struct FogGraphContext {
     render_graph::FrameGraph& graph;
-    const scene3d::Scene3DRenderQueue& scene;
+    RenderEnvironment environment;
     render_graph::TextureHandle color;
     render_graph::TextureHandle depth;
     core::Mat4 view;
@@ -41,7 +49,7 @@ struct FogGraphContext {
     // canonical projections while reconstruction keeps the exact raster camera.
     core::Vec2 projectionJitter{};
     core::Vec3 cameraPosition;
-    scene3d::Scene3DLightBinding primaryLight;
+    FogDirectionalLight primaryLight;
     FogShadowInput shadow;
     std::uint64_t cameraId = 1u;
     std::uint64_t sceneRevision = 0u;
@@ -94,7 +102,7 @@ public:
 
     const char* validateSubmission(render_graph::PassSubmissionToken token) const noexcept override;
     void onSubmitted(render_graph::PassSubmissionToken token,
-        const std::shared_ptr<const rhi::GpuFence>& completion) noexcept override;
+        const std::shared_ptr<const rhi::GpuCompletion>& completion) noexcept override;
 
 private:
     struct Pipeline {
@@ -109,7 +117,7 @@ private:
         std::shared_ptr<rhi::GpuBuffer> constants, volumes, medium, scattering, history, integrated;
         std::array<core::UniquePtr<rhi::DescriptorSet>, 5> sets;
         std::array<core::UniquePtr<rhi::GpuTextureView>, 6> views;
-        std::shared_ptr<const rhi::GpuFence> completion;
+        std::shared_ptr<const rhi::GpuCompletion> completion;
         FogConstants parameters{};
         core::pmr::Vector<FogGpuVolume> authoredVolumes;
         core::Mat4 projection;
@@ -119,7 +127,10 @@ private:
     };
 
     FogResult createPipelines();
-    FogResult createSlots();
+    FogResult createSlots(const FogGrid& grid,
+        core::pmr::Vector<FrameSlot>& slots,
+        core::UniquePtr<rhi::DescriptorArena>& arena,
+        std::shared_ptr<rhi::GpuBuffer>& emptyHistory);
     bool idle() const noexcept;
     void recordCompute(render_graph::RenderContext& context,
         std::uint32_t pass,

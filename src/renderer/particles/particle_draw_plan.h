@@ -1,8 +1,8 @@
 #pragma once
 
 #include "core/memory/cpu_allocator.h"
-#include "renderer/particles/particle_system.h"
-#include "renderer/scene/scene.h"
+#include "renderer/particles/particle_types.h"
+#include "renderer/scene/scene_constants.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -448,13 +448,17 @@ inline TrailBeamDrawPlan buildTrailBeamDrawPlan(
         appendBeamSegmentVertices(plan.vertices, *start, *end);
     } else {
         // Trail: order by emitterIndex + trailIndex, emit segment quads
-        std::stable_sort(filtered.begin(),
+        std::sort(filtered.begin(),
             filtered.end(),
             [](const ParticleInstance* a, const ParticleInstance* b) {
                 if (a->emitterIndex != b->emitterIndex) {
                     return a->emitterIndex < b->emitterIndex;
                 }
-                return a->trailIndex < b->trailIndex;
+                if (a->trailIndex != b->trailIndex)
+                    return a->trailIndex < b->trailIndex;
+                // Points refer to one contiguous input array. Break ties in
+                // source order without a default-allocator stable_sort scratch.
+                return a < b;
             });
 
         float maxTrailWidth = 0.1f;

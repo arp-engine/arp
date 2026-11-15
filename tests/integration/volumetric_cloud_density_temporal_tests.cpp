@@ -64,7 +64,7 @@ void density(rhi::GpuDevice& device,
     std::cout << "Cloud density retained=" << retained << " GPU/CPU maxError=" << worst
               << " range=[" << minimum << ',' << maximum << "]\n";
     if (retained)
-        probe.verifyRetainedRetirement(runtime, false);
+        probe.verifyNativeRetirement(runtime, false);
 }
 
 void temporal(rhi::GpuDevice& device,
@@ -119,7 +119,7 @@ void temporal(rhi::GpuDevice& device,
     std::cout << "Cloud temporal retained=" << retained
               << " GPU perspective/ortho/dolly/depth-rejection/reset passed\n";
     if (retained)
-        probe.verifyRetainedRetirement(runtime, true);
+        probe.verifyNativeRetirement(runtime, true);
 }
 
 void raymarch(rhi::GpuDevice& device,
@@ -268,11 +268,11 @@ void raymarch(rhi::GpuDevice& device,
                     quarantined, duplicate, runtime, dropWrapper, true, true);
             }
         } else if (fixture == 17u)
-            probe.verifyRetainedTemporalChain(p, actual, runtime, dropWrapper);
+            probe.verifyNativeTemporalChain(p, actual, runtime, dropWrapper);
     }
     assert(visible && identity);
     if (!graphics)
-        probe.verifyRetainedRetirement(runtime, dropWrapper);
+        probe.verifyNativeRetirement(runtime, dropWrapper);
 }
 } // namespace
 

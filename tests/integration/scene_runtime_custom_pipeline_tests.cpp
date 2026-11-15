@@ -2,12 +2,14 @@
 #include "3d/scene_3d_render_queue.h"
 #include "core/memory/cpu_allocator.h"
 #include "renderer/pipeline/scene_runtime_pipeline_payload.h"
-#include "renderer/pipeline/scene_runtime_render_pipeline.h"
 #include "renderer/render_graph/render_graph.h"
-#include "renderer/scene_runtime_frame.h"
 #include "rhi/backends/null/null_backend.h"
 #include "scene/camera.h"
+#include "scene/presentation/scene_runtime_metadata.h"
 #include "scene/scene_traversal_snapshot.h"
+#include "tests/fixtures/capability_override_device.h"
+#include "tests/fixtures/owned_render_payload.h"
+#include "tests/fixtures/scene_runtime_null_pipeline.h"
 #include "ui/ui.h"
 
 #include <cassert>
@@ -18,6 +20,14 @@
 #include <utility>
 
 namespace {
+
+struct WrongPayloadTag {
+    static constexpr auto name = "renderer/WrongPayload";
+};
+
+using WrongPayload =
+    arp::test::RenderPayloadToken<arp::renderer::CustomWorkloadPayloadKind::SceneDrawPlan,
+        WrongPayloadTag>;
 
 std::filesystem::path projectRoot()
 {
@@ -144,12 +154,7 @@ struct ScenePayloadFixture {
         : snapshot(makeSnapshot()), cameras(makeCameras()), queue3D(make3DQueue()),
           queue2D(make2DQueue()), uiQueue(makeUiQueue()),
           frame(makeFrame(snapshot, cameras, queue3D, queue2D, uiQueue)), payload({
-                                                                              &snapshot,
-                                                                              &cameras,
-                                                                              &queue3D,
-                                                                              &queue2D,
-                                                                              &uiQueue,
-                                                                              &frame,
+                                                                              frame,
                                                                           })
     {}
 };
@@ -161,24 +166,24 @@ arp::renderer::RenderFrameRequest makeRequest(
     request.view.extent = {320, 180};
     request.view.colorFormat = arp::rhi::TextureFormat::Bgra8Unorm;
     request.view.frameIndex = 1u;
-    request.pipelinePayload = &payload;
-    request.pipelinePayloadContractName = arp::renderer::kSceneRuntimePipelinePayloadContract;
-    request.pipelinePayloadContractVersion = arp::renderer::kSceneRuntimePipelinePayloadVersion;
+    request.ownedPayload = arp::test::captureRenderPayload(payload);
     return request;
 }
 
 arp::render_graph::TextureHandle createBackbuffer(
     arp::render_graph::FrameGraph& graph, arp::rhi::GpuDevice& device)
 {
-    return graph.importTexture(device.createTexture({
-        "SceneRuntimeBackbuffer",
-        {320u, 180u, 1u},
-        arp::rhi::TextureFormat::Bgra8Unorm,
-        arp::rhi::TextureUsage::RenderAttachment | arp::rhi::TextureUsage::Sampled,
-        arp::rhi::MemoryUsage::GpuOnly,
-        arp::rhi::ResourceState::Present,
-        1u,
-    }));
+    return graph.importTexture(device
+            .createTexture({
+                "SceneRuntimeBackbuffer",
+                {320u, 180u, 1u},
+                arp::rhi::TextureFormat::Bgra8Unorm,
+                arp::rhi::TextureUsage::RenderAttachment | arp::rhi::TextureUsage::Sampled,
+                arp::rhi::MemoryUsage::GpuOnly,
+                arp::rhi::ResourceState::Present,
+                1u,
+            })
+            .takeValue());
 }
 
 arp::renderer::RenderPipelineGraphCompositionContext makeCompositionContext(
@@ -205,7 +210,7 @@ void scene_runtime_pipeline_composes_one_world_ui_pass()
     arp::render_graph::FrameGraph graph(*device);
     const auto backbuffer = createBackbuffer(graph, *device);
 
-    arp::renderer::SceneRuntimeRenderPipeline pipeline;
+    arp::test::SceneRuntimeNullPipeline pipeline;
     const auto created = pipeline.create({
         *device,
         arp::rhi::TextureFormat::Bgra8Unorm,
@@ -213,7 +218,7 @@ void scene_runtime_pipeline_composes_one_world_ui_pass()
         {320, 180},
     });
     assert(created.success);
-    assert(pipeline.desc().name == arp::core::pmr::String("SceneRuntimeRenderPipeline"));
+    assert(pipeline.desc().name == arp::core::pmr::String("SceneRuntimeNullPipeline"));
 
     const auto composed = pipeline.composeGraph(
         graph, backbuffer, makeCompositionContext(makeRequest(fixture.payload)), {});
@@ -238,14 +243,14 @@ void scene_runtime_pipeline_rejects_invalid_payload_before_casting()
 {
     ScenePayloadFixture fixture;
     auto request = makeRequest(fixture.payload);
-    request.pipelinePayloadContractName = "renderer/WrongPayload";
+    request.ownedPayload = arp::test::captureRenderPayload(WrongPayload{});
 
     auto device = arp::rhi::createNullDevice();
     assert(device);
     arp::render_graph::FrameGraph graph(*device);
     const auto backbuffer = createBackbuffer(graph, *device);
 
-    arp::renderer::SceneRuntimeRenderPipeline pipeline;
+    arp::test::SceneRuntimeNullPipeline pipeline;
     const auto created = pipeline.create({
         *device,
         arp::rhi::TextureFormat::Bgra8Unorm,
@@ -270,7 +275,7 @@ void scene_runtime_pipeline_rejects_implicit_multi_pass_payload()
     arp::render_graph::FrameGraph graph(*device);
     const auto backbuffer = createBackbuffer(graph, *device);
 
-    arp::renderer::SceneRuntimeRenderPipeline pipeline;
+    arp::test::SceneRuntimeNullPipeline pipeline;
     const auto created = pipeline.create({
         *device,
         arp::rhi::TextureFormat::Bgra8Unorm,
@@ -286,16 +291,46 @@ void scene_runtime_pipeline_rejects_implicit_multi_pass_payload()
     assert(composed.diagnostics.find("explicit") != arp::core::pmr::String::npos);
 }
 
+void null_fixture_rejects_every_native_backend_label()
+{
+    class NativeLabel final : public arp::tests::CapabilityOverrideDevice {
+    public:
+        NativeLabel(arp::rhi::GpuDevice& source, arp::rhi::Backend label)
+            : CapabilityOverrideDevice(source, nullptr), label_(label)
+        {}
+
+        arp::rhi::Backend backend() const override { return label_; }
+
+    private:
+        arp::rhi::Backend label_;
+    };
+
+    auto device = arp::rhi::createNullDevice();
+    for (const auto label : {arp::rhi::Backend::Vulkan,
+             arp::rhi::Backend::Metal,
+             arp::rhi::Backend::WebGPU,
+             arp::rhi::Backend::WebGL}) {
+        NativeLabel native(*device, label);
+        arp::test::SceneRuntimeNullPipeline pipeline;
+        const auto rejected = pipeline.create({native,
+            arp::rhi::TextureFormat::Bgra8Unorm,
+            arp::rhi::TextureFormat::Unknown,
+            {320, 180}});
+        assert(!rejected.success && rejected.diagnostics == "SCENE-RUNTIME-NULL-FIXTURE-ONLY");
+    }
+}
+
 void scene_runtime_pipeline_source_stays_backend_neutral_and_bounded()
 {
     const auto root = projectRoot();
-    const auto header =
-        readText(root / "src" / "renderer" / "pipeline" / "scene_runtime_render_pipeline.h");
-    const auto source =
-        readText(root / "src" / "renderer" / "pipeline" / "scene_runtime_render_pipeline.cpp");
-    const auto combined = header + source;
+    const auto header = readText(root / "tests" / "fixtures" / "scene_runtime_null_pipeline.h");
+    const auto source = readText(root / "tests" / "fixtures" / "scene_runtime_null_pipeline.cpp");
+    const auto semantics =
+        readText(root / "src" / "renderer" / "pipeline" / "scene_runtime_semantics.h");
+    const auto combined = header + source + semantics;
 
-    requireText(combined, "SceneRuntimeWorldUiPass");
+    requireText(combined, "kSceneRuntimeWorldUiPassName");
+    requireText(combined, "SCENE-RUNTIME-NULL-FIXTURE-ONLY");
     requireText(combined, "validateSceneRuntimePipelinePayload");
     requireText(combined, "kSceneRuntimeRenderPipelineMaxQueues");
     forbidText(combined, "vulkan");
@@ -317,5 +352,6 @@ int main()
     scene_runtime_pipeline_rejects_invalid_payload_before_casting();
     scene_runtime_pipeline_rejects_implicit_multi_pass_payload();
     scene_runtime_pipeline_source_stays_backend_neutral_and_bounded();
+    null_fixture_rejects_every_native_backend_label();
     return 0;
 }

@@ -2,14 +2,15 @@
 #include "3d/scene_3d.h"
 #include "renderer/pipeline/scene_runtime_pipeline_payload.h"
 #include "renderer/pipeline/scene_runtime_pipeline_rhi_parity.h"
-#include "renderer/pipeline/scene_runtime_render_pipeline.h"
 #include "renderer/render_graph/render_graph.h"
 #include "renderer/rhi_draw_plan_bridge.h"
-#include "renderer/scene_runtime_frame.h"
 #include "renderer/scene_runtime_frame_rhi_planner.h"
 #include "rhi/backends/null/null_backend.h"
 #include "scene/camera.h"
+#include "scene/presentation/scene_runtime_metadata.h"
 #include "scene/scene.h"
+#include "tests/fixtures/owned_render_payload.h"
+#include "tests/fixtures/scene_runtime_null_pipeline.h"
 #include "ui/ui.h"
 
 #include <array>
@@ -138,12 +139,7 @@ struct SceneRuntimePipelineParityFixture {
           cameras(makeFixtureCameras()), queue3D(make3DQueue(meshObjectId)),
           queue2D(make2DQueue(spriteObjectId)), uiQueue(makeUiQueue()), frame(makeFixtureFrame()),
           payload({
-              &snapshot,
-              &cameras,
-              &queue3D,
-              &queue2D,
-              &uiQueue,
-              &frame,
+              frame,
           })
     {}
 
@@ -196,17 +192,19 @@ arp::renderer::SceneRuntimeRenderPipelineSemanticRecord composeSceneRuntimeSeman
     assert(device);
 
     arp::render_graph::FrameGraph graph(*device);
-    const auto backbuffer = graph.importTexture(device->createTexture({
-        "SceneRuntimeParityBackbuffer",
-        {320u, 180u, 1u},
-        arp::rhi::TextureFormat::Bgra8Unorm,
-        arp::rhi::TextureUsage::RenderAttachment | arp::rhi::TextureUsage::Sampled,
-        arp::rhi::MemoryUsage::GpuOnly,
-        arp::rhi::ResourceState::Present,
-        1u,
-    }));
+    const auto backbuffer = graph.importTexture(device
+            ->createTexture({
+                "SceneRuntimeParityBackbuffer",
+                {320u, 180u, 1u},
+                arp::rhi::TextureFormat::Bgra8Unorm,
+                arp::rhi::TextureUsage::RenderAttachment | arp::rhi::TextureUsage::Sampled,
+                arp::rhi::MemoryUsage::GpuOnly,
+                arp::rhi::ResourceState::Present,
+                1u,
+            })
+            .takeValue());
 
-    arp::renderer::SceneRuntimeRenderPipeline pipeline;
+    arp::test::SceneRuntimeNullPipeline pipeline;
     const auto created = pipeline.create({
         *device,
         arp::rhi::TextureFormat::Bgra8Unorm,
@@ -218,9 +216,7 @@ arp::renderer::SceneRuntimeRenderPipelineSemanticRecord composeSceneRuntimeSeman
     arp::renderer::RenderFrameRequest request;
     request.view.extent = {320, 180};
     request.view.colorFormat = arp::rhi::TextureFormat::Bgra8Unorm;
-    request.pipelinePayload = &payload;
-    request.pipelinePayloadContractName = arp::renderer::kSceneRuntimePipelinePayloadContract;
-    request.pipelinePayloadContractVersion = arp::renderer::kSceneRuntimePipelinePayloadVersion;
+    request.ownedPayload = arp::test::captureRenderPayload(payload);
 
     arp::rhi::AcquiredFrame acquired;
     acquired.success = true;
@@ -345,7 +341,7 @@ void custom_pipeline_semantics_match_rhi_planner_contract()
 
     assert(result.success);
     assert(result.diagnostics.empty());
-    assert(result.planRequest.frame == &fixture.frame);
+    assert(result.planRequest.frame == &*fixture.payload.rendererFrame);
     assert(!result.planRequest.requiresMultiplePhysicalPasses);
     assert(result.framePlan.drawPlans.size() == 1u);
     const auto& drawPlan = result.framePlan.drawPlans.front();

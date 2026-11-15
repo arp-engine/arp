@@ -1,5 +1,4 @@
 #include "core/memory/cpu_allocator.h"
-#include "core/ownership/monotonic_id_sequence.h"
 #include "rhi/backends/vulkan/vulkan_backend_objects.h"
 #include "rhi/backends/vulkan/vulkan_bindless.h"
 #include "rhi/backends/vulkan/vulkan_graphics_pass.h"
@@ -7,43 +6,44 @@
 #include "rhi/backends/vulkan/vulkan_recording_storage.h"
 #include "rhi/backends/vulkan/vulkan_render_pass_storage.h"
 #include "rhi/backends/vulkan/vulkan_staging_upload_pool.h"
-#include "rhi/frontend/bindless_compute_binding.h"
-#include "rhi/frontend/bindless_shader_package.h"
-#include "rhi/frontend/bindless_snapshot.h"
-#include "rhi/frontend/command_attachment_validation.h"
-#include "rhi/frontend/command_encoder_base.h"
-#include "rhi/frontend/command_retention_validation.h"
-#include "rhi/frontend/command_stream_program.h"
-#include "rhi/frontend/command_transfer_validation.h"
-#include "rhi/frontend/descriptor_bound_descriptor_slots.h"
-#include "rhi/frontend/descriptor_resource_validation.h"
-#include "rhi/frontend/descriptor_set_validation.h"
-#include "rhi/frontend/memory_upload_staging_readiness.h"
-#include "rhi/frontend/resource_access_usage.h"
-#include "rhi/frontend/resource_memory_barrier.h"
-#include "rhi/frontend/transfer_readback_borrowed_retirement.h"
+#include "rhi/frontend/bindless/bindless_compute_binding.h"
+#include "rhi/frontend/bindless/bindless_shader_package.h"
+#include "rhi/frontend/bindless/bindless_snapshot.h"
+#include "rhi/frontend/command/command_attachment_validation.h"
+#include "rhi/frontend/command/command_encoder_base.h"
+#include "rhi/frontend/command/command_stream_program.h"
+#include "rhi/frontend/command/command_transfer_validation.h"
+#include "rhi/frontend/descriptor/descriptor_bound_descriptor_slots.h"
+#include "rhi/frontend/descriptor/descriptor_resource_validation.h"
+#include "rhi/frontend/descriptor/descriptor_set_validation.h"
+#include "rhi/frontend/device/device_runtime.h"
+#include "rhi/frontend/model/command_recording_state.h"
+#include "rhi/frontend/model/transfer_policy.h"
+#include "rhi/frontend/resource/resource_access_usage.h"
+#include "rhi/frontend/transfer/transfer_readback_borrowed_retirement.h"
 #include "rhi/gpu_bindless.h"
 #include "rhi/gpu_extensions.h"
+#include "rhi/gpu_pipeline.h"
 #include "rhi/semantics/bindless_pipeline_interface.h"
+#include "rhi/semantics/command_retention_validation.h"
+#include "rhi/semantics/compute_dispatch_recording.h"
 #include "rhi/semantics/native_command_lowering.h"
-#include "rhi/semantics/push_constant_validation.h"
+#include "rhi/semantics/push_constant_validation_values.h"
+#include "rhi/semantics/resource_memory_barrier.h"
+#include "rhi/semantics/resource_state_validation.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
 #include <limits>
+#include <string_view>
 #include <type_traits>
 #include <utility>
-#include <vector>
 
 namespace arp::rhi_vulkan {
 
 namespace {
-
-// Reservation identity only. Completion is owned by each native command's exact
-// staging journal, never by the magnitude of this or a caller frame serial.
-core::MonotonicIdSequence gNextUploadRetirementSerial;
 
 constexpr std::string_view kColdComputePassCapacity = "RHI-VULKAN-COLD-COMPUTE-PASS-CAPACITY";
 constexpr std::string_view kColdTransferPassCapacity = "RHI-VULKAN-COLD-TRANSFER-PASS-CAPACITY";
@@ -52,58 +52,42 @@ constexpr std::string_view kColdRenderPassUnavailable =
 
 rhi::CommandValidationResult commandOk(std::uint32_t count)
 {
-    return {true, "", count, rhi::CommandValidationStatus::Success, ""};
+    return arp::rhi::CommandValidationResult::recorded(count);
 }
 
-rhi::CommandValidationResult commandStagingFail(
-    const std::pmr::string& diagnostics, std::uint32_t count, std::string_view diagnosticId)
+rhi::CommandValidationResult commandStagingFail(std::uint32_t count, std::string_view diagnosticId)
 {
     const auto decision = rhi::semantics::classifyUploadStagingFailure(diagnosticId);
-    return {
-        false,
-        diagnostics,
-        count,
-        decision.retryAfterCompletion() ? rhi::CommandValidationStatus::Deferred
-                                        : rhi::CommandValidationStatus::DiagnosticFailure,
-        std::pmr::string(diagnosticId.data(), diagnosticId.size()),
-    };
+    auto status = rhi::Status::failure(diagnosticId);
+    return decision.retryAfterCompletion() ? rhi::CommandValidationResult::deferred(status, count)
+                                           : rhi::CommandValidationResult::failure(status, count);
 }
 
-rhi::CommandValidationResult commandFail(const std::pmr::string& diagnostics, std::uint32_t count)
+rhi::CommandValidationResult commandFail(std::string_view diagnostics, std::uint32_t count)
 {
-    return {false, diagnostics, count};
+    return arp::rhi::CommandValidationResult::failure(diagnostics, count);
 }
 
-struct NativeResourceBinding {
-    rhi::GpuResourceId id;
-    std::shared_ptr<VulkanRhiNativeResourcePayload> payload;
-};
-
-void rememberNativeResource(std::pmr::vector<NativeResourceBinding>& bindings,
-    rhi::GpuResourceId id,
-    std::shared_ptr<VulkanRhiNativeResourcePayload> payload)
+// Registry observations are borrowed for this serialized command call only.
+// Native payload ownership, not the facade pointer, is retained after admission.
+template <class Resource>
+bool registeredResourceMatches(const Resource* object,
+    const VulkanRhiResourceRegistry::ResourceObservation& observed,
+    const std::shared_ptr<VulkanRhiResourceRegistry>& registry,
+    const std::shared_ptr<VulkanRhiRuntime>& runtime)
 {
-    if (!payload) {
-        return;
-    }
-    for (auto& binding : bindings) {
-        if (binding.id == id) {
-            binding.payload = std::move(payload);
-            return;
-        }
-    }
-    bindings.push_back({id, std::move(payload)});
-}
-
-std::shared_ptr<VulkanRhiNativeResourcePayload> findNativeResource(
-    const std::pmr::vector<NativeResourceBinding>& bindings, rhi::GpuResourceId id)
-{
-    for (const auto& binding : bindings) {
-        if (binding.id == id) {
-            return binding.payload;
-        }
-    }
-    return {};
+    if (!object || !observed.resource || !registry || !runtime)
+        return false;
+    const auto original = vulkanRhiNativePayload(*object);
+    const bool registryMatches = [&] {
+        if constexpr (std::is_same_v<Resource, rhi::GpuBuffer>)
+            return vulkanRhiBufferRegistryMatches(*object, registry);
+        else
+            return vulkanRhiTextureRegistryMatches(*object, registry);
+    }();
+    return registryMatches && original == observed.resource
+        && core::SharedOwnerProjection::sameOwner(original, observed.resource)
+        && original->backendVulkanDeviceHandle() == runtime->logicalDevice();
 }
 
 class VulkanRhiCommandBuffer final : public rhi::RecordedStateCommandBuffer,
@@ -175,30 +159,6 @@ private:
 
 static_assert(std::is_nothrow_move_constructible_v<VulkanRhiCommandBuffer>);
 
-class VulkanRhiRenderBundle final : public rhi::RenderBundle {
-public:
-    explicit VulkanRhiRenderBundle(std::uint32_t commandCount) : commandCount_(commandCount) {}
-
-    std::uint32_t commandCount() const override { return commandCount_; }
-
-private:
-    std::uint32_t commandCount_ = 0;
-};
-
-class VulkanRhiSecondaryCommandBuffer final : public rhi::SecondaryCommandBuffer {
-public:
-    explicit VulkanRhiSecondaryCommandBuffer(std::uint32_t commandCount)
-        : commandCount_(commandCount)
-    {}
-
-    std::uint32_t commandCount() const override { return commandCount_; }
-
-    bool softSecondary() const override { return false; }
-
-private:
-    std::uint32_t commandCount_ = 0;
-};
-
 } // namespace
 
 class VulkanRhiPassState {
@@ -236,7 +196,8 @@ public:
 
     rhi::CommandValidationResult rejectStorage(const char* id)
     {
-        nativePayload_->rejectRecordingStorage(id);
+        if (nativePayload_)
+            nativePayload_->rejectRecordingStorage(id);
         if (failure_.publish) {
             failure_.publish(failure_.context, id);
             return rejected();
@@ -244,7 +205,11 @@ public:
         return commandFail(id, commandCount_);
     }
 
-    rhi::CommandValidationResult rejected() const { return {false, {}, commandCount_}; }
+    rhi::CommandValidationResult rejected() const
+    {
+        return rhi::CommandValidationResult::failure(
+            rhi::Status::failure(nativePayload_->recordingStorageDiagnostic()), commandCount_);
+    }
 
     rhi::CommandValidationResult record()
     {
@@ -282,7 +247,7 @@ class VulkanRhiComputePassEncoder final : public rhi::ComputePassEncoder,
                                           public rhi::BindlessPassExtension {
 public:
     VulkanRhiComputePassEncoder(std::uint32_t& commandCount,
-        bool& active,
+        rhi::RecordingLifecycle& active,
         std::uint64_t recordingIdentity,
         std::shared_ptr<VulkanRhiNativeCommandPayload> nativePayload,
         std::shared_ptr<VulkanRhiResourceRegistry> resourceRegistry,
@@ -291,7 +256,7 @@ public:
         VulkanRhiColdFailure failure = {})
         : pass_(commandCount, nativePayload, failure), recordingIdentity_(recordingIdentity),
           nativePayload_(std::move(nativePayload)), resourceRegistry_(std::move(resourceRegistry)),
-          capabilityContract_(capabilityContract), active_(active),
+          capabilityContract_(capabilityContract), active_(active), boundDescriptors_(active),
           bindlessExecutable_(bindlessExecutable)
     {}
 
@@ -308,10 +273,10 @@ public:
         std::shared_ptr<const rhi::BindlessPreparedComputeBinding> binding,
         const rhi::BindlessAccessDeclarations& accesses) override
     {
+        if (const auto status = active_.validate(); !status)
+            return rhi::CommandValidationResult::failure(status, pass_.commandCount());
         if (!pass_.preflightResources(0u))
             return pass_.rejected();
-        if (!active_)
-            return commandFail("command pass is not active", pass_.commandCount());
         if (!binding || !binding->originalFactoryOwnerMatches(binding)
             || !isVulkanPreparedComputeBinding(*binding))
             return commandFail(
@@ -319,15 +284,17 @@ public:
         if (!activePipeline_ || binding->owners()->desc().pipeline.get() != activePipeline_)
             return commandFail(
                 "RHI-BINDLESS-PREPARED-COMPUTE-PIPELINE-MISMATCH", pass_.commandCount());
-        const auto valid = binding->validateForRecord(*activePipeline_, accesses);
+        const rhi::DescriptorSet* descriptors = nullptr;
+        const auto valid = binding->descriptorForRecord(*activePipeline_, accesses, descriptors);
         if (!valid.success)
             return commandFail(valid.diagnostics, pass_.commandCount());
         if (!nativePayload_ || !nativePayload_->canRetainPreparedBinding(binding))
             return commandFail(
                 "RHI-BINDLESS-PREPARED-COMPUTE-COMMAND-BUDGET", pass_.commandCount());
         const auto& desc = binding->owners()->desc();
-        const auto result = bindSnapshot(desc.snapshot, desc.plan, desc.generation, accesses);
-        if (!result.success)
+        const auto result =
+            bindSnapshotImpl(desc.snapshot, desc.plan, desc.generation, accesses, descriptors);
+        if (!result.ok())
             return result;
         core::pmr::String diagnostic;
         if (!nativePayload_->retainPreparedBinding(binding, diagnostic))
@@ -340,10 +307,21 @@ public:
         std::uint64_t generation,
         const rhi::BindlessAccessDeclarations& accesses) override
     {
+        return bindSnapshotImpl(std::move(snapshot), selected, generation, accesses, nullptr);
+    }
+
+private:
+    rhi::CommandValidationResult bindSnapshotImpl(
+        std::shared_ptr<const rhi::BindlessSnapshot> snapshot,
+        const rhi::BindlessLoweringPlan& selected,
+        std::uint64_t generation,
+        const rhi::BindlessAccessDeclarations& accesses,
+        const rhi::DescriptorSet* descriptors)
+    {
+        if (const auto status = active_.validate(); !status)
+            return rhi::CommandValidationResult::failure(status, pass_.commandCount());
         if (!pass_.preflightResources(0u))
             return pass_.rejected();
-        if (!active_)
-            return commandFail("command pass is not active", pass_.commandCount());
         if (!activeAuthorization_ || !activeAuthorization_->current(activeAuthorization_))
             return commandFail("RHI-BINDLESS-RECORD-AUTHORIZATION-INVALID", pass_.commandCount());
         if (boundSnapshot_)
@@ -368,18 +346,19 @@ public:
             || snapshot->plan().identity != authorizedPlan.identity)
             return commandFail("RHI-BINDLESS-RECORD-PLAN-MISMATCH", pass_.commandCount());
 
-        auto valid =
-            snapshot->validateForRecord(selected, generation, accesses, rhi::ShaderStage::Compute);
-        if (!valid.success)
-            return commandFail(valid.diagnostics, pass_.commandCount());
-        valid = snapshot->validateForRecord(
-            authorizedPlan, generation, accesses, rhi::ShaderStage::Compute);
+        rhi::ValidationResult valid{true, {}};
+        if (!descriptors)
+            valid = snapshot->descriptorForRecord(selected,
+                authorizedPlan,
+                generation,
+                accesses,
+                rhi::ShaderStage::Compute,
+                descriptors);
         if (!valid.success)
             return commandFail(valid.diagnostics, pass_.commandCount());
         if (!snapshot->faultLatchBuffer() || !snapshot->faultReadbackBuffer())
             return commandFail("RHI-BINDLESS-FAULT-READBACK-UNAVAILABLE", pass_.commandCount());
 
-        const auto* descriptors = snapshot->descriptorSet();
         if (!descriptors)
             return commandFail("RHI-BINDLESS-RECORD-SNAPSHOT-INVALID", pass_.commandCount());
         const auto capacity = boundDescriptors_.validateSetCapacity(snapshot->setIndex());
@@ -414,8 +393,11 @@ public:
         return pass_.record();
     }
 
+public:
     rhi::CommandValidationResult setPipeline(const rhi::ComputePipeline& pipeline) override
     {
+        if (const auto status = active_.validate(); !status)
+            return rhi::CommandValidationResult::failure(status, pass_.commandCount());
         if (nativePayload_ && nativePayload_->hasOrdinaryAttachments())
             return originalCommand(rhi::CommandUsageKind::BindComputePipeline,
                 rhi::CommandScalarArguments::None{},
@@ -451,6 +433,7 @@ public:
         }
         pipelineLayout_ = pipeline.layout();
         shaderReflection_ = &pipeline.shaderReflection();
+        pushBinding_ = pipeline.pushConstantBinding();
         nativeComputePipeline_ = vulkanRhiNativePayload(pipeline);
         if (!pass_.retainResources(&nativeComputePipeline_, 1u))
             return pass_.rejected();
@@ -473,6 +456,8 @@ public:
         const std::uint32_t* dynamicOffsets,
         std::uint32_t dynamicOffsetCount) override
     {
+        if (const auto status = active_.validate(); !status)
+            return rhi::CommandValidationResult::failure(status, pass_.commandCount());
         if (nativePayload_ && nativePayload_->hasOrdinaryAttachments()) {
             if (dynamicOffsetCount || dynamicOffsets)
                 return pass_.rejectStorage("RHI-ORDINARY-MIXED-DYNAMIC-OFFSETS");
@@ -524,6 +509,8 @@ public:
     rhi::CommandValidationResult bindDescriptorTable(
         std::uint32_t, const rhi::DescriptorTable& table) override
     {
+        if (const auto status = active_.validate(); !status)
+            return rhi::CommandValidationResult::failure(status, pass_.commandCount());
         if (!pass_.preflightResources(0u))
             return pass_.rejected();
         (void)table;
@@ -537,6 +524,8 @@ public:
         std::uint32_t sizeBytes,
         const void* data) override
     {
+        if (const auto status = active_.validate(); !status)
+            return rhi::CommandValidationResult::failure(status, pass_.commandCount());
         if (!pass_.preflightResources(0u))
             return pass_.rejected();
         auto cmdResult =
@@ -544,12 +533,14 @@ public:
         if (!cmdResult.success) {
             return commandFail(cmdResult.diagnostics, 0);
         }
-        auto bindResult = rhi::semantics::validatePushConstantBinding(pipelineLayout_,
+        auto bindResult = rhi::semantics::validatePushConstantBinding(pushBinding_,
+            pipelineLayout_,
             rhi::ShaderStage::Compute,
             stages,
             offsetBytes,
             sizeBytes,
-            shaderReflection_);
+            shaderReflection_,
+            active_.validationMode());
         if (!bindResult.success) {
             return commandFail(bindResult.diagnostics, 0);
         }
@@ -573,7 +564,7 @@ public:
             return commandFail(diagnostics, 0);
         }
         auto result = pass_.record();
-        if (result.success) {
+        if (result.ok()) {
             pushState_.onPush();
         }
         return result;
@@ -582,19 +573,22 @@ public:
     rhi::CommandValidationResult dispatch(
         std::uint32_t groupCountX, std::uint32_t groupCountY, std::uint32_t groupCountZ) override
     {
+        if (const auto status = active_.validate(); !status)
+            return rhi::CommandValidationResult::failure(status, pass_.commandCount());
         if (nativePayload_ && nativePayload_->hasOrdinaryAttachments())
             return originalCommand(rhi::CommandUsageKind::Dispatch,
                 rhi::CommandScalarArguments::Dispatch{groupCountX, groupCountY, groupCountZ});
         if (!pass_.preflightResources(0u))
             return pass_.rejected();
-        const auto descriptorUse = boundDescriptors_.validateLiveBindings();
+        const auto descriptorUse = validateDescriptorUse();
         if (!descriptorUse.success)
             return commandFail(descriptorUse.diagnostics, pass_.commandCount());
         if (activeAuthorization_ && !boundSnapshot_)
             return commandFail("RHI-BINDLESS-RECORD-SNAPSHOT-REQUIRED", pass_.commandCount());
-        if (groupCountX == 0 || groupCountY == 0 || groupCountZ == 0) {
-            return commandFail("Vulkan RHI dispatch requires non-zero groups", 0);
-        }
+        if (const auto groups =
+                active_.validateDispatchGroups({groupCountX, groupCountY, groupCountZ});
+            !groups)
+            return rhi::CommandValidationResult::failure(groups, pass_.commandCount());
         if (!nativePayload_) {
             return commandFail("RHI-VULKAN-NATIVE-COMPUTE-PAYLOAD-MISSING", 0);
         }
@@ -603,7 +597,7 @@ public:
             return commandFail(diagnostics, 0);
         }
         auto result = pass_.record();
-        if (result.success) {
+        if (result.ok()) {
             pushState_.onConsume();
         }
         return result;
@@ -612,11 +606,13 @@ public:
     rhi::CommandValidationResult dispatchIndirect(
         const rhi::GpuBuffer& indirectBuffer, std::uint64_t indirectOffset) override
     {
+        if (const auto status = active_.validate(); !status)
+            return rhi::CommandValidationResult::failure(status, pass_.commandCount());
         if (!pass_.preflightResources(1u))
             return pass_.rejected();
         if (activeAuthorization_)
             return commandFail("RHI-BINDLESS-INDIRECT-DISPATCH-UNSUPPORTED", pass_.commandCount());
-        const auto descriptorUse = boundDescriptors_.validateLiveBindings();
+        const auto descriptorUse = validateDescriptorUse();
         if (!descriptorUse.success)
             return commandFail(descriptorUse.diagnostics, pass_.commandCount());
         constexpr std::uint64_t kDispatchArgumentsSize = sizeof(std::uint32_t) * 3u;
@@ -630,29 +626,14 @@ public:
         if (!nativePayload_) {
             return commandFail("Vulkan RHI indirect dispatch requires a native command payload", 0);
         }
-        const auto nativeBuffer =
-            resourceRegistry_ ? resourceRegistry_->payload(indirectBuffer.id()) : nullptr;
-        if (!pass_.retainResources(&nativeBuffer, 1u))
-            return pass_.rejected();
-        std::pmr::string diagnostics;
-        if (!nativeBuffer
-            || !nativePayload_->recordDispatchIndirect(
-                *nativeBuffer, indirectOffset, diagnostics)) {
-            return commandFail(diagnostics.empty()
-                    ? "Vulkan RHI indirect dispatch requires a tracked args buffer"
-                    : diagnostics,
-                0);
-        }
-        auto result = pass_.record();
-        if (result.success) {
-            pushState_.onConsume();
-        }
-        return result;
+        return commandFail(rhi::semantics::kIndirectDispatchContentUnproven, pass_.commandCount());
     }
 
     rhi::CommandValidationResult writeTimestamp(
         const rhi::QueryPool& pool, std::uint32_t queryIndex) override
     {
+        if (const auto status = active_.validate(); !status)
+            return rhi::CommandValidationResult::failure(status, pass_.commandCount());
         if (nativePayload_ && nativePayload_->recordingStorageBound()) {
             if (const auto* id = nativePayload_->recordOriginalTimestamp(
                     pool, queryIndex, pass_.commandCount(), recordingIdentity_))
@@ -661,26 +642,8 @@ public:
         }
         if (!pass_.preflightResources(0u))
             return pass_.rejected();
-        if (!capabilityContract_) {
-            return commandFail("Vulkan RHI timestamp write has no capability contract", 0);
-        }
-        rhi::semantics::CommandWorkloadDesc workload;
-        workload.label = "vulkan-compute-timestamp";
-        workload.commandCount = 1u;
-        workload.usesTimestampQuery = true;
-        const auto decision = rhi::semantics::lowerCommandWorkload(*capabilityContract_,
-            workload,
-            rhi::semantics::CommandRecordingIntent::PrimaryCommandBuffer);
-        if (!decision.success) {
-            return commandFail(decision.diagnostics, 0);
-        }
-        const auto loweringUse = rhi::semantics::validateNativeCommandLoweringUse(decision,
-            rhi::semantics::NativeCommandSemantic::VulkanTimestampQuery,
-            rhi::FallbackMode::Native,
-            "Vulkan timestamp query");
-        if (!loweringUse.success) {
-            return commandFail(loweringUse.diagnostics, 0);
-        }
+        if (timestampDiagnostic_)
+            return commandFail(timestampDiagnostic_, pass_.commandCount());
         if (!nativePayload_) {
             return commandFail("Vulkan RHI timestamp write requires a native command payload", 0);
         }
@@ -693,11 +656,14 @@ public:
 
     rhi::CommandValidationResult end() override
     {
+        if (const auto status = active_.validate(); !status)
+            return rhi::CommandValidationResult::failure(status, pass_.commandCount());
+        auto endAttempt = active_.beginEnd();
         if (nativePayload_ && nativePayload_->hasOrdinaryAttachments()) {
             const auto result = originalCommand(
                 rhi::CommandUsageKind::EndComputePass, rhi::CommandScalarArguments::None{});
-            if (result.success)
-                active_ = false;
+            if (result.ok())
+                endAttempt.commit();
             return result;
         }
         if (!pass_.preflightResources(0u))
@@ -709,21 +675,36 @@ public:
             if (!nativePayload_->scheduleBindlessFaultReadback(boundSnapshot_, diagnostics))
                 return commandFail(diagnostics, pass_.commandCount());
         }
-        core::pmr::String diagnostic;
-        if (nativePayload_ && !nativePayload_->conformanceComputePass(false, diagnostic))
-            return commandFail(diagnostic, pass_.commandCount());
         auto result = pass_.record();
-        if (result.success) {
+        if (result.ok()) {
             boundDescriptors_.reset();
             boundSnapshot_.reset();
             activeAuthorization_.reset();
-            active_ = false;
+            /* End is committed after bookkeeping. */
             pushState_.onPassEnd();
+            endAttempt.commit();
         }
         return result;
     }
 
 private:
+    rhi::ValidationResult validateDescriptorUse() const
+    {
+        if (activeAuthorization_)
+            return boundDescriptors_.validateLiveBindings();
+        const char* stateDiagnostic = nullptr;
+        const auto complete = boundDescriptors_.validateForExecution(
+            pipelineLayout_, shaderReflection_, rhi::ShaderStage::Compute, [&](const auto& object) {
+                return validateVulkanDescriptorConsumption(object,
+                    nativePayload_ ? nativePayload_->recordingJournal() : nullptr,
+                    stateDiagnostic);
+            });
+        if (!complete.success)
+            return complete;
+        return stateDiagnostic ? rhi::ValidationResult{false, stateDiagnostic}
+                               : rhi::ValidationResult{true, {}};
+    }
+
     template <class Value>
     rhi::CommandValidationResult originalCommand(rhi::CommandUsageKind kind,
         Value value,
@@ -731,7 +712,7 @@ private:
         const rhi::DescriptorSet* set = nullptr)
     {
         const auto scalar = rhi::CommandScalarArguments::capture(kind, value);
-        if (!active_ || !scalar)
+        if (!scalar)
             return pass_.rejectStorage("RHI-ORDINARY-MIXED-COMPUTE-WRAPPER");
         if (const auto* id = nativePayload_->recordOrdinaryMixedCommand(
                 pass_.commandCount(), *scalar, pipeline, set))
@@ -748,32 +729,39 @@ private:
     std::shared_ptr<const rhi::BindlessSnapshot> boundSnapshot_;
     const rhi::ComputePipeline* activePipeline_ = nullptr;
     const rhi::semantics::NativeBackendCapabilityContract* capabilityContract_ = nullptr;
+    // Cold pass storage moves under the recording quota. A fixed diagnostic
+    // pointer needs no planner storage or owning-string copy during that move.
+    const char* const timestampDiagnostic_ = capabilityContract_
+        ? rhi::semantics::timestampCommandDiagnostic(*capabilityContract_)
+        : "Vulkan RHI timestamp write has no capability contract";
+
     bool bindlessExecutable_ = false;
     std::shared_ptr<VulkanRhiNativeResourcePayload> nativeComputePipeline_;
     const rhi::PipelineLayout* pipelineLayout_ = nullptr;
     const rhi::ShaderReflectionDesc* shaderReflection_ = nullptr;
+    rhi::semantics::PushConstantBindingFacts pushBinding_;
     rhi::semantics::PushConstantConsumptionState pushState_;
-    bool& active_;
+    rhi::RecordingPassScope active_;
 };
 
 class VulkanRhiTransferPassEncoder final : public rhi::TransferPassEncoder {
 public:
     VulkanRhiTransferPassEncoder(std::uint32_t& commandCount,
-        bool& active,
+        rhi::RecordingLifecycle& active,
         std::shared_ptr<VulkanRhiNativeCommandPayload> nativePayload,
         std::shared_ptr<VulkanRhiResourceRegistry> resourceRegistry,
         VulkanRhiStagingUploadPool* stagingUploadPool,
         rhi::RecordedStagingUploadJournal* stagingUploads,
-        std::uint64_t uploadRetirementSerial,
         VulkanRhiColdFailure failure = {})
         : pass_(commandCount, nativePayload, failure), nativePayload_(std::move(nativePayload)),
           resourceRegistry_(std::move(resourceRegistry)), stagingUploadPool_(stagingUploadPool),
-          stagingUploads_(stagingUploads), currentFrameSerial_(uploadRetirementSerial),
-          active_(active)
+          stagingUploads_(stagingUploads), active_(active)
     {}
 
     rhi::CommandValidationResult copyBufferToBuffer(std::uint64_t sizeBytes) override
     {
+        if (const auto status = active_.validate(); !status)
+            return rhi::CommandValidationResult::failure(status, pass_.commandCount());
         if (!pass_.preflightResources(0u))
             return pass_.rejected();
         return sizeBytes == 0 ? commandFail("Vulkan RHI copy requires non-zero bytes", 0)
@@ -782,30 +770,58 @@ public:
 
     rhi::CommandValidationResult copyBufferToBuffer(const rhi::BufferCopyDesc& desc) override
     {
+        if (const auto status = active_.validate(); !status)
+            return rhi::CommandValidationResult::failure(status, pass_.commandCount());
         if (!pass_.preflightResources(2u))
             return pass_.rejected();
-        if (desc.sizeBytes == 0 || !desc.sourceBuffer.isValid()
-            || !desc.destinationBuffer.isValid()) {
-            return commandFail("Vulkan RHI buffer copy requires resources and bytes", 0);
-        }
-        if (resourceRegistry_
-            && resourceRegistry_->bufferGpuTransferWritesSealed(desc.destinationBuffer))
-            return commandFail("RHI-BUFFER-GPU-WRITES-SEALED", 0);
+        if (!desc.sourceBuffer.isValid() || !desc.destinationBuffer.isValid() || !desc.sizeBytes
+            || desc.sourceOffsetBytes % 4u || desc.destinationOffsetBytes % 4u
+            || desc.sizeBytes % 4u)
+            return commandFail("RHI-VULKAN-BUFFER-COPY-RANGE", 0);
         if (nativePayload_) {
-            const auto source =
-                resourceRegistry_ ? resourceRegistry_->payload(desc.sourceBuffer) : nullptr;
-            const auto destination =
-                resourceRegistry_ ? resourceRegistry_->payload(desc.destinationBuffer) : nullptr;
-            const std::shared_ptr<VulkanRhiNativeResourcePayload> owners[]{source, destination};
+            if (!resourceRegistry_)
+                return commandFail("RHI-VULKAN-TRANSFER-RESOURCE-IDENTITY", 0);
+            const auto source = resourceRegistry_->observeResource(desc.sourceBuffer);
+            const auto destination = resourceRegistry_->observeResource(desc.destinationBuffer);
+            if (!registeredResourceMatches(
+                    source.buffer, source, resourceRegistry_, nativePayload_->runtime())
+                || !registeredResourceMatches(
+                    destination.buffer, destination, resourceRegistry_, nativePayload_->runtime()))
+                return commandFail("RHI-VULKAN-TRANSFER-RESOURCE-IDENTITY", 0);
+            const auto& src = source.buffer->desc();
+            const auto& dst = destination.buffer->desc();
+            if ((src.usage & rhi::ResourceUsage::CopySrc) == rhi::ResourceUsage::None
+                || (dst.usage & rhi::ResourceUsage::CopyDst) == rhi::ResourceUsage::None
+                || !core::containsUnsignedRange<std::uint64_t>(
+                    0u, src.sizeBytes, desc.sourceOffsetBytes, desc.sizeBytes)
+                || !core::containsUnsignedRange<std::uint64_t>(
+                    0u, dst.sizeBytes, desc.destinationOffsetBytes, desc.sizeBytes))
+                return commandFail("RHI-VULKAN-BUFFER-COPY-RANGE", 0);
+            // Reject native overlap before checking the distinct CopySrc/CopyDst L2 states.
+            if (source.resource->backendVulkanBufferHandle()
+                    == destination.resource->backendVulkanBufferHandle()
+                && desc.sourceOffsetBytes < desc.destinationOffsetBytes + desc.sizeBytes
+                && desc.destinationOffsetBytes < desc.sourceOffsetBytes + desc.sizeBytes)
+                return commandFail("RHI-VULKAN-BUFFER-COPY-OVERLAP", 0);
+            if (!vulkanRhiBufferStateAvailable(*source.buffer, nativePayload_->recordingJournal())
+                || !vulkanRhiBufferStateAvailable(
+                    *destination.buffer, nativePayload_->recordingJournal())
+                || source.buffer->state() != rhi::ResourceState::CopySrc
+                || destination.buffer->state() != rhi::ResourceState::CopyDst)
+                return commandFail("RHI-VULKAN-TRANSFER-RESOURCE-STATE", 0);
+            if (destination.bufferGpuTransferWritesSealed)
+                return commandFail("RHI-BUFFER-GPU-WRITES-SEALED", 0);
+            const std::shared_ptr<VulkanRhiNativeResourcePayload> owners[]{
+                source.resource, destination.resource};
             if (!pass_.retainResources(owners, 2u))
                 return pass_.rejected();
-            std::pmr::string diagnostics;
-            if (!source || !destination
-                || !nativePayload_->recordBufferCopy(*source, *destination, desc, diagnostics)) {
-                return commandFail(diagnostics.empty()
-                        ? "Vulkan RHI native buffer copy requires tracked native resources"
-                        : diagnostics,
-                    0);
+            core::pmr::String diagnostics;
+            if (!nativePayload_->recordBufferCopy(
+                    *source.resource, *destination.resource, desc, diagnostics)) {
+                // The recording journal retains diagnostic IDs by address.
+                // Keep a static ID there and return the owned native detail.
+                pass_.rejectStorage("RHI-VULKAN-BUFFER-COPY-NATIVE-RECORDING-FAILED");
+                return commandFail(diagnostics, pass_.commandCount());
             }
         }
         return pass_.record();
@@ -814,6 +830,8 @@ public:
     rhi::CommandValidationResult copyBufferToTexture(
         const rhi::BufferToTextureCopyDesc& desc) override
     {
+        if (const auto status = active_.validate(); !status)
+            return rhi::CommandValidationResult::failure(status, pass_.commandCount());
         if (!pass_.preflightResources(2u))
             return pass_.rejected();
         if (!desc.mipLayouts.empty()) {
@@ -856,35 +874,63 @@ public:
     rhi::CommandValidationResult copyTextureToBuffer(
         const rhi::TextureToBufferCopyDesc& desc) override
     {
+        if (const auto status = active_.validate(); !status)
+            return rhi::CommandValidationResult::failure(status, pass_.commandCount());
         if (nativePayload_ && nativePayload_->hasOrdinaryAttachments())
             return originalCommand(rhi::CommandUsageKind::TextureToBufferCopy, &desc);
         if (!pass_.preflightResources(2u))
             return pass_.rejected();
-        if (!desc.mipLayouts.empty()) {
+        if (!desc.mipLayouts.empty())
             return commandFail("RHI-VULKAN-TEXTURE-BUFFER-PER-MIP-LAYOUT-NOT-LOWERED", 0);
-        }
-        if (!desc.sourceTexture.isValid() || !desc.destinationBuffer.isValid()) {
+        if (!desc.sourceTexture.isValid() || !desc.destinationBuffer.isValid())
             return commandFail("Vulkan RHI texture-to-buffer copy requires resources", 0);
-        }
-        if (resourceRegistry_
-            && resourceRegistry_->bufferGpuTransferWritesSealed(desc.destinationBuffer))
-            return commandFail("RHI-BUFFER-GPU-WRITES-SEALED", 0);
         if (nativePayload_) {
-            const auto source =
-                resourceRegistry_ ? resourceRegistry_->payload(desc.sourceTexture) : nullptr;
-            const auto destination =
-                resourceRegistry_ ? resourceRegistry_->payload(desc.destinationBuffer) : nullptr;
-            const std::shared_ptr<VulkanRhiNativeResourcePayload> owners[]{source, destination};
+            if (!resourceRegistry_)
+                return commandFail("RHI-VULKAN-TRANSFER-RESOURCE-IDENTITY", 0);
+            const auto source = resourceRegistry_->observeResource(desc.sourceTexture);
+            const auto destination = resourceRegistry_->observeResource(desc.destinationBuffer);
+            if (!registeredResourceMatches(
+                    source.texture, source, resourceRegistry_, nativePayload_->runtime())
+                || !registeredResourceMatches(
+                    destination.buffer, destination, resourceRegistry_, nativePayload_->runtime()))
+                return commandFail("RHI-VULKAN-TRANSFER-RESOURCE-IDENTITY", 0);
+            const auto& texture = source.texture->desc();
+            const auto unit = rhi::isBlockCompressed(texture.format)
+                ? rhi::bytesPerBlock(texture.format)
+                : rhi::bytesPerPixel(texture.format);
+            if ((texture.usage & rhi::TextureUsage::CopySrc) == rhi::TextureUsage::None
+                || (destination.buffer->desc().usage & rhi::ResourceUsage::CopyDst)
+                    == rhi::ResourceUsage::None
+                || !unit || desc.bufferOffsetBytes % unit
+                || !rhi::semantics::TextureTransferValidation::copyBlockExtentValid(
+                    texture, desc.textureSubresources, desc.extent)
+                || !rhi::semantics::TextureTransferValidation::copyLayoutValid(texture,
+                    desc.textureSubresources,
+                    desc.extent,
+                    desc.bytesPerRow,
+                    desc.rowsPerImage,
+                    desc.bufferOffsetBytes,
+                    destination.buffer->desc().sizeBytes))
+                return commandFail("RHI-VULKAN-TEXTURE-COPY-LAYOUT", 0);
+            if (!vulkanRhiTextureStateAvailable(
+                    *source.texture, desc.textureSubresources, nativePayload_->recordingJournal())
+                || !vulkanRhiBufferStateAvailable(
+                    *destination.buffer, nativePayload_->recordingJournal())
+                || source.texture->subresourceState(desc.textureSubresources)
+                    != rhi::ResourceState::CopySrc
+                || destination.buffer->state() != rhi::ResourceState::CopyDst)
+                return commandFail("RHI-VULKAN-TRANSFER-RESOURCE-STATE", 0);
+            if (destination.bufferGpuTransferWritesSealed)
+                return commandFail("RHI-BUFFER-GPU-WRITES-SEALED", 0);
+            const std::shared_ptr<VulkanRhiNativeResourcePayload> owners[]{
+                source.resource, destination.resource};
             if (!pass_.retainResources(owners, 2u))
                 return pass_.rejected();
-            std::pmr::string diagnostics;
-            if (!source || !destination
-                || !nativePayload_->recordImageToBufferCopy(
-                    *source, *destination, desc, diagnostics)) {
-                return commandFail(diagnostics.empty() ? "Vulkan RHI native texture-to-buffer copy "
-                                                         "requires tracked native resources"
-                                                       : diagnostics,
-                    0);
+            core::pmr::String diagnostics;
+            if (!nativePayload_->recordImageToBufferCopy(
+                    *source.resource, *destination.resource, desc, diagnostics)) {
+                pass_.rejectStorage("RHI-VULKAN-IMAGE-TO-BUFFER-NATIVE-RECORDING-FAILED");
+                return commandFail(diagnostics, pass_.commandCount());
             }
         }
         return pass_.record();
@@ -893,6 +939,8 @@ public:
     rhi::CommandValidationResult copyTextureToTexture(
         const rhi::TextureToTextureCopyDesc& desc) override
     {
+        if (const auto status = active_.validate(); !status)
+            return rhi::CommandValidationResult::failure(status, pass_.commandCount());
         if (!pass_.preflightResources(2u))
             return pass_.rejected();
         if (!desc.mipLayouts.empty()) {
@@ -927,10 +975,13 @@ public:
 
     rhi::CommandValidationResult uploadBuffer(const rhi::UploadBufferDesc& desc) override
     {
+        if (const auto status = active_.validate(); !status)
+            return rhi::CommandValidationResult::failure(status, pass_.commandCount());
         if (!pass_.preflightResources(2u))
             return pass_.rejected();
-        if (const auto* id = preflightStagingJournal())
-            return pass_.rejectStorage(id);
+        if (nativePayload_ && nativePayload_->recordingStorageBound())
+            return pass_.rejectStorage(
+                VulkanRhiRecordingStorageLimits::unsupportedStagingPoolDiagnostic());
         if (!desc.backendOwnedStaging || desc.stagingIntent != rhi::StagingIntent::Upload
             || desc.sizeBytes == 0 || !desc.sourceUploadBuffer.isValid()
             || !desc.destinationResource.isValid()) {
@@ -941,35 +992,9 @@ public:
         if (resourceRegistry_
             && resourceRegistry_->bufferGpuTransferWritesSealed(desc.destinationResource))
             return commandFail("RHI-BUFFER-GPU-WRITES-SEALED", 0);
-        if (!stagingUploadPool_) {
-            return commandFail("Vulkan RHI upload requires a backend-owned staging pool", 0);
-        }
-        const auto stagingRetirementSerial = currentFrameSerial_;
-        if (nativePayload_)
-            retireCompletedVulkanRhiSubmittedCommands(*nativePayload_->runtime());
-        auto staging = stagingUploadPool_->allocate({
-            desc.label,
-            desc.sizeBytes,
-            256,
-            stagingRetirementSerial,
-        });
-        if (!staging.success) {
-            return commandStagingFail(staging.diagnostics, 0, staging.diagnosticId);
-        }
-        if (!stagingUploads_) {
-            (void)stagingUploadPool_->cancel(staging);
-            return commandFail("RHI-STAGING-RECORDING-JOURNAL-MISSING", 0);
-        }
-        if (!stagingUploadPool_->enlist(*stagingUploads_,
-                {
-                    staging.pageIndex,
-                    staging.offsetBytes,
-                    staging.sizeBytes,
-                    staging.frameSerial,
-                })) {
-            (void)stagingUploadPool_->cancel(staging);
-            return commandFail("RHI-STAGING-RECORDING-LEASE-FAILED", 0);
-        }
+        // The explicit upload resource supplies the bytes. A second pool
+        // slice was never read by the native copy and only charged phantom
+        // storage. Its actual owners are admitted together below.
         if (nativePayload_) {
             const auto source =
                 resourceRegistry_ ? resourceRegistry_->payload(desc.sourceUploadBuffer) : nullptr;
@@ -988,7 +1013,6 @@ public:
             };
             if (!source || !destination
                 || !nativePayload_->recordBufferCopy(*source, *destination, copy, diagnostics)) {
-                (void)stagingUploads_->rollbackLast();
                 return commandFail(diagnostics.empty()
                         ? "Vulkan RHI native upload requires tracked source and destination buffers"
                         : diagnostics,
@@ -1000,6 +1024,8 @@ public:
 
     rhi::CommandValidationResult uploadTexture(const rhi::UploadTextureDesc& desc) override
     {
+        if (const auto status = active_.validate(); !status)
+            return rhi::CommandValidationResult::failure(status, pass_.commandCount());
         if (!pass_.preflightResources(1u))
             return pass_.rejected();
         if (nativePayload_ && nativePayload_->hasOrdinaryTextureUploads()) {
@@ -1026,71 +1052,80 @@ public:
             return commandFail(
                 "Vulkan RHI texture upload requires a backend-owned staging pool", 0);
         }
-        const auto stagingRetirementSerial = currentFrameSerial_;
+        const auto destination =
+            resourceRegistry_ ? resourceRegistry_->payload(desc.destinationTexture) : nullptr;
+        if (nativePayload_ && !destination)
+            return commandFail(
+                "Vulkan RHI native texture upload requires a tracked destination texture",
+                pass_.commandCount());
         if (nativePayload_)
             retireCompletedVulkanRhiSubmittedCommands(*nativePayload_->runtime());
-        auto staging = stagingUploadPool_->allocate({
-            desc.label,
-            desc.pixelDataSize,
-            256,
-            stagingRetirementSerial,
-        });
-        if (!staging.success) {
-            return commandStagingFail(staging.diagnostics, 0, staging.diagnosticId);
+        auto staging = stagingUploadPool_->allocate({desc.label, desc.pixelDataSize, 256u});
+        if (!staging.success)
+            return commandStagingFail(pass_.commandCount(),
+                staging.storageDiagnostic ? std::string_view(staging.storageDiagnostic)
+                                          : std::string_view(staging.diagnosticId));
+
+        bool enlisted;
+        try {
+            enlisted = stagingUploadPool_->enlist(*stagingUploads_,
+                {staging.pageIndex, staging.offsetBytes, staging.sizeBytes, staging.frameSerial});
+        } catch (...) {
+            if (!stagingUploadPool_->cancel(staging))
+                (void)pass_.rejectStorage("RHI-VULKAN-STAGING-UPLOAD-ROLLBACK-FAILED");
+            throw;
         }
-        if (!stagingUploads_) {
-            (void)stagingUploadPool_->cancel(staging);
-            return commandFail("RHI-STAGING-RECORDING-JOURNAL-MISSING", 0);
+        if (!enlisted) {
+            if (!stagingUploadPool_->cancel(staging))
+                return pass_.rejectStorage("RHI-VULKAN-STAGING-UPLOAD-ROLLBACK-FAILED");
+            return commandFail("RHI-STAGING-RECORDING-LEASE-FAILED", pass_.commandCount());
         }
-        if (!stagingUploadPool_->enlist(*stagingUploads_,
-                {
-                    staging.pageIndex,
-                    staging.offsetBytes,
-                    staging.sizeBytes,
-                    staging.frameSerial,
-                })) {
-            (void)stagingUploadPool_->cancel(staging);
-            return commandFail("RHI-STAGING-RECORDING-LEASE-FAILED", 0);
-        }
-        if (staging.mappedData && desc.pixelData) {
+        bool sliceEnlisted = true;
+        const auto failStaging = [&](std::string_view diagnostic) {
+            const auto rolledBack = stagingUploads_->rollbackLast();
+            sliceEnlisted = false;
+            if (!rolledBack)
+                return pass_.rejectStorage("RHI-VULKAN-STAGING-UPLOAD-ROLLBACK-FAILED");
+            return commandFail(diagnostic, pass_.commandCount());
+        };
+        try {
+            if (!staging.mappedData)
+                return failStaging("RHI-VULKAN-STAGING-UPLOAD-MAPPING-MISSING");
             std::memcpy(static_cast<std::uint8_t*>(staging.mappedData) + staging.offsetBytes,
                 desc.pixelData,
                 desc.pixelDataSize);
-            std::pmr::string flushDiagnostics;
+            std::pmr::string diagnostics;
             if (!staging.writeFlusher
                 || !staging.writeFlusher->flushMappedWrite(
-                    staging.offsetBytes, desc.pixelDataSize, flushDiagnostics)) {
-                (void)stagingUploads_->rollbackLast();
-                return commandFail(flushDiagnostics.empty()
-                        ? "Vulkan RHI staging texture upload flush failed"
-                        : flushDiagnostics,
-                    0);
+                    staging.offsetBytes, desc.pixelDataSize, diagnostics))
+                return failStaging(diagnostics.empty()
+                        ? std::string_view("Vulkan RHI staging texture upload flush failed")
+                        : std::string_view(diagnostics));
+            if (nativePayload_) {
+                if (!pass_.retainResources(&destination, 1u))
+                    return failStaging(pass_.rejected().status().diagnosticIdView());
+                diagnostics.clear();
+                if (!nativePayload_->recordUploadStagingTextureCopy(
+                        staging.buffer, staging.offsetBytes, *destination, desc, diagnostics))
+                    return failStaging(diagnostics.empty()
+                            ? std::string_view(
+                                  "Vulkan RHI native texture upload requires a tracked destination texture")
+                            : std::string_view(diagnostics));
             }
-            if (!staging.nativeHandleExposedToUpperLayer) {
-                staging.nativeHandleExposedToUpperLayer = false;
-            }
-        }
-        if (nativePayload_) {
-            const auto destination =
-                resourceRegistry_ ? resourceRegistry_->payload(desc.destinationTexture) : nullptr;
-            if (!pass_.retainResources(&destination, 1u))
-                return pass_.rejected();
-            std::pmr::string diagnostics;
-            if (!destination
-                || !nativePayload_->recordUploadStagingTextureCopy(
-                    staging.buffer, staging.offsetBytes, *destination, desc, diagnostics)) {
-                (void)stagingUploads_->rollbackLast();
-                return commandFail(diagnostics.empty()
-                        ? "Vulkan RHI native texture upload requires a tracked destination texture"
-                        : diagnostics,
-                    0);
-            }
+        } catch (...) {
+            // Native texture-copy emission allocates nothing after vkCmdCopyBufferToImage.
+            // A C++ exception here therefore precedes native recording.
+            if (sliceEnlisted && !stagingUploads_->rollbackLast())
+                (void)pass_.rejectStorage("RHI-VULKAN-STAGING-UPLOAD-ROLLBACK-FAILED");
+            throw;
         }
         return pass_.record();
     }
 
     rhi::CommandValidationResult readbackTexture(const rhi::ReadbackTextureDesc& desc) override
     {
+        if (const auto status = active_.validate(); !status)
+            return rhi::CommandValidationResult::failure(status, pass_.commandCount());
         if (!pass_.preflightResources(2u))
             return pass_.rejected();
         if (!desc.mipLayouts.empty() || desc.extent.width != 0u || desc.extent.height != 0u
@@ -1131,16 +1166,22 @@ public:
 
     rhi::CommandValidationResult end() override
     {
+        if (const auto status = active_.validate(); !status)
+            return rhi::CommandValidationResult::failure(status, pass_.commandCount());
+        auto endAttempt = active_.beginEnd();
         if (nativePayload_ && nativePayload_->hasOrdinaryAttachments()) {
             const auto result = originalCommand(rhi::CommandUsageKind::EndTransferPass);
-            if (result.success)
-                active_ = false;
+            if (result.ok())
+                endAttempt.commit();
             return result;
         }
         if (!pass_.preflightResources(0u))
             return pass_.rejected();
-        active_ = false;
-        return pass_.record();
+        /* End is committed after bookkeeping. */
+        auto completed = pass_.record();
+        if (completed.ok())
+            endAttempt.commit();
+        return completed;
     }
 
 private:
@@ -1149,7 +1190,7 @@ private:
     {
         const auto scalar =
             rhi::CommandScalarArguments::capture(kind, rhi::CommandScalarArguments::None{});
-        if (!active_ || !scalar)
+        if (!scalar)
             return pass_.rejectStorage("RHI-ORDINARY-MIXED-TRANSFER-WRAPPER");
         if (const auto* id = nativePayload_->recordOrdinaryMixedCommand(
                 pass_.commandCount(), *scalar, nullptr, nullptr, copy))
@@ -1159,13 +1200,15 @@ private:
 
     const char* preflightStagingJournal() const noexcept
     {
-        if (!stagingUploads_ || !stagingUploads_->bounded())
-            return nullptr;
+        if (!stagingUploads_)
+            return "RHI-STAGING-RECORDING-JOURNAL-MISSING";
         if (const auto* id = stagingUploads_->preflightEnlist())
             return id;
-        // Reserving journal entries does not make the existing pool's page
-        // creation and slice metadata bounded or prove initialized byte input.
-        return VulkanRhiRecordingStorageLimits::unsupportedStagingPoolDiagnostic();
+        // Cold profiles need their authenticated upload/byte provenance path.
+        // Ordinary metadata reservation cannot authorize that separate profile.
+        return nativePayload_ && nativePayload_->recordingStorageBound()
+            ? VulkanRhiRecordingStorageLimits::unsupportedStagingPoolDiagnostic()
+            : nullptr;
     }
 
     VulkanRhiPassState pass_;
@@ -1173,100 +1216,11 @@ private:
     std::shared_ptr<VulkanRhiResourceRegistry> resourceRegistry_;
     VulkanRhiStagingUploadPool* stagingUploadPool_ = nullptr;
     rhi::RecordedStagingUploadJournal* stagingUploads_ = nullptr;
-    std::uint64_t currentFrameSerial_ = 1;
-    bool& active_;
+    rhi::RecordingPassScope active_;
 };
 
 static_assert(std::is_nothrow_move_constructible_v<VulkanRhiComputePassEncoder>);
 static_assert(std::is_nothrow_move_constructible_v<VulkanRhiTransferPassEncoder>);
-
-class VulkanRhiRenderBundleEncoder final : public rhi::RenderBundleEncoder {
-public:
-    rhi::CommandValidationResult bindIndexBuffer(
-        const rhi::GpuBuffer&, rhi::IndexFormat, std::uint64_t) override
-    {
-        return commandOk(commandCount_);
-    }
-
-    rhi::CommandValidationResult drawIndexed(std::uint32_t indexCount,
-        std::uint32_t,
-        std::uint32_t,
-        std::int32_t,
-        std::uint32_t) override
-    {
-        if (indexCount == 0) {
-            return commandFail("Vulkan RHI bundle draw requires indices", commandCount_);
-        }
-        return commandOk(++commandCount_);
-    }
-
-    rhi::CommandValidationResult draw(
-        std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t) override
-    {
-        return commandOk(++commandCount_);
-    }
-
-    arp::core::UniquePtr<rhi::RenderBundle> finish() override
-    {
-        return arp::core::makeUnique<VulkanRhiRenderBundle>(commandCount_);
-    }
-
-private:
-    std::uint32_t commandCount_ = 0;
-};
-
-class VulkanRhiSecondaryCommandEncoder final : public rhi::SecondaryCommandEncoder {
-public:
-    rhi::CommandValidationResult pushConstants(
-        rhi::ShaderStage, std::uint32_t, std::uint32_t, const void*) override
-    {
-        // A-04: secondary push-constant recording is not supported in the
-        // AtomicFullBlockPush profile.  Secondary command buffers do not
-        // carry push-constant metadata (required stage, size, pipeline-layout
-        // requirement) to the consuming primary encoder.  Until secondary
-        // command IR/metadata is defined, push recording is rejected.
-        return commandFail(rhi::semantics::PushConstantDiagCode::kSecondaryNotSupported
-                + std::pmr::string("secondary push-constant recording is not supported"),
-            commandCount_);
-    }
-
-    rhi::CommandValidationResult bindIndexBuffer(
-        const rhi::GpuBuffer&, rhi::IndexFormat, std::uint64_t) override
-    {
-        return commandFail(
-            "Vulkan RHI secondary index-buffer state has no executable native payload",
-            commandCount_);
-    }
-
-    rhi::CommandValidationResult drawIndexed(std::uint32_t indexCount,
-        std::uint32_t,
-        std::uint32_t,
-        std::int32_t,
-        std::uint32_t) override
-    {
-        if (indexCount == 0) {
-            return commandFail("Vulkan RHI secondary draw requires indices", commandCount_);
-        }
-        return commandOk(++commandCount_);
-    }
-
-    rhi::CommandValidationResult draw(
-        std::uint32_t vertexCount, std::uint32_t, std::uint32_t, std::uint32_t) override
-    {
-        if (vertexCount == 0) {
-            return commandFail("Vulkan RHI secondary draw requires vertices", commandCount_);
-        }
-        return commandOk(++commandCount_);
-    }
-
-    arp::core::UniquePtr<rhi::SecondaryCommandBuffer> finish() override
-    {
-        return arp::core::makeUnique<VulkanRhiSecondaryCommandBuffer>(commandCount_);
-    }
-
-private:
-    std::uint32_t commandCount_ = 0;
-};
 
 class VulkanRhiCommandEncoder final : public rhi::CommandEncoderBase,
                                       public VulkanTextureReadbackRecorder {
@@ -1288,24 +1242,15 @@ public:
               && nativeResources.runtime()->indirectFirstInstanceEnabled()),
           recordingIdentity_(rhi::allocateGpuResourceId().value),
           indirectAccesses_(retention.maxBindlessIndirectAccesses),
-          nativeAllocator_(nativeResources), resourceRegistry_(std::move(resourceRegistry)),
-          stagingUploadPool_(stagingUploadPool), capabilityContract_(&capabilityContract),
-          uploadRetirementSerial_(gNextUploadRetirementSerial.tryAcquire()),
+          maxVertexBufferSlots_(retention.maxVertexBufferSlots), nativeAllocator_(nativeResources),
+          resourceRegistry_(std::move(resourceRegistry)), stagingUploadPool_(stagingUploadPool),
+          capabilityContract_(&capabilityContract),
           stagingUploads_(arp::core::makeUnique<rhi::RecordedStagingUploadJournal>()),
           finishedCommand_(
               core::makeUnique<VulkanRhiCommandBuffer>(VulkanRhiCommandBuffer::ColdStorage{})),
           coldPassProgram_(std::move(coldPassProgram)), coldStorage_(storage != nullptr)
     {
-        if (!uploadRetirementSerial_) {
-            markCommandFail("RHI-VULKAN-STAGING-RESERVATION-IDENTITY-EXHAUSTED");
-            return;
-        }
         if (coldStorage_) {
-            coldPassFailure_.reserve(std::max({kColdComputePassCapacity.size(),
-                kColdTransferPassCapacity.size(),
-                kColdRenderPassUnavailable.size(),
-                VulkanRhiRecordingStorageLimits::diagnosticCapacity()}));
-            nativeResources_.reserve(storage->resourceReferences);
             std::size_t compute = 0u, transfer = 0u;
             const auto count = [&](const auto& operations) {
                 for (const auto& operation : operations) {
@@ -1355,8 +1300,9 @@ public:
                 markCommandFail("RHI-STAGING-JOURNAL-ENTRY-RANGE");
                 return;
             }
-            if (const auto* id =
-                    stagingUploads_->prepareBounded(static_cast<std::size_t>(uploads))) {
+            if (const auto* id = stagingUploads_->prepareBounded(static_cast<std::size_t>(uploads),
+                    rhi::RecordedStagingUploadJournal::metadataBytesRequired(
+                        static_cast<std::size_t>(uploads)))) {
                 markCommandFail(id);
                 return;
             }
@@ -1365,7 +1311,7 @@ public:
             for (std::size_t i = 0u; i < compute; ++i)
                 coldComputePasses_.push_back(
                     core::makeUnique<VulkanRhiComputePassEncoder>(commandCount_,
-                        activePass_,
+                        recordingLifecycle(),
                         recordingIdentity_,
                         nullptr,
                         nullptr,
@@ -1373,7 +1319,7 @@ public:
                         false));
             for (std::size_t i = 0u; i < transfer; ++i)
                 coldTransferPasses_.push_back(core::makeUnique<VulkanRhiTransferPassEncoder>(
-                    commandCount_, activePass_, nullptr, nullptr, nullptr, nullptr, 0u));
+                    commandCount_, recordingLifecycle(), nullptr, nullptr, nullptr, nullptr));
             if (renderPreparation && renderPreparation->contractVersion >= 2u) {
                 // Complete original/profile/count admission already succeeded.
                 // Traverse that same Program directly so allocation exceptions
@@ -1387,7 +1333,7 @@ public:
                             *coldPassProgram_->originalInputs()->descriptorAt(
                                 operation.commandIndex));
                     auto wrapper = createVulkanRhiColdRenderPassEncoder(commandCount_,
-                        activePass_,
+                        recordingLifecycle(),
                         recordingIdentity_,
                         indirectAccesses_,
                         original);
@@ -1399,19 +1345,30 @@ public:
                 }
             }
         }
+        if (!coldStorage_)
+            if (const auto* id = stagingUploads_->prepareBounded(
+                    retention.maxStagingUploads, retention.maxStagingUploadMetadataBytes)) {
+                markCommandFail(id);
+                return;
+            }
         std::pmr::string diagnostics;
         nativePayload_ =
             createVulkanRhiNativeCommandPayload(nativeResources, diagnostics, retention, storage);
         if (!nativePayload_ && requireNativeCommandEncoding_) {
-            lastValidation_ = {false, std::move(diagnostics), commandCount_};
+            lastValidation_ =
+                arp::rhi::CommandValidationResult::failure(std::move(diagnostics), commandCount_);
         }
-        if (nativePayload_ && coldPassProgram_) {
-            originalRecordingStates_ = recordedStates_.get();
-            if (!nativePayload_->adoptOriginalStreamJournal(
+        // Ordinary and prepared commands share native journal custody. An
+        // uncertain queue invocation must invalidate this exact journal even
+        // when the caller destroys its logical command wrapper immediately.
+        if (nativePayload_ && (coldPassProgram_ || !coldStorage_)) {
+            nativeRecordingStates_ = recordedStates_.get();
+            if (!nativePayload_->adoptRecordingJournal(
                     recordedStates_, diagnostics, recordingIdentity_)) {
-                originalRecordingStates_ = nullptr;
+                nativeRecordingStates_ = nullptr;
                 nativePayload_.reset();
-                lastValidation_ = {false, std::move(diagnostics), commandCount_};
+                lastValidation_ = arp::rhi::CommandValidationResult::failure(
+                    std::move(diagnostics), commandCount_);
             }
         }
         if (nativePayload_ && renderPreparation
@@ -1419,13 +1376,14 @@ public:
             nativePayload_->observeFrameSerial(renderPreparation->passTimingFrameSerial);
         if (nativePayload_ && !coldPassProgram_ && storage && storage->originalQueries
             && storage->originalQueries->recordingContractVersion) {
-            originalRecordingStates_ = recordedStates_.get();
+            nativeRecordingStates_ = recordedStates_.get();
             if (!queryLowering
                 || !nativePayload_->adoptOriginalQueryJournal(
                     recordedStates_, recordingIdentity_, *queryLowering, diagnostics)) {
-                originalRecordingStates_ = nullptr;
+                nativeRecordingStates_ = nullptr;
                 nativePayload_.reset();
-                lastValidation_ = {false, std::move(diagnostics), commandCount_};
+                lastValidation_ = arp::rhi::CommandValidationResult::failure(
+                    std::move(diagnostics), commandCount_);
             }
         }
     }
@@ -1469,7 +1427,6 @@ public:
             && nativePayload_->prepareOrdinaryTextureUploads(device,
                 *stagingUploadPool_,
                 *stagingUploads_,
-                uploadRetirementSerial_,
                 budget,
                 bindings,
                 count,
@@ -1483,76 +1440,137 @@ public:
 
     bool ready() const
     {
-        return uploadRetirementSerial_
+        return lastValidation_.ok()
             && (!requireNativeCommandEncoding_ || nativePayload_ != nullptr);
     }
+
+    rhi::Status initializationStatus() const { return lastValidation_.status(); }
 
     rhi::ResourceBarrierResult transition(
         rhi::GpuBuffer& buffer, const rhi::ResourceBarrierDesc& desc) override
     {
+        if (const auto status = recordingAvailability(); !status)
+            return rhi::ResourceBarrierResult{status};
+        if (hasActivePass()) {
+            markCommandFail("RHI-RESOURCE-STATE-ACTIVE-PASS");
+            return {lastValidation_.status()};
+        }
+        if (coldStorage_ && nativePayload_) {
+            if (const auto* id =
+                    nativePayload_->originalResourceIdentityDiagnostic(buffer, commandCount_)) {
+                failColdPass(id);
+                return {lastValidation_.status()};
+            }
+        } else if (nativePayload_) {
+            if (!resourceRegistry_) {
+                markCommandFail("RHI-VULKAN-TRANSFER-RESOURCE-IDENTITY");
+                return {lastValidation_.status()};
+            }
+            const auto observed = resourceRegistry_->observeResource(buffer.id());
+            if (observed.buffer != &buffer
+                || !registeredResourceMatches(
+                    observed.buffer, observed, resourceRegistry_, nativePayload_->runtime())) {
+                markCommandFail("RHI-VULKAN-TRANSFER-RESOURCE-IDENTITY");
+                return {lastValidation_.status()};
+            }
+        }
         if (!preflightColdBarrier(rhi::CommandUsageKind::BufferBarrier, 1u))
-            return {};
-        if (const auto* id = rhi::semantics::ResourceAccessUsageValidation::validateGeometryBarrier(
-                buffer.desc(), desc, desc.before, desc.after)) {
+            return {lastValidation_.status()};
+        if (const auto* id = nativePayload_ && nativePayload_->hasOrdinaryAttachments()
+                ? nullptr
+                : rhi::semantics::ResourceAccessUsageValidation::validateOrdinaryBarrier(
+                      buffer.desc(), desc)) {
             markCommandFail(id);
-            return {false, lastValidation_.diagnostics};
+            return {lastValidation_.status()};
         }
         if (!statesForRecording()) {
             markCommandFail("RHI-RESOURCE-STATE-RECORDING-FINISHED");
-            return {false, lastValidation_.diagnostics};
+            return {lastValidation_.status()};
         }
         if (nativePayload_ && nativePayload_->hasOrdinaryAttachments()) {
             if (const auto* id = nativePayload_->preflightOrdinaryBufferTransition(
                     buffer, desc, commandCount_)) {
                 failColdPass(id);
-                return {false, {}};
+                return {lastValidation_.status()};
             }
             if (const auto* id = nativePayload_->claimOrdinaryAttachments()) {
                 failColdPass(id);
-                return {false, {}};
+                return {lastValidation_.status()};
             }
         }
-        auto result = transitionVulkanRhiBuffer(buffer, desc, statesForRecording());
-        if (!result.success) {
-            markCommandFail(result.diagnostics);
-            return result;
-        }
         auto payload = vulkanRhiNativePayload(buffer);
-        rememberNativeResource(nativeResources_, buffer.id(), payload);
-        if (nativePayload_) {
-            nativePayload_->retainResource(payload);
+        if (nativePayload_)
+            if (const auto* id = nativePayload_->retainResource(payload)) {
+                markCommandFail(id);
+                return {lastValidation_.status()};
+            }
+        auto result = transitionVulkanRhiBuffer(buffer, desc, statesForRecording());
+        if (!result.ok()) {
+            markCommandFail(result.status().diagnosticIdView());
+            return result;
         }
         if (nativePayload_) {
             std::pmr::string diagnostics;
-            if (!payload || !nativePayload_->recordBufferBarrier(*payload, desc, diagnostics)) {
+            if (!nativePayload_->recordBufferBarrier(*payload, desc, diagnostics)) {
                 const auto message = diagnostics.empty()
-                    ? std::pmr::string("Vulkan RHI native buffer barrier requires native payload")
-                    : diagnostics;
+                    ? std::string_view("Vulkan RHI native buffer barrier requires native payload")
+                    : std::string_view(diagnostics);
                 markCommandFail(message);
-                result.success = false;
-                result.diagnostics = lastValidation_.diagnostics;
+
+                result = result.withFailure(lastValidation_.status());
                 return result;
             }
         }
         if (nativePayload_ && nativePayload_->hasOrdinaryAttachments())
             nativePayload_->consumeOrdinaryAttachmentOperation();
-        record();
-        return result;
+        const auto recorded = record();
+        return recorded ? result : result.withFailure(recorded);
     }
 
     rhi::ResourceBarrierResult transition(
         rhi::GpuTexture& texture, const rhi::ResourceBarrierDesc& desc) override
     {
+        if (const auto status = recordingAvailability(); !status)
+            return rhi::ResourceBarrierResult{status};
+        if (hasActivePass()) {
+            markCommandFail("RHI-RESOURCE-STATE-ACTIVE-PASS");
+            return {lastValidation_.status()};
+        }
+        if (coldStorage_ && nativePayload_) {
+            if (const auto* id =
+                    nativePayload_->originalResourceIdentityDiagnostic(texture, commandCount_)) {
+                failColdPass(id);
+                return {lastValidation_.status()};
+            }
+        } else if (nativePayload_) {
+            if (!resourceRegistry_) {
+                markCommandFail("RHI-VULKAN-TRANSFER-RESOURCE-IDENTITY");
+                return {lastValidation_.status()};
+            }
+            const auto observed = resourceRegistry_->observeResource(texture.id());
+            if (observed.texture != &texture
+                || !registeredResourceMatches(
+                    observed.texture, observed, resourceRegistry_, nativePayload_->runtime())) {
+                markCommandFail("RHI-VULKAN-TRANSFER-RESOURCE-IDENTITY");
+                return {lastValidation_.status()};
+            }
+        }
         if (!preflightColdBarrier(rhi::CommandUsageKind::TextureBarrier, 1u))
-            return {};
-        if (const auto* id = rhi::semantics::ResourceAccessUsageValidation::validateGeometryBarrier(
-                texture.desc(), desc, desc.before, desc.after)) {
+            return {lastValidation_.status()};
+        if (const auto* id = nativePayload_ && nativePayload_->hasOrdinaryAttachments()
+                ? nullptr
+                : rhi::semantics::ResourceAccessUsageValidation::validateOrdinaryBarrier(
+                      texture.desc(),
+                      desc,
+                      vulkanRhiNativePayload(texture)
+                          && vulkanRhiNativePayload(texture)
+                              ->backendVulkanSwapchainFrameSyncAvailable())) {
             markCommandFail(id);
-            return {false, lastValidation_.diagnostics};
+            return {lastValidation_.status()};
         }
         if (!statesForRecording()) {
             markCommandFail("RHI-RESOURCE-STATE-RECORDING-FINISHED");
-            return {false, lastValidation_.diagnostics};
+            return {lastValidation_.status()};
         }
         if (std::getenv("ARP_VULKAN_TRACE_IMAGE_BARRIERS") != nullptr) {
             std::cerr << "[vulkan-barrier] label=" << texture.desc().label.c_str()
@@ -1562,15 +1580,19 @@ public:
         }
         auto payload = vulkanRhiNativePayload(texture);
         if (nativePayload_) {
+            if (const auto* id = nativePayload_->retainResource(payload)) {
+                markCommandFail(id);
+                return {lastValidation_.status()};
+            }
             std::pmr::string diagnostics;
-            if (!payload
-                || !nativePayload_->bindSwapchainFrameSync(*payload, desc.after, diagnostics)) {
-                rhi::ResourceBarrierResult failed;
+            if (!nativePayload_->bindSwapchainFrameSync(*payload, desc.after, diagnostics)) {
+                rhi::ResourceBarrierResult failed{arp::rhi::Status::success()};
                 failed.resource = texture.id();
-                failed.diagnostics = diagnostics.empty()
-                    ? std::pmr::string("Vulkan RHI native image barrier requires native payload")
-                    : diagnostics;
-                markCommandFail(failed.diagnostics);
+                failed = failed.withFailure(arp::rhi::Status::failure(diagnostics.empty()
+                        ? std::pmr::string(
+                              "Vulkan RHI native image barrier requires native payload")
+                        : diagnostics));
+                markCommandFail(failed.status().diagnosticIdView());
                 return failed;
             }
         }
@@ -1578,11 +1600,11 @@ public:
             if (const auto* id = nativePayload_->preflightOrdinaryTextureTransition(
                     texture, desc, commandCount_)) {
                 failColdPass(id);
-                return {false, {}};
+                return {lastValidation_.status()};
             }
             if (const auto* id = nativePayload_->claimOrdinaryAttachments()) {
                 failColdPass(id);
-                return {false, {}};
+                return {lastValidation_.status()};
             }
         }
         const bool originalUpload = texture.originalContentExclusive() && nativePayload_
@@ -1593,55 +1615,56 @@ public:
         if (std::getenv("ARP_VULKAN_TRACE_IMAGE_BARRIERS") != nullptr) {
             const auto payload = vulkanRhiNativePayload(texture);
             std::cerr << "[vulkan-barrier-result] label=" << texture.desc().label.c_str()
-                      << " success=" << (result.success ? 1 : 0) << " native=" << (payload ? 1 : 0)
+                      << " success=" << (result.ok() ? 1 : 0) << " native=" << (payload ? 1 : 0)
                       << " image="
                       << (payload ? payload->backendVulkanImageHandle() : VK_NULL_HANDLE);
-            if (!result.diagnostics.empty()) {
-                std::cerr << " diag=" << result.diagnostics.c_str();
+            if (!result.status().diagnosticIdView().empty()) {
+                std::cerr << " diag=" << result.status().diagnosticId();
             }
             std::cerr << '\n';
         }
-        if (!result.success) {
-            markCommandFail(result.diagnostics);
+        if (!result.ok()) {
+            markCommandFail(result.status().diagnosticIdView());
             return result;
-        }
-        rememberNativeResource(nativeResources_, texture.id(), payload);
-        if (nativePayload_) {
-            nativePayload_->retainResource(payload);
         }
         if (nativePayload_) {
             std::pmr::string diagnostics;
-            if (!payload
-                || !(originalUpload
+            if (!(originalUpload
                         ? nativePayload_->recordValidatedOriginalImageBarrier(
                               *payload, desc, diagnostics)
                         : nativePayload_->recordImageBarrier(*payload, desc, diagnostics))) {
                 const auto message = diagnostics.empty()
-                    ? std::pmr::string("Vulkan RHI native image barrier requires native payload")
-                    : diagnostics;
+                    ? std::string_view("Vulkan RHI native image barrier requires native payload")
+                    : std::string_view(diagnostics);
                 markCommandFail(message);
-                result.success = false;
-                result.diagnostics = lastValidation_.diagnostics;
+
+                result = result.withFailure(lastValidation_.status());
                 return result;
             }
         }
         if (nativePayload_ && nativePayload_->hasOrdinaryAttachments())
             nativePayload_->consumeOrdinaryAttachmentOperation();
-        record();
-        return result;
+        const auto recorded = record();
+        return recorded ? result : result.withFailure(recorded);
     }
 
     rhi::ResourceBarrierResult memoryBarrier(
         rhi::GpuBuffer& buffer, const rhi::ResourceMemoryBarrierDesc& desc) override
     {
+        if (const auto status = recordingAvailability(); !status)
+            return rhi::ResourceBarrierResult{status};
+        if (hasActivePass()) {
+            markCommandFail("RHI-RESOURCE-MEMORY-BARRIER-ACTIVE-PASS");
+            return {lastValidation_.status()};
+        }
         if (!preflightColdBarrier(rhi::CommandUsageKind::BufferMemoryBarrier, 1u))
-            return {};
+            return {lastValidation_.status()};
         if (const auto* id = rhi::semantics::ResourceAccessUsageValidation::validateGeometryBarrier(
                 buffer.desc(), desc, buffer.state(), buffer.state())) {
             markCommandFail(id);
-            return {false, lastValidation_.diagnostics};
+            return {lastValidation_.status()};
         }
-        rhi::ResourceBarrierResult result;
+        rhi::ResourceBarrierResult result{arp::rhi::Status::success()};
         result.resource = buffer.id();
         result.before = buffer.state();
         result.after = buffer.state();
@@ -1651,25 +1674,29 @@ public:
         result.sourceAccess = desc.sourceAccess;
         result.destinationAccess = desc.destinationAccess;
         if (!statesForRecording()) {
-            result.diagnostics = "RHI-RESOURCE-MEMORY-BARRIER-RECORDING-FINISHED";
-            markCommandFail(result.diagnostics);
+            result = result.withFailure(
+                arp::rhi::Status::failure("RHI-RESOURCE-MEMORY-BARRIER-RECORDING-FINISHED"));
+            markCommandFail(result.status().diagnosticIdView());
             return result;
         }
         if (const auto* diagnostics =
                 rhi::semantics::validateResourceMemoryBarrierDesc(desc, buffer.id())) {
-            result.diagnostics = diagnostics;
-            markCommandFail(result.diagnostics);
+            result = result.withFailure(arp::rhi::Status::failure(diagnostics));
+            markCommandFail(result.status().diagnosticIdView());
             return result;
         }
         auto payload = vulkanRhiNativePayload(buffer);
         if (!payload) {
-            result.diagnostics = "RHI-RESOURCE-MEMORY-BARRIER-BACKEND-RESOURCE-MISSING";
-            markCommandFail(result.diagnostics);
+            result = result.withFailure(
+                arp::rhi::Status::failure("RHI-RESOURCE-MEMORY-BARRIER-BACKEND-RESOURCE-MISSING"));
+            markCommandFail(result.status().diagnosticIdView());
             return result;
         }
-        rememberNativeResource(nativeResources_, buffer.id(), payload);
         if (nativePayload_) {
-            nativePayload_->retainResource(payload);
+            if (const auto* id = nativePayload_->retainResource(payload)) {
+                markCommandFail(id);
+                return result.withFailure(lastValidation_.status());
+            }
             const rhi::ResourceBarrierDesc nativeBarrier{
                 buffer.id(),
                 {},
@@ -1682,33 +1709,31 @@ public:
             };
             std::pmr::string diagnostics;
             if (!nativePayload_->recordBufferBarrier(*payload, nativeBarrier, diagnostics)) {
-                result.diagnostics = diagnostics.empty()
-                    ? std::pmr::string("RHI-VULKAN-MEMORY-BARRIER-NATIVE-PAYLOAD-MISSING")
-                    : diagnostics;
-                markCommandFail(result.diagnostics);
+                result = result.withFailure(arp::rhi::Status::failure(diagnostics.empty()
+                        ? std::string_view("RHI-VULKAN-MEMORY-BARRIER-NATIVE-PAYLOAD-MISSING")
+                        : std::string_view(diagnostics)));
+                markCommandFail(result.status().diagnosticIdView());
                 return result;
             }
         }
-        result.success = true;
-        record();
-        if (!lastValidation_.success) {
-            result.success = false;
-            result.diagnostics = lastValidation_.diagnostics;
-        }
-        return result;
+
+        const auto recorded = record();
+        return recorded ? result : result.withFailure(recorded);
     }
 
     rhi::ResourceBarrierResult memoryBarrier(
         rhi::GpuTexture& texture, const rhi::ResourceMemoryBarrierDesc& desc) override
     {
+        if (const auto status = recordingAvailability(); !status)
+            return rhi::ResourceBarrierResult{status};
         if (!preflightColdBarrier(rhi::CommandUsageKind::TextureMemoryBarrier, 1u))
-            return {};
+            return {lastValidation_.status()};
         if (const auto* id = rhi::semantics::ResourceAccessUsageValidation::validateGeometryBarrier(
                 texture.desc(), desc, texture.state(), texture.state())) {
             markCommandFail(id);
-            return {false, lastValidation_.diagnostics};
+            return {lastValidation_.status()};
         }
-        rhi::ResourceBarrierResult result;
+        rhi::ResourceBarrierResult result{arp::rhi::Status::success()};
         result.resource = texture.id();
         result.before = texture.state();
         result.after = texture.state();
@@ -1718,63 +1743,66 @@ public:
         result.sourceAccess = desc.sourceAccess;
         result.destinationAccess = desc.destinationAccess;
         if (!statesForRecording()) {
-            result.diagnostics = "RHI-RESOURCE-MEMORY-BARRIER-RECORDING-FINISHED";
-            markCommandFail(result.diagnostics);
+            result = result.withFailure(
+                arp::rhi::Status::failure("RHI-RESOURCE-MEMORY-BARRIER-RECORDING-FINISHED"));
+            markCommandFail(result.status().diagnosticIdView());
             return result;
         }
         if (!nativePayload_) {
-            result.diagnostics = "RHI-VULKAN-MEMORY-BARRIER-NATIVE-PAYLOAD-MISSING";
-            markCommandFail(result.diagnostics);
+            result = result.withFailure(
+                arp::rhi::Status::failure("RHI-VULKAN-MEMORY-BARRIER-NATIVE-PAYLOAD-MISSING"));
+            markCommandFail(result.status().diagnosticIdView());
             return result;
         }
         if (hasActivePass()) {
-            result.diagnostics = "RHI-RESOURCE-MEMORY-BARRIER-ACTIVE-PASS";
-            markCommandFail(result.diagnostics);
+            result = result.withFailure(
+                arp::rhi::Status::failure("RHI-RESOURCE-MEMORY-BARRIER-ACTIVE-PASS"));
+            markCommandFail(result.status().diagnosticIdView());
             return result;
         }
         if (!resourceRegistry_ || !resourceRegistry_->payload(texture.id())) {
-            result.diagnostics = "RHI-RESOURCE-MEMORY-BARRIER-FOREIGN-RESOURCE";
-            markCommandFail(result.diagnostics);
+            result = result.withFailure(
+                arp::rhi::Status::failure("RHI-RESOURCE-MEMORY-BARRIER-FOREIGN-RESOURCE"));
+            markCommandFail(result.status().diagnosticIdView());
             return result;
         }
         if (const auto* diagnostics =
                 rhi::semantics::validateResourceMemoryBarrierDesc(desc, texture.id())) {
-            result.diagnostics = diagnostics;
-            markCommandFail(result.diagnostics);
+            result = result.withFailure(arp::rhi::Status::failure(diagnostics));
+            markCommandFail(result.status().diagnosticIdView());
             return result;
         }
         auto payload = vulkanRhiNativePayload(texture);
         if (!payload) {
-            result.diagnostics = "RHI-RESOURCE-MEMORY-BARRIER-BACKEND-RESOURCE-MISSING";
-            markCommandFail(result.diagnostics);
+            result = result.withFailure(
+                arp::rhi::Status::failure("RHI-RESOURCE-MEMORY-BARRIER-BACKEND-RESOURCE-MISSING"));
+            markCommandFail(result.status().diagnosticIdView());
             return result;
         }
-        rememberNativeResource(nativeResources_, texture.id(), payload);
-        if (nativePayload_) {
-            nativePayload_->retainResource(payload);
-            std::pmr::string diagnostics;
-            if (!nativePayload_->recordResourceMemoryBarrier(desc, diagnostics)) {
-                result.diagnostics = diagnostics.empty()
-                    ? std::pmr::string("RHI-VULKAN-MEMORY-BARRIER-NATIVE-PAYLOAD-MISSING")
-                    : diagnostics;
-                markCommandFail(result.diagnostics);
-                return result;
-            }
+        if (const auto* id = nativePayload_->retainResource(payload)) {
+            markCommandFail(id);
+            return result.withFailure(lastValidation_.status());
         }
-        result.success = true;
-        record();
-        if (!lastValidation_.success) {
-            result.success = false;
-            result.diagnostics = lastValidation_.diagnostics;
+        std::pmr::string diagnostics;
+        if (!nativePayload_->recordResourceMemoryBarrier(desc, diagnostics)) {
+            result = result.withFailure(arp::rhi::Status::failure(diagnostics.empty()
+                    ? std::string_view("RHI-VULKAN-MEMORY-BARRIER-NATIVE-PAYLOAD-MISSING")
+                    : std::string_view(diagnostics)));
+            markCommandFail(result.status().diagnosticIdView());
+            return result;
         }
-        return result;
+
+        const auto recorded = record();
+        return recorded ? result : result.withFailure(recorded);
     }
 
     rhi::ResourceBarrierResult aliasBarrier(const rhi::AliasingBarrierDesc& desc) override
     {
+        if (const auto status = recordingAvailability(); !status)
+            return rhi::ResourceBarrierResult{status};
         if (!preflightColdBarrier(rhi::CommandUsageKind::AliasBarrier, 0u))
-            return {};
-        rhi::ResourceBarrierResult result;
+            return {lastValidation_.status()};
+        rhi::ResourceBarrierResult result{arp::rhi::Status::success()};
         result.resource = desc.afterResource;
         result.sourceStages = desc.sourceStages;
         result.destinationStages = desc.destinationStages;
@@ -1782,74 +1810,85 @@ public:
         result.destinationAccess = desc.destinationAccess;
         result.stageAccessAware = true;
         if (!nativePayload_) {
-            result.diagnostics = "Vulkan alias barrier requires native command payload";
-            markCommandFail(result.diagnostics);
+            result = result.withFailure(
+                arp::rhi::Status::failure("Vulkan alias barrier requires native command payload"));
+            markCommandFail(result.status().diagnosticIdView());
             return result;
         }
         std::pmr::string diagnostics;
         if (!nativePayload_->recordAliasingBarrier(desc, diagnostics)) {
-            result.diagnostics = diagnostics;
+            result = result.withFailure(arp::rhi::Status::failure(diagnostics));
             markCommandFail(diagnostics);
             return result;
         }
-        record();
-        result.success = true;
-        return result;
+        const auto recorded = record();
+        return recorded ? result : result.withFailure(recorded);
     }
 
-    arp::core::UniquePtr<rhi::RenderPassEncoder> beginRenderPass(
+    rhi::Result<arp::core::UniquePtr<rhi::RenderPassEncoder>> executeBeginRenderPass(
         const rhi::RenderPassDesc& desc) override
     {
+        auto passReservation = reservePass("Vulkan RHI command encoder already has an active pass");
+        if (!passReservation)
+            return rhi::Result<arp::core::UniquePtr<rhi::RenderPassEncoder>>::failure(
+                lastValidation_.status());
         if (coldStorage_) {
             if (!preflightColdRecording())
-                return {};
+                return rhi::Result<arp::core::UniquePtr<rhi::RenderPassEncoder>>::failure(
+                    lastValidation_.status());
             if (!nativePayload_->hasOrdinaryAttachments()) {
                 failColdPass(kColdRenderPassUnavailable);
-                return {};
+                return rhi::Result<arp::core::UniquePtr<rhi::RenderPassEncoder>>::failure(
+                    lastValidation_.status());
             }
-            if (activePass_ || finished_ || nextColdRenderPass_ >= coldRenderPasses_.size()) {
+            if (nextColdRenderPass_ >= coldRenderPasses_.size()) {
                 failColdPass("RHI-ORDINARY-ATTACHMENT-RECORDING-PASS-ORDER");
-                return {};
+                return rhi::Result<arp::core::UniquePtr<rhi::RenderPassEncoder>>::failure(
+                    lastValidation_.status());
             }
             auto& pass = coldRenderPasses_[nextColdRenderPass_];
             if (const auto* id =
                     activateVulkanRhiColdRenderPass(*pass, nativePayload_, coldFailure())) {
                 failColdPass(id);
-                return {};
+                return rhi::Result<arp::core::UniquePtr<rhi::RenderPassEncoder>>::failure(
+                    lastValidation_.status());
             }
+            passReservation.nativeOperation();
             if (const auto* id =
                     nativePayload_->recordOrdinaryRenderPassBegin(commandCount_, desc)) {
                 failColdPass(id);
-                return {};
+                return rhi::Result<arp::core::UniquePtr<rhi::RenderPassEncoder>>::failure(
+                    lastValidation_.status());
             }
-            activePass_ = true;
             ++nextColdRenderPass_;
             markCommandOk();
-            return std::move(pass);
+            passReservation.commit();
+            return rhi::Result<arp::core::UniquePtr<rhi::RenderPassEncoder>>::success(
+                std::move(pass));
         }
         const auto operations = rhi::semantics::validateRenderPassAttachmentOperations(desc);
         if (!operations.success) {
             lastValidation_ = commandFail(operations.diagnostics, commandCount_);
-            return nullptr;
+            return rhi::Result<arp::core::UniquePtr<rhi::RenderPassEncoder>>::failure(
+                lastValidation_.status());
         }
         if (desc.layeredRendering) {
             lastValidation_ =
                 commandFail("RHI-VULKAN-LAYERED-RENDERING-NOT-LOWERED", commandCount_);
-            return nullptr;
-        }
-        if (!beginPassGuard("Vulkan RHI command encoder already has an active pass")) {
-            return nullptr;
+            return rhi::Result<arp::core::UniquePtr<rhi::RenderPassEncoder>>::failure(
+                lastValidation_.status());
         }
         if (nativePayload_) {
             std::pmr::string diagnostics;
+            passReservation.nativeOperation();
             if (!nativePayload_->flushPendingBarriers(diagnostics)) {
                 markCommandFail(diagnostics);
-                rollbackPassBegin();
-                return nullptr;
+                return rhi::Result<arp::core::UniquePtr<rhi::RenderPassEncoder>>::failure(
+                    lastValidation_.status());
             }
         }
-        return createVulkanRhiRenderPassEncoder(commandCount_,
-            activePass_,
+        auto publishedPass = createVulkanRhiRenderPassEncoder(commandCount_,
+            recordingLifecycle(),
             recordingIdentity_,
             bindlessExecutable_,
             indirectFirstInstanceEnabled_,
@@ -1858,63 +1897,69 @@ public:
             nativePayload_,
             resourceRegistry_,
             capabilityContract_,
-            lastValidation_);
+            maxVertexBufferSlots_);
+        if (publishedPass)
+            passReservation.commit();
+        return publishedPass;
     }
 
-    arp::core::UniquePtr<rhi::ComputePassEncoder> beginComputePass(
+    rhi::Result<arp::core::UniquePtr<rhi::ComputePassEncoder>> executeBeginComputePass(
         const rhi::ComputePassDesc& desc) override
     {
+        auto passReservation = reservePass("Vulkan RHI command encoder already has an active pass");
+        if (!passReservation)
+            return rhi::Result<arp::core::UniquePtr<rhi::ComputePassEncoder>>::failure(
+                lastValidation_.status());
         if (!preflightColdRecording())
-            return {};
+            return rhi::Result<arp::core::UniquePtr<rhi::ComputePassEncoder>>::failure(
+                lastValidation_.status());
         const bool originalMixed = nativePayload_ && nativePayload_->hasOrdinaryMixedPasses();
         if (nativePayload_ && nativePayload_->hasOrdinaryAttachments() && !originalMixed) {
             failColdPass("RHI-ORDINARY-ATTACHMENT-RECORDING-COMMAND-PROFILE");
-            return {};
+            return rhi::Result<arp::core::UniquePtr<rhi::ComputePassEncoder>>::failure(
+                lastValidation_.status());
         }
         if (coldStorage_ && nextColdComputePass_ == coldComputePasses_.size()) {
             failColdPass(kColdComputePassCapacity);
-            return {};
+            return rhi::Result<arp::core::UniquePtr<rhi::ComputePassEncoder>>::failure(
+                lastValidation_.status());
         }
         if (originalMixed) {
             if (!desc.label.empty()) {
                 failColdPass("RHI-ORDINARY-MIXED-PASS-LABEL");
-                return {};
+                return rhi::Result<arp::core::UniquePtr<rhi::ComputePassEncoder>>::failure(
+                    lastValidation_.status());
             }
             const auto scalar = rhi::CommandScalarArguments::capture(
                 rhi::CommandUsageKind::BeginComputePass, rhi::CommandScalarArguments::None{});
+            passReservation.nativeOperation();
             if (const auto* id =
                     nativePayload_->recordOrdinaryMixedCommand(commandCount_, *scalar)) {
                 failColdPass(id);
-                return {};
+                return rhi::Result<arp::core::UniquePtr<rhi::ComputePassEncoder>>::failure(
+                    lastValidation_.status());
             }
-        }
-        core::pmr::String diagnostic;
-        if (nativePayload_ && !nativePayload_->conformanceComputePass(true, diagnostic)) {
-            markCommandFail(diagnostic);
-            return {};
-        }
-        if (!beginPassGuard("Vulkan RHI command encoder already has an active pass")) {
-            return nullptr;
         }
         if (nativePayload_) {
             std::pmr::string diagnostics;
+            passReservation.nativeOperation();
             if (!nativePayload_->flushPendingBarriers(diagnostics)) {
                 markCommandFail(diagnostics);
-                rollbackPassBegin();
-                return nullptr;
+                return rhi::Result<arp::core::UniquePtr<rhi::ComputePassEncoder>>::failure(
+                    lastValidation_.status());
             }
         }
         if (originalMixed)
             markCommandOk();
         else
             record();
-        if (!lastValidation_.success) {
-            rollbackPassBegin();
-            return nullptr;
+        if (!lastValidation_.ok()) {
+            return rhi::Result<arp::core::UniquePtr<rhi::ComputePassEncoder>>::failure(
+                lastValidation_.status());
         }
         if (coldStorage_) {
             VulkanRhiComputePassEncoder pass(commandCount_,
-                activePass_,
+                recordingLifecycle(),
                 recordingIdentity_,
                 nativePayload_,
                 resourceRegistry_,
@@ -1923,88 +1968,99 @@ public:
                 coldFailure());
             auto& slot = coldComputePasses_[nextColdComputePass_++];
             core::replaceCpuObjectByMove(*slot, pass);
-            return std::move(slot);
+            passReservation.commit();
+            return rhi::Result<arp::core::UniquePtr<rhi::ComputePassEncoder>>::success(
+                std::move(slot));
         }
-        return arp::core::makeUnique<VulkanRhiComputePassEncoder>(commandCount_,
-            activePass_,
+        auto publishedPass = arp::core::makeUnique<VulkanRhiComputePassEncoder>(commandCount_,
+            recordingLifecycle(),
             recordingIdentity_,
             nativePayload_,
             resourceRegistry_,
             capabilityContract_,
             bindlessExecutable_);
+        passReservation.commit();
+        return rhi::Result<arp::core::UniquePtr<rhi::ComputePassEncoder>>::success(
+            std::move(publishedPass));
     }
 
-    arp::core::UniquePtr<rhi::TransferPassEncoder> beginTransferPass(
+    rhi::Result<arp::core::UniquePtr<rhi::TransferPassEncoder>> executeBeginTransferPass(
         const rhi::TransferPassDesc& desc) override
     {
+        auto passReservation = reservePass("Vulkan RHI command encoder already has an active pass");
+        if (!passReservation)
+            return rhi::Result<arp::core::UniquePtr<rhi::TransferPassEncoder>>::failure(
+                lastValidation_.status());
         if (!preflightColdRecording())
-            return {};
+            return rhi::Result<arp::core::UniquePtr<rhi::TransferPassEncoder>>::failure(
+                lastValidation_.status());
         const bool originalMixed = nativePayload_ && nativePayload_->hasOrdinaryMixedPasses();
         if (nativePayload_ && nativePayload_->hasOrdinaryAttachments() && !originalMixed) {
             failColdPass("RHI-ORDINARY-ATTACHMENT-RECORDING-COMMAND-PROFILE");
-            return {};
+            return rhi::Result<arp::core::UniquePtr<rhi::TransferPassEncoder>>::failure(
+                lastValidation_.status());
         }
         if (coldStorage_ && nextColdTransferPass_ == coldTransferPasses_.size()) {
             failColdPass(kColdTransferPassCapacity);
-            return {};
+            return rhi::Result<arp::core::UniquePtr<rhi::TransferPassEncoder>>::failure(
+                lastValidation_.status());
         }
         if (originalMixed) {
             if (!desc.label.empty()) {
                 failColdPass("RHI-ORDINARY-MIXED-PASS-LABEL");
-                return {};
+                return rhi::Result<arp::core::UniquePtr<rhi::TransferPassEncoder>>::failure(
+                    lastValidation_.status());
             }
             const auto scalar = rhi::CommandScalarArguments::capture(
                 rhi::CommandUsageKind::BeginTransferPass, rhi::CommandScalarArguments::None{});
+            passReservation.nativeOperation();
             if (const auto* id =
                     nativePayload_->recordOrdinaryMixedCommand(commandCount_, *scalar)) {
                 failColdPass(id);
-                return {};
+                return rhi::Result<arp::core::UniquePtr<rhi::TransferPassEncoder>>::failure(
+                    lastValidation_.status());
             }
-        }
-        core::pmr::String diagnostic;
-        if (nativePayload_ && !nativePayload_->rejectConformanceClearWork(diagnostic)) {
-            markCommandFail(diagnostic);
-            return {};
-        }
-        if (!beginPassGuard("Vulkan RHI command encoder already has an active pass")) {
-            return nullptr;
         }
         if (nativePayload_) {
             std::pmr::string diagnostics;
+            passReservation.nativeOperation();
             if (!nativePayload_->flushPendingBarriers(diagnostics)) {
                 markCommandFail(diagnostics);
-                rollbackPassBegin();
-                return nullptr;
+                return rhi::Result<arp::core::UniquePtr<rhi::TransferPassEncoder>>::failure(
+                    lastValidation_.status());
             }
         }
         if (originalMixed)
             markCommandOk();
         else
             record();
-        if (!lastValidation_.success) {
-            rollbackPassBegin();
-            return nullptr;
+        if (!lastValidation_.ok()) {
+            return rhi::Result<arp::core::UniquePtr<rhi::TransferPassEncoder>>::failure(
+                lastValidation_.status());
         }
         if (coldStorage_) {
             VulkanRhiTransferPassEncoder pass(commandCount_,
-                activePass_,
+                recordingLifecycle(),
                 nativePayload_,
                 resourceRegistry_,
                 stagingUploadPool_,
                 stagingUploads_.get(),
-                uploadRetirementSerial_,
                 coldFailure());
             auto& slot = coldTransferPasses_[nextColdTransferPass_++];
             core::replaceCpuObjectByMove(*slot, pass);
-            return std::move(slot);
+            passReservation.commit();
+            return rhi::Result<arp::core::UniquePtr<rhi::TransferPassEncoder>>::success(
+                std::move(slot));
         }
-        return arp::core::makeUnique<VulkanRhiTransferPassEncoder>(commandCount_,
-            activePass_,
+        auto publishedPass = arp::core::makeUnique<VulkanRhiTransferPassEncoder>(commandCount_,
+            recordingLifecycle(),
             nativePayload_,
             resourceRegistry_,
             stagingUploadPool_,
-            stagingUploads_.get(),
-            uploadRetirementSerial_);
+            stagingUploads_.get());
+        passReservation.commit();
+        return rhi::Result<arp::core::UniquePtr<rhi::TransferPassEncoder>>::success(
+            std::move(publishedPass));
     }
 
     bool scheduleTextureReadback(const rhi::GpuTexture& texture,
@@ -2018,74 +2074,98 @@ public:
         return false;
     }
 
-    void pushDebugGroup(std::string_view label) override
+    rhi::Status pushDebugGroup(std::string_view label) override
     {
+        if (const auto status = recordingAvailability(0u); !status)
+            return status;
+        if (isFinished())
+            return rhi::Status::failure("RHI-COMMAND-ENCODER-FAILED");
         if (!preflightDebugLabel())
-            return;
-        if (nativePayload_) {
-            std::pmr::string diag;
-            nativePayload_->recordPushDebugGroup(label, diag);
-        }
+            return lastValidation_.status();
+        if (!nativePayload_)
+            return markCommandFail("RHI-VULKAN-DEBUG-NATIVE-PAYLOAD-MISSING").status();
+        core::pmr::String diagnostic{&core::defaultCpuMemoryResource()};
+        if (!nativePayload_->recordPushDebugGroup(label, diagnostic))
+            return markCommandFail(std::move(diagnostic)).status();
+        return rhi::Status::success();
     }
 
-    void popDebugGroup() override
+    rhi::Status popDebugGroup() override
     {
+        if (const auto status = recordingAvailability(0u); !status)
+            return status;
+        if (isFinished())
+            return rhi::Status::failure("RHI-COMMAND-ENCODER-FAILED");
         if (!preflightDebugLabel())
-            return;
-        if (nativePayload_) {
-            std::pmr::string diag;
-            nativePayload_->recordPopDebugGroup(diag);
-        }
+            return lastValidation_.status();
+        if (!nativePayload_)
+            return markCommandFail("RHI-VULKAN-DEBUG-NATIVE-PAYLOAD-MISSING").status();
+        core::pmr::String diagnostic{&core::defaultCpuMemoryResource()};
+        if (!nativePayload_->recordPopDebugGroup(diagnostic))
+            return markCommandFail(std::move(diagnostic)).status();
+        return rhi::Status::success();
     }
 
-    void insertDebugMarker(std::string_view label) override
+    rhi::Status insertDebugMarker(std::string_view label) override
     {
+        if (const auto status = recordingAvailability(0u); !status)
+            return status;
+        if (isFinished())
+            return rhi::Status::failure("RHI-COMMAND-ENCODER-FAILED");
         if (!preflightDebugLabel())
-            return;
-        if (nativePayload_) {
-            std::pmr::string diag;
-            nativePayload_->recordInsertDebugMarker(label, diag);
-        }
+            return lastValidation_.status();
+        if (!nativePayload_)
+            return markCommandFail("RHI-VULKAN-DEBUG-NATIVE-PAYLOAD-MISSING").status();
+        core::pmr::String diagnostic{&core::defaultCpuMemoryResource()};
+        if (!nativePayload_->recordInsertDebugMarker(label, diagnostic))
+            return markCommandFail(std::move(diagnostic)).status();
+        return rhi::Status::success();
     }
 
-    arp::core::UniquePtr<rhi::CommandBuffer> finish() override
+    rhi::Result<arp::core::UniquePtr<rhi::CommandBuffer>> executeFinish() override
     {
         if (!preflightColdRecording())
-            return {};
+            return rhi::Result<arp::core::UniquePtr<rhi::CommandBuffer>>::failure(
+                lastValidation_.status());
+        if (!finishGuard("Vulkan RHI command encoder has an unclosed pass"))
+            return rhi::Result<arp::core::UniquePtr<rhi::CommandBuffer>>::failure(
+                lastValidation_.status());
         if (nativePayload_)
             if (const auto* id = nativePayload_->sealOrdinaryAttachments(commandCount_)) {
                 failColdPass(id);
-                return {};
+                return rhi::Result<arp::core::UniquePtr<rhi::CommandBuffer>>::failure(
+                    lastValidation_.status());
             }
-        if (!finishGuard("Vulkan RHI command encoder has an unclosed pass")) {
-            return nullptr;
-        }
         if (nativePayload_) {
             std::pmr::string diagnostics;
             if (!nativePayload_->flushPendingBarriers(diagnostics)) {
                 markCommandFail(diagnostics);
-                return nullptr;
+                return rhi::Result<arp::core::UniquePtr<rhi::CommandBuffer>>::failure(
+                    lastValidation_.status());
             }
             if (const auto* id = nativePayload_->sealOriginalQueries(commandCount_)) {
                 failColdPass(id);
-                return {};
+                return rhi::Result<arp::core::UniquePtr<rhi::CommandBuffer>>::failure(
+                    lastValidation_.status());
             }
             if (!nativePayload_->end(diagnostics)) {
                 if (const auto* id = nativePayload_->recordingStorageDiagnostic()) {
                     failColdPass(id);
-                    return {};
+                    return rhi::Result<arp::core::UniquePtr<rhi::CommandBuffer>>::failure(
+                        lastValidation_.status());
                 }
                 markCommandFail(diagnostics);
-                return nullptr;
+                return rhi::Result<arp::core::UniquePtr<rhi::CommandBuffer>>::failure(
+                    lastValidation_.status());
             }
             if (!nativePayload_->retainRecordedStagingUploads(stagingUploads_, diagnostics)) {
                 markCommandFail(diagnostics);
-                return nullptr;
+                return rhi::Result<arp::core::UniquePtr<rhi::CommandBuffer>>::failure(
+                    lastValidation_.status());
             }
         }
-        if (originalRecordingStates_) {
-            VulkanRhiCommandBuffer finished(
-                commandCount_, nativePayload_, *originalRecordingStates_);
+        if (nativeRecordingStates_) {
+            VulkanRhiCommandBuffer finished(commandCount_, nativePayload_, *nativeRecordingStates_);
             core::replaceCpuObjectByMove(*finishedCommand_, finished);
         } else {
             VulkanRhiCommandBuffer finished(commandCount_,
@@ -2094,7 +2174,9 @@ public:
                 std::move(stagingUploads_));
             core::replaceCpuObjectByMove(*finishedCommand_, finished);
         }
-        return std::move(finishedCommand_);
+        finishSucceeded();
+        return rhi::Result<arp::core::UniquePtr<rhi::CommandBuffer>>::success(
+            std::move(finishedCommand_));
     }
 
 private:
@@ -2107,15 +2189,17 @@ private:
 
     core::MutationJournal* statesForRecording() const noexcept
     {
-        return finished_      ? nullptr
+        return isFinished()   ? nullptr
             : recordedStates_ ? recordedStates_.get()
-                              : originalRecordingStates_;
+                              : nativeRecordingStates_;
     }
 
     bool preflightColdRecording() noexcept
     {
-        if (coldPassFailed_)
+        if (coldPassDiagnostic_) {
+            markCommandFail(coldPassDiagnostic_);
             return false;
+        }
         if (coldStorage_ && nativePayload_) {
             if (const auto* id = nativePayload_->recordingStorageDiagnostic()) {
                 failColdPass(id);
@@ -2159,29 +2243,25 @@ private:
 
     void failColdPass(std::string_view diagnostic) noexcept
     {
-        if (coldPassFailed_)
+        if (coldPassDiagnostic_)
             return;
         // Every caller supplies a static diagnostic ID. Existing pass wrappers
         // observe the same terminal native latch before touching any resource.
         if (nativePayload_)
             nativePayload_->rejectRecordingStorage(diagnostic.data());
-        coldPassFailure_.assign(diagnostic.data(), diagnostic.size());
-        lastValidation_.diagnostics = std::move(coldPassFailure_);
-        lastValidation_.success = false;
-        lastValidation_.status = rhi::CommandValidationStatus::DiagnosticFailure;
-        lastValidation_.recordedCommandCount = commandCount_;
-        lastValidation_.diagnosticId.clear();
-        coldPassFailed_ = true;
+        markCommandFail(diagnostic);
+        coldPassDiagnostic_ = diagnostic.data();
+        failRecording();
     }
 
-    void record()
+    rhi::Status record()
     {
-        std::pmr::string diagnostics;
+        core::pmr::String diagnostics;
         if (!recordVulkanRhiNativeCommand(nativePayload_, diagnostics)) {
-            markCommandFail(diagnostics);
-            return;
+            failRecording();
+            return markCommandFail(diagnostics).status();
         }
-        markCommandOk();
+        return markCommandOk().status();
     }
 
     bool requireNativeCommandEncoding_ = false;
@@ -2189,24 +2269,22 @@ private:
     bool indirectFirstInstanceEnabled_ = false;
     std::uint64_t recordingIdentity_ = 0u;
     rhi::BindlessIndirectDeclarations indirectAccesses_;
+    std::optional<std::uint32_t> maxVertexBufferSlots_;
     VulkanRhiNativeResourceAllocator nativeAllocator_;
     std::shared_ptr<VulkanRhiNativeCommandPayload> nativePayload_;
     std::shared_ptr<VulkanRhiResourceRegistry> resourceRegistry_;
     VulkanRhiStagingUploadPool* stagingUploadPool_ = nullptr;
     const rhi::semantics::NativeBackendCapabilityContract* capabilityContract_ = nullptr;
-    std::uint64_t uploadRetirementSerial_ = 1u;
     core::UniquePtr<rhi::RecordedStagingUploadJournal> stagingUploads_;
     core::UniquePtr<VulkanRhiCommandBuffer> finishedCommand_;
     std::shared_ptr<const rhi::OriginalCommandStreamProgram> coldPassProgram_;
     bool coldStorage_ = false;
-    core::MutationJournal* originalRecordingStates_ = nullptr;
+    core::MutationJournal* nativeRecordingStates_ = nullptr;
     core::pmr::Vector<core::UniquePtr<VulkanRhiComputePassEncoder>> coldComputePasses_;
     core::pmr::Vector<core::UniquePtr<VulkanRhiTransferPassEncoder>> coldTransferPasses_;
     core::pmr::Vector<core::UniquePtr<rhi::RenderPassEncoder>> coldRenderPasses_;
     std::size_t nextColdComputePass_ = 0u, nextColdTransferPass_ = 0u, nextColdRenderPass_ = 0u;
-    core::pmr::String coldPassFailure_;
-    bool coldPassFailed_ = false;
-    std::pmr::vector<NativeResourceBinding> nativeResources_;
+    const char* coldPassDiagnostic_ = nullptr;
 };
 
 std::shared_ptr<VulkanRhiNativeCommandPayload> vulkanRhiCommandPayload(rhi::CommandEncoder& encoder)
@@ -2304,8 +2382,14 @@ core::UniquePtr<rhi::CommandEncoder> createColdPassEncoder(
                 return {};
         }
         if (!encoder->ready()) {
-            diagnostic = encoder->lastValidation().diagnostics;
+            diagnostic = encoder->initializationStatus().diagnosticIdView();
             return {};
+        }
+        if (device) {
+            if (const auto status = rhi::DeviceRuntime::bindRecording(*encoder, *device); !status) {
+                diagnostic = status.diagnosticIdView();
+                return {};
+            }
         }
         return encoder;
     } catch (const std::bad_alloc&) {
@@ -2432,7 +2516,11 @@ core::UniquePtr<rhi::CommandEncoder> createVulkanRhiCommandEncoderWithColdPassSt
                 &native);
         }
         if (!encoder->ready()) {
-            diagnostic = encoder->lastValidation().diagnostics;
+            diagnostic = encoder->initializationStatus().diagnosticIdView();
+            return {};
+        }
+        if (const auto status = rhi::DeviceRuntime::bindRecording(*encoder, device); !status) {
+            diagnostic = status.diagnosticIdView();
             return {};
         }
         return encoder;
@@ -2522,10 +2610,14 @@ core::UniquePtr<rhi::CommandEncoder> createVulkanRhiCommandEncoderWithColdTextur
         diagnostic = "RHI-ORDINARY-TEXTURE-UPLOAD-ALLOCATION";
         return {};
     }
+    if (const auto status = rhi::DeviceRuntime::bindRecording(*result, device); !status) {
+        diagnostic = status.diagnosticIdView();
+        return {};
+    }
     return result;
 }
 
-arp::core::UniquePtr<rhi::CommandEncoder> createVulkanRhiCommandEncoder(
+::arp::rhi::Result<core::UniquePtr<::arp::rhi::CommandEncoder>> createVulkanRhiCommandEncoder(
     VulkanRhiNativeResourceAllocator nativeResources,
     std::shared_ptr<VulkanRhiResourceRegistry> resourceRegistry,
     VulkanRhiStagingUploadPool* stagingUploadPool,
@@ -2534,9 +2626,10 @@ arp::core::UniquePtr<rhi::CommandEncoder> createVulkanRhiCommandEncoder(
     bool requireNativeCommandEncoding,
     const rhi::CommandEncoderDesc& retention)
 {
-    if (!rhi::semantics::commandRetentionRequestAllowed(
+    using Output = ::arp::rhi::Result<core::UniquePtr<::arp::rhi::CommandEncoder>>;
+    if (const auto* id = ::arp::rhi::semantics::commandRetentionRequestDiagnostic(
             retention, rhi::CommandRetentionCapabilities{}, rhi::Backend::Vulkan))
-        return {};
+        return Output::failure(id);
     auto encoder = arp::core::makeUnique<VulkanRhiCommandEncoder>(std::move(nativeResources),
         std::move(resourceRegistry),
         stagingUploadPool,
@@ -2545,36 +2638,23 @@ arp::core::UniquePtr<rhi::CommandEncoder> createVulkanRhiCommandEncoder(
         requireNativeCommandEncoding,
         retention);
     if (!encoder->ready()) {
-        return nullptr;
+        return Output::failure(encoder->initializationStatus());
     }
-    return encoder;
+    return Output::success(std::move(encoder));
 }
 
-arp::core::UniquePtr<rhi::SecondaryCommandEncoder> createVulkanRhiSecondaryCommandEncoder(
-    const rhi::SecondaryCommandEncoderDesc& desc)
-{
-    (void)desc;
-    return nullptr;
-}
-
-arp::core::UniquePtr<rhi::RenderBundleEncoder> createVulkanRhiRenderBundleEncoder(
-    const rhi::RenderBundleDesc& desc)
-{
-    (void)desc;
-    return nullptr;
-}
-
-rhi::QueueSubmitResult submitVulkanRhiCommandBuffer(const rhi::CommandBuffer& commandBuffer)
+rhi::SubmitResult submitVulkanRhiCommandBuffer(const rhi::CommandBuffer& commandBuffer)
 {
     return submitVulkanRhiCommandBuffer(commandBuffer, {});
 }
 
-rhi::QueueSubmitResult submitVulkanRhiCommandBuffer(
+rhi::SubmitResult submitVulkanRhiCommandBuffer(
     const rhi::CommandBuffer& commandBuffer, const VulkanRhiTimelineSubmitInfo& timeline)
 {
     const auto* vulkanCommandBuffer = dynamic_cast<const VulkanRhiCommandBuffer*>(&commandBuffer);
     if (!vulkanCommandBuffer || !vulkanCommandBuffer->nativePayload()) {
-        return {false, "RHI-VULKAN-NATIVE-COMMAND-PAYLOAD-MISSING", 0};
+        return rhi::SubmitResult::rejected(
+            rhi::Status::failure("RHI-VULKAN-NATIVE-COMMAND-PAYLOAD-MISSING"), 0);
     }
     std::pmr::string diagnostics;
     bool accepted = false;
@@ -2582,8 +2662,11 @@ rhi::QueueSubmitResult submitVulkanRhiCommandBuffer(
         vulkanCommandBuffer->nativePayload()->submit(timeline, diagnostics, &accepted);
     if (accepted)
         vulkanCommandBuffer->acceptRecordedOwnership();
-    return {
-        success, std::move(diagnostics), accepted ? commandBuffer.commandCount() : 0u, accepted};
+    const auto status = success ? rhi::Status::success() : rhi::Status::failure(diagnostics);
+    return accepted
+        ? rhi::SubmitResult::accepted(
+              vulkanCommandBuffer->nativePayload(), commandBuffer.commandCount(), status)
+        : rhi::SubmitResult::rejected(status);
 }
 
 std::shared_ptr<VulkanRhiNativeCommandPayload> vulkanRhiCommandPayload(

@@ -11,14 +11,16 @@ try {
     if (attempted_)
         return "SCENE-CLOUD-COMPOSITION-SINGLE-USE";
     if (const auto* id =
-            detail::SceneCloudContract::scene(graph, c.queue, c.cloud, cg, output, extent))
+            detail::SceneCloudContract::scene(graph, c.packet, c.cloud, cg, output, extent))
         return id;
-    if (const auto* id = c.geometry.validateCurrent(c.queue, c.bindings))
+    if (const auto* id = c.geometry.validateCurrent(c.packet))
         return id;
     if (c.producer.geometry().get() != &c.geometry)
         return "SCENE-CLOUD-COMPOSITION-GEOMETRY";
-    if (const auto* id = detail::SceneCloudContract::pending(
-            c.queue, c.cloud, c.frame.values().viewProjection, c.frame.values().lighting))
+    if (const auto* id = detail::SceneCloudContract::pending(*c.packet.environment.cloud,
+            c.cloud,
+            c.frame.values().viewProjection,
+            c.frame.values().lighting))
         return id;
     const SceneOpaqueGraphContext opaque{
         cg.execution, c.frame, cg.color, cg.depth, c.opaquePipeline, c.opaqueDescriptors, c.clear};

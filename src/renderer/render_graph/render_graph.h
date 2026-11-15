@@ -1,15 +1,14 @@
-#include "core/memory/atomic_capacity.h"
-#include "rhi/frontend/bindless_shader_package.h"
-#include "rhi/frontend/bindless_snapshot.h"
 #pragma once
-
 #include "core/api.h"
+#include "core/memory/atomic_capacity.h"
 #include "core/memory/cpu_allocator.h"
 #include "core/ownership/lifetime_epoch.h"
 #include "renderer/render_graph/frame_graph_resource_pool.h"
 #include "renderer/render_graph/render_graph_types.h"
-#include "rhi/frontend/ordered_graphics_execution.h"
-#include "rhi/frontend/resource_access_scope.h"
+#include "rhi/frontend/bindless/bindless_shader_package.h"
+#include "rhi/frontend/bindless/bindless_snapshot.h"
+#include "rhi/frontend/command/ordered_graphics_execution.h"
+#include "rhi/frontend/model/resource_access_scope.h"
 #include "rhi/gpu_bindless.h"
 #include "rhi/gpu_capabilities.h"
 #include "rhi/gpu_device.h"
@@ -97,28 +96,6 @@ private:
     const std::pmr::vector<SubpassInputDescriptorRoute>* subpassInputBindings_ = nullptr;
 };
 
-/// Phase 6: RAII wrapper for a scoped debug marker on a CommandEncoder.
-/// Constructor pushes a debug group; destructor pops it. Scope-balanced by
-/// construction. Used to mark subgraph boundaries during execution so the
-/// subgraph's passes are visible as a labeled region in RenderDoc / GPU
-/// profilers.
-class ARP_API CommandMarkerRecorder {
-public:
-    explicit CommandMarkerRecorder(rhi::CommandEncoder& commands, std::string_view label)
-        : commands_(commands)
-    {
-        commands_.pushDebugGroup(label);
-    }
-
-    ~CommandMarkerRecorder() { commands_.popDebugGroup(); }
-
-    CommandMarkerRecorder(const CommandMarkerRecorder&) = delete;
-    CommandMarkerRecorder& operator=(const CommandMarkerRecorder&) = delete;
-
-private:
-    rhi::CommandEncoder& commands_;
-};
-
 class PassBuilder;
 class SubgraphBuilder;
 class SubpassGraph;
@@ -147,7 +124,7 @@ public:
     }
 
     virtual void onSubmitted(PassSubmissionToken token,
-        const std::shared_ptr<const rhi::GpuFence>& completion) noexcept = 0;
+        const std::shared_ptr<const rhi::GpuCompletion>& completion) noexcept = 0;
 };
 
 /// Forward declaration for the topology dump result (defined in
@@ -322,7 +299,6 @@ public:
     /// This avoids compiling the same topology twice when callers need the
     /// compiled pass metadata before submission.
     void execute(const CompiledFrameGraph& compiled);
-    void executeConformance(rhi::OriginalConformanceClearExecution&, TextureHandle);
     /// Explicit original-issuer Prototype path. Compiles this actual graph;
     /// copied/mutated compiled metadata never grants execution authority.
     void executeOrdered(const std::shared_ptr<rhi::OriginalOrderedGraphicsExecution>&,
@@ -340,6 +316,14 @@ public:
         const std::shared_ptr<rhi::OriginalOrderedGraphicsExecution>&);
 
     bool lastExecutionSubmitted() const noexcept { return lastExecutionSubmitted_; }
+
+    // Exact credential of the latest accepted execution, including accepted
+    // errors. A rejected attempt or reset never exposes a previous submission.
+    // Copies outlive this graph; callers must match it to their acquired image.
+    std::shared_ptr<const rhi::GpuCompletion> submissionCompletion() const noexcept
+    {
+        return lastExecutionSubmitted_ ? submissionFence_ : nullptr;
+    }
 
     void reset();
     // Ordinary per-frame authoring only. Retire graph-owned GPU resources
@@ -373,9 +357,6 @@ public:
     const std::pmr::vector<std::pmr::string>& markerTrace() const;
 
 private:
-    void executeNative(
-        const CompiledFrameGraph&, rhi::OriginalConformanceClearExecution*, rhi::GpuTexture*);
-
     friend class CompiledFrameGraph;
     friend class FrameGraphResourcePool;
     struct RetirementSourceState;
@@ -599,7 +580,7 @@ private:
     /// Completion signal for the command buffer submitted by this graph.
     /// Transient resources remain fence-gated in resourcePool_ until this
     /// signal is published by the backend queue.
-    std::shared_ptr<rhi::GpuFence> submissionFence_;
+    std::shared_ptr<const rhi::GpuCompletion> submissionFence_;
     std::shared_ptr<rhi::OriginalOrderedGraphicsExecution> orderedExecution_;
     bool lastExecutionSubmitted_ = false;
     bool hasExecutedCompiledGraph_ = false;

@@ -11,32 +11,36 @@
 #include "rhi/backends/metal/metal_native_secondary.h"
 #include "rhi/backends/metal/metal_native_sync.h"
 #include "rhi/backends/metal/metal_original_bindless_command.h"
-#include "rhi/backends/metal/metal_original_compute_acceptance.h"
 #include "rhi/backends/metal/metal_original_compute_creation.h"
 #include "rhi/backends/metal/metal_original_device_native_loss.h"
 #include "rhi/backends/metal/metal_original_geometry_content.h"
-#include "rhi/backends/metal/metal_original_graphics_acceptance.h"
 #include "rhi/backends/metal/metal_original_graphics_creation.h"
 #include "rhi/backends/metal/metal_original_submission_domain.h"
 #include "rhi/backends/metal/metal_staging_upload_pool.h"
 #include "rhi/backends/metal/metal_texture_readback.h"
 #include "rhi/backends/null/dummy_sync.h"
-#include "rhi/frontend/bindless_shader_package.h"
-#include "rhi/frontend/bindless_snapshot.h"
-#include "rhi/frontend/buffer_placement.h"
-#include "rhi/frontend/command_recorded_state.h"
-#include "rhi/frontend/device_validation.h"
-#include "rhi/frontend/heap_placement_contract.h"
+#include "rhi/frontend/bindless/bindless_shader_package.h"
+#include "rhi/frontend/bindless/bindless_snapshot.h"
+#include "rhi/frontend/command/command_recorded_state.h"
+#include "rhi/frontend/command/compute_dispatch_validation_preparation.h"
+#include "rhi/frontend/device/device_validation.h"
+#include "rhi/frontend/device/fallback_planner.h"
+#include "rhi/frontend/diagnostics/telemetry_direct_objects.h"
+#include "rhi/frontend/memory/buffer_placement.h"
+#include "rhi/frontend/memory/heap_placement_contract.h"
+#include "rhi/frontend/memory/memory_physical_budget_ledger.h"
+#include "rhi/frontend/memory/memory_shutdown_drain.h"
+#include "rhi/frontend/pipeline/pipeline_creation_validation.h"
+#include "rhi/frontend/pipeline/pipeline_graphics_input.h"
+#include "rhi/frontend/pipeline/pipeline_lowering_input.h"
+#include "rhi/frontend/pipeline/pipeline_single_entry_input.h"
 #include "rhi/gpu_bindless.h"
 #include "rhi/gpu_descriptors.h"
 #include "rhi/gpu_extensions.h"
 #include "rhi/gpu_pipeline.h"
 #include "rhi/semantics/bindless_original_execution_lowering.h"
 #include "rhi/semantics/bindless_original_preparation_lowering.h"
-#include "rhi/semantics/fallback_plan.h"
 #include "rhi/semantics/native_backend_capabilities.h"
-#include "rhi/semantics/native_command_lowering.h"
-#include "rhi/semantics/native_engine_fallback_bridge.h"
 #include "rhi/semantics/native_pipeline_state_lowering.h"
 
 #include <algorithm>
@@ -44,6 +48,7 @@
 #include <cstddef>
 #include <limits>
 #include <memory>
+#include <new>
 #include <stdexcept>
 #include <utility>
 
@@ -159,8 +164,8 @@ bool metalCapabilityContractMatchesProbe(
             probe.rg16FloatStorageTexture)
         && requiresFeature(rhi::semantics::NativeBackendFeature::Rgba16FloatStorageTexture,
             probe.rgba16FloatStorageTexture)
-        && requiresFeature(rhi::semantics::NativeBackendFeature::SceneGeometryRayQuery,
-            probe.sceneGeometryRayQuery);
+        && requiresFeature(rhi::semantics::NativeBackendFeature::StructuredStorageBufferPair,
+            probe.structuredStorageBufferPair);
 }
 
 bool metalTransientAliasingContractAvailable(
@@ -204,8 +209,8 @@ bool metalRuntimeFeatureAvailable(
         return probe.rg16FloatStorageTexture;
     case rhi::semantics::NativeBackendFeature::Rgba16FloatStorageTexture:
         return probe.rgba16FloatStorageTexture;
-    case rhi::semantics::NativeBackendFeature::SceneGeometryRayQuery:
-        return probe.sceneGeometryRayQuery;
+    case rhi::semantics::NativeBackendFeature::StructuredStorageBufferPair:
+        return probe.structuredStorageBufferPair;
     default:
         return true;
     }
@@ -273,9 +278,8 @@ public:
     {
         if (!state_)
             throw std::logic_error("RHI-METAL-FENCE-NOT-SUBMITTED");
-        state_->wait();
-        if (state_->outcome() == MetalRhiCompletionState::Outcome::Failed)
-            throw std::runtime_error("RHI-METAL-FENCE-SUBMISSION-FAILED");
+        if (const auto status = state_->wait(); !status)
+            throw std::runtime_error(status.diagnosticId());
     }
 
     void reset() override
@@ -337,29 +341,36 @@ public:
         }
     }
 
-    void signal(std::uint64_t value) override
+    rhi::Status signal(std::uint64_t value) override
     {
-        if (payload_ && reserveSignalValue(value)) {
-            signalMetalRhiNativeSharedEvent(payload_, value);
-        }
+        if (!payload_ || !payload_->nativeRuntimeBacked || !payload_->nativeEvent
+            || !payload_->state)
+            return rhi::Status::failure("RHI-METAL-SHARED-EVENT-SIGNAL-PAYLOAD-MISSING");
+        if (!reserveSignalValue(value))
+            return rhi::Status::failure("RHI-METAL-TIMELINE-SIGNAL-NONMONOTONIC");
+        signalMetalRhiNativeSharedEvent(payload_, value);
+        return rhi::Status::success();
     }
 
-    void wait(std::uint64_t value) override
+    rhi::Status wait(std::uint64_t value) override { return hostWait(value, UINT64_MAX); }
+
+    rhi::Result<std::uint64_t> getValue() const override
     {
-        if (payload_)
-            waitMetalRhiNativeSharedEvent(payload_, value);
+        if (!payload_ || !payload_->nativeRuntimeBacked || !payload_->nativeEvent
+            || !payload_->state)
+            return rhi::Result<std::uint64_t>::failure(
+                "RHI-METAL-SHARED-EVENT-QUERY-PAYLOAD-MISSING");
+        return rhi::Result<std::uint64_t>::success(payload_->state->value());
     }
 
-    std::uint64_t getValue() const override
+    rhi::Status hostWait(std::uint64_t value, std::uint64_t timeoutNs) override
     {
-        return payload_ && payload_->state ? payload_->state->value() : 0u;
-    }
-
-    void hostWait(std::uint64_t value, std::uint64_t timeoutNs) override
-    {
-        if (payload_) {
-            (void)waitForMetalRhiNativeSharedEvent(payload_, value, timeoutNs);
-        }
+        if (!payload_ || !payload_->nativeRuntimeBacked || !payload_->nativeEvent
+            || !payload_->state)
+            return rhi::Status::failure("RHI-METAL-SHARED-EVENT-WAIT-PAYLOAD-MISSING");
+        return waitForMetalRhiNativeSharedEvent(payload_, value, timeoutNs)
+            ? rhi::Status::success()
+            : rhi::Status::failure("RHI-TIMELINE-HOST-WAIT-TIMEOUT");
     }
 
     const std::shared_ptr<MetalRhiNativeSharedEventPayload>& payload() const { return payload_; }
@@ -405,40 +416,46 @@ public:
         : nativeStats_(std::move(nativeStats))
     {}
 
-    rhi::QueueSubmitResult submit(const rhi::CommandBuffer& commandBuffer) override
+    rhi::SubmitResult executeSubmit(const rhi::CommandBuffer& commandBuffer) override
     {
-        return submit(commandBuffer, nullptr);
+        return executeSubmit(commandBuffer, nullptr);
     }
 
-    rhi::QueueSubmitResult submit(
+    rhi::SubmitResult executeSubmit(
         const rhi::CommandBuffer& commandBuffer, rhi::GpuFence* signalFence) override
     {
         auto* completionFence =
             signalFence ? dynamic_cast<MetalCompletionFence*>(signalFence) : nullptr;
         if (signalFence && !completionFence) {
-            return {false, "RHI-METAL-COMPLETION-FENCE-BACKEND-MISMATCH", 0};
+            return rhi::SubmitResult::rejected(
+                rhi::Status::failure("RHI-METAL-COMPLETION-FENCE-BACKEND-MISMATCH"), 0);
         }
         const auto nativePayload = metalRhiNativePayloadFor(commandBuffer);
         if (!nativePayload) {
-            return {false, "RHI-METAL-COMPLETION-PAYLOAD-MISSING", 0};
+            return rhi::SubmitResult::rejected(
+                rhi::Status::failure("RHI-METAL-COMPLETION-PAYLOAD-MISSING"), 0);
         }
         if (completionFence && !completionFence->canBind())
-            return {false, "RHI-METAL-FENCE-ALREADY-BOUND", 0};
+            return rhi::SubmitResult::rejected(
+                rhi::Status::failure("RHI-METAL-FENCE-ALREADY-BOUND"), 0);
         auto completionState = nativePayload->preparedCompletionState();
         std::pmr::string diagnostics;
         if (!nativePayload->submit(
                 *nativeStats_, completionState, nullptr, 0u, nullptr, 0u, diagnostics)) {
-            return {false, diagnostics, commandBuffer.commandCount()};
+            return rhi::SubmitResult::rejected(
+                rhi::Status::failure(diagnostics), commandBuffer.commandCount());
         }
         if (completionFence)
             completionFence->bind(completionState);
         ++submitCount_;
         if (!rhi::acceptRecordedCommandOwnership(commandBuffer))
-            return {false, "RHI-COMMAND-STATE-OWNER-MISSING", commandBuffer.commandCount(), true};
-        return {true, "", commandBuffer.commandCount()};
+            return rhi::SubmitResult::accepted(completionState,
+                commandBuffer.commandCount(),
+                rhi::Status::failure("RHI-COMMAND-STATE-OWNER-MISSING"));
+        return rhi::SubmitResult::accepted(completionState, commandBuffer.commandCount());
     }
 
-    rhi::QueueSubmitResult submit(const rhi::CommandBuffer& commandBuffer,
+    rhi::SubmitResult executeSubmit(const rhi::CommandBuffer& commandBuffer,
         rhi::GpuTimelineSemaphore* waitSemaphore,
         uint64_t waitValue,
         rhi::GpuTimelineSemaphore* signalSemaphore,
@@ -451,22 +468,27 @@ public:
             ? dynamic_cast<const MetalRhiTimelineSemaphore*>(signalSemaphore)
             : nullptr;
         if ((waitSemaphore && !wait) || (signalSemaphore && !signal)) {
-            return {false, "RHI-METAL-TIMELINE-SEMAPHORE-BACKEND-MISMATCH", 0};
+            return rhi::SubmitResult::rejected(
+                rhi::Status::failure("RHI-METAL-TIMELINE-SEMAPHORE-BACKEND-MISMATCH"), 0);
         }
         const auto nativePayload = metalRhiNativePayloadFor(commandBuffer);
         if (!nativePayload) {
-            return {false, "RHI-METAL-COMPLETION-PAYLOAD-MISSING", 0};
+            return rhi::SubmitResult::rejected(
+                rhi::Status::failure("RHI-METAL-COMPLETION-PAYLOAD-MISSING"), 0);
         }
         auto* completionFence =
             signalFence ? dynamic_cast<MetalCompletionFence*>(signalFence) : nullptr;
         if (signalFence && !completionFence) {
-            return {false, "RHI-METAL-COMPLETION-FENCE-BACKEND-MISMATCH", 0};
+            return rhi::SubmitResult::rejected(
+                rhi::Status::failure("RHI-METAL-COMPLETION-FENCE-BACKEND-MISMATCH"), 0);
         }
         if (completionFence && !completionFence->canBind())
-            return {false, "RHI-METAL-FENCE-ALREADY-BOUND", 0};
+            return rhi::SubmitResult::rejected(
+                rhi::Status::failure("RHI-METAL-FENCE-ALREADY-BOUND"), 0);
         std::uint64_t previousSignalValue = 0;
         if (signal && !signal->reserveSignalValue(signalValue, &previousSignalValue)) {
-            return {false, "RHI-METAL-TIMELINE-SEMAPHORE-SIGNAL-MUST-BE-MONOTONIC", 0};
+            return rhi::SubmitResult::rejected(
+                rhi::Status::failure("RHI-METAL-TIMELINE-SEMAPHORE-SIGNAL-MUST-BE-MONOTONIC"), 0);
         }
         auto completionState = nativePayload->preparedCompletionState();
         std::pmr::string diagnostics;
@@ -480,14 +502,17 @@ public:
             if (signal) {
                 signal->rollbackSignalReservation(signalValue, previousSignalValue);
             }
-            return {false, diagnostics, commandBuffer.commandCount()};
+            return rhi::SubmitResult::rejected(
+                rhi::Status::failure(diagnostics), commandBuffer.commandCount());
         }
         if (completionFence)
             completionFence->bind(completionState);
         ++submitCount_;
         if (!rhi::acceptRecordedCommandOwnership(commandBuffer))
-            return {false, "RHI-COMMAND-STATE-OWNER-MISSING", commandBuffer.commandCount(), true};
-        return {true, "", commandBuffer.commandCount()};
+            return rhi::SubmitResult::accepted(completionState,
+                commandBuffer.commandCount(),
+                rhi::Status::failure("RHI-COMMAND-STATE-OWNER-MISSING"));
+        return rhi::SubmitResult::accepted(completionState, commandBuffer.commandCount());
     }
 
     std::uint32_t submitCount() const override { return submitCount_; }
@@ -713,7 +738,8 @@ protected:
             diagnostic = "RHI-METAL-BINDLESS-SNAPSHOT-ALLOCATION-PROBE";
             return 0u;
         }
-        return observeMetalRhiNativeBufferAllocation(probe->resource, desc.sizeBytes, diagnostic);
+        return observeMetalRhiNativeBufferAllocation(
+            probe.value()->resource, desc.sizeBytes, diagnostic);
     }
 
     std::shared_ptr<const rhi::BindlessPreparedComputeBinding> prepareComputeBinding(
@@ -997,7 +1023,10 @@ public:
     }
 
     explicit MetalRhiDevice(MetalRhiDeviceDesc desc, bool hostDiagnostic = false)
-        : desc_(std::move(desc)), hostDiagnostic_(hostDiagnostic),
+        : rhi::GpuDevice(desc.diagnosticSink), desc_(std::move(desc)),
+          hostDiagnostic_(hostDiagnostic),
+          nativeResultLossSource_(
+              hostDiagnostic ? nullptr : sharedMetalRhiOriginalResultLossSource()),
           allocator_({
               desc_.label,
               desc_.memoryBudgetBytes,
@@ -1010,6 +1039,7 @@ public:
               desc_.uploadStagingMaxPageCount,
               256,
               true,
+              desc_.uploadStagingMetadata,
           }),
           bindless_(desc_.capabilityContract,
               directObjectTelemetry_,
@@ -1043,11 +1073,13 @@ public:
                     rhi::semantics::NativeBackendFeature::ArgumentBuffers),
                 desc_.capabilityContract.runtimeFeatures.end());
         }
+        bindSubmissionQueue(queue_);
+        publishCapabilities(discoverCapabilities());
     }
 
     rhi::Backend backend() const override { return rhi::Backend::Metal; }
 
-    bool timestampQueriesSupported() const override
+    bool discoverTimestampQueriesSupported() const
     {
         return describeMetalRhiNativeRuntimeBoundary().runtimeAvailableOnThisPlatform
             && probeMetalRhiNativeFeatures().timestampQueries
@@ -1055,13 +1087,13 @@ public:
                 desc_.capabilityContract, rhi::semantics::NativeBackendFeature::TimestampQueries);
     }
 
-    bool transientAliasingSupported() const override
+    bool discoverTransientAliasingSupported() const
     {
         return describeMetalRhiNativeRuntimeBoundary().runtimeAvailableOnThisPlatform
             && metalTransientAliasingContractAvailable(desc_.capabilityContract);
     }
 
-    rhi::DeviceCapabilities capabilities() const override
+    rhi::DeviceCapabilities discoverCapabilities() const
     {
         auto caps =
             rhi::makeSharedDeviceCapabilities(rhi::Backend::Metal, "RHI Metal", desc_.label);
@@ -1069,6 +1101,8 @@ public:
         const auto nativeFeatures = probeMetalRhiNativeFeatures();
         // The boundary queries the actual shared native device, not the OS name.
         const bool nativeAvailable = runtime.runtimeAvailableOnThisPlatform;
+        caps.explicitFeatures.ordinaryResourceOwnerReservation =
+            nativeAvailable && !hostDiagnostic_;
         caps.core = {nativeAvailable, nativeAvailable};
         caps.memory.deviceLocal = nativeAvailable; // MTLStorageModePrivate intent.
         caps.memory.hostVisible = nativeAvailable; // MTLStorageModeShared intent.
@@ -1098,7 +1132,7 @@ public:
             {rhi::EngineFeature::Rg16FloatStorageTexture, {}},
             {rhi::EngineFeature::Rgba16FloatStorageTexture, {}},
             {rhi::EngineFeature::StorageBufferBinding, {}},
-            {rhi::EngineFeature::SceneGeometryRayQuery, {}},
+            {rhi::EngineFeature::StructuredStorageBufferPair, {}},
         };
         auto plan =
             rhi::semantics::buildNativeEngineFallbackPlan(desc_.capabilityContract, requirements);
@@ -1129,10 +1163,10 @@ public:
             && compute.maxStorageBufferBindingSizeBytes != 0u;
         compute.mode =
             complete ? rhi::CapabilityMode::Native : rhi::CapabilityMode::DiagnosticFailure;
-        const bool nativeAliasing = transientAliasingSupported();
+        const bool nativeAliasing = discoverTransientAliasingSupported();
         caps.memory.transientAliasing = nativeAliasing;
         caps.features.transientAliasing = nativeAliasing;
-        caps.features.timestampQueries = timestampQueriesSupported();
+        caps.features.timestampQueries = discoverTimestampQueriesSupported();
         caps.features.pipelineStatisticsQueries = runtime.runtimeAvailableOnThisPlatform
             && nativeFeatures.pipelineStatisticsQueries
             && rhi::semantics::hasExecutableOptionalNativeFeature(desc_.capabilityContract,
@@ -1163,8 +1197,8 @@ public:
         caps.features.rgba16FloatStorageTexture =
             caps.features.rgba16FloatStorageTexture && nativeFeatures.rgba16FloatStorageTexture;
         caps.features.r32FloatSampledUpload = nativeFeatures.r32FloatSampledUpload;
-        caps.features.sceneGeometryRayQuery =
-            caps.features.sceneGeometryRayQuery && nativeFeatures.sceneGeometryRayQuery;
+        caps.features.structuredStorageBufferPair =
+            caps.features.structuredStorageBufferPair && nativeFeatures.structuredStorageBufferPair;
         caps.features.textureCompressionBc =
             (rhi::semantics::hasExecutableNativeFeature(desc_.capabilityContract,
                  rhi::semantics::NativeBackendFeature::TextureCompressionBc)
@@ -1178,26 +1212,6 @@ public:
         caps.features.multiDrawIndirectCount = caps.features.indirectDraw;
         caps.features.timelineSync = caps.features.timelineSync && nativeSync;
         caps.features.nativeSync = caps.features.nativeSync && nativeSync;
-
-        {
-            rhi::semantics::CommandWorkloadDesc workload;
-            workload.label = "metal-backend-validation";
-            workload.commandCount = 1;
-            workload.usesRenderPass = true;
-            workload.usesPushConstants = caps.features.pushConstants;
-            workload.usesBarriers = caps.explicitFeatures.explicitBarriers;
-            workload.colorAttachmentCount = 1;
-            workload.usesDepthStencilAttachment = true;
-
-            auto decision = rhi::semantics::lowerCommandWorkload(desc_.capabilityContract,
-                workload,
-                rhi::semantics::CommandRecordingIntent::PrimaryCommandBuffer);
-
-            if (!decision.success) {
-                rhi::RhiErrorHandler::get().report(
-                    rhi::RhiSeverity::Error, decision.diagnostics.c_str());
-            }
-        }
 
         // Track A P2: push-constant lowering plan.
         {
@@ -1518,9 +1532,10 @@ public:
 
     rhi::GpuQueue& queue() override { return queue_; }
 
-    rhi::TexturePlacementRequirements queryTexturePlacementRequirements(
+    ::arp::rhi::Result<::arp::rhi::TexturePlacementRequirements> executeTexturePlacementQuery(
         const rhi::TextureDesc& textureDesc) override
     {
+        using Output = ::arp::rhi::Result<::arp::rhi::TexturePlacementRequirements>;
         std::uint64_t logicalBytes = 0u;
         const char* diagnostic = rhi::HeapPlacementContract::texture(textureDesc, logicalBytes);
         if (!diagnostic && !metalTransientAliasingContractAvailable(desc_.capabilityContract))
@@ -1529,35 +1544,37 @@ public:
         if (!diagnostic
             && queryMetalRhiNativeTexturePlacementRequirements(textureDesc, requirements)
             && requirements.sizeBytes && core::isPowerOfTwoUnsigned(requirements.alignmentBytes))
-            return requirements;
-        rhi::RhiErrorHandler::get().report(rhi::RhiSeverity::Error,
-            diagnostic ? diagnostic : "RHI-METAL-HEAP-PLACEMENT-QUERY-FAILED");
-        return {};
+            return Output::success(requirements);
+        return Output::failure(diagnostic ? diagnostic : "RHI-METAL-HEAP-PLACEMENT-QUERY-FAILED");
     }
 
-    arp::core::UniquePtr<rhi::GpuBuffer> createBuffer(const rhi::BufferDesc& bufferDesc) override
+private:
+    rhi::Result<core::UniquePtr<rhi::GpuBuffer>> executeBufferCreation(
+        const rhi::BufferDesc& bufferDesc) override
     {
+        using BufferResult = rhi::Result<core::UniquePtr<rhi::GpuBuffer>>;
         if (const auto* id = rhi::HostVisibleDeviceLocalBufferContract::validate(
                 bufferDesc, rhi::Backend::Metal, false)) {
-            rhi::RhiErrorHandler::get().report(rhi::RhiSeverity::Error, id);
-            return {};
+            return BufferResult::failure(id);
         }
-        if (!creationRuntimeAdmitted())
-            return nullptr;
-
         const auto runtime = describeMetalRhiNativeRuntimeBoundary();
+        if (hostDiagnostic_ == runtime.runtimeAvailableOnThisPlatform)
+            return BufferResult::failure("RHI-METAL-NATIVE-DEVICE-UNAVAILABLE");
+
         std::shared_ptr<MetalRhiNativeBufferPayload> native;
         auto allocationBytes = bufferDesc.sizeBytes;
         if (runtime.runtimeAvailableOnThisPlatform) {
-            native = createMetalRhiNativeBufferPayload(
+            auto created = createMetalRhiNativeBufferPayload(
                 bufferDesc, metalRhiMemoryPolicyFor(bufferDesc.memory));
-            if (!native)
-                return {};
+            if (!created)
+                return BufferResult::failure(created.status());
+            native = std::move(created).takeValue();
             const char* id = nullptr;
             allocationBytes =
                 observeMetalRhiNativeBufferAllocation(native->resource, bufferDesc.sizeBytes, id);
             if (id || !allocationBytes)
-                return {};
+                return BufferResult::failure(
+                    id ? id : "RHI-ORIGINAL-REGISTRATION-CANDIDATE-MISSING");
         }
         const auto allocation = allocator_.allocate({
             bufferDesc.label,
@@ -1565,43 +1582,47 @@ public:
             bufferDesc.memory,
         });
         if (!allocation.success) {
-            return nullptr;
+            return BufferResult::failure("RHI-ORIGINAL-REGISTRATION-CANDIDATE-MISSING");
         }
-        auto buffer = createMetalRhiBuffer(nextResourceId(),
+        auto created = createMetalRhiBuffer(nextResourceId(),
             bufferDesc,
             metalRhiResourceAllocation(allocation),
             allocation.releaseToken,
             registry_,
             std::move(native));
+        if (!created)
+            return created;
+        auto buffer = std::move(created).takeValue();
         if (runtime.runtimeAvailableOnThisPlatform
             && (!buffer || !inspectMetalRhiNativePayload(*buffer).nativeRuntimeBacked)) {
-            return nullptr;
+            return BufferResult::failure("RHI-ORIGINAL-REGISTRATION-CANDIDATE-MISSING");
         }
         if (buffer) {
             registry_->registerBuffer(*buffer);
         }
-        return completeOriginalResourceCreation(std::move(buffer));
+        return BufferResult::success(std::move(buffer));
     }
 
-    rhi::CommandValidationResult writeBuffer(rhi::GpuBuffer& buffer,
+private:
+    rhi::Status executeBufferWrite(rhi::GpuBuffer& buffer,
         const void* data,
         std::uint64_t sizeBytes,
         std::uint64_t offsetBytes = 0) override
     {
         if (buffer.hostWritesSealed())
-            return {false, "RHI-BUFFER-HOST-WRITES-SEALED", 0};
+            return rhi::Status::failure("RHI-BUFFER-HOST-WRITES-SEALED");
         if (!data || sizeBytes == 0u || offsetBytes > buffer.desc().sizeBytes
             || sizeBytes > buffer.desc().sizeBytes - offsetBytes) {
-            return {false, "Metal RHI buffer write desc is invalid", 0};
+            return rhi::Status::failure("Metal RHI buffer write desc is invalid");
         }
         const auto nativeBuffer = metalRhiNativePayloadFor(buffer);
         const auto registered = registry_ ? registry_->find(buffer.id()) : std::nullopt;
         if (!registered || !nativeBuffer
             || !core::SharedOwnerProjection::sameOwner(registered->buffer, nativeBuffer))
-            return {false, "RHI-METAL-BUFFER-WRITE-ORIGINAL-OWNER", 0};
-        std::pmr::string diagnostics;
-        if (!writeMetalRhiNativeBuffer(
-                nativeBuffer, data, sizeBytes, offsetBytes, buffer.desc().sizeBytes, diagnostics)) {
+            return rhi::Status::failure("RHI-METAL-BUFFER-WRITE-ORIGINAL-OWNER");
+        if (const auto status = writeMetalRhiNativeBuffer(
+                nativeBuffer, data, sizeBytes, offsetBytes, buffer.desc().sizeBytes);
+            !status) {
             if (nativeBuffer) {
                 nativeBuffer->originalHostInitializedObject_ = nullptr;
                 nativeBuffer->originalHostInitialization_.reset();
@@ -1609,7 +1630,7 @@ public:
                 nativeBuffer->originalFrozenHostInitialization_.store(
                     false, std::memory_order_release);
             }
-            return {false, diagnostics, 0};
+            return status;
         }
         if (!offsetBytes && sizeBytes == buffer.desc().sizeBytes) {
             nativeBuffer->originalHostInitializedObject_ = &buffer;
@@ -1619,83 +1640,94 @@ public:
             nativeBuffer->originalHostInitializedBytes_ = sizeBytes;
             nativeBuffer->originalFrozenHostInitialization_.store(false, std::memory_order_release);
         }
-        return {true, "", 1};
+        return rhi::Status::success();
     }
 
-    arp::core::UniquePtr<rhi::GpuBufferView> createBufferView(
+public:
+private:
+    rhi::Result<core::UniquePtr<rhi::GpuBufferView>> executeBufferViewCreation(
         const rhi::GpuBuffer& buffer, const rhi::BufferViewDesc& viewDesc) override
     {
-        if (!creationRuntimeAdmitted())
-            return nullptr;
+        using ViewResult = rhi::Result<core::UniquePtr<rhi::GpuBufferView>>;
+        if (hostDiagnostic_
+            == describeMetalRhiNativeRuntimeBoundary().runtimeAvailableOnThisPlatform)
+            return ViewResult::failure("RHI-METAL-NATIVE-DEVICE-UNAVAILABLE");
 
-        return createMetalRhiBufferView(nextResourceId(), buffer, viewDesc);
+        return ViewResult::success(createMetalRhiBufferView(nextResourceId(), buffer, viewDesc));
     }
 
-    std::uint64_t queryOriginalContentTextureAllocationPayload(
-        const rhi::TextureDesc& desc, const char*& diagnostic) override
+public:
+    rhi::Result<std::uint64_t> queryOriginalContentTextureAllocationPayload(
+        const rhi::TextureDesc& desc) override
     {
+        const char* diagnostic = nullptr;
         if (!metalTextureCapabilityAllows(
                 desc, desc_.capabilityContract, probeMetalRhiNativeFeatures())) {
             diagnostic = "RHI-METAL-CONTENT-CREATION-CAPABILITY";
-            return 0u;
+            return rhi::Result<std::uint64_t>::failure(diagnostic);
         }
-        return queryMetalRhiOriginalContentAllocation(desc, diagnostic);
+        const auto bytes = queryMetalRhiOriginalContentAllocation(desc, diagnostic);
+        if (!bytes)
+            return rhi::Result<std::uint64_t>::failure(diagnostic);
+        return rhi::Result<std::uint64_t>::success(bytes);
     }
 
-    core::UniquePtr<rhi::GpuTexture> createOriginalContentTexturePayload(
+    rhi::Result<core::UniquePtr<rhi::GpuTexture>> createOriginalContentTexturePayload(
         const rhi::TextureDesc& desc,
         const rhi::OriginalTextureContentCreationContract::Decision& decision,
-        const rhi::OriginalTextureContentCreationBudget& budget,
-        const char*& diagnostic) override
+        const rhi::OriginalTextureContentCreationBudget& budget) override
     {
+        using TextureResult = rhi::Result<core::UniquePtr<rhi::GpuTexture>>;
+        const char* diagnostic = nullptr;
         diagnostic = "RHI-METAL-CONTENT-CREATION-PROFILE";
         if (!rhi::OriginalTextureContentCreationContract::hasNativeAllocationBudget(
                 decision.contractVersion)
             || !decision.exclusiveCreationAvailable
             || budget.contractVersion != decision.contractVersion)
-            return {};
-        const auto nativeBytes = queryOriginalContentTextureAllocationPayload(desc, diagnostic);
-        if (!nativeBytes)
-            return {};
+            return TextureResult::failure(diagnostic);
+        const auto requirement = queryOriginalContentTextureAllocationPayload(desc);
+        if (!requirement)
+            return TextureResult::failure(requirement.status());
+        const auto nativeBytes = requirement.value();
         if (nativeBytes > budget.maxNativeAllocationBytes) {
             diagnostic = "RHI-METAL-CONTENT-CREATION-NATIVE-BUDGET";
-            return {};
+            return TextureResult::failure(diagnostic);
         }
         const bool observe = bool(budget.nativeAllocationObservation);
         if (observe) {
             const auto& intent = *budget.nativeAllocationObservation;
             if ((diagnostic = rhi::OriginalNativeAllocationObservationContract::validateIntent(
                      intent, budget.contractVersion, budget.maxNativeAllocationBytes)))
-                return {};
+                return TextureResult::failure(diagnostic);
             if (!rhi::OriginalNativeAllocationObservationContract::lowering(
                     rhi::Backend::Metal, intent.contractVersion)
                     .reserveThenObserve) {
                 diagnostic = "RHI-NATIVE-ALLOCATION-OBSERVATION-METAL-PROFILE";
-                return {};
+                return TextureResult::failure(diagnostic);
             }
         }
         const auto reservedBytes = observe ? budget.maxNativeAllocationBytes : nativeBytes;
         auto allocation = allocator_.allocate({desc.label, reservedBytes, desc.memory});
         if (!allocation.success) {
             diagnostic = "RHI-METAL-CONTENT-CREATION-DEVICE-BUDGET";
-            return {};
+            return TextureResult::failure(diagnostic);
         }
         auto payload = createMetalRhiOriginalContentTexturePayload(desc);
         if (!payload) {
             diagnostic = "RHI-METAL-CONTENT-CREATION-NATIVE-PAYLOAD";
-            return {};
+            return TextureResult::failure(diagnostic);
         }
         if ((diagnostic = validateMetalRhiOriginalContentAllocation(
                  payload->resource, desc, reservedBytes)))
-            return {};
+            return TextureResult::failure(diagnostic);
         if (observe) {
             const auto actual = observeMetalRhiOriginalContentAllocation(
                 payload->resource, desc, reservedBytes, diagnostic);
             if (!actual)
-                return {};
+                return TextureResult::failure(diagnostic);
             if (!allocator_.shrinkReservation(allocation, actual)) {
                 diagnostic = "RHI-NATIVE-ALLOCATION-OBSERVATION-RESERVATION-OWNER";
-                return {};
+                return TextureResult::failure(diagnostic);
             }
         }
         payload->resource.allocationReleaseToken = allocation.releaseToken;
@@ -1706,23 +1738,24 @@ public:
             registry_);
         if (!texture) {
             diagnostic = "RHI-METAL-CONTENT-CREATION-WRAPPER";
-            return {};
+            return TextureResult::failure(diagnostic);
         }
         registry_->registerTexture(*texture);
-        auto result = completeOriginalResourceCreation(std::move(texture));
-        diagnostic = result ? nullptr : lastOriginalResourceRegistrationDiagnostic().data();
-        return result;
+        return completeOriginalResourceCreation(std::move(texture));
     }
 
-    arp::core::UniquePtr<rhi::GpuTexture> createTexture(
+private:
+    rhi::Result<core::UniquePtr<rhi::GpuTexture>> executeTextureCreation(
         const rhi::TextureDesc& textureDesc) override
     {
-        if (!creationRuntimeAdmitted())
-            return nullptr;
+        using CreationResult = rhi::Result<core::UniquePtr<rhi::GpuTexture>>;
+        if (hostDiagnostic_
+            == describeMetalRhiNativeRuntimeBoundary().runtimeAvailableOnThisPlatform)
+            return CreationResult::failure("RHI-METAL-NATIVE-DEVICE-UNAVAILABLE");
 
         const auto nativeFeatures = probeMetalRhiNativeFeatures();
         if (!metalTextureCapabilityAllows(textureDesc, desc_.capabilityContract, nativeFeatures)) {
-            return nullptr;
+            return CreationResult::failure("RHI-ORIGINAL-REGISTRATION-CANDIDATE-MISSING");
         }
         const auto allocation = allocator_.allocate({
             textureDesc.label,
@@ -1730,7 +1763,7 @@ public:
             textureDesc.memory,
         });
         if (!allocation.success) {
-            return nullptr;
+            return CreationResult::failure("RHI-ORIGINAL-REGISTRATION-CANDIDATE-MISSING");
         }
         auto texture = createMetalRhiTexture(nextResourceId(),
             textureDesc,
@@ -1740,109 +1773,102 @@ public:
         const auto runtime = describeMetalRhiNativeRuntimeBoundary();
         if (runtime.runtimeAvailableOnThisPlatform
             && (!texture || !inspectMetalRhiNativePayload(*texture).nativeRuntimeBacked)) {
-            return nullptr;
+            return CreationResult::failure("RHI-ORIGINAL-REGISTRATION-CANDIDATE-MISSING");
         }
         if (texture) {
             registry_->registerTexture(*texture);
         }
-        return completeOriginalResourceCreation(std::move(texture));
+        return CreationResult::success(std::move(texture));
     }
 
-    arp::core::UniquePtr<rhi::GpuMemoryHeap> createMemoryHeap(
+public:
+private:
+    rhi::Result<core::UniquePtr<rhi::GpuMemoryHeap>> executeMemoryHeapCreation(
         std::uint64_t sizeBytes, std::uint64_t alignmentBytes, rhi::MemoryUsage usage) override
     {
-        lastMemoryHeapCreationDiagnostic_.clear();
+        using HeapResult = rhi::Result<core::UniquePtr<rhi::GpuMemoryHeap>>;
+        core::pmr::String diagnosticText;
         if (const auto* diagnostic = originalMemoryHeapCreationDiagnostic()) {
-            lastMemoryHeapCreationDiagnostic_ = diagnostic;
-            return nullptr;
+            return HeapResult::failure(diagnostic);
         }
         if (sizeBytes == 0) {
-            lastMemoryHeapCreationDiagnostic_ = "RHI-METAL-MEMORY-HEAP-SIZE-ZERO";
-            return nullptr;
+            return HeapResult::failure("RHI-METAL-MEMORY-HEAP-SIZE-ZERO");
         }
         if (!metalIsPowerOfTwo(alignmentBytes)) {
-            lastMemoryHeapCreationDiagnostic_ = "RHI-METAL-MEMORY-HEAP-ALIGNMENT-INVALID";
-            return nullptr;
+            return HeapResult::failure("RHI-METAL-MEMORY-HEAP-ALIGNMENT-INVALID");
         }
         if (const auto* diagnostic =
                 rhi::HeapPlacementContract::heap(sizeBytes, alignmentBytes, usage)) {
-            lastMemoryHeapCreationDiagnostic_ = diagnostic;
-            return nullptr;
+            return HeapResult::failure(diagnostic);
         }
         if (!metalTransientAliasingContractAvailable(desc_.capabilityContract)) {
-            lastMemoryHeapCreationDiagnostic_ =
-                "RHI-METAL-MEMORY-HEAP-ALIASING-CAPABILITY-UNAVAILABLE";
-            return nullptr;
+            return HeapResult::failure("RHI-METAL-MEMORY-HEAP-ALIASING-CAPABILITY-UNAVAILABLE");
         }
 
-        auto payload =
-            createMetalRhiNativeHeap(sizeBytes, alignmentBytes, &lastMemoryHeapCreationDiagnostic_);
+        auto payload = createMetalRhiNativeHeap(sizeBytes, alignmentBytes, &diagnosticText);
         if (!payload || !payload->resource.nativeRuntimeBacked) {
             // A Metal heap is an L2 aliasing contract.  Do not substitute a
             // size-only heap when native creation fails: callers must take the
             // advertised non-aliasing path instead.
-            return nullptr;
+            return HeapResult::failure(diagnosticText.empty()
+                    ? std::string_view("RHI-MEMORY-HEAP-CREATE-FAILED")
+                    : std::string_view(diagnosticText));
         }
 
         const auto allocation = allocator_.allocate({
-            std::pmr::string("MetalHeap"),
+            core::pmr::String("MetalHeap"),
             payload->allocationSizeBytes,
             rhi::MemoryUsage::GpuOnly,
         });
         if (!allocation.success) {
-            lastMemoryHeapCreationDiagnostic_ = "RHI-METAL-MEMORY-HEAP-BUDGET-REJECTED";
-            return nullptr;
+            return HeapResult::failure("RHI-METAL-MEMORY-HEAP-BUDGET-REJECTED");
         }
 
-        return arp::core::makeUnique<MetalMemoryHeap>(std::move(payload), allocation.releaseToken);
+        return HeapResult::success(
+            core::makeUnique<MetalMemoryHeap>(std::move(payload), allocation.releaseToken));
     }
 
-    std::string_view lastMemoryHeapCreationDiagnostic() const override
-    {
-        return lastMemoryHeapCreationDiagnostic_;
-    }
-
+public:
     /// Metal placed texture: creates a native texture from the placement heap at the
     /// given offset. The texture shares the heap's GPU memory with other
     /// transient textures in the same alias group.
-    arp::core::UniquePtr<rhi::GpuTexture> createPlacedTexture(const rhi::TextureDesc& desc,
+private:
+    rhi::Result<core::UniquePtr<rhi::GpuTexture>> executePlacedTextureCreation(
+        const rhi::TextureDesc& desc,
         const rhi::GpuMemoryHeap& heap,
         std::uint64_t offsetBytes) override
     {
+        using CreationResult = rhi::Result<core::UniquePtr<rhi::GpuTexture>>;
         if (const auto* diagnostic = originalMemoryHeapPlacementDiagnostic(heap)) {
-            rhi::RhiErrorHandler::get().report(rhi::RhiSeverity::Error, diagnostic);
-            return nullptr;
+            return CreationResult::failure(diagnostic);
         }
         std::uint64_t logicalBytes = 0u;
         if (const auto* diagnostic = rhi::HeapPlacementContract::texture(desc, logicalBytes)) {
-            rhi::RhiErrorHandler::get().report(rhi::RhiSeverity::Error, diagnostic);
-            return nullptr;
+            return CreationResult::failure(diagnostic);
         }
         if (!metalTransientAliasingContractAvailable(desc_.capabilityContract)) {
-            return nullptr;
+            return CreationResult::failure("RHI-ORIGINAL-REGISTRATION-CANDIDATE-MISSING");
         }
         const auto nativeFeatures = probeMetalRhiNativeFeatures();
         if (!metalTextureCapabilityAllows(desc, desc_.capabilityContract, nativeFeatures)) {
-            return nullptr;
+            return CreationResult::failure("RHI-ORIGINAL-REGISTRATION-CANDIDATE-MISSING");
         }
         const auto* metalHeap = dynamic_cast<const MetalMemoryHeap*>(&heap);
         if (!metalHeap || !metalHeap->supportsAliasing()) {
-            return nullptr;
+            return CreationResult::failure("RHI-ORIGINAL-REGISTRATION-CANDIDATE-MISSING");
         }
 
         rhi::TexturePlacementRequirements requirements;
         if (!queryMetalRhiNativeTexturePlacementRequirements(desc, requirements)
             || rhi::HeapPlacementContract::placement(
                 metalHeap->sizeBytes(), metalHeap->alignmentBytes(), offsetBytes, requirements)) {
-            rhi::RhiErrorHandler::get().report(
-                rhi::RhiSeverity::Error, "RHI-METAL-HEAP-PLACEMENT-REJECTED");
-            return nullptr;
+            return CreationResult::failure("RHI-METAL-HEAP-PLACEMENT-REJECTED");
         }
 
         auto payload =
             createPlacedMetalRhiNativeTexturePayload(metalHeap->payload(), desc, offsetBytes);
         if (!payload || !payload->resource.nativeRuntimeBacked) {
-            return nullptr;
+            return CreationResult::failure("RHI-ORIGINAL-REGISTRATION-CANDIDATE-MISSING");
         }
 
         const rhi::ResourceAllocation allocation{
@@ -1857,61 +1883,70 @@ public:
         if (texture) {
             registry_->registerTexture(*texture);
         }
-        return completeOriginalResourceCreation(std::move(texture));
+        return CreationResult::success(std::move(texture));
     }
 
-    arp::core::UniquePtr<rhi::GpuTextureView> createTextureView(
+public:
+private:
+    rhi::Result<core::UniquePtr<rhi::GpuTextureView>> executeTextureViewCreation(
         const rhi::GpuTexture& texture, const rhi::TextureViewDesc& viewDesc) override
     {
-        if (!creationRuntimeAdmitted())
-            return nullptr;
+        using CreationResult = rhi::Result<core::UniquePtr<rhi::GpuTextureView>>;
+        if (hostDiagnostic_
+            == describeMetalRhiNativeRuntimeBoundary().runtimeAvailableOnThisPlatform)
+            return CreationResult::failure("RHI-METAL-NATIVE-DEVICE-UNAVAILABLE");
 
         auto view = createMetalRhiTextureView(nextResourceId(), texture, viewDesc, registry_);
         const auto runtime = describeMetalRhiNativeRuntimeBoundary();
         if (runtime.runtimeAvailableOnThisPlatform
             && (!view || !inspectMetalRhiNativePayload(*view).nativeRuntimeBacked)) {
-            return nullptr;
+            return CreationResult::failure("RHI-ORIGINAL-REGISTRATION-CANDIDATE-MISSING");
         }
         if (view) {
             registry_->registerTextureView(*view);
         }
-        return completeOriginalResourceCreation(std::move(view), &texture);
+        return CreationResult::success(std::move(view));
     }
 
-    arp::core::UniquePtr<rhi::GpuSampler> createSampler(
+public:
+    rhi::Result<core::UniquePtr<rhi::GpuSampler>> executeSamplerCreation(
         const rhi::SamplerDesc& samplerDesc) override
     {
-        if (!creationRuntimeAdmitted())
-            return nullptr;
-
+        using SamplerResult = rhi::Result<core::UniquePtr<rhi::GpuSampler>>;
+        const auto runtime = describeMetalRhiNativeRuntimeBoundary();
+        if (hostDiagnostic_ == runtime.runtimeAvailableOnThisPlatform)
+            return SamplerResult::failure("RHI-METAL-NATIVE-DEVICE-UNAVAILABLE");
         const bool argumentBufferCompatible = desc_.enableArgumentBuffers
             && rhi::semantics::hasExecutableNativeFeature(
                 desc_.capabilityContract, rhi::semantics::NativeBackendFeature::ArgumentBuffers);
         auto sampler = createMetalRhiSampler(
             nextResourceId(), samplerDesc, registry_, argumentBufferCompatible);
-        const auto runtime = describeMetalRhiNativeRuntimeBoundary();
         if (runtime.runtimeAvailableOnThisPlatform
-            && (!sampler || !inspectMetalRhiNativePayload(*sampler).nativeRuntimeBacked)) {
-            return nullptr;
-        }
-        if (sampler) {
+            && (!sampler || !inspectMetalRhiNativePayload(*sampler).nativeRuntimeBacked))
+            return SamplerResult::failure("RHI-ORIGINAL-REGISTRATION-CANDIDATE-MISSING");
+        if (sampler)
             registry_->registerSampler(*sampler);
-        }
-        return completeOriginalResourceCreation(std::move(sampler));
+        return SamplerResult::success(std::move(sampler));
     }
 
-    arp::core::UniquePtr<rhi::PipelineLayout> createPipelineLayout(
-        const rhi::PipelineLayoutDesc& layoutDesc) override
+    ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::PipelineLayout>>
+    executePipelineLayoutCreation(const rhi::PipelineLayoutDesc& layoutDesc) override
     {
-        if (!creationRuntimeAdmitted())
-            return nullptr;
+        using Output = ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::PipelineLayout>>;
+        if (hostDiagnostic_
+            == describeMetalRhiNativeRuntimeBoundary().runtimeAvailableOnThisPlatform)
+            return Output::failure("RHI-METAL-NATIVE-DEVICE-UNAVAILABLE");
 
         auto reservation =
             directObjectBudget_->reserve(rhi::semantics::DirectObjectBudgetKind::PipelineLayout);
         if (!reservation.success)
-            return nullptr;
-        return createMetalRhiPipelineLayout(
-            layoutDesc, directObjectTelemetry_, std::move(reservation.lease));
+            return Output::failure("RHI-METAL-PIPELINE-LAYOUT-CREATION-FAILED");
+        {
+            auto candidate = createMetalRhiPipelineLayout(
+                layoutDesc, directObjectTelemetry_, std::move(reservation.lease));
+            return candidate ? Output::success(std::move(candidate))
+                             : Output::failure("RHI-METAL-PIPELINE-LAYOUT-CREATION-FAILED");
+        }
     }
 
     rhi::PipelineValidationReport validateRenderPipeline(
@@ -1926,11 +1961,13 @@ public:
         return validateMetalRhiComputePipeline(pipelineDesc, desc_.capabilityContract);
     }
 
-    arp::core::UniquePtr<rhi::RenderPipeline> createRenderPipeline(
-        const rhi::RenderPipelineDesc& pipelineDesc) override
+    ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::RenderPipeline>>
+    executeRenderPipelineCreation(const rhi::RenderPipelineDesc& pipelineDesc) override
     {
-        if (!creationRuntimeAdmitted())
-            return nullptr;
+        using Output = ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::RenderPipeline>>;
+        if (hostDiagnostic_
+            == describeMetalRhiNativeRuntimeBoundary().runtimeAvailableOnThisPlatform)
+            return Output::failure("RHI-METAL-NATIVE-DEVICE-UNAVAILABLE");
 
         // Capability lowering gate: run the L2 lowering decision (which
         // includes validateRenderPipelineState plus per-backend capability
@@ -1938,63 +1975,57 @@ public:
         // to the backend pipeline builder. A descriptor the device cannot
         // lower must fail closed instead of producing a payload that silently
         // drops the unsupported state.
-        const auto decision =
-            rhi::semantics::lowerRenderPipelineState(desc_.capabilityContract, pipelineDesc);
+        const auto decision = rhi::semantics::lowerRenderPipelineState(
+            desc_.capabilityContract, ::arp::rhi::buildRenderPipelineLoweringInput(pipelineDesc));
         if (!decision.success) {
-            rhi::RhiErrorHandler::get().report(
-                rhi::RhiSeverity::Error, decision.diagnostics.c_str());
-            return nullptr;
+            return Output::failure(decision.diagnostics.c_str());
         }
         auto reservation =
             directObjectBudget_->reserve(rhi::semantics::DirectObjectBudgetKind::RenderPipeline);
         if (!reservation.success)
-            return nullptr;
-        auto pipeline = createMetalRhiRenderPipeline(pipelineDesc,
+            return Output::failure("RHI-METAL-RENDER-PIPELINE-CREATION-FAILED");
+        return createMetalRhiRenderPipeline(pipelineDesc,
             desc_.capabilityContract,
             directObjectTelemetry_,
             std::move(reservation.lease));
-        const auto runtime = describeMetalRhiNativeRuntimeBoundary();
-        if (runtime.runtimeAvailableOnThisPlatform
-            && (!pipeline || !inspectMetalRhiPipelinePayload(*pipeline).nativeRuntimeBacked)) {
-            return nullptr;
-        }
-        return pipeline;
     }
 
-    std::shared_ptr<const rhi::OriginalComputePipelineCreation>
-    createOriginalSynchronousComputeCreation(
+    rhi::Result<std::shared_ptr<const rhi::OriginalComputePipelineCreation>>
+    executeOriginalSynchronousComputeCreation(
         const std::shared_ptr<const rhi::OriginalSingleEntryPipelineInput>& input,
         const std::shared_ptr<rhi::PipelineLayout>& layout,
         const rhi::ComputePipelineDesc& authored,
-        const rhi::OriginalSynchronousComputeCreationContract::Budget& budget,
+        const rhi::OriginalSynchronousComputeCreationBudget& budget,
         const std::shared_ptr<core::CpuMemoryQuota>& ownerQuota,
-        const std::shared_ptr<core::CpuMemoryQuota>& nativeQuota,
-        const char*& diagnostic) override
+        const std::shared_ptr<core::CpuMemoryQuota>& nativeQuota) override
     {
+        using CreationResult =
+            rhi::Result<std::shared_ptr<const rhi::OriginalComputePipelineCreation>>;
+        const char* diagnostic = nullptr;
         diagnostic = rhi::OriginalSynchronousComputeCreationContract::validateBudget(budget);
         if (diagnostic)
-            return {};
+            return CreationResult::failure(diagnostic);
         if (!nativeQuota || nativeQuota->limitBytes() != budget.maxCpuNativeBytes) {
             diagnostic = "RHI-SYNC-COMPUTE-CREATION-QUOTA";
-            return {};
+            return CreationResult::failure(diagnostic);
         }
         if (!creationRuntimeAdmitted()) {
             diagnostic = "RHI-SYNC-COMPUTE-CREATION-DEVICE";
-            return {};
+            return CreationResult::failure(diagnostic);
         }
         try {
             core::CpuMemoryQuotaScope scope(nativeQuota);
-            const auto lowering =
-                rhi::semantics::lowerComputePipelineState(desc_.capabilityContract, authored);
+            const auto lowering = rhi::semantics::lowerComputePipelineState(
+                desc_.capabilityContract, ::arp::rhi::buildComputePipelineLoweringInput(authored));
             if (!lowering.success) {
                 diagnostic = "RHI-SYNC-COMPUTE-CREATION-STATE-LOWERING";
-                return {};
+                return CreationResult::failure(diagnostic);
             }
             auto reservation = directObjectBudget_->reserve(
                 rhi::semantics::DirectObjectBudgetKind::ComputePipeline);
             if (!reservation.success) {
                 diagnostic = "RHI-SYNC-COMPUTE-CREATION-DIRECT-BUDGET";
-                return {};
+                return CreationResult::failure(diagnostic);
             }
             return MetalOriginalArtifactComputeCreation::create(*this,
                 desc_.capabilityContract,
@@ -2004,48 +2035,49 @@ public:
                 budget,
                 ownerQuota,
                 nativeQuota,
-                std::move(reservation.lease),
-                diagnostic);
+                std::move(reservation.lease));
         } catch (const std::bad_alloc&) {
             diagnostic = "RHI-SYNC-COMPUTE-CREATION-ALLOCATION";
-            return {};
+            return CreationResult::failure(diagnostic);
         }
     }
 
-    std::shared_ptr<const rhi::OriginalGraphicsPipelineCreation>
-    createOriginalSynchronousGraphicsCreation(
+    rhi::Result<std::shared_ptr<const rhi::OriginalGraphicsPipelineCreation>>
+    executeOriginalSynchronousGraphicsCreation(
         const std::shared_ptr<const rhi::OriginalGraphicsPipelineInput>& input,
         const std::shared_ptr<rhi::PipelineLayout>& layout,
         const rhi::RenderPipelineDesc& authored,
-        const rhi::OriginalSynchronousGraphicsCreationContract::Budget& budget,
+        const rhi::OriginalSynchronousGraphicsCreationBudget& budget,
         const std::shared_ptr<core::CpuMemoryQuota>& ownerQuota,
-        const std::shared_ptr<core::CpuMemoryQuota>& nativeQuota,
-        const char*& diagnostic) override
+        const std::shared_ptr<core::CpuMemoryQuota>& nativeQuota) override
     {
+        using CreationResult =
+            rhi::Result<std::shared_ptr<const rhi::OriginalGraphicsPipelineCreation>>;
+        const char* diagnostic = nullptr;
         diagnostic = rhi::OriginalSynchronousGraphicsCreationContract::validateBudget(budget);
         if (diagnostic)
-            return {};
+            return CreationResult::failure(diagnostic);
         if (!nativeQuota || nativeQuota->limitBytes() != budget.maxCpuNativeBytes) {
             diagnostic = "RHI-SYNC-GRAPHICS-CREATION-QUOTA";
-            return {};
+            return CreationResult::failure(diagnostic);
         }
         if (!creationRuntimeAdmitted()) {
             diagnostic = "RHI-SYNC-GRAPHICS-CREATION-DEVICE";
-            return {};
+            return CreationResult::failure(diagnostic);
         }
         try {
             core::CpuMemoryQuotaScope scope(nativeQuota);
-            const auto lowering =
-                rhi::semantics::lowerRenderPipelineState(desc_.capabilityContract, authored);
+            const auto lowering = rhi::semantics::lowerRenderPipelineState(
+                desc_.capabilityContract, ::arp::rhi::buildRenderPipelineLoweringInput(authored));
             if (!lowering.success) {
                 diagnostic = "RHI-SYNC-GRAPHICS-CREATION-STATE-LOWERING";
-                return {};
+                return CreationResult::failure(diagnostic);
             }
             auto reservation = directObjectBudget_->reserve(
                 rhi::semantics::DirectObjectBudgetKind::RenderPipeline);
             if (!reservation.success) {
                 diagnostic = "RHI-SYNC-GRAPHICS-CREATION-DIRECT-BUDGET";
-                return {};
+                return CreationResult::failure(diagnostic);
             }
             return MetalOriginalArtifactGraphicsCreation::create(*this,
                 desc_.capabilityContract,
@@ -2055,22 +2087,25 @@ public:
                 budget,
                 ownerQuota,
                 nativeQuota,
-                std::move(reservation.lease),
-                diagnostic);
+                std::move(reservation.lease));
         } catch (const std::bad_alloc&) {
             diagnostic = "RHI-SYNC-GRAPHICS-CREATION-ALLOCATION";
-            return {};
+            return CreationResult::failure(diagnostic);
         }
     }
 
-    core::UniquePtr<rhi::RenderPipeline> createAcceptedOriginalGraphicsPipeline(
+    rhi::Result<core::UniquePtr<rhi::RenderPipeline>> createAcceptedOriginalGraphicsPipeline(
         const rhi::RenderPipelineDesc& definition,
         const std::shared_ptr<const rhi::OriginalGraphicsPipelineCreation>& creation,
-        const std::shared_ptr<core::CpuMemoryQuota>& quota,
-        const char*& diagnostic) override
+        const std::shared_ptr<core::CpuMemoryQuota>& quota) override
     {
-        return MetalAcceptedOriginalGraphicsPipelineFactory::create(
+        using CandidateResult = rhi::Result<core::UniquePtr<rhi::RenderPipeline>>;
+        const char* diagnostic = nullptr;
+        auto candidate = MetalAcceptedOriginalGraphicsPipelineFactory::create(
             *this, desc_.capabilityContract, definition, creation, quota, diagnostic);
+        return candidate ? CandidateResult::success(std::move(candidate))
+                         : CandidateResult::failure(
+                               diagnostic ? diagnostic : "RHI-ORIGINAL-PIPELINE-FACTORY-FAILED");
     }
 
     const char* validateOriginalNativeLossPipeline(
@@ -2079,14 +2114,18 @@ public:
         return MetalAcceptedOriginalGraphicsPipelineFactory::validate(*this, pipeline);
     }
 
-    core::UniquePtr<rhi::ComputePipeline> createAcceptedOriginalComputePipeline(
+    rhi::Result<core::UniquePtr<rhi::ComputePipeline>> createAcceptedOriginalComputePipeline(
         const rhi::ComputePipelineDesc& definition,
         const std::shared_ptr<const rhi::OriginalComputePipelineCreation>& creation,
-        const std::shared_ptr<core::CpuMemoryQuota>& quota,
-        const char*& diagnostic) override
+        const std::shared_ptr<core::CpuMemoryQuota>& quota) override
     {
-        return MetalAcceptedOriginalComputePipelineFactory::create(
+        using CandidateResult = rhi::Result<core::UniquePtr<rhi::ComputePipeline>>;
+        const char* diagnostic = nullptr;
+        auto candidate = MetalAcceptedOriginalComputePipelineFactory::create(
             *this, desc_.capabilityContract, definition, creation, quota, diagnostic);
+        return candidate ? CandidateResult::success(std::move(candidate))
+                         : CandidateResult::failure(
+                               diagnostic ? diagnostic : "RHI-ORIGINAL-PIPELINE-FACTORY-FAILED");
     }
 
     const char* validateOriginalNativeLossPipeline(
@@ -2095,57 +2134,59 @@ public:
         return MetalAcceptedOriginalComputePipelineFactory::validate(*this, pipeline);
     }
 
-    arp::core::UniquePtr<rhi::ComputePipeline> createComputePipeline(
-        const rhi::ComputePipelineDesc& pipelineDesc) override
+    ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::ComputePipeline>>
+    executeComputePipelineCreation(const rhi::ComputePipelineDesc& pipelineDesc) override
     {
-        if (!creationRuntimeAdmitted())
-            return nullptr;
+        using Output = ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::ComputePipeline>>;
+        if (hostDiagnostic_
+            == describeMetalRhiNativeRuntimeBoundary().runtimeAvailableOnThisPlatform)
+            return Output::failure("RHI-METAL-NATIVE-DEVICE-UNAVAILABLE");
 
         // Capability lowering gate: run the L2 compute lowering decision
         // (which includes validateComputePipelineState) before delegating to
         // the backend pipeline builder.
-        const auto decision =
-            rhi::semantics::lowerComputePipelineState(desc_.capabilityContract, pipelineDesc);
+        const auto decision = rhi::semantics::lowerComputePipelineState(
+            desc_.capabilityContract, ::arp::rhi::buildComputePipelineLoweringInput(pipelineDesc));
         if (!decision.success) {
-            rhi::RhiErrorHandler::get().report(
-                rhi::RhiSeverity::Error, decision.diagnostics.c_str());
-            return nullptr;
+            return Output::failure(decision.diagnostics.c_str());
         }
         auto reservation =
             directObjectBudget_->reserve(rhi::semantics::DirectObjectBudgetKind::ComputePipeline);
         if (!reservation.success)
-            return nullptr;
-        auto pipeline = createMetalRhiComputePipeline(pipelineDesc,
+            return Output::failure("RHI-METAL-COMPUTE-PIPELINE-CREATION-FAILED");
+        return createMetalRhiComputePipeline(pipelineDesc,
             desc_.capabilityContract,
             directObjectTelemetry_,
             std::move(reservation.lease));
-        const auto runtime = describeMetalRhiNativeRuntimeBoundary();
-        if (runtime.runtimeAvailableOnThisPlatform
-            && (!pipeline || !inspectMetalRhiPipelinePayload(*pipeline).nativeRuntimeBacked)) {
-            return nullptr;
-        }
-        return pipeline;
     }
 
-    arp::core::UniquePtr<rhi::DescriptorArena> createDescriptorArena(
-        const rhi::DescriptorArenaDesc& arenaDesc) override
+    ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::DescriptorArena>>
+    executeDescriptorArenaCreation(const rhi::DescriptorArenaDesc& arenaDesc) override
     {
-        if (!creationRuntimeAdmitted())
-            return nullptr;
+        using Output = ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::DescriptorArena>>;
+        if (hostDiagnostic_
+            == describeMetalRhiNativeRuntimeBoundary().runtimeAvailableOnThisPlatform)
+            return Output::failure("RHI-METAL-NATIVE-DEVICE-UNAVAILABLE");
 
         auto reservation = directObjectBudget_->reserve(
             rhi::semantics::DirectObjectBudgetKind::DescriptorArena, arenaDesc.maxDescriptors);
         if (!reservation.success)
-            return nullptr;
-        return createMetalRhiDescriptorArena(
-            arenaDesc, registry_, directObjectTelemetry_, std::move(reservation.lease));
+            return Output::failure("RHI-METAL-DESCRIPTOR-ARENA-CREATION-FAILED");
+        {
+            auto candidate = createMetalRhiDescriptorArena(
+                arenaDesc, registry_, directObjectTelemetry_, std::move(reservation.lease));
+            return candidate ? Output::success(std::move(candidate))
+                             : Output::failure("RHI-METAL-DESCRIPTOR-ARENA-CREATION-FAILED");
+        }
     }
 
-    arp::core::UniquePtr<rhi::CommandEncoder> createCommandEncoder(
-        const rhi::CommandEncoderDesc& commandDesc) override
+    ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::CommandEncoder>>
+    executeCommandEncoderCreation(const rhi::CommandEncoderDesc& commandDesc) override
     {
-        if (!creationRuntimeAdmitted())
-            return nullptr;
+        using Output = ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::CommandEncoder>>;
+        if (hostDiagnostic_
+            == describeMetalRhiNativeRuntimeBoundary().runtimeAvailableOnThisPlatform)
+            return Output::failure("RHI-METAL-NATIVE-DEVICE-UNAVAILABLE");
 
         return createMetalRhiCommandEncoder(commandDesc,
             desc_.capabilityContract,
@@ -2155,93 +2196,144 @@ public:
             &bindless_);
     }
 
-    arp::core::UniquePtr<rhi::SecondaryCommandEncoder> createSecondaryCommandEncoder(
-        const rhi::SecondaryCommandEncoderDesc& desc) override
+    ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::SecondaryCommandEncoder>>
+    executeSecondaryCommandEncoderCreation(const rhi::SecondaryCommandEncoderDesc& desc) override
     {
-        if (!creationRuntimeAdmitted())
-            return nullptr;
+        using Output =
+            ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::SecondaryCommandEncoder>>;
+        if (hostDiagnostic_
+            == describeMetalRhiNativeRuntimeBoundary().runtimeAvailableOnThisPlatform)
+            return Output::failure("RHI-METAL-NATIVE-DEVICE-UNAVAILABLE");
 
-        return createMetalRhiSecondaryCommandEncoder(desc, desc_.capabilityContract);
+        {
+            auto candidate = createMetalRhiSecondaryCommandEncoder(desc, desc_.capabilityContract);
+            return candidate
+                ? Output::success(std::move(candidate))
+                : Output::failure("RHI-METAL-SECONDARY-COMMAND-ENCODER-CREATION-FAILED");
+        }
     }
 
-    arp::core::UniquePtr<rhi::RenderBundleEncoder> createRenderBundleEncoder(
-        const rhi::RenderBundleDesc& desc) override
+    ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::RenderBundleEncoder>>
+    executeRenderBundleEncoderCreation(const rhi::RenderBundleDesc& desc) override
     {
-        if (!creationRuntimeAdmitted())
-            return nullptr;
+        using Output = ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::RenderBundleEncoder>>;
+        if (hostDiagnostic_
+            == describeMetalRhiNativeRuntimeBoundary().runtimeAvailableOnThisPlatform)
+            return Output::failure("RHI-METAL-NATIVE-DEVICE-UNAVAILABLE");
 
-        return createMetalRhiRenderBundleEncoder(desc, desc_.capabilityContract);
+        {
+            auto candidate = createMetalRhiRenderBundleEncoder(desc, desc_.capabilityContract);
+            return candidate ? Output::success(std::move(candidate))
+                             : Output::failure("RHI-METAL-RENDER-BUNDLE-ENCODER-CREATION-FAILED");
+        }
     }
 
-    arp::core::UniquePtr<rhi::Swapchain> createSwapchain(
+    ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::Swapchain>> executeSwapchainCreation(
         const rhi::SwapchainDesc& swapchainDesc) override
     {
-        if (!creationRuntimeAdmitted())
-            return nullptr;
+        using Output = ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::Swapchain>>;
+        if (hostDiagnostic_
+            == describeMetalRhiNativeRuntimeBoundary().runtimeAvailableOnThisPlatform)
+            return Output::failure("RHI-METAL-NATIVE-DEVICE-UNAVAILABLE");
 
-        return createMetalRhiSwapchain(swapchainDesc, swapchainStats_, registry_);
+        {
+            auto candidate = createMetalRhiSwapchain(swapchainDesc, swapchainStats_, registry_);
+            return candidate ? Output::success(std::move(candidate))
+                             : Output::failure("RHI-METAL-SWAPCHAIN-CREATION-FAILED");
+        }
     }
 
-    arp::core::UniquePtr<rhi::GpuFence> createFence() override
+    ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::GpuFence>> executeFenceCreation() override
     {
-        if (!creationRuntimeAdmitted())
-            return nullptr;
+        using Output = ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::GpuFence>>;
+        if (hostDiagnostic_
+            == describeMetalRhiNativeRuntimeBoundary().runtimeAvailableOnThisPlatform)
+            return Output::failure("RHI-METAL-NATIVE-DEVICE-UNAVAILABLE");
 
-        return arp::core::makeUnique<MetalCompletionFence>();
+        {
+            auto candidate = arp::core::makeUnique<MetalCompletionFence>();
+            return candidate ? Output::success(std::move(candidate))
+                             : Output::failure("RHI-METAL-FENCE-CREATION-FAILED");
+        }
     }
 
-    rhi::ResourceBarrierResult prepareTextureForPoolReuse(rhi::GpuTexture& texture) override
+private:
+    rhi::Status executeTexturePoolReuse(rhi::GpuTexture& texture) override
     {
+        if (!metalRhiResourceRegistryMatches(texture, registry_))
+            return rhi::Status::failure("RHI-POOL-REUSE-TEXTURE-BACKEND-MISMATCH");
+        if (const auto* diagnostic = poolReuseStateDiagnostic(texture))
+            return rhi::Status::failure(diagnostic);
         return prepareMetalRhiTextureForPoolReuse(texture);
     }
 
-    rhi::ResourceBarrierResult prepareBufferForPoolReuse(rhi::GpuBuffer& buffer) override
+    rhi::Status executeBufferPoolReuse(rhi::GpuBuffer& buffer) override
     {
+        if (!metalRhiResourceRegistryMatches(buffer, registry_))
+            return rhi::Status::failure("RHI-POOL-REUSE-BUFFER-BACKEND-MISMATCH");
+        if (const auto* diagnostic = poolReuseStateDiagnostic(buffer))
+            return rhi::Status::failure(diagnostic);
         return prepareMetalRhiBufferForPoolReuse(buffer);
     }
 
-    arp::core::UniquePtr<rhi::GpuSemaphore> createSemaphore() override
+public:
+    ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::GpuSemaphore>>
+    executeSemaphoreCreation() override
     {
-        if (!creationRuntimeAdmitted())
-            return nullptr;
+        using Output = ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::GpuSemaphore>>;
+        if (hostDiagnostic_
+            == describeMetalRhiNativeRuntimeBoundary().runtimeAvailableOnThisPlatform)
+            return Output::failure("RHI-METAL-NATIVE-DEVICE-UNAVAILABLE");
 
         if (!rhi::semantics::hasExecutableNativeFeature(desc_.capabilityContract,
                 rhi::semantics::NativeBackendFeature::TimelineSynchronization)
             || !rhi::semantics::hasExecutableNativeFeature(
                 desc_.capabilityContract, rhi::semantics::NativeBackendFeature::NativeSync)
             || !metalRhiNativeTimelineSynchronizationAvailable()) {
-            return nullptr;
+            return Output::failure("RHI-METAL-SEMAPHORE-CREATION-FAILED");
         }
         auto payload = createMetalRhiNativeSharedEventPayload("MetalBinarySemaphore");
-        return payload && payload->nativeRuntimeBacked
-            ? arp::core::makeUnique<MetalRhiBinarySemaphore>(std::move(payload))
-            : nullptr;
+        {
+            auto candidate = payload && payload->nativeRuntimeBacked
+                ? arp::core::makeUnique<MetalRhiBinarySemaphore>(std::move(payload))
+                : nullptr;
+            return candidate ? Output::success(std::move(candidate))
+                             : Output::failure("RHI-METAL-SEMAPHORE-CREATION-FAILED");
+        }
     }
 
-    arp::core::UniquePtr<rhi::GpuTimelineSemaphore> createTimelineSemaphore(
-        uint64_t initialValue = 0) override
+    ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::GpuTimelineSemaphore>>
+    executeTimelineSemaphoreCreation(uint64_t initialValue = 0) override
     {
-        if (!creationRuntimeAdmitted())
-            return nullptr;
+        using Output = ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::GpuTimelineSemaphore>>;
+        if (hostDiagnostic_
+            == describeMetalRhiNativeRuntimeBoundary().runtimeAvailableOnThisPlatform)
+            return Output::failure("RHI-METAL-NATIVE-DEVICE-UNAVAILABLE");
 
         if (!rhi::semantics::hasExecutableNativeFeature(desc_.capabilityContract,
                 rhi::semantics::NativeBackendFeature::TimelineSynchronization)
             || !rhi::semantics::hasExecutableNativeFeature(
                 desc_.capabilityContract, rhi::semantics::NativeBackendFeature::NativeSync)
             || !metalRhiNativeTimelineSynchronizationAvailable()) {
-            return nullptr;
+            return Output::failure("RHI-METAL-TIMELINE-SEMAPHORE-CREATION-FAILED");
         }
         auto payload = createMetalRhiNativeSharedEventPayload("MetalTimelineSemaphore");
-        return payload && payload->nativeRuntimeBacked
-            ? arp::core::makeUnique<MetalRhiTimelineSemaphore>(std::move(payload), initialValue)
-            : nullptr;
+        {
+            auto candidate = payload && payload->nativeRuntimeBacked
+                ? arp::core::makeUnique<MetalRhiTimelineSemaphore>(std::move(payload), initialValue)
+                : nullptr;
+            return candidate ? Output::success(std::move(candidate))
+                             : Output::failure("RHI-METAL-TIMELINE-SEMAPHORE-CREATION-FAILED");
+        }
     }
 
-    arp::core::UniquePtr<rhi::QueryPool> createQueryPool(const rhi::QueryPoolDesc& desc) override
+    rhi::Result<core::UniquePtr<rhi::QueryPool>> executeQueryPoolCreation(
+        const rhi::QueryPoolDesc& desc) override
     {
-        if (!creationRuntimeAdmitted())
-            return nullptr;
-
+        if (hostDiagnostic_
+            == describeMetalRhiNativeRuntimeBoundary().runtimeAvailableOnThisPlatform)
+            return rhi::Result<core::UniquePtr<rhi::QueryPool>>::failure(
+                "RHI-METAL-NATIVE-DEVICE-UNAVAILABLE");
         return createMetalRhiQueryPool(desc, desc_.capabilityContract);
     }
 
@@ -2325,40 +2417,42 @@ private:
             : "RHI-METAL-RESULT-LOSS-SET-SOURCE";
     }
 
-    std::shared_ptr<rhi::OriginalComputeDispatchValidation>
+    rhi::Result<std::shared_ptr<rhi::OriginalComputeDispatchValidation>>
     prepareOriginalComputeDispatchValidationPayload(
         const rhi::ComputeDispatchValidationRequest& request,
         const rhi::ComputeDispatchValidationSessionBudget& budget,
-        rhi::ComputeDispatchValidationSessionQuotas quotas,
-        const char*& diagnostic) override
+        rhi::ComputeDispatchValidationSessionQuotas quotas) override
     {
-        return MetalDispatchValidationSession::prepareL2(
-            *this, request, budget, std::move(quotas), diagnostic);
+        return MetalDispatchValidationSession::prepareL2(*this, request, budget, std::move(quotas));
     }
 
-    std::shared_ptr<rhi::OriginalDeviceNativeLossBinding> bindOriginalDeviceNativeResultLoss(
-        const rhi::OriginalDeviceLifetime::NativeLossReceiver& receiver,
+    rhi::Result<std::shared_ptr<rhi::OriginalDeviceNativeLossBinding>>
+    bindOriginalDeviceNativeResultLoss(const rhi::OriginalDeviceNativeLossReceiver& receiver,
         const rhi::OriginalDeviceNativeResultLossBudget& budget,
-        std::shared_ptr<core::CpuMemoryQuota> quota,
-        const char*& diagnostic) override
+        std::shared_ptr<core::CpuMemoryQuota> quota) override
     {
-        return MetalOriginalDeviceNativeResultLoss::prepare(
-            sharedMetalRhiOriginalResultLossSource(),
-            receiver,
-            budget,
-            std::move(quota),
-            diagnostic);
+        using Output = rhi::Result<std::shared_ptr<rhi::OriginalDeviceNativeLossBinding>>;
+        const char* diagnostic = nullptr;
+        auto binding = MetalOriginalDeviceNativeResultLoss::prepare(
+            nativeResultLossSource_, receiver, budget, std::move(quota), diagnostic);
+        if (!binding)
+            return Output::failure(
+                diagnostic ? diagnostic : "RHI-ORIGINAL-DEVICE-LOSS-PAYLOAD-MISSING");
+        return Output::success(std::move(binding));
     }
 
     rhi::GpuResourceId nextResourceId() { return rhi::allocateGpuResourceId(); }
+
+    bool backendDeviceLost() const noexcept override
+    {
+        return nativeResultLossSource_ && nativeResultLossSource_->lost();
+    }
 
     bool creationRuntimeAdmitted() const
     {
         if (hostDiagnostic_
             != describeMetalRhiNativeRuntimeBoundary().runtimeAvailableOnThisPlatform)
             return true;
-        rhi::RhiErrorHandler::get().report(
-            rhi::RhiSeverity::Error, "RHI-METAL-NATIVE-DEVICE-UNAVAILABLE");
         return false;
     }
 
@@ -2366,7 +2460,7 @@ private:
     const std::thread::id submissionOwner_ = std::this_thread::get_id();
     std::shared_ptr<MetalOriginalSubmissionDomain> submissionDomain_;
     const bool hostDiagnostic_;
-    std::pmr::string lastMemoryHeapCreationDiagnostic_;
+    const std::shared_ptr<MetalOriginalDeviceNativeResultLossSource> nativeResultLossSource_;
     MetalRhiAllocator allocator_;
     MetalRhiStagingUploadPool stagingUploadPool_;
     std::shared_ptr<MetalRhiNativeQueueStats> queueStats_ = createMetalRhiNativeQueueStats();
@@ -2429,7 +2523,9 @@ MetalRhiDeviceReport describeMetalRhiDevice(const MetalRhiDeviceDesc& desc)
     report.backend = rhi::Backend::Metal;
     if (desc.enableBindlessComputeImages
         && (!desc.enableBindlessCompute || !desc.enableArgumentBuffers)) {
-        report.diagnostics = "RHI-METAL-BINDLESS-COMPUTE-IMAGES-BASE-OPT-IN-REQUIRED";
+        report.creationStatus =
+            rhi::Status::failure("RHI-METAL-BINDLESS-COMPUTE-IMAGES-BASE-OPT-IN-REQUIRED");
+        report.diagnostics = report.creationStatus.diagnosticId();
         return report;
     }
     const auto nativeFeatures = probeMetalRhiNativeFeatures();
@@ -2533,42 +2629,55 @@ MetalRhiDeviceReport describeMetalRhiDevice(const MetalRhiDeviceDesc& desc)
 
     if (!desc.capabilityContract.queriedFromNativeDevice
         || !desc.capabilityContract.queriedExtendedFeatures) {
-        report.diagnostics = "Metal RHI device requires a queried native capability contract";
+        report.creationStatus =
+            rhi::Status::failure("Metal RHI device requires a queried native capability contract");
+        report.diagnostics = report.creationStatus.diagnosticId();
         return report;
     }
     if (nativeRuntime.runtimeAvailableOnThisPlatform) {
         std::pmr::string capabilityDiagnostics;
         if (!metalCapabilityContractMatchesProbe(
                 desc.capabilityContract, nativeFeatures, capabilityDiagnostics)) {
+            report.creationStatus = rhi::Status::failure(capabilityDiagnostics);
             report.diagnostics = capabilityDiagnostics;
             return report;
         }
     }
     if (!desc.enablePushConstantSetBytes) {
-        report.diagnostics =
-            "Metal RHI device requires the executable setBytes push-constant lowering";
+        report.creationStatus = rhi::Status::failure(
+            "Metal RHI device requires the executable setBytes push-constant lowering");
+        report.diagnostics = report.creationStatus.diagnosticId();
         return report;
     }
     if (!rhi::semantics::hasExecutableNativeFeature(
             desc.capabilityContract, rhi::semantics::NativeBackendFeature::TileMemoryHints)
         || !desc.enableMemorylessTransientTextures) {
-        report.diagnostics = "Metal RHI device requires memoryless transient texture support";
+        report.creationStatus =
+            rhi::Status::failure("Metal RHI device requires memoryless transient texture support");
+        report.diagnostics = report.creationStatus.diagnosticId();
         return report;
     }
     if (!desc.enableDrawableLifecycleGuards) {
-        report.diagnostics = "Metal RHI device requires drawable lifecycle guards";
+        report.creationStatus =
+            rhi::Status::failure("Metal RHI device requires drawable lifecycle guards");
+        report.diagnostics = report.creationStatus.diagnosticId();
         return report;
     }
     if (desc.allowBlockingDrawableAcquire) {
-        report.diagnostics = "Metal RHI device must use bounded drawable synchronization";
+        report.creationStatus =
+            rhi::Status::failure("Metal RHI device must use bounded drawable synchronization");
+        report.diagnostics = report.creationStatus.diagnosticId();
         return report;
     }
     if (desc.uploadStagingPageSizeBytes == 0u || desc.uploadStagingMaxPageCount == 0u) {
-        report.diagnostics = "Metal RHI device requires a bounded upload staging pool budget";
+        report.creationStatus =
+            rhi::Status::failure("Metal RHI device requires a bounded upload staging pool budget");
+        report.diagnostics = report.creationStatus.diagnosticId();
         return report;
     }
     if (desc.directObjectBudget.configured() && !desc.directObjectBudget.valid()) {
-        report.diagnostics = "RHI-DIRECT-OBJECT-BUDGET-INVALID";
+        report.creationStatus = rhi::Status::failure("RHI-DIRECT-OBJECT-BUDGET-INVALID");
+        report.diagnostics = report.creationStatus.diagnosticId();
         return report;
     }
 
@@ -2580,6 +2689,7 @@ MetalRhiDeviceReport describeMetalRhiDevice(const MetalRhiDeviceDesc& desc)
         desc.allowPerDrawPipelineCreation,
         desc.allowPerFrameShaderCompilation);
     if (!invariants.success) {
+        report.creationStatus = invariants.creationStatus;
         report.diagnostics = invariants.diagnostics;
         return report;
     }
@@ -2651,35 +2761,41 @@ MetalRhiDrawableLifecycleReport describeMetalRhiDrawableLifecycle(
     return report;
 }
 
-arp::core::UniquePtr<rhi::GpuDevice> createMetalRhiDevice(const MetalRhiDeviceDesc& desc)
+rhi::Result<arp::core::UniquePtr<rhi::GpuDevice>> createMetalRhiDevice(
+    const MetalRhiDeviceDesc& desc)
 {
+    using Output = rhi::Result<arp::core::UniquePtr<rhi::GpuDevice>>;
     if (!describeMetalRhiNativeRuntimeBoundary().runtimeAvailableOnThisPlatform) {
-        rhi::RhiErrorHandler::get().report(
-            rhi::RhiSeverity::Error, "RHI-METAL-NATIVE-DEVICE-UNAVAILABLE");
-        return nullptr;
+        return Output::failure("RHI-METAL-NATIVE-DEVICE-UNAVAILABLE");
     }
-    if (!describeMetalRhiDevice(desc).success) {
-        return nullptr;
+    try {
+        const auto report = describeMetalRhiDevice(desc);
+        if (!report.creationStatus)
+            return Output::failure(report.creationStatus);
+        return Output::success(arp::core::makeUnique<MetalRhiDevice>(desc));
+    } catch (const std::bad_alloc&) {
+        return Output::failure("RHI-DEVICE-CREATION-ALLOCATION");
     }
-    return arp::core::makeUnique<MetalRhiDevice>(desc);
 }
 
-arp::core::UniquePtr<rhi::GpuDevice> createMetalRhiHostDiagnosticDevice(
+rhi::Result<arp::core::UniquePtr<rhi::GpuDevice>> createMetalRhiHostDiagnosticDevice(
     const MetalRhiDeviceDesc& desc, std::uint32_t contractVersion)
 {
+    using Output = rhi::Result<arp::core::UniquePtr<rhi::GpuDevice>>;
     if (contractVersion != 1u) {
-        rhi::RhiErrorHandler::get().report(
-            rhi::RhiSeverity::Error, "RHI-HOST-DIAGNOSTIC-DEVICE-VERSION");
-        return nullptr;
+        return Output::failure("RHI-HOST-DIAGNOSTIC-DEVICE-VERSION");
     }
     if (describeMetalRhiNativeRuntimeBoundary().runtimeAvailableOnThisPlatform) {
-        rhi::RhiErrorHandler::get().report(
-            rhi::RhiSeverity::Error, "RHI-HOST-DIAGNOSTIC-DEVICE-NATIVE-RUNTIME");
-        return nullptr;
+        return Output::failure("RHI-HOST-DIAGNOSTIC-DEVICE-NATIVE-RUNTIME");
     }
-    if (!describeMetalRhiDevice(desc).success)
-        return nullptr;
-    return arp::core::makeUnique<MetalRhiDevice>(desc, true);
+    try {
+        const auto report = describeMetalRhiDevice(desc);
+        if (!report.creationStatus)
+            return Output::failure(report.creationStatus);
+        return Output::success(arp::core::makeUnique<MetalRhiDevice>(desc, true));
+    } catch (const std::bad_alloc&) {
+        return Output::failure("RHI-DEVICE-CREATION-ALLOCATION");
+    }
 }
 
 MetalRhiNativeQueueStats inspectMetalRhiNativeQueueStats(const rhi::GpuQueue& queue)

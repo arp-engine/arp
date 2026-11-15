@@ -9,3 +9,5 @@ tests/fixtures/webgpu_rhi.slang text eol=lf
 tests/fixtures/original_general_readonly_shader_resources.slang text eol=lf
 tests/fixtures/original_general_graphics_shader_resources.slang text eol=lf
 tests/fixtures/original_general_graphics_readonly_shader_resources.slang text eol=lf
+tests/fixtures/conformance_storage_mrt.slang text eol=lf
+tests/fixtures/conformance_storage_fill.slang text eol=lf

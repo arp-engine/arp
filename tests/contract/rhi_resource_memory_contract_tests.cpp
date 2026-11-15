@@ -18,7 +18,7 @@ int main()
     vertexBufferDesc.usage = ResourceUsage::VertexBuffer | ResourceUsage::CopyDst;
     vertexBufferDesc.memory = MemoryUsage::GpuOnly;
 
-    auto vertexBuffer = device->createBuffer(vertexBufferDesc);
+    auto vertexBuffer = device->createBuffer(vertexBufferDesc).takeValue();
     assert(vertexBuffer);
     assert(vertexBuffer->id().isValid());
     assert(vertexBuffer->desc().sizeBytes == 4096u);
@@ -39,7 +39,7 @@ int main()
     colorDesc.usage = TextureUsage::RenderAttachment | TextureUsage::Sampled;
     colorDesc.memory = MemoryUsage::GpuOnly;
 
-    auto colorTexture = device->createTexture(colorDesc);
+    auto colorTexture = device->createTexture(colorDesc).takeValue();
     assert(colorTexture);
     assert(colorTexture->id().isValid());
     assert(colorTexture->desc().extent.width == 64u);
@@ -55,7 +55,7 @@ int main()
     layout.bindings.push_back({0, DescriptorType::UniformBuffer, ShaderStage::Vertex});
     layout.bindings.push_back({1, DescriptorType::SampledTexture, ShaderStage::Fragment});
 
-    auto arena = device->createDescriptorArena({"FrameArena", 2, 4});
+    auto arena = device->createDescriptorArena({"FrameArena", 2, 4}).takeValue();
     assert(arena);
 
     const auto firstSet = arena->allocateSet(layout);
@@ -74,13 +74,15 @@ int main()
 
     auto accountingDevice = createNullDevice();
     assert(accountingDevice);
-    auto maxSizeBuffer = accountingDevice->createBuffer({
-        "MaxSizeBuffer",
-        0xffffffffffffffffull,
-        ResourceUsage::UniformBuffer,
-        MemoryUsage::CpuToGpu,
-        ResourceState::Undefined,
-    });
+    auto maxSizeBuffer = accountingDevice
+                             ->createBuffer({
+                                 "MaxSizeBuffer",
+                                 0xffffffffffffffffull,
+                                 ResourceUsage::UniformBuffer,
+                                 MemoryUsage::CpuToGpu,
+                                 ResourceState::Undefined,
+                             })
+                             .takeValue();
     assert(maxSizeBuffer);
     assert(accountingDevice->memoryStats().allocatedBytes == 0xffffffffffffffffull);
     assert(accountingDevice->memoryStats().liveResourceCount == 1u);

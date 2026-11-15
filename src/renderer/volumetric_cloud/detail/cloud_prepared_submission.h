@@ -25,7 +25,7 @@ public:
 
     const char* validateSubmission(render_graph::PassSubmissionToken) const noexcept override;
     void onSubmitted(render_graph::PassSubmissionToken,
-        const std::shared_ptr<const rhi::GpuFence>&) noexcept override;
+        const std::shared_ptr<const rhi::GpuCompletion>&) noexcept override;
 
 private:
     bool matches(render_graph::PassSubmissionToken) const noexcept;

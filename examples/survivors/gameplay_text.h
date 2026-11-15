@@ -2,7 +2,7 @@
 
 #include "2d/physics_components.h"
 #include "2d/scene_component_factory.h"
-#include "scriptvm/aot/aot_v5.h"
+#include "script/aot/aot_v5.h"
 
 namespace arp::survivors {
 
@@ -33,7 +33,7 @@ struct GameConfig {
     std::uint32_t baseOrbitBlades = 0, maxOrbitBlades = 0, pulseRadiusPercentPerLevel = 0,
                   maxPulseRadiusPercent = 0;
     float projectileSpreadDegrees = 0, projectileHomingDelay = 0;
-    scriptvm::AotExecutionBudgetV5 executionBudget;
+    script::AotExecutionBudgetV5 executionBudget;
     physics2d::WorldConfig physics;
     scene2d::Scene2DComponentBudget componentBudget;
     std::uint32_t maxSceneObjects = 0, maxSceneComponents = 0, maxScriptInstances = 0;

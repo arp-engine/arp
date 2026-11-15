@@ -1,5 +1,7 @@
 #include "hud_content.h"
 
+#include "ui/draw_plan_lowerer.h"
+
 #include <algorithm>
 #include <cstdio>
 
@@ -220,7 +222,7 @@ renderer::RendererResult HudContent::buildCommands()
     lowering.extent = extent_;
     lowering.styleColors = styleColors_;
     lowering.styleFonts = styleFonts_;
-    const auto lowered = renderer::ui::UiDrawPlanLowerer().lower(plan.plan(), lowering);
+    const auto lowered = ui::DrawPlanLowerer().lower(plan.plan(), lowering);
     if (!lowered.ok())
         return {false, lowered.diagnostics()};
     drawCommands_ = lowered.commands();

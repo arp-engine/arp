@@ -1,7 +1,11 @@
 #pragma once
 #include "rhi/backends/webgpu/webgpu_native_payloads.h"
-#include "rhi/frontend/pipeline_creation_validation.h"
-#include "rhi/semantics/original_artifact_graphics_creation_lowering.h"
+#include "rhi/frontend/pipeline/pipeline_creation_authority.h"
+#include "rhi/frontend/pipeline/pipeline_creation_validation.h"
+#include "rhi/frontend/pipeline/pipeline_graphics_input.h"
+#include "rhi/frontend/pipeline/pipeline_state_copy.h"
+#include "rhi/semantics/pipeline_creation_lowering.h"
+#include "rhi/semantics/webgpu_error_scope.h"
 #if !defined(__EMSCRIPTEN__) || defined(WGPU_POP_ERROR_SCOPE_CALLBACK_INFO_INIT)
 #include "rhi/backends/webgpu/webgpu_pipeline_preparation.h"
 #include "webgpu_error_scope_handoff_fixture.h"
@@ -22,7 +26,7 @@ class OriginalArtifactGraphicsCreationFixture final {
     using Promises = WebGpuErrorScopeHandoffFixture<1003u>;
 #endif
     using Input = rhi::OriginalGraphicsPipelineInput;
-    using Lowering = rhi::semantics::OriginalArtifactGraphicsCreationLowering;
+    using Lowering = rhi::semantics::OriginalArtifactCreationLowering;
     static constexpr std::uint64_t cpuBytes = 65536u;
     static constexpr std::string_view label = "original artifact asynchronous acceptance";
 
@@ -55,34 +59,45 @@ public:
 #endif
         const auto allocations = core::defaultCpuAllocator().stats().allocationCount;
         auto* previous = std::pmr::set_default_resource(std::pmr::null_memory_resource());
-        is(Contract::validateBudget({}), "RHI-GRAPHICS-CREATION-VERSION");
+        is(Contract::validateBudget(
+               {}, rhi_webgpu::WebGpuErrorScopeContract::artifactCreationRequirements()),
+            "RHI-GRAPHICS-CREATION-VERSION");
         auto b = budget();
-        assert(!Contract::validateBudget(b));
+        assert(!Contract::validateBudget(
+            b, rhi_webgpu::WebGpuErrorScopeContract::artifactCreationRequirements()));
         b.contractVersion = 0u;
-        assert(Contract::validateBudget(b));
+        assert(Contract::validateBudget(
+            b, rhi_webgpu::WebGpuErrorScopeContract::artifactCreationRequirements()));
         b = budget();
         b.prototypeOptIn = false;
-        is(Contract::validateBudget(b), "RHI-GRAPHICS-CREATION-OPT-IN");
+        is(Contract::validateBudget(
+               b, rhi_webgpu::WebGpuErrorScopeContract::artifactCreationRequirements()),
+            "RHI-GRAPHICS-CREATION-OPT-IN");
         b = budget();
         --b.maxCallbacks;
-        is(Contract::validateBudget(b), "RHI-GRAPHICS-CREATION-BUDGET");
+        is(Contract::validateBudget(
+               b, rhi_webgpu::WebGpuErrorScopeContract::artifactCreationRequirements()),
+            "RHI-GRAPHICS-CREATION-BUDGET");
         for (auto member : {&Budget::maxLabelBytes,
                  &Budget::maxDiagnosticBytes,
                  &Budget::maxCpuOwnerBytes,
                  &Budget::maxCpuCallbackBytes}) {
             b = budget();
             b.*member = 0u;
-            is(Contract::validateBudget(b), "RHI-GRAPHICS-CREATION-BUDGET");
+            is(Contract::validateBudget(
+                   b, rhi_webgpu::WebGpuErrorScopeContract::artifactCreationRequirements()),
+                "RHI-GRAPHICS-CREATION-BUDGET");
         }
         b = budget();
         b.native.contractVersion = 0u;
-        assert(Contract::validateBudget(b));
+        assert(Contract::validateBudget(
+            b, rhi_webgpu::WebGpuErrorScopeContract::artifactCreationRequirements()));
         const Lowering::Facts complete{true, true, true, true, true, true, true};
         for (const auto backend : std::array{rhi::Backend::Null,
                  rhi::Backend::Vulkan,
                  rhi::Backend::Metal,
                  rhi::Backend::WebGPU}) {
-            const auto d = Lowering::decide(backend, complete);
+            const auto d = Lowering::decideGraphics(backend, complete);
             assert(
                 !d.executionAvailable && d.creationEligible == (backend == rhi::Backend::WebGPU));
             assert(d.validatorOnly == (backend == rhi::Backend::Null));
@@ -101,10 +116,11 @@ public:
                  &Lowering::Facts::popScope}) {
             auto f = complete;
             f.*member = false;
-            auto d = Lowering::decide(rhi::Backend::WebGPU, f);
+            auto d = Lowering::decideGraphics(rhi::Backend::WebGPU, f);
             assert(!d.creationEligible && !d.executionAvailable && d.diagnostic);
         }
-        assert(!Lowering::decide(static_cast<rhi::Backend>(255u), complete).creationEligible);
+        assert(
+            !Lowering::decideGraphics(static_cast<rhi::Backend>(255u), complete).creationEligible);
 #if !defined(__EMSCRIPTEN__) || defined(WGPU_POP_ERROR_SCOPE_CALLBACK_INFO_INIT)
         is(Owner::initialize({}), "RHI-GRAPHICS-CREATION-OWNER");
         is(Owner::validateReadyOriginal({}), "RHI-GRAPHICS-CREATION-OWNER");

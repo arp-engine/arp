@@ -1,7 +1,7 @@
 #pragma once
 #include "rhi/backends/metal/metal_graphics_preparation.h"
 #include "rhi/backends/metal/metal_indirect_preparation.h"
-#include "rhi/frontend/bindless_image_and_indirect_validation.h"
+#include "rhi/frontend/bindless/bindless_image_and_indirect_validation.h"
 
 namespace arp::rhi_metal {
 // Original bounded cold native target/encoder owners; no GPU encoding authority.

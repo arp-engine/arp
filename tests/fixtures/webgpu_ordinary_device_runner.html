@@ -1,0 +1,32 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>WebGPU ordinary device contracts</title>
+<canvas id="canvas" width="64" height="64"></canvas>
+<script>
+var progressPending = Promise.resolve();
+function appendProgress(message) {
+  const first = Module.messages.length;
+  Module.messages.push(String(message));
+  progressPending = progressPending.then(() => fetch('/progress', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({contractVersion: 1, first, messages: [String(message)]})
+  }));
+}
+var Module = {messages: [], print(message) {
+  appendProgress(message);
+  if (message === 'WEBGPU_ORDINARY_DEVICE_CONTRACTS_OK') report(true, '');
+}, printErr(message) {appendProgress(message); console.error(message);},
+  onRuntimeInitialized() {appendProgress('ordinary runtime initialized');},
+  onExit(code) {if (!reported) report(false, "ordinary main exited: " + code);}, onAbort(message) {report(false, String(message));}};
+var reported = false;
+function report(success, diagnostic) {
+  if (reported) return;
+  reported = true;
+  progressPending.then(() => fetch('/result', {method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({success, diagnostic, messages: Module.messages,
+      nativeErrors: Module.webGpuUncapturedErrors || []})}));
+}
+window.addEventListener('error', event => report(false, String(event.message)));
+window.addEventListener('unhandledrejection', event => report(false, String(event.reason)));
+</script>
+<script src="arp_rhi_webgpu_ordinary_pipeline_browser_smoke.js"></script>

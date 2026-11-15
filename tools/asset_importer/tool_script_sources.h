@@ -1,7 +1,7 @@
 #pragma once
 
 #include "core/io/file_service.h"
-#include "scriptvm/plugin/script_source_snapshot.h"
+#include "script/plugin/script_source_snapshot.h"
 
 namespace arp::tools::asset_importer {
 struct ToolScriptSourceLimits {
@@ -11,7 +11,7 @@ struct ToolScriptSourceLimits {
     static constexpr std::uint64_t maxFileBytes = 2u * 1024u * 1024u;
     static constexpr std::uint64_t maxSourceBytes = 16u * 1024u * 1024u;
 
-    static constexpr scriptvm::ScriptSourceBudget budget()
+    static constexpr script::ScriptSourceBudget budget()
     {
         return {maxFiles, maxFileBytes, maxSourceBytes, maxSourceBytes};
     }
@@ -37,7 +37,7 @@ struct ToolScriptSourceDesc {
     // Diagnostic labels are provenance only, never alternate read locations.
     core::pmr::String entryDisplayName{&core::defaultCpuMemoryResource()};
     core::pmr::String moduleDisplayPrefix{&core::defaultCpuMemoryResource()};
-    scriptvm::ScriptSourceBudget budget = ToolScriptSourceLimits::budget();
+    script::ScriptSourceBudget budget = ToolScriptSourceLimits::budget();
     std::size_t maxNames = ToolScriptSourceLimits::maxNames;
 };
 
@@ -53,7 +53,7 @@ public:
         Module(core::StringView moduleName,
             core::StringView modulePath,
             core::StringView label,
-            core::SharedPtr<const scriptvm::ScriptSourceSnapshot> input,
+            core::SharedPtr<const script::ScriptSourceSnapshot> input,
             bool missing)
             : name(moduleName, &core::defaultCpuMemoryResource()),
               path(modulePath, &core::defaultCpuMemoryResource()),
@@ -62,10 +62,10 @@ public:
         {}
 
         core::pmr::String name, path, displayName;
-        core::SharedPtr<const scriptvm::ScriptSourceSnapshot> snapshot;
+        core::SharedPtr<const script::ScriptSourceSnapshot> snapshot;
         bool absent = false;
 
-        const scriptvm::ScriptSourceSnapshot::Entry* source() const noexcept
+        const script::ScriptSourceSnapshot::Entry* source() const noexcept
         {
             return snapshot ? snapshot->find(name) : nullptr;
         }

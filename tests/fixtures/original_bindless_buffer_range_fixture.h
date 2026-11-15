@@ -1,5 +1,5 @@
 #pragma once
-#include "rhi/frontend/bindless_snapshot.h"
+#include "rhi/frontend/bindless/bindless_snapshot.h"
 #include "rhi/gpu_extensions.h"
 
 #include <algorithm>

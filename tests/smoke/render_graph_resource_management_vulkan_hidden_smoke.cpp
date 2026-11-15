@@ -1,8 +1,9 @@
 #include "../fixtures/renderdoc_capture.h"
 #include "../fixtures/vulkan_wsi_failure_retention_fixture.h"
 #include "platform/render_system.h"
-#include "renderer/render_graph/render_graph_resource_management_smoke.h"
 #include "rhi/backends/vulkan/vulkan_device.h"
+#include "rhi/frontend/memory/memory_shutdown_drain.h"
+#include "tests/fixtures/render_graph_resource_management_smoke.h"
 
 #include <cassert>
 #include <chrono>
@@ -33,12 +34,17 @@ int main(int argc, char** argv)
         return arp::tests::VulkanWsiFailureRetentionFixture::run(true);
     assert(argc == 1);
     arp::platform::WindowSystem platform;
+    assert(!platform.vulkanGetInstanceProcAddr());
     const auto initialized = platform.initialize();
     if (!initialized.success) {
         std::fprintf(
             stderr, "Vulkan hidden smoke unavailable: %s\n", initialized.diagnostics.c_str());
         return 0;
     }
+    const auto startupResolver = platform.vulkanGetInstanceProcAddr();
+    assert(startupResolver);
+    assert(platform.initialize().success);
+    assert(platform.vulkanGetInstanceProcAddr() == startupResolver);
     auto window =
         platform.createWindow({"RenderGraphResourceManagementVulkanSmoke", 320, 180, true, true});
     if (!window.valid()) {

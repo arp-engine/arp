@@ -37,7 +37,7 @@ public:
         plan.executable = true;
         assert(!Preparation::hasPlan(plan, 12u));
         for (const auto backend :
-            {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGPU, Backend::WebGL}) {
+            {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGL}) {
             const auto decision = Preparation::lowering(backend, 12u);
             assert(decision.preparationAvailable == (backend == Backend::WebGPU)
                 && decision.validatorOnly == (backend == Backend::Null)

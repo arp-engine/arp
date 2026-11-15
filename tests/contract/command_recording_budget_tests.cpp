@@ -1,5 +1,5 @@
 #include "core/memory/cpu_allocator.h"
-#include "rhi/frontend/command_recording_budget.h"
+#include "rhi/frontend/command/command_recording_budget.h"
 
 #include <cassert>
 #include <cstring>

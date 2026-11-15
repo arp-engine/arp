@@ -20,11 +20,17 @@ def main():
         result = BrowserContractRunner(args.browser, Path(args.directory),
             'prototype_command_batch.html', args.output, 60).run()
         assert result.get('success') is True, result
-        # Explicit Null refusal and the post-physical-loss capability query.
-        assert result.get('nativeErrors') == ['[RHI error] RHI-PROTOTYPE-BATCH-UNSUPPORTED',
-            '[RHI error] RHI-DEVICE-NATIVE-RUNTIME-UNAVAILABLE'], result
+        # C++ asserts the explicit Null refusal and post-loss SubmitResult IDs.
+        # Recoverable Result failures do not also emit a global log channel.
+        assert result.get('nativeErrors') == [], result
         assert 'PrototypeCommandBatch/2 native capability discard capacity unsupported fence deadline lease oneShot deviceLoss passed' in result.get('messages', []), result
-        print('PrototypeCommandBatch/2 native lifecycle passed')
+        assert 'PrototypeCommandBatch/4 owning index upload bytes lifetime seal budgets passed' in result.get('messages', []), result
+        assert 'PrototypeCommandBatch/5 owning atlas region bytes lifetime passed' in result.get('messages', []), result
+        assert 'OwnedGraphicsCommandBatch/1 native pending ownership budgets cancellation oneShot passed' in result.get('messages', []), result
+        assert 'OwnedTransferCommandBatch/1 buffer pending bytes lifetime seal budgets passed' in result.get('messages', []), result
+        assert 'OwnedTransferCommandBatch/1 texture pending region bytes lifetime passed' in result.get('messages', []), result
+        assert 'OwnedTransferCommandBatch/1 uncertain buffer texture physical loss custody passed' in result.get('messages', []), result
+        print('Owned graphics + transfer and Prototype /2, /4, /5 native lifecycle passed')
         return
     cases = [('default', '', 34), ('homogeneous', 'homogeneous=1', 0),
         ('no-temporal', 'no-temporal=1', 0), ('no-fog', 'no-fog=1', 0),

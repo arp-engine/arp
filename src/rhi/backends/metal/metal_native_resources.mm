@@ -5,12 +5,12 @@
 #include "rhi/backends/metal/buffer_validation.h"
 #include "rhi/backends/metal/metal_native_format.h"
 #include "rhi/backends/metal/metal_native_runtime.h"
-#include "rhi/frontend/bindless_image_and_indirect_validation.h"
-#include "rhi/frontend/bindless_produced_image.h"
-#include "rhi/frontend/buffer_placement.h"
-#include "rhi/frontend/resource_native_allocation_observation.h"
-#include "rhi/frontend/resource_texture_extent.h"
-#include "rhi/frontend/transfer_upload_destination_validation.h"
+#include "rhi/frontend/bindless/bindless_image_and_indirect_validation.h"
+#include "rhi/frontend/bindless/bindless_produced_image.h"
+#include "rhi/frontend/memory/buffer_placement.h"
+#include "rhi/frontend/resource/resource_native_allocation_observation.h"
+#include "rhi/semantics/resource_texture_extent.h"
+#include "rhi/semantics/transfer_upload_destination_validation.h"
 
 #include <Metal/Metal.h>
 #include <TargetConditionals.h>
@@ -546,13 +546,13 @@ MetalRhiNativeStorageMode metalRhiNativeStorageMode(MetalRhiMemoryPolicy policy)
     return MetalRhiNativeStorageMode::Private;
 }
 
-std::shared_ptr<MetalRhiNativeBufferPayload> createMetalRhiNativeBufferPayload(
+rhi::Result<std::shared_ptr<MetalRhiNativeBufferPayload>> createMetalRhiNativeBufferPayload(
     const rhi::BufferDesc& desc, MetalRhiMemoryPolicy policy)
 {
+    using Output = rhi::Result<std::shared_ptr<MetalRhiNativeBufferPayload>>;
     if (const auto* id =
             rhi::HostVisibleDeviceLocalBufferContract::validate(desc, rhi::Backend::Metal, false)) {
-        rhi::RhiErrorHandler::get().report(rhi::RhiSeverity::Error, id);
-        return {};
+        return Output::failure(id);
     }
     switch (policy) {
     case MetalRhiMemoryPolicy::PrivateStorage:
@@ -561,23 +561,20 @@ std::shared_ptr<MetalRhiNativeBufferPayload> createMetalRhiNativeBufferPayload(
     case MetalRhiMemoryPolicy::MemorylessTransient:
         break;
     default:
-        rhi::RhiErrorHandler::get().report(
-            rhi::RhiSeverity::Error, "RHI-METAL-TRACKED-BUFFER-STORAGE-POLICY");
-        return {};
+        return Output::failure("RHI-METAL-TRACKED-BUFFER-STORAGE-POLICY");
     }
     const auto storageMode = metalRhiNativeStorageMode(policy);
     core::pmr::String diagnostic{&core::defaultCpuMemoryResource()};
     auto object = createMetalRhiTrackedNativeBufferObject(
         metalRhiNativeDeviceIdentity(), desc.sizeBytes, storageMode, diagnostic);
     if (!object) {
-        rhi::RhiErrorHandler::get().report(rhi::RhiSeverity::Error, diagnostic.c_str());
-        return {};
+        return Output::failure(diagnostic);
     }
     const auto buffer = reinterpret_cast<id<MTLBuffer>>(object.get());
     buffer.label = [NSString stringWithUTF8String:desc.label.c_str()];
     auto payload = makePayload<MetalRhiNativeBufferPayload>(storageMode, std::move(object), "");
     payload->resource.hazardsExplicitlyTracked = true;
-    return payload;
+    return Output::success(std::move(payload));
 }
 
 std::uint64_t observeMetalRhiNativeBufferAllocation(const MetalRhiNativeResourcePayload& payload,
@@ -643,27 +640,24 @@ std::shared_ptr<void> createMetalRhiTrackedNativeBufferObject(
     return owner;
 }
 
-bool writeMetalRhiNativeBuffer(const std::shared_ptr<MetalRhiNativeBufferPayload>& payload,
+rhi::Status writeMetalRhiNativeBuffer(const std::shared_ptr<MetalRhiNativeBufferPayload>& payload,
     const void* data,
     std::uint64_t sizeBytes,
     std::uint64_t offsetBytes,
-    std::uint64_t bufferSizeBytes,
-    std::pmr::string& diagnostics)
+    std::uint64_t bufferSizeBytes)
 {
     if (!payload || !data || sizeBytes == 0 || offsetBytes > bufferSizeBytes
         || sizeBytes > bufferSizeBytes - offsetBytes || !payload->resource.nativeRuntimeBacked
         || (payload->resource.storageMode != MetalRhiNativeStorageMode::Shared
             && payload->resource.storageMode != MetalRhiNativeStorageMode::Managed)) {
-        diagnostics = "RHI-METAL-BUFFER-WRITE-NATIVE-PAYLOAD-INVALID";
-        return false;
+        return rhi::Status::failure("RHI-METAL-BUFFER-WRITE-NATIVE-PAYLOAD-INVALID");
     }
     auto buffer = reinterpret_cast<id<MTLBuffer>>(payload->resource.nativeObject.get());
     if (buffer == nil || buffer.contents == nullptr || offsetBytes > buffer.length
         || sizeBytes > buffer.length - offsetBytes
         || offsetBytes > static_cast<std::uint64_t>(std::numeric_limits<NSUInteger>::max())
         || sizeBytes > static_cast<std::uint64_t>(std::numeric_limits<NSUInteger>::max())) {
-        diagnostics = "RHI-METAL-BUFFER-WRITE-NATIVE-BUFFER-INVALID";
-        return false;
+        return rhi::Status::failure("RHI-METAL-BUFFER-WRITE-NATIVE-BUFFER-INVALID");
     }
     std::memcpy(static_cast<std::uint8_t*>(buffer.contents) + offsetBytes, data, sizeBytes);
     if (payload->resource.storageMode == MetalRhiNativeStorageMode::Managed) {
@@ -672,7 +666,7 @@ bool writeMetalRhiNativeBuffer(const std::shared_ptr<MetalRhiNativeBufferPayload
                                    static_cast<NSUInteger>(sizeBytes))];
 #endif
     }
-    return true;
+    return rhi::Status::success();
 }
 
 bool readMetalRhiNativeBuffer(const std::shared_ptr<MetalRhiNativeBufferPayload>& payload,

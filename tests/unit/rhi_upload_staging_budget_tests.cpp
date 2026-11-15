@@ -1,4 +1,4 @@
-#include "rhi/frontend/memory_upload_staging_budget.h"
+#include "rhi/frontend/memory/memory_upload_staging_budget.h"
 
 #include <cassert>
 

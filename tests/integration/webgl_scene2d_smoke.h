@@ -1,7 +1,11 @@
 #pragma once
+#include "2d/sprite_render_publisher.h"
 #include "platform/render_system.h"
 #include "platform/render_system_ordered_graphics.h"
 #include "renderer/scene_2d_renderer.h"
+#include "renderer/sprites/sprite_scene_packet.h"
+#include "renderer/world/proxy_render_runtime.h"
+#include "renderer/world/render_world.h"
 #include "tests/fixtures/scene_2d_fixture.h"
 #include "webgl_product_performance.h"
 
@@ -11,11 +15,11 @@ EM_JS(int, scene2dMode, (), {
     return new URLSearchParams(location.search).get('scene2dOnly') === '1';
     // clang-format on
 });
-EM_JS(void, reportScene2D, (int success, const char* diagnostic, int frames), {
+EM_JS(void, reportScene2D, (int success, const char* diagnostic, int frames, int recoveryCases), {
     // clang-format off
     fetch('/result',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
         type:'Scene2DOrderedProductSmoke',contractVersion:1,success:!!success,
-        diagnostic:UTF8ToString(diagnostic),frames,webGpuUnavailable:navigator.gpu===undefined,
+        diagnostic:UTF8ToString(diagnostic),frames,recoveryCases,webGpuUnavailable:navigator.gpu===undefined,
         subscriptionsRetired:Module.webGlOwnedSubscriptions.size===0,
         performance:Module.webGlProductPerformance || null,
         gpuCompletionClaimed:false,productionReady:false})});
@@ -28,7 +32,7 @@ public:
     bool validationChecks = true;
 
     Scene2DWorkload(renderer::Scene2DRenderer& renderer,
-        const scene2d::SpriteDrawPlan& plan,
+        const renderer::SpriteDrawPacket& plan,
         resource::ResourceManager& resources,
         std::shared_ptr<RenderPipeline> pipeline)
         : renderer_(&renderer), plan_(plan), resources_(resources), pipelines_{std::move(pipeline)}
@@ -52,9 +56,11 @@ public:
         if (validationChecks
             && (renderer_->readyForFrame(0)
                 || renderer_->addOrderedPass(graph, target, plan_, frame, LoadOp::Load).success
-                || resources_.unload(arp::tests::atlasA).success))
+                || renderer_->retireAtlas(plan_.batches.front().atlas)))
             throw core::DiagnosticError("SCENE2D-UNRECORDED-OWNERSHIP-GATE");
         if (destroy_) {
+            if (!resources_.unload(arp::tests::atlasA).success)
+                throw core::DiagnosticError("SCENE2D-SOURCE-UNLOAD");
             destroy_->reset();
             renderer_ = nullptr;
         }
@@ -63,7 +69,7 @@ public:
 private:
     renderer::Scene2DRenderer* renderer_;
     core::UniquePtr<renderer::Scene2DRenderer>* destroy_ = nullptr;
-    const scene2d::SpriteDrawPlan& plan_;
+    const renderer::SpriteDrawPacket& plan_;
     resource::ResourceManager& resources_;
     std::array<std::shared_ptr<RenderPipeline>, 1> pipelines_;
 };
@@ -72,8 +78,12 @@ class Scene2DSmoke final {
 public:
     core::pmr::String diagnostic{&core::defaultCpuMemoryResource()};
     int frames = 0;
+    int recoveryCases = 0;
 
-    bool run(core::UniquePtr<WebGlDevice> device, double (*nextFrame)())
+    bool run(core::UniquePtr<WebGlDevice> device,
+        double (*nextFrame)(),
+        const std::shared_ptr<core::CpuMemoryQuota>& metadata,
+        const std::shared_ptr<core::CpuMemoryQuota>& uploads)
     {
         try {
             ProductPerformance performance(*device);
@@ -96,7 +106,7 @@ public:
                     {1, DescriptorType::Sampler, ShaderStage::Fragment}}});
             definition.descriptorSets.push_back({0, "SpriteAtlasSet"});
             definition.pushConstantRanges.push_back({ShaderStage::Vertex, 0, 16});
-            auto layout = core::shareUnique(device->createPipelineLayout(definition));
+            auto layout = core::shareUnique(device->createPipelineLayout(definition).takeValue());
             const char* id = nullptr;
             if (!layout
                 || (id = device->selectPipelineInputs(layout, artifact, {1, {1, 1024, 4096}, {}})))
@@ -119,7 +129,7 @@ public:
                 {1, 8, VertexFormat::Float32x2},
                 {2, 16, VertexFormat::Float32x4}};
             state.vertexBuffers.push_back(std::move(stream));
-            auto pipeline = core::shareUnique(device->createRenderPipeline(state));
+            auto pipeline = core::shareUnique(device->createRenderPipeline(state).takeValue());
             if (!pipeline)
                 throw core::DiagnosticError(device->diagnostic());
             OrderedGraphicsExecutionRequest request;
@@ -129,9 +139,10 @@ public:
             request.maxCpuMetadataBytes = 256 * 1024;
             request.requirements = {1, 1, 64, 64, 3, 8, 8, 0, 1};
             auto quota = core::makeShared<core::CpuMemoryQuota>(request.maxCpuMetadataBytes);
-            auto execution =
-                core::shareUnique(device->createOrderedGraphicsExecution(request, quota, id));
-            if (!execution || (id = device->enableSurfaceLifecycle({1, true, 8})))
+            auto createdExecution = device->createOrderedGraphicsExecution(request, quota);
+            createdExecution.status().requireSuccess();
+            auto execution = core::shareUnique(std::move(createdExecution).takeValue());
+            if ((id = device->enableSurfaceLifecycle({1, true, 8})))
                 throw core::DiagnosticError(id);
             resource::ResourceManager resources;
             if (!arp::tests::loadSpriteFixture(resources))
@@ -146,13 +157,40 @@ public:
             desc.frameQuota = core::makeShared<core::CpuMemoryQuota>(desc.maxFrameCpuMetadataBytes);
             desc.commandQuota =
                 core::makeShared<core::CpuMemoryQuota>(desc.commands.issue.maxCpuMetadataBytes);
-            auto path = platform::RenderSystem::createOrderedGraphicsPath(
-                std::move(device), execution, desc, id);
-            if (!path)
-                throw core::DiagnosticError(id);
-            auto renderer = core::makeUnique<renderer::Scene2DRenderer>(path->device(), resources);
+            auto createdPath = platform::RenderSystem::createOrderedGraphicsPath(
+                std::move(device), execution, desc);
+            createdPath.status().requireSuccess();
+            auto path = std::move(createdPath).takeValue();
+            auto renderer = core::makeUnique<renderer::Scene2DRenderer>(path->device());
             renderer::Scene2DOrderedRendererDesc creation{
                 1, 3, 2, 1, 576, execution, pipeline, package.reflection.sourceSha256};
+            // Exhaust real resource quotas without changing their declared limits
+            // or giving a proxy the original execution's device authority.
+            // Metadata refuses the sampler; upload quota refuses its next buffer.
+            for (const auto& resourceQuota : {metadata, uploads}) {
+                const auto before = path->device().memoryStats();
+                const auto beforeMetadata = metadata->liveBytes();
+                const auto beforeUpload = uploads->liveBytes();
+                renderer::Scene2DRenderer candidate(path->device());
+                core::CpuMemoryQuotaLease occupied;
+                if (!occupied.acquire(
+                        resourceQuota, resourceQuota->limitBytes() - resourceQuota->liveBytes()))
+                    throw core::DiagnosticError("SCENE2D-QUOTA-FIXTURE");
+                const auto refused = candidate.createOrdered(creation);
+                occupied.release();
+                if (refused.success || refused.diagnostics != "RHI-WEBGL1-RESOURCE-CPU-ALLOCATION"
+                    || candidate.readyForFrame(0)
+                    || path->device().memoryStats().allocatedBytes != before.allocatedBytes
+                    || path->device().memoryStats().liveResourceCount != before.liveResourceCount
+                    || metadata->liveBytes() != beforeMetadata
+                    || uploads->liveBytes() != beforeUpload)
+                    throw core::DiagnosticError("SCENE2D-CREATION-FAILURE-CLEANUP");
+                core::requireSuccessfulResult(
+                    candidate.createOrdered(creation), "SCENE2D-CREATION-RETRY");
+                if (!candidate.readyForFrame(0))
+                    throw core::DiagnosticError("SCENE2D-CREATION-RETRY-STATE");
+                ++recoveryCases;
+            }
             auto invalid = creation;
             invalid.shaderSourceSha256[0] = invalid.shaderSourceSha256[0] == 'a' ? 'b' : 'a';
             const auto wrongSource = renderer->createOrdered(invalid);
@@ -166,9 +204,37 @@ public:
             core::requireSuccessfulResult(renderer->createOrdered(creation), "SCENE2D-CREATE");
             if (renderer->prepareAtlas({}).success)
                 throw core::DiagnosticError("SCENE2D-MISSING-ATLAS-ACCEPTED");
+            auto firstAtlas = resources.find<scene2d::SpriteAtlasResource>(arp::tests::atlasA)
+                                  .get()
+                                  ->renderImage();
+            // Failed texture creation must not occupy an atlas cache entry or
+            // publish any native owner. Retrying uses the same original renderer.
+            for (const auto& resourceQuota : {metadata, uploads}) {
+                const auto before = path->device().memoryStats();
+                const auto beforeMetadata = metadata->liveBytes();
+                const auto beforeUpload = uploads->liveBytes();
+                core::CpuMemoryQuotaLease occupied;
+                if (!occupied.acquire(
+                        resourceQuota, resourceQuota->limitBytes() - resourceQuota->liveBytes()))
+                    throw core::DiagnosticError("SCENE2D-ATLAS-QUOTA-FIXTURE");
+                const auto refused = renderer->prepareAtlas(firstAtlas);
+                occupied.release();
+                if (refused.success || refused.diagnostics != "RHI-WEBGL1-RESOURCE-CPU-ALLOCATION"
+                    || path->device().memoryStats().allocatedBytes != before.allocatedBytes
+                    || path->device().memoryStats().liveResourceCount != before.liveResourceCount
+                    || metadata->liveBytes() != beforeMetadata
+                    || uploads->liveBytes() != beforeUpload)
+                    throw core::DiagnosticError("SCENE2D-ATLAS-FAILURE-CLEANUP");
+                core::requireSuccessfulResult(
+                    renderer->prepareAtlas(firstAtlas), "SCENE2D-ATLAS-RETRY");
+                if (!renderer->retireAtlas(firstAtlas))
+                    throw core::DiagnosticError("SCENE2D-ATLAS-RETRY-RETIRE");
+                ++recoveryCases;
+            }
             for (const auto* atlas : {arp::tests::atlasA, arp::tests::atlasB})
                 core::requireSuccessfulResult(
-                    renderer->prepareAtlas(resources.find<scene2d::SpriteAtlasResource>(atlas)),
+                    renderer->prepareAtlas(
+                        resources.find<scene2d::SpriteAtlasResource>(atlas).get()->renderImage()),
                     "SCENE2D-ATLAS");
             core::pmr::Vector<scene2d::SpriteDrawItem> items{&core::defaultCpuMemoryResource()};
             for (std::uint32_t i = 0; i < 3; ++i) {
@@ -186,20 +252,72 @@ public:
                 items.push_back(item);
             }
             scene2d::SpriteDrawPlan plan(3);
-            Scene2DWorkload workload(*renderer, plan, resources, pipeline);
-            if (!plan.build(resources, items))
+            renderer::SpriteDrawPacket packet(3);
+            renderer::RenderResourceRegistry versions({2, 2, 262144});
+            std::array<renderer::RenderResourceLease, 2> textures;
+            for (std::uint32_t i = 0; i < 2; ++i) {
+                auto atlas = resources.find<scene2d::SpriteAtlasResource>(
+                    i ? arp::tests::atlasB : arp::tests::atlasA);
+                auto version = versions.publish({i, 1, 1}, atlas.get()->renderImage());
+                if (version.status != renderer::RenderResourceStatus::Success)
+                    throw core::DiagnosticError("SCENE2D-PROXY-RESOURCE");
+                textures[i] = std::move(version.lease);
+            }
+            renderer::SceneRenderExchange exchange(1);
+            scene2d::SpriteRenderPublisher publisher({1, 3, 2}, exchange);
+            renderer::ProxyRenderRuntime runtime({3, 6, 6}, &versions);
+            renderer::RenderWorld<renderer::RenderState,
+                renderer::RenderEvents,
+                renderer::ProxyRenderRuntime>
+                world({1, 1, 1}, exchange, runtime);
+            renderer::RenderDrawPacket proxies(3);
+            renderer::SpriteScenePacketBuilder packets(3);
+            renderer::RenderView view;
+            view.cull = false;
+            std::uint64_t tick = 0;
+            const auto prepare = [&]() {
+                if (!plan.build(resources, items)
+                    || !publisher.publishState(
+                        plan, {textures.data(), textures.size()}, tick, tick / 60.)
+                    || world.update(1. / 60) != renderer::RenderWorldUpdateStatus::Committed)
+                    return false;
+                ++tick;
+                runtime.acknowledgeLifecycleEvents(runtime.lifecycleEvents().size());
+                return runtime.renderScene().buildDrawPacket(view, proxies)
+                    == renderer::RenderSceneStatus::Success
+                    && !packets.buildDrawPacket(proxies, packet);
+            };
+            Scene2DWorkload workload(*renderer, packet, resources, pipeline);
+            if (!prepare())
                 throw core::DiagnosticError("SCENE2D-CANCELLATION-PLAN");
             {
-                auto target = core::shareUnique(path->device().createTexture({"CancelledScene2D",
-                    {64, 64, 1},
-                    TextureFormat::Rgba8Unorm,
-                    TextureUsage::RenderAttachment,
-                    MemoryUsage::GpuOnly,
-                    ResourceState::Undefined}));
+                auto target = core::shareUnique(path->device()
+                        .createTexture({"CancelledScene2D",
+                            {64, 64, 1},
+                            TextureFormat::Rgba8Unorm,
+                            TextureUsage::RenderAttachment,
+                            MemoryUsage::GpuOnly,
+                            ResourceState::Undefined})
+                        .takeValue());
                 if (!target)
                     throw core::DiagnosticError("SCENE2D-CANCEL-TARGET");
+                auto secondAtlas = resources.find<scene2d::SpriteAtlasResource>(arp::tests::atlasB)
+                                       .get()
+                                       ->renderImage();
+                if (!renderer->retireAtlas(secondAtlas))
+                    throw core::DiagnosticError("SCENE2D-UNPREPARED-FIXTURE");
                 render_graph::FrameGraph cancelled(path->device());
-                workload.build(cancelled, cancelled.importTextureRef(target));
+                const auto imported = cancelled.importTextureRef(target);
+                const renderer::Scene2DOrderedFrame frame{{1, 1, 0, 0}, {4, 4, 56, 56}, 0};
+                const auto refused = renderer->addOrderedPass(
+                    cancelled, imported, packet, frame, LoadOp::Clear, {0, 0, 0, 1});
+                if (refused.success || refused.diagnostics != "ARP-2D-DRAW-ATLAS-UNPREPARED"
+                    || !renderer->readyForFrame(0))
+                    throw core::DiagnosticError("SCENE2D-UNPREPARED-FAILURE-CLEANUP");
+                core::requireSuccessfulResult(
+                    renderer->prepareAtlas(secondAtlas), "SCENE2D-UNPREPARED-RETRY");
+                workload.build(cancelled, imported);
+                ++recoveryCases;
             }
             if (!renderer->readyForFrame(0))
                 throw core::DiagnosticError("SCENE2D-CANCELLED-SLOT-RESERVED");
@@ -207,7 +325,7 @@ public:
             auto render = [&](unsigned w, unsigned h, bool verify = true) {
                 core::CpuWorkMeasurementScope inputs(performance.inputs());
                 items[2].flipY = frames % 2;
-                const bool planned = plan.build(resources, items);
+                const bool planned = prepare();
                 inputs.finish();
                 if (!planned || !nextFrame())
                     throw core::DiagnosticError("SCENE2D-PLAN-OR-RAF");
@@ -217,8 +335,7 @@ public:
                     w, h, desc.frameQuota, desc.commandQuota, workload.validationChecks);
                 if (!report.success)
                     throw core::DiagnosticError(report.diagnostics);
-                if (!report.workAccepted || !report.presented || !report.recycled
-                    || report.gpuCompletionClaimed)
+                if (!report.workAccepted || !report.presented || !report.recycled)
                     throw core::DiagnosticError("SCENE2D-RESULT");
                 if (renderer && !renderer->readyForFrame(0))
                     throw core::DiagnosticError("SCENE2D-SLOT-NOT-RETIRED");
@@ -232,8 +349,7 @@ public:
                 glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
                 if (glGetError() != GL_NO_ERROR)
                     throw core::DiagnosticError("SCENE2D-ORACLE-READBACK");
-                const auto& image =
-                    resources.find<scene2d::SpriteAtlasResource>(arp::tests::atlasA).get()->image();
+                const auto& image = packet.batches.front().atlas->image();
                 for (unsigned y = 0; y < h; ++y)
                     for (unsigned x = 0; x < w; ++x) {
                         std::array<float, 4> expected{0, 0, 0, 1};

@@ -1,8 +1,9 @@
 #include "core/math/half_float.h"
+#include "renderer/scene/render_scene.h"
 #include "renderer/volumetric_fog/volumetric_fog_feature.h"
 #include "rhi/backends/metal/metal_device.h"
 #include "rhi/backends/metal/metal_native_resources.h"
-#include "rhi/frontend/transfer_upload_layout_validation.h"
+#include "rhi/frontend/transfer/transfer_upload_layout_validation.h"
 #include "rhi/semantics/render_target_coordinates.h"
 #include "tests/fixtures/metal_native_texture_readback_fixture.h"
 
@@ -28,7 +29,7 @@ public:
         desc.memoryBudgetBytes = 32u * 1024u * 1024u;
         desc.uploadStagingPageSizeBytes = 16u * 1024u;
         desc.uploadStagingMaxPageCount = 2;
-        device_ = rhi_metal::createMetalRhiDevice(desc);
+        device_ = rhi_metal::createMetalRhiDevice(desc).takeValue();
         assert(device_);
     }
 
@@ -45,13 +46,27 @@ public:
         if (!created.success)
             std::cerr << created.diagnostic << '\n';
         assert(created.success);
-        scene3d::Scene3DRenderQueue scene;
         scene3d::VolumetricFogDesc medium;
         medium.density = 0.04f;
         medium.heightFalloff = 0;
         medium.scatteringColor = {0.6f, 0.7f, 0.8f};
         medium.anisotropy = 0;
-        scene.setFog(medium);
+        constexpr std::size_t fogCpuBudget = 16u * 1024u;
+        renderer::FogResourceCaptureDesc captureDesc{
+            1, 1, fogCpuBudget, core::makeShared<core::CpuMemoryQuota>(fogCpuBudget)};
+        core::SharedPtr<const renderer::RenderFogResource> resource;
+        assert(!renderer::RenderFogResourceCapture::capture(medium, {}, captureDesc, resource));
+        renderer::RenderResourceRegistry registry({1, 2, fogCpuBudget, 0});
+        const auto version = registry.publish({0, 1, 1}, resource);
+        assert(version.status == renderer::RenderResourceStatus::Success);
+        renderer::RenderScene scene(1, &registry);
+        renderer::RenderSceneUpdateBatch batch(1);
+        batch.environment = renderer::RenderEnvironment{};
+        batch.environment->fog = version.lease;
+        batch.revision = 1;
+        assert(scene.apply(batch) == renderer::RenderSceneStatus::Success);
+        renderer::RenderDrawPacket packet(1);
+        assert(scene.buildDrawPacket({}, packet) == renderer::RenderSceneStatus::Success);
         const core::Vec3 eye{1, 3, -8};
         const auto view = core::lookAt(eye, {2, 3, 5});
         auto projection = core::perspective(60, 64.0f / 48, 0.1f, 100);
@@ -62,8 +77,10 @@ public:
         const auto inverse = core::inverse(samplingVP);
         const auto grid = feature.grid();
         const auto bytes = grid.cells * sizeof(core::Vec4);
-        auto staging = core::shareUnique(device_->createBuffer(
-            {"Fog.TestReadback", bytes, ResourceUsage::CopyDst, MemoryUsage::GpuToCpu}));
+        auto staging = core::shareUnique(device_
+                ->createBuffer(
+                    {"Fog.TestReadback", bytes, ResourceUsage::CopyDst, MemoryUsage::GpuToCpu})
+                .takeValue());
         assert(staging);
         float maxIntegralError = 0, maxCompositeError = 0;
         for (unsigned frame = 0; frame != 3; ++frame) {
@@ -88,13 +105,11 @@ public:
                 .writeAttachment(
                     depth, ResourceState::DepthAttachment, LoadOp::Clear, StoreOp::Store)
                 .executeRenderPass([](render_graph::RenderPassContext&) {});
-            FogGraphContext context{graph, scene, color, depth};
+            FogGraphContext context{graph, packet.environment, color, depth};
             context.view = view;
             context.projection = projection;
             context.cameraPosition = eye;
             context.time = float(frame) / 60;
-            context.primaryLight.objectId = scene::GameObjectId::fromValue(1);
-            context.primaryLight.type = scene3d::LightType::Directional;
             context.primaryLight.intensity = 12;
             context.primaryLight.color = {1, 1, 1};
             context.primaryLight.castShadow = false;
@@ -109,11 +124,11 @@ public:
                 .execute([&](render_graph::RenderContext& c) {
                     auto copy = c.commands().beginTransferPass({"Fog.TestCopyIntegral"});
                     assert(copy
-                        && copy
+                        && copy.value()
                             ->copyBufferToBuffer(
                                 {graph.buffer(result.integrated).id(), staging->id(), 0, 0, bytes})
-                            .success);
-                    assert(copy->end().success);
+                            .ok());
+                    assert(copy.value()->end().ok());
                 });
             graph.addPass("Fog.TestKeepColor")
                 .read(result.color, ResourceState::ShaderRead)

@@ -1,3 +1,4 @@
+#include "rhi/backends/webgl/webgl_device.h"
 #include "rhi/backends/webgl/webgl_resources_internal.h"
 
 #include <GLES2/gl2.h>
@@ -85,14 +86,14 @@ bool ResourcesSmoke::run()
     REQUIRE(!v->payload->content->initialized(0, 16), "RESOURCE-ZERO-IS-NOT-INITIALIZED");
     const std::array<std::uint8_t, 16> source{
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
-    REQUIRE(resources->writeBuffer(*vertex, source.data(), 8, 0).success,
-        "RESOURCE-PARTIAL-BUFFER-WRITE");
+    REQUIRE(
+        resources->writeBuffer(*vertex, source.data(), 8, 0).ok(), "RESOURCE-PARTIAL-BUFFER-WRITE");
     REQUIRE(v->payload->content->initialized(0, 8) && !v->payload->content->initialized(0, 16),
         "RESOURCE-BUFFER-EXACT-COVERAGE");
     REQUIRE(
-        !resources->writeBuffer(*vertex, source.data(), 16, 1).success && v->payload->revision == 1,
+        !resources->writeBuffer(*vertex, source.data(), 16, 1).ok() && v->payload->revision == 1,
         "RESOURCE-BUFFER-RANGE-PREFLIGHT");
-    REQUIRE(resources->writeBuffer(*vertex, source.data() + 8, 8, 8).success
+    REQUIRE(resources->writeBuffer(*vertex, source.data() + 8, 8, 8).ok()
             && v->payload->content->initialized(0, 16),
         "RESOURCE-BUFFER-COMPLETE-WRITE");
     bd.usage = ResourceUsage::IndexBuffer | ResourceUsage::CopyDst;
@@ -102,14 +103,14 @@ bool ResourcesSmoke::run()
     auto uniform = resources->createBuffer(bd);
     REQUIRE(uniform && dynamic_cast<webgl::WebGlBuffer*>(uniform.get())->payload->native == 0,
         "RESOURCE-UNIFORM-CPU-SOURCE-NOT-NATIVE-UBO");
-    REQUIRE(resources->writeBuffer(*uniform, source.data(), 16, 0).success,
+    REQUIRE(resources->writeBuffer(*uniform, source.data(), 16, 0).ok(),
         "RESOURCE-UNIFORM-EXPLICIT-WRITE");
     auto overflow = bd;
     overflow.sizeBytes = 32;
     REQUIRE(!resources->createBuffer(overflow) && resources->counters().logicalBufferBytes == 48,
         "RESOURCE-LOGICAL-BUDGET-ROLLBACK");
     vertex->sealHostWrites();
-    REQUIRE(!resources->writeBuffer(*vertex, source.data(), 16, 0).success, "RESOURCE-HOST-SEAL");
+    REQUIRE(!resources->writeBuffer(*vertex, source.data(), 16, 0).ok(), "RESOURCE-HOST-SEAL");
 
     TextureDesc td;
     td.label.assign(128, 't');
@@ -153,16 +154,16 @@ bool ResourcesSmoke::run()
     up.extent = {2, 1, 1};
     up.bytesPerRow = 12;
     up.bytes = {pixels.data(), 12};
-    REQUIRE(resources->uploadTexture(*color, up).success
+    REQUIRE(resources->uploadTexture(*color, up).ok()
             && !colorObject->payload->content->initialized(0, 16),
         "RESOURCE-TEXTURE-PARTIAL-COVERAGE");
     up.origin.height = 1;
     up.bytes = {pixels.data() + 12, 12};
-    REQUIRE(resources->uploadTexture(*color, up).success
+    REQUIRE(resources->uploadTexture(*color, up).ok()
             && colorObject->payload->content->initialized(0, 16),
         "RESOURCE-TEXTURE-COMPLETE-COVERAGE");
     up.bytes = {pixels.data(), 11};
-    REQUIRE(!resources->uploadTexture(*color, up).success && colorObject->payload->revision == 2,
+    REQUIRE(!resources->uploadTexture(*color, up).ok() && colorObject->payload->revision == 2,
         "RESOURCE-TEXTURE-ROW-BOUNDS");
     // Native readback is a test-only oracle; the production resource component
     // does not publish readback or completion capability.
@@ -249,7 +250,7 @@ bool ResourcesSmoke::run()
     glGenBuffers(1, &foreignBuffer);
     glBindBuffer(GL_ARRAY_BUFFER, foreignBuffer);
     glBufferData(GL_ARRAY_BUFFER, 16, nullptr, GL_STATIC_DRAW);
-    REQUIRE(!resources->writeBuffer(*uniform, source.data(), 16, 0).success,
+    REQUIRE(!resources->writeBuffer(*uniform, source.data(), 16, 0).ok(),
         "RESOURCE-FOREIGN-CURRENT-REJECTED");
     vertex.reset();
     indices.reset();
@@ -315,6 +316,89 @@ bool ResourcesSmoke::run()
         resources.reset();
         REQUIRE(!contextQuota->liveBytes() && !metadata->liveBytes() && !boundedUpload->liveBytes(),
             "RESOURCE-UPLOAD-BOUNDARY-EXACT-RETIREMENT");
+    }
+    // Exercise publication on the actual browser context and device facade.
+    // Recreation must not reuse the terminal facade's generation or snapshot.
+    std::uint64_t previousGeneration = 0u;
+    for (unsigned recreation = 0; recreation < 2u; ++recreation) {
+        runtime = webgl::WebGlRuntime::create(context, contextQuota, diagnostic);
+        REQUIRE(runtime, diagnostic);
+        capacity.cpuUploadBytes = uploadQuota->limitBytes();
+        resources = webgl::WebGlResources::create(
+            std::move(runtime), request, metadata, uploadQuota, diagnostic);
+        REQUIRE(resources, diagnostic);
+        auto reuseBuffer = resources->createBuffer(bd);
+        TextureDesc reuseDesc;
+        reuseDesc.extent = {2u, 2u, 1u};
+        reuseDesc.format = TextureFormat::Rgba8Unorm;
+        reuseDesc.usage = TextureUsage::Sampled;
+        auto reuseTexture = resources->createTexture(reuseDesc);
+        REQUIRE(reuseBuffer && reuseTexture, "DEVICE-POOL-REFUSAL-RESOURCE-OWNERS");
+        const WebGlDeviceCompositionRequest composition{1,
+            true,
+            256 * 1024,
+            {1, "snapshot-smoke-pipelines", 8},
+            {1, "snapshot-smoke-descriptors", 8}};
+        auto deviceQuota = core::makeShared<core::CpuMemoryQuota>(composition.maxCpuMetadataBytes);
+        auto device =
+            webgl::WebGlDevice::create(std::move(resources), composition, deviceQuota, diagnostic);
+        REQUIRE(device, diagnostic);
+        const auto active = device->availability();
+        const auto* snapshot = &device->capabilities();
+        REQUIRE(!snapshot->explicitFeatures.ordinaryResourceOwnerReservation,
+            "DEVICE-PROTOTYPE-ORDINARY-OWNERS-UNAVAILABLE");
+        REQUIRE(active.active() && active.generation != previousGeneration
+                && snapshot->backend == Backend::WebGL && !snapshot->core.graphics,
+            "DEVICE-PROTOTYPE-PUBLICATION-GENERATION");
+        const auto allocations = core::defaultCpuAllocator().stats().allocationCount;
+        bool stable = true;
+        for (unsigned query = 0; query < 10000u; ++query)
+            stable =
+                stable && &device->capabilities() == snapshot && device->availability().active();
+        REQUIRE(stable && core::defaultCpuAllocator().stats().allocationCount == allocations,
+            "DEVICE-SNAPSHOT-STABLE-ZERO-ALLOCATION");
+        auto heap = device->createMemoryHeap(1024, 256, MemoryUsage::Transient);
+        REQUIRE(!heap
+                && std::string_view(heap.status().diagnosticId())
+                    == "RHI-WEBGL1-ALIAS-HEAP-UNAVAILABLE"
+                && core::defaultCpuAllocator().stats().allocationCount == allocations,
+            "DEVICE-HEAP-RESULT-EXPLICIT-REFUSAL");
+        Status poolRefusal;
+        bool poolRefused = true;
+        for (unsigned query = 0u; query < 10000u; ++query) {
+            const auto bufferRefusal = device->prepareBufferForPoolReuse(*reuseBuffer);
+            poolRefusal = device->prepareTextureForPoolReuse(*reuseTexture);
+            poolRefused = poolRefused && !bufferRefusal && !poolRefusal
+                && std::string_view(bufferRefusal.diagnosticId())
+                    == "RHI-POOL-REUSE-BUFFER-UNSUPPORTED"
+                && std::string_view(poolRefusal.diagnosticId())
+                    == "RHI-POOL-REUSE-TEXTURE-UNSUPPORTED";
+        }
+        REQUIRE(poolRefused && core::defaultCpuAllocator().stats().allocationCount == allocations,
+            "DEVICE-POOL-RESULT-EXPLICIT-REFUSAL-ZERO-ALLOCATION");
+        reuseBuffer.reset();
+        reuseTexture.reset();
+        const auto retired = device->retireCpu({1, true});
+        REQUIRE(retired.success && !retired.gpuCompletionKnown
+                && device->availability().state == DeviceAvailabilityState::Retired
+                && &device->capabilities() == snapshot,
+            "DEVICE-RETIREMENT-PRESERVES-SNAPSHOT-NOT-COMPLETION");
+        auto retiredHeap = device->createMemoryHeap(1024, 256, MemoryUsage::Transient);
+        REQUIRE(!retiredHeap
+                && std::string_view(retiredHeap.status().diagnosticId()) == "RHI-DEVICE-RETIRED"
+                && retiredHeap.status().contextCount() == 1
+                && retiredHeap.status().context()[0].value == active.generation
+                && std::string_view(heap.status().diagnosticId())
+                    == "RHI-WEBGL1-ALIAS-HEAP-UNAVAILABLE",
+            "DEVICE-HEAP-RESULT-RETIRED-GENERATION");
+        REQUIRE(
+            std::string_view(poolRefusal.diagnosticId()) == "RHI-POOL-REUSE-TEXTURE-UNSUPPORTED",
+            "DEVICE-POOL-RESULT-OUTLIVES-RESOURCE-OWNERS");
+        previousGeneration = active.generation;
+        device.reset();
+        REQUIRE(!deviceQuota->liveBytes() && !contextQuota->liveBytes() && !metadata->liveBytes()
+                && !uploadQuota->liveBytes(),
+            "DEVICE-RECREATION-ALL-CPU-OWNERS-RETIRED");
     }
     return true;
 }

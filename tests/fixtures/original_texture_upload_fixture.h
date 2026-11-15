@@ -1,11 +1,12 @@
 #pragma once
 
-#include "rhi/frontend/ordinary_sampled_color.h"
-#include "rhi/frontend/original_texture_upload_device.h"
+#include "rhi/frontend/command/ordinary_sampled_color.h"
+#include "rhi/frontend/transfer/original_texture_upload_device.h"
 
 #include <array>
 #include <cassert>
 #include <cstdio>
+#include <utility>
 
 namespace arp::tests {
 
@@ -44,16 +45,17 @@ public:
         assert(sourceQuota && sourceQuota->limitBytes() == metadataBytes);
         q[2] = sourceQuota;
         const char* id = nullptr;
-        const auto nativeBytes = device.queryOriginalContentTextureAllocation(desc, id);
+        const auto nativeBytes = device.queryOriginalContentTextureAllocation(desc).takeValue();
         require(id);
         assert(nativeBytes);
         core::UniquePtr<GpuTexture> texture;
         {
             core::CpuMemoryQuotaScope scope(q[0]);
-            texture = device.createOriginalContentTexture(desc,
-                {3u, true, 1u, 1u, pixels.size(), 1u, metadataBytes, 0u, nativeBytes},
-                q[1],
-                id);
+            texture = device
+                          .createOriginalContentTexture(desc,
+                              {3u, true, 1u, 1u, pixels.size(), 1u, metadataBytes, 0u, nativeBytes},
+                              q[1])
+                          .takeValue();
         }
         require(id);
         assert(texture);
@@ -64,7 +66,7 @@ public:
         TextureViewDesc vd;
         vd.format = desc.format;
         vd.usage = TextureUsage::Sampled;
-        auto nativeView = device.createTextureView(*object, vd);
+        auto nativeView = device.createTextureView(*object, vd).takeValue();
         assert(nativeView);
         auto viewLease = OriginalCommandTextureViewLease::prepareOriginal(
             nativeView, {1u, true, 2u, metadataBytes}, q[2], id);
@@ -216,17 +218,18 @@ public:
         assert(prepared.encoder && prepared.publications.size() == 1u);
         publication = prepared.publications[0];
         assert(publication->validate());
-        assert(prepared.encoder->transition(*object, enter).success);
+        assert(prepared.encoder->transition(*object, enter).ok());
         auto transfer = prepared.encoder->beginTransferPass({});
-        assert(transfer && transfer->uploadTexture(upload).success && transfer->end().success);
-        transfer.reset();
-        assert(prepared.encoder->transition(*object, leave).success);
+        assert(transfer && transfer.value()->uploadTexture(upload).ok()
+            && transfer.value()->end().ok());
+        std::move(transfer).takeValue().reset();
+        assert(prepared.encoder->transition(*object, leave).ok());
         auto commandsOut = prepared.encoder->finish();
         assert(commandsOut);
-        auto fence = device.createFence();
+        auto fence = device.createFence().takeValue();
         assert(fence);
-        const auto submitted = device.queue().submit(*commandsOut, fence.get());
-        assert(submitted.success && submitted.hasAcceptedWork());
+        const auto submitted = device.queue().submit(*commandsOut.value(), fence.get());
+        assert(submitted.success && submitted.accepted());
         fence->wait();
         assert(fence->isSignaled());
         require(OriginalTextureUploadPublication::validateOriginal(publication));

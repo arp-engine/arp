@@ -6,6 +6,7 @@
 #include "tests/fixtures/capability_override_device.h"
 #include "tests/fixtures/ddgi_uniform_inputs.h"
 #include "tests/fixtures/flat_terrain_surface.h"
+#include "tests/fixtures/submission_completion.h"
 
 #include <array>
 #include <cassert>
@@ -41,7 +42,7 @@ bool verify(arp::rhi::GpuDevice& device)
     PipelineLayoutDesc layoutDesc;
     layoutDesc.descriptorLayouts.push_back(descriptors);
     layoutDesc.descriptorSets.push_back({0u, descriptors.name});
-    auto layout = device.createPipelineLayout(layoutDesc);
+    auto layout = device.createPipelineLayout(layoutDesc).takeValue();
     assert(layout);
     // Consume both complete physical blocks as float4 bytes, not matrices.
     const core::pmr::String prefix = ARP_INPUT_SHADER_DIR "/ddgi_uniform_consumer";
@@ -65,20 +66,24 @@ bool verify(arp::rhi::GpuDevice& device)
     pipelineDesc.layout = layout.get();
     pipelineDesc.shaderPackage = &package;
     pipelineDesc.computeShader = package.entrypoints[0];
-    auto pipeline = device.createComputePipeline(pipelineDesc);
-    auto output = device.createBuffer({"SharedUniformOutput",
-        sizeof(Inputs::Bytes),
-        ResourceUsage::StorageBuffer | ResourceUsage::CopySrc,
-        MemoryUsage::GpuOnly,
-        ResourceState::Undefined});
-    auto readback = device.createBuffer({"SharedUniformReadback",
-        sizeof(Inputs::Bytes),
-        ResourceUsage::CopyDst,
-        MemoryUsage::GpuToCpu,
-        ResourceState::CopyDst});
-    auto arena = device.createDescriptorArena({"SharedUniformConsumer", 1u, 3u});
+    auto pipeline = device.createComputePipeline(pipelineDesc).takeValue();
+    auto output = device
+                      .createBuffer({"SharedUniformOutput",
+                          sizeof(Inputs::Bytes),
+                          ResourceUsage::StorageBuffer | ResourceUsage::CopySrc,
+                          MemoryUsage::GpuOnly,
+                          ResourceState::Undefined})
+                      .takeValue();
+    auto readback = device
+                        .createBuffer({"SharedUniformReadback",
+                            sizeof(Inputs::Bytes),
+                            ResourceUsage::CopyDst,
+                            MemoryUsage::GpuToCpu,
+                            ResourceState::CopyDst})
+                        .takeValue();
+    auto arena = device.createDescriptorArena({"SharedUniformConsumer", 1u, 3u}).takeValue();
     assert(pipeline && output && readback && arena);
-    auto set = arena->allocateDescriptorSet({"SharedUniformConsumer", descriptors});
+    auto set = arena->allocateDescriptorSet({"SharedUniformConsumer", descriptors}).takeValue();
     assert(set);
     for (unsigned binding = 0; binding < 2; ++binding) {
         const auto* uniform = observed.observedBuffer(binding);
@@ -95,26 +100,24 @@ bool verify(arp::rhi::GpuDevice& device)
                {2u, DescriptorType::StorageBuffer, output->id(), DescriptorResourceKind::Buffer})
             .success);
     const auto record = [&] {
-        auto encoder = device.createCommandEncoder({"SharedUniformConsumer"});
+        auto encoder = device.createCommandEncoder({"SharedUniformConsumer"}).takeValue();
         assert(encoder
-            && encoder->transition(*output, output->state(), ResourceState::ShaderWrite).success);
+            && encoder->transition(*output, output->state(), ResourceState::ShaderWrite).ok());
         auto pass = encoder->beginComputePass({"SharedUniformConsumer"});
-        assert(pass && pass->setPipeline(*pipeline).success
-            && pass->bindDescriptorSet(0u, *set).success);
-        assert(pass->dispatch(1u, 1u, 1u).success && pass->end().success);
-        assert(encoder->transition(*output, ResourceState::ShaderWrite, ResourceState::CopySrc)
-                .success);
+        assert(pass && pass.value()->setPipeline(*pipeline).ok()
+            && pass.value()->bindDescriptorSet(0u, *set).ok());
+        assert(pass.value()->dispatch(1u, 1u, 1u).ok() && pass.value()->end().ok());
+        assert(
+            encoder->transition(*output, ResourceState::ShaderWrite, ResourceState::CopySrc).ok());
         auto copy = encoder->beginTransferPass({"SharedUniformReadback"});
         assert(copy
-            && copy
+            && copy.value()
                 ->copyBufferToBuffer({output->id(), readback->id(), 0u, 0u, sizeof(Inputs::Bytes)})
-                .success);
-        assert(copy->end().success);
-        return encoder->finish();
-    };
-    const auto fence = [&] {
-        auto owner = core::makeShared<core::UniquePtr<GpuFence>>(device.createFence());
-        return std::shared_ptr<GpuFence>(owner, owner->get());
+                .ok());
+        assert(copy.value()->end().ok());
+        auto finished = encoder->finish();
+        finished.status().requireSuccess();
+        return std::move(finished).takeValue();
     };
     const auto read = [&] {
         Inputs::Bytes sampled{};
@@ -131,10 +134,11 @@ bool verify(arp::rhi::GpuDevice& device)
         pc.scrollOffsetFrame[3] = 0;
         assert(ddgi.prepareProbeUpdateSchedule(pc, 1u).success);
         auto commands = record();
-        auto completed = fence();
-        assert(commands && device.queue().submit(*commands, completed.get()).hasAcceptedWork());
+        std::shared_ptr<const GpuCompletion> completed;
+        assert(commands
+            && tests::submitWithCompletion(device.queue(), *commands, completed).accepted());
         assert(ddgi.acceptPreparedInput(ddgi.preparedHistoryToken(), completed));
-        completed->wait();
+        assert(completed->wait().ok());
         return read();
     };
     bool correct = true;
@@ -142,42 +146,42 @@ bool verify(arp::rhi::GpuDevice& device)
     for (bool sky : {true, false}) {
         for (unsigned firstSlot : {0u, 1u}) {
             assert(a.write(ddgi, true).success && a.write(ddgi, false).success);
-            auto gate = device.createTimelineSemaphore(0u);
-            auto first = fence(), second = fence();
-            assert(gate && first && second);
+            auto gate = device.createTimelineSemaphore(0u).takeValue();
+            std::shared_ptr<const GpuCompletion> first, second;
+            assert(gate);
             pc.scrollOffsetFrame[3] = static_cast<float>(firstSlot);
             assert(ddgi.prepareProbeUpdateSchedule(pc, 1u).success);
             auto commandsA = record();
-            assert(device.queue()
-                    .submit(*commandsA, gate.get(), 1u, nullptr, 0u, first.get())
-                    .hasAcceptedWork());
+            assert(tests::submitWithCompletion(
+                device.queue(), *commandsA, gate.get(), 1u, nullptr, 0u, first)
+                    .accepted());
             assert(ddgi.acceptPreparedInput(ddgi.preparedHistoryToken(), first));
             pc.scrollOffsetFrame[3] = static_cast<float>(1u - firstSlot);
             assert(ddgi.prepareProbeUpdateSchedule(pc, 1u).success);
             auto commandsB = record();
-            assert(device.queue()
-                    .submit(*commandsB, gate.get(), 2u, nullptr, 0u, second.get())
-                    .hasAcceptedWork());
+            assert(tests::submitWithCompletion(
+                device.queue(), *commandsB, gate.get(), 2u, nullptr, 0u, second)
+                    .accepted());
             const auto token = ddgi.preparedHistoryToken();
             assert(ddgi.acceptPreparedInput(token, second));
             const auto writes = observed.bufferWriteAttempts();
             const auto allocations = observed.bufferCreateAttempts();
-            const bool bothPending = !first->isSignaled() && !second->isSignaled();
+            const bool bothPending = !first->completed() && !second->completed();
             const auto unchanged = a.write(ddgi, sky);
             const auto busyBoth = b.write(ddgi, sky);
             const bool noWriteBoth = writes == observed.bufferWriteAttempts()
                 && allocations == observed.bufferCreateAttempts()
                 && ddgi.preparedHistoryToken().generation == token.generation;
             gate->signal(1u);
-            first->wait();
+            assert(first->wait().ok());
             const auto bytesA = read();
-            const bool secondPending = !second->isSignaled();
+            const bool secondPending = !second->completed();
             const auto busyOne = b.write(ddgi, sky);
             const bool noWriteOne = writes == observed.bufferWriteAttempts()
                 && allocations == observed.bufferCreateAttempts()
                 && ddgi.preparedHistoryToken().generation == token.generation;
             gate->signal(2u);
-            second->wait();
+            assert(second->wait().ok());
             const auto bytesB = read();
             const bool held = bothPending && secondPending && unchanged.success && !busyBoth.success
                 && !busyOne.success && busyBoth.diagnostics == Inputs::busyDiagnostic(sky)
@@ -253,7 +257,7 @@ int main()
     desc.memoryBudgetBytes = 64u * 1024u * 1024u;
     desc.uploadStagingPageSizeBytes = 128u * 1024u;
     desc.uploadStagingMaxPageCount = 8u;
-    auto device = rhi_metal::createMetalRhiDevice(desc);
+    auto device = rhi_metal::createMetalRhiDevice(desc).takeValue();
     assert(device);
     const bool correct = verify(*device);
     device->waitIdle();

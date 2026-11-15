@@ -23,9 +23,9 @@ int main(int argc, char** argv)
     }
     tools::asset_importer::ScriptToolRunner runner(
         root, root / "modules", scratch / "plugin-cache", executableDirectory / "arp_engine.dll");
-    core::pmr::Vector<scriptvm::Value> arguments{&core::defaultCpuMemoryResource()};
-    arguments.emplace_back(scriptvm::makeString(sourcePath.generic_string()));
-    arguments.emplace_back(scriptvm::makeString(root.generic_string()));
+    core::pmr::Vector<script::Value> arguments{&core::defaultCpuMemoryResource()};
+    arguments.emplace_back(script::makeString(sourcePath.generic_string()));
+    arguments.emplace_back(script::makeString(root.generic_string()));
     const auto cycle = [&](const char* entry) {
         auto result = runner.runFileFunction(
             root / "tests/fixtures/asset_importer/script_glb_source.arp", entry, arguments);
@@ -33,7 +33,7 @@ int main(int argc, char** argv)
             std::fprintf(stderr, "Interpreter source: %s\n", result.diagnostics.c_str());
         assert(result.success);
         int status = -1;
-        assert(scriptvm::tryGetInt(result.value, status));
+        assert(script::tryGetInt(result.value, status));
         if (status)
             std::fprintf(stderr, "Interpreter source status %d\n", status);
         assert(status == 0);
@@ -43,14 +43,14 @@ int main(int argc, char** argv)
     // invoking the native functions from a fixture script.
     auto exportArguments = arguments;
     const auto reportPath = scratch / "report.yaml";
-    exportArguments.emplace_back(scriptvm::makeString(reportPath.generic_string()));
+    exportArguments.emplace_back(script::makeString(reportPath.generic_string()));
     auto exported = runner.runFileFunction(
         root / "tests/fixtures/asset_importer/script_unity_import.arp", "export", exportArguments);
     if (!exported.success)
         std::fprintf(stderr, "production GLB export: %s\n", exported.diagnostics.c_str());
     assert(exported.success);
     int exportStatus = -1;
-    assert(scriptvm::tryGetInt(exported.value, exportStatus) && exportStatus == 0);
+    assert(script::tryGetInt(exported.value, exportStatus) && exportStatus == 0);
     const auto report = core::readTextFile(reportPath, 65536);
     assert(report.success && report.text.find("vertexCount: 9") != core::pmr::String::npos
         && report.text.find("jointCount: 7") != core::pmr::String::npos);

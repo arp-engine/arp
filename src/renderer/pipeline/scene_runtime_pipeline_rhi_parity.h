@@ -3,7 +3,7 @@
 #include "core/api.h"
 #include "core/memory/cpu_allocator.h"
 #include "renderer/pipeline/scene_runtime_pipeline_payload.h"
-#include "renderer/pipeline/scene_runtime_render_pipeline.h"
+#include "renderer/pipeline/scene_runtime_semantics.h"
 #include "renderer/rhi_draw_plan_bridge.h"
 #include "renderer/scene_runtime_frame_rhi_planner.h"
 #include "rhi/semantics/native_backend_capabilities.h"

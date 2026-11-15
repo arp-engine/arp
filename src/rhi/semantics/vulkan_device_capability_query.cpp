@@ -65,10 +65,10 @@ NativeBackendCapabilityContract buildVulkanNativeCapabilityContract(
     addFeature(contract, NativeBackendFeature::StorageTextureBinding);
     addFeature(contract, NativeBackendFeature::StorageBufferBinding);
 
-    // Scene geometry ray queries are lowered to the software BVH compute path
-    // on Vulkan, which requires only the core compute and storage-buffer
-    // capabilities reported above.
-    addFeature(contract, NativeBackendFeature::SceneGeometryRayQuery);
+    // The versioned core descriptor contract supports a structured storage
+    // buffer pair. Compute availability and workload validity are independent
+    // gates checked by their semantic owners.
+    addFeature(contract, NativeBackendFeature::StructuredStorageBufferPair);
 
     // Per-format storage-texture probe for Rg16Float. Vulkan core allows
     // VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT

@@ -134,7 +134,7 @@ void docs_and_sources_use_canonical_vocabulary()
         root / "src/ui/ui_document_resource.cpp",
         root / "src/ui/ui_atlas_image_resource.cpp",
         root / "src/renderer/ui/ui_atlas_texture_resource.cpp",
-        root / "src/renderer/ui/ui_startup_bundle_resource.cpp",
+        root / "src/ui/presentation/ui_startup_bundle_resource.cpp",
         root / "games/pika/app/pika_visible_ui_startup_resource.cpp",
         root / "games/pika/app/visible_character_runtime.cpp",
     };

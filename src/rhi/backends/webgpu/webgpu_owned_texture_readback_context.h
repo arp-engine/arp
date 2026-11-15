@@ -1,6 +1,6 @@
 #pragma once
 #include "rhi/backends/webgpu/webgpu_owned_texture_readback_preparation.h"
-#include "rhi/frontend/transfer_readback_owned_preparation.h"
+#include "rhi/frontend/transfer/transfer_readback_owned_preparation.h"
 
 namespace arp::test {
 class WebGpuOwnedReadbackContextFixture;

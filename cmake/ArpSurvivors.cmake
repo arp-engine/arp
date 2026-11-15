@@ -16,10 +16,9 @@ target_include_directories(arp_physics2d_tests PRIVATE src)
 target_compile_options(arp_physics2d_tests PRIVATE -UNDEBUG)
 target_link_libraries(arp_physics2d_tests PRIVATE arp_physics2d)
 add_test(NAME arp_physics2d_tests COMMAND arp_physics2d_tests)
-add_library(arp_2d_resources STATIC src/2d/sprite_resources.cpp src/2d/tile_resources.cpp src/2d/tile_map_runtime.cpp)
-target_sources(arp_2d_resources PRIVATE src/ui/ui_bitmap_font_resource.cpp)
+add_library(arp_2d_resources STATIC src/2d/tile_resources.cpp src/2d/tile_map_runtime.cpp)
 target_include_directories(arp_2d_resources PUBLIC src)
-target_link_libraries(arp_2d_resources PUBLIC arp_resource arp_assets arp_physics2d)
+target_link_libraries(arp_2d_resources PUBLIC arp_resource arp_assets arp_physics2d arp_sprite_render_contracts arp_sprite_resources arp_ui_render_resources)
 add_library(arp_2d_renderer STATIC src/renderer/scene_2d_renderer.cpp src/renderer/scene_2d_ordered.cpp)
 add_library(arp_scene_assets STATIC src/scene/scene_asset_resource.cpp src/scene/scene_reflection_persistence.cpp src/scene/scene_component_persistence.cpp src/scene/scene_asset_package.cpp)
 arp_reflection_generate(
@@ -45,17 +44,28 @@ arp_reflection_generate(
 target_include_directories(arp_scene_assets PUBLIC src)
 target_link_libraries(arp_scene_assets PUBLIC arp_scene arp_resource)
 target_include_directories(arp_2d_renderer PUBLIC src)
-target_link_libraries(arp_2d_renderer PUBLIC arp_2d_resources arp_renderer)
+target_link_libraries(arp_2d_renderer PUBLIC arp_renderer arp_sprite_render_contracts)
 add_executable(arp_scene_2d_resource_tests tests/contract/scene_2d_resource_tests.cpp)
 target_include_directories(arp_scene_2d_resource_tests PRIVATE . src)
 target_compile_definitions(arp_scene_2d_resource_tests PRIVATE ARP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 target_compile_options(arp_scene_2d_resource_tests PRIVATE -UNDEBUG)
 target_link_libraries(arp_scene_2d_resource_tests PRIVATE arp_2d_resources arp_2d)
 add_test(NAME arp_scene_2d_resource_tests COMMAND arp_scene_2d_resource_tests)
+add_executable(arp_sprite_render_publisher_tests tests/contract/sprite_render_publisher_tests.cpp)
+target_include_directories(arp_sprite_render_publisher_tests PRIVATE . src)
+target_compile_definitions(arp_sprite_render_publisher_tests PRIVATE ARP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_options(arp_sprite_render_publisher_tests PRIVATE -UNDEBUG)
+target_link_libraries(arp_sprite_render_publisher_tests PRIVATE arp_2d_resources arp_render_world_contracts arp_shader arp_rhi_null arp_fkyaml_headers arp_script_runtime)
+arp_add_mingw_static_runtime(arp_sprite_render_publisher_tests)
+add_test(NAME arp_sprite_render_publisher_contract COMMAND arp_sprite_render_publisher_tests)
+add_test(NAME arp_sprite_render_publisher_null_hidden_frame COMMAND arp_sprite_render_publisher_tests --null-hidden-frame)
+set_tests_properties(arp_sprite_render_publisher_contract arp_sprite_render_publisher_null_hidden_frame
+    PROPERTIES TIMEOUT 30 LABELS "render-world;sprite;contract" WORKING_DIRECTORY "${CMAKE_BINARY_DIR}")
 add_executable(arp_gui_ordered_plan_tests tests/contract/gui_ordered_plan_tests.cpp
     src/renderer/gui/gui_ordered_renderer.cpp)
 target_include_directories(arp_gui_ordered_plan_tests PRIVATE src)
 target_link_libraries(arp_gui_ordered_plan_tests PRIVATE arp_render_graph arp_rhi arp_rhi_semantics arp_2d_resources)
+target_link_libraries(arp_gui_ordered_plan_tests PRIVATE arp_rhi_null arp_test_null_hidden_frame)
 target_compile_options(arp_gui_ordered_plan_tests PRIVATE -UNDEBUG)
 arp_add_mingw_static_runtime(arp_gui_ordered_plan_tests)
 add_test(NAME arp_gui_ordered_plan_tests COMMAND arp_gui_ordered_plan_tests)
@@ -70,7 +80,8 @@ add_test(NAME arp_ui_bitmap_font_cook_tests
 add_executable(arp_basic_forward_contract_tests tests/contract/basic_forward_contract_tests.cpp
     src/renderer/pipeline/basic_forward_contract.cpp
     src/renderer/pipeline/basic_forward_pipeline.cpp src/renderer/pipeline/render_pipeline.cpp)
-target_link_libraries(arp_basic_forward_contract_tests PRIVATE arp_resource arp_render_graph arp_rhi arp_rhi_semantics arp_scriptvm_runtime)
+target_link_libraries(arp_basic_forward_contract_tests PRIVATE arp_resource arp_render_graph arp_rhi arp_rhi_semantics arp_script_runtime)
+target_link_libraries(arp_basic_forward_contract_tests PRIVATE arp_rhi_null arp_test_null_hidden_frame)
 target_compile_options(arp_basic_forward_contract_tests PRIVATE -UNDEBUG)
 arp_add_mingw_static_runtime(arp_basic_forward_contract_tests)
 add_test(NAME arp_basic_forward_contract_tests COMMAND arp_basic_forward_contract_tests)
@@ -82,10 +93,10 @@ arp_add_mingw_static_runtime(arp_cpu_work_measurement_tests)
 add_test(NAME arp_cpu_work_measurement_tests COMMAND arp_cpu_work_measurement_tests)
 # Use the toolchain's declared link-group support. Emscripten does not define
 # RESCAN; the ordinary target dependencies remain explicit on that toolchain.
-set(arp_scene_2d_resource_link_libs arp_resource arp_scriptvm_host_plugin_runtime)
+set(arp_scene_2d_resource_link_libs arp_resource arp_script_host_plugin_runtime)
 if(CMAKE_CXX_LINK_GROUP_USING_RESCAN_SUPPORTED OR CMAKE_LINK_GROUP_USING_RESCAN_SUPPORTED)
     set(arp_scene_2d_resource_link_libs
-        "$<LINK_GROUP:RESCAN,arp_resource,arp_scriptvm_host_plugin_runtime>")
+        "$<LINK_GROUP:RESCAN,arp_resource,arp_script_host_plugin_runtime>")
 endif()
 add_executable(arp_scene_2d_services_tests tests/contract/scene_2d_services_tests.cpp)
 target_include_directories(arp_scene_2d_services_tests PRIVATE . src)
@@ -136,7 +147,7 @@ add_library(arp_survivors_gameplay_text STATIC examples/survivors/gameplay_text.
 include(cmake/ArpExampleStartupFiles.cmake)
 include(cmake/ArpSurvivorsScriptExportValidation.cmake)
 target_include_directories(arp_survivors_gameplay_text PUBLIC src)
-target_link_libraries(arp_survivors_gameplay_text PUBLIC arp_2d_resources arp_scriptvm_runtime)
+target_link_libraries(arp_survivors_gameplay_text PUBLIC arp_2d_resources arp_script_runtime)
 add_library(arp_survivors_gameplay_sources STATIC examples/survivors/gameplay_source_task.cpp
     examples/common/startup_resource_task.cpp)
 target_include_directories(arp_survivors_gameplay_sources PUBLIC src)
@@ -155,7 +166,7 @@ target_link_libraries(arp_survivors_codegen_io PUBLIC arp_survivors_gameplay_sou
     arp_survivors_content_sources arp_example_startup_files arp_cold_tool_files)
 add_executable(arp_survivors_script_codegen examples/survivors/script_codegen.cpp)
 target_include_directories(arp_survivors_script_codegen PRIVATE examples/survivors src)
-target_link_libraries(arp_survivors_script_codegen PRIVATE arp_survivors_codegen_io arp_script_components arp_scene_script_reflection arp_scene2d_script_reflection arp_scriptvm_aot_tooling)
+target_link_libraries(arp_survivors_script_codegen PRIVATE arp_survivors_codegen_io arp_script_components arp_scene_script_reflection arp_scene2d_script_reflection arp_script_aot_tooling)
 if(MINGW)
     target_link_options(arp_survivors_script_codegen PRIVATE -municode)
 endif()
@@ -185,7 +196,7 @@ add_custom_target(arp_survivors_script_outputs DEPENDS
 add_library(arp_survivors_script STATIC "${survivors_aot_dir}/survivors.gen.cpp")
 add_dependencies(arp_survivors_script arp_survivors_script_outputs)
 target_include_directories(arp_survivors_script PRIVATE src "${survivors_aot_dir}")
-target_link_libraries(arp_survivors_script PUBLIC arp_scriptvm_aot_tooling)
+target_link_libraries(arp_survivors_script PUBLIC arp_script_aot_tooling)
 add_library(arp_survivors_game STATIC examples/survivors/game.cpp)
 
 # Example-owned startup inputs; no dependency on Editor or game simulation.
@@ -222,7 +233,9 @@ add_test(NAME arp_survivors_full_memory_tests COMMAND arp_survivors_game_tests -
 set_tests_properties(arp_survivors_full_memory_tests PROPERTIES TIMEOUT 1200)
 target_include_directories(arp_survivors PRIVATE src)
 target_link_libraries(arp_survivors PRIVATE arp_survivors_game arp_rhi arp_rhi_semantics arp_core
-    arp_survivors_gameplay_sources arp_survivors_content_sources arp_example_startup_files arp_survivors_records)
+    arp_survivors_gameplay_sources arp_survivors_content_sources arp_example_startup_files arp_survivors_records
+    arp_render_world_contracts)
+target_link_libraries(arp_survivors PRIVATE arp_rhi_null arp_test_null_hidden_frame)
 arp_add_mingw_static_runtime(arp_survivors)
 add_test(NAME arp_survivors_null_smoke COMMAND arp_survivors --null-smoke --seed 42)
 set_tests_properties(arp_survivors_null_smoke PROPERTIES TIMEOUT 30)
@@ -232,8 +245,19 @@ if(WIN32)
     target_include_directories(arp_survivors PRIVATE "C:/Program Files/RenderDoc")
     target_compile_definitions(arp_survivors PRIVATE ARP_RENDERDOC_APP_AVAILABLE=1)
     target_link_libraries(arp_survivors PRIVATE arp_2d_renderer arp_platform
-        "$<LINK_GROUP:RESCAN,arp_gui,arp_ui_runtime,arp_resource>" arp_scriptvm_aot_tooling)
+        "$<LINK_GROUP:RESCAN,arp_gui,arp_ui_runtime,arp_resource,arp_ui_render_resources,arp_sprite_resources>" arp_script_aot_tooling)
     add_dependencies(arp_survivors arp_compile_shaders)
+    # The embedded engine executable may live below CMAKE_BINARY_DIR. Ship the
+    # complete generated artifact set at the sample's declared relative path.
+    foreach(extension IN ITEMS slang spv metal wgsl reflection.yaml artifact-set.yaml)
+        set(sprite_shader "${CMAKE_BINARY_DIR}/shaders/scene_2d_sprites.${extension}")
+        add_custom_command(TARGET arp_survivors POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:arp_survivors>/shaders"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${sprite_shader}"
+                "$<TARGET_FILE_DIR:arp_survivors>/shaders/scene_2d_sprites.${extension}"
+            VERBATIM)
+        set_property(TARGET arp_survivors APPEND PROPERTY LINK_DEPENDS "${sprite_shader}")
+    endforeach()
     add_test(NAME arp_survivors_vulkan_hidden_smoke COMMAND arp_survivors --script-aot --hidden --autoplay --fixed-step --frames 120 --mute --save-dir "${CMAKE_BINARY_DIR}/survivors-smoke-save")
     add_test(NAME arp_survivors_interpreter_hidden_smoke COMMAND arp_survivors --script-interpreter --hidden --autoplay --fixed-step --frames 120 --mute --save-dir "${CMAKE_BINARY_DIR}/survivors-interpreter-smoke-save")
     add_test(NAME arp_survivors_interpreter_menu_smoke COMMAND arp_survivors --script-interpreter --hidden --fixed-step --frames 2 --mute --save-dir "${CMAKE_BINARY_DIR}/survivors-interpreter-menu-save")
@@ -256,8 +280,9 @@ if(WIN32)
     target_compile_definitions(arp_scene_2d_vulkan_hidden_smoke PRIVATE
         ARP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}" ARP_SHADER_DIR="${CMAKE_BINARY_DIR}/shaders" ARP_RENDERDOC_APP_AVAILABLE=1)
     target_compile_options(arp_scene_2d_vulkan_hidden_smoke PRIVATE -UNDEBUG)
-    target_link_libraries(arp_scene_2d_vulkan_hidden_smoke PRIVATE arp_scene_assets arp_2d_renderer arp_physics2d arp_platform arp_rhi arp_rhi_semantics
-        "$<LINK_GROUP:RESCAN,arp_gui,arp_ui_runtime,arp_resource>" arp_scriptvm_runtime arp_scriptvm_ir arp_scriptvm_frontend arp_scriptvm_interpreter arp_scriptvm_aot_tooling)
+    target_link_libraries(arp_scene_2d_vulkan_hidden_smoke PRIVATE arp_scene_assets arp_2d arp_2d_renderer arp_2d_resources arp_physics2d arp_platform arp_rhi arp_rhi_semantics
+        "$<LINK_GROUP:RESCAN,arp_gui,arp_ui_runtime,arp_resource,arp_ui_render_resources,arp_sprite_resources>" arp_script_runtime arp_script_ir arp_script_frontend arp_script_interpreter arp_script_aot_tooling)
+    target_link_libraries(arp_scene_2d_vulkan_hidden_smoke PRIVATE arp_render_world_contracts)
     arp_add_mingw_static_runtime(arp_scene_2d_vulkan_hidden_smoke)
     add_dependencies(arp_scene_2d_vulkan_hidden_smoke arp_compile_shaders)
     add_test(NAME arp_scene_2d_vulkan_hidden_smoke COMMAND arp_scene_2d_vulkan_hidden_smoke)

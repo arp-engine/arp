@@ -3,6 +3,7 @@
 #include "core/memory/cpu_allocator.h"
 #include "rhi/backends/webgpu/webgpu_commands.h"
 #include "rhi/backends/webgpu/webgpu_native_runtime.h"
+#include "rhi/frontend/memory/memory_upload_staging_budget.h"
 #include "rhi/gpu_device.h"
 #include "rhi/semantics/native_backend_capabilities.h"
 #include "rhi/semantics/webgpu_runtime_profile.h"
@@ -43,6 +44,7 @@ struct WebGpuRhiDeviceDesc {
     std::uint32_t pushConstantUploadRingByteCapacity = 0;
     // Transfer staging has a separate budget from push-constant uploads.
     std::uint64_t uploadStagingByteCapacity = 0;
+    rhi::semantics::UploadStagingMetadataBudget uploadStagingMetadata;
     bool enableCanvasLifecycleDiagnostics = true;
     bool enableResizeDiagnostics = true;
     bool enableSurfaceLostDiagnostics = true;
@@ -52,9 +54,13 @@ struct WebGpuRhiDeviceDesc {
     bool allowBlockingSurfaceAcquire = false;
     bool allowPerDrawPipelineCreation = false;
     bool allowPerFrameShaderCompilation = false;
+    // Fixed DeviceDiagnostics/1 observer; an empty owner disables observation.
+    std::shared_ptr<const rhi::DiagnosticSink> diagnosticSink;
 };
 
 struct WebGpuRhiDeviceReport {
+    // First bounded creation failure; diagnostics retains the cold detailed report.
+    rhi::Status creationStatus;
     bool success = false;
     std::pmr::string diagnostics;
     rhi::Backend backend = rhi::Backend::WebGPU;
@@ -62,7 +68,7 @@ struct WebGpuRhiDeviceReport {
     bool computePromotionValidated = false;
     bool storageTexturePromotionValidated = false;
     bool storageBufferPromotionValidated = false;
-    bool sceneGeometryRayQueryPromotionValidated = false;
+    bool structuredStorageBufferPairPromotionValidated = false;
     bool backendDescriptorGroupsIntegrated = false;
     bool backendDescriptorVocabularyHiddenFromPublicApi = true;
     bool pushConstantUploadRingEmulated = false;
@@ -88,6 +94,8 @@ struct WebGpuRhiDeviceReport {
     bool uploadStagingNativeHandlesHidden = true;
     bool uploadStagingBounded = false;
     std::uint64_t uploadStagingByteCapacity = 0;
+    rhi::semantics::UploadStagingMetadataLowering uploadStagingMetadataLowering;
+    std::uint64_t retainedUploadSliceMetadataBytes = 0;
     bool publicDeviceRuntimeBackingRequired = false;
     bool publicDeviceNativeDeviceAvailable = false;
     bool publicDeviceWgpuBackedObjects = false;
@@ -138,11 +146,12 @@ WebGpuRhiDeviceReport describeWebGpuRhiDevice(const WebGpuRhiDeviceDesc& desc);
 WebGpuRhiCanvasLifecycleReport describeWebGpuRhiCanvasLifecycle(
     const WebGpuRhiDeviceDesc& desc, WebGpuRhiCanvasEvent event);
 
-arp::core::UniquePtr<rhi::GpuDevice> createWebGpuRhiDevice(const WebGpuRhiDeviceDesc& desc);
+rhi::Result<arp::core::UniquePtr<rhi::GpuDevice>> createWebGpuRhiDevice(
+    const WebGpuRhiDeviceDesc& desc);
 
 // HostDiagnosticDevice/1: explicit host contract fixture, not native execution.
 // Rejected when a native device exists; no default version or implicit opt-in.
-arp::core::UniquePtr<rhi::GpuDevice> createWebGpuRhiHostDiagnosticDevice(
+rhi::Result<arp::core::UniquePtr<rhi::GpuDevice>> createWebGpuRhiHostDiagnosticDevice(
     const WebGpuRhiDeviceDesc& desc, std::uint32_t contractVersion);
 
 WebGpuNativeCommandStats inspectWebGpuRhiNativeCommandStats(const rhi::GpuDevice& device);

@@ -1,9 +1,10 @@
 #pragma once
 
+#include "3d/terrain/integration/scene_terrain_preparation.h"
 #include "3d/terrain/terrain_physics_binding.h"
-#include "renderer/scene_terrain_preparation.h"
 #include "renderer/terrain_vegetation_binding.h"
 #include "renderer/terrain_vegetation_gpu_publication.h"
+#include "rhi/frontend/memory/memory_shutdown_drain.h"
 
 namespace arp::engine {
 
@@ -40,12 +41,12 @@ public:
     };
 
     TerrainSceneSession(const resource::ResourceManager& resources,
-        renderer::RuntimeScene& runtime,
+        scene::SceneResourceBindings& runtime,
         physics::PhysicsWorld& world);
     // Explicit instance-GPU participant; no draw authority. The device outlives
     // session and readers. Drain accepted work before destruction.
     TerrainSceneSession(const resource::ResourceManager& resources,
-        renderer::RuntimeScene& runtime,
+        scene::SceneResourceBindings& runtime,
         physics::PhysicsWorld& world,
         rhi::GpuDevice& device,
         const renderer::TerrainVegetationGpuUpload::Desc& upload);
@@ -97,7 +98,7 @@ private:
         core::pmr::String& diagnostics);
 
     const resource::ResourceManager& resources_;
-    renderer::RuntimeScene& runtime_;
+    scene::SceneResourceBindings& runtime_;
     physics::PhysicsWorld& world_;
     renderer::SceneTerrainPreparation preparation_;
     physics::TerrainPhysicsBinding collider_;

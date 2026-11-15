@@ -1,4 +1,4 @@
-#include "scriptvm/aot/aot_codegen_v5.h"
+#include "script/aot/aot_codegen_v5.h"
 #include "tests/fixtures/script_component_fixture.h"
 
 #include <cstdio>
@@ -8,7 +8,7 @@
 int main(int argc, char** argv)
 {
     using namespace arp;
-    using namespace scriptvm;
+    using namespace script;
     if (argc != 3 && argc != 4)
         return 2;
     const bool domains = argc == 4;

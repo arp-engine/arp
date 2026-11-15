@@ -1,16 +1,16 @@
 #pragma once
 #include "2d/scene_component_factory.h"
 #include "scene/script_component_module.h"
-#include "scriptvm/plugin/plugin_runtime_scope.h"
+#include "script/plugin/plugin_runtime_scope.h"
 
-bool arp_add_arp_scene_static_plugin(arp::scriptvm::StaticPluginCatalog&);
-bool arp_add_arp_scene2d_static_plugin(arp::scriptvm::StaticPluginCatalog&);
+bool arp_add_arp_scene_static_plugin(arp::script::StaticPluginCatalog&);
+bool arp_add_arp_scene2d_static_plugin(arp::script::StaticPluginCatalog&);
 
 namespace arp::tests {
 struct ScriptComponentFixture {
     scene::Scene mainScene;
     scene::MainSceneRegistry scenes;
-    scriptvm::ScriptPluginRuntimeScope scope;
+    script::ScriptPluginRuntimeScope scope;
     core::SharedPtr<physics2d::PhysicsWorld2D> world;
 
     bool installDomains()
@@ -34,9 +34,9 @@ struct ScriptComponentFixture {
             && bool(scope.modules().loadModule("arp_scene"));
     }
 
-    static scriptvm::AotExecutionBudgetV5 budget()
+    static script::AotExecutionBudgetV5 budget()
     {
-        scriptvm::AotExecutionBudgetV5 value;
+        script::AotExecutionBudgetV5 value;
         value.instructionLimit = 100000;
         value.recursionLimit = 64;
         value.maxContainerValues = 1024;

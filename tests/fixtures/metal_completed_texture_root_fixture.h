@@ -42,8 +42,8 @@ public:
 
     void prepareOriginalDevice(rhi::GpuDevice& device) const
     {
-        require(
-            device.prepareOriginalDeviceNativeResultLoss({1u, true, 1u, 2u, cpuBytes}, quota()));
+        require(device.prepareOriginalDeviceNativeResultLoss({1u, true, 1u, 2u, cpuBytes}, quota())
+                .diagnosticId());
     }
 
     void configureRegistration(rhi::OriginalResourceRegistrationBudget& b) const
@@ -57,12 +57,14 @@ public:
         const rhi::OriginalResourceRegistrationBudget& budget,
         const std::shared_ptr<core::CpuMemoryQuota>& owner) const
     {
-        const char* id = nullptr;
-        const auto loss = device.observeOriginalDeviceNativeLoss(id);
-        require(id);
+
+        const auto loss = device.observeOriginalDeviceNativeLoss();
+        loss.status().requireSuccess();
         assert(loss);
-        require(device.prepareOriginalDescriptorNativeLossRegistration(
-            {2u, true}, budget, owner, *loss));
+        require(device
+                .prepareOriginalDescriptorNativeLossRegistration(
+                    {2u, true}, budget, owner, loss.value())
+                .diagnosticId());
     }
 
     void configureAdmission(rhi::OriginalCommandAdmissionBudget& b) const
@@ -165,7 +167,7 @@ public:
         const auto cells = mipCount * layers;
         const bool hdr = td.format == TextureFormat::Rgba16Float;
         const auto pixelCpuBytes = sourceQuota->limitBytes();
-        const auto bytes = device.queryOriginalContentTextureAllocation(td, id);
+        const auto bytes = device.queryOriginalContentTextureAllocation(td).takeValue();
         require(id);
         assert(bytes);
         core::UniquePtr<GpuTexture> texture;
@@ -180,7 +182,7 @@ public:
         }
         {
             core::CpuMemoryQuotaScope scope(q[0]);
-            texture = device.createOriginalContentTexture(td, creation, q[1], id);
+            texture = device.createOriginalContentTexture(td, creation, q[1]).takeValue();
         }
         require(id);
         assert(texture);
@@ -190,11 +192,12 @@ public:
             assert(observed && observed <= creation.maxNativeAllocationBytes);
             auto oneLess = creation;
             oneLess.maxNativeAllocationBytes = observed - 1u;
-            {
+            const auto allocationRefusal = [&] {
                 core::CpuMemoryQuotaScope scope(q[0]);
-                assert(!device.createOriginalContentTexture(td, oneLess, q[1], id));
-            }
-            assert(id && device.memoryStats().allocatedBytes == baseline.allocatedBytes
+                return device.createOriginalContentTexture(td, oneLess, q[1]);
+            }();
+            assert(!allocationRefusal && !allocationRefusal.status().ok());
+            assert(device.memoryStats().allocatedBytes == baseline.allocatedBytes
                 && device.memoryStats().liveResourceCount == baseline.liveResourceCount);
             std::printf(
                 "NATIVE_ALLOCATION_OBSERVATION1_METAL_OK queried%llu observed%llu reserved%llu one-less-refused preserved-ledger\n",
@@ -473,13 +476,14 @@ public:
             const auto prepared = std::get<std::shared_ptr<const BindlessPreparedComputeBinding>>(
                 root->originalPrepared());
             auto encoder =
-                device->createCommandEncoder({"Completed color standalone refusal", 1u, 1u});
+                device->createCommandEncoder({"Completed color standalone refusal", 1u, 1u})
+                    .takeValue();
             assert(encoder);
             auto pass = encoder->beginComputePass({"Completed color standalone refusal"});
             assert(pass);
-            assert(pass->setPipeline(*prepared->owners()->desc().pipeline).success);
-            auto* indexed =
-                static_cast<BindlessPassExtension*>(pass->queryInterface(kExtensionBindlessCross));
+            assert(pass.value()->setPipeline(*prepared->owners()->desc().pipeline).ok());
+            auto* indexed = static_cast<BindlessPassExtension*>(
+                pass.value()->queryInterface(kExtensionBindlessCross));
             assert(indexed);
             core::pmr::Vector<BindlessResourceAccess> accesses;
             for (std::size_t i = 0u; i < root->size(); ++i) {
@@ -489,9 +493,10 @@ public:
             }
             const auto rejected = indexed->bindPreparedComputeBinding(
                 prepared, BindlessAccessArray(accesses.data(), accesses.size()));
-            assert(!rejected.success
-                && rejected.diagnostics == "RHI-METAL-COMPLETED-TEXTURE-ORIGINAL-ROOT-REQUIRED");
-            assert(pass->end().success);
+            assert(!rejected.ok()
+                && rejected.status().diagnosticIdView()
+                    == "RHI-METAL-COMPLETED-TEXTURE-ORIGINAL-ROOT-REQUIRED");
+            assert(pass.value()->end().ok());
         }
         std::array<std::shared_ptr<core::CpuMemoryQuota>, 8u> q;
         for (auto& owner : q)
@@ -607,7 +612,7 @@ public:
                 }
                 return nullptr;
             }));
-            blocked->wait();
+            blocked->wait().requireSuccess();
             assert(built->tx->status()
                 == (terminal == 3u ? OriginalCommandStateTransaction::Status::Invalidated
                                    : OriginalCommandStateTransaction::Status::Committed));

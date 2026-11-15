@@ -1,6 +1,6 @@
 #pragma once
 
-#include "rhi/frontend/command_model.h"
+#include "rhi/frontend/model/command_model.h"
 #include "rhi/gpu_common.h"
 
 // region original_command_descriptor_consumption

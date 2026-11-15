@@ -1,5 +1,6 @@
 #pragma once
 #include "renderer/pipeline/basic_forward_contract.h"
+#include "renderer/scene/render_scene.h"
 #include "renderer/volumetric_cloud/cloud_prepared_feature.h"
 #include "renderer/volumetric_cloud/cloud_prepared_history.h"
 #include "renderer/volumetric_cloud/cloud_scene_binding.h"
@@ -34,20 +35,20 @@ private:
 
 public:
     static const char* scene(render_graph::FrameGraph& graph,
-        const scene3d::Scene3DRenderQueue& queue,
+        const RenderDrawPacket& packet,
         const cloud::VolumetricCloudFeature& cloud,
         const cloud::CloudPreparedFeatureGraphContext& cloudGraph,
         render_graph::TextureHandle output,
         rhi::Extent2D extent)
     {
-        if (!queue.hasCloud())
+        if (!packet.environment.cloud)
             return "SCENE-CLOUD-COMPOSITION-CLOUD-ABSENT";
-        const auto* sceneBinding = cloud.preparedSceneBinding();
-        if (!sceneBinding || queue.cloud().densityResource != sceneBinding->authoredReference())
+        if (!cloud.matchesSceneResource(*packet.environment.cloud))
             return "SCENE-CLOUD-COMPOSITION-SCENE-BINDING";
-        if (queue.hasFog() || !queue.fogVolumes().empty() || queue.animationBindingCount()
-            || queue.lightCount())
-            return "SCENE-CLOUD-COMPOSITION-UNSUPPORTED-SCENE";
+        for (const auto& proxy : packet.proxies)
+            if (!std::holds_alternative<MeshProxy>(proxy.payload)
+                && !std::holds_alternative<TerrainProxy>(proxy.payload))
+                return "SCENE-CLOUD-COMPOSITION-UNSUPPORTED-SCENE";
         if (&graph != &cloudGraph.execution.graph() || output.id != cloudGraph.output.id)
             return "SCENE-CLOUD-COMPOSITION-GRAPH";
         if (graph.texture(output).desc().extent != rhi::Extent3D{extent.width, extent.height, 1u})
@@ -55,7 +56,7 @@ public:
         return nullptr;
     }
 
-    static const char* pending(const scene3d::Scene3DRenderQueue& queue,
+    static const char* pending(const RenderCloudState& state,
         cloud::VolumetricCloudFeature& cloud,
         const core::Mat4& vp,
         const BasicForwardLightingConstants& light)
@@ -64,7 +65,7 @@ public:
         if (!history || !history->constants())
             return "SCENE-CLOUD-COMPOSITION-PENDING-FRAME";
         const auto& pending = history->pendingFrame();
-        if (layerFields(queue.cloud().layer) != layerFields(pending.layer))
+        if (layerFields(state.layer) != layerFields(pending.layer))
             return "SCENE-CLOUD-COMPOSITION-LAYER";
         if (vp.m != pending.rasterViewProjection.m)
             return "SCENE-CLOUD-COMPOSITION-CAMERA";

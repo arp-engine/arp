@@ -1,8 +1,8 @@
+#include "../fixtures/null_hidden_frame_fixture.h"
 #include "rhi/backends/null/null_backend.h"
-#include "rhi/backends/null/null_hidden_frame_smoke.h"
-#include "rhi/frontend/command_render_pass_preparation.h"
-#include "rhi/frontend/query_pass_timing.h"
-#include "rhi/frontend/query_recording_storage.h"
+#include "rhi/frontend/command/command_render_pass_preparation.h"
+#include "rhi/frontend/query/query_pass_timing.h"
+#include "rhi/frontend/query/query_recording_storage.h"
 #include "tests/fixtures/cpu_quota_factory_fixture.h"
 
 #include <array>
@@ -185,7 +185,7 @@ void verifyContract()
     rejectBudget(invalid, "RHI-PASS-TIMING-POINT-CAPACITY");
     f.budget.maxPointVisits = result.pointVisits;
     assert(!Contract::inspect(points, f.stream, f.budget).diagnostic);
-    assert(!test::CpuQuotaFactoryFixture::verifyHotNoAllocation(
+    assert(!arp::test::CpuQuotaFactoryFixture::verifyHotNoAllocation(
         f.quotas, [&]() noexcept -> const char* {
             std::size_t calls = 0u;
             const auto visited = Contract::visit(points,
@@ -474,8 +474,8 @@ int main(int argc, char** argv)
     if (argc == 2 && std::string_view(argv[1]) == "--null-hidden-frame") {
         auto device = createNullDevice();
         assert(device);
-        NullHiddenFrameSmokeRunner runner(*device);
-        const auto report = runner.run({});
+
+        const auto report = arp::test::NullHiddenFrameFixture::run(*device);
         if (!report.success)
             std::fprintf(stderr, "%s\n", report.diagnostics.c_str());
         assert(report.success && report.submittedFrameCount == 2u

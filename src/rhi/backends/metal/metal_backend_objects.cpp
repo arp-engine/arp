@@ -1,7 +1,8 @@
 #include "rhi/backends/metal/metal_backend_objects.h"
 
-#include "rhi/frontend/buffer_placement.h"
-#include "rhi/frontend/pipeline_state_copy.h"
+#include "rhi/frontend/diagnostics/telemetry_direct_objects.h"
+#include "rhi/frontend/memory/buffer_placement.h"
+#include "rhi/frontend/pipeline/pipeline_state_copy.h"
 #include "rhi/gpu_common.h"
 
 #include <algorithm>
@@ -189,6 +190,13 @@ public:
 
     std::shared_ptr<MetalRhiNativeBufferPayload> nativePayload() const { return nativePayload_; }
 
+    bool registryMatches(const std::shared_ptr<MetalRhiResourceRegistry>& registry) const noexcept
+    {
+        const auto owner = registry_.lock();
+        return owner && registry && owner == registry
+            && core::SharedOwnerProjection::sameOwner(owner, registry);
+    }
+
 private:
     rhi::GpuResourceId id_;
     rhi::BufferDesc desc_;
@@ -215,7 +223,9 @@ public:
         : id_(id), desc_(std::move(desc)), allocation_(allocation),
           allocationReleaseToken_(std::move(allocationReleaseToken)),
           nativePayload_(std::move(nativePayload)), registry_(std::move(registry)),
-          state_(desc_, desc_.initialState)
+          state_(nativePayload_ && nativePayload_->presentationState
+                  ? *nativePayload_->presentationState
+                  : ownedState_.emplace(desc_, desc_.initialState))
     {
         bindOriginalRecordedState(state_);
         if (nativePayload_ && allocationReleaseToken_)
@@ -277,6 +287,13 @@ public:
         return nativePayload_;
     }
 
+    bool registryMatches(const std::shared_ptr<MetalRhiResourceRegistry>& registry) const noexcept
+    {
+        const auto owner = registry_.lock();
+        return owner && registry && owner == registry
+            && core::SharedOwnerProjection::sameOwner(owner, registry);
+    }
+
 private:
     core::LifetimeEpoch lifetime_;
     rhi::GpuResourceId id_;
@@ -286,7 +303,8 @@ private:
     std::shared_ptr<MetalRhiNativeTexturePayload> nativePayload_;
     MetalRhiNativeResourceObservation originalNativeIdentity_;
     std::weak_ptr<MetalRhiResourceRegistry> registry_;
-    rhi::common::RecordedTextureStateControl state_;
+    std::optional<rhi::common::RecordedTextureStateControl> ownedState_;
+    rhi::common::RecordedTextureStateControl& state_;
 };
 
 class MetalRhiBufferView final : public rhi::GpuBufferView {
@@ -460,36 +478,38 @@ rhi::ResourceAllocation metalRhiResourceAllocation(const MetalRhiAllocation& all
     };
 }
 
-arp::core::UniquePtr<rhi::GpuBuffer> createMetalRhiBuffer(rhi::GpuResourceId id,
+rhi::Result<arp::core::UniquePtr<rhi::GpuBuffer>> createMetalRhiBuffer(rhi::GpuResourceId id,
     const rhi::BufferDesc& desc,
     const rhi::ResourceAllocation& allocation,
     std::shared_ptr<void> allocationReleaseToken,
     std::shared_ptr<MetalRhiResourceRegistry> registry,
     std::shared_ptr<MetalRhiNativeBufferPayload> preparedPayload)
 {
+    using Output = rhi::Result<arp::core::UniquePtr<rhi::GpuBuffer>>;
     if (const auto* id =
             rhi::HostVisibleDeviceLocalBufferContract::validate(desc, rhi::Backend::Metal, false)) {
-        rhi::RhiErrorHandler::get().report(rhi::RhiSeverity::Error, id);
-        return {};
+        return Output::failure(id);
     }
     if (!validMetalBufferDesc(desc)) {
         // Metal memoryless storage is a texture-only attachment concept. A
         // transient buffer must not be silently created with private/shared
         // storage because that changes the lifetime and aliasing contract.
-        return nullptr;
+        return Output::failure("RHI-METAL-BUFFER-DESC");
     }
-    auto nativePayload = preparedPayload
-        ? std::move(preparedPayload)
-        : createMetalRhiNativeBufferPayload(desc, metalRhiMemoryPolicyFor(desc.memory));
+    auto nativePayload = std::move(preparedPayload);
     if (!nativePayload) {
-        return nullptr;
+        auto created =
+            createMetalRhiNativeBufferPayload(desc, metalRhiMemoryPolicyFor(desc.memory));
+        if (!created)
+            return Output::failure(created.status());
+        nativePayload = std::move(created).takeValue();
     }
-    return arp::core::makeUnique<MetalRhiBuffer>(id,
+    return Output::success(arp::core::makeUnique<MetalRhiBuffer>(id,
         desc,
         allocation,
         std::move(allocationReleaseToken),
         std::move(nativePayload),
-        std::move(registry));
+        std::move(registry)));
 }
 
 arp::core::UniquePtr<rhi::GpuBufferView> createMetalRhiBufferView(
@@ -665,7 +685,7 @@ rhi::ResourceBarrierResult setMetalState(Resource& resource,
     bool subresourceAware,
     core::MutationJournal* journal)
 {
-    rhi::ResourceBarrierResult result;
+    rhi::ResourceBarrierResult result{arp::rhi::Status::success()};
     result.resource = resource.id();
     result.before = desc.before;
     result.after = desc.after;
@@ -677,18 +697,20 @@ rhi::ResourceBarrierResult setMetalState(Resource& resource,
     result.destinationAccess = desc.destinationAccess;
     auto* metalResource = dynamic_cast<MetalResource*>(&resource);
     if (!metalResource || desc.resource != resource.id()) {
-        result.diagnostics = "RHI-METAL-BARRIER-RESOURCE-MISMATCH";
+        result =
+            result.withFailure(arp::rhi::Status::failure("RHI-METAL-BARRIER-RESOURCE-MISMATCH"));
         return result;
     }
     if (resource.state() != desc.before) {
-        result.diagnostics = "RHI-METAL-BARRIER-BEFORE-STATE-MISMATCH";
+        result = result.withFailure(
+            arp::rhi::Status::failure("RHI-METAL-BARRIER-BEFORE-STATE-MISMATCH"));
         return result;
     }
     if (const auto* diagnostic = metalResource->recordState(desc.after, journal)) {
-        result.diagnostics = diagnostic;
+        result = result.withFailure(arp::rhi::Status::failure(diagnostic));
         return result;
     }
-    result.success = true;
+
     return result;
 }
 
@@ -699,14 +721,14 @@ rhi::ResourceBarrierResult setMetalRhiBufferStateForBarrier(
 {
     auto* resource = dynamic_cast<MetalRhiBuffer*>(&buffer);
     if (resource && !resource->prepareRecordedState(journal))
-        return {false, "RHI-RESOURCE-STATE-RECORDING-CONFLICT"};
+        return {arp::rhi::Status::failure("RHI-RESOURCE-STATE-RECORDING-CONFLICT")};
     return setMetalState<rhi::GpuBuffer, MetalRhiBuffer>(buffer, desc, false, journal);
 }
 
 rhi::ResourceBarrierResult setMetalRhiTextureStateForBarrier(
     rhi::GpuTexture& texture, const rhi::ResourceBarrierDesc& desc, core::MutationJournal* journal)
 {
-    rhi::ResourceBarrierResult result;
+    rhi::ResourceBarrierResult result{arp::rhi::Status::success()};
     result.resource = texture.id();
     result.before = desc.before;
     result.after = desc.after;
@@ -717,21 +739,22 @@ rhi::ResourceBarrierResult setMetalRhiTextureStateForBarrier(
     result.sourceAccess = desc.sourceAccess;
     result.destinationAccess = desc.destinationAccess;
     if (texture.originalContentExclusive()) {
-        result.diagnostics = "RHI-TEXTURE-CONTENT-EXCLUSIVE-USE";
+        result = result.withFailure(arp::rhi::Status::failure("RHI-TEXTURE-CONTENT-EXCLUSIVE-USE"));
         return result;
     }
     auto* metalTexture = dynamic_cast<MetalRhiTexture*>(&texture);
     if (!metalTexture || desc.resource != texture.id()
         || !textureRangeWithin(texture.desc(), desc.textureSubresources)) {
-        result.diagnostics = "RHI-METAL-BARRIER-TEXTURE-RANGE-INVALID";
+        result = result.withFailure(
+            arp::rhi::Status::failure("RHI-METAL-BARRIER-TEXTURE-RANGE-INVALID"));
         return result;
     }
     if (const auto* diagnostic = metalTexture->recordSubresourceState(
             desc.textureSubresources, desc.before, desc.after, journal)) {
-        result.diagnostics = diagnostic;
+        result = result.withFailure(arp::rhi::Status::failure(diagnostic));
         return result;
     }
-    result.success = true;
+
     return result;
 }
 
@@ -754,37 +777,31 @@ bool prepareMetalRhiRecordedState(rhi::GpuTexture& texture, core::MutationJourna
     return resource && resource->prepareRecordedState(&journal);
 }
 
-rhi::ResourceBarrierResult prepareMetalRhiBufferForPoolReuse(rhi::GpuBuffer& buffer)
+rhi::Status prepareMetalRhiBufferForPoolReuse(rhi::GpuBuffer& buffer)
 {
-    if (buffer.state() == rhi::ResourceState::Undefined) {
-        return {
-            true, "", buffer.id(), rhi::ResourceState::Undefined, rhi::ResourceState::Undefined};
-    }
-    return setMetalRhiBufferStateForBarrier(
+    if (buffer.state() == rhi::ResourceState::Undefined)
+        return rhi::Status::success();
+    const auto result = setMetalRhiBufferStateForBarrier(
         buffer, {buffer.id(), {}, buffer.state(), rhi::ResourceState::Undefined});
+    return result.status();
 }
 
-rhi::ResourceBarrierResult prepareMetalRhiTextureForPoolReuse(rhi::GpuTexture& texture)
+rhi::Status prepareMetalRhiTextureForPoolReuse(rhi::GpuTexture& texture)
 {
     const auto* original = dynamic_cast<const MetalRhiTexture*>(&texture);
     const auto range = rhi::defaultTextureSubresourceRange(texture.desc());
     const auto state =
         original ? original->uniformState(range) : std::optional<rhi::ResourceState>{};
     if (!state)
-        return {false, "RHI-ORIGINAL-TEXTURE-STATE-NONUNIFORM", texture.id()};
-    if (*state == rhi::ResourceState::Undefined) {
-        return {true,
-            "",
-            texture.id(),
-            rhi::ResourceState::Undefined,
-            rhi::ResourceState::Undefined,
-            true};
-    }
-    return setMetalRhiTextureStateForBarrier(texture,
+        return rhi::Status::failure("RHI-ORIGINAL-TEXTURE-STATE-NONUNIFORM");
+    if (*state == rhi::ResourceState::Undefined)
+        return rhi::Status::success();
+    const auto result = setMetalRhiTextureStateForBarrier(texture,
         {texture.id(),
             rhi::defaultTextureSubresourceRange(texture.desc()),
             *state,
             rhi::ResourceState::Undefined});
+    return result.status();
 }
 
 void MetalRhiResourceRegistry::registerBuffer(const rhi::GpuBuffer& buffer)
@@ -983,6 +1000,20 @@ arp::core::UniquePtr<rhi::PipelineLayout> createMetalRhiPipelineLayout(
     return layout->pushConstantByteCount() > rhi::kL2AtomicPushConstantLimitBytes
         ? nullptr
         : std::move(layout);
+}
+
+bool metalRhiResourceRegistryMatches(const rhi::GpuBuffer& resource,
+    const std::shared_ptr<MetalRhiResourceRegistry>& registry) noexcept
+{
+    const auto* original = dynamic_cast<const MetalRhiBuffer*>(&resource);
+    return original && original->registryMatches(registry);
+}
+
+bool metalRhiResourceRegistryMatches(const rhi::GpuTexture& resource,
+    const std::shared_ptr<MetalRhiResourceRegistry>& registry) noexcept
+{
+    const auto* original = dynamic_cast<const MetalRhiTexture*>(&resource);
+    return original && original->registryMatches(registry);
 }
 
 } // namespace arp::rhi_metal

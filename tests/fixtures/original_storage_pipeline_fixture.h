@@ -3,9 +3,9 @@
 #include "original_bindless_root_assembly_fixture.h"
 #include "original_storage_entry_access_fixture.h"
 #include "original_texture_cell_descriptor_fixture.h"
-#include "rhi/frontend/bindless_compute_binding.h"
-#include "rhi/frontend/bindless_root_callback.h"
-#include "rhi/frontend/command_recording.h"
+#include "rhi/frontend/bindless/bindless_compute_binding.h"
+#include "rhi/frontend/bindless/bindless_root_callback.h"
+#include "rhi/frontend/command/command_recording.h"
 #include "rhi/semantics/bindless_original_preparation_lowering.h"
 
 namespace arp::test {
@@ -146,11 +146,13 @@ public:
                     std::array<core::UniquePtr<GpuBuffer>, 2u> results;
                     for (unsigned i = 0u; i < resultCount; ++i) {
                         core::CpuMemoryQuotaScope resourceScope(resources);
-                        results[i] = device.createBuffer({"storage pipeline result",
-                            4u * sizeof(std::uint32_t),
-                            ResourceUsage::StorageBuffer | ResourceUsage::CopySrc,
-                            MemoryUsage::CpuToGpu,
-                            ResourceState::ShaderWrite});
+                        results[i] = device
+                                         .createBuffer({"storage pipeline result",
+                                             4u * sizeof(std::uint32_t),
+                                             ResourceUsage::StorageBuffer | ResourceUsage::CopySrc,
+                                             MemoryUsage::CpuToGpu,
+                                             ResourceState::ShaderWrite})
+                                         .takeValue();
                         assert(results[i]);
                         require(snapshot->writeBuffer(snapshot->handle(3u, i), *results[i]));
                     }
@@ -325,33 +327,30 @@ public:
                             diagnostic));
                         assert(diagnostic == "RHI-BINDLESS-PREPARED-COMPUTE-POOL-FULL");
                         auto encoder =
-                            device.createCommandEncoder({"storage cold preparation gate", 1u, 1u});
+                            device.createCommandEncoder({"storage cold preparation gate", 1u, 1u})
+                                .takeValue();
                         assert(encoder);
                         auto pass = encoder->beginComputePass({"storage cold preparation gate"});
                         if (device.backend() == Backend::WebGPU) {
                             assert(!pass);
-                            const auto denied = encoder->lastValidation();
-                            if (denied.success)
-                                std::fprintf(
-                                    stderr, "Storage ordinary pass unexpectedly accepted\n");
-                            assert(!denied.success
-                                && denied.diagnostics
+                            assert(!pass.status()
+                                && pass.status().diagnosticIdView()
                                     == "RHI-WEBGPU-COMMAND-RECORDING-USAGE-UNPROVEN");
                         } else {
                             assert(pass);
-                            const auto denied = pass->setPipeline(*pipeline);
+                            const auto denied = pass.value()->setPipeline(*pipeline);
                             const auto expected = device.backend() == Backend::Vulkan
                                 ? "RHI-BINDLESS-ORIGINAL-PREPARATION-NOT-EXECUTABLE"
                                 : device.backend() == Backend::Metal
                                 ? "RHI-METAL-BINDLESS-PIPELINE-AUTHORIZATION-INVALID"
                                 : "RHI-WEBGPU-BINDLESS-PIPELINE-AUTHORIZATION-INVALID";
-                            if (denied.success || denied.diagnostics != expected)
+                            if (denied.ok() || denied.status().diagnosticIdView() != expected)
                                 std::fprintf(stderr,
                                     "Storage record gate: success=%u %s\n",
-                                    denied.success,
-                                    denied.diagnostics.c_str());
-                            assert(!denied.success && denied.diagnostics == expected);
-                            assert(pass->end().success);
+                                    denied.ok(),
+                                    denied.status().diagnosticId());
+                            assert(!denied.ok() && denied.status().diagnosticIdView() == expected);
+                            assert(pass.value()->end().ok());
                         }
                         binding.reset();
                         assert(!bindings.liveBindings() && !bindings.chargedBytes());

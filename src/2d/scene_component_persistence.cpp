@@ -5,12 +5,12 @@
 #include "2d/tile_map_resource_component.h"
 #include "scene/scene_asset_resource.h"
 
-namespace arp::scriptvm {
+namespace arp::script {
 class ModuleRegistration;
 }
 
 namespace arp::reflection::generated {
-bool register_scene2d_authoring_reflection(arp::scriptvm::ModuleRegistration*);
+bool register_scene2d_authoring_reflection(arp::script::ModuleRegistration*);
 }
 
 namespace arp::scene2d {

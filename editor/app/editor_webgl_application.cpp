@@ -277,12 +277,14 @@ void BrowserEditor::create(core::SharedPtr<const EditorWebStartupSources> source
                                       pipelines_[3]->shaderReflection().sourceSha256,
                                       {1, false, false}}),
         "EDITOR-WEB-GUI");
-    auto white = core::shareUnique(system_.gpuDevice()->createTexture({"web.solid",
+    auto whiteCreation = system_.gpuDevice()->createTexture({"web.solid",
         {1, 1, 1},
         rhi::TextureFormat::Rgba8Unorm,
         rhi::TextureUsage::Sampled | rhi::TextureUsage::CopyDst,
         rhi::MemoryUsage::GpuOnly,
-        rhi::ResourceState::ShaderRead}));
+        rhi::ResourceState::ShaderRead});
+    whiteCreation.status().requireSuccess();
+    auto white = core::shareUnique(std::move(whiteCreation).takeValue());
     if (!white)
         throw core::DiagnosticError("EDITOR-WEB-SOLID-TEXTURE");
     const std::array<std::uint8_t, 4> pixel{255, 255, 255, 255};
@@ -291,8 +293,7 @@ void BrowserEditor::create(core::SharedPtr<const EditorWebStartupSources> source
     upload.extent = {1, 1, 1};
     upload.bytesPerRow = 4;
     upload.bytes = pixel;
-    core::requireSuccessfulResult(system_.orderedGraphicsExecution()->uploadTexture(*white, upload),
-        "EDITOR-WEB-SOLID-UPLOAD");
+    (system_.orderedGraphicsExecution()->uploadTexture(*white, upload)).status().requireSuccess();
     core::requireSuccessfulResult(gui_->registerTexture({"web.solid", white}), "EDITOR-WEB-SOLID");
     core::requireSuccessfulResult(gui_->registerUnifiedAtlas(assets_->atlas()), "EDITOR-WEB-ATLAS");
     assets_->atlas().recordUploadsCompleted(assets_->atlas().pendingUploads().size());

@@ -1,7 +1,7 @@
 #pragma once
 
 #include "core/memory/cpu_allocator.h"
-#include "rhi/frontend/frame_lifecycle_model.h"
+#include "rhi/frontend/model/frame_lifecycle_model.h"
 #include "rhi/gpu_capabilities.h"
 #include "rhi/semantics/native_backend_capabilities.h"
 

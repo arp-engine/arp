@@ -8,6 +8,8 @@
 #include "original_depth_table_registration_fixture.h"
 #include "rhi/backends/webgpu/webgpu_backend_objects.h"
 #include "rhi/backends/webgpu/webgpu_pipeline_preparation.h"
+#include "rhi/frontend/pipeline/pipeline_single_entry_input.h"
+#include "rhi/frontend/pipeline/pipeline_state_copy.h"
 
 #include <cstdio>
 #include <type_traits>

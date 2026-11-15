@@ -2,6 +2,10 @@
 
 #include "rhi/backends/webgl/webgl_device.h"
 #include "rhi/backends/webgl/webgl_pipeline_internal.h"
+#include "rhi/frontend/memory/memory_shutdown_drain.h"
+#include "rhi/frontend/pipeline/pipeline_state_copy.h"
+
+#include <utility>
 
 namespace arp::rhi::tests {
 class WebGlCpuRetirementSmoke final {
@@ -44,23 +48,23 @@ public:
             dynamic_cast<webgl::WebGlRenderPipeline*>(pipeline.get())->impl->definition);
         definition.shaderPackage = nullptr;
         definition.depthFormat = definition.depthStencil.format = TextureFormat::Unknown;
-        auto clearPipeline = core::shareUnique(device.createRenderPipeline(definition));
+        auto clearPipeline = core::shareUnique(device.createRenderPipeline(definition).takeValue());
         auto& pipelines = device.pipelineCache();
         auto& descriptors = device.descriptorCache();
         RETIRE_REQUIRE(clearPipeline && pipelines.acquireRenderPipeline(definition)
-                && pipelines.acquirePipelineLayout(pipeline->layout()->desc())
+                && pipelines.acquirePipelineLayout(pipeline->layout()->desc()).takeValue()
                 && pipelines.entryCount() == 2,
             "CPU-RETIREMENT-ORIGINAL-PIPELINE-CACHE");
         DescriptorArenaDesc arenaDesc{"retirement", 1, 1};
-        auto* arena = descriptors.acquireDescriptorArena(arenaDesc);
+        auto* arena = descriptors.acquireDescriptorArena(arenaDesc).takeValue();
         DescriptorSetDesc setDesc;
         setDesc.layout.name = "retirement";
         setDesc.layout.bindings.push_back({0, DescriptorType::UniformBuffer, ShaderStage::Vertex});
-        auto* set = descriptors.acquireDescriptorSet(setDesc, arena);
+        auto* set = descriptors.acquireDescriptorSet(setDesc, arena).takeValue();
         BufferDesc bufferDesc;
         bufferDesc.sizeBytes = 64;
         bufferDesc.usage = ResourceUsage::UniformBuffer | ResourceUsage::CopyDst;
-        auto buffer = device.createBuffer(bufferDesc);
+        auto buffer = device.createBuffer(bufferDesc).takeValue();
         DescriptorBindingWrite write;
         write.type = DescriptorType::UniformBuffer;
         write.resourceKind = DescriptorResourceKind::Buffer;
@@ -73,12 +77,12 @@ public:
         desc.extent = {64, 64};
         desc.format = TextureFormat::Rgba8Unorm;
         desc.imageCount = 0;
-        auto canvas = device.createSwapchain(desc);
+        auto canvas = device.createSwapchain(desc).takeValue();
         RETIRE_REQUIRE(canvas, device.diagnostic());
         const auto frame = canvas->acquireNextFrame();
         auto image = canvas->acquiredImage(frame);
         auto target = device.canvasFramebuffer(*canvas, frame);
-        semantics::WebGlPreparedCommandsRequest request;
+        semantics::PreparedGraphicsCommandsRequest request;
         request.contractVersion = 1;
         request.prototypeOptIn = true;
         request.maxDraws = 1;
@@ -86,17 +90,17 @@ public:
         request.maxAnalysisIndices = 3;
         request.issue = {1, true, 3, 8, 12, 256 * 1024, 16};
         auto quota = core::makeShared<core::CpuMemoryQuota>(request.issue.maxCpuMetadataBytes);
-        RETIRE_REQUIRE(target && !device.prepareCommand(clearPipeline, target, request, quota),
+        RETIRE_REQUIRE(target && device.prepareCommand(clearPipeline, target, request, quota).ok(),
             "CPU-RETIREMENT-PREPARE-DISCARD");
-        auto encoder = device.createCommandEncoder({});
+        auto encoder = device.createCommandEncoder({}).takeValue();
         RETIRE_REQUIRE(encoder && quota->liveBytes(), "CPU-RETIREMENT-ENCODER-OWNS-QUOTA");
         encoder.reset();
         RETIRE_REQUIRE(!quota->liveBytes(), "CPU-RETIREMENT-DISCARDED-ENCODER-REFUNDS");
         auto retainedQuota =
             core::makeShared<core::CpuMemoryQuota>(request.issue.maxCpuMetadataBytes);
-        RETIRE_REQUIRE(!device.prepareCommand(clearPipeline, target, request, retainedQuota),
+        RETIRE_REQUIRE(device.prepareCommand(clearPipeline, target, request, retainedQuota).ok(),
             "CPU-RETIREMENT-PREPARE-EXTERNAL-COMMAND");
-        encoder = device.createCommandEncoder({});
+        encoder = device.createCommandEncoder({}).takeValue();
         RenderPassDesc passDesc;
         passDesc.colorAttachments.push_back({{},
             image.ref.image,
@@ -106,13 +110,13 @@ public:
             false,
             {},
             {0, 0, 1, 1}});
-        auto pass =
-            encoder ? encoder->beginRenderPass(passDesc) : core::UniquePtr<RenderPassEncoder>{};
-        RETIRE_REQUIRE(pass && pass->end().success, "CPU-RETIREMENT-RETAINED-RECORD");
+        RETIRE_REQUIRE(encoder, "CPU-RETIREMENT-RETAINED-ENCODER");
+        auto pass = encoder->beginRenderPass(passDesc).takeValue();
+        RETIRE_REQUIRE(pass && pass->end().ok(), "CPU-RETIREMENT-RETAINED-RECORD");
         auto commands = encoder->finish();
         RETIRE_REQUIRE(commands && retainedQuota->liveBytes(),
             "CPU-RETIREMENT-EXTERNAL-COMMAND-RETAINS-EXACT-QUOTA");
-        RETIRE_REQUIRE(!device.prepareCommand(clearPipeline, target, request, quota),
+        RETIRE_REQUIRE(device.prepareCommand(clearPipeline, target, request, quota).ok(),
             "CPU-RETIREMENT-PREPARE-CANCEL");
         auto* original = dynamic_cast<webgl::WebGlRenderPipeline*>(pipeline.get());
         auto domain = original->impl->object->domain;
@@ -132,12 +136,13 @@ public:
                 && !quota->liveBytes() && !pipelines.entryCount() && !descriptors.entryCount()
                 && !descriptors.budgetStats().current && !device.createCommandEncoder({})
                 && !device.createBuffer(bufferDesc) && !canvas->acquireNextFrame().success
-                && retainedQuota->liveBytes() && !device.queue().submit(*commands).hasAcceptedWork()
+                && retainedQuota->liveBytes()
+                && !device.queue().submit(*commands.value()).accepted()
                 && webgl::WebGlRenderPipeline::current(*original->impl)
                 && device.queue().submitCount() == submissions && rejectedDrain(device),
             "CPU-RETIREMENT-CLOSES-CANCELS-CLEARS-WITHOUT-GPU-COMPLETION");
         const auto retained = domain->live.objectCount;
-        commands.reset();
+        std::move(commands).takeValue().reset();
         pass.reset();
         encoder.reset();
         RETIRE_REQUIRE(

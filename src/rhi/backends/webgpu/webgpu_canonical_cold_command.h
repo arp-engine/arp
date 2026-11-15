@@ -2,7 +2,7 @@
 
 #include "rhi/backends/webgpu/webgpu_canonical_cold_admission.h"
 #include "rhi/backends/webgpu/webgpu_native_command_preparation.h"
-#include "rhi/frontend/command_recording.h"
+#include "rhi/frontend/command/command_recording.h"
 #include "rhi/semantics/command_lowering.h"
 
 namespace arp::rhi_webgpu {

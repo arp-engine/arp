@@ -1,7 +1,8 @@
 #pragma once
-
 #include "original_general_descriptor_source_fixture.h"
 #include "original_general_descriptor_write_fixture.h"
+#include "rhi/frontend/descriptor/descriptor_general_write_validation.h"
+#include "rhi/frontend/descriptor/descriptor_state_copy.h"
 
 namespace arp::test {
 class OriginalGeneralDescriptorSourceBrowserFixture final {
@@ -74,7 +75,7 @@ public:
                 rhi::DescriptorSetDesc desc;
                 desc.layout = rhi::DescriptorStateCopy::copy(
                     pipeline->originalLayoutOwner()->desc().descriptorLayouts[0]);
-                object = device.allocateOriginalDescriptorSet(arena, desc);
+                object = device.allocateOriginalDescriptorSet(arena, desc).takeValue();
                 assert(object);
             }
             const auto* uncommitted = object.get();

@@ -60,7 +60,7 @@ struct MetalStorageExecutionBackendFixture {
             }
             return nullptr;
         }));
-        blocked->wait();
+        blocked->wait().requireSuccess();
     }
 
     template <class T, std::size_t N>

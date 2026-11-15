@@ -3,7 +3,7 @@
 #include "rhi/backends/metal/metal_prepared_function_ownership.h"
 #include "rhi/backends/metal/metal_render_state_observation.h"
 #include "rhi/backends/metal/metal_zero_base_indirect_source.h"
-#include "rhi/frontend/bindless_image_and_indirect_validation.h"
+#include "rhi/frontend/bindless/bindless_image_and_indirect_validation.h"
 
 namespace arp::rhi_metal {
 // Prototype cold query only. No resource generation, snapshot or draw ticket.

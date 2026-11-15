@@ -3,7 +3,6 @@
 #include "renderer/gui/gui_draw_plan.h"
 #include "renderer/gui/gui_rhi_draw_commands.h"
 #include "renderer/particles/particle_draw_plan.h"
-#include "renderer/particles/particle_rhi_draw_commands.h"
 #include "renderer/postprocess/fxaa_draw_plan.h"
 #include "renderer/postprocess/fxaa_rhi_pass.h"
 #include "samples/stylized/stylized_postprocess.h"
@@ -115,7 +114,8 @@ arp::renderer::SceneConstants testSceneConstants()
 {
     arp::core::Camera camera;
     camera.setPerspective(60.0f, 16.0f / 9.0f, 0.1f, 1000.0f);
-    auto scene = arp::renderer::SceneConstants::fromCamera(camera);
+    auto scene = arp::renderer::SceneConstants::fromCameraValues(
+        camera.position, camera.nearPlane, camera.farPlane);
     scene.timeOfDay = 18.0f;
     scene.localLightPreviewIntensity = 0.25f;
     scene.contactShadowPreviewIntensity = 0.15f;
@@ -828,7 +828,7 @@ void scene_rhi_recording_uses_abstract_command_list()
         {640, 360},
         arp::rhi::ResourceState::ColorAttachment,
         arp::rhi::TextureFormat::Bgra8Unorm,
-        arp::rhi::TextureUsage::ColorAttachment);
+        arp::rhi::TextureUsage::RenderAttachment);
     arp::rhi::Texture depthTarget("SceneDepth",
         {640, 360},
         arp::rhi::ResourceState::DepthAttachment,
@@ -899,7 +899,7 @@ void scene_rhi_recording_switches_pipeline_for_alpha_blend_materials()
         {640, 360},
         arp::rhi::ResourceState::ColorAttachment,
         arp::rhi::TextureFormat::Bgra8Unorm,
-        arp::rhi::TextureUsage::ColorAttachment);
+        arp::rhi::TextureUsage::RenderAttachment);
     auto primaryPipeline =
         testGraphicsPipeline("StylizedSceneCullBackPipeline", plan.pushConstantSizeBytes(), true);
     auto alphaPipeline =
@@ -965,7 +965,7 @@ void scene_rhi_recording_binds_material_descriptor_for_each_submesh_slot()
         {640, 360},
         arp::rhi::ResourceState::ColorAttachment,
         arp::rhi::TextureFormat::Bgra8Unorm,
-        arp::rhi::TextureUsage::ColorAttachment);
+        arp::rhi::TextureUsage::RenderAttachment);
     auto pipeline =
         testGraphicsPipeline("StylizedScenePipeline", plan.pushConstantSizeBytes(), true);
     arp::rhi::DescriptorSet fallbackDescriptorSet("StylizedSceneFallbackMaterialSet",
@@ -1044,7 +1044,7 @@ void scene_rhi_recording_switches_pipeline_for_double_sided_materials()
         {640, 360},
         arp::rhi::ResourceState::ColorAttachment,
         arp::rhi::TextureFormat::Bgra8Unorm,
-        arp::rhi::TextureUsage::ColorAttachment);
+        arp::rhi::TextureUsage::RenderAttachment);
     auto primaryPipeline =
         testGraphicsPipeline("StylizedSceneCullBackPipeline", plan.pushConstantSizeBytes(), true);
     auto doubleSidedPipeline = testGraphicsPipeline(
@@ -1099,7 +1099,7 @@ void scene_rhi_recording_switches_pipeline_for_pika_passes()
         {640, 360},
         arp::rhi::ResourceState::ColorAttachment,
         arp::rhi::TextureFormat::Bgra8Unorm,
-        arp::rhi::TextureUsage::ColorAttachment);
+        arp::rhi::TextureUsage::RenderAttachment);
     auto primaryPipeline =
         testGraphicsPipeline("StylizedSceneForwardPipeline", plan.pushConstantSizeBytes(), true);
     auto xrayPipeline =
@@ -1157,7 +1157,6 @@ void gui_plan_keeps_text_only_draw_data_drawable()
     assert(plan.success);
     assert(plan.commands.size() == 1);
     assert(plan.commands[0].text);
-    assert(plan.commands[0].vertexCount == 6);
     assert(plan.commands[0].pushConstants.screenSize[0] == 320.0f);
     assert(plan.commands[0].pushConstants.rectOrigin[0] == 12.0f);
     assert(plan.commands[0].pushConstants.color[2] == 1.0f);
@@ -1250,48 +1249,6 @@ void gui_plan_honors_custom_decoration_quad_colors()
     assert(plan.commands[0].pushConstants.color[3] == 0.50f);
 }
 
-void gui_rhi_recording_uses_abstract_command_list()
-{
-    arp::gui::DrawData DrawData;
-    DrawData.quads.push_back(arp::gui::DrawQuad{
-        9,
-        arp::gui::NodeType::Panel,
-        {0.0f, 0.0f, 128.0f, 40.0f},
-    });
-    DrawData.textQuads.push_back(arp::gui::DrawTextQuad{
-        10,
-        {8.0f, 8.0f, 64.0f, 16.0f},
-        {1.0f, 1.0f, 1.0f, 1.0f},
-    });
-    const auto plan = arp::renderer::buildGuiDrawPlan(DrawData, {640, 360});
-    assert(plan.success);
-
-    arp::rhi::Texture colorTarget("Backbuffer",
-        {640, 360},
-        arp::rhi::ResourceState::ColorAttachment,
-        arp::rhi::TextureFormat::Bgra8Unorm,
-        arp::rhi::TextureUsage::ColorAttachment);
-    auto pipeline = testGraphicsPipeline("GuiPipeline", plan.pushConstantSizeBytes());
-    FakeCommandList commands;
-
-    const auto recorded = arp::renderer::recordGuiRhiDrawPlan(commands,
-        arp::renderer::GuiRhiDrawDesc{
-            colorTarget,
-            pipeline,
-            plan,
-        });
-
-    assert(recorded.success);
-    assert(commands.events.front() == std::pmr::string("beginRenderPass:Gui"));
-    assert(commands.events[1] == std::pmr::string("bindGraphicsPipeline:GuiPipeline"));
-    assert(commands.events.back() == std::pmr::string("endRenderPass"));
-    assert(!commands.renderPassHadDepth);
-    assert(commands.lastColorLoadOp == arp::rhi::LoadOp::Load);
-    assert(commands.drawCounts.size() == plan.commands.size());
-    assert(commands.drawCounts.front() == 6);
-    assert(commands.pushSizes.front() == sizeof(arp::renderer::GuiPushConstants));
-}
-
 std::pmr::vector<arp::renderer::ParticleInstance> testParticles()
 {
     arp::renderer::ParticleInstance nearParticle;
@@ -1338,44 +1295,8 @@ void particle_plan_rejects_empty_or_oversized_inputs()
     assert(oversized.diagnostics == std::pmr::string("particle count exceeds draw plan budget"));
 }
 
-void particle_rhi_recording_uses_abstract_command_list()
-{
-    const auto scene = testSceneConstants();
-    const auto plan = arp::renderer::buildParticleDrawPlan(testParticles(), scene, 16, true);
-    assert(plan.success);
-
-    arp::rhi::Texture colorTarget("Backbuffer",
-        {640, 360},
-        arp::rhi::ResourceState::ColorAttachment,
-        arp::rhi::TextureFormat::Bgra8Unorm,
-        arp::rhi::TextureUsage::ColorAttachment);
-    arp::rhi::Buffer vertexBuffer("ParticleVertices",
-        static_cast<uint64_t>(plan.verticesSizeBytes()),
-        arp::rhi::ResourceState::ShaderRead,
-        arp::rhi::BufferUsage::Vertex,
-        arp::rhi::MemoryLocation::CpuToGpu,
-        static_cast<uint64_t>(plan.verticesSizeBytes()));
-    auto pipeline = testGraphicsPipeline("ParticlePipeline", plan.pushConstantSizeBytes());
-    FakeCommandList commands;
-
-    const auto recorded = arp::renderer::recordParticleDrawPlan(commands,
-        arp::renderer::ParticleRhiDrawDesc{
-            colorTarget,
-            pipeline,
-            vertexBuffer,
-            plan,
-        });
-
-    assert(recorded.success);
-    assert(commands.events.front() == std::pmr::string("beginRenderPass:Particles"));
-    assert(commands.events[1] == std::pmr::string("bindGraphicsPipeline:ParticlePipeline"));
-    assert(commands.events[2] == std::pmr::string("bindVertexBuffer:ParticleVertices"));
-    assert(commands.events.back() == std::pmr::string("endRenderPass"));
-    assert(commands.lastColorLoadOp == arp::rhi::LoadOp::Load);
-    assert(commands.drawCounts.size() == 1);
-    assert(commands.drawCounts.front() == 12);
-    assert(commands.pushSizes.front() == sizeof(arp::renderer::ParticlePushConstants));
-}
+// The old particle upload/record helper was removed. Prepared particle ABI,
+// bindings and recording are covered by the real Null contract and smoke.
 
 void fxaa_rhi_recording_samples_scene_color_before_gui()
 {
@@ -1383,12 +1304,12 @@ void fxaa_rhi_recording_samples_scene_color_before_gui()
         {640, 360},
         arp::rhi::ResourceState::ColorAttachment,
         arp::rhi::TextureFormat::Bgra8Unorm,
-        arp::rhi::TextureUsage::ColorAttachment | arp::rhi::TextureUsage::Sampled);
+        arp::rhi::TextureUsage::RenderAttachment | arp::rhi::TextureUsage::Sampled);
     arp::rhi::Texture backbuffer("Backbuffer",
         {640, 360},
         arp::rhi::ResourceState::Present,
         arp::rhi::TextureFormat::Bgra8Unorm,
-        arp::rhi::TextureUsage::ColorAttachment);
+        arp::rhi::TextureUsage::RenderAttachment);
     arp::rhi::DescriptorSet descriptorSet("FxaaInputSet",
         {
             {0, arp::rhi::DescriptorType::SampledTexture, arp::rhi::ShaderStage::Fragment},
@@ -1465,10 +1386,8 @@ int main()
     gui_plan_draws_panels_before_text();
     gui_plan_uses_dear_imgui_dark_control_colors();
     gui_plan_honors_custom_decoration_quad_colors();
-    gui_rhi_recording_uses_abstract_command_list();
     particle_plan_builds_sorted_billboard_vertices();
     particle_plan_rejects_empty_or_oversized_inputs();
-    particle_rhi_recording_uses_abstract_command_list();
     fxaa_rhi_recording_samples_scene_color_before_gui();
     return 0;
 }

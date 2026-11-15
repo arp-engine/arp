@@ -1,6 +1,6 @@
 #include "scene/script_component_module.h"
 
-namespace arp::scriptvm {
+namespace arp::script {
 core::pmr::String ScriptComponentModule::compose(const core::pmr::String& source)
 {
     return core::pmr::String("# ARP ScriptComponent SDK contract 1\n"
@@ -380,4 +380,4 @@ core::UniquePtr<scene::Component> ScriptComponentModule::createInstance(scene::G
     instance->slot("component") = component->nativeReflectionObject();
     return component;
 }
-} // namespace arp::scriptvm
+} // namespace arp::script

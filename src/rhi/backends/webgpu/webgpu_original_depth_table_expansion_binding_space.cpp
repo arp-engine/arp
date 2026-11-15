@@ -1,6 +1,8 @@
 #include "rhi/backends/webgpu/webgpu_original_depth_table_expansion_binding_space.h"
 
 #include "rhi/backends/webgpu/webgpu_binding_space_lowering.h"
+#include "rhi/frontend/pipeline/pipeline_graphics_input.h"
+#include "rhi/frontend/pipeline/pipeline_single_entry_input.h"
 
 namespace arp::rhi_webgpu {
 namespace {

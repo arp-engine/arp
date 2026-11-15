@@ -4,8 +4,9 @@
 #include "renderer/frame/render_frame_payload_adapter.h"
 #include "renderer/frame/scene_runtime_payload_adapter.h"
 #include "renderer/pipeline/scene_runtime_pipeline_payload.h"
-#include "renderer/scene_runtime_frame.h"
+#include "scene/presentation/scene_runtime_metadata.h"
 #include "scene/scene_traversal_snapshot.h"
+#include "tests/fixtures/owned_render_payload.h"
 #include "ui/ui.h"
 
 #include <cassert>
@@ -13,19 +14,35 @@
 
 namespace {
 
-arp::renderer::CustomWorkloadPayloadRef makePayloadRef(
-    arp::renderer::CustomWorkloadPayloadKind kind,
-    const char* contractName,
-    std::uint32_t contractVersion)
-{
-    static int payloadToken = 0;
-    return {
-        kind,
-        &payloadToken,
-        contractName,
-        contractVersion,
-    };
-}
+struct GuiTag {
+    static constexpr auto name = "tests/GuiPayload";
+};
+
+struct SceneTag {
+    static constexpr auto name = "tests/ScenePayload";
+};
+
+struct MissingTag {
+    static constexpr auto name = "tests/MissingPayload";
+};
+
+struct RuntimeTag {
+    static constexpr auto name = arp::renderer::kSceneRuntimePipelinePayloadContract;
+};
+
+using GuiToken =
+    arp::test::RenderPayloadToken<arp::renderer::CustomWorkloadPayloadKind::GuiDrawData, GuiTag, 3>;
+using SceneV2Token = arp::test::
+    RenderPayloadToken<arp::renderer::CustomWorkloadPayloadKind::SceneDrawPlan, SceneTag, 2>;
+using MissingToken =
+    arp::test::RenderPayloadToken<arp::renderer::CustomWorkloadPayloadKind::SceneDrawPlan,
+        MissingTag>;
+using RuntimeV99Token = arp::test::
+    RenderPayloadToken<arp::renderer::CustomWorkloadPayloadKind::SceneDrawPlan, RuntimeTag, 99>;
+using RuntimeSpoofToken =
+    arp::test::RenderPayloadToken<arp::renderer::CustomWorkloadPayloadKind::SceneDrawPlan,
+        RuntimeTag,
+        arp::renderer::kSceneRuntimePipelinePayloadVersion>;
 
 void assertContains(const arp::core::pmr::String& haystack, const char* needle)
 {
@@ -60,8 +77,11 @@ public:
     arp::renderer::RenderFramePayloadAdapterKey key() const override { return key_; }
 
     arp::renderer::RenderFramePayloadAdapterResult adapt(
-        const arp::renderer::CustomWorkloadPayloadRef&) const override
+        const arp::renderer::OwnedRenderPayload& owner) const override
     {
+        ++calls_;
+        if (const auto* token = owner.as<GuiToken>())
+            lastValue_ = token->value;
         arp::renderer::RenderFramePayloadAdapterResult result;
         result.success = true;
         result.intent.contractName = key_.contractName;
@@ -69,8 +89,13 @@ public:
         return result;
     }
 
+    int calls() const { return calls_; }
+
+    int lastValue() const { return lastValue_; }
+
 private:
     arp::renderer::RenderFramePayloadAdapterKey key_;
+    mutable int calls_ = 0, lastValue_ = 0;
 };
 
 arp::scene::SceneTraversalSnapshot makeSnapshot()
@@ -168,24 +193,14 @@ arp::renderer::SceneRuntimePipelinePayload makeSceneRuntimePayload(
     const arp::renderer::RendererSceneRuntimeFrame& frame)
 {
     return {
-        &snapshot,
-        &cameras,
-        &queue3D,
-        &queue2D,
-        &uiQueue,
-        &frame,
+        frame,
     };
 }
 
-arp::renderer::CustomWorkloadPayloadRef makeSceneRuntimePayloadRef(
+arp::renderer::OwnedRenderPayload makeSceneRuntimePayloadRef(
     const arp::renderer::SceneRuntimePipelinePayload& payload)
 {
-    return {
-        arp::renderer::CustomWorkloadPayloadKind::SceneDrawPlan,
-        &payload,
-        arp::renderer::kSceneRuntimePipelinePayloadContract,
-        arp::renderer::kSceneRuntimePipelinePayloadVersion,
-    };
+    return arp::test::captureRenderPayload(payload);
 }
 
 void registry_looks_up_adapter_by_contract_key()
@@ -197,8 +212,12 @@ void registry_looks_up_adapter_by_contract_key()
     const auto registration = registry.registerAdapter(adapter);
     assert(registration.success);
 
-    const auto result = registry.adaptPayload(makePayloadRef(
-        arp::renderer::CustomWorkloadPayloadKind::GuiDrawData, "tests/GuiPayload", 3u));
+    auto input = [] {
+        return arp::test::captureRenderPayload(GuiToken{77});
+    }();
+    const auto result = registry.adaptPayload(input);
+    input = {};
+    assert(adapter.calls() == 1 && adapter.lastValue() == 77);
     assert(result.success);
     assert(result.intent.contractName == arp::core::pmr::String("tests/GuiPayload"));
     assert(result.intent.contractVersion == 3u);
@@ -211,17 +230,15 @@ void registry_reports_deterministic_failures()
 
     arp::renderer::RenderFramePayloadAdapterRegistry registry;
 
-    auto result = registry.adaptPayload(makePayloadRef(
-        arp::renderer::CustomWorkloadPayloadKind::SceneDrawPlan, "tests/MissingPayload", 1u));
+    auto result = registry.adaptPayload(arp::test::captureRenderPayload(MissingToken{}));
     assertHasDiagnostic(result,
         arp::renderer::RenderFramePayloadAdapterDiagnosticCode::UnknownAdapter,
         "unknown payload adapter");
 
-    result = registry.adaptPayload(
-        makePayloadRef(arp::renderer::CustomWorkloadPayloadKind::SceneDrawPlan, nullptr, 1u));
+    result = registry.adaptPayload({});
     assertHasDiagnostic(result,
-        arp::renderer::RenderFramePayloadAdapterDiagnosticCode::MissingContractName,
-        "contract name");
+        arp::renderer::RenderFramePayloadAdapterDiagnosticCode::PayloadValidationFailed,
+        "RENDER-ADAPTER-OWNED-PAYLOAD-REQUIRED");
 
     auto registration = registry.registerAdapter(adapter);
     assert(registration.success);
@@ -230,44 +247,62 @@ void registry_reports_deterministic_failures()
     assert(registration.diagnostics[0].code
         == arp::renderer::RenderFramePayloadAdapterDiagnosticCode::DuplicateAdapter);
 
-    result = registry.adaptPayload(makePayloadRef(
-        arp::renderer::CustomWorkloadPayloadKind::SceneDrawPlan, "tests/ScenePayload", 2u));
+    result = registry.adaptPayload(arp::test::captureRenderPayload(SceneV2Token{}));
     assertHasDiagnostic(result,
         arp::renderer::RenderFramePayloadAdapterDiagnosticCode::VersionMismatch,
         "version mismatch");
+    assert(adapter.calls() == 0);
+    StaticAdapter missingName(arp::renderer::CustomWorkloadPayloadKind::SceneDrawPlan, "", 1);
+    assert(registry.registerAdapter(missingName).diagnostics[0].code
+        == arp::renderer::RenderFramePayloadAdapterDiagnosticCode::InvalidAdapterKey);
+    StaticAdapter missingVersion(
+        arp::renderer::CustomWorkloadPayloadKind::SceneDrawPlan, "test", 0);
+    assert(registry.registerAdapter(missingVersion).diagnostics[0].code
+        == arp::renderer::RenderFramePayloadAdapterDiagnosticCode::MissingContractVersion);
 }
 
 void scene_runtime_adapter_validates_before_casting_payload_object()
 {
     arp::renderer::SceneRuntimePayloadAdapter adapter;
-    arp::renderer::CustomWorkloadPayloadRef wrongVersion;
-    wrongVersion.kind = arp::renderer::CustomWorkloadPayloadKind::SceneDrawPlan;
-    wrongVersion.object = reinterpret_cast<const void*>(0x1);
-    wrongVersion.contractName = arp::renderer::kSceneRuntimePipelinePayloadContract;
-    wrongVersion.contractVersion = 99u;
-
-    const auto result = adapter.adapt(wrongVersion);
+    const auto wrongVersion = arp::test::captureRenderPayload(RuntimeV99Token{});
+    auto result = adapter.adapt(wrongVersion);
     assertHasDiagnostic(result,
         arp::renderer::RenderFramePayloadAdapterDiagnosticCode::PayloadValidationFailed,
-        "contract version mismatch");
+        "RENDER-ADAPTER-CONTRACT-VERSION-MISMATCH");
+    result = adapter.adapt(arp::test::captureRenderPayload(RuntimeSpoofToken{}));
+    assertHasDiagnostic(result,
+        arp::renderer::RenderFramePayloadAdapterDiagnosticCode::PayloadValidationFailed,
+        "RENDER-ADAPTER-STORAGE-TYPE-MISMATCH");
+    result = adapter.adapt({});
+    assertHasDiagnostic(result,
+        arp::renderer::RenderFramePayloadAdapterDiagnosticCode::PayloadValidationFailed,
+        "RENDER-ADAPTER-OWNED-PAYLOAD-REQUIRED");
 }
 
 void scene_runtime_adapter_emits_intent_from_valid_payload()
 {
-    auto snapshot = makeSnapshot();
-    auto cameras = makeCameras();
-    auto queue3D = make3DQueue();
-    auto queue2D = make2DQueue();
-    auto uiQueue = makeUiQueue();
-    const auto frame = makeRendererFrame(snapshot, cameras, queue3D, queue2D, uiQueue);
-    auto payload = makeSceneRuntimePayload(snapshot, cameras, queue3D, queue2D, uiQueue, frame);
-    payload.requiresMultiplePhysicalPasses = true;
-    payload.hasExplicitAttachmentContract = true;
-    payload.hasExplicitPostprocessContract = false;
-    payload.hasExplicitOffscreenContract = true;
+    // The owned input survives source destruction before planning begins.
+    auto ownedPayload = [] {
+        auto snapshot = makeSnapshot();
+        auto cameras = makeCameras();
+        auto queue3D = make3DQueue();
+        auto queue2D = make2DQueue();
+        auto uiQueue = makeUiQueue();
+        const auto frame = makeRendererFrame(snapshot, cameras, queue3D, queue2D, uiQueue);
+        auto payload = makeSceneRuntimePayload(snapshot, cameras, queue3D, queue2D, uiQueue, frame);
+        payload.requiresMultiplePhysicalPasses = true;
+        payload.hasExplicitAttachmentContract = true;
+        payload.hasExplicitPostprocessContract = false;
+        payload.hasExplicitOffscreenContract = true;
 
-    const arp::renderer::SceneRuntimePayloadAdapter adapter;
-    const auto result = adapter.adapt(makeSceneRuntimePayloadRef(payload));
+        return payload;
+    }();
+    const auto result = [&] {
+        const arp::renderer::SceneRuntimePayloadAdapter adapter;
+        return adapter.adapt(makeSceneRuntimePayloadRef(ownedPayload));
+    }();
+    // Planning output also survives mutation/destruction of its immediate input.
+    ownedPayload = {};
     assert(result.success);
     assert(result.diagnostics.empty());
 
@@ -281,8 +316,9 @@ void scene_runtime_adapter_emits_intent_from_valid_payload()
     assert(intent.hasExplicitOffscreenContract);
 
     assert(intent.sceneRequirements.size() == 1u);
-    assert(intent.sceneRequirements[0].traversalSnapshot == &snapshot);
-    assert(intent.sceneRequirements[0].rendererFrame == &frame);
+    assert(intent.sceneRequirements[0].rendererFrame);
+    assert(intent.sceneRequirements[0].rendererFrame->queueRecords().size() == 3u);
+    assert(intent.sceneRequirements[0].rendererFrame->drawItemCount() == 3u);
     assert(intent.sceneRequirements[0].resolvedCameraCount == 1u);
     assert(intent.sceneRequirements[0].drawItemCount == 3u);
     assert(intent.sceneRequirements[0].materialResourceCount == 3u);

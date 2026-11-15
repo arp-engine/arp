@@ -67,7 +67,7 @@ int main(int argc, char** argv)
         auto desc = test::MetalPublicGraphicsFixture::deviceDesc();
         desc.memoryBudgetBytes = 64u * 1024u * 1024u;
         desc.enableBindlessGraphicsImages = true;
-        auto device = rhi_metal::createMetalRhiDevice(desc);
+        auto device = rhi_metal::createMetalRhiDevice(desc).takeValue();
         assert(device);
         test::MetalOriginalBindlessGraphicsContentFixture observer;
         observer.execute = true;

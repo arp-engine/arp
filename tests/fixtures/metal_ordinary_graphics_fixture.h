@@ -35,8 +35,9 @@ public:
             assert(fragment);
         }
         auto desc = deviceDesc();
-        device = createMetalRhiDevice(desc);
+        device = createMetalRhiDevice(desc).takeValue();
         assert(device);
+        assert(device->capabilities().explicitFeatures.ordinaryResourceOwnerReservation);
         assert(device->capabilities().commandRetention.contractVersion == 0u);
         registry = metalRhiIssuingResourceRegistry(*device);
         const bool custom = !authoredInputs.name.empty() || !authoredInputs.bindings.empty();
@@ -53,7 +54,7 @@ public:
         authored.descriptorLayouts = {inputs};
         authored.descriptorSets = {{setIndex(), inputs.name}};
         authored.pushConstantRanges = std::move(pushRanges);
-        auto layout = device->createPipelineLayout(authored);
+        auto layout = device->createPipelineLayout(authored).takeValue();
         assert(layout);
         RenderPipelineDesc state;
         state.label = "OrdinaryPreparedGraphics";
@@ -81,21 +82,25 @@ public:
         layout.reset();
         authored.descriptorLayouts.clear();
         authored.descriptorSets.clear();
-        texture = device->createTexture({"Input",
-            {1u, 1u, 1u},
-            TextureFormat::Rgba8Unorm,
-            TextureUsage::Sampled,
-            MemoryUsage::GpuOnly,
-            ResourceState::ShaderRead});
+        texture = device
+                      ->createTexture({"Input",
+                          {1u, 1u, 1u},
+                          TextureFormat::Rgba8Unorm,
+                          TextureUsage::Sampled,
+                          MemoryUsage::GpuOnly,
+                          ResourceState::ShaderRead})
+                      .takeValue();
         assert(texture);
-        view = device->createTextureView(
-            *texture, {"View", TextureFormat::Rgba8Unorm, TextureUsage::Sampled});
+        view = device
+                   ->createTextureView(
+                       *texture, {"View", TextureFormat::Rgba8Unorm, TextureUsage::Sampled})
+                   .takeValue();
         assert(view);
-        sampler = device->createSampler({});
+        sampler = device->createSampler({}).takeValue();
         assert(sampler);
-        arena = device->createDescriptorArena({"Inputs", 4u, 16u});
+        arena = device->createDescriptorArena({"Inputs", 4u, 16u}).takeValue();
         assert(arena);
-        set = arena->allocateDescriptorSet({"Set", inputs});
+        set = arena->allocateDescriptorSet({"Set", inputs}).takeValue();
         assert(set);
         if (!custom)
             write();
@@ -110,6 +115,8 @@ public:
         desc.memoryBudgetBytes = cpuBytes;
         desc.uploadStagingPageSizeBytes = 4096u;
         desc.uploadStagingMaxPageCount = 1u;
+        // One scalar plus two array inputs, or the three-image consumer.
+        desc.uploadStagingMetadata = {3u, 64u * 1024u};
         return desc;
     }
 
@@ -211,16 +218,18 @@ public:
               topology)
     {
         const auto format = fs ? TextureFormat::Rgba8Unorm : TextureFormat::D32Float;
-        target = graphics.device->createTexture({"PassTarget",
-            {4u, 4u, 1u},
-            format,
-            TextureUsage::RenderAttachment | TextureUsage::CopySrc,
-            MemoryUsage::GpuOnly,
-            fs ? ResourceState::ColorAttachment : ResourceState::DepthAttachment});
+        target = graphics.device
+                     ->createTexture({"PassTarget",
+                         {4u, 4u, 1u},
+                         format,
+                         TextureUsage::RenderAttachment | TextureUsage::CopySrc,
+                         MemoryUsage::GpuOnly,
+                         fs ? ResourceState::ColorAttachment : ResourceState::DepthAttachment})
+                     .takeValue();
         assert(target);
         TextureViewDesc targetView{"PassView", format, TextureUsage::RenderAttachment};
         targetView.aspect = fs ? TextureAspect::Color : TextureAspect::Depth;
-        view = graphics.device->createTextureView(*target, targetView);
+        view = graphics.device->createTextureView(*target, targetView).takeValue();
         assert(view);
         if (!fs) {
             desc.hasDepthStencilAttachment = true;
@@ -272,11 +281,13 @@ public:
 
     auto readback()
     {
-        auto output = graphics.device->createBuffer({"OrdinaryGraphicsPixels",
-            4u * kTextureUploadRowPitchAlignment,
-            ResourceUsage::CopyDst,
-            MemoryUsage::GpuToCpu,
-            ResourceState::CopyDst});
+        auto output = graphics.device
+                          ->createBuffer({"OrdinaryGraphicsPixels",
+                              4u * kTextureUploadRowPitchAlignment,
+                              ResourceUsage::CopyDst,
+                              MemoryUsage::GpuToCpu,
+                              ResourceState::CopyDst})
+                          .takeValue();
         assert(output);
         auto copyCommand = createMetalRhiNativeCommandPayload(
             "OrdinaryGraphicsReadback", graphics.registry, &graphics.diagnostic);
@@ -299,7 +310,7 @@ public:
             && copyCommand->recordBlitPassEnd(graphics.diagnostic)
             && copyCommand->finish(graphics.diagnostic)
             && copyCommand->submit(queue, done, {}, 0u, {}, 0u, graphics.diagnostic));
-        done->wait();
+        done->wait().requireSuccess();
         std::array<std::uint8_t, 4u * kTextureUploadRowPitchAlignment> pixels{};
         assert(readMetalRhiNativeBuffer(metalRhiNativePayloadFor(*output),
             pixels.data(),

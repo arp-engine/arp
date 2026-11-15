@@ -1,8 +1,10 @@
 #pragma once
+
 #include "canonical_initialized_buffer_staging_contract_fixture.h"
 #include "original_command_texture_upload_inputs_fixture.h"
 #include "original_command_texture_upload_packing_source_fixture.h"
 #include "rhi/backends/webgpu/webgpu_upload_preparation.h"
+#include "rhi/frontend/resource/resource_loss_validation.h"
 #include "webgpu_async_wait_fixture.h"
 #include "webgpu_canonical_upload_cold_fixture.h"
 #include "webgpu_canonical_upload_joins_fixture.h"
@@ -41,14 +43,17 @@ class WebGpuCanonicalTextureUploadSourceFixture final {
             assert(device);
             for (auto& quota : quotas)
                 quota = core::makeShared<core::CpuMemoryQuota>(metadataBytes);
-            assert(!device->prepareOriginalDeviceLifetime(
-                {1u, true, 1u, 2u, metadataBytes}, quotas[6]));
-            assert(!device->prepareOriginalDeviceNativeLoss(
-                {{1u, true, 1u, 1u, metadataBytes}, 1u}, quotas[8]));
-            const char* diagnostic = nullptr;
-            auto observed = device->observeOriginalDeviceNativeLoss(diagnostic);
+            assert(
+                device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, metadataBytes}, quotas[6])
+                    .ok());
+            assert(device
+                    ->prepareOriginalDeviceNativeLoss(
+                        {{1u, true, 1u, 1u, metadataBytes}, 1u}, quotas[8])
+                    .ok());
+
+            auto observed = device->observeOriginalDeviceNativeLoss();
             assert(observed);
-            loss.emplace(*observed);
+            loss.emplace(observed.value());
             const auto views = sampledInput ? 2u : 0u;
             rhi::OriginalResourceRegistrationBudget registration{1u,
                 true,
@@ -65,10 +70,12 @@ class WebGpuCanonicalTextureUploadSourceFixture final {
                 registration.maxRetainedOwners += 2u
                     * (rhi::OriginalResourceRegistrationContract::perResourceOwnerCount
                         + rhi::OriginalResourceRegistrationContract::perDescriptorOwnerCount);
-                assert(!device->prepareOriginalDescriptorNativeLossRegistration(
-                    {3u, true}, registration, quotas[7], *loss));
+                assert(device
+                        ->prepareOriginalDescriptorNativeLossRegistration(
+                            {3u, true}, registration, quotas[7], *loss)
+                        .ok());
             } else
-                assert(!device->prepareOriginalResourceRegistration(registration, quotas[7]));
+                assert(device->prepareOriginalResourceRegistration(registration, quotas[7]).ok());
             prepareTexture(content, originalStagingSource, sampledInput, quotas[5]);
         }
 
@@ -86,10 +93,10 @@ class WebGpuCanonicalTextureUploadSourceFixture final {
                 quota = core::makeShared<core::CpuMemoryQuota>(metadataBytes);
             quotas[5] = sourceQuota;
             quotas[11] = resourceQuota;
-            const char* diagnostic = nullptr;
-            auto observed = supplied.observeOriginalDeviceNativeLoss(diagnostic);
-            assert(observed && !diagnostic);
-            loss.emplace(*observed);
+
+            auto observed = supplied.observeOriginalDeviceNativeLoss();
+            assert(observed);
+            loss.emplace(observed.value());
             prepareTexture(true, true, true, resourceQuota);
         }
 
@@ -112,9 +119,9 @@ class WebGpuCanonicalTextureUploadSourceFixture final {
             quotas[5] = sourceQuota;
             quotas[11] = resourceQuota;
             const char* diagnostic = nullptr;
-            auto observed = supplied.observeOriginalDeviceNativeLoss(diagnostic);
-            assert(observed && !diagnostic);
-            loss.emplace(*observed);
+            auto observed = supplied.observeOriginalDeviceNativeLoss();
+            assert(observed);
+            loss.emplace(observed.value());
             desc.initialState = rhi::ResourceState::CopyDst;
             desc.usage = desc.usage | rhi::TextureUsage::CopyDst | rhi::TextureUsage::CopySrc
                 | rhi::TextureUsage::Sampled;
@@ -122,10 +129,11 @@ class WebGpuCanonicalTextureUploadSourceFixture final {
             core::UniquePtr<rhi::GpuTexture> texture;
             {
                 core::CpuMemoryQuotaScope scope(resourceQuota);
-                texture = gpu().createOriginalContentTexture(desc,
-                    {1u, true, 1u, 1u, upload.pixelDataSize, 4u, metadataBytes},
-                    contentQuota,
-                    diagnostic);
+                texture = gpu()
+                              .createOriginalContentTexture(desc,
+                                  {1u, true, 1u, 1u, upload.pixelDataSize, 4u, metadataBytes},
+                                  contentQuota)
+                              .takeValue();
             }
             if (diagnostic)
                 std::fprintf(stderr, "authored texture creation: %s\n", diagnostic);
@@ -158,17 +166,18 @@ class WebGpuCanonicalTextureUploadSourceFixture final {
                 contentQuota = core::makeShared<core::CpuMemoryQuota>(metadataBytes);
             {
                 core::CpuMemoryQuotaScope resource(resourceQuota);
-                texture = content ? gpu().createOriginalContentTexture(desc,
-                                        {1u,
-                                            true,
-                                            1u,
-                                            1u,
-                                            5u * rhi::bytesPerPixel(format_) * layers_,
-                                            4u,
-                                            metadataBytes},
-                                        contentQuota,
-                                        diagnostic)
-                                  : gpu().createTexture(desc);
+                texture = content ? gpu()
+                                        .createOriginalContentTexture(desc,
+                                            {1u,
+                                                true,
+                                                1u,
+                                                1u,
+                                                5u * rhi::bytesPerPixel(format_) * layers_,
+                                                4u,
+                                                metadataBytes},
+                                            contentQuota)
+                                        .takeValue()
+                                  : gpu().createTexture(desc).takeValue();
             }
             if (!texture && diagnostic)
                 std::fprintf(stderr, "canonical texture creation: %s\n", diagnostic);
@@ -193,7 +202,7 @@ class WebGpuCanonicalTextureUploadSourceFixture final {
                 std::uint32_t, std::uint32_t, core::pmr::Vector<std::uint8_t>&) = nullptr,
             std::uint32_t image = 0u)
         {
-            const char* diagnostic = nullptr;
+
             const auto& desc = target->originalObject()->desc();
             assert(desc.extent.width == 2u && desc.extent.height == 2u && desc.extent.depth == 1u
                 && desc.mipLevelCount == 2u && desc.arrayLayerCount == layers_
@@ -300,7 +309,7 @@ class WebGpuCanonicalTextureUploadSourceFixture final {
             core::UniquePtr<rhi::GpuBuffer> candidate;
             {
                 core::CpuMemoryQuotaScope resource(quotas[11]);
-                candidate = gpu().createBuffer(bufferDesc);
+                candidate = gpu().createBuffer(bufferDesc).takeValue();
             }
             assert(candidate);
             const Buffer::Budget bufferBudget{1u,
@@ -701,7 +710,7 @@ private:
         core::UniquePtr<rhi::GpuBuffer> candidate;
         {
             core::CpuMemoryQuotaScope resource(context.quotas[11]);
-            candidate = context.device->createBuffer(desc);
+            candidate = context.device->createBuffer(desc).takeValue();
         }
         assert(candidate);
         std::array<std::uint8_t, 16> data;
@@ -733,7 +742,7 @@ private:
         desc.initialState = rhi::ResourceState::CopyDst;
         {
             core::CpuMemoryQuotaScope resource(context.quotas[11]);
-            candidate = context.device->createBuffer(desc);
+            candidate = context.device->createBuffer(desc).takeValue();
         }
         assert(candidate);
         auto copyDestination = rhi::OriginalCommandBufferLease::prepareOriginal(

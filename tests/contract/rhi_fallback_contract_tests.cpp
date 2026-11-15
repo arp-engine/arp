@@ -1,8 +1,7 @@
+#include "rhi/frontend/device/fallback_planner.h"
 #include "rhi/gpu_commands.h"
-#include "rhi/semantics/fallback_plan.h"
 #include "rhi/semantics/native_backend_capabilities.h"
 #include "rhi/semantics/native_command_lowering.h"
-#include "rhi/semantics/native_engine_fallback_bridge.h"
 #include "rhi/semantics/subpass_input_lowering.h"
 
 #include <cassert>
@@ -114,19 +113,21 @@ int main()
     assert(nullCompute.mode == FallbackMode::Native);
     assert(nullStorage.mode == FallbackMode::Native);
 
-    // Phase 4: SceneGeometryRayQuery is an explicit software-BVH lowering
+    // Phase 4: StructuredStorageBufferPair is an explicit software-BVH lowering
     // contract. Vulkan and Null publish it directly; Metal and an unprobed
     // WebGPU contract fail closed. Generic compute/storage facts alone must
     // not promote the feature, because the DDGI-specific binding/pipeline
     // probe is owned by the WebGPU runtime profile.
-    const auto vulkanSceneRay =
-        chooseFeatureFallback(makeQueriedVulkanContract(), EngineFeature::SceneGeometryRayQuery);
-    const auto metalSceneRay = chooseFeatureFallback(
-        nativeBackendCapabilityContract(Backend::Metal), EngineFeature::SceneGeometryRayQuery);
-    const auto webGpuSceneRay = chooseFeatureFallback(
-        nativeBackendCapabilityContract(Backend::WebGPU), EngineFeature::SceneGeometryRayQuery);
+    const auto vulkanSceneRay = chooseFeatureFallback(
+        makeQueriedVulkanContract(), EngineFeature::StructuredStorageBufferPair);
+    const auto metalSceneRay =
+        chooseFeatureFallback(nativeBackendCapabilityContract(Backend::Metal),
+            EngineFeature::StructuredStorageBufferPair);
+    const auto webGpuSceneRay =
+        chooseFeatureFallback(nativeBackendCapabilityContract(Backend::WebGPU),
+            EngineFeature::StructuredStorageBufferPair);
     const auto nullSceneRay = chooseFeatureFallback(
-        nativeBackendCapabilityContract(Backend::Null), EngineFeature::SceneGeometryRayQuery);
+        nativeBackendCapabilityContract(Backend::Null), EngineFeature::StructuredStorageBufferPair);
     assert(vulkanSceneRay.mode == FallbackMode::Native);
 #if defined(__APPLE__)
     assert(metalSceneRay.mode == FallbackMode::Native);
@@ -139,10 +140,12 @@ int main()
     auto webGpuUnderlyingOnly = nativeBackendCapabilityContract(Backend::WebGPU);
     webGpuUnderlyingOnly.features.push_back(NativeBackendFeature::ComputeDispatch);
     webGpuUnderlyingOnly.features.push_back(NativeBackendFeature::StorageBufferBinding);
-    assert(chooseFeatureFallback(webGpuUnderlyingOnly, EngineFeature::SceneGeometryRayQuery).mode
+    assert(
+        chooseFeatureFallback(webGpuUnderlyingOnly, EngineFeature::StructuredStorageBufferPair).mode
         == FallbackMode::DiagnosticFailure);
-    webGpuUnderlyingOnly.features.push_back(NativeBackendFeature::SceneGeometryRayQuery);
-    assert(chooseFeatureFallback(webGpuUnderlyingOnly, EngineFeature::SceneGeometryRayQuery).mode
+    webGpuUnderlyingOnly.features.push_back(NativeBackendFeature::StructuredStorageBufferPair);
+    assert(
+        chooseFeatureFallback(webGpuUnderlyingOnly, EngineFeature::StructuredStorageBufferPair).mode
         == FallbackMode::Native);
 
     // Subpass support is a code-owned lowering decision. A FrameGraph

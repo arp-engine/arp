@@ -1,9 +1,11 @@
 #include "3d/animator_component.h"
 #include "3d/components.h"
+#include "animation/animator_playback.h"
 #include "tests/fixtures/prefab_runtime_package_fixture.h"
 
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <stdexcept>
 
 namespace {
@@ -101,6 +103,43 @@ struct Sink final : scene::RenderExtractSink {
             clip = static_cast<const scene3d::Scene3DAnimationExtractPayload*>(payload.data)->clip;
     }
 };
+
+void sharedPlaybackEvaluation()
+{
+    const auto asset = fixture::makeRuntimeAsset();
+    const auto controller = fixture::makeController();
+    scene3d::AnimatorComponentDesc desc;
+    desc.character = &asset;
+    desc.controller = &controller;
+    desc.defaultStateName = "idle";
+    desc.materialCount = asset.materials.size();
+    scene3d::AnimatorComponent component(desc);
+    animation::AnimatorPlayback playback(&asset, &controller);
+    scene3d::AnimatorEvaluationRequest request;
+    for (unsigned tick = 0; tick < 30; ++tick) {
+        request.stateName = tick % 3 ? "idle" : "run";
+        request.deltaSeconds = tick % 5 ? .05f : -.25f;
+        check(playback.evaluate(request.stateName, desc.defaultStateName, request.deltaSeconds)
+                == animation::AnimatorPlaybackStatus::Success,
+            "independent playback failed");
+        const auto result = component.evaluate(request);
+        check(result.ok() && result.frame().stateName() == playback.stateName()
+                && result.frame().clipName() == playback.clipName()
+                && result.frame().clipTimeSeconds() == playback.clipTimeSeconds()
+                && result.frame().jointCount() == playback.player()->jointCount()
+                && result.frame().materialCount() == asset.materials.size(),
+            "component diverged from shared playback");
+    }
+    const auto time = component.evaluate({}).frame().clipTimeSeconds();
+    request.deltaSeconds = std::numeric_limits<float>::infinity();
+    const auto invalid = component.evaluate(request);
+    check(!invalid.ok()
+            && invalid.diagnostic().code
+                == scene3d::AnimatorEvaluationDiagnosticCode::SkinningFailed,
+        "component accepted nonfinite playback clock");
+    check(component.evaluate({}).frame().clipTimeSeconds() == time,
+        "invalid clock advanced component playback");
+}
 
 void leasedLifetime()
 {
@@ -296,6 +335,7 @@ int main(int argc, char** argv)
         registerPrefabAssetReflection();
         (void)prefabResourceFactory();
         const bool smoke = argc == 2 && core::StringView(argv[1]) == "--smoke";
+        sharedPlaybackEvaluation();
         // Reflection lazily registers AnimatorEditorProperties on first use.
         // Warm that real route before measuring repeated residency cycles.
         leasedLifetime();

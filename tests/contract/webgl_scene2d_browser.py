@@ -16,12 +16,13 @@ def main():
         'pipeline.html?scene2dOnly=1', args.output, 60).run()
     if (result.get('type') != 'Scene2DOrderedProductSmoke'
         or result.get('contractVersion') != 1 or result.get('frames') != 6
+        or result.get('recoveryCases') != 5
         or any(result.get(k) is not True for k in
                ('success', 'subscriptionsRetired', 'webGpuUnavailable'))
         or result.get('gpuCompletionClaimed') is not False
         or result.get('productionReady') is not False):
         raise RuntimeError('SCENE2D-ORDERED-PRODUCT: ' + repr(result))
-    print('Scene2D A/B/A draws, alpha/flip/clip pixel oracle, CPU graph ownership, resize and pause/resume passed')
+    print('Scene2D resource quota cleanup/retry, A/B/A draws, alpha/flip/clip pixel oracle, CPU graph ownership, resize and pause/resume passed')
 
 
 if __name__ == '__main__':

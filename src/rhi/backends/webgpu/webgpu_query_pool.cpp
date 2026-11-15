@@ -42,16 +42,17 @@ WebGpuRhiQueryPool::WebGpuRhiQueryPool(
     : payload_(std::move(payload)), desc_(std::move(desc))
 {}
 
-rhi::QueryExecutionStatus WebGpuRhiQueryPool::executionStatus() const
-{
-    return payload_ ? payload_->executionStatus() : rhi::QueryExecutionStatus{};
-}
-
-rhi::CommandValidationResult WebGpuRhiQueryPool::reset()
+rhi::Result<rhi::QueryExecutionStatus> WebGpuRhiQueryPool::executeStatusObservation() const
 {
     return payload_
-        ? payload_->reset()
-        : rhi::CommandValidationResult{false, "RHI-WEBGPU-QUERY-POOL-PAYLOAD-MISSING", 0u};
+        ? payload_->executionStatus()
+        : rhi::Result<rhi::QueryExecutionStatus>::failure("RHI-WEBGPU-QUERY-POOL-PAYLOAD-MISSING");
+}
+
+rhi::Status WebGpuRhiQueryPool::executeReset()
+{
+    return payload_ ? payload_->reset()
+                    : rhi::Status::failure("RHI-WEBGPU-QUERY-POOL-PAYLOAD-MISSING");
 }
 
 bool WebGpuRhiQueryPoolPayload::markRecorded(
@@ -120,24 +121,20 @@ void WebGpuRhiQueryPoolPayload::markDiagnosticFailure(const std::uint32_t queryI
     }
 }
 
-rhi::CommandValidationResult WebGpuRhiQueryPoolPayload::reset()
+rhi::Status WebGpuRhiQueryPoolPayload::reset()
 {
     std::lock_guard lock(mutex_);
     for (const auto state : states_) {
         if (state == rhi::QueryExecutionState::Recorded
             || state == rhi::QueryExecutionState::Pending) {
-            return {
-                false,
-                "RHI-WEBGPU-QUERY-POOL-RESET-WAITING-FOR-COMPLETION",
-                0,
-            };
+            return rhi::Status::failure("RHI-WEBGPU-QUERY-POOL-RESET-WAITING-FOR-COMPLETION");
         }
     }
     std::fill(states_.begin(), states_.end(), rhi::QueryExecutionState::NotRecorded);
-    return {true, "", 0};
+    return rhi::Status::success();
 }
 
-rhi::QueryExecutionStatus WebGpuRhiQueryPoolPayload::executionStatus() const
+rhi::Result<rhi::QueryExecutionStatus> WebGpuRhiQueryPoolPayload::executionStatus() const
 {
     rhi::QueryExecutionStatus status;
     status.type = rhi::QueryType::Timestamp;
@@ -150,11 +147,9 @@ rhi::QueryExecutionStatus WebGpuRhiQueryPoolPayload::executionStatus() const
     status.resetSupported = status.creationSupported;
     status.asynchronousReadbackSupported = status.creationSupported;
     status.completionGatedLifetimeRequired = status.creationSupported;
-    if (!status.creationSupported) {
-        status.state = rhi::QueryExecutionState::Unsupported;
-        status.diagnostics = "RHI-WEBGPU-QUERY-POOL-NATIVE-PAYLOAD-MISSING";
-        return status;
-    }
+    if (!status.creationSupported)
+        return rhi::Result<rhi::QueryExecutionStatus>::failure(
+            "RHI-WEBGPU-QUERY-POOL-NATIVE-PAYLOAD-MISSING");
     std::lock_guard lock(mutex_);
     bool hasDiagnosticFailure = false;
     bool hasPending = false;
@@ -183,51 +178,51 @@ rhi::QueryExecutionStatus WebGpuRhiQueryPoolPayload::executionStatus() const
         status.state = rhi::QueryExecutionState::NotRecorded;
         status.diagnostics = "RHI-WEBGPU-QUERY-POOL-NOT-RECORDED";
     }
-    return status;
+    return rhi::Result<rhi::QueryExecutionStatus>::success(std::move(status));
 }
 
-arp::core::UniquePtr<rhi::QueryPool> createWebGpuRhiQueryPool(const rhi::QueryPoolDesc& desc,
+rhi::Result<core::UniquePtr<rhi::QueryPool>> createWebGpuRhiQueryPool(
+    const rhi::QueryPoolDesc& desc,
     const rhi::semantics::NativeBackendCapabilityContract& capabilityContract)
 {
-    if (!rhi::validateQueryPoolDesc(desc).success || desc.type != rhi::QueryType::Timestamp
+    using QueryResult = rhi::Result<core::UniquePtr<rhi::QueryPool>>;
+    if (const auto validation = rhi::validateQueryPoolDesc(desc); !validation.success)
+        return QueryResult::failure(validation.diagnostics);
+    if (desc.type != rhi::QueryType::Timestamp
         || !rhi::semantics::hasExecutableOptionalNativeFeature(
             capabilityContract, rhi::semantics::NativeBackendFeature::TimestampQueries)) {
-        return {};
+        return QueryResult::failure("RHI-WEBGPU-TIMESTAMP-QUERY-UNAVAILABLE");
     }
 
 #if defined(ARP_RHI_WEBGPU_QUERY_POOL_HAS_NATIVE)
+    // Finish all fallible CPU construction before the existing native probe
+    // (which itself creates temporary query/buffer objects) or the final handle.
+    core::pmr::Vector<std::uint64_t> scopeIds;
+    if (desc.timingScopeIds && desc.timingScopeIdCount)
+        scopeIds.assign(desc.timingScopeIds, desc.timingScopeIds + desc.timingScopeIdCount);
+    auto payload =
+        arp::core::makeShared<WebGpuRhiQueryPoolPayload>(nullptr, std::move(scopeIds), desc.count);
+    auto created = arp::core::makeUnique<WebGpuRhiQueryPool>(payload, desc);
     if (!webGpuNativeTimestampQuerySupported()) {
-        return {};
+        return QueryResult::failure("RHI-WEBGPU-TIMESTAMP-QUERY-NATIVE-RUNTIME-UNAVAILABLE");
     }
     auto* device = emscripten_webgpu_get_device();
     if (!device) {
-        return {};
+        return QueryResult::failure("RHI-WEBGPU-TIMESTAMP-QUERY-DEVICE-UNAVAILABLE");
     }
     auto nativeDesc = WGPU_QUERY_SET_DESCRIPTOR_INIT;
     nativeDesc.label = {desc.label.c_str(), desc.label.size()};
     nativeDesc.type = WGPUQueryType_Timestamp;
     nativeDesc.count = desc.count;
-    auto querySet = wgpuDeviceCreateQuerySet(device, &nativeDesc);
+    payload->querySet_ = wgpuDeviceCreateQuerySet(device, &nativeDesc);
     wgpuDeviceRelease(device);
-    if (!querySet) {
-        return {};
+    if (!payload->querySet_) {
+        return QueryResult::failure("RHI-WEBGPU-TIMESTAMP-QUERY-CREATION-FAILED");
     }
+    return QueryResult::success(std::move(created));
 #else
-    return {};
+    return QueryResult::failure("RHI-WEBGPU-TIMESTAMP-QUERY-NATIVE-RUNTIME-UNAVAILABLE");
 #endif
-
-    core::pmr::Vector<std::uint64_t> scopeIds(&core::defaultCpuMemoryResource());
-    if (desc.timingScopeIds && desc.timingScopeIdCount) {
-        scopeIds.assign(desc.timingScopeIds, desc.timingScopeIds + desc.timingScopeIdCount);
-    }
-    return arp::core::makeUnique<WebGpuRhiQueryPool>(
-        arp::core::makeShared<WebGpuRhiQueryPoolPayload>(
-#if defined(ARP_RHI_WEBGPU_QUERY_POOL_HAS_NATIVE)
-            querySet,
-#endif
-            std::move(scopeIds),
-            desc.count),
-        desc);
 }
 
 const WebGpuRhiQueryPool* asWebGpuRhiQueryPool(const rhi::QueryPool& pool)

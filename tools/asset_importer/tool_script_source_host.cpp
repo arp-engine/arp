@@ -13,7 +13,7 @@ namespace arp::tools::asset_importer {
 ToolScriptSourcePreparation ToolScriptSourceHost::prepareNative(
     const std::filesystem::path& entryPath,
     const std::filesystem::path& moduleRoot,
-    scriptvm::ScriptSourceBudget budget)
+    script::ScriptSourceBudget budget)
 {
     ToolScriptSourcePreparation output;
 #if defined(__EMSCRIPTEN__)
@@ -27,7 +27,7 @@ ToolScriptSourcePreparation ToolScriptSourceHost::prepareNative(
         }
         const auto entry = std::filesystem::absolute(entryPath).lexically_normal();
         const auto modules = std::filesystem::absolute(moduleRoot).lexically_normal();
-        if (!scriptvm::ScriptSourceSnapshot::validBudget(budget)
+        if (!script::ScriptSourceSnapshot::validBudget(budget)
             || !core::FilePath::isSafeRelativePath(
                 core::FilePath::utf8(entry.filename()), ToolScriptSourceLimits::maxPathBytes)) {
             output.diagnostics = "TOOL-SOURCE-NATIVE-DESCRIPTOR";

@@ -51,95 +51,100 @@ private:
         const TaaRendererDesc& desc, const rhi::ShaderPackageDesc* preparedPackage)
     {
         reset();
-
-        const auto validated =
-            detail::validateRendererCreateDesc(desc.shaderPath, desc.colorFormat, desc.extent);
-        if (!validated.success) {
-            return validated;
-        }
-
-        auto layoutDesc = taaPipelineLayoutDesc("TaaInputSet");
-        pipelineLayout_ = device_.createPipelineLayout(layoutDesc);
-        if (!pipelineLayout_) {
-            return RendererResult{false, "TAA RHI pipeline layout creation failed"};
-        }
-
-        shaderPackage_ = preparedPackage ? *preparedPackage
-                                         : detail::makeGraphicsShaderPackage(
-                                               "TaaRhi", desc.shaderPath, sizeof(TaaPushConstants));
-        const auto reflectionHydration =
-            detail::validateGeneratedReflectionHydration(shaderPackage_);
-        if (!reflectionHydration.success) {
-            return reflectionHydration;
-        }
-        // TAA reads 7 sampled textures (scene/history/velocity/depth/reactive/
-        // history-depth/history-moments) + 1
-        // sampler, all in set 1. Register each binding so the shader package
-        // reflection matches the layout contract.
-        for (const auto& binding : layoutDesc.descriptorLayouts.front().bindings) {
-            shaderPackage_.reflection.descriptorBindings.push_back(
-                rhi::makeShaderReflectionBinding(kTaaInputSetIndex, binding));
-        }
-        const auto shaderValidation = rhi::validateShaderPackage(shaderPackage_);
-        if (!shaderValidation.success) {
-            return RendererResult{false, shaderValidation.diagnostics};
-        }
-
-        auto pipelineDesc = detail::makeRenderPipelineDesc(
-            "TaaRhiPipeline", *pipelineLayout_, shaderPackage_, desc.colorFormat, desc.extent);
-        useDynamicRasterViewport(pipelineDesc);
-        pipelineDesc.colorTargets = {
-            {desc.colorFormat},
-            {rhi::TextureFormat::Rg16Float},
-        };
-        pipeline_ = device_.createRenderPipeline(pipelineDesc);
-        if (!pipeline_) {
-            return RendererResult{false, "TAA RHI render pipeline creation failed"};
-        }
-
-        descriptorArena_ = device_.createDescriptorArena({
-            "TaaDescriptorArena",
-            kTaaDescriptorSetSlots,
-            // Two descriptor sets, each with seven textures and one sampler.
-            kTaaDescriptorSetSlots * (kTaaInputTextureCount + 1u),
-        });
-        if (!descriptorArena_) {
-            return RendererResult{false, "TAA RHI descriptor arena creation failed"};
-        }
-        for (std::uint32_t slot = 0; slot < kTaaDescriptorSetSlots; ++slot) {
-            descriptorSets_[slot] = descriptorArena_->allocateDescriptorSet({
-                "TaaInputSet",
-                layoutDesc.descriptorLayouts[0],
-            });
-            if (!descriptorSets_[slot]) {
-                return RendererResult{false, "TAA RHI descriptor set allocation failed"};
+        auto result = [&]() -> RendererResult {
+            const auto validated =
+                detail::validateRendererCreateDesc(desc.shaderPath, desc.colorFormat, desc.extent);
+            if (!validated.success) {
+                return validated;
             }
-        }
-        sampler_ = device_.createSampler({
-            "TaaLinearClamp",
-            rhi::SamplerFilter::Linear,
-            rhi::SamplerFilter::Linear,
-            rhi::SamplerAddressMode::ClampToEdge,
-            rhi::SamplerAddressMode::ClampToEdge,
-            rhi::SamplerAddressMode::ClampToEdge,
-        });
-        if (!sampler_) {
-            return RendererResult{false, "TAA RHI sampler creation failed"};
-        }
 
-        // Persistent history color texture (ping-pong). Owned by the renderer
-        // so it survives across frames; the game loop imports it into the
-        // FrameGraph via importTextureRef each frame. Sampled (TAA reads it) +
-        // RenderAttachment (the previous frame's resolve wrote into it).
-        const auto historyCreate = createHistoryTextures(desc);
-        if (!historyCreate.success) {
-            return historyCreate;
-        }
+            auto layoutDesc = taaPipelineLayoutDesc("TaaInputSet");
+            auto objectCreation0 = device_.createPipelineLayout(layoutDesc);
+            if (!objectCreation0)
+                return RendererResult{false, objectCreation0.status().diagnosticId()};
+            pipelineLayout_ = std::move(objectCreation0).takeValue();
 
-        extent_ = desc.extent;
-        colorFormat_ = desc.colorFormat;
-        historyValid_ = false;
-        return RendererResult{true, ""};
+            shaderPackage_ = preparedPackage
+                ? *preparedPackage
+                : detail::makeGraphicsShaderPackage(
+                      "TaaRhi", desc.shaderPath, sizeof(TaaPushConstants));
+            const auto reflectionHydration =
+                detail::validateGeneratedReflectionHydration(shaderPackage_);
+            if (!reflectionHydration.success) {
+                return reflectionHydration;
+            }
+            // TAA reads 7 sampled textures (scene/history/velocity/depth/reactive/
+            // history-depth/history-moments) + 1
+            // sampler, all in set 1. Register each binding so the shader package
+            // reflection matches the layout contract.
+            for (const auto& binding : layoutDesc.descriptorLayouts.front().bindings) {
+                shaderPackage_.reflection.descriptorBindings.push_back(
+                    rhi::makeShaderReflectionBinding(kTaaInputSetIndex, binding));
+            }
+            const auto shaderValidation = rhi::validateShaderPackage(shaderPackage_);
+            if (!shaderValidation.success) {
+                return RendererResult{false, shaderValidation.diagnostics};
+            }
+
+            auto pipelineDesc = detail::makeRenderPipelineDesc(
+                "TaaRhiPipeline", *pipelineLayout_, shaderPackage_, desc.colorFormat, desc.extent);
+            useDynamicRasterViewport(pipelineDesc);
+            pipelineDesc.colorTargets = {
+                {desc.colorFormat},
+                {rhi::TextureFormat::Rg16Float},
+            };
+            auto objectCreation1 = device_.createRenderPipeline(pipelineDesc);
+            if (!objectCreation1)
+                return RendererResult{false, objectCreation1.status().diagnosticId()};
+            pipeline_ = std::move(objectCreation1).takeValue();
+
+            auto objectCreation2 = device_.createDescriptorArena({
+                "TaaDescriptorArena",
+                kTaaDescriptorSetSlots,
+                // Two descriptor sets, each with seven textures and one sampler.
+                kTaaDescriptorSetSlots * (kTaaInputTextureCount + 1u),
+            });
+            if (!objectCreation2)
+                return RendererResult{false, objectCreation2.status().diagnosticId()};
+            descriptorArena_ = std::move(objectCreation2).takeValue();
+            for (std::uint32_t slot = 0; slot < kTaaDescriptorSetSlots; ++slot) {
+                auto descriptorCreation0 = descriptorArena_->allocateDescriptorSet({
+                    "TaaInputSet",
+                    layoutDesc.descriptorLayouts[0],
+                });
+                if (!descriptorCreation0)
+                    return RendererResult{false, descriptorCreation0.status().diagnosticId()};
+                descriptorSets_[slot] = std::move(descriptorCreation0).takeValue();
+            }
+            auto samplerCreation = device_.createSampler({
+                "TaaLinearClamp",
+                rhi::SamplerFilter::Linear,
+                rhi::SamplerFilter::Linear,
+                rhi::SamplerAddressMode::ClampToEdge,
+                rhi::SamplerAddressMode::ClampToEdge,
+                rhi::SamplerAddressMode::ClampToEdge,
+            });
+            if (!samplerCreation)
+                return {false, samplerCreation.status().diagnosticId()};
+            sampler_ = std::move(samplerCreation).takeValue();
+
+            // Persistent history color texture (ping-pong). Owned by the renderer
+            // so it survives across frames; the game loop imports it into the
+            // FrameGraph via importTextureRef each frame. Sampled (TAA reads it) +
+            // RenderAttachment (the previous frame's resolve wrote into it).
+            const auto historyCreate = createHistoryTextures(desc);
+            if (!historyCreate.success) {
+                return historyCreate;
+            }
+
+            extent_ = desc.extent;
+            colorFormat_ = desc.colorFormat;
+            historyValid_ = false;
+            return RendererResult{true, ""};
+        }();
+        if (!result.success)
+            reset();
+        return result;
     }
 
 public:
@@ -151,12 +156,43 @@ public:
         rhi::GpuTexture& outputMoments,
         const TaaSettings& settings = {})
     {
-        auto encoder = device_.createCommandEncoder({"TaaRenderer"});
-        if (!encoder) {
-            return RendererResult{false, "TAA RHI command encoder creation failed"};
+        rhi::CommandEncoderDesc recording{"TaaRenderer"};
+        recording.maxVertexBufferSlots = 0u;
+        recording.maxRecordedCommandCount = 8u + kTaaInputTextureCount;
+        recording.maxDescriptorStorageBytes = 0u;
+        // Two outputs, pipeline, sampler and a view/parent pair per input.
+        if (device_.capabilities().explicitFeatures.ordinaryResourceOwnerReservation)
+            recording.maxResourceOwners = 4u + 2u * kTaaInputTextureCount;
+        auto objectCreation3 = device_.createCommandEncoder(recording);
+        if (!objectCreation3)
+            return RendererResult{false, objectCreation3.status().diagnosticId()};
+        auto encoder = std::move(objectCreation3).takeValue();
+        std::uint32_t slot = 0;
+        const auto prepared = prepareFrame(frame, currentColor, velocity, depth, reactive, slot);
+        if (!prepared.success) {
+            return prepared;
         }
-        const auto recorded = recordStandaloneFrame(
-            *encoder, frame, currentColor, velocity, depth, reactive, outputMoments, settings);
+
+        const bool historyUsed = historyValid_ && !settings.resetHistory;
+        const auto recorded = recordTaaPass(*encoder,
+            TaaRhiDrawDesc{
+                currentColor,
+                *historyColors_[historyReadIndex_],
+                velocity,
+                depth,
+                reactive,
+                *historyDepths_[historyReadIndex_],
+                *historyMoments_[historyReadIndex_],
+                *frame.colorTexture,
+                outputMoments,
+                *pipeline_,
+                *descriptorSets_[slot],
+                buildTaaPushConstants(
+                    detail::extent2D(currentColor.desc().extent), effectiveSettings(settings)),
+            });
+        if (recorded.success) {
+            lastFrameTelemetry_ = {true, historyUsed, historyReadIndex_};
+        }
         if (!recorded.success) {
             return recorded;
         }
@@ -172,14 +208,34 @@ public:
         rhi::GpuTexture& outputMoments,
         const TaaSettings& settings = {})
     {
-        return recordGraphFrame(context.commands(),
-            frame,
-            currentColor,
-            velocity,
-            depth,
-            reactive,
-            outputMoments,
-            settings);
+        std::uint32_t slot = 0;
+        const auto prepared = prepareFrame(frame, currentColor, velocity, depth, reactive, slot);
+        if (!prepared.success) {
+            return prepared;
+        }
+
+        const bool historyUsed = historyValid_ && !settings.resetHistory;
+        const auto recorded = recordTaaPass(context.commands(),
+            TaaRhiDrawDesc{
+                currentColor,
+                *historyColors_[historyReadIndex_],
+                velocity,
+                depth,
+                reactive,
+                *historyDepths_[historyReadIndex_],
+                *historyMoments_[historyReadIndex_],
+                *frame.colorTexture,
+                outputMoments,
+                *pipeline_,
+                *descriptorSets_[slot],
+                buildTaaPushConstants(
+                    detail::extent2D(currentColor.desc().extent), effectiveSettings(settings)),
+            },
+            false); // FrameGraph owns input transitions.
+        if (recorded.success) {
+            lastFrameTelemetry_ = {true, historyUsed, historyReadIndex_};
+        }
+        return recorded;
     }
 
     // Access the persistent history color texture. The caller imports this into
@@ -293,46 +349,129 @@ private:
 
     RendererResult createHistoryTextures(const TaaRendererDesc& desc)
     {
+        decltype(historyColors_) colors;
+        decltype(historyDepths_) depths;
+        decltype(historyMoments_) moments;
         for (std::uint32_t i = 0; i < 2u; ++i) {
-            auto history = device_.createTexture({
+            auto textureCreation0 = device_.createTexture({
                 i == 0u ? "TaaHistoryColorA" : "TaaHistoryColorB",
                 {desc.extent.width, desc.extent.height, 1u},
                 desc.colorFormat,
                 rhi::TextureUsage::RenderAttachment | rhi::TextureUsage::Sampled
                     | rhi::TextureUsage::CopyDst,
                 rhi::MemoryUsage::GpuOnly,
-                rhi::ResourceState::ShaderRead,
+                rhi::ResourceState::Undefined,
                 1u,
             });
-            if (!history)
-                return RendererResult{false, "TAA history color texture creation failed"};
-            historyColors_[i] = std::shared_ptr<rhi::GpuTexture>(std::move(history));
-            auto historyDepth = device_.createTexture({
+            if (!textureCreation0)
+                return RendererResult{false, textureCreation0.status().diagnosticId()};
+            auto history = std::move(textureCreation0).takeValue();
+            colors[i] = core::shareUnique(std::move(history));
+            auto textureCreation1 = device_.createTexture({
                 i == 0u ? "TaaHistoryDepthA" : "TaaHistoryDepthB",
                 {desc.extent.width, desc.extent.height, 1u},
                 rhi::TextureFormat::D32Float,
                 rhi::TextureUsage::RenderAttachment | rhi::TextureUsage::Sampled
                     | rhi::TextureUsage::CopyDst,
                 rhi::MemoryUsage::GpuOnly,
-                rhi::ResourceState::ShaderRead,
+                rhi::ResourceState::Undefined,
                 1u,
             });
-            auto historyMoments = device_.createTexture({
+            if (!textureCreation1)
+                return RendererResult{false, textureCreation1.status().diagnosticId()};
+            auto historyDepth = std::move(textureCreation1).takeValue();
+            auto textureCreation2 = device_.createTexture({
                 i == 0u ? "TaaHistoryMomentsA" : "TaaHistoryMomentsB",
                 {desc.extent.width, desc.extent.height, 1u},
                 rhi::TextureFormat::Rg16Float,
                 rhi::TextureUsage::RenderAttachment | rhi::TextureUsage::Sampled
                     | rhi::TextureUsage::CopyDst,
                 rhi::MemoryUsage::GpuOnly,
-                rhi::ResourceState::ShaderRead,
+                rhi::ResourceState::Undefined,
                 1u,
             });
-            if (!historyDepth || !historyMoments) {
-                return RendererResult{false, "TAA history depth/moments texture creation failed"};
-            }
-            historyDepths_[i] = std::shared_ptr<rhi::GpuTexture>(std::move(historyDepth));
-            historyMoments_[i] = std::shared_ptr<rhi::GpuTexture>(std::move(historyMoments));
+            if (!textureCreation2)
+                return RendererResult{false, textureCreation2.status().diagnosticId()};
+            auto historyMoments = std::move(textureCreation2).takeValue();
+            depths[i] = core::shareUnique(std::move(historyDepth));
+            moments[i] = core::shareUnique(std::move(historyMoments));
         }
+        // Descriptor publication always exposes all history inputs, including
+        // the first/reset frame. Initialize their bytes before publishing them;
+        // resetHistory controls blending, not resource initialization.
+        rhi::CommandEncoderDesc initialization{"TaaHistoryInitialization"};
+        initialization.maxVertexBufferSlots = 0u;
+        initialization.maxResourceOwners = 6u;
+        initialization.maxDescriptorStorageBytes = 0u;
+        // Each ping-pong slot has three transitions, clear begin/end and three
+        // transitions back to sampled state. No pipeline or shader is needed.
+        initialization.maxRecordedCommandCount = 2u * (3u + 2u + 3u);
+        auto recording = device_.createCommandEncoder(initialization);
+        if (!recording)
+            return {false, recording.status().diagnosticId()};
+        auto encoder = std::move(recording).takeValue();
+        for (std::uint32_t i = 0u; i < 2u; ++i) {
+            const std::array<rhi::GpuTexture*, 3u> targets{
+                colors[i].get(), moments[i].get(), depths[i].get()};
+            for (auto* target : targets) {
+                const auto transitioned = encoder->transition(*target,
+                    rhi::ResourceState::Undefined,
+                    rhi::isDepthTextureFormat(target->desc().format)
+                        ? rhi::ResourceState::DepthAttachment
+                        : rhi::ResourceState::ColorAttachment);
+                if (!transitioned.ok())
+                    return {false, transitioned.status().diagnosticId()};
+            }
+            rhi::RenderPassDesc clear;
+            clear.label = "TaaHistoryClear";
+            for (auto* target : {colors[i].get(), moments[i].get()}) {
+                rhi::RenderPassColorAttachmentDesc attachment;
+                attachment.label = target->desc().label;
+                attachment.target = target->id();
+                attachment.format = target->desc().format;
+                attachment.loadOp = rhi::LoadOp::Clear;
+                attachment.storeOp = rhi::StoreOp::Store;
+                attachment.clearColor = {0.f, 0.f, 0.f, 0.f};
+                clear.colorAttachments.push_back(std::move(attachment));
+            }
+            clear.hasDepthStencilAttachment = true;
+            clear.depthStencilAttachment.target = depths[i]->id();
+            clear.depthStencilAttachment.format = depths[i]->desc().format;
+            clear.depthStencilAttachment.depthLoadOp = rhi::LoadOp::Clear;
+            clear.depthStencilAttachment.depthStoreOp = rhi::StoreOp::Store;
+            clear.depthStencilAttachment.stencilLoadOp = rhi::LoadOp::DontCare;
+            clear.depthStencilAttachment.stencilStoreOp = rhi::StoreOp::DontCare;
+            clear.depthStencilAttachment.depthClearValue = 1.f;
+            auto pass = encoder->beginRenderPass(clear);
+            if (!pass)
+                return {false, pass.status().diagnosticId()};
+            const auto ended = pass.value()->end();
+            if (!ended.ok())
+                return {false, ended.status().diagnosticId()};
+            for (auto* target : targets) {
+                const auto transitioned = encoder->transition(*target,
+                    rhi::isDepthTextureFormat(target->desc().format)
+                        ? rhi::ResourceState::DepthAttachment
+                        : rhi::ResourceState::ColorAttachment,
+                    rhi::ResourceState::ShaderRead);
+                if (!transitioned.ok())
+                    return {false, transitioned.status().diagnosticId()};
+            }
+        }
+        auto commands = encoder->finish();
+        if (!commands)
+            return {false, commands.status().diagnosticId()};
+        const auto submitted = device_.queue().submit(*commands.value());
+        if (!submitted.ok())
+            return {false, submitted.status().diagnosticId()};
+        if (!submitted.completion())
+            return {false, "TAA-HISTORY-INITIALIZATION-COMPLETION-MISSING"};
+        const auto completed = submitted.completion()->wait();
+        if (!completed.ok())
+            return {false, completed.diagnosticId()};
+        historyColors_ = std::move(colors);
+        historyDepths_ = std::move(depths);
+        historyMoments_ = std::move(moments);
         return RendererResult{true, ""};
     }
 
@@ -359,8 +498,11 @@ private:
             &historyMoments,
         };
         auto& inputSlot = inputSlots_[slot];
+        decltype(inputSlot.textureViews) candidates;
+        decltype(inputSlot.boundTextureIds) textureIds{};
         bool anyChanged = false;
         for (std::uint32_t i = 0; i < kTaaInputTextureCount; ++i) {
+            textureIds[i] = textures[i]->id();
             if (inputSlot.boundTextureIds[i] != textures[i]->id()) {
                 anyChanged = true;
                 rhi::TextureViewDesc viewDesc;
@@ -372,22 +514,23 @@ private:
                 if (rhi::isDepthStencilFormat(viewDesc.format)) {
                     viewDesc.aspect = rhi::TextureAspect::Depth;
                 }
-                inputSlot.textureViews[i] = device_.createTextureView(*textures[i], viewDesc);
-                if (!inputSlot.textureViews[i]) {
-                    return RendererResult{false, "TAA RHI input texture view creation failed"};
-                }
-                inputSlot.boundTextureIds[i] = textures[i]->id();
+                auto textureCreation3 = device_.createTextureView(*textures[i], viewDesc);
+                if (!textureCreation3)
+                    return RendererResult{false, textureCreation3.status().diagnosticId()};
+                candidates[i] = std::move(textureCreation3).takeValue();
             }
         }
         if (!anyChanged) {
             return RendererResult{true, ""};
         }
 
+        inputSlot.boundTextureIds = {};
         for (std::uint32_t i = 0; i < kTaaInputTextureCount; ++i) {
+            const auto& view = candidates[i] ? candidates[i] : inputSlot.textureViews[i];
             const auto textureWritten = descriptorSets_[slot]->write({
                 i,
                 rhi::DescriptorType::SampledTexture,
-                inputSlot.textureViews[i]->id(),
+                view->id(),
                 rhi::DescriptorResourceKind::TextureView,
             });
             if (!textureWritten.success) {
@@ -403,6 +546,10 @@ private:
         if (!samplerWritten.success) {
             return RendererResult{false, samplerWritten.diagnostics};
         }
+        for (std::uint32_t i = 0; i < kTaaInputTextureCount; ++i)
+            if (candidates[i])
+                inputSlot.textureViews[i] = std::move(candidates[i]);
+        inputSlot.boundTextureIds = textureIds;
         return RendererResult{true, ""};
     }
 
@@ -434,82 +581,6 @@ private:
             return descriptorReady;
         }
         return RendererResult{true, ""};
-    }
-
-    RendererResult recordGraphFrame(rhi::CommandEncoder& encoder,
-        const RenderFrameContext& frame,
-        rhi::GpuTexture& currentColor,
-        rhi::GpuTexture& velocity,
-        rhi::GpuTexture& depth,
-        rhi::GpuTexture& reactive,
-        rhi::GpuTexture& outputMoments,
-        const TaaSettings& settings)
-    {
-        std::uint32_t slot = 0;
-        const auto prepared = prepareFrame(frame, currentColor, velocity, depth, reactive, slot);
-        if (!prepared.success) {
-            return prepared;
-        }
-
-        const bool historyUsed = historyValid_ && !settings.resetHistory;
-        const auto recorded = recordTaaDrawCommands(encoder,
-            TaaRhiDrawDesc{
-                currentColor,
-                *historyColors_[historyReadIndex_],
-                velocity,
-                depth,
-                reactive,
-                *historyDepths_[historyReadIndex_],
-                *historyMoments_[historyReadIndex_],
-                *frame.colorTexture,
-                outputMoments,
-                *pipeline_,
-                *descriptorSets_[slot],
-                buildTaaPushConstants(
-                    detail::extent2D(currentColor.desc().extent), effectiveSettings(settings)),
-            });
-        if (recorded.success) {
-            lastFrameTelemetry_ = {true, historyUsed, historyReadIndex_};
-        }
-        return recorded;
-    }
-
-    RendererResult recordStandaloneFrame(rhi::CommandEncoder& encoder,
-        const RenderFrameContext& frame,
-        rhi::GpuTexture& currentColor,
-        rhi::GpuTexture& velocity,
-        rhi::GpuTexture& depth,
-        rhi::GpuTexture& reactive,
-        rhi::GpuTexture& outputMoments,
-        const TaaSettings& settings)
-    {
-        std::uint32_t slot = 0;
-        const auto prepared = prepareFrame(frame, currentColor, velocity, depth, reactive, slot);
-        if (!prepared.success) {
-            return prepared;
-        }
-
-        const bool historyUsed = historyValid_ && !settings.resetHistory;
-        const auto recorded = recordTaaPass(encoder,
-            TaaRhiDrawDesc{
-                currentColor,
-                *historyColors_[historyReadIndex_],
-                velocity,
-                depth,
-                reactive,
-                *historyDepths_[historyReadIndex_],
-                *historyMoments_[historyReadIndex_],
-                *frame.colorTexture,
-                outputMoments,
-                *pipeline_,
-                *descriptorSets_[slot],
-                buildTaaPushConstants(
-                    detail::extent2D(currentColor.desc().extent), effectiveSettings(settings)),
-            });
-        if (recorded.success) {
-            lastFrameTelemetry_ = {true, historyUsed, historyReadIndex_};
-        }
-        return recorded;
     }
 
     // Fold the renderer's internal history-validity state into the settings:

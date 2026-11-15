@@ -241,7 +241,7 @@ EditorUiAssets EditorUiAssets::buildInputs(EditorShell& shell,
     atlasDesc.fontFaces = &fonts;
     atlasDesc.maxWidth = editor::editor_atlas::kWidth;
     atlasDesc.maxHeight = editor::editor_atlas::kGlyphPageHeight;
-    atlasDesc.dynamicGlyphBudgetPerFrame = 512;
+    atlasDesc.dynamicGlyphBudgetPerFrame = dynamicGlyphBudgetPerFrame;
     atlasDesc.shapingCapability = renderer::ui::TextShapingCapability::BasicUnicodeUtf8;
     auto atlas = renderer::ui::UnifiedUiAtlasRuntime::build(std::move(atlasDesc));
     if (!atlas.ok())

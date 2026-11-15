@@ -3,10 +3,12 @@
 #include "rhi/backends/metal/metal_native_features.h"
 #include "rhi/backends/metal/metal_native_runtime.h"
 #include "rhi/backends/metal/metal_original_pipeline.h"
-#include "rhi/conformance/sampled_pipeline.h"
-#include "rhi/conformance/storage_mrt_pipeline.h"
-#include "rhi/frontend/pipeline_state_copy.h"
-#include "rhi/semantics/original_synchronous_pipeline_creation_lowering.h"
+#include "rhi/frontend/pipeline/pipeline_definition_identity.h"
+#include "rhi/frontend/pipeline/pipeline_graphics_input.h"
+#include "rhi/frontend/pipeline/pipeline_single_entry_input.h"
+#include "rhi/frontend/pipeline/pipeline_state_copy.h"
+#include "rhi/semantics/pipeline_creation_lowering.h"
+#include "tests/fixtures/conformance_graph_recorder.h"
 
 #include <cassert>
 #include <cstdio>
@@ -314,20 +316,20 @@ int main(int argc, char** argv)
     for (std::size_t i = 0; i < graphics.size(); ++i) {
         const auto& package = graphics[i]->package();
         auto layout = rhi_metal::createMetalRhiPipelineLayout(i
-                ? rhi::ConformanceStorageMrtPipeline::layoutDefinition(package)
+                ? tests::ConformanceStorageMrtRecorder::layoutDefinition(package)
                 : rhi::buildPipelineLayoutDescFromShaderReflection(package.reflection));
         assert(layout);
         for (auto format : {rhi::TextureFormat::Rgba8Unorm, rhi::TextureFormat::Bgra8Unorm}) {
             auto state = i
-                ? rhi::ConformanceStorageMrtPipeline::pipelineDefinition(*layout, package, format)
-                : rhi::ConformanceSampledPipeline::definition(*layout, package, format);
+                ? tests::ConformanceStorageMrtRecorder::pipelineDefinition(*layout, package, format)
+                : tests::ConformanceSampledRecorder::pipelineDefinition(*layout, package, format);
             verify(std::move(state), graphics[i], caps, native);
         }
     }
     auto computeLayout = rhi_metal::createMetalRhiPipelineLayout(
-        rhi::ConformanceStorageMrtPipeline::layoutDefinition(compute->package()));
+        tests::ConformanceStorageMrtRecorder::layoutDefinition(compute->package()));
     verify(
-        rhi::ConformanceStorageMrtPipeline::computeDefinition(*computeLayout, compute->package()),
+        tests::ConformanceStorageMrtRecorder::computeDefinition(*computeLayout, compute->package()),
         compute,
         caps,
         native);

@@ -1,13 +1,24 @@
 #include "core/io/file_io.h"
 #include "core/math/half_float.h"
 #include "renderer/volumetric_cloud/cloud_gpu_contract.h"
+#include "rhi/frontend/pipeline/graphics_contract_input.h"
+#include "rhi/frontend/pipeline/pipeline_creation_authority.h"
+#include "rhi/frontend/pipeline/pipeline_creation_validation.h"
+#include "rhi/frontend/pipeline/pipeline_definition_identity.h"
+#include "rhi/frontend/pipeline/pipeline_graphics_input.h"
+#include "rhi/frontend/pipeline/pipeline_single_entry_input.h"
+#include "rhi/frontend/pipeline/pipeline_state_copy.h"
+#include "rhi/frontend/resource/resource_loss_validation.h"
+#include "tests/fixtures/query_observation_fixture.h"
 #if defined(ARP_CLOUD_FRAME_GRAPH_TEST)
 #include "2d/scene_2d_render_queue.h"
 #include "assets/image_decoder.h"
+#include "renderer/pipeline/detail/scene_raster_contract.h"
 #include "renderer/pipeline/scene_opaque_cloud_composition.h"
 #include "renderer/pipeline/scene_runtime_pipeline_payload.h"
-#include "renderer/pipeline/scene_runtime_render_pipeline.h"
-#include "renderer/scene_runtime_frame.h"
+#include "renderer/pipeline/scene_runtime_semantics.h"
+#include "renderer/world/animation/animated_render_runtime.h"
+#include "scene/presentation/scene_runtime_metadata.h"
 #include "scene/scene_traversal_snapshot.h"
 #include "tests/fixtures/original_texture_upload_fixture.h"
 #include "tests/fixtures/scene_opaque_fixture.h"
@@ -16,21 +27,21 @@
 #endif
 #include "renderer/volumetric_cloud/cloud_reconstruction.h"
 #include "rhi/backends/null/null_backend.h"
-#include "rhi/backends/null/null_hidden_frame_smoke.h"
 #include "rhi/backends/vulkan/vulkan_backend_objects.h"
 #include "rhi/backends/vulkan/vulkan_graphics_pass.h"
 #include "rhi/backends/vulkan/vulkan_native_commands.h"
 #include "rhi/backends/vulkan/vulkan_original_compute_pipeline.h"
-#include "rhi/backends/vulkan/vulkan_original_graphics_binding.h"
 #include "rhi/backends/vulkan/vulkan_original_graphics_pipeline.h"
 #include "rhi/backends/vulkan/vulkan_query_pool.h"
 #include "rhi/backends/vulkan/vulkan_render_pass_storage.h"
-#include "rhi/frontend/command_recorded_state.h"
-#include "rhi/frontend/command_sources.h"
-#include "rhi/frontend/descriptor_general_write_validation.h"
-#include "rhi/frontend/original_prepared_command_device.h"
+#include "rhi/frontend/command/command_recorded_state.h"
+#include "rhi/frontend/command/command_sources.h"
+#include "rhi/frontend/command/original_prepared_command_device.h"
+#include "rhi/frontend/descriptor/descriptor_general_write_validation.h"
 #include "rhi/semantics/vulkan_device_capability_query.h"
 #include "tests/fixtures/cpu_quota_factory_fixture.h"
+#include "tests/fixtures/generated_shader_package_fixture.h"
+#include "tests/fixtures/null_hidden_frame_fixture.h"
 #include "tests/fixtures/renderdoc_capture.h"
 #include "tests/fixtures/vulkan_core_capability_query_fixture.h"
 #include "tests/fixtures/vulkan_headless_runtime.h"
@@ -68,7 +79,7 @@ using namespace arp;
 using namespace rhi;
 using namespace rhi_vulkan;
 using Contract = OriginalSynchronousGraphicsCreationContract;
-using Receipt = VulkanOriginalArtifactGraphicsCreation;
+using Receipt = OriginalGraphicsPipelineCreation;
 using Source = OriginalCommandGraphicsPipelineSource;
 constexpr std::uint64_t bytes = 2u * 1024u * 1024u;
 
@@ -78,6 +89,7 @@ class NativeProbe final {
 public:
     static inline VkSemaphore submissionGate = VK_NULL_HANDLE;
     static inline unsigned gatedSubmissions = 0u;
+    static inline std::uint64_t deviceProcedureQueries = 0u;
 
     static VKAPI_ATTR VkResult VKAPI_CALL QueueSubmit(
         VkQueue queue, std::uint32_t count, const VkSubmitInfo* submits, VkFence completion)
@@ -213,6 +225,7 @@ public:
 
     static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL resolve(VkDevice device, const char* name)
     {
+        ++deviceProcedureQueries;
         if (missing && !std::strcmp(missing, name))
             return nullptr;
 #define ARP_NATIVE_RESOLVE(method)                                                                 \
@@ -357,8 +370,10 @@ void verifyContract()
         invalid.maxDescriptorTables = 1u;
         assert(Join::validate({3u, true}, invalid));
         auto null = createNullDevice();
-        assert(null->prepareOriginalResourceRegistration(
-            registration, core::makeShared<core::CpuMemoryQuota>(bytes)));
+        assert(!null
+                ->prepareOriginalResourceRegistration(
+                    registration, core::makeShared<core::CpuMemoryQuota>(bytes))
+                .ok());
     }
     {
         const OriginalRenderPassStorageContract::Budget storage{
@@ -545,7 +560,7 @@ void verifyContract()
             invalid.type = DescriptorType::StorageTexture;
         assert(Inspection::validateShape(invalid, element));
     }
-    Contract::Budget budget{1u, true, bytes, 256u, bytes, bytes};
+    OriginalSynchronousGraphicsCreationBudget budget{1u, true, bytes, 256u, bytes, bytes};
     for (const auto backend : {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGPU}) {
         const auto decision = Contract::lowering(backend, budget, {true, true});
         assert(!decision.executionAvailable);
@@ -606,7 +621,7 @@ void verifyContract()
         auto desc = query.descriptor();
         desc.shaderDrawParametersEnablementReported = unavailable != 4u;
         desc.shaderDrawParametersEnabled = unavailable != 5u;
-        const auto runtime = createVulkanRhiRuntime(desc);
+        const auto runtime = createVulkanRhiRuntime(desc).takeValue();
         assert(runtime && runtime->shaderDrawParametersEnabled() == (unavailable == 0u));
     }
     auto validator = createNullDevice();
@@ -619,7 +634,8 @@ void verifyContract()
         assert(Depth::validateIntent(2u, true));
         RenderPipelineDesc pipeline;
         RenderPassDesc pass;
-        assert(!Depth::validateAttachments(pipeline, pass, false));
+        assert(!Depth::validateAttachments(
+            ::arp::rhi::buildOpaqueDepthAttachmentInput(pipeline, pass), false));
         pipeline.depthFormat = TextureFormat::D32Float;
         pipeline.depthStencil.depthTestEnabled = pipeline.depthStencil.depthWriteEnabled = true;
         pipeline.depthStencil.depthCompare = CompareOp::Less;
@@ -630,8 +646,10 @@ void verifyContract()
         attachment.depthStoreOp = StoreOp::Store;
         attachment.stencilLoadOp = LoadOp::DontCare;
         attachment.stencilStoreOp = StoreOp::DontCare;
-        assert(Depth::validateAttachments(pipeline, pass, false));
-        assert(!Depth::validateAttachments(pipeline, pass, true));
+        assert(Depth::validateAttachments(
+            ::arp::rhi::buildOpaqueDepthAttachmentInput(pipeline, pass), false));
+        assert(!Depth::validateAttachments(
+            ::arp::rhi::buildOpaqueDepthAttachmentInput(pipeline, pass), true));
         for (unsigned mutation = 0u; mutation < 9u; ++mutation) {
             auto badPipeline = pipeline;
             auto badPass = pass;
@@ -653,13 +671,14 @@ void verifyContract()
                 badPipeline.depthStencil.stencilEnabled = true;
             if (mutation == 8u)
                 badPipeline.depthStencil.depthBiasEnabled = true;
-            assert(Depth::validateAttachments(badPipeline, badPass, true));
+            assert(Depth::validateAttachments(
+                ::arp::rhi::buildOpaqueDepthAttachmentInput(badPipeline, badPass), true));
         }
         const OriginalRenderPassRecordingBudget wrongRecording{2u, true, 1u, 1u, 1u, true};
         assert(OriginalRenderPassRecordingContract::validate(wrongRecording));
     }
     ShaderPackageDesc package;
-    auto layout = validator->createPipelineLayout({});
+    auto layout = validator->createPipelineLayout({}).takeValue();
     assert(layout);
     RenderPipelineDesc profile;
     profile.layout = layout.get();
@@ -688,7 +707,7 @@ void verifyContract()
         descriptors.bindings.push_back(binding);
         ld.descriptorLayouts.push_back(std::move(descriptors));
         ld.descriptorSets.push_back({0u, "CreationProfile"});
-        auto candidate = validator->createPipelineLayout(ld);
+        auto candidate = validator->createPipelineLayout(ld).takeValue();
         assert(candidate);
         profile.layout = candidate.get();
         const bool unsupported = type == DescriptorType::StorageBuffer
@@ -709,7 +728,7 @@ public:
     std::shared_ptr<const OriginalGraphicsPipelineInput> input;
     std::shared_ptr<PipelineLayout> layout;
     RenderPipelineDesc authored;
-    Contract::Budget budget{1u, true, 0u, 256u, bytes, bytes};
+    OriginalSynchronousGraphicsCreationBudget budget{1u, true, 0u, 256u, bytes, bytes};
     const char* diagnostic = nullptr;
 
     explicit Fixture(const std::shared_ptr<VulkanRhiRuntime>& runtime,
@@ -720,7 +739,8 @@ public:
         bool spatial = false,
         bool loadPipeline = true,
         bool passTiming = false,
-        bool sampledPbr = false)
+        bool sampledPbr = false,
+        bool skinnedPbr = false)
     {
         this->runtime = runtime;
         for (auto& quota : quotas)
@@ -759,12 +779,13 @@ public:
             desc.uploadStagingBudget =
                 semantics::UploadStagingBudgetV1{1u, 2048u, 2048u, 1u, 2048u, 256u};
         }
-        device = createVulkanRhiDevice(desc);
-        assert(
-            device && !device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, quotas[0]));
+        device = createVulkanRhiDevice(desc).takeValue();
+        assert(device
+            && device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, quotas[0]).ok());
         if (bindingResources)
-            assert(!device->prepareOriginalDeviceNativeResultLoss(
-                {1u, true, 1u, 2u, bytes}, quotas[8]));
+            assert(
+                device->prepareOriginalDeviceNativeResultLoss({1u, true, 1u, 2u, bytes}, quotas[8])
+                    .ok());
         OriginalResourceRegistrationBudget registry;
         registry.contractVersion = bindingResources ? 10u : 6u;
         registry.prototypeOptIn = true;
@@ -827,6 +848,14 @@ public:
                 + OriginalResourceRegistrationContract::ownerCount(
                     OriginalRegisteredResourceKind::Sampler, registry.contractVersion);
         }
+        if (skinnedPbr) {
+            assert(sampledPbr);
+            // One immutable influence stream and two simultaneously retained
+            // palette generations, in addition to the static PBR envelope.
+            registry.maxBuffers += 3u;
+            registry.maxRetainedOwners +=
+                3u * OriginalResourceRegistrationContract::perResourceOwnerCount;
+        }
         registry.maxCpuMetadataBytes = bytes;
         if (passTiming) {
             assert(bindingResources && mixed);
@@ -836,12 +865,14 @@ public:
                 OriginalRegisteredResourceKind::QueryPool, registry.contractVersion);
         }
         if (bindingResources) {
-            const auto loss = device->observeOriginalDeviceNativeLoss(diagnostic);
-            assert(loss && !diagnostic);
-            assert(!device->prepareOriginalTypedNativeLossRegistration(
-                {3u, true}, registry, quotas[1], *loss));
+            const auto loss = device->observeOriginalDeviceNativeLoss();
+            assert(loss);
+            assert(device
+                    ->prepareOriginalTypedNativeLossRegistration(
+                        {3u, true}, registry, quotas[1], loss.value())
+                    .ok());
         } else
-            assert(!device->prepareOriginalResourceRegistration(registry, quotas[1]));
+            assert(device->prepareOriginalResourceRegistration(registry, quotas[1]).ok());
         if (passTiming) {
             for (auto& quota : timingQuotas)
                 quota = core::makeShared<core::CpuMemoryQuota>(bytes);
@@ -859,11 +890,14 @@ public:
                 timingQuotas[2],
                 diagnostic);
             assert(input && !diagnostic);
-            timingPool = device->createOriginalQueryPool(input,
+            auto timingCreation = device->createOriginalQueryPool(input,
                 {1u, true, 1u, query.count, scopes.size(), query.label.size(), bytes},
-                timingQuotas[3],
-                diagnostic);
-            assert(timingPool && !diagnostic);
+                timingQuotas[3]);
+            if (!timingCreation)
+                std::fprintf(
+                    stderr, "original timing pool: %s\n", timingCreation.status().diagnosticId());
+            assert(timingCreation);
+            timingPool = std::move(timingCreation).takeValue();
         }
         if (!loadPipeline)
             return;
@@ -902,12 +936,12 @@ public:
         PipelineLayoutDesc ld;
         ld.descriptorLayouts.push_back(std::move(bindings));
         ld.descriptorSets.push_back({0u, "Cloud.OriginalComposite"});
-        layout = core::shareUnique(device->createOriginalPipelineLayout(ld));
-        if (!layout)
-            std::fprintf(stderr,
-                "original cloud layout: %s\n",
-                device->lastOriginalResourceRegistrationDiagnostic().data());
-        assert(layout);
+        auto layoutResult = device->createOriginalPipelineLayout(ld);
+        if (!layoutResult)
+            std::fprintf(
+                stderr, "original cloud layout: %s\n", layoutResult.status().diagnosticId());
+        assert(layoutResult);
+        layout = core::shareUnique(std::move(layoutResult).takeValue());
         authored.label.assign(128u, 'p');
         authored.layout = layout.get();
         authored.shaderPackage = &input->package();
@@ -922,10 +956,14 @@ public:
 
     auto create()
     {
-        return createVulkanOriginalGraphicsCreation(
-            *device, input, layout, authored, budget, quotas[4], quotas[5], diagnostic);
+        return device->createOriginalSynchronousGraphicsCreation(
+            input, layout, authored, budget, quotas[4], quotas[5]);
     }
 };
+
+struct ColdEntrypointVerified final {};
+
+void verifyColdEntrypoint(const char* name, bool mixed = false);
 
 void verifyNative(const std::shared_ptr<VulkanRhiRuntime>& runtime)
 {
@@ -942,10 +980,12 @@ void verifyNative(const std::shared_ptr<VulkanRhiRuntime>& runtime)
                              const auto& native) {
         const auto ownerBytes = f.quotas[4]->liveBytes(), nativeBytes = f.quotas[5]->liveBytes();
         NativeProbe::ordinal = 0u;
-        assert(!createVulkanOriginalGraphicsCreation(
-            *f.device, input, layout, definition, budget, owner, native, f.diagnostic));
-        assert(f.diagnostic && !NativeProbe::ordinal && NativeProbe::live == none
-            && f.quotas[4]->liveBytes() == ownerBytes && f.quotas[5]->liveBytes() == nativeBytes);
+        const auto pipelineRefusal961 = f.device->createOriginalSynchronousGraphicsCreation(
+            input, layout, definition, budget, owner, native);
+        assert(!pipelineRefusal961);
+        assert(pipelineRefusal961.status().diagnosticId() && !NativeProbe::ordinal
+            && NativeProbe::live == none && f.quotas[4]->liveBytes() == ownerBytes
+            && f.quotas[5]->liveBytes() == nativeBytes);
     };
     auto invalidBudget = f.budget;
     --invalidBudget.maxTargetBytes;
@@ -999,38 +1039,48 @@ void verifyNative(const std::shared_ptr<VulkanRhiRuntime>& runtime)
     changed = RenderPipelineStateCopy::copy(f.authored);
     changed.layout = foreign.layout.get();
     refusal(f.input, foreign.layout, changed, f.budget, f.quotas[4], f.quotas[5]);
-    test::CpuQuotaFactoryFixture owner(f.quotas[4]), native(f.quotas[5]);
+    arp::test::CpuQuotaFactoryFixture owner(f.quotas[4]), native(f.quotas[5]);
     const auto ownerPeak = owner.measure(factory);
     const auto nativePeak = native.measure(factory);
     owner.verify(ownerPeak, factory);
     native.verify(nativePeak, factory);
     assert(NativeProbe::live == none);
     NativeProbe::ordinal = 0u;
-    auto receipt = factory();
+    auto receipt = factory().takeValue();
     if (!receipt)
         std::fprintf(stderr, "original creation: %s\n", f.diagnostic);
-    assert(receipt && !f.diagnostic);
+    assert(receipt);
     const auto nativeCalls = NativeProbe::ordinal;
     receipt.reset();
     assert(NativeProbe::live == none);
     for (unsigned prefix = 1u; prefix <= nativeCalls; ++prefix) {
         NativeProbe::ordinal = 0u;
         NativeProbe::failAt = prefix;
-        assert(!factory() && f.diagnostic && NativeProbe::live == none
-            && NativeProbe::ordinal == prefix);
+        const auto creationRefusal1 = factory();
+        assert(!creationRefusal1 && creationRefusal1.status().diagnosticId()
+            && NativeProbe::live == none && NativeProbe::ordinal == prefix);
+        if (f.quotas[4]->liveBytes() || f.quotas[5]->liveBytes())
+            std::fprintf(stderr,
+                "Creation failure prefix=%u owner=%llu native=%llu diagnostic=%s\n",
+                prefix,
+                static_cast<unsigned long long>(f.quotas[4]->liveBytes()),
+                static_cast<unsigned long long>(f.quotas[5]->liveBytes()),
+                f.diagnostic);
         assert(!f.quotas[4]->liveBytes() && !f.quotas[5]->liveBytes());
     }
     auto* failurePrevious = std::pmr::set_default_resource(std::pmr::null_memory_resource());
     for (unsigned prefix = 1u; prefix <= nativeCalls; ++prefix) {
         NativeProbe::ordinal = 0u;
         NativeProbe::failAt = prefix;
-        assert(!factory() && f.diagnostic && NativeProbe::live == none
-            && NativeProbe::ordinal == prefix);
+        const auto creationRefusal2 = factory();
+        assert(!creationRefusal2 && creationRefusal2.status().diagnosticId()
+            && NativeProbe::live == none && NativeProbe::ordinal == prefix);
     }
     std::pmr::set_default_resource(failurePrevious);
     NativeProbe::failAt = 0u;
     NativeProbe::partialPipelineFailure = true;
-    assert(!factory() && NativeProbe::live == none);
+    const auto creationRefusal3 = factory();
+    assert(!creationRefusal3 && NativeProbe::live == none);
     NativeProbe::partialPipelineFailure = false;
     for (const char* method : {"vkCreateShaderModule",
              "vkDestroyShaderModule",
@@ -1044,13 +1094,19 @@ void verifyNative(const std::shared_ptr<VulkanRhiRuntime>& runtime)
              "vkDestroyPipeline"}) {
         NativeProbe::ordinal = 0u;
         NativeProbe::missing = method;
-        assert(!factory() && NativeProbe::ordinal == 0u && NativeProbe::live == none);
+        tests::VulkanHeadlessRuntime cold(false, NativeProbe::resolve);
+        assert(cold.runtime() && !cold.runtime()->getDeviceProcAddr(method));
+        Fixture unavailable(cold.runtime());
+        NativeProbe::ordinal = 0u;
+        const auto creationRefusal4 = unavailable.create();
+        assert(!creationRefusal4 && creationRefusal4.status().diagnosticId()
+            && NativeProbe::ordinal == 0u && NativeProbe::live == none);
     }
     NativeProbe::missing = nullptr;
     auto* previous = std::pmr::set_default_resource(std::pmr::null_memory_resource());
-    receipt = factory();
+    receipt = factory().takeValue();
     std::pmr::set_default_resource(previous);
-    assert(receipt && !f.diagnostic);
+    assert(receipt);
     auto accepted = [&] {
         return f.device->createOriginalArtifactGraphicsPipeline(
             receipt, {2u, true, bytes}, f.quotas[6]);
@@ -1064,15 +1120,17 @@ void verifyNative(const std::shared_ptr<VulkanRhiRuntime>& runtime)
     f.authored.viewport.x = receipt->definition().viewport.x;
     assert(!VulkanAcceptedOriginalGraphicsPipelineFactory::create(
         receipt->definition(), receipt, f.quotas[5], runtime.get(), f.diagnostic));
-    test::CpuQuotaFactoryFixture wrapper(f.quotas[6]);
+    arp::test::CpuQuotaFactoryFixture wrapper(f.quotas[6]);
     const auto wrapperPeak = wrapper.measure(accepted);
     wrapper.verify(wrapperPeak, accepted);
     assert(
         !f.device->createOriginalArtifactGraphicsPipeline(receipt, {1u, true, bytes}, f.quotas[6]));
     previous = std::pmr::set_default_resource(std::pmr::null_memory_resource());
-    auto pipeline = OriginalRegisteredPipeline::shareAcceptedOriginal(accepted(), f.diagnostic);
+    auto publication = OriginalRegisteredPipeline::shareAcceptedOriginal(accepted());
+    assert(publication);
+    auto pipeline = std::move(publication).takeValue();
     std::pmr::set_default_resource(previous);
-    assert(pipeline && !f.diagnostic && !pipeline->originalArtifactGraphicsDiagnostic());
+    assert(pipeline && !pipeline->originalArtifactGraphicsDiagnostic());
     const OriginalCommandPipelineSourceBudget sb{2u,
         true,
         OriginalRegisteredResourceKind::GraphicsPipeline,
@@ -1082,7 +1140,7 @@ void verifyNative(const std::shared_ptr<VulkanRhiRuntime>& runtime)
     auto sourceFactory = [&] {
         return Source::prepareOriginal(pipeline, sb, f.quotas[7], *f.device, f.diagnostic);
     };
-    test::CpuQuotaFactoryFixture sourceQuota(f.quotas[7]);
+    arp::test::CpuQuotaFactoryFixture sourceQuota(f.quotas[7]);
     const auto sourcePeak = sourceQuota.measure(sourceFactory);
     sourceQuota.verify(sourcePeak, sourceFactory);
     auto source = sourceFactory();
@@ -1099,15 +1157,17 @@ void verifyNative(const std::shared_ptr<VulkanRhiRuntime>& runtime)
         f.quotas[index]->setLimitBytes(bytes);
     }
     forged.reset();
-    assert(!test::CpuQuotaFactoryFixture::verifyHotNoAllocation(f.quotas, [&]() noexcept {
+    assert(!arp::test::CpuQuotaFactoryFixture::verifyHotNoAllocation(f.quotas, [&]() noexcept {
         return Source::validateOriginal(source, *f.device);
     }));
     auto payload = vulkanRhiNativePayload(*pipeline);
     assert(payload && payload->backendVulkanDeviceHandle() == runtime->logicalDevice()
         && payload->backendVulkanRenderPipelineHandle()
         && payload->backendVulkanRenderPipelineLayoutHandle());
-    assert(!f.create()
-        && f.diagnostic); // The same direct-object budget is held by the receipt/payload.
+    const auto creationRefusal5 = f.create();
+    assert(!creationRefusal5
+        && creationRefusal5.status()
+            .diagnosticId()); // The same direct-object budget is held by the receipt/payload.
     std::weak_ptr<const Receipt> receiptObserver = receipt;
     receipt.reset();
     pipeline.reset();
@@ -1118,9 +1178,9 @@ void verifyNative(const std::shared_ptr<VulkanRhiRuntime>& runtime)
     payload.reset();
     receiptObserver.reset();
     assert(NativeProbe::live == none);
-    receipt = factory();
+    receipt = factory().takeValue();
     assert(receipt);
-    pipeline = OriginalRegisteredPipeline::shareAcceptedOriginal(accepted(), f.diagnostic);
+    pipeline = OriginalRegisteredPipeline::shareAcceptedOriginal(accepted()).takeValue();
     assert(pipeline);
     auto nextSourceBudget = sb;
     nextSourceBudget.registrationGeneration = pipeline->originalResourceRegistration().generation();
@@ -1172,7 +1232,7 @@ void verifyOrdinaryCloudDraw(Fixture& f,
         capture.emplace();
         // Capture the host reset before taking this generation's Inputs/State
         // observations, so replay has the same query availability as recording.
-        assert(f.timingPool->reset().success);
+        assert(f.timingPool->reset().ok());
     }
     const auto require = [](const char* id) {
         if (id)
@@ -1622,7 +1682,7 @@ void verifyOrdinaryCloudDraw(Fixture& f,
             f.timingQuotas[1],
             f.timingQuotas[2],
             f.timingQuotas[3]};
-        require(test::CpuQuotaFactoryFixture::verifyHotNoAllocation(
+        require(arp::test::CpuQuotaFactoryFixture::verifyHotNoAllocation(
             hotQuotas, [&]() noexcept -> const char* {
                 return OriginalCommandStreamProgram::validateOriginal(program);
             }));
@@ -1690,6 +1750,15 @@ void verifyOrdinaryCloudDraw(Fixture& f,
         return createVulkanRhiCommandEncoderWithColdRenderPasses(
             resources, {}, nullptr, capabilities, program, *f.device, request, diagnostic);
     };
+    if (NativeProbe::missing) {
+        assert(!factory());
+        const auto* expected = !std::strcmp(NativeProbe::missing, "vkCmdDispatch")
+                || !std::strcmp(NativeProbe::missing, "vkCmdCopyImageToBuffer")
+            ? "RHI-ORDINARY-MIXED-RECORDING-ENTRYPOINT"
+            : "RHI-ORDINARY-GRAPHICS-RECORDING-ENTRYPOINT";
+        assert(diagnostic == expected);
+        throw ColdEntrypointVerified{};
+    }
     if (!mode) {
         const auto checked = OriginalRenderPassRecordingContract::inspect(
             program, storage, *request.content, *request.recording);
@@ -1716,15 +1785,11 @@ void verifyOrdinaryCloudDraw(Fixture& f,
                  "vkCmdSetViewport",
                  "vkCmdSetScissor",
                  "vkCmdDraw"}) {
-            NativeProbe::missing = missing;
-            assert(!factory() && diagnostic == "RHI-ORDINARY-GRAPHICS-RECORDING-ENTRYPOINT");
-            NativeProbe::missing = nullptr;
+            verifyColdEntrypoint(missing, mixed);
         }
         if (mixed) {
             for (const auto* missing : {"vkCmdDispatch", "vkCmdCopyImageToBuffer"}) {
-                NativeProbe::missing = missing;
-                assert(!factory() && diagnostic == "RHI-ORDINARY-MIXED-RECORDING-ENTRYPOINT");
-                NativeProbe::missing = nullptr;
+                verifyColdEntrypoint(missing, true);
             }
         }
         {
@@ -1735,7 +1800,7 @@ void verifyOrdinaryCloudDraw(Fixture& f,
             assert(probe);
         }
         if (measureBudget) {
-            test::CpuQuotaFactoryFixture quota(recordingQuota);
+            arp::test::CpuQuotaFactoryFixture quota(recordingQuota);
             unsigned quotaProbe = 0u;
             const auto required = quota.measureSingleUse([] {},
                 [&] {
@@ -1756,8 +1821,8 @@ void verifyOrdinaryCloudDraw(Fixture& f,
         std::fprintf(stderr, "ordinary cloud factory: %s\n", diagnostic.c_str());
     assert(encoder);
     if (nativePassTiming && mode == 7u) {
-        assert(f.timingPool->reset().success);
-        assert(!encoder->transition(parent(2u), barriers[0]).success && !encoder->finish());
+        assert(f.timingPool->reset().ok());
+        assert(!encoder->transition(parent(2u), barriers[0]).ok() && !encoder->finish());
         encoder.reset();
         assert(!resources.sharedStats()->nativeQueueSubmitCount);
         std::puts(
@@ -1765,19 +1830,24 @@ void verifyOrdinaryCloudDraw(Fixture& f,
         return;
     }
     const auto quotas = std::array{graphQuota, stateQuota, recordingQuota};
-    core::UniquePtr<CommandBuffer> finished;
-    const auto* recordingDiagnostic =
-        test::CpuQuotaFactoryFixture::verifyHotNoAllocation(quotas, [&]() noexcept -> const char* {
+    auto finished = arp::rhi::Result<arp::core::UniquePtr<CommandBuffer>>::failure(
+        "TEST-RECORDING-NOT-ATTEMPTED");
+    const auto* recordingDiagnostic = arp::test::CpuQuotaFactoryFixture::verifyHotNoAllocation(
+        quotas, [&]() noexcept -> const char* {
             const auto firstTransition = encoder->transition(parent(2u), barriers[0]);
-            if (!firstTransition.success)
+            if (!firstTransition.ok()) {
+                std::fprintf(stderr,
+                    "MIXED-FIRST-TRANSITION: %s\n",
+                    firstTransition.status().diagnosticId());
                 return "MIXED-FIRST-TRANSITION";
+            }
             if (!mode)
                 return nullptr;
-            assert(encoder->transition(parent(4u), barriers[1]).success);
+            assert(encoder->transition(parent(4u), barriers[1]).ok());
             auto initial = encoder->beginRenderPass(initialization);
-            assert(initial && initial->end().success);
-            assert(encoder->transition(parent(2u), barriers[2]).success);
-            assert(encoder->transition(parent(4u), barriers[3]).success);
+            assert(initial && initial.value()->end().ok());
+            assert(encoder->transition(parent(2u), barriers[2]).ok());
+            assert(encoder->transition(parent(4u), barriers[3]).ok());
             if (mixed) {
                 for (std::size_t i = 0u; i < 2u; ++i) {
                     auto compute = encoder->beginComputePass({});
@@ -1791,65 +1861,62 @@ void verifyOrdinaryCloudDraw(Fixture& f,
                              ->originalObject();
                     assert(compute);
                     if (nativePassTiming && mode == 6u) {
-                        assert(!compute->writeTimestamp(*f.timingPool, 1u).success
-                            && !compute->end().success && !encoder->finish());
+                        assert(!compute.value()->writeTimestamp(*f.timingPool, 1u).ok()
+                            && !compute.value()->end().ok() && !encoder->finish());
                         return nullptr;
                     }
                     if (passTiming)
-                        assert(compute->writeTimestamp(*f.timingPool, 2u * i).success);
-                    assert(compute->setPipeline(pipeline).success
-                        && compute->bindDescriptorSet(0u, set, nullptr, 0u).success);
+                        assert(compute.value()->writeTimestamp(*f.timingPool, 2u * i).ok());
+                    assert(compute.value()->setPipeline(pipeline).ok()
+                        && compute.value()->bindDescriptorSet(0u, set, nullptr, 0u).ok());
                     if (mode == 5u) {
-                        assert(!compute->dispatch(2u, 1u, 1u).success
+                        assert(!compute.value()->dispatch(2u, 1u, 1u).ok()
                             && !resources.sharedStats()->nativeExecutableDispatchRecordCount
-                            && !compute->end().success && !encoder->finish());
+                            && !compute.value()->end().ok() && !encoder->finish());
                         return nullptr;
                     }
-                    assert(compute->dispatch(1u, 1u, 1u).success);
+                    assert(compute.value()->dispatch(1u, 1u, 1u).ok());
                     if (passTiming)
-                        assert(compute->writeTimestamp(*f.timingPool, 2u * i + 1u).success);
-                    assert(compute->end().success);
+                        assert(compute.value()->writeTimestamp(*f.timingPool, 2u * i + 1u).ok());
+                    assert(compute.value()->end().ok());
                     assert(
                         encoder->transition(i ? *mixed->resolved : *mixed->raw, bufferBarriers[i])
-                            .success);
+                            .ok());
                 }
             }
-            assert(encoder->transition(parent(8u), barriers[4]).success);
+            assert(encoder->transition(parent(8u), barriers[4]).ok());
             auto pass = encoder->beginRenderPass(composite);
             assert(pass);
             if (passTiming)
-                assert(pass->writeTimestamp(*f.timingPool, 4u).success);
-            assert(pass->setPipeline(pipeline).success && pass->setViewport(viewport).success
-                && pass->setScissor(scissor).success
-                && pass->bindDescriptorSet(0u, set, nullptr, 0u).success);
+                assert(pass.value()->writeTimestamp(*f.timingPool, 4u).ok());
+            assert(pass.value()->setPipeline(pipeline).ok()
+                && pass.value()->setViewport(viewport).ok()
+                && pass.value()->setScissor(scissor).ok()
+                && pass.value()->bindDescriptorSet(0u, set, nullptr, 0u).ok());
             if (mode == 2u) {
-                assert(!pass->draw(4u, 1u, 0u, 0u).success && !pass->end().success
+                assert(!pass.value()->draw(4u, 1u, 0u, 0u).ok() && !pass.value()->end().ok()
                     && !encoder->finish());
                 return nullptr;
             }
-            assert(pass->draw(3u, 1u, 0u, 0u).success);
+            assert(pass.value()->draw(3u, 1u, 0u, 0u).ok());
             if (passTiming)
-                assert(pass->writeTimestamp(*f.timingPool, 5u).success);
-            assert(pass->end().success);
+                assert(pass.value()->writeTimestamp(*f.timingPool, 5u).ok());
+            assert(pass.value()->end().ok());
             if (mixed) {
-                assert(encoder->transition(parent(8u), barriers[5]).success);
+                assert(encoder->transition(parent(8u), barriers[5]).ok());
                 auto transfer = encoder->beginTransferPass({});
-                assert(transfer && transfer->copyTextureToBuffer(copy).success
-                    && transfer->end().success);
+                assert(transfer && transfer.value()->copyTextureToBuffer(copy).ok()
+                    && transfer.value()->end().ok());
             }
             finished = encoder->finish();
             assert(finished);
             return nullptr;
         });
     if (recordingDiagnostic)
-        std::fprintf(stderr,
-            "ordinary cloud recording mode=%u: %s / %s\n",
-            mode,
-            recordingDiagnostic,
-            encoder->lastValidation().diagnostics.c_str());
+        std::fprintf(stderr, "ordinary cloud recording mode=%u: %s\n", mode, recordingDiagnostic);
     assert(!recordingDiagnostic);
     if (mode < 3u || mode == 5u || mode == 6u) {
-        finished.reset();
+        finished = decltype(finished)::failure("TEST-RECORDING-RELEASED");
         encoder.reset();
         assert(parent(2u).observeOriginalCommittedState(barriers[0].textureSubresources)->state()
             == ResourceState::Undefined);
@@ -1868,21 +1935,21 @@ void verifyOrdinaryCloudDraw(Fixture& f,
             for (std::uint32_t i = 0u; i < 6u; ++i)
                 assert(pool->payload()->observeSlot(i)->phase()
                     == VulkanRhiQueryPoolPayload::SlotControl::Phase::NotRecorded);
-            assert(f.timingPool->reset().success);
+            assert(f.timingPool->reset().ok());
             std::printf("MIXED_TIMING_CANCEL_PASS mode=%u readySlots=6 journal=original\n", mode);
         }
         return;
     }
     const auto previousTiming = latestVulkanRhiGpuTimingSample(*runtime).completedFrameSerial;
     if (passTiming)
-        assert(!f.timingPool->reset().success);
-    auto native = vulkanRhiCommandPayload(*finished);
+        assert(!f.timingPool->reset().ok());
+    auto native = vulkanRhiCommandPayload(*finished.value());
     auto gate = VulkanRhiTimelineSemaphorePayload::create(runtime, 0u, diagnostic);
     assert(native && gate);
-    assert(
-        !test::CpuQuotaFactoryFixture::verifyHotNoAllocation(quotas, [&]() noexcept -> const char* {
+    assert(!arp::test::CpuQuotaFactoryFixture::verifyHotNoAllocation(
+        quotas, [&]() noexcept -> const char* {
             assert(native->submit({gate, 1u}, diagnostic)
-                && acceptRecordedCommandOwnership(*finished));
+                && acceptRecordedCommandOwnership(*finished.value()));
             assert(!native->submittedFenceCompleted()
                 && !parent(8u).observeOriginalContent(barriers[4].textureSubresources));
             if (passTiming) {
@@ -1892,16 +1959,16 @@ void verifyOrdinaryCloudDraw(Fixture& f,
                 for (std::uint32_t i = 0u; i < 6u; ++i)
                     assert(!pool->payload()->observeSlot(i));
             }
-            finished.reset();
+            finished = decltype(finished)::failure("TEST-RECORDING-RELEASED");
             encoder.reset();
             return nullptr;
         }));
     if (passTiming)
-        assert(!f.timingPool->reset().success
-            && f.timingPool->executionStatus().state == QueryExecutionState::Pending);
+        assert(!f.timingPool->reset().ok()
+            && arp::tests::observedQueryState(*f.timingPool) == QueryExecutionState::Pending);
     assert(gate->hostSignal(1u) == VK_SUCCESS);
-    assert(
-        !test::CpuQuotaFactoryFixture::verifyHotNoAllocation(quotas, [&]() noexcept -> const char* {
+    assert(!arp::test::CpuQuotaFactoryFixture::verifyHotNoAllocation(
+        quotas, [&]() noexcept -> const char* {
             assert(native->waitSubmittedFenceUntil(
                 std::chrono::steady_clock::now() + std::chrono::seconds(5), diagnostic));
             assert(native->submittedFenceCompleted());
@@ -1924,7 +1991,7 @@ void verifyOrdinaryCloudDraw(Fixture& f,
         }
         const auto* pool = asVulkanRhiQueryPool(*f.timingPool);
         const auto beforeReset = pool->payload()->observeSlot(0u);
-        assert(beforeReset && f.timingPool->reset().success
+        assert(beforeReset && f.timingPool->reset().ok()
             && !pool->payload()->matchesSlot(*beforeReset));
         std::puts(
             "MIXED_TIMING_NATIVE_PASS Inputs11 State5 Stream5 Preparation8 timestamps6 scopes3 same-meter same-journal real-completion reset-stale-refused hot0");
@@ -1979,11 +2046,11 @@ void verifyBindingInspection(const std::shared_ptr<VulkanRhiRuntime>& runtime)
     Fixture f(runtime, true);
     // Native resource wrappers and content controls have independent ceilings.
     core::CpuMemoryQuotaScope nativeOwnerScope(f.quotas[9]);
-    auto receipt = f.create();
+    auto receipt = f.create().takeValue();
     assert(receipt);
     auto pipeline = OriginalRegisteredPipeline::shareAcceptedOriginal(
-        f.device->createOriginalArtifactGraphicsPipeline(receipt, {2u, true, bytes}, f.quotas[6]),
-        f.diagnostic);
+        f.device->createOriginalArtifactGraphicsPipeline(receipt, {2u, true, bytes}, f.quotas[6]))
+                        .takeValue();
     assert(pipeline);
     auto source = Source::prepareOriginal(pipeline,
         {2u,
@@ -2020,14 +2087,14 @@ void verifyBindingInspection(const std::shared_ptr<VulkanRhiRuntime>& runtime)
         desc.memory = MemoryUsage::CpuToGpu;
         desc.initialState = ResourceState::ShaderRead;
         {
-            auto partial = f.device->createBuffer(desc);
+            auto partial = f.device->createBuffer(desc).takeValue();
             assert(partial);
             core::pmr::Vector<std::byte> data(desc.sizeBytes);
-            assert(f.device->writeBuffer(*partial, data.data(), data.size() - 1u).success);
+            assert(f.device->writeBuffer(*partial, data.data(), data.size() - 1u).ok());
             partial->sealWrites();
             assert(!vulkanRhiNativePayload(*partial)->originalHostInitializationMatches(*partial));
         }
-        auto buffer = f.device->createBuffer(desc);
+        auto buffer = f.device->createBuffer(desc).takeValue();
         assert(buffer);
         core::pmr::Vector<std::byte> initialized(desc.sizeBytes);
         if (!i) {
@@ -2046,15 +2113,15 @@ void verifyBindingInspection(const std::shared_ptr<VulkanRhiRuntime>& runtime)
         }
         const auto native = vulkanRhiNativePayload(*buffer);
         assert(native && !native->originalHostInitializationMatches(*buffer));
-        assert(!f.device->writeBuffer(*buffer, initialized.data(), 0u).success);
-        assert(!f.device->writeBuffer(*buffer, initialized.data(), 1u, UINT64_MAX).success);
-        assert(f.device->writeBuffer(*buffer, initialized.data(), initialized.size() - 1u).success);
+        assert(!f.device->writeBuffer(*buffer, initialized.data(), 0u).ok());
+        assert(!f.device->writeBuffer(*buffer, initialized.data(), 1u, UINT64_MAX).ok());
+        assert(f.device->writeBuffer(*buffer, initialized.data(), initialized.size() - 1u).ok());
         assert(!native->originalHostInitializationMatches(*buffer));
-        assert(f.device->writeBuffer(*buffer, initialized.data(), initialized.size()).success);
+        assert(f.device->writeBuffer(*buffer, initialized.data(), initialized.size()).ok());
         assert(!native->originalHostInitializationMatches(*buffer));
         buffer->sealWrites();
         assert(native->originalHostInitializationMatches(*buffer));
-        assert(!f.device->writeBuffer(*buffer, initialized.data(), initialized.size()).success);
+        assert(!f.device->writeBuffer(*buffer, initialized.data(), initialized.size()).ok());
         prefix[i] = OriginalCommandBufferLease::prepareOriginal(
             buffer, {1u, true, 2u, bytes}, f.quotas[7], f.diagnostic);
         const auto& lease = std::get<std::shared_ptr<const OriginalCommandBufferLease>>(prefix[i]);
@@ -2080,27 +2147,29 @@ void verifyBindingInspection(const std::shared_ptr<VulkanRhiRuntime>& runtime)
         td.format = i ? TextureFormat::D32Float : TextureFormat::Rgba16Float;
         td.usage = TextureUsage::Sampled | TextureUsage::RenderAttachment;
         const char* contentId = nullptr;
-        const auto allocation = f.device->queryOriginalContentTextureAllocation(td, contentId, 4u);
+        const auto allocation = f.device->queryOriginalContentTextureAllocation(td, 4u).takeValue();
         std::uint64_t footprint = 0u;
         assert(allocation && !contentId
             && !semantics::TextureUploadDestinationValidation::footprint(td, footprint));
         OriginalTextureContentCreationBudget contentBudget{
             4u, true, 1u, 1u, footprint, 4u, bytes, 1u, allocation};
-        auto texture =
-            f.device->createOriginalContentTexture(td, contentBudget, f.quotas[7], contentId);
+        auto resourceCreation0 =
+            f.device->createOriginalContentTexture(td, contentBudget, f.quotas[7]);
+        auto texture = resourceCreation0 ? std::move(resourceCreation0).takeValue()
+                                         : decltype(std::move(resourceCreation0).takeValue()){};
         if (!texture)
             std::fprintf(stderr,
                 "ordinary cloud texture %zu: %s; registration: %s\n",
                 i,
                 contentId ? contentId : "missing diagnostic",
-                f.device->lastOriginalResourceRegistrationDiagnostic().data());
+                resourceCreation0.status().diagnosticIdView().data());
         assert(texture);
         ordinaryTextureObjects[i] = texture.get();
         TextureViewDesc vd;
         vd.format = td.format;
         vd.usage = TextureUsage::Sampled;
         vd.aspect = i ? TextureAspect::Depth : TextureAspect::Color;
-        auto view = f.device->createTextureView(*texture, vd);
+        auto view = f.device->createTextureView(*texture, vd).takeValue();
         assert(view);
         auto parent = OriginalCommandTextureLease::prepareOriginal(
             texture, {1u, true, 2u, bytes}, f.quotas[7], f.diagnostic);
@@ -2113,7 +2182,7 @@ void verifyBindingInspection(const std::shared_ptr<VulkanRhiRuntime>& runtime)
         prefix[index] = parent;
         prefix[index + 1u] = sampled;
         vd.usage = TextureUsage::RenderAttachment;
-        auto attachment = f.device->createTextureView(*parent->originalObject(), vd);
+        auto attachment = f.device->createTextureView(*parent->originalObject(), vd).takeValue();
         auto attachmentLease = OriginalCommandTextureViewLease::prepareOriginal(
             attachment, {1u, true, 2u, bytes}, f.quotas[7], f.diagnostic);
         prefix[6u + i] = OriginalCommandTextureViewSource::prepareOriginal(
@@ -2137,12 +2206,15 @@ void verifyBindingInspection(const std::shared_ptr<VulkanRhiRuntime>& runtime)
         td.format = TextureFormat::Rgba16Float;
         td.usage = TextureUsage::RenderAttachment | TextureUsage::CopySrc;
         const char* id = nullptr;
-        const auto allocation = f.device->queryOriginalContentTextureAllocation(td, id, 4u);
+        const auto allocation = f.device->queryOriginalContentTextureAllocation(td, 4u).takeValue();
         std::uint64_t footprint = 0u;
         assert(allocation && !id
             && !semantics::TextureUploadDestinationValidation::footprint(td, footprint));
-        auto object = f.device->createOriginalContentTexture(
-            td, {4u, true, 1u, 1u, footprint, 4u, bytes, 1u, allocation}, f.quotas[7], id);
+        auto object =
+            f.device
+                ->createOriginalContentTexture(
+                    td, {4u, true, 1u, 1u, footprint, 4u, bytes, 1u, allocation}, f.quotas[7])
+                .takeValue();
         assert(object && !id);
         ordinaryTextureObjects[2u] = object.get();
         auto parent = OriginalCommandTextureLease::prepareOriginal(
@@ -2150,7 +2222,7 @@ void verifyBindingInspection(const std::shared_ptr<VulkanRhiRuntime>& runtime)
         TextureViewDesc vd;
         vd.format = td.format;
         vd.usage = TextureUsage::RenderAttachment;
-        auto view = f.device->createTextureView(*parent->originalObject(), vd);
+        auto view = f.device->createTextureView(*parent->originalObject(), vd).takeValue();
         auto lease = OriginalCommandTextureViewLease::prepareOriginal(
             view, {1u, true, 2u, bytes}, f.quotas[7], id);
         prefix[8u] = parent;
@@ -2221,7 +2293,7 @@ void verifyBindingInspection(const std::shared_ptr<VulkanRhiRuntime>& runtime)
                 && nativeView);
             NativeProbe::DestroyImageView(output.device, nativeView, nullptr);
         }
-        assert(!test::CpuQuotaFactoryFixture::verifyHotNoAllocation(f.quotas, [&]() noexcept {
+        assert(!arp::test::CpuQuotaFactoryFixture::verifyHotNoAllocation(f.quotas, [&]() noexcept {
             return inspect(i, inventory, pipelineIndex);
         }));
         const auto original = elements[i];
@@ -2283,15 +2355,16 @@ void verifyBindingInspection(const std::shared_ptr<VulkanRhiRuntime>& runtime)
     core::UniquePtr<DescriptorSet> descriptor;
     {
         core::CpuMemoryQuotaScope scope(publicationQuotas[0]);
-        arena =
-            core::shareUnique(f.device->createOriginalDescriptorArena({"Cloud.Original", 1u, 4u}));
+        arena = core::shareUnique(
+            f.device->createOriginalDescriptorArena({"Cloud.Original", 1u, 4u}).takeValue());
         assert(arena);
-        descriptor = f.device->allocateOriginalDescriptorSet(arena, {layout.name, layout});
-        if (!descriptor)
+        auto createdSet = f.device->allocateOriginalDescriptorSet(arena, {layout.name, layout});
+        if (!createdSet)
             std::fprintf(stderr,
                 "ordinary cloud descriptor allocation: %s\n",
-                f.device->lastOriginalResourceRegistrationDiagnostic().data());
-        assert(descriptor);
+                createdSet.status().diagnosticId());
+        assert(createdSet);
+        descriptor = std::move(createdSet).takeValue();
     }
     const std::array writerQuotas{publicationQuotas[1], publicationQuotas[2], publicationQuotas[3]};
     OriginalGeneralDescriptorWriteRequest writeRequest;
@@ -2328,11 +2401,17 @@ void verifyBindingInspection(const std::shared_ptr<VulkanRhiRuntime>& runtime)
         for (const auto& quota : writerQuotas)
             assert(!quota->liveBytes());
     };
-    for (const auto* name : {"vkUpdateDescriptorSets", "vkCreateImageView", "vkDestroyImageView"}) {
-        NativeProbe::missing = name;
+    if (NativeProbe::missing
+        && (!std::strcmp(NativeProbe::missing, "vkUpdateDescriptorSets")
+            || !std::strcmp(NativeProbe::missing, "vkCreateImageView")
+            || !std::strcmp(NativeProbe::missing, "vkDestroyImageView"))) {
         refused();
-        NativeProbe::missing = nullptr;
+        throw ColdEntrypointVerified{};
     }
+    if (!NativeProbe::missing)
+        for (const auto* name :
+            {"vkUpdateDescriptorSets", "vkCreateImageView", "vkDestroyImageView"})
+            verifyColdEntrypoint(name);
     for (unsigned prefix = 1u; prefix <= 2u; ++prefix) {
         NativeProbe::viewAttempts = 0u;
         NativeProbe::viewFailAt = prefix;
@@ -2377,7 +2456,7 @@ void verifyBindingInspection(const std::shared_ptr<VulkanRhiRuntime>& runtime)
     assert(descriptor->finishOriginalGeneralWrite() && descriptor->contentRevision() == revision
         && !descriptor->stats().writtenBindings && NativeProbe::descriptorUpdates == updatesBefore);
     writerQuotas[1]->setLimitBytes(bytes);
-    assert(!test::CpuQuotaFactoryFixture::verifyHotNoAllocation(writerQuotas, [&]() noexcept {
+    assert(!arp::test::CpuQuotaFactoryFixture::verifyHotNoAllocation(writerQuotas, [&]() noexcept {
         return descriptor->finishOriginalGeneralWrite();
     }));
     assert(descriptor->contentRevision() == revision + 1u
@@ -2451,11 +2530,29 @@ void verifyLossPrefixes()
         const auto lifetime = f.device->originalDeviceLifetimeTicket();
         const auto layout = f.layout->originalResourceRegistration();
         assert(!lifetime.diagnostic() && !layout.diagnostic());
+        const auto available = f.device->availability();
+        const auto* capabilities = &f.device->capabilities();
+        const bool graphics = capabilities->core.graphics;
+        assert(available.active());
+        const auto allocations = core::defaultCpuAllocator().stats().allocationCount;
+        const auto procedureQueries = NativeProbe::deviceProcedureQueries;
+        for (unsigned query = 0; query < 10000u; ++query)
+            assert(&f.device->capabilities() == capabilities);
+        assert(core::defaultCpuAllocator().stats().allocationCount == allocations);
+        assert(NativeProbe::deviceProcedureQueries == procedureQueries);
         NativeProbe::ordinal = 0u;
         NativeProbe::failAt = prefix;
         NativeProbe::failure = VK_ERROR_DEVICE_LOST;
-        assert(!f.create() && f.diagnostic && bootstrap.runtime()->coreQueueCapabilityDiagnostic()
+        const auto creationRefusal6 = f.create();
+        assert(!creationRefusal6 && creationRefusal6.status().diagnosticId()
+            && bootstrap.runtime()->coreQueueCapabilityDiagnostic()
             && NativeProbe::ordinal == prefix);
+        assert(f.device->availability().state == DeviceAvailabilityState::Lost);
+        assert(f.device->availability().generation == available.generation);
+        assert(&f.device->capabilities() == capabilities);
+        assert(capabilities->core.graphics == graphics);
+        assert(!f.device->timestampQueriesSupported());
+        assert(!f.device->transientAliasingSupported());
         assert(!bootstrap.runtime()->shaderDrawParametersEnabled());
         if (joinedLoss)
             assert(lifetime.diagnostic() && layout.diagnostic());
@@ -2463,7 +2560,9 @@ void verifyLossPrefixes()
         NativeProbe::failAt = 0u;
         NativeProbe::ordinal = 0u;
         NativeProbe::failure = VK_ERROR_OUT_OF_HOST_MEMORY;
-        assert(!f.create() && f.diagnostic && !NativeProbe::ordinal);
+        const auto creationRefusal7 = f.create();
+        assert(
+            !creationRefusal7 && creationRefusal7.status().diagnosticId() && !NativeProbe::ordinal);
     }
     std::puts(
         "Original graphics injected device-loss prefixes PASS unjoined and registry10 joined; native admission closes, joined lifetime and registrations revoked, all created objects reclaimed");
@@ -2514,7 +2613,7 @@ void verifyComputeContract()
     binding.stages = ShaderStage::Fragment;
     assert(OriginalGraphicsBindingInspectionContract::validateShape(binding, element, 2u));
     using C = OriginalSynchronousComputeCreationContract;
-    const C::Budget budget{1u, true, bytes, 256u, bytes, bytes};
+    const OriginalSynchronousComputeCreationBudget budget{1u, true, bytes, 256u, bytes, bytes};
     for (const auto backend :
         {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGPU, Backend::WebGL}) {
         const auto d = C::lowering(backend, budget, {true, true});
@@ -2551,22 +2650,23 @@ void verifyComputeContract()
         assert(C::validateBudget(bad));
     }
     auto null = createNullDevice();
-    const char* id = nullptr;
-    assert(!null->createOriginalSynchronousComputeCreation({}, {}, {}, budget, {}, {}, id) && id);
+
+    const auto pipelineRefusal2592 =
+        null->createOriginalSynchronousComputeCreation({}, {}, {}, budget, {}, {});
+    assert(!pipelineRefusal2592 && pipelineRefusal2592.status().diagnosticId());
     std::puts(
         "ORIGINAL_CLOUD_COMPUTE_CONTRACT_OK synchronous1 accepted2 Source2 explicit-backends execution-closed Null-validator");
 }
 
 class ComputeFixture final {
 public:
-    using C = OriginalSynchronousComputeCreationContract;
     std::array<std::shared_ptr<core::CpuMemoryQuota>, 10u> quotas;
     core::UniquePtr<GpuDevice> device;
     GpuDevice* selectedDevice = nullptr;
     std::shared_ptr<const OriginalSingleEntryPipelineInput> input;
     std::shared_ptr<PipelineLayout> layout;
     ComputePipelineDesc authored;
-    C::Budget budget{1u, true, 0u, 256u, bytes, bytes};
+    OriginalSynchronousComputeCreationBudget budget{1u, true, 0u, 256u, bytes, bytes};
     const char* diagnostic = nullptr;
 
     ComputeFixture(const std::shared_ptr<VulkanRhiRuntime>& runtime,
@@ -2585,11 +2685,13 @@ public:
             // The layout and pipeline each hold one direct-object lease.
             desc.directObjectBudget = {
                 1u, "OriginalCloudComputeCreation/1", 2u, bindingResources ? 4u : 1u};
-            device = createVulkanRhiDevice(desc);
+            device = createVulkanRhiDevice(desc).takeValue();
             assert(device
-                && !device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, quotas[0]));
-            assert(!device->prepareOriginalDeviceNativeResultLoss(
-                {1u, true, 1u, 2u, bytes}, quotas[8]));
+                && device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, quotas[0])
+                    .ok());
+            assert(
+                device->prepareOriginalDeviceNativeResultLoss({1u, true, 1u, 2u, bytes}, quotas[8])
+                    .ok());
             OriginalResourceRegistrationBudget registration;
             registration.contractVersion = 10u;
             registration.prototypeOptIn = true;
@@ -2604,10 +2706,12 @@ public:
                     + OriginalResourceRegistrationContract::perDescriptorOwnerCount;
             }
             registration.maxCpuMetadataBytes = bytes;
-            const auto loss = device->observeOriginalDeviceNativeLoss(diagnostic);
-            assert(loss && !diagnostic
-                && !device->prepareOriginalTypedNativeLossRegistration(
-                    {3u, true}, registration, quotas[1], *loss));
+            const auto loss = device->observeOriginalDeviceNativeLoss();
+            assert(loss
+                && device
+                    ->prepareOriginalTypedNativeLossRegistration(
+                        {3u, true}, registration, quotas[1], loss.value())
+                    .ok());
         }
         selectedDevice = externalDevice ? externalDevice : device.get();
         core::pmr::String text;
@@ -2641,7 +2745,7 @@ public:
         PipelineLayoutDesc ld;
         ld.descriptorLayouts.push_back(std::move(bindings));
         ld.descriptorSets.push_back({0u, "Cloud.OriginalCompute"});
-        layout = core::shareUnique(selectedDevice->createOriginalPipelineLayout(ld));
+        layout = core::shareUnique(selectedDevice->createOriginalPipelineLayout(ld).takeValue());
         assert(layout);
         authored.label.assign(128u, 'c');
         authored.layout = layout.get();
@@ -2652,7 +2756,7 @@ public:
     auto create()
     {
         return selectedDevice->createOriginalSynchronousComputeCreation(
-            input, layout, authored, budget, quotas[4], quotas[5], diagnostic);
+            input, layout, authored, budget, quotas[4], quotas[5]);
     }
 };
 
@@ -2669,8 +2773,7 @@ constexpr auto foregroundColor = tests::cloud::ForegroundFixture::color;
 class SceneOpaqueNativeFrame final {
 public:
     tests::SceneOpaqueFixture data;
-    scene3d::Scene3DRenderQueue queue;
-    std::array<renderer::SceneOpaqueMeshBinding, 1u> bindings;
+    renderer::RenderDrawPacket packet{2u};
     std::shared_ptr<const renderer::SceneOpaqueGeometry> geometry;
     renderer::SceneOpaqueProducer producer;
     std::shared_ptr<const renderer::SceneOpaqueFrame> frame;
@@ -2703,20 +2806,17 @@ public:
         const core::Vec3 upper{bounds.max[0], bounds.max[1], bounds.max[2]};
         data.item.worldBounds = scene3d::Bounds3D::explicitBounds(
             core::scale(lower + upper, .5f), core::scale(upper - lower, .5f));
-        scene3d::CloudDesc cloud;
-        cloud.layer = oracle.layer;
-        assert(feature.preparedSceneBinding());
-        cloud.densityResource = feature.preparedSceneBinding()->authoredReference();
-        queue = data.queue();
-        queue.setCloud(cloud);
-        bindings[0] = data.binding();
+        packet = data.packet();
+        assert(feature.preparedSceneResource());
+        packet.environment.cloud =
+            renderer::RenderCloudState{oracle.layer, *feature.preparedSceneResource()};
         const auto require = [](const char* id) {
             if (id)
                 std::fprintf(stderr, "scene opaque: %s\n", id);
             assert(!id);
         };
         require(renderer::SceneOpaqueGeometry::create(
-            queue, bindings, data.shader, data.shaderId, data.budget, geometry));
+            packet, data.shader, data.shaderId, data.budget, geometry));
         renderer::SceneOpaqueProducerBudget b;
         b.contractVersion = 1u;
         b.prototypeOptIn = true;
@@ -2728,7 +2828,32 @@ public:
         const auto& hash = pipeline.shaderReflection().sourceSha256;
         assert(hash.size() == b.shaderSourceSha256.size());
         std::copy(hash.begin(), hash.end(), b.shaderSourceSha256.begin());
-        require(producer.create(*f.device, geometry, b));
+        {
+            const auto before = f.device->memoryStats();
+            auto tiny = b;
+            tiny.sourceQuota = core::makeShared<core::CpuMemoryQuota>(1u);
+            for (unsigned retry = 0u; retry < 2u; ++retry) {
+                const auto refused = producer.create(*f.device, geometry, tiny);
+                assert(refused.diagnosticIdView() == "RHI-ORIGINAL-SOURCE-LEASE-ALLOCATION");
+                assert(!producer.geometry() && !producer.geometryBuffer());
+                assert(tiny.sourceQuota->liveBytes() == 0u && b.retainedGpuBytes->used() == 0u);
+                assert(f.device->memoryStats().allocatedBytes == before.allocatedBytes
+                    && f.device->memoryStats().liveResourceCount == before.liveResourceCount);
+            }
+            const auto writeRefusal = renderer::detail::SceneRasterContract::makeBuffer(*f.device,
+                nullptr,
+                sizeof(renderer::SceneOpaqueFrameConstants),
+                ResourceUsage::UniformBuffer,
+                b);
+            assert(!writeRefusal
+                && writeRefusal.status().diagnosticIdView()
+                    == "Vulkan RHI buffer write desc is invalid");
+            assert(writeRefusal.status().contextCount() == 3u);
+            assert(b.retainedGpuBytes->used() == 0u);
+            assert(f.device->memoryStats().allocatedBytes == before.allocatedBytes
+                && f.device->memoryStats().liveResourceCount == before.liveResourceCount);
+        }
+        producer.create(*f.device, geometry, b).requireSuccess();
         const auto& p = pending.parameters;
         renderer::BasicForwardLighting light{1u,
             1u,
@@ -2737,23 +2862,38 @@ public:
             1.f,
             {p.sunRadiance.x, p.sunRadiance.y, p.sunRadiance.z},
             {p.ambientRadiance.x, p.ambientRadiance.y, p.ambientRadiance.z}};
-        require(producer.prepareFrame(pending.rasterViewProjection, light, frame));
+        producer.prepareFrame(pending.rasterViewProjection, light, frame).requireSuccess();
         {
             auto preserved = frame;
             auto excessive = light;
             excessive.ambient.x = renderer::SceneOpaqueProducer::maxLinearColor + 1.f;
-            assert(std::string_view(
-                       producer.prepareFrame(pending.rasterViewProjection, excessive, preserved))
+            assert(producer.prepareFrame(pending.rasterViewProjection, excessive, preserved)
+                       .diagnosticIdView()
                 == "SCENE-OPAQUE-RGBA16F-RANGE");
             assert(preserved == frame);
-            const char* foreignDiagnostic = nullptr;
+            Status foreignStatus;
             std::thread foreign([&] {
-                foreignDiagnostic =
+                foreignStatus =
                     producer.prepareFrame(pending.rasterViewProjection, light, preserved);
             });
             foreign.join();
-            assert(std::string_view(foreignDiagnostic) == "SCENE-OPAQUE-OWNER-THREAD"
+            assert(foreignStatus.diagnosticIdView() == "SCENE-OPAQUE-OWNER-THREAD"
                 && preserved == frame);
+            const auto before = f.device->memoryStats();
+            const auto used = b.retainedGpuBytes->used();
+            {
+                core::AtomicCapacityLease remaining(b.retainedGpuBytes, b.maxGpuBytes - used);
+                assert(remaining.charged());
+                const auto refused =
+                    producer.prepareFrame(pending.rasterViewProjection, light, preserved);
+                assert(refused.diagnosticIdView() == "SCENE-OPAQUE-GPU-BUDGET");
+                assert(preserved == frame);
+            }
+            assert(b.retainedGpuBytes->used() == used);
+            assert(f.device->memoryStats().allocatedBytes == before.allocatedBytes
+                && f.device->memoryStats().liveResourceCount == before.liveResourceCount);
+            producer.prepareFrame(pending.rasterViewProjection, light, preserved).requireSuccess();
+            assert(preserved != frame && preserved->geometry() == frame->geometry());
         }
         const float cosine = std::abs(core::normalize(light.direction).z);
         oracle.foregroundColor = {
@@ -2777,16 +2917,29 @@ struct ForegroundGraphSources {
     SceneOpaqueNativeFrame* scene = nullptr;
 };
 
-std::shared_ptr<RenderPipeline> prepareForegroundPipeline(
-    Fixture& f, OriginalPreparedCommandDeviceExtension& extension, bool sampledPbr = false)
+std::shared_ptr<RenderPipeline> prepareForegroundPipeline(Fixture& f,
+    OriginalPreparedCommandDeviceExtension& extension,
+    bool sampledPbr = false,
+    bool skinning = false)
 {
     core::pmr::String text;
     const bool scene = std::getenv("ARP_CLOUD_SCENE_OPAQUE");
     const auto artifact =
-        shader::GraphicsShaderModuleArtifact::load(sampledPbr ? ARP_SCENE_PBR_MODULE
-                : scene                                       ? ARP_SCENE_OPAQUE_MODULE
-                                                              : ARP_CLOUD_FOREGROUND_MODULE,
-            {bytes, 8u * bytes, bytes, sampledPbr ? 9u : 4u, sampledPbr ? 9u : 4u, 256u, 2u},
+        shader::GraphicsShaderModuleArtifact::load(skinning ? ARP_SCENE_PBR_SKINNED_MODULE
+                : sampledPbr                                ? ARP_SCENE_PBR_MODULE
+                : scene                                     ? ARP_SCENE_OPAQUE_MODULE
+                                                            : ARP_CLOUD_FOREGROUND_MODULE,
+            {bytes,
+                8u * bytes,
+                bytes,
+                skinning         ? 11u
+                    : sampledPbr ? 9u
+                                 : 4u,
+                skinning         ? 11u
+                    : sampledPbr ? 9u
+                                 : 4u,
+                256u,
+                2u},
             f.quotas[2],
             text);
     if (!artifact)
@@ -2823,7 +2976,7 @@ std::shared_ptr<RenderPipeline> prepareForegroundPipeline(
     PipelineLayoutDesc ld;
     ld.descriptorLayouts.push_back(std::move(bindings));
     ld.descriptorSets.push_back({0u, "Cloud.Foreground"});
-    auto layout = core::shareUnique(f.device->createOriginalPipelineLayout(ld));
+    auto layout = core::shareUnique(f.device->createOriginalPipelineLayout(ld).takeValue());
     assert(layout);
     RenderPipelineDesc authored;
     authored.label = "Cloud.Foreground";
@@ -2839,30 +2992,31 @@ std::shared_ptr<RenderPipeline> prepareForegroundPipeline(
     authored.depthStencil.depthCompare = CompareOp::Less;
     authored.dynamicViewportScissor = true;
     if (sampledPbr)
-        assert(!renderer::ScenePbrProducer::validatePipeline(authored));
+        assert(!renderer::ScenePbrProducer::validatePipeline(authored, skinning));
     else if (scene)
         assert(!renderer::SceneOpaqueProducer::validatePipeline(authored));
-    const Contract::Budget budget{1u,
+    const OriginalSynchronousGraphicsCreationBudget budget{1u,
         true,
         target.sources[0]->size() + target.sources[1]->size(),
         authored.label.size(),
         bytes,
         bytes};
-    const auto creation = extension.createGraphics(
-        input, layout, authored, budget, f.quotas[4], f.quotas[5], f.diagnostic);
+    const auto creation =
+        extension.createGraphics(input, layout, authored, budget, f.quotas[4], f.quotas[5])
+            .takeValue();
     if (f.diagnostic)
         std::fprintf(stderr, "foreground creation: %s\n", f.diagnostic);
     assert(creation && !f.diagnostic);
     auto result = OriginalRegisteredPipeline::shareAcceptedOriginal(
-        f.device->createOriginalArtifactGraphicsPipeline(creation, {2u, true, bytes}, f.quotas[6]),
-        f.diagnostic);
+        f.device->createOriginalArtifactGraphicsPipeline(creation, {2u, true, bytes}, f.quotas[6]))
+                      .takeValue();
     assert(result && !f.diagnostic);
     return result;
 }
 
 // Native finite-slice acceptance. A production resource importer and the
 // representative terrain/vegetation scene have separate acceptance gates.
-void verifyPbrSampling(const std::shared_ptr<VulkanRhiRuntime>& runtime)
+void verifyPbrSampling(const std::shared_ptr<VulkanRhiRuntime>& runtime, bool skinning = false)
 {
     using namespace renderer;
     using namespace render_graph;
@@ -2873,7 +3027,7 @@ void verifyPbrSampling(const std::shared_ptr<VulkanRhiRuntime>& runtime)
             std::fprintf(stderr, "PBR sampling: %s\n", id);
         assert(!id);
     };
-    Fixture f(runtime, true, false, false, 0u, false, false, false, true);
+    Fixture f(runtime, true, false, false, 0u, false, false, false, true, skinning);
     core::CpuMemoryQuotaScope nativeOwnerScope(f.quotas[9]);
     tests::OriginalTextureUploadFixture::prepare(*f.device);
     resource::ResourceManager resources;
@@ -3031,13 +3185,217 @@ void verifyPbrSampling(const std::shared_ptr<VulkanRhiRuntime>& runtime)
     SamplerDesc sd;
     sd.label = "Pbr.MaterialSampler";
     sd.mipFilter = SamplerMipFilter::None;
-    auto sampler = f.device->createSampler(sd);
+    auto sampler = f.device->createSampler(sd).takeValue();
     assert(sampler);
     materialBinding.sampler = OriginalCommandSamplerLease::prepareOriginal(
         sampler, {1u, true, 2u, bytes}, f.quotas[7], f.diagnostic);
     require(f.diagnostic);
     std::shared_ptr<const ScenePbrGeometry> geometry;
     require(authored.create(geometry));
+    auto packet = authored.opaque.publishedPacket;
+    auto projection = core::Mat4::identity();
+    if (skinning) {
+        const auto surface = std::get<MeshProxy>(packet.proxies[0].payload);
+        core::SharedPtr<const SkinRigResource> rig;
+        std::array<SkinRigJointView, 2> joints{{{"root", -1}, {"child", 0}}};
+        require(SkinRigResource::capture(joints, {1, 2, 64, bytes, f.quotas[9]}, rig));
+        const auto poseA = core::Mat4::translation({.2f, 0, 0});
+        auto poseB = core::Mat4::scale({1.2f, .8f, 1});
+        poseB.m[3] = -.1f;
+        poseB.m[7] = .15f;
+        const std::array<core::Mat4, 2> poseMatrices{poseA, poseB};
+        core::SharedPtr<const SkinPoseResource> pose;
+        require(SkinPoseResource::capture(poseMatrices, {1, 2, bytes, f.quotas[9], rig}, pose));
+        core::Mat4 blend;
+        for (unsigned i = 0; i < 16; ++i)
+            blend.m[i] = poseA.m[i] * .25f + poseB.m[i] * .75f;
+        auto world = core::Mat4::scale({-1.1f, .9f, 1});
+        world.m[1] = .2f;
+        world.m[3] = .2f;
+        world.m[7] = -.1f;
+        world.m[8] = .1f;
+        world.m[9] = -.15f;
+        projection.m = {.8f, .1f, 0, .05f, -.05f, .9f, 0, -.1f, 0, 0, .75f, .05f, 0, 0, 0, 1};
+        const auto inverse =
+            core::inverse(core::multiply(projection, core::multiply(world, blend)));
+        assets::MeshAsset bindMesh{
+            core::pmr::Vector<assets::MeshVertex>{&core::defaultCpuMemoryResource()},
+            core::pmr::Vector<std::uint32_t>{&core::defaultCpuMemoryResource()},
+            core::pmr::Vector<assets::Submesh>{&core::defaultCpuMemoryResource()}};
+        bindMesh.vertices.assign(
+            authored.opaque.mesh->vertices.begin(), authored.opaque.mesh->vertices.end());
+        bindMesh.indices.assign(
+            authored.opaque.mesh->indices.begin(), authored.opaque.mesh->indices.end());
+        bindMesh.submeshes.assign(
+            authored.opaque.mesh->submeshes.begin(), authored.opaque.mesh->submeshes.end());
+        for (unsigned i = 0; i < 3; ++i) {
+            const auto local = core::transformPoint(inverse, positions[i]);
+            auto& vertex = bindMesh.vertices[i];
+            std::copy_n(&local.x, 3, vertex.position);
+            const std::array normal{.3f, .4f, .8660254f};
+            const std::array tangent{.8f, -.6f, 0.f, 1.f};
+            std::copy(normal.begin(), normal.end(), vertex.normal);
+            std::copy(tangent.begin(), tangent.end(), vertex.tangent);
+        }
+        auto bind = core::makeShared<SurfaceMeshResource>(bindMesh, authored.opaque.profile);
+        std::array<GpuSkinningInfluenceVertex, 3> influences;
+        for (auto& value : influences) {
+            value.joints = {0, 1, 0, 0};
+            value.weights = {.25f, .75f, 0, 0};
+        }
+        core::SharedPtr<const SkinMeshResource> mesh;
+        require(SkinMeshResource::capture(
+            bind, influences, 2, {1, 3, 2, bytes, f.quotas[9], rig}, mesh));
+        packet.proxies[0].payload =
+            SkinnedMeshProxy{{{4, 1, 1}, mesh}, surface.material, {{5, 1, 1}, pose}};
+        packet.proxies[0].properties.worldTransform = world;
+        // Produce the exact non-symmetric oracle palette through the independent
+        // display runtime, rather than injecting final matrices into the draw.
+        // Both local TRS endpoints are authoritative; the displayed sample is
+        // halfway between them and the accepted simulation player stays at .5.
+        assets::AnimatedMeshAsset animated;
+        animated.mesh = bindMesh;
+        animated.bindPose.resize(2);
+        animated.skeleton.joints.resize(2);
+        animated.skeleton.joints[0].name = "root";
+        animated.skeleton.joints[1].name = "child";
+        animated.skeleton.joints[1].parentIndex = 0;
+        animated.skinnedVertices.resize(3);
+        for (auto& vertex : animated.skinnedVertices) {
+            vertex.joints = {0, 1, 0, 0};
+            vertex.weights = {.25f, .75f, 0, 0};
+        }
+        animation::AnimationClip clip;
+        clip.name = "display-sample";
+        clip.durationSeconds = 1;
+        for (unsigned joint = 0; joint < 2; ++joint) {
+            animation::AnimationChannel channel;
+            channel.jointIndex = joint;
+            channel.jointName = animated.skeleton.joints[joint].name;
+            channel.targetPath = "translation";
+            channel.keyframes.resize(2);
+            auto& end = channel.keyframes[1];
+            end.timeSeconds = 1;
+            end.transform.translation =
+                joint == 0 ? animation::Vec3{.8f, 0, 0} : animation::Vec3{-1.2f, .6f, 0};
+            if (joint == 1)
+                end.transform.scale = {1.8f, .2f, 1};
+            if (joint == 1) {
+                auto scaleChannel = channel;
+                scaleChannel.targetPath = "scale";
+                clip.channels.push_back(std::move(scaleChannel));
+            }
+            clip.channels.push_back(std::move(channel));
+        }
+        animated.clips.push_back(std::move(clip));
+        animation::AnimatorControllerAsset controller;
+        controller.name = "display-controller";
+        controller.defaultStateName = "sample";
+        animation::AnimatorState animationState;
+        animationState.name = "sample";
+        animationState.clipName = "display-sample";
+        animationState.clipDurationSeconds = 1;
+        controller.states.push_back(std::move(animationState));
+        auto activated = controller.states[0];
+        activated.name = "activated";
+        controller.states.push_back(std::move(activated));
+        controller.parameters.push_back({"activate", animation::AnimatorParameterType::Trigger});
+        controller.parameters.push_back({"blend", animation::AnimatorParameterType::Float});
+        animation::AnimatorTransition activation;
+        activation.sourceState = "sample";
+        activation.destinationState = "activated";
+        activation.conditions.push_back({"activate", animation::AnimatorConditionMode::If});
+        controller.transitions.push_back(std::move(activation));
+        core::SharedPtr<const animation::AnimatorPlaybackAsset> playback;
+        require(animation::AnimatorPlaybackAsset::capture(animated,
+            controller,
+            {1, 3, 3, 2, 1, 2, 32, 1024, bytes, core::makeShared<core::CpuMemoryQuota>(bytes)},
+            playback));
+        renderer::AnimatedRenderRuntimeDesc displayDesc;
+        displayDesc.contractVersion = 1;
+        displayDesc.proxies = {1, 2, 2};
+        displayDesc.resources = {8, 32, bytes};
+        displayDesc.firstPoseResourceSlot = 4;
+        displayDesc.maxEventBatchesPerCommit = displayDesc.maxAnimatedObjectsPerCommit = 1;
+        displayDesc.maxJointsPerObject = displayDesc.maxJointSamplesPerCommit = 2;
+        displayDesc.maxParametersPerObject = 2;
+        displayDesc.maxParameterAssignmentsPerCommit = 6;
+        displayDesc.maxRuntimeCpuBytes = displayDesc.maxPlaybackCpuBytes =
+            displayDesc.maxPoseCpuBytes = bytes;
+        displayDesc.runtimeQuota = core::makeShared<core::CpuMemoryQuota>(bytes);
+        displayDesc.playbackQuota = core::makeShared<core::CpuMemoryQuota>(bytes);
+        displayDesc.poseQuota = core::makeShared<core::CpuMemoryQuota>(bytes);
+        core::UniquePtr<renderer::AnimatedRenderRuntime> display;
+        require(renderer::AnimatedRenderRuntime::create(displayDesc, display));
+        const auto meshVersion = display->publishResource({0, 1, 1}, mesh);
+        const auto materialVersion = display->publishResource({1, 1, 1}, surface.material.data);
+        const auto referenceVersion = display->publishResource({2, 1, 1}, pose);
+        assert(meshVersion.status == RenderResourceStatus::Success
+            && materialVersion.status == RenderResourceStatus::Success
+            && referenceVersion.status == RenderResourceStatus::Success);
+        renderer::AnimatedRenderState displayState;
+        renderer::AnimatedRenderProxyState displayObject;
+        displayObject.proxy.id = {0, 1};
+        displayObject.proxy.properties = packet.proxies[0].properties;
+        displayObject.proxy.properties.id = {};
+        displayObject.proxy.payload =
+            SkinnedMeshProxy{meshVersion.lease, materialVersion.lease, referenceVersion.lease};
+        displayObject.animation = renderer::RenderAnimationState{playback, 0, 1, 0};
+        const std::array<animation::AnimatorParameterData, 2> parameterValues{
+            std::monostate{}, .75f};
+        require(renderer::AnimationParameterState::capture(playback,
+            {parameterValues.data(), parameterValues.size()},
+            {1, 2, bytes, core::makeShared<core::CpuMemoryQuota>(bytes)},
+            displayObject.animation->parameters));
+        displayState.objects.push_back(displayObject);
+        renderer::AnimatedRenderEvents birth;
+        birth.firstSequence = 1;
+        birth.lastSequence = 2;
+        birth.records.push_back({renderer::RenderLifecycleKind::Created, displayObject});
+        birth.records.push_back({renderer::RenderLifecycleKind::Updated,
+            displayObject,
+            renderer::RenderAnimationAction{renderer::AnimationActionKind::Trigger, 0}});
+        assert(display->commit(displayState, {&birth, 1}));
+        display->acknowledgeLifecycleEvents(2);
+        displayState.stamp.simulationTime = .5;
+        assert(display->commit(displayState, {}));
+        display->updateDisplay(.25, displayState.stamp);
+        RenderView displayView;
+        displayView.cull = false;
+        assert(display->renderScene().buildDrawPacket(displayView, packet)
+            == RenderSceneStatus::Success);
+        const auto& sampled = static_cast<const SkinPoseResource&>(
+            *std::get<SkinnedMeshProxy>(packet.proxies[0].payload).pose.data);
+        for (unsigned joint = 0; joint < 2; ++joint)
+            for (unsigned element = 0; element < 16; ++element) {
+                if (std::abs(sampled.matrices()[joint].m[element] - poseMatrices[joint].m[element])
+                    >= .00001f)
+                    std::fprintf(stderr,
+                        "Display palette joint=%u element=%u actual=%g expected=%g\n",
+                        joint,
+                        element,
+                        sampled.matrices()[joint].m[element],
+                        poseMatrices[joint].m[element]);
+                assert(
+                    std::abs(sampled.matrices()[joint].m[element] - poseMatrices[joint].m[element])
+                    < .00001f);
+            }
+        assert(display->findAnimation({0, 1})->simulationTime() == .5);
+        const auto* activatedController =
+            display->findAnimation({0, 1})->playback().controllerRuntime();
+        assert(activatedController->currentStateName() == "activated"
+            && !activatedController->triggerArmed("activate")
+            && activatedController->findFloat("blend") == .75f);
+        // The owning packet survives player, registry and mutable source death.
+        display.reset();
+        std::fprintf(stdout,
+            "displaySampleSimulation=.25 acceptedSimulation=.5 displayRuntimeDestroyed=1 reliableActivation=1\n");
+        auto budget = authored.budget;
+        budget.skinning = true;
+        budget.maxPaletteMatrices = 2;
+        require(ScenePbrGeometry::create(
+            packet, authored.opaque.shader, authored.opaque.shaderId, budget, geometry));
+    }
     ScenePbrProducer producer;
     // Query only the already declared ordinary preparation profile.
     OriginalRenderPassPreparationRequest request{6u,
@@ -3054,7 +3412,7 @@ void verifyPbrSampling(const std::shared_ptr<VulkanRhiRuntime>& runtime)
         OriginalPreparedCommandDeviceExtension::query(*f.device, request, f.diagnostic);
     require(f.diagnostic);
     assert(extension);
-    auto pipeline = prepareForegroundPipeline(f, *extension, true);
+    auto pipeline = prepareForegroundPipeline(f, *extension, true, skinning);
     SceneOpaqueProducerBudget pb;
     pb.contractVersion = 1u;
     pb.prototypeOptIn = true;
@@ -3067,19 +3425,62 @@ void verifyPbrSampling(const std::shared_ptr<VulkanRhiRuntime>& runtime)
     assert(hash.size() == pb.shaderSourceSha256.size());
     std::copy(hash.begin(), hash.end(), pb.shaderSourceSha256.begin());
     const std::array materialBindings{materialBinding};
-    require(producer.create(*f.device, geometry, materialBindings, pb));
+    {
+        const auto before = f.device->memoryStats();
+        auto tiny = pb;
+        tiny.sourceQuota = core::makeShared<core::CpuMemoryQuota>(1u);
+        const auto refused = producer.create(*f.device, geometry, materialBindings, tiny);
+        assert(refused.diagnosticIdView() == "RHI-ORIGINAL-SOURCE-LEASE-ALLOCATION");
+        assert(!producer.geometry() && !producer.geometryBuffer()
+            && producer.materialBuffers().empty());
+        assert(tiny.sourceQuota->liveBytes() == 0u && pb.retainedGpuBytes->used() == 0u);
+        assert(f.device->memoryStats().allocatedBytes == before.allocatedBytes
+            && f.device->memoryStats().liveResourceCount == before.liveResourceCount);
+    }
+    producer.create(*f.device, geometry, materialBindings, pb).requireSuccess();
     BasicForwardLighting lighting{
         1u, 1u, 1u, {0.f, 0.f, -1.f}, 0.f, {1.f, 1.f, 1.f}, {.2f, .3f, .4f}};
     std::shared_ptr<const ScenePbrFrame> frame;
-    require(producer.prepareFrame(resources,
-        core::Mat4::identity(),
-        lighting,
-        {ScenePbrView::Kind::Orthographic, {0.f, 0.f, 1.f}},
-        frame));
-    assert(producer.prepareFrame(core::Mat4::identity(),
-        lighting,
-        {ScenePbrView::Kind::Orthographic, {0.f, 0.f, 1.f}},
-        frame));
+    const auto prepare = [&](std::shared_ptr<const ScenePbrFrame>& output) {
+        return producer.prepareFrame(packet,
+            projection,
+            lighting,
+            {ScenePbrView::Kind::Orthographic, {0.f, 0.f, 1.f}},
+            output);
+    };
+    prepare(frame).requireSuccess();
+    {
+        const auto before = f.device->memoryStats();
+        const auto original = frame;
+        const auto used = pb.retainedGpuBytes->used();
+        {
+            core::AtomicCapacityLease remaining(pb.retainedGpuBytes, pb.maxGpuBytes - used);
+            assert(remaining.charged());
+            const auto refused = prepare(frame);
+            assert(refused.diagnosticIdView() == "SCENE-OPAQUE-GPU-BUDGET" && frame == original);
+        }
+        assert(pb.retainedGpuBytes->used() == used);
+        assert(f.device->memoryStats().allocatedBytes == before.allocatedBytes
+            && f.device->memoryStats().liveResourceCount == before.liveResourceCount);
+        prepare(frame).requireSuccess();
+        assert(frame != original && frame->geometry() == original->geometry());
+    }
+    if (skinning) {
+        const auto retained = frame;
+        const auto used = pb.retainedGpuBytes->used();
+        auto& poseId = std::get<SkinnedMeshProxy>(packet.proxies[0].payload).pose.id;
+        const auto saved = poseId;
+        poseId = {};
+        assert(prepare(frame).diagnosticIdView() == "SCENE-PBR-SKIN-IDENTITY");
+        assert(frame == retained && pb.retainedGpuBytes->used() == used);
+        poseId = saved;
+        Status foreignStatus;
+        std::thread foreign([&] {
+            foreignStatus = prepare(frame);
+        });
+        foreign.join();
+        assert(foreignStatus.diagnosticIdView() == "SCENE-PBR-OWNER-THREAD" && frame == retained);
+    }
     core::pmr::Vector<Sources::Source> prefix{
         frame->constants(), producer.geometryBuffer(), producer.materialBuffers()[0]};
     // Each parent is an independent state owner; exact sampled views are the
@@ -3089,6 +3490,11 @@ void verifyPbrSampling(const std::shared_ptr<VulkanRhiRuntime>& runtime)
         prefix.push_back(binding.view);
     }
     prefix.push_back(materialBinding.sampler);
+    const auto influenceIndex = prefix.size();
+    if (skinning) {
+        prefix.push_back(producer.influenceBuffer());
+        prefix.push_back(frame->poses());
+    }
     constexpr std::uint32_t width = 32u, height = 24u, rowBytes = 256u;
     std::array<std::shared_ptr<const OriginalCommandTextureLease>, 2u> attachments;
     std::array<std::size_t, 2u> attachmentViewIndices{};
@@ -3099,13 +3505,16 @@ void verifyPbrSampling(const std::shared_ptr<VulkanRhiRuntime>& runtime)
         d.format = i ? TextureFormat::D32Float : TextureFormat::Rgba16Float;
         d.usage = TextureUsage::RenderAttachment | TextureUsage::Sampled
             | (i ? TextureUsage::None : TextureUsage::CopySrc);
-        auto allocation = f.device->queryOriginalContentTextureAllocation(d, f.diagnostic, 4u);
+        auto allocation = f.device->queryOriginalContentTextureAllocation(d, 4u).takeValue();
         require(f.diagnostic);
         assert(allocation);
         std::uint64_t footprint = 0;
         require(semantics::TextureUploadDestinationValidation::footprint(d, footprint));
-        auto object = f.device->createOriginalContentTexture(
-            d, {4u, true, 1u, 1u, footprint, 1u, bytes, 1u, allocation}, f.quotas[7], f.diagnostic);
+        auto object =
+            f.device
+                ->createOriginalContentTexture(
+                    d, {4u, true, 1u, 1u, footprint, 1u, bytes, 1u, allocation}, f.quotas[7])
+                .takeValue();
         require(f.diagnostic);
         assert(object);
         attachments[i] = OriginalCommandTextureLease::prepareOriginal(
@@ -3116,7 +3525,7 @@ void verifyPbrSampling(const std::shared_ptr<VulkanRhiRuntime>& runtime)
         vd.format = d.format;
         vd.usage = TextureUsage::RenderAttachment;
         vd.aspect = i ? TextureAspect::Depth : TextureAspect::Color;
-        auto view = f.device->createTextureView(*attachments[i]->originalObject(), vd);
+        auto view = f.device->createTextureView(*attachments[i]->originalObject(), vd).takeValue();
         assert(view);
         auto lease = OriginalCommandTextureViewLease::prepareOriginal(
             view, {1u, true, 2u, bytes}, f.quotas[7], f.diagnostic);
@@ -3131,11 +3540,11 @@ void verifyPbrSampling(const std::shared_ptr<VulkanRhiRuntime>& runtime)
     bd.usage = ResourceUsage::CopyDst;
     bd.memory = MemoryUsage::GpuToCpu;
     bd.initialState = ResourceState::CopyDst;
-    auto readbackObject = f.device->createBuffer(bd);
+    auto readbackObject = f.device->createBuffer(bd).takeValue();
     assert(readbackObject);
     core::pmr::Vector<std::byte> initialReadback(bd.sizeBytes, std::byte{0xcd});
     assert(f.device->writeBuffer(*readbackObject, initialReadback.data(), initialReadback.size())
-            .success);
+            .ok());
     readbackObject->sealHostWrites();
     auto readback = OriginalCommandBufferLease::prepareOriginal(
         readbackObject, {1u, true, 2u, bytes}, f.quotas[7], f.diagnostic);
@@ -3151,7 +3560,8 @@ void verifyPbrSampling(const std::shared_ptr<VulkanRhiRuntime>& runtime)
     admission.maxLabelBytes = 256u;
     admission.maxGraphOwners = 2048u;
     admission.maxCpuBytes.fill(bytes);
-    admission.maxSourceOwners[static_cast<std::size_t>(CommandReferenceDomain::Buffer)] = 4u;
+    admission.maxSourceOwners[static_cast<std::size_t>(CommandReferenceDomain::Buffer)] =
+        skinning ? 6u : 4u;
     admission.maxSourceOwners[static_cast<std::size_t>(CommandReferenceDomain::Texture)] = 7u;
     admission.maxSourceOwners[static_cast<std::size_t>(CommandReferenceDomain::TextureView)] = 7u;
     admission.maxSourceOwners[static_cast<std::size_t>(CommandReferenceDomain::Sampler)] = 1u;
@@ -3174,24 +3584,31 @@ void verifyPbrSampling(const std::shared_ptr<VulkanRhiRuntime>& runtime)
     require(f.diagnostic);
     const auto pipelineIndex = inventory->sources().size();
     require(Sources::appendOriginalTyped(inventory, pipelineSource, *f.device));
-    auto arenaCandidate = f.device->createOriginalDescriptorArena({"Pbr.Sampling", 1u, 9u});
+    const auto bindingCount = skinning ? 11u : 9u;
+    auto arenaCandidate =
+        f.device->createOriginalDescriptorArena({"Pbr.Sampling", 1u, bindingCount}).takeValue();
     assert(arenaCandidate);
     auto arena = core::shareUnique(std::move(arenaCandidate));
     const auto& layout = pipeline->originalLayoutOwner()->desc().descriptorLayouts.front();
-    auto set = f.device->allocateOriginalDescriptorSet(arena, {layout.name, layout});
+    auto set = f.device->allocateOriginalDescriptorSet(arena, {layout.name, layout}).takeValue();
     assert(set);
-    std::array<OriginalCommandDescriptorSetElement, 9u> elements{};
+    core::pmr::Vector<OriginalCommandDescriptorSetElement> elements(bindingCount);
     for (std::size_t i = 0; i < elements.size(); ++i) {
         auto& e = elements[i];
         e.write.binding = std::uint32_t(i);
-        e.write.type = layout.bindings[i].type;
-        e.stages = i == 0u ? PipelineStage::VertexShader | PipelineStage::FragmentShader
-            : i == 1u      ? PipelineStage::VertexShader
-                           : PipelineStage::FragmentShader;
+        const auto* declaration = findDescriptorSetBinding(layout, std::uint32_t(i));
+        assert(declaration);
+        e.write.type = declaration->type;
+        e.stages = i == 0u       ? PipelineStage::VertexShader | PipelineStage::FragmentShader
+            : i == 1u || i >= 9u ? PipelineStage::VertexShader
+                                 : PipelineStage::FragmentShader;
         e.access = rhi::ResourceAccess::ShaderRead;
         e.write.resourceState = ResourceState::ShaderRead;
-        e.sourceIndex = i < 3u ? i : i < 8u ? 4u + 2u * (i - 3u) : 13u;
-        if (i < 3u) {
+        e.sourceIndex = i < 3u ? i
+            : i < 8u           ? 4u + 2u * (i - 3u)
+            : i == 8u          ? 13u
+                               : influenceIndex + i - 9u;
+        if (i < 3u || i >= 9u) {
             const auto& source = std::get<std::shared_ptr<const OriginalCommandBufferLease>>(
                 inventory->sources()[e.sourceIndex]);
             e.write.resource = source->resource();
@@ -3219,8 +3636,9 @@ void verifyPbrSampling(const std::shared_ptr<VulkanRhiRuntime>& runtime)
     OriginalGeneralDescriptorWriteRequest group;
     group.contractVersion = 3u;
     group.prototypeOptIn = true;
-    group.maxBindings = 9u;
-    group.maxRetainedOwnerSlots = OriginalGeneralDescriptorWriteContract::ownerSlots(9u, 3u);
+    group.maxBindings = bindingCount;
+    group.maxRetainedOwnerSlots =
+        OriginalGeneralDescriptorWriteContract::ownerSlots(bindingCount, 3u);
     group.maxCpuBytes.fill(bytes);
     group.maxRetainedAllocationBytes = bytes;
     group.sampledColor = {1u, true};
@@ -3233,12 +3651,16 @@ void verifyPbrSampling(const std::shared_ptr<VulkanRhiRuntime>& runtime)
             live[i] = writeQuotas[i]->liveBytes();
         const auto* id = f.device->beginOriginalGeneralDescriptorWrite(
             *set, pipeline, inventory, 0u, elements.data(), elements.size(), group, writeQuotas);
+        if (!id || std::string_view(id) != expected)
+            std::fprintf(
+                stderr, "PBR descriptor expected %s, got %s\n", expected, id ? id : "success");
         assert(id && std::string_view(id) == expected);
         for (std::size_t i = 0u; i < live.size(); ++i)
             assert(live[i] == writeQuotas[i]->liveBytes());
     };
     expectGroupFailure("RHI-ORDINARY-SAMPLED-COLOR-UPLOAD-COVERAGE");
-    std::array<std::shared_ptr<const OriginalTextureUploadPublication>, 9u> uploaded;
+    core::pmr::Vector<std::shared_ptr<const OriginalTextureUploadPublication>> uploaded(
+        bindingCount);
     for (std::size_t i = 0u; i < 5u; ++i)
         uploaded[i + 3u] = materialBinding.textures[i].publication->upload();
     group.sampledUploads = uploaded;
@@ -3261,7 +3683,7 @@ void verifyPbrSampling(const std::shared_ptr<VulkanRhiRuntime>& runtime)
         *set, pipeline, inventory, 0u, elements.data(), elements.size(), group, writeQuotas));
     require(set->finishOriginalGeneralWrite());
     OriginalCommandDescriptorSourceBudget sb{
-        5u, true, 9u, 9u, SetSource::finiteExclusiveRetainedOwnerCount, bytes};
+        5u, true, bindingCount, bindingCount, SetSource::finiteExclusiveRetainedOwnerCount, bytes};
     sb.finitePipelineSourceIndex = pipelineIndex;
     sb.finiteFootprintContractVersion = 2u;
     sb.finiteFullBoundViewOptIn = true;
@@ -3298,7 +3720,7 @@ void verifyPbrSampling(const std::shared_ptr<VulkanRhiRuntime>& runtime)
         {.01f, .02f, .03f, 1.f}}));
 
     struct Observer final : PassSubmissionObserver {
-        std::shared_ptr<const GpuFence> fence;
+        std::shared_ptr<const GpuCompletion> fence;
 
         const char* validateSubmission(PassSubmissionToken) const noexcept override
         {
@@ -3306,7 +3728,7 @@ void verifyPbrSampling(const std::shared_ptr<VulkanRhiRuntime>& runtime)
         }
 
         void onSubmitted(
-            PassSubmissionToken, const std::shared_ptr<const GpuFence>& f) noexcept override
+            PassSubmissionToken, const std::shared_ptr<const GpuCompletion>& f) noexcept override
         {
             fence = f;
         }
@@ -3356,6 +3778,18 @@ void verifyPbrSampling(const std::shared_ptr<VulkanRhiRuntime>& runtime)
     stream.renderDescriptorUsage = render;
     stream.stateSequence = {5u, true, 64u, 0u, 32u, 64u, stream.maxImplicitAccesses};
     gb.preparation = request;
+    std::weak_ptr<const RenderResourceData> sourcePose;
+    if (skinning) {
+        auto& source = std::get<SkinnedMeshProxy>(packet.proxies[0].payload).pose;
+        sourcePose = source.data;
+        source.data.reset();
+        assert(!sourcePose.expired()); // The prepared frame owns its dynamic version.
+    }
+    // Destroy the mutable loader binding before GPU consumption, not merely
+    // after readback. The prepared publications retain their exact versions.
+    assert(resources.unload(tests::ScenePbrFixture::textureIds[0]).success);
+    assert(materialBinding.textures[0].publication->validateCurrent(resources));
+    require(materialBinding.textures[0].publication->validate());
     tests::RenderDocCaptureScope capture;
     // Reject the old profile before any execution, then use the explicit /1 intent.
     auto old = gb;
@@ -3367,7 +3801,7 @@ void verifyPbrSampling(const std::shared_ptr<VulkanRhiRuntime>& runtime)
     assert(!execution.program());
     require(execution.prepare(gb, iq, sq, rq));
     const std::array hotQuotas{iq, sq, rq};
-    require(test::CpuQuotaFactoryFixture::verifyHotNoAllocation(
+    require(arp::test::CpuQuotaFactoryFixture::verifyHotNoAllocation(
         hotQuotas, [&]() noexcept -> const char* {
             try {
                 execution.execute();
@@ -3379,9 +3813,9 @@ void verifyPbrSampling(const std::shared_ptr<VulkanRhiRuntime>& runtime)
         }));
     assert(observer.fence);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
-    while (!observer.fence->isSignaled() && std::chrono::steady_clock::now() < deadline)
+    while (!observer.fence->completed() && std::chrono::steady_clock::now() < deadline)
         std::this_thread::yield();
-    assert(observer.fence->isSignaled());
+    assert(observer.fence->completed());
     capture.end();
     const auto native = vulkanRhiNativePayload(*readback->originalObject());
     core::pmr::String diagnostic;
@@ -3405,7 +3839,7 @@ void verifyPbrSampling(const std::shared_ptr<VulkanRhiRuntime>& runtime)
             worst = std::max(worst, std::abs(double(core::halfToFloat(value[c])) - expected[c]));
     }
     std::printf(
-        "PBR_SAMPLING decoded-ready=5 completed-upload=5 sampled=5 srgb=2 linear=3 alphaMask=.4 maxHdrError=%.9g\n",
+        "PBR_SAMPLING decoded-ready=5 completed-upload=5 sampled=5 srgb=2 linear=3 alphaMask=.4 sourceUnloadedBeforeSubmit=1 maxHdrError=%.9g\n",
         worst);
     assert(worst < .002);
     if (const auto* path = std::getenv("ARP_PBR_READBACK_PATH")) {
@@ -3414,17 +3848,18 @@ void verifyPbrSampling(const std::shared_ptr<VulkanRhiRuntime>& runtime)
         assert(std::fwrite(data, 1u, bd.sizeBytes, output) == bd.sizeBytes);
         std::fclose(output);
     }
-    // Unload prevents a new frame but the accepted immutable frame/publication
-    // keeps its original input, view and GPU owners until real completion.
-    assert(resources.unload(tests::ScenePbrFixture::textureIds[0]).success);
-    const auto retained = frame;
-    assert(producer.prepareFrame(resources,
-        core::Mat4::identity(),
-        lighting,
-        {ScenePbrView::Kind::Orthographic, {0.f, 0.f, 1.f}},
-        frame));
-    assert(frame == retained);
+    // The GPU draw completed after source unload. Preparing another display
+    // also uses the pinned version without consulting the mutable loader.
+    assert(materialBinding.textures[0].publication->validateCurrent(resources));
     require(materialBinding.textures[0].publication->validate());
+    const auto retained = frame;
+    if (skinning) {
+        std::get<SkinnedMeshProxy>(packet.proxies[0].payload).pose.data = sourcePose.lock();
+        assert(!sourcePose.expired());
+    }
+    prepare(frame).requireSuccess();
+    assert(frame != retained && frame->geometry() == retained->geometry());
+    assert(bool(frame->poses()) == skinning);
 }
 
 void verifyCloudSequenceNumeric(const tests::cloud::SequenceOracle& oracle,
@@ -3815,8 +4250,7 @@ void verifyPreparedCloudGraph(Fixture& f,
             SceneOpaqueCloudCompositionContext compositionContext{opaque.producer,
                 *opaque.frame,
                 *opaque.geometry,
-                opaque.queue,
-                opaque.bindings,
+                opaque.packet,
                 *feature,
                 owned,
                 foreground.pipeline,
@@ -3828,15 +4262,12 @@ void verifyPreparedCloudGraph(Fixture& f,
             assert(std::string_view(composition.compose(
                        graph, th[2], {plan.extent.width + 1u, plan.extent.height}))
                 == "SCENE-CLOUD-COMPOSITION-EXTENT");
-            auto changedQueue = opaque.queue;
-            auto changedCloud = changedQueue.cloud();
-            changedCloud.layer.coverage += .01f;
-            changedQueue.setCloud(changedCloud);
+            auto changedPacket = opaque.packet;
+            changedPacket.environment.cloud->layer.coverage += .01f;
             SceneOpaqueCloudComposition layerMismatch({opaque.producer,
                 *opaque.frame,
                 *opaque.geometry,
-                changedQueue,
-                opaque.bindings,
+                changedPacket,
                 *feature,
                 owned,
                 foreground.pipeline,
@@ -3844,14 +4275,12 @@ void verifyPreparedCloudGraph(Fixture& f,
                 compositionContext.clear});
             assert(std::string_view(layerMismatch.compose(graph, th[2], plan.extent))
                 == "SCENE-CLOUD-COMPOSITION-LAYER");
-            changedCloud = opaque.queue.cloud();
-            changedCloud.densityResource = "other-cloud";
-            changedQueue.setCloud(changedCloud);
+            changedPacket = opaque.packet;
+            ++changedPacket.environment.cloud->density.id.version;
             SceneOpaqueCloudComposition bindingMismatch({opaque.producer,
                 *opaque.frame,
                 *opaque.geometry,
-                changedQueue,
-                opaque.bindings,
+                changedPacket,
                 *feature,
                 owned,
                 foreground.pipeline,
@@ -3859,13 +4288,15 @@ void verifyPreparedCloudGraph(Fixture& f,
                 compositionContext.clear});
             assert(std::string_view(bindingMismatch.compose(graph, th[2], plan.extent))
                 == "SCENE-CLOUD-COMPOSITION-SCENE-BINDING");
-            changedQueue = opaque.queue;
-            changedQueue.addAnimation({opaque.data.item.objectId, nullptr, nullptr});
+            changedPacket = opaque.packet;
+            RenderProxy unsupportedProxy;
+            unsupportedProxy.properties.id = {1, 1};
+            unsupportedProxy.payload = LightProxy{};
+            changedPacket.proxies.push_back(unsupportedProxy);
             SceneOpaqueCloudComposition unsupported({opaque.producer,
                 *opaque.frame,
                 *opaque.geometry,
-                changedQueue,
-                opaque.bindings,
+                changedPacket,
                 *feature,
                 owned,
                 foreground.pipeline,
@@ -3879,64 +4310,12 @@ void verifyPreparedCloudGraph(Fixture& f,
             assert(std::string_view(invalidClear.compose(graph, th[2], plan.extent))
                 == "SCENE-OPAQUE-CLEAR");
             assert(feature->validateGraph(owned).success && feature->validateGraph(owned).success);
-            core::pmr::Vector<scene::SceneTraversalNode> nodes;
-            scene::SceneTraversalNode node;
-            node.objectId = opaque.data.item.objectId;
-            node.active = node.activeInHierarchy = true;
-            nodes.push_back(node);
-            auto snapshot = scene::SceneTraversalSnapshot::success(std::move(nodes));
-            core::pmr::Vector<scene::ResolvedCamera> cameras;
-            scene::ResolvedCamera camera;
-            camera.objectId = scene::GameObjectId::fromValue(2u);
-            camera.componentId = scene::ComponentId::fromValue(3u);
-            camera.visibleQueues = scene::RenderQueueMask::world2DAnd3D();
-            cameras.push_back(camera);
-            scene2d::Scene2DRenderQueue queue2D;
-            arp::ui::RenderQueue uiQueue;
-            RendererSceneRuntimeFrameInput input;
-            input.snapshot = &snapshot;
-            input.resolvedCameras = &cameras;
-            input.scene3DQueue = &opaque.queue;
-            input.scene2DQueue = &queue2D;
-            input.uiQueue = &uiQueue;
-            input.oneCompatibleWorldUiPassIntent = true;
-            RendererSceneRuntimeFrameBuilder builder({3u, 8u, 8u, 8u});
-            const auto built = builder.build(input);
-            assert(built.ok());
-            SceneRuntimeOpaqueCloudPayload payload;
-            payload.scene = {&snapshot,
-                &cameras,
-                &opaque.queue,
-                &queue2D,
-                &uiQueue,
-                &built.frame(),
-                true,
-                false,
-                false,
-                true};
-            payload.composition = &composition;
-            SceneRuntimeRenderPipeline pipeline;
-            assert(pipeline
-                    .create({*f.device,
-                        TextureFormat::Rgba16Float,
-                        TextureFormat::D32Float,
-                        plan.extent})
-                    .success);
-            RenderPipelineGraphCompositionContext request;
-            request.sceneEnabled = true;
-            request.request.pipelinePayload = &payload.scene;
-            request.request.pipelinePayloadContractName = kSceneRuntimePipelinePayloadContract;
-            request.request.pipelinePayloadContractVersion = kSceneRuntimePipelinePayloadVersion;
-            const auto legacy = pipeline.composeGraph(graph, th[2], request, {});
-            assert(!legacy.success && legacy.diagnostics == "SCENE-CLOUD-COMPOSITION-REQUIRED");
-            request.request.pipelinePayload = &payload;
-            request.request.pipelinePayloadContractName = kSceneRuntimeOpaqueCloudPayloadContract;
-            request.request.pipelinePayloadContractVersion = kSceneRuntimeOpaqueCloudPayloadVersion;
-            const auto result = pipeline.composeGraph(graph, th[2], request, {});
-            if (!result.success)
-                std::fprintf(stderr, "scene composition: %s\n", result.diagnostics.c_str());
-            assert(result.success && pipeline.lastSemanticRecord().physicalPassCount == 4u);
-            assert(!pipeline.composeGraph(graph, th[2], request, {}).success);
+            const auto* compositionDiagnostic = composition.compose(graph, th[2], plan.extent);
+            if (compositionDiagnostic)
+                std::fprintf(stderr, "scene composition: %s\n", compositionDiagnostic);
+            assert(!compositionDiagnostic);
+            assert(std::string_view(composition.compose(graph, th[2], plan.extent))
+                == "SCENE-CLOUD-COMPOSITION-SINGLE-USE");
             contribution = {};
             output.color = th[2];
             std::printf(
@@ -3962,15 +4341,15 @@ void verifyPreparedCloudGraph(Fixture& f,
     assert(contribution.success);
 
     struct Observer final : PassSubmissionObserver {
-        std::shared_ptr<const GpuFence> fence;
+        std::shared_ptr<const GpuCompletion> fence;
 
         const char* validateSubmission(PassSubmissionToken) const noexcept override
         {
             return nullptr;
         }
 
-        void onSubmitted(
-            PassSubmissionToken, const std::shared_ptr<const GpuFence>& value) noexcept override
+        void onSubmitted(PassSubmissionToken,
+            const std::shared_ptr<const GpuCompletion>& value) noexcept override
         {
             fence = value;
         }
@@ -4138,6 +4517,13 @@ void verifyPreparedCloudGraph(Fixture& f,
     assert(execution.prepare(insufficient, intentQuota, stateQuota, recordingQuota));
     assert(!execution.program());
     require(execution.prepare(budget, intentQuota, stateQuota, recordingQuota));
+    if (foreground.scene) {
+        std::size_t composedPasses = 0;
+        for (const auto& pass : graph.passTrace())
+            if (!pass.culled && pass.name != "Cloud.Readback")
+                ++composedPasses;
+        assert(composedPasses == 4u);
+    }
     require(execution.bindAttachment(th[0], 6u));
     bool mutationRefused = false;
     try {
@@ -4158,7 +4544,7 @@ void verifyPreparedCloudGraph(Fixture& f,
         }
     tests::RenderDocCaptureScope capture(capturePath.empty() ? nullptr : capturePath.c_str());
     if (passTiming)
-        assert(f.timingPool->reset().success);
+        assert(f.timingPool->reset().ok());
     require(execution.prepare(budget, intentQuota, stateQuota, recordingQuota));
     assert(execution.program());
     assert(execution.prepare(budget, intentQuota, stateQuota, recordingQuota));
@@ -4172,7 +4558,7 @@ void verifyPreparedCloudGraph(Fixture& f,
     }
     const auto submittedToken = feature ? feature->preparedToken() : PassSubmissionToken{};
     const std::array hotQuotas{intentQuota, stateQuota, recordingQuota};
-    require(test::CpuQuotaFactoryFixture::verifyHotNoAllocation(
+    require(arp::test::CpuQuotaFactoryFixture::verifyHotNoAllocation(
         hotQuotas, [&]() noexcept -> const char* {
             try {
                 execution.execute();
@@ -4184,9 +4570,9 @@ void verifyPreparedCloudGraph(Fixture& f,
         }));
     assert(observer.fence && graph.lastExecutionSubmitted());
     if (gatedTiming) {
-        assert(readerGate && !observer.fence->isSignaled());
+        assert(readerGate && !observer.fence->completed());
         assert(f.device->latestGpuTiming().completedFrameSerial == previousTiming);
-        assert(!f.timingPool->reset().success);
+        assert(!f.timingPool->reset().ok());
         assert(readerGate->hostSignal(1u) == VK_SUCCESS);
         readerGate.reset();
     }
@@ -4195,7 +4581,7 @@ void verifyPreparedCloudGraph(Fixture& f,
         assert(feature->validateSubmission(submittedToken));
     }
     if (readerGate) {
-        assert(NativeProbe::gatedSubmissions == 1u && !observer.fence->isSignaled());
+        assert(NativeProbe::gatedSubmissions == 1u && !observer.fence->completed());
         assert(!history->idle() && !history->releaseIdle().success);
         if (feature) {
             assert(featureResources && !feature->preparedHistory()->idle());
@@ -4221,11 +4607,10 @@ void verifyPreparedCloudGraph(Fixture& f,
         CloudPreparedFrameBuffers nextBuffers;
         if (sceneResource)
             sceneResource->setLayer(next.layer);
-        assert(
-            (sceneResource ? feature->prepareSceneFrame(
-                                 sceneResource->queue, sceneResource->resources, next, nextBuffers)
-                    : feature ? feature->prepareFrame(next, nextBuffers)
-                              : history->prepareFrame(next))
+        assert((sceneResource
+                ? feature->prepareSceneFrame(sceneResource->cloudState(), next, nextBuffers)
+                : feature ? feature->prepareFrame(next, nextBuffers)
+                          : history->prepareFrame(next))
                 .success);
         // The old writer is already complete, but this gated frame is still
         // reading that slot. Only the third slot may be selected for writing.
@@ -4241,9 +4626,9 @@ void verifyPreparedCloudGraph(Fixture& f,
             "ORDINARY_HISTORY_READER_RETIREMENT real writer completed, gated reader retains previous slot; idle resize rejected");
     }
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (!observer.fence->isSignaled() && std::chrono::steady_clock::now() < deadline)
+    while (!observer.fence->completed() && std::chrono::steady_clock::now() < deadline)
         std::this_thread::yield();
-    assert(observer.fence->isSignaled());
+    assert(observer.fence->completed());
     capture.end();
     if (passTiming) {
         const auto sample = f.device->latestGpuTiming();
@@ -4259,7 +4644,7 @@ void verifyPreparedCloudGraph(Fixture& f,
                 static_cast<unsigned long long>(ids[i]),
                 sample.scopes[i].elapsedMs);
         }
-        assert(f.timingPool->reset().success);
+        assert(f.timingPool->reset().ok());
         std::printf(
             "ORIGINAL_GRAPH_TIMING_NATIVE_PASS FrameGraph2 Inputs11 State5 Stream5 Preparation%u timestamps6 scopes3 L2-frame-correlation same-executor same-meter same-journal real-completion hot0 foreground=%u history=%u\n",
             budget.preparation.contractVersion,
@@ -4538,8 +4923,7 @@ void verifyOrdinaryMixedCloud(const std::shared_ptr<VulkanRhiRuntime>& runtime,
         auto caller = context;
         // The visible scene is authoritative; a caller layer cannot override it.
         caller.layer.extinction = -1.f;
-        return preparedFeature.prepareSceneFrame(
-            sceneResource->queue, sceneResource->resources, caller, buffers);
+        return preparedFeature.prepareSceneFrame(sceneResource->cloudState(), caller, buffers);
     };
     if (rendererPipelines) {
         using namespace renderer::cloud;
@@ -4672,21 +5056,15 @@ void verifyOrdinaryMixedCloud(const std::shared_ptr<VulkanRhiRuntime>& runtime,
             CloudPreparedResourceCreateContext foreign{*f.device, *preparedAsset};
             CloudPreparedFeatureCreateContext wrongAsset{c, foreign};
             const auto calls = NativeProbe::ordinal;
-            const auto rejected = preparedFeature.createScene(sceneResource->binding,
-                sceneResource->queue,
-                sceneResource->resources,
-                wrongAsset,
-                text);
+            const auto rejected =
+                preparedFeature.createScene(sceneResource->cloudState(), wrongAsset, text);
             assert(!rejected.success
                 && std::string_view(rejected.diagnostic) == "CLOUD-SCENE-FEATURE-ASSET");
             assert(!preparedFeature.created() && calls == NativeProbe::ordinal);
         }
-        const auto finalResult = sceneResource ? preparedFeature.createScene(sceneResource->binding,
-                                                     sceneResource->queue,
-                                                     sceneResource->resources,
-                                                     featureContext,
-                                                     text)
-                                               : preparedFeature.create(featureContext, text);
+        const auto finalResult = sceneResource
+            ? preparedFeature.createScene(sceneResource->cloudState(), featureContext, text)
+            : preparedFeature.create(featureContext, text);
         if (!finalResult.success)
             std::fprintf(stderr,
                 "renderer cold pipelines final: %s (%s)\n",
@@ -4721,24 +5099,27 @@ void verifyOrdinaryMixedCloud(const std::shared_ptr<VulkanRhiRuntime>& runtime,
             false,
             f.device.get());
         std::shared_ptr<const OriginalGraphicsPipelineCreation> creation = deviceIssuer
-            ? extension->createGraphics(
-                  f.input, f.layout, f.authored, f.budget, f.quotas[4], f.quotas[5], f.diagnostic)
-            : f.create();
+            ? extension
+                  ->createGraphics(
+                      f.input, f.layout, f.authored, f.budget, f.quotas[4], f.quotas[5])
+                  .takeValue()
+            : f.create().takeValue();
         assert(creation);
         graphics = OriginalRegisteredPipeline::shareAcceptedOriginal(
             f.device->createOriginalArtifactGraphicsPipeline(
-                creation, {2u, true, bytes}, f.quotas[6]),
-            f.diagnostic);
-        auto rayCreation = ray->create(), temporalCreation = temporal->create();
+                creation, {2u, true, bytes}, f.quotas[6]))
+                       .takeValue();
+        auto rayCreation = ray->create().takeValue(),
+             temporalCreation = temporal->create().takeValue();
         assert(rayCreation && temporalCreation);
         rayPipeline = OriginalRegisteredPipeline::shareAcceptedOriginal(
             f.device->createOriginalArtifactComputePipeline(
-                rayCreation, {2u, true, bytes}, ray->quotas[6]),
-            f.diagnostic);
+                rayCreation, {2u, true, bytes}, ray->quotas[6]))
+                          .takeValue();
         temporalPipeline = OriginalRegisteredPipeline::shareAcceptedOriginal(
             f.device->createOriginalArtifactComputePipeline(
-                temporalCreation, {2u, true, bytes}, temporal->quotas[6]),
-            f.diagnostic);
+                temporalCreation, {2u, true, bytes}, temporal->quotas[6]))
+                               .takeValue();
     }
     assert(graphics && rayPipeline && temporalPipeline);
 #if defined(ARP_CLOUD_FRAME_GRAPH_TEST)
@@ -4781,20 +5162,22 @@ void verifyOrdinaryMixedCloud(const std::shared_ptr<VulkanRhiRuntime>& runtime,
             if (hostDeviceBuffers && (usage & ResourceUsage::StorageBuffer) != ResourceUsage::None)
                 desc.hostVisibleDeviceLocal = {1u, true};
             desc.initialState = state;
-            auto object = f.device->createBuffer(desc);
+            auto resourceCreation1 = f.device->createBuffer(desc);
+            auto object = resourceCreation1 ? std::move(resourceCreation1).takeValue()
+                                            : decltype(std::move(resourceCreation1).takeValue()){};
             if (!object)
                 std::fprintf(stderr,
                     "ordinary buffer index=%zu bytes=%llu registration=%s\n",
                     index,
                     static_cast<unsigned long long>(desc.sizeBytes),
-                    f.device->lastOriginalResourceRegistrationDiagnostic().data());
+                    resourceCreation1.status().diagnosticIdView().data());
             assert(object);
             core::pmr::Vector<std::byte> initialized(
                 desc.sizeBytes, &core::defaultCpuMemoryResource());
             assert(dataBytes <= count);
             if (dataBytes)
                 std::memcpy(initialized.data() + offsets[index], data, dataBytes);
-            assert(f.device->writeBuffer(*object, initialized.data(), initialized.size()).success);
+            assert(f.device->writeBuffer(*object, initialized.data(), initialized.size()).ok());
             if (writable)
                 object->sealHostWrites();
             else
@@ -5017,11 +5400,10 @@ void verifyOrdinaryMixedCloud(const std::shared_ptr<VulkanRhiRuntime>& runtime,
                             desc.initialState = ResourceState::ShaderWrite;
                             if (hostDeviceBuffers)
                                 desc.hostVisibleDeviceLocal = {1u, true};
-                            auto object = f.device->createBuffer(desc);
+                            auto object = f.device->createBuffer(desc).takeValue();
                             assert(object);
                             core::pmr::Vector<std::byte> zero(desc.sizeBytes);
-                            assert(
-                                f.device->writeBuffer(*object, zero.data(), zero.size()).success);
+                            assert(f.device->writeBuffer(*object, zero.data(), zero.size()).ok());
                             object->sealHostWrites();
                             *lease = OriginalCommandBufferLease::prepareOriginal(
                                 object, {1u, true, 2u, bytes}, f.quotas[7], f.diagnostic);
@@ -5108,18 +5490,30 @@ void verifyOrdinaryMixedCloud(const std::shared_ptr<VulkanRhiRuntime>& runtime,
                 if (sceneResource)
                     assert(std::string_view(bypass.diagnostic)
                         == "CLOUD-SCENE-FEATURE-PREPARE-REQUIRED");
-                if (sceneResource && frame + 1u == frameCount) {
+                if (sceneResource && frameCount > 1u && frame + 1u == frameCount) {
+                    const auto sourceState = sceneResource->binding->validateCurrent(
+                        sceneResource->request(), sceneResource->resources);
+                    assert(!sourceState.success
+                        && std::string_view(sourceState.diagnostic)
+                            == "CLOUD-SCENE-RESOURCE-NOT-READY");
+                    assert(preparedFrame.constants
+                        && preparedFeature.matchesSceneResource(sceneResource->cloudState()));
+                    std::printf(
+                        "CLOUD_SCENE_PINNED_AFTER_UNLOAD frame=%u prepare=accepted source=absent\n",
+                        frame);
+                }
+                if (sceneResource && frame + 2u == frameCount) {
                     const auto token = preparedFeature.preparedToken();
                     assert(
                         sceneResource->resources.unload(sceneResource->desc.reference.id).success);
-                    const auto stale = preparedFeature.prepareSceneFrame(
-                        sceneResource->queue, sceneResource->resources, c, duplicate);
+                    const auto stale = sceneResource->binding->validateCurrent(
+                        sceneResource->request(), sceneResource->resources);
                     assert(!stale.success
                         && std::string_view(stale.diagnostic) == "CLOUD-SCENE-RESOURCE-NOT-READY");
-                    assert(!duplicate.constants
-                        && preparedFeature.preparedToken().generation == token.generation);
+                    assert(preparedFeature.matchesSceneResource(sceneResource->cloudState()));
+                    assert(preparedFeature.preparedToken().generation == token.generation);
                     std::printf(
-                        "CLOUD_SCENE_ACCEPTED_UNLOAD frame=%u token=retained next=refused\n",
+                        "CLOUD_SCENE_ACCEPTED_UNLOAD frame=%u token=retained publication=refused display=pinned\n",
                         frame);
                 }
             }
@@ -5274,23 +5668,24 @@ void verifyOrdinaryMixedCloud(const std::shared_ptr<VulkanRhiRuntime>& runtime,
             desc.usage = TextureUsage::RenderAttachment
                 | (i == 2u ? TextureUsage::CopySrc : TextureUsage::Sampled);
             const auto allocation =
-                f.device->queryOriginalContentTextureAllocation(desc, f.diagnostic, 4u);
+                f.device->queryOriginalContentTextureAllocation(desc, 4u).takeValue();
             std::uint64_t footprint = 0u;
             assert(allocation && !f.diagnostic
                 && !semantics::TextureUploadDestinationValidation::footprint(desc, footprint));
-            auto object = f.device->createOriginalContentTexture(desc,
-                {4u,
-                    true,
-                    1u,
-                    1u,
-                    footprint,
-                    passTiming && nativePassTiming ? timingLifecycleModes.size()
-                                                   : lifecycleModes.size(),
-                    bytes,
-                    1u,
-                    allocation},
-                f.quotas[7],
-                f.diagnostic);
+            auto object = f.device
+                              ->createOriginalContentTexture(desc,
+                                  {4u,
+                                      true,
+                                      1u,
+                                      1u,
+                                      footprint,
+                                      passTiming && nativePassTiming ? timingLifecycleModes.size()
+                                                                     : lifecycleModes.size(),
+                                      bytes,
+                                      1u,
+                                      allocation},
+                                  f.quotas[7])
+                              .takeValue();
             assert(object);
             textures[i] = object.get();
             auto parent = OriginalCommandTextureLease::prepareOriginal(
@@ -5301,7 +5696,7 @@ void verifyOrdinaryMixedCloud(const std::shared_ptr<VulkanRhiRuntime>& runtime,
                 vd.format = desc.format;
                 vd.aspect = i == 1u ? TextureAspect::Depth : TextureAspect::Color;
                 vd.usage = usage;
-                auto view = f.device->createTextureView(*parent->originalObject(), vd);
+                auto view = f.device->createTextureView(*parent->originalObject(), vd).takeValue();
                 auto lease = OriginalCommandTextureViewLease::prepareOriginal(
                     view, {1u, true, 2u, bytes}, f.quotas[7], f.diagnostic);
                 prefix[index] = OriginalCommandTextureViewSource::prepareOriginal(
@@ -5405,10 +5800,12 @@ void verifyOrdinaryMixedCloud(const std::shared_ptr<VulkanRhiRuntime>& runtime,
                       0.f, 0.f, float(frameExtent.width), float(frameExtent.height), 0.f, 1.f};
         }
 #endif
-        auto arenaCandidate = f.device->createOriginalDescriptorArena({"Original.Mixed.Cloud",
-            pipelineCount,
-            (foreground ? 13u : 12u) + (spatial ? 3u : 0u)
-                + (std::getenv("ARP_CLOUD_SCENE_OPAQUE") ? 1u : 0u)});
+        auto arenaCandidate = f.device
+                                  ->createOriginalDescriptorArena({"Original.Mixed.Cloud",
+                                      pipelineCount,
+                                      (foreground ? 13u : 12u) + (spatial ? 3u : 0u)
+                                          + (std::getenv("ARP_CLOUD_SCENE_OPAQUE") ? 1u : 0u)})
+                                  .takeValue();
         assert(arenaCandidate);
         std::shared_ptr<DescriptorArena> arena;
         std::size_t graphicsSet = SIZE_MAX;
@@ -5461,12 +5858,15 @@ void verifyOrdinaryMixedCloud(const std::shared_ptr<VulkanRhiRuntime>& runtime,
                                  std::initializer_list<std::size_t> resources,
                                  bool compute) {
             const auto& layout = pipeline->originalLayoutOwner()->desc().descriptorLayouts.front();
-            auto set = f.device->allocateOriginalDescriptorSet(arena, {layout.name, layout});
+            auto resourceCreation2 =
+                f.device->allocateOriginalDescriptorSet(arena, {layout.name, layout});
+            auto set = resourceCreation2 ? std::move(resourceCreation2).takeValue()
+                                         : decltype(std::move(resourceCreation2).takeValue()){};
             if (!set)
                 std::fprintf(stderr,
                     "original descriptor allocation (%zu): %s\n",
                     pipelineIndex,
-                    f.device->lastOriginalResourceRegistrationDiagnostic().data());
+                    resourceCreation2.status().diagnosticIdView().data());
             assert(set);
             core::pmr::Vector<OriginalCommandDescriptorSetElement> elements(resources.size());
             for (std::size_t i = 0u; i < elements.size(); ++i) {
@@ -5688,6 +6088,28 @@ void verifyOrdinaryMixedCloud(const std::shared_ptr<VulkanRhiRuntime>& runtime,
 #endif
 }
 
+void verifyColdEntrypoint(const char* name, bool mixed)
+{
+    const auto live = NativeProbe::live;
+    const auto views = NativeProbe::liveViews;
+    NativeProbe::missing = name;
+    bool verified = false;
+    {
+        tests::VulkanHeadlessRuntime cold(false, NativeProbe::resolve);
+        assert(cold.runtime() && !cold.runtime()->getDeviceProcAddr(name));
+        try {
+            if (mixed)
+                verifyOrdinaryMixedCloud(cold.runtime(), false);
+            else
+                verifyBindingInspection(cold.runtime());
+        } catch (const ColdEntrypointVerified&) {
+            verified = true;
+        }
+    }
+    NativeProbe::missing = nullptr;
+    assert(verified && NativeProbe::live == live && NativeProbe::liveViews == views);
+}
+
 void verifyComputePublication(
     const std::shared_ptr<VulkanRhiRuntime>& runtime, const char* publication)
 {
@@ -5702,11 +6124,11 @@ void verifyComputePublication(
             std::fprintf(stderr, "original Compute publication: %s\n", id);
         assert(!id);
     };
-    auto receipt = f.create();
+    auto receipt = f.create().takeValue();
     assert(receipt);
     auto pipeline = OriginalRegisteredPipeline::shareAcceptedOriginal(
-        f.device->createOriginalArtifactComputePipeline(receipt, {2u, true, bytes}, f.quotas[6]),
-        f.diagnostic);
+        f.device->createOriginalArtifactComputePipeline(receipt, {2u, true, bytes}, f.quotas[6]))
+                        .takeValue();
     assert(pipeline);
     auto pipelineSource = S::prepareOriginal(pipeline,
         {2u,
@@ -5739,13 +6161,13 @@ void verifyComputePublication(
             td.extent = {4u, 4u, 1u};
             td.format = TextureFormat::D32Float;
             td.usage = TextureUsage::Sampled | TextureUsage::RenderAttachment;
-            auto texture = f.device->createTexture(td);
+            auto texture = f.device->createTexture(td).takeValue();
             assert(texture);
             TextureViewDesc vd;
             vd.format = td.format;
             vd.usage = TextureUsage::Sampled;
             vd.aspect = TextureAspect::Depth;
-            auto view = f.device->createTextureView(*texture, vd);
+            auto view = f.device->createTextureView(*texture, vd).takeValue();
             assert(view);
             auto parent = OriginalCommandTextureLease::prepareOriginal(
                 texture, {1u, true, 2u, bytes}, f.quotas[7], f.diagnostic);
@@ -5779,11 +6201,11 @@ void verifyComputePublication(
                                                                : ResourceUsage::StorageBuffer;
             bd.memory = MemoryUsage::CpuToGpu;
             bd.initialState = e.write.resourceState;
-            auto buffer = f.device->createBuffer(bd);
+            auto buffer = f.device->createBuffer(bd).takeValue();
             assert(buffer);
             core::pmr::Vector<std::byte> initialized(
                 bd.sizeBytes, &core::defaultCpuMemoryResource());
-            assert(f.device->writeBuffer(*buffer, initialized.data(), initialized.size()).success);
+            assert(f.device->writeBuffer(*buffer, initialized.data(), initialized.size()).ok());
             if (b.type == DescriptorType::StorageBuffer)
                 writable = buffer.get();
             else
@@ -5842,9 +6264,10 @@ void verifyComputePublication(
     {
         core::CpuMemoryQuotaScope allocation(quotas[0]);
         arena = core::shareUnique(
-            f.device->createOriginalDescriptorArena({"Cloud.Compute.Atomic", 1u, 4u}));
+            f.device->createOriginalDescriptorArena({"Cloud.Compute.Atomic", 1u, 4u}).takeValue());
         assert(arena);
-        descriptor = f.device->allocateOriginalDescriptorSet(arena, {layout.name, layout});
+        descriptor =
+            f.device->allocateOriginalDescriptorSet(arena, {layout.name, layout}).takeValue();
         assert(descriptor);
     }
     const std::array writerQuotas{quotas[1], quotas[2], quotas[3]};
@@ -5915,7 +6338,7 @@ void verifyComputePublication(
                 require(descriptor->cancelOriginalGeneralWrite());
         }
     require(publish());
-    require(test::CpuQuotaFactoryFixture::verifyHotNoAllocation(writerQuotas, [&]() noexcept {
+    require(arp::test::CpuQuotaFactoryFixture::verifyHotNoAllocation(writerQuotas, [&]() noexcept {
         return descriptor->finishOriginalGeneralWrite();
     }));
     assert(descriptor->contentRevision() == revision + 1u
@@ -5983,10 +6406,10 @@ class CookedAssetSlices final {
         && offsetof(Parameters, sampling) == 32u);
 
     struct Completion final : render_graph::PassSubmissionObserver {
-        std::shared_ptr<const GpuFence> fence;
+        std::shared_ptr<const GpuCompletion> fence;
 
         void onSubmitted(render_graph::PassSubmissionToken,
-            const std::shared_ptr<const GpuFence>& value) noexcept override
+            const std::shared_ptr<const GpuCompletion>& value) noexcept override
         {
             fence = value;
         }
@@ -6056,13 +6479,13 @@ class CookedAssetSlices final {
             }
         ComputeFixture f(runtime, ARP_ORIGINAL_CLOUD_ASSET_SLICE, true);
         core::CpuMemoryQuotaScope nativeOwnerScope(f.quotas[9]);
-        auto receipt = f.create();
+        auto receipt = f.create().takeValue();
         require(f.diagnostic);
         assert(receipt);
         auto pipeline = OriginalRegisteredPipeline::shareAcceptedOriginal(
             f.device->createOriginalArtifactComputePipeline(
-                receipt, {2u, true, bytes}, f.quotas[6]),
-            f.diagnostic);
+                receipt, {2u, true, bytes}, f.quotas[6]))
+                            .takeValue();
         require(f.diagnostic);
         assert(pipeline);
         auto pipelineSource = Pipeline::prepareOriginal(pipeline,
@@ -6099,9 +6522,9 @@ class CookedAssetSlices final {
             desc.memory = MemoryUsage::CpuToGpu;
             desc.usage = i == 0u ? ResourceUsage::UniformBuffer : ResourceUsage::StorageBuffer;
             desc.initialState = i == 2u ? ResourceState::ShaderWrite : ResourceState::ShaderRead;
-            auto buffer = f.device->createBuffer(desc);
+            auto buffer = f.device->createBuffer(desc).takeValue();
             buffers[i] = buffer.get();
-            assert(buffers[i] && f.device->writeBuffer(*buffers[i], initial[i], sizes[i]).success);
+            assert(buffers[i] && f.device->writeBuffer(*buffers[i], initial[i], sizes[i]).ok());
             if (i == 2u)
                 buffers[i]->sealHostWrites();
             else
@@ -6143,9 +6566,10 @@ class CookedAssetSlices final {
         assert(inventory);
         require(Sources::appendOriginalTyped(inventory, pipelineSource, *f.device));
         auto arena = core::shareUnique(
-            f.device->createOriginalDescriptorArena({"Cloud.AssetSlice", 1u, 3u}));
+            f.device->createOriginalDescriptorArena({"Cloud.AssetSlice", 1u, 3u}).takeValue());
         assert(arena);
-        auto descriptor = f.device->allocateOriginalDescriptorSet(arena, {layout.name, layout});
+        auto descriptor =
+            f.device->allocateOriginalDescriptorSet(arena, {layout.name, layout}).takeValue();
         assert(descriptor);
         OriginalGeneralDescriptorWriteRequest write;
         write.contractVersion = 4u;
@@ -6238,7 +6662,7 @@ class CookedAssetSlices final {
         require(execution.prepare(budget, intentQuota, stateQuota, recordQuota));
         execution.execute();
         f.device->waitIdle();
-        assert(completion.fence && completion.fence->isSignaled());
+        assert(completion.fence && completion.fence->completed());
         const auto payload = vulkanRhiNativePayload(*buffers[2]);
         core::pmr::String readDiagnostics;
         assert(payload && payload->backendInvalidateMappedRead(0u, sizes[2], readDiagnostics));
@@ -6327,13 +6751,16 @@ void verifyCompute(const std::shared_ptr<VulkanRhiRuntime>& runtime)
         const auto targetBudget = f.budget.maxTargetBytes;
         --f.budget.maxTargetBytes;
         NativeProbe::ordinal = 0u;
-        assert(!factory() && !NativeProbe::ordinal && NativeProbe::live == none);
+        const auto creationRefusal8 = factory();
+        assert(!creationRefusal8 && !NativeProbe::ordinal && NativeProbe::live == none);
         f.budget.maxTargetBytes = targetBudget;
         ++f.authored.computeShader.computeWorkgroupSizeX;
-        assert(!factory() && !NativeProbe::ordinal);
+        const auto creationRefusal9 = factory();
+        assert(!creationRefusal9 && !NativeProbe::ordinal);
         --f.authored.computeShader.computeWorkgroupSizeX;
-        assert(!f.device->createOriginalSynchronousComputeCreation(
-            f.input, f.layout, f.authored, f.budget, f.quotas[4], f.quotas[4], f.diagnostic));
+        const auto pipelineRefusal6371 = f.device->createOriginalSynchronousComputeCreation(
+            f.input, f.layout, f.authored, f.budget, f.quotas[4], f.quotas[4]);
+        assert(!pipelineRefusal6371);
         for (const auto* missing : {"vkCreateShaderModule",
                  "vkDestroyShaderModule",
                  "vkCreateDescriptorSetLayout",
@@ -6344,46 +6771,60 @@ void verifyCompute(const std::shared_ptr<VulkanRhiRuntime>& runtime)
                  "vkDestroyPipeline"}) {
             NativeProbe::missing = missing;
             NativeProbe::ordinal = 0u;
-            assert(
-                !factory() && f.diagnostic && !NativeProbe::ordinal && NativeProbe::live == none);
+            tests::VulkanHeadlessRuntime cold(false, NativeProbe::resolve);
+            assert(cold.runtime() && !cold.runtime()->getDeviceProcAddr(missing));
+            ComputeFixture unavailable(cold.runtime(), publication);
+            NativeProbe::ordinal = 0u;
+            const auto creationRefusal10 = unavailable.create();
+            assert(!creationRefusal10 && creationRefusal10.status().diagnosticId()
+                && !NativeProbe::ordinal && NativeProbe::live == none);
         }
         NativeProbe::missing = nullptr;
-        test::CpuQuotaFactoryFixture owner(f.quotas[4]), native(f.quotas[5]);
+        arp::test::CpuQuotaFactoryFixture owner(f.quotas[4]), native(f.quotas[5]);
         const auto ownerBytes = owner.measure(factory), nativeBytes = native.measure(factory);
         owner.verify(ownerBytes, factory);
         native.verify(nativeBytes, factory);
         NativeProbe::ordinal = 0u;
-        auto receipt = factory();
+        auto receipt = factory().takeValue();
         if (!receipt)
             std::fprintf(stderr, "original compute creation: %s\n", f.diagnostic);
-        assert(receipt && !f.diagnostic && NativeProbe::ordinal == 4u);
+        assert(receipt && NativeProbe::ordinal == 4u);
         receipt.reset();
         assert(NativeProbe::live == none);
         for (unsigned prefix = 1u; prefix <= 4u; ++prefix) {
             NativeProbe::failAt = prefix;
             NativeProbe::ordinal = 0u;
-            assert(!factory() && f.diagnostic && NativeProbe::ordinal == prefix
-                && NativeProbe::live == none);
+            const auto creationRefusal11 = factory();
+            assert(!creationRefusal11 && creationRefusal11.status().diagnosticId()
+                && NativeProbe::ordinal == prefix && NativeProbe::live == none);
+            if (f.quotas[4]->liveBytes() || f.quotas[5]->liveBytes())
+                std::fprintf(stderr,
+                    "Creation failure prefix=%u owner=%llu native=%llu diagnostic=%s\n",
+                    prefix,
+                    static_cast<unsigned long long>(f.quotas[4]->liveBytes()),
+                    static_cast<unsigned long long>(f.quotas[5]->liveBytes()),
+                    f.diagnostic);
             assert(!f.quotas[4]->liveBytes() && !f.quotas[5]->liveBytes());
         }
         NativeProbe::failAt = 0u;
         NativeProbe::partialPipelineFailure = true;
-        assert(!factory() && NativeProbe::live == none);
+        const auto creationRefusal12 = factory();
+        assert(!creationRefusal12 && NativeProbe::live == none);
         NativeProbe::partialPipelineFailure = false;
         auto* previous = std::pmr::set_default_resource(std::pmr::null_memory_resource());
-        receipt = factory();
+        receipt = factory().takeValue();
         std::pmr::set_default_resource(previous);
         assert(receipt);
         const auto accepted = [&] {
             return f.device->createOriginalArtifactComputePipeline(
                 receipt, {2u, true, bytes}, f.quotas[6]);
         };
-        test::CpuQuotaFactoryFixture wrapper(f.quotas[6]);
+        arp::test::CpuQuotaFactoryFixture wrapper(f.quotas[6]);
         const auto wrapperBytes = wrapper.measure(accepted);
         wrapper.verify(wrapperBytes, accepted);
         assert(!f.device->createOriginalArtifactComputePipeline(
             receipt, {1u, true, bytes}, f.quotas[6]));
-        auto pipeline = OriginalRegisteredPipeline::shareAcceptedOriginal(accepted(), f.diagnostic);
+        auto pipeline = OriginalRegisteredPipeline::shareAcceptedOriginal(accepted()).takeValue();
         assert(pipeline && !pipeline->originalArtifactComputeDiagnostic());
         const OriginalCommandPipelineSourceBudget sourceBudget{2u,
             true,
@@ -6394,12 +6835,12 @@ void verifyCompute(const std::shared_ptr<VulkanRhiRuntime>& runtime)
         const auto sourceFactory = [&] {
             return S::prepareOriginal(pipeline, sourceBudget, f.quotas[7], *f.device, f.diagnostic);
         };
-        test::CpuQuotaFactoryFixture sourceQuota(f.quotas[7]);
+        arp::test::CpuQuotaFactoryFixture sourceQuota(f.quotas[7]);
         const auto sourceBytes = sourceQuota.measure(sourceFactory);
         sourceQuota.verify(sourceBytes, sourceFactory);
         auto source = sourceFactory();
         assert(source && !source->nativeExecutionProven());
-        assert(!test::CpuQuotaFactoryFixture::verifyHotNoAllocation(f.quotas, [&]() noexcept {
+        assert(!arp::test::CpuQuotaFactoryFixture::verifyHotNoAllocation(f.quotas, [&]() noexcept {
             return S::validateOriginal(source, *f.device);
         }));
         f.input.reset();
@@ -6432,8 +6873,9 @@ void verifyCompute(const std::shared_ptr<VulkanRhiRuntime>& runtime)
         NativeProbe::ordinal = 0u;
         NativeProbe::failAt = prefix;
         NativeProbe::failure = VK_ERROR_DEVICE_LOST;
-        assert(!f.create() && f.diagnostic && NativeProbe::ordinal == prefix
-            && lifetime.diagnostic() && registration.diagnostic()
+        const auto creationRefusal13 = f.create();
+        assert(!creationRefusal13 && creationRefusal13.status().diagnosticId()
+            && NativeProbe::ordinal == prefix && lifetime.diagnostic() && registration.diagnostic()
             && (NativeProbe::live == std::array<unsigned, 5u>{}));
         NativeProbe::failAt = NativeProbe::ordinal = 0u;
         NativeProbe::failure = VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -6459,8 +6901,10 @@ void verifyFeatureAdmission()
         Fixture f(bootstrap.runtime());
         NativeProbe::ordinal = 0u;
         const auto before = NativeProbe::live;
-        assert(!f.create() && f.diagnostic
-            && !std::strcmp(f.diagnostic, "RHI-SYNC-GRAPHICS-CREATION-DRAW-PARAMETERS-UNAVAILABLE")
+        const auto creationRefusal14 = f.create();
+        assert(!creationRefusal14 && creationRefusal14.status().diagnosticId()
+            && !std::strcmp(creationRefusal14.status().diagnosticId(),
+                "RHI-SYNC-GRAPHICS-CREATION-DRAW-PARAMETERS-UNAVAILABLE")
             && !NativeProbe::ordinal && NativeProbe::live == before);
     }
     std::puts(
@@ -6503,11 +6947,12 @@ int main(int argc, char** argv)
             argv[2]);
         return 0;
     }
-    if (argc == 2 && !std::strcmp(argv[1], "--pbr-sampling")) {
+    if (argc == 2
+        && (!std::strcmp(argv[1], "--pbr-sampling") || !std::strcmp(argv[1], "--pbr-skinning"))) {
         tests::VulkanHeadlessRuntime bootstrap(false, NativeProbe::resolve);
         if (!bootstrap.runtime() || !bootstrap.runtime()->valid())
             return 77;
-        verifyPbrSampling(bootstrap.runtime());
+        verifyPbrSampling(bootstrap.runtime(), !std::strcmp(argv[1], "--pbr-skinning"));
         return 0;
     }
     if (argc == 3 && !std::strcmp(argv[1], "--cooked-asset-slices")) {
@@ -6526,8 +6971,14 @@ int main(int argc, char** argv)
             return 0;
         if (!std::strcmp(argv[1], "--compute-null-hidden-frame")) {
             auto device = createNullDevice();
-            NullHiddenFrameSmokeRunner runner(*device);
-            const auto result = runner.run({});
+            arp::test::NullHiddenFrameFixture runner(*device);
+            const auto smokePackage =
+                arp::rhi::test::GeneratedShaderPackageFixture::nullHiddenFrame();
+            arp::test::NullHiddenFrameSmokeConfig smokeConfig;
+            smokeConfig.shaderPackage = &smokePackage;
+            const auto result = runner.run(smokeConfig);
+            if (!result.success)
+                std::fprintf(stderr, "Null smoke: %s\n", result.diagnostics.c_str());
             assert(result.success && result.submittedFrameCount == 2u);
             return 0;
         }
@@ -6542,8 +6993,13 @@ int main(int argc, char** argv)
         return 0;
     if (argc == 2 && !std::strcmp(argv[1], "--null-hidden-frame")) {
         auto device = createNullDevice();
-        NullHiddenFrameSmokeRunner runner(*device);
-        const auto result = runner.run({});
+        arp::test::NullHiddenFrameFixture runner(*device);
+        const auto smokePackage = arp::rhi::test::GeneratedShaderPackageFixture::nullHiddenFrame();
+        arp::test::NullHiddenFrameSmokeConfig smokeConfig;
+        smokeConfig.shaderPackage = &smokePackage;
+        const auto result = runner.run(smokeConfig);
+        if (!result.success)
+            std::fprintf(stderr, "Null smoke: %s\n", result.diagnostics.c_str());
         assert(result.success && result.submittedFrameCount == 2u);
         std::puts(
             "Original graphics creation Null hidden-frame PASS; no native creation/execution claim");
@@ -6555,7 +7011,9 @@ int main(int argc, char** argv)
     if (!bootstrap.runtime()->shaderDrawParametersEnabled()) {
         Fixture unavailable(bootstrap.runtime());
         NativeProbe::ordinal = 0u;
-        assert(!unavailable.create() && unavailable.diagnostic && !NativeProbe::ordinal);
+        const auto creationRefusal15 = unavailable.create();
+        assert(!creationRefusal15 && creationRefusal15.status().diagnosticId()
+            && !NativeProbe::ordinal);
         std::puts(
             "Original graphics native success probe unavailable: DrawParameters not enabled; refusal verified");
         return 77;

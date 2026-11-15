@@ -3,7 +3,7 @@
 #include "device_idle_failure_fixture.h"
 #include "original_bindless_depth_stream_fixture.h"
 #include "rhi/backends/vulkan/vulkan_native_resources.h"
-#include "rhi/frontend/bindless_root_fence_execution.h"
+#include "rhi/frontend/bindless/bindless_root_fence_execution.h"
 #include "rhi/gpu_extensions.h"
 #include "vulkan_original_root_terminal_fixture.h"
 
@@ -132,9 +132,14 @@ public:
                                 && root->originalSnapshot()->originalSubmissionBudgetOwner()->used()
                                     == 1u);
                         };
-                        Hooks::omitQueueEntrypoint = true;
-                        assert(Execution::submit(issuer, {6u, true}));
-                        Hooks::omitQueueEntrypoint = false;
+                        tests::VulkanSubmissionAdmissionFixture::verifyColdMissingEntrypoints();
+                        {
+                            tests::VulkanSubmissionAdmissionFixture pressure(device);
+                            const auto* refused = Execution::submit(issuer, {6u, true});
+                            assert(refused
+                                && std::string_view(refused)
+                                    == "RHI-VULKAN-SUBMISSION-RETIREMENT-CAPACITY");
+                        }
                         assert(transaction->status() == Tx::Status::Pending);
                         retained();
                         Hooks::withholdCompletion = true;
@@ -179,10 +184,7 @@ public:
                         assert(foreign.runtime()
                             && !waitIdleAndRetireVulkanRhiSubmittedCommands(foreign.runtime()));
                         retained();
-                        Hooks::omitIdleEntrypoint = true;
-                        tests::DeviceIdleFailureFixture::verify(
-                            device, "RHI-VULKAN-IDLE-COMPLETION-ENTRYPOINT");
-                        Hooks::omitIdleEntrypoint = false;
+                        tests::VulkanSubmissionAdmissionFixture::verifyColdMissingEntrypoints();
                         retained();
                         Hooks::uncertainIdleResult = true;
                         tests::DeviceIdleFailureFixture::verify(

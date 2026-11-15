@@ -1,7 +1,7 @@
 #pragma once
 
 #include "rhi/backends/webgpu/webgpu_native_payloads.h"
-#include "rhi/frontend/descriptor_buffer_write_validation.h"
+#include "rhi/frontend/descriptor/descriptor_buffer_write_validation.h"
 
 #include <limits>
 #if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)

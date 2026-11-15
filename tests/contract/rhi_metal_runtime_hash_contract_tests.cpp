@@ -35,6 +35,7 @@ arp::rhi_metal::MetalRhiDeviceDesc makeMetalDesc()
     // zero means "no budget supplied" and must fail device creation closed.
     desc.uploadStagingPageSizeBytes = 1u * 1024u * 1024u;
     desc.uploadStagingMaxPageCount = 2u;
+    desc.uploadStagingMetadata = {1u, 64u * 1024u};
     return desc;
 }
 

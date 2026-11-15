@@ -3,7 +3,7 @@
 #include "editor/workspace/editor_scene_service_session.h"
 #include "editor/workspace/editor_script_component_catalog.h"
 #include "scene/main_scene_registry.h"
-#include "scriptvm/plugin/plugin_runtime_scope.h"
+#include "script/plugin/plugin_runtime_scope.h"
 
 #include <optional>
 
@@ -41,7 +41,7 @@ private:
     // Stale bindings are retained for teardown and rejected for authoring use.
     core::SharedPtr<physics2d::PhysicsWorld2D> world_;
     core::SharedPtr<scene::MainSceneRegistry> scenes_;
-    scriptvm::ScriptPluginRuntimeScope scope_;
+    script::ScriptPluginRuntimeScope scope_;
     core::SharedPtr<const EditorScriptComponentCatalog> catalog_;
     const scene::Scene* scene_ = nullptr;
 };

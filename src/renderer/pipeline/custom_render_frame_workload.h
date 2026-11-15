@@ -1,11 +1,11 @@
 #pragma once
 
 #include "core/memory/cpu_allocator.h"
-#include "gui/gui.h"
-#include "renderer/particles/particle_system.h"
-#include "renderer/particles/particle_texture_resource.h"
-#include "renderer/scene/scene.h"
-#include "renderer/ui/ui_draw_plan.h"
+#include "gui/draw_data.h"
+#include "renderer/particles/particle_scene_draw_input.h"
+#include "renderer/particles/prepared_particle_frame.h"
+#include "renderer/pipeline/owned_render_payload.h"
+#include "renderer/ui/ui_scene_draw_input.h"
 #include "rhi/gpu_resources.h"
 
 #include <array>
@@ -14,137 +14,81 @@
 #include <cstring>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <utility>
 
 namespace arp::renderer {
 
 inline constexpr std::size_t kMaxCustomWorkloadResourceContracts = 8u;
 
-enum class CustomWorkloadPayloadKind {
-    None,
-    SceneDrawPlan,
-    ParticleDrawPlan,
-    GuiDrawData,
-    UiDrawPlan,
-    PostprocessSettings,
-    GlobalIlluminationPlan
-};
-
-struct CustomWorkloadPayloadRef {
-    CustomWorkloadPayloadKind kind = CustomWorkloadPayloadKind::None;
-    const void* object = nullptr;
-    const char* contractName = nullptr;
-    std::uint32_t contractVersion = 0;
-
-    bool isValid() const
-    {
-        return kind != CustomWorkloadPayloadKind::None && object != nullptr
-            && contractName != nullptr && contractName[0] != '\0' && contractVersion != 0u;
-    }
-};
-
-template <typename Payload> struct CustomTypedWorkloadPayloadRef {
-    CustomWorkloadPayloadKind kind = CustomWorkloadPayloadKind::None;
-    const Payload* object = nullptr;
-    const char* contractName = nullptr;
-    std::uint32_t contractVersion = 0;
-
-    CustomWorkloadPayloadRef erase() const
-    {
-        return {
-            kind,
-            object,
-            contractName,
-            contractVersion,
-        };
-    }
-
-    bool isValid() const { return erase().isValid(); }
-};
-
-template <typename Payload>
-inline CustomTypedWorkloadPayloadRef<Payload> customTypedWorkloadPayloadRef(
-    CustomWorkloadPayloadKind kind,
-    const Payload& object,
-    const char* contractName,
-    std::uint32_t contractVersion)
+// On failure output retains its previous valid payload.
+template <class Storage>
+const char* captureCustomWorkloadPayload(
+    const Storage& value, const RenderPayloadCaptureDesc& desc, OwnedRenderPayload& output)
 {
-    return {
-        kind,
-        &object,
-        contractName,
-        contractVersion,
-    };
+    return OwnedRenderPayload::capture(value, desc, output);
 }
 
 inline constexpr const char* kCustomParticleGraphPayloadContract =
     "renderer/CustomParticleGraphPayload";
-inline constexpr std::uint32_t kCustomParticleGraphPayloadVersion = 2u;
+inline constexpr std::uint32_t kCustomParticleGraphPayloadVersion = 5u;
 inline constexpr const char* kCustomGuiGraphPayloadContract = "renderer/CustomGuiGraphPayload";
-inline constexpr std::uint32_t kCustomGuiGraphPayloadVersion = 1u;
+inline constexpr std::uint32_t kCustomGuiGraphPayloadVersion = 2u;
 inline constexpr const char* kCustomUiGraphPayloadContract = "renderer/CustomUiGraphPayload";
-inline constexpr std::uint32_t kCustomUiGraphPayloadVersion = 1u;
+inline constexpr std::uint32_t kCustomUiGraphPayloadVersion = 2u;
 
 struct CustomParticleGraphPayload {
-    struct TextureBindingRequest {
-        struct ExplicitTextureUpload {
-            const std::uint8_t* rgba8 = nullptr;
-            std::uint32_t width = 0u;
-            std::uint32_t height = 0u;
-            rhi::TextureFormat format = rhi::TextureFormat::Unknown;
-            std::uint32_t bytesPerRow = 0u;
-            std::uint32_t rowsPerImage = 0u;
+    particles::ParticleSceneDrawInput draws;
+    ParticleFramePreparationDesc preparation;
 
-            bool valid() const
-            {
-                return rgba8 != nullptr && width > 0u && height > 0u
-                    && format != rhi::TextureFormat::Unknown && bytesPerRow > 0u
-                    && rowsPerImage > 0u;
-            }
-        };
-
-        rhi::GpuTexture* texture = nullptr;
-        const particles::ParticleTextureResourceData* textureResource = nullptr;
-        core::pmr::String resourceId{&core::defaultCpuMemoryResource()};
-        ExplicitTextureUpload explicitUpload;
-
-        bool valid() const
-        {
-            return texture != nullptr || textureResource != nullptr || !resourceId.empty()
-                || explicitUpload.valid();
-        }
-    };
-
-    const ParticleSystem* particleSystem = nullptr;
-    const std::pmr::vector<ParticleInstance>* particles = nullptr;
-    const SceneConstants* scene = nullptr;
-    TextureBindingRequest textureBinding;
-
-    bool isValid() const
-    {
-        const bool hasParticleSystem = particleSystem != nullptr;
-        const bool hasExplicitParticles = particles != nullptr;
-        return scene != nullptr && hasParticleSystem != hasExplicitParticles;
-    }
-
-    const std::pmr::vector<ParticleInstance>& particleInstances() const
-    {
-        return particleSystem ? particleSystem->particles() : *particles;
-    }
+    bool isValid() const { return draws.valid() && preparation.valid(); }
 };
 
 struct CustomGuiGraphPayload {
-    const gui::DebugDrawData* DebugDrawData = nullptr;
+    ui::UiSceneDrawInput draws;
 
-    bool isValid() const { return DebugDrawData != nullptr; }
+    bool isValid() const { return draws.valid() && draws.debugOnly(); }
 };
 
 struct CustomUiGraphPayload {
-    const arp::renderer::ui::UiDrawPlanLowerResult* loweredPlan = nullptr;
-    const gui::DebugDrawData* debugDrawData = nullptr;
+    ui::UiSceneDrawInput draws;
 
-    bool isValid() const
+    bool isValid() const { return draws.valid(); }
+};
+
+template <> struct RenderPayloadTraits<CustomParticleGraphPayload> {
+    static constexpr bool registered = true;
+    static constexpr auto kind = CustomWorkloadPayloadKind::ParticleDrawPlan;
+    static constexpr auto name = kCustomParticleGraphPayloadContract;
+    static constexpr auto version = kCustomParticleGraphPayloadVersion;
+
+    static const char* validate(const CustomParticleGraphPayload& value) noexcept
     {
-        return (loweredPlan != nullptr && loweredPlan->ok()) || debugDrawData != nullptr;
+        return value.isValid() ? nullptr : "RENDER-PAYLOAD-PARTICLE-INVALID";
+    }
+};
+
+template <> struct RenderPayloadTraits<CustomGuiGraphPayload> {
+    static constexpr bool registered = true;
+    static constexpr auto kind = CustomWorkloadPayloadKind::GuiDrawData;
+    static constexpr auto name = kCustomGuiGraphPayloadContract;
+    static constexpr auto version = kCustomGuiGraphPayloadVersion;
+
+    static const char* validate(const CustomGuiGraphPayload& value) noexcept
+    {
+        return value.isValid() ? nullptr : "RENDER-PAYLOAD-GUI-INVALID";
+    }
+};
+
+template <> struct RenderPayloadTraits<CustomUiGraphPayload> {
+    static constexpr bool registered = true;
+    static constexpr auto kind = CustomWorkloadPayloadKind::UiDrawPlan;
+    static constexpr auto name = kCustomUiGraphPayloadContract;
+    static constexpr auto version = kCustomUiGraphPayloadVersion;
+
+    static const char* validate(const CustomUiGraphPayload& value) noexcept
+    {
+        return value.isValid() ? nullptr : "RENDER-PAYLOAD-UI-INVALID";
     }
 };
 
@@ -152,50 +96,22 @@ class CustomWorkloadSection final {
 public:
     static CustomWorkloadSection disabled() { return {}; }
 
-    static CustomWorkloadSection enabled(CustomWorkloadPayloadRef payload)
+    static CustomWorkloadSection enabled(OwnedRenderPayload payload)
     {
         CustomWorkloadSection section;
         section.enabled_ = true;
-        section.payload_ = payload;
+        section.payload_ = std::move(payload);
         return section;
-    }
-
-    template <typename Payload>
-    static CustomWorkloadSection enabled(CustomTypedWorkloadPayloadRef<Payload> payload)
-    {
-        return enabled(payload.erase());
     }
 
     bool enabled() const { return enabled_; }
 
-    const CustomWorkloadPayloadRef& payload() const { return payload_; }
+    const OwnedRenderPayload& payload() const { return payload_; }
 
 private:
     bool enabled_ = false;
-    CustomWorkloadPayloadRef payload_;
+    OwnedRenderPayload payload_;
 };
-
-inline bool customPayloadContractMatches(const CustomWorkloadPayloadRef& payload,
-    CustomWorkloadPayloadKind kind,
-    const char* contractName,
-    std::uint32_t contractVersion)
-{
-    return payload.kind == kind && payload.object != nullptr && payload.contractName != nullptr
-        && std::strcmp(payload.contractName, contractName) == 0
-        && payload.contractVersion == contractVersion;
-}
-
-template <typename Payload>
-inline const Payload* customPayloadObjectAs(const CustomWorkloadPayloadRef& payload,
-    CustomWorkloadPayloadKind kind,
-    const char* contractName,
-    std::uint32_t contractVersion)
-{
-    if (!customPayloadContractMatches(payload, kind, contractName, contractVersion)) {
-        return nullptr;
-    }
-    return static_cast<const Payload*>(payload.object);
-}
 
 inline const CustomParticleGraphPayload* customParticleGraphPayloadFrom(
     const CustomWorkloadSection& section)
@@ -203,10 +119,9 @@ inline const CustomParticleGraphPayload* customParticleGraphPayloadFrom(
     if (!section.enabled()) {
         return nullptr;
     }
-    const auto* graphPayload = customPayloadObjectAs<CustomParticleGraphPayload>(section.payload(),
-        CustomWorkloadPayloadKind::ParticleDrawPlan,
-        kCustomParticleGraphPayloadContract,
-        kCustomParticleGraphPayloadVersion);
+    // Concrete storage authenticates the registered kind/name/version. The
+    // preparation quota is mutable, so its live budget check remains necessary.
+    const auto* graphPayload = section.payload().as<CustomParticleGraphPayload>();
     return graphPayload && graphPayload->isValid() ? graphPayload : nullptr;
 }
 
@@ -215,11 +130,8 @@ inline const CustomGuiGraphPayload* customGuiGraphPayloadFrom(const CustomWorklo
     if (!section.enabled()) {
         return nullptr;
     }
-    const auto* graphPayload = customPayloadObjectAs<CustomGuiGraphPayload>(section.payload(),
-        CustomWorkloadPayloadKind::GuiDrawData,
-        kCustomGuiGraphPayloadContract,
-        kCustomGuiGraphPayloadVersion);
-    return graphPayload && graphPayload->isValid() ? graphPayload : nullptr;
+    // Owning UI input and its debug-only classification are immutable after capture.
+    return section.payload().as<CustomGuiGraphPayload>();
 }
 
 inline const CustomUiGraphPayload* customUiGraphPayloadFrom(const CustomWorkloadSection& section)
@@ -227,11 +139,8 @@ inline const CustomUiGraphPayload* customUiGraphPayloadFrom(const CustomWorkload
     if (!section.enabled()) {
         return nullptr;
     }
-    const auto* graphPayload = customPayloadObjectAs<CustomUiGraphPayload>(section.payload(),
-        CustomWorkloadPayloadKind::UiDrawPlan,
-        kCustomUiGraphPayloadContract,
-        kCustomUiGraphPayloadVersion);
-    return graphPayload && graphPayload->isValid() ? graphPayload : nullptr;
+    // Owning UI input and its debug-only classification are immutable after capture.
+    return section.payload().as<CustomUiGraphPayload>();
 }
 
 enum class CustomResourceSemantic {
@@ -244,7 +153,41 @@ enum class CustomResourceSemantic {
 enum class CustomUploadMetadataSource { None, ExplicitContract, GuessedFallback };
 
 struct CustomResourceContract {
-    const char* name = nullptr;
+    CustomResourceContract(std::string_view name = {},
+        CustomResourceSemantic semantic = CustomResourceSemantic::Unsupported,
+        CustomUploadMetadataSource uploadMetadata = CustomUploadMetadataSource::None,
+        rhi::Extent2D extent = {},
+        rhi::TextureFormat format = rhi::TextureFormat::Unknown,
+        std::uint32_t bytesPerRow = 0,
+        std::uint32_t rowsPerImage = 0,
+        std::uint64_t sizeBytes = 0,
+        std::string_view prototypeLegacyFallbackReason = {})
+        : name(name, &core::defaultCpuMemoryResource()), semantic(semantic),
+          uploadMetadata(uploadMetadata), extent(extent), format(format), bytesPerRow(bytesPerRow),
+          rowsPerImage(rowsPerImage), sizeBytes(sizeBytes),
+          prototypeLegacyFallbackReason(
+              prototypeLegacyFallbackReason, &core::defaultCpuMemoryResource())
+    {}
+
+    // A descriptor copy must own its labels, even when the caller installs a
+    // different process-wide PMR default or destroys its source memory resource.
+    CustomResourceContract(const CustomResourceContract& other)
+        : CustomResourceContract(other.name,
+              other.semantic,
+              other.uploadMetadata,
+              other.extent,
+              other.format,
+              other.bytesPerRow,
+              other.rowsPerImage,
+              other.sizeBytes,
+              other.prototypeLegacyFallbackReason)
+    {}
+
+    CustomResourceContract(CustomResourceContract&&) noexcept = default;
+    CustomResourceContract& operator=(const CustomResourceContract&) = default;
+    CustomResourceContract& operator=(CustomResourceContract&&) = default;
+
+    core::pmr::String name;
     CustomResourceSemantic semantic = CustomResourceSemantic::Unsupported;
     CustomUploadMetadataSource uploadMetadata = CustomUploadMetadataSource::None;
     rhi::Extent2D extent;
@@ -252,7 +195,7 @@ struct CustomResourceContract {
     std::uint32_t bytesPerRow = 0;
     std::uint32_t rowsPerImage = 0;
     std::uint64_t sizeBytes = 0;
-    const char* prototypeLegacyFallbackReason = nullptr;
+    core::pmr::String prototypeLegacyFallbackReason;
 };
 
 struct CustomRenderFrameWorkloadDesc {
@@ -277,7 +220,8 @@ struct CustomRenderFrameValidationResult {
 
 class CustomRenderFrameWorkload final {
 public:
-    explicit CustomRenderFrameWorkload(CustomRenderFrameWorkloadDesc desc) : desc_(desc) {}
+    explicit CustomRenderFrameWorkload(CustomRenderFrameWorkloadDesc desc) : desc_(std::move(desc))
+    {}
 
     CustomRenderFrameValidationResult validate() const
     {
@@ -370,12 +314,12 @@ public:
 
     const char* scenePayloadContractName() const
     {
-        return desc_.scene.enabled() ? desc_.scene.payload().contractName : nullptr;
+        return desc_.scene.enabled() ? desc_.scene.payload().contractName() : nullptr;
     }
 
     std::uint32_t scenePayloadContractVersion() const
     {
-        return desc_.scene.enabled() ? desc_.scene.payload().contractVersion : 0u;
+        return desc_.scene.enabled() ? desc_.scene.payload().contractVersion() : 0u;
     }
 
     const CustomWorkloadSection& particles() const { return desc_.particles; }
@@ -410,7 +354,10 @@ private:
         return {false, diagnostic};
     }
 
-    static bool hasText(const char* text) { return text != nullptr && text[0] != '\0'; }
+    static bool hasText(const core::pmr::String& text)
+    {
+        return !text.empty() && text.front() != '\0';
+    }
 
     static CustomRenderFrameValidationResult validateSection(const char* name,
         const CustomWorkloadSection& section,
@@ -421,14 +368,15 @@ private:
         }
 
         const auto& payload = section.payload();
-        if (!payload.isValid()) {
+        if (!payload.valid()) {
             std::pmr::string diagnostic = "CustomRenderFrameWorkload requires ";
             diagnostic += name;
-            diagnostic += " payload when that section is enabled.";
+            diagnostic +=
+                " payload when that section is enabled; captured owning storage is required.";
             return {false, diagnostic};
         }
 
-        if (payload.kind != expectedKind) {
+        if (payload.kind() != expectedKind) {
             std::pmr::string diagnostic = "CustomRenderFrameWorkload ";
             diagnostic += name;
             diagnostic += " payload kind does not match its section contract.";
@@ -445,12 +393,12 @@ private:
             return {true, {}};
         }
         const auto& payload = section.payload();
-        if (!payload.isValid()) {
+        if (!payload.valid()) {
             return {false,
-                "CustomRenderFrameWorkload requires GUI payload when that section is enabled."};
+                "CustomRenderFrameWorkload requires GUI payload when that section is enabled; captured owning storage is required."};
         }
-        if (payload.kind != CustomWorkloadPayloadKind::GuiDrawData
-            && payload.kind != CustomWorkloadPayloadKind::UiDrawPlan) {
+        if (payload.kind() != CustomWorkloadPayloadKind::GuiDrawData
+            && payload.kind() != CustomWorkloadPayloadKind::UiDrawPlan) {
             return {false,
                 "CustomRenderFrameWorkload GUI payload kind does not match its section contract."};
         }

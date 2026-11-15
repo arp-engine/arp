@@ -1,7 +1,7 @@
 #pragma once
 
 #include "original_command_stream_copy_fixture.h"
-#include "rhi/frontend/command_recording.h"
+#include "rhi/frontend/command/command_recording.h"
 #include "rhi/semantics/command_lowering.h"
 
 namespace arp::test {

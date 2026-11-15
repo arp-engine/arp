@@ -1,5 +1,6 @@
 #include "renderer/volumetric_fog/volumetric_fog_feature.h"
 
+#include "core/diagnostics/diagnostic_error.h"
 #include "core/math/matrix_validation.h"
 #include "renderer/raster_viewport.h"
 #include "renderer/renderer_common.h"
@@ -12,7 +13,7 @@
 
 namespace arp::renderer::fog {
 namespace {
-template <class Result> void require(const Result& result)
+void require(const rhi::ValidationResult& result)
 {
     if (!result.success)
         throw std::runtime_error(core::toStdString(result.diagnostics));
@@ -47,7 +48,7 @@ FogResult VolumetricFogFeature::create(const FogCreateContext& context)
     volumeUpload_.reserve(config_.maxLocalVolumes);
     auto result = createPipelines();
     if (result.success)
-        result = createSlots();
+        result = createSlots(grid_, slots_, arena_, emptyHistory_);
     if (!result.success)
         release();
     return result;
@@ -93,9 +94,10 @@ FogResult VolumetricFogFeature::createPipelines()
         rhi::PipelineLayoutDesc layout;
         layout.descriptorLayouts.push_back(p.bindings);
         layout.descriptorSets.push_back({0u, p.bindings.name});
-        p.layout = device_->createPipelineLayout(layout);
-        if (!p.layout)
-            return FogResult::failure("FOG-PIPELINE-LAYOUT");
+        auto objectCreation0 = device_->createPipelineLayout(layout);
+        if (!objectCreation0)
+            return FogResult::failure("FOG-PIPELINE-LAYOUT", objectCreation0.status());
+        p.layout = std::move(objectCreation0).takeValue();
         const auto path = shaderDirectory_ + "/" + names[i] + ".slang";
         if (i == 4)
             p.package = detail::makeGraphicsShaderPackage(names[i], path, 0u);
@@ -128,73 +130,99 @@ FogResult VolumetricFogFeature::createPipelines()
             desc.cullMode = rhi::CullMode::None;
             desc.frontFace = rhi::FrontFace::CounterClockwise;
             desc.topology = rhi::PrimitiveTopology::TriangleList;
-            p.graphics = device_->createRenderPipeline(desc);
-            if (!p.graphics)
-                return FogResult::failure("FOG-GRAPHICS-PIPELINE");
+            auto objectCreation1 = device_->createRenderPipeline(desc);
+            if (!objectCreation1)
+                return FogResult::failure("FOG-GRAPHICS-PIPELINE", objectCreation1.status());
+            p.graphics = std::move(objectCreation1).takeValue();
         } else {
             rhi::ComputePipelineDesc desc;
             desc.label = names[i];
             desc.layout = p.layout.get();
             desc.shaderPackage = &p.package;
             desc.computeShader = p.package.entrypoints.front();
-            p.compute = device_->createComputePipeline(desc);
-            if (!p.compute)
-                return FogResult::failure("FOG-COMPUTE-PIPELINE");
+            auto objectCreation2 = device_->createComputePipeline(desc);
+            if (!objectCreation2)
+                return FogResult::failure("FOG-COMPUTE-PIPELINE", objectCreation2.status());
+            p.compute = std::move(objectCreation2).takeValue();
         }
     }
     return {};
 }
 
-FogResult VolumetricFogFeature::createSlots()
+FogResult VolumetricFogFeature::createSlots(const FogGrid& grid,
+    core::pmr::Vector<FrameSlot>& slots,
+    core::UniquePtr<rhi::DescriptorArena>& arena,
+    std::shared_ptr<rhi::GpuBuffer>& emptyHistory)
 {
-    arena_ = device_->createDescriptorArena({"Fog.Descriptors",
+    auto objectCreation3 = device_->createDescriptorArena({"Fog.Descriptors",
         config_.framesInFlight * 5u,
         config_.framesInFlight * (spatialAmbient_ ? 25u : 20u)});
-    if (!arena_)
-        return FogResult::failure("FOG-DESCRIPTOR-BUDGET");
-    slots_.resize(config_.framesInFlight);
-    const auto buffer = [this](const char* label,
+    if (!objectCreation3)
+        return FogResult::failure("FOG-DESCRIPTOR-BUDGET", objectCreation3.status());
+    arena = std::move(objectCreation3).takeValue();
+    slots.resize(config_.framesInFlight);
+    const auto buffer = [this](std::shared_ptr<rhi::GpuBuffer>& destination,
+                            const char* label,
                             std::uint64_t size,
                             bool upload,
                             bool uniform = false,
-                            bool copySource = false) {
+                            bool copySource = false) -> rhi::Status {
         rhi::BufferDesc d;
         d.label = label;
         d.sizeBytes = size;
         d.usage = (uniform ? rhi::ResourceUsage::UniformBuffer : rhi::ResourceUsage::StorageBuffer);
         d.memory = upload ? rhi::MemoryUsage::CpuToGpu : rhi::MemoryUsage::GpuOnly;
-        if (upload)
+        if (upload) {
             d.initialState = rhi::ResourceState::ShaderRead;
-        if (upload)
             d.usage = d.usage | rhi::ResourceUsage::CopyDst;
+        }
         if (copySource)
             d.usage = d.usage | rhi::ResourceUsage::CopySrc;
-        return core::shareUnique(device_->createBuffer(d));
+        auto bufferCreation0 = device_->createBuffer(d);
+        if (!bufferCreation0)
+            return bufferCreation0.status();
+        destination = core::shareUnique(std::move(bufferCreation0).takeValue());
+        return rhi::Status::success();
     };
-    emptyHistory_ = buffer("Fog.EmptyHistory", kFogHistoryStride, true);
-    if (!emptyHistory_)
-        return FogResult::failure("FOG-BUFFER-CREATE");
+    if (const auto result = buffer(emptyHistory, "Fog.EmptyHistory", kFogHistoryStride, true);
+        !result)
+        return FogResult::failure("FOG-BUFFER-CREATE", result);
     const std::array<std::byte, kFogHistoryStride> empty{};
-    const auto initialized = device_->writeBuffer(*emptyHistory_, empty.data(), empty.size());
-    if (!initialized.success)
-        return FogResult::failure("FOG-HISTORY-INITIALIZE");
-    for (auto& slot : slots_) {
+    const auto initialized = device_->writeBuffer(*emptyHistory, empty.data(), empty.size());
+    if (!initialized.ok())
+        return FogResult::failure("FOG-HISTORY-INITIALIZE", initialized);
+    for (auto& slot : slots) {
         slot.authoredVolumes.reserve(config_.maxLocalVolumes);
-        slot.constants = buffer("Fog.Constants", sizeof(FogConstants), true, true);
-        slot.volumes = buffer(
-            "Fog.Volumes", std::uint64_t(config_.maxLocalVolumes) * sizeof(FogGpuVolume), true);
-        slot.medium = buffer("Fog.Medium", grid_.cells * 32u, false);
-        slot.scattering = buffer("Fog.Scattering", grid_.cells * kFogScatteringStride, false);
-        slot.history = buffer("Fog.History", grid_.cells * kFogHistoryStride, false);
-        slot.integrated = buffer("Fog.Integrated", grid_.cells * 16u, false, false, true);
-        if (!slot.constants || !slot.volumes || !slot.medium || !slot.scattering || !slot.history
-            || !slot.integrated)
-            return FogResult::failure("FOG-BUFFER-CREATE");
+        if (const auto result =
+                buffer(slot.constants, "Fog.Constants", sizeof(FogConstants), true, true);
+            !result)
+            return FogResult::failure("FOG-BUFFER-CREATE", result);
+        if (const auto result = buffer(slot.volumes,
+                "Fog.Volumes",
+                std::uint64_t(config_.maxLocalVolumes) * sizeof(FogGpuVolume),
+                true);
+            !result)
+            return FogResult::failure("FOG-BUFFER-CREATE", result);
+        if (const auto result = buffer(slot.medium, "Fog.Medium", grid.cells * 32u, false); !result)
+            return FogResult::failure("FOG-BUFFER-CREATE", result);
+        if (const auto result =
+                buffer(slot.scattering, "Fog.Scattering", grid.cells * kFogScatteringStride, false);
+            !result)
+            return FogResult::failure("FOG-BUFFER-CREATE", result);
+        if (const auto result =
+                buffer(slot.history, "Fog.History", grid.cells * kFogHistoryStride, false);
+            !result)
+            return FogResult::failure("FOG-BUFFER-CREATE", result);
+        if (const auto result =
+                buffer(slot.integrated, "Fog.Integrated", grid.cells * 16u, false, false, true);
+            !result)
+            return FogResult::failure("FOG-BUFFER-CREATE", result);
         for (std::uint32_t p = 0; p < 5; ++p) {
-            slot.sets[p] = arena_->allocateDescriptorSet(
-                {pipelines_[p].bindings.name, pipelines_[p].bindings});
-            if (!slot.sets[p])
-                return FogResult::failure("FOG-DESCRIPTOR-ALLOCATE");
+            auto descriptorCreation0 =
+                arena->allocateDescriptorSet({pipelines_[p].bindings.name, pipelines_[p].bindings});
+            if (!descriptorCreation0)
+                return FogResult::failure("FOG-DESCRIPTOR-ALLOCATE", descriptorCreation0.status());
+            slot.sets[p] = std::move(descriptorCreation0).takeValue();
         }
     }
     return {};
@@ -205,7 +233,7 @@ bool VolumetricFogFeature::frameReady() const noexcept
     if (!created() || pending_)
         return false;
     for (std::size_t i = 0; i < slots_.size(); ++i)
-        if (i != previousSlot_ && (!slots_[i].completion || slots_[i].completion->isSignaled()))
+        if (i != previousSlot_ && (!slots_[i].completion || slots_[i].completion->completed()))
             return true;
     return false;
 }
@@ -215,7 +243,7 @@ bool VolumetricFogFeature::idle() const noexcept
     if (pending_)
         return false;
     for (const auto& s : slots_)
-        if (s.completion && !s.completion->isSignaled())
+        if (s.completion && !s.completion->completed())
             return false;
     return true;
 }
@@ -230,15 +258,19 @@ FogResult VolumetricFogFeature::resize(rhi::Extent2D extent)
     auto result = planFog(config_, extent, device_->capabilities(), planned);
     if (!result.success)
         return result;
-    slots_.clear();
-    arena_.reset();
+    core::pmr::Vector<FrameSlot> slots{&core::defaultCpuMemoryResource()};
+    core::UniquePtr<rhi::DescriptorArena> arena;
+    std::shared_ptr<rhi::GpuBuffer> emptyHistory;
+    result = createSlots(planned, slots, arena, emptyHistory);
+    if (!result.success)
+        return result;
+    slots_ = std::move(slots);
+    arena_ = std::move(arena);
+    emptyHistory_ = std::move(emptyHistory);
     extent_ = extent;
     grid_ = planned;
     resetHistory();
-    result = createSlots();
-    if (!result.success)
-        release();
-    return result;
+    return {};
 }
 
 void VolumetricFogFeature::cancelPendingFrame() noexcept
@@ -273,7 +305,7 @@ const char* VolumetricFogFeature::validateSubmission(
 }
 
 void VolumetricFogFeature::onSubmitted(render_graph::PassSubmissionToken token,
-    const std::shared_ptr<const rhi::GpuFence>& completion) noexcept
+    const std::shared_ptr<const rhi::GpuCompletion>& completion) noexcept
 {
     if (validateSubmission(token) || !completion) {
         historyValid_ = false;
@@ -308,13 +340,17 @@ void VolumetricFogFeature::bindTexture(FrameSlot& slot,
     desc.format = texture.desc().format;
     desc.usage = rhi::TextureUsage::Sampled;
     desc.aspect = depth ? rhi::TextureAspect::Depth : rhi::TextureAspect::Color;
-    slot.views[viewSlot] = device_->createTextureView(texture, desc);
-    if (!slot.views[viewSlot])
-        throw std::runtime_error("FOG-TEXTURE-VIEW");
+    auto textureCreation0 = device_->createTextureView(texture, desc);
+    if (!textureCreation0)
+        throw core::DiagnosticError(
+            core::pmr::String("FOG-TEXTURE-VIEW: ", &core::defaultCpuMemoryResource())
+                .append(textureCreation0.status().diagnosticIdView()));
+    auto view = std::move(textureCreation0).takeValue();
     require(set.write({binding,
         rhi::DescriptorType::SampledTexture,
-        slot.views[viewSlot]->id(),
+        view->id(),
         rhi::DescriptorResourceKind::TextureView}));
+    slot.views[viewSlot] = std::move(view);
 }
 
 void VolumetricFogFeature::recordCompute(
@@ -322,16 +358,27 @@ void VolumetricFogFeature::recordCompute(
 {
     auto encoder = context.commands().beginComputePass({pipelines_[pass].bindings.name});
     if (!encoder)
-        throw std::runtime_error("FOG-COMPUTE-ENCODER");
+        throw core::DiagnosticError(
+            core::pmr::String("FOG-COMPUTE-ENCODER: ", &core::defaultCpuMemoryResource())
+                .append(encoder.status().diagnosticIdView()));
     auto* timing = context.gpuTimingPool();
     if (timing)
-        require(encoder->writeTimestamp(*timing, context.gpuTimingBeginQuery()));
-    require(encoder->setPipeline(*pipelines_[pass].compute));
-    require(encoder->bindDescriptorSet(0u, *slots_[slot].sets[pass]));
-    require(encoder->dispatch((grid_.width + 7u) / 8u, (grid_.height + 7u) / 8u, z));
+        encoder.value()
+            ->writeTimestamp(*timing, context.gpuTimingBeginQuery())
+            .status()
+            .requireSuccess();
+    encoder.value()->setPipeline(*pipelines_[pass].compute).status().requireSuccess();
+    encoder.value()->bindDescriptorSet(0u, *slots_[slot].sets[pass]).status().requireSuccess();
+    encoder.value()
+        ->dispatch((grid_.width + 7u) / 8u, (grid_.height + 7u) / 8u, z)
+        .status()
+        .requireSuccess();
     if (timing)
-        require(encoder->writeTimestamp(*timing, context.gpuTimingEndQuery()));
-    require(encoder->end());
+        encoder.value()
+            ->writeTimestamp(*timing, context.gpuTimingEndQuery())
+            .status()
+            .requireSuccess();
+    encoder.value()->end().status().requireSuccess();
 }
 
 FogResult VolumetricFogFeature::contributeGraph(const FogGraphContext& context, FogOutputs& output)
@@ -374,16 +421,24 @@ FogResult VolumetricFogFeature::contributeGraph(const FogGraphContext& context, 
     if (!inverseValid(vp, inv))
         return FogResult::failure("FOG-CAMERA-MATRIX");
     const auto& light = context.primaryLight;
-    if (!light.objectId.valid() || light.type != scene3d::LightType::Directional
-        || !finite(light.worldDirection) || core::length(light.worldDirection) == 0
-        || !finite(light.color) || light.color.x < 0 || light.color.y < 0 || light.color.z < 0
+    if (!finite(light.direction) || core::length(light.direction) == 0 || !finite(light.color)
+        || light.color.x < 0 || light.color.y < 0 || light.color.z < 0
         || !std::isfinite(light.intensity) || light.intensity < 0)
         return FogResult::failure("FOG-PRIMARY-LIGHT");
-    if (context.scene.fogVolumes().size() > config_.maxLocalVolumes)
-        return FogResult::failure("FOG-VOLUME-BUDGET");
-    auto result = buildFogVolumes(context.scene, volumeUpload_);
-    if (!result.success)
-        return result;
+    const RenderFogResource* fog = nullptr;
+    if (context.environment.fog) {
+        const auto& lease = *context.environment.fog;
+        if (!lease.valid(RenderResourceKind::Fog)
+            || !(fog = dynamic_cast<const RenderFogResource*>(lease.data.get())))
+            return FogResult::failure("FOG-RESOURCE-VERSION");
+        if (const auto* id = fog->diagnostic())
+            return FogResult::failure(id);
+        if (fog->volumes().size() > config_.maxLocalVolumes)
+            return FogResult::failure("FOG-VOLUME-BUDGET");
+    }
+    volumeUpload_.clear();
+    if (fog && !fog->volumes().empty())
+        volumeUpload_.assign(fog->volumes().begin(), fog->volumes().end());
     const auto& colorDesc = context.graph.textureDesc(context.color);
     const auto& depthDesc = context.graph.textureDesc(context.depth);
     if (colorDesc.format != rhi::TextureFormat::Rgba16Float
@@ -417,7 +472,7 @@ FogResult VolumetricFogFeature::contributeGraph(const FogGraphContext& context, 
     const auto previous = previousSlot_;
     std::uint32_t index = static_cast<std::uint32_t>(slots_.size());
     for (std::uint32_t i = 0; i < slots_.size(); ++i)
-        if (i != previous && (!slots_[i].completion || slots_[i].completion->isSignaled())) {
+        if (i != previous && (!slots_[i].completion || slots_[i].completion->completed())) {
             index = i;
             break;
         }
@@ -442,13 +497,13 @@ FogResult VolumetricFogFeature::contributeGraph(const FogGraphContext& context, 
         context.nearPlane, config_.distance, context.time, history ? context.time - old.time : 0};
     p.cameraPosition = {
         context.cameraPosition.x, context.cameraPosition.y, context.cameraPosition.z, 0};
-    if (context.scene.hasFog()) {
-        const auto& d = context.scene.fog();
+    if ((fog && fog->global())) {
+        const auto& d = *fog->global();
         p.globalMedium = {d.density, d.heightFalloff, d.baseHeight, 0};
         p.globalColorAnisotropy = {
             d.scatteringColor.x, d.scatteringColor.y, d.scatteringColor.z, d.anisotropy};
     }
-    const auto dir = core::normalize(light.worldDirection);
+    const auto dir = core::normalize(light.direction);
     p.globalMedium.w = context.ambientIntensity;
     p.lightDirectionIntensity = {dir.x, dir.y, dir.z, light.intensity};
     p.lightColor = {light.color.x, light.color.y, light.color.z, shadow.depthBias};
@@ -476,7 +531,7 @@ FogResult VolumetricFogFeature::contributeGraph(const FogGraphContext& context, 
             == 0
         && std::memcmp(&old.parameters.lightColor, &p.lightColor, sizeof(core::Vec4)) == 0
         && std::memcmp(&old.parameters.ambientRadiance, &p.ambientRadiance, sizeof(core::Vec4)) == 0
-        && old.parameters.counts[1] == (context.scene.hasFog() ? 1u : 0u)
+        && old.parameters.counts[1] == ((fog && fog->global()) ? 1u : 0u)
         && old.parameters.counts[2] == (light.castShadow ? shadow.cascadeCount : 0u);
     if (history && light.castShadow) {
         history =
@@ -511,7 +566,7 @@ FogResult VolumetricFogFeature::contributeGraph(const FogGraphContext& context, 
     p.extentJitter = {float(extent_.width), float(extent_.height), jitter.x, jitter.y};
     p.cameraPosition.w = jitter.z;
     p.counts = {static_cast<std::uint32_t>(volumeUpload_.size()),
-        context.scene.hasFog() ? 1u : 0u,
+        (fog && fog->global()) ? 1u : 0u,
         light.castShadow ? shadow.cascadeCount : 0u,
         history ? 1u : 0u};
     slot.projection = context.projection;
@@ -519,13 +574,13 @@ FogResult VolumetricFogFeature::contributeGraph(const FogGraphContext& context, 
     slot.time = context.time;
     slot.sceneRevision = context.sceneRevision;
     const auto constantsWritten = device_->writeBuffer(*slot.constants, &p, sizeof(p));
-    if (!constantsWritten.success)
-        return {false, constantsWritten.diagnostics};
+    if (!constantsWritten.ok())
+        return {false, constantsWritten.diagnosticId(), constantsWritten};
     if (!volumeUpload_.empty()) {
         const auto volumesWritten = device_->writeBuffer(
             *slot.volumes, volumeUpload_.data(), volumeUpload_.size() * sizeof(FogGpuVolume));
-        if (!volumesWritten.success)
-            return {false, volumesWritten.diagnostics};
+        if (!volumesWritten.ok())
+            return {false, volumesWritten.diagnosticId(), volumesWritten};
     }
     using D = rhi::DescriptorType;
     for (auto& set : slot.sets)
@@ -636,9 +691,11 @@ FogResult VolumetricFogFeature::contributeGraph(const FogGraphContext& context, 
             auto& s = slots_[index];
             bindTexture(s, 2, *s.sets[4], 2, graph.texture(source), false);
             bindTexture(s, 3, *s.sets[4], 3, graph.texture(depth), true);
-            require(bindRasterPipeline(c.renderPass(), *pipelines_[4].graphics, extent_));
-            require(c.renderPass().bindDescriptorSet(0u, *s.sets[4]));
-            require(c.renderPass().draw(3, 1, 0, 0));
+            bindRasterPipeline(c.renderPass(), *pipelines_[4].graphics, extent_)
+                .status()
+                .requireSuccess();
+            c.renderPass().bindDescriptorSet(0u, *s.sets[4]).status().requireSuccess();
+            c.renderPass().draw(3, 1, 0, 0).status().requireSuccess();
         });
     output = {color, integrated, constants, history, grid_.budgetBytes};
     return {};

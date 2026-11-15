@@ -1,122 +1,122 @@
 set(ARP_SCRIPT_PLUGIN_SOURCES
-    src/scriptvm/plugin/cpp_plugin_importer.cpp
-    src/scriptvm/plugin/plugin_services.cpp
-    src/scriptvm/plugin/plugin_registrar.cpp
-    src/scriptvm/plugin/static_plugin_catalog.cpp
-    src/scriptvm/plugin/plugin_runtime_scope.cpp)
+    src/script/plugin/cpp_plugin_importer.cpp
+    src/script/plugin/plugin_services.cpp
+    src/script/plugin/plugin_registrar.cpp
+    src/script/plugin/static_plugin_catalog.cpp
+    src/script/plugin/plugin_runtime_scope.cpp)
 
-add_library(arp_scriptvm_direct_native_runtime
-    src/scriptvm/aot/aot_v5.cpp
-    src/scriptvm/aot/script_value_memory_accountant.cpp)
-target_compile_definitions(arp_scriptvm_direct_native_runtime PRIVATE
+add_library(arp_script_direct_native_runtime
+    src/script/aot/aot_v5.cpp
+    src/script/aot/script_value_memory_accountant.cpp)
+target_compile_definitions(arp_script_direct_native_runtime PRIVATE
     ARP_BUILDING_DLL=1)
-target_include_directories(arp_scriptvm_direct_native_runtime PUBLIC src)
-target_link_libraries(arp_scriptvm_direct_native_runtime PUBLIC
+target_include_directories(arp_script_direct_native_runtime PUBLIC src)
+target_link_libraries(arp_script_direct_native_runtime PUBLIC
     arp_core arp_reflection)
 
-add_library(arp_scriptvm_semantic_runtime_core_aot
-    src/scriptvm/runtime/semantic_runtime.cpp
-    src/scriptvm/runtime/value.cpp
-    src/scriptvm/runtime/generator_bridge.cpp)
-target_compile_definitions(arp_scriptvm_semantic_runtime_core_aot PRIVATE
+add_library(arp_script_semantic_runtime_core_aot
+    src/script/runtime/semantic_runtime.cpp
+    src/script/runtime/value.cpp
+    src/script/runtime/generator_bridge.cpp)
+target_compile_definitions(arp_script_semantic_runtime_core_aot PRIVATE
     ARP_BUILDING_DLL=1 ARP_SCRIPT_AOT_ONLY_RUNTIME=1)
-target_include_directories(arp_scriptvm_semantic_runtime_core_aot PUBLIC src)
-target_link_libraries(arp_scriptvm_semantic_runtime_core_aot PUBLIC
+target_include_directories(arp_script_semantic_runtime_core_aot PUBLIC src)
+target_link_libraries(arp_script_semantic_runtime_core_aot PUBLIC
     arp_core arp_reflection)
 
-add_library(arp_scriptvm_semantic_runtime_aot_only
-    src/scriptvm/aot/aot_only_module_values.cpp)
-target_compile_definitions(arp_scriptvm_semantic_runtime_aot_only PRIVATE
+add_library(arp_script_semantic_runtime_aot_only
+    src/script/aot/aot_only_module_values.cpp)
+target_compile_definitions(arp_script_semantic_runtime_aot_only PRIVATE
     ARP_BUILDING_DLL=1 ARP_SCRIPT_AOT_ONLY_RUNTIME=1)
-target_include_directories(arp_scriptvm_semantic_runtime_aot_only PUBLIC src)
-target_link_libraries(arp_scriptvm_semantic_runtime_aot_only PUBLIC
-    arp_scriptvm_semantic_runtime_core_aot)
+target_include_directories(arp_script_semantic_runtime_aot_only PUBLIC src)
+target_link_libraries(arp_script_semantic_runtime_aot_only PUBLIC
+    arp_script_semantic_runtime_core_aot)
 
-add_library(arp_scriptvm_host_plugin_runtime
-    src/scriptvm/plugin/aot_dynamic_package.cpp
+add_library(arp_script_host_plugin_runtime
+    src/script/plugin/aot_dynamic_package.cpp
     # Release/Web validate the signed AOT manifest with a runtime-only parser.
     # Keep the source compiler and AOT builder out of this target.
-    src/scriptvm/aot/aot_manifest_runtime.cpp
+    src/script/aot/aot_manifest_runtime.cpp
     ${ARP_SCRIPT_PLUGIN_SOURCES}
-    src/scriptvm/runtime/module_registration.cpp
-    src/scriptvm/runtime/module_registry.cpp)
-target_compile_definitions(arp_scriptvm_host_plugin_runtime PRIVATE
+    src/script/runtime/module_registration.cpp
+    src/script/runtime/module_registry.cpp)
+target_compile_definitions(arp_script_host_plugin_runtime PRIVATE
     ARP_BUILDING_DLL=1 ARP_SCRIPT_AOT_ONLY_RUNTIME=1)
-target_include_directories(arp_scriptvm_host_plugin_runtime PUBLIC src)
-target_link_libraries(arp_scriptvm_host_plugin_runtime PUBLIC
-    arp_scriptvm_plugin_build
-    arp_core arp_reflection arp_scriptvm_direct_native_runtime
-    arp_scriptvm_semantic_runtime_core_aot
+target_include_directories(arp_script_host_plugin_runtime PUBLIC src)
+target_link_libraries(arp_script_host_plugin_runtime PUBLIC
+    arp_script_plugin_build
+    arp_core arp_reflection arp_script_direct_native_runtime
+    arp_script_semantic_runtime_core_aot
     arp_fkyaml_headers)
 
-add_library(arp_scriptvm_runtime OBJECT
+add_library(arp_script_runtime OBJECT
     ${ARP_SCRIPT_PLUGIN_SOURCES}
-    src/scriptvm/runtime/module_registration.cpp
-    src/scriptvm/runtime/module_registry.cpp
-    src/scriptvm/runtime/semantic_runtime.cpp
-    src/scriptvm/runtime/value.cpp
-    src/scriptvm/runtime/generator_bridge.cpp)
-target_include_directories(arp_scriptvm_runtime PUBLIC src)
-target_link_libraries(arp_scriptvm_runtime PUBLIC
-    arp_scriptvm_plugin_build
+    src/script/runtime/module_registration.cpp
+    src/script/runtime/module_registry.cpp
+    src/script/runtime/semantic_runtime.cpp
+    src/script/runtime/value.cpp
+    src/script/runtime/generator_bridge.cpp)
+target_include_directories(arp_script_runtime PUBLIC src)
+target_link_libraries(arp_script_runtime PUBLIC
+    arp_script_plugin_build
     arp_core arp_reflection arp_fkyaml_headers)
 
-add_library(arp_scriptvm_ir OBJECT
-    src/scriptvm/ir/typed_ir.cpp)
-target_include_directories(arp_scriptvm_ir PUBLIC src)
-target_link_libraries(arp_scriptvm_ir PUBLIC
+add_library(arp_script_ir OBJECT
+    src/script/ir/typed_ir.cpp)
+target_include_directories(arp_script_ir PUBLIC src)
+target_link_libraries(arp_script_ir PUBLIC
     arp_core arp_reflection)
 
-add_library(arp_scriptvm_frontend OBJECT
-    src/scriptvm/compile/frontend.cpp
-    src/scriptvm/compile/lexer.cpp
-    src/scriptvm/compile/parser.cpp
-    src/scriptvm/compile/sema.cpp)
-target_include_directories(arp_scriptvm_frontend PUBLIC src)
-target_link_libraries(arp_scriptvm_frontend PUBLIC
-    arp_core arp_reflection arp_scriptvm_ir)
+add_library(arp_script_frontend OBJECT
+    src/script/compile/frontend.cpp
+    src/script/compile/lexer.cpp
+    src/script/compile/parser.cpp
+    src/script/compile/sema.cpp)
+target_include_directories(arp_script_frontend PUBLIC src)
+target_link_libraries(arp_script_frontend PUBLIC
+    arp_core arp_reflection arp_script_ir)
 
-add_library(arp_scriptvm_interpreter OBJECT
-    src/scriptvm/interpreter/bytecode.cpp
-    src/scriptvm/interpreter/scalar_expression.cpp
-    src/scriptvm/interpreter/vm_scalar_call.cpp
-    src/scriptvm/interpreter/bytecode_lowerer.cpp
-    src/scriptvm/interpreter/eval.cpp
-    src/scriptvm/interpreter/pipeline.cpp
-    src/scriptvm/interpreter/vm.cpp)
-target_include_directories(arp_scriptvm_interpreter PUBLIC src)
-target_link_libraries(arp_scriptvm_interpreter PUBLIC
-    arp_core arp_reflection arp_scriptvm_runtime arp_scriptvm_ir
-    arp_scriptvm_frontend)
+add_library(arp_script_interpreter OBJECT
+    src/script/interpreter/bytecode.cpp
+    src/script/interpreter/scalar_expression.cpp
+    src/script/interpreter/vm_scalar_call.cpp
+    src/script/interpreter/bytecode_lowerer.cpp
+    src/script/interpreter/eval.cpp
+    src/script/interpreter/pipeline.cpp
+    src/script/interpreter/vm.cpp)
+target_include_directories(arp_script_interpreter PUBLIC src)
+target_link_libraries(arp_script_interpreter PUBLIC
+    arp_core arp_reflection arp_script_runtime arp_script_ir
+    arp_script_frontend)
 
-add_library(arp_scriptvm_editor_runtime STATIC
-    src/scriptvm/editor/editor_hot_update.cpp
-    $<TARGET_OBJECTS:arp_scriptvm_runtime>
-    $<TARGET_OBJECTS:arp_scriptvm_ir>
-    $<TARGET_OBJECTS:arp_scriptvm_frontend>
-    $<TARGET_OBJECTS:arp_scriptvm_interpreter>)
-target_include_directories(arp_scriptvm_editor_runtime PUBLIC src)
-target_link_libraries(arp_scriptvm_editor_runtime PUBLIC
-    arp_core arp_reflection arp_scriptvm_plugin_build arp_fkyaml_headers)
+add_library(arp_script_editor_runtime STATIC
+    src/script/editor/editor_hot_update.cpp
+    $<TARGET_OBJECTS:arp_script_runtime>
+    $<TARGET_OBJECTS:arp_script_ir>
+    $<TARGET_OBJECTS:arp_script_frontend>
+    $<TARGET_OBJECTS:arp_script_interpreter>)
+target_include_directories(arp_script_editor_runtime PUBLIC src)
+target_link_libraries(arp_script_editor_runtime PUBLIC
+    arp_core arp_reflection arp_script_plugin_build arp_fkyaml_headers)
 
-add_library(arp_scriptvm_aot_tooling OBJECT
-    src/scriptvm/aot/aot_codegen_v5.cpp
-    src/scriptvm/aot/aot_manifest_runtime.cpp
-    src/scriptvm/aot/aot_package.cpp)
-target_include_directories(arp_scriptvm_aot_tooling PUBLIC src)
-target_link_libraries(arp_scriptvm_aot_tooling PUBLIC
-    arp_scriptvm_plugin_build
-    arp_core arp_reflection arp_scriptvm_direct_native_runtime
-    arp_scriptvm_ir arp_scriptvm_frontend arp_fkyaml_headers)
+add_library(arp_script_aot_tooling OBJECT
+    src/script/aot/aot_codegen_v5.cpp
+    src/script/aot/aot_manifest_runtime.cpp
+    src/script/aot/aot_package.cpp)
+target_include_directories(arp_script_aot_tooling PUBLIC src)
+target_link_libraries(arp_script_aot_tooling PUBLIC
+    arp_script_plugin_build
+    arp_core arp_reflection arp_script_direct_native_runtime
+    arp_script_ir arp_script_frontend arp_fkyaml_headers)
 
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
     add_executable(arp_script_aotc tools/script_aotc/main.cpp)
     target_include_directories(arp_script_aotc PRIVATE src 3rd/fkYAML/include)
     target_link_libraries(arp_script_aotc PRIVATE
-        arp_scriptvm_runtime
-        arp_scriptvm_ir
-        arp_scriptvm_frontend
-        arp_scriptvm_aot_tooling
+        arp_script_runtime
+        arp_script_ir
+        arp_script_frontend
+        arp_script_aot_tooling
         arp_core
         arp_reflection
         arp_fkyaml_headers)
@@ -200,9 +200,9 @@ function(arp_add_script_aot_package)
         VERBATIM)
     if(NOT AOT_EXTERNAL_RUNTIME)
         target_link_libraries(${AOT_TARGET} PRIVATE
-            arp_scriptvm_direct_native_runtime
-            arp_scriptvm_semantic_runtime_core_aot
-            arp_scriptvm_semantic_runtime_aot_only
-            arp_scriptvm_semantic_runtime_core_aot)
+            arp_script_direct_native_runtime
+            arp_script_semantic_runtime_core_aot
+            arp_script_semantic_runtime_aot_only
+            arp_script_semantic_runtime_core_aot)
     endif()
 endfunction()

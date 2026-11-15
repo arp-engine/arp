@@ -2,7 +2,8 @@
 
 #include "rhi/backends/vulkan/vulkan_native_commands.h"
 #include "rhi/backends/vulkan/vulkan_texture_descriptor.h"
-#include "rhi/frontend/heap_placement_contract.h"
+#include "rhi/frontend/memory/allocation_lifetime.h"
+#include "rhi/frontend/memory/heap_placement_contract.h"
 
 #include <algorithm>
 #include <new>
@@ -145,8 +146,7 @@ public:
         bindImage = reinterpret_cast<PFN_vkBindImageMemory>(
             runtime_->getDeviceProcAddr("vkBindImageMemory"));
         imageProperties = reinterpret_cast<PFN_vkGetPhysicalDeviceImageFormatProperties>(
-            runtime_->getInstanceProcAddr()(
-                runtime_->instance(), "vkGetPhysicalDeviceImageFormatProperties"));
+            runtime_->getInstanceProcAddr("vkGetPhysicalDeviceImageFormatProperties"));
         if (!allocateMemory || !freeMemory || !createImage || !destroyImage || !requirements2
             || !bindImage || !imageProperties) {
             setupDiagnostic_ = "RHI-VULKAN-HEAP-ENTRYPOINT-UNAVAILABLE";

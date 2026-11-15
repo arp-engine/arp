@@ -14,7 +14,7 @@ struct GameRunTestAccess {
     {
         const auto before = game.liveCounts();
         const auto physics = game.physics().telemetry();
-        checked(game, game.call("test_pickup", {scriptvm::makeFloat(2), scriptvm::makeFloat(3)}));
+        checked(game, game.call("test_pickup", {script::makeFloat(2), script::makeFloat(3)}));
         const auto id = game.result_.cast<int>();
         auto* object = game.scene_->findObject(scene::GameObjectId::fromValue(id));
         assert(object && object->childIds().size() == 1);
@@ -30,7 +30,7 @@ struct GameRunTestAccess {
         const auto scale = visual->world_transform().scale;
         assert(std::abs(scale.x - .7f) < .00001f && std::abs(scale.y - .7f) < .00001f);
         assert(game.physics().telemetry().bodies == physics.bodies + 1);
-        checked(game, game.call("test_remove_pickup", {scriptvm::makeInt(id)}));
+        checked(game, game.call("test_remove_pickup", {script::makeInt(id)}));
         checked(game, game.update({}, 0));
         assert(game.liveCounts() == before);
         assert(game.physics().telemetry().bodies == physics.bodies
@@ -54,10 +54,10 @@ struct GameRunTestAccess {
     {
         checked(game,
             game.call("spawn_enemy",
-                {scriptvm::makeInt(0),
-                    scriptvm::makeBool(false),
-                    scriptvm::makeFloat(position.x),
-                    scriptvm::makeFloat(position.y)}));
+                {script::makeInt(0),
+                    script::makeBool(false),
+                    script::makeFloat(position.x),
+                    script::makeFloat(position.y)}));
         int id = game.result_.cast<int>();
         assert(id >= 0);
         return {id};
@@ -65,25 +65,24 @@ struct GameRunTestAccess {
 
     static float health(GameRun& game, Handle enemy)
     {
-        checked(game, game.call("test_enemy_health", {scriptvm::makeInt(enemy.ticket)}));
+        checked(game, game.call("test_enemy_health", {script::makeInt(enemy.ticket)}));
         return game.result_.cast<double>();
     }
 
     static Handle bolt(GameRun& game, std::uint32_t pierces, std::uint32_t bounces)
     {
-        checked(
-            game, game.call("test_bolt", {scriptvm::makeInt(pierces), scriptvm::makeInt(bounces)}));
+        checked(game, game.call("test_bolt", {script::makeInt(pierces), script::makeInt(bounces)}));
         return {game.result_.cast<int>()};
     }
 
     static bool advanceBolts(GameRun& game, float dt)
     {
-        return game.call("update_projectiles", {scriptvm::makeFloat(dt)}) && game.refresh();
+        return game.call("update_projectiles", {script::makeFloat(dt)}) && game.refresh();
     }
 
     static bool fire(GameRun& game, std::uint32_t kind)
     {
-        return game.call("fire", {scriptvm::makeInt(kind)}) && game.refresh();
+        return game.call("fire", {script::makeInt(kind)}) && game.refresh();
     }
 
     static bool distinctTargets(GameRun& game)
@@ -94,13 +93,13 @@ struct GameRunTestAccess {
 
     static std::uint32_t hits(GameRun& game, Handle bolt)
     {
-        checked(game, game.call("test_hits", {scriptvm::makeInt(bolt.ticket)}));
+        checked(game, game.call("test_hits", {script::makeInt(bolt.ticket)}));
         return game.result_.cast<int>();
     }
 
     static void removeEnemy(GameRun& game, Handle h)
     {
-        checked(game, game.call("test_remove_enemy", {scriptvm::makeInt(h.ticket)}));
+        checked(game, game.call("test_remove_enemy", {script::makeInt(h.ticket)}));
     }
 
     static void diagnoseEnemy(GameRun& game, Handle h)

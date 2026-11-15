@@ -1,6 +1,6 @@
 #pragma once
-#include "rhi/frontend/completed_color_texture_view.h"
-#include "rhi/gpu_bindless.h"
+#include "rhi/frontend/model/bindless_types.h"
+#include "rhi/frontend/model/completed_color_texture_view.h"
 
 namespace arp::rhi::semantics {
 // OrdinaryColorDomain/1 describes scalar read-only ordinary color declarations.
@@ -73,6 +73,12 @@ public:
 
     static constexpr Decision lowering(Backend backend, std::uint32_t version = 1u) noexcept
     {
+        if (backend == Backend::WebGPU) {
+            Decision unavailable{};
+            unavailable.diagnostic = "RHI-WEBGPU-BINDLESS-UNSUPPORTED";
+            return unavailable;
+        }
+
         if (version != 1u)
             return {false, false, false, "RHI-BINDLESS-ORDINARY-COLOR-VERSION"};
         switch (backend) {
@@ -82,10 +88,10 @@ public:
             return {true, false, true, nullptr};
         case Backend::Metal:
             return {true, false, true, nullptr};
-        case Backend::WebGPU:
-            return {true, false, false, "RHI-WEBGPU-BINDLESS-ORDINARY-COLOR-CLOSURE-UNAVAILABLE"};
         case Backend::WebGL:
             return {false, false, false, "RHI-WEBGL1-BINDLESS-ORDINARY-COLOR-UNSUPPORTED"};
+        case Backend::WebGPU:
+            break;
         }
         return {};
     }

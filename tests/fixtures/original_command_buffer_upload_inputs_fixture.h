@@ -2,8 +2,8 @@
 #include "cpu_quota_factory_fixture.h"
 #include "original_command_stream_program_fixture.h"
 #include "original_command_upload_stream_builder_fixture.h"
-#include "rhi/frontend/command_state.h"
-#include "rhi/frontend/command_usage.h"
+#include "rhi/frontend/command/command_state.h"
+#include "rhi/frontend/command/command_usage.h"
 #include "rhi/gpu_device.h"
 
 #include <cassert>
@@ -194,11 +194,11 @@ public:
         rhi::BufferDesc physical;
         physical.sizeBytes = 8u;
         physical.usage = rhi::ResourceUsage::CopySrc;
-        auto sourceObject = device.createBuffer(physical);
+        auto sourceObject = device.createBuffer(physical).takeValue();
         assert(sourceObject);
         const auto* rawSource = sourceObject.get();
         physical.usage = rhi::ResourceUsage::CopyDst;
-        auto destinationObject = device.createBuffer(physical);
+        auto destinationObject = device.createBuffer(physical).takeValue();
         assert(destinationObject);
         const auto* rawDestination = destinationObject.get();
         auto source = rhi::OriginalCommandBufferLease::prepareOriginal(

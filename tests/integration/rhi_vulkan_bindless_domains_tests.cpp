@@ -1,5 +1,5 @@
 #include "rhi/backends/vulkan/vulkan_bindless.h"
-#include "rhi/frontend/bindless_shader_package.h"
+#include "rhi/frontend/bindless/bindless_shader_package.h"
 #include "rhi/semantics/native_backend_capabilities.h"
 #include "tests/fixtures/original_bindless_root_source_fixture.h"
 #include "tests/fixtures/renderdoc_capture.h"
@@ -134,7 +134,7 @@ int main(int argc, char** argv)
         desc.capabilityContract = semantics::nativeBackendCapabilityContract(Backend::Vulkan);
         desc.requireNativeResourceAllocation = true;
         desc.memoryBudgetBytes = 64u * 1024u * 1024u;
-        auto device = rhi_vulkan::createVulkanRhiDevice(desc);
+        auto device = rhi_vulkan::createVulkanRhiDevice(desc).takeValue();
         assert(device);
         fixture.nativeStagingCeiling = desc.memoryBudgetBytes;
         fixture.dispatchX = 2u;

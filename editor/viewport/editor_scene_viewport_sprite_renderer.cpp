@@ -104,7 +104,7 @@ bool EditorSceneViewportSpriteRenderer::create(rhi::GpuDevice& device,
         diagnostics = "ARP-EDITOR-VIEWPORT-SPRITE-RENDERER-BUDGET-INVALID";
         return false;
     }
-    const auto capabilities = device.capabilities();
+    const auto& capabilities = device.capabilities();
     if (capabilities.backend != device.backend() || device.backend() != rhi::Backend::Vulkan
         || !capabilities.core.graphics) {
         diagnostics = "ARP-EDITOR-VIEWPORT-SPRITE-BACKEND-EXECUTION-UNAVAILABLE";
@@ -123,7 +123,9 @@ bool EditorSceneViewportSpriteRenderer::create(rhi::GpuDevice& device,
         return false;
     EditorSceneViewportDevicePipelineResources candidate;
     candidate.package = std::move(package);
-    candidate.layout = device.createPipelineLayout(layoutDesc);
+    auto objectCreation0 = device.createPipelineLayout(layoutDesc);
+    candidate.layout = (objectCreation0 ? std::move(objectCreation0).takeValue()
+                                        : decltype(std::move(objectCreation0).takeValue()){});
     if (!candidate.layout) {
         diagnostics = "ARP-EDITOR-VIEWPORT-SPRITE-PIPELINE-LAYOUT-CREATE-FAILED";
         return false;
@@ -135,7 +137,9 @@ bool EditorSceneViewportSpriteRenderer::create(rhi::GpuDevice& device,
         diagnostics = validation.diagnostics;
         return false;
     }
-    candidate.pipeline = device.createRenderPipeline(pipelineDesc);
+    auto objectCreation1 = device.createRenderPipeline(pipelineDesc);
+    candidate.pipeline = (objectCreation1 ? std::move(objectCreation1).takeValue()
+                                          : decltype(std::move(objectCreation1).takeValue()){});
     if (!candidate.pipeline) {
         diagnostics = "ARP-EDITOR-VIEWPORT-SPRITE-PIPELINE-CREATE-FAILED";
         return false;
@@ -162,7 +166,12 @@ bool EditorSceneViewportSpriteRenderer::createStorage(rhi::GpuDevice& device,
     samplerDesc.addressW = rhi::SamplerAddressMode::ClampToEdge;
     samplerDesc.compareOp = rhi::CompareOp::Never;
     samplerDesc.mipFilter = rhi::SamplerMipFilter::None;
-    auto sampler = device.createSampler(samplerDesc);
+    auto samplerCreation = device.createSampler(samplerDesc);
+    if (!samplerCreation) {
+        diagnostics = samplerCreation.status().diagnosticId();
+        return false;
+    }
+    auto sampler = std::move(samplerCreation).takeValue();
     if (!sampler) {
         diagnostics = "ARP-EDITOR-VIEWPORT-SPRITE-SAMPLER-CREATE-FAILED";
         return false;
@@ -173,26 +182,30 @@ bool EditorSceneViewportSpriteRenderer::createStorage(rhi::GpuDevice& device,
         diagnostics = "ARP-EDITOR-VIEWPORT-SPRITE-INSTANCE-BUFFER-BUDGET-EXCEEDED";
         return false;
     }
-    auto instances = device.createBuffer({"EditorViewportSpriteInstances",
+    auto bufferCreation0 = device.createBuffer({"EditorViewportSpriteInstances",
         instanceBytes,
         rhi::ResourceUsage::VertexBuffer | rhi::ResourceUsage::CopyDst,
         rhi::MemoryUsage::CpuToGpu,
         rhi::ResourceState::ShaderRead});
+    auto instances = (bufferCreation0 ? std::move(bufferCreation0).takeValue()
+                                      : decltype(std::move(bufferCreation0).takeValue()){});
     if (!instances) {
         diagnostics = "ARP-EDITOR-VIEWPORT-SPRITE-INSTANCE-BUFFER-CREATE-FAILED";
         return false;
     }
-    auto corners = device.createBuffer({"EditorSpriteCorners",
+    auto bufferCreation1 = device.createBuffer({"EditorSpriteCorners",
         sizeof(core::QuadTriangleTopology::corners),
         rhi::ResourceUsage::VertexBuffer | rhi::ResourceUsage::CopyDst,
         rhi::MemoryUsage::CpuToGpu,
         rhi::ResourceState::ShaderRead});
+    auto corners = (bufferCreation1 ? std::move(bufferCreation1).takeValue()
+                                    : decltype(std::move(bufferCreation1).takeValue()){});
     if (!corners
         || !device
             .writeBuffer(*corners,
                 core::QuadTriangleTopology::corners.data(),
                 sizeof(core::QuadTriangleTopology::corners))
-            .success) {
+            .ok()) {
         diagnostics = "EDITOR-VIEWPORT-SPRITE-CORNERS";
         return false;
     }
@@ -245,12 +258,14 @@ bool EditorSceneViewportSpriteRenderer::prepare(
             image.srgb ? rhi::TextureFormat::Rgba8UnormSrgb : rhi::TextureFormat::Rgba8Unorm;
         AtlasOwner owner;
         owner.source = batch.atlas;
-        owner.texture = device_->createTexture({batch.atlas.id(),
+        auto textureCreation0 = device_->createTexture({batch.atlas.id(),
             {image.width, image.height, 1u},
             format,
             rhi::TextureUsage::Sampled | rhi::TextureUsage::CopyDst,
             rhi::MemoryUsage::GpuOnly,
             execution_ ? rhi::ResourceState::ShaderRead : rhi::ResourceState::Undefined});
+        owner.texture = (textureCreation0 ? std::move(textureCreation0).takeValue()
+                                          : decltype(std::move(textureCreation0).takeValue()){});
         if (!owner.texture) {
             diagnostics = "ARP-EDITOR-VIEWPORT-SPRITE-ATLAS-TEXTURE-CREATE-FAILED";
             return false;
@@ -263,7 +278,9 @@ bool EditorSceneViewportSpriteRenderer::prepare(
             upload.bytesPerRow = packed.bytesPerRow;
             upload.bytes = packed.pixels;
             const auto result = execution_->uploadTexture(*owner.texture, upload);
-            uploaded = {result.success, result.diagnostics};
+            uploaded = {result.ok(),
+                core::pmr::String(
+                    result.status().diagnosticIdView(), &core::defaultCpuMemoryResource())};
         } else {
             uploaded = renderer::uploadTextureRgba8(*device_,
                 *owner.texture,
@@ -277,12 +294,17 @@ bool EditorSceneViewportSpriteRenderer::prepare(
             diagnostics = uploaded.diagnostics;
             return false;
         }
-        owner.view = device_->createTextureView(*owner.texture,
+        auto textureCreation1 = device_->createTextureView(*owner.texture,
             {batch.atlas.id(),
                 format,
                 rhi::TextureUsage::Sampled,
                 rhi::TextureViewDimension::Texture2D});
-        owner.arena = device_->createDescriptorArena({"EditorViewportSpriteAtlasArena", 1u, 2u});
+        owner.view = (textureCreation1 ? std::move(textureCreation1).takeValue()
+                                       : decltype(std::move(textureCreation1).takeValue()){});
+        auto objectCreation2 =
+            device_->createDescriptorArena({"EditorViewportSpriteAtlasArena", 1u, 2u});
+        owner.arena = (objectCreation2 ? std::move(objectCreation2).takeValue()
+                                       : decltype(std::move(objectCreation2).takeValue()){});
         if (!owner.view || !owner.arena) {
             diagnostics = "ARP-EDITOR-VIEWPORT-SPRITE-ATLAS-DESCRIPTOR-CREATE-FAILED";
             return false;
@@ -292,8 +314,10 @@ bool EditorSceneViewportSpriteRenderer::prepare(
             diagnostics = "ARP-EDITOR-VIEWPORT-SPRITE-ATLAS-LAYOUT-INVALID";
             return false;
         }
-        owner.set = owner.arena->allocateDescriptorSet(
+        auto descriptorCreation0 = owner.arena->allocateDescriptorSet(
             {"EditorViewportSpriteAtlasSet", layoutDesc.descriptorLayouts.front()});
+        owner.set = (descriptorCreation0 ? std::move(descriptorCreation0).takeValue()
+                                         : decltype(std::move(descriptorCreation0).takeValue()){});
         if (!owner.set) {
             diagnostics = "ARP-EDITOR-VIEWPORT-SPRITE-ATLAS-SET-ALLOCATE-FAILED";
             return false;
@@ -335,9 +359,9 @@ bool EditorSceneViewportSpriteRenderer::createOrdered(rhi::GpuDevice& device,
         diagnostics = id;
         return false;
     }
-    const char* diagnostic = nullptr;
-    if (!execution->pipelineDefinition(*pipeline, diagnostic)) {
-        diagnostics = diagnostic ? diagnostic : "EDITOR-SPRITE-ORDERED-PIPELINE";
+    const auto definition = execution->pipelineDefinition(*pipeline);
+    if (!definition) {
+        diagnostics = definition.status().diagnosticId();
         return false;
     }
     if (!createStorage(device, resources, maxInstances, maxAtlases, maxUploadBytes, diagnostics))
@@ -368,8 +392,8 @@ bool EditorSceneViewportSpriteRenderer::addPass(render_graph::FrameGraph& graph,
     }
     const auto uploaded = device_->writeBuffer(
         *instances_, projected.data(), projected.size() * sizeof(projected[0]));
-    if (!uploaded.success) {
-        diagnostics = uploaded.diagnostics;
+    if (!uploaded.ok()) {
+        diagnostics = uploaded.diagnosticId();
         return false;
     }
 
@@ -409,26 +433,22 @@ bool EditorSceneViewportSpriteRenderer::addPass(render_graph::FrameGraph& graph,
     pass.executeRenderPass(
         [owner, batches = std::move(batches), extent](render_graph::RenderPassContext& context) {
             auto& encoder = context.renderPass();
-            core::requireSuccessfulResult(
-                encoder.setPipeline(*owner->orderedPipeline_), "EDITOR-SPRITE-PIPELINE");
-            core::requireSuccessfulResult(
-                encoder.setViewport({0, 0, float(extent.width), float(extent.height), 0, 1}),
-                "EDITOR-SPRITE-VIEWPORT");
-            core::requireSuccessfulResult(
-                encoder.setScissor({0, 0, extent.width, extent.height}), "EDITOR-SPRITE-SCISSOR");
-            core::requireSuccessfulResult(
-                encoder.bindVertexBuffer(1, *owner->corners_), "EDITOR-SPRITE-CORNERS");
+            (encoder.setPipeline(*owner->orderedPipeline_)).status().requireSuccess();
+            (encoder.setViewport({0, 0, float(extent.width), float(extent.height), 0, 1}))
+                .status()
+                .requireSuccess();
+            (encoder.setScissor({0, 0, extent.width, extent.height})).status().requireSuccess();
+            (encoder.bindVertexBuffer(1, *owner->corners_)).status().requireSuccess();
             for (const auto& batch : batches) {
-                core::requireSuccessfulResult(
-                    encoder.bindDescriptorSet(0, *batch.set), "EDITOR-SPRITE-ATLAS");
-                core::requireSuccessfulResult(
-                    encoder.bindVertexBuffer(0,
-                        *owner->instances_,
-                        std::uint64_t(batch.first) * sizeof(scene2d::SpriteInstance)),
-                    "EDITOR-SPRITE-INSTANCES");
-                core::requireSuccessfulResult(
-                    encoder.draw(core::QuadTriangleTopology::vertexCount, batch.count, 0, 0),
-                    "EDITOR-SPRITE-DRAW");
+                (encoder.bindDescriptorSet(0, *batch.set)).status().requireSuccess();
+                (encoder.bindVertexBuffer(0,
+                     *owner->instances_,
+                     std::uint64_t(batch.first) * sizeof(scene2d::SpriteInstance)))
+                    .status()
+                    .requireSuccess();
+                (encoder.draw(core::QuadTriangleTopology::vertexCount, batch.count, 0, 0))
+                    .status()
+                    .requireSuccess();
             }
         });
     return true;
@@ -449,23 +469,44 @@ EditorSceneViewportDrawExecutionResult EditorSceneViewportSpriteRenderer::record
     const auto uploadBytes = projectedInstances.size() * sizeof(scene2d::SpriteInstance);
     if (uploadBytes > maxUploadBytes_)
         return {{}, "ARP-EDITOR-VIEWPORT-SPRITE-UPLOAD-BUDGET-EXCEEDED", 0u};
+    // Two transitions, begin/end, pipeline/viewport/scissor/corners and final
+    // sampling; each batch binds atlas and instances, then draws.
+    constexpr std::uint32_t fixedCommands = 9u;
+    constexpr std::uint32_t commandsPerBatch = 3u;
+    if (plan.batches().size() > (UINT32_MAX - fixedCommands) / commandsPerBatch)
+        return {{}, "ARP-EDITOR-VIEWPORT-SPRITE-RECORDING-BUDGET-RANGE", 0u};
+    const auto batches = static_cast<std::uint32_t>(plan.batches().size());
+    rhi::CommandEncoderDesc recording{"EditorSceneViewportSprite"};
+    recording.maxVertexBufferSlots = 2u; // Instances at zero, corners at one.
+    recording.maxRecordedCommandCount = fixedCommands + commandsPerBatch * batches;
+    recording.maxDescriptorStorageBytes = 0u;
+    // Color/depth/pipeline/corners/instances and atlas view/parent/sampler.
+    if (device_->capabilities().explicitFeatures.ordinaryResourceOwnerReservation)
+        recording.maxResourceOwners = 5u + 3u * batches;
     const auto write = device_->writeBuffer(*instances_, projectedInstances.data(), uploadBytes);
-    if (!write.success)
-        return {{}, write.diagnostics, 0u};
-    auto encoder = device_->createCommandEncoder({"EditorSceneViewportSprite"});
-    if (!encoder)
-        return {{}, "ARP-EDITOR-VIEWPORT-SPRITE-ENCODER-CREATE-FAILED", 0u};
+    if (!write.ok())
+        return {{}, write.diagnosticId(), 0u};
+    auto objectCreation3 = device_->createCommandEncoder(recording);
+    if (!objectCreation3)
+        return {{}, objectCreation3.status().diagnosticId(), 0u};
+    auto encoder = std::move(objectCreation3).takeValue();
     if (colorTarget.state() != rhi::ResourceState::ColorAttachment) {
         const auto transition = encoder->transition(
             colorTarget, colorTarget.state(), rhi::ResourceState::ColorAttachment);
-        if (!transition.success)
-            return {{}, transition.diagnostics, 0u};
+        if (!transition.ok())
+            return {{},
+                arp::core::pmr::String(
+                    transition.status().diagnosticIdView(), &arp::core::defaultCpuMemoryResource()),
+                0u};
     }
     if (depthTarget.state() != rhi::ResourceState::DepthAttachment) {
         const auto transition = encoder->transition(
             depthTarget, depthTarget.state(), rhi::ResourceState::DepthAttachment);
-        if (!transition.success)
-            return {{}, transition.diagnostics, 0u};
+        if (!transition.ok())
+            return {{},
+                arp::core::pmr::String(
+                    transition.status().diagnosticIdView(), &arp::core::defaultCpuMemoryResource()),
+                0u};
     }
     rhi::RenderPassDesc passDesc;
     passDesc.label = "EditorSceneViewportSprite";
@@ -489,57 +530,70 @@ EditorSceneViewportDrawExecutionResult EditorSceneViewportSpriteRenderer::record
         false};
     auto pass = encoder->beginRenderPass(passDesc);
     if (!pass)
-        return {{}, encoder->lastValidation().diagnostics, 0u};
-    auto status = pass->setPipeline(*pipeline_.pipeline);
-    if (status.success)
-        status = pass->setViewport({static_cast<float>(viewport.x),
+        return {{},
+            arp::core::pmr::String(
+                pass.status().diagnosticIdView(), &arp::core::defaultCpuMemoryResource()),
+            0u};
+    auto status = pass.value()->setPipeline(*pipeline_.pipeline);
+    if (status.ok())
+        status = pass.value()->setViewport({static_cast<float>(viewport.x),
             static_cast<float>(viewport.y),
             static_cast<float>(viewport.width),
             static_cast<float>(viewport.height),
             0.0f,
             1.0f});
-    if (status.success)
-        status = pass->setScissor({static_cast<std::int32_t>(viewport.x),
+    if (status.ok())
+        status = pass.value()->setScissor({static_cast<std::int32_t>(viewport.x),
             static_cast<std::int32_t>(viewport.y),
             viewport.width,
             viewport.height});
-    if (status.success)
-        status = pass->bindVertexBuffer(1u, *corners_);
+    if (status.ok())
+        status = pass.value()->bindVertexBuffer(1u, *corners_);
     std::uint32_t drawCount = 0u;
     for (const auto& batch : plan.batches()) {
         const auto atlas = std::find_if(atlases_.begin(), atlases_.end(), [&](const auto& owner) {
             return owner.source.get() == batch.atlas.get();
         });
-        if (!status.success || atlas == atlases_.end()) {
-            if (status.success)
-                status = {false, "ARP-EDITOR-VIEWPORT-SPRITE-ATLAS-OWNER-MISSING"};
+        if (!status.ok() || atlas == atlases_.end()) {
+            if (status.ok())
+                status = rhi::CommandValidationResult::failure(
+                    "ARP-EDITOR-VIEWPORT-SPRITE-ATLAS-OWNER-MISSING");
             break;
         }
-        status = pass->bindDescriptorSet(0u, *atlas->set);
-        if (status.success)
-            status = pass->bindVertexBuffer(0u,
+        status = pass.value()->bindDescriptorSet(0u, *atlas->set);
+        if (status.ok())
+            status = pass.value()->bindVertexBuffer(0u,
                 *instances_,
                 static_cast<std::uint64_t>(batch.first) * sizeof(scene2d::SpriteInstance));
-        if (status.success)
-            status = pass->draw(6u, batch.count, 0u, 0u);
-        if (status.success)
+        if (status.ok())
+            status = pass.value()->draw(6u, batch.count, 0u, 0u);
+        if (status.ok())
             ++drawCount;
     }
-    const auto ended = pass->end();
-    if (!status.success)
-        return {{}, status.diagnostics, 0u};
-    if (!ended.success)
-        return {{}, ended.diagnostics, 0u};
+    const auto ended = pass.value()->end();
+    if (!status.ok())
+        return {{},
+            arp::core::pmr::String(
+                status.status().diagnosticIdView(), &arp::core::defaultCpuMemoryResource()),
+            0u};
+    if (!ended.ok())
+        return {{},
+            arp::core::pmr::String(
+                ended.status().diagnosticIdView(), &arp::core::defaultCpuMemoryResource()),
+            0u};
     if (colorTarget.state() != rhi::ResourceState::ShaderRead) {
         const auto transition =
             encoder->transition(colorTarget, colorTarget.state(), rhi::ResourceState::ShaderRead);
-        if (!transition.success)
-            return {{}, transition.diagnostics, 0u};
+        if (!transition.ok())
+            return {{},
+                arp::core::pmr::String(
+                    transition.status().diagnosticIdView(), &arp::core::defaultCpuMemoryResource()),
+                0u};
     }
     auto commands = encoder->finish();
     if (!commands)
-        return {{}, "ARP-EDITOR-VIEWPORT-SPRITE-COMMAND-FINISH-FAILED", 0u};
-    return {std::move(commands), {}, drawCount};
+        return {{}, commands.status().diagnosticId(), 0u};
+    return {std::move(commands).takeValue(), {}, drawCount};
 }
 
 bool EditorSceneViewportSpriteRenderer::beforeResourceUnload(resource::NameView id) noexcept

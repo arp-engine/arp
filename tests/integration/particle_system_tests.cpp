@@ -1,7 +1,7 @@
 #include "3d/camera_parameters.h"
 #include "renderer/particles/particle_draw_plan.h"
 #include "renderer/particles/particle_system.h"
-#include "renderer/scene/scene.h"
+#include "renderer/scene/scene_constants.h"
 
 #include <cassert>
 #include <cstdint>
@@ -415,7 +415,8 @@ void build_particle_draw_plan_set_groups_by_visual_family()
 {
     arp::core::Camera camera;
     camera.setPerspective(60.0f, 16.0f / 9.0f, 0.1f, 1000.0f);
-    const auto scene = arp::renderer::SceneConstants::fromCamera(camera);
+    const auto scene = arp::renderer::SceneConstants::fromCameraValues(
+        camera.position, camera.nearPlane, camera.farPlane);
 
     std::pmr::vector<arp::renderer::ParticleInstance> particles;
     arp::renderer::ParticleInstance alphaParticle;
@@ -462,7 +463,8 @@ void particle_draw_plan_push_constants_preserve_lightning_family()
 {
     arp::core::Camera camera;
     camera.setPerspective(60.0f, 16.0f / 9.0f, 0.1f, 1000.0f);
-    const auto scene = arp::renderer::SceneConstants::fromCamera(camera);
+    const auto scene = arp::renderer::SceneConstants::fromCameraValues(
+        camera.position, camera.nearPlane, camera.farPlane);
 
     std::pmr::vector<arp::renderer::ParticleInstance> particles;
     arp::renderer::ParticleInstance lightning;
@@ -492,7 +494,8 @@ void particle_draw_plan_push_constants_preserve_storm_cloud_family()
 {
     arp::core::Camera camera;
     camera.setPerspective(60.0f, 16.0f / 9.0f, 0.1f, 1000.0f);
-    const auto scene = arp::renderer::SceneConstants::fromCamera(camera);
+    const auto scene = arp::renderer::SceneConstants::fromCameraValues(
+        camera.position, camera.nearPlane, camera.farPlane);
 
     std::pmr::vector<arp::renderer::ParticleInstance> particles;
     arp::renderer::ParticleInstance cloud;
@@ -515,6 +518,55 @@ void particle_draw_plan_push_constants_preserve_storm_cloud_family()
     assert(legacyPlan.visualFamily == arp::renderer::ParticleVisualFamily::StormCloud);
     assert(legacyPlan.pushConstants.visualFamily
         == static_cast<std::uint32_t>(arp::renderer::ParticleVisualFamily::StormCloud));
+}
+
+// Migrated from the unregistered RHI particle test: these are CPU draw-plan
+// rules and belong with the particle system, not a duplicate shader fixture.
+void particle_draw_plan_geometry_sort_and_budget()
+{
+    using namespace arp;
+    core::Camera camera;
+    camera.setPerspective(60.0f, 16.0f / 9.0f, 0.1f, 100.0f);
+    auto scene = renderer::SceneConstants::fromCameraValues(
+        camera.position, camera.nearPlane, camera.farPlane);
+    scene.cameraPosition[0] = scene.cameraPosition[1] = 0.0f;
+    scene.cameraPosition[2] = -10.0f;
+    core::pmr::Vector<renderer::ParticleInstance> particles;
+    renderer::ParticleInstance near;
+    near.position = {1.0f, 2.0f, 3.0f};
+    near.color = {1.0f, 1.0f, 1.0f, 1.0f};
+    near.size = 1.0f;
+    near.lifetimeSeconds = 2.0f;
+    particles.push_back(near);
+    auto far = near;
+    far.position = {-1.0f, 0.0f, 5.0f};
+    particles.push_back(far);
+    const auto plan = renderer::buildParticleDrawPlan(particles, scene, 2u, true);
+    assert(plan.success && plan.diagnostics.empty());
+    assert(plan.vertices.size() == 12u && plan.commands.size() == 1u);
+    assert(plan.vertices[0].worldPosition[0] == -1.0f);
+    assert(plan.vertices[0].worldPosition[1] == 0.0f);
+    assert(plan.vertices[0].worldPosition[2] == 5.0f);
+    assert(plan.vertices[0].corner[0] == -1.0f && plan.vertices[0].corner[1] == -1.0f);
+    assert(plan.vertices[0].color[3] == 1.0f && plan.vertices[0].size == 1.0f);
+    assert(plan.vertices[6].worldPosition[0] == 1.0f);
+    assert(plan.vertices[6].worldPosition[1] == 2.0f);
+    assert(plan.vertices[6].worldPosition[2] == 3.0f);
+    assert(plan.commands[0].vertexCount == 12u && plan.commands[0].instanceCount == 1u);
+    assert(plan.pushConstantSizeBytes() == sizeof(renderer::ParticlePushConstants));
+    for (std::size_t i = 0u; i < 16u; ++i)
+        assert(plan.pushConstants.viewProjection[i] == scene.viewProjection[i]);
+    const auto repeated = renderer::buildParticleDrawPlan(particles, scene, 2u, true);
+    assert(repeated.success && repeated.vertices.size() == plan.vertices.size());
+    for (std::size_t i = 0u; i < plan.vertices.size(); ++i)
+        for (std::size_t axis = 0u; axis < 3u; ++axis)
+            assert(
+                repeated.vertices[i].worldPosition[axis] == plan.vertices[i].worldPosition[axis]);
+    const auto exceeded = renderer::buildParticleDrawPlan(particles, scene, 1u, true);
+    assert(!exceeded.success && exceeded.diagnostics.find("budget") != core::pmr::String::npos);
+    particles.clear();
+    const auto empty = renderer::buildParticleDrawPlan(particles, scene, 2u, true);
+    assert(!empty.success && !empty.diagnostics.empty());
 }
 
 } // namespace
@@ -543,5 +595,6 @@ int main()
     particle_draw_plan_push_constants_preserve_lightning_family();
     particle_draw_plan_push_constants_preserve_storm_cloud_family();
     radial_burst_zero_speed_rejected_by_emitter_contract();
+    particle_draw_plan_geometry_sort_and_budget();
     return 0;
 }

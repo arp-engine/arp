@@ -1,24 +1,43 @@
+#include "3d/fog_render_capture.h"
 #include "3d/scene_3d.h"
 #include "core/math/matrix_validation.h"
 #include "reflection/reflection.h"
 #include "reflection/serialization.h"
 #include "renderer/render_graph/compiled_frame_graph.h"
+#include "renderer/scene/render_scene.h"
 #include "renderer/temporal/jitter.h"
 #include "renderer/volumetric_fog/volumetric_fog_feature.h"
+#include "renderer/world/proxy_render_runtime.h"
 #include "rhi/backends/null/null_backend.h"
 #include "rhi/semantics/render_target_coordinates.h"
-#include "scriptvm/runtime/module_registration.h"
+#include "script/runtime/module_registration.h"
+#include "tests/fixtures/capability_override_device.h"
 
 #include <cassert>
 #include <iostream>
 #include <limits>
+#include <string_view>
 
 namespace arp::reflection::generated {
-bool register_fog_contract_reflection(arp::scriptvm::ModuleRegistration*);
+bool register_fog_contract_reflection(arp::script::ModuleRegistration*);
 }
 
 using namespace arp;
 using namespace renderer::fog;
+
+core::SharedPtr<const renderer::RenderFogResource> captureFog(
+    const scene3d::Scene3DRenderQueue& scene)
+{
+    constexpr std::size_t bytes = 64u * 1024u;
+    renderer::FogResourceCaptureDesc desc{
+        1, 64, bytes, core::makeShared<core::CpuMemoryQuota>(bytes)};
+    core::SharedPtr<const renderer::RenderFogResource> resource;
+    const auto* diagnostic = scene3d::FogRenderCapture::capture(scene, desc, resource);
+    if (diagnostic)
+        std::cerr << diagnostic << '\n';
+    assert(!diagnostic && resource);
+    return resource;
+}
 
 void components()
 {
@@ -38,14 +57,18 @@ void components()
     auto result = extract();
     assert(result.ok() && result.queue().hasFog() && result.queue().fogVolumes().size() == 1);
     core::pmr::Vector<FogGpuVolume> upload;
-    assert(buildFogVolumes(result.queue(), upload).success && upload.size() == 1);
+    auto captured = captureFog(result.queue());
+    upload.assign(captured->volumes().begin(), captured->volumes().end());
+    assert(upload.size() == 1);
     assert(upload[0].velocity.w == 1);
     auto center = core::transformPoint(upload[0].worldToLocal, transform.translation);
     assert(core::length(center) < 0.0001f);
     auto contrasted = local.fog();
     contrasted.noiseContrast = 3.0f;
     assert(local.set_fog(contrasted));
-    assert(buildFogVolumes(extract().queue(), upload).success && upload[0].velocity.w == 3.0f);
+    captured = captureFog(extract().queue());
+    upload.assign(captured->volumes().begin(), captured->volumes().end());
+    assert(upload[0].velocity.w == 3.0f);
     auto& duplicate =
         scene.createObject("duplicate").addComponent<scene3d::VolumetricFogComponent>();
     assert(extract().diagnostic().code == scene3d::Scene3DDiagnosticCode::DuplicateGlobalFog);
@@ -98,6 +121,186 @@ void components()
     assert(at != overflow.npos);
     overflow.replace(at, 10, "4294967296");
     assert(!reflection::deserialize_from_yaml(overflow).success);
+}
+
+void ownedEnvironment()
+{
+    using namespace renderer;
+    using namespace renderer;
+    constexpr std::size_t bytes = 64u * 1024u;
+    auto quota = core::makeShared<core::CpuMemoryQuota>(bytes);
+    FogResourceCaptureDesc desc{1, 4, bytes, quota};
+    core::SharedPtr<const RenderFogResource> resource;
+    core::Mat4 expected;
+    {
+        scene3d::VolumetricFogDesc global;
+        global.density = .04f;
+        RenderFogVolumeInput volume;
+        // A nonuniform parent followed by rotation retains affine shear.
+        volume.localToWorld = core::multiply(core::Mat4::scale({2, 3, 4}),
+            core::multiply(core::Mat4::translation({5, 7, 9}),
+                core::Mat4::rotation(core::Quat::fromAxisAngle({0, 0, 1}, .7f))));
+        volume.medium.noiseContrast = 3;
+        expected = core::inverse(volume.localToWorld);
+        assert(!RenderFogResourceCapture::capture(global, {&volume, 1}, desc, resource));
+        global.density = -1;
+        volume.medium.density = -1;
+        volume.localToWorld = core::Mat4::scale({0, 0, 0});
+    }
+    assert(resource->global()->density == .04f && resource->volumes().size() == 1);
+    assert(resource->volumes()[0].worldToLocal.m == expected.m);
+    assert(resource->volumes()[0].velocity.w == 3);
+    assert(quota->liveBytes() >= resource->ownedBytes());
+    const auto accepted = resource;
+    const auto rejected = [&](const std::optional<scene3d::VolumetricFogDesc>& global,
+                              core::ArrayView<RenderFogVolumeInput> volumes,
+                              const FogResourceCaptureDesc& limits,
+                              const char* expectedId) {
+        const auto* id = RenderFogResourceCapture::capture(global, volumes, limits, resource);
+        assert(id && std::string_view(id) == expectedId && resource == accepted);
+    };
+    scene3d::VolumetricFogDesc invalid;
+    invalid.density = -1;
+    rejected(invalid, {}, desc, "FOG-INVALID-GLOBAL");
+    invalid = {};
+    invalid.scatteringColor.x = std::numeric_limits<float>::quiet_NaN();
+    rejected(invalid, {}, desc, "FOG-INVALID-GLOBAL");
+    RenderFogVolumeInput volume;
+    volume.medium.noiseContrast = .5f;
+    rejected({}, {&volume, 1}, desc, "FOG-INVALID-VOLUME");
+    volume.medium = {};
+    volume.localToWorld = core::Mat4::scale({0, 1, 1});
+    rejected({}, {&volume, 1}, desc, "FOG-SINGULAR-TRANSFORM");
+    volume.localToWorld = core::Mat4::identity();
+    volume.localToWorld.m[12] = .5f;
+    rejected({}, {&volume, 1}, desc, "FOG-SINGULAR-TRANSFORM");
+    auto badDesc = desc;
+    badDesc.contractVersion = 2;
+    rejected({}, {}, badDesc, "FOG-RESOURCE-CAPTURE-VERSION");
+    badDesc = desc;
+    badDesc.maxLocalVolumes = 0;
+    rejected({}, {}, badDesc, "FOG-RESOURCE-CAPTURE-BUDGET");
+    std::array<RenderFogVolumeInput, 5> excess{};
+    rejected({}, excess, desc, "FOG-VOLUME-BUDGET");
+    badDesc = desc;
+    badDesc.quota = core::makeShared<core::CpuMemoryQuota>(1);
+    rejected({}, {}, badDesc, "FOG-RESOURCE-CAPTURE-BUDGET");
+    badDesc = desc;
+    badDesc.maxCpuBytes = sizeof(RenderFogResource);
+    badDesc.quota = core::makeShared<core::CpuMemoryQuota>(badDesc.maxCpuBytes);
+    rejected({}, {}, badDesc, "FOG-RESOURCE-CAPTURE-CPU-BUDGET");
+
+    RenderResourceRegistry registry({2, 8, bytes * 4u, 0});
+    const auto publication = registry.publish({0, 1, 1}, resource);
+    assert(publication.status == RenderResourceStatus::Success);
+    RenderScene scene(1, &registry);
+    RenderSceneUpdateBatch batch(1);
+    batch.revision = 1;
+    batch.environment = RenderEnvironment{};
+    batch.environment->fog = publication.lease;
+    RenderProxy proxy;
+    proxy.properties.id = {0, 1};
+    proxy.payload = LightProxy{};
+    batch.upserts.push_back(proxy);
+    assert(scene.apply(batch) == RenderSceneStatus::Success);
+    RenderDrawPacket packet(1);
+    assert(scene.buildDrawPacket({}, packet) == RenderSceneStatus::Success);
+    batch.revision = 2;
+    batch.upserts[0].properties.worldTransform.m[3] = 99;
+    ++batch.environment->fog->id.generation;
+    assert(scene.apply(batch) == RenderSceneStatus::InvalidResource);
+    *batch.environment->fog = publication.lease;
+    ++batch.environment->fog->id.version;
+    assert(scene.apply(batch) == RenderSceneStatus::InvalidResource);
+    *batch.environment->fog = publication.lease;
+    RenderResourceRegistry foreign({1, 2, bytes, 0});
+    batch.environment->fog = foreign.publish({0, 1, 1}, resource).lease;
+    assert(scene.apply(batch) == RenderSceneStatus::InvalidResource);
+    assert(scene.revision() == 1 && scene.find({0, 1})->properties.worldTransform.m[3] == 0);
+
+    invalid = {};
+    invalid.density = -1;
+    const auto badResource =
+        core::makeShared<RenderFogResource>(invalid, core::ArrayView<RenderFogVolumeInput>{});
+    const auto badPublication = registry.publish({1, 1, 1}, badResource);
+    assert(badPublication.status == RenderResourceStatus::Success);
+    batch.environment->fog = badPublication.lease;
+    assert(scene.apply(batch) == RenderSceneStatus::InvalidEnvironment);
+    assert(scene.revision() == 1 && packet.environment.fog->data == resource);
+
+    // Candidate environment and proxy remain unpublished until both owners commit.
+    core::SharedPtr<const RenderFogResource> replacement;
+    scene3d::VolumetricFogDesc changed;
+    changed.density = .08f;
+    assert(!RenderFogResourceCapture::capture(changed, {}, desc, replacement));
+    RenderResourcePublication next{{0, 1, 2}, replacement};
+    core::pmr::Vector<RenderResourceLease> leases;
+    leases.reserve(1);
+    assert(registry.prepareBatch({&next, 1}, leases) == RenderResourceStatus::Success);
+    batch.environment->fog = leases[0];
+    assert(scene.prepare(batch, RenderResourceValidation::PreparedOrPublished)
+        == RenderSceneStatus::Success);
+    assert(!scene.commitPrepared() && scene.revision() == 1);
+    assert(scene.buildPreparedDrawPacket(packet) == RenderSceneStatus::Success);
+    assert(packet.environment.fog->data == replacement);
+    registry.discardPrepared();
+    assert(!scene.commitPrepared() && scene.revision() == 1);
+    scene.discardPrepared();
+    assert(scene.buildDrawPacket({}, packet) == RenderSceneStatus::Success);
+    assert(packet.environment.fog->data == resource
+        && scene.find({0, 1})->properties.worldTransform.m[3] == 0);
+    assert(registry.prepareBatch({&next, 1}, leases) == RenderResourceStatus::Success);
+    batch.environment->fog = leases[0];
+    assert(scene.prepare(batch, RenderResourceValidation::PreparedOrPublished)
+        == RenderSceneStatus::Success);
+    assert(registry.commitPrepared() && scene.commitPrepared());
+    assert(scene.buildDrawPacket({}, packet) == RenderSceneStatus::Success);
+    assert(packet.environment.fog->data == replacement
+        && scene.find({0, 1})->properties.worldTransform.m[3] == 99);
+    assert(registry.retire(leases[0].id) == RenderResourceStatus::Success);
+    batch.revision = 3;
+    batch.environment.reset();
+    assert(scene.apply(batch) == RenderSceneStatus::Success);
+    assert(scene.buildDrawPacket({}, packet) == RenderSceneStatus::Success);
+    assert(packet.environment.fog->data == replacement);
+
+    // Complete snapshots pin state even when their producers immediately disappear.
+    ProxyRenderRuntime runtime({1, 2, 2}, &registry);
+    RenderState state;
+    state.stamp = {7, 1, 1, 1, .05};
+    state.environment = packet.environment;
+    RenderProxyState object;
+    object.id = {0, 1};
+    object.payload = LightProxy{};
+    object.positionMode = RenderPositionMode::Interpolate;
+    state.objects.push_back(object);
+    RenderEvents birth;
+    birth.epoch = 7;
+    birth.tick = 1;
+    birth.firstSequence = birth.lastSequence = 1;
+    birth.simulationTime = .05;
+    birth.records.push_back({RenderLifecycleKind::Created, object});
+    assert(runtime.commit(state, {&birth, 1}));
+    state.stamp = {7, 2, 2, 1, .10};
+    state.objects[0].properties.worldTransform.m[3] = 10;
+    assert(runtime.commit(state, {}));
+    const auto stamp = state.stamp;
+    state.environment = {};
+    for (int frame = 0; frame < 30; ++frame) {
+        runtime.updateDisplay(.01, stamp);
+        assert(runtime.renderScene().buildDrawPacket({}, packet) == RenderSceneStatus::Success);
+        assert(packet.environment.fog->data == replacement);
+        assert(dynamic_cast<const RenderFogResource*>(packet.environment.fog->data.get())
+                   ->global()
+                   ->density
+            == .08f);
+    }
+    assert(packet.proxies.front().properties.worldTransform.m[3] == 10);
+    assert(runtime.displayFrames() == 30);
+    state.stamp = {7, 3, 3, 1, .15};
+    assert(runtime.commit(state, {}));
+    assert(runtime.renderScene().buildDrawPacket({}, packet) == RenderSceneStatus::Success);
+    assert(!packet.environment.fog);
 }
 
 void contracts()
@@ -198,6 +401,85 @@ void contracts()
     }
 }
 
+void factoryAndResizeFailureRecovery()
+{
+    rhi::Status retained;
+    {
+        auto device = rhi::createNullDevice();
+        tests::CapabilityOverrideDevice proxy(*device, nullptr);
+        FogConfig config;
+        config.distance = 50;
+        config.depthSlices = 8;
+        config.pixelsPerCell = 8;
+        VolumetricFogFeature feature;
+        const FogCreateContext context{proxy, {64, 48}, config, ARP_FOG_SHADER_DIR, 1u, false};
+
+        struct Fault {
+            const char* label;
+            const char* domain;
+        };
+
+        for (const auto& fault : {Fault{"fog_inject", "FOG-COMPUTE-PIPELINE"},
+                 Fault{"fog_scatter", "FOG-COMPUTE-PIPELINE"},
+                 Fault{"fog_temporal", "FOG-COMPUTE-PIPELINE"},
+                 Fault{"fog_integrate", "FOG-COMPUTE-PIPELINE"},
+                 Fault{"fog_composite", "FOG-GRAPHICS-PIPELINE"},
+                 Fault{"Fog.Descriptors", "FOG-DESCRIPTOR-BUDGET"},
+                 Fault{"Fog.EmptyHistory", "FOG-BUFFER-CREATE"},
+                 Fault{"Fog.Constants", "FOG-BUFFER-CREATE"},
+                 Fault{"Fog.Volumes", "FOG-BUFFER-CREATE"},
+                 Fault{"Fog.Medium", "FOG-BUFFER-CREATE"},
+                 Fault{"Fog.Scattering", "FOG-BUFFER-CREATE"},
+                 Fault{"Fog.History", "FOG-BUFFER-CREATE"},
+                 Fault{"Fog.Integrated", "FOG-BUFFER-CREATE"}}) {
+            feature.release();
+            const auto before = device->memoryStats();
+            proxy.failObjectCreation(fault.label);
+            const auto refused = feature.create(context);
+            assert(!refused.success && refused.diagnostic == fault.domain);
+            assert(refused.cause.diagnosticIdView() == "TEST-OBJECT-CREATE-FAILED");
+            assert(!feature.created() && !feature.frameReady());
+            assert(proxy.objectCreationsAfterFailure() == 0u);
+            assert(device->memoryStats().allocatedBytes == before.allocatedBytes
+                && device->memoryStats().liveResourceCount == before.liveResourceCount);
+            retained = refused.cause;
+            proxy.failObjectCreation({});
+            assert(feature.create(context).success && feature.frameReady());
+        }
+        feature.release();
+        const auto before = device->memoryStats();
+        proxy.failBufferWrites("Fog.EmptyHistory");
+        const auto refused = feature.create(context);
+        assert(!refused.success && refused.diagnostic == "FOG-HISTORY-INITIALIZE");
+        assert(refused.cause.diagnosticIdView() == "TEST-BUFFER-UPLOAD-FAILED");
+        assert(!feature.created());
+        assert(device->memoryStats().allocatedBytes == before.allocatedBytes
+            && device->memoryStats().liveResourceCount == before.liveResourceCount);
+        proxy.failBufferWrites({});
+        assert(feature.create(context).success);
+        const auto originalGrid = feature.grid();
+        const auto live = device->memoryStats();
+        for (const auto* label :
+            {"Fog.Descriptors", "Fog.EmptyHistory", "Fog.History", "Fog.Integrated"}) {
+            proxy.failObjectCreation(label);
+            const auto resized = feature.resize({32, 32});
+            assert(!resized.success
+                && resized.cause.diagnosticIdView() == "TEST-OBJECT-CREATE-FAILED");
+            assert(proxy.objectCreationsAfterFailure() == 0u);
+            assert(feature.created() && feature.frameReady()
+                && feature.grid().width == originalGrid.width
+                && feature.grid().height == originalGrid.height
+                && feature.grid().budgetBytes == originalGrid.budgetBytes);
+            assert(device->memoryStats().allocatedBytes == live.allocatedBytes
+                && device->memoryStats().liveResourceCount == live.liveResourceCount);
+        }
+        proxy.failObjectCreation({});
+        assert(feature.resize({32, 32}).success && feature.frameReady());
+        assert(feature.grid().width == 4u && feature.grid().height == 4u);
+    }
+    assert(retained.diagnosticIdView() == "TEST-OBJECT-CREATE-FAILED");
+}
+
 void smoke(bool spatialAmbient = false, bool translatedCamera = false)
 {
     auto device = rhi::createNullDevice();
@@ -215,20 +497,37 @@ void smoke(bool spatialAmbient = false, bool translatedCamera = false)
     assert(feature.frameReady());
     scene3d::Scene3DRenderQueue scene;
     scene.setFog({});
-    auto probeSampler = device->createSampler({});
-    auto probeStates = core::shareUnique(device->createBuffer({"Test.ProbeStates",
-        64u,
-        rhi::ResourceUsage::StorageBuffer,
-        rhi::MemoryUsage::CpuToGpu,
-        rhi::ResourceState::ShaderRead}));
-    auto probeConstants = core::shareUnique(device->createBuffer({"Test.ProbeConstants",
-        64u,
-        rhi::ResourceUsage::UniformBuffer,
-        rhi::MemoryUsage::CpuToGpu,
-        rhi::ResourceState::ShaderRead}));
+    renderer::RenderResourceRegistry registry({1, 4, 128u * 1024u, 0});
+    renderer::RenderScene renderScene(1, &registry);
+    renderer::RenderSceneUpdateBatch batch(1);
+    auto published = registry.publish({0, 1, 1}, captureFog(scene));
+    assert(published.status == renderer::RenderResourceStatus::Success);
+    batch.environment = renderer::RenderEnvironment{};
+    batch.environment->fog = published.lease;
+    batch.revision = 1;
+    assert(renderScene.apply(batch) == renderer::RenderSceneStatus::Success);
+    renderer::RenderDrawPacket packet(1);
+    assert(renderScene.buildDrawPacket({}, packet) == renderer::RenderSceneStatus::Success);
+    scene = scene3d::
+        Scene3DRenderQueue{}; // The display consumes the accepted packet after source removal.
+    auto probeSampler = device->createSampler({}).takeValue();
+    auto probeStates = core::shareUnique(device
+            ->createBuffer({"Test.ProbeStates",
+                64u,
+                rhi::ResourceUsage::StorageBuffer,
+                rhi::MemoryUsage::CpuToGpu,
+                rhi::ResourceState::ShaderRead})
+            .takeValue());
+    auto probeConstants = core::shareUnique(device
+            ->createBuffer({"Test.ProbeConstants",
+                64u,
+                rhi::ResourceUsage::UniformBuffer,
+                rhi::MemoryUsage::CpuToGpu,
+                rhi::ResourceState::ShaderRead})
+            .takeValue());
     const std::array<std::uint32_t, 16> zero{};
-    assert(device->writeBuffer(*probeStates, zero.data(), sizeof(zero)).success);
-    assert(device->writeBuffer(*probeConstants, zero.data(), sizeof(zero)).success);
+    assert(device->writeBuffer(*probeStates, zero.data(), sizeof(zero)).ok());
+    assert(device->writeBuffer(*probeConstants, zero.data(), sizeof(zero)).ok());
     for (int frame = 0; frame < 20; ++frame) {
         render_graph::FrameGraph graph(*device);
         // Exercise the same public timing requests as the application, both
@@ -257,7 +556,7 @@ void smoke(bool spatialAmbient = false, bool translatedCamera = false)
             .writeAttachment(
                 depth, rhi::ResourceState::DepthAttachment, rhi::LoadOp::Clear, rhi::StoreOp::Store)
             .executeRenderPass([](render_graph::RenderPassContext&) {});
-        FogGraphContext context{graph, scene, color, depth};
+        FogGraphContext context{graph, packet.environment, color, depth};
         if (spatialAmbient) {
             FogOutputs rejected;
             assert(feature.contributeGraph(context, rejected).diagnostic
@@ -290,14 +589,22 @@ void smoke(bool spatialAmbient = false, bool translatedCamera = false)
             context.projection.m[2] += context.projectionJitter.x;
             context.projection.m[6] += context.projectionJitter.y;
         }
-        context.primaryLight.objectId = scene::GameObjectId::fromValue(1);
-        context.primaryLight.type = scene3d::LightType::Directional;
         if (frame == 2)
             context.cameraCut = true;
         if (frame == 3) {
-            auto desc = scene.fog();
+            auto desc = *dynamic_cast<const renderer::RenderFogResource*>(
+                packet.environment.fog->data.get())
+                             ->global();
             desc.density *= 2;
             scene.setFog(desc);
+            published = registry.publish({0, 1, 2}, captureFog(scene));
+            assert(published.status == renderer::RenderResourceStatus::Success);
+            batch.environment->fog = published.lease;
+            batch.revision = 2;
+            assert(renderScene.apply(batch) == renderer::RenderSceneStatus::Success);
+            assert(renderScene.buildDrawPacket({}, packet) == renderer::RenderSceneStatus::Success);
+            context.environment = packet.environment;
+            scene = scene3d::Scene3DRenderQueue{};
         }
         if (frame >= 5)
             context.sceneRevision = 1;
@@ -386,12 +693,14 @@ int main(int argc, char**)
 {
     try {
         if (argc > 1) {
+            factoryAndResizeFailureRecovery();
             smoke();
             smoke(true);
             smoke(false, true);
             smoke(true, true);
         } else {
             components();
+            ownedEnvironment();
             contracts();
         }
     } catch (const std::exception& error) {

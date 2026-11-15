@@ -1,6 +1,7 @@
 #pragma once
 #include "assets/image_decoder.h"
 #include "core/math/math.h"
+#include "renderer/sprites/sprite_draw_packet.h"
 #include "resource/resource_manager.h"
 
 namespace arp::scene2d {
@@ -24,17 +25,27 @@ public:
         core::pmr::Vector<resource::ResourceFileReadIntent>&,
         core::pmr::String&) const override;
 
-    const assets::DecodedImage& image() const { return image_; }
+    const assets::DecodedImage& image() const
+    {
+        if (!image_)
+            throw core::DiagnosticError("ARP-2D-ATLAS-NOT-READY");
+        return image_->image();
+    }
+
+    const renderer::SpriteAtlasLease& renderImage() const noexcept { return image_; }
 
     const SpriteSlice* slice(std::string_view name) const;
 
-    std::size_t processedByteCount() const noexcept override { return image_.rgba8.size(); }
+    std::size_t processedByteCount() const noexcept override
+    {
+        return image_ ? image_->image().rgba8.size() : 0;
+    }
 
 private:
     core::pmr::String metadataPath_, pngPath_;
     std::size_t maxBytes_;
     resource::ResourceFileOrigin sourceOrigin_;
-    assets::DecodedImage image_;
+    renderer::SpriteAtlasLease image_;
     core::pmr::Vector<SpriteSlice> slices_{&core::defaultCpuMemoryResource()};
 };
 

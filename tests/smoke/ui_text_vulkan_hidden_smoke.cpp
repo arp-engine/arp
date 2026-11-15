@@ -1,4 +1,5 @@
 #include "platform/render_system.h"
+#include "ui/draw_plan_lowerer.h"
 #if defined(ARP_UI_CONTROL_EVENTS_VISUAL)
 #include "examples/ui/control_events.h"
 #include "renderer/ui/ui_draw_plan.h"
@@ -249,7 +250,7 @@ int main()
     foreground.styleId = "text";
     foreground.color[0] = foreground.color[1] = foreground.color[2] = foreground.color[3] = 1;
     lowering.styleColors.push_back(foreground);
-    const auto lowered = arp::renderer::ui::UiDrawPlanLowerer().lower(planned.plan(), lowering);
+    const auto lowered = arp::ui::DrawPlanLowerer().lower(planned.plan(), lowering);
     if (!lowered.ok()) {
         std::fprintf(stderr, "UI example lowering failed: %s\n", lowered.diagnostics().c_str());
         return 1;

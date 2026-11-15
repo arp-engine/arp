@@ -333,7 +333,7 @@ public:
             assert(closure->validate());native->allocationReleaseToken=token;assert(!closure->validate());
             auto foreign=create();assert(foreign);
             auto foreignQuota=core::makeShared<core::CpuMemoryQuota>(65536u);
-            assert(!foreign->prepareOriginalDeviceLifetime({1u,true,1u,2u,65536u},foreignQuota));
+            assert(foreign->prepareOriginalDeviceLifetime({1u,true,1u,2u,65536u},foreignQuota).ok());
             assert(!Closure::prepareOriginal(root,*foreign,budget,diagnostic));is(diagnostic,"RHI-ORIGINAL-DEVICE-LIFETIME-FOREIGN-DEVICE");foreign.reset();
             assert(!CpuQuotaFactoryFixture::verifyHotNoAllocation(context.quotas,[&]() noexcept {
                 if(const auto* id=Closure::validateOriginal(closure))return id;

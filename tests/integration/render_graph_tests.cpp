@@ -138,11 +138,14 @@ void test_imported_read_before_write_preserves_external_contents()
 {
     auto device = arp::rhi::createNullDevice();
     arp::render_graph::FrameGraph graph(*device);
-    auto importedTexture = device->createTexture(textureDesc("ImportedHistory",
-        {64, 64, 1},
-        arp::rhi::TextureFormat::Rgba8Unorm,
-        arp::rhi::TextureUsage::Sampled | arp::rhi::TextureUsage::RenderAttachment,
-        arp::rhi::ResourceState::ShaderRead));
+    auto importedTexture =
+        device
+            ->createTexture(textureDesc("ImportedHistory",
+                {64, 64, 1},
+                arp::rhi::TextureFormat::Rgba8Unorm,
+                arp::rhi::TextureUsage::Sampled | arp::rhi::TextureUsage::RenderAttachment,
+                arp::rhi::ResourceState::ShaderRead))
+            .takeValue();
     assert(importedTexture);
     const auto history = graph.importTexture(std::move(importedTexture));
 
@@ -232,11 +235,14 @@ void test_depth_only_shadow_render_pass_records_explicit_attachment_contract()
 {
     auto device = arp::rhi::createNullDevice();
     arp::render_graph::FrameGraph graph(*device);
+    arp::rhi::CommandEncoderDesc recording{"DepthOnlyShadowContract"};
+    recording.maxResourceOwners = 2u; // Attachment and pipeline; no replay dependency grant.
+    graph.setCommandEncoderDesc(std::move(recording));
     auto shader = arp::rhi::test::makePushContractShaderPackage(true);
     arp::rhi::PipelineLayoutDesc layoutDesc;
     layoutDesc.pushConstantRanges.push_back(
         {arp::rhi::ShaderStage::Vertex | arp::rhi::ShaderStage::Fragment, 0u, 128u});
-    auto layout = device->createPipelineLayout(layoutDesc);
+    auto layout = device->createPipelineLayout(layoutDesc).takeValue();
     assert(layout);
     arp::rhi::RenderPipelineDesc pipelineDesc;
     pipelineDesc.layout = layout.get();
@@ -248,7 +254,7 @@ void test_depth_only_shadow_render_pass_records_explicit_attachment_contract()
     pipelineDesc.depthStencil.depthTestEnabled = true;
     pipelineDesc.depthStencil.depthWriteEnabled = true;
     pipelineDesc.depthStencil.depthCompare = arp::rhi::CompareOp::LessEqual;
-    auto pipeline = device->createRenderPipeline(pipelineDesc);
+    auto pipeline = device->createRenderPipeline(pipelineDesc).takeValue();
     assert(pipeline);
 
     const auto shadowAtlas = graph.createTransientTexture(arp::rhi::TextureDesc{
@@ -280,11 +286,13 @@ void test_depth_only_shadow_render_pass_records_explicit_attachment_contract()
             })
         .executeRenderPass([&](arp::render_graph::RenderPassContext& context) {
             renderPassExecuted = true;
-            auto secondary = context.device().createSecondaryCommandEncoder(
-                arp::rhi::SecondaryCommandEncoderDesc{
-                    "DepthOnlyShadowSyntheticCaster",
-                    true,
-                });
+            auto secondary =
+                context.device()
+                    .createSecondaryCommandEncoder(arp::rhi::SecondaryCommandEncoderDesc{
+                        "DepthOnlyShadowSyntheticCaster",
+                        true,
+                    })
+                    .takeValue();
             assert(secondary);
             const std::uint32_t cascadeIndex = 0;
             auto push = secondary->pushConstants(
@@ -292,22 +300,25 @@ void test_depth_only_shadow_render_pass_records_explicit_attachment_contract()
             // Soft secondary command buffers cannot establish the complete
             // pipeline push-constant contract, so this path must reject the
             // write deterministically rather than recording guessed bytes.
-            assert(!push.success);
-            assert(push.diagnostics.find("[PC-E014]") != std::pmr::string::npos);
+            assert(!push.ok());
+            assert(push.status().diagnosticIdView().find("[PC-E014]") != std::pmr::string::npos);
             auto draw = secondary->drawIndexed(3, 1, 0, 0, 0);
-            assert(draw.success);
+            assert(draw.ok());
             auto commands = secondary->finish();
             assert(commands);
-            recordedCasterCommandCount = commands->commandCount();
+            recordedCasterCommandCount = commands.value()->commandCount();
             assert(recordedCasterCommandCount > 0u);
-            const auto unbound = context.renderPass().executeSecondary(*commands);
-            assert(!unbound.success);
-            assert(unbound.diagnostics == "render pipeline must be bound before executeSecondary");
-            assert(context.renderPass().setPipeline(*pipeline).success);
-            const auto executed = context.renderPass().executeSecondary(*commands);
-            if (!executed.success)
-                std::fprintf(stderr, "%s\n", executed.diagnostics.c_str());
-            assert(executed.success);
+            const auto unbound = context.renderPass().executeSecondary(*commands.value());
+            assert(!unbound.ok());
+            assert(unbound.status().diagnosticIdView()
+                == "RHI-NULL-RESOURCE-OWNER-SECONDARY-UNMODELED");
+            assert(context.renderPass().setPipeline(*pipeline).ok());
+            const auto executed = context.renderPass().executeSecondary(*commands.value());
+            // Bounded FrameGraph recording cannot infer the replay dependency
+            // closure. Binding a pipeline must not bypass that ownership gate.
+            assert(!executed.ok()
+                && executed.status().diagnosticIdView()
+                    == "RHI-NULL-RESOURCE-OWNER-SECONDARY-UNMODELED");
         });
 
     const auto compiled = graph.compile();
@@ -379,11 +390,13 @@ void test_mobile_pass_metadata_culling_aliasing_and_imported_backbuffer_protecti
         arp::rhi::ResourceState::Undefined,
         1,
     });
-    auto backbuffer = graph.importTexture(device->createTexture(textureDesc("ImportedBackbuffer",
-        {1024, 768, 1},
-        arp::rhi::TextureFormat::Bgra8Unorm,
-        arp::rhi::TextureUsage::RenderAttachment,
-        arp::rhi::ResourceState::Present)));
+    auto backbuffer = graph.importTexture(device
+            ->createTexture(textureDesc("ImportedBackbuffer",
+                {1024, 768, 1},
+                arp::rhi::TextureFormat::Bgra8Unorm,
+                arp::rhi::TextureUsage::RenderAttachment,
+                arp::rhi::ResourceState::Present))
+            .takeValue());
 
     bool shadowExecuted = false;
     bool unusedExecuted = false;
@@ -626,11 +639,13 @@ void test_imported_resource_final_state_restored()
     auto device = arp::rhi::createNullDevice();
     arp::render_graph::FrameGraph graph(*device);
 
-    auto backbuffer = graph.importTexture(device->createTexture(textureDesc("SwapchainBackbuffer",
-        {256, 256, 1},
-        arp::rhi::TextureFormat::Bgra8Unorm,
-        arp::rhi::TextureUsage::RenderAttachment,
-        arp::rhi::ResourceState::Present)));
+    auto backbuffer = graph.importTexture(device
+            ->createTexture(textureDesc("SwapchainBackbuffer",
+                {256, 256, 1},
+                arp::rhi::TextureFormat::Bgra8Unorm,
+                arp::rhi::TextureUsage::RenderAttachment,
+                arp::rhi::ResourceState::Present))
+            .takeValue());
 
     graph.addPass("Render")
         .writeAttachment(backbuffer,
@@ -783,12 +798,14 @@ void test_pass_barrier_batch_ordered_before_pass()
 void test_frame_end_final_transition_batch()
 {
     auto device = arp::rhi::createNullDevice();
-    auto swapchain = device->createSwapchain({
-        "FrameEndSwapchain",
-        {256, 256},
-        arp::rhi::TextureFormat::Bgra8Unorm,
-        2,
-    });
+    auto swapchain = device
+                         ->createSwapchain({
+                             "FrameEndSwapchain",
+                             {256, 256},
+                             arp::rhi::TextureFormat::Bgra8Unorm,
+                             2,
+                         })
+                         .takeValue();
     assert(swapchain);
     const auto frame = swapchain->acquireNextFrame();
     assert(frame.success);
@@ -1124,14 +1141,14 @@ void test_sparse_handles_after_reset_and_compiler_scratch_lifetime()
         arp::rhi::TextureUsage::RenderAttachment | arp::rhi::TextureUsage::Sampled,
         arp::rhi::ResourceState::ShaderRead);
     const auto removed = graph.createTexture(desc);
-    auto imported = arp::core::shareUnique(device->createTexture(desc));
+    auto imported = arp::core::shareUnique(device->createTexture(desc).takeValue());
     const auto retained = graph.importTextureRef(imported);
     const auto bd = bufferDesc("SparseBuffer",
         64,
         arp::rhi::ResourceUsage::UniformBuffer,
         arp::rhi::ResourceState::ShaderRead);
     const auto removedBuffer = graph.createBuffer(bd);
-    auto importedBuffer = arp::core::shareUnique(device->createBuffer(bd));
+    auto importedBuffer = arp::core::shareUnique(device->createBuffer(bd).takeValue());
     const auto retainedBuffer = graph.importBufferRef(importedBuffer);
     assert(graph.importTextureRef(imported).id == retained.id);
     assert(graph.importBufferRef(importedBuffer).id == retainedBuffer.id);
@@ -1216,17 +1233,20 @@ void test_compiler_metadata_storage_and_value_lifetime()
         for (unsigned i = 0; i < count; ++i) {
             auto bufferName = label;
             bufferName.append(std::to_string(i));
-            buffers.push_back(graph.importBufferRef(
-                arp::core::shareUnique(device->createBuffer(bufferDesc(bufferName,
-                    64,
-                    arp::rhi::ResourceUsage::UniformBuffer | arp::rhi::ResourceUsage::CopyDst,
-                    arp::rhi::ResourceState::ShaderRead)))));
+            buffers.push_back(graph.importBufferRef(arp::core::shareUnique(device
+                    ->createBuffer(bufferDesc(bufferName,
+                        64,
+                        arp::rhi::ResourceUsage::UniformBuffer | arp::rhi::ResourceUsage::CopyDst,
+                        arp::rhi::ResourceState::ShaderRead))
+                    .takeValue())));
         }
-        const auto texture = graph.importTexture(device->createTexture(textureDesc(label,
-            {8, 8, 1},
-            arp::rhi::TextureFormat::Rgba8Unorm,
-            arp::rhi::TextureUsage::Sampled | arp::rhi::TextureUsage::RenderAttachment,
-            arp::rhi::ResourceState::ShaderRead)));
+        const auto texture = graph.importTexture(device
+                ->createTexture(textureDesc(label,
+                    {8, 8, 1},
+                    arp::rhi::TextureFormat::Rgba8Unorm,
+                    arp::rhi::TextureUsage::Sampled | arp::rhi::TextureUsage::RenderAttachment,
+                    arp::rhi::ResourceState::ShaderRead))
+                .takeValue());
         auto readPass = graph.addPass(reader);
         readPass.read(texture, arp::rhi::ResourceState::ShaderRead);
         for (const auto buffer : buffers)
@@ -1307,8 +1327,8 @@ void test_frame_storage_reuse_releases_imports()
         std::vector<arp::render_graph::TextureHandle> textureHandles;
         std::vector<arp::render_graph::BufferHandle> bufferHandles;
         for (unsigned i = 0; i < 64; ++i) {
-            textures.push_back(arp::core::shareUnique(device->createTexture(td)));
-            buffers.push_back(arp::core::shareUnique(device->createBuffer(bd)));
+            textures.push_back(arp::core::shareUnique(device->createTexture(td).takeValue()));
+            buffers.push_back(arp::core::shareUnique(device->createBuffer(bd).takeValue()));
             textureHandles.push_back(graph.importTextureRef(textures.back()));
             bufferHandles.push_back(graph.importBufferRef(buffers.back()));
         }
@@ -1360,11 +1380,13 @@ void test_compilation_cache_exact_recipe_and_current_callbacks()
                            float red = 0) {
         arp::render_graph::FrameGraph graph(*device);
         graph.setPassCullingEnabled(culling);
-        auto target = arp::core::shareUnique(device->createTexture(textureDesc("CacheTarget",
-            {width, 32, 1},
-            arp::rhi::TextureFormat::Rgba8Unorm,
-            arp::rhi::TextureUsage::RenderAttachment | arp::rhi::TextureUsage::Sampled,
-            state)));
+        auto target = arp::core::shareUnique(device
+                ->createTexture(textureDesc("CacheTarget",
+                    {width, 32, 1},
+                    arp::rhi::TextureFormat::Rgba8Unorm,
+                    arp::rhi::TextureUsage::RenderAttachment | arp::rhi::TextureUsage::Sampled,
+                    state))
+                .takeValue());
         const auto handle = graph.importTextureRef(target);
         graph.addPass("CurrentCallback")
             .writeAttachment(handle,
@@ -1423,8 +1445,147 @@ void test_compilation_cache_exact_recipe_and_current_callbacks()
     assert(rejected);
 }
 
+void test_compilation_cache_preserves_command_reservations()
+{
+    auto device = arp::rhi::createNullDevice();
+    arp::render_graph::FrameGraphCompileCache cache(*device, 8);
+    const auto compile = [&](const arp::rhi::CommandEncoderDesc& desc) {
+        arp::render_graph::FrameGraph graph(*device);
+        graph.setCommandEncoderDesc(desc);
+        graph.addPass("ReservationIdentity")
+            .externalSideEffects()
+            .execute([](arp::render_graph::RenderContext&) {});
+        return cache.compile(graph);
+    };
+    arp::rhi::CommandEncoderDesc desc{"ReservationIdentity"};
+    const auto absent = compile(desc);
+    desc.maxVertexBufferSlots = 0u;
+    const auto zero = compile(desc);
+    assert(zero != absent && zero->commandEncoderDesc().maxVertexBufferSlots == 0u);
+    desc.maxVertexBufferSlots = 1u;
+    const auto vertex = compile(desc);
+    assert(vertex != zero && vertex->commandEncoderDesc().maxVertexBufferSlots == 1u);
+    desc.maxIndexContentObservations = 1u;
+    desc.maxIndexContentMetadataBytes = 65536u;
+    const auto index = compile(desc);
+    assert(index != vertex && index->commandEncoderDesc().maxIndexContentObservations == 1u);
+    desc.maxIndexContentObservations = 2u;
+    const auto two = compile(desc);
+    assert(two != index && two->commandEncoderDesc().maxIndexContentObservations == 2u);
+    desc.maxIndexContentMetadataBytes *= 2u;
+    const auto bytes = compile(desc);
+    assert(bytes != two && bytes->commandEncoderDesc().maxIndexContentMetadataBytes == 131072u);
+    assert(compile(desc) == bytes && cache.hits() == 1u && cache.misses() == 6u);
+    desc.maxRecordedCommandCount = 0u;
+    const auto noCommands = compile(desc);
+    assert(noCommands != bytes && noCommands->commandEncoderDesc().maxRecordedCommandCount == 0u);
+    desc.maxRecordedCommandCount = 1u;
+    const auto oneCommand = compile(desc);
+    assert(
+        oneCommand != noCommands && oneCommand->commandEncoderDesc().maxRecordedCommandCount == 1u);
+    assert(compile(desc) == oneCommand && cache.hits() == 2u && cache.misses() == 8u);
+    desc.maxResourceOwners = 0u;
+    const auto noOwners = compile(desc);
+    assert(noOwners != oneCommand && noOwners->commandEncoderDesc().maxResourceOwners == 0u);
+    desc.maxResourceOwners = 1u;
+    const auto oneOwner = compile(desc);
+    assert(oneOwner != noOwners && oneOwner->commandEncoderDesc().maxResourceOwners == 1u);
+    assert(compile(desc) == oneOwner && cache.hits() == 3u && cache.misses() == 10u);
+    desc.maxDescriptorStorageBytes = 0u;
+    const auto noStorage = compile(desc);
+    assert(
+        noStorage != oneOwner && noStorage->commandEncoderDesc().maxDescriptorStorageBytes == 0u);
+    desc.maxDescriptorStorageBytes = 1u;
+    const auto oneByte = compile(desc);
+    assert(oneByte != noStorage && oneByte->commandEncoderDesc().maxDescriptorStorageBytes == 1u);
+    assert(compile(desc) == oneByte && cache.hits() == 4u && cache.misses() == 12u);
+    desc.maxDescriptorStorageBytes.reset();
+    assert(compile(desc) == oneOwner && cache.hits() == 5u && cache.misses() == 12u);
+    desc.maxStagingUploads = 1u;
+    desc.maxStagingUploadMetadataBytes =
+        arp::rhi::CommandEncoderDesc::stagingUploadMetadataBytesRequired(1u);
+    const auto oneUpload = compile(desc);
+    assert(oneUpload != oneOwner && oneUpload->commandEncoderDesc().maxStagingUploads == 1u);
+    assert(compile(desc) == oneUpload);
+    desc.maxStagingUploads = 2u;
+    const auto twoUploads = compile(desc);
+    assert(twoUploads != oneUpload && twoUploads->commandEncoderDesc().maxStagingUploads == 2u);
+    desc.maxStagingUploadMetadataBytes =
+        arp::rhi::CommandEncoderDesc::stagingUploadMetadataBytesRequired(2u);
+    const auto uploadBytes = compile(desc);
+    assert(uploadBytes != twoUploads
+        && uploadBytes->commandEncoderDesc().maxStagingUploadMetadataBytes
+            == desc.maxStagingUploadMetadataBytes);
+    assert(compile(desc) == uploadBytes);
+    {
+        arp::rhi::CommandEncoderDesc transfer{"TransferRecipeIdentity"};
+        auto previous = compile(transfer);
+        transfer.ownedTransferBatch = arp::rhi::OwnedTransferCommandBatchBudget{
+            1u, arp::rhi::OwnedTransferBatchDomain::BufferCopy, 16u, 1048576u, 32u, 65536u};
+        auto changed = compile(transfer);
+        assert(changed != previous && changed->commandEncoderDesc().ownedTransferBatch);
+        previous = changed;
+        for (unsigned field = 0; field < 6u; ++field) {
+            assert(compile(transfer) == previous);
+            auto& b = *transfer.ownedTransferBatch;
+            if (field == 0)
+                ++b.contractVersion;
+            if (field == 1)
+                b.domain = arp::rhi::OwnedTransferBatchDomain::TextureRegionUpload;
+            if (field == 2)
+                ++b.maxCommands;
+            if (field == 3)
+                ++b.maxCpuBytes;
+            if (field == 4)
+                ++b.maxResourceReferences;
+            if (field == 5)
+                ++b.maxRetainedResourceBytes;
+            changed = compile(transfer);
+            assert(changed != previous);
+            const auto& actual = *changed->commandEncoderDesc().ownedTransferBatch;
+            assert(actual.contractVersion == b.contractVersion && actual.domain == b.domain
+                && actual.maxCommands == b.maxCommands && actual.maxCpuBytes == b.maxCpuBytes
+                && actual.maxResourceReferences == b.maxResourceReferences
+                && actual.maxRetainedResourceBytes == b.maxRetainedResourceBytes);
+            previous = changed;
+        }
+    }
+    // Every owning-language budget participates in the compiled recipe.
+    {
+        arp::rhi::CommandEncoderDesc owning{"OwningRecipeIdentity"};
+        const auto ordinary = compile(owning);
+        owning.ownedBatch =
+            arp::rhi::OwnedGraphicsCommandBatchBudget{1u, 16u, 1048576u, 32u, 65536u};
+        auto previous = compile(owning);
+        assert(previous != ordinary && previous->commandEncoderDesc().ownedBatch);
+        for (unsigned field = 0; field < 5u; ++field) {
+            assert(compile(owning) == previous);
+            auto& b = *owning.ownedBatch;
+            if (field == 0)
+                ++b.contractVersion;
+            if (field == 1)
+                ++b.maxCommands;
+            if (field == 2)
+                ++b.maxCpuBytes;
+            if (field == 3)
+                ++b.maxResourceReferences;
+            if (field == 4)
+                ++b.maxRetainedResourceBytes;
+            const auto changed = compile(owning);
+            assert(changed != previous);
+            const auto& actual = *changed->commandEncoderDesc().ownedBatch;
+            assert(actual.contractVersion == b.contractVersion
+                && actual.maxCommands == b.maxCommands && actual.maxCpuBytes == b.maxCpuBytes
+                && actual.maxResourceReferences == b.maxResourceReferences
+                && actual.maxRetainedResourceBytes == b.maxRetainedResourceBytes);
+            previous = changed;
+        }
+    }
+}
+
 int main()
 {
+    test_compilation_cache_preserves_command_reservations();
     test_compiler_metadata_storage_and_value_lifetime();
     test_compilation_cache_exact_recipe_and_current_callbacks();
     test_sparse_handles_after_reset_and_compiler_scratch_lifetime();

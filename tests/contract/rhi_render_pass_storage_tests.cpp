@@ -1,8 +1,9 @@
+#include "../fixtures/null_hidden_frame_fixture.h"
 #include "rhi/backends/null/null_backend.h"
-#include "rhi/backends/null/null_hidden_frame_smoke.h"
-#include "rhi/frontend/command_render_pass_preparation.h"
-#include "rhi/frontend/descriptor_general_write_validation.h"
-#include "rhi/frontend/descriptor_graphics_binding_inspection.h"
+#include "rhi/frontend/command/command_render_pass_preparation.h"
+#include "rhi/frontend/descriptor/descriptor_general_write_validation.h"
+#include "rhi/frontend/descriptor/descriptor_graphics_binding_inspection.h"
+#include "rhi/frontend/resource/resource_loss_validation.h"
 #include "tests/fixtures/original_command_render_pass_inputs_fixture.h"
 
 #include <cassert>
@@ -467,8 +468,8 @@ int main(int argc, char** argv)
     assert(device);
     arp::test::OriginalCommandRenderPassInputsFixture::verify(*device);
     if (argc == 2 && std::string_view(argv[1]) == "--null-hidden-frame") {
-        arp::rhi::NullHiddenFrameSmokeRunner runner(*device);
-        const auto report = runner.run({});
+
+        const auto report = arp::test::NullHiddenFrameFixture::run(*device);
         if (!report.success)
             std::fprintf(stderr, "%s\n", report.diagnostics.c_str());
         assert(report.success && report.submittedFrameCount == 2u

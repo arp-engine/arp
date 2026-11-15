@@ -1,5 +1,5 @@
 #pragma once
-#include "rhi/gpu_bindless.h"
+#include "rhi/frontend/model/bindless_types.h"
 
 namespace arp::rhi::semantics {
 // OriginalExecution/1 is an independent, buffer-only Compute Root domain.
@@ -61,6 +61,12 @@ public:
 
     static constexpr Decision lowering(Backend backend, std::uint32_t version = 1u) noexcept
     {
+        if (backend == Backend::WebGPU) {
+            Decision unavailable{};
+            unavailable.diagnostic = "RHI-WEBGPU-BINDLESS-UNSUPPORTED";
+            return unavailable;
+        }
+
         if (version == 15u || version == 16u) {
             // Kept fail-closed until the complete native admission is enabled
             // together with its platform payload and completion checks.
@@ -69,10 +75,12 @@ public:
                 return {false, false, "RHI-BINDLESS-PRODUCED-EXECUTION-NULL-VALIDATOR"};
             case Backend::Vulkan:
             case Backend::Metal:
-            case Backend::WebGPU:
+
                 return {false, false, "RHI-BINDLESS-PRODUCED-EXECUTION-VALIDATION-REQUIRED"};
             case Backend::WebGL:
                 return {false, false, "RHI-WEBGL1-BINDLESS-PRODUCED-EXECUTION-UNSUPPORTED"};
+            case Backend::WebGPU:
+                break;
             }
             return {};
         }
@@ -80,14 +88,14 @@ public:
             switch (backend) {
             case Backend::Null:
                 return {false, false, "RHI-BINDLESS-ORDINARY-DEPTH-EXECUTION-NULL-VALIDATOR-ONLY"};
-            case Backend::WebGPU:
-                return {true, true, nullptr};
             case Backend::Vulkan:
                 return {false, false, "RHI-VULKAN-BINDLESS-ORDINARY-DEPTH-CALLBACK-PROFILE"};
             case Backend::Metal:
                 return {false, false, "RHI-METAL-BINDLESS-ORDINARY-DEPTH-CALLBACK-PROFILE"};
             case Backend::WebGL:
                 return {false, false, "RHI-WEBGL1-BINDLESS-ORDINARY-DEPTH-EXECUTION-UNSUPPORTED"};
+            case Backend::WebGPU:
+                break;
             }
             return {};
         }
@@ -95,14 +103,14 @@ public:
             switch (backend) {
             case Backend::Null:
                 return {false, false, "RHI-BINDLESS-ORDINARY-COLOR-EXECUTION-NULL-VALIDATOR-ONLY"};
-            case Backend::WebGPU:
-                return {true, true, nullptr};
             case Backend::Vulkan:
                 return {false, false, "RHI-VULKAN-BINDLESS-ORDINARY-COLOR-CALLBACK-PROFILE"};
             case Backend::Metal:
                 return {false, false, "RHI-METAL-BINDLESS-ORDINARY-COLOR-CALLBACK-PROFILE"};
             case Backend::WebGL:
                 return {false, false, "RHI-WEBGL1-BINDLESS-ORDINARY-COLOR-EXECUTION-UNSUPPORTED"};
+            case Backend::WebGPU:
+                break;
             }
             return {};
         }
@@ -117,14 +125,10 @@ public:
                     : Decision{false,
                           false,
                           "RHI-BINDLESS-ORIGINAL-EXECUTION-NATIVE-MIXED-CALLBACK-PROFILE"};
-            case Backend::WebGPU:
-                return version == 12u
-                    ? Decision{true, true, nullptr}
-                    : Decision{false,
-                          false,
-                          "RHI-BINDLESS-ORIGINAL-EXECUTION-WEBGPU-MIXED-FENCE-PROFILE"};
             case Backend::WebGL:
                 return {false, false, "RHI-BINDLESS-ORIGINAL-EXECUTION-WEBGL-MIXED-UNAVAILABLE"};
+            case Backend::WebGPU:
+                break;
             }
             return {};
         }
@@ -139,9 +143,9 @@ public:
             case Backend::Metal:
                 return {
                     false, false, "RHI-BINDLESS-ORIGINAL-EXECUTION-METAL-CALLBACK-STORAGE-PROFILE"};
-            case Backend::WebGPU:
-                return {true, true, nullptr};
             case Backend::WebGL:
+                break;
+            case Backend::WebGPU:
                 break;
             }
             return {};
@@ -154,9 +158,9 @@ public:
                 return {true, true, nullptr};
             case Backend::Metal:
                 return {true, true, nullptr};
-            case Backend::WebGPU:
-                return {false, false, "RHI-BINDLESS-ORIGINAL-EXECUTION-WEBGPU-STORAGE-PROFILE"};
             case Backend::WebGL:
+                break;
+            case Backend::WebGPU:
                 break;
             }
             return {};
@@ -169,10 +173,9 @@ public:
                 return {true, true, nullptr};
             case Backend::Metal:
                 return {true, true, nullptr};
-            case Backend::WebGPU:
-                return {
-                    false, false, "RHI-BINDLESS-ORIGINAL-EXECUTION-WEBGPU-NATIVE-COLOR-PROFILE"};
             case Backend::WebGL:
+                break;
+            case Backend::WebGPU:
                 break;
             }
             return {};
@@ -185,10 +188,9 @@ public:
                 return {false, false, "RHI-BINDLESS-ORIGINAL-EXECUTION-VULKAN-BUFFER-PROFILE"};
             case Backend::Metal:
                 return {true, true, nullptr};
-            case Backend::WebGPU:
-                return {
-                    false, false, "RHI-BINDLESS-ORIGINAL-EXECUTION-WEBGPU-NATIVE-BUFFER-PROFILE"};
             case Backend::WebGL:
+                break;
+            case Backend::WebGPU:
                 break;
             }
             return {};
@@ -201,9 +203,9 @@ public:
                 return {true, true, nullptr};
             case Backend::Metal:
                 return {true, true, nullptr};
-            case Backend::WebGPU:
-                return {false, false, "RHI-BINDLESS-ORIGINAL-EXECUTION-WEBGPU-PROFILE"};
             case Backend::WebGL:
+                break;
+            case Backend::WebGPU:
                 break;
             }
             return {};
@@ -217,9 +219,9 @@ public:
             return {false, false, "RHI-BINDLESS-ORIGINAL-EXECUTION-VULKAN-PROFILE"};
         case Backend::Metal:
             return {false, false, "RHI-BINDLESS-ORIGINAL-EXECUTION-METAL-UNAVAILABLE"};
-        case Backend::WebGPU:
-            return {true, true, nullptr};
         case Backend::WebGL:
+            break;
+        case Backend::WebGPU:
             break;
         }
         return {};

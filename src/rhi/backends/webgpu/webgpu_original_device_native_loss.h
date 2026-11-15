@@ -4,9 +4,10 @@
 #include "rhi/backends/webgpu/webgpu_native_payloads.h"
 #include "rhi/backends/webgpu/webgpu_native_runtime.h"
 #include "rhi/backends/webgpu/webgpu_pipeline_preparation.h"
-#include "rhi/frontend/resource_device_lifetime.h"
-#include "rhi/frontend/resource_device_native_loss.h"
-#include "rhi/frontend/resource_device_validation.h"
+#include "rhi/frontend/diagnostics/device_diagnostic_channel.h"
+#include "rhi/frontend/resource/resource_device_lifetime.h"
+#include "rhi/frontend/resource/resource_device_native_loss.h"
+#include "rhi/frontend/resource/resource_device_validation.h"
 
 namespace arp::test {
 class OriginalObservedNativeLossBindingFixture;
@@ -34,9 +35,10 @@ class WebGpuOriginalDeviceNativeLoss : public rhi::OriginalDeviceNativeLossBindi
 
 public:
     WebGpuOriginalDeviceNativeLoss(ConstructionKey,
-        const rhi::OriginalDeviceLifetime::NativeLossReceiver& receiver,
-        const rhi::OriginalDeviceNativeLossBudget& budget)
-        : receiver_(receiver), budget_(budget)
+        const rhi::OriginalDeviceNativeLossReceiver& receiver,
+        const rhi::OriginalDeviceNativeLossBudget& budget,
+        std::shared_ptr<const rhi::DeviceDiagnosticChannel> diagnostics = {})
+        : receiver_(receiver), budget_(budget), diagnostics_(std::move(diagnostics))
     {}
 
     ~WebGpuOriginalDeviceNativeLoss() override
@@ -45,10 +47,11 @@ public:
     }
 
     static std::shared_ptr<rhi::OriginalDeviceNativeLossBinding> prepare(void* device,
-        const rhi::OriginalDeviceLifetime::NativeLossReceiver& receiver,
+        const rhi::OriginalDeviceNativeLossReceiver& receiver,
         const rhi::OriginalDeviceNativeLossBudget& budget,
         std::shared_ptr<core::CpuMemoryQuota> quota,
-        const char*& diagnostic)
+        const char*& diagnostic,
+        std::shared_ptr<const rhi::DeviceDiagnosticChannel> diagnostics = {})
     {
         if ((diagnostic = rhi::OriginalDeviceNativeLossContract::validateIntent(
                  budget, quota ? quota->limitBytes() : 0u)))
@@ -62,7 +65,7 @@ public:
         try {
             core::CpuMemoryQuotaScope scope(quota);
             auto binding = shareOriginal(core::makeUnique<WebGpuOriginalDeviceNativeLoss>(
-                ConstructionKey{}, receiver, budget));
+                ConstructionKey{}, receiver, budget, std::move(diagnostics)));
             if ((diagnostic = publishNative(device, binding)))
                 return {};
             return binding;
@@ -147,13 +150,17 @@ private:
         auto lease = std::move(binding->nativeCallbackLease_);
         binding->receiver_.deliverNativeLoss();
         binding->afterNativeLoss();
+        if (binding->diagnostics_)
+            binding->diagnostics_->report(
+                rhi::Status::failure("RHI-DEVICE-LOST"), rhi::DiagnosticOperation::Retirement);
         binding->gate_.finishDelivery();
         releaseWebGpuNativeDeviceLossRegistration(binding->nativeState_);
         binding->nativeState_ = 0u;
     }
 
-    const rhi::OriginalDeviceLifetime::NativeLossReceiver receiver_;
+    const rhi::OriginalDeviceNativeLossReceiver receiver_;
     const rhi::OriginalDeviceNativeLossBudget budget_;
+    const std::shared_ptr<const rhi::DeviceDiagnosticChannel> diagnostics_;
     mutable core::runtime::ExternalCallbackGate gate_;
     mutable std::uintptr_t nativeState_ = 0u;
     mutable std::shared_ptr<WebGpuOriginalDeviceNativeLoss> nativeCallbackLease_;
@@ -163,7 +170,8 @@ private:
 // orchestration never imports or releases native handles itself.
 class WebGpuOriginalDeviceLossSource final {
 public:
-    WebGpuOriginalDeviceLossSource();
+    explicit WebGpuOriginalDeviceLossSource(
+        std::shared_ptr<const rhi::DeviceDiagnosticChannel> diagnostics = {});
 
     ~WebGpuOriginalDeviceLossSource()
     {
@@ -175,18 +183,25 @@ public:
 
     WebGpuOriginalDeviceLossSource(const WebGpuOriginalDeviceLossSource&) = delete;
 
+    // Reuse the same retained native source as the original loss/payload joins.
+    // Replacing the browser's device never revives an existing facade.
+    bool matchesCurrentDevice() const noexcept
+    {
+        return WebGpuArtifactCreationNativeMethods::matchesCurrentDevice(device_);
+    }
+
     std::shared_ptr<rhi::OriginalDeviceNativeLossBinding> prepare(
-        const rhi::OriginalDeviceLifetime::NativeLossReceiver& receiver,
+        const rhi::OriginalDeviceNativeLossReceiver& receiver,
         const rhi::OriginalDeviceNativeLossBudget& budget,
         std::shared_ptr<core::CpuMemoryQuota> quota,
         const char*& diagnostic) const
     {
         return WebGpuOriginalDeviceNativeLoss::prepare(
-            device_, receiver, budget, std::move(quota), diagnostic);
+            device_, receiver, budget, std::move(quota), diagnostic, diagnostics_);
     }
 
     std::shared_ptr<rhi::OriginalDeviceNativeLossBinding> prepareObserved(
-        const rhi::OriginalDeviceLifetime::NativeLossReceiver&,
+        const rhi::OriginalDeviceNativeLossReceiver&,
         const rhi::OriginalDeviceNativeLossBudget&,
         const rhi::OriginalDeviceNativeLossObserverRequest&,
         std::shared_ptr<core::CpuMemoryQuota>,
@@ -263,5 +278,6 @@ public:
 
 private:
     void* device_ = nullptr;
+    const std::shared_ptr<const rhi::DeviceDiagnosticChannel> diagnostics_;
 };
 } // namespace arp::rhi_webgpu

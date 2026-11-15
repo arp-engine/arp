@@ -1,5 +1,6 @@
 #pragma once
 #include "rhi/backends/webgpu/webgpu_backend_objects.h"
+#include "rhi/frontend/descriptor/descriptor_buffer_write_validation.h"
 #include "rhi/gpu_device.h"
 
 namespace arp::rhi_webgpu {
@@ -9,8 +10,7 @@ class WebGpuOriginalRuntimeLengthIntervalLowering final {
 public:
 #if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
     template <class Pipeline>
-    static const char* lower(
-        const rhi::OriginalDescriptorBufferBindingContract::IntervalDiagnosticRequest& request,
+    static const char* lower(const rhi::OriginalDescriptorBufferIntervalRequest& request,
         const rhi::GpuDevice& device,
         const std::shared_ptr<Pipeline>& pipeline,
         const std::shared_ptr<const rhi::OriginalCommandBufferLease>& buffer,
@@ -38,7 +38,7 @@ public:
 
     template <class Pipeline>
     static const char* lowerBindingDiagnostic(
-        const rhi::OriginalDescriptorBufferBindingContract::IntervalDiagnosticRequest& request,
+        const rhi::OriginalDescriptorBufferIntervalRequest& request,
         const rhi::GpuDevice& device,
         const std::shared_ptr<Pipeline>& pipeline,
         const std::shared_ptr<const rhi::OriginalCommandBufferLease>& buffer,
@@ -66,7 +66,7 @@ public:
 
     template <class Pipeline>
     static const char* lowerTargetMemoryBindingDiagnostic(
-        const rhi::OriginalTargetMemoryIntervalContract::Request& request,
+        const rhi::OriginalTargetMemoryIntervalRequest& request,
         const rhi::GpuDevice& device,
         const std::shared_ptr<Pipeline>& pipeline,
         const std::shared_ptr<const rhi::OriginalCommandBufferLease>& buffer,
@@ -112,8 +112,8 @@ private:
         displacement = 0u;
         using Contract = rhi::OriginalDescriptorBufferBindingContract;
         using Observation = std::conditional_t<targetMemory,
-            rhi::OriginalTargetMemoryIntervalContract::Observation,
-            Contract::IntervalDiagnosticObservation>;
+            rhi::OriginalTargetMemoryIntervalObservation,
+            rhi::OriginalDescriptorBufferIntervalObservation>;
         Observation observation;
         const auto* id = [&]() -> const char* {
             if constexpr (targetMemory)

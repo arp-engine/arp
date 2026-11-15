@@ -1,5 +1,6 @@
 #pragma once
 #include "original_pipeline_factory_registration_fixture.h"
+#include "rhi/frontend/pipeline/pipeline_state_copy.h"
 
 namespace arp::test {
 class OriginalPipelineFullDefinitionFixture final {
@@ -38,8 +39,8 @@ class OriginalPipelineFullDefinitionFixture final {
     {
         auto result = create();
         assert(result);
-        assert(!result->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, domain));
-        assert(!result->prepareOriginalResourceRegistration(b, metadata));
+        assert(result->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, domain).ok());
+        assert(result->prepareOriginalResourceRegistration(b, metadata).ok());
         return result;
     }
 
@@ -150,7 +151,8 @@ public:
         std::shared_ptr<rhi::PipelineLayout> layout;
         {
             core::CpuMemoryQuotaScope scope(objects);
-            layout = core::shareUnique(original->createOriginalPipelineLayout(layoutDesc));
+            layout =
+                core::shareUnique(original->createOriginalPipelineLayout(layoutDesc).takeValue());
         }
         assert(layout);
         const auto allocation = core::inspectCpuAllocationContaining(layout.get());
@@ -170,25 +172,32 @@ public:
         {
             core::CpuMemoryQuotaLease full(metadata, bytes - baseline);
             assert(full.charged());
-            assert(!factory());
-            is(original->lastOriginalResourceRegistrationDiagnostic().data(),
-                "RHI-ORIGINAL-REGISTRATION-ALLOCATION");
+            {
+                auto failure = factory();
+                assert(!failure);
+                assert(
+                    failure.status().diagnosticIdView() == "RHI-ORIGINAL-REGISTRATION-ALLOCATION");
+            }
         }
         const auto selected = desc.computeShader;
         desc.computeShader.entryPoint = "missing-full-definition-entry";
-        assert(!factory());
-        is(original->lastOriginalResourceRegistrationDiagnostic().data(),
-            "RHI-ORIGINAL-TYPED-PIPELINE-ENTRY");
+        {
+            auto failure = factory();
+            assert(!failure);
+            assert(failure.status().diagnosticIdView() == "RHI-ORIGINAL-TYPED-PIPELINE-ENTRY");
+        }
         assert(metadata->liveBytes() == baseline);
         desc.computeShader = selected;
         const auto reflectionPath = package.artifacts.reflectionPath;
         package.artifacts.reflectionPath = "missing-original-full-definition.reflection.yaml";
-        assert(!factory());
-        is(original->lastOriginalResourceRegistrationDiagnostic().data(),
-            "RHI-ORIGINAL-TYPED-SHADER-DECLARATION");
+        {
+            auto failure = factory();
+            assert(!failure);
+            assert(failure.status().diagnosticIdView() == "RHI-ORIGINAL-TYPED-SHADER-DECLARATION");
+        }
         assert(metadata->liveBytes() == baseline);
         package.artifacts.reflectionPath = reflectionPath;
-        auto pipeline = factory();
+        auto pipeline = factory().takeValue();
         assert(pipeline && !pipeline->originalFullDefinitionDiagnostic());
         auto foreign = create();
         assert(foreign);
@@ -198,7 +207,7 @@ public:
         core::UniquePtr<rhi::ComputePipeline> ordinary;
         {
             core::CpuMemoryQuotaScope scope(objects);
-            ordinary = original->createComputePipeline(desc);
+            ordinary = original->createComputePipeline(desc).takeValue();
         }
         assert(ordinary);
         is(ordinary->originalFullDefinitionDiagnostic(), "RHI-ORIGINAL-REGISTRATION-EXPIRED");
@@ -236,24 +245,27 @@ public:
         auto policy = budget();
         policy.maxRetainedOwners = 10u; // fixed3 + layout2 + five-owner pipeline.
         original = device(create, domain, metadata, policy);
-        layout = core::shareUnique(original->createOriginalPipelineLayout(layoutDesc));
+        layout = core::shareUnique(original->createOriginalPipelineLayout(layoutDesc).takeValue());
         assert(layout);
         desc.layout = layout.get();
         desc.computeShader = selected;
         desc.shaderPackage = &package;
-        pipeline = factory();
+        pipeline = factory().takeValue();
         assert(pipeline && !pipeline->originalFullDefinitionDiagnostic());
         pipeline.reset();
         layout.reset();
         original.reset();
         policy.maxRetainedOwners = 9u;
         original = device(create, domain, metadata, policy);
-        layout = core::shareUnique(original->createOriginalPipelineLayout(layoutDesc));
+        layout = core::shareUnique(original->createOriginalPipelineLayout(layoutDesc).takeValue());
         assert(layout);
         desc.layout = layout.get();
-        assert(!factory());
-        is(original->lastOriginalResourceRegistrationDiagnostic().data(),
-            "RHI-ORIGINAL-REGISTRATION-OWNER-CAPACITY");
+        {
+            auto failure = factory();
+            assert(!failure);
+            assert(
+                failure.status().diagnosticIdView() == "RHI-ORIGINAL-REGISTRATION-OWNER-CAPACITY");
+        }
         layout.reset();
         original.reset();
         assert(!domain->liveBytes() && !metadata->liveBytes() && !objects->liveBytes());
@@ -285,7 +297,8 @@ public:
             },
             domain,
             metadata);
-        auto layout = core::shareUnique(original->createOriginalPipelineLayout(layoutDesc));
+        auto layout =
+            core::shareUnique(original->createOriginalPipelineLayout(layoutDesc).takeValue());
         assert(layout);
         rhi::RenderPipelineDesc desc;
         desc.label = "original-graphics-full-definition-factory";
@@ -310,7 +323,7 @@ public:
         CpuQuotaFactoryFixture pressure(metadata);
         const auto peak = pressure.measure(factory);
         pressure.verify(peak, factory);
-        auto pipeline = factory();
+        auto pipeline = factory().takeValue();
         assert(pipeline && !pipeline->originalFullDefinitionDiagnostic());
         const auto* definition = pipeline->originalRenderPipelineDefinition();
         assert(definition && !pipeline->originalComputePipelineDefinition());

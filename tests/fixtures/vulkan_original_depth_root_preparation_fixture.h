@@ -17,16 +17,17 @@ struct VulkanDepthRootBackendFixture {
         const std::shared_ptr<const rhi::BindlessPreparedComputeBinding>&,
         bool execute)
     {
-        auto encoder = device.createCommandEncoder({"native cold depth execution gate", 1u, 1u});
+        auto encoder =
+            device.createCommandEncoder({"native cold depth execution gate", 1u, 1u}).takeValue();
         assert(encoder);
         auto pass = encoder->beginComputePass({"native cold depth execution gate"});
         assert(pass);
-        const auto denied = pass->setPipeline(*pipeline);
-        assert(!denied.success
-            && denied.diagnostics
+        const auto denied = pass.value()->setPipeline(*pipeline);
+        assert(!denied.ok()
+            && denied.status().diagnosticIdView()
                 == (execute ? "RHI-BINDLESS-ORIGINAL-EXECUTION-PUBLIC-ROOT-REQUIRED"
                             : "RHI-BINDLESS-ORIGINAL-PREPARATION-NOT-EXECUTABLE"));
-        assert(pass->end().success);
+        assert(pass.value()->end().ok());
     }
 
     template <class Root, class Snapshot, class Proof>

@@ -1,5 +1,5 @@
 #include "renderer/deployment/native_renderer_deployment_bridge.h"
-#include "rhi/semantics/fallback_plan.h"
+#include "rhi/frontend/device/fallback_planner.h"
 
 #include <array>
 #include <cassert>
@@ -36,7 +36,7 @@ constexpr std::array features{EngineFeature::PushConstants,
     EngineFeature::Rg16FloatStorageTexture,
     EngineFeature::Rgba16FloatStorageTexture,
     EngineFeature::StorageBufferBinding,
-    EngineFeature::SceneGeometryRayQuery,
+    EngineFeature::StructuredStorageBufferPair,
     EngineFeature::IndirectDraw,
     EngineFeature::MultiDrawIndirectCount};
 constexpr std::array fallbackModes{FallbackMode::Native,
@@ -276,6 +276,7 @@ public:
         for (const bool restrict : {false, true}) {
             // Explicit failing report resource; all other fields use their own defaults.
             DeviceCapabilities caps{Backend::Null,
+                {},
                 {},
                 {},
                 {},

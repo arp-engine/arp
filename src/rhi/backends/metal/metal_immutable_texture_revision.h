@@ -1,5 +1,5 @@
 #pragma once
-#include "rhi/frontend/bindless_image_and_indirect_validation.h"
+#include "rhi/frontend/bindless/bindless_image_and_indirect_validation.h"
 
 namespace arp::rhi_metal {
 class MetalRhiClosedConsumerImages;

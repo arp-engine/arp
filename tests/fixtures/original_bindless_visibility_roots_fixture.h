@@ -2,12 +2,13 @@
 #include "bindless_package_request_fixture.h"
 #include "original_command_upload_stream_builder_fixture.h"
 #include "rhi/backends/null/null_backend.h"
-#include "rhi/frontend/bindless_graphics_binding.h"
-#include "rhi/frontend/bindless_produced_program.h"
-#include "rhi/frontend/bindless_root_readback_sequence.h"
-#include "rhi/frontend/command_state.h"
-#include "rhi/frontend/visibility_root_consumer.h"
-#include "rhi/frontend/visibility_root_readback.h"
+#include "rhi/frontend/bindless/bindless_graphics_binding.h"
+#include "rhi/frontend/bindless/bindless_produced_program.h"
+#include "rhi/frontend/bindless/bindless_root_readback_sequence.h"
+#include "rhi/frontend/command/command_state.h"
+#include "rhi/frontend/command/visibility_root_consumer.h"
+#include "rhi/frontend/command/visibility_root_readback.h"
+#include "rhi/frontend/resource/resource_device_validation.h"
 #include "rhi/gpu_extensions.h"
 
 #include <cstdio>
@@ -42,12 +43,13 @@ public:
              streamQuota = quota();
         auto device = createNullDevice();
         const char* id = nullptr;
-        require(device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, cpu}, quota()));
+        require(
+            device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, cpu}, quota()).diagnosticId());
         // Original workload buffers plus three independent snapshot buffers
         // for the cross-snapshot scope identity check below.
         OriginalResourceRegistrationBudget registry{3u, true, 19u, 2u, 2u, 256u, cpu};
         registry.maxDescriptorArenas = registry.maxDescriptorSets = 3u;
-        require(device->prepareOriginalResourceRegistration(registry, quota()));
+        require(device->prepareOriginalResourceRegistration(registry, quota()).diagnosticId());
         auto* extension =
             static_cast<BindlessCrossExtension*>(device->queryInterface(kExtensionBindlessCross));
         assert(extension && package->gpuVisibilityConsumerContractVersion() == 2u);
@@ -85,7 +87,7 @@ public:
         std::array<std::uint32_t, 10u> roles{};
         const OriginalCommandResourceLeaseBudget leaseBudget{1u, true, 2u, cpu};
         const auto buffer = [&](BufferDesc desc) {
-            auto object = device->createBuffer(desc);
+            auto object = device->createBuffer(desc).takeValue();
             assert(object);
             auto lease =
                 OriginalCommandBufferLease::prepareOriginal(object, leaseBudget, sourceQuota, id);
@@ -102,12 +104,12 @@ public:
             desc.usage = attachment ? TextureUsage::RenderAttachment : TextureUsage::Sampled;
             desc.initialState =
                 attachment ? ResourceState::ColorAttachment : ResourceState::ShaderRead;
-            auto object = device->createTexture(desc);
+            auto object = device->createTexture(desc).takeValue();
             assert(object);
             TextureViewDesc vd;
             vd.format = desc.format;
             vd.usage = desc.usage;
-            auto view = device->createTextureView(*object, vd);
+            auto view = device->createTextureView(*object, vd).takeValue();
             assert(view);
             auto parent =
                 OriginalCommandTextureLease::prepareOriginal(object, leaseBudget, sourceQuota, id);
@@ -327,10 +329,12 @@ public:
         {
             core::CpuMemoryQuotaScope scope(sourceQuota);
             arena = core::shareUnique(
-                device->createOriginalDescriptorArena({"visibility-aliases", 1u, 4u}));
+                device->createOriginalDescriptorArena({"visibility-aliases", 1u, 4u}).takeValue());
             assert(arena);
-            set = device->allocateOriginalDescriptorSet(
-                arena, {"visibility-aliases", aliasDefinition.layout});
+            set = device
+                      ->allocateOriginalDescriptorSet(
+                          arena, {"visibility-aliases", aliasDefinition.layout})
+                      .takeValue();
             assert(set);
         }
         std::array<OriginalCommandDescriptorSetElement, 4u> aliases;

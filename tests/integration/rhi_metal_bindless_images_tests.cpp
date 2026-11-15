@@ -2,7 +2,7 @@
 #include "rhi/backends/metal/metal_backend_objects.h"
 #include "rhi/backends/metal/metal_bindless_validation.h"
 #include "rhi/backends/metal/metal_device.h"
-#include "rhi/frontend/bindless_compute_binding.h"
+#include "rhi/frontend/bindless/bindless_compute_binding.h"
 #include "rhi/gpu_extensions.h"
 #include "tests/fixtures/metal_completed_texture_root_fixture.h"
 #include "tests/fixtures/metal_original_bindless_root_fixture.h"
@@ -12,6 +12,7 @@
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <utility>
 
 #ifdef NDEBUG
 #error Metal bindless image tests require assertions
@@ -33,22 +34,22 @@ class ImageExecutionFixture final {
 public:
     static void verifySamplerNativeOwnerAdmission(const MetalRhiDeviceDesc& desc)
     {
-        auto device = createMetalRhiDevice(desc);
+        auto device = createMetalRhiDevice(desc).takeValue();
         assert(device);
-        auto first = device->createSampler({});
+        auto first = device->createSampler({}).takeValue();
         assert(first);
         auto native = metalRhiNativePayloadFor(*first);
         assert(native);
         const auto original = native->resource.nativeObject;
         const auto foreign = core::makeShared<std::uint32_t>(0u);
         native->resource.nativeObject = std::shared_ptr<void>(foreign, original.get());
-        auto second = device->createSampler({});
+        auto second = device->createSampler({}).takeValue();
         assert(second);
         auto secondNative = metalRhiNativePayloadFor(*second);
         assert(secondNative);
         assert(!core::SharedOwnerProjection::sameControlBlock(
             secondNative->resource.nativeObject, foreign));
-        auto third = device->createSampler({});
+        auto third = device->createSampler({}).takeValue();
         assert(third);
         const auto thirdNative = metalRhiNativePayloadFor(*third);
         assert(thirdNative);
@@ -74,9 +75,10 @@ public:
         desc.memoryBudgetBytes = 16u * 1024u * 1024u;
         desc.uploadStagingPageSizeBytes = 4096u;
         desc.uploadStagingMaxPageCount = 1u;
+        desc.uploadStagingMetadata = {2u * (2u + 1u), 64u * 1024u};
         desc.enableBindlessCompute = true;
         // Base opt-in must retain its buffer-only operation allowlist.
-        auto base = createMetalRhiDevice(desc);
+        auto base = createMetalRhiDevice(desc).takeValue();
         assert(base);
         auto* baseExtension =
             static_cast<BindlessCrossExtension*>(base->queryInterface(kExtensionBindlessCross));
@@ -84,7 +86,7 @@ public:
             && baseExtension->capabilities().support[2u][0u].operations == BindlessOperation::None
             && !baseExtension->capabilities().support[2u][1u].nonUniform);
         desc.enableBindlessComputeImages = true;
-        device_ = createMetalRhiDevice(desc);
+        device_ = createMetalRhiDevice(desc).takeValue();
         assert(device_);
         extension_ =
             static_cast<BindlessCrossExtension*>(device_->queryInterface(kExtensionBindlessCross));
@@ -131,29 +133,39 @@ public:
         for (unsigned i = 0u; i < images_.size(); ++i) {
             const auto sampledFormat =
                 wrongSampledFormat ? TextureFormat::R32Float : TextureFormat::Rgba8Unorm;
-            images_[i] = device_->createTexture({"IndexedSampledMipImage",
-                {2u, 1u, 1u},
-                sampledFormat,
-                TextureUsage::Sampled | TextureUsage::CopyDst,
-                MemoryUsage::GpuOnly,
-                ResourceState::Undefined,
-                2u});
-            outputs_[i] = device_->createTexture({"IndexedStorageImage",
-                {1u, 1u, 1u},
-                TextureFormat::R32Float,
-                TextureUsage::Storage | TextureUsage::CopyDst | TextureUsage::CopySrc,
-                MemoryUsage::GpuOnly,
-                ResourceState::Undefined});
+            images_[i] = device_
+                             ->createTexture({"IndexedSampledMipImage",
+                                 {2u, 1u, 1u},
+                                 sampledFormat,
+                                 TextureUsage::Sampled | TextureUsage::CopyDst,
+                                 MemoryUsage::GpuOnly,
+                                 ResourceState::Undefined,
+                                 2u})
+                             .takeValue();
+            outputs_[i] =
+                device_
+                    ->createTexture({"IndexedStorageImage",
+                        {1u, 1u, 1u},
+                        TextureFormat::R32Float,
+                        TextureUsage::Storage | TextureUsage::CopyDst | TextureUsage::CopySrc,
+                        MemoryUsage::GpuOnly,
+                        ResourceState::Undefined})
+                    .takeValue();
             assert(images_[i] && outputs_[i]);
-            imageViews_[i] = device_->createTextureView(*images_[i],
-                {"IndexedSampledView",
-                    sampledFormat,
-                    TextureUsage::Sampled,
-                    TextureViewDimension::Texture2D,
-                    0u,
-                    2u});
-            outputViews_[i] = device_->createTextureView(*outputs_[i],
-                {"IndexedStorageView", TextureFormat::R32Float, TextureUsage::Storage});
+            imageViews_[i] = device_
+                                 ->createTextureView(*images_[i],
+                                     {"IndexedSampledView",
+                                         sampledFormat,
+                                         TextureUsage::Sampled,
+                                         TextureViewDimension::Texture2D,
+                                         0u,
+                                         2u})
+                                 .takeValue();
+            outputViews_[i] =
+                device_
+                    ->createTextureView(*outputs_[i],
+                        {"IndexedStorageView", TextureFormat::R32Float, TextureUsage::Storage})
+                    .takeValue();
             SamplerDesc sampler;
             sampler.label = i ? "IndexedLinear" : "IndexedNearest";
             sampler.minFilter = sampler.magFilter =
@@ -161,15 +173,18 @@ public:
             sampler.mipFilter = SamplerMipFilter::Nearest;
             if (comparison && i == 0u)
                 sampler.compareOp = CompareOp::Less;
-            samplers_[i] = device_->createSampler(sampler);
-            results_[i] = device_->createBuffer({"IndexedImageResults",
-                sizeof(initialResults),
-                ResourceUsage::StorageBuffer | ResourceUsage::CopySrc,
-                MemoryUsage::CpuToGpu,
-                ResourceState::ShaderWrite});
+            samplers_[i] = device_->createSampler(sampler).takeValue();
+            results_[i] = device_
+                              ->createBuffer({"IndexedImageResults",
+                                  sizeof(initialResults),
+                                  ResourceUsage::StorageBuffer | ResourceUsage::CopySrc,
+                                  MemoryUsage::CpuToGpu,
+                                  ResourceState::ShaderWrite})
+                              .takeValue();
             assert(imageViews_[i] && outputViews_[i] && samplers_[i] && results_[i]);
-            check(
-                device_->writeBuffer(*results_[i], initialResults.data(), sizeof(initialResults)));
+
+            device_->writeBuffer(*results_[i], initialResults.data(), sizeof(initialResults))
+                .requireSuccess();
         }
         upload();
         for (unsigned i = 0u; i < images_.size(); ++i) {
@@ -253,26 +268,26 @@ public:
                    {true, snapshot_, pipeline, snapshot_->plan(), snapshot_->generation()},
                    diagnostic_)
             && shortBytes.liveBindings() == 0u && shortBytes.chargedBytes() == 0u);
-        auto encoder = device_->createCommandEncoder({"IndexedImages", 1u, 1u});
+        auto encoder = device_->createCommandEncoder({"IndexedImages", 1u, 1u}).takeValue();
         assert(encoder);
         auto pass = encoder->beginComputePass({"IndexedImages"});
         assert(pass);
-        check(pass->setPipeline(*pipeline));
-        auto* indexed =
-            static_cast<BindlessPassExtension*>(pass->queryInterface(kExtensionBindlessCross));
+        pass.value()->setPipeline(*pipeline).status().requireSuccess();
+        auto* indexed = static_cast<BindlessPassExtension*>(
+            pass.value()->queryInterface(kExtensionBindlessCross));
         assert(indexed);
-        assert(!indexed->bindPreparedComputeBinding(binding, BindlessAccessArray(nullptr, 0u))
-                .success);
+        assert(
+            !indexed->bindPreparedComputeBinding(binding, BindlessAccessArray(nullptr, 0u)).ok());
         const BindlessAccessArray accesses(accesses_.data(), accesses_.size());
         const auto sampled = accesses_[0u];
         accesses_[0u].resource = {};
-        assert(!indexed->bindPreparedComputeBinding(binding, accesses).success);
+        assert(!indexed->bindPreparedComputeBinding(binding, accesses).ok());
         accesses_[0u] = sampled;
         const auto storage = accesses_[1u];
         accesses_[1u].access = ResourceAccess::ShaderRead;
-        assert(!indexed->bindPreparedComputeBinding(binding, accesses).success);
+        assert(!indexed->bindPreparedComputeBinding(binding, accesses).ok());
         accesses_[1u] = storage;
-        check(indexed->bindPreparedComputeBinding(binding, accesses));
+        indexed->bindPreparedComputeBinding(binding, accesses).status().requireSuccess();
         auto prepared = metalRhiPreparedComputePayloadFor(*binding);
         assert(prepared);
         const auto native = metalRhiNativePayloadFor(*encoder);
@@ -280,45 +295,55 @@ public:
         const auto allocations = core::defaultCpuAllocator().stats().allocationCount;
         for (unsigned i = 0u; i < 32u; ++i)
             assert(native->recordPreparedComputeBinding(prepared, binding, diagnostic_));
-        check(pass->dispatch(1u, 1u, 1u));
+        pass.value()->dispatch(1u, 1u, 1u).status().requireSuccess();
         assert(core::defaultCpuAllocator().stats().allocationCount == allocations);
-        check(pass->end());
+        pass.value()->end().status().requireSuccess();
         assert(core::defaultCpuAllocator().stats().allocationCount == allocations);
         assert(native->stats()->nativeBindlessFaultOutcomePreparationCount == 1u
             && native->stats()->nativeBindlessFaultOutcomeConsumeCount == 1u);
         const auto rowBytes = kTextureUploadRowPitchAlignment;
-        auto readback = device_->createBuffer({"IndexedImageReadback",
-            2u * rowBytes + 2u * sizeof(initialResults),
-            ResourceUsage::CopyDst,
-            MemoryUsage::GpuToCpu,
-            ResourceState::CopyDst});
+        auto readback = device_
+                            ->createBuffer({"IndexedImageReadback",
+                                2u * rowBytes + 2u * sizeof(initialResults),
+                                ResourceUsage::CopyDst,
+                                MemoryUsage::GpuToCpu,
+                                ResourceState::CopyDst})
+                            .takeValue();
         assert(readback);
         for (unsigned i = 0u; i < outputs_.size(); ++i) {
-            check(encoder->transition(
-                *outputs_[i], ResourceState::ShaderWrite, ResourceState::CopySrc));
-            check(encoder->transition(
-                *results_[i], ResourceState::ShaderWrite, ResourceState::CopySrc));
+            encoder->transition(*outputs_[i], ResourceState::ShaderWrite, ResourceState::CopySrc)
+                .status()
+                .requireSuccess();
+            encoder->transition(*results_[i], ResourceState::ShaderWrite, ResourceState::CopySrc)
+                .status()
+                .requireSuccess();
         }
         auto copy = encoder->beginTransferPass({"IndexedImageReadback"});
         assert(copy);
         for (unsigned i = 0u; i < outputs_.size(); ++i) {
-            check(copy->copyTextureToBuffer({outputs_[i]->id(),
-                readback->id(),
-                defaultTextureSubresourceRange(outputs_[i]->desc()),
-                i * rowBytes,
-                rowBytes,
-                1u,
-                outputs_[i]->desc().extent}));
-            check(copy->copyBufferToBuffer({results_[i]->id(),
-                readback->id(),
-                0u,
-                2u * rowBytes + i * sizeof(initialResults),
-                sizeof(initialResults)}));
+            copy.value()
+                ->copyTextureToBuffer({outputs_[i]->id(),
+                    readback->id(),
+                    defaultTextureSubresourceRange(outputs_[i]->desc()),
+                    i * rowBytes,
+                    rowBytes,
+                    1u,
+                    outputs_[i]->desc().extent})
+                .status()
+                .requireSuccess();
+            copy.value()
+                ->copyBufferToBuffer({results_[i]->id(),
+                    readback->id(),
+                    0u,
+                    2u * rowBytes + i * sizeof(initialResults),
+                    sizeof(initialResults)})
+                .status()
+                .requireSuccess();
         }
-        check(copy->end());
+        copy.value()->end().status().requireSuccess();
         auto commands = encoder->finish();
         assert(commands);
-        auto nativeCommands = metalRhiNativePayloadFor(*commands);
+        auto nativeCommands = metalRhiNativePayloadFor(*commands.value());
         assert(nativeCommands);
         const auto generation = snapshot_->generation();
         std::weak_ptr<const BindlessPreparedComputeBinding> observed = binding;
@@ -327,7 +352,7 @@ public:
             metalRhiNativePayloadFor(*samplers_[0]);
         binding.reset();
         pipeline.reset();
-        pass.reset();
+        std::move(pass).takeValue().reset();
         encoder.reset();
         snapshot_.reset();
         snapshots_.reset();
@@ -345,7 +370,7 @@ public:
         prepared.reset();
         assert(!observed.expired() && !observedSampler.expired() && pool.liveBindings() == 1u);
         if (abandon) {
-            commands.reset();
+            std::move(commands).takeValue().reset();
             assert(observed.expired() && pool.liveBindings() == 0u && pool.chargedBytes() == 0u);
             assert(observedPrepared.expired() && observedSampler.expired());
             assert(nativeCommands->bindlessFaultReport(generation).status
@@ -353,33 +378,37 @@ public:
             std::puts("imagePreparationCancellation: passed");
             return;
         }
-        auto timeline = device_->createTimelineSemaphore(0u);
-        auto fence = explicitFence ? device_->createFence() : core::UniquePtr<GpuFence>{};
+        auto timeline = device_->createTimelineSemaphore(0u).takeValue();
+        auto fence =
+            explicitFence ? device_->createFence().takeValue() : core::UniquePtr<GpuFence>{};
         auto completion = nativeCommands->preparedCompletionState();
         assert(timeline && completion && !completion->isComplete() && (fence || !explicitFence));
         const auto submitAllocations = core::defaultCpuAllocator().stats().allocationCount;
-        check(device_->queue().submit(*commands,
-            delayed ? timeline.get() : nullptr,
-            delayed ? 1u : 0u,
-            nullptr,
-            0u,
-            fence.get()));
+        device_->queue()
+            .submit(*commands.value(),
+                delayed ? timeline.get() : nullptr,
+                delayed ? 1u : 0u,
+                nullptr,
+                0u,
+                fence.get())
+            .status()
+            .requireSuccess();
         // Query-free explicit-fence submission allocates only the actual wait
         // command owner; resource and fault completion state is preallocated.
         assert(core::defaultCpuAllocator().stats().allocationCount
             == submitAllocations + (delayed ? 1u : 0u));
-        commands.reset();
+        std::move(commands).takeValue().reset();
         if (delayed) {
             assert((fence ? !fence->isSignaled() : !completion->isComplete()) && !observed.expired()
                 && pool.liveBindings() == 1u);
             assert(nativeCommands->bindlessFaultReport(generation).status
                 == BindlessFaultValidationStatus::Pending);
-            timeline->signal(1u);
+            timeline->signal(1u).requireSuccess();
         }
         if (fence)
             fence->wait();
         else
-            completion->wait();
+            completion->wait().requireSuccess();
         assert(observed.expired() && pool.liveBindings() == 0u && pool.chargedBytes() == 0u);
         assert(observedPrepared.expired() && observedSampler.expired());
         const auto report = nativeCommands->bindlessFaultReport(generation);
@@ -421,13 +450,19 @@ public:
 private:
     void upload()
     {
-        auto encoder = device_->createCommandEncoder({"ImageFixtureUpload"});
+        CommandEncoderDesc recording{"ImageFixtureUpload"};
+        recording.maxStagingUploads = static_cast<std::uint32_t>(images_.size()) * (2u + 1u);
+        recording.maxStagingUploadMetadataBytes =
+            CommandEncoderDesc::stagingUploadMetadataBytesRequired(recording.maxStagingUploads);
+        auto encoder = device_->createCommandEncoder(recording).takeValue();
         assert(encoder);
         for (unsigned i = 0u; i < images_.size(); ++i) {
-            check(
-                encoder->transition(*images_[i], ResourceState::Undefined, ResourceState::CopyDst));
-            check(encoder->transition(
-                *outputs_[i], ResourceState::Undefined, ResourceState::CopyDst));
+            encoder->transition(*images_[i], ResourceState::Undefined, ResourceState::CopyDst)
+                .status()
+                .requireSuccess();
+            encoder->transition(*outputs_[i], ResourceState::Undefined, ResourceState::CopyDst)
+                .status()
+                .requireSuccess();
         }
         auto pass = encoder->beginTransferPass({"ImageFixtureUpload"});
         assert(pass);
@@ -455,7 +490,7 @@ private:
                 upload.rowsPerImage = 1u;
                 upload.pixelData = pixels.data();
                 upload.pixelDataSize = pixels.size();
-                check(pass->uploadTexture(upload));
+                pass.value()->uploadTexture(upload).status().requireSuccess();
             }
             std::array<std::uint8_t, kTextureUploadRowPitchAlignment> initial{};
             const float value = i == 0u ? 0.25f : 0.75f;
@@ -469,18 +504,20 @@ private:
             upload.rowsPerImage = 1u;
             upload.pixelData = initial.data();
             upload.pixelDataSize = initial.size();
-            check(pass->uploadTexture(upload));
+            pass.value()->uploadTexture(upload).status().requireSuccess();
         }
-        check(pass->end());
+        pass.value()->end().status().requireSuccess();
         for (unsigned i = 0u; i < images_.size(); ++i) {
-            check(encoder->transition(
-                *images_[i], ResourceState::CopyDst, ResourceState::ShaderRead));
-            check(encoder->transition(
-                *outputs_[i], ResourceState::CopyDst, ResourceState::ShaderWrite));
+            encoder->transition(*images_[i], ResourceState::CopyDst, ResourceState::ShaderRead)
+                .status()
+                .requireSuccess();
+            encoder->transition(*outputs_[i], ResourceState::CopyDst, ResourceState::ShaderWrite)
+                .status()
+                .requireSuccess();
         }
         auto commands = encoder->finish();
         assert(commands);
-        check(device_->queue().submit(*commands));
+        device_->queue().submit(*commands.value()).status().requireSuccess();
         device_->waitIdle();
     }
 
@@ -519,10 +556,11 @@ int main(int argc, char** argv)
         desc.memoryBudgetBytes = 16u * 1024u * 1024u;
         desc.uploadStagingPageSizeBytes = 4096u;
         desc.uploadStagingMaxPageCount = 1u;
+        desc.uploadStagingMetadata = {2u * (2u + 1u), 64u * 1024u};
         desc.enableBindlessCompute = desc.enableBindlessComputeImages = true;
         core::UniquePtr<GpuDevice> captureDevice;
         if (captureColor) {
-            captureDevice = createMetalRhiDevice(desc);
+            captureDevice = createMetalRhiDevice(desc).takeValue();
             assert(captureDevice);
             FrameCaptureRequest request;
             request.outputPath = argv[3];
@@ -544,7 +582,7 @@ int main(int argc, char** argv)
                     color->artifact().physicalLayout.bindings.front().textureViewDimension
                     == TextureViewDimension::Texture2DArray;
                 test::validateOriginalBindlessRootSource(color,
-                    createMetalRhiDevice(desc),
+                    createMetalRhiDevice(desc).takeValue(),
                     fault ? "faultMain" : "cleanMain",
                     false,
                     run,
@@ -573,10 +611,11 @@ int main(int argc, char** argv)
         desc.memoryBudgetBytes = 16u * 1024u * 1024u;
         desc.uploadStagingPageSizeBytes = 4096u;
         desc.uploadStagingMaxPageCount = 1u;
+        desc.uploadStagingMetadata = {2u * (2u + 1u), 64u * 1024u};
         desc.enableBindlessCompute = desc.enableBindlessComputeImages = true;
         ImageExecutionFixture::verifySamplerNativeOwnerAdmission(desc);
         arp::test::validateOriginalBindlessRootSource(package,
-            createMetalRhiDevice(desc),
+            createMetalRhiDevice(desc).takeValue(),
             "cleanMain",
             false,
             arp::test::MetalOriginalBindlessRootFixture{});

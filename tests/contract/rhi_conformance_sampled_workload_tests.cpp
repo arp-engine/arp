@@ -1,28 +1,108 @@
 #include "core/hash/sha256.h"
 #include "core/io/file_io.h"
-#include "rhi/conformance/sampled_command_contract.h"
-#include "rhi/conformance/sampled_execution.h"
 #include "rhi/conformance/sampled_workload.h"
-#include "rhi/frontend/command_encoder_base.h"
+#include "rhi/frontend/command/command_encoder_base.h"
+#include "rhi/frontend/command/prototype_command_batch_validation.h"
+#include "rhi/frontend/model/resource_access_scope.h"
+#include "rhi/semantics/command_lowering.h"
 
 #include <cassert>
 #include <cstring>
 
+namespace {
+using namespace arp::rhi;
+
+// Test workload expectations only. Legal public commands need not match these
+// exact draws, scopes or dynamic states and are not rejected by this oracle.
+class SampledWorkloadExpectations final {
+public:
+    static bool imageScopes(const ResourceBarrierDesc& desc) noexcept
+    {
+        for (const auto& scope :
+            {semantics::ResourceAccessScope{desc.before, desc.sourceStages, desc.sourceAccess},
+                semantics::ResourceAccessScope{
+                    desc.after, desc.destinationStages, desc.destinationAccess}}) {
+            if (scope.state == ResourceState::Undefined) {
+                if (scope.stages != PipelineStage::TopOfPipe
+                    || scope.access != ResourceAccess::None)
+                    return false;
+                continue;
+            }
+            if (semantics::validateResourceAccessScope(scope))
+                return false;
+            switch (scope.state) {
+            case ResourceState::ColorAttachment:
+                if ((scope.access & ResourceAccess::ColorAttachmentWrite) == ResourceAccess::None)
+                    return false;
+                break;
+            case ResourceState::ShaderRead:
+                if ((scope.stages & PipelineStage::FragmentShader) == PipelineStage::None)
+                    return false;
+                break;
+            case ResourceState::Present:
+                break;
+            default:
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static bool viewport(const ViewportState& v, Extent2D extent) noexcept
+    {
+        return v.x == 0 && v.y == 0 && v.width == extent.width && v.height == extent.height
+            && v.minDepth == 0 && v.maxDepth == 1;
+    }
+
+    static bool scissor(const ScissorState& s, Extent2D extent) noexcept
+    {
+        return s.x == 0 && s.y == 0 && s.width == extent.width && s.height == extent.height;
+    }
+
+    static bool push(const ConformanceSampledDraw& draw,
+        ShaderStage stages,
+        std::uint32_t offset,
+        std::uint32_t size,
+        const void* bytes) noexcept
+    {
+        return stages == (ShaderStage::Vertex | ShaderStage::Fragment) && !offset
+            && size == sizeof(draw.push) && bytes && !std::memcmp(bytes, draw.push.data(), size);
+    }
+
+    static bool draw(const ConformanceSampledDraw& draw,
+        bool indexed,
+        std::uint32_t count,
+        std::uint32_t instances,
+        std::uint32_t first,
+        std::int32_t offset,
+        std::uint32_t firstInstance,
+        std::uint32_t bindings) noexcept
+    {
+        return indexed == draw.indexed && count == 3 && instances == 1 && !first && !offset
+            && !firstInstance && bindings == (indexed ? 127u : 63u);
+    }
+};
+} // namespace
+
 int main()
 {
     using namespace arp;
-    rhi::ConformanceSampledExecutionRequest request{
-        {{1, 3, true, 49152, 4194304}, 1048576, 5000000000}, 1048576};
-    assert(!rhi::ConformanceSampledExecutionContract::validate(request));
+    const rhi::PrototypeCommandBatchBudget request{
+        3u, true, 128u, 4u * 1024u * 1024u, 4u * 1024u * 1024u, 5000000000u};
+    assert(!rhi::PrototypeCommandBatchContract::validate(request));
     auto invalidRequest = request;
-    invalidRequest.maxNativeInputBufferBytes = 0;
-    assert(rhi::ConformanceSampledExecutionContract::validate(invalidRequest));
+    invalidRequest.maxRetainedGpuBytes = 0u;
+    assert(rhi::PrototypeCommandBatchContract::validate(invalidRequest));
     invalidRequest = request;
-    invalidRequest.execution.observation.prototypeOptIn = false;
-    assert(rhi::ConformanceSampledExecutionContract::validate(invalidRequest));
-    for (const auto backend : {rhi::Backend::Null, rhi::Backend::Metal, rhi::Backend::WebGL})
-        assert(rhi::ConformanceSampledExecutionContract::loweringDiagnostic(backend));
-    assert(!rhi::ConformanceSampledExecutionContract::loweringDiagnostic(rhi::Backend::WebGPU));
+    invalidRequest.optIn = false;
+    assert(rhi::PrototypeCommandBatchContract::validate(invalidRequest));
+    // Backend names never authorize execution without queried profile facts.
+    for (const auto backend : {rhi::Backend::Null,
+             rhi::Backend::Vulkan,
+             rhi::Backend::Metal,
+             rhi::Backend::WebGPU,
+             rhi::Backend::WebGL})
+        assert(!rhi::PrototypeCommandBatchContract::lowering(backend, request, {}).executable);
     constexpr rhi::ConformanceWorkloadBudget budget{16384, 4096, 3};
     const auto source = core::readTextFile(
         ARP_SOURCE_DIR "/tests/fixtures/rhi_conformance_sampled.yaml", budget.maxYamlBytes);
@@ -35,15 +115,7 @@ int main()
     assert(workload->frames()[1].uniforms[16] == .5f && workload->frames()[2].uniforms[1] == .125f);
     assert(workload->vertices()[0] == -4 && workload->indices()[2] == 2);
     {
-        using Command = rhi::ConformanceSampledCommandContract;
-        assert(request.artifacts.diagnostic());
-        request.artifacts = {1, 65536, 65536, 65536, 65536, 65536, 65536, 512, 5000000000};
-        assert(!request.artifacts.diagnostic());
-        auto artifactBudget = request.artifacts;
-        artifactBudget.pipelineCreationTimeoutNanoseconds = 0;
-        assert(artifactBudget.diagnostic());
-        artifactBudget.pipelineCreationTimeoutNanoseconds = UINT64_MAX;
-        assert(artifactBudget.diagnostic());
+        using Command = SampledWorkloadExpectations;
         const auto& frame = workload->frames()[0];
         const auto& draw = frame.draws[0];
         assert(Command::viewport({0, 0, 64, 64, 0, 1}, frame.extent));

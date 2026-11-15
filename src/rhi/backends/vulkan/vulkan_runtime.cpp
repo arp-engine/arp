@@ -1,3 +1,5 @@
+// Compile volk once within the existing backend runtime. Keep its global symbols private.
+#define VOLK_IMPLEMENTATION
 #include "rhi/backends/vulkan/vulkan_runtime.h"
 
 #include "core/io/atomic_file_service.h"
@@ -6,23 +8,75 @@
 #include "rhi/backends/vulkan/vulkan_command_domain.h"
 #include "rhi/backends/vulkan/vulkan_original_device_native_loss.h"
 #include "rhi/backends/vulkan/vulkan_pipeline_cache_identity.h"
+#include "rhi/semantics/native_command_lowering.h"
 #include "rhi/semantics/query_lowering.h"
 
+#include <algorithm>
+#include <atomic>
 #include <charconv>
 #include <chrono>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <iterator>
 #include <limits>
 #include <mutex>
+#include <new>
 #include <string_view>
 #include <thread>
 #include <utility>
+#include <volk.h>
 
 namespace arp::rhi_vulkan {
 
 namespace {
+struct DispatchEntry {
+    const char* name;
+    std::size_t offset;
+};
+
+template <typename Function>
+constexpr DispatchEntry dispatchEntry(const char* name, std::size_t offset) noexcept
+{
+    static_assert(sizeof(Function) == sizeof(PFN_vkVoidFunction));
+    return {name, offset};
+}
+
+#define ARP_VOLK_ENTRY(Table, Name) dispatchEntry<PFN_##Name>(#Name, offsetof(Table, Name)),
+constexpr DispatchEntry instanceEntries[] = {
+#define ARP_VOLK_INSTANCE_ENTRIES
+#include "vulkan_dispatch_entries.inc"
+#undef ARP_VOLK_INSTANCE_ENTRIES
+};
+constexpr DispatchEntry deviceEntries[] = {
+#define ARP_VOLK_DEVICE_ENTRIES
+#include "vulkan_dispatch_entries.inc"
+#undef ARP_VOLK_DEVICE_ENTRIES
+};
+#undef ARP_VOLK_ENTRY
+
+template <typename Table, std::size_t Size>
+PFN_vkVoidFunction findEntry(
+    const Table& table, const DispatchEntry (&entries)[Size], const char* name) noexcept
+{
+    static_assert(std::is_standard_layout_v<Table>);
+    if (!name)
+        return nullptr;
+    const auto* entry = std::lower_bound(std::begin(entries),
+        std::end(entries),
+        name,
+        [](const DispatchEntry& candidate, const char* key) {
+            return std::strcmp(candidate.name, key) < 0;
+        });
+    if (entry == std::end(entries) || std::strcmp(entry->name, name) != 0)
+        return nullptr;
+    PFN_vkVoidFunction result = nullptr;
+    std::memcpy(
+        &result, reinterpret_cast<const unsigned char*>(&table) + entry->offset, sizeof(result));
+    return result;
+}
 
 template <typename Fn> Fn functionFrom(PFN_vkVoidFunction value)
 {
@@ -33,6 +87,61 @@ template <typename Fn> Fn functionFrom(PFN_vkVoidFunction value)
 }
 
 } // namespace
+
+VkResult VulkanRhiRuntime::initializeLoader() noexcept
+{
+    // Thread-safe, once per module, never retried by dispatch accessors.
+    static const VkResult result = volkInitialize();
+    return result;
+}
+
+PFN_vkGetInstanceProcAddr VulkanRhiRuntime::instanceResolver() noexcept
+{
+    return vkGetInstanceProcAddr;
+}
+
+VulkanInstanceDispatch::VulkanInstanceDispatch(
+    VkInstance instance, PFN_vkGetInstanceProcAddr resolve)
+{
+    if (!instance || !resolve)
+        return;
+
+    struct Context {
+        VkInstance instance;
+        PFN_vkGetInstanceProcAddr resolve;
+    } context{instance, resolve};
+
+    volkGenLoadInstanceTable(&table_, &context, [](void* opaque, const char* name) {
+        const auto& source = *static_cast<const Context*>(opaque);
+        return source.resolve(source.instance, name);
+    });
+}
+
+PFN_vkVoidFunction VulkanInstanceDispatch::find(const char* name) const noexcept
+{
+    return findEntry(table_, instanceEntries, name);
+}
+
+VulkanDeviceDispatch::VulkanDeviceDispatch(VkDevice device, PFN_vkGetDeviceProcAddr resolve)
+{
+    if (!device || !resolve)
+        return;
+
+    struct Context {
+        VkDevice device;
+        PFN_vkGetDeviceProcAddr resolve;
+    } context{device, resolve};
+
+    volkGenLoadDeviceTable(&table_, &context, [](void* opaque, const char* name) {
+        const auto& source = *static_cast<const Context*>(opaque);
+        return source.resolve(source.device, name);
+    });
+}
+
+PFN_vkVoidFunction VulkanDeviceDispatch::find(const char* name) const noexcept
+{
+    return findEntry(table_, deviceEntries, name);
+}
 
 VulkanDescriptorIndexingFeatures VulkanDescriptorIndexingFeatures::capture(
     const VkPhysicalDeviceFeatures& core, const VkPhysicalDeviceVulkan12Features& indexed) noexcept
@@ -109,6 +218,8 @@ struct VulkanRhiRuntime::Impl {
                 admissionDiagnostic = "RHI-DEVICE-NATIVE-RUNTIME-UNAVAILABLE";
                 return;
             }
+            instanceDispatch = VulkanInstanceDispatch(instance, desc.getInstanceProcAddr);
+            deviceDispatch = VulkanDeviceDispatch(logicalDevice, desc.getDeviceProcAddr);
             nativeAdmitted = true;
             queryCommandDispatch();
             queryNativeRuntimeDetails();
@@ -146,22 +257,17 @@ struct VulkanRhiRuntime::Impl {
         finishPipelineCache();
         commands.framebufferCache.clearIdle([&](auto& resources) {
             (void)destroyVulkanRhiUncachedRenderPassResources(logicalDevice,
-                functionFrom<PFN_vkDestroyFramebuffer>(
-                    desc.getDeviceProcAddr(logicalDevice, "vkDestroyFramebuffer")),
-                functionFrom<PFN_vkDestroyImageView>(
-                    desc.getDeviceProcAddr(logicalDevice, "vkDestroyImageView")),
-                functionFrom<PFN_vkDestroyRenderPass>(
-                    desc.getDeviceProcAddr(logicalDevice, "vkDestroyRenderPass")),
+                functionFrom<PFN_vkDestroyFramebuffer>(deviceDispatch.find("vkDestroyFramebuffer")),
+                functionFrom<PFN_vkDestroyImageView>(deviceDispatch.find("vkDestroyImageView")),
+                functionFrom<PFN_vkDestroyRenderPass>(deviceDispatch.find("vkDestroyRenderPass")),
                 commands.renderPassCache,
                 resources);
         });
         commands.renderPassCache.clearIdle(logicalDevice,
-            functionFrom<PFN_vkDestroyRenderPass>(
-                desc.getDeviceProcAddr(logicalDevice, "vkDestroyRenderPass")));
-        const auto destroyFence =
-            functionFrom<PFN_vkDestroyFence>(desc.getDeviceProcAddr && logicalDevice
-                    ? desc.getDeviceProcAddr(logicalDevice, "vkDestroyFence")
-                    : nullptr);
+            functionFrom<PFN_vkDestroyRenderPass>(deviceDispatch.find("vkDestroyRenderPass")));
+        const auto destroyFence = functionFrom<PFN_vkDestroyFence>(
+            desc.getDeviceProcAddr && logicalDevice ? deviceDispatch.find("vkDestroyFence")
+                                                    : nullptr);
         if (destroyFence) {
             for (auto fence : commands.reusableFences)
                 if (fence)
@@ -170,8 +276,8 @@ struct VulkanRhiRuntime::Impl {
                 if (entry.fence)
                     destroyFence(logicalDevice, entry.fence, nullptr);
         }
-        const auto destroyPool = functionFrom<PFN_vkDestroyCommandPool>(
-            desc.getDeviceProcAddr(logicalDevice, "vkDestroyCommandPool"));
+        const auto destroyPool =
+            functionFrom<PFN_vkDestroyCommandPool>(deviceDispatch.find("vkDestroyCommandPool"));
         if (destroyPool)
             for (const auto& entry : commands.reusableCommands)
                 if (entry.commandPool)
@@ -197,10 +303,10 @@ struct VulkanRhiRuntime::Impl {
             pipelineCacheStatus = "EquivalentUncached:IdentityQueryUnavailable";
             return;
         }
-        const auto create = functionFrom<PFN_vkCreatePipelineCache>(
-            desc.getDeviceProcAddr(logicalDevice, "vkCreatePipelineCache"));
-        const auto destroy = functionFrom<PFN_vkDestroyPipelineCache>(
-            desc.getDeviceProcAddr(logicalDevice, "vkDestroyPipelineCache"));
+        const auto create =
+            functionFrom<PFN_vkCreatePipelineCache>(deviceDispatch.find("vkCreatePipelineCache"));
+        const auto destroy =
+            functionFrom<PFN_vkDestroyPipelineCache>(deviceDispatch.find("vkDestroyPipelineCache"));
         if (!create || !destroy) {
             pipelineCacheStatus = "EquivalentUncached:EntryUnavailable";
             return;
@@ -259,13 +365,18 @@ struct VulkanRhiRuntime::Impl {
             return;
         if (pipelineCache) {
             try {
-                pipelineCacheSaveStatus = originalDeviceLost ? "DeviceLost"
+                pipelineCacheSaveStatus = !pipelineCacheUses ? "Unused"
+                    : originalDeviceLost                     ? "DeviceLost"
                     : pipelineCachePath.empty()              ? "PathDisabled"
                                                              : "QueryUnavailableOrFailed";
                 const auto getData = functionFrom<PFN_vkGetPipelineCacheData>(
-                    desc.getDeviceProcAddr(logicalDevice, "vkGetPipelineCacheData"));
+                    deviceDispatch.find("vkGetPipelineCacheData"));
                 std::size_t size = 0;
-                if (!originalDeviceLost && !pipelineCachePath.empty() && getData
+                // Cold discovery also creates the cache for heap-only devices.
+                // Releasing their last resource must not allocate or write an
+                // unchanged cache from the resource retirement path.
+                if (pipelineCacheUses && !originalDeviceLost && !pipelineCachePath.empty()
+                    && getData
                     && getData(logicalDevice, pipelineCache, &size, nullptr) == VK_SUCCESS && size
                     && size <= VulkanPipelineCacheIdentity::maximumFileBytes
                             - VulkanPipelineCacheIdentity::envelopeBytes) {
@@ -320,7 +431,7 @@ struct VulkanRhiRuntime::Impl {
                 pipelineCacheSaveStatus = "Exception";
             }
             const auto destroy = functionFrom<PFN_vkDestroyPipelineCache>(
-                desc.getDeviceProcAddr(logicalDevice, "vkDestroyPipelineCache"));
+                deviceDispatch.find("vkDestroyPipelineCache"));
             destroy(logicalDevice, pipelineCache, nullptr);
             pipelineCache = VK_NULL_HANDLE;
         }
@@ -336,10 +447,10 @@ struct VulkanRhiRuntime::Impl {
 
     void retireCompletedPresentFences()
     {
-        const auto getStatus = functionFrom<PFN_vkGetFenceStatus>(
-            desc.getDeviceProcAddr(logicalDevice, "vkGetFenceStatus"));
-        const auto destroyFence = functionFrom<PFN_vkDestroyFence>(
-            desc.getDeviceProcAddr(logicalDevice, "vkDestroyFence"));
+        const auto getStatus =
+            functionFrom<PFN_vkGetFenceStatus>(deviceDispatch.find("vkGetFenceStatus"));
+        const auto destroyFence =
+            functionFrom<PFN_vkDestroyFence>(deviceDispatch.find("vkDestroyFence"));
         if (!getStatus || !destroyFence)
             return;
         for (auto& entry : presentFences) {
@@ -366,21 +477,19 @@ struct VulkanRhiRuntime::Impl {
         queryCoreQueueCapabilities();
 
         auto* getMemoryProperties = functionFrom<PFN_vkGetPhysicalDeviceMemoryProperties>(
-            desc.getInstanceProcAddr(instance, "vkGetPhysicalDeviceMemoryProperties"));
+            instanceDispatch.find("vkGetPhysicalDeviceMemoryProperties"));
         if (getMemoryProperties) {
             getMemoryProperties(physicalDevice, &memory);
             if (memory.memoryTypeCount == 0u || memory.memoryTypeCount > VK_MAX_MEMORY_TYPES) {
                 memory = {};
-                rhi::RhiErrorHandler::get().report(
-                    rhi::RhiSeverity::Error, "RHI-VULKAN-MEMORY-PROPERTIES-INVALID");
+                memoryStatus = rhi::Status::failure("RHI-VULKAN-MEMORY-PROPERTIES-INVALID");
             }
         } else {
-            rhi::RhiErrorHandler::get().report(
-                rhi::RhiSeverity::Error, "RHI-VULKAN-MEMORY-QUERY-UNAVAILABLE");
+            memoryStatus = rhi::Status::failure("RHI-VULKAN-MEMORY-QUERY-UNAVAILABLE");
         }
 
         auto* getPhysicalDeviceProperties = functionFrom<PFN_vkGetPhysicalDeviceProperties>(
-            desc.getInstanceProcAddr(instance, "vkGetPhysicalDeviceProperties"));
+            instanceDispatch.find("vkGetPhysicalDeviceProperties"));
         if (getPhysicalDeviceProperties) {
             getPhysicalDeviceProperties(physicalDevice, &physicalDeviceProperties);
         }
@@ -393,7 +502,7 @@ struct VulkanRhiRuntime::Impl {
         indexing = {};
         indirectFirstInstanceEnabled = false;
         auto* getFeatures = functionFrom<PFN_vkGetPhysicalDeviceFeatures2>(
-            desc.getInstanceProcAddr(instance, "vkGetPhysicalDeviceFeatures2"));
+            instanceDispatch.find("vkGetPhysicalDeviceFeatures2"));
         if (getPhysicalDeviceProperties && getFeatures
             && physicalDeviceProperties.apiVersion >= VK_API_VERSION_1_2) {
             VkPhysicalDeviceVulkan12Features features12{
@@ -404,6 +513,14 @@ struct VulkanRhiRuntime::Impl {
             VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
             features.pNext = &features12;
             getFeatures(physicalDevice, &features);
+            indirectDraw.queried =
+                coreQueue.graphics && commandDispatch.drawIndexedIndirect != nullptr;
+            indirectDraw.maxDrawCount = physicalDeviceProperties.limits.maxDrawIndirectCount;
+            indirectDraw.multiDrawIndirectEnabled = desc.indirectDrawEnablementReported
+                && desc.multiDrawIndirectEnabled && features.features.multiDrawIndirect == VK_TRUE;
+            indirectDraw.drawIndirectCountEnabled = desc.indirectDrawEnablementReported
+                && desc.drawIndirectCountEnabled && features12.drawIndirectCount == VK_TRUE
+                && commandDispatch.drawIndexedIndirectCount != nullptr;
             timestampFacts.featuresQueried = true;
             timestampFacts.hostResetSupported = features12.hostQueryReset == VK_TRUE;
             timelineSemaphoreSupported = features12.timelineSemaphore == VK_TRUE;
@@ -418,7 +535,7 @@ struct VulkanRhiRuntime::Impl {
             // Query maintenance4 only with explicit physical support.
             bool maintenance4 = physicalDeviceProperties.apiVersion >= VK_API_VERSION_1_3;
             auto* enumerateExtensions = functionFrom<PFN_vkEnumerateDeviceExtensionProperties>(
-                desc.getInstanceProcAddr(instance, "vkEnumerateDeviceExtensionProperties"));
+                instanceDispatch.find("vkEnumerateDeviceExtensionProperties"));
             if (!maintenance4 && enumerateExtensions) {
                 std::uint32_t count = 0u;
                 if (enumerateExtensions(physicalDevice, nullptr, &count, nullptr) == VK_SUCCESS) {
@@ -434,10 +551,10 @@ struct VulkanRhiRuntime::Impl {
                 }
             }
             auto* getProperties2 = functionFrom<PFN_vkGetPhysicalDeviceProperties2>(
-                desc.getInstanceProcAddr(instance, "vkGetPhysicalDeviceProperties2"));
+                instanceDispatch.find("vkGetPhysicalDeviceProperties2"));
             if (!getProperties2)
                 getProperties2 = functionFrom<PFN_vkGetPhysicalDeviceProperties2>(
-                    desc.getInstanceProcAddr(instance, "vkGetPhysicalDeviceProperties2KHR"));
+                    instanceDispatch.find("vkGetPhysicalDeviceProperties2KHR"));
             if (maintenance4 && getProperties2) {
                 VkPhysicalDeviceMaintenance4Properties resourceLimits{
                     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_PROPERTIES};
@@ -471,11 +588,11 @@ struct VulkanRhiRuntime::Impl {
         capabilities = {};
 
         auto* getSurfaceCapabilities = functionFrom<PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR>(
-            desc.getInstanceProcAddr(instance, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR"));
+            instanceDispatch.find("vkGetPhysicalDeviceSurfaceCapabilitiesKHR"));
         auto* getSurfaceFormats = functionFrom<PFN_vkGetPhysicalDeviceSurfaceFormatsKHR>(
-            desc.getInstanceProcAddr(instance, "vkGetPhysicalDeviceSurfaceFormatsKHR"));
+            instanceDispatch.find("vkGetPhysicalDeviceSurfaceFormatsKHR"));
         auto* getPresentModes = functionFrom<PFN_vkGetPhysicalDeviceSurfacePresentModesKHR>(
-            desc.getInstanceProcAddr(instance, "vkGetPhysicalDeviceSurfacePresentModesKHR"));
+            instanceDispatch.find("vkGetPhysicalDeviceSurfacePresentModesKHR"));
         if (!getSurfaceCapabilities || !getSurfaceFormats || !getPresentModes) {
             return;
         }
@@ -519,7 +636,7 @@ struct VulkanRhiRuntime::Impl {
         if (logicalDevice == VK_NULL_HANDLE || graphicsQueue == VK_NULL_HANDLE)
             return;
         const auto query = functionFrom<PFN_vkGetPhysicalDeviceQueueFamilyProperties>(
-            desc.getInstanceProcAddr(instance, "vkGetPhysicalDeviceQueueFamilyProperties"));
+            instanceDispatch.find("vkGetPhysicalDeviceQueueFamilyProperties"));
         if (!query)
             return;
         std::uint32_t count = 0u;
@@ -539,9 +656,8 @@ struct VulkanRhiRuntime::Impl {
             return;
         }
         const auto flags = families[desc.graphicsQueueFamilyIndex].queueFlags;
-        const auto getQueue = functionFrom<PFN_vkGetDeviceQueue>(desc.getDeviceProcAddr
-                ? desc.getDeviceProcAddr(logicalDevice, "vkGetDeviceQueue")
-                : nullptr);
+        const auto getQueue = functionFrom<PFN_vkGetDeviceQueue>(
+            desc.getDeviceProcAddr ? deviceDispatch.find("vkGetDeviceQueue") : nullptr);
         if (!getQueue)
             return;
         VkQueue queriedQueue = VK_NULL_HANDLE;
@@ -568,51 +684,52 @@ struct VulkanRhiRuntime::Impl {
                  "vkResetQueryPool",
                  "vkCmdWriteTimestamp",
                  "vkGetQueryPoolResults"})
-            if (!desc.getDeviceProcAddr(logicalDevice, name))
+            if (!deviceDispatch.find(name))
                 return false;
         return true;
     }
 
     void queryCommandDispatch()
     {
-        commandDispatch.bindPipeline = functionFrom<PFN_vkCmdBindPipeline>(
-            desc.getDeviceProcAddr(logicalDevice, "vkCmdBindPipeline"));
+        commandDispatch.bindPipeline =
+            functionFrom<PFN_vkCmdBindPipeline>(deviceDispatch.find("vkCmdBindPipeline"));
         commandDispatch.bindDescriptorSets = functionFrom<PFN_vkCmdBindDescriptorSets>(
-            desc.getDeviceProcAddr(logicalDevice, "vkCmdBindDescriptorSets"));
-        commandDispatch.bindVertexBuffers = functionFrom<PFN_vkCmdBindVertexBuffers>(
-            desc.getDeviceProcAddr(logicalDevice, "vkCmdBindVertexBuffers"));
-        commandDispatch.bindIndexBuffer = functionFrom<PFN_vkCmdBindIndexBuffer>(
-            desc.getDeviceProcAddr(logicalDevice, "vkCmdBindIndexBuffer"));
-        commandDispatch.pushConstants = functionFrom<PFN_vkCmdPushConstants>(
-            desc.getDeviceProcAddr(logicalDevice, "vkCmdPushConstants"));
-        commandDispatch.draw =
-            functionFrom<PFN_vkCmdDraw>(desc.getDeviceProcAddr(logicalDevice, "vkCmdDraw"));
-        commandDispatch.drawIndexed = functionFrom<PFN_vkCmdDrawIndexed>(
-            desc.getDeviceProcAddr(logicalDevice, "vkCmdDrawIndexed"));
+            deviceDispatch.find("vkCmdBindDescriptorSets"));
+        commandDispatch.bindVertexBuffers =
+            functionFrom<PFN_vkCmdBindVertexBuffers>(deviceDispatch.find("vkCmdBindVertexBuffers"));
+        commandDispatch.bindIndexBuffer =
+            functionFrom<PFN_vkCmdBindIndexBuffer>(deviceDispatch.find("vkCmdBindIndexBuffer"));
+        commandDispatch.pushConstants =
+            functionFrom<PFN_vkCmdPushConstants>(deviceDispatch.find("vkCmdPushConstants"));
+        commandDispatch.draw = functionFrom<PFN_vkCmdDraw>(deviceDispatch.find("vkCmdDraw"));
+        commandDispatch.drawIndexed =
+            functionFrom<PFN_vkCmdDrawIndexed>(deviceDispatch.find("vkCmdDrawIndexed"));
         commandDispatch.drawIndexedIndirect = functionFrom<PFN_vkCmdDrawIndexedIndirect>(
-            desc.getDeviceProcAddr(logicalDevice, "vkCmdDrawIndexedIndirect"));
+            deviceDispatch.find("vkCmdDrawIndexedIndirect"));
         commandDispatch.drawIndexedIndirectCount = functionFrom<PFN_vkCmdDrawIndexedIndirectCount>(
-            desc.getDeviceProcAddr(logicalDevice, "vkCmdDrawIndexedIndirectCount"));
+            deviceDispatch.find("vkCmdDrawIndexedIndirectCount"));
         commandDispatch.dispatch =
-            functionFrom<PFN_vkCmdDispatch>(desc.getDeviceProcAddr(logicalDevice, "vkCmdDispatch"));
-        commandDispatch.dispatchIndirect = functionFrom<PFN_vkCmdDispatchIndirect>(
-            desc.getDeviceProcAddr(logicalDevice, "vkCmdDispatchIndirect"));
-        commandDispatch.setViewport = functionFrom<PFN_vkCmdSetViewport>(
-            desc.getDeviceProcAddr(logicalDevice, "vkCmdSetViewport"));
-        commandDispatch.setScissor = functionFrom<PFN_vkCmdSetScissor>(
-            desc.getDeviceProcAddr(logicalDevice, "vkCmdSetScissor"));
-        commandDispatch.pipelineBarrier = functionFrom<PFN_vkCmdPipelineBarrier>(
-            desc.getDeviceProcAddr(logicalDevice, "vkCmdPipelineBarrier"));
-        commandDispatch.beginRenderPass = functionFrom<PFN_vkCmdBeginRenderPass>(
-            desc.getDeviceProcAddr(logicalDevice, "vkCmdBeginRenderPass"));
-        commandDispatch.nextSubpass = functionFrom<PFN_vkCmdNextSubpass>(
-            desc.getDeviceProcAddr(logicalDevice, "vkCmdNextSubpass"));
-        commandDispatch.endRenderPass = functionFrom<PFN_vkCmdEndRenderPass>(
-            desc.getDeviceProcAddr(logicalDevice, "vkCmdEndRenderPass"));
+            functionFrom<PFN_vkCmdDispatch>(deviceDispatch.find("vkCmdDispatch"));
+        commandDispatch.dispatchIndirect =
+            functionFrom<PFN_vkCmdDispatchIndirect>(deviceDispatch.find("vkCmdDispatchIndirect"));
+        commandDispatch.setViewport =
+            functionFrom<PFN_vkCmdSetViewport>(deviceDispatch.find("vkCmdSetViewport"));
+        commandDispatch.setScissor =
+            functionFrom<PFN_vkCmdSetScissor>(deviceDispatch.find("vkCmdSetScissor"));
+        commandDispatch.pipelineBarrier =
+            functionFrom<PFN_vkCmdPipelineBarrier>(deviceDispatch.find("vkCmdPipelineBarrier"));
+        commandDispatch.beginRenderPass =
+            functionFrom<PFN_vkCmdBeginRenderPass>(deviceDispatch.find("vkCmdBeginRenderPass"));
+        commandDispatch.nextSubpass =
+            functionFrom<PFN_vkCmdNextSubpass>(deviceDispatch.find("vkCmdNextSubpass"));
+        commandDispatch.endRenderPass =
+            functionFrom<PFN_vkCmdEndRenderPass>(deviceDispatch.find("vkCmdEndRenderPass"));
         descriptorTracing = std::getenv("ARP_FORWARD_PLUS_DESCRIPTOR_TRACE") != nullptr;
     }
 
     VulkanRhiRuntimeDesc desc;
+    VulkanInstanceDispatch instanceDispatch;
+    VulkanDeviceDispatch deviceDispatch;
     VulkanRhiCommandDispatch commandDispatch;
     bool descriptorTracing = false;
     VulkanRhiCommandDomain commands;
@@ -627,6 +744,7 @@ struct VulkanRhiRuntime::Impl {
     std::uint64_t pipelineCacheUses = 0, pipelineCacheLoadedBytes = 0, pipelineCacheSavedBytes = 0;
     bool nativeAdmitted = false;
     const char* admissionDiagnostic = nullptr;
+    rhi::Status memoryStatus;
     rhi::CoreCapabilities coreQueue;
     const char* coreQueueDiagnostic = "RHI-VULKAN-CORE-QUEUE-QUERY-UNAVAILABLE";
     VkInstance instance = VK_NULL_HANDLE;
@@ -639,6 +757,7 @@ struct VulkanRhiRuntime::Impl {
     VkPhysicalDeviceProperties physicalDeviceProperties{};
     VulkanDescriptorIndexingInspection indexing;
     bool indirectFirstInstanceEnabled = false;
+    rhi::semantics::VulkanIndirectDrawFacts indirectDraw;
     bool shaderDrawParametersEnabled = false;
     bool timelineSemaphoreSupported = false;
     rhi::semantics::VulkanTimestampQueryFacts timestampFacts;
@@ -651,7 +770,7 @@ struct VulkanRhiRuntime::Impl {
     // NativeResultLoss/1 authors one synchronous source subscription. Weak
     // custody avoids a runtime/binding cycle and never publishes raw userdata.
     std::weak_ptr<VulkanOriginalDeviceNativeResultLoss> originalResultLoss;
-    bool originalDeviceLost = false;
+    std::atomic<bool> originalDeviceLost{false};
 };
 
 VulkanRhiCommandDomain& VulkanRhiRuntime::commandDomain() const noexcept
@@ -691,7 +810,15 @@ VkResult VulkanRhiRuntime::createCachedComputePipeline(PFN_vkCreateComputePipeli
 
 VulkanRhiRuntime::VulkanRhiRuntime(const VulkanRhiRuntimeDesc& desc)
     : impl_(arp::core::makeShared<Impl>(desc))
-{}
+{
+    // Cache identity/path belongs to the runtime's cold ownership domain.
+    // Lazy initialization inside a pipeline factory would retain its path
+    // against that factory's temporary native quota after a failed creation.
+    if (impl_->nativeAdmitted) {
+        impl_->ensurePipelineCache();
+        captureOriginalDeviceLoss(impl_->pipelineCacheInitializationResult);
+    }
+}
 
 const char* VulkanRhiRuntime::attachOriginalResultLoss(
     const std::shared_ptr<VulkanOriginalDeviceNativeResultLoss>& binding) noexcept
@@ -758,6 +885,11 @@ bool VulkanRhiRuntime::valid() const
     return impl_->nativeAdmitted;
 }
 
+bool VulkanRhiRuntime::deviceLost() const noexcept
+{
+    return impl_ && impl_->originalDeviceLost.load(std::memory_order_acquire);
+}
+
 const char* VulkanRhiRuntime::admissionDiagnostic() const noexcept
 {
     return impl_ ? impl_->admissionDiagnostic : "RHI-DEVICE-NATIVE-RUNTIME-UNAVAILABLE";
@@ -802,6 +934,11 @@ PFN_vkGetInstanceProcAddr VulkanRhiRuntime::getInstanceProcAddr() const
     return impl_ && impl_->nativeAdmitted ? impl_->desc.getInstanceProcAddr : nullptr;
 }
 
+PFN_vkVoidFunction VulkanRhiRuntime::getInstanceProcAddr(const char* name) const
+{
+    return impl_ && impl_->nativeAdmitted ? impl_->instanceDispatch.find(name) : nullptr;
+}
+
 PFN_vkGetDeviceProcAddr VulkanRhiRuntime::getDeviceProcAddr() const
 {
     return impl_ && impl_->nativeAdmitted ? impl_->desc.getDeviceProcAddr : nullptr;
@@ -809,9 +946,7 @@ PFN_vkGetDeviceProcAddr VulkanRhiRuntime::getDeviceProcAddr() const
 
 PFN_vkVoidFunction VulkanRhiRuntime::getDeviceProcAddr(const char* name) const
 {
-    return impl_ && impl_->nativeAdmitted && name
-        ? impl_->desc.getDeviceProcAddr(impl_->logicalDevice, name)
-        : nullptr;
+    return impl_ && impl_->nativeAdmitted && name ? impl_->deviceDispatch.find(name) : nullptr;
 }
 
 const VulkanRhiCommandDispatch& VulkanRhiRuntime::commandDispatch() const noexcept
@@ -1054,6 +1189,12 @@ const VkPhysicalDeviceMemoryProperties& VulkanRhiRuntime::memoryProperties() con
     return impl_ ? impl_->memory : empty;
 }
 
+rhi::Status VulkanRhiRuntime::memoryPropertiesStatus() const noexcept
+{
+    return impl_ ? impl_->memoryStatus
+                 : rhi::Status::failure("RHI-DEVICE-NATIVE-RUNTIME-UNAVAILABLE");
+}
+
 const VkPhysicalDeviceLimits& VulkanRhiRuntime::nativeLimits() const noexcept
 {
     static const VkPhysicalDeviceLimits empty{};
@@ -1088,6 +1229,13 @@ const VulkanDescriptorIndexingInspection& VulkanRhiRuntime::descriptorIndexing()
 bool VulkanRhiRuntime::indirectFirstInstanceEnabled() const noexcept
 {
     return valid() && !syntheticRuntime() && impl_->indirectFirstInstanceEnabled;
+}
+
+const rhi::semantics::VulkanIndirectDrawFacts& VulkanRhiRuntime::indirectDrawFacts() const noexcept
+{
+    static const rhi::semantics::VulkanIndirectDrawFacts unavailable;
+    return impl_ && impl_->nativeAdmitted && !coreQueueCapabilityDiagnostic() ? impl_->indirectDraw
+                                                                              : unavailable;
 }
 
 bool VulkanRhiRuntime::timelineSemaphoreEnabled() const noexcept
@@ -1139,14 +1287,18 @@ const std::pmr::vector<VkPresentModeKHR>& VulkanRhiRuntime::presentModes() const
     return impl_ ? impl_->presentModes : empty;
 }
 
-std::shared_ptr<VulkanRhiRuntime> createVulkanRhiRuntime(const VulkanRhiRuntimeDesc& desc)
+rhi::Result<std::shared_ptr<VulkanRhiRuntime>> createVulkanRhiRuntime(
+    const VulkanRhiRuntimeDesc& desc)
 {
-    auto runtime = arp::core::makeShared<VulkanRhiRuntime>(desc);
-    if (!runtime->valid()) {
-        rhi::RhiErrorHandler::get().report(rhi::RhiSeverity::Error, runtime->admissionDiagnostic());
-        return nullptr;
+    using Output = rhi::Result<std::shared_ptr<VulkanRhiRuntime>>;
+    try {
+        auto runtime = core::makeShared<VulkanRhiRuntime>(desc);
+        if (!runtime->valid())
+            return Output::failure(runtime->admissionDiagnostic());
+        return Output::success(std::move(runtime));
+    } catch (const std::bad_alloc&) {
+        return Output::failure("RHI-VULKAN-RUNTIME-CPU-ALLOCATION");
     }
-    return runtime;
 }
 
 VulkanRhiRuntimeInspection inspectVulkanRhiRuntime(const VulkanRhiRuntime& runtime)

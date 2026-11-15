@@ -1,6 +1,6 @@
 #pragma once
 #include "bounded_terminal_observers_fixture.h"
-#include "rhi/frontend/resource_device_validation.h"
+#include "rhi/frontend/resource/resource_device_validation.h"
 
 #include <cstdio>
 #include <string_view>

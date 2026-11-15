@@ -4,7 +4,7 @@
 #include "original_graphics_content_visit_budget_fixture.h"
 #include "rhi/backends/vulkan/vulkan_original_bindless_command.h"
 #include "rhi/backends/vulkan/vulkan_original_bindless_graphics_pass.h"
-#include "rhi/frontend/bindless_graphics_execution.h"
+#include "rhi/frontend/bindless/bindless_graphics_execution.h"
 #include "vulkan_original_bindless_geometry_fixture.h"
 #include "vulkan_original_graphics_buffer_data_fixture.h"
 #include "vulkan_original_graphics_record_data_fixture.h"

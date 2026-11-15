@@ -1,5 +1,5 @@
 #pragma once
-#include "rhi/gpu_bindless.h"
+#include "rhi/frontend/model/bindless_types.h"
 
 namespace arp::rhi::semantics {
 // OrdinaryDepthDomain/1 describes scalar D32/comparison declarations and the
@@ -47,6 +47,12 @@ public:
 
     static constexpr Decision lowering(Backend backend, std::uint32_t version = 1u) noexcept
     {
+        if (backend == Backend::WebGPU) {
+            Decision unavailable{};
+            unavailable.diagnostic = "RHI-WEBGPU-BINDLESS-UNSUPPORTED";
+            return unavailable;
+        }
+
         if (version != 1u)
             return {false, false, false, "RHI-BINDLESS-ORDINARY-DEPTH-VERSION"};
         switch (backend) {
@@ -56,10 +62,10 @@ public:
             return {true, false, false, "RHI-VULKAN-BINDLESS-ORDINARY-DEPTH-CLOSURE-UNAVAILABLE"};
         case Backend::Metal:
             return {true, false, false, "RHI-METAL-BINDLESS-ORDINARY-DEPTH-CLOSURE-UNAVAILABLE"};
-        case Backend::WebGPU:
-            return {true, false, false, "RHI-WEBGPU-BINDLESS-ORDINARY-DEPTH-CLOSURE-UNAVAILABLE"};
         case Backend::WebGL:
             return {false, false, false, "RHI-WEBGL1-BINDLESS-ORDINARY-DEPTH-UNSUPPORTED"};
+        case Backend::WebGPU:
+            break;
         }
         return {};
     }

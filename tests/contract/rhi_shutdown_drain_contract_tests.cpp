@@ -1,5 +1,5 @@
 #include "rhi/backends/null/null_backend.h"
-#include "rhi/frontend/memory_shutdown_drain.h"
+#include "rhi/frontend/memory/memory_shutdown_drain.h"
 #include "rhi/semantics/device_idle_lowering.h"
 
 #include <cassert>
@@ -40,6 +40,14 @@ int main()
             assert(idle.disposition == DeviceIdleLowering::Disposition::DiagnosticFailure
                 && idle.diagnostic);
         assert(DeviceIdleLowering::lower(backend, 0u).diagnostic);
+        const auto cooperative = DeviceIdleLowering::lower(backend, 2u);
+        if (backend == Backend::WebGPU)
+            assert(
+                cooperative.disposition == DeviceIdleLowering::Disposition::NativeCompletionRequired
+                && !cooperative.diagnostic);
+        else
+            assert(cooperative.disposition == idle.disposition);
+        assert(DeviceIdleLowering::lower(backend, 3u).diagnostic);
     }
 
     const auto now = std::chrono::steady_clock::now();

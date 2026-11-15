@@ -3,6 +3,8 @@
 #include "original_command_descriptor_state_fixture.h"
 #include "original_target_memory_fixture.h"
 #include "original_whole_descriptor_write_fixture.h"
+#include "rhi/frontend/descriptor/descriptor_state_copy.h"
+#include "rhi/frontend/pipeline/pipeline_single_entry_input.h"
 #if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)                                             \
     && defined(WGPU_POP_ERROR_SCOPE_CALLBACK_INFO_INIT)
 #include "original_finite_descriptor_write_fixture.h"
@@ -10,7 +12,7 @@
 #include "original_typed_cold_admission_fixture.h"
 #include "original_typed_cold_command_fixture.h"
 #include "original_typed_dependency_decision_fixture.h"
-#include "rhi/frontend/command_recording.h"
+#include "rhi/frontend/command/command_recording.h"
 
 namespace arp::test {
 // Native experiment over genuine accepted actors. This is not a synchronization
@@ -62,7 +64,7 @@ public:
         context->ready();
         const char* id = nullptr;
         auto pipeline =
-            rhi::OriginalRegisteredPipeline::shareAcceptedOriginal(context->publish(), id);
+            rhi::OriginalRegisteredPipeline::shareAcceptedOriginal(context->publish()).takeValue();
         assert(pipeline);
         auto sourceQuota = core::makeShared<core::CpuMemoryQuota>(fixtureMetadataBytes);
         auto graphQuota = core::makeShared<core::CpuMemoryQuota>(fixtureMetadataBytes);
@@ -81,7 +83,7 @@ public:
                 core::UniquePtr<rhi::GpuBuffer> object;
                 {
                     core::CpuMemoryQuotaScope scope(context->quotas[2]);
-                    object = context->device->createBuffer(desc);
+                    object = context->device->createBuffer(desc).takeValue();
                 }
                 assert(object);
                 buffers[i] = Lease::prepareOriginal(
@@ -106,8 +108,8 @@ public:
                 && stream->counts().consumptions == passCount
                 && stream->counts().implicitAccesses == groupCount
                 && stream->counts().descriptorBinds == groupCount);
-            auto loss = context->device->observeOriginalDeviceNativeLoss(id);
-            assert(loss && !id);
+            auto loss = context->device->observeOriginalDeviceNativeLoss();
+            assert(loss);
             std::uint64_t resourceBytes = 0u;
             for (std::size_t i = 0u; i < passCount; ++i)
                 resourceBytes += buffers[i]->originalObject()->allocation().estimatedSizeBytes;
@@ -121,7 +123,7 @@ public:
                 1u,
                 groupCount};
             state.nativeClosure = Closure::prepareOriginalTypedLossBound(
-                state.transaction, stream, *context->device, closureBudget, *loss, id);
+                state.transaction, stream, *context->device, closureBudget, loss.value(), id);
             if (!state.nativeClosure)
                 std::fprintf(stderr, "dependency probe closure: %s\n", id ? id : "unknown");
             assert(state.nativeClosure);
@@ -313,7 +315,7 @@ public:
                     const auto facts = OriginalWholeDescriptorWriteFixture::originalTarget(
                         pipeline, static_cast<std::uint32_t>(s), point.binding);
                     assert(payload && payload->containsOriginalWholeWrite()
-                        && !payload->dynamicOffsetCount);
+                        && !payload->dynamicCount());
                     wgpuComputePassEncoderSetBindGroup(
                         nativePass, facts.group, payload->group, 0u, nullptr);
                 }
@@ -502,7 +504,8 @@ private:
             rhi::DescriptorArenaDesc desc;
             desc.maxSets = groupCount;
             desc.maxDescriptors = groupCount;
-            arena = core::shareUnique(context->device->createOriginalDescriptorArena(desc));
+            arena =
+                core::shareUnique(context->device->createOriginalDescriptorArena(desc).takeValue());
         }
         assert(arena);
         std::array<std::shared_ptr<const Source>, groupCount> sets;
@@ -514,7 +517,7 @@ private:
                 core::CpuMemoryQuotaScope scope(context->quotas[2]);
                 rhi::DescriptorSetDesc desc;
                 desc.layout = rhi::DescriptorStateCopy::copy(layout.descriptorLayouts[slot]);
-                object = context->device->allocateOriginalDescriptorSet(arena, desc);
+                object = context->device->allocateOriginalDescriptorSet(arena, desc).takeValue();
             }
             assert(object);
             Source::Element e;

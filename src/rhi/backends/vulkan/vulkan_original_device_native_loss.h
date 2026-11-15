@@ -1,6 +1,6 @@
 #pragma once
 #include "rhi/backends/vulkan/vulkan_runtime.h"
-#include "rhi/frontend/resource_device_lifetime.h"
+#include "rhi/frontend/resource/resource_device_lifetime.h"
 
 namespace arp::rhi_vulkan {
 // One weak runtime subscription. Binding retains runtime; runtime never owns
@@ -19,13 +19,13 @@ class VulkanOriginalDeviceNativeResultLoss final : public rhi::OriginalDeviceNat
 
 public:
     VulkanOriginalDeviceNativeResultLoss(ConstructionKey,
-        const rhi::OriginalDeviceLifetime::NativeLossReceiver&,
+        const rhi::OriginalDeviceNativeLossReceiver&,
         rhi::OriginalDeviceNativeResultLossBudget,
         std::shared_ptr<VulkanRhiRuntime>);
     ~VulkanOriginalDeviceNativeResultLoss() override;
     static std::shared_ptr<rhi::OriginalDeviceNativeLossBinding> prepare(
         std::shared_ptr<VulkanRhiRuntime>,
-        const rhi::OriginalDeviceLifetime::NativeLossReceiver&,
+        const rhi::OriginalDeviceNativeLossReceiver&,
         const rhi::OriginalDeviceNativeResultLossBudget&,
         std::shared_ptr<core::CpuMemoryQuota>,
         const char*&);
@@ -35,7 +35,7 @@ public:
 private:
     void deliverNativeLoss() noexcept;
     enum class Phase { Unissued, Armed, NativeLost, Detached };
-    const rhi::OriginalDeviceLifetime::NativeLossReceiver receiver_;
+    const rhi::OriginalDeviceNativeLossReceiver receiver_;
     const rhi::OriginalDeviceNativeResultLossBudget budget_;
     const std::shared_ptr<VulkanRhiRuntime> runtime_;
     Phase phase_ = Phase::Unissued;

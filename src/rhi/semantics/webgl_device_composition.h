@@ -1,5 +1,5 @@
 #pragma once
-#include "rhi/frontend/memory_cache_budget.h"
+#include "rhi/frontend/model/memory_cache_budget.h"
 #include "rhi/gpu_common.h"
 
 namespace arp::rhi::semantics {

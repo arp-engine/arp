@@ -43,7 +43,7 @@ int main()
         desc.usage = TextureUsage::RenderAttachment | TextureUsage::Sampled;
         desc.memory = MemoryUsage::GpuOnly;
 
-        auto texture = device->createTexture(desc);
+        auto texture = device->createTexture(desc).takeValue();
         assert(texture);
         assert(texture->id().isValid());
         assert(texture->desc().format == TextureFormat::R32Float);
@@ -83,7 +83,7 @@ int main()
         desc.usage = TextureUsage::RenderAttachment | TextureUsage::Sampled;
         desc.memory = MemoryUsage::GpuOnly;
 
-        auto texture = device->createTexture(desc);
+        auto texture = device->createTexture(desc).takeValue();
         assert(texture);
         assert(texture->id().isValid());
         std::printf("[ok] R32Float supports RenderAttachment|Sampled usage\n");

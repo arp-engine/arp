@@ -4,7 +4,6 @@
 #include "renderer/postprocess/fxaa_renderer.h"
 #include "renderer/postprocess/fxaa_rhi_pass.h"
 #include "renderer/postprocess/ssao_renderer.h"
-#include "renderer/postprocess/ssr_renderer.h"
 #include "renderer/postprocess/taa_renderer.h"
 #include "renderer/render_frame.h"
 #include "renderer/render_graph/compiled_frame_graph.h"
@@ -21,12 +20,12 @@
 #include <filesystem>
 #include <optional>
 #include <stdexcept>
+#include <string_view>
 
 #if defined(__EMSCRIPTEN__)
 #include <emscripten/emscripten.h>
 #endif
 
-#include "ssr.shader_bindings.h"
 #include "wocc_post.shader_bindings.h"
 
 namespace arp::tests::postprocess {
@@ -59,7 +58,7 @@ public:
     }
 
     void onSubmitted(render_graph::PassSubmissionToken token,
-        const std::shared_ptr<const rhi::GpuFence>& completion) noexcept override
+        const std::shared_ptr<const rhi::GpuCompletion>& completion) noexcept override
     {
         accepted = renderer_.acceptPreparedHistory(token, completion);
     }
@@ -294,7 +293,7 @@ core::UniquePtr<rhi::GpuTexture> createInputTexture(
         rhi::TextureUsage::Sampled | rhi::TextureUsage::CopyDst | rhi::TextureUsage::CopySrc;
     desc.memory = rhi::MemoryUsage::GpuOnly;
     desc.initialState = rhi::ResourceState::Undefined;
-    return device.createTexture(desc);
+    return device.createTexture(desc).takeValue();
 }
 
 core::UniquePtr<rhi::GpuTexture> createOutputTexture(
@@ -308,7 +307,7 @@ core::UniquePtr<rhi::GpuTexture> createOutputTexture(
         | rhi::TextureUsage::CopySrc;
     desc.memory = rhi::MemoryUsage::GpuOnly;
     desc.initialState = rhi::ResourceState::Undefined;
-    return device.createTexture(desc);
+    return device.createTexture(desc).takeValue();
 }
 
 core::UniquePtr<rhi::GpuTexture> createDepthFixtureTexture(
@@ -322,7 +321,7 @@ core::UniquePtr<rhi::GpuTexture> createDepthFixtureTexture(
         | rhi::TextureUsage::CopySrc;
     desc.memory = rhi::MemoryUsage::GpuOnly;
     desc.initialState = rhi::ResourceState::Undefined;
-    return device.createTexture(desc);
+    return device.createTexture(desc).takeValue();
 }
 
 bool rasterizeDepthStepFixture(rhi::GpuDevice& device,
@@ -330,7 +329,7 @@ bool rasterizeDepthStepFixture(rhi::GpuDevice& device,
     rhi::Extent2D extent,
     core::pmr::String& diagnostic)
 {
-    auto layout = device.createPipelineLayout({});
+    auto layout = device.createPipelineLayout({}).takeValue();
     if (!layout) {
         diagnostic = "FEATURE-LAB-DEPTH-FIXTURE-LAYOUT";
         return false;
@@ -355,22 +354,24 @@ bool rasterizeDepthStepFixture(rhi::GpuDevice& device,
     pipelineDesc.depthStencil.depthTestEnabled = true;
     pipelineDesc.depthStencil.depthWriteEnabled = true;
     pipelineDesc.depthStencil.depthCompare = rhi::CompareOp::Always;
-    auto pipeline = device.createRenderPipeline(pipelineDesc);
+    auto pipeline = device.createRenderPipeline(pipelineDesc).takeValue();
     if (!pipeline) {
         const auto validation = device.validateRenderPipeline(pipelineDesc);
         diagnostic = validation.diagnostics.empty() ? "FEATURE-LAB-DEPTH-FIXTURE-PIPELINE"
                                                     : validation.diagnostics;
         return false;
     }
-    auto encoder = device.createCommandEncoder({"FeatureLab.DepthFixture"});
+    rhi::CommandEncoderDesc recording{"FeatureLab.DepthFixture"};
+    recording.maxResourceOwners = 1u + 1u; // Depth attachment and pipeline.
+    auto encoder = device.createCommandEncoder(recording).takeValue();
     if (!encoder) {
         diagnostic = "FEATURE-LAB-DEPTH-FIXTURE-ENCODER";
         return false;
     }
     const auto attachment = encoder->transition(
         depth, rhi::ResourceState::Undefined, rhi::ResourceState::DepthAttachment);
-    if (!attachment.success) {
-        diagnostic = attachment.diagnostics;
+    if (!attachment.ok()) {
+        diagnostic = attachment.status().diagnosticIdView();
         return false;
     }
     rhi::RenderPassDesc passDesc;
@@ -387,29 +388,32 @@ bool rasterizeDepthStepFixture(rhi::GpuDevice& device,
     };
     auto pass = encoder->beginRenderPass(passDesc);
     if (!pass) {
-        diagnostic = encoder->lastValidation().diagnostics;
+        diagnostic = arp::core::pmr::String(
+            pass.status().diagnosticIdView(), &arp::core::defaultCpuMemoryResource());
         return false;
     }
-    const auto bound = pass->setPipeline(*pipeline);
-    const auto drawn = bound.success ? pass->draw(12u, 1u, 0u, 0u) : bound;
-    const auto ended = pass->end();
-    if (!bound.success || !drawn.success || !ended.success) {
-        diagnostic = !bound.success ? bound.diagnostics
-                                    : (!drawn.success ? drawn.diagnostics : ended.diagnostics);
+    const auto bound = pass.value()->setPipeline(*pipeline);
+    const auto drawn = bound.ok() ? pass.value()->draw(12u, 1u, 0u, 0u) : bound;
+    const auto ended = pass.value()->end();
+    if (!bound.ok() || !drawn.ok() || !ended.ok()) {
+        diagnostic = !bound.ok()
+            ? bound.status().diagnosticIdView()
+            : (!drawn.ok() ? drawn.status().diagnosticIdView() : ended.status().diagnosticIdView());
         return false;
     }
     const auto readable = encoder->transition(
         depth, rhi::ResourceState::DepthAttachment, rhi::ResourceState::ShaderRead);
-    if (!readable.success) {
-        diagnostic = readable.diagnostics;
+    if (!readable.ok()) {
+        diagnostic = readable.status().diagnosticIdView();
         return false;
     }
     auto commands = encoder->finish();
     if (!commands) {
-        diagnostic = encoder->lastValidation().diagnostics;
+        diagnostic = arp::core::pmr::String(
+            commands.status().diagnosticIdView(), &arp::core::defaultCpuMemoryResource());
         return false;
     }
-    const auto submitted = device.queue().submit(*commands);
+    const auto submitted = device.queue().submit(*commands.value());
     if (!submitted.success) {
         diagnostic = submitted.diagnostics;
         return false;
@@ -422,7 +426,7 @@ bool drawColorAttachmentProbe(rhi::GpuDevice& device,
     rhi::Extent2D extent,
     core::pmr::String& diagnostic)
 {
-    auto layout = device.createPipelineLayout({});
+    auto layout = device.createPipelineLayout({}).takeValue();
     if (!layout) {
         diagnostic = "FEATURE-LAB-COLOR-PROBE-LAYOUT";
         return false;
@@ -441,14 +445,16 @@ bool drawColorAttachmentProbe(rhi::GpuDevice& device,
     }
     const auto pipelineDesc = renderer::detail::makeRenderPipelineDesc(
         "FeatureLabColorProbe", *layout, package, output.desc().format, extent);
-    auto pipeline = device.createRenderPipeline(pipelineDesc);
+    auto pipeline = device.createRenderPipeline(pipelineDesc).takeValue();
     if (!pipeline) {
         const auto validation = device.validateRenderPipeline(pipelineDesc);
         diagnostic = validation.diagnostics.empty() ? "FEATURE-LAB-COLOR-PROBE-PIPELINE"
                                                     : validation.diagnostics;
         return false;
     }
-    auto encoder = device.createCommandEncoder({"FeatureLab.ColorProbe"});
+    rhi::CommandEncoderDesc recording{"FeatureLab.ColorProbe"};
+    recording.maxResourceOwners = 1u + 1u; // Color attachment and pipeline.
+    auto encoder = device.createCommandEncoder(recording).takeValue();
     if (!encoder) {
         diagnostic = "FEATURE-LAB-COLOR-PROBE-ENCODER";
         return false;
@@ -456,8 +462,8 @@ bool drawColorAttachmentProbe(rhi::GpuDevice& device,
     if (output.state() != rhi::ResourceState::ColorAttachment) {
         const auto colorAttachment =
             encoder->transition(output, output.state(), rhi::ResourceState::ColorAttachment);
-        if (!colorAttachment.success) {
-            diagnostic = colorAttachment.diagnostics;
+        if (!colorAttachment.ok()) {
+            diagnostic = colorAttachment.status().diagnosticIdView();
             return false;
         }
     }
@@ -471,23 +477,26 @@ bool drawColorAttachmentProbe(rhi::GpuDevice& device,
         rhi::StoreOp::Store});
     auto pass = encoder->beginRenderPass(passDesc);
     if (!pass) {
-        diagnostic = encoder->lastValidation().diagnostics;
+        diagnostic = arp::core::pmr::String(
+            pass.status().diagnosticIdView(), &arp::core::defaultCpuMemoryResource());
         return false;
     }
-    const auto bound = pass->setPipeline(*pipeline);
-    const auto drawn = bound.success ? pass->draw(3u, 1u, 0u, 0u) : bound;
-    const auto ended = pass->end();
-    if (!bound.success || !drawn.success || !ended.success) {
-        diagnostic = !bound.success ? bound.diagnostics
-                                    : (!drawn.success ? drawn.diagnostics : ended.diagnostics);
+    const auto bound = pass.value()->setPipeline(*pipeline);
+    const auto drawn = bound.ok() ? pass.value()->draw(3u, 1u, 0u, 0u) : bound;
+    const auto ended = pass.value()->end();
+    if (!bound.ok() || !drawn.ok() || !ended.ok()) {
+        diagnostic = !bound.ok()
+            ? bound.status().diagnosticIdView()
+            : (!drawn.ok() ? drawn.status().diagnosticIdView() : ended.status().diagnosticIdView());
         return false;
     }
     auto commands = encoder->finish();
     if (!commands) {
-        diagnostic = encoder->lastValidation().diagnostics;
+        diagnostic = arp::core::pmr::String(
+            commands.status().diagnosticIdView(), &arp::core::defaultCpuMemoryResource());
         return false;
     }
-    const auto submitted = device.queue().submit(*commands);
+    const auto submitted = device.queue().submit(*commands.value());
     if (!submitted.success) {
         diagnostic = submitted.diagnostics;
         return false;
@@ -498,23 +507,26 @@ bool drawColorAttachmentProbe(rhi::GpuDevice& device,
 bool prepareOutputTexture(
     rhi::GpuDevice& device, rhi::GpuTexture& texture, core::pmr::String& diagnostic)
 {
-    auto encoder = device.createCommandEncoder({"FeatureLab.OutputTransition"});
+    rhi::CommandEncoderDesc recording{"FeatureLab.OutputTransition"};
+    recording.maxResourceOwners = 1u; // Output texture.
+    auto encoder = device.createCommandEncoder(recording).takeValue();
     if (!encoder) {
         diagnostic = "FEATURE-LAB-OUTPUT-TRANSITION-ENCODER";
         return false;
     }
     const auto transitioned = encoder->transition(
         texture, rhi::ResourceState::Undefined, rhi::ResourceState::ColorAttachment);
-    if (!transitioned.success) {
-        diagnostic = transitioned.diagnostics;
+    if (!transitioned.ok()) {
+        diagnostic = transitioned.status().diagnosticIdView();
         return false;
     }
     auto commands = encoder->finish();
     if (!commands) {
-        diagnostic = encoder->lastValidation().diagnostics;
+        diagnostic = arp::core::pmr::String(
+            commands.status().diagnosticIdView(), &arp::core::defaultCpuMemoryResource());
         return false;
     }
-    const auto submitted = device.queue().submit(*commands);
+    const auto submitted = device.queue().submit(*commands.value());
     if (!submitted.success) {
         diagnostic = submitted.diagnostics;
         return false;
@@ -559,7 +571,12 @@ bool uploadDeterministicFixture(rhi::GpuDevice& device,
         }
     }
 
-    auto encoder = device.createCommandEncoder({"FeatureLab.FixtureUpload"});
+    rhi::CommandEncoderDesc recording{"FeatureLab.FixtureUpload"};
+    recording.maxStagingUploads = 1u;
+    recording.maxResourceOwners = 1u; // Uploaded texture; staging journal owns its slices.
+    recording.maxStagingUploadMetadataBytes =
+        rhi::CommandEncoderDesc::stagingUploadMetadataBytesRequired(recording.maxStagingUploads);
+    auto encoder = device.createCommandEncoder(recording).takeValue();
     if (!encoder) {
         diagnostic = "FEATURE-LAB-FIXTURE-UPLOAD-ENCODER";
         return false;
@@ -570,13 +587,14 @@ bool uploadDeterministicFixture(rhi::GpuDevice& device,
     }
     const auto transitioned = encoder->transition(
         texture, range, rhi::ResourceState::Undefined, rhi::ResourceState::CopyDst);
-    if (!transitioned.success) {
-        diagnostic = transitioned.diagnostics;
+    if (!transitioned.ok()) {
+        diagnostic = transitioned.status().diagnosticIdView();
         return false;
     }
     auto transfer = encoder->beginTransferPass({"FeatureLab.FixtureUpload"});
     if (!transfer) {
-        diagnostic = encoder->lastValidation().diagnostics;
+        diagnostic = arp::core::pmr::String(
+            transfer.status().diagnosticIdView(), &arp::core::defaultCpuMemoryResource());
         return false;
     }
     rhi::UploadTextureDesc upload;
@@ -589,33 +607,34 @@ bool uploadDeterministicFixture(rhi::GpuDevice& device,
     upload.subresources = range;
     upload.pixelData = bytes.data();
     upload.pixelDataSize = static_cast<std::uint32_t>(bytes.size());
-    const auto uploaded = transfer->uploadTexture(upload);
-    if (!uploaded.success) {
-        transfer->end();
+    const auto uploaded = transfer.value()->uploadTexture(upload);
+    if (!uploaded.ok()) {
+        transfer.value()->end();
         diagnostic = texture.desc().label;
         diagnostic += ": ";
-        diagnostic += uploaded.diagnostics;
+        diagnostic += uploaded.status().diagnosticIdView();
         return false;
     }
-    const auto transferEnded = transfer->end();
-    if (!transferEnded.success) {
+    const auto transferEnded = transfer.value()->end();
+    if (!transferEnded.ok()) {
         diagnostic = texture.desc().label;
         diagnostic += ": ";
-        diagnostic += transferEnded.diagnostics;
+        diagnostic += transferEnded.status().diagnosticIdView();
         return false;
     }
     const auto shaderRead = encoder->transition(
         texture, range, rhi::ResourceState::CopyDst, rhi::ResourceState::ShaderRead);
-    if (!shaderRead.success) {
-        diagnostic = shaderRead.diagnostics;
+    if (!shaderRead.ok()) {
+        diagnostic = shaderRead.status().diagnosticIdView();
         return false;
     }
     auto commands = encoder->finish();
     if (!commands) {
-        diagnostic = encoder->lastValidation().diagnostics;
+        diagnostic = arp::core::pmr::String(
+            commands.status().diagnosticIdView(), &arp::core::defaultCpuMemoryResource());
         return false;
     }
-    const auto submitted = device.queue().submit(*commands);
+    const auto submitted = device.queue().submit(*commands.value());
     if (!submitted.success) {
         diagnostic = submitted.diagnostics;
         return false;
@@ -634,7 +653,9 @@ FixtureReadbackStatus readbackOutput(rhi::GpuDevice& device,
     if (!extension) {
         return FixtureReadbackStatus::Unavailable;
     }
-    auto encoder = device.createCommandEncoder({"FeatureLab.AttachmentReadback"});
+    rhi::CommandEncoderDesc recording{"FeatureLab.AttachmentReadback"};
+    recording.maxResourceOwners = 1u + 1u; // Source texture and readback buffer.
+    auto encoder = device.createCommandEncoder(recording).takeValue();
     if (!encoder) {
         diagnostic = "FEATURE-LAB-READBACK-ENCODER";
         return FixtureReadbackStatus::Failed;
@@ -642,8 +663,8 @@ FixtureReadbackStatus readbackOutput(rhi::GpuDevice& device,
     const auto previousState = texture.state();
     const auto copySource =
         encoder->transition(texture, previousState, rhi::ResourceState::CopySrc);
-    if (!copySource.success) {
-        diagnostic = copySource.diagnostics;
+    if (!copySource.ok()) {
+        diagnostic = copySource.status().diagnosticIdView();
         return FixtureReadbackStatus::Failed;
     }
     std::string backendDiagnostic;
@@ -652,16 +673,17 @@ FixtureReadbackStatus readbackOutput(rhi::GpuDevice& device,
         return FixtureReadbackStatus::Failed;
     }
     const auto restored = encoder->transition(texture, rhi::ResourceState::CopySrc, previousState);
-    if (!restored.success) {
-        diagnostic = restored.diagnostics;
+    if (!restored.ok()) {
+        diagnostic = restored.status().diagnosticIdView();
         return FixtureReadbackStatus::Failed;
     }
     auto commands = encoder->finish();
     if (!commands) {
-        diagnostic = encoder->lastValidation().diagnostics;
+        diagnostic = arp::core::pmr::String(
+            commands.status().diagnosticIdView(), &arp::core::defaultCpuMemoryResource());
         return FixtureReadbackStatus::Failed;
     }
-    const auto submitted = device.queue().submit(*commands);
+    const auto submitted = device.queue().submit(*commands.value());
     if (!submitted.success) {
         diagnostic = submitted.diagnostics;
         return FixtureReadbackStatus::Failed;
@@ -702,7 +724,7 @@ renderer::RenderFrameContext frameContext(
     return {frame, target, nullptr, &output, nullptr, nullptr};
 }
 
-PostProcessFixtureResult fail(const char* id, const core::pmr::String& detail = {})
+PostProcessFixtureResult fail(const char* id, std::string_view detail = {})
 {
     PostProcessFixtureResult result;
     result.diagnostic = id;
@@ -992,10 +1014,16 @@ bool writePostDescriptors(rhi::GpuDevice& device,
     core::UniquePtr<rhi::GpuTextureView>& bloomView,
     core::pmr::String& diagnostic)
 {
-    auto nextInputView = device.createTextureView(
-        input, {"FeatureLab.PostInputView", input.desc().format, rhi::TextureUsage::Sampled});
-    auto nextBloomView = device.createTextureView(
-        bloom, {"FeatureLab.PostBloomView", bloom.desc().format, rhi::TextureUsage::Sampled});
+    auto nextInputView =
+        device
+            .createTextureView(input,
+                {"FeatureLab.PostInputView", input.desc().format, rhi::TextureUsage::Sampled})
+            .takeValue();
+    auto nextBloomView =
+        device
+            .createTextureView(bloom,
+                {"FeatureLab.PostBloomView", bloom.desc().format, rhi::TextureUsage::Sampled})
+            .takeValue();
     if (!nextInputView || !nextBloomView) {
         diagnostic = "FEATURE-LAB-POST-DESCRIPTOR-VIEW";
         return false;
@@ -1037,7 +1065,10 @@ bool recordPostPass(rhi::GpuDevice& device,
             device, set, input, bloom, sampler, inputView, bloomView, diagnostic)) {
         return false;
     }
-    auto encoder = device.createCommandEncoder({"FeatureLab.PostPass"});
+    rhi::CommandEncoderDesc recording{"FeatureLab.PostPass"};
+    recording.maxResourceOwners = 3u + 2u + 1u + 1u
+        + 1u; // Three textures, two views, sampler, pipeline and descriptor encoding.
+    auto encoder = device.createCommandEncoder(recording).takeValue();
     if (!encoder) {
         diagnostic = "FEATURE-LAB-POST-ENCODER";
         return false;
@@ -1045,23 +1076,23 @@ bool recordPostPass(rhi::GpuDevice& device,
     if (input.state() != rhi::ResourceState::ShaderRead) {
         const auto transition =
             encoder->transition(input, input.state(), rhi::ResourceState::ShaderRead);
-        if (!transition.success) {
-            diagnostic = transition.diagnostics;
+        if (!transition.ok()) {
+            diagnostic = transition.status().diagnosticIdView();
             return false;
         }
     }
     if (bloom.id() != input.id() && bloom.state() != rhi::ResourceState::ShaderRead) {
         const auto transition =
             encoder->transition(bloom, bloom.state(), rhi::ResourceState::ShaderRead);
-        if (!transition.success) {
-            diagnostic = transition.diagnostics;
+        if (!transition.ok()) {
+            diagnostic = transition.status().diagnosticIdView();
             return false;
         }
     }
     const auto outputTransition =
         encoder->transition(output, output.state(), rhi::ResourceState::ColorAttachment);
-    if (!outputTransition.success) {
-        diagnostic = outputTransition.diagnostics;
+    if (!outputTransition.ok()) {
+        diagnostic = outputTransition.status().diagnosticIdView();
         return false;
     }
 
@@ -1075,36 +1106,39 @@ bool recordPostPass(rhi::GpuDevice& device,
         rhi::StoreOp::Store});
     auto pass = encoder->beginRenderPass(passDesc);
     if (!pass) {
-        diagnostic = encoder->lastValidation().diagnostics;
+        diagnostic = arp::core::pmr::String(
+            pass.status().diagnosticIdView(), &arp::core::defaultCpuMemoryResource());
         return false;
     }
-    auto pipelineResult = pass->setPipeline(pipeline);
-    auto descriptorResult = pipelineResult.success ? pass->bindDescriptorSet(0u, set)
-                                                   : rhi::CommandValidationResult{false, ""};
-    if (!pipelineResult.success || !descriptorResult.success) {
-        pass->end();
-        diagnostic =
-            pipelineResult.success ? descriptorResult.diagnostics : pipelineResult.diagnostics;
+    auto pipelineResult = pass.value()->setPipeline(pipeline);
+    auto descriptorResult =
+        pipelineResult.ok() ? pass.value()->bindDescriptorSet(0u, set) : pipelineResult;
+    if (!pipelineResult.ok() || !descriptorResult.ok()) {
+        pass.value()->end();
+        diagnostic = pipelineResult.ok() ? descriptorResult.status().diagnosticIdView()
+                                         : pipelineResult.status().diagnosticIdView();
         return false;
     }
-    const auto pushed = pass->pushConstants(rhi::ShaderStage::Vertex | rhi::ShaderStage::Fragment,
-        0u,
-        sizeof(PostPushConstants),
-        &push);
-    const auto drawn =
-        pushed.success ? pass->draw(3u, 1u, 0u, 0u) : rhi::CommandValidationResult{false, ""};
-    const auto ended = pass->end();
-    if (!pushed.success || !drawn.success || !ended.success) {
-        diagnostic = !pushed.success ? pushed.diagnostics
-                                     : (!drawn.success ? drawn.diagnostics : ended.diagnostics);
+    const auto pushed =
+        pass.value()->pushConstants(rhi::ShaderStage::Vertex | rhi::ShaderStage::Fragment,
+            0u,
+            sizeof(PostPushConstants),
+            &push);
+    const auto drawn = pushed.ok() ? pass.value()->draw(3u, 1u, 0u, 0u) : pushed;
+    const auto ended = pass.value()->end();
+    if (!pushed.ok() || !drawn.ok() || !ended.ok()) {
+        diagnostic = !pushed.ok()
+            ? pushed.status().diagnosticIdView()
+            : (!drawn.ok() ? drawn.status().diagnosticIdView() : ended.status().diagnosticIdView());
         return false;
     }
     auto commands = encoder->finish();
     if (!commands) {
-        diagnostic = encoder->lastValidation().diagnostics;
+        diagnostic = arp::core::pmr::String(
+            commands.status().diagnosticIdView(), &arp::core::defaultCpuMemoryResource());
         return false;
     }
-    const auto submitted = device.queue().submit(*commands);
+    const auto submitted = device.queue().submit(*commands.value());
     if (!submitted.success) {
         diagnostic = submitted.diagnostics;
         return false;
@@ -1128,7 +1162,7 @@ core::UniquePtr<rhi::PipelineLayout> createPostLayout(
     layoutDesc.descriptorSets.push_back({0u, "FeatureLab.PostInput"});
     layoutDesc.pushConstantRanges.push_back(
         {rhi::ShaderStage::Vertex | rhi::ShaderStage::Fragment, 0u, sizeof(PostPushConstants)});
-    auto layout = device.createPipelineLayout(layoutDesc);
+    auto layout = device.createPipelineLayout(layoutDesc).takeValue();
     if (!layout)
         diagnostic = "FEATURE-LAB-POST-PIPELINE-LAYOUT";
     return layout;
@@ -1189,7 +1223,7 @@ PostPassPipeline createPostPipeline(rhi::GpuDevice& device,
         1.0f};
     desc.hasScissor = true;
     desc.scissor = {0, 0, extent.width, extent.height};
-    result.pipeline = device.createRenderPipeline(desc);
+    result.pipeline = device.createRenderPipeline(desc).takeValue();
     if (!result.pipeline)
         diagnostic = "FEATURE-LAB-POST-PIPELINE-CREATE";
     return result;
@@ -1218,17 +1252,21 @@ PostProcessFixtureResult runPostFixtureOnDevice(rhi::GpuDevice& device,
         return fail("FEATURE-LAB-POST-INPUT-UPLOAD", diagnostic);
     }
     auto layout = createPostLayout(device, diagnostic);
-    auto sampler = device.createSampler({"FeatureLab.PostSampler",
-        rhi::SamplerFilter::Linear,
-        rhi::SamplerFilter::Linear,
-        rhi::SamplerAddressMode::ClampToEdge,
-        rhi::SamplerAddressMode::ClampToEdge,
-        rhi::SamplerAddressMode::ClampToEdge});
-    auto arena = device.createDescriptorArena({"FeatureLab.PostArena", 1u, 3u});
+    auto sampler = device
+                       .createSampler({"FeatureLab.PostSampler",
+                           rhi::SamplerFilter::Linear,
+                           rhi::SamplerFilter::Linear,
+                           rhi::SamplerAddressMode::ClampToEdge,
+                           rhi::SamplerAddressMode::ClampToEdge,
+                           rhi::SamplerAddressMode::ClampToEdge})
+                       .takeValue();
+    auto arena = device.createDescriptorArena({"FeatureLab.PostArena", 1u, 3u}).takeValue();
     if (!layout || !sampler || !arena)
         return fail("FEATURE-LAB-POST-RESOURCES", diagnostic);
-    auto set = arena->allocateDescriptorSet(
-        {"FeatureLab.PostInput", layout->desc().descriptorLayouts.front()});
+    auto set = arena
+                   ->allocateDescriptorSet(
+                       {"FeatureLab.PostInput", layout->desc().descriptorLayouts.front()})
+                   .takeValue();
     if (!set)
         return fail("FEATURE-LAB-POST-DESCRIPTOR-SET");
     const auto shader = shaderPath("wocc_post.slang");
@@ -1393,397 +1431,6 @@ PostProcessFixtureResult runPostFeatureFixture(rhi::GpuDevice& device,
     FixtureReadbackPolicy policy)
 {
     return runPostFixtureOnDevice(device, extent, preparation, policy);
-}
-
-namespace {
-
-using SsrPushConstants = arp::shader::gen::SsrPushConstants;
-
-PostProcessFixtureResult runSsrFixtureOnDevice(rhi::GpuDevice& device, rhi::Extent2D extent)
-{
-    extent.width = std::clamp(extent.width, 8u, 64u);
-    extent.height = std::clamp(extent.height, 8u, 64u);
-    // Exercise the production engine resource/pipeline owner first. The
-    // deterministic trace/composite fixture below supplies the synthetic
-    // attachments and readback oracle used for pixel acceptance.
-    renderer::SsrRenderer productionRenderer(device);
-    const auto productionCreated =
-        productionRenderer.create(shaderPath("ssr.slang"), extent.width, extent.height);
-    if (!productionCreated.success || !productionRenderer.reflectionTexture()) {
-        return fail("FEATURE-LAB-SSR-PRODUCTION-CREATE", productionCreated.diagnostics);
-    }
-    const auto colorFormat = rhi::TextureFormat::Bgra8Unorm;
-    auto sceneColor = createInputTexture(device, "FeatureLab.SsrSceneColor", extent, colorFormat);
-    auto sceneDepth = createDepthFixtureTexture(device, "FeatureLab.SsrSceneDepth", extent);
-    rhi::TextureDesc reflectionDesc;
-    reflectionDesc.label = "FeatureLab.SsrReflection";
-    reflectionDesc.extent = {extent.width, extent.height, 1u};
-    reflectionDesc.format = rhi::TextureFormat::Rgba16Float;
-    reflectionDesc.usage =
-        rhi::TextureUsage::Storage | rhi::TextureUsage::Sampled | rhi::TextureUsage::CopySrc;
-    reflectionDesc.memory = rhi::MemoryUsage::GpuOnly;
-    auto reflection = device.createTexture(reflectionDesc);
-    auto composite = createOutputTexture(
-        device, "FeatureLab.SsrComposite", extent, rhi::TextureFormat::Rgba16Float);
-    rhi::TextureDesc dummyDesc = reflectionDesc;
-    dummyDesc.label = "FeatureLab.SsrDummyStorage";
-    auto dummyStorage = device.createTexture(dummyDesc);
-    if (!sceneColor || !sceneDepth || !reflection || !composite || !dummyStorage) {
-        return fail("FEATURE-LAB-SSR-TEXTURE-CREATE");
-    }
-    core::pmr::String diagnostic;
-    if (!uploadDeterministicFixture(device, *sceneColor, FixturePattern::ColorChecker, diagnostic)
-        || !rasterizeDepthStepFixture(device, *sceneDepth, extent, diagnostic)) {
-        return fail("FEATURE-LAB-SSR-INPUT-UPLOAD", diagnostic);
-    }
-
-    rhi::PipelineLayoutDesc layoutDesc;
-    layoutDesc.descriptorLayouts.push_back({
-        "FeatureLab.SsrInput",
-        {
-            {0u,
-                rhi::DescriptorType::SampledTexture,
-                rhi::ShaderStage::Compute | rhi::ShaderStage::Fragment},
-            {1u,
-                rhi::DescriptorType::SampledTexture,
-                rhi::ShaderStage::Compute,
-                1u,
-                false,
-                false,
-                false,
-                rhi::TextureViewDimension::Texture2D,
-                true},
-            {2u,
-                rhi::DescriptorType::Sampler,
-                rhi::ShaderStage::Compute | rhi::ShaderStage::Fragment},
-            {3u,
-                rhi::DescriptorType::StorageTexture,
-                rhi::ShaderStage::Compute,
-                1u,
-                false,
-                false,
-                false,
-                rhi::TextureViewDimension::Texture2D,
-                false,
-                rhi::TextureFormat::Rgba16Float},
-            {4u, rhi::DescriptorType::SampledTexture, rhi::ShaderStage::Fragment},
-        },
-    });
-    layoutDesc.descriptorSets.push_back({0u, "FeatureLab.SsrInput"});
-    layoutDesc.pushConstantRanges.push_back(
-        {rhi::ShaderStage::Compute | rhi::ShaderStage::Vertex | rhi::ShaderStage::Fragment,
-            0u,
-            sizeof(SsrPushConstants)});
-    auto layout = device.createPipelineLayout(layoutDesc);
-    auto sampler = device.createSampler({"FeatureLab.SsrSampler",
-        rhi::SamplerFilter::Nearest,
-        rhi::SamplerFilter::Nearest,
-        rhi::SamplerAddressMode::ClampToEdge,
-        rhi::SamplerAddressMode::ClampToEdge,
-        rhi::SamplerAddressMode::ClampToEdge});
-    auto arena = device.createDescriptorArena({"FeatureLab.SsrArena", 2u, 10u});
-    if (!layout || !sampler || !arena)
-        return fail("FEATURE-LAB-SSR-RESOURCES", diagnostic);
-    auto traceSet = arena->allocateDescriptorSet(
-        {"FeatureLab.SsrTraceSet", layoutDesc.descriptorLayouts.front()});
-    auto compositeSet = arena->allocateDescriptorSet(
-        {"FeatureLab.SsrCompositeSet", layoutDesc.descriptorLayouts.front()});
-    if (!traceSet || !compositeSet)
-        return fail("FEATURE-LAB-SSR-DESCRIPTOR-SET");
-
-    const auto shader = shaderPath("ssr.slang");
-    rhi::ShaderPackageDesc package;
-    package.label = "FeatureLab.SsrShaderPackage";
-    package.slangModulePath = shader;
-    package.entrypoints = {
-        {shader,
-            "ssrTraceComputeMain",
-            rhi::ShaderStage::Compute,
-            rhi::ShaderSourceLanguage::Slang},
-        {shader, "vertexMain", rhi::ShaderStage::Vertex, rhi::ShaderSourceLanguage::Slang},
-        {shader,
-            "ssrCompositeFragmentMain",
-            rhi::ShaderStage::Fragment,
-            rhi::ShaderSourceLanguage::Slang},
-    };
-    package.artifacts.spirvPath = replaceShaderExtension(shader, ".spv");
-    package.artifacts.mslPath = replaceShaderExtension(shader, ".metal");
-    package.artifacts.wgslPath = replaceShaderExtension(shader, ".wgsl");
-    package.artifacts.reflectionPath = replaceShaderExtension(shader, ".reflection.yaml");
-    package.reflection.pushConstantByteCount = sizeof(SsrPushConstants);
-    package.reflection.pushConstantContractVersion = "AtomicFullBlockPush/1";
-    package.reflection.pushConstantStages = "CS|FS|VS";
-    if (!renderer::hydrateShaderPackageReflectionFromArtifact(package)) {
-        return fail("FEATURE-LAB-SSR-REFLECTION");
-    }
-    for (const auto& binding : layoutDesc.descriptorLayouts.front().bindings) {
-        package.reflection.descriptorBindings.push_back(
-            rhi::makeShaderReflectionBinding(0u, binding));
-    }
-    const auto shaderValidation = rhi::validateShaderPackage(package);
-    if (!shaderValidation.success)
-        return fail("FEATURE-LAB-SSR-SHADER", shaderValidation.diagnostics);
-
-    rhi::ComputePipelineDesc computeDesc;
-    computeDesc.label = "FeatureLab.SsrTrace";
-    computeDesc.layout = layout.get();
-    computeDesc.shaderPackage = &package;
-    computeDesc.computeShader = {
-        shader, "ssrTraceComputeMain", rhi::ShaderStage::Compute, rhi::ShaderSourceLanguage::Slang};
-    auto tracePipeline = device.createComputePipeline(computeDesc);
-    rhi::RenderPipelineDesc compositeDesc;
-    compositeDesc.label = "FeatureLab.SsrComposite";
-    compositeDesc.layout = layout.get();
-    compositeDesc.shaderPackage = &package;
-    compositeDesc.vertexShader = {
-        shader, "vertexMain", rhi::ShaderStage::Vertex, rhi::ShaderSourceLanguage::Slang};
-    compositeDesc.fragmentShader = {shader,
-        "ssrCompositeFragmentMain",
-        rhi::ShaderStage::Fragment,
-        rhi::ShaderSourceLanguage::Slang};
-    compositeDesc.colorFormat = rhi::TextureFormat::Rgba16Float;
-    compositeDesc.hasViewport = true;
-    compositeDesc.viewport = {0.0f,
-        0.0f,
-        static_cast<float>(extent.width),
-        static_cast<float>(extent.height),
-        0.0f,
-        1.0f};
-    compositeDesc.hasScissor = true;
-    compositeDesc.scissor = {0, 0, extent.width, extent.height};
-    auto compositePipeline = device.createRenderPipeline(compositeDesc);
-    if (!tracePipeline || !compositePipeline)
-        return fail("FEATURE-LAB-SSR-PIPELINE");
-
-    auto colorView = device.createTextureView(
-        *sceneColor, {"FeatureLab.SsrColorView", colorFormat, rhi::TextureUsage::Sampled});
-    auto depthView = device.createTextureView(*sceneDepth,
-        {"FeatureLab.SsrDepthView",
-            rhi::TextureFormat::D32Float,
-            rhi::TextureUsage::Sampled,
-            rhi::TextureViewDimension::Texture2D,
-            0u,
-            1u,
-            0u,
-            1u,
-            rhi::TextureAspect::Depth});
-    auto reflectionStorageView = device.createTextureView(*reflection,
-        {"FeatureLab.SsrReflectionStorage",
-            rhi::TextureFormat::Rgba16Float,
-            rhi::TextureUsage::Storage});
-    auto reflectionSampledView = device.createTextureView(*reflection,
-        {"FeatureLab.SsrReflectionSampled",
-            rhi::TextureFormat::Rgba16Float,
-            rhi::TextureUsage::Sampled});
-    auto dummyStorageView = device.createTextureView(*dummyStorage,
-        {"FeatureLab.SsrDummyStorageView",
-            rhi::TextureFormat::Rgba16Float,
-            rhi::TextureUsage::Storage});
-    if (!colorView || !depthView || !reflectionStorageView || !reflectionSampledView
-        || !dummyStorageView)
-        return fail("FEATURE-LAB-SSR-VIEWS");
-    const auto traceWrites = std::array<rhi::DescriptorBindingWrite, 5>{
-        rhi::DescriptorBindingWrite{0u,
-            rhi::DescriptorType::SampledTexture,
-            colorView->id(),
-            rhi::DescriptorResourceKind::TextureView},
-        rhi::DescriptorBindingWrite{1u,
-            rhi::DescriptorType::SampledTexture,
-            depthView->id(),
-            rhi::DescriptorResourceKind::TextureView},
-        rhi::DescriptorBindingWrite{
-            2u, rhi::DescriptorType::Sampler, sampler->id(), rhi::DescriptorResourceKind::Sampler},
-        rhi::DescriptorBindingWrite{3u,
-            rhi::DescriptorType::StorageTexture,
-            reflectionStorageView->id(),
-            rhi::DescriptorResourceKind::TextureView},
-        rhi::DescriptorBindingWrite{4u,
-            rhi::DescriptorType::SampledTexture,
-            reflectionSampledView->id(),
-            rhi::DescriptorResourceKind::TextureView},
-    };
-    for (const auto& write : traceWrites) {
-        const auto written = traceSet->write(write);
-        if (!written.success)
-            return fail("FEATURE-LAB-SSR-TRACE-DESCRIPTOR", written.diagnostics);
-    }
-    const auto compositeWrites = std::array<rhi::DescriptorBindingWrite, 5>{
-        traceWrites[0],
-        traceWrites[1],
-        traceWrites[2],
-        rhi::DescriptorBindingWrite{3u,
-            rhi::DescriptorType::StorageTexture,
-            dummyStorageView->id(),
-            rhi::DescriptorResourceKind::TextureView},
-        traceWrites[4],
-    };
-    for (const auto& write : compositeWrites) {
-        const auto written = compositeSet->write(write);
-        if (!written.success)
-            return fail("FEATURE-LAB-SSR-COMPOSITE-DESCRIPTOR", written.diagnostics);
-    }
-
-    SsrPushConstants push{};
-    push.projectionParams[0] = 0.1f;
-    push.projectionParams[1] = 100.0f;
-    push.projectionParams[2] = 0.05f;
-    push.projectionParams[3] = 16.0f;
-    push.ssrParams[0] = 10.0f;
-    push.ssrParams[1] = 1.0f;
-    push.ssrParams[2] = 1.0f;
-    push.ssrParams[3] = 0.2f;
-    // Exercise the production water-only SSR contract with a deterministic
-    // horizontal plane in front of the depth-step fixture.
-    push.invViewProjectionY[2] = 1.0f;
-    push.invViewProjectionW[3] = 1.0f;
-    push.waterParams[0] = 0.25f;
-    push.waterParams[1] = 1.0f;
-    push.waterParams[2] = 1.0f;
-    push.waterParams[3] = -1.0f;
-    push.inputUvScaleBias[0] = 1.0f;
-    push.surfaceToKeyLightDirectionView[0] = 0.75f;
-    push.surfaceToKeyLightDirectionView[1] = 0.15f;
-    push.surfaceToKeyLightDirectionView[2] = 0.65f;
-    auto encoder = device.createCommandEncoder({"FeatureLab.SsrTrace"});
-    if (!encoder)
-        return fail("FEATURE-LAB-SSR-TRACE-ENCODER");
-    auto reflectionWrite =
-        encoder->transition(*reflection, reflection->state(), rhi::ResourceState::ShaderWrite);
-    if (!reflectionWrite.success)
-        return fail("FEATURE-LAB-SSR-TRACE-TRANSITION", reflectionWrite.diagnostics);
-    auto compute = encoder->beginComputePass({"FeatureLab.SsrTrace"});
-    if (!compute)
-        return fail("FEATURE-LAB-SSR-TRACE-PASS", encoder->lastValidation().diagnostics);
-    auto pipelineBound = compute->setPipeline(*tracePipeline);
-    auto descriptorsBound = pipelineBound.success ? compute->bindDescriptorSet(0u, *traceSet)
-                                                  : rhi::CommandValidationResult{false, ""};
-    auto constantsBound = descriptorsBound.success
-        ? compute->pushConstants(rhi::ShaderStage::Compute, 0u, sizeof(SsrPushConstants), &push)
-        : rhi::CommandValidationResult{false, ""};
-    auto dispatched = constantsBound.success
-        ? compute->dispatch((extent.width + 7u) / 8u, (extent.height + 7u) / 8u, 1u)
-        : rhi::CommandValidationResult{false, ""};
-    auto computeEnded = compute->end();
-    if (!pipelineBound.success || !descriptorsBound.success || !constantsBound.success
-        || !dispatched.success || !computeEnded.success) {
-        return fail("FEATURE-LAB-SSR-TRACE-RECORD",
-            !pipelineBound.success
-                ? pipelineBound.diagnostics
-                : (!descriptorsBound.success
-                          ? descriptorsBound.diagnostics
-                          : (!constantsBound.success
-                                    ? constantsBound.diagnostics
-                                    : (!dispatched.success ? dispatched.diagnostics
-                                                           : computeEnded.diagnostics))));
-    }
-    auto commands = encoder->finish();
-    if (!commands)
-        return fail("FEATURE-LAB-SSR-TRACE-FINISH", encoder->lastValidation().diagnostics);
-    auto submitted = device.queue().submit(*commands);
-    if (!submitted.success)
-        return fail("FEATURE-LAB-SSR-TRACE-SUBMIT", submitted.diagnostics);
-    device.waitIdle();
-
-    auto compositeEncoder = device.createCommandEncoder({"FeatureLab.SsrComposite"});
-    if (!compositeEncoder)
-        return fail("FEATURE-LAB-SSR-COMPOSITE-ENCODER");
-    auto reflectionRead = compositeEncoder->transition(
-        *reflection, rhi::ResourceState::ShaderWrite, rhi::ResourceState::ShaderRead);
-    if (!reflectionRead.success)
-        return fail("FEATURE-LAB-SSR-COMPOSITE-REFLECTION", reflectionRead.diagnostics);
-    auto outputTransition = compositeEncoder->transition(
-        *composite, composite->state(), rhi::ResourceState::ColorAttachment);
-    if (!outputTransition.success)
-        return fail("FEATURE-LAB-SSR-COMPOSITE-OUTPUT", outputTransition.diagnostics);
-    rhi::RenderPassDesc passDesc;
-    passDesc.label = "FeatureLab.SsrComposite";
-    passDesc.colorTargetName = composite->desc().label;
-    passDesc.colorAttachments.push_back({"SsrCompositeColor",
-        composite->id(),
-        composite->desc().format,
-        rhi::LoadOp::DontCare,
-        rhi::StoreOp::Store});
-    auto renderPass = compositeEncoder->beginRenderPass(passDesc);
-    if (!renderPass)
-        return fail(
-            "FEATURE-LAB-SSR-COMPOSITE-PASS", compositeEncoder->lastValidation().diagnostics);
-    auto compositeBound = renderPass->setPipeline(*compositePipeline);
-    auto compositeDescriptors = compositeBound.success
-        ? renderPass->bindDescriptorSet(0u, *compositeSet)
-        : rhi::CommandValidationResult{false, ""};
-    auto compositeConstants = compositeDescriptors.success
-        ? renderPass->pushConstants(rhi::ShaderStage::Fragment, 0u, sizeof(SsrPushConstants), &push)
-        : rhi::CommandValidationResult{false, ""};
-    auto compositeDraw = compositeConstants.success ? renderPass->draw(3u, 1u, 0u, 0u)
-                                                    : rhi::CommandValidationResult{false, ""};
-    auto renderEnded = renderPass->end();
-    if (!compositeBound.success || !compositeDescriptors.success || !compositeConstants.success
-        || !compositeDraw.success || !renderEnded.success) {
-        return fail("FEATURE-LAB-SSR-COMPOSITE-RECORD",
-            !compositeBound.success
-                ? compositeBound.diagnostics
-                : (!compositeDescriptors.success
-                          ? compositeDescriptors.diagnostics
-                          : (!compositeConstants.success
-                                    ? compositeConstants.diagnostics
-                                    : (!compositeDraw.success ? compositeDraw.diagnostics
-                                                              : renderEnded.diagnostics))));
-    }
-    auto compositeCommands = compositeEncoder->finish();
-    if (!compositeCommands)
-        return fail(
-            "FEATURE-LAB-SSR-COMPOSITE-FINISH", compositeEncoder->lastValidation().diagnostics);
-    submitted = device.queue().submit(*compositeCommands);
-    if (!submitted.success)
-        return fail("FEATURE-LAB-SSR-COMPOSITE-SUBMIT", submitted.diagnostics);
-    device.waitIdle();
-
-    PostProcessFixtureResult result;
-    result.success = true;
-    result.passTrace = {"SSR.TraceCompute", "SSR.Composite"};
-    rhi::TextureReadbackSample reflectionSample;
-    rhi::TextureReadbackSample compositeSample;
-    const auto reflectionStatus =
-        readbackOutput(device, *reflection, "FeatureLab.SsrHitMask", reflectionSample, diagnostic);
-    const auto compositeStatus =
-        readbackOutput(device, *composite, "FeatureLab.SsrColor", compositeSample, diagnostic);
-    const bool nullBackend = device.backend() == rhi::Backend::Null;
-    const bool reflectionAvailable = reflectionStatus == FixtureReadbackStatus::Available;
-    const bool compositeAvailable = compositeStatus == FixtureReadbackStatus::Available;
-    result.attachmentMetrics.push_back({"ssr-hit-mask",
-        "known_plane_hit_fraction",
-        reflectionAvailable && reflectionSample.maxValue > 0.0001 ? 1.0f : 0.0f,
-        reflectionAvailable});
-    result.attachmentMetrics.push_back({"ssr-color",
-        "finite_fraction",
-        compositeAvailable && compositeSample.sampleCount > 0u
-            ? static_cast<float>(compositeSample.finiteCount) / compositeSample.sampleCount
-            : 0.0f,
-        compositeAvailable});
-    result.success = nullBackend
-        || (reflectionAvailable && compositeAvailable && result.attachmentMetrics[0].value >= 0.5f
-            && result.attachmentMetrics[1].value >= 1.0f);
-    result.submittedFrameCount = device.queue().submitCount();
-    result.gpuMemoryBytes = device.memoryStats().allocatedBytes;
-    if (!result.success && diagnostic.empty())
-        diagnostic = "FEATURE-LAB-SSR-READBACK-ACCEPTANCE";
-    result.diagnostic = diagnostic;
-    return result;
-}
-
-} // namespace
-
-PostProcessFixtureResult runSsrFeatureFixture(rhi::Extent2D extent)
-{
-    auto device = rhi::createNullDevice();
-    if (!device)
-        return fail("FEATURE-LAB-SSR-NULL-DEVICE");
-    return runSsrFixtureOnDevice(*device, extent);
-}
-
-PostProcessFixtureResult runSsrFeatureFixture(rhi::GpuDevice& device, rhi::Extent2D extent)
-{
-    return runSsrFixtureOnDevice(device, extent);
 }
 
 PostProcessFixtureResult runDdgiFeatureFixture(rhi::Extent2D extent)

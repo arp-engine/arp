@@ -1,6 +1,6 @@
 #include "core/memory/cpu_allocator.h"
-#include "rhi/frontend/frame_resources.h"
-#include "rhi/frontend/memory_lifetime_validation.h"
+#include "rhi/conformance/frame_resource_accounting.h"
+#include "rhi/conformance/memory_lifetime_validation.h"
 
 #include <cassert>
 

@@ -1,6 +1,6 @@
+#include "3d/terrain/integration/scene_terrain_preparation.h"
 #include "3d/terrain/terrain_physics_binding.h"
 #include "3d/terrain/terrain_surface_instance.h"
-#include "renderer/scene_terrain_preparation.h"
 #include "resource/internal_asset_package.h"
 #include "tests/fixtures/flat_terrain_surface.h"
 #include "tests/fixtures/terrain_physics_world.h"
@@ -219,7 +219,7 @@ void sceneSmoke(const std::filesystem::path& package)
     assert(resource::InternalAssetPackageReader().load(package, resources).success);
     auto world = makeWorld();
     physics::TerrainPhysicsBinding collider(*world);
-    renderer::RuntimeScene runtime;
+    scene::SceneResourceBindings runtime;
     auto material = runtime.addMaterial("explicit-cpu-binding-fixture");
     scene::Scene scene("terrain-physics");
     auto& object = scene.createObject("Terrain");

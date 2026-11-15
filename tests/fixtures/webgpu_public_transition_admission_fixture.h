@@ -2,7 +2,7 @@
 
 #include "rhi/backends/webgpu/webgpu_backend_objects.h"
 #include "rhi/backends/webgpu/webgpu_native_payloads.h"
-#include "rhi/frontend/command_encoder_base.h"
+#include "rhi/frontend/command/command_encoder_base.h"
 
 #include <cassert>
 #include <cstdio>
@@ -12,19 +12,24 @@ namespace arp::test {
 class WebGpuPublicTransitionAdmissionFixture final {
 public:
     explicit WebGpuPublicTransitionAdmissionFixture(rhi::GpuDevice& device)
-        : buffer_(device.createBuffer({"unproven transition original buffer",
-              64u,
-              rhi::ResourceUsage::CopyDst | rhi::ResourceUsage::CopySrc,
-              rhi::MemoryUsage::CpuToGpu})),
-          texture_(device.createTexture({"unproven transition original texture",
-              {4u, 4u, 1u},
-              rhi::TextureFormat::Rgba8Unorm,
-              rhi::TextureUsage::CopyDst | rhi::TextureUsage::Sampled,
-              rhi::MemoryUsage::GpuOnly,
-              rhi::ResourceState::Undefined,
-              3u,
-              2u})),
-          encoder_(device.createCommandEncoder({"unproven transition encoder remains alive"}))
+        : buffer_(device
+                  .createBuffer({"unproven transition original buffer",
+                      64u,
+                      rhi::ResourceUsage::CopyDst | rhi::ResourceUsage::CopySrc,
+                      rhi::MemoryUsage::CpuToGpu})
+                  .takeValue()),
+          texture_(device
+                  .createTexture({"unproven transition original texture",
+                      {4u, 4u, 1u},
+                      rhi::TextureFormat::Rgba8Unorm,
+                      rhi::TextureUsage::CopyDst | rhi::TextureUsage::Sampled,
+                      rhi::MemoryUsage::GpuOnly,
+                      rhi::ResourceState::Undefined,
+                      3u,
+                      2u})
+                  .takeValue()),
+          encoder_(device.createCommandEncoder({"unproven transition encoder remains alive"})
+                  .takeValue())
     {
         assert(buffer_ && texture_ && encoder_);
     }
@@ -32,7 +37,7 @@ public:
     void verify()
     {
         using namespace rhi;
-        const auto count = encoder_->lastValidation().recordedCommandCount;
+        const auto count = encoder_->recordedCommandCount();
         const auto bufferWrite = makeInferredResourceBarrier(
             buffer_->id(), {}, ResourceState::Undefined, ResourceState::CopyDst);
         const auto range = defaultTextureSubresourceRange(texture_->desc());
@@ -45,16 +50,14 @@ public:
             const auto* expected = rhi_webgpu::webGpuNativeDeviceAvailable()
                 ? rhi_webgpu::webGpuGenericRecordingUsageDiagnostic
                 : "RHI-WEBGPU-BARRIER-NATIVE-PAYLOAD-MISSING";
-            assert(!result.success && result.diagnostics == expected);
+            assert(!result.ok() && result.status().diagnosticIdView() == expected);
             assert(result.resource == desc.resource && result.before == desc.before
                 && result.after == desc.after && result.subresourceAware == texture
                 && result.stageAccessAware && result.sourceStages == desc.sourceStages
                 && result.destinationStages == desc.destinationStages
                 && result.sourceAccess == desc.sourceAccess
                 && result.destinationAccess == desc.destinationAccess);
-            const auto validation = encoder_->lastValidation();
-            assert(!validation.success && validation.diagnostics == result.diagnostics
-                && validation.recordedCommandCount == count);
+            assert(encoder_->recordedCommandCount() == count);
             assert(buffer_->state() == ResourceState::Undefined
                 && texture_->state() == ResourceState::Undefined);
             assert(texture_->subresourceState(range) == ResourceState::Undefined);
@@ -73,10 +76,9 @@ public:
             true);
         {
             core::MutationJournal independent;
+            assert(rhi_webgpu::transitionWebGpuRhiBuffer(*buffer_, bufferWrite, &independent).ok());
             assert(
-                rhi_webgpu::transitionWebGpuRhiBuffer(*buffer_, bufferWrite, &independent).success);
-            assert(rhi_webgpu::transitionWebGpuRhiTexture(*texture_, textureWrite, &independent)
-                    .success);
+                rhi_webgpu::transitionWebGpuRhiTexture(*texture_, textureWrite, &independent).ok());
             assert(buffer_->state() == ResourceState::CopyDst
                 && texture_->state() == ResourceState::CopyDst);
         }
@@ -100,16 +102,14 @@ public:
             const auto* expected = rhi_webgpu::webGpuNativeDeviceAvailable()
                 ? rhi_webgpu::webGpuGenericRecordingUsageDiagnostic
                 : "RHI-WEBGPU-MEMORY-BARRIER-NATIVE-PAYLOAD-MISSING";
-            assert(!result.success && result.diagnostics == expected
+            assert(!result.ok() && result.status().diagnosticIdView() == expected
                 && result.resource == desc.resource && result.before == ResourceState::Undefined
                 && result.after == ResourceState::Undefined && result.stageAccessAware
                 && result.sourceStages == desc.sourceStages
                 && result.destinationStages == desc.destinationStages
                 && result.sourceAccess == desc.sourceAccess
                 && result.destinationAccess == desc.destinationAccess);
-            const auto validation = encoder_->lastValidation();
-            assert(!validation.success && validation.diagnostics == result.diagnostics
-                && validation.recordedCommandCount == count);
+            assert(encoder_->recordedCommandCount() == count);
             assert(buffer_->state() == ResourceState::Undefined
                 && texture_->state() == ResourceState::Undefined
                 && texture_->subresourceState(range) == ResourceState::Undefined);
@@ -124,22 +124,18 @@ public:
         pass.depthStencilAttachment.depthClearValue = 0.375f;
         // A negative authority test deliberately supplies no native depth view.
         // Admission must reject before inspecting or retaining that target.
-        const auto checkPass = [&] {
-            const auto validation = encoder_->lastValidation();
+        const auto checkPass = [&](const auto& result) {
             const auto* expected = rhi_webgpu::webGpuNativeDeviceAvailable()
                 ? rhi_webgpu::webGpuGenericRecordingUsageDiagnostic
                 : "RHI-WEBGPU-PASS-NATIVE-PAYLOAD-MISSING";
-            assert(!validation.success && validation.diagnostics == expected
-                && validation.recordedCommandCount == count);
+            assert(!result && result.status().diagnosticIdView() == expected
+                && encoder_->recordedCommandCount() == count);
             assert(buffer_->state() == ResourceState::Undefined
                 && texture_->state() == ResourceState::Undefined);
         };
-        assert(!encoder_->beginRenderPass(pass));
-        checkPass();
-        assert(!encoder_->beginComputePass({"unproven public Compute"}));
-        checkPass();
-        assert(!encoder_->beginTransferPass({"unproven public Transfer"}));
-        checkPass();
+        checkPass(encoder_->beginRenderPass(pass));
+        checkPass(encoder_->beginComputePass({"unproven public Compute"}));
+        checkPass(encoder_->beginTransferPass({"unproven public Transfer"}));
         std::puts("BINDLESS_RHI_PUBLIC_PASS_PRE_MUTATION_OK 3 state0 record0");
     }
 
@@ -166,7 +162,7 @@ private:
             const auto result =
                 rhi_webgpu::transitionWebGpuRhiTexture(*texture_, partial, &rejected);
             if (normalized && !payload->normalizedRecordedState().geometry().validate(range)) {
-                assert(result.success && !rejected.empty()
+                assert(result.ok() && !rejected.empty()
                     && texture_->subresourceState(range) == ResourceState::CopyDst);
                 assert(!payload->recordedState().observe());
                 rejected.rollback();
@@ -177,7 +173,7 @@ private:
             const auto* expected = normalized
                 ? payload->normalizedRecordedState().geometry().validate(range)
                 : "RHI-WEBGPU-BARRIER-SUBRESOURCE-STATE-UNPROVEN";
-            assert(!result.success && expected && result.diagnostics == expected
+            assert(!result.ok() && expected && result.status().diagnosticIdView() == expected
                 && result.resource == partial.resource && result.before == partial.before
                 && result.after == partial.after && result.subresourceAware
                 && result.stageAccessAware && result.sourceStages == partial.sourceStages
@@ -213,14 +209,14 @@ private:
         const auto allocations = core::defaultCpuAllocator().stats().allocationCount;
         {
             core::MutationJournal accepted;
-            assert(rhi_webgpu::transitionWebGpuRhiTexture(*texture_, write, &accepted).success
+            assert(rhi_webgpu::transitionWebGpuRhiTexture(*texture_, write, &accepted).ok()
                 && !accepted.empty() && rejected.empty());
             assertUniform(ResourceState::CopyDst);
         }
         assertUniform(ResourceState::Undefined);
         {
             core::MutationJournal accepted;
-            assert(rhi_webgpu::transitionWebGpuRhiTexture(*texture_, write, &accepted).success);
+            assert(rhi_webgpu::transitionWebGpuRhiTexture(*texture_, write, &accepted).ok());
             accepted.commit();
             assert(accepted.empty());
         }
@@ -229,23 +225,24 @@ private:
             texture_->id(), full, ResourceState::CopyDst, ResourceState::ShaderRead);
         {
             core::MutationJournal accepted;
-            assert(rhi_webgpu::transitionWebGpuRhiTexture(*texture_, read, &accepted).success);
+            assert(rhi_webgpu::transitionWebGpuRhiTexture(*texture_, read, &accepted).ok());
             assertUniform(ResourceState::ShaderRead);
         }
         assertUniform(ResourceState::CopyDst);
         assert(rhi_webgpu::transitionWebGpuRhiTexture(*texture_,
             makeInferredResourceBarrier(
                 texture_->id(), full, ResourceState::CopyDst, ResourceState::Undefined))
-                .success);
+                .ok());
         assertUniform(ResourceState::Undefined);
         assert(core::defaultCpuAllocator().stats().allocationCount == allocations
             && negatives + partialWrites == 18u);
         {
             core::MutationJournal accepted, conflicting;
-            assert(rhi_webgpu::transitionWebGpuRhiTexture(*texture_, write, &accepted).success);
+            assert(rhi_webgpu::transitionWebGpuRhiTexture(*texture_, write, &accepted).ok());
             const auto result =
                 rhi_webgpu::transitionWebGpuRhiTexture(*texture_, read, &conflicting);
-            assert(!result.success && result.diagnostics == "RHI-RESOURCE-STATE-RECORDING-CONFLICT"
+            assert(!result.ok()
+                && result.status().diagnosticIdView() == "RHI-RESOURCE-STATE-RECORDING-CONFLICT"
                 && conflicting.empty());
         }
         assertUniform(ResourceState::Undefined);

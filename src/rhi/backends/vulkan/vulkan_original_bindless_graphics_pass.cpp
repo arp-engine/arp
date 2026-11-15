@@ -3,7 +3,7 @@
 #include "core/ownership/shared_identity_projection.h"
 #include "rhi/backends/vulkan/vulkan_attachment_operations.h"
 #include "rhi/backends/vulkan/vulkan_backend_objects.h"
-#include "rhi/frontend/command_render_pass_preparation.h"
+#include "rhi/frontend/command/command_render_pass_preparation.h"
 
 namespace arp::rhi_vulkan {
 using namespace rhi;

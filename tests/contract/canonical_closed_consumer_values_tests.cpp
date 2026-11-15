@@ -1,6 +1,6 @@
 #include "../fixtures/canonical_closed_consumer_recording_fixture.h"
 #include "../fixtures/cpu_quota_factory_fixture.h"
-#include "rhi/frontend/bindless_image_and_indirect_validation.h"
+#include "rhi/frontend/bindless/bindless_image_and_indirect_validation.h"
 
 #include <iostream>
 #include <string_view>

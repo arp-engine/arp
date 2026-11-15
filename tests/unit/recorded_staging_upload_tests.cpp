@@ -1,9 +1,9 @@
 #include "core/memory/cpu_allocator.h"
 #include "core/ownership/mutation_journal.h"
-#include "rhi/frontend/command_recorded_state.h"
-#include "rhi/frontend/memory_upload_staging_readiness.h"
-#include "rhi/frontend/page_slice_allocator.h"
-#include "rhi/frontend/transfer_recorded_staging_upload.h"
+#include "rhi/frontend/command/command_recorded_state.h"
+#include "rhi/frontend/memory/page_slice_allocator.h"
+#include "rhi/frontend/model/transfer_policy.h"
+#include "rhi/frontend/transfer/transfer_recorded_staging_upload.h"
 
 #include <array>
 #include <cassert>
@@ -45,11 +45,6 @@ public:
         });
     }
 
-    std::uint32_t retire(std::uint64_t completedSerial)
-    {
-        return allocator_.retireCompletedFrames(completedSerial);
-    }
-
     bool retire(const RecordedStagingUploadSlice& slice) noexcept
     {
         return allocator_.retireAllocation({true,
@@ -68,7 +63,7 @@ public:
     std::uint64_t cancelOffset(std::size_t index) const { return cancelOffsets_[index]; }
 
 private:
-    arp::core::FrameRetiredPageSliceAllocator allocator_{{64u, 1u}};
+    arp::core::FrameRetiredPageSliceAllocator allocator_{{64u, 1u, 8u}};
     std::array<std::uint64_t, 8> cancelOffsets_{};
     std::uint32_t cancelCount_ = 0u;
 };
@@ -127,80 +122,92 @@ void verifyExactCancellationDoesNotReuseHole()
 
 void verifyReverseRollbackAndRollbackLast()
 {
-    TestStagingPool pool;
-    const auto first = pool.allocate();
-    const auto second = pool.allocate();
-    const auto third = pool.allocate();
+    auto pool = arp::core::makeShared<TestStagingPool>();
+    const auto first = pool->allocate();
+    const auto second = pool->allocate();
+    const auto third = pool->allocate();
     arp::rhi::RecordedStagingUploadJournal journal;
-    journal.enlist(pool, recorded(first));
-    journal.enlist(pool, recorded(second));
-    journal.enlist(pool, recorded(third));
+    assert(!journal.prepareBounded(
+        3u, arp::rhi::RecordedStagingUploadJournal::metadataBytesRequired(3u)));
+    assert(journal.enlist(pool, recorded(first)));
+    assert(journal.enlist(pool, recorded(second)));
+    assert(journal.enlist(pool, recorded(third)));
     assert(journal.size() == 3u);
 
     assert(journal.rollbackLast());
-    assert(pool.cancelOffset(0u) == third.offsetBytes);
-    assert(pool.stats().liveSliceCount == 2u);
+    assert(pool->cancelOffset(0u) == third.offsetBytes);
+    assert(pool->stats().liveSliceCount == 2u);
 
     const auto before = arp::core::defaultCpuAllocator().stats();
     assert(journal.rollback());
     const auto after = arp::core::defaultCpuAllocator().stats();
     assert(before.allocationCount == after.allocationCount);
     assert(before.deallocationCount == after.deallocationCount);
-    assert(pool.cancelCount() == 3u);
-    assert(pool.cancelOffset(1u) == second.offsetBytes);
-    assert(pool.cancelOffset(2u) == first.offsetBytes);
-    assert(pool.stats().liveSliceCount == 0u);
+    assert(pool->cancelCount() == 3u);
+    assert(pool->cancelOffset(1u) == second.offsetBytes);
+    assert(pool->cancelOffset(2u) == first.offsetBytes);
+    assert(pool->stats().liveSliceCount == 0u);
     assert(!journal.rollbackLast());
     assert(journal.rollback());
 }
 
 void verifyCommitLeavesCompletionOwnedSliceLive()
 {
-    TestStagingPool pool;
-    const auto slice = pool.allocate(8u, 4u);
+    auto pool = arp::core::makeShared<TestStagingPool>();
+    const auto slice = pool->allocate(8u, 4u);
     {
         arp::rhi::RecordedStagingUploadJournal journal;
-        journal.enlist(pool, recorded(slice));
+        assert(!journal.prepareBounded(
+            1u, arp::rhi::RecordedStagingUploadJournal::metadataBytesRequired(1u)));
+        assert(journal.enlist(pool, recorded(slice)));
         journal.commit();
         assert(journal.empty());
     }
-    assert(pool.stats().liveSliceCount == 1u);
-    assert(pool.retire(3u) == 0u);
-    assert(pool.retire(4u) == 1u);
-    assert(pool.stats().liveSliceCount == 0u);
+    assert(pool->stats().liveSliceCount == 1u);
+    auto foreign = recorded(slice);
+    --foreign.frameSerial;
+    assert(!pool->retire(foreign) && pool->stats().liveSliceCount == 1u);
+    assert(pool->retire(recorded(slice)) && !pool->retire(recorded(slice)));
+    assert(pool->stats().liveSliceCount == 0u);
 }
 
 void verifyCommandBufferTransferRejectRetryAndAcceptance()
 {
-    TestStagingPool abandonedPool;
-    const auto abandoned = abandonedPool.allocate(8u, 7u);
+    auto abandonedPool = arp::core::makeShared<TestStagingPool>();
+    const auto abandoned = abandonedPool->allocate(8u, 7u);
     {
         auto journal = arp::core::makeUnique<arp::rhi::RecordedStagingUploadJournal>();
-        journal->enlist(abandonedPool, recorded(abandoned));
+        assert(!journal->prepareBounded(
+            1u, arp::rhi::RecordedStagingUploadJournal::metadataBytesRequired(1u)));
+        assert(journal->enlist(abandonedPool, recorded(abandoned)));
         TestCommandBuffer commands(
             arp::core::makeUnique<arp::core::MutationJournal>(), std::move(journal));
         assert(commands.commandCount() == 1u);
     }
-    assert(abandonedPool.stats().liveSliceCount == 0u);
+    assert(abandonedPool->stats().liveSliceCount == 0u);
 
-    TestStagingPool acceptedPool;
-    const auto accepted = acceptedPool.allocate(8u, 9u);
+    auto acceptedPool = arp::core::makeShared<TestStagingPool>();
+    const auto accepted = acceptedPool->allocate(8u, 9u);
     {
         auto journal = arp::core::makeUnique<arp::rhi::RecordedStagingUploadJournal>();
-        journal->enlist(acceptedPool, recorded(accepted));
+        assert(!journal->prepareBounded(
+            1u, arp::rhi::RecordedStagingUploadJournal::metadataBytesRequired(1u)));
+        assert(journal->enlist(acceptedPool, recorded(accepted)));
         TestCommandBuffer commands(
             arp::core::makeUnique<arp::core::MutationJournal>(), std::move(journal));
 
         // A rejected submit performs no acceptance action. The same finished
         // command buffer retains its provisional slice for a legal retry.
-        assert(acceptedPool.stats().liveSliceCount == 1u);
+        assert(acceptedPool->stats().liveSliceCount == 1u);
         assert(arp::rhi::acceptRecordedCommandOwnership(commands));
     }
     // Destruction after acceptance, including accepted-error handling, cannot
     // restore resource state or cancel completion-owned staging.
-    assert(acceptedPool.stats().liveSliceCount == 1u);
-    assert(acceptedPool.retire(8u) == 0u);
-    assert(acceptedPool.retire(9u) == 1u);
+    assert(acceptedPool->stats().liveSliceCount == 1u);
+    auto foreign = recorded(accepted);
+    --foreign.frameSerial;
+    assert(!acceptedPool->retire(foreign) && acceptedPool->stats().liveSliceCount == 1u);
+    assert(acceptedPool->retire(recorded(accepted)) && !acceptedPool->stats().liveSliceCount);
 
     PlainCommandBuffer plain;
     assert(!arp::rhi::acceptRecordedCommandOwnership(plain));
@@ -241,13 +248,26 @@ void verifyColdJournalCapacityAndOwnership()
     using namespace arp;
     using rhi::RecordedStagingUploadJournal;
     auto quota = core::makeShared<core::CpuMemoryQuota>(64u * 1024u);
+    constexpr auto required = RecordedStagingUploadJournal::metadataBytesRequired(2u);
+    static_assert(required && !RecordedStagingUploadJournal::metadataBytesRequired(0u));
+    for (const auto limit : {std::uint64_t{0u}, required - 1u}) {
+        RecordedStagingUploadJournal journal;
+        const auto allocations = core::defaultCpuAllocator().stats().allocationCount;
+        const auto* diagnostic = journal.prepareBounded(2u, limit);
+        assert(diagnostic && std::string_view(diagnostic) == "RHI-STAGING-JOURNAL-CPU-CAPACITY"
+            && journal.preflightEnlist() == diagnostic && journal.empty());
+        assert(core::defaultCpuAllocator().stats().allocationCount == allocations);
+        assert(std::string_view(journal.prepareBounded(2u, required))
+            == "RHI-STAGING-JOURNAL-PREPARATION-STATE");
+    }
     std::uint64_t bytes = 0u;
     {
         core::CpuMemoryQuotaScope scope(quota);
         RecordedStagingUploadJournal journal;
-        assert(!journal.prepareBounded(2u));
+        assert(!journal.prepareBounded(
+            2u, arp::rhi::RecordedStagingUploadJournal::metadataBytesRequired(2u)));
         bytes = quota->liveBytes();
-        assert(bytes);
+        assert(bytes == required);
     }
     assert(!quota->liveBytes());
     for (const auto available : {bytes, bytes - 1u, std::uint64_t{0u}}) {
@@ -255,10 +275,12 @@ void verifyColdJournalCapacityAndOwnership()
         assert(pressure.charged());
         core::CpuMemoryQuotaScope scope(quota);
         RecordedStagingUploadJournal journal;
-        const auto* diagnostic = journal.prepareBounded(2u);
+        const auto* diagnostic = journal.prepareBounded(
+            2u, arp::rhi::RecordedStagingUploadJournal::metadataBytesRequired(2u));
         assert((diagnostic == nullptr) == (available == bytes));
         assert(journal.empty());
-        assert(std::string_view(journal.prepareBounded(0u))
+        assert(std::string_view(journal.prepareBounded(
+                   0u, arp::rhi::RecordedStagingUploadJournal::metadataBytesRequired(0u)))
             == "RHI-STAGING-JOURNAL-PREPARATION-STATE");
         if (available != bytes) {
             assert(std::string_view(diagnostic) == "RHI-STAGING-JOURNAL-COLD-ALLOCATION"
@@ -277,7 +299,8 @@ void verifyColdJournalCapacityAndOwnership()
     {
         core::CpuMemoryQuotaScope scope(quota);
         RecordedStagingUploadJournal journal;
-        assert(!journal.prepareBounded(2u));
+        assert(!journal.prepareBounded(
+            2u, arp::rhi::RecordedStagingUploadJournal::metadataBytesRequired(2u)));
         core::CpuMemoryQuotaLease pressure(quota, quota->limitBytes() - quota->liveBytes());
         const auto allocations = core::defaultCpuAllocator().stats().allocationCount;
         auto* previous = std::pmr::set_default_resource(std::pmr::null_memory_resource());
@@ -286,7 +309,6 @@ void verifyColdJournalCapacityAndOwnership()
         const auto owners = pool.use_count(), pages = page.use_count();
         assert(std::string_view(journal.preflightEnlist()) == "RHI-STAGING-JOURNAL-ENTRY-CAPACITY");
         assert(!journal.enlist(pool, third, page));
-        assert(!journal.enlist(*pool, third));
         // Converted shared_ptr arguments live through the full expression.
         // Inspect retained ownership only after those temporary copies expire.
         assert(journal.size() == 2u && pool.use_count() == owners && page.use_count() == pages
@@ -304,34 +326,84 @@ void verifyColdJournalCapacityAndOwnership()
     }
     assert(!quota->liveBytes());
     {
-        TestStagingPool raw;
-        const auto slice = recorded(raw.allocate());
-        core::CpuMemoryQuotaScope scope(quota);
-        RecordedStagingUploadJournal journal;
-        assert(!journal.prepareBounded(1u) && journal.enlist(raw, slice));
-        core::CpuMemoryQuotaLease pressure(quota, quota->limitBytes() - quota->liveBytes());
-        assert(pressure.charged());
+        RecordedStagingUploadJournal zero, range, unprepared;
+        auto pool = core::makeShared<TestStagingPool>();
+        const auto slice = recorded(pool->allocate());
         const auto allocations = core::defaultCpuAllocator().stats().allocationCount;
-        auto* previous = std::pmr::set_default_resource(std::pmr::null_memory_resource());
-        assert(!journal.retireCompleted() && journal.size() == 1u && journal.rollback()
-            && raw.cancelCount() == 1u && !raw.stats().liveSliceCount);
-        assert(core::defaultCpuAllocator().stats().allocationCount == allocations);
-        std::pmr::set_default_resource(previous);
-    }
-    {
-        RecordedStagingUploadJournal zero, range, legacy;
-        TestStagingPool raw;
-        const auto slice = recorded(raw.allocate());
-        const auto allocations = core::defaultCpuAllocator().stats().allocationCount;
-        assert(!zero.prepareBounded(0u) && zero.preflightEnlist() && !zero.enlist(raw, slice));
-        assert(std::string_view(range.prepareBounded(std::numeric_limits<std::size_t>::max()))
+        assert(!zero.prepareBounded(0u, 0u) && zero.preflightEnlist() && !zero.enlist(pool, slice));
+        assert(std::string_view(range.prepareBounded(std::numeric_limits<std::size_t>::max(),
+                   RecordedStagingUploadJournal::metadataBytesRequired(
+                       std::numeric_limits<std::size_t>::max())))
                 == "RHI-STAGING-JOURNAL-ENTRY-RANGE"
-            && range.preflightEnlist() && !range.enlist(raw, slice));
+            && range.preflightEnlist() && !range.enlist(pool, slice));
+        assert(std::string_view(unprepared.preflightEnlist())
+                == "RHI-STAGING-JOURNAL-PREPARATION-STATE"
+            && !unprepared.enlist(pool, slice) && unprepared.empty());
+        assert(pool->stats().liveSliceCount == 1u && !pool->cancelCount());
         assert(core::defaultCpuAllocator().stats().allocationCount == allocations);
-        assert(legacy.enlist(raw, slice) && legacy.rollback());
-        assert(
-            std::string_view(legacy.prepareBounded(1u)) == "RHI-STAGING-JOURNAL-PREPARATION-STATE");
+        assert(!unprepared.prepareBounded(
+            1u, RecordedStagingUploadJournal::metadataBytesRequired(1u)));
+        assert(!unprepared.enlist(std::shared_ptr<TestStagingPool>{}, slice));
+        assert(unprepared.enlist(pool, slice) && unprepared.rollback());
+        assert(std::string_view(unprepared.prepareBounded(
+                   1u, RecordedStagingUploadJournal::metadataBytesRequired(1u)))
+            == "RHI-STAGING-JOURNAL-PREPARATION-STATE");
     }
+}
+
+void verifyExactReservationCustodyWithoutForwardingOwner()
+{
+    using namespace arp;
+    auto pool = core::makeUnique<core::CompletionPageSliceAllocator>(
+        core::FrameRetiredPageSliceAllocatorDesc{64u, 1u, 2u});
+    const auto factory = [](std::uint32_t index, std::uint64_t bytes) {
+        return index == 0u && bytes == 64u;
+    };
+    const auto first = pool->allocate({8u, 8u, 17u}, factory);
+    const auto second = pool->allocate({8u, 8u, 17u}, factory);
+    auto firstToken = pool->find(first);
+    auto secondToken = pool->find(second);
+    assert(firstToken && secondToken && first.frameSerial != second.frameSerial);
+    rhi::RecordedStagingUploadJournal completed, cancelled, zero;
+    assert(!completed.prepareBounded(
+               1u, arp::rhi::RecordedStagingUploadJournal::metadataBytesRequired(1u))
+        && !cancelled.prepareBounded(
+            1u, arp::rhi::RecordedStagingUploadJournal::metadataBytesRequired(1u))
+        && !zero.prepareBounded(
+            0u, arp::rhi::RecordedStagingUploadJournal::metadataBytesRequired(0u)));
+    auto page = core::makeShared<int>(37);
+    std::weak_ptr<int> observedPage = page;
+    auto pressure = core::makeShared<core::CpuMemoryQuota>(1u);
+    const auto allocations = core::defaultCpuAllocator().stats().allocationCount;
+    {
+        core::CpuMemoryQuotaScope scope(pressure);
+        assert(!zero.enlist(firstToken, page) && zero.empty()
+            && firstToken->state() == core::CompletionPageSliceReservation::State::Pending);
+        assert(!completed.enlist(std::shared_ptr<core::CompletionPageSliceReservation>{}, page));
+        assert(completed.enlist(firstToken, page));
+        assert(!completed.enlist(secondToken, page) && completed.size() == 1u
+            && secondToken->state() == core::CompletionPageSliceReservation::State::Pending);
+        assert(cancelled.enlist(secondToken, page));
+        assert(cancelled.rollback() && cancelled.empty()
+            && secondToken->state() == core::CompletionPageSliceReservation::State::Cancelled);
+        assert(!cancelled.enlist(secondToken, page) && !secondToken->complete());
+        assert(pool->stats().liveSliceCount == 1u);
+        assert(completed.retireCompleted() && completed.retireCompleted()
+            && firstToken->state() == core::CompletionPageSliceReservation::State::Completed);
+        assert(!firstToken->complete() && !firstToken->cancel()
+            && !completed.enlist(firstToken, page));
+        assert(!pool->stats().liveSliceCount && pool->stats().retiredSliceCount == 1u);
+    }
+    assert(core::defaultCpuAllocator().stats().allocationCount == allocations);
+
+    const auto retained = pool->allocate({8u, 8u, 17u}, factory);
+    auto retainedToken = pool->find(retained);
+    assert(completed.enlist(retainedToken, page));
+    pool.reset();
+    page.reset();
+    assert(!observedPage.expired());
+    assert(completed.retireCompleted() && observedPage.expired()
+        && retainedToken->state() == core::CompletionPageSliceReservation::State::Completed);
 }
 
 } // namespace
@@ -345,6 +417,10 @@ int main()
         const auto second = pool->allocate(8u, 2u);
         rhi::RecordedStagingUploadJournal pending;
         rhi::RecordedStagingUploadJournal completed;
+        assert(!pending.prepareBounded(
+            1u, rhi::RecordedStagingUploadJournal::metadataBytesRequired(1u)));
+        assert(!completed.prepareBounded(
+            1u, rhi::RecordedStagingUploadJournal::metadataBytesRequired(1u)));
         auto page = core::makeShared<int>(37);
         std::weak_ptr<int> observedPage = page;
         assert(pending.enlist(pool, recorded(first)));
@@ -366,15 +442,6 @@ int main()
         assert(!observed.expired());
         assert(pending.rollback());
         assert(observed.expired());
-    }
-    {
-        TestStagingPool pool;
-        arp::rhi::RecordedStagingUploadJournal legacy;
-        const auto slice = pool.allocate();
-        legacy.enlist(pool, recorded(slice));
-        assert(!legacy.retireCompleted());
-        assert(pool.stats().liveSliceCount == 1u);
-        assert(legacy.rollback() && pool.stats().retiredSliceCount == 0u);
     }
     {
         using namespace arp;
@@ -406,5 +473,6 @@ int main()
     verifyCommandBufferTransferRejectRetryAndAcceptance();
     verifyUploadStagingReadinessClassification();
     verifyColdJournalCapacityAndOwnership();
+    verifyExactReservationCustodyWithoutForwardingOwner();
     return 0;
 }

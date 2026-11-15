@@ -1,5 +1,7 @@
 #pragma once
-#include "rhi/frontend/original_submission_completion.h"
+
+#include "rhi/frontend/memory/memory_shutdown_drain.h"
+#include "rhi/frontend/submission/original_submission_completion.h"
 
 namespace arp::rhi_metal {
 class MetalRhiDevice;
@@ -26,9 +28,8 @@ public:
     MetalOriginalSubmissionDomain(const MetalOriginalSubmissionDomain&) = delete;
     MetalOriginalSubmissionDomain& operator=(const MetalOriginalSubmissionDomain&) = delete;
 
-    MetalOriginalSubmissionDomain(ConstructionKey,
-        std::shared_ptr<Storage> storage,
-        rhi::OriginalDeviceLifetime::Ticket device)
+    MetalOriginalSubmissionDomain(
+        ConstructionKey, std::shared_ptr<Storage> storage, rhi::OriginalDeviceLifetimeTicket device)
         : storage_(std::move(storage)), device_(std::move(device))
     {}
 
@@ -72,6 +73,6 @@ private:
     }
 
     const std::shared_ptr<Storage> storage_;
-    const rhi::OriginalDeviceLifetime::Ticket device_;
+    const rhi::OriginalDeviceLifetimeTicket device_;
 };
 } // namespace arp::rhi_metal

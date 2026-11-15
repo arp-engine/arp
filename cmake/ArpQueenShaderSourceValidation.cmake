@@ -29,10 +29,10 @@ function(arp_add_queen_shader_source_validation)
     target_include_directories(arp_queen_web_shader_sources_tests PRIVATE . src)
     if(APPLE)
         target_link_libraries(arp_queen_web_shader_sources_tests PRIVATE
-            arp_resource arp_scriptvm_host_plugin_runtime arp_3d)
+            arp_resource arp_script_host_plugin_runtime arp_3d)
     else()
         target_link_libraries(arp_queen_web_shader_sources_tests PRIVATE
-            "$<LINK_GROUP:RESCAN,arp_resource,arp_scriptvm_host_plugin_runtime,arp_3d>")
+            "$<LINK_GROUP:RESCAN,arp_resource,arp_script_host_plugin_runtime,arp_3d,arp_ui_render_resources,arp_sprite_resources>")
     endif()
     target_compile_options(arp_queen_web_shader_sources_tests PRIVATE -UNDEBUG)
     arp_add_mingw_static_runtime(arp_queen_web_shader_sources_tests)

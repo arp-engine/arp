@@ -8,6 +8,7 @@
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <utility>
 
 namespace arp::test {
 // Reusable real Metal fresh-image lifecycle fixture. Test byte patterns and
@@ -112,7 +113,7 @@ public:
         selected = std::shared_ptr<const Geometry>(geometry->pipeline(), geometry.get());
         reject("RHI-METAL-EXCLUSIVE-IMAGES-ORIGINAL-OWNER");
         selected = geometry;
-        auto foreign = createMetalRhiDevice(OrdinaryGraphicsFixture::deviceDesc());
+        auto foreign = createMetalRhiDevice(OrdinaryGraphicsFixture::deviceDesc()).takeValue();
         assert(foreign);
         assert(!Root::prepare(geometry, *foreign, inputs_, budget, f_.diagnostic)
             && f_.diagnostic == "RHI-METAL-EXCLUSIVE-IMAGES-ISSUER-MISMATCH");
@@ -130,18 +131,20 @@ public:
         const auto gpu = f_.device->memoryStats().allocatedBytes,
                    capacity = f_.device->memoryStats().budgetCapacityBytes;
         for (const auto available : {estimate, estimate - 1u}) {
-            auto pressure = f_.device->createBuffer({"ImagesGpuBudget",
-                capacity - gpu - available,
-                ResourceUsage::StorageBuffer,
-                MemoryUsage::CpuToGpu,
-                ResourceState::ShaderRead});
+            auto pressure = f_.device
+                                ->createBuffer({"ImagesGpuBudget",
+                                    capacity - gpu - available,
+                                    ResourceUsage::StorageBuffer,
+                                    MemoryUsage::CpuToGpu,
+                                    ResourceState::ShaderRead})
+                                .takeValue();
             assert(pressure);
             auto candidate = prepare();
             if (available == estimate)
                 assert(candidate && f_.device->memoryStats().allocatedBytes == capacity);
             else
-                assert(!candidate
-                    && f_.diagnostic == "RHI-METAL-EXCLUSIVE-IMAGES-TEXTURE-CREATE-FAILED");
+                assert(
+                    !candidate && f_.diagnostic == "RHI-ORIGINAL-REGISTRATION-CANDIDATE-MISSING");
             candidate.reset();
             pressure.reset();
             assert(f_.device->memoryStats().allocatedBytes == gpu);
@@ -183,7 +186,8 @@ public:
         assert(Root::executionDiagnostic()
             == std::string_view("RHI-METAL-EXCLUSIVE-IMAGES-CONSUMER-EXECUTION-UNAVAILABLE"));
         auto alias =
-            f_.device->createTextureView(*root->parent(0u), Contract::viewDescriptor(inputs_[0u]));
+            f_.device->createTextureView(*root->parent(0u), Contract::viewDescriptor(inputs_[0u]))
+                .takeValue();
         assert(alias);
         auto payload = metalRhiNativePayloadFor(*alias);
         std::weak_ptr<void> token = payload->resource.allocationReleaseToken;
@@ -241,22 +245,24 @@ private:
         using namespace rhi;
         using namespace rhi_metal;
         const auto& content = *root.contents()[i];
-        auto buffer = f_.device->createBuffer({"SealedImageReadback",
-            content.bytes().size(),
-            ResourceUsage::CopyDst,
-            MemoryUsage::GpuToCpu,
-            ResourceState::CopyDst});
+        auto buffer = f_.device
+                          ->createBuffer({"SealedImageReadback",
+                              content.bytes().size(),
+                              ResourceUsage::CopyDst,
+                              MemoryUsage::GpuToCpu,
+                              ResourceState::CopyDst})
+                          .takeValue();
         assert(buffer);
         core::ByteBuffer actual(
             content.bytes().size(), std::uint8_t{0xcdu}, &core::defaultCpuMemoryResource());
-        assert(f_.device->writeBuffer(*buffer, actual.data(), actual.size()).success);
+        assert(f_.device->writeBuffer(*buffer, actual.data(), actual.size()).ok());
         buffer->sealHostWrites();
-        auto encoder = f_.device->createCommandEncoder({});
+        auto encoder = f_.device->createCommandEncoder({}).takeValue();
         assert(encoder);
         assert(encoder
                 ->transition(*root.parent(i),
                     dependency(content, ResourceState::ShaderRead, ResourceState::CopySrc))
-                .success);
+                .ok());
         auto pass = encoder->beginTransferPass({});
         assert(pass);
         TextureToBufferCopyDesc copy;
@@ -266,16 +272,16 @@ private:
         copy.bytesPerRow = content.bytesPerRow();
         copy.rowsPerImage = content.rowsPerImage();
         copy.extent = content.extent();
-        assert(pass->copyTextureToBuffer(copy).success && pass->end().success);
+        assert(pass.value()->copyTextureToBuffer(copy).ok() && pass.value()->end().ok());
         assert(encoder
                 ->transition(*root.parent(i),
                     dependency(content, ResourceState::CopySrc, ResourceState::ShaderRead))
-                .success);
+                .ok());
         auto command = encoder->finish();
-        assert(command && command->commandCount() == 5u);
-        auto native = metalRhiNativePayloadFor(*command);
+        assert(command && command.value()->commandCount() == 5u);
+        auto native = metalRhiNativePayloadFor(*command.value());
         assert(native && native->stats()->nativeBlitCopyEncoded);
-        assert(f_.device->queue().submit(*command).success
+        assert(f_.device->queue().submit(*command.value()).success
             && waitMetalRhiNativeQueueIdle(f_.diagnostic));
         assert(native->readbackWasSubmitted()
             && native->readbackCompletionStatus() == MetalReadbackCompletion::Completed);
@@ -297,19 +303,20 @@ private:
         using namespace rhi;
         using namespace rhi_metal;
         auto alias =
-            f_.device->createTextureView(*root.parent(i), Contract::viewDescriptor(inputs_[i]));
+            f_.device->createTextureView(*root.parent(i), Contract::viewDescriptor(inputs_[i]))
+                .takeValue();
         assert(alias);
         assert(core::SharedOwnerProjection::sameOwner(
             metalRhiNativePayloadFor(*alias)->immutableRevision(), root.markers()[i]));
-        auto arena = f_.device->createDescriptorArena({"ImmutableDescriptors", 2u, 2u});
+        auto arena = f_.device->createDescriptorArena({"ImmutableDescriptors", 2u, 2u}).takeValue();
         assert(arena);
         DescriptorLayoutDesc layout;
         layout.name = "ImmutableDescriptors";
         layout.bindings = {{0u, DescriptorType::StorageTexture, ShaderStage::Fragment}};
-        auto storage = arena->allocateDescriptorSet({"StorageDenied", layout});
+        auto storage = arena->allocateDescriptorSet({"StorageDenied", layout}).takeValue();
         assert(storage);
         layout.bindings[0u].type = DescriptorType::SampledTexture;
-        auto sampled = arena->allocateDescriptorSet({"SampledAllowed", layout});
+        auto sampled = arena->allocateDescriptorSet({"SampledAllowed", layout}).takeValue();
         assert(sampled);
         for (const auto id : {root.parent(i)->id(), root.view(i)->id(), alias->id()}) {
             const auto storageDenied = storage->write({0u,
@@ -330,7 +337,7 @@ private:
                             id,
                             DescriptorResourceKind::TextureView})
                         .success);
-            auto encoder = f_.device->createCommandEncoder({});
+            auto encoder = f_.device->createCommandEncoder({}).takeValue();
             assert(encoder);
             auto pass = encoder->beginTransferPass({});
             assert(pass);
@@ -340,17 +347,17 @@ private:
             fromTexture.destinationTexture = id;
             UploadTextureDesc upload;
             upload.destinationTexture = id;
-            const auto deniedBuffer = pass->copyBufferToTexture(fromBuffer);
-            assert(deniedBuffer.diagnostics == writeDiagnostic
-                && deniedBuffer.recordedCommandCount == 1u);
-            const auto deniedTexture = pass->copyTextureToTexture(fromTexture);
-            assert(deniedTexture.diagnostics == writeDiagnostic
-                && deniedTexture.recordedCommandCount == 1u);
-            const auto deniedUpload = pass->uploadTexture(upload);
-            assert(deniedUpload.diagnostics == writeDiagnostic
-                && deniedUpload.recordedCommandCount == 1u);
-            assert(pass->end().success);
-            pass.reset();
+            const auto deniedBuffer = pass.value()->copyBufferToTexture(fromBuffer);
+            assert(deniedBuffer.status().diagnosticIdView() == writeDiagnostic
+                && deniedBuffer.recordedCommandCount() == 1u);
+            const auto deniedTexture = pass.value()->copyTextureToTexture(fromTexture);
+            assert(deniedTexture.status().diagnosticIdView() == writeDiagnostic
+                && deniedTexture.recordedCommandCount() == 1u);
+            const auto deniedUpload = pass.value()->uploadTexture(upload);
+            assert(deniedUpload.status().diagnosticIdView() == writeDiagnostic
+                && deniedUpload.recordedCommandCount() == 1u);
+            assert(pass.value()->end().ok());
+            std::move(pass).takeValue().reset();
             encoder.reset();
             auto native = createMetalRhiNativeCommandPayload(
                 "NativeWriteDenial", f_.registry, &f_.diagnostic);
@@ -382,7 +389,7 @@ private:
                         true,
                         id}};
                 }
-                auto denied = f_.device->createCommandEncoder({});
+                auto denied = f_.device->createCommandEncoder({}).takeValue();
                 assert(denied && !denied->beginRenderPass(desc));
                 assert(!native->recordRenderPassBegin(desc, f_.diagnostic)
                     && f_.diagnostic == writeDiagnostic
@@ -421,12 +428,12 @@ private:
         desc.memory = memory;
         auto barrier =
             dependency(*root->contents()[i], ResourceState::ShaderRead, ResourceState::CopySrc);
-        assert(setMetalRhiTextureStateForBarrier(*root->parent(i), barrier).success
-            && root->validate());
+        assert(
+            setMetalRhiTextureStateForBarrier(*root->parent(i), barrier).ok() && root->validate());
         barrier =
             dependency(*root->contents()[i], ResourceState::CopySrc, ResourceState::ShaderRead);
-        assert(setMetalRhiTextureStateForBarrier(*root->parent(i), barrier).success
-            && !root->validate());
+        assert(
+            setMetalRhiTextureStateForBarrier(*root->parent(i), barrier).ok() && !root->validate());
         MetalNativeIdentityMutationProbe::verify(root->images()[i].parent().texture->resource,
             root->images()[(i + 1u) % root->images().size()].parent().texture->resource,
             [&] {

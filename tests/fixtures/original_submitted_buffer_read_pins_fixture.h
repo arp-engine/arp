@@ -1,8 +1,9 @@
 #pragma once
 #include "rhi/backends/null/null_backend.h"
 #include "rhi/backends/null/null_backend_internal.h"
-#include "rhi/frontend/command_stream_program.h"
-#include "rhi/frontend/original_submitted_buffer_read_pins.h"
+#include "rhi/frontend/command/command_stream_program.h"
+#include "rhi/frontend/resource/resource_device_validation.h"
+#include "rhi/frontend/submission/original_submitted_buffer_read_pins.h"
 
 #include <array>
 #include <cassert>
@@ -47,7 +48,7 @@ class OriginalSubmittedBufferReadPinsFixture final {
         {
             assert(state(*source->originalObject())
                     .transitionState(State::ShaderWrite, State::ShaderRead, &journal)
-                    .success);
+                    .ok());
         }
 
         static bool resolve(void* context, bool success) noexcept
@@ -79,9 +80,11 @@ class OriginalSubmittedBufferReadPinsFixture final {
         explicit Fixture(Budget requested = {1u, true, 3u, 6u, 3u, bytes}, bool installPins = true)
             : budget(requested)
         {
-            assert(!device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, quota()));
-            assert(!device->prepareOriginalResourceRegistration(
-                {1u, true, 12u, 0u, 0u, 27u, bytes}, quota()));
+            assert(device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, quota()).ok());
+            assert(device
+                    ->prepareOriginalResourceRegistration(
+                        {1u, true, 12u, 0u, 0u, 27u, bytes}, quota())
+                    .ok());
             const char* diagnostic = nullptr;
             completion = Completion::prepareValidator(
                 *device, {1u, true, 8u, 12u, bytes}, completionQuota, diagnostic);
@@ -99,7 +102,7 @@ class OriginalSubmittedBufferReadPinsFixture final {
             desc.sizeBytes = 64u;
             desc.usage = rhi::ResourceUsage::StorageBuffer;
             desc.initialState = State::ShaderWrite;
-            auto object = device->createBuffer(desc);
+            auto object = device->createBuffer(desc).takeValue();
             assert(object);
             object->sealHostWrites();
             const char* diagnostic = nullptr;
@@ -271,7 +274,7 @@ class OriginalSubmittedBufferReadPinsFixture final {
     {
         auto desc = input->originalObject()->desc();
         desc.initialState = State::ShaderWrite;
-        auto object = f.device->createBuffer(desc);
+        auto object = f.device->createBuffer(desc).takeValue();
         assert(object);
         object->sealHostWrites();
         const char* diagnostic = nullptr;
@@ -757,7 +760,8 @@ class OriginalSubmittedBufferReadPinsFixture final {
         assert(!state(*buffer).beginStateRecording(foreign) && foreign.empty());
         auto refused =
             state(*buffer).transitionState(State::ShaderRead, State::ShaderWrite, &writer->journal);
-        assert(!refused.success && refused.diagnostics == "RHI-SUBMISSION-READ-PINNED");
+        assert(
+            !refused.ok() && refused.status().diagnosticIdView() == "RHI-SUBMISSION-READ-PINNED");
         assert(!f.completion->acceptValidator(b) && !f.completion->acceptValidator(c));
         if (childFirst) {
             assert(!Completion::deliverValidatorResult(c, true));
@@ -786,7 +790,7 @@ class OriginalSubmittedBufferReadPinsFixture final {
         expect(observation->diagnostic(), "RHI-SUBMISSION-READ-PIN-EXPIRED");
         f.usage(0u, 0u, 0u);
         if (writerSuccess)
-            assert(state(*buffer).transitionState(State::ShaderRead, State::ShaderWrite).success);
+            assert(state(*buffer).transitionState(State::ShaderRead, State::ShaderWrite).ok());
     }
 
     static void clonePublishedAndCancel()
@@ -1010,9 +1014,48 @@ class OriginalSubmittedBufferReadPinsFixture final {
         assert(!f.readQuota->liveBytes());
     }
 
+    // Validator pins exercise frontend custody only, never native completion.
+    static void poolReuseReadPins()
+    {
+        Fixture f;
+        auto writer = f.participant(), reader = f.participant();
+        const auto source = writer->source;
+        auto a = f.prepare(writer);
+        assert(!f.completion->acceptValidator(a));
+        auto b = f.prepare(reader, &a, 1u);
+        auto input = f.borrow(writer, a);
+        assert(!f.pins->attachValidator(b, &input, 1u));
+        assert(!f.completion->acceptValidator(b));
+        assert(!Completion::deliverValidatorResult(a, true) && !f.completion->pollValidator());
+        assert(writer->journal.empty() && !reader->journal.empty());
+        auto& buffer = const_cast<rhi::GpuBuffer&>(*source->originalObject());
+        const auto observed = buffer.observeOriginalCommittedState();
+        assert(observed && observed->state() == State::ShaderRead);
+        const auto allocations = core::defaultCpuAllocator().stats().allocationCount;
+        for (unsigned i = 0u; i < 10000u; ++i) {
+            const auto rejected = f.device->prepareBufferForPoolReuse(buffer);
+            assert(!rejected);
+            expect(rejected.diagnosticId(), "RHI-SUBMISSION-READ-PINNED");
+            assert(!buffer.validateOriginalCommittedState(*observed));
+        }
+        assert(allocations == core::defaultCpuAllocator().stats().allocationCount);
+        f.usage(1u, 1u, 1u);
+        assert(!Completion::deliverValidatorResult(b, true) && !f.completion->pollValidator());
+        f.usage(0u, 0u, 0u);
+        assert(f.device->prepareBufferForPoolReuse(buffer).ok());
+        assert(buffer.state() == State::Undefined);
+        const auto normalized = buffer.observeOriginalCommittedState();
+        assert(normalized);
+        for (unsigned i = 0u; i < 10000u; ++i) {
+            assert(f.device->prepareBufferForPoolReuse(buffer).ok());
+            assert(!buffer.validateOriginalCommittedState(*normalized));
+        }
+    }
+
 public:
     static void verify(bool smoke = false)
     {
+        poolReuseReadPins();
         canonicalJoin(true, true, false, true);
         multipleReaders(true, true);
         clonePublishedAndCancel();

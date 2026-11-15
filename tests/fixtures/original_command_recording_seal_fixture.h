@@ -1,6 +1,6 @@
 #pragma once
 #include "original_command_native_lifecycle_fixture.h"
-#include "rhi/frontend/command_recording.h"
+#include "rhi/frontend/command/command_recording.h"
 
 namespace arp::test {
 class OriginalCommandRecordingSealFixture final {
@@ -70,7 +70,8 @@ public:
                 auto peer = create();
                 assert(peer);
                 auto peerQuota = core::makeShared<core::CpuMemoryQuota>(65536u);
-                assert(!peer->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, 65536u}, peerQuota));
+                assert(peer->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, 65536u}, peerQuota)
+                        .ok());
                 assert(
                     !Seal::prepareOriginal(root, *peer, budget, submission, callback, diagnostic));
                 is(diagnostic, "RHI-ORIGINAL-DEVICE-LIFETIME-FOREIGN-DEVICE");

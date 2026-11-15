@@ -1,7 +1,11 @@
 #pragma once
 
 #include "rhi/backends/webgl/webgl_runtime.h"
+#include "rhi/gpu_commands.h"
+#include "rhi/gpu_descriptors.h"
+#include "rhi/gpu_pipeline.h"
 #include "rhi/gpu_resources.h"
+#include "rhi/gpu_result.h"
 #include "rhi/semantics/webgl_canvas_lease.h"
 #include "rhi/semantics/webgl_execution_telemetry_values.h"
 #include "rhi/semantics/webgl_pipeline_creation.h"
@@ -58,7 +62,7 @@ public:
         const char*& diagnostic);
 
     core::UniquePtr<GpuBuffer> createBuffer(const BufferDesc&);
-    CommandValidationResult writeBuffer(GpuBuffer&, const void*, std::uint64_t, std::uint64_t);
+    Status writeBuffer(GpuBuffer&, const void*, std::uint64_t, std::uint64_t);
     core::UniquePtr<GpuTexture> createTexture(const TextureDesc&);
     CommandValidationResult uploadTexture(GpuTexture&, const semantics::WebGlColdTextureUpload&);
     core::UniquePtr<GpuTextureView> createTextureView(const GpuTexture&, const TextureViewDesc&);

@@ -2,6 +2,8 @@
 #include "cpu_quota_factory_fixture.h"
 #include "rhi/backends/webgpu/webgpu_native_payloads.h"
 #include "rhi/backends/webgpu/webgpu_pipeline_preparation.h"
+#include "rhi/frontend/pipeline/pipeline_creation_validation.h"
+#include "rhi/frontend/pipeline/pipeline_single_entry_input.h"
 
 #include <cassert>
 #include <cstdio>

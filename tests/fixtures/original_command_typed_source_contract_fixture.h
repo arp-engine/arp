@@ -19,7 +19,8 @@
 #include "original_single_entry_pipeline_input_fixture.h"
 #include "original_typed_source_assembly_fixture.h"
 #include "pipeline_definition_identity_fixture.h"
-#include "rhi/frontend/command_usage.h"
+#include "rhi/frontend/command/command_usage.h"
+#include "rhi/frontend/descriptor/descriptor_state_copy.h"
 #include "rhi/semantics/command_lowering.h"
 
 #include <cassert>
@@ -247,7 +248,7 @@ public:
         assert(device && foreign);
         auto lifetime = quota(), registry = quota(), sourceQuota = quota(),
              foreignLifetime = quota(), foreignRegistry = quota();
-        assert(!device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, lifetime));
+        assert(device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, lifetime).ok());
         rhi::OriginalResourceRegistrationBudget registration{1u, true, 1u, 1u, 1u, 9u, bytes};
         if (freezeDescriptors) {
             registration.contractVersion = 3u;
@@ -258,27 +259,30 @@ public:
             if (assembleSources)
                 registration.contractVersion = 4u;
         }
-        assert(!device->prepareOriginalResourceRegistration(registration, registry));
-        assert(!foreign->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, foreignLifetime));
-        assert(!foreign->prepareOriginalResourceRegistration(
-            {1u, true, 1u, 1u, 1u, 9u, bytes}, foreignRegistry));
+        assert(device->prepareOriginalResourceRegistration(registration, registry).ok());
+        assert(foreign->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, foreignLifetime)
+                .ok());
+        assert(foreign
+                ->prepareOriginalResourceRegistration(
+                    {1u, true, 1u, 1u, 1u, 9u, bytes}, foreignRegistry)
+                .ok());
         rhi::BufferDesc bufferDesc;
         bufferDesc.sizeBytes = 64u;
         bufferDesc.usage = rhi::ResourceUsage::StorageBuffer;
         bufferDesc.initialState = rhi::ResourceState::ShaderWrite;
-        auto buffer = device->createBuffer(bufferDesc);
+        auto buffer = device->createBuffer(bufferDesc).takeValue();
         assert(buffer);
         rhi::TextureDesc textureDesc;
         textureDesc.extent = {2u, 2u, 1u};
         textureDesc.format = rhi::TextureFormat::Rgba8Unorm;
         textureDesc.usage = rhi::TextureUsage::Sampled;
         textureDesc.initialState = rhi::ResourceState::ShaderRead;
-        auto texture = device->createTexture(textureDesc);
+        auto texture = device->createTexture(textureDesc).takeValue();
         assert(texture);
         rhi::TextureViewDesc viewDesc;
         viewDesc.format = textureDesc.format;
         viewDesc.usage = rhi::TextureUsage::Sampled;
-        auto view = device->createTextureView(*texture, viewDesc);
+        auto view = device->createTextureView(*texture, viewDesc).takeValue();
         assert(view);
         const char* diagnostic = nullptr;
         const rhi::OriginalCommandResourceLeaseBudget leaseBudget{1u, true, 5u, bytes};
@@ -448,10 +452,13 @@ public:
                 ad.label = "ArrayPayloadClosed";
                 ad.maxSets = 1u;
                 ad.maxDescriptors = 2u;
-                auto arena = core::shareUnique(device->createOriginalDescriptorArena(ad));
+                auto arena =
+                    core::shareUnique(device->createOriginalDescriptorArena(ad).takeValue());
                 assert(arena);
-                auto array = device->allocateOriginalDescriptorSet(
-                    arena, {"ArrayPayloadClosed", rhi::DescriptorStateCopy::copy(layout)});
+                auto array = device
+                                 ->allocateOriginalDescriptorSet(arena,
+                                     {"ArrayPayloadClosed", rhi::DescriptorStateCopy::copy(layout)})
+                                 .takeValue();
                 assert(array);
                 assert(array->write(elements[0].write).success);
                 const auto revision = array->contentRevision();
@@ -702,11 +709,11 @@ private:
         rhi::DescriptorArenaDesc arenaDesc;
         arenaDesc.maxSets = 1u;
         arenaDesc.maxDescriptors = 1u;
-        auto arena = device.createDescriptorArena(arenaDesc);
+        auto arena = device.createDescriptorArena(arenaDesc).takeValue();
         assert(arena);
         rhi::DescriptorSetDesc setDesc;
         setDesc.layout = layout;
-        auto set = arena->allocateDescriptorSet(setDesc);
+        auto set = arena->allocateDescriptorSet(setDesc).takeValue();
         assert(set);
         assert(
             set->write({0u,

@@ -1,8 +1,11 @@
 #pragma once
 
 #include "rhi/backends/vulkan/vulkan_native_resources.h"
-#include "rhi/frontend/pipeline_single_entry_input.h"
-#include "rhi/frontend/pipeline_synchronous_compute_creation.h"
+#include "rhi/frontend/diagnostics/telemetry_direct_objects.h"
+#include "rhi/frontend/pipeline/pipeline_creation_authority.h"
+#include "rhi/frontend/pipeline/pipeline_creation_validation.h"
+#include "rhi/frontend/pipeline/pipeline_single_entry_input.h"
+#include "rhi/gpu_result.h"
 
 namespace arp::rhi_vulkan {
 
@@ -27,7 +30,7 @@ class VulkanOriginalArtifactComputeCreation final : public rhi::OriginalComputeP
 
 public:
     using Contract = rhi::OriginalSynchronousComputeCreationContract;
-    using Budget = Contract::Budget;
+    using Budget = rhi::OriginalSynchronousComputeCreationBudget;
 
     VulkanOriginalArtifactComputeCreation(ConstructionKey,
         std::shared_ptr<const rhi::OriginalSingleEntryPipelineInput>,
@@ -54,7 +57,7 @@ public:
     bool usesCpuQuotaDomain(const std::shared_ptr<core::CpuMemoryQuota>&) const noexcept override;
 
 private:
-    static std::shared_ptr<const VulkanOriginalArtifactComputeCreation> create(
+    static rhi::Result<std::shared_ptr<const rhi::OriginalComputePipelineCreation>> create(
         const rhi::GpuDevice&,
         VulkanRhiNativeResourceAllocator&,
         const std::shared_ptr<const rhi::OriginalSingleEntryPipelineInput>&,
@@ -63,8 +66,7 @@ private:
         Budget,
         const std::shared_ptr<core::CpuMemoryQuota>&,
         const std::shared_ptr<core::CpuMemoryQuota>&,
-        rhi::semantics::DirectObjectBudgetLease,
-        const char*&);
+        rhi::semantics::DirectObjectBudgetLease);
 
     const std::shared_ptr<const rhi::OriginalSingleEntryPipelineInput> input_;
     const std::shared_ptr<rhi::PipelineLayout> layout_;

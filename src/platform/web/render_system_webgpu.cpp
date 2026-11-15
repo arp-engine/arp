@@ -1,3 +1,4 @@
+#include "rhi/frontend/diagnostics/telemetry_direct_objects.h"
 // Emscripten WebGPU RenderSystem backend: device creation, browser runtime
 // probing, surface naming and native telemetry. The shared L2 frame-graph
 // machinery lives in render_system_native_shared.cpp; the Metal (Apple)
@@ -26,7 +27,8 @@ rhi::WebGpuRuntimeProfile makeBrowserRuntimeProfile()
     probe.computeDispatch = rhi_webgpu::webGpuNativeDeviceSupportsComputeDispatch();
     probe.storageTextureBinding = rhi_webgpu::webGpuNativeDeviceSupportsStorageTextureBinding();
     probe.storageBuffer = rhi_webgpu::webGpuNativeDeviceSupportsStorageBuffer();
-    probe.sceneGeometryRayQuery = rhi_webgpu::webGpuNativeDeviceSupportsSceneGeometryRayQuery();
+    probe.structuredStorageBufferPair =
+        rhi_webgpu::webGpuNativeDeviceSupportsStructuredStorageBufferPair();
     probe.timestampQuery = rhi_webgpu::webGpuNativeTimestampQuerySupported();
     // emdawnwebgpu does not expose a dedicated feature enum for the float
     // storage formats. Probe the actual device resource contract instead of
@@ -83,8 +85,9 @@ rhi::WebGpuRuntimeProfile makeBrowserRuntimeProfile()
     return rhi::buildWebGpuRuntimeProfile(probe);
 }
 
-arp::core::UniquePtr<rhi::GpuDevice> createRhiWebGpuDevice(
-    const std::pmr::string& applicationName, std::pmr::string& diagnostics)
+arp::core::UniquePtr<rhi::GpuDevice> createRhiWebGpuDevice(const std::pmr::string& applicationName,
+    std::pmr::string& diagnostics,
+    const rhi::semantics::UploadStagingMetadataBudget* uploadStagingMetadata)
 {
     const auto profile = makeBrowserRuntimeProfile();
     const auto capability = rhi::semantics::buildWebGpuRuntimeCapabilityContract(profile);
@@ -97,6 +100,8 @@ arp::core::UniquePtr<rhi::GpuDevice> createRhiWebGpuDevice(
     deviceDesc.label = applicationName.empty() ? "RenderSystemRhiWebGpuDevice"
                                                : applicationName + "RhiWebGpuDevice";
     deviceDesc.runtimeProfile = profile;
+    if (uploadStagingMetadata)
+        deviceDesc.uploadStagingMetadata = *uploadStagingMetadata;
     deviceDesc.capabilityContract = capability.contract;
     // Browser WebGPU does not expose a portable device-local heap budget. Use
     // a finite 1.5 GiB production baseline: the checked environment library,
@@ -128,15 +133,9 @@ arp::core::UniquePtr<rhi::GpuDevice> createRhiWebGpuDevice(
     deviceDesc.allowPerDrawPipelineCreation = false;
     deviceDesc.allowPerFrameShaderCompilation = false;
 
-    const auto report = rhi_webgpu::describeWebGpuRhiDevice(deviceDesc);
-    if (!report.success) {
-        diagnostics = "WebGPU RHI device contract failed: " + report.diagnostics;
-        return nullptr;
-    }
-
-    auto device = rhi_webgpu::createWebGpuRhiDevice(deviceDesc);
-    if (!device) {
-        diagnostics = "WebGPU RHI device creation failed";
+    auto created = rhi_webgpu::createWebGpuRhiDevice(deviceDesc);
+    if (!created) {
+        diagnostics = created.status().diagnosticId();
         return nullptr;
     }
 
@@ -144,7 +143,7 @@ arp::core::UniquePtr<rhi::GpuDevice> createRhiWebGpuDevice(
     rhi_webgpu::setupWebGpuUncapturedErrorCallback();
 #endif
 
-    return device;
+    return std::move(created).takeValue();
 }
 
 } // namespace
@@ -189,10 +188,19 @@ RenderSystem createDefaultRenderSystem(WindowSystem&,
     const std::pmr::string& applicationName,
     const rhi::PresentationMode presentationMode,
     const rhi::semantics::UploadStagingBudgetV1* uploadStagingBudgetOverride,
-    const rhi::semantics::DirectObjectBudget* directObjectBudgetOverride)
+    const rhi::semantics::DirectObjectBudget* directObjectBudgetOverride,
+    const rhi::semantics::UploadStagingMetadataBudget* uploadStagingMetadata)
 {
     auto impl = core::makeUnique<RenderSystem::Impl>();
     impl->backend = rhi::Backend::WebGPU;
+    if (uploadStagingMetadata) {
+        const auto lowering = rhi::semantics::lowerUploadStagingMetadata(
+            rhi::Backend::WebGPU, *uploadStagingMetadata);
+        if (lowering.diagnostic) {
+            impl->diagnostics = lowering.diagnostic;
+            return RenderSystem(std::move(impl));
+        }
+    }
     if (uploadStagingBudgetOverride) {
         impl->diagnostics = "RHI-UPLOAD-STAGING-BUDGET-WEBGPU-UNSUPPORTED";
         return RenderSystem(std::move(impl));
@@ -210,7 +218,7 @@ RenderSystem createDefaultRenderSystem(WindowSystem&,
         impl->diagnostics = "RHI-DIRECT-OBJECT-BUDGET-WEBGPU-UNSUPPORTED";
         return RenderSystem(std::move(impl));
     }
-    impl->device = createRhiWebGpuDevice(applicationName, impl->diagnostics);
+    impl->device = createRhiWebGpuDevice(applicationName, impl->diagnostics, uploadStagingMetadata);
     if (!impl->device) {
         return RenderSystem(std::move(impl));
     }
@@ -223,11 +231,12 @@ RenderSystem createDefaultRenderSystem(WindowSystem&,
         2u,
         presentationMode,
     };
-    impl->swapchain = impl->device->createSwapchain(impl->swapchainDesc);
-    if (!impl->swapchain) {
-        impl->diagnostics = "native RHI swapchain creation failed";
+    auto objectCreation0 = impl->device->createSwapchain(impl->swapchainDesc);
+    if (!objectCreation0) {
+        impl->diagnostics = objectCreation0.status().diagnosticId();
         return RenderSystem(std::move(impl));
     }
+    impl->swapchain = std::move(objectCreation0).takeValue();
 
     impl->surfaceBackedPresentation = true;
     impl->valid = true;
@@ -260,7 +269,8 @@ RenderSystem createRenderSystem(const RenderSystemDesc& desc)
         desc.applicationName,
         desc.presentationMode,
         nullptr,
-        nullptr);
+        nullptr,
+        &desc.uploadStagingMetadata);
 }
 
 } // namespace arp::platform

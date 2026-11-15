@@ -44,75 +44,79 @@ private:
         const FxaaRendererDesc& desc, const rhi::ShaderPackageDesc* preparedPackage)
     {
         reset();
-
-        const auto validated =
-            detail::validateRendererCreateDesc(desc.shaderPath, desc.colorFormat, desc.extent);
-        if (!validated.success) {
-            return validated;
-        }
-
-        auto layoutDesc = fxaaPipelineLayoutDesc("FxaaInputSet");
-        pipelineLayout_ = device_.createPipelineLayout(layoutDesc);
-        if (!pipelineLayout_) {
-            return RendererResult{false, "FXAA RHI pipeline layout creation failed"};
-        }
-
-        shaderPackage_ = preparedPackage
-            ? *preparedPackage
-            : detail::makeGraphicsShaderPackage(
-                  "FxaaRhi", desc.shaderPath, sizeof(FxaaPushConstants));
-        const auto reflectionHydration =
-            detail::validateGeneratedReflectionHydration(shaderPackage_);
-        if (!reflectionHydration.success) {
-            return reflectionHydration;
-        }
-        for (const auto& binding : layoutDesc.descriptorLayouts.front().bindings) {
-            shaderPackage_.reflection.descriptorBindings.push_back(
-                rhi::makeShaderReflectionBinding(kFxaaInputSetIndex, binding));
-        }
-        const auto shaderValidation = rhi::validateShaderPackage(shaderPackage_);
-        if (!shaderValidation.success) {
-            return RendererResult{false, shaderValidation.diagnostics};
-        }
-
-        auto pipelineDesc = detail::makeRenderPipelineDesc(
-            "FxaaRhiPipeline", *pipelineLayout_, shaderPackage_, desc.colorFormat, desc.extent);
-        useDynamicRasterViewport(pipelineDesc);
-        pipeline_ = device_.createRenderPipeline(pipelineDesc);
-        if (!pipeline_) {
-            return RendererResult{false, "FXAA RHI render pipeline creation failed"};
-        }
-
-        descriptorArena_ = device_.createDescriptorArena({
-            "FxaaDescriptorArena",
-            kFxaaDescriptorSetSlots,
-            kFxaaDescriptorSetSlots * 2u,
-        });
-        if (!descriptorArena_) {
-            return RendererResult{false, "FXAA RHI descriptor arena creation failed"};
-        }
-        for (std::uint32_t slot = 0; slot < kFxaaDescriptorSetSlots; ++slot) {
-            descriptorSets_[slot] = descriptorArena_->allocateDescriptorSet({
-                "FxaaInputSet",
-                layoutDesc.descriptorLayouts[0],
-            });
-            if (!descriptorSets_[slot]) {
-                return RendererResult{false, "FXAA RHI descriptor set allocation failed"};
+        auto result = [&]() -> RendererResult {
+            const auto validated =
+                detail::validateRendererCreateDesc(desc.shaderPath, desc.colorFormat, desc.extent);
+            if (!validated.success) {
+                return validated;
             }
-        }
-        sampler_ = device_.createSampler({
-            "FxaaLinearClamp",
-            rhi::SamplerFilter::Linear,
-            rhi::SamplerFilter::Linear,
-            rhi::SamplerAddressMode::ClampToEdge,
-            rhi::SamplerAddressMode::ClampToEdge,
-            rhi::SamplerAddressMode::ClampToEdge,
-        });
-        if (!sampler_) {
-            return RendererResult{false, "FXAA RHI descriptor resource creation failed"};
-        }
 
-        return RendererResult{true, ""};
+            auto layoutDesc = fxaaPipelineLayoutDesc("FxaaInputSet");
+            auto objectCreation0 = device_.createPipelineLayout(layoutDesc);
+            if (!objectCreation0)
+                return RendererResult{false, objectCreation0.status().diagnosticId()};
+            pipelineLayout_ = std::move(objectCreation0).takeValue();
+
+            shaderPackage_ = preparedPackage
+                ? *preparedPackage
+                : detail::makeGraphicsShaderPackage(
+                      "FxaaRhi", desc.shaderPath, sizeof(FxaaPushConstants));
+            const auto reflectionHydration =
+                detail::validateGeneratedReflectionHydration(shaderPackage_);
+            if (!reflectionHydration.success) {
+                return reflectionHydration;
+            }
+            for (const auto& binding : layoutDesc.descriptorLayouts.front().bindings) {
+                shaderPackage_.reflection.descriptorBindings.push_back(
+                    rhi::makeShaderReflectionBinding(kFxaaInputSetIndex, binding));
+            }
+            const auto shaderValidation = rhi::validateShaderPackage(shaderPackage_);
+            if (!shaderValidation.success) {
+                return RendererResult{false, shaderValidation.diagnostics};
+            }
+
+            auto pipelineDesc = detail::makeRenderPipelineDesc(
+                "FxaaRhiPipeline", *pipelineLayout_, shaderPackage_, desc.colorFormat, desc.extent);
+            useDynamicRasterViewport(pipelineDesc);
+            auto objectCreation1 = device_.createRenderPipeline(pipelineDesc);
+            if (!objectCreation1)
+                return RendererResult{false, objectCreation1.status().diagnosticId()};
+            pipeline_ = std::move(objectCreation1).takeValue();
+
+            auto objectCreation2 = device_.createDescriptorArena({
+                "FxaaDescriptorArena",
+                kFxaaDescriptorSetSlots,
+                kFxaaDescriptorSetSlots * 2u,
+            });
+            if (!objectCreation2)
+                return RendererResult{false, objectCreation2.status().diagnosticId()};
+            descriptorArena_ = std::move(objectCreation2).takeValue();
+            for (std::uint32_t slot = 0; slot < kFxaaDescriptorSetSlots; ++slot) {
+                auto descriptorCreation0 = descriptorArena_->allocateDescriptorSet({
+                    "FxaaInputSet",
+                    layoutDesc.descriptorLayouts[0],
+                });
+                if (!descriptorCreation0)
+                    return RendererResult{false, descriptorCreation0.status().diagnosticId()};
+                descriptorSets_[slot] = std::move(descriptorCreation0).takeValue();
+            }
+            auto samplerCreation = device_.createSampler({
+                "FxaaLinearClamp",
+                rhi::SamplerFilter::Linear,
+                rhi::SamplerFilter::Linear,
+                rhi::SamplerAddressMode::ClampToEdge,
+                rhi::SamplerAddressMode::ClampToEdge,
+                rhi::SamplerAddressMode::ClampToEdge,
+            });
+            if (!samplerCreation)
+                return {false, samplerCreation.status().diagnosticId()};
+            sampler_ = std::move(samplerCreation).takeValue();
+
+            return RendererResult{true, ""};
+        }();
+        if (!result.success)
+            reset();
+        return result;
     }
 
 public:
@@ -120,11 +124,33 @@ public:
         rhi::GpuTexture& sourceColor,
         const FxaaSettings& settings = {})
     {
-        auto encoder = device_.createCommandEncoder({"FxaaRenderer"});
-        if (!encoder) {
-            return RendererResult{false, "FXAA RHI command encoder creation failed"};
+        rhi::CommandEncoderDesc recording{"FxaaRenderer"};
+        recording.maxVertexBufferSlots = 0u;
+        // One input transition; begin/end, pipeline/viewport/scissor,
+        // descriptor, push and fullscreen draw.
+        recording.maxRecordedCommandCount = 9u;
+        recording.maxDescriptorStorageBytes = 0u;
+        if (device_.capabilities().explicitFeatures.ordinaryResourceOwnerReservation)
+            recording.maxResourceOwners = 5u; // Output, pipeline, input view/parent, sampler.
+        auto objectCreation3 = device_.createCommandEncoder(recording);
+        if (!objectCreation3)
+            return RendererResult{false, objectCreation3.status().diagnosticId()};
+        auto encoder = std::move(objectCreation3).takeValue();
+        std::uint32_t slot = 0;
+        const auto prepared = prepareFrame(frame, sourceColor, slot);
+        if (!prepared.success) {
+            return prepared;
         }
-        const auto recorded = recordStandaloneFrame(*encoder, frame, sourceColor, settings);
+
+        const auto recorded = recordFxaaPass(*encoder,
+            FxaaRhiDrawDesc{
+                sourceColor,
+                *frame.colorTexture,
+                *pipeline_,
+                *descriptorSets_[slot],
+                buildFxaaPushConstants(detail::extent2D(sourceColor.desc().extent), settings),
+                true,
+            });
         if (!recorded.success) {
             return recorded;
         }
@@ -136,7 +162,22 @@ public:
         rhi::GpuTexture& sourceColor,
         const FxaaSettings& settings = {})
     {
-        return recordGraphFrame(context.commands(), frame, sourceColor, settings);
+        std::uint32_t slot = 0;
+        const auto prepared = prepareFrame(frame, sourceColor, slot);
+        if (!prepared.success) {
+            return prepared;
+        }
+
+        return recordFxaaPass(context.commands(),
+            FxaaRhiDrawDesc{
+                sourceColor,
+                *frame.colorTexture,
+                *pipeline_,
+                *descriptorSets_[slot],
+                buildFxaaPushConstants(detail::extent2D(sourceColor.desc().extent), settings),
+                true,
+            },
+            false); // FrameGraph owns input transitions.
     }
 
     const rhi::RenderPipeline* graphicsPipeline() const { return pipeline_.get(); }
@@ -169,19 +210,20 @@ private:
             return RendererResult{true, ""};
         }
 
-        inputViews_[slot] = device_.createTextureView(sourceColor,
+        auto textureCreation0 = device_.createTextureView(sourceColor,
             {
                 "FxaaSceneColorInput",
                 sourceColor.desc().format,
                 rhi::TextureUsage::Sampled,
             });
-        if (!inputViews_[slot]) {
-            return RendererResult{false, "FXAA RHI input texture view creation failed"};
-        }
+        if (!textureCreation0)
+            return RendererResult{false, textureCreation0.status().diagnosticId()};
+        auto nextInputView = std::move(textureCreation0).takeValue();
+        boundInputColors_[slot] = {};
         const auto textureWritten = descriptorSets_[slot]->write({
             0,
             rhi::DescriptorType::SampledTexture,
-            inputViews_[slot]->id(),
+            nextInputView->id(),
             rhi::DescriptorResourceKind::TextureView,
         });
         if (!textureWritten.success) {
@@ -196,6 +238,7 @@ private:
         if (!samplerWritten.success) {
             return RendererResult{false, samplerWritten.diagnostics};
         }
+        inputViews_[slot] = std::move(nextInputView);
         boundInputColors_[slot] = sourceColor.id();
         return RendererResult{true, ""};
     }
@@ -217,50 +260,6 @@ private:
             return descriptorReady;
         }
         return RendererResult{true, ""};
-    }
-
-    RendererResult recordGraphFrame(rhi::CommandEncoder& encoder,
-        const RenderFrameContext& frame,
-        rhi::GpuTexture& sourceColor,
-        const FxaaSettings& settings)
-    {
-        std::uint32_t slot = 0;
-        const auto prepared = prepareFrame(frame, sourceColor, slot);
-        if (!prepared.success) {
-            return prepared;
-        }
-
-        return recordFxaaDrawCommands(encoder,
-            FxaaRhiDrawDesc{
-                sourceColor,
-                *frame.colorTexture,
-                *pipeline_,
-                *descriptorSets_[slot],
-                buildFxaaPushConstants(detail::extent2D(sourceColor.desc().extent), settings),
-                true,
-            });
-    }
-
-    RendererResult recordStandaloneFrame(rhi::CommandEncoder& encoder,
-        const RenderFrameContext& frame,
-        rhi::GpuTexture& sourceColor,
-        const FxaaSettings& settings)
-    {
-        std::uint32_t slot = 0;
-        const auto prepared = prepareFrame(frame, sourceColor, slot);
-        if (!prepared.success) {
-            return prepared;
-        }
-
-        return recordFxaaPass(encoder,
-            FxaaRhiDrawDesc{
-                sourceColor,
-                *frame.colorTexture,
-                *pipeline_,
-                *descriptorSets_[slot],
-                buildFxaaPushConstants(detail::extent2D(sourceColor.desc().extent), settings),
-                true,
-            });
     }
 
     rhi::GpuDevice& device_;

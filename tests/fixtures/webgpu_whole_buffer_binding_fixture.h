@@ -18,7 +18,7 @@ public:
         const auto limits = webGpuNativeDeviceLimits();
         assert(limits.uniformBufferOffsetAlignment && limits.storageBufferOffsetAlignment
             && limits.maxUniformBufferBindingSize && limits.maxStorageBufferBindingSize);
-        auto& binding = group->bindings.front();
+        const auto& binding = group->bindingPayloads().front();
         assert(binding.binding.type == rhi::DescriptorType::UniformBuffer
             && binding.binding.dynamicOffset && binding.buffer && binding.buffer->buffer);
         const auto bufferBytes = binding.buffer->sizeBytes;

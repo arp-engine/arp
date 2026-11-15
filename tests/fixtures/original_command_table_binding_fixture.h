@@ -1,8 +1,8 @@
 #pragma once
 
 #include "cpu_quota_factory_fixture.h"
-#include "rhi/frontend/command_usage.h"
-#include "rhi/frontend/pipeline_state_copy.h"
+#include "rhi/frontend/command/command_usage.h"
+#include "rhi/frontend/pipeline/pipeline_state_copy.h"
 #include "rhi/semantics/command_lowering.h"
 
 namespace arp::test {

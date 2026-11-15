@@ -20,40 +20,40 @@ RenderSystemOrderedGraphicsPath::RenderSystemOrderedGraphicsPath(ConstructionKey
 
 RenderSystemOrderedGraphicsPath::~RenderSystemOrderedGraphicsPath() = default;
 
-const char* RenderSystemOrderedGraphicsPath::rebuildCanvas()
+rhi::Status RenderSystemOrderedGraphicsPath::rebuildCanvas()
 {
     canvas_.reset();
     pool_->trimCachedResources();
-    const char* diagnostic = nullptr;
-    canvas_ = execution_->createCanvas(surface_, diagnostic);
-    return diagnostic ? diagnostic : canvas_ ? nullptr : "PLATFORM-ORDERED-CANVAS-UNAVAILABLE";
+    auto created = execution_->createCanvas(surface_);
+    if (!created)
+        return created.status();
+    canvas_ = std::move(created).takeValue();
+    return rhi::Status::success();
 }
 
-core::UniquePtr<RenderSystemOrderedGraphicsPath> RenderSystem::createOrderedGraphicsPath(
-    core::UniquePtr<rhi::GpuDevice> device,
+rhi::Result<core::UniquePtr<RenderSystemOrderedGraphicsPath>>
+RenderSystem::createOrderedGraphicsPath(core::UniquePtr<rhi::GpuDevice> device,
     std::shared_ptr<rhi::OriginalOrderedGraphicsExecution> execution,
-    const RenderSystemOrderedGraphicsDesc& desc,
-    const char*& diagnostic)
+    const RenderSystemOrderedGraphicsDesc& desc)
 {
-    diagnostic = nullptr;
+    using Created = rhi::Result<core::UniquePtr<RenderSystemOrderedGraphicsPath>>;
+    const char* diagnostic = nullptr;
     if (desc.contractVersion != 1 || !desc.prototypeOptIn || !device || !execution) {
-        diagnostic = "PLATFORM-ORDERED-CREATION-REQUEST";
-        return {};
+        return Created::failure("PLATFORM-ORDERED-CREATION-REQUEST");
     }
     if ((diagnostic = execution->diagnostic(*device))
         || (diagnostic = rhi::semantics::PreparedGraphicsCommandsContract::validate(desc.commands)))
-        return {};
+        return Created::failure(diagnostic);
     if (!desc.frameQuota || !desc.commandQuota
         || core::SharedOwnerProjection::overlapsOwner(desc.frameQuota, desc.commandQuota)
         || !desc.maxFrameCpuMetadataBytes
         || desc.frameQuota->limitBytes() != desc.maxFrameCpuMetadataBytes
         || desc.commandQuota->limitBytes() != desc.commands.issue.maxCpuMetadataBytes) {
-        diagnostic = "PLATFORM-ORDERED-CPU-QUOTA";
-        return {};
+        return Created::failure("PLATFORM-ORDERED-CPU-QUOTA");
     }
     if ((diagnostic = execution->metadataQuotaDiagnostic(desc.frameQuota))
         || (diagnostic = execution->metadataQuotaDiagnostic(desc.commandQuota)))
-        return {};
+        return Created::failure(diagnostic);
     try {
         core::CpuMemoryQuotaScope scope(desc.frameQuota);
         auto path = core::makeUnique<RenderSystemOrderedGraphicsPath>(
@@ -61,12 +61,11 @@ core::UniquePtr<RenderSystemOrderedGraphicsPath> RenderSystem::createOrderedGrap
             std::move(device),
             std::move(execution),
             desc);
-        if ((diagnostic = path->rebuildCanvas()))
-            return {};
-        return path;
+        if (const auto status = path->rebuildCanvas(); !status)
+            return Created::failure(status);
+        return Created::success(std::move(path));
     } catch (const std::bad_alloc&) {
-        diagnostic = "PLATFORM-ORDERED-CPU-ALLOCATION";
-        return {};
+        return Created::failure("PLATFORM-ORDERED-CPU-ALLOCATION");
     }
 }
 
@@ -129,9 +128,10 @@ RenderSystemOrderedGraphicsFrameReport RenderSystemOrderedGraphicsPath::renderFr
             report.diagnostics = pool.lastDiagnostic;
             return report;
         }
-        if (const auto* id = execution_->recycleCanvas(*canvas_, frame, originalImage)) {
+        if (const auto recycled = execution_->recycleCanvas(*canvas_, frame, originalImage);
+            !recycled) {
             failed_ = true;
-            report.diagnostics = id;
+            report.diagnostics = recycled.diagnosticId();
             return report;
         }
         report.success = report.recycled = true;
@@ -157,9 +157,9 @@ rhi::SwapchainLifecycleResult RenderSystemOrderedGraphicsPath::resize(rhi::Exten
         return result;
     surface_.extent = extent;
     if (extent.width && extent.height) {
-        if (const auto* id = rebuildCanvas()) {
+        if (const auto status = rebuildCanvas(); !status) {
             result.success = false;
-            result.diagnostics = id;
+            result.diagnostics = status.diagnosticIdView();
             failed_ = true;
         }
     }
@@ -179,9 +179,9 @@ rhi::SwapchainLifecycleResult RenderSystemOrderedGraphicsPath::setSurfaceAvailab
     paused_ = !available;
     if (available && result.swapchainRebuildRequired && surface_.extent.width
         && surface_.extent.height) {
-        if (const auto* id = rebuildCanvas()) {
+        if (const auto status = rebuildCanvas(); !status) {
             result.success = false;
-            result.diagnostics = id;
+            result.diagnostics = status.diagnosticIdView();
             failed_ = true;
         }
     }

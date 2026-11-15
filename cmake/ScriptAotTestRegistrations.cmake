@@ -1,31 +1,31 @@
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
     enable_testing()
-    add_test(NAME arp_scriptvm_build_graph_contract
+    add_test(NAME arp_script_build_graph_contract
         COMMAND "${Python3_EXECUTABLE}"
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/tooling/scriptvm_build_graph_contract.py"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/tooling/script_build_graph_contract.py"
             "${CMAKE_CURRENT_SOURCE_DIR}")
-    add_test(NAME arp_scriptvm_aot_source_boundary
+    add_test(NAME arp_script_aot_source_boundary
         COMMAND "${CMAKE_COMMAND}"
             -DSOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}
-            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/VerifyScriptVmSourceBoundary.cmake")
-    add_test(NAME arp_scriptvm_aot_v5_tests COMMAND arp_scriptvm_aot_v5_tests)
-    add_test(NAME arp_scriptvm_aot_only_link_smoke
-        COMMAND arp_scriptvm_aot_only_link_smoke)
-    add_test(NAME arp_scriptvm_aot_v5_generated_smoke
-        COMMAND arp_scriptvm_aot_v5_generated_smoke)
-    add_test(NAME arp_scriptvm_aot_v5_cross_backend_smoke
-        COMMAND arp_scriptvm_aot_v5_cross_backend_smoke)
-    add_test(NAME arp_scriptvm_aot_v5_randomized_differential
-        COMMAND arp_scriptvm_aot_v5_randomized_differential_tests)
-    add_test(NAME arp_scriptvm_aot_v5_scene_behavior_smoke
-        COMMAND arp_scriptvm_aot_v5_scene_behavior_smoke)
-    if(TARGET arp_scriptvm_aot_v5_dynamic_package_smoke)
-        add_test(NAME arp_scriptvm_aot_v5_dynamic_package_smoke
-            COMMAND arp_scriptvm_aot_v5_dynamic_package_smoke)
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/VerifyScriptSourceBoundary.cmake")
+    add_test(NAME arp_script_aot_v5_tests COMMAND arp_script_aot_v5_tests)
+    add_test(NAME arp_script_aot_only_link_smoke
+        COMMAND arp_script_aot_only_link_smoke)
+    add_test(NAME arp_script_aot_v5_generated_smoke
+        COMMAND arp_script_aot_v5_generated_smoke)
+    add_test(NAME arp_script_aot_v5_cross_backend_smoke
+        COMMAND arp_script_aot_v5_cross_backend_smoke)
+    add_test(NAME arp_script_aot_v5_randomized_differential
+        COMMAND arp_script_aot_v5_randomized_differential_tests)
+    add_test(NAME arp_script_aot_v5_scene_behavior_smoke
+        COMMAND arp_script_aot_v5_scene_behavior_smoke)
+    if(TARGET arp_script_aot_v5_dynamic_package_smoke)
+        add_test(NAME arp_script_aot_v5_dynamic_package_smoke
+            COMMAND arp_script_aot_v5_dynamic_package_smoke)
     endif()
-    if(TARGET arp_scriptvm_editor_hot_update_hidden_smoke)
-        add_test(NAME arp_scriptvm_editor_hot_update_hidden_smoke
-            COMMAND arp_scriptvm_editor_hot_update_hidden_smoke)
+    if(TARGET arp_script_editor_hot_update_hidden_smoke)
+        add_test(NAME arp_script_editor_hot_update_hidden_smoke
+            COMMAND arp_script_editor_hot_update_hidden_smoke)
     endif()
     add_test(NAME arp_script_aotc_validate
         COMMAND arp_script_aotc validate
@@ -51,69 +51,69 @@ if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
     endif()
 else()
     enable_testing()
-    add_test(NAME arp_scriptvm_build_graph_contract_wasm
+    add_test(NAME arp_script_build_graph_contract_wasm
         COMMAND "${Python3_EXECUTABLE}"
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/tooling/scriptvm_build_graph_contract.py"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/tooling/script_build_graph_contract.py"
             "${CMAKE_CURRENT_SOURCE_DIR}")
-    add_test(NAME arp_scriptvm_aot_source_boundary_wasm
+    add_test(NAME arp_script_aot_source_boundary_wasm
         COMMAND "${CMAKE_COMMAND}"
             -DSOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}
-            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/VerifyScriptVmSourceBoundary.cmake")
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/VerifyScriptSourceBoundary.cmake")
     find_program(ARP_NODE_EXECUTABLE node)
     if(ARP_NODE_EXECUTABLE)
         enable_testing()
-        add_test(NAME arp_scriptvm_aot_v5_tests_wasm
-            COMMAND "${ARP_NODE_EXECUTABLE}" "$<TARGET_FILE:arp_scriptvm_aot_v5_tests>")
-        add_test(NAME arp_scriptvm_aot_v5_generated_smoke_wasm
+        add_test(NAME arp_script_aot_v5_tests_wasm
+            COMMAND "${ARP_NODE_EXECUTABLE}" "$<TARGET_FILE:arp_script_aot_v5_tests>")
+        add_test(NAME arp_script_aot_v5_generated_smoke_wasm
             COMMAND "${ARP_NODE_EXECUTABLE}"
-                "$<TARGET_FILE:arp_scriptvm_aot_v5_generated_smoke>")
-        add_test(NAME arp_scriptvm_aot_v5_cross_backend_smoke_wasm
+                "$<TARGET_FILE:arp_script_aot_v5_generated_smoke>")
+        add_test(NAME arp_script_aot_v5_cross_backend_smoke_wasm
             COMMAND "${ARP_NODE_EXECUTABLE}"
-                "$<TARGET_FILE:arp_scriptvm_aot_v5_cross_backend_smoke>")
-        add_test(NAME arp_scriptvm_aot_v5_randomized_differential_wasm
+                "$<TARGET_FILE:arp_script_aot_v5_cross_backend_smoke>")
+        add_test(NAME arp_script_aot_v5_randomized_differential_wasm
             COMMAND "${ARP_NODE_EXECUTABLE}"
-                "$<TARGET_FILE:arp_scriptvm_aot_v5_randomized_differential_tests>")
-        add_test(NAME arp_scriptvm_aot_v5_endurance_smoke_wasm
+                "$<TARGET_FILE:arp_script_aot_v5_randomized_differential_tests>")
+        add_test(NAME arp_script_aot_v5_endurance_smoke_wasm
             COMMAND "${Python3_EXECUTABLE}"
-                "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench/scriptvm_aot_v5_endurance.py"
-                "$<TARGET_FILE:arp_scriptvm_aot_v5_randomized_differential_tests>"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench/script_aot_v5_endurance.py"
+                "$<TARGET_FILE:arp_script_aot_v5_randomized_differential_tests>"
                 --node "${ARP_NODE_EXECUTABLE}"
                 --duration-seconds 1 --seed 0xA075EED)
-        add_test(NAME arp_scriptvm_stress_web_performance_corpus
+        add_test(NAME arp_script_stress_web_performance_corpus
             COMMAND "${Python3_EXECUTABLE}"
-                "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench/scriptvm_stress_benchmark.py"
-                "$<TARGET_FILE:arp_scriptvm_stress_benchmark>"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench/script_stress_benchmark.py"
+                "$<TARGET_FILE:arp_script_stress_benchmark>"
                 --node "${ARP_NODE_EXECUTABLE}"
                 --scale 1 --repeat 3)
-        add_custom_target(arp_scriptvm_aot_v5_nightly_endurance
+        add_custom_target(arp_script_aot_v5_nightly_endurance
             COMMAND "${Python3_EXECUTABLE}"
-                "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench/scriptvm_aot_v5_endurance.py"
-                "$<TARGET_FILE:arp_scriptvm_aot_v5_randomized_differential_tests>"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench/script_aot_v5_endurance.py"
+                "$<TARGET_FILE:arp_script_aot_v5_randomized_differential_tests>"
                 --node "${ARP_NODE_EXECUTABLE}"
                 --duration-seconds 3600 --seed 0xA075EED
-            DEPENDS arp_scriptvm_aot_v5_randomized_differential_tests
+            DEPENDS arp_script_aot_v5_randomized_differential_tests
             USES_TERMINAL)
-        add_custom_target(arp_scriptvm_aot_v5_release_candidate_endurance
+        add_custom_target(arp_script_aot_v5_release_candidate_endurance
             COMMAND "${Python3_EXECUTABLE}"
-                "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench/scriptvm_aot_v5_endurance.py"
-                "$<TARGET_FILE:arp_scriptvm_aot_v5_randomized_differential_tests>"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench/script_aot_v5_endurance.py"
+                "$<TARGET_FILE:arp_script_aot_v5_randomized_differential_tests>"
                 --node "${ARP_NODE_EXECUTABLE}"
                 --duration-seconds 28800 --seed 0xA075EED
-            DEPENDS arp_scriptvm_aot_v5_randomized_differential_tests
+            DEPENDS arp_script_aot_v5_randomized_differential_tests
             USES_TERMINAL)
-        add_test(NAME arp_scriptvm_aot_v5_scene_behavior_smoke_wasm
+        add_test(NAME arp_script_aot_v5_scene_behavior_smoke_wasm
             COMMAND "${ARP_NODE_EXECUTABLE}"
-                "$<TARGET_FILE:arp_scriptvm_aot_v5_scene_behavior_smoke>")
-        add_test(NAME arp_scriptvm_aot_v5_release_audit
+                "$<TARGET_FILE:arp_script_aot_v5_scene_behavior_smoke>")
+        add_test(NAME arp_script_aot_v5_release_audit
             COMMAND "${ARP_NODE_EXECUTABLE}"
-                "${CMAKE_CURRENT_SOURCE_DIR}/scripts/verify_scriptvm_aot_v5_release.mjs"
-                "$<TARGET_FILE:arp_scriptvm_aot_v5_generated_smoke>"
-                "$<TARGET_FILE_DIR:arp_scriptvm_aot_v5_generated_smoke>/arp_scriptvm_aot_v5_generated_smoke.wasm"
+                "${CMAKE_CURRENT_SOURCE_DIR}/scripts/verify_script_aot_v5_release.mjs"
+                "$<TARGET_FILE:arp_script_aot_v5_generated_smoke>"
+                "$<TARGET_FILE_DIR:arp_script_aot_v5_generated_smoke>/arp_script_aot_v5_generated_smoke.wasm"
                 "${CMAKE_CURRENT_BINARY_DIR}/generated/script-aot/basic/package.aot-v5.yaml"
                 "${CMAKE_CURRENT_BINARY_DIR}/generated/script-aot/basic/package.report.txt"
                 "${CMAKE_CURRENT_BINARY_DIR}/generated/script-aot/basic"
-                "${CMAKE_CURRENT_BINARY_DIR}/arp_scriptvm_aot_v5_generated_smoke.map"
-                "${CMAKE_CURRENT_BINARY_DIR}/scriptvm-aot-v5-release-audit.yaml")
+                "${CMAKE_CURRENT_BINARY_DIR}/arp_script_aot_v5_generated_smoke.map"
+                "${CMAKE_CURRENT_BINARY_DIR}/script-aot-v5-release-audit.yaml")
         # Prefer a full Chrome installation when present. Some managed Edge
         # builds exit successfully without producing --dump-dom output in
         # headless mode, which turns a valid browser smoke into an empty
@@ -127,10 +127,10 @@ else()
                 "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe")
         endif()
         if(ARP_SCRIPT_BROWSER_EXECUTABLE)
-            add_test(NAME arp_scriptvm_aot_v5_browser_smoke
+            add_test(NAME arp_script_aot_v5_browser_smoke
                 COMMAND "${ARP_NODE_EXECUTABLE}"
-                    "${CMAKE_CURRENT_SOURCE_DIR}/scripts/verify_scriptvm_aot_v5_browser.mjs"
-                    "$<TARGET_FILE_DIR:arp_scriptvm_aot_v5_generated_smoke>"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/scripts/verify_script_aot_v5_browser.mjs"
+                    "$<TARGET_FILE_DIR:arp_script_aot_v5_generated_smoke>"
                     "${ARP_SCRIPT_BROWSER_EXECUTABLE}")
         endif()
         add_test(NAME arp_script_aotc_unity_import_source_inventory

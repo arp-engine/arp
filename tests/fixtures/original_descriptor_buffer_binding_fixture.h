@@ -2,8 +2,8 @@
 
 #include "cpu_quota_factory_fixture.h"
 #include "rhi/backends/webgpu/webgpu_native_payloads.h"
-#include "rhi/frontend/command_usage.h"
-#include "rhi/frontend/descriptor_buffer_write_validation.h"
+#include "rhi/frontend/command/command_usage.h"
+#include "rhi/frontend/descriptor/descriptor_buffer_write_validation.h"
 #include "rhi/gpu_pipeline.h"
 #include "rhi/semantics/command_lowering.h"
 
@@ -200,8 +200,8 @@ public:
     static void verifyFiniteAccessDiagnostic()
     {
         using C = rhi::OriginalDescriptorBufferBindingContract;
-        C::FiniteAccessDiagnosticObservation observed;
-        const auto check = [&](C::FiniteAccessDiagnosticRequest request,
+        rhi::OriginalDescriptorBufferFiniteAccessObservation observed;
+        const auto check = [&](rhi::OriginalDescriptorBufferFiniteAccessRequest request,
                                rhi::DescriptorBufferBindingRange range,
                                std::uint64_t buffer,
                                std::uint32_t dynamic,
@@ -356,10 +356,9 @@ static void verifyActual(
     const Owner& pipeline, const std::array<std::shared_ptr<core::CpuMemoryQuota>, Count>& quotas)
 {
     using Pipeline = typename Owner::element_type;
-    using Contract = rhi::OriginalDescriptorBufferBindingContract;
     const auto limits = rhi_webgpu::webGpuNativeDeviceLimits();
     assert(pipeline && limits.maxUniformBufferBindingSize && limits.maxStorageBufferBindingSize);
-    const auto check = [&](const Contract::Request& request,
+    const auto check = [&](const rhi::OriginalDescriptorBufferBindingRequest& request,
                            rhi::DescriptorType type,
                            std::uint64_t bytes,
                            std::uint32_t offset) noexcept {
@@ -426,7 +425,8 @@ static void verifyActual(
         std::is_same_v<Pipeline, rhi::ComputePipeline> ? "compute" : "graphics");
 }
 
-template <class Factory> static void verifyCaptures(Factory&& factory, const char* kind)
+template <class Factory, class Diagnostic>
+static void verifyCaptures(Factory&& factory, Diagnostic&& diagnostic, const char* kind)
 {
     beginLimitObservation();
     for (int mode = 1; mode <= 10; ++mode) {
@@ -438,13 +438,13 @@ template <class Factory> static void verifyCaptures(Factory&& factory, const cha
             },
             mode);
         auto pipeline = factory();
-        if (!pipeline)
+        if (pipeline)
             std::fprintf(
-                stderr, "original descriptor limits capture failed %s mode%d\n", kind, mode);
-        assert(pipeline);
-        assert(std::string_view(pipeline->originalDescriptorBufferBindingDiagnostic(
-                   {1u, true}, rhi::DescriptorType::UniformBuffer, 64u, 0u))
+                stderr, "original descriptor limits publication accepted %s mode%d\n", kind, mode);
+        assert(!pipeline);
+        assert(pipeline.status().diagnosticIdView()
             == "RHI-ORIGINAL-DESCRIPTOR-BUFFER-LIMITS-UNAVAILABLE");
+        diagnostic();
     }
     EM_ASM({
         // clang-format off
@@ -453,7 +453,7 @@ template <class Factory> static void verifyCaptures(Factory&& factory, const cha
     });
     auto retry = factory();
     assert(retry);
-    assert(!retry->originalDescriptorBufferBindingDiagnostic(
+    assert(!retry.value()->originalDescriptorBufferBindingDiagnostic(
         {1u, true}, rhi::DescriptorType::UniformBuffer, 64u, 0u));
     assert(EM_ASM_INT({
         // clang-format off
@@ -462,7 +462,7 @@ template <class Factory> static void verifyCaptures(Factory&& factory, const cha
     }) == 1);
     endLimitObservation();
     std::printf(
-        "BINDLESS_RHI_ORIGINAL_DESCRIPTOR_LIMITS_CAPTURE_OK %s malformed10-unavailable genuine-retry\n",
+        "BINDLESS_RHI_ORIGINAL_DESCRIPTOR_LIMITS_CAPTURE_OK %s malformed10-publication-rejected genuine-retry\n",
         kind);
 }
 

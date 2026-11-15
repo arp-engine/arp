@@ -15,8 +15,8 @@
 // return false after N frames (simulating a close-requested / fatal error).
 // Stays in the core layer (depends only on arp_core) -- does not pull in WoCC.
 
+#include "../fixtures/legacy_render_thread.h"
 #include "core/concurrency/spsc_frame_double_buffer.h"
-#include "renderer/runtime/render_thread.h"
 
 #include <atomic>
 #include <cassert>
@@ -29,10 +29,10 @@
 
 namespace {
 
-using arp::core::runtime::RenderFrameConsumeStatus;
-using arp::core::runtime::RenderThread;
-using arp::core::runtime::RenderThreadConsumer;
 using arp::core::runtime::SpscFrameDoubleBuffer;
+using arp::test::legacy::RenderFrameConsumeStatus;
+using arp::test::legacy::RenderThread;
+using arp::test::legacy::RenderThreadConsumer;
 
 // Test consumer: counts consumed frames and optionally stops after a fixed
 // count (simulating a close-requested / fatal-error path). Reports the
@@ -197,7 +197,7 @@ void test_stop_until_reports_unresponsive_consumer_without_forcing_join()
 
     const auto expired =
         thread.stopUntil(std::chrono::steady_clock::now() + std::chrono::milliseconds{10});
-    assert(expired.state == arp::core::runtime::RenderThreadStopState::DeadlineExpired);
+    assert(expired.state == arp::test::legacy::RenderThreadStopState::DeadlineExpired);
     assert(!expired.completed());
     assert(expired.remainingNanoseconds == 0u);
 

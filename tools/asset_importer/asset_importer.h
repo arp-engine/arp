@@ -935,12 +935,12 @@ inline int runImporter(int argc, const char* const* argv, std::ostream& out, std
         const auto scriptPath = std::filesystem::path(options.unityScriptPath.c_str());
         const auto inputPath = std::filesystem::path(options.unityScriptInputPath.c_str());
         const auto projectRoot = std::filesystem::path(ARP_SOURCE_DIR);
-        auto arguments = core::pmr::Vector<scriptvm::Value>{&core::defaultCpuMemoryResource()};
-        arguments.emplace_back(scriptvm::makeString(inputPath.generic_string()));
-        arguments.emplace_back(scriptvm::makeString(projectRoot.generic_string()));
+        auto arguments = core::pmr::Vector<script::Value>{&core::defaultCpuMemoryResource()};
+        arguments.emplace_back(script::makeString(inputPath.generic_string()));
+        arguments.emplace_back(script::makeString(projectRoot.generic_string()));
         const bool hasScriptOutput = !options.unityScriptOutputPath.empty();
         if (hasScriptOutput) {
-            arguments.emplace_back(scriptvm::makeString(
+            arguments.emplace_back(script::makeString(
                 std::filesystem::path(options.unityScriptOutputPath.c_str()).generic_string()));
         }
         ScriptToolRunner runner(projectRoot,
@@ -960,7 +960,7 @@ inline int runImporter(int argc, const char* const* argv, std::ostream& out, std
             return 1;
         }
         int scriptStatus = -1;
-        if (!scriptvm::tryGetInt(result.value, scriptStatus)) {
+        if (!script::tryGetInt(result.value, scriptStatus)) {
             err << "Unity import script must return an int status\n";
             return 1;
         }
@@ -989,15 +989,15 @@ inline int runImporter(int argc, const char* const* argv, std::ostream& out, std
             projectRoot / "Libs",
             std::filesystem::temp_directory_path() / "arp_import_script_plugins",
             scriptToolHostLibrary(executablePath, projectRoot));
-        core::pmr::Vector<scriptvm::Value> arguments{&core::defaultCpuMemoryResource()};
-        arguments.emplace_back(scriptvm::makeString(
+        core::pmr::Vector<script::Value> arguments{&core::defaultCpuMemoryResource()};
+        arguments.emplace_back(script::makeString(
             std::filesystem::path(options.unityParticlePrefabPath.c_str()).generic_string()));
-        arguments.emplace_back(scriptvm::makeString(
+        arguments.emplace_back(script::makeString(
             std::filesystem::path(options.outputPackagePath.c_str()).generic_string()));
-        arguments.emplace_back(scriptvm::makeString(std::string_view("UnityParticleEffect")));
-        arguments.emplace_back(scriptvm::makeString(std::string_view("particle/unity-effect")));
-        arguments.emplace_back(scriptvm::makeString(std::string_view("Prototype Complete")));
-        arguments.emplace_back(scriptvm::makeString(projectRoot.generic_string()));
+        arguments.emplace_back(script::makeString(std::string_view("UnityParticleEffect")));
+        arguments.emplace_back(script::makeString(std::string_view("particle/unity-effect")));
+        arguments.emplace_back(script::makeString(std::string_view("Prototype Complete")));
+        arguments.emplace_back(script::makeString(projectRoot.generic_string()));
         const auto result =
             runner.runFileFunction(projectRoot / "tools" / "unity_import" / "unity_import.arp",
                 "import_particle_package",
@@ -1007,7 +1007,7 @@ inline int runImporter(int argc, const char* const* argv, std::ostream& out, std
             return 1;
         }
         int scriptStatus = -1;
-        if (!scriptvm::tryGetInt(result.value, scriptStatus) || scriptStatus != 0) {
+        if (!script::tryGetInt(result.value, scriptStatus) || scriptStatus != 0) {
             err << "Unity particle package script failed with status " << scriptStatus << '\n';
             return 1;
         }
@@ -1051,18 +1051,18 @@ inline int runImporter(int argc, const char* const* argv, std::ostream& out, std
             projectRoot / "Libs",
             std::filesystem::temp_directory_path() / "arp_import_script_plugins",
             scriptToolHostLibrary(executablePath, projectRoot));
-        core::pmr::Vector<scriptvm::Value> arguments{&core::defaultCpuMemoryResource()};
-        arguments.emplace_back(scriptvm::makeString(
+        core::pmr::Vector<script::Value> arguments{&core::defaultCpuMemoryResource()};
+        arguments.emplace_back(script::makeString(
             std::filesystem::path(options.unityPrefabFolder.c_str()).generic_string()));
-        arguments.emplace_back(scriptvm::makeString(
+        arguments.emplace_back(script::makeString(
             std::filesystem::path(options.outputPackagePath.c_str()).generic_string()));
-        arguments.emplace_back(scriptvm::makeString(alias));
-        arguments.emplace_back(scriptvm::makeString(displayName));
-        arguments.emplace_back(scriptvm::makeString(projectRoot.generic_string()));
-        arguments.emplace_back(scriptvm::makeString(basicShader));
-        arguments.emplace_back(scriptvm::makeString(stylizedShader));
-        arguments.emplace_back(scriptvm::makeString(guiShader));
-        arguments.emplace_back(scriptvm::makeString(startupShader));
+        arguments.emplace_back(script::makeString(alias));
+        arguments.emplace_back(script::makeString(displayName));
+        arguments.emplace_back(script::makeString(projectRoot.generic_string()));
+        arguments.emplace_back(script::makeString(basicShader));
+        arguments.emplace_back(script::makeString(stylizedShader));
+        arguments.emplace_back(script::makeString(guiShader));
+        arguments.emplace_back(script::makeString(startupShader));
         const auto result =
             runner.runFileFunction(projectRoot / "tools" / "unity_import" / "unity_import.arp",
                 "import_character_package",
@@ -1072,7 +1072,7 @@ inline int runImporter(int argc, const char* const* argv, std::ostream& out, std
             return 1;
         }
         int scriptStatus = -1;
-        if (!scriptvm::tryGetInt(result.value, scriptStatus) || scriptStatus != 0) {
+        if (!script::tryGetInt(result.value, scriptStatus) || scriptStatus != 0) {
             err << "External prefab package script failed with status " << scriptStatus << '\n';
             return 1;
         }

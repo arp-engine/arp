@@ -1,7 +1,7 @@
 #pragma once
 #include "original_command_pipeline_binding_fixture.h"
 #include "original_descriptor_buffer_binding_fixture.h"
-#include "rhi/frontend/command_texture_ranges.h"
+#include "rhi/frontend/command/command_texture_ranges.h"
 
 namespace arp::test {
 // All roots/pipelines/descriptors are supplied by the existing native fixtures.

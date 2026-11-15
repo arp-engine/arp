@@ -387,15 +387,11 @@ bool rollbackMetalRhiNativePipelineStatisticsQuerySubmitted(
     return true;
 }
 
-rhi::CommandValidationResult resetMetalRhiNativeQueryPool(
+rhi::Status resetMetalRhiNativeQueryPool(
     const std::shared_ptr<MetalRhiNativeQueryPoolPayload>& payload)
 {
     if (!payload || !payload->nativeRuntimeBacked) {
-        return {
-            false,
-            "RHI-METAL-QUERY-POOL-RESET-NATIVE-PAYLOAD-MISSING",
-            0,
-        };
+        return rhi::Status::failure("RHI-METAL-QUERY-POOL-RESET-NATIVE-PAYLOAD-MISSING");
     }
     std::lock_guard lock(payload->pipelineStatisticsMutex);
     const auto& states =
@@ -403,18 +399,14 @@ rhi::CommandValidationResult resetMetalRhiNativeQueryPool(
     for (const auto state : states) {
         if (state == MetalRhiNativeQueryState::Recorded
             || state == MetalRhiNativeQueryState::Pending) {
-            return {
-                false,
-                "RHI-METAL-QUERY-POOL-RESET-WAITING-FOR-COMPLETION",
-                0,
-            };
+            return rhi::Status::failure("RHI-METAL-QUERY-POOL-RESET-WAITING-FOR-COMPLETION");
         }
     }
     if (!payload->pipelineStatistics) {
         std::fill(payload->timestampStates.begin(),
             payload->timestampStates.end(),
             MetalRhiNativeQueryState::NotRecorded);
-        return {true, "", 0};
+        return rhi::Status::success();
     }
     for (std::uint32_t index = 0; index < payload->count; ++index) {
         payload->pipelineStatisticsStates[index] = MetalRhiNativeQueryState::NotRecorded;
@@ -426,10 +418,10 @@ rhi::CommandValidationResult resetMetalRhiNativeQueryPool(
         payload->pipelineStatisticsResults[index].diagnostic =
             "Metal pipeline-statistics query has not been recorded";
     }
-    return {true, "", 0};
+    return rhi::Status::success();
 }
 
-rhi::QueryExecutionStatus metalRhiNativeQueryPoolExecutionStatus(
+rhi::Result<rhi::QueryExecutionStatus> metalRhiNativeQueryPoolExecutionStatus(
     const std::shared_ptr<MetalRhiNativeQueryPoolPayload>& payload)
 {
     rhi::QueryExecutionStatus status;
@@ -441,11 +433,10 @@ rhi::QueryExecutionStatus metalRhiNativeQueryPoolExecutionStatus(
     status.resetSupported = status.creationSupported;
     status.asynchronousReadbackSupported = status.creationSupported;
     status.completionGatedLifetimeRequired = status.creationSupported;
-    if (!payload) {
-        status.state = rhi::QueryExecutionState::DiagnosticFailure;
-        status.diagnostics = "RHI-METAL-QUERY-POOL-PAYLOAD-MISSING";
-        return status;
-    }
+    if (!status.creationSupported)
+        return rhi::Result<rhi::QueryExecutionStatus>::failure(payload
+                ? "RHI-METAL-QUERY-POOL-NATIVE-PAYLOAD-MISSING"
+                : "RHI-METAL-QUERY-POOL-PAYLOAD-MISSING");
     const auto& states =
         payload->pipelineStatistics ? payload->pipelineStatisticsStates : payload->timestampStates;
     std::lock_guard lock(payload->pipelineStatisticsMutex);
@@ -460,10 +451,7 @@ rhi::QueryExecutionStatus metalRhiNativeQueryPoolExecutionStatus(
         hasRecorded = hasRecorded || state == MetalRhiNativeQueryState::Recorded;
         hasAvailable = hasAvailable || state == MetalRhiNativeQueryState::Available;
     }
-    if (!status.creationSupported) {
-        status.state = rhi::QueryExecutionState::Unsupported;
-        status.diagnostics = "RHI-METAL-QUERY-POOL-NATIVE-PAYLOAD-MISSING";
-    } else if (hasDiagnosticFailure) {
+    if (hasDiagnosticFailure) {
         status.state = rhi::QueryExecutionState::DiagnosticFailure;
         status.diagnostics = "RHI-METAL-QUERY-POOL-READBACK-FAILED";
     } else if (hasPending) {
@@ -479,7 +467,7 @@ rhi::QueryExecutionStatus metalRhiNativeQueryPoolExecutionStatus(
         status.state = rhi::QueryExecutionState::NotRecorded;
         status.diagnostics = "RHI-METAL-QUERY-POOL-NOT-RECORDED";
     }
-    return status;
+    return rhi::Result<rhi::QueryExecutionStatus>::success(std::move(status));
 }
 
 rhi::GpuPipelineStatisticsSample readMetalRhiNativePipelineStatistics(

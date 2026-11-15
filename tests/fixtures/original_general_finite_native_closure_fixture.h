@@ -1,8 +1,10 @@
 #pragma once
+
 #include "cpu_quota_factory_fixture.h"
 #include "original_descriptor_buffer_binding_fixture.h"
 #include "rhi/backends/webgpu/webgpu_canonical_issuer_preparation.h"
 #include "rhi/backends/webgpu/webgpu_canonical_native_closure.h"
+#include "rhi/frontend/resource/resource_loss_validation.h"
 
 #include <cassert>
 #include <cstdio>

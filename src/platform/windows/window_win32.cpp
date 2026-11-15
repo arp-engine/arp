@@ -3,7 +3,7 @@
 // Implements the L2 window contract for desktop Windows through the raw
 // Win32 API: RegisterClassExW/CreateWindowExW windows, a WndProc that
 // translates OS messages into neutral WindowEvent/WindowInputEvent batches,
-// and a direct vulkan-1.dll loader for VK_KHR_win32_surface creation. There
+// and volk initialized at system startup for Vulkan surface creation. There
 // is no third-party windowing layer between the OS and this TU.
 //
 // Layout notes:
@@ -27,10 +27,11 @@
 #include <windows.h>
 
 #define VK_USE_PLATFORM_WIN32_KHR
+#include "rhi/backends/vulkan/vulkan_runtime.h"
+
 #include <iterator>
 #include <string>
 #include <utility>
-#include <vulkan/vulkan.h>
 
 namespace arp::platform {
 namespace {
@@ -107,11 +108,6 @@ struct WindowSystemState {
             }
         }
         records.clear();
-        if (vulkanLibrary != nullptr) {
-            FreeLibrary(vulkanLibrary);
-            vulkanLibrary = nullptr;
-        }
-        vkGetInstanceProcAddr = nullptr;
     }
 
     WindowRecord* recordById(std::uint64_t id);
@@ -122,8 +118,6 @@ struct WindowSystemState {
     WindowEventBatch queued;
     std::uint64_t nextWindowId = 1;
     std::pmr::vector<core::UniquePtr<WindowRecord>> records{&core::defaultCpuMemoryResource()};
-    HMODULE vulkanLibrary = nullptr;
-    void* vkGetInstanceProcAddr = nullptr;
     GetDpiForWindowFn getDpiForWindow = nullptr;
     GetDpiForSystemFn getDpiForSystem = nullptr;
 };
@@ -914,6 +908,8 @@ PlatformResult WindowSystem::initialize()
 {
     if (initialized_)
         return PlatformResult{true, {}};
+    if (rhi_vulkan::VulkanRhiRuntime::initializeLoader() != VK_SUCCESS)
+        return PlatformResult{false, pmrText("RHI-VULKAN-LOADER-INITIALIZATION-FAILED")};
     state_ = core::makeUnique<WindowSystemState>();
     auto& state = *state_;
     state.hinstance = GetModuleHandleW(nullptr);
@@ -1107,16 +1103,9 @@ PlatformVulkanSurface WindowSystem::createVulkanSurface(
 
 void* WindowSystem::vulkanGetInstanceProcAddr() const
 {
-    if (!initialized_ || !state_)
-        return nullptr;
-    if (state_->vkGetInstanceProcAddr == nullptr) {
-        state_->vulkanLibrary = LoadLibraryW(L"vulkan-1.dll");
-        if (state_->vulkanLibrary == nullptr)
-            return nullptr;
-        state_->vkGetInstanceProcAddr =
-            reinterpret_cast<void*>(GetProcAddress(state_->vulkanLibrary, "vkGetInstanceProcAddr"));
-    }
-    return state_->vkGetInstanceProcAddr;
+    return initialized_ && state_
+        ? reinterpret_cast<void*>(rhi_vulkan::VulkanRhiRuntime::instanceResolver())
+        : nullptr;
 }
 
 } // namespace arp::platform

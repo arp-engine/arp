@@ -1,8 +1,9 @@
 #pragma once
-
 #include "original_graphics_pbr_material_data_fixture.h"
 #include "original_graphics_terrain27_data_fixture.h"
 #include "renderer/shader_package_reflection.h"
+#include "rhi/frontend/memory/memory_physical_budget_ledger.h"
+#include "rhi/frontend/memory/memory_upload_staging_budget.h"
 #include "rhi/gpu_device.h"
 
 #include <cstring>
@@ -29,6 +30,9 @@ template <class Data> class OrdinaryMaterialReferenceFixture final {
 public:
     // Two authored mip rows plus one mip1 row, each padded to the public
     // upload pitch. Terrain's two array pages each contribute a second layer.
+    static constexpr rhi::semantics::UploadStagingMetadataBudget uploadStagingMetadata{
+        textureCount * 2u, 64u * 1024u};
+
     static constexpr std::uint64_t uploadStagingBytes =
         std::uint64_t(pitch) * (2u + 1u) * (textureCount + (terrain ? 2u : 0u));
 
@@ -55,6 +59,11 @@ public:
         using namespace rhi;
         ready_ = false;
         const auto baseline = device.memoryStats().allocatedBytes;
+        using namespace rhi::semantics;
+        const auto stagingBefore =
+            device.physicalBudgetLedger().category(PhysicalBudgetCategory::UploadStaging);
+        assert(stagingBefore.observed() && !stagingBefore.liveCount);
+        assert(baseline >= stagingBefore.current);
         {
             std::array<DescriptorLayoutDesc, 2u> descriptors;
             descriptors[0].name = "OrdinaryMaterialInputs";
@@ -82,7 +91,7 @@ public:
                 layoutDesc.descriptorLayouts.push_back(descriptors[i]);
                 layoutDesc.descriptorSets.push_back({i, descriptors[i].name});
             }
-            auto layout = device.createPipelineLayout(layoutDesc);
+            auto layout = device.createPipelineLayout(layoutDesc).takeValue();
             assert(layout);
             ShaderPackageDesc package;
             const core::pmr::String prefix(artifactPrefix);
@@ -116,51 +125,64 @@ public:
             pipelineDesc.viewport = {0.f, 0.f, 2.f, 2.f, 0.f, 1.f};
             pipelineDesc.scissor = {0, 0, 2u, 2u};
             check(device.validateRenderPipeline(pipelineDesc));
-            auto pipeline = device.createRenderPipeline(pipelineDesc);
+            auto pipeline = device.createRenderPipeline(pipelineDesc).takeValue();
             assert(pipeline);
-            auto arena = device.createDescriptorArena(
-                {"OrdinaryReferenceArena", 2u, textureCount + samplerCount + 3u});
+            auto arena = device
+                             .createDescriptorArena(
+                                 {"OrdinaryReferenceArena", 2u, textureCount + samplerCount + 3u})
+                             .takeValue();
             assert(arena);
             std::array<core::UniquePtr<DescriptorSet>, 2u> sets;
             for (std::uint32_t i = 0u; i < sets.size(); ++i) {
-                sets[i] = arena->allocateDescriptorSet({descriptors[i].name, descriptors[i]});
+                sets[i] =
+                    arena->allocateDescriptorSet({descriptors[i].name, descriptors[i]}).takeValue();
                 assert(sets[i]);
             }
             const auto primary = Data::ordinary0();
             const auto selection = Data::ordinary1();
             static_assert(sizeof(primary) == Data::ordinaryBytes[0]);
             static_assert(sizeof(selection) == Data::ordinaryBytes[1]);
-            auto materials = device.createBuffer({"OrdinaryMaterials",
-                sizeof(primary),
-                ResourceUsage::StorageBuffer,
-                MemoryUsage::CpuToGpu,
-                ResourceState::ShaderRead});
-            auto selected = device.createBuffer({"OrdinarySelection",
-                sizeof(selection),
-                ResourceUsage::UniformBuffer,
-                MemoryUsage::CpuToGpu,
-                ResourceState::ShaderRead});
-            auto numeric = device.createBuffer({"OrdinaryNumeric",
-                sizeof(reference_),
-                ResourceUsage::StorageBuffer | ResourceUsage::CopySrc,
-                MemoryUsage::CpuToGpu,
-                ResourceState::ShaderWrite});
-            auto numericRead = device.createBuffer({"OrdinaryNumericRead",
-                sizeof(reference_),
-                ResourceUsage::CopyDst,
-                MemoryUsage::GpuToCpu,
-                ResourceState::CopyDst});
-            auto colorRead = device.createBuffer({"OrdinaryColorRead",
-                pitch * 2u,
-                ResourceUsage::CopyDst,
-                MemoryUsage::GpuToCpu,
-                ResourceState::CopyDst});
+            auto materials = device
+                                 .createBuffer({"OrdinaryMaterials",
+                                     sizeof(primary),
+                                     ResourceUsage::StorageBuffer,
+                                     MemoryUsage::CpuToGpu,
+                                     ResourceState::ShaderRead})
+                                 .takeValue();
+            auto selected = device
+                                .createBuffer({"OrdinarySelection",
+                                    sizeof(selection),
+                                    ResourceUsage::UniformBuffer,
+                                    MemoryUsage::CpuToGpu,
+                                    ResourceState::ShaderRead})
+                                .takeValue();
+            auto numeric = device
+                               .createBuffer({"OrdinaryNumeric",
+                                   sizeof(reference_),
+                                   ResourceUsage::StorageBuffer | ResourceUsage::CopySrc,
+                                   MemoryUsage::CpuToGpu,
+                                   ResourceState::ShaderWrite})
+                               .takeValue();
+            auto numericRead = device
+                                   .createBuffer({"OrdinaryNumericRead",
+                                       sizeof(reference_),
+                                       ResourceUsage::CopyDst,
+                                       MemoryUsage::GpuToCpu,
+                                       ResourceState::CopyDst})
+                                   .takeValue();
+            auto colorRead = device
+                                 .createBuffer({"OrdinaryColorRead",
+                                     pitch * 2u,
+                                     ResourceUsage::CopyDst,
+                                     MemoryUsage::GpuToCpu,
+                                     ResourceState::CopyDst})
+                                 .takeValue();
             assert(materials && selected && numeric && numericRead && colorRead);
-            check(device.writeBuffer(*materials, &primary, sizeof(primary)));
-            check(device.writeBuffer(*selected, &selection, sizeof(selection)));
+            device.writeBuffer(*materials, &primary, sizeof(primary)).requireSuccess();
+            device.writeBuffer(*selected, &selection, sizeof(selection)).requireSuccess();
             typename Data::Numeric poison;
             poison.fill(-999.f);
-            check(device.writeBuffer(*numeric, poison.data(), sizeof(poison)));
+            device.writeBuffer(*numeric, poison.data(), sizeof(poison)).requireSuccess();
             check(sets[0]->write({0u,
                 DescriptorType::ReadOnlyStorageBuffer,
                 materials->id(),
@@ -177,7 +199,11 @@ public:
             check(sets[1]->write(resultWrite));
             std::array<core::UniquePtr<GpuTexture>, textureCount> textures;
             std::array<core::UniquePtr<GpuTextureView>, textureCount> views;
-            auto encoder = device.createCommandEncoder({"OrdinaryMaterialReference"});
+            CommandEncoderDesc recording{"OrdinaryMaterialReference"};
+            recording.maxStagingUploads = uploadStagingMetadata.maxLiveSlicesPerPage;
+            recording.maxStagingUploadMetadataBytes =
+                CommandEncoderDesc::stagingUploadMetadataBytesRequired(recording.maxStagingUploads);
+            auto encoder = device.createCommandEncoder(recording).takeValue();
             assert(encoder);
             for (std::uint32_t i = 0u; i < textureCount; ++i) {
                 const auto layers = terrain && i >= 25u ? 2u : 1u;
@@ -189,11 +215,14 @@ public:
                     ResourceState::Undefined};
                 desc.mipLevelCount = 2u;
                 desc.arrayLayerCount = layers;
-                textures[i] = device.createTexture(desc);
+                textures[i] = device.createTexture(desc).takeValue();
                 assert(textures[i]);
                 const auto all = defaultTextureSubresourceRange(desc);
-                check(encoder->transition(
-                    *textures[i], all, ResourceState::Undefined, ResourceState::CopyDst));
+                encoder
+                    ->transition(
+                        *textures[i], all, ResourceState::Undefined, ResourceState::CopyDst)
+                    .status()
+                    .requireSuccess();
                 core::pmr::Vector<std::uint8_t> packed(20u * layers);
                 Data::fillTexture(terrain && i >= 25u ? i - 25u : i, layers, packed);
                 for (std::uint32_t mip = 0u; mip < 2u; ++mip) {
@@ -219,8 +248,8 @@ public:
                     upload.resourceGeneration = 1u;
                     auto transfer = encoder->beginTransferPass({"OrdinaryReferenceUpload"});
                     assert(transfer);
-                    check(transfer->uploadTexture(upload));
-                    check(transfer->end());
+                    transfer.value()->uploadTexture(upload).status().requireSuccess();
+                    transfer.value()->end().status().requireSuccess();
                 }
                 ResourceBarrierDesc sampled;
                 sampled.resource = textures[i]->id();
@@ -231,13 +260,13 @@ public:
                 sampled.destinationStages = PipelineStage::FragmentShader;
                 sampled.sourceAccess = ResourceAccess::TransferWrite;
                 sampled.destinationAccess = ResourceAccess::ShaderRead;
-                check(encoder->transition(*textures[i], sampled));
+                encoder->transition(*textures[i], sampled).status().requireSuccess();
                 TextureViewDesc view{"OrdinaryReferenceView", desc.format, TextureUsage::Sampled};
                 view.dimension = layers == 2u ? TextureViewDimension::Texture2DArray
                                               : TextureViewDimension::Texture2D;
                 view.mipLevelCount = 2u;
                 view.arrayLayerCount = layers;
-                views[i] = device.createTextureView(*textures[i], view);
+                views[i] = device.createTextureView(*textures[i], view).takeValue();
                 assert(views[i]);
                 check(sets[1]->write({i,
                     DescriptorType::SampledTexture,
@@ -255,22 +284,25 @@ public:
                     SamplerAddressMode::ClampToEdge;
                 sampler.compareOp = CompareOp::Never;
                 sampler.maxAnisotropy = 1.f;
-                samplers[i] = device.createSampler(sampler);
+                samplers[i] = device.createSampler(sampler).takeValue();
                 assert(samplers[i]);
                 check(sets[1]->write({textureCount + i,
                     DescriptorType::Sampler,
                     samplers[i]->id(),
                     DescriptorResourceKind::Sampler}));
             }
-            auto target = device.createTexture({"OrdinaryReferenceColor",
-                {2u, 2u, 1u},
-                TextureFormat::Rgba8Unorm,
-                TextureUsage::RenderAttachment | TextureUsage::CopySrc,
-                MemoryUsage::GpuOnly,
-                ResourceState::Undefined});
+            auto target = device
+                              .createTexture({"OrdinaryReferenceColor",
+                                  {2u, 2u, 1u},
+                                  TextureFormat::Rgba8Unorm,
+                                  TextureUsage::RenderAttachment | TextureUsage::CopySrc,
+                                  MemoryUsage::GpuOnly,
+                                  ResourceState::Undefined})
+                              .takeValue();
             assert(target);
-            check(encoder->transition(
-                *target, ResourceState::Undefined, ResourceState::ColorAttachment));
+            encoder->transition(*target, ResourceState::Undefined, ResourceState::ColorAttachment)
+                .status()
+                .requireSuccess();
             RenderPassDesc render;
             RenderPassColorAttachmentDesc color;
             color.target = target->id();
@@ -281,11 +313,11 @@ public:
             render.colorAttachments.push_back(color);
             auto pass = encoder->beginRenderPass(render);
             assert(pass);
-            check(pass->setPipeline(*pipeline));
+            pass.value()->setPipeline(*pipeline).status().requireSuccess();
             for (std::uint32_t i = 0u; i < sets.size(); ++i)
-                check(pass->bindDescriptorSet(i, *sets[i]));
-            check(pass->draw(3u, 1u, 0u, 0u));
-            check(pass->end());
+                pass.value()->bindDescriptorSet(i, *sets[i]).status().requireSuccess();
+            pass.value()->draw(3u, 1u, 0u, 0u).status().requireSuccess();
+            pass.value()->end().status().requireSuccess();
             ResourceBarrierDesc written;
             written.resource = numeric->id();
             written.before = ResourceState::ShaderWrite;
@@ -294,27 +326,34 @@ public:
             written.destinationStages = PipelineStage::Transfer;
             written.sourceAccess = ResourceAccess::ShaderWrite;
             written.destinationAccess = ResourceAccess::TransferRead;
-            check(encoder->transition(*numeric, written));
-            check(encoder->transition(
-                *target, ResourceState::ColorAttachment, ResourceState::CopySrc));
+            encoder->transition(*numeric, written).status().requireSuccess();
+            encoder->transition(*target, ResourceState::ColorAttachment, ResourceState::CopySrc)
+                .status()
+                .requireSuccess();
             auto transfer = encoder->beginTransferPass({"OrdinaryReferenceReadback"});
             assert(transfer);
-            check(transfer->copyBufferToBuffer(
-                {numeric->id(), numericRead->id(), 0u, 0u, sizeof(reference_)}));
-            check(transfer->copyTextureToBuffer({target->id(),
-                colorRead->id(),
-                defaultTextureSubresourceRange(target->desc()),
-                0u,
-                pitch,
-                2u,
-                target->desc().extent}));
-            check(transfer->end());
+            transfer.value()
+                ->copyBufferToBuffer({numeric->id(), numericRead->id(), 0u, 0u, sizeof(reference_)})
+                .status()
+                .requireSuccess();
+            transfer.value()
+                ->copyTextureToBuffer({target->id(),
+                    colorRead->id(),
+                    defaultTextureSubresourceRange(target->desc()),
+                    0u,
+                    pitch,
+                    2u,
+                    target->desc().extent})
+                .status()
+                .requireSuccess();
+            transfer.value()->end().status().requireSuccess();
             auto commands = encoder->finish();
-            auto done = device.createFence();
-            assert(
-                commands && done && device.queue().submit(*commands, done.get()).hasAcceptedWork());
-            done->wait();
-            assert(done->isSignaled());
+            assert(commands);
+            const auto submitted = device.queue().submit(*commands.value());
+            assert(submitted.accepted() && submitted.completion());
+            submitted.status().requireSuccess();
+            submitted.completion()->wait().requireSuccess();
+            assert(submitted.completion()->completed());
             read(*numericRead, reference_.data(), sizeof(reference_));
             Data::verify(reference_);
             std::array<std::uint8_t, pitch * 2u> pixels{};
@@ -327,7 +366,17 @@ public:
                             <= 1);
         }
         device.waitIdle();
-        assert(device.memoryStats().allocatedBytes == baseline);
+        // The backend retains its bounded staging page for reuse. Account for
+        // that real allocation separately; every slice and non-pool resource
+        // created by the reference workload must have retired.
+        const auto stagingAfter =
+            device.physicalBudgetLedger().category(PhysicalBudgetCategory::UploadStaging);
+        assert(stagingAfter.observed() && !stagingAfter.liveCount
+            && stagingAfter.chargeRelation
+                == PhysicalBudgetChargeRelation::OverlapsResourceAllocation);
+        const auto allocated = device.memoryStats().allocatedBytes;
+        assert(allocated >= stagingAfter.current
+            && allocated - stagingAfter.current == baseline - stagingBefore.current);
         ready_ = true;
         std::printf(
             "BINDLESS_NATIVE_TRADITIONAL_REFERENCE_OK %s lanes128 pixels4 implicit-samples real-fence retirement\n",

@@ -1,5 +1,6 @@
 #pragma once
-#include "rhi/frontend/bindless_root_execution.h"
+#include "rhi/frontend/bindless/bindless_root_execution.h"
+#include "rhi/frontend/resource/completed_depth_texture_source.h"
 #include "rhi/semantics/bindless_original_execution_lowering.h"
 #include "rhi/semantics/bindless_root_program_lowering.h"
 
@@ -153,7 +154,7 @@ public:
         caps.limitsQueried = false;
         assert(!Lowering::capabilityAvailable(caps, 14u));
         for (const auto backend :
-            {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGPU, Backend::WebGL}) {
+            {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGL}) {
             const bool web = backend == Backend::WebGPU;
             const auto execution = Lowering::lowering(backend, 14u);
             assert(execution.executionAvailable == web && execution.completionAvailable == web

@@ -1,5 +1,5 @@
 #include "null_backend_internal.h"
-#include "rhi/frontend/frame_slot_state_machine.h"
+#include "rhi/frontend/frame/frame_slot_state_machine.h"
 
 #include <array>
 #include <cstdio>
@@ -26,7 +26,9 @@ const char* presentationRequestName(PresentationMode mode)
 
 class NullSwapchain final : public Swapchain {
 public:
-    explicit NullSwapchain(SwapchainDesc desc) : desc_(std::move(desc)) {}
+    NullSwapchain(SwapchainDesc desc, MemoryLedgerPtr ledger, ResourceRegistryPtr registry)
+        : desc_(std::move(desc)), ledger_(std::move(ledger)), registry_(std::move(registry))
+    {}
 
     std::uint32_t imageCount() const override { return 2; }
 
@@ -69,21 +71,23 @@ public:
             };
         }
 
-        auto texture = createTexture(
-            TextureDesc{
-                "NullSwapchainImage",
-                {desc_.extent.width, desc_.extent.height, 1u},
-                desc_.format,
-                TextureUsage::RenderAttachment | TextureUsage::CopyDst,
-                MemoryUsage::GpuOnly,
-                // Acquire never promises preserved external contents. The
-                // SwapchainImageRef carries the separate final Present state.
-                ResourceState::Undefined,
-                1u,
-                1u,
-            },
-            ledger_,
-            registry_);
+        const TextureDesc textureDesc{
+            "NullSwapchainImage",
+            {desc_.extent.width, desc_.extent.height, 1u},
+            desc_.format,
+            TextureUsage::RenderAttachment | TextureUsage::CopyDst,
+            MemoryUsage::GpuOnly,
+            // Acquire never promises preserved external contents. The
+            // SwapchainImageRef carries the separate final Present state.
+            ResourceState::Undefined,
+            1u,
+            1u,
+        };
+        auto imageState = frameSlotImageStates_[frame.frameIndex];
+        if (!imageState)
+            imageState = core::makeShared<common::RecordedTextureStateControl>(
+                textureDesc, textureDesc.initialState);
+        auto texture = createTexture(textureDesc, ledger_, registry_, {}, imageState);
         if (!texture) {
             return {
                 false,
@@ -93,7 +97,9 @@ public:
             };
         }
 
-        auto* texturePtr = texture.get();
+        auto owner = std::move(texture).takeValue();
+        frameSlotImageStates_[frame.frameIndex] = std::move(imageState);
+        auto* texturePtr = owner.get();
         return {
             true,
             "",
@@ -105,7 +111,7 @@ public:
                 desc_.format,
                 ResourceState::Present,
             },
-            std::move(texture),
+            std::move(owner),
         };
     }
 
@@ -117,8 +123,12 @@ public:
                 frame.frameSerial,
                 frame.frameIndex);
         }
+        if (frameSlotRenderCompletions_[frame.frameIndex])
+            return makeFrameDiscardFailureResult(
+                "RHI-NULL-FRAME-WORK-RETAINED", frame.frameSerial, frame.frameIndex);
         slots_.clearSlot(frame.frameIndex);
         frameSlotRenderCompletions_[frame.frameIndex].reset();
+        frameSlotImageStates_[frame.frameIndex].reset();
         return makeFrameDiscardSuccessResult(frame.frameSerial, frame.frameIndex);
     }
 
@@ -136,16 +146,26 @@ public:
                 frame.frameSerial,
                 frame.frameIndex);
         }
+        auto& retained = frameSlotRenderCompletions_[frame.frameIndex];
+        if (retained
+            && !core::SharedOwnerProjection::sameOwner(retained, completion.renderCompletion))
+            return makePresentFailureResult(
+                "RHI-FRAME-PRESENT-COMPLETION-MISMATCH", frame.frameSerial, frame.frameIndex);
+        retained = completion.renderCompletion;
+        // Image-free calls retain the existing stat-only validator contract.
+        // An issued image always consumes its real submitted state.
+        if (const auto& imageState = frameSlotImageStates_[frame.frameIndex])
+            if (const auto* id = imageState->presentationDiagnostic())
+                return makePresentFailureResult(id, frame.frameSerial, frame.frameIndex);
         if (!slots_.markPresented(frame.frameIndex, frame.frameSerial)) {
             return makePresentFailureResult(
                 "null swapchain present rejected frame that is not acquired",
                 frame.frameSerial,
                 frame.frameIndex);
         }
-        if (completion.renderCompletion) {
-            frameSlotRenderCompletions_[frame.frameIndex] = completion.renderCompletion;
-        } else {
+        if (!retained) {
             slots_.clearSlot(frame.frameIndex);
+            frameSlotImageStates_[frame.frameIndex].reset();
         }
         return makePresentSuccessResult(frame.frameSerial, frame.frameIndex);
     }
@@ -218,10 +238,11 @@ private:
     void recycleCompletedFrameSlots()
     {
         for (std::uint32_t slot = 0u; slot < frameSlotRenderCompletions_.size(); ++slot) {
-            if (frameSlotRenderCompletions_[slot]
-                && frameSlotRenderCompletions_[slot]->isSignaled()) {
+            if (slots_.slotPresented(slot) && frameSlotRenderCompletions_[slot]
+                && frameSlotRenderCompletions_[slot]->completed()) {
                 slots_.clearSlot(slot);
                 frameSlotRenderCompletions_[slot].reset();
+                frameSlotImageStates_[slot].reset();
             }
         }
     }
@@ -232,19 +253,23 @@ private:
         for (auto& completion : frameSlotRenderCompletions_) {
             completion.reset();
         }
+        for (auto& imageState : frameSlotImageStates_)
+            imageState.reset();
     }
 
     SwapchainDesc desc_;
-    MemoryLedgerPtr ledger_ = arp::core::makeShared<MemoryLedger>();
-    ResourceRegistryPtr registry_ = arp::core::makeShared<ResourceRegistry>();
+    MemoryLedgerPtr ledger_;
+    ResourceRegistryPtr registry_;
     bool surfaceAvailable_ = true;
     FrameSlotStateMachine<2> slots_;
-    std::array<std::shared_ptr<const GpuFence>, 2> frameSlotRenderCompletions_;
+    std::array<std::shared_ptr<const GpuCompletion>, 2> frameSlotRenderCompletions_;
+    std::array<std::shared_ptr<common::RecordedTextureStateControl>, 2> frameSlotImageStates_;
 };
 
 } // namespace
 
-arp::core::UniquePtr<Swapchain> createSwapchain(const SwapchainDesc& desc)
+arp::core::UniquePtr<Swapchain> createSwapchain(
+    const SwapchainDesc& desc, const MemoryLedgerPtr& ledger, const ResourceRegistryPtr& registry)
 {
     if (desc.presentationMode != PresentationMode::Auto) {
         std::fprintf(stderr,
@@ -252,7 +277,7 @@ arp::core::UniquePtr<Swapchain> createSwapchain(const SwapchainDesc& desc)
             "to the null backend)\n",
             presentationRequestName(desc.presentationMode));
     }
-    return arp::core::makeUnique<NullSwapchain>(desc);
+    return arp::core::makeUnique<NullSwapchain>(desc, ledger, registry);
 }
 
 } // namespace arp::rhi::null_backend

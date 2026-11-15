@@ -21,7 +21,6 @@ struct ResourceRequestState {
     core::pmr::Vector<ResourceEnvironmentRequest> environmentAssets{
         &core::defaultCpuMemoryResource()};
     core::pmr::String terrainRecipe{&core::defaultCpuMemoryResource()};
-    core::pmr::String pcgProfile{&core::defaultCpuMemoryResource()};
 };
 
 ASTRUCT(Construct = Default, Ownership = Value, Lifecycle = Value)
@@ -31,8 +30,6 @@ struct ResourceRequestEditorProperties {
     core::pmr::String meshAsset{&core::defaultCpuMemoryResource()};
     APROP(Editor)
     core::pmr::String terrainRecipe{&core::defaultCpuMemoryResource()};
-    APROP(Editor)
-    core::pmr::String pcgProfile{&core::defaultCpuMemoryResource()};
 };
 
 /// Scene-owned resource declarations. The component only stores authored
@@ -95,12 +92,6 @@ public:
     }
     AFUNC()
 
-    bool set_pcg_profile(const core::pmr::String& value)
-    {
-        return setPath(state_.pcgProfile, value);
-    }
-    AFUNC()
-
     bool ok() const { return !state_.failed; }
     AFUNC()
 
@@ -153,19 +144,12 @@ public:
     {
         return core::pmr::String(state_.terrainRecipe, &core::defaultCpuMemoryResource());
     }
-    AFUNC()
-
-    core::pmr::String pcg_profile() const
-    {
-        return core::pmr::String(state_.pcgProfile, &core::defaultCpuMemoryResource());
-    }
 
     arp::reflection::object editorAuthoringProperties() const override
     {
         ResourceRequestEditorProperties properties;
         properties.meshAsset = state_.meshAsset;
         properties.terrainRecipe = state_.terrainRecipe;
-        properties.pcgProfile = state_.pcgProfile;
         return arp::reflection::object(std::move(properties));
     }
 
@@ -174,12 +158,11 @@ public:
         if (!value.is<ResourceRequestEditorProperties>())
             return false;
         const auto& properties = value.cast<const ResourceRequestEditorProperties&>();
-        if (!validOptionalPath(properties.meshAsset) || !validOptionalPath(properties.terrainRecipe)
-            || !validOptionalPath(properties.pcgProfile))
+        if (!validOptionalPath(properties.meshAsset)
+            || !validOptionalPath(properties.terrainRecipe))
             return false;
         state_.meshAsset.assign(properties.meshAsset);
         state_.terrainRecipe.assign(properties.terrainRecipe);
-        state_.pcgProfile.assign(properties.pcgProfile);
         return true;
     }
 

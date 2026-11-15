@@ -1,3 +1,4 @@
+#include "rhi/frontend/diagnostics/telemetry_direct_objects.h"
 // Apple Metal RenderSystem backend: device creation, surface naming and
 // native telemetry. The shared L2 frame-graph machinery lives in
 // render_system_native_shared.cpp; the WebGPU (Emscripten) counterpart is
@@ -5,7 +6,7 @@
 #include "platform/native/render_system_native_shared.h"
 #include "rhi/backends/metal/metal_device.h"
 #include "rhi/backends/metal/metal_native_swapchain.h"
-#include "rhi/frontend/memory_upload_staging_budget.h"
+#include "rhi/frontend/memory/memory_upload_staging_budget.h"
 #include "rhi/semantics/native_backend_capabilities.h"
 
 #include <cstdint>
@@ -34,7 +35,8 @@ static_assert(rhi::semantics::validateUploadStagingBudget(kWoccUploadStagingBudg
 arp::core::UniquePtr<rhi::GpuDevice> createRhiMetalDevice(const std::pmr::string& applicationName,
     std::pmr::string& diagnostics,
     const rhi::semantics::UploadStagingBudgetV1* uploadStagingBudgetOverride,
-    const rhi::semantics::DirectObjectBudget* directObjectBudgetOverride)
+    const rhi::semantics::DirectObjectBudget* directObjectBudgetOverride,
+    const rhi::semantics::UploadStagingMetadataBudget* uploadStagingMetadata)
 {
     auto capability = rhi::semantics::nativeBackendCapabilityContract(rhi::Backend::Metal);
     capability.queriedFromNativeDevice = true;
@@ -70,6 +72,8 @@ arp::core::UniquePtr<rhi::GpuDevice> createRhiMetalDevice(const std::pmr::string
     }
     deviceDesc.uploadStagingPageSizeBytes = uploadStagingBudget.pageSizeBytes;
     deviceDesc.uploadStagingMaxPageCount = uploadStagingBudget.maxPageCount;
+    if (uploadStagingMetadata)
+        deviceDesc.uploadStagingMetadata = *uploadStagingMetadata;
     if (directObjectBudgetOverride != nullptr) {
         if (!directObjectBudgetOverride->valid()) {
             diagnostics = "RHI-DIRECT-OBJECT-BUDGET-INVALID";
@@ -86,16 +90,12 @@ arp::core::UniquePtr<rhi::GpuDevice> createRhiMetalDevice(const std::pmr::string
     deviceDesc.allowPerDrawPipelineCreation = false;
     deviceDesc.allowPerFrameShaderCompilation = false;
 
-    const auto report = rhi_metal::describeMetalRhiDevice(deviceDesc);
-    if (!report.success) {
-        diagnostics = "Metal RHI device contract failed: " + report.diagnostics;
+    auto created = rhi_metal::createMetalRhiDevice(deviceDesc);
+    if (!created) {
+        diagnostics = created.status().diagnosticId();
         return nullptr;
     }
-    auto device = rhi_metal::createMetalRhiDevice(deviceDesc);
-    if (!device) {
-        diagnostics = "Metal RHI device creation failed";
-    }
-    return device;
+    return std::move(created).takeValue();
 }
 
 } // namespace
@@ -136,7 +136,8 @@ RenderSystem createDefaultRenderSystem(WindowSystem&,
     const std::pmr::string& applicationName,
     const rhi::PresentationMode presentationMode,
     const rhi::semantics::UploadStagingBudgetV1* uploadStagingBudgetOverride,
-    const rhi::semantics::DirectObjectBudget* directObjectBudgetOverride)
+    const rhi::semantics::DirectObjectBudget* directObjectBudgetOverride,
+    const rhi::semantics::UploadStagingMetadataBudget* uploadStagingMetadata)
 {
     auto impl = core::makeUnique<RenderSystem::Impl>();
     impl->backend = rhi::Backend::Metal;
@@ -152,7 +153,8 @@ RenderSystem createDefaultRenderSystem(WindowSystem&,
     impl->device = createRhiMetalDevice(applicationName,
         impl->diagnostics,
         uploadStagingBudgetOverride,
-        directObjectBudgetOverride);
+        directObjectBudgetOverride,
+        uploadStagingMetadata);
     if (!impl->device) {
         return RenderSystem(std::move(impl));
     }
@@ -170,11 +172,12 @@ RenderSystem createDefaultRenderSystem(WindowSystem&,
         return RenderSystem(std::move(impl));
     }
     impl->swapchainDesc.platformSurface = window.surfaceToken();
-    impl->swapchain = impl->device->createSwapchain(impl->swapchainDesc);
-    if (!impl->swapchain) {
-        impl->diagnostics = "native RHI swapchain creation failed";
+    auto objectCreation0 = impl->device->createSwapchain(impl->swapchainDesc);
+    if (!objectCreation0) {
+        impl->diagnostics = objectCreation0.status().diagnosticId();
         return RenderSystem(std::move(impl));
     }
+    impl->swapchain = std::move(objectCreation0).takeValue();
 
     impl->surfaceBackedPresentation = true;
     impl->valid = true;
@@ -207,7 +210,8 @@ RenderSystem createRenderSystem(const RenderSystemDesc& desc)
         desc.applicationName,
         desc.presentationMode,
         nullptr,
-        nullptr);
+        nullptr,
+        &desc.uploadStagingMetadata);
 }
 
 } // namespace arp::platform

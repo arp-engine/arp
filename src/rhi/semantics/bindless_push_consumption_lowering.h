@@ -13,6 +13,12 @@ public:
 
     static constexpr Decision lowering(Backend backend, std::uint32_t version) noexcept
     {
+        if (backend == Backend::WebGPU) {
+            Decision unavailable{};
+            unavailable.diagnostic = "RHI-WEBGPU-BINDLESS-UNSUPPORTED";
+            return unavailable;
+        }
+
         if (version != 1u)
             return {false, false, false, "RHI-ORIGINAL-PUSH-CONSUMPTION-VERSION"};
         switch (backend) {
@@ -20,10 +26,12 @@ public:
             return {true, true, false, nullptr};
         case Backend::Vulkan:
         case Backend::Metal:
-        case Backend::WebGPU:
+
             return {true, false, false, nullptr};
         case Backend::WebGL:
             return {false, false, false, "RHI-WEBGL1-ORIGINAL-PUSH-CONSUMPTION-UNAVAILABLE"};
+        case Backend::WebGPU:
+            break;
         }
         return {};
     }
@@ -32,6 +40,12 @@ public:
     // bytes through a real native helper. CPU projection /1 stays unchanged.
     static constexpr Decision recording(Backend backend, std::uint32_t version) noexcept
     {
+        if (backend == Backend::WebGPU) {
+            Decision unavailable{};
+            unavailable.diagnostic = "RHI-WEBGPU-BINDLESS-UNSUPPORTED";
+            return unavailable;
+        }
+
         if (version != 1u)
             return {false, false, false, "RHI-ORIGINAL-PUSH-RECORDING-VERSION"};
         switch (backend) {
@@ -39,10 +53,12 @@ public:
             return {true, true, false, "RHI-ORIGINAL-PUSH-RECORDING-NULL-VALIDATOR"};
         case Backend::Vulkan:
         case Backend::Metal:
-        case Backend::WebGPU:
+
             return {true, false, true, nullptr};
         case Backend::WebGL:
             return {false, false, false, "RHI-WEBGL1-ORIGINAL-PUSH-RECORDING-UNAVAILABLE"};
+        case Backend::WebGPU:
+            break;
         }
         return {};
     }
@@ -61,6 +77,12 @@ public:
     // It grants no new native allocation, recording or completion authority.
     static constexpr Decision upload(Backend backend, std::uint32_t version) noexcept
     {
+        if (backend == Backend::WebGPU) {
+            Decision unavailable{};
+            unavailable.diagnostic = "RHI-WEBGPU-BINDLESS-UNSUPPORTED";
+            return unavailable;
+        }
+
         if (version != 1u)
             return {false, false, false, "RHI-ORIGINAL-PUSH-UPLOAD-VERSION"};
         switch (backend) {
@@ -68,10 +90,12 @@ public:
             return {true, true, false, nullptr};
         case Backend::Vulkan:
         case Backend::Metal:
-        case Backend::WebGPU:
+
             return {true, false, false, nullptr};
         case Backend::WebGL:
             return {false, false, false, "RHI-WEBGL1-ORIGINAL-PUSH-UPLOAD-UNAVAILABLE"};
+        case Backend::WebGPU:
+            break;
         }
         return {};
     }

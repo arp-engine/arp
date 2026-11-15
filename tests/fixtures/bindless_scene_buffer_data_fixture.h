@@ -1,6 +1,6 @@
 #pragma once
 #include "bindless_scene_conformance_contract.h"
-#include "rhi/frontend/command_geometry_content.h"
+#include "rhi/frontend/command/command_geometry_content.h"
 #include "rhi/gpu_extensions.h"
 
 #include <cassert>
@@ -55,10 +55,10 @@ class BindlessSceneBufferDataFixture {
         // Writable outputs have no immutable-content authority on any backend.
         assert(type == DescriptorType::StorageBuffer
             || (!initializeNative && device.backend() == Backend::Null));
-        auto buffer = device.createBuffer(desc);
+        auto buffer = device.createBuffer(desc).takeValue();
         assert(buffer);
         if (type != DescriptorType::StorageBuffer)
-            assert(device.writeBuffer(*buffer, contents.data(), contents.size()).success);
+            assert(device.writeBuffer(*buffer, contents.data(), contents.size()).ok());
         auto lease =
             OriginalCommandBufferLease::prepareOriginal(buffer, leaseBudget, leaseQuota, id);
         require(id);

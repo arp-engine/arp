@@ -4,6 +4,7 @@
 #include "rhi/backends/metal/metal_device.h"
 #include "rhi/backends/metal/metal_native_resources.h"
 #include "tests/fixtures/flat_terrain_surface.h"
+#include "tests/fixtures/submission_completion.h"
 
 #include <array>
 #include <cassert>
@@ -34,7 +35,7 @@ public:
         PipelineLayoutDesc layoutDesc;
         layoutDesc.descriptorLayouts.push_back(descriptors);
         layoutDesc.descriptorSets.push_back({0u, descriptors.name});
-        layout_ = device.createPipelineLayout(layoutDesc);
+        layout_ = device.createPipelineLayout(layoutDesc).takeValue();
         const core::pmr::String prefix = fill ? ARP_ATLAS_SHADER_DIR "/ddgi_atlas_fill"
                                               : ARP_ATLAS_CONSUMER_DIR "/ddgi_atlas_consumer";
         package_.label = descriptors.name;
@@ -57,23 +58,24 @@ public:
         pipelineDesc.layout = layout_.get();
         pipelineDesc.shaderPackage = &package_;
         pipelineDesc.computeShader = package_.entrypoints[0];
-        pipeline_ = device.createComputePipeline(pipelineDesc);
-        arena_ = device.createDescriptorArena({descriptors.name, 1u, 2u});
+        pipeline_ = device.createComputePipeline(pipelineDesc).takeValue();
+        arena_ = device.createDescriptorArena({descriptors.name, 1u, 2u}).takeValue();
         assert(layout_ && pipeline_ && arena_);
-        set_ = arena_->allocateDescriptorSet({descriptors.name, descriptors});
+        set_ = arena_->allocateDescriptorSet({descriptors.name, descriptors}).takeValue();
         assert(set_);
         textureType_ = textureBinding.type;
         if (fill) {
             const std::array<float, 4> bytes = alternate
                 ? std::array<float, 4>{0.75f, 0.25f, 0.5f, 1.f}
                 : std::array<float, 4>{0.25f, 0.5f, 0.75f, 1.f};
-            fillValue_ = device.createBuffer({"AtlasFillValue",
-                sizeof(bytes),
-                ResourceUsage::UniformBuffer,
-                MemoryUsage::CpuToGpu,
-                ResourceState::ShaderRead});
-            assert(
-                fillValue_ && device.writeBuffer(*fillValue_, bytes.data(), sizeof(bytes)).success);
+            fillValue_ = device
+                             .createBuffer({"AtlasFillValue",
+                                 sizeof(bytes),
+                                 ResourceUsage::UniformBuffer,
+                                 MemoryUsage::CpuToGpu,
+                                 ResourceState::ShaderRead})
+                             .takeValue();
+            assert(fillValue_ && device.writeBuffer(*fillValue_, bytes.data(), sizeof(bytes)).ok());
             assert(
                 set_->write({1u,
                                 DescriptorType::UniformBuffer,
@@ -99,10 +101,10 @@ public:
     void record(CommandEncoder& encoder, unsigned width, unsigned height)
     {
         auto pass = encoder.beginComputePass({"AtlasFixture"});
-        assert(pass && pass->setPipeline(*pipeline_).success
-            && pass->bindDescriptorSet(0u, *set_).success);
-        assert(pass->dispatch((width + 7u) / 8u, (height + 7u) / 8u, 1u).success
-            && pass->end().success);
+        assert(pass && pass.value()->setPipeline(*pipeline_).ok()
+            && pass.value()->bindDescriptorSet(0u, *set_).ok());
+        assert(pass.value()->dispatch((width + 7u) / 8u, (height + 7u) / 8u, 1u).ok()
+            && pass.value()->end().ok());
     }
 
 private:
@@ -149,99 +151,107 @@ bool verify(arp::rhi::GpuDevice& device, unsigned domain, bool shaderReader)
     const TextureSubresourceRange range{0u, 1u, 0u, 1u, TextureAspect::Color};
     {
         AtlasProgram fill(device, true);
-        auto view = device.createTextureView(*texture,
-            {"AtlasFill",
-                TextureFormat::Rgba16Float,
-                TextureUsage::Storage,
-                TextureViewDimension::Texture2D,
-                0u,
-                1u,
-                0u,
-                1u,
-                TextureAspect::Color});
+        auto view = device
+                        .createTextureView(*texture,
+                            {"AtlasFill",
+                                TextureFormat::Rgba16Float,
+                                TextureUsage::Storage,
+                                TextureViewDimension::Texture2D,
+                                0u,
+                                1u,
+                                0u,
+                                1u,
+                                TextureAspect::Color})
+                        .takeValue();
         assert(view);
         fill.bind(*view);
-        auto initialize = device.createCommandEncoder({"AtlasInitialize"});
+        auto initialize = device.createCommandEncoder({"AtlasInitialize"}).takeValue();
         assert(initialize
             && initialize->transition(*texture, range, texture->state(), ResourceState::ShaderWrite)
-                .success);
+                .ok());
         fill.record(*initialize, extent.width, extent.height);
         assert(initialize
                 ->transition(*texture,
                     range,
                     ResourceState::ShaderWrite,
                     shaderReader ? ResourceState::ShaderRead : ResourceState::CopySrc)
-                .success);
+                .ok());
         auto commands = initialize->finish();
-        auto done = device.createFence();
-        assert(device.queue().submit(*commands, done.get()).hasAcceptedWork());
+        auto done = device.createFence().takeValue();
+        assert(device.queue().submit(*commands.value(), done.get()).accepted());
         done->wait();
     }
     const auto readbackBytes =
         shaderReader ? extent.width * extent.height * sizeof(float) * 4u : input.size();
-    auto readback = device.createBuffer({"AtlasRetirementReadback",
-        readbackBytes,
-        ResourceUsage::CopyDst,
-        MemoryUsage::GpuToCpu,
-        ResourceState::CopyDst});
-    auto encoder = device.createCommandEncoder({"AtlasOldReader"});
+    auto readback = device
+                        .createBuffer({"AtlasRetirementReadback",
+                            readbackBytes,
+                            ResourceUsage::CopyDst,
+                            MemoryUsage::GpuToCpu,
+                            ResourceState::CopyDst})
+                        .takeValue();
+    auto encoder = device.createCommandEncoder({"AtlasOldReader"}).takeValue();
     assert(readback && encoder);
     core::UniquePtr<AtlasProgram> consumer;
     core::UniquePtr<GpuTextureView> sampled;
     core::UniquePtr<GpuBuffer> values;
     if (shaderReader) {
         consumer = core::makeUnique<AtlasProgram>(device, false);
-        sampled = device.createTextureView(*texture,
-            {"AtlasSampled",
-                TextureFormat::Rgba16Float,
-                TextureUsage::Sampled,
-                TextureViewDimension::Texture2D,
-                0u,
-                1u,
-                0u,
-                1u,
-                TextureAspect::Color});
-        values = device.createBuffer({"AtlasValues",
-            readbackBytes,
-            ResourceUsage::StorageBuffer | ResourceUsage::CopySrc,
-            MemoryUsage::GpuOnly,
-            ResourceState::Undefined});
+        sampled = device
+                      .createTextureView(*texture,
+                          {"AtlasSampled",
+                              TextureFormat::Rgba16Float,
+                              TextureUsage::Sampled,
+                              TextureViewDimension::Texture2D,
+                              0u,
+                              1u,
+                              0u,
+                              1u,
+                              TextureAspect::Color})
+                      .takeValue();
+        values = device
+                     .createBuffer({"AtlasValues",
+                         readbackBytes,
+                         ResourceUsage::StorageBuffer | ResourceUsage::CopySrc,
+                         MemoryUsage::GpuOnly,
+                         ResourceState::Undefined})
+                     .takeValue();
         assert(sampled && values);
         consumer->bind(*sampled, values.get());
         assert(encoder->transition(*values, ResourceState::Undefined, ResourceState::ShaderWrite)
-                .success);
+                .ok());
         consumer->record(*encoder, extent.width, extent.height);
-        assert(encoder->transition(*values, ResourceState::ShaderWrite, ResourceState::CopySrc)
-                .success);
+        assert(
+            encoder->transition(*values, ResourceState::ShaderWrite, ResourceState::CopySrc).ok());
         auto copy = encoder->beginTransferPass({"AtlasValuesReadback"});
         assert(copy
-            && copy->copyBufferToBuffer({values->id(), readback->id(), 0u, 0u, readbackBytes})
-                .success);
-        assert(copy->end().success);
+            && copy.value()
+                ->copyBufferToBuffer({values->id(), readback->id(), 0u, 0u, readbackBytes})
+                .ok());
+        assert(copy.value()->end().ok());
     } else {
         auto copy = encoder->beginTransferPass({"AtlasOldReader"});
         assert(copy
-            && copy
+            && copy.value()
                 ->copyTextureToBuffer(
                     {texture->id(), readback->id(), range, 0u, pitch, extent.height, extent})
-                .success
-            && copy->end().success);
+                .ok()
+            && copy.value()->end().ok());
     }
     auto commands = encoder->finish();
-    auto gate = device.createTimelineSemaphore(0u);
-    auto owner = core::makeShared<core::UniquePtr<GpuFence>>(device.createFence());
-    std::shared_ptr<GpuFence> completed(owner, owner->get());
+    auto gate = device.createTimelineSemaphore(0u).takeValue();
+    std::shared_ptr<const GpuCompletion> completed;
     renderer::DdgiPushConstants pc{};
     for (unsigned axis = 0; axis < 3; ++axis)
         pc.probeGridSpacingStrength[axis] = 1;
     pc.updateParams[0] = 2;
     assert(ddgi.prepareProbeUpdateSchedule(pc, 1u).success);
     const auto originalToken = ddgi.preparedHistoryToken();
-    assert(device.queue()
-            .submit(*commands, gate.get(), 1u, nullptr, 0u, completed.get())
-            .hasAcceptedWork());
+    assert(tests::submitWithCompletion(
+        device.queue(), *commands.value(), gate.get(), 1u, nullptr, 0u, completed)
+            .accepted());
     assert(ddgi.acceptPreparedInput(originalToken, completed));
-    const bool pending = !completed->isSignaled();
+    const bool pending = !completed->completed();
     ddgi.destroy();
     consumer.reset();
     sampled.reset();
@@ -266,9 +276,9 @@ bool verify(arp::rhi::GpuDevice& device, unsigned domain, bool shaderReader)
     const bool fresh = replacement->id() != originalId && !ddgi.hasValidGiHistory()
         && !ddgi.isPreparedInput(originalToken);
     const auto coexistingBytes = device.memoryStats().allocatedBytes;
-    const bool pendingAfterRecreate = !completed->isSignaled();
+    const bool pendingAfterRecreate = !completed->completed();
     gate->signal(1u);
-    completed->wait();
+    assert(completed->wait().ok());
     core::pmr::Vector<std::byte> actual(readbackBytes);
     core::pmr::String diagnostic;
     assert(rhi_metal::readMetalRhiNativeBuffer(rhi_metal::metalRhiNativePayloadFor(*readback),
@@ -329,7 +339,7 @@ bool verifyRebinding(GpuDevice& device, unsigned domain, unsigned firstSlot)
     std::array<std::weak_ptr<GpuTexture>, 2> lifetimes;
     std::array<core::UniquePtr<GpuTextureView>, 2> views;
     std::array<core::UniquePtr<GpuBuffer>, 2> outputs, readbacks;
-    std::array<std::shared_ptr<GpuFence>, 2> completions;
+    std::array<std::shared_ptr<const GpuCompletion>, 2> completions;
     std::array<core::UniquePtr<CommandBuffer>, 2> commands;
     auto consumer = core::makeUnique<AtlasProgram>(device, false);
     unsigned width = 0u, height = 0u;
@@ -344,85 +354,92 @@ bool verifyRebinding(GpuDevice& device, unsigned domain, unsigned firstSlot)
         height = texture.desc().extent.height;
         {
             AtlasProgram fill(device, true, version == 1u);
-            auto view = device.createTextureView(texture,
-                {"AtlasVersionFill",
-                    TextureFormat::Rgba16Float,
-                    TextureUsage::Storage,
-                    TextureViewDimension::Texture2D,
-                    0u,
-                    1u,
-                    0u,
-                    1u,
-                    TextureAspect::Color});
+            auto view = device
+                            .createTextureView(texture,
+                                {"AtlasVersionFill",
+                                    TextureFormat::Rgba16Float,
+                                    TextureUsage::Storage,
+                                    TextureViewDimension::Texture2D,
+                                    0u,
+                                    1u,
+                                    0u,
+                                    1u,
+                                    TextureAspect::Color})
+                            .takeValue();
             assert(view);
             fill.bind(*view);
-            auto encoder = device.createCommandEncoder({"AtlasVersionFill"});
+            auto encoder = device.createCommandEncoder({"AtlasVersionFill"}).takeValue();
             assert(encoder
                 && encoder->transition(texture, range, texture.state(), ResourceState::ShaderWrite)
-                    .success);
+                    .ok());
             fill.record(*encoder, width, height);
             assert(encoder
                     ->transition(
                         texture, range, ResourceState::ShaderWrite, ResourceState::ShaderRead)
-                    .success);
+                    .ok());
             auto initialize = encoder->finish();
-            auto done = device.createFence();
+            auto done = device.createFence().takeValue();
             assert(initialize && done
-                && device.queue().submit(*initialize, done.get()).hasAcceptedWork());
+                && device.queue().submit(*initialize.value(), done.get()).accepted());
             done->wait();
         }
         const auto bytes = width * height * sizeof(float) * 4u;
-        views[version] = device.createTextureView(texture,
-            {"AtlasVersionRead",
-                TextureFormat::Rgba16Float,
-                TextureUsage::Sampled,
-                TextureViewDimension::Texture2D,
-                0u,
-                1u,
-                0u,
-                1u,
-                TextureAspect::Color});
-        outputs[version] = device.createBuffer({"AtlasVersionValues",
-            bytes,
-            ResourceUsage::StorageBuffer | ResourceUsage::CopySrc,
-            MemoryUsage::GpuOnly,
-            ResourceState::Undefined});
-        readbacks[version] = device.createBuffer({"AtlasVersionReadback",
-            bytes,
-            ResourceUsage::CopyDst,
-            MemoryUsage::GpuToCpu,
-            ResourceState::CopyDst});
-        auto owner = core::makeShared<core::UniquePtr<GpuFence>>(device.createFence());
-        completions[version] = std::shared_ptr<GpuFence>(owner, owner->get());
-        assert(views[version] && outputs[version] && readbacks[version] && completions[version]);
+        views[version] = device
+                             .createTextureView(texture,
+                                 {"AtlasVersionRead",
+                                     TextureFormat::Rgba16Float,
+                                     TextureUsage::Sampled,
+                                     TextureViewDimension::Texture2D,
+                                     0u,
+                                     1u,
+                                     0u,
+                                     1u,
+                                     TextureAspect::Color})
+                             .takeValue();
+        outputs[version] = device
+                               .createBuffer({"AtlasVersionValues",
+                                   bytes,
+                                   ResourceUsage::StorageBuffer | ResourceUsage::CopySrc,
+                                   MemoryUsage::GpuOnly,
+                                   ResourceState::Undefined})
+                               .takeValue();
+        readbacks[version] = device
+                                 .createBuffer({"AtlasVersionReadback",
+                                     bytes,
+                                     ResourceUsage::CopyDst,
+                                     MemoryUsage::GpuToCpu,
+                                     ResourceState::CopyDst})
+                                 .takeValue();
+
+        assert(views[version] && outputs[version] && readbacks[version]);
     }
-    auto gate = device.createTimelineSemaphore(0u);
+    auto gate = device.createTimelineSemaphore(0u).takeValue();
     assert(gate);
     for (unsigned version = 0; version < 2u; ++version) {
         const unsigned slot = version == 0u ? firstSlot : 1u - firstSlot;
         // The exact same descriptor set is rewritten after A is accepted.
         // Both the sampled view and output buffer must be snapshotted per dispatch.
         consumer->bind(*views[version], outputs[version].get());
-        auto encoder = device.createCommandEncoder({"AtlasVersionRead"});
+        auto encoder = device.createCommandEncoder({"AtlasVersionRead"}).takeValue();
         assert(encoder
             && encoder
                 ->transition(
                     *outputs[version], ResourceState::Undefined, ResourceState::ShaderWrite)
-                .success);
+                .ok());
         consumer->record(*encoder, width, height);
         assert(encoder
                 ->transition(*outputs[version], ResourceState::ShaderWrite, ResourceState::CopySrc)
-                .success);
+                .ok());
         auto transfer = encoder->beginTransferPass({"AtlasVersionReadback"});
         assert(transfer
-            && transfer
+            && transfer.value()
                 ->copyBufferToBuffer({outputs[version]->id(),
                     readbacks[version]->id(),
                     0u,
                     0u,
                     readbacks[version]->desc().sizeBytes})
-                .success
-            && transfer->end().success);
+                .ok()
+            && transfer.value()->end().ok());
         commands[version] = encoder->finish();
         renderer::DdgiPushConstants pc{};
         for (unsigned axis = 0; axis < 3u; ++axis)
@@ -430,17 +447,17 @@ bool verifyRebinding(GpuDevice& device, unsigned domain, unsigned firstSlot)
         pc.updateParams[0] = 2.f;
         pc.scrollOffsetFrame[3] = static_cast<float>(slot);
         assert(ddgi.prepareProbeUpdateSchedule(pc, 1u).success);
-        assert(device.queue()
-                .submit(*commands[version],
-                    gate.get(),
-                    version + 1u,
-                    nullptr,
-                    0u,
-                    completions[version].get())
-                .hasAcceptedWork());
+        assert(tests::submitWithCompletion(device.queue(),
+            *commands[version],
+            gate.get(),
+            version + 1u,
+            nullptr,
+            0u,
+            completions[version])
+                .accepted());
         assert(ddgi.acceptPreparedInput(ddgi.preparedHistoryToken(), completions[version]));
     }
-    const bool bothPending = !completions[0]->isSignaled() && !completions[1]->isSignaled();
+    const bool bothPending = !completions[0]->completed() && !completions[1]->completed();
     ddgi.destroy();
     consumer.reset();
     views = {};
@@ -450,9 +467,9 @@ bool verifyRebinding(GpuDevice& device, unsigned domain, unsigned firstSlot)
     bool contents = true, secondHeld = false;
     for (unsigned version = 0; version < 2u; ++version) {
         gate->signal(version + 1u);
-        completions[version]->wait();
+        assert(completions[version]->wait().ok());
         if (version == 0u)
-            secondHeld = !completions[1]->isSignaled();
+            secondHeld = !completions[1]->completed();
         core::pmr::Vector<std::array<float, 4>> actual(width * height);
         core::pmr::String diagnostic;
         const auto bytes = readbacks[version]->desc().sizeBytes;
@@ -492,7 +509,7 @@ int main()
     desc.memoryBudgetBytes = 64u * 1024u * 1024u;
     desc.uploadStagingPageSizeBytes = 128u * 1024u;
     desc.uploadStagingMaxPageCount = 8u;
-    auto device = rhi_metal::createMetalRhiDevice(desc);
+    auto device = rhi_metal::createMetalRhiDevice(desc).takeValue();
     assert(device);
     bool correct = true;
     for (bool shaderReader : {false, true})

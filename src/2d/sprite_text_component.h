@@ -1,8 +1,8 @@
 #pragma once
 #include "2d/components.h"
 #include "2d/sprite_resources.h"
+#include "2d/sprite_text_layout.h"
 #include "core/concurrency/callback.h"
-#include "renderer/ui/sprite_text_layout.h"
 
 #include <cmath>
 
@@ -29,8 +29,8 @@ ACLASS(Ownership = Engine, Lifecycle = Explicit)
 
 class SpriteTextComponent final : public scene::Component {
 public:
-    SpriteTextComponent(core::SharedPtr<const core::pmr::Vector<renderer::ui::SpriteGlyph>> font,
-        std::uint32_t capacity)
+    SpriteTextComponent(
+        core::SharedPtr<const core::pmr::Vector<scene2d::SpriteGlyph>> font, std::uint32_t capacity)
         : font_(std::move(font)), layout_(capacity)
     {}
 
@@ -66,7 +66,7 @@ public:
         auto* activeManager = activeResourceManager();
         invalidateChangedOwner(activeManager);
         resource::ResourceHandle<SpriteFontResource> candidateFont;
-        renderer::ui::SpriteTextLayout candidateLayout(1u);
+        scene2d::SpriteTextLayout candidateLayout(1u);
         if (!properties.fontResourceId.empty() && activeManager) {
             candidateFont = activeManager->find<SpriteFontResource>(properties.fontResourceId);
             if (!candidateFont.ready()
@@ -98,7 +98,7 @@ public:
         if (!activeManager || fontResourceId_.empty())
             return;
         auto candidateFont = activeManager->find<SpriteFontResource>(fontResourceId_);
-        renderer::ui::SpriteTextLayout candidateLayout(1u);
+        scene2d::SpriteTextLayout candidateLayout(1u);
         if (candidateFont.ready()
             && candidateLayout.setCapacity(candidateFont.get()->maxTextBytes())
             && candidateLayout.prepare(text_, candidateFont.get()->resolvedGlyphs())) {
@@ -172,8 +172,8 @@ private:
             && fontResource_.id() == fontResourceId_;
     }
 
-    core::SharedPtr<const core::pmr::Vector<renderer::ui::SpriteGlyph>> font_;
-    renderer::ui::SpriteTextLayout layout_;
+    core::SharedPtr<const core::pmr::Vector<scene2d::SpriteGlyph>> font_;
+    scene2d::SpriteTextLayout layout_;
     core::pmr::String text_;
     core::pmr::String fontResourceId_;
     core::Vec4 color_{1, 1, 1, 1};

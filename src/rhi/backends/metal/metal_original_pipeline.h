@@ -1,7 +1,7 @@
 #pragma once
-#include "rhi/frontend/pipeline_graphics_input.h"
-#include "rhi/frontend/pipeline_single_entry_input.h"
-#include "rhi/frontend/pipeline_synchronous_creation_validation.h"
+#include "rhi/frontend/pipeline/pipeline_graphics_input.h"
+#include "rhi/frontend/pipeline/pipeline_single_entry_input.h"
+#include "rhi/frontend/pipeline/pipeline_synchronous_creation_validation.h"
 #include "rhi/semantics/native_backend_capabilities.h"
 
 namespace arp::rhi_metal {

@@ -6,10 +6,12 @@
 #include "game.h"
 #include "native_shader_source_task.h"
 #include "renderer/renderer_common.h"
+#include "rhi/gpu_completion.h"
 #include "scene_content.h"
 
 #include <array>
 #include <cstdint>
+#include <memory>
 
 namespace arp::build_a_queen {
 
@@ -67,27 +69,11 @@ private:
         core::pmr::Vector<Vertex> targetAppearanceVertices;
         std::array<core::UniquePtr<rhi::GpuBuffer>, 3> skinningPalettes;
         std::array<core::UniquePtr<rhi::DescriptorSet>, 3> skinningSets;
-        core::UniquePtr<rhi::GpuTimelineSemaphore> completion;
+        std::shared_ptr<const rhi::GpuCompletion> completion;
         core::UniquePtr<rhi::CommandBuffer> commands;
-        std::uint64_t submittedValue = 0;
         bool pending = false;
     };
 
-    bool drawAnimatedCharacter(rhi::RenderPassEncoder& pass,
-        AnimatedCharacter& character,
-        std::size_t characterIndex,
-        std::size_t paletteIndex,
-        float x,
-        float z,
-        float scaleMultiplier,
-        float yawRadians,
-        const char* clip,
-        float timeSeconds,
-        const core::Mat4& viewProjection,
-        const core::Mat4& lightViewProjection,
-        bool shadowPass,
-        FrameSlot& slot,
-        rhi::GpuBuffer* appearanceBuffer = nullptr);
     rhi::GpuDevice& device_;
     rhi::TextureFormat colorFormat_ = rhi::TextureFormat::Unknown;
     rhi::Extent2D extent_{};

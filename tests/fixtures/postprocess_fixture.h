@@ -108,12 +108,6 @@ PostProcessFixtureResult runPostFeatureFixture(rhi::GpuDevice& device,
     const renderer::ShaderPackagePreparationDesc* preparation,
     FixtureReadbackPolicy policy);
 
-// Exercises the production SSR trace/composite shader pair with a synthetic
-// depth plane and known color pattern.  The hit metric is derived from the
-// reflection attachment readback, never from a CPU replay of the algorithm.
-PostProcessFixtureResult runSsrFeatureFixture(rhi::Extent2D extent);
-PostProcessFixtureResult runSsrFeatureFixture(rhi::GpuDevice& device, rhi::Extent2D extent);
-
 // Uses the engine-owned DDGI renderer with a minimal probe grid and one
 // synthetic triangle. It validates creation, persistent ping-pong resources,
 // and the production BVH upload contract without requiring WoCC assets.

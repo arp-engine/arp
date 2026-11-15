@@ -2,7 +2,7 @@
 
 #include "rhi/backends/metal/metal_graphics_preparation.h"
 #include "rhi/backends/metal/metal_original_command_custody.h"
-#include "rhi/frontend/command_render_pass_preparation.h"
+#include "rhi/frontend/command/command_render_pass_preparation.h"
 
 #include <thread>
 
@@ -14,6 +14,7 @@ class MetalRhiNativeCommandPayload;
 class MetalOriginalOrdinaryCommand final : public core::QuotaBoundSharedObjectIdentity,
                                            public MetalOriginalCommandCustody {
     friend class MetalRhiNativeCommandPayload;
+    friend class MetalRhiCompletionState;
     using Program = rhi::OriginalCommandStreamProgram;
     using K = rhi::CommandUsageKind;
     using Frozen = rhi::OriginalComputeDispatchRecordingAdmission::Frozen;

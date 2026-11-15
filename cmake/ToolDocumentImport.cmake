@@ -9,7 +9,7 @@ if(NOT EMSCRIPTEN)
     add_library(arp_tool_ui_document_compiler STATIC tools/asset_importer/ui_document_compiler.cpp)
     target_include_directories(arp_tool_ui_document_compiler PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_compile_definitions(arp_tool_ui_document_compiler PRIVATE ARP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
-    target_link_libraries(arp_tool_ui_document_compiler PUBLIC arp_ui_runtime arp_gui arp_assets arp_scriptvm_host_plugin_runtime)
+    target_link_libraries(arp_tool_ui_document_compiler PUBLIC arp_ui_runtime arp_gui arp_assets arp_script_host_plugin_runtime)
     if(ARP_SCRIPT_AOT_ONLY_RELEASE)
         target_link_libraries(arp_asset_importer PRIVATE arp_tool_document_import)
     elseif(MINGW)
@@ -73,8 +73,8 @@ if(NOT EMSCRIPTEN)
         target_compile_options(arp_tool_ui_document_vulkan_smoke PRIVATE -UNDEBUG)
         target_link_libraries(arp_tool_ui_document_vulkan_smoke PRIVATE arp_cold_tool_files
             arp_platform arp_renderer arp_render_graph arp_rhi arp_rhi_semantics
-            "$<LINK_GROUP:RESCAN,arp_gui,arp_ui_runtime,arp_resource>" arp_scriptvm_runtime
-            arp_scriptvm_ir arp_scriptvm_frontend arp_scriptvm_interpreter arp_scriptvm_aot_tooling)
+            "$<LINK_GROUP:RESCAN,arp_gui,arp_ui_runtime,arp_resource,arp_ui_render_resources,arp_sprite_resources>" arp_script_runtime
+            arp_script_ir arp_script_frontend arp_script_interpreter arp_script_aot_tooling)
         arp_add_mingw_static_runtime(arp_tool_ui_document_vulkan_smoke)
         add_dependencies(arp_tool_ui_document_vulkan_smoke arp_compile_shaders)
         add_test(NAME arp_tool_ui_document_vulkan_smoke COMMAND "${CMAKE_COMMAND}" -E env

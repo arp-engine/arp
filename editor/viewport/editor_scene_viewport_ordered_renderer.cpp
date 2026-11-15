@@ -9,7 +9,7 @@
 #include "editor/viewport/editor_scene_viewport_sprite_projection.h"
 #include "editor/viewport/editor_scene_viewport_sprite_renderer.h"
 #include "editor/workspace/editor_shell.h"
-#include "rhi/frontend/descriptor_set_validation.h"
+#include "rhi/frontend/descriptor/descriptor_set_validation.h"
 
 namespace arp::editor {
 
@@ -68,17 +68,21 @@ void EditorSceneViewportOrderedRenderer::create(rhi::GpuDevice& device,
     if (pipeline_ || !pipeline || !pbr || !execution
         || reflection.sourceSha256 != pbr->shaderReflection().sourceSha256)
         throw core::DiagnosticError("EDITOR-ORDERED-VIEWPORT-PIPELINE");
-    auto corners = core::shareUnique(device.createBuffer({"EditorEnvironmentCorners",
+    auto bufferCreation0 = device.createBuffer({"EditorEnvironmentCorners",
         sizeof(core::QuadTriangleTopology::corners),
         rhi::ResourceUsage::VertexBuffer | rhi::ResourceUsage::CopyDst,
         rhi::MemoryUsage::CpuToGpu,
-        rhi::ResourceState::ShaderRead}));
+        rhi::ResourceState::ShaderRead});
+    auto corners =
+        core::shareUnique((bufferCreation0 ? std::move(bufferCreation0).takeValue()
+                                           : decltype(std::move(bufferCreation0).takeValue()){}));
     if (!corners)
         throw core::DiagnosticError("EDITOR-ORDERED-VIEWPORT-CORNERS");
-    core::requireSuccessfulResult(device.writeBuffer(*corners,
-                                      core::QuadTriangleTopology::corners.data(),
-                                      sizeof(core::QuadTriangleTopology::corners)),
-        "EDITOR-ORDERED-VIEWPORT-CORNERS-UPLOAD");
+    device
+        .writeBuffer(*corners,
+            core::QuadTriangleTopology::corners.data(),
+            sizeof(core::QuadTriangleTopology::corners))
+        .requireSuccess();
     pipeline_ = std::move(pipeline);
     pbr_ = std::move(pbr);
     sprite_ = std::move(sprite);
@@ -176,11 +180,17 @@ void EditorSceneViewportOrderedRenderer::prepareGeometry(
                 : nullptr;
             if (!layout)
                 throw core::DiagnosticError("EDITOR-ORDERED-VIEWPORT-MATERIAL-LAYOUT");
-            candidate->arena = device_->createDescriptorArena({"EditorOrderedMaterial", 1, 6});
+            auto objectCreation0 = device_->createDescriptorArena({"EditorOrderedMaterial", 1, 6});
+            candidate->arena =
+                (objectCreation0 ? std::move(objectCreation0).takeValue()
+                                 : decltype(std::move(objectCreation0).takeValue()){});
             if (!candidate->arena)
                 throw core::DiagnosticError("EDITOR-ORDERED-VIEWPORT-MATERIAL-ARENA");
-            candidate->set =
+            auto descriptorCreation0 =
                 candidate->arena->allocateDescriptorSet({"EditorOrderedMaterial", *layout});
+            candidate->set =
+                (descriptorCreation0 ? std::move(descriptorCreation0).takeValue()
+                                     : decltype(std::move(descriptorCreation0).takeValue()){});
             if (!candidate->set)
                 throw core::DiagnosticError("EDITOR-ORDERED-VIEWPORT-MATERIAL-SET");
             for (const auto& write : writes.writes)
@@ -287,38 +297,35 @@ void EditorSceneViewportOrderedRenderer::addGeometryPass(render_graph::FrameGrap
                 rhi::ResourceState::ShaderRead);
         }
     }
-    pass.executeRenderPass([state = geometry_, pipeline = pbr_, extent](
-                               render_graph::RenderPassContext& context) {
-        auto& encoder = context.renderPass();
-        core::requireSuccessfulResult(
-            encoder.setPipeline(*pipeline), "EDITOR-ORDERED-PBR-PIPELINE");
-        core::requireSuccessfulResult(
-            encoder.setViewport({0, 0, float(extent.width), float(extent.height), 0, 1}),
-            "EDITOR-ORDERED-PBR-VIEWPORT");
-        core::requireSuccessfulResult(
-            encoder.setScissor({0, 0, extent.width, extent.height}), "EDITOR-ORDERED-PBR-SCISSOR");
-        for (const auto& draw : state->draws) {
-            core::requireSuccessfulResult(encoder.bindVertexBuffer(0, draw.mesh->vertexBuffer()),
-                "EDITOR-ORDERED-PBR-VERTEX");
-            core::requireSuccessfulResult(
-                encoder.bindIndexBuffer(draw.mesh->indexBuffer(), rhi::IndexFormat::Uint32),
-                "EDITOR-ORDERED-PBR-INDEX");
-            core::requireSuccessfulResult(
-                encoder.bindDescriptorSet(draw.material->setIndex, *draw.material->set),
-                "EDITOR-ORDERED-PBR-MATERIAL");
-            for (const auto& submesh : draw.mesh->submeshes()) {
-                core::requireSuccessfulResult(
-                    encoder.pushConstants(rhi::ShaderStage::Vertex | rhi::ShaderStage::Fragment,
-                        0,
-                        sizeof(draw.push),
-                        &draw.push),
-                    "EDITOR-ORDERED-PBR-PUSH");
-                core::requireSuccessfulResult(
-                    encoder.drawIndexed(submesh.indexCount, 1, submesh.firstIndex, 0, 0),
-                    "EDITOR-ORDERED-PBR-DRAW");
+    pass.executeRenderPass(
+        [state = geometry_, pipeline = pbr_, extent](render_graph::RenderPassContext& context) {
+            auto& encoder = context.renderPass();
+            (encoder.setPipeline(*pipeline)).status().requireSuccess();
+            (encoder.setViewport({0, 0, float(extent.width), float(extent.height), 0, 1}))
+                .status()
+                .requireSuccess();
+            (encoder.setScissor({0, 0, extent.width, extent.height})).status().requireSuccess();
+            for (const auto& draw : state->draws) {
+                (encoder.bindVertexBuffer(0, draw.mesh->vertexBuffer())).status().requireSuccess();
+                (encoder.bindIndexBuffer(draw.mesh->indexBuffer(), rhi::IndexFormat::Uint32))
+                    .status()
+                    .requireSuccess();
+                (encoder.bindDescriptorSet(draw.material->setIndex, *draw.material->set))
+                    .status()
+                    .requireSuccess();
+                for (const auto& submesh : draw.mesh->submeshes()) {
+                    (encoder.pushConstants(rhi::ShaderStage::Vertex | rhi::ShaderStage::Fragment,
+                         0,
+                         sizeof(draw.push),
+                         &draw.push))
+                        .status()
+                        .requireSuccess();
+                    (encoder.drawIndexed(submesh.indexCount, 1, submesh.firstIndex, 0, 0))
+                        .status()
+                        .requireSuccess();
+                }
             }
-        }
-    });
+        });
 }
 
 void EditorSceneViewportOrderedRenderer::resize(rhi::GpuDevice& device,
@@ -332,18 +339,24 @@ void EditorSceneViewportOrderedRenderer::resize(rhi::GpuDevice& device,
         && color_->desc().extent.height == extent.height)
         return;
     const auto profile = EditorSceneViewportSurfaceProfile::baseline();
-    auto color = core::shareUnique(device.createTexture({"EditorOrderedViewportColor",
+    auto textureCreation0 = device.createTexture({"EditorOrderedViewportColor",
         {extent.width, extent.height, 1},
         profile.color,
         rhi::TextureUsage::RenderAttachment | rhi::TextureUsage::Sampled,
         rhi::MemoryUsage::GpuOnly,
-        rhi::ResourceState::Undefined}));
-    auto depth = core::shareUnique(device.createTexture({"EditorOrderedViewportDepth",
+        rhi::ResourceState::Undefined});
+    auto color =
+        core::shareUnique((textureCreation0 ? std::move(textureCreation0).takeValue()
+                                            : decltype(std::move(textureCreation0).takeValue()){}));
+    auto textureCreation1 = device.createTexture({"EditorOrderedViewportDepth",
         {extent.width, extent.height, 1},
         profile.depth,
         rhi::TextureUsage::RenderAttachment,
         rhi::MemoryUsage::GpuOnly,
-        rhi::ResourceState::Undefined}));
+        rhi::ResourceState::Undefined});
+    auto depth =
+        core::shareUnique((textureCreation1 ? std::move(textureCreation1).takeValue()
+                                            : decltype(std::move(textureCreation1).takeValue()){}));
     if (!color || !depth)
         throw core::DiagnosticError("EDITOR-ORDERED-VIEWPORT-TARGETS");
     if (color_)
@@ -403,21 +416,18 @@ void EditorSceneViewportOrderedRenderer::addPasses(render_graph::FrameGraph& gra
         pass.executeRenderPass([pipeline = pipeline_, vertices = corners_, push, extent](
                                    render_graph::RenderPassContext& context) {
             auto& encoder = context.renderPass();
-            core::requireSuccessfulResult(
-                encoder.setPipeline(*pipeline), "EDITOR-ORDERED-ENV-PIPELINE");
-            core::requireSuccessfulResult(
-                encoder.bindVertexBuffer(0, *vertices), "EDITOR-ORDERED-ENV-VERTICES");
-            core::requireSuccessfulResult(
-                encoder.setViewport({0, 0, float(extent.width), float(extent.height), 0, 1}),
-                "EDITOR-ORDERED-ENV-VIEWPORT");
-            core::requireSuccessfulResult(encoder.setScissor({0, 0, extent.width, extent.height}),
-                "EDITOR-ORDERED-ENV-SCISSOR");
-            core::requireSuccessfulResult(
-                encoder.pushConstants(rhi::ShaderStage::Fragment, 0, sizeof(push), &push),
-                "EDITOR-ORDERED-ENV-PUSH");
-            core::requireSuccessfulResult(
-                encoder.draw(core::QuadTriangleTopology::vertexCount, 1, 0, 0),
-                "EDITOR-ORDERED-ENV-DRAW");
+            (encoder.setPipeline(*pipeline)).status().requireSuccess();
+            (encoder.bindVertexBuffer(0, *vertices)).status().requireSuccess();
+            (encoder.setViewport({0, 0, float(extent.width), float(extent.height), 0, 1}))
+                .status()
+                .requireSuccess();
+            (encoder.setScissor({0, 0, extent.width, extent.height})).status().requireSuccess();
+            (encoder.pushConstants(rhi::ShaderStage::Fragment, 0, sizeof(push), &push))
+                .status()
+                .requireSuccess();
+            (encoder.draw(core::QuadTriangleTopology::vertexCount, 1, 0, 0))
+                .status()
+                .requireSuccess();
         });
     }
 }

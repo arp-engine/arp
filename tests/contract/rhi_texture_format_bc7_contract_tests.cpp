@@ -122,7 +122,7 @@ int main()
         desc.arrayLayerCount = 1u;
         desc.cubeCompatible = false;
 
-        auto texture = device->createTexture(desc);
+        auto texture = device->createTexture(desc).takeValue();
         assert(texture);
         assert(texture->id().isValid());
         assert(texture->desc().format == TextureFormat::Bc7Unorm);
@@ -137,7 +137,7 @@ int main()
         TextureDesc srgbDesc = desc;
         srgbDesc.label = "WoccBc7TestSrgb";
         srgbDesc.format = TextureFormat::Bc7UnormSrgb;
-        auto srgbTex = device->createTexture(srgbDesc);
+        auto srgbTex = device->createTexture(srgbDesc).takeValue();
         assert(srgbTex);
         assert(srgbTex->desc().format == TextureFormat::Bc7UnormSrgb);
         assert(srgbTex->allocation().estimatedSizeBytes == expectedBaseLevel);
@@ -161,7 +161,7 @@ int main()
             4u; // partial chain (64,32,16,8) -- full chain not required for view test
         desc.arrayLayerCount = 1u;
 
-        auto texture = device->createTexture(desc);
+        auto texture = device->createTexture(desc).takeValue();
         assert(texture);
 
         TextureViewDesc viewDesc;
@@ -173,7 +173,7 @@ int main()
         viewDesc.baseArrayLayer = 0;
         viewDesc.arrayLayerCount = 1;
         viewDesc.aspect = TextureAspect::Color;
-        auto view = device->createTextureView(*texture, viewDesc);
+        auto view = device->createTextureView(*texture, viewDesc).takeValue();
         assert(view);
         assert(view->id().isValid());
         std::printf("[ok] Facet 5: TextureView on BC7 texture succeeds\n");

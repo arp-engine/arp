@@ -1,4 +1,4 @@
-#include "scriptvm/plugin/plugin_host_text_reader.h"
+#include "script/plugin/plugin_host_text_reader.h"
 #include "tests/fixtures/unified_io_fixture.h"
 
 #include <algorithm>
@@ -8,7 +8,7 @@
 namespace {
 
 using namespace arp;
-using namespace scriptvm;
+using namespace script;
 
 void contract()
 {

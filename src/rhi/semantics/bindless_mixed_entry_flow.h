@@ -1,5 +1,5 @@
 #pragma once
-#include "rhi/gpu_bindless.h"
+#include "rhi/frontend/model/bindless_types.h"
 
 namespace arp::rhi::semantics {
 // Entry-flow validation consumes authentic Root metadata. It never lowers a
@@ -14,6 +14,12 @@ public:
 
     static constexpr Decision lowering(Backend backend, std::uint32_t version) noexcept
     {
+        if (backend == Backend::WebGPU) {
+            Decision unavailable{};
+            unavailable.diagnostic = "RHI-WEBGPU-BINDLESS-UNSUPPORTED";
+            return unavailable;
+        }
+
         if (version != 1u)
             return {false, false, false, false, "RHI-BINDLESS-MIXED-ENTRY-FLOW-VERSION"};
         switch (backend) {
@@ -23,10 +29,10 @@ public:
             return {true, false, false, false, nullptr};
         case Backend::Metal:
             return {true, false, false, false, nullptr};
-        case Backend::WebGPU:
-            return {true, false, false, false, nullptr};
         case Backend::WebGL:
             return {false, false, false, false, "RHI-BINDLESS-MIXED-ENTRY-FLOW-WEBGL-UNAVAILABLE"};
+        case Backend::WebGPU:
+            break;
         }
         return {};
     }

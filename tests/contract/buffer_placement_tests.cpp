@@ -1,6 +1,6 @@
+#include "../fixtures/null_hidden_frame_fixture.h"
 #include "rhi/backends/null/null_backend.h"
-#include "rhi/backends/null/null_hidden_frame_smoke.h"
-#include "rhi/frontend/buffer_placement.h"
+#include "rhi/frontend/memory/buffer_placement.h"
 #if defined(ARP_PLACEMENT_TEST_METAL)
 #include "rhi/backends/metal/metal_backend_objects.h"
 #endif
@@ -13,16 +13,6 @@
 #include <cstring>
 
 using namespace arp::rhi;
-
-namespace {
-const char* observedDiagnostic = nullptr;
-
-void observe(RhiSeverity severity, const char* diagnostic, void*)
-{
-    assert(severity == RhiSeverity::Error);
-    observedDiagnostic = diagnostic;
-}
-} // namespace
 
 int main(int argc, char** argv)
 {
@@ -68,17 +58,46 @@ int main(int argc, char** argv)
     assert(!std::strcmp(
         Contract::validate(desc, Backend::Vulkan, false), "RHI-HOST-DEVICE-BUFFER-CAPABILITY"));
     assert(!Contract::lowering(Backend::Vulkan, false).executionAvailable);
-    RhiErrorHandler::get().setCallback(observe, nullptr);
 #if defined(ARP_PLACEMENT_TEST_METAL)
-    assert(!arp::rhi_metal::createMetalRhiBuffer({}, desc, {}, {}, {}));
-    assert(observedDiagnostic
-        && !std::strcmp(observedDiagnostic, "RHI-HOST-DEVICE-BUFFER-METAL-PAYLOAD-MISSING"));
-    observedDiagnostic = nullptr;
+    const auto metalAllocations = arp::core::defaultCpuAllocator().stats().allocationCount;
+    const auto metal = arp::rhi_metal::createMetalRhiBuffer({}, desc, {}, {}, {});
+    assert(!metal
+        && metal.status().diagnosticIdView() == "RHI-HOST-DEVICE-BUFFER-METAL-PAYLOAD-MISSING");
+    const auto metalNative = arp::rhi_metal::createMetalRhiNativeBufferPayload(
+        desc, arp::rhi_metal::MetalRhiMemoryPolicy::SharedUpload);
+    assert(!metalNative
+        && metalNative.status().diagnosticIdView() == metal.status().diagnosticIdView());
+    auto metalOrdinary = desc;
+    metalOrdinary.hostVisibleDeviceLocal = {};
+    const auto policy = arp::rhi_metal::createMetalRhiNativeBufferPayload(
+        metalOrdinary, static_cast<arp::rhi_metal::MetalRhiMemoryPolicy>(255));
+    assert(
+        !policy && policy.status().diagnosticIdView() == "RHI-METAL-TRACKED-BUFFER-STORAGE-POLICY");
+    assert(metal.status().diagnosticIdView() == "RHI-HOST-DEVICE-BUFFER-METAL-PAYLOAD-MISSING");
+    assert(arp::core::defaultCpuAllocator().stats().allocationCount == metalAllocations);
 #endif
 #if defined(ARP_PLACEMENT_TEST_WEBGPU)
-    assert(!arp::rhi_webgpu::createWebGpuRhiBuffer({}, desc, {}, {}, {}));
-    assert(observedDiagnostic
-        && !std::strcmp(observedDiagnostic, "RHI-HOST-DEVICE-BUFFER-WEBGPU-PLACEMENT-UNAVAILABLE"));
+    const auto webgpuAllocations = arp::core::defaultCpuAllocator().stats().allocationCount;
+    const auto webgpu = arp::rhi_webgpu::createWebGpuRhiBuffer({}, desc, {}, {}, {});
+    assert(!webgpu
+        && webgpu.status().diagnosticIdView()
+            == "RHI-HOST-DEVICE-BUFFER-WEBGPU-PLACEMENT-UNAVAILABLE");
+    const auto webgpuNative = arp::rhi_webgpu::createWebGpuNativeBufferPayload(desc);
+    assert(!webgpuNative
+        && webgpuNative.status().diagnosticIdView() == webgpu.status().diagnosticIdView());
+    auto webgpuOrdinary = desc;
+    webgpuOrdinary.hostVisibleDeviceLocal = {};
+    const auto initializer = arp::rhi_webgpu::createWebGpuNativeBufferPayload(
+        webgpuOrdinary, {&webgpuOrdinary, nullptr});
+    assert(!initializer
+        && initializer.status().diagnosticIdView() == "RHI-WEBGPU-GEOMETRY-CONTENT-INITIALIZER");
+    const auto missingPayload =
+        arp::rhi_webgpu::createWebGpuRhiBuffer({}, webgpuOrdinary, {}, {false, true}, {});
+    assert(!missingPayload
+        && missingPayload.status().diagnosticIdView() == "RHI-WEBGPU-BUFFER-NATIVE-CREATE");
+    assert(webgpu.status().diagnosticIdView()
+        == "RHI-HOST-DEVICE-BUFFER-WEBGPU-PLACEMENT-UNAVAILABLE");
+    assert(arp::core::defaultCpuAllocator().stats().allocationCount == webgpuAllocations);
     BufferDesc readback = desc;
     readback.memory = MemoryUsage::GpuToCpu;
     readback.usage = ResourceUsage::CopyDst;
@@ -88,7 +107,6 @@ int main(int argc, char** argv)
         readback, nullptr, {}, diagnostic));
     assert(diagnostic && !std::strcmp(diagnostic, "RHI-HOST-DEVICE-BUFFER-MEMORY-INTENT"));
 #endif
-    RhiErrorHandler::get().setCallback(nullptr, nullptr);
     auto device = createNullDevice();
     assert(!device->capabilities().memory.hostVisibleDeviceLocalBuffers);
     const auto before = device->memoryStats();
@@ -96,13 +114,13 @@ int main(int argc, char** argv)
     assert(!device->createBuffer(desc));
     assert(device->memoryStats().allocatedBytes == before.allocatedBytes);
     desc.hostVisibleDeviceLocal.prototypeOptIn = true;
-    auto buffer = device->createBuffer(desc);
+    auto buffer = device->createBuffer(desc).takeValue();
     assert(buffer && buffer->desc().hostVisibleDeviceLocal.requested());
     assert(device->memoryStats().allocatedBytes == before.allocatedBytes + desc.sizeBytes);
     buffer.reset();
     assert(device->memoryStats().allocatedBytes == before.allocatedBytes);
     if (argc == 2 && !std::strcmp(argv[1], "--null-hidden-frame")) {
-        const auto report = NullHiddenFrameSmokeRunner(*device).run({});
+        const auto report = arp::test::NullHiddenFrameFixture::run(*device);
         assert(report.success && report.submittedFrameCount == 2u);
         assert(!Contract::lowering(Backend::Null, true).executionAvailable);
     }

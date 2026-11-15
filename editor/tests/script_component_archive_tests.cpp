@@ -244,8 +244,8 @@ void componentAndCollision(Fixture& files)
 {
     EditorSceneDocument document(false);
     prepare(files, document);
-    for (const auto& identity : {scriptvm::ScriptComponentIdentity{primaryId, "LightComponent", 1},
-             scriptvm::ScriptComponentIdentity{secondaryId, "Component", 1}}) {
+    for (const auto& identity : {script::ScriptComponentIdentity{primaryId, "LightComponent", 1},
+             script::ScriptComponentIdentity{secondaryId, "Component", 1}}) {
         const auto owner = document.createObject("component restore");
         scene::ComponentId id;
         {

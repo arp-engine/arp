@@ -24,7 +24,7 @@
 //                          requested timeout, then the pump drain.
 //   minimize/restore    -> ICCCM WM_CHANGE_STATE client messages
 //                          (IconicState / NormalState) to the root window.
-//   Vulkan              -> dlopen("libvulkan.so.1") for
+//   Vulkan              -> volk initialized during system startup for
 //                          vkGetInstanceProcAddr; extensions VK_KHR_surface
 //                          + VK_KHR_xcb_surface; vkCreateXcbSurfaceKHR
 //                          resolved per instance.
@@ -37,9 +37,10 @@
 
 #if defined(__linux__) && !defined(__ANDROID__) && !defined(__EMSCRIPTEN__)
 
+#include "rhi/backends/vulkan/vulkan_runtime.h"
+
 #include <cstdlib>
 #include <cstring>
-#include <dlfcn.h>
 #include <iterator>
 #include <poll.h>
 #include <sys/select.h>
@@ -106,11 +107,6 @@ struct WindowSystemState {
             xkb_context_unref(keyContext);
             keyContext = nullptr;
         }
-        if (vulkanLibrary != nullptr) {
-            dlclose(vulkanLibrary);
-            vulkanLibrary = nullptr;
-        }
-        vkGetInstanceProcAddr = nullptr;
         if (connection != nullptr) {
             xcb_disconnect(connection);
             connection = nullptr;
@@ -150,8 +146,6 @@ struct WindowSystemState {
     WindowEventBatch queued;
     std::uint64_t nextWindowId = 1;
     std::pmr::vector<core::UniquePtr<WindowRecord>> records{&core::defaultCpuMemoryResource()};
-    void* vulkanLibrary = nullptr;
-    void* vkGetInstanceProcAddr = nullptr;
 };
 
 void queueWindowEvent(WindowSystemState& state, WindowEvent event)
@@ -611,8 +605,7 @@ bool PlatformWindow::hidden() const
 }
 
 void PlatformWindow::setCursorVisible(bool)
-{
-}
+{}
 
 PlatformSurfaceKind PlatformWindow::surfaceKind() const
 {
@@ -801,6 +794,8 @@ PlatformResult WindowSystem::initialize()
 {
     if (initialized_)
         return PlatformResult{true, {}};
+    if (rhi_vulkan::VulkanRhiRuntime::initializeLoader() != VK_SUCCESS)
+        return PlatformResult{false, pmrText("RHI-VULKAN-LOADER-INITIALIZATION-FAILED")};
     if (!state_)
         state_ = core::makeUnique<WindowSystemState>();
     auto& state = *state_;
@@ -1015,17 +1010,9 @@ PlatformVulkanSurface WindowSystem::createVulkanSurface(
 
 void* WindowSystem::vulkanGetInstanceProcAddr() const
 {
-    if (!state_)
-        return nullptr;
-    if (state_->vkGetInstanceProcAddr == nullptr) {
-        if (state_->vulkanLibrary == nullptr) {
-            state_->vulkanLibrary = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
-        }
-        if (state_->vulkanLibrary == nullptr)
-            return nullptr;
-        state_->vkGetInstanceProcAddr = dlsym(state_->vulkanLibrary, "vkGetInstanceProcAddr");
-    }
-    return state_->vkGetInstanceProcAddr;
+    return initialized_ && state_
+        ? reinterpret_cast<void*>(rhi_vulkan::VulkanRhiRuntime::instanceResolver())
+        : nullptr;
 }
 
 } // namespace arp::platform

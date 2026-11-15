@@ -1,4 +1,5 @@
 #pragma once
+
 #include "core/memory/cpu_allocator.h"
 #include "core/ownership/lifetime_epoch.h"
 #include "core/ownership/mutation_journal.h"
@@ -9,8 +10,9 @@
 #include "rhi/backends/metal/metal_native_pipelines.h"
 #include "rhi/backends/metal/metal_native_resources.h"
 #include "rhi/backends/metal/metal_native_swapchain.h"
-#include "rhi/frontend/bindless_graphics_pass_preparation.h"
-#include "rhi/frontend/memory_direct_object_budget.h"
+#include "rhi/frontend/bindless/bindless_graphics_pass_preparation.h"
+#include "rhi/frontend/diagnostics/telemetry_direct_objects.h"
+#include "rhi/frontend/memory/memory_direct_object_budget.h"
 #include "rhi/gpu_device.h"
 #include "rhi/semantics/bindless_completed_image_lowering.h"
 #include "rhi/semantics/native_backend_capabilities.h"
@@ -158,7 +160,7 @@ const char* metalRhiRenderPassWriteDiagnostic(
 
 rhi::ResourceAllocation metalRhiResourceAllocation(const MetalRhiAllocation& allocation);
 
-arp::core::UniquePtr<rhi::GpuBuffer> createMetalRhiBuffer(rhi::GpuResourceId id,
+rhi::Result<arp::core::UniquePtr<rhi::GpuBuffer>> createMetalRhiBuffer(rhi::GpuResourceId id,
     const rhi::BufferDesc& desc,
     const rhi::ResourceAllocation& allocation,
     std::shared_ptr<void> allocationReleaseToken,
@@ -227,9 +229,9 @@ bool canPrepareMetalRhiRecordedState(const rhi::GpuBuffer&, const core::Mutation
 bool prepareMetalRhiRecordedState(rhi::GpuBuffer& buffer, core::MutationJournal& journal);
 bool prepareMetalRhiRecordedState(rhi::GpuTexture& texture, core::MutationJournal& journal);
 
-rhi::ResourceBarrierResult prepareMetalRhiBufferForPoolReuse(rhi::GpuBuffer& buffer);
+rhi::Status prepareMetalRhiBufferForPoolReuse(rhi::GpuBuffer& buffer);
 
-rhi::ResourceBarrierResult prepareMetalRhiTextureForPoolReuse(rhi::GpuTexture& texture);
+rhi::Status prepareMetalRhiTextureForPoolReuse(rhi::GpuTexture& texture);
 
 std::shared_ptr<MetalRhiNativeDescriptorGroupPayload> metalRhiNativePayloadFor(
     const rhi::DescriptorSet& descriptorSet);
@@ -291,13 +293,13 @@ rhi::PipelineValidationReport validateMetalRhiRenderPipeline(const rhi::RenderPi
 rhi::PipelineValidationReport validateMetalRhiComputePipeline(const rhi::ComputePipelineDesc& desc,
     const rhi::semantics::NativeBackendCapabilityContract& capabilityContract);
 
-arp::core::UniquePtr<rhi::RenderPipeline> createMetalRhiRenderPipeline(
+rhi::Result<core::UniquePtr<rhi::RenderPipeline>> createMetalRhiRenderPipeline(
     const rhi::RenderPipelineDesc& desc,
     const rhi::semantics::NativeBackendCapabilityContract& capabilityContract,
     std::shared_ptr<rhi::semantics::DirectObjectTelemetryTracker> telemetry = nullptr,
     rhi::semantics::DirectObjectBudgetLease budgetLease = {});
 
-arp::core::UniquePtr<rhi::ComputePipeline> createMetalRhiComputePipeline(
+rhi::Result<core::UniquePtr<rhi::ComputePipeline>> createMetalRhiComputePipeline(
     const rhi::ComputePipelineDesc& desc,
     const rhi::semantics::NativeBackendCapabilityContract& capabilityContract,
     std::shared_ptr<rhi::semantics::DirectObjectTelemetryTracker> telemetry = nullptr,
@@ -347,11 +349,6 @@ arp::core::UniquePtr<rhi::DescriptorArena> createMetalRhiDescriptorArena(
     std::shared_ptr<rhi::semantics::DirectObjectTelemetryTracker> telemetry = nullptr,
     rhi::semantics::DirectObjectBudgetLease budgetLease = {});
 
-arp::core::UniquePtr<rhi::CommandEncoder> createMetalRhiCommandEncoder(
-    const rhi::CommandEncoderDesc& desc,
-    MetalRhiStagingUploadPool* stagingUploadPool = nullptr,
-    std::shared_ptr<MetalRhiResourceRegistry> registry = nullptr);
-
 // Backend-private cold storage; public preparation/lowering admission remains
 // the device extension's responsibility.
 core::UniquePtr<rhi::CommandEncoder> createMetalRhiOriginalOrdinaryCommandEncoder(
@@ -361,7 +358,7 @@ core::UniquePtr<rhi::CommandEncoder> createMetalRhiOriginalOrdinaryCommandEncode
     std::shared_ptr<MetalRhiResourceRegistry>,
     core::pmr::String&);
 
-arp::core::UniquePtr<rhi::CommandEncoder> createMetalRhiCommandEncoder(
+::arp::rhi::Result<core::UniquePtr<::arp::rhi::CommandEncoder>> createMetalRhiCommandEncoder(
     const rhi::CommandEncoderDesc& desc,
     const rhi::semantics::NativeBackendCapabilityContract& capabilityContract,
     MetalRhiStagingUploadPool* stagingUploadPool = nullptr,
@@ -380,5 +377,10 @@ arp::core::UniquePtr<rhi::RenderBundleEncoder> createMetalRhiRenderBundleEncoder
 arp::core::UniquePtr<rhi::Swapchain> createMetalRhiSwapchain(const rhi::SwapchainDesc& desc,
     std::shared_ptr<MetalRhiNativeSwapchainStats> swapchainStats,
     std::shared_ptr<MetalRhiResourceRegistry> registry);
+
+bool metalRhiResourceRegistryMatches(const rhi::GpuBuffer& resource,
+    const std::shared_ptr<MetalRhiResourceRegistry>& registry) noexcept;
+bool metalRhiResourceRegistryMatches(const rhi::GpuTexture& resource,
+    const std::shared_ptr<MetalRhiResourceRegistry>& registry) noexcept;
 
 } // namespace arp::rhi_metal

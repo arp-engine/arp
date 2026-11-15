@@ -5,6 +5,8 @@
 #include "rhi/backends/metal/metal_native_commands.h"
 #include "rhi/gpu_extensions.h"
 
+#include <string_view>
+
 namespace arp::rhi_metal {
 namespace {
 core::MonotonicIdSequence immutableImageRevisions;
@@ -97,7 +99,8 @@ std::shared_ptr<const MetalRhiClosedConsumerImages> MetalRhiClosedConsumerImages
     core::pmr::String& diagnostic)
 {
     diagnostic.clear();
-    const auto fail = [&](const char* id) -> std::shared_ptr<const MetalRhiClosedConsumerImages> {
+    const auto fail =
+        [&](std::string_view id) -> std::shared_ptr<const MetalRhiClosedConsumerImages> {
         diagnostic = id;
         return {};
     };
@@ -117,7 +120,7 @@ std::shared_ptr<const MetalRhiClosedConsumerImages> MetalRhiClosedConsumerImages
         return fail("RHI-METAL-EXCLUSIVE-IMAGES-ISSUER-MISMATCH");
     const auto* issuer = static_cast<const rhi::BindlessCrossExtension*>(
         device.queryInterface(rhi::kExtensionBindlessCross));
-    if (!issuer || !issuer->lifetime_.ticket().isCurrent())
+    if (!issuer || !issuer->lifetimeTicket().isCurrent())
         return fail("RHI-METAL-EXCLUSIVE-IMAGES-ISSUER-RETIRED");
     if (!budget.maxTextureBytes || !budget.maxChildOwners || !source->quota()
         || !source->quota()->limitBytes())
@@ -154,17 +157,18 @@ std::shared_ptr<const MetalRhiClosedConsumerImages> MetalRhiClosedConsumerImages
         std::uint64_t actual = 0u;
         for (std::size_t i = 0u; i < inputs.size(); ++i) {
             const auto& input = inputs[i];
-            parents[i] = core::shareUnique(device.createTexture(Contract::parentDescriptor(input)));
-            if (!parents[i])
-                return fail("RHI-METAL-EXCLUSIVE-IMAGES-TEXTURE-CREATE-FAILED");
+            auto texture = device.createTexture(Contract::parentDescriptor(input));
+            if (!texture)
+                return fail(texture.status().diagnosticIdView());
+            parents[i] = core::shareUnique(std::move(texture).takeValue());
             const auto bytes = parents[i]->allocation().estimatedSizeBytes;
             if (!bytes || bytes > budget.maxTextureBytes - actual)
                 return fail("RHI-METAL-EXCLUSIVE-IMAGES-TEXTURE-BUDGET");
             actual += bytes;
-            views[i] = core::shareUnique(
-                device.createTextureView(*parents[i], Contract::viewDescriptor(input)));
-            if (!views[i])
-                return fail("RHI-METAL-EXCLUSIVE-IMAGES-VIEW-CREATE-FAILED");
+            auto view = device.createTextureView(*parents[i], Contract::viewDescriptor(input));
+            if (!view)
+                return fail(view.status().diagnosticIdView());
+            views[i] = core::shareUnique(std::move(view).takeValue());
             rhi::BindlessTextureInventoryResource image;
             if (const auto* id =
                     rhi::BindlessTextureInventoryResource::capture(*parents[i], *views[i], image))
@@ -192,9 +196,14 @@ std::shared_ptr<const MetalRhiClosedConsumerImages> MetalRhiClosedConsumerImages
                 return fail("RHI-METAL-EXCLUSIVE-IMAGES-REVISION-EXHAUSTED");
             revisions[i] = {Content::version, image.view, image.parent, revision};
         }
-        auto encoder = device.createCommandEncoder({});
+        rhi::CommandEncoderDesc recording{""};
+        recording.maxStagingUploads = Contract::imageCount;
+        recording.maxStagingUploadMetadataBytes =
+            rhi::CommandEncoderDesc::stagingUploadMetadataBytesRequired(
+                recording.maxStagingUploads);
+        auto encoder = device.createCommandEncoder(recording);
         if (!encoder)
-            return fail("RHI-METAL-EXCLUSIVE-IMAGES-COMMAND-CREATE-FAILED");
+            return fail(encoder.status().diagnosticIdView());
         const auto barrier = [&](std::size_t i, bool upload) {
             rhi::ResourceBarrierDesc desc;
             desc.resource = parents[i]->id();
@@ -209,41 +218,49 @@ std::shared_ptr<const MetalRhiClosedConsumerImages> MetalRhiClosedConsumerImages
                 upload ? rhi::PipelineStage::Transfer : rhi::PipelineStage::FragmentShader;
             desc.destinationAccess =
                 upload ? rhi::ResourceAccess::TransferWrite : rhi::ResourceAccess::ShaderRead;
-            return encoder->transition(*parents[i], desc).success;
+            return encoder.value()->transition(*parents[i], desc);
         };
-        for (std::size_t i = 0u; i < inputs.size(); ++i)
-            if (!barrier(i, true))
-                return fail("RHI-METAL-EXCLUSIVE-IMAGES-UPLOAD-DEPENDENCY");
-        auto pass = encoder->beginTransferPass({});
+        for (std::size_t i = 0u; i < inputs.size(); ++i) {
+            const auto transitioned = barrier(i, true);
+            if (!transitioned.ok())
+                return fail(transitioned.status().diagnosticIdView());
+        }
+        auto pass = encoder.value()->beginTransferPass({});
         if (!pass)
-            return fail("RHI-METAL-EXCLUSIVE-IMAGES-TRANSFER-BEGIN");
+            return fail(pass.status().diagnosticIdView());
         for (std::size_t i = 0u; i < inputs.size(); ++i) {
             rhi::UploadTextureDesc desc;
-            if (const auto* id =
-                    contents[i]->describeUpload(revisions[i], encoder->recordingIdentity(), desc))
+            if (const auto* id = contents[i]->describeUpload(
+                    revisions[i], encoder.value()->recordingIdentity(), desc))
                 return fail(id);
-            const auto uploaded = pass->uploadTexture(desc);
-            if (!uploaded.success) {
-                diagnostic = uploaded.diagnostics;
-                return {};
-            }
+            const auto uploaded = pass.value()->uploadTexture(desc);
+            if (!uploaded.ok())
+                return fail(uploaded.status().diagnosticIdView());
         }
-        if (!pass->end().success)
-            return fail("RHI-METAL-EXCLUSIVE-IMAGES-TRANSFER-END");
-        for (std::size_t i = 0u; i < inputs.size(); ++i)
-            if (!barrier(i, false))
-                return fail("RHI-METAL-EXCLUSIVE-IMAGES-READ-DEPENDENCY");
-        auto command = encoder->finish();
-        if (!command || command->commandCount() != Contract::commandUnits)
+        const auto ended = pass.value()->end();
+        if (!ended.ok())
+            return fail(ended.status().diagnosticIdView());
+        for (std::size_t i = 0u; i < inputs.size(); ++i) {
+            const auto transitioned = barrier(i, false);
+            if (!transitioned.ok())
+                return fail(transitioned.status().diagnosticIdView());
+        }
+        auto command = encoder.value()->finish();
+        if (!command)
+            return fail(command.status().diagnosticIdView());
+        if (command.value()->commandCount() != Contract::commandUnits)
             return fail("RHI-METAL-EXCLUSIVE-IMAGES-COMMAND-FINISH");
-        const auto native = metalRhiNativePayloadFor(*command);
+        const auto native = metalRhiNativePayloadFor(*command.value());
         if (!native || !native->stats() || !native->stats()->nativeRuntimeBacked
             || native->stats()->nativeRuntimeDiagnosticOnly
             || !native->stats()->nativeBlitCopyEncoded)
             return fail("RHI-METAL-EXCLUSIVE-IMAGES-NATIVE-COMMAND-REQUIRED");
-        if (!device.queue().submit(*command).success)
-            return fail("RHI-METAL-EXCLUSIVE-IMAGES-SUBMIT-FAILED");
-        if (!waitMetalRhiNativeQueueIdle(diagnostic) || !native->readbackWasSubmitted()
+        const auto submitted = device.queue().submit(*command.value());
+        if (!submitted.success)
+            return fail(submitted.status().diagnosticIdView());
+        if (!waitMetalRhiNativeQueueIdle(diagnostic))
+            return {};
+        if (!native->readbackWasSubmitted()
             || native->readbackCompletionStatus() != MetalReadbackCompletion::Completed)
             return fail("RHI-METAL-EXCLUSIVE-IMAGES-NATIVE-COMPLETION-REQUIRED");
         // No resource IDs/owners have escaped this method. The only admitted
@@ -263,7 +280,7 @@ std::shared_ptr<const MetalRhiClosedConsumerImages> MetalRhiClosedConsumerImages
             std::move(markers),
             budget,
             actual,
-            issuer->lifetime_.ticket());
+            issuer->lifetimeTicket());
         if (root->childOwnerCount() != required)
             return fail("RHI-METAL-EXCLUSIVE-IMAGES-OWNER-PROJECTION");
         if (const auto* id = root->validate())

@@ -1,5 +1,5 @@
 #include "original_typed_issuer_preparation_fixture.h"
-#include "rhi/frontend/command_shader_validation.h"
+#include "rhi/frontend/command/command_shader_validation.h"
 #include "rhi/semantics/command_lowering.h"
 
 #include <array>

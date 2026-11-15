@@ -93,7 +93,9 @@ void assertRejected(VulkanRhiRuntimeDesc desc, const char* diagnostic)
         assert(runtime.memoryProperties().memoryTypeCount == 0u);
         assert(runtime.surfaceFormats().empty() && runtime.presentModes().empty());
         assert(runtime.surfaceCapabilities().minImageCount == 0u);
-        assert(!createVulkanRhiRuntime(desc));
+        const auto rejectedCreation = createVulkanRhiRuntime(desc);
+        assert(!rejectedCreation
+            && rejectedCreation.status().diagnosticIdView() == runtime.admissionDiagnostic());
     }
     // Includes rejected runtime/factory destructors, not just constructor gates.
     assert(instanceResolutions == 0u && deviceResolutions == 0u);
@@ -149,8 +151,9 @@ void queryFixtureRetention()
     const auto calls = deviceResolutions;
     assert(!retained->getDeviceProcAddr(nullptr) && deviceResolutions == calls);
     assert(!retained->getDeviceProcAddr("query-only-unavailable"));
-    assert(deviceResolutions == calls + 1u);
+    assert(deviceResolutions == calls);
     retained.reset();
+    assert(deviceResolutions == calls);
     assert(owner.expired());
 }
 
@@ -183,10 +186,18 @@ void commandDispatchIsDeviceOwned()
     VulkanRhiRuntime first(desc);
     assert(first.valid());
     assert(cachedDrawResolutions == 1u && cachedMissingResolutions == 1u);
+    const auto initialInstanceResolutions = instanceResolutions;
     for (unsigned i = 0u; i < 1000u; ++i) {
         assert(first.commandDispatch().drawIndexed == &firstDraw);
         assert(!first.commandDispatch().bindDescriptorSets);
+        assert(first.getDeviceProcAddr("vkCmdDrawIndexed")
+            == reinterpret_cast<PFN_vkVoidFunction>(&firstDraw));
+        assert(!first.getDeviceProcAddr("vkCmdBindDescriptorSets"));
+        assert(!first.getDeviceProcAddr("vkNotInVolk"));
+        assert(!first.getInstanceProcAddr("vkGetPhysicalDeviceFormatProperties"));
+        assert(first.refreshSurfaceDetails());
     }
+    assert(instanceResolutions == initialInstanceResolutions);
     assert(cachedDrawResolutions == 1u && cachedMissingResolutions == 1u);
     desc.logicalDevice = syntheticHandle<VkDevice>(6u);
     desc.nativeOwner = arp::core::makeShared<arp::tests::VulkanQueryOnlyRuntimeOwner>(desc);
@@ -229,7 +240,7 @@ void timelineAdmissionRefusesUnsupportedRuntime()
     assert(diagnostic == "RHI-VULKAN-TIMELINE-NATIVE-RUNTIME-UNAVAILABLE");
     auto desc = queryOnlyDescriptor();
     desc.enableSyntheticRuntime = true;
-    auto runtime = createVulkanRhiRuntime(desc);
+    auto runtime = createVulkanRhiRuntime(desc).takeValue();
     instanceResolutions = deviceResolutions = 0u;
     assert(!VulkanRhiTimelineSemaphorePayload::create(runtime, 0u, diagnostic));
     assert(diagnostic == "RHI-VULKAN-TIMELINE-NATIVE-RUNTIME-UNAVAILABLE");
@@ -237,7 +248,7 @@ void timelineAdmissionRefusesUnsupportedRuntime()
     desc.enableSyntheticRuntime = false;
     desc.surface = VK_NULL_HANDLE;
     desc.nativeOwner = arp::core::makeShared<arp::tests::VulkanQueryOnlyRuntimeOwner>(desc);
-    runtime = createVulkanRhiRuntime(desc);
+    runtime = createVulkanRhiRuntime(desc).takeValue();
     assert(runtime && !runtime->timelineSemaphoreEnabled());
     instanceResolutions = deviceResolutions = 0u;
     assert(!VulkanRhiTimelineSemaphorePayload::create(runtime, 0u, diagnostic));
@@ -301,7 +312,7 @@ int main()
     assertRejected(VulkanRhiRuntimeDesc{}, "RHI-VULKAN-RUNTIME-OWNER-MISSING");
     VulkanRhiRuntimeDesc explicitValidator;
     explicitValidator.enableSyntheticRuntime = true;
-    const auto validator = createVulkanRhiRuntime(explicitValidator);
+    const auto validator = createVulkanRhiRuntime(explicitValidator).takeValue();
     assert(validator && validator->syntheticRuntime());
     const auto header =
         arp::core::readTextFile(ARP_SOURCE_DIR "/src/rhi/backends/vulkan/vulkan_runtime.h");

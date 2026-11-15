@@ -3,11 +3,13 @@
 #include "core/api.h"
 #include "core/memory/cpu_allocator.h"
 #include "renderer/rhi_draw_plan_bridge.h"
+#include "renderer/scene_runtime_frame_report.h"
 #include "rhi/gpu_resources.h"
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 
 namespace arp::renderer {
 
@@ -67,8 +69,7 @@ struct RenderFrameSceneRequirement {
     std::size_t drawItemCount = 0;
     std::size_t materialResourceCount = 0;
     std::size_t textureResourceCount = 0;
-    const void* traversalSnapshot = nullptr;
-    const void* rendererFrame = nullptr;
+    std::optional<RendererSceneRuntimeFrame> rendererFrame;
     bool compatibleOnePassIntent = false;
 };
 

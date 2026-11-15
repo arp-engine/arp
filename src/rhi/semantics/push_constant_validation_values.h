@@ -13,6 +13,22 @@ struct ValidationResult;
 
 namespace arp::rhi::semantics {
 
+// Pure, creation-time projection of the immutable layout/reflection ABI. It
+// grants no resource or execution authority and owns no source references.
+struct PushConstantBindingFacts {
+    bool layoutPresent = false, reflectionPresent = false, reflectionVersionValid = false;
+    bool reflectionStagesValid = false;
+    std::uint32_t rangeCount = 0u, rangeOffset = 0u, rangeBytes = 0u, reflectionBytes = 0u;
+    ShaderStage rangeStages{}, reflectionStages{};
+
+    static PushConstantBindingFacts prepare(
+        const core::pmr::Vector<PushConstantRange>&, const ShaderReflectionDesc*) noexcept;
+    const char* diagnostic(ShaderStage passType,
+        ShaderStage stages,
+        std::uint32_t offsetBytes,
+        std::uint32_t sizeBytes) const noexcept;
+};
+
 // Stable diagnostic code prefixes shared by all four backends.
 // Every validator failure must include exactly one prefix; tests assert
 // the same code string regardless of backend.

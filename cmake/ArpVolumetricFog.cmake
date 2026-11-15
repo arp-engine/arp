@@ -1,6 +1,7 @@
 # Reusable fog targets; included by both the checked-in and generated project.
 add_executable(arp_prototype_command_batch_tests tests/contract/prototype_command_batch_tests.cpp)
 target_link_libraries(arp_prototype_command_batch_tests PRIVATE arp_rhi arp_rhi_webgpu)
+target_link_libraries(arp_prototype_command_batch_tests PRIVATE arp_rhi_null)
 target_include_directories(arp_prototype_command_batch_tests PRIVATE .)
 target_compile_options(arp_prototype_command_batch_tests PRIVATE -UNDEBUG)
 add_test(NAME arp_prototype_command_batch_contract COMMAND arp_prototype_command_batch_tests)
@@ -50,7 +51,9 @@ if(TARGET arp_shader_tests)
 endif()
 
 add_executable(arp_volumetric_fog_tests tests/contract/volumetric_fog_tests.cpp)
-target_link_libraries(arp_volumetric_fog_tests PRIVATE arp_renderer arp_rhi arp_scriptvm_runtime)
+target_include_directories(arp_volumetric_fog_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(arp_volumetric_fog_tests PRIVATE arp_renderer arp_rhi arp_script_runtime)
+target_link_libraries(arp_volumetric_fog_tests PRIVATE arp_rhi_null)
 target_compile_definitions(arp_volumetric_fog_tests PRIVATE
     ARP_FOG_SHADER_DIR="${fog_shader_dir}")
 if(MSVC)
@@ -72,8 +75,9 @@ add_custom_command(OUTPUT "${fog_reflection_dir}/fog_contract.reflection.gen.cpp
         --out-json "${fog_reflection_dir}/fog_contract.reflection.json"
         --out-cpp "${fog_reflection_dir}/fog_contract.reflection.gen.cpp"
         --header "${CMAKE_CURRENT_SOURCE_DIR}/src/core/math/math.h"
+        --header "${CMAKE_CURRENT_SOURCE_DIR}/src/3d/fog_types.h"
         --header "${CMAKE_CURRENT_SOURCE_DIR}/src/3d/fog_components.h"
-    DEPENDS arp_reflect_codegen src/core/math/math.h src/3d/fog_components.h VERBATIM)
+    DEPENDS arp_reflect_codegen src/core/math/math.h src/3d/fog_types.h src/3d/fog_components.h VERBATIM)
 target_sources(arp_volumetric_fog_tests PRIVATE "${fog_reflection_dir}/fog_contract.reflection.gen.cpp")
 
 add_executable(arp_volumetric_fog examples/volumetric_fog/main.cpp
@@ -81,6 +85,8 @@ add_executable(arp_volumetric_fog examples/volumetric_fog/main.cpp
 target_include_directories(arp_volumetric_fog PRIVATE . src)
 target_link_libraries(arp_volumetric_fog PRIVATE arp_renderer arp_platform
     ${ARP_RENDERER_RHI_LINK_LIBS})
+target_link_libraries(arp_volumetric_fog PRIVATE arp_rhi_null)
+target_link_libraries(arp_volumetric_fog PRIVATE arp_3d_render_capture)
 add_dependencies(arp_volumetric_fog arp_volumetric_fog_shaders)
 arp_add_mingw_static_runtime(arp_volumetric_fog)
 if(WIN32 AND EXISTS "C:/Program Files/RenderDoc/renderdoc_app.h")
@@ -105,7 +111,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
     target_link_options(arp_prototype_command_batch_tests PRIVATE
         "--pre-js=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/webgpu_storage_format_probe.js"
         "--pre-js=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/webgpu_device_bootstrap_pre.js"
-        -sALLOW_MEMORY_GROWTH=0 -sINITIAL_MEMORY=134217728 -sASYNCIFY -sASYNCIFY_STACK_SIZE=262144 -sEXIT_RUNTIME=1)
+        -sALLOW_MEMORY_GROWTH=0 -sINITIAL_MEMORY=134217728 -sJSPI -sEXIT_RUNTIME=1)
     set_property(TARGET arp_prototype_command_batch_tests APPEND PROPERTY LINK_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/prototype_command_batch_browser.html")
     add_custom_command(TARGET arp_prototype_command_batch_tests POST_BUILD
@@ -140,6 +146,11 @@ endif()
 add_test(NAME arp_volumetric_fog_example_null
     COMMAND arp_volumetric_fog --backend null --frames 3 --fixed-time 1)
 set_tests_properties(arp_volumetric_fog_example_null PROPERTIES TIMEOUT 60)
+add_test(NAME arp_light_render_capture_fog_null_smoke COMMAND "${Python3_EXECUTABLE}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/light_presentation_smoke.py"
+    --executable "$<TARGET_FILE:arp_volumetric_fog>"
+    --output "${CMAKE_CURRENT_BINARY_DIR}/light-presentation-null")
+set_tests_properties(arp_light_render_capture_fog_null_smoke PROPERTIES TIMEOUT 190 LABELS "render-world;smoke;null")
 add_test(NAME arp_volumetric_fog_slits_null
     COMMAND arp_volumetric_fog --backend null --slits --camera side --motion 0.12
         --point-shadow --pixels 12 --slices 112 --frames 3)

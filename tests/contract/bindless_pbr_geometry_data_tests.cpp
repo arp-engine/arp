@@ -3,8 +3,9 @@
 #include "../fixtures/bindless_scene_geometry_readback_fixture.h"
 #include "core/memory/cpu_allocator.h"
 #include "renderer/bindless/bindless_pbr_geometry.h"
-#include "rhi/frontend/bindless_root_callback.h"
-#include "rhi/frontend/command_buffer_readback.h"
+#include "rhi/frontend/bindless/bindless_root_callback.h"
+#include "rhi/frontend/command/command_buffer_readback.h"
+#include "rhi/frontend/pipeline/graphics_contract_input.h"
 #include "rhi/semantics/bindless_scene_raster.h"
 
 #include <cassert>
@@ -424,31 +425,39 @@ int main()
             const auto mapping = Raster::lowering(backend);
             assert(mapping.preparationAvailable && !mapping.executionAvailable
                 && mapping.validatorOnly == (backend == rhi::Backend::Null));
-            assert(!Raster::inspect(backend, state));
+            assert(!Raster::inspect(backend, ::arp::rhi::buildGraphicsPipelineStateInput(state)));
             state.colorFormat = rhi::TextureFormat::Unknown;
-            assert(!Raster::inspect(backend, state));
+            assert(!Raster::inspect(backend, ::arp::rhi::buildGraphicsPipelineStateInput(state)));
             state.depthStencil.depthBiasEnabled = true;
             state.depthStencil.depthBiasConstantFactor = 1.f;
-            assert(!Raster::inspect(backend, state));
+            assert(!Raster::inspect(backend, ::arp::rhi::buildGraphicsPipelineStateInput(state)));
             state.depthStencil.depthBiasConstantFactor = 0.5f;
-            assert(bool(Raster::inspect(backend, state)) == (backend == rhi::Backend::WebGPU));
+            assert(
+                bool(Raster::inspect(backend, ::arp::rhi::buildGraphicsPipelineStateInput(state)))
+                == (backend == rhi::Backend::WebGPU));
             state.depthStencil.depthBiasEnabled = false;
             state.colorFormat = rhi::TextureFormat::Rgba16Float;
             state.multisample.sampleCount = 4u;
-            assert(Raster::inspect(backend, state));
+            assert(Raster::inspect(backend, ::arp::rhi::buildGraphicsPipelineStateInput(state)));
             state.multisample.sampleCount = 1u;
-            assert(Raster::inspect(backend, state, 2u));
+            assert(
+                Raster::inspect(backend, ::arp::rhi::buildGraphicsPipelineStateInput(state), 2u));
         }
-        assert(Raster::inspect(rhi::Backend::WebGL, state));
+        assert(Raster::inspect(
+            rhi::Backend::WebGL, ::arp::rhi::buildGraphicsPipelineStateInput(state)));
         state.depthStencil.depthBiasEnabled = true;
         state.depthStencil.depthBiasConstantFactor = std::numeric_limits<float>::infinity();
-        assert(Raster::inspect(rhi::Backend::WebGPU, state));
+        assert(Raster::inspect(
+            rhi::Backend::WebGPU, ::arp::rhi::buildGraphicsPipelineStateInput(state)));
         state.depthStencil.depthBiasConstantFactor = float(INT32_MAX);
-        assert(Raster::inspect(rhi::Backend::WebGPU, state));
+        assert(Raster::inspect(
+            rhi::Backend::WebGPU, ::arp::rhi::buildGraphicsPipelineStateInput(state)));
         state.depthStencil.depthBiasConstantFactor = float(INT32_MIN);
-        assert(!Raster::inspect(rhi::Backend::WebGPU, state));
+        assert(!Raster::inspect(
+            rhi::Backend::WebGPU, ::arp::rhi::buildGraphicsPipelineStateInput(state)));
         state.depthStencil.depthBiasSlopeFactor = std::numeric_limits<float>::quiet_NaN();
-        assert(Raster::inspect(rhi::Backend::WebGPU, state));
+        assert(Raster::inspect(
+            rhi::Backend::WebGPU, ::arp::rhi::buildGraphicsPipelineStateInput(state)));
     }
     renderer::BindlessPbrGeometryFrame400 frame;
     frame.outputExtent = {

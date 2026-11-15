@@ -2,7 +2,7 @@
 #include "cpu_quota_factory_fixture.h"
 #include "rhi/backends/webgpu/webgpu_native_runtime.h"
 #include "rhi/backends/webgpu/webgpu_original_command_inputs.h"
-#include "rhi/frontend/query_pool_arguments.h"
+#include "rhi/frontend/query/query_pool_arguments.h"
 
 #include <array>
 #include <cassert>

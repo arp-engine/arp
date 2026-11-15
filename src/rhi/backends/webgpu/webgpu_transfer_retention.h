@@ -4,7 +4,7 @@
 #include "core/ownership/shared_owner_projection.h"
 #include "rhi/backends/webgpu/webgpu_backend_objects.h"
 #include "rhi/backends/webgpu/webgpu_native_payloads.h"
-#include "rhi/frontend/command_retention_storage.h"
+#include "rhi/frontend/command/command_retention_storage.h"
 
 #include <array>
 

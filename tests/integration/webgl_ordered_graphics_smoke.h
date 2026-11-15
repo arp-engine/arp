@@ -4,6 +4,7 @@
 #include "platform/render_system.h"
 #include "platform/render_system_ordered_graphics.h"
 #include "renderer/render_graph/frame_graph_uniform_ring_buffer.h"
+#include "rhi/frontend/pipeline/pipeline_state_copy.h"
 
 namespace arp::rhi::webgl::test {
 EM_JS(int, orderedGraphicsMode, (), {
@@ -47,7 +48,7 @@ public:
         vertex.usage = ResourceUsage::VertexBuffer | ResourceUsage::CopyDst;
         vertex.memory = MemoryUsage::CpuToGpu;
         vertex.initialState = ResourceState::ShaderRead;
-        vertex_ = device.createBuffer(vertex);
+        vertex_ = device.createBuffer(vertex).takeValue();
         const std::array<float, 27> vertices{-1,
             -1,
             .25f,
@@ -77,16 +78,15 @@ public:
             1};
         if (!vertex_)
             throw core::DiagnosticError("ORDERED-SMOKE-VERTEX-CREATION");
-        core::requireSuccessfulResult(
-            device.writeBuffer(*vertex_, vertices.data(), sizeof(vertices), 0),
-            "ORDERED-SMOKE-VERTEX-UPLOAD");
+
+        device.writeBuffer(*vertex_, vertices.data(), sizeof(vertices), 0).requireSuccess();
         SamplerDesc sampler;
         sampler.mipFilter = SamplerMipFilter::None;
-        sampler_ = device.createSampler(sampler);
-        arena_ = device.createDescriptorArena({{}, 1, 5});
+        sampler_ = device.createSampler(sampler).takeValue();
+        arena_ = device.createDescriptorArena({{}, 1, 5}).takeValue();
         DescriptorSetDesc set;
         set.layout = pipelines_[0]->layout()->desc().descriptorLayouts[0];
-        descriptors_ = arena_->allocateDescriptorSet(set);
+        descriptors_ = arena_->allocateDescriptorSet(set).takeValue();
         if (!sampler_ || !descriptors_)
             throw core::DiagnosticError("ORDERED-SMOKE-DESCRIPTORS");
     }
@@ -103,10 +103,10 @@ public:
         std::array<float, 32> constants{};
         for (auto i : {0u, 5u, 10u, 15u, 16u, 17u, 18u, 19u, 20u, 21u, 22u, 23u})
             constants[i] = 1;
-        core::requireSuccessfulResult(
-            device_.writeBuffer(
-                *uniform.buffer, constants.data(), sizeof(constants), uniform.offsetBytes),
-            "ORDERED-SMOKE-UNIFORM-UPLOAD");
+
+        device_
+            .writeBuffer(*uniform.buffer, constants.data(), sizeof(constants), uniform.offsetBytes)
+            .requireSuccess();
         auto uniformOwner = std::shared_ptr<GpuBuffer>(ring_, uniform.buffer);
         const auto uniformHandle = graph.importBufferRef(uniformOwner);
         TextureDesc desc;
@@ -121,7 +121,7 @@ public:
         view.format = desc.format;
         view.usage = TextureUsage::Sampled;
         view.aspect = TextureAspect::Color;
-        view_ = device_.createTextureView(graph.texture(source), view);
+        view_ = device_.createTextureView(graph.texture(source), view).takeValue();
         if (!view_)
             throw core::DiagnosticError("ORDERED-SMOKE-SOURCE-VIEW");
         DescriptorBindingWrite write;
@@ -158,23 +158,19 @@ public:
             .writeAttachment(canvas, ResourceState::ColorAttachment, LoadOp::Clear, StoreOp::Store)
             .executeRenderPass([this, extent](render_graph::RenderPassContext& context) {
                 auto& pass = context.renderPass();
-                core::requireSuccessfulResult(
-                    pass.setPipeline(*pipelines_[0]), "ORDERED-SMOKE-PIPELINE");
-                core::requireSuccessfulResult(
-                    pass.setViewport({0, 0, float(extent.width), float(extent.height), 0, 1}),
-                    "ORDERED-SMOKE-VIEWPORT");
-                core::requireSuccessfulResult(
-                    pass.setScissor({0, 0, extent.width, extent.height}), "ORDERED-SMOKE-SCISSOR");
-                core::requireSuccessfulResult(
-                    pass.bindVertexBuffer(3, *vertex_), "ORDERED-SMOKE-VERTEX");
-                core::requireSuccessfulResult(
-                    pass.bindDescriptorSet(0, *descriptors_), "ORDERED-SMOKE-DESCRIPTOR");
+                (pass.setPipeline(*pipelines_[0])).status().requireSuccess();
+                (pass.setViewport({0, 0, float(extent.width), float(extent.height), 0, 1}))
+                    .status()
+                    .requireSuccess();
+                (pass.setScissor({0, 0, extent.width, extent.height})).status().requireSuccess();
+                (pass.bindVertexBuffer(3, *vertex_)).status().requireSuccess();
+                (pass.bindDescriptorSet(0, *descriptors_)).status().requireSuccess();
                 const std::array<float, 8> push{0, 0, 0, 0, 1, 1, 1, 0};
-                core::requireSuccessfulResult(
-                    pass.pushConstants(
-                        ShaderStage::Vertex | ShaderStage::Fragment, 0, sizeof(push), push.data()),
-                    "ORDERED-SMOKE-PUSH");
-                core::requireSuccessfulResult(pass.draw(3, 1, 0, 0), "ORDERED-SMOKE-DRAW");
+                (pass.pushConstants(
+                     ShaderStage::Vertex | ShaderStage::Fragment, 0, sizeof(push), push.data()))
+                    .status()
+                    .requireSuccess();
+                (pass.draw(3, 1, 0, 0)).status().requireSuccess();
                 bool retainedRejected = false;
                 try {
                     ring_->resetOrdered(0, *execution_);
@@ -224,7 +220,7 @@ public:
                 dynamic_cast<WebGlRenderPipeline*>(depthPipeline.get())->impl->definition);
             state.depthFormat = state.depthStencil.format = TextureFormat::Unknown;
             state.shaderPackage = nullptr;
-            auto pipeline = core::shareUnique(device->createRenderPipeline(state));
+            auto pipeline = core::shareUnique(device->createRenderPipeline(state).takeValue());
             if (!pipeline)
                 throw core::DiagnosticError(device->diagnostic());
             if (const auto* id = device->enableSurfaceLifecycle({1, true, 8}))
@@ -235,31 +231,38 @@ public:
             request.maxSubmissions = 12;
             request.maxCpuMetadataBytes = 256 * 1024;
             request.requirements = {1, 1, 64, 64, 4, 32, 32, 0, 2};
-            const char* id = nullptr;
             auto executionQuota =
                 core::makeShared<core::CpuMemoryQuota>(request.maxCpuMetadataBytes);
-            const auto rejectRequest = [&](OrderedGraphicsExecutionRequest invalid) {
+            const auto rejectRequest = [&](OrderedGraphicsExecutionRequest invalid,
+                                           const char* expected) {
                 const auto rejected =
-                    device->createOrderedGraphicsExecution(invalid, executionQuota, id);
-                if (rejected || !id)
+                    device->createOrderedGraphicsExecution(invalid, executionQuota);
+                if (rejected || rejected.status().diagnosticIdView() != expected
+                    || executionQuota->liveBytes())
                     throw core::DiagnosticError("ORDERED-SMOKE-INVALID-REQUEST-ADMITTED");
+                return rejected.status();
             };
             auto invalid = request;
             invalid.prototypeOptIn = false;
-            rejectRequest(invalid);
+            const auto firstRejection =
+                rejectRequest(invalid, "RHI-ORDERED-GRAPHICS-EXECUTION-REQUEST");
             invalid = request;
             invalid.maxSubmissions = UINT32_MAX;
-            rejectRequest(invalid);
+            rejectRequest(invalid, "RHI-ORDERED-GRAPHICS-EXECUTION-REQUEST");
             invalid = request;
             invalid.requirements.compute = true;
-            rejectRequest(invalid);
+            rejectRequest(invalid, "RHI-ORDERED-GRAPHICS-WORKLOAD-UNSUPPORTED");
+            invalid = request;
+            invalid.requirements.gpuCompletion = true;
+            rejectRequest(invalid, "RHI-ORDERED-GRAPHICS-WORKLOAD-UNSUPPORTED");
             invalid = request;
             ++invalid.maxCpuMetadataBytes;
-            rejectRequest(invalid);
-            auto execution = core::shareUnique(
-                device->createOrderedGraphicsExecution(request, executionQuota, id));
-            if (!execution)
-                throw core::DiagnosticError(id);
+            rejectRequest(invalid, "RHI-ORDERED-GRAPHICS-CPU-QUOTA");
+            auto createdExecution = device->createOrderedGraphicsExecution(request, executionQuota);
+            createdExecution.status().requireSuccess();
+            auto execution = core::shareUnique(std::move(createdExecution).takeValue());
+            if (firstRejection.diagnosticIdView() != "RHI-ORDERED-GRAPHICS-EXECUTION-REQUEST")
+                throw core::DiagnosticError("ORDERED-SMOKE-CREATION-DIAGNOSTIC-CUSTODY");
             OrderedGraphicsWorkload workload(*device, pipeline, execution);
             platform::RenderSystemOrderedGraphicsDesc desc;
             desc.contractVersion = 1;
@@ -316,10 +319,10 @@ public:
             rejectGraph(4, "RG-ORDERED-GRAPH-ATTACHMENT-REQUIREMENTS");
             rejectGraph(5, "RG-ORDERED-GRAPH-RESOURCE-REQUIREMENTS");
             rejectGraph(6, "RG-ORDERED-GRAPH-RESOURCE-REQUIREMENTS");
-            auto path = platform::RenderSystem::createOrderedGraphicsPath(
-                std::move(device), execution, desc, id);
-            if (!path)
-                throw core::DiagnosticError(id);
+            auto createdPath = platform::RenderSystem::createOrderedGraphicsPath(
+                std::move(device), execution, desc);
+            createdPath.status().requireSuccess();
+            auto path = std::move(createdPath).takeValue();
             auto render = [&](unsigned width, unsigned height) {
                 if (!nextFrame())
                     throw core::DiagnosticError("ORDERED-SMOKE-RAF");
@@ -327,7 +330,7 @@ public:
                 if (!result.success)
                     throw core::DiagnosticError(result.diagnostics);
                 if (!result.workAccepted || !result.presented || !result.recycled
-                    || result.gpuCompletionClaimed || result.executedPasses != 2)
+                    || result.executedPasses != 2)
                     throw core::DiagnosticError("ORDERED-SMOKE-RESULT");
                 std::array<std::uint8_t, 64 * 64 * 4> pixels{};
                 glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
@@ -359,7 +362,7 @@ public:
                 path->resize({64, 64}), "ORDERED-SMOKE-RESTORE-ORIGINAL-EXTENT");
             core::requireSuccessfulResult(path->resize({0, 0}), "ORDERED-SMOKE-ZERO-EXTENT");
             const auto zero = path->renderFrame(workload);
-            if (zero.success || zero.workAccepted || zero.gpuCompletionClaimed)
+            if (zero.success || zero.workAccepted)
                 throw core::DiagnosticError("ORDERED-SMOKE-ZERO-EXTENT-ADMITTED");
             core::requireSuccessfulResult(
                 path->resize({64, 64}), "ORDERED-SMOKE-ZERO-EXTENT-RESTORE");
@@ -375,7 +378,7 @@ public:
                 workload.onRecorded = faultOnUnbind;
                 const auto failed = path->renderFrame(workload);
                 if (failed.success || !failed.workAccepted || failed.presented
-                    || failed.gpuCompletionClaimed || failed.diagnostics.empty())
+                    || failed.diagnostics.empty())
                     throw core::DiagnosticError("ORDERED-SMOKE-PARTIAL-ISSUE-RESULT");
                 const auto retry = path->renderFrame(workload);
                 if (retry.success || retry.workAccepted)

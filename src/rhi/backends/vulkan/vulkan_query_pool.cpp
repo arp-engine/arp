@@ -412,37 +412,37 @@ void VulkanRhiQueryPoolPayload::markCompleted(
         control.invalidate();
 }
 
-rhi::CommandValidationResult VulkanRhiQueryPoolPayload::reset()
+rhi::Status VulkanRhiQueryPoolPayload::reset()
 {
     std::lock_guard lock(mutex_);
     if (!runtime_)
-        return {false, "RHI-VULKAN-TIMESTAMP-RUNTIME-UNAVAILABLE", 0};
+        return rhi::Status::failure("RHI-VULKAN-TIMESTAMP-RUNTIME-UNAVAILABLE");
     if (const auto* diagnostic = runtime_->timestampQueryDiagnostic())
-        return {false, diagnostic, 0};
+        return rhi::Status::failure(diagnostic);
     // Every slot must admit the revision before touching the native pool.
     for (const auto& slot : slots_) {
         if (slot->pending() || !SlotControl::resettable(slot->phase()))
-            return {false, "RHI-VULKAN-QUERY-POOL-RESET-WAITING-FOR-COMPLETION", 0};
+            return rhi::Status::failure("RHI-VULKAN-QUERY-POOL-RESET-WAITING-FOR-COMPLETION");
         if (const auto* id = slot->preflight(SlotControl::Event::Reset))
-            return {false, id, 0};
+            return rhi::Status::failure(id);
     }
     const auto resetQueryPool =
         reinterpret_cast<PFN_vkResetQueryPool>(runtime_->getDeviceProcAddr("vkResetQueryPool"));
     if (!resetQueryPool || queryPool_ == VK_NULL_HANDLE)
-        return {false, "RHI-VULKAN-QUERY-POOL-RESET-ENTRYPOINT-MISSING", 0};
+        return rhi::Status::failure("RHI-VULKAN-QUERY-POOL-RESET-ENTRYPOINT-MISSING");
     resetQueryPool(
         runtime_->logicalDevice(), queryPool_, 0u, static_cast<std::uint32_t>(slots_.size()));
     for (const auto& slot : slots_) {
         if (const auto* id = slot->declare(SlotControl::Event::Reset)) {
             slot->invalidate();
-            return {false, id, 0};
+            return rhi::Status::failure(id);
         }
     }
     std::fill(completedTimestamps_.begin(), completedTimestamps_.end(), 0u);
-    return {true, "", 0};
+    return rhi::Status::success();
 }
 
-rhi::QueryExecutionStatus VulkanRhiQueryPoolPayload::executionStatus() const
+rhi::Result<rhi::QueryExecutionStatus> VulkanRhiQueryPoolPayload::executionStatus() const
 {
     rhi::QueryExecutionStatus status;
     status.type = rhi::QueryType::Timestamp;
@@ -453,12 +453,9 @@ rhi::QueryExecutionStatus VulkanRhiQueryPoolPayload::executionStatus() const
     status.resetSupported = status.creationSupported;
     status.asynchronousReadbackSupported = status.creationSupported;
     status.completionGatedLifetimeRequired = status.creationSupported;
-    if (!status.creationSupported) {
-        status.state = rhi::QueryExecutionState::Unsupported;
-        status.diagnostics =
-            diagnostic ? diagnostic : "RHI-VULKAN-QUERY-POOL-NATIVE-PAYLOAD-MISSING";
-        return status;
-    }
+    if (!status.creationSupported)
+        return rhi::Result<rhi::QueryExecutionStatus>::failure(
+            diagnostic ? diagnostic : "RHI-VULKAN-QUERY-POOL-NATIVE-PAYLOAD-MISSING");
     std::lock_guard lock(mutex_);
     bool hasDiagnosticFailure = false;
     bool hasPending = false;
@@ -488,7 +485,7 @@ rhi::QueryExecutionStatus VulkanRhiQueryPoolPayload::executionStatus() const
         status.state = rhi::QueryExecutionState::NotRecorded;
         status.diagnostics = "RHI-VULKAN-QUERY-POOL-NOT-RECORDED";
     }
-    return status;
+    return rhi::Result<rhi::QueryExecutionStatus>::success(std::move(status));
 }
 
 VulkanRhiQueryPool::VulkanRhiQueryPool(
@@ -528,20 +525,20 @@ const char* VulkanRhiQueryPool::validateOriginalBudget(
     return b.diagnostic();
 }
 
-std::shared_ptr<VulkanRhiQueryPool> VulkanRhiQueryPool::prepareOriginal(
+rhi::Result<std::shared_ptr<VulkanRhiQueryPool>> VulkanRhiQueryPool::prepareOriginal(
     const std::shared_ptr<VulkanRhiRuntime>& runtime,
     std::shared_ptr<const rhi::QueryPoolInputSnapshot> input,
     const VulkanOriginalQueryPoolBudget& budget,
-    std::shared_ptr<core::CpuMemoryQuota> quota,
-    const char*& diagnostic)
+    std::shared_ptr<core::CpuMemoryQuota> quota)
 {
-    diagnostic = validateOriginalBudget(budget);
-    if (diagnostic)
-        return {};
-    if (!quota || quota->limitBytes() != budget.maxCpuOwnerBytes) {
-        diagnostic = "RHI-VULKAN-ORIGINAL-QUERY-QUOTA";
-        return {};
-    }
+    using QueryResult = rhi::Result<std::shared_ptr<VulkanRhiQueryPool>>;
+    const auto refuse = [](const char* id) {
+        return QueryResult::failure(id);
+    };
+    if (const auto* id = validateOriginalBudget(budget))
+        return refuse(id);
+    if (!quota || quota->limitBytes() != budget.maxCpuOwnerBytes)
+        return refuse("RHI-VULKAN-ORIGINAL-QUERY-QUOTA");
     const auto decision =
         rhi::semantics::OriginalQueryCreationLowering::decide(rhi::Backend::Vulkan,
             budget.contractVersion,
@@ -549,25 +546,16 @@ std::shared_ptr<VulkanRhiQueryPool> VulkanRhiQueryPool::prepareOriginal(
             input,
             runtime ? runtime->originalQueryCreationFacts()
                     : rhi::semantics::OriginalQueryCreationFacts{});
-    diagnostic = decision.diagnostic();
     if (!decision.creationEligible())
-        return {};
-    if (core::SharedOwnerProjection::sameControlBlock(quota, input->originalMetadataQuota())) {
-        diagnostic = "RHI-VULKAN-ORIGINAL-QUERY-QUOTA-DOMAIN";
-        return {};
-    }
-    if (input->scalarFields().count() > budget.maxQuerySlots) {
-        diagnostic = "RHI-VULKAN-ORIGINAL-QUERY-SLOT-CAPACITY";
-        return {};
-    }
-    if (input->scopeIds().size() > budget.maxScopeIds) {
-        diagnostic = "RHI-VULKAN-ORIGINAL-QUERY-SCOPE-CAPACITY";
-        return {};
-    }
-    if (input->label().size() > budget.maxLabelBytes) {
-        diagnostic = "RHI-VULKAN-ORIGINAL-QUERY-LABEL-CAPACITY";
-        return {};
-    }
+        return refuse(decision.diagnostic());
+    if (core::SharedOwnerProjection::sameControlBlock(quota, input->originalMetadataQuota()))
+        return refuse("RHI-VULKAN-ORIGINAL-QUERY-QUOTA-DOMAIN");
+    if (input->scalarFields().count() > budget.maxQuerySlots)
+        return refuse("RHI-VULKAN-ORIGINAL-QUERY-SLOT-CAPACITY");
+    if (input->scopeIds().size() > budget.maxScopeIds)
+        return refuse("RHI-VULKAN-ORIGINAL-QUERY-SCOPE-CAPACITY");
+    if (input->label().size() > budget.maxLabelBytes)
+        return refuse("RHI-VULKAN-ORIGINAL-QUERY-LABEL-CAPACITY");
     try {
         core::CpuMemoryQuotaScope scope(quota);
         rhi::QueryPoolDesc desc;
@@ -586,25 +574,20 @@ std::shared_ptr<VulkanRhiQueryPool> VulkanRhiQueryPool::prepareOriginal(
         // Authenticate the original shared control block before native creation.
         // A short CPU quota must not create even an unpublished native pool.
         auto created = shareOriginal(std::move(wrapper));
-        if ((diagnostic = payload->createNativePool(created->count())))
-            return {};
+        if (const auto* id = payload->createNativePool(created->count()))
+            return refuse(id);
         const auto reset = created->reset();
-        if (!reset.success) {
-            // This gate provides a static diagnostic; never retain a pointer
-            // into the temporary CommandValidationResult's owned string.
-            diagnostic = runtime->timestampQueryDiagnostic();
-            if (!diagnostic)
-                diagnostic = "RHI-VULKAN-ORIGINAL-QUERY-INITIAL-RESET";
-            return {};
+        if (!reset) {
+            // Preserve the existing original-creation diagnostic precedence.
+            const auto* id = runtime->timestampQueryDiagnostic();
+            return refuse(id ? id : "RHI-VULKAN-ORIGINAL-QUERY-INITIAL-RESET");
         }
-        diagnostic = nullptr;
-        return created;
+        return QueryResult::success(std::move(created));
     } catch (const std::bad_alloc&) {
-        diagnostic = "RHI-VULKAN-ORIGINAL-QUERY-CPU-ALLOCATION";
+        return refuse("RHI-VULKAN-ORIGINAL-QUERY-CPU-ALLOCATION");
     } catch (const std::length_error&) {
-        diagnostic = "RHI-VULKAN-ORIGINAL-QUERY-CPU-LENGTH";
+        return refuse("RHI-VULKAN-ORIGINAL-QUERY-CPU-LENGTH");
     }
-    return {};
 }
 
 std::shared_ptr<const rhi::QueryPoolInputSnapshot>
@@ -650,12 +633,12 @@ const char* VulkanRhiQueryPool::validateOriginalInput(
         : "RHI-VULKAN-ORIGINAL-QUERY-INPUT";
 }
 
-arp::core::UniquePtr<rhi::QueryPool> createVulkanRhiQueryPool(
+rhi::Result<core::UniquePtr<rhi::QueryPool>> createVulkanRhiQueryPool(
     const std::shared_ptr<VulkanRhiRuntime>& runtime, const rhi::QueryPoolDesc& desc)
 {
-    const auto refuse = [](const char* diagnostic) -> core::UniquePtr<rhi::QueryPool> {
-        rhi::RhiErrorHandler::get().report(rhi::RhiSeverity::Error, diagnostic);
-        return {};
+    using QueryResult = rhi::Result<core::UniquePtr<rhi::QueryPool>>;
+    const auto refuse = [](const char* diagnostic) {
+        return QueryResult::failure(diagnostic);
     };
     if (!runtime)
         return refuse("RHI-VULKAN-TIMESTAMP-RUNTIME-UNAVAILABLE");
@@ -676,9 +659,9 @@ arp::core::UniquePtr<rhi::QueryPool> createVulkanRhiQueryPool(
             return refuse(diagnostic);
         // Host reset permits later timestamp writes inside render passes.
         const auto reset = created->reset();
-        if (!reset.success)
-            return refuse(reset.diagnostics.c_str());
-        return created;
+        if (!reset)
+            return refuse(reset.diagnosticId());
+        return QueryResult::success(std::move(created));
     } catch (const std::bad_alloc&) {
         return refuse("RHI-VULKAN-TIMESTAMP-CPU-ALLOCATION-FAILED");
     } catch (const std::length_error&) {
@@ -691,37 +674,17 @@ const VulkanRhiQueryPool* asVulkanRhiQueryPool(const rhi::QueryPool& pool)
     return dynamic_cast<const VulkanRhiQueryPool*>(&pool);
 }
 
-rhi::CommandValidationResult VulkanRhiQueryPool::reset()
+rhi::Status VulkanRhiQueryPool::executeReset()
 {
-    if (const auto* id = originalFactoryLifetimeDiagnostic())
-        return {false, id, 0};
     return payload_ ? payload_->reset()
-                    : rhi::CommandValidationResult{
-                          false,
-                          "RHI-VULKAN-QUERY-POOL-PAYLOAD-MISSING",
-                          0,
-                      };
+                    : rhi::Status::failure("RHI-VULKAN-QUERY-POOL-PAYLOAD-MISSING");
 }
 
-rhi::QueryExecutionStatus VulkanRhiQueryPool::executionStatus() const
+rhi::Result<rhi::QueryExecutionStatus> VulkanRhiQueryPool::executeStatusObservation() const
 {
-    if (const auto* id = originalFactoryLifetimeDiagnostic()) {
-        rhi::QueryExecutionStatus status;
-        status.type = desc_.type;
-        status.count = desc_.count;
-        status.state = rhi::QueryExecutionState::DiagnosticFailure;
-        status.diagnostics = id;
-        return status;
-    }
-    if (payload_) {
-        return payload_->executionStatus();
-    }
-    rhi::QueryExecutionStatus status;
-    status.type = desc_.type;
-    status.state = rhi::QueryExecutionState::DiagnosticFailure;
-    status.count = desc_.count;
-    status.diagnostics = "RHI-VULKAN-QUERY-POOL-PAYLOAD-MISSING";
-    return status;
+    return payload_
+        ? payload_->executionStatus()
+        : rhi::Result<rhi::QueryExecutionStatus>::failure("RHI-VULKAN-QUERY-POOL-PAYLOAD-MISSING");
 }
 
 } // namespace arp::rhi_vulkan

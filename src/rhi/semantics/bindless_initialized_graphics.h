@@ -53,6 +53,9 @@ public:
         bool initializedShader,
         bool producedAttachments) noexcept
     {
+        if (backend == Backend::WebGPU)
+            return "RHI-WEBGPU-BINDLESS-UNSUPPORTED";
+
         if (requested != version)
             return "RHI-BINDLESS-INITIALIZED-GRAPHICS-VERSION";
         if (!initializedGeometry || !initializedShader)

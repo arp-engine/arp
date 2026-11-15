@@ -4,16 +4,18 @@
 #include "rhi/backends/vulkan/vulkan_graphics_pass.h"
 #include "rhi/backends/vulkan/vulkan_native_commands.h"
 #include "rhi/backends/vulkan/vulkan_render_pass_storage.h"
-#include "rhi/frontend/command_recorded_state.h"
+#include "rhi/frontend/command/command_recorded_state.h"
 #include "tests/fixtures/cpu_quota_factory_fixture.h"
 #include "tests/fixtures/renderdoc_capture.h"
 #include "tests/fixtures/vulkan_headless_runtime.h"
+#include "tests/fixtures/vulkan_submission_admission_fixture.h"
 
 #include <algorithm>
 #include <array>
 #include <cassert>
 #include <cstdio>
 #include <string_view>
+#include <utility>
 
 #ifdef NDEBUG
 #error Render pass storage tests require assertions
@@ -27,6 +29,8 @@ constexpr std::uint64_t bytes = 65536u;
 
 class Fixture final {
 public:
+    std::shared_ptr<VulkanRhiRuntime> runtime;
+
     Fixture(const std::shared_ptr<VulkanRhiRuntime>& runtime,
         LoadOp load = LoadOp::Clear,
         StoreOp storeOp = StoreOp::Store,
@@ -35,6 +39,7 @@ public:
         std::optional<LoadOp> secondLoad = {},
         bool recording = false,
         unsigned invalidRecording = 0u)
+        : runtime(runtime)
     {
         for (auto& quota : quotas)
             quota = core::makeShared<core::CpuMemoryQuota>(bytes);
@@ -42,14 +47,16 @@ public:
         desc.runtime = runtime;
         desc.capabilityContract.backend = Backend::Vulkan;
         desc.memoryBudgetBytes = 1024u * 1024u;
-        device = createVulkanRhiDevice(desc);
-        assert(
-            device && !device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, quotas[0]));
+        device = createVulkanRhiDevice(desc).takeValue();
+        assert(device
+            && device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, quotas[0]).ok());
         if (originalContent)
-            assert(!device->prepareOriginalDeviceNativeResultLoss(
-                {1u, true, 1u, 2u, bytes}, quotas[6]));
-        assert(!device->prepareOriginalResourceRegistration(
-            {1u, true, 0u, 2u, 2u, 11u, bytes}, quotas[1]));
+            assert(
+                device->prepareOriginalDeviceNativeResultLoss({1u, true, 1u, 2u, bytes}, quotas[6])
+                    .ok());
+        assert(device
+                ->prepareOriginalResourceRegistration({1u, true, 0u, 2u, 2u, 11u, bytes}, quotas[1])
+                .ok());
         using Sources = OriginalCommandResourceSources;
         std::array<Sources::Source, 4u> sources;
         std::array<GpuResourceId, 2u> ids;
@@ -65,17 +72,18 @@ public:
                 const char* id = nullptr;
                 std::uint64_t footprint = 0u;
                 assert(!semantics::TextureUploadDestinationValidation::footprint(td, footprint));
-                const auto allocation = device->queryOriginalContentTextureAllocation(td, id, 4u);
+                const auto allocation =
+                    device->queryOriginalContentTextureAllocation(td, 4u).takeValue();
                 assert(allocation && !id);
                 OriginalTextureContentCreationBudget cb{
                     4u, true, 1u, 1u, footprint, 4u, bytes, 9u, allocation};
                 core::CpuMemoryQuotaScope scope(quotas[2]);
-                texture = device->createOriginalContentTexture(td, cb, quotas[5], id);
+                texture = device->createOriginalContentTexture(td, cb, quotas[5]).takeValue();
                 if (id)
                     std::fprintf(stderr, "attachment content creation: %s\n", id);
                 assert(!id);
             } else
-                texture = device->createTexture(td);
+                texture = device->createTexture(td).takeValue();
             assert(texture);
             TextureViewDesc vd;
             vd.label = core::pmr::String(256u, 'v');
@@ -84,7 +92,7 @@ public:
             vd.baseMipLevel = 1u;
             vd.baseArrayLayer = 2u;
             vd.aspect = i ? TextureAspect::Depth : TextureAspect::Color;
-            auto view = device->createTextureView(*texture, vd);
+            auto view = device->createTextureView(*texture, vd).takeValue();
             assert(view);
             ids[i] = view->id();
             const char* id = nullptr;
@@ -333,12 +341,12 @@ public:
     unsigned queryPoolCreations = 0u, queryResets = 0u, timestampWrites = 0u;
     unsigned queueInvocations = 0u;
     bool failQueue = false;
-    const char* missing = nullptr;
+    inline static const char* missing = nullptr;
 
     static PFN_vkVoidFunction VKAPI_CALL resolver(VkDevice device, const char* name)
     {
         const std::string_view entry(name);
-        if (active_ && active_->missing && entry == active_->missing)
+        if (missing && entry == missing)
             return nullptr;
         if (entry == "vkCreateRenderPass")
             return reinterpret_cast<PFN_vkVoidFunction>(createPass);
@@ -555,7 +563,14 @@ void verifyNativePreparation(const std::shared_ptr<VulkanRhiRuntime>& runtime)
                             const OriginalRenderPassPreparationRequest& request,
                             core::pmr::String& diagnostic) {
         return createVulkanRhiCommandEncoderWithColdRenderPasses(
-            resources, {}, nullptr, capabilities, f.program, *f.device, request, diagnostic);
+            VulkanRhiNativeResourceAllocator(f.runtime),
+            {},
+            nullptr,
+            capabilities,
+            f.program,
+            *f.device,
+            request,
+            diagnostic);
     };
     for (const auto version : {1u, 2u}) {
         for (const auto load : {LoadOp::Load, LoadOp::Clear, LoadOp::DontCare})
@@ -587,7 +602,7 @@ void verifyNativePreparation(const std::shared_ptr<VulkanRhiRuntime>& runtime)
                     // admission merely by pointing at the authentic object's bytes.
                     const std::shared_ptr<const RenderPassArguments> foreign(f.program, pass.get());
                     std::uint32_t commands = 0u;
-                    bool active = false;
+                    RecordingLifecycle active;
                     BindlessIndirectDeclarations indirect(0u);
                     assert(!test::CpuQuotaFactoryFixture::verifyHotNoAllocation(
                         f.quotas, [&]() noexcept -> const char* {
@@ -595,11 +610,11 @@ void verifyNativePreparation(const std::shared_ptr<VulkanRhiRuntime>& runtime)
                                 commands, active, 1u, indirect, {}));
                             assert(!createVulkanRhiColdRenderPassEncoder(
                                 commands, active, 1u, indirect, foreign));
-                            assert(!commands && !active);
+                            assert(!commands && active.state() == CommandRecordingState::Recording);
                             return nullptr;
                         }));
                 }
-                const auto count = encoder->lastValidation().recordedCommandCount;
+                const auto count = encoder->recordedCommandCount();
                 assert(!count);
                 assert(!test::CpuQuotaFactoryFixture::verifyHotNoAllocation(
                     f.quotas, [&]() noexcept -> const char* {
@@ -623,7 +638,7 @@ void verifyNativePreparation(const std::shared_ptr<VulkanRhiRuntime>& runtime)
                         }
                         const auto absent = inspectVulkanRhiColdRenderPass(*encoder, 2u);
                         assert(!absent.wrapper && !absent.original && !absent.descriptor);
-                        assert(encoder->lastValidation().recordedCommandCount == count);
+                        assert(encoder->recordedCommandCount() == count);
                         return nullptr;
                     }));
                 assert(!test::CpuQuotaFactoryFixture::verifyHotNoAllocation(
@@ -661,9 +676,12 @@ void verifyNativePreparation(const std::shared_ptr<VulkanRhiRuntime>& runtime)
                  "vkDestroyRenderPass",
                  "vkDestroyImageView",
                  "vkDestroyFramebuffer"}) {
-            Fixture f(runtime);
+            NativePassProbe::missing = missing;
+            tests::VulkanHeadlessRuntime cold(false, NativePassProbe::resolver);
+            NativePassProbe::missing = nullptr;
+            assert(cold.runtime());
+            Fixture f(cold.runtime());
             NativePassProbe probe(f);
-            probe.missing = missing;
             core::pmr::String diagnostic;
             assert(!create(f, {version, true, f.budget, 8u, version == 2u ? 2u : 0u}, diagnostic)
                 && !probe.attempts
@@ -757,7 +775,14 @@ void verifyContentObservations(const std::shared_ptr<VulkanRhiRuntime>& runtime)
                             const OriginalRenderPassPreparationRequest& request,
                             core::pmr::String& diagnostic) {
         return createVulkanRhiCommandEncoderWithColdRenderPasses(
-            resources, {}, nullptr, capabilities, f.program, *f.device, request, diagnostic);
+            VulkanRhiNativeResourceAllocator(f.runtime),
+            {},
+            nullptr,
+            capabilities,
+            f.program,
+            *f.device,
+            request,
+            diagnostic);
     };
     const auto reject = [&](Fixture& f, const OriginalRenderPassContentBudget& budget) {
         std::size_t callbacks = 0u;
@@ -900,9 +925,12 @@ void verifyContentObservations(const std::shared_ptr<VulkanRhiRuntime>& runtime)
              "vkDestroyRenderPass",
              "vkDestroyImageView",
              "vkDestroyFramebuffer"}) {
-        Fixture f(runtime, LoadOp::Clear, StoreOp::Store, false, true);
+        NativePassProbe::missing = missing;
+        tests::VulkanHeadlessRuntime cold(false, NativePassProbe::resolver);
+        NativePassProbe::missing = nullptr;
+        assert(cold.runtime());
+        Fixture f(cold.runtime(), LoadOp::Clear, StoreOp::Store, false, true);
         NativePassProbe probe(f);
-        probe.missing = missing;
         core::pmr::String diagnostic;
         assert(!create(f, requestFor(f), diagnostic) && !probe.attempts
             && diagnostic == "RHI-VULKAN-COLD-RENDER-PASS-PREPARATION-ENTRYPOINT");
@@ -997,7 +1025,14 @@ void verifyOrdinaryAttachmentRecording(const std::shared_ptr<VulkanRhiRuntime>& 
     };
     const auto create = [&](Fixture& f, const auto& request, core::pmr::String& diagnostic) {
         return createVulkanRhiCommandEncoderWithColdRenderPasses(
-            resources, {}, nullptr, capabilities, f.program, *f.device, request, diagnostic);
+            VulkanRhiNativeResourceAllocator(f.runtime),
+            {},
+            nullptr,
+            capabilities,
+            f.program,
+            *f.device,
+            request,
+            diagnostic);
     };
     const auto passAt = [](Fixture& f, std::size_t command) -> const RenderPassDesc& {
         return std::get<std::shared_ptr<const RenderPassArguments>>(
@@ -1007,10 +1042,10 @@ void verifyOrdinaryAttachmentRecording(const std::shared_ptr<VulkanRhiRuntime>& 
     const auto record = [&](Fixture& f, CommandEncoder& encoder) {
         for (std::size_t p = 0u; p < 2u; ++p) {
             for (std::size_t i = 0u; i < 2u; ++i)
-                assert(encoder.transition(*f.textureObjects[i], f.barriers[p * 2u + i]).success);
+                assert(encoder.transition(*f.textureObjects[i], f.barriers[p * 2u + i]).ok());
             const auto cold = inspectVulkanRhiColdRenderPass(encoder, p);
             auto pass = encoder.beginRenderPass(passAt(f, p ? 6u : 2u));
-            assert(pass && pass.get() == cold.wrapper && pass->end().success);
+            assert(pass && pass.value().get() == cold.wrapper && pass.value()->end().ok());
         }
     };
     for (unsigned invalid = 1u; invalid <= 5u; ++invalid) {
@@ -1033,9 +1068,12 @@ void verifyOrdinaryAttachmentRecording(const std::shared_ptr<VulkanRhiRuntime>& 
     }
     for (const char* missing :
         {"vkCmdBeginRenderPass", "vkCmdEndRenderPass", "vkCmdPipelineBarrier"}) {
-        Fixture f(runtime, LoadOp::Clear, StoreOp::Store, false, true, {}, true);
+        NativePassProbe::missing = missing;
+        tests::VulkanHeadlessRuntime cold(false, NativePassProbe::resolver);
+        NativePassProbe::missing = nullptr;
+        assert(cold.runtime());
+        Fixture f(cold.runtime(), LoadOp::Clear, StoreOp::Store, false, true, {}, true);
         NativePassProbe probe(f);
-        probe.missing = missing;
         core::pmr::String diagnostic;
         assert(!create(f, requestFor(f), diagnostic) && !probe.attempts
             && diagnostic == "RHI-ORDINARY-ATTACHMENT-RECORDING-ENTRYPOINT");
@@ -1087,24 +1125,28 @@ void verifyOrdinaryAttachmentRecording(const std::shared_ptr<VulkanRhiRuntime>& 
             std::fprintf(stderr, "ordinary attachment cold factory: %s\n", diagnostic.c_str());
         assert(encoder);
         auto native = vulkanRhiCommandPayload(*encoder);
+        auto expectedPools = probe.queryPoolCreations;
+        auto expectedResets = probe.queryResets;
+        auto expectedWrites = probe.timestampWrites;
         const auto range = f.barriers[0].textureSubresources;
         const auto initial = f.parentAt(0u).observeOriginalContent(range);
         assert(initial && initial->contentGeneration() == 0u);
-        core::UniquePtr<CommandBuffer> finished;
+        auto finished = arp::rhi::Result<arp::core::UniquePtr<CommandBuffer>>::failure(
+            "TEST-RECORDING-NOT-ATTEMPTED");
         std::optional<tests::RenderDocCaptureScope> capture;
         if (mode == 5u)
             capture.emplace();
         assert(!test::CpuQuotaFactoryFixture::verifyHotNoAllocation(
             f.quotas, [&]() noexcept -> const char* {
                 if (mode == 0u) {
-                    assert(encoder->transition(*f.textureObjects[0], f.barriers[0]).success);
+                    assert(encoder->transition(*f.textureObjects[0], f.barriers[0]).ok());
                     assert(!f.parentAt(0u).observeOriginalContent(range));
                     return nullptr;
                 }
                 if (mode == 2u) {
                     auto wrong = f.barriers[0];
                     wrong.textureSubresources.baseMipLevel = 0u;
-                    assert(!encoder->transition(*f.textureObjects[0], wrong).success
+                    assert(!encoder->transition(*f.textureObjects[0], wrong).ok()
                         && !encoder->finish());
                     return nullptr;
                 }
@@ -1114,11 +1156,11 @@ void verifyOrdinaryAttachmentRecording(const std::shared_ptr<VulkanRhiRuntime>& 
                 }
                 record(f, *encoder);
                 finished = encoder->finish();
-                assert(finished && !acceptRecordedCommandOwnership(*finished));
+                assert(finished && !acceptRecordedCommandOwnership(*finished.value()));
                 return nullptr;
             }));
         if (mode < 4u) {
-            finished.reset();
+            finished = decltype(finished)::failure("TEST-RECORDING-RELEASED");
             encoder.reset();
             const auto restored = f.parentAt(0u).observeOriginalContent(range);
             assert(restored
@@ -1131,22 +1173,30 @@ void verifyOrdinaryAttachmentRecording(const std::shared_ptr<VulkanRhiRuntime>& 
             auto gate = VulkanRhiTimelineSemaphorePayload::create(runtime, 0u, diagnostic);
             assert(gate);
             if (mode == 4u) {
-                probe.missing = "vkQueueSubmit";
-                assert(!native->submit({gate, 1u}, diagnostic) && !probe.queueInvocations
-                    && !f.parentAt(0u).observeOriginalContent(range));
-                probe.missing = nullptr;
+                tests::VulkanSubmissionAdmissionFixture::verifyColdMissingEntrypoints();
+                {
+                    tests::VulkanSubmissionAdmissionFixture pressure(runtime);
+                    const auto calls = probe.queueInvocations;
+                    assert(!native->submit({gate, 1u}, diagnostic)
+                        && diagnostic == "RHI-VULKAN-SUBMISSION-RETIREMENT-CAPACITY"
+                        && probe.queueInvocations == calls
+                        && !f.parentAt(0u).observeOriginalContent(range));
+                }
+                expectedPools = probe.queryPoolCreations;
+                expectedResets = probe.queryResets;
+                expectedWrites = probe.timestampWrites;
             }
             assert(!test::CpuQuotaFactoryFixture::verifyHotNoAllocation(
                 f.quotas, [&]() noexcept -> const char* {
                     assert(native->submit({gate, 1u}, diagnostic));
-                    assert(acceptRecordedCommandOwnership(*finished));
+                    assert(acceptRecordedCommandOwnership(*finished.value()));
                     assert(!native->submittedFenceCompleted()
                         && !f.parentAt(0u).observeOriginalContent(range)
                         && !f.parentAt(0u).observeOriginalCommittedState(range));
                     return nullptr;
                 }));
             if (mode == 5u) {
-                finished.reset();
+                finished = decltype(finished)::failure("TEST-RECORDING-RELEASED");
                 encoder.reset();
             }
             assert(gate->hostSignal(1u) == VK_SUCCESS);
@@ -1178,9 +1228,9 @@ void verifyOrdinaryAttachmentRecording(const std::shared_ptr<VulkanRhiRuntime>& 
                     && other->state() == common::OriginalTextureContentControl::State::Uninitialized
                     && otherState && otherState->state() == ResourceState::Undefined);
             }
-            assert(probe.created == probe.destroyed && !probe.queryPoolCreations
-                && !probe.queryResets && !probe.timestampWrites);
-            finished.reset();
+            assert(probe.created == probe.destroyed && probe.queryPoolCreations == expectedPools
+                && probe.queryResets == expectedResets && probe.timestampWrites == expectedWrites);
+            finished = decltype(finished)::failure("TEST-RECORDING-RELEASED");
             encoder.reset();
         }
         native.reset();
@@ -1198,22 +1248,23 @@ void verifyOrdinaryAttachmentRecording(const std::shared_ptr<VulkanRhiRuntime>& 
         assert(!test::CpuQuotaFactoryFixture::verifyHotNoAllocation(
             f.quotas, [&]() noexcept -> const char* {
                 for (std::size_t i = 0u; i < 2u; ++i)
-                    assert(encoder->transition(*f.textureObjects[i], f.barriers[i]).success);
+                    assert(encoder->transition(*f.textureObjects[i], f.barriers[i]).ok());
                 if (!rejection)
                     assert(!encoder->beginRenderPass(foreignDescriptor));
                 else {
                     auto pass = encoder->beginRenderPass(passAt(f, 2u));
-                    assert(pass && !pass->draw(3u, 1u, 0u, 0u).success && !pass->end().success);
+                    assert(pass && !pass.value()->draw(3u, 1u, 0u, 0u).ok()
+                        && !pass.value()->end().ok());
                 }
                 assert(!probe.queueInvocations);
                 return nullptr;
             }));
-        // This public observer returns an owning string copy; observe the
-        // already-published failure outside the recording allocation probe.
+        // Subsequent finish preserves the terminal failure in its owned Result.
         if (rejection) {
-            const auto failure = encoder->lastValidation();
-            assert(!failure.success
-                && failure.diagnostics == "RHI-ORDINARY-ATTACHMENT-RECORDING-COMMAND-PROFILE");
+            const auto failure = encoder->finish();
+            assert(!failure
+                && failure.status().diagnosticIdView()
+                    == "RHI-ORDINARY-ATTACHMENT-RECORDING-COMMAND-PROFILE");
         }
         assert(!test::CpuQuotaFactoryFixture::verifyHotNoAllocation(
             f.quotas, [&]() noexcept -> const char* {
@@ -1233,7 +1284,8 @@ void verifyOrdinaryAttachmentRecording(const std::shared_ptr<VulkanRhiRuntime>& 
             auto encoder = create(f, requestFor(f), diagnostic);
             assert(encoder);
             auto native = vulkanRhiCommandPayload(*encoder);
-            core::UniquePtr<CommandBuffer> finished;
+            auto finished = arp::rhi::Result<arp::core::UniquePtr<CommandBuffer>>::failure(
+                "TEST-RECORDING-NOT-ATTEMPTED");
             assert(!test::CpuQuotaFactoryFixture::verifyHotNoAllocation(
                 f.quotas, [&]() noexcept -> const char* {
                     record(f, *encoder);
@@ -1282,7 +1334,7 @@ void verifyOrdinaryAttachmentRecording(const std::shared_ptr<VulkanRhiRuntime>& 
         assert(finished);
         probe.failQueue = true;
         assert(!native->submit(diagnostic) && probe.queueInvocations == 1u && !probe.destroyed);
-        finished.reset();
+        std::move(finished).takeValue().reset();
         encoder.reset();
         assert(!f.parentAt(0u).observeOriginalContent(f.barriers[0].textureSubresources)
             && !native->submittedFenceCompleted());

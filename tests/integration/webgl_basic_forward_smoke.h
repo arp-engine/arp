@@ -97,20 +97,14 @@ public:
                 StoreOp::Store)
             .executeRenderPass([diagnostic](render_graph::RenderPassContext& context) {
                 auto& pass = context.renderPass();
-                core::requireSuccessfulResult(
-                    pass.setPipeline(*diagnostic->pipeline), "BASIC-DEPTH-PIPELINE");
-                core::requireSuccessfulResult(
-                    pass.setViewport({0, 0, 64, 64, 0, 1}), "BASIC-DEPTH-VIEWPORT");
-                core::requireSuccessfulResult(
-                    pass.setScissor({0, 0, 64, 64}), "BASIC-DEPTH-SCISSOR");
-                core::requireSuccessfulResult(
-                    pass.bindVertexBuffer(0, *diagnostic->vertices), "BASIC-DEPTH-VERTEX");
-                core::requireSuccessfulResult(
-                    pass.bindDescriptorSet(0, *diagnostic->set), "BASIC-DEPTH-DESCRIPTOR");
+                (pass.setPipeline(*diagnostic->pipeline)).status().requireSuccess();
+                (pass.setViewport({0, 0, 64, 64, 0, 1})).status().requireSuccess();
+                (pass.setScissor({0, 0, 64, 64})).status().requireSuccess();
+                (pass.bindVertexBuffer(0, *diagnostic->vertices)).status().requireSuccess();
+                (pass.bindDescriptorSet(0, *diagnostic->set)).status().requireSuccess();
                 const core::Vec4 map{.5f, -.5f, .5f, .5f};
-                core::requireSuccessfulResult(
-                    pass.pushConstants(ShaderStage::Vertex, 0, 16, &map), "BASIC-DEPTH-MAPPING");
-                core::requireSuccessfulResult(pass.draw(6, 1, 0, 0), "BASIC-DEPTH-DRAW");
+                (pass.pushConstants(ShaderStage::Vertex, 0, 16, &map)).status().requireSuccess();
+                (pass.draw(6, 1, 0, 0)).status().requireSuccess();
             });
         const auto extent = graph.texture(target).desc().extent;
         renderer::ui::UiDrawCommand fullscreen;
@@ -188,7 +182,7 @@ public:
                 {2, DescriptorType::Sampler, ShaderStage::Fragment}}});
         ld.descriptorSets.push_back({0, "BasicForwardSet"});
         ld.pushConstantRanges.push_back({ShaderStage::Fragment, 0, 80});
-        auto layout = core::shareUnique(device->createPipelineLayout(ld));
+        auto layout = core::shareUnique(device->createPipelineLayout(ld).takeValue());
         const char* id = nullptr;
         if (!layout || (id = device->selectPipelineInputs(layout, basic, {1, {1, 1024, 4096}, {}})))
             throw core::DiagnosticError(id ? id : device->diagnostic());
@@ -219,7 +213,7 @@ public:
                 {1, 12, VertexFormat::Float32x3},
                 {2, 24, VertexFormat::Float32x2}};
             p.vertexBuffers.push_back(std::move(stream));
-            variants[i] = core::shareUnique(device->createRenderPipeline(p));
+            variants[i] = core::shareUnique(device->createRenderPipeline(p).takeValue());
             if (!variants[i])
                 throw core::DiagnosticError(device->diagnostic());
         }
@@ -229,7 +223,7 @@ public:
                 {1, DescriptorType::Sampler, ShaderStage::Fragment}}});
         gd.descriptorSets.push_back({0, "GuiBitmapSet"});
         gd.pushConstantRanges.push_back({ShaderStage::Vertex, 0, 64});
-        auto guiLayout = core::shareUnique(device->createPipelineLayout(gd));
+        auto guiLayout = core::shareUnique(device->createPipelineLayout(gd).takeValue());
         if (!guiLayout
             || (id = device->selectPipelineInputs(guiLayout, overlay, {1, {1, 1024, 4096}, {}})))
             throw core::DiagnosticError(id ? id : device->diagnostic());
@@ -249,7 +243,7 @@ public:
         gs.strideBytes = 8;
         gs.attributes = {{0, 0, VertexFormat::Float32x2}};
         gp.vertexBuffers.push_back(std::move(gs));
-        auto guiPipeline = core::shareUnique(device->createRenderPipeline(gp));
+        auto guiPipeline = core::shareUnique(device->createRenderPipeline(gp).takeValue());
         if (!guiPipeline)
             throw core::DiagnosticError(device->diagnostic());
         ShaderPackageDesc depthPackage;
@@ -260,7 +254,8 @@ public:
             "BASIC-DEPTH-REFLECTION");
         auto depthLayoutDesc = ld;
         depthLayoutDesc.pushConstantRanges = {{ShaderStage::Vertex, 0, 16}};
-        auto depthLayout = core::shareUnique(device->createPipelineLayout(depthLayoutDesc));
+        auto depthLayout =
+            core::shareUnique(device->createPipelineLayout(depthLayoutDesc).takeValue());
         if (!depthLayout
             || (id = device->selectPipelineInputs(
                     depthLayout, depthArtifact, {1, {1, 1024, 4096}, {}})))
@@ -277,7 +272,7 @@ public:
         ds.strideBytes = sizeof(assets::MeshVertex);
         ds.attributes = {{0, 0, VertexFormat::Float32x3}};
         dp.vertexBuffers.push_back(std::move(ds));
-        auto depthPipeline = core::shareUnique(device->createRenderPipeline(dp));
+        auto depthPipeline = core::shareUnique(device->createRenderPipeline(dp).takeValue());
         if (!depthPipeline)
             throw core::DiagnosticError(device->diagnostic());
         OrderedGraphicsExecutionRequest req;
@@ -286,9 +281,11 @@ public:
         req.maxSubmissions = performance.submissionBudget(16);
         req.maxCpuMetadataBytes = 512 * 1024;
         req.requirements = {1, 1, 64, 64, 3, 16, 20, 0, 1};
-        auto execution = core::shareUnique(device->createOrderedGraphicsExecution(
-            req, core::makeShared<core::CpuMemoryQuota>(req.maxCpuMetadataBytes), id));
-        if (!execution || (id = device->enableSurfaceLifecycle({1, true, 8})))
+        auto createdExecution = device->createOrderedGraphicsExecution(
+            req, core::makeShared<core::CpuMemoryQuota>(req.maxCpuMetadataBytes));
+        createdExecution.status().requireSuccess();
+        auto execution = core::shareUnique(std::move(createdExecution).takeValue());
+        if ((id = device->enableSurfaceLifecycle({1, true, 8})))
             throw core::DiagnosticError(id);
         platform::RenderSystemOrderedGraphicsDesc pd;
         pd.contractVersion = 1;
@@ -300,10 +297,10 @@ public:
         pd.frameQuota = core::makeShared<core::CpuMemoryQuota>(pd.maxFrameCpuMetadataBytes);
         pd.commandQuota =
             core::makeShared<core::CpuMemoryQuota>(pd.commands.issue.maxCpuMetadataBytes);
-        auto path =
-            platform::RenderSystem::createOrderedGraphicsPath(std::move(device), execution, pd, id);
-        if (!path)
-            throw core::DiagnosticError(id);
+        auto createdPath =
+            platform::RenderSystem::createOrderedGraphicsPath(std::move(device), execution, pd);
+        createdPath.status().requireSuccess();
+        auto path = std::move(createdPath).takeValue();
         auto& gpu = path->device();
         resource::ResourceManager resources;
         if (!arp::tests::loadSpriteFixture(resources))
@@ -328,12 +325,14 @@ public:
         const auto& font = *resources.find<arp::ui::UiBitmapFontResource>(fontId).get();
         const auto& atlas =
             resources.find<scene2d::SpriteAtlasResource>(arp::tests::atlasA).get()->image();
-        auto image = core::shareUnique(gpu.createTexture({"BasicSource",
-            {atlas.width, atlas.height, 1},
-            TextureFormat::Rgba8Unorm,
-            TextureUsage::Sampled | TextureUsage::CopyDst,
-            MemoryUsage::GpuOnly,
-            ResourceState::ShaderRead}));
+        auto image = core::shareUnique(
+            gpu.createTexture({"BasicSource",
+                                  {atlas.width, atlas.height, 1},
+                                  TextureFormat::Rgba8Unorm,
+                                  TextureUsage::Sampled | TextureUsage::CopyDst,
+                                  MemoryUsage::GpuOnly,
+                                  ResourceState::ShaderRead})
+                .takeValue());
         if (!image)
             throw core::DiagnosticError("BASIC-TEXTURE");
         semantics::ClientTextureUpload upload;
@@ -341,19 +340,23 @@ public:
         upload.extent = {atlas.width, atlas.height, 1};
         upload.bytesPerRow = atlas.width * 4;
         upload.bytes = atlas.rgba8;
-        core::requireSuccessfulResult(execution->uploadTexture(*image, upload), "BASIC-UPLOAD");
-        auto color = core::shareUnique(gpu.createTexture({"BasicColor",
-            {64, 64, 1},
-            TextureFormat::Rgba8Unorm,
-            TextureUsage::RenderAttachment | TextureUsage::Sampled,
-            MemoryUsage::GpuOnly,
-            ResourceState::Undefined}));
-        auto depth = core::shareUnique(gpu.createTexture({"BasicDepth",
-            {64, 64, 1},
-            TextureFormat::Depth24Stencil8,
-            TextureUsage::RenderAttachment | TextureUsage::Sampled,
-            MemoryUsage::GpuOnly,
-            ResourceState::Undefined}));
+        (execution->uploadTexture(*image, upload)).status().requireSuccess();
+        auto color = core::shareUnique(
+            gpu.createTexture({"BasicColor",
+                                  {64, 64, 1},
+                                  TextureFormat::Rgba8Unorm,
+                                  TextureUsage::RenderAttachment | TextureUsage::Sampled,
+                                  MemoryUsage::GpuOnly,
+                                  ResourceState::Undefined})
+                .takeValue());
+        auto depth = core::shareUnique(
+            gpu.createTexture({"BasicDepth",
+                                  {64, 64, 1},
+                                  TextureFormat::Depth24Stencil8,
+                                  TextureUsage::RenderAttachment | TextureUsage::Sampled,
+                                  MemoryUsage::GpuOnly,
+                                  ResourceState::Undefined})
+                .takeValue());
         if (!color || !depth)
             throw core::DiagnosticError("BASIC-TARGETS");
         auto quota = core::makeShared<core::CpuMemoryQuota>(512 * 1024);
@@ -477,45 +480,53 @@ public:
         auto receiver = core::makeShared<BasicDepthDiagnostic>();
         receiver->pipeline = depthPipeline;
         receiver->source = depth;
-        receiver->output = core::shareUnique(gpu.createTexture({"BasicDepthDiagnosticColor",
-            {64, 64, 1},
-            TextureFormat::Rgba8Unorm,
-            TextureUsage::RenderAttachment | TextureUsage::Sampled,
-            MemoryUsage::GpuOnly,
-            ResourceState::Undefined}));
-        receiver->camera = core::shareUnique(gpu.createBuffer({"BasicDepthCamera",
-            64,
-            ResourceUsage::UniformBuffer | ResourceUsage::CopyDst,
-            MemoryUsage::CpuToGpu,
-            ResourceState::ShaderRead}));
-        receiver->vertices = core::shareUnique(gpu.createBuffer({"BasicDepthWorldMesh",
-            6 * sizeof(assets::MeshVertex),
-            ResourceUsage::VertexBuffer | ResourceUsage::CopyDst,
-            MemoryUsage::CpuToGpu,
-            ResourceState::ShaderRead}));
+        receiver->output = core::shareUnique(
+            gpu.createTexture({"BasicDepthDiagnosticColor",
+                                  {64, 64, 1},
+                                  TextureFormat::Rgba8Unorm,
+                                  TextureUsage::RenderAttachment | TextureUsage::Sampled,
+                                  MemoryUsage::GpuOnly,
+                                  ResourceState::Undefined})
+                .takeValue());
+        receiver->camera = core::shareUnique(
+            gpu.createBuffer({"BasicDepthCamera",
+                                 64,
+                                 ResourceUsage::UniformBuffer | ResourceUsage::CopyDst,
+                                 MemoryUsage::CpuToGpu,
+                                 ResourceState::ShaderRead})
+                .takeValue());
+        receiver->vertices = core::shareUnique(
+            gpu.createBuffer({"BasicDepthWorldMesh",
+                                 6 * sizeof(assets::MeshVertex),
+                                 ResourceUsage::VertexBuffer | ResourceUsage::CopyDst,
+                                 MemoryUsage::CpuToGpu,
+                                 ResourceState::ShaderRead})
+                .takeValue());
         if (!receiver->output || !receiver->camera || !receiver->vertices)
             throw core::DiagnosticError("BASIC-DEPTH-RESOURCES");
-        core::requireSuccessfulResult(
-            gpu.writeBuffer(*receiver->camera, &camera, 64), "BASIC-DEPTH-CAMERA-BYTES");
-        core::requireSuccessfulResult(
-            gpu.writeBuffer(
-                *receiver->vertices, mesh.vertices.data() + 6, 6 * sizeof(assets::MeshVertex)),
-            "BASIC-DEPTH-WORLD-BYTES");
+
+        gpu.writeBuffer(*receiver->camera, &camera, 64).requireSuccess();
+
+        gpu.writeBuffer(
+               *receiver->vertices, mesh.vertices.data() + 6, 6 * sizeof(assets::MeshVertex))
+            .requireSuccess();
         SamplerDesc sampler;
         sampler.minFilter = sampler.magFilter = SamplerFilter::Nearest;
         sampler.mipFilter = SamplerMipFilter::None;
-        receiver->sampler = gpu.createSampler(sampler);
+        receiver->sampler = gpu.createSampler(sampler).takeValue();
         TextureViewDesc depthView;
         depthView.label = "BasicDepthSource";
         depthView.format = TextureFormat::Depth24Stencil8;
         depthView.usage = TextureUsage::Sampled;
         depthView.aspect = TextureAspect::Depth;
-        receiver->view = gpu.createTextureView(*depth, depthView);
-        receiver->arena = gpu.createDescriptorArena({"BasicDepthDiagnostic", 1, 3});
+        receiver->view = gpu.createTextureView(*depth, depthView).takeValue();
+        receiver->arena = gpu.createDescriptorArena({"BasicDepthDiagnostic", 1, 3}).takeValue();
         if (!receiver->view || !receiver->sampler || !receiver->arena)
             throw core::DiagnosticError("BASIC-DEPTH-BINDINGS");
-        receiver->set = receiver->arena->allocateDescriptorSet(
-            {"BasicForwardSet", depthLayoutDesc.descriptorLayouts[0]});
+        receiver->set =
+            receiver->arena
+                ->allocateDescriptorSet({"BasicForwardSet", depthLayoutDesc.descriptorLayouts[0]})
+                .takeValue();
         if (!receiver->set)
             throw core::DiagnosticError("BASIC-DEPTH-SET");
         for (const auto& write : {DescriptorBindingWrite{0,
@@ -541,32 +552,41 @@ public:
                                           {}}),
             "BASIC-DEPTH-GUI");
         {
-            auto cancelledTarget = core::shareUnique(gpu.createTexture({"CancelledBasic",
-                {64, 64, 1},
-                TextureFormat::Rgba8Unorm,
-                TextureUsage::RenderAttachment,
-                MemoryUsage::GpuOnly,
-                ResourceState::ColorAttachment}));
+            auto cancelledTarget = core::shareUnique(
+                gpu.createTexture({"CancelledBasic",
+                                      {64, 64, 1},
+                                      TextureFormat::Rgba8Unorm,
+                                      TextureUsage::RenderAttachment,
+                                      MemoryUsage::GpuOnly,
+                                      ResourceState::ColorAttachment})
+                    .takeValue());
             if (!cancelledTarget)
                 throw core::DiagnosticError("BASIC-CANCEL-TARGET");
             const std::array<OrderedGraphicsTarget, 2> targets{
                 {{color.get(), depth.get()}, {cancelledTarget.get(), nullptr}}};
             auto budget = pd.commands;
             budget.contractVersion = 3;
-            if (execution->prepare(workload.native, targets, budget, pd.commandQuota, id) || !id
-                || std::string_view(id) != "RHI-WEBGL1-PREPARED-PIPELINE-ABI-MISMATCH")
+            const auto legacyRejected =
+                execution->prepare(workload.native, targets, budget, pd.commandQuota);
+            if (legacyRejected
+                || legacyRejected.status().diagnosticIdView()
+                    != "RHI-WEBGL1-PREPARED-PIPELINE-ABI-MISMATCH")
                 throw core::DiagnosticError("BASIC-LEGACY-MIXED-ABI-GATE");
             budget.contractVersion = 4;
             budget.maxUniformBytes = 2591;
-            if (execution->prepare(workload.native, targets, budget, pd.commandQuota, id) || !id
-                || std::string_view(id) != "SHADER-WEBGL1-SNAPSHOT-BUDGET")
+            const auto rejected =
+                execution->prepare(workload.native, targets, budget, pd.commandQuota);
+            if (rejected || rejected.status().diagnosticIdView() != "SHADER-WEBGL1-SNAPSHOT-BUDGET")
                 throw core::DiagnosticError("BASIC-MIXED-ABI-UNIFORM-BUDGET");
+            if (legacyRejected.status().diagnosticIdView()
+                != "RHI-WEBGL1-PREPARED-PIPELINE-ABI-MISMATCH")
+                throw core::DiagnosticError("BASIC-ORDERED-ERROR-CUSTODY");
             budget.maxUniformBytes = 2592;
             {
-                auto exact =
-                    execution->prepare(workload.native, targets, budget, pd.commandQuota, id);
-                if (!exact)
-                    throw core::DiagnosticError(id ? id : "BASIC-MIXED-ABI-EXACT-BUDGET");
+                auto prepared =
+                    execution->prepare(workload.native, targets, budget, pd.commandQuota);
+                prepared.status().requireSuccess();
+                auto exact = std::move(prepared).takeValue();
                 RenderPassDesc pass;
                 pass.colorAttachments.push_back({{},
                     cancelledTarget->id(),
@@ -574,11 +594,12 @@ public:
                     LoadOp::Clear,
                     StoreOp::Store});
                 auto active = exact->beginRenderPass(pass);
-                if (!active || !active->setPipeline(*guiPipeline).success)
+                if (!active || !active.value()->setPipeline(*guiPipeline).ok())
                     throw core::DiagnosticError("BASIC-MIXED-ABI-PASS-BEGIN");
-                const auto rejected = active->setPipeline(*depthPipeline);
-                if (rejected.success
-                    || rejected.diagnostics != "RHI-ORDERED-GRAPHICS-ABI-PASS-BOUNDARY-REQUIRED")
+                const auto rejected = active.value()->setPipeline(*depthPipeline);
+                if (rejected.ok()
+                    || rejected.status().diagnosticIdView()
+                        != "RHI-ORDERED-GRAPHICS-ABI-PASS-BOUNDARY-REQUIRED")
                     throw core::DiagnosticError("BASIC-MIXED-ABI-IN-PASS-GATE");
             }
             if (pd.commandQuota->liveBytes())
@@ -599,8 +620,7 @@ public:
             performance.finish(w, h, pd.frameQuota, pd.commandQuota, workload.validationChecks);
             if (!report.success)
                 throw core::DiagnosticError(report.diagnostics);
-            if (!report.presented || !report.recycled || report.gpuCompletionClaimed
-                || (scene && !scene->frameInputsReady(0)))
+            if (!report.presented || !report.recycled || (scene && !scene->frameInputsReady(0)))
                 throw core::DiagnosticError("BASIC-FRAME");
             if (!verify) {
                 ++frames;

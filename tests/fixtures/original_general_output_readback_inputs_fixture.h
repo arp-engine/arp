@@ -166,9 +166,11 @@ public:
                 desc.usage = rhi::ResourceUsage::CopyDst;
                 desc.memory = rhi::MemoryUsage::GpuToCpu;
                 desc.initialState = rhi::ResourceState::CopyDst;
-                buffer = device.createBuffer(desc);
+                auto resourceCreation0 = device.createBuffer(desc);
+                buffer = resourceCreation0 ? std::move(resourceCreation0).takeValue()
+                                           : decltype(std::move(resourceCreation0).takeValue()){};
                 if (!buffer) {
-                    const auto diagnostic = device.lastOriginalResourceRegistrationDiagnostic();
+                    const auto diagnostic = resourceCreation0.status().diagnosticIdView();
                     std::fprintf(stderr,
                         "general output readback buffer: %.*s\n",
                         int(diagnostic.size()),
@@ -580,8 +582,8 @@ private:
         using Seal = rhi::OriginalCommandRecordingSeal;
         using Reservation = rhi::OriginalCommandLifecycleReservation;
         const char* id = nullptr;
-        const auto loss = device.observeOriginalDeviceNativeLoss(id);
-        require(id);
+        const auto loss = device.observeOriginalDeviceNativeLoss();
+        loss.status().requireSuccess();
         assert(loss);
         // Each accepted endpoint has at most three already-authored native
         // owners; Closure's existing union deduplicates common device owners.
@@ -594,13 +596,14 @@ private:
             bytes};
         const bool graphics = snapshot->originalBudget().contractVersion == 3u;
         if (graphics) {
-            assert(!Closure::prepareOriginalLossBound(root, device, closureBudget, *loss, id));
+            assert(
+                !Closure::prepareOriginalLossBound(root, device, closureBudget, loss.value(), id));
             assert(!Closure::prepareOriginalAttachmentReadbackLossBound(
-                root, {}, device, closureBudget, *loss, id));
+                root, {}, device, closureBudget, loss.value(), id));
             auto forged = std::shared_ptr<const rhi_webgpu::WebGpuCanonicalReadbackJoins>(
                 recordingQuota, joined.get());
             assert(!Closure::prepareOriginalAttachmentReadbackLossBound(
-                root, forged, device, closureBudget, *loss, id));
+                root, forged, device, closureBudget, loss.value(), id));
             for (unsigned field = 0u; field < 3u; ++field) {
                 auto wrong = closureBudget;
                 if (field == 0u)
@@ -610,13 +613,13 @@ private:
                 if (field == 2u)
                     wrong.maxResourceBindings = 1u;
                 assert(!Closure::prepareOriginalAttachmentReadbackLossBound(
-                    root, joined, device, wrong, *loss, id));
+                    root, joined, device, wrong, loss.value(), id));
             }
         }
         const auto closure = graphics
             ? Closure::prepareOriginalAttachmentReadbackLossBound(
-                  root, joined, device, closureBudget, *loss, id)
-            : Closure::prepareOriginalLossBound(root, device, closureBudget, *loss, id);
+                  root, joined, device, closureBudget, loss.value(), id)
+            : Closure::prepareOriginalLossBound(root, device, closureBudget, loss.value(), id);
         require(id);
         assert(closure && closure->hasAttachmentReadbackProfile() == graphics);
         Cold::Budget b;
@@ -1218,8 +1221,8 @@ private:
                     MapProbe::restore();
                 }
                 if (terminal == MapTerminal::PublishedLoss) {
-                    const auto loss = device.observeOriginalDeviceNativeLoss(id);
-                    require(id);
+                    const auto loss = device.observeOriginalDeviceNativeLoss();
+                    loss.status().requireSuccess();
                     assert(loss);
                     assert(EM_ASM_INT(
                         {
@@ -1233,7 +1236,7 @@ private:
                         },
                         target->ownerDevice));
                     assert(WebGpuAsyncWaitFixture::until([&] {
-                        return loss->diagnostic() != nullptr;
+                        return loss.value().diagnostic() != nullptr;
                     }));
                     assert(result->publishedBytes() == pixels && result->nativeExecutionProven()
                         && Snapshot::validateCompletedOriginal(upstream)

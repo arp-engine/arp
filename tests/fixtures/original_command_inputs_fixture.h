@@ -1,7 +1,7 @@
 #pragma once
 #include "cpu_quota_factory_fixture.h"
-#include "rhi/frontend/command_state.h"
-#include "rhi/frontend/command_usage.h"
+#include "rhi/frontend/command/command_state.h"
+#include "rhi/frontend/command/command_usage.h"
 #include "rhi/gpu_device.h"
 
 #include <cassert>
@@ -34,8 +34,10 @@ public:
         texture.format = rhi::TextureFormat::Rgba8Unorm;
         texture.usage = rhi::TextureUsage::CopySrc | rhi::TextureUsage::CopyDst;
         texture.mipLevelCount = 2u;
-        auto b0 = device.createBuffer(buffer), b1 = device.createBuffer(buffer);
-        auto t0 = device.createTexture(texture), t1 = device.createTexture(texture);
+        auto b0 = device.createBuffer(buffer).takeValue(),
+             b1 = device.createBuffer(buffer).takeValue();
+        auto t0 = device.createTexture(texture).takeValue(),
+             t1 = device.createTexture(texture).takeValue();
         assert(b0 && b1 && t0 && t1);
         const std::array<Inputs::IncomingReference, 4> raw{b0.get(), b1.get(), t0.get(), t1.get()};
         const auto bid0 = b0->id(), bid1 = b1->id(), tid0 = t0->id(), tid1 = t1->id();

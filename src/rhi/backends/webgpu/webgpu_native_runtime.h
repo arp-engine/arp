@@ -3,13 +3,16 @@
 #include "core/memory/cpu_allocator.h"
 #include "core/ownership/quota_bound_shared_identity.h"
 #include "core/runtime/completion_signal.h"
-#include "rhi/gpu_bindless.h"
 #include "rhi/gpu_commands.h"
+#include "rhi/gpu_completion.h"
 #include "rhi/gpu_descriptors.h"
 #include "rhi/gpu_pipeline.h"
 #include "rhi/gpu_resources.h"
+#include "rhi/gpu_result.h"
 #include "rhi/gpu_swapchain.h"
 #include "rhi/semantics/command_lowering.h"
+#include "rhi/semantics/owned_graphics_command_batch.h"
+#include "rhi/semantics/owned_transfer_command_batch.h"
 #include "rhi/semantics/webgpu_timestamp_command_point.h"
 
 #include <atomic>
@@ -22,13 +25,11 @@
 #include <string_view>
 
 namespace arp::rhi {
-class BindlessAuthorization;
-class BindlessShaderPackage;
-class BindlessAccessDeclarations;
 class OriginalSingleEntryPipelineInput;
 } // namespace arp::rhi
 
 namespace arp::rhi_webgpu {
+class WebGpuRhiStagingUploadPool;
 
 struct WebGpuNativeBufferPayload;
 struct WebGpuNativeTexturePayload;
@@ -38,8 +39,6 @@ struct WebGpuNativeDescriptorGroupPayload;
 struct WebGpuNativeShaderModulePayload;
 struct WebGpuNativeRenderPipelinePayload;
 struct WebGpuNativeComputePipelinePayload;
-class WebGpuNativeZeroBaseIndirectProducer;
-class WebGpuNativeIndirectProcessor;
 struct WebGpuProducerCompletionOwner;
 class WebGpuRhiResourceRegistry;
 struct WebGpuOrdinaryTransferBudget;
@@ -48,60 +47,10 @@ std::shared_ptr<WebGpuProducerCompletionOwner> prepareWebGpuOrdinaryTransferComp
     const WebGpuOrdinaryTransferCompletionBudget&,
     std::shared_ptr<core::CpuMemoryQuota>,
     core::pmr::String& diagnostic);
-std::shared_ptr<WebGpuProducerCompletionOwner> prepareWebGpuProducerCompletionOwner(
-    std::uint32_t maxPendingSubmissions, core::pmr::String& diagnostic);
 struct WebGpuNativeRenderBundlePayload;
 struct WebGpuNativeCommandPayload;
 rhi::semantics::WebGpuTimestampCommandPointFacts webGpuNativeTimestampCommandPointFacts() noexcept;
 
-class WebGpuRhiBindlessFaultReadback final {
-public:
-    rhi::BindlessFaultValidationStatus status() const noexcept
-    {
-        return status_.load(std::memory_order_acquire);
-    }
-
-    std::uint32_t faultBits() const noexcept { return bits_.load(std::memory_order_acquire); }
-
-    rhi::ValidationResult validate() const noexcept
-    {
-        return rhi::validateBindlessFaultStatus(status());
-    }
-
-    void complete(std::uint32_t bits) noexcept
-    {
-        bits_.store(bits, std::memory_order_relaxed);
-        auto pending = rhi::BindlessFaultValidationStatus::Pending;
-        status_.compare_exchange_strong(pending,
-            bits ? rhi::BindlessFaultValidationStatus::Faulted
-                 : rhi::BindlessFaultValidationStatus::Clean,
-            std::memory_order_release,
-            std::memory_order_relaxed);
-    }
-
-    void fail() noexcept
-    {
-        auto pending = rhi::BindlessFaultValidationStatus::Pending;
-        status_.compare_exchange_strong(pending,
-            rhi::BindlessFaultValidationStatus::ReadbackFailed,
-            std::memory_order_release,
-            std::memory_order_relaxed);
-    }
-
-    void abandon() noexcept
-    {
-        auto pending = rhi::BindlessFaultValidationStatus::Pending;
-        status_.compare_exchange_strong(pending,
-            rhi::BindlessFaultValidationStatus::Abandoned,
-            std::memory_order_release,
-            std::memory_order_relaxed);
-    }
-
-private:
-    std::atomic<rhi::BindlessFaultValidationStatus> status_{
-        rhi::BindlessFaultValidationStatus::Pending};
-    std::atomic<std::uint32_t> bits_{0u};
-};
 struct WebGpuNativeSwapchainPayload;
 
 struct WebGpuNativeCommandStats {
@@ -125,13 +74,15 @@ struct WebGpuNativeCommandStats {
     std::uint32_t nativeComputePassEndRecordCount = 0;
     std::uint32_t nativeComputePipelineBindRecordCount = 0;
     std::uint32_t nativeDescriptorBindRecordCount = 0;
+    std::uint32_t nativeCompactBindGroupCreateCount = 0;
+    std::uint32_t nativeCompactBindGroupReuseCount = 0;
+    std::uint32_t nativePushConstantBindGroupCreateCount = 0;
     std::uint32_t nativePushConstantUploadRingWriteCount = 0;
     std::uint32_t nativePushConstantUploadRingByteCount = 0;
     std::uint32_t pushConstantRequestedByteCount = 0;
     std::uint32_t pushConstantUsedByteCount = 0;
     std::uint32_t pushConstantBudgetByteCapacity = 0;
     std::uint32_t pushConstantRingExhaustionCount = 0;
-    std::uint64_t pushConstantSubmissionSerial = 0;
     std::uint32_t nativeDispatchRecordCount = 0;
     std::uint32_t nativeDispatchIndirectRecordCount = 0;
     std::uint32_t nativeTimestampRecordCount = 0;
@@ -279,6 +230,8 @@ bool webGpuNativeDeviceSupportsIndirectFirstInstance() noexcept;
 /// WebGPU buffer remains backend-owned; callers only receive numeric samples.
 bool webGpuNativeDeviceAvailable();
 rhi::PrototypeCommandBatchCapabilities webGpuNativePrototypeBatchCapabilities() noexcept;
+rhi::OwnedGraphicsCommandBatchCapabilities webGpuNativeOwnedGraphicsBatchCapabilities() noexcept;
+rhi::OwnedTransferCommandBatchCapabilities webGpuNativeOwnedTransferBatchCapabilities() noexcept;
 std::uint32_t webGpuNativeAcquireExecutionTurn() noexcept;
 bool webGpuNativeExecutionTurnMatches(std::uint32_t) noexcept;
 
@@ -364,11 +317,10 @@ bool webGpuNativeDeviceSupportsStorageTexture(rhi::TextureFormat format);
 /// two RHI features.
 bool webGpuNativeDeviceSupportsStorageBuffer() noexcept;
 
-/// Probes the complete software-BVH scene-ray-query substrate used by DDGI:
-/// two read-only storage buffers with the node/leaf binding contract and a
-/// compute pipeline that reads both layouts. This remains backend-owned; the
-/// public RHI receives only the boolean capability result.
-bool webGpuNativeDeviceSupportsSceneGeometryRayQuery() noexcept;
+/// Probes the existing pair of structured read-only storage-buffer layouts
+/// and the compute shader/binding payload that reads them. Renderer decides
+/// whether this fact, other capabilities and its shader ABI admit a workload.
+bool webGpuNativeDeviceSupportsStructuredStorageBufferPair() noexcept;
 
 /// Returns the browser bootstrap's effective BC-family texture-compression
 /// capability. The adapter feature is enabled before the RHI device is
@@ -392,28 +344,25 @@ struct WebGpuNativeBufferInitializer {
     bool (*initialize)(const void*, void*, std::uint64_t) noexcept = nullptr;
 };
 
-std::shared_ptr<WebGpuNativeBufferPayload> createWebGpuNativeBufferPayload(
+rhi::Result<std::shared_ptr<WebGpuNativeBufferPayload>> createWebGpuNativeBufferPayload(
     const rhi::BufferDesc& desc, const WebGpuNativeBufferInitializer& initializer = {});
 
 /// Lowers the L2 host-to-buffer upload contract to WebGPU queue.writeBuffer.
-/// Returns false when a native payload/queue is unavailable; callers must not
+/// Returns a failure Status when a native payload/queue is unavailable; callers must not
 /// report successful GPU work in that case.
-bool writeWebGpuNativeBufferPayload(const WebGpuNativeBufferPayload& payload,
+rhi::Status writeWebGpuNativeBufferPayload(const WebGpuNativeBufferPayload& payload,
     const void* data,
     std::uint64_t sizeBytes,
-    std::uint64_t offsetBytes,
-    std::pmr::string& diagnostics);
+    std::uint64_t offsetBytes);
 
 std::shared_ptr<WebGpuNativeTexturePayload> createWebGpuNativeTexturePayload(
     const rhi::TextureDesc& desc);
 
-std::shared_ptr<WebGpuNativeTextureViewPayload> createWebGpuNativeTextureViewPayload(
-    const WebGpuNativeTexturePayload& texture, const rhi::TextureViewDesc& desc);
-
 /// Return a backend-owned cached native view for a texture descriptor. The
 /// cache excludes the descriptive label but preserves every field that
 /// affects the native view or the L2 view identity.
-std::shared_ptr<WebGpuNativeTextureViewPayload> getOrCreateWebGpuNativeTextureViewPayload(
+rhi::Result<std::shared_ptr<WebGpuNativeTextureViewPayload>>
+getOrCreateWebGpuNativeTextureViewPayload(
     const WebGpuNativeTexturePayload& texture, const rhi::TextureViewDesc& desc);
 
 std::shared_ptr<WebGpuNativeSamplerPayload> createWebGpuNativeSamplerPayload(
@@ -478,32 +427,6 @@ createWebGpuNativeOriginalTextureCellDescriptorPayload(const rhi::DescriptorLayo
 std::shared_ptr<WebGpuNativeShaderModulePayload> createWebGpuNativeShaderModulePayload(
     const rhi::ShaderPackageDesc& package);
 
-std::shared_ptr<WebGpuNativeShaderModulePayload> createWebGpuNativeBindlessShaderModulePayload(
-    const rhi::BindlessShaderPackage& package,
-    std::string_view entry,
-    rhi::ShaderStage stage,
-    core::pmr::String& diagnostic,
-    bool explicitPush = false);
-
-std::shared_ptr<WebGpuNativeComputePipelinePayload>
-createWebGpuNativeBindlessComputePipelinePayload(const rhi::BindlessShaderPackage& package,
-    std::string_view entry,
-    core::pmr::String& diagnostic);
-
-std::shared_ptr<WebGpuNativeZeroBaseIndirectProducer> prepareWebGpuNativeZeroBaseIndirectProducer(
-    const rhi::BindlessShaderPackage&,
-    const std::shared_ptr<WebGpuNativeDescriptorGroupPayload>&,
-    core::pmr::String& diagnostic);
-
-std::shared_ptr<WebGpuNativeRenderPipelinePayload> createWebGpuNativeBindlessRenderPipelinePayload(
-    const rhi::BindlessShaderPackage& package,
-    std::string_view vertexEntry,
-    std::string_view fragmentEntry,
-    const rhi::RenderPipelineDesc& state,
-    core::pmr::String& diagnostic,
-    const rhi::BindlessAuthorization* authorization = nullptr,
-    const rhi::BindlessGraphicsPushRequest* push = nullptr);
-
 std::shared_ptr<WebGpuNativeRenderPipelinePayload> createWebGpuNativeRenderPipelinePayload(
     const rhi::RenderPipelineDesc& desc);
 
@@ -515,7 +438,7 @@ std::shared_ptr<WebGpuNativeRenderBundlePayload> createWebGpuNativeRenderBundleP
 
 bool recordWebGpuNativeRenderBundlePipeline(
     const std::shared_ptr<WebGpuNativeRenderBundlePayload>& bundle,
-    const WebGpuNativeRenderPipelinePayload& pipeline,
+    const std::shared_ptr<WebGpuNativeRenderPipelinePayload>& pipeline,
     std::pmr::string& diagnostics);
 bool recordWebGpuNativeRenderBundleVertexBuffer(
     const std::shared_ptr<WebGpuNativeRenderBundlePayload>& bundle,
@@ -528,7 +451,8 @@ bool recordWebGpuNativeRenderBundleIndexBuffer(
     const std::shared_ptr<WebGpuNativeBufferPayload>& buffer,
     rhi::IndexFormat format,
     std::uint64_t offsetBytes,
-    std::pmr::string& diagnostics);
+    std::pmr::string& diagnostics,
+    const rhi::GpuBuffer::InitializedIndexContent* content = nullptr);
 bool recordWebGpuNativeRenderBundleDescriptorSet(
     const std::shared_ptr<WebGpuNativeRenderBundlePayload>& bundle,
     std::uint32_t set,
@@ -561,6 +485,14 @@ bool executeWebGpuNativeRenderBundle(
 
 struct WebGpuNativeCommandPayload : core::SharedObjectIdentity {
     struct Impl;
+    friend std::shared_ptr<WebGpuNativeCommandPayload> createWebGpuNativeCommandPayload(
+        const std::pmr::string& label,
+        std::uint32_t pushConstantUploadRingByteCapacity,
+        std::uint32_t pushConstantMaxBindingSize,
+        std::uint32_t pushConstantOffsetAlignment,
+        std::shared_ptr<WebGpuNativeCommandStats> stats,
+        bool enableTimestampQueries,
+        std::pmr::string& diagnostics);
 
     ~WebGpuNativeCommandPayload();
 
@@ -579,6 +511,16 @@ struct WebGpuNativeCommandPayload : core::SharedObjectIdentity {
     bool ordinaryTransferOnly() const noexcept;
     // Backend-private public wrappers preflight before allocating upload leases.
     const char* preparedRecordingDiagnostic() const noexcept;
+    const char* bufferTransferRecordingDiagnostic() const noexcept;
+    bool owningTextureUpload() const noexcept;
+    bool recordOwnedTextureUpload(const WebGpuNativeTexturePayload&,
+        const rhi::UploadTextureDesc&,
+        std::shared_ptr<WebGpuRhiStagingUploadPool>,
+        core::pmr::String&);
+    bool recordMappedTextureUpload(const WebGpuNativeBufferPayload&,
+        const WebGpuNativeTexturePayload&,
+        const rhi::UploadTextureDesc&,
+        core::pmr::String&);
     // Public transitions and Render/Compute entry share this raw admission gate.
     const char* nonTransferRecordingDiagnostic() const noexcept;
     const char* transitionRecordingDiagnostic() const noexcept;
@@ -610,35 +552,8 @@ struct WebGpuNativeCommandPayload : core::SharedObjectIdentity {
         const WebGpuNativeBufferPayload& destination,
         const rhi::BufferCopyDesc& desc,
         std::pmr::string& diagnostics);
-    bool recordBindlessFaultLatchClear(
-        std::shared_ptr<WebGpuNativeBufferPayload> latch, std::pmr::string& diagnostics);
-    bool recordBindlessFaultLatchClear(
-        std::shared_ptr<const rhi::BindlessSnapshot> snapshot, std::pmr::string& diagnostics);
-    bool retainIndexedPipeline(const std::shared_ptr<const void>&,
-        std::shared_ptr<const rhi::BindlessAuthorization>,
-        std::pmr::string& diagnostics);
     bool retainIndexedSnapshot(const std::shared_ptr<const void>&, std::pmr::string& diagnostics);
-    bool recordPreparedZeroBaseIndirectProducer(
-        std::shared_ptr<const WebGpuNativeZeroBaseIndirectProducer>, std::pmr::string& diagnostics);
-    bool recordPreparedIndirectProcessor(std::shared_ptr<const WebGpuNativeIndirectProcessor>,
-        const rhi::BindlessAccessDeclarations& producerAccess,
-        const rhi::BindlessAccessDeclarations& consumerAccess,
-        core::pmr::String& diagnostic,
-        bool consumerRequired = false);
-    bool recordIndirectProcessorDraw(const WebGpuNativeIndirectProcessor&,
-        const rhi::BindlessSnapshot&,
-        const rhi::BindlessAuthorization&,
-        const rhi::BindlessAccessDeclarations&,
-        core::pmr::String& diagnostic);
     std::uint64_t recordingIdentity() const noexcept;
-    rhi::BindlessFaultReport processorFaultReport(std::uint64_t identity) const noexcept;
-    std::shared_ptr<WebGpuRhiBindlessFaultReadback> scheduleIndirectProcessorFaultReadback(
-        const WebGpuNativeIndirectProcessor&, core::pmr::String& diagnostic);
-    rhi::BindlessFaultReport bindlessFaultReport(std::uint64_t snapshotGeneration) const noexcept;
-    std::shared_ptr<WebGpuRhiBindlessFaultReadback> scheduleBindlessFaultReadback(
-        std::shared_ptr<WebGpuNativeBufferPayload> latch, std::pmr::string& diagnostics);
-    std::shared_ptr<WebGpuRhiBindlessFaultReadback> scheduleBindlessFaultReadback(
-        std::shared_ptr<const rhi::BindlessSnapshot> snapshot, std::pmr::string& diagnostics);
     bool recordBufferToTextureCopy(const WebGpuNativeBufferPayload& source,
         const WebGpuNativeTexturePayload& destination,
         const rhi::BufferToTextureCopyDesc& desc,
@@ -665,8 +580,6 @@ struct WebGpuNativeCommandPayload : core::SharedObjectIdentity {
         const core::pmr::Vector<const WebGpuNativeTexturePayload*>& resolveTargets,
         const WebGpuNativeTexturePayload* depthTarget,
         std::pmr::string& diagnostics);
-    bool recordGraphicsPipelineBind(
-        const WebGpuNativeRenderPipelinePayload& pipeline, std::pmr::string& diagnostics);
     bool recordRenderBundleExecute(const std::shared_ptr<WebGpuNativeRenderBundlePayload>& bundle,
         std::pmr::string& diagnostics);
     // WebGPU core: wgpuRenderPassEncoderSetViewport / SetScissorRect. No
@@ -682,17 +595,21 @@ struct WebGpuNativeCommandPayload : core::SharedObjectIdentity {
     bool recordVertexBufferBind(std::uint32_t slot,
         const WebGpuNativeBufferPayload& buffer,
         std::uint64_t offsetBytes,
-        std::pmr::string& diagnostics);
+        std::pmr::string& diagnostics,
+        rhi::GpuResourceId resource = {});
     bool recordIndexBufferBind(const WebGpuNativeBufferPayload& buffer,
         rhi::IndexFormat format,
         std::uint64_t offsetBytes,
-        std::pmr::string& diagnostics);
+        std::pmr::string& diagnostics,
+        rhi::GpuResourceId resource = {},
+        const rhi::GpuBuffer::InitializedIndexContent* content = nullptr);
     bool recordDrawIndexed(std::uint32_t indexCount,
         std::uint32_t instanceCount,
         std::uint32_t firstIndex,
         std::int32_t vertexOffset,
         std::uint32_t firstInstance,
-        std::pmr::string& diagnostics);
+        std::pmr::string& diagnostics,
+        rhi::CommandValidationMode validationMode = rhi::CommandValidationMode::Runtime);
     bool recordDrawIndexedIndirect(const WebGpuNativeBufferPayload& indirectBuffer,
         std::uint64_t indirectOffset,
         std::uint32_t drawCount,
@@ -716,8 +633,6 @@ struct WebGpuNativeCommandPayload : core::SharedObjectIdentity {
         std::pmr::string& diagnostics);
     bool recordRenderPassEnd(std::pmr::string& diagnostics);
     bool recordComputePassBegin(const rhi::ComputePassDesc& desc, std::pmr::string& diagnostics);
-    bool recordComputePipelineBind(
-        const WebGpuNativeComputePipelinePayload& pipeline, std::pmr::string& diagnostics);
     bool recordDescriptorSetBind(std::uint32_t set,
         const std::shared_ptr<WebGpuNativeDescriptorGroupPayload>& descriptorGroup,
         const std::uint32_t* dynamicOffsets,
@@ -748,12 +663,19 @@ struct WebGpuNativeCommandPayload : core::SharedObjectIdentity {
         std::shared_ptr<WebGpuRhiResourceRegistry>,
         std::pmr::string&,
         const std::shared_ptr<WebGpuNativeCommandPayload>&);
-    bool prototypeBatchPrepared() const noexcept;
-    bool prototypeBatchSubmitted() const noexcept;
-    void discardPrototypeBatch() noexcept;
-    std::shared_ptr<rhi::GpuFence> prototypeBatchFence() const;
-    bool submitPrototypeBatch(const std::shared_ptr<WebGpuNativeCommandPayload>&,
-        rhi::GpuFence*,
+    bool prepareOwnedGraphicsBatch(const rhi::OwnedGraphicsCommandBatchContract::Decision&,
+        std::shared_ptr<WebGpuRhiResourceRegistry>,
+        std::pmr::string&,
+        const std::shared_ptr<WebGpuNativeCommandPayload>&);
+    bool prepareOwnedTransferBatch(const rhi::OwnedTransferCommandBatchContract::Decision&,
+        std::shared_ptr<WebGpuRhiResourceRegistry>,
+        std::pmr::string&,
+        const std::shared_ptr<WebGpuNativeCommandPayload>&);
+    bool commandBatchPrepared() const noexcept;
+    bool commandBatchSubmitted() const noexcept;
+    void discardCommandBatch() noexcept;
+    std::shared_ptr<const rhi::GpuCompletion> commandBatchCompletion() const;
+    bool submitCommandBatch(const std::shared_ptr<WebGpuNativeCommandPayload>&,
         const std::shared_ptr<WebGpuNativeCommandStats>&,
         std::pmr::string&);
     bool recordGraphicsPipelineBind(
@@ -764,9 +686,8 @@ struct WebGpuNativeCommandPayload : core::SharedObjectIdentity {
 private:
     core::UniquePtr<Impl> impl_;
     friend class WebGpuNativeCommandPreparation;
-    friend class WebGpuConformanceClearExecution;
-    friend class WebGpuConformanceClearFrame;
-    friend class WebGpuPrototypeBatch;
+
+    friend class WebGpuCommandBatch;
     friend class WebGpuOrdinaryRecording;
     friend class WebGpuOrdinarySubmission;
     const char* restrictedRecordingDiagnostic() const noexcept;
@@ -780,21 +701,6 @@ private:
         std::shared_ptr<WebGpuNativeCommandStats>,
         core::pmr::String&,
         std::shared_ptr<const class WebGpuFrozenTransferArguments>);
-
-    friend std::shared_ptr<WebGpuNativeCommandPayload> createWebGpuNativeCommandPayload(
-        const std::pmr::string& label,
-        std::uint32_t pushConstantUploadRingByteCapacity,
-        std::uint32_t pushConstantMaxBindingSize,
-        std::uint32_t pushConstantOffsetAlignment,
-        std::uint64_t pushConstantSubmissionSerial,
-        std::shared_ptr<WebGpuNativeCommandStats> stats,
-        bool enableTimestampQueries,
-        std::pmr::string& diagnostics,
-        std::uint32_t maxBindlessFaultReadbacks,
-        std::uint32_t maxBindlessPipelines,
-        std::uint32_t maxPreparedZeroBaseProducers,
-        std::shared_ptr<WebGpuProducerCompletionOwner> producerCompletionOwner,
-        std::uint32_t maxRetainedBindlessSnapshots);
 };
 
 std::shared_ptr<WebGpuNativeCommandPayload> createWebGpuNativeOrdinaryTransferCommandPayload(
@@ -826,18 +732,28 @@ std::shared_ptr<WebGpuNativeCommandPayload> createWebGpuNativeCommandPayload(
     std::uint32_t pushConstantUploadRingByteCapacity,
     std::uint32_t pushConstantMaxBindingSize,
     std::uint32_t pushConstantOffsetAlignment,
-    std::uint64_t pushConstantSubmissionSerial,
     std::shared_ptr<WebGpuNativeCommandStats> stats,
     bool enableTimestampQueries,
-    std::pmr::string& diagnostics,
-    std::uint32_t maxBindlessFaultReadbacks = 0u,
-    std::uint32_t maxBindlessPipelines = 0u,
-    std::uint32_t maxPreparedZeroBaseProducers = 0u,
-    std::shared_ptr<WebGpuProducerCompletionOwner> producerCompletionOwner = {},
-    std::uint32_t maxRetainedBindlessSnapshots = 0u);
+    std::pmr::string& diagnostics);
 
 struct WebGpuNativeSwapchainPayload {
     struct Impl;
+
+    // CanvasTexture/1: wrapper and native state consume the configured surface
+    // extent/format and the same explicit usage. CopyDst is not supported.
+    static rhi::TextureDesc describeTexture(const rhi::SwapchainDesc& surface)
+    {
+        rhi::TextureDesc value;
+        value.label = "WebGpuSwapchainCanvas";
+        value.extent = {surface.extent.width, surface.extent.height, 1};
+        value.format = surface.format;
+        value.usage = rhi::TextureUsage::RenderAttachment | rhi::TextureUsage::CopySrc;
+        value.memory = rhi::MemoryUsage::GpuOnly;
+        value.initialState = rhi::ResourceState::Undefined;
+        value.mipLevelCount = value.arrayLayerCount = value.sampleCount = 1;
+        value.cubeCompatible = false;
+        return value;
+    }
 
     ~WebGpuNativeSwapchainPayload();
 

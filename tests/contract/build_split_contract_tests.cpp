@@ -28,7 +28,7 @@ bool containsEngineSourceCompile(const std::pmr::string& text)
 {
     return contains(text, "src/core/diagnostics/log.cpp")
         || contains(text, "src/platform/common/render_system.cpp")
-        || contains(text, "src/rhi/frontend/descriptor_descriptors.cpp")
+        || contains(text, "src/rhi/frontend/descriptor/descriptor_descriptors.cpp")
         || contains(text, "src/assets/glb_static_mesh_importer.cpp");
 }
 

@@ -2,6 +2,7 @@
 #include "metal_completed_texture_root_fixture.h"
 #include "original_ordinary_depth_root_fixture.h"
 #include "rhi/backends/metal/metal_bindless_root.h"
+#include "rhi/frontend/resource/completed_depth_texture_source.h"
 
 namespace arp::test {
 // Reuses the genuine producer proof, original upload issuer and shared Root2 /
@@ -59,7 +60,7 @@ public:
             vd.format = desc.format;
             vd.usage = TextureUsage::Sampled;
             vd.mipLevelCount = desc.mipLevelCount;
-            auto object = device.createTextureView(*color->originalObject(), vd);
+            auto object = device.createTextureView(*color->originalObject(), vd).takeValue();
             assert(object);
             auto lease = OriginalCommandTextureViewLease::prepareOriginal(
                 object, {1u, true, 2u, quota->limitBytes()}, quota, id);

@@ -1,9 +1,10 @@
 #pragma once
 
 #include "renderer/volumetric_cloud/cloud_reconstruction.h"
-#include "rhi/frontend/original_prepared_command_device.h"
-#include "rhi/frontend/pipeline_graphics_input.h"
-#include "rhi/frontend/pipeline_single_entry_input.h"
+#include "rhi/frontend/command/original_prepared_command_device.h"
+#include "rhi/frontend/model/pipeline_creation_requirements.h"
+#include "rhi/frontend/pipeline/pipeline_graphics_input.h"
+#include "rhi/frontend/pipeline/pipeline_single_entry_input.h"
 
 namespace arp::renderer::cloud {
 
@@ -50,10 +51,10 @@ struct CloudPreparedPipelineBudget {
     shader::GraphicsShaderModuleLoadBudget graphicsLoad;
     rhi::OriginalSingleEntryPipelineInput::Budget computeInput;
     rhi::OriginalGraphicsPipelineInput::Budget graphicsInput;
-    rhi::OriginalSynchronousComputeCreationContract::Budget computeCreation;
-    rhi::OriginalSynchronousGraphicsCreationContract::Budget graphicsCreation;
-    rhi::OriginalAcceptedComputePipelineFactoryContract::Budget computeWrapper;
-    rhi::OriginalAcceptedGraphicsPipelineFactoryContract::Budget graphicsWrapper;
+    rhi::OriginalSynchronousComputeCreationBudget computeCreation;
+    rhi::OriginalSynchronousGraphicsCreationBudget graphicsCreation;
+    rhi::OriginalAcceptedPipelineFactoryBudget computeWrapper;
+    rhi::OriginalAcceptedPipelineFactoryBudget graphicsWrapper;
 };
 
 struct CloudPreparedPipelineQuotas {

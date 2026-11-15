@@ -4,6 +4,7 @@
 #include "rhi/backends/vulkan/vulkan_allocator.h"
 #include "rhi/backends/vulkan/vulkan_device.h"
 #include "rhi/backends/vulkan/vulkan_runtime.h"
+#include "rhi/frontend/resource/resource_texture_state_control.h"
 
 #include <atomic>
 #include <memory>
@@ -20,6 +21,7 @@ class OriginalCompletedDepthTextureSource;
 namespace arp::rhi_vulkan {
 
 class VulkanRhiNativeCommandPayload;
+class VulkanOriginalGeometryContent;
 
 class VulkanRhiSwapchainFrameSyncState final {
 public:
@@ -41,6 +43,8 @@ public:
 
     bool nativePresentAccepted() const noexcept { return nativePresentAccepted_; }
 
+    auto* recordedImageState() noexcept { return imageState_ ? &*imageState_ : nullptr; }
+
     std::shared_ptr<VulkanRhiNativeCommandPayload> submittedCommand() const noexcept
     {
         return submittedCommand_.lock();
@@ -58,10 +62,19 @@ private:
     // making this a shared_ptr would form a command -> state -> command cycle
     // and retain all command-owned Vulkan objects until vkDestroyDevice.
     std::weak_ptr<VulkanRhiNativeCommandPayload> submittedCommand_;
+    // The acquired wrapper and submitted command use this one state control.
+    // Frame ownership keeps it alive independently of the public wrapper.
+    std::optional<rhi::common::RecordedTextureStateControl> imageState_;
 };
 
 class VulkanRhiNativeResourcePayload {
     friend class VulkanRhiDevice;
+    friend class VulkanOriginalGeometryContent;
+    // The initializer owns this payload through its buffer lease. A reverse
+    // strong owner would retain both the buffer and its initialization quotas.
+    // Written once before publication; immutable even after the source expires.
+    // Its bounded weak block remains charged until this payload is released.
+    std::weak_ptr<const VulkanOriginalGeometryContent> originalGeometryContent_;
     const rhi::GpuBuffer* originalHostInitializedObject_ = nullptr;
     std::uint64_t originalHostInitializedBytes_ = 0u;
     std::optional<rhi::GpuBuffer::CommittedStateObservation> originalHostInitialization_;
@@ -183,6 +196,8 @@ public:
         return {};
     }
 
+    virtual VkImageView backendVulkanImageViewHandle() const noexcept { return VK_NULL_HANDLE; }
+
     virtual bool backendVulkanTextureViewDescAvailable() const { return false; }
 
     virtual rhi::TextureViewDesc backendVulkanTextureViewDesc() const { return {}; }
@@ -201,11 +216,6 @@ public:
         return "RHI-CONFORMANCE-CLEAR-ORIGINAL-IMAGE";
     }
 
-    virtual rhi::ResourceState backendVulkanSwapchainAcquiredState() const
-    {
-        return rhi::ResourceState::Undefined;
-    }
-
     virtual VkSemaphore backendVulkanAcquireSemaphore() const { return VK_NULL_HANDLE; }
 
     virtual VkSemaphore backendVulkanRenderFinishedSemaphore() const { return VK_NULL_HANDLE; }
@@ -219,6 +229,11 @@ public:
     }
 
     virtual void* backendMappedData() const { return nullptr; }
+
+    virtual rhi::Status backendFlushMappedWriteBounded(std::uint64_t, std::uint64_t) const noexcept
+    {
+        return rhi::Status::failure("RHI-VULKAN-MAPPED-WRITE-BOUNDED-UNAVAILABLE");
+    }
 
     virtual bool backendFlushMappedWrite(
         std::uint64_t offsetBytes, std::uint64_t sizeBytes, std::pmr::string& diagnostics) const
@@ -285,7 +300,6 @@ public:
     VulkanRhiNativeResourceResult createSampler(const rhi::SamplerDesc& desc);
 
 private:
-    friend class VulkanConformanceClearExecution;
     friend class VulkanOriginalArtifactGraphicsCreation;
     VulkanRhiNativeResourceResult createRenderPipelineFromBytes(const rhi::RenderPipelineDesc&,
         const std::uint32_t* vertexWords,

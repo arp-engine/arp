@@ -2,6 +2,7 @@
 #include "cpu_quota_factory_fixture.h"
 #include "rhi/backends/webgpu/native_validation.h"
 #include "rhi/backends/webgpu/webgpu_pipeline_preparation.h"
+#include "rhi/frontend/pipeline/pipeline_state_copy.h"
 #include "webgpu_async_wait_fixture.h"
 
 #include <cstdio>

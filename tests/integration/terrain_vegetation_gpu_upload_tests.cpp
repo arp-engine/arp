@@ -1,8 +1,10 @@
 #include "rhi/backends/null/null_backend.h"
+#include "rhi/frontend/memory/memory_shutdown_drain.h"
 #include "tests/fixtures/capability_override_device.h"
 #include "tests/fixtures/terrain_vegetation_delayed_queue.h"
 #include "tests/fixtures/terrain_vegetation_gpu_upload.h"
 
+#include <chrono>
 #include <cstdio>
 
 namespace {
@@ -11,6 +13,7 @@ using Upload = renderer::TerrainVegetationGpuUpload;
 
 void admissionContracts(rhi::GpuDevice& device)
 {
+    assert(device.capabilities().explicitFeatures.ordinaryResourceOwnerReservation);
     auto caps = device.capabilities();
     assert(!Upload::plan(caps).executable);
     auto d = Upload::plan(caps, true);
@@ -126,20 +129,6 @@ void preparationContracts(rhi::GpuDevice& device)
     auto forged = core::makeShared<renderer::TerrainVegetationDrawSnapshot>(*source);
     forged->tiles[0].prototypes[0].instances[0].positionScale[0] += 100.0f;
     assert(ticket.prepare(proxy, forged, desc).diagnostics == "VEGETATION-GPU-RECORDS-MISMATCH");
-    proxy.failBufferCreation("TerrainVegetation.WorldInstances");
-    assert(!ticket.prepare(proxy, source, desc).success);
-    proxy.failBufferCreation("");
-    proxy.failBufferWrites("TerrainVegetation.WorldUpload", true);
-    assert(!ticket.prepare(proxy, source, desc).success);
-    proxy.failBufferWrites("");
-    proxy.failFenceCreation(true);
-    const auto beforeFenceFailure = proxy.bufferCreateAttempts();
-    assert(
-        ticket.prepare(proxy, source, desc).diagnostics == "VEGETATION-GPU-COMPLETION-UNAVAILABLE");
-    assert(beforeFenceFailure == proxy.bufferCreateAttempts());
-    proxy.failFenceCreation(false);
-    assert(!desc.liveGenerations->used() && !desc.liveInstances->used());
-
     assert(ticket.prepare(proxy, source, desc).success);
     assert(!ticket.poll() && !ticket.snapshot());
     assert(!ticket.prepare(proxy, source, desc).success);
@@ -184,6 +173,66 @@ void preparationContracts(rhi::GpuDevice& device)
     assert(ticket.cancel() && !desc.liveInstances->used());
 }
 
+void preparationFailureRecovery(rhi::GpuDevice& inner)
+{
+    Upload::Result retained;
+    {
+        tests::CapabilityOverrideDevice device(inner, nullptr);
+        auto desc = tests::terrainVegetationUploadDescFixture();
+        desc.validatorOptIn = true;
+        const auto source = tests::terrainVegetationDrawFixture();
+        Upload ticket;
+        for (const auto* label :
+            {"TerrainVegetation.WorldInstances", "TerrainVegetation.WorldUpload"}) {
+            const auto before = inner.memoryStats();
+            const auto attempts = device.bufferCreateAttempts();
+            device.failObjectCreation(label);
+            const auto refused = ticket.prepare(device, source, desc);
+            assert(!refused.success && refused.diagnostics == "VEGETATION-GPU-BUFFER-CREATE");
+            assert(refused.cause.diagnosticIdView() == "TEST-OBJECT-CREATE-FAILED");
+            assert(device.objectCreationsAfterFailure() == 0u);
+            assert(device.bufferCreateAttempts() - attempts
+                == (std::string_view(label) == "TerrainVegetation.WorldInstances" ? 1u : 2u));
+            assert(ticket.state() == Upload::State::Empty && !ticket.snapshot());
+            assert(!desc.liveGenerations->used() && !desc.liveInstances->used());
+            assert(inner.memoryStats().allocatedBytes == before.allocatedBytes
+                && inner.memoryStats().liveResourceCount == before.liveResourceCount);
+            device.failObjectCreation({});
+            assert(ticket.prepare(device, source, desc).success && ticket.cancel());
+        }
+        for (const auto afterWrite : {false, true}) {
+            const auto before = inner.memoryStats();
+            const auto attempts = device.bufferCreateAttempts();
+            device.failBufferWrites("TerrainVegetation.WorldUpload", afterWrite);
+            const auto refused = ticket.prepare(device, source, desc);
+            const auto expected =
+                afterWrite ? "TEST-BUFFER-UPLOAD-FAILED-AFTER-WRITE" : "TEST-BUFFER-UPLOAD-FAILED";
+            assert(!refused.success && refused.diagnostics == expected);
+            assert(refused.cause.diagnosticIdView() == expected);
+            assert(device.bufferCreateAttempts() - attempts == 2u);
+            assert(ticket.state() == Upload::State::Empty && !ticket.snapshot());
+            assert(!desc.liveGenerations->used() && !desc.liveInstances->used());
+            assert(inner.memoryStats().allocatedBytes == before.allocatedBytes
+                && inner.memoryStats().liveResourceCount == before.liveResourceCount);
+            device.failBufferWrites({});
+            assert(ticket.prepare(device, source, desc).success && ticket.cancel());
+        }
+        const auto before = inner.memoryStats();
+        device.failCommandEncoderCreation(true);
+        retained = ticket.prepare(device, source, desc);
+        assert(!retained.success && retained.diagnostics == "VEGETATION-GPU-ENCODER-CREATE");
+        assert(retained.cause.diagnosticIdView() == "TEST-COMMAND-ENCODER-CREATE");
+        assert(ticket.state() == Upload::State::Empty && !ticket.snapshot());
+        assert(!desc.liveGenerations->used() && !desc.liveInstances->used());
+        assert(inner.memoryStats().allocatedBytes == before.allocatedBytes
+            && inner.memoryStats().liveResourceCount == before.liveResourceCount);
+        device.failCommandEncoderCreation(false);
+        assert(ticket.prepare(device, source, desc).success && ticket.cancel());
+    }
+    assert(retained.diagnostics == "VEGETATION-GPU-ENCODER-CREATE");
+    assert(retained.cause.diagnosticIdView() == "TEST-COMMAND-ENCODER-CREATE");
+}
+
 void submissionContracts(rhi::GpuDevice& device)
 {
     auto desc = tests::terrainVegetationUploadDescFixture();
@@ -201,6 +250,11 @@ void submissionContracts(rhi::GpuDevice& device)
         try {
             const auto result = ticket.submit();
             assert(result.success == (mode == 0u));
+            assert(result.cause.ok() == result.success);
+            if (mode == 1u)
+                assert(result.cause.diagnosticIdView() == "FIXTURE-REJECTED");
+            if (mode == 2u)
+                assert(result.cause.diagnosticIdView() == "FIXTURE-ACCEPTED-ERROR");
         } catch (const core::DiagnosticError&) {
             assert(mode == 3u);
         }
@@ -223,7 +277,21 @@ void submissionContracts(rhi::GpuDevice& device)
         queue.complete();
         assert(ticket.poll() == (mode == 0u));
         assert(bool(ticket.snapshot()) == (mode == 0u));
-        assert(ticket.cancel() && !desc.liveInstances->used());
+        if (mode == 3u) {
+            // The throw returned no completion credential. Completing the
+            // fixture's private observer cannot authorize ticket cancellation.
+            assert(!ticket.cancel());
+            proxy.overrideShutdownDrain(
+                &device, [](void* context, const rhi::semantics::ShutdownDrainRequest& request) {
+                    return static_cast<rhi::GpuDevice*>(context)->drainForShutdown(request);
+                });
+            const rhi::semantics::ShutdownDrainRequest drain{
+                1u, std::chrono::steady_clock::now() + std::chrono::seconds(1)};
+            assert(ticket.drainAndClear(drain).success);
+        } else {
+            assert(ticket.cancel());
+        }
+        assert(!desc.liveInstances->used());
     }
 }
 
@@ -235,6 +303,7 @@ int main()
     assert(device);
     admissionContracts(*device);
     preparationContracts(*device);
+    preparationFailureRecovery(*device);
     submissionContracts(*device);
     std::puts(
         "Terrain vegetation GPU upload: admission/identity/bounds/rollback/completion/reader contracts PASS (Null validator only)");

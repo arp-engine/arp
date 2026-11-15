@@ -1,4 +1,5 @@
 #pragma once
+
 #include "core/memory/atomic_capacity.h"
 #include "core/memory/cpu_allocator.h"
 #include "core/ownership/bounded_retainer.h"
@@ -8,29 +9,34 @@
 #include "rhi/backends/metal/metal_original_command_custody.h"
 #include "rhi/backends/metal/metal_original_queue_acceptance.h"
 #include "rhi/backends/metal/metal_original_submission_domain.h"
-#include "rhi/frontend/bindless_binding_preparation.h"
-#include "rhi/frontend/bindless_recording_validation.h"
-#include "rhi/frontend/bindless_snapshot.h"
-#include "rhi/frontend/command_gpu_indirect_output_sequence.h"
-#include "rhi/frontend/command_graphics_storage_write_sequence.h"
-#include "rhi/frontend/command_indirect_recording_budget.h"
-#include "rhi/frontend/command_render_pass_preparation.h"
-#include "rhi/frontend/command_retention_storage.h"
-#include "rhi/frontend/descriptor_bound_descriptor_slots.h"
-#include "rhi/frontend/memory_shutdown_drain.h"
-#include "rhi/frontend/transfer_recorded_staging_upload.h"
+#include "rhi/frontend/bindless/bindless_binding_preparation.h"
+#include "rhi/frontend/bindless/bindless_recording_validation.h"
+#include "rhi/frontend/bindless/bindless_snapshot.h"
+#include "rhi/frontend/command/command_gpu_indirect_output_sequence.h"
+#include "rhi/frontend/command/command_graphics_storage_write_sequence.h"
+#include "rhi/frontend/command/command_indirect_recording_budget.h"
+#include "rhi/frontend/command/command_render_pass_preparation.h"
+#include "rhi/frontend/command/command_retention_storage.h"
+#include "rhi/frontend/descriptor/descriptor_bound_descriptor_slots.h"
+#include "rhi/frontend/memory/memory_physical_budget_ledger.h"
+#include "rhi/frontend/memory/memory_shutdown_drain.h"
+#include "rhi/frontend/model/command_recording_state.h"
+#include "rhi/frontend/transfer/transfer_recorded_staging_upload.h"
 #include "rhi/gpu_commands.h"
+#include "rhi/gpu_completion.h"
+#include "rhi/gpu_pipeline.h"
 #include "rhi/semantics/metal_vertex_stream_lowering.h"
-#include "rhi/semantics/push_constant_validation.h"
 
 #include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <variant>
 
 namespace arp::test {
 class MetalCommandCancellationFixture;
@@ -39,6 +45,7 @@ class MetalCommandCancellationFixture;
 namespace arp::rhi_metal {
 class MetalOriginalOrdinaryCommand;
 class MetalOriginalBindlessCommand;
+class MetalOriginalGeometryContent;
 struct MetalRhiNativeRenderPassPreparation;
 struct MetalRhiNativePreparedComputeBindings;
 class MetalRhiOrdinaryPreparedComputeBinding;
@@ -112,24 +119,54 @@ struct MetalRhiNativeTexturePayload;
 struct MetalRhiNativeSharedEventPayload;
 struct MetalRhiNativeSecondaryCommandPayload;
 
-class MetalRhiCompletionState final {
+class MetalRhiCompletionState final : public rhi::GpuCompletion {
     friend class MetalRhiNativeCommandPayload;
     friend class arp::test::MetalCommandCancellationFixture;
 
 public:
     enum class Outcome { Pending, Completed, Failed };
 
-    void complete(bool success = true)
+    rhi::GpuCompletionKind kind() const noexcept override { return rhi::GpuCompletionKind::Native; }
+
+    rhi::GpuCompletionObservation poll() const noexcept override
     {
-        {
-            std::scoped_lock lock(mutex_);
-            outcome_.store(
-                success ? Outcome::Completed : Outcome::Failed, std::memory_order_release);
+        const auto value = outcome();
+        return {value == Outcome::Completed ? rhi::GpuCompletionState::Completed
+                : value == Outcome::Failed  ? rhi::GpuCompletionState::Failed
+                                            : rhi::GpuCompletionState::Pending,
+            value == Outcome::Failed ? rhi::Status::failure("RHI-METAL-FENCE-SUBMISSION-FAILED")
+                                     : rhi::Status::success()};
+    }
+
+    rhi::Status wait() const override
+    {
+        try {
+            const auto domain = domain_.lock();
+            if (domain)
+                if (const auto* id = domain->poll())
+                    return rhi::Status::failure(id);
+            std::unique_lock lock(mutex_);
+            condition_.wait(lock, [this, &domain] {
+                return (domain && nativeResultReady_)
+                    || outcome_.load(std::memory_order_acquire) != Outcome::Pending;
+            });
+            lock.unlock();
+            if (domain)
+                if (const auto* id = domain->poll())
+                    return rhi::Status::failure(id);
+        } catch (const std::exception&) {
+            return rhi::Status::failure("RHI-METAL-FENCE-SUBMISSION-FAILED");
         }
-        condition_.notify_all();
+        const auto value = outcome_.load(std::memory_order_acquire);
+        return value == Outcome::Completed ? rhi::Status::success()
+            : value == Outcome::Failed ? rhi::Status::failure("RHI-METAL-FENCE-SUBMISSION-FAILED")
+                                       : rhi::Status::failure("RHI-METAL-COMPLETION-PENDING");
     }
 
     bool isComplete() const { return outcome() != Outcome::Pending; }
+
+    const char* presentationStateDiagnostic(
+        const rhi::common::RecordedTextureStateControl&) const noexcept;
 
     Outcome outcome() const noexcept
     {
@@ -138,34 +175,20 @@ public:
         return outcome_.load(std::memory_order_acquire);
     }
 
-    void wait()
-    {
-        if (const auto domain = domain_.lock()) {
-            if (const auto* id = domain->poll())
-                throw std::logic_error(id);
-            std::unique_lock lock(mutex_);
-            condition_.wait(lock, [this] {
-                return nativeResultReady_
-                    || outcome_.load(std::memory_order_acquire) != Outcome::Pending;
-            });
-            lock.unlock();
-            if (const auto* id = domain->poll())
-                throw std::logic_error(id);
-            return;
-        }
-        std::unique_lock lock(mutex_);
-        condition_.wait(lock, [this] {
-            return isComplete();
-        });
-    }
-
-    void reset()
-    {
-        std::scoped_lock lock(mutex_);
-        outcome_.store(Outcome::Pending, std::memory_order_release);
-    }
-
 private:
+    // Only native submission/callback custody may publish this one-shot result.
+    void complete(bool success = true)
+    {
+        {
+            std::scoped_lock lock(mutex_);
+            auto expected = Outcome::Pending;
+            outcome_.compare_exchange_strong(expected,
+                success ? Outcome::Completed : Outcome::Failed,
+                std::memory_order_acq_rel);
+        }
+        condition_.notify_all();
+    }
+
     void notifyNativeResult() noexcept
     {
         {
@@ -176,10 +199,12 @@ private:
     }
 
     std::weak_ptr<MetalOriginalSubmissionDomain> domain_;
+    std::weak_ptr<const MetalOriginalOrdinaryCommand> ordinaryJournalOwner_;
+    std::weak_ptr<const MetalOriginalQueueAcceptance> queueAcceptance_;
     bool nativeResultReady_ = false;
     std::atomic<Outcome> outcome_{Outcome::Pending};
-    std::mutex mutex_;
-    std::condition_variable condition_;
+    mutable std::mutex mutex_;
+    mutable std::condition_variable condition_;
 };
 
 struct MetalRhiNativeCommandStats {
@@ -205,6 +230,7 @@ struct MetalRhiNativeCommandStats {
     bool nativePushConstantSetBytesWritten = false;
     std::uint32_t nativeArgumentBufferAllocationCount = 0;
     std::uint32_t nativeArgumentBufferReuseCount = 0;
+    std::uint64_t nativeArgumentBufferAllocatedBytes = 0u;
     std::uint32_t nativeBindlessFaultOutcomePreparationCount = 0;
     std::uint32_t nativeBindlessFaultOutcomeConsumeCount = 0;
     bool nativeIndexedDrawEncoded = false;
@@ -292,12 +318,7 @@ public:
     bool recordOriginalOrdinaryCopy(
         std::uint32_t, const rhi::TextureToBufferCopyDesc&, core::pmr::String&);
 
-    ~MetalRhiNativeCommandPayload()
-    {
-        if (originalCommandCustody_ || indirectOutputBudget_ || canonicalProducerBudget_
-            || closedConsumerBudget_ || closedConsumerReservation_)
-            abandonUnsubmitted();
-    }
+    ~MetalRhiNativeCommandPayload() { abandonUnsubmitted(); }
 
     // Private prototype evidence only; public CommandRetentionBudget stays closed.
     const rhi::common::CommandRetentionStorage* retentionStorage() const noexcept
@@ -334,7 +355,8 @@ public:
     bool recordIndexBufferBind(const std::shared_ptr<MetalRhiNativeBufferPayload>& buffer,
         rhi::IndexFormat format,
         std::uint64_t offsetBytes,
-        std::pmr::string& diagnostics);
+        std::pmr::string& diagnostics,
+        const rhi::GpuBuffer::InitializedIndexContent* content = nullptr);
     bool recordTessellationFactorBufferBind(
         const std::shared_ptr<MetalRhiNativeBufferPayload>& buffer,
         std::uint64_t offsetBytes,
@@ -436,7 +458,8 @@ public:
         std::uint32_t firstIndex,
         std::int32_t vertexOffset,
         std::uint32_t firstInstance,
-        std::pmr::string& diagnostics);
+        std::pmr::string& diagnostics,
+        rhi::CommandValidationMode validationMode = rhi::CommandValidationMode::Runtime);
     bool recordOrdinaryPreparedIndexedDraw(
         const std::shared_ptr<const MetalRhiOrdinaryPreparedIndexedDraw>&, core::pmr::String&);
     bool recordOrdinaryPreparedIndirectDraw(
@@ -448,10 +471,6 @@ public:
         std::uint64_t indirectOffset,
         std::uint32_t drawCount,
         std::uint32_t stride,
-        std::pmr::string& diagnostics);
-    bool recordGpuCountedIndirectCountBuffer(
-        const std::shared_ptr<MetalRhiNativeBufferPayload>& countBuffer,
-        std::uint64_t countOffset,
         std::pmr::string& diagnostics);
     bool recordDraw(std::uint32_t vertexCount,
         std::uint32_t instanceCount,
@@ -596,21 +615,27 @@ private:
 
     struct CachedArgumentBuffer {
         std::shared_ptr<MetalRhiNativePipelinePayload> pipeline;
-        std::shared_ptr<const void> descriptorSnapshot;
+        std::variant<std::shared_ptr<const MetalRhiNativeDescriptorGroupPayload>,
+            std::shared_ptr<const MetalRhiNativeDescriptorTablePayload>>
+            descriptorSnapshot;
         std::shared_ptr<void> argumentBuffer;
         std::uint32_t set = 0u;
         std::uint32_t binding = 0u;
-        std::uint32_t argumentBufferSlot = 0u;
         rhi::ShaderStage stage = rhi::ShaderStage::None;
     };
 
     // VertexStreamBinding/1: logical state survives pipeline remapping, never
     // encodes into the shader buffer namespace before a mapping is available.
-    std::array<VertexStreamBinding, 31> vertexStreams_;
+    std::array<VertexStreamBinding, rhi::semantics::MetalVertexStreamMapping::capacity>
+        vertexStreams_;
     std::array<std::shared_ptr<const MetalRhiOrdinaryPreparedVertexBinding>,
         rhi::semantics::MetalVertexStreamMapping::capacity>
         ordinaryVertexBindings_{};
-    bool validateVertexStreams(std::pmr::string& diagnostics) const;
+    bool validateVertexStreams(std::pmr::string& diagnostics,
+        std::uint64_t vertexCount = 0u,
+        std::uint64_t firstVertex = 0u,
+        std::uint64_t instanceCount = 0u,
+        std::uint64_t firstInstance = 0u) const;
     bool beginPreparedNativeRenderPass(const MetalRhiNativeRenderPassPreparation&,
         const std::shared_ptr<core::ExternalObjectSlot>&,
         core::pmr::String&);
@@ -688,13 +713,12 @@ private:
     // The registry is intentionally weak so resource destruction can remove
     // stale IDs. Once a command has encoded a resource, the command payload
     // owns the native payload until GPU completion.
+    // This same contiguous owner list supplies identity deduplication; there is
+    // no separate identity array to allocate or keep synchronized.
     core::pmr::Vector<std::shared_ptr<void>> retainedResourcePayloads_;
-    // This is intentionally a small contiguous list rather than a hash set.
-    // Command payload storage is backed by the shared PMR; node allocations
-    // from a hash set accumulate across command reuse even after clear().
-    core::pmr::Vector<const void*> retainedResourcePayloadIdentities_;
-    core::pmr::Vector<std::shared_ptr<void>> retainedStagingPayloads_;
-    core::pmr::Vector<std::shared_ptr<void>> retainedArgumentBuffers_;
+    std::optional<std::uint32_t> maxResourceOwners_;
+    std::optional<std::uint64_t> maxDescriptorStorageBytes_;
+    std::uint64_t descriptorStorageBytes_ = 0u;
     core::BoundedRetainer<void> retainedBindlessPipelines_;
     core::BoundedRetainer<void> retainedBindlessSnapshots_;
     core::BoundedRetainer<void> retainedPreparedBindings_;
@@ -788,7 +812,7 @@ private:
             diagnostic = "RHI-COMMAND-RETENTION-CPU-QUOTA-MISMATCH";
             return false;
         }
-        if (!implemented) {
+        if (!implemented && !recordingRetention_->indexContentOnly()) {
             diagnostic = "RHI-METAL-COMMAND-RETENTION-OPERATION-UNIMPLEMENTED";
             return false;
         }
@@ -802,7 +826,9 @@ private:
         std::uint32_t,
         std::uint32_t,
         std::uint32_t,
-        core::UniquePtr<rhi::common::CommandRetentionStorage>);
+        core::UniquePtr<rhi::common::CommandRetentionStorage>,
+        std::optional<std::uint32_t>,
+        std::optional<std::uint64_t>);
     friend std::shared_ptr<MetalRhiNativeCommandPayload>
     createMetalRhiOrdinaryWriteNativeCommandPayload(const MetalRhiOrdinaryWritePrototypeIntent&,
         const core::pmr::String&,
@@ -894,6 +920,8 @@ private:
     std::shared_ptr<std::atomic<std::uint64_t>> stagingCompletedEpoch_;
 
     std::shared_ptr<MetalRhiNativeBufferPayload> indexBuffer_;
+    std::shared_ptr<const MetalOriginalGeometryContent> indexContent_;
+    std::optional<rhi::GpuBuffer::InitializedIndexContent> ordinaryIndexContent_;
     rhi::IndexFormat indexFormat_ = rhi::IndexFormat::Uint32;
     std::uint64_t indexBufferOffset_ = 0;
     std::shared_ptr<MetalRhiNativeBufferPayload> tessellationFactorBuffer_;
@@ -950,7 +978,9 @@ std::shared_ptr<MetalRhiNativeCommandPayload> createMetalRhiNativeCommandPayload
     std::uint32_t maxBindlessPipelines = 0u,
     std::uint32_t maxBindlessSnapshots = 0u,
     std::uint32_t maxBindlessGraphicsAccesses = 0u,
-    core::UniquePtr<rhi::common::CommandRetentionStorage> preparedRetention = {});
+    core::UniquePtr<rhi::common::CommandRetentionStorage> preparedRetention = {},
+    std::optional<std::uint32_t> maxResourceOwners = std::nullopt,
+    std::optional<std::uint64_t> maxDescriptorStorageBytes = std::nullopt);
 
 // CommandCapacityReservation/1: existing native capacity, made explicit.
 inline constexpr std::uint64_t kMetalNativeCommandBufferCapacity = 64u;

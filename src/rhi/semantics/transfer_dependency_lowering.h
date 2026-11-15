@@ -1,5 +1,5 @@
 #pragma once
-#include "rhi/frontend/resource_state_sequence.h"
+#include "rhi/semantics/resource_state_sequence.h"
 
 namespace arp::rhi::semantics {
 // TransferDependencyLowering/1: a versioned normative mapping decision only.

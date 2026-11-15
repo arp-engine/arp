@@ -52,7 +52,7 @@ AnimatorControllerRuntime::AnimatorControllerRuntime(const AnimatorControllerAss
     parameters_.reserve(asset.parameters.size());
     for (const auto& definition : asset.parameters) {
         parameters_.push_back(AnimatorParameterValue{
-            definition.name,
+            arp::core::pmr::String(definition.name, &arp::core::defaultCpuMemoryResource()),
             definition.type,
             definition.defaultFloat,
             definition.defaultInt,
@@ -65,6 +65,26 @@ AnimatorControllerRuntime::AnimatorControllerRuntime(const AnimatorControllerAss
     if (currentState_ == invalidState && !asset.states.empty()) {
         currentState_ = 0;
     }
+}
+
+bool AnimatorControllerRuntime::copyStateFrom(const AnimatorControllerRuntime& source) noexcept
+{
+    if (&asset_ != &source.asset_ || parameters_.size() != source.parameters_.size())
+        return false;
+    for (std::size_t i = 0; i < parameters_.size(); ++i) {
+        auto& value = parameters_[i];
+        const auto& from = source.parameters_[i];
+        value.floatValue = from.floatValue;
+        value.intValue = from.intValue;
+        value.boolValue = from.boolValue;
+        value.triggerArmed = from.triggerArmed;
+    }
+    currentState_ = source.currentState_;
+    nextState_ = source.nextState_;
+    stateTimeSeconds_ = source.stateTimeSeconds_;
+    transitionElapsedSeconds_ = source.transitionElapsedSeconds_;
+    transitionDurationSeconds_ = source.transitionDurationSeconds_;
+    return true;
 }
 
 bool AnimatorControllerRuntime::setBool(const std::pmr::string& name, const bool value)
@@ -168,7 +188,7 @@ void AnimatorControllerRuntime::advance(const float deltaSeconds)
         }
     }
 
-    const auto currentName = currentState().name;
+    const auto& currentName = currentState().name;
     const auto duration = std::max(0.0001f, currentState().clipDurationSeconds);
     const auto normalized = stateTimeSeconds_ / duration;
     for (const auto& transition : asset_.transitions) {

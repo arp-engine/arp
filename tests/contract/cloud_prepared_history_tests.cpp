@@ -6,14 +6,18 @@
 #include "renderer/volumetric_cloud/cloud_reconstruction.h"
 #include "renderer/volumetric_cloud/cloud_reference.h"
 #include "rhi/backends/null/null_backend.h"
-#include "rhi/frontend/command_sources.h"
-#include "rhi/frontend/descriptor_general_write_validation.h"
+#include "rhi/frontend/command/command_sources.h"
+#include "rhi/frontend/descriptor/descriptor_general_write_validation.h"
+#include "rhi/frontend/resource/resource_device_validation.h"
+#include "rhi/frontend/resource/resource_loss_validation.h"
 #include "rhi/semantics/metal_direct_binding_validation.h"
+#include "tests/fixtures/capability_override_device.h"
 #include "tests/fixtures/cloud/cloud_fixture.h"
 #include "tests/fixtures/cloud/cloud_quality_oracle.h"
 #include "tests/fixtures/cloud/cloud_sequence_oracle.h"
 #include "tests/fixtures/cloud_native_memory_fixture.h"
 #include "tests/fixtures/cpu_quota_factory_fixture.h"
+#include "tests/fixtures/validator_completion.h"
 
 #include <cassert>
 #include <cmath>
@@ -469,7 +473,7 @@ void preparedSubmissionLifetime(rhi::GpuDevice& device)
         require(observer.markContributed(current));
         auto wrongCamera = current;
         ++wrongCamera.ownerId;
-        auto completion = core::shareUnique(device.createFence());
+        auto completion = core::makeShared<arp::tests::ValidatorCompletion>();
         assert(completion);
         // Explicit logical Null completion, never native synchronization proof.
         completion->signal();
@@ -659,6 +663,125 @@ void preparedFeatureOwnership(rhi::GpuDevice& device)
     }
 }
 
+void preparedFailureRecovery()
+{
+    const auto asset = tests::cloud::asset();
+    CloudResult retained;
+    for (const bool spatial : {false, true}) {
+        // Ordinary resources come from a real unregistered Null device; the
+        // proxy's public factories issue their genuine registration once.
+        auto inner = rhi::createNullDevice();
+        tests::CapabilityOverrideDevice proxy(*inner, nullptr);
+        const auto lifetime = core::makeShared<core::CpuMemoryQuota>(cpuBytes);
+        const auto registry = core::makeShared<core::CpuMemoryQuota>(cpuBytes);
+        assert(proxy.prepareOriginalDeviceLifetime({1u, true, 1u, 2u, cpuBytes}, lifetime).ok());
+        assert(proxy
+                .prepareOriginalResourceRegistration(
+                    {1u, true, 16u, 4u, 4u, 51u, cpuBytes}, registry)
+                .ok());
+        const auto c = resourceContext(proxy, asset, spatial);
+        CloudPreparedResources resources;
+        const auto checkResourceRefusal = [&](const char* domain, const char* cause) {
+            const auto before = inner->memoryStats();
+            const auto submits = inner->queue().submitCount();
+            retained = resources.create(c);
+            assert(!retained.success && std::strcmp(retained.diagnostic, domain) == 0
+                && retained.cause.diagnosticIdView() == cause);
+            assert(!resources.created() && !resources.history() && resources.historySlots().empty()
+                && !resources.plan().raw.sampleCount);
+            assert(!c.retainedLogicalBytes->used() && !c.sourceQuota->liveBytes()
+                && !c.initializationQuota->liveBytes() && !c.historyQuota->liveBytes());
+            assert(inner->memoryStats().allocatedBytes == before.allocatedBytes
+                && inner->memoryStats().liveResourceCount == before.liveResourceCount);
+            assert(inner->queue().submitCount() == submits);
+        };
+        std::uint64_t expectedFactories = 0u;
+        for (const auto* label : {"Cloud.DensityAsset", "Cloud.Raw", "Cloud.Resolved"}) {
+            ++expectedFactories;
+            auto factories = proxy.bufferCreateAttempts();
+            proxy.failObjectCreation(label);
+            checkResourceRefusal(
+                "CLOUD-PREPARED-RESOURCES-BUFFER-CREATE", "TEST-OBJECT-CREATE-FAILED");
+            assert(proxy.bufferCreateAttempts() == factories + expectedFactories);
+            assert(proxy.objectCreationsAfterFailure() == 0u);
+            proxy.failObjectCreation({});
+            require(resources.create(c));
+            require(resources.releaseIdle());
+            for (const bool afterWrite : {false, true}) {
+                const auto failures = proxy.injectedBufferWriteFailures();
+                factories = proxy.bufferCreateAttempts();
+                proxy.failBufferWrites(label, afterWrite);
+                checkResourceRefusal("CLOUD-PREPARED-RESOURCES-BUFFER-INITIALIZATION",
+                    afterWrite ? "TEST-BUFFER-UPLOAD-FAILED-AFTER-WRITE"
+                               : "TEST-BUFFER-UPLOAD-FAILED");
+                assert(proxy.injectedBufferWriteFailures() == failures + 1u);
+                assert(proxy.bufferCreateAttempts() == factories + expectedFactories);
+                proxy.failBufferWrites({});
+                require(resources.create(c));
+                require(resources.releaseIdle());
+            }
+        }
+        require(resources.create(c));
+        render_graph::FrameGraph graph(proxy);
+        const auto context = frame(graph, 0.f);
+        for (std::uint32_t uniform = 0u; uniform < (spatial ? 2u : 1u); ++uniform)
+            for (unsigned mode = 0u; mode < 3u; ++mode) {
+                const auto before = inner->memoryStats();
+                const auto sourceBytes = c.sourceQuota->liveBytes();
+                const auto historyBytes = c.historyQuota->liveBytes();
+                const auto token = resources.history()->token();
+                const auto factories = proxy.bufferCreateAttempts();
+                const auto writes = proxy.bufferWriteAttempts();
+                const auto submits = inner->queue().submitCount();
+                if (mode == 0u)
+                    proxy.failObjectCreation("Cloud.PreparedConstants", uniform);
+                else
+                    proxy.failBufferWrites("Cloud.PreparedConstants", mode == 2u, uniform);
+                retained = resources.prepareFrame(context);
+                const auto* domain = mode == 0u
+                    ? (uniform ? "CLOUD-RECONSTRUCTION-CONSTANT-CREATE"
+                               : "CLOUD-PREPARED-HISTORY-CONSTANT-CREATE")
+                    : (uniform ? "CLOUD-RECONSTRUCTION-CONSTANT-UPLOAD" : "CLOUD-CONSTANT-UPLOAD");
+                const auto* cause = mode == 0u ? "TEST-OBJECT-CREATE-FAILED"
+                    : mode == 1u               ? "TEST-BUFFER-UPLOAD-FAILED"
+                                               : "TEST-BUFFER-UPLOAD-FAILED-AFTER-WRITE";
+                assert(!retained.success && std::strcmp(retained.diagnostic, domain) == 0
+                    && retained.cause.diagnosticIdView() == cause);
+                assert(proxy.bufferCreateAttempts() == factories + uniform + 1u);
+                assert(proxy.bufferWriteAttempts() == writes + uniform + (mode == 0u ? 0u : 1u));
+                assert(proxy.objectCreationsAfterFailure() == 0u);
+                CloudPreparedFrameBuffers unpublished;
+                assert(!resources.pendingBuffers(unpublished).success && !unpublished.constants);
+                assert(resources.history()->idle() && !resources.history()->constants()
+                    && !resources.history()->reconstructionConstants());
+                assert(resources.history()->token().generation == token.generation);
+                assert(c.sourceQuota->liveBytes() == sourceBytes
+                    && c.historyQuota->liveBytes() == historyBytes);
+                assert(inner->memoryStats().allocatedBytes == before.allocatedBytes
+                    && inner->memoryStats().liveResourceCount == before.liveResourceCount);
+                assert(inner->queue().submitCount() == submits);
+                proxy.failObjectCreation({});
+                proxy.failBufferWrites({});
+                require(resources.prepareFrame(context));
+                require(resources.pendingBuffers(unpublished));
+                assert(bool(unpublished.reconstructionConstants) == spatial);
+                unpublished = {};
+                require(resources.history()->cancelPendingFrame());
+            }
+        require(resources.releaseIdle());
+        assert(!c.retainedLogicalBytes->used());
+        core::pmr::String dynamicCause{
+            "TEST-CLOUD-PREPARED-WRITE-CAUSE", &core::defaultCpuMemoryResource()};
+        proxy.failBufferWritesWithDiagnostic("Cloud.DensityAsset", false, dynamicCause);
+        checkResourceRefusal(
+            "CLOUD-PREPARED-RESOURCES-BUFFER-INITIALIZATION", dynamicCause.c_str());
+        proxy.failBufferWrites({});
+        dynamicCause.assign("overwritten");
+        assert(retained.cause.diagnosticIdView() == "TEST-CLOUD-PREPARED-WRITE-CAUSE");
+    }
+    assert(retained.cause.diagnosticIdView() == "TEST-CLOUD-PREPARED-WRITE-CAUSE");
+}
+
 void resourceOwnership(rhi::GpuDevice& device)
 {
     const auto asset = tests::cloud::asset();
@@ -761,7 +884,7 @@ void resourceOwnership(rhi::GpuDevice& device)
             && !pending.historyGeneration);
         // Exact pending handoff and existing logical reader retirement, with no
         // substitute native proof. A writer completion alone cannot free a reader.
-        std::array<std::shared_ptr<rhi::GpuFence>, 3u> fences;
+        std::array<std::shared_ptr<arp::tests::ValidatorCompletion>, 3u> fences;
         std::shared_ptr<const rhi::OriginalCommandBufferLease> previous;
         std::shared_ptr<const rhi::OriginalCommandBufferLease> firstRaw;
         for (unsigned i = 0u; i < (spatial ? 2u : 3u); ++i) {
@@ -773,7 +896,7 @@ void resourceOwnership(rhi::GpuDevice& device)
             if (i)
                 assert(pending.previous == previous);
             previous = pending.resolved;
-            fences[i] = core::shareUnique(device.createFence());
+            fences[i] = core::makeShared<arp::tests::ValidatorCompletion>();
             owner.history()->onSubmitted(owner.history()->token(), fences[i]);
             assert(!owner.pendingBuffers(pending).success && !pending.raw);
         }
@@ -1092,7 +1215,7 @@ void preparedDescriptorDeclarations(rhi::GpuDevice& device)
             desc.usage = rhi::TextureUsage::Sampled;
             desc.initialState = rhi::ResourceState::ShaderRead;
             desc.mipLevelCount = mips;
-            auto object = device.createTexture(desc);
+            auto object = device.createTexture(desc).takeValue();
             assert(object);
             const char* id = nullptr;
             auto parent =
@@ -1103,7 +1226,7 @@ void preparedDescriptorDeclarations(rhi::GpuDevice& device)
             view.format = desc.format;
             view.aspect = depth ? rhi::TextureAspect::Depth : rhi::TextureAspect::Color;
             view.usage = rhi::TextureUsage::Sampled;
-            auto viewObject = device.createTextureView(*parent->originalObject(), view);
+            auto viewObject = device.createTextureView(*parent->originalObject(), view).takeValue();
             assert(viewObject);
             auto lease =
                 ViewLease::prepareOriginal(viewObject, {1u, true, 2u, cpuBytes}, c.sourceQuota, id);
@@ -1301,17 +1424,17 @@ void publicSourceAssemblyPublication(bool appendCapacityRefusal = false)
     const auto registry = core::makeShared<core::CpuMemoryQuota>(cpuBytes);
     const auto quota = core::makeShared<core::CpuMemoryQuota>(cpuBytes);
     const auto objects = core::makeShared<core::CpuMemoryQuota>(cpuBytes);
-    assert(!d->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, cpuBytes}, lifetime));
+    assert(d->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, cpuBytes}, lifetime).ok());
     rhi::OriginalResourceRegistrationBudget registration{4u, true, 1u, 0u, 0u, 16u, cpuBytes};
     registration.maxDescriptorArenas = registration.maxDescriptorSets = 1u;
-    assert(!d->prepareOriginalResourceRegistration(registration, registry));
+    assert(d->prepareOriginalResourceRegistration(registration, registry).ok());
     {
         core::CpuMemoryQuotaScope objectScope(objects);
         rhi::BufferDesc desc;
         desc.sizeBytes = 64u;
         desc.usage = rhi::ResourceUsage::StorageBuffer;
         desc.initialState = rhi::ResourceState::ShaderWrite;
-        auto buffer = d->createBuffer(desc);
+        auto buffer = d->createBuffer(desc).takeValue();
         const char* id = nullptr;
         auto lease = rhi::OriginalCommandBufferLease::prepareOriginal(
             buffer, {1u, true, 2u, cpuBytes}, quota, id);
@@ -1335,13 +1458,13 @@ void publicSourceAssemblyPublication(bool appendCapacityRefusal = false)
         rhi::DescriptorArenaDesc ad;
         ad.maxSets = 1u;
         ad.maxDescriptors = 1u;
-        auto arena = core::shareUnique(d->createOriginalDescriptorArena(ad));
+        auto arena = core::shareUnique(d->createOriginalDescriptorArena(ad).takeValue());
         assert(arena);
         rhi::DescriptorLayoutDesc layout;
         layout.name = "PublicSourceAssembly";
         layout.bindings.push_back(
             {0u, rhi::DescriptorType::StorageBuffer, rhi::ShaderStage::Compute});
-        auto set = d->allocateOriginalDescriptorSet(arena, {layout.name, layout});
+        auto set = d->allocateOriginalDescriptorSet(arena, {layout.name, layout}).takeValue();
         assert(set);
         rhi::OriginalCommandDescriptorSetElement element;
         element.sourceIndex = 0u;
@@ -1991,10 +2114,10 @@ void reconstructionHistory(rhi::GpuDevice& device)
             d.usage = rhi::ResourceUsage::StorageBuffer;
             d.memory = rhi::MemoryUsage::CpuToGpu;
             d.initialState = rhi::ResourceState::ShaderWrite;
-            auto object = device.createBuffer(d);
+            auto object = device.createBuffer(d).takeValue();
             assert(object);
             core::pmr::Vector<std::byte> initialized(d.sizeBytes);
-            assert(device.writeBuffer(*object, initialized.data(), initialized.size()).success);
+            assert(device.writeBuffer(*object, initialized.data(), initialized.size()).ok());
             object->sealHostWrites();
             const char* id = nullptr;
             *destination = rhi::OriginalCommandBufferLease::prepareOriginal(
@@ -2051,8 +2174,8 @@ void reconstructionHistory(rhi::GpuDevice& device)
     assert(!history.reconstructionConstants() && history.validateSubmission(oldToken));
     require(history.prepareFrame(c));
     assert(history.reconstructionConstants()->resource() != firstPolicy->resource());
-    auto first = core::shareUnique(device.createFence());
-    auto second = core::shareUnique(device.createFence());
+    auto first = core::makeShared<arp::tests::ValidatorCompletion>();
+    auto second = core::makeShared<arp::tests::ValidatorCompletion>();
     const auto output = history.resolved();
     history.onSubmitted(history.token(), first);
     require(history.prepareFrame(c));
@@ -2152,10 +2275,10 @@ void lifecycle(rhi::GpuDevice& device)
             d.usage = rhi::ResourceUsage::StorageBuffer;
             d.memory = rhi::MemoryUsage::CpuToGpu;
             d.initialState = rhi::ResourceState::ShaderWrite;
-            auto object = device.createBuffer(d);
+            auto object = device.createBuffer(d).takeValue();
             assert(object);
             core::pmr::Vector<std::byte> initialized(d.sizeBytes);
-            assert(device.writeBuffer(*object, initialized.data(), initialized.size()).success);
+            assert(device.writeBuffer(*object, initialized.data(), initialized.size()).ok());
             object->sealHostWrites();
             const char* id = nullptr;
             *destination = rhi::OriginalCommandBufferLease::prepareOriginal(
@@ -2183,7 +2306,7 @@ void lifecycle(rhi::GpuDevice& device)
     assert(history.constants()->originalObject()->hostWritesSealed());
     assert(history.constants()->originalObject()->gpuWritesSealed());
     assert(history.previous() == history.raw());
-    std::array<std::shared_ptr<rhi::GpuFence>, 3u> fences;
+    std::array<std::shared_ptr<arp::tests::ValidatorCompletion>, 3u> fences;
     std::array<rhi::GpuResourceId, 3u> outputs;
     for (unsigned i = 0u; i < 3u; ++i) {
         if (i) {
@@ -2193,7 +2316,7 @@ void lifecycle(rhi::GpuDevice& device)
             assert(history.previous()->resource() == outputs[i - 1u]);
         }
         outputs[i] = history.resolved()->resource();
-        fences[i] = core::shareUnique(device.createFence());
+        fences[i] = core::makeShared<arp::tests::ValidatorCompletion>();
         assert(fences[i]);
         // Explicit logical delayed completion; this is not native GPU evidence.
         history.onSubmitted(history.token(), fences[i]);
@@ -2207,7 +2330,7 @@ void lifecycle(rhi::GpuDevice& device)
     const auto submitted = history.token();
     assert(!history.validateSubmission(submitted));
     assert(!history.cancelPendingFrame().success);
-    auto completed = core::shareUnique(device.createFence());
+    auto completed = core::makeShared<arp::tests::ValidatorCompletion>();
     completed->signal();
     history.onSubmitted(submitted, completed);
     fences[2]->signal();
@@ -2301,9 +2424,10 @@ int main(int argc, char** argv)
     assert(argc == 1);
     const auto lifetime = core::makeShared<core::CpuMemoryQuota>(cpuBytes);
     const auto registry = core::makeShared<core::CpuMemoryQuota>(cpuBytes);
-    assert(!device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, cpuBytes}, lifetime));
-    assert(!device->prepareOriginalResourceRegistration(
-        {1u, true, 16u, 4u, 4u, 51u, cpuBytes}, registry));
+    assert(device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, cpuBytes}, lifetime).ok());
+    assert(device
+            ->prepareOriginalResourceRegistration({1u, true, 16u, 4u, 4u, 51u, cpuBytes}, registry)
+            .ok());
     ordinaryMetalCpuProjectionContract();
     parameters(*device);
     reconstructionContract(*device);
@@ -2314,6 +2438,7 @@ int main(int argc, char** argv)
     preparedSubmissionLifetime(*device);
     preparedFeatureOwnership(*device);
     resourceOwnership(*device);
+    preparedFailureRecovery();
     preparedDescriptorDeclarations(*device);
     publicSourceAssemblyPublication();
     publicSourceAssemblyPublication(true);

@@ -2,9 +2,9 @@
 #include "gpu_visibility_frozen_inputs_fixture.h"
 #include "gpu_visibility_indirect_fetch_fixture.h"
 #include "gpu_visibility_root_producer_fixture.h"
-#include "pcg/gpu_visibility_layout.h"
-#include "pcg/gpu_visibility_root_consumer.h"
-#include "pcg/gpu_visibility_root_readback.h"
+#include "rhi/frontend/command/visibility_layout.h"
+#include "rhi/frontend/command/visibility_root_consumer.h"
+#include "rhi/frontend/command/visibility_root_readback.h"
 #include "shader/shader_artifact_files.h"
 #include "shader/spirv_buffer_declaration_layout.h"
 #include "shader/wgsl_buffer_declaration_layout.h"
@@ -160,8 +160,8 @@ int main(int argc, char** argv)
     test::GpuVisibilityFrozenInputsFixture::verify();
     test::GpuVisibilityIndirectFetchFixture::verify();
     test::GpuVisibilityRootProducerFixture::verify();
-    using Contract = pcg::GpuVisibilityLayoutContract;
-    std::array<pcg::GpuVisibilityDrawGroup, 3u> groups{};
+    using Contract = rhi::visibility::GpuVisibilityLayoutContract;
+    std::array<rhi::visibility::GpuVisibilityDrawGroup, 3u> groups{};
     for (std::uint32_t i = 0u; i < groups.size(); ++i) {
         groups[i].globalFirstInstance = i == 2u ? 2u : 0u;
         groups[i].globalInstanceCount = 2u;
@@ -179,7 +179,7 @@ int main(int argc, char** argv)
     Contract::Input input{groups.data(), owners.data(), indices.data(), 3u, 4u, 2u, 3u, 4u, 4u, 3u};
     Contract::Budget budget{1u, true, 16u, 11u, 3u};
     {
-        using Readbacks = pcg::GpuVisibilityRootReadbackContract;
+        using Readbacks = rhi::visibility::GpuVisibilityRootReadbackContract;
         std::array<std::uint8_t, 16u> control;
         std::array<std::uint8_t, 4u> fault;
         const auto encode = [&](std::array<std::uint32_t, 4u> words, std::uint32_t bits) {
@@ -217,11 +217,11 @@ int main(int argc, char** argv)
         assert(core::defaultCpuAllocator().stats().allocationCount == allocations);
     }
     {
-        using Consumer = pcg::GpuVisibilityRootConsumerContract;
+        using Consumer = rhi::visibility::GpuVisibilityRootConsumerContract;
         std::array<std::uint8_t, 16u> bytes;
         core::UnsignedElementSpan::encodeWordsLittleEndian(
             std::array<std::uint32_t, 4u>{2u, 1u, 0u, 0u}, bytes);
-        pcg::GpuVisibilityDrawSelection selection;
+        rhi::visibility::GpuVisibilityDrawSelection selection;
         const auto offset = std::uint64_t(2u * input.groupCapacity + 1u) * 20u;
         const auto allocations = core::defaultCpuAllocator().stats().allocationCount;
         assert(!Consumer::inspectSelection(bytes.data(), bytes.size(), input, offset, 1u, selection)
@@ -334,7 +334,7 @@ int main(int argc, char** argv)
     assert(!Contract::inspect(input, budget, report) && report.indirectBytes == 80u
         && report.visibleInstanceBytes == 256u);
     assert(report.controlBytes == 8u && report.parameterBytes == 448u);
-    pcg::GpuVisibilityParameters parameters{};
+    rhi::visibility::GpuVisibilityParameters parameters{};
     parameters.counts[0] = input.instanceCount;
     parameters.counts[1] = input.groupCount;
     parameters.counts[2] = input.cascades;
@@ -349,7 +349,7 @@ int main(int argc, char** argv)
         parameters.frustumPlanes[plane][3] = 10.f;
     }
     assert(!Contract::inspectParameters(input, parameters, false));
-    const auto rejectParameters = [&](const pcg::GpuVisibilityParameters& bad,
+    const auto rejectParameters = [&](const rhi::visibility::GpuVisibilityParameters& bad,
                                       const char* expected) {
         const auto* id = Contract::inspectParameters(input, bad, false);
         assert(id && core::StringView(id) == expected);
@@ -399,8 +399,8 @@ int main(int argc, char** argv)
         parameters.depthInfo[3] = 0u;
     parameters.counts[2] = input.cascades = 3u;
     assert(!Contract::inspectParameters(input, parameters, false));
-    using Launch = pcg::GpuVisibilityDispatchContract;
-    pcg::GpuVisibilityOutputRanges outputRanges;
+    using Launch = rhi::visibility::GpuVisibilityDispatchContract;
+    rhi::visibility::GpuVisibilityOutputRanges outputRanges;
     assert(!Launch::outputRanges(input, outputRanges) && outputRanges.drawWords == 60u
         && outputRanges.baseSlots == 12u && outputRanges.controlWords == 4u
         && outputRanges.contractVersion == 1u);
@@ -471,10 +471,12 @@ int main(int argc, char** argv)
                 auto node = types.nodes()[root.type];
                 // WGSL compacts the active resources per entry. Compare
                 // complete layouts; authored identities are checked in SPIR-V.
-                if (node.occupiedExtentBytes == sizeof(pcg::GpuVisibilityOutputRanges)) {
+                if (node.occupiedExtentBytes
+                    == sizeof(rhi::visibility::GpuVisibilityOutputRanges)) {
                     ++rangeMatches;
                     assert(root.set == 0u && (targetBindings || root.binding == 10u)
-                        && node.occupiedExtentBytes == sizeof(pcg::GpuVisibilityOutputRanges));
+                        && node.occupiedExtentBytes
+                            == sizeof(rhi::visibility::GpuVisibilityOutputRanges));
                     while (node.kind == Types::Kind::Struct && node.memberCount == 1u) {
                         const auto& member = types.members()[node.memberBegin];
                         assert(!member.offsetBytes);
@@ -494,7 +496,8 @@ int main(int argc, char** argv)
                     node = types.nodes()[member.type];
                 }
                 assert(node.kind == Types::Kind::Struct && node.memberCount == offsets.size()
-                    && node.occupiedExtentBytes == sizeof(pcg::GpuVisibilityParameters));
+                    && node.occupiedExtentBytes
+                        == sizeof(rhi::visibility::GpuVisibilityParameters));
                 for (std::size_t i = 0u; i < offsets.size(); ++i)
                     assert(types.members()[node.memberBegin + i].offsetBytes == offsets[i]);
             }

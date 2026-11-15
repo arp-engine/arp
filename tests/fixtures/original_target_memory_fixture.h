@@ -1,6 +1,7 @@
 #pragma once
 #include "cpu_quota_factory_fixture.h"
 #include "original_target_memory_interval_fixture.h"
+#include "rhi/frontend/descriptor/descriptor_buffer_declaration_validation.h"
 #include "shader/graphics_shader_module_artifact.h"
 
 #include <algorithm>

@@ -1,7 +1,7 @@
 #pragma once
 
 #include "resource/prefab_asset_resources.h"
-#include "rhi/frontend/original_texture_upload_device.h"
+#include "rhi/frontend/transfer/original_texture_upload_device.h"
 
 namespace arp::renderer {
 

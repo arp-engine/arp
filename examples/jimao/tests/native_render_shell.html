@@ -1,0 +1,9 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>ARP 原生程序化渲染验证</title>
+<style>html,body{margin:0;background:#0b0d0f;color:#ddd;overflow:hidden}canvas{width:1280px;height:720px;display:block}pre{position:fixed;bottom:0;left:12px;pointer-events:none}</style></head>
+<body><canvas id="canvas" width="1280" height="720"></canvas><pre id="diagnostic">原生程序化渲染验证场景 · 非完整游戏</pre>
+<script>
+window.__errors=[];window.addEventListener('error',e=>window.__errors.push(String(e.error||e.message)));
+window.addEventListener('unhandledrejection',e=>{window.__fatal=String(e.reason?.stack||e.reason);});
+var Module={canvas:document.getElementById('canvas'),print:console.log,printErr:console.error,onAbort(r){window.__fatal=String(r);}};
+</script>{{{ SCRIPT }}}</body></html>

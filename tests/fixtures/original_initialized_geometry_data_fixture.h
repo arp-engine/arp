@@ -101,6 +101,22 @@ template <class Actor, class Base> struct OriginalInitializedGeometryDataFixture
             }
             assert(!q.metadata->liveBytes() && !q.payload->liveBytes() && !q.resource->liveBytes()
                 && leaseQuota->liveBytes() == leaseBaseline);
+            {
+                auto transient = prepare(q);
+                assert(transient && !id);
+                const auto retainedLease = transient->originalLease();
+                const auto sourceMetadataBytes = q.metadata->liveBytes();
+                std::weak_ptr<const Content> observer = transient;
+                transient.reset();
+                assert(observer.expired());
+                observer.reset();
+                // The immutable reverse weak owner keeps only its charged
+                // control block, never source storage or the frozen bytes.
+                assert(q.metadata->liveBytes() && q.metadata->liveBytes() < sourceMetadataBytes
+                    && !q.payload->liveBytes() && q.resource->liveBytes() && retainedLease);
+            }
+            assert(!q.metadata->liveBytes() && !q.resource->liveBytes()
+                && leaseQuota->liveBytes() == leaseBaseline);
             auto actor = prepare(q);
             if (!actor)
                 std::fprintf(stderr, "Initialized geometry: %s\n", id ? id : "missing");
@@ -112,7 +128,7 @@ template <class Actor, class Base> struct OriginalInitializedGeometryDataFixture
                     .writeBuffer(*const_cast<GpuBuffer*>(actor->originalLease()->originalObject()),
                         bytes,
                         desc.sizeBytes)
-                    .success);
+                    .ok());
             assert(!CpuQuotaFactoryFixture::verifyHotNoAllocation(
                 std::array{q.metadata, q.payload, q.resource, q.lease}, [&]() noexcept {
                     return actor->validate();

@@ -61,25 +61,16 @@ bool rollbackMetalRhiNativePipelineStatisticsQuerySubmitted(
     return false;
 }
 
-rhi::CommandValidationResult resetMetalRhiNativeQueryPool(
-    const std::shared_ptr<MetalRhiNativeQueryPoolPayload>&)
+rhi::Status resetMetalRhiNativeQueryPool(const std::shared_ptr<MetalRhiNativeQueryPoolPayload>&)
 {
-    return {
-        false,
-        "RHI-METAL-QUERY-POOL-RESET-NATIVE-RUNTIME-UNAVAILABLE",
-        0,
-    };
+    return rhi::Status::failure("RHI-METAL-QUERY-POOL-RESET-NATIVE-RUNTIME-UNAVAILABLE");
 }
 
-rhi::QueryExecutionStatus metalRhiNativeQueryPoolExecutionStatus(
-    const std::shared_ptr<MetalRhiNativeQueryPoolPayload>& payload)
+rhi::Result<rhi::QueryExecutionStatus> metalRhiNativeQueryPoolExecutionStatus(
+    const std::shared_ptr<MetalRhiNativeQueryPoolPayload>&)
 {
-    rhi::QueryExecutionStatus status;
-    status.type = payload && payload->pipelineStatistics ? rhi::QueryType::PipelineStatistics
-                                                         : rhi::QueryType::Timestamp;
-    status.count = payload ? payload->count : 0u;
-    status.diagnostics = "RHI-METAL-QUERY-POOL-NATIVE-RUNTIME-UNAVAILABLE";
-    return status;
+    return rhi::Result<rhi::QueryExecutionStatus>::failure(
+        "RHI-METAL-QUERY-POOL-NATIVE-RUNTIME-UNAVAILABLE");
 }
 
 rhi::GpuPipelineStatisticsSample readMetalRhiNativePipelineStatistics(

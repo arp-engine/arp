@@ -1,7 +1,7 @@
 #include "renderer/pipeline/basic_forward_pipeline.h"
 
 #include "core/diagnostics/diagnostic_error.h"
-#include "rhi/frontend/descriptor_set_validation.h"
+#include "rhi/frontend/descriptor/descriptor_set_validation.h"
 
 namespace arp::renderer {
 struct BasicForwardRenderPipeline::State {
@@ -57,11 +57,13 @@ try {
             {1, rhi::DescriptorType::SampledTexture, rhi::ShaderStage::Fragment},
             {2, rhi::DescriptorType::Sampler, rhi::ShaderStage::Fragment}}};
     for (std::uint32_t i = 0; i < 4; ++i) {
-        const char* id = nullptr;
         const auto& owner = d.pipelines[i];
-        const auto* p = owner ? d.execution->pipelineDefinition(*owner, id) : nullptr;
-        if (!p)
-            return {false, id ? id : "BASIC-FORWARD-PIPELINE-OWNER"};
+        if (!owner)
+            return {false, "BASIC-FORWARD-PIPELINE-OWNER"};
+        const auto definition = d.execution->pipelineDefinition(*owner);
+        if (!definition)
+            return {false, definition.status().diagnosticId()};
+        const auto* p = definition.value();
         const auto* layout = owner->layout();
         if (d.shaderSourceSha256.size() != 64
             || owner->shaderReflection().sourceSha256 != d.shaderSourceSha256)
@@ -122,19 +124,21 @@ try {
     sampler.label = "BasicForwardNearest";
     sampler.minFilter = sampler.magFilter = rhi::SamplerFilter::Nearest;
     sampler.mipFilter = rhi::SamplerMipFilter::None;
-    state->sampler = core::shareUnique(context.device.createSampler(sampler));
-    if (!state->sampler)
-        return {false, "BASIC-FORWARD-SAMPLER"};
+    auto stateSamplerCreation = context.device.createSampler(sampler);
+    if (!stateSamplerCreation)
+        return {false, stateSamplerCreation.status().diagnosticId()};
+    state->sampler = core::shareUnique(std::move(stateSamplerCreation).takeValue());
     for (std::uint32_t i = 0; i < d.frameSlots; ++i) {
         auto slot = core::makeShared<State::Slot>();
         slot->draws.reserve(d.maxSectionsPerFrame);
-        slot->camera = core::shareUnique(context.device.createBuffer({"BasicForwardCamera",
+        auto bufferCreation0 = context.device.createBuffer({"BasicForwardCamera",
             sizeof(core::Mat4),
             rhi::ResourceUsage::UniformBuffer | rhi::ResourceUsage::CopyDst,
             rhi::MemoryUsage::CpuToGpu,
-            rhi::ResourceState::ShaderRead}));
-        if (!slot->camera)
-            return {false, "BASIC-FORWARD-CAMERA-BUFFER"};
+            rhi::ResourceState::ShaderRead});
+        if (!bufferCreation0)
+            return {false, bufferCreation0.status().diagnosticId()};
+        slot->camera = core::shareUnique(std::move(bufferCreation0).takeValue());
         state->slots.push_back(std::move(slot));
     }
     desc_ = {
@@ -203,21 +207,26 @@ try {
             return {false, "BASIC-FORWARD-TEXTURE-PROFILE"};
         material.variant =
             (b.material->alphaMode == "Blend" ? 2u : 0u) + (b.material->doubleSided ? 1u : 0u);
-        material.view = device_->createTextureView(*material.texture,
+        auto textureCreation0 = device_->createTextureView(*material.texture,
             {"BasicForwardColor",
                 rhi::TextureFormat::Rgba8Unorm,
                 rhi::TextureUsage::Sampled,
                 rhi::TextureViewDimension::Texture2D});
-        material.arena = device_->createDescriptorArena(
+        if (!textureCreation0)
+            return {false, textureCreation0.status().diagnosticId()};
+        material.view = std::move(textureCreation0).takeValue();
+        auto objectCreation0 = device_->createDescriptorArena(
             {"BasicForwardMaterials", s.desc.frameSlots, s.desc.frameSlots * 3});
-        if (!material.view || !material.arena)
-            return {false, "BASIC-FORWARD-MATERIAL-BINDING"};
+        if (!objectCreation0)
+            return {false, objectCreation0.status().diagnosticId()};
+        material.arena = std::move(objectCreation0).takeValue();
         material.sets.reserve(s.desc.frameSlots);
         for (const auto& slot : s.slots) {
-            auto set = material.arena->allocateDescriptorSet({"BasicForwardSet",
+            auto descriptorCreation0 = material.arena->allocateDescriptorSet({"BasicForwardSet",
                 s.desc.pipelines[material.variant]->layout()->desc().descriptorLayouts[0]});
-            if (!set)
-                return {false, "BASIC-FORWARD-MATERIAL-SET"};
+            if (!descriptorCreation0)
+                return {false, descriptorCreation0.status().diagnosticId()};
+            auto set = std::move(descriptorCreation0).takeValue();
             rhi::DescriptorBindingWrite buffer{0,
                 rhi::DescriptorType::UniformBuffer,
                 slot->camera->id(),
@@ -249,29 +258,35 @@ try {
         return {false, id};
     mesh->indexFormat = width == core::IndexElementWidth::Uint16 ? rhi::IndexFormat::Uint16
                                                                  : rhi::IndexFormat::Uint32;
-    mesh->vertices = core::shareUnique(device_->createBuffer({"BasicForwardVertices",
+    auto bufferCreation1 = device_->createBuffer({"BasicForwardVertices",
         source.vertices.size() * sizeof(assets::MeshVertex),
         rhi::ResourceUsage::VertexBuffer | rhi::ResourceUsage::CopyDst,
         rhi::MemoryUsage::CpuToGpu,
-        rhi::ResourceState::ShaderRead}));
-    mesh->indices = core::shareUnique(device_->createBuffer({"BasicForwardIndices",
+        rhi::ResourceState::ShaderRead});
+    if (!bufferCreation1)
+        return {false, bufferCreation1.status().diagnosticId()};
+    mesh->vertices = core::shareUnique(std::move(bufferCreation1).takeValue());
+    auto bufferCreation2 = device_->createBuffer({"BasicForwardIndices",
         bytes.size(),
         rhi::ResourceUsage::IndexBuffer | rhi::ResourceUsage::CopyDst,
         rhi::MemoryUsage::CpuToGpu,
-        rhi::ResourceState::ShaderRead}));
-    if (!mesh->vertices || !mesh->indices)
-        return {false, "BASIC-FORWARD-MESH-BUFFERS"};
+        rhi::ResourceState::ShaderRead});
+    if (!bufferCreation2)
+        return {false, bufferCreation2.status().diagnosticId()};
+    mesh->indices = core::shareUnique(std::move(bufferCreation2).takeValue());
     const auto vertexWrite = device_->writeBuffer(*mesh->vertices,
         source.vertices.data(),
         source.vertices.size() * sizeof(assets::MeshVertex));
-    if (!vertexWrite.success)
-        return {false, vertexWrite.diagnostics};
-    const auto indexWrite = device_->writeBuffer(*mesh->indices, bytes.data(), bytes.size());
-    if (!indexWrite.success)
-        return {false, indexWrite.diagnostics};
+    if (!vertexWrite.ok())
+        return {false, vertexWrite.diagnosticId()};
+    const auto indexWrite = device_->writeIndexBuffer(
+        *mesh->indices, bytes.data(), bytes.size(), mesh->indexFormat, source.indices.size());
+    if (!indexWrite.ok())
+        return {false, indexWrite.diagnosticId()};
     mesh->sections.assign(source.submeshes.begin(), source.submeshes.end());
-    meshId = static_cast<std::uint32_t>(s.meshes.size());
+    const auto candidateId = static_cast<std::uint32_t>(s.meshes.size());
     s.meshes.push_back(std::move(mesh));
+    meshId = candidateId;
     return {true, {}};
 } catch (const std::bad_alloc&) {
     return {false, "BASIC-FORWARD-CPU-ALLOCATION"};
@@ -311,8 +326,8 @@ RendererResult BasicForwardRenderPipeline::addPass(render_graph::FrameGraph& gra
             slot->draws.push_back({s.meshes[id], n});
     const auto status =
         device_->writeBuffer(*slot->camera, &frame.viewProjection, sizeof(core::Mat4));
-    if (!status.success)
-        return {false, status.diagnostics};
+    if (!status.ok())
+        return {false, status.diagnosticId()};
     auto pass = graph.addPass("BasicForwardLambert");
     pass.writeAttachment(target,
             rhi::ResourceState::ColorAttachment,
@@ -349,38 +364,34 @@ RendererResult BasicForwardRenderPipeline::addPass(render_graph::FrameGraph& gra
     }
     auto pipelines = s.desc.pipelines;
     auto sampler = s.sampler;
-    pass.executeRenderPass([slot = std::move(slot),
-                               pipelines,
-                               sampler,
-                               slotIndex,
-                               extent = desc_.extent](render_graph::RenderPassContext& context) {
-        auto& encoder = context.renderPass();
-        for (const auto& draw : slot->draws) {
-            const auto& section = draw.mesh->sections[draw.section];
-            const auto& material = draw.mesh->materials[section.materialSlot];
-            core::requireSuccessfulResult(
-                encoder.setPipeline(*pipelines[material.variant]), "BASIC-FORWARD-PIPELINE");
-            core::requireSuccessfulResult(
-                encoder.setViewport({0, 0, float(extent.width), float(extent.height), 0, 1}),
-                "BASIC-FORWARD-VIEWPORT");
-            core::requireSuccessfulResult(
-                encoder.setScissor({0, 0, extent.width, extent.height}), "BASIC-FORWARD-SCISSOR");
-            core::requireSuccessfulResult(
-                encoder.bindVertexBuffer(0, *draw.mesh->vertices), "BASIC-FORWARD-VERTICES");
-            core::requireSuccessfulResult(
-                encoder.bindIndexBuffer(*draw.mesh->indices, draw.mesh->indexFormat),
-                "BASIC-FORWARD-INDICES");
-            core::requireSuccessfulResult(encoder.bindDescriptorSet(0, *material.sets[slotIndex]),
-                "BASIC-FORWARD-DESCRIPTORS");
-            core::requireSuccessfulResult(
-                encoder.pushConstants(
-                    rhi::ShaderStage::Fragment, 0, sizeof(material.constants), &material.constants),
-                "BASIC-FORWARD-MATERIAL");
-            core::requireSuccessfulResult(
-                encoder.drawIndexed(section.indexCount, 1, section.firstIndex, 0, 0),
-                "BASIC-FORWARD-DRAW");
-        }
-    });
+    pass.executeRenderPass(
+        [slot = std::move(slot), pipelines, sampler, slotIndex, extent = desc_.extent](
+            render_graph::RenderPassContext& context) {
+            auto& encoder = context.renderPass();
+            for (const auto& draw : slot->draws) {
+                const auto& section = draw.mesh->sections[draw.section];
+                const auto& material = draw.mesh->materials[section.materialSlot];
+                (encoder.setPipeline(*pipelines[material.variant])).status().requireSuccess();
+                (encoder.setViewport({0, 0, float(extent.width), float(extent.height), 0, 1}))
+                    .status()
+                    .requireSuccess();
+                (encoder.setScissor({0, 0, extent.width, extent.height})).status().requireSuccess();
+                (encoder.bindVertexBuffer(0, *draw.mesh->vertices)).status().requireSuccess();
+                (encoder.bindIndexBuffer(*draw.mesh->indices, draw.mesh->indexFormat))
+                    .status()
+                    .requireSuccess();
+                (encoder.bindDescriptorSet(0, *material.sets[slotIndex])).status().requireSuccess();
+                (encoder.pushConstants(rhi::ShaderStage::Fragment,
+                     0,
+                     sizeof(material.constants),
+                     &material.constants))
+                    .status()
+                    .requireSuccess();
+                (encoder.drawIndexed(section.indexCount, 1, section.firstIndex, 0, 0))
+                    .status()
+                    .requireSuccess();
+            }
+        });
     return {true, {}};
 }
 
@@ -389,18 +400,11 @@ RendererResult BasicForwardRenderPipeline::render(RenderPipelineContext&)
     return {false, "BASIC-FORWARD-GRAPH-REQUIRED"};
 }
 
-RendererResult BasicForwardRenderPipeline::composeGraph(render_graph::FrameGraph& graph,
-    render_graph::TextureHandle color,
-    const RenderPipelineGraphCompositionContext& context,
-    RenderPipelineFrameFeatures features)
+RendererResult BasicForwardRenderPipeline::composeGraph(render_graph::FrameGraph&,
+    render_graph::TextureHandle,
+    const RenderPipelineGraphCompositionContext&,
+    RenderPipelineFrameFeatures)
 {
-    if (!context.sceneEnabled || !context.request.pipelinePayload
-        || !context.request.pipelinePayloadContractName
-        || std::string_view(context.request.pipelinePayloadContractName) != "BasicForwardFrame"
-        || context.request.pipelinePayloadContractVersion != 1 || features.gui
-        || features.debugOverlay || features.particlesWithColor)
-        return {false, "BASIC-FORWARD-FRAME-CONTRACT"};
-    return addPass(
-        graph, color, *static_cast<const BasicForwardFrame*>(context.request.pipelinePayload));
+    return {false, "BASIC-FORWARD-TYPED-FRAME-REQUIRED"};
 }
 } // namespace arp::renderer

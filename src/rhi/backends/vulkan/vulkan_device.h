@@ -1,7 +1,9 @@
 #pragma once
+
 #include "core/memory/cpu_allocator.h"
-#include "rhi/frontend/memory_direct_object_budget.h"
-#include "rhi/frontend/memory_upload_staging_budget.h"
+#include "rhi/frontend/diagnostics/telemetry_direct_objects.h"
+#include "rhi/frontend/memory/memory_direct_object_budget.h"
+#include "rhi/frontend/memory/memory_upload_staging_budget.h"
 #include "rhi/gpu_device.h"
 #include "rhi/semantics/native_backend_capabilities.h"
 #include "rhi/semantics/render_output_observation.h"
@@ -11,18 +13,9 @@
 #include <optional>
 #include <string>
 
-namespace arp::rhi::common {
-class CommandRetentionStorage;
-}
-
 namespace arp::rhi_vulkan {
 
 class VulkanRhiRuntime;
-class VulkanRhiRetainedCommand;
-
-// Explicit backend-private prototype. Does not publish public L2 capability.
-core::UniquePtr<VulkanRhiRetainedCommand> prepareVulkanRhiRetainedCommand(
-    rhi::GpuDevice&, core::UniquePtr<rhi::common::CommandRetentionStorage>, core::pmr::String&);
 
 struct VulkanRhiDeviceDesc {
     std::pmr::string label;
@@ -44,9 +37,14 @@ struct VulkanRhiDeviceDesc {
     rhi::semantics::PushConstantLoweringPlan pushConstantLoweringPlan;
     rhi::semantics::DirectObjectBudget directObjectBudget;
     std::optional<rhi::semantics::UploadStagingBudgetV1> uploadStagingBudget;
+    rhi::semantics::UploadStagingMetadataBudget uploadStagingMetadata;
+    // Fixed DeviceDiagnostics/1 observer; an empty owner disables observation.
+    std::shared_ptr<const rhi::DiagnosticSink> diagnosticSink;
 };
 
 struct VulkanRhiDeviceReport {
+    // First bounded creation failure; diagnostics retains the cold detailed report.
+    rhi::Status creationStatus;
     bool success = false;
     std::pmr::string diagnostics;
     rhi::Backend backend = rhi::Backend::Vulkan;
@@ -130,7 +128,8 @@ struct VulkanRhiNativeResourceStats {
 
 VulkanRhiDeviceReport describeVulkanRhiDevice(const VulkanRhiDeviceDesc& desc);
 
-arp::core::UniquePtr<rhi::GpuDevice> createVulkanRhiDevice(const VulkanRhiDeviceDesc& desc);
+rhi::Result<arp::core::UniquePtr<rhi::GpuDevice>> createVulkanRhiDevice(
+    const VulkanRhiDeviceDesc& desc);
 
 VulkanRhiNativeResourceStats inspectVulkanRhiNativeResourceStats(const rhi::GpuDevice& device);
 

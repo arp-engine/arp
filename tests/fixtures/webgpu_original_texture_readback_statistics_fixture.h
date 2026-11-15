@@ -1,7 +1,7 @@
 #pragma once
 #include "rhi/backends/webgpu/webgpu_readback_results.h"
-#include "rhi/frontend/transfer_readback_owned_preparation.h"
-#include "rhi/frontend/transfer_upload_packing.h"
+#include "rhi/frontend/transfer/transfer_readback_owned_preparation.h"
+#include "rhi/frontend/transfer/transfer_upload_packing.h"
 #include "texture_readback_cold_budget_fixture.h"
 #include "texture_readback_statistics_plan_fixture.h"
 

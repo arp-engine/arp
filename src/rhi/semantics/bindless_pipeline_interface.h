@@ -1,5 +1,6 @@
 #pragma once
-#include "rhi/gpu_bindless.h"
+#include "rhi/frontend/model/bindless_types.h"
+#include "rhi/frontend/model/descriptor_write.h"
 #include "rhi/semantics/bindless_ordinary_color_domain.h"
 #include "rhi/semantics/bindless_ordinary_depth_pipeline.h"
 
@@ -66,31 +67,12 @@ public:
     // Physical binding intervals, including inactive scalar slots, participate
     // in the native pass usage scope. Shader access guards cannot remove aliasing.
     static const char* bufferAliasDiagnostic(Backend backend,
-        const DescriptorBindingWrite& lhs,
-        std::uint64_t lhsBytes,
-        const DescriptorBindingWrite& rhs,
-        std::uint64_t rhsBytes) noexcept
+        const DescriptorBindingWrite&,
+        std::uint64_t,
+        const DescriptorBindingWrite&,
+        std::uint64_t) noexcept
     {
-        const auto buffer = [](DescriptorType type) {
-            return type == DescriptorType::UniformBuffer
-                || type == DescriptorType::ReadOnlyStorageBuffer
-                || type == DescriptorType::StorageBuffer;
-        };
-        if (backend != Backend::WebGPU || lhs.resource != rhs.resource || !buffer(lhs.type)
-            || !buffer(rhs.type)
-            || (lhs.type != DescriptorType::StorageBuffer
-                && rhs.type != DescriptorType::StorageBuffer))
-            return nullptr;
-        DescriptorBufferBindingRangeContract::Resolved a, b;
-        if (const auto* id = DescriptorBufferBindingRangeContract::resolve(
-                lhs.bufferBindingRange, lhsBytes, 0u, a))
-            return id;
-        if (const auto* id = DescriptorBufferBindingRangeContract::resolve(
-                rhs.bufferBindingRange, rhsBytes, 0u, b))
-            return id;
-        return core::overlapsUnsignedRanges(a.offsetBytes, a.sizeBytes, b.offsetBytes, b.sizeBytes)
-            ? "RHI-WEBGPU-BINDLESS-PIPELINE-WRITABLE-BUFFER-ALIAS"
-            : nullptr;
+        return backend == Backend::WebGPU ? "RHI-WEBGPU-BINDLESS-UNSUPPORTED" : nullptr;
     }
 
     // The backend supplies authenticated parent identity and normalized view
@@ -98,28 +80,13 @@ public:
     // Native backends retain their explicit state/hazard validation; this is
     // the additional WebGPU usage-scope restriction, not execution authority.
     static const char* textureAliasDiagnostic(Backend backend,
-        bool sameParent,
-        const DescriptorBindingDesc& lhs,
-        const TextureSubresourceRange& a,
-        const DescriptorBindingDesc& rhs,
-        const TextureSubresourceRange& b) noexcept
+        bool,
+        const DescriptorBindingDesc&,
+        const TextureSubresourceRange&,
+        const DescriptorBindingDesc&,
+        const TextureSubresourceRange&) noexcept
     {
-        const auto texture = [](DescriptorType type) {
-            return type == DescriptorType::SampledTexture || type == DescriptorType::StorageTexture;
-        };
-        const auto writable = [](const DescriptorBindingDesc& binding) {
-            return binding.type == DescriptorType::StorageTexture
-                && binding.storageTextureAccess != StorageTextureAccess::ReadOnly;
-        };
-        if (backend != Backend::WebGPU || !sameParent || !texture(lhs.type) || !texture(rhs.type)
-            || (!writable(lhs) && !writable(rhs)) || a.aspect != b.aspect)
-            return nullptr;
-        return core::overlapsUnsignedRanges(
-                   a.baseMipLevel, a.mipLevelCount, b.baseMipLevel, b.mipLevelCount)
-                && core::overlapsUnsignedRanges(
-                    a.baseArrayLayer, a.arrayLayerCount, b.baseArrayLayer, b.arrayLayerCount)
-            ? "RHI-WEBGPU-BINDLESS-PIPELINE-WRITABLE-TEXTURE-ALIAS"
-            : nullptr;
+        return backend == Backend::WebGPU ? "RHI-WEBGPU-BINDLESS-UNSUPPORTED" : nullptr;
     }
 
     static const DescriptorLayoutDesc* descriptorLayout(
@@ -233,9 +200,8 @@ public:
                     } else {
                         const bool depthBinding = binding.depthTexture || binding.comparisonSampler;
                         if (depthBinding
-                                ? !ordinaryDepth
-                                    || OriginalBindlessOrdinaryDepthPipelineDeclaration::inspect(
-                                        Backend::WebGPU, binding)
+                                ? !ordinaryDepth || binding.stages != ShaderStage::Fragment
+                                    || !OriginalBindlessOrdinaryDepthDomain::acceptsBinding(binding)
                                 : !OriginalBindlessOrdinaryColorDomain::acceptsGraphicsBinding(
                                       binding))
                             return false;
@@ -278,6 +244,12 @@ public:
 
     static Lowering lowering(Backend backend) noexcept
     {
+        if (backend == Backend::WebGPU) {
+            Lowering unavailable{};
+            unavailable.diagnostic = "RHI-WEBGPU-BINDLESS-UNSUPPORTED";
+            return unavailable;
+        }
+
         switch (backend) {
         case Backend::Null:
             return {true, true, false, "RHI-BINDLESS-PIPELINE-DOMAINS-VALIDATOR-ONLY"};
@@ -291,12 +263,10 @@ public:
             // stage mappings and whole-pipeline slots are independently checked.
             // Ordinary images, arrays and dynamic offsets remain refused.
             return {true, false, true, nullptr};
-        case Backend::WebGPU:
-            // Original Compute1/Graphics2 with Root2 scalar buffers. The planner,
-            // authentic native closure and callback lifecycle remain required.
-            return {true, false, true, nullptr};
         case Backend::WebGL:
         default:
+            return {};
+        case Backend::WebGPU:
             return {};
         }
     }

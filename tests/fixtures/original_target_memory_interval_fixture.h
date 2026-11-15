@@ -1,7 +1,9 @@
 #pragma once
 #include "cpu_quota_factory_fixture.h"
-#include "rhi/frontend/descriptor_buffer_declaration_validation.h"
-#include "rhi/frontend/resource_leases.h"
+#include "rhi/frontend/descriptor/descriptor_buffer_declaration_validation.h"
+#include "rhi/frontend/descriptor/descriptor_buffer_write_validation.h"
+#include "rhi/frontend/pipeline/pipeline_creation_authority.h"
+#include "rhi/frontend/resource/resource_leases.h"
 
 #include <cassert>
 
@@ -104,8 +106,8 @@ public:
         const std::shared_ptr<const rhi::OriginalCommandBufferLease>& buffer,
         std::uint32_t set)
     {
-        C::Observation out;
-        const C::Request request{1u, true};
+        rhi::OriginalTargetMemoryIntervalObservation out;
+        const rhi::OriginalTargetMemoryIntervalRequest request{1u, true};
         using Artifact = shader::SingleEntryShaderArtifact;
         shader::TargetBufferMemoryLayout original;
         assert(!Artifact::originalTargetBufferMemory(

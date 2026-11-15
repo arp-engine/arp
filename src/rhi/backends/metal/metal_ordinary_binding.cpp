@@ -13,11 +13,12 @@
 #include "rhi/backends/metal/metal_zero_base_indirect_consumer_cold_bindings.h"
 #include "rhi/backends/metal/metal_zero_base_indirect_packet_storage.h"
 #include "rhi/backends/metal/metal_zero_base_indirect_source.h"
-#include "rhi/frontend/descriptor_resource_validation.h"
-#include "rhi/frontend/descriptor_set_validation.h"
+#include "rhi/frontend/descriptor/descriptor_resource_validation.h"
+#include "rhi/frontend/descriptor/descriptor_set_validation.h"
+#include "rhi/frontend/model/command_recording_state.h"
 #include "rhi/gpu_extensions.h"
 #include "rhi/gpu_pipeline.h"
-#include "rhi/semantics/push_constant_validation.h"
+#include "rhi/semantics/push_constant_validation_values.h"
 
 namespace arp::rhi_metal {
 namespace {
@@ -152,7 +153,7 @@ std::shared_ptr<const MetalRhiClosedConsumerGeometry> MetalRhiClosedConsumerGeom
         return fail("RHI-METAL-CLOSED-GEOMETRY-ISSUER-MISMATCH");
     const auto* issuer = static_cast<const rhi::BindlessCrossExtension*>(
         device.queryInterface(rhi::kExtensionBindlessCross));
-    if (!issuer || !issuer->lifetime_.ticket().isCurrent())
+    if (!issuer || !issuer->lifetimeTicket().isCurrent())
         return fail("RHI-METAL-CLOSED-GEOMETRY-ISSUER-RETIRED");
     if (!budget.maxUploadBytes || !budget.maxChildOwners)
         return fail("RHI-METAL-CLOSED-GEOMETRY-BUDGET");
@@ -195,7 +196,7 @@ std::shared_ptr<const MetalRhiClosedConsumerGeometry> MetalRhiClosedConsumerGeom
             std::move(*upload),
             range,
             budget,
-            issuer->lifetime_.ticket());
+            issuer->lifetimeTicket());
         if (result->childOwnerCount() != required)
             return fail("RHI-METAL-CLOSED-GEOMETRY-OWNER-PROJECTION");
         if (const auto* id = result->validate())
@@ -401,13 +402,14 @@ MetalRhiCanonicalProducerRecordingPreparation::prepare(std::shared_ptr<const Col
         for (std::size_t i = 0u; i < buffers.size(); ++i) {
             const auto bytes =
                 i ? sizeof(rhi::IndirectInstanceBase) : sizeof(rhi::DrawIndexedIndirectCommand);
-            buffers[i] = core::shareUnique(device.createBuffer({"CanonicalProducerReadback",
+            auto buffer = device.createBuffer({"CanonicalProducerReadback",
                 bytes,
                 rhi::ResourceUsage::CopyDst,
                 rhi::MemoryUsage::GpuToCpu,
-                rhi::ResourceState::CopyDst}));
-            if (!buffers[i])
+                rhi::ResourceState::CopyDst});
+            if (!buffer)
                 return fail("RHI-METAL-CANONICAL-PRODUCER-READBACK-CREATION-FAILED");
+            buffers[i] = core::shareUnique(std::move(buffer).takeValue());
             buffers[i]->sealHostWrites();
             const auto resource = registry->find(buffers[i]->id());
             if (!resource || !resource->buffer)
@@ -657,13 +659,14 @@ MetalRhiClosedConsumerRecordingPreparation::prepare(std::shared_ptr<const Issuan
         for (std::size_t i = 0u; i < buffers.size(); ++i) {
             const auto bytes =
                 i ? sizeof(rhi::IndirectInstanceBase) : sizeof(rhi::DrawIndexedIndirectCommand);
-            buffers[i] = core::shareUnique(device.createBuffer({"ClosedConsumerReadback",
+            auto buffer = device.createBuffer({"ClosedConsumerReadback",
                 bytes,
                 rhi::ResourceUsage::CopyDst,
                 rhi::MemoryUsage::GpuToCpu,
-                rhi::ResourceState::CopyDst}));
-            if (!buffers[i])
+                rhi::ResourceState::CopyDst});
+            if (!buffer)
                 return fail("RHI-METAL-CLOSED-CONSUMER-READBACK-CREATION-FAILED");
+            buffers[i] = core::shareUnique(std::move(buffer).takeValue());
             buffers[i]->sealHostWrites();
             const auto resource = registry->find(buffers[i]->id());
             if (!resource || !resource->buffer)
@@ -764,25 +767,6 @@ void MetalRhiClosedConsumerRecordingReservation::cancel(bool failure) const noex
             return;
         }
     }
-}
-
-void MetalRhiNativeCommandPayload::cancelClosedConsumerReservation(bool failure) noexcept
-{
-    if (closedConsumerNative_) {
-        closedConsumerNative_->states()->rollback();
-        for (const auto& slot : closedConsumerNative_->slots())
-            if (slot)
-                slot->reset();
-        if (closedConsumerSequence_)
-            (void)closedConsumerSequence_->transition(failure
-                    ? rhi::GpuIndirectOutputLifetimeContract::Status::Failed
-                    : rhi::GpuIndirectOutputLifetimeContract::Status::Abandoned,
-                closedConsumerNative_->reservation()->preparation()->facts().identity);
-    }
-    if (closedConsumerReservation_)
-        closedConsumerReservation_->cancel(failure);
-    closedConsumerNative_.reset();
-    closedConsumerReservation_.reset();
 }
 
 std::shared_ptr<const MetalRhiClosedConsumerRecordingReservation>
@@ -2417,15 +2401,16 @@ std::optional<MetalRhiSealedBufferUpload::Result> MetalRhiSealedBufferUpload::pr
     desc.usage = usage;
     desc.memory = rhi::MemoryUsage::CpuToGpu;
     desc.initialState = initialState;
-    auto buffer = device.createBuffer(desc);
-    if (!buffer)
+    auto creation = device.createBuffer(desc);
+    if (!creation)
         return fail(ids.creationFailed);
+    auto buffer = std::move(creation).takeValue();
     const auto native = metalRhiNativePayloadFor(*buffer);
     if (!native || !native->resource.nativeRuntimeBacked
         || native->resource.nativeRuntimeDiagnosticOnly
         || native->resource.nativeDevice != nativeDevice)
         return fail(ids.nativeIdentityMismatch);
-    if (!device.writeBuffer(*buffer, bytes.data(), bytes.size()).success)
+    if (!device.writeBuffer(*buffer, bytes.data(), bytes.size()).ok())
         return fail(ids.uploadFailed);
     buffer->sealWrites();
     const auto registered = registry->find(buffer->id());

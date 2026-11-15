@@ -71,6 +71,9 @@ public:
     /// Shared L2 step bound. Hosts reject larger fixed deltas rather than
     /// dispatching scene callbacks with a delta the backend would clamp.
     static constexpr float maximumStepDeltaSeconds = 1.0f / 15.0f;
+    /// Sweeps at/below this distance are stationary intent. Higher-level
+    /// controllers must resolve them before issuing a native scene query.
+    static constexpr float minimumCapsuleSweepDistance = 0.0001f;
 
     virtual ~PhysicsWorld() = default;
 

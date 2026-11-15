@@ -2,16 +2,17 @@
 #include "renderer/pipeline/scene_pbr_producer.h"
 #include "renderer/volumetric_cloud/cloud_prepared_feature.h"
 
+#include <utility>
+
 namespace arp::renderer {
 struct ScenePbrCloudCompositionContext {
     const ScenePbrProducer& producer;
     const ScenePbrFrame& frame;
-    const scene3d::Scene3DRenderQueue& queue;
-    core::ArrayView<SceneOpaqueMeshBinding> bindings;
+    RenderDrawPacket packet;
     cloud::VolumetricCloudFeature& cloud;
     cloud::CloudPreparedFeatureGraphContext cloudGraph;
     std::size_t pipeline = SIZE_MAX;
-    core::ArrayView<std::size_t> sectionDescriptors;
+    core::pmr::Vector<std::size_t> sectionDescriptors{&core::defaultCpuMemoryResource()};
     rhi::Color clear;
 };
 
@@ -21,15 +22,14 @@ public:
     static const char* validateView(
         const cloud::CloudFrameState&, const ScenePbrFrameConstants&) noexcept;
 
-    explicit ScenePbrCloudComposition(ScenePbrCloudCompositionContext context) : context_(context)
+    explicit ScenePbrCloudComposition(ScenePbrCloudCompositionContext context)
+        : context_(std::move(context))
     {}
 
     ScenePbrCloudComposition(const ScenePbrCloudComposition&) = delete;
     ScenePbrCloudComposition& operator=(const ScenePbrCloudComposition&) = delete;
     const char* compose(
         render_graph::FrameGraph&, render_graph::TextureHandle output, rhi::Extent2D);
-
-    const auto& queue() const noexcept { return context_.queue; }
 
     std::size_t rasterPassCount() const noexcept { return context_.sectionDescriptors.size(); }
 

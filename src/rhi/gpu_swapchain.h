@@ -1,9 +1,10 @@
 #pragma once
-
 #include "core/api.h"
 #include "core/memory/cpu_allocator.h"
+#include "rhi/frontend/model/presentation_types.h"
 #include "rhi/gpu_commands.h"
 #include "rhi/gpu_common.h"
+#include "rhi/gpu_completion.h"
 #include "rhi/gpu_resources.h"
 
 #include <cstdint>
@@ -13,16 +14,7 @@
 
 namespace arp::rhi {
 
-class GpuFence;
-
-// Presentation policy requested by the client. Backends must report a clear
-// fallback when the requested mode is unavailable on the active surface.
-enum class PresentationMode : std::uint8_t {
-    Auto,       // Prefer low-latency mailbox, then immediate, then FIFO.
-    VSync,      // Tear-free FIFO pacing.
-    LowLatency, // Mailbox when available, otherwise immediate.
-    Immediate,  // Request unsynchronised presentation.
-};
+class GpuCompletion;
 
 struct SwapchainDesc {
     std::pmr::string surfaceName;
@@ -35,18 +27,6 @@ struct SwapchainDesc {
     /// backend boundary. Null/Vulkan/WebGPU ignore this field.
     std::shared_ptr<void> platformSurface;
 };
-
-enum class AcquireStatus {
-    Unknown,
-    Acquired,
-    Suboptimal,
-    OutOfDate,
-    SurfaceLost,
-    Failed,
-    NotReady
-};
-
-enum class PresentStatus { Unknown, Presented, Suboptimal, OutOfDate, SurfaceLost, Failed };
 
 struct AcquiredFrame {
     bool success = false;
@@ -88,28 +68,6 @@ struct FrameDiscardResult {
     bool swapchainRebuildRequired = false;
     bool surfaceLost = false;
 };
-
-inline bool acquireStatusIsRecoverable(const AcquireStatus status)
-{
-    return status == AcquireStatus::Suboptimal || status == AcquireStatus::OutOfDate
-        || status == AcquireStatus::SurfaceLost || status == AcquireStatus::NotReady;
-}
-
-inline bool presentStatusIsRecoverable(const PresentStatus status)
-{
-    return status == PresentStatus::Suboptimal || status == PresentStatus::OutOfDate
-        || status == PresentStatus::SurfaceLost;
-}
-
-inline bool acquireStatusRequiresSwapchainRebuild(const AcquireStatus status)
-{
-    return status != AcquireStatus::NotReady && acquireStatusIsRecoverable(status);
-}
-
-inline bool presentStatusRequiresSwapchainRebuild(const PresentStatus status)
-{
-    return presentStatusIsRecoverable(status);
-}
 
 inline AcquiredFrame makeAcquireSuccessResult(const std::uint64_t frameSerial,
     const std::uint32_t frameIndex,
@@ -209,6 +167,7 @@ struct SwapchainImageRef {
     std::uint64_t frameSerial = 0;
     Extent2D extent;
     TextureFormat format = TextureFormat::Unknown;
+    // Required final state, not an observation of the acquired texture.
     ResourceState state = ResourceState::Present;
 };
 
@@ -249,7 +208,7 @@ struct SwapchainPresentationStatus {
 /// Read-only completion for the exact graphics submission that rendered an
 /// acquired frame. This is neither a presentation callback nor a CPU serial.
 struct FramePresentationCompletion {
-    std::shared_ptr<const GpuFence> renderCompletion;
+    std::shared_ptr<const GpuCompletion> renderCompletion;
 };
 
 class ARP_API Swapchain {
@@ -261,12 +220,18 @@ public:
     /// AcquiredFrameValidity/1: same-owner, serialized, allocation-free query.
     /// Acquisition authority is distinct from native validity/GPU completion.
     virtual bool isFrameAcquired(const AcquiredFrame& frame) const noexcept = 0;
+    /// Issues the acquired image owner. Present observes its actual
+    /// submitted final state even if the caller releases the public wrapper.
     virtual AcquiredSwapchainImage acquiredImage(const AcquiredFrame& frame) = 0;
     /// Releases an acquired frame when command recording or submission fails.
     /// The backend must release the native surface image/drawable and its
     /// in-flight slot without claiming that a valid render frame was
     /// presented. Callers must treat a failed discard as a lifecycle failure.
     virtual FrameDiscardResult discardFrame(const AcquiredFrame& frame) = 0;
+    /// Ordinary native profiles require the issued image's final Present state.
+    /// An accepted pending journal needs the backend's exact submission proof;
+    /// recording alone, host signals and SwapchainImageRef do not authorize it.
+    /// Explicit Prototype profiles retain their versioned presentation contract.
     virtual PresentResult present(
         const AcquiredFrame& frame, const FramePresentationCompletion& completion = {}) = 0;
     virtual SwapchainLifecycleResult setSurfaceAvailable(bool available) = 0;

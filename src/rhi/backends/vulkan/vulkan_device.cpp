@@ -4,7 +4,6 @@
 #include "rhi/backends/null/dummy_sync.h"
 #include "rhi/backends/vulkan/vulkan_backend_objects.h"
 #include "rhi/backends/vulkan/vulkan_bindless.h"
-#include "rhi/backends/vulkan/vulkan_conformance_clear.h"
 #include "rhi/backends/vulkan/vulkan_heap_placement.h"
 #include "rhi/backends/vulkan/vulkan_native_commands.h"
 #include "rhi/backends/vulkan/vulkan_native_resources.h"
@@ -12,22 +11,29 @@
 #include "rhi/backends/vulkan/vulkan_original_device_native_loss.h"
 #include "rhi/backends/vulkan/vulkan_original_graphics_pipeline.h"
 #include "rhi/backends/vulkan/vulkan_query_pool.h"
-#include "rhi/backends/vulkan/vulkan_retained_command.h"
 #include "rhi/backends/vulkan/vulkan_runtime.h"
 #include "rhi/backends/vulkan/vulkan_staging_upload_pool.h"
 #include "rhi/backends/vulkan/vulkan_swapchain_retirement.h"
-#include "rhi/frontend/device_validation.h"
-#include "rhi/frontend/original_prepared_command_device.h"
-#include "rhi/frontend/original_texture_upload_device.h"
-#include "rhi/frontend/transfer_readback_borrowed_retirement.h"
+#include "rhi/frontend/command/original_prepared_command_device.h"
+#include "rhi/frontend/device/device_validation.h"
+#include "rhi/frontend/device/fallback_planner.h"
+#include "rhi/frontend/diagnostics/device_diagnostic_channel.h"
+#include "rhi/frontend/diagnostics/telemetry_direct_objects.h"
+#include "rhi/frontend/memory/memory_allocator_backing.h"
+#include "rhi/frontend/memory/memory_physical_budget_ledger.h"
+#include "rhi/frontend/memory/memory_shutdown_drain.h"
+#include "rhi/frontend/pipeline/pipeline_creation_validation.h"
+#include "rhi/frontend/pipeline/pipeline_graphics_input.h"
+#include "rhi/frontend/pipeline/pipeline_lowering_input.h"
+#include "rhi/frontend/pipeline/pipeline_single_entry_input.h"
+#include "rhi/frontend/transfer/original_texture_upload_device.h"
+#include "rhi/frontend/transfer/transfer_readback_borrowed_retirement.h"
 #include "rhi/gpu_bindless.h"
 #include "rhi/gpu_descriptors.h"
 #include "rhi/gpu_extensions.h"
 #include "rhi/gpu_pipeline.h"
-#include "rhi/semantics/fallback_plan.h"
 #include "rhi/semantics/native_backend_capabilities.h"
 #include "rhi/semantics/native_command_lowering.h"
-#include "rhi/semantics/native_engine_fallback_bridge.h"
 #include "rhi/semantics/native_pipeline_state_lowering.h"
 
 #include <cstring>
@@ -44,12 +50,52 @@ namespace {
 class VulkanTextureReadbackExtensionImpl final
     : public rhi::RetiredTextureReadbackExtension<rhi::Backend::Vulkan> {};
 
+VkImageViewType imageViewTypeFor(rhi::TextureViewDimension dimension)
+{
+    switch (dimension) {
+    case rhi::TextureViewDimension::Texture2D:
+        return VK_IMAGE_VIEW_TYPE_2D;
+    case rhi::TextureViewDimension::Texture2DArray:
+        return VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+    case rhi::TextureViewDimension::Texture3D:
+        return VK_IMAGE_VIEW_TYPE_3D;
+    case rhi::TextureViewDimension::TextureCube:
+        return VK_IMAGE_VIEW_TYPE_CUBE;
+    }
+    return VK_IMAGE_VIEW_TYPE_2D;
+}
+
+VkImageAspectFlags imageAspectFor(rhi::TextureAspect aspect)
+{
+    switch (aspect) {
+    case rhi::TextureAspect::Color:
+        return VK_IMAGE_ASPECT_COLOR_BIT;
+    case rhi::TextureAspect::Depth:
+        return VK_IMAGE_ASPECT_DEPTH_BIT;
+    case rhi::TextureAspect::Stencil:
+        return VK_IMAGE_ASPECT_STENCIL_BIT;
+    }
+    return VK_IMAGE_ASPECT_COLOR_BIT;
+}
+
 class NativeTextureViewPayload final : public VulkanRhiNativeResourcePayload {
 public:
     NativeTextureViewPayload(std::shared_ptr<VulkanRhiNativeResourcePayload> texturePayload,
-        rhi::TextureViewDesc viewDesc)
-        : texturePayload_(std::move(texturePayload)), viewDesc_(std::move(viewDesc))
+        rhi::TextureViewDesc viewDesc,
+        std::shared_ptr<VulkanRhiRuntime> runtime,
+        VkImageView view,
+        PFN_vkDestroyImageView destroy)
+        : runtime_(std::move(runtime)), view_(view), destroy_(destroy),
+          texturePayload_(std::move(texturePayload)), viewDesc_(std::move(viewDesc))
     {}
+
+    ~NativeTextureViewPayload() override
+    {
+        if (view_ && destroy_)
+            destroy_(runtime_->logicalDevice(), view_, nullptr);
+    }
+
+    VkImageView backendVulkanImageViewHandle() const noexcept override { return view_; }
 
     VkDevice backendVulkanDeviceHandle() const override
     {
@@ -92,6 +138,9 @@ public:
     }
 
 private:
+    std::shared_ptr<VulkanRhiRuntime> runtime_;
+    VkImageView view_ = VK_NULL_HANDLE;
+    PFN_vkDestroyImageView destroy_ = nullptr;
     std::shared_ptr<VulkanRhiNativeResourcePayload> texturePayload_;
     rhi::TextureViewDesc viewDesc_;
 };
@@ -174,18 +223,18 @@ public:
 
     rhi::GpuQueueRole role() const override { return role_; }
 
-    rhi::QueueSubmitResult submit(const rhi::CommandBuffer& commandBuffer) override
+    rhi::SubmitResult executeSubmit(const rhi::CommandBuffer& commandBuffer) override
     {
-        return submit(commandBuffer, nullptr);
+        return executeSubmit(commandBuffer, nullptr);
     }
 
-    rhi::QueueSubmitResult submit(
+    rhi::SubmitResult executeSubmit(
         const rhi::CommandBuffer& commandBuffer, rhi::GpuFence* signalFence) override
     {
-        return submit(commandBuffer, nullptr, 0, nullptr, 0, signalFence);
+        return executeSubmit(commandBuffer, nullptr, 0, nullptr, 0, signalFence);
     }
 
-    rhi::QueueSubmitResult submit(const rhi::CommandBuffer& commandBuffer,
+    rhi::SubmitResult executeSubmit(const rhi::CommandBuffer& commandBuffer,
         rhi::GpuTimelineSemaphore* waitSemaphore,
         uint64_t waitValue,
         rhi::GpuTimelineSemaphore* signalSemaphore,
@@ -200,29 +249,31 @@ public:
                 signalValue,
                 timeline,
                 timelineDiagnostics)) {
-            return {false, timelineDiagnostics, 0};
+            return rhi::SubmitResult::rejected(rhi::Status::failure(timelineDiagnostics), 0);
         }
         auto* completionFence =
             signalFence ? dynamic_cast<VulkanCompletionFence*>(signalFence) : nullptr;
         if (signalFence && !completionFence) {
-            return {false, "Vulkan completion fence belongs to another backend", 0};
+            return rhi::SubmitResult::rejected(
+                rhi::Status::failure("Vulkan completion fence belongs to another backend"), 0);
         }
         auto nativePayload = vulkanRhiCommandPayload(commandBuffer);
         if (completionFence && !nativePayload) {
-            return {false, "Vulkan completion fence requires a native command payload", 0};
+            return rhi::SubmitResult::rejected(
+                rhi::Status::failure("Vulkan completion fence requires a native command payload"),
+                0);
         }
         if (completionFence && !completionFence->canBind())
-            return {false, "RHI-VULKAN-FENCE-ALREADY-BOUND", 0};
+            return rhi::SubmitResult::rejected(
+                rhi::Status::failure("RHI-VULKAN-FENCE-ALREADY-BOUND"), 0);
         auto result = submitVulkanRhiCommandBuffer(commandBuffer, timeline);
-        if (result.hasAcceptedWork()) {
+        if (result.accepted()) {
             ++submitCount_;
             if (completionFence && !completionFence->bind(std::move(nativePayload))) {
                 if (!result.success)
                     return result; // Preserve the first accepted error.
-                return {false,
-                    "Vulkan completion fence binding failed",
-                    result.submittedCommandCount,
-                    true};
+                return result.withFailure(
+                    rhi::Status::failure("Vulkan completion fence binding failed"));
             }
         }
         return result;
@@ -240,27 +291,31 @@ private:
 /// link-time dependency on vulkan-1.lib.
 class VulkanTimelineSemaphore final : public rhi::GpuTimelineSemaphore {
 public:
-    explicit VulkanTimelineSemaphore(std::shared_ptr<VulkanRhiTimelineSemaphorePayload> payload)
-        : payload_(std::move(payload))
+    VulkanTimelineSemaphore(std::shared_ptr<VulkanRhiTimelineSemaphorePayload> payload,
+        std::shared_ptr<const rhi::DeviceDiagnosticChannel> diagnostics)
+        : payload_(std::move(payload)), diagnostics_(std::move(diagnostics))
     {}
 
-    void signal(uint64_t value) override
+    rhi::Status signal(uint64_t value) override
     {
-        report(payload_->hostSignal(value), "RHI-VULKAN-TIMELINE-HOST-SIGNAL-FAILED");
+        return observe(payload_->hostSignal(value), "RHI-VULKAN-TIMELINE-HOST-SIGNAL-FAILED");
     }
 
-    void wait(uint64_t value) override { hostWait(value, UINT64_MAX); }
+    rhi::Status wait(uint64_t value) override { return hostWait(value, UINT64_MAX); }
 
-    uint64_t getValue() const override
+    rhi::Result<std::uint64_t> getValue() const override
     {
         std::uint64_t value = 0u;
-        report(payload_->queryCounter(value), "RHI-VULKAN-TIMELINE-HOST-QUERY-FAILED");
-        return value;
+        const auto status =
+            observe(payload_->queryCounter(value), "RHI-VULKAN-TIMELINE-HOST-QUERY-FAILED");
+        return status ? rhi::Result<std::uint64_t>::success(value)
+                      : rhi::Result<std::uint64_t>::failure(status);
     }
 
-    void hostWait(uint64_t value, uint64_t timeoutNs) override
+    rhi::Status hostWait(uint64_t value, uint64_t timeoutNs) override
     {
-        report(payload_->hostWait(value, timeoutNs), "RHI-VULKAN-TIMELINE-HOST-WAIT-FAILED");
+        return observe(
+            payload_->hostWait(value, timeoutNs), "RHI-VULKAN-TIMELINE-HOST-WAIT-FAILED");
     }
 
     const std::shared_ptr<VulkanRhiTimelineSemaphorePayload>& payload() const noexcept
@@ -269,13 +324,21 @@ public:
     }
 
 private:
-    static void report(VkResult result, const char* diagnostic)
+    rhi::Status observe(VkResult result, const char* diagnostic) const
     {
-        if (result != VK_SUCCESS)
-            rhi::RhiErrorHandler::get().report(rhi::RhiSeverity::Error, diagnostic);
+        if (result == VK_SUCCESS)
+            return rhi::Status::success();
+        const auto status =
+            rhi::Status::failure(result == VK_TIMEOUT ? "RHI-TIMELINE-HOST-WAIT-TIMEOUT"
+                    : result == VK_ERROR_DEVICE_LOST  ? "RHI-DEVICE-LOST"
+                                                      : diagnostic);
+        if (diagnostics_)
+            diagnostics_->report(status, rhi::DiagnosticOperation::Query);
+        return status;
     }
 
     std::shared_ptr<VulkanRhiTimelineSemaphorePayload> payload_;
+    std::shared_ptr<const rhi::DeviceDiagnosticChannel> diagnostics_;
 };
 
 bool makeVulkanTimelineSubmitInfo(rhi::GpuTimelineSemaphore* waitSemaphore,
@@ -313,27 +376,16 @@ class VulkanRhiDevice final : public rhi::GpuDevice,
                               public rhi::OriginalPreparedCommandDeviceExtension,
                               public rhi::OriginalTextureUploadDeviceExtension {
 public:
-    core::UniquePtr<VulkanRhiRetainedCommand> prepareRetainedCommand(
-        core::UniquePtr<rhi::common::CommandRetentionStorage> storage,
-        core::pmr::String& diagnostic)
-    {
-        if (const auto* id = beginCommandPreparation()) {
-            diagnostic = id;
-            return {};
-        }
-        return VulkanRhiRetainedCommand::prepare(
-            nativeResources_, resourceRegistry_, std::move(storage), diagnostic);
-    }
-
     explicit VulkanRhiDevice(VulkanRhiDeviceDesc desc)
-        : desc_(std::move(desc)), allocator_(
-                                      {
-                                          desc_.label,
-                                          desc_.memoryBudgetBytes,
-                                          desc_.enableVmaAllocator,
-                                          desc_.allowNativeHandleExposureToUpperLayers,
-                                      },
-                                      desc_.runtime),
+        : GpuDevice(desc.diagnosticSink), desc_(std::move(desc)),
+          allocator_(
+              {
+                  desc_.label,
+                  desc_.memoryBudgetBytes,
+                  desc_.enableVmaAllocator,
+                  desc_.allowNativeHandleExposureToUpperLayers,
+              },
+              desc_.runtime),
           stagingUploadPool_(
               {
                   desc_.label.empty() ? "VulkanRhiUploadStagingPool"
@@ -342,14 +394,18 @@ public:
                   desc_.uploadStagingMaxPageCount,
                   desc_.uploadStagingBudget ? desc_.uploadStagingBudget->alignmentBytes : 256u,
                   desc_.uploadStagingBudget ? desc_.uploadStagingBudget->maxRequestBytes : 0u,
+                  desc_.uploadStagingMetadata,
               },
               allocator_),
           nativeResources_(desc_.runtime, &allocator_), queue_(rhi::GpuQueueRole::Graphics),
           bindless_(desc_.runtime.get(), &nativeResources_, directObjectBudget_)
     {
-        if (desc_.runtime && desc_.runtime->queueFamilyCount() >= 2) {
-            hasAsyncCompute_ = true;
-        }
+        bindSubmissionQueue(queue_);
+        publishCapabilities(discoverCapabilities());
+        if (desc_.runtime && !desc_.runtime->syntheticRuntime())
+            if (const auto channel = diagnosticLease())
+                channel->report(
+                    desc_.runtime->memoryPropertiesStatus(), rhi::DiagnosticOperation::Preparation);
     }
 
     ~VulkanRhiDevice() override
@@ -360,7 +416,9 @@ public:
         if (desc_.runtime && !desc_.runtime->syntheticRuntime()) {
             const char* diagnostic = "";
             if (retireVulkanRhiSwapchainLifetimes(desc_.runtime, diagnostic))
-                rhi::RhiErrorHandler::get().report(rhi::RhiSeverity::Error, diagnostic);
+                if (const auto channel = diagnosticLease())
+                    channel->report(
+                        rhi::Status::failure(diagnostic), rhi::DiagnosticOperation::Retirement);
         }
     }
 
@@ -455,17 +513,16 @@ public:
         }
     }
 
-    std::shared_ptr<const rhi::OriginalGraphicsPipelineCreation> createGraphics(
+    rhi::Result<std::shared_ptr<const rhi::OriginalGraphicsPipelineCreation>> createGraphics(
         const std::shared_ptr<const rhi::OriginalGraphicsPipelineInput>& input,
         const std::shared_ptr<rhi::PipelineLayout>& layout,
         const rhi::RenderPipelineDesc& authored,
-        rhi::OriginalSynchronousGraphicsCreationContract::Budget budget,
+        rhi::OriginalSynchronousGraphicsCreationBudget budget,
         const std::shared_ptr<core::CpuMemoryQuota>& ownerQuota,
-        const std::shared_ptr<core::CpuMemoryQuota>& nativeQuota,
-        const char*& diagnostic) override
+        const std::shared_ptr<core::CpuMemoryQuota>& nativeQuota) override
     {
-        return createOriginalGraphicsCreation(
-            input, layout, authored, budget, ownerQuota, nativeQuota, diagnostic);
+        return createOriginalSynchronousGraphicsCreation(
+            input, layout, authored, budget, ownerQuota, nativeQuota);
     }
 
     core::UniquePtr<rhi::CommandEncoder> prepare(
@@ -491,13 +548,13 @@ public:
             diagnostic);
     }
 
-    bool timestampQueriesSupported() const override
+    bool discoverTimestampQueriesSupported() const
     {
         return desc_.runtime && !desc_.runtime->coreQueueCapabilityDiagnostic()
             && desc_.runtime->timestampQueriesEnabled();
     }
 
-    bool transientAliasingSupported() const override
+    bool discoverTransientAliasingSupported() const
     {
         return desc_.runtime && !desc_.runtime->coreQueueCapabilityDiagnostic()
             && !heapPlacement_.admissionDiagnostic()
@@ -505,12 +562,19 @@ public:
                 rhi::semantics::NativeBackendFeature::ExplicitMemoryControl);
     }
 
-    rhi::DeviceCapabilities capabilities() const override
+    bool backendDeviceLost() const noexcept override
+    {
+        return desc_.runtime && desc_.runtime->deviceLost();
+    }
+
+    rhi::DeviceCapabilities discoverCapabilities() const
     {
         auto caps =
             rhi::makeSharedDeviceCapabilities(rhi::Backend::Vulkan, "RHI Vulkan", desc_.label);
         const bool nativeAvailable =
             desc_.runtime && desc_.runtime->coreQueueCapabilityDiagnostic() == nullptr;
+        caps.explicitFeatures.ordinaryResourceOwnerReservation =
+            nativeAvailable && desc_.runtime->valid() && !desc_.runtime->syntheticRuntime();
         if (nativeAvailable) {
             caps.core = desc_.runtime->coreQueueCapabilities();
             caps.explicitFeatures.explicitBarriers = true;
@@ -534,8 +598,10 @@ public:
 #endif
             }
         } else if (desc_.runtime) {
-            rhi::RhiErrorHandler::get().report(
-                rhi::RhiSeverity::Error, desc_.runtime->coreQueueCapabilityDiagnostic());
+            if (const auto channel = diagnosticLease())
+                channel->report(
+                    rhi::Status::failure(desc_.runtime->coreQueueCapabilityDiagnostic()),
+                    rhi::DiagnosticOperation::Preparation);
         }
         caps.explicitFeatures.pushConstants = nativeAvailable
             && rhi::semantics::hasNativeFeature(
@@ -562,7 +628,7 @@ public:
             {rhi::EngineFeature::Rg16FloatStorageTexture, {}},
             {rhi::EngineFeature::Rgba16FloatStorageTexture, {}},
             {rhi::EngineFeature::StorageBufferBinding, {}},
-            {rhi::EngineFeature::SceneGeometryRayQuery, {}},
+            {rhi::EngineFeature::StructuredStorageBufferPair, {}},
             {rhi::EngineFeature::IndirectDraw, {}},
             {rhi::EngineFeature::MultiDrawIndirectCount, {}},
         };
@@ -571,10 +637,14 @@ public:
         plan.applyTo(caps);
         caps.features.timelineSync = caps.features.timelineSync && desc_.runtime
             && desc_.runtime->timelineSemaphoreEnabled();
+        const auto vkGetPhysicalDeviceFormatProperties = desc_.runtime
+            ? reinterpret_cast<PFN_vkGetPhysicalDeviceFormatProperties>(
+                  desc_.runtime->getInstanceProcAddr("vkGetPhysicalDeviceFormatProperties"))
+            : nullptr;
         if (desc_.runtime && !desc_.runtime->syntheticRuntime()
-            && desc_.runtime->physicalDevice() != VK_NULL_HANDLE) {
-            VkPhysicalDeviceProperties properties{};
-            vkGetPhysicalDeviceProperties(desc_.runtime->physicalDevice(), &properties);
+            && desc_.runtime->physicalDevice() != VK_NULL_HANDLE
+            && vkGetPhysicalDeviceFormatProperties) {
+            const auto& limits = desc_.runtime->nativeLimits();
             VkFormatProperties depthProperties{};
             vkGetPhysicalDeviceFormatProperties(
                 desc_.runtime->physicalDevice(), VK_FORMAT_D32_SFLOAT, &depthProperties);
@@ -585,24 +655,20 @@ public:
             compute.sampledDepthTexture =
                 (depthProperties.optimalTilingFeatures & kSampledDepthFeatures)
                 == kSampledDepthFeatures;
-            compute.maxComputeWorkgroupInvocations =
-                properties.limits.maxComputeWorkGroupInvocations;
-            compute.maxComputeWorkgroupSizeX = properties.limits.maxComputeWorkGroupSize[0];
-            compute.maxComputeWorkgroupSizeY = properties.limits.maxComputeWorkGroupSize[1];
-            compute.maxComputeWorkgroupSizeZ = properties.limits.maxComputeWorkGroupSize[2];
-            compute.maxComputeWorkgroupCountX = properties.limits.maxComputeWorkGroupCount[0];
-            compute.maxComputeWorkgroupCountY = properties.limits.maxComputeWorkGroupCount[1];
-            compute.maxComputeWorkgroupCountZ = properties.limits.maxComputeWorkGroupCount[2];
-            compute.maxUniformBufferBindingsPerStage =
-                properties.limits.maxPerStageDescriptorUniformBuffers;
-            compute.maxUniformBufferBindingSizeBytes = properties.limits.maxUniformBufferRange;
-            compute.maxSampledTextureBindingsPerStage =
-                properties.limits.maxPerStageDescriptorSampledImages;
-            compute.maxTexture2DDimension = properties.limits.maxImageDimension2D;
-            compute.maxComputeWorkgroupMemoryBytes = properties.limits.maxComputeSharedMemorySize;
-            compute.maxStorageBufferBindingsPerStage =
-                properties.limits.maxPerStageDescriptorStorageBuffers;
-            compute.maxStorageBufferBindingSizeBytes = properties.limits.maxStorageBufferRange;
+            compute.maxComputeWorkgroupInvocations = limits.maxComputeWorkGroupInvocations;
+            compute.maxComputeWorkgroupSizeX = limits.maxComputeWorkGroupSize[0];
+            compute.maxComputeWorkgroupSizeY = limits.maxComputeWorkGroupSize[1];
+            compute.maxComputeWorkgroupSizeZ = limits.maxComputeWorkGroupSize[2];
+            compute.maxComputeWorkgroupCountX = limits.maxComputeWorkGroupCount[0];
+            compute.maxComputeWorkgroupCountY = limits.maxComputeWorkGroupCount[1];
+            compute.maxComputeWorkgroupCountZ = limits.maxComputeWorkGroupCount[2];
+            compute.maxUniformBufferBindingsPerStage = limits.maxPerStageDescriptorUniformBuffers;
+            compute.maxUniformBufferBindingSizeBytes = limits.maxUniformBufferRange;
+            compute.maxSampledTextureBindingsPerStage = limits.maxPerStageDescriptorSampledImages;
+            compute.maxTexture2DDimension = limits.maxImageDimension2D;
+            compute.maxComputeWorkgroupMemoryBytes = limits.maxComputeSharedMemorySize;
+            compute.maxStorageBufferBindingsPerStage = limits.maxPerStageDescriptorStorageBuffers;
+            compute.maxStorageBufferBindingSizeBytes = limits.maxStorageBufferRange;
             const bool complete = compute.sampledDepthTexture && caps.features.computeDispatch
                 && caps.features.storageBufferBinding
                 && compute.maxComputeWorkgroupInvocations != 0u
@@ -613,14 +679,15 @@ public:
             compute.mode =
                 complete ? rhi::CapabilityMode::Native : rhi::CapabilityMode::DiagnosticFailure;
         }
-        caps.features.timestampQueries = timestampQueriesSupported();
+        caps.features.timestampQueries = discoverTimestampQueriesSupported();
         // The whole RHI BC capability is optional in Vulkan. Publish it only
         // after querying every BC format exposed by this RHI (BC1, BC3, and
         // both BC7 color spaces) for sampled + transfer-destination usage.
         // Synthetic runtimes stay fail-closed and use decoded assets.
         caps.features.textureCompressionBc = false;
         if (desc_.runtime && !desc_.runtime->syntheticRuntime()
-            && desc_.runtime->physicalDevice() != VK_NULL_HANDLE) {
+            && desc_.runtime->physicalDevice() != VK_NULL_HANDLE
+            && vkGetPhysicalDeviceFormatProperties) {
             constexpr VkFormatFeatureFlags kUploadAndSample =
                 VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
             const auto supportsSampledUpload = [&](VkFormat format) {
@@ -649,33 +716,6 @@ public:
             caps.features.transientAliasing = false;
         }
 
-        // Validate lowering model against contract.
-        // A representative render pass workload exercises the full
-        // command/descriptor/resource lowering chain at device creation.
-        {
-            rhi::semantics::CommandWorkloadDesc workload;
-            workload.label = "vulkan-backend-validation";
-            workload.commandCount = 1;
-            workload.usesRenderPass = true;
-            workload.usesPushConstants = caps.features.pushConstants;
-            workload.usesBarriers = true;
-            workload.colorAttachmentCount = 1;
-            workload.usesDepthStencilAttachment = true;
-            workload.usesTransferCopies = true;
-            workload.usesUploadStaging = true;
-            workload.usesSubresourceBarriers = false;
-            workload.usesStageAccessBarriers = false;
-
-            auto decision = rhi::semantics::lowerCommandWorkload(desc_.capabilityContract,
-                workload,
-                rhi::semantics::CommandRecordingIntent::PrimaryCommandBuffer);
-
-            if (!decision.success) {
-                rhi::RhiErrorHandler::get().report(
-                    rhi::RhiSeverity::Error, decision.diagnostics.c_str());
-            }
-        }
-
         // Track A P2: persistent lowering plan (built once at device creation).
         {
             auto pcPlan = desc_.pushConstantLoweringPlan;
@@ -683,8 +723,6 @@ public:
         }
 
         caps.features.computeDispatch = caps.features.computeDispatch && caps.core.compute;
-        caps.features.sceneGeometryRayQuery =
-            caps.features.sceneGeometryRayQuery && caps.features.computeDispatch;
         if (!nativeAvailable)
             rhi::revokeUnavailableNativeDeviceCapabilities(caps);
         rhi::synchronizeExecutionStatuses(caps);
@@ -853,40 +891,26 @@ public:
 
     rhi::GpuQueue* computeQueue() override
     {
-        // Fail-closed: real Vulkan async compute is NOT yet implemented.
-        // VulkanRhiQueue carries no native VkQueue handle of its own — both
-        // queue_ (graphics) and computeQueue_ (compute) submit through the
-        // same submitVulkanRhiCommandBuffer path, so they do NOT run on
-        // separate GPU queues. Likewise GpuTimelineSemaphore wait/signal are
-        // host-side operations (hostWait before vkQueueSubmit, signal after
-        // it returns) rather than GPU-side sync wired into VkSubmitInfo.
-        // Exposing computeQueue_ here would make the RenderGraph executor
-        // believe it is performing real multi-queue execution and emit
-        // asyncComputeSplitExecuted / asyncComputeTimelineUsed telemetry that
-        // does not reflect reality (no real queue overlap, no GPU completion
-        // ordering). Return nullptr so the executor takes the honest
-        // single-queue degradation path with a diagnostic. The async split
-        // DAG logic itself remains exercised on the Null backend (Prototype).
-        // hasAsyncCompute_ (runtime queue-family detection) is retained for a
-        // future real implementation that binds a compute-only VkQueue and
-        // pushes timeline semaphores into VkSubmitInfo.
-        (void)hasAsyncCompute_;
+        // This backend executes through its graphics queue. A distinct compute
+        // queue is unavailable until native queue ownership and ordering exist.
         return nullptr;
     }
 
-    arp::core::UniquePtr<rhi::GpuBuffer> createBuffer(const rhi::BufferDesc& desc) override
+private:
+    rhi::Result<core::UniquePtr<rhi::GpuBuffer>> executeBufferCreation(
+        const rhi::BufferDesc& desc) override
     {
+        using BufferResult = rhi::Result<core::UniquePtr<rhi::GpuBuffer>>;
         auto nativeResource = nativeResources_.createBuffer(desc);
         if (!nativeResource.success || !nativeResource.payload) {
-            rhi::RhiErrorHandler::get().report(rhi::RhiSeverity::Error,
+            return BufferResult::failure(
                 desc.hostVisibleDeviceLocal.requested() && !nativeResource.diagnostics.empty()
                     ? nativeResource.diagnostics.c_str()
                     : "RHI-VULKAN-NATIVE-CREATION-FAILED");
-            return nullptr;
         }
         auto allocation = nativeResource.allocation;
         if (!allocation.success) {
-            return nullptr;
+            return BufferResult::failure("RHI-VULKAN-NATIVE-CREATION-FAILED");
         }
         const auto id = nextResourceId();
         if (std::getenv("ARP_FORWARD_PLUS_BUFFER_TRACE") != nullptr && nativeResource.payload) {
@@ -904,39 +928,41 @@ public:
             resourceRegistry_->registerResource(id, nativeResource.payload);
             resourceRegistry_->registerBufferObject(id, *buffer);
         }
-        return completeOriginalResourceCreation(std::move(buffer));
+        return BufferResult::success(std::move(buffer));
     }
 
-    rhi::CommandValidationResult writeBuffer(rhi::GpuBuffer& buffer,
+private:
+    rhi::Status executeBufferWrite(rhi::GpuBuffer& buffer,
         const void* data,
         std::uint64_t sizeBytes,
         std::uint64_t offsetBytes = 0) override
     {
         if (buffer.hostWritesSealed())
-            return {false, "RHI-BUFFER-HOST-WRITES-SEALED", 0};
+            return rhi::Status::failure("RHI-BUFFER-HOST-WRITES-SEALED");
         if (!data || sizeBytes == 0u || offsetBytes > buffer.desc().sizeBytes
             || sizeBytes > buffer.desc().sizeBytes - offsetBytes) {
-            return {false, "Vulkan RHI buffer write desc is invalid", 0};
-        }
-        if (auto runtime = nativeResources_.runtime(); runtime && runtime->syntheticRuntime()) {
-            return {true, "", 1};
+            return rhi::Status::failure("Vulkan RHI buffer write desc is invalid");
         }
         const auto payload = resourceRegistry_->payload(buffer.id());
         if (!payload
             || !core::SharedOwnerProjection::sameOwner(payload, vulkanRhiNativePayload(buffer)))
-            return {false, "RHI-VULKAN-BUFFER-WRITE-ORIGINAL-OWNER", 0};
+            return rhi::Status::failure("RHI-VULKAN-BUFFER-WRITE-ORIGINAL-OWNER");
+        if (auto runtime = nativeResources_.runtime(); runtime && runtime->syntheticRuntime()) {
+            return rhi::Status::success();
+        }
         auto* mapped = payload ? payload->backendMappedData() : nullptr;
         if (!mapped) {
-            return {false, "Vulkan RHI buffer write requires mapped native upload memory", 0};
+            return rhi::Status::failure(
+                "Vulkan RHI buffer write requires mapped native upload memory");
         }
         std::memcpy(static_cast<unsigned char*>(mapped) + offsetBytes, data, sizeBytes);
-        std::pmr::string flushDiagnostics;
-        if (!payload->backendFlushMappedWrite(offsetBytes, sizeBytes, flushDiagnostics)) {
+        if (const auto status = payload->backendFlushMappedWriteBounded(offsetBytes, sizeBytes);
+            !status) {
             payload->originalHostInitializedObject_ = nullptr;
             payload->originalFrozenHostInitialization_.store(false, std::memory_order_release);
             payload->originalHostInitialization_.reset();
             payload->originalHostInitializedBytes_ = 0u;
-            return {false, flushDiagnostics, 0};
+            return status;
         }
         if (!offsetBytes && sizeBytes == buffer.desc().sizeBytes) {
             payload->originalHostInitializedObject_ = &buffer;
@@ -955,28 +981,36 @@ public:
                       << " mapped=" << mapped << " size=" << sizeBytes << " words=" << words[0]
                       << ',' << words[1] << ',' << words[2] << ',' << words[3] << '\n';
         }
-        return {true, "", 1};
+        return rhi::Status::success();
     }
 
-    arp::core::UniquePtr<rhi::GpuBufferView> createBufferView(
+public:
+private:
+    rhi::Result<core::UniquePtr<rhi::GpuBufferView>> executeBufferViewCreation(
         const rhi::GpuBuffer& buffer, const rhi::BufferViewDesc& desc) override
     {
+        using ViewResult = rhi::Result<core::UniquePtr<rhi::GpuBufferView>>;
         if (!resourceRegistry_->payload(buffer.id()))
-            return nullptr;
-        return createVulkanRhiBufferView(nextResourceId(), buffer.id(), desc);
+            return ViewResult::failure("RHI-VULKAN-NATIVE-CREATION-FAILED");
+        return ViewResult::success(createVulkanRhiBufferView(nextResourceId(), buffer.id(), desc));
     }
 
-    arp::core::UniquePtr<rhi::GpuTexture> createTexture(const rhi::TextureDesc& desc) override
+public:
+private:
+    rhi::Result<core::UniquePtr<rhi::GpuTexture>> executeTextureCreation(
+        const rhi::TextureDesc& desc) override
     {
         return createTexturePayload(desc, 0u, nullptr);
     }
 
-    core::UniquePtr<rhi::GpuTexture> createOriginalContentTexturePayload(
+public:
+    rhi::Result<core::UniquePtr<rhi::GpuTexture>> createOriginalContentTexturePayload(
         const rhi::TextureDesc& desc,
         const rhi::OriginalTextureContentCreationContract::Decision& decision,
-        const rhi::OriginalTextureContentCreationBudget& budget,
-        const char*& diagnostic) override
+        const rhi::OriginalTextureContentCreationBudget& budget) override
     {
+        using TextureResult = rhi::Result<core::UniquePtr<rhi::GpuTexture>>;
+        const char* diagnostic = nullptr;
         auto runtime = nativeResources_.runtime();
         if (!rhi::OriginalTextureContentCreationContract::hasNativeAllocationBudget(
                 decision.contractVersion)
@@ -985,27 +1019,38 @@ public:
             || !budget.maxNativeAllocationBytes
             || desc.initialState != rhi::ResourceState::Undefined) {
             diagnostic = "RHI-VULKAN-CONTENT-CREATION-PROFILE";
-            return {};
+            return TextureResult::failure(diagnostic);
         }
         if (!runtime || !runtime->valid() || runtime->syntheticRuntime()) {
             diagnostic = "RHI-VULKAN-CONTENT-CREATION-AUTHENTIC-RUNTIME";
-            return {};
+            return TextureResult::failure(diagnostic);
         }
-        return createTexturePayload(desc, budget.maxNativeAllocationBytes, &diagnostic);
+        auto texture = createTexturePayload(desc, budget.maxNativeAllocationBytes, &diagnostic);
+        if (!texture)
+            return TextureResult::failure(diagnostic);
+        return completeOriginalResourceCreation(std::move(texture).takeValue());
     }
 
-    std::uint64_t queryOriginalContentTextureAllocationPayload(
-        const rhi::TextureDesc& desc, const char*& diagnostic) override
+    rhi::Result<std::uint64_t> queryOriginalContentTextureAllocationPayload(
+        const rhi::TextureDesc& desc) override
     {
-        return nativeResources_.queryTextureAllocationBytes(desc, diagnostic);
+        const char* diagnostic = nullptr;
+        const auto bytes = nativeResources_.queryTextureAllocationBytes(desc, diagnostic);
+        if (!bytes)
+            return rhi::Result<std::uint64_t>::failure(diagnostic);
+        return rhi::Result<std::uint64_t>::success(bytes);
     }
 
-    core::UniquePtr<rhi::GpuTexture> createTexturePayload(const rhi::TextureDesc& desc,
+    rhi::Result<core::UniquePtr<rhi::GpuTexture>> createTexturePayload(const rhi::TextureDesc& desc,
         std::uint64_t maxNativeAllocationBytes,
         const char** diagnostic)
     {
-        if (diagnostic)
-            *diagnostic = "RHI-VULKAN-CONTENT-CREATION-CAPABILITY";
+        using TextureResult = rhi::Result<core::UniquePtr<rhi::GpuTexture>>;
+        const auto reject = [&](const char* id) -> TextureResult {
+            if (diagnostic)
+                *diagnostic = id;
+            return TextureResult::failure(id);
+        };
         if (desc.format == rhi::TextureFormat::R32Float
             && (static_cast<std::uint32_t>(desc.usage)
                    & static_cast<std::uint32_t>(rhi::TextureUsage::Sampled))
@@ -1014,33 +1059,25 @@ public:
                    & static_cast<std::uint32_t>(rhi::TextureUsage::CopyDst))
                 != 0u
             && !capabilities().features.r32FloatSampledUpload) {
-            return nullptr;
+            return reject("RHI-VULKAN-CONTENT-CREATION-CAPABILITY");
         }
         if (rhi::isBlockCompressed(desc.format) && !capabilities().features.textureCompressionBc) {
-            std::cerr << "[arp-vulkan] block-compressed texture rejected label="
-                      << desc.label.c_str()
-                      << " reason=textureCompressionBc capability unavailable\n";
-            return nullptr;
+
+            return reject("RHI-VULKAN-CONTENT-CREATION-CAPABILITY");
         }
         auto nativeResource = nativeResources_.createTexture(desc, maxNativeAllocationBytes);
-        if (maxNativeAllocationBytes && !nativeResource.success) {
-            if (diagnostic)
-                *diagnostic =
-                    nativeResource.diagnostics == "RHI-VULKAN-CONTENT-CREATION-NATIVE-CAPACITY"
+        if (maxNativeAllocationBytes && !nativeResource.success)
+            return reject(
+                nativeResource.diagnostics == "RHI-VULKAN-CONTENT-CREATION-NATIVE-CAPACITY"
                     ? "RHI-VULKAN-CONTENT-CREATION-NATIVE-CAPACITY"
                     : nativeResource.diagnostics == "RHI-VULKAN-CONTENT-CREATION-DEVICE-CAPACITY"
                     ? "RHI-VULKAN-CONTENT-CREATION-DEVICE-CAPACITY"
-                    : "RHI-VULKAN-CONTENT-CREATION-NATIVE-ALLOCATION";
-            return {};
-        }
-        if (!nativeResource.success || !nativeResource.payload) {
-            rhi::RhiErrorHandler::get().report(
-                rhi::RhiSeverity::Error, "RHI-VULKAN-NATIVE-CREATION-FAILED");
-            return nullptr;
-        }
+                    : "RHI-VULKAN-CONTENT-CREATION-NATIVE-ALLOCATION");
+        if (!nativeResource.success || !nativeResource.payload)
+            return reject("RHI-VULKAN-NATIVE-CREATION-FAILED");
         auto allocation = nativeResource.allocation;
         if (!allocation.success) {
-            return nullptr;
+            return reject("RHI-VULKAN-CONTENT-CREATION-CAPABILITY");
         }
         const auto id = nextResourceId();
         resourceRegistry_->registerTexture(id, nativeResource.payload);
@@ -1053,78 +1090,77 @@ public:
         auto trackedDesc = desc;
         trackedDesc.initialState = rhi::ResourceState::Undefined;
         try {
-            auto result = completeOriginalResourceCreation(createVulkanRhiTexture(
-                id, trackedDesc, allocation, nativeResource.payload, resourceRegistry_));
+            auto result = createVulkanRhiTexture(
+                id, trackedDesc, allocation, nativeResource.payload, resourceRegistry_);
             if (diagnostic)
                 *diagnostic = result ? nullptr : "RHI-VULKAN-CONTENT-CREATION-REGISTRATION";
-            return result;
+            return TextureResult::success(std::move(result));
         } catch (...) {
             resourceRegistry_->unregisterResource(id);
             throw;
         }
     }
 
-    rhi::ResourceBarrierResult prepareTextureForPoolReuse(rhi::GpuTexture& texture) override
+private:
+    rhi::Status executeTexturePoolReuse(rhi::GpuTexture& texture) override
     {
-        if (texture.state() == rhi::ResourceState::Undefined) {
-            return {true,
-                "",
-                texture.id(),
-                rhi::ResourceState::Undefined,
-                rhi::ResourceState::Undefined,
-                true};
-        }
-        return transitionVulkanRhiTexture(texture,
+        if (!vulkanRhiTextureRegistryMatches(texture, resourceRegistry_))
+            return rhi::Status::failure("RHI-POOL-REUSE-TEXTURE-BACKEND-MISMATCH");
+        if (const auto* diagnostic = poolReuseStateDiagnostic(texture))
+            return rhi::Status::failure(diagnostic);
+        if (texture.state() == rhi::ResourceState::Undefined)
+            return rhi::Status::success();
+        const auto result = transitionVulkanRhiTexture(texture,
             rhi::ResourceBarrierDesc{texture.id(),
                 rhi::defaultTextureSubresourceRange(texture.desc()),
                 texture.state(),
                 rhi::ResourceState::Undefined});
+        return result.status();
     }
 
-    rhi::ResourceBarrierResult prepareBufferForPoolReuse(rhi::GpuBuffer& buffer) override
+    rhi::Status executeBufferPoolReuse(rhi::GpuBuffer& buffer) override
     {
-        if (buffer.state() == rhi::ResourceState::Undefined) {
-            return {true,
-                "",
-                buffer.id(),
-                rhi::ResourceState::Undefined,
-                rhi::ResourceState::Undefined};
-        }
-        return transitionVulkanRhiBuffer(buffer,
+        if (!vulkanRhiBufferRegistryMatches(buffer, resourceRegistry_))
+            return rhi::Status::failure("RHI-POOL-REUSE-BUFFER-BACKEND-MISMATCH");
+        if (const auto* diagnostic = poolReuseStateDiagnostic(buffer))
+            return rhi::Status::failure(diagnostic);
+        if (buffer.state() == rhi::ResourceState::Undefined)
+            return rhi::Status::success();
+        const auto result = transitionVulkanRhiBuffer(buffer,
             rhi::ResourceBarrierDesc{
                 buffer.id(), {}, buffer.state(), rhi::ResourceState::Undefined});
+        return result.status();
     }
 
-    arp::core::UniquePtr<rhi::GpuMemoryHeap> createMemoryHeap(
+private:
+    rhi::Result<core::UniquePtr<rhi::GpuMemoryHeap>> executeMemoryHeapCreation(
         std::uint64_t sizeBytes, std::uint64_t alignmentBytes, rhi::MemoryUsage usage) override
     {
-        lastHeapDiagnostic_ = nullptr;
-        auto heap = createOriginalMemoryHeap([&] {
-            return heapPlacement_.createHeap(sizeBytes, alignmentBytes, usage, lastHeapDiagnostic_);
+        using HeapResult = rhi::Result<core::UniquePtr<rhi::GpuMemoryHeap>>;
+        return createOriginalMemoryHeap([&]() -> HeapResult {
+            const char* diagnostic = nullptr;
+            auto heap = heapPlacement_.createHeap(sizeBytes, alignmentBytes, usage, diagnostic);
+            if (!heap)
+                return HeapResult::failure(
+                    diagnostic ? diagnostic : "RHI-ORIGINAL-REGISTRATION-CANDIDATE-MISSING");
+            return HeapResult::success(std::move(heap));
         });
-        if (!heap && !lastHeapDiagnostic_)
-            lastHeapDiagnostic_ = lastOriginalResourceRegistrationDiagnostic().data();
-        reportHeapDiagnostic(lastHeapDiagnostic_);
-        return heap;
     }
 
-    std::string_view lastMemoryHeapCreationDiagnostic() const override
-    {
-        return lastHeapDiagnostic_ ? lastHeapDiagnostic_ : "";
-    }
-
-    arp::core::UniquePtr<rhi::GpuTexture> createPlacedTexture(const rhi::TextureDesc& desc,
+public:
+private:
+    rhi::Result<core::UniquePtr<rhi::GpuTexture>> executePlacedTextureCreation(
+        const rhi::TextureDesc& desc,
         const rhi::GpuMemoryHeap& heap,
         std::uint64_t offsetBytes) override
     {
+        using TextureResult = rhi::Result<core::UniquePtr<rhi::GpuTexture>>;
         if (const auto* diagnostic = originalMemoryHeapPlacementDiagnostic(heap)) {
-            reportHeapDiagnostic(diagnostic);
-            return nullptr;
+            return TextureResult::failure(diagnostic);
         }
         auto result = heapPlacement_.createPlaced(desc, heap, offsetBytes);
         if (!result.payload) {
-            reportHeapDiagnostic(result.diagnostic);
-            return nullptr;
+            return TextureResult::failure(result.diagnostic);
         }
         try {
             const auto id = nextResourceId();
@@ -1137,62 +1173,107 @@ public:
                 resourceRegistry_->registerTexture(id, result.payload);
                 resourceRegistry_->registerTextureObject(id, *texture);
             }
-            return completeOriginalResourceCreation(std::move(texture));
+            return TextureResult::success(std::move(texture));
         } catch (const std::bad_alloc&) {
-            reportHeapDiagnostic("RHI-VULKAN-HEAP-HOST-ALLOCATION-FAILED");
-            return nullptr;
+            return TextureResult::failure("RHI-VULKAN-HEAP-HOST-ALLOCATION-FAILED");
         }
     }
 
-    rhi::TexturePlacementRequirements queryTexturePlacementRequirements(
+public:
+    ::arp::rhi::Result<::arp::rhi::TexturePlacementRequirements> executeTexturePlacementQuery(
         const rhi::TextureDesc& desc) override
     {
+        using Output = ::arp::rhi::Result<::arp::rhi::TexturePlacementRequirements>;
         const char* diagnostic = nullptr;
         const auto requirements = heapPlacement_.query(desc, diagnostic);
-        reportHeapDiagnostic(diagnostic);
-        return requirements;
+        if (diagnostic)
+            return Output::failure(diagnostic);
+        return Output::success(requirements);
     }
 
-    arp::core::UniquePtr<rhi::GpuTextureView> createTextureView(
+private:
+    rhi::Result<core::UniquePtr<rhi::GpuTextureView>> executeTextureViewCreation(
         const rhi::GpuTexture& texture, const rhi::TextureViewDesc& desc) override
     {
         if (!resourceRegistry_->payload(texture.id()))
-            return nullptr;
+            return rhi::Result<core::UniquePtr<rhi::GpuTextureView>>::failure(
+                "RHI-VULKAN-NATIVE-CREATION-FAILED");
         auto resolved = resolvedTextureViewDesc(texture, desc);
-        auto viewNativePayload = arp::core::makeShared<NativeTextureViewPayload>(
-            resourceRegistry_->payload(texture.id()), resolved);
+        const auto runtime = nativeResources_.runtime();
+        const auto parent = resourceRegistry_->payload(texture.id());
+        PFN_vkDestroyImageView destroy = nullptr;
+        VkImageView handle = VK_NULL_HANDLE;
+        if (!runtime || !runtime->valid())
+            return rhi::Result<core::UniquePtr<rhi::GpuTextureView>>::failure(
+                "RHI-VULKAN-NATIVE-CREATION-FAILED");
+        if (!runtime->syntheticRuntime()) {
+            const auto address = runtime->getDeviceProcAddr("vkDestroyImageView");
+            static_assert(sizeof(destroy) == sizeof(address));
+            std::memcpy(&destroy, &address, sizeof(destroy));
+            if (!destroy)
+                return rhi::Result<core::UniquePtr<rhi::GpuTextureView>>::failure(
+                    "RHI-VULKAN-NATIVE-CREATION-FAILED");
+            VkImageViewCreateInfo info{};
+            info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+            info.image = parent->backendVulkanImageHandle();
+            info.viewType = imageViewTypeFor(resolved.dimension);
+            info.format = parent->backendVulkanImageFormat();
+            info.subresourceRange = {imageAspectFor(resolved.aspect),
+                resolved.baseMipLevel,
+                resolved.mipLevelCount,
+                resolved.baseArrayLayer,
+                resolved.arrayLayerCount};
+            if (info.format == VK_FORMAT_UNDEFINED
+                || nativeResources_.createOriginalDescriptorImageView(info, handle) != VK_SUCCESS)
+                return rhi::Result<core::UniquePtr<rhi::GpuTextureView>>::failure(
+                    "RHI-VULKAN-NATIVE-CREATION-FAILED");
+        }
+        // Construct under RAII before publishing the wrapper or registry entry.
+        // Allocation failure must also destroy the unissued native view.
+        std::shared_ptr<NativeTextureViewPayload> viewNativePayload;
+        try {
+            viewNativePayload = core::makeShared<NativeTextureViewPayload>(
+                parent, resolved, runtime, handle, destroy);
+        } catch (...) {
+            if (handle && destroy)
+                destroy(runtime->logicalDevice(), handle, nullptr);
+            throw;
+        }
         auto view = createVulkanRhiTextureView(
             nextResourceId(), texture.id(), resolved, viewNativePayload, resourceRegistry_);
         if (view) {
             resourceRegistry_->registerResource(view->id(), viewNativePayload, texture.id());
         }
-        return completeOriginalResourceCreation(std::move(view), &texture);
+        return rhi::Result<core::UniquePtr<rhi::GpuTextureView>>::success(std::move(view));
     }
 
-    arp::core::UniquePtr<rhi::GpuSampler> createSampler(const rhi::SamplerDesc& desc) override
+    rhi::Result<core::UniquePtr<rhi::GpuSampler>> executeSamplerCreation(
+        const rhi::SamplerDesc& desc) override
     {
+        using SamplerResult = rhi::Result<core::UniquePtr<rhi::GpuSampler>>;
         auto nativeSampler = nativeResources_.createSampler(desc);
-        if (!nativeSampler.success || !nativeSampler.payload) {
-            rhi::RhiErrorHandler::get().report(
-                rhi::RhiSeverity::Error, "RHI-VULKAN-NATIVE-CREATION-FAILED");
-            return nullptr;
-        }
+        if (!nativeSampler.success || !nativeSampler.payload)
+            return SamplerResult::failure("RHI-VULKAN-NATIVE-CREATION-FAILED");
         auto sampler = createVulkanRhiSampler(
             nextResourceId(), desc, nativeSampler.payload, resourceRegistry_);
-        if (sampler && nativeSampler.payload) {
+        if (sampler)
             resourceRegistry_->registerResource(sampler->id(), nativeSampler.payload);
-        }
-        return completeOriginalResourceCreation(std::move(sampler));
+        return SamplerResult::success(std::move(sampler));
     }
 
-    arp::core::UniquePtr<rhi::PipelineLayout> createPipelineLayout(
-        const rhi::PipelineLayoutDesc& desc) override
+    ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::PipelineLayout>>
+    executePipelineLayoutCreation(const rhi::PipelineLayoutDesc& desc) override
     {
+        using Output = ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::PipelineLayout>>;
         auto reservation =
             reserveDirectPipeline(rhi::semantics::DirectObjectBudgetKind::PipelineLayout);
         if (!reservation.success)
-            return nullptr;
-        return createVulkanRhiPipelineLayout(desc, std::move(reservation.lease));
+            return Output::failure("RHI-DIRECT-PIPELINE-BUDGET");
+        {
+            auto candidate = createVulkanRhiPipelineLayout(desc, std::move(reservation.lease));
+            return candidate ? Output::success(std::move(candidate))
+                             : Output::failure("RHI-VULKAN-PIPELINE-LAYOUT-CREATION-FAILED");
+        }
     }
 
     rhi::PipelineValidationReport validateRenderPipeline(
@@ -1207,77 +1288,64 @@ public:
         return validateVulkanRhiComputePipeline(desc);
     }
 
-    arp::core::UniquePtr<rhi::RenderPipeline> createRenderPipeline(
-        const rhi::RenderPipelineDesc& desc) override
+    ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::RenderPipeline>>
+    executeRenderPipelineCreation(const rhi::RenderPipelineDesc& desc) override
     {
+        using Output = ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::RenderPipeline>>;
         // Capability lowering gate: run the L2 lowering decision (which
         // includes validateRenderPipelineState plus per-backend capability
         // checks such as the Vulkan depthBiasClamp feature, VUID-00754)
         // before any native allocation. A descriptor the device cannot lower
         // must fail closed instead of reaching the native pipeline builder
         // where the unsupported state would be silently dropped.
-        const auto decision =
-            rhi::semantics::lowerRenderPipelineState(desc_.capabilityContract, desc);
+        const auto decision = rhi::semantics::lowerRenderPipelineState(
+            desc_.capabilityContract, ::arp::rhi::buildRenderPipelineLoweringInput(desc));
         if (!decision.success) {
-            rhi::RhiErrorHandler::get().report(
-                rhi::RhiSeverity::Error, decision.diagnostics.c_str());
-            return nullptr;
-        }
-        const auto validation = validateVulkanRhiRenderPipeline(desc);
-        if (!validation.success) {
-            rhi::RhiErrorHandler::get().report(rhi::RhiSeverity::Error,
-                validation.diagnostics.empty() ? "Vulkan RHI render pipeline validation failed"
-                                               : validation.diagnostics.c_str());
-            return nullptr;
+            return Output::failure(decision.diagnostics.c_str());
         }
         auto reservation =
             reserveDirectPipeline(rhi::semantics::DirectObjectBudgetKind::RenderPipeline);
         if (!reservation.success)
-            return nullptr;
-        auto nativePipeline = nativeResources_.createRenderPipeline(desc);
-        if (!nativePipeline.success || !nativePipeline.payload) {
-            rhi::RhiErrorHandler::get().report(rhi::RhiSeverity::Error,
-                nativePipeline.diagnostics.empty()
-                    ? "Vulkan RHI native render pipeline creation failed"
-                    : nativePipeline.diagnostics.c_str());
-            return nullptr;
-        }
+            return Output::failure("RHI-DIRECT-PIPELINE-BUDGET");
+        std::shared_ptr<void> lease;
         if (directObjectBudget_)
-            nativePipeline.payload->directObjectBudgetReleaseToken =
-                core::makeShared<rhi::semantics::DirectObjectBudgetLease>(
-                    std::move(reservation.lease));
-        return createVulkanRhiRenderPipeline(desc, nativePipeline.payload);
+            lease = core::makeShared<rhi::semantics::DirectObjectBudgetLease>(
+                std::move(reservation.lease));
+        return createVulkanRhiRenderPipeline(desc, nativeResources_, std::move(lease));
     }
 
-    std::shared_ptr<const VulkanOriginalArtifactGraphicsCreation> createOriginalGraphicsCreation(
+    rhi::Result<std::shared_ptr<const rhi::OriginalGraphicsPipelineCreation>>
+    executeOriginalSynchronousGraphicsCreation(
         const std::shared_ptr<const rhi::OriginalGraphicsPipelineInput>& input,
         const std::shared_ptr<rhi::PipelineLayout>& layout,
         const rhi::RenderPipelineDesc& authored,
-        VulkanOriginalArtifactGraphicsCreation::Budget budget,
+        const rhi::OriginalSynchronousGraphicsCreationBudget& budget,
         const std::shared_ptr<core::CpuMemoryQuota>& ownerQuota,
-        const std::shared_ptr<core::CpuMemoryQuota>& nativeQuota,
-        const char*& diagnostic)
+        const std::shared_ptr<core::CpuMemoryQuota>& nativeQuota) override
     {
+        using CreationResult =
+            rhi::Result<std::shared_ptr<const rhi::OriginalGraphicsPipelineCreation>>;
+        const char* diagnostic = nullptr;
         diagnostic = rhi::OriginalSynchronousGraphicsCreationContract::validateBudget(budget);
         if (diagnostic)
-            return {};
+            return CreationResult::failure(diagnostic);
         if (!nativeQuota || nativeQuota->limitBytes() != budget.maxCpuNativeBytes) {
             diagnostic = "RHI-SYNC-GRAPHICS-CREATION-QUOTA";
-            return {};
+            return CreationResult::failure(diagnostic);
         }
         try {
             core::CpuMemoryQuotaScope scope(nativeQuota);
-            const auto lowering =
-                rhi::semantics::lowerRenderPipelineState(desc_.capabilityContract, authored);
+            const auto lowering = rhi::semantics::lowerRenderPipelineState(
+                desc_.capabilityContract, ::arp::rhi::buildRenderPipelineLoweringInput(authored));
             if (!lowering.success) {
                 diagnostic = "RHI-SYNC-GRAPHICS-CREATION-STATE-LOWERING";
-                return {};
+                return CreationResult::failure(diagnostic);
             }
             auto reservation =
                 reserveDirectPipeline(rhi::semantics::DirectObjectBudgetKind::RenderPipeline);
             if (!reservation.success) {
                 diagnostic = "RHI-SYNC-GRAPHICS-CREATION-DIRECT-BUDGET";
-                return {};
+                return CreationResult::failure(diagnostic);
             }
             return VulkanOriginalArtifactGraphicsCreation::create(*this,
                 nativeResources_,
@@ -1287,58 +1355,45 @@ public:
                 budget,
                 ownerQuota,
                 nativeQuota,
-                std::move(reservation.lease),
-                diagnostic);
+                std::move(reservation.lease));
         } catch (const std::bad_alloc&) {
             diagnostic = "RHI-SYNC-GRAPHICS-CREATION-ALLOCATION";
-            return {};
+            return CreationResult::failure(diagnostic);
         }
     }
 
-    std::shared_ptr<const rhi::OriginalGraphicsPipelineCreation>
-    createOriginalSynchronousGraphicsCreation(
-        const std::shared_ptr<const rhi::OriginalGraphicsPipelineInput>& input,
-        const std::shared_ptr<rhi::PipelineLayout>& layout,
-        const rhi::RenderPipelineDesc& authored,
-        const rhi::OriginalSynchronousGraphicsCreationContract::Budget& budget,
-        const std::shared_ptr<core::CpuMemoryQuota>& ownerQuota,
-        const std::shared_ptr<core::CpuMemoryQuota>& nativeQuota,
-        const char*& diagnostic) override
-    {
-        return createOriginalGraphicsCreation(
-            input, layout, authored, budget, ownerQuota, nativeQuota, diagnostic);
-    }
-
-    std::shared_ptr<const rhi::OriginalComputePipelineCreation>
-    createOriginalSynchronousComputeCreation(
+    rhi::Result<std::shared_ptr<const rhi::OriginalComputePipelineCreation>>
+    executeOriginalSynchronousComputeCreation(
         const std::shared_ptr<const rhi::OriginalSingleEntryPipelineInput>& input,
         const std::shared_ptr<rhi::PipelineLayout>& layout,
         const rhi::ComputePipelineDesc& authored,
-        const rhi::OriginalSynchronousComputeCreationContract::Budget& budget,
+        const rhi::OriginalSynchronousComputeCreationBudget& budget,
         const std::shared_ptr<core::CpuMemoryQuota>& ownerQuota,
-        const std::shared_ptr<core::CpuMemoryQuota>& nativeQuota,
-        const char*& diagnostic) override
+        const std::shared_ptr<core::CpuMemoryQuota>& nativeQuota) override
     {
+        using CreationResult =
+            rhi::Result<std::shared_ptr<const rhi::OriginalComputePipelineCreation>>;
+        const char* diagnostic = nullptr;
         diagnostic = rhi::OriginalSynchronousComputeCreationContract::validateBudget(budget);
         if (diagnostic)
-            return {};
+            return CreationResult::failure(diagnostic);
         if (!nativeQuota || nativeQuota->limitBytes() != budget.maxCpuNativeBytes) {
             diagnostic = "RHI-SYNC-COMPUTE-CREATION-QUOTA";
-            return {};
+            return CreationResult::failure(diagnostic);
         }
         try {
             core::CpuMemoryQuotaScope scope(nativeQuota);
-            const auto lowering =
-                rhi::semantics::lowerComputePipelineState(desc_.capabilityContract, authored);
+            const auto lowering = rhi::semantics::lowerComputePipelineState(
+                desc_.capabilityContract, ::arp::rhi::buildComputePipelineLoweringInput(authored));
             if (!lowering.success) {
                 diagnostic = "RHI-SYNC-COMPUTE-CREATION-STATE-LOWERING";
-                return {};
+                return CreationResult::failure(diagnostic);
             }
             auto reservation =
                 reserveDirectPipeline(rhi::semantics::DirectObjectBudgetKind::ComputePipeline);
             if (!reservation.success) {
                 diagnostic = "RHI-SYNC-COMPUTE-CREATION-DIRECT-BUDGET";
-                return {};
+                return CreationResult::failure(diagnostic);
             }
             return VulkanOriginalArtifactComputeCreation::create(*this,
                 nativeResources_,
@@ -1348,188 +1403,78 @@ public:
                 budget,
                 ownerQuota,
                 nativeQuota,
-                std::move(reservation.lease),
-                diagnostic);
+                std::move(reservation.lease));
         } catch (const std::bad_alloc&) {
             diagnostic = "RHI-SYNC-COMPUTE-CREATION-ALLOCATION";
-            return {};
+            return CreationResult::failure(diagnostic);
         }
     }
 
-    core::UniquePtr<rhi::ComputePipeline> createAcceptedOriginalComputePipeline(
+    rhi::Result<core::UniquePtr<rhi::ComputePipeline>> createAcceptedOriginalComputePipeline(
         const rhi::ComputePipelineDesc& definition,
         const std::shared_ptr<const rhi::OriginalComputePipelineCreation>& creation,
-        const std::shared_ptr<core::CpuMemoryQuota>& quota,
-        const char*& diagnostic) override
+        const std::shared_ptr<core::CpuMemoryQuota>& quota) override
     {
-        return VulkanAcceptedOriginalComputePipelineFactory::create(
+        using CandidateResult = rhi::Result<core::UniquePtr<rhi::ComputePipeline>>;
+        const char* diagnostic = nullptr;
+        auto candidate = VulkanAcceptedOriginalComputePipelineFactory::create(
             definition, creation, quota, desc_.runtime.get(), diagnostic);
+        return candidate ? CandidateResult::success(std::move(candidate))
+                         : CandidateResult::failure(
+                               diagnostic ? diagnostic : "RHI-ORIGINAL-PIPELINE-FACTORY-FAILED");
     }
 
-    core::UniquePtr<rhi::RenderPipeline> createAcceptedOriginalGraphicsPipeline(
+    rhi::Result<core::UniquePtr<rhi::RenderPipeline>> createAcceptedOriginalGraphicsPipeline(
         const rhi::RenderPipelineDesc& definition,
         const std::shared_ptr<const rhi::OriginalGraphicsPipelineCreation>& creation,
-        const std::shared_ptr<core::CpuMemoryQuota>& quota,
-        const char*& diagnostic) override
+        const std::shared_ptr<core::CpuMemoryQuota>& quota) override
     {
-        return VulkanAcceptedOriginalGraphicsPipelineFactory::create(
+        using CandidateResult = rhi::Result<core::UniquePtr<rhi::RenderPipeline>>;
+        const char* diagnostic = nullptr;
+        auto candidate = VulkanAcceptedOriginalGraphicsPipelineFactory::create(
             definition, creation, quota, desc_.runtime.get(), diagnostic);
+        return candidate ? CandidateResult::success(std::move(candidate))
+                         : CandidateResult::failure(
+                               diagnostic ? diagnostic : "RHI-ORIGINAL-PIPELINE-FACTORY-FAILED");
     }
 
-    arp::core::UniquePtr<rhi::ComputePipeline> createComputePipeline(
-        const rhi::ComputePipelineDesc& desc) override
+    ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::ComputePipeline>>
+    executeComputePipelineCreation(const rhi::ComputePipelineDesc& desc) override
     {
+        using Output = ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::ComputePipeline>>;
         // Capability lowering gate: run the L2 compute lowering decision
         // (which includes validateComputePipelineState) before any native
         // allocation. A descriptor the device cannot lower must fail closed
         // instead of reaching the native compute pipeline builder.
-        const auto decision =
-            rhi::semantics::lowerComputePipelineState(desc_.capabilityContract, desc);
+        const auto decision = rhi::semantics::lowerComputePipelineState(
+            desc_.capabilityContract, ::arp::rhi::buildComputePipelineLoweringInput(desc));
         if (!decision.success) {
-            rhi::RhiErrorHandler::get().report(
-                rhi::RhiSeverity::Error, decision.diagnostics.c_str());
-            return nullptr;
-        }
-        const auto validation = validateVulkanRhiComputePipeline(desc);
-        if (!validation.success) {
-            rhi::RhiErrorHandler::get().report(rhi::RhiSeverity::Error,
-                validation.diagnostics.empty() ? "Vulkan RHI compute pipeline validation failed"
-                                               : validation.diagnostics.c_str());
-            return nullptr;
+            return Output::failure(decision.diagnostics.c_str());
         }
         auto reservation =
             reserveDirectPipeline(rhi::semantics::DirectObjectBudgetKind::ComputePipeline);
         if (!reservation.success)
-            return nullptr;
-        auto nativePipeline = nativeResources_.createComputePipeline(desc);
-        if (!nativePipeline.success || !nativePipeline.payload) {
-            rhi::RhiErrorHandler::get().report(rhi::RhiSeverity::Error,
-                nativePipeline.diagnostics.empty()
-                    ? "Vulkan RHI native compute pipeline creation failed"
-                    : nativePipeline.diagnostics.c_str());
-            return nullptr;
-        }
+            return Output::failure("RHI-DIRECT-PIPELINE-BUDGET");
+        std::shared_ptr<void> lease;
         if (directObjectBudget_)
-            nativePipeline.payload->directObjectBudgetReleaseToken =
-                core::makeShared<rhi::semantics::DirectObjectBudgetLease>(
-                    std::move(reservation.lease));
-        return createVulkanRhiComputePipeline(desc, nativePipeline.payload);
+            lease = core::makeShared<rhi::semantics::DirectObjectBudgetLease>(
+                std::move(reservation.lease));
+        return createVulkanRhiComputePipeline(desc, nativeResources_, std::move(lease));
     }
 
-    arp::core::UniquePtr<rhi::DescriptorArena> createDescriptorArena(
-        const rhi::DescriptorArenaDesc& desc) override
+    ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::DescriptorArena>>
+    executeDescriptorArenaCreation(const rhi::DescriptorArenaDesc& desc) override
     {
         return createVulkanRhiDescriptorArena(
             desc, nativeResources_, resourceRegistry_, true, directObjectBudget_);
     }
 
-    core::UniquePtr<rhi::OriginalConformanceClearExecution> createConformanceClearExecution(
-        core::UniquePtr<rhi::ConformanceClearWorkload> workload,
-        const rhi::ConformanceClearExecutionRequest& request,
-        const std::shared_ptr<core::CpuMemoryQuota>& quota,
-        const char*& diagnostic) override
+    ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::CommandEncoder>>
+    executeCommandEncoderCreation(const rhi::CommandEncoderDesc& commandDesc) override
     {
-        diagnostic = rhi::ConformanceClearExecutionContract::validate(request);
-        if (diagnostic)
-            return {};
-        if ((diagnostic = originalDeviceNativeLossDiagnostic()))
-            return {};
-        if (!quota || quota->limitBytes() != request.observation.maxCpuMetadataBytes) {
-            diagnostic = "RHI-CONFORMANCE-ORIGINAL-QUOTA";
-            return {};
-        }
-        try {
-            core::CpuMemoryQuotaScope scope(quota);
-            auto execution = core::makeUnique<VulkanConformanceClearExecution>(
-                VulkanConformanceClearExecution::Key{},
-                *this,
-                nativeResources_,
-                desc_.capabilityContract,
-                request,
-                quota);
-            diagnostic = execution->initialize(std::move(workload));
-            if (diagnostic)
-                return {};
-            return execution;
-        } catch (const std::bad_alloc&) {
-            diagnostic = "RHI-CONFORMANCE-ORIGINAL-CPU-ALLOCATION";
-            return {};
-        }
-    }
-
-    core::UniquePtr<rhi::OriginalConformanceSampledExecution> createConformanceSampledExecution(
-        core::UniquePtr<rhi::ConformanceSampledWorkload> workload,
-        const rhi::ConformanceSampledExecutionRequest& request,
-        const std::shared_ptr<core::CpuMemoryQuota>& quota,
-        const char*& diagnostic) override
-    {
-        diagnostic = rhi::ConformanceSampledExecutionContract::validate(request);
-        if (diagnostic || (diagnostic = originalDeviceNativeLossDiagnostic()))
-            return {};
-        if (!quota || quota->limitBytes() != request.execution.observation.maxCpuMetadataBytes) {
-            diagnostic = "RHI-CONFORMANCE-ORIGINAL-QUOTA";
-            return {};
-        }
-        try {
-            core::CpuMemoryQuotaScope scope(quota);
-            auto execution = core::makeUnique<VulkanConformanceClearExecution>(
-                VulkanConformanceClearExecution::Key{},
-                *this,
-                nativeResources_,
-                desc_.capabilityContract,
-                request.execution,
-                quota);
-            diagnostic =
-                execution->initialize(std::move(workload), request.maxNativeInputBufferBytes);
-            if (diagnostic)
-                return {};
-            return execution;
-        } catch (const std::bad_alloc&) {
-            diagnostic = "RHI-CONFORMANCE-ORIGINAL-CPU-ALLOCATION";
-            return {};
-        }
-    }
-
-    core::UniquePtr<rhi::OriginalConformanceStorageMrtExecution>
-    createConformanceStorageMrtExecution(
-        core::UniquePtr<rhi::ConformanceStorageMrtWorkload> workload,
-        const rhi::ConformanceStorageMrtExecutionRequest& request,
-        const std::shared_ptr<core::CpuMemoryQuota>& quota,
-        const char*& diagnostic) override
-    {
-        diagnostic = rhi::ConformanceStorageMrtExecutionContract::validate(request);
-        if (diagnostic || (diagnostic = originalDeviceNativeLossDiagnostic()))
-            return {};
-        if (!quota || quota->limitBytes() != request.execution.observation.maxCpuMetadataBytes) {
-            diagnostic = "RHI-CONFORMANCE-ORIGINAL-QUOTA";
-            return {};
-        }
-        try {
-            core::CpuMemoryQuotaScope scope(quota);
-            auto execution = core::makeUnique<VulkanConformanceClearExecution>(
-                VulkanConformanceClearExecution::Key{},
-                *this,
-                nativeResources_,
-                desc_.capabilityContract,
-                request.execution,
-                quota);
-            diagnostic = execution->initialize(std::move(workload),
-                request.maxNativeInputBufferBytes,
-                request.maxNativeTextureBytes);
-            if (diagnostic)
-                return {};
-            return execution;
-        } catch (const std::bad_alloc&) {
-            diagnostic = "RHI-CONFORMANCE-ORIGINAL-CPU-ALLOCATION";
-            return {};
-        }
-    }
-
-    arp::core::UniquePtr<rhi::CommandEncoder> createCommandEncoder(
-        const rhi::CommandEncoderDesc& commandDesc) override
-    {
-        if (beginCommandPreparation())
-            return {};
+        using Output = ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::CommandEncoder>>;
+        if (const auto* id = beginCommandPreparation())
+            return Output::failure(id);
         return createVulkanRhiCommandEncoder(nativeResources_,
             resourceRegistry_,
             &stagingUploadPool_,
@@ -1544,45 +1489,49 @@ public:
             commandDesc);
     }
 
-    arp::core::UniquePtr<rhi::SecondaryCommandEncoder> createSecondaryCommandEncoder(
-        const rhi::SecondaryCommandEncoderDesc& commandDesc) override
+    ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::SecondaryCommandEncoder>>
+    executeSecondaryCommandEncoderCreation(const rhi::SecondaryCommandEncoderDesc&) override
     {
-        return createVulkanRhiSecondaryCommandEncoder(commandDesc);
+        using Output =
+            ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::SecondaryCommandEncoder>>;
+        return Output::failure("RHI-VULKAN-SECONDARY-COMMAND-ENCODER-CREATION-FAILED");
     }
 
-    arp::core::UniquePtr<rhi::RenderBundleEncoder> createRenderBundleEncoder(
-        const rhi::RenderBundleDesc& bundleDesc) override
+    ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::RenderBundleEncoder>>
+    executeRenderBundleEncoderCreation(const rhi::RenderBundleDesc&) override
     {
-        return createVulkanRhiRenderBundleEncoder(bundleDesc);
+        using Output = ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::RenderBundleEncoder>>;
+        return Output::failure("RHI-VULKAN-RENDER-BUNDLE-ENCODER-CREATION-FAILED");
     }
 
-    arp::core::UniquePtr<rhi::Swapchain> createSwapchain(const rhi::SwapchainDesc& desc) override
+    ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::Swapchain>> executeSwapchainCreation(
+        const rhi::SwapchainDesc& desc) override
     {
-        if (!desc_.runtime || !desc_.runtime->valid()) {
-            rhi::RhiErrorHandler::get().report(
-                rhi::RhiSeverity::Error, "RHI-VULKAN-SWAPCHAIN-NATIVE-UNAVAILABLE");
-            return nullptr;
-        }
         return createVulkanRhiSwapchain(desc, nativeResources_, resourceRegistry_);
     }
 
-    arp::core::UniquePtr<rhi::GpuFence> createFence() override
+    ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::GpuFence>> executeFenceCreation() override
     {
-        return nativeResources_.runtime() ? arp::core::makeUnique<VulkanCompletionFence>()
-                                          : nullptr;
+        using Output = ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::GpuFence>>;
+        if (!nativeResources_.runtime())
+            return Output::failure("RHI-VULKAN-FENCE-CREATION-FAILED");
+        return Output::success(arp::core::makeUnique<VulkanCompletionFence>());
     }
 
-    arp::core::UniquePtr<rhi::GpuSemaphore> createSemaphore() override
+    ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::GpuSemaphore>>
+    executeSemaphoreCreation() override
     {
+        using Output = ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::GpuSemaphore>>;
         // The public binary semaphore API has no queue-bound Vulkan lowering
         // yet.  Swapchain binary semaphores remain private to the swapchain;
         // do not expose a dummy primitive as NativeSync.
-        return nullptr;
+        return Output::failure("RHI-VULKAN-SEMAPHORE-CREATION-FAILED");
     }
 
-    arp::core::UniquePtr<rhi::GpuTimelineSemaphore> createTimelineSemaphore(
-        uint64_t initialValue = 0) override
+    ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::GpuTimelineSemaphore>>
+    executeTimelineSemaphoreCreation(uint64_t initialValue = 0) override
     {
+        using Output = ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::GpuTimelineSemaphore>>;
         if (auto runtime = nativeResources_.runtime(); runtime && runtime->logicalDevice()
             && runtime->timelineSemaphoreEnabled()
             && rhi::semantics::hasExecutableNativeFeature(desc_.capabilityContract,
@@ -1591,25 +1540,31 @@ public:
             auto payload =
                 VulkanRhiTimelineSemaphorePayload::create(runtime, initialValue, diagnostic);
             if (payload)
-                return core::makeUnique<VulkanTimelineSemaphore>(std::move(payload));
-            rhi::RhiErrorHandler::get().report(rhi::RhiSeverity::Error, diagnostic.c_str());
+                return Output::success(core::makeUnique<VulkanTimelineSemaphore>(
+                    std::move(payload), diagnosticLease()));
+            return Output::failure(
+                diagnostic.empty() ? "RHI-VULKAN-TIMELINE-CREATION-FAILED" : diagnostic.c_str());
         }
-        return nullptr;
+        return Output::failure("RHI-VULKAN-TIMELINE-SEMAPHORE-CREATION-FAILED");
     }
 
-    arp::core::UniquePtr<rhi::QueryPool> createQueryPool(const rhi::QueryPoolDesc& desc) override
+    rhi::Result<core::UniquePtr<rhi::QueryPool>> executeQueryPoolCreation(
+        const rhi::QueryPoolDesc& desc) override
     {
         return createVulkanRhiQueryPool(desc_.runtime, desc);
     }
 
-    std::shared_ptr<rhi::QueryPool> createOriginalQueryPoolCandidate(
+    rhi::Result<std::shared_ptr<rhi::QueryPool>> createOriginalQueryPoolCandidate(
         std::shared_ptr<const rhi::QueryPoolInputSnapshot> input,
         const rhi::OriginalQueryPoolCreationBudget& budget,
-        std::shared_ptr<core::CpuMemoryQuota> quota,
-        const char*& diagnostic) override
+        std::shared_ptr<core::CpuMemoryQuota> quota) override
     {
-        return VulkanRhiQueryPool::prepareOriginal(
-            desc_.runtime, std::move(input), budget, std::move(quota), diagnostic);
+        using QueryResult = rhi::Result<std::shared_ptr<rhi::QueryPool>>;
+        auto result = VulkanRhiQueryPool::prepareOriginal(
+            desc_.runtime, std::move(input), budget, std::move(quota));
+        if (!result)
+            return QueryResult::failure(result.status());
+        return QueryResult::success(std::move(result).takeValue());
     }
 
     const char* validateOriginalQueryPoolCandidate(
@@ -1637,6 +1592,7 @@ public:
         return *descriptorCache_;
     }
 
+public:
     const std::shared_ptr<VulkanRhiRuntime>& commandRuntime() const noexcept
     {
         return desc_.runtime;
@@ -1669,14 +1625,19 @@ private:
         return nullptr;
     }
 
-    std::shared_ptr<rhi::OriginalDeviceNativeLossBinding> bindOriginalDeviceNativeResultLoss(
-        const rhi::OriginalDeviceLifetime::NativeLossReceiver& receiver,
+    rhi::Result<std::shared_ptr<rhi::OriginalDeviceNativeLossBinding>>
+    bindOriginalDeviceNativeResultLoss(const rhi::OriginalDeviceNativeLossReceiver& receiver,
         const rhi::OriginalDeviceNativeResultLossBudget& budget,
-        std::shared_ptr<core::CpuMemoryQuota> quota,
-        const char*& diagnostic) override
+        std::shared_ptr<core::CpuMemoryQuota> quota) override
     {
-        return VulkanOriginalDeviceNativeResultLoss::prepare(
+        using Output = rhi::Result<std::shared_ptr<rhi::OriginalDeviceNativeLossBinding>>;
+        const char* diagnostic = nullptr;
+        auto binding = VulkanOriginalDeviceNativeResultLoss::prepare(
             nativeResources_.runtime(), receiver, budget, std::move(quota), diagnostic);
+        if (!binding)
+            return Output::failure(
+                diagnostic ? diagnostic : "RHI-ORIGINAL-DEVICE-LOSS-PAYLOAD-MISSING");
+        return Output::success(std::move(binding));
     }
 
     const char* validateOriginalNativeLossResource(
@@ -1790,9 +1751,6 @@ private:
         auto reservation = directObjectBudget_
             ? directObjectBudget_->reserve(kind)
             : rhi::semantics::DirectObjectBudgetReservation{true, {}};
-        if (!reservation.success)
-            rhi::RhiErrorHandler::get().report(
-                rhi::RhiSeverity::Error, "RHI-DIRECT-PIPELINE-BUDGET");
         return reservation;
     }
 
@@ -1802,8 +1760,6 @@ private:
         ? core::makeShared<rhi::semantics::DirectObjectBudgetTracker>(desc_.directObjectBudget)
         : nullptr;
     VulkanRhiQueue queue_;
-    VulkanRhiQueue computeQueue_{rhi::GpuQueueRole::Compute};
-    bool hasAsyncCompute_ = false;
     VulkanRhiAllocator allocator_;
     VulkanRhiStagingUploadPool stagingUploadPool_;
     const std::thread::id uploadOwner_ = std::this_thread::get_id();
@@ -1814,13 +1770,6 @@ private:
         desc_.enableTransientAliasing&& rhi::semantics::hasExecutableNativeFeature(
             desc_.capabilityContract, rhi::semantics::NativeBackendFeature::ExplicitMemoryControl),
         desc_.memoryBudgetBytes};
-    const char* lastHeapDiagnostic_ = nullptr;
-
-    static void reportHeapDiagnostic(const char* diagnostic)
-    {
-        if (diagnostic)
-            rhi::RhiErrorHandler::get().report(rhi::RhiSeverity::Error, diagnostic);
-    }
 
     std::shared_ptr<VulkanRhiResourceRegistry> resourceRegistry_ =
         arp::core::makeShared<VulkanRhiResourceRegistry>();
@@ -1851,13 +1800,15 @@ VulkanRhiDeviceReport describeVulkanRhiDevice(const VulkanRhiDeviceDesc& desc)
     report.perFrameShaderCompilationAllowed = desc.allowPerFrameShaderCompilation;
 
     if (desc.directObjectBudget.configured() && !desc.directObjectBudget.valid()) {
-        report.diagnostics = "RHI-DIRECT-OBJECT-BUDGET-INVALID";
+        report.creationStatus = rhi::Status::failure("RHI-DIRECT-OBJECT-BUDGET-INVALID");
+        report.diagnostics = report.creationStatus.diagnosticId();
         return report;
     }
     if (desc.uploadStagingBudget) {
         const auto validation =
             rhi::semantics::validateUploadStagingBudget(*desc.uploadStagingBudget);
         if (!validation.success) {
+            report.creationStatus = rhi::Status::failure(validation.diagnosticId);
             report.diagnostics = validation.diagnosticId;
             return report;
         }
@@ -1866,16 +1817,23 @@ VulkanRhiDeviceReport describeVulkanRhiDevice(const VulkanRhiDeviceDesc& desc)
     if (desc.runtime) {
         const auto runtimeInspection = inspectVulkanRhiRuntime(*desc.runtime);
         if (!runtimeInspection.success) {
+            report.creationStatus = rhi::Status::failure(!desc.runtime->valid()
+                    ? desc.runtime->admissionDiagnostic()
+                    : "Vulkan RHI runtime native handles must stay private");
             report.diagnostics = runtimeInspection.diagnostics;
             return report;
         }
     }
     if (!desc.enableVmaAllocator) {
-        report.diagnostics = "Vulkan RHI device requires backend-owned VMA allocator integration";
+        report.creationStatus = rhi::Status::failure(
+            "Vulkan RHI device requires backend-owned VMA allocator integration");
+        report.diagnostics = report.creationStatus.diagnosticId();
         return report;
     }
     if (desc.allowBlockingFrameWaits) {
-        report.diagnostics = "Vulkan RHI device must use bounded frame synchronization";
+        report.creationStatus =
+            rhi::Status::failure("Vulkan RHI device must use bounded frame synchronization");
+        report.diagnostics = report.creationStatus.diagnosticId();
         return report;
     }
 
@@ -1887,6 +1845,7 @@ VulkanRhiDeviceReport describeVulkanRhiDevice(const VulkanRhiDeviceDesc& desc)
         desc.allowPerDrawPipelineCreation,
         desc.allowPerFrameShaderCompilation);
     if (!invariants.success) {
+        report.creationStatus = invariants.creationStatus;
         report.diagnostics = invariants.diagnostics;
         return report;
     }
@@ -1898,11 +1857,15 @@ VulkanRhiDeviceReport describeVulkanRhiDevice(const VulkanRhiDeviceDesc& desc)
         && (desc.uploadStagingPageSizeBytes == 0 || desc.uploadStagingMaxPageCount == 0
             || desc.uploadStagingPageSizeBytes
                 > std::numeric_limits<std::uint64_t>::max() / desc.uploadStagingMaxPageCount)) {
-        report.diagnostics = "Vulkan RHI device requires a bounded upload staging pool budget";
+        report.creationStatus =
+            rhi::Status::failure("Vulkan RHI device requires a bounded upload staging pool budget");
+        report.diagnostics = report.creationStatus.diagnosticId();
         return report;
     }
     if (desc.requireNativeResourceAllocation && !report.nativeResourceAllocationAvailable) {
-        report.diagnostics = "Vulkan RHI device requires a connected RHI-owned Vulkan runtime";
+        report.creationStatus =
+            rhi::Status::failure("Vulkan RHI device requires a connected RHI-owned Vulkan runtime");
+        report.diagnostics = report.creationStatus.diagnosticId();
         return report;
     }
 
@@ -1910,50 +1873,28 @@ VulkanRhiDeviceReport describeVulkanRhiDevice(const VulkanRhiDeviceDesc& desc)
     return report;
 }
 
-arp::core::UniquePtr<rhi::GpuDevice> createVulkanRhiDevice(const VulkanRhiDeviceDesc& desc)
+rhi::Result<arp::core::UniquePtr<rhi::GpuDevice>> createVulkanRhiDevice(
+    const VulkanRhiDeviceDesc& desc)
 {
-    if (!describeVulkanRhiDevice(desc).success) {
-        return nullptr;
+    using Output = rhi::Result<arp::core::UniquePtr<rhi::GpuDevice>>;
+    try {
+        const auto report = describeVulkanRhiDevice(desc);
+        if (!report.creationStatus)
+            return Output::failure(report.creationStatus);
+        auto deviceDesc = desc;
+        rhi::semantics::applyVulkanIndirectDrawFacts(deviceDesc.capabilityContract,
+            desc.runtime ? desc.runtime->indirectDrawFacts()
+                         : rhi::semantics::VulkanIndirectDrawFacts{});
+        if (deviceDesc.uploadStagingBudget) {
+            deviceDesc.uploadStagingPageSizeBytes = deviceDesc.uploadStagingBudget->pageSizeBytes;
+            deviceDesc.uploadStagingMaxPageCount = deviceDesc.uploadStagingBudget->maxPageCount;
+        }
+        deviceDesc.pushConstantLoweringPlan = rhi::semantics::buildPushConstantLoweringPlan(
+            rhi::Backend::Vulkan, desc.capabilityContract);
+        return Output::success(arp::core::makeUnique<VulkanRhiDevice>(std::move(deviceDesc)));
+    } catch (const std::bad_alloc&) {
+        return Output::failure("RHI-DEVICE-CREATION-ALLOCATION");
     }
-    auto deviceDesc = desc;
-    if (deviceDesc.uploadStagingBudget) {
-        deviceDesc.uploadStagingPageSizeBytes = deviceDesc.uploadStagingBudget->pageSizeBytes;
-        deviceDesc.uploadStagingMaxPageCount = deviceDesc.uploadStagingBudget->maxPageCount;
-    }
-    deviceDesc.pushConstantLoweringPlan = rhi::semantics::buildPushConstantLoweringPlan(
-        rhi::Backend::Vulkan, desc.capabilityContract);
-    return arp::core::makeUnique<VulkanRhiDevice>(std::move(deviceDesc));
-}
-
-std::shared_ptr<const VulkanOriginalArtifactGraphicsCreation> createVulkanOriginalGraphicsCreation(
-    rhi::GpuDevice& device,
-    const std::shared_ptr<const rhi::OriginalGraphicsPipelineInput>& input,
-    const std::shared_ptr<rhi::PipelineLayout>& layout,
-    const rhi::RenderPipelineDesc& authored,
-    VulkanOriginalArtifactGraphicsCreation::Budget budget,
-    const std::shared_ptr<core::CpuMemoryQuota>& ownerQuota,
-    const std::shared_ptr<core::CpuMemoryQuota>& nativeQuota,
-    const char*& diagnostic)
-{
-    auto* native = dynamic_cast<VulkanRhiDevice*>(&device);
-    if (!native) {
-        diagnostic = "RHI-SYNC-GRAPHICS-CREATION-DEVICE";
-        return {};
-    }
-    return native->createOriginalGraphicsCreation(
-        input, layout, authored, budget, ownerQuota, nativeQuota, diagnostic);
-}
-
-core::UniquePtr<VulkanRhiRetainedCommand> prepareVulkanRhiRetainedCommand(rhi::GpuDevice& device,
-    core::UniquePtr<rhi::common::CommandRetentionStorage> storage,
-    core::pmr::String& diagnostic)
-{
-    auto* native = dynamic_cast<VulkanRhiDevice*>(&device);
-    if (!native) {
-        diagnostic = "RHI-VULKAN-RETENTION-DEVICE-REQUIRED";
-        return {};
-    }
-    return native->prepareRetainedCommand(std::move(storage), diagnostic);
 }
 
 VulkanRhiNativeResourceStats inspectVulkanRhiNativeResourceStats(const rhi::GpuDevice& device)

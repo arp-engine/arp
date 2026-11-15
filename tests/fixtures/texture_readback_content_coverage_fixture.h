@@ -1,5 +1,5 @@
 #pragma once
-#include "rhi/frontend/transfer_readback_coverage.h"
+#include "rhi/frontend/transfer/transfer_readback_coverage.h"
 #include "texture_readback_layout_fixture.h"
 #include "texture_upload_packing_fixture.h"
 

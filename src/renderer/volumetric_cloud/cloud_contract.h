@@ -3,9 +3,11 @@
 #include "3d/cloud_types.h"
 #include "core/api.h"
 #include "renderer/volume/medium_integration.h"
+#include "rhi/gpu_result.h"
 
 #include <array>
 #include <cstdint>
+#include <utility>
 
 namespace arp::renderer::cloud {
 
@@ -14,8 +16,12 @@ inline constexpr std::uint32_t kCloudContractVersion = 1u;
 struct CloudResult {
     bool success = true;
     const char* diagnostic = "";
+    rhi::Status cause;
 
-    static CloudResult failure(const char* id) noexcept { return {false, id}; }
+    static CloudResult failure(const char* id, rhi::Status cause = {}) noexcept
+    {
+        return {false, id, std::move(cause)};
+    }
 };
 
 struct CloudRay {

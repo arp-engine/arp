@@ -9,10 +9,10 @@
 
 namespace arp::reflection::generated {
 bool register_arp_network_reflection(
-    arp::scriptvm::ModuleRegistration*, const arp::reflection::object*);
+    arp::script::ModuleRegistration*, const arp::reflection::object*);
 } // namespace arp::reflection::generated
 
-namespace arp::scriptvm {
+namespace arp::script {
 
 // ---------------------------------------------------------------------------
 // Async state + awaitable bridge (shared by all async methods)
@@ -1193,4 +1193,4 @@ int registerNetworkScriptPlugin(ArpScriptPluginHostV2* host)
                                                                                                : 0;
 }
 
-} // namespace arp::scriptvm
+} // namespace arp::script

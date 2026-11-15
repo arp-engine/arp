@@ -1,6 +1,6 @@
 #pragma once
-#include "pcg/gpu_visibility_root_producer.h"
-#include "pcg/gpu_visibility_root_readback.h"
+#include "rhi/frontend/command/visibility_root_producer.h"
+#include "rhi/frontend/command/visibility_root_readback.h"
 
 #include <cassert>
 
@@ -10,7 +10,7 @@ public:
     static void verify()
     {
         using namespace rhi;
-        using Producer = pcg::GpuVisibilityRootProducerContract;
+        using Producer = rhi::visibility::GpuVisibilityRootProducerContract;
         using K = CommandUsageKind;
         using Scalar = CommandScalarArguments;
         Producer::Report sources;
@@ -18,7 +18,7 @@ public:
             sources.roots[i] = 100u + i;
         for (std::size_t i = 0u; i < sources.sources.size(); ++i)
             sources.sources[i] = i;
-        pcg::GpuVisibilityLayoutContract::Input input;
+        rhi::visibility::GpuVisibilityLayoutContract::Input input;
         input.instanceCount = 4u;
         input.groupCount = 2u;
         input.instanceCapacity = 5u;
@@ -47,9 +47,9 @@ public:
             append(K::BindPreparedComputeBinding,
                 {static_cast<std::uint32_t>(sources.roots[phase])},
                 none(K::BindPreparedComputeBinding));
-            pcg::GpuVisibilityDispatchContract::Dispatch dispatch;
-            assert(!pcg::GpuVisibilityDispatchContract::derive(input,
-                static_cast<pcg::GpuVisibilityDispatchContract::Phase>(phase),
+            rhi::visibility::GpuVisibilityDispatchContract::Dispatch dispatch;
+            assert(!rhi::visibility::GpuVisibilityDispatchContract::derive(input,
+                static_cast<rhi::visibility::GpuVisibilityDispatchContract::Phase>(phase),
                 64u,
                 dispatch));
             append(K::Dispatch,
@@ -114,7 +114,7 @@ public:
         assert(core::defaultCpuAllocator().stats().allocationCount == baseline);
         // The original results must both observe the final producer and every
         // graphics consumer, even when the fault result is requested first.
-        using Readbacks = pcg::GpuVisibilityRootReadbackContract;
+        using Readbacks = rhi::visibility::GpuVisibilityRootReadbackContract;
         append(K::BeginTransferPass, {}, none(K::BeginTransferPass));
         const auto controlCopy = operations.size();
         append(K::BufferCopy, {7u, 30u}, none(K::BufferCopy));

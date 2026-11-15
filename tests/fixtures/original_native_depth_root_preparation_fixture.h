@@ -4,7 +4,8 @@
 #include "original_bindless_depth_stream_fixture.h"
 #include "original_bindless_root_assembly_fixture.h"
 #include "original_workload_resource_inspection_fixture.h"
-#include "rhi/frontend/bindless_root_execution.h"
+#include "rhi/frontend/bindless/bindless_root_execution.h"
+#include "rhi/frontend/resource/completed_depth_texture_source.h"
 #include "rhi/semantics/bindless_original_preparation_lowering.h"
 
 namespace arp::test {
@@ -91,7 +92,7 @@ public:
                     desc.minFilter = desc.magFilter = SamplerFilter::Nearest;
                     desc.mipFilter = SamplerMipFilter::Nearest;
                     desc.compareOp = CompareOp::Never;
-                    auto object = device.createSampler(desc);
+                    auto object = device.createSampler(desc).takeValue();
                     assert(object);
                     assert(snapshot->writeSampler(handle, *object).success);
                     auto lease =
@@ -101,13 +102,16 @@ public:
                     inputs.push_back(std::move(lease));
                 } else {
                     assert(shape->type == DescriptorType::StorageBuffer);
-                    auto object = device.createBuffer({"native depth Results",
+                    auto resourceCreation0 = device.createBuffer({"native depth Results",
                         16u,
                         ResourceUsage::StorageBuffer,
                         MemoryUsage::CpuToGpu,
                         ResourceState::ShaderWrite});
+                    auto object = resourceCreation0
+                        ? std::move(resourceCreation0).takeValue()
+                        : decltype(std::move(resourceCreation0).takeValue()){};
                     if (!object) {
-                        const auto failure = device.lastOriginalResourceRegistrationDiagnostic();
+                        const auto failure = resourceCreation0.status().diagnosticIdView();
                         std::fprintf(stderr,
                             "native depth Results[%u]: %.*s\n",
                             i,
@@ -301,8 +305,7 @@ public:
                 assert(transaction->originalContentPlanContractVersion() == 12u
                     && transaction->plannedContentControlCount() == 1u
                     && transaction->plannedContentCellCount() == 1u);
-                for (const auto backend :
-                    {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGPU})
+                for (const auto backend : {Backend::Null, Backend::Vulkan, Backend::Metal})
                     assert(transaction->executionDiagnostic(backend));
                 check(transaction->applyOriginalPrototypePlan());
                 assert(transaction->status() == Transaction::Status::Pending);

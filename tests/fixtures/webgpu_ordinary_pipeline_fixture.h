@@ -1,13 +1,15 @@
 #pragma once
 #include "core/io/file_io.h"
 #include "cpu_quota_factory_fixture.h"
+#include "generated_shader_package_fixture.h"
 #include "graphics_shader_module_artifact_fixture.h"
 #include "rhi/backends/webgpu/webgpu_backend_objects.h"
 #include "rhi/backends/webgpu/webgpu_native_payloads.h"
 #include "rhi/backends/webgpu/webgpu_pipeline_preparation.h"
-#include "rhi/frontend/bindless_shader_package.h"
+#include "rhi/gpu_device.h"
 #include "single_storage_contract_fixture.h"
 #include "webgpu_ordinary_physical_groups_fixture.h"
+#include "webgpu_original_device_fixture.h"
 
 #include <cassert>
 #include <cstdio>
@@ -119,41 +121,17 @@ public:
 #if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
     // Cold factories return before entering each independent async profile;
     // suspended continuations never retain unrelated profile construction locals.
-    static core::UniquePtr<rhi_webgpu::WebGpuOrdinaryPipelineObservation> verifyActual(
-        const rhi::BindlessShaderPackage& package)
+    static core::UniquePtr<rhi_webgpu::WebGpuOrdinaryPipelineObservation> verifyActual()
     {
-        auto lossProbe = verifyBindless(package);
         verifyCompute();
         verifyGraphics();
         verifyStaticGraphics();
         verifyEmptyGraphics();
         std::puts("BINDLESS_RHI_ORDINARY_PIPELINE_OWNERSHIP_OK 7");
-        return lossProbe;
+        return {};
     }
 
 private:
-    static core::UniquePtr<rhi_webgpu::WebGpuOrdinaryPipelineObservation> verifyBindless(
-        const rhi::BindlessShaderPackage& package)
-    {
-        using namespace rhi_webgpu;
-        using namespace rhi;
-        core::pmr::String message;
-        message.reserve(512u);
-        auto state = graphicsState();
-        auto bindlessCompute = [&] {
-            return createWebGpuNativeBindlessComputePipelinePayload(
-                package, "computeMain", message);
-        };
-        auto lossProbe = verifyFactory(bindlessCompute, "bindless-compute", false, &package);
-        auto bindlessGraphics = [&] {
-            return createWebGpuNativeBindlessRenderPipelinePayload(
-                package, "vertexMain", "fragmentBufferMain", state, message);
-        };
-        verifyFactory(bindlessGraphics, "bindless-graphics", false, &package);
-
-        return lossProbe;
-    }
-
     static void verifyCompute()
     {
         using namespace rhi_webgpu;
@@ -161,7 +139,7 @@ private:
         SingleStorageContractFixture computeFacts(ShaderStage::Compute);
         computeFacts.layout.descriptorLayouts[0].bindings[0].dynamicOffset = true;
         auto computePackage =
-            ordinaryPackage("ordinary_indirect_producer", computeFacts.reflection);
+            generatedOrdinaryPackage("ordinary_indirect_producer", computeFacts.reflection);
         auto computeLayout = createWebGpuRhiPipelineLayout(computeFacts.layout);
         assert(computeLayout);
         ComputePipelineDesc compute;
@@ -174,11 +152,10 @@ private:
             return createWebGpuNativeComputePipelinePayload(compute);
         };
         WebGpuOrdinaryPhysicalGroupsFixture::verifyActual(
-            verifyFactory(genericCompute, "ordinary-compute", false, nullptr, &computePackage),
+            verifyFactory(genericCompute, "ordinary-compute", false, &computePackage),
             "ordinary-compute");
         WebGpuOrdinaryPhysicalGroupsFixture::verifyActual(
-            verifyFactory(
-                genericCompute, "ordinary-compute-small-range", false, nullptr, &computePackage),
+            verifyFactory(genericCompute, "ordinary-compute-small-range", false, &computePackage),
             "ordinary-compute-small-range",
             4u,
             false,
@@ -195,7 +172,7 @@ private:
         SingleStorageContractFixture graphicsFacts(
             ShaderStage::Fragment, DescriptorType::ReadOnlyStorageBuffer);
         auto graphicsPackage =
-            ordinaryPackage("ordinary_graphics_storage_read", graphicsFacts.reflection);
+            generatedOrdinaryPackage("ordinary_graphics_storage_read", graphicsFacts.reflection);
         auto graphicsLayout = createWebGpuRhiPipelineLayout(graphicsFacts.layout);
         assert(graphicsLayout);
         state.layout = graphicsLayout.get();
@@ -208,7 +185,7 @@ private:
             return createWebGpuNativeRenderPipelinePayload(state);
         };
         WebGpuOrdinaryPhysicalGroupsFixture::verifyActual(
-            verifyFactory(genericGraphics, "ordinary-graphics", false, nullptr, &graphicsPackage),
+            verifyFactory(genericGraphics, "ordinary-graphics", false, &graphicsPackage),
             "ordinary-graphics");
     }
 
@@ -224,7 +201,8 @@ private:
         SingleStorageContractFixture staticFacts(
             ShaderStage::Vertex | ShaderStage::Fragment, DescriptorType::ReadOnlyStorageBuffer);
         staticFacts.addBinding(8u, DescriptorType::ReadOnlyStorageBuffer, ShaderStage::Fragment);
-        auto staticPackage = ordinaryPackage("ordinary_graphics_storage", staticFacts.reflection);
+        auto staticPackage =
+            generatedOrdinaryPackage("ordinary_graphics_storage", staticFacts.reflection);
         auto staticLayout = createWebGpuRhiPipelineLayout(staticFacts.layout);
         assert(staticLayout);
         state.layout = staticLayout.get();
@@ -233,7 +211,7 @@ private:
             return createWebGpuNativeRenderPipelinePayload(state);
         };
         WebGpuOrdinaryPhysicalGroupsFixture::verifyActual(
-            verifyFactory(staticGraphics, "ordinary-static-size", false, nullptr, &staticPackage),
+            verifyFactory(staticGraphics, "ordinary-static-size", false, &staticPackage),
             "ordinary-static-size",
             4u,
             true);
@@ -248,7 +226,7 @@ private:
         state.vertexShader.stage = ShaderStage::Vertex;
         state.fragmentShader.entryPoint = "fragmentMain";
         state.fragmentShader.stage = ShaderStage::Fragment;
-        auto emptyPackage = ordinaryPackage("vertex_stream_instancing", {});
+        auto emptyPackage = generatedOrdinaryPackage("vertex_stream_instancing", {});
         auto emptyLayout = createWebGpuRhiPipelineLayout({});
         assert(emptyLayout);
         state.layout = emptyLayout.get();
@@ -264,11 +242,171 @@ private:
             return createWebGpuNativeRenderPipelinePayload(state);
         };
         WebGpuOrdinaryPhysicalGroupsFixture::verifyActual(
-            verifyFactory(zeroGroups, "ordinary-zero-groups", true, nullptr, &emptyPackage),
+            verifyFactory(zeroGroups, "ordinary-zero-groups", true, &emptyPackage),
             "ordinary-zero-groups");
+        verifyRenderBundleRecording(state);
     }
 
-private:
+    static void verifyRenderBundleRecording(rhi::RenderPipelineDesc state)
+    {
+        using namespace rhi;
+        using namespace rhi_webgpu;
+        constexpr auto vertexBytes = 3u * 8u;
+        constexpr auto instanceBytes = 2u * 24u;
+        constexpr auto indexBytes = 4u * sizeof(std::uint32_t);
+        // This facade requires the baseline atomic push budget and one WebGPU
+        // aligned staging request even when this recording-only case uses neither.
+        constexpr std::uint64_t stagingRequestAlignment = 256u;
+        auto deviceDesc = WebGpuOriginalDeviceFixture::describe("bundle recording owner",
+            vertexBytes + instanceBytes + indexBytes,
+            kL2AtomicPushConstantLimitBytes,
+            stagingRequestAlignment);
+        auto owner = createWebGpuRhiDevice(deviceDesc).takeValue();
+        auto peer = createWebGpuRhiDevice(deviceDesc).takeValue();
+        assert(owner && peer);
+        auto& device = *owner;
+        // Reuse the generated Slang artifact above. The instance stream uses a
+        // noncontiguous logical slot; authored stream count is not a slot limit.
+        auto layout = device.createPipelineLayout({}).takeValue();
+        assert(layout);
+        state.layout = layout.get();
+        state.vertexShader = state.shaderPackage->entrypoints[0];
+        state.fragmentShader = state.shaderPackage->entrypoints[1];
+        state.vertexBuffers[1].slot = 3u;
+        auto pipeline = device.createRenderPipeline(state).takeValue();
+        state.label = "bundle replacement pipeline";
+        auto replacement = device.createRenderPipeline(state).takeValue();
+        assert(pipeline && replacement);
+        const auto buffer = [&](const char* name, std::uint64_t bytes, ResourceUsage usage) {
+            auto result = device.createBuffer(
+                {name, bytes, usage, MemoryUsage::CpuToGpu, ResourceState::ShaderRead});
+            assert(result);
+            return std::move(result).takeValue();
+        };
+        auto vertices = buffer("bundle vertices", vertexBytes, ResourceUsage::VertexBuffer);
+        auto instances = buffer("bundle instances", instanceBytes, ResourceUsage::VertexBuffer);
+        auto indices = buffer("bundle indices", indexBytes, ResourceUsage::IndexBuffer);
+        RenderBundleDesc desc;
+        desc.label = "ordinary native bundle ranges";
+        desc.colorFormats = {state.colorFormat};
+        desc.maxCommandCount = 8u;
+        const auto begin = [&] {
+            auto result = device.createRenderBundleEncoder(desc);
+            assert(result);
+            auto encoder = std::move(result).takeValue();
+            assert(encoder->setPipeline(*pipeline).ok());
+            return encoder;
+        };
+        const auto rejected =
+            [](const CommandValidationResult& result, std::string_view id, std::uint32_t commands) {
+                assert(!result && result.status().diagnosticIdView() == id
+                    && result.recordedCommandCount() == commands);
+            };
+        {
+            auto peerLayout = peer->createPipelineLayout({}).takeValue();
+            auto peerState = state;
+            peerState.layout = peerLayout.get();
+            auto foreignPipeline = peer->createRenderPipeline(peerState).takeValue();
+            auto foreignVertices = peer->createBuffer(vertices->desc()).takeValue();
+            auto foreignIndices = peer->createBuffer(indices->desc()).takeValue();
+            auto foreignArena =
+                peer->createDescriptorArena({"foreign bundle descriptors", 1u, 1u}).takeValue();
+            assert(foreignPipeline && foreignVertices && foreignIndices && foreignArena);
+            auto foreignDescriptor =
+                foreignArena
+                    ->allocateDescriptorSet({"foreign bundle descriptor",
+                        {"one uniform binding",
+                            {{0u, DescriptorType::UniformBuffer, ShaderStage::Vertex, 1u}}}})
+                    .takeValue();
+            assert(foreignDescriptor);
+            auto encoder = begin();
+            const auto id = "RHI-WEBGPU-RENDER-BUNDLE-DEVICE-MISMATCH";
+            const auto allocations = core::defaultCpuAllocator().stats().allocationCount;
+            rejected(encoder->setPipeline(*foreignPipeline), id, 1u);
+            rejected(encoder->bindVertexBuffer(0u, *foreignVertices, 0u), id, 1u);
+            rejected(encoder->bindIndexBuffer(*foreignIndices, IndexFormat::Uint32, 0u), id, 1u);
+            rejected(encoder->bindDescriptorSet(0u, *foreignDescriptor), id, 1u);
+            assert(core::defaultCpuAllocator().stats().allocationCount == allocations);
+            // Rejected foreign state leaves the original pipeline usable.
+            assert(encoder->bindVertexBuffer(0u, *vertices, 0u).ok());
+            assert(encoder->bindVertexBuffer(3u, *instances, 0u).ok());
+            assert(encoder->draw(3u, 2u, 0u, 0u).ok());
+            assert(encoder->finish());
+        }
+        {
+            auto encoder = begin();
+            rejected(encoder->draw(3u, 2u, 0u, 0u), "RHI-VERTEX-INPUT-BINDING-MISSING", 1u);
+            assert(encoder->bindVertexBuffer(0u, *vertices, 0u).ok());
+            assert(encoder->bindVertexBuffer(3u, *instances, 0u).ok());
+            rejected(encoder->draw(4u, 2u, 0u, 0u), "RHI-VERTEX-INPUT-FETCH-RANGE", 3u);
+            rejected(encoder->draw(3u, 2u, 1u, 0u), "RHI-VERTEX-INPUT-FETCH-RANGE", 3u);
+            rejected(encoder->draw(3u, 3u, 0u, 0u), "RHI-VERTEX-INPUT-FETCH-RANGE", 3u);
+            rejected(encoder->draw(3u, 2u, 0u, 1u), "RHI-VERTEX-INPUT-FETCH-RANGE", 3u);
+            assert(encoder->bindVertexBuffer(0u, *vertices, 20u).ok());
+            rejected(encoder->draw(1u, 1u, 0u, 0u), "RHI-VERTEX-INPUT-BUFFER-RANGE", 4u);
+            rejected(encoder->bindIndexBuffer(*indices, static_cast<IndexFormat>(255u), 0u),
+                "RHI-INDEX-INPUT-FORMAT-UNKNOWN",
+                4u);
+            rejected(encoder->bindIndexBuffer(*indices, IndexFormat::Uint32, 2u),
+                "RHI-WEBGPU-RENDER-BUNDLE-INDEX-BIND-ARGUMENTS-INVALID",
+                4u);
+            assert(encoder->bindIndexBuffer(*indices, IndexFormat::Uint32, 0u).ok());
+            rejected(encoder->drawIndexed(5u, 1u, 0u, 0, 0u), "RHI-INDEX-INPUT-DRAW-RANGE", 5u);
+            rejected(encoder->drawIndexed(2u, 1u, 3u, 0, 0u), "RHI-INDEX-INPUT-DRAW-RANGE", 5u);
+        }
+        {
+            auto differentState = state;
+            differentState.viewport.width = 1u;
+            auto different = device.createRenderPipeline(differentState).takeValue();
+            assert(different);
+            auto encoder = begin();
+            // An unused bind imposes no static raster requirement.
+            assert(encoder->setPipeline(*different).ok());
+            assert(encoder->setPipeline(*pipeline).ok());
+            assert(encoder->bindVertexBuffer(0u, *vertices, 0u).ok());
+            assert(encoder->bindVertexBuffer(3u, *instances, 0u).ok());
+            assert(encoder->draw(3u, 2u, 0u, 0u).ok());
+            assert(encoder->setPipeline(*different).ok());
+            rejected(encoder->draw(3u, 2u, 0u, 0u),
+                "RHI-WEBGPU-RENDER-BUNDLE-INHERITED-RASTER-STATE-MISMATCH",
+                7u);
+            // The failed draw did not replace earlier raster requirements.
+            assert(encoder->finish());
+        }
+        {
+            desc.maxCommandCount = 1u;
+            auto encoder = begin();
+            const auto id = "RHI-WEBGPU-RENDER-BUNDLE-COMMAND-BUDGET";
+            const auto allocations = core::defaultCpuAllocator().stats().allocationCount;
+            rejected(encoder->setPipeline(*pipeline), id, 1u);
+            rejected(encoder->bindVertexBuffer(0u, *vertices, 0u), id, 1u);
+            rejected(encoder->bindIndexBuffer(*indices, IndexFormat::Uint32, 0u), id, 1u);
+            rejected(encoder->draw(3u, 1u, 0u, 0u), id, 1u);
+            rejected(encoder->drawIndexed(3u, 1u, 0u, 0, 0u), id, 1u);
+            assert(core::defaultCpuAllocator().stats().allocationCount == allocations);
+        }
+        {
+            desc.maxCommandCount = 7u;
+            auto encoder = begin();
+            assert(encoder->bindVertexBuffer(0u, *vertices, 0u).ok());
+            assert(encoder->bindVertexBuffer(3u, *instances, 0u).ok());
+            assert(encoder->draw(3u, 2u, 0u, 0u).ok());
+            assert(encoder->bindVertexBuffer(0u, *vertices, 0u).ok());
+            std::weak_ptr<WebGpuNativeRenderPipelinePayload> earlier =
+                webGpuNativePayloadFor(*pipeline);
+            assert(encoder->setPipeline(*replacement).ok());
+            pipeline.reset();
+            assert(!earlier.expired());
+            assert(encoder->draw(3u, 2u, 0u, 0u).ok());
+            auto result = encoder->finish();
+            assert(result && result.value()->commandCount() == desc.maxCommandCount);
+            assert(!encoder->finish());
+        }
+        // This fixture creates real native encodings but does not submit them.
+        // Submission, output and authentic indexed extrema require other evidence.
+        std::puts("BINDLESS_RHI_NATIVE_BUNDLE_RECORDING_RANGES_OK");
+    }
+
 public:
     static rhi::RenderPipelineDesc graphicsState()
     {
@@ -301,13 +439,31 @@ public:
         return result;
     }
 
+public:
+    static rhi::ShaderPackageDesc generatedOrdinaryPackage(
+        const char* fixture, const rhi::ShaderReflectionDesc& reflection)
+    {
+        auto result = ordinaryPackage(fixture, reflection);
+        if (std::string_view(fixture) == "ordinary_indirect_producer") {
+            result.entrypoints = {
+                {result.slangModulePath, "computeMain", rhi::ShaderStage::Compute}};
+        } else {
+            result.entrypoints = {{result.slangModulePath, "vertexMain", rhi::ShaderStage::Vertex},
+                {result.slangModulePath, "fragmentMain", rhi::ShaderStage::Fragment}};
+        }
+        auto publication = result.slangModulePath;
+        publication.resize(publication.size() - std::string_view(".slang").size());
+        publication += ".artifact-set.yaml";
+        rhi::test::GeneratedShaderPackageFixture::prepare(result, publication.c_str());
+        return result;
+    }
+
 private:
     template <class Factory>
     static core::UniquePtr<rhi_webgpu::WebGpuOrdinaryPipelineObservation> verifyFactory(
         Factory& factory,
         const char* name,
         bool zeroGroups = false,
-        const rhi::BindlessShaderPackage* bindless = nullptr,
         rhi::ShaderPackageDesc* ordinary = nullptr)
     {
         using namespace rhi_webgpu;
@@ -361,7 +517,7 @@ private:
         WebGpuNativePipelineShaderSourceContract::Inventory inventory;
         assert(!WebGpuNativePipelineShaderSourceContract::inspect(
             issued.stages(), issued.graphics().graphics, inventory));
-        assert(inventory.modules == (bindless && issued.graphics().graphics ? 2u : 1u));
+        assert(inventory.modules == 1u);
         assert(issued.stages().size() == (issued.graphics().graphics ? 2u : 1u));
         auto sourceFile = ordinary ? core::readTextFile(ordinary->artifacts.wgslPath)
                                    : core::TextFileReadResult{};
@@ -370,16 +526,11 @@ private:
         for (const auto& stage : issued.stages()) {
             const auto* entry = stage.stage == rhi::ShaderStage::Compute ? "computeMain"
                 : stage.stage == rhi::ShaderStage::Vertex                ? "vertexMain"
-                : bindless                                               ? "fragmentBufferMain"
                                                                          : "fragmentMain";
             assert(stage.entry == entry);
             core::StringView source;
             core::pmr::String sourceDiagnostic;
-            if (bindless)
-                assert(rhi::selectBindlessEmulatedWgsl(
-                    *bindless, entry, stage.stage, source, sourceDiagnostic));
-            else
-                source = {sourceFile.text.data(), sourceFile.text.size()};
+            source = {sourceFile.text.data(), sourceFile.text.size()};
             const auto digest = core::Sha256::digest(source);
             assert(stage.sourceBytes == source.size()
                 && std::equal(digest.begin(), digest.end(), stage.sourceSha256.begin()));

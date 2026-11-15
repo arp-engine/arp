@@ -1,0 +1,7 @@
+type: JimaoSourceAdapter
+contractVersion: 1
+sourceSha256: 9e55b5200b088adaf8e1152da04efc0d3b25e236e6baf2dee96f81e23e084966
+units: metres
+axes: right-handed-y-up
+sourceLibrary: Three-r180-CPU
+status: Prototype

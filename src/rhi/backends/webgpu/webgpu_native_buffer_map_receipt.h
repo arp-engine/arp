@@ -1,6 +1,6 @@
 #pragma once
 #include "rhi/backends/webgpu/webgpu_native_buffer_map_state.h"
-#include "rhi/frontend/transfer_validation.h"
+#include "rhi/semantics/transfer_validation.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -46,10 +46,10 @@ public:
     bool invocationUncertain() const noexcept { return invocationUncertain_; }
 
 private:
-    static void invokeMap(void*) noexcept;
-    static void invokeRead(void*) noexcept;
-    static void invokeUnmap(void*) noexcept;
-    static void invokeDestroy(void*) noexcept;
+    static void invokeMap(void*);
+    static void invokeRead(void*);
+    static void invokeUnmap(void*);
+    static void invokeDestroy(void*);
 #if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
     static void completeMap(WGPUMapAsyncStatus, WGPUStringView, void*, void*) noexcept;
 #endif

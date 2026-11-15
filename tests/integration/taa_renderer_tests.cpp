@@ -2,7 +2,9 @@
 #include "renderer/postprocess/taa_renderer.h"
 #include "rhi/backends/null/null_backend.h"
 #include "rhi/gpu_device.h"
+#include "tests/fixtures/capability_override_device.h"
 
+#include <array>
 #include <cassert>
 #include <cmath>
 #include <cstdint>
@@ -59,7 +61,7 @@ arp::core::UniquePtr<arp::rhi::GpuTexture> makeSampledTexture(arp::rhi::GpuDevic
     desc.memory = arp::rhi::MemoryUsage::GpuOnly;
     desc.initialState = arp::rhi::ResourceState::ColorAttachment;
     desc.mipLevelCount = 1u;
-    return device.createTexture(desc);
+    return device.createTexture(desc).takeValue();
 }
 
 arp::core::UniquePtr<arp::rhi::GpuTexture> makeOutputTexture(arp::rhi::GpuDevice& device,
@@ -75,7 +77,7 @@ arp::core::UniquePtr<arp::rhi::GpuTexture> makeOutputTexture(arp::rhi::GpuDevice
     desc.memory = arp::rhi::MemoryUsage::GpuOnly;
     desc.initialState = arp::rhi::ResourceState::ColorAttachment;
     desc.mipLevelCount = 1u;
-    return device.createTexture(desc);
+    return device.createTexture(desc).takeValue();
 }
 
 void taa_renderer_creates_pipeline_layout_descriptor_and_history()
@@ -117,7 +119,8 @@ void taa_renderer_draw_frame_records_resolve_and_advances_history()
     const arp::rhi::Extent2D extent{320, 180};
     const auto format = arp::rhi::TextureFormat::Bgra8Unorm;
 
-    arp::renderer::TaaRenderer renderer(*device);
+    arp::tests::CapabilityOverrideDevice proxy(*device, nullptr);
+    arp::renderer::TaaRenderer renderer(proxy);
     const auto shaderPath = taaShaderPath();
     const auto created = renderer.create(arp::renderer::TaaRendererDesc{
         shaderPath,
@@ -148,6 +151,14 @@ void taa_renderer_draw_frame_records_resolve_and_advances_history()
     // First frame: history is invalid -> historyMiss bypass (no blending).
     renderer.invalidateHistory();
     auto frame0 = makeFrameContext(*outputColor, extent, format, 0);
+    proxy.failObjectCreation("TaaInputView");
+    const auto beforeFailedView = device->memoryStats().allocatedBytes;
+    const auto failedView =
+        renderer.drawFrame(frame0, *currentColor, *velocity, *depth, *reactive, *outputMoments);
+    assert(!failedView.success && failedView.diagnostics == "TEST-OBJECT-CREATE-FAILED");
+    assert(device->queue().submitCount() == 0u
+        && device->memoryStats().allocatedBytes == beforeFailedView);
+    proxy.failObjectCreation({});
     const auto drawn0 =
         renderer.drawFrame(frame0, *currentColor, *velocity, *depth, *reactive, *outputMoments);
     assert(drawn0.success);
@@ -166,6 +177,34 @@ void taa_renderer_draw_frame_records_resolve_and_advances_history()
 
     std::cerr << "[ok] TaaRenderer::drawFrame records resolve (frame 0 historyMiss + "
                  "frame 1 accumulate) without crash\n";
+}
+
+void taa_failed_resize_preserves_complete_history()
+{
+    using namespace arp;
+    auto device = rhi::createNullDevice();
+    tests::CapabilityOverrideDevice proxy(*device, nullptr);
+    renderer::TaaRenderer taa(proxy);
+    assert(taa.create({taaShaderPath(), rhi::TextureFormat::Bgra8Unorm, {8u, 8u}}).success);
+    const std::array original{taa.historyColorRef(), taa.historyWriteColorRef(),
+        taa.historyDepthRef(), taa.historyWriteDepthRef(), taa.historyMomentsRef(),
+        taa.historyWriteMomentsRef()};
+    const auto bytes = device->memoryStats().allocatedBytes;
+    for (const auto* label : {"TaaHistoryDepthA", "TaaHistoryColorB", "TaaHistoryMomentsB"}) {
+        proxy.failObjectCreation(label);
+        const auto failed = taa.resizeHistory({16u, 16u});
+        assert(!failed.success && failed.diagnostics == "TEST-OBJECT-CREATE-FAILED");
+        assert(proxy.objectCreationsAfterFailure() == 0u);
+        const std::array current{taa.historyColorRef(), taa.historyWriteColorRef(),
+            taa.historyDepthRef(), taa.historyWriteDepthRef(), taa.historyMomentsRef(),
+            taa.historyWriteMomentsRef()};
+        assert(current == original && device->memoryStats().allocatedBytes == bytes);
+        assert(taa.historyColor()->desc().extent.width == 8u);
+    }
+    proxy.failObjectCreation({});
+    assert(taa.resizeHistory({16u, 16u}).success);
+    assert(taa.historyColorRef() != original[0]
+        && taa.historyColor()->desc().extent.width == 16u);
 }
 
 void taa_renderer_settings_reset_history_forces_history_miss()
@@ -250,6 +289,7 @@ int main()
 {
     taa_renderer_creates_pipeline_layout_descriptor_and_history();
     taa_renderer_draw_frame_records_resolve_and_advances_history();
+    taa_failed_resize_preserves_complete_history();
     taa_renderer_settings_reset_history_forces_history_miss();
     taa_default_settings_prioritize_temporal_stability();
     taa_quality_is_encoded_for_shader_validation_paths();

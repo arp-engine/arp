@@ -19,11 +19,6 @@ class WebGpuTransferResourceObservation;
 class WebGpuOrdinaryResourceObservation;
 class WebGpuRhiResourceRegistry;
 
-// Factory-owned bindless raster/pass state only. This observation grants no
-// ordinary full-definition registration or execution authority.
-const rhi::RenderPipelineDesc* webGpuRhiBindlessGraphicsPipelineState(
-    const rhi::RenderPipeline&) noexcept;
-
 // Nonblocking wrapper-owned registry correspondence; no descriptor or command
 // authority is issued by these resource observations.
 const char* observeWebGpuDescriptorResource(
@@ -157,7 +152,7 @@ const char* validateOriginalWebGpuResource(
 
 std::uint64_t estimateWebGpuRhiTextureBytes(const rhi::TextureDesc& desc);
 
-arp::core::UniquePtr<rhi::GpuBuffer> createWebGpuRhiBuffer(rhi::GpuResourceId id,
+rhi::Result<arp::core::UniquePtr<rhi::GpuBuffer>> createWebGpuRhiBuffer(rhi::GpuResourceId id,
     const rhi::BufferDesc& desc,
     const WebGpuRhiAllocation& allocation,
     WebGpuRhiNativePayloadPolicy nativePayloadPolicy,
@@ -181,7 +176,8 @@ arp::core::UniquePtr<rhi::GpuTexture> createWebGpuRhiTexture(rhi::GpuResourceId 
 arp::core::UniquePtr<rhi::GpuBufferView> createWebGpuRhiBufferView(
     rhi::GpuResourceId id, rhi::GpuResourceId bufferId, const rhi::BufferViewDesc& desc);
 
-arp::core::UniquePtr<rhi::GpuTextureView> createWebGpuRhiTextureView(rhi::GpuResourceId id,
+rhi::Result<arp::core::UniquePtr<rhi::GpuTextureView>> createWebGpuRhiTextureView(
+    rhi::GpuResourceId id,
     rhi::GpuResourceId textureId,
     const rhi::GpuTexture& texture,
     const rhi::TextureViewDesc& desc,
@@ -202,8 +198,6 @@ std::shared_ptr<WebGpuNativeTextureViewPayload> webGpuNativePayloadFor(
 
 std::shared_ptr<WebGpuNativeSamplerPayload> webGpuNativePayloadFor(const rhi::GpuSampler& sampler);
 
-std::shared_ptr<WebGpuNativeDescriptorGroupPayload> prepareWebGpuOriginalImageCellDescriptors(
-    const rhi::BindlessSnapshot&);
 std::shared_ptr<WebGpuNativeDescriptorGroupPayload> webGpuNativePayloadFor(
     const rhi::DescriptorSet& descriptorSet);
 
@@ -248,54 +242,51 @@ rhi::PipelineValidationReport validateOriginalWebGpuRhiComputePipeline(
     const rhi::ComputePipelineDesc&,
     const std::shared_ptr<const rhi::OriginalSingleEntryPipelineInput>&);
 
-arp::core::UniquePtr<rhi::RenderPipeline> createWebGpuRhiRenderPipeline(
+rhi::Result<core::UniquePtr<rhi::RenderPipeline>> createWebGpuRhiRenderPipeline(
     const rhi::RenderPipelineDesc& desc, WebGpuRhiNativePayloadPolicy nativePayloadPolicy);
 
-arp::core::UniquePtr<rhi::RenderPipeline> createWebGpuRhiAuthorizedBindlessRenderPipeline(
-    std::shared_ptr<const rhi::BindlessAuthorization> authorization,
-    const rhi::RenderPipelineDesc& state,
-    std::string_view vertexEntry,
-    std::string_view fragmentEntry,
-    core::pmr::String& diagnostic,
-    const rhi::BindlessGraphicsPushRequest* push = nullptr);
-
-arp::core::UniquePtr<rhi::ComputePipeline> createWebGpuRhiComputePipeline(
+rhi::Result<core::UniquePtr<rhi::ComputePipeline>> createWebGpuRhiComputePipeline(
     const rhi::ComputePipelineDesc& desc, WebGpuRhiNativePayloadPolicy nativePayloadPolicy);
-
-arp::core::UniquePtr<rhi::ComputePipeline> createWebGpuRhiAuthorizedBindlessComputePipeline(
-    std::shared_ptr<const rhi::BindlessAuthorization> authorization,
-    std::string_view entry,
-    core::pmr::String& diagnostic);
 
 arp::core::UniquePtr<rhi::DescriptorArena> createWebGpuRhiDescriptorArena(
     const rhi::DescriptorArenaDesc& desc,
     std::shared_ptr<WebGpuRhiResourceRegistry> registry,
     WebGpuRhiNativePayloadPolicy nativePayloadPolicy);
 
-arp::core::UniquePtr<rhi::CommandEncoder> createWebGpuRhiCommandEncoder(
-    const rhi::CommandEncoderDesc& desc,
-    std::shared_ptr<WebGpuRhiResourceRegistry> registry,
-    WebGpuRhiNativePayloadPolicy nativePayloadPolicy,
-    std::shared_ptr<WebGpuNativeCommandStats> commandStats,
-    const rhi::semantics::NativeBackendCapabilityContract& capabilityContract,
-    std::uint32_t pushConstantUploadRingByteCapacity,
-    std::uint32_t pushConstantMaxBindingSize,
-    std::uint32_t pushConstantOffsetAlignment,
-    bool bindlessExecutable,
-    std::shared_ptr<WebGpuRhiStagingUploadPool> stagingUploadPool = nullptr,
-    std::shared_ptr<WebGpuProducerCompletionOwner> processorCompletion = {});
-
 arp::core::UniquePtr<rhi::SecondaryCommandEncoder> createWebGpuRhiSecondaryCommandEncoder(
-    const rhi::SecondaryCommandEncoderDesc& desc);
+    const rhi::SecondaryCommandEncoderDesc& desc,
+    const rhi::semantics::NativeBackendCapabilityContract& capabilityContract);
 
-arp::core::UniquePtr<rhi::RenderBundleEncoder> createWebGpuRhiRenderBundleEncoder(
+rhi::Result<arp::core::UniquePtr<rhi::RenderBundleEncoder>> createWebGpuRhiRenderBundleEncoder(
     const rhi::RenderBundleDesc& desc,
     WebGpuRhiNativePayloadPolicy nativePayloadPolicy,
-    const rhi::semantics::NativeBackendCapabilityContract& capabilityContract);
+    const rhi::semantics::NativeBackendCapabilityContract& capabilityContract,
+    std::shared_ptr<WebGpuRhiResourceRegistry> registry);
 
 arp::core::UniquePtr<rhi::Swapchain> createWebGpuRhiSwapchain(const rhi::SwapchainDesc& desc,
     WebGpuRhiNativePayloadPolicy nativePayloadPolicy,
     std::shared_ptr<WebGpuNativeSwapchainStats> swapchainStats,
     std::shared_ptr<WebGpuRhiResourceRegistry> registry);
+
+bool webGpuRhiResourceRegistryMatches(const rhi::GpuBuffer& resource,
+    const std::shared_ptr<WebGpuRhiResourceRegistry>& registry) noexcept;
+bool webGpuRhiResourceRegistryMatches(const rhi::GpuTexture& resource,
+    const std::shared_ptr<WebGpuRhiResourceRegistry>& registry) noexcept;
+bool webGpuRhiResourceRegistryMatches(const rhi::DescriptorSet& resource,
+    const std::shared_ptr<WebGpuRhiResourceRegistry>& registry) noexcept;
+
+::arp::rhi::Result<core::UniquePtr<::arp::rhi::CommandEncoder>> createWebGpuRhiCommandEncoder(
+    const rhi::CommandEncoderDesc& desc,
+    std::shared_ptr<WebGpuRhiResourceRegistry> registry,
+    WebGpuRhiNativePayloadPolicy nativePayloadPolicy,
+    std::shared_ptr<WebGpuNativeCommandStats> commandStats,
+    const rhi::semantics::NativeBackendCapabilityContract& capabilityContract,
+    const rhi::PrototypeCommandBatchCapabilities& prototypeCapabilities,
+    std::uint32_t pushConstantUploadRingByteCapacity,
+    std::uint32_t pushConstantMaxBindingSize,
+    std::uint32_t pushConstantOffsetAlignment,
+    std::shared_ptr<WebGpuRhiStagingUploadPool> stagingUploadPool = nullptr,
+    const rhi::OwnedGraphicsCommandBatchCapabilities& ownedCapabilities = {},
+    const rhi::OwnedTransferCommandBatchCapabilities& transferCapabilities = {});
 
 } // namespace arp::rhi_webgpu

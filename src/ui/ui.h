@@ -1,16 +1,17 @@
 #pragma once
-
 #include "core/container/bounded_sequence.h"
 #include "core/io/filesystem_path.h"
 #include "core/memory/cpu_allocator.h"
 #include "core/ownership/lifetime_epoch.h"
 #include "input/input.h"
-#include "renderer/runtime_scene.h"
+#include "renderer/runtime_handles.h"
 #include "scene/camera.h"
 #include "scene/component.h"
 #include "scene/ids.h"
 #include "scene/scene_traversal_snapshot.h"
 #include "ui/document_component_editor_properties.h"
+#include "ui/layout_geometry.h"
+#include "ui/widget_id.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -21,28 +22,6 @@ class Scene;
 }
 
 namespace arp::ui {
-
-class WidgetId {
-public:
-    WidgetId() = default;
-
-    static WidgetId invalid() { return WidgetId(); }
-
-    static WidgetId fromValue(uint64_t value) { return WidgetId(value); }
-
-    bool valid() const { return value_ != 0; }
-
-    uint64_t value() const { return value_; }
-
-    friend bool operator==(WidgetId lhs, WidgetId rhs) { return lhs.value_ == rhs.value_; }
-
-    friend bool operator!=(WidgetId lhs, WidgetId rhs) { return !(lhs == rhs); }
-
-private:
-    explicit WidgetId(uint64_t value) : value_(value) {}
-
-    uint64_t value_ = 0;
-};
 
 class NodeId {
 public:
@@ -136,11 +115,6 @@ private:
     explicit UiResult(UiDiagnostic diagnostic);
 
     UiDiagnostic diagnostic_;
-};
-
-struct UiPoint {
-    float x = 0.0f;
-    float y = 0.0f;
 };
 
 struct UiSize {
@@ -294,29 +268,6 @@ enum class UiLayoutParticipation {
     Absolute,
     StackItem,
 };
-
-struct ARP_API LayoutRect {
-    float x = 0.0f;
-    float y = 0.0f;
-    float width = 0.0f;
-    float height = 0.0f;
-
-    static LayoutRect fromOriginSize(float x, float y, float width, float height);
-
-    bool valid() const { return width >= 0.0f && height >= 0.0f; }
-
-    bool contains(UiPoint point) const;
-
-    friend bool operator==(LayoutRect lhs, LayoutRect rhs)
-    {
-        return lhs.x == rhs.x && lhs.y == rhs.y && lhs.width == rhs.width
-            && lhs.height == rhs.height;
-    }
-
-    friend bool operator!=(LayoutRect lhs, LayoutRect rhs) { return !(lhs == rhs); }
-};
-
-using Rect = LayoutRect;
 
 struct UiViewport {
     float width = 0.0f;

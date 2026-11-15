@@ -1,6 +1,6 @@
 #include "renderer/pipeline/scene_pbr_texture_publication.h"
 
-#include "rhi/frontend/ordinary_sampled_color.h"
+#include "rhi/frontend/command/ordinary_sampled_color.h"
 
 #include <cstring>
 

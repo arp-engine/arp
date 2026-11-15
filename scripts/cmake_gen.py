@@ -89,15 +89,15 @@ class BuildPresetSelection:
         return f'{cls.STEMS[platform]}-{config}'
 
 
-# ScriptVM browser tests exercise native string marshalling through Emscripten.
+# Script browser tests exercise native string marshalling through Emscripten.
 # A resizable Wasm memory exposes resizable ArrayBuffer views, which browser
 # TextDecoder implementations reject. Keep these targets on the fixed-memory
 # contract used by browser smoke tests; the target-local flags intentionally
 # override any cache-level linker flags supplied by a caller.
 SCRIPT_VM_WASM_TEST_TARGETS = frozenset({
-    "arp_scriptvm_typed_ir_tests",
-    "arp_scriptvm_semantic_runtime_tests",
-    "arp_scriptvm_aot_v5_scene_behavior_smoke",
+    "arp_script_typed_ir_tests",
+    "arp_script_semantic_runtime_tests",
+    "arp_script_aot_v5_scene_behavior_smoke",
 })
 
 
@@ -124,7 +124,7 @@ def topo_sort(modules: Dict[str, Any], selected: Set[str]) -> List[str]:
         adj[m] = []
 
     for m in selected_names:
-        for dep in modules[m].deps:
+        for dep in modules[m].deps + getattr(modules[m], "private_deps", []):
             if dep in selected:
                 adj[dep].append(m)
                 in_degree[m] = in_degree.get(m, 0) + 1
@@ -191,6 +191,7 @@ class CmakeWriter:
         self._w("endif()")
         self._w()
         self._w("project(AnimeRenderPipeline LANGUAGES C CXX)")
+        self._w("include(cmake/ArpWebMemoryViews.cmake)")
         self._w()
         self._w("include(cmake/ArpWebRhiSelection.cmake)")
         self._w('set(ARP_WEB_RHI "" CACHE STRING "Web RHI product: empty preserves platform default; none, webgpu or webgl1")')
@@ -212,9 +213,19 @@ class CmakeWriter:
         # CMake's target platform, not from the host platform that generated
         # this file.
         self._w("if(CMAKE_SYSTEM_NAME STREQUAL \"Emscripten\")")
-        self._w("    add_compile_options(-matomics -mbulk-memory -fexceptions)")
-        self._w("    add_link_options(-fexceptions -sDISABLE_EXCEPTION_CATCHING=0")
-        self._w("        \"--js-library=${CMAKE_CURRENT_SOURCE_DIR}/src/scriptvm/runtime/wasm_random_get.js\")")
+        self._w('    set(ARP_WEB_EXCEPTION_HANDLING "emscripten" CACHE STRING "Web exception ABI: emscripten or wasm")')
+        self._w('    set_property(CACHE ARP_WEB_EXCEPTION_HANDLING PROPERTY STRINGS emscripten wasm)')
+        self._w('    if(ARP_WEB_EXCEPTION_HANDLING STREQUAL "wasm")')
+        self._w('        add_compile_options(-fwasm-exceptions)')
+        self._w('        add_link_options(-fwasm-exceptions)')
+        self._w('    elseif(ARP_WEB_EXCEPTION_HANDLING STREQUAL "emscripten")')
+        self._w('        add_compile_options(-fexceptions)')
+        self._w('        add_link_options(-fexceptions -sDISABLE_EXCEPTION_CATCHING=0)')
+        self._w('    else()')
+        self._w('        message(FATAL_ERROR "ARP-WEB-EXCEPTION-ABI: expected emscripten or wasm")')
+        self._w('    endif()')
+        self._w('    add_compile_options(-matomics -mbulk-memory)')
+        self._w('    add_link_options("--js-library=${CMAKE_CURRENT_SOURCE_DIR}/src/script/runtime/wasm_random_get.js")')
         self._w("endif()")
         self._w()
         self._w("if(APPLE)")
@@ -282,6 +293,14 @@ class CmakeWriter:
         self._w()
 
     def _emit_library(self, m: Any):
+        if m.type == "interface":
+            self._w(f"add_library({m.name} INTERFACE)")
+            if m.include_dirs:
+                self._w(f"target_include_directories({m.name} INTERFACE {' '.join(m.include_dirs)})")
+            if m.deps:
+                self._w(f"target_link_libraries({m.name} INTERFACE {' '.join(m.deps)})")
+            self._w()
+            return
         if not m.srcs:
             return  # skip empty modules
         self._w(f"add_library({m.name}")
@@ -294,11 +313,20 @@ class CmakeWriter:
         inc_dirs = " ".join(m.include_dirs)
         if inc_dirs:
             self._w(f"target_include_directories({m.name} PUBLIC {inc_dirs})")
+        if m.name == "arp_test_null_hidden_frame":
+            self._w("if(MSVC)")
+            self._w(f"    target_compile_options({m.name} PRIVATE /UNDEBUG)")
+            self._w("else()")
+            self._w(f"    target_compile_options({m.name} PRIVATE -UNDEBUG)")
+            self._w("endif()")
 
         # Dependencies (include ALL deps - external targets from ThirdParty.cmake are valid)
         if m.deps:
             deps_str = " ".join(m.deps)
             self._w(f"target_link_libraries({m.name} PUBLIC {deps_str})")
+
+        if getattr(m, "private_deps", []):
+            self._w(f"target_link_libraries({m.name} PRIVATE {' '.join(m.private_deps)})")
 
         # Compile definitions
         for scope, defs in m.compile_defs.items():
@@ -410,7 +438,7 @@ class CmakeWriter:
         self._w(f'    target_compile_definitions({m.name} PRIVATE ARP_SOURCE_DIR="${{CMAKE_CURRENT_SOURCE_DIR}}")')
         self._w("endif()")
 
-        if m.name in {"arp_scriptvm_cpp_plugin_tests", "arp_scriptvm_cpp_plugin_smoke"}:
+        if m.name in {"arp_script_cpp_plugin_tests", "arp_script_cpp_plugin_smoke"}:
             self._w('if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")')
             self._w(f"    add_dependencies({m.name} arp_engine arp_reflect_codegen)")
             self._w(f"    target_compile_definitions({m.name} PRIVATE")
@@ -455,30 +483,30 @@ class CmakeWriter:
         """生成所有引擎模块（按拓扑排序）。"""
         # 收集所有 library 模块
         lib_modules = [m for m in self.modules.values()
-                       if m.type == "library"]
+                       if m.type in ("library", "interface")]
         lib_names = [m.name for m in lib_modules]
         sorted_names = topo_sort(self.modules, set(lib_names))
 
-        scriptvm_packages = {
-            "arp_scriptvm_runtime",
-            "arp_scriptvm_ir",
-            "arp_scriptvm_frontend",
-            "arp_scriptvm_interpreter",
-            "arp_scriptvm_direct_native_runtime",
-            "arp_scriptvm_aot_tooling",
-            "arp_scriptvm_host_plugin_runtime",
-            "arp_scriptvm_semantic_runtime_core_aot",
-            "arp_scriptvm_semantic_runtime_aot_only",
+        script_packages = {
+            "arp_script_runtime",
+            "arp_script_ir",
+            "arp_script_frontend",
+            "arp_script_interpreter",
+            "arp_script_direct_native_runtime",
+            "arp_script_aot_tooling",
+            "arp_script_host_plugin_runtime",
+            "arp_script_semantic_runtime_core_aot",
+            "arp_script_semantic_runtime_aot_only",
         }
-        scriptvm_packages_emitted = False
+        script_packages_emitted = False
         for name in sorted_names:
             if name == "arp_engine":
                 continue
-            if name in scriptvm_packages:
-                if not scriptvm_packages_emitted:
+            if name in script_packages:
+                if not script_packages_emitted:
                     self._w("include(cmake/ScriptAotLibraries.cmake)")
                     self._w()
-                    scriptvm_packages_emitted = True
+                    script_packages_emitted = True
                 continue
             m = self.modules[name]
             self._emit_library(m)
@@ -557,27 +585,28 @@ class CmakeWriter:
                     "arp_terrain_scene_runtime",
                     "arp_assets", "arp_unity_import", "arp_resource",
                     "arp_scene", "arp_physics", "arp_3d", "arp_2d", "arp_input", "arp_audio",
-                    "arp_ui_font", "arp_ui_runtime", "arp_gui",
+                    "arp_sprite_resources", "arp_ui_render_resources",
+                    "arp_ui_font", "arp_ui_runtime", "arp_ui_presentation_resources", "arp_gui",
                     "arp_render_graph", "arp_render_graph_rhi_plan",
                     "arp_renderer", "arp_renderer_rhi_contracts",
                     "arp_renderer_deployment", "arp_platform",
                     "arp_rhi", "arp_rhi_semantics",
                     "arp_rhi_vulkan", "arp_rhi_metal", "arp_rhi_webgpu",
-                    "arp_network", "arp_pcg",
+                    "arp_network",
                 ]):
                     engine_targets.append(m.name)
 
         self._w("if(ARP_SCRIPT_AOT_ONLY_RELEASE)")
         self._w("    set(ARP_SCRIPT_RUNTIME_TARGETS")
-        self._w("        arp_scriptvm_host_plugin_runtime")
-        self._w("        arp_scriptvm_semantic_runtime_core_aot)")
+        self._w("        arp_script_host_plugin_runtime")
+        self._w("        arp_script_semantic_runtime_core_aot)")
         self._w("else()")
         self._w("    set(ARP_SCRIPT_RUNTIME_TARGETS")
-        self._w("        arp_scriptvm_runtime")
-        self._w("        arp_scriptvm_ir")
-        self._w("        arp_scriptvm_frontend")
-        self._w("        arp_scriptvm_interpreter")
-        self._w("        arp_scriptvm_aot_tooling)")
+        self._w("        arp_script_runtime")
+        self._w("        arp_script_ir")
+        self._w("        arp_script_frontend")
+        self._w("        arp_script_interpreter")
+        self._w("        arp_script_aot_tooling)")
         self._w("endif()")
         self._w("set(ARP_ENGINE_MODULE_TARGETS")
         for t in engine_targets:
@@ -632,11 +661,45 @@ class CmakeWriter:
         self._w("    target_link_libraries(arp_platform PUBLIC arp_rhi_vulkan)")
         self._w("endif()")
         self._w()
-        # Vulkan loader library
+        for module in self.modules.values():
+            if module.type != "executable" or not any(source.startswith("tests/") for source in module.srcs):
+                continue
+            sources = [ROOT / source for source in module.srcs if (ROOT / source).is_file()]
+            uses_validator = any("rhi/backends/null/" in path.read_text(encoding="utf-8-sig")
+                                 for path in sources)
+            if uses_validator and "arp_rhi_null" in self.modules:
+                self._w(f"target_link_libraries({module.name} PRIVATE arp_rhi_null)")
+        self._w()
+        # Volk startup loader and immutable dispatch
         self._w("if(TARGET arp_rhi_vulkan AND NOT APPLE)")
         self._w("    if(ARP_HAS_VULKAN_HEADERS AND NOT CMAKE_SYSTEM_NAME STREQUAL \"Emscripten\")")
-        self._w("        target_link_libraries(arp_rhi_vulkan PUBLIC")
-        self._w("            \"${ARP_VULKAN_SDK}/Lib/vulkan-1.lib\")")
+        self._w('        set(_arp_volk_dispatch "${CMAKE_CURRENT_BINARY_DIR}/generated/volk/vulkan_dispatch_entries.inc")')
+        self._w('        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS')
+        self._w('            "${CMAKE_CURRENT_SOURCE_DIR}/3rd/volk/volk.h"')
+        self._w('            "${CMAKE_CURRENT_SOURCE_DIR}/scripts/generate_volk_dispatch.py")')
+        self._w('        execute_process(COMMAND "${Python3_EXECUTABLE}"')
+        self._w('            "${CMAKE_CURRENT_SOURCE_DIR}/scripts/generate_volk_dispatch.py"')
+        self._w('            "${CMAKE_CURRENT_SOURCE_DIR}/3rd/volk/volk.h" "${_arp_volk_dispatch}"')
+        self._w('            COMMAND_ERROR_IS_FATAL ANY)')
+        self._w('        target_include_directories(arp_rhi_vulkan PUBLIC 3rd/volk')
+        self._w('            PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated/volk")')
+        self._w('        target_compile_definitions(arp_rhi_vulkan PUBLIC VK_NO_PROTOTYPES)')
+        self._w('        if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")')
+        self._w('            set_source_files_properties(src/rhi/backends/vulkan/vulkan_runtime.cpp')
+        self._w('                PROPERTIES COMPILE_OPTIONS -fvisibility=hidden)')
+        self._w('        endif()')
+        self._w('        target_link_libraries(arp_rhi_vulkan PUBLIC arp_vulkan_headers PRIVATE ${CMAKE_DL_LIBS})')
+        self._w('        add_executable(arp_vulkan_volk_dispatch_tests tests/contract/vulkan_volk_dispatch_tests.cpp)')
+        self._w('        target_link_libraries(arp_vulkan_volk_dispatch_tests PRIVATE arp_rhi_vulkan)')
+        self._w('        if(MINGW)')
+        self._w('            target_link_options(arp_vulkan_volk_dispatch_tests PRIVATE -static-libstdc++ -static-libgcc)')
+        self._w('        endif()')
+        self._w('        if(MSVC)')
+        self._w('            target_compile_options(arp_vulkan_volk_dispatch_tests PRIVATE /UNDEBUG)')
+        self._w('        else()')
+        self._w('            target_compile_options(arp_vulkan_volk_dispatch_tests PRIVATE -UNDEBUG)')
+        self._w('        endif()')
+        self._w('        add_test(NAME arp_vulkan_volk_dispatch_tests COMMAND arp_vulkan_volk_dispatch_tests)')
         self._w("    else()")
         self._w("        target_compile_definitions(arp_rhi_vulkan PUBLIC ARP_NO_VULKAN_HEADERS=1)")
         self._w("    endif()")
@@ -719,7 +782,7 @@ class CmakeWriter:
 
         # 链接 shader 依赖到相关 target
         shader_targets = []
-        for tname in ["arp_shader_tests", "arp_shader"]:
+        for tname in ["arp_shader_tests", "arp_shader", "arp_rhi_particle_textured_hidden_smoke"]:
             if tname in self.modules:
                 shader_targets.append(tname)
 
@@ -784,7 +847,7 @@ class CmakeWriter:
         self._w("endif()")
         self._w()
 
-        # Emscripten executables are browser artifacts. The ScriptVM unit
+        # Emscripten executables are browser artifacts. The Script unit
         # artifacts are explicitly safe to run under Node because they do not
         # require window/WebGPU; other browser targets remain covered by the
         # dedicated CDP runner instead of desktop CTest.
@@ -792,32 +855,32 @@ class CmakeWriter:
         self._w("    enable_testing()")
         for m in sorted(test_exes, key=lambda m: m.name):
             self._w(f"    add_test(NAME {m.name} COMMAND {m.name})")
-        if "arp_scriptvm_stress_benchmark" in self.modules:
-            self._w("    add_test(NAME arp_scriptvm_stress_differential")
+        if "arp_script_stress_benchmark" in self.modules:
+            self._w("    add_test(NAME arp_script_stress_differential")
             self._w("        COMMAND \"${Python3_EXECUTABLE}\"")
-            self._w("            \"${CMAKE_CURRENT_SOURCE_DIR}/tests/bench/scriptvm_stress_benchmark.py\"")
-            self._w("            \"$<TARGET_FILE:arp_scriptvm_stress_benchmark>\" --quick)")
+            self._w("            \"${CMAKE_CURRENT_SOURCE_DIR}/tests/bench/script_stress_benchmark.py\"")
+            self._w("            \"$<TARGET_FILE:arp_script_stress_benchmark>\" --quick)")
         self._w("else()")
         self._w("    find_program(ARP_NODE_EXECUTABLE node)")
         self._w("    if(ARP_NODE_EXECUTABLE)")
         self._w("        enable_testing()")
         wasm_tests = [
-            "arp_scriptvm_typed_ir_tests",
-            "arp_scriptvm_semantic_runtime_tests",
-            "arp_scriptvm_aot_v5_scene_behavior_smoke",
+            "arp_script_typed_ir_tests",
+            "arp_script_semantic_runtime_tests",
+            "arp_script_aot_v5_scene_behavior_smoke",
         ]
         for name in wasm_tests:
             if name in self.modules:
                 self._w(f"        add_test(NAME {name}_wasm")
                 self._w(f"            COMMAND \"${{ARP_NODE_EXECUTABLE}}\" \"$<TARGET_FILE:{name}>\")")
         self._w("    else()")
-        self._w("        message(WARNING \"Node.js was not found; Emscripten ScriptVM CTest entries are unavailable\")")
+        self._w("        message(WARNING \"Node.js was not found; Emscripten Script CTest entries are unavailable\")")
         self._w("    endif()")
         self._w("endif()")
         self._w()
 
     def _emit_android_package_contract(self):
-        if not exists("scripts/verify_scriptvm_android_package.py"):
+        if not exists("scripts/verify_script_android_package.py"):
             return
         required = {"arp_android_platform_contract_tests"}
         if not required.issubset(self.modules):
@@ -826,14 +889,14 @@ class CmakeWriter:
         self._w('    get_filename_component(ARP_ANDROID_LLVM_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)')
         self._w('    find_program(ARP_ANDROID_READELF NAMES llvm-readelf llvm-readelf.exe')
         self._w('        HINTS "${ARP_ANDROID_LLVM_BIN}" REQUIRED)')
-        self._w("    add_custom_target(arp_scriptvm_android_package_contract")
+        self._w("    add_custom_target(arp_script_android_package_contract")
         self._w('        COMMAND "${Python3_EXECUTABLE}"')
-        self._w('            "${CMAKE_CURRENT_SOURCE_DIR}/scripts/verify_scriptvm_android_package.py"')
+        self._w('            "${CMAKE_CURRENT_SOURCE_DIR}/scripts/verify_script_android_package.py"')
         self._w('            --artifact-dir "${CMAKE_BINARY_DIR}"')
         self._w('            --readelf "${ARP_ANDROID_READELF}"')
         for target in sorted(required):
             self._w(f'            --artifact "{target}"')
-        self._w('            --output "${CMAKE_BINARY_DIR}/scriptvm-android-package-contract.json"')
+        self._w('            --output "${CMAKE_BINARY_DIR}/script-android-package-contract.json"')
         self._w("        DEPENDS")
         for target in sorted(required):
             self._w(f"            {target}")
@@ -866,11 +929,22 @@ class CmakeWriter:
         self._w("include(cmake/ArpHttpServer.cmake)")
         self._w("include(cmake/ArpVolumetricFog.cmake)")
         self._w("include(cmake/ArpVolumetricCloud.cmake)")
+        self._w("include(cmake/ArpJimao.cmake)")
         self._w("include(cmake/ArpOriginalTextureUpload.cmake)")
+        self._w("include(cmake/ArpColdTextureInitialization.cmake)")
+        self._w("include(cmake/ArpNativeGuiShaderSourceValidation.cmake)")
         self._w("include(cmake/ArpVulkanCommandRetention.cmake)")
         self._w("include(cmake/ArpQueryPassTiming.cmake)")
         self._w("include(cmake/ArpMetalDispatchProbe.cmake)")
         self._w("include(cmake/ArpOriginalSubmissionContracts.cmake)")
+        self._w("include(cmake/ArpIndependentRenderWorld.cmake)")
+        self._w("include(cmake/ArpSceneRuntimePlanning.cmake)")
+        self._w("include(cmake/ArpUiDrawInput.cmake)")
+        self._w("include(cmake/ArpParticleDrawInput.cmake)")
+        self._w("include(cmake/ArpRenderWorldSdk.cmake)")
+        self._w('add_test(NAME arp_rhi_generator_boundary_tests')
+        self._w('    COMMAND "${Python3_EXECUTABLE}" -X utf8')
+        self._w('        "${CMAKE_CURRENT_SOURCE_DIR}/tests/tooling/rhi_generator_boundary_tests.py")')
         self._w()
 
         content = "\n".join(self.lines) + "\n"

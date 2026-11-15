@@ -4,6 +4,7 @@
 #include "webgl_profile_probe_fixture.h"
 
 #include <cassert>
+#include <cstdio>
 #include <cstring>
 
 namespace arp::test {
@@ -92,6 +93,9 @@ private:
         const rhi::semantics::WebGlProfileAdmission& result, const char* diagnostic)
     {
         assert(!result.compatible && !result.executable && result.diagnostic);
+        if (std::strcmp(result.diagnostic, diagnostic) != 0)
+            std::fprintf(
+                stderr, "WebGL request actual=%s expected=%s\n", result.diagnostic, diagnostic);
         assert(std::strcmp(result.diagnostic, diagnostic) == 0);
     }
 
@@ -191,6 +195,8 @@ private:
         }
         desc.usage = TextureUsage::Sampled;
         desc.format = TextureFormat::Rgba8UnormSrgb;
+        rejected(Contract::texture(profile, 1u, desc), "RHI-WEBGL1-SRGB-PROFILE-REQUIRED");
+        desc.format = TextureFormat::Rg16Float;
         rejected(Contract::texture(profile, 1u, desc), "RHI-WEBGL1-FORMAT-UNSUPPORTED");
         desc.format = TextureFormat::Rgba8Unorm;
         desc.extent.depth = 2u;

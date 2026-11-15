@@ -14,7 +14,7 @@ struct EditorScriptCatalogBudget {
 class EditorScriptComponentCatalog final {
 public:
     struct Entry {
-        scriptvm::ScriptComponentIdentity identity;
+        script::ScriptComponentIdentity identity;
         core::pmr::String moduleId, source, displayName, diagnostic;
         core::SharedPtr<const reflection::SerializationDescriptor> fields;
 
@@ -33,7 +33,7 @@ public:
 
     const core::pmr::Vector<Entry>& entries() const noexcept { return entries_; }
 
-    const Entry* find(const scriptvm::ScriptComponentIdentity&) const noexcept;
+    const Entry* find(const script::ScriptComponentIdentity&) const noexcept;
 
     const EditorScriptModules& modules() const noexcept { return *modules_; }
 

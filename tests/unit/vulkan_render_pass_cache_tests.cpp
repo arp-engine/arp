@@ -150,11 +150,12 @@ void verifyFramebufferCache()
         assert(reused.framebuffer == first.framebuffer && reused.imageViews == first.imageViews);
         frames.clearIdle(destroy);
         assert(framebufferDestroys == initialDestructions);
-        assert(frames.release(reused.framebufferCacheSlot, reused.framebuffer));
+        assert(frames.release(reused.framebufferCacheSlot, reused.framebuffer, destroy));
     }
     assert(arp::core::defaultCpuAllocator().stats().allocationCount == allocations);
     passes.clearIdle(VK_NULL_HANDLE, destroyPass); // The bundle still owns its pass lease.
-    assert(!frames.release(first.framebufferCacheSlot, reinterpret_cast<VkFramebuffer>(101u)));
+    assert(!frames.release(
+        first.framebufferCacheSlot, reinterpret_cast<VkFramebuffer>(101u), destroy));
     const auto miss = [&](auto change) {
         auto changed = key;
         change(changed);
@@ -183,7 +184,7 @@ void verifyFramebufferCache()
     miss([&](auto& x) {
         x.attachments[0].owner = otherOwner;
     });
-    assert(frames.release(first.framebufferCacheSlot, first.framebuffer));
+    assert(frames.release(first.framebufferCacheSlot, first.framebuffer, destroy));
     owner.reset();
     VulkanRhiNativeRenderPassResources rejected;
     assert(!frames.acquire(key, first.renderPass, rejected)); // No live storage proof.
@@ -200,9 +201,46 @@ void verifyFramebufferCache()
     first = native(200u);
     frames.admit(key, first, destroy);
     assert(frames.acquire(key, first.renderPass, rejected));
-    assert(frames.release(rejected.framebufferCacheSlot, rejected.framebuffer));
-    assert(frames.release(first.framebufferCacheSlot, first.framebuffer));
+    assert(frames.release(rejected.framebufferCacheSlot, rejected.framebuffer, destroy));
+    assert(frames.release(first.framebufferCacheSlot, first.framebuffer, destroy));
     frames.clearIdle(destroy);
+    passes.clearIdle(VK_NULL_HANDLE, destroyPass);
+    assert(creations == destructions);
+
+    // Retirement is image-specific and cannot evict a command lease. Both
+    // idle-image destruction and completion dropping the last image owner
+    // reclaim the weak control block without waiting for another cache miss.
+    const auto baseline = arp::core::defaultCpuAllocator().stats();
+    for (unsigned cycle = 0u; cycle < 20u; ++cycle) {
+        auto imageOwner = arp::core::makeShared<int>(3);
+        auto retiring = key;
+        retiring.attachments[0].owner = imageOwner;
+        retiring.attachments[0].object = imageOwner.get();
+        auto resource = native(600u + cycle);
+        frames.admit(retiring, resource, destroy);
+        const auto destroyedBefore = framebufferDestroys;
+        frames.retireImage(retiring.attachments[0].image, destroy);
+        assert(framebufferDestroys == destroyedBefore);
+        if (cycle % 2u == 0u) {
+            imageOwner.reset();
+            assert(frames.release(resource.framebufferCacheSlot, resource.framebuffer, destroy));
+        } else {
+            assert(frames.release(resource.framebufferCacheSlot, resource.framebuffer, destroy));
+            frames.retireImage(reinterpret_cast<VkImage>(2u), destroy);
+            assert(framebufferDestroys == destroyedBefore);
+            assert(frames.acquire(retiring, resource.renderPass, rejected));
+            assert(frames.release(rejected.framebufferCacheSlot, rejected.framebuffer, destroy));
+            imageOwner.reset();
+            frames.retireImage(retiring.attachments[0].image, destroy);
+        }
+        assert(framebufferDestroys == destroyedBefore + 1u);
+        assert(!frames.acquire(retiring, resource.renderPass, rejected));
+        retiring = {};
+        const auto after = arp::core::defaultCpuAllocator().stats();
+        assert(after.liveBytes == baseline.liveBytes
+            && after.allocationCount - after.deallocationCount
+                == baseline.allocationCount - baseline.deallocationCount);
+    }
     passes.clearIdle(VK_NULL_HANDLE, destroyPass);
     assert(creations == destructions);
 
@@ -221,7 +259,7 @@ void verifyFramebufferCache()
     frames.clearIdle(destroy);
     assert(framebufferDestroys == before);
     for (const auto& resource : held)
-        assert(frames.release(resource.framebufferCacheSlot, resource.framebuffer));
+        assert(frames.release(resource.framebufferCacheSlot, resource.framebuffer, destroy));
     frames.clearIdle(destroy);
     passes.clearIdle(VK_NULL_HANDLE, destroyPass);
     assert(creations == destructions && framebufferDestroys == viewDestroys);

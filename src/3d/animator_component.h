@@ -14,8 +14,9 @@ namespace animation {
 
 struct AnimationClip;
 struct AnimatorControllerAsset;
-class AnimatorControllerRuntime;
-class SkinnedMeshPlayer;
+class AnimatorPlayback;
+class AnimatorPlaybackAsset;
+struct AnimatorPlaybackAssetDesc;
 
 } // namespace animation
 
@@ -148,6 +149,12 @@ public:
 
     AnimatorEvaluationResult evaluate(const AnimatorEvaluationRequest& request);
 
+    // Cold scene-owner capture once per bound resource version. The returned
+    // immutable input survives component/source destruction; it neither copies
+    // the component's playback clock nor advances the logical animation player.
+    const char* capturePlaybackAsset(const animation::AnimatorPlaybackAssetDesc&,
+        arp::core::SharedPtr<const animation::AnimatorPlaybackAsset>& output);
+
     const arp::core::pmr::String& editorBindingDiagnostic() const noexcept
     {
         return editorBindingDiagnostic_;
@@ -183,9 +190,7 @@ private:
     arp::core::pmr::String boundPrefabResourceId_{&arp::core::defaultCpuMemoryResource()};
     arp::resource::ResourceLease resourceLease_;
     bool leasedBinding_ = false;
-    arp::core::UniquePtr<animation::AnimatorControllerRuntime> animator_;
-    arp::core::UniquePtr<animation::SkinnedMeshPlayer> player_;
-    arp::core::pmr::String currentStateName_{&arp::core::defaultCpuMemoryResource()};
+    arp::core::UniquePtr<animation::AnimatorPlayback> playback_;
     arp::core::pmr::String editorBindingDiagnostic_{&arp::core::defaultCpuMemoryResource()};
 };
 

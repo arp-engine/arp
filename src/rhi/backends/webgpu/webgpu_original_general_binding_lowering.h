@@ -4,7 +4,7 @@
 #include "rhi/backends/webgpu/webgpu_ordinary_resource_retention.h"
 #include "rhi/backends/webgpu/webgpu_original_runtime_length_interval_lowering.h"
 #include "rhi/backends/webgpu/webgpu_pipeline_preparation.h"
-#include "rhi/frontend/descriptor_general_binding_validation.h"
+#include "rhi/frontend/descriptor/descriptor_general_binding_validation.h"
 
 namespace arp::rhi_webgpu {
 // Consumes an accepted original pipeline and registered canonical source.

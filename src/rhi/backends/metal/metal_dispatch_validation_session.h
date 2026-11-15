@@ -1,9 +1,9 @@
 #pragma once
 
 #include "core/memory/cpu_allocator.h"
-#include "rhi/frontend/compute_dispatch_validation_domain.h"
-#include "rhi/frontend/compute_dispatch_validation_preparation.h"
-#include "rhi/frontend/compute_dispatch_validation_session.h"
+#include "rhi/frontend/command/compute_dispatch_validation_domain.h"
+#include "rhi/frontend/command/compute_dispatch_validation_preparation.h"
+#include "rhi/frontend/command/compute_dispatch_validation_session.h"
 
 namespace arp::rhi {
 class GpuDevice;
@@ -48,35 +48,28 @@ public:
     {}
 
     ~MetalDispatchValidationSession();
-    static std::shared_ptr<MetalDispatchValidationSession> prepare(rhi::GpuDevice&,
-        const rhi::ComputeDispatchValidationRequest&,
-        const Budget&,
-        Quotas,
-        const char*& diagnostic);
-    static std::shared_ptr<rhi::OriginalComputeDispatchValidation> prepareL2(rhi::GpuDevice&,
-        const rhi::ComputeDispatchValidationRequest&,
-        const Budget&,
-        Quotas,
-        const char*& diagnostic);
+    static rhi::Result<std::shared_ptr<MetalDispatchValidationSession>> prepare(
+        rhi::GpuDevice&, const rhi::ComputeDispatchValidationRequest&, const Budget&, Quotas);
+    static rhi::Result<std::shared_ptr<rhi::OriginalComputeDispatchValidation>> prepareL2(
+        rhi::GpuDevice&, const rhi::ComputeDispatchValidationRequest&, const Budget&, Quotas);
     // Serialized cold preparation/polling, never waits or performs shader IO.
     // The initial prepare loads only the backend's build-pinned publication.
     const char* advance();
     const char* cancel() noexcept;
     Observation observe() const noexcept;
-    std::shared_ptr<const rhi::ComputeDispatchValidationDomain> issueDomain(rhi::GpuDevice&,
+    rhi::Result<std::shared_ptr<const rhi::ComputeDispatchValidationDomain>> issueDomain(
+        rhi::GpuDevice&,
         const rhi::ComputeDispatchValidationDomainBudget&,
-        std::shared_ptr<core::CpuMemoryQuota>,
-        const char*& diagnostic) const;
+        std::shared_ptr<core::CpuMemoryQuota>) const;
 
 private:
-    static std::shared_ptr<rhi::OriginalComputeDispatchValidation> wrapL2(
-        std::shared_ptr<MetalDispatchValidationSession>, const char*& diagnostic);
-    static std::shared_ptr<MetalDispatchValidationSession> prepareImpl(rhi::GpuDevice&,
+    static rhi::Result<std::shared_ptr<rhi::OriginalComputeDispatchValidation>> wrapL2(
+        rhi::GpuDevice&, std::shared_ptr<MetalDispatchValidationSession>);
+    static rhi::Result<std::shared_ptr<MetalDispatchValidationSession>> prepareImpl(rhi::GpuDevice&,
         const rhi::ComputeDispatchValidationRequest&,
         const Budget&,
         Quotas,
-        std::shared_ptr<MetalRhiNativeSharedEventPayload> gate,
-        const char*&);
+        std::shared_ptr<MetalRhiNativeSharedEventPayload> gate);
     std::weak_ptr<void> retainedGraphForTest() const noexcept;
     bool corruptCompletedOutputForTest() noexcept;
     const std::shared_ptr<State> state_;

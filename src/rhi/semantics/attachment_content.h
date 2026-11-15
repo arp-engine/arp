@@ -1,5 +1,5 @@
 #pragma once
-#include "rhi/gpu_commands.h"
+#include "rhi/frontend/model/attachment_operations.h"
 
 namespace arp::rhi::semantics {
 // Whole-attachment definedness. Draws alone do not prove complete coverage.

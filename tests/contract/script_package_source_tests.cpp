@@ -5,7 +5,7 @@
 #include "core/io/memory_file_backend.h"
 #include "core/io/mounted_file_backend.h"
 #include "core/runtime/async_runtime.h"
-#include "scriptvm/aot/aot_package.h"
+#include "script/aot/aot_package.h"
 #include "tests/fixtures/unified_io_fixture.h"
 
 #include <cassert>
@@ -13,7 +13,7 @@
 
 namespace {
 using namespace arp;
-using namespace scriptvm;
+using namespace script;
 using namespace core::io;
 constexpr std::uint64_t fileBytes = 65536;
 constexpr ScriptSourceBudget budget{2, fileBytes, 2 * fileBytes, 2 * fileBytes};

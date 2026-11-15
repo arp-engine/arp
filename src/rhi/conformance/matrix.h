@@ -1,8 +1,7 @@
 #pragma once
 
 #include "core/memory/cpu_allocator.h"
-#include "rhi/conformance/original_output.h"
-#include "rhi/semantics/fallback_plan.h"
+#include "rhi/frontend/device/fallback_planner.h"
 
 #include <cstdint>
 #include <functional>
@@ -208,13 +207,6 @@ public:
     explicit RhiConformanceRunner(RhiConformanceRunnerDesc desc);
 
     RhiConformanceRunnerReport run() const;
-
-    // The original output path accepts only the issuer-owned sealed source.
-    // Legacy runtime factories, flags and hashes are not consulted.
-    static OriginalConformanceAuditReport auditOriginal(const OriginalConformanceRun* run) noexcept
-    {
-        return OriginalConformanceAudit::inspect(run);
-    }
 
 private:
     RhiConformanceRunnerDesc desc_;

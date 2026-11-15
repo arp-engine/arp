@@ -76,6 +76,10 @@ class ARP_API AnimatorControllerRuntime {
 public:
     explicit AnimatorControllerRuntime(const AnimatorControllerAsset& asset);
 
+    // Prepared candidate/accepted pairs retain the exact same immutable asset.
+    // Copy only mutable values; parameter names and storage stay local.
+    bool copyStateFrom(const AnimatorControllerRuntime& source) noexcept;
+
     bool setBool(const std::pmr::string& name, bool value);
     bool setFloat(const std::pmr::string& name, float value);
     bool setInt(const std::pmr::string& name, int value);
@@ -99,7 +103,7 @@ public:
 
 private:
     const AnimatorControllerAsset& asset_;
-    std::pmr::vector<AnimatorParameterValue> parameters_;
+    std::pmr::vector<AnimatorParameterValue> parameters_{&arp::core::defaultCpuMemoryResource()};
     std::uint32_t currentState_ = 0;
     std::uint32_t nextState_ = UINT32_MAX;
     float stateTimeSeconds_ = 0.0f;

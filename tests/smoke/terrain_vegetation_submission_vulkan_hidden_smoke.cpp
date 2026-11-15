@@ -1,5 +1,6 @@
 #include "platform/render_system.h"
 #include "rhi/backends/vulkan/vulkan_device.h"
+#include "rhi/frontend/memory/memory_shutdown_drain.h"
 #include "tests/fixtures/renderdoc_capture.h"
 #include "tests/fixtures/terrain_vegetation_gpu_upload.h"
 #include "tests/fixtures/terrain_vegetation_submission.h"

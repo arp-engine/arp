@@ -22,7 +22,7 @@ void require(const char* id)
 
 void recorded(const CommandValidationResult& result)
 {
-    if (!result.success)
+    if (!result.ok())
         throw core::DiagnosticError("RG-ORIGINAL-PASS-RECORDING");
 }
 
@@ -91,25 +91,26 @@ void computeIntent(const Intent& intent, RenderContext& context)
         throw core::DiagnosticError("RG-ORIGINAL-COMPUTE-BEGIN");
     const auto& timing = intent.timing();
     if (timing)
-        recorded(pass->writeTimestamp(
+        recorded(pass.value()->writeTimestamp(
             *source<OriginalCommandQueryPoolSource>(*intent.sources, timing->sourceIndex)
                 .originalObject(),
             timing->beginQuery));
-    recorded(pass->setPipeline(
+    recorded(pass.value()->setPipeline(
         *source<OriginalCommandComputePipelineSource>(*intent.sources, intent.pipeline)
             .originalObject()));
-    recorded(pass->bindDescriptorSet(0u,
+    recorded(pass.value()->bindDescriptorSet(0u,
         *source<OriginalCommandDescriptorSetSource>(*intent.sources, intent.descriptors)
             .originalObject(),
         nullptr,
         0u));
-    recorded(pass->dispatch(intent.groups.width, intent.groups.height, intent.groups.depth));
+    recorded(
+        pass.value()->dispatch(intent.groups.width, intent.groups.height, intent.groups.depth));
     if (timing)
-        recorded(pass->writeTimestamp(
+        recorded(pass.value()->writeTimestamp(
             *source<OriginalCommandQueryPoolSource>(*intent.sources, timing->sourceIndex)
                 .originalObject(),
             timing->endQuery));
-    recorded(pass->end());
+    recorded(pass.value()->end());
 }
 
 void copyIntent(const Intent& intent, RenderContext& context)
@@ -117,8 +118,8 @@ void copyIntent(const Intent& intent, RenderContext& context)
     auto pass = context.commands().beginTransferPass({});
     if (!pass)
         throw core::DiagnosticError("RG-ORIGINAL-TRANSFER-BEGIN");
-    recorded(pass->copyTextureToBuffer(intent.copy));
-    recorded(pass->end());
+    recorded(pass.value()->copyTextureToBuffer(intent.copy));
+    recorded(pass.value()->end());
 }
 
 // Only this domain consumes the assembler. All admission, ownership and state
@@ -289,51 +290,27 @@ public:
     {
         empty(K::Finish);
         const char* id = nullptr;
-        auto usage = OriginalCommandUsage::prepareOriginal(sources_,
-            commands_.data(),
-            commands_.size(),
-            references_.data(),
-            references_.size(),
-            intentQuota,
-            id);
-        require(id);
-        auto arguments = CommandVariableArguments::prepareOriginal(arguments_.data(),
-            arguments_.size(),
-            {1u,
-                true,
-                static_cast<std::uint32_t>(commands_.size()),
-                0u,
-                0u,
-                0u,
-                b.maxCpuIntentBytes},
-            intentQuota,
-            id);
-        require(id);
-        auto scalars = OriginalCommandScalars::prepareOriginal(usage, arguments, intentQuota, id);
-        require(id);
-        auto inputBudget = b.inputs;
-        if (b.timing) {
-            inputBudget.queryPoints = QueryCommandPoints::prepareOriginal(arguments,
-                queryPoints_.data(),
-                queryPoints_.size(),
-                b.timing->points,
-                intentQuota,
-                id);
-            require(id);
-        }
-        auto inputs = OriginalCommandInputs::prepareOriginal(
-            scalars, descriptors_.data(), descriptors_.size(), inputBudget, intentQuota, id);
-        require(id);
-        auto states = OriginalCommandResourceStates::prepareOriginal(
-            inputs, device, b.states, stateQuota, id);
-        require(id);
-        CommandRecordingBudget recording{1u, true, commands_.size()};
-        for (const auto& command : commands_)
-            recording.limits.append(command.kind);
-        recording.limits.resourceReferences = references_.size();
-        recording.limits.descriptorElements = descriptorElements_;
-        auto program = OriginalCommandStreamProgram::prepareRecordingBoundOriginalTyped(
-            states, b.stream, recording, recordingQuota, id);
+        OriginalCommandStreamProgram::Preparation preparation;
+        preparation.commands = commands_;
+        preparation.references = references_;
+        preparation.arguments = arguments_;
+        preparation.descriptors = descriptors_;
+        preparation.queryPoints = queryPoints_;
+        preparation.argumentsBudget = {1u,
+            true,
+            static_cast<std::uint32_t>(commands_.size()),
+            0u,
+            0u,
+            0u,
+            b.maxCpuIntentBytes};
+        preparation.inputsBudget = b.inputs;
+        preparation.statesBudget = b.states;
+        preparation.streamBudget = b.stream;
+        preparation.descriptorElements = descriptorElements_;
+        if (b.timing)
+            preparation.queryBudget = b.timing->points;
+        auto program = OriginalCommandStreamProgram::prepareRecording(
+            device, sources_, preparation, intentQuota, stateQuota, recordingQuota, id);
         require(id);
         return program;
     }
@@ -593,11 +570,6 @@ const char* OriginalFrameGraphExecution::prepare(const OriginalFrameGraphBudget&
         auto encoder = extension->prepare(program, b.preparation, diagnostic_);
         if (!encoder)
             return diagnostic_.empty() ? "RG-ORIGINAL-ENCODER-PREPARATION" : diagnostic_.c_str();
-        auto completion = core::shareUnique(graph_.device_.createFence());
-        if (!completion) {
-            encoder.reset();
-            return "RG-ORIGINAL-COMPLETION-FENCE";
-        }
         graph_.executionTrace_.clear();
         graph_.passTrace_.clear();
         graph_.resourceTrace_.clear();
@@ -648,7 +620,6 @@ const char* OriginalFrameGraphExecution::prepare(const OriginalFrameGraphBudget&
         compiled_ = std::move(preparedGraph);
         program_ = std::move(program);
         encoder_ = std::move(encoder);
-        completion_ = std::move(completion);
         return nullptr;
     } catch (const IntentFailure& failure) {
         return failure.id;
@@ -666,7 +637,6 @@ const char* OriginalFrameGraphExecution::cancel() noexcept
     encoder_.reset();
     program_.reset();
     compiled_.reset();
-    completion_.reset();
     graphEpoch_ = {};
     for (auto& pass : graph_.passes_) {
         pass.originalRenderPass.reset();
@@ -678,14 +648,13 @@ const char* OriginalFrameGraphExecution::cancel() noexcept
 
 void OriginalFrameGraphExecution::execute()
 {
-    if (!encoder_ || !compiled_ || !program_ || !completion_ || executed_)
+    if (!encoder_ || !compiled_ || !program_ || executed_)
         throw core::DiagnosticError("RG-ORIGINAL-NOT-PREPARED");
     if (!graphEpoch_.isCurrent())
         throw core::DiagnosticError("RG-ORIGINAL-GRAPH-CHANGED");
     graph_.validateSubmissionObservers(*compiled_);
     executed_ = true;
-    FrameGraphExecutor(graph_).executeImpl(
-        *compiled_, std::move(encoder_), nullptr, nullptr, nullptr, std::move(completion_), true);
+    FrameGraphExecutor(graph_).executeImpl(*compiled_, std::move(encoder_), nullptr, nullptr, true);
     graph_.hasExecutedCompiledGraph_ = true;
     graph_.executedCompiledGraph_ = nullptr;
     graph_.reuseCompiledTrace_ = false;

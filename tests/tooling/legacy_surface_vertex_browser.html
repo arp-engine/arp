@@ -1,0 +1,115 @@
+<!doctype html><meta charset="utf-8"><title>Legacy surface vertex GPU contract</title>
+<script type="module">
+// Test-only native fixture. Uses published Slang shaders and the actual surface
+// locations/strides, including separate geometry, influence and instance streams.
+const results = [];
+async function run() {
+  const adapter = await navigator.gpu.requestAdapter();
+  if (!adapter) throw Error('GPU adapter unavailable');
+  const device = await adapter.requestDevice();
+  const errors = [];
+  device.addEventListener('uncapturederror', e => errors.push(e.error.message));
+  function buffer(data, usage) {
+    const value = device.createBuffer({size:data.byteLength, usage:usage|GPUBufferUsage.COPY_DST});
+    device.queue.writeBuffer(value,0,data);
+    return value;
+  }
+  const identity = [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1];
+  const rows = [1,0,0,0, 0,1,0,0, 0,0,1,0];
+  for (const name of ['skinned_layer_surface','terrain_layer_surface','instanced_layer_surface','vertex_colored_surface']) {
+    device.pushErrorScope('validation');
+    const terrain = name === 'terrain_layer_surface';
+    const instanced = name === 'instanced_layer_surface';
+    const colored = name === 'vertex_colored_surface';
+    const code = await (await fetch(name+'.wgsl')).text();
+    const shader = device.createShaderModule({code});
+    const info = await shader.getCompilationInfo();
+    if (info.messages.some(m=>m.type==='error')) throw Error(JSON.stringify(info.messages));
+    const vertices = [];
+    // Every vertex samples the green upper-right texel, layer one for terrain.
+    // Nonzero UV, normal and weight values detect input semantic permutations.
+    for (const p of [[-1,-1,0],[3,-1,0],[-1,3,0]]) {
+      vertices.push(...p,0,0,1,0.75,0.25);
+      if (terrain) vertices.push(1);
+      if (colored) vertices.push(1,1,1,1);
+    }
+    const attributes = [{shaderLocation:0,offset:0,format:'float32x3'},
+      {shaderLocation:1,offset:12,format:'float32x3'},
+      {shaderLocation:2,offset:24,format:'float32x2'}];
+    if (terrain) attributes.push({shaderLocation:5,offset:32,format:'float32'});
+    if (colored) attributes.push({shaderLocation:3,offset:32,format:'float32x4'});
+    const layouts = [{arrayStride:terrain?36:colored?48:32,attributes}];
+    const streams = [buffer(new Float32Array(vertices),GPUBufferUsage.VERTEX)];
+    if (!colored) {
+      layouts.push({arrayStride:32,attributes:[{shaderLocation:3,offset:0,format:'float32x4'},
+        {shaderLocation:4,offset:16,format:'float32x4'}]});
+      streams.push(buffer(new Float32Array([0,0,0,0,1,0,0,0, 0,0,0,0,1,0,0,0,
+        0,0,0,0,1,0,0,0]),GPUBufferUsage.VERTEX));
+    }
+    if (instanced) {
+      const attrs = Array.from({length:7},(_,i)=>({shaderLocation:5+i,offset:i*16,format:'float32x4'}));
+      attrs.push({shaderLocation:12,offset:112,format:'float32x2'});
+      layouts.push({arrayStride:120,stepMode:'instance',attributes:attrs});
+      streams.push(buffer(new Float32Array([...rows,...rows,1,1,1,1,0,1]),GPUBufferUsage.VERTEX));
+    }
+    const pipeline = await device.createRenderPipelineAsync({layout:'auto',
+      vertex:{module:shader,entryPoint:'vertexMain',buffers:layouts},
+      fragment:{module:shader,entryPoint:'fragmentMain',targets:[{format:'rgba8unorm'}]},
+      primitive:{topology:'triangle-list',frontFace:'ccw',cullMode:'none'},
+      multisample:{count:1,mask:0xffffffff,alphaToCoverageEnabled:false}});
+    const texture = device.createTexture({size:[2,2,terrain?2:1],format:'rgba8unorm',
+      usage:GPUTextureUsage.TEXTURE_BINDING|GPUTextureUsage.COPY_DST});
+    const texels = new Uint8Array([255,0,0,255, 0,255,0,255, 0,0,255,255, 255,0,255,255]);
+    for (let layer=0;layer<(terrain?2:1);++layer) device.queue.writeTexture(
+      {texture,origin:[0,0,layer]}, layer===0&&terrain?new Uint8Array(16):texels,
+      {bytesPerRow:8,rowsPerImage:2},[2,2,1]);
+    const sampler = device.createSampler({magFilter:'nearest',minFilter:'nearest',mipmapFilter:'nearest'});
+    const push = new Float32Array(colored?[...identity,-10,-10,10,10,0,0,1,1,1,1,1,1,0,0,0,1]
+      :[...identity,1,1,1,1,0,0,0,0,0,0,-1,0,1,1,1,1]);
+    const pushBuffer = buffer(push,GPUBufferUsage.UNIFORM);
+    const groups = [];
+    if (!colored) {
+      let skin;
+      if (instanced) skin = buffer(new Float32Array([...rows,...rows]),GPUBufferUsage.STORAGE);
+      else {
+        const palette = new Float32Array((256*64+48)/4);
+        palette.set(identity); palette.set([0,0,0,1,0,0,0,1],256*16);
+        new Uint32Array(palette.buffer)[256*16+8] = 1;
+        skin = buffer(palette,GPUBufferUsage.UNIFORM);
+      }
+      groups.push(device.createBindGroup({layout:pipeline.getBindGroupLayout(0),entries:[
+        {binding:0,resource:{buffer:skin}}]}));
+    }
+    groups.push(device.createBindGroup({layout:pipeline.getBindGroupLayout(colored?0:1),entries:[
+      {binding:0,resource:texture.createView({dimension:terrain?'2d-array':'2d'})},
+      {binding:1,resource:sampler}]}));
+    groups.push(device.createBindGroup({layout:pipeline.getBindGroupLayout(colored?1:2),entries:[
+      {binding:0,resource:{buffer:pushBuffer}}]}));
+    const target = device.createTexture({size:[32,32],format:'rgba8unorm',
+      usage:GPUTextureUsage.RENDER_ATTACHMENT|GPUTextureUsage.COPY_SRC});
+    const readback = device.createBuffer({size:256*32,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
+    const encoder = device.createCommandEncoder();
+    const pass = encoder.beginRenderPass({colorAttachments:[{view:target.createView(),loadOp:'clear',
+      storeOp:'store',clearValue:{r:0,g:0,b:0,a:1}}]});
+    pass.setPipeline(pipeline);
+    groups.forEach((group,i)=>pass.setBindGroup(i,group));
+    streams.forEach((stream,i)=>pass.setVertexBuffer(i,stream));
+    pass.draw(3,1,0,0); pass.end();
+    encoder.copyTextureToBuffer({texture:target},{buffer:readback,bytesPerRow:256},[32,32]);
+    device.queue.submit([encoder.finish()]);
+    await readback.mapAsync(GPUMapMode.READ);
+    const bytes = new Uint8Array(readback.getMappedRange());
+    const pixel = [...bytes.slice(16*256+16*4,16*256+16*4+4)];
+    readback.unmap();
+    const validation = await device.popErrorScope();
+    if (validation) throw Error(validation.message);
+    if (pixel.join(',') !== '0,255,0,255') throw Error(name+': wrong GPU pixel '+pixel);
+    results.push({module:name,pixel});
+  }
+  if (errors.length) throw Error(errors.join('\n'));
+  return {success:true,results};
+}
+let result;
+try { result = await run(); } catch (error) { result = {success:false,error:String(error.stack),results}; }
+await fetch('/result',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(result)});
+</script>

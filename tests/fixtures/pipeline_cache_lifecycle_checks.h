@@ -1,6 +1,6 @@
 #pragma once
 
-#include "rhi/frontend/pipeline_state_copy.h"
+#include "rhi/frontend/pipeline/pipeline_state_copy.h"
 #include "rhi/gpu_device.h"
 #include "tests/fixtures/generated_shader_package_fixture.h"
 
@@ -13,13 +13,13 @@ namespace arp::tests {
 inline void checkPipelineCacheLifecycle(rhi::GpuDevice& device, const rhi::RenderPipelineDesc& desc)
 {
     rhi::PipelineCache cache(device);
-    auto first = cache.acquireRenderPipelineLease(desc);
+    auto first = cache.acquireRenderPipelineLease(desc).takeValue();
     assert(first && first->validationReport().backend == device.backend());
-    auto layout = device.createPipelineLayout(desc.layout->desc());
+    auto layout = device.createPipelineLayout(desc.layout->desc()).takeValue();
     assert(layout);
     auto equivalent = rhi::RenderPipelineStateCopy::copy(desc);
     equivalent.layout = layout.get();
-    auto second = cache.acquireRenderPipelineLease(equivalent);
+    auto second = cache.acquireRenderPipelineLease(equivalent).takeValue();
     assert(second.get() == first.get());
     assert(cache.renderPipelineMissCount() == 1 && cache.renderPipelineHitCount() == 1);
 
@@ -28,7 +28,7 @@ inline void checkPipelineCacheLifecycle(rhi::GpuDevice& device, const rhi::Rende
     assert(rhi::stableShaderPackageHash(collision)
         == rhi::stableShaderPackageHash(*desc.shaderPackage));
     equivalent.shaderPackage = &collision;
-    auto distinct = cache.acquireRenderPipelineLease(equivalent);
+    auto distinct = cache.acquireRenderPipelineLease(equivalent).takeValue();
     assert(distinct && distinct.get() != first.get());
     collision.generatedReflectionHydrated = false;
     assert(!cache.acquireRenderPipelineLease(equivalent));
@@ -46,7 +46,7 @@ inline void checkPipelineCacheLifecycle(rhi::GpuDevice& device, const rhi::Rende
     assert(first->validationReport().success && distinct->validationReport().success);
 
     rhi::PipelineCache other(device);
-    auto separate = other.acquireRenderPipelineLease(desc);
+    auto separate = other.acquireRenderPipelineLease(desc).takeValue();
     assert(separate && separate.get() != first.get());
     assert(other.renderPipelineHitCount() == 0 && other.renderPipelineMissCount() == 1);
     separate.reset();
@@ -73,8 +73,10 @@ inline void checkPipelineCacheGeneratedFixture(rhi::GpuDevice& device, const cha
     // This fixture has no push constants, so the host Metal contract's lack
     // of executable native push upload cannot skip this lifecycle check.
     assert(package.reflection.pushConstantByteCount == 0);
-    auto layout = device.createPipelineLayout(
-        rhi::buildPipelineLayoutDescFromShaderReflection(package.reflection));
+    auto layout = device
+                      .createPipelineLayout(
+                          rhi::buildPipelineLayoutDescFromShaderReflection(package.reflection))
+                      .takeValue();
     assert(layout);
     rhi::RenderPipelineDesc desc;
     desc.layout = layout.get();

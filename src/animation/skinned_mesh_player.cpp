@@ -59,6 +59,24 @@ bool SkinnedMeshPlayer::valid() const
     return valid_;
 }
 
+bool SkinnedMeshPlayer::copyStateFrom(const SkinnedMeshPlayer& source)
+{
+    if (&asset_ != &source.asset_)
+        return false;
+    sampledPose_ = source.sampledPose_;
+    localPose_ = source.localPose_;
+    modelPose_ = source.modelPose_;
+    skinMatrices_ = source.skinMatrices_;
+    overrideJointIndices_ = source.overrideJointIndices_;
+    overrideRotations_ = source.overrideRotations_;
+    footIkScratch_ = source.footIkScratch_;
+    footIkRequest_ = source.footIkRequest_;
+    footIkEnabled_ = source.footIkEnabled_;
+    rootWorldPos_ = source.rootWorldPos_;
+    valid_ = source.valid_;
+    return true;
+}
+
 bool SkinnedMeshPlayer::update(const std::pmr::string& clipName, const float timeSeconds)
 {
     const auto* clip = findClip(clipName);
@@ -138,8 +156,7 @@ bool SkinnedMeshPlayer::finalizeFromLocalPose()
 
     // Build the initial model-space pose. This is the base for foot IK: the
     // solver reads ankle/hip/knee world positions from this pose.
-    modelPose_ = buildModelPose(asset_.skeleton, localPose_);
-    if (modelPose_.size() != jointCount) {
+    if (!buildModelPose(asset_.skeleton, localPose_, modelPose_)) {
         return false;
     }
 
@@ -163,15 +180,13 @@ bool SkinnedMeshPlayer::finalizeFromLocalPose()
                 localPose_[i] = footIkScratch_[i];
             }
             // Rebuild model pose with IK-corrected local pose.
-            modelPose_ = buildModelPose(asset_.skeleton, localPose_);
-            if (modelPose_.size() != jointCount) {
+            if (!buildModelPose(asset_.skeleton, localPose_, modelPose_)) {
                 return false;
             }
         }
     }
 
-    skinMatrices_ = buildSkinMatrices(asset_.skeleton, modelPose_);
-    if (skinMatrices_.size() != jointCount) {
+    if (!buildSkinMatrices(asset_.skeleton, modelPose_, skinMatrices_)) {
         return false;
     }
 

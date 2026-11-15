@@ -8,6 +8,7 @@
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -1309,12 +1310,12 @@ void collectProductionHotPathViolations(
         shaderAndPipelineSetupTokens,
         violations);
     const auto particleRendererSource =
-        root / "src" / "renderer" / "renderers" / "particle_renderer.h";
+        root / "src" / "renderer" / "particles" / "particle_renderer.cpp";
     const auto particleRendererText = readText(particleRendererSource);
     forbidTokensBetween(particleRendererSource,
         particleRendererText,
-        "bool sortBackToFront = true)",
-        "const rhi::RenderPipeline* graphicsPipeline() const",
+        "RendererResult ParticleRenderer::recordPass(",
+        "void ParticleRenderer::reset()",
         shaderAndPipelineSetupTokens,
         violations);
 
@@ -1689,14 +1690,16 @@ void collectSceneRuntimeRendererIntegrationGuardrailViolations(
     }
 
     const std::filesystem::path rendererBridgeFiles[] = {
-        root / "src" / "renderer" / "scene_runtime_frame.h",
-        root / "src" / "renderer" / "scene_runtime_frame.cpp",
+        root / "src" / "scene" / "presentation" / "scene_runtime_metadata.h",
+        root / "src" / "scene" / "presentation" / "scene_runtime_metadata.cpp",
+        root / "src" / "renderer" / "scene_runtime_frame_report.h",
         root / "src" / "renderer" / "scene_runtime_frame_rhi_planner.h",
         root / "src" / "renderer" / "scene_runtime_frame_rhi_planner.cpp",
         root / "src" / "renderer" / "pipeline" / "scene_runtime_pipeline_payload.h",
         root / "src" / "renderer" / "pipeline" / "scene_runtime_pipeline_payload.cpp",
-        root / "src" / "renderer" / "pipeline" / "scene_runtime_render_pipeline.h",
-        root / "src" / "renderer" / "pipeline" / "scene_runtime_render_pipeline.cpp",
+        root / "src" / "renderer" / "pipeline" / "scene_runtime_semantics.h",
+        root / "src" / "renderer" / "frame" / "render_frame_director.h",
+        root / "src" / "renderer" / "frame" / "render_frame_director.cpp",
         root / "src" / "renderer" / "pipeline" / "scene_runtime_pipeline_rhi_parity.h",
         root / "src" / "renderer" / "pipeline" / "scene_runtime_pipeline_rhi_parity.cpp",
     };
@@ -2054,10 +2057,19 @@ void printViolations(
 
 } // namespace
 
-int main()
+int main(int argc, char** argv)
 {
     const auto root = findProjectRoot();
     std::pmr::vector<Violation> violations;
+    if (argc == 2 && std::string_view(argv[1]) == "--scene-runtime-planning") {
+        collectSceneRuntimeRendererIntegrationGuardrailViolations(root, violations);
+        printViolations(root, violations);
+        return violations.empty() ? 0 : 1;
+    }
+    if (argc != 1) {
+        std::cerr << "Unknown architecture boundary scope\n";
+        return 2;
+    }
     LegacyRhiRemovalBoundaryScanner(root).collect(violations);
     collectAssetsBoundaryViolations(root, violations);
     collectResourceBoundaryViolations(root, violations);

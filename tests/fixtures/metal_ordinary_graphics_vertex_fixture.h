@@ -48,16 +48,18 @@ public:
         second[2].color = {0, 0, 1, 1};
         for (std::size_t i = 0; i < buffers.size(); ++i) {
             const auto bytes = i ? sizeof(instances) : sizeof(vertices);
-            buffers[i] = core::shareUnique(f.device->createBuffer({"PreparedVertex",
-                bytes,
-                ResourceUsage::VertexBuffer,
-                MemoryUsage::CpuToGpu,
-                ResourceState::ShaderRead}));
+            buffers[i] = core::shareUnique(f.device
+                    ->createBuffer({"PreparedVertex",
+                        bytes,
+                        ResourceUsage::VertexBuffer,
+                        MemoryUsage::CpuToGpu,
+                        ResourceState::ShaderRead})
+                    .takeValue());
             assert(buffers[i]);
             const void* data = i == 0 ? static_cast<const void*>(vertices.data())
                 : i == 1              ? instances.data()
                                       : second.data();
-            assert(f.device->writeBuffer(*buffers[i], data, bytes).success);
+            assert(f.device->writeBuffer(*buffers[i], data, bytes).ok());
             prepared[i] =
                 prepare(*buffers[i], i ? 8u : 3u, i ? sizeof(Instance) : sizeof(vertices[0]));
         }

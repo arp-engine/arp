@@ -1,7 +1,7 @@
 #pragma once
 #include "rhi/backends/webgpu/webgpu_backend_objects.h"
 #include "rhi/backends/webgpu/webgpu_native_buffer_map_receipt.h"
-#include "rhi/frontend/transfer_validation.h"
+#include "rhi/semantics/transfer_validation.h"
 #include "webgpu_async_wait_fixture.h"
 
 #include <array>

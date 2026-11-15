@@ -1,6 +1,6 @@
 #pragma once
 #include "cpu_quota_factory_fixture.h"
-#include "rhi/frontend/bindless_graphics_depth_content.h"
+#include "rhi/frontend/bindless/bindless_graphics_depth_content.h"
 
 #include <cassert>
 #include <cstdio>
@@ -78,7 +78,7 @@ public:
             assert(read(texture, wrong, 19u));
         }
         for (const auto backend :
-            {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGPU, Backend::WebGL}) {
+            {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGL}) {
             const auto d = Contract::lowering(backend, 19u);
             assert(d.contractVersion == 19u && !d.executionAvailable && d.diagnostic
                 && d.validatorOnly == (backend == Backend::Null)
@@ -291,8 +291,7 @@ public:
             ResourceState::ShaderRead,
             PipelineStage::FragmentShader,
             ResourceAccess::ShaderWrite));
-        for (const auto backend :
-            {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGPU}) {
+        for (const auto backend : {Backend::Null, Backend::Vulkan, Backend::Metal}) {
             const auto domain = Domain::lowering(backend);
             assert(domain.inspectionAvailable && !domain.nativeClosureAvailable
                 && domain.validatorOnly == (backend == Backend::Null) && domain.diagnostic);

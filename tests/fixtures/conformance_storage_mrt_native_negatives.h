@@ -1,351 +1,329 @@
 #pragma once
 
-#include "conformance_native_frame_lease.h"
-#include "core/diagnostics/diagnostic_error.h"
-#include "renderer/render_graph/conformance_storage_mrt_recorder.h"
-#include "rhi/frontend/command_encoder_base.h"
-#include "rhi/gpu_device.h"
+#include "rhi/frontend/pipeline/pipeline_state_copy.h"
+#include "tests/fixtures/conformance_clear_fixture.h"
+#include "tests/fixtures/conformance_graph_recorder.h"
 
 #include <cassert>
 #include <cstdio>
-#include <cstring>
+
+#if defined(__EMSCRIPTEN__)
+#include "rhi/backends/webgpu/webgpu_backend_objects.h"
+#include "rhi/backends/webgpu/webgpu_native_payloads.h"
+#include "rhi/frontend/model/command_indirect_commands.h"
+#endif
 
 namespace arp::tests {
 class ConformanceStorageMrtNativeNegatives final {
 public:
+    static rhi::CommandEncoderDesc profile(const rhi::GpuDevice& device)
+    {
+        rhi::CommandEncoderDesc desc{"ConformanceStorageMrt.Production"};
+        if (device.backend() == rhi::Backend::WebGPU)
+            desc.prototypeBatch = rhi::PrototypeCommandBatchBudget{
+                3u, true, 64u, 4u * 1024u * 1024u, 4u * 1024u * 1024u, 5000000000u};
+        if (!desc.prototypeBatch) {
+            // Input buffer, three textures, two views, two pipelines and two encodings.
+            desc.maxResourceOwners = 1u + 3u + 2u + 2u + 2u;
+        }
+        return desc;
+    }
+
     static void verify(rhi::GpuDevice& device,
         rhi::Swapchain& surface,
-        core::StringView yaml,
+        const rhi::ConformanceStorageMrtWorkload& workload,
         const rhi::RenderPipelineDesc& graphicsState,
         const rhi::ComputePipelineDesc& computeState,
-        const std::shared_ptr<const shader::GraphicsShaderModuleArtifact>& graphics,
-        const std::shared_ptr<const shader::SingleEntryShaderArtifact>& computeArtifact,
-        rhi::ConformanceSampledArtifactBudget artifacts = {},
         void (*advance)() = nullptr,
         void (*beforeDeadline)() = nullptr,
         void (*acceptedTimeout)() = nullptr,
         bool timeoutOnly = false)
     {
         using namespace rhi;
-        const auto parsed =
-            ConformanceStorageMrtWorkload::parse(yaml, {16384, 4096, 3}, diagnostic_);
-        assert(parsed && !diagnostic_);
-        const auto frame = parsed->frames()[0];
-        auto sharedAcquired = advance ? AcquiredFrame{} : surface.acquireNextFrame();
-        assert(advance || sharedAcquired.success);
-        auto sharedTarget =
-            advance ? AcquiredSwapchainImage{} : surface.acquiredImage(sharedAcquired);
-        assert(advance || (sharedTarget.success && sharedTarget.texture));
-        for (int fault = 0; fault < 30; ++fault) {
-            if (timeoutOnly && fault != 29)
+        const auto& frame = workload.frames()[0];
+        const ConformanceClearFrame clear{frame.extent, {0u, 0u, 0u, 255u}};
+        if (!timeoutOnly) {
+            auto missing = ComputePipelineStateCopy::copy(computeState);
+            missing.shaderPackage = nullptr;
+            assert(!device.createComputePipeline(missing));
+            auto missingGraphics = RenderPipelineStateCopy::copy(graphicsState);
+            missingGraphics.shaderPackage = nullptr;
+            assert(!device.createRenderPipeline(missingGraphics));
+            if (device.backend() == Backend::WebGPU) {
+                auto denied = profile(device);
+                denied.prototypeBatch->optIn = false;
+                assert(!device.createCommandEncoder(denied));
+                denied = profile(device);
+                denied.prototypeBatch->maxRetainedGpuBytes = 0u;
+                assert(!device.createCommandEncoder(denied));
+            }
+        }
+        for (const int fault : {0, 1, 2, 3, 5, 6, 7, 8, 9, 4}) {
+            if (timeoutOnly && fault != 4)
                 continue;
-            ConformanceNativeFrameLease lease;
-            lease.advance = advance;
-            if (!advance && fault == 29) {
-                sharedTarget.texture.reset();
-                sharedAcquired = surface.acquireNextFrame();
-                assert(sharedAcquired.success);
-                sharedTarget = surface.acquiredImage(sharedAcquired);
-                assert(sharedTarget.success && sharedTarget.texture);
-            }
-            const auto& acquired = advance ? lease.acquired : sharedAcquired;
-            auto& target = advance ? lease.target : sharedTarget;
-            const char* id = nullptr;
-            core::pmr::String authored(yaml.data(), yaml.size(), &core::defaultCpuMemoryResource());
-            if (fault == 28) {
-                const auto at = authored.find("expectedColor1: [143");
-                assert(at != core::pmr::String::npos);
-                authored.replace(at, std::strlen("expectedColor1: [143"), "expectedColor1: [142");
-            }
-            auto workload = ConformanceStorageMrtWorkload::parse(authored, {16384, 4096, 3}, id);
-            constexpr std::uint64_t metadata = 4 * 1024 * 1024;
-            auto quota = core::makeShared<core::CpuMemoryQuota>(fault == 3 ? 1 : metadata);
-            ConformanceStorageMrtExecutionRequest request{
-                {{1, 3, true, 196608, quota->limitBytes()}, 1048576, 5000000000}, 1048576, 1048576};
-            request.artifacts = artifacts;
-            lease.quota = quota;
-            if (fault == 0)
-                request.maxNativeInputBufferBytes = 0;
-            if (fault == 1)
-                request.maxNativeTextureBytes = 0;
-            if (fault == 2)
-                request.execution.maxNativeReadbackBytes = 1;
-            if (fault == 8)
-                request.maxNativeTextureBytes = 1;
-            if (fault == 9)
-                request.maxNativeInputBufferBytes = 1;
-            if (fault == 29)
-                request.execution.completionTimeoutNanoseconds = 1;
-            const auto before = device.queue().submitCount();
-            auto execution = device.createConformanceStorageMrtExecution(
-                std::move(workload), request, quota, id);
-            if (fault < 4) {
-                assert(!execution && id && device.queue().submitCount() == before);
-                std::fprintf(
-                    stderr, "[storage-negative-%d] request/allocation rejected: %s\n", fault, id);
+            if (fault == 4 && !beforeDeadline)
                 continue;
-            }
-            assert(execution && !id);
-            auto definition = RenderPipelineStateCopy::copy(graphicsState);
-            if (fault == 6)
-                definition.colorTargets[1].blendEnabled = true;
-            auto pipeline =
-                execution->preparePipeline(definition, fault == 4 ? nullptr : graphics, id);
-            if (fault == 4 || fault == 6) {
-                assert(!pipeline && id && device.queue().submitCount() == before);
-                std::fprintf(
-                    stderr, "[storage-negative-%d] original graphics rejected: %s\n", fault, id);
-                continue;
-            }
-            assert(pipeline && !id);
-            auto computeDefinition = ComputePipelineStateCopy::copy(computeState);
-            if (fault == 7)
-                computeDefinition.label = "foreign definition";
-            auto compute = execution->prepareComputePipeline(
-                computeDefinition, fault == 5 ? nullptr : computeArtifact, id);
-            if (fault == 5 || fault == 7) {
-                assert(!compute && id && device.queue().submitCount() == before);
-                std::fprintf(
-                    stderr, "[storage-negative-%d] original compute rejected: %s\n", fault, id);
-                continue;
-            }
-            assert(compute && !id);
-            auto input = execution->prepareStorageInput(0, id);
-            if (fault == 9) {
-                assert(!input && id && device.queue().submitCount() == before);
-                continue;
-            }
-            assert(input && !id);
-            auto color1 = execution->prepareStorageTexture(ConformanceOutputRole::Color1, 0, id);
-            if (fault == 8) {
-                assert(!color1 && id && device.queue().submitCount() == before);
-                continue;
-            }
-            auto storage = execution->prepareStorageTexture(ConformanceOutputRole::Storage, 0, id);
-            assert(color1 && storage && !id);
-            if (fault == 10) {
-                input = core::shareUnique(device.createBuffer(input->desc()));
-                assert(input
-                    && device.writeBuffer(*input, frame.values.data(), sizeof(frame.values))
-                        .success);
-                input->sealWrites();
-            }
-            core::UniquePtr<OriginalConformanceStorageMrtExecution> foreign;
-            if (advance && (fault == 11 || fault == 12)) {
-                auto foreignSource =
-                    ConformanceStorageMrtWorkload::parse(yaml, {16384, 4096, 3}, id);
-                foreign = device.createConformanceStorageMrtExecution(
-                    std::move(foreignSource), request, quota, id);
-                assert(foreign && !id);
-                if (fault == 11)
-                    compute = foreign->prepareComputePipeline(computeState, computeArtifact, id);
-                else
-                    pipeline = foreign->preparePipeline(graphicsState, graphics, id);
-            } else {
-                if (fault == 11)
-                    compute = core::shareUnique(device.createComputePipeline(computeState));
-                if (fault == 12)
-                    pipeline = core::shareUnique(device.createRenderPipeline(graphicsState));
-            }
-            if (fault == 13)
-                storage = core::shareUnique(device.createTexture(storage->desc()));
-            if (fault == 19)
-                color1 = core::shareUnique(device.createTexture(color1->desc()));
-            assert(input && compute && pipeline && color1 && storage);
+            auto pipeline = device.createRenderPipeline(graphicsState).takeValue();
+            auto compute = device.createComputePipeline(computeState).takeValue();
+            auto input = device
+                             .createBuffer({"StorageMrt.Input",
+                                 sizeof(frame.values),
+                                 ResourceUsage::StorageBuffer | ResourceUsage::CopyDst,
+                                 MemoryUsage::CpuToGpu,
+                                 ResourceState::ShaderRead})
+                             .takeValue();
+            device.writeBuffer(*input, frame.values.data(), sizeof(frame.values)).requireSuccess();
+            auto color1 = device
+                              .createTexture({"StorageMrt.Color1",
+                                  {frame.extent.width, frame.extent.height, 1u},
+                                  TextureFormat::Rgba8Unorm,
+                                  TextureUsage::RenderAttachment,
+                                  MemoryUsage::GpuOnly,
+                                  ResourceState::Undefined})
+                              .takeValue();
+            auto storage = device
+                               .createTexture({"StorageMrt.Storage",
+                                   {frame.extent.width, frame.extent.height, 1u},
+                                   TextureFormat::Rgba16Float,
+                                   TextureUsage::Storage | TextureUsage::Sampled,
+                                   MemoryUsage::GpuOnly,
+                                   ResourceState::Undefined})
+                               .takeValue();
             TextureViewDesc view;
             view.format = TextureFormat::Rgba16Float;
-            view.aspect = TextureAspect::Color;
             view.usage = TextureUsage::Storage;
-            auto writeView = device.createTextureView(*storage, view);
+            auto writeView = device.createTextureView(*storage, view).takeValue();
             view.usage = TextureUsage::Sampled;
-            auto readView = device.createTextureView(*storage, view);
-            auto arena = device.createDescriptorArena({"Storage negative", 2, 4});
-            assert(writeView && readView && arena);
+            auto sampledView = device.createTextureView(*storage, view).takeValue();
+            auto arena =
+                device.createDescriptorArena({"StorageMrt.Descriptors", 2u, 4u}).takeValue();
             DescriptorSetDesc set;
-            set.layout = compute->layout()->desc().descriptorLayouts[0];
-            auto fillSet = arena->allocateDescriptorSet(set);
-            set.layout = pipeline->layout()->desc().descriptorLayouts[0];
-            auto drawSet = arena->allocateDescriptorSet(set);
-            assert(fillSet && drawSet);
-            for (auto* descriptor : {fillSet.get(), drawSet.get()})
-                assert(descriptor
-                        ->write({0,
-                            DescriptorType::ReadOnlyStorageBuffer,
-                            input->id(),
-                            DescriptorResourceKind::Buffer})
-                        .success);
-            assert(fillSet
-                       ->write({1,
-                           DescriptorType::StorageTexture,
-                           (fault == 17 ? readView : writeView)->id(),
-                           DescriptorResourceKind::TextureView})
-                       .success
-                == (fault != 17));
-            if (fault == 17) {
-                assert(device.queue().submitCount() == before);
-                std::fprintf(stderr,
-                    "[storage-negative-17] wrong storage view usage rejected at descriptor write\n");
-                continue;
-            }
-            const auto sampledWrite = drawSet->write({1,
-                DescriptorType::SampledTexture,
-                (fault == 18 ? writeView : readView)->id(),
+            set.layout = computeState.layout->desc().descriptorLayouts[0];
+            auto computeSet = arena->allocateDescriptorSet(set).takeValue();
+            assert(computeSet
+                    ->write({0u,
+                        DescriptorType::ReadOnlyStorageBuffer,
+                        input->id(),
+                        DescriptorResourceKind::Buffer})
+                    .success);
+            const auto storageWrite = computeSet->write({1u,
+                DescriptorType::StorageTexture,
+                (fault == 5 ? sampledView : writeView)->id(),
                 DescriptorResourceKind::TextureView});
-            if (fault == 18) {
-                assert(!sampledWrite.success && device.queue().submitCount() == before);
-                std::fprintf(stderr,
-                    "[storage-negative-18] wrong sampled view usage rejected at descriptor write\n");
+            assert(storageWrite.success == (fault != 5));
+            if (fault == 5)
+                continue;
+            set.layout = graphicsState.layout->desc().descriptorLayouts[0];
+            auto graphicsSet = arena->allocateDescriptorSet(set).takeValue();
+            assert(graphicsSet
+                    ->write({0u,
+                        DescriptorType::ReadOnlyStorageBuffer,
+                        input->id(),
+                        DescriptorResourceKind::Buffer})
+                    .success);
+            const auto sampledWrite = graphicsSet->write({1u,
+                DescriptorType::SampledTexture,
+                (fault == 6 ? writeView : sampledView)->id(),
+                DescriptorResourceKind::TextureView});
+            assert(sampledWrite.success == (fault != 6));
+            if (fault == 6)
+                continue;
+            if (fault == 2) {
+                assert(!graphicsSet
+                        ->write({1u,
+                            DescriptorType::SampledTexture,
+                            {UINT64_MAX},
+                            DescriptorResourceKind::TextureView})
+                        .success);
                 continue;
             }
-            assert(sampledWrite.success);
-            // Canvas textures expire at the next browser rendering update.
-            // Finish every cold asynchronous creation before acquiring it.
             if (advance)
-                lease.acquire(surface);
-            auto encoder = execution->prepare({}, *target.texture, id);
-            assert(encoder && !id);
-            if (fault == 24)
-                execution.reset();
-            bool rejected = false;
-            try {
-                auto fillBarrier = makeInferredResourceBarrier(storage->id(),
-                    defaultTextureSubresourceRange(storage->desc()),
-                    fault == 26 ? ResourceState::ShaderRead : ResourceState::Undefined,
-                    ResourceState::ShaderWrite);
-                core::requireSuccessfulResult(
-                    encoder->transition(*storage, fillBarrier), "STORAGE-NEGATIVE-FILL-BARRIER");
-                auto fill = encoder->beginComputePass({"Storage negative fill"});
-                if (!fill)
-                    throw core::DiagnosticError("STORAGE-NEGATIVE-COMPUTE-BEGIN");
-                core::requireSuccessfulResult(
-                    fill->setPipeline(*compute), "STORAGE-NEGATIVE-COMPUTE-PIPELINE");
-                core::requireSuccessfulResult(
-                    fill->bindDescriptorSet(0, *fillSet), "STORAGE-NEGATIVE-COMPUTE-DESCRIPTOR");
-                if (fault == 25) {
-                    const std::uint32_t push = 1;
-                    core::requireSuccessfulResult(
-                        fill->pushConstants(ShaderStage::Compute, 0, sizeof(push), &push),
-                        "STORAGE-NEGATIVE-PUSH");
-                }
-                core::requireSuccessfulResult(
-                    fill->dispatch(
-                        frame.extent.width - (fault == 14 ? 1 : 0), frame.extent.height, 1),
-                    "STORAGE-NEGATIVE-DISPATCH");
-                if (fault == 20)
-                    core::requireSuccessfulResult(
-                        fill->dispatch(frame.extent.width, frame.extent.height, 1),
-                        "STORAGE-NEGATIVE-DUPLICATE-DISPATCH");
-                if (fault != 15)
-                    core::requireSuccessfulResult(fill->end(), "STORAGE-NEGATIVE-COMPUTE-END");
-                if (fault == 22) {
-                    auto extra = encoder->beginComputePass({});
-                    assert(!extra);
-                    rejected = true;
-                }
-                auto publish = makeInferredResourceBarrier(storage->id(),
-                    defaultTextureSubresourceRange(storage->desc()),
-                    ResourceState::ShaderWrite,
-                    ResourceState::ShaderRead);
-                publish.destinationStages =
-                    fault == 16 ? PipelineStage::VertexShader : PipelineStage::FragmentShader;
-                core::requireSuccessfulResult(
-                    encoder->transition(*storage, publish), "STORAGE-NEGATIVE-PUBLISH");
-                core::requireSuccessfulResult(
-                    encoder->transition(
-                        *color1, ResourceState::Undefined, ResourceState::ColorAttachment),
-                    "STORAGE-NEGATIVE-COLOR1");
-                core::requireSuccessfulResult(
-                    encoder->transition(
-                        *target.texture, target.texture->state(), ResourceState::ColorAttachment),
-                    "STORAGE-NEGATIVE-CANVAS");
-                RenderPassDesc pass;
-                for (const auto* texture : {target.texture.get(), color1.get()}) {
-                    RenderPassColorAttachmentDesc color;
-                    color.target = texture->id();
-                    color.format = texture->desc().format;
-                    color.loadOp = LoadOp::Clear;
-                    color.storeOp = StoreOp::Store;
-                    color.clearColor = {0, 0, 0, 1};
-                    pass.colorAttachments.push_back(color);
-                }
-                auto draw = encoder->beginRenderPass(pass);
-                if (!draw)
-                    throw core::DiagnosticError("STORAGE-NEGATIVE-DRAW-BEGIN");
-                core::requireSuccessfulResult(
-                    draw->setPipeline(*pipeline), "STORAGE-NEGATIVE-GRAPHICS-PIPELINE");
-                core::requireSuccessfulResult(
-                    draw->setViewport(
-                        {0, 0, float(frame.extent.width), float(frame.extent.height), 0, 1}),
-                    "STORAGE-NEGATIVE-VIEWPORT");
-                core::requireSuccessfulResult(
-                    draw->setScissor({0, 0, frame.extent.width, frame.extent.height}),
-                    "STORAGE-NEGATIVE-SCISSOR");
-                core::requireSuccessfulResult(
-                    draw->bindDescriptorSet(0, *drawSet), "STORAGE-NEGATIVE-GRAPHICS-DESCRIPTORS");
-                core::requireSuccessfulResult(
-                    draw->draw(fault == 21 ? 2 : 3, 1, 0, 0), "STORAGE-NEGATIVE-DRAW");
-                core::requireSuccessfulResult(draw->end(), "STORAGE-NEGATIVE-DRAW-END");
-                if (fault != 27)
-                    core::requireSuccessfulResult(encoder->transition(*target.texture,
-                                                      ResourceState::ColorAttachment,
-                                                      ResourceState::Present),
-                        "STORAGE-NEGATIVE-PRESENT");
-            } catch (const core::DiagnosticError& error) {
-                rejected = true;
-                std::fprintf(stderr, "[storage-negative-%d] %s\n", fault, error.what());
+                advance();
+            const auto acquired = surface.acquireNextFrame();
+            auto target = surface.acquiredImage(acquired);
+            assert(target.success && target.texture);
+            auto desc = profile(device);
+            if (fault == 4) {
+                desc.prototypeBatch->timeoutNanoseconds = 1u;
+                beforeDeadline();
             }
-            auto command = encoder->finish();
-            if (command && execution) {
-                if (fault == 29 && beforeDeadline)
-                    beforeDeadline();
-                const auto result = fault == 23 ? device.queue().submit(*command)
-                                                : execution->submit(*command, nullptr);
-                if (fault >= 28) {
-                    assert(!result.success && result.hasAcceptedWork()
-                        && (advance || device.queue().submitCount() == before + 1));
-                    if (advance) {
-                        assert(result.diagnostics
-                            == (fault == 28 ? "RHI-CONFORMANCE-STORAGE-MRT-OUTPUT-MISMATCH"
-                                            : "RHI-CONFORMANCE-CLEAR-NATIVE-DEADLINE"));
-                        std::printf("storageAcceptedFault%d success=%d accepted=%d diagnostic=%s\n",
-                            fault,
-                            result.success,
-                            result.hasAcceptedWork(),
-                            result.diagnostics.c_str());
-                        if (fault == 29)
-                            assert(!surface.discardFrame(acquired).success);
-                        command.reset();
-                        encoder.reset();
-                        execution.reset();
-                        assert(quota->liveBytes());
-                        if (fault == 29 && acceptedTimeout)
-                            acceptedTimeout();
-                        continue;
-                    }
-                    device.waitIdle();
-                    assert(surface.present(acquired).success);
-                    assert(execution->finalizePresented());
-                    assert(!OriginalConformanceAudit::inspect(execution->run())
-                            .originalOutputValidated);
-                    std::fprintf(stderr,
-                        "[storage-negative-%d] actual accepted GPU work retained; audit rejected: %s\n",
-                        fault,
-                        result.diagnostics.c_str());
-                    continue;
-                }
-                assert(!result.success && !result.hasAcceptedWork());
-                rejected = true;
+            auto encoder = device.createCommandEncoder(desc).takeValue();
+            const auto before = device.queue().submitCount();
+            if (fault == 8) {
+                const auto count = encoder->recordedCommandCount();
+                assert(!encoder->transition(
+                    *storage, ResourceState::ShaderRead, ResourceState::ShaderWrite));
+                assert(storage->state() == ResourceState::Undefined
+                    && encoder->recordedCommandCount() == count
+                    && device.queue().submitCount() == before);
+                encoder.reset();
+                ConformanceClearFixture::completeAcquiredFrame(
+                    device, surface, acquired, *target.texture, clear, profile(device));
+                continue;
             }
-            assert(rejected || fault == 27);
-            assert(device.queue().submitCount() == before);
-            if (execution)
-                assert(
-                    !OriginalConformanceAudit::inspect(execution->run()).originalOutputValidated);
-            std::fprintf(stderr, "[storage-negative-%d] rejected before queue acceptance\n", fault);
+            encoder->transition(*storage, ResourceState::Undefined, ResourceState::ShaderWrite)
+                .status()
+                .requireSuccess();
+            auto dispatch = encoder->beginComputePass({"StorageMrt.Fill"}).takeValue();
+            dispatch->setPipeline(*compute).status().requireSuccess();
+            dispatch->bindDescriptorSet(0u, *computeSet).status().requireSuccess();
+            if (fault == 7) {
+                const std::uint32_t extraPush = 1u;
+                const auto count = encoder->recordedCommandCount();
+                assert(!dispatch->pushConstants(
+                    ShaderStage::Compute, 0u, sizeof(extraPush), &extraPush));
+                assert(encoder->recordedCommandCount() == count
+                    && device.queue().submitCount() == before);
+                dispatch.reset();
+                encoder.reset();
+                ConformanceClearFixture::completeAcquiredFrame(
+                    device, surface, acquired, *target.texture, clear, profile(device));
+                continue;
+            }
+            if (fault == 1) {
+                const auto count = encoder->recordedCommandCount();
+                assert(!encoder->beginComputePass({"StorageMrt.Nested"}));
+                assert(!encoder->transition(
+                    *input, ResourceState::ShaderRead, ResourceState::CopyDst));
+                assert(!encoder->transition(
+                    *storage, ResourceState::ShaderWrite, ResourceState::ShaderRead));
+                assert(!encoder->memoryBarrier(*input,
+                    {input->id(),
+                        PipelineStage::ComputeShader,
+                        PipelineStage::ComputeShader,
+                        ResourceAccess::ShaderRead,
+                        ResourceAccess::ShaderRead}));
+                assert(!encoder->memoryBarrier(*storage,
+                    {storage->id(),
+                        PipelineStage::ComputeShader,
+                        PipelineStage::ComputeShader,
+                        ResourceAccess::ShaderWrite,
+                        ResourceAccess::ShaderRead}));
+                assert(!encoder->finish());
+                assert(encoder->recordedCommandCount() == count
+                    && input->state() == ResourceState::ShaderRead
+                    && storage->state() == ResourceState::ShaderWrite);
+                dispatch.reset();
+                encoder.reset();
+                assert(device.queue().submitCount() == before);
+                ConformanceClearFixture::completeAcquiredFrame(
+                    device, surface, acquired, *target.texture, clear, profile(device));
+                continue;
+            }
+            dispatch->dispatch(frame.extent.width, frame.extent.height, 1u)
+                .status()
+                .requireSuccess();
+            dispatch->end().status().requireSuccess();
+            if (fault == 3) {
+                assert(!dispatch->end());
+                dispatch.reset();
+                encoder.reset();
+                assert(device.queue().submitCount() == before);
+                ConformanceClearFixture::completeAcquiredFrame(
+                    device, surface, acquired, *target.texture, clear, profile(device));
+                continue;
+            }
+            if (fault == 9) {
+                // Two explicit transitions order repeated writes across passes.
+                // Legal extra dispatches are not a certification-count error.
+                encoder->transition(*storage, ResourceState::ShaderWrite, ResourceState::ShaderRead)
+                    .status()
+                    .requireSuccess();
+                encoder->transition(*storage, ResourceState::ShaderRead, ResourceState::ShaderWrite)
+                    .status()
+                    .requireSuccess();
+                auto repeat = encoder->beginComputePass({"StorageMrt.RepeatFill"}).takeValue();
+                repeat->setPipeline(*compute).status().requireSuccess();
+                repeat->bindDescriptorSet(0u, *computeSet).status().requireSuccess();
+                repeat->dispatch(frame.extent.width, frame.extent.height, 1u)
+                    .status()
+                    .requireSuccess();
+                repeat->end().status().requireSuccess();
+            }
+            encoder->transition(*storage, ResourceState::ShaderWrite, ResourceState::ShaderRead)
+                .status()
+                .requireSuccess();
+            encoder
+                ->transition(
+                    *target.texture, target.texture->state(), ResourceState::ColorAttachment)
+                .status()
+                .requireSuccess();
+            encoder->transition(*color1, ResourceState::Undefined, ResourceState::ColorAttachment)
+                .status()
+                .requireSuccess();
+            auto passDesc = ConformanceClearFixture::passDescription(*target.texture, clear);
+            auto second = passDesc.colorAttachments[0];
+            second.target = color1->id();
+            second.format = TextureFormat::Rgba8Unorm;
+            passDesc.colorAttachments.push_back(second);
+            auto render = encoder->beginRenderPass(passDesc).takeValue();
+            render->setPipeline(*pipeline).status().requireSuccess();
+            render->setViewport({0, 0, float(frame.extent.width), float(frame.extent.height), 0, 1})
+                .status()
+                .requireSuccess();
+            render->setScissor({0, 0, frame.extent.width, frame.extent.height})
+                .status()
+                .requireSuccess();
+            render->bindDescriptorSet(0u, *graphicsSet).status().requireSuccess();
+            render->draw(3u, 1u, 0u, 0u).status().requireSuccess();
+            render->end().status().requireSuccess();
+            encoder
+                ->transition(
+                    *target.texture, ResourceState::ColorAttachment, ResourceState::Present)
+                .status()
+                .requireSuccess();
+            auto command = encoder->finish().takeValue();
+#if defined(__EMSCRIPTEN__)
+            std::weak_ptr<rhi_webgpu::WebGpuNativeCommandPayload> native =
+                rhi_webgpu::webGpuNativePayloadFor(*command);
+            std::weak_ptr<rhi_webgpu::WebGpuNativeBufferPayload> nativeInput =
+                rhi_webgpu::webGpuNativePayloadFor(*input);
+#endif
+            const auto submitted = device.queue().submit(*command);
+            assert(submitted.accepted() && submitted.completion()
+                && device.queue().submitCount() == before + 1u);
+            if (fault == 4) {
+                assert(!submitted.ok() && submitted.diagnostics == "RHI-PROTOTYPE-BATCH-DEADLINE");
+                command.reset();
+                render.reset();
+                dispatch.reset();
+                encoder.reset();
+                graphicsSet.reset();
+                computeSet.reset();
+                arena.reset();
+                writeView.reset();
+                sampledView.reset();
+                input.reset();
+                color1.reset();
+                storage.reset();
+                pipeline.reset();
+                compute.reset();
+                target.texture.reset();
+#if defined(__EMSCRIPTEN__)
+                assert(!native.expired() && !nativeInput.expired());
+#endif
+                assert(acceptedTimeout && advance);
+                acceptedTimeout();
+#if defined(__EMSCRIPTEN__)
+                for (unsigned i = 0; (!native.expired() || !nativeInput.expired()) && i < 120u; ++i)
+                    advance();
+                assert(native.expired() && nativeInput.expired());
+#endif
+                assert(submitted.completion()->poll().state == GpuCompletionState::Failed);
+                assert(!submitted.completion()->wait().ok());
+                assert(surface.discardFrame(acquired).success);
+                std::puts(
+                    "storageAcceptedDeadline: accepted1 callbackDrain completionFailed retainedNativeInputs");
+            } else {
+                submitted.status().requireSuccess();
+                submitted.completion()->wait().requireSuccess();
+                assert(surface.present(acquired, {submitted.completion()}).success);
+            }
         }
+        std::puts(
+            "storageProductionGates: shaderPayload descriptorIdentity viewUsage activeFinish repeatedEnd explicitProfile");
+        if (!timeoutOnly)
+            std::puts("storageAdditionalGates: unexpectedPush wrongBefore orderedRepeatedDispatch");
     }
-
-private:
-    static inline const char* diagnostic_ = nullptr;
 };
 } // namespace arp::tests

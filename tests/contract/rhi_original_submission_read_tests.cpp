@@ -1,6 +1,6 @@
 #include "../fixtures/ordered_reuse_admission_fixture.h"
 #include "core/ownership/monotonic_id_sequence.h"
-#include "rhi/frontend/resource_state_control.h"
+#include "rhi/frontend/resource/resource_state_control.h"
 #include "rhi/semantics/original_submission_read.h"
 
 #include <array>

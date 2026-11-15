@@ -73,17 +73,19 @@ bool EditorSceneViewportEnvironment::initialize(rhi::GpuDevice& device,
         diagnostics = result.backendDiagnostics;
         return false;
     }
-    auto corners = device.createBuffer({"EditorEnvironmentCorners",
+    auto bufferCreation0 = device.createBuffer({"EditorEnvironmentCorners",
         sizeof(core::QuadTriangleTopology::corners),
         rhi::ResourceUsage::VertexBuffer | rhi::ResourceUsage::CopyDst,
         rhi::MemoryUsage::CpuToGpu,
         rhi::ResourceState::ShaderRead});
+    auto corners = (bufferCreation0 ? std::move(bufferCreation0).takeValue()
+                                    : decltype(std::move(bufferCreation0).takeValue()){});
     if (!corners
         || !device
             .writeBuffer(*corners,
                 core::QuadTriangleTopology::corners.data(),
                 sizeof(core::QuadTriangleTopology::corners))
-            .success) {
+            .ok()) {
         diagnostics = "ARP-EDITOR-ENVIRONMENT-VERTICES-FAILED";
         return false;
     }
@@ -124,12 +126,25 @@ EditorSceneViewportDrawExecutionResult EditorSceneViewportEnvironment::record(
         static_cast<float>(extent.width) / static_cast<float>(extent.height),
         gridPass,
         sky);
-    auto encoder = device.createCommandEncoder({gridPass ? "EditorGroundGrid" : "EditorSkybox"});
-    if (!encoder)
-        return fail("ARP-EDITOR-ENVIRONMENT-ENCODER-FAILED");
-    if (!encoder->transition(color, color.state(), rhi::ResourceState::ColorAttachment).success
-        || !encoder->transition(depth, depth.state(), rhi::ResourceState::DepthAttachment).success)
-        return fail("ARP-EDITOR-ENVIRONMENT-TRANSITION-FAILED");
+    rhi::CommandEncoderDesc recording{gridPass ? "EditorGroundGrid" : "EditorSkybox"};
+    recording.maxVertexBufferSlots = 1u;
+    // Two transitions, begin/end and six pass commands; grid publishes sampling.
+    recording.maxRecordedCommandCount = gridPass ? 11u : 10u;
+    recording.maxDescriptorStorageBytes = 0u;
+    if (device.capabilities().explicitFeatures.ordinaryResourceOwnerReservation)
+        recording.maxResourceOwners = 4u; // Color, depth, pipeline and corners.
+    auto objectCreation0 = device.createCommandEncoder(recording);
+    if (!objectCreation0)
+        return fail(objectCreation0.status().diagnosticId());
+    auto encoder = std::move(objectCreation0).takeValue();
+    const auto colorTransition =
+        encoder->transition(color, color.state(), rhi::ResourceState::ColorAttachment);
+    if (!colorTransition.ok())
+        return fail(colorTransition.status().diagnosticId());
+    const auto depthTransition =
+        encoder->transition(depth, depth.state(), rhi::ResourceState::DepthAttachment);
+    if (!depthTransition.ok())
+        return fail(depthTransition.status().diagnosticId());
     rhi::RenderPassDesc desc;
     desc.label = gridPass ? "EditorGroundGrid" : "EditorSkybox";
     desc.colorTargetName = color.desc().label;
@@ -152,28 +167,34 @@ EditorSceneViewportDrawExecutionResult EditorSceneViewportEnvironment::record(
         false};
     auto pass = encoder->beginRenderPass(desc);
     if (!pass)
-        return fail("ARP-EDITOR-ENVIRONMENT-PASS-FAILED");
-    const bool recorded = pass->setPipeline(*resources_.pipeline).success
-        && pass->bindVertexBuffer(0u, *corners_).success
-        && pass->setViewport({0,
-                                 0,
-                                 static_cast<float>(extent.width),
-                                 static_cast<float>(extent.height),
-                                 0,
-                                 1})
-               .success
-        && pass->setScissor({0, 0, extent.width, extent.height}).success
-        && pass->pushConstants(rhi::ShaderStage::Fragment, 0u, sizeof(push), &push).success
-        && pass->draw(core::QuadTriangleTopology::vertexCount, 1u, 0u, 0u).success;
-    const auto ended = pass->end();
-    if (!recorded || !ended.success)
-        return fail("ARP-EDITOR-ENVIRONMENT-DRAW-FAILED");
-    if (gridPass
-        && !encoder->transition(color, color.state(), rhi::ResourceState::ShaderRead).success)
-        return fail("ARP-EDITOR-ENVIRONMENT-SAMPLE-TRANSITION-FAILED");
-    result.commandBuffer = encoder->finish();
-    if (!result.commandBuffer)
-        return fail("ARP-EDITOR-ENVIRONMENT-FINISH-FAILED");
+        return fail(pass.status().diagnosticId());
+    auto status = pass.value()->setPipeline(*resources_.pipeline);
+    if (status.ok())
+        status = pass.value()->bindVertexBuffer(0u, *corners_);
+    if (status.ok())
+        status = pass.value()->setViewport(
+            {0, 0, static_cast<float>(extent.width), static_cast<float>(extent.height), 0, 1});
+    if (status.ok())
+        status = pass.value()->setScissor({0, 0, extent.width, extent.height});
+    if (status.ok())
+        status = pass.value()->pushConstants(rhi::ShaderStage::Fragment, 0u, sizeof(push), &push);
+    if (status.ok())
+        status = pass.value()->draw(core::QuadTriangleTopology::vertexCount, 1u, 0u, 0u);
+    const auto ended = pass.value()->end();
+    if (!status.ok())
+        return fail(status.status().diagnosticId());
+    if (!ended.ok())
+        return fail(ended.status().diagnosticId());
+    if (gridPass) {
+        const auto sampled =
+            encoder->transition(color, color.state(), rhi::ResourceState::ShaderRead);
+        if (!sampled.ok())
+            return fail(sampled.status().diagnosticId());
+    }
+    auto finished = encoder->finish();
+    if (!finished)
+        return fail(finished.status().diagnosticId());
+    result.commandBuffer = std::move(finished).takeValue();
     result.drawCount = 1u;
     return result;
 }

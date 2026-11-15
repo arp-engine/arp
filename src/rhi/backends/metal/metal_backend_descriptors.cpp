@@ -3,16 +3,16 @@
 #include "core/ownership/mutation_journal.h"
 #include "core/ownership/shared_owner_projection.h"
 #include "rhi/backends/metal/metal_backend_objects.h"
-#include "rhi/backends/metal/metal_original_buffer_binding.h"
-#include "rhi/backends/metal/metal_original_texture_binding.h"
-#include "rhi/frontend/bindless_root_callback.h"
-#include "rhi/frontend/completed_depth_texture_source.h"
-#include "rhi/frontend/descriptor_completed_texture.h"
-#include "rhi/frontend/descriptor_general_write_validation.h"
-#include "rhi/frontend/descriptor_resource_validation.h"
-#include "rhi/frontend/descriptor_set_validation.h"
-#include "rhi/frontend/descriptor_state_copy.h"
-#include "rhi/frontend/resource_leases.h"
+#include "rhi/backends/metal/metal_original_binding.h"
+#include "rhi/frontend/bindless/bindless_root_callback.h"
+#include "rhi/frontend/descriptor/descriptor_completed_texture.h"
+#include "rhi/frontend/descriptor/descriptor_general_write_validation.h"
+#include "rhi/frontend/descriptor/descriptor_resource_validation.h"
+#include "rhi/frontend/descriptor/descriptor_set_validation.h"
+#include "rhi/frontend/descriptor/descriptor_state_copy.h"
+#include "rhi/frontend/diagnostics/telemetry_direct_objects.h"
+#include "rhi/frontend/resource/completed_depth_texture_source.h"
+#include "rhi/frontend/resource/resource_leases.h"
 #include "rhi/semantics/bindless_ordinary_color_domain.h"
 #include "rhi/semantics/bindless_ordinary_depth_pipeline.h"
 #include "rhi/semantics/bindless_original_preparation_lowering.h"
@@ -1499,21 +1499,28 @@ public:
         return {true, "", allocatedSets_++, descriptorCount};
     }
 
-    arp::core::UniquePtr<rhi::DescriptorSet> allocateDescriptorSet(
+    ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::DescriptorSet>> allocateDescriptorSet(
         const rhi::DescriptorSetDesc& desc) override
-    {
+    try {
+        using Output = ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::DescriptorSet>>;
         auto copied = arp::rhi::DescriptorStateCopy::copy(desc);
-        return core::withMutationRollback(
-            [&]() -> core::UniquePtr<rhi::DescriptorSet> {
-                auto allocation = allocateSet(copied.layout);
-                return allocation.success
-                    ? arp::core::makeUnique<MetalRhiDescriptorSet>(
-                          allocation, std::move(copied.layout), registry_, generation_)
-                    : nullptr;
-            },
-            allocatedSets_,
-            allocatedTables_,
-            allocatedDescriptors_);
+        core::MutationSnapshot snapshot0(allocatedSets_);
+        core::MutationSnapshot snapshot1(allocatedTables_);
+        core::MutationSnapshot snapshot2(allocatedDescriptors_);
+        core::MutationJournal journal;
+        if (!(snapshot0.prepare(journal) && snapshot1.prepare(journal)
+                && snapshot2.prepare(journal)))
+            throw core::DiagnosticError("RHI-DESCRIPTOR-ALLOCATION-JOURNAL");
+        auto allocation = allocateSet(copied.layout);
+        if (!allocation.success)
+            return Output::failure(allocation.diagnostics.c_str());
+        auto candidate = arp::core::makeUnique<MetalRhiDescriptorSet>(
+            allocation, std::move(copied.layout), registry_, generation_);
+        journal.commit();
+        return Output::success(std::move(candidate));
+    } catch (const std::bad_alloc&) {
+        return ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::DescriptorSet>>::failure(
+            "RHI-DESCRIPTOR-ALLOCATION-CPU-ALLOCATION");
     }
 
     rhi::DescriptorTableAllocation allocateTable(const rhi::DescriptorTableDesc& desc) override
@@ -1547,21 +1554,28 @@ public:
         return {true, "", allocatedTables_ - 1u, desc.capacity};
     }
 
-    arp::core::UniquePtr<rhi::DescriptorTable> allocateDescriptorTable(
+    ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::DescriptorTable>> allocateDescriptorTable(
         const rhi::DescriptorTableDesc& desc) override
-    {
+    try {
+        using Output = ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::DescriptorTable>>;
         auto copied = arp::rhi::DescriptorStateCopy::copy(desc);
-        return core::withMutationRollback(
-            [&]() -> core::UniquePtr<rhi::DescriptorTable> {
-                auto allocation = allocateTable(copied);
-                return allocation.success
-                    ? arp::core::makeUnique<MetalRhiDescriptorTable>(
-                          allocation, std::move(copied), registry_, generation_)
-                    : nullptr;
-            },
-            allocatedSets_,
-            allocatedTables_,
-            allocatedDescriptors_);
+        core::MutationSnapshot snapshot0(allocatedSets_);
+        core::MutationSnapshot snapshot1(allocatedTables_);
+        core::MutationSnapshot snapshot2(allocatedDescriptors_);
+        core::MutationJournal journal;
+        if (!(snapshot0.prepare(journal) && snapshot1.prepare(journal)
+                && snapshot2.prepare(journal)))
+            throw core::DiagnosticError("RHI-DESCRIPTOR-ALLOCATION-JOURNAL");
+        auto allocation = allocateTable(copied);
+        if (!allocation.success)
+            return Output::failure(allocation.diagnostics.c_str());
+        auto candidate = arp::core::makeUnique<MetalRhiDescriptorTable>(
+            allocation, std::move(copied), registry_, generation_);
+        journal.commit();
+        return Output::success(std::move(candidate));
+    } catch (const std::bad_alloc&) {
+        return ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::DescriptorTable>>::failure(
+            "RHI-DESCRIPTOR-ALLOCATION-CPU-ALLOCATION");
     }
 
     rhi::DescriptorArenaStats stats() const override
@@ -1575,12 +1589,14 @@ public:
         };
     }
 
-    void reset() override
+    rhi::Status reset() override
     {
         generation_.advance();
         allocatedSets_ = 0;
         allocatedTables_ = 0;
         allocatedDescriptors_ = 0;
+        return generation_.isActive() ? rhi::Status::success()
+                                      : rhi::Status::failure("RHI-DESCRIPTOR-GENERATION-EXHAUSTED");
     }
 
     core::LifetimeEpoch::Ticket allocationEpochTicket() const noexcept override

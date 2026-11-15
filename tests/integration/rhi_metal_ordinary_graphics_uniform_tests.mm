@@ -85,11 +85,13 @@ public:
             assert(aligned.success && aligned.alignedValue <= UINT32_MAX / 2u);
             offsetsA[i] = static_cast<std::uint32_t>(aligned.alignedValue);
             offsetsB[i] = offsetsA[i] * 2u;
-            buffers[i] = f().device->createBuffer({"OrdinaryGraphicsUniform",
-                offsetsB[i] + span,
-                ResourceUsage::UniformBuffer,
-                MemoryUsage::CpuToGpu,
-                ResourceState::ShaderRead});
+            buffers[i] = f().device
+                             ->createBuffer({"OrdinaryGraphicsUniform",
+                                 offsetsB[i] + span,
+                                 ResourceUsage::UniformBuffer,
+                                 MemoryUsage::CpuToGpu,
+                                 ResourceState::ShaderRead})
+                             .takeValue();
             assert(buffers[i]);
             core::pmr::Vector<std::uint8_t> data(
                 buffers[i]->desc().sizeBytes, 0u, &core::defaultCpuMemoryResource());
@@ -98,7 +100,7 @@ public:
                 data.data() + offsetsA[i], i ? fragmentA.data() : sharedA.data(), expectedBytes);
             std::memcpy(
                 data.data() + offsetsB[i], i ? fragmentB.data() : sharedB.data(), expectedBytes);
-            assert(f().device->writeBuffer(*buffers[i], data.data(), data.size()).success);
+            assert(f().device->writeBuffer(*buffers[i], data.data(), data.size()).ok());
             assert(
                 f().set
                     ->write({keys[i],
@@ -194,11 +196,13 @@ void negatives(const char* vs, const char* fs)
     }
     auto binding = u.prepare(u.offsetsA);
     assert(binding->validateObservation().success);
-    auto replacement = f.device->createBuffer({"UniformNativeReplacement",
-        u.buffers[0]->desc().sizeBytes,
-        ResourceUsage::UniformBuffer,
-        MemoryUsage::CpuToGpu,
-        ResourceState::ShaderRead});
+    auto replacement = f.device
+                           ->createBuffer({"UniformNativeReplacement",
+                               u.buffers[0]->desc().sizeBytes,
+                               ResourceUsage::UniformBuffer,
+                               MemoryUsage::CpuToGpu,
+                               ResourceState::ShaderRead})
+                           .takeValue();
     assert(replacement);
     auto payload = metalRhiNativePayloadFor(*u.buffers[0]);
     auto other = metalRhiNativePayloadFor(*replacement);
@@ -306,7 +310,7 @@ void execute(const char* vs, const char* fs, unsigned selection, bool dropComman
         command.reset();
     assert(!done->isComplete() && !observed.expired() && !resource.expired());
     signalMetalRhiNativeSharedEvent(gate, 1u);
-    done->wait();
+    done->wait().requireSuccess();
     assert(observed.expired() && resource.expired());
     u.verifyPixels(selection == 0u ? std::array<std::uint8_t, 4>{255, 0, 0, 255}
             : selection == 1u      ? std::array<std::uint8_t, 4>{64, 128, 192, 255}
@@ -381,7 +385,7 @@ void transition(const char* vs, const char* fs, bool admitted)
     MetalRhiNativeQueueStats queue;
     auto done = command->preparedCompletionState();
     assert(command->submit(queue, done, {}, 0u, {}, 0u, f.diagnostic));
-    done->wait();
+    done->wait().requireSuccess();
     assert(a.expired() && b.expired());
     u.verifyPixels(admitted ? std::array<std::uint8_t, 4>{192, 128, 128, 255}
                             : std::array<std::uint8_t, 4>{64, 128, 192, 255});

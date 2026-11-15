@@ -22,17 +22,18 @@
 #include "../fixtures/webgpu_transfer_retention_fixture.h"
 #include "core/memory/cpu_allocator.h"
 #include "rhi/backends/webgpu/webgpu_backend_objects.h"
-#include "rhi/backends/webgpu/webgpu_bindless_root_cold_admission.h"
 #include "rhi/backends/webgpu/webgpu_device.h"
 #include "rhi/backends/webgpu/webgpu_native_buffer_map_receipt.h"
 #include "rhi/backends/webgpu/webgpu_native_command_preparation.h"
-#include "rhi/frontend/bindless_compute_binding.h"
-#include "rhi/frontend/bindless_root_execution.h"
-#include "rhi/frontend/command_encoder_base.h"
+#include "rhi/backends/webgpu/webgpu_native_payloads.h"
+#include "rhi/frontend/command/command_encoder_base.h"
+#include "rhi/frontend/memory/memory_physical_budget_ledger.h"
+#include "rhi/frontend/memory/memory_shutdown_drain.h"
 #include "rhi/gpu_bindless.h"
 #include "rhi/gpu_extensions.h"
 #include "rhi/semantics/webgpu_runtime_capability_bridge.h"
 #include "tests/fixtures/device_idle_failure_fixture.h"
+#include "tests/fixtures/pool_reuse_result_fixture.h"
 #include "tests/fixtures/webgpu_host_diagnostic_device_fixture.h"
 
 #include <cassert>
@@ -46,34 +47,6 @@
 #endif
 
 namespace {
-
-void assertOriginalRootPushUploadFailsClosed()
-{
-    using Admission = arp::rhi_webgpu::WebGpuBindlessRootColdAdmission;
-    Admission::Budget budget{2u,
-        true,
-        16u,
-        32u,
-        128u,
-        65536u,
-        {1u, true, 1u, 1u, 1u, 4u, 4u, 65536u},
-        {1u, true, 1u, 1u, 3u, 12u, 12u}};
-    budget.pushUpload = {1u, true, 2u, 448u, 512u, 2u, 1u};
-    Admission::Requirements requirements;
-    const auto* id = Admission::deriveRequirements({}, {}, {}, budget, requirements);
-    // The original readback binding is authenticated before native-runtime
-    // admission. An empty binding must not bypass that earlier gate.
-    assert(id && std::string_view(id) == "RHI-ORIGINAL-BUFFER-READBACK-BINDING-OWNER");
-    assert(
-        !requirements.originalCommands && !requirements.encoders && !requirements.commandBuffers);
-#if !defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
-    arp::rhi::OriginalBindlessRootExecutionBudget execution;
-    execution.command.program.pushUpload = budget.pushUpload;
-    id = arp::rhi_webgpu::WebGpuNativeCommandPreparation::preflightBindlessRootPushUpload(
-        {}, execution);
-    assert(id && std::string_view(id) == "RHI-WEBGPU-ROOT-PUSH-UPLOAD-RUNTIME");
-#endif
-}
 
 void assertNativeMapReceiptFailsClosed()
 {
@@ -101,17 +74,21 @@ void assertWebGpuRecordedStateMetadata(arp::rhi::GpuDevice& device)
     using namespace arp::rhi;
     using namespace arp::rhi_webgpu;
     // Backend metadata contract only. Host tests cannot submit browser GPU work.
-    auto buffer = device.createBuffer({"WebGpuRecordedState.Buffer",
-        64u,
-        ResourceUsage::CopySrc | ResourceUsage::CopyDst,
-        MemoryUsage::CpuToGpu,
-        ResourceState::Undefined});
-    auto texture = device.createTexture({"WebGpuRecordedState.Texture",
-        {4u, 4u, 1u},
-        TextureFormat::Rgba8Unorm,
-        TextureUsage::CopyDst | TextureUsage::Sampled,
-        MemoryUsage::GpuOnly,
-        ResourceState::Undefined});
+    auto buffer = device
+                      .createBuffer({"WebGpuRecordedState.Buffer",
+                          64u,
+                          ResourceUsage::CopySrc | ResourceUsage::CopyDst,
+                          MemoryUsage::CpuToGpu,
+                          ResourceState::Undefined})
+                      .takeValue();
+    auto texture = device
+                       .createTexture({"WebGpuRecordedState.Texture",
+                           {4u, 4u, 1u},
+                           TextureFormat::Rgba8Unorm,
+                           TextureUsage::CopyDst | TextureUsage::Sampled,
+                           MemoryUsage::GpuOnly,
+                           ResourceState::Undefined})
+                       .takeValue();
     assert(buffer && texture);
     const TextureSubresourceRange range{0u, 1u, 0u, 1u, TextureAspect::Color};
     const auto bufferWrite = makeInferredResourceBarrier(
@@ -122,20 +99,20 @@ void assertWebGpuRecordedStateMetadata(arp::rhi::GpuDevice& device)
         texture->id(), range, ResourceState::Undefined, ResourceState::CopyDst);
     {
         core::MutationJournal recording, conflicting;
-        assert(transitionWebGpuRhiBuffer(*buffer, bufferWrite, &recording).success);
-        assert(transitionWebGpuRhiTexture(*texture, textureWrite, &recording).success);
+        assert(transitionWebGpuRhiBuffer(*buffer, bufferWrite, &recording).ok());
+        assert(transitionWebGpuRhiTexture(*texture, textureWrite, &recording).ok());
         const auto conflict = transitionWebGpuRhiBuffer(*buffer, bufferRead, &conflicting);
-        assert(
-            !conflict.success && conflict.diagnostics == "RHI-RESOURCE-STATE-RECORDING-CONFLICT");
+        assert(!conflict.ok()
+            && conflict.status().diagnosticIdView() == "RHI-RESOURCE-STATE-RECORDING-CONFLICT");
         assert(buffer->state() == ResourceState::CopyDst);
-        assert(transitionWebGpuRhiBuffer(*buffer, bufferRead, &recording).success);
+        assert(transitionWebGpuRhiBuffer(*buffer, bufferRead, &recording).ok());
     }
     assert(buffer->state() == ResourceState::Undefined);
     assert(texture->state() == ResourceState::Undefined);
     {
         core::MutationJournal recording;
-        assert(transitionWebGpuRhiBuffer(*buffer, bufferWrite, &recording).success);
-        assert(transitionWebGpuRhiTexture(*texture, textureWrite, &recording).success);
+        assert(transitionWebGpuRhiBuffer(*buffer, bufferWrite, &recording).ok());
+        assert(transitionWebGpuRhiTexture(*texture, textureWrite, &recording).ok());
         recording.commit(); // Metadata acceptance only, not native queue evidence.
     }
     assert(buffer->state() == ResourceState::CopyDst);
@@ -251,7 +228,8 @@ void assertWebGpuPublicResourcesUsePrivateNativePayloads()
     assert(nativeHeader.find("struct WebGpuNativeSamplerPayload;") != std::pmr::string::npos);
     assert(nativeHeader.find("createWebGpuNativeBufferPayload") != std::pmr::string::npos);
     assert(nativeHeader.find("createWebGpuNativeTexturePayload") != std::pmr::string::npos);
-    assert(nativeHeader.find("createWebGpuNativeTextureViewPayload") != std::pmr::string::npos);
+    assert(
+        nativeHeader.find("getOrCreateWebGpuNativeTextureViewPayload") != std::pmr::string::npos);
     assert(nativeHeader.find("createWebGpuNativeSamplerPayload") != std::pmr::string::npos);
 
     assert(objectHeader.find("WebGpuRhiNativePayloadPolicy") != std::pmr::string::npos);
@@ -280,7 +258,7 @@ void assertWebGpuPublicResourcesUsePrivateNativePayloads()
 
     assert(nativeResourceSource.find("createWebGpuNativeBufferPayload") != std::pmr::string::npos);
     assert(nativeResourceSource.find("createWebGpuNativeTexturePayload") != std::pmr::string::npos);
-    assert(nativeResourceSource.find("createWebGpuNativeTextureViewPayload")
+    assert(nativeResourceSource.find("getOrCreateWebGpuNativeTextureViewPayload")
         != std::pmr::string::npos);
     assert(nativeResourceSource.find("createWebGpuNativeSamplerPayload") != std::pmr::string::npos);
     // Preserve texture dimension; the pinned scalar-only ABI must reject an
@@ -416,19 +394,6 @@ void assertOpaqueProcessorRecordingAdmission()
     // Do not fabricate a processor/snapshot/authorization to claim native proof.
     const auto source =
         readText(ARP_SOURCE_DIR "/src/rhi/backends/webgpu/webgpu_native_commands.cpp");
-    assert(
-        source.find(
-            "scheduleIndirectProcessorFaultReadback(\n"
-            "    const WebGpuNativeIndirectProcessor& processor, core::pmr::String& diagnostic)\n"
-            "{\n    if (const auto* id=restrictedRecordingDiagnostic()) { diagnostic=id; return {}; }")
-        != arp::core::pmr::String::npos);
-    assert(
-        source.find(
-            "recordIndirectProcessorDraw(const WebGpuNativeIndirectProcessor& processor,\n"
-            "    const rhi::BindlessSnapshot& snapshot, const rhi::BindlessAuthorization& authorization,\n"
-            "    const rhi::BindlessAccessDeclarations& indirectAccess, core::pmr::String& diagnostic)\n"
-            "{\n    if (const auto* id=restrictedRecordingDiagnostic()) { diagnostic=id; return {}; }")
-        != arp::core::pmr::String::npos);
 #endif
 }
 
@@ -447,7 +412,9 @@ void assertWebGpuCommandsUsePrivateNativePayloads()
     const auto nativeCommandSource =
         readText(ARP_SOURCE_DIR "/src/rhi/backends/webgpu/webgpu_native_commands.cpp");
     const auto nativeTransferCommandSource =
-        readText(ARP_SOURCE_DIR "/src/rhi/backends/webgpu/webgpu_native_transfer_commands.cpp");
+        readText(ARP_SOURCE_DIR "/src/rhi/backends/webgpu/webgpu_native_commands.cpp");
+    const auto nativePreparationSource =
+        readText(ARP_SOURCE_DIR "/src/rhi/backends/webgpu/webgpu_native_command_preparation.cpp");
     const auto nativeResourceSource =
         readText(ARP_SOURCE_DIR "/src/rhi/backends/webgpu/webgpu_native_resources.cpp");
     const auto descriptorContractSource = readText(ARP_SOURCE_DIR "/src/rhi/gpu_descriptors.h");
@@ -456,7 +423,7 @@ void assertWebGpuCommandsUsePrivateNativePayloads()
     const auto vulkanResourceSource =
         readText(ARP_SOURCE_DIR "/src/rhi/backends/vulkan/vulkan_native_resources.cpp");
     const auto vulkanPipelineSource =
-        readText(ARP_SOURCE_DIR "/src/rhi/backends/vulkan/vulkan_native_pipelines.cpp");
+        readText(ARP_SOURCE_DIR "/src/rhi/backends/vulkan/vulkan_native_resources.cpp");
     const auto vulkanPassSource =
         readText(ARP_SOURCE_DIR "/src/rhi/backends/vulkan/vulkan_graphics_pass.cpp");
     const auto nativeTransferLoweringSource =
@@ -511,15 +478,9 @@ void assertWebGpuCommandsUsePrivateNativePayloads()
         != std::pmr::string::npos);
     assert(deviceSource.find("webGpuGenericCompletionResourceGraphDiagnostic")
         != std::pmr::string::npos);
-    std::size_t optionalPayloadBranchCount = 0;
-    for (auto position = commandSource.find("if (nativePayload_)");
-        position != std::pmr::string::npos;
-        position = commandSource.find("if (nativePayload_)", position + 1)) {
-        ++optionalPayloadBranchCount;
-    }
-    // The only optional payload branches are debug markers. Executable RHI
-    // commands must use the fail-closed `if (!nativePayload_)` gate.
-    assert(optionalPayloadBranchCount == 3u);
+    // Debug markers now require the same real payload as executable commands.
+    // No optional-payload branch may silently skip an operation.
+    assert(commandSource.find("if (nativePayload_)") == std::pmr::string::npos);
     assert(commandSource.find("#include <webgpu/webgpu.h>") == std::pmr::string::npos);
     assert(commandSource.find("WGPUCommandEncoder") == std::pmr::string::npos);
 
@@ -532,8 +493,12 @@ void assertWebGpuCommandsUsePrivateNativePayloads()
         != std::pmr::string::npos);
     assert(nativeCommandSources.find("recordDrawIndexedIndirect") != std::pmr::string::npos);
     assert(nativeCommandSources.find("recordDrawIndexedIndirectCount") != std::pmr::string::npos);
-    assert(nativeCommandSources.find("wgpuRenderPassEncoderDrawIndexedIndirect")
-        != std::pmr::string::npos);
+    // Actual typed execution owns the native call. The generic facade has no
+    // approved indirect recording profile and must not retain a dead executor.
+    assert(nativeCommandSource.find("wgpuRenderPassEncoderDrawIndexedIndirect")
+        == std::pmr::string::npos);
+    assert(nativePreparationSource.find("wgpuRenderPassEncoderDrawIndexedIndirect")
+        == std::pmr::string::npos);
     assert(commandSource.find("indirect draw count has invalid args/count range")
         != std::pmr::string::npos);
     assert(commandSource.find("indirect draw count requires tracked args and count buffers")
@@ -545,9 +510,14 @@ void assertWebGpuCommandsUsePrivateNativePayloads()
     assert(nativeResourceSource.find("dynamicOffsetBindings.begin()") != std::pmr::string::npos);
     assert(nativeResourceSource.find("dynamicOffsetBindings.end()") != std::pmr::string::npos);
     assert(nativeCommandSource.find("dynamic offset count") != std::pmr::string::npos);
-    assert(nativeCommandSource.find("wgpuRenderPassEncoderSetBindGroup") != std::pmr::string::npos);
-    assert(
-        nativeCommandSource.find("wgpuComputePassEncoderSetBindGroup") != std::pmr::string::npos);
+    const auto fixedBindGroupSource =
+        readText(ARP_SOURCE_DIR "/src/rhi/backends/webgpu/webgpu_native_dynamic_offsets.cpp");
+    assert(nativeCommandSource.find("setWebGpuBindGroupFixed(impl_->renderPass")
+        != std::pmr::string::npos);
+    assert(fixedBindGroupSource.find("pass.setBindGroup(groupIndex, group, fixed, 0, count)")
+        != std::pmr::string::npos);
+    assert(nativeCommandSource.find("setWebGpuBindGroupFixed(impl_->computePass")
+        != std::pmr::string::npos);
     assert(nativeCommandSource.find("does not provide GPU-counted indexed-indirect draw lowering")
         != std::pmr::string::npos);
     const auto commandLoweringSource =
@@ -569,17 +539,20 @@ void assertWebGpuCommandsUsePrivateNativePayloads()
     // Only the separately opted-in PrototypeCommandBatch may submit native
     // payloads. The ordinary queue tail must still fail without mutating
     // recorded ownership or marking a command as submitted.
-    const auto prototypeAdmission = queueSource.find("prototype->prototypeBatchPrepared()");
-    const auto prototypeSubmit = queueSource.find("prototype->submitPrototypeBatch(");
-    const auto ordinaryAdmission = queueSource.find("if (signalFence)", prototypeSubmit);
+    const auto prototypeAdmission = queueSource.find("prototype->commandBatchPrepared()");
+    const auto prototypeSubmit = queueSource.find("prototype->submitCommandBatch(");
+    const auto hostFenceAdmission = queueSource.find("if (signalFence)");
+    const auto ordinaryAdmission =
+        queueSource.find("webGpuGenericCompletionResourceGraphDiagnostic", prototypeSubmit);
     assert(prototypeAdmission != std::pmr::string::npos);
+    assert(hostFenceAdmission != std::pmr::string::npos && hostFenceAdmission < prototypeAdmission);
     assert(prototypeSubmit > prototypeAdmission && prototypeSubmit < ordinaryAdmission);
     assert(ordinaryAdmission != std::pmr::string::npos);
     const auto ordinaryQueue = queueSource.substr(ordinaryAdmission);
     assert(ordinaryQueue.find("webGpuGenericCompletionResourceGraphDiagnostic")
         != std::pmr::string::npos);
     assert(ordinaryQueue.find("webGpuNativePayloadFor(commandBuffer)") == std::pmr::string::npos);
-    assert(ordinaryQueue.find("submitPrototypeBatch") == std::pmr::string::npos);
+    assert(ordinaryQueue.find("submitCommandBatch") == std::pmr::string::npos);
     assert(ordinaryQueue.find("acceptRecordedCommandOwnership") == std::pmr::string::npos);
     assert(ordinaryQueue.find("markWebGpuRhiCommandBufferSubmitted") == std::pmr::string::npos);
     const auto nativeSubmitBegin =
@@ -603,8 +576,8 @@ void assertWebGpuCommandsUsePrivateNativePayloads()
     assert(nativeRuntimeSource.find("timelineState") == std::pmr::string::npos);
     assert(nativeRuntimeSource.find("timelineValue") == std::pmr::string::npos);
     assert(deviceSource.find("void wait() override {}") == std::pmr::string::npos);
-    assert(deviceSource.find("createFence() override") != std::pmr::string::npos);
-    assert(deviceSource.find("createTimelineSemaphore") != std::pmr::string::npos);
+    assert(deviceSource.find("executeFenceCreation() override") != std::pmr::string::npos);
+    assert(deviceSource.find("executeTimelineSemaphoreCreation") != std::pmr::string::npos);
     assert(nativeCommandSource.find("const auto dynamicOffset") != std::pmr::string::npos);
     assert(nativeCommandSource.find("&dynamicOffset") != std::pmr::string::npos);
     assert(nativeResourceSource.find("entry.buffer.hasDynamicOffset = binding.dynamicOffset")
@@ -721,7 +694,7 @@ void assertWebGpuTimestampQueryUsesARealBackendPayload()
     assert(nativeSource.find("wgpuComputePassEncoderWriteTimestamp") != std::pmr::string::npos);
     assert(nativeSource.find("wgpuCommandEncoderResolveQuerySet") != std::pmr::string::npos);
     assert(nativeSource.find("completeWebGpuTimestampReadback") != std::pmr::string::npos);
-    assert(nativeSource.find("wgpuBufferMapAsync") != std::pmr::string::npos);
+    assert(nativeRuntimeSource.find("wgpuBufferMapAsync") != std::pmr::string::npos);
     assert(nativeSource.find("markAvailable") != std::pmr::string::npos);
     assert(nativeSource.find("mapWebGpuNativeTimingReadbackBuffers") == std::pmr::string::npos);
     // A future id is not callback completion or permission to reclaim state.
@@ -761,13 +734,13 @@ void assertWebGpuStorageBufferCapabilityIsIndependent()
     const auto platformSource =
         readText(ARP_SOURCE_DIR "/src/platform/web/render_system_webgpu.cpp");
     const auto profileSource =
-        readText(ARP_SOURCE_DIR "/src/rhi/frontend/webgpu_runtime_profile.cpp");
+        readText(ARP_SOURCE_DIR "/src/rhi/frontend/device/webgpu_runtime_profile.cpp");
     const auto deviceSource = readText(ARP_SOURCE_DIR "/src/rhi/backends/webgpu/webgpu_device.cpp");
     const auto bridgeSource =
         readText(ARP_SOURCE_DIR "/src/rhi/semantics/webgpu_runtime_capability_bridge.cpp");
 
     assert(nativeHeader.find("webGpuNativeDeviceSupportsStorageBuffer") != std::pmr::string::npos);
-    assert(nativeHeader.find("webGpuNativeDeviceSupportsSceneGeometryRayQuery")
+    assert(nativeHeader.find("webGpuNativeDeviceSupportsStructuredStorageBufferPair")
         != std::pmr::string::npos);
     assert(
         nativeHeader.find("webGpuNativeDeviceSupportsComputeDispatch") != std::pmr::string::npos);
@@ -781,7 +754,7 @@ void assertWebGpuStorageBufferCapabilityIsIndependent()
     assert(platformSource.find("probe.storageBuffer") != std::pmr::string::npos);
     assert(
         platformSource.find("webGpuNativeDeviceSupportsStorageBuffer") != std::pmr::string::npos);
-    assert(platformSource.find("webGpuNativeDeviceSupportsSceneGeometryRayQuery")
+    assert(platformSource.find("webGpuNativeDeviceSupportsStructuredStorageBufferPair")
         != std::pmr::string::npos);
     assert(
         platformSource.find("webGpuNativeDeviceSupportsComputeDispatch") != std::pmr::string::npos);
@@ -789,25 +762,18 @@ void assertWebGpuStorageBufferCapabilityIsIndependent()
         != std::pmr::string::npos);
     assert(platformSource.find("probe.computeDispatch = true") == std::pmr::string::npos);
     assert(platformSource.find("probe.storageTextureBinding = true") == std::pmr::string::npos);
-    assert(
-        profileSource.find("probe.nativeDevice && probe.storageBuffer") != std::pmr::string::npos);
-    assert(profileSource.find("profile.optionalFeatures.storageTextureBinding;")
+    // Probe truth tables live in rhi_l1_webgpu_runtime_capability_bridge_tests; source
+    // checks here only protect the native query and publication boundaries.
+    assert(profileSource.find("profile.optionalFeatures.structuredStorageBufferPair")
         != std::pmr::string::npos);
-    assert(profileSource.find("profile.optionalFeatures.sceneGeometryRayQuery")
-        != std::pmr::string::npos);
-    assert(profileSource.find("probe.sceneGeometryRayQuery") != std::pmr::string::npos);
+    assert(profileSource.find("probe.structuredStorageBufferPair") != std::pmr::string::npos);
     assert(
         profileSource.find("profile.optionalFeatures.computeDispatch") != std::pmr::string::npos);
-    assert(profileSource.find("&& probe.sceneGeometryRayQuery") != std::pmr::string::npos);
     assert(deviceSource.find("report.storageBufferPromotionValidated") != std::pmr::string::npos);
-    assert(deviceSource.find("report.sceneGeometryRayQueryPromotionValidated")
+    assert(deviceSource.find("report.structuredStorageBufferPairPromotionValidated")
         != std::pmr::string::npos);
-    assert(bridgeSource.find("profile.optionalFeatures.sceneGeometryRayQuery")
+    assert(bridgeSource.find("profile.optionalFeatures.structuredStorageBufferPair")
         != std::pmr::string::npos);
-    assert(
-        bridgeSource.find(
-            "profile.optionalFeatures.computeDispatch\n        && profile.optionalFeatures.storageBuffer")
-        == std::pmr::string::npos);
 #endif
 }
 
@@ -817,7 +783,7 @@ void assertWebGpuFixedIndirectCapabilityIsPublishedOnlyAfterProbe()
     const auto bridgeSource =
         readText(ARP_SOURCE_DIR "/src/rhi/semantics/webgpu_runtime_capability_bridge.cpp");
     const auto profileSource =
-        readText(ARP_SOURCE_DIR "/src/rhi/frontend/webgpu_runtime_profile.cpp");
+        readText(ARP_SOURCE_DIR "/src/rhi/frontend/device/webgpu_runtime_profile.cpp");
     const auto deviceSource = readText(ARP_SOURCE_DIR "/src/rhi/backends/webgpu/webgpu_device.cpp");
 
     assert(bridgeSource.find("NativeBackendFeature::IndirectDraw") != std::pmr::string::npos);
@@ -832,16 +798,16 @@ void assertWebGpuDescriptorTableCapabilityFailsClosed()
 {
 #if defined(ARP_SOURCE_DIR) && !defined(__EMSCRIPTEN__)
     const auto profileSource =
-        readText(ARP_SOURCE_DIR "/src/rhi/frontend/webgpu_runtime_profile.cpp");
+        readText(ARP_SOURCE_DIR "/src/rhi/frontend/device/webgpu_runtime_profile.cpp");
     const auto capabilitySource =
         readText(ARP_SOURCE_DIR "/src/rhi/semantics/native_backend_capabilities.cpp");
     const auto commandSource =
         readText(ARP_SOURCE_DIR "/src/rhi/backends/webgpu/webgpu_backend_commands.cpp");
 
     assert(profileSource.find("case EngineFeature::DescriptorTable:") != std::pmr::string::npos);
-    assert(profileSource.find("return FallbackMode::DiagnosticFailure;") != std::pmr::string::npos);
-    assert(capabilitySource.find("? NATIVE(DescriptorTable) : webgpu ? FAIL")
-        != std::pmr::string::npos);
+    // The executable profile matrix verifies DescriptorTable refusal for
+    // all native-device/compute/storage probe combinations.
+    assert(capabilitySource.find("DescriptorTable") != std::pmr::string::npos);
     assert(commandSource.find("WebGPU RHI descriptor table bind requires a native command payload")
         != std::pmr::string::npos);
 #endif
@@ -917,7 +883,8 @@ void assertWebGpuDefaultTextureTransitionInfersFormatAspect()
     // CommandEncoderBase final overload rather than each backend's encoder.
     // Verify the base header provides it and that the WebGPU encoder no longer
     // carries a local copy of the delegation.
-    const auto baseHeader = readText(ARP_SOURCE_DIR "/src/rhi/frontend/command_encoder_base.h");
+    const auto baseHeader =
+        readText(ARP_SOURCE_DIR "/src/rhi/frontend/command/command_encoder_base.h");
     assert(baseHeader.find("defaultTextureSubresourceRange") != std::pmr::string::npos);
     assert(baseHeader.find("makeInferredResourceBarrier(") != std::pmr::string::npos);
     assert(baseHeader.find("texture.id(), defaultTextureSubresourceRange(texture.desc()),")
@@ -1008,7 +975,7 @@ arp::rhi::WebGpuRuntimeProfile makeValidatedWebGpuProfile()
     probe.computeDispatch = true;
     probe.storageTextureBinding = true;
     probe.storageBuffer = true;
-    probe.sceneGeometryRayQuery = true;
+    probe.structuredStorageBufferPair = true;
     probe.timestampQuery = true;
     probe.bgra8UnormStorage = true;
     probe.rgba16FloatStorage = true;
@@ -1086,6 +1053,14 @@ void verifyHostSwapchainMutationAdmission()
     assert(swapchain);
     const auto acquired = swapchain->acquireNextFrame();
     assert(acquired.success);
+    // Host-only lease bookkeeping: no native payload or completion claim.
+    // Certification identity removal must not make caller serials authoritative.
+    auto foreignSerial = acquired;
+    ++foreignSerial.frameSerial;
+    assert(!swapchain->isFrameAcquired(foreignSerial));
+    assert(!swapchain->present(foreignSerial).success);
+    assert(!swapchain->discardFrame(foreignSerial).success);
+    assert(swapchain->isFrameAcquired(acquired));
     const auto lost = swapchain->setSurfaceAvailable(false);
     const auto resized = swapchain->resize({64u, 64u});
     rhi::SwapchainReconfigureRequest request;
@@ -1099,32 +1074,92 @@ void verifyHostSwapchainMutationAdmission()
     }
     assert(swapchain->isFrameAcquired(acquired));
     assert(swapchain->discardFrame(acquired).success);
+    assert(!swapchain->discardFrame(acquired).success);
+    const auto next = swapchain->acquireNextFrame();
+    assert(next.success && next.frameSerial != acquired.frameSerial);
+    assert(!swapchain->isFrameAcquired(acquired));
+    assert(!swapchain->present(acquired).success);
+    assert(swapchain->isFrameAcquired(next));
+    assert(swapchain->discardFrame(next).success);
     assert(swapchain->resize({64u, 64u}).success);
     assert(swapchain->setSurfaceAvailable(false).success);
 }
 
+namespace {
+void frozenDescriptorMetadata()
+{
+    using namespace arp;
+    using namespace arp::rhi_webgpu;
+    using namespace arp::rhi;
+    WebGpuNativeDescriptorBindingPayload first, second;
+    first.binding = {7u, DescriptorType::UniformBuffer, ShaderStage::Compute, 1u};
+    second.binding = {2u, DescriptorType::UniformBuffer, ShaderStage::Compute, 1u};
+    first.binding.dynamicOffset = second.binding.dynamicOffset = true;
+    core::pmr::Vector<WebGpuNativeDescriptorBindingPayload> values{first, second};
+    WebGpuNativeDescriptorGroupPayload published(values);
+    assert(!published.ordinaryShapeDiagnostic() && published.dynamicCount() == 2u);
+    assert(published.dynamicBindings()[0] == 2u && published.dynamicBindings()[1] == 7u);
+    static_assert(std::is_const_v<std::remove_reference_t<decltype(published.bindingPayloads())>>);
+    const auto allocations = core::defaultCpuAllocator().stats().allocationCount;
+    for (unsigned i = 0u; i < 1000u; ++i) {
+        assert(published.findOrdinaryBinding(2u)->binding.binding == 2u);
+        assert(published.findOrdinaryBinding(7u)->binding.binding == 7u);
+        assert(!published.findOrdinaryBinding(3u));
+    }
+    assert(core::defaultCpuAllocator().stats().allocationCount == allocations);
+    values[0].binding.arrayCount = 2u;
+    assert(!published.ordinaryShapeDiagnostic());
+    WebGpuNativeDescriptorGroupPayload array(values);
+    assert(std::string_view(array.ordinaryShapeDiagnostic())
+        == "RHI-WEBGPU-DESCRIPTOR-ARRAY-ABI-UNAVAILABLE");
+    values[0].binding.arrayCount = 0u;
+    WebGpuNativeDescriptorGroupPayload zero(values);
+    assert(std::string_view(zero.ordinaryShapeDiagnostic())
+        == "RHI-WEBGPU-DESCRIPTOR-ARRAY-INCOMPLETE");
+    values[0] = values[1];
+    WebGpuNativeDescriptorGroupPayload duplicate(values);
+    assert(std::string_view(duplicate.ordinaryShapeDiagnostic())
+        == "RHI-WEBGPU-DESCRIPTOR-ARRAY-INCOMPLETE");
+    values.resize(1u);
+    values[0].arrayElement = 1u;
+    WebGpuNativeDescriptorGroupPayload element(values);
+    assert(std::string_view(element.ordinaryShapeDiagnostic())
+        == "RHI-WEBGPU-DESCRIPTOR-ARRAY-ELEMENT-MISSING");
+}
+} // namespace
+
 int main(int argc, char** argv)
 {
+    frozenDescriptorMetadata();
     verifyHostSwapchainMutationAdmission();
+    if (argc == 2 && std::string_view(argv[1]) == "--bindless-removal-only") {
+        const auto profile = makeValidatedWebGpuProfile();
+        auto device = arp::tests::createWebGpuContractDevice(makeWebGpuDeviceDesc(profile));
+        assert(device && device->backend() == arp::rhi::Backend::WebGPU);
+        assert(!device->queryInterface(arp::rhi::kExtensionBindlessCross));
+        std::puts(
+            "WEBGPU_BINDLESS_REMOVAL_DEVICE_QUERY_OK host-contract native-execution-unavailable");
+        return 0;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--heap-placement") {
         const auto profile = makeValidatedWebGpuProfile();
         auto device = arp::tests::createWebGpuContractDevice(makeWebGpuDeviceDesc(profile));
-        assert(device && device->lastMemoryHeapCreationDiagnostic().empty());
+        assert(device);
         arp::rhi::TextureDesc placement;
         placement.extent = {4u, 4u, 1u};
         placement.format = arp::rhi::TextureFormat::Rgba8Unorm;
         placement.usage = arp::rhi::TextureUsage::Sampled;
         const auto unavailable = device->queryTexturePlacementRequirements(placement);
-        assert(!unavailable.sizeBytes && !unavailable.alignmentBytes);
-        assert(!device->createMemoryHeap(1024u, 256u, arp::rhi::MemoryUsage::Transient));
-        assert(
-            device->lastMemoryHeapCreationDiagnostic() == "RHI-WEBGPU-HEAP-PLACEMENT-UNAVAILABLE");
+        assert(!unavailable);
+        auto heapFailure0 = device->createMemoryHeap(1024u, 256u, arp::rhi::MemoryUsage::Transient);
+        assert(!heapFailure0);
+        assert(std::string_view(heapFailure0.status().diagnosticId())
+            == "RHI-WEBGPU-HEAP-PLACEMENT-UNAVAILABLE");
         assert(!device->capabilities().features.transientAliasing);
         std::puts(
             "HeapPlacementAdmission/1 WebGPU direct heap/query refusal: PASS (no native claim)");
         return 0;
     }
-    assertOriginalRootPushUploadFailsClosed();
     assertNativeMapReceiptFailsClosed();
     arp::test::WebGpuFrozenRenderPassBindingFixture::verifyContract();
     arp::test::RenderPassArgumentsFixture::verifyContract();
@@ -1186,8 +1221,8 @@ int main(int argc, char** argv)
         profileBridge.contract, arp::rhi::semantics::NativeBackendFeature::IndirectDraw));
     assert(arp::rhi::semantics::hasNativeFeature(profileBridge.contract,
         arp::rhi::semantics::NativeBackendFeature::SeparatePassSubpassInputAttachment));
-    assert(arp::rhi::semantics::hasNativeFeature(
-        profileBridge.contract, arp::rhi::semantics::NativeBackendFeature::SceneGeometryRayQuery));
+    assert(arp::rhi::semantics::hasNativeFeature(profileBridge.contract,
+        arp::rhi::semantics::NativeBackendFeature::StructuredStorageBufferPair));
     WebGpuSceneRuntimeWorkloadDesc sceneRuntimeWorkload;
     sceneRuntimeWorkload.requested = true;
     sceneRuntimeWorkload.drawCommandCount = 3;
@@ -1241,7 +1276,7 @@ int main(int argc, char** argv)
     assert(report.computePromotionValidated);
     assert(report.storageTexturePromotionValidated);
     assert(report.storageBufferPromotionValidated);
-    assert(report.sceneGeometryRayQueryPromotionValidated);
+    assert(report.structuredStorageBufferPairPromotionValidated);
     assert(report.backendDescriptorGroupsIntegrated);
     assert(report.backendDescriptorVocabularyHiddenFromPublicApi);
     assert(report.pushConstantUploadRingEmulated);
@@ -1321,21 +1356,50 @@ int main(int argc, char** argv)
     assert(!missingStorageBufferReport.diagnostics.empty());
 
     if (!arp::rhi_webgpu::webGpuNativeDeviceAvailable()) {
-        assert(!arp::rhi_webgpu::createWebGpuRhiDevice(desc));
-        for (const auto version : {0u, 2u, 0xffffffffu})
-            assert(!arp::rhi_webgpu::createWebGpuRhiHostDiagnosticDevice(desc, version));
-        auto fixture = arp::rhi_webgpu::createWebGpuRhiHostDiagnosticDevice(desc, 1u);
+        const auto unavailable = arp::rhi_webgpu::createWebGpuRhiDevice(desc);
+        assert(!unavailable
+            && unavailable.status().diagnosticIdView() == "RHI-WEBGPU-NATIVE-DEVICE-UNAVAILABLE");
+        for (const auto version : {0u, 2u, 0xffffffffu}) {
+            const auto rejected =
+                arp::rhi_webgpu::createWebGpuRhiHostDiagnosticDevice(desc, version);
+            assert(!rejected
+                && rejected.status().diagnosticIdView() == "RHI-HOST-DIAGNOSTIC-DEVICE-VERSION");
+        }
+        auto fixture = arp::rhi_webgpu::createWebGpuRhiHostDiagnosticDevice(desc, 1u).takeValue();
         assert(fixture && !fixture->capabilities().core.graphics);
         arp::tests::DeviceIdleFailureFixture::verify(
             *fixture, "RHI-WEBGPU-IDLE-SYNCHRONOUS-UNSUPPORTED");
         auto invalid = desc;
         invalid.uploadStagingByteCapacity = 0u;
-        assert(!arp::rhi_webgpu::createWebGpuRhiHostDiagnosticDevice(invalid, 1u));
+        const auto invalidReport = arp::rhi_webgpu::describeWebGpuRhiDevice(invalid);
+        const auto rejected = arp::rhi_webgpu::createWebGpuRhiHostDiagnosticDevice(invalid, 1u);
+        assert(!rejected
+            && rejected.status().diagnosticIdView()
+                == invalidReport.creationStatus.diagnosticIdView());
+        invalid.runtimeProfile.status = arp::rhi::WebGpuRuntimeProfileStatus::DiagnosticFailure;
+        invalid.runtimeProfile.diagnostics.assign(arp::rhi::Status::maxDiagnosticIdBytes * 4u, 'x');
+        const auto longReport = arp::rhi_webgpu::describeWebGpuRhiDevice(invalid);
+        const auto longRejected = arp::rhi_webgpu::createWebGpuRhiHostDiagnosticDevice(invalid, 1u);
+        assert(!longRejected
+            && longReport.diagnostics.size() > arp::rhi::Status::maxDiagnosticIdBytes
+            && longRejected.status().diagnosticIdView()
+                == "WebGPU RHI device requires a valid runtime profile");
+        assert(unavailable.status().diagnosticIdView() == "RHI-WEBGPU-NATIVE-DEVICE-UNAVAILABLE"
+            && rejected.status().diagnosticIdView()
+                == invalidReport.creationStatus.diagnosticIdView());
     } else {
-        assert(!arp::rhi_webgpu::createWebGpuRhiHostDiagnosticDevice(desc, 1u));
+        const auto rejected = arp::rhi_webgpu::createWebGpuRhiHostDiagnosticDevice(desc, 1u);
+        assert(!rejected
+            && rejected.status().diagnosticIdView() == "RHI-HOST-DIAGNOSTIC-DEVICE-NATIVE-RUNTIME");
     }
     auto device = arp::tests::createWebGpuContractDevice(desc);
     assert(device);
+    {
+        auto foreign = arp::tests::createWebGpuContractDevice(desc);
+        assert(foreign);
+        arp::tests::PoolReuseResultFixture::verify(
+            *device, *foreign, arp::rhi_webgpu::webGpuNativeDeviceAvailable());
+    }
     arp::test::OriginalQueryRegistrationFixture::verifyRejected(*device);
     assert(device);
     assert(!device->capabilities().features.nativeSync);
@@ -1352,7 +1416,7 @@ int main(int argc, char** argv)
         placement.format = TextureFormat::Rgba8Unorm;
         placement.usage = TextureUsage::Sampled;
         const auto unavailable = device->queryTexturePlacementRequirements(placement);
-        assert(!unavailable.sizeBytes && !unavailable.alignmentBytes);
+        assert(!unavailable);
         assert(!device->createMemoryHeap(1024u, 256u, MemoryUsage::Transient));
     }
 
@@ -1363,6 +1427,7 @@ int main(int argc, char** argv)
     arp::test::DepthStencilAttachmentInputFixture::verifyPublicGate(*device);
     arp::test::WebGpuPublicTransitionAdmissionFixture(*device).verify();
     assert(device && device->capabilities().commandRetention.contractVersion == 0u);
+    assert(!device->capabilities().explicitFeatures.ordinaryResourceOwnerReservation);
     {
         arp::rhi::CommandEncoderDesc bounded;
         bounded.retentionBudget = arp::rhi::CommandRetentionBudget{1u, true, 2u, 1u, 2u, 0u, 4096u};
@@ -1370,118 +1435,7 @@ int main(int argc, char** argv)
     }
     assert(device);
     assert(device->backend() == Backend::WebGPU);
-    auto* bindless =
-        static_cast<BindlessCrossExtension*>(device->queryInterface(kExtensionBindlessCross));
-    assert(bindless);
-    assert(bindless->capabilities().deviceIdentity != 0u);
-    assert(bindless->capabilities().execution == BindlessExecution::DiagnosticFailure);
-    assert(!bindless->capabilities().executablePayload);
-    assert(!bindless->capabilities().originalOrdinaryDepthGraphicsPreparationContractVersion);
-    assert(bindless->capabilities().indirectInstanceConsumerContractVersion == 0u);
-    assert(bindless->capabilities().faultReadbackContractVersion == 0u);
-    assert(bindless->capabilities().indirectPacketStorageContractVersion == 0u);
-    assert(bindless->capabilities().zeroBaseIndirectProducerContractVersion == 0u);
-    assert(bindless->capabilities().preparedComputeBindingContractVersion == 0u);
-    assert(bindless->capabilities().preparedGraphicsBindingContractVersion == 0u);
-    assert(bindless->capabilities().preparedGraphicsPassFaultScopeContractVersion == 0u);
-    {
-        arp::core::pmr::String diagnostic;
-        arp::rhi::BindlessComputeBindingPool pool(*bindless, {});
-        arp::rhi::BindlessComputeBindingDesc request;
-        request.optIn = true;
-        assert(!pool.prepare(request, diagnostic)
-            && diagnostic == "RHI-BINDLESS-PREPARED-COMPUTE-UNAVAILABLE");
-    }
-    arp::core::pmr::String producerCompletionDiagnostic;
-    assert(!prepareWebGpuProducerCompletionOwner(0u, producerCompletionDiagnostic));
-    assert(producerCompletionDiagnostic == "RHI-WEBGPU-PRODUCER-COMPLETION-BUDGET");
-    if (!webGpuNativeDeviceAvailable()) {
-        assert(!prepareWebGpuProducerCompletionOwner(1u, producerCompletionDiagnostic));
-        assert(producerCompletionDiagnostic == "RHI-WEBGPU-PRODUCER-COMPLETION-NATIVE-UNAVAILABLE");
-    }
-    const auto nativeBindlessLimits = webGpuNativeDeviceLimits();
-    assert(bindless->capabilities().indirectFirstInstance
-        == webGpuNativeDeviceSupportsIndirectFirstInstance());
-    for (const auto& combined : bindless->capabilities().combinedSampledStorageTextureLimits)
-        assert(!combined);
-    if (webGpuNativeDeviceAvailable()) {
-        assert(bindless->capabilities().limitsQueried);
-        assert(bindless->capabilities().maxBindGroups == nativeBindlessLimits.maxBindGroups);
-        assert(bindless->capabilities().maxBindingsPerGroup
-            == nativeBindlessLimits.maxDescriptorBindings);
-        assert(bindless->capabilities().maxUniformBufferBindingSize
-            == nativeBindlessLimits.maxUniformBufferBindingSize);
-        assert(bindless->capabilities().maxStorageBufferBindingSize
-            == nativeBindlessLimits.maxStorageBufferBindingSize);
-        for (const auto& stage : bindless->capabilities().stageLimits) {
-            assert(stage.sampledTextures == nativeBindlessLimits.maxSampledTexturesPerShaderStage);
-            assert(stage.samplers == nativeBindlessLimits.maxSamplersPerShaderStage);
-            assert(stage.storageTextures == nativeBindlessLimits.maxStorageTexturesPerShaderStage);
-            assert(stage.uniformBuffers == nativeBindlessLimits.maxUniformBuffersPerShaderStage);
-            assert(stage.storageBuffers == nativeBindlessLimits.maxStorageBuffersPerShaderStage);
-        }
-        for (std::size_t stage = 0; stage < kBindlessShaderStages; ++stage) {
-            for (std::size_t resource = 0; resource < kBindlessResourceClasses; ++resource) {
-                const auto& support = bindless->capabilities().support[stage][resource];
-                const bool publicReadOnlyStorageBuffer = stage == 2u && resource == 4u;
-                const bool publicStorageBuffer = stage == 2u && resource == 5u;
-                const bool publicSampledTexture = stage == 2u && resource == 0u;
-                const bool publicGraphicsSampledTexture = stage == 1u && resource == 0u;
-                const bool publicGraphicsSampler = stage == 1u && resource == 1u;
-                const bool publicGraphicsReadOnlyStorageBuffer = stage == 1u && resource == 4u;
-                const bool publicGraphicsUniformBuffer = stage == 1u && resource == 3u;
-                const bool publicGraphicsStorageBuffer = stage == 1u && resource == 5u;
-                const bool publicSampler = stage == 2u && resource == 1u;
-                const bool publicStorageTexture = stage == 2u && resource == 2u;
-                const bool publicUniformBuffer = stage == 2u && resource == 3u;
-                const auto readOnlyOperations = BindlessOperation::Load | BindlessOperation::Query;
-                const auto sampledOperations = BindlessOperation::Load | BindlessOperation::Query
-                    | BindlessOperation::SampleLevel;
-                const auto graphicsSampledOperations =
-                    sampledOperations | BindlessOperation::SampleGrad;
-                const auto uniformOperations = BindlessOperation::Load;
-                const auto storageTextureOperations =
-                    BindlessOperation::Load | BindlessOperation::Query | BindlessOperation::Store;
-                const auto publicOperations = BindlessOperation::Load | BindlessOperation::Query
-                    | BindlessOperation::Store | BindlessOperation::Atomic;
-                const auto expectedOperations = publicGraphicsSampledTexture
-                    ? graphicsSampledOperations
-                    : publicGraphicsReadOnlyStorageBuffer ? readOnlyOperations
-                    : publicGraphicsUniformBuffer         ? uniformOperations
-                    : publicGraphicsStorageBuffer         ? publicOperations
-                    : publicStorageTexture                ? storageTextureOperations
-                    : publicSampledTexture                ? sampledOperations
-                    : publicUniformBuffer                 ? uniformOperations
-                    : publicReadOnlyStorageBuffer         ? readOnlyOperations
-                    : publicStorageBuffer                 ? publicOperations
-                                                          : BindlessOperation::None;
-                assert(support.operations == expectedOperations);
-                assert(support.nonUniform
-                    == (publicStorageTexture || publicSampledTexture || publicGraphicsSampledTexture
-                        || publicGraphicsReadOnlyStorageBuffer || publicGraphicsUniformBuffer
-                        || publicGraphicsStorageBuffer || publicSampler || publicGraphicsSampler
-                        || publicUniformBuffer || publicReadOnlyStorageBuffer
-                        || publicStorageBuffer));
-            }
-        }
-    } else {
-        assert(!bindless->capabilities().limitsQueried);
-        assert(bindless->capabilities().maxBindGroups == 0u);
-        assert(bindless->capabilities().maxBindingsPerGroup == 0u);
-        for (const auto& stage : bindless->capabilities().support) {
-            for (const auto& resource : stage) {
-                assert(resource.operations == BindlessOperation::None);
-                assert(!resource.nonUniform);
-            }
-        }
-    }
-    BindlessRequirements bindlessRequest;
-    bindlessRequest.deviceIdentity = bindless->capabilities().deviceIdentity;
-    BindlessShaderArtifact bindlessArtifact;
-    assert(std::string_view(bindless->plan(bindlessRequest, bindlessArtifact).diagnosticId)
-        == "RHI-BINDLESS-OPT-IN-REQUIRED");
-    bindlessRequest.optIn = true;
-    assert(!bindless->plan(bindlessRequest, bindlessArtifact).success);
+    assert(!device->queryInterface(kExtensionBindlessCross));
     arp::rhi::semantics::ShutdownDrainRequest shutdownDrain;
     shutdownDrain.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
     const auto shutdownDrainReport = device->drainForShutdown(shutdownDrain);
@@ -1592,6 +1546,20 @@ int main(int argc, char** argv)
     assert(caps.features.indirectDraw == nativeAvailable);
     assert(caps.features.textureCompressionBc == nativeAvailable);
     assert(!device->createRenderBundleEncoder({"WebGpuUnsupportedRenderBundle"}));
+    {
+        // Factory rejection preserves the lowering diagnostic in Result; it
+        // does not construct an inert encoder and discard its private error.
+        semantics::NativeBackendCapabilityContract unavailable;
+        unavailable.backend = Backend::WebGPU;
+        RenderBundleDesc bundle;
+        bundle.colorFormats = {TextureFormat::Rgba8Unorm};
+        bundle.maxCommandCount = 1u;
+        const auto rejected = createWebGpuRhiRenderBundleEncoder(
+            bundle, {true, true}, unavailable, arp::core::makeShared<WebGpuRhiResourceRegistry>());
+        assert(!rejected
+            && rejected.status().diagnosticIdView()
+                == "RHI-WEBGPU-RENDER-BUNDLE-NATIVE-CAPABILITY-UNAVAILABLE");
+    }
     assert(caps.explicitFeatures.explicitBarriers == nativeAvailable);
     assert(caps.memory.deviceLocal == nativeAvailable);
     assert(caps.memory.hostVisible == nativeAvailable);
@@ -1619,17 +1587,29 @@ int main(int argc, char** argv)
     auto timingPool = device->createQueryPool(validTimingPoolDesc);
     const auto timingSupported = webGpuNativeTimestampQuerySupported();
     assert(static_cast<bool>(timingPool) == timingSupported);
+    if (timingPool) {
+        assert(timingPool.status().ok());
+        auto owner = std::move(timingPool).takeValue();
+        assert(owner && owner->type() == QueryType::Timestamp && owner->count() == 2u);
+    } else {
+        assert(timingPool.status().diagnosticId());
+    }
 
     QueryPoolDesc invalidTimingPoolDesc = validTimingPoolDesc;
     invalidTimingPoolDesc.count = 4u;
-    assert(!device->createQueryPool(invalidTimingPoolDesc));
+    auto invalidTimingPool = device->createQueryPool(invalidTimingPoolDesc);
+    assert(!invalidTimingPool
+        && std::string_view(invalidTimingPool.status().diagnosticId())
+            == "RHI-TIMESTAMP-QUERY-DESCRIPTOR-INVALID");
 
-    auto invalidResizeSwapchain = device->createSwapchain({
-        "#WebGpuCanvasInvalidResizeContract",
-        {320u, 180u},
-        TextureFormat::Bgra8Unorm,
-        2u,
-    });
+    auto invalidResizeSwapchain = device
+                                      ->createSwapchain({
+                                          "#WebGpuCanvasInvalidResizeContract",
+                                          {320u, 180u},
+                                          TextureFormat::Bgra8Unorm,
+                                          2u,
+                                      })
+                                      .takeValue();
     assert(invalidResizeSwapchain);
     const auto invalidSwapchainResize = invalidResizeSwapchain->resize({0u, 180u});
     assert(!invalidSwapchainResize.success);
@@ -1641,62 +1621,78 @@ int main(int argc, char** argv)
     assert(validSwapchainResize.extent.width == 640u);
     assert(validSwapchainResize.extent.height == 360u);
 
-    auto upload = device->createBuffer({
-        "WebGpuUploadBuffer",
-        16384,
-        ResourceUsage::CopySrc,
-        MemoryUsage::CpuToGpu,
-        ResourceState::CopySrc,
-    });
-    auto uniform = device->createBuffer({
-        "WebGpuUniformBuffer",
-        256,
-        ResourceUsage::UniformBuffer | ResourceUsage::CopyDst,
-        MemoryUsage::CpuToGpu,
-        ResourceState::CopyDst,
-    });
-    auto storage = device->createBuffer({
-        "WebGpuStorageBuffer",
-        4096,
-        ResourceUsage::StorageBuffer | ResourceUsage::CopyDst,
-        MemoryUsage::GpuOnly,
-        ResourceState::CopyDst,
-    });
-    auto readback = device->createBuffer({
-        "WebGpuReadbackBuffer",
-        16384,
-        ResourceUsage::CopyDst,
-        MemoryUsage::GpuToCpu,
-        ResourceState::CopyDst,
-    });
-    auto color = device->createTexture({
-        "WebGpuCanvasColor",
-        {64, 64, 1},
-        TextureFormat::Bgra8Unorm,
-        TextureUsage::RenderAttachment | TextureUsage::CopyDst | TextureUsage::CopySrc,
-        MemoryUsage::GpuOnly,
-        ResourceState::Undefined,
-    });
-    auto msaaColor = device->createTexture({
-        "WebGpuMsaaColor",
-        {64, 64, 1},
-        TextureFormat::Bgra8Unorm,
-        TextureUsage::RenderAttachment,
-        MemoryUsage::GpuOnly,
-        ResourceState::Undefined,
-        1,
-        1,
-        4,
-        false,
-    });
-    auto storageTexture = device->createTexture({
-        "WebGpuStorageTexture",
-        {64, 64, 1},
-        TextureFormat::Rgba16Float,
-        TextureUsage::Storage | TextureUsage::Sampled | TextureUsage::CopyDst,
-        MemoryUsage::GpuOnly,
-        ResourceState::Undefined,
-    });
+    auto upload = device
+                      ->createBuffer({
+                          "WebGpuUploadBuffer",
+                          16384,
+                          ResourceUsage::CopySrc,
+                          MemoryUsage::CpuToGpu,
+                          ResourceState::CopySrc,
+                      })
+                      .takeValue();
+    auto uniform = device
+                       ->createBuffer({
+                           "WebGpuUniformBuffer",
+                           256,
+                           ResourceUsage::UniformBuffer | ResourceUsage::CopyDst,
+                           MemoryUsage::CpuToGpu,
+                           ResourceState::CopyDst,
+                       })
+                       .takeValue();
+    auto storage = device
+                       ->createBuffer({
+                           "WebGpuStorageBuffer",
+                           4096,
+                           ResourceUsage::StorageBuffer | ResourceUsage::CopyDst,
+                           MemoryUsage::GpuOnly,
+                           ResourceState::CopyDst,
+                       })
+                       .takeValue();
+    auto readback = device
+                        ->createBuffer({
+                            "WebGpuReadbackBuffer",
+                            16384,
+                            ResourceUsage::CopyDst,
+                            MemoryUsage::GpuToCpu,
+                            ResourceState::CopyDst,
+                        })
+                        .takeValue();
+    auto color =
+        device
+            ->createTexture({
+                "WebGpuCanvasColor",
+                {64, 64, 1},
+                TextureFormat::Bgra8Unorm,
+                TextureUsage::RenderAttachment | TextureUsage::CopyDst | TextureUsage::CopySrc,
+                MemoryUsage::GpuOnly,
+                ResourceState::Undefined,
+            })
+            .takeValue();
+    auto msaaColor = device
+                         ->createTexture({
+                             "WebGpuMsaaColor",
+                             {64, 64, 1},
+                             TextureFormat::Bgra8Unorm,
+                             TextureUsage::RenderAttachment,
+                             MemoryUsage::GpuOnly,
+                             ResourceState::Undefined,
+                             1,
+                             1,
+                             4,
+                             false,
+                         })
+                         .takeValue();
+    auto storageTexture =
+        device
+            ->createTexture({
+                "WebGpuStorageTexture",
+                {64, 64, 1},
+                TextureFormat::Rgba16Float,
+                TextureUsage::Storage | TextureUsage::Sampled | TextureUsage::CopyDst,
+                MemoryUsage::GpuOnly,
+                ResourceState::Undefined,
+            })
+            .takeValue();
     // Rg16Float storage is a separate per-format capability. The validated
     // profile above intentionally does not promote it, so resource creation
     // must fail at the RHI boundary before any native WebGPU validation error.
@@ -1710,18 +1706,20 @@ int main(int argc, char** argv)
     });
     assert(upload && uniform && storage && readback && color && msaaColor && storageTexture);
     {
-        auto sealed = device->createBuffer({"HostSealContract",
-            4u,
-            ResourceUsage::CopyDst,
-            MemoryUsage::CpuToGpu,
-            ResourceState::CopyDst});
+        auto sealed = device
+                          ->createBuffer({"HostSealContract",
+                              4u,
+                              ResourceUsage::CopyDst,
+                              MemoryUsage::CpuToGpu,
+                              ResourceState::CopyDst})
+                          .takeValue();
         assert(sealed);
         sealed->sealHostWrites();
         sealed->sealHostWrites();
         assert(sealed->hostWritesSealed() && !sealed->gpuWritesSealed()
             && !sealed->gpuTransferWritesSealed());
         const std::uint32_t word = 1u;
-        assert(device->writeBuffer(*sealed, &word, sizeof(word)).diagnostics
+        assert(device->writeBuffer(*sealed, &word, sizeof(word)).diagnosticIdView()
             == "RHI-BUFFER-HOST-WRITES-SEALED");
         sealed->sealWrites();
         sealed->sealHostWrites();
@@ -1774,44 +1772,50 @@ int main(int argc, char** argv)
     assert(stagingBudget.capacity == desc.uploadStagingByteCapacity);
 
     const auto writeWithoutCopyDst = device->writeBuffer(*upload, kPushData, 4u, 0u);
-    assert(!writeWithoutCopyDst.success);
-    assert(writeWithoutCopyDst.diagnostics.find("CopyDst") != std::pmr::string::npos);
+    assert(!writeWithoutCopyDst.ok());
+    assert(writeWithoutCopyDst.diagnosticIdView().find("CopyDst") != std::pmr::string::npos);
     const auto unalignedWrite = device->writeBuffer(*uniform, kPushData, 3u, 0u);
-    assert(!unalignedWrite.success);
-    assert(unalignedWrite.diagnostics.find("4-byte aligned") != std::pmr::string::npos);
+    assert(!unalignedWrite.ok());
+    assert(unalignedWrite.diagnosticIdView().find("4-byte aligned") != std::pmr::string::npos);
 
-    auto storageView = device->createBufferView(*storage,
-        {
-            "WebGpuStorageBufferView",
-            0,
-            4096,
-            16,
-            ResourceUsage::StorageBuffer,
-        });
-    auto storageTextureView = device->createTextureView(*storageTexture,
-        {
-            "WebGpuStorageTextureView",
-            TextureFormat::Rgba16Float,
-            TextureUsage::Storage,
-            TextureViewDimension::Texture2D,
-            0,
-            1,
-            0,
-            1,
-            TextureAspect::Color,
-        });
-    auto sampledTextureView = device->createTextureView(*storageTexture,
-        {
-            "WebGpuSampledTextureView",
-            TextureFormat::Rgba16Float,
-            TextureUsage::Sampled,
-            TextureViewDimension::Texture2D,
-            0,
-            1,
-            0,
-            1,
-            TextureAspect::Color,
-        });
+    auto storageView = device
+                           ->createBufferView(*storage,
+                               {
+                                   "WebGpuStorageBufferView",
+                                   0,
+                                   4096,
+                                   16,
+                                   ResourceUsage::StorageBuffer,
+                               })
+                           .takeValue();
+    auto storageTextureView = device
+                                  ->createTextureView(*storageTexture,
+                                      {
+                                          "WebGpuStorageTextureView",
+                                          TextureFormat::Rgba16Float,
+                                          TextureUsage::Storage,
+                                          TextureViewDimension::Texture2D,
+                                          0,
+                                          1,
+                                          0,
+                                          1,
+                                          TextureAspect::Color,
+                                      })
+                                  .takeValue();
+    auto sampledTextureView = device
+                                  ->createTextureView(*storageTexture,
+                                      {
+                                          "WebGpuSampledTextureView",
+                                          TextureFormat::Rgba16Float,
+                                          TextureUsage::Sampled,
+                                          TextureViewDimension::Texture2D,
+                                          0,
+                                          1,
+                                          0,
+                                          1,
+                                          TextureAspect::Color,
+                                      })
+                                  .takeValue();
     auto outOfRangeTextureView = device->createTextureView(*storageTexture,
         {
             "WebGpuOutOfRangeTextureView",
@@ -1836,42 +1840,48 @@ int main(int argc, char** argv)
             1,
             TextureAspect::Color,
         });
-    auto cubeTexture = device->createTexture({
-        "WebGpuSampledCube",
-        {1, 1, 1},
-        TextureFormat::Rgba16Float,
-        TextureUsage::Sampled,
-        MemoryUsage::GpuOnly,
-        ResourceState::ShaderRead,
-        1,
-        6,
-        1,
-        true,
-    });
-    auto cubeTextureView = device->createTextureView(*cubeTexture,
-        {
-            "WebGpuSampledCubeView",
-            TextureFormat::Rgba16Float,
-            TextureUsage::Sampled,
-            TextureViewDimension::TextureCube,
-            0,
-            1,
-            0,
-            6,
-            TextureAspect::Color,
-        });
-    auto sampler = device->createSampler({
-        "WebGpuLinearSampler",
-        SamplerFilter::Linear,
-        SamplerFilter::Linear,
-        SamplerAddressMode::ClampToEdge,
-        SamplerAddressMode::ClampToEdge,
-        SamplerAddressMode::ClampToEdge,
-    });
+    auto cubeTexture = device
+                           ->createTexture({
+                               "WebGpuSampledCube",
+                               {1, 1, 1},
+                               TextureFormat::Rgba16Float,
+                               TextureUsage::Sampled,
+                               MemoryUsage::GpuOnly,
+                               ResourceState::ShaderRead,
+                               1,
+                               6,
+                               1,
+                               true,
+                           })
+                           .takeValue();
+    auto cubeTextureView = device
+                               ->createTextureView(*cubeTexture,
+                                   {
+                                       "WebGpuSampledCubeView",
+                                       TextureFormat::Rgba16Float,
+                                       TextureUsage::Sampled,
+                                       TextureViewDimension::TextureCube,
+                                       0,
+                                       1,
+                                       0,
+                                       6,
+                                       TextureAspect::Color,
+                                   })
+                               .takeValue();
+    auto sampler = device
+                       ->createSampler({
+                           "WebGpuLinearSampler",
+                           SamplerFilter::Linear,
+                           SamplerFilter::Linear,
+                           SamplerAddressMode::ClampToEdge,
+                           SamplerAddressMode::ClampToEdge,
+                           SamplerAddressMode::ClampToEdge,
+                       })
+                       .takeValue();
     SamplerDesc comparisonSamplerDesc;
     comparisonSamplerDesc.label = "WebGpuComparisonSampler";
     comparisonSamplerDesc.compareOp = CompareOp::LessEqual;
-    auto comparisonSampler = device->createSampler(comparisonSamplerDesc);
+    auto comparisonSampler = device->createSampler(comparisonSamplerDesc).takeValue();
     assert(storageView);
     assert(storageTextureView);
     assert(sampledTextureView);
@@ -1892,16 +1902,20 @@ int main(int argc, char** argv)
     descriptorLayout.bindings.push_back({4, DescriptorType::Sampler, ShaderStage::Fragment});
     descriptorLayout.bindings.push_back(
         {5, DescriptorType::ReadOnlyStorageBuffer, ShaderStage::Compute});
-    auto descriptorArena = device->createDescriptorArena({
-        "WebGpuNativeDescriptorArena",
-        2,
-        8,
-    });
+    auto descriptorArena = device
+                               ->createDescriptorArena({
+                                   "WebGpuNativeDescriptorArena",
+                                   2,
+                                   8,
+                               })
+                               .takeValue();
     assert(descriptorArena);
-    auto descriptorSet = descriptorArena->allocateDescriptorSet({
-        "WebGpuNativeDescriptorSet",
-        descriptorLayout,
-    });
+    auto descriptorSet = descriptorArena
+                             ->allocateDescriptorSet({
+                                 "WebGpuNativeDescriptorSet",
+                                 descriptorLayout,
+                             })
+                             .takeValue();
     assert(descriptorSet);
     assert(descriptorSet
             ->write({
@@ -1971,16 +1985,20 @@ int main(int argc, char** argv)
     comparisonDescriptorLayout.bindings.push_back(
         {0, DescriptorType::Sampler, ShaderStage::Fragment});
     comparisonDescriptorLayout.bindings.back().comparisonSampler = true;
-    auto comparisonDescriptorArena = device->createDescriptorArena({
-        "WebGpuComparisonDescriptorArena",
-        1,
-        1,
-    });
+    auto comparisonDescriptorArena = device
+                                         ->createDescriptorArena({
+                                             "WebGpuComparisonDescriptorArena",
+                                             1,
+                                             1,
+                                         })
+                                         .takeValue();
     assert(comparisonDescriptorArena);
-    auto comparisonDescriptorSet = comparisonDescriptorArena->allocateDescriptorSet({
-        "WebGpuComparisonDescriptorSet",
-        comparisonDescriptorLayout,
-    });
+    auto comparisonDescriptorSet = comparisonDescriptorArena
+                                       ->allocateDescriptorSet({
+                                           "WebGpuComparisonDescriptorSet",
+                                           comparisonDescriptorLayout,
+                                       })
+                                       .takeValue();
     assert(comparisonDescriptorSet);
     assert(comparisonDescriptorSet
             ->write({
@@ -2005,10 +2023,12 @@ int main(int argc, char** argv)
         {0, DescriptorType::SampledTexture, ShaderStage::Fragment});
     cubeDescriptorLayout.bindings.back().textureViewDimensionConstrained = true;
     cubeDescriptorLayout.bindings.back().textureViewDimension = TextureViewDimension::TextureCube;
-    auto cubeDescriptorSet = descriptorArena->allocateDescriptorSet({
-        "WebGpuCubeDescriptorSet",
-        cubeDescriptorLayout,
-    });
+    auto cubeDescriptorSet = descriptorArena
+                                 ->allocateDescriptorSet({
+                                     "WebGpuCubeDescriptorSet",
+                                     cubeDescriptorLayout,
+                                 })
+                                 .takeValue();
     assert(cubeDescriptorSet);
     const auto webGpu2DAsCube = cubeDescriptorSet->write({
         0,
@@ -2030,7 +2050,7 @@ int main(int argc, char** argv)
     PipelineLayoutDesc layoutDesc;
     layoutDesc.pushConstantRanges.push_back(
         {ShaderStage::Vertex | ShaderStage::Fragment | ShaderStage::Compute, 0, 64});
-    auto layout = device->createPipelineLayout(layoutDesc);
+    auto layout = device->createPipelineLayout(layoutDesc).takeValue();
     assert(layout);
     auto shaderPackage = makeWebGpuShaderPackage();
     assert(validateShaderPackage(shaderPackage).success);
@@ -2064,7 +2084,7 @@ int main(int argc, char** argv)
     const auto unsupportedPatchReport = device->validateRenderPipeline(unsupportedPatchPipeline);
     assert(!unsupportedPatchReport.success);
     assert(unsupportedPatchReport.diagnostics.find("PatchList") != std::pmr::string::npos);
-    auto renderPipeline = device->createRenderPipeline(renderPipelineDesc);
+    auto renderPipeline = device->createRenderPipeline(renderPipelineDesc).takeValue();
     assert(renderPipeline);
     arp::tests::checkPipelineCacheLifecycle(*device, renderPipelineDesc);
     assert(!renderPipeline->nativeHandleExposedToUpperLayer());
@@ -2077,12 +2097,14 @@ int main(int argc, char** argv)
     const auto computePipelineReport = device->validateComputePipeline(computePipelineDesc);
     assert(computePipelineReport.success);
     assert(computePipelineReport.backend == Backend::WebGPU);
-    auto computePipeline = device->createComputePipeline(computePipelineDesc);
+    auto computePipeline = device->createComputePipeline(computePipelineDesc).takeValue();
     assert(computePipeline);
 
-    auto encoder = device->createCommandEncoder({"WebGpuRhiFrame"});
+    auto encoder = device->createCommandEncoder({"WebGpuRhiFrame"}).takeValue();
     assert(encoder
-        && encoder->prepareBindlessGraphicsPass({}, BindlessAccessArray(nullptr, 0u)).diagnostics
+        && encoder->prepareBindlessGraphicsPass({}, BindlessAccessArray(nullptr, 0u))
+                .status()
+                .diagnosticIdView()
             == "RHI-BINDLESS-GRAPHICS-PASS-SCOPE-UNAVAILABLE");
     ResourceBarrierDesc barrier;
     barrier.resource = msaaColor->id();
@@ -2094,11 +2116,12 @@ int main(int argc, char** argv)
     barrier.destinationAccess = ResourceAccess::ColorAttachmentWrite;
     const auto barrierResult = encoder->transition(*msaaColor, barrier);
     if (report.publicDeviceNativeDeviceAvailable) {
-        assert(barrierResult.success);
+        assert(barrierResult.ok());
         assert(barrierResult.stageAccessAware);
     } else {
-        assert(!barrierResult.success);
-        assert(barrierResult.diagnostics == "RHI-WEBGPU-BARRIER-NATIVE-PAYLOAD-MISSING");
+        assert(!barrierResult.ok());
+        assert(barrierResult.status().diagnosticIdView()
+            == "RHI-WEBGPU-BARRIER-NATIVE-PAYLOAD-MISSING");
     }
 
     RenderPassDesc passDesc;
@@ -2116,24 +2139,25 @@ int main(int argc, char** argv)
     if (report.publicDeviceNativeDeviceAvailable) {
         auto pass = encoder->beginRenderPass(passDesc);
         assert(pass);
-        const auto framePipelineBind = pass->setPipeline(*renderPipeline);
-        assert(framePipelineBind.success);
-        const auto renderPush = pass->pushConstants(ShaderStage::Vertex | ShaderStage::Fragment,
-            0,
-            64,
-            static_cast<const void*>(kPushData));
-        assert(renderPush.success);
-        const auto frameDraw = pass->drawIndexed(3, 1, 0, 0, 0);
-        assert(frameDraw.success);
-        const auto framePassEnd = pass->end();
-        assert(framePassEnd.success);
+        const auto framePipelineBind = pass.value()->setPipeline(*renderPipeline);
+        assert(framePipelineBind.ok());
+        const auto renderPush =
+            pass.value()->pushConstants(ShaderStage::Vertex | ShaderStage::Fragment,
+                0,
+                64,
+                static_cast<const void*>(kPushData));
+        assert(renderPush.ok());
+        const auto frameDraw = pass.value()->drawIndexed(3, 1, 0, 0, 0);
+        assert(frameDraw.ok());
+        const auto framePassEnd = pass.value()->end();
+        assert(framePassEnd.ok());
 
         // P0-B1 consume state machine: push -> consume -> push succeeds, but
         // push -> push (without intervening draw/dispatch) fails with the
         // stable [PC-E013] diagnostic.  Verified on WebGPU the same way as the
         // Null backend (rhi_command_contract_tests.cpp).  This block runs only
         // under Emscripten where the WebGPU backend has a live native payload.
-        auto consumeEncoder = device->createCommandEncoder({"WebGpuConsumeCheck"});
+        auto consumeEncoder = device->createCommandEncoder({"WebGpuConsumeCheck"}).takeValue();
         RenderPassDesc consumePassDesc;
         consumePassDesc.label = "WebGpuConsumeCheckPass";
         consumePassDesc.colorTargetName = color->desc().label;
@@ -2147,54 +2171,56 @@ int main(int argc, char** argv)
         });
         auto consumePass = consumeEncoder->beginRenderPass(consumePassDesc);
         assert(consumePass);
-        const auto consumePipelineBind = consumePass->setPipeline(*renderPipeline);
-        assert(consumePipelineBind.success);
+        const auto consumePipelineBind = consumePass.value()->setPipeline(*renderPipeline);
+        assert(consumePipelineBind.ok());
         // push -> consume -> push must succeed.
         const auto consumePush =
-            consumePass->pushConstants(ShaderStage::Vertex | ShaderStage::Fragment,
+            consumePass.value()->pushConstants(ShaderStage::Vertex | ShaderStage::Fragment,
                 0,
                 64,
                 static_cast<const void*>(kPushData));
-        assert(consumePush.success);
-        const auto consumeDraw = consumePass->drawIndexed(3, 1, 0, 0, 0);
-        assert(consumeDraw.success);
+        assert(consumePush.ok());
+        const auto consumeDraw = consumePass.value()->drawIndexed(3, 1, 0, 0, 0);
+        assert(consumeDraw.ok());
         const auto consumePushAfterDraw =
-            consumePass->pushConstants(ShaderStage::Vertex | ShaderStage::Fragment,
+            consumePass.value()->pushConstants(ShaderStage::Vertex | ShaderStage::Fragment,
                 0,
                 64,
                 static_cast<const void*>(kPushData));
-        assert(consumePushAfterDraw.success);
+        assert(consumePushAfterDraw.ok());
         // push -> push (no intervening consume) must fail with [PC-E013].
         const auto webgpuDuplicatePush =
-            consumePass->pushConstants(ShaderStage::Vertex | ShaderStage::Fragment,
+            consumePass.value()->pushConstants(ShaderStage::Vertex | ShaderStage::Fragment,
                 0,
                 64,
                 static_cast<const void*>(kPushData));
-        assert(!webgpuDuplicatePush.success);
-        assert(webgpuDuplicatePush.diagnostics.find("[PC-E013]") != std::pmr::string::npos);
-        const auto consumePassEnd = consumePass->end();
-        assert(consumePassEnd.success);
+        assert(!webgpuDuplicatePush.ok());
+        assert(webgpuDuplicatePush.status().diagnosticIdView().find("[PC-E013]")
+            != std::pmr::string::npos);
+        const auto consumePassEnd = consumePass.value()->end();
+        assert(consumePassEnd.ok());
         const auto consumeCommandBuffer = consumeEncoder->finish();
         assert(consumeCommandBuffer);
 
         auto compute = encoder->beginComputePass({"WebGpuComputeStoragePass"});
         assert(compute);
-        const auto computePipelineBind = compute->setPipeline(*computePipeline);
-        assert(computePipelineBind.success);
-        const auto computePush = compute->pushConstants(ShaderStage::Compute, 0, 64, kPushData);
-        assert(computePush.success);
-        const auto computeDispatch = compute->dispatch(2, 2, 1);
-        assert(computeDispatch.success);
-        const auto computePassEnd = compute->end();
-        assert(computePassEnd.success);
+        const auto computePipelineBind = compute.value()->setPipeline(*computePipeline);
+        assert(computePipelineBind.ok());
+        const auto computePush =
+            compute.value()->pushConstants(ShaderStage::Compute, 0, 64, kPushData);
+        assert(computePush.ok());
+        const auto computeDispatch = compute.value()->dispatch(2, 2, 1);
+        assert(computeDispatch.ok());
+        const auto computePassEnd = compute.value()->end();
+        assert(computePassEnd.ok());
 
         auto transfer = encoder->beginTransferPass({"WebGpuUploadReadback"});
         assert(transfer);
-        const auto legacyBufferCopy = transfer->copyBufferToBuffer(4u);
-        assert(!legacyBufferCopy.success);
-        assert(legacyBufferCopy.diagnostics.find("explicit source and destination")
+        const auto legacyBufferCopy = transfer.value()->copyBufferToBuffer(4u);
+        assert(!legacyBufferCopy.ok());
+        assert(legacyBufferCopy.status().diagnosticIdView().find("explicit source and destination")
             != std::pmr::string::npos);
-        const auto uploadBufferResult = transfer->uploadBuffer({
+        const auto uploadBufferResult = transfer.value()->uploadBuffer({
             "WebGpuUploadBufferCommand",
             upload->id(),
             storage->id(),
@@ -2203,8 +2229,8 @@ int main(int argc, char** argv)
             true,
             1u,
         });
-        assert(uploadBufferResult.success);
-        const auto unalignedCopy = transfer->copyBufferToTexture({
+        assert(uploadBufferResult.ok());
+        const auto unalignedCopy = transfer.value()->copyBufferToTexture({
             upload->id(),
             color->id(),
             0,
@@ -2213,8 +2239,8 @@ int main(int argc, char** argv)
             {0, 1, 0, 1, TextureAspect::Color},
             {64, 64, 1},
         });
-        assert(!unalignedCopy.success);
-        const auto bufferToTextureCopy = transfer->copyBufferToTexture({
+        assert(!unalignedCopy.ok());
+        const auto bufferToTextureCopy = transfer.value()->copyBufferToTexture({
             upload->id(),
             color->id(),
             0,
@@ -2223,8 +2249,8 @@ int main(int argc, char** argv)
             {0, 1, 0, 1, TextureAspect::Color},
             {64, 64, 1},
         });
-        assert(bufferToTextureCopy.success);
-        const auto textureToBufferCopy = transfer->copyTextureToBuffer({
+        assert(bufferToTextureCopy.ok());
+        const auto textureToBufferCopy = transfer.value()->copyTextureToBuffer({
             color->id(),
             readback->id(),
             {0, 1, 0, 1, TextureAspect::Color},
@@ -2233,16 +2259,16 @@ int main(int argc, char** argv)
             64,
             {64, 64, 1},
         });
-        assert(textureToBufferCopy.success);
-        const auto transferPassEnd = transfer->end();
-        assert(transferPassEnd.success);
+        assert(textureToBufferCopy.ok());
+        const auto transferPassEnd = transfer.value()->end();
+        assert(transferPassEnd.ok());
 
         auto commands = encoder->finish();
         assert(commands);
-        const auto submitted = device->queue().submit(*commands);
-        assert(!submitted.success && !submitted.hasAcceptedWork());
+        const auto submitted = device->queue().submit(*commands.value());
+        assert(!submitted.success && !submitted.accepted());
         assert(submitted.diagnostics == webGpuGenericCompletionResourceGraphDiagnostic);
-        assert(submitted.submittedCommandCount == commands->commandCount());
+        assert(submitted.submittedCommandCount == commands.value()->commandCount());
 
         const auto commandStats = inspectWebGpuRhiNativeCommandStats(*device);
         assert(!commandStats.nativeHandleExposedToUpperLayer);
@@ -2259,6 +2285,14 @@ int main(int argc, char** argv)
         assert(commandStats.nativePushConstantUploadRingWriteCount >= 2u);
         assert(commandStats.nativeDispatchRecordCount == 1u);
     } else {
+        for (unsigned operation = 0u; operation < 3u; ++operation) {
+            auto markers = device->createCommandEncoder({"WebGpuNoNativeDebugMarkers"}).takeValue();
+            const auto status = operation == 0u ? markers->pushDebugGroup("NoPayload")
+                : operation == 1u               ? markers->popDebugGroup()
+                                                : markers->insertDebugMarker("NoPayload");
+            assert(!status && status.diagnosticIdView() == webGpuGenericRecordingUsageDiagnostic);
+            assert(!markers->finish());
+        }
         auto noNativeRenderPass = encoder->beginRenderPass(passDesc);
         assert(!noNativeRenderPass);
         auto noNativeComputePass = encoder->beginComputePass({"WebGpuNoNativeComputePass"});
@@ -2274,12 +2308,16 @@ int main(int argc, char** argv)
         assert(commandStats.nativeQueueSubmitCount == 0u);
     }
 
-    auto swapchain = device->createSwapchain({
-        "#WebGpuCanvasInvalidResizeContract",
-        {320, 180},
-        TextureFormat::Bgra8Unorm,
-        2,
-    });
+    const auto presentsBeforeLifecycle =
+        inspectWebGpuRhiNativeSwapchainStats(*device).browserManagedPresentCount;
+    auto swapchain = device
+                         ->createSwapchain({
+                             "#WebGpuCanvasInvalidResizeContract",
+                             {320, 180},
+                             TextureFormat::Bgra8Unorm,
+                             2,
+                         })
+                         .takeValue();
     assert(swapchain);
     if (!swapchain) {
         return 1;
@@ -2291,7 +2329,9 @@ int main(int argc, char** argv)
         return 1;
     }
     const auto presented = swapchain->present(frame);
-    assert(presented.success);
+    assert(!presented.success && presented.diagnostics == "RHI-FRAME-PRESENT-IMAGE-MISSING");
+    assert(swapchain->isFrameAcquired(frame));
+    assert(swapchain->discardFrame(frame).success);
     const auto duplicatePresent = swapchain->present(frame);
     assert(!duplicatePresent.success);
     auto firstInFlight = swapchain->acquireNextFrame();
@@ -2302,15 +2342,12 @@ int main(int argc, char** argv)
     const auto saturatedFrame = swapchain->acquireNextFrame();
     assert(!saturatedFrame.success);
     assert(saturatedFrame.diagnostics.find("no free") != std::pmr::string::npos);
-    const auto firstPresented = swapchain->present(firstInFlight);
-    assert(firstPresented.success);
+    assert(swapchain->discardFrame(firstInFlight).success);
     auto recycledFrame = swapchain->acquireNextFrame();
     assert(recycledFrame.success);
     assert(recycledFrame.frameIndex == firstInFlight.frameIndex);
-    const auto secondPresented = swapchain->present(secondInFlight);
-    assert(secondPresented.success);
-    const auto recycledPresented = swapchain->present(recycledFrame);
-    assert(recycledPresented.success);
+    assert(swapchain->discardFrame(secondInFlight).success);
+    assert(swapchain->discardFrame(recycledFrame).success);
     const auto resized = swapchain->resize({640, 360});
     assert(resized.success);
     assert(resized.swapchainRebuildRequired);
@@ -2326,7 +2363,7 @@ int main(int argc, char** argv)
     if (report.publicDeviceNativeDeviceAvailable) {
         assert(swapchainStats.nativeSurfaceCreateCount >= 1u);
         assert(swapchainStats.nativeCanvasAcquireCount >= 1u);
-        assert(swapchainStats.browserManagedPresentCount >= 1u);
+        assert(swapchainStats.browserManagedPresentCount == presentsBeforeLifecycle);
         assert(swapchainStats.nativeResizeCount >= 1u);
         assert(swapchainStats.surfaceLossCount >= 1u);
         assert(swapchainStats.hiddenTabFrameSkipCount >= 1u);

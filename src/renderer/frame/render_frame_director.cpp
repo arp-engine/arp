@@ -1,8 +1,6 @@
 #include "renderer/frame/render_frame_director.h"
 
 #include "renderer/pipeline/scene_runtime_pipeline_payload.h"
-#include "renderer/scene_runtime_frame.h"
-#include "renderer/scene_runtime_frame_rhi_planner.h"
 
 #include <array>
 #include <cstdint>
@@ -47,11 +45,6 @@ bool isUnknownAdapterResult(const RenderFramePayloadAdapterResult& result)
         && result.diagnostics[0].code == RenderFramePayloadAdapterDiagnosticCode::UnknownAdapter;
 }
 
-bool isBackbufferAttachment(const RenderFrameAttachmentUse& use)
-{
-    return use.attachmentId == "Backbuffer";
-}
-
 struct PreparedSubmitBuildResult {
     bool success = true;
     bool required = false;
@@ -75,35 +68,8 @@ const RendererSceneRuntimeFrame* sceneRuntimeFrameFromIntent(const RenderFrameIn
     if (intent.sceneRequirements.empty()) {
         return nullptr;
     }
-    return static_cast<const RendererSceneRuntimeFrame*>(
-        intent.sceneRequirements.front().rendererFrame);
-}
-
-RendererSceneRuntimeFrameRhiPlannerDesc plannerDescFrom(
-    const RenderFramePreparedRendererFrameConfig& config,
-    const RendererRhiFramePlanDesc* preparedFramePlan)
-{
-    RendererSceneRuntimeFrameRhiPlannerDesc desc;
-    desc.frameSlot = preparedFramePlan != nullptr ? preparedFramePlan->frameSlot : 0u;
-    desc.descriptorSetCount = 2u;
-    desc.descriptorLayoutNameCount = 2u;
-    desc.maxMaterialResourceCount = config.maxMaterialResourceCount;
-    desc.pushConstantSizeBytes = config.pushConstantSizeBytes;
-    desc.pipelinePushConstantCapacityBytes = config.pipelinePushConstantCapacityBytes;
-    desc.maxDrawCommandCount = config.maxDrawCommandsPerPass;
-    return desc;
-}
-
-RendererSceneRuntimeFrameRhiPlanRequest plannerRequestFrom(
-    const RenderFrameIntent& intent, const RendererSceneRuntimeFrame& frame)
-{
-    RendererSceneRuntimeFrameRhiPlanRequest request;
-    request.frame = &frame;
-    request.requiresMultiplePhysicalPasses = intent.requiresMultiplePhysicalPasses;
-    request.hasExplicitAttachmentContract = intent.hasExplicitAttachmentContract;
-    request.hasExplicitPostprocessContract = intent.hasExplicitPostprocessContract;
-    request.hasExplicitOffscreenContract = intent.hasExplicitOffscreenContract;
-    return request;
+    const auto& frame = intent.sceneRequirements.front().rendererFrame;
+    return frame ? &*frame : nullptr;
 }
 
 PreparedSubmitBuildResult buildPreparedSubmitRequirement(
@@ -124,26 +90,33 @@ PreparedSubmitBuildResult buildPreparedSubmitRequirement(
     }
 
     const auto expectedDrawCount = static_cast<std::uint32_t>(frame->drawItemCount());
-    RendererRhiFramePlanDesc framePlan;
-    if (config.preparedFramePlan != nullptr) {
-        framePlan = *config.preparedFramePlan;
-    } else {
-        RendererSceneRuntimeFrameRhiPlanner planner(
-            plannerDescFrom(config, config.preparedFramePlan));
-        const auto planned = planner.plan(plannerRequestFrom(intent, *frame));
-        if (!planned.ok()) {
-            result.success = false;
-            result.diagnostics = "RenderFrameDirector prepared submit planning failed: "
-                + planned.diagnostic().message;
-            return result;
-        }
-        framePlan = planned.framePlan();
+    if (config.preparedFramePlan == nullptr) {
+        result.success = false;
+        result.diagnostics =
+            "RENDER-FRAME-PREPARED-PLAN-MISSING: scene-runtime counts cannot generate executable draw arguments.";
+        return result;
     }
+    auto framePlan = *config.preparedFramePlan;
 
     if (sceneDrawCommandCount(framePlan) != expectedDrawCount) {
         result.success = false;
         result.diagnostics =
             "RenderFrameDirector prepared submit rejected a payload whose draw contract differs from the prepared frame plan.";
+        return result;
+    }
+
+    for (const auto& drawPlan : framePlan.drawPlans) {
+        if (drawPlan.drawCommands.size() != drawPlan.drawCommandCount) {
+            result.success = false;
+            result.diagnostics =
+                "RENDER-FRAME-DRAW-ARGUMENTS-MISSING: prepared submit requires owned explicit draw arguments.";
+            return result;
+        }
+    }
+    const auto bridged = buildRendererRhiFramePlan(config.framePlanBridge, framePlan);
+    if (!bridged.success) {
+        result.success = false;
+        result.diagnostics = "RenderFrameDirector prepared submit rejected: " + bridged.diagnostics;
         return result;
     }
 
@@ -160,27 +133,6 @@ PreparedSubmitBuildResult buildPreparedSubmitRequirement(
     result.requirement.backendSpecificBranchingRequired = config.backendSpecificBranchingRequired;
     result.requirement.nativeHandleExposedToUpperLayer = config.nativeHandleExposedToUpperLayer;
     return result;
-}
-
-void recordPassDeclaration(render_graph::FrameGraph& graph,
-    render_graph::TextureHandle backbuffer,
-    const RenderPassDeclaration& pass)
-{
-    auto builder = graph.addPass(pass.id);
-    for (const auto& attachmentUse : pass.attachmentUses) {
-        if (!isBackbufferAttachment(attachmentUse)) {
-            continue;
-        }
-        if (attachmentUse.access == RenderFrameAttachmentAccess::Read) {
-            builder.read(backbuffer, attachmentUse.state);
-        } else if (attachmentUse.state == rhi::ResourceState::ColorAttachment) {
-            builder.writeAttachment(
-                backbuffer, attachmentUse.state, rhi::LoadOp::Load, rhi::StoreOp::Store);
-        } else {
-            builder.write(backbuffer, attachmentUse.state);
-        }
-    }
-    builder.execute([](render_graph::RenderContext&) {});
 }
 
 } // namespace
@@ -203,32 +155,6 @@ RenderPassProviderRegistrationResult RenderFrameDirector::registerPassProvider(
     const IRenderPassProvider& provider)
 {
     return passProviders_.registerProvider(provider);
-}
-
-RenderFeatureResult RenderFrameDirector::registerFeature(IExecutableRenderFeature& feature)
-{
-    return features_.registerFeature(feature);
-}
-
-RenderFeatureResult RenderFrameDirector::createFeatures(const RenderFeatureCreateContext& context)
-{
-    return features_.create(context);
-}
-
-RenderFeatureResult RenderFrameDirector::resizeFeatures(rhi::Extent2D extent)
-{
-    return features_.resize(extent);
-}
-
-RenderFeatureResult RenderFrameDirector::contributeFeatures(
-    const RenderFeatureGraphContext& context)
-{
-    return features_.contributeGraph(context);
-}
-
-void RenderFrameDirector::releaseFeatures() noexcept
-{
-    features_.release();
 }
 
 RenderFrameDirectorResult RenderFrameDirector::failure(
@@ -258,9 +184,11 @@ RenderFrameDirectorResult RenderFrameDirector::legacyFallback(
     auto compositionContext = request.compositionContext;
     if (request.workload.legacySceneFallback().enabled()) {
         const auto& fallbackPayload = request.workload.legacySceneFallback().payload();
-        compositionContext.request.pipelinePayload = fallbackPayload.object;
-        compositionContext.request.pipelinePayloadContractName = fallbackPayload.contractName;
-        compositionContext.request.pipelinePayloadContractVersion = fallbackPayload.contractVersion;
+        compositionContext.request.ownedPayload = fallbackPayload;
+    } else {
+        compositionContext.request.ownedPayload = request.workload.scene().enabled()
+            ? request.workload.scene().payload()
+            : OwnedRenderPayload{};
     }
 
     auto frameFeatures = request.frameFeatures;
@@ -300,6 +228,7 @@ RenderFrameDirectorResult RenderFrameDirector::compose(
 
     bool sawEnabledPayload = false;
     bool emittedProviderPass = false;
+    bool missingExecutableSubmit = false;
     for (const auto* section : enabledSections(request.workload)) {
         if (section == nullptr || !section->enabled()) {
             continue;
@@ -321,23 +250,25 @@ RenderFrameDirectorResult RenderFrameDirector::compose(
                 firstProviderDiagnostic(provided));
         }
 
-        for (const auto& pass : provided.passes) {
-            recordPassDeclaration(request.graph, request.backbuffer, pass);
-            result.decision.graphPasses.push_back({
-                pass.id,
-                pass.stage,
-                pass.attachmentUses,
-                false,
-            });
-            emittedProviderPass = true;
-        }
-
         auto preparedSubmit =
             buildPreparedSubmitRequirement(adapted.intent, request.preparedRendererFrame);
         if (!preparedSubmit.success) {
             return failure(RenderFrameDirectorDiagnosticCode::PreparedSubmitRejected,
                 preparedSubmit.diagnostics);
         }
+        // Providers describe scheduling intent, not executable GPU work. Keep
+        // these declarations out of FrameGraph, including on later failure or
+        // fallback. Prepared submission executes its own admitted draw plan.
+        for (const auto& pass : provided.passes) {
+            result.decision.graphPasses.push_back({
+                pass.id,
+                pass.stage,
+                pass.attachmentUses,
+                preparedSubmit.required,
+            });
+            emittedProviderPass = true;
+        }
+        missingExecutableSubmit |= !preparedSubmit.required || provided.passes.empty();
         if (preparedSubmit.required) {
             result.decision.mode = RenderFrameExecutionMode::PreparedSubmit;
             result.decision.statusLabel = "Contract Complete";
@@ -349,6 +280,11 @@ RenderFrameDirectorResult RenderFrameDirector::compose(
     if (sawEnabledPayload && !emittedProviderPass && request.legacyPipeline != nullptr) {
         return legacyFallback(
             request, "RenderFrameDirector found no provider coverage for enabled payloads.");
+    }
+
+    if (sawEnabledPayload && missingExecutableSubmit) {
+        return failure(RenderFrameDirectorDiagnosticCode::MissingExecutableSubmit,
+            "RENDER-FRAME-EXECUTABLE-SUBMIT-MISSING: pass declarations cannot execute GPU work; use an admitted prepared submit or an explicitly opted-in pipeline that records graph callbacks.");
     }
 
     return result;

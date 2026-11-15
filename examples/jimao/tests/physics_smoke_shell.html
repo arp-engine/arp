@@ -1,0 +1,11 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><title>ARP native physics validation</title>
+<pre id="output">Running ARP engine physics validation...
+</pre>
+<script>
+var Module={print(text){document.getElementById('output').textContent+=text+'\n';console.log(text);},
+printErr(text){document.getElementById('output').textContent+=text+'\n';console.error(text);},
+onAbort(reason){window.jimaoPhysicsResult={success:false,diagnostic:String(reason)};}};
+</script>
+{{{ SCRIPT }}}
+</html>

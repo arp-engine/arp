@@ -2,6 +2,7 @@
 #include "original_command_pipeline_binding_fixture.h"
 #include "original_typed_cold_command_fixture.h"
 #include "rhi/backends/webgpu/webgpu_canonical_readback_result_storage.h"
+#include "rhi/frontend/descriptor/descriptor_buffer_write_validation.h"
 #include "texture_readback_source_lease_fixture.h"
 #include "webgpu_native_map_execution_probe_fixture.h"
 #include "webgpu_native_submission_probe_fixture.h"
@@ -300,14 +301,14 @@ public:
             core::UniquePtr<rhi::GpuBuffer> candidate;
             {
                 core::CpuMemoryQuotaScope scope(resources);
-                candidate = device.createBuffer(desc);
+                candidate = device.createBuffer(desc).takeValue();
             }
             assert(candidate);
-            auto loss = device.observeOriginalDeviceNativeLoss(id);
-            assert(loss && !id);
+            auto loss = device.observeOriginalDeviceNativeLoss();
+            assert(loss);
             result.initialized[i] = Source::prepareOriginal(device,
                 candidate,
-                *loss,
+                loss.value(),
                 data.data(),
                 size,
                 99u,
@@ -358,7 +359,7 @@ private:
             result.initialized[0]->originalLease(),
             result.initialized[1]->originalLease(),
             result.initialized[2]->originalLease()}};
-        auto first = rhi::OriginalRegisteredPipeline::shareAcceptedOriginal(publish(), id);
+        auto first = rhi::OriginalRegisteredPipeline::shareAcceptedOriginal(publish()).takeValue();
         assert(first);
         using Pipeline = rhi::OriginalCommandGraphicsPipelineSource;
         const auto adapt = [&](const auto& value) {
@@ -644,8 +645,8 @@ private:
         require(id);
         assert(root);
         require(root->materializeOriginalPrototypePlan(stream.stateSequence));
-        auto loss = device.observeOriginalDeviceNativeLoss(id);
-        assert(loss && !id);
+        auto loss = device.observeOriginalDeviceNativeLoss();
+        assert(loss);
         using Closure = rhi_webgpu::WebGpuCanonicalNativeClosure;
         // Every descriptor in the complete seven-Source inventory is bound by
         // this authored program; unused descriptor Sources remain forbidden.
@@ -683,36 +684,60 @@ private:
         const auto before = recording->liveBytes(),
                    allocations = core::defaultCpuAllocator().stats().allocationCount;
         assert(!Closure::prepareOriginalGeometryContentLossBound(
-            root, program, contents.data(), 2u, device, custody, *loss, id));
+            root, program, contents.data(), 2u, device, custody, loss.value(), id));
         assert(id && root->journalEmpty()
             && root->status() == rhi::OriginalCommandStateTransaction::Status::Prepared);
         assert(recording->liveBytes() == before
             && core::defaultCpuAllocator().stats().allocationCount == allocations);
         auto fewerStreams = custody;
         fewerStreams.geometryContent.fetch.maxStreams = 1u;
-        assert(!Closure::prepareOriginalGeometryContentLossBound(
-            root, program, contents.data(), contents.size(), device, fewerStreams, *loss, id));
+        assert(!Closure::prepareOriginalGeometryContentLossBound(root,
+            program,
+            contents.data(),
+            contents.size(),
+            device,
+            fewerStreams,
+            loss.value(),
+            id));
         assert(id && recording->liveBytes() == before
             && core::defaultCpuAllocator().stats().allocationCount == allocations);
         auto lessCustody = custody;
         --lessCustody.maxResourceBindings;
-        assert(!Closure::prepareOriginalGeometryContentLossBound(
-            root, program, contents.data(), contents.size(), device, lessCustody, *loss, id));
+        assert(!Closure::prepareOriginalGeometryContentLossBound(root,
+            program,
+            contents.data(),
+            contents.size(),
+            device,
+            lessCustody,
+            loss.value(),
+            id));
         assert(id && core::StringView(id) == "RHI-WEBGPU-CANONICAL-CLOSURE-BINDING-CAPACITY");
         lessCustody = custody;
         --lessCustody.maxPipelineSources;
-        assert(!Closure::prepareOriginalGeometryContentLossBound(
-            root, program, contents.data(), contents.size(), device, lessCustody, *loss, id));
+        assert(!Closure::prepareOriginalGeometryContentLossBound(root,
+            program,
+            contents.data(),
+            contents.size(),
+            device,
+            lessCustody,
+            loss.value(),
+            id));
         assert(id && core::StringView(id) == "RHI-ORIGINAL-NATIVE-CLOSURE-TYPED-SOURCE-BUDGET");
         lessCustody = custody;
         --lessCustody.maxDescriptorSources;
-        assert(!Closure::prepareOriginalGeometryContentLossBound(
-            root, program, contents.data(), contents.size(), device, lessCustody, *loss, id));
+        assert(!Closure::prepareOriginalGeometryContentLossBound(root,
+            program,
+            contents.data(),
+            contents.size(),
+            device,
+            lessCustody,
+            loss.value(),
+            id));
         assert(id && core::StringView(id) == "RHI-ORIGINAL-NATIVE-CLOSURE-TYPED-SOURCE-BUDGET");
         assert(recording->liveBytes() == before
             && core::defaultCpuAllocator().stats().allocationCount == allocations);
         auto closure = Closure::prepareOriginalGeometryContentLossBound(
-            root, program, contents.data(), contents.size(), device, custody, *loss, id);
+            root, program, contents.data(), contents.size(), device, custody, loss.value(), id);
         require(id);
         assert(closure);
         auto frozen = rhi_webgpu::WebGpuOriginalTypedDependencyDecision::prepareOriginal(
@@ -753,22 +778,24 @@ private:
         core::UniquePtr<rhi::GpuBuffer> buffer;
         {
             core::CpuMemoryQuotaScope allocation(resources);
-            texture = device.createOriginalContentTexture(
-                td, {2u, true, 1u, 1u, 16u, 16u, bytes, 1u}, contentQuota, id);
+            texture = device
+                          .createOriginalContentTexture(
+                              td, {2u, true, 1u, 1u, 16u, 16u, bytes, 1u}, contentQuota)
+                          .takeValue();
             require(id);
             assert(texture);
             rhi::TextureViewDesc vd;
             vd.format = td.format;
             vd.usage = rhi::TextureUsage::RenderAttachment;
             vd.aspect = rhi::TextureAspect::Color;
-            view = device.createTextureView(*texture, vd);
+            view = device.createTextureView(*texture, vd).takeValue();
             assert(view);
             rhi::BufferDesc bd;
             bd.sizeBytes = 512u;
             bd.usage = rhi::ResourceUsage::CopyDst;
             bd.memory = rhi::MemoryUsage::GpuToCpu;
             bd.initialState = rhi::ResourceState::CopyDst;
-            buffer = device.createBuffer(bd);
+            buffer = device.createBuffer(bd).takeValue();
             assert(buffer);
         }
         auto parent = rhi::OriginalCommandTextureLease::prepareOriginal(
@@ -834,7 +861,7 @@ private:
             prepared.initialized[2]->originalLease(),
             destination,
             readback}};
-        auto first = rhi::OriginalRegisteredPipeline::shareAcceptedOriginal(publish(), id);
+        auto first = rhi::OriginalRegisteredPipeline::shareAcceptedOriginal(publish()).takeValue();
         require(id);
         assert(first);
         auto pipeline = rhi::OriginalCommandGraphicsPipelineSource::prepareOriginal(first,
@@ -1132,11 +1159,18 @@ private:
         const std::array<Closure::GeometryContentInput, 3u> contents{{{2u, prepared.initialized[0]},
             {3u, prepared.initialized[1]},
             {4u, prepared.initialized[2]}}};
-        auto loss = device.observeOriginalDeviceNativeLoss(id);
-        require(id);
+        auto loss = device.observeOriginalDeviceNativeLoss();
+        loss.status().requireSuccess();
         assert(loss);
-        auto closure = Closure::prepareOriginalGeometryReadbackLossBound(
-            root, program, joins, contents.data(), contents.size(), device, custody, *loss, id);
+        auto closure = Closure::prepareOriginalGeometryReadbackLossBound(root,
+            program,
+            joins,
+            contents.data(),
+            contents.size(),
+            device,
+            custody,
+            loss.value(),
+            id);
         require(id);
         assert(closure);
         assert(!closure->validate() && closure->closureContractVersion() == 7u
@@ -1208,8 +1242,15 @@ private:
         assert(!Joins::prepareOriginalProgram(root, program, device, &wrong, 1u, join, id));
         auto less = custody;
         less.geometryContent.fetch.maxStreams = 1u;
-        assert(!Closure::prepareOriginalGeometryReadbackLossBound(
-            root, program, joins, contents.data(), contents.size(), device, less, *loss, id));
+        assert(!Closure::prepareOriginalGeometryReadbackLossBound(root,
+            program,
+            joins,
+            contents.data(),
+            contents.size(),
+            device,
+            less,
+            loss.value(),
+            id));
         auto badFreeze = frozenRequest;
         badFreeze.contractVersion = 4u;
         assert(!Frozen::prepareOriginal(closure, badFreeze, id));

@@ -2,8 +2,8 @@
 
 #include "core/math/unsigned_range.h"
 #include "rhi/backends/webgpu/webgpu_transfer_retention.h"
-#include "rhi/frontend/transfer_copy.h"
-#include "rhi/frontend/transfer_validation.h"
+#include "rhi/frontend/transfer/transfer_copy.h"
+#include "rhi/semantics/transfer_validation.h"
 
 namespace arp::rhi_webgpu {
 

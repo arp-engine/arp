@@ -1,7 +1,7 @@
 #pragma once
 #include "rhi/backends/metal/metal_native_commands.h"
 #include "rhi/backends/metal/metal_ordinary_graphics_write.h"
-#include "rhi/frontend/command_recorded_state.h"
+#include "rhi/frontend/command/command_recorded_state.h"
 
 namespace arp::rhi_metal {
 

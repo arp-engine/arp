@@ -2,7 +2,7 @@
 #include "core/memory/cpu_allocator.h"
 #include "resource/internal_asset_package.h"
 #include "resource/prefab_asset_resources.h"
-#include "scriptvm/runtime/value.h"
+#include "script/runtime/value.h"
 #include "tools/asset_importer/script_runner.h"
 
 #include <cstdio>
@@ -25,10 +25,10 @@ int main(int argc, char** argv)
         root / "modules",
         std::filesystem::temp_directory_path() / "arp_asset_importer_script_smoke",
         hostLibrary);
-    arp::core::pmr::Vector<arp::scriptvm::Value> args{&arp::core::defaultCpuMemoryResource()};
-    args.emplace_back(arp::scriptvm::makeString(
+    arp::core::pmr::Vector<arp::script::Value> args{&arp::core::defaultCpuMemoryResource()};
+    args.emplace_back(arp::script::makeString(
         (root / "tests" / "fixtures" / "asset_importer" / "unity_scene.yaml").generic_string()));
-    args.emplace_back(arp::scriptvm::makeString(root.generic_string()));
+    args.emplace_back(arp::script::makeString(root.generic_string()));
 
     const auto result =
         runner.runFile(root / "tests" / "fixtures" / "asset_importer" / "script_smoke.arp", args);
@@ -37,7 +37,7 @@ int main(int argc, char** argv)
         return 1;
     }
     int status = -1;
-    if (!arp::scriptvm::tryGetInt(result.value, status) || status != 0) {
+    if (!arp::script::tryGetInt(result.value, status) || status != 0) {
         std::printf("FAIL: script returned status %d\n", status);
         return 1;
     }
@@ -49,7 +49,7 @@ int main(int argc, char** argv)
         return 1;
     }
     int typedYamlStatus = -1;
-    if (!arp::scriptvm::tryGetInt(typedYaml.value, typedYamlStatus) || typedYamlStatus != 0) {
+    if (!arp::script::tryGetInt(typedYaml.value, typedYamlStatus) || typedYamlStatus != 0) {
         std::printf("FAIL: typed YAML accessors returned status %d\n", typedYamlStatus);
         return 1;
     }
@@ -61,14 +61,14 @@ int main(int argc, char** argv)
         return 1;
     }
     int unityStatus = -1;
-    if (!arp::scriptvm::tryGetInt(unityImport.value, unityStatus) || unityStatus != 0) {
+    if (!arp::script::tryGetInt(unityImport.value, unityStatus) || unityStatus != 0) {
         std::printf("FAIL: unity import returned status %d\n", unityStatus);
         return 1;
     }
 
     const auto modelMetaPath = root / "tests" / "fixtures" / "asset_importer" / "unity_project"
         / "Assets" / "Characters" / "Player.fbx.meta";
-    args[0] = arp::scriptvm::makeString(modelMetaPath.generic_string());
+    args[0] = arp::script::makeString(modelMetaPath.generic_string());
     const auto modelMeta = runner.runFile(
         root / "tests" / "fixtures" / "asset_importer" / "script_unity_import.arp", args);
     if (!modelMeta.success) {
@@ -76,13 +76,13 @@ int main(int argc, char** argv)
         return 1;
     }
     int modelMetaStatus = -1;
-    if (!arp::scriptvm::tryGetInt(modelMeta.value, modelMetaStatus) || modelMetaStatus != 0) {
+    if (!arp::script::tryGetInt(modelMeta.value, modelMetaStatus) || modelMetaStatus != 0) {
         std::printf("FAIL: Unity ModelImporter meta returned status %d\n", modelMetaStatus);
         return 1;
     }
 
     const auto materialPath = root / "tests" / "fixtures" / "asset_importer" / "unity_material.mat";
-    args[0] = arp::scriptvm::makeString(materialPath.generic_string());
+    args[0] = arp::script::makeString(materialPath.generic_string());
     const auto material = runner.runFile(
         root / "tests" / "fixtures" / "asset_importer" / "script_unity_import.arp", args);
     if (!material.success) {
@@ -90,14 +90,14 @@ int main(int argc, char** argv)
         return 1;
     }
     int materialStatus = -1;
-    if (!arp::scriptvm::tryGetInt(material.value, materialStatus) || materialStatus != 0) {
+    if (!arp::script::tryGetInt(material.value, materialStatus) || materialStatus != 0) {
         std::printf("FAIL: Unity Material import returned status %d\n", materialStatus);
         return 1;
     }
 
     const auto controllerPath =
         root / "tests" / "fixtures" / "asset_importer" / "unity_controller.controller";
-    args[0] = arp::scriptvm::makeString(controllerPath.generic_string());
+    args[0] = arp::script::makeString(controllerPath.generic_string());
     const auto controller = runner.runFile(
         root / "tests" / "fixtures" / "asset_importer" / "script_unity_import.arp", args);
     if (!controller.success) {
@@ -105,7 +105,7 @@ int main(int argc, char** argv)
         return 1;
     }
     int controllerStatus = -1;
-    if (!arp::scriptvm::tryGetInt(controller.value, controllerStatus) || controllerStatus != 0) {
+    if (!arp::script::tryGetInt(controller.value, controllerStatus) || controllerStatus != 0) {
         std::printf("FAIL: Unity Animator Controller returned status %d\n", controllerStatus);
         return 1;
     }
@@ -114,10 +114,9 @@ int main(int argc, char** argv)
         root / "tests" / "fixtures" / "asset_importer" / "unity_particle.prefab";
     const auto particleReportPath = std::filesystem::temp_directory_path()
         / "arp_asset_importer_script_smoke_particle_report.yaml";
-    arp::core::pmr::Vector<arp::scriptvm::Value> particleArgs{
-        &arp::core::defaultCpuMemoryResource()};
-    particleArgs.emplace_back(arp::scriptvm::makeString(particlePath.generic_string()));
-    particleArgs.emplace_back(arp::scriptvm::makeString(particleReportPath.generic_string()));
+    arp::core::pmr::Vector<arp::script::Value> particleArgs{&arp::core::defaultCpuMemoryResource()};
+    particleArgs.emplace_back(arp::script::makeString(particlePath.generic_string()));
+    particleArgs.emplace_back(arp::script::makeString(particleReportPath.generic_string()));
     const auto particle = runner.runFileFunction(
         root / "tests" / "fixtures" / "asset_importer" / "script_unity_import.arp",
         "import_particle",
@@ -127,7 +126,7 @@ int main(int argc, char** argv)
         return 1;
     }
     int particleStatus = -1;
-    if (!arp::scriptvm::tryGetInt(particle.value, particleStatus) || particleStatus != 0) {
+    if (!arp::script::tryGetInt(particle.value, particleStatus) || particleStatus != 0) {
         std::printf("FAIL: particle importer returned status %d\n", particleStatus);
         return 1;
     }
@@ -140,11 +139,11 @@ int main(int argc, char** argv)
 
     const auto prefabReportPath = std::filesystem::temp_directory_path()
         / "arp_asset_importer_script_smoke_prefab_report.yaml";
-    arp::core::pmr::Vector<arp::scriptvm::Value> prefabReportArgs{
+    arp::core::pmr::Vector<arp::script::Value> prefabReportArgs{
         &arp::core::defaultCpuMemoryResource()};
-    prefabReportArgs.emplace_back(arp::scriptvm::makeString(particlePath.generic_string()));
-    prefabReportArgs.emplace_back(arp::scriptvm::makeString(root.generic_string()));
-    prefabReportArgs.emplace_back(arp::scriptvm::makeString(prefabReportPath.generic_string()));
+    prefabReportArgs.emplace_back(arp::script::makeString(particlePath.generic_string()));
+    prefabReportArgs.emplace_back(arp::script::makeString(root.generic_string()));
+    prefabReportArgs.emplace_back(arp::script::makeString(prefabReportPath.generic_string()));
     const auto prefabReport = runner.runFileFunction(
         root / "tests" / "fixtures" / "asset_importer" / "script_unity_import.arp",
         "export",
@@ -154,7 +153,7 @@ int main(int argc, char** argv)
         return 1;
     }
     int prefabReportStatus = -1;
-    if (!arp::scriptvm::tryGetInt(prefabReport.value, prefabReportStatus)
+    if (!arp::script::tryGetInt(prefabReport.value, prefabReportStatus)
         || prefabReportStatus != 0) {
         std::printf("FAIL: prefab report returned status %d\n", prefabReportStatus);
         return 1;
@@ -180,18 +179,15 @@ int main(int argc, char** argv)
             / "BoxTextured-glTF" / "CesiumLogoFlat.png",
         particleProjectRoot / "Assets" / "Materials" / "Particle.png",
         std::filesystem::copy_options::overwrite_existing);
-    arp::core::pmr::Vector<arp::scriptvm::Value> particlePackageArgs{
+    arp::core::pmr::Vector<arp::script::Value> particlePackageArgs{
         &arp::core::defaultCpuMemoryResource()};
-    particlePackageArgs.emplace_back(arp::scriptvm::makeString(particlePath.generic_string()));
+    particlePackageArgs.emplace_back(arp::script::makeString(particlePath.generic_string()));
+    particlePackageArgs.emplace_back(arp::script::makeString(particlePackagePath.generic_string()));
+    particlePackageArgs.emplace_back(arp::script::makeString(std::string_view("ScriptParticle")));
+    particlePackageArgs.emplace_back(arp::script::makeString(std::string_view("particle/script")));
     particlePackageArgs.emplace_back(
-        arp::scriptvm::makeString(particlePackagePath.generic_string()));
-    particlePackageArgs.emplace_back(arp::scriptvm::makeString(std::string_view("ScriptParticle")));
-    particlePackageArgs.emplace_back(
-        arp::scriptvm::makeString(std::string_view("particle/script")));
-    particlePackageArgs.emplace_back(
-        arp::scriptvm::makeString(std::string_view("Prototype Complete")));
-    particlePackageArgs.emplace_back(
-        arp::scriptvm::makeString(particleProjectRoot.generic_string()));
+        arp::script::makeString(std::string_view("Prototype Complete")));
+    particlePackageArgs.emplace_back(arp::script::makeString(particleProjectRoot.generic_string()));
     const auto particlePackage = runner.runFileFunction(
         root / "tests" / "fixtures" / "asset_importer" / "script_unity_import.arp",
         "import_particle_package",
@@ -201,7 +197,7 @@ int main(int argc, char** argv)
         return 1;
     }
     int particlePackageStatus = -1;
-    if (!arp::scriptvm::tryGetInt(particlePackage.value, particlePackageStatus)
+    if (!arp::script::tryGetInt(particlePackage.value, particlePackageStatus)
         || particlePackageStatus != 0) {
         std::printf("FAIL: particle package importer returned status %d\n", particlePackageStatus);
         return 1;
@@ -264,24 +260,24 @@ int main(int argc, char** argv)
     const auto characterFolder = root / "3rd" / "assimp-6.0.5" / "test" / "models" / "FBX";
     const auto characterPackagePath = std::filesystem::temp_directory_path()
         / "arp_asset_importer_script_smoke_character_package";
-    arp::core::pmr::Vector<arp::scriptvm::Value> characterPackageArgs{
+    arp::core::pmr::Vector<arp::script::Value> characterPackageArgs{
         &arp::core::defaultCpuMemoryResource()};
-    characterPackageArgs.emplace_back(arp::scriptvm::makeString(characterFolder.generic_string()));
+    characterPackageArgs.emplace_back(arp::script::makeString(characterFolder.generic_string()));
     characterPackageArgs.emplace_back(
-        arp::scriptvm::makeString(characterPackagePath.generic_string()));
+        arp::script::makeString(characterPackagePath.generic_string()));
     characterPackageArgs.emplace_back(
-        arp::scriptvm::makeString(std::string_view("character/script")));
+        arp::script::makeString(std::string_view("character/script")));
     characterPackageArgs.emplace_back(
-        arp::scriptvm::makeString(std::string_view("Script Character")));
-    characterPackageArgs.emplace_back(arp::scriptvm::makeString(root.generic_string()));
+        arp::script::makeString(std::string_view("Script Character")));
+    characterPackageArgs.emplace_back(arp::script::makeString(root.generic_string()));
     characterPackageArgs.emplace_back(
-        arp::scriptvm::makeString(std::string_view("shaders/samples/material_preview_pbr.slang")));
+        arp::script::makeString(std::string_view("shaders/samples/material_preview_pbr.slang")));
     characterPackageArgs.emplace_back(
-        arp::scriptvm::makeString(std::string_view("shaders/samples/stylized_scene.slang")));
+        arp::script::makeString(std::string_view("shaders/samples/stylized_scene.slang")));
     characterPackageArgs.emplace_back(
-        arp::scriptvm::makeString(std::string_view("shaders/gui/gui_overlay.slang")));
+        arp::script::makeString(std::string_view("shaders/gui/gui_overlay.slang")));
     characterPackageArgs.emplace_back(
-        arp::scriptvm::makeString(std::string_view("shaders/samples/startup_splash.slang")));
+        arp::script::makeString(std::string_view("shaders/samples/startup_splash.slang")));
     const auto characterPackage = runner.runFileFunction(
         root / "tests" / "fixtures" / "asset_importer" / "script_unity_import.arp",
         "import_character_package",
@@ -291,7 +287,7 @@ int main(int argc, char** argv)
         return 1;
     }
     int characterPackageStatus = -1;
-    if (!arp::scriptvm::tryGetInt(characterPackage.value, characterPackageStatus)
+    if (!arp::script::tryGetInt(characterPackage.value, characterPackageStatus)
         || characterPackageStatus != 0) {
         std::printf(
             "FAIL: character package importer returned status %d\n", characterPackageStatus);
@@ -361,11 +357,11 @@ int main(int argc, char** argv)
 
     const auto reportPath =
         std::filesystem::temp_directory_path() / "arp_asset_importer_script_smoke_report.yaml";
-    arp::core::pmr::Vector<arp::scriptvm::Value> reportArgs{&arp::core::defaultCpuMemoryResource()};
-    reportArgs.emplace_back(arp::scriptvm::makeString(
+    arp::core::pmr::Vector<arp::script::Value> reportArgs{&arp::core::defaultCpuMemoryResource()};
+    reportArgs.emplace_back(arp::script::makeString(
         (root / "tests" / "fixtures" / "asset_importer" / "unity_scene.unity").generic_string()));
-    reportArgs.emplace_back(arp::scriptvm::makeString(root.generic_string()));
-    reportArgs.emplace_back(arp::scriptvm::makeString(reportPath.generic_string()));
+    reportArgs.emplace_back(arp::script::makeString(root.generic_string()));
+    reportArgs.emplace_back(arp::script::makeString(reportPath.generic_string()));
     const auto report = runner.runFileFunction(
         root / "tests" / "fixtures" / "asset_importer" / "script_unity_import.arp",
         "export",
@@ -375,7 +371,7 @@ int main(int argc, char** argv)
         return 1;
     }
     int reportStatus = -1;
-    if (!arp::scriptvm::tryGetInt(report.value, reportStatus) || reportStatus != 0) {
+    if (!arp::script::tryGetInt(report.value, reportStatus) || reportStatus != 0) {
         std::printf("FAIL: unity import report returned status %d\n", reportStatus);
         return 1;
     }
@@ -391,11 +387,10 @@ int main(int argc, char** argv)
         / "BoxTextured-glTF" / "CesiumLogoFlat.png";
     const auto textureReportPath = std::filesystem::temp_directory_path()
         / "arp_asset_importer_script_smoke_texture_report.yaml";
-    arp::core::pmr::Vector<arp::scriptvm::Value> textureArgs{
-        &arp::core::defaultCpuMemoryResource()};
-    textureArgs.emplace_back(arp::scriptvm::makeString(texturePath.generic_string()));
-    textureArgs.emplace_back(arp::scriptvm::makeString(root.generic_string()));
-    textureArgs.emplace_back(arp::scriptvm::makeString(textureReportPath.generic_string()));
+    arp::core::pmr::Vector<arp::script::Value> textureArgs{&arp::core::defaultCpuMemoryResource()};
+    textureArgs.emplace_back(arp::script::makeString(texturePath.generic_string()));
+    textureArgs.emplace_back(arp::script::makeString(root.generic_string()));
+    textureArgs.emplace_back(arp::script::makeString(textureReportPath.generic_string()));
     const auto textureReport = runner.runFileFunction(
         root / "tests" / "fixtures" / "asset_importer" / "script_unity_import.arp",
         "export",
@@ -405,7 +400,7 @@ int main(int argc, char** argv)
         return 1;
     }
     int textureStatus = -1;
-    if (!arp::scriptvm::tryGetInt(textureReport.value, textureStatus) || textureStatus != 0) {
+    if (!arp::script::tryGetInt(textureReport.value, textureStatus) || textureStatus != 0) {
         std::printf("FAIL: texture import smoke returned status %d\n", textureStatus);
         return 1;
     }
@@ -421,10 +416,10 @@ int main(int argc, char** argv)
 
     const auto textureMetaPath = root / "tests" / "fixtures" / "asset_importer" / "unity_project"
         / "Assets" / "Materials" / "Particle.png.meta";
-    arp::core::pmr::Vector<arp::scriptvm::Value> textureMetaArgs{
+    arp::core::pmr::Vector<arp::script::Value> textureMetaArgs{
         &arp::core::defaultCpuMemoryResource()};
-    textureMetaArgs.emplace_back(arp::scriptvm::makeString(textureMetaPath.generic_string()));
-    textureMetaArgs.emplace_back(arp::scriptvm::makeString(root.generic_string()));
+    textureMetaArgs.emplace_back(arp::script::makeString(textureMetaPath.generic_string()));
+    textureMetaArgs.emplace_back(arp::script::makeString(root.generic_string()));
     const auto textureMeta =
         runner.runFile(root / "tests" / "fixtures" / "asset_importer" / "script_unity_import.arp",
             textureMetaArgs);
@@ -436,11 +431,11 @@ int main(int argc, char** argv)
         root / "tests" / "fixtures" / "asset_importer" / "script_unity_import.arp",
         "export",
         [&]() {
-            arp::core::pmr::Vector<arp::scriptvm::Value> values{
+            arp::core::pmr::Vector<arp::script::Value> values{
                 &arp::core::defaultCpuMemoryResource()};
-            values.emplace_back(arp::scriptvm::makeString(textureMetaPath.generic_string()));
-            values.emplace_back(arp::scriptvm::makeString(root.generic_string()));
-            values.emplace_back(arp::scriptvm::makeString(textureReportPath.generic_string()));
+            values.emplace_back(arp::script::makeString(textureMetaPath.generic_string()));
+            values.emplace_back(arp::script::makeString(root.generic_string()));
+            values.emplace_back(arp::script::makeString(textureReportPath.generic_string()));
             return values;
         }());
     if (!textureMetaReport.success) {
@@ -454,11 +449,10 @@ int main(int argc, char** argv)
         std::printf("FAIL: texture meta smoke report contents are invalid\n");
         return 1;
     }
-    arp::core::pmr::Vector<arp::scriptvm::Value> databaseArgs{
-        &arp::core::defaultCpuMemoryResource()};
-    databaseArgs.emplace_back(arp::scriptvm::makeString(
+    arp::core::pmr::Vector<arp::script::Value> databaseArgs{&arp::core::defaultCpuMemoryResource()};
+    databaseArgs.emplace_back(arp::script::makeString(
         (root / "tests" / "fixtures" / "asset_importer" / "unity_project").generic_string()));
-    databaseArgs.emplace_back(arp::scriptvm::makeString(std::string_view("player_fbx_guid")));
+    databaseArgs.emplace_back(arp::script::makeString(std::string_view("player_fbx_guid")));
     const auto databaseLookup = runner.runFileFunction(
         root / "tests" / "fixtures" / "asset_importer" / "script_unity_import.arp",
         "inspect_database",
@@ -468,7 +462,7 @@ int main(int argc, char** argv)
         return 1;
     }
     int databaseLookupStatus = -1;
-    if (!arp::scriptvm::tryGetInt(databaseLookup.value, databaseLookupStatus)
+    if (!arp::script::tryGetInt(databaseLookup.value, databaseLookupStatus)
         || databaseLookupStatus != 0) {
         std::printf("FAIL: unity asset database lookup returned status %d\n", databaseLookupStatus);
         return 1;

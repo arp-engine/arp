@@ -2,6 +2,8 @@
 
 #include "core/ownership/shared_owner_projection.h"
 #include "renderer/pipeline/detail/scene_raster_contract.h"
+#include "renderer/pipeline/detail/surface_mesh_transform.h"
+#include "rhi/frontend/pipeline/pipeline_creation_authority.h"
 
 namespace arp::renderer {
 namespace {
@@ -10,8 +12,7 @@ using Lease = OriginalCommandBufferLease;
 
 } // namespace
 
-const char* SceneOpaqueGeometry::create(const scene3d::Scene3DRenderQueue& queue,
-    core::ArrayView<SceneOpaqueMeshBinding> bindings,
+const char* SceneOpaqueGeometry::create(const RenderDrawPacket& packet,
     const resource::ShaderPackageResource& shader,
     std::string_view shaderId,
     const SceneOpaqueGeometryBudget& b,
@@ -22,82 +23,64 @@ try {
     if (!b.maxItems || !b.maxExpandedVertices || !b.maxCpuBytes || !b.quota
         || b.quota->limitBytes() != b.maxCpuBytes)
         return "SCENE-OPAQUE-GEOMETRY-BUDGET";
-    if (queue.items().empty() || queue.items().size() > b.maxItems
-        || bindings.size() != queue.items().size())
+    if (packet.proxies.empty() || packet.proxies.size() > b.maxItems)
         return "SCENE-OPAQUE-BINDING-COVERAGE";
     core::CpuMemoryQuotaScope scope(b.quota);
     auto next = core::makeShared<SceneOpaqueGeometry>();
     next->quota_ = b.quota;
-    next->snapshots_.reserve(bindings.size());
-    // Explicit item-index bindings are canonicalized by visible queue order.
-    // No sort key, material name, resource path or handle arithmetic is inferred.
-    for (std::size_t itemIndex = 0u; itemIndex < queue.items().size(); ++itemIndex) {
-        const SceneOpaqueMeshBinding* binding = nullptr;
-        for (const auto& candidate : bindings)
-            if (candidate.itemIndex == itemIndex) {
-                if (binding)
-                    return "SCENE-OPAQUE-BINDING-DUPLICATE";
-                binding = &candidate;
-            }
-        if (!binding || !binding->mesh
-            || binding->materials.size() != binding->profile.materialCount)
-            return "SCENE-OPAQUE-BINDING-MISSING";
-        const auto& item = queue.items()[itemIndex];
+    next->snapshots_.reserve(packet.proxies.size());
+    for (const auto& item : packet.proxies) {
         if (const auto* id = detail::SceneMeshContract::validateItem(item))
             return id;
-        if (binding->profile.worldSpaceStatic)
+        const auto surface = detail::SceneMeshContract::surface(item);
+        const auto& meshResource = static_cast<const SurfaceMeshResource&>(*surface.mesh->data);
+        const auto& materialResource =
+            static_cast<const SurfaceMaterialSetResource&>(*surface.material->data);
+        const auto& profile = meshResource.profile();
+        const auto& mesh = meshResource.mesh();
+        const auto materials = materialResource.materials();
+        if (materials.size() != profile.materialCount)
+            return "SCENE-OPAQUE-BINDING-MISSING";
+        if (profile.worldSpaceStatic)
             return "SCENE-OPAQUE-LOCAL-MESH-PROFILE";
-        if (const auto* id = BasicForwardContract::meshData(*binding->mesh, binding->profile))
+        if (const auto* id = BasicForwardContract::meshData(mesh, profile))
             return id;
-        const auto& mesh = *binding->mesh;
         if (mesh.indices.size() > b.maxExpandedVertices - next->vertices_.size())
             return "SCENE-OPAQUE-VERTEX-BUDGET";
         for (const auto& previous : next->snapshots_)
-            if (previous.item.objectId == item.objectId)
+            if (previous.properties.id == item.properties.id)
                 return "SCENE-OPAQUE-OBJECT-DUPLICATE";
-        Snapshot snapshot{item, binding->profile, binding->mesh, {}};
-        snapshot.materials.assign(binding->materials.begin(), binding->materials.end());
-        const auto& t = item.worldTransform;
-        const auto inverseRotationLength = 1.f / std::sqrt(core::dot(t.rotation, t.rotation));
-        const core::Quat rotation{t.rotation.x * inverseRotationLength,
-            t.rotation.y * inverseRotationLength,
-            t.rotation.z * inverseRotationLength,
-            t.rotation.w * inverseRotationLength};
+        detail::SurfaceMeshTransform transform;
+        if (const auto* id = transform.prepare(item.properties.worldTransform))
+            return id;
         for (const auto& section : mesh.submeshes) {
-            const auto& material = binding->materials[section.materialSlot];
+            const auto& material = materials[section.materialSlot];
             if (!material)
                 return "SCENE-OPAQUE-MATERIAL-MISSING";
-            BasicForwardMaterialConstants surface;
+            BasicForwardMaterialConstants constants;
             if (const auto* id =
-                    BasicForwardContract::materialSurface(*material, shader, shaderId, surface))
+                    BasicForwardContract::materialSurface(*material, shader, shaderId, constants))
                 return id;
-            if (surface.flags.x != 0.f || surface.flags.w != 0.f)
+            if (constants.flags.x != 0.f || constants.flags.w != 0.f)
                 return "SCENE-OPAQUE-MATERIAL-PROFILE";
             for (std::size_t i = section.firstIndex;
                 i < std::size_t(section.firstIndex) + section.indexCount;
                 ++i) {
                 const auto& v = mesh.vertices[mesh.indices[i]];
-                const auto p = core::rotate(rotation,
-                                   {v.position[0] * t.scale.x,
-                                       v.position[1] * t.scale.y,
-                                       v.position[2] * t.scale.z})
-                    + t.translation;
-                auto n = core::rotate(rotation,
-                    {v.normal[0] / t.scale.x, v.normal[1] / t.scale.y, v.normal[2] / t.scale.z});
-                const auto length = core::length(n);
+                const auto p = transform.position(v.position);
+                core::Vec3 n;
                 if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)
-                    || !std::isfinite(length) || length <= 0.f)
+                    || !transform.normal(v.normal, n))
                     return "SCENE-OPAQUE-TRANSFORM-RANGE";
-                n = core::scale(n, 1.f / length);
                 next->vertices_.push_back({{p.x, p.y, p.z, 1.f},
-                    {n.x, n.y, n.z, surface.flags.y},
-                    {surface.baseColor.x * item.baseColorTint.x,
-                        surface.baseColor.y * item.baseColorTint.y,
-                        surface.baseColor.z * item.baseColorTint.z,
+                    {n.x, n.y, n.z, constants.flags.y},
+                    {constants.baseColor.x * surface.tint.x,
+                        constants.baseColor.y * surface.tint.y,
+                        constants.baseColor.z * surface.tint.z,
                         1.f}});
             }
         }
-        next->snapshots_.push_back(std::move(snapshot));
+        next->snapshots_.push_back(item);
     }
     output = std::move(next);
     return nullptr;
@@ -105,112 +88,85 @@ try {
     return "SCENE-OPAQUE-GEOMETRY-CPU-BUDGET";
 }
 
-const char* SceneOpaqueGeometry::validateCurrent(const scene3d::Scene3DRenderQueue& queue,
-    core::ArrayView<SceneOpaqueMeshBinding> bindings) const noexcept
+const char* SceneOpaqueGeometry::validateCurrent(const RenderDrawPacket& packet) const noexcept
 {
-    if (queue.items().size() != snapshots_.size() || bindings.size() != snapshots_.size())
+    if (packet.proxies.size() != snapshots_.size())
         return "SCENE-OPAQUE-SNAPSHOT-CHANGED";
-    for (std::size_t i = 0u; i < snapshots_.size(); ++i) {
-        if (!detail::SceneMeshContract::sameItem(queue.items()[i], snapshots_[i].item))
+    for (std::size_t i = 0; i < snapshots_.size(); ++i) {
+        if (!detail::SceneMeshContract::sameItem(packet.proxies[i], snapshots_[i]))
             return "SCENE-OPAQUE-SNAPSHOT-CHANGED";
-        const SceneOpaqueMeshBinding* binding = nullptr;
-        for (const auto& candidate : bindings)
-            if (candidate.itemIndex == i) {
-                if (binding)
-                    return "SCENE-OPAQUE-BINDING-DUPLICATE";
-                binding = &candidate;
-            }
-        const auto& snapshot = snapshots_[i];
-        if (binding && !detail::SceneMeshContract::sameProfile(binding->profile, snapshot.profile))
-            return "SCENE-OPAQUE-SNAPSHOT-PROFILE";
-        if (!binding || !core::SharedOwnerProjection::sameOwner(binding->mesh, snapshot.mesh)
-            || binding->materials.size() != snapshot.materials.size())
+        if (!detail::SceneMeshContract::sameResources(packet.proxies[i], snapshots_[i]))
             return "SCENE-OPAQUE-SNAPSHOT-OWNER";
-        for (std::size_t j = 0u; j < snapshot.materials.size(); ++j)
-            if (!core::SharedOwnerProjection::sameOwner(
-                    binding->materials[j], snapshot.materials[j]))
-                return "SCENE-OPAQUE-SNAPSHOT-OWNER";
     }
     return nullptr;
 }
 
-const char* SceneOpaqueProducer::buffer(const void* data,
-    std::uint64_t size,
-    ResourceUsage usage,
-    std::shared_ptr<const Lease>& output) const
-{
-    return detail::SceneRasterContract::makeBuffer(*device_, data, size, usage, budget_, output);
-}
-
-const char* SceneOpaqueProducer::create(GpuDevice& device,
+Status SceneOpaqueProducer::create(GpuDevice& device,
     const std::shared_ptr<const SceneOpaqueGeometry>& geometry,
     const SceneOpaqueProducerBudget& b)
 try {
     if (device_ || b.contractVersion != 1u || !b.prototypeOptIn || !geometry
         || geometry->vertices().empty())
-        return "SCENE-OPAQUE-PRODUCER-PROFILE";
+        return Status::failure("SCENE-OPAQUE-PRODUCER-PROFILE");
     if (!b.quota || !b.maxCpuBytes || b.quota->limitBytes() != b.maxCpuBytes || !b.sourceQuota
         || !b.sourceQuota->limitBytes() || !b.maxGpuBytes || !b.retainedGpuBytes
         || b.retainedGpuBytes->capacity() != b.maxGpuBytes)
-        return "SCENE-OPAQUE-PRODUCER-BUDGET";
+        return Status::failure("SCENE-OPAQUE-PRODUCER-BUDGET");
     for (const char c : b.shaderSourceSha256)
         if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
-            return "SCENE-OPAQUE-SHADER-IDENTITY";
+            return Status::failure("SCENE-OPAQUE-SHADER-IDENTITY");
     if (const auto* id = device.originalDeviceLifetimeTicket().diagnostic())
-        return id;
+        return Status::failure(id);
     const auto size = geometry->vertices().size() * sizeof(SceneOpaqueVertex);
     if (size > b.maxGpuBytes || sizeof(SceneOpaqueFrameConstants) > b.maxGpuBytes - size)
-        return "SCENE-OPAQUE-GPU-BUDGET";
+        return Status::failure("SCENE-OPAQUE-GPU-BUDGET");
     core::CpuMemoryQuotaScope scope(b.quota);
     // Publish device/geometry only after a complete original sealed owner exists.
-    SceneOpaqueProducer candidate;
-    candidate.device_ = &device;
-    candidate.budget_ = b;
-    if (const auto* id = candidate.buffer(geometry->vertices().data(),
-            size,
-            ResourceUsage::StorageBuffer,
-            candidate.geometryBuffer_))
-        return id;
+    auto buffer = detail::SceneRasterContract::makeBuffer(
+        device, geometry->vertices().data(), size, ResourceUsage::StorageBuffer, b);
+    if (!buffer)
+        return buffer.status();
     device_ = &device;
     lifetime_ = device.originalDeviceLifetimeTicket();
     owner_ = std::this_thread::get_id();
     budget_ = b;
     geometry_ = geometry;
-    geometryBuffer_ = std::move(candidate.geometryBuffer_);
-    return nullptr;
+    geometryBuffer_ = std::move(buffer).takeValue();
+    return Status::success();
 } catch (const std::bad_alloc&) {
-    return "SCENE-OPAQUE-CPU-BUDGET";
+    return Status::failure("SCENE-OPAQUE-CPU-BUDGET");
 }
 
-const char* SceneOpaqueProducer::prepareFrame(const core::Mat4& vp,
+Status SceneOpaqueProducer::prepareFrame(const core::Mat4& vp,
     const BasicForwardLighting& light,
     std::shared_ptr<const SceneOpaqueFrame>& output) const
 try {
     if (!device_)
-        return "SCENE-OPAQUE-NOT-CREATED";
+        return Status::failure("SCENE-OPAQUE-NOT-CREATED");
     if (owner_ != std::this_thread::get_id())
-        return "SCENE-OPAQUE-OWNER-THREAD";
+        return Status::failure("SCENE-OPAQUE-OWNER-THREAD");
     if (const auto* id = lifetime_.diagnostic())
-        return id;
+        return Status::failure(id);
     SceneOpaqueFrameConstants values{vp, {}};
     if (const auto* id = BasicForwardContract::camera(vp))
-        return id;
+        return Status::failure(id);
     if (const auto* id = BasicForwardContract::lighting(
             light, BasicForwardLightingRange::LinearHdr1, values.lighting))
-        return id;
+        return Status::failure(id);
     if (light.ambient.x + light.color.x * light.intensity > maxLinearColor
         || light.ambient.y + light.color.y * light.intensity > maxLinearColor
         || light.ambient.z + light.color.z * light.intensity > maxLinearColor)
-        return "SCENE-OPAQUE-RGBA16F-RANGE";
+        return Status::failure("SCENE-OPAQUE-RGBA16F-RANGE");
     core::CpuMemoryQuotaScope scope(budget_.quota);
-    std::shared_ptr<const Lease> constants;
-    if (const auto* id = buffer(&values, sizeof(values), ResourceUsage::UniformBuffer, constants))
-        return id;
+    auto constants = detail::SceneRasterContract::makeBuffer(
+        *device_, &values, sizeof(values), ResourceUsage::UniformBuffer, budget_);
+    if (!constants)
+        return constants.status();
     output = core::makeShared<SceneOpaqueFrame>(
-        SceneOpaqueFrame::Key{}, geometryBuffer_, std::move(constants), values);
-    return nullptr;
+        SceneOpaqueFrame::Key{}, geometryBuffer_, std::move(constants).takeValue(), values);
+    return Status::success();
 } catch (const std::bad_alloc&) {
-    return "SCENE-OPAQUE-CPU-BUDGET";
+    return Status::failure("SCENE-OPAQUE-CPU-BUDGET");
 }
 
 const char* SceneOpaqueProducer::validatePipeline(const rhi::RenderPipelineDesc& d)

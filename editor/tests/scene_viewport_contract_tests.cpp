@@ -25,6 +25,7 @@
 #include "resource/terrain_asset_resource.h"
 #include "resource/vegetation_catalog_resource.h"
 #include "rhi/backends/null/null_backend.h"
+#include "rhi/frontend/descriptor/descriptor_set_validation.h"
 #include "shader/shader_reflection_cache.h"
 #include "tests/fixtures/terrain_gizmo_fixture.h"
 
@@ -522,9 +523,10 @@ int main()
 
     {
         auto compatible = renderer::detail::guiAtlasDescriptorLayout();
-        assert(renderer::guiAtlasLayoutCompatible(compatible));
+        const auto expected = renderer::detail::guiAtlasDescriptorLayout();
+        assert(rhi::descriptorLayoutDefinitionMatches(expected, compatible));
         compatible.bindings[0].textureViewDimension = rhi::TextureViewDimension::TextureCube;
-        assert(!renderer::guiAtlasLayoutCompatible(compatible));
+        assert(!rhi::descriptorLayoutDefinitionMatches(expected, compatible));
     }
 
     testViewportShaderBindingContract();

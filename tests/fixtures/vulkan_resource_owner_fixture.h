@@ -47,7 +47,7 @@ class VulkanResourceOwnerFixture final {
             observation_->allOwned &= device == observation_->device
                 && !observation_->runtime.expired() && !observation_->owner.expired();
         }
-        Function(device, handle, callbacks);
+        (*Function)(device, handle, callbacks);
     }
 
     static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL resolve(VkDevice device, const char* name)
@@ -56,22 +56,22 @@ class VulkanResourceOwnerFixture final {
             return reinterpret_cast<PFN_vkVoidFunction>(createBuffer);
         if (std::strcmp(name, "vkDestroyBuffer") == 0)
             return reinterpret_cast<PFN_vkVoidFunction>(
-                destroy<Dispatch::Buffer, VkBuffer, vkDestroyBuffer>);
+                destroy<Dispatch::Buffer, VkBuffer, &vkDestroyBuffer>);
         if (std::strcmp(name, "vkDestroyImage") == 0)
             return reinterpret_cast<PFN_vkVoidFunction>(
-                destroy<Dispatch::Image, VkImage, vkDestroyImage>);
+                destroy<Dispatch::Image, VkImage, &vkDestroyImage>);
         if (std::strcmp(name, "vkDestroyDescriptorPool") == 0)
             return reinterpret_cast<PFN_vkVoidFunction>(
-                destroy<Dispatch::Pool, VkDescriptorPool, vkDestroyDescriptorPool>);
+                destroy<Dispatch::Pool, VkDescriptorPool, &vkDestroyDescriptorPool>);
         if (std::strcmp(name, "vkDestroyDescriptorSetLayout") == 0)
             return reinterpret_cast<PFN_vkVoidFunction>(
-                destroy<Dispatch::Layout, VkDescriptorSetLayout, vkDestroyDescriptorSetLayout>);
+                destroy<Dispatch::Layout, VkDescriptorSetLayout, &vkDestroyDescriptorSetLayout>);
         if (std::strcmp(name, "vkDestroySampler") == 0)
             return reinterpret_cast<PFN_vkVoidFunction>(
-                destroy<Dispatch::Sampler, VkSampler, vkDestroySampler>);
+                destroy<Dispatch::Sampler, VkSampler, &vkDestroySampler>);
         if (std::strcmp(name, "vkFreeMemory") == 0)
             return reinterpret_cast<PFN_vkVoidFunction>(
-                destroy<Dispatch::Memory, VkDeviceMemory, vkFreeMemory>);
+                destroy<Dispatch::Memory, VkDeviceMemory, &vkFreeMemory>);
         return vkGetDeviceProcAddr(device, name);
     }
 
@@ -155,9 +155,11 @@ public:
             constexpr std::uint64_t bytes = 65536u;
             auto domain = core::makeShared<core::CpuMemoryQuota>(bytes);
             auto registry = core::makeShared<core::CpuMemoryQuota>(bytes);
-            assert(!source.prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, domain));
-            assert(!source.prepareOriginalResourceRegistration(
-                {1u, true, 1u, 1u, 0u, 7u, bytes}, registry));
+            assert(source.prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, domain).ok());
+            assert(source
+                    .prepareOriginalResourceRegistration(
+                        {1u, true, 1u, 1u, 0u, 7u, bytes}, registry)
+                    .ok());
         };
         prepare(*device);
         prepare(*foreign);
@@ -178,17 +180,19 @@ public:
                 assert(payload->backendVulkanDeviceHandle() == native->device());
             };
             if (kind == Resource::Buffer) {
-                capture(device->createBuffer({"registered",
-                    256u,
-                    rhi::ResourceUsage::CopySrc,
-                    rhi::MemoryUsage::CpuToGpu,
-                    rhi::ResourceState::Undefined}));
+                capture(device
+                        ->createBuffer({"registered",
+                            256u,
+                            rhi::ResourceUsage::CopySrc,
+                            rhi::MemoryUsage::CpuToGpu,
+                            rhi::ResourceState::Undefined})
+                        .takeValue());
             } else {
                 rhi::TextureDesc desc;
                 desc.extent = {4u, 4u, 1u};
                 desc.format = rhi::TextureFormat::Rgba8Unorm;
                 desc.usage = rhi::TextureUsage::Sampled;
-                capture(device->createTexture(desc));
+                capture(device->createTexture(desc).takeValue());
             }
             // capture's unique wrapper has died; a weak source receipt cannot
             // keep it alive or authorize retirement of the still-live payload.

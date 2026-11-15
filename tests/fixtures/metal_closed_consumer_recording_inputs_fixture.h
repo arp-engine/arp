@@ -27,12 +27,13 @@ public:
                 for (std::size_t i = 0u; i < buffers.size(); ++i) {
                     const auto bytes =
                         i ? sizeof(IndirectInstanceBase) : sizeof(DrawIndexedIndirectCommand);
-                    buffers[i] =
-                        core::shareUnique(f_.device->createBuffer({"SharedAdmissionReadback",
-                            bytes,
-                            ResourceUsage::CopyDst,
-                            MemoryUsage::GpuToCpu,
-                            ResourceState::CopyDst}));
+                    buffers[i] = core::shareUnique(f_.device
+                            ->createBuffer({"SharedAdmissionReadback",
+                                bytes,
+                                ResourceUsage::CopyDst,
+                                MemoryUsage::GpuToCpu,
+                                ResourceState::CopyDst})
+                            .takeValue());
                     if (!buffers[i])
                         return std::nullopt;
                     buffers[i]->sealHostWrites();
@@ -52,11 +53,13 @@ public:
         const auto capacity = f_.device->memoryStats().budgetCapacityBytes;
         for (const auto available :
             {Builder::Producer::minimumNewBytes, Builder::Producer::minimumNewBytes - 1u}) {
-            auto pressure = f_.device->createBuffer({"SharedAdmissionGpuBudget",
-                capacity - before - available,
-                ResourceUsage::StorageBuffer,
-                MemoryUsage::CpuToGpu,
-                ResourceState::ShaderRead});
+            auto pressure = f_.device
+                                ->createBuffer({"SharedAdmissionGpuBudget",
+                                    capacity - before - available,
+                                    ResourceUsage::StorageBuffer,
+                                    MemoryUsage::CpuToGpu,
+                                    ResourceState::ShaderRead})
+                                .takeValue();
             assert(pressure);
             auto candidate = prepare();
             if (available == Builder::Producer::minimumNewBytes)

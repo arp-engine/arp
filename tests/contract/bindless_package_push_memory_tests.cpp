@@ -3,12 +3,12 @@
 #include "../fixtures/original_graphics_push_consumption_fixture.h"
 #include "core/io/file_io.h"
 #include "rhi/backends/metal/metal_bindless_validation.h"
-#include "rhi/frontend/bindless_root_execution.h"
-#include "rhi/frontend/bindless_shader_package.h"
-#include "rhi/frontend/command_push_consumption.h"
-#include "rhi/frontend/command_push_upload.h"
-#include "rhi/frontend/pipeline_bindless_interface_merger.h"
-#include "rhi/frontend/pipeline_state_copy.h"
+#include "rhi/frontend/bindless/bindless_root_execution.h"
+#include "rhi/frontend/bindless/bindless_shader_package.h"
+#include "rhi/frontend/command/command_push_consumption.h"
+#include "rhi/frontend/command/command_push_upload.h"
+#include "rhi/frontend/pipeline/pipeline_bindless_interface_merger.h"
+#include "rhi/frontend/pipeline/pipeline_state_copy.h"
 #include "rhi/semantics/bindless_push_consumption_lowering.h"
 
 #include <array>
@@ -186,8 +186,14 @@ void verifyUploadPlan()
     for (const auto backend :
         {rhi::Backend::Null, rhi::Backend::Vulkan, rhi::Backend::Metal, rhi::Backend::WebGPU}) {
         const auto decision = Lowering::upload(backend, 1u);
-        assert(
-            decision.projectionAvailable && !decision.executionAvailable && !decision.diagnostic);
+        if (backend == rhi::Backend::WebGPU) {
+            assert(!decision.projectionAvailable && !decision.executionAvailable
+                && decision.diagnostic
+                && std::string_view(decision.diagnostic) == "RHI-WEBGPU-BINDLESS-UNSUPPORTED");
+        } else {
+            assert(decision.projectionAvailable && !decision.executionAvailable
+                && !decision.diagnostic);
+        }
         assert(decision.validatorOnly == (backend == rhi::Backend::Null));
         assert(Lowering::upload(backend, 0u).diagnostic);
         assert(Lowering::upload(backend, 2u).diagnostic);
@@ -353,8 +359,14 @@ void verifyFrozenConsumption(
         {rhi::Backend::Null, rhi::Backend::Vulkan, rhi::Backend::Metal, rhi::Backend::WebGPU}) {
         const auto lowering =
             rhi::semantics::OriginalBindlessPushConsumptionLowering::lowering(backend, 1u);
-        assert(
-            lowering.projectionAvailable && !lowering.executionAvailable && !lowering.diagnostic);
+        if (backend == rhi::Backend::WebGPU) {
+            assert(!lowering.projectionAvailable && !lowering.executionAvailable
+                && lowering.diagnostic
+                && std::string_view(lowering.diagnostic) == "RHI-WEBGPU-BINDLESS-UNSUPPORTED");
+        } else {
+            assert(lowering.projectionAvailable && !lowering.executionAvailable
+                && !lowering.diagnostic);
+        }
     }
     assert(
         rhi::semantics::OriginalBindlessPushConsumptionLowering::lowering(rhi::Backend::WebGL, 1u)
@@ -365,7 +377,12 @@ void verifyFrozenConsumption(
     using Recording = rhi::semantics::OriginalBindlessPushConsumptionLowering;
     assert(Recording::recording(rhi::Backend::Vulkan, 1u).executionAvailable);
     assert(Recording::recording(rhi::Backend::Metal, 1u).executionAvailable);
-    assert(Recording::recording(rhi::Backend::WebGPU, 1u).executionAvailable);
+    for (const auto version : {0u, 1u, 2u}) {
+        const auto unavailable = Recording::recording(rhi::Backend::WebGPU, version);
+        assert(!unavailable.projectionAvailable && !unavailable.executionAvailable
+            && unavailable.diagnostic
+            && std::string_view(unavailable.diagnostic) == "RHI-WEBGPU-BINDLESS-UNSUPPORTED");
+    }
     for (const auto backend : {rhi::Backend::Null, rhi::Backend::WebGL}) {
         const auto result = Recording::recording(backend, 1u);
         assert(!result.executionAvailable && result.diagnostic);
@@ -399,53 +416,124 @@ void verifyFrozenConsumption(
             rhi::OriginalCommandPushUploadPlan::Slice slice;
             rhi::PushConstantsDesc block;
             assert(consumer.consume(shader.reflection, budget));
-            assert(consumer.update(forged, 0u, layout, shader.reflection, stages, budget, block)
+            assert(consumer.update(forged,
+                       0u,
+                       arp::rhi::semantics::PushConstantBindingFacts::prepare(
+                           layout.pushConstantRanges, &shader.reflection),
+                       stages,
+                       budget,
+                       block)
                 && !block.data && !consumer.updates());
             for (std::size_t i = 2u; i < pushes.size(); ++i)
-                assert(
-                    consumer.update(arguments, i, layout, shader.reflection, stages, budget, block)
+                assert(consumer.update(arguments,
+                           i,
+                           arp::rhi::semantics::PushConstantBindingFacts::prepare(
+                               layout.pushConstantRanges, &shader.reflection),
+                           stages,
+                           budget,
+                           block)
                     && !block.data && !consumer.updates());
-            assert(consumer.update(
-                arguments, pushes.size(), layout, shader.reflection, stages, budget, block));
-            assert(consumer.update(
-                arguments, 0u, layout, malformed.reflection, stages, budget, block));
+            assert(consumer.update(arguments,
+                pushes.size(),
+                arp::rhi::semantics::PushConstantBindingFacts::prepare(
+                    layout.pushConstantRanges, &shader.reflection),
+                stages,
+                budget,
+                block));
+            assert(consumer.update(arguments,
+                0u,
+                arp::rhi::semantics::PushConstantBindingFacts::prepare(
+                    layout.pushConstantRanges, &malformed.reflection),
+                stages,
+                budget,
+                block));
             auto bad = budget;
             bad.contractVersion = 2u;
-            assert(consumer.update(arguments, 0u, layout, shader.reflection, stages, bad, block));
+            assert(consumer.update(arguments,
+                0u,
+                arp::rhi::semantics::PushConstantBindingFacts::prepare(
+                    layout.pushConstantRanges, &shader.reflection),
+                stages,
+                bad,
+                block));
             bad = budget;
             bad.prototypeOptIn = false;
-            assert(consumer.update(arguments, 0u, layout, shader.reflection, stages, bad, block));
+            assert(consumer.update(arguments,
+                0u,
+                arp::rhi::semantics::PushConstantBindingFacts::prepare(
+                    layout.pushConstantRanges, &shader.reflection),
+                stages,
+                bad,
+                block));
             bad = budget;
             bad.maxBytes = 223u;
-            assert(consumer.update(arguments, 0u, layout, shader.reflection, stages, bad, block));
-            assert(
-                !consumer.update(arguments, 0u, layout, shader.reflection, stages, budget, block));
+            assert(consumer.update(arguments,
+                0u,
+                arp::rhi::semantics::PushConstantBindingFacts::prepare(
+                    layout.pushConstantRanges, &shader.reflection),
+                stages,
+                bad,
+                block));
+            assert(!consumer.update(arguments,
+                0u,
+                arp::rhi::semantics::PushConstantBindingFacts::prepare(
+                    layout.pushConstantRanges, &shader.reflection),
+                stages,
+                budget,
+                block));
             assert(block.data == arguments->bytes(0u) && block.sizeBytes == expected.size()
                 && !std::memcmp(block.data, expected.data(), expected.size()));
             assert(!upload.append(block.sizeBytes, 256u, slice) && !slice.dynamicOffset);
-            assert(consumer.update(arguments, 1u, layout, shader.reflection, stages, budget, block)
+            assert(consumer.update(arguments,
+                       1u,
+                       arp::rhi::semantics::PushConstantBindingFacts::prepare(
+                           layout.pushConstantRanges, &shader.reflection),
+                       stages,
+                       budget,
+                       block)
                 && !block.data && consumer.updates() == 1u && consumer.bytes() == 224u);
             assert(!consumer.consume(shader.reflection, budget));
             assert(!consumer.consume(
                 shader.reflection, budget)); // Unchanged bound bytes remain valid.
             consumer.onBind();
             assert(consumer.consume(shader.reflection, budget));
-            assert(
-                !consumer.update(arguments, 1u, layout, shader.reflection, stages, budget, block));
+            assert(!consumer.update(arguments,
+                1u,
+                arp::rhi::semantics::PushConstantBindingFacts::prepare(
+                    layout.pushConstantRanges, &shader.reflection),
+                stages,
+                budget,
+                block));
             assert(!upload.append(block.sizeBytes, 256u, slice) && slice.dynamicOffset == 256u);
             assert(!upload.validateComplete(2u, 1u) && upload.payloadBytes() == consumer.bytes()
                 && upload.residentBytes() == 512u && block.data == arguments->bytes(1u));
             assert(!std::memcmp(block.data, secondExpected.data(), secondExpected.size())
                 && std::memcmp(arguments->bytes(0u), block.data, secondExpected.size()));
             assert(!consumer.consume(shader.reflection, budget));
-            assert(consumer.update(arguments, 0u, layout, shader.reflection, stages, budget, block)
+            assert(consumer.update(arguments,
+                       0u,
+                       arp::rhi::semantics::PushConstantBindingFacts::prepare(
+                           layout.pushConstantRanges, &shader.reflection),
+                       stages,
+                       budget,
+                       block)
                 && !block.data && consumer.updates() == 2u && consumer.bytes() == 448u);
             Consumer sequential;
-            assert(!sequential.update(
-                arguments, 0u, layout, shader.reflection, stages, budget, block));
+            assert(!sequential.update(arguments,
+                0u,
+                arp::rhi::semantics::PushConstantBindingFacts::prepare(
+                    layout.pushConstantRanges, &shader.reflection),
+                stages,
+                budget,
+                block));
             assert(!sequential.consume(shader.reflection, budget));
-            assert(!sequential.update(
-                arguments, 1u, layout, shader.reflection, stages, budget, block));
+            assert(!sequential.update(arguments,
+                1u,
+                arp::rhi::semantics::PushConstantBindingFacts::prepare(
+                    layout.pushConstantRanges, &shader.reflection),
+                stages,
+                budget,
+                block));
             assert(!sequential.consume(shader.reflection, budget) && sequential.updates() == 2u
                 && sequential.bytes() == 448u);
             return nullptr;

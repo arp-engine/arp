@@ -1,6 +1,6 @@
 #pragma once
 #include "rhi/backends/webgpu/webgpu_original_scalar_access_validation.h"
-#include "rhi/frontend/pipeline_single_color_validation.h"
+#include "rhi/frontend/pipeline/pipeline_single_color_validation.h"
 
 namespace arp::rhi_webgpu {
 // OriginalGraphicsStreamValidation/1: exact full-profile legality only.

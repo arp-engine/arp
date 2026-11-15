@@ -14,8 +14,21 @@ from cmake_gen import CmakeWriter
 
 
 class RuntimeDomainDependencyTests(unittest.TestCase):
+    def test_removed_module_cannot_be_reintroduced(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "src/pcg").mkdir(parents=True)
+            self.assertEqual(RuntimeDomainDependencies(root).source_diagnostics(),
+                             ["RUNTIME-DOMAIN-REMOVED-MODULE: src/pcg"])
+
     def test_current_source_has_no_reverse_dependency(self):
         self.assertEqual(RuntimeDomainDependencies(ROOT).source_diagnostics(), [])
+
+    def test_disconnected_removed_target_is_rejected(self):
+        targets = {name: ("", "") for name in RuntimeDomainDependencies.runtime_targets}
+        targets["arp_pcg"] = ("", "")
+        self.assertEqual(RuntimeDomainDependencies.target_diagnostics(targets),
+                         ["RUNTIME-DOMAIN-REMOVED-TARGET: arp_pcg"])
 
     def test_rejects_header_namespace_and_allocator_violations(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -98,7 +111,7 @@ class RuntimeDomainDependencyTests(unittest.TestCase):
             root = Path(directory)
             target = root / "src/3d/terrain/integration/session.h"
             target.parent.mkdir(parents=True)
-            target.write_text('#include "renderer/scene_terrain_preparation.h"\n'
+            target.write_text('#include "3d/terrain/integration/scene_terrain_preparation.h"\n'
                               '#include "resource/resource_manager.h"\n'
                               '#include "3d/components.h"\n', encoding="utf-8")
             self.assertEqual(RuntimeDomainDependencies(root).source_diagnostics(), [])
@@ -140,8 +153,29 @@ class RuntimeDomainDependencyTests(unittest.TestCase):
         cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
         source = "src/3d/terrain/integration/terrain_scene_session.cpp"
         self.assertEqual(cmake.count(source), 1)
-        self.assertIn(f"add_library(arp_terrain_scene_runtime {source})", cmake)
+        declaration = cmake.split("add_library(arp_terrain_scene_runtime", 1)[1].split(")", 1)[0]
+        self.assertIn(source, declaration)
+        for stem in ("terrain_scene_binding", "scene_terrain_preparation"):
+            relocated = f"src/3d/terrain/integration/{stem}.cpp"
+            self.assertEqual(cmake.count(relocated), 1)
+            self.assertIn(relocated, declaration)
+            self.assertFalse((ROOT / f"src/renderer/{stem}.h").exists())
+            self.assertFalse((ROOT / f"src/renderer/{stem}.cpp").exists())
         self.assertTrue((ROOT / source).is_file())
+
+    def test_discovered_adapters_have_single_integration_owner(self):
+        spec = importlib.util.spec_from_file_location("arp_terrain_owner_build", ROOT / "build.py")
+        build = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(build)
+        modules = build._auto_discover_modules()
+        expected = {"src/3d/terrain/integration/" + stem + ".cpp" for stem in (
+            "terrain_scene_session", "terrain_scene_binding", "scene_terrain_preparation")}
+        self.assertEqual(set(modules["arp_terrain_scene_runtime"].srcs), expected)
+        for source in expected:
+            owners = [name for name, module in modules.items() if source in module.srcs]
+            self.assertEqual(owners, ["arp_terrain_scene_runtime"], source)
+        for lower in ("arp_3d", "arp_renderer"):
+            self.assertNotIn("arp_terrain_scene_runtime", modules[lower].deps)
 
     def test_generated_engine_assembly_keeps_terrain_integration(self):
         modules = {name: SimpleNamespace(name=name, type="library")

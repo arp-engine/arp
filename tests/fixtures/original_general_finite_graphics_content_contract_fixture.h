@@ -1,7 +1,7 @@
 #pragma once
 
 #include "cpu_quota_factory_fixture.h"
-#include "rhi/frontend/finite_graphics_content_validation.h"
+#include "rhi/frontend/command/finite_graphics_content_validation.h"
 
 #include <array>
 #include <cassert>

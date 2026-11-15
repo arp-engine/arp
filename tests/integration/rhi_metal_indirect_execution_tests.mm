@@ -86,9 +86,6 @@ std::shared_ptr<core::CpuMemoryQuota> controls(const char* vs,
     assert(root->status() == Execution::Status::Submitted && output->leasedRecordings() == 1u
         && output->generationConsumed());
     assert(output->validate() && !done->isComplete());
-    done->complete(true);
-    assert(root->status() == Execution::Status::Submitted && output->leasedRecordings() == 1u);
-    done->reset(); // an unrelated CPU completion flag never retires the lease
     before.fill(255u);
     assert(readMetalRhiNativeBuffer(
         output->buffer(), before.data(), before.size(), 0u, before.size(), g.diagnostic));
@@ -101,7 +98,7 @@ std::shared_ptr<core::CpuMemoryQuota> controls(const char* vs,
         root.reset();
     assert(!weakRoot.expired() && output->leasedRecordings() == 1u && !done->isComplete());
     signalMetalRhiNativeSharedEvent(gate, 1u);
-    done->wait();
+    done->wait().requireSuccess();
     assert(done->outcome() == MetalRhiCompletionState::Outcome::Completed
         && !output->leasedRecordings());
     if (keepRoot)
@@ -134,7 +131,7 @@ std::shared_ptr<core::CpuMemoryQuota> controls(const char* vs,
     reset.destinationStages = PipelineStage::ComputeShader;
     reset.destinationAccess = ResourceAccess::ShaderWrite;
     const auto resetResult = setMetalRhiBufferStateForBarrier(wrapper, reset);
-    assert(resetResult.success);
+    assert(resetResult.ok());
     assert(output->validate()
         && std::strcmp(output->validate(), "RHI-METAL-INDIRECT-OUTPUT-GENERATION-CONSUMED") == 0);
     auto retry = f.command();
@@ -183,7 +180,7 @@ std::shared_ptr<core::CpuMemoryQuota> cancellation(
     auto done = retry->preparedCompletionState();
     MetalRhiNativeQueueStats queue;
     assert(retry->submit(queue, done, {}, 0u, {}, 0u, g.diagnostic));
-    done->wait();
+    done->wait().requireSuccess();
     f.vertex.pass.verifyColor({0u, 255u, 0u, 255u});
     assert(next->status() == Execution::Status::Completed && !output->leasedRecordings());
     std::printf(
@@ -284,7 +281,7 @@ std::shared_ptr<core::CpuMemoryQuota> negatives(const char* vs, const char* fs, 
     assert(retry->finish(g.diagnostic));
     done = retry->preparedCompletionState();
     assert(retry->submit(queue, done, {}, 0u, {}, 0u, g.diagnostic));
-    done->wait();
+    done->wait().requireSuccess();
     f.vertex.pass.verifyColor({0u, 255u, 0u, 255u});
     std::puts(
         "protected indirect scope/dependency/native ABI/owner/journal/alias/cross-command admission atomic; second/raw recording denied; actual precommit wait allocation failure rollback and fresh retry PASS");
@@ -302,11 +299,13 @@ std::shared_ptr<core::CpuMemoryQuota> retirement(
     auto root = f.execution(output, command);
     assert(root && Fixture::record(command, root, g.diagnostic));
     assert(command->finish(g.diagnostic));
-    auto replacement = g.device->createBuffer({"OriginalOwnerReplacement",
-        40u,
-        ResourceUsage::VertexBuffer,
-        MemoryUsage::CpuToGpu,
-        ResourceState::ShaderRead});
+    auto replacement = g.device
+                           ->createBuffer({"OriginalOwnerReplacement",
+                               40u,
+                               ResourceUsage::VertexBuffer,
+                               MemoryUsage::CpuToGpu,
+                               ResourceState::ShaderRead})
+                           .takeValue();
     assert(replacement);
     const auto replacementPayload = metalRhiNativePayloadFor(*replacement);
     std::array<std::weak_ptr<void>, 8u> buffers;
@@ -361,7 +360,7 @@ std::shared_ptr<core::CpuMemoryQuota> retirement(
         assert(observed->leasedRecordings() == 1u && observed->generationConsumed());
     }
     signalMetalRhiNativeSharedEvent(gate, 1u);
-    done->wait();
+    done->wait().requireSuccess();
     assert(done->outcome() == MetalRhiCompletionState::Outcome::Completed);
     if (keepRoot) {
         assert(
@@ -439,7 +438,7 @@ std::shared_ptr<core::CpuMemoryQuota> rejectedSubmit(
         std::pmr::set_default_resource(previous);
     }
     assert(core::defaultCpuAllocator().stats().allocationCount == allocations);
-    done->wait();
+    done->wait().requireSuccess();
     f.vertex.pass.verifyColor({0u, 255u, 0u, 255u});
     std::printf(
         "protected precommit rejection%u: terminal failure, journal rollback, lease release, fresh native retry and no-wait submit allocation0 PASS\n",

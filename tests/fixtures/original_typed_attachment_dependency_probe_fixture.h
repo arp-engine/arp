@@ -5,7 +5,12 @@
 #include "original_runtime_length_fixture.h"
 #include "original_whole_descriptor_write_fixture.h"
 #include "rhi/backends/null/null_backend.h"
-#include "rhi/frontend/bindless_shader_package.h"
+#include "rhi/frontend/bindless/bindless_shader_package.h"
+#include "rhi/frontend/descriptor/descriptor_state_copy.h"
+#include "rhi/frontend/pipeline/pipeline_creation_authority.h"
+#include "rhi/frontend/pipeline/pipeline_graphics_input.h"
+#include "rhi/frontend/pipeline/pipeline_state_copy.h"
+#include "rhi/frontend/resource/resource_device_validation.h"
 #include "rhi/semantics/command_lowering.h"
 #if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)                                             \
     && defined(WGPU_POP_ERROR_SCOPE_CALLBACK_INFO_INIT)
@@ -14,13 +19,13 @@
 #endif
 #include "original_typed_dependency_decision_fixture.h"
 #include "original_typed_native_graphics_execution_fixture.h"
-#include "rhi/frontend/command_recording.h"
-#include "rhi/frontend/command_shader_usage_validation.h"
+#include "rhi/frontend/command/command_recording.h"
+#include "rhi/frontend/command/command_shader_usage_validation.h"
 #if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)                                             \
     && defined(WGPU_POP_ERROR_SCOPE_CALLBACK_INFO_INIT)
 #include "rhi/backends/webgpu/webgpu_attachment_operation_lowering.h"
 #endif
-#include "rhi/frontend/bindless_snapshot.h"
+#include "rhi/frontend/bindless/bindless_snapshot.h"
 
 namespace arp::test {
 // Shared original graphics actor. The default remains the historical raw probe;
@@ -143,7 +148,7 @@ public:
         context->ready();
         const char* id = nullptr;
         auto pipeline =
-            rhi::OriginalRegisteredPipeline::shareAcceptedOriginal(context->publish(), id);
+            rhi::OriginalRegisteredPipeline::shareAcceptedOriginal(context->publish()).takeValue();
         assert(pipeline);
         auto sourceQuota = core::makeShared<core::CpuMemoryQuota>(metadataBytes),
              graphQuota = core::makeShared<core::CpuMemoryQuota>(metadataBytes);
@@ -157,7 +162,7 @@ public:
             core::UniquePtr<rhi::GpuBuffer> object;
             {
                 core::CpuMemoryQuotaScope scope(context->quotas[2]);
-                object = context->device->createBuffer(storage);
+                object = context->device->createBuffer(storage).takeValue();
             }
             assert(object);
             auto buffer = rhi::OriginalCommandBufferLease::prepareOriginal(
@@ -176,13 +181,13 @@ public:
             core::UniquePtr<rhi::GpuTextureView> viewObject;
             {
                 core::CpuMemoryQuotaScope scope(context->quotas[2]);
-                textureObject = context->device->createTexture(textureFields);
+                textureObject = context->device->createTexture(textureFields).takeValue();
                 assert(textureObject);
                 rhi::TextureViewDesc fields;
                 fields.format = textureFields.format;
                 fields.usage = textureFields.usage;
                 fields.aspect = rhi::TextureAspect::Color;
-                viewObject = context->device->createTextureView(*textureObject, fields);
+                viewObject = context->device->createTextureView(*textureObject, fields).takeValue();
                 assert(viewObject);
             }
             auto texture = rhi::OriginalCommandTextureLease::prepareOriginal(
@@ -247,7 +252,8 @@ public:
                 rhi::DescriptorArenaDesc fields;
                 fields.maxSets = 1u;
                 fields.maxDescriptors = 2u;
-                arena = core::shareUnique(context->device->createOriginalDescriptorArena(fields));
+                arena = core::shareUnique(
+                    context->device->createOriginalDescriptorArena(fields).takeValue());
             }
             assert(arena);
             core::UniquePtr<rhi::DescriptorSet> setObject;
@@ -255,7 +261,8 @@ public:
                 core::CpuMemoryQuotaScope scope(context->quotas[2]);
                 rhi::DescriptorSetDesc fields;
                 fields.layout = rhi::DescriptorStateCopy::copy(layout.descriptorLayouts[0]);
-                setObject = context->device->allocateOriginalDescriptorSet(arena, fields);
+                setObject =
+                    context->device->allocateOriginalDescriptorSet(arena, fields).takeValue();
             }
             assert(setObject);
             std::array<Source::Element, 2u> elements;
@@ -422,15 +429,15 @@ public:
             assert(stream->counts().commands == 16u && stream->counts().renderPasses == 2u
                 && stream->counts().consumptions == 1u && stream->counts().implicitAccesses == 2u
                 && state.graph->textureEntries().size() == 5u);
-            auto loss = context->device->observeOriginalDeviceNativeLoss(id);
-            assert(loss && !id);
+            auto loss = context->device->observeOriginalDeviceNativeLoss();
+            assert(loss);
             const auto resourceBytes = buffer->originalObject()->allocation().estimatedSizeBytes
                 + texture->originalObject()->allocation().estimatedSizeBytes;
             state.nativeClosure = Closure::prepareOriginalTypedLossBound(state.transaction,
                 stream,
                 *context->device,
                 {2u, true, 3u, 5u, ownerCeiling, resourceBytes, metadataBytes, 1u, 1u},
-                *loss,
+                loss.value(),
                 id);
             if (!state.nativeClosure)
                 std::fprintf(stderr, "attachment probe closure: %s\n", id ? id : "unknown");
@@ -561,7 +568,7 @@ public:
             core::UniquePtr<rhi::GpuBuffer> downloadObject;
             {
                 core::CpuMemoryQuotaScope scope(context->quotas[2]);
-                downloadObject = context->device->createBuffer(downloadFields);
+                downloadObject = context->device->createBuffer(downloadFields).takeValue();
             }
             assert(downloadObject);
             auto download = rhi::OriginalCommandBufferLease::prepareOriginal(
@@ -633,7 +640,7 @@ public:
                         wgpuRenderPassEncoderSetViewport(
                             pass, v.x, v.y, v.width, v.height, v.minDepth, v.maxDepth);
                         wgpuRenderPassEncoderSetScissorRect(pass, sc.x, sc.y, sc.width, sc.height);
-                        assert(!group->dynamicOffsetCount);
+                        assert(!group->dynamicCount());
                         wgpuRenderPassEncoderSetBindGroup(
                             pass, shared.group, group->group, 0u, nullptr);
                         const auto* draw = actualInputs->originalScalars()

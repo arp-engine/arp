@@ -63,6 +63,7 @@ struct RendererRhiProductionFrameSubmitReport {
     std::uint32_t renderPassCount = 0;
     std::uint32_t drawCommandCount = 0;
     std::uint32_t submittedCommandCount = 0;
+    std::shared_ptr<const rhi::GpuCompletion> completion;
 };
 
 class ARP_API RendererRhiProductionFramePath final {

@@ -186,7 +186,7 @@ class BrowserProgressJournal:
 class BrowserContractRunner:
     def __init__(self, browser, directory, entry, output, timeout_seconds, capture_progress=False,
                  disable_background_timer_throttling=False, cross_origin_isolated=False,
-                 source_files=None):
+                 source_files=None, request_handler=None):
         if timeout_seconds <= 0:
             raise ValueError("BROWSER-CONTRACT-TIMEOUT-BUDGET")
         self.browser = str(browser)
@@ -199,6 +199,7 @@ class BrowserContractRunner:
             raise ValueError("BROWSER-CONTRACT-TIMER-POLICY")
         self.disable_background_timer_throttling = disable_background_timer_throttling
         self.cross_origin_isolated = cross_origin_isolated
+        self.request_handler = request_handler
         # Explicit test routes keep large original system inputs in place. A
         # declared missing route is a 404 and never falls through to disk.
         self.source_files = dict(source_files or {})
@@ -231,6 +232,7 @@ class BrowserContractRunner:
         capture_progress = self.capture_progress
         cross_origin_isolated = self.cross_origin_isolated
         source_files = self.source_files
+        request_handler = self.request_handler
         class Handler(http.server.SimpleHTTPRequestHandler):
             def end_headers(self):
                 if cross_origin_isolated:
@@ -240,6 +242,8 @@ class BrowserContractRunner:
             def log_message(self, *unused):
                 pass
             def do_GET(self):
+                if request_handler and request_handler(self):
+                    return
                 if self.path not in source_files:
                     return super().do_GET()
                 content = source_files[self.path]

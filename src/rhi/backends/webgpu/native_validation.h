@@ -1,7 +1,8 @@
 #pragma once
 
 #include "rhi/backends/webgpu/webgpu_pipeline_ownership.h"
-#include "rhi/frontend/pipeline_depth_table_lowering_validation.h"
+#include "rhi/frontend/pipeline/pipeline_definition_identity.h"
+#include "rhi/frontend/pipeline/pipeline_depth_table_lowering_validation.h"
 #include "rhi/semantics/webgpu_error_scope.h"
 
 #include <cstdint>

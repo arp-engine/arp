@@ -2,13 +2,13 @@
 
 #include "2d/script_value_memory.h"
 #include "native_plugins.h"
-#include "scriptvm/runtime/script_value_yaml.h"
+#include "script/runtime/script_value_yaml.h"
 
 #include <cfloat>
-extern "C" int arp_register_survivors_v5(arp::scriptvm::AotRegistrationHostV5*);
+extern "C" int arp_register_survivors_v5(arp::script::AotRegistrationHostV5*);
 
 namespace arp::survivors {
-using namespace scriptvm;
+using namespace script;
 
 GameRun::GameRun(resource::ResourceManager& resources,
     Content& content,

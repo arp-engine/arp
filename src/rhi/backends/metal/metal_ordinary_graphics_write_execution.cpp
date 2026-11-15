@@ -135,13 +135,14 @@ MetalRhiOrdinaryPreparedWriteReadback::prepare(
         return fail("RHI-METAL-ORDINARY-WRITE-READBACK-CONSUMER-DOMAIN");
     try {
         core::CpuMemoryQuotaScope scope(write->quota());
-        auto buffer = device.createBuffer({"OrdinaryWriteReadback",
+        auto creation = device.createBuffer({"OrdinaryWriteReadback",
             rhi::GraphicsStorageWriteContract::footprintBytes,
             rhi::ResourceUsage::CopyDst,
             rhi::MemoryUsage::GpuToCpu,
             rhi::ResourceState::CopyDst});
-        if (!buffer)
+        if (!creation)
             return fail("RHI-METAL-ORDINARY-WRITE-READBACK-CREATION-FAILED");
+        auto buffer = std::move(creation).takeValue();
         buffer->sealHostWrites();
         const auto native = metalRhiNativePayloadFor(*buffer);
         if (!native)

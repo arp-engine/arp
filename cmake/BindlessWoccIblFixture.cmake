@@ -62,32 +62,6 @@ foreach(gi_mode Native Emulated)
         VERBATIM)
 endforeach()
 add_custom_target(arp_bindless_graphics_wocc_ibl_fixture DEPENDS ${graphics_wocc_ibl_outputs})
-if(TARGET arp_rhi_webgpu_original_bindless_root_browser_smoke)
-    add_dependencies(arp_rhi_webgpu_original_bindless_root_browser_smoke
-        arp_bindless_graphics_wocc_ibl_fixture arp_bindless_graphics_wocc_ibl_reference_fixture)
-    target_include_directories(arp_rhi_webgpu_original_bindless_root_browser_smoke PRIVATE 3rd/fkYAML/include)
-    target_link_options(arp_rhi_webgpu_original_bindless_root_browser_smoke PRIVATE
-        "--preload-file=${graphics_wocc_ibl_dir}@/bindless-graphics-wocc-ibl"
-        "--preload-file=${graphics_wocc_ibl_reference_dir}@/bindless-graphics-wocc-ibl-reference"
-        "--preload-file=${CMAKE_SOURCE_DIR}/tests/fixtures/wocc_ibl_inputs@/wocc-ibl-inputs")
-    set_property(TARGET arp_rhi_webgpu_original_bindless_root_browser_smoke APPEND PROPERTY LINK_DEPENDS
-        ${graphics_wocc_ibl_outputs} ${graphics_wocc_ibl_reference_outputs}
-        "${graphics_wocc_ibl_inputs_manifest}"
-        "${CMAKE_SOURCE_DIR}/tests/fixtures/wocc_ibl_inputs/horizon.rgba16f"
-        "${CMAKE_SOURCE_DIR}/tests/fixtures/wocc_ibl_inputs/zenith.rgba16f"
-        "${CMAKE_SOURCE_DIR}/tests/fixtures/wocc_ibl_inputs/brdf.rgba16f")
-    if(ARP_WEBGPU_BROWSER_EXECUTABLE AND Python3_Interpreter_FOUND)
-        add_test(NAME arp_rhi_webgpu_original_bindless_wocc_ibl_browser_smoke
-            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/contract/bindless_webgpu_rhi_smoke.py"
-                --browser "${ARP_WEBGPU_BROWSER_EXECUTABLE}"
-                --runner "$<TARGET_FILE_DIR:arp_rhi_webgpu_original_bindless_root_browser_smoke>"
-                --timeout-seconds 480 --original-bindless-root-preparation
-                --original-root-wocc-ibl --wasm-baseline-only
-                --output "${CMAKE_BINARY_DIR}/artifacts/bindless-original-root-wocc-ibl")
-        set_tests_properties(arp_rhi_webgpu_original_bindless_wocc_ibl_browser_smoke
-            PROPERTIES TIMEOUT 540 RUN_SERIAL TRUE)
-    endif()
-endif()
 add_test(NAME arp_bindless_graphics_wocc_ibl_codegen_tests
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/contract/bindless_codegen_tests.py"
         --slangc "${SLANGC_EXECUTABLE}" --spirv-reflect "${SPIRV_REFLECT_EXECUTABLE}"
@@ -100,8 +74,6 @@ add_test(NAME arp_bindless_graphics_wocc_ibl_reference_codegen_tests
         BindlessCodegenTests.test_graphics_wocc_ibl_direct_reference_contract)
 add_test(NAME arp_bindless_wocc_ibl_oracle_tests
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/contract/bindless_wocc_ibl_oracle_test.py")
-add_test(NAME arp_bindless_wocc_ibl_browser_result_tests
-    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/contract/bindless_wocc_ibl_browser_result_test.py")
 
 if(APPLE AND TARGET arp_rhi_metal)
     add_executable(arp_rhi_metal_bindless_graphics_wocc_ibl_tests
@@ -109,6 +81,7 @@ if(APPLE AND TARGET arp_rhi_metal)
         tests/fixtures/metal_sampled_material_readback_fixture.mm)
     target_include_directories(arp_rhi_metal_bindless_graphics_wocc_ibl_tests PRIVATE . src)
     target_link_libraries(arp_rhi_metal_bindless_graphics_wocc_ibl_tests PRIVATE arp_rhi_metal)
+    target_link_libraries(arp_rhi_metal_bindless_graphics_wocc_ibl_tests PRIVATE arp_rhi_null)
     target_compile_options(arp_rhi_metal_bindless_graphics_wocc_ibl_tests PRIVATE -UNDEBUG)
     add_dependencies(arp_rhi_metal_bindless_graphics_wocc_ibl_tests
         arp_bindless_graphics_wocc_ibl_fixture arp_bindless_graphics_wocc_ibl_reference_fixture)

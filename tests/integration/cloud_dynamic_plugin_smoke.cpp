@@ -1,7 +1,7 @@
 #include "3d/cloud_component.h"
 #include "reflection/serialization.h"
 #include "scene/scene.h"
-#include "scriptvm/plugin/cpp_plugin_importer.h"
+#include "script/plugin/cpp_plugin_importer.h"
 #include "tests/fixtures/cloud/cloud_fixture.h"
 
 #include <array>
@@ -24,7 +24,7 @@ class CloudPluginSmoke final {
 public:
     static int run(const std::filesystem::path& cache)
     {
-        scriptvm::ScriptPluginServiceRegistry services;
+        script::ScriptPluginServiceRegistry services;
         scene::MainSceneRegistry mainSceneRegistry;
         scene::Scene scene;
         scene.setComponentFactory(&factory);
@@ -33,12 +33,12 @@ public:
         assert(services.provide(core::pmr::String(scene::kMainSceneRegistryService),
             scene::kMainSceneRegistryServiceVersion,
             &mainSceneRegistry));
-        std::array<std::shared_ptr<scriptvm::ModuleExports>, 2> dependencies;
-        std::shared_ptr<scriptvm::ModuleExports> exports;
+        std::array<std::shared_ptr<script::ModuleExports>, 2> dependencies;
+        std::shared_ptr<script::ModuleExports> exports;
         {
-            scriptvm::CppPluginImporterDesc desc;
+            script::CppPluginImporterDesc desc;
             // Existing multi-domain discovery remains an explicit Legacy smoke.
-            desc.sourceProfile = scriptvm::CppPluginSourceProfile::LegacyDiscoveryV1;
+            desc.sourceProfile = script::CppPluginSourceProfile::LegacyDiscoveryV1;
             desc.sourceRoot = std::filesystem::path(ARP_CLOUD_PLUGIN_SOURCE) / "modules";
             desc.includeRoot = std::filesystem::path(ARP_CLOUD_PLUGIN_SOURCE) / "src";
             desc.additionalIncludeRoots.emplace_back(ARP_CLOUD_PLUGIN_FKYAML);
@@ -47,7 +47,7 @@ public:
             desc.compilerCommand = ARP_CLOUD_PLUGIN_COMPILER;
             desc.reflectionCodegenCommand = ARP_CLOUD_PLUGIN_CODEGEN;
             desc.services = &services;
-            scriptvm::CppPluginImporter importer(std::move(desc));
+            script::CppPluginImporter importer(std::move(desc));
             assert(!importer.loadModule("arp_cloud_missing_module"));
             assert(!importer.lastDiagnostics().empty());
             const char* names[] = {"arp_core", "arp_scene"};

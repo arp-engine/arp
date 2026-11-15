@@ -57,14 +57,16 @@ try {
     if (attempted_)
         return "SCENE-CLOUD-COMPOSITION-SINGLE-USE";
     if (const auto* id = detail::SceneCloudContract::scene(
-            graph, c.queue, c.cloud, c.cloudGraph, output, extent))
+            graph, c.packet, c.cloud, c.cloudGraph, output, extent))
         return id;
     if (!c.producer.geometry())
         return "SCENE-CLOUD-COMPOSITION-GEOMETRY";
-    if (const auto* id = c.producer.geometry()->validateCurrent(c.queue, c.bindings))
+    if (const auto* id = c.producer.geometry()->validateCurrent(c.packet))
         return id;
-    if (const auto* id = detail::SceneCloudContract::pending(
-            c.queue, c.cloud, c.frame.values().viewProjection, c.frame.values().lighting))
+    if (const auto* id = detail::SceneCloudContract::pending(*c.packet.environment.cloud,
+            c.cloud,
+            c.frame.values().viewProjection,
+            c.frame.values().lighting))
         return id;
     const auto& pending = c.cloud.preparedHistory()->pendingFrame();
     if (const auto* id = validateView(pending, c.frame.values()))
@@ -74,7 +76,7 @@ try {
         c.cloudGraph.color,
         c.cloudGraph.depth,
         c.pipeline,
-        c.sectionDescriptors,
+        {c.sectionDescriptors.data(), c.sectionDescriptors.size()},
         c.clear};
     if (const auto* id = c.producer.validate(raster))
         return id;

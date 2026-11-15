@@ -2,18 +2,21 @@
 #include "null_backend_internal.h"
 #include "null_bindless.h"
 #include "rhi/backends/null/dummy_sync.h"
-#include "rhi/frontend/bindless_indirect_packet.h"
-#include "rhi/frontend/command_recorded_state.h"
-#include "rhi/frontend/device_validation.h"
-#include "rhi/frontend/heap_placement_contract.h"
+#include "rhi/frontend/bindless/bindless_indirect_packet.h"
+#include "rhi/frontend/command/command_recorded_state.h"
+#include "rhi/frontend/device/device_validation.h"
+#include "rhi/frontend/device/fallback_planner.h"
+#include "rhi/frontend/memory/heap_placement_contract.h"
+#include "rhi/frontend/memory/memory_physical_budget_ledger.h"
+#include "rhi/frontend/memory/memory_shutdown_drain.h"
+#include "rhi/frontend/pipeline/pipeline_lowering_input.h"
+#include "rhi/frontend/transfer/cold_texture_initialization.h"
 #include "rhi/gpu_bindless.h"
 #include "rhi/gpu_descriptors.h"
 #include "rhi/gpu_extensions.h"
 #include "rhi/gpu_pipeline.h"
 #include "rhi/semantics/bindless_original_execution_lowering.h"
-#include "rhi/semantics/fallback_plan.h"
 #include "rhi/semantics/native_backend_capabilities.h"
-#include "rhi/semantics/native_engine_fallback_bridge.h"
 #include "rhi/semantics/native_pipeline_state_lowering.h"
 
 namespace arp::rhi {
@@ -30,38 +33,46 @@ public:
 
     GpuQueueRole role() const override { return role_; }
 
-    QueueSubmitResult submit(const CommandBuffer& commandBuffer) override
+    SubmitResult executeSubmit(const CommandBuffer& commandBuffer) override
     {
-        return submit(commandBuffer, nullptr);
+        return executeSubmit(commandBuffer, nullptr);
     }
 
-    QueueSubmitResult submit(const CommandBuffer& commandBuffer, GpuFence* signalFence) override
+    SubmitResult executeSubmit(const CommandBuffer& commandBuffer, GpuFence* signalFence) override
     {
         const auto bindless = null_backend::validateBindlessSubmission(commandBuffer, issuer_);
         if (!bindless.success)
-            return {false, bindless.diagnostics, 0u};
+            return rhi::SubmitResult::rejected(rhi::Status::failure(bindless.diagnostics), 0u);
         if (!acceptRecordedCommandOwnership(commandBuffer))
-            return {false, "RHI-NULL-COMMAND-STATE-OWNER-MISSING", 0u};
+            return rhi::SubmitResult::rejected(
+                rhi::Status::failure("RHI-NULL-COMMAND-STATE-OWNER-MISSING"), 0u);
         ++submitCount_;
         if (signalFence) {
             signalFence->signal();
         }
-        return {true, "", commandBuffer.commandCount()};
+        return SubmitResult::accepted(
+            null_backend::submissionCompletion(commandBuffer), commandBuffer.commandCount());
     }
 
-    QueueSubmitResult submit(const CommandBuffer& commandBuffer,
+    SubmitResult executeSubmit(const CommandBuffer& commandBuffer,
         GpuTimelineSemaphore* waitSemaphore,
         uint64_t waitValue,
         GpuTimelineSemaphore* signalSemaphore,
         uint64_t signalValue,
         GpuFence* signalFence) override
     {
-        if (waitSemaphore)
-            waitSemaphore->hostWait(waitValue, UINT64_MAX);
-        auto result = submit(commandBuffer);
+        if (waitSemaphore) {
+            const auto status = waitSemaphore->hostWait(waitValue, UINT64_MAX);
+            if (!status)
+                return SubmitResult::rejected(status);
+        }
+        auto result = executeSubmit(commandBuffer);
         if (result.success) {
-            if (signalSemaphore)
-                signalSemaphore->signal(signalValue);
+            if (signalSemaphore) {
+                const auto status = signalSemaphore->signal(signalValue);
+                if (!status)
+                    return result.withFailure(status);
+            }
             if (signalFence)
                 signalFence->signal();
         }
@@ -269,8 +280,15 @@ private:
     null_backend::ResourceRegistryPtr registry_;
 };
 
-class NullDevice final : public GpuDevice {
+class NullDevice final : public GpuDevice, public ColdTextureInitializationBackend {
 public:
+    explicit NullDevice(std::shared_ptr<const DiagnosticSink> sink) : GpuDevice(std::move(sink))
+    {
+        bindSubmissionQueue(queue_);
+        bindSubmissionQueue(computeQueue_);
+        publishCapabilities(discoverCapabilities());
+    }
+
     Backend backend() const override { return Backend::Null; }
 
     void* queryInterface(std::string_view extensionId) noexcept override
@@ -296,17 +314,18 @@ public:
         return report;
     }
 
-    bool timestampQueriesSupported() const override { return false; }
+    bool discoverTimestampQueriesSupported() const { return false; }
 
-    bool transientAliasingSupported() const override { return false; }
+    bool discoverTransientAliasingSupported() const { return false; }
 
-    DeviceCapabilities capabilities() const override
+    DeviceCapabilities discoverCapabilities() const
     {
         auto caps =
             makeSharedDeviceCapabilities(Backend::Null, "RHI Null Device", std::pmr::string{});
         // NullValidatorProfile/2: explicit validator facts, never native proof.
         caps.core = {true, true};
         caps.explicitFeatures.explicitBarriers = true;
+        caps.explicitFeatures.ordinaryResourceOwnerReservation = true; // Validator only.
         caps.swapchain = rhi::SwapchainCapabilities{};
         caps.memory.deviceLocal = true;
         caps.memory.hostVisible = true;
@@ -360,7 +379,7 @@ public:
                 {rhi::EngineFeature::Rg16FloatStorageTexture, {}},
                 {rhi::EngineFeature::Rgba16FloatStorageTexture, {}},
                 {rhi::EngineFeature::StorageBufferBinding, {}},
-                {rhi::EngineFeature::SceneGeometryRayQuery, {}},
+                {rhi::EngineFeature::StructuredStorageBufferPair, {}},
                 {rhi::EngineFeature::IndirectDraw, {}},
                 {rhi::EngineFeature::MultiDrawIndirectCount, {}},
             };
@@ -448,148 +467,150 @@ public:
     /// values are observable via FrameGraphRhiCommandExecutionReport.
     GpuQueue* computeQueue() override { return &computeQueue_; }
 
-    arp::core::UniquePtr<GpuBuffer> createBuffer(const BufferDesc& desc) override
+private:
+    Result<core::UniquePtr<GpuBuffer>> executeBufferCreation(const BufferDesc& desc) override
     {
-        return completeOriginalResourceCreation(
-            null_backend::createBuffer(desc, memoryLedger_, resourceRegistry_));
+        return null_backend::createBuffer(desc, memoryLedger_, resourceRegistry_);
     }
 
-    CommandValidationResult writeBuffer(GpuBuffer& buffer,
+private:
+    Status executeBufferWrite(GpuBuffer& buffer,
         const void* data,
         std::uint64_t sizeBytes,
         std::uint64_t offsetBytes = 0) override
     {
         if (buffer.hostWritesSealed())
-            return {false, "RHI-BUFFER-HOST-WRITES-SEALED", 0};
-        if (!data || sizeBytes == 0u || offsetBytes + sizeBytes > buffer.desc().sizeBytes) {
-            return {false, "Null RHI buffer write desc is invalid", 0};
+            return Status::failure("RHI-BUFFER-HOST-WRITES-SEALED");
+        if (!null_backend::resourceRegistryMatches(buffer, resourceRegistry_))
+            return Status::failure("RHI-NULL-BUFFER-WRITE-ORIGINAL-OWNER");
+        if (!data || sizeBytes == 0u || offsetBytes > buffer.desc().sizeBytes
+            || sizeBytes > buffer.desc().sizeBytes - offsetBytes) {
+            return Status::failure("Null RHI buffer write desc is invalid");
         }
-        return {true, "", 1};
+        return Status::success();
     }
 
-    arp::core::UniquePtr<GpuBufferView> createBufferView(
+public:
+private:
+    Result<core::UniquePtr<GpuBufferView>> executeBufferViewCreation(
         const GpuBuffer& buffer, const BufferViewDesc& desc) override
     {
         return null_backend::createBufferView(buffer, desc, memoryLedger_, resourceRegistry_);
     }
 
-    arp::core::UniquePtr<GpuTexture> createTexture(const TextureDesc& desc) override
+public:
+private:
+    Result<core::UniquePtr<GpuTexture>> executeTextureCreation(const TextureDesc& desc) override
     {
-        return completeOriginalResourceCreation(
-            null_backend::createTexture(desc, memoryLedger_, resourceRegistry_));
+        return null_backend::createTexture(desc, memoryLedger_, resourceRegistry_);
     }
 
-    ResourceBarrierResult prepareTextureForPoolReuse(GpuTexture& texture) override
+private:
+    Status executeTexturePoolReuse(GpuTexture& texture) override
     {
-        auto* stateful = dynamic_cast<null_backend::StatefulTextureResource*>(&texture);
-        if (!stateful) {
-            ResourceBarrierResult result;
-            result.resource = texture.id();
-            result.before = texture.state();
-            result.after = ResourceState::Undefined;
-            result.diagnostics = "RHI-POOL-REUSE-TEXTURE-BACKEND-MISMATCH";
-            return result;
-        }
-        if (texture.state() == ResourceState::Undefined) {
-            return {
-                true, "", texture.id(), ResourceState::Undefined, ResourceState::Undefined, true};
-        }
-        return stateful->transitionState(texture.state(), ResourceState::Undefined);
+        if (!null_backend::resourceRegistryMatches(texture, resourceRegistry_))
+            return Status::failure("RHI-POOL-REUSE-TEXTURE-BACKEND-MISMATCH");
+        if (const auto* diagnostic = poolReuseStateDiagnostic(texture))
+            return Status::failure(diagnostic);
+        if (texture.state() == ResourceState::Undefined)
+            return Status::success();
+        const auto result =
+            dynamic_cast<null_backend::StatefulTextureResource*>(&texture)->transitionState(
+                texture.state(), ResourceState::Undefined);
+        return result.status();
     }
 
-    ResourceBarrierResult prepareBufferForPoolReuse(GpuBuffer& buffer) override
+    Status executeBufferPoolReuse(GpuBuffer& buffer) override
     {
-        auto* stateful = dynamic_cast<null_backend::StatefulResource*>(&buffer);
-        if (!stateful) {
-            ResourceBarrierResult result;
-            result.resource = buffer.id();
-            result.before = buffer.state();
-            result.after = ResourceState::Undefined;
-            result.diagnostics = "RHI-POOL-REUSE-BUFFER-BACKEND-MISMATCH";
-            return result;
-        }
-        if (buffer.state() == ResourceState::Undefined) {
-            return {true, "", buffer.id(), ResourceState::Undefined, ResourceState::Undefined};
-        }
-        return stateful->transitionState(buffer.state(), ResourceState::Undefined);
+        if (!null_backend::resourceRegistryMatches(buffer, resourceRegistry_))
+            return Status::failure("RHI-POOL-REUSE-BUFFER-BACKEND-MISMATCH");
+        if (const auto* diagnostic = poolReuseStateDiagnostic(buffer))
+            return Status::failure(diagnostic);
+        if (buffer.state() == ResourceState::Undefined)
+            return Status::success();
+        const auto result = dynamic_cast<null_backend::StatefulResource*>(&buffer)->transitionState(
+            buffer.state(), ResourceState::Undefined);
+        return result.status();
     }
 
-    arp::core::UniquePtr<GpuMemoryHeap> createMemoryHeap(
+private:
+    Result<core::UniquePtr<GpuMemoryHeap>> executeMemoryHeapCreation(
         std::uint64_t sizeBytes, std::uint64_t alignmentBytes, MemoryUsage usage) override
     {
-        lastHeapDiagnostic_ = HeapPlacementContract::heap(sizeBytes, alignmentBytes, usage);
-        if (lastHeapDiagnostic_) {
-            return nullptr;
-        }
-        // Account for the heap on the memory ledger.
-        if (!memoryLedger_->canAllocate(sizeBytes)) {
-            lastHeapDiagnostic_ = "RHI-NULL-HEAP-BUDGET-REJECTED";
-            return nullptr;
-        }
-        auto heap = createOriginalMemoryHeap([&]() -> core::UniquePtr<GpuMemoryHeap> {
+        using HeapResult = Result<core::UniquePtr<GpuMemoryHeap>>;
+        const char* diagnostic = HeapPlacementContract::heap(sizeBytes, alignmentBytes, usage);
+        if (diagnostic)
+            return HeapResult::failure(diagnostic);
+        if (!memoryLedger_->canAllocate(sizeBytes))
+            return HeapResult::failure("RHI-NULL-HEAP-BUDGET-REJECTED");
+        return createOriginalMemoryHeap([&]() -> HeapResult {
             try {
-                return arp::core::makeUnique<NullMemoryHeap>(
-                    sizeBytes, alignmentBytes, memoryLedger_);
+                return HeapResult::success(
+                    core::makeUnique<NullMemoryHeap>(sizeBytes, alignmentBytes, memoryLedger_));
             } catch (const std::bad_alloc&) {
-                lastHeapDiagnostic_ = "RHI-NULL-HEAP-HOST-ALLOCATION-FAILED";
-                return nullptr;
+                return HeapResult::failure("RHI-NULL-HEAP-HOST-ALLOCATION-FAILED");
             }
         });
-        if (!heap && !lastHeapDiagnostic_)
-            lastHeapDiagnostic_ = lastOriginalResourceRegistrationDiagnostic().data();
-        return heap;
     }
 
-    std::string_view lastMemoryHeapCreationDiagnostic() const override
+public:
+    ::arp::rhi::Result<::arp::rhi::TexturePlacementRequirements> executeTexturePlacementQuery(
+        const TextureDesc& desc) override
     {
-        return lastHeapDiagnostic_ ? lastHeapDiagnostic_ : "";
-    }
-
-    TexturePlacementRequirements queryTexturePlacementRequirements(const TextureDesc& desc) override
-    {
-        return HeapPlacementContract::validatorRequirements(desc);
+        using Output = ::arp::rhi::Result<::arp::rhi::TexturePlacementRequirements>;
+        std::uint64_t logicalBytes = 0u;
+        if (const auto* id = HeapPlacementContract::texture(desc, logicalBytes))
+            return Output::failure(id);
+        return Output::success(HeapPlacementContract::validatorRequirements(desc));
     }
 
     // Validator-only placement: check original ledger/range and retain its
     // accounting lease. No native aliasing or completion is implied.
-    arp::core::UniquePtr<GpuTexture> createPlacedTexture(
+private:
+    Result<core::UniquePtr<GpuTexture>> executePlacedTextureCreation(
         const TextureDesc& desc, const GpuMemoryHeap& heap, std::uint64_t offsetBytes) override
     {
-        if ((lastHeapDiagnostic_ = originalMemoryHeapPlacementDiagnostic(heap)))
-            return nullptr;
+        using TextureResult = Result<core::UniquePtr<GpuTexture>>;
+        if (const auto* id = originalMemoryHeapPlacementDiagnostic(heap))
+            return TextureResult::failure(id);
         const auto* validatorHeap = dynamic_cast<const NullMemoryHeap*>(&heap);
         if (!validatorHeap || !validatorHeap->lease()->belongsTo(memoryLedger_))
-            return nullptr;
+            return TextureResult::failure("RHI-ORIGINAL-REGISTRATION-CANDIDATE-MISSING");
         const auto requirements = HeapPlacementContract::validatorRequirements(desc);
         if (HeapPlacementContract::placement(
                 heap.sizeBytes(), heap.alignmentBytes(), offsetBytes, requirements))
-            return nullptr;
+            return TextureResult::failure("RHI-ORIGINAL-REGISTRATION-CANDIDATE-MISSING");
         try {
-            return completeOriginalResourceCreation(null_backend::createTexture(
-                desc, memoryLedger_, resourceRegistry_, validatorHeap->lease()));
+            return null_backend::createTexture(
+                desc, memoryLedger_, resourceRegistry_, validatorHeap->lease());
         } catch (const std::bad_alloc&) {
-            return nullptr;
+            return TextureResult::failure("RHI-ORIGINAL-REGISTRATION-CANDIDATE-MISSING");
         }
     }
 
-    arp::core::UniquePtr<GpuTextureView> createTextureView(
+private:
+    Result<core::UniquePtr<GpuTextureView>> executeTextureViewCreation(
         const GpuTexture& texture, const TextureViewDesc& desc) override
     {
-        return completeOriginalResourceCreation(
-            null_backend::createTextureView(texture, desc, memoryLedger_, resourceRegistry_),
-            &texture);
+        return null_backend::createTextureView(texture, desc, memoryLedger_, resourceRegistry_);
     }
 
-    arp::core::UniquePtr<GpuSampler> createSampler(const SamplerDesc& desc) override
+private:
+    Result<core::UniquePtr<GpuSampler>> executeSamplerCreation(const SamplerDesc& desc) override
     {
-        return completeOriginalResourceCreation(
+        return Result<core::UniquePtr<GpuSampler>>::success(
             null_backend::createSampler(desc, memoryLedger_, resourceRegistry_));
     }
 
-    arp::core::UniquePtr<PipelineLayout> createPipelineLayout(
-        const PipelineLayoutDesc& desc) override
+    ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::PipelineLayout>>
+    executePipelineLayoutCreation(const PipelineLayoutDesc& desc) override
     {
-        return null_backend::createPipelineLayout(desc);
+        using Output = ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::PipelineLayout>>;
+        {
+            auto candidate = null_backend::createPipelineLayout(desc);
+            return candidate ? Output::success(std::move(candidate))
+                             : Output::failure("RHI-NULL-PIPELINE-LAYOUT-CREATION-FAILED");
+        }
     }
 
     PipelineValidationReport validateRenderPipeline(const RenderPipelineDesc& desc) override
@@ -602,90 +623,118 @@ public:
         return null_backend::validateComputePipeline(desc);
     }
 
-    arp::core::UniquePtr<RenderPipeline> createRenderPipeline(
-        const RenderPipelineDesc& desc) override
+    ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::RenderPipeline>>
+    executeRenderPipelineCreation(const RenderPipelineDesc& desc) override
     {
+        using Output = ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::RenderPipeline>>;
         // Capability lowering gate: Null is the reference validator, but it
         // still runs the same L2 lowering decision as the real backends so
         // parity tests and production code share one fail-closed path. The
         // contract is rebuilt on demand (Null has no per-device capability
         // state), matching the pattern used in capabilities().
         const auto contract = rhi::semantics::nativeBackendCapabilityContract(rhi::Backend::Null);
-        const auto decision = rhi::semantics::lowerRenderPipelineState(contract, desc);
+        const auto decision = rhi::semantics::lowerRenderPipelineState(
+            contract, ::arp::rhi::buildRenderPipelineLoweringInput(desc));
         if (!decision.success) {
-            rhi::RhiErrorHandler::get().report(
-                rhi::RhiSeverity::Error, decision.diagnostics.c_str());
-            return nullptr;
+            return Output::failure(decision.diagnostics.c_str());
         }
-        return null_backend::createRenderPipeline(desc);
+        return null_backend::createRenderPipeline(desc, resourceRegistry_);
     }
 
-    arp::core::UniquePtr<ComputePipeline> createComputePipeline(
-        const ComputePipelineDesc& desc) override
+    ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::ComputePipeline>>
+    executeComputePipelineCreation(const ComputePipelineDesc& desc) override
     {
+        using Output = ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::ComputePipeline>>;
         // Capability lowering gate: Null is the reference validator, but it
         // still runs the same L2 compute lowering decision as the real
         // backends so parity tests and production code share one fail-closed
         // path. The contract is rebuilt on demand (Null has no per-device
         // capability state), matching the pattern used in capabilities().
         const auto contract = rhi::semantics::nativeBackendCapabilityContract(rhi::Backend::Null);
-        const auto decision = rhi::semantics::lowerComputePipelineState(contract, desc);
+        const auto decision = rhi::semantics::lowerComputePipelineState(
+            contract, ::arp::rhi::buildComputePipelineLoweringInput(desc));
         if (!decision.success) {
-            rhi::RhiErrorHandler::get().report(
-                rhi::RhiSeverity::Error, decision.diagnostics.c_str());
-            return nullptr;
+            return Output::failure(decision.diagnostics.c_str());
         }
-        return null_backend::createComputePipeline(desc);
+        return null_backend::createComputePipeline(desc, resourceRegistry_);
     }
 
-    arp::core::UniquePtr<DescriptorArena> createDescriptorArena(
-        const DescriptorArenaDesc& desc) override
+    ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::DescriptorArena>>
+    executeDescriptorArenaCreation(const DescriptorArenaDesc& desc) override
     {
-        return null_backend::createDescriptorArena(desc, resourceRegistry_);
+        using Output = ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::DescriptorArena>>;
+        {
+            auto candidate = null_backend::createDescriptorArena(desc, resourceRegistry_);
+            return candidate ? Output::success(std::move(candidate))
+                             : Output::failure("RHI-NULL-DESCRIPTOR-ARENA-CREATION-FAILED");
+        }
     }
 
-    arp::core::UniquePtr<CommandEncoder> createCommandEncoder(
-        const CommandEncoderDesc& desc) override
+    ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::CommandEncoder>>
+    executeCommandEncoderCreation(const CommandEncoderDesc& desc) override
     {
+        using Output = ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::CommandEncoder>>;
         return null_backend::createCommandEncoder(desc, &bindless_, resourceRegistry_);
     }
 
-    arp::core::UniquePtr<SecondaryCommandEncoder> createSecondaryCommandEncoder(
-        const SecondaryCommandEncoderDesc& desc) override
+    ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::SecondaryCommandEncoder>>
+    executeSecondaryCommandEncoderCreation(const SecondaryCommandEncoderDesc& desc) override
     {
-        return null_backend::createSecondaryCommandEncoder(desc);
+        using Output =
+            ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::SecondaryCommandEncoder>>;
+        {
+            auto candidate = null_backend::createSecondaryCommandEncoder(desc);
+            return candidate
+                ? Output::success(std::move(candidate))
+                : Output::failure("RHI-NULL-SECONDARY-COMMAND-ENCODER-CREATION-FAILED");
+        }
     }
 
-    arp::core::UniquePtr<RenderBundleEncoder> createRenderBundleEncoder(
-        const RenderBundleDesc& desc) override
+    ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::RenderBundleEncoder>>
+    executeRenderBundleEncoderCreation(const RenderBundleDesc& desc) override
     {
-        return null_backend::createRenderBundleEncoder(desc);
+        using Output = ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::RenderBundleEncoder>>;
+        {
+            auto candidate = null_backend::createRenderBundleEncoder(desc);
+            return candidate ? Output::success(std::move(candidate))
+                             : Output::failure("RHI-NULL-RENDER-BUNDLE-ENCODER-CREATION-FAILED");
+        }
     }
 
-    arp::core::UniquePtr<Swapchain> createSwapchain(const SwapchainDesc& desc) override
+    ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::Swapchain>> executeSwapchainCreation(
+        const SwapchainDesc& desc) override
     {
-        return null_backend::createSwapchain(desc);
+        using Output = ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::Swapchain>>;
+        {
+            auto candidate = null_backend::createSwapchain(desc, memoryLedger_, resourceRegistry_);
+            return candidate ? Output::success(std::move(candidate))
+                             : Output::failure("RHI-NULL-SWAPCHAIN-CREATION-FAILED");
+        }
     }
 
-    arp::core::UniquePtr<GpuFence> createFence() override
+    ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::GpuFence>> executeFenceCreation() override
     {
-        return arp::core::makeUnique<NullFence>();
+        using Output = ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::GpuFence>>;
+        return Output::success(arp::core::makeUnique<NullFence>());
     }
 
-    arp::core::UniquePtr<GpuSemaphore> createSemaphore() override
+    ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::GpuSemaphore>>
+    executeSemaphoreCreation() override
     {
-        return arp::core::makeUnique<NullSemaphore>();
+        using Output = ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::GpuSemaphore>>;
+        return Output::success(arp::core::makeUnique<NullSemaphore>());
     }
 
-    arp::core::UniquePtr<GpuTimelineSemaphore> createTimelineSemaphore(
-        uint64_t initialValue = 0) override
+    ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::GpuTimelineSemaphore>>
+    executeTimelineSemaphoreCreation(uint64_t initialValue = 0) override
     {
-        return arp::core::makeUnique<DummyTimelineSemaphore>(initialValue);
+        using Output = ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::GpuTimelineSemaphore>>;
+        return Output::success(arp::core::makeUnique<DummyTimelineSemaphore>(initialValue));
     }
 
-    arp::core::UniquePtr<rhi::QueryPool> createQueryPool(const rhi::QueryPoolDesc&) override
+    Result<core::UniquePtr<QueryPool>> executeQueryPoolCreation(const QueryPoolDesc&) override
     {
-        return nullptr;
+        return Result<core::UniquePtr<QueryPool>>::failure("RHI-NULL-QUERY-UNAVAILABLE");
     }
 
     PipelineCache& pipelineCache() override
@@ -705,7 +754,61 @@ public:
     }
 
 private:
-    const char* lastHeapDiagnostic_ = nullptr;
+    Result<core::UniquePtr<GpuTexture>> createPrivateColdTexture(
+        const TextureDesc& desc, const ColdTextureInitialization& input) override
+    {
+        using Output = Result<core::UniquePtr<GpuTexture>>;
+        auto creation = executeTextureCreation(desc);
+        if (!creation)
+            return Output::failure(creation.status());
+        auto published = completeOriginalResourceCreation(std::move(creation).takeValue());
+        if (!published)
+            return Output::failure(published.status());
+        auto texture = std::move(published).takeValue();
+        auto encoderCreation = createCommandEncoder({"ColdTextureInitialization/1"});
+        if (!encoderCreation)
+            return Output::failure(encoderCreation.status());
+        auto encoder = std::move(encoderCreation).takeValue();
+        TextureSubresourceRange range;
+        range.arrayLayerCount = desc.arrayLayerCount;
+        auto transition =
+            encoder->transition(*texture, range, ResourceState::Undefined, ResourceState::CopyDst);
+        if (!transition.ok())
+            return Output::failure(transition.status());
+        auto pass = encoder->beginTransferPass({"ColdTextureInitialization/1"});
+        if (!pass)
+            return Output::failure(pass.status());
+        UploadTextureDesc upload;
+        upload.destinationTexture = texture->id();
+        upload.extent = desc.extent;
+        upload.extent.depth = desc.arrayLayerCount;
+        upload.subresources = range;
+        upload.format = desc.format;
+        upload.bytesPerRow = input.bytesPerRow;
+        upload.rowsPerImage = desc.extent.height;
+        upload.pixelData = input.pixels.data();
+        upload.pixelDataSize = static_cast<std::uint32_t>(input.pixels.size());
+        upload.backendOwnedStaging = true;
+        auto recorded = pass.value()->uploadTexture(upload);
+        if (!recorded.ok())
+            return Output::failure(recorded.status());
+        recorded = pass.value()->end();
+        if (!recorded.ok())
+            return Output::failure(recorded.status());
+        transition =
+            encoder->transition(*texture, range, ResourceState::CopyDst, ResourceState::ShaderRead);
+        if (!transition.ok())
+            return Output::failure(transition.status());
+        auto commands = encoder->finish();
+        if (!commands)
+            return Output::failure(commands.status());
+        const auto submitted = queue().submit(*commands.value());
+        if (!submitted.success)
+            return Output::failure(submitted.status());
+        // Null completes validator submission synchronously; no native wait.
+        return Output::success(std::move(texture));
+    }
+
     null_backend::MemoryLedgerPtr memoryLedger_ =
         arp::core::makeShared<null_backend::MemoryLedger>();
     null_backend::ResourceRegistryPtr resourceRegistry_ =
@@ -719,9 +822,9 @@ private:
 
 } // namespace
 
-arp::core::UniquePtr<GpuDevice> createNullDevice()
+arp::core::UniquePtr<GpuDevice> createNullDevice(std::shared_ptr<const DiagnosticSink> sink)
 {
-    return arp::core::makeUnique<NullDevice>();
+    return arp::core::makeUnique<NullDevice>(std::move(sink));
 }
 
 } // namespace arp::rhi

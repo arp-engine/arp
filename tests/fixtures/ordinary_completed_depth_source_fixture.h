@@ -1,7 +1,8 @@
 #pragma once
 #include "cpu_quota_factory_fixture.h"
-#include "rhi/frontend/command_sources.h"
-#include "rhi/frontend/transfer_upload_destination_validation.h"
+#include "rhi/frontend/command/command_sources.h"
+#include "rhi/frontend/resource/completed_depth_texture_source.h"
+#include "rhi/semantics/transfer_upload_destination_validation.h"
 
 #include <cassert>
 #include <cstdio>

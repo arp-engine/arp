@@ -2,6 +2,7 @@
 
 #include "rhi/backends/vulkan/vulkan_backend_objects.h"
 #include "rhi/backends/vulkan/vulkan_device.h"
+#include "rhi/frontend/diagnostics/telemetry_direct_objects.h"
 #include "rhi/semantics/vulkan_device_capability_query.h"
 #include "tests/fixtures/vulkan_headless_runtime.h"
 
@@ -17,7 +18,8 @@ public:
         bool enableAliasing = true,
         std::uint64_t budget = 64u * 1024u * 1024u,
         const rhi::semantics::DirectObjectBudget* directObjectBudget = nullptr,
-        const rhi::semantics::UploadStagingBudgetV1* uploadStagingBudget = nullptr)
+        const rhi::semantics::UploadStagingBudgetV1* uploadStagingBudget = nullptr,
+        const rhi::semantics::UploadStagingMetadataBudget* uploadStagingMetadata = nullptr)
     {
         rhi_vulkan::VulkanRhiDeviceDesc desc;
         desc.label = "heap owner";
@@ -28,6 +30,8 @@ public:
             desc.directObjectBudget = *directObjectBudget;
         if (uploadStagingBudget)
             desc.uploadStagingBudget = *uploadStagingBudget;
+        if (uploadStagingMetadata)
+            desc.uploadStagingMetadata = *uploadStagingMetadata;
         rhi::semantics::vulkan::VulkanDeviceCapabilitySnapshot snapshot;
         snapshot.queriedFromNativeDevice = runtime->valid();
         snapshot.queriedExtendedFeatures = runtime->coreQueueCapabilityDiagnostic() == nullptr;
@@ -39,7 +43,12 @@ public:
         }
         desc.capabilityContract =
             rhi::semantics::vulkan::buildVulkanNativeCapabilityContract(snapshot);
-        return rhi_vulkan::createVulkanRhiDevice(desc);
+        auto device = rhi_vulkan::createVulkanRhiDevice(desc).takeValue();
+        assert(device
+            && device->capabilities().explicitFeatures.ordinaryResourceOwnerReservation
+                == (runtime->valid() && !runtime->syntheticRuntime()
+                    && runtime->coreQueueCapabilityDiagnostic() == nullptr));
+        return device;
     }
 
 public:
@@ -62,14 +71,15 @@ public:
         desc.extent = {4u, 4u, 1u};
         desc.format = rhi::TextureFormat::Rgba8Unorm;
         desc.usage = rhi::TextureUsage::Sampled;
-        const auto requirements = device->queryTexturePlacementRequirements(desc);
+        const auto requirements = device->queryTexturePlacementRequirements(desc).takeValue();
         assert(requirements.sizeBytes && requirements.alignmentBytes);
-        auto heap = device->createMemoryHeap(
+        auto heapCreation = device->createMemoryHeap(
             requirements.sizeBytes, requirements.alignmentBytes, rhi::MemoryUsage::Transient);
+        auto heap = heapCreation ? std::move(heapCreation).takeValue() : nullptr;
         assert(heap && heap->supportsAliasing());
         std::shared_ptr<VulkanRhiNativeResourcePayload> payload;
         if (mode == Mode::Placed) {
-            auto texture = device->createPlacedTexture(desc, *heap, 0u);
+            auto texture = device->createPlacedTexture(desc, *heap, 0u).takeValue();
             assert(texture);
             payload = vulkanRhiNativePayload(*texture);
             assert(payload && payload->backendVulkanImageHandle());
@@ -84,7 +94,7 @@ public:
         bool acquiredAfterCreator = false;
         if (mode == Mode::Lease && retained) {
             auto nextDevice = makeDevice(rescue);
-            auto texture = nextDevice->createPlacedTexture(desc, *heap, 0u);
+            auto texture = nextDevice->createPlacedTexture(desc, *heap, 0u).takeValue();
             acquiredAfterCreator = bool(texture);
             if (texture)
                 payload = vulkanRhiNativePayload(*texture);

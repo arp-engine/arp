@@ -1,6 +1,6 @@
 #pragma once
 #include "rhi/backends/webgpu/webgpu_native_ordinary_graphics_triangle_range.h"
-#include "rhi/frontend/pipeline_single_color_validation.h"
+#include "rhi/frontend/pipeline/pipeline_single_color_validation.h"
 
 namespace arp::rhi_webgpu {
 struct WebGpuOrdinaryGraphicsAttachmentBudget {

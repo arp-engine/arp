@@ -47,7 +47,7 @@ public:
     }
 
     template <std::size_t Domains, class Action>
-    static const char* verifyHotNoAllocation(
+    static auto verifyHotNoAllocation(
         const std::array<std::shared_ptr<core::CpuMemoryQuota>, Domains>& quotas, Action&& action)
     {
         static_assert(noexcept(action()), "Hot action must not throw");
@@ -60,7 +60,7 @@ public:
         }
         const auto allocations = core::defaultCpuAllocator().stats().allocationCount;
         auto* previous = std::pmr::set_default_resource(std::pmr::null_memory_resource());
-        const char* diagnostic = action();
+        auto diagnostic = action();
         std::pmr::set_default_resource(previous);
         assert(allocations == core::defaultCpuAllocator().stats().allocationCount);
         return diagnostic;

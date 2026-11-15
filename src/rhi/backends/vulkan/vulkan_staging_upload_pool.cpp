@@ -1,10 +1,11 @@
 #include "rhi/backends/vulkan/vulkan_staging_upload_pool.h"
 
 #include "core/memory/cpu_allocator.h"
+#include "core/ownership/monotonic_id_sequence.h"
 #include "rhi/backends/vulkan/vulkan_original_texture_upload.h"
-#include "rhi/frontend/memory_staging_upload_pool.h"
-#include "rhi/frontend/memory_upload_staging_budget.h"
-#include "rhi/frontend/transfer_upload_pool_initialization.h"
+#include "rhi/frontend/memory/memory_staging_upload_pool.h"
+#include "rhi/frontend/memory/memory_upload_staging_budget.h"
+#include "rhi/frontend/transfer/transfer_upload_pool_initialization.h"
 
 #include <algorithm>
 #include <cstring>
@@ -15,6 +16,8 @@ namespace arp::rhi_vulkan {
 
 struct VulkanRhiStagingUploadPool::Ledger {
     explicit Ledger(core::FrameRetiredPageSliceAllocatorDesc desc) : slices(desc) {}
+
+    inline static core::MonotonicIdSequence generations;
 
     static core::FrameRetiredPageSliceAllocation allocation(
         const rhi::RecordedStagingUploadSlice& slice)
@@ -59,14 +62,17 @@ struct VulkanRhiStagingUploadPool::Page {
     std::shared_ptr<VulkanRhiMappedBufferWriteFlusher> writeFlusher;
 };
 
-VulkanRhiStagingUploadPool::VulkanRhiStagingUploadPool(VulkanRhiStagingUploadPoolDesc desc,
-    VulkanRhiAllocator& allocator,
-    std::pmr::memory_resource* memoryResource)
+VulkanRhiStagingUploadPool::VulkanRhiStagingUploadPool(
+    VulkanRhiStagingUploadPoolDesc desc, VulkanRhiAllocator& allocator)
     : desc_(std::move(desc)), allocator_(allocator),
-      memoryResource_(memoryResource ? memoryResource : &core::defaultCpuMemoryResource()),
-      ledger_(core::makeShared<Ledger>(
-          core::FrameRetiredPageSliceAllocatorDesc{desc_.pageSizeBytes, desc_.maxPageCount})),
-      pages_(memoryResource_)
+      metadataQuota_(desc_.metadata.maxCpuMetadataBytes
+              ? core::makeShared<core::CpuMemoryQuota>(desc_.metadata.maxCpuMetadataBytes)
+              : nullptr),
+      metadataDiagnostic_(
+          rhi::semantics::validateUploadStagingMetadataBudget(desc_.metadata, desc_.maxPageCount)),
+      ledger_(core::makeShared<Ledger>(core::FrameRetiredPageSliceAllocatorDesc{
+          desc_.pageSizeBytes, desc_.maxPageCount, desc_.metadata.maxLiveSlicesPerPage})),
+      pages_(&core::defaultCpuMemoryResource())
 {
     desc_.alignmentBytes = rhi::normalizeStagingAlignment(desc_.alignmentBytes);
 }
@@ -144,7 +150,7 @@ const char* VulkanRhiStagingUploadPool::prepareColdStorage(
     const rhi::semantics::UploadStagingColdStorageBudget& budget,
     const std::shared_ptr<core::CpuMemoryQuota>& quota) noexcept
 {
-    if (coldStorage_ || !pages_.empty() || memoryResource_ != &core::defaultCpuMemoryResource())
+    if (coldStorage_ || !pages_.empty())
         return "RHI-STAGING-COLD-STORAGE-NOT-FRESH";
     const char* diagnostic = nullptr;
     auto candidate = prepareCold(desc_, allocator_, budget, quota, diagnostic);
@@ -164,10 +170,10 @@ VulkanRhiStagingUploadSlice VulkanRhiStagingUploadPool::allocate(
         result.storageDiagnostic = id;
         return result;
     };
-    const auto rejectPolicy = [&](const char* id) {
+    const auto rejectPolicy = [&](const char* id, bool scalarDiagnostic = false) {
         if (policyRejections_ != std::numeric_limits<std::uint32_t>::max())
             ++policyRejections_;
-        return coldStorage_ ? coldFailure(id) : fail(id, id);
+        return coldStorage_ || scalarDiagnostic ? coldFailure(id) : fail(id, id);
     };
     if (request.alignmentBytes != 0u
         && !rhi::semantics::isUploadStagingPowerOfTwo(request.alignmentBytes))
@@ -176,17 +182,34 @@ VulkanRhiStagingUploadSlice VulkanRhiStagingUploadPool::allocate(
         return rejectPolicy(rhi::semantics::kUploadStagingBudgetDiagnosticAlignment);
     if (desc_.maxRequestBytes != 0u && request.sizeBytes > desc_.maxRequestBytes)
         return rejectPolicy("ARP-RHI-STAGING-REQUEST-LIMIT");
+    if (!coldStorage_ && metadataDiagnostic_)
+        return rejectPolicy(metadataDiagnostic_, true);
     const auto alignment = std::max(request.alignmentBytes, desc_.alignmentBytes);
-    const auto allocation = ledger_->slices.allocate(
-        core::FrameRetiredPageSliceRequest{
-            request.sizeBytes, alignment, request.frameSerial, request.label.c_str()},
-        [this](std::uint32_t pageIndex, std::uint64_t capacityBytes) {
-            return createPage(pageIndex, capacityBytes);
-        });
+    const auto generation = Ledger::generations.tryAcquire();
+    if (!generation)
+        return rejectPolicy("RHI-VULKAN-STAGING-RESERVATION-IDENTITY-EXHAUSTED");
+    core::FrameRetiredPageSliceAllocation allocation;
+    try {
+        // Cold preparation owns its independent quota. Ordinary core allocation
+        // headers retain this pool quota even when completion outlives the facade.
+        core::CpuMemoryQuotaScope scope(
+            coldStorage_ ? core::currentCpuMemoryQuota() : metadataQuota_);
+        allocation = ledger_->slices.allocate(
+            core::FrameRetiredPageSliceRequest{
+                request.sizeBytes, alignment, generation, request.label.c_str()},
+            [this](std::uint32_t pageIndex, std::uint64_t capacityBytes) {
+                return createPage(pageIndex, capacityBytes);
+            });
+    } catch (const std::bad_alloc&) {
+        return rejectPolicy(coldStorage_ ? "RHI-STAGING-COLD-STORAGE-CPU-ALLOCATION"
+                                         : "RHI-STAGING-METADATA-CPU-ALLOCATION",
+            true);
+    }
     if (!allocation.success) {
-        if (coldStorage_)
+        if (coldStorage_
+            || allocation.diagnosticId == core::kFrameRetiredPageSliceDiagnosticSliceCount)
             return coldFailure(allocation.diagnosticId);
-        std::pmr::string diagnostics(memoryResource_);
+        core::pmr::String diagnostics(&core::defaultCpuMemoryResource());
         const char* baseDiagnostic = allocation.diagnostics != nullptr
             ? allocation.diagnostics
             : "Vulkan RHI staging upload allocation failed";
@@ -225,7 +248,6 @@ VulkanRhiStagingUploadSlice VulkanRhiStagingUploadPool::initializeOriginalTextur
     const std::shared_ptr<const rhi::OriginalCommandTextureUploadPackingSource>& packing,
     const rhi::OriginalTexturePoolInitializationBudget& budget,
     rhi::RecordedStagingUploadJournal& journal,
-    std::uint64_t frameSerial,
     rhi::GpuDevice* originalDevice) noexcept
 {
     const auto reject = [](const char* id) {
@@ -239,7 +261,7 @@ VulkanRhiStagingUploadSlice VulkanRhiStagingUploadPool::initializeOriginalTextur
         return reject(id);
     if (!coldStoragePrepared())
         return reject("RHI-TEXTURE-POOL-INITIALIZATION-COLD-STORAGE");
-    if (!journal.bounded())
+    if (!journal.prepared())
         return reject("RHI-TEXTURE-POOL-INITIALIZATION-BOUNDED-JOURNAL");
     if (const auto* id = journal.preflightEnlist())
         return reject(id);
@@ -255,7 +277,7 @@ VulkanRhiStagingUploadSlice VulkanRhiStagingUploadPool::initializeOriginalTextur
         return reject("RHI-TEXTURE-POOL-INITIALIZATION-LEGACY-DEVICE");
     }
     const auto& bytes = packing->packing()->packedBytes();
-    auto slice = allocate({{}, bytes.size(), desc_.alignmentBytes, frameSerial});
+    auto slice = allocate({{}, bytes.size(), desc_.alignmentBytes});
     if (!slice.success)
         return slice;
     std::memcpy(static_cast<std::uint8_t*>(slice.mappedData) + slice.offsetBytes,
@@ -294,7 +316,8 @@ bool VulkanRhiStagingUploadPool::cancel(const rhi::RecordedStagingUploadSlice& s
 bool VulkanRhiStagingUploadPool::enlist(
     rhi::RecordedStagingUploadJournal& journal, const rhi::RecordedStagingUploadSlice& slice)
 {
-    if (slice.pageIndex >= pages_.size())
+    if (slice.pageIndex >= pages_.size()
+        || !ledger_->slices.containsAllocation(Ledger::allocation(slice)))
         return false;
     return journal.enlist(ledger_, slice, pages_[slice.pageIndex].payload);
 }
@@ -338,6 +361,9 @@ bool VulkanRhiStagingUploadPool::createPage(std::uint32_t pageIndex, std::uint64
     bufferDesc.memory = rhi::MemoryUsage::CpuToGpu;
     bufferDesc.initialState = rhi::ResourceState::CopySrc;
 
+    // Admit the directory before native creation; publication below cannot
+    // allocate after the allocator has created and mapped its native page.
+    pages_.reserve(pages_.size() + 1u);
     auto allocation = allocator_.createBuffer(bufferDesc, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
     if (!allocation.success) {
         return false;

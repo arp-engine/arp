@@ -1,6 +1,6 @@
 #pragma once
 #include "rhi/backends/webgpu/webgpu_transfer_retention.h"
-#include "rhi/frontend/transfer_upload_packing.h"
+#include "rhi/frontend/transfer/transfer_upload_packing.h"
 
 namespace arp::rhi_webgpu {
 // OriginalCompletedTextureUploadView/1. The actual final upload transaction is

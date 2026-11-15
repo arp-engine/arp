@@ -5,8 +5,8 @@
 #include "original_command_inputs_fixture.h"
 #include "original_command_texture_readback_inputs_fixture.h"
 #include "original_command_texture_upload_inputs_fixture.h"
-#include "rhi/frontend/command_model.h"
-#include "rhi/frontend/command_sources.h"
+#include "rhi/frontend/command/command_sources.h"
+#include "rhi/frontend/model/command_model.h"
 #include "rhi/gpu_device.h"
 #include "rhi/semantics/command_lowering.h"
 
@@ -29,7 +29,7 @@ class OriginalResourceRegistrationFixture final {
     static void prepareDomain(
         rhi::GpuDevice& device, const std::shared_ptr<core::CpuMemoryQuota>& domain)
     {
-        assert(!device.prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, domain));
+        assert(device.prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, domain).ok());
     }
 
 public:
@@ -68,7 +68,8 @@ public:
             auto device = create();
             assert(device);
             prepareDomain(*device, domain);
-            const auto* id = device->prepareOriginalResourceRegistration(budget, metadata);
+            const auto idStatus = device->prepareOriginalResourceRegistration(budget, metadata);
+            const auto* id = idStatus.diagnosticId();
             if (id) {
                 is(id, "RHI-ORIGINAL-REGISTRATION-ALLOCATION");
                 device.reset();
@@ -94,19 +95,21 @@ public:
         {
             core::CpuMemoryQuotaLease full(metadata, bytes - registryBaseline);
             assert(full.charged());
-            assert(!recordFactory());
-            is(device->lastOriginalResourceRegistrationDiagnostic().data(),
-                "RHI-ORIGINAL-REGISTRATION-ALLOCATION");
+            {
+                auto failure = recordFactory();
+                assert(!failure);
+                is(failure.status().diagnosticId(), "RHI-ORIGINAL-REGISTRATION-ALLOCATION");
+            }
         }
-        is(device->prepareOriginalResourceRegistration(budget, metadata),
+        is(device->prepareOriginalResourceRegistration(budget, metadata).diagnosticId(),
             "RHI-ORIGINAL-REGISTRATION-ALREADY-PREPARED");
         auto foreign = create();
         assert(foreign);
-        auto unregistered = foreign->createBuffer(bd);
+        auto unregistered = foreign->createBuffer(bd).takeValue();
         assert(unregistered);
         is(unregistered->originalResourceRegistration().diagnostic(),
             "RHI-ORIGINAL-REGISTRATION-EXPIRED");
-        auto a = recordFactory(), b = recordFactory();
+        auto a = recordFactory().takeValue(), b = recordFactory().takeValue();
         assert(a && b);
         auto first = a->originalResourceRegistration();
         const auto generation = first.generation();
@@ -120,23 +123,30 @@ public:
         assert(!first.matchesIdentity(a.get(), a->id().value, Kind::Texture));
         is(foreign->validateOriginalResourceRegistration(first),
             "RHI-ORIGINAL-REGISTRATION-FOREIGN-DEVICE");
-        assert(!recordFactory());
-        is(device->lastOriginalResourceRegistrationDiagnostic().data(),
-            "RHI-ORIGINAL-REGISTRATION-KIND-CAPACITY");
-        auto texture = device->createTexture(td), other = device->createTexture(td);
+        {
+            auto failure = recordFactory();
+            assert(!failure);
+            is(failure.status().diagnosticId(), "RHI-ORIGINAL-REGISTRATION-KIND-CAPACITY");
+        }
+        auto texture = device->createTexture(td).takeValue(),
+             other = device->createTexture(td).takeValue();
         assert(texture && other);
-        assert(!device->createTexture(td));
-        is(device->lastOriginalResourceRegistrationDiagnostic().data(),
-            "RHI-ORIGINAL-REGISTRATION-KIND-CAPACITY");
-        auto view = device->createTextureView(*texture, vd);
+        {
+            auto failure = device->createTexture(td);
+            assert(!failure);
+            is(failure.status().diagnosticId(), "RHI-ORIGINAL-REGISTRATION-KIND-CAPACITY");
+        }
+        auto view = device->createTextureView(*texture, vd).takeValue();
         assert(view);
         assert(view->originalResourceRegistration().matchesParent(
             texture->originalResourceRegistration()));
         assert(!view->originalResourceRegistration().matchesParent(
             other->originalResourceRegistration()));
-        assert(!device->createTextureView(*texture, vd));
-        is(device->lastOriginalResourceRegistrationDiagnostic().data(),
-            "RHI-ORIGINAL-REGISTRATION-KIND-CAPACITY");
+        {
+            auto failure = device->createTextureView(*texture, vd);
+            assert(!failure);
+            is(failure.status().diagnosticId(), "RHI-ORIGINAL-REGISTRATION-KIND-CAPACITY");
+        }
         // Bind the exact canonical physical Source graph to its original factory records.
         using Sources = rhi::OriginalCommandResourceSources;
         auto sourceQuota = quota();
@@ -179,7 +189,7 @@ public:
             "RHI-ORIGINAL-REGISTRATION-UNPREPARED");
         auto foreignDomain = quota(), foreignMetadata = quota();
         prepareDomain(*foreign, foreignDomain);
-        assert(!foreign->prepareOriginalResourceRegistration(budget, foreignMetadata));
+        assert(foreign->prepareOriginalResourceRegistration(budget, foreignMetadata).ok());
         is(Sources::validateRegisteredLifetime(sources, *foreign),
             "RHI-ORIGINAL-REGISTRATION-FOREIGN-DEVICE");
         // Preparation never adopts older ordinary objects into the new issuer.
@@ -205,10 +215,10 @@ public:
         sources.reset();
         is(first.diagnostic(), "RHI-ORIGINAL-REGISTRATION-EXPIRED");
         assert(!sourceQuota->liveBytes());
-        auto replacement = recordFactory();
+        auto replacement = recordFactory().takeValue();
         assert(
             replacement && replacement->originalResourceRegistration().generation() > generation);
-        auto child = device->createTextureView(*other, vd);
+        auto child = device->createTextureView(*other, vd).takeValue();
         assert(child);
         auto childTicket = child->originalResourceRegistration();
         other.reset();
@@ -223,9 +233,23 @@ public:
                     ? nullptr
                     : "TEST-REGISTRATION-RETIREMENT";
             }));
-        assert(!recordFactory());
-        is(device->lastOriginalResourceRegistrationDiagnostic().data(),
-            "RHI-ORIGINAL-DEVICE-LIFETIME-RETIRED");
+        // Factory admission can reject before the registration subsystem runs.
+        // Observe both terminal contracts directly; its previous last-error
+        // slot does not describe an operation that never reached registration.
+        const auto retired = device->availability();
+        assert(retired.state == rhi::DeviceAvailabilityState::Retired);
+        is(retired.diagnosticId, "RHI-DEVICE-RETIRED");
+        assert(!CpuQuotaFactoryFixture::verifyHotNoAllocation(
+            std::array{domain, metadata, resourceQuota}, [&]() noexcept -> const char* {
+                const auto failure = recordFactory();
+                assert(!failure);
+                is(failure.status().diagnosticId(), "RHI-DEVICE-RETIRED");
+                const auto current = device->availability();
+                assert(current.state == retired.state && current.generation == retired.generation);
+                is(replacement->originalResourceRegistration().diagnostic(),
+                    "RHI-ORIGINAL-DEVICE-LIFETIME-RETIRED");
+                return nullptr;
+            }));
         replacement.reset();
         device.reset();
         first = {};
@@ -247,7 +271,7 @@ private:
         auto domain = quota(), metadata = quota();
         assert(device);
         prepareDomain(*device, domain);
-        assert(!device->prepareOriginalResourceRegistration(budget, metadata));
+        assert(device->prepareOriginalResourceRegistration(budget, metadata).ok());
         OriginalCommandInputsFixture::verify(*device, true);
         OriginalCommandBufferUploadInputsFixture::verify(*device, true);
         OriginalCommandTextureUploadInputsFixture::verify(*device, true);
@@ -262,13 +286,14 @@ private:
         auto device = create();
         auto domain = quota(), metadata = quota();
         assert(device);
-        is(device->prepareOriginalResourceRegistration(budget, metadata),
+        is(device->prepareOriginalResourceRegistration(budget, metadata).diagnosticId(),
             "RHI-ORIGINAL-REGISTRATION-DEVICE-UNPREPARED");
         prepareDomain(*device, domain);
         const auto invalid = [&](auto change, const char* expected) {
             auto changed = budget;
             change(changed);
-            is(device->prepareOriginalResourceRegistration(changed, metadata), expected);
+            is(device->prepareOriginalResourceRegistration(changed, metadata).diagnosticId(),
+                expected);
             assert(!metadata->liveBytes());
         };
         invalid(
@@ -301,17 +326,19 @@ private:
                 b.maxCpuMetadataBytes = 0u;
             },
             "RHI-ORIGINAL-REGISTRATION-CPU-BUDGET");
-        is(device->prepareOriginalResourceRegistration(budget, domain),
+        is(device->prepareOriginalResourceRegistration(budget, domain).diagnosticId(),
             "RHI-ORIGINAL-REGISTRATION-QUOTA");
-        is(device->prepareOriginalResourceRegistration(budget, {}),
+        is(device->prepareOriginalResourceRegistration(budget, {}).diagnosticId(),
             "RHI-ORIGINAL-REGISTRATION-QUOTA");
         budget.maxRetainedOwners = 5u;
-        assert(!device->prepareOriginalResourceRegistration(budget, metadata));
-        auto a = device->createBuffer(bd);
+        assert(device->prepareOriginalResourceRegistration(budget, metadata).ok());
+        auto a = device->createBuffer(bd).takeValue();
         assert(a);
-        assert(!device->createBuffer(bd));
-        is(device->lastOriginalResourceRegistrationDiagnostic().data(),
-            "RHI-ORIGINAL-REGISTRATION-OWNER-CAPACITY");
+        {
+            auto failure = device->createBuffer(bd);
+            assert(!failure);
+            is(failure.status().diagnosticId(), "RHI-ORIGINAL-REGISTRATION-OWNER-CAPACITY");
+        }
         auto ticket = a->originalResourceRegistration();
         device.reset();
         is(ticket.diagnostic(), "RHI-ORIGINAL-DEVICE-LIFETIME-SHUTDOWN");

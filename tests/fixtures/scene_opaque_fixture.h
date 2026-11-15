@@ -1,5 +1,9 @@
 #pragma once
+#include "3d/scene_3d_render_queue.h"
 #include "renderer/pipeline/scene_opaque_producer.h"
+#include "renderer/scene/surface_mesh_resource_capture.h"
+
+#include <cassert>
 
 namespace arp::tests {
 class SceneOpaqueFixture final {
@@ -50,13 +54,40 @@ public:
         return q;
     }
 
-    renderer::SceneOpaqueMeshBinding binding() const { return {0u, mesh, profile, materials}; }
+    renderer::RenderDrawPacket packet() const
+    {
+        renderer::RenderDrawPacket result(2u);
+        renderer::RenderProxy proxy;
+        proxy.properties.id = {0u, 1u};
+        const auto& t = item.worldTransform;
+        core::Quat rotation;
+        assert(core::tryNormalize(t.rotation, rotation));
+        proxy.properties.worldTransform = core::multiply(
+            core::multiply(core::Mat4::translation(t.translation), core::Mat4::rotation(rotation)),
+            core::Mat4::scale(t.scale));
+        renderer::SurfaceResourceVersions frozen;
+        const renderer::SurfaceResourceCaptureDesc captureBudget{
+            1, 8, 65536, core::makeShared<core::CpuMemoryQuota>(65536)};
+        const auto* diagnostic = renderer::SurfaceMeshResourceCapture::capture(
+            *mesh, profile, materials, renderer::RenderResourceKind::Mesh, captureBudget, frozen);
+        assert(!diagnostic);
+        proxy.payload = renderer::MeshProxy{{{0u, 1u, 1u}, std::move(frozen.mesh)},
+            {{1u, 1u, 1u}, std::move(frozen.material)},
+            item.baseColorTint};
+        result.proxies.push_back(std::move(proxy));
+        return result;
+    }
+
+    mutable renderer::RenderDrawPacket publishedPacket{2u};
 
     const char* create(std::shared_ptr<const renderer::SceneOpaqueGeometry>& output) const
     {
-        const std::array bindings{binding()};
-        return renderer::SceneOpaqueGeometry::create(
-            queue(), bindings, shader, shaderId, budget, output);
+        auto next = packet();
+        if (const auto* id =
+                renderer::SceneOpaqueGeometry::create(next, shader, shaderId, budget, output))
+            return id;
+        publishedPacket = std::move(next);
+        return nullptr;
     }
 };
 } // namespace arp::tests

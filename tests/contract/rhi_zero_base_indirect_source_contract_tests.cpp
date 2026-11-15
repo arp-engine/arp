@@ -1,7 +1,7 @@
 #include "../fixtures/cpu_quota_factory_fixture.h"
 #include "../fixtures/zero_base_indirect_source_fixture.h"
 #include "rhi/backends/null/null_backend.h"
-#include "rhi/frontend/command_draw_validation.h"
+#include "rhi/frontend/command/command_draw_validation.h"
 #include "rhi/gpu_extensions.h"
 
 #include <cassert>
@@ -236,11 +236,13 @@ void storageAndQuotas()
     auto contract = factory();
     assert(contract && !contract->diagnostic());
     auto device = createNullDevice();
-    auto buffer = device->createBuffer({"ImmutableSource",
-        32u,
-        ResourceUsage::StorageBuffer,
-        MemoryUsage::CpuToGpu,
-        ResourceState::ShaderRead});
+    auto buffer = device
+                      ->createBuffer({"ImmutableSource",
+                          32u,
+                          ResourceUsage::StorageBuffer,
+                          MemoryUsage::CpuToGpu,
+                          ResourceState::ShaderRead})
+                      .takeValue();
     assert(buffer);
     expect(contract->validateSourceStorage(*buffer), "RHI-ZERO-BASE-SOURCE-WRITES-NOT-SEALED");
     buffer->sealHostWrites();
@@ -252,11 +254,13 @@ void storageAndQuotas()
     assert(extension);
     assert(!extension->capabilities().executablePayload
         && !extension->capabilities().zeroBaseIndirectProducerContractVersion);
-    auto other = device->createBuffer({"WrongSourceExtent",
-        28u,
-        ResourceUsage::StorageBuffer,
-        MemoryUsage::CpuToGpu,
-        ResourceState::ShaderRead});
+    auto other = device
+                     ->createBuffer({"WrongSourceExtent",
+                         28u,
+                         ResourceUsage::StorageBuffer,
+                         MemoryUsage::CpuToGpu,
+                         ResourceState::ShaderRead})
+                     .takeValue();
     assert(other);
     other->sealWrites();
     expect(contract->validateSourceStorage(*other), "RHI-ZERO-BASE-SOURCE-STORAGE-DOMAIN");

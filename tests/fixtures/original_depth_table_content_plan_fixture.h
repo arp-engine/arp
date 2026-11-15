@@ -16,8 +16,8 @@
 #include "rhi/backends/webgpu/webgpu_original_typed_dependency_decision.h"
 #include "rhi/backends/webgpu/webgpu_original_typed_issuer_preparation.h"
 #include "rhi/backends/webgpu/webgpu_original_typed_native_payload.h"
-#include "rhi/frontend/command_usage_projection.h"
-#include "rhi/frontend/resource_texture_validation.h"
+#include "rhi/frontend/command/command_usage_projection.h"
+#include "rhi/frontend/resource/resource_texture_validation.h"
 #include "texture_readback_retained_source_fixture.h"
 #include "webgpu_error_scope_handoff_fixture.h"
 #include "webgpu_native_map_execution_probe_fixture.h"
@@ -102,12 +102,12 @@ public:
             retained.graph->originalInputs()->originalScalars()->originalUsage()->originalSources();
         const auto& inventory = sources->sources();
         const char* id = nullptr;
-        auto loss = device.observeOriginalDeviceNativeLoss(id);
-        assert(loss && !id);
-        is(device.validateOriginalTypedNativeLossJoin(*loss),
+        auto loss = device.observeOriginalDeviceNativeLoss();
+        assert(loss);
+        is(device.validateOriginalTypedNativeLossJoin(loss.value()),
             "RHI-ORIGINAL-NATIVE-CLOSURE-TYPED-LOSS-WEBGPU-JOIN-MISSING");
-        assert(!device.validateOriginalTypedNativeLossJoin(*loss, {2u, true}));
-        is(device.validateOriginalTypedNativeLossJoin(*loss, {2u, false}),
+        assert(!device.validateOriginalTypedNativeLossJoin(loss.value(), {2u, true}));
+        is(device.validateOriginalTypedNativeLossJoin(loss.value(), {2u, false}),
             "RHI-ORIGINAL-TYPED-LOSS-JOIN-OPT-IN");
         std::uint64_t resourceBytes = 0u;
         for (const auto index : {0u, 2u, 4u, 6u})
@@ -128,7 +128,7 @@ public:
             1u};
         const auto factory = [&] {
             return Closure::prepareOriginalTableLossBound(
-                retained.transaction, retained.program, device, budget, *loss, id);
+                retained.transaction, retained.program, device, budget, loss.value(), id);
         };
         auto closure = factory();
         if (!closure)
@@ -176,7 +176,7 @@ public:
         bad = budget;
         bad.contractVersion = 2u;
         assert(!Closure::prepareOriginalTypedLossBound(
-            retained.transaction, retained.program, device, bad, *loss, id));
+            retained.transaction, retained.program, device, bad, loss.value(), id));
         is(id, "RHI-ORIGINAL-NATIVE-CLOSURE-TYPED-LOSS-WEBGPU-JOIN-MISSING");
         assert(!Closure::prepareOriginalTyped(
             retained.transaction, retained.program, device, budget, id));
@@ -548,11 +548,11 @@ public:
                     auto forgedStream = std::shared_ptr<const rhi::OriginalCommandStreamProgram>(
                         retained.quota, retained.program.get());
                     assert(!Closure::prepareOriginalTableLossBound(
-                        retained.transaction, forgedStream, device, budget, *loss, id));
+                        retained.transaction, forgedStream, device, budget, loss.value(), id));
                     auto forgedRoot = std::shared_ptr<rhi::OriginalCommandStateTransaction>(
                         retained.recordingQuota, retained.transaction.get());
                     assert(!Closure::prepareOriginalTableLossBound(
-                        forgedRoot, retained.program, device, budget, *loss, id));
+                        forgedRoot, retained.program, device, budget, loss.value(), id));
                     if (const auto* diagnostic = closure->validate())
                         return diagnostic;
                     if (const auto* diagnostic = dependencies->validate())
@@ -1931,8 +1931,8 @@ private:
             {1u, true, C::commandCount, 1u, 2u, C::commandCount * 3u, 3u}};
         const std::array<Closure::GeometryContentInput, 3u> contents{
             {{13u, initialized[0]}, {14u, initialized[1]}, {15u, initialized[2]}}};
-        auto loss = device.observeOriginalDeviceNativeLoss(id);
-        require(id);
+        auto loss = device.observeOriginalDeviceNativeLoss();
+        loss.status().requireSuccess();
         assert(loss);
         native.closure = Closure::prepareOriginalGeometryReadbackLossBound(retained.transaction,
             retained.program,
@@ -1941,7 +1941,7 @@ private:
             contents.size(),
             device,
             custody,
-            *loss,
+            loss.value(),
             id);
         require(id);
         assert(native.closure);
@@ -2042,8 +2042,8 @@ private:
             retained.graph->originalInputs()->originalScalars()->originalUsage()->originalSources();
         const auto& inventory = sources->sources();
         const char* id = nullptr;
-        auto loss = device.observeOriginalDeviceNativeLoss(id);
-        assert(loss && !id);
+        auto loss = device.observeOriginalDeviceNativeLoss();
+        assert(loss);
         std::uint64_t resourceBytes = 0u;
         for (const auto index : {0u, 2u, 4u, 6u})
             resourceBytes +=
@@ -2069,7 +2069,7 @@ private:
             1u};
         const auto make = [&] {
             return Closure::prepareOriginalTableReadbackLossBound(
-                retained.transaction, retained.program, joins, device, budget, *loss, id);
+                retained.transaction, retained.program, joins, device, budget, loss.value(), id);
         };
         auto closure = make();
         if (!closure)
@@ -2124,18 +2124,18 @@ private:
         --bad.maxCpuMetadataBytes;
         reject(bad, "RHI-WEBGPU-CANONICAL-CLOSURE-QUOTA");
         assert(!Closure::prepareOriginalTableReadbackLossBound(
-            retained.transaction, retained.program, {}, device, budget, *loss, id));
+            retained.transaction, retained.program, {}, device, budget, loss.value(), id));
         is(id, "RHI-WEBGPU-READBACK-JOIN-OWNER");
         auto forgedJoin = std::shared_ptr<const rhi_webgpu::WebGpuCanonicalReadbackJoins>(
             retained.quota, joins.get());
         assert(!Closure::prepareOriginalTableReadbackLossBound(
-            retained.transaction, retained.program, forgedJoin, device, budget, *loss, id));
+            retained.transaction, retained.program, forgedJoin, device, budget, loss.value(), id));
         is(id, "RHI-WEBGPU-READBACK-JOIN-OWNER");
         auto old = budget;
         old.contractVersion = 3u;
         old.maxReadbackSources = old.maxReadbackCopies = 0u;
         assert(!Closure::prepareOriginalTableLossBound(
-            retained.transaction, retained.program, device, old, *loss, id));
+            retained.transaction, retained.program, device, old, loss.value(), id));
         is(id, "RHI-WEBGPU-CANONICAL-CLOSURE-CONTENT-READBACK-PROFILE");
         const auto& authored = retained.program->originalBudget();
         const rhi::OriginalTypedDependencyProjectionContract::Request projection{3u,
@@ -2551,8 +2551,8 @@ private:
         auto foreignJoin = Joins::prepareOriginalProgram(
             retained.transaction, sameGraph.program, device, &input, 1u, budget, id);
         assert(foreignJoin && !id);
-        auto loss = device.observeOriginalDeviceNativeLoss(id);
-        assert(loss && !id);
+        auto loss = device.observeOriginalDeviceNativeLoss();
+        assert(loss);
         rhi::OriginalCommandNativeClosureBudget closureBudget{4u,
             true,
             12u,
@@ -2565,10 +2565,16 @@ private:
             1u,
             1u};
         assert(!rhi_webgpu::WebGpuCanonicalNativeClosure::prepareOriginalTableReadbackLossBound(
-            retained.transaction, retained.program, foreignJoin, device, closureBudget, *loss, id));
+            retained.transaction,
+            retained.program,
+            foreignJoin,
+            device,
+            closureBudget,
+            loss.value(),
+            id));
         is(id, "RHI-WEBGPU-CANONICAL-CLOSURE-READBACK-IDENTITY");
         assert(!rhi_webgpu::WebGpuCanonicalNativeClosure::prepareOriginalTableReadbackLossBound(
-            retained.transaction, other.program, joins, device, closureBudget, *loss, id));
+            retained.transaction, other.program, joins, device, closureBudget, loss.value(), id));
         is(id, "RHI-ORIGINAL-STREAM-STATE-IDENTITY");
         foreignJoin.reset();
         sameGraph = {};
@@ -2668,7 +2674,7 @@ private:
                     joins,
                     device,
                     closureBudget,
-                    *loss,
+                    loss.value(),
                     id);
             assert(custody.first && !id);
             custody.second = rhi_webgpu::WebGpuOriginalTypedDependencyDecision::prepareOriginal(

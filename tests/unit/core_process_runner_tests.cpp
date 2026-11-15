@@ -2,8 +2,8 @@
 #include "core/io/file_io.h"
 #include "core/system/process_identity_lock.h"
 #include "core/system/process_runner.h"
-#include "scriptvm/plugin/compiler_toolchain_layout.h"
-#include "scriptvm/plugin/immutable_build_input_snapshot.h"
+#include "script/plugin/compiler_toolchain_layout.h"
+#include "script/plugin/immutable_build_input_snapshot.h"
 
 #include <algorithm>
 #include <atomic>

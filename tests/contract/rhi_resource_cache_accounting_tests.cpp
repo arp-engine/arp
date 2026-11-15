@@ -1,4 +1,5 @@
-#include "rhi/frontend/resource_cache_accounting.h"
+#include "rhi/frontend/memory/memory_physical_budget_ledger.h"
+#include "rhi/frontend/resource/resource_cache_accounting.h"
 
 #include <cassert>
 #include <cstdio>

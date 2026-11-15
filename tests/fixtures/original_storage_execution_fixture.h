@@ -4,7 +4,8 @@
 #include "original_command_upload_stream_builder_fixture.h"
 #include "original_storage_pipeline_fixture.h"
 #include "original_workload_resource_inspection_fixture.h"
-#include "rhi/frontend/bindless_root_fence_execution.h"
+#include "rhi/frontend/bindless/bindless_root_fence_execution.h"
+#include "rhi/frontend/resource/completed_depth_texture_source.h"
 
 #include <chrono>
 #include <thread>
@@ -99,7 +100,7 @@ public:
                 core::UniquePtr<GpuTextureView> object;
                 {
                     core::CpuMemoryQuotaScope allocation(resources);
-                    object = device.createTextureView(*parent->originalObject(), d);
+                    object = device.createTextureView(*parent->originalObject(), d).takeValue();
                 }
                 assert(object);
                 auto lease = OriginalCommandTextureViewLease::prepareOriginal(
@@ -547,10 +548,8 @@ public:
                 // generation for the whole image.
                 const auto observations = proof->cells();
                 assert(observations.size() == depthCells);
-                for (const auto backend : {rhi::Backend::Null,
-                         rhi::Backend::Vulkan,
-                         rhi::Backend::Metal,
-                         rhi::Backend::WebGPU})
+                for (const auto backend :
+                    {rhi::Backend::Null, rhi::Backend::Vulkan, rhi::Backend::Metal})
                     assert(tx->executionDiagnostic(backend));
                 require(
                     CpuQuotaFactoryFixture::verifyHotNoAllocation(q, [&]() noexcept -> const char* {

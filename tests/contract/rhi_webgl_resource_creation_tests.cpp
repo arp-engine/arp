@@ -2,13 +2,15 @@
 #include "rhi/backends/webgl/webgl_device.h"
 #include "rhi/backends/webgl/webgl_resources.h"
 #include "rhi/backends/webgl/webgl_resources_internal.h"
-#include "rhi/frontend/pipeline_state_copy.h"
+#include "rhi/frontend/frame/swapchain_policy_input.h"
+#include "rhi/frontend/pipeline/graphics_contract_input.h"
+#include "rhi/frontend/pipeline/pipeline_state_copy.h"
 #include "rhi/semantics/attachment_content.h"
 #include "rhi/semantics/graphics_workload_requirements.h"
 #include "rhi/semantics/ordered_graphics_dependency.h"
+#include "rhi/semantics/prepared_graphics_commands.h"
 #include "rhi/semantics/webgl_canvas_lease.h"
 #include "rhi/semantics/webgl_descriptor_creation.h"
-#include "rhi/semantics/webgl_prepared_commands.h"
 
 #include <cassert>
 #include <cstring>
@@ -213,12 +215,15 @@ int main()
              Backend::WebGPU,
              Backend::WebGL,
              static_cast<Backend>(255)})
-        assert((WebGlPipelineCreationContract::state(backend, pipeline, creation) == nullptr)
+        assert((WebGlPipelineCreationContract::state(
+                    backend, ::arp::rhi::buildGraphicsPipelineStateInput(pipeline), creation)
+                   == nullptr)
             == (backend == Backend::WebGL));
     auto rejectedState = [&](auto change) {
         auto copy = RenderPipelineStateCopy::copy(pipeline);
         change(copy);
-        assert(WebGlPipelineCreationContract::state(Backend::WebGL, copy, creation));
+        assert(WebGlPipelineCreationContract::state(
+            Backend::WebGL, ::arp::rhi::buildGraphicsPipelineStateInput(copy), creation));
     };
     rejectedState([](auto& d) {
         d.colorTargets.clear();
@@ -262,11 +267,14 @@ int main()
     auto stencil = RenderPipelineStateCopy::copy(pipeline);
     stencil.depthFormat = stencil.depthStencil.format = TextureFormat::Depth24Stencil8;
     stencil.depthStencil.stencilEnabled = true;
-    assert(WebGlPipelineCreationContract::state(Backend::WebGL, stencil, creation));
+    assert(WebGlPipelineCreationContract::state(
+        Backend::WebGL, ::arp::rhi::buildGraphicsPipelineStateInput(stencil), creation));
     creation.stencilReference = 7;
-    assert(!WebGlPipelineCreationContract::state(Backend::WebGL, stencil, creation));
+    assert(!WebGlPipelineCreationContract::state(
+        Backend::WebGL, ::arp::rhi::buildGraphicsPipelineStateInput(stencil), creation));
     creation.stencilReference = 256;
-    assert(WebGlPipelineCreationContract::state(Backend::WebGL, stencil, creation));
+    assert(WebGlPipelineCreationContract::state(
+        Backend::WebGL, ::arp::rhi::buildGraphicsPipelineStateInput(stencil), creation));
     creation.stencilReference.reset();
     DescriptorArenaDesc arena{core::pmr::String(&core::defaultCpuMemoryResource()), 2, 8};
     for (const auto backend : {Backend::Null,
@@ -418,21 +426,21 @@ int main()
     canvas.imageCount = 0;
     WebGlContextAttributes attributes;
     assert(!WebGlCanvasLeaseContract::validate(
-        Backend::WebGL, canvas, {64, 64}, "#canvas", attributes));
+        Backend::WebGL, buildSwapchainPolicyInput(canvas), {64, 64}, "#canvas", attributes));
     for (auto backend : {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGPU})
-        assert(
-            WebGlCanvasLeaseContract::validate(backend, canvas, {64, 64}, "#canvas", attributes));
+        assert(WebGlCanvasLeaseContract::validate(
+            backend, buildSwapchainPolicyInput(canvas), {64, 64}, "#canvas", attributes));
     canvas.imageCount = 1;
     assert(WebGlCanvasLeaseContract::validate(
-        Backend::WebGL, canvas, {64, 64}, "#canvas", attributes));
+        Backend::WebGL, buildSwapchainPolicyInput(canvas), {64, 64}, "#canvas", attributes));
     canvas.imageCount = 0;
     attributes.alpha = true;
     assert(WebGlCanvasLeaseContract::validate(
-        Backend::WebGL, canvas, {64, 64}, "#canvas", attributes));
+        Backend::WebGL, buildSwapchainPolicyInput(canvas), {64, 64}, "#canvas", attributes));
     attributes.alpha = false;
     assert(WebGlCanvasLeaseContract::validate(
-        Backend::WebGL, canvas, {32, 64}, "#canvas", attributes));
-    WebGlPreparedCommandsRequest commands;
+        Backend::WebGL, buildSwapchainPolicyInput(canvas), {32, 64}, "#canvas", attributes));
+    PreparedGraphicsCommandsRequest commands;
     WebGlCanvasReuseRequest reuse;
     assert(WebGlCanvasReuseContract::validate(Backend::WebGL, reuse));
     reuse = {1, true, 8};
@@ -453,35 +461,35 @@ int main()
     assert(!WebGlCanvasReuseContract::validate(Backend::WebGL, reuse));
     reuse.contractVersion = 2;
     assert(WebGlCanvasReuseContract::validate(Backend::WebGL, reuse));
-    assert(WebGlPreparedCommandsContract::validate(Backend::WebGL, commands));
+    assert(PreparedGraphicsCommandsContract::validate(Backend::WebGL, commands));
     commands.contractVersion = 1;
     commands.prototypeOptIn = true;
     commands.maxDraws = 2;
     commands.maxUniformBytes = 320;
     commands.maxAnalysisIndices = 6;
     commands.issue = {1, true, 4, 16, 16, 65536, 32};
-    assert(!WebGlPreparedCommandsContract::validate(Backend::WebGL, commands));
+    assert(!PreparedGraphicsCommandsContract::validate(Backend::WebGL, commands));
     for (auto backend : {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGPU})
-        assert(WebGlPreparedCommandsContract::validate(backend, commands));
+        assert(PreparedGraphicsCommandsContract::validate(backend, commands));
     commands.contractVersion = 2;
-    assert(WebGlPreparedCommandsContract::validate(Backend::WebGL, commands));
+    assert(PreparedGraphicsCommandsContract::validate(Backend::WebGL, commands));
     commands.maxPipelines = 2;
-    assert(!WebGlPreparedCommandsContract::validate(Backend::WebGL, commands));
+    assert(!PreparedGraphicsCommandsContract::validate(Backend::WebGL, commands));
     commands.contractVersion = 1;
-    assert(WebGlPreparedCommandsContract::validate(Backend::WebGL, commands));
+    assert(PreparedGraphicsCommandsContract::validate(Backend::WebGL, commands));
     commands.contractVersion = 2;
     commands.contractVersion = 3;
-    assert(WebGlPreparedCommandsContract::validate(Backend::WebGL, commands));
+    assert(PreparedGraphicsCommandsContract::validate(Backend::WebGL, commands));
     commands.maxTargets = commands.maxPasses = commands.maxTransitions = 2;
-    assert(WebGlPreparedCommandsContract::validate(Backend::WebGL, commands));
+    assert(PreparedGraphicsCommandsContract::validate(Backend::WebGL, commands));
     commands.issue.maxOperations = 6;
     commands.issue.maxSnapshotBytes = 24;
-    assert(!WebGlPreparedCommandsContract::validate(Backend::WebGL, commands));
+    assert(!PreparedGraphicsCommandsContract::validate(Backend::WebGL, commands));
     commands.maxPasses = UINT32_MAX;
-    assert(WebGlPreparedCommandsContract::validate(Backend::WebGL, commands));
+    assert(PreparedGraphicsCommandsContract::validate(Backend::WebGL, commands));
     commands.maxPasses = 2;
     for (auto backend : {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGPU})
-        assert(WebGlPreparedCommandsContract::validate(backend, commands));
+        assert(PreparedGraphicsCommandsContract::validate(backend, commands));
     commands.prototypeOptIn = false;
-    assert(WebGlPreparedCommandsContract::validate(Backend::WebGL, commands));
+    assert(PreparedGraphicsCommandsContract::validate(Backend::WebGL, commands));
 }

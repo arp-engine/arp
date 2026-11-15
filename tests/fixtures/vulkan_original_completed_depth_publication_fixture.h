@@ -2,9 +2,9 @@
 #include "ordinary_completed_depth_source_fixture.h"
 #include "original_mixed_depth_storage_plan_fixture.h"
 #include "original_ordinary_depth_root_fixture.h"
-#include "rhi/frontend/completed_depth_read_input.h"
-#include "rhi/frontend/completed_depth_texture_source.h"
-#include "rhi/frontend/descriptor_completed_texture.h"
+#include "rhi/frontend/descriptor/descriptor_completed_texture.h"
+#include "rhi/frontend/resource/completed_depth_read_input.h"
+#include "rhi/frontend/resource/completed_depth_texture_source.h"
 #include "vulkan_completed_texture_root_fixture.h"
 #include "vulkan_ordinary_depth_graphics_execution_fixture.h"
 #include "vulkan_original_bindless_graphics_content_fixture.h"
@@ -46,7 +46,8 @@ public:
             {
                 core::CpuMemoryQuotaScope allocation(quota);
                 view =
-                    device->createTextureView(*target->originalParentLease()->originalObject(), vd);
+                    device->createTextureView(*target->originalParentLease()->originalObject(), vd)
+                        .takeValue();
             }
             assert(view);
             auto lease = OriginalCommandTextureViewLease::prepareOriginal(
@@ -119,11 +120,13 @@ public:
             {
                 core::CpuMemoryQuotaScope allocation(quota);
                 arena = core::shareUnique(
-                    device->createOriginalDescriptorArena({"native completed depth4", 1u, 1u}));
+                    device->createOriginalDescriptorArena({"native completed depth4", 1u, 1u})
+                        .takeValue());
             }
             assert(arena);
             auto set =
-                device->allocateOriginalDescriptorSet(arena, {"native completed depth4", layout});
+                device->allocateOriginalDescriptorSet(arena, {"native completed depth4", layout})
+                    .takeValue();
             assert(set);
             DescriptorBindingWrite write;
             write.type = DescriptorType::SampledTexture;
@@ -226,7 +229,8 @@ public:
                     colorViewDesc.dimension = TextureViewDimension::Texture2D;
                     colorViewDesc.mipLevelCount = colorDesc.mipLevelCount;
                     auto colorObject =
-                        device->createTextureView(*color->originalObject(), colorViewDesc);
+                        device->createTextureView(*color->originalObject(), colorViewDesc)
+                            .takeValue();
                     assert(colorObject);
                     auto colorLease = OriginalCommandTextureViewLease::prepareOriginal(
                         colorObject, {1u, true, 2u, quota->limitBytes()}, quota, id);

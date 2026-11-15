@@ -70,14 +70,16 @@ public:
                     static_cast<unsigned long long>(fact->alignment),
                     static_cast<unsigned long long>(fact->requiredBytes));
             }
-            buffers[i] = f.device->createBuffer({"OrdinaryGraphicsStorage",
-                bytes,
-                ResourceUsage::StorageBuffer,
-                MemoryUsage::CpuToGpu,
-                ResourceState::ShaderRead});
+            buffers[i] = f.device
+                             ->createBuffer({"OrdinaryGraphicsStorage",
+                                 bytes,
+                                 ResourceUsage::StorageBuffer,
+                                 MemoryUsage::CpuToGpu,
+                                 ResourceState::ShaderRead})
+                             .takeValue();
             assert(buffers[i]);
             assert(f.device->writeBuffer(*buffers[i], i ? fragment.data() : shared.data(), bytes)
-                    .success);
+                    .ok());
             assert(f.set
                     ->write({keys[i],
                         DescriptorType::ReadOnlyStorageBuffer,
@@ -90,22 +92,24 @@ public:
     auto prepareSecond()
     {
         auto& f = pass.graphics;
-        secondSet = f.arena->allocateDescriptorSet({"StorageB", f.inputs});
+        secondSet = f.arena->allocateDescriptorSet({"StorageB", f.inputs}).takeValue();
         assert(secondSet);
         const std::array<std::uint32_t, 2> keys{3u, 8u};
         const std::array<float, 8> changed{
             1, 0, 0, 0, 192.0f / UINT8_MAX, 64.0f / UINT8_MAX, 128.0f / UINT8_MAX, 1};
         for (std::size_t i = 0; i < keys.size(); ++i) {
             const auto bytes = i ? sizeof(fragment) : sizeof(changed);
-            secondBuffers[i] = f.device->createBuffer({"StorageB",
-                bytes,
-                ResourceUsage::StorageBuffer,
-                MemoryUsage::CpuToGpu,
-                ResourceState::ShaderRead});
+            secondBuffers[i] = f.device
+                                   ->createBuffer({"StorageB",
+                                       bytes,
+                                       ResourceUsage::StorageBuffer,
+                                       MemoryUsage::CpuToGpu,
+                                       ResourceState::ShaderRead})
+                                   .takeValue();
             assert(secondBuffers[i]);
             assert(f.device
                     ->writeBuffer(*secondBuffers[i], i ? fragment.data() : changed.data(), bytes)
-                    .success);
+                    .ok());
             assert(secondSet
                     ->write({keys[i],
                         DescriptorType::ReadOnlyStorageBuffer,
@@ -180,11 +184,13 @@ void negatives(const char* vs, const char* fs)
         core::CpuMemoryQuotaLease pressure(f.quota, f.cpuBytes - baseline - charge + 1u);
         reject("ALLOCATION-FAILED");
     }
-    auto small = f.device->createBuffer({"StorageTooSmall",
-        sizeof(s.shared) - 1u,
-        ResourceUsage::StorageBuffer,
-        MemoryUsage::CpuToGpu,
-        ResourceState::ShaderRead});
+    auto small = f.device
+                     ->createBuffer({"StorageTooSmall",
+                         sizeof(s.shared) - 1u,
+                         ResourceUsage::StorageBuffer,
+                         MemoryUsage::CpuToGpu,
+                         ResourceState::ShaderRead})
+                     .takeValue();
     assert(small);
     assert(f.set
             ->write({3u,
@@ -252,11 +258,13 @@ void execute(const char* vs, const char* fs, bool transition, bool dropped)
     shortBegin->abandonUnsubmitted();
     shortBegin.reset();
     auto command = s.pass.command(transition ? combined : combined - 1u);
-    auto replacement = f.device->createBuffer({"StorageIdentityReplacement",
-        sizeof(s.shared),
-        ResourceUsage::StorageBuffer,
-        MemoryUsage::CpuToGpu,
-        ResourceState::ShaderRead});
+    auto replacement = f.device
+                           ->createBuffer({"StorageIdentityReplacement",
+                               sizeof(s.shared),
+                               ResourceUsage::StorageBuffer,
+                               MemoryUsage::CpuToGpu,
+                               ResourceState::ShaderRead})
+                           .takeValue();
     assert(replacement);
     auto group = std::const_pointer_cast<MetalRhiNativeDescriptorGroupPayload>(
         first->payload()->descriptors);
@@ -342,7 +350,7 @@ void execute(const char* vs, const char* fs, bool transition, bool dropped)
     for (std::size_t i = 0; i < 2; ++i)
         assert(!objects[i].expired() && !tokens[i].expired());
     signalMetalRhiNativeSharedEvent(gate, 1u);
-    done->wait();
+    done->wait().requireSuccess();
     for (std::size_t i = 0; i < 2; ++i)
         assert(objects[i].expired() && tokens[i].expired());
     s.pass.verifyColor(transition ? std::array<std::uint8_t, 4>{192, 64, 128, 255}

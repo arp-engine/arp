@@ -1,6 +1,7 @@
 #include "rhi/backends/vulkan/vulkan_backend_objects.h"
 #include "rhi/backends/vulkan/vulkan_native_commands.h"
 #include "rhi/backends/vulkan/vulkan_native_resources.h"
+#include "rhi/frontend/memory/allocation_lifetime.h"
 
 #include <algorithm>
 #include <limits>
@@ -42,22 +43,6 @@ rhi::ResourceAllocation allocationFrom(
     result.estimatedSizeBytes = allocation.sizeBytes;
     result.nativeHandleExposed = allocation.nativeAllocationExposedToUpperLayer;
     result.backendFallbackHiddenFromUpperLayer = !allocation.vmaAllocationVisibleToUpperLayer;
-    return result;
-}
-
-rhi::ResourceBarrierResult barrierResultFrom(
-    rhi::GpuResourceId id, const rhi::ResourceBarrierDesc& desc)
-{
-    rhi::ResourceBarrierResult result;
-    result.resource = id;
-    result.before = desc.before;
-    result.after = desc.after;
-    result.sourceStages = desc.sourceStages;
-    result.destinationStages = desc.destinationStages;
-    result.sourceAccess = desc.sourceAccess;
-    result.destinationAccess = desc.destinationAccess;
-    result.stageAccessAware = desc.sourceStages != rhi::PipelineStage::None
-        || desc.destinationStages != rhi::PipelineStage::None;
     return result;
 }
 
@@ -179,10 +164,13 @@ public:
           // are external resources, however, and expose their native-acquire
           // state through the backend-private payload.
           ,
-          state_(desc_,
-              nativePayload_ && nativePayload_->backendVulkanSwapchainFrameSyncAvailable()
-                  ? nativePayload_->backendVulkanSwapchainAcquiredState()
-                  : rhi::ResourceState::Undefined)
+          state_([&]() -> rhi::common::RecordedTextureStateControl& {
+              const auto sync =
+                  nativePayload_ ? nativePayload_->backendVulkanSwapchainFrameSyncState() : nullptr;
+              return sync && sync->recordedImageState()
+                  ? *sync->recordedImageState()
+                  : ownedState_.emplace(desc_, rhi::ResourceState::Undefined);
+          }())
     {
         bindOriginalRecordedState(state_);
         if (nativePayload_ && allocationReleaseToken_)
@@ -259,7 +247,8 @@ private:
     std::shared_ptr<void> allocationReleaseToken_;
     std::shared_ptr<VulkanRhiNativeResourcePayload> nativePayload_;
     std::weak_ptr<VulkanRhiResourceRegistry> registry_;
-    rhi::common::RecordedTextureStateControl state_;
+    std::optional<rhi::common::RecordedTextureStateControl> ownedState_;
+    rhi::common::RecordedTextureStateControl& state_;
 };
 
 class VulkanRhiBufferView final : public rhi::GpuBufferView {
@@ -427,25 +416,28 @@ arp::core::UniquePtr<rhi::GpuSampler> createVulkanRhiSampler(rhi::GpuResourceId 
 rhi::ResourceBarrierResult transitionVulkanRhiBuffer(
     rhi::GpuBuffer& buffer, const rhi::ResourceBarrierDesc& desc, core::MutationJournal* journal)
 {
-    auto result = barrierResultFrom(buffer.id(), desc);
+    auto result = rhi::ResourceBarrierResult{rhi::Status::success(), buffer.id(), desc};
     auto* vulkanBuffer = dynamic_cast<VulkanRhiBuffer*>(&buffer);
     if (!vulkanBuffer) {
-        result.diagnostics = "Vulkan RHI transition requires a backend-owned buffer";
+        result = result.withFailure(
+            arp::rhi::Status::failure("Vulkan RHI transition requires a backend-owned buffer"));
         return result;
     }
     if (desc.resource != buffer.id() || buffer.state() != desc.before) {
-        result.diagnostics = "Vulkan RHI buffer transition state mismatch";
+        result = result.withFailure(
+            arp::rhi::Status::failure("Vulkan RHI buffer transition state mismatch"));
         return result;
     }
     if (!vulkanBuffer->prepareRecordedState(journal)) {
-        result.diagnostics = "RHI-RESOURCE-STATE-RECORDING-CONFLICT";
+        result =
+            result.withFailure(arp::rhi::Status::failure("RHI-RESOURCE-STATE-RECORDING-CONFLICT"));
         return result;
     }
     if (const auto* diagnostic = vulkanBuffer->recordState(desc.after, journal)) {
-        result.diagnostics = diagnostic;
+        result = result.withFailure(arp::rhi::Status::failure(diagnostic));
         return result;
     }
-    result.success = true;
+
     return result;
 }
 
@@ -460,30 +452,31 @@ rhi::ResourceBarrierResult transitionVulkanRhiTexture(rhi::GpuTexture& texture,
     core::MutationJournal* journal,
     const VulkanRhiNativeCommandPayload* originalUploadOwner)
 {
-    auto result = barrierResultFrom(texture.id(), desc);
-    result.subresourceAware = true;
+    auto result = rhi::ResourceBarrierResult{rhi::Status::success(), texture.id(), desc, true};
     if (texture.originalContentExclusive()
         && (!originalUploadOwner
             || !originalUploadOwner->authorizesOrdinaryTextureTransition(texture, desc, journal))) {
-        result.diagnostics = "RHI-TEXTURE-CONTENT-EXCLUSIVE-USE";
+        result = result.withFailure(arp::rhi::Status::failure("RHI-TEXTURE-CONTENT-EXCLUSIVE-USE"));
         return result;
     }
     auto* vulkanTexture = dynamic_cast<VulkanRhiTexture*>(&texture);
     if (!vulkanTexture) {
-        result.diagnostics = "Vulkan RHI transition requires a backend-owned texture";
+        result = result.withFailure(
+            arp::rhi::Status::failure("Vulkan RHI transition requires a backend-owned texture"));
         return result;
     }
     if (desc.resource != texture.id()
         || !textureRangeWithin(texture.desc(), desc.textureSubresources)) {
-        result.diagnostics = "RHI-VULKAN-BARRIER-TEXTURE-RANGE-INVALID";
+        result = result.withFailure(
+            arp::rhi::Status::failure("RHI-VULKAN-BARRIER-TEXTURE-RANGE-INVALID"));
         return result;
     }
     if (const auto* diagnostic = vulkanTexture->recordSubresourceState(
             desc.textureSubresources, desc.before, desc.after, journal)) {
-        result.diagnostics = diagnostic;
+        result = result.withFailure(arp::rhi::Status::failure(diagnostic));
         return result;
     }
-    result.success = true;
+
     return result;
 }
 

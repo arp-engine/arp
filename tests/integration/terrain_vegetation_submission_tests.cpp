@@ -1,4 +1,5 @@
 #include "rhi/backends/null/null_backend.h"
+#include "rhi/frontend/memory/memory_shutdown_drain.h"
 #include "tests/fixtures/capability_override_device.h"
 #include "tests/fixtures/terrain_vegetation_delayed_queue.h"
 #include "tests/fixtures/terrain_vegetation_gpu_upload.h"
@@ -52,7 +53,7 @@ public:
     }
 
     void onSubmitted(render_graph::PassSubmissionToken token,
-        const std::shared_ptr<const rhi::GpuFence>& completion) noexcept override
+        const std::shared_ptr<const rhi::GpuCompletion>& completion) noexcept override
     {
         const auto before = core::defaultCpuAllocator().stats();
         owner_.onSubmitted(token, completion);
@@ -93,14 +94,15 @@ void preparationContracts(rhi::GpuDevice& device)
     auto stale = submission.token();
     ++stale.generation;
     assert(submission.validateSubmission(stale));
-    auto encoder = other->createCommandEncoder({"ForeignConsumer"});
+    auto encoder = other->createCommandEncoder({"ForeignConsumer"}).takeValue();
     render_graph::RenderContext context(*other, *encoder);
     assert(std::strcmp(submission.beginUse(context, submission.token()),
                "VEGETATION-SUBMISSION-CONSUMER-DEVICE-MISMATCH")
         == 0);
     assert(submission.state() == State::Prepared);
-    auto localEncoder = device.createCommandEncoder({"IdentityUnavailableConsumer"});
-    tests::ComputeRecordFailure masked(*localEncoder, tests::ComputeRecordFailure::Point::Begin);
+    auto localEncoder = device.createCommandEncoder({"IdentityUnavailableConsumer"}).takeValue();
+    tests::CommandRecordFailure masked(
+        device, *localEncoder, tests::CommandRecordFailure::Point::Begin);
     masked.exposeRecordingIdentity = false;
     render_graph::RenderContext unavailable(device, masked);
     assert(std::strcmp(submission.beginUse(unavailable, submission.token()),
@@ -176,7 +178,7 @@ void independentConsumers(rhi::GpuDevice& inner)
 void failureContracts(rhi::GpuDevice& inner)
 {
     // typed rejection, accepted-error, unknown throw, callback record failure,
-    // completion factory failure, encoder finish failure.
+    // encoder factory failure, encoder finish failure.
     for (unsigned mode = 0; mode < 6; ++mode) {
         tests::CapabilityOverrideDevice device(inner, nullptr);
         auto uploadDesc = tests::terrainVegetationUploadDescFixture();
@@ -191,10 +193,10 @@ void failureContracts(rhi::GpuDevice& inner)
         queue.acceptedError = mode == 1;
         queue.throws = mode == 2;
         device.overrideQueue(&queue);
-        device.failFenceCreation(mode == 4);
+        device.failCommandEncoderCreation(mode == 4);
         if (mode == 5)
             device.failComputeRecording(
-                "FinishFixture", tests::ComputeRecordFailure::Point::Finish);
+                "FinishFixture", tests::CommandRecordFailure::Point::Finish);
         tests::TerrainVegetationTransferProbe probe;
         {
             render_graph::FrameGraph graph(device);
@@ -213,6 +215,21 @@ void failureContracts(rhi::GpuDevice& inner)
             assert(failed);
             assert(graph.lastExecutionSubmitted() == (mode == 1));
         }
+        if (mode == 4) {
+            // Factory refusal precedes every consuming callback. The prepared
+            // owner is still safe to record and submit once creation recovers.
+            assert(submission.state() == State::Prepared && !queue.pending);
+            device.failCommandEncoderCreation(false);
+            tests::TerrainVegetationTransferProbe retryProbe;
+            render_graph::FrameGraph retry(device);
+            retryProbe.addTo(retry, device, submission);
+            retry.execute();
+            assert(submission.state() == State::Accepted && retry.lastExecutionSubmitted());
+            queue.complete();
+            assert(submission.poll() && submission.state() == State::Completed);
+            assert(!submission.snapshot() && !desc.liveSubmissions->used());
+            continue;
+        }
         assert(submission.state() == (mode == 1 ? State::Accepted : State::Attempted));
         assert(!submission.cancel() && !submission.poll());
         assert(uploadDesc.liveInstances->used() == 4u && desc.liveSubmissions->used() == 1u);
@@ -224,7 +241,7 @@ void failureContracts(rhi::GpuDevice& inner)
             // Null-only queue stores no executable GPU payload; discard the
             // borrowed pointer without touching it. It is never completion proof.
             queue.pending = nullptr;
-            device.failFenceCreation(false);
+            device.failCommandEncoderCreation(false);
             device.clearComputeRecordingFailure();
             tests::TerrainVegetationTransferProbe retryProbe;
             render_graph::FrameGraph retry(device);

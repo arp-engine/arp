@@ -1,8 +1,8 @@
 #pragma once
 #include "rhi/backends/webgpu/native_validation.h"
 #include "rhi/backends/webgpu/webgpu_original_typed_native_payload.h"
-#include "rhi/frontend/command_recording.h"
-#include "rhi/frontend/command_shader_usage_validation.h"
+#include "rhi/frontend/command/command_recording.h"
+#include "rhi/frontend/command/command_shader_usage_validation.h"
 
 namespace arp::rhi_webgpu {
 // Independent TypedNativeCold1/2/3/4/5/6/7/8 admission. It binds genuine immutable typed

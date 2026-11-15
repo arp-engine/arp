@@ -2,6 +2,7 @@
 #include "rhi/backends/null/null_backend.h"
 #include "tests/fixtures/capability_override_device.h"
 #include "tests/fixtures/flat_terrain_surface.h"
+#include "tests/fixtures/validator_completion.h"
 
 #include <array>
 #include <cassert>
@@ -10,6 +11,18 @@
 int main()
 {
     using namespace arp;
+    {
+        auto device = rhi::createNullDevice();
+        auto caps = device->capabilities();
+        assert(renderer::SoftwareBvhCapability::supportsSubstrate(caps));
+        for (const auto feature : {rhi::EngineFeature::ComputeDispatch,
+                 rhi::EngineFeature::StorageBufferBinding,
+                 rhi::EngineFeature::StructuredStorageBufferPair}) {
+            auto missing = caps;
+            rhi::EngineFeatureCapabilityAccess::write(missing.features, feature, false);
+            assert(!renderer::SoftwareBvhCapability::supportsSubstrate(missing));
+        }
+    }
     bool correct = true;
     for (unsigned domain = 0u; domain < 3u; ++domain) {
         for (bool pending : {false, true}) {
@@ -52,9 +65,7 @@ int main()
                 push.probeGridSpacingStrength[axis] = 1.0f;
             push.updateParams[0] = 2.0f;
             assert(ddgi.prepareProbeUpdateSchedule(push, 1u).success);
-            auto fenceOwner =
-                core::makeShared<core::UniquePtr<rhi::GpuFence>>(device->createFence());
-            const std::shared_ptr<rhi::GpuFence> completion(fenceOwner, fenceOwner->get());
+            const auto completion = core::makeShared<tests::ValidatorCompletion>();
             if (pending)
                 assert(ddgi.acceptPreparedInput(ddgi.preparedHistoryToken(), completion));
             else
@@ -146,7 +157,10 @@ int main()
             }
             proxy.failBufferCreation(label);
             const auto failed = ddgi.updateSceneBvh(input);
-            assert(!failed.success);
+            const auto expected = domain == 0u ? "TEST-BUFFER-CREATE-FAILED"
+                : domain == 1u ? "DDGI-STATIC-BLAS-UPLOAD-FAILED: TEST-BUFFER-CREATE-FAILED"
+                               : "DDGI-DYNAMIC-TLAS-UPLOAD-FAILED: TEST-BUFFER-CREATE-FAILED";
+            assert(!failed.success && failed.diagnostic == expected);
             proxy.failBufferCreation({});
             const auto retried = ddgi.updateSceneBvh(input);
             assert(retried.success && retried.triangleCount == triangles.size()
@@ -171,8 +185,8 @@ int main()
             2u,
             4u,
             4u);
-        assert(
-            !failed.success && failed.diagnostics == "DDGI Phase 4 scene BVH SSBO creation failed");
+        assert(!failed.success && failed.diagnostics == "TEST-BUFFER-CREATE-FAILED");
+        assert(device->memoryStats().allocatedBytes == 0u);
         proxy.failBufferCreation({});
         assert(
             ddgi.create(ARP_SHADER_DIR "/ddgi.slang",
@@ -295,13 +309,11 @@ int main()
             for (unsigned axis = 0; axis < 3; ++axis)
                 push.probeGridSpacingStrength[axis] = 1;
             push.updateParams[0] = 2;
-            std::array<std::shared_ptr<rhi::GpuFence>, 2> completions;
+            std::array<std::shared_ptr<tests::ValidatorCompletion>, 2> completions;
             for (unsigned slot = 0; slot < 2; ++slot) {
                 push.scrollOffsetFrame[3] = static_cast<float>(slot);
                 assert(ddgi.prepareProbeUpdateSchedule(push, slot + 1u).success);
-                auto owner =
-                    core::makeShared<core::UniquePtr<rhi::GpuFence>>(device->createFence());
-                completions[slot] = std::shared_ptr<rhi::GpuFence>(owner, owner->get());
+                completions[slot] = core::makeShared<tests::ValidatorCompletion>();
                 assert(ddgi.acceptPreparedInput(ddgi.preparedHistoryToken(), completions[slot]));
             }
             const auto reuse = ddgi.updateSceneBvh(input);

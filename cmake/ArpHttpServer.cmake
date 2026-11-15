@@ -49,23 +49,23 @@ arp_http_test(arp_network_architecture_boundary_tests tests/contract/network_arc
 arp_http_test(arp_network_tls_contract_tests tests/contract/network_tls_contract_tests.cpp)
 
 if(NOT ARP_SCRIPT_AOT_ONLY_RELEASE)
-    arp_http_test(arp_scriptvm_http_server_tests tests/unit/scriptvm_http_server_tests.cpp)
-    target_link_libraries(arp_scriptvm_http_server_tests PRIVATE arp_scriptvm_runtime)
-    arp_http_test(arp_scriptvm_http_server_smoke tests/smoke/scriptvm_http_server_smoke.cpp)
-    target_link_libraries(arp_scriptvm_http_server_smoke PRIVATE
-        arp_scriptvm_runtime arp_scriptvm_ir arp_scriptvm_frontend
-        arp_scriptvm_interpreter arp_scriptvm_aot_tooling)
+    arp_http_test(arp_script_http_server_tests tests/unit/script_http_server_tests.cpp)
+    target_link_libraries(arp_script_http_server_tests PRIVATE arp_script_runtime)
+    arp_http_test(arp_script_http_server_smoke tests/smoke/script_http_server_smoke.cpp)
+    target_link_libraries(arp_script_http_server_smoke PRIVATE
+        arp_script_runtime arp_script_ir arp_script_frontend
+        arp_script_interpreter arp_script_aot_tooling)
     set(http_aot_dir "${CMAKE_CURRENT_BINARY_DIR}/generated/http-server-aot")
     add_custom_command(
         OUTPUT "${http_aot_dir}/http_server.gen.cpp" "${http_aot_dir}/script_aot_v5.gen.h"
-        COMMAND $<TARGET_FILE:arp_scriptvm_http_server_smoke> --generate-aot "${http_aot_dir}"
-        DEPENDS arp_scriptvm_http_server_smoke examples/network/http_server.arp
+        COMMAND $<TARGET_FILE:arp_script_http_server_smoke> --generate-aot "${http_aot_dir}"
+        DEPENDS arp_script_http_server_smoke examples/network/http_server.arp
         VERBATIM)
-    arp_http_test(arp_scriptvm_http_server_aot_smoke tests/smoke/scriptvm_http_server_smoke.cpp)
-    target_sources(arp_scriptvm_http_server_aot_smoke PRIVATE "${http_aot_dir}/http_server.gen.cpp")
-    target_include_directories(arp_scriptvm_http_server_aot_smoke PRIVATE "${http_aot_dir}")
-    target_compile_definitions(arp_scriptvm_http_server_aot_smoke PRIVATE ARP_HTTP_SERVER_AOT=1)
-    target_link_libraries(arp_scriptvm_http_server_aot_smoke PRIVATE
-        arp_scriptvm_runtime arp_scriptvm_ir arp_scriptvm_frontend
-        arp_scriptvm_interpreter arp_scriptvm_aot_tooling)
+    arp_http_test(arp_script_http_server_aot_smoke tests/smoke/script_http_server_smoke.cpp)
+    target_sources(arp_script_http_server_aot_smoke PRIVATE "${http_aot_dir}/http_server.gen.cpp")
+    target_include_directories(arp_script_http_server_aot_smoke PRIVATE "${http_aot_dir}")
+    target_compile_definitions(arp_script_http_server_aot_smoke PRIVATE ARP_HTTP_SERVER_AOT=1)
+    target_link_libraries(arp_script_http_server_aot_smoke PRIVATE
+        arp_script_runtime arp_script_ir arp_script_frontend
+        arp_script_interpreter arp_script_aot_tooling)
 endif()

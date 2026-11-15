@@ -1,5 +1,6 @@
 #include "../fixtures/metal_native_identity_fixture.h"
 #include "../fixtures/metal_ordinary_graphics_fixture.h"
+#include "renderer/shader_package_reflection.h"
 #include "rhi/backends/metal/metal_native_sync.h"
 
 #include <Metal/Metal.h>
@@ -48,14 +49,17 @@ public:
                 {0, 0, 0, 63.0f / UINT8_MAX}}};
         for (std::size_t i = 0; i < 4; ++i) {
             const auto bytes = i < 2 ? sizeof(float) * 8u : sizeof(float) * 4u;
-            destination[i] = f.device->createBuffer({"ReadonlyArrayElement",
-                bytes,
-                type == DescriptorType::UniformBuffer ? ResourceUsage::UniformBuffer
-                                                      : ResourceUsage::StorageBuffer,
-                MemoryUsage::CpuToGpu,
-                ResourceState::ShaderRead});
+            destination[i] =
+                f.device
+                    ->createBuffer({"ReadonlyArrayElement",
+                        bytes,
+                        type == DescriptorType::UniformBuffer ? ResourceUsage::UniformBuffer
+                                                              : ResourceUsage::StorageBuffer,
+                        MemoryUsage::CpuToGpu,
+                        ResourceState::ShaderRead})
+                    .takeValue();
             assert(destination[i]);
-            assert(f.device->writeBuffer(*destination[i], data[i].data(), bytes).success);
+            assert(f.device->writeBuffer(*destination[i], data[i].data(), bytes).ok());
             DescriptorBindingWrite w{
                 i < 2 ? 3u : 8u, type, destination[i]->id(), DescriptorResourceKind::Buffer};
             w.arrayElement = i % 2u;
@@ -66,7 +70,7 @@ public:
     auto second()
     {
         auto& f = pass.graphics;
-        secondSet = f.arena->allocateDescriptorSet({"StorageArrayB", f.inputs});
+        secondSet = f.arena->allocateDescriptorSet({"StorageArrayB", f.inputs}).takeValue();
         assert(secondSet);
         write(*secondSet, secondBuffers, true);
         auto result = MetalRhiOrdinaryPreparedGraphicsBinding::prepare(
@@ -95,6 +99,155 @@ public:
     std::array<core::UniquePtr<GpuBuffer>, 4> buffers, secondBuffers;
     core::UniquePtr<DescriptorSet> secondSet;
 };
+
+void ordinaryMultiStage(const char* vs, const char* fs)
+{
+    ReadOnlyBufferArrayFixture s(vs, fs, DescriptorType::UniformBuffer);
+    auto& f = s.pass.graphics;
+    PipelineLayoutDesc layoutDesc;
+    layoutDesc.descriptorLayouts = {f.inputs};
+    layoutDesc.descriptorSets = {{0u, f.inputs.name}};
+    auto layout = f.device->createPipelineLayout(layoutDesc).takeValue();
+    assert(layout);
+    const core::pmr::String prefix =
+        ARP_ORDINARY_UNIFORM_ARRAY_SHADER_DIR "/ordinary_graphics_uniform_array";
+    ShaderPackageDesc package;
+    package.label = "OrdinaryMultiStage";
+    package.slangModulePath = prefix + ".slang";
+    package.entrypoints = {
+        {package.slangModulePath, "vertexMain", ShaderStage::Vertex, ShaderSourceLanguage::Slang},
+        {package.slangModulePath,
+            "fragmentMain",
+            ShaderStage::Fragment,
+            ShaderSourceLanguage::Slang}};
+    package.artifacts.spirvPath = prefix + ".spv";
+    package.artifacts.mslPath = prefix + ".metal";
+    package.artifacts.wgslPath = prefix + ".wgsl";
+    package.artifacts.reflectionPath = prefix + ".reflection.yaml";
+    for (const auto& binding : f.inputs.bindings)
+        package.reflection.descriptorBindings.push_back(makeShaderReflectionBinding(0u, binding));
+    assert(renderer::hydrateShaderPackageReflectionFromArtifact(package, f.diagnostic));
+    RenderPipelineDesc state;
+    state.label = "OrdinaryMultiStage";
+    state.layout = layout.get();
+    state.shaderPackage = &package;
+    state.vertexShader = package.entrypoints[0];
+    state.fragmentShader = package.entrypoints[1];
+    state.colorFormat = TextureFormat::Rgba8Unorm;
+    state.cullMode = CullMode::None;
+    state.hasViewport = state.hasScissor = true;
+    state.viewport = {0, 0, 4, 4, 0, 1};
+    state.scissor = {0, 0, 4, 4};
+    auto pipeline = f.device->createRenderPipeline(state).takeValue();
+    assert(pipeline);
+    // Mappings come from the generated combined artifact through the ordinary
+    // factory. The prepared provider above supplies no generic mapping here.
+    const auto nativePipeline = metalRhiNativePayloadFor(*pipeline);
+    auto group = metalRhiNativePayloadFor(*f.set);
+    constexpr auto stages = ShaderStage::Vertex | ShaderStage::Fragment;
+    auto exhausted = core::makeShared<core::CpuMemoryQuota>(1u);
+    core::UniquePtr<CommandEncoder> encoder;
+    std::shared_ptr<MetalRhiNativeCommandPayload> native;
+    auto prepare = [&](std::uint64_t bytes) {
+        native.reset();
+        encoder.reset();
+        CommandEncoderDesc desc{"OrdinaryMultiStage"};
+        // Four buffers, three encodings, target and pipeline, with room for a
+        // rewritten candidate so storage admission is isolated from owner count.
+        desc.maxResourceOwners = 16u;
+        desc.maxDescriptorStorageBytes = bytes;
+        encoder = f.device->createCommandEncoder(desc).takeValue();
+        native = metalRhiNativePayloadFor(*encoder);
+        assert(native && native->recordRenderPassBegin(s.pass.desc, f.diagnostic)
+            && native->recordGraphicsPipelineBind(nativePipeline, f.diagnostic));
+    };
+    auto bind = [&](const auto& snapshot) {
+        return native->recordDescriptorSetBind(0u, snapshot, stages, nullptr, 0u, f.diagnostic);
+    };
+    // Observe actual native allocatedSize; no guessed per-stage byte constant.
+    prepare(64u * 1024u);
+    assert(bind(group) && native->stats()->nativeArgumentBufferAllocationCount == 3u);
+    const auto bytes = native->stats()->nativeArgumentBufferAllocatedBytes;
+    assert(bytes);
+    native->abandonUnsubmitted();
+    for (const auto capacity : {std::uint64_t{0u}, bytes - 1u, bytes}) {
+        prepare(capacity);
+        std::array<long, 4> owners{};
+        for (std::size_t i = 0; i < owners.size(); ++i)
+            owners[i] = metalRhiNativePayloadFor(*s.buffers[i]).use_count();
+        const auto allocations = core::defaultCpuAllocator().stats().allocationCount;
+        bool accepted;
+        if (!capacity) {
+            core::CpuMemoryQuotaScope scope(exhausted);
+            accepted = bind(group);
+        } else {
+            accepted = bind(group);
+        }
+        assert(accepted == (capacity == bytes));
+        const auto stats = native->stats();
+        if (!accepted) {
+            // The one-less case reaches a later encoding. Earlier candidates
+            // must not publish owner/cache entries, native binds or byte charges.
+            assert(f.diagnostic == "RHI-RECORDING-DESCRIPTOR-STORAGE-CAPACITY"
+                && !stats->nativeDescriptorArgumentBound
+                && !stats->nativeArgumentBufferAllocationCount
+                && !stats->nativeArgumentBufferAllocatedBytes
+                && !stats->nativeArgumentBufferReuseCount);
+            if (!capacity)
+                assert(core::defaultCpuAllocator().stats().allocationCount == allocations);
+            for (std::size_t i = 0; i < owners.size(); ++i)
+                assert(metalRhiNativePayloadFor(*s.buffers[i]).use_count() == owners[i]);
+        } else {
+            assert(stats->nativeArgumentBufferAllocationCount == 3u
+                && stats->nativeArgumentBufferAllocatedBytes == bytes);
+            const auto repeatAllocations = core::defaultCpuAllocator().stats().allocationCount;
+            {
+                core::CpuMemoryQuotaScope scope(exhausted);
+                assert(bind(group));
+            }
+            assert(core::defaultCpuAllocator().stats().allocationCount == repeatAllocations
+                && stats->nativeArgumentBufferReuseCount == 3u);
+            assert(f.set
+                    ->write({3u,
+                        DescriptorType::UniformBuffer,
+                        s.buffers[1]->id(),
+                        DescriptorResourceKind::Buffer})
+                    .success);
+            const auto rewritten = metalRhiNativePayloadFor(*f.set);
+            assert(!bind(rewritten) && f.diagnostic == "RHI-RECORDING-DESCRIPTOR-STORAGE-CAPACITY"
+                && stats->nativeArgumentBufferAllocationCount == 3u
+                && stats->nativeArgumentBufferAllocatedBytes == bytes
+                && stats->nativeArgumentBufferReuseCount == 3u);
+            assert(bind(group) && stats->nativeArgumentBufferReuseCount == 6u);
+            assert(f.set
+                    ->write({3u,
+                        DescriptorType::UniformBuffer,
+                        s.buffers[0]->id(),
+                        DescriptorResourceKind::Buffer})
+                    .success);
+        }
+        native->abandonUnsubmitted();
+    }
+    native.reset();
+    encoder.reset();
+
+    // Exercise the successful public recording/submission path with the same
+    // exact native byte ceiling and verify its actual rendered result.
+    CommandEncoderDesc desc{"OrdinaryMultiStagePublic"};
+    desc.maxResourceOwners = 16u;
+    desc.maxDescriptorStorageBytes = bytes;
+    encoder = f.device->createCommandEncoder(desc).takeValue();
+    auto pass = encoder->beginRenderPass(s.pass.desc).takeValue();
+    assert(pass && pass->setPipeline(*pipeline).ok() && pass->bindDescriptorSet(0u, *f.set).ok()
+        && pass->draw(3u, 1u, 0u, 0u).ok() && pass->end().ok());
+    auto commands = encoder->finish().takeValue();
+    const auto submitted = f.device->queue().submit(*commands);
+    assert(submitted.ok() && submitted.completion());
+    commands.reset();
+    encoder.reset();
+    submitted.completion()->wait().requireSuccess();
+    s.pass.verifyColor({32u, 64u, 128u, 255u});
+}
 
 void nativeQueries(ReadOnlyBufferArrayFixture& s)
 {
@@ -251,11 +404,13 @@ void negatives(const char* vs, const char* fs, DescriptorType type)
         reject("ALLOCATION-FAILED");
     }
     for (std::size_t i = 0; i < 4; ++i) {
-        auto small = f.device->createBuffer({"PointeeOneByteShort",
-            s.buffers[i]->desc().sizeBytes - 1u,
-            s.buffers[i]->desc().usage,
-            MemoryUsage::CpuToGpu,
-            ResourceState::ShaderRead});
+        auto small = f.device
+                         ->createBuffer({"PointeeOneByteShort",
+                             s.buffers[i]->desc().sizeBytes - 1u,
+                             s.buffers[i]->desc().usage,
+                             MemoryUsage::CpuToGpu,
+                             ResourceState::ShaderRead})
+                         .takeValue();
         assert(small);
         DescriptorBindingWrite w{
             i < 2 ? 3u : 8u, type, small->id(), DescriptorResourceKind::Buffer};
@@ -308,11 +463,13 @@ void execute(const char* vs, const char* fs, bool transition, bool dropped, Desc
     shortBegin->abandonUnsubmitted();
     shortBegin.reset();
     auto command = s.pass.command(transition ? combined : combined - 1u);
-    auto replacement = f.device->createBuffer({"ArrayIdentityReplacement",
-        sizeof(float) * 8u,
-        ResourceUsage::StorageBuffer,
-        MemoryUsage::CpuToGpu,
-        ResourceState::ShaderRead});
+    auto replacement = f.device
+                           ->createBuffer({"ArrayIdentityReplacement",
+                               sizeof(float) * 8u,
+                               ResourceUsage::StorageBuffer,
+                               MemoryUsage::CpuToGpu,
+                               ResourceState::ShaderRead})
+                           .takeValue();
     assert(replacement);
     auto group = std::const_pointer_cast<MetalRhiNativeDescriptorGroupPayload>(
         first->payload()->descriptors);
@@ -450,7 +607,7 @@ void execute(const char* vs, const char* fs, bool transition, bool dropped, Desc
     for (const auto& buffer : argumentBuffers)
         assert(!buffer.expired());
     signalMetalRhiNativeSharedEvent(gate, 1u);
-    done->wait();
+    done->wait().requireSuccess();
     for (std::size_t i = 0; i < 4; ++i)
         assert(objects[i].expired() && tokens[i].expired());
     for (const auto& buffer : argumentBuffers)
@@ -526,6 +683,8 @@ int main(int argc, char** argv)
         nativeQueries(s);
         return 0;
     }
+    if (type == DescriptorType::UniformBuffer)
+        ordinaryMultiStage(argv[1], argv[2]);
     negatives(argv[1], argv[2], type);
     liveness(argv[1], argv[2], type);
     for (bool transition : {false, true})

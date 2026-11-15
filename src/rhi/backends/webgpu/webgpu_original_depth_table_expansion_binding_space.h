@@ -1,6 +1,6 @@
 #pragma once
-#include "rhi/frontend/pipeline_graphics_input.h"
-#include "rhi/frontend/pipeline_single_entry_input.h"
+#include "rhi/frontend/pipeline/pipeline_graphics_input.h"
+#include "rhi/frontend/pipeline/pipeline_single_entry_input.h"
 
 namespace arp::rhi_webgpu {
 // A backend-private cold one-to-many projection. It grants no device/native

@@ -35,10 +35,11 @@ int main(int argc, char** argv)
         std::fflush(stdout);
         assert(rejected);
     } else if (std::strcmp(argv[1], "immediate") == 0) {
-        const auto requirements = device->queryTexturePlacementRequirements(desc);
+        const auto requirements = device->queryTexturePlacementRequirements(desc).takeValue();
         assert(requirements.sizeBytes && requirements.alignmentBytes);
-        auto heap = device->createMemoryHeap(
+        auto heapCreation = device->createMemoryHeap(
             requirements.sizeBytes, requirements.alignmentBytes, rhi::MemoryUsage::Transient);
+        auto heap = heapCreation ? std::move(heapCreation).takeValue() : nullptr;
         assert(heap);
         const auto actual = device->memoryStats().allocatedBytes;
         std::printf("heap immediate accounting: bytes=%llu requested=%llu\n",
@@ -53,11 +54,10 @@ int main(int argc, char** argv)
         desc.memory = rhi::MemoryUsage::GpuOnly;
         auto disabled = tests::VulkanHeapOwnerFixture::makeDevice(native.runtime(), false);
         const auto forbidden = disabled->queryTexturePlacementRequirements(desc);
-        std::printf("heap query refusal: intent=%llu disabled=%llu\n",
-            static_cast<unsigned long long>(invalid.sizeBytes),
-            static_cast<unsigned long long>(forbidden.sizeBytes));
+        std::printf("heap query refusal: intent=%s disabled=%s\n",
+            invalid.status().diagnosticId(),
+            forbidden.status().diagnosticId());
         std::fflush(stdout);
-        assert(!invalid.sizeBytes && !invalid.alignmentBytes && !forbidden.sizeBytes
-            && !forbidden.alignmentBytes);
+        assert(!invalid && !forbidden);
     }
 }

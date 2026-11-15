@@ -1,5 +1,6 @@
 #pragma once
 #include "rhi/backends/metal/metal_native_pipelines.h"
+#include "rhi/frontend/descriptor/descriptor_buffer_write_validation.h"
 
 #include <numeric>
 
@@ -153,4 +154,50 @@ public:
         return nullptr;
     }
 };
+
+// Scalar admission only. Callers cannot turn fabricated facts into a receipt.
+class MetalOriginalComputeBufferLimits final {
+public:
+    static const char* inspect(const rhi::ShaderReflectionDesc& reflection,
+        const MetalRhiNativePipelinePayload& native,
+        const rhi::ComputeResourceCapabilities& queried,
+        rhi::OriginalDescriptorBufferBindingContract::Limits& output) noexcept
+    {
+        output = {};
+        if (native.computeBufferFactsVersion != 1u || !queried.maxUniformBufferBindingSizeBytes
+            || !queried.maxStorageBufferBindingSizeBytes)
+            return "RHI-METAL-ACCEPTED-COMPUTE-BUFFER-FACTS";
+        rhi::OriginalDescriptorBufferBindingContract::Limits limits{1u,
+            0u,
+            0u,
+            queried.maxUniformBufferBindingSizeBytes,
+            queried.maxStorageBufferBindingSizeBytes};
+        for (const auto& binding : reflection.descriptorBindings) {
+            const bool uniform = binding.type == rhi::DescriptorType::UniformBuffer;
+            if (!uniform && binding.type != rhi::DescriptorType::StorageBuffer
+                && binding.type != rhi::DescriptorType::ReadOnlyStorageBuffer)
+                continue;
+            using Shared = MetalOriginalBufferLimitInspection;
+            const auto* mapped = Shared::mapping(binding, native);
+            if (!mapped
+                || native.nativeBindingStages.stages(mapped->type, mapped->metalSlot)
+                    != rhi::ShaderStage::Compute)
+                return "RHI-METAL-ACCEPTED-COMPUTE-BUFFER-MAPPING";
+            const auto* fact = Shared::fact(native.computeBufferFacts, mapped->metalSlot);
+            const auto ceiling =
+                uniform ? limits.maxUniformBindingBytes : limits.maxStorageBindingBytes;
+            if (!Shared::validFact(fact, ceiling))
+                return "RHI-METAL-ACCEPTED-COMPUTE-BUFFER-FACTS";
+            auto& alignment =
+                uniform ? limits.uniformOffsetAlignment : limits.storageOffsetAlignment;
+            if (!Shared::accumulate(alignment, fact->alignment))
+                return "RHI-METAL-ACCEPTED-COMPUTE-BUFFER-ALIGNMENT-OVERFLOW";
+        }
+        if (const auto* id = rhi::OriginalDescriptorBufferBindingContract::validateLimits(limits))
+            return id;
+        output = limits;
+        return nullptr;
+    }
+};
+
 } // namespace arp::rhi_metal

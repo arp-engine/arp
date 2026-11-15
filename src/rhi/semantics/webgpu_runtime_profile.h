@@ -30,7 +30,7 @@ struct WebGpuRuntimeProbe {
     bool storageBuffer = false;
     // Complete DDGI software-BVH binding/pipeline probe. This is intentionally
     // separate from the generic storage-buffer probe.
-    bool sceneGeometryRayQuery = false;
+    bool structuredStorageBufferPair = false;
     // Zero means the browser/device probe did not publish this limit. The
     // profile builder must fail closed; these fields must not carry desktop
     // guesses that can be mistaken for queried WebGPU facts.
@@ -73,11 +73,10 @@ struct WebGpuOptionalRuntimeFeatures {
     bool textureCompressionBc = false;
     // Core in WebGPU, promoted only from the independent storage-buffer probe.
     bool storageBuffer = false;
-    // Engine-level software BVH ray-query lowering. This is not a browser
-    // native ray-query feature: it is published only after the backend-owned
-    // compute and storage-buffer probes have both succeeded, then consumed as
-    // one immutable profile fact by the semantic bridge and device.
-    bool sceneGeometryRayQuery = false;
+    // Independent result of the backend-owned structured-storage pair probe.
+    // Generic compute/storage availability and renderer workload contracts are
+    // checked separately; this immutable fact cannot authorize their execution.
+    bool structuredStorageBufferPair = false;
 };
 
 struct WebGpuRuntimeLimits {

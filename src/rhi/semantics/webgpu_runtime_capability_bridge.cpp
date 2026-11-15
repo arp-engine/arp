@@ -69,11 +69,9 @@ WebGpuRuntimeCapabilityBridgeResult buildWebGpuRuntimeCapabilityContract(
         addFeature(result.contract, NativeBackendFeature::TimestampQueries);
         result.contract.optionalFeatures.push_back(NativeBackendFeature::TimestampQueries);
     }
-    // DDGI scene tracing is a backend-neutral software BVH lowering. The
-    // runtime profile owns the result of the backend probe composition; this
-    // bridge must forward that single fact instead of re-deriving it.
-    if (profile.optionalFeatures.sceneGeometryRayQuery) {
-        addFeature(result.contract, NativeBackendFeature::SceneGeometryRayQuery);
+    // Forward the exact shader/binding probe; renderer composes workload gates.
+    if (profile.optionalFeatures.structuredStorageBufferPair) {
+        addFeature(result.contract, NativeBackendFeature::StructuredStorageBufferPair);
     }
     // Platform validation does not prove binding-array execution. The current
     // browser ABI rejects arrays with RHI-WEBGPU-DESCRIPTOR-ARRAY-ABI-UNAVAILABLE.

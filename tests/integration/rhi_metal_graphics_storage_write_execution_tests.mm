@@ -203,11 +203,13 @@ void freshness(const char* vs, const char* fs)
     auto command = f.command(128u);
     auto result = f.readback();
     auto& p = *command->payload();
-    auto replacement = g.device->createBuffer({"WritableIdentityProbe",
-        sizeof(f.initial),
-        ResourceUsage::StorageBuffer | ResourceUsage::CopySrc,
-        MemoryUsage::CpuToGpu,
-        ResourceState::ShaderWrite});
+    auto replacement = g.device
+                           ->createBuffer({"WritableIdentityProbe",
+                               sizeof(f.initial),
+                               ResourceUsage::StorageBuffer | ResourceUsage::CopySrc,
+                               MemoryUsage::CpuToGpu,
+                               ResourceState::ShaderWrite})
+                           .takeValue();
     assert(replacement);
     const auto rejectBegin = [&] {
         assert(!p.recordOrdinaryPreparedWriteRenderPassBegin(f.passRoot, f.write, g.diagnostic));
@@ -334,11 +336,13 @@ void delayed(const char* vs, const char* fs, bool dropped)
         observedQuota = g.quota;
         f.producer(*command->payload());
         f.finish(*command->payload(), result);
-        auto replacement = g.device->createBuffer({"CompletionReplacement",
-            sizeof(f.initial),
-            ResourceUsage::CopyDst,
-            MemoryUsage::GpuToCpu,
-            ResourceState::CopyDst});
+        auto replacement = g.device
+                               ->createBuffer({"CompletionReplacement",
+                                   sizeof(f.initial),
+                                   ResourceUsage::CopyDst,
+                                   MemoryUsage::GpuToCpu,
+                                   ResourceState::CopyDst})
+                               .takeValue();
         assert(replacement);
         std::array<std::weak_ptr<void>, 2> objects, tokens;
         for (std::size_t i = 0; i < 2; ++i) {
@@ -367,7 +371,7 @@ void delayed(const char* vs, const char* fs, bool dropped)
         for (std::size_t i = 0; i < 2; ++i)
             assert(!objects[i].expired() && !tokens[i].expired());
         signalMetalRhiNativeSharedEvent(gate, 1u);
-        done->wait();
+        done->wait().requireSuccess();
         for (std::size_t i = 0; i < 2; ++i)
             assert(objects[i].expired() && tokens[i].expired());
         assert(root.expired() && output.expired());
@@ -539,18 +543,20 @@ void execute(const char* vs, const char* fs)
     auto done = payload.preparedCompletionState();
     MetalRhiNativeQueueStats queue;
     assert(command->submit(queue, {}, 0u, g.diagnostic));
-    done->wait();
+    done->wait().requireSuccess();
     assert(result->status() == Readback::Status::Completed && result->read(value).success
         && value == f.write->proof().replacement);
     g.set.reset();
     assert(result->read(value).success && value == f.write->proof().replacement);
     f.verifyGuards();
     f.pass.verifyColor({32u, 64u, 128u, 255u});
-    auto replacement = g.device->createBuffer({"CompletedReadbackReplacement",
-        sizeof(std::uint32_t),
-        ResourceUsage::CopyDst,
-        MemoryUsage::GpuToCpu,
-        ResourceState::CopyDst});
+    auto replacement = g.device
+                           ->createBuffer({"CompletedReadbackReplacement",
+                               sizeof(std::uint32_t),
+                               ResourceUsage::CopyDst,
+                               MemoryUsage::GpuToCpu,
+                               ResourceState::CopyDst})
+                           .takeValue();
     assert(replacement);
     test::MetalNativeIdentityMutationProbe::verify(
         metalRhiNativePayloadFor(result->resource())->resource,

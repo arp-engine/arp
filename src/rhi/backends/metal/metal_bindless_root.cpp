@@ -5,13 +5,14 @@
 #include "rhi/backends/metal/metal_backend_objects.h"
 #include "rhi/backends/metal/metal_binding_validation.h"
 #include "rhi/backends/metal/metal_native_pipelines.h"
-#include "rhi/frontend/bindless_graphics_depth_content.h"
-#include "rhi/frontend/bindless_root_callback.h"
-#include "rhi/frontend/completed_depth_read_input.h"
-#include "rhi/frontend/transfer_validation.h"
+#include "rhi/frontend/bindless/bindless_graphics_depth_content.h"
+#include "rhi/frontend/bindless/bindless_root_callback.h"
+#include "rhi/frontend/resource/completed_depth_read_input.h"
+#include "rhi/frontend/resource/completed_depth_texture_source.h"
 #include "rhi/semantics/bindless_ordinary_color_domain.h"
 #include "rhi/semantics/bindless_ordinary_depth_pipeline.h"
 #include "rhi/semantics/bindless_original_preparation_lowering.h"
+#include "rhi/semantics/transfer_validation.h"
 
 namespace arp::rhi_metal {
 using namespace rhi;

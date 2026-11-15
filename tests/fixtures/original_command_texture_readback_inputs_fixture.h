@@ -4,7 +4,7 @@
 #include "original_command_stream_program_fixture.h"
 #include "original_command_texture_transfer_states_fixture.h"
 #include "original_command_upload_stream_builder_fixture.h"
-#include "rhi/frontend/command_usage.h"
+#include "rhi/frontend/command/command_usage.h"
 #include "rhi/gpu_device.h"
 
 #include <cassert>
@@ -47,7 +47,7 @@ class OriginalCommandTextureReadbackInputsFixture final {
             physical.mipLevelCount = 2u;
             physical.initialState =
                 readyStates ? rhi::ResourceState::CopySrc : rhi::ResourceState::Undefined;
-            auto texture = device.createTexture(physical);
+            auto texture = device.createTexture(physical).takeValue();
             assert(texture);
             object = texture.get();
             const auto allocation = core::inspectCpuAllocationContaining(object);
@@ -61,7 +61,7 @@ class OriginalCommandTextureReadbackInputsFixture final {
             if (suppliedDestination)
                 destination = std::move(suppliedDestination);
             else {
-                auto target = device.createBuffer(buffer);
+                auto target = device.createBuffer(buffer).takeValue();
                 assert(target);
                 destination = rhi::OriginalCommandBufferLease::prepareOriginal(
                     target, {1u, true, 2u, metadataBytes}, sourceQuota, diagnostic);
@@ -684,7 +684,7 @@ private:
             quota->setLimitBytes(limit);
         }
         {
-            auto object = device.createTexture(chain.object->desc());
+            auto object = device.createTexture(chain.object->desc()).takeValue();
             assert(object);
             auto unrelated = rhi::OriginalCommandTextureLease::prepareOriginal(
                 object, {1u, true, 2u, metadataBytes}, sourceQuota, diagnostic);

@@ -1,4 +1,4 @@
-#include "pcg/terrain_asset_baker.h"
+#include "resource/terrain_asset_baker.h"
 
 #include <cassert>
 #include <string>
@@ -11,7 +11,7 @@ bool sampleHeight(void*, float x, float z, float& out)
     return true;
 }
 
-bool sampleWeights(void*, float, float, arp::pcg::TerrainBakeWeights& out)
+bool sampleWeights(void*, float, float, arp::resource::TerrainBakeWeights& out)
 {
     out.pageA[0] = 255u;
     out.pageB[2] = 16u;
@@ -50,7 +50,7 @@ arp::core::pmr::String text(const char* value)
 
 int main()
 {
-    arp::pcg::TerrainAssetBakeRequest request;
+    arp::resource::TerrainAssetBakeRequest request;
     request.asset.resourceId = text("a86e8edb-5b06-48aa-a5dc-c05305704f89");
     request.asset.alias = text("terrain/baked-test");
     request.asset.bounds = {0.0f, 2.0f, 0.0f, 2.0f};
@@ -70,14 +70,14 @@ int main()
     request.sampleHeight = sampleHeight;
     request.sampleWeights = sampleWeights;
     request.bakeVegetation = bakeVegetation;
-    const auto baked = arp::pcg::bakeTerrainAsset(request);
+    const auto baked = arp::resource::TerrainAssetBaker().bake(request);
     assert(baked.success);
     assert(baked.asset.tiles.size() == 1u);
     assert(baked.asset.tiles.front().heights[3] == 4.0f);
     assert(baked.asset.tiles.front().weightPageA[0] == 255u);
     assert(baked.asset.tiles.front().vegetation.size() == 1u);
 
-    const auto bakedAgain = arp::pcg::bakeTerrainAsset(request);
+    const auto bakedAgain = arp::resource::TerrainAssetBaker().bake(request);
     assert(bakedAgain.success);
     assert(bakedAgain.asset.tiles.size() == baked.asset.tiles.size());
     assert(bakedAgain.asset.tiles.front().heights == baked.asset.tiles.front().heights);
@@ -89,20 +89,20 @@ int main()
         == baked.asset.tiles.front().vegetation.front().variationSeed);
 
     request.sampleWeights = nullptr;
-    assert(!arp::pcg::bakeTerrainAsset(request).success);
+    assert(!arp::resource::TerrainAssetBaker().bake(request).success);
     request.sampleLatticeWeights = sampleLatticeWeights;
     request.asset.bounds = {100.0f, 102.0f, -200.0f, -198.0f};
-    const auto lattice = arp::pcg::bakeTerrainAsset(request);
+    const auto lattice = arp::resource::TerrainAssetBaker().bake(request);
     assert(lattice.success && lattice.asset.tiles[0].weightPageA[12] == 3u
         && lattice.asset.tiles[0].weightPageB[15] == 14u);
     // Selecting both coordinate contracts is ambiguous and must fail.
     request.sampleWeights = sampleWeights;
-    assert(!arp::pcg::bakeTerrainAsset(request).success);
+    assert(!arp::resource::TerrainAssetBaker().bake(request).success);
     request.sampleWeights = nullptr;
     request.sampleLatticeWeights =
         [](void*, std::uint64_t, std::uint64_t, arp::resource::TerrainBakeWeights&) {
             return false;
         };
-    assert(!arp::pcg::bakeTerrainAsset(request).success);
+    assert(!arp::resource::TerrainAssetBaker().bake(request).success);
     return 0;
 }

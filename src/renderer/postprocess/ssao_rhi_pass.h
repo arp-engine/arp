@@ -78,12 +78,20 @@ inline RendererResult validateSsaoDrawDesc(const SsaoRhiDrawDesc& desc)
     return RendererResult{true, ""};
 }
 
-inline RendererResult recordSsaoDrawCommands(
-    rhi::CommandEncoder& encoder, const SsaoRhiDrawDesc& desc)
+// FrameGraph owns its input transitions; standalone recording owns them here.
+inline RendererResult recordSsaoPass(
+    rhi::CommandEncoder& encoder, const SsaoRhiDrawDesc& desc, bool transitionInputs = true)
 {
     const auto validated = validateSsaoDrawDesc(desc);
     if (!validated.success) {
         return validated;
+    }
+
+    if (transitionInputs && desc.inputDepth.state() != rhi::ResourceState::ShaderRead) {
+        const auto transition = encoder.transition(
+            desc.inputDepth, desc.inputDepth.state(), rhi::ResourceState::ShaderRead);
+        if (!transition.ok())
+            return RendererResult{false, transition.status().diagnosticId()};
     }
 
     rhi::RenderPassDesc passDesc;
@@ -98,56 +106,50 @@ inline RendererResult recordSsaoDrawCommands(
     });
     auto pass = encoder.beginRenderPass(passDesc);
     if (!pass) {
-        return RendererResult{false, encoder.lastValidation().diagnostics};
+        return RendererResult{false,
+            arp::core::pmr::String(
+                pass.status().diagnosticIdView(), &arp::core::defaultCpuMemoryResource())};
     }
     const auto pipeline = desc.dynamicViewportScissor
-        ? bindRasterPipeline(*pass,
+        ? bindRasterPipeline(*pass.value(),
               desc.pipeline,
               {desc.outputVisibility.desc().extent.width,
                   desc.outputVisibility.desc().extent.height})
-        : pass->setPipeline(desc.pipeline);
-    if (!pipeline.success) {
-        pass->end();
-        return RendererResult{false, pipeline.diagnostics};
+        : pass.value()->setPipeline(desc.pipeline);
+    if (!pipeline.ok()) {
+        pass.value()->end();
+        return RendererResult{false,
+            arp::core::pmr::String(
+                pipeline.status().diagnosticIdView(), &arp::core::defaultCpuMemoryResource())};
     }
-    const auto descriptor = pass->bindDescriptorSet(kSsaoInputSetIndex, desc.descriptorSet);
-    if (!descriptor.success) {
-        pass->end();
-        return RendererResult{false, descriptor.diagnostics};
+    const auto descriptor = pass.value()->bindDescriptorSet(kSsaoInputSetIndex, desc.descriptorSet);
+    if (!descriptor.ok()) {
+        pass.value()->end();
+        return RendererResult{false,
+            arp::core::pmr::String(
+                descriptor.status().diagnosticIdView(), &arp::core::defaultCpuMemoryResource())};
     }
-    const auto push = pass->pushConstants(rhi::ShaderStage::Vertex | rhi::ShaderStage::Fragment,
-        0,
-        sizeof(SsaoPushConstants),
-        &desc.pushConstants);
-    if (!push.success) {
-        pass->end();
-        return RendererResult{false, push.diagnostics};
+    const auto push =
+        pass.value()->pushConstants(rhi::ShaderStage::Vertex | rhi::ShaderStage::Fragment,
+            0,
+            sizeof(SsaoPushConstants),
+            &desc.pushConstants);
+    if (!push.ok()) {
+        pass.value()->end();
+        return RendererResult{false,
+            arp::core::pmr::String(
+                push.status().diagnosticIdView(), &arp::core::defaultCpuMemoryResource())};
     }
-    const auto draw = pass->draw(3, 1, 0, 0);
-    if (!draw.success) {
-        pass->end();
-        return RendererResult{false, draw.diagnostics};
+    const auto draw = pass.value()->draw(3, 1, 0, 0);
+    if (!draw.ok()) {
+        pass.value()->end();
+        return RendererResult{false,
+            arp::core::pmr::String(
+                draw.status().diagnosticIdView(), &arp::core::defaultCpuMemoryResource())};
     }
-    const auto end = pass->end();
-    return RendererResult{end.success, end.diagnostics};
-}
-
-inline RendererResult recordSsaoPass(rhi::CommandEncoder& encoder, const SsaoRhiDrawDesc& desc)
-{
-    const auto validated = validateSsaoDrawDesc(desc);
-    if (!validated.success) {
-        return validated;
-    }
-
-    if (desc.inputDepth.state() != rhi::ResourceState::ShaderRead) {
-        const auto transition = encoder.transition(
-            desc.inputDepth, desc.inputDepth.state(), rhi::ResourceState::ShaderRead);
-        if (!transition.success) {
-            return RendererResult{false, transition.diagnostics};
-        }
-    }
-
-    return recordSsaoDrawCommands(encoder, desc);
+    const auto end = pass.value()->end();
+    return RendererResult{end.ok(),
+        core::pmr::String(end.status().diagnosticIdView(), &core::defaultCpuMemoryResource())};
 }
 
 } // namespace arp::renderer

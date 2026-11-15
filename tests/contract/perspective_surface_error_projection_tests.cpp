@@ -1,6 +1,6 @@
+#include "../fixtures/null_hidden_frame_fixture.h"
 #include "renderer/geometry/perspective_surface_error_projection.h"
 #include "rhi/backends/null/null_backend.h"
-#include "rhi/backends/null/null_hidden_frame_smoke.h"
 
 #include <cassert>
 #include <random>
@@ -103,7 +103,7 @@ int main()
         Projection::project(matrix.data(), world, 2560, 1440);
     });
     auto device = arp::rhi::createNullDevice();
-    arp::rhi::NullHiddenFrameSmokeRunner runner(*device);
-    const auto smoke = runner.run({});
+
+    const auto smoke = arp::test::NullHiddenFrameFixture::run(*device);
     assert(smoke.success && smoke.submittedFrameCount == 2);
 }

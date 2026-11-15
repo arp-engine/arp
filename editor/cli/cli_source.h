@@ -6,7 +6,7 @@
 
 namespace arp::editor {
 
-// Native CLI bootstrap only. ScriptVM owns source decoding and language diagnostics.
+// Native CLI bootstrap only. Script owns source decoding and language diagnostics.
 class EditorCliSource final {
 public:
     static constexpr std::uint64_t maxSourceBytes = 2 * 1024 * 1024;

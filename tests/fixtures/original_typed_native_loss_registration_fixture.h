@@ -1,6 +1,9 @@
 #pragma once
+
 #include "cpu_quota_factory_fixture.h"
 #include "original_descriptor_buffer_binding_fixture.h"
+#include "rhi/frontend/descriptor/descriptor_buffer_write_validation.h"
+#include "rhi/frontend/resource/resource_loss_validation.h"
 #include "rhi/gpu_device.h"
 
 namespace arp::test {
@@ -75,13 +78,17 @@ public:
         const std::array quotas{metadata};
         assert(
             !CpuQuotaFactoryFixture::verifyHotNoAllocation(quotas, [&]() noexcept -> const char* {
-                is(device->prepareOriginalResourceRegistration(b, metadata),
+                is(device->prepareOriginalResourceRegistration(b, metadata).diagnosticId(),
                     "RHI-ORIGINAL-TYPED-LOSS-EXPLICIT-REQUEST-REQUIRED");
-                is(device->prepareOriginalTypedNativeLossRegistration(
-                       {1u, false}, b, metadata, unissued),
+                is(device
+                        ->prepareOriginalTypedNativeLossRegistration(
+                            {1u, false}, b, metadata, unissued)
+                        .diagnosticId(),
                     "RHI-ORIGINAL-TYPED-LOSS-JOIN-OPT-IN");
-                is(device->prepareOriginalTypedNativeLossRegistration(
-                       {1u, true}, b, metadata, unissued),
+                is(device
+                        ->prepareOriginalTypedNativeLossRegistration(
+                            {1u, true}, b, metadata, unissued)
+                        .diagnosticId(),
                     d.registrationAvailable ? "RHI-ORIGINAL-DEVICE-LOSS-OBSERVATION-UNISSUED"
                                             : d.diagnostic);
                 return nullptr;
@@ -98,9 +105,10 @@ public:
         const auto prepare = [&] {
             auto device = create();
             assert(device);
-            assert(!device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, domain));
-            assert(!device->prepareOriginalDeviceNativeLoss(
-                {{1u, true, 1u, 1u, bytes}, 1u}, subscription));
+            assert(device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, domain).ok());
+            assert(device
+                    ->prepareOriginalDeviceNativeLoss({{1u, true, 1u, 1u, bytes}, 1u}, subscription)
+                    .ok());
             return device;
         };
         for (const auto version : std::array{1u, 2u, 3u, 4u, 5u, 6u}) {
@@ -113,45 +121,48 @@ public:
             }
             if (version < 3u)
                 old.maxDescriptorArenas = old.maxDescriptorSets = 0u;
-            assert(!legacy->prepareOriginalResourceRegistration(old, metadata));
+            assert(legacy->prepareOriginalResourceRegistration(old, metadata).ok());
             rhi::PipelineLayoutDesc ld;
             rhi::DescriptorArenaDesc ad;
             ad.maxSets = ad.maxDescriptors = 1u;
-            assert(!legacy->createOriginalPipelineLayout(ld));
-            is(legacy->lastOriginalResourceRegistrationDiagnostic().data(),
+            auto legacyLayoutFailure = legacy->createOriginalPipelineLayout(ld);
+            assert(!legacyLayoutFailure);
+            is(legacyLayoutFailure.status().diagnosticId(),
                 version == 1u ? "RHI-ORIGINAL-REGISTRATION-TYPED-VERSION"
                               : "RHI-ORIGINAL-PIPELINE-NATIVE-LOSS-JOIN-MISSING");
-            assert(!legacy->createOriginalDescriptorArena(ad));
-            is(legacy->lastOriginalResourceRegistrationDiagnostic().data(),
+            auto legacyArenaFailure = legacy->createOriginalDescriptorArena(ad);
+            assert(!legacyArenaFailure);
+            is(legacyArenaFailure.status().diagnosticId(),
                 version < 3u ? "RHI-ORIGINAL-REGISTRATION-DESCRIPTOR-VERSION"
                              : "RHI-ORIGINAL-DESCRIPTOR-NATIVE-LOSS-JOIN-MISSING");
             legacy.reset();
             assert(!domain->liveBytes() && !subscription->liveBytes() && !metadata->liveBytes());
         }
         auto device = prepare();
-        const char* id = nullptr;
-        auto loss = device->observeOriginalDeviceNativeLoss(id);
-        assert(loss && !id);
+
+        auto loss = device->observeOriginalDeviceNativeLoss();
+        assert(loss);
         auto b = budget();
         const auto registration = [&] {
-            return device->prepareOriginalTypedNativeLossRegistration(
-                       {1u, true}, b, metadata, *loss)
-                == nullptr;
+            return device
+                ->prepareOriginalTypedNativeLossRegistration({1u, true}, b, metadata, loss.value())
+                .ok();
         };
         CpuQuotaFactoryFixture pressure(metadata);
         const auto peak = pressure.measure(registration);
         // A registry is one-shot: recreate the facade/subscription for each
         // exact/one-less/exhausted cold allocation probe.
-        loss.reset();
+        static_cast<void>(std::move(loss).takeValue());
         device.reset();
         assert(!domain->liveBytes() && !subscription->liveBytes() && !metadata->liveBytes());
         const auto registryFactory = [&] {
             auto candidate = prepare();
-            const char* diagnostic = nullptr;
-            auto observed = candidate->observeOriginalDeviceNativeLoss(diagnostic);
+
+            auto observed = candidate->observeOriginalDeviceNativeLoss();
             assert(observed);
-            const auto* result = candidate->prepareOriginalTypedNativeLossRegistration(
-                {1u, true}, b, metadata, *observed);
+            const auto resultStatus = candidate->prepareOriginalTypedNativeLossRegistration(
+                {1u, true}, b, metadata, observed.value());
+            const auto* result = resultStatus.diagnosticId();
             if (result) {
                 is(result, "RHI-ORIGINAL-REGISTRATION-ALLOCATION");
                 candidate.reset();
@@ -164,27 +175,37 @@ public:
             assert(full.charged() && !registryFactory());
         }
         device = prepare();
-        auto observed = device->observeOriginalDeviceNativeLoss(id);
+        auto observed = device->observeOriginalDeviceNativeLoss();
         assert(observed);
-        loss.emplace(*observed);
-        observed.reset();
-        is(device->prepareOriginalTypedNativeLossRegistration({1u, true}, b, subscription, *loss),
+        loss = rhi::Result<rhi::OriginalDeviceNativeLossObservation>::success(observed.value());
+        static_cast<void>(std::move(observed).takeValue());
+        is(device
+                ->prepareOriginalTypedNativeLossRegistration(
+                    {1u, true}, b, subscription, loss.value())
+                .diagnosticId(),
             "RHI-ORIGINAL-TYPED-LOSS-QUOTA-DOMAIN");
         auto foreign = create();
         assert(foreign);
         auto foreignDomain = quota(), foreignSubscription = quota();
-        assert(!foreign->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, foreignDomain));
-        assert(!foreign->prepareOriginalDeviceNativeLoss(
-            {{1u, true, 1u, 1u, bytes}, 1u}, foreignSubscription));
-        auto foreignLoss = foreign->observeOriginalDeviceNativeLoss(id);
+        assert(
+            foreign->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, foreignDomain).ok());
+        assert(foreign
+                ->prepareOriginalDeviceNativeLoss(
+                    {{1u, true, 1u, 1u, bytes}, 1u}, foreignSubscription)
+                .ok());
+        auto foreignLoss = foreign->observeOriginalDeviceNativeLoss();
         assert(foreignLoss);
-        is(device->prepareOriginalTypedNativeLossRegistration(
-               {1u, true}, b, metadata, *foreignLoss),
+        is(device
+                ->prepareOriginalTypedNativeLossRegistration(
+                    {1u, true}, b, metadata, foreignLoss.value())
+                .diagnosticId(),
             "RHI-ORIGINAL-DEVICE-LOSS-OBSERVATION-FOREIGN");
         assert(registration());
-        is(device->prepareOriginalTypedNativeLossRegistration({1u, true}, b, metadata, *loss),
+        is(device->prepareOriginalTypedNativeLossRegistration({1u, true}, b, metadata, loss.value())
+                .diagnosticId(),
             "RHI-ORIGINAL-REGISTRATION-ALREADY-PREPARED");
-        is(device->prepareOriginalDeviceNativeLoss({{1u, true, 1u, 1u, bytes}, 1u}, subscription),
+        is(device->prepareOriginalDeviceNativeLoss({{1u, true, 1u, 1u, bytes}, 1u}, subscription)
+                .diagnosticId(),
             "RHI-ORIGINAL-DEVICE-LOSS-ALREADY-PREPARED");
         rhi::PipelineLayoutDesc ld;
         std::shared_ptr<rhi::PipelineLayout> layout;
@@ -194,18 +215,18 @@ public:
         core::UniquePtr<rhi::DescriptorSet> set;
         {
             core::CpuMemoryQuotaScope scope(objects);
-            layout = core::shareUnique(device->createOriginalPipelineLayout(ld));
+            layout = core::shareUnique(device->createOriginalPipelineLayout(ld).takeValue());
             assert(layout);
-            assert(!device->createOriginalPipelineLayout(ld));
-            is(device->lastOriginalResourceRegistrationDiagnostic().data(),
-                "RHI-ORIGINAL-REGISTRATION-KIND-CAPACITY");
-            arena = core::shareUnique(device->createOriginalDescriptorArena(ad));
+            auto rejected = device->createOriginalPipelineLayout(ld);
+            assert(!rejected);
+            is(rejected.status().diagnosticId(), "RHI-ORIGINAL-REGISTRATION-KIND-CAPACITY");
+            arena = core::shareUnique(device->createOriginalDescriptorArena(ad).takeValue());
             assert(arena);
             rhi::DescriptorSetDesc sd;
             sd.layout.name = "OriginalTypedLossStorage";
             sd.layout.bindings.push_back(
                 {0u, rhi::DescriptorType::StorageBuffer, rhi::ShaderStage::Compute, 1u});
-            set = device->allocateOriginalDescriptorSet(arena, sd);
+            set = device->allocateOriginalDescriptorSet(arena, sd).takeValue();
             assert(set);
         }
         {
@@ -240,7 +261,7 @@ public:
         const std::array quotas{domain, subscription, metadata, objects};
         const auto armedBytes = subscription->liveBytes();
         assert(armedBytes);
-        loss.reset();
+        static_cast<void>(std::move(loss).takeValue());
         assert(!ticket.diagnostic()); // Registry holds only weak subscription custody.
         OriginalDescriptorBufferBindingFixture::verifyNoHotQueries([&] {
             assert(!CpuQuotaFactoryFixture::verifyHotNoAllocation(
@@ -266,30 +287,33 @@ public:
         arena.reset();
         layout.reset();
         ticket = {};
-        foreignLoss.reset();
+        static_cast<void>(std::move(foreignLoss).takeValue());
         foreign.reset();
         assert(!foreignDomain->liveBytes() && !foreignSubscription->liveBytes());
         for (const auto& q : quotas)
             assert(!q->liveBytes());
         b.maxRetainedOwners = 9u;
         device = prepare();
-        auto ownerObserved = device->observeOriginalDeviceNativeLoss(id);
+        auto ownerObserved = device->observeOriginalDeviceNativeLoss();
         assert(ownerObserved);
-        assert(!device->prepareOriginalTypedNativeLossRegistration(
-            {1u, true}, b, metadata, *ownerObserved));
-        ownerObserved.reset();
+        assert(device
+                ->prepareOriginalTypedNativeLossRegistration(
+                    {1u, true}, b, metadata, ownerObserved.value())
+                .ok());
+        static_cast<void>(std::move(ownerObserved).takeValue());
         {
             core::CpuMemoryQuotaScope scope(objects);
-            layout = core::shareUnique(device->createOriginalPipelineLayout(ld));
+            layout = core::shareUnique(device->createOriginalPipelineLayout(ld).takeValue());
             assert(layout);
-            arena = core::shareUnique(device->createOriginalDescriptorArena(ad));
+            arena = core::shareUnique(device->createOriginalDescriptorArena(ad).takeValue());
             assert(arena);
             rhi::DescriptorSetDesc sd;
             sd.layout.name = "OriginalTypedLossStorage";
             sd.layout.bindings.push_back(
                 {0u, rhi::DescriptorType::StorageBuffer, rhi::ShaderStage::Compute, 1u});
-            assert(!device->allocateOriginalDescriptorSet(arena, sd));
-            is(device->lastOriginalResourceRegistrationDiagnostic().data(),
+            auto ownerCapacityFailure = device->allocateOriginalDescriptorSet(arena, sd);
+            assert(!ownerCapacityFailure);
+            is(ownerCapacityFailure.status().diagnosticId(),
                 "RHI-ORIGINAL-REGISTRATION-OWNER-CAPACITY");
             assert(!arena->stats()
                     .allocatedSets); // Reservation fails before the arena consumes capacity.

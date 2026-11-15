@@ -1,6 +1,6 @@
 #pragma once
 #include "core/memory/cpu_allocator.h"
-#include "rhi/frontend/resource_state_sequence.h"
+#include "rhi/semantics/resource_state_sequence.h"
 
 #include <array>
 #include <cassert>

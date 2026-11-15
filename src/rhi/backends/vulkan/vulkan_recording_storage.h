@@ -1,9 +1,9 @@
 #pragma once
 
-#include "rhi/frontend/command_profiling_budget.h"
-#include "rhi/frontend/command_recording_budget.h"
-#include "rhi/frontend/command_stream_program.h"
-#include "rhi/frontend/query_recording_storage.h"
+#include "rhi/frontend/command/command_profiling_budget.h"
+#include "rhi/frontend/command/command_recording_budget.h"
+#include "rhi/frontend/command/command_stream_program.h"
+#include "rhi/frontend/query/query_recording_storage.h"
 
 #include <limits>
 #include <string_view>

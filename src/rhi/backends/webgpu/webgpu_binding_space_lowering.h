@@ -1,6 +1,8 @@
 #pragma once
 
 #include "core/memory/cpu_allocator.h"
+#include "rhi/frontend/pipeline/pipeline_graphics_input.h"
+#include "rhi/frontend/pipeline/pipeline_single_entry_input.h"
 #include "rhi/gpu_capabilities.h"
 #include "rhi/gpu_pipeline.h"
 #include "rhi/semantics/subpass_input_lowering.h"
@@ -8,7 +10,6 @@
 #include <cstdint>
 
 namespace arp::rhi {
-class BindlessShaderPackage;
 class OriginalSingleEntryPipelineInput;
 class OriginalGraphicsPipelineInput;
 } // namespace arp::rhi
@@ -75,42 +76,6 @@ WebGpuBindingSpaceLoweringLoadResult loadOriginalWebGpuBindingSpaceLowering(
     const std::shared_ptr<const rhi::OriginalSingleEntryPipelineInput>& input);
 WebGpuBindingSpaceLoweringLoadResult loadOriginalWebGpuGraphicsBindingSpaceLowering(
     const std::shared_ptr<const rhi::OriginalGraphicsPipelineInput>& input);
-
-// Bindless packages have no runtime artifact paths. This entry reads only the
-// reflection and target bytes retained by the verified publication.
-WebGpuBindingSpaceLoweringLoadResult loadBindlessWebGpuBindingSpaceLowering(
-    const rhi::BindlessShaderPackage& package,
-    std::string_view entry,
-    rhi::ShaderStage stage,
-    bool explicitPush = false);
-
-struct WebGpuBindlessComputeInterface {
-    bool success = false;
-    core::pmr::String diagnostics{&core::defaultCpuMemoryResource()};
-    rhi::PipelineLayoutDesc layout;
-    rhi::ShaderPackageDesc shader;
-    WebGpuBindingSpaceLowering lowering;
-};
-
-// Builds an entry-specific L2 layout from sealed reflection. Inactive bindings
-// from other stages cannot leak into this compute pipeline's native layout.
-WebGpuBindlessComputeInterface prepareBindlessWebGpuComputeInterface(
-    const rhi::BindlessShaderPackage& package, std::string_view entry);
-
-struct WebGpuBindlessRenderInterface {
-    bool success = false;
-    core::pmr::String diagnostics{&core::defaultCpuMemoryResource()};
-    rhi::PipelineLayoutDesc layout;
-    rhi::ShaderPackageDesc shader;
-    WebGpuBindingSpaceLowering lowering;
-};
-
-// Composes the two sealed entry reflections into one explicit graphics layout.
-WebGpuBindlessRenderInterface prepareBindlessWebGpuRenderInterface(
-    const rhi::BindlessShaderPackage& package,
-    std::string_view vertexEntry,
-    std::string_view fragmentEntry,
-    const std::shared_ptr<const rhi::BindlessShaderPackage>& pushOwner = {});
 
 /// Checks that the logical L2 reflection and pipeline layout can be lowered
 /// using the supplied physical WGSL locations without inventing a mapping.

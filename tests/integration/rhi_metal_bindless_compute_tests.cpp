@@ -7,14 +7,15 @@
 #include "rhi/backends/metal/metal_binding_validation.h"
 #include "rhi/backends/metal/metal_bindless_validation.h"
 #include "rhi/backends/metal/metal_device.h"
-#include "rhi/frontend/bindless_compute_binding.h"
-#include "rhi/frontend/bindless_graphics_binding.h"
+#include "rhi/frontend/bindless/bindless_compute_binding.h"
+#include "rhi/frontend/bindless/bindless_graphics_binding.h"
 #include "rhi/gpu_extensions.h"
 
 #include <array>
 #include <cassert>
 #include <cstdio>
 #include <string_view>
+#include <utility>
 
 namespace {
 using namespace arp;
@@ -46,7 +47,7 @@ public:
     static void capturePublicComposedRoot(
         std::shared_ptr<const BindlessShaderPackage> package, const char* path)
     {
-        auto device = createMetalRhiDevice(deviceDesc());
+        auto device = createMetalRhiDevice(deviceDesc()).takeValue();
         assert(device);
         FrameCaptureRequest request;
         request.outputPath = path;
@@ -68,7 +69,7 @@ public:
     {
         check(validateMetalBindlessComputeArtifact(package->artifact()));
         arp::test::validateOriginalBindlessRootSource(package,
-            createMetalRhiDevice(deviceDesc()),
+            createMetalRhiDevice(deviceDesc()).takeValue(),
             "computeMain",
             false,
             arp::test::MetalOriginalBindlessRootFixture{});
@@ -89,7 +90,7 @@ public:
                             execute.expectedCounters = {49u, fault ? 777u : 49u};
                             execute.publicExecution = publicExecution;
                             arp::test::validateOriginalBindlessRootSource(package,
-                                createMetalRhiDevice(deviceDesc()),
+                                createMetalRhiDevice(deviceDesc()).takeValue(),
                                 "computeMain",
                                 true,
                                 arp::test::OriginalBindlessRootFixtureObserver{},
@@ -105,7 +106,7 @@ public:
 
     static void validateOriginalRootCustody(std::shared_ptr<const BindlessShaderPackage> package)
     {
-        auto device = createMetalRhiDevice(deviceDesc());
+        auto device = createMetalRhiDevice(deviceDesc()).takeValue();
         assert(device);
         // Real native buffers/argument buffers and prepared owners; deliberately
         // no shader access or CPU-state replay of uninitialized GPU resources.
@@ -120,7 +121,7 @@ public:
             for (const bool drop : {false, true})
                 for (const bool fault : {false, true})
                     arp::test::validateOriginalBindlessRootSource(package,
-                        createMetalRhiDevice(deviceDesc()),
+                        createMetalRhiDevice(deviceDesc()).takeValue(),
                         fault ? "faultMain" : "cleanMain",
                         true,
                         arp::test::OriginalBindlessRootFixtureObserver{},
@@ -129,7 +130,7 @@ public:
         for (const bool drop : {false, true})
             for (const bool fault : {false, true})
                 arp::test::validateOriginalBindlessRootSource(package,
-                    createMetalRhiDevice(deviceDesc()),
+                    createMetalRhiDevice(deviceDesc()).takeValue(),
                     fault ? "faultMain" : "cleanMain",
                     true,
                     arp::test::OriginalBindlessRootFixtureObserver{},
@@ -149,7 +150,7 @@ public:
                         execute.retireDevice = retire;
                         execute.expectedFault = fault;
                         arp::test::validateOriginalBindlessRootSource(package,
-                            createMetalRhiDevice(deviceDesc()),
+                            createMetalRhiDevice(deviceDesc()).takeValue(),
                             fault ? "faultMain" : "cleanMain",
                             true,
                             arp::test::OriginalBindlessRootFixtureObserver{},
@@ -164,7 +165,7 @@ public:
         const auto desc = deviceDesc();
         const auto report = describeMetalRhiDevice(desc);
         check(report);
-        device_ = createMetalRhiDevice(desc);
+        device_ = createMetalRhiDevice(desc).takeValue();
         assert(device_);
         extension_ =
             static_cast<BindlessCrossExtension*>(device_->queryInterface(kExtensionBindlessCross));
@@ -264,30 +265,31 @@ public:
         auto binding = pool.prepare(
             {true, snapshot_, pipeline, snapshot_->plan(), snapshot_->generation()}, diagnostic_);
         assert(binding);
-        auto seed = device_->createCommandEncoder({"SeedFault", 1u, 1u});
+        auto seed = device_->createCommandEncoder({"SeedFault", 1u, 1u}).takeValue();
         assert(seed);
         auto seedPass = seed->beginComputePass({"SeedFault"});
         assert(seedPass);
-        check(seedPass->setPipeline(*pipeline));
-        auto* indexed =
-            static_cast<BindlessPassExtension*>(seedPass->queryInterface(kExtensionBindlessCross));
+        seedPass.value()->setPipeline(*pipeline).status().requireSuccess();
+        auto* indexed = static_cast<BindlessPassExtension*>(
+            seedPass.value()->queryInterface(kExtensionBindlessCross));
         assert(indexed);
         BindlessAccessArray accesses(accesses_.data(), accesses_.size());
-        check(indexed->bindPreparedComputeBinding(binding, accesses));
-        check(seedPass->dispatch(1u, 1u, 1u));
-        check(seedPass->end());
+        indexed->bindPreparedComputeBinding(binding, accesses).status().requireSuccess();
+        seedPass.value()->dispatch(1u, 1u, 1u).status().requireSuccess();
+        seedPass.value()->end().status().requireSuccess();
         auto seededCommands = seed->finish();
         assert(seededCommands);
-        check(device_->queue().submit(*seededCommands));
+        device_->queue().submit(*seededCommands.value()).status().requireSuccess();
         device_->waitIdle();
-        assert(metalRhiNativePayloadFor(*seededCommands)
+        assert(metalRhiNativePayloadFor(*seededCommands.value())
                    ->bindlessFaultReport(snapshot_->generation())
                    .faultBits
             == 1u);
         assert(snapshot_->faultLatchPriorState() == ResourceState::CopySrc);
 
         {
-            auto encoder = device_->createCommandEncoder({"NoFaultOutcomeCapacity", 0u, 0u});
+            auto encoder =
+                device_->createCommandEncoder({"NoFaultOutcomeCapacity", 0u, 0u}).takeValue();
             assert(encoder);
             auto native = metalRhiNativePayloadFor(*encoder);
             assert(native);
@@ -308,7 +310,7 @@ public:
         }
 
         for (unsigned mode = 0u; mode < 3u; ++mode) {
-            auto encoder = device_->createCommandEncoder({"BeforePassClear", 1u, 1u});
+            auto encoder = device_->createCommandEncoder({"BeforePassClear", 1u, 1u}).takeValue();
             assert(encoder);
             auto native = metalRhiNativePayloadFor(*encoder);
             assert(native);
@@ -327,7 +329,8 @@ public:
                 && diagnostic_ == "RHI-METAL-BINDLESS-FAULT-GENERATION-DUPLICATE");
             assert(!native->finish(diagnostic_)
                 && diagnostic_ == "RHI-METAL-BINDLESS-FAULT-READBACK-NOT-SCHEDULED");
-            auto competing = device_->createCommandEncoder({"CompetingFaultLease", 1u, 1u});
+            auto competing =
+                device_->createCommandEncoder({"CompetingFaultLease", 1u, 1u}).takeValue();
             assert(competing);
             auto competingNative = metalRhiNativePayloadFor(*competing);
             assert(competingNative);
@@ -357,25 +360,29 @@ public:
             assert(native->stats()->nativeBindlessFaultOutcomeConsumeCount == 1u);
             encoder.reset();
             if (mode == 1u) {
-                commands.reset();
+                std::move(commands).takeValue().reset();
                 assert(readback->status() == BindlessFaultValidationStatus::Abandoned);
                 continue;
             }
-            auto timeline = device_->createTimelineSemaphore(0u);
-            auto fence = device_->createFence();
+            auto timeline = device_->createTimelineSemaphore(0u).takeValue();
+            auto fence = device_->createFence().takeValue();
             assert(timeline && fence);
-            check(device_->queue().submit(*commands, timeline.get(), 1u, nullptr, 0u, fence.get()));
+            device_->queue()
+                .submit(*commands.value(), timeline.get(), 1u, nullptr, 0u, fence.get())
+                .status()
+                .requireSuccess();
             assert(!fence->isSignaled()
                 && readback->status() == BindlessFaultValidationStatus::Pending);
             auto lease = BindlessFaultSubmissionLease::acquire(snapshot_, diagnostic_);
             assert(!lease.valid() && diagnostic_ == "RHI-BINDLESS-FAULT-SUBMISSION-IN-FLIGHT");
-            timeline->signal(1u);
+            timeline->signal(1u).requireSuccess();
             fence->wait();
             assert(readback->status() == BindlessFaultValidationStatus::Clean
                 && readback->faultBits() == 0u);
         }
 
-        auto zeroBudget = device_->createCommandEncoder({"BeforePassZeroBudget", 1u, 0u});
+        auto zeroBudget =
+            device_->createCommandEncoder({"BeforePassZeroBudget", 1u, 0u}).takeValue();
         assert(zeroBudget);
         auto zeroNative = metalRhiNativePayloadFor(*zeroBudget);
         assert(zeroNative);
@@ -384,7 +391,7 @@ public:
             && diagnostic_ == "RHI-METAL-BINDLESS-FAULT-LEASE-CAPACITY");
         assert(!zeroNative->stats()->nativeBlitEncoderCreated);
 
-        auto encoder = device_->createCommandEncoder({"RejectOpenEncoders", 1u, 1u});
+        auto encoder = device_->createCommandEncoder({"RejectOpenEncoders", 1u, 1u}).takeValue();
         assert(encoder);
         auto native = metalRhiNativePayloadFor(*encoder);
         assert(native);
@@ -392,18 +399,20 @@ public:
         assert(compute);
         assert(!native->recordBindlessFaultLatchClearBeforePass(
             snapshot_, ResourceState::CopySrc, diagnostic_));
-        check(compute->end());
+        compute.value()->end().status().requireSuccess();
         auto transfer = encoder->beginTransferPass({"RejectBlit"});
         assert(transfer);
         assert(!native->recordBindlessFaultLatchClearBeforePass(
             snapshot_, ResourceState::CopySrc, diagnostic_));
-        check(transfer->end());
-        auto target = device_->createTexture({"FaultBoundaryAttachment",
-            {1u, 1u, 1u},
-            TextureFormat::Rgba8Unorm,
-            TextureUsage::RenderAttachment,
-            MemoryUsage::GpuOnly,
-            ResourceState::ColorAttachment});
+        transfer.value()->end().status().requireSuccess();
+        auto target = device_
+                          ->createTexture({"FaultBoundaryAttachment",
+                              {1u, 1u, 1u},
+                              TextureFormat::Rgba8Unorm,
+                              TextureUsage::RenderAttachment,
+                              MemoryUsage::GpuOnly,
+                              ResourceState::ColorAttachment})
+                          .takeValue();
         assert(target);
         RenderPassDesc renderDesc;
         RenderPassColorAttachmentDesc color;
@@ -425,7 +434,7 @@ public:
         assert(native->stats()->nativeColorClearValue.r == stats.nativeColorClearValue.r
             && native->stats()->nativeColorClearValue.g == stats.nativeColorClearValue.g
             && native->stats()->nativeColorClearValue.b == stats.nativeColorClearValue.b);
-        check(render->end());
+        render.value()->end().status().requireSuccess();
         auto commands = encoder->finish();
         assert(commands);
         auto lease = BindlessFaultSubmissionLease::acquire(snapshot_, diagnostic_);
@@ -467,12 +476,14 @@ public:
         const auto retained = snapshot_->plan().snapshotBytes + package_->sourceBytes();
         BindlessComputeBindingPool pool(
             *extension_, {1u, retained + 65536u, retained + 65536u, 3u, 65536u});
-        auto target = device_->createTexture({"MixedPreparedRetention",
-            {2u, 2u, 1u},
-            TextureFormat::Rgba8Unorm,
-            TextureUsage::RenderAttachment,
-            MemoryUsage::GpuOnly,
-            ResourceState::ColorAttachment});
+        auto target = device_
+                          ->createTexture({"MixedPreparedRetention",
+                              {2u, 2u, 1u},
+                              TextureFormat::Rgba8Unorm,
+                              TextureUsage::RenderAttachment,
+                              MemoryUsage::GpuOnly,
+                              ResourceState::ColorAttachment})
+                          .takeValue();
         assert(target);
         RenderPassDesc renderDesc;
         renderDesc.colorAttachments.push_back({"MixedPreparedColor",
@@ -493,7 +504,8 @@ public:
                     {1u, 65536u, 65536u, 16u, 65536u},
                     diagnostic_);
                 assert(graphics);
-                auto encoder = device_->createCommandEncoder({"MixedPreparedOwners", 1u, capacity});
+                auto encoder = device_->createCommandEncoder({"MixedPreparedOwners", 1u, capacity})
+                                   .takeValue();
                 assert(encoder);
                 auto native = metalRhiNativePayloadFor(*encoder);
                 assert(native);
@@ -507,18 +519,18 @@ public:
                             == !secondRejected);
                         if (secondRejected)
                             assert(diagnostic_ == "RHI-BINDLESS-PREPARED-GRAPHICS-COMMAND-BUDGET");
-                        check(pass->end());
+                        pass.value()->end().status().requireSuccess();
                     } else {
                         auto pass = encoder->beginComputePass({"MixedPreparedCompute"});
                         assert(pass);
-                        check(pass->setPipeline(*computePipeline));
+                        pass.value()->setPipeline(*computePipeline).status().requireSuccess();
                         assert(
                             native->recordPreparedComputeBinding(
                                 metalRhiPreparedComputePayloadFor(*compute), compute, diagnostic_)
                             == !secondRejected);
                         if (secondRejected)
                             assert(diagnostic_ == "RHI-BINDLESS-PREPARED-COMPUTE-COMMAND-BUDGET");
-                        check(pass->end());
+                        pass.value()->end().status().requireSuccess();
                     }
                 }
                 std::weak_ptr<const BindlessPreparedComputeBinding> observedCompute = compute;
@@ -531,16 +543,18 @@ public:
                 auto commands = encoder->finish();
                 assert(commands);
                 encoder.reset();
-                auto timeline = device_->createTimelineSemaphore(0u);
-                auto fence = device_->createFence();
+                auto timeline = device_->createTimelineSemaphore(0u).takeValue();
+                auto fence = device_->createFence().takeValue();
                 assert(timeline && fence);
-                check(device_->queue().submit(
-                    *commands, timeline.get(), 1u, nullptr, 0u, fence.get()));
-                commands.reset();
+                device_->queue()
+                    .submit(*commands.value(), timeline.get(), 1u, nullptr, 0u, fence.get())
+                    .status()
+                    .requireSuccess();
+                std::move(commands).takeValue().reset();
                 assert(!fence->isSignaled());
                 if (capacity == 2u)
                     assert(!observedCompute.expired() && !observedGraphics.expired());
-                timeline->signal(1u);
+                timeline->signal(1u).requireSuccess();
                 fence->wait();
                 assert(observedCompute.expired() && observedGraphics.expired()
                     && pool.liveBindings() == 0u);
@@ -614,46 +628,50 @@ public:
         assert(tooSmall.liveBindings() == 0u && tooSmall.chargedBytes() == 0u);
         validateRecordingGates(binding, budget);
 
-        auto encoder = device_->createCommandEncoder({"MetalBindlessCompute", 1u, 1u});
+        auto encoder = device_->createCommandEncoder({"MetalBindlessCompute", 1u, 1u}).takeValue();
         assert(encoder);
-        assert(
-            encoder->prepareBindlessGraphicsPass({}, BindlessAccessArray(nullptr, 0u)).diagnostics
+        assert(encoder->prepareBindlessGraphicsPass({}, BindlessAccessArray(nullptr, 0u))
+                   .status()
+                   .diagnosticIdView()
             == "RHI-BINDLESS-GRAPHICS-PASS-SCOPE-UNAVAILABLE");
         auto pass = encoder->beginComputePass({"MetalBindlessCompute"});
         assert(pass);
-        auto* indexed =
-            static_cast<BindlessPassExtension*>(pass->queryInterface(kExtensionBindlessCross));
+        auto* indexed = static_cast<BindlessPassExtension*>(
+            pass.value()->queryInterface(kExtensionBindlessCross));
         assert(indexed);
         BindlessAccessArray declarations(accesses_.data(), accesses_.size());
-        assert(indexed->bindPreparedGraphicsBinding({}, declarations).diagnostics
+        assert(indexed->bindPreparedGraphicsBinding({}, declarations).status().diagnosticIdView()
             == "RHI-BINDLESS-PREPARED-GRAPHICS-UNAVAILABLE");
-        assert(!indexed->bindPreparedComputeBinding(binding, declarations).success);
-        check(pass->setPipeline(*pipeline));
+        assert(!indexed->bindPreparedComputeBinding(binding, declarations).ok());
+        pass.value()->setPipeline(*pipeline).status().requireSuccess();
         const auto bindingAlias =
             std::shared_ptr<const BindlessPreparedComputeBinding>(snapshot_, binding.get());
         const auto nativeBeforeAlias = metalRhiNativePayloadFor(*encoder);
         assert(nativeBeforeAlias);
         const auto aliasCount = nativeBeforeAlias->stats()->nativeArgumentBufferReuseCount;
-        assert(indexed->bindPreparedComputeBinding(bindingAlias, declarations).diagnostics
+        assert(indexed->bindPreparedComputeBinding(bindingAlias, declarations)
+                   .status()
+                   .diagnosticIdView()
             == "RHI-BINDLESS-PREPARED-COMPUTE-PAYLOAD-MISMATCH");
         assert(nativeBeforeAlias->stats()->nativeArgumentBufferReuseCount == aliasCount
             && nativeBeforeAlias->stats()->nativeBindlessFaultOutcomeConsumeCount == 0u);
-        assert(!pass->dispatch(1u, 1u, 1u).success);
+        assert(!pass.value()->dispatch(1u, 1u, 1u).ok());
         BindlessAccessArray empty(nullptr, 0u);
-        assert(!indexed->bindPreparedComputeBinding(binding, empty).success);
+        assert(!indexed->bindPreparedComputeBinding(binding, empty).ok());
         assert(!indexed
                 ->bindSnapshot(snapshot_, snapshot_->plan(), snapshot_->generation(), declarations)
-                .success);
-        check(indexed->bindPreparedComputeBinding(binding, declarations));
+                .ok());
+        indexed->bindPreparedComputeBinding(binding, declarations).status().requireSuccess();
         const std::array<std::uint32_t, 3> groups{1u, 1u, 1u};
         auto indirect = makeBuffer("RejectedIndirectGroups",
             sizeof(groups),
             ResourceUsage::IndirectBuffer,
             ResourceState::ShaderRead,
             groups.data());
-        const auto rejectedIndirect = pass->dispatchIndirect(*indirect, 0u);
-        assert(!rejectedIndirect.success
-            && rejectedIndirect.diagnostics == "RHI-BINDLESS-INDIRECT-DISPATCH-UNSUPPORTED");
+        const auto rejectedIndirect = pass.value()->dispatchIndirect(*indirect, 0u);
+        assert(!rejectedIndirect.ok()
+            && rejectedIndirect.status().diagnosticIdView()
+                == "RHI-BINDLESS-INDIRECT-DISPATCH-UNSUPPORTED");
         auto nativeBinding = metalRhiPreparedComputePayloadFor(*binding);
         auto nativeEncoder = metalRhiNativePayloadFor(*encoder);
         assert(nativeBinding && nativeEncoder);
@@ -671,33 +689,38 @@ public:
             assert(
                 nativeEncoder->recordPreparedComputeBinding(nativeBinding, binding, diagnostic_));
         assert(core::defaultCpuAllocator().stats().allocationCount == allocations);
-        check(pass->dispatch(1u, 1u, 1u));
+        pass.value()->dispatch(1u, 1u, 1u).status().requireSuccess();
         assert(core::defaultCpuAllocator().stats().allocationCount == allocations);
         std::puts("coreAllocationsDuring32RebindsAndDispatch: 0");
-        check(pass->end());
+        pass.value()->end().status().requireSuccess();
         assert(core::defaultCpuAllocator().stats().allocationCount == allocations);
         const auto stats = *nativeEncoder->stats();
         assert(stats.nativeArgumentBufferAllocationCount == 0u
             && stats.nativeArgumentBufferReuseCount >= 3u);
 
-        auto readback = device_->createBuffer({"CounterReadback",
-            8u,
-            ResourceUsage::CopyDst,
-            MemoryUsage::GpuToCpu,
-            ResourceState::CopyDst});
+        auto readback = device_
+                            ->createBuffer({"CounterReadback",
+                                8u,
+                                ResourceUsage::CopyDst,
+                                MemoryUsage::GpuToCpu,
+                                ResourceState::CopyDst})
+                            .takeValue();
         assert(readback);
         for (const auto& counter : counters_)
-            check(
-                encoder->transition(*counter, ResourceState::ShaderWrite, ResourceState::CopySrc));
+            encoder->transition(*counter, ResourceState::ShaderWrite, ResourceState::CopySrc)
+                .status()
+                .requireSuccess();
         auto transfer = encoder->beginTransferPass({"CounterReadback"});
         assert(transfer);
         for (unsigned i = 0u; i < 2u; ++i)
-            check(
-                transfer->copyBufferToBuffer({counters_[i]->id(), readback->id(), 0u, i * 4u, 4u}));
-        check(transfer->end());
+            transfer.value()
+                ->copyBufferToBuffer({counters_[i]->id(), readback->id(), 0u, i * 4u, 4u})
+                .status()
+                .requireSuccess();
+        transfer.value()->end().status().requireSuccess();
         auto commands = encoder->finish();
         assert(commands);
-        auto nativeCommand = metalRhiNativePayloadFor(*commands);
+        auto nativeCommand = metalRhiNativePayloadFor(*commands.value());
         const auto generation = snapshot_->generation();
         assert(nativeCommand->bindlessFaultReport(generation).status
             == BindlessFaultValidationStatus::Pending);
@@ -707,24 +730,27 @@ public:
         denied = {};
         binding.reset();
         pipeline.reset();
-        pass.reset();
+        std::move(pass).takeValue().reset();
         encoder.reset();
         nativeEncoder.reset();
         nativeBinding.reset();
         assert(!observed.expired() && pool->liveBindings() == 1u);
         if (abandon) {
-            commands.reset();
+            std::move(commands).takeValue().reset();
             assert(observed.expired() && observedPayload.expired() && pool->liveBindings() == 0u);
             assert(nativeCommand->bindlessFaultReport(generation).status
                 == BindlessFaultValidationStatus::Abandoned);
             std::puts("abandon: passed");
             return;
         }
-        auto timeline = device_->createTimelineSemaphore(0u);
-        auto fence = device_->createFence();
+        auto timeline = device_->createTimelineSemaphore(0u).takeValue();
+        auto fence = device_->createFence().takeValue();
         assert(timeline && fence);
-        check(device_->queue().submit(*commands, timeline.get(), 1u, nullptr, 0u, fence.get()));
-        commands.reset();
+        device_->queue()
+            .submit(*commands.value(), timeline.get(), 1u, nullptr, 0u, fence.get())
+            .status()
+            .requireSuccess();
+        std::move(commands).takeValue().reset();
         assert(!fence->isSignaled() && !observed.expired() && pool->liveBindings() == 1u);
         assert(nativeCommand->bindlessFaultReport(generation).status
             == BindlessFaultValidationStatus::Pending);
@@ -733,7 +759,7 @@ public:
         snapshots_.reset();
         authorization_.reset();
         package_.reset();
-        timeline->signal(1u);
+        timeline->signal(1u).requireSuccess();
         fence->wait();
         assert(observed.expired() && observedPayload.expired());
         const auto report = nativeCommand->bindlessFaultReport(generation);
@@ -776,7 +802,7 @@ private:
         const BindlessComputeBindingBudget& budget)
     {
         BindlessAccessArray declarations(accesses_.data(), accesses_.size());
-        auto foreign = createMetalRhiDevice(deviceDesc());
+        auto foreign = createMetalRhiDevice(deviceDesc()).takeValue();
         assert(foreign);
         auto* foreignExtension =
             static_cast<BindlessCrossExtension*>(foreign->queryInterface(kExtensionBindlessCross));
@@ -788,40 +814,46 @@ private:
         assert(!foreignPool.prepare(binding->owners()->desc(), diagnostic_)
             && diagnostic_ == "RHI-BINDLESS-PREPARED-COMPUTE-AUTHORIZATION-INVALID");
         assert(foreignPool.liveBindings() == 0u && foreignPool.chargedBytes() == 0u);
-        auto foreignEncoder = foreign->createCommandEncoder({"ForeignCompute", 1u, 1u});
+        auto foreignEncoder = foreign->createCommandEncoder({"ForeignCompute", 1u, 1u}).takeValue();
         assert(foreignEncoder);
         auto foreignPass = foreignEncoder->beginComputePass({"ForeignCompute"});
-        assert(
-            foreignPass && !foreignPass->setPipeline(*binding->owners()->desc().pipeline).success);
-        check(foreignPass->end());
+        assert(foreignPass
+            && !foreignPass.value()->setPipeline(*binding->owners()->desc().pipeline).ok());
+        foreignPass.value()->end().status().requireSuccess();
 
         auto otherPipeline =
             extension_->createComputePipeline(authorization_, "cleanMain", diagnostic_);
         assert(otherPipeline);
         for (unsigned mode = 0u; mode < 3u; ++mode) {
-            auto encoder = device_->createCommandEncoder(
-                {"ComputeNegativeGate", mode == 2u ? 0u : 1u, mode == 1u ? 0u : 1u});
+            auto encoder =
+                device_
+                    ->createCommandEncoder(
+                        {"ComputeNegativeGate", mode == 2u ? 0u : 1u, mode == 1u ? 0u : 1u})
+                    .takeValue();
             assert(encoder);
             auto pass = encoder->beginComputePass({"ComputeNegativeGate"});
             assert(pass);
-            auto* indexed =
-                static_cast<BindlessPassExtension*>(pass->queryInterface(kExtensionBindlessCross));
+            auto* indexed = static_cast<BindlessPassExtension*>(
+                pass.value()->queryInterface(kExtensionBindlessCross));
             if (mode != 0u) {
                 assert(!indexed);
-                assert(!pass->setPipeline(*binding->owners()->desc().pipeline).success);
+                assert(!pass.value()->setPipeline(*binding->owners()->desc().pipeline).ok());
             } else {
                 assert(indexed);
-                check(pass->setPipeline(*otherPipeline));
-                assert(!indexed->bindPreparedComputeBinding(binding, declarations).success);
-                check(pass->setPipeline(*binding->owners()->desc().pipeline));
+                pass.value()->setPipeline(*otherPipeline).status().requireSuccess();
+                assert(!indexed->bindPreparedComputeBinding(binding, declarations).ok());
+                pass.value()
+                    ->setPipeline(*binding->owners()->desc().pipeline)
+                    .status()
+                    .requireSuccess();
                 auto forged = core::makeShared<ForgedComputeBinding>(*binding);
-                assert(!indexed->bindPreparedComputeBinding(forged, declarations).success);
-                assert(!pass->dispatch(1u, 1u, 1u).success);
+                assert(!indexed->bindPreparedComputeBinding(forged, declarations).ok());
+                assert(!pass.value()->dispatch(1u, 1u, 1u).ok());
             }
             const auto stats = *metalRhiNativePayloadFor(*encoder)->stats();
             assert(stats.nativeArgumentBufferReuseCount == 0u
                 && stats.nativeArgumentBufferAllocationCount == 0u);
-            check(pass->end());
+            pass.value()->end().status().requireSuccess();
         }
         std::puts("negativeOwnershipAndRecordingGates: passed");
     }
@@ -832,9 +864,10 @@ private:
         ResourceState state,
         const void* data)
     {
-        auto buffer = device_->createBuffer({label, bytes, usage, MemoryUsage::CpuToGpu, state});
+        auto buffer =
+            device_->createBuffer({label, bytes, usage, MemoryUsage::CpuToGpu, state}).takeValue();
         assert(buffer);
-        check(device_->writeBuffer(*buffer, data, bytes));
+        device_->writeBuffer(*buffer, data, bytes).requireSuccess();
         return buffer;
     }
 

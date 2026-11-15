@@ -4,6 +4,7 @@
 #include "renderer/render_graph/frame_graph_executor.h"
 #include "renderer/render_graph/render_graph.h"
 #include "rhi/backends/null/null_backend.h"
+#include "rhi/frontend/resource/resource_device_validation.h"
 #include "tests/fixtures/cpu_quota_factory_fixture.h"
 
 #ifdef ARP_TEST_VULKAN
@@ -51,9 +52,10 @@ template <class F> void rejects(F&& operation, const char* diagnostic)
 
 void prepare(rhi::GpuDevice& device)
 {
-    assert(!device.prepareOriginalDeviceLifetime({1u, true, 1u, 2u, cpuBytes}, quota()));
-    assert(!device.prepareOriginalResourceRegistration(
-        {1u, true, 8u, 8u, 0u, 19u, cpuBytes}, quota()));
+    assert(device.prepareOriginalDeviceLifetime({1u, true, 1u, 2u, cpuBytes}, quota()).ok());
+    assert(
+        device.prepareOriginalResourceRegistration({1u, true, 8u, 8u, 0u, 19u, cpuBytes}, quota())
+            .ok());
 }
 
 auto allocationBudget()
@@ -111,7 +113,7 @@ struct Fixture {
         rhi::semantics::FrameGraphPoolAllocationBudget allocation = allocationBudget())
         : pool(core::makeShared<Pool>(device))
     {
-        assert(!pool->prepareAllocationAccounting(allocation, accounting));
+        assert(pool->prepareAllocationAccounting(allocation, accounting).ok());
         assert(!pool->prepareRetirementMetadata({1u, true, 2u, cpuBytes}, quota()));
         assert(!pool->prepareRetirementFrameStorage(
             {1u, true, 2u, textures, 4u, 0u, references, cpuBytes}, persistent));
@@ -191,8 +193,8 @@ void lifetime(rhi::GpuDevice& device)
         auto buffer = graph.createTransientBuffer(bufferDesc());
         auto* image = &graph.texture(texture);
         auto* data = &graph.buffer(buffer);
-        assert(!f.pool->validateAllocationAccounting(*image));
-        assert(!f.pool->validateAllocationAccounting(*data));
+        assert(f.pool->validateAllocationAccounting(*image).ok());
+        assert(f.pool->validateAllocationAccounting(*data).ok());
         assert(!graph.prepareCompiledRetirementSource(sourceBudget(), quota()));
         auto before = f.pool->allocationAccountingReport();
         assert(before.partitions.inUse.textureCount == 1u
@@ -309,17 +311,19 @@ void failures()
         "RG-OWNED-RESOURCES-MATERIALIZATION-UNAVAILABLE");
     rejects(
         [&] {
-            graph.importTexture(device->createTexture(textureDesc()));
+            graph.importTexture(device->createTexture(textureDesc()).takeValue());
         },
         "RG-OWNED-RESOURCES-IMPORT-UNAVAILABLE");
     rejects(
         [&] {
-            graph.importTextureRef(core::shareUnique(device->createTexture(textureDesc())));
+            graph.importTextureRef(
+                core::shareUnique(device->createTexture(textureDesc()).takeValue()));
         },
         "RG-OWNED-RESOURCES-IMPORT-UNAVAILABLE");
     rejects(
         [&] {
-            graph.importBufferRef(core::shareUnique(device->createBuffer(bufferDesc())));
+            graph.importBufferRef(
+                core::shareUnique(device->createBuffer(bufferDesc()).takeValue()));
         },
         "RG-OWNED-RESOURCES-IMPORT-UNAVAILABLE");
     rejects(
@@ -345,7 +349,7 @@ void failures()
     auto wrong = sourceBudget();
     wrong.ownedResources = {};
     expect(graph.prepareCompiledRetirementSource(wrong, quota()), "RG-OWNED-RESOURCES-SOURCE");
-    expect(f.pool->prepareAllocationAccounting(allocationBudget(), quota()),
+    expect(f.pool->prepareAllocationAccounting(allocationBudget(), quota()).diagnosticId(),
         "RG-POOL-ALLOCATION-GRAPH-ACTIVE");
     rejects(
         [&] {
@@ -456,8 +460,8 @@ void mixedLifetime(rhi::GpuDevice& device)
                 graph.importSwapchainTexture(nullptr, {});
             },
             "RG-OWNED-RESOURCES-IMPORT-UNAVAILABLE");
-        auto sharedTexture = core::shareUnique(device.createTexture(textureDesc()));
-        auto sharedBuffer = core::shareUnique(device.createBuffer(bufferDesc()));
+        auto sharedTexture = core::shareUnique(device.createTexture(textureDesc()).takeValue());
+        auto sharedBuffer = core::shareUnique(device.createBuffer(bufferDesc()).takeValue());
         importedTexture = sharedTexture;
         importedBuffer = sharedBuffer;
         auto ti = graph.importTextureRef(sharedTexture);
@@ -567,15 +571,16 @@ void mixedLifetime(rhi::GpuDevice& device)
         {
             Graph graph(device, imports.pool);
             assert(!graph.prepareCompiledRetirementSource(sourceBudget(true), quota()));
-            graph.importBufferRef(core::shareUnique(device.createBuffer(bufferDesc())));
+            graph.importBufferRef(core::shareUnique(device.createBuffer(bufferDesc()).takeValue()));
             result = graph.compile();
         }
         assert(!imports.pool->allocationAccountingReport().buffers);
-        expect(imports.pool->prepareAllocationAccounting(mixedAllocationBudget(), quota()),
+        expect(imports.pool->prepareAllocationAccounting(mixedAllocationBudget(), quota())
+                   .diagnosticId(),
             "RG-POOL-ALLOCATION-BUSY");
         result = {};
         assert(!imports.pool->allocationAccountingReport().partitions.inUse.referenceCount);
-        assert(!imports.pool->prepareAllocationAccounting(mixedAllocationBudget(), quota()));
+        assert(imports.pool->prepareAllocationAccounting(mixedAllocationBudget(), quota()).ok());
     }
     // Genuine imports retain their original pool receipts; this bundle charges
     // only its reference entries, never a second copy of their allocation bytes.
@@ -629,17 +634,19 @@ void mixedRejection(rhi::GpuDevice& device, rhi::GpuDevice& foreign, bool materi
         if (materialization)
             graph.createTransientTexture(textureDesc());
         auto* original = &graph.texture(t);
-        auto texture = core::shareUnique(device.createTexture(textureDesc()));
-        auto buffer = core::shareUnique(device.createBuffer(bufferDesc()));
+        auto texture = core::shareUnique(device.createTexture(textureDesc()).takeValue());
+        auto buffer = core::shareUnique(device.createBuffer(bufferDesc()).takeValue());
         auto unrelated = core::makeShared<unsigned>(0u);
         if (failure == 0u || failure == 2u)
             graph.importTextureRef(std::shared_ptr<rhi::GpuTexture>(unrelated, texture.get()));
         else if (failure == 1u || failure == 3u)
             graph.importBufferRef(std::shared_ptr<rhi::GpuBuffer>(unrelated, buffer.get()));
         else if (failure == 4u)
-            graph.importTextureRef(core::shareUnique(foreign.createTexture(textureDesc())));
+            graph.importTextureRef(
+                core::shareUnique(foreign.createTexture(textureDesc()).takeValue()));
         else if (failure == 5u)
-            graph.importBufferRef(core::shareUnique(foreign.createBuffer(bufferDesc())));
+            graph.importBufferRef(
+                core::shareUnique(foreign.createBuffer(bufferDesc()).takeValue()));
         else if (failure == 12u)
             graph.importTextureRef(
                 std::shared_ptr<rhi::GpuTexture>(std::shared_ptr<void>{}, texture.get()));
@@ -650,9 +657,10 @@ void mixedRejection(rhi::GpuDevice& device, rhi::GpuDevice& foreign, bool materi
             auto unregistered = rhi::createNullDevice();
             if (failure == 14u)
                 graph.importTextureRef(
-                    core::shareUnique(unregistered->createTexture(textureDesc())));
+                    core::shareUnique(unregistered->createTexture(textureDesc()).takeValue()));
             else
-                graph.importBufferRef(core::shareUnique(unregistered->createBuffer(bufferDesc())));
+                graph.importBufferRef(
+                    core::shareUnique(unregistered->createBuffer(bufferDesc()).takeValue()));
         } else {
             graph.importTextureRef(texture);
             graph.importBufferRef(buffer);
@@ -706,8 +714,8 @@ void mixedRollback()
     auto device = rhi::createNullDevice();
     prepare(*device);
     Fixture f(*device, 4u, 2u, mixedAllocationBudget());
-    auto texture = core::shareUnique(device->createTexture(textureDesc()));
-    auto buffer = core::shareUnique(device->createBuffer(bufferDesc()));
+    auto texture = core::shareUnique(device->createTexture(textureDesc()).takeValue());
+    auto buffer = core::shareUnique(device->createBuffer(bufferDesc()).takeValue());
     auto source = quota();
     const auto author = [&](Graph& graph) {
         assert(!graph.prepareCompiledRetirementSource(sourceBudget(true), source));
@@ -787,7 +795,7 @@ void materializationLifetime(rhi::GpuDevice& device)
         const auto ordinary = graph.createTexture(textureDesc());
         auto* original = &graph.texture(ordinary);
         graph.createBuffer(bufferDesc());
-        graph.importTextureRef(core::shareUnique(device.createTexture(textureDesc())));
+        graph.importTextureRef(core::shareUnique(device.createTexture(textureDesc()).takeValue()));
         auto first = graph.createTransientTexture(deferredDesc());
         auto second = graph.createTransientTexture(deferredDesc());
         unsigned executions = 0u;
@@ -814,8 +822,8 @@ void materializationLifetime(rhi::GpuDevice& device)
         assert(&graph.texture(ordinary) == original && executions == 0u);
         assert(graph.texture(first).state() == rhi::ResourceState::Undefined);
         assert(graph.texture(first).desc().memory == rhi::MemoryUsage::Transient);
-        assert(!f.pool->validateAllocationAccounting(graph.texture(first)));
-        assert(!f.pool->validateAllocationAccounting(graph.texture(second)));
+        assert(f.pool->validateAllocationAccounting(graph.texture(first)).ok());
+        assert(f.pool->validateAllocationAccounting(graph.texture(second)).ok());
         assert(f.pool->report().missCount == misses + 2u);
         auto live = f.pool->allocationAccountingReport().partitions;
         assert(live.inUse.textureCount == 3u && live.inUse.logicalTextureBytes == 48u);
@@ -864,7 +872,7 @@ void materializationFailures(rhi::GpuDevice& device)
     assert(!graph.prepareCompiledRetirementSource(materializationBudget(), quota()));
     auto ordinary = graph.createTexture(textureDesc());
     auto* original = &graph.texture(ordinary);
-    auto imported = core::shareUnique(device.createTexture(textureDesc()));
+    auto imported = core::shareUnique(device.createTexture(textureDesc()).takeValue());
     graph.importTextureRef(imported);
     graph.createTransientTexture(deferredDesc());
     graph.createTransientTexture(deferredDesc());
@@ -1054,8 +1062,10 @@ void mixedNativeOwners()
         assert(!graph.prepareCompiledRetirementSource(sourceBudget(true), quota()));
         auto t = graph.createTexture(textureDesc());
         auto b = graph.createBuffer(bufferDesc());
-        auto ti = graph.importTextureRef(core::shareUnique(device->createTexture(textureDesc())));
-        auto bi = graph.importBufferRef(core::shareUnique(device->createBuffer(bufferDesc())));
+        auto ti = graph.importTextureRef(
+            core::shareUnique(device->createTexture(textureDesc()).takeValue()));
+        auto bi = graph.importBufferRef(
+            core::shareUnique(device->createBuffer(bufferDesc()).takeValue()));
         payloads = {rhi_vulkan::vulkanRhiNativePayload(graph.texture(t)),
             rhi_vulkan::vulkanRhiNativePayload(graph.buffer(b)),
             rhi_vulkan::vulkanRhiNativePayload(graph.texture(ti)),

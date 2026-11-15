@@ -1,7 +1,7 @@
 #pragma once
 #include "rhi/backends/webgpu/webgpu_owned_texture_readback_recording_preparation.h"
-#include "rhi/frontend/transfer_readback_borrowed_retirement.h"
-#include "rhi/frontend/transfer_readback_owned_preparation.h"
+#include "rhi/frontend/transfer/transfer_readback_borrowed_retirement.h"
+#include "rhi/frontend/transfer/transfer_readback_owned_preparation.h"
 #include "texture_readback_cold_budget_fixture.h"
 #include "texture_readback_owned_snapshot_fixture.h"
 #include "webgpu_original_texture_readback_source_fixture.h"

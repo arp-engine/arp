@@ -1,9 +1,11 @@
 #include "renderer/terrain_vegetation_gpu_publication.h"
 #include "rhi/backends/null/null_backend.h"
+#include "rhi/frontend/memory/memory_shutdown_drain.h"
 #include "tests/fixtures/capability_override_device.h"
 #include "tests/fixtures/terrain_vegetation_delayed_queue.h"
 #include "tests/fixtures/terrain_vegetation_gpu_upload.h"
 
+#include <chrono>
 #include <cstdio>
 
 namespace {
@@ -114,9 +116,19 @@ void publicationContracts(rhi::GpuDevice& device)
     Publication owner(proxy, desc);
     auto source = tests::terrainVegetationDrawSourceFixture();
     auto copy = core::makeShared<renderer::TerrainVegetationSnapshot>(*source);
+    proxy.failObjectCreation("TerrainVegetation.WorldUpload");
+    const auto refused = owner.stage(source);
+    assert(
+        refused.status == Status::Failed && refused.diagnostics == "VEGETATION-GPU-BUFFER-CREATE");
+    assert(refused.cause.diagnosticIdView() == "TEST-OBJECT-CREATE-FAILED");
+    assert(!owner.snapshot() && !owner.preparedSource() && !queue.pending);
+    assert(!desc.liveGenerations->used() && !desc.liveInstances->used());
+    assert(proxy.objectCreationsAfterFailure() == 0u);
+    proxy.failObjectCreation({});
+    const auto beforePrepare = proxy.bufferCreateAttempts();
     assert(owner.stage(source).status == Status::Pending && !owner.snapshot());
     assert(owner.stage(copy).status == Status::Pending);
-    assert(proxy.bufferCreateAttempts() == 6u);
+    assert(proxy.bufferCreateAttempts() - beforePrepare == 6u);
     auto next = core::makeShared<renderer::TerrainVegetationSnapshot>(*source);
     ++next->terrainResourceGeneration;
     next->tiles.back().instances[0].position.x += 13.0f;
@@ -174,12 +186,28 @@ void rejectionContracts(rhi::GpuDevice& device)
         tests::CapabilityOverrideDevice proxy(device, nullptr);
         proxy.overrideQueue(&queue);
         Publication owner(proxy, desc);
-        assert(owner.stage(source).status == Status::Failed && !owner.snapshot());
+        const auto refused = owner.stage(source);
+        assert(refused.status == Status::Failed && !owner.snapshot());
+        if (mode == 0u)
+            assert(refused.cause.diagnosticIdView() == "FIXTURE-REJECTED");
+        if (mode == 1u)
+            assert(refused.cause.diagnosticIdView() == "FIXTURE-ACCEPTED-ERROR");
         if (mode == 1 || mode == 2) {
             assert(desc.liveInstances->used() == 4u);
             assert(owner.stage(source).status == Status::Failed);
             assert(!owner.drainAndClear({}).success);
             queue.complete();
+            if (mode == 2u) {
+                // Only the actual Null device drain can close unknown-submit
+                // custody; no returned completion exists after the throw.
+                proxy.overrideShutdownDrain(&device,
+                    [](void* context, const rhi::semantics::ShutdownDrainRequest& request) {
+                        return static_cast<rhi::GpuDevice*>(context)->drainForShutdown(request);
+                    });
+                const rhi::semantics::ShutdownDrainRequest drain{
+                    1u, std::chrono::steady_clock::now() + std::chrono::seconds(1)};
+                assert(owner.drainAndClear(drain).success);
+            }
         } else {
             assert(!desc.liveInstances->used());
         }

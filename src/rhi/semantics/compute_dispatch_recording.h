@@ -1,8 +1,30 @@
 #pragma once
 
-#include "rhi/gpu_commands.h"
+#include "rhi/gpu_common.h"
+#include "rhi/gpu_resource_types.h"
 
 namespace arp::rhi::semantics {
+
+// Inclusive, device-published group ceilings. This checks dispatch arguments,
+// not immutable shader local size, pipeline authority or an execution profile.
+inline constexpr const char* computeDispatchGroupCountDiagnostic(
+    Extent3D groups, Extent3D limits) noexcept
+{
+    if (!groups.width || !groups.height || !groups.depth)
+        return "RHI-COMPUTE-DISPATCH-GROUPS";
+    if (!limits.width || !limits.height || !limits.depth)
+        return "RHI-COMPUTE-DISPATCH-LIMIT-UNAVAILABLE";
+    return groups.width <= limits.width && groups.height <= limits.height
+            && groups.depth <= limits.depth
+        ? nullptr
+        : "RHI-COMPUTE-DISPATCH-LIMIT";
+}
+
+// A raw public args-buffer range supplies no immutable argument content or
+// approved versioned GPU-producer proof. It cannot establish queried dispatch
+// ceilings. Independently admitted typed executors retain their own contract.
+inline constexpr const char* kIndirectDispatchContentUnproven =
+    "RHI-INDIRECT-DISPATCH-CONTENT-UNPROVEN";
 
 // Finite device-issued coverage is an independent Recording3 subdomain.
 // Eligibility to inspect the proof grants no recording or submit payload.

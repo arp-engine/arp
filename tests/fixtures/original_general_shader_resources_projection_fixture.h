@@ -1,4 +1,5 @@
 #pragma once
+
 #include "core/math/half_float.h"
 #include "original_accepted_compute_pipeline_factory_fixture.h"
 #include "original_completed_sampled_input_fixture.h"
@@ -34,6 +35,11 @@
 #include "rhi/backends/webgpu/webgpu_original_typed_callback_custody.h"
 #include "rhi/backends/webgpu/webgpu_original_typed_dependency_decision.h"
 #include "rhi/backends/webgpu/webgpu_original_typed_issuer_preparation.h"
+#include "rhi/frontend/descriptor/descriptor_buffer_write_validation.h"
+#include "rhi/frontend/descriptor/descriptor_state_copy.h"
+#include "rhi/frontend/pipeline/pipeline_creation_authority.h"
+#include "rhi/frontend/pipeline/pipeline_single_entry_input.h"
+#include "rhi/frontend/resource/resource_device_validation.h"
 #include "webgpu_async_wait_fixture.h"
 #include "webgpu_canonical_texture_upload_source_fixture.h"
 
@@ -97,14 +103,14 @@ class OriginalGeneralShaderResourcesProjectionFixture final {
             d.initialState = renderAttachment ? rhi::ResourceState::ColorAttachment
                 : storage                     ? rhi::ResourceState::ShaderWrite
                                               : rhi::ResourceState::ShaderRead;
-            object = device.createTexture(d);
+            object = device.createTexture(d).takeValue();
             assert(object);
             rhi::TextureViewDesc v;
             v.format = d.format;
             v.usage = renderAttachment ? rhi::TextureUsage::RenderAttachment
                 : storage              ? rhi::TextureUsage::Storage
                                        : rhi::TextureUsage::Sampled;
-            view = device.createTextureView(*object, v);
+            view = device.createTextureView(*object, v).takeValue();
             assert(view);
         }
         const char* id = nullptr;
@@ -256,7 +262,8 @@ class OriginalGeneralShaderResourcesProjectionFixture final {
                 desc.format = parent->originalObject()->desc().format;
                 desc.usage = rhi::TextureUsage::Sampled;
                 desc.mipLevelCount = 2u;
-                sampledView = c.device->createTextureView(*parent->originalObject(), desc);
+                sampledView =
+                    c.device->createTextureView(*parent->originalObject(), desc).takeValue();
                 assert(sampledView);
             }
             auto sampledLease = rhi::OriginalCommandTextureViewLease::prepareOriginal(
@@ -335,11 +342,11 @@ class OriginalGeneralShaderResourcesProjectionFixture final {
                 d.usage = Upload::expectedUsage(initialize);
                 d.memory = rhi::MemoryUsage::CpuToGpu;
                 d.initialState = Upload::expectedState(initialize);
-                object = c.device->createBuffer(d);
+                object = c.device->createBuffer(d).takeValue();
                 assert(object);
             }
-            auto initializationLoss = c.device->observeOriginalDeviceNativeLoss(id);
-            require(id);
+            auto initializationLoss = c.device->observeOriginalDeviceNativeLoss();
+            initializationLoss.status().requireSuccess();
             assert(initializationLoss);
             const std::array uploadQuotas{initializationQuotas[0],
                 initializationQuotas[1],
@@ -348,7 +355,7 @@ class OriginalGeneralShaderResourcesProjectionFixture final {
                 initializationQuotas[2]};
             auto initialized = Initialized::prepareOriginal(*c.device,
                 object,
-                *initializationLoss,
+                initializationLoss.value(),
                 initialBytes.data(),
                 initialBytes.size(),
                 1u,
@@ -387,7 +394,7 @@ class OriginalGeneralShaderResourcesProjectionFixture final {
             core::UniquePtr<rhi::GpuSampler> samplerObject;
             {
                 core::CpuMemoryQuotaScope scope(resource);
-                samplerObject = c.device->createSampler({});
+                samplerObject = c.device->createSampler({}).takeValue();
                 assert(samplerObject);
             }
             auto sampler = rhi::OriginalCommandSamplerLease::prepareOriginal(
@@ -396,7 +403,8 @@ class OriginalGeneralShaderResourcesProjectionFixture final {
             assert(sampler);
             std::array<Sources::Source, 6u> prefix{
                 {uniform, storage[0], storage[1], sampled[0], sampled[1], sampler}};
-            auto pipeline = rhi::OriginalRegisteredPipeline::shareAcceptedOriginal(c.publish(), id);
+            auto pipeline =
+                rhi::OriginalRegisteredPipeline::shareAcceptedOriginal(c.publish()).takeValue();
             require(id);
             assert(pipeline);
             auto adapter = A::prepareOriginal(pipeline,
@@ -493,11 +501,11 @@ class OriginalGeneralShaderResourcesProjectionFixture final {
                 rhi::DescriptorArenaDesc d;
                 d.maxSets = 1u;
                 d.maxDescriptors = 4u;
-                arena = core::shareUnique(c.device->createOriginalDescriptorArena(d));
+                arena = core::shareUnique(c.device->createOriginalDescriptorArena(d).takeValue());
                 assert(arena);
                 rhi::DescriptorSetDesc sd;
                 sd.layout = rhi::DescriptorStateCopy::copy(c.layout->desc().descriptorLayouts[0]);
-                set = c.device->allocateOriginalDescriptorSet(arena, sd);
+                set = c.device->allocateOriginalDescriptorSet(arena, sd).takeValue();
                 assert(set);
             }
             std::array<rhi::OriginalCommandDescriptorSetElement, 4u> elements;
@@ -852,8 +860,8 @@ class OriginalGeneralShaderResourcesProjectionFixture final {
                 assert(captured);
                 if (finiteClosure) {
                     using Closure = rhi_webgpu::WebGpuCanonicalNativeClosure;
-                    const auto loss = c.device->observeOriginalDeviceNativeLoss(id);
-                    require(id);
+                    const auto loss = c.device->observeOriginalDeviceNativeLoss();
+                    loss.status().requireSuccess();
                     assert(loss);
                     const Closure::ShaderTextureContentInput textureInput{4u,
                         uploadRoot,
@@ -891,7 +899,7 @@ class OriginalGeneralShaderResourcesProjectionFixture final {
                     auto closure = OriginalGeneralFiniteNativeClosureFixture::verifyActual(root,
                         program,
                         *c.device,
-                        *loss,
+                        loss.value(),
                         initialized,
                         textureInput,
                         retainedBytes,
@@ -938,7 +946,7 @@ class OriginalGeneralShaderResourcesProjectionFixture final {
                                     program,
                                     *c.device,
                                     closureBudget,
-                                    *loss,
+                                    loss.value(),
                                     id,
                                     initializedInputs.data(),
                                     initializedInputs.size(),
@@ -1615,8 +1623,8 @@ class OriginalGeneralShaderResourcesProjectionFixture final {
                         && root->plannedContentUploadCount() == 0u
                         && root->retainedOwnerCount() <= authored.maxGraphOwners
                         && !completedTexture->diagnostic());
-                    auto loss = c.device->observeOriginalDeviceNativeLoss(id);
-                    require(id);
+                    auto loss = c.device->observeOriginalDeviceNativeLoss();
+                    loss.status().requireSuccess();
                     assert(loss);
                     // Independent cold native custody bound: existing root, closure,
                     // loss subscription, Stream and the original per-entry slots.
@@ -1675,7 +1683,7 @@ class OriginalGeneralShaderResourcesProjectionFixture final {
                             program,
                             *c.device,
                             b,
-                            *loss,
+                            loss.value(),
                             id,
                             contents.data(),
                             contents.size(),
@@ -1739,7 +1747,7 @@ class OriginalGeneralShaderResourcesProjectionFixture final {
                     assert(!make(custody) && id);
                     textureContents[0].uploadRoot = uploadRoot;
                     assert(!Closure::prepareOriginalGeneralResourcesLossBound(
-                               root, program, *c.device, custody, *loss, id)
+                               root, program, *c.device, custody, loss.value(), id)
                         && id);
                     contents[0].sourceIndex = 1u;
                     assert(!make(custody) && id);
@@ -1755,7 +1763,7 @@ class OriginalGeneralShaderResourcesProjectionFixture final {
                     wrong.generalShaderResourcesVersion = 0u;
                     wrong.generalShaderResourcesOptIn = false;
                     assert(!Closure::prepareOriginalTypedLossBound(
-                               root, program, *c.device, wrong, *loss, id)
+                               root, program, *c.device, wrong, loss.value(), id)
                         && id);
                     auto closure = make(custody);
                     require(id);
@@ -3154,7 +3162,7 @@ public:
         bool graphicsNativeIssuer = false,
         bool graphicsNativeRecording = false)
     {
-        using Pipeline = std::remove_reference_t<decltype(*c.publish())>;
+        using Pipeline = std::remove_reference_t<decltype(*c.publish().takeValue())>;
         constexpr bool graphics = std::is_same_v<Pipeline, rhi::RenderPipeline>;
         static_assert(graphics || std::is_same_v<Pipeline, rhi::ComputePipeline>);
         assert(!renderProjection || (graphics && sourceMode && !contentMode));
@@ -3357,9 +3365,9 @@ public:
                 desc.memory =
                     initializedBuffer ? rhi::MemoryUsage::CpuToGpu : rhi::MemoryUsage::GpuOnly;
                 desc.initialState = rhi::ResourceState::ShaderRead;
-                object = c.device->createBuffer(desc);
+                object = c.device->createBuffer(desc).takeValue();
                 assert(object);
-                samplerObject = c.device->createSampler({});
+                samplerObject = c.device->createSampler({}).takeValue();
                 assert(samplerObject);
             }
             std::shared_ptr<const rhi::OriginalCommandBufferLease> uniform;
@@ -3370,12 +3378,12 @@ public:
                         delete Module.arpFiniteContentCreate;
                     // clang-format on
                 });
-                const auto loss = c.device->observeOriginalDeviceNativeLoss(id);
-                require(id);
+                const auto loss = c.device->observeOriginalDeviceNativeLoss();
+                loss.status().requireSuccess();
                 assert(loss);
                 initialized = Initialized::prepareOriginal(*c.device,
                     object,
-                    *loss,
+                    loss.value(),
                     initialBytes.data(),
                     initialBytes.size(),
                     1u,
@@ -3494,7 +3502,8 @@ public:
             auto sources = Sources::prepareOriginal(prefix.data(), prefixCount, budget, source, id);
             require(id);
             assert(sources);
-            auto pipeline = rhi::OriginalRegisteredPipeline::shareAcceptedOriginal(c.publish(), id);
+            auto pipeline =
+                rhi::OriginalRegisteredPipeline::shareAcceptedOriginal(c.publish()).takeValue();
             require(id);
             assert(pipeline);
             std::shared_ptr<const PipelineSource> adapter;
@@ -3569,11 +3578,12 @@ public:
                 rhi::DescriptorArenaDesc desc;
                 desc.maxSets = 1u;
                 desc.maxDescriptors = 4u;
-                arena = core::shareUnique(c.device->createOriginalDescriptorArena(desc));
+                arena =
+                    core::shareUnique(c.device->createOriginalDescriptorArena(desc).takeValue());
                 assert(arena);
                 rhi::DescriptorSetDesc sd;
                 sd.layout = rhi::DescriptorStateCopy::copy(c.layout->desc().descriptorLayouts[0]);
-                set = c.device->allocateOriginalDescriptorSet(arena, sd);
+                set = c.device->allocateOriginalDescriptorSet(arena, sd).takeValue();
                 assert(set);
             }
             std::array<rhi::OriginalCommandDescriptorSetElement, 4u> elements;
@@ -3824,8 +3834,8 @@ public:
                                     return;
                                 if (graphicsNativeCold && coldCandidateDone)
                                     return;
-                                const auto loss = c.device->observeOriginalDeviceNativeLoss(id);
-                                require(id);
+                                const auto loss = c.device->observeOriginalDeviceNativeLoss();
+                                loss.status().requireSuccess();
                                 assert(loss);
                                 const auto textureInput =
                                     graphicsContentSources->completedShaderInput();
@@ -3859,7 +3869,7 @@ public:
                                     OriginalGeneralFiniteNativeClosureFixture::verifyActual(root,
                                         stream,
                                         *c.device,
-                                        *loss,
+                                        loss.value(),
                                         initialized,
                                         textureInput,
                                         retainedBytes,
@@ -3955,7 +3965,7 @@ public:
                                                 verifyActual(root,
                                                     stream,
                                                     *c.device,
-                                                    *loss,
+                                                    loss.value(),
                                                     initialized,
                                                     textureInput,
                                                     retainedBytes,
@@ -4785,7 +4795,7 @@ public:
                         rhi::DescriptorSetDesc sd;
                         sd.layout =
                             rhi::DescriptorStateCopy::copy(c.layout->desc().descriptorLayouts[0]);
-                        set = c.device->allocateOriginalDescriptorSet(arena, sd);
+                        set = c.device->allocateOriginalDescriptorSet(arena, sd).takeValue();
                         assert(set);
                     }
                 }

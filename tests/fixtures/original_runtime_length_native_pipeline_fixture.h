@@ -2,6 +2,8 @@
 #include "original_accepted_compute_pipeline_factory_fixture.h"
 #include "original_accepted_graphics_pipeline_factory_fixture.h"
 #include "original_runtime_length_pipeline_input_fixture.h"
+#include "rhi/frontend/pipeline/pipeline_graphics_input.h"
+#include "rhi/frontend/pipeline/pipeline_state_copy.h"
 #include "webgpu_ordinary_pipeline_fixture.h"
 
 namespace arp::test {
@@ -41,12 +43,12 @@ class OriginalRuntimeLengthNativePipelineFixture final {
         assert(c.receipt->scopesObserved() && c.receipt->sourceDiagnostic().empty());
         assert(core::SharedOwnerProjection::sameOwner(c.receipt->originalInput(), input));
         assert(c.receipt->definition().shaderPackage == &input->package());
-        auto pipeline = c.publish();
-        if (!pipeline)
-            std::fprintf(stderr,
-                "runtime-length accepted wrapper: %s\n",
-                c.device->lastOriginalResourceRegistrationDiagnostic().data());
-        assert(pipeline);
+        auto result = c.publish();
+        if (!result)
+            std::fprintf(
+                stderr, "runtime-length accepted wrapper: %s\n", result.status().diagnosticId());
+        assert(result);
+        auto pipeline = std::move(result).takeValue();
         auto native = rhi_webgpu::webGpuNativePayloadFor(*pipeline);
         assert(native);
         const auto& issued = native->issuedContract();
@@ -82,7 +84,7 @@ class OriginalRuntimeLengthNativePipelineFixture final {
         }
         assert(diagnostic);
         pipeline.reset();
-        auto second = c.publish();
+        auto second = c.publish().takeValue();
         assert(second);
         assert(core::SharedOwnerProjection::sameOwner(
             native, rhi_webgpu::webGpuNativePayloadFor(*second)));

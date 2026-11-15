@@ -92,15 +92,20 @@ int main(int argc, char** argv)
             bad = f.desc;
             bad.colorAttachments.push_back(bad.colorAttachments[0]);
             f.reject(bad, "PROVIDER-MISMATCH");
-            auto small = f.graphics.device->createTexture({"Mismatch",
-                {2u, 2u, 1u},
-                TextureFormat::Rgba8Unorm,
-                TextureUsage::RenderAttachment,
-                MemoryUsage::GpuOnly,
-                ResourceState::ColorAttachment});
+            auto small = f.graphics.device
+                             ->createTexture({"Mismatch",
+                                 {2u, 2u, 1u},
+                                 TextureFormat::Rgba8Unorm,
+                                 TextureUsage::RenderAttachment,
+                                 MemoryUsage::GpuOnly,
+                                 ResourceState::ColorAttachment})
+                             .takeValue();
             assert(small);
-            auto smallView = f.graphics.device->createTextureView(*small,
-                {"MismatchView", TextureFormat::Rgba8Unorm, TextureUsage::RenderAttachment});
+            auto smallView =
+                f.graphics.device
+                    ->createTextureView(*small,
+                        {"MismatchView", TextureFormat::Rgba8Unorm, TextureUsage::RenderAttachment})
+                    .takeValue();
             assert(smallView);
             bad = f.desc;
             bad.colorAttachments.push_back(bad.colorAttachments[0]);
@@ -161,8 +166,14 @@ int main(int argc, char** argv)
             input[1] = 128u;
             input[2] = 192u;
             input[3] = 255u;
+            CommandEncoderDesc initialization{"OrdinaryScalarInitialize"};
+            initialization.maxStagingUploads =
+                1u + (mode ? static_cast<std::uint32_t>(extraTextures.size()) : 0u);
+            initialization.maxStagingUploadMetadataBytes =
+                CommandEncoderDesc::stagingUploadMetadataBytesRequired(
+                    initialization.maxStagingUploads);
             auto uploadCommand =
-                f.graphics.device->createCommandEncoder({"OrdinaryScalarInitialize"});
+                f.graphics.device->createCommandEncoder(initialization).takeValue();
             assert(uploadCommand);
             auto uploadPass = uploadCommand->beginTransferPass({"OrdinaryScalarUpload"});
             assert(uploadPass);
@@ -182,35 +193,45 @@ int main(int argc, char** argv)
             // through declared usage before publishing the new descriptor.
             f.graphics.view.reset();
             f.graphics.texture.reset();
-            f.graphics.texture = f.graphics.device->createTexture({"UploadedInput",
-                {1u, 1u, 1u},
-                TextureFormat::Rgba8Unorm,
-                TextureUsage::Sampled | TextureUsage::CopyDst,
-                MemoryUsage::GpuOnly,
-                ResourceState::CopyDst});
+            f.graphics.texture = f.graphics.device
+                                     ->createTexture({"UploadedInput",
+                                         {1u, 1u, 1u},
+                                         TextureFormat::Rgba8Unorm,
+                                         TextureUsage::Sampled | TextureUsage::CopyDst,
+                                         MemoryUsage::GpuOnly,
+                                         ResourceState::CopyDst})
+                                     .takeValue();
             assert(f.graphics.texture);
-            f.graphics.view = f.graphics.device->createTextureView(*f.graphics.texture,
-                {"UploadedView", TextureFormat::Rgba8Unorm, TextureUsage::Sampled});
+            f.graphics.view =
+                f.graphics.device
+                    ->createTextureView(*f.graphics.texture,
+                        {"UploadedView", TextureFormat::Rgba8Unorm, TextureUsage::Sampled})
+                    .takeValue();
             assert(f.graphics.view);
             f.graphics.write();
             binding = f.graphics.prepare();
             upload.destinationTexture = f.graphics.texture->id();
-            assert(uploadPass->uploadTexture(upload).success);
+            assert(uploadPass.value()->uploadTexture(upload).ok());
             if (mode)
                 for (unsigned i = 0; i < extraTextures.size(); ++i) {
-                    extraTextures[i] = f.graphics.device->createTexture({"ArrayInput",
-                        {1u, 1u, 1u},
-                        TextureFormat::Rgba8Unorm,
-                        TextureUsage::Sampled | TextureUsage::CopyDst,
-                        MemoryUsage::GpuOnly,
-                        ResourceState::CopyDst});
+                    extraTextures[i] = f.graphics.device
+                                           ->createTexture({"ArrayInput",
+                                               {1u, 1u, 1u},
+                                               TextureFormat::Rgba8Unorm,
+                                               TextureUsage::Sampled | TextureUsage::CopyDst,
+                                               MemoryUsage::GpuOnly,
+                                               ResourceState::CopyDst})
+                                           .takeValue();
                     assert(extraTextures[i]);
-                    extraViews[i] = f.graphics.device->createTextureView(*extraTextures[i],
-                        {"ArrayView", TextureFormat::Rgba8Unorm, TextureUsage::Sampled});
+                    extraViews[i] =
+                        f.graphics.device
+                            ->createTextureView(*extraTextures[i],
+                                {"ArrayView", TextureFormat::Rgba8Unorm, TextureUsage::Sampled})
+                            .takeValue();
                     assert(extraViews[i]);
                     std::memcpy(input.data(), colors[i + 1u].data(), 4u);
                     upload.destinationTexture = extraTextures[i]->id();
-                    assert(uploadPass->uploadTexture(upload).success);
+                    assert(uploadPass.value()->uploadTexture(upload).ok());
                     DescriptorBindingWrite write{7u,
                         DescriptorType::SampledTexture,
                         extraViews[i]->id(),
@@ -218,13 +239,13 @@ int main(int argc, char** argv)
                     write.arrayElement = i + 1u;
                     assert(f.graphics.set->write(write).success);
                 }
-            assert(uploadPass->end().success);
+            assert(uploadPass.value()->end().ok());
             assert(uploadCommand
                     ->transition(*f.graphics.texture,
                         {0u, 1u, 0u, 1u, TextureAspect::Color},
                         ResourceState::CopyDst,
                         ResourceState::ShaderRead)
-                    .success);
+                    .ok());
             if (mode)
                 for (const auto& texture : extraTextures)
                     assert(uploadCommand
@@ -232,12 +253,12 @@ int main(int argc, char** argv)
                                 {0u, 1u, 0u, 1u, TextureAspect::Color},
                                 ResourceState::CopyDst,
                                 ResourceState::ShaderRead)
-                            .success);
+                            .ok());
             binding = f.graphics.prepare();
             std::memcpy(input.data(), colors[0].data(), 4u);
             auto uploaded = uploadCommand->finish();
             assert(uploaded);
-            assert(f.graphics.device->queue().submit(*uploaded).success);
+            assert(f.graphics.device->queue().submit(*uploaded.value()).success);
             f.graphics.device->waitIdle();
             const auto command = [&](unsigned owners) {
                 CommandRetentionBudget budget{1u, true, owners, 0u, 0u, 0u, f.graphics.cpuBytes};
@@ -330,17 +351,22 @@ int main(int argc, char** argv)
                 rejectRecording("RESOURCE-DOMAIN-UNIMPLEMENTED");
                 sampler->comparisonEnabled = false;
             }
-            auto replacement = f.graphics.device->createTexture({"NativeIdentityReplacement",
-                {1u, 1u, 1u},
-                TextureFormat::Rgba8Unorm,
-                TextureUsage::Sampled,
-                MemoryUsage::GpuOnly,
-                ResourceState::ShaderRead});
+            auto replacement = f.graphics.device
+                                   ->createTexture({"NativeIdentityReplacement",
+                                       {1u, 1u, 1u},
+                                       TextureFormat::Rgba8Unorm,
+                                       TextureUsage::Sampled,
+                                       MemoryUsage::GpuOnly,
+                                       ResourceState::ShaderRead})
+                                   .takeValue();
             assert(replacement);
-            auto replacementView = f.graphics.device->createTextureView(*replacement,
-                {"ReplacementView", TextureFormat::Rgba8Unorm, TextureUsage::Sampled});
+            auto replacementView =
+                f.graphics.device
+                    ->createTextureView(*replacement,
+                        {"ReplacementView", TextureFormat::Rgba8Unorm, TextureUsage::Sampled})
+                    .takeValue();
             assert(replacementView);
-            auto replacementSampler = f.graphics.device->createSampler({});
+            auto replacementSampler = f.graphics.device->createSampler({}).takeValue();
             assert(replacementSampler);
             const auto mutations = [&](auto&& rejected) {
                 for (const auto& element : binding->payload()->descriptors->bindings) {
@@ -413,12 +439,13 @@ int main(int argc, char** argv)
                 auto& array = stage->arrays[0];
                 const auto saved = array.buffer;
                 const auto size = reinterpret_cast<id<MTLBuffer>>(saved.get()).length;
-                auto replacementBuffer =
-                    f.graphics.device->createBuffer({"ArgumentIdentityReplacement",
-                        size,
-                        ResourceUsage::UniformBuffer,
-                        MemoryUsage::CpuToGpu,
-                        ResourceState::ShaderRead});
+                auto replacementBuffer = f.graphics.device
+                                             ->createBuffer({"ArgumentIdentityReplacement",
+                                                 size,
+                                                 ResourceUsage::UniformBuffer,
+                                                 MemoryUsage::CpuToGpu,
+                                                 ResourceState::ShaderRead})
+                                             .takeValue();
                 assert(replacementBuffer);
                 const auto other =
                     metalRhiNativePayloadFor(*replacementBuffer)->resource.nativeObject;
@@ -487,13 +514,15 @@ int main(int argc, char** argv)
             MetalRhiNativeQueueStats queue;
             auto completion = recorded->preparedCompletionState();
             assert(recorded->submit(queue, completion, {}, 0u, {}, 0u, f.graphics.diagnostic));
-            completion->wait();
+            completion->wait().requireSuccess();
             // Query real GPU output bytes; this does not grant RenderDoc acceptance.
-            auto readback = f.graphics.device->createBuffer({"OrdinaryPixels",
-                4u * kTextureUploadRowPitchAlignment,
-                ResourceUsage::CopyDst,
-                MemoryUsage::GpuToCpu,
-                ResourceState::CopyDst});
+            auto readback = f.graphics.device
+                                ->createBuffer({"OrdinaryPixels",
+                                    4u * kTextureUploadRowPitchAlignment,
+                                    ResourceUsage::CopyDst,
+                                    MemoryUsage::GpuToCpu,
+                                    ResourceState::CopyDst})
+                                .takeValue();
             assert(readback);
             auto copy = createMetalRhiNativeCommandPayload(
                 "OrdinaryReadback", f.graphics.registry, &f.graphics.diagnostic);
@@ -511,7 +540,7 @@ int main(int argc, char** argv)
                 && copy->finish(f.graphics.diagnostic)
                 && copy->submit(
                     queue, copy->preparedCompletionState(), {}, 0u, {}, 0u, f.graphics.diagnostic));
-            copy->preparedCompletionState()->wait();
+            copy->preparedCompletionState()->wait().requireSuccess();
             std::array<std::uint8_t, 4u * kTextureUploadRowPitchAlignment> pixels{};
             assert(readMetalRhiNativeBuffer(metalRhiNativePayloadFor(*readback),
                 pixels.data(),
@@ -595,7 +624,7 @@ int main(int argc, char** argv)
                     composed.reset();
                 assert(!done->isComplete() && !observed.expired());
                 signalMetalRhiNativeSharedEvent(gate, 1u);
-                done->wait();
+                done->wait().requireSuccess();
                 assert(observed.expired());
                 std::array<std::uint8_t, 4u * kTextureUploadRowPitchAlignment> combinedPixels{};
                 assert(readMetalRhiNativeBuffer(metalRhiNativePayloadFor(*readback),
@@ -613,11 +642,13 @@ int main(int argc, char** argv)
                 auto selectedBinding = f.graphics.prepare();
                 std::weak_ptr<const MetalRhiOrdinaryPreparedGraphicsBinding> observed =
                     selectedBinding;
-                auto temporary = f.graphics.device->createBuffer({"CompositionCanceledDestination",
-                    4u * kTextureUploadRowPitchAlignment,
-                    ResourceUsage::CopyDst,
-                    MemoryUsage::GpuToCpu,
-                    ResourceState::CopyDst});
+                auto temporary = f.graphics.device
+                                     ->createBuffer({"CompositionCanceledDestination",
+                                         4u * kTextureUploadRowPitchAlignment,
+                                         ResourceUsage::CopyDst,
+                                         MemoryUsage::GpuToCpu,
+                                         ResourceState::CopyDst})
+                                     .takeValue();
                 assert(temporary);
                 std::weak_ptr<MetalRhiNativeBufferPayload> transferOwner =
                     metalRhiNativePayloadFor(*temporary);
@@ -640,11 +671,13 @@ int main(int argc, char** argv)
                 auto selectedBinding = f.graphics.prepare();
                 std::weak_ptr<const MetalRhiOrdinaryPreparedGraphicsBinding> observed =
                     selectedBinding;
-                auto temporary = f.graphics.device->createBuffer({"CompositionDelayedDestination",
-                    4u * kTextureUploadRowPitchAlignment,
-                    ResourceUsage::CopyDst,
-                    MemoryUsage::GpuToCpu,
-                    ResourceState::CopyDst});
+                auto temporary = f.graphics.device
+                                     ->createBuffer({"CompositionDelayedDestination",
+                                         4u * kTextureUploadRowPitchAlignment,
+                                         ResourceUsage::CopyDst,
+                                         MemoryUsage::GpuToCpu,
+                                         ResourceState::CopyDst})
+                                     .takeValue();
                 assert(temporary);
                 std::weak_ptr<MetalRhiNativeBufferPayload> transferOwner =
                     metalRhiNativePayloadFor(*temporary);
@@ -666,7 +699,7 @@ int main(int argc, char** argv)
                     composed.reset();
                 assert(!done->isComplete() && !observed.expired() && !transferOwner.expired());
                 signalMetalRhiNativeSharedEvent(gate, 1u);
-                done->wait();
+                done->wait().requireSuccess();
                 assert(observed.expired() && transferOwner.expired());
             }
             std::printf(
@@ -709,7 +742,7 @@ int main(int argc, char** argv)
                 assert(
                     !done->isComplete() && !observed.expired() && (!mode || !argument.expired()));
                 signalMetalRhiNativeSharedEvent(gate, 1u);
-                done->wait();
+                done->wait().requireSuccess();
                 assert(observed.expired() && (!mode || argument.expired()));
             }
             {
@@ -769,7 +802,7 @@ int main(int argc, char** argv)
                 PipelineLayoutDesc authored;
                 authored.descriptorLayouts = {f.graphics.inputs};
                 authored.descriptorSets = {{0u, f.graphics.inputs.name}};
-                auto layout = f.graphics.device->createPipelineLayout(authored);
+                auto layout = f.graphics.device->createPipelineLayout(authored).takeValue();
                 assert(layout);
                 RenderPipelineDesc state;
                 state.layout = layout.get();

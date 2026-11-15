@@ -16,6 +16,6 @@ public:
     // into the original asynchronous task and yield between advance/dispatch.
     static ToolScriptSourcePreparation prepareNative(const std::filesystem::path& entry,
         const std::filesystem::path& moduleRoot,
-        scriptvm::ScriptSourceBudget = ToolScriptSourceLimits::budget());
+        script::ScriptSourceBudget = ToolScriptSourceLimits::budget());
 };
 } // namespace arp::tools::asset_importer

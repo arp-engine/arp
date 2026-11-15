@@ -3,13 +3,13 @@
 #include "core/memory/cpu_allocator.h"
 #include "reflection/reflection.h"
 #include "reflection/reflection_macros.h"
-#include "scriptvm/runtime/value.h"
+#include "script/runtime/value.h"
 
 #include <cstdint>
 #include <fkYAML/node.hpp>
 #include <memory>
 
-namespace arp::scriptvm::plugins::yaml {
+namespace arp::script::plugins::yaml {
 
 using YamlNativeNode = fkyaml::node;
 using arp::core::pmr::String;
@@ -142,4 +142,4 @@ YamlNode numberNode(const String& value);
 AFUNC(Name = "boolean")
 YamlNode booleanNode(bool value);
 
-} // namespace arp::scriptvm::plugins::yaml
+} // namespace arp::script::plugins::yaml

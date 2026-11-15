@@ -1,6 +1,6 @@
 #pragma once
 #include "3d/vegetation/instance_layout.h"
-#include "pcg/gpu_visibility_frozen_inputs.h"
+#include "rhi/frontend/command/visibility_frozen_inputs.h"
 
 #include <cassert>
 
@@ -30,20 +30,21 @@ public:
         const std::uint32_t expected32 = 0x78563412u;
         assert(little32.matchesWords(&expected32, 1u));
         assert(!little32.matchesWords(expected16.data(), 2u));
-        using Frozen = pcg::GpuVisibilityFrozenInputContract;
-        std::array<pcg::GpuVisibilityDrawGroup, 1u> groups{};
+        using Frozen = rhi::visibility::GpuVisibilityFrozenInputContract;
+        std::array<rhi::visibility::GpuVisibilityDrawGroup, 1u> groups{};
         groups[0u].globalInstanceCount = 2u;
         groups[0u].indexCount = 3u;
         groups[0u].localBoundsCenterRadius[3u] = 1.f;
         groups[0u].cullDistance = 100.f;
         const std::array<std::uint32_t, 2u> owners{0u, 0u};
         const std::array<std::uint32_t, 1u> indexCounts{3u};
-        const pcg::GpuVisibilityLayoutContract::Input layout{
+        const rhi::visibility::GpuVisibilityLayoutContract::Input layout{
             groups.data(), owners.data(), indexCounts.data(), 1u, 2u, 1u, 1u, 2u, 1u, 1u};
-        const pcg::GpuVisibilityLayoutContract::Budget layoutBudget{1u, true, 5u, 5u, 1u};
+        const rhi::visibility::GpuVisibilityLayoutContract::Budget layoutBudget{
+            1u, true, 5u, 5u, 1u};
         std::array<vegetation::InstanceDataGpu, 2u> instances;
         vegetation::packInstanceMetadataFloat(instances[1u].speciesLodState[0u], 0x7fc12345u);
-        pcg::GpuVisibilityParameters parameters{};
+        rhi::visibility::GpuVisibilityParameters parameters{};
         parameters.counts[0u] = parameters.capacities[0u] = 2u;
         parameters.counts[1u] = parameters.counts[2u] = 1u;
         parameters.capacities[1u] = parameters.capacities[2u] = parameters.capacities[3u] = 1u;

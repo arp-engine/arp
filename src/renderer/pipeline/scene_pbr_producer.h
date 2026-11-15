@@ -2,6 +2,7 @@
 
 #include "renderer/pipeline/scene_opaque_producer.h"
 #include "renderer/pipeline/scene_pbr_texture_publication.h"
+#include "renderer/scene/skin_mesh_resource.h"
 
 namespace arp::renderer {
 
@@ -12,6 +13,14 @@ struct ScenePbrVertex {
 static_assert(sizeof(ScenePbrVertex) == 80u);
 static_assert(offsetof(ScenePbrVertex, tangent) == 32u);
 static_assert(offsetof(ScenePbrVertex, tint) == 64u);
+
+struct ScenePbrInfluences {
+    std::array<std::uint32_t, 4> joints{};
+    std::array<float, 4> weights{};
+};
+
+static_assert(sizeof(ScenePbrInfluences) == 32u);
+static_assert(offsetof(ScenePbrInfluences, weights) == 16u);
 
 struct ScenePbrMaterialConstants {
     core::Vec4 baseColor, emissive, factors, flags;
@@ -35,6 +44,8 @@ struct ScenePbrGeometryBudget {
     std::uint32_t maxItems = 0u, maxExpandedVertices = 0u, maxSections = 0u;
     std::uint64_t maxCpuBytes = 0u;
     std::shared_ptr<core::CpuMemoryQuota> quota;
+    bool skinning = false;
+    std::uint32_t maxPaletteMatrices = 0;
 };
 
 class ARP_API ScenePbrGeometry final {
@@ -51,33 +62,33 @@ public:
         const resource::ShaderPackageResource&,
         std::string_view shaderId,
         ScenePbrMaterialConstants&);
-    static const char* create(const scene3d::Scene3DRenderQueue&,
-        core::ArrayView<SceneOpaqueMeshBinding>,
+    static const char* create(const RenderDrawPacket&,
         const resource::ShaderPackageResource&,
         std::string_view shaderId,
         const ScenePbrGeometryBudget&,
         std::shared_ptr<const ScenePbrGeometry>&);
-    const char* validateCurrent(
-        const scene3d::Scene3DRenderQueue&, core::ArrayView<SceneOpaqueMeshBinding>) const noexcept;
+    const char* validateCurrent(const RenderDrawPacket&) const noexcept;
+    const char* prepareSkinMatrices(const RenderDrawPacket&, core::pmr::Vector<core::Mat4>&) const;
 
     core::ArrayView<ScenePbrVertex> vertices() const noexcept { return vertices_; }
 
     core::ArrayView<Section> sections() const noexcept { return sections_; }
 
-private:
-    struct Snapshot {
-        scene3d::Scene3DRenderItem item;
-        BasicWorldMeshProfile profile;
-        std::shared_ptr<const assets::MeshAsset> mesh;
-        std::uint64_t content = 0u;
-        core::pmr::Vector<std::shared_ptr<const resource::MaterialResource>> materials;
-        core::pmr::Vector<std::uint64_t> materialContent;
-    };
+    bool skinning() const noexcept { return skinning_; }
 
+    core::ArrayView<ScenePbrInfluences> influences() const noexcept { return influences_; }
+
+    std::size_t paletteSize() const noexcept { return paletteSize_; }
+
+private:
     std::shared_ptr<core::CpuMemoryQuota> quota_;
     core::pmr::Vector<ScenePbrVertex> vertices_;
     core::pmr::Vector<Section> sections_;
-    core::pmr::Vector<Snapshot> snapshots_;
+    core::pmr::Vector<RenderProxy> snapshots_;
+    core::pmr::Vector<ScenePbrInfluences> influences_{&core::defaultCpuMemoryResource()};
+    core::pmr::Vector<std::size_t> paletteOffsets_{&core::defaultCpuMemoryResource()};
+    std::size_t paletteSize_ = 0;
+    bool skinning_ = false;
 };
 
 // Order is base-color, normal, metallic-roughness, occlusion, emissive.
@@ -106,9 +117,15 @@ public:
     ScenePbrFrame(Key,
         std::shared_ptr<const rhi::OriginalCommandBufferLease> geometry,
         std::shared_ptr<const rhi::OriginalCommandBufferLease> constants,
-        ScenePbrFrameConstants values)
-        : geometry_(std::move(geometry)), constants_(std::move(constants)), values_(values)
-    {}
+        ScenePbrFrameConstants values,
+        std::shared_ptr<const rhi::OriginalCommandBufferLease> influences = {},
+        std::shared_ptr<const rhi::OriginalCommandBufferLease> poses = {},
+        core::ArrayView<const RenderProxy> snapshots = {})
+        : geometry_(std::move(geometry)), constants_(std::move(constants)), values_(values),
+          influences_(std::move(influences)), poses_(std::move(poses))
+    {
+        snapshots_.assign(snapshots.begin(), snapshots.end());
+    }
 
     const auto& geometry() const noexcept { return geometry_; }
 
@@ -116,9 +133,15 @@ public:
 
     const auto& values() const noexcept { return values_; }
 
+    const auto& influences() const noexcept { return influences_; }
+
+    const auto& poses() const noexcept { return poses_; }
+
 private:
     std::shared_ptr<const rhi::OriginalCommandBufferLease> geometry_, constants_;
     ScenePbrFrameConstants values_;
+    std::shared_ptr<const rhi::OriginalCommandBufferLease> influences_, poses_;
+    core::pmr::Vector<RenderProxy> snapshots_{&core::defaultCpuMemoryResource()};
 };
 
 struct ScenePbrGraphContext {
@@ -152,18 +175,14 @@ public:
     // its exact Ready-decoded/upload-publication join.
     static const char* textureExecutionDiagnostic(
         rhi::Backend, std::uint64_t maxTextures, std::uint64_t maxPackedBytes) noexcept;
-    static const char* validatePipeline(const rhi::RenderPipelineDesc&);
+    static const char* validatePipeline(const rhi::RenderPipelineDesc&, bool skinning = false);
     static const char* validateMaterialBinding(
         const resource::MaterialResource&, const ScenePbrMaterialBinding&);
-    const char* create(rhi::GpuDevice&,
+    rhi::Status create(rhi::GpuDevice&,
         const std::shared_ptr<const ScenePbrGeometry>&,
         core::ArrayView<ScenePbrMaterialBinding>,
         const SceneOpaqueProducerBudget&);
-    const char* prepareFrame(const core::Mat4&,
-        const BasicForwardLighting&,
-        const ScenePbrView&,
-        std::shared_ptr<const ScenePbrFrame>&) const;
-    const char* prepareFrame(const resource::ResourceManager&,
+    rhi::Status prepareFrame(const RenderDrawPacket&,
         const core::Mat4&,
         const BasicForwardLighting&,
         const ScenePbrView&,
@@ -175,22 +194,22 @@ public:
 
     const auto& geometryBuffer() const noexcept { return geometryBuffer_; }
 
+    const auto& influenceBuffer() const noexcept { return influenceBuffer_; }
+
     const auto& materialBuffers() const noexcept { return materialBuffers_; }
 
     const auto& materialBindings() const noexcept { return bindings_; }
 
 private:
-    const char* prepareValidatedFrame(const core::Mat4&,
-        const BasicForwardLighting&,
-        const ScenePbrView&,
-        std::shared_ptr<const ScenePbrFrame>&) const;
     rhi::GpuDevice* device_ = nullptr;
-    rhi::OriginalDeviceLifetime::Ticket lifetime_;
+    rhi::OriginalDeviceLifetimeTicket lifetime_;
     std::thread::id owner_;
     SceneOpaqueProducerBudget budget_;
     std::shared_ptr<const ScenePbrGeometry> geometry_;
     std::shared_ptr<const rhi::OriginalCommandBufferLease> geometryBuffer_;
+    std::shared_ptr<const rhi::OriginalCommandBufferLease> influenceBuffer_;
     core::pmr::Vector<std::shared_ptr<const rhi::OriginalCommandBufferLease>> materialBuffers_;
     core::pmr::Vector<ScenePbrMaterialBinding> bindings_;
+    mutable core::pmr::Vector<core::Mat4> poseScratch_{&core::defaultCpuMemoryResource()};
 };
 } // namespace arp::renderer

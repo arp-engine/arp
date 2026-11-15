@@ -194,7 +194,7 @@ bool EditorSceneViewportSession::render(
             return false;
         if (!spriteRenderer_->prepare(spritePlan, diagnostics))
             return false;
-        const auto spriteCapabilities = device_->capabilities();
+        const auto& spriteCapabilities = device_->capabilities();
         const auto spritePlanLowering =
             lowerEditorSceneViewportSpritePass(EditorSceneViewportSpritePassBackend::Vulkan);
         const auto spriteAdmission = admitEditorSceneViewportSpritePass(spritePlanLowering,
@@ -296,7 +296,9 @@ bool EditorSceneViewportSession::render(
         arenaDesc.label = "EditorViewportSessionMaterialArena";
         arenaDesc.maxSets = 1u;
         arenaDesc.maxDescriptors = static_cast<std::uint32_t>(writes.writes.size());
-        auto arena = device_->createDescriptorArena(arenaDesc);
+        auto objectCreation0 = device_->createDescriptorArena(arenaDesc);
+        auto arena = (objectCreation0 ? std::move(objectCreation0).takeValue()
+                                      : decltype(std::move(objectCreation0).takeValue()){});
         if (!arena) {
             diagnostics = "ARP-EDITOR-VIEWPORT-SESSION-DESCRIPTOR-ARENA-CREATE-FAILED";
             return false;
@@ -304,7 +306,10 @@ bool EditorSceneViewportSession::render(
         rhi::DescriptorSetDesc setDesc;
         setDesc.label = "EditorViewportSessionMaterialSet";
         setDesc.layout = *descriptorLayout;
-        auto descriptorSet = arena->allocateDescriptorSet(setDesc);
+        auto descriptorCreation0 = arena->allocateDescriptorSet(setDesc);
+        auto descriptorSet =
+            (descriptorCreation0 ? std::move(descriptorCreation0).takeValue()
+                                 : decltype(std::move(descriptorCreation0).takeValue()){});
         if (!descriptorSet) {
             diagnostics = "ARP-EDITOR-VIEWPORT-SESSION-DESCRIPTOR-SET-ALLOCATE-FAILED";
             return false;

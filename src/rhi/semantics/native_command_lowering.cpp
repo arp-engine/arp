@@ -1,8 +1,38 @@
 #include "rhi/semantics/native_command_lowering.h"
 
+#include <algorithm>
 #include <utility>
 
 namespace arp::rhi::semantics {
+
+const char* vulkanIndirectDrawDiagnostic(
+    const VulkanIndirectDrawFacts& facts, std::uint32_t drawCount, bool gpuCounted) noexcept
+{
+    if (!facts.queried || facts.maxDrawCount == 0u)
+        return "RHI-VULKAN-INDIRECT-LIMITS-UNAVAILABLE";
+    if (drawCount == 0u || drawCount > facts.maxDrawCount)
+        return "RHI-VULKAN-INDIRECT-DRAW-COUNT-RANGE";
+    if (gpuCounted && !facts.drawIndirectCountEnabled)
+        return "RHI-VULKAN-INDIRECT-COUNT-NOT-ENABLED";
+    if (drawCount > 1u && !facts.multiDrawIndirectEnabled)
+        return "RHI-VULKAN-INDIRECT-MULTIDRAW-NOT-ENABLED";
+    return nullptr;
+}
+
+void applyVulkanIndirectDrawFacts(
+    NativeBackendCapabilityContract& contract, const VulkanIndirectDrawFacts& facts)
+{
+    const auto remove = [&](NativeBackendFeature feature) {
+        contract.features.erase(
+            std::remove(contract.features.begin(), contract.features.end(), feature),
+            contract.features.end());
+    };
+    if (vulkanIndirectDrawDiagnostic(facts, 1u, false))
+        remove(NativeBackendFeature::IndirectDraw);
+    if (vulkanIndirectDrawDiagnostic(facts, 1u, true)
+        || !hasExecutableNativeFeature(contract, NativeBackendFeature::IndirectDraw))
+        remove(NativeBackendFeature::DrawIndirectCount);
+}
 
 namespace {
 
@@ -415,19 +445,9 @@ NativeCommandLoweringDecision lowerCommandWorkload(const NativeBackendCapability
         }
     }
 
-    if (workload.usesTimestampQuery && contract.backend != rhi::Backend::Null
-        && !((contract.backend == rhi::Backend::Metal || contract.backend == rhi::Backend::WebGPU)
-                ? hasExecutableOptionalNativeFeature(
-                      contract, NativeBackendFeature::TimestampQueries)
-                : hasExecutableNativeFeature(contract, NativeBackendFeature::TimestampQueries))) {
-        return makeFailure(contract,
-            workload,
-            intent,
-            contract.backend == rhi::Backend::Metal
-                ? "RHI-METAL-TIMESTAMP-QUERY-LOWERING-UNAVAILABLE"
-                : contract.backend == rhi::Backend::WebGPU
-                ? "RHI-WEBGPU-TIMESTAMP-QUERY-LOWERING-UNAVAILABLE"
-                : "RHI-VULKAN-TIMESTAMP-QUERY-LOWERING-UNAVAILABLE");
+    if (workload.usesTimestampQuery) {
+        if (const auto* id = timestampCommandDiagnostic(contract))
+            return makeFailure(contract, workload, intent, id);
     }
     if (contract.backend == rhi::Backend::Metal && workload.usesPipelineStatisticsQuery
         && !hasExecutableOptionalNativeFeature(
@@ -474,6 +494,20 @@ rhi::ValidationResult validateNativeCommandLoweringUse(
         return {false, std::move(diagnostics)};
     }
     return {true, {}};
+}
+
+const char* timestampCommandDiagnostic(const NativeBackendCapabilityContract& contract) noexcept
+{
+    if (contract.backend == Backend::Null)
+        return nullptr;
+    const bool available = contract.backend == Backend::Metal || contract.backend == Backend::WebGPU
+        ? hasExecutableOptionalNativeFeature(contract, NativeBackendFeature::TimestampQueries)
+        : hasExecutableNativeFeature(contract, NativeBackendFeature::TimestampQueries);
+    if (available)
+        return nullptr;
+    return contract.backend == Backend::Metal ? "RHI-METAL-TIMESTAMP-QUERY-LOWERING-UNAVAILABLE"
+        : contract.backend == Backend::WebGPU ? "RHI-WEBGPU-TIMESTAMP-QUERY-LOWERING-UNAVAILABLE"
+                                              : "RHI-VULKAN-TIMESTAMP-QUERY-LOWERING-UNAVAILABLE";
 }
 
 } // namespace arp::rhi::semantics

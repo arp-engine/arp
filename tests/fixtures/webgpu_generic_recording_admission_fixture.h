@@ -83,15 +83,14 @@ public:
         using namespace rhi_webgpu;
         core::pmr::String diagnostic;
         diagnostic.reserve(256u);
-        WebGpuNativeBufferPayload buffer;
+        WebGpuNativeBufferPayload buffer{arp::rhi::ResourceState::Undefined};
         WebGpuNativeTexturePayload texture;
-        WebGpuNativeRenderPipelinePayload graphics;
-        WebGpuNativeComputePipelinePayload compute;
+        auto graphics = core::makeShared<WebGpuNativeRenderPipelinePayload>();
+        auto compute = core::makeShared<WebGpuNativeComputePipelinePayload>();
         core::pmr::Vector<const WebGpuNativeTexturePayload*> attachments;
         UnobservedQuery query;
         auto retainedTexture = core::makeShared<WebGpuNativeTexturePayload>();
         std::weak_ptr<WebGpuNativeTexturePayload> textureOwner = retainedTexture;
-        rhi::BindlessAccessArray accesses(nullptr, 0u);
         const auto allocations = core::defaultCpuAllocator().stats().allocationCount;
         unsigned rejected = 0u;
         const auto reject = [&](bool result) {
@@ -111,18 +110,6 @@ public:
         reject(command.recordTextureToBufferCopy(texture, buffer, {}, diagnostic));
         reject(command.recordTextureToTextureCopy(texture, texture, {}, diagnostic));
         reject(command.recordTextureUpload(texture, {}, diagnostic));
-        reject(command.recordBindlessFaultLatchClear(
-            std::shared_ptr<WebGpuNativeBufferPayload>{}, diagnostic));
-        reject(command.recordBindlessFaultLatchClear(
-            std::shared_ptr<const rhi::BindlessSnapshot>{}, diagnostic));
-        reject(command.retainIndexedPipeline({}, {}, diagnostic));
-        reject(command.retainIndexedSnapshot({}, diagnostic));
-        reject(command.recordPreparedZeroBaseIndirectProducer({}, diagnostic));
-        reject(command.recordPreparedIndirectProcessor({}, accesses, accesses, diagnostic));
-        reject(bool(command.scheduleBindlessFaultReadback(
-            std::shared_ptr<WebGpuNativeBufferPayload>{}, diagnostic)));
-        reject(bool(command.scheduleBindlessFaultReadback(
-            std::shared_ptr<const rhi::BindlessSnapshot>{}, diagnostic)));
         reject(command.scheduleTextureReadback(
             {}, rhi::TextureFormat::Unknown, {}, "unprepared", diagnostic));
         reject(command.recordRenderPassBegin({}, attachments, attachments, nullptr, diagnostic));
@@ -154,7 +141,7 @@ public:
         command.retainTextureForSubmission(retainedTexture);
         retainedTexture.reset();
         assert(textureOwner.expired());
-        assert(!query.observations && !command.finished() && rejected == 47u);
+        assert(!query.observations && !command.finished() && rejected == 39u);
         assert(core::defaultCpuAllocator().stats().allocationCount == allocations);
     }
 };

@@ -43,6 +43,8 @@ public:
     std::uint32_t memoryTypeCount = 2u;
     unsigned familyQueries = 0u;
     unsigned queueQueries = 0u;
+    unsigned propertiesQueries = 0u;
+    unsigned featuresQueries = 0u;
     bool familyQueryAvailable = true;
     bool queueQueryAvailable = true;
     bool memoryQueryAvailable = true;
@@ -51,6 +53,11 @@ public:
     bool timestampEntrypointsAvailable = false;
     bool hostResetSupported = false;
     bool shaderDrawParametersSupported = false;
+    bool indirectEntrypointsAvailable = false;
+    bool indirectCountEntrypointAvailable = false;
+    bool multiDrawIndirectSupported = false;
+    bool drawIndirectCountSupported = false;
+    std::uint32_t maxDrawIndirectCount = 0u;
     bool loseDeviceOnQueryCreate = false;
     std::uint32_t apiVersion = VK_API_VERSION_1_2;
     float timestampPeriod = 1.0f;
@@ -80,6 +87,11 @@ private:
 
     static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL deviceProcedure(VkDevice, const char* name)
     {
+        if ((active_->indirectEntrypointsAvailable
+                && std::strcmp(name, "vkCmdDrawIndexedIndirect") == 0)
+            || (active_->indirectCountEntrypointAvailable
+                && std::strcmp(name, "vkCmdDrawIndexedIndirectCount") == 0))
+            return &nativeProcedureNeverExecuted;
         if (active_->loseDeviceOnQueryCreate && std::strcmp(name, "vkCreateQueryPool") == 0)
             return reinterpret_cast<PFN_vkVoidFunction>(&queryCreateDeviceLost);
         if (active_->timestampEntrypointsAvailable
@@ -88,13 +100,13 @@ private:
                 || std::strcmp(name, "vkResetQueryPool") == 0
                 || std::strcmp(name, "vkCmdWriteTimestamp") == 0
                 || std::strcmp(name, "vkGetQueryPoolResults") == 0))
-            return &timestampProcedureNeverExecuted;
+            return &nativeProcedureNeverExecuted;
         return active_->queueQueryAvailable && std::strcmp(name, "vkGetDeviceQueue") == 0
             ? reinterpret_cast<PFN_vkVoidFunction>(&deviceQueue)
             : nullptr;
     }
 
-    static VKAPI_ATTR void VKAPI_CALL timestampProcedureNeverExecuted() { std::abort(); }
+    static VKAPI_ATTR void VKAPI_CALL nativeProcedureNeverExecuted() { std::abort(); }
 
     static VKAPI_ATTR VkResult VKAPI_CALL queryCreateDeviceLost(
         VkDevice, const VkQueryPoolCreateInfo*, const VkAllocationCallbacks*, VkQueryPool*)
@@ -105,16 +117,22 @@ private:
     static VKAPI_ATTR void VKAPI_CALL deviceProperties(
         VkPhysicalDevice, VkPhysicalDeviceProperties* output)
     {
+        ++active_->propertiesQueries;
         *output = {};
         output->apiVersion = active_->apiVersion;
         output->limits.timestampPeriod = active_->timestampPeriod;
+        output->limits.maxDrawIndirectCount = active_->maxDrawIndirectCount;
     }
 
     static VKAPI_ATTR void VKAPI_CALL deviceFeatures(
         VkPhysicalDevice, VkPhysicalDeviceFeatures2* output)
     {
+        ++active_->featuresQueries;
+        output->features.multiDrawIndirect =
+            active_->multiDrawIndirectSupported ? VK_TRUE : VK_FALSE;
         auto* features = static_cast<VkPhysicalDeviceVulkan12Features*>(output->pNext);
         features->hostQueryReset = active_->hostResetSupported ? VK_TRUE : VK_FALSE;
+        features->drawIndirectCount = active_->drawIndirectCountSupported ? VK_TRUE : VK_FALSE;
         for (auto* next = static_cast<VkBaseOutStructure*>(features->pNext); next;
             next = next->pNext)
             if (next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES)

@@ -3,7 +3,7 @@
 #include "core/math/unsigned_range.h"
 #include "core/memory/cpu_allocator.h"
 #include "rhi/backends/metal/metal_resource_ownership.h"
-#include "rhi/frontend/command_draw_validation.h"
+#include "rhi/frontend/command/command_draw_validation.h"
 #include "rhi/gpu_descriptors.h"
 #include "rhi/semantics/metal_vertex_stream_lowering.h"
 

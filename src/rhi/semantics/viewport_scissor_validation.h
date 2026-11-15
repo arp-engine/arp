@@ -1,6 +1,7 @@
 #pragma once
 
-#include "rhi/gpu_pipeline.h"
+#include "rhi/frontend/model/validation_result.h"
+#include "rhi/frontend/model/viewport_state.h"
 
 #include <cstdint>
 

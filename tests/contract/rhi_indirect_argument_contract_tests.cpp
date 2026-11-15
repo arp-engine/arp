@@ -1,6 +1,6 @@
 #include "../fixtures/indirect_argument_fixture.h"
-#include "rhi/frontend/command_draw_validation.h"
-#include "rhi/frontend/command_indirect_recording_budget.h"
+#include "rhi/frontend/command/command_draw_validation.h"
+#include "rhi/frontend/command/command_indirect_recording_budget.h"
 
 #include <array>
 #include <cassert>

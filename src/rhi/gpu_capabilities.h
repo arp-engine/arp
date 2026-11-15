@@ -52,20 +52,11 @@ enum class EngineFeature {
     /// Metal is native when its direct buffer-binding reflection contract is
     /// present. Binary Native/DiagnosticFailure.
     StorageBufferBinding,
-    /// Scene geometry ray query via software BVH. Required by DDGI Phase 4:
-    /// probe tracing must intersect the full scene (terrain + static meshes)
-    /// instead of the analytic terrain-only ray march. Lowers to a CPU-built
-    /// flat AABB tree (BVH) uploaded as two SSBOs (nodes + triangle leaves)
-    /// and traversed in a compute shader with Möller-Trumbore intersection.
-    /// Reuses StorageBufferBinding + ComputeDispatch as the underlying RHI
-    /// substrate (no GpuAccelerationStructure resource type is introduced).
-    /// Native when both StorageBufferBinding and ComputeDispatch are Native;
-    /// otherwise DiagnosticFailure (no degraded mode - the analytic terrain
-    /// fallback is handled in-shader via a per-frame BVH-empty flag, not as a
-    /// capability lowering). Metal requires the native compute, SSBO, and
-    /// shader probe contract; WebGPU fails closed through its runtime gates;
-    /// Null is Native (reference validator). Binary Native/DiagnosticFailure.
-    SceneGeometryRayQuery,
+    /// Independently validated structured storage-buffer pair shader/binding
+    /// payload. This is a low-level backend probe fact, not scene tracing,
+    /// acceleration structures or a renderer workload capability. Actual
+    /// compute/storage availability and shader contracts remain separate gates.
+    StructuredStorageBufferPair,
     /// Indirect draw via drawIndexedIndirect: a GPU-written buffer of
     /// DrawIndexedIndirectCommand records drives drawIndexed calls without
     /// CPU involvement. Required by P5 GPU-driven vegetation cull. Native on
@@ -156,7 +147,8 @@ private:
         {EngineFeature::Rgba16FloatStorageTexture,
             &RuntimeFeatureCapabilities::rgba16FloatStorageTexture},
         {EngineFeature::StorageBufferBinding, &RuntimeFeatureCapabilities::storageBufferBinding},
-        {EngineFeature::SceneGeometryRayQuery, &RuntimeFeatureCapabilities::sceneGeometryRayQuery},
+        {EngineFeature::StructuredStorageBufferPair,
+            &RuntimeFeatureCapabilities::structuredStorageBufferPair},
         {EngineFeature::IndirectDraw, &RuntimeFeatureCapabilities::indirectDraw},
         {EngineFeature::MultiDrawIndirectCount,
             &RuntimeFeatureCapabilities::multiDrawIndirectCount},

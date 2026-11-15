@@ -2,7 +2,6 @@
 
 #include "core/api.h"
 #include "core/memory/cpu_allocator.h"
-#include "renderer/frame/executable_render_feature.h"
 #include "renderer/frame/render_frame_payload_adapter.h"
 #include "renderer/frame/render_pass_provider.h"
 #include "renderer/frame/scene_runtime_payload_adapter.h"
@@ -25,6 +24,7 @@ enum class RenderFrameDirectorDiagnosticCode {
     LegacyPipelineFallbackUsed,
     MissingLegacyPipeline,
     LegacyPipelineFailed,
+    MissingExecutableSubmit,
 };
 
 struct RenderFrameDirectorDiagnostic {
@@ -68,12 +68,9 @@ public:
         const IRenderFramePayloadAdapter& adapter);
     RenderPassProviderRegistrationResult registerPassProvider(const IRenderPassProvider& provider);
 
-    RenderFeatureResult registerFeature(IExecutableRenderFeature& feature);
-    RenderFeatureResult createFeatures(const RenderFeatureCreateContext& context);
-    RenderFeatureResult resizeFeatures(rhi::Extent2D extent);
-    RenderFeatureResult contributeFeatures(const RenderFeatureGraphContext& context);
-    void releaseFeatures() noexcept;
-
+    // Plans provider declarations without adding placeholder FrameGraph passes.
+    // PreparedSubmit returns owned requirements for the platform submit path;
+    // only an explicitly opted-in legacy pipeline composes this graph here.
     RenderFrameDirectorResult compose(const RenderFrameDirectorRequest& request) const;
 
 private:
@@ -87,7 +84,6 @@ private:
     RenderPassProviderRegistry passProviders_;
     SceneRuntimePayloadAdapter sceneRuntimePayloadAdapter_;
     SceneRuntimeWorldUiPassProvider sceneRuntimeWorldUiPassProvider_;
-    ExecutableRenderFeatureSet features_;
 };
 
 } // namespace arp::renderer

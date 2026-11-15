@@ -24,7 +24,7 @@ class InventoryBuildBoundaryTests(unittest.TestCase):
         for required in ("/tools/survivors/package_file_inventory.cpp", "/tools/io/file_inventory.cpp", "/tools/io/cold_tool_files.cpp",
                          "/src/core/io/file_service.cpp", "/src/core/hash/sha256.cpp"):
             self.assertIn(required, inputs)
-        for forbidden in ("/editor/", "/src/rhi/", "/src/renderer/", "/src/scriptvm/",
+        for forbidden in ("/editor/", "/src/rhi/", "/src/renderer/", "/src/script/",
                           "generated/shaders/", "arp_compile_shaders", "/examples/survivors/"):
             self.assertNotIn(forbidden, inputs)
 
@@ -34,7 +34,7 @@ class InventoryBuildBoundaryTests(unittest.TestCase):
                          "/tools/io/cold_tool_files.cpp", "/src/core/io/file_service.cpp"):
             self.assertIn(required, inputs)
         for forbidden in ("/tools/survivors/", "/editor/", "/src/rhi/", "/src/renderer/",
-                          "/src/scriptvm/", "arp_compile_shaders", "/examples/survivors/"):
+                          "/src/script/", "arp_compile_shaders", "/examples/survivors/"):
             self.assertNotIn(forbidden, inputs)
 
     def test_primary_shader_producer_consumes_the_shared_input_tool(self):

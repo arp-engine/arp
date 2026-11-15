@@ -1,8 +1,8 @@
 #pragma once
 
 #include "core/memory/cpu_allocator.h"
-#include "scriptvm/interpreter/eval.h"
-#include "scriptvm/plugin/cpp_plugin_importer.h"
+#include "script/interpreter/eval.h"
+#include "script/plugin/cpp_plugin_importer.h"
 #if !defined(ARP_SCRIPT_AOT_ONLY_TOOL)
 #include "tools/asset_importer/tool_script_sources.h"
 #endif
@@ -13,7 +13,7 @@ namespace arp::tools::asset_importer {
 
 struct ScriptRunResult {
     bool success = false;
-    scriptvm::Value value;
+    script::Value value;
     core::pmr::String diagnostics{&core::defaultCpuMemoryResource()};
 };
 
@@ -26,7 +26,7 @@ struct ScriptAotToolchain {
 
 class ScriptToolRunner final {
 public:
-    void setInvocationObserver(std::shared_ptr<scriptvm::ScriptInvocationObserver> observer)
+    void setInvocationObserver(std::shared_ptr<script::ScriptInvocationObserver> observer)
     {
         invocationObserver_ = std::move(observer);
     }
@@ -38,23 +38,23 @@ public:
         ScriptAotToolchain aotToolchain = {},
         std::filesystem::path sourceModuleRoot = {});
 
-    ScriptRunResult runFile(const std::filesystem::path& scriptPath,
-        const core::pmr::Vector<scriptvm::Value>& args = {});
+    ScriptRunResult runFile(
+        const std::filesystem::path& scriptPath, const core::pmr::Vector<script::Value>& args = {});
 
     ScriptRunResult runFileFunction(const std::filesystem::path& scriptPath,
         const char* functionName,
-        const core::pmr::Vector<scriptvm::Value>& args = {});
+        const core::pmr::Vector<script::Value>& args = {});
 
 #if !defined(ARP_SCRIPT_AOT_ONLY_TOOL)
     ScriptRunResult runPreparedFunction(const ToolScriptSources&,
         const char* functionName,
-        const core::pmr::Vector<scriptvm::Value>& args = {});
+        const core::pmr::Vector<script::Value>& args = {});
 #endif
 
     ScriptRunResult runPackageFunction(const std::filesystem::path& packageManifest,
         const char* moduleId,
         const char* functionName,
-        const core::pmr::Vector<scriptvm::Value>& args = {});
+        const core::pmr::Vector<script::Value>& args = {});
 
 private:
     std::filesystem::path projectRoot_;
@@ -63,9 +63,9 @@ private:
     std::filesystem::path hostLibrary_;
     std::filesystem::path sourceModuleRoot_;
     ScriptAotToolchain aotToolchain_;
-    std::shared_ptr<scriptvm::ScriptInvocationObserver> invocationObserver_;
+    std::shared_ptr<script::ScriptInvocationObserver> invocationObserver_;
 #if !defined(ARP_SCRIPT_AOT_ONLY_TOOL)
-    core::UniquePtr<scriptvm::CppPluginImporter> pluginImporter_;
+    core::UniquePtr<script::CppPluginImporter> pluginImporter_;
 #endif
 };
 

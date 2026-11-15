@@ -1,5 +1,7 @@
 #pragma once
+
 #include "cpu_quota_factory_fixture.h"
+#include "rhi/frontend/resource/resource_device_validation.h"
 #include "rhi/gpu_device.h"
 
 #include <cstdio>
@@ -16,8 +18,9 @@ public:
             rhi::OriginalDeviceNativeResultLossContract::lowering(device.backend());
         if (!resultDecision.bindingAvailable) {
             const auto allocations = core::defaultCpuAllocator().stats().allocationCount;
-            const auto* id =
+            const auto idStatus =
                 device.prepareOriginalDeviceNativeResultLoss({1u, true, 1u, 2u, bytes}, quota);
+            const auto* id = idStatus.diagnosticId();
             assert(id && std::string_view(id) == resultDecision.diagnostic && !quota->liveBytes());
             assert(allocations == core::defaultCpuAllocator().stats().allocationCount);
         }
@@ -31,8 +34,9 @@ public:
 #endif
         if (expected) {
             const auto allocations = core::defaultCpuAllocator().stats().allocationCount;
-            const auto* diagnostic =
+            const auto diagnosticStatus =
                 device.prepareOriginalDeviceNativeLoss({{1u, true, 1u, 1u, bytes}, 1u}, quota);
+            const auto* diagnostic = diagnosticStatus.diagnosticId();
             assert(diagnostic && std::string_view(diagnostic) == expected && !quota->liveBytes());
             assert(allocations == core::defaultCpuAllocator().stats().allocationCount);
         }
@@ -71,8 +75,7 @@ public:
         }
         assert(ResultContract::lowering(static_cast<rhi::Backend>(UINT32_MAX)).diagnostic);
         using Contract = rhi::OriginalDeviceNativeLossContract;
-        static_assert(
-            !std::is_default_constructible_v<rhi::OriginalDeviceLifetime::NativeLossReceiver>);
+        static_assert(!std::is_default_constructible_v<rhi::OriginalDeviceNativeLossReceiver>);
         static_assert(!std::is_copy_constructible_v<rhi::OriginalDeviceNativeLossBinding>);
         const rhi::OriginalDeviceNativeLossBudget budget{{1u, true, 1u, 1u, 65536u}, 1u};
         assert(!Contract::validateIntent(budget, 65536u));

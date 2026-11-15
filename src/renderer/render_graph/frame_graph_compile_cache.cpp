@@ -95,8 +95,44 @@ bool FrameGraphCompileCache::makeKey(const FrameGraph& graph)
         || encoder.maxBindlessGraphicsAccesses || encoder.retentionBudget || encoder.prototypeBatch)
         return false;
     Recipe key(key_);
-    key.scalar(1u);
+    key.scalar(5u);
+    key.scalar(encoder.validationMode);
+    key.scalar(encoder.ownedBatch.has_value());
+    if (encoder.ownedBatch) {
+        const auto& b = *encoder.ownedBatch;
+        key.scalar(b.contractVersion);
+        key.scalar(b.maxCommands);
+        key.scalar(b.maxCpuBytes);
+        key.scalar(b.maxResourceReferences);
+        key.scalar(b.maxRetainedResourceBytes);
+    }
+    key.scalar(encoder.ownedTransferBatch.has_value());
+    if (encoder.ownedTransferBatch) {
+        const auto& b = *encoder.ownedTransferBatch;
+        key.scalar(b.contractVersion);
+        key.scalar(b.domain);
+        key.scalar(b.maxCommands);
+        key.scalar(b.maxCpuBytes);
+        key.scalar(b.maxResourceReferences);
+        key.scalar(b.maxRetainedResourceBytes);
+    }
     key.text(encoder.label);
+    key.scalar(encoder.maxVertexBufferSlots.has_value());
+    if (encoder.maxVertexBufferSlots)
+        key.scalar(*encoder.maxVertexBufferSlots);
+    key.scalar(encoder.maxRecordedCommandCount.has_value());
+    if (encoder.maxRecordedCommandCount)
+        key.scalar(*encoder.maxRecordedCommandCount);
+    key.scalar(encoder.maxResourceOwners.has_value());
+    if (encoder.maxResourceOwners)
+        key.scalar(*encoder.maxResourceOwners);
+    key.scalar(encoder.maxDescriptorStorageBytes.has_value());
+    if (encoder.maxDescriptorStorageBytes)
+        key.scalar(*encoder.maxDescriptorStorageBytes);
+    key.scalar(encoder.maxIndexContentObservations);
+    key.scalar(encoder.maxIndexContentMetadataBytes);
+    key.scalar(encoder.maxStagingUploads);
+    key.scalar(encoder.maxStagingUploadMetadataBytes);
     key.scalar(graph.passCullingEnabled_);
     key.scalar(device_.transientAliasingSupported());
     key.scalar(std::getenv("WOCC_DISABLE_TRANSIENT_HEAP_ALIASING") != nullptr);

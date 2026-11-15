@@ -1,7 +1,7 @@
 #pragma once
 
-#include "rhi/frontend/command_render_pass_preparation.h"
-#include "rhi/frontend/command_render_pass_storage.h"
+#include "rhi/frontend/command/command_render_pass_preparation.h"
+#include "rhi/frontend/command/command_render_pass_storage.h"
 
 namespace arp::rhi_vulkan {
 

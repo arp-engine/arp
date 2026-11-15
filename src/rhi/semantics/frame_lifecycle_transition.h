@@ -1,5 +1,5 @@
 #pragma once
-#include "rhi/frontend/frame_lifecycle_model.h"
+#include "rhi/frontend/model/frame_lifecycle_model.h"
 
 namespace arp::rhi::semantics {
 using platform::PlatformLifecycleEvent;

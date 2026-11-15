@@ -30,10 +30,12 @@ def main():
             str(Path(args.output) / ('v' + str(version))), 60).run()
         if result.get('storageMrtGate') != storage_gate:
             raise RuntimeError('CONFORMANCE-STORAGE-WEBGL-GATE: ' + repr(result))
-        if (result.get('type') != 'ConformanceSampledExecution' or result.get('contractVersion') != 1
+        if (result.get('type') != 'ConformanceSampledExecution' or result.get('contractVersion') != 2
+                or result.get('observationSource') != 'ExternalTestReadPixels/1'
+                or result.get('sealedNativeReceipt') is not False
                 or result.get('frames') != 3 or result.get('verifiedPixels') != 9728
                 or result.get('workloadSha256') != 'sha256:' + hashlib.sha256(source).hexdigest()
-                or any(result.get(key) is not True for key in ('success', 'webGpuUnavailable', 'subscriptionsRetired', 'sealedOutputValidated', 'retiredAuditRejected'))
+                or any(result.get(key) is not True for key in ('success', 'webGpuUnavailable', 'subscriptionsRetired', 'actualOutputValidated', 'retiredExecutionRejected'))
                 or any(result.get(key) is not False for key in
                     ('gpuCompletionClaimed', 'productionReady', 'readinessPromoted', 'validatorOnly'))):
             raise RuntimeError('CONFORMANCE-SAMPLED-EXECUTION: ' + repr(result))
@@ -41,7 +43,7 @@ def main():
         'pipeline.html?conformanceSampledOnly=1&conformanceSampledVersion=2&conformanceSampledBudgetFault=1',
         str(Path(args.output) / 'upload-budget-rejected'), 60).run()
     if (rejected.get('success') is not False or rejected.get('frames') != 0
-            or rejected.get('diagnostic') != 'RHI-CONFORMANCE-SAMPLED-SOURCE-CREATION: RHI-WEBGL1-RESOURCE-CPU-ALLOCATION'
+            or rejected.get('diagnostic') != 'RHI-WEBGL1-RESOURCE-CPU-ALLOCATION'
             or rejected.get('subscriptionsRetired') is not True
             or rejected.get('gpuCompletionClaimed') is not False):
         raise RuntimeError('CONFORMANCE-SAMPLED-UPLOAD-BUDGET: ' + repr(rejected))

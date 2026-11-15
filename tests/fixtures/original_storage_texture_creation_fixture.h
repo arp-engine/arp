@@ -93,10 +93,11 @@ public:
                         == (version == 6u ? backend == Backend::Vulkan || backend == Backend::Metal
                                           : backend == Backend::WebGPU));
             }
-            const char* id = nullptr;
+
             auto quota = core::makeShared<core::CpuMemoryQuota>(cpuBytes);
             const auto allocations = core::defaultCpuAllocator().stats().allocationCount;
-            assert(!nullDevice.createOriginalContentTexture(d, b, quota, id) && id);
+            const auto contentRefusal99 = nullDevice.createOriginalContentTexture(d, b, quota);
+            assert(!contentRefusal99 && contentRefusal99.status().diagnosticId());
             assert(!quota->liveBytes()
                 && allocations == core::defaultCpuAllocator().stats().allocationCount);
             // Legacy content plans retain their exact profiles. Creation does
@@ -125,13 +126,16 @@ public:
         for (auto& owner : q)
             owner = core::makeShared<core::CpuMemoryQuota>(cpuBytes);
         const bool native = device->backend() != Backend::WebGPU;
-        require(device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, cpuBytes}, q[0]));
+        require(device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, cpuBytes}, q[0])
+                .diagnosticId());
         if (native)
             require(
-                device->prepareOriginalDeviceNativeResultLoss({1u, true, 1u, 2u, cpuBytes}, q[1]));
+                device->prepareOriginalDeviceNativeResultLoss({1u, true, 1u, 2u, cpuBytes}, q[1])
+                    .diagnosticId());
         else
             require(
-                device->prepareOriginalDeviceNativeLoss({{1u, true, 1u, 1u, cpuBytes}, 1u}, q[1]));
+                device->prepareOriginalDeviceNativeLoss({{1u, true, 1u, 1u, cpuBytes}, 1u}, q[1])
+                    .diagnosticId());
         constexpr auto buffers = 3u + 2u; // snapshot buffers + independent Results
         const auto views =
             1u + 2u * 2u + (executionCheck ? 2u : 0u); // attachment + sampled/storage for each mip
@@ -145,19 +149,21 @@ public:
         registration.maxDescriptorArenas = arenas;
         registration.maxDescriptorSets = sets;
         {
-            const char* lossId = nullptr;
-            const auto loss = device->observeOriginalDeviceNativeLoss(lossId);
-            require(lossId);
+
+            const auto loss = device->observeOriginalDeviceNativeLoss();
+            loss.status().requireSuccess();
             assert(loss);
-            require(device->prepareOriginalDescriptorNativeLossRegistration(
-                {native ? 1u : 3u, true}, registration, q[2], *loss));
+            require(device
+                    ->prepareOriginalDescriptorNativeLossRegistration(
+                        {native ? 1u : 3u, true}, registration, q[2], loss.value())
+                    .diagnosticId());
         }
         const auto d = descriptor();
         const char* id = nullptr;
         std::uint64_t texels = 0u;
         require(semantics::TextureUploadDestinationValidation::footprint(d, texels));
         const auto allocation =
-            native ? device->queryOriginalContentTextureAllocation(d, id, 6u) : texels;
+            native ? device->queryOriginalContentTextureAllocation(d, 6u).takeValue() : texels;
         require(id);
         assert(allocation);
         OriginalTextureContentCreationBudget budget{
@@ -165,7 +171,7 @@ public:
         const auto baseline = device->memoryStats().allocatedBytes;
         const auto make = [&] {
             core::CpuMemoryQuotaScope resource(q[3]);
-            return device->createOriginalContentTexture(d, budget, q[4], id);
+            return device->createOriginalContentTexture(d, budget, q[4]);
         };
         for (unsigned field = 0u; field < (native ? 3u : 2u); ++field) {
             auto bad = budget;
@@ -176,7 +182,8 @@ public:
             if (field == 2u)
                 --bad.maxNativeAllocationBytes;
             core::CpuMemoryQuotaScope resource(q[3]);
-            assert(!device->createOriginalContentTexture(d, bad, q[4], id) && id);
+            const auto contentRefusal184 = device->createOriginalContentTexture(d, bad, q[4]);
+            assert(!contentRefusal184 && contentRefusal184.status().diagnosticId());
             assert(!q[3]->liveBytes() && !q[4]->liveBytes()
                 && device->memoryStats().allocatedBytes == baseline);
         }
@@ -186,7 +193,7 @@ public:
             pressure.verify(peak, make);
             assert(device->memoryStats().allocatedBytes == baseline);
         }
-        auto texture = make();
+        auto texture = make().takeValue();
         require(id);
         assert(texture && texture->originalContentExclusive() && !texture->observeOriginalContent()
             && texture->state() == ResourceState::Undefined
@@ -197,7 +204,7 @@ public:
             vd.format = d.format;
             vd.usage = usage;
             core::CpuMemoryQuotaScope resource(q[3]);
-            auto view = device->createTextureView(*texture, vd);
+            auto view = device->createTextureView(*texture, vd).takeValue();
             assert(view);
         }
         for (std::uint32_t mip = 0u; mip < d.mipLevelCount; ++mip) {

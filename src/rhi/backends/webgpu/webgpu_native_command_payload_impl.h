@@ -1,60 +1,25 @@
 #pragma once
+#include "core/container/array_view.h"
 #include "core/memory/cpu_allocator.h"
 #include "core/runtime/completion_retention_pool.h"
+#include "rhi/backends/webgpu/webgpu_command_batch.h"
 #include "rhi/backends/webgpu/webgpu_command_inputs.h"
-#include "rhi/backends/webgpu/webgpu_native_indirect_processor.h"
 #include "rhi/backends/webgpu/webgpu_native_payloads.h"
-#include "rhi/backends/webgpu/webgpu_prototype_batch.h"
 #include "rhi/backends/webgpu/webgpu_query_pool.h"
 #include "rhi/backends/webgpu/webgpu_transfer_retention.h"
-#include "rhi/frontend/bindless_shader_package.h"
-#include "rhi/frontend/bindless_snapshot.h"
-#include "rhi/gpu_bindless.h"
 
 #include <atomic>
 #include <memory>
+#include <optional>
 
 namespace arp::rhi_webgpu {
 
-struct WebGpuRetainedZeroBaseProducer {
-    explicit WebGpuRetainedZeroBaseProducer(
-        std::shared_ptr<const WebGpuNativeZeroBaseIndirectProducer> value)
-        : producer(std::move(value))
-    {}
-
-    WebGpuRetainedZeroBaseProducer(const WebGpuRetainedZeroBaseProducer&) = delete;
-    WebGpuRetainedZeroBaseProducer(WebGpuRetainedZeroBaseProducer&&) noexcept = default;
-
-    ~WebGpuRetainedZeroBaseProducer()
-    {
-        if (producer)
-            producer->recordings_.release(1u);
-    }
-
-    std::shared_ptr<const WebGpuNativeZeroBaseIndirectProducer> producer;
-};
-
-struct WebGpuZeroBaseProducerRetention {
-    core::pmr::Vector<WebGpuRetainedZeroBaseProducer> producers{&core::defaultCpuMemoryResource()};
-
-    struct Processor {
-        std::shared_ptr<const WebGpuNativeIndirectProcessor> payload;
-        rhi::BindlessIndirectProcessorRecordingLease lease;
-        bool consumerRequired = false;
-        bool consumerDrawRecorded = false;
-    };
-
-    core::pmr::Vector<Processor> processors{&core::defaultCpuMemoryResource()};
-};
-
 struct WebGpuProducerCompletionOwner {
-    explicit WebGpuProducerCompletionOwner(
-        std::uint32_t capacity, std::uint32_t transferCapacity = 0u)
-        : retained(capacity), ordinaryTransfers(transferCapacity)
+    explicit WebGpuProducerCompletionOwner(std::uint32_t transferCapacity)
+        : ordinaryTransfers(transferCapacity)
     {}
 
     ~WebGpuProducerCompletionOwner();
-    core::runtime::CompletionRetentionPool<WebGpuZeroBaseProducerRetention> retained;
     core::runtime::CompletionRetentionPool<WebGpuOrdinaryTransferRetention> ordinaryTransfers;
     std::shared_ptr<core::CpuMemoryQuota> transferPreparationQuota;
 #if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
@@ -73,27 +38,6 @@ struct WebGpuOrdinaryTransferCompletionCallback {
     core::runtime::CompletionRetentionPool<WebGpuOrdinaryTransferRetention>::Ticket ticket;
 };
 
-struct WebGpuProducerCompletionCallback {
-    ~WebGpuProducerCompletionCallback()
-    {
-        if (owner)
-            owner->retained.cancel(ticket);
-    }
-
-    std::shared_ptr<WebGpuProducerCompletionOwner> owner;
-    core::runtime::CompletionRetentionPool<WebGpuZeroBaseProducerRetention>::Ticket ticket;
-};
-
-#if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
-struct WebGpuBindlessFaultReadbackCallbackState {
-    ~WebGpuBindlessFaultReadbackCallbackState();
-    WGPUBuffer destination = nullptr;
-    std::shared_ptr<WebGpuNativeBufferPayload> latch;
-    std::shared_ptr<WebGpuRhiBindlessFaultReadback> result;
-    rhi::BindlessFaultSubmissionLease lease;
-};
-#endif
-
 struct WebGpuNativeCommandPayload::Impl {
     std::shared_ptr<WebGpuNativeCommandStats> stats;
     std::uint32_t pushConstantUploadRingByteCapacity = 0;
@@ -101,13 +45,12 @@ struct WebGpuNativeCommandPayload::Impl {
     std::uint32_t pushConstantOffsetAlignment = 0;
     std::uint32_t pushConstantDynamicBindingSize = 0;
     std::uint32_t pushConstantUploadRingOffset = 0;
-    std::uint64_t pushConstantSubmissionSerial = 0;
     bool finished = false;
     bool submitted = false;
     bool ordinaryTransfer = false;
     bool ordinaryPrepared = false;
-    std::shared_ptr<class WebGpuConformanceClearFrame> conformanceClear;
-    core::UniquePtr<class WebGpuPrototypeBatch> prototypeBatch;
+
+    core::UniquePtr<class WebGpuCommandBatch> commandBatch;
     // Lifetime/identity marker only. Distinct typed wrappers validate their own
     // authentic admission; this owner has no cast or execution interface.
     std::shared_ptr<const void> canonicalColdAdmission;
@@ -126,13 +69,18 @@ struct WebGpuNativeCommandPayload::Impl {
     const std::uint64_t recordingIdentity = rhi::allocateGpuResourceId().value;
     std::uint64_t timingFrameSerial = 0u;
     bool timingResolved = false;
-    core::pmr::Vector<WebGpuNativeDescriptorSetGroupLowering> activeDescriptorSetGroups;
+    core::ArrayView<WebGpuNativeDescriptorSetGroupLowering> activeDescriptorSetGroups;
     core::pmr::Vector<rhi::TextureFormat> activeRenderPassColorFormats;
     rhi::TextureFormat activeRenderPassDepthStencilFormat = rhi::TextureFormat::Unknown;
     std::uint32_t activeRenderPassSampleCount = 1u;
     bool activeInputAttachmentLoweringValidated = false;
     std::uint64_t activeShaderPackageHash = 0;
+    std::shared_ptr<const void> activePipelineOwner;
     const WebGpuNativeRenderPipelinePayload* activeRenderPipeline = nullptr;
+    // Bundles inherit these encoder values; pipeline descriptors alone cannot
+    // describe a later explicit viewport/scissor update.
+    std::optional<rhi::ViewportState> activeViewport;
+    std::optional<rhi::ScissorState> activeScissor;
 
 #if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
     WGPUDevice device = nullptr;
@@ -159,9 +107,9 @@ struct WebGpuNativeCommandPayload::Impl {
     // The physical binding is reflection-owned too; retaining only the group
     // would leave the native bind-group payload dependent on binding(0).
     std::uint32_t pushConstantBinding = UINT32_MAX;
-    core::pmr::Vector<WGPUBindGroupLayout> activeDescriptorGroupLayouts;
-    core::pmr::Vector<WebGpuNativeDescriptorBindingLowering> activeDescriptorBindings;
-    core::pmr::Vector<WebGpuNativeDescriptorTableLowering> activeDescriptorTables;
+    core::ArrayView<WGPUBindGroupLayout> activeDescriptorGroupLayouts;
+    core::ArrayView<WebGpuNativeDescriptorBindingLowering> activeDescriptorBindings;
+    core::ArrayView<WebGpuNativeDescriptorTableLowering> activeDescriptorTables;
 
     struct BoundDescriptorSet {
         std::uint32_t logicalSet = 0u;
@@ -170,7 +118,12 @@ struct WebGpuNativeCommandPayload::Impl {
     };
 
     core::pmr::Vector<BoundDescriptorSet> boundDescriptorSets;
+    core::ArrayView<WebGpuNativePhysicalDescriptorBinding> activePhysicalBindings;
+    core::pmr::Vector<WGPUBindGroupEntry> candidateDescriptorEntries;
     core::pmr::Vector<WGPUBindGroup> activeDescriptorGroups;
+    core::pmr::Vector<core::pmr::Vector<std::uint32_t>> activeDescriptorOffsets;
+    std::uint32_t missingDescriptorGroups = 0u;
+    core::pmr::Vector<std::uint32_t> candidateDescriptorOffsets{&core::defaultCpuMemoryResource()};
     core::pmr::Vector<std::shared_ptr<WebGpuRhiQueryPoolPayload>> retainedTimingPools;
 
     struct RecordedTimestampQuery {
@@ -187,51 +140,7 @@ struct WebGpuNativeCommandPayload::Impl {
 
     core::pmr::Vector<RecordedTimestampQuery> recordedTimestampQueries;
     core::pmr::Vector<PendingTimestampReadback> pendingTimestampReadbacks;
-    core::pmr::Vector<std::shared_ptr<WebGpuNativeBufferPayload>> retainedBindlessFaultLatches;
 
-    struct RetainedBindlessPipeline {
-        std::shared_ptr<const void> pipeline;
-        std::shared_ptr<const rhi::BindlessAuthorization> authorization;
-    };
-
-    core::pmr::Vector<RetainedBindlessPipeline> retainedBindlessPipelines;
-    core::pmr::Vector<std::shared_ptr<const void>> retainedBindlessSnapshots;
-    core::UniquePtr<WebGpuProducerCompletionCallback> producerCompletion;
-
-    struct LeasedBindlessFaultLatch {
-        std::shared_ptr<const rhi::BindlessSnapshot> snapshot;
-        rhi::BindlessFaultSubmissionLease lease;
-    };
-
-    core::pmr::Vector<LeasedBindlessFaultLatch> leasedBindlessFaultLatches;
-
-    struct PendingBindlessFaultReadback {
-        std::shared_ptr<WebGpuNativeBufferPayload> latch;
-        WGPUBuffer destination = nullptr;
-        std::shared_ptr<WebGpuRhiBindlessFaultReadback> result;
-        rhi::BindlessFaultSubmissionLease lease;
-        std::uint64_t snapshotGeneration = 0u;
-        core::UniquePtr<WebGpuBindlessFaultReadbackCallbackState> callback;
-    };
-
-    core::pmr::Vector<core::UniquePtr<WebGpuBindlessFaultReadbackCallbackState>>
-        preparedBindlessFaultReadbacks;
-    core::pmr::Vector<PendingBindlessFaultReadback> pendingBindlessFaultReadbacks;
-
-    struct BindlessFaultOutcome {
-        std::uint64_t snapshotGeneration = 0u;
-        std::shared_ptr<WebGpuRhiBindlessFaultReadback> result;
-    };
-
-    core::pmr::Vector<BindlessFaultOutcome> bindlessFaultOutcomes;
-
-    struct ProcessorFaultOutcome {
-        std::uint64_t identity = 0u;
-        std::uint64_t snapshotGeneration = 0u;
-        std::shared_ptr<WebGpuRhiBindlessFaultReadback> result;
-    };
-
-    core::pmr::Vector<ProcessorFaultOutcome> processorFaultOutcomes;
     // Keep the shared native view payload alive until this command payload is
     // destroyed.  The encoder stores only the raw view handle in its native
     // attachment descriptor, so a transient frame resource must not release

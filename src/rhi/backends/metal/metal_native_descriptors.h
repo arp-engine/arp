@@ -3,7 +3,7 @@
 #include "rhi/backends/metal/metal_binding_facts.h"
 #include "rhi/backends/metal/metal_native_resources.h"
 #include "rhi/backends/metal/metal_resource_ownership.h"
-#include "rhi/frontend/bindless_compute_binding.h"
+#include "rhi/frontend/bindless/bindless_compute_binding.h"
 #include "rhi/gpu_descriptors.h"
 
 #include <array>

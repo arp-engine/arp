@@ -71,11 +71,13 @@ class ModuleDef:
                  resources: List[str] = None,
                  condition: Optional[str] = None,
                  output_name: Optional[str] = None,
-                 static_on_web: bool = False):
+                 static_on_web: bool = False,
+                 private_deps: List[str] = None):
         self.name = name
-        self.type = type_  # "library", "shared", "executable"
+        self.type = type_  # "library", "interface", "shared", "executable"
         self.srcs = srcs or []
         self.deps = deps or []
+        self.private_deps = private_deps or []
         self.include_dirs = include_dirs or []
         self.compile_defs = compile_defs or {}
         self.link_flags = link_flags or []
@@ -181,14 +183,14 @@ def _auto_discover_modules() -> Dict[str, ModuleDef]:
             deps=["arp_core_foundation", "arp_network_http_transport"])
 
     plugin_build_srcs = [
-        "src/scriptvm/plugin/plugin_host_text_reader.cpp",
-        "src/scriptvm/plugin/script_source_snapshot.cpp",
-        "src/scriptvm/plugin/compiler_toolchain_layout.cpp",
-        "src/scriptvm/plugin/immutable_build_input_snapshot.cpp",
+        "src/script/plugin/plugin_host_text_reader.cpp",
+        "src/script/plugin/script_source_snapshot.cpp",
+        "src/script/plugin/compiler_toolchain_layout.cpp",
+        "src/script/plugin/immutable_build_input_snapshot.cpp",
     ]
     if all(_exists(path) for path in plugin_build_srcs):
-        modules["arp_scriptvm_plugin_build"] = ModuleDef(
-            "arp_scriptvm_plugin_build", "library", srcs=plugin_build_srcs,
+        modules["arp_script_plugin_build"] = ModuleDef(
+            "arp_script_plugin_build", "library", srcs=plugin_build_srcs,
             include_dirs=["src"], deps=["arp_core"])
 
     # ============================================================
@@ -206,61 +208,61 @@ def _auto_discover_modules() -> Dict[str, ModuleDef]:
     # ============================================================
     # 脚本 VM (ArpScript)
     # ============================================================
-    scriptvm_runtime_srcs = _find_srcs("src/scriptvm/runtime") + [
-        "src/scriptvm/plugin/cpp_plugin_importer.cpp",
-        "src/scriptvm/plugin/plugin_services.cpp",
-        "src/scriptvm/plugin/plugin_registrar.cpp",
-        "src/scriptvm/plugin/static_plugin_catalog.cpp",
-        "src/scriptvm/plugin/plugin_runtime_scope.cpp",
+    script_runtime_srcs = _find_srcs("src/script/runtime") + [
+        "src/script/plugin/cpp_plugin_importer.cpp",
+        "src/script/plugin/plugin_services.cpp",
+        "src/script/plugin/plugin_registrar.cpp",
+        "src/script/plugin/static_plugin_catalog.cpp",
+        "src/script/plugin/plugin_runtime_scope.cpp",
     ]
-    if scriptvm_runtime_srcs:
-        modules["arp_scriptvm_runtime"] = ModuleDef(
-            "arp_scriptvm_runtime", "library",
-            srcs=scriptvm_runtime_srcs,
+    if script_runtime_srcs:
+        modules["arp_script_runtime"] = ModuleDef(
+            "arp_script_runtime", "library",
+            srcs=script_runtime_srcs,
             include_dirs=["src"],
-            deps=["arp_core", "arp_reflection", "arp_scriptvm_plugin_build"],
+            deps=["arp_core", "arp_reflection", "arp_script_plugin_build"],
         )
-    scriptvm_ir_srcs = _find_srcs("src/scriptvm/ir")
-    if scriptvm_ir_srcs:
-        modules["arp_scriptvm_ir"] = ModuleDef(
-            "arp_scriptvm_ir", "library",
-            srcs=scriptvm_ir_srcs,
+    script_ir_srcs = _find_srcs("src/script/ir")
+    if script_ir_srcs:
+        modules["arp_script_ir"] = ModuleDef(
+            "arp_script_ir", "library",
+            srcs=script_ir_srcs,
             include_dirs=["src"],
             deps=["arp_core", "arp_reflection"],
         )
-    scriptvm_frontend_srcs = _find_srcs("src/scriptvm/compile")
-    if scriptvm_frontend_srcs:
-        modules["arp_scriptvm_frontend"] = ModuleDef(
-            "arp_scriptvm_frontend", "library",
-            srcs=scriptvm_frontend_srcs,
+    script_frontend_srcs = _find_srcs("src/script/compile")
+    if script_frontend_srcs:
+        modules["arp_script_frontend"] = ModuleDef(
+            "arp_script_frontend", "library",
+            srcs=script_frontend_srcs,
             include_dirs=["src"],
-            deps=["arp_core", "arp_reflection", "arp_scriptvm_ir"],
+            deps=["arp_core", "arp_reflection", "arp_script_ir"],
         )
-    scriptvm_interpreter_srcs = _find_srcs("src/scriptvm/interpreter")
-    if scriptvm_interpreter_srcs:
-        modules["arp_scriptvm_interpreter"] = ModuleDef(
-            "arp_scriptvm_interpreter", "library",
-            srcs=scriptvm_interpreter_srcs,
+    script_interpreter_srcs = _find_srcs("src/script/interpreter")
+    if script_interpreter_srcs:
+        modules["arp_script_interpreter"] = ModuleDef(
+            "arp_script_interpreter", "library",
+            srcs=script_interpreter_srcs,
             include_dirs=["src"],
-            deps=["arp_core", "arp_reflection", "arp_scriptvm_runtime",
-                  "arp_scriptvm_plugin_build",
-                  "arp_scriptvm_ir", "arp_scriptvm_frontend"],
+            deps=["arp_core", "arp_reflection", "arp_script_runtime",
+                  "arp_script_plugin_build",
+                  "arp_script_ir", "arp_script_frontend"],
         )
     # AOT is intentionally split into a production DirectNative runtime and
     # tooling. Only ABI-v2 sources are discovered by the engine build graph.
-    scriptvm_aot_tooling_srcs = [
+    script_aot_tooling_srcs = [
         path for path in (
-            "src/scriptvm/aot/aot_codegen_v5.cpp",
-            "src/scriptvm/aot/aot_package.cpp",
+            "src/script/aot/aot_codegen_v5.cpp",
+            "src/script/aot/aot_package.cpp",
         ) if _exists(path)
     ]
-    if scriptvm_aot_tooling_srcs:
-        modules["arp_scriptvm_aot_tooling"] = ModuleDef(
-            "arp_scriptvm_aot_tooling", "library",
-            srcs=scriptvm_aot_tooling_srcs,
+    if script_aot_tooling_srcs:
+        modules["arp_script_aot_tooling"] = ModuleDef(
+            "arp_script_aot_tooling", "library",
+            srcs=script_aot_tooling_srcs,
             include_dirs=["src"],
-            deps=["arp_core", "arp_reflection", "arp_scriptvm_runtime",
-                  "arp_scriptvm_ir", "arp_scriptvm_frontend"],
+            deps=["arp_core", "arp_reflection", "arp_script_runtime",
+                  "arp_script_ir", "arp_script_frontend"],
         )
 
     # ============================================================
@@ -305,12 +307,6 @@ def _auto_discover_modules() -> Dict[str, ModuleDef]:
             deps=["arp_animation", "arp_asset_import_deps"],
         )
 
-    pcg_srcs = _find_srcs("src/pcg")
-    if pcg_srcs:
-        modules["arp_pcg"] = ModuleDef(
-            "arp_pcg", "library", srcs=pcg_srcs,
-            include_dirs=["src"], deps=["arp_core"])
-
     # ============================================================
     # Unity 导入工具
     # ============================================================
@@ -333,7 +329,7 @@ def _auto_discover_modules() -> Dict[str, ModuleDef]:
             srcs=resource_srcs,
             include_dirs=["src", "tools/unity_import"],
             deps=["arp_reflection", "arp_assets", "arp_unity_import",
-                  "arp_fkyaml_headers", "arp_audio", "arp_shader"],
+                  "arp_fkyaml_headers", "arp_audio_runtime", "arp_shader"],
         )
 
     # ============================================================
@@ -376,7 +372,11 @@ def _auto_discover_modules() -> Dict[str, ModuleDef]:
     # ============================================================
     # 3D / 2D / Input
     # ============================================================
-    _3d_srcs = _find_srcs("src/3d")
+    terrain_integration_srcs = _find_srcs("src/3d/terrain/integration")
+    _3d_srcs = [source for source in _find_srcs("src/3d")
+                if source not in terrain_integration_srcs
+                and source not in ('src/3d/bvh.cpp', 'src/3d/dynamic_aabb_tree.cpp',
+                                   'src/3d/cloud_types.cpp', 'src/3d/fog_types.cpp')]
     if _3d_srcs:
         modules["arp_3d"] = ModuleDef(
             "arp_3d", "library",
@@ -385,13 +385,26 @@ def _auto_discover_modules() -> Dict[str, ModuleDef]:
             deps=["arp_scene", "arp_animation", "arp_physics"],
         )
 
-    _2d_srcs = _find_srcs("src/2d")
+    if terrain_integration_srcs:
+        modules["arp_terrain_scene_runtime"] = ModuleDef(
+            "arp_terrain_scene_runtime", "library",
+            srcs=terrain_integration_srcs,
+            include_dirs=["src"],
+            deps=["arp_renderer", "arp_3d", "arp_resource"],
+        )
+
+    sprite_resource_srcs = _find_srcs("src/2d", ["sprite_resources.cpp"])
+    if sprite_resource_srcs:
+        modules["arp_sprite_resources"] = ModuleDef(
+            "arp_sprite_resources", "library", srcs=sprite_resource_srcs,
+            include_dirs=["src"], deps=["arp_resource", "arp_assets"])
+    _2d_srcs = [s for s in _find_srcs("src/2d") if s not in sprite_resource_srcs]
     if _2d_srcs:
         modules["arp_2d"] = ModuleDef(
             "arp_2d", "library",
             srcs=_2d_srcs,
             include_dirs=["src"],
-            deps=["arp_scene"],
+            deps=["arp_scene", "arp_sprite_resources"],
         )
 
     input_srcs = _find_srcs("src/input")
@@ -408,11 +421,15 @@ def _auto_discover_modules() -> Dict[str, ModuleDef]:
     # ============================================================
     audio_srcs = _find_srcs("src/audio")
     if audio_srcs:
+        modules["arp_audio_runtime"] = ModuleDef(
+            "arp_audio_runtime", "library",
+            srcs=[s for s in audio_srcs if not s.endswith('/audio_components.cpp')],
+            include_dirs=["src", "3rd/miniaudio"], deps=["arp_core"])
         modules["arp_audio"] = ModuleDef(
             "arp_audio", "library",
-            srcs=audio_srcs,
-            include_dirs=["src", "3rd/miniaudio"],
-            deps=["arp_core", "arp_scene"],
+            srcs=[s for s in audio_srcs if s.endswith('/audio_components.cpp')],
+            include_dirs=["src"],
+            deps=["arp_audio_runtime", "arp_scene"],
         )
 
     # ============================================================
@@ -428,15 +445,32 @@ def _auto_discover_modules() -> Dict[str, ModuleDef]:
         )
 
     ui_srcs = _find_srcs("src/ui")
+    ui_render_resource_srcs = _find_srcs("src/ui", ["ui_atlas_metadata_resource.cpp",
+        "ui_atlas_image_resource.cpp", "ui_font_set_resource.cpp", "ui_bitmap_font_resource.cpp"])
+    if ui_render_resource_srcs:
+        modules["arp_ui_render_resources"] = ModuleDef(
+            "arp_ui_render_resources", "library", srcs=ui_render_resource_srcs,
+            include_dirs=["src"], deps=["arp_resource", "arp_ui_font", "arp_sprite_resources"])
     # 字体来源、缓存和 FreeType 实现只归 arp_ui_font。
-    ui_runtime_srcs = [s for s in ui_srcs if s not in ui_font_srcs]
+    ui_presentation_srcs = _find_srcs("src/ui/presentation")
+    ui_runtime_srcs = [s for s in ui_srcs
+                       if s not in ui_font_srcs and s not in ui_presentation_srcs
+                       and s not in ui_render_resource_srcs]
     if ui_runtime_srcs:
         modules["arp_ui_runtime"] = ModuleDef(
             "arp_ui_runtime", "library",
             srcs=ui_runtime_srcs,
             include_dirs=["src"],
             deps=["arp_input", "arp_scene", "arp_resource", "arp_ui_font",
-                  "arp_assets", "arp_fkyaml_headers"],
+                  "arp_assets", "arp_fkyaml_headers", "arp_ui_render_resources"],
+        )
+
+    if ui_presentation_srcs:
+        modules["arp_ui_presentation_resources"] = ModuleDef(
+            "arp_ui_presentation_resources", "library",
+            srcs=ui_presentation_srcs,
+            include_dirs=["src"],
+            deps=["arp_ui_runtime", "arp_renderer"],
         )
 
     # ============================================================
@@ -469,6 +503,10 @@ def _auto_discover_modules() -> Dict[str, ModuleDef]:
             srcs=rg_srcs,
             deps=["arp_core", "arp_render_graph_rhi_plan"],
         )
+        modules["arp_test_frame_graph_execution"] = ModuleDef(
+            "arp_test_frame_graph_execution", "library",
+            srcs=["tests/fixtures/frame_graph_rhi_execution_fixture.cpp"],
+            include_dirs=[".", "src"], deps=["arp_render_graph"])
 
     # ============================================================
     # Platform (shared contracts plus explicitly routed OS implementations)
@@ -519,13 +557,16 @@ def _auto_discover_modules() -> Dict[str, ModuleDef]:
     rr_srcs = [s for s in rr_srcs_all
                if "render_graph/" not in s
                and "deployment/" not in s
+               and s != 'src/renderer/scene/render_scene.cpp'
                and "rhi_draw_plan_bridge.cpp" not in s]
     if rr_srcs:
         modules["arp_renderer"] = ModuleDef(
             "arp_renderer", "library",
             srcs=rr_srcs,
             deps=["arp_render_graph", "arp_renderer_rhi_contracts",
-                  "arp_3d", "arp_2d", "arp_ui_runtime", "arp_assets"],
+                  "arp_terrain", "arp_vegetation", "arp_shader",
+                  "arp_ui_render_resources", "arp_assets", "arp_resource",
+                  "arp_render_world_contracts"],
         )
 
     # ============================================================
@@ -543,33 +584,28 @@ def _auto_discover_modules() -> Dict[str, ModuleDef]:
     # ============================================================
     # RHI Core + Backends
     # ============================================================
-    rhi_base = _find_srcs("src/rhi")
-    # 排除 backends/ (vulkan/metal/webgpu 各独立模块) 和 semantics/ 目录。
-    # 但保留 null backend —— 它是 RHI 核心的一部分，所有测试都需要。
-    rhi_core = [s for s in rhi_base
-                if "semantics/" not in s
-                and ("backends/" not in s or "backends/null/" in s)]
-    if rhi_core:
-        modules["arp_rhi"] = ModuleDef(
-            "arp_rhi", "library",
-            srcs=rhi_core,
-            include_dirs=["src"],
-            deps=["arp_core"],
-        )
-
-    # RHI Semantics
-    sem_srcs_all = _find_srcs("src/rhi/semantics")
-    # WebGPU bridge/telemetry files live here — they are in the semantics namespace.
-    webgpu_bridge = [s for s in _find_srcs("src/rhi/backends/webgpu")
-                     if "bridge" in s or "telemetry" in s]
-    sem_srcs = sem_srcs_all + webgpu_bridge
-    if sem_srcs:
-        modules["arp_rhi_semantics"] = ModuleDef(
-            "arp_rhi_semantics", "library",
-            srcs=sem_srcs,
-            include_dirs=["src"],
-            deps=["arp_rhi"],
-        )
+    # RHI source ownership follows the same one-way graph as the configured
+    # root and standalone builds. Never fold validators into the public runtime.
+    modules["arp_rhi_contracts"] = ModuleDef(
+        "arp_rhi_contracts", "interface", include_dirs=["src"],
+        deps=["arp_core", "arp_fkyaml_headers"])
+    modules["arp_rhi_semantics"] = ModuleDef(
+        "arp_rhi_semantics", "library", srcs=_find_srcs("src/rhi/semantics"),
+        include_dirs=["src"], deps=["arp_rhi_contracts", "arp_core"])
+    modules["arp_rhi"] = ModuleDef(
+        "arp_rhi", "library", srcs=_find_srcs("src/rhi/frontend"),
+        include_dirs=["src"], deps=["arp_rhi_contracts", "arp_rhi_semantics", "arp_core"],
+        private_deps=["arp_shader"])
+    modules["arp_rhi_null"] = ModuleDef(
+        "arp_rhi_null", "library", srcs=_find_srcs("src/rhi/backends/null"),
+        include_dirs=["src"], deps=["arp_rhi"])
+    modules["arp_test_null_hidden_frame"] = ModuleDef(
+        "arp_test_null_hidden_frame", "library",
+        srcs=["tests/fixtures/null_hidden_frame_fixture.cpp"],
+        include_dirs=[".", "src"], deps=["arp_rhi"])
+    modules["arp_rhi_conformance"] = ModuleDef(
+        "arp_rhi_conformance", "library", srcs=_find_srcs("src/rhi/conformance"),
+        include_dirs=["src"], deps=["arp_rhi"])
 
     # RHI Vulkan backend
     vk_srcs = _find_srcs("src/rhi/backends/vulkan")
@@ -578,7 +614,7 @@ def _auto_discover_modules() -> Dict[str, ModuleDef]:
             "arp_rhi_vulkan", "library",
             srcs=vk_srcs,
             include_dirs=["src"],
-            deps=["arp_rhi_semantics", "arp_shader"],
+            deps=["arp_rhi", "arp_shader"],
         )
 
     # RHI Metal backend
@@ -600,7 +636,7 @@ def _auto_discover_modules() -> Dict[str, ModuleDef]:
             "arp_rhi_metal", "library",
             srcs=mt_common,
             include_dirs=["src"],
-            deps=["arp_rhi_semantics"],
+            deps=["arp_rhi"],
             platform_srcs={
                 "apple": mt_mm,
                 "non_apple": mt_non_apple,
@@ -630,11 +666,8 @@ def _auto_discover_modules() -> Dict[str, ModuleDef]:
             condition="BUILD_PLATFORM == 'ios'",
         )
 
-    # RHI WebGPU backend
-    wgpu_srcs_all = _find_srcs("src/rhi/backends/webgpu")
-    # 排除已经在 semantics 里的 bridge 文件
-    wgpu_srcs = [s for s in wgpu_srcs_all
-                 if "bridge" not in s and "telemetry" not in s]
+    # RHI WebGPU backend: no backend implementation is compiled into semantics.
+    wgpu_srcs = _find_srcs("src/rhi/backends/webgpu")
     if wgpu_srcs:
         modules["arp_rhi_webgpu"] = ModuleDef(
             "arp_rhi_webgpu", "library",
@@ -644,7 +677,7 @@ def _auto_discover_modules() -> Dict[str, ModuleDef]:
             # backend-private lowering implementation.  This dependency is
             # intentionally below the RHI abstraction: arp_shader depends only
             # on core/fkYAML and never depends on any RHI backend.
-            deps=["arp_rhi_semantics", "arp_shader"],
+            deps=["arp_rhi", "arp_shader"],
         )
 
     # ============================================================
@@ -706,20 +739,23 @@ def _discover_test_modules() -> Dict[str, ModuleDef]:
 
     # (测试源文件相对路径, CMake target 名, 依赖库列表,
     #  [可选] link_flags, extra_includes, build condition, extra_sources)
-    scriptvm_core_deps = [
-        "arp_scriptvm_runtime",
-        "arp_scriptvm_ir",
-        "arp_scriptvm_frontend",
-        "arp_scriptvm_interpreter",
-        "arp_scriptvm_aot_tooling",
+    script_core_deps = [
+        "arp_script_runtime",
+        "arp_script_ir",
+        "arp_script_frontend",
+        "arp_script_interpreter",
+        "arp_script_aot_tooling",
     ]
     test_configs = [
+        ("tests/integration/particle_system_tests.cpp",
+         "arp_particle_system_tests", ["arp_renderer"]),
+        ("tests/smoke/particle_system_hidden_smoke.cpp",
+         "arp_particle_system_hidden_smoke_tests", ["arp_renderer"]),
+        ("tests/smoke/rhi_particle_textured_hidden_smoke.cpp",
+         "arp_rhi_particle_textured_hidden_smoke", ["arp_renderer", "arp_rhi_null"]),
         ("tests/unit/cpu_allocator_lifetime_tests.cpp",
          "arp_cpu_allocator_lifetime_tests",
          ["arp_core"]),
-        ("tests/integration/terrain_heightfield_tests.cpp",
-         "arp_terrain_heightfield_tests",
-         ["arp_pcg"]),
         ("tests/integration/physics_l2_contract_tests.cpp",
          "arp_physics_l2_contract_tests",
          ["arp_physics"],
@@ -759,10 +795,27 @@ def _discover_test_modules() -> Dict[str, ModuleDef]:
         # contract test so all RHI backends share the same logical vocabulary.
         ("tests/contract/rhi_descriptor_contract_tests.cpp",
          "arp_rhi_descriptor_contract_tests",
-         ["arp_rhi", "arp_rhi_semantics"]),
+         ["arp_rhi", "arp_rhi_semantics", "arp_rhi_webgpu"]),
         ("tests/integration/rhi_device_validation_tests.cpp",
          "arp_rhi_device_validation_tests",
          ["arp_rhi", "arp_rhi_semantics"]),
+        ("tests/integration/renderer_rhi_production_frame_tests.cpp",
+         "arp_renderer_rhi_production_frame_tests",
+         ["arp_renderer", "arp_rhi_null"],
+         ["-static-libstdc++", "-static-libgcc"]),
+        ("tests/integration/rhi_command_encoder_base_tests.cpp",
+         "arp_rhi_command_encoder_base_tests", ["arp_rhi_null"]),
+        ("tests/contract/rhi_recording_lifecycle_tests.cpp",
+         "arp_rhi_recording_lifecycle_tests", ["arp_rhi_null"]),
+        ("tests/integration/render_graph_rhi_execution_tests.cpp",
+         "arp_render_graph_rhi_execution_tests",
+         ["arp_test_frame_graph_execution", "arp_rhi_null"], [], ["tests"]),
+        ("tests/contract/rhi_operation_result_tests.cpp",
+         "arp_rhi_operation_result_tests", ["arp_rhi_contracts", "arp_core"]),
+        ("tests/contract/rhi_device_diagnostic_tests.cpp",
+         "arp_rhi_device_diagnostic_tests", ["arp_rhi_null"]),
+        ("tests/contract/rhi_device_runtime_tests.cpp",
+         "arp_rhi_device_runtime_tests", ["arp_rhi_null"]),
         # Dynamic viewport/scissor L2 command contract test (Phase 1.5a).
         # Covers L2 validation, pipeline-state lowering parity across all
         # four backends, runtime command lowering parity, and the [VS-Exxx]
@@ -861,9 +914,6 @@ def _discover_test_modules() -> Dict[str, ModuleDef]:
         ("tests/unit/core_math_tests.cpp",
          "arp_core_math_tests",
          ["arp_core"]),
-        ("tests/unit/poisson_scatter_tests.cpp",
-         "arp_poisson_scatter_tests",
-         ["arp_core"]),
         # DDGI Chebyshev visibility weight unit test (Phase 2.1).
         # Mirrors the shader contract from ddgi.slang:439-459 (chebyshevWeight).
         # Pure scalar math, no engine dependency; re-declares the formula
@@ -907,72 +957,72 @@ def _discover_test_modules() -> Dict[str, ModuleDef]:
         # environments without an output device do not run it through CTest.
         ("tests/smoke/audio_backend_smoke.cpp", "arp_audio_backend_smoke", ["arp_audio"]),
         # ArpScript VM unit tests (Phase 1: hand-authored bytecode).
-        ("tests/unit/scriptvm_vm_tests.cpp",
-         "arp_scriptvm_vm_tests",
-         scriptvm_core_deps),
+        ("tests/unit/script_vm_tests.cpp",
+         "arp_script_vm_tests",
+         script_core_deps),
         # ArpScript VM smoke (headless, no window).
-        ("tests/smoke/scriptvm_vm_smoke.cpp",
-         "arp_scriptvm_vm_smoke",
-         scriptvm_core_deps),
+        ("tests/smoke/script_vm_smoke.cpp",
+         "arp_script_vm_smoke",
+         script_core_deps),
         # ArpScript Lexer unit tests (Phase 2).
-        ("tests/unit/scriptvm_lexer_tests.cpp",
-         "arp_scriptvm_lexer_tests",
-         scriptvm_core_deps),
+        ("tests/unit/script_lexer_tests.cpp",
+         "arp_script_lexer_tests",
+         script_core_deps),
         # ArpScript Lexer smoke (Phase 2).
-        ("tests/smoke/scriptvm_lexer_smoke.cpp",
-         "arp_scriptvm_lexer_smoke",
-         scriptvm_core_deps),
+        ("tests/smoke/script_lexer_smoke.cpp",
+         "arp_script_lexer_smoke",
+         script_core_deps),
         # ArpScript Parser unit tests (Phase 3).
-        ("tests/unit/scriptvm_parser_tests.cpp",
-         "arp_scriptvm_parser_tests",
-         scriptvm_core_deps),
+        ("tests/unit/script_parser_tests.cpp",
+         "arp_script_parser_tests",
+         script_core_deps),
         # ArpScript Parser smoke (Phase 3).
-        ("tests/smoke/scriptvm_parser_smoke.cpp",
-         "arp_scriptvm_parser_smoke",
-         scriptvm_core_deps),
+        ("tests/smoke/script_parser_smoke.cpp",
+         "arp_script_parser_smoke",
+         script_core_deps),
         # ArpScript Sema unit tests (Phase 4).
-        ("tests/unit/scriptvm_sema_tests.cpp",
-         "arp_scriptvm_sema_tests",
-         scriptvm_core_deps),
+        ("tests/unit/script_sema_tests.cpp",
+         "arp_script_sema_tests",
+         script_core_deps),
         # ArpScript Sema smoke (Phase 4).
-        ("tests/smoke/scriptvm_sema_smoke.cpp",
-         "arp_scriptvm_sema_smoke",
-         scriptvm_core_deps),
+        ("tests/smoke/script_sema_smoke.cpp",
+         "arp_script_sema_smoke",
+         script_core_deps),
         # ArpScript Compiler unit tests (Phase 5).
-        ("tests/unit/scriptvm_interpreter_pipeline_tests.cpp",
-         "arp_scriptvm_interpreter_pipeline_tests",
-         scriptvm_core_deps),
-        ("tests/smoke/scriptvm_interpreter_pipeline_full_smoke.cpp",
-         "arp_scriptvm_interpreter_pipeline_full_smoke",
-         scriptvm_core_deps),
-        ("tests/contract/scriptvm_e2e_contract_tests.cpp",
-         "arp_scriptvm_e2e_contract_tests",
-         scriptvm_core_deps),
-        ("tests/smoke/scriptvm_e2e_smoke.cpp",
-         "arp_scriptvm_e2e_smoke",
-         scriptvm_core_deps),
-        ("tests/unit/scriptvm_fastpath_tests.cpp",
-         "arp_scriptvm_fastpath_tests",
-         scriptvm_core_deps),
-        ("tests/unit/scriptvm_module_tests.cpp",
-         "arp_scriptvm_module_tests",
-         scriptvm_core_deps),
-        ("tests/unit/scriptvm_typed_ir_tests.cpp",
-         "arp_scriptvm_typed_ir_tests",
-         scriptvm_core_deps),
-        ("tests/unit/scriptvm_semantic_runtime_tests.cpp",
-         "arp_scriptvm_semantic_runtime_tests",
-         scriptvm_core_deps),
+        ("tests/unit/script_interpreter_pipeline_tests.cpp",
+         "arp_script_interpreter_pipeline_tests",
+         script_core_deps),
+        ("tests/smoke/script_interpreter_pipeline_full_smoke.cpp",
+         "arp_script_interpreter_pipeline_full_smoke",
+         script_core_deps),
+        ("tests/contract/script_e2e_contract_tests.cpp",
+         "arp_script_e2e_contract_tests",
+         script_core_deps),
+        ("tests/smoke/script_e2e_smoke.cpp",
+         "arp_script_e2e_smoke",
+         script_core_deps),
+        ("tests/unit/script_fastpath_tests.cpp",
+         "arp_script_fastpath_tests",
+         script_core_deps),
+        ("tests/unit/script_module_tests.cpp",
+         "arp_script_module_tests",
+         script_core_deps),
+        ("tests/unit/script_typed_ir_tests.cpp",
+         "arp_script_typed_ir_tests",
+         script_core_deps),
+        ("tests/unit/script_semantic_runtime_tests.cpp",
+         "arp_script_semantic_runtime_tests",
+         script_core_deps),
     ]
 
     bench_configs = [
-        ("tests/bench/scriptvm_fib_benchmark.cpp",
-         "arp_scriptvm_fib_benchmark",
-         scriptvm_core_deps,
+        ("tests/bench/script_fib_benchmark.cpp",
+         "arp_script_fib_benchmark",
+         script_core_deps,
          ["-static-libstdc++", "-static-libgcc"]),
-        ("tests/bench/scriptvm_stress_benchmark.cpp",
-         "arp_scriptvm_stress_benchmark",
-         scriptvm_core_deps,
+        ("tests/bench/script_stress_benchmark.cpp",
+         "arp_script_stress_benchmark",
+         script_core_deps,
          ["-static-libstdc++", "-static-libgcc"]),
     ]
 
@@ -986,6 +1036,9 @@ def _discover_test_modules() -> Dict[str, ModuleDef]:
         extra_sources = config[6] if len(config) > 6 else []
         if not _exists(src_rel):
             continue
+        if any("null_hidden_frame_fixture.h" in (ROOT / source).read_text(encoding="utf-8-sig")
+               for source in [src_rel] + extra_sources if (ROOT / source).is_file()):
+            deps = list(deps) + ["arp_test_null_hidden_frame"]
         include_dirs = [".", "src"] + extra_includes
         test_modules[target_name] = ModuleDef(
             target_name, "executable",
@@ -995,6 +1048,9 @@ def _discover_test_modules() -> Dict[str, ModuleDef]:
             link_flags=link_flags,
             condition=condition,
         )
+        if target_name == "arp_rhi_particle_textured_hidden_smoke":
+            test_modules[target_name].compile_defs = {
+                "PRIVATE": {"ARP_SHADER_DIR": '"${CMAKE_BINARY_DIR}/shaders"'}}
 
     # Benchmark targets (built with the engine, not run by ctest automatically)
     for config in bench_configs:

@@ -1,6 +1,6 @@
 #pragma once
 #include "rhi/backends/webgpu/webgpu_original_query_slots.h"
-#include "rhi/frontend/query_command_points.h"
+#include "rhi/frontend/query/query_command_points.h"
 
 namespace arp::rhi_webgpu {
 struct WebGpuOriginalQueryRecordReservationBudget {

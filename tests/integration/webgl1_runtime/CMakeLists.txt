@@ -40,6 +40,7 @@ if(ARP_WEBGL_PROGRAM_DIRECTORY)
         "${arp_root}/tests/integration/webgl_pipeline_smoke.cpp"
     )
     target_link_libraries(arp_webgl_pipeline_smoke PRIVATE arp_rhi_webgl arp_sprite_product)
+target_link_libraries(arp_webgl_pipeline_smoke PRIVATE arp_rhi_conformance_graph_fixture)
     target_include_directories(arp_webgl_pipeline_smoke PRIVATE "${arp_root}")
     target_compile_definitions(arp_webgl_pipeline_smoke PRIVATE ARP_SOURCE_DIR="")
     target_link_options(arp_webgl_pipeline_smoke PRIVATE -sASSERTIONS=1 -sEXIT_RUNTIME=0
@@ -49,12 +50,14 @@ if(ARP_WEBGL_PROGRAM_DIRECTORY)
         "SHELL:--preload-file \"${ARP_WEBGL_PROGRAM_DIRECTORY}@/artifacts\""
         "SHELL:--preload-file \"${arp_root}/tests/fixtures/scene_2d@/tests/fixtures/scene_2d\""
         "SHELL:--preload-file \"${arp_root}/tests/fixtures/rhi_conformance_clear.yaml@/tests/fixtures/rhi_conformance_clear.yaml\""
+        "SHELL:--preload-file \"${arp_root}/tests/fixtures/rhi_conformance_storage_mrt.yaml@/tests/fixtures/rhi_conformance_storage_mrt.yaml\""
         "SHELL:--preload-file \"${arp_root}/tests/fixtures/rhi_conformance_sampled.yaml@/tests/fixtures/rhi_conformance_sampled.yaml\""
         "SHELL:--preload-file \"${arp_root}/tests/fixtures/rhi_conformance_pingpong.yaml@/tests/fixtures/rhi_conformance_pingpong.yaml\"")
     set_target_properties(arp_webgl_pipeline_smoke PROPERTIES SUFFIX ".js")
     arp_webgl_track_preload_inputs(arp_webgl_pipeline_smoke
         "${ARP_WEBGL_PROGRAM_DIRECTORY}" "${arp_root}/tests/fixtures/scene_2d"
         "${arp_root}/tests/fixtures/rhi_conformance_clear.yaml"
+        "${arp_root}/tests/fixtures/rhi_conformance_storage_mrt.yaml"
         "${arp_root}/tests/fixtures/rhi_conformance_sampled.yaml"
         "${arp_root}/tests/fixtures/rhi_conformance_pingpong.yaml")
     string(REPLACE "arp_webgl_resources_smoke.js" "arp_webgl_pipeline_smoke.js" pipeline_page "${resource_page}")

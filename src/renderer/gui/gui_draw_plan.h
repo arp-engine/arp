@@ -1,8 +1,8 @@
 #pragma once
 
 #include "core/memory/cpu_allocator.h"
-#include "gui/gui.h"
-#include "renderer/ui/ui_draw_plan.h"
+#include "gui/draw_data.h"
+#include "renderer/ui/ui_draw_commands.h"
 #include "rhi/gpu_common.h"
 #include "rhi/semantics/render_target_coordinates.h"
 
@@ -32,9 +32,7 @@ static_assert(offsetof(GuiPushConstants, color) == 48u);
 static_assert(sizeof(GuiPushConstants) == 64u);
 
 struct GuiDrawCommand {
-    uint32_t vertexCount = 6;
     uint32_t instanceCount = 1;
-    uint32_t firstVertex = 0;
     uint32_t firstInstance = 0;
     bool text = false;
     bool textured = false;
@@ -195,44 +193,49 @@ inline GuiPushConstants buildUiPushConstants(const arp::renderer::ui::UiDrawComm
         GuiCoordinateMapping{1, rhi::semantics::uiCoordinatesRequireYFlip(backend), size < 0});
 }
 
-inline GuiDrawPlan buildGuiDrawPlan(const gui::DebugDrawData& DebugDrawData,
+inline void updateGuiDrawPlan(const gui::DebugDrawData& data,
+    const rhi::Extent2D& extent,
+    rhi::Backend backend,
+    GuiDrawPlan& plan)
+{
+    const auto commandCount = data.quads.size() + data.textQuads.size();
+    plan.success = false;
+    plan.diagnostics.clear();
+    plan.commands.resize(commandCount);
+    if (!commandCount) {
+        plan.diagnostics = "GUI draw data is empty";
+        return;
+    }
+    std::size_t written = 0u;
+    for (const auto& quad : data.quads) {
+        auto& draw = plan.commands[written++];
+        draw.instanceCount = 1u;
+        draw.firstInstance = 0u;
+        draw.text = false;
+        draw.textured = quad.textured;
+        draw.textureResourceId = quad.textureResourceId;
+        draw.pushConstants = buildGuiPushConstants(quad, extent, backend);
+        draw.externalTexture = false;
+    }
+    for (const auto& quad : data.textQuads) {
+        auto& draw = plan.commands[written++];
+        draw.instanceCount = 1u;
+        draw.firstInstance = 0u;
+        draw.text = true;
+        draw.textured = false;
+        draw.textureResourceId.clear();
+        draw.pushConstants = buildGuiPushConstants(quad, extent, backend);
+        draw.externalTexture = false;
+    }
+    plan.success = true;
+}
+
+inline GuiDrawPlan buildGuiDrawPlan(const gui::DebugDrawData& data,
     const rhi::Extent2D& extent,
     rhi::Backend backend = rhi::Backend::Null)
 {
-    const auto commandCount = DebugDrawData.quads.size() + DebugDrawData.textQuads.size();
-    if (commandCount == 0) {
-        GuiDrawPlan plan;
-        plan.diagnostics = "GUI draw data is empty";
-        return plan;
-    }
-
     GuiDrawPlan plan;
-    plan.success = true;
-    plan.commands.reserve(commandCount);
-    for (const auto& quad : DebugDrawData.quads) {
-        plan.commands.push_back(GuiDrawCommand{
-            6,
-            1,
-            0,
-            0,
-            false,
-            quad.textured,
-            quad.textureResourceId,
-            buildGuiPushConstants(quad, extent, backend),
-        });
-    }
-    for (const auto& quad : DebugDrawData.textQuads) {
-        plan.commands.push_back(GuiDrawCommand{
-            6,
-            1,
-            0,
-            0,
-            true,
-            false,
-            {},
-            buildGuiPushConstants(quad, extent, backend),
-        });
-    }
+    updateGuiDrawPlan(data, extent, backend, plan);
     return plan;
 }
 
@@ -290,9 +293,8 @@ inline void updateGuiDrawPlan(
             || command.kind == arp::renderer::ui::UiDrawCommandKind::Text
             || command.kind == arp::renderer::ui::UiDrawCommandKind::GlyphQuad;
         auto& draw = plan.commands[written++];
-        draw.vertexCount = 6;
         draw.instanceCount = 1;
-        draw.firstVertex = draw.firstInstance = 0;
+        draw.firstInstance = 0;
         draw.text = command.kind == arp::renderer::ui::UiDrawCommandKind::Text
             || command.kind == arp::renderer::ui::UiDrawCommandKind::GlyphQuad;
         draw.textured = textured;

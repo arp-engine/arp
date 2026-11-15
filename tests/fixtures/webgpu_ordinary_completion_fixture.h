@@ -163,7 +163,6 @@ public:
                 limits.uniformBufferOffsetAlignment,
                 limits.maxUniformBufferBindingSize,
                 limits.uniformBufferOffsetAlignment,
-                1u,
                 {},
                 false,
                 message);

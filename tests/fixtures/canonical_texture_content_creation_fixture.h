@@ -5,7 +5,8 @@
 #include "original_undefined_texture_upload_plan_fixture.h"
 #include "rhi/backends/webgpu/webgpu_backend_objects.h"
 #include "rhi/backends/webgpu/webgpu_native_payloads.h"
-#include "rhi/frontend/resource_texture_validation.h"
+#include "rhi/frontend/resource/resource_device_validation.h"
+#include "rhi/frontend/resource/resource_texture_validation.h"
 
 namespace arp::test {
 class CanonicalTextureContentCreationFixture final {
@@ -60,25 +61,29 @@ class CanonicalTextureContentCreationFixture final {
             assert(device);
             for (auto& q : quotas)
                 q = core::makeShared<core::CpuMemoryQuota>(bytes);
-            assert(!device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, quotas[0]));
-            assert(!device->prepareOriginalDeviceNativeLoss(
-                {{1u, true, 1u, 1u, bytes}, 1u}, quotas[1]));
-            assert(!device->prepareOriginalResourceRegistration(
-                {1u, true, 1u, 4u, 2u, 17u, bytes}, quotas[2]));
+            assert(
+                device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, quotas[0]).ok());
+            assert(
+                device->prepareOriginalDeviceNativeLoss({{1u, true, 1u, 1u, bytes}, 1u}, quotas[1])
+                    .ok());
+            assert(device
+                    ->prepareOriginalResourceRegistration(
+                        {1u, true, 1u, 4u, 2u, 17u, bytes}, quotas[2])
+                    .ok());
         }
 
-        auto make(const char*& diagnostic, std::shared_ptr<core::CpuMemoryQuota> quota = {})
+        auto make(std::shared_ptr<core::CpuMemoryQuota> quota = {})
         {
             core::CpuMemoryQuotaScope resource(quotas[3]);
             return device->createOriginalContentTexture(
-                descriptor(), budget(), quota ? quota : quotas[4], diagnostic);
+                descriptor(), budget(), quota ? quota : quotas[4]);
         }
 
-        auto makeRange(const char*& diagnostic, std::shared_ptr<core::CpuMemoryQuota> quota = {})
+        auto makeRange(std::shared_ptr<core::CpuMemoryQuota> quota = {})
         {
             core::CpuMemoryQuotaScope resource(quotas[3]);
             return device->createOriginalContentTexture(
-                rangeDescriptor(), rangeBudget(), quota ? quota : quotas[4], diagnostic);
+                rangeDescriptor(), rangeBudget(), quota ? quota : quotas[4]);
         }
 
         std::array<std::shared_ptr<core::CpuMemoryQuota>, 5> quotas;
@@ -128,8 +133,10 @@ public:
         const char* diagnostic = nullptr;
         auto quota = core::makeShared<core::CpuMemoryQuota>(bytes);
         const auto allocations = core::defaultCpuAllocator().stats().allocationCount;
-        assert(!device->createOriginalContentTexture(desc, budget(), quota, diagnostic));
-        is(diagnostic, "RHI-CANONICAL-CONTENT-CREATION-NULL-VALIDATOR-ONLY");
+        const auto contentRefusal135 = device->createOriginalContentTexture(desc, budget(), quota);
+        assert(!contentRefusal135);
+        is(contentRefusal135.status().diagnosticId(),
+            "RHI-CANONICAL-CONTENT-CREATION-NULL-VALIDATOR-ONLY");
         assert(!quota->liveBytes()
             && allocations == core::defaultCpuAllocator().stats().allocationCount);
         {
@@ -184,7 +191,7 @@ public:
         b.contractVersion = 4u;
         b.maxNativeAllocationBytes = 4096u;
         std::uint64_t texels = 77u;
-        const char* id = nullptr;
+
         assert(!Contract::inspect(desc, b, texels) && texels == 1008u);
         for (const auto field : {&rhi::OriginalTextureContentCreationBudget::maxContentCells,
                  &rhi::OriginalTextureContentCreationBudget::maxTexelBytes,
@@ -225,12 +232,18 @@ public:
             assert(!Contract::lowering(backend, 8u).exclusiveCreationAvailable);
         }
         const auto allocations = core::defaultCpuAllocator().stats().allocationCount;
-        assert(!nullDevice.queryOriginalContentTextureAllocation(desc, id, 4u));
-        is(id, "RHI-CANONICAL-CONTENT-CREATION-NULL-VALIDATOR-ONLY");
-        assert(!nullDevice.createOriginalContentTexture(desc, b, quota, id));
-        is(id, "RHI-CANONICAL-CONTENT-CREATION-NULL-VALIDATOR-ONLY");
-        assert(!nullDevice.queryOriginalContentTextureAllocation(desc, id, 2u));
-        is(id, "RHI-CANONICAL-CONTENT-CREATION-NATIVE-QUERY-PROFILE");
+        const auto contentRefusal232 = nullDevice.queryOriginalContentTextureAllocation(desc, 4u);
+        assert(!contentRefusal232);
+        is(contentRefusal232.status().diagnosticId(),
+            "RHI-CANONICAL-CONTENT-CREATION-NULL-VALIDATOR-ONLY");
+        const auto contentRefusal234 = nullDevice.createOriginalContentTexture(desc, b, quota);
+        assert(!contentRefusal234);
+        is(contentRefusal234.status().diagnosticId(),
+            "RHI-CANONICAL-CONTENT-CREATION-NULL-VALIDATOR-ONLY");
+        const auto contentRefusal236 = nullDevice.queryOriginalContentTextureAllocation(desc, 2u);
+        assert(!contentRefusal236);
+        is(contentRefusal236.status().diagnosticId(),
+            "RHI-CANONICAL-CONTENT-CREATION-NATIVE-QUERY-PROFILE");
         assert(core::defaultCpuAllocator().stats().allocationCount == allocations);
     }
 
@@ -244,7 +257,7 @@ public:
         b.contractVersion = 3u;
         b.maxNativeAllocationBytes = 20u;
         std::uint64_t texels = 77u;
-        const char* id = nullptr;
+
         assert(!Contract::inspect(desc, b, texels) && texels == 20u);
         auto invalid = desc;
         invalid.initialState = rhi::ResourceState::CopyDst;
@@ -274,10 +287,14 @@ public:
                         : Contract::Disposition::DiagnosticFailure));
         }
         const auto allocations = core::defaultCpuAllocator().stats().allocationCount;
-        assert(!nullDevice.queryOriginalContentTextureAllocation(desc, id));
-        is(id, "RHI-CANONICAL-CONTENT-CREATION-NULL-VALIDATOR-ONLY");
-        assert(!nullDevice.createOriginalContentTexture(desc, b, quota, id));
-        is(id, "RHI-CANONICAL-CONTENT-CREATION-NULL-VALIDATOR-ONLY");
+        const auto contentRefusal281 = nullDevice.queryOriginalContentTextureAllocation(desc);
+        assert(!contentRefusal281);
+        is(contentRefusal281.status().diagnosticId(),
+            "RHI-CANONICAL-CONTENT-CREATION-NULL-VALIDATOR-ONLY");
+        const auto contentRefusal283 = nullDevice.createOriginalContentTexture(desc, b, quota);
+        assert(!contentRefusal283);
+        is(contentRefusal283.status().diagnosticId(),
+            "RHI-CANONICAL-CONTENT-CREATION-NULL-VALIDATOR-ONLY");
         assert(!quota->liveBytes()
             && allocations == core::defaultCpuAllocator().stats().allocationCount);
         assert(!Contract::lowering(rhi::Backend::Vulkan, 5u).exclusiveCreationAvailable);
@@ -555,21 +572,23 @@ public:
         Context context(create);
         const char* diagnostic = nullptr;
         const auto make = [&] {
-            return context.make(diagnostic);
+            return context.make();
         };
         CpuQuotaFactoryFixture pressure(context.quotas[4]);
         const auto peak = pressure.measure(make);
         pressure.verify(peak, make);
         for (const auto index : {0u, 1u, 2u, 3u}) {
-            assert(!context.make(diagnostic, context.quotas[index]));
-            is(diagnostic, "RHI-CANONICAL-CONTENT-CREATION-QUOTA-DOMAIN");
+            const auto refusal = context.make(context.quotas[index]);
+            assert(!refusal);
+            is(refusal.status().diagnosticId(), "RHI-CANONICAL-CONTENT-CREATION-QUOTA-DOMAIN");
         }
         for (const auto index : {2u, 3u}) {
             const auto baseline = context.quotas[index]->liveBytes();
             {
                 core::CpuMemoryQuotaLease full(context.quotas[index], bytes - baseline);
                 assert(full.charged());
-                assert(!make() && diagnostic);
+                const auto refusal = make();
+                assert(!refusal && !refusal.status().ok());
             }
             assert(
                 context.quotas[index]->liveBytes() == baseline && !context.quotas[4]->liveBytes());
@@ -577,10 +596,11 @@ public:
         {
             core::CpuMemoryQuotaLease full(context.quotas[4], bytes);
             assert(full.charged());
-            assert(!make());
-            is(diagnostic, "RHI-CANONICAL-CONTENT-CREATION-ALLOCATION");
+            const auto refusal = make();
+            assert(!refusal);
+            is(refusal.status().diagnosticId(), "RHI-CANONICAL-CONTENT-CREATION-ALLOCATION");
         }
-        auto texture = make();
+        auto texture = make().takeValue();
         assert(texture && !diagnostic
             && !context.device->validateOriginalResourceRegistration(*texture));
         auto expectation = texture->observeOriginalContent();
@@ -595,14 +615,14 @@ public:
             && native->extent == texture->desc().extent
             && texture->allocation().estimatedSizeBytes == 20u);
         native.reset();
-        auto twin = make();
+        auto twin = make().takeValue();
         assert(twin);
         is(twin->validateOriginalContent(*expectation),
             "RHI-CANONICAL-CONTENT-EXPECTATION-FOREIGN");
         twin.reset();
         {
             core::CpuMemoryQuotaScope resource(context.quotas[3]);
-            auto ordinary = context.device->createTexture(descriptor());
+            auto ordinary = context.device->createTexture(descriptor()).takeValue();
             assert(ordinary && !ordinary->observeOriginalContent());
             is(ordinary->originalContentDiagnostic(), "RHI-CANONICAL-CONTENT-EXPECTATION-UNISSUED");
         }
@@ -617,7 +637,7 @@ public:
             "BINDLESS_RHI_CANONICAL_CONTENT_CREATION_NATIVE_OK peak%llu exact-native-registration exclusive-policy uninitialized0 ordinary-unissued foreign-stale cold-exact-less-exhausted five-quotas-zero no-texel-completion-claim\n",
             static_cast<unsigned long long>(peak));
         lossContext_ = core::makeUnique<Context>(create);
-        lossTexture_ = lossContext_->make(diagnostic);
+        lossTexture_ = lossContext_->make().takeValue();
         assert(lossTexture_);
         lossExpectation_.emplace(*lossTexture_->observeOriginalContent());
         verifyRangeNative(create);
@@ -632,16 +652,17 @@ public:
         Context context(create);
         const char* diagnostic = nullptr;
         const auto make = [&] {
-            return context.makeRange(diagnostic);
+            return context.makeRange();
         };
         CpuQuotaFactoryFixture pressure(context.quotas[4]);
         const auto peak = pressure.measure(make);
         pressure.verify(peak, make);
         for (const auto index : {0u, 1u, 2u, 3u}) {
-            assert(!context.makeRange(diagnostic, context.quotas[index]));
-            is(diagnostic, "RHI-CANONICAL-CONTENT-CREATION-QUOTA-DOMAIN");
+            const auto refusal = context.makeRange(context.quotas[index]);
+            assert(!refusal);
+            is(refusal.status().diagnosticId(), "RHI-CANONICAL-CONTENT-CREATION-QUOTA-DOMAIN");
         }
-        auto texture = make();
+        auto texture = make().takeValue();
         assert(texture && !diagnostic && !texture->observeOriginalContent());
         assert(texture->allocation().estimatedSizeBytes == 1008u
             && texture->originalContentExclusive());
@@ -678,7 +699,7 @@ public:
         auto observation =
             texture->observeOriginalContent({1u, 1u, 2u, 1u, rhi::TextureAspect::Depth});
         assert(observation);
-        auto twin = make();
+        auto twin = make().takeValue();
         assert(twin);
         is(twin->validateOriginalContent(*observation), "RHI-CANONICAL-CONTENT-RANGE-FOREIGN");
         twin.reset();
@@ -689,7 +710,7 @@ public:
         context.device.reset();
         for (const auto& q : context.quotas)
             assert(!q->liveBytes());
-        lossRangeTexture_ = lossContext_->makeRange(diagnostic);
+        lossRangeTexture_ = lossContext_->makeRange().takeValue();
         assert(lossRangeTexture_);
         lossRangeExpectation_.emplace(*lossRangeTexture_->observeOriginalContent(
             {2u, 1u, 1u, 1u, rhi::TextureAspect::Depth}));

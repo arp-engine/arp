@@ -148,7 +148,8 @@ public:
                 *textures[i],
                 view,
                 {true, true},
-                registry);
+                registry)
+                           .takeValue();
             assert(views[i]);
             registry->registerTextureView(*views[i]);
         }
@@ -157,7 +158,8 @@ public:
             *textures[0],
             {"bound pass sampled only negative view", descs[0].format, TextureUsage::Sampled},
             {true, true},
-            registry);
+            registry)
+                       .takeValue();
         assert(views[3]);
         registry->registerTextureView(*views[3]);
         const std::array ids{views[0]->id(), views[1]->id(), views[2]->id(), views[3]->id()};

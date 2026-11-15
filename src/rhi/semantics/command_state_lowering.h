@@ -1,6 +1,6 @@
 #pragma once
 
-#include "rhi/frontend/command_model.h"
+#include "rhi/frontend/model/command_model.h"
 #include "rhi/gpu_common.h"
 #include "rhi/semantics/command_input_admission_lowering.h"
 

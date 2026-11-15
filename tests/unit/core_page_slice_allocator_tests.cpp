@@ -1,18 +1,21 @@
-#include "rhi/frontend/completion_page_slice_allocator.h"
-#include "rhi/frontend/memory_upload_staging_budget.h"
-#include "rhi/frontend/page_slice_allocator.h"
+#include "rhi/frontend/memory/completion_page_slice_allocator.h"
+#include "rhi/frontend/memory/memory_upload_staging_budget.h"
+#include "rhi/frontend/memory/page_slice_allocator.h"
 
 #include <array>
 #include <atomic>
 #include <cassert>
+#include <cstddef>
 #include <limits>
+#include <memory_resource>
+#include <optional>
 #include <string_view>
 #include <thread>
 
 void exactCallbackReservations()
 {
     using namespace arp::core;
-    CompletionPageSliceAllocator allocator({512u, 1u});
+    CompletionPageSliceAllocator allocator({512u, 1u, 2u});
     const auto factory = [](std::uint32_t, std::uint64_t) {
         return true;
     };
@@ -36,7 +39,7 @@ void exactCallbackReservations()
     assert(tail.success && tail.offsetBytes == 256u);
     assert(!secondToken->cancel() && !secondToken->complete());
     assert(!allocator.cancel(second));
-    CompletionPageSliceAllocator foreign({512u, 1u});
+    CompletionPageSliceAllocator foreign({512u, 1u, 1u});
     const auto foreignAllocation = foreign.allocate({256u, 1u, 1u}, factory);
     assert(foreignAllocation.success && !foreign.find(first) && !allocator.find(foreignAllocation));
     auto stale = tail;
@@ -48,11 +51,72 @@ void exactCallbackReservations()
     assert(allocator.stats().retiredSliceCount == 1u);
     std::shared_ptr<CompletionPageSliceReservation> survivor;
     {
-        CompletionPageSliceAllocator temporary({1u, 1u});
+        CompletionPageSliceAllocator temporary({1u, 1u, 1u});
         const auto a = temporary.allocate({1u, 1u, 0u}, factory);
         survivor = temporary.find(a);
     }
     assert(survivor->cancel());
+}
+
+void ordinaryMetadataCapacity()
+{
+    using namespace arp::core;
+    using namespace arp::rhi::semantics;
+    constexpr UploadStagingMetadataBudget budget{2u, 65536u};
+    static_assert(!validateUploadStagingMetadataBudget(budget, 1u));
+    assert(validateUploadStagingMetadataBudget({}, 1u));
+    assert(validateUploadStagingMetadataBudget(budget, 0u));
+    assert(validateUploadStagingMetadataBudget({0u, budget.maxCpuMetadataBytes}, 1u));
+    assert(validateUploadStagingMetadataBudget({budget.maxLiveSlicesPerPage, 0u}, 1u));
+    assert(validateUploadStagingMetadataBudget(
+        {std::numeric_limits<std::uint32_t>::max(), budget.maxCpuMetadataBytes}, 2u));
+    std::uint32_t nativePages = 0u;
+    const auto factory = [&](auto, auto) {
+        ++nativePages;
+        return true;
+    };
+    FrameRetiredPageSliceAllocator missing({64u, 1u});
+    const auto absent = missing.allocate({8u, 8u, 1u}, factory);
+    assert(!absent.success
+        && std::string_view(absent.diagnosticId) == "RHI-STAGING-METADATA-SLICE-CAPACITY"
+        && !nativePages);
+
+    auto quota = makeShared<CpuMemoryQuota>(budget.maxCpuMetadataBytes);
+    {
+        CpuMemoryQuotaScope scope(quota);
+        FrameRetiredPageSliceAllocator allocator({64u, 1u, budget.maxLiveSlicesPerPage});
+        const auto first = allocator.allocate({8u, 8u, 1u}, factory);
+        const auto second = allocator.allocate({8u, 8u, 2u}, factory);
+        assert(first.success && second.success && nativePages == 1u);
+        CpuMemoryQuotaLease pressure(quota, quota->limitBytes() - quota->liveBytes());
+        assert(pressure.charged());
+        const auto allocations = defaultCpuAllocator().stats().allocationCount;
+        const auto refused = allocator.allocate({8u, 8u, 3u}, factory);
+        assert(
+            !refused.success && refused.diagnosticId == kFrameRetiredPageSliceDiagnosticSliceCount);
+        assert(allocator.stats().liveBytes == 16u && nativePages == 1u);
+        assert(allocator.cancelAllocation(first));
+        const auto reused = allocator.allocate({8u, 8u, 4u}, factory);
+        assert(reused.success && reused.offsetBytes == 16u && !allocator.cancelAllocation(first));
+        assert(allocator.retireAllocation(second) && allocator.cancelAllocation(reused));
+        assert(defaultCpuAllocator().stats().allocationCount == allocations);
+    }
+    assert(!quota->liveBytes());
+
+    CompletionPageSliceAllocator completion({64u, 1u, 2u});
+    const auto first = completion.allocate({8u, 8u, 0u}, factory);
+    const auto second = completion.allocate({8u, 8u, 0u}, factory);
+    assert(first.success && second.success);
+    auto firstToken = completion.find(first);
+    const auto allocations = defaultCpuAllocator().stats().allocationCount;
+    const auto pages = nativePages;
+    const auto refused = completion.allocate({8u, 8u, 0u}, factory);
+    assert(!refused.success && refused.diagnosticId == kFrameRetiredPageSliceDiagnosticSliceCount
+        && nativePages == pages && defaultCpuAllocator().stats().allocationCount == allocations);
+    assert(firstToken->complete());
+    const auto reused = completion.allocate({8u, 8u, 0u}, factory);
+    assert(reused.success && reused.frameSerial != first.frameSerial && !completion.cancel(first));
+    assert(completion.cancel(second) && completion.cancel(reused));
 }
 
 void coldStorageContract()
@@ -136,7 +200,7 @@ void coldStorageCapacity()
         assert(allocator.cancelAllocation(slices[1]));
         const auto reused = allocator.allocate({8u, 8u, 6u}, late);
         assert(reused.success && reused.pageIndex == 0u && reused.offsetBytes == 8u);
-        assert(allocator.rollbackAllocation(reused) && allocator.retireAllocation(slices[0]));
+        assert(allocator.cancelAllocation(reused) && allocator.retireAllocation(slices[0]));
         const auto whole = allocator.allocate({64u, 8u, 7u}, late);
         assert(whole.success && whole.pageIndex == 0u && whole.offsetBytes == 0u);
         const auto noBytes = allocator.allocate({64u, 8u, 8u}, late);
@@ -192,16 +256,162 @@ void coldStorageCapacity()
     }
 }
 
+void pageCreationAdmitsMetadataBeforeFactory()
+{
+    using namespace arp::core;
+    auto quota = makeShared<CpuMemoryQuota>(65536u);
+    std::uint64_t metadataBytes = 0u;
+    {
+        FrameRetiredPageSliceAllocator allocator({64u, 1u, 1u});
+        CpuMemoryQuotaScope scope(quota);
+        std::optional<CpuMemoryQuotaLease> pressure;
+        std::uint32_t calls = 0u;
+        const auto allocation = allocator.allocate({8u, 8u, 1u}, [&](auto index, auto bytes) {
+            assert(index == 0u && bytes == 64u);
+            ++calls;
+            metadataBytes = quota->liveBytes();
+            // Publishing a backend-created page must need no further CPU
+            // allocation, including the first slice's metadata.
+            pressure.emplace(quota, quota->limitBytes() - metadataBytes);
+            return true;
+        });
+        assert(allocation.success && calls == 1u);
+        assert(
+            allocator.stats().allocatedPageCount == 1u && allocator.stats().liveSliceCount == 1u);
+        assert(allocator.cancelAllocation(allocation));
+    }
+    assert(metadataBytes && !quota->liveBytes());
+    for (const auto available : {std::uint64_t{0u}, metadataBytes - 1u}) {
+        FrameRetiredPageSliceAllocator allocator({64u, 1u, 1u});
+        std::uint32_t calls = 0u;
+        const auto factory = [&](auto index, auto bytes) {
+            assert(index == 0u && bytes == 64u);
+            ++calls;
+            return true;
+        };
+        {
+            CpuMemoryQuotaLease pressure(quota, quota->limitBytes() - available);
+            CpuMemoryQuotaScope scope(quota);
+            bool failed = false;
+            try {
+                allocator.allocate({8u, 8u, 1u}, factory);
+            } catch (const std::bad_alloc&) {
+                failed = true;
+            }
+            assert(failed && calls == 0u);
+            assert(!allocator.stats().allocatedPageCount && !allocator.stats().liveSliceCount
+                && !allocator.stats().successfulAllocationCount);
+        }
+        const auto retry = allocator.allocate({8u, 8u, 1u}, factory);
+        assert(retry.success && calls == 1u && retry.pageIndex == 0u && retry.offsetBytes == 0u);
+        assert(allocator.cancelAllocation(retry));
+    }
+    assert(!quota->liveBytes());
+}
+
+void explicitMetadataResourceOwnsNestedStorage()
+{
+    using namespace arp::core;
+    auto pressure = makeShared<CpuMemoryQuota>(1u);
+    std::array<std::byte, 4096u> storage{};
+    std::pmr::monotonic_buffer_resource resource(
+        storage.data(), storage.size(), std::pmr::null_memory_resource());
+    const auto allocations = defaultCpuAllocator().stats().allocationCount;
+    std::uint32_t created = 0u;
+    const auto factory = [&](auto, auto) {
+        ++created;
+        return true;
+    };
+    {
+        CpuMemoryQuotaScope scope(pressure);
+        FrameRetiredPageSliceAllocator ordinary({64u, 2u, 3u}, &resource);
+        const auto first = ordinary.allocate({8u, 8u, 1u}, factory);
+        const auto second = ordinary.allocate({8u, 8u, 2u}, factory);
+        const auto third = ordinary.allocate({8u, 8u, 3u}, factory);
+        const auto nextPage = ordinary.allocate({64u, 8u, 4u}, factory);
+        assert(first.success && second.success && third.success && nextPage.success);
+        assert(created == 2u && ordinary.stats().liveSliceCount == 4u);
+        assert(ordinary.cancelAllocation(first) && ordinary.cancelAllocation(second)
+            && ordinary.cancelAllocation(third) && ordinary.cancelAllocation(nextPage));
+
+        FrameRetiredPageSliceAllocator cold({64u, 2u}, &resource);
+        assert(!cold.prepareCold(2u, factory));
+        assert(created == 4u);
+        for (std::uint64_t serial = 1u; serial <= 4u; ++serial)
+            assert(cold.allocate({8u, 8u, serial}, factory).success);
+        const auto exhausted = cold.allocate({8u, 8u, 5u}, factory);
+        assert(!exhausted.success
+            && std::string_view(exhausted.diagnosticId) == "RHI-STAGING-COLD-SLICE-CAPACITY");
+        assert(created == 4u);
+    }
+    assert(defaultCpuAllocator().stats().allocationCount == allocations);
+    assert(!pressure->liveBytes());
+
+    auto tokenQuota = makeShared<CpuMemoryQuota>(65536u);
+    std::uint64_t tokenBytes = 0u;
+    {
+        CpuMemoryQuotaScope scope(tokenQuota);
+        auto probe = makeShared<CompletionPageSliceReservation>();
+        tokenBytes = tokenQuota->liveBytes();
+    }
+    assert(tokenBytes && !tokenQuota->liveBytes());
+    std::shared_ptr<CompletionPageSliceReservation> survivor;
+    {
+        CpuMemoryQuotaLease occupied(tokenQuota, tokenQuota->limitBytes() - tokenBytes);
+        CpuMemoryQuotaScope scope(tokenQuota);
+        CompletionPageSliceAllocator completion({64u, 1u, 1u}, &resource);
+        // Only the independently retained completion token may use core storage.
+        // Every owner-thread metadata array must fit the supplied resource.
+        const auto admitted = completion.allocate({8u, 8u, 1u}, factory);
+        assert(admitted.success && tokenQuota->liveBytes() == tokenQuota->limitBytes());
+        survivor = completion.find(admitted);
+        assert(survivor);
+    }
+    assert(tokenQuota->liveBytes() == tokenBytes);
+    resource.release();
+    assert(survivor->complete());
+    survivor.reset();
+    assert(!tokenQuota->liveBytes());
+
+    const auto beforeRefusal = created;
+    FrameRetiredPageSliceAllocator refused({64u, 1u, 1u}, std::pmr::null_memory_resource());
+    bool allocationFailed = false;
+    try {
+        refused.allocate({8u, 8u, 1u}, factory);
+    } catch (const std::bad_alloc&) {
+        allocationFailed = true;
+    }
+    assert(allocationFailed && created == beforeRefusal && !refused.stats().allocatedPageCount);
+
+    FrameRetiredPageSliceAllocator coldRefused({64u, 1u}, std::pmr::null_memory_resource());
+    assert(std::string_view(coldRefused.prepareCold(2u, factory))
+        == "RHI-STAGING-COLD-STORAGE-CPU-ALLOCATION");
+    assert(created == beforeRefusal && !coldRefused.stats().allocatedPageCount);
+
+    CompletionPageSliceAllocator completionRefused({64u, 1u, 1u}, std::pmr::null_memory_resource());
+    allocationFailed = false;
+    try {
+        completionRefused.allocate({8u, 8u, 1u}, factory);
+    } catch (const std::bad_alloc&) {
+        allocationFailed = true;
+    }
+    assert(allocationFailed && created == beforeRefusal
+        && !completionRefused.stats().allocatedPageCount);
+}
+
 int main()
 {
     exactCallbackReservations();
+    ordinaryMetadataCapacity();
     coldStorageContract();
     coldStorageCapacity();
+    pageCreationAdmitsMetadataBeforeFactory();
+    explicitMetadataResourceOwnsNestedStorage();
     using arp::core::FrameRetiredPageSliceAllocator;
     using arp::core::FrameRetiredPageSliceAllocatorDesc;
     using arp::core::FrameRetiredPageSliceRequest;
 
-    FrameRetiredPageSliceAllocator allocator({64, 2});
+    FrameRetiredPageSliceAllocator allocator({64, 2, 2});
     std::uint32_t createdPages = 0;
     auto createPage = [&](std::uint32_t pageIndex, std::uint64_t capacityBytes) {
         assert(pageIndex == createdPages);
@@ -252,8 +462,10 @@ int main()
     assert(allocator.stats().allocatedBytes == 128);
     assert(allocator.stats().peakLiveBytes == 64);
 
-    const auto retired = allocator.retireCompletedFrames(2);
-    assert(retired == 2);
+    // A later generation may finish first; only its exact allocation retires.
+    assert(allocator.retireAllocation(second));
+    assert(!allocator.retireAllocation(second) && allocator.stats().liveSliceCount == 2u);
+    assert(allocator.retireAllocation(first));
     assert(allocator.stats().liveSliceCount == 1);
     assert(allocator.stats().retiredSliceCount == 2);
 
@@ -262,12 +474,12 @@ int main()
     assert(afterRetire.pageIndex == 0);
     assert(afterRetire.offsetBytes == 0);
 
-    FrameRetiredPageSliceAllocator invalidAlignment({64, 1});
+    FrameRetiredPageSliceAllocator invalidAlignment({64, 1, 1});
     auto invalid = invalidAlignment.allocate({8, 3, 1}, createPage);
     assert(!invalid.success);
     assert(invalid.diagnosticId == arp::core::kFrameRetiredPageSliceDiagnosticAlignmentInvalid);
 
-    FrameRetiredPageSliceAllocator failingFactory({64, 1});
+    FrameRetiredPageSliceAllocator failingFactory({64, 1, 1});
     auto failedPage = failingFactory.allocate(
         FrameRetiredPageSliceRequest{8, 8, 1}, [](std::uint32_t, std::uint64_t) {
             return false;

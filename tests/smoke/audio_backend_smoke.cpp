@@ -28,7 +28,10 @@ int main()
         std::fputs("audio backend smoke failed: output device did not start\n", stderr);
         return 1;
     }
-    if (!system.play({silence.data(), 1u, 48000u, 2u}, 0.0f, true).valid()
+    auto batch = system.beginCommandBatch();
+    const auto voice = batch.play({{silence.data(), 1u, 48000u, 2u}, 0.0f, true});
+    if (!voice.valid() || batch.setVolume(voice, 0.0f) != arp::audio::AudioBatchStatus::Ready
+        || system.submitBatch(batch) != arp::audio::AudioBatchStatus::Ready
         || !waitForCallback(system)) {
         std::fputs("audio backend smoke failed: device callback did not advance\n", stderr);
         return 1;

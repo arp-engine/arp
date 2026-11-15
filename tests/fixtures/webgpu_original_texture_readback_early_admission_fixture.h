@@ -1,6 +1,6 @@
 #pragma once
 #include "rhi/backends/webgpu/webgpu_readback_results.h"
-#include "rhi/frontend/transfer_texture_readback_batch.h"
+#include "rhi/frontend/transfer/transfer_texture_readback_batch.h"
 #include "texture_readback_cold_budget_fixture.h"
 
 namespace arp::test {

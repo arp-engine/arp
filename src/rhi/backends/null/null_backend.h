@@ -7,6 +7,7 @@
 
 namespace arp::rhi {
 
-ARP_API arp::core::UniquePtr<GpuDevice> createNullDevice();
+ARP_API arp::core::UniquePtr<GpuDevice> createNullDevice(
+    std::shared_ptr<const DiagnosticSink> sink = {});
 
 } // namespace arp::rhi

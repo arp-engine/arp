@@ -1,6 +1,8 @@
 #pragma once
 #include "cpu_quota_factory_fixture.h"
 #include "rhi/backends/webgpu/webgpu_original_depth_table_expansion_pipeline_definition.h"
+#include "rhi/frontend/pipeline/pipeline_definition_identity.h"
+#include "rhi/frontend/pipeline/pipeline_state_copy.h"
 
 #include <cstdio>
 

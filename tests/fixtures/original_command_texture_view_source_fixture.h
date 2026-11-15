@@ -1,6 +1,6 @@
 #pragma once
 #include "cpu_quota_factory_fixture.h"
-#include "rhi/frontend/command_usage.h"
+#include "rhi/frontend/command/command_usage.h"
 #include "rhi/gpu_device.h"
 
 #include <cassert>
@@ -31,12 +31,13 @@ public:
         texture.extent = {2u, 2u, 1u};
         texture.format = rhi::TextureFormat::Rgba8Unorm;
         texture.usage = rhi::TextureUsage::Sampled | rhi::TextureUsage::RenderAttachment;
-        auto object = device.createTexture(texture), peerObject = device.createTexture(texture);
+        auto object = device.createTexture(texture).takeValue(),
+             peerObject = device.createTexture(texture).takeValue();
         assert(object && peerObject);
         rhi::TextureViewDesc fields;
         fields.format = texture.format;
         fields.usage = rhi::TextureUsage::RenderAttachment;
-        auto viewObject = device.createTextureView(*object, fields);
+        auto viewObject = device.createTextureView(*object, fields).takeValue();
         assert(viewObject);
         const auto* originalView = viewObject.get();
         const auto charge = core::inspectCpuAllocationContaining(originalView);

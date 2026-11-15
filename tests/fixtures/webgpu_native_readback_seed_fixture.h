@@ -1,7 +1,7 @@
 #pragma once
 #include "core/math/unsigned_range.h"
 #include "rhi/backends/webgpu/webgpu_native_payloads.h"
-#include "rhi/frontend/transfer_readback_input.h"
+#include "rhi/frontend/transfer/transfer_readback_input.h"
 
 #include <cassert>
 

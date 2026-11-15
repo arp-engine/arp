@@ -1,8 +1,8 @@
 #pragma once
 #include "../rhi_shader_package_test_helpers.h"
 #include "cpu_quota_factory_fixture.h"
-#include "rhi/frontend/pipeline_push_constant_abi_identity.h"
-#include "rhi/frontend/pipeline_state_copy.h"
+#include "rhi/frontend/pipeline/pipeline_push_constant_abi_identity.h"
+#include "rhi/frontend/pipeline/pipeline_state_copy.h"
 #include "rhi/gpu_pipeline.h"
 
 #include <cstdio>

@@ -1,6 +1,5 @@
 #include "core/encoding/yaml_contract.h"
 #include "core/io/file_io.h"
-#include "pcg/terrain_scatter.h"
 #include "resource/prefab_asset_resources.h"
 #include "resource/terrain_asset_resource.h"
 #include "resource/vegetation_catalog_resource.h"
@@ -208,15 +207,6 @@ void assertRoundTrip(const std::filesystem::path& root)
     assert(vegetation != nullptr && vegetation->size() == 1u);
     assert(vegetation->front().prototypeId == 9u);
     assert(vegetation->front().variationSeed == 42u);
-
-    arp::core::ScatterDesc scatter;
-    scatter.minX = 0.5f;
-    scatter.maxX = 1.5f;
-    scatter.minZ = 0.5f;
-    scatter.maxZ = 1.5f;
-    scatter.step = 0.25f;
-    scatter.density = 1.0f;
-    assert(arp::core::countScatter(*terrain, scatter) > 0u);
 }
 
 void assertCorruptBlockFails(const std::filesystem::path& root)

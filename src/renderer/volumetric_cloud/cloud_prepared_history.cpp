@@ -117,7 +117,7 @@ bool CloudPreparedHistory::idle() const noexcept
     if (pending_)
         return false;
     for (const auto& slot : slots_)
-        if (slot.completion && !slot.completion->isSignaled())
+        if (slot.completion && !slot.completion->completed())
             return false;
     return true;
 }
@@ -128,7 +128,7 @@ bool CloudPreparedHistory::frameReady() const noexcept
         return false;
     for (std::size_t i = 0u; i < slots_.size(); ++i)
         if ((!historyValid_ || i != previousSlot_)
-            && (!slots_[i].completion || slots_[i].completion->isSignaled()))
+            && (!slots_[i].completion || slots_[i].completion->completed()))
             return true;
     return false;
 }
@@ -143,7 +143,7 @@ CloudResult CloudPreparedHistory::prepareFrame(const CloudGraphContext& context)
     // and all its resources. Release that custody during cold preparation,
     // before admitting the next immutable generation against live budgets.
     for (auto& slot : slots_)
-        if (slot.completion && slot.completion->isSignaled())
+        if (slot.completion && slot.completion->completed())
             slot.completion.reset();
     // These are observers of a submitted generation. Real graph/Source owners
     // retain its immutable buffers independently until they release them.
@@ -163,7 +163,7 @@ CloudResult CloudPreparedHistory::prepareFrame(const CloudGraphContext& context)
     std::size_t index = slots_.size();
     for (std::size_t i = 0u; i < slots_.size(); ++i)
         if ((!historyValid_ || i != previousSlot_)
-            && (!slots_[i].completion || slots_[i].completion->isSignaled())) {
+            && (!slots_[i].completion || slots_[i].completion->completed())) {
             index = i;
             break;
         }
@@ -196,11 +196,15 @@ CloudResult CloudPreparedHistory::prepareFrame(const CloudGraphContext& context)
         desc.usage = rhi::ResourceUsage::UniformBuffer;
         desc.memory = rhi::MemoryUsage::CpuToGpu;
         desc.initialState = rhi::ResourceState::ShaderRead;
-        auto buffer = device_->createBuffer(desc);
-        if (!buffer)
-            return CloudResult::failure("CLOUD-PREPARED-HISTORY-CONSTANT-CREATE");
-        if (!device_->writeBuffer(*buffer, &next.parameters, sizeof(next.parameters)).success)
-            return CloudResult::failure("CLOUD-CONSTANT-UPLOAD");
+        auto bufferCreation0 = device_->createBuffer(desc);
+        if (!bufferCreation0)
+            return CloudResult::failure(
+                "CLOUD-PREPARED-HISTORY-CONSTANT-CREATE", bufferCreation0.status());
+        auto buffer = std::move(bufferCreation0).takeValue();
+        if (const auto written =
+                device_->writeBuffer(*buffer, &next.parameters, sizeof(next.parameters));
+            !written)
+            return CloudResult::failure("CLOUD-CONSTANT-UPLOAD", written);
         buffer->sealWrites();
         const char* id = nullptr;
         auto lease = makeLease(buffer, id);
@@ -213,11 +217,14 @@ CloudResult CloudPreparedHistory::prepareFrame(const CloudGraphContext& context)
                 reconstruction_.maxTransmittanceRange,
                 0u};
             desc.sizeBytes = sizeof(policy);
-            auto policyBuffer = device_->createBuffer(desc);
-            if (!policyBuffer)
-                return CloudResult::failure("CLOUD-RECONSTRUCTION-CONSTANT-CREATE");
-            if (!device_->writeBuffer(*policyBuffer, &policy, sizeof(policy)).success)
-                return CloudResult::failure("CLOUD-RECONSTRUCTION-CONSTANT-UPLOAD");
+            auto bufferCreation1 = device_->createBuffer(desc);
+            if (!bufferCreation1)
+                return CloudResult::failure(
+                    "CLOUD-RECONSTRUCTION-CONSTANT-CREATE", bufferCreation1.status());
+            auto policyBuffer = std::move(bufferCreation1).takeValue();
+            if (const auto written = device_->writeBuffer(*policyBuffer, &policy, sizeof(policy));
+                !written)
+                return CloudResult::failure("CLOUD-RECONSTRUCTION-CONSTANT-UPLOAD", written);
             policyBuffer->sealWrites();
             policyLease = makeLease(policyBuffer, id);
             if (!policyLease)
@@ -339,7 +346,7 @@ const char* CloudPreparedHistory::validateSubmission(
 }
 
 void CloudPreparedHistory::onSubmitted(render_graph::PassSubmissionToken token,
-    const std::shared_ptr<const rhi::GpuFence>& completion) noexcept
+    const std::shared_ptr<const rhi::GpuCompletion>& completion) noexcept
 {
     if (validateSubmission(token) || !completion) {
         historyValid_ = false;

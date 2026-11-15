@@ -5,6 +5,31 @@ import struct
 
 
 class WebGlProductNativeState:
+    # Tool-side native mappings for the two observed ANGLE/D3D11 code generators.
+    # Select one complete mapping from reflected metadata; mixed/unknown names
+    # fail. No RHI capability or execution semantics are inferred from this.
+    UNIFORM_NAMES = {
+        'ANGLE-D3D11-UniformNames/1': {'push': '_arpPush', 'camera': '_arpUbo_0_0'},
+        'ANGLE-D3D11-UniformNames/2': {'push': '_uarpPush', 'camera': '_uarpUbo_0_0'},
+    }
+
+    @staticmethod
+    def required_uniforms(profile, ordinal, names):
+        if profile == 'basic-forward' and ordinal < 4:
+            return [{names['camera']}, {names['push']}]
+        if profile == 'basic-forward' and ordinal == 4:
+            return [{names['camera'], names['push']}, set()]
+        return [{names['push']}, set()]
+
+    @classmethod
+    def uniform_name_contract(cls, shaders, profile, ordinal):
+        variables = [{v for b in s['constantBlocks'] for v in b['variables']} for s in shaders]
+        matches = [key for key, names in cls.UNIFORM_NAMES.items()
+                   if all(n <= v for n, v in zip(cls.required_uniforms(profile, ordinal, names), variables))]
+        if len(matches) != 1:
+            raise RuntimeError('WEBGL-NATIVE-REFLECTION-CONSTANTS')
+        return matches[0]
+
     @staticmethod
     def validate_post_vs(actual, expected):
         if (len(actual) != len(expected) or not actual or any(len(p) != 4 for p in actual)
@@ -78,13 +103,11 @@ class WebGlProductNativeState:
                     or len(shader['nativeSha256']) != 64 or shader['encoding'] != 'ShaderEncoding.DXBC'):
                 raise RuntimeError('WEBGL-NATIVE-SHADER-PAYLOAD')
         variables = [{v for b in s['constantBlocks'] for v in b['variables']} for s in shaders]
-        needed = [set(), set()]
-        if mesh:
-            needed = [{'_arpUbo_0_0'}, {'_arpPush'}]
-        elif receiver:
-            needed = [{'_arpUbo_0_0', '_arpPush'}, set()]
-        else:
-            needed[0] = {'_arpPush'}
+        contract = state.get('uniformNameContract', 'ANGLE-D3D11-UniformNames/1')
+        if contract not in WebGlProductNativeState.UNIFORM_NAMES:
+            raise RuntimeError('WEBGL-NATIVE-REFLECTION-CONSTANTS')
+        needed = WebGlProductNativeState.required_uniforms(
+            profile, ordinal, WebGlProductNativeState.UNIFORM_NAMES[contract])
         if any(not n <= v for n, v in zip(needed, variables)):
             raise RuntimeError('WEBGL-NATIVE-REFLECTION-CONSTANTS')
         if (shaders[0]['readOnlyResources'] or
@@ -113,6 +136,7 @@ class WebGlProductNativeState:
                                      variables=[v.name for v in b.variables]) for b in shader.constantBlocks],
                 readOnlyResources=[dict(name=r.name, binding=r.fixedBindNumber) for r in shader.readOnlyResources]))
         state = dict(contract='WebGlProductNativeState/1', nativeApi=str(controller.GetAPIProperties().pipelineType),
+            uniformNameContract=cls.uniform_name_contract(shaders, profile, ordinal),
             raster=dict(frontCCW=rs.frontCCW, cull=str(rs.cullMode), scissorEnabled=rs.scissorEnable),
             depth=dict(enabled=ds.depthEnable, writeMask=ds.depthWrites,
                        effectiveWrite=ds.depthEnable and ds.depthWrites, compare=str(ds.depthFunction),

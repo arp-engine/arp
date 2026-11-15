@@ -9,9 +9,10 @@
 #include "../fixtures/webgl_profile_probe_fixture.h"
 #include "../rhi_shader_package_test_helpers.h"
 #include "rhi/backends/null/null_backend.h"
-#include "rhi/frontend/command_draw_validation.h"
-#include "rhi/frontend/query_command_points.h"
-#include "rhi/frontend/query_slot_declaration_control.h"
+#include "rhi/frontend/command/command_draw_validation.h"
+#include "rhi/frontend/pipeline/pipeline_lowering_input.h"
+#include "rhi/frontend/query/query_command_points.h"
+#include "rhi/frontend/query/query_slot_declaration_control.h"
 #include "rhi/semantics/bindless_attachment_clear_lowering.h"
 #include "rhi/semantics/bindless_entry_access.h"
 #include "rhi/semantics/bindless_original_execution_lowering.h"
@@ -196,7 +197,14 @@ int main()
         auto admitted = WebGlRuntimeProfile::fromProbe(p).admit(r, o);
         assert(admitted.compatible && !admitted.executable);
         o.contractVersion = 2;
-        assert(!WebGlRuntimeProfile::fromProbe(p).admit(r, o).compatible);
+        const auto version2 = WebGlRuntimeProfile::fromProbe(p).admit(r, o);
+        assert(version2.compatible && !version2.executable);
+        for (auto version : {3u, std::numeric_limits<std::uint32_t>::max()}) {
+            o.contractVersion = version;
+            const auto rejected = WebGlRuntimeProfile::fromProbe(p).admit(r, o);
+            assert(!rejected.compatible && !rejected.executable);
+            assert(std::strcmp(rejected.diagnostic, "RHI-WEBGL1-EXTENSION-CONTRACT-VERSION") == 0);
+        }
         o.contractVersion = 1;
         o.extensions.*extensionFields[i] = false;
         assert(!WebGlRuntimeProfile::fromProbe(p).admit(r, o).compatible);
@@ -315,7 +323,7 @@ int main()
              EngineFeature::Rg16FloatStorageTexture,
              EngineFeature::Rgba16FloatStorageTexture,
              EngineFeature::StorageBufferBinding,
-             EngineFeature::SceneGeometryRayQuery,
+             EngineFeature::StructuredStorageBufferPair,
              EngineFeature::IndirectDraw,
              EngineFeature::MultiDrawIndirectCount})
         assert(chooseFeatureFallback(contract, feature).mode == FallbackMode::DiagnosticFailure);
@@ -375,7 +383,8 @@ int main()
             RenderPipelineDesc candidate;
             candidate.colorFormat = TextureFormat::Rgba8Unorm;
             candidate.shaderPackage = hasPackage ? &package : nullptr;
-            const auto denied = lowerRenderPipelineState(forged, candidate);
+            const auto denied = lowerRenderPipelineState(
+                forged, ::arp::rhi::buildRenderPipelineLoweringInput(candidate));
             assert(!denied.success && denied.fallbackMode == FallbackMode::DiagnosticFailure);
             assert(denied.diagnostics == "RHI-WEBGL1-PIPELINE-EXECUTION-UNAVAILABLE");
             assert(!denied.rasterStateLowered && !denied.blendWriteMaskLowered
@@ -393,7 +402,8 @@ int main()
     RenderPipelineDesc render;
     render.colorFormat = TextureFormat::Rgba8Unorm;
     assert(validateRenderPipelineState(render).success);
-    const auto renderDecision = lowerRenderPipelineState(contract, render);
+    const auto renderDecision =
+        lowerRenderPipelineState(contract, ::arp::rhi::buildRenderPipelineLoweringInput(render));
     assert(
         !renderDecision.success && renderDecision.fallbackMode == FallbackMode::DiagnosticFailure);
     assert(renderDecision.diagnostics == "RHI-WEBGL1-PIPELINE-EXECUTION-UNAVAILABLE");
@@ -403,7 +413,7 @@ int main()
     auto nullDevice = createNullDevice();
     PipelineLayoutDesc layoutDesc;
     layoutDesc.pushConstantRanges.push_back({ShaderStage::Compute, 0, 128});
-    const auto layout = nullDevice->createPipelineLayout(layoutDesc);
+    const auto layout = nullDevice->createPipelineLayout(layoutDesc).takeValue();
     assert(layout);
     const auto shader = test::makePushContractShaderPackage();
     ComputePipelineDesc compute;
@@ -411,7 +421,8 @@ int main()
     compute.shaderPackage = &shader;
     compute.computeShader = shader.entrypoints[2];
     assert(validateComputePipelineState(compute).success);
-    const auto computeDecision = lowerComputePipelineState(contract, compute);
+    const auto computeDecision =
+        lowerComputePipelineState(contract, ::arp::rhi::buildComputePipelineLoweringInput(compute));
     assert(!computeDecision.success
         && computeDecision.fallbackMode == FallbackMode::DiagnosticFailure);
     assert(computeDecision.diagnostics == "RHI-WEBGL1-COMPUTE-UNSUPPORTED");
@@ -509,6 +520,10 @@ int main()
         assert(existingAttachment.preparationAvailable
             == (backend == Backend::Null || backend == Backend::Vulkan));
         const auto existingProgram = OriginalBindlessRootProgramLowering::lowering(backend);
-        assert(existingProgram.preparationAvailable == (backend == Backend::WebGPU));
+        assert(!existingProgram.preparationAvailable && !existingProgram.executionAvailable
+            && !existingProgram.completionAvailable && existingProgram.diagnostic);
+        if (backend == Backend::WebGPU)
+            assert(
+                std::string_view(existingProgram.diagnostic) == "RHI-WEBGPU-BINDLESS-UNSUPPORTED");
     }
 }

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "rhi/frontend/descriptor_resource_validation.h"
+#include "rhi/frontend/descriptor/descriptor_resource_validation.h"
 #include "rhi/gpu_device.h"
 
 #include <cassert>
@@ -41,7 +41,7 @@ inline void verifyDescriptorArrayElements(rhi::DescriptorArena& arena,
     zeroCount.bindings[0].arrayCount = 0u;
     assert(!countDescriptorElements(zeroCount, count).success && count == 0u);
     assert(!validateDescriptorLayout(zeroCount).success);
-    auto set = arena.allocateDescriptorSet({"ArrayElements", layout});
+    auto set = arena.allocateDescriptorSet({"ArrayElements", layout}).takeValue();
     assert(set && expiringView && expiringParent);
     assert(!set->hasWrittenBinding(7u) && !set->validateBinding(7u).success);
     DescriptorBindingWrite write{7u,
@@ -136,14 +136,14 @@ inline void verifyDescriptorArrayDevice(rhi::GpuDevice& device)
         TextureUsage::Sampled,
         MemoryUsage::GpuOnly,
         ResourceState::ShaderRead};
-    auto texture = device.createTexture(desc);
-    auto stableTexture = device.createTexture(desc);
+    auto texture = device.createTexture(desc).takeValue();
+    auto stableTexture = device.createTexture(desc).takeValue();
     assert(texture && stableTexture);
     TextureViewDesc viewDesc;
     viewDesc.usage = TextureUsage::Sampled;
-    auto view = device.createTextureView(*texture, viewDesc);
-    auto stable = device.createTextureView(*stableTexture, viewDesc);
-    auto arena = device.createDescriptorArena({"ArrayArena", 2u, 4u});
+    auto view = device.createTextureView(*texture, viewDesc).takeValue();
+    auto stable = device.createTextureView(*stableTexture, viewDesc).takeValue();
+    auto arena = device.createDescriptorArena({"ArrayArena", 2u, 4u}).takeValue();
     assert(view && stable && arena);
     verifyDescriptorArrayElements(*arena, view, stable->id(), texture);
 }

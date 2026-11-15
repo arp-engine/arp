@@ -1,8 +1,8 @@
 #pragma once
 
 #include "core/memory/cpu_allocator.h"
+#include "rhi/frontend/model/pipeline_lowering_input.h"
 #include "rhi/gpu_capabilities.h"
-#include "rhi/gpu_pipeline.h"
 #include "rhi/semantics/native_backend_capabilities.h"
 
 #include <cstdint>
@@ -118,7 +118,7 @@ struct NativePipelineStateLoweringDecision {
 /// diagnostics. On success the decision records the per-backend native
 /// vocabulary semantics that apply to the descriptor.
 NativePipelineStateLoweringDecision lowerRenderPipelineState(
-    const NativeBackendCapabilityContract& contract, const rhi::RenderPipelineDesc& desc);
+    const NativeBackendCapabilityContract& contract, const rhi::RenderPipelineLoweringInput& desc);
 
 /// Query helper: true if `decision.semantics` contains `semantic`.
 bool hasNativePipelineStateSemantic(
@@ -182,7 +182,7 @@ struct NativeComputePipelineStateLoweringDecision {
 /// validation diagnostics. On success the decision records the per-backend
 /// native vocabulary semantics that apply to the descriptor.
 NativeComputePipelineStateLoweringDecision lowerComputePipelineState(
-    const NativeBackendCapabilityContract& contract, const rhi::ComputePipelineDesc& desc);
+    const NativeBackendCapabilityContract& contract, const rhi::ComputePipelineLoweringInput& desc);
 
 /// Query helper: true if `decision.semantics` contains `semantic`.
 bool hasNativeComputePipelineStateSemantic(

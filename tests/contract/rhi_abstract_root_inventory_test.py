@@ -13,8 +13,8 @@ class RhiAbstractRootInventoryTest(unittest.TestCase):
         "gpu_descriptors.h", "gpu_pipeline.h", "gpu_commands.h",
         "gpu_device.h", "gpu_swapchain.h", "gpu_subpass.h", "gpu_bindless.h",
         "gpu_capabilities.h", "gpu_extensions.h", "gpu_execution_status.h", "gpu_texture_format.h",
-        "gpu_frame_capture.h",
-        "gpu_command_sources.h",
+        "gpu_frame_capture.h", "gpu_lifetime.h",
+        "gpu_command_sources.h", "gpu_result.h", "gpu_diagnostics.h", "gpu_completion.h",
     }
 
     def test_root_contains_only_public_abstraction_headers(self):
@@ -33,19 +33,22 @@ class RhiAbstractRootInventoryTest(unittest.TestCase):
             "bindless": ["snapshot", "shader_package", "indirect_packet", "authorization",
                          "binding_preparation", "compute_binding", "graphics_binding", "fault_domain"],
             "pipeline": ["cache", "single_entry_input", "graphics_input", "package_reflection"],
-            "descriptor": ["cache"], "frame": ["validation", "resources"],
-            "memory": ["lifetime_validation"],
+            "descriptor": ["cache"], "frame": ["validation"],
         }.items():
             for stem in stems:
                 prefix="" if domain=="semantics" else domain+"_"
                 name=prefix+stem
-                directory="semantics" if domain=="semantics" else "frontend"
+                directory="semantics" if domain=="semantics" else "frontend/"+domain
                 self.assertTrue((self.ROOT / "src/rhi" / directory / (name+".cpp")).is_file())
                 header=public.get(name)
                 self.assertTrue((self.ROOT / "src/rhi" / header if header else
                                  self.ROOT / "src/rhi" / directory / (name+".h")).is_file())
-        for implementation, header in [("fallback_planner.cpp", "fallback_planner.h"),
-                                       ("webgpu_runtime_profile.cpp", "../semantics/webgpu_runtime_profile.h")]:
+        # Counter/boolean validators belong to the independent conformance target.
+        for name in ("frame_resource_accounting", "memory_lifetime_validation"):
+            for suffix in (".h", ".cpp"):
+                self.assertTrue((self.ROOT / "src/rhi/conformance" / (name+suffix)).is_file())
+        for implementation, header in [("device/fallback_planner.cpp", "device/fallback_planner.h"),
+                                       ("device/webgpu_runtime_profile.cpp", "../semantics/webgpu_runtime_profile.h")]:
             self.assertTrue((self.ROOT / "src/rhi/frontend" / implementation).is_file())
             self.assertTrue((self.ROOT / "src/rhi/frontend" / header).is_file())
         cmake=(self.ROOT / "CMakeLists.txt").read_text(encoding="utf-8-sig")
@@ -53,24 +56,28 @@ class RhiAbstractRootInventoryTest(unittest.TestCase):
 
     def test_device_abstraction_excludes_factory_and_lifetime_algorithm_bodies(self):
         header = (self.ROOT / "src/rhi/gpu_device.h").read_text(encoding="utf-8-sig")
-        implementation = CppSource((self.ROOT / "src/rhi/frontend/device_device.inl").read_text(encoding="utf-8-sig"))
-        for token in ["core::makeShared", "CpuMemoryQuotaScope", "catch(const std::bad_alloc&)",
-                      "factory(definition ? *definition : frozen)"]:
+        implementation = CppSource((self.ROOT / "src/rhi/frontend/device/gpu_device.cpp").read_text(encoding="utf-8-sig"))
+        for token in ["core::makeShared", "CpuMemoryQuotaScope", "catch(const std::bad_alloc&)"]:
             self.assertNotIn(token, header)
             self.assertIn(token, implementation)
-        self.assertIn('\n#include "rhi/frontend/device_device.inl"', header)
+        # Placement guard only. Factory publication/failure behavior is tested
+        # by rhi_operation_result_tests and rhi_device_runtime_tests.
+        for name in ("createOrdinaryObject", "createOrdinaryResource"):
+            self.assertNotIn("GpuDevice::" + name, header)
+            self.assertIn("GpuDevice::" + name, implementation)
+        self.assertNotIn('\n#include "rhi/frontend/device/gpu_device.cpp"', header)
 
     def test_pipeline_abstraction_declares_validation_but_does_not_define_algorithms(self):
         header = (self.ROOT / "src/rhi/gpu_pipeline.h").read_text(encoding="utf-8-sig")
-        implementation = (self.ROOT / "src/rhi/frontend/pipeline_interface_validation.inl").read_text(encoding="utf-8-sig")
+        implementation = (self.ROOT / "src/rhi/frontend/pipeline/pipeline_validation.cpp").read_text(encoding="utf-8-sig")
         for name in ["stableShaderPackageHash", "validateShaderPackageInterface",
                      "stableRenderPipelineStateKey", "validateRenderPipelineState"]:
-            self.assertRegex(header, r'inline\s+[^;{}]+\b' + name + r'\s*\([^;{}]*\)\s*;')
-            self.assertRegex(implementation, r'inline\s+[^;{}]+\b' + name + r'\s*\([^;{}]*\)\s*\{')
+            self.assertRegex(header, r'ARP_API\s+[^;{}]+\b' + name + r'\s*\([^;{}]*\)\s*;')
+            self.assertRegex(implementation, r'[^;{}]+\b' + name + r'\s*\([^;{}]*\)\s*\{')
         for directory in ["src/renderer", "src/platform", "src/shader", "games", "samples"]:
             for path in (self.ROOT / directory).rglob("*"):
                 if path.suffix in {".h", ".cpp", ".mm", ".inl"}:
-                    self.assertNotRegex(path.read_text(encoding="utf-8-sig"), r'#include\s+"rhi/frontend/(?:device_device|pipeline_interface_validation)\.inl"')
+                    self.assertNotRegex(path.read_text(encoding="utf-8-sig"), r'#include\s+"rhi/frontend/(?:device/device_operations_impl\.h|pipeline/pipeline_validation\.cpp)"')
 
 
 if __name__ == "__main__":

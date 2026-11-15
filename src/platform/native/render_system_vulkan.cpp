@@ -1,7 +1,10 @@
+#include "rhi/frontend/diagnostics/telemetry_direct_objects.h"
+#include "rhi/frontend/memory/memory_shutdown_drain.h"
 #define ARP_VULKAN_VALIDATION_ENABLED 1
 #include "core/diagnostics/diagnostic_builder.h"
 #include "core/memory/cpu_allocator.h"
 #include "platform/frame_input_admission.h"
+#include "platform/native/acquired_frame_submission.h"
 #include "platform/native/vulkan_runtime_bootstrap.h"
 #include "platform/native/vulkan_validation_policy.h"
 #include "platform/render_system.h"
@@ -44,37 +47,6 @@ RenderSystemResult renderSystemResult(bool success, std::pmr::string diagnostics
 {
     return RenderSystemResult{success, std::move(diagnostics)};
 }
-
-class AcquiredFrameDiscardGuard {
-public:
-    AcquiredFrameDiscardGuard(rhi::Swapchain& swapchain,
-        rhi::AcquiredFrame& currentFrame,
-        const rhi::AcquiredFrame& frame)
-        : swapchain_(swapchain), currentFrame_(currentFrame), frame_(frame)
-    {}
-
-    ~AcquiredFrameDiscardGuard() noexcept
-    {
-        if (committed_) {
-            return;
-        }
-        const auto discarded = swapchain_.discardFrame(frame_);
-        currentFrame_ = {};
-        if (!discarded.success) {
-            std::fprintf(stderr,
-                "[render-system] failed to discard Vulkan frame after render failure: %s\n",
-                discarded.diagnostics.c_str());
-        }
-    }
-
-    void commit() noexcept { committed_ = true; }
-
-private:
-    rhi::Swapchain& swapchain_;
-    rhi::AcquiredFrame& currentFrame_;
-    const rhi::AcquiredFrame& frame_;
-    bool committed_ = false;
-};
 
 template <typename Fn, typename Source> Fn functionPointerFrom(Source value)
 {
@@ -390,7 +362,7 @@ public:
 #if ARP_VULKAN_VALIDATION_ENABLED
         if (debugMessenger_ && instance_ && getInstanceProcAddr_) {
             auto* destroyDebugMessenger = reinterpret_cast<PFN_vkDestroyDebugUtilsMessengerEXT>(
-                getInstanceProcAddr_(instance_, "vkDestroyDebugUtilsMessengerEXT"));
+                instanceDispatch_.find("vkDestroyDebugUtilsMessengerEXT"));
             if (destroyDebugMessenger) {
                 destroyDebugMessenger(instance_, debugMessenger_, nullptr);
             }
@@ -437,6 +409,9 @@ public:
         desc.descriptorIndexingEnabled = descriptorIndexingEnabled_;
         desc.indirectFirstInstanceEnablementReported = true;
         desc.indirectFirstInstanceEnabled = indirectFirstInstanceEnabled_;
+        desc.indirectDrawEnablementReported = true;
+        desc.multiDrawIndirectEnabled = multiDrawIndirectEnabled_;
+        desc.drawIndirectCountEnabled = drawIndirectCountEnabled_;
         desc.shaderDrawParametersEnablementReported = true;
         desc.shaderDrawParametersEnabled = shaderDrawParametersEnabled_;
         desc.timelineSemaphoreEnablementReported = true;
@@ -586,10 +561,12 @@ private:
             return false;
         }
 
+        instanceDispatch_ = rhi_vulkan::VulkanInstanceDispatch(instance_, getInstanceProcAddr_);
+
 #if ARP_VULKAN_VALIDATION_ENABLED
         if (validationAvailable) {
             auto* createDebugMessenger = reinterpret_cast<PFN_vkCreateDebugUtilsMessengerEXT>(
-                getInstanceProcAddr_(instance_, "vkCreateDebugUtilsMessengerEXT"));
+                instanceDispatch_.find("vkCreateDebugUtilsMessengerEXT"));
             if (createDebugMessenger) {
                 VkDebugUtilsMessengerCreateInfoEXT debugInfo{};
                 debugInfo.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT;
@@ -603,8 +580,8 @@ private:
             }
         }
 #endif
-        destroyInstance_ = functionPointerFrom<PFN_vkDestroyInstance>(
-            getInstanceProcAddr_(instance_, "vkDestroyInstance"));
+        destroyInstance_ =
+            functionPointerFrom<PFN_vkDestroyInstance>(instanceDispatch_.find("vkDestroyInstance"));
         if (!destroyInstance_) {
             diagnostics = "Vulkan instance missing vkDestroyInstance";
             return false;
@@ -618,7 +595,7 @@ private:
         }
 
         auto* enumeratePhysicalDevices = functionPointerFrom<PFN_vkEnumeratePhysicalDevices>(
-            getInstanceProcAddr_(instance_, "vkEnumeratePhysicalDevices"));
+            instanceDispatch_.find("vkEnumeratePhysicalDevices"));
         if (!enumeratePhysicalDevices) {
             diagnostics = "Vulkan instance missing vkEnumeratePhysicalDevices";
             return false;
@@ -670,8 +647,8 @@ private:
         const VulkanQueueFamilySelection& queues,
         std::pmr::string& diagnostics)
     {
-        auto* createDevice = functionPointerFrom<PFN_vkCreateDevice>(
-            getInstanceProcAddr_(instance_, "vkCreateDevice"));
+        auto* createDevice =
+            functionPointerFrom<PFN_vkCreateDevice>(instanceDispatch_.find("vkCreateDevice"));
         if (!createDevice) {
             diagnostics = "Vulkan instance missing vkCreateDevice";
             return false;
@@ -705,7 +682,7 @@ private:
             VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME,
         };
         auto* getPhysicalDeviceFeatures2 = functionPointerFrom<PFN_vkGetPhysicalDeviceFeatures2>(
-            getInstanceProcAddr_(instance_, "vkGetPhysicalDeviceFeatures2"));
+            instanceDispatch_.find("vkGetPhysicalDeviceFeatures2"));
         if (!getPhysicalDeviceFeatures2) {
             diagnostics = "Vulkan 1.2 runtime missing vkGetPhysicalDeviceFeatures2";
             return false;
@@ -760,6 +737,13 @@ private:
         // all desktop Vulkan GPUs support R16G16_SFLOAT storage, but
         // mobile/embedded may not. DDGI textures use VK_IMAGE_TILING_OPTIMAL,
         // so optimalTilingFeatures is the authoritative field.
+        const auto vkGetPhysicalDeviceFormatProperties =
+            functionPointerFrom<PFN_vkGetPhysicalDeviceFormatProperties>(
+                instanceDispatch_.find("vkGetPhysicalDeviceFormatProperties"));
+        if (!vkGetPhysicalDeviceFormatProperties) {
+            diagnostics = "RHI-VULKAN-FORMAT-QUERY-ENTRYPOINT-MISSING";
+            return false;
+        }
         VkFormatProperties rg16FloatFormatProperties{};
         vkGetPhysicalDeviceFormatProperties(
             physicalDevice, VK_FORMAT_R16G16_SFLOAT, &rg16FloatFormatProperties);
@@ -838,7 +822,7 @@ private:
         }
 
         getDeviceProcAddr_ = functionPointerFrom<PFN_vkGetDeviceProcAddr>(
-            getInstanceProcAddr_(instance_, "vkGetDeviceProcAddr"));
+            instanceDispatch_.find("vkGetDeviceProcAddr"));
         if (!getDeviceProcAddr_) {
             diagnostics = "Vulkan instance missing vkGetDeviceProcAddr";
             return false;
@@ -863,6 +847,8 @@ private:
             enabledFeatures.features, enabledVulkan12);
         indirectFirstInstanceEnabled_ =
             enabledFeatures.features.drawIndirectFirstInstance == VK_TRUE;
+        multiDrawIndirectEnabled_ = enabledFeatures.features.multiDrawIndirect == VK_TRUE;
+        drawIndirectCountEnabled_ = enabledVulkan12.drawIndirectCount == VK_TRUE;
         descriptorIndexingEnablementReported_ = true;
         timelineSemaphoreEnabled_ = enabledVulkan12.timelineSemaphore == VK_TRUE;
         shaderDrawParametersEnabled_ = enabledVulkan11.shaderDrawParameters == VK_TRUE;
@@ -880,7 +866,7 @@ private:
     void queryDeviceLimits(VkPhysicalDevice physicalDevice)
     {
         auto* getProperties = functionPointerFrom<PFN_vkGetPhysicalDeviceProperties>(
-            getInstanceProcAddr_(instance_, "vkGetPhysicalDeviceProperties"));
+            instanceDispatch_.find("vkGetPhysicalDeviceProperties"));
         if (!getProperties) {
             return;
         }
@@ -889,6 +875,7 @@ private:
         maxPushConstantSizeBytes_ = properties.limits.maxPushConstantsSize;
     }
 
+    rhi_vulkan::VulkanInstanceDispatch instanceDispatch_;
     PFN_vkGetInstanceProcAddr getInstanceProcAddr_ = nullptr;
     PFN_vkGetDeviceProcAddr getDeviceProcAddr_ = nullptr;
     PFN_vkDestroyInstance destroyInstance_ = nullptr;
@@ -915,6 +902,8 @@ private:
     bool descriptorIndexingEnablementReported_ = false;
     rhi_vulkan::VulkanDescriptorIndexingFeatures descriptorIndexingEnabled_;
     bool indirectFirstInstanceEnabled_ = false;
+    bool multiDrawIndirectEnabled_ = false;
+    bool drawIndirectCountEnabled_ = false;
     bool timelineSemaphoreEnabled_ = false;
     bool shaderDrawParametersEnabled_ = false;
     bool hostQueryResetEnabled_ = false;
@@ -964,7 +953,8 @@ arp::core::UniquePtr<rhi::GpuDevice> createRhiVulkanDevice(const std::pmr::strin
     const std::shared_ptr<VulkanSurfaceRuntimeOwner>& nativeRuntime,
     std::pmr::string& diagnostics,
     const rhi::semantics::DirectObjectBudget* directObjectBudgetOverride = nullptr,
-    const rhi::semantics::UploadStagingBudgetV1* uploadStagingBudgetOverride = nullptr)
+    const rhi::semantics::UploadStagingBudgetV1* uploadStagingBudgetOverride = nullptr,
+    const rhi::semantics::UploadStagingMetadataBudget* uploadStagingMetadata = nullptr)
 {
     if (!nativeRuntime) {
         diagnostics = "RHI-VULKAN-RUNTIME-OWNER-MISSING";
@@ -977,11 +967,12 @@ arp::core::UniquePtr<rhi::GpuDevice> createRhiVulkanDevice(const std::pmr::strin
     runtimeDesc.nativeOwner = nativeRuntime;
     runtimeDesc.enableSyntheticRuntime = false;
 
-    auto runtime = rhi_vulkan::createVulkanRhiRuntime(runtimeDesc);
-    if (!runtime) {
-        diagnostics = "Vulkan RHI runtime creation failed";
+    auto runtimeCreation = rhi_vulkan::createVulkanRhiRuntime(runtimeDesc);
+    if (!runtimeCreation) {
+        diagnostics = runtimeCreation.status().diagnosticIdView();
         return nullptr;
     }
+    auto runtime = std::move(runtimeCreation).takeValue();
 
     const auto snapshot = makeVulkanCapabilitySnapshot(nativeRuntime.get(), *runtime);
 
@@ -1019,6 +1010,8 @@ arp::core::UniquePtr<rhi::GpuDevice> createRhiVulkanDevice(const std::pmr::strin
         deviceDesc.directObjectBudget = *directObjectBudgetOverride;
     if (uploadStagingBudgetOverride)
         deviceDesc.uploadStagingBudget = *uploadStagingBudgetOverride;
+    if (uploadStagingMetadata)
+        deviceDesc.uploadStagingMetadata = *uploadStagingMetadata;
     deviceDesc.runtime = std::move(runtime);
     deviceDesc.enableVmaAllocator = true;
     deviceDesc.requireNativeResourceAllocation = true;
@@ -1027,18 +1020,12 @@ arp::core::UniquePtr<rhi::GpuDevice> createRhiVulkanDevice(const std::pmr::strin
     deviceDesc.allowPerDrawPipelineCreation = false;
     deviceDesc.allowPerFrameShaderCompilation = false;
 
-    const auto report = rhi_vulkan::describeVulkanRhiDevice(deviceDesc);
-    if (!report.success) {
-        diagnostics = "Vulkan RHI device contract failed: " + report.diagnostics;
+    auto created = rhi_vulkan::createVulkanRhiDevice(deviceDesc);
+    if (!created) {
+        diagnostics = created.status().diagnosticId();
         return nullptr;
     }
-
-    auto device = rhi_vulkan::createVulkanRhiDevice(deviceDesc);
-    if (!device) {
-        diagnostics = "Vulkan RHI device creation failed";
-        return nullptr;
-    }
-    return device;
+    return std::move(created).takeValue();
 }
 
 bool sameFrame(const rhi::AcquiredFrame& lhs, const rhi::AcquiredFrame& rhs)
@@ -1253,7 +1240,7 @@ struct RenderSystem::Impl {
     std::uint32_t sceneRuntimeCustomGraphPrepareCount = 0;
     std::uint64_t sceneRuntimeCustomGraphPendingPresentSerial = 0;
     bool sceneRuntimeCustomGraphPendingPresent = false;
-    std::shared_ptr<const rhi::GpuFence> currentFramePresentationCompletion;
+    core::SharedPtr<const rhi::GpuCompletion> currentFramePresentationCompletion;
     core::UniquePtr<renderer::GuiRenderer> guiRenderer;
     core::UniquePtr<renderer::ParticleRenderer> particleRenderer;
     ParticleRendererConfig particleRendererConfig;
@@ -1679,8 +1666,9 @@ rhi::AcquiredFrame RenderSystem::acquireFrame()
     return frame;
 }
 
-renderer::RendererResult RenderSystem::renderGraphFrame(
-    const rhi::AcquiredFrame& frame, const renderer::CustomRenderFrameWorkload& workload)
+renderer::RendererResult RenderSystem::renderGraphFrame(const rhi::AcquiredFrame& frame,
+    const renderer::CustomRenderFrameWorkload& workload,
+    const rhi::CommandEncoderDesc& recording)
 {
     if (!valid()) {
         return rendererResult(false, "render system is not valid");
@@ -1688,8 +1676,10 @@ renderer::RendererResult RenderSystem::renderGraphFrame(
     if (!sameFrame(frame, impl_->currentFrame)) {
         return rendererResult(false, "frame is not drawable");
     }
-    impl_->currentFramePresentationCompletion.reset();
-    AcquiredFrameDiscardGuard frameDiscardGuard(*impl_->swapchain, impl_->currentFrame, frame);
+    if (impl_->currentFramePresentationCompletion)
+        return rendererResult(false, "PLATFORM-FRAME-ALREADY-SUBMITTED");
+    AcquiredFrameSubmission frameSubmission(
+        *impl_->swapchain, impl_->currentFrame, frame, impl_->currentFramePresentationCompletion);
     if (frame.frameSerial != workload.frameSerial()) {
         return rendererResult(false, "frame serial does not match CustomRenderFrameWorkload");
     }
@@ -1730,10 +1720,8 @@ renderer::RendererResult RenderSystem::renderGraphFrame(
     pipelineRequest.view.extent = impl_->extent;
     pipelineRequest.view.colorFormat = impl_->colorFormat;
     pipelineRequest.view.frameIndex = frame.frameIndex;
-    pipelineRequest.pipelinePayload =
-        workload.scene().enabled() ? workload.scene().payload().object : nullptr;
-    pipelineRequest.pipelinePayloadContractName = workload.scenePayloadContractName();
-    pipelineRequest.pipelinePayloadContractVersion = workload.scenePayloadContractVersion();
+    pipelineRequest.ownedPayload =
+        workload.scene().enabled() ? workload.scene().payload() : renderer::OwnedRenderPayload{};
 
     if (workload.particles().enabled()) {
         const auto* particlePayload =
@@ -1744,8 +1732,17 @@ renderer::RendererResult RenderSystem::renderGraphFrame(
         if (!impl_->particleRenderer) {
             return rendererResult(false, "particle renderer is not ready");
         }
+        if (particlePayload->preparation.allowPrototypeMesh
+            && !workload.allowsPrototypeLegacyFallback())
+            return rendererResult(false, "PARTICLE-PREPARE-MESH-PROTOTYPE-RESOURCE-CONTRACT");
+        renderer::PreparedParticleFrame preparedParticles;
+        const auto particlePrepared = impl_->particleRenderer->prepareFrame(
+            particlePayload->draws, particlePayload->preparation, preparedParticles);
+        if (!particlePrepared.success)
+            return rendererResult(false, particlePrepared.diagnostics);
         frameFeatures.particlesWithColor =
-            [&](render_graph::RenderContext& graphContext,
+            [&, preparedParticles = std::move(preparedParticles)](
+                render_graph::RenderContext& graphContext,
                 const renderer::RenderGraphColorTargetContext& particleTarget) {
                 if (!particleTarget.valid()) {
                     throw std::runtime_error("Custom graph particle color target is invalid");
@@ -1757,23 +1754,8 @@ renderer::RendererResult RenderSystem::renderGraphFrame(
                     particleTarget.colorTexture,
                     nullptr,
                 };
-                renderer::ParticleRenderer::ParticleTextureBinding textureBinding;
-                const renderer::ParticleRenderer::ParticleTextureBinding* textureBindingPtr =
-                    nullptr;
-                if (particlePayload->textureBinding.valid()) {
-                    textureBinding.texture = particlePayload->textureBinding.texture;
-                    textureBinding.textureResource =
-                        particlePayload->textureBinding.textureResource;
-                    textureBinding.resourceId = particlePayload->textureBinding.resourceId;
-                    textureBinding.explicitUpload = particlePayload->textureBinding.explicitUpload;
-                    textureBindingPtr = &textureBinding;
-                }
-                throwIfFailed(impl_->particleRenderer->recordPass(graphContext,
-                                  frameContext,
-                                  particlePayload->particleInstances(),
-                                  *particlePayload->scene,
-                                  true,
-                                  textureBindingPtr),
+                throwIfFailed(impl_->particleRenderer->recordPass(
+                                  graphContext, frameContext, preparedParticles),
                     "Custom graph particle pass failed: ");
             };
     }
@@ -1787,35 +1769,22 @@ renderer::RendererResult RenderSystem::renderGraphFrame(
         if (!impl_->guiRenderer) {
             return rendererResult(false, "UI renderer is not ready");
         }
-        // The frame graph owns this callback after composition. Capture the
-        // validated payload pointers by value rather than references to these
-        // stack-local pointer variables.
-        frameFeatures.gui = [&, guiPayload, uiPayload](render_graph::RenderContext& graphContext) {
+        auto draws = guiPayload ? guiPayload->draws : uiPayload->draws;
+        frameFeatures.gui = [&, draws = std::move(draws)](
+                                render_graph::RenderContext& graphContext) {
             const auto frameContext =
                 makeFrameContext(frame, *backbufferTexture, impl_->extent, impl_->colorFormat);
-            if (uiPayload != nullptr && uiPayload->loweredPlan != nullptr) {
-                throwIfFailed(impl_->guiRenderer->recordPass(
-                                  graphContext, frameContext, uiPayload->loweredPlan->commands()),
-                    "Custom graph UI pass failed: ");
-            } else if (guiPayload != nullptr) {
-                throwIfFailed(impl_->guiRenderer->recordPass(
-                                  graphContext, frameContext, *guiPayload->DebugDrawData),
-                    "Custom graph GUI pass failed: ");
-            }
-            if (uiPayload != nullptr && uiPayload->debugDrawData != nullptr) {
-                throwIfFailed(impl_->guiRenderer->recordPass(
-                                  graphContext, frameContext, *uiPayload->debugDrawData),
-                    "Custom graph debug overlay pass failed: ");
+            for (const auto& block : draws.blocks()) {
+                if (const auto* commands = block.draws->commands())
+                    throwIfFailed(
+                        impl_->guiRenderer->recordPass(graphContext, frameContext, *commands),
+                        "Custom graph UI pass failed: ");
+                if (const auto* debug = block.draws->debugDraws())
+                    throwIfFailed(
+                        impl_->guiRenderer->recordPass(graphContext, frameContext, *debug),
+                        "Custom graph debug overlay pass failed: ");
             }
         };
-    }
-
-    if (workload.globalIllumination().enabled()) {
-        frameFeatures.globalIllumination =
-            renderer::globalIlluminationDescForProfile(renderer::QualityProfile::Medium);
-    } else {
-        frameFeatures.globalIllumination =
-            renderer::globalIlluminationDescForProfile(renderer::QualityProfile::Low);
     }
 
     try {
@@ -1875,6 +1844,8 @@ renderer::RendererResult RenderSystem::renderGraphFrame(
 
             auto submitted =
                 impl_->preparedRendererFramePath->submit(*impl_->device, *backbufferTexture);
+            if (submitted.rhiQueueSubmitted)
+                frameSubmission.onSubmitted({}, submitted.completion);
             applySceneRuntimeSubmitReport(impl_->lastSceneRuntimeCustomGraphFrameReport,
                 submitted,
                 sceneRuntimePrepareReportFrom(impl_->preparedRendererFramePrepareReport),
@@ -1885,33 +1856,25 @@ renderer::RendererResult RenderSystem::renderGraphFrame(
             }
             impl_->sceneRuntimeCustomGraphPendingPresent = true;
             impl_->sceneRuntimeCustomGraphPendingPresentSerial = frame.frameSerial;
-            frameDiscardGuard.commit();
             return rendererResult(true, "");
         }
 
-        class FramePresentationCompletionObserver final
-            : public render_graph::PassSubmissionObserver {
-        public:
-            void onSubmitted(render_graph::PassSubmissionToken,
-                const std::shared_ptr<const rhi::GpuFence>& completion) noexcept override
-            {
-                completion_ = completion;
-            }
-
-            std::shared_ptr<const rhi::GpuFence> completion_;
-        } framePresentationCompletionObserver;
-
+        // Opaque callbacks own their command/resource closure. The graph cannot
+        // derive it from attachment declarations or silently reserve a default.
+        if (!recording.maxRecordedCommandCount || !recording.maxVertexBufferSlots
+            || !recording.maxDescriptorStorageBytes
+            || (impl_->device->capabilities().explicitFeatures.ordinaryResourceOwnerReservation
+                && !recording.maxResourceOwners))
+            return rendererResult(false, "PLATFORM-GRAPH-RECORDING-BUDGET-REQUIRED");
+        graph.setCommandEncoderDesc(recording);
         graph.addPass("PlatformFramePresentationCompletion")
             .externalSideEffects()
-            .onSubmitted(framePresentationCompletionObserver)
+            .onSubmitted(frameSubmission)
             .execute([](render_graph::RenderContext&) {});
         graph.execute();
-        if (!framePresentationCompletionObserver.completion_) {
+        if (!impl_->currentFramePresentationCompletion) {
             return rendererResult(false, "PLATFORM-FRAME-PRESENT-COMPLETION-MISSING");
         }
-        impl_->currentFramePresentationCompletion =
-            std::move(framePresentationCompletionObserver.completion_);
-        frameDiscardGuard.commit();
         if (std::getenv("WOCC_WAIT_IDLE_AFTER_GRAPH") != nullptr && impl_->nativeVulkanRuntime) {
             impl_->nativeVulkanRuntime->waitIdle();
         }
@@ -1942,7 +1905,40 @@ renderer::RendererResult RenderSystem::renderGraphFrame(
     return rendererResult(true, "");
 }
 
+void RenderSystem::executeFrameGraph(const rhi::AcquiredFrame& frame,
+    render_graph::FrameGraph& graph,
+    const render_graph::CompiledFrameGraph& compiled)
+{
+    if (!valid() || !impl_->swapchain || !sameFrame(frame, impl_->currentFrame))
+        throw std::runtime_error("PLATFORM-FRAME-NOT-ACQUIRED");
+    if (impl_->currentFramePresentationCompletion)
+        throw std::runtime_error("PLATFORM-FRAME-ALREADY-SUBMITTED");
+    AcquiredFrameSubmission submission(
+        *impl_->swapchain, impl_->currentFrame, frame, impl_->currentFramePresentationCompletion);
+    submission.executeGraph(graph, compiled);
+}
+
+rhi::FrameDiscardResult RenderSystem::discardFrame(const rhi::AcquiredFrame& frame)
+{
+    if (!valid() || !impl_->swapchain || !sameFrame(frame, impl_->currentFrame))
+        return rhi::makeFrameDiscardFailureResult(
+            "PLATFORM-FRAME-NOT-ACQUIRED", frame.frameSerial, frame.frameIndex);
+    if (impl_->currentFramePresentationCompletion)
+        return rhi::makeFrameDiscardFailureResult(
+            "PLATFORM-FRAME-ALREADY-SUBMITTED", frame.frameSerial, frame.frameIndex);
+    const auto result = impl_->swapchain->discardFrame(frame);
+    if (result.success)
+        impl_->currentFrame = {};
+    return result;
+}
+
 rhi::PresentResult RenderSystem::presentFrame(const rhi::AcquiredFrame& frame)
+{
+    return presentFrame(frame, {});
+}
+
+rhi::PresentResult RenderSystem::presentFrame(
+    const rhi::AcquiredFrame& frame, const rhi::FramePresentationCompletion& completion)
 {
     if (!valid() || !impl_->swapchain) {
         return rhi::makePresentFailureResult(
@@ -1952,17 +1948,11 @@ rhi::PresentResult RenderSystem::presentFrame(const rhi::AcquiredFrame& frame)
         return rhi::makePresentFailureResult(
             "present failure: frame is not presentable", frame.frameSerial, frame.frameIndex);
     }
-    auto presented = impl_->swapchain->present(frame, {impl_->currentFramePresentationCompletion});
+    auto presented = AcquiredFrameSubmission::presentFrame(*impl_->swapchain,
+        impl_->currentFrame,
+        impl_->currentFramePresentationCompletion,
+        completion);
     if (!presented.success) {
-        if (!(presented.recoverable && presented.swapchainRebuildRequired)) {
-            const auto discarded = impl_->swapchain->discardFrame(frame);
-            if (!discarded.success && !discarded.diagnostics.empty()) {
-                presented.diagnostics += "; frame discard after present failure failed: ";
-                presented.diagnostics += discarded.diagnostics;
-            }
-        }
-        impl_->currentFrame = {};
-        impl_->currentFramePresentationCompletion.reset();
         presented.diagnostics = "present failure: " + presented.diagnostics;
         return presented;
     }
@@ -1973,8 +1963,6 @@ rhi::PresentResult RenderSystem::presentFrame(const rhi::AcquiredFrame& frame)
         impl_->sceneRuntimeCustomGraphPendingPresent = false;
         impl_->sceneRuntimeCustomGraphPendingPresentSerial = 0;
     }
-    impl_->currentFrame = {};
-    impl_->currentFramePresentationCompletion.reset();
     return presented;
 }
 
@@ -2448,7 +2436,8 @@ RenderSystem createDefaultRenderSystem(WindowSystem& platform,
     const std::pmr::string& applicationName,
     const rhi::PresentationMode presentationMode,
     const rhi::semantics::UploadStagingBudgetV1* uploadStagingBudgetOverride,
-    const rhi::semantics::DirectObjectBudget* directObjectBudgetOverride)
+    const rhi::semantics::DirectObjectBudget* directObjectBudgetOverride,
+    const rhi::semantics::UploadStagingMetadataBudget* uploadStagingMetadata)
 {
     auto impl = core::makeUnique<RenderSystem::Impl>();
     impl->backend = rhi::Backend::Vulkan;
@@ -2488,7 +2477,8 @@ RenderSystem createDefaultRenderSystem(WindowSystem& platform,
         impl->nativeVulkanRuntime,
         impl->diagnostics,
         directObjectBudgetOverride,
-        uploadStagingBudgetOverride);
+        uploadStagingBudgetOverride,
+        uploadStagingMetadata);
     if (!impl->device) {
         return RenderSystem(std::move(impl));
     }
@@ -2501,11 +2491,12 @@ RenderSystem createDefaultRenderSystem(WindowSystem& platform,
         2u,
         presentationMode,
     };
-    impl->swapchain = impl->device->createSwapchain(impl->swapchainDesc);
-    if (!impl->swapchain) {
-        impl->diagnostics = "Vulkan RHI swapchain creation failed";
+    auto objectCreation0 = impl->device->createSwapchain(impl->swapchainDesc);
+    if (!objectCreation0) {
+        impl->diagnostics = objectCreation0.status().diagnosticId();
         return RenderSystem(std::move(impl));
     }
+    impl->swapchain = std::move(objectCreation0).takeValue();
 
     if (impl->nativeVulkanRuntime) {
         impl->surfaceBackedPresentation = true;
@@ -2535,7 +2526,10 @@ RenderSystem createRenderSystem(const RenderSystemDesc& desc)
     return createDefaultRenderSystem(*desc.surface.windowSystem,
         *desc.surface.window,
         desc.applicationName,
-        desc.presentationMode);
+        desc.presentationMode,
+        nullptr,
+        nullptr,
+        &desc.uploadStagingMetadata);
 }
 
 } // namespace arp::platform

@@ -2,6 +2,7 @@
 
 #include "core/memory/atomic_capacity.h"
 #include "renderer/terrain_vegetation_draw_preparation.h"
+#include "rhi/frontend/memory/memory_shutdown_drain.h"
 #include "rhi/gpu_device.h"
 
 namespace arp::renderer {
@@ -59,8 +60,8 @@ public:
     };
 
     struct Decision final {
-        // Device-fact admission only. prepare must additionally obtain the
-        // standalone factory's exact completion before creating GPU buffers.
+        // Device-fact admission only; actual creation/recording/submit gates
+        // remain authoritative. Completion is issued by queue acceptance.
         rhi::CapabilityMode mode = rhi::CapabilityMode::DiagnosticFailure;
         bool executable = false, validatorOnly = false;
         std::uint64_t maxBufferBytes = 0u;
@@ -70,6 +71,7 @@ public:
     struct Result final {
         bool success = false;
         core::pmr::String diagnostics{&core::defaultCpuMemoryResource()};
+        rhi::Status cause;
     };
 
     TerrainVegetationGpuUpload() = default;
@@ -112,7 +114,7 @@ private:
     std::shared_ptr<TerrainVegetationGpuSnapshot> candidate_;
     core::pmr::Vector<core::UniquePtr<rhi::GpuBuffer>> uploads_{&core::defaultCpuMemoryResource()};
     core::UniquePtr<rhi::CommandBuffer> commands_;
-    core::UniquePtr<rhi::GpuFence> completion_;
+    std::shared_ptr<const rhi::GpuCompletion> completion_;
 };
 
 } // namespace arp::renderer

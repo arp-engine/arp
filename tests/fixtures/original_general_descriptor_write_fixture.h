@@ -2,7 +2,7 @@
 #include "cpu_quota_factory_fixture.h"
 #include "original_descriptor_buffer_binding_fixture.h"
 #include "rhi/backends/webgpu/webgpu_backend_objects.h"
-#include "rhi/frontend/descriptor_general_write_validation.h"
+#include "rhi/frontend/descriptor/descriptor_general_write_validation.h"
 #include "rhi/gpu_device.h"
 #include "webgpu_async_wait_fixture.h"
 #include "webgpu_error_scope_handoff_fixture.h"
@@ -84,7 +84,7 @@ public:
         rhi::DescriptorArenaDesc desc;
         desc.maxSets = 1u;
         desc.maxDescriptors = 1u;
-        auto arena = device.createDescriptorArena(desc);
+        auto arena = device.createDescriptorArena(desc).takeValue();
         assert(arena);
         rhi::DescriptorSetDesc sd;
         sd.layout.name = "general write validator";
@@ -92,7 +92,7 @@ public:
         b.type = rhi::DescriptorType::UniformBuffer;
         b.stages = rhi::ShaderStage::Compute;
         sd.layout.bindings.push_back(b);
-        auto object = arena->allocateDescriptorSet(sd);
+        auto object = arena->allocateDescriptorSet(sd).takeValue();
         assert(object);
         rhi::OriginalGeneralDescriptorWriteRequest r{1u,
             true,
@@ -244,8 +244,14 @@ public:
                 ? rhi::OriginalDescriptorNativeIdentityRequest{3u, true, Profile::GeneralWrite1}
                 : rhi::OriginalDescriptorNativeIdentityRequest{4u, true, Profile::GeneralWrite2}));
         assert(payload->diagnoseOriginalNativeIdentity({1u, true, Profile::WholeWrite1}));
-        for (std::size_t i = 0u; i < payload->bindings.size(); ++i) {
-            auto& b = payload->bindings[i];
+        for (std::size_t i = 0u;
+            i < const_cast<core::pmr::Vector<rhi_webgpu::WebGpuNativeDescriptorBindingPayload>&>(
+                payload->bindingPayloads())
+                .size();
+            ++i) {
+            auto& b =
+                const_cast<core::pmr::Vector<rhi_webgpu::WebGpuNativeDescriptorBindingPayload>&>(
+                    payload->bindingPayloads())[i];
             auto savedBinding = b;
             b.write.resource = {};
             assert(identity());
@@ -263,18 +269,23 @@ public:
         payload->group = group;
         assert(!identity());
         if (version == 2u) {
-            const auto count = payload->dynamicOffsetCount;
-            ++payload->dynamicOffsetCount;
+            const auto count = const_cast<std::uint32_t&>(payload->dynamicCount());
+            ++const_cast<std::uint32_t&>(payload->dynamicCount());
             assert(identity());
-            payload->dynamicOffsetCount = count;
+            const_cast<std::uint32_t&>(payload->dynamicCount()) = count;
             if (count) {
-                const auto binding = payload->dynamicOffsetBindings[0];
-                ++payload->dynamicOffsetBindings[0];
+                const auto binding =
+                    const_cast<core::pmr::Vector<std::uint32_t>&>(payload->dynamicBindings())[0];
+                ++const_cast<core::pmr::Vector<std::uint32_t>&>(payload->dynamicBindings())[0];
                 assert(identity());
-                payload->dynamicOffsetBindings[0] = binding;
+                const_cast<core::pmr::Vector<std::uint32_t>&>(payload->dynamicBindings())[0] =
+                    binding;
                 assert(!identity());
             }
-            auto& range = payload->bindings[0].write.bufferBindingRange;
+            auto& range =
+                const_cast<core::pmr::Vector<rhi_webgpu::WebGpuNativeDescriptorBindingPayload>&>(
+                    payload->bindingPayloads())[0]
+                    .write.bufferBindingRange;
             const auto saved = range;
             ++range.offsetBytes;
             assert(identity());

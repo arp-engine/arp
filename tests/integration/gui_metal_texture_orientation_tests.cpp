@@ -21,12 +21,12 @@ void requireSuccess(const arp::renderer::RendererResult& result)
 
 void requireSuccess(const arp::rhi::CommandValidationResult& result)
 {
-    if (!result.success)
-        std::fprintf(stderr, "%s\n", result.diagnostics.c_str());
-    assert(result.success);
+    if (!result.ok())
+        std::fprintf(stderr, "%s\n", result.status().diagnosticId());
+    assert(result.ok());
 }
 
-void requireSuccess(const arp::rhi::QueueSubmitResult& result)
+void requireSuccess(const arp::rhi::SubmitResult& result)
 {
     if (!result.success)
         std::fprintf(stderr, "%s\n", result.diagnostics.c_str());
@@ -35,9 +35,9 @@ void requireSuccess(const arp::rhi::QueueSubmitResult& result)
 
 void requireSuccess(const arp::rhi::ResourceBarrierResult& result)
 {
-    if (!result.success)
-        std::fprintf(stderr, "%s\n", result.diagnostics.c_str());
-    assert(result.success);
+    if (!result.ok())
+        std::fprintf(stderr, "%s\n", result.status().diagnosticId());
+    assert(result.ok());
 }
 
 bool near(std::uint8_t actual, std::uint8_t expected)
@@ -61,7 +61,7 @@ int main()
     deviceDesc.memoryBudgetBytes = 32u * 1024u * 1024u;
     deviceDesc.uploadStagingPageSizeBytes = 2u * 1024u * 1024u;
     deviceDesc.uploadStagingMaxPageCount = 1u;
-    auto device = createMetalRhiDevice(deviceDesc);
+    auto device = createMetalRhiDevice(deviceDesc).takeValue();
     assert(device);
 
     renderer::GuiAtlasTextureDesc atlas;
@@ -99,21 +99,25 @@ int main()
     guiDesc.hasAtlasTexture = true;
     requireSuccess(gui.create(guiDesc));
 
-    auto target = device->createTexture({
-        "GuiMetalOrientationTarget",
-        {kExtent, kExtent, 1u},
-        TextureFormat::Rgba8Unorm,
-        TextureUsage::RenderAttachment | TextureUsage::CopySrc,
-        MemoryUsage::GpuOnly,
-        ResourceState::ColorAttachment,
-    });
-    auto readback = device->createBuffer({
-        "GuiMetalOrientationReadback",
-        kRowPitch * kExtent,
-        ResourceUsage::CopyDst,
-        MemoryUsage::GpuToCpu,
-        ResourceState::CopyDst,
-    });
+    auto target = device
+                      ->createTexture({
+                          "GuiMetalOrientationTarget",
+                          {kExtent, kExtent, 1u},
+                          TextureFormat::Rgba8Unorm,
+                          TextureUsage::RenderAttachment | TextureUsage::CopySrc,
+                          MemoryUsage::GpuOnly,
+                          ResourceState::ColorAttachment,
+                      })
+                      .takeValue();
+    auto readback = device
+                        ->createBuffer({
+                            "GuiMetalOrientationReadback",
+                            kRowPitch * kExtent,
+                            ResourceUsage::CopyDst,
+                            MemoryUsage::GpuToCpu,
+                            ResourceState::CopyDst,
+                        })
+                        .takeValue();
     assert(target && readback);
 
     gui::DebugDrawData drawData;
@@ -160,13 +164,13 @@ int main()
     requireSuccess(gui.drawFrame(frame, drawData));
 
     const TextureSubresourceRange colorRange{0u, 1u, 0u, 1u, TextureAspect::Color};
-    auto encoder = device->createCommandEncoder({"GuiMetalOrientationReadback"});
+    auto encoder = device->createCommandEncoder({"GuiMetalOrientationReadback"}).takeValue();
     assert(encoder);
     requireSuccess(encoder->transition(
         *target, colorRange, ResourceState::ColorAttachment, ResourceState::CopySrc));
     auto transfer = encoder->beginTransferPass({"GuiMetalOrientationReadback"});
     assert(transfer);
-    requireSuccess(transfer->copyTextureToBuffer({
+    requireSuccess(transfer.value()->copyTextureToBuffer({
         target->id(),
         readback->id(),
         colorRange,
@@ -175,10 +179,10 @@ int main()
         kExtent,
         target->desc().extent,
     }));
-    requireSuccess(transfer->end());
+    requireSuccess(transfer.value()->end());
     auto commands = encoder->finish();
     assert(commands);
-    requireSuccess(device->queue().submit(*commands));
+    requireSuccess(device->queue().submit(*commands.value()));
     device->waitIdle();
 
     std::array<std::uint8_t, kRowPitch * kExtent> bytes{};

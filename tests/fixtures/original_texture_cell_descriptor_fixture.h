@@ -1,6 +1,6 @@
 #pragma once
 #include "cpu_quota_factory_fixture.h"
-#include "rhi/frontend/resource_leases.h"
+#include "rhi/frontend/resource/resource_leases.h"
 #include "rhi/gpu_device.h"
 
 #include <array>
@@ -57,7 +57,8 @@ public:
         {
             core::CpuMemoryQuotaScope allocation(resourceQuota);
             result->arena = core::shareUnique(
-                device.createOriginalDescriptorArena({"cell descriptor metadata", 2u, 2u}));
+                device.createOriginalDescriptorArena({"cell descriptor metadata", 2u, 2u})
+                    .takeValue());
         }
         assert(result->arena);
         const auto& texture = *parent->originalObject();
@@ -76,7 +77,7 @@ public:
             core::UniquePtr<GpuTextureView> view;
             {
                 core::CpuMemoryQuotaScope allocation(resourceQuota);
-                view = device.createTextureView(texture, vd);
+                view = device.createTextureView(texture, vd).takeValue();
             }
             assert(view);
             auto lease = OriginalCommandTextureViewLease::prepareOriginal(
@@ -104,7 +105,8 @@ public:
             {
                 core::CpuMemoryQuotaScope allocation(resourceQuota);
                 result->sets[index] =
-                    device.allocateOriginalDescriptorSet(result->arena, {layout.name, layout});
+                    device.allocateOriginalDescriptorSet(result->arena, {layout.name, layout})
+                        .takeValue();
             }
             auto& set = *result->sets[index];
             DescriptorBindingWrite write;

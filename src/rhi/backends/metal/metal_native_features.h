@@ -21,7 +21,7 @@ struct MetalRhiNativeFeatureProbe {
     bool framebufferFetchDepth = false;
     bool rg16FloatStorageTexture = false;
     bool rgba16FloatStorageTexture = false;
-    bool sceneGeometryRayQuery = false;
+    bool structuredStorageBufferPair = false;
     bool sampledDepthTexture = false;
     std::uint32_t maxComputeWorkgroupInvocations = 0u;
     std::uint32_t maxComputeWorkgroupSizeX = 0u;

@@ -6,7 +6,7 @@
 #include "editor/viewport/editor_scene_viewport_shader_package.h"
 #include "renderer/render_graph/render_graph.h"
 #include "resource/resource_manager.h"
-#include "rhi/frontend/ordered_graphics_execution.h"
+#include "rhi/frontend/command/ordered_graphics_execution.h"
 
 namespace arp::editor {
 

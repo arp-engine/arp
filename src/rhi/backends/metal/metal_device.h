@@ -1,10 +1,10 @@
 #pragma once
 
 #include "core/memory/cpu_allocator.h"
-#include "rhi/backends/metal/metal_commands.h"
 #include "rhi/backends/metal/metal_native_swapchain.h"
-#include "rhi/frontend/memory_direct_object_budget.h"
-#include "rhi/frontend/telemetry_direct_objects.h"
+#include "rhi/frontend/diagnostics/telemetry_direct_objects.h"
+#include "rhi/frontend/memory/memory_direct_object_budget.h"
+#include "rhi/frontend/memory/memory_upload_staging_budget.h"
 #include "rhi/gpu_device.h"
 #include "rhi/semantics/native_backend_capabilities.h"
 #include "rhi/semantics/original_submission_completion.h"
@@ -38,6 +38,7 @@ struct MetalRhiDeviceDesc {
     // creation must fail closed instead of selecting a backend default.
     std::uint64_t uploadStagingPageSizeBytes = 0u;
     std::uint32_t uploadStagingMaxPageCount = 0u;
+    rhi::semantics::UploadStagingMetadataBudget uploadStagingMetadata;
     // Optional during the observation phase. Once supplied, every direct L2
     // pipeline/layout/descriptor-arena reservation is made before native
     // creation and released by the concrete object's lifetime.
@@ -65,9 +66,13 @@ struct MetalRhiDeviceDesc {
     // Independent completed RGBA8 Fragment 2D/2DArray sampling. Requires the
     // Graphics opt-in, queried image limits and the original Content9 executor.
     bool enableBindlessGraphicsImages = false;
+    // Fixed DeviceDiagnostics/1 observer; an empty owner disables observation.
+    std::shared_ptr<const rhi::DiagnosticSink> diagnosticSink;
 };
 
 struct MetalRhiDeviceReport {
+    // First bounded creation failure; diagnostics retains the cold detailed report.
+    rhi::Status creationStatus;
     bool success = false;
     std::pmr::string diagnostics;
     rhi::Backend backend = rhi::Backend::Metal;
@@ -172,11 +177,12 @@ MetalRhiDeviceReport describeMetalRhiDevice(const MetalRhiDeviceDesc& desc);
 MetalRhiDrawableLifecycleReport describeMetalRhiDrawableLifecycle(
     const MetalRhiDeviceDesc& desc, MetalRhiDrawableLifecycleEvent event);
 
-arp::core::UniquePtr<rhi::GpuDevice> createMetalRhiDevice(const MetalRhiDeviceDesc& desc);
+rhi::Result<arp::core::UniquePtr<rhi::GpuDevice>> createMetalRhiDevice(
+    const MetalRhiDeviceDesc& desc);
 
 // HostDiagnosticDevice/1: explicit host contract fixture, not native execution.
 // Rejected on native-capable hosts; no default version or implicit opt-in.
-arp::core::UniquePtr<rhi::GpuDevice> createMetalRhiHostDiagnosticDevice(
+rhi::Result<arp::core::UniquePtr<rhi::GpuDevice>> createMetalRhiHostDiagnosticDevice(
     const MetalRhiDeviceDesc& desc, std::uint32_t contractVersion);
 
 MetalRhiNativeSwapchainStats inspectMetalRhiNativeSwapchainStats(const rhi::GpuDevice& device);

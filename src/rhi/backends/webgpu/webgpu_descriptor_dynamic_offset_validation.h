@@ -1,7 +1,7 @@
 #pragma once
 
 #include "rhi/backends/webgpu/webgpu_native_payloads.h"
-#include "rhi/frontend/descriptor_whole_buffer_binding.h"
+#include "rhi/frontend/descriptor/descriptor_whole_buffer_binding.h"
 
 namespace arp::rhi_webgpu {
 
@@ -13,14 +13,9 @@ public:
         std::uint32_t offset,
         const WebGpuNativeDeviceLimits& limits) noexcept
     {
-        const WebGpuNativeDescriptorBindingPayload* selected = nullptr;
-        for (const auto& candidate : group.bindings) {
-            if (candidate.binding.binding != binding || candidate.arrayElement != 0u)
-                continue;
-            if (selected)
-                return "RHI-WEBGPU-DESCRIPTOR-DYNAMIC-BINDING-DUPLICATE";
-            selected = &candidate;
-        }
+        if (const auto* id = group.ordinaryShapeDiagnostic())
+            return id;
+        const auto* selected = group.findOrdinaryBinding(binding);
         if (!selected || !selected->binding.dynamicOffset)
             return "RHI-WEBGPU-DESCRIPTOR-DYNAMIC-BINDING-MISSING";
         if (const auto* id = rhi::DescriptorBufferBindingRangeContract::writeDiagnostic(

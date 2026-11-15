@@ -175,7 +175,7 @@ void roundTrip(Fixture& files)
     // Explicit execution starts the initializer only now, against the actual
     // newly published Scene rather than the destroyed source or a fake domain.
     auto* module = document.scriptCatalog()->modules().find({primaryId, "Link", 1});
-    scriptvm::Value result;
+    script::Value result;
     check(module->session().call("read_name", {}, result), module->diagnostic());
     check(result.cast<core::pmr::String>() == "InitializerExecuted"
         && document.scene().name() == "InitializerExecuted");

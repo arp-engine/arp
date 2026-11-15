@@ -1,6 +1,6 @@
 #pragma once
 #include "cpu_quota_factory_fixture.h"
-#include "rhi/frontend/resource_texture_state_range.h"
+#include "rhi/frontend/resource/resource_texture_state_range.h"
 
 #include <cstdio>
 #include <string_view>

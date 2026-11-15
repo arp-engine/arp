@@ -1,6 +1,6 @@
 #pragma once
 #include "cpu_quota_factory_fixture.h"
-#include "rhi/frontend/command_sources.h"
+#include "rhi/frontend/command/command_sources.h"
 #include "rhi/semantics/bindless_graphics_member_memory_lowering.h"
 
 #include <array>

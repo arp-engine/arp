@@ -2,9 +2,8 @@
 
 #include "core/io/file_io.h"
 #include "platform/render_system_ordered_graphics.h"
-#include "renderer/render_graph/conformance_sampled_recorder.h"
-#include "renderer/render_graph/conformance_storage_mrt_recorder.h"
 #include "rhi/conformance/matrix.h"
+#include "tests/fixtures/conformance_graph_recorder.h"
 #include "webgl_conformance_observation_faults.h"
 
 namespace arp::rhi::webgl::test {
@@ -30,19 +29,19 @@ EM_JS(void,
         const char* hash,
         int frames,
         int pixels,
-        int sealed,
+        int observed,
         int accepted,
         int retired,
         int lost),
     {
         // clang-format off
     fetch('/result',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
-        type:'ConformanceSampledExecution',contractVersion:1,success:!!success,
+        type:'ConformanceSampledExecution',contractVersion:2,success:!!success,
         storageMrtGate:Module.arpConformanceStorageGate,
         diagnostic:UTF8ToString(diagnostic),workloadSha256:UTF8ToString(hash),frames,
-        verifiedPixels:pixels,sealedOutputValidated:!!sealed,rejectedAfterSubmit:!!accepted,retiredAuditRejected:!!retired,contextLossAuditRejected:!!lost,validatorOnly:false,webGpuUnavailable:navigator.gpu===undefined,
+        verifiedPixels:pixels,actualOutputValidated:!!observed,rejectedAfterSubmit:!!accepted,retiredExecutionRejected:!!retired,contextLossExecutionRejected:!!lost,validatorOnly:false,webGpuUnavailable:navigator.gpu===undefined,
         subscriptionsRetired:Module.webGlOwnedSubscriptions.size===0,
-        gpuCompletionClaimed:false,productionReady:false,readinessPromoted:false})});
+        observationSource:'ExternalTestReadPixels/1',sealedNativeReceipt:false,rejectionSource:success?null:(Module.conformanceRejectionSource||'Production'),gpuCompletionClaimed:false,productionReady:false,readinessPromoted:false})});
     Module.arpWorkloadFinished?.();
         // clang-format on
     });
@@ -57,7 +56,7 @@ EM_JS(void, reportConformanceStorageGate, (const char* hash, const char* diagnos
 class ConformanceSampledFrameWorkload final : public platform::OrderedGraphicsFrameWorkload {
 public:
     std::array<std::shared_ptr<RenderPipeline>, 1> native;
-    render_graph::ConformanceSampledRecorder* recorder = nullptr;
+    ::arp::tests::ConformanceSampledRecorder* recorder = nullptr;
     std::size_t frameIndex = 0;
 
     core::ArrayView<std::shared_ptr<RenderPipeline>> pipelines() const noexcept override
@@ -76,8 +75,8 @@ public:
     core::pmr::String diagnostic{&core::defaultCpuMemoryResource()},
         hash{&core::defaultCpuMemoryResource()};
     int frames = 0, verifiedPixels = 0;
-    bool sealedOutputValidated = false, rejectedAfterSubmit = false, retiredAuditRejected = false,
-         contextLossAuditRejected = false;
+    bool actualOutputValidated = false, rejectedAfterSubmit = false,
+         retiredExecutionRejected = false, contextLossExecutionRejected = false;
 
     bool run(core::UniquePtr<WebGlDevice> device,
         const std::shared_ptr<RenderPipeline>& original,
@@ -97,10 +96,10 @@ public:
             if (!storage)
                 throw core::DiagnosticError(storageId ? storageId : "CONFORMANCE-STORAGE-FIXTURE");
             const auto beforeStorage = device->memoryStats().allocatedBytes;
-            render_graph::ConformanceRecorderDesc storageConfig{1, 3, true, 1024 * 1024};
+            ::arp::tests::ConformanceRecorderDesc storageConfig{1, 3, true, 1024 * 1024};
             storageConfig.quota =
                 core::makeShared<core::CpuMemoryQuota>(storageConfig.maxCpuMetadataBytes);
-            if (render_graph::ConformanceStorageMrtRecorder::prepare(
+            if (::arp::tests::ConformanceStorageMrtRecorder::prepare(
                     *device, {}, {}, *storage, storageConfig, diagnostic)
                 || diagnostic != "RHI-CONFORMANCE-STORAGE-MRT-COMPUTE-UNAVAILABLE"
                 || storageConfig.quota->liveBytes()
@@ -108,7 +107,7 @@ public:
                 throw core::DiagnosticError("CONFORMANCE-STORAGE-WEBGL-GATE");
             const auto storageHash = core::pmr::String(storage->sourceSha256());
             reportConformanceStorageGate(storageHash.c_str(), diagnostic.c_str());
-            using Recorder = render_graph::ConformanceSampledRecorder;
+            using Recorder = ::arp::tests::ConformanceSampledRecorder;
             constexpr ConformanceSampledWorkloadBudget budget{16384, 4096, 3, 4};
             const auto source = core::readTextFile(conformanceSampledVersion() == 2
                     ? "/tests/fixtures/rhi_conformance_pingpong.yaml"
@@ -132,7 +131,7 @@ public:
             if (conformanceObservationFault() == 8)
                 state.colorTargets[0].writeMask = ColorWriteMask::Red;
             ConformanceSampledFrameWorkload workload;
-            workload.native[0] = core::shareUnique(device->createRenderPipeline(state));
+            workload.native[0] = core::shareUnique(device->createRenderPipeline(state).takeValue());
             if (!workload.native[0])
                 throw core::DiagnosticError(device->diagnostic());
             if (const auto* error = device->enableSurfaceLifecycle({1, true, budget.maxFrames}))
@@ -145,12 +144,10 @@ public:
             request.requirements = {1, 1, 64, 64, 3, vertexVectors, fragmentVectors, 0, 2};
             auto executionQuota =
                 core::makeShared<core::CpuMemoryQuota>(request.maxCpuMetadataBytes);
-            auto execution = core::shareUnique(
-                device->createOrderedGraphicsExecution(request, executionQuota, id));
-            if (!execution)
-                throw core::DiagnosticError(id);
-            render_graph::ConformanceSampledRecorderDesc config{
-                1, budget.maxFrames, true, 1024 * 1024};
+            auto createdExecution = device->createOrderedGraphicsExecution(request, executionQuota);
+            createdExecution.status().requireSuccess();
+            auto execution = core::shareUnique(std::move(createdExecution).takeValue());
+            ::arp::tests::ConformanceRecorderDesc config{1, budget.maxFrames, true, 1024 * 1024};
             config.quota = core::makeShared<core::CpuMemoryQuota>(config.maxCpuMetadataBytes);
             const auto recorderFixture = ConformanceSampledWorkload::parse(
                 ConformanceObservationFaults::recorderSource(source.text), budget, id);
@@ -170,12 +167,10 @@ public:
             auto observationQuota = conformanceObservationFault() == 14
                 ? executionQuota
                 : core::makeShared<core::CpuMemoryQuota>(observation.maxCpuMetadataBytes);
-            if (const auto* error = execution->beginConformance(
-                    {}, std::move(fixtureOwner), observation, observationQuota))
-                throw core::DiagnosticError(error);
-            if (RhiConformanceRunner::auditOriginal(execution->conformanceRun())
-                    .originalOutputValidated)
-                throw core::DiagnosticError("CONFORMANCE-PREMATURE-AUDIT");
+            ConformanceCanvasObservation observationData(
+                execution, *fixture, observation, observationQuota);
+            if (!observationData.diagnostic())
+                throw core::DiagnosticError("CONFORMANCE-PREMATURE-OBSERVATION");
             platform::RenderSystemOrderedGraphicsDesc desc;
             desc.contractVersion = 1;
             desc.prototypeOptIn = true;
@@ -199,10 +194,12 @@ public:
                 : core::makeShared<core::CpuMemoryQuota>(desc.commands.issue.maxCpuMetadataBytes);
             if (conformanceObservationFault() == 15)
                 desc.commands.issue.maxCpuMetadataBytes = observation.maxCpuMetadataBytes;
-            auto path = platform::RenderSystem::createOrderedGraphicsPath(
-                std::move(device), execution, desc, id);
-            if (!path)
-                throw core::DiagnosticError(id);
+            if (const auto* error = observationData.commandQuotaDiagnostic(desc.commandQuota))
+                throw core::DiagnosticError(error);
+            auto createdPath = platform::RenderSystem::createOrderedGraphicsPath(
+                std::move(device), execution, desc);
+            createdPath.status().requireSuccess();
+            auto path = std::move(createdPath).takeValue();
             for (std::size_t i = 0; i < fixture->frames().size(); ++i) {
                 const auto& frame = fixture->frames()[i];
                 core::requireSuccessfulResult(
@@ -210,47 +207,48 @@ public:
                 if (!nextFrame())
                     throw core::DiagnosticError("CONFORMANCE-SAMPLED-RAF");
                 workload.frameIndex = i;
+                conformanceObservationSource("TestWorkloadValidation");
+                const auto actualState = execution->pipelineDefinition(*workload.native[0]);
+                actualState.status().requireSuccess();
+                if (const auto* error = ConformanceObservationFaults::validateFrame(
+                        *fixture, *recorderFixture, *workload.native[0], *actualState.value(), i))
+                    throw core::DiagnosticError(error);
+                conformanceObservationSource("Production");
                 const auto report = path->renderFrame(workload);
                 if (!report.success) {
                     rejectedAfterSubmit = report.workAccepted;
                     throw core::DiagnosticError(report.diagnostics);
                 }
                 if (!report.workAccepted || !report.presented || !report.recycled
-                    || report.gpuCompletionClaimed
                     || report.executedPasses != frame.draws.size() + 2)
                     throw core::DiagnosticError("CONFORMANCE-SAMPLED-EXECUTION");
-                const auto* sealed = execution->conformanceRun();
-                const auto pixels = sealed->pixels(std::size_t(frames));
-                const auto count = frame.extent.width * frame.extent.height;
-                if (pixels.size() != count * 4
-                    || sealed->observedFrames() != std::size_t(frames + 1))
-                    throw core::DiagnosticError("CONFORMANCE-ORIGINAL-SEALED-OUTPUT");
-                verifiedPixels += int(count);
+                rejectedAfterSubmit = true;
+                observationData.observe(frame.extent, frame.expected);
+                rejectedAfterSubmit = false;
+                verifiedPixels += int(frame.extent.width * frame.extent.height);
                 ++frames;
             }
-            const auto audit = RhiConformanceRunner::auditOriginal(execution->conformanceRun());
-            if (!audit.originalOutputValidated || audit.frames != 3
-                || audit.actualOutputBytes != 9728 * 4 || audit.backendReadinessPromoted
-                || audit.platformValidated || audit.productionReady)
-                throw core::DiagnosticError(
-                    audit.diagnostic ? audit.diagnostic : "CONFORMANCE-ORIGINAL-AUDIT");
-            sealedOutputValidated = true;
+            if (const auto* error = observationData.diagnostic())
+                throw core::DiagnosticError(error);
+            if (observationData.observedFrames() != fixture->frames().size()
+                || observationData.observedBytes() != 9728 * 4)
+                throw core::DiagnosticError("CONFORMANCE-EXTERNAL-OUTPUT-SIZE");
+            actualOutputValidated = true;
             if (conformanceObservationFault() == 17) {
                 if (!conformanceLoseOriginalContext())
                     throw core::DiagnosticError("CONFORMANCE-LOSS-INJECTION-UNAVAILABLE");
-                const auto lost = RhiConformanceRunner::auditOriginal(execution->conformanceRun());
-                contextLossAuditRejected = !lost.originalOutputValidated && lost.diagnostic
-                    && (core::StringView(lost.diagnostic) == "RHI-WEBGL1-CONTEXT-LOST"
-                        || core::StringView(lost.diagnostic)
-                            == "RHI-CONFORMANCE-ORIGINAL-OWNER-RETIRED");
-                if (!contextLossAuditRejected)
+                const auto* lost = observationData.diagnostic();
+                contextLossExecutionRejected = lost
+                    && (core::StringView(lost) == "RHI-WEBGL1-CONTEXT-LOST"
+                        || core::StringView(lost) == "RHI-ORDERED-GRAPHICS-DEVICE-RETIRED");
+                if (!contextLossExecutionRejected)
                     throw core::DiagnosticError("CONFORMANCE-LOST-AUDIT");
             }
             path.reset();
-            const auto retired = RhiConformanceRunner::auditOriginal(execution->conformanceRun());
-            retiredAuditRejected = !retired.originalOutputValidated && retired.diagnostic
-                && core::StringView(retired.diagnostic) == "RHI-CONFORMANCE-ORIGINAL-OWNER-RETIRED";
-            if (!retiredAuditRejected)
+            const auto* retired = observationData.diagnostic();
+            retiredExecutionRejected =
+                retired && core::StringView(retired) == "RHI-ORDERED-GRAPHICS-DEVICE-RETIRED";
+            if (!retiredExecutionRejected)
                 throw core::DiagnosticError("CONFORMANCE-RETIRED-AUDIT");
             return true;
         } catch (const std::exception& error) {

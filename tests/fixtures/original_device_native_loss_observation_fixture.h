@@ -1,5 +1,7 @@
 #pragma once
+
 #include "cpu_quota_factory_fixture.h"
+#include "rhi/frontend/resource/resource_loss_validation.h"
 #include "rhi/gpu_device.h"
 
 #include <string_view>
@@ -22,7 +24,7 @@ public:
     {
         static_assert(!std::is_constructible_v<Observation,
             std::shared_ptr<rhi::OriginalDeviceLifetime>,
-            rhi::OriginalDeviceLifetime::Ticket,
+            rhi::OriginalDeviceLifetimeTicket,
             std::shared_ptr<const rhi::OriginalDeviceNativeLossBinding>>);
         static_assert(
             std::is_copy_constructible_v<Observation> && !std::is_copy_assignable_v<Observation>);
@@ -31,17 +33,18 @@ public:
         assert(!unissued.nativeExecutionProven());
         auto device = create();
         assert(device);
-        const char* diagnostic = nullptr;
-        assert(!device->observeOriginalDeviceNativeLoss(diagnostic));
-        is(diagnostic, "RHI-ORIGINAL-DEVICE-LOSS-DOMAIN-UNPREPARED");
+        const auto missingDomain = device->observeOriginalDeviceNativeLoss();
+        assert(!missingDomain);
+        is(missingDomain.status().diagnosticId(), "RHI-ORIGINAL-DEVICE-LOSS-DOMAIN-UNPREPARED");
         is(device->validateOriginalDeviceNativeLoss(unissued),
             "RHI-ORIGINAL-DEVICE-LOSS-OBSERVATION-UNISSUED");
         auto domain = quota();
-        assert(!device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, domain));
+        assert(device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, domain).ok());
         assert(!CpuQuotaFactoryFixture::verifyHotNoAllocation(std::array{domain}, [&]() noexcept {
-            if (device->observeOriginalDeviceNativeLoss(diagnostic))
+            const auto missing = device->observeOriginalDeviceNativeLoss();
+            if (missing)
                 return "TEST-LOSS-MISSING-SUBSCRIPTION";
-            is(diagnostic, "RHI-ORIGINAL-DEVICE-LOSS-UNPREPARED");
+            is(missing.status().diagnosticId(), "RHI-ORIGINAL-DEVICE-LOSS-UNPREPARED");
             return static_cast<const char*>(nullptr);
         }));
         device.reset();
@@ -57,56 +60,62 @@ public:
              foreignSubscription = quota();
         const auto prepare = [&](const auto& d, const auto& s) {
             auto device = create();
-            assert(device && !device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, d));
-            assert(!device->prepareOriginalDeviceNativeLoss({{1u, true, 1u, 1u, bytes}, 1u}, s));
+            assert(
+                device && device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, d).ok());
+            assert(
+                device->prepareOriginalDeviceNativeLoss({{1u, true, 1u, 1u, bytes}, 1u}, s).ok());
             return device;
         };
         auto device = prepare(domain, subscription),
              foreign = prepare(foreignDomain, foreignSubscription);
-        const char* diagnostic = nullptr;
-        auto original = device->observeOriginalDeviceNativeLoss(diagnostic),
-             other = foreign->observeOriginalDeviceNativeLoss(diagnostic);
-        assert(original && other && !original->diagnostic()
-            && !device->validateOriginalDeviceNativeLoss(*original));
-        is(original->compareOriginal(*other), "RHI-ORIGINAL-DEVICE-LOSS-OBSERVATION-FOREIGN");
-        is(device->validateOriginalDeviceNativeLoss(*other),
+        auto original = device->observeOriginalDeviceNativeLoss(),
+             other = foreign->observeOriginalDeviceNativeLoss();
+        assert(original && other && !original.value().diagnostic()
+            && !device->validateOriginalDeviceNativeLoss(original.value()));
+        is(original.value().compareOriginal(other.value()),
             "RHI-ORIGINAL-DEVICE-LOSS-OBSERVATION-FOREIGN");
-        is(foreign->validateOriginalDeviceNativeLoss(*original),
+        is(device->validateOriginalDeviceNativeLoss(other.value()),
+            "RHI-ORIGINAL-DEVICE-LOSS-OBSERVATION-FOREIGN");
+        is(foreign->validateOriginalDeviceNativeLoss(original.value()),
             "RHI-ORIGINAL-DEVICE-LOSS-OBSERVATION-FOREIGN");
         std::optional<Observation> copy;
-        copy.emplace(*original);
-        assert(!copy->compareOriginal(*original));
+        copy.emplace(original.value());
+        assert(!copy->compareOriginal(original.value()));
         subscription->setLimitBytes(bytes - 1u);
         is(copy->diagnostic(), "RHI-DEVICE-LOSS-REGISTRATION-QUOTA");
         subscription->setLimitBytes(bytes);
         domain->setLimitBytes(bytes - 1u);
         is(copy->diagnostic(), "RHI-ORIGINAL-DEVICE-LIFETIME-QUOTA");
         domain->setLimitBytes(bytes);
-        assert(!CpuQuotaFactoryFixture::verifyHotNoAllocation(
+        assert(CpuQuotaFactoryFixture::verifyHotNoAllocation(
             std::array{domain, subscription, foreignDomain, foreignSubscription}, [&]() noexcept {
-                auto hot = device->observeOriginalDeviceNativeLoss(diagnostic);
-                if (!hot || diagnostic || hot->nativeExecutionProven())
-                    return "TEST-LOSS-OBSERVATION";
-                if (const auto* id = hot->compareOriginal(*copy))
-                    return id;
-                if (const auto* id = device->validateOriginalDeviceNativeLoss(*hot))
-                    return id;
+                using rhi::Status;
+                auto hot = device->observeOriginalDeviceNativeLoss();
+                if (!hot)
+                    return hot.status();
+                if (hot.value().nativeExecutionProven())
+                    return Status::failure("TEST-LOSS-OBSERVATION");
+                if (const auto* id = hot.value().compareOriginal(*copy))
+                    return Status::failure(id);
+                if (const auto* id = device->validateOriginalDeviceNativeLoss(hot.value()))
+                    return Status::failure(id);
                 return device->detachOriginalDeviceNativeLoss();
             }));
-        is(original->diagnostic(), "RHI-ORIGINAL-DEVICE-LIFETIME-RETIRED");
-        assert(!device->observeOriginalDeviceNativeLoss(diagnostic));
-        is(diagnostic, "RHI-ORIGINAL-DEVICE-LIFETIME-RETIRED");
+        is(original.value().diagnostic(), "RHI-ORIGINAL-DEVICE-LIFETIME-RETIRED");
+        const auto retired = device->observeOriginalDeviceNativeLoss();
+        assert(!retired);
+        is(retired.status().diagnosticId(), "RHI-ORIGINAL-DEVICE-LIFETIME-RETIRED");
         device.reset();
         is(copy->diagnostic(), "RHI-ORIGINAL-DEVICE-LIFETIME-RETIRED");
         foreign.reset();
-        is(other->diagnostic(), "RHI-ORIGINAL-DEVICE-LIFETIME-SHUTDOWN");
+        is(other.value().diagnostic(), "RHI-ORIGINAL-DEVICE-LIFETIME-SHUTDOWN");
         assert(domain->liveBytes() && subscription->liveBytes() && foreignDomain->liveBytes()
             && foreignSubscription->liveBytes());
         assert(!CpuQuotaFactoryFixture::verifyHotNoAllocation(
             std::array{domain, subscription, foreignDomain, foreignSubscription}, [&]() noexcept {
-                original.reset();
+                static_cast<void>(std::move(original).takeValue());
                 copy.reset();
-                other.reset();
+                static_cast<void>(std::move(other).takeValue());
                 return static_cast<const char*>(nullptr);
             }));
         assert(!domain->liveBytes() && !subscription->liveBytes() && !foreignDomain->liveBytes()

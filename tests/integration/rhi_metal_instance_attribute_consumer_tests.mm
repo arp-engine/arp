@@ -179,7 +179,7 @@ std::shared_ptr<core::CpuMemoryQuota> run(const char* vs, const char* fs)
         auto done = command->preparedCompletionState();
         MetalRhiNativeQueueStats queue;
         assert(command->submit(queue, done, {}, 0u, {}, 0u, f.diagnostic));
-        done->wait();
+        done->wait().requireSuccess();
         fixture.pass.verifyColor(firstInstance == 0u
                 ? std::array<std::uint8_t, 4u>{51u, 102u, 153u, 204u}
                 : firstInstance == 1u ? std::array<std::uint8_t, 4u>{255u, 0u, 0u, 255u}

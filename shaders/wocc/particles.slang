@@ -13,7 +13,7 @@ struct ParticlePushConstants
     uint depthFadeEnabled;
     float depthFadeDistance;
     float pad2;
-    float pad3;
+    float4 pad3;
 };
 
 [[vk::push_constant]]
@@ -28,7 +28,9 @@ static const uint ParticleVisualFamilyFallbackLegacy = 5;
 
 [[vk::binding(0, 1)]] Texture2D MainTexture;
 [[vk::binding(1, 1)]] SamplerState MainSampler;
-[[vk::binding(0, 2)]] Texture2D<float> DepthTexture;  // scene depth for soft particle fade
+#define ARP_SAMPLED_DEPTH(name) Texture2D<float> name
+[[vk::binding(0, 2)]] ARP_SAMPLED_DEPTH(DepthTexture);
+[[vk::binding(1, 2)]] SamplerState DepthSampler;
 
 struct VertexInput
 {
@@ -325,7 +327,7 @@ float4 fragmentMain(VertexOutput input) : SV_Target
         uint depthW, depthH;
         DepthTexture.GetDimensions(depthW, depthH);
         float2 screenUV = input.position.xy / float2(float(depthW), float(depthH));
-        float sceneDepth = DepthTexture.Sample(MainSampler, screenUV);
+        float sceneDepth = DepthTexture.SampleLevel(DepthSampler, screenUV, 0.0);
         float particleDepth = input.position.z / input.position.w;
         float depthDelta = sceneDepth - particleDepth;
         float fadeAlpha = saturate(depthDelta / gParticles.depthFadeDistance);

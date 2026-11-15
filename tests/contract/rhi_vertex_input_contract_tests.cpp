@@ -1,5 +1,5 @@
-#include "rhi/frontend/command_draw_validation.h"
-#include "rhi/frontend/pipeline_state_copy.h"
+#include "rhi/frontend/command/command_draw_validation.h"
+#include "rhi/frontend/pipeline/pipeline_state_copy.h"
 #include "rhi/gpu_pipeline.h"
 #include "shader/single_entry_shader_artifact.h"
 
@@ -63,6 +63,10 @@ void runLayoutContract()
         auto borrowed = *input.findStream(8u);
         assert(!VertexInputConsumptionContract::validateStreamRange(
             borrowed, 160u, 4u, 5u, 4u, 3u, 2u));
+        // Pure lowering and runtime-owned layouts use the same range rule.
+        assert(!VertexInputValidation::validateStreamRange(borrowed, 160u, 4u, 5u, 4u, 3u, 2u));
+        expect(VertexInputValidation::validateStreamRange(borrowed, 159u, 4u, 5u, 4u, 3u, 2u),
+            "RHI-VERTEX-INPUT-FETCH-RANGE");
         expect(
             VertexInputConsumptionContract::validateStreamRange(borrowed, 159u, 4u, 5u, 4u, 3u, 2u),
             "RHI-VERTEX-INPUT-FETCH-RANGE");

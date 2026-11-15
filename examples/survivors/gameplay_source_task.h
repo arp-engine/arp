@@ -5,7 +5,7 @@
 
 namespace arp::survivors {
 
-// CPU-only startup result. No ScriptVM execution, scene or GPU lifetime is
+// CPU-only startup result. No Script execution, scene or GPU lifetime is
 // attached; the owner remains usable after the source task and IO retire.
 struct PreparedGameplay {
     GameConfig config;

@@ -291,7 +291,20 @@ def run_slangc(slangc, source, target, profile, entries, output, include_dirs=No
     for e in entries:
         cmd.extend(["-entry", e])
 
-    result = subprocess.run(cmd, capture_output=True, text=True)
+    retry_policy = os.environ.get("ARP_SHADER_COMPILER_CRASH_RETRIES", "0")
+    if retry_policy not in ("0", "1", "2"):
+        raise RuntimeError("SHADER-COMPILER-CRASH-RETRY-POLICY")
+    retries = int(retry_policy)
+    for attempt in range(retries + 1):
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        if result.returncode not in (0xC0000005, -1073741819) or attempt == retries:
+            break
+        print(f"[slangc] compiler access violation; retry {attempt + 1}/{retries}; "
+              f"exit code: {result.returncode}; command: {subprocess.list2cmdline(cmd)}", file=sys.stderr)
+        if result.stdout:
+            print(result.stdout, file=sys.stderr)
+        if result.stderr:
+            print(result.stderr, file=sys.stderr)
     if result.returncode != 0:
         codes = re.findall(r"error\[(E\d+)\]", result.stderr)
         error_lines = [line.strip() for line in result.stderr.splitlines() if line.strip().startswith("error")]
@@ -301,6 +314,9 @@ def run_slangc(slangc, source, target, profile, entries, output, include_dirs=No
             print(f"  [slangc] DiagnosticFailure {diagnostic_failure_code}: {result.stderr}")
             return False
         print(f"[slangc] ERROR compiling {os.path.basename(source)} -> {target}", file=sys.stderr)
+        print(f"[slangc] exit code: {result.returncode}; command: {subprocess.list2cmdline(cmd)}", file=sys.stderr)
+        if result.stdout:
+            print(result.stdout, file=sys.stderr)
         print(result.stderr, file=sys.stderr)
         sys.exit(result.returncode)
     print(f"  [slangc] {os.path.basename(source)} -> {target}: {os.path.basename(output)}")
@@ -1009,6 +1025,50 @@ def validate_wgsl_vertex_input_interface(text, entry, reflected_attributes):
         expected[location] = (attribute['name'].rsplit('.', 1)[-1], attribute['format'])
     if actual != expected:
         reject_interface()
+
+
+def lower_wgsl_legacy_surface_vertex_inputs(wgsl_path, entry, attributes):
+    """LegacySurfaceVertexInput/1; exact target-reflected member identities.
+
+    Only explicitly registered legacy surfaces use this repair. Ordinary and
+    bindless publication still validates its original output without remapping.
+    """
+    diagnostic = 'SHADER-LEGACY-SURFACE-VERTEX-INPUT'
+    text = read_text(wgsl_path)
+    signature = re.search(r'@vertex\s+fn\s+' + re.escape(entry)
+                          + r'\s*\(\s*\w+\s*:\s*(\w+)\s*\)', text)
+    if signature is None or not attributes:
+        raise RuntimeError(diagnostic)
+    pattern = r'(struct\s+' + re.escape(signature[1]) + r'\s*\{)(.*?)(\};)'
+    structures = list(re.finditer(pattern, text, re.DOTALL))
+    if len(structures) != 1:
+        raise RuntimeError(diagnostic)
+    expected = {a['name'].rsplit('.', 1)[-1]: a for a in attributes}
+    if len(expected) != len(attributes):
+        raise RuntimeError(diagnostic)
+    seen = set()
+    original_locations = set()
+
+    def member(match):
+        name = re.sub(r'_\d+$', '', match[2])
+        location = int(match[1])
+        if name not in expected or name in seen or location in original_locations:
+            raise RuntimeError(diagnostic)
+        seen.add(name)
+        original_locations.add(location)
+        return '@location(' + str(expected[name]['location']) + ') ' + match[2] + match[3]
+
+    structure = structures[0]
+    body = re.sub(r'@location\(\s*(\d+)\s*\)\s+(\w+)(\s*:\s*[^,]+,)',
+                  member, structure[2])
+    if seen != set(expected):
+        raise RuntimeError(diagnostic)
+    updated = text[:structure.start(2)] + body + text[structure.end(2):]
+    try:
+        validate_wgsl_vertex_input_interface(updated, entry, attributes)
+    except RuntimeError as error:
+        raise RuntimeError(diagnostic) from error
+    write_utf8_no_bom(wgsl_path, updated)
 
 
 def set_wgsl_vertex_output_locations(wgsl_path):
@@ -3285,6 +3345,18 @@ def write_shader_reflection(source_path, module_name, spirv_path, metal_path, wg
 ShaderSrc = tuple
 
 SHADER_SOURCES = [
+    ("JimaoWorld", "jimao_world", "examples/jimao_world.slang", ["vertexMain", "fragmentMain"]),
+    ("JimaoGenerate", "jimao_generate", "examples/jimao_generate.slang", ["vertexMain", "fragmentMain"]),
+    ("JimaoGeneratePost", "jimao_generate_post", "examples/jimao_generate_post.slang", ["vertexMain", "fragmentMain"]),
+    ("JimaoSource", "jimao_source", "examples/jimao_source.slang", ["vertexMain", "fragmentMain"]),
+    ("JimaoSourceSky", "jimao_source_sky", "examples/jimao_source_sky.slang", ["vertexMain", "fragmentMain"]),
+    ("JimaoSourceEffect", "jimao_source_effect", "examples/jimao_source_effect.slang", ["vertexMain", "fragmentMain"]),
+    ("JimaoSourceDepthCopy", "jimao_source_depth_copy", "examples/jimao_source_depth_copy.slang", ["vertexMain", "fragmentMain"]),
+    ("JimaoSourcePost", "jimao_source_post", "examples/jimao_source_post.slang", ["vertexMain", "fragmentMain"]),
+    ("JimaoEnvironment", "jimao_environment", "examples/jimao_environment.slang", ["vertexMain", "fragmentMain"]),
+    ("JimaoReflection", "jimao_reflection", "examples/jimao_reflection.slang", ["vertexMain", "fragmentMain"]),
+    ("JimaoShadow", "jimao_shadow", "examples/jimao_shadow.slang", ["vertexMain", "fragmentMain"]),
+    ("JimaoSky", "jimao_sky", "examples/jimao_sky.slang", ["vertexMain", "fragmentMain"]),
     ("BasicDepthReceiver", "basic_depth_receiver", "basic/depth_receiver.slang", ["vertexMain", "fragmentMain"]),
     ("BasicForward", "basic_forward", "basic/forward.slang", ["vertexMain", "fragmentMain"]),
     ("GuiBitmap", "gui_bitmap", "gui/bitmap.slang", ["vertexMain", "fragmentMain"]),
@@ -3336,6 +3408,7 @@ SHADER_SOURCES = [
     ("VertexColoredSurface", "vertex_colored_surface", "renderer/vertex_colored_surface.slang", ["vertexMain", "fragmentMain"]),
     ("DisplayTransfer", "display_transfer", "renderer/display_transfer.slang", ["vertexMain", "fragmentMain"]),
     ("ScenePbr", "scene_pbr", "renderer/scene_pbr.slang", ["vertexMain", "fragmentMain"]),
+    ("ScenePbrSkinned", "scene_pbr_skinned", "renderer/scene_pbr_skinned.slang", ["vertexMain", "fragmentMain"]),
     ("CloudComposite", "cloud_composite", "renderer/cloud_composite.slang", ["vertexMain", "fragmentMain"]),
     ("CloudDemoPresent", "cloud_demo_present", "samples/fog_demo_present.slang", ["vertexMain", "fragmentMain"]),
     ("FogScatter", "fog_scatter", "renderer/fog_scatter.slang", ["computeMain"]),
@@ -3415,6 +3488,8 @@ SHADER_SOURCES = [
     ("Ssao", "ssao",
      "wocc/ssao.slang",
      ["vertexMain", "fragmentMain"]),
+    ("TrailBeam", "trail_beam", "renderer/trail_beam.slang", ["vertexMain", "fragmentMain"]),
+    ("MeshParticle", "mesh_particle", "renderer/mesh_particle.slang", ["vertexMain", "fragmentMain"]),
     ("Particles", "particles",
      "wocc/particles.slang",
      ["vertexMain", "fragmentMain"]),
@@ -3447,6 +3522,9 @@ SHADER_SHARED_SOURCES = (
 
 # Shaders that need WGSL push constant binding annotation (keyed by prefix)
 WGSL_PUSH_CONSTANT_SHADERS = {
+    "jimao_source_depth_copy",
+    "jimao_generate", "jimao_generate_post", "jimao_source", "jimao_source_sky", "jimao_source_effect", "jimao_source_post", "jimao_environment", "jimao_reflection",
+    "jimao_world", "jimao_sky", "jimao_shadow",
     "instanced_layer_surface",
     "vertex_colored_surface",
     "display_transfer",
@@ -3476,12 +3554,22 @@ WGSL_PUSH_CONSTANT_SHADERS = {
     "wocc_taa",
     "editor_viewport_pbr",
     "editor_viewport_environment",
-    "trail_beam",
+    "trail_beam", "mesh_particle",
     "ssr",
+}
+
+# Explicit LegacySurfaceVertexInput/1 scope; never used for single-entry or
+# ordinary graphics-module publication. Consumers may register derived variants.
+WGSL_LEGACY_SURFACE_VERTEX_INPUT_SHADERS = {
+    'skinned_layer_surface', 'terrain_layer_surface',
+    'instanced_layer_surface', 'vertex_colored_surface',
 }
 
 # Shaders that need WGSL vertex output location annotation (keyed by prefix)
 WGSL_VERTEX_LOCATION_SHADERS = {
+    "jimao_source_depth_copy",
+    "jimao_generate", "jimao_generate_post", "jimao_source", "jimao_source_sky", "jimao_source_effect", "jimao_source_post", "jimao_environment", "jimao_reflection",
+    "jimao_world", "jimao_sky", "jimao_shadow",
     "instanced_layer_surface",
     "vertex_colored_surface",
     "display_transfer",
@@ -3490,6 +3578,7 @@ WGSL_VERTEX_LOCATION_SHADERS = {
     "gui_unified",
     "scene_opaque",
     "scene_pbr",
+    "scene_pbr_skinned",
     "cloud_composite",
     "cloud_spatial_composite",
     "cloud_compact_composite",
@@ -3685,6 +3774,9 @@ def main():
                                             "ddgi_atlas_fill", "ddgi_atlas_consumer", "ddgi_sampling_consumer", "ddgi_uniform_consumer", "ddgi_shared_input_consumer", "ddgi_bvh_input_consumer", "ddgi_bvh_trace_consumer", "vertex_stream_instancing", "original_vertex_geometry_execution", "original_general_shader_resources", "original_general_readonly_shader_resources", "original_general_graphics_shader_resources", "original_general_graphics_readonly_shader_resources"],
                         help="Compile a test-only fixture through the normal target/reflection pipeline")
     args = parser.parse_args()
+    if os.environ.get("ARP_SHADER_COMPILER_CRASH_RETRIES", "0") != "0":
+        print("[shaders] explicit access-violation retry limit: "
+              + os.environ["ARP_SHADER_COMPILER_CRASH_RETRIES"])
     _file_inputs = None
     if args.io_tool:
         from shader_file_inputs import ShaderFileInputs
@@ -4026,6 +4118,21 @@ def main():
         # WGSL post-processing (skip if WGSL compilation failed)
         if wgsl_ok:
             normalize_wgsl_struct_member_delimiters(wgsl_out)
+
+            if (prefix in WGSL_LEGACY_SURFACE_VERTEX_INPUT_SHADERS
+                    and not args.single_entry and not args.graphics_module):
+                # These registered modules declare vertexMain first. Prove
+                # their legacy source ABI against the emitted target before
+                # changing any WGSL annotations.
+                attributes = _bindings_codegen.reflect_single_entry_vertex_inputs(
+                    spirv_reflect_exe, spirv_out, 'vertexMain', 'Vertex')
+                actual = [(a['name'].rsplit('.', 1)[-1], a['location'], a['format'])
+                          for a in attributes]
+                expected = [(a['name'], a['location'], a['format'])
+                            for a in get_vertex_attributes(source_text)]
+                if actual != expected:
+                    raise RuntimeError('SHADER-LEGACY-SURFACE-VERTEX-INPUT')
+                lower_wgsl_legacy_surface_vertex_inputs(wgsl_out, 'vertexMain', attributes)
 
             if prefix in _wgsl_atomic_compute:
                 lower_wgsl_atomic_storage_buffers(wgsl_out, source_text,

@@ -1,6 +1,6 @@
 #pragma once
 #include "canonical_producer_recording_fixture.h"
-#include "rhi/frontend/bindless_recording_validation.h"
+#include "rhi/frontend/bindless/bindless_recording_validation.h"
 
 namespace arp::test {
 class CanonicalClosedConsumerRecordingFixture final {
@@ -45,14 +45,15 @@ public:
                 positions.size(),
                 positions.size() + inputs.producer.source->sourceBytes().size()});
         assert(!inputs.geometry->diagnostic());
-        auto geometry = original.device().createBuffer({"ConsumerGeometry",
-            positions.size(),
-            rhi::ResourceUsage::VertexBuffer,
-            rhi::MemoryUsage::CpuToGpu,
-            rhi::ResourceState::ShaderRead});
+        auto geometry = original.device()
+                            .createBuffer({"ConsumerGeometry",
+                                positions.size(),
+                                rhi::ResourceUsage::VertexBuffer,
+                                rhi::MemoryUsage::CpuToGpu,
+                                rhi::ResourceState::ShaderRead})
+                            .takeValue();
         assert(geometry);
-        assert(
-            original.device().writeBuffer(*geometry, positions.data(), positions.size()).success);
+        assert(original.device().writeBuffer(*geometry, positions.data(), positions.size()).ok());
         geometry->sealWrites();
         inputs.geometryBuffer = core::shareUnique(std::move(geometry));
         Contract::Consumer::Facts consumerFacts;
@@ -64,15 +65,17 @@ public:
             inputs.producer.producerFault,
             inputs.producer.consumerFault,
             consumerFacts));
-        auto metadata = original.device().createBuffer({"ConsumerMetadata",
-            sizeof(consumerFacts.bytes),
-            rhi::ResourceUsage::StorageBuffer,
-            rhi::MemoryUsage::CpuToGpu,
-            rhi::ResourceState::ShaderRead});
+        auto metadata = original.device()
+                            .createBuffer({"ConsumerMetadata",
+                                sizeof(consumerFacts.bytes),
+                                rhi::ResourceUsage::StorageBuffer,
+                                rhi::MemoryUsage::CpuToGpu,
+                                rhi::ResourceState::ShaderRead})
+                            .takeValue();
         assert(metadata);
         assert(original.device()
                 .writeBuffer(*metadata, consumerFacts.bytes.data(), consumerFacts.bytes.size())
-                .success);
+                .ok());
         metadata->sealWrites();
         inputs.metadata = core::shareUnique(std::move(metadata));
         for (std::size_t i = 0u; i < inputs.contents.size(); ++i) {
@@ -95,7 +98,12 @@ public:
 
     void recordLogicalImageUploads()
     {
-        auto encoder = original.device().createCommandEncoder({"ConsumerLogicalImageUpload"});
+        rhi::CommandEncoderDesc recording{"ConsumerLogicalImageUpload"};
+        recording.maxStagingUploads = static_cast<std::uint32_t>(inputs.contents.size());
+        recording.maxStagingUploadMetadataBytes =
+            rhi::CommandEncoderDesc::stagingUploadMetadataBytesRequired(
+                recording.maxStagingUploads);
+        auto encoder = original.device().createCommandEncoder(recording).takeValue();
         assert(encoder);
         for (std::size_t i = 0u; i < inputs.contents.size(); ++i) {
             auto& texture = original.texture(i);
@@ -109,16 +117,16 @@ public:
             barrier.sourceAccess = rhi::ResourceAccess::ShaderRead;
             barrier.destinationStages = rhi::PipelineStage::Transfer;
             barrier.destinationAccess = rhi::ResourceAccess::TransferWrite;
-            assert(encoder->transition(texture, barrier).success);
+            assert(encoder->transition(texture, barrier).ok());
         }
         auto pass = encoder->beginTransferPass({"ConsumerUpload"});
         assert(pass);
         for (std::size_t i = 0u; i < inputs.contents.size(); ++i) {
             rhi::UploadTextureDesc upload;
             assert(!inputs.contents[i]->describeUpload(inputs.revisions[i], 1u, upload));
-            assert(pass->uploadTexture(upload).success);
+            assert(pass.value()->uploadTexture(upload).ok());
         }
-        assert(pass->end().success);
+        assert(pass.value()->end().ok());
         for (std::size_t i = 0u; i < inputs.contents.size(); ++i) {
             auto& texture = original.texture(i);
             rhi::ResourceBarrierDesc barrier;
@@ -130,11 +138,11 @@ public:
             barrier.sourceAccess = rhi::ResourceAccess::TransferWrite;
             barrier.destinationStages = rhi::PipelineStage::FragmentShader;
             barrier.destinationAccess = rhi::ResourceAccess::ShaderRead;
-            assert(encoder->transition(texture, barrier).success);
+            assert(encoder->transition(texture, barrier).ok());
         }
         auto command = encoder->finish();
         assert(command);
-        assert(original.device().queue().submit(*command).success);
+        assert(original.device().queue().submit(*command.value()).success);
         // Null records intent/state only; never assert actual uploaded texels.
         for (std::size_t i = 0u; i < inputs.contents.size(); ++i)
             assert(original.texture(i).subresourceState(inputs.producer.images[i].range)
@@ -170,7 +178,8 @@ public:
             : consumerAccess;
         barrier.destinationStages = ready ? consumerStage : PipelineStage::ComputeShader;
         barrier.destinationAccess = ready ? consumerAccess : ResourceAccess::ShaderWrite;
-        auto encoder = original.device().createCommandEncoder({"ClosedConsumerLogicalPhase"});
+        auto encoder =
+            original.device().createCommandEncoder({"ClosedConsumerLogicalPhase"}).takeValue();
         assert(encoder);
         if (ready && role < 2u) {
             auto prepare = barrier;
@@ -179,13 +188,13 @@ public:
             prepare.sourceAccess = ResourceAccess::ShaderWrite;
             prepare.destinationStages = PipelineStage::Transfer;
             prepare.destinationAccess = ResourceAccess::TransferWrite;
-            assert(encoder->transition(buffer, prepare).success);
+            assert(encoder->transition(buffer, prepare).ok());
             barrier.before = ResourceState::CopyDst;
         }
-        assert(encoder->transition(buffer, barrier).success);
+        assert(encoder->transition(buffer, barrier).ok());
         auto command = encoder->finish();
         assert(command);
-        assert(original.device().queue().submit(*command).success);
+        assert(original.device().queue().submit(*command.value()).success);
     }
 
     static Contract::Budget budget() noexcept

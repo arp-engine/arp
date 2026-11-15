@@ -3,68 +3,69 @@
 #include "core/diagnostics/diagnostic_error.h"
 #include "core/memory/cpu_allocator.h"
 #include "core/ownership/shared_owner_projection.h"
-#include "rhi/conformance/clear_execution.h"
-#include "rhi/conformance/sampled_execution.h"
-#include "rhi/conformance/storage_mrt_execution.h"
-#include "rhi/frontend/compute_dispatch_validation_domain.h"
-#include "rhi/frontend/compute_dispatch_validation_preparation.h"
-#include "rhi/frontend/compute_dispatch_validation_session.h"
-#include "rhi/frontend/descriptor_buffer_declaration_validation.h"
-#include "rhi/frontend/descriptor_buffer_write_validation.h"
-#include "rhi/frontend/descriptor_general_write_validation.h"
-#include "rhi/frontend/descriptor_set_validation.h"
-#include "rhi/frontend/memory_allocator_backing.h"
-#include "rhi/frontend/memory_physical_budget_ledger.h"
-#include "rhi/frontend/memory_shutdown_drain.h"
-#include "rhi/frontend/memory_upload_staging_readiness.h"
-#include "rhi/frontend/pipeline_creation_validation.h"
-#include "rhi/frontend/pipeline_definition_identity.h"
-#include "rhi/frontend/pipeline_graphics_input.h"
-#include "rhi/frontend/pipeline_shader_interface_validation.h"
-#include "rhi/frontend/pipeline_single_entry_input.h"
-#include "rhi/frontend/pipeline_state_copy.h"
-#include "rhi/frontend/pipeline_synchronous_compute_creation.h"
-#include "rhi/frontend/pipeline_synchronous_graphics_creation.h"
-#include "rhi/frontend/resource_device_lifetime.h"
-#include "rhi/frontend/resource_device_native_loss.h"
-#include "rhi/frontend/resource_device_validation.h"
-#include "rhi/frontend/resource_leases.h"
-#include "rhi/frontend/resource_loss_validation.h"
-#include "rhi/frontend/telemetry_direct_objects.h"
+#include "rhi/frontend/model/device_availability.h"
+#include "rhi/frontend/model/pipeline_creation_requirements.h"
+#include "rhi/frontend/model/transfer_policy.h"
+#include "rhi/frontend/resource/resource_device_native_loss.h"
+#include "rhi/frontend/submission/submit_result.h"
 #include "rhi/gpu_commands.h"
 #include "rhi/gpu_common.h"
 #include "rhi/gpu_descriptors.h"
+#include "rhi/gpu_diagnostics.h"
 #include "rhi/gpu_frame_capture.h"
+#include "rhi/gpu_lifetime.h"
 #include "rhi/gpu_pipeline.h"
 #include "rhi/gpu_resources.h"
 #include "rhi/gpu_swapchain.h"
 
+#include <array>
 #include <memory>
 #include <optional>
 #include <string_view>
 #include <type_traits>
 
-namespace arp::rhi_metal {
-class MetalDispatchValidationSession;
-}
-
 namespace arp::rhi {
+namespace semantics {
+struct PhysicalBudgetLedgerReport;
+struct DirectObjectTelemetryReport;
+struct ShutdownDrainRequest;
+struct ShutdownDrainReport;
+} // namespace semantics
+struct AllocatorBackingObservation;
+class OriginalAllocationLifetime;
+class OriginalAllocationAccountingDomain;
+class OriginalAllocationAccountingRegistration;
+class OriginalPoolAllocationReceipt;
+struct IndexBufferUpload;
+struct IndexBufferUploadDesc;
+struct IndexBufferUploadBudget;
+struct IndexRangeCopy;
+struct IndexRangeCopyDesc;
+struct IndexRangeCopyBudget;
+class GpuDevice;
 
+class ComputeDispatchDomainIssuer;
+class OriginalComputeDispatchValidation;
+class ComputeDispatchValidationDomain;
+class ComputeDispatchValidationReservation;
+struct ComputeDispatchValidationRequest;
+struct ComputeDispatchValidationDomainBudget;
+struct ComputeDispatchValidationSessionBudget;
+struct ComputeDispatchValidationSessionQuotas;
+class DeviceRuntime;
+class OriginalDeviceLifetime;
+class OriginalDeviceNativeLossReceiver;
+class OriginalDeviceNativeLossObservation;
+struct OriginalDeviceLifetimeBudget;
+struct OriginalDeviceNativeLossObserverRequest;
+struct OriginalTypedNativeLossJoinRequest;
+
+class DeviceDiagnosticChannel;
+class ColdTextureInitializationFactory;
 class PipelineCache;
 class DescriptorCache;
 class QueryPoolInputSnapshot;
 struct OriginalQueryPoolCreationBudget;
-
-struct QueueSubmitResult {
-    bool success = false;
-    std::pmr::string diagnostics;
-    std::uint32_t submittedCommandCount = 0;
-    // Preserve irrevocable queue acceptance when a later bookkeeping step
-    // fails. Success already implies acceptance; neither implies completion.
-    bool workAccepted = false;
-
-    bool hasAcceptedWork() const noexcept { return success || workAccepted; }
-};
 
 /// L2 synchronization primitive: a fence is a CPU-visible completion signal.
 /// The upper layer can poll isSignaled() (non-blocking, hot-path) or wait()
@@ -108,14 +109,14 @@ class ARP_API GpuTimelineSemaphore {
 public:
     virtual ~GpuTimelineSemaphore() = default;
     /// Explicit host signal; advances the counter, never proves queue completion.
-    virtual void signal(uint64_t value) = 0;
+    virtual Status signal(uint64_t value) = 0;
     /// Explicit blocking host wait. GPU ordering uses GpuQueue::submit instead.
-    virtual void wait(uint64_t value) = 0;
+    virtual Status wait(uint64_t value) = 0;
     /// CPU poll: returns the last signaled value visible to the host.
-    virtual uint64_t getValue() const = 0;
+    virtual Result<std::uint64_t> getValue() const = 0;
     /// CPU blocking wait: waits until the semaphore reaches or exceeds value.
     /// timeoutNs = 0 means return immediately; UINT64_MAX means wait forever.
-    virtual void hostWait(uint64_t value, uint64_t timeoutNs) = 0;
+    virtual Status hostWait(uint64_t value, uint64_t timeoutNs) = 0;
 };
 
 /// L2 memory-heap abstraction: a single GPU-visible memory allocation that
@@ -141,10 +142,7 @@ public:
         return originalRegistration_.ticket();
     }
 
-    bool originalPoolAllocationCharged() const noexcept
-    {
-        return originalAllocationLifetime_ && originalAllocationLifetime_->hasPoolCharge();
-    }
+    bool originalPoolAllocationCharged() const noexcept;
 
 protected:
     void bindOriginalAllocationLifetime(OriginalAllocationLifetime& lifetime) noexcept
@@ -155,6 +153,7 @@ protected:
 
 private:
     friend class GpuDevice;
+
     OriginalResourceRegistrationBinding originalRegistration_;
     OriginalAllocationLifetime* originalAllocationLifetime_ = nullptr;
     bool originalAllocationLifetimeBound_ = false;
@@ -181,26 +180,14 @@ public:
 
     const auto& originalQueryOwnerQuota() const noexcept { return originalOwnerQuota_; }
 
-    virtual QueryExecutionStatus executionStatus() const
-    {
-        QueryExecutionStatus status;
-        status.type = type();
-        status.count = count();
-        status.diagnostics = "RHI query-pool execution status is not exposed by this backend";
-        return status;
-    }
+    /// Observe execution without changing slot state, waiting or proving completion.
+    /// Failure to observe is separate from a successfully observed failed GPU slot.
+    Result<QueryExecutionStatus> executionStatus() const;
 
     /// Clear backend-owned query state after all commands that referenced the
     /// pool have completed. A backend must reject reset while a recorded query
     /// is still in flight; callers must not infer completion from CPU submit.
-    virtual CommandValidationResult reset()
-    {
-        return {
-            false,
-            "RHI query-pool reset is unavailable",
-            0,
-        };
-    }
+    Status reset();
 
 protected:
     // Unpublished native candidates have no factory owner quota yet. Once the
@@ -212,7 +199,10 @@ protected:
     }
 
 private:
+    virtual Status executeReset();
+    virtual Result<QueryExecutionStatus> executeStatusObservation() const;
     friend class GpuDevice;
+
     std::weak_ptr<const QueryPool> originalFactoryOwner_;
     std::shared_ptr<core::CpuMemoryQuota> originalOwnerQuota_;
 };
@@ -228,27 +218,50 @@ public:
     /// Which queue family this queue belongs to (Graphics/Compute/Transfer).
     virtual GpuQueueRole role() const = 0;
 
-    virtual QueueSubmitResult submit(const CommandBuffer& commandBuffer) = 0;
+    SubmitResult submit(const CommandBuffer& commandBuffer);
     /// Submit with an optional fence to signal upon completion. When
     /// signalFence is null, behaves identically to the single-argument
     /// overload. A non-null fence requires a lowering that proves genuine GPU
     /// completion; unsupported backends must reject it, never signal at submit.
-    virtual QueueSubmitResult submit(const CommandBuffer& commandBuffer, GpuFence* signalFence) = 0;
+    SubmitResult submit(const CommandBuffer& commandBuffer, GpuFence* signalFence);
     /// Submit with timeline semaphore ordering. waitSemaphore/waitValue
     /// block execution start; signalSemaphore/signalValue fire on completion.
     /// signalFence is optional CPU fence (nullptr = no fence).
-    virtual QueueSubmitResult submit(const CommandBuffer& commandBuffer,
+    SubmitResult submit(const CommandBuffer& commandBuffer,
         GpuTimelineSemaphore* waitSemaphore,
         uint64_t waitValue,
         GpuTimelineSemaphore* signalSemaphore,
         uint64_t signalValue,
-        GpuFence* signalFence = nullptr) = 0;
+        GpuFence* signalFence = nullptr);
     virtual std::uint32_t submitCount() const = 0;
+
+protected:
+    GpuQueue() = default;
+
+    // Observe shared admission failure only; this hook cannot authorize issue.
+    virtual void observeRejectedSubmission(const DeviceAvailability&) noexcept {}
+
+    virtual SubmitResult executeSubmit(const CommandBuffer&) = 0;
+    virtual SubmitResult executeSubmit(const CommandBuffer&, GpuFence*) = 0;
+    virtual SubmitResult executeSubmit(const CommandBuffer&,
+        GpuTimelineSemaphore*,
+        std::uint64_t,
+        GpuTimelineSemaphore*,
+        std::uint64_t,
+        GpuFence*) = 0;
+
+private:
+    friend class GpuDevice;
+    template <class Execute> SubmitResult submitWithAdmission(Execute&&);
+    const GpuDevice* device_ = nullptr;
 };
 
 class ARP_API GpuDevice {
+    friend class GpuQueue;
+    friend class DeviceRuntime;
+
 public:
-    GpuDevice() = default;
+    explicit GpuDevice(std::shared_ptr<const DiagnosticSink> sink = {});
     GpuDevice(const GpuDevice&) = delete;
     GpuDevice& operator=(const GpuDevice&) = delete;
     GpuDevice(GpuDevice&&) = delete;
@@ -256,65 +269,74 @@ public:
     virtual ~GpuDevice();
     /// Cold, explicit Prototype prerequisite. No resource registration, original
     /// state/control, native loss callback or GPU execution authority is issued.
-    const char* prepareOriginalDeviceLifetime(
+    Status prepareOriginalDeviceLifetime(
         const OriginalDeviceLifetimeBudget& budget, std::shared_ptr<core::CpuMemoryQuota> quota);
-    OriginalDeviceLifetime::Ticket originalDeviceLifetimeTicket() const noexcept;
+    OriginalDeviceLifetimeTicket originalDeviceLifetimeTicket() const noexcept;
     const char* validateOriginalDeviceLifetime(
-        const OriginalDeviceLifetime::Ticket& ticket) const noexcept;
-    std::shared_ptr<OriginalComputeDispatchValidation> prepareOriginalComputeDispatchValidation(
-        const ComputeDispatchValidationRequest&,
+        const OriginalDeviceLifetimeTicket& ticket) const noexcept;
+    Result<std::shared_ptr<OriginalComputeDispatchValidation>>
+    prepareOriginalComputeDispatchValidation(const ComputeDispatchValidationRequest&,
         const ComputeDispatchValidationSessionBudget&,
-        ComputeDispatchValidationSessionQuotas,
-        const char*& diagnostic);
-    std::shared_ptr<const ComputeDispatchValidationDomain> issueOriginalComputeDispatchDomain(
-        const std::shared_ptr<OriginalComputeDispatchValidation>&,
+        ComputeDispatchValidationSessionQuotas);
+    Result<std::shared_ptr<const ComputeDispatchValidationDomain>>
+    issueOriginalComputeDispatchDomain(const std::shared_ptr<OriginalComputeDispatchValidation>&,
         const ComputeDispatchValidationDomainBudget&,
-        std::shared_ptr<core::CpuMemoryQuota>,
-        const char*& diagnostic);
-    std::shared_ptr<const ComputeDispatchValidationReservation>
+        std::shared_ptr<core::CpuMemoryQuota>);
+    Result<std::shared_ptr<const ComputeDispatchValidationReservation>>
     reserveOriginalComputeDispatchValidation(const ComputeDispatchValidationRequest&,
         const ComputeDispatchValidationSessionBudget&,
-        std::shared_ptr<core::CpuMemoryQuota>,
-        const char*& diagnostic);
+        std::shared_ptr<core::CpuMemoryQuota>);
     // Coverage admission only. Recording must separately consume this exact
     // issuer/domain and a supported ordinary preparation payload.
     const char* validateOriginalComputeDispatchDomain(
         const std::shared_ptr<const ComputeDispatchValidationDomain>& domain,
         Extent3D workgroup,
         Extent3D groups) const noexcept;
-    /// Permanently closes only this opt-in logical domain; it cannot be reopened
-    /// on the same device. This is neither a GPU drain nor a native-loss report.
+    /// Permanently retires this facade and its opt-in logical domain. Neither
+    /// can be reopened. This is neither a GPU drain nor a native-loss report;
+    /// accepted work and its completion custody must still be retained.
     void retireOriginalDeviceLifetime() noexcept;
-    const char* prepareOriginalDeviceNativeLoss(
+    Status prepareOriginalDeviceNativeLoss(
         const OriginalDeviceNativeLossBudget& budget, std::shared_ptr<core::CpuMemoryQuota> quota);
-    const char* prepareOriginalDeviceNativeResultLoss(
-        const OriginalDeviceNativeResultLossBudget& budget,
+    Status prepareOriginalDeviceNativeResultLoss(const OriginalDeviceNativeResultLossBudget& budget,
         std::shared_ptr<core::CpuMemoryQuota> quota);
     /// Explicit separately admitted observer storage; no observer receiver or
     /// GPU proof can be issued through this preparation API.
-    const char* prepareOriginalDeviceNativeLoss(const OriginalDeviceNativeLossBudget& budget,
+    Status prepareOriginalDeviceNativeLoss(const OriginalDeviceNativeLossBudget& budget,
         const OriginalDeviceNativeLossObserverRequest& request,
         std::shared_ptr<core::CpuMemoryQuota> quota);
 
 private:
-    friend class arp::rhi_metal::MetalDispatchValidationSession;
-    std::shared_ptr<const ComputeDispatchValidationDomain> issueOriginalComputeDispatchDomain(
-        const ComputeDispatchValidationRequest&,
-        const OriginalDeviceLifetime::Ticket&,
+    friend class ColdTextureInitializationFactory;
+    friend class PipelineCache;
+    friend class DescriptorCache;
+    void reportDiagnostic(const Status&, DiagnosticOperation) const noexcept;
+    Status preparationStatus(
+        Status, DiagnosticOperation = DiagnosticOperation::Preparation) const noexcept;
+    Status preparationStatus(
+        const char*, DiagnosticOperation = DiagnosticOperation::Preparation) const noexcept;
+    virtual Result<core::UniquePtr<GpuMemoryHeap>> executeMemoryHeapCreation(
+        std::uint64_t sizeBytes, std::uint64_t alignmentBytes, MemoryUsage usage) = 0;
+
+    friend class ComputeDispatchDomainIssuer;
+    Result<std::shared_ptr<const ComputeDispatchValidationReservation>>
+    reserveOriginalComputeDispatchValidationImpl(const ComputeDispatchValidationRequest&,
+        const ComputeDispatchValidationSessionBudget&,
+        std::shared_ptr<core::CpuMemoryQuota>);
+    Result<std::shared_ptr<const ComputeDispatchValidationDomain>>
+    issueOriginalComputeDispatchDomain(const ComputeDispatchValidationRequest&,
+        const OriginalDeviceLifetimeTicket&,
         const OriginalDeviceNativeLossObservation&,
         const ComputeDispatchValidationDomainBudget&,
         std::shared_ptr<core::CpuMemoryQuota>,
         std::shared_ptr<const void>,
-        ComputeDispatchValidationDomain::ProofDiagnostic,
-        const char*& diagnostic);
+        const char* (*proofDiagnostic)(const void*) noexcept);
     template <class Bind>
-    const char* prepareOriginalLossBinding(
-        std::shared_ptr<core::CpuMemoryQuota> quota, Bind&& bind);
+    Status prepareOriginalLossBinding(std::shared_ptr<core::CpuMemoryQuota> quota, Bind&& bind);
 
 public:
     const char* originalDeviceNativeLossDiagnostic() const noexcept;
-    std::optional<OriginalDeviceNativeLossObservation> observeOriginalDeviceNativeLoss(
-        const char*& diagnostic) const noexcept;
+    Result<OriginalDeviceNativeLossObservation> observeOriginalDeviceNativeLoss() const noexcept;
     const char* validateOriginalDeviceNativeLoss(
         const OriginalDeviceNativeLossObservation& observation) const noexcept;
     const char* validateOriginalTypedNativeLossJoin(
@@ -322,20 +344,20 @@ public:
     const char* validateOriginalTypedNativeLossJoin(
         const OriginalDeviceNativeLossObservation& observation,
         const OriginalTypedNativeLossJoinRequest& request) const noexcept;
-    const char* detachOriginalDeviceNativeLoss() noexcept;
+    Status detachOriginalDeviceNativeLoss() noexcept;
     /// One-shot cold opt-in for factory-issued logical resource lifetimes only.
-    const char* prepareOriginalResourceRegistration(
-        const OriginalResourceRegistrationBudget& budget,
+    Status prepareOriginalResourceRegistration(const OriginalResourceRegistrationBudget& budget,
         std::shared_ptr<core::CpuMemoryQuota> quota);
     // /7 requires a separate request and the exact already-armed device-issued
     // observation. CPU parents remain metadata; native factories stay gated.
-    const char* prepareOriginalTypedNativeLossRegistration(
+    Status prepareOriginalTypedNativeLossRegistration(
         const OriginalTypedNativeLossJoinRequest& request,
         const OriginalResourceRegistrationBudget& budget,
         std::shared_ptr<core::CpuMemoryQuota> quota,
         const OriginalDeviceNativeLossObservation& loss);
 
 private:
+    const char* originalNativeLossObservationDiagnostic() const noexcept;
     const char* prepareOriginalResourceRegistrationImpl(
         const OriginalResourceRegistrationBudget& budget,
         std::shared_ptr<core::CpuMemoryQuota> quota,
@@ -349,48 +371,134 @@ private:
 public:
     const char* validateOriginalResourceRegistration(
         const OriginalResourceRegistrationTicket& ticket) const noexcept;
-    template <class T>
-    const char* validateOriginalResourceRegistration(const T& resource) const noexcept;
-    std::string_view lastOriginalResourceRegistrationDiagnostic() const noexcept;
-    std::shared_ptr<QueryPool> createOriginalQueryPool(
+    const char* validateOriginalResourceRegistration(const GpuBuffer& resource) const noexcept;
+    const char* validateOriginalResourceRegistration(const GpuTexture& resource) const noexcept;
+    const char* validateOriginalResourceRegistration(const GpuTextureView& resource) const noexcept;
+    const char* validateOriginalResourceRegistration(const GpuSampler& resource) const noexcept;
+    const char* validateOriginalResourceRegistration(const PipelineLayout& resource) const noexcept;
+    const char* validateOriginalResourceRegistration(const RenderPipeline& resource) const noexcept;
+    const char* validateOriginalResourceRegistration(
+        const ComputePipeline& resource) const noexcept;
+    const char* validateOriginalResourceRegistration(
+        const DescriptorArena& resource) const noexcept;
+    const char* validateOriginalResourceRegistration(const DescriptorSet& resource) const noexcept;
+    const char* validateOriginalResourceRegistration(
+        const DescriptorTable& resource) const noexcept;
+    const char* validateOriginalResourceRegistration(const QueryPool& resource) const noexcept;
+    Result<std::shared_ptr<QueryPool>> createOriginalQueryPool(
         std::shared_ptr<const QueryPoolInputSnapshot> input,
         const OriginalQueryPoolCreationBudget& budget,
-        std::shared_ptr<core::CpuMemoryQuota> ownerQuota,
-        const char*& diagnostic);
+        std::shared_ptr<core::CpuMemoryQuota> ownerQuota);
     // OriginalRuntimeLengthIntervalDiagnostic/1: exact original metadata join
     // only. A success cannot authorize a descriptor write or native command.
-    template <class Pipeline>
     const char* diagnoseOriginalRuntimeLengthInterval(
-        const OriginalDescriptorBufferBindingContract::IntervalDiagnosticRequest& request,
-        const std::shared_ptr<Pipeline>& pipeline,
+        const OriginalDescriptorBufferIntervalRequest& request,
+        const std::shared_ptr<ComputePipeline>& pipeline,
         const std::shared_ptr<const OriginalCommandBufferLease>& buffer,
         std::uint32_t set,
         std::uint32_t binding,
         const DescriptorBufferBindingRange& range,
         std::uint32_t dynamicOffset,
-        OriginalDescriptorBufferBindingContract::IntervalDiagnosticObservation& output)
-        const noexcept;
-    template <class Pipeline>
+        OriginalDescriptorBufferIntervalObservation& output) const noexcept;
+    const char* diagnoseOriginalRuntimeLengthInterval(
+        const OriginalDescriptorBufferIntervalRequest& request,
+        const std::shared_ptr<RenderPipeline>& pipeline,
+        const std::shared_ptr<const OriginalCommandBufferLease>& buffer,
+        std::uint32_t set,
+        std::uint32_t binding,
+        const DescriptorBufferBindingRange& range,
+        std::uint32_t dynamicOffset,
+        OriginalDescriptorBufferIntervalObservation& output) const noexcept;
+    const char* diagnoseOriginalRuntimeLengthInterval(
+        const OriginalDescriptorBufferIntervalRequest& request,
+        const std::shared_ptr<const ComputePipeline>& pipeline,
+        const std::shared_ptr<const OriginalCommandBufferLease>& buffer,
+        std::uint32_t set,
+        std::uint32_t binding,
+        const DescriptorBufferBindingRange& range,
+        std::uint32_t dynamicOffset,
+        OriginalDescriptorBufferIntervalObservation& output) const noexcept;
+    const char* diagnoseOriginalRuntimeLengthInterval(
+        const OriginalDescriptorBufferIntervalRequest& request,
+        const std::shared_ptr<const RenderPipeline>& pipeline,
+        const std::shared_ptr<const OriginalCommandBufferLease>& buffer,
+        std::uint32_t set,
+        std::uint32_t binding,
+        const DescriptorBufferBindingRange& range,
+        std::uint32_t dynamicOffset,
+        OriginalDescriptorBufferIntervalObservation& output) const noexcept;
     const char* diagnoseOriginalRuntimeProfileBufferInterval(
-        const OriginalDescriptorBufferBindingContract::IntervalDiagnosticRequest& request,
-        const std::shared_ptr<Pipeline>& pipeline,
+        const OriginalDescriptorBufferIntervalRequest& request,
+        const std::shared_ptr<ComputePipeline>& pipeline,
         const std::shared_ptr<const OriginalCommandBufferLease>& buffer,
         std::uint32_t set,
         std::uint32_t binding,
         const DescriptorBufferBindingRange& range,
         std::uint32_t dynamicOffset,
-        OriginalDescriptorBufferBindingContract::IntervalDiagnosticObservation& output)
-        const noexcept;
-    template <class Pipeline>
+        OriginalDescriptorBufferIntervalObservation& output) const noexcept;
+    const char* diagnoseOriginalRuntimeProfileBufferInterval(
+        const OriginalDescriptorBufferIntervalRequest& request,
+        const std::shared_ptr<RenderPipeline>& pipeline,
+        const std::shared_ptr<const OriginalCommandBufferLease>& buffer,
+        std::uint32_t set,
+        std::uint32_t binding,
+        const DescriptorBufferBindingRange& range,
+        std::uint32_t dynamicOffset,
+        OriginalDescriptorBufferIntervalObservation& output) const noexcept;
+    const char* diagnoseOriginalRuntimeProfileBufferInterval(
+        const OriginalDescriptorBufferIntervalRequest& request,
+        const std::shared_ptr<const ComputePipeline>& pipeline,
+        const std::shared_ptr<const OriginalCommandBufferLease>& buffer,
+        std::uint32_t set,
+        std::uint32_t binding,
+        const DescriptorBufferBindingRange& range,
+        std::uint32_t dynamicOffset,
+        OriginalDescriptorBufferIntervalObservation& output) const noexcept;
+    const char* diagnoseOriginalRuntimeProfileBufferInterval(
+        const OriginalDescriptorBufferIntervalRequest& request,
+        const std::shared_ptr<const RenderPipeline>& pipeline,
+        const std::shared_ptr<const OriginalCommandBufferLease>& buffer,
+        std::uint32_t set,
+        std::uint32_t binding,
+        const DescriptorBufferBindingRange& range,
+        std::uint32_t dynamicOffset,
+        OriginalDescriptorBufferIntervalObservation& output) const noexcept;
     const char* diagnoseOriginalTargetMemoryBufferInterval(
-        const OriginalTargetMemoryIntervalContract::Request& request,
-        const std::shared_ptr<Pipeline>& pipeline,
+        const OriginalTargetMemoryIntervalRequest& request,
+        const std::shared_ptr<ComputePipeline>& pipeline,
         const std::shared_ptr<const OriginalCommandBufferLease>& buffer,
         std::uint32_t set,
         std::uint32_t binding,
         const DescriptorBufferBindingRange& range,
         std::uint32_t dynamicOffset,
-        OriginalTargetMemoryIntervalContract::Observation& output) const noexcept;
+        OriginalTargetMemoryIntervalObservation& output) const noexcept;
+    const char* diagnoseOriginalTargetMemoryBufferInterval(
+        const OriginalTargetMemoryIntervalRequest& request,
+        const std::shared_ptr<RenderPipeline>& pipeline,
+        const std::shared_ptr<const OriginalCommandBufferLease>& buffer,
+        std::uint32_t set,
+        std::uint32_t binding,
+        const DescriptorBufferBindingRange& range,
+        std::uint32_t dynamicOffset,
+        OriginalTargetMemoryIntervalObservation& output) const noexcept;
+    const char* diagnoseOriginalTargetMemoryBufferInterval(
+        const OriginalTargetMemoryIntervalRequest& request,
+        const std::shared_ptr<const ComputePipeline>& pipeline,
+        const std::shared_ptr<const OriginalCommandBufferLease>& buffer,
+        std::uint32_t set,
+        std::uint32_t binding,
+        const DescriptorBufferBindingRange& range,
+        std::uint32_t dynamicOffset,
+        OriginalTargetMemoryIntervalObservation& output) const noexcept;
+    const char* diagnoseOriginalTargetMemoryBufferInterval(
+        const OriginalTargetMemoryIntervalRequest& request,
+        const std::shared_ptr<const RenderPipeline>& pipeline,
+        const std::shared_ptr<const OriginalCommandBufferLease>& buffer,
+        std::uint32_t set,
+        std::uint32_t binding,
+        const DescriptorBufferBindingRange& range,
+        std::uint32_t dynamicOffset,
+        OriginalTargetMemoryIntervalObservation& output) const noexcept;
 
 private:
     template <bool targetMemory, class Request, class Pipeline, class Observation>
@@ -405,56 +513,174 @@ private:
         bool requireOperation) const noexcept;
 
 public:
-    template <class Pipeline, class Request = OriginalFiniteDescriptorSourceDiagnosticRequest>
-    const char* diagnoseOriginalFiniteDescriptorSource(const Request& request,
+    const char* diagnoseOriginalFiniteDescriptorSource(
+        const OriginalFiniteDescriptorSourceDiagnosticRequest& request,
         const DescriptorSet& object,
-        const std::shared_ptr<Pipeline>& pipeline,
+        const std::shared_ptr<ComputePipeline>& pipeline,
         std::uint32_t set,
         const OriginalFiniteDescriptorBufferWrite* writes,
         std::size_t count,
         const std::shared_ptr<core::CpuMemoryQuota>& quota) const noexcept;
-    template <class Pipeline, class Request = OriginalFiniteDescriptorWriteRequest>
-    const char* beginOriginalFiniteDescriptorWrite(DescriptorSet& object,
-        const std::shared_ptr<Pipeline>& pipeline,
-        std::uint32_t set,
-        const OriginalFiniteDescriptorBufferWrite* writes,
-        std::size_t count,
-        const Request& request,
-        const std::array<std::shared_ptr<core::CpuMemoryQuota>, 3u>& quotas) const;
-    template <class Pipeline>
-    const char* diagnoseOriginalFiniteTargetMemoryDescriptorSource(
+    const char* diagnoseOriginalFiniteDescriptorSource(
         const OriginalFiniteTargetMemorySourceDiagnosticRequest& request,
         const DescriptorSet& object,
-        const std::shared_ptr<Pipeline>& pipeline,
+        const std::shared_ptr<ComputePipeline>& pipeline,
         std::uint32_t set,
         const OriginalFiniteDescriptorBufferWrite* writes,
         std::size_t count,
         const std::shared_ptr<core::CpuMemoryQuota>& quota) const noexcept;
-    template <class Pipeline>
-    const char* beginOriginalFiniteTargetMemoryDescriptorWrite(DescriptorSet& object,
-        const std::shared_ptr<Pipeline>& pipeline,
+    const char* diagnoseOriginalFiniteDescriptorSource(
+        const OriginalFiniteDescriptorSourceDiagnosticRequest& request,
+        const DescriptorSet& object,
+        const std::shared_ptr<RenderPipeline>& pipeline,
+        std::uint32_t set,
+        const OriginalFiniteDescriptorBufferWrite* writes,
+        std::size_t count,
+        const std::shared_ptr<core::CpuMemoryQuota>& quota) const noexcept;
+    const char* diagnoseOriginalFiniteDescriptorSource(
+        const OriginalFiniteTargetMemorySourceDiagnosticRequest& request,
+        const DescriptorSet& object,
+        const std::shared_ptr<RenderPipeline>& pipeline,
+        std::uint32_t set,
+        const OriginalFiniteDescriptorBufferWrite* writes,
+        std::size_t count,
+        const std::shared_ptr<core::CpuMemoryQuota>& quota) const noexcept;
+    const char* diagnoseOriginalFiniteDescriptorSource(
+        const OriginalFiniteDescriptorSourceDiagnosticRequest& request,
+        const DescriptorSet& object,
+        const std::shared_ptr<const ComputePipeline>& pipeline,
+        std::uint32_t set,
+        const OriginalFiniteDescriptorBufferWrite* writes,
+        std::size_t count,
+        const std::shared_ptr<core::CpuMemoryQuota>& quota) const noexcept;
+    const char* diagnoseOriginalFiniteDescriptorSource(
+        const OriginalFiniteTargetMemorySourceDiagnosticRequest& request,
+        const DescriptorSet& object,
+        const std::shared_ptr<const ComputePipeline>& pipeline,
+        std::uint32_t set,
+        const OriginalFiniteDescriptorBufferWrite* writes,
+        std::size_t count,
+        const std::shared_ptr<core::CpuMemoryQuota>& quota) const noexcept;
+    const char* diagnoseOriginalFiniteDescriptorSource(
+        const OriginalFiniteDescriptorSourceDiagnosticRequest& request,
+        const DescriptorSet& object,
+        const std::shared_ptr<const RenderPipeline>& pipeline,
+        std::uint32_t set,
+        const OriginalFiniteDescriptorBufferWrite* writes,
+        std::size_t count,
+        const std::shared_ptr<core::CpuMemoryQuota>& quota) const noexcept;
+    const char* diagnoseOriginalFiniteDescriptorSource(
+        const OriginalFiniteTargetMemorySourceDiagnosticRequest& request,
+        const DescriptorSet& object,
+        const std::shared_ptr<const RenderPipeline>& pipeline,
+        std::uint32_t set,
+        const OriginalFiniteDescriptorBufferWrite* writes,
+        std::size_t count,
+        const std::shared_ptr<core::CpuMemoryQuota>& quota) const noexcept;
+    const char* beginOriginalFiniteDescriptorWrite(DescriptorSet& object,
+        const std::shared_ptr<ComputePipeline>& pipeline,
+        std::uint32_t set,
+        const OriginalFiniteDescriptorBufferWrite* writes,
+        std::size_t count,
+        const OriginalFiniteDescriptorWriteRequest& request,
+        const std::array<std::shared_ptr<core::CpuMemoryQuota>, 3u>& quotas) const;
+    const char* beginOriginalFiniteDescriptorWrite(DescriptorSet& object,
+        const std::shared_ptr<ComputePipeline>& pipeline,
         std::uint32_t set,
         const OriginalFiniteDescriptorBufferWrite* writes,
         std::size_t count,
         const OriginalFiniteTargetMemoryWriteRequest& request,
         const std::array<std::shared_ptr<core::CpuMemoryQuota>, 3u>& quotas) const;
-    template <class Pipeline>
+    const char* beginOriginalFiniteDescriptorWrite(DescriptorSet& object,
+        const std::shared_ptr<RenderPipeline>& pipeline,
+        std::uint32_t set,
+        const OriginalFiniteDescriptorBufferWrite* writes,
+        std::size_t count,
+        const OriginalFiniteDescriptorWriteRequest& request,
+        const std::array<std::shared_ptr<core::CpuMemoryQuota>, 3u>& quotas) const;
+    const char* beginOriginalFiniteDescriptorWrite(DescriptorSet& object,
+        const std::shared_ptr<RenderPipeline>& pipeline,
+        std::uint32_t set,
+        const OriginalFiniteDescriptorBufferWrite* writes,
+        std::size_t count,
+        const OriginalFiniteTargetMemoryWriteRequest& request,
+        const std::array<std::shared_ptr<core::CpuMemoryQuota>, 3u>& quotas) const;
+    const char* diagnoseOriginalFiniteTargetMemoryDescriptorSource(
+        const OriginalFiniteTargetMemorySourceDiagnosticRequest& request,
+        const DescriptorSet& object,
+        const std::shared_ptr<ComputePipeline>& pipeline,
+        std::uint32_t set,
+        const OriginalFiniteDescriptorBufferWrite* writes,
+        std::size_t count,
+        const std::shared_ptr<core::CpuMemoryQuota>& quota) const noexcept;
+    const char* diagnoseOriginalFiniteTargetMemoryDescriptorSource(
+        const OriginalFiniteTargetMemorySourceDiagnosticRequest& request,
+        const DescriptorSet& object,
+        const std::shared_ptr<RenderPipeline>& pipeline,
+        std::uint32_t set,
+        const OriginalFiniteDescriptorBufferWrite* writes,
+        std::size_t count,
+        const std::shared_ptr<core::CpuMemoryQuota>& quota) const noexcept;
+    const char* diagnoseOriginalFiniteTargetMemoryDescriptorSource(
+        const OriginalFiniteTargetMemorySourceDiagnosticRequest& request,
+        const DescriptorSet& object,
+        const std::shared_ptr<const ComputePipeline>& pipeline,
+        std::uint32_t set,
+        const OriginalFiniteDescriptorBufferWrite* writes,
+        std::size_t count,
+        const std::shared_ptr<core::CpuMemoryQuota>& quota) const noexcept;
+    const char* diagnoseOriginalFiniteTargetMemoryDescriptorSource(
+        const OriginalFiniteTargetMemorySourceDiagnosticRequest& request,
+        const DescriptorSet& object,
+        const std::shared_ptr<const RenderPipeline>& pipeline,
+        std::uint32_t set,
+        const OriginalFiniteDescriptorBufferWrite* writes,
+        std::size_t count,
+        const std::shared_ptr<core::CpuMemoryQuota>& quota) const noexcept;
+    const char* beginOriginalFiniteTargetMemoryDescriptorWrite(DescriptorSet& object,
+        const std::shared_ptr<ComputePipeline>& pipeline,
+        std::uint32_t set,
+        const OriginalFiniteDescriptorBufferWrite* writes,
+        std::size_t count,
+        const OriginalFiniteTargetMemoryWriteRequest& request,
+        const std::array<std::shared_ptr<core::CpuMemoryQuota>, 3u>& quotas) const;
+    const char* beginOriginalFiniteTargetMemoryDescriptorWrite(DescriptorSet& object,
+        const std::shared_ptr<RenderPipeline>& pipeline,
+        std::uint32_t set,
+        const OriginalFiniteDescriptorBufferWrite* writes,
+        std::size_t count,
+        const OriginalFiniteTargetMemoryWriteRequest& request,
+        const std::array<std::shared_ptr<core::CpuMemoryQuota>, 3u>& quotas) const;
     const char* beginOriginalWholeDescriptorWrite(DescriptorSet& object,
-        const std::shared_ptr<Pipeline>& pipeline,
+        const std::shared_ptr<ComputePipeline>& pipeline,
+        std::uint32_t set,
+        const OriginalWholeDescriptorBufferWrite* writes,
+        std::size_t count,
+        const OriginalWholeDescriptorWriteRequest& request,
+        const std::array<std::shared_ptr<core::CpuMemoryQuota>, 3u>& quotas) const;
+    const char* beginOriginalWholeDescriptorWrite(DescriptorSet& object,
+        const std::shared_ptr<RenderPipeline>& pipeline,
         std::uint32_t set,
         const OriginalWholeDescriptorBufferWrite* writes,
         std::size_t count,
         const OriginalWholeDescriptorWriteRequest& request,
         const std::array<std::shared_ptr<core::CpuMemoryQuota>, 3u>& quotas) const;
     const char* originalResourceRegistrationDiagnostic() const noexcept;
-    const char* prepareOriginalDescriptorNativeLossRegistration(
+    Status prepareOriginalDescriptorNativeLossRegistration(
         const OriginalTypedNativeLossJoinRequest&,
         const OriginalResourceRegistrationBudget&,
         std::shared_ptr<core::CpuMemoryQuota>,
         const OriginalDeviceNativeLossObservation&);
-    template <class Pipeline>
     const char* beginOriginalGeneralDescriptorWrite(DescriptorSet&,
-        const std::shared_ptr<Pipeline>&,
+        const std::shared_ptr<ComputePipeline>&,
+        const std::shared_ptr<const OriginalCommandResourceSources>&,
+        std::uint32_t,
+        const OriginalCommandDescriptorSetElement*,
+        std::size_t,
+        const OriginalGeneralDescriptorWriteRequest&,
+        const std::array<std::shared_ptr<core::CpuMemoryQuota>, 3u>&) const;
+    const char* beginOriginalGeneralDescriptorWrite(DescriptorSet&,
+        const std::shared_ptr<RenderPipeline>&,
         const std::shared_ptr<const OriginalCommandResourceSources>&,
         std::uint32_t,
         const OriginalCommandDescriptorSetElement*,
@@ -462,30 +688,25 @@ public:
         const OriginalGeneralDescriptorWriteRequest&,
         const std::array<std::shared_ptr<core::CpuMemoryQuota>, 3u>&) const;
     virtual Backend backend() const = 0;
-    virtual DeviceCapabilities capabilities() const = 0;
+    const DeviceCapabilities& capabilities() const noexcept;
+    DeviceAvailability availability() const noexcept;
 
-    // Scalar projections of the current capability facts. These must agree
-    // with capabilities(), including native availability/revocation, without
-    // requiring callers to construct diagnostic strings and fallback plans.
-    // Custom devices retain the full-snapshot implementation by default.
-    virtual bool timestampQueriesSupported() const
+    // Dynamic admission uses lifecycle as well as the immutable capability.
+    bool timestampQueriesSupported() const noexcept
     {
-        return capabilities().features.timestampQueries;
+        return availability().active() && capabilities().features.timestampQueries;
     }
 
-    virtual bool transientAliasingSupported() const
+    bool transientAliasingSupported() const noexcept
     {
-        return capabilities().features.transientAliasing;
+        return availability().active() && capabilities().features.transientAliasing;
     }
 
     virtual MemoryStats memoryStats() const = 0;
 
     // AllocatorBackingObservation/1. Cold diagnostic, externally quiescent
     // creation/destruction only. Never substitute this for an enforced budget.
-    virtual AllocatorBackingObservation observeAllocatorBacking(std::uint32_t version = 1u) const
-    {
-        return AllocatorBackingContract::unavailable(backend(), version);
-    }
+    virtual AllocatorBackingObservation observeAllocatorBacking(std::uint32_t version = 1u) const;
 
     /// PhysicalBudgetLedger/1 reports only backend-owned scalar accounting.
     /// The default preserves correctness for a backend that has not published
@@ -546,53 +767,84 @@ public:
     /// after its native MTLHeap placement/completion contract is available;
     /// WebGPU remains degraded. Backends that alias should override before
     /// claiming Backend Validated aliasing.
-    virtual TexturePlacementRequirements queryTexturePlacementRequirements(const TextureDesc& desc);
-    virtual arp::core::UniquePtr<GpuBuffer> createBuffer(const BufferDesc& desc) = 0;
-    virtual CommandValidationResult writeBuffer(GpuBuffer& buffer,
+    Result<TexturePlacementRequirements> queryTexturePlacementRequirements(const TextureDesc& desc);
+    Result<core::UniquePtr<GpuBuffer>> createBuffer(const BufferDesc& desc);
+    // Host/queue write acceptance, never a submission-completion credential.
+    Status writeBuffer(GpuBuffer& buffer,
         const void* data,
         std::uint64_t sizeBytes,
-        std::uint64_t offsetBytes = 0) = 0;
-    virtual arp::core::UniquePtr<GpuBufferView> createBufferView(
-        const GpuBuffer& buffer, const BufferViewDesc& desc) = 0;
-    virtual arp::core::UniquePtr<GpuTexture> createTexture(const TextureDesc& desc) = 0;
+        std::uint64_t offsetBytes = 0);
+    // Cold whole-buffer initialization. Captures the exact bytes uploaded by
+    // the existing backend write, seals GPU writes and permits versioned host
+    // updates. This grants neither a command profile nor native completion.
+    Status writeIndexBuffer(GpuBuffer& buffer,
+        const void* data,
+        std::uint64_t sizeBytes,
+        IndexFormat format,
+        std::uint64_t maxAnalysisIndices);
+    // Cold owning device-local upload. Content analysis remains closed until
+    // the exact accepted upload completes; display consumers only poll.
+    Result<IndexBufferUpload> uploadIndexBuffer(const IndexBufferUploadDesc&,
+        const IndexBufferUploadBudget&,
+        std::shared_ptr<core::CpuMemoryQuota> contentQuota);
+    Result<IndexRangeCopy> copyIndexRanges(const IndexRangeCopyDesc&,
+        const IndexRangeCopyBudget&,
+        core::SharedPtr<core::CpuMemoryQuota> contentQuota,
+        core::SharedPtr<core::CpuMemoryQuota> preparationQuota);
+    Result<core::UniquePtr<GpuBufferView>> createBufferView(
+        const GpuBuffer& buffer, const BufferViewDesc& desc);
+    Result<core::UniquePtr<GpuTexture>> createTexture(const TextureDesc& desc);
     // Explicit cold factory; ordinary TextureDesc never enables this intent.
     // Exact native exclusive creation/registration precede content issuance.
     // Exact native image-allocation requirement for ContentCreation3/4. Zero is
     // failure, never a logical-footprint or placed/alias-image fallback.
-    std::uint64_t queryOriginalContentTextureAllocation(
-        const TextureDesc& desc, const char*& diagnostic, std::uint32_t creationVersion = 3u);
-    core::UniquePtr<GpuTexture> createOriginalContentTexture(const TextureDesc& desc,
+    Result<std::uint64_t> queryOriginalContentTextureAllocation(
+        const TextureDesc& desc, std::uint32_t creationVersion = 3u);
+    Result<core::UniquePtr<GpuTexture>> createOriginalContentTexture(const TextureDesc& desc,
         const OriginalTextureContentCreationBudget& budget,
-        std::shared_ptr<core::CpuMemoryQuota> contentQuota,
-        const char*& diagnostic);
+        std::shared_ptr<core::CpuMemoryQuota> contentQuota);
     bool overlapsOriginalDeviceCpuOwner(
         const std::shared_ptr<core::CpuMemoryQuota>& quota) const noexcept;
     const char* originalPoolAllocationRegistrationDiagnostic() const noexcept;
     const char* originalPoolHeapAllocationRegistrationDiagnostic() const noexcept;
+    Result<OriginalAllocationAccountingDomain>
+    createOriginalAllocationAccountingDomain() const noexcept;
+    Result<OriginalAllocationAccountingRegistration> registerOriginalAllocationAccounting(
+        const GpuBuffer& resource, const OriginalAllocationAccountingDomain& domain) const noexcept;
+    Result<OriginalAllocationAccountingRegistration> registerOriginalAllocationAccounting(
+        const GpuTexture& resource,
+        const OriginalAllocationAccountingDomain& domain) const noexcept;
+    Result<OriginalAllocationAccountingRegistration> registerOriginalAllocationAccounting(
+        const GpuMemoryHeap& resource,
+        const OriginalAllocationAccountingDomain& domain) const noexcept;
     const char* validateOriginalResourceRegistration(const GpuMemoryHeap& heap) const noexcept;
     const char* originalMemoryHeapPlacementDiagnostic(const GpuMemoryHeap& heap) const noexcept;
-    template <class T>
-    const char* bindOriginalPoolAllocationReceipt(
-        T& resource, std::shared_ptr<const OriginalPoolAllocationReceipt> receipt) const noexcept;
-    template <class T>
-    const OriginalPoolAllocationReceipt* originalPoolAllocationReceipt(
-        const T& resource, const char*& diagnostic) const noexcept;
+    Status bindOriginalPoolAllocationReceipt(GpuBuffer& resource,
+        std::shared_ptr<const OriginalPoolAllocationReceipt> receipt) const noexcept;
+    Status bindOriginalPoolAllocationReceipt(GpuTexture& resource,
+        std::shared_ptr<const OriginalPoolAllocationReceipt> receipt) const noexcept;
+    Status bindOriginalPoolAllocationReceipt(GpuMemoryHeap& resource,
+        std::shared_ptr<const OriginalPoolAllocationReceipt> receipt) const noexcept;
+    Result<const OriginalPoolAllocationReceipt*> originalPoolAllocationReceipt(
+        const GpuBuffer& resource) const noexcept;
+    Result<const OriginalPoolAllocationReceipt*> originalPoolAllocationReceipt(
+        const GpuTexture& resource) const noexcept;
+    Result<const OriginalPoolAllocationReceipt*> originalPoolAllocationReceipt(
+        const GpuMemoryHeap& resource) const noexcept;
     /// Completion-gated pool reuse hook. The backend must discard prior
     /// contents and normalize the logical state to Undefined. Failure means
-    /// the resource must be destroyed instead of cached.
-    virtual ResourceBarrierResult prepareTextureForPoolReuse(GpuTexture& texture);
-    virtual ResourceBarrierResult prepareBufferForPoolReuse(GpuBuffer& buffer);
+    /// the resource must be destroyed instead of cached after completion.
+    /// The caller establishes completion; Status never proves completion.
+    /// Inactive devices and foreign wrappers are rejected before normalization.
+    Status prepareTextureForPoolReuse(GpuTexture& texture);
+    Status prepareBufferForPoolReuse(GpuBuffer& buffer);
     /// Create a memory heap suitable for placing transient aliased resources.
     /// Backends that support aliasing create a single native allocation (e.g.
     /// VkDeviceMemory, MTLHeap). Backends without a placed-resource primitive
-    /// must return null here; the capability-gated caller uses ordinary pool
+    /// must return a failed Result here; the capability-gated caller uses ordinary pool
     /// allocations instead of treating a size-only wrapper as aliasing.
-    virtual arp::core::UniquePtr<GpuMemoryHeap> createMemoryHeap(
-        std::uint64_t sizeBytes, std::uint64_t alignmentBytes, MemoryUsage usage) = 0;
-    /// Stable reason for the immediately preceding createMemoryHeap failure.
-    /// The returned diagnostic describes the L2 creation boundary only; it
-    /// never exposes a native allocation or backend-private handle.
-    virtual std::string_view lastMemoryHeapCreationDiagnostic() const;
+    Result<core::UniquePtr<GpuMemoryHeap>> createMemoryHeap(
+        std::uint64_t sizeBytes, std::uint64_t alignmentBytes, MemoryUsage usage);
     /// Create a texture placed at the given offset within a memory heap. On
     /// backends with true aliasing, this reuses the heap's native allocation.
     /// On backends without aliasing, this operation is unsupported and must
@@ -602,141 +854,82 @@ public:
     /// and alias eligibility, not tile-memory residency. Usage remains intact.
     /// Vulkan uses device memory, Metal uses private placement heaps; Null is
     /// validator-only and WebGPU without placement support rejects this path.
-    virtual arp::core::UniquePtr<GpuTexture> createPlacedTexture(
-        const TextureDesc& desc, const GpuMemoryHeap& heap, std::uint64_t offsetBytes) = 0;
-    virtual arp::core::UniquePtr<GpuTextureView> createTextureView(
-        const GpuTexture& texture, const TextureViewDesc& desc) = 0;
-    virtual arp::core::UniquePtr<GpuSampler> createSampler(const SamplerDesc& desc) = 0;
-    virtual arp::core::UniquePtr<PipelineLayout> createPipelineLayout(
-        const PipelineLayoutDesc& desc) = 0;
+    Result<core::UniquePtr<GpuTexture>> createPlacedTexture(
+        const TextureDesc& desc, const GpuMemoryHeap& heap, std::uint64_t offsetBytes);
+    Result<core::UniquePtr<GpuTextureView>> createTextureView(
+        const GpuTexture& texture, const TextureViewDesc& desc);
+    Result<core::UniquePtr<GpuSampler>> createSampler(const SamplerDesc& desc);
+    Result<core::UniquePtr<PipelineLayout>> createPipelineLayout(const PipelineLayoutDesc& desc);
     virtual PipelineValidationReport validateRenderPipeline(const RenderPipelineDesc& desc) = 0;
     virtual PipelineValidationReport validateComputePipeline(const ComputePipelineDesc& desc) = 0;
-    virtual arp::core::UniquePtr<RenderPipeline> createRenderPipeline(
-        const RenderPipelineDesc& desc) = 0;
-    virtual arp::core::UniquePtr<ComputePipeline> createComputePipeline(
-        const ComputePipelineDesc& desc) = 0;
+    Result<core::UniquePtr<RenderPipeline>> createRenderPipeline(const RenderPipelineDesc& desc);
+    Result<core::UniquePtr<ComputePipeline>> createComputePipeline(const ComputePipelineDesc& desc);
     // OriginalResourceRegistration/2: explicit cold lifetime factories. These
     // never adopt ordinary wrappers and grant no canonical typed execution.
-    core::UniquePtr<PipelineLayout> createOriginalPipelineLayout(const PipelineLayoutDesc& desc);
-    core::UniquePtr<RenderPipeline> createOriginalRenderPipeline(
+    Result<core::UniquePtr<PipelineLayout>> createOriginalPipelineLayout(
+        const PipelineLayoutDesc& desc);
+    Result<core::UniquePtr<RenderPipeline>> createOriginalRenderPipeline(
         const RenderPipelineDesc& desc, const std::shared_ptr<PipelineLayout>& layout);
-    core::UniquePtr<ComputePipeline> createOriginalComputePipeline(
+    Result<core::UniquePtr<ComputePipeline>> createOriginalComputePipeline(
         const ComputePipelineDesc& desc, const std::shared_ptr<PipelineLayout>& layout);
-    core::UniquePtr<ComputePipeline> createOriginalArtifactComputePipeline(
+    Result<core::UniquePtr<ComputePipeline>> createOriginalArtifactComputePipeline(
         const std::shared_ptr<const OriginalComputePipelineCreation>& creation,
-        OriginalAcceptedComputePipelineFactoryContract::Budget budget,
+        OriginalAcceptedPipelineFactoryBudget budget,
         const std::shared_ptr<core::CpuMemoryQuota>& wrapperQuota);
-    core::UniquePtr<RenderPipeline> createOriginalArtifactGraphicsPipeline(
+    Result<core::UniquePtr<RenderPipeline>> createOriginalArtifactGraphicsPipeline(
         const std::shared_ptr<const OriginalGraphicsPipelineCreation>& creation,
-        OriginalAcceptedGraphicsPipelineFactoryContract::Budget budget,
+        OriginalAcceptedPipelineFactoryBudget budget,
         const std::shared_ptr<core::CpuMemoryQuota>& wrapperQuota);
 
-    virtual std::shared_ptr<const OriginalComputePipelineCreation>
+    Result<std::shared_ptr<const OriginalComputePipelineCreation>>
     createOriginalSynchronousComputeCreation(
-        const std::shared_ptr<const OriginalSingleEntryPipelineInput>&,
-        const std::shared_ptr<PipelineLayout>&,
-        const ComputePipelineDesc&,
-        const OriginalSynchronousComputeCreationContract::Budget& budget,
-        const std::shared_ptr<core::CpuMemoryQuota>&,
-        const std::shared_ptr<core::CpuMemoryQuota>&,
-        const char*& diagnostic)
-    {
-        diagnostic =
-            OriginalSynchronousComputeCreationContract::lowering(backend(), budget, {}).diagnostic;
-        return {};
-    }
+        const std::shared_ptr<const OriginalSingleEntryPipelineInput>& input,
+        const std::shared_ptr<PipelineLayout>& layout,
+        const ComputePipelineDesc& desc,
+        const OriginalSynchronousComputeCreationBudget& budget,
+        const std::shared_ptr<core::CpuMemoryQuota>& ownerQuota,
+        const std::shared_ptr<core::CpuMemoryQuota>& nativeQuota);
 
-    virtual std::shared_ptr<const OriginalGraphicsPipelineCreation>
+    Result<std::shared_ptr<const OriginalGraphicsPipelineCreation>>
     createOriginalSynchronousGraphicsCreation(
-        const std::shared_ptr<const OriginalGraphicsPipelineInput>&,
-        const std::shared_ptr<PipelineLayout>&,
-        const RenderPipelineDesc&,
-        const OriginalSynchronousGraphicsCreationContract::Budget& budget,
-        const std::shared_ptr<core::CpuMemoryQuota>&,
-        const std::shared_ptr<core::CpuMemoryQuota>&,
-        const char*& diagnostic)
-    {
-        diagnostic =
-            OriginalSynchronousGraphicsCreationContract::lowering(backend(), budget, {}).diagnostic;
-        return {};
-    }
+        const std::shared_ptr<const OriginalGraphicsPipelineInput>& input,
+        const std::shared_ptr<PipelineLayout>& layout,
+        const RenderPipelineDesc& desc,
+        const OriginalSynchronousGraphicsCreationBudget& budget,
+        const std::shared_ptr<core::CpuMemoryQuota>& ownerQuota,
+        const std::shared_ptr<core::CpuMemoryQuota>& nativeQuota);
 
-    core::UniquePtr<ComputePipeline> createOriginalTableExpansionComputePipeline(
+    Result<core::UniquePtr<ComputePipeline>> createOriginalTableExpansionComputePipeline(
         const std::shared_ptr<const OriginalComputePipelineCreation>& creation,
-        OriginalAcceptedTableExpansionPipelineContract::Budget budget,
+        OriginalAcceptedTableExpansionPipelineBudget budget,
         const std::shared_ptr<core::CpuMemoryQuota>& wrapperQuota);
-    core::UniquePtr<RenderPipeline> createOriginalTableExpansionGraphicsPipeline(
+    Result<core::UniquePtr<RenderPipeline>> createOriginalTableExpansionGraphicsPipeline(
         const std::shared_ptr<const OriginalGraphicsPipelineCreation>& creation,
-        OriginalAcceptedTableExpansionPipelineContract::Budget budget,
+        OriginalAcceptedTableExpansionPipelineBudget budget,
         const std::shared_ptr<core::CpuMemoryQuota>& wrapperQuota);
-    virtual arp::core::UniquePtr<DescriptorArena> createDescriptorArena(
-        const DescriptorArenaDesc& desc) = 0;
-    core::UniquePtr<DescriptorArena> createOriginalDescriptorArena(const DescriptorArenaDesc& desc);
-    core::UniquePtr<DescriptorSet> allocateOriginalDescriptorSet(
+    Result<core::UniquePtr<DescriptorArena>> createDescriptorArena(const DescriptorArenaDesc& desc);
+    Result<core::UniquePtr<DescriptorArena>> createOriginalDescriptorArena(
+        const DescriptorArenaDesc& desc);
+    Result<core::UniquePtr<DescriptorSet>> allocateOriginalDescriptorSet(
         const std::shared_ptr<DescriptorArena>& arena, const DescriptorSetDesc& desc);
-    core::UniquePtr<DescriptorTable> allocateOriginalDescriptorTable(
+    Result<core::UniquePtr<DescriptorTable>> allocateOriginalDescriptorTable(
         const std::shared_ptr<DescriptorArena>& arena, const DescriptorTableDesc& desc);
 
-    virtual core::UniquePtr<OriginalConformanceClearExecution> createConformanceClearExecution(
-        core::UniquePtr<ConformanceClearWorkload>,
-        const ConformanceClearExecutionRequest& request,
-        const std::shared_ptr<core::CpuMemoryQuota>&,
-        const char*& diagnostic)
-    {
-        diagnostic = ConformanceClearExecutionContract::validate(request);
-        if (!diagnostic)
-            diagnostic = ConformanceClearExecutionContract::loweringDiagnostic(backend());
-        if (!diagnostic)
-            diagnostic = "RHI-CONFORMANCE-CLEAR-ORIGINAL-ISSUER-UNAVAILABLE";
-        return {};
-    }
-
-    virtual core::UniquePtr<OriginalConformanceStorageMrtExecution>
-    createConformanceStorageMrtExecution(core::UniquePtr<ConformanceStorageMrtWorkload>,
-        const ConformanceStorageMrtExecutionRequest& request,
-        const std::shared_ptr<core::CpuMemoryQuota>&,
-        const char*& diagnostic)
-    {
-        diagnostic = ConformanceStorageMrtExecutionContract::validate(request);
-        if (!diagnostic)
-            diagnostic = ConformanceStorageMrtExecutionContract::loweringDiagnostic(backend());
-        if (!diagnostic)
-            diagnostic = "RHI-CONFORMANCE-STORAGE-MRT-ORIGINAL-ISSUER-UNAVAILABLE";
-        return {};
-    }
-
-    virtual core::UniquePtr<OriginalConformanceSampledExecution> createConformanceSampledExecution(
-        core::UniquePtr<ConformanceSampledWorkload>,
-        const ConformanceSampledExecutionRequest& request,
-        const std::shared_ptr<core::CpuMemoryQuota>&,
-        const char*& diagnostic)
-    {
-        diagnostic = ConformanceSampledExecutionContract::validate(request);
-        if (!diagnostic)
-            diagnostic = ConformanceSampledExecutionContract::loweringDiagnostic(backend());
-        if (!diagnostic)
-            diagnostic = "RHI-CONFORMANCE-SAMPLED-ORIGINAL-ISSUER-UNAVAILABLE";
-        return {};
-    }
-
-    virtual arp::core::UniquePtr<CommandEncoder> createCommandEncoder(
-        const CommandEncoderDesc& desc) = 0;
-    virtual arp::core::UniquePtr<SecondaryCommandEncoder> createSecondaryCommandEncoder(
-        const SecondaryCommandEncoderDesc& desc) = 0;
-    virtual arp::core::UniquePtr<RenderBundleEncoder> createRenderBundleEncoder(
-        const RenderBundleDesc& desc) = 0;
-    virtual arp::core::UniquePtr<Swapchain> createSwapchain(const SwapchainDesc& desc) = 0;
-    // Standalone submission completion. NativeSync includes binary semaphore
-    // ordering and is intentionally broader than this factory. Return a genuine
-    // queue-bound native completion (Null: validator only), or null/diagnostic.
-    // Availability is independent of CommandBuffer::ownedSubmissionFence().
-    virtual arp::core::UniquePtr<GpuFence> createFence() = 0;
-    virtual arp::core::UniquePtr<GpuSemaphore> createSemaphore() = 0;
-    virtual arp::core::UniquePtr<GpuTimelineSemaphore> createTimelineSemaphore(
-        uint64_t initialValue = 0) = 0;
+    Result<core::UniquePtr<CommandEncoder>> createCommandEncoder(const CommandEncoderDesc& desc);
+    Result<core::UniquePtr<SecondaryCommandEncoder>> createSecondaryCommandEncoder(
+        const SecondaryCommandEncoderDesc& desc);
+    Result<core::UniquePtr<RenderBundleEncoder>> createRenderBundleEncoder(
+        const RenderBundleDesc& desc);
+    Result<core::UniquePtr<Swapchain>> createSwapchain(const SwapchainDesc& desc);
+    // Explicit host/native synchronization object. Submitted resource lifetime
+    // is observed exclusively through SubmitResult::completion().
+    Result<core::UniquePtr<GpuFence>> createFence();
+    Result<core::UniquePtr<GpuSemaphore>> createSemaphore();
+    Result<core::UniquePtr<GpuTimelineSemaphore>> createTimelineSemaphore(
+        uint64_t initialValue = 0);
     virtual PipelineCache& pipelineCache() = 0;
     virtual DescriptorCache& descriptorCache() = 0;
-    virtual arp::core::UniquePtr<QueryPool> createQueryPool(const QueryPoolDesc& desc) = 0;
+    Result<core::UniquePtr<QueryPool>> createQueryPool(const QueryPoolDesc& desc);
 
     /// Optional extension interface query. Returns nullptr when the backend
     /// does not support the requested extension. Core rendering paths must
@@ -745,14 +938,46 @@ public:
     virtual void* queryInterface(std::string_view extensionId) noexcept;
 
 protected:
-    virtual std::shared_ptr<QueryPool> createOriginalQueryPoolCandidate(
+    void bindSubmissionQueue(GpuQueue&) const;
+    // Call only after authenticating the backend's issuing registry. Reads the
+    // creation-bound logical controls; never proves GPU completion or mutates.
+    static const char* poolReuseStateDiagnostic(const GpuBuffer& buffer) noexcept;
+    static const char* poolReuseStateDiagnostic(const GpuTexture& texture) noexcept;
+
+    // Callback contexts retain this immutable lease until their detach/drain
+    // contract ends. It never grants submission or resource authority.
+    std::shared_ptr<const DeviceDiagnosticChannel> diagnosticLease() const noexcept;
+
+    void publishCapabilities(DeviceCapabilities capabilities);
+
+    // Reads only already observed backend loss state; no discovery/probe here.
+    virtual bool backendDeviceLost() const noexcept { return false; }
+
+    virtual Result<std::shared_ptr<const OriginalComputePipelineCreation>>
+    executeOriginalSynchronousComputeCreation(
+        const std::shared_ptr<const OriginalSingleEntryPipelineInput>& input,
+        const std::shared_ptr<PipelineLayout>& layout,
+        const ComputePipelineDesc& desc,
+        const OriginalSynchronousComputeCreationBudget& budget,
+        const std::shared_ptr<core::CpuMemoryQuota>& ownerQuota,
+        const std::shared_ptr<core::CpuMemoryQuota>& nativeQuota);
+
+    virtual Result<std::shared_ptr<const OriginalGraphicsPipelineCreation>>
+    executeOriginalSynchronousGraphicsCreation(
+        const std::shared_ptr<const OriginalGraphicsPipelineInput>& input,
+        const std::shared_ptr<PipelineLayout>& layout,
+        const RenderPipelineDesc& desc,
+        const OriginalSynchronousGraphicsCreationBudget& budget,
+        const std::shared_ptr<core::CpuMemoryQuota>& ownerQuota,
+        const std::shared_ptr<core::CpuMemoryQuota>& nativeQuota);
+
+    virtual Result<std::shared_ptr<QueryPool>> createOriginalQueryPoolCandidate(
         std::shared_ptr<const QueryPoolInputSnapshot>,
         const OriginalQueryPoolCreationBudget&,
-        std::shared_ptr<core::CpuMemoryQuota>,
-        const char*& diagnostic)
+        std::shared_ptr<core::CpuMemoryQuota>)
     {
-        diagnostic = "RHI-ORIGINAL-QUERY-FACTORY-UNAVAILABLE";
-        return {};
+        return Result<std::shared_ptr<QueryPool>>::failure(
+            "RHI-ORIGINAL-QUERY-FACTORY-UNAVAILABLE");
     }
 
     virtual const char* validateOriginalQueryPoolCandidate(
@@ -761,44 +986,37 @@ protected:
         return "RHI-ORIGINAL-QUERY-FACTORY-UNAVAILABLE";
     }
 
-    virtual core::UniquePtr<RenderPipeline> createAcceptedOriginalGraphicsPipeline(
+    virtual Result<core::UniquePtr<RenderPipeline>> createAcceptedOriginalGraphicsPipeline(
         const RenderPipelineDesc&,
         const std::shared_ptr<const OriginalGraphicsPipelineCreation>&,
-        const std::shared_ptr<core::CpuMemoryQuota>&,
-        const char*& diagnostic);
-    virtual core::UniquePtr<ComputePipeline> createAcceptedOriginalComputePipeline(
+        const std::shared_ptr<core::CpuMemoryQuota>&);
+    virtual Result<core::UniquePtr<ComputePipeline>> createAcceptedOriginalComputePipeline(
         const ComputePipelineDesc&,
         const std::shared_ptr<const OriginalComputePipelineCreation>&,
-        const std::shared_ptr<core::CpuMemoryQuota>&,
-        const char*& diagnostic);
-    virtual core::UniquePtr<GpuTexture> createOriginalContentTexturePayload(const TextureDesc&,
+        const std::shared_ptr<core::CpuMemoryQuota>&);
+    virtual Result<core::UniquePtr<GpuTexture>> createOriginalContentTexturePayload(
+        const TextureDesc&,
         const OriginalTextureContentCreationContract::Decision&,
-        const OriginalTextureContentCreationBudget&,
-        const char*& diagnostic);
-    virtual std::uint64_t queryOriginalContentTextureAllocationPayload(
-        const TextureDesc&, const char*& diagnostic);
+        const OriginalTextureContentCreationBudget&);
+    virtual Result<std::uint64_t> queryOriginalContentTextureAllocationPayload(const TextureDesc&);
     void closeOriginalDeviceLifetimeForShutdown() noexcept;
-    virtual std::shared_ptr<OriginalComputeDispatchValidation>
+    virtual Result<std::shared_ptr<OriginalComputeDispatchValidation>>
     prepareOriginalComputeDispatchValidationPayload(const ComputeDispatchValidationRequest&,
         const ComputeDispatchValidationSessionBudget&,
-        ComputeDispatchValidationSessionQuotas,
-        const char*& diagnostic);
-    virtual std::shared_ptr<OriginalDeviceNativeLossBinding> bindOriginalDeviceNativeLoss(
-        const OriginalDeviceLifetime::NativeLossReceiver&,
+        ComputeDispatchValidationSessionQuotas);
+    virtual Result<std::shared_ptr<OriginalDeviceNativeLossBinding>> bindOriginalDeviceNativeLoss(
+        const OriginalDeviceNativeLossReceiver&,
         const OriginalDeviceNativeLossBudget&,
-        std::shared_ptr<core::CpuMemoryQuota>,
-        const char*& diagnostic);
-    virtual std::shared_ptr<OriginalDeviceNativeLossBinding> bindOriginalDeviceNativeResultLoss(
-        const OriginalDeviceLifetime::NativeLossReceiver&,
+        std::shared_ptr<core::CpuMemoryQuota>);
+    virtual Result<std::shared_ptr<OriginalDeviceNativeLossBinding>>
+    bindOriginalDeviceNativeResultLoss(const OriginalDeviceNativeLossReceiver&,
         const OriginalDeviceNativeResultLossBudget&,
-        std::shared_ptr<core::CpuMemoryQuota>,
-        const char*& diagnostic);
-    virtual std::shared_ptr<OriginalDeviceNativeLossBinding> bindOriginalObservedNativeLoss(
-        const OriginalDeviceLifetime::NativeLossReceiver&,
+        std::shared_ptr<core::CpuMemoryQuota>);
+    virtual Result<std::shared_ptr<OriginalDeviceNativeLossBinding>> bindOriginalObservedNativeLoss(
+        const OriginalDeviceNativeLossReceiver&,
         const OriginalDeviceNativeLossBudget&,
         const OriginalDeviceNativeLossObserverRequest&,
-        std::shared_ptr<core::CpuMemoryQuota>,
-        const char*& diagnostic);
+        std::shared_ptr<core::CpuMemoryQuota>);
     virtual const char* validateOriginalNativeLossResource(const GpuBuffer&) const noexcept;
     virtual const char* validateOriginalNativeLossResource(const GpuTexture&) const noexcept;
     virtual const char* validateOriginalNativeLossResource(const GpuTextureView&) const noexcept;
@@ -809,33 +1027,86 @@ protected:
     virtual const char* validateOriginalNativeLossDescriptor(const DescriptorSet&) const noexcept;
     // Consume only a newly created unpublished factory candidate. Upper layers
     // cannot adopt borrowed objects or caller-created records into this issuer.
-    template <class T>
-    core::UniquePtr<T> completeOriginalResourceCreation(
-        core::UniquePtr<T> resource, const GpuTexture* parent = nullptr);
+    Result<core::UniquePtr<GpuBuffer>> completeOriginalResourceCreation(
+        core::UniquePtr<GpuBuffer> resource, const GpuTexture* parent = nullptr);
+    Result<core::UniquePtr<GpuTexture>> completeOriginalResourceCreation(
+        core::UniquePtr<GpuTexture> resource, const GpuTexture* parent = nullptr);
+    Result<core::UniquePtr<GpuTextureView>> completeOriginalResourceCreation(
+        core::UniquePtr<GpuTextureView> resource, const GpuTexture* parent = nullptr);
+    Result<core::UniquePtr<GpuSampler>> completeOriginalResourceCreation(
+        core::UniquePtr<GpuSampler> resource, const GpuTexture* parent = nullptr);
+
     template <class Factory>
-    core::UniquePtr<GpuMemoryHeap> createOriginalMemoryHeap(Factory&& factory);
+    Result<core::UniquePtr<GpuMemoryHeap>> createOriginalMemoryHeap(Factory&& factory)
+    {
+        return createOriginalMemoryHeapImpl(&factory, [](void* context) {
+            return (*static_cast<std::remove_reference_t<Factory>*>(context))();
+        });
+    }
+
     const char* originalMemoryHeapCreationDiagnostic() const noexcept;
 
 private:
+    virtual Result<TexturePlacementRequirements> executeTexturePlacementQuery(const TextureDesc&);
+    template <class Object, class Factory>
+    Result<core::UniquePtr<Object>> createOrdinaryObject(
+        Factory&& factory, DiagnosticOperation operation);
+    virtual Result<core::UniquePtr<PipelineLayout>> executePipelineLayoutCreation(
+        const PipelineLayoutDesc&) = 0;
+    virtual Result<core::UniquePtr<RenderPipeline>> executeRenderPipelineCreation(
+        const RenderPipelineDesc&) = 0;
+    virtual Result<core::UniquePtr<ComputePipeline>> executeComputePipelineCreation(
+        const ComputePipelineDesc&) = 0;
+    virtual Result<core::UniquePtr<DescriptorArena>> executeDescriptorArenaCreation(
+        const DescriptorArenaDesc&) = 0;
+    virtual Result<core::UniquePtr<CommandEncoder>> executeCommandEncoderCreation(
+        const CommandEncoderDesc&) = 0;
+    virtual Result<core::UniquePtr<SecondaryCommandEncoder>> executeSecondaryCommandEncoderCreation(
+        const SecondaryCommandEncoderDesc&) = 0;
+    virtual Result<core::UniquePtr<RenderBundleEncoder>> executeRenderBundleEncoderCreation(
+        const RenderBundleDesc&) = 0;
+    virtual Result<core::UniquePtr<Swapchain>> executeSwapchainCreation(const SwapchainDesc&) = 0;
+    virtual Result<core::UniquePtr<GpuFence>> executeFenceCreation() = 0;
+    virtual Result<core::UniquePtr<GpuSemaphore>> executeSemaphoreCreation() = 0;
+    virtual Result<core::UniquePtr<GpuTimelineSemaphore>> executeTimelineSemaphoreCreation(
+        std::uint64_t) = 0;
+    template <class Resource, class Factory>
+    Result<core::UniquePtr<Resource>> createOrdinaryResource(
+        Factory&& factory, const GpuTexture* parent = nullptr);
+    virtual Result<core::UniquePtr<GpuTexture>> executeTextureCreation(const TextureDesc&) = 0;
+    virtual Result<core::UniquePtr<GpuTexture>> executePlacedTextureCreation(
+        const TextureDesc&, const GpuMemoryHeap&, std::uint64_t) = 0;
+    virtual Result<core::UniquePtr<GpuTextureView>> executeTextureViewCreation(
+        const GpuTexture&, const TextureViewDesc&) = 0;
+    virtual Result<core::UniquePtr<GpuBuffer>> executeBufferCreation(const BufferDesc&) = 0;
+    virtual Result<core::UniquePtr<GpuBufferView>> executeBufferViewCreation(
+        const GpuBuffer&, const BufferViewDesc&) = 0;
+    virtual Result<core::UniquePtr<GpuSampler>> executeSamplerCreation(const SamplerDesc&) = 0;
+    virtual Status executeBufferWrite(GpuBuffer&, const void*, std::uint64_t, std::uint64_t) = 0;
+    virtual Status executeTexturePoolReuse(GpuTexture& texture);
+    virtual Status executeBufferPoolReuse(GpuBuffer& buffer);
+    virtual Result<core::UniquePtr<QueryPool>> executeQueryPoolCreation(
+        const QueryPoolDesc& desc) = 0;
     // Reserve existing registry capacities and quota before any backend call.
     // A reserved record is unpublished and fails ticket validation until bound.
-    std::shared_ptr<OriginalResourceRegistration> reserveOriginalPipelineRegistration(
+    Result<std::shared_ptr<OriginalResourceRegistration>> reserveOriginalPipelineRegistration(
         OriginalRegisteredResourceKind kind, const std::shared_ptr<PipelineLayout>& layout);
     // Shared cold issuance machinery for /1 resources and /2 typed objects.
     // Factory-specific identity/parent/domain checks stay at their boundaries.
-    std::shared_ptr<OriginalResourceRegistration> reserveOriginalRegistrationRecord(
+    Result<std::shared_ptr<OriginalResourceRegistration>> reserveOriginalRegistrationRecord(
         OriginalRegisteredResourceKind kind,
         const std::shared_ptr<OriginalResourceRegistration>& parent,
         const void* object,
         std::uint64_t id,
         core::LifetimeEpoch::Ticket epoch = {});
-    std::shared_ptr<OriginalResourceRegistration> reserveOriginalDescriptorRegistration(
+    Result<std::shared_ptr<OriginalResourceRegistration>> reserveOriginalDescriptorRegistration(
         OriginalRegisteredResourceKind kind, const std::shared_ptr<DescriptorArena>& arena);
     template <class T>
-    core::UniquePtr<T> publishOriginalDescriptorCandidate(
+    Result<core::UniquePtr<T>> publishOriginalDescriptorCandidate(
         core::UniquePtr<T> candidate, std::shared_ptr<OriginalResourceRegistration> record);
     template <class T, class Factory, class Validate>
-    core::UniquePtr<T> allocateOriginalDescriptor(const std::shared_ptr<DescriptorArena>& arena,
+    Result<core::UniquePtr<T>> allocateOriginalDescriptor(
+        const std::shared_ptr<DescriptorArena>& arena,
         OriginalRegisteredResourceKind kind,
         Factory&& factory,
         Validate&& validate);
@@ -844,10 +1115,11 @@ private:
         class Contract,
         bool TableExpansion = false,
         class Creation,
+        class Budget,
         class Factory>
-    core::UniquePtr<Pipeline> createOriginalAcceptedArtifactPipeline(
+    Result<core::UniquePtr<Pipeline>> createOriginalAcceptedArtifactPipeline(
         const std::shared_ptr<const Creation>& creation,
-        typename Contract::Budget budget,
+        Budget budget,
         const std::shared_ptr<core::CpuMemoryQuota>& wrapperQuota,
         std::uint32_t minimumRegistryVersion,
         const char* registryId,
@@ -856,7 +1128,7 @@ private:
         OriginalRegisteredResourceKind kind,
         Factory&& factory);
     template <class Pipeline, class Desc, class Factory>
-    core::UniquePtr<Pipeline> createOriginalPipeline(const Desc& desc,
+    Result<core::UniquePtr<Pipeline>> createOriginalPipeline(const Desc& desc,
         const std::shared_ptr<PipelineLayout>& layout,
         OriginalRegisteredResourceKind kind,
         Factory&& factory,
@@ -864,19 +1136,112 @@ private:
         std::shared_ptr<const OriginalGraphicsPipelineCreation> graphicsCreation = {});
     template <class Control>
     static const char* bindOriginalControlDomain(
-        const Control* control, const OriginalDeviceLifetime::Ticket& ticket) noexcept;
+        const Control* control, const OriginalDeviceLifetimeTicket& ticket) noexcept;
     static const char* bindOriginalStateDomain(
-        GpuBuffer& object, const OriginalDeviceLifetime::Ticket& ticket) noexcept;
+        GpuBuffer& object, const OriginalDeviceLifetimeTicket& ticket) noexcept;
     static const char* bindOriginalStateDomain(
-        GpuTexture& object, const OriginalDeviceLifetime::Ticket& ticket) noexcept;
+        GpuTexture& object, const OriginalDeviceLifetimeTicket& ticket) noexcept;
     static const char* bindOriginalStateDomain(
-        GpuTextureView&, const OriginalDeviceLifetime::Ticket&) noexcept;
+        GpuTextureView&, const OriginalDeviceLifetimeTicket&) noexcept;
     static const char* bindOriginalStateDomain(
-        GpuSampler&, const OriginalDeviceLifetime::Ticket&) noexcept;
-    std::shared_ptr<OriginalDeviceLifetime> originalLifetime_;
-    std::shared_ptr<OriginalDeviceNativeLossBinding> originalLossBinding_;
-    std::shared_ptr<OriginalResourceRegistrationRegistry> originalRegistry_;
-    const char* lastOriginalRegistrationDiagnostic_ = nullptr;
+        GpuSampler&, const OriginalDeviceLifetimeTicket&) noexcept;
+    template <class T>
+    Result<OriginalAllocationAccountingRegistration> registerOriginalAllocationAccountingImpl(
+        const T& resource, const OriginalAllocationAccountingDomain& domain) const noexcept;
+    template <class T>
+    Status bindOriginalPoolAllocationReceiptImpl(
+        T& resource, std::shared_ptr<const OriginalPoolAllocationReceipt> receipt) const noexcept;
+    template <class T>
+    Result<const OriginalPoolAllocationReceipt*> originalPoolAllocationReceiptImpl(
+        const T& resource) const noexcept;
+    template <class T>
+    const char* validateOriginalResourceRegistrationImpl(const T& resource) const noexcept;
+    template <class T>
+    Result<core::UniquePtr<T>> completeOriginalResourceCreationImpl(
+        core::UniquePtr<T> resource, const GpuTexture* parent = nullptr);
+    template <class Pipeline>
+    const char* diagnoseOriginalRuntimeLengthIntervalImpl(
+        const OriginalDescriptorBufferIntervalRequest& request,
+        const std::shared_ptr<Pipeline>& pipeline,
+        const std::shared_ptr<const OriginalCommandBufferLease>& buffer,
+        std::uint32_t set,
+        std::uint32_t binding,
+        const DescriptorBufferBindingRange& range,
+        std::uint32_t dynamicOffset,
+        OriginalDescriptorBufferIntervalObservation& output) const noexcept;
+    template <class Pipeline>
+    const char* diagnoseOriginalRuntimeProfileBufferIntervalImpl(
+        const OriginalDescriptorBufferIntervalRequest& request,
+        const std::shared_ptr<Pipeline>& pipeline,
+        const std::shared_ptr<const OriginalCommandBufferLease>& buffer,
+        std::uint32_t set,
+        std::uint32_t binding,
+        const DescriptorBufferBindingRange& range,
+        std::uint32_t dynamicOffset,
+        OriginalDescriptorBufferIntervalObservation& output) const noexcept;
+    template <class Pipeline>
+    const char* diagnoseOriginalTargetMemoryBufferIntervalImpl(
+        const OriginalTargetMemoryIntervalRequest& request,
+        const std::shared_ptr<Pipeline>& pipeline,
+        const std::shared_ptr<const OriginalCommandBufferLease>& buffer,
+        std::uint32_t set,
+        std::uint32_t binding,
+        const DescriptorBufferBindingRange& range,
+        std::uint32_t dynamicOffset,
+        OriginalTargetMemoryIntervalObservation& output) const noexcept;
+    template <class Pipeline>
+    const char* diagnoseOriginalFiniteTargetMemoryDescriptorSourceImpl(
+        const OriginalFiniteTargetMemorySourceDiagnosticRequest& request,
+        const DescriptorSet& object,
+        const std::shared_ptr<Pipeline>& pipeline,
+        std::uint32_t set,
+        const OriginalFiniteDescriptorBufferWrite* writes,
+        std::size_t count,
+        const std::shared_ptr<core::CpuMemoryQuota>& quota) const noexcept;
+    template <class Pipeline>
+    const char* beginOriginalFiniteTargetMemoryDescriptorWriteImpl(DescriptorSet& object,
+        const std::shared_ptr<Pipeline>& pipeline,
+        std::uint32_t set,
+        const OriginalFiniteDescriptorBufferWrite* writes,
+        std::size_t count,
+        const OriginalFiniteTargetMemoryWriteRequest& request,
+        const std::array<std::shared_ptr<core::CpuMemoryQuota>, 3u>& quotas) const;
+    template <class Pipeline>
+    const char* beginOriginalWholeDescriptorWriteImpl(DescriptorSet& object,
+        const std::shared_ptr<Pipeline>& pipeline,
+        std::uint32_t set,
+        const OriginalWholeDescriptorBufferWrite* writes,
+        std::size_t count,
+        const OriginalWholeDescriptorWriteRequest& request,
+        const std::array<std::shared_ptr<core::CpuMemoryQuota>, 3u>& quotas) const;
+    template <class Pipeline>
+    const char* beginOriginalGeneralDescriptorWriteImpl(DescriptorSet&,
+        const std::shared_ptr<Pipeline>&,
+        const std::shared_ptr<const OriginalCommandResourceSources>&,
+        std::uint32_t,
+        const OriginalCommandDescriptorSetElement*,
+        std::size_t,
+        const OriginalGeneralDescriptorWriteRequest&,
+        const std::array<std::shared_ptr<core::CpuMemoryQuota>, 3u>&) const;
+    template <class Pipeline, class Request = OriginalFiniteDescriptorSourceDiagnosticRequest>
+    const char* diagnoseOriginalFiniteDescriptorSourceImpl(const Request& request,
+        const DescriptorSet& object,
+        const std::shared_ptr<Pipeline>& pipeline,
+        std::uint32_t set,
+        const OriginalFiniteDescriptorBufferWrite* writes,
+        std::size_t count,
+        const std::shared_ptr<core::CpuMemoryQuota>& quota) const noexcept;
+    template <class Pipeline, class Request = OriginalFiniteDescriptorWriteRequest>
+    const char* beginOriginalFiniteDescriptorWriteImpl(DescriptorSet& object,
+        const std::shared_ptr<Pipeline>& pipeline,
+        std::uint32_t set,
+        const OriginalFiniteDescriptorBufferWrite* writes,
+        std::size_t count,
+        const Request& request,
+        const std::array<std::shared_ptr<core::CpuMemoryQuota>, 3u>& quotas) const;
+    Result<core::UniquePtr<GpuMemoryHeap>> createOriginalMemoryHeapImpl(
+        void* context, Result<core::UniquePtr<GpuMemoryHeap>> (*factory)(void*));
+    core::UniquePtr<DeviceRuntime> runtime_;
 };
 
 // One accepted submission group per mutable input slot. Native storage remains
@@ -889,19 +1254,19 @@ public:
     GpuInputSlotLease(GpuInputSlotLease&&) = default;
     GpuInputSlotLease& operator=(GpuInputSlotLease&&) = default;
 
-    bool ready() const { return !completion_ || completion_->isSignaled(); }
+    bool ready() const { return !completion_ || completion_->completed(); }
 
-    bool matches(const std::shared_ptr<const GpuFence>& completion) const noexcept
+    bool matches(const std::shared_ptr<const GpuCompletion>& completion) const noexcept
     {
         return completion && completion_ == completion;
     }
 
-    bool canRetain(const std::shared_ptr<const GpuFence>& completion) const
+    bool canRetain(const std::shared_ptr<const GpuCompletion>& completion) const
     {
         return completion && (matches(completion) || ready());
     }
 
-    bool retain(const std::shared_ptr<const GpuFence>& completion)
+    bool retain(const std::shared_ptr<const GpuCompletion>& completion)
     {
         if (!canRetain(completion))
             return false;
@@ -910,10 +1275,7 @@ public:
     }
 
 private:
-    std::shared_ptr<const GpuFence> completion_;
+    std::shared_ptr<const GpuCompletion> completion_;
 };
 
 } // namespace arp::rhi
-
-// Inline definitions follow the complete public declarations.
-#include "rhi/frontend/device_device.inl"

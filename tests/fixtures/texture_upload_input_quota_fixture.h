@@ -1,8 +1,8 @@
 #pragma once
 
 #include "cpu_quota_factory_fixture.h"
-#include "rhi/frontend/command_model.h"
-#include "rhi/frontend/transfer_upload_input.h"
+#include "rhi/frontend/model/command_model.h"
+#include "rhi/frontend/transfer/transfer_upload_input.h"
 #include "rhi/semantics/command_lowering.h"
 
 #include <cassert>

@@ -1,9 +1,9 @@
 #include "physics/2d/physics_world_2d.h"
-#include "scriptvm/plugin/cpp_plugin_api.h"
+#include "script/plugin/cpp_plugin_api.h"
 
 namespace arp::reflection::generated {
 bool register_arp_scene2d_reflection(
-    arp::scriptvm::ModuleRegistration*, const arp::reflection::object*);
+    arp::script::ModuleRegistration*, const arp::reflection::object*);
 }
 
 extern "C" ARP_SCRIPT_PLUGIN_EXPORT int arp_register_arp_scene2d(ArpScriptPluginHostV2* host)

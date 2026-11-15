@@ -2,25 +2,43 @@
 
 #include "core/api.h"
 #include "core/memory/cpu_allocator.h"
-#include "rhi/frontend/allocation_lifetime.h"
-#include "rhi/frontend/resource_registration.h"
-#include "rhi/frontend/resource_state_control.h"
-#include "rhi/frontend/resource_texture_content_control.h"
-#include "rhi/frontend/resource_texture_state_control.h"
+#include "rhi/frontend/model/command_recording_state.h"
+#include "rhi/frontend/model/command_scalar_types.h"
+#include "rhi/frontend/resource/resource_registration.h"
+#include "rhi/frontend/resource/resource_state_control.h"
+#include "rhi/frontend/resource/resource_texture_content_control.h"
+#include "rhi/frontend/resource/resource_texture_state_control.h"
 #include "rhi/gpu_common.h"
 #include "rhi/gpu_resource_types.h"
 
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <type_traits>
 
 namespace arp::rhi {
 
+namespace common {
+class CommandRetentionStorage;
+}
+
 class BindlessSnapshot;
 class OriginalCommandStateTransaction;
+class OriginalAllocationLifetime;
 class GpuMemoryHeap;
+class GpuBuffer;
+class GpuTexture;
+class GpuTextureView;
+class GpuSampler;
+class GpuCompletion;
+class IndexInputConsumptionContract;
+template <class T> class OriginalCommandResourceLease;
+using OriginalCommandBufferLease = OriginalCommandResourceLease<GpuBuffer>;
+using OriginalCommandTextureLease = OriginalCommandResourceLease<GpuTexture>;
+using OriginalCommandTextureViewLease = OriginalCommandResourceLease<GpuTextureView>;
+using OriginalCommandSamplerLease = OriginalCommandResourceLease<GpuSampler>;
 
 class GpuBufferWriteSealState {
 public:
@@ -34,18 +52,63 @@ public:
         return (flags_.load(std::memory_order_acquire) & 2u) != 0u;
     }
 
+    std::uint64_t indexContentRevision() const noexcept
+    {
+        return indexContentRevision_.load(std::memory_order_acquire);
+    }
+
 private:
     friend class GpuBuffer;
+    friend class GpuDevice;
+    friend class common::CommandRetentionStorage;
 
     void sealTransferWrites() noexcept { flags_.fetch_or(1u, std::memory_order_release); }
 
     void sealAllGpuWrites() noexcept { flags_.fetch_or(3u, std::memory_order_release); }
 
     std::atomic<std::uint8_t> flags_{0};
+    std::atomic<std::uint64_t> indexContentRevision_{0};
+    std::uint64_t factoryDeviceGeneration_ = 0u;
+    // UINT64_MAX denotes an exclusive host writer; other values count native
+    // submission readers. Their completion owner releases the read pins.
+    mutable std::atomic<std::uint64_t> indexContentAccess_{0};
 };
 
 class ARP_API GpuBuffer : public core::SharedObjectIdentity {
 public:
+    // A device-issued CPU content observation, not execution authority. The
+    // existing write state invalidates it on a subsequent host mutation.
+    class ARP_API InitializedIndexContent final {
+        friend class GpuDevice;
+        friend class common::CommandRetentionStorage;
+
+        InitializedIndexContent(std::shared_ptr<const IndexInputConsumptionContract>,
+            std::shared_ptr<const GpuBufferWriteSealState>,
+            std::uint64_t,
+            std::uint64_t,
+            std::shared_ptr<const GpuCompletion> uploadCompletion = {}) noexcept;
+
+    public:
+        // Observations are copy-only. Passing an rvalue cannot leave a public
+        // observation without the shared state required by its query methods.
+        InitializedIndexContent(const InitializedIndexContent&) noexcept = default;
+        InitializedIndexContent& operator=(const InitializedIndexContent&) noexcept = default;
+        const char* diagnostic() const noexcept;
+        const char* analyze(IndexFormat format,
+            std::uint64_t bindingOffset,
+            std::uint64_t firstIndex,
+            std::uint64_t count,
+            std::int32_t baseVertex,
+            IndexDrawRange& output,
+            CommandValidationMode validationMode = CommandValidationMode::Runtime) const noexcept;
+
+    private:
+        std::shared_ptr<const IndexInputConsumptionContract> indices_;
+        std::shared_ptr<const GpuBufferWriteSealState> state_;
+        std::uint64_t revision_, maxAnalysisIndices_;
+        std::shared_ptr<const GpuCompletion> uploadCompletion_;
+    };
+
     class CommittedStateObservation final {
         friend class GpuBuffer;
         friend class OriginalCommandStateTransaction;
@@ -96,10 +159,12 @@ public:
     virtual const ResourceAllocation& allocation() const = 0;
     virtual ResourceState state() const = 0;
 
-    bool originalPoolAllocationCharged() const noexcept
+    const std::optional<InitializedIndexContent>& initializedIndexContent() const noexcept
     {
-        return originalAllocationLifetime_ && originalAllocationLifetime_->hasPoolCharge();
+        return initializedIndexContent_;
     }
+
+    bool originalPoolAllocationCharged() const noexcept;
 
     OriginalResourceRegistrationTicket originalResourceRegistration() const noexcept
     {
@@ -216,6 +281,7 @@ private:
     std::atomic<bool> hostWritesSealed_{false};
     std::shared_ptr<GpuBufferWriteSealState> gpuWriteSeal_ =
         core::makeShared<GpuBufferWriteSealState>();
+    std::optional<InitializedIndexContent> initializedIndexContent_;
 };
 
 class ARP_API GpuTexture : public core::SharedObjectIdentity {
@@ -463,10 +529,7 @@ public:
     virtual ResourceState state() const = 0;
     virtual ResourceState subresourceState(const TextureSubresourceRange& range) const = 0;
 
-    bool originalPoolAllocationCharged() const noexcept
-    {
-        return originalAllocationLifetime_ && originalAllocationLifetime_->hasPoolCharge();
-    }
+    bool originalPoolAllocationCharged() const noexcept;
 
     OriginalResourceRegistrationTicket originalResourceRegistration() const noexcept
     {

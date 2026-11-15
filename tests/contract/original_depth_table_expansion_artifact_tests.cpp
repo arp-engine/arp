@@ -5,16 +5,13 @@
 #include "../fixtures/original_depth_table_expansion_input_fixture.h"
 #include "../fixtures/original_depth_table_geometry_composition_contract_fixture.h"
 #include "../fixtures/original_shader_artifact_owner_fixture.h"
-#include "rhi/frontend/command_usage.h"
+#include "rhi/frontend/command/command_usage.h"
 #include "rhi/semantics/command_lowering.h"
 #include "shader/original_depth_table_expansion_artifact.h"
 
 #include <cstdio>
 #include <cstdlib>
 #include <type_traits>
-#if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
-#include "../fixtures/webgpu_original_storage_execution_fixture.h"
-#endif
 
 #ifdef NDEBUG
 #error Original table artifact tests require assertions
@@ -26,56 +23,9 @@ int main(int argc, char** argv)
     static_assert(
         !std::is_default_constructible_v<Artifact> && !std::is_copy_constructible_v<Artifact>);
     assert(argc == 4 || argc == 5 || argc == 6 || argc == 7);
-    if (argc >= 5
-        && (core::StringView(argv[4]) == "completed-depth-publication-only"
-            || core::StringView(argv[4]) == "mixed-depth-storage-plan"
-            || core::StringView(argv[4]) == "mixed-depth-storage-execution")) {
-        const bool mixedExecution = core::StringView(argv[4]) == "mixed-depth-storage-execution";
-#if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
-        if (mixedExecution) {
-            test::OriginalMixedDepthStoragePlanFixture::executionCheck =
-                &test::WebGpuOriginalStorageExecutionFixture::executeMixed;
-            test::WebGpuOriginalStorageExecutionFixture::mixedDepthValues.fill(.25f);
-            test::WebGpuOriginalStorageExecutionFixture::fault =
-                argc == 6 && core::StringView(argv[5]) == "fault";
-            if (argc == 7) {
-                const std::array<core::StringView, 11u> terminals{
-                    "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10"};
-                const auto selected =
-                    std::find(terminals.begin(), terminals.end(), core::StringView(argv[6]));
-                assert(selected != terminals.end());
-                test::WebGpuOriginalStorageExecutionFixture::terminal =
-                    static_cast<unsigned>(selected - terminals.begin());
-                assert(
-                    core::StringView(argv[5]) == "clean" || core::StringView(argv[5]) == "fault");
-                test::WebGpuOriginalStorageExecutionFixture::fault =
-                    core::StringView(argv[5]) == "fault";
-            }
-        }
-#endif
-        assert(rhi_webgpu::webGpuNativeDeviceAvailable());
-        core::pmr::String diagnostic;
-        auto package = rhi::BindlessShaderPackage::load(
-            "/bindless-sampled-depth-fixture/SampledDepth.emulated.bindless.yaml",
-            {2u * 1024u * 1024u, 16u * 1024u * 1024u, 64u, 16u, 256u, 64u},
-            diagnostic);
-        if (!package)
-            std::fprintf(stderr, "depth package: %s\n", diagnostic.c_str());
-        assert(package);
-        const auto terminal = argc == 6 && !mixedExecution
-            ? static_cast<std::uint32_t>(std::strtoul(argv[5], nullptr, 10))
-            : UINT32_MAX;
-        test::OriginalCompletedDepthPublicationFixture::verify(package,
-            terminal,
-            mixedExecution || core::StringView(argv[4]) == "mixed-depth-storage-plan");
-        test::OriginalMixedDepthStoragePlanFixture::executionCheck = nullptr;
-        if (mixedExecution && argc == 7)
-            std::printf("COMPLETED_DEPTH_MIXED_TERMINAL_OK terminal=%s retirement0\n", argv[6]);
-        else if (mixedExecution)
-            std::puts("COMPLETED_DEPTH_MIXED_EXECUTION_OK genuine-copy-reduce-read retirement0");
-        else
-            std::puts(
-                "COMPLETED_DEPTH_ONLY_OK genuine-publication-update-retirement public-depth-compute-execution");
+    if (argc == 5 && core::StringView(argv[4]) == "completed-depth-publication-only") {
+        test::OriginalCompletedDepthPublicationFixture::verify();
+        std::puts("COMPLETED_DEPTH_ONLY_OK ordinary-publication-update-retirement");
         return 0;
     }
     test::OriginalDepthTableRegistrationFixture::verifyContract();

@@ -6,11 +6,11 @@
 #include "rhi/backends/webgpu/webgpu_readback_preparation.h"
 #include "rhi/backends/webgpu/webgpu_transfer_copy_validation.h"
 #include "rhi/backends/webgpu/webgpu_upload_preparation.h"
-#include "rhi/frontend/command_arguments.h"
-#include "rhi/frontend/command_draw_validation.h"
-#include "rhi/frontend/command_model.h"
-#include "rhi/frontend/command_recording_order.h"
-#include "rhi/frontend/transfer_copy.h"
+#include "rhi/frontend/command/command_arguments.h"
+#include "rhi/frontend/command/command_draw_validation.h"
+#include "rhi/frontend/command/command_recording_order.h"
+#include "rhi/frontend/model/command_model.h"
+#include "rhi/frontend/transfer/transfer_copy.h"
 
 // region Webgpu generic command projection
 namespace arp::rhi_webgpu {

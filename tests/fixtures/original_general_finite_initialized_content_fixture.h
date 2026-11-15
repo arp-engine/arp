@@ -2,7 +2,7 @@
 
 #include "cpu_quota_factory_fixture.h"
 #include "rhi/backends/webgpu/webgpu_upload_preparation.h"
-#include "rhi/frontend/general_initialized_buffer_content.h"
+#include "rhi/frontend/resource/general_initialized_buffer_content.h"
 
 #include <cassert>
 #include <cstdio>

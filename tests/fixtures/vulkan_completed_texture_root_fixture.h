@@ -3,7 +3,7 @@
 #include "original_graphics_hdr_gi_data_fixture.h"
 #include "renderer/gi/ibl_bake.h"
 #include "rhi/backends/vulkan/vulkan_original_bindless_command.h"
-#include "rhi/frontend/command_buffer_readback.h"
+#include "rhi/frontend/command/command_buffer_readback.h"
 #include "vulkan_original_root_terminal_fixture.h"
 #include "vulkan_original_texture_upload_fixture.h"
 
@@ -103,8 +103,8 @@ public:
 
     void prepareOriginalDevice(rhi::GpuDevice& device) const
     {
-        require(
-            device.prepareOriginalDeviceNativeResultLoss({1u, true, 1u, 2u, cpuBytes}, quota()));
+        require(device.prepareOriginalDeviceNativeResultLoss({1u, true, 1u, 2u, cpuBytes}, quota())
+                .diagnosticId());
     }
 
     void configureRegistration(rhi::OriginalResourceRegistrationBudget& b) const
@@ -118,12 +118,14 @@ public:
         const rhi::OriginalResourceRegistrationBudget& budget,
         const std::shared_ptr<core::CpuMemoryQuota>& owner) const
     {
-        const char* id = nullptr;
-        const auto loss = device.observeOriginalDeviceNativeLoss(id);
-        require(id);
+
+        const auto loss = device.observeOriginalDeviceNativeLoss();
+        loss.status().requireSuccess();
         assert(loss);
-        require(device.prepareOriginalDescriptorNativeLossRegistration(
-            {2u, true}, budget, owner, *loss));
+        require(device
+                .prepareOriginalDescriptorNativeLossRegistration(
+                    {2u, true}, budget, owner, loss.value())
+                .diagnosticId());
     }
 
     void configureAdmission(rhi::OriginalCommandAdmissionBudget& b) const
@@ -284,14 +286,16 @@ public:
         for (auto& owner : q)
             owner = quota();
         const char* id = nullptr;
-        const auto bytes = device.queryOriginalContentTextureAllocation(td, id);
+        const auto bytes = device.queryOriginalContentTextureAllocation(td).takeValue();
         require(id);
         assert(bytes);
         core::UniquePtr<GpuTexture> texture;
         {
             core::CpuMemoryQuotaScope scope(q[0]);
-            texture = device.createOriginalContentTexture(
-                td, {3u, true, 1u, 1u, pixelBytes, 4u, cpuBytes, 0u, bytes}, q[1], id);
+            texture = device
+                          .createOriginalContentTexture(
+                              td, {3u, true, 1u, 1u, pixelBytes, 4u, cpuBytes, 0u, bytes}, q[1])
+                          .takeValue();
         }
         require(id);
         assert(texture);

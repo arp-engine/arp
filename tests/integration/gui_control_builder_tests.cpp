@@ -35,7 +35,9 @@ void test_gui_header_exports_builder_and_debug_facade_only()
 
     assertContains(guiHeader, "class ARP_API Builder");
     assertContains(guiHeader, "struct DebugNode");
-    assertContains(guiHeader, "struct ARP_API DebugDrawData");
+    const auto drawHeader = readText(root / "src" / "gui" / "draw_data.h");
+    assertContains(guiHeader, "#include \"gui/draw_data.h\"");
+    assertContains(drawHeader, "struct ARP_API DebugDrawData");
     assertContains(guiHeader, "class ARP_API DebugGuiContext");
 
     assertDoesNotContain(guiHeader, "struct Node");

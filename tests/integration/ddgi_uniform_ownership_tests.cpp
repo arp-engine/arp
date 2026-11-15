@@ -1,3 +1,4 @@
+#include "tests/fixtures/validator_completion.h"
 #include "rhi/backends/null/null_backend.h"
 #include "tests/fixtures/capability_override_device.h"
 #include "tests/fixtures/ddgi_uniform_inputs.h"
@@ -22,10 +23,9 @@ renderer::RendererResult create(renderer::DdgiRenderer& ddgi)
         4u);
 }
 
-std::shared_ptr<rhi::GpuFence> fence(rhi::GpuDevice& device)
+std::shared_ptr<tests::ValidatorCompletion> fence(rhi::GpuDevice&)
 {
-    auto owner = core::makeShared<core::UniquePtr<rhi::GpuFence>>(device.createFence());
-    return std::shared_ptr<rhi::GpuFence>(owner, owner->get());
+    return core::makeShared<tests::ValidatorCompletion>();
 }
 
 void ownership(bool sky)

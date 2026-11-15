@@ -2,7 +2,7 @@
 
 #include "core/ownership/quota_bound_shared_identity.h"
 #include "rhi/backends/webgpu/webgpu_ordinary_resource_retention.h"
-#include "rhi/frontend/descriptor_set_validation.h"
+#include "rhi/frontend/descriptor/descriptor_set_validation.h"
 
 namespace arp::rhi_webgpu {
 

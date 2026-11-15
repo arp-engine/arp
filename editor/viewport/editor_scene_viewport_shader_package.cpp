@@ -117,7 +117,7 @@ EditorSceneViewportDevicePipelineResult createEditorSceneViewportDevicePipeline(
         result.diagnostic = EditorSceneViewportDevicePipelineDiagnostic::ShaderPackageInvalid;
         return result;
     }
-    const auto capabilities = device.capabilities();
+    const auto& capabilities = device.capabilities();
     if (device.backend() != capabilities.backend) {
         result.diagnostic = EditorSceneViewportDevicePipelineDiagnostic::BackendLoweringRejected;
         result.lowering.disposition =
@@ -136,7 +136,10 @@ EditorSceneViewportDevicePipelineResult createEditorSceneViewportDevicePipeline(
     }
 
     result.resources.package = package.package;
-    result.resources.layout = device.createPipelineLayout(package.pipelineContract.pipelineLayout);
+    auto objectCreation0 = device.createPipelineLayout(package.pipelineContract.pipelineLayout);
+    result.resources.layout =
+        (objectCreation0 ? std::move(objectCreation0).takeValue()
+                         : decltype(std::move(objectCreation0).takeValue()){});
     if (!result.resources.layout) {
         result.diagnostic = EditorSceneViewportDevicePipelineDiagnostic::PipelineLayoutCreateFailed;
         result.backendDiagnostics = "RHI pipeline layout creation returned no resource";
@@ -152,7 +155,10 @@ EditorSceneViewportDevicePipelineResult createEditorSceneViewportDevicePipeline(
         result.backendDiagnostics = validation.diagnostics;
         return result;
     }
-    result.resources.pipeline = device.createRenderPipeline(pipelineDesc);
+    auto objectCreation1 = device.createRenderPipeline(pipelineDesc);
+    result.resources.pipeline =
+        (objectCreation1 ? std::move(objectCreation1).takeValue()
+                         : decltype(std::move(objectCreation1).takeValue()){});
     if (!result.resources.pipeline) {
         result.diagnostic = EditorSceneViewportDevicePipelineDiagnostic::RenderPipelineCreateFailed;
         result.backendDiagnostics = "RHI render pipeline creation returned no resource";

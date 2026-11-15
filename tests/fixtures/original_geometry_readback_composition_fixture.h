@@ -1,8 +1,8 @@
 #pragma once
 
 #include "original_typed_native_cold_contract_fixture.h"
-#include "rhi/frontend/command_shader_validation.h"
-#include "rhi/frontend/command_transfer_validation.h"
+#include "rhi/frontend/command/command_shader_validation.h"
+#include "rhi/frontend/command/command_transfer_validation.h"
 
 namespace arp::test {
 // L2 composition checks. These values cannot create native custody, a receipt,

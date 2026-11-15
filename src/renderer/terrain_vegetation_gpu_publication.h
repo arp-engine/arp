@@ -1,6 +1,7 @@
 #pragma once
 
 #include "renderer/terrain_vegetation_gpu_upload.h"
+#include "rhi/frontend/memory/memory_shutdown_drain.h"
 
 namespace arp::renderer {
 
@@ -13,6 +14,7 @@ public:
     struct Result final {
         Status status = Status::Failed;
         core::pmr::String diagnostics{&core::defaultCpuMemoryResource()};
+        rhi::Status cause;
     };
 
     // Device outlives this owner, pending work and external snapshot readers.

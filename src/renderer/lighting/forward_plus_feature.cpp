@@ -4,9 +4,7 @@
 
 #include <algorithm>
 #include <cstdlib>
-#include <cstring>
 #include <iostream>
-#include <stdexcept>
 
 namespace arp::renderer::lighting {
 namespace {
@@ -17,6 +15,14 @@ ForwardPlusFeatureResult fail(ForwardPlusDiagnosticCode code, const char* id, co
     result.diagnostic.code = code;
     result.diagnostic.id = id;
     result.diagnostic.message = message;
+    return result;
+}
+
+ForwardPlusFeatureResult fail(
+    ForwardPlusDiagnosticCode code, const char* id, const rhi::Status& cause)
+{
+    auto result = fail(code, id, cause.diagnosticId());
+    result.cause = cause;
     return result;
 }
 
@@ -90,28 +96,6 @@ rhi::DescriptorLayoutDesc cullDescriptorLayout()
     };
 }
 
-ForwardPlusFeatureResult writeDescriptor(rhi::DescriptorSet& set,
-    std::uint32_t binding,
-    rhi::DescriptorType type,
-    rhi::GpuResourceId resource,
-    rhi::DescriptorResourceKind kind)
-{
-    const auto written = set.write({binding, type, resource, kind});
-    if (!written.success) {
-        return fail(ForwardPlusDiagnosticCode::CapabilityUnavailable,
-            "ARP-FORWARD-PLUS-DESCRIPTOR-WRITE",
-            "Forward+ descriptor write failed against the reflected ABI.");
-    }
-    return {true, {}};
-}
-
-void requireSuccess(const ForwardPlusFeatureResult& result)
-{
-    if (!result.success) {
-        throw std::runtime_error(result.diagnostic.id.c_str());
-    }
-}
-
 } // namespace
 
 void appendForwardPlusShadingBindings(rhi::DescriptorLayoutDesc& layout, rhi::ShaderStage stages)
@@ -166,12 +150,12 @@ ForwardPlusFeatureResult ForwardPlusFeature::createExecutionResources(
     rhi::PipelineLayoutDesc pipelineLayoutDesc;
     pipelineLayoutDesc.descriptorLayouts.push_back(layout);
     pipelineLayoutDesc.descriptorSets.push_back({0u, layout.name});
-    pipelineLayout_ = device_->createPipelineLayout(pipelineLayoutDesc);
-    if (!pipelineLayout_) {
+    auto objectCreation0 = device_->createPipelineLayout(pipelineLayoutDesc);
+    if (!objectCreation0)
         return fail(ForwardPlusDiagnosticCode::CapabilityUnavailable,
             "ARP-FORWARD-PLUS-PIPELINE-LAYOUT",
-            "Forward+ compute pipeline layout creation failed.");
-    }
+            objectCreation0.status());
+    pipelineLayout_ = std::move(objectCreation0).takeValue();
 
     shaderPackage_.label = "ForwardPlusCull";
     shaderPackage_.slangModulePath = shaderPath;
@@ -196,7 +180,7 @@ ForwardPlusFeatureResult ForwardPlusFeature::createExecutionResources(
     if (!shaderValidation.success) {
         return fail(ForwardPlusDiagnosticCode::CapabilityUnavailable,
             "ARP-FORWARD-PLUS-SHADER-PACKAGE",
-            "Forward+ generated shader package failed validation.");
+            shaderValidation.diagnostics.c_str());
     }
 
     rhi::ComputePipelineDesc pipelineDesc;
@@ -204,48 +188,63 @@ ForwardPlusFeatureResult ForwardPlusFeature::createExecutionResources(
     pipelineDesc.layout = pipelineLayout_.get();
     pipelineDesc.shaderPackage = &shaderPackage_;
     pipelineDesc.computeShader = shaderPackage_.entrypoints.front();
-    pipeline_ = device_->createComputePipeline(pipelineDesc);
-    if (!pipeline_) {
-        auto result = fail(ForwardPlusDiagnosticCode::CapabilityUnavailable,
+    auto objectCreation1 = device_->createComputePipeline(pipelineDesc);
+    if (!objectCreation1)
+        return fail(ForwardPlusDiagnosticCode::CapabilityUnavailable,
             "ARP-FORWARD-PLUS-COMPUTE-PIPELINE",
-            "Forward+ compute pipeline creation failed.");
-        const auto validation = device_->validateComputePipeline(pipelineDesc);
-        if (!validation.diagnostics.empty()) {
-            result.diagnostic.message = validation.diagnostics;
-        }
-        return result;
-    }
+            objectCreation1.status());
+    pipeline_ = std::move(objectCreation1).takeValue();
 
-    descriptorArena_ = device_->createDescriptorArena({
+    auto objectCreation2 = device_->createDescriptorArena({
         "ForwardPlusDescriptorArena",
         kFrameSlots,
         kFrameSlots * 8u,
     });
-    if (!descriptorArena_) {
+    if (!objectCreation2)
         return fail(ForwardPlusDiagnosticCode::CapabilityUnavailable,
             "ARP-FORWARD-PLUS-DESCRIPTOR-ARENA",
-            "Forward+ descriptor arena creation failed.");
-    }
+            objectCreation2.status());
+    descriptorArena_ = std::move(objectCreation2).takeValue();
     for (std::uint32_t slot = 0u; slot < kFrameSlots; ++slot) {
-        cullSets_[slot] = descriptorArena_->allocateDescriptorSet({"ForwardPlusCullSet", layout});
-        cullConstantsBuffers_[slot] = device_->createBuffer(
-            constantsBuffer(slot == 0u ? "ForwardPlusCullConstants0" : "ForwardPlusCullConstants1",
-                sizeof(ForwardPlusCullConstants)));
-        shadingConstantsBuffers_[slot] = device_->createBuffer(constantsBuffer(
-            slot == 0u ? "ForwardPlusShadingConstants0" : "ForwardPlusShadingConstants1",
-            sizeof(ForwardPlusShadingConstants)));
-        directionalUploadBuffers_[slot] = device_->createBuffer(uploadBuffer(
-            slot == 0u ? "ForwardPlusDirectionalUpload0" : "ForwardPlusDirectionalUpload1",
-            std::uint64_t(config_.maxDirectionalLights) * sizeof(GpuDirectionalLight)));
-        localUploadBuffers_[slot] = device_->createBuffer(
-            uploadBuffer(slot == 0u ? "ForwardPlusLocalUpload0" : "ForwardPlusLocalUpload1",
-                std::uint64_t(config_.maxLocalLights) * sizeof(GpuLocalLight)));
-        if (!cullSets_[slot] || !cullConstantsBuffers_[slot] || !shadingConstantsBuffers_[slot]
-            || !directionalUploadBuffers_[slot] || !localUploadBuffers_[slot]) {
+        auto descriptorCreation0 =
+            descriptorArena_->allocateDescriptorSet({"ForwardPlusCullSet", layout});
+        if (!descriptorCreation0)
             return fail(ForwardPlusDiagnosticCode::CapabilityUnavailable,
                 "ARP-FORWARD-PLUS-FRAME-RESOURCES",
-                "Forward+ per-frame resource creation failed.");
-        }
+                descriptorCreation0.status());
+        cullSets_[slot] = std::move(descriptorCreation0).takeValue();
+        auto bufferCreation0 = device_->createBuffer(
+            constantsBuffer(slot == 0u ? "ForwardPlusCullConstants0" : "ForwardPlusCullConstants1",
+                sizeof(ForwardPlusCullConstants)));
+        if (!bufferCreation0)
+            return fail(ForwardPlusDiagnosticCode::CapabilityUnavailable,
+                "ARP-FORWARD-PLUS-FRAME-RESOURCES",
+                bufferCreation0.status());
+        cullConstantsBuffers_[slot] = std::move(bufferCreation0).takeValue();
+        auto bufferCreation1 = device_->createBuffer(constantsBuffer(
+            slot == 0u ? "ForwardPlusShadingConstants0" : "ForwardPlusShadingConstants1",
+            sizeof(ForwardPlusShadingConstants)));
+        if (!bufferCreation1)
+            return fail(ForwardPlusDiagnosticCode::CapabilityUnavailable,
+                "ARP-FORWARD-PLUS-FRAME-RESOURCES",
+                bufferCreation1.status());
+        shadingConstantsBuffers_[slot] = std::move(bufferCreation1).takeValue();
+        auto bufferCreation2 = device_->createBuffer(uploadBuffer(
+            slot == 0u ? "ForwardPlusDirectionalUpload0" : "ForwardPlusDirectionalUpload1",
+            std::uint64_t(config_.maxDirectionalLights) * sizeof(GpuDirectionalLight)));
+        if (!bufferCreation2)
+            return fail(ForwardPlusDiagnosticCode::CapabilityUnavailable,
+                "ARP-FORWARD-PLUS-FRAME-RESOURCES",
+                bufferCreation2.status());
+        directionalUploadBuffers_[slot] = std::move(bufferCreation2).takeValue();
+        auto bufferCreation3 = device_->createBuffer(
+            uploadBuffer(slot == 0u ? "ForwardPlusLocalUpload0" : "ForwardPlusLocalUpload1",
+                std::uint64_t(config_.maxLocalLights) * sizeof(GpuLocalLight)));
+        if (!bufferCreation3)
+            return fail(ForwardPlusDiagnosticCode::CapabilityUnavailable,
+                "ARP-FORWARD-PLUS-FRAME-RESOURCES",
+                bufferCreation3.status());
+        localUploadBuffers_[slot] = std::move(bufferCreation3).takeValue();
     }
     return {true, {}};
 }
@@ -262,10 +261,9 @@ ForwardPlusFeatureResult ForwardPlusFeature::resize(rhi::Extent2D extent)
     if (!validation.success) {
         return {false, validation.diagnostic};
     }
+    conservativeTileCounts_.resize(std::size_t(forwardPlusTileCount(extent.width, config_.tileSize))
+        * forwardPlusTileCount(extent.height, config_.tileSize));
     extent_ = extent;
-    conservativeTileCounts_.resize(
-        std::size_t(forwardPlusTileCount(extent_.width, config_.tileSize))
-        * forwardPlusTileCount(extent_.height, config_.tileSize));
     for (auto& view : depthViews_) {
         view.reset();
     }
@@ -332,21 +330,20 @@ ForwardPlusFeatureResult ForwardPlusFeature::contributeGraph(
     // Shading descriptors are written while the graph is being composed,
     // before the cull execute callback runs. Populate the CPU-side constants
     // here so the graphics consumer never observes a zero-budget frame.
-    shadingConstants_[frameSlot].tileCount[0] = tileCountX;
-    shadingConstants_[frameSlot].tileCount[1] = tileCountY;
-    shadingConstants_[frameSlot].directionalLightCount =
+    ForwardPlusShadingConstants nextShading;
+    nextShading.tileCount[0] = tileCountX;
+    nextShading.tileCount[1] = tileCountY;
+    nextShading.directionalLightCount =
         static_cast<std::uint32_t>(context.lightPlan.directionalLights.size());
-    shadingConstants_[frameSlot].localLightCount =
-        static_cast<std::uint32_t>(context.lightPlan.localLights.size());
-    shadingConstants_[frameSlot].lightingPath =
-        static_cast<std::uint32_t>(LightingPath::ForwardPlus);
-    shadingConstants_[frameSlot].maxLocalLightsPerTile = config_.maxLocalLightsPerTile;
+    nextShading.localLightCount = static_cast<std::uint32_t>(context.lightPlan.localLights.size());
+    nextShading.lightingPath = static_cast<std::uint32_t>(LightingPath::ForwardPlus);
+    nextShading.maxLocalLightsPerTile = config_.maxLocalLightsPerTile;
 
     // Shading descriptor sets are populated while the frame graph is being
     // composed, before the cull pass execute callback runs. Publish this
     // frame's graph-owned buffers now so consumers never bind the previous
     // use of the frame slot (which may already have been recycled).
-    auto& frameResources = frameResources_[frameSlot];
+    FrameResources frameResources;
     frameResources.directionalLights = context.graph.buffer(outputs.directionalLights).id();
     frameResources.localLights = context.graph.buffer(outputs.localLights).id();
     frameResources.opaqueHeaders = context.graph.buffer(outputs.opaqueHeaders).id();
@@ -373,19 +370,19 @@ ForwardPlusFeatureResult ForwardPlusFeature::contributeGraph(
         const auto written = device_->writeBuffer(*directionalUploadBuffers_[frameSlot],
             context.lightPlan.directionalLights.data(),
             directionalBytes);
-        if (!written.success) {
+        if (!written.ok()) {
             return fail(ForwardPlusDiagnosticCode::CapabilityUnavailable,
                 "ARP-FORWARD-PLUS-DIRECTIONAL-UPLOAD",
-                written.diagnostics.c_str());
+                written);
         }
     }
     if (localBytes != 0u) {
         const auto written = device_->writeBuffer(
             *localUploadBuffers_[frameSlot], context.lightPlan.localLights.data(), localBytes);
-        if (!written.success) {
+        if (!written.ok()) {
             return fail(ForwardPlusDiagnosticCode::CapabilityUnavailable,
                 "ARP-FORWARD-PLUS-LOCAL-UPLOAD",
-                written.diagnostics.c_str());
+                written);
         }
     }
 
@@ -419,6 +416,8 @@ ForwardPlusFeatureResult ForwardPlusFeature::contributeGraph(
                      frameIndex = context.frameIndex](render_graph::RenderContext& renderContext) {
         dispatchCull(renderContext, graph, depth, outputs, *plan, view, frameIndex);
     });
+    frameResources_[frameSlot] = frameResources;
+    shadingConstants_[frameSlot] = nextShading;
     return {true, {}};
 }
 
@@ -430,36 +429,28 @@ void ForwardPlusFeature::recordLightUpload(render_graph::RenderContext& context,
     std::uint64_t localBytes)
 {
     auto transfer = context.commands().beginTransferPass({"ForwardPlus.LightUpload"});
-    if (!transfer) {
-        throw std::runtime_error("ARP-FORWARD-PLUS-BEGIN-LIGHT-UPLOAD");
-    }
+    transfer.status().requireSuccess();
     if (directionalBytes != 0u) {
-        const auto copied = transfer->copyBufferToBuffer({
+        const auto copied = transfer.value()->copyBufferToBuffer({
             directionalUploadBuffers_[frameSlot]->id(),
             graph.buffer(outputs.directionalLights).id(),
             0u,
             0u,
             directionalBytes,
         });
-        if (!copied.success) {
-            throw std::runtime_error("ARP-FORWARD-PLUS-DIRECTIONAL-COPY");
-        }
+        copied.status().requireSuccess();
     }
     if (localBytes != 0u) {
-        const auto copied = transfer->copyBufferToBuffer({
+        const auto copied = transfer.value()->copyBufferToBuffer({
             localUploadBuffers_[frameSlot]->id(),
             graph.buffer(outputs.localLights).id(),
             0u,
             0u,
             localBytes,
         });
-        if (!copied.success) {
-            throw std::runtime_error("ARP-FORWARD-PLUS-LOCAL-COPY");
-        }
+        copied.status().requireSuccess();
     }
-    if (!transfer->end().success) {
-        throw std::runtime_error("ARP-FORWARD-PLUS-END-LIGHT-UPLOAD");
-    }
+    transfer.value()->end().status().requireSuccess();
 }
 
 void ForwardPlusFeature::dispatchCull(render_graph::RenderContext& context,
@@ -504,9 +495,7 @@ void ForwardPlusFeature::dispatchCull(render_graph::RenderContext& context,
     }
     const auto cullWritten =
         device_->writeBuffer(*cullConstantsBuffers_[slot], &cullConstants, sizeof(cullConstants));
-    if (!cullWritten.success) {
-        throw std::runtime_error("ARP-FORWARD-PLUS-CULL-CONSTANT-UPLOAD");
-    }
+    cullWritten.requireSuccess();
 
     ForwardPlusShadingConstants shadingConstants;
     shadingConstants.tileCount[0] = tileCountX;
@@ -525,8 +514,9 @@ void ForwardPlusFeature::dispatchCull(render_graph::RenderContext& context,
     }
 
     auto& depthTexture = graph.texture(depth);
+    core::UniquePtr<rhi::GpuTextureView> nextDepthView;
     if (!depthViews_[slot] || frameResources_[slot].depth != depthTexture.id()) {
-        depthViews_[slot] = device_->createTextureView(depthTexture,
+        auto textureCreation0 = device_->createTextureView(depthTexture,
             {
                 "ForwardPlusDepthView",
                 depthTexture.desc().format,
@@ -538,12 +528,11 @@ void ForwardPlusFeature::dispatchCull(render_graph::RenderContext& context,
                 1u,
                 rhi::TextureAspect::Depth,
             });
-        if (!depthViews_[slot]) {
-            throw std::runtime_error("ARP-FORWARD-PLUS-DEPTH-VIEW");
-        }
+        textureCreation0.status().requireSuccess();
+        nextDepthView = std::move(textureCreation0).takeValue();
     }
 
-    auto& resources = frameResources_[slot];
+    auto resources = frameResources_[slot];
     resources.directionalLights = graph.buffer(outputs.directionalLights).id();
     resources.localLights = graph.buffer(outputs.localLights).id();
     resources.opaqueHeaders = graph.buffer(outputs.opaqueHeaders).id();
@@ -553,55 +542,56 @@ void ForwardPlusFeature::dispatchCull(render_graph::RenderContext& context,
     resources.depth = depthTexture.id();
 
     auto& set = *cullSets_[slot];
-    requireSuccess(writeDescriptor(set,
-        0u,
-        rhi::DescriptorType::UniformBuffer,
-        cullConstantsBuffers_[slot]->id(),
-        rhi::DescriptorResourceKind::Buffer));
-    requireSuccess(writeDescriptor(set,
-        1u,
-        rhi::DescriptorType::SampledTexture,
-        depthViews_[slot]->id(),
-        rhi::DescriptorResourceKind::TextureView));
-    requireSuccess(writeDescriptor(set,
-        2u,
-        rhi::DescriptorType::ReadOnlyStorageBuffer,
-        resources.localLights,
-        rhi::DescriptorResourceKind::Buffer));
-    requireSuccess(writeDescriptor(set,
-        3u,
-        rhi::DescriptorType::StorageBuffer,
-        resources.opaqueHeaders,
-        rhi::DescriptorResourceKind::Buffer));
-    requireSuccess(writeDescriptor(set,
-        4u,
-        rhi::DescriptorType::StorageBuffer,
-        resources.opaqueIndices,
-        rhi::DescriptorResourceKind::Buffer));
-    requireSuccess(writeDescriptor(set,
-        5u,
-        rhi::DescriptorType::StorageBuffer,
-        resources.conservativeHeaders,
-        rhi::DescriptorResourceKind::Buffer));
-    requireSuccess(writeDescriptor(set,
-        6u,
-        rhi::DescriptorType::StorageBuffer,
-        resources.conservativeIndices,
-        rhi::DescriptorResourceKind::Buffer));
-    requireSuccess(writeDescriptor(set,
-        7u,
-        rhi::DescriptorType::StorageBuffer,
-        graph.buffer(outputs.overflowTelemetry).id(),
-        rhi::DescriptorResourceKind::Buffer));
+    const auto* depthView = nextDepthView ? nextDepthView.get() : depthViews_[slot].get();
+    const rhi::DescriptorBindingWrite writes[] = {
+        {0u,
+            rhi::DescriptorType::UniformBuffer,
+            cullConstantsBuffers_[slot]->id(),
+            rhi::DescriptorResourceKind::Buffer},
+        {1u,
+            rhi::DescriptorType::SampledTexture,
+            depthView->id(),
+            rhi::DescriptorResourceKind::TextureView},
+        {2u,
+            rhi::DescriptorType::ReadOnlyStorageBuffer,
+            resources.localLights,
+            rhi::DescriptorResourceKind::Buffer},
+        {3u,
+            rhi::DescriptorType::StorageBuffer,
+            resources.opaqueHeaders,
+            rhi::DescriptorResourceKind::Buffer},
+        {4u,
+            rhi::DescriptorType::StorageBuffer,
+            resources.opaqueIndices,
+            rhi::DescriptorResourceKind::Buffer},
+        {5u,
+            rhi::DescriptorType::StorageBuffer,
+            resources.conservativeHeaders,
+            rhi::DescriptorResourceKind::Buffer},
+        {6u,
+            rhi::DescriptorType::StorageBuffer,
+            resources.conservativeIndices,
+            rhi::DescriptorResourceKind::Buffer},
+        {7u,
+            rhi::DescriptorType::StorageBuffer,
+            graph.buffer(outputs.overflowTelemetry).id(),
+            rhi::DescriptorResourceKind::Buffer},
+    };
+    for (const auto& write : writes) {
+        const auto written = set.write(write);
+        if (!written.success)
+            throw core::DiagnosticError(written.diagnostics.c_str());
+    }
+    if (nextDepthView)
+        depthViews_[slot] = std::move(nextDepthView);
+    frameResources_[slot] = resources;
 
     auto pass = context.commands().beginComputePass({"ForwardPlus.Cull"});
-    if (!pass) {
-        throw std::runtime_error("ARP-FORWARD-PLUS-BEGIN-COMPUTE");
-    }
-    if (!pass->setPipeline(*pipeline_).success || !pass->bindDescriptorSet(0u, set).success
-        || !pass->dispatch(tileCountX, tileCountY, 1u).success || !pass->end().success) {
-        throw std::runtime_error("ARP-FORWARD-PLUS-DISPATCH");
-    }
+    pass.status().requireSuccess();
+    pass.value()->setPipeline(*pipeline_).status().requireSuccess();
+    pass.value()->bindDescriptorSet(0u, set).status().requireSuccess();
+    pass.value()->dispatch(tileCountX, tileCountY, 1u).status().requireSuccess();
+    pass.value()->end().status().requireSuccess();
 }
 
 ForwardPlusFeatureResult ForwardPlusFeature::writeShadingDescriptors(
@@ -632,10 +622,10 @@ ForwardPlusFeatureResult ForwardPlusFeature::writeShadingDescriptors(
     const auto shadingWritten = device_->writeBuffer(*shadingConstantsBuffers_[slot],
         &shadingConstants_[slot],
         sizeof(ForwardPlusShadingConstants));
-    if (!shadingWritten.success) {
+    if (!shadingWritten.ok()) {
         return fail(ForwardPlusDiagnosticCode::CapabilityUnavailable,
             "ARP-FORWARD-PLUS-SHADING-CONSTANT-UPLOAD",
-            shadingWritten.diagnostics.c_str());
+            shadingWritten);
     }
     if (std::getenv("ARP_FORWARD_PLUS_FRAME_TRACE") != nullptr) {
         std::cerr << "[forward-plus-frame] shade frame=" << frameIndex << " slot=" << slot
@@ -650,37 +640,34 @@ ForwardPlusFeatureResult ForwardPlusFeature::writeShadingDescriptors(
                   << " local=" << shadingConstants_[slot].localLightCount
                   << " maxPerTile=" << shadingConstants_[slot].maxLocalLightsPerTile << '\n';
     }
-    const ForwardPlusFeatureResult writes[] = {
-        writeDescriptor(descriptorSet,
-            ForwardPlusShadingBindings::kConstants,
+    const rhi::DescriptorBindingWrite writes[] = {
+        {ForwardPlusShadingBindings::kConstants,
             rhi::DescriptorType::UniformBuffer,
             shadingConstantsBuffers_[slot]->id(),
-            rhi::DescriptorResourceKind::Buffer),
-        writeDescriptor(descriptorSet,
-            ForwardPlusShadingBindings::kDirectionalLights,
+            rhi::DescriptorResourceKind::Buffer},
+        {ForwardPlusShadingBindings::kDirectionalLights,
             rhi::DescriptorType::ReadOnlyStorageBuffer,
             resources.directionalLights,
-            rhi::DescriptorResourceKind::Buffer),
-        writeDescriptor(descriptorSet,
-            ForwardPlusShadingBindings::kLocalLights,
+            rhi::DescriptorResourceKind::Buffer},
+        {ForwardPlusShadingBindings::kLocalLights,
             rhi::DescriptorType::ReadOnlyStorageBuffer,
             resources.localLights,
-            rhi::DescriptorResourceKind::Buffer),
-        writeDescriptor(descriptorSet,
-            ForwardPlusShadingBindings::kTileHeaders,
+            rhi::DescriptorResourceKind::Buffer},
+        {ForwardPlusShadingBindings::kTileHeaders,
             rhi::DescriptorType::ReadOnlyStorageBuffer,
             headers,
-            rhi::DescriptorResourceKind::Buffer),
-        writeDescriptor(descriptorSet,
-            ForwardPlusShadingBindings::kTileIndices,
+            rhi::DescriptorResourceKind::Buffer},
+        {ForwardPlusShadingBindings::kTileIndices,
             rhi::DescriptorType::ReadOnlyStorageBuffer,
             indices,
-            rhi::DescriptorResourceKind::Buffer),
+            rhi::DescriptorResourceKind::Buffer},
     };
     for (const auto& write : writes) {
-        if (!write.success) {
-            return write;
-        }
+        const auto written = descriptorSet.write(write);
+        if (!written.success)
+            return fail(ForwardPlusDiagnosticCode::CapabilityUnavailable,
+                "ARP-FORWARD-PLUS-DESCRIPTOR-WRITE",
+                written.diagnostics.c_str());
     }
     return {true, {}};
 }

@@ -3,7 +3,7 @@
 #include "assets/image_decoder.h"
 #include "reflection/reflection.h"
 #include "resource/resource_source_io.h"
-#include "ui/detail/ui_content_fingerprint.h"
+#include "ui/detail/ui_resource_fingerprint.h"
 #include "ui/ui_atlas_metadata_resource.h"
 
 #include <algorithm>
@@ -161,7 +161,7 @@ void registerUiAtlasImageResourceReflection()
 
 void UiAtlasImageResource::appendContentFingerprint(core::StableHash64& hasher) const noexcept
 {
-    detail::UiContentFingerprint hash(hasher);
+    detail::UiResourceFingerprint hash(hasher);
     hash.resource(*this, kUiAtlasImageResourceContract);
     hash.number(data != nullptr);
     if (!data)

@@ -5,7 +5,9 @@
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <memory_resource>
 #include <sstream>
+#include <thread>
 #include <utility>
 
 namespace {
@@ -814,6 +816,172 @@ void pika_visible_runtime_uses_atlas_runtime_service()
     assert(runtimeSource.find("UiDrawCommandKind::GlyphQuad") != std::string::npos);
 }
 
+void prepared_frames_publish_pixels_and_draws_together()
+{
+    using namespace arp::renderer::ui;
+    auto fonts = arp::tests::preparedUiFontFaces("font.ui.body");
+    UnifiedUiAtlasRuntimeBuildDesc desc;
+    desc.baseAtlas.resourceId = "texture/transaction";
+    desc.baseAtlas.extent = {4, 4};
+    desc.baseAtlas.rgba8.resize(4 * 4 * 4, 123);
+    desc.fontFaces = &fonts;
+    desc.maxWidth = 256;
+    desc.maxHeight = 128;
+    desc.dynamicGlyphBudgetPerFrame = 8;
+    auto runtime = UnifiedUiAtlasRuntime::build(std::move(desc));
+    assert(runtime.ok());
+    UnifiedUiAtlasFrameBudget budget{8, 64, 128, 8, 256 * 128 * 4};
+    arp::core::pmr::Vector<UiDrawCommand> commands;
+    UiDrawCommand command;
+    command.kind = UiDrawCommandKind::Text;
+    command.text = "ABC";
+    command.styleId = "text.hud";
+    command.fontToken = "font.ui.body";
+    command.rect = arp::ui::LayoutRect::fromOriginSize(0, 0, 96, 20);
+    command.clipRect = command.rect;
+    commands.push_back(command);
+    UnifiedUiAtlasResolveResult published;
+    const auto original = runtime.atlas().rgba8;
+    const auto* originalPixels = runtime.atlas().rgba8.data();
+    const auto prepared = [&] {
+        const auto& result = runtime.prepareFrame(commands, budget);
+        assert(result.ok() && runtime.hasPreparedFrame());
+        assert(runtime.glyphAtlas().entryCount() == 0);
+        assert(runtime.glyphAtlas().pageCount() == 0);
+        assert(runtime.pendingUploads().empty());
+        assert(runtime.atlas().rgba8 == original);
+        assert(runtime.telemetry().glyphMisses == 0);
+        assert(!published.ok());
+    };
+    {
+        // Candidate storage must use the core resource even when the process
+        // default cannot allocate. Prepare must grow both patches and pixels.
+        struct RestoreDefaultResource {
+            std::pmr::memory_resource* previous =
+                std::pmr::set_default_resource(std::pmr::null_memory_resource());
+
+            ~RestoreDefaultResource() { std::pmr::set_default_resource(previous); }
+        } restore;
+
+        prepared();
+    }
+    runtime.discardPreparedFrame();
+    assert(!runtime.commitPreparedFrame(published) && runtime.atlas().rgba8 == original);
+    prepared();
+    const auto allocations = arp::core::defaultCpuAllocator().stats().allocationCount;
+    assert(runtime.commitPreparedFrame(published));
+    assert(arp::core::defaultCpuAllocator().stats().allocationCount == allocations);
+    assert(published.ok() && published.commands().size() == 3);
+    assert(runtime.glyphAtlas().entryCount() == 3 && runtime.pendingUploads().size() == 3);
+    assert(runtime.telemetry().glyphMisses == 3);
+    assert(runtime.atlas().rgba8 != original && runtime.atlas().rgba8.data() == originalPixels);
+    assert(!runtime.commitPreparedFrame(published));
+    const auto committedPixels = runtime.atlas().rgba8;
+    const auto committedEntries = runtime.glyphAtlas().entries();
+    const auto committedPages = runtime.glyphAtlas().pages();
+
+    // A successful insertion followed by a bad command must not leak pixels,
+    // page cursors, identities, uploads or replace the last good draw packet.
+    commands[0].text = "DEF";
+    commands.push_back(command);
+    commands.back().fontToken = "unknown.font";
+    assert(!runtime.prepareFrame(commands, budget).ok());
+    assert(!runtime.hasPreparedFrame() && !runtime.commitPreparedFrame(published));
+    assert(runtime.atlas().rgba8 == committedPixels && published.commands().size() == 3);
+    assert(runtime.glyphAtlas().entryCount() == 3 && runtime.pendingUploads().size() == 3);
+    assert(runtime.glyphAtlas().pages().front().cursorX == committedPages.front().cursorX);
+    assert(runtime.glyphAtlas().pages().front().cursorY == committedPages.front().cursorY);
+    commands.pop_back();
+
+    // Budgets fail before publication, including after a partially built patch.
+    for (unsigned limit = 0; limit < 5; ++limit) {
+        auto limited = budget;
+        if (limit == 0)
+            limited.maxInputCommands = 0;
+        if (limit == 1)
+            limited.maxResolvedCommands = 1;
+        if (limit == 2)
+            limited.maxTextBytes = 1;
+        if (limit == 3)
+            limited.maxNewGlyphs = 1;
+        if (limit == 4)
+            limited.maxPatchBytes = 1;
+        assert(!runtime.prepareFrame(commands, limited).ok());
+        assert(!runtime.hasPreparedFrame() && runtime.atlas().rgba8 == committedPixels);
+        assert(runtime.glyphAtlas().entryCount() == 3 && runtime.pendingUploads().size() == 3);
+    }
+    assert(runtime.prepareFrame(commands, budget).ok());
+    bool ownerRejected = false;
+    std::thread wrongOwner([&] {
+        try {
+            (void)runtime.prepareFrame(commands, budget);
+        } catch (const std::runtime_error& error) {
+            ownerRejected = std::string_view(error.what()) == "UI-ATLAS-PREPARE-OWNER";
+        }
+        assert(!runtime.commitPreparedFrame(published));
+        runtime.discardPreparedFrame();
+    });
+    wrongOwner.join();
+    assert(ownerRejected && runtime.hasPreparedFrame());
+    assert(runtime.commitPreparedFrame(published));
+    assert(runtime.glyphAtlas().entryCount() == 6);
+    // Undelivered prior patches remain pending until upload acknowledgement.
+    assert(runtime.pendingUploads().size() == 6);
+    assert(runtime.glyphAtlas().entries()[3].entryId == committedEntries.back().entryId + 1);
+    runtime.recordUploadsCompleted(6);
+    assert(runtime.pendingUploads().empty());
+
+    // Cache hits do not copy the atlas. The warmed candidate buffers and output
+    // slots are reused even as the retained atlas grows.
+    assert(runtime.prepareFrame(commands, budget).ok());
+    assert(runtime.commitPreparedFrame(published));
+    const auto warmedAllocations = arp::core::defaultCpuAllocator().stats().allocationCount;
+    for (unsigned frame = 0; frame < 30; ++frame) {
+        assert(runtime.prepareFrame(commands, budget).ok());
+        assert(runtime.commitPreparedFrame(published));
+        assert(runtime.pendingUploads().empty());
+    }
+    assert(arp::core::defaultCpuAllocator().stats().allocationCount == warmedAllocations);
+    assert(runtime.atlas().rgba8.data() == originalPixels);
+
+    assert(runtime.prepareFrame(commands, budget).ok());
+    runtime.recordUploadsCompleted(0);
+    assert(!runtime.hasPreparedFrame());
+    assert(runtime.prepareFrame(commands, budget).ok());
+    assert(runtime.resolve(commands).ok());
+    assert(!runtime.hasPreparedFrame());
+    assert(runtime.prepareFrame(commands, budget).ok());
+    auto moved = std::move(runtime);
+    assert(!runtime.hasPreparedFrame() && !moved.hasPreparedFrame());
+    assert(!moved.commitPreparedFrame(published));
+    assert(moved.prepareFrame(commands, budget).ok() && moved.commitPreparedFrame(published));
+
+    // The candidate owns non-text resource identities after the producer's
+    // command storage is destroyed, just as it owns expanded glyph commands.
+    commands[0].kind = UiDrawCommandKind::Image;
+    commands[0].textureResourceId = "texture/long-owned-candidate-resource-identity";
+    assert(moved.prepareFrame(commands, budget).ok());
+    commands.clear();
+    assert(moved.commitPreparedFrame(published));
+    assert(published.commands().size() == 1);
+    assert(published.commands()[0].textureResourceId
+        == "texture/long-owned-candidate-resource-identity");
+
+    // Malformed seed placement must fail before an out-of-bounds patch can
+    // reach the no-fail commit path.
+    auto badPlan = moved.makeRecoveryPlan();
+    arp::core::pmr::Vector<GlyphAtlasPage> badPages{{0, 512, 512, 300, 0, 0}};
+    badPlan.seedEntries = nullptr;
+    badPlan.seedPages = &badPages;
+    auto malformed = UnifiedUiAtlasRuntime::build(std::move(badPlan));
+    assert(malformed.ok());
+    command.text = "Z";
+    commands.push_back(command);
+    assert(!malformed.prepareFrame(commands, budget).ok());
+    assert(malformed.prepareFrame(commands, budget).diagnostics() == "UI-ATLAS-FRAME-PATCH-BOUNDS");
+    assert(!malformed.hasPreparedFrame() && malformed.glyphAtlas().entryCount() == 0);
+}
+
 } // namespace
 
 int main()
@@ -834,5 +1002,6 @@ int main()
     glyph_generation_and_atlas_rect_preserved_across_runtime_rebuild();
     telemetry_tracks_hits_misses_unsupported_script_and_upload_completion();
     pika_visible_runtime_uses_atlas_runtime_service();
+    prepared_frames_publish_pixels_and_draws_together();
     return 0;
 }

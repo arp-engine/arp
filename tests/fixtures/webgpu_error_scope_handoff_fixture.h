@@ -3,30 +3,8 @@
 #include "webgpu_async_wait_fixture.h"
 #if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)                                             \
     && defined(WGPU_POP_ERROR_SCOPE_CALLBACK_INFO_INIT)
-EM_ASYNC_JS(int,
-    arpWebGpuFixtureObserveScopes,
-    (std::uintptr_t handle, std::uint32_t count, std::uint32_t expectValidation),
-    {
-        // clang-format off
-        const device = WebGPU.getJsObject(handle);
-        const errors =
-            await Promise.all(Array.from({length: count}, () => device.popErrorScope()));
-        const rejected = errors.filter(Boolean);
-        if (expectValidation) {
-            if (rejected.length === 1 && rejected[0] instanceof GPUValidationError) {
-                Module.print('RHI-WEBGPU-FIXTURE-EXPECTED-VALIDATION ' + rejected[0].message);
-                return 1;
-            }
-            return 0;
-        }
-        if (rejected.length) {
-            Module.printErr(
-                'RHI-WEBGPU-FIXTURE-NATIVE-SCOPE ' + rejected.map(e => e.message).join('; '));
-            return 0;
-        }
-        return 1;
-        // clang-format on
-    });
+extern "C" int arpWebGpuFixtureObserveScopes(
+    std::uintptr_t handle, std::uint32_t count, std::uint32_t expectValidation);
 #endif
 namespace arp::test {
 // Actual native promises are retained; scopes still execute on the real device.

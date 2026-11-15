@@ -15,6 +15,12 @@ public:
 
     static constexpr Decision lowering(Backend backend, std::uint32_t version = 1u) noexcept
     {
+        if (backend == Backend::WebGPU) {
+            Decision unavailable{};
+            unavailable.diagnostic = "RHI-WEBGPU-BINDLESS-UNSUPPORTED";
+            return unavailable;
+        }
+
         if (version != 1u && version != 2u)
             return {false, false, false, Evidence::None, "RHI-BINDLESS-MEMBER-MEMORY-VERSION"};
         switch (backend) {
@@ -24,14 +30,14 @@ public:
             return {true, false, false, Evidence::NativeBinaryIdentity, nullptr};
         case Backend::Metal:
             return {true, false, false, Evidence::ValidatedTargetMembers, nullptr};
-        case Backend::WebGPU:
-            return {true, false, false, Evidence::ValidatedTargetMembers, nullptr};
         case Backend::WebGL:
             return {false,
                 false,
                 false,
                 Evidence::None,
                 "RHI-WEBGL1-BINDLESS-MEMBER-MEMORY-UNSUPPORTED"};
+        case Backend::WebGPU:
+            break;
         }
         return {};
     }

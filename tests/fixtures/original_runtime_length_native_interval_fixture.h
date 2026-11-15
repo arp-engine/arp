@@ -3,7 +3,10 @@
 #include "original_finite_descriptor_write_fixture.h"
 #include "original_runtime_length_native_pipeline_fixture.h"
 #include "original_whole_descriptor_write_fixture.h"
+#include "rhi/backends/webgpu/webgpu_descriptor_dynamic_offset_validation.h"
 #include "rhi/backends/webgpu/webgpu_original_runtime_length_interval_lowering.h"
+#include "rhi/frontend/descriptor/descriptor_buffer_write_validation.h"
+#include "rhi/frontend/pipeline/pipeline_creation_authority.h"
 
 namespace arp::test {
 // Actual native observations using existing original owners. This fixture never
@@ -46,7 +49,7 @@ class OriginalRuntimeLengthNativeIntervalFixture final {
         core::UniquePtr<rhi::GpuBuffer> object;
         {
             core::CpuMemoryQuotaScope scope(c.quotas[2]);
-            object = c.device->createBuffer(desc);
+            object = c.device->createBuffer(desc).takeValue();
         }
         assert(object);
         assert(!c.device->validateOriginalResourceRegistration(*object));
@@ -66,8 +69,8 @@ class OriginalRuntimeLengthNativeIntervalFixture final {
         std::uint32_t alignment,
         Factory&& create)
     {
-        Contract::IntervalDiagnosticObservation observation;
-        const auto check = [&](Contract::IntervalDiagnosticRequest request,
+        rhi::OriginalDescriptorBufferIntervalObservation observation;
+        const auto check = [&](rhi::OriginalDescriptorBufferIntervalRequest request,
                                const auto& owner,
                                const auto& lease,
                                std::uint32_t set,
@@ -141,7 +144,7 @@ class OriginalRuntimeLengthNativeIntervalFixture final {
         auto lifetime = core::makeShared<core::CpuMemoryQuota>(cpuBytes),
              registry = core::makeShared<core::CpuMemoryQuota>(cpuBytes);
         auto foreignLeaseQuota = core::makeShared<core::CpuMemoryQuota>(cpuBytes);
-        assert(!foreign->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, cpuBytes}, lifetime));
+        assert(foreign->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, cpuBytes}, lifetime).ok());
         rhi::OriginalResourceRegistrationBudget budget;
         budget.contractVersion = 5u;
         budget.prototypeOptIn = true;
@@ -149,14 +152,14 @@ class OriginalRuntimeLengthNativeIntervalFixture final {
         budget.maxRetainedOwners = rhi::OriginalResourceRegistrationContract::fixedOwnerCount
             + rhi::OriginalResourceRegistrationContract::perResourceOwnerCount;
         budget.maxCpuMetadataBytes = cpuBytes;
-        assert(!foreign->prepareOriginalResourceRegistration(budget, registry));
+        assert(foreign->prepareOriginalResourceRegistration(budget, registry).ok());
         rhi::BufferDesc foreignDesc;
         foreignDesc.sizeBytes = source->layout().sizeBytes;
         foreignDesc.usage = rhi::ResourceUsage::StorageBuffer;
         core::UniquePtr<rhi::GpuBuffer> object;
         {
             core::CpuMemoryQuotaScope scope(foreignLeaseQuota);
-            object = foreign->createBuffer(foreignDesc);
+            object = foreign->createBuffer(foreignDesc).takeValue();
         }
         assert(object);
         const char* diagnostic = nullptr;
@@ -183,20 +186,6 @@ class OriginalRuntimeLengthNativeIntervalFixture final {
                     return check({1u, true}, pipeline, source, 0u, 0u, range, alignment);
                 }));
         });
-        EM_ASM({
-            // clang-format off
-                Module.arpIntervalPhysical = Module.preinitializedWebGPUDevice;
-                Module.preinitializedWebGPUDevice = {};
-            // clang-format on
-        });
-        assert(check({1u, true}, pipeline, source, 0u, 0u, range, 0u));
-        EM_ASM({
-            // clang-format off
-                Module.preinitializedWebGPUDevice = Module.arpIntervalPhysical;
-                delete Module.arpIntervalPhysical;
-            // clang-format on
-        });
-        assert(!check({1u, true}, pipeline, source, 0u, 0u, range, 0u));
         assert(pipeline->originalDescriptorBufferBindingDiagnostic(
             {2u, true}, rhi::DescriptorType::StorageBuffer, 16u, 0u));
         assert(rhi::DescriptorBufferBindingRangeContract::writeDiagnostic(range, true));
@@ -266,9 +255,9 @@ class OriginalRuntimeLengthNativeIntervalFixture final {
                     !rhi_webgpu::createWebGpuNativeDescriptorGroupPayload(declaration, bindings));
                 bindings[i].write.bufferBindingRange = {};
             }
-            rhi_webgpu::WebGpuNativeDescriptorGroupPayload group;
-            group.bindings = bindings;
-            group.bindings[0].write.bufferBindingRange = range;
+            auto malformed = bindings;
+            malformed[0].write.bufferBindingRange = range;
+            rhi_webgpu::WebGpuNativeDescriptorGroupPayload group(std::move(malformed));
             assert(core::StringView(
                        rhi_webgpu::WebGpuDescriptorDynamicOffsetValidation::validateBinding(
                            group, 0u, alignment, {}))
@@ -363,13 +352,13 @@ class OriginalRuntimeLengthNativeIntervalFixture final {
         core::UniquePtr<rhi::GpuTextureView> view;
         {
             core::CpuMemoryQuotaScope scope(c.quotas[2]);
-            texture = c.device->createTexture(desc);
+            texture = c.device->createTexture(desc).takeValue();
             assert(texture);
             rhi::TextureViewDesc fields;
             fields.format = desc.format;
             fields.usage = desc.usage;
             fields.aspect = rhi::TextureAspect::Color;
-            view = c.device->createTextureView(*texture, fields);
+            view = c.device->createTextureView(*texture, fields).takeValue();
             assert(view);
         }
         assert(!c.device->validateOriginalResourceRegistration(*texture)
@@ -491,8 +480,8 @@ class OriginalRuntimeLengthNativeIntervalFixture final {
                 const std::uint32_t zero = 0u;
                 const auto pixels = record(payload->group,
                     shared.group,
-                    payload->dynamicOffsetCount,
-                    payload->dynamicOffsetCount ? &zero : nullptr,
+                    payload->dynamicCount(),
+                    payload->dynamicCount() ? &zero : nullptr,
                     expected);
                 std::printf(
                     "BINDLESS_RHI_ORIGINAL_WHOLE_WRITE_GRAPHICS_VALUES extent%llu pixels%u,%u,%u,%u expected%llu,%llu,%llu,%llu exact-committed-group pixels4 zero-dynamics real-completion-map\n",
@@ -511,7 +500,7 @@ class OriginalRuntimeLengthNativeIntervalFixture final {
                 const auto dynamic = i % 2u ? alignment : 0u;
                 const rhi::DescriptorBufferBindingRange shared{2u, alignment, sizes[i]},
                     fragment{2u, 2u * alignment, 4u * (i + 1u)};
-                Contract::IntervalDiagnosticObservation sharedFacts, fragmentFacts;
+                rhi::OriginalDescriptorBufferIntervalObservation sharedFacts, fragmentFacts;
                 assert(!c.device->diagnoseOriginalRuntimeLengthInterval(
                     {1u, true}, pipeline, input, 0u, 0u, shared, dynamic, sharedFacts));
                 assert(!c.device->diagnoseOriginalRuntimeLengthInterval(
@@ -521,7 +510,7 @@ class OriginalRuntimeLengthNativeIntervalFixture final {
                             rhi::ShaderStage::Vertex | rhi::ShaderStage::Fragment)
                     && fragmentFacts.stageMask
                         == static_cast<std::uint32_t>(rhi::ShaderStage::Fragment));
-                Contract::IntervalDiagnosticObservation rejected;
+                rhi::OriginalDescriptorBufferIntervalObservation rejected;
                 rejected.runtimeLength = 99u;
                 assert(c.device->diagnoseOriginalRuntimeLengthInterval(
                            {1u, true}, pipeline, input, 0u, 1u, fragment, alignment, rejected)
@@ -661,7 +650,7 @@ class OriginalRuntimeLengthNativeIntervalFixture final {
             && download->ownerDevice == device);
         assert(source->sizeBytes == input->layout().sizeBytes
             && destination->sizeBytes == outputBytes && download->sizeBytes == outputBytes);
-        Contract::IntervalDiagnosticObservation outputFacts;
+        rhi::OriginalDescriptorBufferIntervalObservation outputFacts;
         assert(!c.device->diagnoseOriginalRuntimeProfileBufferInterval(
                    {1u, true}, pipeline, output, 0u, 1u, {2u, 0u, outputBytes}, 0u, outputFacts)
             && outputFacts.minimumBindingBytes && outputFacts.binding == 1u);
@@ -715,8 +704,8 @@ class OriginalRuntimeLengthNativeIntervalFixture final {
             const std::uint32_t zero = 0u;
             const auto values = record(payload->group,
                 facts.group,
-                payload->dynamicOffsetCount,
-                payload->dynamicOffsetCount ? &zero : nullptr);
+                payload->dynamicCount(),
+                payload->dynamicCount() ? &zero : nullptr);
             assert(expected <= UINT32_MAX && values[0] == expected);
             if (!byteAddress)
                 assert(values[1] == facts.runtimeArrayStrideBytes);
@@ -732,7 +721,7 @@ class OriginalRuntimeLengthNativeIntervalFixture final {
         for (std::size_t i = 0u; i < sizes.size(); ++i) {
             const auto dynamic = i % 2u ? alignment : 0u;
             const rhi::DescriptorBufferBindingRange range{2u, alignment, sizes[i]};
-            Contract::IntervalDiagnosticObservation observation;
+            rhi::OriginalDescriptorBufferIntervalObservation observation;
             assert(!c.device->diagnoseOriginalRuntimeLengthInterval(
                 {1u, true}, pipeline, input, 0u, 0u, range, dynamic, observation));
             assert(observation.group == 0u && observation.binding == 0u
@@ -865,7 +854,7 @@ class OriginalRuntimeLengthNativeIntervalFixture final {
         assert(input);
         auto layout = rhi::buildPipelineLayoutDescFromShaderReflection(input->package().reflection);
         layout.descriptorLayouts[0].bindings[0].dynamicOffset = true;
-        auto c = [&] {
+        const auto prepareContext = [&] {
             if constexpr (Graphics) {
                 auto state = WebGpuOrdinaryPipelineFixture::graphicsState();
                 state.vertexShader = input->package().entrypoints[0];
@@ -885,7 +874,8 @@ class OriginalRuntimeLengthNativeIntervalFixture final {
             } else
                 return OriginalAcceptedComputePipelineFactoryFixture::prepareContext(
                     create, input, layout, 4u, 2u, 7u);
-        }();
+        };
+        auto c = prepareContext();
         EM_ASM(
             {
                 // clang-format off
@@ -897,7 +887,8 @@ class OriginalRuntimeLengthNativeIntervalFixture final {
         artifact.reset();
         c->ready();
         const char* id = nullptr;
-        auto pipeline = rhi::OriginalRegisteredPipeline::shareAcceptedOriginal(c->publish(), id);
+        auto pipeline =
+            rhi::OriginalRegisteredPipeline::shareAcceptedOriginal(c->publish()).takeValue();
         assert(pipeline && !id);
         const auto limits = rhi_webgpu::webGpuNativeDeviceLimits();
         const auto alignment = limits.storageBufferOffsetAlignment;
@@ -925,7 +916,7 @@ class OriginalRuntimeLengthNativeIntervalFixture final {
         verifyJoin(*c, pipeline, source, wrong, quotas[0], alignment, create);
         const auto artifactLimit = artifactQuota->limitBytes();
         artifactQuota->setLimitBytes(artifactLimit - 1u);
-        Contract::IntervalDiagnosticObservation quotaFailure;
+        rhi::OriginalDescriptorBufferIntervalObservation quotaFailure;
         quotaFailure.runtimeLength = 99u;
         assert(c->device->diagnoseOriginalRuntimeLengthInterval(
                    {1u, true}, pipeline, source, 0u, 0u, {2u, alignment, 16u}, 0u, quotaFailure)
@@ -952,7 +943,8 @@ class OriginalRuntimeLengthNativeIntervalFixture final {
                             create, input, layout, 2u, 2u, dependencyLossCandidate ? 7u : 5u);
                     terminal->context->ready();
                     terminal->pipeline = rhi::OriginalRegisteredPipeline::shareAcceptedOriginal(
-                        terminal->context->publish(), id);
+                        terminal->context->publish())
+                                             .takeValue();
                     assert(terminal->pipeline);
                     terminal->quota = core::makeShared<core::CpuMemoryQuota>(cpuBytes);
                     terminal->outputQuota = terminal->quota;
@@ -1072,7 +1064,7 @@ class OriginalRuntimeLengthNativeIntervalFixture final {
                 std::puts(
                     "BINDLESS_RHI_DESCRIPTOR_STATE_TERMINAL_OK retained-state2-plan caller-drop write-seal retirement device-destruction prepared-journal-empty quotas-reclaimed");
                 loss_ = prepareTerminal(true);
-                Contract::IntervalDiagnosticObservation observed;
+                rhi::OriginalDescriptorBufferIntervalObservation observed;
                 assert(!loss_->context->device->diagnoseOriginalRuntimeLengthInterval({1u, true},
                     loss_->pipeline,
                     loss_->buffer,
@@ -1085,8 +1077,82 @@ class OriginalRuntimeLengthNativeIntervalFixture final {
                     !loss_->finite->retainedTypedState.transaction->applyOriginalPrototypePlan());
             }
         }
+        // DeviceAvailability/1 is terminal within one device generation.
+        // Use independent original owners so identity loss cannot invalidate the
+        // numeric/retirement cases above or resurrect their cached plans.
+        {
+            auto terminal = prepareContext();
+            terminal->ready();
+            auto terminalPipeline =
+                rhi::OriginalRegisteredPipeline::shareAcceptedOriginal(terminal->publish())
+                    .takeValue();
+            assert(terminalPipeline && !id);
+            auto terminalQuota = core::makeShared<core::CpuMemoryQuota>(cpuBytes);
+            auto terminalBuffer = buffer(*terminal,
+                extent,
+                rhi::ResourceUsage::StorageBuffer,
+                rhi::MemoryUsage::GpuOnly,
+                terminalQuota);
+            rhi::OriginalDescriptorBufferIntervalObservation result;
+            const auto diagnose = [&] {
+                return terminal->device->diagnoseOriginalRuntimeLengthInterval({1u, true},
+                    terminalPipeline,
+                    terminalBuffer,
+                    0u,
+                    0u,
+                    {2u, alignment, 16u},
+                    0u,
+                    result);
+            };
+            assert(!diagnose());
+            const auto active = terminal->device->availability();
+            assert(active.active());
+            EM_ASM({
+                // clang-format off
+                    Module.arpIntervalPhysical = Module.preinitializedWebGPUDevice;
+                    Module.preinitializedWebGPUDevice = {};
+                // clang-format on
+            });
+            assert(core::StringView(diagnose()) == "RHI-DEVICE-LOST" && !result.range.sizeBytes
+                && !result.runtimeLength);
+            EM_ASM({
+                // clang-format off
+                    Module.preinitializedWebGPUDevice = Module.arpIntervalPhysical;
+                    delete Module.arpIntervalPhysical;
+                // clang-format on
+            });
+            const auto lost = terminal->device->availability();
+            assert(lost.state == rhi::DeviceAvailabilityState::Lost
+                && lost.generation == active.generation);
+            assert(core::StringView(diagnose()) == "RHI-DEVICE-LOST" && !result.range.sizeBytes
+                && !result.runtimeLength);
+            auto entry = WGPU_BIND_GROUP_ENTRY_INIT;
+            entry.offset = 99u;
+            entry.size = 99u;
+            std::uint32_t group = 99u, displacement = 99u;
+            assert(core::StringView(Lowering::lower({1u, true},
+                       *terminal->device,
+                       terminalPipeline,
+                       terminalBuffer,
+                       0u,
+                       0u,
+                       {2u, alignment, 16u},
+                       0u,
+                       entry,
+                       group,
+                       displacement))
+                    == "RHI-DEVICE-LOST"
+                && !entry.buffer && !entry.offset && !entry.size && !group && !displacement);
+            terminalPipeline.reset();
+            terminalBuffer.reset();
+            terminal->retire();
+            terminal.reset();
+            assert(!terminalQuota->liveBytes());
+        }
+        std::puts(
+            "BINDLESS_RHI_RUNTIME_INTERVAL_IDENTITY_TERMINAL_OK same-generation lost-after-native-restore isolated-owners quotas-zero");
         input.reset();
-        Contract::IntervalDiagnosticObservation observed;
+        rhi::OriginalDescriptorBufferIntervalObservation observed;
         assert(!c->device->diagnoseOriginalRuntimeLengthInterval(
             {1u, true}, pipeline, source, 0u, 0u, {2u, alignment, 16u}, alignment, observed));
         c->device->retireOriginalDeviceLifetime();
@@ -1184,7 +1250,7 @@ public:
 #if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)                                             \
     && defined(WGPU_POP_ERROR_SCOPE_CALLBACK_INFO_INIT)
         assert(loss_ && rhi_webgpu::webGpuNativeDeviceLost());
-        Contract::IntervalDiagnosticObservation observed;
+        rhi::OriginalDescriptorBufferIntervalObservation observed;
         observed.range = {99u, 99u};
         observed.runtimeLength = 99u;
         assert(loss_->context->device->diagnoseOriginalRuntimeLengthInterval(

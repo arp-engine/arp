@@ -1,6 +1,6 @@
 #pragma once
-#include "rhi/frontend/bindless_storage_image_domain.h"
-#include "rhi/gpu_bindless.h"
+#include "rhi/frontend/model/bindless_storage_image_domain.h"
+#include "rhi/frontend/model/bindless_types.h"
 
 namespace arp::rhi::semantics {
 // Target declaration mappings only. Device format queries, public command
@@ -18,6 +18,12 @@ public:
     static constexpr Decision lowering(
         Backend backend, TextureFormat format, std::uint32_t version) noexcept
     {
+        if (backend == Backend::WebGPU) {
+            Decision unavailable{};
+            unavailable.diagnostic = "RHI-WEBGPU-BINDLESS-UNSUPPORTED";
+            return unavailable;
+        }
+
         if (!BindlessStorageImageDomain::declaration(format, version).floatLanes)
             return {nullptr, false, false, "RHI-BINDLESS-STORAGE-IMAGE-DECLARATION-DOMAIN"};
         switch (backend) {
@@ -32,9 +38,9 @@ public:
                 true,
                 false,
                 nullptr};
-        case Backend::WebGPU:
-            return {"WGSL texture_storage_2d", true, false, nullptr};
         case Backend::WebGL:
+            break;
+        case Backend::WebGPU:
             break;
         }
         return {};

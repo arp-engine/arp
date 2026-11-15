@@ -1,6 +1,6 @@
 #include "core/memory/cpu_allocator.h"
 #include "rhi/backends/metal/metal_native_resources.h"
-#include "rhi/frontend/buffer_placement.h"
+#include "rhi/frontend/memory/buffer_placement.h"
 
 namespace arp::rhi_metal {
 std::uint64_t observeMetalRhiOriginalContentAllocation(const MetalRhiNativeResourcePayload&,
@@ -121,15 +121,25 @@ MetalRhiNativeStorageMode metalRhiNativeStorageMode(MetalRhiMemoryPolicy policy)
     return MetalRhiNativeStorageMode::Private;
 }
 
-std::shared_ptr<MetalRhiNativeBufferPayload> createMetalRhiNativeBufferPayload(
+rhi::Result<std::shared_ptr<MetalRhiNativeBufferPayload>> createMetalRhiNativeBufferPayload(
     const rhi::BufferDesc& desc, MetalRhiMemoryPolicy policy)
 {
+    using Output = rhi::Result<std::shared_ptr<MetalRhiNativeBufferPayload>>;
     if (const auto* id =
             rhi::HostVisibleDeviceLocalBufferContract::validate(desc, rhi::Backend::Metal, false)) {
-        rhi::RhiErrorHandler::get().report(rhi::RhiSeverity::Error, id);
-        return {};
+        return Output::failure(id);
     }
-    return makeDiagnosticPayload<MetalRhiNativeBufferPayload>(metalRhiNativeStorageMode(policy));
+    switch (policy) {
+    case MetalRhiMemoryPolicy::PrivateStorage:
+    case MetalRhiMemoryPolicy::SharedUpload:
+    case MetalRhiMemoryPolicy::ManagedReadback:
+    case MetalRhiMemoryPolicy::MemorylessTransient:
+        break;
+    default:
+        return Output::failure("RHI-METAL-TRACKED-BUFFER-STORAGE-POLICY");
+    }
+    return Output::success(
+        makeDiagnosticPayload<MetalRhiNativeBufferPayload>(metalRhiNativeStorageMode(policy)));
 }
 
 std::shared_ptr<MetalRhiNativeTexturePayload> createMetalRhiNativeTexturePayload(
@@ -185,15 +195,13 @@ std::shared_ptr<MetalRhiNativeHeapPayload> createMetalRhiNativeHeap(
     return payload;
 }
 
-bool writeMetalRhiNativeBuffer(const std::shared_ptr<MetalRhiNativeBufferPayload>&,
+rhi::Status writeMetalRhiNativeBuffer(const std::shared_ptr<MetalRhiNativeBufferPayload>&,
     const void*,
     std::uint64_t,
     std::uint64_t,
-    std::uint64_t,
-    std::pmr::string& diagnostics)
+    std::uint64_t)
 {
-    diagnostics = "RHI-METAL-BUFFER-WRITE-NATIVE-RUNTIME-UNAVAILABLE";
-    return false;
+    return rhi::Status::failure("RHI-METAL-BUFFER-WRITE-NATIVE-RUNTIME-UNAVAILABLE");
 }
 
 bool readMetalRhiNativeBuffer(const std::shared_ptr<MetalRhiNativeBufferPayload>&,

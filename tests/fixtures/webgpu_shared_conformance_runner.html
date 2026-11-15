@@ -5,11 +5,254 @@
 <script>
 if (new URLSearchParams(location.search).get('captureGate') === '1')
   window.__arpRenderFeatureLabKeepCanvasAlive = true;
-var Module={sharedMessages:[],print(message){Module.sharedMessages.push(String(message));},
-  printErr(message){console.error(message);},onAbort(message){
+var Module={sharedMessages:[],sharedErrors:[],print(message){Module.sharedMessages.push(String(message));},
+  printErr(message){Module.sharedErrors.push(String(message));console.error(message);},onAbort(message){
     fetch('/result',{method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({success:false,diagnostic:String(message),messages:Module.sharedMessages})});
+      body:JSON.stringify({success:false,diagnostic:String(message),messages:Module.sharedMessages,
+        errors:Module.sharedErrors,nativeErrors:Module.webGpuUncapturedErrors||[],
+        shaderTrace:Module.sharedShaderTrace||null,
+        canvasObservation:Module.sharedCanvasObservation||null})});
   }};
+// External test observation of the exact canvas used by the submitted command.
+// The application still submits only its own production/profile commands. The
+// observer's separate copy/map never grants RHI execution or completion authority.
+window.arpInstallCanvasObservation = function(maxFrames, maxReadbackBytes) {
+  const device=Module.preinitializedWebGPUDevice;
+  const views=new WeakMap(),canvases=new WeakSet(),commands=new WeakMap();
+  const layouts=new WeakMap(),groups=new WeakMap(),pipelineLayouts=new WeakMap();
+  const getTexture=GPUCanvasContext.prototype.getCurrentTexture;
+  const createView=GPUTexture.prototype.createView;
+  const createLayout=device.createBindGroupLayout,createGroup=device.createBindGroup;
+  const createPipelineLayout=device.createPipelineLayout;
+  const createRenderPipeline=device.createRenderPipeline,createComputePipeline=device.createComputePipeline;
+  const createEncoder=device.createCommandEncoder,submit=device.queue.submit;
+  const result=Module.sharedCanvasObservation={contractVersion:1,
+    source:'ExternalTestCanvasCopy/1',sealedNativeReceipt:false,frames:[],
+    testMismatchRejected:0,testAdmissionRejected:0,testStoreOpRejected:0,testOracleRejected:0};
+  let armed=null,pending=null,liveBytes=0,observed=0;
+  GPUTexture.prototype.createView=function(desc) {
+    const view=createView.call(this,desc);views.set(view,this);return view;
+  };
+  GPUCanvasContext.prototype.getCurrentTexture=function() {
+    const texture=getTexture.call(this);
+    if(this.canvas===document.getElementById('canvas'))canvases.add(texture);
+    return texture;
+  };
+  device.createBindGroupLayout=function(desc) {
+    const layout=createLayout.call(this,desc);
+    layouts.set(layout,desc.entries.map(e=>({binding:e.binding,
+      sampled:!!e.texture,write:!!e.storageTexture
+        && ['write-only','read-write'].includes(e.storageTexture.access||'write-only')})));
+    return layout;
+  };
+  device.createPipelineLayout=function(desc) {
+    const layout=createPipelineLayout.call(this,desc);
+    pipelineLayouts.set(layout,desc.bindGroupLayouts.slice());return layout;
+  };
+  function observePipelineLayouts(pipeline,desc) {
+    const declared=pipelineLayouts.get(desc.layout);
+    if(!declared)return pipeline;
+    const getLayout=pipeline.getBindGroupLayout;
+    pipeline.getBindGroupLayout=function(index) {
+      const layout=getLayout.call(this,index),rules=layouts.get(declared[index]);
+      if(!rules)throw Error('CANVAS-OBSERVER-PIPELINE-LAYOUT-CONTRACT');
+      layouts.set(layout,rules);return layout;
+    };
+    return pipeline;
+  }
+  device.createRenderPipeline=function(desc) {
+    return observePipelineLayouts(createRenderPipeline.call(this,desc),desc);
+  };
+  device.createComputePipeline=function(desc) {
+    return observePipelineLayouts(createComputePipeline.call(this,desc),desc);
+  };
+  device.createBindGroup=function(desc) {
+    const group=createGroup.call(this,desc),resources=[];
+    for(const rule of layouts.get(desc.layout)||[]) {
+      const entry=desc.entries.find(e=>e.binding===rule.binding);
+      if(entry && views.has(entry.resource))
+        resources.push({...rule,texture:views.get(entry.resource)});
+    }
+    groups.set(group,resources);return group;
+  };
+  device.createCommandEncoder=function(desc) {
+    const encoder=createEncoder.call(this,desc);
+    const begin=encoder.beginRenderPass,beginCompute=encoder.beginComputePass,finish=encoder.finish;
+    const written=new Set(),sampled=new Set();
+    let canvas=null,color1=null,storeOp=null;
+    encoder.beginComputePass=function(desc) {
+      const pass=beginCompute.call(this,desc),bind=pass.setBindGroup,dispatch=pass.dispatchWorkgroups;
+      const bound=new Map();
+      pass.setBindGroup=function(index,group) {
+        bound.set(index,group);return bind.apply(this,arguments);
+      };
+      pass.dispatchWorkgroups=function() {
+        if(armed && armed.storage)for(const group of bound.values())
+          for(const resource of groups.get(group)||[])if(resource.write)written.add(resource.texture);
+        return dispatch.apply(this,arguments);
+      };
+      return pass;
+    };
+    encoder.beginRenderPass=function(desc) {
+      const candidates=desc.colorAttachments.filter(a=>a && canvases.has(views.get(a.view)));
+      const observing=armed && candidates.length;
+      if(observing) {
+        if(candidates.length!==1 || canvas)throw Error('CANVAS-OBSERVER-ATTACHMENT');
+        canvas=views.get(candidates[0].view);storeOp=candidates[0].storeOp;
+        if(armed.color1) {
+          const second=desc.colorAttachments[1];
+          if(desc.colorAttachments.length!==2 || candidates[0]!==desc.colorAttachments[0]
+             || !second || second.storeOp!=='store' || !views.has(second.view))
+            throw Error('CANVAS-OBSERVER-MRT-CONTRACT');
+          color1=views.get(second.view);
+        }
+      }
+      const pass=begin.call(this,desc);
+      if(observing && armed.storage) {
+        const bind=pass.setBindGroup,draw=pass.draw,indexed=pass.drawIndexed,bound=new Map();
+        pass.setBindGroup=function(index,group) {
+          bound.set(index,group);return bind.apply(this,arguments);
+        };
+        function recordSamples() {
+          for(const group of bound.values())for(const resource of groups.get(group)||[])
+            if(resource.sampled)sampled.add(resource.texture);
+        }
+        pass.draw=function(){recordSamples();return draw.apply(this,arguments);};
+        pass.drawIndexed=function(){recordSamples();return indexed.apply(this,arguments);};
+      }
+      return pass;
+    };
+    encoder.finish=function(desc) {
+      const command=finish.call(this,desc);
+      if(canvas)commands.set(command,{texture:canvas,color1,storeOp,written,sampled});
+      return command;
+    };
+    return encoder;
+  };
+  window.arpArmCanvasObservation=function(expected) {
+    if(armed || pending || observed>=maxFrames)throw Error('CANVAS-OBSERVER-FRAME-BUDGET');
+    // WebGPU copyTextureToBuffer requires bytesPerRow to be a multiple of 256.
+    const pitch=bytes=>Math.ceil(expected.width*bytes/256)*256;
+    const bytes=(pitch(4)+(expected.color1?pitch(4):0)+(expected.storage?pitch(8):0))*expected.height;
+    if(!expected.width || !expected.height || expected.rgba.length!==4
+       || bytes>maxReadbackBytes-liveBytes) {
+      ++result.testAdmissionRejected;return false;
+    }
+    armed={...expected,pitch};return true;
+  };
+  device.queue.submit=function(buffers) {
+    const targets=buffers.filter(command=>commands.has(command));
+    const accepted=submit.call(this,buffers);
+    if(!armed || !targets.length)return accepted;
+    if(targets.length!==1)throw Error('CANVAS-OBSERVER-SUBMISSION');
+    const expected=armed,output=commands.get(targets[0]);armed=null;
+    commands.delete(targets[0]);++observed;
+    if(expected.expectStoreOpMismatch) {
+      // Discard is legal production behavior; only the test expectation fails.
+      // Never read pixels whose native storeOp discarded their contents.
+      if(output.storeOp!=='discard')throw Error('CANVAS-OBSERVER-EXPECTED-DISCARD');
+      ++result.testStoreOpRejected;pending=Promise.resolve('');return accepted;
+    }
+    if(output.storeOp!=='store')throw Error('CANVAS-OBSERVER-STORE-OP');
+    const outputs=[{role:'canvas',texture:output.texture,rgba:expected.rgba,
+      rejectRgba:expected.rejectRgba,bytes:4}];
+    if(expected.color1)outputs.push({role:'color1',texture:output.color1,
+      rgba:expected.color1,bytes:4,
+      rejectRgba:expected.rejectOutputs?[expected.color1[0]^255,...expected.color1.slice(1)]:null});
+    if(expected.storage) {
+      if(output.written.size!==1 || output.sampled.size!==1)
+        throw Error('CANVAS-OBSERVER-STORAGE-BINDINGS');
+      const texture=output.written.values().next().value;
+      if(!output.sampled.has(texture) || texture===output.texture || texture===output.color1)
+        throw Error('CANVAS-OBSERVER-STORAGE-IDENTITY');
+      outputs.push({role:'storage',texture,rgba:expected.storage,bytes:8,
+        rejectRgba:expected.rejectOutputs?[expected.storage[0]+1,...expected.storage.slice(1)]:null});
+    }
+    for(const target of outputs) {
+      const texture=target.texture;
+      if(!texture || texture.width!==expected.width || texture.height!==expected.height
+         || !(texture.usage&GPUTextureUsage.COPY_SRC)
+         || !(target.bytes===8?texture.format==='rgba16float'
+              :['rgba8unorm','bgra8unorm'].includes(texture.format)))
+        throw Error('CANVAS-OBSERVER-TEXTURE-CONTRACT');
+      target.pitch=expected.pitch(target.bytes);target.size=target.pitch*expected.height;
+    }
+    pending=(async()=>{
+      try {
+        const copy=createEncoder.call(device,{label:'ExternalCanvasObservation'});
+        for(const target of outputs) {
+          target.buffer=device.createBuffer({label:'ExternalCanvasObservation',size:target.size,
+            usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
+          liveBytes+=target.size;
+          copy.copyTextureToBuffer({texture:target.texture},
+            {buffer:target.buffer,bytesPerRow:target.pitch,rowsPerImage:expected.height},
+            {width:expected.width,height:expected.height});
+        }
+        submit.call(this,[copy.finish()]);
+        const frame={width:expected.width,height:expected.height};
+        // IEEE 754 binary16. Compare exact decoded values, without a tolerance.
+        function half(bits) {
+          const sign=bits&0x8000?-1:1,exponent=(bits>>>10)&31,fraction=bits&1023;
+          return sign*(exponent===0?fraction*2**-24:
+            exponent===31?(fraction?NaN:Infinity):(1+fraction/1024)*2**(exponent-15));
+        }
+        for(const target of outputs) {
+          await target.buffer.mapAsync(GPUMapMode.READ);target.mapped=true;
+          const bytes=new DataView(target.buffer.getMappedRange());
+          const bgra=target.texture.format==='bgra8unorm';
+          let matches=true,oracleMatches=true;
+          for(let y=0;y<expected.height;++y)for(let x=0;x<expected.width;++x) {
+            const offset=y*target.pitch+x*target.bytes;
+            for(let component=0;component<4;++component) {
+              const value=target.bytes===8?half(bytes.getUint16(offset+component*2,true)):
+                bytes.getUint8(offset+(bgra && component<3?2-component:component));
+              if(value!==target.rgba[component])matches=false;
+              if(target.rejectRgba && value!==target.rejectRgba[component])oracleMatches=false;
+            }
+          }
+          if(target.rejectRgba) {
+            if(oracleMatches)throw Error('CANVAS-OBSERVER-ORACLE-NOT-REJECTED');
+            ++result.testOracleRejected;
+          }
+          if(expected.expectMismatch) {
+            if(matches)throw Error('CANVAS-OBSERVER-EXPECTED-MISMATCH');
+            ++result.testMismatchRejected;
+          } else {
+            if(!matches)throw Error('CANVAS-OBSERVER-PIXELS-'+target.role);
+            const observed={rgba:target.rgba,verifiedPixels:expected.width*expected.height,
+              actualOutputBytes:expected.width*expected.height*target.bytes};
+            if(target.role==='canvas')Object.assign(frame,observed);
+            else frame[target.role]=observed;
+          }
+        }
+        if(!expected.expectMismatch)result.frames.push(frame);
+        return '';
+      } catch(error) {
+        result.failure=String(error);return result.failure;
+      }
+      finally {
+        for(const target of outputs)if(target.buffer) {
+          if(target.mapped)target.buffer.unmap();target.buffer.destroy();liveBytes-=target.size;
+        }
+      }
+    })();
+    return accepted;
+  };
+  window.arpFinishCanvasObservation=async function() {
+    if(armed || !pending)return 'CANVAS-OBSERVER-INCOMPLETE';
+    const diagnostic=await pending;pending=null;return diagnostic;
+  };
+  window.arpRestoreCanvasObservation=function() {
+    if(armed || pending || liveBytes)throw Error('CANVAS-OBSERVER-LIVE-READBACK');
+    GPUCanvasContext.prototype.getCurrentTexture=getTexture;
+    GPUTexture.prototype.createView=createView;
+    device.createBindGroupLayout=createLayout;device.createBindGroup=createGroup;
+    device.createPipelineLayout=createPipelineLayout;
+    device.createRenderPipeline=createRenderPipeline;device.createComputePipeline=createComputePipeline;
+    device.createCommandEncoder=createEncoder;device.queue.submit=submit;
+    delete window.arpArmCanvasObservation;delete window.arpFinishCanvasObservation;
+  };
+};
 // Observation only: actual API arguments and object relationships. These
 // records never authorize RHI execution or native completion.
 window.arpBeginSharedShaderTrace = function(maxModules, maxPipelines, maxDraws, maxSourceBytes) {
@@ -17,6 +260,11 @@ window.arpBeginSharedShaderTrace = function(maxModules, maxPipelines, maxDraws, 
   const trace=Module.sharedShaderTrace={modules:[],pipelines:[],draws:[],submissions:[]};
   const modules=new WeakMap(),pipelines=new WeakMap(),commands=new WeakMap();
   let encoderSerial=0;
+  // Explicit test-only execution mutations. Record the actual arguments sent
+  // to the native API; the unchanged output oracle must catch missing work.
+  const mutation=new URLSearchParams(location.search).get('storageMutation');
+  if(mutation && !['short-dispatch','short-draw'].includes(mutation))
+    throw Error('SHARED-EXECUTION-MUTATION-UNKNOWN');
   const createShader=device.createShaderModule;
   device.createShaderModule=function(desc){
     if(trace.modules.length>=maxModules || new TextEncoder().encode(desc.code).length>maxSourceBytes)
@@ -53,8 +301,10 @@ window.arpBeginSharedShaderTrace = function(maxModules, maxPipelines, maxDraws, 
       };
       pass.dispatchWorkgroups=function(){
         if(pipeline===undefined || trace.draws.length>=maxDraws)throw Error('SHARED-DISPATCH-TRACE-BUDGET');
-        trace.draws.push({encoder:serial,pipeline,kind:'dispatch',args:Array.from(arguments)});
-        return dispatch.apply(this,arguments);
+        const args=Array.from(arguments);
+        if(mutation==='short-dispatch')args[0]-=1;
+        trace.draws.push({encoder:serial,pipeline,kind:'dispatch',args});
+        return dispatch.apply(this,args);
       };
       return pass;
     };
@@ -69,7 +319,11 @@ window.arpBeginSharedShaderTrace = function(maxModules, maxPipelines, maxDraws, 
         if(pipeline===undefined || trace.draws.length>=maxDraws)throw Error('SHARED-DRAW-TRACE-BUDGET');
         trace.draws.push({encoder:serial,pipeline,kind,args:Array.from(args)});
       }
-      pass.draw=function(){record('draw',arguments);return draw.apply(this,arguments);};
+      pass.draw=function(){
+        const args=Array.from(arguments);
+        if(mutation==='short-draw')args[0]=2;
+        record('draw',args);return draw.apply(this,args);
+      };
       pass.drawIndexed=function(){record('drawIndexed',arguments);return indexed.apply(this,arguments);};
       return pass;
     };

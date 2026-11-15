@@ -2,7 +2,7 @@
 #include "cpu_quota_factory_fixture.h"
 #include "original_command_recording_budget_fixture.h"
 #include "original_descriptor_buffer_binding_fixture.h"
-#include "rhi/frontend/command_recording.h"
+#include "rhi/frontend/command/command_recording.h"
 
 #include <cstdio>
 
@@ -291,6 +291,10 @@ public:
         assert(
             !r.program->compareOriginalStates(graph) && !r.program->compareOriginalInputs(inputs));
         is(r.program->compareOriginalStates({}), "RHI-ORIGINAL-STREAM-STATE-IDENTITY");
+        assert(!r.program->validateCorrespondence());
+        assert(!rhi::OriginalCommandStreamProgram::validateOriginalStates(r.program, graph));
+        is(rhi::OriginalCommandStreamProgram::validateOriginalStates(r.program, {}),
+            "RHI-ORIGINAL-STREAM-STATE-IDENTITY");
         auto forged = std::shared_ptr<const Graph>(r.quota, graph.get());
         assert(!Program::prepareOriginalTyped(forged, b, r.quota, id));
         is(id, "RHI-ORIGINAL-RESOURCE-STATES-OWNER");

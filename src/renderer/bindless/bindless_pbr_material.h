@@ -1,5 +1,5 @@
 #pragma once
-#include "rhi/frontend/bindless_material_resources.h"
+#include "rhi/frontend/bindless/bindless_material_resources.h"
 
 #include <array>
 #include <cmath>

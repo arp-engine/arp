@@ -30,7 +30,7 @@ public:
 
     float sample(float x, float y, float z) const noexcept
     {
-        return pcg::simplex3D(x, y, z, seed_);
+        return noise::simplex3D(x, y, z, seed_);
     }
 };
 

@@ -76,12 +76,12 @@ public:
         auto quota = core::makeShared<core::CpuMemoryQuota>(65536u);
         const auto attempt = [&]() {
             auto device = rhi::createNullDevice();
-            auto buffer = device->createBuffer(desc);
+            auto buffer = device->createBuffer(desc).takeValue();
             rhi::TextureDesc td;
             td.extent = {2u, 2u, 1u};
             td.format = rhi::TextureFormat::Rgba8Unorm;
             td.usage = rhi::TextureUsage::Sampled;
-            auto texture = device->createTexture(td);
+            auto texture = device->createTexture(td).takeValue();
             assert(buffer && texture);
             const auto baseline = device->memoryStats();
             bool created = false;

@@ -61,78 +61,92 @@ private:
         const rhi::ShaderPackageDesc* preparedPackage)
     {
         require(!device_ && slots > 0 && slots <= 8, "DISPLAY-TRANSFER-CREATE-STATE");
-        switch (outputFormat) {
-        case rhi::TextureFormat::Bgra8Unorm:
-        case rhi::TextureFormat::Rgba8Unorm:
-            push_.encodeSrgb = 1;
-            break;
-        case rhi::TextureFormat::Rgba8UnormSrgb:
-            push_.encodeSrgb = 0; // Attachment performs the only encoding.
-            break;
-        default:
-            throw std::runtime_error("DISPLAY-TRANSFER-SDR-TARGET-REQUIRED");
+        try {
+            switch (outputFormat) {
+            case rhi::TextureFormat::Bgra8Unorm:
+            case rhi::TextureFormat::Rgba8Unorm:
+                push_.encodeSrgb = 1;
+                break;
+            case rhi::TextureFormat::Rgba8UnormSrgb:
+                push_.encodeSrgb = 0; // Attachment performs the only encoding.
+                break;
+            default:
+                throw std::runtime_error("DISPLAY-TRANSFER-SDR-TARGET-REQUIRED");
+            }
+            device_ = &device;
+            rhi::semantics::writeTextureUvYScaleBias(
+                uvTransform, &push_.inputUvScaleBias[0], &push_.inputUvScaleBias[1]);
+            inputLayout_.name = "DisplayTransferInput";
+            inputLayout_.bindings.push_back(
+                {0, rhi::DescriptorType::SampledTexture, rhi::ShaderStage::Fragment});
+            inputLayout_.bindings.push_back(
+                {1, rhi::DescriptorType::Sampler, rhi::ShaderStage::Fragment});
+            rhi::PipelineLayoutDesc layout;
+            layout.descriptorLayouts.push_back(inputLayout_);
+            layout.descriptorSets.push_back({0, inputLayout_.name});
+            layout.pushConstantRanges.push_back(
+                {rhi::ShaderStage::Vertex | rhi::ShaderStage::Fragment, 0, sizeof(push_)});
+            auto objectCreation0 = device.createPipelineLayout(layout);
+            objectCreation0.status().requireSuccess();
+            layout_ = std::move(objectCreation0).takeValue();
+            shader_ = preparedPackage
+                ? *preparedPackage
+                : detail::makeGraphicsShaderPackage("DisplayTransfer",
+                      core::pmr::String(shaderPath, &core::defaultCpuMemoryResource()),
+                      sizeof(push_));
+            require(shader_.generatedReflectionHydrated, "DISPLAY-TRANSFER-REFLECTION");
+            for (const auto& binding : inputLayout_.bindings)
+                shader_.reflection.descriptorBindings.push_back(
+                    rhi::makeShaderReflectionBinding(0, binding));
+            auto desc = detail::makeRenderPipelineDesc(
+                "DisplayTransfer", *layout_, shader_, outputFormat, extent);
+            useDynamicRasterViewport(desc);
+            desc.cullMode = rhi::CullMode::None;
+            desc.frontFace = rhi::FrontFace::CounterClockwise;
+            desc.topology = rhi::PrimitiveTopology::TriangleList;
+            rhi::ColorTargetState color;
+            color.format = outputFormat;
+            color.blendEnabled = false;
+            color.colorBlend = {rhi::BlendFactor::One, rhi::BlendFactor::Zero, rhi::BlendOp::Add};
+            color.alphaBlend = color.colorBlend;
+            color.writeMask = rhi::ColorWriteMask::All;
+            color.resolveTargetRequired = false;
+            desc.colorTargets.push_back(color);
+            desc.depthStencil.depthTestEnabled = false;
+            desc.depthStencil.depthWriteEnabled = false;
+            desc.depthStencil.stencilEnabled = false;
+            desc.depthStencil.depthBiasEnabled = false;
+            desc.multisample.sampleCount = 1;
+            desc.multisample.sampleMask = UINT64_MAX;
+            desc.multisample.alphaToCoverageEnabled = false;
+            auto objectCreation1 = device.createRenderPipeline(desc);
+            objectCreation1.status().requireSuccess();
+            pipeline_ = std::move(objectCreation1).takeValue();
+            rhi::SamplerDesc sampler;
+            sampler.label = "DisplayTransfer.NearestClamp";
+            sampler.minFilter = sampler.magFilter = rhi::SamplerFilter::Nearest;
+            sampler.mipFilter = rhi::SamplerMipFilter::None;
+            sampler.addressU = sampler.addressV = sampler.addressW =
+                rhi::SamplerAddressMode::ClampToEdge;
+            sampler.compareOp = rhi::CompareOp::Never;
+            sampler.maxAnisotropy = 0;
+            auto samplerResult = device.createSampler(sampler);
+            samplerResult.status().requireSuccess();
+            sampler_ = std::move(samplerResult).takeValue();
+            slots_.resize(slots);
+            resize(extent);
+        } catch (...) {
+            slots_.clear();
+            arena_.reset();
+            sampler_.reset();
+            pipeline_.reset();
+            layout_.reset();
+            shader_ = {};
+            inputLayout_ = {};
+            device_ = nullptr;
+            extent_ = {};
+            throw;
         }
-        device_ = &device;
-        rhi::semantics::writeTextureUvYScaleBias(
-            uvTransform, &push_.inputUvScaleBias[0], &push_.inputUvScaleBias[1]);
-        inputLayout_.name = "DisplayTransferInput";
-        inputLayout_.bindings.push_back(
-            {0, rhi::DescriptorType::SampledTexture, rhi::ShaderStage::Fragment});
-        inputLayout_.bindings.push_back(
-            {1, rhi::DescriptorType::Sampler, rhi::ShaderStage::Fragment});
-        rhi::PipelineLayoutDesc layout;
-        layout.descriptorLayouts.push_back(inputLayout_);
-        layout.descriptorSets.push_back({0, inputLayout_.name});
-        layout.pushConstantRanges.push_back(
-            {rhi::ShaderStage::Vertex | rhi::ShaderStage::Fragment, 0, sizeof(push_)});
-        layout_ = device.createPipelineLayout(layout);
-        require(bool(layout_), "DISPLAY-TRANSFER-LAYOUT");
-        shader_ = preparedPackage
-            ? *preparedPackage
-            : detail::makeGraphicsShaderPackage("DisplayTransfer",
-                  core::pmr::String(shaderPath, &core::defaultCpuMemoryResource()),
-                  sizeof(push_));
-        require(shader_.generatedReflectionHydrated, "DISPLAY-TRANSFER-REFLECTION");
-        for (const auto& binding : inputLayout_.bindings)
-            shader_.reflection.descriptorBindings.push_back(
-                rhi::makeShaderReflectionBinding(0, binding));
-        auto desc = detail::makeRenderPipelineDesc(
-            "DisplayTransfer", *layout_, shader_, outputFormat, extent);
-        useDynamicRasterViewport(desc);
-        desc.cullMode = rhi::CullMode::None;
-        desc.frontFace = rhi::FrontFace::CounterClockwise;
-        desc.topology = rhi::PrimitiveTopology::TriangleList;
-        rhi::ColorTargetState color;
-        color.format = outputFormat;
-        color.blendEnabled = false;
-        color.colorBlend = {rhi::BlendFactor::One, rhi::BlendFactor::Zero, rhi::BlendOp::Add};
-        color.alphaBlend = color.colorBlend;
-        color.writeMask = rhi::ColorWriteMask::All;
-        color.resolveTargetRequired = false;
-        desc.colorTargets.push_back(color);
-        desc.depthStencil.depthTestEnabled = false;
-        desc.depthStencil.depthWriteEnabled = false;
-        desc.depthStencil.stencilEnabled = false;
-        desc.depthStencil.depthBiasEnabled = false;
-        desc.multisample.sampleCount = 1;
-        desc.multisample.sampleMask = UINT64_MAX;
-        desc.multisample.alphaToCoverageEnabled = false;
-        const auto valid = device.validateRenderPipeline(desc);
-        require(valid.success, valid.diagnostics);
-        pipeline_ = device.createRenderPipeline(desc);
-        require(bool(pipeline_), "DISPLAY-TRANSFER-PIPELINE");
-        rhi::SamplerDesc sampler;
-        sampler.label = "DisplayTransfer.NearestClamp";
-        sampler.minFilter = sampler.magFilter = rhi::SamplerFilter::Nearest;
-        sampler.mipFilter = rhi::SamplerMipFilter::None;
-        sampler.addressU = sampler.addressV = sampler.addressW =
-            rhi::SamplerAddressMode::ClampToEdge;
-        sampler.compareOp = rhi::CompareOp::Never;
-        sampler.maxAnisotropy = 0;
-        sampler_ = device.createSampler(sampler);
-        require(bool(sampler_), "DISPLAY-TRANSFER-SAMPLER");
-        slots_.resize(slots);
-        resize(extent);
     }
 
 public:
@@ -146,28 +160,33 @@ public:
         // Build every replacement first. Failure leaves the current resources
         // intact, including the immutable descriptors of the previous extent.
         const auto count = static_cast<std::uint32_t>(slots_.size());
-        auto arena = device_->createDescriptorArena({"DisplayTransfer", count, count * 2});
-        require(bool(arena), "DISPLAY-TRANSFER-ARENA");
+        auto objectCreation2 =
+            device_->createDescriptorArena({"DisplayTransfer", count, count * 2});
+        objectCreation2.status().requireSuccess();
+        auto arena = std::move(objectCreation2).takeValue();
         core::pmr::Vector<Slot> replacements{&core::defaultCpuMemoryResource()};
         for (std::size_t i = 0; i < slots_.size(); ++i) {
             Slot replacement;
             auto& target = replacement.target;
-            target.image = core::shareUnique(device_->createTexture({"DisplayTransfer.LinearScene",
+            auto textureCreation0 = device_->createTexture({"DisplayTransfer.LinearScene",
                 {extent.width, extent.height, 1},
                 rhi::TextureFormat::Rgba16Float,
                 rhi::TextureUsage::RenderAttachment | rhi::TextureUsage::Sampled,
                 rhi::MemoryUsage::GpuOnly,
                 rhi::ResourceState::Undefined,
-                1}));
-            require(bool(target.image), "DISPLAY-TRANSFER-SCENE-TEXTURE");
-            target.view = device_->createTextureView(*target.image,
+                1});
+            textureCreation0.status().requireSuccess();
+            target.image = core::shareUnique(std::move(textureCreation0).takeValue());
+            auto textureCreation1 = device_->createTextureView(*target.image,
                 {"DisplayTransfer.LinearScene",
                     rhi::TextureFormat::Rgba16Float,
                     rhi::TextureUsage::Sampled});
-            require(bool(target.view), "DISPLAY-TRANSFER-SCENE-VIEW");
-            replacement.descriptors =
+            textureCreation1.status().requireSuccess();
+            target.view = std::move(textureCreation1).takeValue();
+            auto descriptorCreation0 =
                 arena->allocateDescriptorSet({inputLayout_.name, inputLayout_});
-            require(bool(replacement.descriptors), "DISPLAY-TRANSFER-DESCRIPTORS");
+            descriptorCreation0.status().requireSuccess();
+            replacement.descriptors = std::move(descriptorCreation0).takeValue();
             auto& set = *replacement.descriptors;
             checked(set.write({0,
                 rhi::DescriptorType::SampledTexture,
@@ -192,11 +211,13 @@ public:
 
     void record(rhi::RenderPassEncoder& pass, std::uint32_t slot) const
     {
-        checked(bindRasterPipeline(pass, *pipeline_, extent_));
-        checked(pass.bindDescriptorSet(0, *slots_.at(slot).descriptors));
-        checked(pass.pushConstants(
-            rhi::ShaderStage::Vertex | rhi::ShaderStage::Fragment, 0, sizeof(push_), &push_));
-        checked(pass.draw(3, 1, 0, 0));
+        bindRasterPipeline(pass, *pipeline_, extent_).status().requireSuccess();
+        pass.bindDescriptorSet(0, *slots_.at(slot).descriptors).status().requireSuccess();
+        pass.pushConstants(
+                rhi::ShaderStage::Vertex | rhi::ShaderStage::Fragment, 0, sizeof(push_), &push_)
+            .status()
+            .requireSuccess();
+        pass.draw(3, 1, 0, 0).status().requireSuccess();
     }
 
     const DisplayTransferPushConstants& pushConstants() const { return push_; }
@@ -209,7 +230,7 @@ private:
                 core::pmr::String(diagnostic, &core::defaultCpuMemoryResource()).c_str());
     }
 
-    template <class Result> static void checked(const Result& result)
+    static void checked(const rhi::ValidationResult& result)
     {
         require(result.success, result.diagnostics);
     }

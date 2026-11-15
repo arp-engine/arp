@@ -8,10 +8,12 @@
 #include "original_whole_descriptor_write_fixture.h"
 #include "rhi/backends/webgpu/webgpu_canonical_native_closure.h"
 #include "rhi/backends/webgpu/webgpu_original_typed_dependency_decision.h"
-#include "rhi/frontend/command_geometry_fetch.h"
-#include "rhi/frontend/command_shader_usage_validation.h"
-#include "rhi/frontend/command_usage.h"
-#include "rhi/frontend/command_usage_projection.h"
+#include "rhi/frontend/command/command_geometry_fetch.h"
+#include "rhi/frontend/command/command_shader_usage_validation.h"
+#include "rhi/frontend/command/command_usage.h"
+#include "rhi/frontend/command/command_usage_projection.h"
+#include "rhi/frontend/descriptor/descriptor_buffer_write_validation.h"
+#include "rhi/frontend/descriptor/descriptor_state_copy.h"
 #include "rhi/semantics/command_lowering.h"
 #include "webgpu_async_wait_fixture.h"
 
@@ -451,13 +453,13 @@ public:
         core::UniquePtr<rhi::GpuTextureView> view;
         {
             core::CpuMemoryQuotaScope scope(resources);
-            texture = device.createTexture(desc);
+            texture = device.createTexture(desc).takeValue();
             assert(texture);
             rhi::TextureViewDesc fields;
             fields.format = desc.format;
             fields.usage = desc.usage;
             fields.aspect = rhi::TextureAspect::Color;
-            view = device.createTextureView(*texture, fields);
+            view = device.createTextureView(*texture, fields).takeValue();
             assert(view);
         }
         auto parent = rhi::OriginalCommandTextureLease::prepareOriginal(
@@ -502,8 +504,8 @@ public:
              graph = core::makeShared<core::CpuMemoryQuota>(bytes);
         const char* diagnostic = nullptr;
         auto prefix = attachmentSources(device, source, resources);
-        auto first = rhi::OriginalRegisteredPipeline::shareAcceptedOriginal(publish(), diagnostic),
-             second = rhi::OriginalRegisteredPipeline::shareAcceptedOriginal(publish(), diagnostic);
+        auto first = rhi::OriginalRegisteredPipeline::shareAcceptedOriginal(publish()).takeValue(),
+             second = rhi::OriginalRegisteredPipeline::shareAcceptedOriginal(publish()).takeValue();
         assert(first && second);
         const auto adapter = [&](const auto& pipeline) {
             return A::prepareOriginal(pipeline,
@@ -606,8 +608,8 @@ public:
             == (expectGeometryConsumption     ? 14u
                     : expectUnboundDescriptor ? 5u
                                               : 11u));
-        auto loss = device.observeOriginalDeviceNativeLoss(diagnostic);
-        assert(loss && !diagnostic);
+        auto loss = device.observeOriginalDeviceNativeLoss();
+        assert(loss);
         const auto& sources = program->originalInputs()
                                   ->originalScalars()
                                   ->originalUsage()
@@ -641,9 +643,9 @@ public:
         const auto make = [&] {
             return b.contractVersion == 6u
                 ? Closure::prepareOriginalGeometryContentLossBound(
-                      root, program, indices.data(), count, device, b, *loss, diagnostic)
+                      root, program, indices.data(), count, device, b, loss.value(), diagnostic)
                 : Closure::prepareOriginalIndexContentLossBound(
-                      root, program, indices.data(), count, device, b, *loss, diagnostic);
+                      root, program, indices.data(), count, device, b, loss.value(), diagnostic);
         };
         auto original = b;
         const auto refuse = [&](const char* id) {
@@ -1229,8 +1231,8 @@ public:
         assert(root);
         assert(!root->materializeOriginalPrototypePlan(stream.stateSequence)
             && root->plannedAccessStepCount() == 14u);
-        auto loss = device.observeOriginalDeviceNativeLoss(id);
-        assert(loss && !id);
+        auto loss = device.observeOriginalDeviceNativeLoss();
+        assert(loss);
         rhi::OriginalCommandNativeClosureBudget custody{6u,
             true,
             3u,
@@ -1262,7 +1264,7 @@ public:
                 source);
         Closure::GeometryContentInput content{2u, initialized};
         auto closure = Closure::prepareOriginalGeometryContentLossBound(
-            root, program, &content, 1u, device, custody, *loss, id);
+            root, program, &content, 1u, device, custody, loss.value(), id);
         if (!closure)
             std::fprintf(stderr, "geometry freeze Closure6: %s\n", id);
         assert(closure);
@@ -2598,19 +2600,21 @@ public:
             rhi::DescriptorArenaDesc arena;
             arena.maxSets = descriptorCount;
             arena.maxDescriptors = descriptorCount;
-            descriptorArena = core::shareUnique(device.createOriginalDescriptorArena(arena));
-            if (!descriptorArena) {
-                const auto id = device.lastOriginalResourceRegistrationDiagnostic();
+            auto createdArena = device.createOriginalDescriptorArena(arena);
+            if (!createdArena) {
+                const auto id = createdArena.status().diagnosticIdView();
                 std::fprintf(stderr,
                     "indexed descriptor arena registration: %.*s\n",
                     static_cast<int>(id.size()),
                     id.data());
             }
-            assert(descriptorArena);
+            assert(createdArena);
+            descriptorArena = core::shareUnique(std::move(createdArena).takeValue());
             const auto allocations = core::defaultCpuAllocator().stats().allocationCount;
             const auto live = resources->liveBytes();
-            assert(!device.createOriginalDescriptorArena(arena));
-            is(device.lastOriginalResourceRegistrationDiagnostic().data(),
+            auto arenaCapacityFailure = device.createOriginalDescriptorArena(arena);
+            assert(!arenaCapacityFailure);
+            is(arenaCapacityFailure.status().diagnosticId(),
                 "RHI-ORIGINAL-REGISTRATION-KIND-CAPACITY");
             assert(resources->liveBytes() == live
                 && core::defaultCpuAllocator().stats().allocationCount == allocations);
@@ -2628,15 +2632,16 @@ public:
                 assert(set.layout.bindings.size() == 1u && set.layout.bindings[0u].binding == 3u
                     && set.layout.bindings[0u].type == rhi::DescriptorType::ReadOnlyStorageBuffer
                     && set.layout.bindings[0u].stages == rhi::ShaderStage::Fragment);
-                descriptor = device.allocateOriginalDescriptorSet(descriptorArena, set);
-                if (!descriptor) {
-                    const auto id = device.lastOriginalResourceRegistrationDiagnostic();
+                auto createdSet = device.allocateOriginalDescriptorSet(descriptorArena, set);
+                if (!createdSet) {
+                    const auto id = createdSet.status().diagnosticIdView();
                     std::fprintf(stderr,
                         "indexed descriptor set registration: %.*s\n",
                         static_cast<int>(id.size()),
                         id.data());
                 }
-                assert(descriptor);
+                assert(createdSet);
+                descriptor = std::move(createdSet).takeValue();
             }
             rhi::OriginalWholeDescriptorBufferWrite write;
             write.write.binding =
@@ -2711,8 +2716,9 @@ public:
             const auto allocations = core::defaultCpuAllocator().stats().allocationCount;
             const auto live = resources->liveBytes();
             const auto stats = descriptorArena->stats();
-            assert(!device.allocateOriginalDescriptorSet(descriptorArena, extra));
-            is(device.lastOriginalResourceRegistrationDiagnostic().data(),
+            auto setCapacityFailure = device.allocateOriginalDescriptorSet(descriptorArena, extra);
+            assert(!setCapacityFailure);
+            is(setCapacityFailure.status().diagnosticId(),
                 "RHI-ORIGINAL-REGISTRATION-KIND-CAPACITY");
             assert(resources->liveBytes() == live
                 && core::defaultCpuAllocator().stats().allocationCount == allocations
@@ -2749,7 +2755,7 @@ public:
         core::UniquePtr<rhi::GpuBuffer> buffer;
         {
             core::CpuMemoryQuotaScope scope(resources);
-            buffer = device.createBuffer(desc);
+            buffer = device.createBuffer(desc).takeValue();
         }
         assert(buffer);
         std::shared_ptr<const rhi_webgpu::WebGpuCanonicalBufferUploadSource> initialized;
@@ -2762,15 +2768,15 @@ public:
             desc.memory = rhi::MemoryUsage::CpuToGpu;
             {
                 core::CpuMemoryQuotaScope scope(resources);
-                buffer = device.createBuffer(desc);
+                buffer = device.createBuffer(desc).takeValue();
             }
             assert(buffer);
             for (auto& quota : initializationQuotas)
                 quota = core::makeShared<core::CpuMemoryQuota>(bytes);
             const std::array<std::uint8_t, 16> payload{
                 0u, 0u, 1u, 0u, 2u, 0u, 3u, 0u, 4u, 0u, 5u, 0u, 6u, 0u, 7u, 0u};
-            auto loss = device.observeOriginalDeviceNativeLoss(diagnostic);
-            assert(loss && !diagnostic);
+            auto loss = device.observeOriginalDeviceNativeLoss();
+            assert(loss);
             using Content = rhi::OriginalCommandInitializedBufferStagingContract;
             Content::Budget upload{2u,
                 true,
@@ -2793,7 +2799,7 @@ public:
             const auto* original = buffer.get();
             assert(!rhi_webgpu::WebGpuCanonicalBufferUploadSource::prepareOriginal(device,
                 buffer,
-                *loss,
+                loss.value(),
                 payload.data(),
                 payload.size(),
                 99u,
@@ -2810,7 +2816,7 @@ public:
             upload.indexContent.shaderReadOptIn = true;
             initialized = rhi_webgpu::WebGpuCanonicalBufferUploadSource::prepareOriginal(device,
                 buffer,
-                *loss,
+                loss.value(),
                 payload.data(),
                 payload.size(),
                 99u,
@@ -2841,8 +2847,8 @@ public:
             assert(bufferLease);
         }
         std::array<Sources::Source, 3u> prefix{{attachments[0], attachments[1], bufferLease}};
-        auto first = rhi::OriginalRegisteredPipeline::shareAcceptedOriginal(publish(), diagnostic);
-        auto second = rhi::OriginalRegisteredPipeline::shareAcceptedOriginal(publish(), diagnostic);
+        auto first = rhi::OriginalRegisteredPipeline::shareAcceptedOriginal(publish()).takeValue();
+        auto second = rhi::OriginalRegisteredPipeline::shareAcceptedOriginal(publish()).takeValue();
         assert(first && second);
         const auto adapter = [&](const auto& p) {
             return A::prepareOriginal(p,

@@ -11,6 +11,7 @@
 
 #include <cassert>
 #include <cstdio>
+#include <utility>
 
 namespace arp::test {
 class MetalClosedConsumerIssuanceFixture final {
@@ -93,7 +94,7 @@ public:
         selectedPipeline = std::shared_ptr<const Root::Pipeline>(images, pipeline.get());
         reject("RHI-METAL-CLOSED-CONSUMER-ISSUANCE-ORIGINAL-OWNER");
         selectedPipeline = pipeline;
-        auto foreign = createMetalRhiDevice(OrdinaryGraphicsFixture::deviceDesc());
+        auto foreign = createMetalRhiDevice(OrdinaryGraphicsFixture::deviceDesc()).takeValue();
         assert(foreign);
         {
             BindlessIndirectPacketPool foreignPool(*foreign,
@@ -174,11 +175,13 @@ public:
         const auto gpu = f_.device->memoryStats().allocatedBytes,
                    capacity = f_.device->memoryStats().budgetCapacityBytes;
         for (const auto available : {Root::minimumNewBytes, Root::minimumNewBytes - 1u}) {
-            auto pressure = f_.device->createBuffer({"IssuanceGpuBudget",
-                capacity - gpu - available,
-                ResourceUsage::StorageBuffer,
-                MemoryUsage::CpuToGpu,
-                ResourceState::ShaderRead});
+            auto pressure = f_.device
+                                ->createBuffer({"IssuanceGpuBudget",
+                                    capacity - gpu - available,
+                                    ResourceUsage::StorageBuffer,
+                                    MemoryUsage::CpuToGpu,
+                                    ResourceState::ShaderRead})
+                                .takeValue();
             assert(pressure);
             auto candidate = prepare();
             if (available == Root::minimumNewBytes)
@@ -256,18 +259,20 @@ public:
                     .get()
                     ->gpuTransferWritesSealed());
             auto& buffer = *root->cold()->producer()->packet()->buffers()[i];
-            assert(f_.device->writeBuffer(buffer, bytes.data(), size).diagnostics
+            assert(f_.device->writeBuffer(buffer, bytes.data(), size).diagnosticIdView()
                 == "RHI-BUFFER-HOST-WRITES-SEALED");
-            auto encoder = f_.device->createCommandEncoder({});
+            auto encoder = f_.device->createCommandEncoder({}).takeValue();
             assert(encoder);
             auto pass = encoder->beginTransferPass({});
             assert(pass);
             assert(
-                pass->copyBufferToBuffer({source->sourceResource().id(), buffer.id(), 0u, 0u, 4u})
-                    .diagnostics
+                pass.value()
+                    ->copyBufferToBuffer({source->sourceResource().id(), buffer.id(), 0u, 0u, 4u})
+                    .status()
+                    .diagnosticIdView()
                 == "RHI-BUFFER-GPU-WRITES-SEALED");
-            assert(pass->end().success);
-            pass.reset();
+            assert(pass.value()->end().ok());
+            std::move(pass).takeValue().reset();
             encoder.reset();
             MetalNativeIdentityMutationProbe::verify(resource.buffer->resource,
                 root->cold()->producer()->resources()[1u].buffer->resource,

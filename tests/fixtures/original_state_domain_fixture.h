@@ -93,32 +93,44 @@ public:
             Texture texture(desc, S::CopySrc), peer(desc, S::CopySrc);
             const auto range = rhi::defaultTextureSubresourceRange(desc);
             auto device = core::makeUnique<tests::CapabilityOverrideDevice>(*inner, nullptr);
-            assert(!device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, domain));
-            assert(!device->prepareOriginalResourceRegistration(
-                {1u, true, 2u, 1u, 0u, 9u, bytes}, metadata));
+            assert(device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, domain).ok());
+            assert(device
+                    ->prepareOriginalResourceRegistration(
+                        {1u, true, 2u, 1u, 0u, 9u, bytes}, metadata)
+                    .ok());
             core::MutationJournal journal, foreign;
             assert(unbound.prepare(journal));
-            assert(!device->completeOriginalFixtureCandidate(core::makeUnique<Buffer>(&unbound)));
-            is(device->lastOriginalResourceRegistrationDiagnostic().data(),
-                "RHI-ORIGINAL-RESOURCE-STATE-DOMAIN-PENDING");
+            {
+                auto failure =
+                    device->completeOriginalFixtureCandidate(core::makeUnique<Buffer>(&unbound));
+                assert(!failure);
+                is(failure.status().diagnosticId(), "RHI-ORIGINAL-RESOURCE-STATE-DOMAIN-PENDING");
+            }
             assert(!unbound.originalDomainDiagnostic());
             journal.rollback();
             auto buffer =
-                device->completeOriginalFixtureCandidate(core::makeUnique<Buffer>(&scalar));
+                device->completeOriginalFixtureCandidate(core::makeUnique<Buffer>(&scalar))
+                    .takeValue();
             assert(buffer);
             const auto committed = scalar.observe();
             assert(committed);
-            assert(!device->completeOriginalFixtureCandidate(core::makeUnique<Buffer>(&scalar)));
-            is(device->lastOriginalResourceRegistrationDiagnostic().data(),
-                "RHI-ORIGINAL-RESOURCE-STATE-DOMAIN-ALREADY-BOUND");
+            {
+                auto failure =
+                    device->completeOriginalFixtureCandidate(core::makeUnique<Buffer>(&scalar));
+                assert(!failure);
+                is(failure.status().diagnosticId(),
+                    "RHI-ORIGINAL-RESOURCE-STATE-DOMAIN-ALREADY-BOUND");
+            }
             auto missing =
-                device->completeOriginalFixtureCandidate(core::makeUnique<Buffer>(nullptr));
+                device->completeOriginalFixtureCandidate(core::makeUnique<Buffer>(nullptr))
+                    .takeValue();
             assert(missing);
             is(missing->originalCommittedStateDiagnostic(),
                 "RHI-ORIGINAL-BUFFER-STATE-SOURCE-MISSING");
             missing.reset();
             auto image =
-                device->completeOriginalFixtureCandidate(core::makeUnique<Image>(desc, texture));
+                device->completeOriginalFixtureCandidate(core::makeUnique<Image>(desc, texture))
+                    .takeValue();
             assert(image);
             const auto textureCommitted = texture.observe(range);
             assert(textureCommitted);

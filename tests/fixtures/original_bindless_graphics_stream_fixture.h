@@ -4,7 +4,7 @@
 #include "original_graphics_content_visit_budget_fixture.h"
 #include "original_graphics_push_data_fixture.h"
 #include "renderer/bindless/bindless_pbr_geometry.h"
-#include "rhi/frontend/bindless_root_readback_sequence.h"
+#include "rhi/frontend/bindless/bindless_root_readback_sequence.h"
 
 namespace arp::test {
 using namespace renderer;

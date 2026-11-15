@@ -1,6 +1,7 @@
 #pragma once
 #include "capability_override_device.h"
 #include "rhi/backends/webgpu/webgpu_pipeline_preparation.h"
+#include "rhi/frontend/pipeline/pipeline_creation_authority.h"
 #include "webgpu_async_wait_fixture.h"
 
 namespace arp::test {
@@ -107,7 +108,8 @@ public:
         const auto metadataBefore = c.quotas[1]->liveBytes(),
                    wrapperBefore = c.quotas[6]->liveBytes();
         const auto reject = [&] {
-            assert(!c.publish() && c.device->lastOriginalResourceRegistrationDiagnostic() == id);
+            auto failure = c.publish();
+            assert(!failure && failure.status().diagnosticIdView() == id);
             assert(c.quotas[1]->liveBytes() == metadataBefore
                 && c.quotas[6]->liveBytes() == wrapperBefore);
             assert(!c.receipt->validate());
@@ -159,7 +161,7 @@ public:
         reject();
         injection.mode = Mode::Genuine;
         auto* previous = std::pmr::set_default_resource(std::pmr::null_memory_resource());
-        auto retry = c.publish();
+        auto retry = c.publish().takeValue();
         std::pmr::set_default_resource(previous);
         assert(retry);
         if constexpr (std::is_same_v<Pipeline, rhi::ComputePipeline>)

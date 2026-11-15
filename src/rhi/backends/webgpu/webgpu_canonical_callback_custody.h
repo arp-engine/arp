@@ -1,8 +1,8 @@
 #pragma once
 
 #include "rhi/backends/webgpu/webgpu_canonical_cold_command.h"
-#include "rhi/frontend/command_recording.h"
-#include "rhi/frontend/command_transfer_validation.h"
+#include "rhi/frontend/command/command_recording.h"
+#include "rhi/frontend/command/command_transfer_validation.h"
 #include "rhi/semantics/command_lowering.h"
 
 #include <optional>
@@ -18,8 +18,6 @@ struct OriginalCommandCopyPassLoweringBudget;
 struct OriginalCommandIssuerPreparationBudget;
 struct OriginalTypedCallbackCustodyRequest;
 struct OriginalTypedIssuerPreparationRequest;
-struct OriginalBindlessRootCallbackCustodyRequest;
-struct OriginalBindlessRootIssuerRequest;
 } // namespace arp::rhi
 
 namespace arp::rhi_webgpu {
@@ -30,9 +28,6 @@ class WebGpuOriginalTypedCallbackCustody;
 class WebGpuOriginalTypedColdCommand;
 class WebGpuOriginalTypedIssuerPreparation;
 class WebGpuOriginalGeneralOutputSnapshot;
-class WebGpuBindlessRootColdCommand;
-class WebGpuBindlessRootCallbackCustody;
-class WebGpuBindlessRootIssuerPreparation;
 
 // Opaque, externally serialized pre-record custody. The runtime's deliberate
 // native subscription cycle retains exact cold ownership until suppression or
@@ -47,8 +42,6 @@ class WebGpuCanonicalCallbackCustody final : public core::QuotaBoundSharedObject
     friend class WebGpuOrdinarySubmission;
     friend class WebGpuOriginalTypedCallbackCustody;
     friend class WebGpuOriginalTypedIssuerPreparation;
-    friend class WebGpuBindlessRootCallbackCustody;
-    friend class WebGpuBindlessRootIssuerPreparation;
     template <class Command> class RuntimeState;
     using State = RuntimeState<WebGpuCanonicalColdCommand>;
 
@@ -106,27 +99,6 @@ public:
     }
 
 private:
-    static const char* validateRootRetainedState(
-        const std::shared_ptr<RuntimeState<WebGpuBindlessRootColdCommand>>&) noexcept;
-    static std::shared_ptr<const WebGpuBindlessRootIssuerPreparation> prepareRootIssuers(
-        std::shared_ptr<const WebGpuBindlessRootCallbackCustody>,
-        const rhi::OriginalBindlessRootIssuerRequest&,
-        const char*&);
-    static const char* inspectRootIssuers(
-        const std::shared_ptr<const WebGpuBindlessRootCallbackCustody>&,
-        const rhi::OriginalBindlessRootIssuerRequest&,
-        std::uint32_t&) noexcept;
-    static const char* validateRootIssuers(const WebGpuBindlessRootIssuerPreparation&) noexcept;
-    static bool rootIssuersClosed(const WebGpuBindlessRootIssuerPreparation&) noexcept;
-    static std::shared_ptr<const WebGpuBindlessRootCallbackCustody> prepareRootOriginal(
-        std::shared_ptr<const WebGpuBindlessRootColdCommand>,
-        const rhi::OriginalBindlessRootCallbackCustodyRequest&,
-        const char*&);
-    static const char* inspectRootOriginal(
-        const std::shared_ptr<const WebGpuBindlessRootColdCommand>&,
-        const rhi::OriginalBindlessRootCallbackCustodyRequest&) noexcept;
-    static const char* validateRootOriginal(const WebGpuBindlessRootCallbackCustody&) noexcept;
-    static void invalidateOriginalOwnership(const WebGpuBindlessRootColdCommand&) noexcept;
     static std::shared_ptr<const WebGpuOriginalTypedCallbackCustody> prepareTypedOriginal(
         std::shared_ptr<const WebGpuOriginalTypedColdCommand>,
         const rhi::OriginalTypedCallbackCustodyRequest&,
@@ -169,8 +141,6 @@ private:
         const std::optional<PublicationIntent>& publication = std::nullopt) noexcept;
     // Testing can inspect native suppression, never invoke delivery or issue proof.
     std::uintptr_t originalLossStateForInspection() const noexcept;
-
-    std::weak_ptr<const void> originalStateForInspection() const noexcept { return state_; }
 
     const std::shared_ptr<State> state_;
     const Budget budget_;

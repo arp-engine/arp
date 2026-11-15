@@ -2,10 +2,10 @@
 
 #include "scene/scene.h"
 #include "scene/script_behavior_component.h"
-#include "scriptvm/runtime/script_session.h"
-#include "scriptvm/runtime/semantic_runtime.h"
+#include "script/runtime/script_session.h"
+#include "script/runtime/semantic_runtime.h"
 
-namespace arp::scriptvm {
+namespace arp::script {
 
 // One module execution environment shared by all attached instances. This is
 // the Scene/VM integration, not a gameplay host or a second object model.
@@ -103,4 +103,4 @@ private:
     core::pmr::String resourceId_, diagnostic_;
     std::uint32_t schemaVersion_ = 0;
 };
-} // namespace arp::scriptvm
+} // namespace arp::script

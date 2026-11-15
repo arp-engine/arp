@@ -1,6 +1,8 @@
 #pragma once
+
 #include "rhi/backends/webgl/webgl_execution.h"
-#include "rhi/frontend/ordered_graphics_execution.h"
+#include "rhi/frontend/command/ordered_graphics_execution.h"
+#include "rhi/frontend/memory/memory_shutdown_drain.h"
 #include "rhi/gpu_device.h"
 #include "rhi/semantics/webgl_cpu_retirement.h"
 #include "rhi/semantics/webgl_device_composition.h"
@@ -16,33 +18,34 @@ class WebGlDevice final : public GpuDevice {
     };
 
 public:
-    WebGlDevice(
-        ConstructionKey, core::UniquePtr<WebGlResources>, std::shared_ptr<core::CpuMemoryQuota>);
+    WebGlDevice(ConstructionKey,
+        core::UniquePtr<WebGlResources>,
+        std::shared_ptr<core::CpuMemoryQuota>,
+        std::shared_ptr<const DiagnosticSink>);
     ~WebGlDevice() override;
     static core::UniquePtr<WebGlDevice> create(core::UniquePtr<WebGlResources>,
         const semantics::WebGlDeviceCompositionRequest&,
         const std::shared_ptr<core::CpuMemoryQuota>&,
-        const char*& diagnostic);
+        const char*& diagnostic,
+        std::shared_ptr<const DiagnosticSink> sink = {});
 
-    core::UniquePtr<OriginalOrderedGraphicsExecution> createOrderedGraphicsExecution(
-        const OrderedGraphicsExecutionRequest&,
-        const std::shared_ptr<core::CpuMemoryQuota>&,
-        const char*& diagnostic);
+    Result<core::UniquePtr<OriginalOrderedGraphicsExecution>> createOrderedGraphicsExecution(
+        const OrderedGraphicsExecutionRequest&, const std::shared_ptr<core::CpuMemoryQuota>&);
 
     const char* selectPipelineInputs(const std::shared_ptr<PipelineLayout>&,
         const std::shared_ptr<const shader::WebGlShaderProgramArtifact>&,
         const semantics::WebGlPipelineCreationRequest&);
-    const char* prepareCommand(const std::shared_ptr<RenderPipeline>&,
+    Status prepareCommand(const std::shared_ptr<RenderPipeline>&,
         const std::shared_ptr<WebGlFramebuffer>&,
-        const semantics::WebGlPreparedCommandsRequest&,
+        const semantics::PreparedGraphicsCommandsRequest&,
         const std::shared_ptr<core::CpuMemoryQuota>&);
-    const char* prepareCommand(core::ArrayView<std::shared_ptr<RenderPipeline>>,
+    Status prepareCommand(core::ArrayView<std::shared_ptr<RenderPipeline>>,
         const std::shared_ptr<WebGlFramebuffer>&,
-        const semantics::WebGlPreparedCommandsRequest&,
+        const semantics::PreparedGraphicsCommandsRequest&,
         const std::shared_ptr<core::CpuMemoryQuota>&);
-    const char* prepareCommand(core::ArrayView<std::shared_ptr<RenderPipeline>>,
+    Status prepareCommand(core::ArrayView<std::shared_ptr<RenderPipeline>>,
         core::ArrayView<std::shared_ptr<WebGlFramebuffer>>,
-        const semantics::WebGlPreparedCommandsRequest&,
+        const semantics::PreparedGraphicsCommandsRequest&,
         const std::shared_ptr<core::CpuMemoryQuota>&);
     core::UniquePtr<WebGlFramebuffer> createFramebuffer(GpuTexture&, GpuTexture*);
     std::shared_ptr<WebGlFramebuffer> canvasFramebuffer(Swapchain&, const AcquiredFrame&);
@@ -63,47 +66,60 @@ public:
         const char*&);
 
     Backend backend() const override;
-    DeviceCapabilities capabilities() const override;
     MemoryStats memoryStats() const override;
     GpuQueue& queue() override;
     void waitIdle() override;
     semantics::ShutdownDrainReport drainForShutdown(
         const semantics::ShutdownDrainRequest&) override;
-    core::UniquePtr<GpuBuffer> createBuffer(const BufferDesc&) override;
-    CommandValidationResult writeBuffer(
-        GpuBuffer&, const void*, std::uint64_t, std::uint64_t) override;
-    core::UniquePtr<GpuTexture> createTexture(const TextureDesc&) override;
-    core::UniquePtr<GpuTextureView> createTextureView(
+
+private:
+    Result<core::UniquePtr<GpuTexture>> executeTextureCreation(const TextureDesc&) override;
+    Result<core::UniquePtr<GpuTextureView>> executeTextureViewCreation(
         const GpuTexture&, const TextureViewDesc&) override;
-    core::UniquePtr<GpuSampler> createSampler(const SamplerDesc&) override;
-    core::UniquePtr<PipelineLayout> createPipelineLayout(const PipelineLayoutDesc&) override;
-    core::UniquePtr<DescriptorArena> createDescriptorArena(const DescriptorArenaDesc&) override;
+    Result<core::UniquePtr<GpuTexture>> executePlacedTextureCreation(
+        const TextureDesc&, const GpuMemoryHeap&, std::uint64_t) override;
+    Result<core::UniquePtr<GpuBuffer>> executeBufferCreation(const BufferDesc&) override;
+    Result<core::UniquePtr<GpuBufferView>> executeBufferViewCreation(
+        const GpuBuffer&, const BufferViewDesc&) override;
+    Result<core::UniquePtr<GpuSampler>> executeSamplerCreation(const SamplerDesc&) override;
+    Status executeBufferWrite(GpuBuffer&, const void*, std::uint64_t, std::uint64_t) override;
+
+public:
     PipelineValidationReport validateRenderPipeline(const RenderPipelineDesc&) override;
     PipelineValidationReport validateComputePipeline(const ComputePipelineDesc&) override;
-    core::UniquePtr<RenderPipeline> createRenderPipeline(const RenderPipelineDesc&) override;
-    core::UniquePtr<CommandEncoder> createCommandEncoder(const CommandEncoderDesc&) override;
     PipelineCache& pipelineCache() override;
     DescriptorCache& descriptorCache() override;
 
-    core::UniquePtr<GpuBufferView> createBufferView(
-        const GpuBuffer&, const BufferViewDesc&) override;
-    core::UniquePtr<GpuMemoryHeap> createMemoryHeap(
-        std::uint64_t, std::uint64_t, MemoryUsage) override;
-    std::string_view lastMemoryHeapCreationDiagnostic() const override;
-    core::UniquePtr<GpuTexture> createPlacedTexture(
-        const TextureDesc&, const GpuMemoryHeap&, std::uint64_t) override;
-    core::UniquePtr<ComputePipeline> createComputePipeline(const ComputePipelineDesc&) override;
-    core::UniquePtr<SecondaryCommandEncoder> createSecondaryCommandEncoder(
+private:
+    Result<TexturePlacementRequirements> executeTexturePlacementQuery(const TextureDesc&) override;
+    Result<core::UniquePtr<PipelineLayout>> executePipelineLayoutCreation(
+        const PipelineLayoutDesc&) override;
+    Result<core::UniquePtr<DescriptorArena>> executeDescriptorArenaCreation(
+        const DescriptorArenaDesc&) override;
+    Result<core::UniquePtr<RenderPipeline>> executeRenderPipelineCreation(
+        const RenderPipelineDesc&) override;
+    Result<core::UniquePtr<CommandEncoder>> executeCommandEncoderCreation(
+        const CommandEncoderDesc&) override;
+
+    Result<core::UniquePtr<ComputePipeline>> executeComputePipelineCreation(
+        const ComputePipelineDesc&) override;
+    Result<core::UniquePtr<SecondaryCommandEncoder>> executeSecondaryCommandEncoderCreation(
         const SecondaryCommandEncoderDesc&) override;
-    core::UniquePtr<RenderBundleEncoder> createRenderBundleEncoder(
+    Result<core::UniquePtr<RenderBundleEncoder>> executeRenderBundleEncoderCreation(
         const RenderBundleDesc&) override;
-    core::UniquePtr<Swapchain> createSwapchain(const SwapchainDesc&) override;
-    core::UniquePtr<GpuFence> createFence() override;
-    core::UniquePtr<GpuSemaphore> createSemaphore() override;
-    core::UniquePtr<GpuTimelineSemaphore> createTimelineSemaphore(std::uint64_t) override;
-    core::UniquePtr<QueryPool> createQueryPool(const QueryPoolDesc&) override;
+    Result<core::UniquePtr<Swapchain>> executeSwapchainCreation(const SwapchainDesc&) override;
+    Result<core::UniquePtr<GpuFence>> executeFenceCreation() override;
+    Result<core::UniquePtr<GpuSemaphore>> executeSemaphoreCreation() override;
+    Result<core::UniquePtr<GpuTimelineSemaphore>> executeTimelineSemaphoreCreation(
+        std::uint64_t) override;
 
 private:
+    Result<core::UniquePtr<QueryPool>> executeQueryPoolCreation(const QueryPoolDesc&) override;
+    Result<core::UniquePtr<GpuMemoryHeap>> executeMemoryHeapCreation(
+        std::uint64_t, std::uint64_t, MemoryUsage) override;
+    DeviceCapabilities discoverCapabilities() const;
+    bool backendDeviceLost() const noexcept override;
+
     template <class T> core::UniquePtr<T> reject(const char* id)
     {
         diagnostic_ = id;

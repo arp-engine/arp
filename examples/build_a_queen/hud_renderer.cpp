@@ -7,7 +7,7 @@
 #include <cstdio>
 
 namespace arp::build_a_queen {
-HudRenderer::HudRenderer(rhi::GpuDevice& device) : device_(device), renderer_(device)
+HudRenderer::HudRenderer(rhi::GpuDevice& device) : renderer_(device)
 {}
 
 renderer::RendererResult HudRenderer::create(const NativeShaderSources& shaders,
@@ -55,7 +55,7 @@ renderer::RendererResult HudRenderer::resize(rhi::Extent2D extent)
         atlasDesc.fontFaces = &fontFaces_;
         atlasDesc.maxWidth = 1024u;
         atlasDesc.maxHeight = 512u;
-        atlasDesc.dynamicGlyphBudgetPerFrame = 256u;
+        atlasDesc.dynamicGlyphBudgetPerFrame = dynamicGlyphBudgetPerFrame;
         auto atlas = renderer::ui::UnifiedUiAtlasRuntime::build(std::move(atlasDesc));
         if (!atlas.ok())
             return {false, atlas.diagnostics()};
@@ -74,23 +74,34 @@ renderer::RendererResult HudRenderer::resize(rhi::Extent2D extent)
     return renderer_.onResize(extent_);
 }
 
-renderer::RendererResult HudRenderer::record(rhi::CommandEncoder& encoder,
-    rhi::GpuTexture& target,
-    const rhi::AcquiredFrame& frame,
-    const Snapshot& state,
-    const LevelDesc& level)
+renderer::RendererResult HudRenderer::prepareFrame(
+    const Snapshot& state, const LevelDesc& level, rhi::CommandEncoderDesc& recording)
 {
-    if (!rendererReady_ || target.desc().extent.width != extent_.width
-        || target.desc().extent.height != extent_.height)
+    if (!rendererReady_)
         return {false, "ARP-QUEEN-HUD-RESIZE-REQUIRED"};
-    updateWidgets(state, level);
-    auto built = buildCommands();
+    const auto built = prepareHud(state, level);
     if (!built.success)
         return built;
     const auto resolved = atlasRuntime_->resolve(drawCommands_);
     if (!resolved.ok())
         return {false, resolved.diagnostics()};
     drawCommands_ = resolved.commands();
+
+    // GuiDrawPlan maps each resolved command to one indexed quad. The scene
+    // already owns the common target; add GUI pipeline/index and atlas owners.
+    constexpr std::uint32_t scopeCommands = 5u;
+    constexpr std::uint32_t commandsPerQuad = 2u;
+    constexpr std::uint32_t additionalOwners = 5u;
+    if (!recording.maxRecordedCommandCount
+        || drawCommands_.size() > (UINT32_MAX - scopeCommands) / commandsPerQuad)
+        return {false, "ARP-QUEEN-HUD-RECORDING-BUDGET-RANGE"};
+    const auto hudCommands =
+        scopeCommands + commandsPerQuad * static_cast<std::uint32_t>(drawCommands_.size());
+    if (hudCommands > UINT32_MAX - *recording.maxRecordedCommandCount
+        || (recording.maxResourceOwners
+            && additionalOwners > UINT32_MAX - *recording.maxResourceOwners)
+        || recording.maxIndexContentObservations == UINT32_MAX)
+        return {false, "ARP-QUEEN-HUD-RECORDING-BUDGET-RANGE"};
 
     const auto uploads = atlasRuntime_->combinedAtlasPendingUploads();
     if (!uploads.empty()) {
@@ -100,6 +111,22 @@ renderer::RendererResult HudRenderer::record(rhi::CommandEncoder& encoder,
         atlasRuntime_->recordUploadsCompleted(uploads.size());
     }
 
+    *recording.maxRecordedCommandCount += hudCommands;
+    if (recording.maxResourceOwners)
+        *recording.maxResourceOwners += additionalOwners;
+    ++recording.maxIndexContentObservations;
+    recording.maxIndexContentMetadataBytes =
+        rhi::CommandEncoderDesc::indexContentMetadataBytesRequired(
+            recording.maxIndexContentObservations);
+    return {true, {}};
+}
+
+renderer::RendererResult HudRenderer::record(
+    rhi::CommandEncoder& encoder, rhi::GpuTexture& target, const rhi::AcquiredFrame& frame)
+{
+    if (target.desc().extent.width != extent_.width
+        || target.desc().extent.height != extent_.height)
+        return {false, "ARP-QUEEN-HUD-RESIZE-REQUIRED"};
     renderer::RenderFrameContext frameContext;
     frameContext.frame = frame;
     frameContext.colorTexture = &target;

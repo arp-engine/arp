@@ -1,5 +1,5 @@
 #pragma once
-#include "rhi/frontend/command_sources.h"
+#include "rhi/frontend/command/command_sources.h"
 
 namespace arp::test {
 // Independent native observations after original public Root completion.

@@ -1,7 +1,7 @@
 #pragma once
 #include "cpu_quota_factory_fixture.h"
-#include "rhi/frontend/pipeline_graphics_input.h"
-#include "rhi/frontend/pipeline_single_entry_input.h"
+#include "rhi/frontend/pipeline/pipeline_graphics_input.h"
+#include "rhi/frontend/pipeline/pipeline_single_entry_input.h"
 #include "shader/graphics_shader_module_artifact.h"
 
 #include <cassert>

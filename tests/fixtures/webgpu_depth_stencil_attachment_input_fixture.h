@@ -46,7 +46,8 @@ public:
                 allocator.allocate({textureDesc.label, textureBytes, textureDesc.memory});
             assert(bufferAllocation.success && textureAllocation.success);
             auto buffer = createWebGpuRhiBuffer(
-                allocateGpuResourceId(), bufferDesc, bufferAllocation, {true, true}, registry);
+                allocateGpuResourceId(), bufferDesc, bufferAllocation, {true, true}, registry)
+                              .takeValue();
             auto texture = createWebGpuRhiTexture(
                 allocateGpuResourceId(), textureDesc, textureAllocation, {true, true}, registry);
             assert(buffer && texture);
@@ -57,7 +58,8 @@ public:
                 TextureUsage::RenderAttachment};
             viewDesc.aspect = TextureAspect::Depth;
             auto view = createWebGpuRhiTextureView(
-                allocateGpuResourceId(), texture->id(), *texture, viewDesc, {true, true}, registry);
+                allocateGpuResourceId(), texture->id(), *texture, viewDesc, {true, true}, registry)
+                            .takeValue();
             assert(view);
             registry->registerTextureView(*view);
             auto nativeBuffer = webGpuNativePayloadFor(*buffer);

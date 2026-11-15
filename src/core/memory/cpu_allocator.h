@@ -206,7 +206,7 @@ private:
     friend class DefaultCpuAllocator;
 };
 
-// Host-owned allocations can use this lease while a ScriptVM execution is
+// Host-owned allocations can use this lease while a Script execution is
 // active. It charges the current thread-local CpuMemoryQuota when one is
 // installed, and keeps that quota alive until the host releases the lease.
 // With no active script quota the lease is an unlimited no-op.
@@ -433,14 +433,19 @@ class SharedObjectIdentity;
 template <class T> using SharedPtr = std::shared_ptr<T>;
 template <class T> using WeakPtr = std::weak_ptr<T>;
 
-template <class T, class... Args> std::shared_ptr<T> makeShared(Args&&... args)
+template <class T, class Allocator, class... Args>
+std::shared_ptr<T> allocateShared(const Allocator& allocator, Args&&... args)
 {
-    auto result =
-        std::allocate_shared<T>(std::pmr::polymorphic_allocator<T>{&defaultCpuMemoryResource()},
-            std::forward<Args>(args)...);
+    auto result = std::allocate_shared<T>(allocator, std::forward<Args>(args)...);
     if constexpr (std::is_base_of_v<SharedObjectIdentity, T>)
         result->bindSharedOwner(result);
     return result;
+}
+
+template <class T, class... Args> std::shared_ptr<T> makeShared(Args&&... args)
+{
+    return allocateShared<T>(std::pmr::polymorphic_allocator<T>{&defaultCpuMemoryResource()},
+        std::forward<Args>(args)...);
 }
 
 template <class T> class CpuAllocatedDeleter {
@@ -494,7 +499,8 @@ protected:
     SharedObjectIdentity& operator=(const SharedObjectIdentity&) = delete;
 
 private:
-    template <class T, class... Args> friend std::shared_ptr<T> makeShared(Args&&...);
+    template <class T, class Allocator, class... Args>
+    friend std::shared_ptr<T> allocateShared(const Allocator&, Args&&...);
     template <class T> friend std::shared_ptr<T> shareUnique(UniquePtr<T>);
 
     void bindSharedOwner(const std::shared_ptr<const void>& owner) noexcept

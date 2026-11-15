@@ -3,7 +3,7 @@
 #include "rhi/backends/metal/metal_backend_objects.h"
 #include "rhi/backends/metal/metal_device.h"
 #include "rhi/backends/metal/metal_native_resources.h"
-#include "rhi/frontend/transfer_readback_statistics.h"
+#include "rhi/frontend/transfer/transfer_readback_statistics.h"
 #include "rhi/semantics/native_backend_capabilities.h"
 
 #include <array>
@@ -73,7 +73,7 @@ public:
         desc.uploadStagingPageSizeBytes = 16u * 1024u;
         desc.uploadStagingMaxPageCount = 1u;
         desc.memoryBudgetBytes = 256u * 1024u;
-        device_ = rhi_metal::createMetalRhiDevice(desc);
+        device_ = rhi_metal::createMetalRhiDevice(desc).takeValue();
         assert(device_);
         baselineBytes_ = device_->memoryStats().allocatedBytes;
     }
@@ -122,11 +122,13 @@ public:
                 TextureFormat::Rg16Float,
                 TextureUsage::RenderAttachment,
                 ResourceState::ColorAttachment);
-            auto readback = device_->createBuffer({"TaaMetalReadback",
-                2u * kImageBytes,
-                ResourceUsage::CopyDst,
-                MemoryUsage::GpuToCpu,
-                ResourceState::CopyDst});
+            auto readback = device_
+                                ->createBuffer({"TaaMetalReadback",
+                                    2u * kImageBytes,
+                                    ResourceUsage::CopyDst,
+                                    MemoryUsage::GpuToCpu,
+                                    ResourceState::CopyDst})
+                                .takeValue();
             assert(current && velocity && depth && reactive && firstColor && firstMoments
                 && secondColor && secondMoments && readback);
 
@@ -195,8 +197,10 @@ private:
     core::UniquePtr<GpuTexture> makeTexture(
         const char* label, TextureFormat format, TextureUsage usage, ResourceState initialState)
     {
-        return device_->createTexture(
-            {label, kExtent3D, format, usage, MemoryUsage::GpuOnly, initialState, 1u});
+        return device_
+            ->createTexture(
+                {label, kExtent3D, format, usage, MemoryUsage::GpuOnly, initialState, 1u})
+            .takeValue();
     }
 
     void uploadInputs(GpuTexture& current,
@@ -232,55 +236,65 @@ private:
             }
         }
 
-        auto encoder = device_->createCommandEncoder({"TaaMetalUpload"});
+        auto encoder = device_->createCommandEncoder({"TaaMetalUpload"}).takeValue();
         assert(encoder);
-        check(encoder->transition(
-            current, kColorRange, ResourceState::Undefined, ResourceState::CopyDst));
-        check(encoder->transition(
-            velocity, kColorRange, ResourceState::Undefined, ResourceState::CopyDst));
-        check(encoder->transition(
-            depth, kDepthRange, ResourceState::Undefined, ResourceState::CopyDst));
-        check(encoder->transition(
-            reactive, kColorRange, ResourceState::Undefined, ResourceState::CopyDst));
+        encoder->transition(current, kColorRange, ResourceState::Undefined, ResourceState::CopyDst)
+            .status()
+            .requireSuccess();
+        encoder->transition(velocity, kColorRange, ResourceState::Undefined, ResourceState::CopyDst)
+            .status()
+            .requireSuccess();
+        encoder->transition(depth, kDepthRange, ResourceState::Undefined, ResourceState::CopyDst)
+            .status()
+            .requireSuccess();
+        encoder->transition(reactive, kColorRange, ResourceState::Undefined, ResourceState::CopyDst)
+            .status()
+            .requireSuccess();
         auto transfer = encoder->beginTransferPass({"TaaMetalUpload"});
         assert(transfer);
-        upload(*transfer,
+        upload(*transfer.value(),
             current,
             TextureFormat::Rgba16Float,
             kColorRange,
             currentBytes.data(),
             currentBytes.size(),
             serial);
-        upload(*transfer,
+        upload(*transfer.value(),
             velocity,
             TextureFormat::Rg16Float,
             kColorRange,
             velocityBytes.data(),
             velocityBytes.size(),
             serial);
-        upload(*transfer,
+        upload(*transfer.value(),
             depth,
             TextureFormat::D32Float,
             kDepthRange,
             depthBytes.data(),
             depthBytes.size(),
             serial);
-        upload(*transfer,
+        upload(*transfer.value(),
             reactive,
             TextureFormat::R8Unorm,
             kColorRange,
             reactiveBytes.data(),
             reactiveBytes.size(),
             serial);
-        check(transfer->end());
-        check(encoder->transition(
-            current, kColorRange, ResourceState::CopyDst, ResourceState::ShaderRead));
-        check(encoder->transition(
-            velocity, kColorRange, ResourceState::CopyDst, ResourceState::ShaderRead));
-        check(encoder->transition(
-            depth, kDepthRange, ResourceState::CopyDst, ResourceState::ShaderRead));
-        check(encoder->transition(
-            reactive, kColorRange, ResourceState::CopyDst, ResourceState::ShaderRead));
+        transfer.value()->end().status().requireSuccess();
+        encoder->transition(current, kColorRange, ResourceState::CopyDst, ResourceState::ShaderRead)
+            .status()
+            .requireSuccess();
+        encoder->transition(
+                   velocity, kColorRange, ResourceState::CopyDst, ResourceState::ShaderRead)
+            .status()
+            .requireSuccess();
+        encoder->transition(depth, kDepthRange, ResourceState::CopyDst, ResourceState::ShaderRead)
+            .status()
+            .requireSuccess();
+        encoder->transition(
+                   reactive, kColorRange, ResourceState::CopyDst, ResourceState::ShaderRead)
+            .status()
+            .requireSuccess();
         submitAndWait(std::move(encoder));
     }
 
@@ -305,7 +319,7 @@ private:
         desc.backendOwnedStaging = true;
         desc.frameSerial = serial;
         desc.resourceGeneration = 1u;
-        check(transfer.uploadTexture(desc));
+        transfer.uploadTexture(desc).status().requireSuccess();
     }
 
     void copyFirstFrameToHistory(renderer::TaaRenderer& taa,
@@ -320,42 +334,79 @@ private:
         auto historyMoments = taa.historyWriteMomentsRef();
         assert(historyColor && historyDepth && historyMoments);
 
-        auto encoder = device_->createCommandEncoder({"TaaMetalHistoryCopy"});
+        auto encoder = device_->createCommandEncoder({"TaaMetalHistoryCopy"}).takeValue();
         assert(encoder);
-        check(encoder->transition(
-            color, kColorRange, ResourceState::ColorAttachment, ResourceState::CopySrc));
-        check(encoder->transition(
-            moments, kColorRange, ResourceState::ColorAttachment, ResourceState::CopySrc));
-        check(encoder->transition(
-            depth, kDepthRange, ResourceState::ShaderRead, ResourceState::CopySrc));
-        check(encoder->transition(
-            *historyColor, kColorRange, ResourceState::ShaderRead, ResourceState::CopyDst));
-        check(encoder->transition(
-            *historyMoments, kColorRange, ResourceState::ShaderRead, ResourceState::CopyDst));
-        check(encoder->transition(
-            *historyDepth, kDepthRange, ResourceState::ShaderRead, ResourceState::CopyDst));
+        encoder
+            ->transition(color, kColorRange, ResourceState::ColorAttachment, ResourceState::CopySrc)
+            .status()
+            .requireSuccess();
+        encoder
+            ->transition(
+                moments, kColorRange, ResourceState::ColorAttachment, ResourceState::CopySrc)
+            .status()
+            .requireSuccess();
+        encoder->transition(depth, kDepthRange, ResourceState::ShaderRead, ResourceState::CopySrc)
+            .status()
+            .requireSuccess();
+        encoder
+            ->transition(
+                *historyColor, kColorRange, ResourceState::ShaderRead, ResourceState::CopyDst)
+            .status()
+            .requireSuccess();
+        encoder
+            ->transition(
+                *historyMoments, kColorRange, ResourceState::ShaderRead, ResourceState::CopyDst)
+            .status()
+            .requireSuccess();
+        encoder
+            ->transition(
+                *historyDepth, kDepthRange, ResourceState::ShaderRead, ResourceState::CopyDst)
+            .status()
+            .requireSuccess();
         auto transfer = encoder->beginTransferPass({"TaaMetalHistoryCopy"});
         assert(transfer);
-        check(transfer->copyTextureToTexture(
-            {color.id(), historyColor->id(), kColorRange, kColorRange, kExtent3D}));
-        check(transfer->copyTextureToTexture(
-            {moments.id(), historyMoments->id(), kColorRange, kColorRange, kExtent3D}));
-        check(transfer->copyTextureToTexture(
-            {depth.id(), historyDepth->id(), kDepthRange, kDepthRange, kExtent3D}));
-        check(transfer->copyTextureToBuffer(
-            {color.id(), readback.id(), kColorRange, 0u, kPitch, kHeight, kExtent3D}));
-        check(transfer->end());
-        check(encoder->transition(
-            *historyColor, kColorRange, ResourceState::CopyDst, ResourceState::ShaderRead));
-        check(encoder->transition(
-            *historyMoments, kColorRange, ResourceState::CopyDst, ResourceState::ShaderRead));
-        check(encoder->transition(
-            *historyDepth, kDepthRange, ResourceState::CopyDst, ResourceState::ShaderRead));
-        check(encoder->transition(
-            depth, kDepthRange, ResourceState::CopySrc, ResourceState::ShaderRead));
+        transfer.value()
+            ->copyTextureToTexture(
+                {color.id(), historyColor->id(), kColorRange, kColorRange, kExtent3D})
+            .status()
+            .requireSuccess();
+        transfer.value()
+            ->copyTextureToTexture(
+                {moments.id(), historyMoments->id(), kColorRange, kColorRange, kExtent3D})
+            .status()
+            .requireSuccess();
+        transfer.value()
+            ->copyTextureToTexture(
+                {depth.id(), historyDepth->id(), kDepthRange, kDepthRange, kExtent3D})
+            .status()
+            .requireSuccess();
+        transfer.value()
+            ->copyTextureToBuffer(
+                {color.id(), readback.id(), kColorRange, 0u, kPitch, kHeight, kExtent3D})
+            .status()
+            .requireSuccess();
+        transfer.value()->end().status().requireSuccess();
+        encoder
+            ->transition(
+                *historyColor, kColorRange, ResourceState::CopyDst, ResourceState::ShaderRead)
+            .status()
+            .requireSuccess();
+        encoder
+            ->transition(
+                *historyMoments, kColorRange, ResourceState::CopyDst, ResourceState::ShaderRead)
+            .status()
+            .requireSuccess();
+        encoder
+            ->transition(
+                *historyDepth, kDepthRange, ResourceState::CopyDst, ResourceState::ShaderRead)
+            .status()
+            .requireSuccess();
+        encoder->transition(depth, kDepthRange, ResourceState::CopySrc, ResourceState::ShaderRead)
+            .status()
+            .requireSuccess();
         auto commands = encoder->finish();
         assert(commands);
-        const auto submitted = device_->queue().submit(*commands);
+        const auto submitted = device_->queue().submit(*commands.value());
         check(submitted);
         taa.advanceHistory();
         device_->waitIdle();
@@ -364,15 +415,21 @@ private:
 
     void copyToReadback(GpuTexture& texture, GpuBuffer& readback, std::uint64_t offset)
     {
-        auto encoder = device_->createCommandEncoder({"TaaMetalReadback"});
+        auto encoder = device_->createCommandEncoder({"TaaMetalReadback"}).takeValue();
         assert(encoder);
-        check(encoder->transition(
-            texture, kColorRange, ResourceState::ColorAttachment, ResourceState::CopySrc));
+        encoder
+            ->transition(
+                texture, kColorRange, ResourceState::ColorAttachment, ResourceState::CopySrc)
+            .status()
+            .requireSuccess();
         auto transfer = encoder->beginTransferPass({"TaaMetalReadback"});
         assert(transfer);
-        check(transfer->copyTextureToBuffer(
-            {texture.id(), readback.id(), kColorRange, offset, kPitch, kHeight, kExtent3D}));
-        check(transfer->end());
+        transfer.value()
+            ->copyTextureToBuffer(
+                {texture.id(), readback.id(), kColorRange, offset, kPitch, kHeight, kExtent3D})
+            .status()
+            .requireSuccess();
+        transfer.value()->end().status().requireSuccess();
         submitAndWait(std::move(encoder));
     }
 
@@ -380,7 +437,7 @@ private:
     {
         auto commands = encoder->finish();
         assert(commands);
-        check(device_->queue().submit(*commands));
+        device_->queue().submit(*commands.value()).status().requireSuccess();
         device_->waitIdle();
     }
 

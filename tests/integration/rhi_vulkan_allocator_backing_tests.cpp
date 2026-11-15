@@ -1,4 +1,5 @@
 #include "rhi/backends/vulkan/vulkan_allocator.h"
+#include "rhi/frontend/memory/memory_allocator_backing.h"
 #include "tests/fixtures/vulkan_headless_runtime.h"
 
 #include <cassert>

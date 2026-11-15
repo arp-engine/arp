@@ -13,30 +13,55 @@
 #include "rhi/backends/metal/metal_native_commands.h"
 #include "rhi/backends/metal/metal_native_runtime.h"
 #include "rhi/backends/metal/metal_native_sync.h"
-#include "rhi/backends/metal/metal_original_buffer_binding.h"
+#include "rhi/backends/metal/metal_original_binding.h"
 #include "rhi/backends/metal/metal_original_command_custody.h"
-#include "rhi/backends/metal/metal_original_compute_acceptance.h"
+#include "rhi/backends/metal/metal_original_compute_creation.h"
 #include "rhi/backends/metal/metal_original_graphics_creation.h"
 #include "rhi/backends/metal/metal_original_pipeline.h"
-#include "rhi/backends/metal/metal_original_texture_binding.h"
 #include "rhi/backends/null/null_backend.h"
-#include "rhi/frontend/command_sources.h"
-#include "rhi/frontend/compute_dispatch_recording.h"
-#include "rhi/frontend/pipeline_state_copy.h"
-#include "rhi/frontend/pipeline_synchronous_compute_creation.h"
+#include "rhi/frontend/command/command_sources.h"
+#include "rhi/frontend/command/compute_dispatch_recording.h"
+#include "rhi/frontend/command/compute_dispatch_validation_preparation.h"
+#include "rhi/frontend/descriptor/descriptor_buffer_write_validation.h"
+#include "rhi/frontend/descriptor/descriptor_general_write_validation.h"
+#include "rhi/frontend/memory/memory_shutdown_drain.h"
+#include "rhi/frontend/pipeline/pipeline_creation_authority.h"
+#include "rhi/frontend/pipeline/pipeline_creation_validation.h"
+#include "rhi/frontend/pipeline/pipeline_graphics_input.h"
+#include "rhi/frontend/pipeline/pipeline_single_entry_input.h"
+#include "rhi/frontend/pipeline/pipeline_state_copy.h"
+#include "rhi/frontend/resource/resource_loss_validation.h"
 #include "rhi/semantics/render_target_coordinates.h"
 #include "shader/spirv_image_declaration.h"
 
 #import <Metal/Metal.h>
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <string_view>
 #include <thread>
+#include <utility>
 
 #ifdef NDEBUG
 #error Native session tests require assertions
 #endif
+
+namespace {
+template <class T> T takeResult(arp::rhi::Result<T> result)
+{
+    if (!result)
+        std::fprintf(stderr, "RHI operation rejected: %s\n", result.status().diagnosticId());
+    result.status().requireSuccess();
+    return std::move(result).takeValue();
+}
+
+template <class T> bool rejectedWith(const arp::rhi::Result<T>& result, std::string_view id)
+{
+    return !result && result.status().diagnosticIdView() == id;
+}
+} // namespace
 
 namespace arp::test {
 // Observes cancellation and native commit contention only. It grants no
@@ -117,13 +142,8 @@ public:
         lock.unlock();
         std::thread foreign([&] {
             assert(!completion.isComplete());
-            bool refused = false;
-            try {
-                completion.wait();
-            } catch (const std::logic_error& error) {
-                refused = !std::strcmp(error.what(), "RHI-SUBMISSION-COMPLETION-THREAD");
-            }
-            assert(refused);
+            const auto result = completion.wait();
+            assert(!result && result.diagnosticIdView() == "RHI-SUBMISSION-COMPLETION-THREAD");
         });
         foreign.join();
     }
@@ -189,7 +209,7 @@ public:
             gate_->released.store(true, std::memory_order_release);
             worker_.join();
             assert(accepted_ && stats_.nativeQueueSubmitCount == 1u);
-            command_->preparedCompletionState()->wait();
+            command_->preparedCompletionState()->wait().requireSuccess();
             assert(gate_->completed.load(std::memory_order_acquire) == 1u
                 && !gate_->abandoned.load(std::memory_order_acquire));
         }
@@ -223,7 +243,7 @@ public:
         td.format = rhi::TextureFormat::Rgba16Float;
         td.usage = rhi::TextureUsage::RenderAttachment;
         td.initialState = rhi::ResourceState::ColorAttachment;
-        auto target = device.createTexture(td);
+        auto target = device.createTexture(td).takeValue();
         assert(target);
         registry->registerTexture(*target);
         rhi::RenderPassDesc pass;
@@ -281,8 +301,8 @@ public:
                     assert(!probe->abandoned.load() && probe->value() == 19
                         && !command->recordingPoisoned());
                     rhi_metal::signalMetalRhiNativeSharedEvent(gate, 1u);
-                    completion->wait();
-                    blockerCompletion->wait();
+                    completion->wait().requireSuccess();
+                    blockerCompletion->wait().requireSuccess();
                     assert(completion->outcome()
                         == rhi_metal::MetalRhiCompletionState::Outcome::Completed);
                     assert(probe->completed.load(std::memory_order_acquire) == 1u);
@@ -316,20 +336,18 @@ public:
         const rhi::ComputeDispatchValidationRequest& request,
         const Session::Budget& budget,
         Session::Quotas quotas,
-        std::shared_ptr<rhi_metal::MetalRhiNativeSharedEventPayload> gate,
-        const char*& diagnostic)
+        std::shared_ptr<rhi_metal::MetalRhiNativeSharedEventPayload> gate)
     {
-        return Session::prepareImpl(
-            device, request, budget, std::move(quotas), std::move(gate), diagnostic);
+        return Session::prepareImpl(device, request, budget, std::move(quotas), std::move(gate));
     }
 
     static auto retained(const Session& session) { return session.retainedGraphForTest(); }
 
     static bool corrupt(Session& session) { return session.corruptCompletedOutputForTest(); }
 
-    static auto wrap(std::shared_ptr<Session> session, const char*& diagnostic)
+    static auto wrap(rhi::GpuDevice& device, std::shared_ptr<Session> session)
     {
-        return Session::wrapL2(std::move(session), diagnostic);
+        return Session::wrapL2(device, std::move(session));
     }
 };
 } // namespace arp::test
@@ -373,10 +391,12 @@ rhi::ComputeDispatchValidationRequest request(rhi::Extent3D domain = {3u, 2u, 3u
 auto device(bool armNativeLoss = true,
     bool creationBudget = false,
     std::uint32_t descriptorCapacity = 1u,
-    std::uint32_t pipelineCapacity = 2u)
+    std::uint32_t pipelineCapacity = 2u,
+    std::shared_ptr<const rhi::DiagnosticSink> sink = {})
 {
     rhi_metal::MetalRhiDeviceDesc desc;
     desc.label = "DispatchValidationSession";
+    desc.diagnosticSink = std::move(sink);
     desc.memoryBudgetBytes = 16u * 1024u * 1024u;
     desc.uploadStagingPageSizeBytes = 4096u;
     desc.uploadStagingMaxPageCount = 1u;
@@ -387,13 +407,17 @@ auto device(bool armNativeLoss = true,
     desc.capabilityContract.queriedFromNativeDevice =
         bool(rhi_metal::metalRhiNativeDeviceIdentity());
     desc.capabilityContract.queriedExtendedFeatures = true;
-    auto result = rhi_metal::createMetalRhiDevice(desc);
+    auto result = rhi_metal::createMetalRhiDevice(desc).takeValue();
     assert(result);
-    assert(!result->prepareOriginalDeviceLifetime(
-        {1u, true, 1u, 2u, metadata}, core::makeShared<core::CpuMemoryQuota>(metadata)));
+    assert(result
+            ->prepareOriginalDeviceLifetime(
+                {1u, true, 1u, 2u, metadata}, core::makeShared<core::CpuMemoryQuota>(metadata))
+            .ok());
     if (armNativeLoss)
-        assert(!result->prepareOriginalDeviceNativeResultLoss(
-            {1u, true, 1u, 2u, metadata}, core::makeShared<core::CpuMemoryQuota>(metadata)));
+        assert(result
+                ->prepareOriginalDeviceNativeResultLoss(
+                    {1u, true, 1u, 2u, metadata}, core::makeShared<core::CpuMemoryQuota>(metadata))
+                .ok());
     return result;
 }
 
@@ -423,11 +447,8 @@ std::uint64_t successful(rhi::Extent3D domain)
 {
     auto d = device();
     const auto q = quotas();
-    const char* diagnostic = nullptr;
-    auto session = Session::prepare(*d, request(domain), budget, q, diagnostic);
-    if (diagnostic)
-        std::fprintf(stderr, "session prepare: %s\n", diagnostic);
-    assert(session && !diagnostic);
+    auto session = takeResult(Session::prepare(*d, request(domain), budget, q));
+    assert(session);
     auto initial = session->observe();
     assert(initial.pending && !initial.verified
         && initial.retainedNativeReservationBytes == budget.maxNativeAllocationBytes);
@@ -445,14 +466,16 @@ std::uint64_t successful(rhi::Extent3D domain)
     for (unsigned i = 0u; i < 10u; ++i)
         assert(!session->advance() && session->observe().verified);
     const auto domainQuota = core::makeShared<core::CpuMemoryQuota>(metadata);
-    auto coverage = session->issueDomain(*d, domainBudget, domainQuota, diagnostic);
-    assert(coverage && !diagnostic && !coverage->executionAvailable());
+    auto coverage = takeResult(session->issueDomain(*d, domainBudget, domainQuota));
+    assert(coverage && !coverage->executionAvailable());
     const auto generic = d->capabilities().computeResources;
     assert(!generic.maxComputeWorkgroupCountX && !generic.maxComputeWorkgroupCountY
         && !generic.maxComputeWorkgroupCountZ);
     // Both L2 devices share the same native M4 singleton. The source has one
     // explicit subscriber, so the foreign domain does not arm a second one.
     auto foreign = device(false);
+    assert(rejectedWith(
+        Fixture::wrap(*foreign, session), "RHI-ORIGINAL-DEVICE-LIFETIME-FOREIGN-DEVICE"));
     const auto fakeOwner = std::shared_ptr<const rhi::ComputeDispatchValidationDomain>(
         coverage.get(), [](const auto*) {});
     tests::CapabilityOverrideDevice proxy(*d, [](rhi::DeviceCapabilities& caps) {
@@ -462,13 +485,13 @@ std::uint64_t successful(rhi::Extent3D domain)
     });
     const auto allocations = core::defaultCpuAllocator().stats().allocationCount;
     assert(proxy.validateOriginalComputeDispatchDomain(coverage, {8u, 8u, 1u}, domain));
-    assert(!session->issueDomain(proxy, domainBudget, domainQuota, diagnostic));
-    assert(!std::strcmp(diagnostic, "RHI-DISPATCH-SESSION-ORIGINAL-DEVICE"));
+    assert(rejectedWith(session->issueDomain(proxy, domainBudget, domainQuota),
+        "RHI-DISPATCH-SESSION-ORIGINAL-DEVICE"));
     assert(d->validateOriginalComputeDispatchDomain({}, {8u, 8u, 1u}, domain));
     assert(d->validateOriginalComputeDispatchDomain(fakeOwner, {8u, 8u, 1u}, domain));
     assert(foreign->validateOriginalComputeDispatchDomain(coverage, {8u, 8u, 1u}, domain));
-    assert(!session->issueDomain(*foreign, domainBudget, domainQuota, diagnostic));
-    assert(!std::strcmp(diagnostic, "RHI-ORIGINAL-DEVICE-LIFETIME-FOREIGN-DEVICE"));
+    assert(rejectedWith(session->issueDomain(*foreign, domainBudget, domainQuota),
+        "RHI-ORIGINAL-DEVICE-LIFETIME-FOREIGN-DEVICE"));
     for (std::uint32_t z = 1u; z <= domain.depth; ++z)
         for (std::uint32_t y = 1u; y <= domain.height; ++y)
             for (std::uint32_t x = 1u; x <= domain.width; ++x)
@@ -510,22 +533,19 @@ void pending(unsigned mode)
     const auto q = quotas();
     auto gate = rhi_metal::createMetalRhiNativeSharedEventPayload("DispatchValidationDelay");
     assert(gate && gate->nativeRuntimeBacked);
-    const char* diagnostic = nullptr;
-    auto session = Fixture::prepare(*d, intent, budget, q, gate, diagnostic);
-    if (diagnostic)
-        std::fprintf(stderr, "gated prepare: %s\n", diagnostic);
-    assert(session && !diagnostic);
+    auto session = takeResult(Fixture::prepare(*d, intent, budget, q, gate));
+    assert(session);
     auto retained = Fixture::retained(*session);
     assert(!retained.expired() && session->observe().pending);
     const auto domainQuota = core::makeShared<core::CpuMemoryQuota>(metadata);
     const auto beforeIssue = core::defaultCpuAllocator().stats().allocationCount;
-    assert(!session->issueDomain(*d, domainBudget, domainQuota, diagnostic));
-    assert(!std::strcmp(diagnostic, "RHI-DISPATCH-DOMAIN-INCOMPLETE"));
+    assert(rejectedWith(
+        session->issueDomain(*d, domainBudget, domainQuota), "RHI-DISPATCH-DOMAIN-INCOMPLETE"));
     assert(beforeIssue == core::defaultCpuAllocator().stats().allocationCount);
     auto secondQuotas = quotas();
     const auto beforeRetry = core::defaultCpuAllocator().stats().allocationCount;
-    assert(!Session::prepare(*d, intent, budget, secondQuotas, diagnostic));
-    assert(diagnostic && !std::strcmp(diagnostic, "RHI-DISPATCH-SESSION-DEVICE-BUSY"));
+    assert(rejectedWith(
+        Session::prepare(*d, intent, budget, secondQuotas), "RHI-DISPATCH-SESSION-DEVICE-BUSY"));
     assert(beforeRetry == core::defaultCpuAllocator().stats().allocationCount);
     clean(secondQuotas);
     if (mode == 0u) {
@@ -548,8 +568,8 @@ void pending(unsigned mode)
             d.reset();
         assert(!retained.expired() && q.session->liveBytes() && q.pipeline->liveBytes());
         if (d) {
-            assert(!Session::prepare(*d, request(), budget, secondQuotas, diagnostic));
-            assert(diagnostic && !std::strcmp(diagnostic, "RHI-DISPATCH-SESSION-DEVICE-BUSY"));
+            assert(rejectedWith(Session::prepare(*d, request(), budget, secondQuotas),
+                "RHI-DISPATCH-SESSION-DEVICE-BUSY"));
         }
     }
     rhi_metal::signalMetalRhiNativeSharedEvent(gate, 1u);
@@ -560,7 +580,7 @@ void pending(unsigned mode)
         });
         assert(session->observe().diagnostic && !session->observe().verified);
         const auto beforeFailureIssue = core::defaultCpuAllocator().stats().allocationCount;
-        assert(!session->issueDomain(*d, domainBudget, domainQuota, diagnostic));
+        assert(!session->issueDomain(*d, domainBudget, domainQuota));
         assert(beforeFailureIssue == core::defaultCpuAllocator().stats().allocationCount);
         for (unsigned i = 0u; i < 10u; ++i)
             assert(session->advance() && !session->observe().pending);
@@ -570,8 +590,8 @@ void pending(unsigned mode)
         session.reset();
         if (mode < 2u) {
             // Only actual completion/last native owner returns device admission.
-            auto retry = Session::prepare(*d, request(), budget, secondQuotas, diagnostic);
-            assert(retry && !diagnostic);
+            auto retry = takeResult(Session::prepare(*d, request(), budget, secondQuotas));
+            assert(retry);
             until([&] {
                 assert(!retry->advance());
                 return retry->observe().verified;
@@ -597,19 +617,18 @@ void pending(unsigned mode)
 void negatives(std::uint64_t observed720pAllocation)
 {
     auto d = device();
-    const char* diagnostic = nullptr;
     auto q = quotas();
     auto invalid = q;
     invalid.input = q.artifact;
     const auto before = core::defaultCpuAllocator().stats().allocationCount;
-    assert(!Session::prepare(*d, request(), budget, invalid, diagnostic) && diagnostic);
+    assert(!Session::prepare(*d, request(), budget, invalid));
     assert(before == core::defaultCpuAllocator().stats().allocationCount);
     q.session->setLimitBytes(metadata - 1u);
-    assert(!Session::prepare(*d, request(), budget, q, diagnostic) && diagnostic);
+    assert(!Session::prepare(*d, request(), budget, q));
     q.session->setLimitBytes(metadata);
     assert(q.session->tryReserve(metadata));
-    assert(!Session::prepare(*d, request(), budget, q, diagnostic));
-    assert(diagnostic && !std::strcmp(diagnostic, "RHI-DISPATCH-SESSION-CPU-ALLOCATION"));
+    assert(rejectedWith(
+        Session::prepare(*d, request(), budget, q), "RHI-DISPATCH-SESSION-CPU-ALLOCATION"));
     q.session->release(metadata);
     clean(q);
     // Actual driver rounding exceeds this valid logical result-size ceiling.
@@ -619,12 +638,12 @@ void negatives(std::uint64_t observed720pAllocation)
     assert(observed720pAllocation > 5207040u);
     small.maxNativeAllocationBytes = observed720pAllocation - 1u;
     q = quotas(small);
-    assert(!Session::prepare(*d, request({160u, 90u, 1u}), small, q, diagnostic));
-    assert(diagnostic && !std::strcmp(diagnostic, "RHI-DISPATCH-SESSION-NATIVE-ALLOCATION"));
+    assert(rejectedWith(Session::prepare(*d, request({160u, 90u, 1u}), small, q),
+        "RHI-DISPATCH-SESSION-NATIVE-ALLOCATION"));
     clean(q);
     q = quotas();
-    auto session = Session::prepare(*d, request(), budget, q, diagnostic);
-    assert(session && !diagnostic);
+    auto session = takeResult(Session::prepare(*d, request(), budget, q));
+    assert(session);
     until([&] {
         return Fixture::corrupt(*session);
     });
@@ -633,8 +652,8 @@ void negatives(std::uint64_t observed720pAllocation)
     assert(!session->observe().verified && !session->observe().checkedRows);
     const auto domainQuota = core::makeShared<core::CpuMemoryQuota>(metadata);
     const auto beforeCorruptIssue = core::defaultCpuAllocator().stats().allocationCount;
-    assert(!session->issueDomain(*d, domainBudget, domainQuota, diagnostic));
-    assert(!std::strcmp(diagnostic, "RHI-DISPATCH-SESSION-RESULT-MISMATCH"));
+    assert(rejectedWith(session->issueDomain(*d, domainBudget, domainQuota),
+        "RHI-DISPATCH-SESSION-RESULT-MISMATCH"));
     assert(beforeCorruptIssue == core::defaultCpuAllocator().stats().allocationCount);
     session.reset();
     clean(q);
@@ -647,29 +666,28 @@ void domainRevocation(unsigned mode)
     auto d = device();
     const auto q = quotas();
     const auto domainQuota = core::makeShared<core::CpuMemoryQuota>(metadata);
-    const char* diagnostic = nullptr;
-    auto session = Session::prepare(*d, request(), budget, q, diagnostic);
-    assert(session && !diagnostic);
+    auto session = takeResult(Session::prepare(*d, request(), budget, q));
+    assert(session);
     until([&] {
         assert(!session->advance());
         return session->observe().verified;
     });
     // Invalid issuance requests never consume successful proof or domain quota.
     const auto before = core::defaultCpuAllocator().stats().allocationCount;
-    assert(!session->issueDomain(*d, {0u, true, metadata}, domainQuota, diagnostic));
-    assert(!session->issueDomain(*d, {1u, false, metadata}, domainQuota, diagnostic));
-    assert(!session->issueDomain(*d, domainBudget, {}, diagnostic));
+    assert(!session->issueDomain(*d, {0u, true, metadata}, domainQuota));
+    assert(!session->issueDomain(*d, {1u, false, metadata}, domainQuota));
+    assert(!session->issueDomain(*d, domainBudget, {}));
     for (const auto& original : {q.session, q.artifact, q.input, q.pipeline})
-        assert(!session->issueDomain(*d, domainBudget, original, diagnostic)
-            && !std::strcmp(diagnostic, "RHI-DISPATCH-DOMAIN-QUOTA-OVERLAP"));
+        assert(rejectedWith(
+            session->issueDomain(*d, domainBudget, original), "RHI-DISPATCH-DOMAIN-QUOTA-OVERLAP"));
     assert(before == core::defaultCpuAllocator().stats().allocationCount);
     assert(domainQuota->tryReserve(metadata));
-    assert(!session->issueDomain(*d, domainBudget, domainQuota, diagnostic));
-    assert(!std::strcmp(diagnostic, "RHI-DISPATCH-DOMAIN-CPU-ALLOCATION"));
+    assert(rejectedWith(
+        session->issueDomain(*d, domainBudget, domainQuota), "RHI-DISPATCH-DOMAIN-CPU-ALLOCATION"));
     domainQuota->release(metadata);
     assert(!domainQuota->liveBytes());
-    auto domain = session->issueDomain(*d, domainBudget, domainQuota, diagnostic);
-    assert(domain && !diagnostic && !domain->diagnostic());
+    auto domain = takeResult(session->issueDomain(*d, domainBudget, domainQuota));
+    assert(domain && !domain->diagnostic());
     // Polling remains owner-thread-only. A published proof can be consumed
     // after a serialized handoff, as it is by actual native completion.
     std::thread proofConsumer([&] {
@@ -693,7 +711,7 @@ void domainRevocation(unsigned mode)
     else if (mode == 7u)
         d.reset();
     else if (mode == 8u)
-        assert(!d->detachOriginalDeviceNativeLoss());
+        assert(d->detachOriginalDeviceNativeLoss().ok());
     else
         changed = mode == 9u ? q.session : q.input;
     if (changed)
@@ -704,7 +722,7 @@ void domainRevocation(unsigned mode)
         changed->setLimitBytes(metadata);
         assert(session->observe().diagnostic && !session->observe().verified);
     } else if (mode == 10u) {
-        assert(!session->issueDomain(*d, domainBudget, domainQuota, diagnostic));
+        assert(!session->issueDomain(*d, domainBudget, domainQuota));
         changed->setLimitBytes(metadata);
     }
     const auto* first = domain->diagnostic();
@@ -721,7 +739,7 @@ void domainRevocation(unsigned mode)
             assert(
                 d->validateOriginalComputeDispatchDomain(domain, {8u, 8u, 1u}, request().groups));
             if (mode != 0u)
-                assert(!session->issueDomain(*d, domainBudget, domainQuota, diagnostic));
+                assert(!session->issueDomain(*d, domainBudget, domainQuota));
         }
     }
     assert(beforeValidation == core::defaultCpuAllocator().stats().allocationCount);
@@ -729,8 +747,8 @@ void domainRevocation(unsigned mode)
         // Domain-local quota failure cannot rearm that domain, but does not
         // rewrite the successful immutable GPU proof. Reissue is explicit.
         const auto freshQuota = core::makeShared<core::CpuMemoryQuota>(metadata);
-        auto fresh = session->issueDomain(*d, domainBudget, freshQuota, diagnostic);
-        assert(fresh && !diagnostic && !fresh->diagnostic() && domain->diagnostic() == first);
+        auto fresh = takeResult(session->issueDomain(*d, domainBudget, freshQuota));
+        assert(fresh && !fresh->diagnostic() && domain->diagnostic() == first);
         fresh.reset();
         assert(!freshQuota->liveBytes());
     }
@@ -748,13 +766,13 @@ void l2Preparation(rhi::Extent3D groups)
     auto d = device();
     const auto q = quotas();
     const auto domainQuota = core::makeShared<core::CpuMemoryQuota>(metadata);
-    const char* diagnostic = nullptr;
-    auto prepared =
-        d->prepareOriginalComputeDispatchValidation(request(groups), budget, q, diagnostic);
-    assert(prepared && !diagnostic && prepared->observe().pending && !prepared->observe().verified);
+    auto preparedResult = d->prepareOriginalComputeDispatchValidation(request(groups), budget, q);
+    preparedResult.status().requireSuccess();
+    auto prepared = std::move(preparedResult).takeValue();
+    assert(prepared->observe().pending && !prepared->observe().verified);
     const auto before = core::defaultCpuAllocator().stats().allocationCount;
-    assert(!d->issueOriginalComputeDispatchDomain(prepared, domainBudget, domainQuota, diagnostic));
-    assert(!std::strcmp(diagnostic, "RHI-DISPATCH-DOMAIN-INCOMPLETE"));
+    assert(rejectedWith(d->issueOriginalComputeDispatchDomain(prepared, domainBudget, domainQuota),
+        "RHI-DISPATCH-DOMAIN-INCOMPLETE"));
     assert(before == core::defaultCpuAllocator().stats().allocationCount);
     until([&] {
         assert(!prepared->advance());
@@ -766,21 +784,18 @@ void l2Preparation(rhi::Extent3D groups)
     const auto counterfeit =
         std::shared_ptr<rhi::OriginalComputeDispatchValidation>(prepared.get(), [](auto*) {});
     const auto afterComplete = core::defaultCpuAllocator().stats().allocationCount;
-    assert(!d->issueOriginalComputeDispatchDomain({}, domainBudget, domainQuota, diagnostic));
-    assert(
-        !d->issueOriginalComputeDispatchDomain(counterfeit, domainBudget, domainQuota, diagnostic));
-    assert(!foreign->issueOriginalComputeDispatchDomain(
-        prepared, domainBudget, domainQuota, diagnostic));
-    assert(
-        !proxy.issueOriginalComputeDispatchDomain(prepared, domainBudget, domainQuota, diagnostic));
-    assert(!null->prepareOriginalComputeDispatchValidation(request(), budget, q, diagnostic));
-    assert(!std::strcmp(diagnostic, "RHI-DISPATCH-VALIDATION-VALIDATOR-ONLY"));
+    assert(!d->issueOriginalComputeDispatchDomain({}, domainBudget, domainQuota));
+    assert(!d->issueOriginalComputeDispatchDomain(counterfeit, domainBudget, domainQuota));
+    assert(!foreign->issueOriginalComputeDispatchDomain(prepared, domainBudget, domainQuota));
+    assert(!proxy.issueOriginalComputeDispatchDomain(prepared, domainBudget, domainQuota));
+    const auto validatorOnly = null->prepareOriginalComputeDispatchValidation(request(), budget, q);
+    assert(!validatorOnly
+        && validatorOnly.status().diagnosticIdView() == "RHI-DISPATCH-VALIDATION-VALIDATOR-ONLY");
     assert(afterComplete == core::defaultCpuAllocator().stats().allocationCount);
     assert(prepared->observe().verified); // Foreign rejections cannot cancel the original.
     auto domain =
-        d->issueOriginalComputeDispatchDomain(prepared, domainBudget, domainQuota, diagnostic);
-    assert(domain && !diagnostic
-        && !d->validateOriginalComputeDispatchDomain(domain, {8u, 8u, 1u}, groups));
+        takeResult(d->issueOriginalComputeDispatchDomain(prepared, domainBudget, domainQuota));
+    assert(domain && !d->validateOriginalComputeDispatchDomain(domain, {8u, 8u, 1u}, groups));
     prepared.reset();
     assert(!domain->diagnostic() && q.session->liveBytes());
     assert(!d->validateOriginalComputeDispatchDomain(domain, {8u, 8u, 1u}, groups));
@@ -796,29 +811,45 @@ void l2Preparation(rhi::Extent3D groups)
 
 void l2Delayed(unsigned mode)
 {
-    auto d = device();
+    class PreparationObserver final : public rhi::DiagnosticSink {
+    public:
+        mutable std::atomic<unsigned> rejections{0u};
+
+        void observe(const rhi::DiagnosticEvent& event) const noexcept override
+        {
+            assert(!event.status && event.deviceGeneration);
+            assert(event.operation == rhi::DiagnosticOperation::Preparation);
+            ++rejections;
+        }
+    };
+
+    const auto observer = core::makeShared<PreparationObserver>();
+    auto d = device(true, false, 1u, 2u, observer);
     const auto q = quotas();
     auto intent = request();
     if (mode == 3u)
         intent.budget.maxColdValidationNanoseconds = 2000000000u;
     auto gate = rhi_metal::createMetalRhiNativeSharedEventPayload("L2DispatchDelay");
-    const char* diagnostic = nullptr;
-    auto native = Fixture::prepare(*d, intent, budget, q, gate, diagnostic);
-    assert(native && !diagnostic);
+    auto native = takeResult(Fixture::prepare(*d, intent, budget, q, gate));
+    assert(native);
     auto retained = Fixture::retained(*native);
     std::uint64_t fill = 0u;
     if (mode == 2u) {
         fill = q.session->limitBytes() - q.session->liveBytes();
         assert(fill && q.session->tryReserve(fill));
     }
-    auto prepared = Fixture::wrap(native, diagnostic);
+    auto wrapped = Fixture::wrap(*d, native);
+    std::shared_ptr<rhi::OriginalComputeDispatchValidation> prepared;
     if (mode == 2u) {
-        assert(!prepared && !std::strcmp(diagnostic, "RHI-DISPATCH-PREPARATION-CPU-ALLOCATION"));
+        assert(!wrapped
+            && wrapped.status().diagnosticIdView() == "RHI-DISPATCH-PREPARATION-CPU-ALLOCATION");
         q.session->release(fill);
         assert(native->observe().pending && !native->observe().verified
             && native->observe().diagnostic);
     } else {
-        assert(prepared && !diagnostic && prepared->observe().pending);
+        wrapped.status().requireSuccess();
+        prepared = std::move(wrapped).takeValue();
+        assert(prepared && prepared->observe().pending);
         if (mode == 3u) {
             until([&] {
                 return prepared->advance() != nullptr;
@@ -847,8 +878,10 @@ void l2Delayed(unsigned mode)
     if (d && mode != 5u) {
         const auto other = quotas();
         const auto beforeRetry = core::defaultCpuAllocator().stats().allocationCount;
-        assert(!d->prepareOriginalComputeDispatchValidation(request(), budget, other, diagnostic));
-        assert(!std::strcmp(diagnostic, "RHI-DISPATCH-SESSION-DEVICE-BUSY"));
+        const auto rejections = observer->rejections.load();
+        const auto busy = d->prepareOriginalComputeDispatchValidation(request(), budget, other);
+        assert(!busy && busy.status().diagnosticIdView() == "RHI-DISPATCH-SESSION-DEVICE-BUSY");
+        assert(observer->rejections == rejections + 1u);
         assert(beforeRetry == core::defaultCpuAllocator().stats().allocationCount);
     }
     rhi_metal::signalMetalRhiNativeSharedEvent(gate, 1u);
@@ -883,17 +916,17 @@ void cloudAdmission(rhi::Extent3D groups)
     auto domainQuota = core::makeShared<core::CpuMemoryQuota>(metadata);
     const bool large = groups.width == 160u;
     {
-        const char* diagnostic = nullptr;
-        auto prepared =
-            d->prepareOriginalComputeDispatchValidation(request(groups), budget, q, diagnostic);
-        assert(prepared && !diagnostic);
+        auto preparedResult =
+            d->prepareOriginalComputeDispatchValidation(request(groups), budget, q);
+        preparedResult.status().requireSuccess();
+        auto prepared = std::move(preparedResult).takeValue();
         until([&] {
             assert(!prepared->advance());
             return prepared->observe().verified;
         });
         auto domain =
-            d->issueOriginalComputeDispatchDomain(prepared, domainBudget, domainQuota, diagnostic);
-        assert(domain && !diagnostic && !domain->executionAvailable());
+            takeResult(d->issueOriginalComputeDispatchDomain(prepared, domainBudget, domainQuota));
+        assert(domain && !domain->executionAvailable());
         const auto caps = d->capabilities();
         const auto limits = caps.computeResources;
         assert(!limits.maxComputeWorkgroupCountX && !limits.maxComputeWorkgroupCountY
@@ -1078,8 +1111,9 @@ void cloudAdmission(rhi::Extent3D groups)
         CloudGraphContext frame{graph};
         CloudPreparedFrameBuffers pending;
         if (!large) {
-            assert(!d->prepareOriginalResourceRegistration({1u, true, 16u, 4u, 4u, 51u, metadata},
-                core::makeShared<core::CpuMemoryQuota>(metadata)));
+            assert(d->prepareOriginalResourceRegistration({1u, true, 16u, 4u, 4u, 51u, metadata},
+                        core::makeShared<core::CpuMemoryQuota>(metadata))
+                    .ok());
             require(owner.create(c));
             frame.cameraId = c.cameraId;
             frame.layer = tests::cloud::layer();
@@ -1118,8 +1152,8 @@ void cloudAdmission(rhi::Extent3D groups)
         }
         auto renewedQuota = core::makeShared<core::CpuMemoryQuota>(metadata);
         auto renewed =
-            d->issueOriginalComputeDispatchDomain(prepared, domainBudget, renewedQuota, diagnostic);
-        assert(renewed && !diagnostic);
+            takeResult(d->issueOriginalComputeDispatchDomain(prepared, domainBudget, renewedQuota));
+        assert(renewed);
         d->retireOriginalDeviceLifetime();
         const auto beforeRetire = core::defaultCpuAllocator().stats().allocationCount;
         rejects(
@@ -1329,26 +1363,28 @@ std::shared_ptr<const rhi::ComputeDispatchValidationDomain> pipelineDispatchAdmi
 {
     using A = rhi::OriginalComputeDispatchRecordingAdmission;
     const char* id = nullptr;
-    auto prepared =
-        device.prepareOriginalComputeDispatchValidation(request(), budget, proofQuotas, id);
-    if (id)
-        std::fprintf(stderr, "recording admission proof: %s\n", id);
-    assert(prepared && !id);
+    auto preparedResult =
+        device.prepareOriginalComputeDispatchValidation(request(), budget, proofQuotas);
+    if (!preparedResult)
+        std::fprintf(
+            stderr, "recording admission proof: %s\n", preparedResult.status().diagnosticId());
+    preparedResult.status().requireSuccess();
+    auto prepared = std::move(preparedResult).takeValue();
     until([&] {
         assert(!prepared->advance());
         return prepared->observe().verified;
     });
     auto domain =
-        device.issueOriginalComputeDispatchDomain(prepared, domainBudget, domainQuota, id);
-    assert(domain && !id);
+        takeResult(device.issueOriginalComputeDispatchDomain(prepared, domainBudget, domainQuota));
+    assert(domain);
     const auto fakeDomain = std::shared_ptr<const rhi::ComputeDispatchValidationDomain>(
         domain.get(), [](const auto*) {});
     const auto fakeSource = std::shared_ptr<const rhi::OriginalCommandComputePipelineSource>(
         source.get(), [](const auto*) {});
     const auto revokedQuota = core::makeShared<core::CpuMemoryQuota>(metadata);
     auto revoked =
-        device.issueOriginalComputeDispatchDomain(prepared, domainBudget, revokedQuota, id);
-    assert(revoked && !id);
+        takeResult(device.issueOriginalComputeDispatchDomain(prepared, domainBudget, revokedQuota));
+    assert(revoked);
     prepared.reset();
     using Source = rhi::OriginalCommandComputePipelineSource;
     const rhi::OriginalCommandPipelineSourceBudget sourceBudget{2u,
@@ -1469,20 +1505,17 @@ public:
         rhi::DescriptorArenaDesc desc;
         desc.maxSets = 1u;
         desc.maxDescriptors = static_cast<std::uint32_t>(layout.bindings.size());
-        arena = core::shareUnique(device.createOriginalDescriptorArena(desc));
-        if (!arena)
-            std::fprintf(stderr,
-                "Metal loss group arena: %.*s\n",
-                int(device.lastOriginalResourceRegistrationDiagnostic().size()),
-                device.lastOriginalResourceRegistrationDiagnostic().data());
-        assert(arena);
-        set = device.allocateOriginalDescriptorSet(arena, {layout.name, layout});
-        if (!set)
-            std::fprintf(stderr,
-                "Metal loss group set: %.*s\n",
-                int(device.lastOriginalResourceRegistrationDiagnostic().size()),
-                device.lastOriginalResourceRegistrationDiagnostic().data());
-        assert(set);
+        auto createdArena = device.createOriginalDescriptorArena(desc);
+        if (!createdArena)
+            std::fprintf(
+                stderr, "Metal loss group arena: %s\n", createdArena.status().diagnosticId());
+        assert(createdArena);
+        arena = core::shareUnique(std::move(createdArena).takeValue());
+        auto createdSet = device.allocateOriginalDescriptorSet(arena, {layout.name, layout});
+        if (!createdSet)
+            std::fprintf(stderr, "Metal loss group set: %s\n", createdSet.status().diagnosticId());
+        assert(createdSet);
+        set = std::move(createdSet).takeValue();
         initialRevision = set->contentRevision();
         request = {compute ? 4u : 3u,
             true,
@@ -1583,7 +1616,6 @@ public:
 
 void originalComputeCreation(const char* path, unsigned revoke, bool accept = false)
 {
-    using C = rhi::OriginalSynchronousComputeCreationContract;
     // Selected probe has one uniform and one storage descriptor.
     auto d = device(true, true, accept ? 2u : 1u);
     auto foreign = device(false);
@@ -1596,12 +1628,13 @@ void originalComputeCreation(const char* path, unsigned revoke, bool accept = fa
     registration.maxRetainedOwners = 32u;
     registration.maxCpuMetadataBytes = metadata;
     const char* id = nullptr;
-    const auto loss = d->observeOriginalDeviceNativeLoss(id);
-    assert(loss && !id);
-    assert(!d->prepareOriginalTypedNativeLossRegistration(
-        {3u, true}, registration, registryQuota, *loss));
-    assert(!d->validateOriginalTypedNativeLossJoin(*loss, {3u, true}));
-    assert(foreign->validateOriginalTypedNativeLossJoin(*loss, {3u, true}));
+    const auto loss = d->observeOriginalDeviceNativeLoss();
+    assert(loss);
+    assert(d->prepareOriginalTypedNativeLossRegistration(
+                {3u, true}, registration, registryQuota, loss.value())
+            .ok());
+    assert(!d->validateOriginalTypedNativeLossJoin(loss.value(), {3u, true}));
+    assert(foreign->validateOriginalTypedNativeLossJoin(loss.value(), {3u, true}));
     assert(rhi::OriginalTypedNativeLossJoinContract::lowering(rhi::Backend::Metal, 3u)
             .acceptedPipelineJoinAvailable);
     const auto sourceQuota = core::makeShared<core::CpuMemoryQuota>(metadata);
@@ -1617,13 +1650,15 @@ void originalComputeCreation(const char* path, unsigned revoke, bool accept = fa
         auto input =
             rhi::OriginalSingleEntryPipelineInput::prepare(artifact, {1u, metadata}, q[1], detail);
         assert(input);
-        auto layout = core::shareUnique(d->createOriginalPipelineLayout(
-            rhi::buildPipelineLayoutDescFromShaderReflection(input->package().reflection)));
-        if (!layout)
+        auto layoutResult = d->createOriginalPipelineLayout(
+            rhi::buildPipelineLayoutDescFromShaderReflection(input->package().reflection));
+        if (!layoutResult)
             std::fprintf(stderr,
                 "original Metal layout creation: %.*s\n",
-                int(d->lastOriginalResourceRegistrationDiagnostic().size()),
-                d->lastOriginalResourceRegistrationDiagnostic().data());
+                int(layoutResult.status().diagnosticIdView().size()),
+                layoutResult.status().diagnosticIdView().data());
+        assert(layoutResult);
+        auto layout = core::shareUnique(std::move(layoutResult).takeValue());
         else if (const auto* layoutId = d->validateOriginalResourceRegistration(*layout))
             std::fprintf(stderr, "original Metal layout registration: %s\n", layoutId);
         assert(layout && !d->validateOriginalResourceRegistration(*layout));
@@ -1635,23 +1670,19 @@ void originalComputeCreation(const char* path, unsigned revoke, bool accept = fa
         const auto target =
             rhi::OriginalSingleEntryPipelineInput::selectTarget(input, rhi::Backend::Metal);
         assert(target.bytes && !target.diagnostic);
-        const C::Budget b{1u, true, target.bytes->size(), 64u, metadata, metadata};
+        const rhi::OriginalSynchronousComputeCreationBudget b{
+            1u, true, target.bytes->size(), 64u, metadata, metadata};
         const auto create = [&](const auto& selectedInput,
                                 const auto& selectedLayout,
                                 const auto& definition,
                                 const auto& owner,
                                 const auto& native) {
             return d->createOriginalSynchronousComputeCreation(
-                selectedInput, selectedLayout, definition, b, owner, native, id);
+                selectedInput, selectedLayout, definition, b, owner, native);
         };
         const auto refused = [&](const auto& result) {
-            if (result || !id) {
-                std::fprintf(stderr,
-                    "creation negative failed: receipt=%d id=%s\n",
-                    bool(result),
-                    id ? id : "null");
-                assert(false);
-            }
+            assert(!result && !result.status().ok());
+            return result.status();
         };
         auto bad = rhi::ComputePipelineStateCopy::copy(desc);
         bad.computeShader.computeWorkgroupSizeX = 4u;
@@ -1662,8 +1693,8 @@ void originalComputeCreation(const char* path, unsigned revoke, bool accept = fa
         const auto fakeLayout =
             std::shared_ptr<rhi::PipelineLayout>(layout.get(), [](const auto*) {});
         refused(create(input, fakeLayout, desc, q[2], q[3]));
-        refused(foreign->createOriginalSynchronousComputeCreation(
-            input, layout, desc, b, q[2], q[3], id));
+        refused(
+            foreign->createOriginalSynchronousComputeCreation(input, layout, desc, b, q[2], q[3]));
         for (const auto& overlap : {q[0], q[1], q[3], registryQuota})
             refused(create(input, layout, desc, overlap, q[3]));
         for (unsigned axis = 0u; axis < 2u; ++axis) {
@@ -1671,13 +1702,13 @@ void originalComputeCreation(const char* path, unsigned revoke, bool accept = fa
             auto exhausted = b;
             (axis ? exhausted.maxCpuNativeBytes : exhausted.maxCpuOwnerBytes) = 1u;
             refused(d->createOriginalSynchronousComputeCreation(
-                input, layout, desc, exhausted, axis ? q[2] : tiny, axis ? tiny : q[3], id));
+                input, layout, desc, exhausted, axis ? q[2] : tiny, axis ? tiny : q[3]));
             assert(!tiny->liveBytes() && !q[2]->liveBytes() && !q[3]->liveBytes());
         }
-        auto receipt = create(input, layout, desc, q[2], q[3]);
+        auto receipt = create(input, layout, desc, q[2], q[3]).takeValue();
         if (!receipt)
             std::fprintf(stderr, "original Metal compute creation: %s\n", id ? id : "null");
-        assert(receipt && !id && !rhi::OriginalComputePipelineCreation::validateOriginal(receipt));
+        assert(receipt && !rhi::OriginalComputePipelineCreation::validateOriginal(receipt));
         assert(receipt->originalInput() == input && receipt->originalLayout() == layout);
         assert(receipt->definition().layout == layout.get()
             && receipt->definition().shaderPackage == &input->package());
@@ -1692,17 +1723,20 @@ void originalComputeCreation(const char* path, unsigned revoke, bool accept = fa
         assert(!receipt->validate());
         assert(allocations == core::defaultCpuAllocator().stats().allocationCount);
         const auto wrapperQuota = core::makeShared<core::CpuMemoryQuota>(metadata);
-        assert(
-            !d->createOriginalArtifactComputePipeline(receipt, {1u, true, metadata}, wrapperQuota));
-        assert(d->lastOriginalResourceRegistrationDiagnostic()
-            == "RHI-ACCEPTED-COMPUTE-FACTORY-METAL-PAYLOAD-MISSING");
+        {
+            auto failure = d->createOriginalArtifactComputePipeline(
+                receipt, {1u, true, metadata}, wrapperQuota);
+            assert(!failure);
+            assert(failure.status().diagnosticIdView()
+                == "RHI-ACCEPTED-COMPUTE-FACTORY-METAL-PAYLOAD-MISSING");
+        }
         assert(!wrapperQuota->liveBytes());
-        refused(create(input, layout, desc, q[2], q[3]));
-        assert(!std::strcmp(id, "RHI-SYNC-COMPUTE-CREATION-DIRECT-BUDGET"));
+        assert(!std::strcmp(refused(create(input, layout, desc, q[2], q[3])).diagnosticId(),
+            "RHI-SYNC-COMPUTE-CREATION-DIRECT-BUDGET"));
         receipt.reset();
         assert(!q[2]->liveBytes() && !q[3]->liveBytes());
-        receipt = create(input, layout, desc, q[2], q[3]);
-        assert(receipt && !id);
+        receipt = create(input, layout, desc, q[2], q[3]).takeValue();
+        assert(receipt);
         using Source = rhi::OriginalCommandComputePipelineSource;
         std::shared_ptr<const Source> source;
         core::UniquePtr<SynchronousLossGroupProbe<rhi::ComputePipeline>> group;
@@ -1729,11 +1763,12 @@ void originalComputeCreation(const char* path, unsigned revoke, bool accept = fa
             if (!unique)
                 std::fprintf(stderr,
                     "accepted Metal compute: %.*s\n",
-                    int(d->lastOriginalResourceRegistrationDiagnostic().size()),
-                    d->lastOriginalResourceRegistrationDiagnostic().data());
+                    int(unique.status().diagnosticIdView().size()),
+                    unique.status().diagnosticIdView().data());
             assert(unique);
             auto pipeline =
-                rhi::OriginalRegisteredPipeline::shareAcceptedOriginal(std::move(unique), id);
+                rhi::OriginalRegisteredPipeline::shareAcceptedOriginal(std::move(unique))
+                    .takeValue();
             assert(pipeline && !id && !d->validateOriginalResourceRegistration(*pipeline));
             assert(!pipeline->originalArtifactComputeDiagnostic());
             assert(pipeline->originalComputeCreation() == receipt);
@@ -1824,7 +1859,7 @@ void originalComputeCreation(const char* path, unsigned revoke, bool accept = fa
             d->retireOriginalDeviceLifetime();
             assert(receipt->validate());
         } else if (revoke == 6u) {
-            assert(!d->detachOriginalDeviceNativeLoss());
+            assert(d->detachOriginalDeviceNativeLoss().ok());
             assert(receipt->validate());
         } else if (revoke == 7u) {
             d.reset();
@@ -2040,7 +2075,6 @@ void originalGraphicsBufferLimits()
 void originalGraphicsCreation(
     const char* path, unsigned revoke, bool accept = false, bool foreground = false)
 {
-    using Contract = rhi::OriginalSynchronousGraphicsCreationContract;
     // The two actual publications use one foreground or four composite bindings.
     auto d = device(true, true, accept && !foreground ? 4u : 1u);
     auto foreign = device(false);
@@ -2053,10 +2087,11 @@ void originalGraphicsCreation(
     registration.maxRetainedOwners = 32u;
     registration.maxCpuMetadataBytes = metadata;
     const char* id = nullptr;
-    const auto loss = d->observeOriginalDeviceNativeLoss(id);
-    assert(loss && !id);
-    assert(!d->prepareOriginalTypedNativeLossRegistration(
-        {3u, true}, registration, registryQuota, *loss));
+    const auto loss = d->observeOriginalDeviceNativeLoss();
+    assert(loss);
+    assert(d->prepareOriginalTypedNativeLossRegistration(
+                {3u, true}, registration, registryQuota, loss.value())
+            .ok());
     const auto sourceQuota = core::makeShared<core::CpuMemoryQuota>(metadata);
     const auto acceptedQuota = core::makeShared<core::CpuMemoryQuota>(metadata);
     std::array<std::shared_ptr<core::CpuMemoryQuota>, 4> q;
@@ -2072,8 +2107,10 @@ void originalGraphicsCreation(
         auto input =
             rhi::OriginalGraphicsPipelineInput::prepare(artifact, {1u, metadata}, q[1], detail);
         assert(input);
-        auto layout = core::shareUnique(d->createOriginalPipelineLayout(
-            rhi::buildPipelineLayoutDescFromShaderReflection(input->package().reflection)));
+        auto layout = core::shareUnique(
+            d->createOriginalPipelineLayout(
+                 rhi::buildPipelineLayoutDescFromShaderReflection(input->package().reflection))
+                .takeValue());
         assert(layout && !d->validateOriginalResourceRegistration(*layout));
         rhi::RenderPipelineDesc desc;
         desc.label = "MetalOriginalGraphicsCreation";
@@ -2095,7 +2132,7 @@ void originalGraphicsCreation(
             rhi::OriginalGraphicsPipelineInput::selectTarget(input, rhi::Backend::Metal);
         assert(!target.diagnostic && target.sourceCount == 1u && target.combinedModule
             && target.sources[0]);
-        const Contract::Budget b{
+        const rhi::OriginalSynchronousGraphicsCreationBudget b{
             1u, true, target.sources[0]->size(), desc.label.size(), metadata, metadata};
         if (!accept && revoke == 8u) {
             auto bareQuota = core::makeShared<core::CpuMemoryQuota>(metadata);
@@ -2120,10 +2157,11 @@ void originalGraphicsCreation(
                                 const auto& owner,
                                 const auto& native) {
             return d->createOriginalSynchronousGraphicsCreation(
-                selectedInput, selectedLayout, definition, b, owner, native, id);
+                selectedInput, selectedLayout, definition, b, owner, native);
         };
         const auto refused = [&](const auto& result) {
-            assert(!result && id);
+            assert(!result && !result.status().ok());
+            return result.status();
         };
         auto bad = rhi::RenderPipelineStateCopy::copy(desc);
         bad.fragmentShader.entryPoint = "wrongFragment";
@@ -2140,12 +2178,13 @@ void originalGraphicsCreation(
             std::shared_ptr<rhi::PipelineLayout>(layout.get(), [](const auto*) {});
         refused(create(fakeInput, layout, desc, q[2], q[3]));
         refused(create(input, fakeLayout, desc, q[2], q[3]));
-        refused(foreign->createOriginalSynchronousGraphicsCreation(
-            input, layout, desc, b, q[2], q[3], id));
+        refused(
+            foreign->createOriginalSynchronousGraphicsCreation(input, layout, desc, b, q[2], q[3]));
         auto null = rhi::createNullDevice();
-        refused(null->createOriginalSynchronousGraphicsCreation(
-            input, layout, desc, b, q[2], q[3], id));
-        assert(!std::strcmp(id, "RHI-SYNC-GRAPHICS-CREATION-NULL-VALIDATOR-ONLY"));
+        assert(!std::strcmp(refused(null->createOriginalSynchronousGraphicsCreation(
+                                        input, layout, desc, b, q[2], q[3]))
+                                .diagnosticId(),
+            "RHI-SYNC-GRAPHICS-CREATION-NULL-VALIDATOR-ONLY"));
         for (const auto& overlap : {q[0], q[1], q[3], registryQuota})
             refused(create(input, layout, desc, overlap, q[3]));
         for (unsigned field = 0u; field < 4u; ++field) {
@@ -2164,14 +2203,13 @@ void originalGraphicsCreation(
                 desc,
                 shortBudget,
                 field == 2u ? tiny : q[2],
-                field == 3u ? tiny : q[3],
-                id));
+                field == 3u ? tiny : q[3]));
             assert(!tiny->liveBytes() && !q[2]->liveBytes() && !q[3]->liveBytes());
         }
-        auto receipt = create(input, layout, desc, q[2], q[3]);
+        auto receipt = create(input, layout, desc, q[2], q[3]).takeValue();
         if (!receipt)
             std::fprintf(stderr, "original Metal graphics creation: %s\n", id ? id : "null");
-        assert(receipt && !id && !rhi::OriginalGraphicsPipelineCreation::validateOriginal(receipt));
+        assert(receipt && !rhi::OriginalGraphicsPipelineCreation::validateOriginal(receipt));
         assert(receipt->originalInput() == input && receipt->originalLayout() == layout);
         const auto fake = std::shared_ptr<const rhi::OriginalGraphicsPipelineCreation>(
             receipt.get(), [](const auto*) {});
@@ -2182,17 +2220,20 @@ void originalGraphicsCreation(
         assert(!receipt->validate());
         assert(before == core::defaultCpuAllocator().stats().allocationCount);
         auto wrapperQuota = core::makeShared<core::CpuMemoryQuota>(metadata);
-        assert(!d->createOriginalArtifactGraphicsPipeline(
-            receipt, {1u, true, metadata}, wrapperQuota));
-        assert(d->lastOriginalResourceRegistrationDiagnostic()
-            == "RHI-ACCEPTED-GRAPHICS-FACTORY-METAL-PAYLOAD-MISSING");
+        {
+            auto failure = d->createOriginalArtifactGraphicsPipeline(
+                receipt, {1u, true, metadata}, wrapperQuota);
+            assert(!failure);
+            assert(failure.status().diagnosticIdView()
+                == "RHI-ACCEPTED-GRAPHICS-FACTORY-METAL-PAYLOAD-MISSING");
+        }
         assert(!wrapperQuota->liveBytes());
-        refused(create(input, layout, desc, q[2], q[3]));
-        assert(!std::strcmp(id, "RHI-SYNC-GRAPHICS-CREATION-DIRECT-BUDGET"));
+        assert(!std::strcmp(refused(create(input, layout, desc, q[2], q[3])).diagnosticId(),
+            "RHI-SYNC-GRAPHICS-CREATION-DIRECT-BUDGET"));
         receipt.reset();
         assert(!q[2]->liveBytes() && !q[3]->liveBytes());
-        receipt = create(input, layout, desc, q[2], q[3]);
-        assert(receipt && !id);
+        receipt = create(input, layout, desc, q[2], q[3]).takeValue();
+        assert(receipt);
         using Source = rhi::OriginalCommandGraphicsPipelineSource;
         std::shared_ptr<const Source> source;
         core::UniquePtr<SynchronousLossGroupProbe<rhi::RenderPipeline>> group;
@@ -2219,11 +2260,12 @@ void originalGraphicsCreation(
             if (!unique)
                 std::fprintf(stderr,
                     "accepted Metal graphics: %.*s\n",
-                    int(d->lastOriginalResourceRegistrationDiagnostic().size()),
-                    d->lastOriginalResourceRegistrationDiagnostic().data());
+                    int(unique.status().diagnosticIdView().size()),
+                    unique.status().diagnosticIdView().data());
             assert(unique);
             auto pipeline =
-                rhi::OriginalRegisteredPipeline::shareAcceptedOriginal(std::move(unique), id);
+                rhi::OriginalRegisteredPipeline::shareAcceptedOriginal(std::move(unique))
+                    .takeValue();
             assert(pipeline && !id && !d->validateOriginalResourceRegistration(*pipeline));
             assert(!pipeline->originalArtifactGraphicsDiagnostic());
             assert(pipeline->originalGraphicsCreation() == receipt);
@@ -2327,7 +2369,7 @@ void originalGraphicsCreation(
                 d->retireOriginalDeviceLifetime();
                 assert(receipt->validate());
             } else if (revoke == 6u) {
-                assert(!d->detachOriginalDeviceNativeLoss());
+                assert(d->detachOriginalDeviceNativeLoss().ok());
                 assert(receipt->validate());
             } else if (revoke == 7u) {
                 d.reset();
@@ -2370,11 +2412,11 @@ void rejectProbePin(const char* path)
     std::puts("UNPINNED_ARTIFACT_LOAD_PASS");
     auto d = device();
     const auto q = quotas();
-    const char* diagnostic = nullptr;
-    assert(!Session::prepare(*d, request(), budget, q, diagnostic));
-    assert(diagnostic && !std::strcmp(diagnostic, "RHI-DISPATCH-VALIDATION-PROBE-CUSTODY"));
-    assert(!d->prepareOriginalComputeDispatchValidation(request(), budget, q, diagnostic));
-    assert(diagnostic && !std::strcmp(diagnostic, "RHI-DISPATCH-VALIDATION-PROBE-CUSTODY"));
+    assert(rejectedWith(
+        Session::prepare(*d, request(), budget, q), "RHI-DISPATCH-VALIDATION-PROBE-CUSTODY"));
+    const auto rejected = d->prepareOriginalComputeDispatchValidation(request(), budget, q);
+    assert(!rejected
+        && rejected.status().diagnosticIdView() == "RHI-DISPATCH-VALIDATION-PROBE-CUSTODY");
     clean(q);
     std::puts(
         "METAL_DISPATCH_PROBE_PIN_REJECT_PASS valid publication grants no backend probe authority");
@@ -2394,7 +2436,8 @@ void ordinaryBufferBindings(rhi::GpuDevice& d,
     using Source = Inspection::Contract::PipelineSource<compute>;
     const char* id = nullptr;
     core::CpuMemoryQuotaScope scope(resourceQuota);
-    auto pipeline = rhi::OriginalRegisteredPipeline::shareAcceptedOriginal(std::move(unique), id);
+    auto pipeline =
+        rhi::OriginalRegisteredPipeline::shareAcceptedOriginal(std::move(unique)).takeValue();
     assert(pipeline && !id);
     auto source = Source::prepareOriginal(pipeline,
         {2u,
@@ -2462,7 +2505,7 @@ void ordinaryBufferBindings(rhi::GpuDevice& d,
         desc.initialState = binding.type == rhi::DescriptorType::StorageBuffer
             ? rhi::ResourceState::ShaderWrite
             : rhi::ResourceState::ShaderRead;
-        auto buffer = d.createBuffer(desc);
+        auto buffer = d.createBuffer(desc).takeValue();
         assert(buffer);
         buffer->sealHostWrites();
         auto lease = rhi::OriginalCommandBufferLease::prepareOriginal(
@@ -2495,12 +2538,14 @@ void ordinaryBufferBindings(rhi::GpuDevice& d,
         td.format =
             binding.depthTexture ? rhi::TextureFormat::D32Float : rhi::TextureFormat::Rgba16Float;
         td.usage = rhi::TextureUsage::Sampled | rhi::TextureUsage::RenderAttachment;
-        const auto nativeBytes = d.queryOriginalContentTextureAllocation(td, id, 4u);
+        const auto nativeBytes = d.queryOriginalContentTextureAllocation(td, 4u).takeValue();
         assert(nativeBytes && !id);
         std::uint64_t footprint = 0u;
         assert(!rhi::semantics::TextureUploadDestinationValidation::footprint(td, footprint));
-        auto texture = d.createOriginalContentTexture(
-            td, {4u, true, 1u, 1u, footprint, 2u, metadata, 1u, nativeBytes}, contentQuota, id);
+        auto texture =
+            d.createOriginalContentTexture(
+                 td, {4u, true, 1u, 1u, footprint, 2u, metadata, 1u, nativeBytes}, contentQuota)
+                .takeValue();
         if (!texture)
             std::fprintf(stderr, "binding texture creation: %s\n", id ? id : "missing");
         assert(texture && !id);
@@ -2512,7 +2557,7 @@ void ordinaryBufferBindings(rhi::GpuDevice& d,
         vd.format = td.format;
         vd.aspect = binding.depthTexture ? rhi::TextureAspect::Depth : rhi::TextureAspect::Color;
         vd.usage = rhi::TextureUsage::Sampled;
-        auto view = d.createTextureView(*parent->originalObject(), vd);
+        auto view = d.createTextureView(*parent->originalObject(), vd).takeValue();
         assert(view);
         auto viewLease = rhi::OriginalCommandTextureViewLease::prepareOriginal(
             view, {1u, true, 2u, metadata}, sourceQuota, id);
@@ -2946,7 +2991,7 @@ void ordinaryBufferBindings(rhi::GpuDevice& d,
         quota->setLimitBytes(metadata);
         assert(!SetSource::validateOriginal(groupSource));
     }
-    assert(!d.detachOriginalDeviceNativeLoss());
+    assert(d.detachOriginalDeviceNativeLoss().ok());
     assert(SetSource::validateOriginal(groupSource));
     assert(!rhi_metal::metalRhiOriginalSynchronousPayloadFor(groupSource));
     assert(beforeFrozen == core::defaultCpuAllocator().stats().allocationCount);
@@ -3131,10 +3176,11 @@ void ordinaryNativeMemory(const std::filesystem::path& directory, bool bindingIn
                     registration.maxComputePipelines = graphics ? 0u : 1u;
                     registration.maxRetainedOwners = 128u;
                     registration.maxCpuMetadataBytes = metadata;
-                    const auto loss = d->observeOriginalDeviceNativeLoss(id);
-                    assert(loss && !id
-                        && !d->prepareOriginalTypedNativeLossRegistration(
-                            {3u, true}, registration, q[6], *loss));
+                    const auto loss = d->observeOriginalDeviceNativeLoss();
+                    assert(loss
+                        && d->prepareOriginalTypedNativeLossRegistration(
+                                {3u, true}, registration, q[6], loss.value())
+                            .ok());
                 }
                 const auto verify = [&](const auto& pipeline) {
                     if (negative) {
@@ -3191,8 +3237,8 @@ void ordinaryNativeMemory(const std::filesystem::path& directory, bool bindingIn
                                         rhi::TextureViewDimension::Texture2D;
                                 }
                     const auto layout = core::shareUnique(bindingInspection
-                            ? d->createOriginalPipelineLayout(definition)
-                            : d->createPipelineLayout(definition));
+                            ? d->createOriginalPipelineLayout(definition).takeValue()
+                            : d->createPipelineLayout(definition).takeValue());
                     assert(layout);
                     rhi::RenderPipelineDesc desc;
                     desc.layout = layout.get();
@@ -3206,13 +3252,14 @@ void ordinaryNativeMemory(const std::filesystem::path& directory, bool bindingIn
                     desc.scissor = {0, 0, 32u, 24u};
                     auto pipeline = [&] {
                         if (bindingInspection) {
-                            const auto receipt = d->createOriginalSynchronousGraphicsCreation(input,
-                                layout,
-                                desc,
-                                {1u, true, metadata, metadata, metadata, metadata},
-                                q[2],
-                                q[3],
-                                id);
+                            const auto receipt =
+                                d->createOriginalSynchronousGraphicsCreation(input,
+                                     layout,
+                                     desc,
+                                     {1u, true, metadata, metadata, metadata, metadata},
+                                     q[2],
+                                     q[3])
+                                    .takeValue();
                             if (!receipt)
                                 std::fprintf(
                                     stderr, "binding graphics creation: %s\n", id ? id : "missing");
@@ -3261,8 +3308,8 @@ void ordinaryNativeMemory(const std::filesystem::path& directory, bool bindingIn
                                         rhi::TextureViewDimension::Texture2D;
                                 }
                     const auto layout = core::shareUnique(bindingInspection
-                            ? d->createOriginalPipelineLayout(definition)
-                            : d->createPipelineLayout(definition));
+                            ? d->createOriginalPipelineLayout(definition).takeValue()
+                            : d->createPipelineLayout(definition).takeValue());
                     assert(layout);
                     rhi::ComputePipelineDesc desc;
                     desc.layout = layout.get();
@@ -3270,13 +3317,14 @@ void ordinaryNativeMemory(const std::filesystem::path& directory, bool bindingIn
                     desc.computeShader = input->package().entrypoints.front();
                     auto pipeline = [&] {
                         if (bindingInspection) {
-                            const auto receipt = d->createOriginalSynchronousComputeCreation(input,
-                                layout,
-                                desc,
-                                {1u, true, metadata, metadata, metadata, metadata},
-                                q[2],
-                                q[3],
-                                id);
+                            const auto receipt =
+                                d->createOriginalSynchronousComputeCreation(input,
+                                     layout,
+                                     desc,
+                                     {1u, true, metadata, metadata, metadata, metadata},
+                                     q[2],
+                                     q[3])
+                                    .takeValue();
                             if (!receipt)
                                 std::fprintf(
                                     stderr, "binding compute creation: %s\n", id ? id : "missing");
@@ -3347,7 +3395,7 @@ struct OrdinaryCloudSequence {
     std::shared_ptr<core::CpuMemoryQuota> historyQuota =
         core::makeShared<core::CpuMemoryQuota>(metadata);
     renderer::cloud::CloudPreparedHistory history;
-    std::shared_ptr<rhi::GpuFence> firstWriterFence;
+    std::shared_ptr<const rhi::GpuCompletion> firstWriterFence;
     bool historyCreated = false;
 
     rhi::GpuBuffer* slotObject(
@@ -3486,12 +3534,14 @@ void ordinaryOwnerClearCopy(const std::filesystem::path& directory,
     registration.maxRetainedOwners = 256u;
     registration.maxCpuMetadataBytes = metadata;
     const auto registrationQuota = core::makeShared<core::CpuMemoryQuota>(metadata);
-    const auto loss = d->observeOriginalDeviceNativeLoss(id);
-    require(id);
+    const auto loss = d->observeOriginalDeviceNativeLoss();
+    loss.status().requireSuccess();
     assert(loss);
     if ((!sequence || !sequence->registered) && (!queueSequence || !queueSequence->registered)) {
-        require(d->prepareOriginalTypedNativeLossRegistration(
-            {3u, true}, registration, registrationQuota, *loss));
+        require(
+            d->prepareOriginalTypedNativeLossRegistration(
+                 {3u, true}, registration, registrationQuota, loss.value())
+                .diagnosticId());
         if (sequence)
             sequence->registered = true;
         if (queueSequence)
@@ -3539,20 +3589,20 @@ void ordinaryOwnerClearCopy(const std::filesystem::path& directory,
     td.usage = TextureUsage::RenderAttachment | TextureUsage::CopySrc;
     if (sampled)
         td.usage = td.usage | TextureUsage::Sampled;
-    const auto nativeBytes = d->queryOriginalContentTextureAllocation(td, id, 4u);
+    const auto nativeBytes = d->queryOriginalContentTextureAllocation(td, 4u).takeValue();
     require(id);
     auto texture = d->createOriginalContentTexture(td,
-        {4u,
-            true,
-            1u,
-            1u,
-            std::uint64_t(extent.width) * extent.height * 8u,
-            2u,
-            metadata,
-            1u,
-            nativeBytes},
-        contentQuota,
-        id);
+                        {4u,
+                            true,
+                            1u,
+                            1u,
+                            std::uint64_t(extent.width) * extent.height * 8u,
+                            2u,
+                            metadata,
+                            1u,
+                            nativeBytes},
+                        contentQuota)
+                       .takeValue();
     require(id);
     assert(texture);
     auto* textureObject = texture.get();
@@ -3563,7 +3613,7 @@ void ordinaryOwnerClearCopy(const std::filesystem::path& directory,
     TextureViewDesc vd;
     vd.format = td.format;
     vd.usage = TextureUsage::RenderAttachment;
-    auto view = d->createTextureView(*parent->originalObject(), vd);
+    auto view = d->createTextureView(*parent->originalObject(), vd).takeValue();
     assert(view);
     auto viewLease = OriginalCommandTextureViewLease::prepareOriginal(
         view, {1u, true, 2u, metadata}, sourceQuota, id);
@@ -3579,11 +3629,11 @@ void ordinaryOwnerClearCopy(const std::filesystem::path& directory,
     bd.usage = ResourceUsage::CopyDst;
     bd.memory = MemoryUsage::GpuToCpu;
     bd.initialState = ResourceState::CopyDst;
-    auto buffer = d->createBuffer(bd);
+    auto buffer = d->createBuffer(bd).takeValue();
     assert(buffer);
     core::pmr::Vector<unsigned char> initial(bd.sizeBytes);
     std::fill(initial.begin(), initial.end(), 0x5a);
-    assert(d->writeBuffer(*buffer, initial.data(), initial.size()).success);
+    assert(d->writeBuffer(*buffer, initial.data(), initial.size()).ok());
     buffer->sealHostWrites();
     auto bufferLease = OriginalCommandBufferLease::prepareOriginal(
         buffer, {1u, true, 2u, metadata}, sourceQuota, id);
@@ -3602,8 +3652,10 @@ void ordinaryOwnerClearCopy(const std::filesystem::path& directory,
     const auto input = OriginalGraphicsPipelineInput::prepare(
         artifact, {1u, metadata}, pipelineQuotas[1], shaderDiagnostic);
     assert(input);
-    const auto layout = core::shareUnique(d->createOriginalPipelineLayout(
-        buildPipelineLayoutDescFromShaderReflection(input->package().reflection)));
+    const auto layout = core::shareUnique(
+        d->createOriginalPipelineLayout(
+             buildPipelineLayoutDescFromShaderReflection(input->package().reflection))
+            .takeValue());
     assert(layout);
     RenderPipelineDesc pipelineDesc;
     pipelineDesc.layout = layout.get();
@@ -3628,19 +3680,19 @@ void ordinaryOwnerClearCopy(const std::filesystem::path& directory,
     if (visualCase && !visualCase->foreground)
         pipelineDesc.viewport.x = float(extent.width) + 1.f;
     const auto receipt = d->createOriginalSynchronousGraphicsCreation(input,
-        layout,
-        pipelineDesc,
-        {1u, true, metadata, metadata, metadata, metadata},
-        pipelineQuotas[2],
-        pipelineQuotas[3],
-        id);
+                              layout,
+                              pipelineDesc,
+                              {1u, true, metadata, metadata, metadata, metadata},
+                              pipelineQuotas[2],
+                              pipelineQuotas[3])
+                             .takeValue();
     require(id);
     assert(receipt);
     auto uniquePipeline =
         d->createOriginalArtifactGraphicsPipeline(receipt, {2u, true, metadata}, pipelineQuotas[4]);
     assert(uniquePipeline);
     auto pipeline =
-        OriginalRegisteredPipeline::shareAcceptedOriginal(std::move(uniquePipeline), id);
+        OriginalRegisteredPipeline::shareAcceptedOriginal(std::move(uniquePipeline)).takeValue();
     require(id);
     using PipelineSource =
         rhi_metal::MetalOriginalBufferBindingInspection::Contract::PipelineSource<false>;
@@ -3660,14 +3712,14 @@ void ordinaryOwnerClearCopy(const std::filesystem::path& directory,
     uniformDesc.usage = ResourceUsage::UniformBuffer;
     uniformDesc.memory = MemoryUsage::CpuToGpu;
     uniformDesc.initialState = ResourceState::ShaderRead;
-    auto uniform = d->createBuffer(uniformDesc);
+    auto uniform = d->createBuffer(uniformDesc).takeValue();
     assert(uniform);
     const std::array<float, 4u> uniformBytes{.125f, .375f, .75f, .625f};
     if (mode != 8u)
         assert(d->writeBuffer(*uniform,
                     uniformBytes.data(),
                     mode == 9u ? sizeof(float) * 2u : sizeof(uniformBytes))
-                .success);
+                .ok());
     uniform->sealWrites();
     auto uniformLease = OriginalCommandBufferLease::prepareOriginal(
         uniform, {1u, true, 2u, metadata}, sourceQuota, id);
@@ -3694,27 +3746,29 @@ void ordinaryOwnerClearCopy(const std::filesystem::path& directory,
         const auto computeInput = OriginalSingleEntryPipelineInput::prepare(
             computeArtifact, {1u, metadata}, computeQuotas[1], shaderDiagnostic);
         assert(computeInput);
-        const auto computeLayout = core::shareUnique(d->createOriginalPipelineLayout(
-            buildPipelineLayoutDescFromShaderReflection(computeInput->package().reflection)));
+        const auto computeLayout = core::shareUnique(
+            d->createOriginalPipelineLayout(
+                 buildPipelineLayoutDescFromShaderReflection(computeInput->package().reflection))
+                .takeValue());
         assert(computeLayout);
         ComputePipelineDesc computeDesc;
         computeDesc.layout = computeLayout.get();
         computeDesc.shaderPackage = &computeInput->package();
         computeDesc.computeShader = computeInput->package().entrypoints.front();
         const auto computeReceipt = d->createOriginalSynchronousComputeCreation(computeInput,
-            computeLayout,
-            computeDesc,
-            {1u, true, metadata, metadata, metadata, metadata},
-            computeQuotas[2],
-            computeQuotas[3],
-            id);
+                                         computeLayout,
+                                         computeDesc,
+                                         {1u, true, metadata, metadata, metadata, metadata},
+                                         computeQuotas[2],
+                                         computeQuotas[3])
+                                        .takeValue();
         require(id);
         assert(computeReceipt);
         auto uniqueCompute = d->createOriginalArtifactComputePipeline(
             computeReceipt, {2u, true, metadata}, computeQuotas[4]);
         assert(uniqueCompute);
         computePipeline =
-            OriginalRegisteredPipeline::shareAcceptedOriginal(std::move(uniqueCompute), id);
+            OriginalRegisteredPipeline::shareAcceptedOriginal(std::move(uniqueCompute)).takeValue();
         require(id);
         using ComputeSource = OriginalCommandComputePipelineSource;
         computeSource = ComputeSource::prepareOriginal(computePipeline,
@@ -3728,18 +3782,18 @@ void ordinaryOwnerClearCopy(const std::filesystem::path& directory,
             *d,
             id);
         require(id);
-        auto proof =
-            d->prepareOriginalComputeDispatchValidation(request(), budget, domainQuotas, id);
-        require(id);
-        assert(proof);
+        auto proofResult =
+            d->prepareOriginalComputeDispatchValidation(request(), budget, domainQuotas);
+        proofResult.status().requireSuccess();
+        auto proof = std::move(proofResult).takeValue();
         until(
             [&] {
                 require(proof->advance());
                 return proof->observe().verified;
             },
             "ordinary owner domain");
-        domain = d->issueOriginalComputeDispatchDomain(proof, domainBudget, domainQuota, id);
-        require(id);
+        domain =
+            takeResult(d->issueOriginalComputeDispatchDomain(proof, domainBudget, domainQuota));
         assert(domain);
         const std::array<std::uint32_t, 4u> constants{3u, 2u, 3u, 0u};
         std::array<std::uint32_t, 32u> output;
@@ -3750,12 +3804,13 @@ void ordinaryOwnerClearCopy(const std::filesystem::path& directory,
             desc.usage = i ? ResourceUsage::StorageBuffer : ResourceUsage::UniformBuffer;
             desc.memory = MemoryUsage::CpuToGpu;
             desc.initialState = i ? ResourceState::ShaderWrite : ResourceState::ShaderRead;
-            auto object = d->createBuffer(desc);
+            auto object = d->createBuffer(desc).takeValue();
             assert(object);
-            requireResult(d->writeBuffer(*object,
-                i ? static_cast<const void*>(output.data())
-                  : static_cast<const void*>(constants.data()),
-                desc.sizeBytes));
+            d->writeBuffer(*object,
+                 i ? static_cast<const void*>(output.data())
+                   : static_cast<const void*>(constants.data()),
+                 desc.sizeBytes)
+                .requireSuccess();
             object->sealHostWrites();
             computeBuffers[i] = OriginalCommandBufferLease::prepareOriginal(
                 object, {1u, true, 2u, metadata}, sourceQuota, id);
@@ -3829,11 +3884,11 @@ void ordinaryOwnerClearCopy(const std::filesystem::path& directory,
                         desc.usage = ResourceUsage::StorageBuffer;
                         desc.memory = MemoryUsage::CpuToGpu;
                         desc.initialState = ResourceState::ShaderWrite;
-                        auto object = d->createBuffer(desc);
+                        auto object = d->createBuffer(desc).takeValue();
                         assert(object);
                         std::array<CloudGpuSample, 769u> initial;
                         std::memset(initial.data(), 0x5a, sizeof(initial));
-                        requireResult(d->writeBuffer(*object, initial.data(), desc.sizeBytes));
+                        d->writeBuffer(*object, initial.data(), desc.sizeBytes).requireSuccess();
                         object->sealHostWrites();
                         sequence->slotObjects[slot][buffer] = object.get();
                         auto lease = OriginalCommandBufferLease::prepareOriginal(
@@ -3955,18 +4010,18 @@ void ordinaryOwnerClearCopy(const std::filesystem::path& directory,
                 cloudResolvedExpected[i] = pendingOracle.resolved[i];
             }
         }
-        auto proof = d->prepareOriginalComputeDispatchValidation(
-            request(cloudPlan.dispatchGroups), budget, domainQuotas, id);
-        require(id);
-        assert(proof);
+        auto proofResult = d->prepareOriginalComputeDispatchValidation(
+            request(cloudPlan.dispatchGroups), budget, domainQuotas);
+        proofResult.status().requireSuccess();
+        auto proof = std::move(proofResult).takeValue();
         until(
             [&] {
                 require(proof->advance());
                 return proof->observe().verified;
             },
             "ordinary cloud domain");
-        domain = d->issueOriginalComputeDispatchDomain(proof, domainBudget, domainQuota, id);
-        require(id);
+        domain =
+            takeResult(d->issueOriginalComputeDispatchDomain(proof, domainBudget, domainQuota));
         assert(domain);
     }
     std::shared_ptr<const OriginalCommandTextureLease> depthParent, outputParent;
@@ -3984,7 +4039,7 @@ void ordinaryOwnerClearCopy(const std::filesystem::path& directory,
             desc.usage = usage;
             desc.aspect = desc.format == TextureFormat::D32Float ? TextureAspect::Depth
                                                                  : TextureAspect::Color;
-            auto object = d->createTextureView(*original->originalObject(), desc);
+            auto object = d->createTextureView(*original->originalObject(), desc).takeValue();
             assert(object);
             auto lease = OriginalCommandTextureViewLease::prepareOriginal(
                 object, {1u, true, 2u, metadata}, sourceQuota, id);
@@ -4002,21 +4057,21 @@ void ordinaryOwnerClearCopy(const std::filesystem::path& directory,
             desc.usage = TextureUsage::RenderAttachment
                 | (format == TextureFormat::D32Float ? TextureUsage::Sampled
                                                      : TextureUsage::CopySrc);
-            const auto allocation = d->queryOriginalContentTextureAllocation(desc, id, 4u);
+            const auto allocation = d->queryOriginalContentTextureAllocation(desc, 4u).takeValue();
             require(id);
             auto object = d->createOriginalContentTexture(desc,
-                {4u,
-                    true,
-                    1u,
-                    1u,
-                    std::uint64_t(extent.width) * extent.height
-                        * (format == TextureFormat::D32Float ? 4u : 8u),
-                    2u,
-                    metadata,
-                    1u,
-                    allocation},
-                contentQuota,
-                id);
+                               {4u,
+                                   true,
+                                   1u,
+                                   1u,
+                                   std::uint64_t(extent.width) * extent.height
+                                       * (format == TextureFormat::D32Float ? 4u : 8u),
+                                   2u,
+                                   metadata,
+                                   1u,
+                                   allocation},
+                               contentQuota)
+                              .takeValue();
             require(id);
             assert(object);
             (format == TextureFormat::D32Float ? depthObject : outputObject) = object.get();
@@ -4055,15 +4110,16 @@ void ordinaryOwnerClearCopy(const std::filesystem::path& directory,
             desc.usage = i ? ResourceUsage::StorageBuffer : ResourceUsage::UniformBuffer;
             desc.memory = MemoryUsage::CpuToGpu;
             desc.initialState = cloud && i ? ResourceState::ShaderWrite : ResourceState::ShaderRead;
-            auto object = d->createBuffer(desc);
+            auto object = d->createBuffer(desc).takeValue();
             assert(object);
             std::array<renderer::cloud::CloudGpuSample, 769u> initial;
             std::memset(initial.data(), 0x5a, sizeof(initial));
-            requireResult(d->writeBuffer(*object,
-                i ? (cloud ? static_cast<const void*>(initial.data())
-                           : static_cast<const void*>(&sample))
-                  : static_cast<const void*>(&constants),
-                desc.sizeBytes));
+            d->writeBuffer(*object,
+                 i ? (cloud ? static_cast<const void*>(initial.data())
+                            : static_cast<const void*>(&sample))
+                   : static_cast<const void*>(&constants),
+                 desc.sizeBytes)
+                .requireSuccess();
             if (cloud && i) {
                 resolvedObject = object.get();
                 object->sealHostWrites();
@@ -4093,7 +4149,8 @@ void ordinaryOwnerClearCopy(const std::filesystem::path& directory,
                     binding.textureViewDimensionConstrained = true;
                     binding.textureViewDimension = TextureViewDimension::Texture2D;
                 }
-        const auto compositeLayout = core::shareUnique(d->createOriginalPipelineLayout(definition));
+        const auto compositeLayout =
+            core::shareUnique(d->createOriginalPipelineLayout(definition).takeValue());
         assert(compositeLayout);
         auto desc = pipelineDesc;
         desc.viewport = compositeViewport;
@@ -4104,18 +4161,18 @@ void ordinaryOwnerClearCopy(const std::filesystem::path& directory,
         desc.vertexShader = compositeInput->package().entrypoints[0];
         desc.fragmentShader = compositeInput->package().entrypoints[1];
         const auto created = d->createOriginalSynchronousGraphicsCreation(compositeInput,
-            compositeLayout,
-            desc,
-            {1u, true, metadata, metadata, metadata, metadata},
-            compositeQuotas[2],
-            compositeQuotas[3],
-            id);
+                                  compositeLayout,
+                                  desc,
+                                  {1u, true, metadata, metadata, metadata, metadata},
+                                  compositeQuotas[2],
+                                  compositeQuotas[3])
+                                 .takeValue();
         require(id);
         assert(created);
         compositePipeline = OriginalRegisteredPipeline::shareAcceptedOriginal(
             d->createOriginalArtifactGraphicsPipeline(
-                created, {2u, true, metadata}, compositeQuotas[4]),
-            id);
+                created, {2u, true, metadata}, compositeQuotas[4]))
+                                .takeValue();
         require(id);
         assert(compositePipeline);
         compositeSource = PipelineSource::prepareOriginal(compositePipeline,
@@ -4155,14 +4212,15 @@ void ordinaryOwnerClearCopy(const std::filesystem::path& directory,
             desc.usage = ResourceUsage::StorageBuffer;
             desc.memory = MemoryUsage::CpuToGpu;
             desc.initialState = i == 1u ? ResourceState::ShaderWrite : ResourceState::ShaderRead;
-            auto object = d->createBuffer(desc);
+            auto object = d->createBuffer(desc).takeValue();
             assert(object);
             std::array<renderer::cloud::CloudGpuSample, 769u> initial;
             std::memset(initial.data(), 0x5a, sizeof(initial));
-            requireResult(d->writeBuffer(*object,
-                i ? static_cast<const void*>(initial.data())
-                  : static_cast<const void*>(cloudAsset.cells.data()),
-                desc.sizeBytes));
+            d->writeBuffer(*object,
+                 i ? static_cast<const void*>(initial.data())
+                   : static_cast<const void*>(cloudAsset.cells.data()),
+                 desc.sizeBytes)
+                .requireSuccess();
             if (i == 1u) {
                 rawObject = object.get();
                 object->sealHostWrites();
@@ -4195,23 +4253,25 @@ void ordinaryOwnerClearCopy(const std::filesystem::path& directory,
                         binding.textureViewDimensionConstrained = true;
                         binding.textureViewDimension = TextureViewDimension::Texture2D;
                     }
-            const auto layout = core::shareUnique(d->createOriginalPipelineLayout(definition));
+            const auto layout =
+                core::shareUnique(d->createOriginalPipelineLayout(definition).takeValue());
             assert(layout);
             ComputePipelineDesc desc;
             desc.layout = layout.get();
             desc.shaderPackage = &input->package();
             desc.computeShader = input->package().entrypoints.front();
             const auto receipt = d->createOriginalSynchronousComputeCreation(input,
-                layout,
-                desc,
-                {1u, true, metadata, metadata, metadata, metadata},
-                q[2],
-                q[3],
-                id);
+                                      layout,
+                                      desc,
+                                      {1u, true, metadata, metadata, metadata, metadata},
+                                      q[2],
+                                      q[3])
+                                     .takeValue();
             require(id);
             assert(receipt);
             cloudPipelines[i] = OriginalRegisteredPipeline::shareAcceptedOriginal(
-                d->createOriginalArtifactComputePipeline(receipt, {2u, true, metadata}, q[4]), id);
+                d->createOriginalArtifactComputePipeline(receipt, {2u, true, metadata}, q[4]))
+                                    .takeValue();
             require(id);
             assert(cloudPipelines[i]);
             using Source = OriginalCommandComputePipelineSource;
@@ -5003,7 +5063,7 @@ void ordinaryOwnerClearCopy(const std::filesystem::path& directory,
     };
     std::optional<core::CpuMemoryQuotaLease> pressure;
     auto controllerFence = controlled || mode == 12u || (mode >= 31u && mode <= 34u)
-        ? core::shareUnique(d->createFence())
+        ? core::shareUnique(d->createFence().takeValue())
         : std::shared_ptr<GpuFence>{};
     auto replacementCompletion =
         mode == 28u ? core::makeShared<rhi_metal::MetalRhiCompletionState>() : nullptr;
@@ -5016,11 +5076,12 @@ void ordinaryOwnerClearCopy(const std::filesystem::path& directory,
         sourceQuota->setLimitBytes(metadata - 1u);
     if (mode == 8u || mode == 9u || mode == 11u) {
         const auto rejected = encoder->transition(*textureObject, enter);
-        assert(!rejected.success);
+        assert(!rejected.ok());
         if (mode != 11u)
-            assert(rejected.diagnostics == "RHI-METAL-ORDINARY-BUFFER-INITIALIZATION");
+            assert(
+                rejected.status().diagnosticIdView() == "RHI-METAL-ORDINARY-BUFFER-INITIALIZATION");
         sourceQuota->setLimitBytes(metadata);
-        assert(!encoder->transition(*textureObject, enter).success);
+        assert(!encoder->transition(*textureObject, enter).ok());
         encoder.reset();
         native->abandonUnsubmitted();
         assert(textureObject->state() == ResourceState::Undefined);
@@ -5037,7 +5098,7 @@ void ordinaryOwnerClearCopy(const std::filesystem::path& directory,
     if (compute) {
         const auto rejectedCompute = [&](const CommandValidationResult& result,
                                          const char* expected) {
-            assert(!result.success && result.diagnostics == expected);
+            assert(!result.ok() && result.status().diagnosticIdView() == expected);
             assert(!nativeStats->nativeDispatchEncoded);
             encoder.reset();
             native->abandonUnsubmitted();
@@ -5053,39 +5114,45 @@ void ordinaryOwnerClearCopy(const std::filesystem::path& directory,
         if (mode == 17u) {
             ComputePassDesc wrong;
             wrong.label = "different compute label";
-            assert(!encoder->beginComputePass(wrong));
-            rejectedCompute(encoder->lastValidation(), "RHI-METAL-ORDINARY-PASS-LABEL");
+            const auto rejected = encoder->beginComputePass(wrong);
+            assert(!rejected);
+            rejectedCompute(
+                {false, rejected.status().diagnosticId(), encoder->recordedCommandCount()},
+                "RHI-METAL-ORDINARY-PASS-LABEL");
             return;
         }
         auto pass = encoder->beginComputePass({});
         if (!pass)
             std::fprintf(stderr,
                 "ordinary compute begin: %s\n",
-                encoder->lastValidation().diagnostics.c_str());
+                arp::core::pmr::String(
+                    pass.status().diagnosticIdView(), &arp::core::defaultCpuMemoryResource())
+                    .c_str());
         assert(pass);
-        requireResult(pass->setPipeline(*computePipeline));
+        requireResult(pass.value()->setPipeline(*computePipeline));
         if (mode == 18u) {
-            rejectedCompute(pass->bindDescriptorSet(1u, *computeSet->originalObject()),
+            rejectedCompute(pass.value()->bindDescriptorSet(1u, *computeSet->originalObject()),
                 "RHI-METAL-ORDINARY-DESCRIPTOR-INPUT");
             return;
         }
-        requireResult(pass->bindDescriptorSet(0u, *computeSet->originalObject()));
+        requireResult(pass.value()->bindDescriptorSet(0u, *computeSet->originalObject()));
         if (mode == 14u) {
-            rejectedCompute(pass->dispatch(2u, 2u, 3u), "RHI-METAL-ORDINARY-SCALAR-INPUT");
+            rejectedCompute(pass.value()->dispatch(2u, 2u, 3u), "RHI-METAL-ORDINARY-SCALAR-INPUT");
             return;
         }
         if (mode == 16u) {
             domainQuota->setLimitBytes(metadata - 1u);
-            const auto rejected = pass->dispatch(3u, 2u, 3u);
-            assert(!rejected.success && rejected.diagnostics == "RHI-DISPATCH-DOMAIN-QUOTA");
+            const auto rejected = pass.value()->dispatch(3u, 2u, 3u);
+            assert(!rejected.ok()
+                && rejected.status().diagnosticIdView() == "RHI-DISPATCH-DOMAIN-QUOTA");
             domainQuota->setLimitBytes(metadata);
             assert(domain->diagnostic());
-            assert(!pass->dispatch(3u, 2u, 3u).success);
+            assert(!pass.value()->dispatch(3u, 2u, 3u).ok());
             rejectedCompute(rejected, "RHI-DISPATCH-DOMAIN-QUOTA");
             return;
         }
-        requireResult(pass->dispatch(3u, 2u, 3u));
-        requireResult(pass->end());
+        requireResult(pass.value()->dispatch(3u, 2u, 3u));
+        requireResult(pass.value()->end());
     }
     requireResult(encoder->transition(*textureObject, enter));
     if (sampled)
@@ -5098,29 +5165,31 @@ void ordinaryOwnerClearCopy(const std::filesystem::path& directory,
         if (!render)
             std::fprintf(stderr,
                 "ordinary owner begin: %s\n",
-                encoder->lastValidation().diagnostics.c_str());
+                arp::core::pmr::String(
+                    render.status().diagnosticIdView(), &arp::core::defaultCpuMemoryResource())
+                    .c_str());
         assert(render);
         if (mode == 1u) {
             encoder.reset();
-            render.reset();
+            std::move(render).takeValue().reset();
         } else if (mode == 2u) {
-            assert(!render->setViewport({0.f, 0.f, 4.f, 4.f, 0.f, 1.f}).success);
+            assert(!render.value()->setViewport({0.f, 0.f, 4.f, 4.f, 0.f, 1.f}).ok());
         } else if (mode == 13u) {
-            requireResult(render->setPipeline(*pipeline));
+            requireResult(render.value()->setPipeline(*pipeline));
             auto substituted = pipelineDesc.viewport;
             substituted.width = 3.f;
-            assert(!render->setViewport(substituted).success);
+            assert(!render.value()->setViewport(substituted).ok());
         } else {
-            requireResult(render->setPipeline(*pipeline));
-            requireResult(render->setViewport(pipelineDesc.viewport));
-            requireResult(render->setScissor(pipelineDesc.scissor));
-            requireResult(render->bindDescriptorSet(0u, *setSource->originalObject()));
-            requireResult(render->draw(3u, 1u, 0u, 0u));
+            requireResult(render.value()->setPipeline(*pipeline));
+            requireResult(render.value()->setViewport(pipelineDesc.viewport));
+            requireResult(render.value()->setScissor(pipelineDesc.scissor));
+            requireResult(render.value()->bindDescriptorSet(0u, *setSource->originalObject()));
+            requireResult(render.value()->draw(3u, 1u, 0u, 0u));
             if (sampled)
                 assert(nativeStats->nativeDepthStencilAttachmentRecorded
                     && nativeStats->nativeDepthStencilStateBound);
-            requireResult(render->end());
-            render.reset();
+            requireResult(render.value()->end());
+            std::move(render).takeValue().reset();
             requireResult(encoder->transition(*textureObject, leave));
             if (mode == 7u) {
                 TransferPassDesc substituted;
@@ -5142,14 +5211,15 @@ void ordinaryOwnerClearCopy(const std::filesystem::path& directory,
                     for (unsigned pass = 0u; pass < 2u; ++pass) {
                         auto compute = encoder->beginComputePass({});
                         assert(compute);
-                        requireResult(compute->setPipeline(*cloudPipelines[pass]));
-                        requireResult(
-                            compute->bindDescriptorSet(0u, *cloudSets[pass]->originalObject()));
+                        requireResult(compute.value()->setPipeline(*cloudPipelines[pass]));
+                        requireResult(compute.value()->bindDescriptorSet(
+                            0u, *cloudSets[pass]->originalObject()));
                         if (mode == 27u) {
-                            const auto refused = compute->dispatch(2u, 1u, 1u);
-                            assert(!refused.success
-                                && refused.diagnostics == "RHI-METAL-ORDINARY-SCALAR-INPUT");
-                            compute.reset();
+                            const auto refused = compute.value()->dispatch(2u, 1u, 1u);
+                            assert(!refused.ok()
+                                && refused.status().diagnosticIdView()
+                                    == "RHI-METAL-ORDINARY-SCALAR-INPUT");
+                            std::move(compute).takeValue().reset();
                             encoder.reset();
                             native->abandonUnsubmitted();
                             requireRestored();
@@ -5161,45 +5231,50 @@ void ordinaryOwnerClearCopy(const std::filesystem::path& directory,
                                 "METAL_ORDINARY_CLOUD_TUPLE_REJECTION_PASS noDispatch=true noSubmit=true rollback=true cloudFrames=0");
                             return;
                         }
-                        requireResult(compute->dispatch(
+                        requireResult(compute.value()->dispatch(
                             cloudPlan.dispatchGroups.width, cloudPlan.dispatchGroups.height, 1u));
-                        requireResult(compute->end());
-                        compute.reset();
+                        requireResult(compute.value()->end());
+                        std::move(compute).takeValue().reset();
                         auto& object = pass ? *resolvedObject : *rawObject;
                         requireResult(encoder->transition(object, cloudReadBarriers[pass]));
                     }
                 requireResult(encoder->transition(*outputObject, outputEnter));
                 auto composite = encoder->beginRenderPass(compositePass);
                 assert(composite);
-                requireResult(composite->setPipeline(*compositePipeline));
-                requireResult(composite->setViewport(compositeViewport));
-                requireResult(composite->setScissor(pipelineDesc.scissor));
-                requireResult(composite->bindDescriptorSet(0u, *compositeSet->originalObject()));
-                requireResult(composite->draw(3u, 1u, 0u, 0u));
-                requireResult(composite->end());
-                composite.reset();
+                requireResult(composite.value()->setPipeline(*compositePipeline));
+                requireResult(composite.value()->setViewport(compositeViewport));
+                requireResult(composite.value()->setScissor(pipelineDesc.scissor));
+                requireResult(
+                    composite.value()->bindDescriptorSet(0u, *compositeSet->originalObject()));
+                requireResult(composite.value()->draw(3u, 1u, 0u, 0u));
+                requireResult(composite.value()->end());
+                std::move(composite).takeValue().reset();
                 requireResult(encoder->transition(*outputObject, outputLeave));
             }
             auto transfer = encoder->beginTransferPass({});
             if (!transfer)
                 std::fprintf(stderr,
                     "ordinary transfer begin: %s\n",
-                    encoder->lastValidation().diagnostics.c_str());
+                    arp::core::pmr::String(transfer.status().diagnosticIdView(),
+                        &arp::core::defaultCpuMemoryResource())
+                        .c_str());
             assert(transfer);
             if (mode == 5u) {
                 auto wrong = copy;
                 wrong.bufferOffsetBytes = 256u;
-                assert(!transfer->copyTextureToBuffer(wrong).success);
+                assert(!transfer.value()->copyTextureToBuffer(wrong).ok());
             } else {
-                requireResult(transfer->copyTextureToBuffer(copy));
-                requireResult(transfer->end());
-                transfer.reset();
+                requireResult(transfer.value()->copyTextureToBuffer(copy));
+                requireResult(transfer.value()->end());
+                std::move(transfer).takeValue().reset();
                 auto command = encoder->finish();
                 if (!command)
                     std::fprintf(stderr,
                         "ordinary owner finish: %s\n",
-                        encoder->lastValidation().diagnostics.c_str());
-                assert(command && command->commandCount() == commandCount);
+                        arp::core::pmr::String(command.status().diagnosticIdView(),
+                            &arp::core::defaultCpuMemoryResource())
+                            .c_str());
+                assert(command && command.value()->commandCount() == commandCount);
                 assert(allocations == core::defaultCpuAllocator().stats().allocationCount);
                 if (mode == 29u || mode == 30u) {
                     auto hold = test::MetalCommandCancellationFixture::holdCommit(registry);
@@ -5212,8 +5287,8 @@ void ordinaryOwnerClearCopy(const std::filesystem::path& directory,
                         && !busyStats.nativeQueueSubmitCount && !completion->isComplete()
                         && !native->originalQueueAcceptance());
                     assert(beforeBusy == core::defaultCpuAllocator().stats().allocationCount);
-                    const auto busy = d->queue().submit(*command);
-                    assert(!busy.success && !busy.workAccepted
+                    const auto busy = d->queue().submit(*command.value());
+                    assert(!busy.success && !busy.accepted()
                         && busy.diagnostics == "RHI-QUEUE-ACCEPTANCE-BUSY");
                     assert(!native->readbackWasSubmitted() && !native->recordingPoisoned()
                         && !completion->isComplete() && !native->originalQueueAcceptance());
@@ -5230,10 +5305,12 @@ void ordinaryOwnerClearCopy(const std::filesystem::path& directory,
                         wrongStats, replacementCompletion, {}, 0u, {}, 0u, diagnostic));
                     assert(diagnostic == "RHI-QUEUE-ACCEPTANCE-COMPLETION-OWNER"
                         && !wrongStats.nativeQueueSubmitCount);
+                    assert(!replacementCompletion->isComplete()
+                        && completion->poll().state == GpuCompletionState::Failed);
                     assert(!native->originalQueueAcceptance());
-                    command.reset();
+                    std::move(command).takeValue().reset();
                 } else if (mode == 4u || mode == 30u)
-                    command.reset();
+                    std::move(command).takeValue().reset();
                 else {
                     std::shared_ptr<rhi_metal::MetalRhiNativeSharedEventPayload> gate;
                     std::shared_ptr<rhi_metal::MetalRhiNativeCommandPayload> blocker;
@@ -5279,13 +5356,13 @@ void ordinaryOwnerClearCopy(const std::filesystem::path& directory,
                             requireNativeResultWithoutOwnerPublication(*completion);
                         assert(textureObject->originalCommittedStateDiagnostic(
                             enter.textureSubresources));
-                        assert(rhi::acceptRecordedCommandOwnership(*command));
+                        assert(rhi::acceptRecordedCommandOwnership(*command.value()));
                         assert(textureObject->originalCommittedStateDiagnostic(
                             enter.textureSubresources));
                         std::puts(
                             "METAL_ORIGINAL_ACCEPTANCE_BEFORE_PUBLICATION_PASS actualResultArrived=true acknowledgementDoesNotPoll=true originalJournalPending=true");
                     } else {
-                        requireResult(d->queue().submit(*command, controllerFence.get()));
+                        requireResult(d->queue().submit(*command.value(), controllerFence.get()));
                     }
                     const auto acceptance = native->originalQueueAcceptance();
                     assert(!rhi_metal::MetalOriginalQueueAcceptance::validateOriginal(acceptance)
@@ -5311,9 +5388,9 @@ void ordinaryOwnerClearCopy(const std::filesystem::path& directory,
                         queueSequence->previous = acceptance;
                     }
                     if (controlled) {
-                        sequence->history.onSubmitted(controllerToken, controllerFence);
+                        sequence->history.onSubmitted(controllerToken, completion);
                         if (!sequence->submitted)
-                            sequence->firstWriterFence = controllerFence;
+                            sequence->firstWriterFence = completion;
                     }
                     if (mode == 12u || mode == 31u || mode == 32u || mode == 33u || mode == 34u
                         || (compute && mode == 19u)) {
@@ -5334,7 +5411,7 @@ void ordinaryOwnerClearCopy(const std::filesystem::path& directory,
                                 assert(object->originalCommittedStateDiagnostic());
                         if (controlled) {
                             assert(sequence->submitted == 1u
-                                && sequence->firstWriterFence->isSignaled());
+                                && sequence->firstWriterFence->completed());
                             assert(!controllerFence->isSignaled() && !sequence->history.idle());
                             const auto refused = sequence->history.releaseIdle();
                             assert(!refused.success
@@ -5377,7 +5454,7 @@ void ordinaryOwnerClearCopy(const std::filesystem::path& directory,
                         }
                         native->poisonRecording("TEST-METAL-ORDINARY-LATE-POISON");
                         native->abandonUnsubmitted();
-                        command.reset();
+                        std::move(command).takeValue().reset();
                         encoder.reset();
                         assert(!completion->isComplete() && !native->recordingPoisoned());
                         native.reset();
@@ -5417,7 +5494,7 @@ void ordinaryOwnerClearCopy(const std::filesystem::path& directory,
                                     !std::strcmp(error.what(), "RHI-METAL-FENCE-SUBMISSION-FAILED");
                             }
                             assert(failedFence && controllerFence->isSignaled());
-                            blocker->preparedCompletionState()->wait();
+                            blocker->preparedCompletionState()->wait().requireSuccess();
                             assert(completion->outcome()
                                 == rhi_metal::MetalRhiCompletionState::Outcome::Failed);
                             assert(textureObject->originalCommittedStateDiagnostic(
@@ -5451,9 +5528,13 @@ void ordinaryOwnerClearCopy(const std::filesystem::path& directory,
                             assert(controllerFence->isSignaled());
                         }
                     }
-                    completion->wait();
+                    const auto completionStatus = completion->wait();
+                    assert(completionStatus.ok() != (compute && mode == 19u));
+                    if (!completionStatus)
+                        assert(completionStatus.diagnosticIdView()
+                            == "RHI-METAL-FENCE-SUBMISSION-FAILED");
                     if (blocker)
-                        blocker->preparedCompletionState()->wait();
+                        blocker->preparedCompletionState()->wait().requireSuccess();
                     if (compute && mode == 19u) {
                         assert(completion->outcome()
                             == rhi_metal::MetalRhiCompletionState::Outcome::Failed);
@@ -5888,7 +5969,7 @@ void ordinaryCloudResize(const std::filesystem::path& directory, unsigned slotCo
     assert(sequence.submitted == 1u && !sequence.frame.historyUsed);
     const auto firstPhase = sequence.frame.parameters.jitter.z;
     const auto domain = rhi_metal::metalRhiOriginalSubmissionDomain(*d);
-    assert(domain && sequence.firstWriterFence->isSignaled() && sequence.history.idle());
+    assert(domain && sequence.firstWriterFence->completed() && sequence.history.idle());
     sequence.retiredToken = sequence.history.token();
     std::array<std::weak_ptr<const rhi::OriginalCommandBufferLease>, 6u> retired;
     for (unsigned slot = 0u; slot < slotCount; ++slot) {

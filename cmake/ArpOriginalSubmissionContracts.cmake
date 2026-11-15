@@ -8,7 +8,7 @@ add_executable(arp_rhi_original_submission_read_tests
     "${CMAKE_CURRENT_LIST_DIR}/../tests/contract/rhi_original_submission_read_tests.cpp")
 target_include_directories(arp_rhi_original_submission_read_tests PRIVATE
     "${_arp_original_submission_root}/." "${_arp_original_submission_root}/src")
-target_link_libraries(arp_rhi_original_submission_read_tests PRIVATE arp_rhi_semantics)
+target_link_libraries(arp_rhi_original_submission_read_tests PRIVATE arp_rhi arp_rhi_semantics)
 if(MSVC)
     target_compile_options(arp_rhi_original_submission_read_tests PRIVATE /UNDEBUG)
 else()
@@ -26,6 +26,7 @@ add_executable(arp_rhi_original_submission_completion_tests
 target_include_directories(arp_rhi_original_submission_completion_tests PRIVATE
     "${_arp_original_submission_root}/." "${_arp_original_submission_root}/src")
 target_link_libraries(arp_rhi_original_submission_completion_tests PRIVATE arp_rhi arp_rhi_semantics)
+target_link_libraries(arp_rhi_original_submission_completion_tests PRIVATE arp_rhi_null)
 if(MSVC)
     target_compile_options(arp_rhi_original_submission_completion_tests PRIVATE /UNDEBUG)
 else()

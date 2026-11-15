@@ -1,7 +1,11 @@
 #pragma once
+
 #include "original_accepted_graphics_pipeline_factory_fixture.h"
 #include "original_general_shader_resources_projection_fixture.h"
 #include "original_target_memory_fixture.h"
+#include "rhi/frontend/pipeline/pipeline_graphics_input.h"
+#include "rhi/frontend/resource/resource_device_validation.h"
+#include "rhi/frontend/resource/resource_loss_validation.h"
 #include "webgpu_ordinary_pipeline_fixture.h"
 
 namespace arp::test {

@@ -28,7 +28,7 @@ bool legacySceneRuntimeReportAbiMatches(const arp::renderer::SceneRuntimePipelin
     if (!expectedSuccess)
         return result.backendReportCount == 0u && !result.diagnostics.empty();
     return result.backendReportCount == 4u && result.diagnostics.empty()
-        && result.planRequest.frame == payload.rendererFrame
+        && result.planRequest.frame == &*payload.rendererFrame
         && result.framePlan.drawPlans.size() == 1u && result.bridgedFramePlan.success
         && result.backendReports[0].backend == arp::rhi::Backend::Null
         && result.backendReports[3].backend == arp::rhi::Backend::WebGPU;

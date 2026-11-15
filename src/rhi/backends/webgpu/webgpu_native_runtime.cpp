@@ -8,7 +8,7 @@
 #include "rhi/backends/webgpu/webgpu_native_payloads.h"
 #include "rhi/backends/webgpu/webgpu_native_string_view.h"
 #include "rhi/backends/webgpu/webgpu_original_device_native_loss.h"
-#include "rhi/frontend/transfer_readback_statistics.h"
+#include "rhi/frontend/transfer/transfer_readback_statistics.h"
 
 #include <algorithm>
 #include <array>
@@ -40,7 +40,9 @@ EM_JS_DEPS(arpWebGpuNativeMapReceipt, "$stackSave,$stackRestore,$getWasmTableEnt
 
 namespace arp::rhi_webgpu {
 
-WebGpuOriginalDeviceLossSource::WebGpuOriginalDeviceLossSource()
+WebGpuOriginalDeviceLossSource::WebGpuOriginalDeviceLossSource(
+    std::shared_ptr<const rhi::DeviceDiagnosticChannel> diagnostics)
+    : diagnostics_(std::move(diagnostics))
 {
 #if defined(ARP_RHI_WEBGPU_NATIVE_RUNTIME_HAS_NATIVE)
     if (webGpuNativeDeviceAvailable())
@@ -132,7 +134,7 @@ const char* WebGpuNativeBufferMapReceipt::validateRetainedRange(
 #endif
 }
 
-bool WebGpuNativeInvocation::guarded(void (*invoke)(void*) noexcept, void* self) noexcept
+bool WebGpuNativeInvocation::guarded(void (*invoke)(void*), void* self) noexcept
 {
 #if defined(ARP_RHI_WEBGPU_NATIVE_RUNTIME_HAS_NATIVE)
     // The C thunk has only scalar/POD locals, so a foreign exception cannot
@@ -160,7 +162,7 @@ bool WebGpuNativeInvocation::guarded(void (*invoke)(void*) noexcept, void* self)
 #endif
 }
 
-void WebGpuNativeBufferMapReceipt::invokeMap(void* userdata) noexcept
+void WebGpuNativeBufferMapReceipt::invokeMap(void* userdata)
 {
 #if defined(ARP_RHI_WEBGPU_NATIVE_RUNTIME_HAS_NATIVE)
     auto& self = *static_cast<WebGpuNativeBufferMapReceipt*>(userdata);
@@ -180,7 +182,7 @@ void WebGpuNativeBufferMapReceipt::invokeMap(void* userdata) noexcept
 #endif
 }
 
-void WebGpuNativeBufferMapReceipt::invokeRead(void* userdata) noexcept
+void WebGpuNativeBufferMapReceipt::invokeRead(void* userdata)
 {
 #if defined(ARP_RHI_WEBGPU_NATIVE_RUNTIME_HAS_NATIVE)
     auto& self = *static_cast<WebGpuNativeBufferMapReceipt*>(userdata);
@@ -194,7 +196,7 @@ void WebGpuNativeBufferMapReceipt::invokeRead(void* userdata) noexcept
 #endif
 }
 
-void WebGpuNativeBufferMapReceipt::invokeUnmap(void* userdata) noexcept
+void WebGpuNativeBufferMapReceipt::invokeUnmap(void* userdata)
 {
 #if defined(ARP_RHI_WEBGPU_NATIVE_RUNTIME_HAS_NATIVE)
     auto& self = *static_cast<WebGpuNativeBufferMapReceipt*>(userdata);
@@ -220,7 +222,7 @@ const char* WebGpuNativeBufferMapReceipt::start() noexcept
     return nullptr;
 }
 
-void WebGpuNativeBufferMapReceipt::invokeDestroy(void* userdata) noexcept
+void WebGpuNativeBufferMapReceipt::invokeDestroy(void* userdata)
 {
 #if defined(ARP_RHI_WEBGPU_NATIVE_RUNTIME_HAS_NATIVE)
     wgpuBufferDestroy(
@@ -2006,12 +2008,11 @@ bool webGpuNativeDeviceLost() noexcept
 #endif
 }
 
-rhi::PrototypeCommandBatchCapabilities webGpuNativePrototypeBatchCapabilities() noexcept
+static bool webGpuNativeOwningBatchApisAvailable() noexcept
 {
-    rhi::PrototypeCommandBatchCapabilities caps;
 #if defined(ARP_RHI_WEBGPU_NATIVE_RUNTIME_HAS_NATIVE)
     if (!webGpuNativeDeviceAvailable() || webGpuNativeDeviceLost())
-        return caps;
+        return false;
     auto device = emscripten_webgpu_get_device();
     const bool receipts = device
         && EM_ASM_INT(
@@ -2029,16 +2030,79 @@ rhi::PrototypeCommandBatchCapabilities webGpuNativePrototypeBatchCapabilities() 
             device);
     if (device)
         wgpuDeviceRelease(device);
-    if (receipts) {
+    return receipts;
+#else
+    return false;
+#endif
+}
+
+rhi::OwnedTransferCommandBatchCapabilities webGpuNativeOwnedTransferBatchCapabilities() noexcept
+{
+    rhi::OwnedTransferCommandBatchCapabilities c;
+#if defined(ARP_RHI_WEBGPU_NATIVE_RUNTIME_HAS_NATIVE)
+    if (!webGpuNativeOwningBatchApisAvailable())
+        return c;
+    auto device = emscripten_webgpu_get_device();
+    const auto facts = EM_ASM_INT(
+        {
+            // clang-format off
+        const d=WebGPU.getJsObject($0);
+        const encoder=globalThis.GPUCommandEncoder?.prototype;
+        const buffer=globalThis.GPUBuffer?.prototype;
+        if(!d || typeof d.createBuffer!=='function') return 0;
+        return (typeof encoder?.copyBufferToBuffer==='function' ? 1 : 0)
+            | (typeof encoder?.copyBufferToTexture==='function'
+                && typeof buffer?.getMappedRange==='function' && typeof buffer?.unmap==='function' ? 2 : 0);
+        // clang-format on
+        },
+        device);
+    if (device)
+        wgpuDeviceRelease(device);
+    if (facts) {
+        c.contractVersion = rhi::OwnedTransferCommandBatchContract::version;
+        c.mode = rhi::CapabilityMode::Native;
+        c.ownedRecordingPayload = c.nonblockingFinishSubmit = c.nativeCompletion =
+            c.resourceIdentityAndSealValidation = true;
+        c.bufferCopies = (facts & 1) != 0;
+#if defined(WGPU_TEXEL_COPY_BUFFER_INFO_INIT)
+        c.ownedTextureStaging = (facts & 2) != 0;
+#endif
+    }
+#endif
+    return c;
+}
+
+rhi::OwnedGraphicsCommandBatchCapabilities webGpuNativeOwnedGraphicsBatchCapabilities() noexcept
+{
+    rhi::OwnedGraphicsCommandBatchCapabilities caps;
+    if (webGpuNativeOwningBatchApisAvailable()) {
+        caps.contractVersion = rhi::OwnedGraphicsCommandBatchContract::version;
+        caps.mode = rhi::CapabilityMode::Native;
+        caps.ownedRecordingPayload = true;
+        caps.immutableDescriptorCapture = true;
+        caps.initializedIndexValidation = true;
+        caps.nonblockingFinishSubmit = true;
+        caps.nativeCompletion = true;
+        caps.acquiredImageLeaseValidation = true;
+    }
+    return caps;
+}
+
+rhi::PrototypeCommandBatchCapabilities webGpuNativePrototypeBatchCapabilities() noexcept
+{
+    rhi::PrototypeCommandBatchCapabilities caps;
+    if (webGpuNativeOwningBatchApisAvailable()) {
+#if defined(WGPU_TEXEL_COPY_BUFFER_INFO_INIT)
         caps.contractVersion = rhi::PrototypeCommandBatchContract::version;
+#else
+        caps.contractVersion = 4u;
+#endif
         caps.mode = rhi::PrototypeCommandBatchMode::Prototype;
-        // Versioned implementation guarantees, gated by the actual API facts.
         caps.boundedRecording = true;
         caps.nativeCompletion = true;
         caps.passBoundaryOrdering = true;
         caps.acquiredImageLeaseValidation = true;
     }
-#endif
     return caps;
 }
 
@@ -2159,7 +2223,7 @@ WebGpuNativeDeviceLimits webGpuNativeDeviceLimits() noexcept
 {
     WebGpuNativeDeviceLimits limits;
 #if defined(__EMSCRIPTEN__)
-    // BindlessCross/1: the created device is the sole execution authority.
+    // The created device is the sole limits authority.
     // Adapter limits/bootstrap dictionaries may only plan requestDevice.
     // Missing, malformed or unrepresentable values remain unavailable.
     limits.maxBufferSize = static_cast<std::uint64_t>(EM_ASM_DOUBLE({
@@ -2455,7 +2519,7 @@ bool webGpuNativeDeviceSupportsStorageBuffer() noexcept
 #endif
 }
 
-bool webGpuNativeDeviceSupportsSceneGeometryRayQuery() noexcept
+bool webGpuNativeDeviceSupportsStructuredStorageBufferPair() noexcept
 {
 #if defined(ARP_RHI_WEBGPU_NATIVE_RUNTIME_HAS_NATIVE)
     if (!browserWebGpuEnvironmentAvailable()) {

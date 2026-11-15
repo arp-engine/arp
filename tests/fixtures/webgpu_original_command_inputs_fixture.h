@@ -310,7 +310,8 @@ public:
             *texture,
             {"full original graphics input view", desc.format, TextureUsage::RenderAttachment},
             {true, true},
-            registry);
+            registry)
+                        .takeValue();
         assert(view);
         registry->registerTextureView(*view);
         const auto viewId = view->id();

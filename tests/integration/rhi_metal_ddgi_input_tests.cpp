@@ -6,6 +6,7 @@
 #include "rhi/backends/metal/metal_native_resources.h"
 #include "rhi/backends/null/null_backend.h"
 #include "tests/fixtures/flat_terrain_surface.h"
+#include "tests/fixtures/submission_completion.h"
 
 #include <algorithm>
 #include <array>
@@ -54,7 +55,7 @@ void verifyPendingInput(arp::rhi::GpuDevice& device, bool updateHistory)
     PipelineLayoutDesc layoutDesc;
     layoutDesc.descriptorLayouts.push_back(setLayout);
     layoutDesc.descriptorSets.push_back({0u, setLayout.name});
-    auto layout = device.createPipelineLayout(layoutDesc);
+    auto layout = device.createPipelineLayout(layoutDesc).takeValue();
     assert(layout);
     const core::pmr::String prefix = ARP_INPUT_SHADER_DIR "/ddgi_sampling_consumer";
     ShaderPackageDesc package;
@@ -80,33 +81,42 @@ void verifyPendingInput(arp::rhi::GpuDevice& device, bool updateHistory)
     pipelineDesc.layout = layout.get();
     pipelineDesc.shaderPackage = &package;
     pipelineDesc.computeShader = package.entrypoints[0];
-    auto pipeline = device.createComputePipeline(pipelineDesc);
+    auto pipeline = device.createComputePipeline(pipelineDesc).takeValue();
     pipelineDesc.computeShader = package.entrypoints[1];
-    auto reader = device.createComputePipeline(pipelineDesc);
-    auto cache = device.createTexture({"DepthCachePrecision",
-        {256u, 1u, 1u},
-        TextureFormat::Rgba16Float,
-        TextureUsage::Storage,
-        MemoryUsage::GpuOnly,
-        ResourceState::Undefined});
+    auto reader = device.createComputePipeline(pipelineDesc).takeValue();
+    auto cache = device
+                     .createTexture({"DepthCachePrecision",
+                         {256u, 1u, 1u},
+                         TextureFormat::Rgba16Float,
+                         TextureUsage::Storage,
+                         MemoryUsage::GpuOnly,
+                         ResourceState::Undefined})
+                     .takeValue();
     assert(cache && reader);
-    auto cacheView = device.createTextureView(
-        *cache, {"DepthCachePrecision", TextureFormat::Rgba16Float, TextureUsage::Storage});
+    auto cacheView =
+        device
+            .createTextureView(
+                *cache, {"DepthCachePrecision", TextureFormat::Rgba16Float, TextureUsage::Storage})
+            .takeValue();
     assert(cacheView);
     constexpr unsigned outputBytes = 257u * 16u;
-    auto output = device.createBuffer({"SamplingOutput",
-        outputBytes,
-        ResourceUsage::StorageBuffer | ResourceUsage::CopySrc,
-        MemoryUsage::GpuOnly,
-        ResourceState::Undefined});
-    auto readback = device.createBuffer({"SamplingReadback",
-        outputBytes,
-        ResourceUsage::CopyDst,
-        MemoryUsage::GpuToCpu,
-        ResourceState::CopyDst});
-    auto arena = device.createDescriptorArena({"SamplingConsumer", 1u, 3u});
+    auto output = device
+                      .createBuffer({"SamplingOutput",
+                          outputBytes,
+                          ResourceUsage::StorageBuffer | ResourceUsage::CopySrc,
+                          MemoryUsage::GpuOnly,
+                          ResourceState::Undefined})
+                      .takeValue();
+    auto readback = device
+                        .createBuffer({"SamplingReadback",
+                            outputBytes,
+                            ResourceUsage::CopyDst,
+                            MemoryUsage::GpuToCpu,
+                            ResourceState::CopyDst})
+                        .takeValue();
+    auto arena = device.createDescriptorArena({"SamplingConsumer", 1u, 3u}).takeValue();
     assert(pipeline && output && readback && arena);
-    auto set = arena->allocateDescriptorSet({"SamplingConsumer", setLayout});
+    auto set = arena->allocateDescriptorSet({"SamplingConsumer", setLayout}).takeValue();
     assert(set);
     assert(
         set->write({0u,
@@ -125,35 +135,34 @@ void verifyPendingInput(arp::rhi::GpuDevice& device, bool updateHistory)
                        DescriptorResourceKind::TextureView})
             .success);
     const auto record = [&] {
-        auto encoder = device.createCommandEncoder({"SamplingConsumer"});
-        assert(encoder->transition(*output, output->state(), ResourceState::ShaderWrite).success);
+        auto encoder = device.createCommandEncoder({"SamplingConsumer"}).takeValue();
+        assert(encoder->transition(*output, output->state(), ResourceState::ShaderWrite).ok());
         const TextureSubresourceRange cacheRange{0u, 1u, 0u, 1u, TextureAspect::Color};
         assert(encoder->transition(*cache, cacheRange, cache->state(), ResourceState::ShaderWrite)
-                .success);
+                .ok());
         auto pass = encoder->beginComputePass({"SamplingConsumer"});
-        assert(pass && pass->setPipeline(*pipeline).success);
-        assert(pass->bindDescriptorSet(0u, *set).success);
-        assert(pass->dispatch(4u, 1u, 1u).success && pass->end().success);
+        assert(pass && pass.value()->setPipeline(*pipeline).ok());
+        assert(pass.value()->bindDescriptorSet(0u, *set).ok());
+        assert(pass.value()->dispatch(4u, 1u, 1u).ok() && pass.value()->end().ok());
         assert(encoder
                 ->transition(
                     *cache, cacheRange, ResourceState::ShaderWrite, ResourceState::ShaderRead)
-                .success);
+                .ok());
         auto readPass = encoder->beginComputePass({"DepthCachePrecisionRead"});
-        assert(readPass && readPass->setPipeline(*reader).success);
-        assert(readPass->bindDescriptorSet(0u, *set).success);
-        assert(readPass->dispatch(4u, 1u, 1u).success && readPass->end().success);
-        assert(encoder->transition(*output, ResourceState::ShaderWrite, ResourceState::CopySrc)
-                .success);
+        assert(readPass && readPass.value()->setPipeline(*reader).ok());
+        assert(readPass.value()->bindDescriptorSet(0u, *set).ok());
+        assert(readPass.value()->dispatch(4u, 1u, 1u).ok() && readPass.value()->end().ok());
+        assert(
+            encoder->transition(*output, ResourceState::ShaderWrite, ResourceState::CopySrc).ok());
         auto copy = encoder->beginTransferPass({"SamplingReadback"});
         assert(copy
-            && copy->copyBufferToBuffer({output->id(), readback->id(), 0u, 0u, outputBytes})
-                .success);
-        assert(copy->end().success);
-        return encoder->finish();
-    };
-    const auto fence = [&] {
-        auto owner = core::makeShared<core::UniquePtr<GpuFence>>(device.createFence());
-        return std::shared_ptr<GpuFence>(owner, owner->get());
+            && copy.value()
+                ->copyBufferToBuffer({output->id(), readback->id(), 0u, 0u, outputBytes})
+                .ok());
+        assert(copy.value()->end().ok());
+        auto finished = encoder->finish();
+        finished.status().requireSuccess();
+        return std::move(finished).takeValue();
     };
     const auto read = [&](float expected) {
         std::array<float, 257u * 4u> sampled{};
@@ -188,18 +197,19 @@ void verifyPendingInput(arp::rhi::GpuDevice& device, bool updateHistory)
     // slot-acquisition fixture is Null; this is not a native window claim.
     auto slotDevice = createNullDevice();
     auto swapchain =
-        slotDevice->createSwapchain({"Admission", {16u, 16u}, TextureFormat::Bgra8Unorm, 2u});
+        slotDevice->createSwapchain({"Admission", {16u, 16u}, TextureFormat::Bgra8Unorm, 2u})
+            .takeValue();
     platform::FrameInputAdmission admission;
     auto commands = record();
-    auto completedA = fence();
-    auto gate = device.createTimelineSemaphore(0u);
-    assert(commands && completedA && gate && swapchain);
-    assert(device.queue()
-            .submit(*commands, gate.get(), 1u, nullptr, 0u, completedA.get())
-            .hasAcceptedWork());
+    std::shared_ptr<const GpuCompletion> completedA;
+    auto gate = device.createTimelineSemaphore(0u).takeValue();
+    assert(commands && gate && swapchain);
+    assert(tests::submitWithCompletion(
+        device.queue(), *commands, gate.get(), 1u, nullptr, 0u, completedA)
+            .accepted());
     const bool acceptedA = updateHistory ? ddgi.acceptPreparedHistory(tokenA, completedA)
                                          : ddgi.acceptPreparedInput(tokenA, completedA);
-    const bool pendingA = !completedA->isSignaled();
+    const bool pendingA = !completedA->completed();
     const auto deferred = admission.acquire(*swapchain, [&](std::uint32_t slot) {
         return ddgi.inputSlotReady(slot);
     });
@@ -207,7 +217,7 @@ void verifyPendingInput(arp::rhi::GpuDevice& device, bool updateHistory)
     push.probeGridOriginHysteresis[0] = 1.0f;
     const auto preparedB = ddgi.prepareProbeUpdateSchedule(push, 1u);
     gate->signal(1u); // Always unblock before asserting observations after submit.
-    completedA->wait();
+    assert(completedA->wait().ok());
     device.waitIdle();
     assert(acceptedA && pendingA && deferred.status == AcquireStatus::NotReady);
     assert(!preparedB.success && preparedB.diagnostics == "DDGI-INPUT-SLOT-NOT-READY");
@@ -220,11 +230,11 @@ void verifyPendingInput(arp::rhi::GpuDevice& device, bool updateHistory)
     assert(ddgi.prepareProbeUpdateSchedule(push, 1u).success);
     const auto tokenB = ddgi.preparedHistoryToken();
     auto commandsB = record();
-    auto completedB = fence();
-    assert(device.queue().submit(*commandsB, completedB.get()).hasAcceptedWork());
+    std::shared_ptr<const GpuCompletion> completedB;
+    assert(tests::submitWithCompletion(device.queue(), *commandsB, completedB).accepted());
     assert(updateHistory ? ddgi.acceptPreparedHistory(tokenB, completedB)
                          : ddgi.acceptPreparedInput(tokenB, completedB));
-    completedB->wait();
+    assert(completedB->wait().ok());
     device.waitIdle();
     const auto actualB = read(1.0f);
     if (!updateHistory)
@@ -249,7 +259,7 @@ int main()
     desc.memoryBudgetBytes = 64u * 1024u * 1024u;
     desc.uploadStagingPageSizeBytes = 128u * 1024u;
     desc.uploadStagingMaxPageCount = 8u;
-    auto device = rhi_metal::createMetalRhiDevice(desc);
+    auto device = rhi_metal::createMetalRhiDevice(desc).takeValue();
     assert(device);
     verifyPendingInput(*device, true);
     verifyPendingInput(*device, false);

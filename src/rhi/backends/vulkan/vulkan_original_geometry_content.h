@@ -1,6 +1,6 @@
 #pragma once
 #include "rhi/backends/vulkan/vulkan_native_resources.h"
-#include "rhi/frontend/command_geometry_content.h"
+#include "rhi/frontend/command/command_geometry_content.h"
 
 namespace arp::rhi {
 class OriginalCommandRecordingSeal;
@@ -49,6 +49,11 @@ public:
         const std::shared_ptr<const rhi::OriginalCommandRecordingSeal>&,
         const rhi::GpuBuffer::CommittedStateObservation&) noexcept;
     const char* validate() const noexcept;
+
+    // Resolve only the initializer published by this payload's own factory.
+    // Binding this source grants no command profile or execution authority.
+    static std::shared_ptr<const VulkanOriginalGeometryContent> forPayload(
+        const std::shared_ptr<VulkanRhiNativeResourcePayload>&) noexcept;
 
     const std::shared_ptr<const Lease>& originalLease() const noexcept override { return lease_; }
 

@@ -1,7 +1,8 @@
+#include "../fixtures/null_hidden_frame_fixture.h"
 #include "renderer/pipeline/scene_pbr_cloud_composition.h"
-#include "renderer/pipeline/scene_runtime_pipeline_payload.h"
 #include "rhi/backends/null/null_backend.h"
-#include "rhi/backends/null/null_hidden_frame_smoke.h"
+#include "rhi/frontend/resource/resource_device_validation.h"
+#include "tests/fixtures/generated_shader_package_fixture.h"
 #include "tests/fixtures/scene_pbr_fixture.h"
 
 #include <cassert>
@@ -42,6 +43,7 @@ void geometryAndMaterials()
     f.opaque.item.worldTransform.translation = {10.f, 0.f, 0.f};
     std::shared_ptr<const ScenePbrGeometry> original;
     assert(!f.create(original));
+    const auto originalPacket = f.opaque.publishedPacket;
     const auto& v = original->vertices()[0];
     assert(v.position.x == 8.f && v.position.y == 2.f && v.position.z == 9.f);
     assert(std::fabs(v.normal.x + 1.f / std::sqrt(5.f)) < 1.e-6f);
@@ -53,13 +55,18 @@ void geometryAndMaterials()
     const auto& constants = original->sections()[0].constants;
     assert(constants.factors.x == .4f && constants.factors.y == .7f && constants.factors.w == 1.f
         && constants.flags.x == 1.f && constants.emissive.x == 2.f);
-    const std::array bindings{f.opaque.binding()};
-    assert(!original->validateCurrent(f.opaque.queue(), bindings));
+    assert(!original->validateCurrent(originalPacket));
     source.uv[0] = .5f;
-    expect(original->validateCurrent(f.opaque.queue(), bindings), "SCENE-PBR-MESH-MUTATED");
-    source.uv[0] = .25f;
     m.roughnessFactor = .6f;
-    expect(original->validateCurrent(f.opaque.queue(), bindings), "SCENE-PBR-MATERIAL-MUTATED");
+    // The published version has no mutable alias back to either source.
+    assert(!original->validateCurrent(originalPacket));
+    assert(original->vertices()[0].uv.x == .25f);
+    assert(original->sections()[0].material->roughnessFactor == .7f);
+    auto changed = originalPacket;
+    std::get<MeshProxy>(changed.proxies[0].payload).mesh =
+        std::get<MeshProxy>(f.opaque.packet().proxies[0].payload).mesh;
+    expect(original->validateCurrent(changed), "SCENE-PBR-SNAPSHOT-OWNER");
+    source.uv[0] = .25f;
     m.roughnessFactor = .7f;
     const auto fail = [&](const char* id) {
         auto output = original;
@@ -94,7 +101,7 @@ void geometryAndMaterials()
     f.budget.prototypeOptIn = false;
     fail("SCENE-PBR-GEOMETRY-OPT-IN");
     f.budget.prototypeOptIn = true;
-    assert(!original->validateCurrent(f.opaque.queue(), bindings));
+    assert(!original->validateCurrent(originalPacket));
 
     // Two visible items, multiple authored sections; canonical queue order.
     f.opaque.mesh->indices = {0u, 1u, 2u, 0u, 2u, 1u};
@@ -106,16 +113,14 @@ void geometryAndMaterials()
     second->roughnessFactor = .2f;
     const std::array<std::shared_ptr<const resource::MaterialResource>, 2u> materials{
         f.opaque.material, second};
-    auto queue = f.opaque.queue();
-    auto item = f.opaque.item;
-    item.objectId = scene::GameObjectId::fromValue(2u);
-    item.worldTransform.translation.x = 20.f;
-    queue.addItem(item);
-    std::array pairs{SceneOpaqueMeshBinding{1u, f.opaque.mesh, f.opaque.profile, materials},
-        SceneOpaqueMeshBinding{0u, f.opaque.mesh, f.opaque.profile, materials}};
+    auto packet = f.opaque.packet();
+    auto& firstSurface = std::get<MeshProxy>(packet.proxies[0].payload);
+    firstSurface.material.data = core::makeShared<SurfaceMaterialSetResource>(materials);
+    packet.proxies.push_back(packet.proxies[0]);
+    packet.proxies[1].properties.id = {1u, 1u};
+    packet.proxies[1].properties.worldTransform.m[3] = 20.f;
     std::shared_ptr<const ScenePbrGeometry> multi;
-    assert(!ScenePbrGeometry::create(
-        queue, pairs, f.opaque.shader, f.opaque.shaderId, f.budget, multi));
+    assert(!ScenePbrGeometry::create(packet, f.opaque.shader, f.opaque.shaderId, f.budget, multi));
     assert(multi->vertices().size() == 12u && multi->sections().size() == 4u);
     for (std::size_t i = 0; i < 4u; ++i) {
         const auto& section = multi->sections()[i];
@@ -123,12 +128,108 @@ void geometryAndMaterials()
         assert(section.itemIndex == i / 2u && section.materialSlot == i % 2u);
         assert(section.constants.factors.y == (i % 2u ? .2f : .7f));
     }
-    assert(!multi->validateCurrent(queue, pairs));
-    pairs[1].itemIndex = 1u;
+    assert(!multi->validateCurrent(packet));
+    packet.proxies[1].properties.id = packet.proxies[0].properties.id;
     auto preserved = multi;
-    assert(ScenePbrGeometry::create(
-        queue, pairs, f.opaque.shader, f.opaque.shaderId, f.budget, preserved));
+    expect(
+        ScenePbrGeometry::create(packet, f.opaque.shader, f.opaque.shaderId, f.budget, preserved),
+        "SCENE-PBR-OBJECT-DUPLICATE");
     assert(preserved == multi);
+}
+
+void skinningGeometry()
+{
+    tests::ScenePbrFixture f;
+    auto packet = f.opaque.packet();
+    const auto surface = std::get<MeshProxy>(packet.proxies[0].payload);
+    auto quota = core::makeShared<core::CpuMemoryQuota>(65536);
+    const std::array<SkinRigJointView, 2> joints{{{"root", -1}, {"child", 0}}};
+    core::SharedPtr<const SkinRigResource> rig;
+    assert(!SkinRigResource::capture(joints, {1, 2, 64, 65536, quota}, rig));
+    std::array<core::Mat4, 2> matrices{core::Mat4::identity(), core::Mat4::translation({2, 3, 0})};
+    core::SharedPtr<const SkinPoseResource> pose;
+    assert(!SkinPoseResource::capture(matrices, {1, 2, 65536, quota, rig}, pose));
+    std::array<GpuSkinningInfluenceVertex, 3> influences;
+    for (auto& value : influences) {
+        value.joints = {0, 1, 0, 0};
+        value.weights = {.25f, .75f, 0, 0};
+    }
+    core::SharedPtr<const SkinMeshResource> skin;
+    assert(!SkinMeshResource::capture(
+        std::dynamic_pointer_cast<const SurfaceMeshResource>(surface.mesh.data),
+        influences,
+        2,
+        {1, 3, 2, 65536, quota, rig},
+        skin));
+    packet.proxies.push_back(packet.proxies.front());
+    packet.proxies[1].properties.id = {1, 1};
+    packet.proxies[1].payload =
+        SkinnedMeshProxy{{{4, 1, 1}, skin}, surface.material, {{5, 1, 1}, pose}};
+    packet.proxies[1].properties.worldTransform = core::Mat4::translation({10, 20, 30});
+    std::shared_ptr<const ScenePbrGeometry> geometry;
+    assert(
+        ScenePbrGeometry::create(packet, f.opaque.shader, f.opaque.shaderId, f.budget, geometry));
+    f.budget.skinning = true;
+    expect(ScenePbrGeometry::create(packet, f.opaque.shader, f.opaque.shaderId, f.budget, geometry),
+        "SCENE-PBR-GEOMETRY-BUDGET");
+    f.budget.maxPaletteMatrices = 2;
+    expect(ScenePbrGeometry::create(packet, f.opaque.shader, f.opaque.shaderId, f.budget, geometry),
+        "SCENE-PBR-SKIN-PALETTE-BUDGET");
+    f.budget.maxPaletteMatrices = 3;
+    assert(
+        !ScenePbrGeometry::create(packet, f.opaque.shader, f.opaque.shaderId, f.budget, geometry));
+    assert(geometry->paletteSize() == 3 && geometry->influences().size() == 6);
+    assert(geometry->influences()[0].weights[0] == 1 && geometry->influences()[0].joints[0] == 0);
+    assert(geometry->influences()[3].joints[0] == 1 && geometry->influences()[3].joints[1] == 2);
+    // Cold geometry holds bind data, never the first live pose version.
+    std::weak_ptr<const SkinPoseResource> originalPose = pose;
+    core::pmr::Vector<core::Mat4> palette;
+    expect(geometry->prepareSkinMatrices(packet, palette), "SCENE-PBR-SKIN-PALETTE-BUDGET");
+    palette.reserve(3);
+    assert(!geometry->prepareSkinMatrices(packet, palette));
+    assert(palette.size() == 3 && palette[1].m[3] == 10 && palette[2].m[7] == 23);
+    assert(geometry->vertices()[3].position.x == geometry->vertices()[0].position.x);
+    matrices[1].m[3] = 8;
+    assert(!SkinPoseResource::capture(matrices, {1, 2, 65536, quota, rig}, pose));
+    std::get<SkinnedMeshProxy>(packet.proxies[1].payload).pose = {{5, 1, 2}, pose};
+    assert(originalPose.expired());
+    packet.proxies[0].properties.worldTransform.m[3] = -5;
+    packet.proxies[1].properties.worldTransform.m[1] = .25f;
+    assert(!geometry->prepareSkinMatrices(packet, palette));
+    assert(palette[0].m[3] == -5 && palette[2].m[3] == 18.75f);
+    // Source authoring can disappear; all required versions remain owned.
+    f.opaque.mesh.reset();
+    f.opaque.material.reset();
+    assert(!geometry->prepareSkinMatrices(packet, palette));
+    auto wrong = packet;
+    std::get<SkinnedMeshProxy>(wrong.proxies[1].payload).mesh.id.version++;
+    expect(geometry->validateCurrent(wrong), "SCENE-PBR-SNAPSHOT-OWNER");
+    wrong = packet;
+    wrong.proxies.pop_back();
+    expect(geometry->validateCurrent(wrong), "SCENE-PBR-SNAPSHOT-CHANGED");
+    core::SharedPtr<const SkinRigResource> foreignRig;
+    assert(!SkinRigResource::capture(joints, {1, 2, 64, 65536, quota}, foreignRig));
+    assert(!SkinPoseResource::capture(matrices, {1, 2, 65536, quota, foreignRig}, pose));
+    wrong = packet;
+    std::get<SkinnedMeshProxy>(wrong.proxies[1].payload).pose.data = pose;
+    expect(geometry->prepareSkinMatrices(wrong, palette), "SCENE-PBR-SKIN-RESOURCE");
+    // Individually invertible bones can still blend to a singular matrix.
+    matrices = {core::Mat4::scale({-3, 1, 1}), core::Mat4::identity()};
+    assert(!SkinPoseResource::capture(matrices, {1, 2, 65536, quota, rig}, pose));
+    std::get<SkinnedMeshProxy>(packet.proxies[1].payload).pose.data = pose;
+    expect(geometry->prepareSkinMatrices(packet, palette), "SCENE-OPAQUE-TRANSFORM-SINGULAR");
+    matrices = {
+        core::Mat4::scale({1.e30f, 1.e30f, 1.e30f}), core::Mat4::scale({1.e30f, 1.e30f, 1.e30f})};
+    assert(!SkinPoseResource::capture(matrices, {1, 2, 65536, quota, rig}, pose));
+    std::get<SkinnedMeshProxy>(packet.proxies[1].payload).pose.data = pose;
+    expect(geometry->prepareSkinMatrices(packet, palette), "SCENE-PBR-SKIN-GPU-RANGE");
+    const auto retained = geometry;
+    auto tiny = f.budget;
+    tiny.maxCpuBytes = 1;
+    tiny.quota = core::makeShared<core::CpuMemoryQuota>(1);
+    expect(ScenePbrGeometry::create(packet, f.opaque.shader, f.opaque.shaderId, tiny, geometry),
+        "SCENE-PBR-GEOMETRY-CPU-BUDGET");
+    assert(geometry == retained);
 }
 
 void camerasAndHdr()
@@ -192,7 +293,7 @@ void pipelineAndPayload()
     rhi::PipelineLayoutDesc ld;
     ld.descriptorLayouts.push_back(bindings);
     ld.descriptorSets.push_back({0u, bindings.name});
-    auto layout = device->createPipelineLayout(ld);
+    auto layout = device->createPipelineLayout(ld).takeValue();
     assert(layout);
     rhi::ShaderPackageDesc shader;
     for (const auto& b : bindings.bindings)
@@ -215,17 +316,20 @@ void pipelineAndPayload()
     shader.reflection.descriptorBindings[0].stages = bindings.bindings[0].stages;
     d.depthStencil.depthWriteEnabled = false;
     assert(ScenePbrProducer::validatePipeline(d));
-    SceneRuntimePbrCloudPayload payload;
-    CustomWorkloadPayloadRef ref{CustomWorkloadPayloadKind::SceneDrawPlan,
-        &payload,
-        kSceneRuntimePbrCloudPayloadContract,
-        kSceneRuntimePbrCloudPayloadVersion};
-    assert(sceneRuntimePbrCloudPayloadFrom(ref) == &payload);
-    assert(!sceneRuntimeOpaqueCloudPayloadFrom(ref));
-    const auto rejected = validateSceneRuntimePipelinePayload(ref);
-    assert(!rejected.success && rejected.diagnostics == "SCENE-CLOUD-COMPOSITION-REQUIRED");
-    ++ref.contractVersion;
-    assert(!sceneRuntimePbrCloudPayloadFrom(ref));
+    d.depthStencil.depthWriteEnabled = true;
+    for (std::uint32_t i : {9u, 10u}) {
+        rhi::DescriptorBindingDesc b{
+            i, rhi::DescriptorType::ReadOnlyStorageBuffer, rhi::ShaderStage::Vertex};
+        ld.descriptorLayouts[0].bindings.push_back(b);
+        shader.reflection.descriptorBindings.push_back(rhi::makeShaderReflectionBinding(0u, b));
+    }
+    auto skinLayout = device->createPipelineLayout(ld).takeValue();
+    assert(skinLayout);
+    d.layout = skinLayout.get();
+    assert(!ScenePbrProducer::validatePipeline(d, true));
+    assert(ScenePbrProducer::validatePipeline(d));
+    shader.reflection.descriptorBindings.back().stages = rhi::ShaderStage::Fragment;
+    expect(ScenePbrProducer::validatePipeline(d, true), "SCENE-PBR-SHADER-ABI");
     for (auto backend :
         {rhi::Backend::Null, rhi::Backend::Vulkan, rhi::Backend::Metal, rhi::Backend::WebGPU})
         assert(bool(ScenePbrProducer::textureExecutionDiagnostic(backend, 5u, 65536u))
@@ -248,17 +352,26 @@ void nullSmoke()
     b.retainedGpuBytes = core::makeShared<core::AtomicCapacityBudget>(b.maxGpuBytes);
     b.shaderSourceSha256.fill('a');
     std::array<ScenePbrMaterialBinding, 1u> bindings;
-    expect(producer.create(*device, geometry, bindings, b), "RHI-ORIGINAL-DEVICE-LIFETIME-EXPIRED");
+    expect(producer.create(*device, geometry, bindings, b).diagnosticId(),
+        "RHI-ORIGINAL-DEVICE-LIFETIME-EXPIRED");
     auto lifetimeQuota = core::makeShared<core::CpuMemoryQuota>(b.maxCpuBytes);
-    assert(!device->prepareOriginalDeviceLifetime(
-        {1u, true, 1u, rhi::OriginalDeviceLifetimeContract::retainedOwnerCount, b.maxCpuBytes},
-        lifetimeQuota));
-    expect(producer.create(*device, geometry, bindings, b),
+    assert(device
+            ->prepareOriginalDeviceLifetime(
+                {1u,
+                    true,
+                    1u,
+                    rhi::OriginalDeviceLifetimeContract::retainedOwnerCount,
+                    b.maxCpuBytes},
+                lifetimeQuota)
+            .ok());
+    expect(producer.create(*device, geometry, bindings, b).diagnosticId(),
         "RHI-ORDINARY-TEXTURE-UPLOAD-NULL-VALIDATOR");
     assert(!producer.geometryBuffer() && !producer.geometry() && b.retainedGpuBytes->used() == 0u);
-    rhi::NullHiddenFrameSmokeRunner runner(*device);
-    const auto smoke =
-        runner.run({"ScenePbr.NullContract", {32u, 24u}, rhi::TextureFormat::Bgra8Unorm, 2u});
+    const auto package = rhi::test::GeneratedShaderPackageFixture::nullHiddenFrame();
+    arp::test::NullHiddenFrameSmokeConfig config{
+        "ScenePbr.NullContract", {32u, 24u}, rhi::TextureFormat::Bgra8Unorm, 2u};
+    config.shaderPackage = &package;
+    const auto smoke = arp::test::NullHiddenFrameFixture(*device).run(config);
     assert(smoke.success && smoke.submittedFrameCount == 2u);
     std::cout << "ScenePbr Null hidden-frame; native sampled content remains fail-closed\n";
 }
@@ -270,6 +383,7 @@ int main(int argc, char** argv)
         nullSmoke();
     else {
         geometryAndMaterials();
+        skinningGeometry();
         camerasAndHdr();
         pipelineAndPayload();
     }

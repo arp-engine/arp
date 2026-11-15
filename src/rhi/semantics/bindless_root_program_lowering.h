@@ -18,6 +18,12 @@ public:
 
     static constexpr Decision lowering(Backend backend, std::uint32_t version = 1u) noexcept
     {
+        if (backend == Backend::WebGPU) {
+            Decision unavailable{};
+            unavailable.diagnostic = "RHI-WEBGPU-BINDLESS-UNSUPPORTED";
+            return unavailable;
+        }
+
         if (version == 7u) {
             switch (backend) {
             case Backend::Null:
@@ -25,13 +31,15 @@ public:
                     false, false, false, "RHI-BINDLESS-PRODUCED-GEOMETRY-PROGRAM-NULL-VALIDATOR"};
             case Backend::Vulkan:
             case Backend::Metal:
-            case Backend::WebGPU:
+
                 return {false,
                     false,
                     false,
                     "RHI-BINDLESS-PRODUCED-GEOMETRY-NATIVE-ADMISSION-REQUIRED"};
             case Backend::WebGL:
                 return {false, false, false, "RHI-WEBGL1-BINDLESS-PRODUCED-GEOMETRY-UNSUPPORTED"};
+            case Backend::WebGPU:
+                break;
             }
             return {};
         }
@@ -45,10 +53,10 @@ public:
             return {false, false, false, "RHI-ORIGINAL-ROOT-PROGRAM-VULKAN-PROFILE"};
         case Backend::Metal:
             return {false, false, false, "RHI-ORIGINAL-ROOT-PROGRAM-METAL-UNAVAILABLE"};
-        case Backend::WebGPU:
-            return {true, false, false, nullptr};
         case Backend::WebGL:
             return {false, false, false, "RHI-WEBGL1-BINDLESS-ROOT-PROGRAM-UNSUPPORTED"};
+        case Backend::WebGPU:
+            break;
         }
         return {};
     }

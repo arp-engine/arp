@@ -1,8 +1,8 @@
 #include "yaml_module.h"
 
 #include "core/memory/cpu_allocator.h"
-#include "scriptvm/plugin/cpp_plugin_api.h"
-#include "scriptvm/runtime/value.h"
+#include "script/plugin/cpp_plugin_api.h"
+#include "script/runtime/value.h"
 
 #include <cstdint>
 #include <cstdlib>
@@ -11,11 +11,11 @@
 #include <string>
 #include <utility>
 
-namespace arp::scriptvm::plugins::yaml {
+namespace arp::script::plugins::yaml {
 
 using arp::core::pmr::String;
 using arp::reflection::hlist;
-using arp::scriptvm::Value;
+using arp::script::Value;
 
 String normalizeUnityDocumentHeaders(const String& text)
 {
@@ -201,9 +201,9 @@ Value YamlNode::scalar() const
     case fkyaml::node_type::BOOLEAN:
         return Value{native().get_value<bool>()};
     case fkyaml::node_type::INTEGER:
-        return arp::scriptvm::makeInt64(native().get_value<std::int64_t>());
+        return arp::script::makeInt64(native().get_value<std::int64_t>());
     case fkyaml::node_type::FLOAT:
-        return arp::scriptvm::makeFloat(native().get_value<double>());
+        return arp::script::makeFloat(native().get_value<double>());
     case fkyaml::node_type::STRING:
         return Value{
             String(native().get_value<std::string>(), &arp::core::defaultCpuMemoryResource())};
@@ -429,10 +429,10 @@ YamlNode booleanNode(bool value)
     return boxYamlNode(YamlNativeNode(value));
 }
 
-} // namespace arp::scriptvm::plugins::yaml
+} // namespace arp::script::plugins::yaml
 
 namespace arp::reflection::generated {
-bool register_yaml_reflection(arp::scriptvm::ModuleRegistration* module);
+bool register_yaml_reflection(arp::script::ModuleRegistration* module);
 } // namespace arp::reflection::generated
 
 extern "C" ARP_SCRIPT_PLUGIN_EXPORT int arp_register_yaml(ArpScriptPluginHostV2* host)

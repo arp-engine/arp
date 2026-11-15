@@ -74,9 +74,9 @@ set_tests_properties(arp_editor_project_input_snapshot_tests arp_editor_project_
 
 add_executable(arp_editor_resource_locations_tests ../tests/resource_locations_tests.cpp)
 if(EMSCRIPTEN OR APPLE)
-    target_link_libraries(arp_editor_resource_locations_tests PRIVATE arp_editor_project arp_scriptvm_host_plugin_runtime)
+    target_link_libraries(arp_editor_resource_locations_tests PRIVATE arp_editor_project arp_script_host_plugin_runtime)
 else()
-    target_link_libraries(arp_editor_resource_locations_tests PRIVATE "$<LINK_GROUP:RESCAN,arp_editor_project,arp_resource,arp_scriptvm_host_plugin_runtime,arp_scene3d_assets,arp_scene_assets,arp_3d,arp_2d_resources>")
+    target_link_libraries(arp_editor_resource_locations_tests PRIVATE "$<LINK_GROUP:RESCAN,arp_editor_project,arp_resource,arp_script_host_plugin_runtime,arp_scene3d_assets,arp_scene_assets,arp_3d,arp_2d_resources,arp_2d,arp_ui_render_resources,arp_sprite_resources>")
 endif()
 target_compile_options(arp_editor_resource_locations_tests PRIVATE -UNDEBUG)
 add_test(NAME arp_editor_resource_locations_tests COMMAND arp_editor_resource_locations_tests)
@@ -86,9 +86,9 @@ set_tests_properties(arp_editor_resource_locations_tests arp_editor_resource_loc
 add_executable(arp_editor_project_directory_tests ../tests/project_directory_source_tests.cpp
     ../workspace/project_browser_model.cpp)
 if(EMSCRIPTEN OR APPLE)
-    target_link_libraries(arp_editor_project_directory_tests PRIVATE arp_editor_project arp_scriptvm_host_plugin_runtime)
+    target_link_libraries(arp_editor_project_directory_tests PRIVATE arp_editor_project arp_script_host_plugin_runtime)
 else()
-    target_link_libraries(arp_editor_project_directory_tests PRIVATE "$<LINK_GROUP:RESCAN,arp_editor_project,arp_resource,arp_scriptvm_host_plugin_runtime,arp_scene3d_assets,arp_scene_assets,arp_3d,arp_2d_resources>")
+    target_link_libraries(arp_editor_project_directory_tests PRIVATE "$<LINK_GROUP:RESCAN,arp_editor_project,arp_resource,arp_script_host_plugin_runtime,arp_scene3d_assets,arp_scene_assets,arp_3d,arp_2d_resources,arp_2d,arp_ui_render_resources,arp_sprite_resources>")
 endif()
 target_compile_options(arp_editor_project_directory_tests PRIVATE -UNDEBUG)
 add_test(NAME arp_editor_project_directory_tests COMMAND arp_editor_project_directory_tests)

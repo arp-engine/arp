@@ -1,7 +1,10 @@
 #pragma once
+
 #include "cpu_quota_factory_fixture.h"
 #include "rhi/backends/null/null_backend.h"
 #include "rhi/backends/webgpu/webgpu_original_observed_native_loss.h"
+#include "rhi/frontend/resource/resource_device_validation.h"
+#include "rhi/frontend/resource/resource_loss_validation.h"
 #include "rhi/gpu_device.h"
 #include "webgpu_foreign_device_fixture.h"
 
@@ -52,7 +55,7 @@ public:
 #if !defined(__EMSCRIPTEN__)
         auto device = rhi::createNullDevice();
         auto metadata = quota();
-        is(device->prepareOriginalDeviceNativeLoss(original(), request(), metadata),
+        is(device->prepareOriginalDeviceNativeLoss(original(), request(), metadata).diagnosticId(),
             "RHI-ORIGINAL-LOSS-OBSERVER-NULL-VALIDATOR-ONLY");
         assert(!metadata->liveBytes());
 #endif
@@ -66,10 +69,11 @@ public:
         const auto factory = [&] {
             auto device = create();
             assert(device);
-            assert(!device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, domain));
-            if (const auto* id =
-                    device->prepareOriginalDeviceNativeLoss(original(), request(), metadata)) {
-                is(id, "RHI-ORIGINAL-LOSS-OBSERVER-ALLOCATION");
+            assert(device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, domain).ok());
+            if (const auto status =
+                    device->prepareOriginalDeviceNativeLoss(original(), request(), metadata);
+                !status) {
+                is(status.diagnosticId(), "RHI-ORIGINAL-LOSS-OBSERVER-ALLOCATION");
                 return core::UniquePtr<rhi::GpuDevice>{};
             }
             return device;
@@ -85,20 +89,26 @@ public:
         {
             auto device = create();
             assert(device);
-            is(device->prepareOriginalDeviceNativeLoss(original(), request(), metadata),
+            is(device->prepareOriginalDeviceNativeLoss(original(), request(), metadata)
+                    .diagnosticId(),
                 "RHI-ORIGINAL-DEVICE-LOSS-DOMAIN-UNPREPARED");
-            assert(!device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, domain));
-            is(device->prepareOriginalDeviceNativeLoss(original(), request(), domain),
+            assert(device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, domain).ok());
+            is(device->prepareOriginalDeviceNativeLoss(original(), request(), domain)
+                    .diagnosticId(),
                 "RHI-ORIGINAL-DEVICE-LOSS-QUOTA-DOMAIN");
             // The actual promise registers, then throws. Runtime suppresses the
             // captured userdata before the failed binding's C++ owners release.
             captureNext(0u, true);
-            is(device->prepareOriginalDeviceNativeLoss(original(), request(), metadata),
-                "RHI-ORIGINAL-DEVICE-LOSS-NATIVE-BINDING");
+            const auto failedBinding =
+                device->prepareOriginalDeviceNativeLoss(original(), request(), metadata);
+            is(failedBinding.diagnosticId(), "RHI-ORIGINAL-DEVICE-LOSS-NATIVE-BINDING");
+            assert(failedBinding.contextCount() == 1u
+                && failedBinding.context()[0].field == rhi::DiagnosticContextField::DeviceGeneration
+                && failedBinding.context()[0].value == device->availability().generation);
             restoreCapture();
             assert(!metadata->liveBytes());
             captureNext(1u);
-            assert(!device->prepareOriginalDeviceNativeLoss(original(), request(), metadata));
+            assert(device->prepareOriginalDeviceNativeLoss(original(), request(), metadata).ok());
             restoreCapture();
             auto observation = observe(*device);
             const auto binding = inspect(observation);
@@ -109,44 +119,46 @@ public:
             remember(binding, 0u);
             assert(!CpuQuotaFactoryFixture::verifyHotNoAllocation(
                 std::array{domain, metadata}, [&]() noexcept -> const char* {
-                    auto copy = device->observeOriginalDeviceNativeLoss(diagnostic_);
-                    assert(copy && !diagnostic_);
-                    assert(!device->validateOriginalDeviceNativeLoss(*copy)
-                        && !copy->compareOriginal(observation));
-                    is(device->prepareOriginalDeviceNativeLoss(original(), request(), metadata),
+                    auto copy = device->observeOriginalDeviceNativeLoss();
+                    assert(copy);
+                    assert(!device->validateOriginalDeviceNativeLoss(copy.value())
+                        && !copy.value().compareOriginal(observation));
+                    is(device->prepareOriginalDeviceNativeLoss(original(), request(), metadata)
+                            .diagnosticId(),
                         "RHI-ORIGINAL-DEVICE-LOSS-ALREADY-PREPARED");
-                    assert(!device->detachOriginalDeviceNativeLoss());
+                    assert(device->detachOriginalDeviceNativeLoss().ok());
                     assert(binding->observers_.terminal() == Terminal::Retired
                         && !binding->observers_.accepting());
                     is(observation.diagnostic(), "RHI-ORIGINAL-DEVICE-LIFETIME-RETIRED");
                     return nullptr;
                 }));
             device.reset();
+            is(failedBinding.diagnosticId(), "RHI-ORIGINAL-DEVICE-LOSS-NATIVE-BINDING");
             assert(!observation.terminalDiagnostic());
         }
         assert(!domain->liveBytes() && !metadata->liveBytes());
         {
             auto device = create();
             assert(device
-                && !device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, domain));
+                && device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, domain).ok());
             auto registry = quota();
-            assert(!device->prepareOriginalResourceRegistration(
-                {1u, true, 1u, 0u, 0u, 5u, bytes}, registry));
-            is(device->prepareOriginalDeviceNativeLoss(original(), request(), metadata),
+            assert(device
+                    ->prepareOriginalResourceRegistration(
+                        {1u, true, 1u, 0u, 0u, 5u, bytes}, registry)
+                    .ok());
+            is(device->prepareOriginalDeviceNativeLoss(original(), request(), metadata)
+                    .diagnosticId(),
                 "RHI-ORIGINAL-DEVICE-LOSS-REGISTRY-ALREADY-PREPARED");
         }
-        // Facade's source was captured at construction. Global substitution
-        // during binding must still attach to the exact original native device.
+        // Admission requires the original device. Reentry after that gate must
+        // still bind to the source captured by this facade at construction.
         {
             WebGpuForeignDeviceFixture foreign;
             auto device = create();
             assert(device
-                && !device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, domain));
+                && device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, domain).ok());
             captureNext(2u);
-            {
-                WebGpuForeignDeviceFixture::Scope scope(foreign);
-                assert(!device->prepareOriginalDeviceNativeLoss(original(), request(), metadata));
-            }
+            assert(bindWithAmbientReentry(*device, metadata, foreign).ok());
             restoreCapture();
             auto observation = observe(*device);
             auto binding = inspect(observation);
@@ -163,6 +175,29 @@ public:
                     assert(!observation.terminalDiagnostic());
                     return nullptr;
                 }));
+        }
+        assert(!domain->liveBytes() && !metadata->liveBytes());
+        {
+            WebGpuForeignDeviceFixture foreign;
+            auto device = create();
+            assert(device
+                && device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, domain).ok());
+            const auto active = device->availability();
+            assert(active.active());
+            const auto allocations = core::defaultCpuAllocator().stats().allocationCount;
+            {
+                WebGpuForeignDeviceFixture::Scope scope(foreign);
+                const auto refused =
+                    device->prepareOriginalDeviceNativeLoss(original(), request(), metadata);
+                is(refused.diagnosticId(), "RHI-DEVICE-LOST");
+            }
+            const auto refused =
+                device->prepareOriginalDeviceNativeLoss(original(), request(), metadata);
+            is(refused.diagnosticId(), "RHI-DEVICE-LOST");
+            const auto lost = device->availability();
+            assert(lost.state == rhi::DeviceAvailabilityState::Lost
+                && lost.generation == active.generation && !metadata->liveBytes()
+                && core::defaultCpuAllocator().stats().allocationCount == allocations);
         }
         assert(!domain->liveBytes() && !metadata->liveBytes());
         // Retired closes local receivers but keeps the real native borrow until
@@ -310,9 +345,9 @@ private:
 
     static rhi::OriginalDeviceNativeLossObservation observe(rhi::GpuDevice& device)
     {
-        auto observed = device.observeOriginalDeviceNativeLoss(diagnostic_);
-        assert(observed && !diagnostic_);
-        return *observed;
+        auto observed = device.observeOriginalDeviceNativeLoss();
+        assert(observed);
+        return observed.value();
     }
 
     static std::shared_ptr<const Binding> inspect(
@@ -323,11 +358,69 @@ private:
         return binding;
     }
 
-    static void captureNext(unsigned index, bool fail = false)
+    static rhi::Status bindWithAmbientReentry(rhi::GpuDevice& device,
+        const std::shared_ptr<core::CpuMemoryQuota>& metadata,
+        const WebGpuForeignDeviceFixture& foreign)
     {
-        EM_ASM(
-            {
-                // clang-format off
+        WGPUDevice foreignNative = nullptr;
+        {
+            WebGpuForeignDeviceFixture::Scope scope(foreign);
+            foreignNative = emscripten_webgpu_get_device();
+        }
+        assert(foreignNative && device.availability().active());
+        // clang-format off
+        EM_ASM({
+            const device = Module.preinitializedWebGPUDevice;
+            const promise = device.lost;
+            const foreign = WebGPU.getJsObject(Number($0));
+            const foreignPromise = foreign.lost;
+            const state = Module.arpObservedSourceReentry = ({
+                device, promise, foreignPromise,
+                descriptor: Object.getOwnPropertyDescriptor(device, 'lost'),
+                nativeId: WebGPU.preinitializedDeviceId,
+                foreignThen: foreignPromise.then, reads: 0, foreignRegistrations: 0
+            });
+            foreignPromise.then = function(...args) {
+                ++state.foreignRegistrations;
+                return state.foreignThen.apply(this, args);
+            };
+            Object.defineProperty(device, 'lost', ({
+                configurable: true,
+                get() {
+                    ++state.reads;
+                    Module.preinitializedWebGPUDevice = foreign;
+                    WebGPU.preinitializedDeviceId = Number($0);
+                    return promise;
+                }
+            }));
+        }, foreignNative);
+        // clang-format on
+        auto status = device.prepareOriginalDeviceNativeLoss(original(), request(), metadata);
+        const auto retainedSource = EM_ASM_INT({
+            // clang-format off
+                const state = Module.arpObservedSourceReentry;
+                Module.preinitializedWebGPUDevice = state.device;
+                WebGPU.preinitializedDeviceId = state.nativeId;
+                if (state.descriptor)
+                    Object.defineProperty(state.device, 'lost', state.descriptor);
+                else
+                    delete state.device.lost;
+                state.foreignPromise.then = state.foreignThen;
+                delete Module.arpObservedSourceReentry;
+                return state.reads > 0 && state.foreignRegistrations === 0 &&
+                    Module.arpObservedBindingReceipts[2].registrations === 1;
+            // clang-format on
+        });
+        wgpuDeviceRelease(foreignNative);
+        assert(retainedSource&& device.availability().active());
+        return status;
+        }
+
+        static void captureNext(unsigned index, bool fail = false)
+        {
+            EM_ASM(
+                {
+                    // clang-format off
                     Module.arpObservedBindingReceipts = Module.arpObservedBindingReceipts || new Array(6);
                     if (Module.arpObservedBindingReceipts[$0])
                         throw new Error('Duplicate observed profile');
@@ -346,64 +439,67 @@ private:
                             throw new Error('Authored observed native binding failure after promise publication');
                         return result;
                     };
-                // clang-format on
-            },
-            index,
-            fail ? 1 : 0);
-    }
+                    // clang-format on
+                },
+                index,
+                fail ? 1 : 0);
+        }
 
-    static void restoreCapture()
-    {
-        EM_ASM({
-            // clang-format off
+        static void restoreCapture()
+        {
+            EM_ASM({
+                // clang-format off
                 Module.preinitializedWebGPUDevice.lost.then = Module.arpObservedBindingThen;
                 delete Module.arpObservedBindingThen;
-            // clang-format on
-        });
-    }
+                // clang-format on
+            });
+        }
 
-    static void remember(const std::shared_ptr<const Binding>& binding, unsigned index)
-    {
-        assert(binding->nativeState_);
-        EM_ASM(
-            {
-                // clang-format off
+        static void remember(const std::shared_ptr<const Binding>& binding, unsigned index)
+        {
+            assert(binding->nativeState_);
+            EM_ASM(
+                {
+                    // clang-format off
                     Module.arpObservedBindingStates = Module.arpObservedBindingStates || new Array(5);
                     if (Module.arpObservedBindingStates[$1])
                         throw new Error('Duplicate observed native state');
                     Module.arpObservedBindingStates[$1] = Emval.toValue($0);
-                // clang-format on
-            },
-            binding->nativeState_,
-            index);
-    }
+                    // clang-format on
+                },
+                binding->nativeState_,
+                index);
+        }
 
-    template <class Factory>
-    static Live prepareLive(Factory&& create, unsigned receipt, unsigned state)
-    {
-        Live value;
-        value.domain = quota();
-        value.metadata = quota();
-        value.device = create();
-        assert(value.device);
-        assert(
-            !value.device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, value.domain));
-        captureNext(receipt);
-        assert(
-            !value.device->prepareOriginalDeviceNativeLoss(original(), request(), value.metadata));
-        restoreCapture();
-        value.observation.emplace(observe(*value.device));
-        remember(inspect(*value.observation), state);
-        return value;
-    }
+        template <class Factory>
+        static Live prepareLive(Factory&& create, unsigned receipt, unsigned state)
+        {
+            Live value;
+            value.domain = quota();
+            value.metadata = quota();
+            value.device = create();
+            assert(value.device);
+            assert(
+                value.device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, value.domain)
+                    .ok());
+            captureNext(receipt);
+            assert(
+                value.device->prepareOriginalDeviceNativeLoss(original(), request(), value.metadata)
+                    .ok());
+            restoreCapture();
+            value.observation.emplace(observe(*value.device));
+            remember(inspect(*value.observation), state);
+            return value;
+        }
 
-    static void release(std::optional<Live>& value)
-    {
-        assert(value);
-        auto domain = value->domain, metadata = value->metadata;
-        value.reset();
-        assert(!domain->liveBytes() && !metadata->liveBytes());
-    }
+        static void release(std::optional<Live>& value)
+        {
+            assert(value);
+            auto domain = value->domain, metadata = value->metadata;
+            value.reset();
+            assert(!domain->liveBytes() && !metadata->liveBytes());
+        }
 #endif
-};
-} // namespace arp::test
+        }
+        ;
+        } // namespace arp::test

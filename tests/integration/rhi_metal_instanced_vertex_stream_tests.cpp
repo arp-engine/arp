@@ -3,12 +3,14 @@
 #include "rhi/backends/metal/metal_backend_objects.h"
 #include "rhi/backends/metal/metal_device.h"
 #include "rhi/backends/metal/metal_native_resources.h"
+#include "tests/fixtures/resource_identity_contract.h"
 
 #include <array>
 #include <cassert>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <utility>
 
 namespace {
 
@@ -60,10 +62,10 @@ int main()
     deviceDesc.uploadStagingMaxPageCount = 1u;
     deviceDesc.memoryBudgetBytes =
         sizeof(vertices) + sizeof(indices) + sizeof(instances) + targetBytes + readbackBytes;
-    auto device = createMetalRhiDevice(deviceDesc);
+    auto device = createMetalRhiDevice(deviceDesc).takeValue();
     assert(device);
 
-    auto layout = device->createPipelineLayout({});
+    auto layout = device->createPipelineLayout({}).takeValue();
     assert(layout);
 
     const core::pmr::String prefix = ARP_VERTEX_STREAM_SHADER_DIR "/vertex_stream_instancing";
@@ -118,48 +120,70 @@ int main()
         std::fprintf(stderr, "%s\n", validation.diagnostics.c_str());
     }
     assert(validation.success);
-    auto pipeline = device->createRenderPipeline(pipelineDesc);
+    auto pipeline = device->createRenderPipeline(pipelineDesc).takeValue();
     assert(pipeline);
 
-    auto vertexBuffer = device->createBuffer({"InstancedVertices",
-        sizeof(vertices),
-        ResourceUsage::VertexBuffer,
-        MemoryUsage::CpuToGpu,
-        ResourceState::ShaderRead});
-    auto instanceBuffer = device->createBuffer({"InstancedData",
-        sizeof(instances),
-        ResourceUsage::VertexBuffer,
-        MemoryUsage::CpuToGpu,
-        ResourceState::ShaderRead});
-    auto indexBuffer = device->createBuffer({"InstancedIndices",
-        sizeof(indices),
-        ResourceUsage::IndexBuffer,
-        MemoryUsage::CpuToGpu,
-        ResourceState::ShaderRead});
-    auto target = device->createTexture({"InstancedOutput",
-        {width, height, 1u},
-        TextureFormat::Rgba16Float,
-        TextureUsage::RenderAttachment | TextureUsage::CopySrc,
-        MemoryUsage::GpuOnly,
-        ResourceState::Undefined});
-    auto readback = device->createBuffer({"InstancedReadback",
-        readbackBytes,
-        ResourceUsage::CopyDst,
-        MemoryUsage::GpuToCpu,
-        ResourceState::CopyDst});
+    auto vertexBuffer = device
+                            ->createBuffer({"InstancedVertices",
+                                sizeof(vertices),
+                                ResourceUsage::VertexBuffer,
+                                MemoryUsage::CpuToGpu,
+                                ResourceState::ShaderRead})
+                            .takeValue();
+    auto instanceBuffer = device
+                              ->createBuffer({"InstancedData",
+                                  sizeof(instances),
+                                  ResourceUsage::VertexBuffer,
+                                  MemoryUsage::CpuToGpu,
+                                  ResourceState::ShaderRead})
+                              .takeValue();
+    auto indexBuffer = device
+                           ->createBuffer({"InstancedIndices",
+                               sizeof(indices),
+                               ResourceUsage::IndexBuffer,
+                               MemoryUsage::CpuToGpu,
+                               ResourceState::ShaderRead})
+                           .takeValue();
+    auto target = device
+                      ->createTexture({"InstancedOutput",
+                          {width, height, 1u},
+                          TextureFormat::Rgba16Float,
+                          TextureUsage::RenderAttachment | TextureUsage::CopySrc,
+                          MemoryUsage::GpuOnly,
+                          ResourceState::Undefined})
+                      .takeValue();
+    auto readback = device
+                        ->createBuffer({"InstancedReadback",
+                            readbackBytes,
+                            ResourceUsage::CopyDst,
+                            MemoryUsage::GpuToCpu,
+                            ResourceState::CopyDst})
+                        .takeValue();
     assert(vertexBuffer && instanceBuffer && indexBuffer && target && readback);
-    check(device->writeBuffer(*vertexBuffer, vertices.data(), sizeof(vertices)));
-    check(device->writeBuffer(*instanceBuffer, instances.data(), sizeof(instances)));
-    check(device->writeBuffer(*indexBuffer, indices.data(), sizeof(indices)));
+    device->writeBuffer(*vertexBuffer, vertices.data(), sizeof(vertices)).requireSuccess();
+    device->writeBuffer(*instanceBuffer, instances.data(), sizeof(instances)).requireSuccess();
+    device
+        ->writeIndexBuffer(
+            *indexBuffer, indices.data(), sizeof(indices), IndexFormat::Uint32, indices.size())
+        .requireSuccess();
 
     const TextureSubresourceRange range{0u, 1u, 0u, 1u, TextureAspect::Color};
-    auto encoder = device->createCommandEncoder({"TwoStreamInstancing"});
+    CommandEncoderDesc encoderDesc{"TwoStreamInstancing"};
+    encoderDesc.maxVertexBufferSlots = 2u;
+    encoderDesc.maxIndexContentObservations = 1u;
+    encoderDesc.maxIndexContentMetadataBytes =
+        rhi::CommandEncoderDesc::indexContentMetadataBytesRequired(
+            encoderDesc.maxIndexContentObservations);
+    auto encoder = device->createCommandEncoder(encoderDesc).takeValue();
     assert(encoder);
     for (std::uint32_t firstInstance = 0u; firstInstance < 2u; ++firstInstance) {
-        check(encoder->transition(*target,
-            range,
-            firstInstance == 0u ? ResourceState::Undefined : ResourceState::CopySrc,
-            ResourceState::ColorAttachment));
+        encoder
+            ->transition(*target,
+                range,
+                firstInstance == 0u ? ResourceState::Undefined : ResourceState::CopySrc,
+                ResourceState::ColorAttachment)
+            .status()
+            .requireSuccess();
         RenderPassDesc passDesc;
         RenderPassColorAttachmentDesc color;
         color.target = target->id();
@@ -170,29 +194,55 @@ int main()
         passDesc.colorAttachments.push_back(color);
         auto pass = encoder->beginRenderPass(passDesc);
         assert(pass);
-        check(pass->setPipeline(*pipeline));
-        check(pass->bindVertexBuffer(0u, *vertexBuffer));
-        check(pass->bindVertexBuffer(1u, *instanceBuffer));
-        check(pass->bindIndexBuffer(*indexBuffer, IndexFormat::Uint32));
-        check(pass->drawIndexed(3u, 1u, 0u, 0, firstInstance));
-        check(pass->end());
-        check(encoder->transition(
-            *target, range, ResourceState::ColorAttachment, ResourceState::CopySrc));
+        pass.value()->setPipeline(*pipeline).status().requireSuccess();
+        const auto beforeVertexCapacity = encoder->recordedCommandCount();
+        assert(pass.value()->bindVertexBuffer(2u, *vertexBuffer).status().diagnosticIdView()
+            == "RHI-VERTEX-INPUT-SLOT-CAPACITY");
+        assert(encoder->recordedCommandCount() == beforeVertexCapacity);
+        const arp::tests::BufferIdentityImpostor vertexImpostor(*vertexBuffer);
+        const arp::tests::BufferIdentityImpostor indexImpostor(*indexBuffer);
+        assert(pass.value()->bindVertexBuffer(0u, vertexImpostor).status().diagnosticIdView()
+            == "RHI-METAL-VERTEX-BUFFER-IDENTITY");
+        assert(pass.value()
+                   ->bindIndexBuffer(indexImpostor, IndexFormat::Uint32)
+                   .status()
+                   .diagnosticIdView()
+            == "RHI-METAL-INDEX-BUFFER-IDENTITY");
+        assert(encoder->recordedCommandCount() == beforeVertexCapacity);
+        pass.value()->bindVertexBuffer(0u, *vertexBuffer).status().requireSuccess();
+        pass.value()->bindVertexBuffer(1u, *instanceBuffer).status().requireSuccess();
+        pass.value()->bindIndexBuffer(*indexBuffer, IndexFormat::Uint32).status().requireSuccess();
+        const auto beforeInvalidDraw = encoder->recordedCommandCount();
+        assert(pass.value()->draw(4u, 1u).status().diagnosticIdView()
+            == "RHI-VERTEX-INPUT-FETCH-RANGE");
+        assert(pass.value()->draw(3u, 1u, 1u).status().diagnosticIdView()
+            == "RHI-VERTEX-INPUT-FETCH-RANGE");
+        assert(pass.value()->drawIndexed(3u, 2u, 0u, 0, 1u).status().diagnosticIdView()
+            == "RHI-VERTEX-INPUT-FETCH-RANGE");
+        assert(encoder->recordedCommandCount() == beforeInvalidDraw);
+        pass.value()->drawIndexed(3u, 1u, 0u, 0, firstInstance).status().requireSuccess();
+        pass.value()->end().status().requireSuccess();
+        encoder->transition(*target, range, ResourceState::ColorAttachment, ResourceState::CopySrc)
+            .status()
+            .requireSuccess();
         auto copy = encoder->beginTransferPass({"InstancedReadbackCopy"});
         assert(copy);
-        check(copy->copyTextureToBuffer({target->id(),
-            readback->id(),
-            range,
-            firstInstance * pitch * height,
-            pitch,
-            height,
-            target->desc().extent}));
-        check(copy->end());
+        copy.value()
+            ->copyTextureToBuffer({target->id(),
+                readback->id(),
+                range,
+                firstInstance * pitch * height,
+                pitch,
+                height,
+                target->desc().extent})
+            .status()
+            .requireSuccess();
+        copy.value()->end().status().requireSuccess();
     }
 
     auto commands = encoder->finish();
     assert(commands);
-    check(device->queue().submit(*commands));
+    device->queue().submit(*commands.value()).status().requireSuccess();
     device->waitIdle();
 
     std::array<std::uint8_t, readbackBytes> bytes{};
@@ -223,7 +273,7 @@ int main()
         }
     }
 
-    commands.reset();
+    std::move(commands).takeValue().reset();
     encoder.reset();
     pipeline.reset();
     layout.reset();

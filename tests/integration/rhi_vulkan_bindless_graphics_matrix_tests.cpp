@@ -22,7 +22,7 @@
 #include "../fixtures/vulkan_headless_runtime.h"
 #include "../fixtures/vulkan_original_bindless_graphics_content_fixture.h"
 #include "rhi/backends/vulkan/vulkan_backend_objects.h"
-#include "rhi/frontend/bindless_snapshot_allocation.h"
+#include "rhi/frontend/bindless/bindless_snapshot_allocation.h"
 
 #ifdef NDEBUG
 #error Graphics matrix tests require assertions
@@ -227,7 +227,9 @@ int main(int argc, char** argv)
         desc.uploadStagingPageSizeBytes =
             test::OrdinaryMaterialReferenceFixture<MatrixBuffers::Data>::uploadStagingBytes;
         desc.uploadStagingMaxPageCount = 1u;
-        auto device = rhi_vulkan::createVulkanRhiDevice(desc);
+        desc.uploadStagingMetadata =
+            test::OrdinaryMaterialReferenceFixture<MatrixBuffers::Data>::uploadStagingMetadata;
+        auto device = rhi_vulkan::createVulkanRhiDevice(desc).takeValue();
         assert(device);
         test::OrdinaryMaterialReferenceFixture<MatrixBuffers::Data>::execute(*device,
             ARP_BINDLESS_DIRECT_REFERENCE_PREFIX,
@@ -246,7 +248,7 @@ int main(int argc, char** argv)
             rhi::semantics::nativeBackendCapabilityContract(rhi::Backend::Vulkan);
         desc.requireNativeResourceAllocation = true;
         desc.memoryBudgetBytes = 64u * 1024u * 1024u;
-        auto device = rhi_vulkan::createVulkanRhiDevice(desc);
+        auto device = rhi_vulkan::createVulkanRhiDevice(desc).takeValue();
         assert(device && device->backend() == rhi::Backend::Vulkan);
         test::VulkanOriginalBindlessGraphicsContentFixture observer;
         observer.execute = true;

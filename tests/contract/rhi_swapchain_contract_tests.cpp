@@ -1,12 +1,20 @@
 #include "../fixtures/frame_input_lifecycle_checks.h"
 #include "core/memory/cpu_allocator.h"
 #include "platform/frame_input_admission.h"
+#include "platform/native/acquired_frame_submission.h"
+#include "renderer/render_graph/compiled_frame_graph.h"
 #include "rhi/backends/null/null_backend.h"
+#include "rhi/frontend/resource/resource_texture_state_control.h"
 #include "rhi/gpu_swapchain.h"
+#include "tests/fixtures/capability_override_device.h"
+#include "tests/fixtures/render_graph_resource_management_smoke.h"
+#include "tests/fixtures/submission_outcome_queue.h"
+#include "tests/fixtures/validator_completion.h"
 
 #include <atomic>
 #include <cassert>
 #include <cstdio>
+#include <string_view>
 
 namespace {
 class DiscardFailureSwapchain final : public arp::rhi::Swapchain {
@@ -20,7 +28,8 @@ public:
     arp::rhi::AcquiredFrame acquireNextFrame() override
     {
         ++acquireCalls;
-        return wrapped_.acquireNextFrame();
+        lastAcquired = wrapped_.acquireNextFrame();
+        return lastAcquired;
     }
 
     bool isFrameAcquired(const arp::rhi::AcquiredFrame& frame) const noexcept override
@@ -48,6 +57,11 @@ public:
     arp::rhi::PresentResult present(const arp::rhi::AcquiredFrame& frame,
         const arp::rhi::FramePresentationCompletion& completion = {}) override
     {
+        ++presentCalls;
+        lastPresentedCompletion = completion.renderCompletion;
+        if (failPresent)
+            return arp::rhi::makePresentFailureResult(
+                "TEST-PRESENT-REFUSED", frame.frameSerial, frame.frameIndex);
         return wrapped_.present(frame, completion);
     }
 
@@ -73,38 +87,329 @@ public:
     }
 
     bool failDiscard = true;
+    bool failPresent = false;
     bool invalidateOnFailure = false;
     unsigned discardCalls = 0u;
     unsigned acquireCalls = 0u;
+    unsigned presentCalls = 0u;
+    arp::rhi::AcquiredFrame lastAcquired;
+    std::weak_ptr<const arp::rhi::GpuCompletion> lastPresentedCompletion;
 
 private:
     arp::rhi::Swapchain& wrapped_;
 };
 
-class ControlledCompletionFence final : public arp::rhi::GpuFence {
-public:
-    void signal() override { signaled_.store(true, std::memory_order_release); }
+using ControlledCompletionFence = arp::tests::ValidatorCompletion;
 
-    bool isSignaled() const override { return signaled_.load(std::memory_order_acquire); }
+void verifyPresentationStateObservation()
+{
+    using namespace arp;
+    const rhi::TextureDesc desc{"PresentObservation",
+        {16u, 16u, 1u},
+        rhi::TextureFormat::Bgra8Unorm,
+        rhi::TextureUsage::RenderAttachment,
+        rhi::MemoryUsage::GpuOnly,
+        rhi::ResourceState::Undefined};
+    rhi::common::RecordedTextureStateControl state(desc, desc.initialState);
+    const auto range = rhi::defaultTextureSubresourceRange(desc);
+    core::MutationJournal submitted, unrelated;
+    assert(!state.write(range, desc.initialState, rhi::ResourceState::Present, &submitted));
+    assert(std::string_view(state.presentationDiagnostic()) == "RHI-FRAME-PRESENT-STATE-PENDING");
+    assert(std::string_view(state.presentationDiagnostic(&unrelated))
+        == "RHI-FRAME-PRESENT-STATE-PENDING");
+    // Pure ownership rule only: a backend must independently prove acceptance
+    // before supplying this journal. No native completion is manufactured here.
+    assert(!state.presentationDiagnostic(&submitted) && state.pending());
+    assert(!state.write(
+        range, rhi::ResourceState::Present, rhi::ResourceState::ColorAttachment, &submitted));
+    assert(std::string_view(state.presentationDiagnostic(&submitted)) == "RHI-FRAME-PRESENT-STATE");
+    submitted.rollback();
+    assert(state.uniformWholeState() == desc.initialState);
+    assert(std::string_view(state.presentationDiagnostic()) == "RHI-FRAME-PRESENT-STATE");
+    core::MutationJournal accepted;
+    assert(!state.write(range, desc.initialState, rhi::ResourceState::Present, &accepted));
+    accepted.commit();
+    assert(!state.presentationDiagnostic());
+    state.invalidate();
+    assert(std::string_view(state.presentationDiagnostic()) == "RHI-FRAME-PRESENT-STATE-INACTIVE");
+}
 
-    void wait() override {}
+void verifyAcquiredImagePresentState()
+{
+    using namespace arp;
+    auto device = rhi::createNullDevice();
+    auto swapchain =
+        device->createSwapchain({"PresentState", {16u, 16u}, rhi::TextureFormat::Bgra8Unorm, 2u})
+            .takeValue();
+    auto frame = swapchain->acquireNextFrame();
+    auto image = swapchain->acquiredImage(frame);
+    assert(image.success && image.texture);
+    auto alias = swapchain->acquiredImage(frame);
+    assert(alias.success && alias.texture && alias.texture->id() != image.texture->id());
+    assert(swapchain->present(frame).diagnostics == "RHI-FRAME-PRESENT-STATE");
 
-    void reset() override { signaled_.store(false, std::memory_order_release); }
+    // Finishing does not submit, and destroying the command restores state.
+    {
+        auto encoder = device->createCommandEncoder({"AbandonedPresent"}).takeValue();
+        encoder
+            ->transition(*image.texture, rhi::ResourceState::Undefined, rhi::ResourceState::Present)
+            .status()
+            .requireSuccess();
+        auto commands = encoder->finish().takeValue();
+        assert(swapchain->present(frame).diagnostics == "RHI-FRAME-PRESENT-STATE-PENDING");
+        assert(swapchain->isFrameAcquired(frame));
+    }
+    assert(image.texture->state() == rhi::ResourceState::Undefined);
+    assert(alias.texture->state() == image.texture->state());
+    assert(swapchain->present(frame).diagnostics == "RHI-FRAME-PRESENT-STATE");
 
-private:
-    std::atomic<bool> signaled_{false};
-};
+    // A previous Present transition cannot authorize a different final state.
+    {
+        auto encoder = device->createCommandEncoder({"OverwrittenPresent"}).takeValue();
+        encoder
+            ->transition(*image.texture, rhi::ResourceState::Undefined, rhi::ResourceState::Present)
+            .status()
+            .requireSuccess();
+        encoder
+            ->transition(
+                *image.texture, rhi::ResourceState::Present, rhi::ResourceState::ColorAttachment)
+            .status()
+            .requireSuccess();
+        auto commands = encoder->finish().takeValue();
+        auto submitted = device->queue().submit(*commands);
+        assert(submitted.accepted());
+        assert(swapchain->present(frame, {submitted.completion()}).diagnostics
+            == "RHI-FRAME-PRESENT-STATE");
+        assert(swapchain->isFrameAcquired(frame));
+        assert(!swapchain->discardFrame(frame).success);
+    }
+
+    // The failed accepted frame cannot be replaced by an unrelated completion.
+    // End that validator surface, then acquire an independent frame for success.
+    image.texture.reset();
+    alias.texture.reset();
+    swapchain = device
+                    ->createSwapchain(
+                        {"AcceptedPresentState", {16u, 16u}, rhi::TextureFormat::Bgra8Unorm, 2u})
+                    .takeValue();
+    frame = swapchain->acquireNextFrame();
+    image = swapchain->acquiredImage(frame);
+    assert(image.success && image.texture);
+    auto encoder = device->createCommandEncoder({"AcceptedPresent"}).takeValue();
+    encoder->transition(*image.texture, rhi::ResourceState::Undefined, rhi::ResourceState::Present)
+        .status()
+        .requireSuccess();
+    auto commands = encoder->finish().takeValue();
+    auto submitted = device->queue().submit(*commands);
+    assert(submitted.accepted());
+    // Frame custody observes the same state even after facade destruction.
+    image.texture.reset();
+    assert(swapchain->present(frame, {submitted.completion()}).success);
+    const auto next = swapchain->acquireNextFrame();
+    auto nextImage = swapchain->acquiredImage(next);
+    assert(nextImage.success && nextImage.texture->state() == rhi::ResourceState::Undefined);
+    assert(swapchain->present(next).diagnostics == "RHI-FRAME-PRESENT-STATE");
+    assert(swapchain->discardFrame(next).success);
+}
+
+void verifyResourceSmokeSubmissionCustody()
+{
+    using namespace arp;
+    enum class Failure { Record, Rejected, AcceptedError, Present };
+    for (const auto failure :
+        {Failure::Record, Failure::Rejected, Failure::AcceptedError, Failure::Present}) {
+        auto device = rhi::createNullDevice();
+        tests::CapabilityOverrideDevice failing(*device, nullptr);
+        tests::SubmissionOutcomeQueue queue(device->queue());
+        failing.overrideQueue(&queue);
+        queue.reject = failure == Failure::Rejected;
+        queue.failAfterAcceptance = failure == Failure::AcceptedError;
+        if (failure == Failure::Record)
+            failing.failComputeRecording(
+                "ResourceManagementProduceA", tests::CommandRecordFailure::Point::RenderEnd);
+        auto swapchain =
+            device
+                ->createSwapchain(
+                    {"ResourceSmokeCustody", {16u, 16u}, rhi::TextureFormat::Rgba8Unorm, 2u})
+                .takeValue();
+        DiscardFailureSwapchain observed(*swapchain);
+        observed.failDiscard = false;
+        observed.failPresent = failure == Failure::Present;
+        render_graph::RenderGraphResourceManagementSmokeRunner runner(failing, &observed);
+        const render_graph::RenderGraphResourceManagementSmokeConfig config{
+            2u, {16u, 16u, 1u}, rhi::TextureFormat::Rgba8Unorm};
+        const auto report = runner.run(config);
+        assert(!report.success && observed.acquireCalls == 1u);
+        const auto accepted = failure == Failure::AcceptedError || failure == Failure::Present;
+        assert(queue.submitCount() == (accepted ? 1u : 0u));
+        assert(observed.discardCalls == (accepted ? 0u : 1u));
+        assert(observed.isFrameAcquired(observed.lastAcquired) == accepted);
+        if (failure == Failure::Record)
+            assert(failing.computeRecordingFailureStats().failed);
+        if (failure == Failure::Rejected)
+            assert(report.diagnostics.find("test-submit-rejected") != core::pmr::String::npos);
+        if (failure == Failure::AcceptedError)
+            assert(report.diagnostics.find("test-post-submit-report-failed")
+                != core::pmr::String::npos);
+        if (failure == Failure::Present) {
+            assert(report.diagnostics.find("TEST-PRESENT-REFUSED") != core::pmr::String::npos);
+            assert(observed.presentCalls == 1u && !observed.lastPresentedCompletion.expired());
+        }
+        if (accepted) {
+            // Neither another run nor completed Null validation can turn the
+            // retained accepted acquisition into a pre-submit cancellation.
+            assert(runner.run(config).diagnostics == "RG-SMOKE-FRAME-RETAINED");
+            assert(observed.acquireCalls == 1u && !observed.discardCalls);
+            assert(observed.setSurfaceAvailable(false).success);
+        } else {
+            failing.clearComputeRecordingFailure();
+            queue.reject = false;
+            assert(runner.run(config).success);
+        }
+    }
+}
+
+void verifyPresentationRefusalKeepsAcceptedFrame()
+{
+    using namespace arp;
+    auto device = rhi::createNullDevice();
+    auto swapchain =
+        device->createSwapchain({"PresentRefusal", {16u, 16u}, rhi::TextureFormat::Bgra8Unorm, 2u})
+            .takeValue();
+    DiscardFailureSwapchain observed(*swapchain);
+    observed.failPresent = true;
+    core::SharedPtr<const rhi::GpuCompletion> presentation;
+    for (auto state : {rhi::GpuCompletionState::Pending,
+             rhi::GpuCompletionState::Completed,
+             rhi::GpuCompletionState::Failed}) {
+        auto current = observed.acquireNextFrame();
+        const auto original = current;
+        assert(current.success);
+        auto completion = core::makeShared<tests::ValidatorCompletion>();
+        if (state == rhi::GpuCompletionState::Completed)
+            completion->signal();
+        else if (state == rhi::GpuCompletionState::Failed)
+            completion->fail("TEST-PRESENT-COMPLETION-FAILED");
+        // External graphs supply their exact accepted credential at present.
+        // Refusal must retain it before any error unwinding or retry.
+        assert(!presentation);
+        const auto refused = platform::AcquiredFrameSubmission::presentFrame(
+            observed, current, presentation, {completion});
+        assert(!refused.success && refused.diagnostics == "TEST-PRESENT-REFUSED");
+        assert(current.success && current.frameSerial == original.frameSerial
+            && current.frameIndex == original.frameIndex && presentation == completion);
+        assert(observed.isFrameAcquired(current) && !observed.discardCalls
+            && !completion->pollCount());
+        const auto otherCompletion = core::makeShared<tests::ValidatorCompletion>();
+        const auto presentedBeforeMismatch = observed.presentCalls;
+        const auto mismatch = platform::AcquiredFrameSubmission::presentFrame(
+            observed, current, presentation, {otherCompletion});
+        assert(!mismatch.success && mismatch.diagnostics == "RHI-FRAME-PRESENT-COMPLETION-MISMATCH"
+            && observed.presentCalls == presentedBeforeMismatch && presentation == completion
+            && observed.isFrameAcquired(current) && !completion->pollCount());
+        if (state != rhi::GpuCompletionState::Failed) {
+            observed.failPresent = false;
+            assert(platform::AcquiredFrameSubmission::presentFrame(observed, current, presentation)
+                    .success);
+            assert(!current.success && !presentation && !observed.isFrameAcquired(original));
+            // Pending presentation must not allow reuse of its exact slot.
+            const auto other = observed.acquireNextFrame();
+            assert(other.success && other.frameIndex != original.frameIndex);
+            if (state == rhi::GpuCompletionState::Pending) {
+                assert(!observed.acquireNextFrame().success);
+                completion->signal();
+            }
+            observed.failDiscard = false;
+            assert(observed.discardFrame(other).success);
+            observed.discardCalls = 0u;
+            observed.failDiscard = true;
+            observed.failPresent = true;
+        }
+        // Explicit Null termination cleans the failed credential; it does not
+        // model native completion or authorize pre-submit rollback.
+        assert(observed.setSurfaceAvailable(false).success);
+        current = {};
+        presentation.reset();
+        assert(observed.setSurfaceAvailable(true).success);
+    }
+    auto current = observed.acquireNextFrame();
+    const auto refused =
+        platform::AcquiredFrameSubmission::presentFrame(observed, current, presentation);
+    assert(!refused.success && current.success && observed.isFrameAcquired(current)
+        && observed.discardCalls == 1u);
+    {
+        platform::AcquiredFrameSubmission cancel(observed, current, current, presentation);
+    }
+    assert(current.success && observed.isFrameAcquired(current) && observed.discardCalls == 2u);
+    observed.failDiscard = false;
+    {
+        platform::AcquiredFrameSubmission cancel(observed, current, current, presentation);
+    }
+    assert(!current.success && observed.discardCalls == 3u);
+}
+
+void verifyAcceptedFrameSurvivesReportingFailure()
+{
+    using namespace arp;
+    auto device = rhi::createNullDevice();
+    auto swapchain =
+        device->createSwapchain({"SubmissionScope", {16u, 16u}, rhi::TextureFormat::Bgra8Unorm, 2u})
+            .takeValue();
+    DiscardFailureSwapchain observed(*swapchain);
+    observed.failDiscard = false;
+    core::SharedPtr<const rhi::GpuCompletion> presentation;
+    auto current = observed.acquireNextFrame();
+    {
+        platform::AcquiredFrameSubmission unsubmitted(observed, current, current, presentation);
+    }
+    assert(observed.discardCalls == 1u && !current.success && !presentation);
+
+    // Validator credentials exercise platform ownership, not native completion.
+    for (auto state : {rhi::GpuCompletionState::Pending,
+             rhi::GpuCompletionState::Completed,
+             rhi::GpuCompletionState::Failed}) {
+        current = observed.acquireNextFrame();
+        assert(current.success);
+        auto completion = core::makeShared<tests::ValidatorCompletion>();
+        if (state == rhi::GpuCompletionState::Completed)
+            completion->signal();
+        else if (state == rhi::GpuCompletionState::Failed)
+            completion->fail("TEST-ACCEPTED-FRAME-COMPLETION-FAILED");
+        const auto accepted = rhi::SubmitResult::accepted(
+            completion, 1u, rhi::Status::failure("TEST-ACCEPTED-FRAME-REPORT-FAILED"));
+        try {
+            platform::AcquiredFrameSubmission submission(observed, current, current, presentation);
+            const auto before = core::defaultCpuAllocator().stats().allocationCount;
+            submission.onSubmitted({}, accepted.completion());
+            assert(core::defaultCpuAllocator().stats().allocationCount == before);
+            // FrameGraph can throw after notifying observers of acceptance.
+            throw core::DiagnosticError(accepted.status().diagnosticId());
+        } catch (const core::DiagnosticError& error) {
+            assert(std::string_view(error.what()) == "TEST-ACCEPTED-FRAME-REPORT-FAILED");
+        }
+        assert(observed.discardCalls == 1u && current.success);
+        assert(observed.isFrameAcquired(current) && presentation == completion);
+        assert(completion->pollCount() == 0u); // No wait/poll authorizes cancellation.
+        // Explicit Null termination for fixture cleanup, including Failed.
+        assert(observed.setSurfaceAvailable(false).success);
+        current = {};
+        presentation.reset();
+        assert(observed.setSurfaceAvailable(true).success);
+    }
+}
 
 void verifyPresentationCompletionRetiresTheExactSlot()
 {
     using namespace arp;
     auto device = rhi::createNullDevice();
-    auto swapchain = device->createSwapchain({
-        "PresentationCompletion",
-        {16u, 16u},
-        rhi::TextureFormat::Bgra8Unorm,
-        2u,
-    });
+    auto swapchain = device
+                         ->createSwapchain({
+                             "PresentationCompletion",
+                             {16u, 16u},
+                             rhi::TextureFormat::Bgra8Unorm,
+                             2u,
+                         })
+                         .takeValue();
     assert(swapchain);
     auto pendingFence = core::makeShared<ControlledCompletionFence>();
     const auto first = swapchain->acquireNextFrame();
@@ -121,12 +426,64 @@ void verifyPresentationCompletionRetiresTheExactSlot()
     assert(swapchain->discardFrame(second).success);
 }
 
+void verifyExternalGraphAcceptanceCustody()
+{
+    using namespace arp;
+    for (unsigned outcome = 0; outcome < 3; ++outcome) {
+        auto original = rhi::createNullDevice();
+        tests::CapabilityOverrideDevice device(*original, nullptr);
+        tests::SubmissionOutcomeQueue queue(original->queue());
+        queue.reject = outcome == 0;
+        queue.failAfterAcceptance = outcome == 1;
+        device.overrideQueue(&queue);
+        auto swapchain =
+            original
+                ->createSwapchain(
+                    {"ExternalGraphCustody", {16u, 16u}, rhi::TextureFormat::Bgra8Unorm, 2u})
+                .takeValue();
+        DiscardFailureSwapchain observed(*swapchain);
+        observed.failDiscard = false;
+        auto current = observed.acquireNextFrame();
+        render_graph::FrameGraph graph(device);
+        graph.addPass("ExternalFrame")
+            .externalSideEffects()
+            .execute([](render_graph::RenderContext&) {});
+        const auto compiled = graph.compile();
+        core::SharedPtr<const rhi::GpuCompletion> credential;
+        bool failed = false;
+        try {
+            platform::AcquiredFrameSubmission scope(observed, current, current, credential);
+            scope.executeGraph(graph, compiled);
+        } catch (const core::DiagnosticError& error) {
+            failed = true;
+            assert(std::string_view(error.what())
+                == (outcome == 0 ? "test-submit-rejected" : "test-post-submit-report-failed"));
+        }
+        assert(failed == (outcome != 2));
+        assert(bool(credential) == (outcome != 0));
+        assert(credential == graph.submissionCompletion());
+        assert(observed.discardCalls == (outcome == 0 ? 1u : 0u));
+        assert(current.success == (outcome != 0));
+        if (outcome != 0) {
+            const auto retained = credential;
+            graph.resetForNextFrame();
+            assert(!graph.submissionCompletion() && credential == retained);
+            assert(platform::AcquiredFrameSubmission::presentFrame(observed, current, credential)
+                    .success);
+            assert(!current.success && !credential);
+        }
+    }
+}
+
 void verifySharedReadinessBeforeAcquisition()
 {
     using namespace arp;
     auto device = rhi::createNullDevice();
-    auto swapchain = device->createSwapchain(
-        {"SharedInputReadiness", {16u, 16u}, rhi::TextureFormat::Bgra8Unorm, 2u});
+    auto swapchain =
+        device
+            ->createSwapchain(
+                {"SharedInputReadiness", {16u, 16u}, rhi::TextureFormat::Bgra8Unorm, 2u})
+            .takeValue();
     assert(swapchain);
     DiscardFailureSwapchain observed(*swapchain);
     observed.failDiscard = false;
@@ -192,7 +549,8 @@ void verifyDiscardFailureRetention()
     using namespace arp;
     auto device = rhi::createNullDevice();
     auto swapchain =
-        device->createSwapchain({"DiscardFailure", {16u, 16u}, rhi::TextureFormat::Bgra8Unorm, 2u});
+        device->createSwapchain({"DiscardFailure", {16u, 16u}, rhi::TextureFormat::Bgra8Unorm, 2u})
+            .takeValue();
     DiscardFailureSwapchain injected(*swapchain);
     platform::FrameInputAdmission admission;
     assert(admission
@@ -230,7 +588,8 @@ void verifyPendingSurfaceInvalidation()
     using namespace arp;
     auto device = rhi::createNullDevice();
     auto swapchain =
-        device->createSwapchain({"PendingLoss", {16u, 16u}, rhi::TextureFormat::Bgra8Unorm, 2u});
+        device->createSwapchain({"PendingLoss", {16u, 16u}, rhi::TextureFormat::Bgra8Unorm, 2u})
+            .takeValue();
     assert(swapchain);
     platform::FrameInputAdmission admission;
     const auto pending = admission.acquire(*swapchain, [](std::uint32_t) {
@@ -267,9 +626,12 @@ void verifyInputAdmission()
     using namespace arp;
     auto device = rhi::createNullDevice();
     auto swapchain =
-        device->createSwapchain({"Admission", {16u, 16u}, rhi::TextureFormat::Bgra8Unorm, 2u});
-    auto foreign = device->createSwapchain(
-        {"ForeignAdmission", {16u, 16u}, rhi::TextureFormat::Bgra8Unorm, 2u});
+        device->createSwapchain({"Admission", {16u, 16u}, rhi::TextureFormat::Bgra8Unorm, 2u})
+            .takeValue();
+    auto foreign =
+        device->createSwapchain(
+                  {"ForeignAdmission", {16u, 16u}, rhi::TextureFormat::Bgra8Unorm, 2u})
+            .takeValue();
     assert(swapchain && foreign);
     bool ready = false;
     const auto readiness = [&](std::uint32_t) {
@@ -318,18 +680,26 @@ void verifyInputAdmission()
 
 int main()
 {
+    verifyExternalGraphAcceptanceCustody();
+    verifyPresentationStateObservation();
+    verifyAcquiredImagePresentState();
+    verifyPresentationRefusalKeepsAcceptedFrame();
+    verifyResourceSmokeSubmissionCustody();
+    verifyAcceptedFrameSurvivesReportingFailure();
     verifySharedReadinessBeforeAcquisition();
     verifyPresentationCompletionRetiresTheExactSlot();
     verifyDiscardFailureRetention();
     verifyPendingSurfaceInvalidation();
     verifyInputAdmission();
     auto device = arp::rhi::createNullDevice();
-    auto swapchain = device->createSwapchain({
-        "MainSurface",
-        {1280, 720},
-        arp::rhi::TextureFormat::Bgra8Unorm,
-        2u,
-    });
+    auto swapchain = device
+                         ->createSwapchain({
+                             "MainSurface",
+                             {1280, 720},
+                             arp::rhi::TextureFormat::Bgra8Unorm,
+                             2u,
+                         })
+                         .takeValue();
     assert(swapchain);
     assert(swapchain->imageCount() == 2u);
     assert(swapchain->maxFramesInFlight() == 2u);

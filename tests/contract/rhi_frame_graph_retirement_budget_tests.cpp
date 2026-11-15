@@ -15,7 +15,7 @@ using Counters = FrameGraphRetirementCounters;
 using Preflight = FrameGraphRetirementBudgetPreflight;
 using MetadataReservation = arp::core::SingleUseReservationPool<Counters>::Reservation;
 static_assert(!std::is_constructible_v<MetadataReservation, FrameGraphRetirementBudgetResult>);
-static_assert(!std::is_constructible_v<MetadataReservation, QueueSubmitResult>);
+static_assert(!std::is_constructible_v<MetadataReservation, SubmitResult>);
 static_assert(!std::is_constructible_v<MetadataReservation, GpuFence*>);
 static_assert(!std::is_constructible_v<MetadataReservation, arp::core::PoolHandle>);
 constexpr std::array fields{&Counters::logicalTextureBytes,

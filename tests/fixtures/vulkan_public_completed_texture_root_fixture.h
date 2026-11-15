@@ -1,5 +1,5 @@
 #pragma once
-#include "rhi/frontend/bindless_root_fence_execution.h"
+#include "rhi/frontend/bindless/bindless_root_fence_execution.h"
 #include "vulkan_completed_texture_root_fixture.h"
 
 #include <thread>
@@ -18,7 +18,7 @@ class VulkanPublicCompletedTextureRootFixture final : public VulkanCompletedText
     }
 
 public:
-    // 0 normal, 1 cancel, 2 caller drop, 3 missing queue then retry,
+    // 0 normal, 1 cancel, 2 caller drop, 3 retirement capacity refusal then retry,
     // 4 unknown queue, 5 unknown fence, 6 exact-runtime idle drain.
     unsigned publicTerminal = 0u;
 
@@ -47,15 +47,16 @@ public:
         {
             const auto prepared = std::get<std::shared_ptr<const BindlessPreparedComputeBinding>>(
                 root->originalPrepared());
-            auto encoder =
-                device->createCommandEncoder({"Public color standalone refusal", 1u, 1u});
+            auto encoder = device->createCommandEncoder({"Public color standalone refusal", 1u, 1u})
+                               .takeValue();
             assert(encoder);
             auto pass = encoder->beginComputePass({"Public color standalone refusal"});
             assert(pass);
-            const auto denied = pass->setPipeline(*prepared->owners()->desc().pipeline);
-            assert(!denied.success
-                && denied.diagnostics == "RHI-BINDLESS-ORIGINAL-EXECUTION-PUBLIC-ROOT-REQUIRED");
-            assert(pass->end().success);
+            const auto denied = pass.value()->setPipeline(*prepared->owners()->desc().pipeline);
+            assert(!denied.ok()
+                && denied.status().diagnosticIdView()
+                    == "RHI-BINDLESS-ORIGINAL-EXECUTION-PUBLIC-ROOT-REQUIRED");
+            assert(pass.value()->end().ok());
         }
         std::array<std::shared_ptr<core::CpuMemoryQuota>, 8u> q;
         for (auto& owner : q)
@@ -130,9 +131,15 @@ public:
             assert(built->tx->status() == OriginalCommandStateTransaction::Status::Abandoned);
         } else {
             if (publicTerminal == 3u) {
-                Hooks::omitQueueEntrypoint = true;
-                assert(OriginalBindlessRootExecution::submit(execution, {8u, true}));
-                Hooks::omitQueueEntrypoint = false;
+                tests::VulkanSubmissionAdmissionFixture::verifyColdMissingEntrypoints();
+                {
+                    tests::VulkanSubmissionAdmissionFixture pressure(*device);
+                    const auto* refused =
+                        OriginalBindlessRootExecution::submit(execution, {8u, true});
+                    assert(refused
+                        && std::string_view(refused)
+                            == "RHI-VULKAN-SUBMISSION-RETIREMENT-CAPACITY");
+                }
                 assert(built->tx->status() == OriginalCommandStateTransaction::Status::Pending
                     && !built->result->publishedBytes());
             }

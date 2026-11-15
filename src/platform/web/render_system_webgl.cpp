@@ -1,11 +1,14 @@
 #include "platform/render_system.h"
 #include "platform/render_system_ordered_profile.h"
 #include "rhi/backends/webgl/webgl_device.h"
+#include "rhi/frontend/diagnostics/telemetry_direct_objects.h"
+#include "rhi/frontend/memory/memory_shutdown_drain.h"
 #include "rhi/semantics/webgl_shader_coordinates.h"
 #include "shader/webgl_shader_program_artifact.h"
 
 #include <chrono>
 #include <emscripten/html5.h>
+#include <stdexcept>
 
 namespace arp::platform {
 namespace {
@@ -66,6 +69,11 @@ RenderSystem createRenderSystem(const RenderSystemDesc& desc)
     impl->backend = route.requestedBackend;
     if (!route.routeToFactory) {
         fail(route.diagnostic);
+        return RenderSystem(std::move(impl));
+    }
+    if (desc.uploadStagingMetadata.maxLiveSlicesPerPage
+        || desc.uploadStagingMetadata.maxCpuMetadataBytes) {
+        fail("RHI-UPLOAD-STAGING-METADATA-WEBGL-UNSUPPORTED");
         return RenderSystem(std::move(impl));
     }
     if (!desc.orderedGraphics) {
@@ -142,19 +150,23 @@ RenderSystem createRenderSystem(const RenderSystemDesc& desc)
             fail(id);
             return RenderSystem(std::move(impl));
         }
-        impl->execution = core::shareUnique(device->createOrderedGraphicsExecution(p.execution,
-            core::makeShared<core::CpuMemoryQuota>(p.execution.maxCpuMetadataBytes),
-            id));
-        if (!impl->execution
-            || (id = device->enableSurfaceLifecycle({1, true, b.surfaceMutations}))) {
+        auto createdExecution = device->createOrderedGraphicsExecution(
+            p.execution, core::makeShared<core::CpuMemoryQuota>(p.execution.maxCpuMetadataBytes));
+        if (!createdExecution) {
+            fail(createdExecution.status().diagnosticId());
+            return RenderSystem(std::move(impl));
+        }
+        impl->execution = core::shareUnique(std::move(createdExecution).takeValue());
+        if ((id = device->enableSurfaceLifecycle({1, true, b.surfaceMutations}))) {
             fail(id);
             return RenderSystem(std::move(impl));
         }
-        impl->path = RenderSystem::createOrderedGraphicsPath(
-            std::move(device), impl->execution, p.frames, id);
-        if (!impl->path)
-            fail(id);
+        auto createdPath =
+            RenderSystem::createOrderedGraphicsPath(std::move(device), impl->execution, p.frames);
+        if (!createdPath)
+            fail(createdPath.status().diagnosticId());
         else {
+            impl->path = std::move(createdPath).takeValue();
             impl->extent = p.frames.surface.extent;
             const auto registered = emscripten_set_visibilitychange_callback(impl.get(),
                 false,
@@ -182,7 +194,8 @@ RenderSystem createDefaultRenderSystem(WindowSystem&,
     const std::pmr::string& name,
     rhi::PresentationMode mode,
     const rhi::semantics::UploadStagingBudgetV1* uploadStagingBudgetOverride,
-    const rhi::semantics::DirectObjectBudget* directObjectBudgetOverride)
+    const rhi::semantics::DirectObjectBudget* directObjectBudgetOverride,
+    const rhi::semantics::UploadStagingMetadataBudget* uploadStagingMetadata)
 {
     if (uploadStagingBudgetOverride || directObjectBudgetOverride) {
         auto impl = core::makeUnique<RenderSystem::Impl>();
@@ -194,6 +207,8 @@ RenderSystem createDefaultRenderSystem(WindowSystem&,
     RenderSystemDesc desc;
     desc.applicationName = name;
     desc.presentationMode = mode;
+    if (uploadStagingMetadata)
+        desc.uploadStagingMetadata = *uploadStagingMetadata;
     return createRenderSystem(desc);
 }
 
@@ -339,11 +354,12 @@ std::shared_ptr<rhi::RenderPipeline> RenderSystem::createOrderedPipeline(
                 reflectedLayout.descriptorSets.push_back(set);
             definition = std::move(reflectedLayout);
         }
-        auto layout = core::shareUnique(device.createPipelineLayout(definition));
-        if (!layout) {
-            diagnostic = device.diagnostic();
+        auto objectCreation0 = device.createPipelineLayout(definition);
+        if (!objectCreation0) {
+            diagnostic = objectCreation0.status().diagnosticId();
             return {};
         }
+        auto layout = core::shareUnique(std::move(objectCreation0).takeValue());
         const rhi::semantics::WebGlPipelineCreationRequest selection{1,
             {1, request.maxInterfaceNameBytes, request.maxDiagnosticBytes},
             request.stencilReference};
@@ -355,10 +371,12 @@ std::shared_ptr<rhi::RenderPipeline> RenderSystem::createOrderedPipeline(
         desc.layout = layout.get();
         desc.vertexShader = package.entrypoints[0];
         desc.fragmentShader = package.entrypoints[1];
-        auto result = core::shareUnique(device.createRenderPipeline(desc));
-        if (!result)
-            diagnostic = device.diagnostic();
-        return result;
+        auto objectCreation1 = device.createRenderPipeline(desc);
+        if (!objectCreation1) {
+            diagnostic = objectCreation1.status().diagnosticId();
+            return {};
+        }
+        return core::shareUnique(std::move(objectCreation1).takeValue());
     } catch (const std::exception& error) {
         diagnostic = error.what();
         return {};
@@ -507,8 +525,9 @@ rhi::AcquiredFrame RenderSystem::acquireFrame()
     return unsupported<rhi::AcquiredFrame>();
 }
 
-renderer::RendererResult RenderSystem::renderGraphFrame(
-    const rhi::AcquiredFrame&, const renderer::CustomRenderFrameWorkload&)
+renderer::RendererResult RenderSystem::renderGraphFrame(const rhi::AcquiredFrame&,
+    const renderer::CustomRenderFrameWorkload&,
+    const rhi::CommandEncoderDesc&)
 {
     return unsupported<renderer::RendererResult>();
 }
@@ -516,6 +535,23 @@ renderer::RendererResult RenderSystem::renderGraphFrame(
 rhi::PresentResult RenderSystem::presentFrame(const rhi::AcquiredFrame&)
 {
     return unsupported<rhi::PresentResult>();
+}
+
+rhi::PresentResult RenderSystem::presentFrame(
+    const rhi::AcquiredFrame&, const rhi::FramePresentationCompletion&)
+{
+    return unsupported<rhi::PresentResult>();
+}
+
+void RenderSystem::executeFrameGraph(
+    const rhi::AcquiredFrame&, render_graph::FrameGraph&, const render_graph::CompiledFrameGraph&)
+{
+    throw std::runtime_error(kNativeProfileRequired);
+}
+
+rhi::FrameDiscardResult RenderSystem::discardFrame(const rhi::AcquiredFrame&)
+{
+    return unsupported<rhi::FrameDiscardResult>();
 }
 
 RenderSystemPreparedRendererFramePrepareReport RenderSystem::prepareRendererFrame(

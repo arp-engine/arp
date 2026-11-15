@@ -11,21 +11,19 @@
 #include "rhi/backends/webgpu/webgpu_original_runtime_length_interval_lowering.h"
 #include "rhi/backends/webgpu/webgpu_original_whole_buffer_binding_lowering.h"
 #include "rhi/backends/webgpu/webgpu_pipeline_preparation.h"
-#include "rhi/frontend/bindless_initialized_graphics.h"
-#include "rhi/frontend/bindless_shader_package.h"
-#include "rhi/frontend/bindless_snapshot.h"
-#include "rhi/frontend/buffer_placement.h"
-#include "rhi/frontend/command_draw_validation.h"
-#include "rhi/frontend/descriptor_general_write_validation.h"
-#include "rhi/frontend/descriptor_set_validation.h"
-#include "rhi/frontend/descriptor_table_publication.h"
-#include "rhi/frontend/pipeline_shader_interface_validation.h"
-#include "rhi/frontend/pipeline_state_copy.h"
-#include "rhi/frontend/pipeline_vertex_slots.h"
-#include "rhi/gpu_bindless.h"
-#include "rhi/semantics/bindless_ordinary_depth_pipeline.h"
-#include "rhi/semantics/bindless_original_preparation_lowering.h"
-#include "rhi/semantics/bindless_scene_raster.h"
+#include "rhi/frontend/command/command_draw_validation.h"
+#include "rhi/frontend/descriptor/descriptor_buffer_write_validation.h"
+#include "rhi/frontend/descriptor/descriptor_general_write_validation.h"
+#include "rhi/frontend/descriptor/descriptor_set_validation.h"
+#include "rhi/frontend/descriptor/descriptor_table_publication.h"
+#include "rhi/frontend/memory/buffer_placement.h"
+#include "rhi/frontend/pipeline/graphics_contract_input.h"
+#include "rhi/frontend/pipeline/pipeline_creation_validation.h"
+#include "rhi/frontend/pipeline/pipeline_graphics_input.h"
+#include "rhi/frontend/pipeline/pipeline_shader_interface_validation.h"
+#include "rhi/frontend/pipeline/pipeline_single_entry_input.h"
+#include "rhi/frontend/pipeline/pipeline_state_copy.h"
+#include "rhi/frontend/pipeline/pipeline_vertex_slots.h"
 #include "rhi/semantics/command_lowering.h"
 
 #include <algorithm>
@@ -164,7 +162,7 @@ WGPUVertexFormat nativeVertexFormat(rhi::VertexFormat format)
     return static_cast<WGPUVertexFormat>(0);
 }
 
-// Cold backend-owned storage shared by ordinary and bindless creation. Native
+// Cold backend-owned storage for ordinary creation. Native
 // descriptors borrow this storage only for the synchronous creation call.
 class WebGpuNativeVertexLayouts final {
 public:
@@ -956,6 +954,31 @@ const WebGpuNativeDescriptorBindingPayload* findNativeBinding(
 
 } // namespace
 
+core::pmr::Vector<WebGpuNativePhysicalDescriptorBinding>
+WebGpuNativeIssuedPipelineContract::preparePhysicalBindings(
+    const core::pmr::Vector<WebGpuNativePipelineBindingFact>& facts)
+{
+    core::pmr::Vector<WebGpuNativePhysicalDescriptorBinding> result{
+        &core::defaultCpuMemoryResource()};
+    result.reserve(facts.size());
+    for (const auto& fact : facts) {
+        std::uint32_t ordinal = UINT32_MAX;
+        if (fact.shape.dynamicOffset) {
+            ordinal = 0u;
+            for (const auto& other : facts)
+                if (other.mapping.logicalSet == fact.mapping.logicalSet && other.shape.dynamicOffset
+                    && other.mapping.logicalBinding < fact.mapping.logicalBinding)
+                    ++ordinal;
+        }
+        result.push_back({fact.mapping, ordinal});
+    }
+    std::sort(result.begin(), result.end(), [](const auto& lhs, const auto& rhs) {
+        return std::tie(lhs.mapping.webGpuGroup, lhs.mapping.webGpuBinding)
+            < std::tie(rhs.mapping.webGpuGroup, rhs.mapping.webGpuBinding);
+    });
+    return result;
+}
+
 WebGpuNativeIssuedPipelineContract::WebGpuNativeIssuedPipelineContract(ConstructionKey,
     void* device,
     void* object,
@@ -974,8 +997,8 @@ WebGpuNativeIssuedPipelineContract::WebGpuNativeIssuedPipelineContract(Construct
       sets_(sets, &core::defaultCpuMemoryResource()),
       bindings_(bindings, &core::defaultCpuMemoryResource()),
       tables_(tables, &core::defaultCpuMemoryResource()), facts_(std::move(facts)),
-      stages_(std::move(stages)), graphics_(std::move(graphics)),
-      quota_(core::currentCpuMemoryQuota()),
+      physicalBindings_(preparePhysicalBindings(facts_)), stages_(std::move(stages)),
+      graphics_(std::move(graphics)), quota_(core::currentCpuMemoryQuota()),
       issuedCpuQuotaLimit_(quota_ ? quota_->limitBytes() : 0u)
 {
 #if defined(ARP_RHI_WEBGPU_NATIVE_RESOURCES_HAS_NATIVE)
@@ -999,8 +1022,8 @@ WebGpuNativeIssuedPipelineContract::WebGpuNativeIssuedPipelineContract(Construct
       sets_(sets, &core::defaultCpuMemoryResource()),
       bindings_(bindings, &core::defaultCpuMemoryResource()),
       tables_(tables, &core::defaultCpuMemoryResource()), facts_(std::move(facts)),
-      stages_(std::move(stages)), graphics_(std::move(graphics)),
-      quota_(core::currentCpuMemoryQuota()),
+      physicalBindings_(preparePhysicalBindings(facts_)), stages_(std::move(stages)),
+      graphics_(std::move(graphics)), quota_(core::currentCpuMemoryQuota()),
       issuedCpuQuotaLimit_(quota_ ? quota_->limitBytes() : 0u)
 {
 #if defined(ARP_RHI_WEBGPU_NATIVE_RESOURCES_HAS_NATIVE)
@@ -1017,6 +1040,43 @@ WebGpuNativeIssuedPipelineContract::~WebGpuNativeIssuedPipelineContract()
 }
 
 namespace {
+template <class Pipeline, class GetLayout>
+bool preparePipelineGroupLayouts(Pipeline& payload, GetLayout&& getLayout)
+{
+#if defined(ARP_RHI_WEBGPU_NATIVE_RESOURCES_HAS_NATIVE)
+    if (!payload.pipeline)
+        return false;
+    if (payload.usesPushConstantGroup
+        && (payload.pushConstantGroup >= payload.bindGroupCount
+            || payload.pushConstantBinding == UINT32_MAX))
+        return false;
+    payload.groupLayouts.resize(payload.bindGroupCount, nullptr);
+    for (const auto& binding : payload.descriptorBindings) {
+        if (binding.webGpuGroup >= payload.bindGroupCount
+            || (payload.usesPushConstantGroup && binding.webGpuGroup == payload.pushConstantGroup))
+            return false;
+        auto& layout = payload.groupLayouts[binding.webGpuGroup];
+        if (!layout) {
+            layout = getLayout(payload.pipeline, binding.webGpuGroup);
+            if (!layout)
+                return false;
+            ++payload.requiredDescriptorGroups;
+        }
+    }
+    if (payload.usesPushConstantGroup) {
+        auto& layout = payload.groupLayouts[payload.pushConstantGroup];
+        layout = getLayout(payload.pipeline, payload.pushConstantGroup);
+        if (!layout)
+            return false;
+    }
+    return true;
+#else
+    (void)payload;
+    (void)getLayout;
+    return false;
+#endif
+}
+
 template <class Pipeline>
 const char* validateIssuedPipeline(const std::shared_ptr<Pipeline>& pipeline,
     const WebGpuNativeIssuedPipelineContract* original) noexcept
@@ -1165,27 +1225,27 @@ WebGpuOrdinaryPipelineObservation::contract() const noexcept
     return *original_;
 }
 
-std::shared_ptr<WebGpuNativeBufferPayload> createWebGpuNativeBufferPayload(
+rhi::Result<std::shared_ptr<WebGpuNativeBufferPayload>> createWebGpuNativeBufferPayload(
     const rhi::BufferDesc& desc, const WebGpuNativeBufferInitializer& initializer)
 {
+    using Output = rhi::Result<std::shared_ptr<WebGpuNativeBufferPayload>>;
     if (const auto* id = rhi::HostVisibleDeviceLocalBufferContract::validate(
             desc, rhi::Backend::WebGPU, false)) {
-        rhi::RhiErrorHandler::get().report(rhi::RhiSeverity::Error, id);
-        return {};
+        return Output::failure(id);
     }
     if (bool(initializer.context) != bool(initializer.initialize)
         || (initializer.initialize
             && (!desc.sizeBytes || desc.sizeBytes > SIZE_MAX || desc.sizeBytes % 4u)))
-        return nullptr;
+        return Output::failure("RHI-WEBGPU-GEOMETRY-CONTENT-INITIALIZER");
 #if defined(ARP_RHI_WEBGPU_NATIVE_RESOURCES_HAS_NATIVE)
     if (!browserWebGpuEnvironmentAvailable()) {
-        return nullptr;
+        return Output::failure("RHI-WEBGPU-NATIVE-DEVICE-UNAVAILABLE");
     }
     OwnedDeviceRef deviceRef{emscripten_webgpu_get_device()};
     auto* device = deviceRef.value;
     auto bufferDesc = WGPU_BUFFER_DESCRIPTOR_INIT;
     if (!device || !lowerNativeBufferCreation(desc, bufferDesc)) {
-        return nullptr;
+        return Output::failure("RHI-WEBGPU-BUFFER-NATIVE-CREATION-INTENT");
     }
     bufferDesc.mappedAtCreation = bool(initializer.initialize);
     auto payload = arp::core::makeShared<WebGpuNativeBufferPayload>(desc.initialState);
@@ -1198,13 +1258,14 @@ std::shared_ptr<WebGpuNativeBufferPayload> createWebGpuNativeBufferPayload(
             mapped && initializer.initialize(initializer.context, mapped, desc.sizeBytes);
         wgpuBufferUnmap(payload->buffer);
         if (!initialized)
-            return nullptr;
+            return Output::failure("RHI-WEBGPU-GEOMETRY-CONTENT-INITIALIZER");
     }
-    return payload->buffer ? payload : nullptr;
+    return payload->buffer ? Output::success(std::move(payload))
+                           : Output::failure("RHI-WEBGPU-BUFFER-NATIVE-CREATE");
 #else
     (void)desc;
     (void)initializer;
-    return nullptr;
+    return Output::failure("RHI-WEBGPU-NATIVE-DEVICE-UNAVAILABLE");
 #endif
 }
 
@@ -1283,48 +1344,43 @@ const char* WebGpuNativeBufferCreation::initialize(
 #endif
 }
 
-bool writeWebGpuNativeBufferPayload(const WebGpuNativeBufferPayload& payload,
+rhi::Status writeWebGpuNativeBufferPayload(const WebGpuNativeBufferPayload& payload,
     const void* data,
     const std::uint64_t sizeBytes,
-    const std::uint64_t offsetBytes,
-    std::pmr::string& diagnostics)
+    const std::uint64_t offsetBytes)
 {
 #if defined(ARP_RHI_WEBGPU_NATIVE_RESOURCES_HAS_NATIVE)
     if (!payload.buffer) {
-        diagnostics = "WebGPU RHI buffer write requires a native buffer payload";
-        return false;
+        return rhi::Status::failure("WebGPU RHI buffer write requires a native buffer payload");
     }
     if (!data || sizeBytes == 0u
         || sizeBytes > static_cast<std::uint64_t>(std::numeric_limits<size_t>::max())) {
-        diagnostics = "WebGPU RHI buffer write payload is invalid";
-        return false;
+        return rhi::Status::failure("WebGPU RHI buffer write payload is invalid");
     }
     if (!browserWebGpuEnvironmentAvailable()) {
-        diagnostics = "WebGPU RHI buffer write requires a browser WebGPU environment";
-        return false;
+        return rhi::Status::failure(
+            "WebGPU RHI buffer write requires a browser WebGPU environment");
     }
     OwnedDeviceRef deviceRef{emscripten_webgpu_get_device()};
     auto* device = deviceRef.value;
     if (!device) {
-        diagnostics = "WebGPU RHI buffer write requires a native device";
-        return false;
+        return rhi::Status::failure("WebGPU RHI buffer write requires a native device");
     }
     auto queue = wgpuDeviceGetQueue(device);
     if (!queue) {
-        diagnostics = "WebGPU RHI buffer write requires a native queue";
-        return false;
+        return rhi::Status::failure("WebGPU RHI buffer write requires a native queue");
     }
     wgpuQueueWriteBuffer(queue, payload.buffer, offsetBytes, data, static_cast<size_t>(sizeBytes));
     if (!webGpuNativeDeviceLost())
         wgpuQueueRelease(queue);
-    return true;
+    return rhi::Status::success();
 #else
     (void)payload;
     (void)data;
     (void)sizeBytes;
     (void)offsetBytes;
-    diagnostics = "WebGPU RHI buffer write requires Emscripten native WebGPU support";
-    return false;
+    return rhi::Status::failure(
+        "WebGPU RHI buffer write requires Emscripten native WebGPU support");
 #endif
 }
 
@@ -1500,19 +1556,28 @@ std::shared_ptr<WebGpuNativeTexturePayload> WebGpuNativeTextureFactory::create(
 #endif
 }
 
-std::shared_ptr<WebGpuNativeTextureViewPayload> createWebGpuNativeTextureViewPayload(
+rhi::Result<std::shared_ptr<WebGpuNativeTextureViewPayload>>
+getOrCreateWebGpuNativeTextureViewPayload(
     const WebGpuNativeTexturePayload& texture, const rhi::TextureViewDesc& desc)
 {
+    using Output = rhi::Result<std::shared_ptr<WebGpuNativeTextureViewPayload>>;
+    if (desc.usage == rhi::TextureUsage::None)
+        return Output::failure("RHI-WEBGPU-TEXTURE-VIEW-USAGE-UNRESOLVED");
 #if defined(ARP_RHI_WEBGPU_NATIVE_RESOURCES_HAS_NATIVE)
     if (!texture.texture)
-        return nullptr;
-    if (desc.usage == rhi::TextureUsage::None) {
-        rhi::RhiErrorHandler::get().report(
-            rhi::RhiSeverity::Error, "RHI-WEBGPU-TEXTURE-VIEW-USAGE-UNRESOLVED");
-        return nullptr;
+        return Output::failure("RHI-WEBGPU-TEXTURE-VIEW-NATIVE-CREATE");
+    const auto key = textureViewCreationKey(texture, desc);
+    if (key.nativeFormat == WGPUTextureFormat_Undefined)
+        return Output::failure("RHI-WEBGPU-TEXTURE-VIEW-NATIVE-CREATION-INTENT");
+    const auto entry = std::find_if(
+        texture.viewCache.begin(), texture.viewCache.end(), [&](const auto& candidate) {
+            return candidate.key == key;
+        });
+    if (entry != texture.viewCache.end()) {
+        if (auto cached = entry->payload.lock())
+            return Output::success(std::move(cached));
     }
     auto payload = arp::core::makeShared<WebGpuNativeTextureViewPayload>();
-    const auto key = textureViewCreationKey(texture, desc);
     auto viewDesc = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
     viewDesc.label = webGpuNativeStringView(desc.label);
     viewDesc.format = static_cast<WGPUTextureFormat>(key.nativeFormat);
@@ -1523,46 +1588,19 @@ std::shared_ptr<WebGpuNativeTextureViewPayload> createWebGpuNativeTextureViewPay
     viewDesc.baseArrayLayer = desc.baseArrayLayer;
     viewDesc.arrayLayerCount = desc.arrayLayerCount;
     viewDesc.aspect = nativeTextureAspect(desc.aspect);
-    payload->view = viewDesc.format == WGPUTextureFormat_Undefined
-        ? nullptr
-        : wgpuTextureCreateView(texture.texture, &viewDesc);
+    payload->view = wgpuTextureCreateView(texture.texture, &viewDesc);
     payload->format = viewDesc.format;
     payload->creationKey = key;
-    return payload->view ? payload : nullptr;
+    if (!payload->view)
+        return Output::failure("RHI-WEBGPU-TEXTURE-VIEW-NATIVE-CREATE");
+    if (entry != texture.viewCache.end())
+        entry->payload = payload;
+    else
+        texture.viewCache.push_back({key, payload});
+    return Output::success(std::move(payload));
 #else
     (void)texture;
-    (void)desc;
-    return nullptr;
-#endif
-}
-
-std::shared_ptr<WebGpuNativeTextureViewPayload> getOrCreateWebGpuNativeTextureViewPayload(
-    const WebGpuNativeTexturePayload& texture, const rhi::TextureViewDesc& desc)
-{
-#if defined(ARP_RHI_WEBGPU_NATIVE_RESOURCES_HAS_NATIVE)
-    if (desc.usage == rhi::TextureUsage::None)
-        return createWebGpuNativeTextureViewPayload(texture, desc);
-    const auto key = textureViewCreationKey(texture, desc);
-    const auto entry = std::find_if(
-        texture.viewCache.begin(), texture.viewCache.end(), [&](const auto& candidate) {
-            return candidate.key == key;
-        });
-    if (entry != texture.viewCache.end()) {
-        if (auto cached = entry->payload.lock())
-            return cached;
-    }
-    auto payload = createWebGpuNativeTextureViewPayload(texture, desc);
-    if (payload) {
-        if (entry != texture.viewCache.end())
-            entry->payload = payload;
-        else
-            texture.viewCache.push_back({key, payload});
-    }
-    return payload;
-#else
-    (void)texture;
-    (void)desc;
-    return nullptr;
+    return Output::failure("RHI-WEBGPU-NATIVE-DEVICE-UNAVAILABLE");
 #endif
 }
 
@@ -1640,6 +1678,34 @@ std::shared_ptr<WebGpuNativeSamplerPayload> createWebGpuNativeSamplerPayload(
     (void)desc;
     return nullptr;
 #endif
+}
+
+WebGpuNativeDescriptorGroupPayload::WebGpuNativeDescriptorGroupPayload(
+    core::pmr::Vector<WebGpuNativeDescriptorBindingPayload> values)
+    : bindings(std::move(values))
+{
+    std::sort(bindings.begin(), bindings.end(), [](const auto& a, const auto& b) {
+        return a.binding.binding < b.binding.binding;
+    });
+    ordinaryShapeDiagnostic_ =
+        bindings.empty() ? "RHI-WEBGPU-DESCRIPTOR-ARRAY-PAYLOAD-MISSING" : nullptr;
+    for (std::size_t i = 0u; i < bindings.size(); ++i) {
+        const auto& value = bindings[i];
+        if (!ordinaryShapeDiagnostic_) {
+            if (value.binding.arrayCount > 1u)
+                ordinaryShapeDiagnostic_ = "RHI-WEBGPU-DESCRIPTOR-ARRAY-ABI-UNAVAILABLE";
+            else if (value.binding.arrayCount != 1u
+                || (i && bindings[i - 1u].binding.binding == value.binding.binding)
+                || (i + 1u < bindings.size()
+                    && bindings[i + 1u].binding.binding == value.binding.binding))
+                ordinaryShapeDiagnostic_ = "RHI-WEBGPU-DESCRIPTOR-ARRAY-INCOMPLETE";
+            else if (value.arrayElement != 0u)
+                ordinaryShapeDiagnostic_ = "RHI-WEBGPU-DESCRIPTOR-ARRAY-ELEMENT-MISSING";
+        }
+        if (value.binding.dynamicOffset)
+            dynamicOffsetBindings.push_back(value.binding.binding);
+    }
+    dynamicOffsetCount = static_cast<std::uint32_t>(dynamicOffsetBindings.size());
 }
 
 namespace {
@@ -1856,17 +1922,13 @@ std::shared_ptr<WebGpuNativeDescriptorGroupPayload> createDescriptorMetadata(
         groupEntries.push_back(groupEntry);
     }
 
-    auto payload = arp::core::makeShared<WebGpuNativeDescriptorGroupPayload>();
-    payload->bindings = bindings;
+    auto payload = arp::core::makeShared<WebGpuNativeDescriptorGroupPayload>(bindings);
+    if (const auto* id = payload->ordinaryShapeDiagnostic()) {
+        (void)id;
+        return nullptr;
+    }
     if (completed)
         payload->completedTexturePublications = *completed;
-    for (const auto& binding : layout.bindings) {
-        if (binding.dynamicOffset) {
-            ++payload->dynamicOffsetCount;
-            payload->dynamicOffsetBindings.push_back(binding.binding);
-        }
-    }
-    std::sort(payload->dynamicOffsetBindings.begin(), payload->dynamicOffsetBindings.end());
     for (const auto& binding : layout.bindings) {
         if (binding.type == rhi::DescriptorType::InputAttachment) {
             payload->containsLoweredInputAttachment = true;
@@ -1995,316 +2057,10 @@ std::shared_ptr<WebGpuNativeShaderModulePayload> createWebGpuNativeShaderModuleP
 #endif
 }
 
-std::shared_ptr<WebGpuNativeShaderModulePayload> createWebGpuNativeBindlessShaderModulePayload(
-    const rhi::BindlessShaderPackage& package,
-    std::string_view entry,
-    rhi::ShaderStage stage,
-    core::pmr::String& diagnostic,
-    bool explicitPush)
-{
-    core::StringView wgslBytes;
-    if (!rhi::selectBindlessEmulatedWgsl(package, entry, stage, wgslBytes, diagnostic))
-        return nullptr;
-    const auto lowering =
-        loadBindlessWebGpuBindingSpaceLowering(package, entry, stage, explicitPush);
-    if (!lowering.success) {
-        diagnostic = lowering.diagnostics;
-        return nullptr;
-    }
-#if defined(ARP_RHI_WEBGPU_NATIVE_RESOURCES_HAS_NATIVE)
-    if (!browserWebGpuEnvironmentAvailable()) {
-        diagnostic = "RHI-BINDLESS-WEBGPU-NATIVE-DEVICE-UNAVAILABLE";
-        return nullptr;
-    }
-    OwnedDeviceRef deviceRef{emscripten_webgpu_get_device()};
-    if (!deviceRef.value) {
-        diagnostic = "RHI-BINDLESS-WEBGPU-NATIVE-DEVICE-UNAVAILABLE";
-        return nullptr;
-    }
-    auto payload = core::makeShared<WebGpuNativeShaderModulePayload>(
-        WebGpuNativeShaderModulePayload::ConstructionKey{}, wgslBytes);
-    auto wgsl = WGPU_SHADER_SOURCE_WGSL_INIT;
-    wgsl.code = {wgslBytes.data(), wgslBytes.size()};
-    auto desc = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
-    desc.label = webGpuNativeStringView(package.artifact().physicalLayout.name);
-    desc.nextInChain = reinterpret_cast<WGPUChainedStruct*>(&wgsl);
-    payload->module = wgpuDeviceCreateShaderModule(deviceRef.value, &desc);
-    if (!payload->module) {
-        diagnostic = "RHI-BINDLESS-WEBGPU-SHADER-MODULE-FAILED";
-        return nullptr;
-    }
-    diagnostic.clear();
-    return payload;
-#else
-    diagnostic = "RHI-BINDLESS-WEBGPU-NATIVE-DEVICE-UNAVAILABLE";
-    return nullptr;
-#endif
-}
-
-std::shared_ptr<WebGpuNativeComputePipelinePayload>
-createWebGpuNativeBindlessComputePipelinePayload(const rhi::BindlessShaderPackage& package,
-    std::string_view entry,
-    core::pmr::String& diagnostic)
-{
-    auto prepared = prepareBindlessWebGpuComputeInterface(package, entry);
-    if (!prepared.success) {
-        diagnostic = prepared.diagnostics;
-        return nullptr;
-    }
-#if defined(ARP_RHI_WEBGPU_NATIVE_RESOURCES_HAS_NATIVE)
-    if (!browserWebGpuEnvironmentAvailable()) {
-        diagnostic = "RHI-BINDLESS-WEBGPU-NATIVE-DEVICE-UNAVAILABLE";
-        return nullptr;
-    }
-    OwnedDeviceRef deviceRef{emscripten_webgpu_get_device()};
-    if (!deviceRef.value) {
-        diagnostic = "RHI-BINDLESS-WEBGPU-NATIVE-DEVICE-UNAVAILABLE";
-        return nullptr;
-    }
-    auto shader = createWebGpuNativeBindlessShaderModulePayload(
-        package, entry, rhi::ShaderStage::Compute, diagnostic);
-    if (!shader || !shader->module)
-        return nullptr;
-
-    auto payload = core::makeShared<WebGpuNativeComputePipelinePayload>();
-    appendNativeShaderStageFact(*payload,
-        *shader,
-        rhi::ShaderStage::Compute,
-        prepared.shader.entrypoints.front().entryPoint);
-
-    payload->shaderPackageHash = package.artifact().shaderPackageIdentity;
-    payload->bindGroupCount = prepared.lowering.physicalGroupCount;
-    payload->layout = createNativePipelineLayout(deviceRef.value,
-        prepared.layout,
-        prepared.lowering,
-        prepared.shader.reflection,
-        payload->descriptorSetGroups,
-        payload->descriptorBindings,
-        payload->descriptorTables,
-        payload->pendingBindingFacts);
-    if (!payload->layout) {
-        diagnostic = "RHI-BINDLESS-WEBGPU-PIPELINE-LAYOUT-FAILED";
-        return nullptr;
-    }
-    auto desc = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
-    desc.label = webGpuNativeStringView(package.artifact().physicalLayout.name);
-    desc.layout = payload->layout;
-    desc.compute.module = shader->module;
-    desc.compute.entryPoint =
-        webGpuNativeStringView(prepared.shader.entrypoints.front().entryPoint);
-    payload->pipeline = wgpuDeviceCreateComputePipeline(deviceRef.value, &desc);
-    if (!payload->pipeline) {
-        diagnostic = "RHI-BINDLESS-WEBGPU-PIPELINE-CREATION-FAILED";
-        return nullptr;
-    }
-    if (!payload->issueOriginal(WebGpuNativeIssuedPipelineContract::ConstructionKey{},
-            deviceRef.value,
-            payload->pipeline,
-            payload->layout,
-            webGpuPipelineBindingSemantics(*payload),
-            payload->descriptorSetGroups,
-            payload->descriptorBindings,
-            payload->descriptorTables,
-            webGpuPipelineGraphicsCompatibility(*payload))) {
-        diagnostic = "RHI-WEBGPU-PIPELINE-ISSUANCE-INVALID";
-        return nullptr;
-    }
-    diagnostic.clear();
-    return payload;
-#else
-    diagnostic = "RHI-BINDLESS-WEBGPU-NATIVE-DEVICE-UNAVAILABLE";
-    return nullptr;
-#endif
-}
-
 namespace {
 #if defined(ARP_RHI_WEBGPU_NATIVE_RESOURCES_HAS_NATIVE)
-std::shared_ptr<WebGpuNativeRenderPipelinePayload> emitWebGpuNativeRenderPipeline(
-    const rhi::RenderPipelineDesc&,
-    const WebGpuBindingSpaceLowering&,
-    const std::shared_ptr<WebGpuNativeShaderModulePayload>&,
-    WGPUDevice,
-    WebGpuNativeIssuedPipelineContract::ConstructionKey,
-    const std::shared_ptr<const rhi::OriginalGraphicsPipelineInput>&,
-    const std::shared_ptr<const WebGpuOriginalDepthTableExpansionPipelineDefinition>&,
-    const std::shared_ptr<WebGpuNativeShaderModulePayload>&,
-    const WebGpuBindlessRenderInterface*,
-    std::uint64_t);
 #endif
 } // namespace
-
-std::shared_ptr<WebGpuNativeRenderPipelinePayload> createWebGpuNativeBindlessRenderPipelinePayload(
-    const rhi::BindlessShaderPackage& package,
-    std::string_view vertexEntry,
-    std::string_view fragmentEntry,
-    const rhi::RenderPipelineDesc& state,
-    core::pmr::String& diagnostic,
-    const rhi::BindlessAuthorization* authorization,
-    const rhi::BindlessGraphicsPushRequest* push)
-{
-    if (push && (!authorization || push->diagnostic())) {
-        diagnostic = "RHI-WEBGPU-BINDLESS-GRAPHICS-PUSH-INTENT";
-        return nullptr;
-    }
-    if (!authorization) {
-        const auto authored = rhi::validateBindlessAuthoredRenderState(state, true);
-        if (!authored.success) {
-            diagnostic = authored.diagnostics;
-            return nullptr;
-        }
-        // Borrowed backend projection; the public factory admits its canonical
-        // shared authorization before reaching this helper.
-    } else if (!authorization->current() || &authorization->package() != &package
-        || (!authorization->plan().executable
-            && !rhi::semantics::OriginalBindlessPreparationLowering::hasPlan(
-                authorization->plan(), 2u)
-            && !rhi::semantics::OriginalBindlessPreparationLowering::hasPlan(
-                authorization->plan(), 3u)
-            && !rhi::semantics::OriginalBindlessPreparationLowering::hasPlan(
-                authorization->plan(), 5u)
-            && !rhi::semantics::OriginalBindlessPreparationLowering::hasPlan(
-                authorization->plan(), 11u)
-            && !rhi::semantics::OriginalBindlessPreparationLowering::hasPlan(
-                authorization->plan(), 12u))
-        || authorization->plan().execution != rhi::BindlessExecution::Emulated
-        || authorization->plan().shaderPackageIdentity
-            != package.artifact().shaderPackageIdentity) {
-        diagnostic = "RHI-WEBGPU-BINDLESS-PIPELINE-AUTHORIZATION-INVALID";
-        return nullptr;
-    }
-    const auto validatedState = rhi::validateRenderPipelineState(state);
-    if (!validatedState.success) {
-        diagnostic = validatedState.diagnostics;
-        return nullptr;
-    }
-    for (const auto& domain : package.artifact().additionalDomains)
-        for (const auto& binding : domain.layout.bindings)
-            if (binding.depthTexture || binding.comparisonSampler)
-                if (const auto* id =
-                        rhi::semantics::OriginalBindlessOrdinaryDepthPipelineDeclaration::inspect(
-                            rhi::Backend::WebGPU, binding)) {
-                    diagnostic = id;
-                    return nullptr;
-                }
-    const auto prepared = prepareBindlessWebGpuRenderInterface(package,
-        vertexEntry,
-        fragmentEntry,
-        push ? authorization->originalPackageOwner()
-             : std::shared_ptr<const rhi::BindlessShaderPackage>{});
-    if (!prepared.success) {
-        diagnostic = prepared.diagnostics;
-        return nullptr;
-    }
-    const auto scene = rhi::selectBindlessInitializedGraphics(package, vertexEntry, fragmentEntry);
-    if (scene.diagnostic) {
-        diagnostic = scene.diagnostic;
-        return nullptr;
-    }
-    if (scene.recognized) {
-        if (const auto* id =
-                rhi::semantics::BindlessSceneRasterContract::inspect(rhi::Backend::WebGPU, state)) {
-            diagnostic = id;
-            return nullptr;
-        }
-    } else {
-        // Preserve the existing non-scene scope. SceneRaster/1 adds preparation
-        // only; no existing execution gate is expanded by this state adapter.
-        const auto target = rhi::effectiveColorTargetAt(state, 0u);
-        if (validatedState.colorTargetCount != 1u || target.format != rhi::TextureFormat::Rgba8Unorm
-            || target.blendEnabled || target.writeMask != rhi::ColorWriteMask::All
-            || rhi::effectiveDepthStencilFormat(state) != rhi::TextureFormat::Unknown
-            || state.topology != rhi::PrimitiveTopology::TriangleList
-            || state.multisample.sampleCount != 1u || state.multisample.alphaToCoverageEnabled) {
-            diagnostic = "RHI-BINDLESS-WEBGPU-RENDER-STATE-UNVALIDATED";
-            return nullptr;
-        }
-    }
-    // Consume the selected authenticated entry, not merged stage metadata or
-    // untrusted authored declarations. Layout construction stays cold.
-    const auto module =
-        std::find_if(package.modules().begin(), package.modules().end(), [&](const auto& value) {
-            return value.entry == vertexEntry;
-        });
-    if (module == package.modules().end()) {
-        diagnostic = "RHI-BINDLESS-WEBGPU-VERTEX-ENTRY";
-        return nullptr;
-    }
-    const rhi::VertexInputConsumptionContract vertexInput(state.vertexBuffers);
-    const auto vertexValid =
-        rhi::validateReflectedVertexInput(vertexInput, module->reflection.reflection);
-    if (!vertexValid.success) {
-        diagnostic = vertexValid.diagnostics;
-        return nullptr;
-    }
-#if defined(ARP_RHI_WEBGPU_NATIVE_RESOURCES_HAS_NATIVE)
-    if (!browserWebGpuEnvironmentAvailable()) {
-        diagnostic = "RHI-BINDLESS-WEBGPU-NATIVE-DEVICE-UNAVAILABLE";
-        return nullptr;
-    }
-    OwnedDeviceRef deviceRef{emscripten_webgpu_get_device()};
-    if (!deviceRef.value) {
-        diagnostic = "RHI-BINDLESS-WEBGPU-NATIVE-DEVICE-UNAVAILABLE";
-        return nullptr;
-    }
-    if (!state.vertexBuffers.empty()) {
-        auto limits = WGPU_LIMITS_INIT;
-        if (wgpuDeviceGetLimits(deviceRef.value, &limits) != WGPUStatus_Success
-            || !limits.maxVertexBuffers || !limits.maxVertexAttributes
-            || !limits.maxVertexBufferArrayStride
-            || vertexInput.streams().size() > limits.maxVertexBuffers
-            || vertexInput.attributes().size() > limits.maxVertexAttributes) {
-            diagnostic = "RHI-BINDLESS-WEBGPU-VERTEX-DEVICE-LIMIT";
-            return nullptr;
-        }
-        for (const auto& stream : vertexInput.streams()) {
-            if (stream.strideBytes > limits.maxVertexBufferArrayStride
-                || stream.strideBytes % sizeof(float)) {
-                diagnostic = "RHI-BINDLESS-WEBGPU-VERTEX-DEVICE-STRIDE";
-                return nullptr;
-            }
-        }
-        for (const auto& attribute : vertexInput.attributes()) {
-            if (attribute.layout.shaderLocation >= limits.maxVertexAttributes
-                || attribute.layout.offsetBytes % sizeof(float)) {
-                diagnostic = "RHI-BINDLESS-WEBGPU-VERTEX-DEVICE-ATTRIBUTE";
-                return nullptr;
-            }
-        }
-    }
-    auto vertex = createWebGpuNativeBindlessShaderModulePayload(
-        package, vertexEntry, rhi::ShaderStage::Vertex, diagnostic, bool(push));
-    if (!vertex || !vertex->module)
-        return nullptr;
-    auto fragment = createWebGpuNativeBindlessShaderModulePayload(
-        package, fragmentEntry, rhi::ShaderStage::Fragment, diagnostic, bool(push));
-    if (!fragment || !fragment->module)
-        return nullptr;
-
-    auto projected = state;
-    projected.vertexShader = prepared.shader.entrypoints[0u];
-    projected.fragmentShader = prepared.shader.entrypoints[1u];
-    projected.shaderPackage = &prepared.shader;
-    auto payload = emitWebGpuNativeRenderPipeline(projected,
-        prepared.lowering,
-        vertex,
-        deviceRef.value,
-        WebGpuNativeIssuedPipelineContract::ConstructionKey{},
-        {},
-        {},
-        fragment,
-        &prepared,
-        package.artifact().shaderPackageIdentity);
-    if (!payload) {
-        diagnostic = "RHI-BINDLESS-WEBGPU-RENDER-PIPELINE-FAILED";
-        return nullptr;
-    }
-    diagnostic.clear();
-    return payload;
-#else
-    diagnostic = "RHI-BINDLESS-WEBGPU-NATIVE-DEVICE-UNAVAILABLE";
-    return nullptr;
-#endif
-}
 
 namespace {
 #if defined(ARP_RHI_WEBGPU_NATIVE_RESOURCES_HAS_NATIVE)
@@ -2317,9 +2073,7 @@ std::shared_ptr<WebGpuNativeRenderPipelinePayload> emitWebGpuNativeRenderPipelin
     const std::shared_ptr<const rhi::OriginalGraphicsPipelineInput>& graphicsInput = {},
     const std::shared_ptr<const WebGpuOriginalDepthTableExpansionPipelineDefinition>& expansion =
         {},
-    const std::shared_ptr<WebGpuNativeShaderModulePayload>& fragmentShader = {},
-    const WebGpuBindlessRenderInterface* bindless = nullptr,
-    std::uint64_t bindlessPackageHash = 0u)
+    const std::shared_ptr<WebGpuNativeShaderModulePayload>& fragmentShader = {})
 {
     const auto colorTargetCount = rhi::effectiveColorTargetCount(desc);
     const bool depthOnlyRenderPipeline = colorTargetCount == 0u;
@@ -2413,19 +2167,23 @@ std::shared_ptr<WebGpuNativeRenderPipelinePayload> emitWebGpuNativeRenderPipelin
     payload->hasScissor = desc.hasScissor;
     payload->scissor = desc.scissor;
     payload->sourceContractVersion = expansion ? 2u : 1u;
-    payload->shaderPackageHash =
-        bindless ? bindlessPackageHash : rhi::stableShaderPackageHash(*desc.shaderPackage);
+    payload->shaderPackageHash = rhi::stableShaderPackageHash(*desc.shaderPackage);
     payload->primitiveTopology = desc.topology;
     payload->vertexBufferCount = static_cast<std::uint32_t>(desc.vertexBuffers.size());
+    payload->vertexInputStreams.reserve(desc.vertexBuffers.size());
+    for (const auto& layout : desc.vertexBuffers) {
+        rhi::VertexInputStreamInspection stream{};
+        if (rhi::VertexInputValidation::inspectStream(layout, stream))
+            return nullptr;
+        payload->vertexInputStreams.push_back(stream);
+    }
     payload->depthStencilFormat = rhi::effectiveDepthStencilFormat(desc);
     payload->sampleCount = desc.multisample.sampleCount;
     payload->colorFormats.reserve(colorTargetCount);
     for (std::uint32_t index = 0; index < colorTargetCount; ++index) {
         payload->colorFormats.push_back(rhi::effectiveColorTargetAt(desc, index).format);
     }
-    payload->usesPushConstantGroup = bindless
-        ? !bindless->layout.pushConstantRanges.empty()
-        : desc.layout && !desc.layout->desc().pushConstantRanges.empty();
+    payload->usesPushConstantGroup = desc.layout && !desc.layout->desc().pushConstantRanges.empty();
     if (desc.layout) {
         for (const auto& descriptorLayout : desc.layout->desc().descriptorLayouts) {
             for (const auto& binding : descriptorLayout.bindings) {
@@ -2439,36 +2197,37 @@ std::shared_ptr<WebGpuNativeRenderPipelinePayload> emitWebGpuNativeRenderPipelin
     payload->pushConstantBinding = expansion ? UINT32_MAX : lowering.pushConstantBinding;
     payload->bindGroupCount =
         expansion ? expansion->space()->physicalGroupCount() : lowering.physicalGroupCount;
-    payload->layout = expansion     ? createExpandedNativePipelineLayout(device,
+    payload->layout = expansion ? createExpandedNativePipelineLayout(device,
                                       *expansion,
                                       payload->descriptorSetGroups,
                                       payload->descriptorBindings,
                                       payload->descriptorTables,
                                       payload->pendingBindingFacts)
-        : (bindless || desc.layout) ? createNativePipelineLayout(device,
-                                          bindless ? bindless->layout : desc.layout->desc(),
-                                          lowering,
-                                          desc.shaderPackage->reflection,
-                                          payload->descriptorSetGroups,
-                                          payload->descriptorBindings,
-                                          payload->descriptorTables,
-                                          payload->pendingBindingFacts)
-                                    : nullptr;
+        : desc.layout           ? createNativePipelineLayout(device,
+                            desc.layout->desc(),
+                            lowering,
+                            desc.shaderPackage->reflection,
+                            payload->descriptorSetGroups,
+                            payload->descriptorBindings,
+                            payload->descriptorTables,
+                            payload->pendingBindingFacts)
+                                : nullptr;
     if (!payload->layout) {
         std::printf("[wgpu-pipe] native layout creation failed label='%s'\n", desc.label.c_str());
         return nullptr;
     }
     pipelineDesc.layout = payload->layout;
 
-    const WebGpuNativeVertexLayouts vertexLayouts(desc.vertexBuffers,
-        bindless ? WebGpuNativeVertexLayouts::SlotMapping::PhysicalOrdinals
-                 : WebGpuNativeVertexLayouts::SlotMapping::LogicalSlots);
+    const WebGpuNativeVertexLayouts vertexLayouts(
+        desc.vertexBuffers, WebGpuNativeVertexLayouts::SlotMapping::LogicalSlots);
     if (!vertexLayouts.apply(pipelineDesc.vertex))
         return {};
     payload->vertexBufferCount = pipelineDesc.vertex.bufferCount;
 
     std::printf("[wgpu-pipe] create-render-pipeline\n");
     payload->pipeline = wgpuDeviceCreateRenderPipeline(device, &pipelineDesc);
+    if (!preparePipelineGroupLayouts(*payload, wgpuRenderPipelineGetBindGroupLayout))
+        return nullptr;
     std::printf("[wgpu-pipe] render-pipeline=%p\n", (void*)payload->pipeline);
     if (payload->pipeline && expansion) {
         if (!payload->issueExpansion(key,
@@ -2624,6 +2383,8 @@ std::shared_ptr<WebGpuNativeComputePipelinePayload> emitWebGpuNativeComputePipel
     pipelineDesc.layout = payload->layout;
     std::printf("[wgpu-pipe] create-compute-pipeline\n");
     payload->pipeline = wgpuDeviceCreateComputePipeline(device, &pipelineDesc);
+    if (!preparePipelineGroupLayouts(*payload, wgpuComputePipelineGetBindGroupLayout))
+        return nullptr;
     std::printf("[wgpu-pipe] compute-pipeline=%p\n", (void*)payload->pipeline);
     if (payload->pipeline && expansion) {
         if (!payload->issueExpansion(key,
@@ -3281,7 +3042,7 @@ struct WebGpuNativeDescriptorGroupPayload::OriginalFiniteWriteState final {
     using Contract = rhi::OriginalFiniteDescriptorWriteContract;
     using Lifecycle = core::runtime::CreationReceiptLifecycle;
     const rhi::GpuDevice* device = nullptr;
-    rhi::OriginalDeviceLifetime::Ticket deviceLifetime;
+    rhi::OriginalDeviceLifetimeTicket deviceLifetime;
     core::LifetimeObserver<const rhi::DescriptorSet> descriptor;
     std::shared_ptr<const rhi::DescriptorArena> arena;
     std::shared_ptr<rhi::ComputePipeline> compute;
@@ -3674,7 +3435,7 @@ struct WebGpuNativeDescriptorGroupPayload::OriginalFiniteWriteState final {
                         *device, pipeline, item.buffer, logicalSet, item.write, item.dynamicOffset))
                     return id;
             } else if (targetMemory()) {
-                rhi::OriginalTargetMemoryIntervalContract::Observation facts;
+                rhi::OriginalTargetMemoryIntervalObservation facts;
                 if (const auto* id = device->diagnoseOriginalTargetMemoryBufferInterval({1u, true},
                         pipeline,
                         item.buffer,
@@ -3685,7 +3446,7 @@ struct WebGpuNativeDescriptorGroupPayload::OriginalFiniteWriteState final {
                         facts))
                     return id;
             } else {
-                rhi::OriginalDescriptorBufferBindingContract::IntervalDiagnosticObservation facts;
+                rhi::OriginalDescriptorBufferIntervalObservation facts;
                 if (const auto* id =
                         device->diagnoseOriginalRuntimeProfileBufferInterval({1u, true},
                             pipeline,

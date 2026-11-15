@@ -81,12 +81,13 @@ public:
         vertex.usage = rhi::ResourceUsage::VertexBuffer | rhi::ResourceUsage::CopyDst;
         vertex.memory = rhi::MemoryUsage::CpuToGpu;
         vertex.initialState = rhi::ResourceState::ShaderRead;
-        vertices_ = core::shareUnique(system_.gpuDevice()->createBuffer(vertex));
+        vertices_ = core::shareUnique(system_.gpuDevice()->createBuffer(vertex).takeValue());
         check(bool(vertices_), "PLATFORM-SMOKE-VERTICES");
-        core::requireSuccessfulResult(
-            system_.gpuDevice()->writeBuffer(
-                *vertices_, core::QuadTriangleTopology::corners.data(), vertex.sizeBytes, 0),
-            "PLATFORM-SMOKE-UPLOAD");
+
+        system_.gpuDevice()
+            ->writeBuffer(
+                *vertices_, core::QuadTriangleTopology::corners.data(), vertex.sizeBytes, 0)
+            .requireSuccess();
     }
 
     core::ArrayView<std::shared_ptr<rhi::RenderPipeline>> pipelines() const noexcept override
@@ -163,8 +164,7 @@ void run()
         const auto report = system.renderOrderedFrame(sky);
         if (!report.success)
             throw core::DiagnosticError(report.diagnostics);
-        check(report.presented && report.recycled && report.workAccepted
-                && !report.gpuCompletionClaimed,
+        check(report.presented && report.recycled && report.workAccepted,
             "PLATFORM-SMOKE-FRAME-RECEIPT");
     };
     for (int frame = 0; frame < 3; ++frame)

@@ -2,6 +2,8 @@
 #include "cpu_quota_factory_fixture.h"
 #include "rhi/backends/webgpu/webgpu_backend_objects.h"
 #include "rhi/backends/webgpu/webgpu_pipeline_preparation.h"
+#include "rhi/frontend/pipeline/pipeline_definition_identity.h"
+#include "rhi/frontend/pipeline/pipeline_state_copy.h"
 
 namespace arp::test {
 class OriginalDepthTableExpansionAcceptedWrapperFixture final {

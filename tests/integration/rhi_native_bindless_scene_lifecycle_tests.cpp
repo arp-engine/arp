@@ -78,7 +78,7 @@ int main(int argc, char** argv)
             desc.capabilityContract = semantics::nativeBackendCapabilityContract(Backend::Vulkan);
             desc.requireNativeResourceAllocation = true;
             desc.memoryBudgetBytes = 64u * 1024u * 1024u;
-            return rhi_vulkan::createVulkanRhiDevice(desc);
+            return rhi_vulkan::createVulkanRhiDevice(desc).takeValue();
         });
     sceneRuntime.reset();
 #else
@@ -95,7 +95,7 @@ int main(int argc, char** argv)
             auto desc = test::MetalPublicGraphicsFixture::deviceDesc();
             desc.memoryBudgetBytes = 64u * 1024u * 1024u;
             desc.enableBindlessGraphicsImages = true;
-            return rhi_metal::createMetalRhiDevice(desc);
+            return rhi_metal::createMetalRhiDevice(desc).takeValue();
         },
         [](const char* entry, bool begin) {
             const auto* directory = std::getenv("ARP_METAL_CAPTURE_PATH");

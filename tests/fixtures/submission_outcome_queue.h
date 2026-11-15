@@ -12,27 +12,32 @@ public:
 
     rhi::GpuQueueRole role() const override { return inner_.role(); }
 
-    rhi::QueueSubmitResult submit(const rhi::CommandBuffer& commands) override
+    rhi::SubmitResult executeSubmit(const rhi::CommandBuffer& commands) override
     {
-        return submit(commands, nullptr);
+        return executeSubmit(commands, nullptr);
     }
 
-    rhi::QueueSubmitResult submit(const rhi::CommandBuffer& commands, rhi::GpuFence* fence) override
+    rhi::SubmitResult executeSubmit(
+        const rhi::CommandBuffer& commands, rhi::GpuFence* fence) override
     {
+        ++attempts;
+        lastCommandCount = commands.commandCount();
         if (reject)
-            return {false, "test-submit-rejected", 0u};
+            return rhi::SubmitResult::rejected(rhi::Status::failure("test-submit-rejected"), 0u);
         return report(inner_.submit(commands, fence));
     }
 
-    rhi::QueueSubmitResult submit(const rhi::CommandBuffer& commands,
+    rhi::SubmitResult executeSubmit(const rhi::CommandBuffer& commands,
         rhi::GpuTimelineSemaphore* wait,
         std::uint64_t waitValue,
         rhi::GpuTimelineSemaphore* signal,
         std::uint64_t signalValue,
         rhi::GpuFence* fence) override
     {
+        ++attempts;
+        lastCommandCount = commands.commandCount();
         if (reject)
-            return {false, "test-submit-rejected", 0u};
+            return rhi::SubmitResult::rejected(rhi::Status::failure("test-submit-rejected"), 0u);
         return report(inner_.submit(commands, wait, waitValue, signal, signalValue, fence));
     }
 
@@ -40,12 +45,14 @@ public:
 
     bool reject = false;
     bool failAfterAcceptance = false;
+    std::uint32_t attempts = 0u;
+    std::uint32_t lastCommandCount = 0u;
 
 private:
-    rhi::QueueSubmitResult report(rhi::QueueSubmitResult result) const
+    rhi::SubmitResult report(rhi::SubmitResult result) const
     {
-        if (failAfterAcceptance && result.hasAcceptedWork())
-            return {false, "test-post-submit-report-failed", result.submittedCommandCount, true};
+        if (failAfterAcceptance && result.accepted())
+            return result.withFailure(rhi::Status::failure("test-post-submit-report-failed"));
         return result;
     }
 

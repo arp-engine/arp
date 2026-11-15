@@ -1,6 +1,6 @@
 #pragma once
-
 #include "core/hash/sha256.h"
+#include "rhi/backends/webgl/webgl_device.h"
 #include "rhi/backends/webgl/webgl_execution.h"
 #include "rhi/backends/webgl/webgl_pipeline_internal.h"
 
@@ -173,15 +173,24 @@ public:
             return false;
         if (!check(!resources->enableRecovery({1, true, 1}), "EXTENSION-RECOVERY-ENABLE"))
             return false;
-        if (!execute(*resources))
+        WebGlDeviceCompositionRequest composition{1,
+            true,
+            context.maxCpuMetadataBytes,
+            {1, "extension-pipelines", 1},
+            {1, "extension-descriptors", 1}};
+        auto deviceQuota = core::makeShared<core::CpuMemoryQuota>(composition.maxCpuMetadataBytes);
+        auto* originalResources = resources.get();
+        auto device = WebGlDevice::create(std::move(resources), composition, deviceQuota, id);
+        if (!check(bool(device), id) || !execute(*device, *originalResources))
             return false;
         auto oldPipeline = retainedPipeline;
-        if (!check(lose() && resources->contextPhase() == WebGlContextPhase::Lost
+        if (!check(lose() && originalResources->contextPhase() == WebGlContextPhase::Lost
                     && WebGlRenderPipeline::current(*oldPipeline->impl)
-                    && !WebGlExecution::submit(*resources, *retainedCommand).success,
+                    && !device->queue().submit(*retainedCommand).accepted(),
                 "EXTENSION-LOSS-CLOSES-ORIGINAL"))
             return false;
-        if (!check(restore() && resources->contextPhase() == WebGlContextPhase::RestorePending,
+        if (!check(
+                restore() && originalResources->contextPhase() == WebGlContextPhase::RestorePending,
                 "EXTENSION-NATIVE-RESTORE-PENDING"))
             return false;
         auto nextMetadata =
@@ -190,11 +199,11 @@ public:
             core::makeShared<core::CpuMemoryQuota>(ownership.budget.capacity.cpuUploadBytes);
         auto changed = ownership;
         changed.extensions.required.derivatives = false;
-        if (!check(!resources->restore(changed, nextMetadata, nextUpload, id) && id
+        if (!check(!originalResources->restore(changed, nextMetadata, nextUpload, id) && id
                     && std::string_view(id) == "RHI-WEBGL1-RECOVERY-EXTENSION-WORKLOAD-MISMATCH",
                 "EXTENSION-RESTORE-INTENT-IMMUTABLE"))
             return false;
-        auto rebuilt = resources->restore(ownership, nextMetadata, nextUpload, id);
+        auto rebuilt = originalResources->restore(ownership, nextMetadata, nextUpload, id);
         if (!check(bool(rebuilt), id))
             return false;
         if (!check(WebGlRenderPipeline::current(*oldPipeline->impl)
@@ -203,14 +212,19 @@ public:
             return false;
         retainedCommand.reset();
         retainedPipeline.reset();
-        const bool success = execute(*rebuilt);
+        auto nextDeviceQuota =
+            core::makeShared<core::CpuMemoryQuota>(composition.maxCpuMetadataBytes);
+        auto* rebuiltResources = rebuilt.get();
+        auto nextDevice = WebGlDevice::create(std::move(rebuilt), composition, nextDeviceQuota, id);
+        const bool success = check(bool(nextDevice), id) && execute(*nextDevice, *rebuiltResources);
         retainedCommand.reset();
         retainedPipeline.reset();
-        rebuilt.reset();
-        resources.reset();
+        nextDevice.reset();
+        device.reset();
         oldPipeline.reset();
         return success
-            && check(!nextMetadata->liveBytes() && !nextUpload->liveBytes()
+            && check(!deviceQuota->liveBytes() && !nextDeviceQuota->liveBytes()
+                    && !nextMetadata->liveBytes() && !nextUpload->liveBytes()
                     && !metadata->liveBytes() && !upload->liveBytes() && !contextQuota->liveBytes(),
                 "EXTENSION-RESTORED-QUOTA-RETIREMENT");
     }
@@ -226,7 +240,7 @@ private:
         return value;
     }
 
-    bool execute(WebGlResources& resources)
+    bool execute(WebGlDevice& device, WebGlResources& resources)
     {
         using namespace semantics;
         shader::WebGlShaderLoadBudget budget{
@@ -336,9 +350,9 @@ private:
                     && resources
                         .writeBuffer(
                             *vb, vertices.data(), sizeof(vertices), 65536 * 4 * sizeof(float))
-                        .success
-                    && resources.writeBuffer(*ib, instances.data(), sizeof(instances), 0).success
-                    && resources.writeBuffer(*index, indices.data(), sizeof(indices), 0).success,
+                        .ok()
+                    && resources.writeBuffer(*ib, instances.data(), sizeof(instances), 0).ok()
+                    && resources.writeBuffer(*index, indices.data(), sizeof(indices), 0).ok(),
                 resources.diagnostic()))
             return false;
         const std::array<float, 4> constants{4, 32, .5f, 0};
@@ -346,14 +360,13 @@ private:
         bd.sizeBytes = sizeof(constants);
         auto uniform = resources.createBuffer(bd);
         if (!check(uniform
-                    && resources.writeBuffer(*uniform, constants.data(), sizeof(constants), 0)
-                        .success,
+                    && resources.writeBuffer(*uniform, constants.data(), sizeof(constants), 0).ok(),
                 resources.diagnostic()))
             return false;
         auto arena = resources.createDescriptorArena({{}, 1, 3});
         DescriptorSetDesc ds;
         ds.layout = layout->desc().descriptorLayouts[0];
-        auto set = arena->allocateDescriptorSet(ds);
+        auto set = arena->allocateDescriptorSet(ds).takeValue();
         DescriptorBindingWrite write;
         write.type = DescriptorType::SampledTexture;
         write.resourceKind = DescriptorResourceKind::TextureView;
@@ -372,7 +385,7 @@ private:
         write.resource = uniform->id();
         if (!check(set->write(write).success, "EXTENSION-UNIFORM-DESCRIPTOR"))
             return false;
-        WebGlPreparedCommandsRequest request;
+        PreparedGraphicsCommandsRequest request;
         request.contractVersion = 3;
         request.prototypeOptIn = true;
         request.maxDraws = 1;
@@ -385,8 +398,11 @@ private:
         auto quota = core::makeShared<core::CpuMemoryQuota>(request.issue.maxCpuMetadataBytes);
         const std::array<std::shared_ptr<RenderPipeline>, 1> catalog{pipeline};
         const char* id = nullptr;
-        auto encoder = WebGlExecution::prepare(resources, catalog, targets, request, quota, id);
-        if (!check(bool(encoder), id))
+        const auto prepared = device.prepareCommand(catalog, targets, request, quota);
+        if (!check(prepared.ok(), prepared.diagnosticId()))
+            return false;
+        auto encoder = device.createCommandEncoder({}).takeValue();
+        if (!check(bool(encoder), "EXTENSION-ORIGINAL-DEVICE-ENCODER"))
             return false;
         RenderPassDesc pass;
         pass.colorAttachments.push_back({{},
@@ -405,7 +421,7 @@ private:
         pass.depthStencilAttachment.depthClearValue = .25f;
         const auto allocations = core::defaultCpuAllocator().stats().allocationCount;
         auto first = encoder->beginRenderPass(pass);
-        if (!check(first && first->end().success, "EXTENSION-DEPTH-GENERATE"))
+        if (!check(first && first.value()->end().ok(), "EXTENSION-DEPTH-GENERATE"))
             return false;
         ResourceBarrierDesc barrier;
         barrier.resource = depth->id();
@@ -416,19 +432,19 @@ private:
         barrier.sourceAccess = ResourceAccess::DepthStencilWrite;
         barrier.destinationStages = PipelineStage::FragmentShader;
         barrier.destinationAccess = ResourceAccess::ShaderRead;
-        if (!check(encoder->transition(*depth, barrier).success, "EXTENSION-DEPTH-TRANSITION"))
+        if (!check(encoder->transition(*depth, barrier).ok(), "EXTENSION-DEPTH-TRANSITION"))
             return false;
         pass.colorAttachments[0].target = secondColor->id();
         pass.depthStencilAttachment.target = secondDepth->id();
         auto draw = encoder->beginRenderPass(pass);
-        if (!check(draw && draw->setPipeline(*pipeline).success
-                    && draw->setViewport({0, 0, 64, 64, 0, 1}).success
-                    && draw->setScissor({0, 0, 64, 64}).success
-                    && draw->bindVertexBuffer(0, *vb).success
-                    && draw->bindVertexBuffer(1, *ib).success
-                    && draw->bindIndexBuffer(*index, IndexFormat::Uint32).success
-                    && draw->bindDescriptorSet(0, *set).success
-                    && draw->drawIndexed(6, 2, 0, 0, 0).success && draw->end().success,
+        if (!check(draw && draw.value()->setPipeline(*pipeline).ok()
+                    && draw.value()->setViewport({0, 0, 64, 64, 0, 1}).ok()
+                    && draw.value()->setScissor({0, 0, 64, 64}).ok()
+                    && draw.value()->bindVertexBuffer(0, *vb).ok()
+                    && draw.value()->bindVertexBuffer(1, *ib).ok()
+                    && draw.value()->bindIndexBuffer(*index, IndexFormat::Uint32).ok()
+                    && draw.value()->bindDescriptorSet(0, *set).ok()
+                    && draw.value()->drawIndexed(6, 2, 0, 0, 0).ok() && draw.value()->end().ok(),
                 "EXTENSION-RECORD-INSTANCED-UINT32"))
             return false;
         auto command = encoder->finish();
@@ -443,9 +459,13 @@ private:
         glBindVertexArrayOES(0);
         glBindBuffer(GL_ARRAY_BUFFER, 0);
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
-        const auto result = WebGlExecution::submit(resources, *command);
-        if (!check(result.success && result.acceptedOperations == 5 && !result.gpuCompleted,
-                result.diagnostic))
+        const auto beforeAccepted = resources.executionTelemetry().execution.acceptedOperations;
+        const auto result = device.queue().submit(*command.value());
+        if (!check(result.success && result.accepted() && result.completion()
+                    && !result.completion()->completed()
+                    && resources.executionTelemetry().execution.acceptedOperations - beforeAccepted
+                        == 5,
+                "EXTENSION-NATIVE-SUBMIT"))
             return false;
         if (!check(core::defaultCpuAllocator().stats().allocationCount == allocations,
                 "EXTENSION-SUBMIT-NO-ALLOCATION"))
@@ -464,7 +484,7 @@ private:
                 return false;
         }
         retainedPipeline = std::move(nativePipeline);
-        retainedCommand = std::move(command);
+        retainedCommand = std::move(command).takeValue();
         return true;
     }
 };

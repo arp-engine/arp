@@ -27,11 +27,29 @@ def main():
         assert controller.GetAPIProperties().pipelineType == rd.GraphicsAPI.Vulkan
         names = ('fxaa', 'wocc_taa', 'ssao', 'display_transfer', 'scene_2d_sprites')
         modules = {}
-        for directory in (root / 'build/win-vulkan-debug/shaders',
-                          root / 'build/win-vulkan-debug/renderer-prepared-input-fixture'):
+        build = Path(os.environ.get('ARP_RENDERER_PREPARED_BUILD', root / 'build/win-vulkan-debug'))
+        for directory in (Path(os.environ.get('ARP_RENDERER_SHADER_DIR', build / 'shaders')),
+                          Path(os.environ.get('ARP_RENDERER_PREPARED_FIXTURE',
+                                              build / 'renderer-prepared-input-fixture'))):
             for name in names:
                 modules[hashlib.sha256((directory / (name + '.spv')).read_bytes()).hexdigest()] = name
         textures = {t.resourceId: t for t in controller.GetTextures()}
+        row_copies = [action for action in flatten(controller.GetRootActions())
+                      if action.flags & rd.ActionFlags.Copy
+                      and action.copyDestination in textures
+                      and (textures[action.copyDestination].width,
+                           textures[action.copyDestination].height) == (3, 5)]
+        assert len(row_copies) == 3, len(row_copies)
+        assert len({action.copyDestination for action in row_copies}) == 1
+        last_row_copy = row_copies[-1]
+        controller.SetFrameEvent(last_row_copy.eventId, True)
+        row_pixels = bytes(texture_bytes(controller, last_row_copy.copyDestination))
+        expected_rows = bytes(value for y in range(5) for x in range(3)
+                              for value in (32 + 32*y, 16 + 48*x, 128, 255))
+        assert row_pixels == expected_rows, (row_pixels.hex(), expected_rows.hex())
+        report['recordedRows'] = dict(texels=15, rowRequests=3,
+                                     sourceMutatedBeforeSubmit=True,
+                                     sha256=hashlib.sha256(row_pixels).hexdigest())
         expected_push = dict(fxaa=24, wocc_taa=64, ssao=40, display_transfer=16, scene_2d_sprites=16)
         seen = {name: [] for name in names}
         for action in flatten(controller.GetRootActions()):

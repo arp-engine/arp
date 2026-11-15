@@ -1,8 +1,8 @@
 #pragma once
 
 #include "original_command_upload_stream_builder_fixture.h"
-#include "rhi/frontend/command_recording.h"
-#include "rhi/frontend/command_sources.h"
+#include "rhi/frontend/command/command_recording.h"
+#include "rhi/frontend/command/command_sources.h"
 #include "texture_readback_source_lease_fixture.h"
 
 namespace arp::test {
@@ -39,7 +39,7 @@ public:
         desc.extent = {2u, 2u, 1u};
         desc.format = rhi::TextureFormat::Rgba8Unorm;
         desc.usage = rhi::TextureUsage::CopySrc | rhi::TextureUsage::RenderAttachment;
-        auto object = device.createTexture(desc);
+        auto object = device.createTexture(desc).takeValue();
         assert(object);
         const auto* exact = object.get();
         auto owner = rhi::OriginalCommandTextureLease::prepareOriginal(
@@ -49,7 +49,7 @@ public:
         bufferDesc.sizeBytes = 512u;
         bufferDesc.usage = rhi::ResourceUsage::CopyDst;
         bufferDesc.memory = rhi::MemoryUsage::GpuToCpu;
-        auto buffer = device.createBuffer(bufferDesc);
+        auto buffer = device.createBuffer(bufferDesc).takeValue();
         assert(buffer);
         auto destination = rhi::OriginalCommandBufferLease::prepareOriginal(
             buffer, {1u, true, 2u, bytes}, sourceQuota, id);
@@ -100,7 +100,7 @@ public:
         assert(!Lease::prepareRetainedOriginal(forgedOwner, request, budget, sourceQuota, id));
         is(id, "RHI-ORIGINAL-SOURCE-LEASE-OWNER");
         forgedOwner.reset();
-        auto foreignObject = device.createTexture(desc);
+        auto foreignObject = device.createTexture(desc).takeValue();
         assert(foreignObject);
         auto foreign = rhi::OriginalCommandTextureLease::prepareOriginal(
             foreignObject, {1u, true, 2u, bytes}, sourceQuota, id);
@@ -119,7 +119,7 @@ public:
         auto forged = std::shared_ptr<const Lease>(graphQuota, lease.get());
         assert(Lease::validateOriginal(forged, request));
         forged.reset();
-        auto callerObject = device.createTexture(desc);
+        auto callerObject = device.createTexture(desc).takeValue();
         assert(callerObject);
         assert(!Lease::prepareOriginal(callerObject, request, budget, sourceQuota, id));
         is(id, "RHI-READBACK-SOURCE-LEASE-OWNER-PROFILE");
@@ -237,7 +237,7 @@ public:
         viewDesc.format = owner->originalObject()->desc().format;
         viewDesc.aspect = rhi::TextureAspect::Color;
         viewDesc.usage = rhi::TextureUsage::RenderAttachment;
-        auto viewObject = device.createTextureView(*owner->originalObject(), viewDesc);
+        auto viewObject = device.createTextureView(*owner->originalObject(), viewDesc).takeValue();
         assert(viewObject);
         auto viewLease = rhi::OriginalCommandTextureViewLease::prepareOriginal(
             viewObject, {1u, true, 2u, bytes}, sourceQuota, id);
@@ -320,7 +320,7 @@ public:
             assert(!Sources::prepareOriginal(
                 duplicate.data(), duplicate.size(), extra, sourceQuota, id, request));
             is(id, "RHI-ORIGINAL-SOURCES-IDENTITY-ALIAS");
-            auto foreignObject = device.createTexture(owner->originalObject()->desc());
+            auto foreignObject = device.createTexture(owner->originalObject()->desc()).takeValue();
             assert(foreignObject);
             auto foreign = rhi::OriginalCommandTextureLease::prepareOriginal(
                 foreignObject, {1u, true, 2u, bytes}, sourceQuota, id);

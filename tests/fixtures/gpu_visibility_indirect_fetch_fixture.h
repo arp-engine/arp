@@ -1,5 +1,5 @@
 #pragma once
-#include "pcg/gpu_visibility_indirect_fetch.h"
+#include "rhi/frontend/command/visibility_indirect_fetch.h"
 
 #include <array>
 #include <cassert>
@@ -10,8 +10,8 @@ public:
     static void verify()
     {
         using namespace rhi;
-        using Fetch = pcg::GpuVisibilityIndirectFetchContract;
-        std::array<pcg::GpuVisibilityDrawGroup, 2u> groups{};
+        using Fetch = rhi::visibility::GpuVisibilityIndirectFetchContract;
+        std::array<rhi::visibility::GpuVisibilityDrawGroup, 2u> groups{};
         for (auto& group : groups) {
             group.globalInstanceCount = 2u;
             group.localBoundsCenterRadius[3u] = 1.f;
@@ -25,9 +25,10 @@ public:
         groups[1u].shadowCascade1IndexCount = 6u;
         const std::array<std::uint32_t, 4u> owners{0u, 0u, 1u, 1u};
         const std::array<std::uint32_t, 2u> indexCounts{3u, 9u};
-        const pcg::GpuVisibilityLayoutContract::Input input{
+        const rhi::visibility::GpuVisibilityLayoutContract::Input input{
             groups.data(), owners.data(), indexCounts.data(), 2u, 4u, 2u, 1u, 5u, 3u, 3u};
-        const pcg::GpuVisibilityLayoutContract::Budget layoutBudget{1u, true, 11u, 10u, 1u};
+        const rhi::visibility::GpuVisibilityLayoutContract::Budget layoutBudget{
+            1u, true, 11u, 10u, 1u};
         Fetch::Budget budget{1u, true, 6u, 6u, 21u};
         // Prefix bytes exercise a real nonzero initialized index-binding offset.
         std::array<std::uint8_t, 20u> indexBytes{};

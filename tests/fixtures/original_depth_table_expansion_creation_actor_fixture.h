@@ -2,6 +2,7 @@
 #include "original_depth_table_expansion_accepted_wrapper_fixture.h"
 #include "original_depth_table_expansion_creation_source_fixture.h"
 #include "rhi/backends/webgpu/webgpu_pipeline_preparation.h"
+#include "rhi/frontend/pipeline/pipeline_creation_validation.h"
 #include "webgpu_error_scope_handoff_fixture.h"
 
 namespace arp::test {

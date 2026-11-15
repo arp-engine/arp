@@ -36,7 +36,7 @@ void assertVulkanNativeMultiSubpassCreationLowersDescSubpasses()
 {
 #ifdef ARP_SOURCE_DIR
     const auto source =
-        readText(ARP_SOURCE_DIR "/src/rhi/backends/vulkan/vulkan_native_graphics_commands.cpp");
+        readText(ARP_SOURCE_DIR "/src/rhi/backends/vulkan/vulkan_native_commands.cpp");
     assert(!source.empty());
 
     // The multi-subpass branch is gated on desc.subpasses being non-empty.
@@ -81,7 +81,7 @@ void assertVulkanNativeNextSubpassIsBoundsChecked()
 {
 #ifdef ARP_SOURCE_DIR
     const auto source =
-        readText(ARP_SOURCE_DIR "/src/rhi/backends/vulkan/vulkan_native_graphics_commands.cpp");
+        readText(ARP_SOURCE_DIR "/src/rhi/backends/vulkan/vulkan_native_commands.cpp");
     assert(!source.empty());
     // No-op for single-subpass render passes.
     assert(source.find("rp.subpassCount <= 1") != std::pmr::string::npos);
@@ -113,7 +113,7 @@ void assertVulkanPipelineCreationSetsSubpassIndex()
 {
 #ifdef ARP_SOURCE_DIR
     const auto source =
-        readText(ARP_SOURCE_DIR "/src/rhi/backends/vulkan/vulkan_native_pipelines.cpp");
+        readText(ARP_SOURCE_DIR "/src/rhi/backends/vulkan/vulkan_native_resources.cpp");
     assert(!source.empty());
     assert(source.find("pipelineInfo.subpass = desc.subpassIndex") != std::pmr::string::npos);
 #endif

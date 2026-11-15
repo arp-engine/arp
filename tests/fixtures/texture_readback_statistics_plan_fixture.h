@@ -1,5 +1,5 @@
 #pragma once
-#include "rhi/frontend/transfer_readback_input.h"
+#include "rhi/frontend/transfer/transfer_readback_input.h"
 #include "texture_readback_layout_fixture.h"
 
 namespace arp::test {

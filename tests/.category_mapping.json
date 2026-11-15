@@ -46,7 +46,6 @@
   "reflection_allocator_contract_tests.cpp": "contract/reflection_allocator_contract_tests.cpp",
   "reflection_codegen_contract_tests.cpp": "contract/reflection_codegen_contract_tests.cpp",
   "renderer_module_governance_tests.cpp": "contract/renderer_module_governance_tests.cpp",
-  "render_pipeline_contract_tests.cpp": "contract/render_pipeline_contract_tests.cpp",
   "render_system_contract_tests.cpp": "contract/render_system_contract_tests.cpp",
   "render_system_webgpu_custom_graph_hash_contract_tests.cpp": "contract/render_system_webgpu_custom_graph_hash_contract_tests.cpp",
   "resource_async_file_service_contract_tests.cpp": "contract/resource_async_file_service_contract_tests.cpp",

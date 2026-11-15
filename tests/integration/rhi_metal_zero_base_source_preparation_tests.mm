@@ -16,13 +16,14 @@
 #include "rhi/backends/metal/metal_zero_base_indirect_pipeline.h"
 #include "rhi/backends/metal/metal_zero_base_indirect_source.h"
 #include "rhi/backends/null/null_backend.h"
-#include "rhi/frontend/bindless_recording_validation.h"
+#include "rhi/frontend/bindless/bindless_recording_validation.h"
 #include "rhi/gpu_extensions.h"
 
 #import <Metal/Metal.h>
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <utility>
 #ifdef NDEBUG
 #error Source preparation tests require assertions
 #endif
@@ -79,7 +80,7 @@ std::shared_ptr<const MetalRhiZeroBaseIndirectColdBindings> coldBindingsPrerequi
         packet->pipeline(), packet.get());
     reject("RHI-METAL-ZERO-BASE-COLD-OWNER-MISMATCH");
     selected = packet;
-    auto foreign = createMetalRhiDevice(test::OrdinaryGraphicsFixture::deviceDesc());
+    auto foreign = createMetalRhiDevice(test::OrdinaryGraphicsFixture::deviceDesc()).takeValue();
     assert(foreign);
     assert(!Cold::prepare(packet, *foreign, budget, f.diagnostic)
         && f.diagnostic == "RHI-METAL-ZERO-BASE-COLD-ISSUER-MISMATCH");
@@ -138,14 +139,16 @@ std::shared_ptr<const MetalRhiZeroBaseIndirectColdBindings> coldBindingsPrerequi
             upload.resource.buffer, actual.data(), size, 0u, size, f.diagnostic));
         for (std::size_t byte = 0u; byte < size; ++byte)
             assert(actual[byte] == (i == 0u ? expected[byte] : 0u));
-        assert(f.device->writeBuffer(*upload.buffer, actual.data(), size).diagnostics
+        assert(f.device->writeBuffer(*upload.buffer, actual.data(), size).diagnosticIdView()
             == "RHI-BUFFER-HOST-WRITES-SEALED");
-        auto encoder = f.device->createCommandEncoder({"DeniedColdScratchTransfer"});
+        auto encoder = f.device->createCommandEncoder({"DeniedColdScratchTransfer"}).takeValue();
         auto transfer = encoder->beginTransferPass({"Denied"});
-        assert(transfer->copyBufferToBuffer({upload.buffer->id(), upload.buffer->id(), 0u, 0u, 4u})
-                   .diagnostics
+        assert(transfer.value()
+                   ->copyBufferToBuffer({upload.buffer->id(), upload.buffer->id(), 0u, 0u, 4u})
+                   .status()
+                   .diagnosticIdView()
             == "RHI-BUFFER-GPU-WRITES-SEALED");
-        assert(transfer->end().success);
+        assert(transfer.value()->end().ok());
     }
     auto alternate = prepare();
     assert(alternate && alternate->generation() != root->generation());
@@ -192,11 +195,9 @@ std::shared_ptr<const MetalRhiZeroBaseIndirectColdBindings> coldBindingsPrerequi
         barrier.before = desc.initialState;
         barrier.after = desc.initialState == ResourceState::ShaderRead ? ResourceState::ShaderWrite
                                                                        : ResourceState::ShaderRead;
-        assert(
-            setMetalRhiBufferStateForBarrier(*upload.buffer, barrier).success && root->validate());
+        assert(setMetalRhiBufferStateForBarrier(*upload.buffer, barrier).ok() && root->validate());
         std::swap(barrier.before, barrier.after);
-        assert(
-            setMetalRhiBufferStateForBarrier(*upload.buffer, barrier).success && !root->validate());
+        assert(setMetalRhiBufferStateForBarrier(*upload.buffer, barrier).ok() && !root->validate());
     }
     for (auto* buffer :
         {root->faultDomain()->faultLatchBuffer(), root->faultDomain()->faultReadbackBuffer()}) {
@@ -212,9 +213,9 @@ std::shared_ptr<const MetalRhiZeroBaseIndirectColdBindings> coldBindingsPrerequi
         barrier.resource = buffer->id();
         barrier.before = buffer->desc().initialState;
         barrier.after = ResourceState::ShaderRead;
-        assert(setMetalRhiBufferStateForBarrier(*buffer, barrier).success && root->validate());
+        assert(setMetalRhiBufferStateForBarrier(*buffer, barrier).ok() && root->validate());
         std::swap(barrier.before, barrier.after);
-        assert(setMetalRhiBufferStateForBarrier(*buffer, barrier).success && !root->validate());
+        assert(setMetalRhiBufferStateForBarrier(*buffer, barrier).ok() && !root->validate());
     }
     {
         auto& fault = const_cast<std::shared_ptr<BindlessOwnedFaultDomain>&>(root->faultDomain());
@@ -252,11 +253,13 @@ std::shared_ptr<const MetalRhiZeroBaseIndirectColdBindings> coldBindingsPrerequi
     const auto gpu = f.device->memoryStats().allocatedBytes,
                capacity = f.device->memoryStats().budgetCapacityBytes;
     for (const auto remaining : {Contract::minimumOwnedBytes, Contract::minimumOwnedBytes - 1u}) {
-        auto pressure = f.device->createBuffer({"ColdBindingsGpuBudget",
-            capacity - gpu - remaining,
-            ResourceUsage::StorageBuffer,
-            MemoryUsage::CpuToGpu,
-            ResourceState::ShaderRead});
+        auto pressure = f.device
+                            ->createBuffer({"ColdBindingsGpuBudget",
+                                capacity - gpu - remaining,
+                                ResourceUsage::StorageBuffer,
+                                MemoryUsage::CpuToGpu,
+                                ResourceState::ShaderRead})
+                            .takeValue();
         assert(pressure);
         auto candidate = prepare();
         if (remaining == Contract::minimumOwnedBytes)
@@ -355,7 +358,7 @@ void packetPrerequisite(test::OrdinaryGraphicsFixture& f,
     selected = std::shared_ptr<const Pipeline>(source, pipeline.get());
     reject("RHI-METAL-ZERO-BASE-PACKET-OWNER-MISMATCH");
     selected = pipeline;
-    auto foreign = createMetalRhiDevice(test::OrdinaryGraphicsFixture::deviceDesc());
+    auto foreign = createMetalRhiDevice(test::OrdinaryGraphicsFixture::deviceDesc()).takeValue();
     assert(foreign);
     BindlessIndirectPacketPool foreignPool(
         *foreign, {1u, Packet::Contract::minimumBytes, Packet::Contract::minimumBytes});
@@ -413,7 +416,8 @@ void packetPrerequisite(test::OrdinaryGraphicsFixture& f,
             f.diagnostic));
         for (std::size_t byte = 0u; byte < spec.sizeBytes; ++byte)
             assert(bytes[byte] == (i == 2u ? expected[byte] : 0u));
-        assert(f.device->writeBuffer(*root->buffers()[i], bytes.data(), spec.sizeBytes).diagnostics
+        assert(f.device->writeBuffer(*root->buffers()[i], bytes.data(), spec.sizeBytes)
+                   .diagnosticIdView()
             == "RHI-BUFFER-HOST-WRITES-SEALED");
     }
     auto alternate = prepare();
@@ -422,13 +426,14 @@ void packetPrerequisite(test::OrdinaryGraphicsFixture& f,
     for (std::size_t i = 0u; i < root->resources().size(); ++i) {
         auto& buffer = *root->buffers()[i];
         const auto spec = Packet::Contract::descriptor(Packet::Contract::roles[i]);
-        auto encoder = f.device->createCommandEncoder({"DeniedColdPacketTransfer"});
+        auto encoder = f.device->createCommandEncoder({"DeniedColdPacketTransfer"}).takeValue();
         auto transfer = encoder->beginTransferPass({"Denied"});
-        assert(
-            transfer->copyBufferToBuffer({alternate->buffers()[i]->id(), buffer.id(), 0u, 0u, 4u})
-                .diagnostics
+        assert(transfer.value()
+                   ->copyBufferToBuffer({alternate->buffers()[i]->id(), buffer.id(), 0u, 0u, 4u})
+                   .status()
+                   .diagnosticIdView()
             == "RHI-BUFFER-GPU-WRITES-SEALED");
-        assert(transfer->end().success);
+        assert(transfer.value()->end().ok());
         auto& desc = const_cast<BufferDesc&>(buffer.desc());
         const auto saved = desc;
         --desc.sizeBytes;
@@ -442,9 +447,9 @@ void packetPrerequisite(test::OrdinaryGraphicsFixture& f,
         barrier.before = spec.initialState;
         barrier.after = spec.initialState == ResourceState::ShaderRead ? ResourceState::ShaderWrite
                                                                        : ResourceState::ShaderRead;
-        assert(setMetalRhiBufferStateForBarrier(buffer, barrier).success && root->validate());
+        assert(setMetalRhiBufferStateForBarrier(buffer, barrier).ok() && root->validate());
         std::swap(barrier.before, barrier.after);
-        assert(setMetalRhiBufferStateForBarrier(buffer, barrier).success && !root->validate());
+        assert(setMetalRhiBufferStateForBarrier(buffer, barrier).ok() && !root->validate());
         test::MetalNativeIdentityMutationProbe::verify(
             root->resources()[i].buffer->resource, alternate->resources()[i].buffer->resource, [&] {
                 assert(root->validate());
@@ -515,7 +520,8 @@ void packetPrerequisite(test::OrdinaryGraphicsFixture& f,
         if (!snapshot)
             std::fprintf(stderr, "Null snapshot lease probe: %s\n", f.diagnostic.c_str());
         assert(snapshot);
-        auto encoder = f.device->createCommandEncoder({"ColdPacketLeaseRejected", 1u, 1u});
+        auto encoder =
+            f.device->createCommandEncoder({"ColdPacketLeaseRejected", 1u, 1u}).takeValue();
         assert(encoder && encoder->recordingIdentity());
         assert(root->packet()
                    ->validateConsumer(*snapshot, snapshot->plan(), snapshot->generation())
@@ -536,11 +542,13 @@ void packetPrerequisite(test::OrdinaryGraphicsFixture& f,
                capacity = f.device->memoryStats().budgetCapacityBytes;
     for (const auto remaining :
         {Packet::Contract::minimumBytes, Packet::Contract::minimumBytes - 1u}) {
-        auto pressure = f.device->createBuffer({"ColdPacketGpuBudget",
-            capacity - gpu - remaining,
-            ResourceUsage::StorageBuffer,
-            MemoryUsage::CpuToGpu,
-            ResourceState::ShaderRead});
+        auto pressure = f.device
+                            ->createBuffer({"ColdPacketGpuBudget",
+                                capacity - gpu - remaining,
+                                ResourceUsage::StorageBuffer,
+                                MemoryUsage::CpuToGpu,
+                                ResourceState::ShaderRead})
+                            .takeValue();
         assert(pressure);
         auto candidate = prepare();
         if (remaining == Packet::Contract::minimumBytes)
@@ -975,7 +983,7 @@ void consumerGeometryPrerequisite(test::OrdinaryGraphicsFixture& f,
     selected = std::shared_ptr<const Geometry::Pipeline>(source, pipeline.get());
     reject("RHI-METAL-CLOSED-GEOMETRY-ORIGINAL-OWNER");
     selected = pipeline;
-    auto foreign = createMetalRhiDevice(test::OrdinaryGraphicsFixture::deviceDesc());
+    auto foreign = createMetalRhiDevice(test::OrdinaryGraphicsFixture::deviceDesc()).takeValue();
     assert(foreign);
     assert(!Geometry::prepare(pipeline, *foreign, input, budget, f.diagnostic)
         && f.diagnostic == "RHI-METAL-CLOSED-GEOMETRY-ISSUER-MISMATCH");
@@ -993,11 +1001,13 @@ void consumerGeometryPrerequisite(test::OrdinaryGraphicsFixture& f,
     const auto gpu = f.device->memoryStats().allocatedBytes,
                capacity = f.device->memoryStats().budgetCapacityBytes;
     for (const auto available : {bytes.size(), bytes.size() - 1u}) {
-        auto pressure = f.device->createBuffer({"GeometryGpuBudget",
-            capacity - gpu - available,
-            ResourceUsage::StorageBuffer,
-            MemoryUsage::CpuToGpu,
-            ResourceState::ShaderRead});
+        auto pressure = f.device
+                            ->createBuffer({"GeometryGpuBudget",
+                                capacity - gpu - available,
+                                ResourceUsage::StorageBuffer,
+                                MemoryUsage::CpuToGpu,
+                                ResourceState::ShaderRead})
+                            .takeValue();
         assert(pressure);
         auto candidate = prepare();
         if (available == bytes.size())
@@ -1053,21 +1063,23 @@ void consumerGeometryPrerequisite(test::OrdinaryGraphicsFixture& f,
     barrier.resource = root->buffer()->id();
     barrier.before = ResourceState::ShaderRead;
     barrier.after = ResourceState::CopySrc;
-    assert(setMetalRhiBufferStateForBarrier(*root->buffer(), barrier).success && root->validate());
+    assert(setMetalRhiBufferStateForBarrier(*root->buffer(), barrier).ok() && root->validate());
     std::swap(barrier.before, barrier.after);
-    assert(setMetalRhiBufferStateForBarrier(*root->buffer(), barrier).success && !root->validate());
-    assert(f.device->writeBuffer(*root->buffer(), native.data(), native.size()).diagnostics
+    assert(setMetalRhiBufferStateForBarrier(*root->buffer(), barrier).ok() && !root->validate());
+    assert(f.device->writeBuffer(*root->buffer(), native.data(), native.size()).diagnosticIdView()
         == "RHI-BUFFER-HOST-WRITES-SEALED");
-    auto encoder = f.device->createCommandEncoder({"GeometryTransferDenied"});
+    auto encoder = f.device->createCommandEncoder({"GeometryTransferDenied"}).takeValue();
     assert(encoder);
     auto pass = encoder->beginTransferPass({"GeometryTransferDenied"});
     assert(pass);
     assert(
-        pass->copyBufferToBuffer({source->sourceResource().id(), root->buffer()->id(), 0u, 0u, 4u})
-            .diagnostics
+        pass.value()
+            ->copyBufferToBuffer({source->sourceResource().id(), root->buffer()->id(), 0u, 0u, 4u})
+            .status()
+            .diagnosticIdView()
         == "RHI-BUFFER-GPU-WRITES-SEALED");
-    assert(pass->end().success);
-    pass.reset();
+    assert(pass.value()->end().ok());
+    std::move(pass).takeValue().reset();
     encoder.reset();
     {
         core::CpuMemoryQuotaScope scope(f.quota);
@@ -1175,11 +1187,13 @@ void canonicalRecordingPrerequisite(test::OrdinaryGraphicsFixture& f,
     const auto gpu = f.device->memoryStats().allocatedBytes,
                capacity = f.device->memoryStats().budgetCapacityBytes;
     for (const auto remaining : {Prep::minimumNewBytes, Prep::minimumNewBytes - 1u}) {
-        auto pressure = f.device->createBuffer({"CanonicalPrepGpuBudget",
-            capacity - gpu - remaining,
-            ResourceUsage::StorageBuffer,
-            MemoryUsage::CpuToGpu,
-            ResourceState::ShaderRead});
+        auto pressure = f.device
+                            ->createBuffer({"CanonicalPrepGpuBudget",
+                                capacity - gpu - remaining,
+                                ResourceUsage::StorageBuffer,
+                                MemoryUsage::CpuToGpu,
+                                ResourceState::ShaderRead})
+                            .takeValue();
         assert(pressure);
         auto candidate = prepare();
         if (remaining == Prep::minimumNewBytes)
@@ -1220,13 +1234,11 @@ void canonicalRecordingPrerequisite(test::OrdinaryGraphicsFixture& f,
         == std::string_view("RHI-METAL-CANONICAL-PRODUCER-COMMAND-MISMATCH"));
     other->abandonUnsubmitted();
     other.reset();
-    auto spoof = command->preparedCompletionState();
-    spoof->complete(true);
-    assert(!root->validate()
+    auto completion = command->preparedCompletionState();
+    assert(completion && !completion->isComplete() && !root->validate()
         && !BindlessFaultSubmissionLease::acquire(cold->producer()->faultDomain(), f.diagnostic)
             .valid());
-    spoof->reset();
-    spoof.reset();
+    completion.reset();
     for (std::size_t i = 0u; i < root->buffers().size(); ++i) {
         auto& buffer = const_cast<Prep::Buffers&>(root->buffers())[i];
         const auto saved = buffer;
@@ -1253,7 +1265,8 @@ void canonicalRecordingPrerequisite(test::OrdinaryGraphicsFixture& f,
         f.registry->registerBuffer(*buffer);
         assert(!root->validate());
         std::array<std::uint8_t, 20u> bytes{};
-        assert(f.device->writeBuffer(*buffer, bytes.data(), buffer->desc().sizeBytes).diagnostics
+        assert(f.device->writeBuffer(*buffer, bytes.data(), buffer->desc().sizeBytes)
+                   .diagnosticIdView()
             == "RHI-BUFFER-HOST-WRITES-SEALED");
     }
     {
@@ -1488,9 +1501,7 @@ void canonicalProducerExecution(test::OrdinaryGraphicsFixture& f,
             .valid());
     auto independent = BindlessFaultSubmissionLease::acquire(cold->faultDomain(), f.diagnostic);
     assert(independent.valid());
-    done->complete(true);
-    assert(root->status() == Status::Submitted);
-    done->reset();
+    assert(!done->isComplete() && root->status() == Status::Submitted);
     std::array<std::uint8_t, 20u> pending{};
     pending.fill(0xffu);
     assert(readMetalRhiNativeBuffer(
@@ -1511,7 +1522,7 @@ void canonicalProducerExecution(test::OrdinaryGraphicsFixture& f,
         command.reset();
     assert(!weakRoot.expired() && !done->isComplete());
     signalMetalRhiNativeSharedEvent(gate, 1u);
-    done->wait();
+    done->wait().requireSuccess();
     assert(done->outcome() == MetalRhiCompletionState::Outcome::Completed);
     if (dropRoot)
         assert(weakRoot.expired());
@@ -1583,7 +1594,7 @@ void canonicalProducerExecution(test::OrdinaryGraphicsFixture& f,
         std::pmr::set_default_resource(previous);
     }
     assert(allocations == core::defaultCpuAllocator().stats().allocationCount);
-    noWaitDone->wait();
+    noWaitDone->wait().requireSuccess();
     assert(noWaitRoot->status() == Status::Completed
         && noWaitDone->outcome() == MetalRhiCompletionState::Outcome::Completed);
     read(noWaitRoot->resources()[0u].buffer, expectedArgs);
@@ -1596,7 +1607,7 @@ void canonicalProducerExecution(test::OrdinaryGraphicsFixture& f,
     siblingProducer.reset();
     assert(!inspectSharedMetalRhiCommandCapacity().charged);
     std::printf(
-        "MetalCanonicalProducerRecording/1: GPU args[%u,%u,%u,%u,%u] map[%u,%u,%u,%u] fault%u exact;15 operations, childOwners%zu retainedUnique%zu CPU commandPeak%llu rootPeak%llu; allocation0 record/finish/no-wait submit, delayed actual completion dropCommand%d dropRoot%d, CPU spoof, rollback/abandonment and terminal generation PASS; common packet untouched, no draw\n",
+        "MetalCanonicalProducerRecording/1: GPU args[%u,%u,%u,%u,%u] map[%u,%u,%u,%u] fault%u exact;15 operations, childOwners%zu retainedUnique%zu CPU commandPeak%llu rootPeak%llu; allocation0 record/finish/no-wait submit, delayed actual completion dropCommand%d dropRoot%d, pending completion retains lease, rollback/abandonment and terminal generation PASS; common packet untouched, no draw\n",
         expectedArgs[0],
         expectedArgs[1],
         expectedArgs[2],
@@ -1656,19 +1667,21 @@ void consumerColdPrerequisite(test::OrdinaryGraphicsFixture& f,
     std::array<core::UniquePtr<GpuTextureView>, 2u> views;
     Cold::ImageIds ids{f.view->id(), {}, {}};
     for (std::size_t i = 0u; i < textures.size(); ++i) {
-        textures[i] = f.device->createTexture({"ColdImage",
-            {2u, 2u, 1u},
-            TextureFormat::Rgba8Unorm,
-            TextureUsage::Sampled,
-            MemoryUsage::GpuOnly,
-            ResourceState::ShaderRead,
-            2u,
-            1u,
-            1u});
+        textures[i] = f.device
+                          ->createTexture({"ColdImage",
+                              {2u, 2u, 1u},
+                              TextureFormat::Rgba8Unorm,
+                              TextureUsage::Sampled,
+                              MemoryUsage::GpuOnly,
+                              ResourceState::ShaderRead,
+                              2u,
+                              1u,
+                              1u})
+                          .takeValue();
         assert(textures[i]);
         TextureViewDesc desc{"ColdImageMip", TextureFormat::Rgba8Unorm, TextureUsage::Sampled};
         desc.baseMipLevel = static_cast<std::uint32_t>(i);
-        views[i] = f.device->createTextureView(*textures[i], desc);
+        views[i] = f.device->createTextureView(*textures[i], desc).takeValue();
         assert(views[i]);
         ids[i + 1u] = views[i]->id();
     }
@@ -1703,7 +1716,7 @@ void consumerColdPrerequisite(test::OrdinaryGraphicsFixture& f,
     ids[0u] = {};
     reject("RHI-METAL-TEXTURE-INVENTORY-VIEW-NOT-LIVE");
     ids[0u] = savedId;
-    auto foreign = createMetalRhiDevice(test::OrdinaryGraphicsFixture::deviceDesc());
+    auto foreign = createMetalRhiDevice(test::OrdinaryGraphicsFixture::deviceDesc()).takeValue();
     assert(foreign);
     assert(!Cold::prepare(producer, pipeline, *foreign, ids, budget, f.diagnostic)
         && f.diagnostic == "RHI-METAL-CONSUMER-COLD-ISSUER-MISMATCH");
@@ -1772,17 +1785,19 @@ void consumerColdPrerequisite(test::OrdinaryGraphicsFixture& f,
     assert(
         readMetalRhiNativeBuffer(native, bytes.data(), bytes.size(), 0u, bytes.size(), f.diagnostic)
         && bytes == root->facts().bytes);
-    assert(f.device->writeBuffer(*root->metadata().buffer, bytes.data(), bytes.size()).diagnostics
+    assert(f.device->writeBuffer(*root->metadata().buffer, bytes.data(), bytes.size())
+               .diagnosticIdView()
         == "RHI-BUFFER-HOST-WRITES-SEALED");
     @autoreleasepool {
-        auto encoder = f.device->createCommandEncoder({"DeniedConsumerMetadataWrite"});
+        auto encoder = f.device->createCommandEncoder({"DeniedConsumerMetadataWrite"}).takeValue();
         auto transfer = encoder->beginTransferPass({"Denied"});
-        assert(transfer
+        assert(transfer.value()
                    ->copyBufferToBuffer(
                        {root->metadata().buffer->id(), root->metadata().buffer->id(), 0u, 0u, 4u})
-                   .diagnostics
+                   .status()
+                   .diagnosticIdView()
             == "RHI-BUFFER-GPU-WRITES-SEALED");
-        assert(transfer->end().success);
+        assert(transfer.value()->end().ok());
     }
     assert(!inspectSharedMetalRhiCommandCapacity().charged);
     auto alternate = prepare();
@@ -1865,10 +1880,10 @@ void consumerColdPrerequisite(test::OrdinaryGraphicsFixture& f,
     barrier.resource = root->metadata().buffer->id();
     barrier.before = ResourceState::ShaderRead;
     barrier.after = ResourceState::CopySrc;
-    assert(setMetalRhiBufferStateForBarrier(*root->metadata().buffer, barrier).success
+    assert(setMetalRhiBufferStateForBarrier(*root->metadata().buffer, barrier).ok()
         && root->validate());
     std::swap(barrier.before, barrier.after);
-    assert(setMetalRhiBufferStateForBarrier(*root->metadata().buffer, barrier).success
+    assert(setMetalRhiBufferStateForBarrier(*root->metadata().buffer, barrier).ok()
         && !root->validate());
     {
         auto producerLease =
@@ -1889,11 +1904,13 @@ void consumerColdPrerequisite(test::OrdinaryGraphicsFixture& f,
                capacity = f.device->memoryStats().budgetCapacityBytes;
     for (const auto remaining :
         {Cold::Contract::minimumOwnedBytes, Cold::Contract::minimumOwnedBytes - 1u}) {
-        auto pressure = f.device->createBuffer({"ConsumerColdGpuBudget",
-            capacity - gpu - remaining,
-            ResourceUsage::StorageBuffer,
-            MemoryUsage::CpuToGpu,
-            ResourceState::ShaderRead});
+        auto pressure = f.device
+                            ->createBuffer({"ConsumerColdGpuBudget",
+                                capacity - gpu - remaining,
+                                ResourceUsage::StorageBuffer,
+                                MemoryUsage::CpuToGpu,
+                                ResourceState::ShaderRead})
+                            .takeValue();
         assert(pressure);
         auto candidate = prepare();
         if (remaining == Cold::Contract::minimumOwnedBytes)
@@ -2036,7 +2053,7 @@ std::shared_ptr<core::CpuMemoryQuota> run(char** argv,
     index = std::shared_ptr<const MetalRhiOrdinaryPreparedIndexBinding>(package, index.get());
     reject("RHI-METAL-ZERO-BASE-SOURCE-OWNER-MISMATCH");
     index = originalIndex;
-    auto foreign = createMetalRhiDevice(test::OrdinaryGraphicsFixture::deviceDesc());
+    auto foreign = createMetalRhiDevice(test::OrdinaryGraphicsFixture::deviceDesc()).takeValue();
     assert(foreign);
     assert(!Root::prepare(package,
                index,
@@ -2101,11 +2118,13 @@ std::shared_ptr<core::CpuMemoryQuota> run(char** argv,
                capacity = f.device->memoryStats().budgetCapacityBytes;
     const auto required = values.source.size() + sizeof(ZeroBaseIndirectProducerParams);
     for (const auto remaining : {required, required - 1u}) {
-        auto pressure = f.device->createBuffer({"ExactSourceGpuBudget",
-            capacity - gpu - remaining,
-            ResourceUsage::StorageBuffer,
-            MemoryUsage::CpuToGpu,
-            ResourceState::ShaderRead});
+        auto pressure = f.device
+                            ->createBuffer({"ExactSourceGpuBudget",
+                                capacity - gpu - remaining,
+                                ResourceUsage::StorageBuffer,
+                                MemoryUsage::CpuToGpu,
+                                ResourceState::ShaderRead})
+                            .takeValue();
         assert(pressure);
         auto candidate = prepare();
         if (remaining == required)
@@ -2152,15 +2171,15 @@ std::shared_ptr<core::CpuMemoryQuota> run(char** argv,
             && resource->gpuTransferWritesSealed());
         auto& writable = const_cast<GpuBuffer&>(*resource);
         const auto denied = f.device->writeBuffer(writable, params.data(), params.size());
-        assert(!denied.success && denied.diagnostics == "RHI-BUFFER-HOST-WRITES-SEALED");
-        auto encoder = f.device->createCommandEncoder({"NoSealedSourceTransfer"});
+        assert(!denied.ok() && denied.diagnosticIdView() == "RHI-BUFFER-HOST-WRITES-SEALED");
+        auto encoder = f.device->createCommandEncoder({"NoSealedSourceTransfer"}).takeValue();
         assert(encoder);
         auto transfer = encoder->beginTransferPass({"Denied"});
         assert(transfer);
-        const auto copy = transfer->copyBufferToBuffer(
+        const auto copy = transfer.value()->copyBufferToBuffer(
             {alternate->sourceResource().id(), resource->id(), 0u, 0u, 4u});
-        assert(!copy.success && copy.diagnostics == "RHI-BUFFER-GPU-WRITES-SEALED");
-        assert(transfer->end().success);
+        assert(!copy.ok() && copy.status().diagnosticIdView() == "RHI-BUFFER-GPU-WRITES-SEALED");
+        assert(transfer.value()->end().ok());
         auto& desc = const_cast<BufferDesc&>(resource->desc());
         const auto original = desc;
         --desc.sizeBytes;
@@ -2179,17 +2198,17 @@ std::shared_ptr<core::CpuMemoryQuota> run(char** argv,
         transition.resource = resource->id();
         transition.before = ResourceState::ShaderRead;
         transition.after = ResourceState::CopySrc;
-        assert(setMetalRhiBufferStateForBarrier(writable, transition).success && root->validate());
+        assert(setMetalRhiBufferStateForBarrier(writable, transition).ok() && root->validate());
         transition.before = ResourceState::CopySrc;
         transition.after = ResourceState::ShaderRead;
-        assert(setMetalRhiBufferStateForBarrier(writable, transition).success && !root->validate());
+        assert(setMetalRhiBufferStateForBarrier(writable, transition).ok() && !root->validate());
     }
-    auto arena = f.device->createDescriptorArena({"NoSourceWrite", 1u, 1u});
+    auto arena = f.device->createDescriptorArena({"NoSourceWrite", 1u, 1u}).takeValue();
     assert(arena);
     DescriptorLayoutDesc layout;
     layout.name = "NoSourceWrite";
     layout.bindings = {{4u, DescriptorType::StorageBuffer, ShaderStage::Compute}};
-    auto descriptor = arena->allocateDescriptorSet({"NoSourceWrite", layout});
+    auto descriptor = arena->allocateDescriptorSet({"NoSourceWrite", layout}).takeValue();
     assert(descriptor);
     auto write = descriptor->write({4u,
         DescriptorType::StorageBuffer,

@@ -1,12 +1,12 @@
 #pragma once
 #include "physics/2d/physics_world_2d.h"
 #include "scene/script_component_module.h"
-#include "scriptvm/plugin/plugin_runtime_scope.h"
-bool arp_add_arp_scene_static_plugin(arp::scriptvm::StaticPluginCatalog&);
-bool arp_add_arp_scene2d_static_plugin(arp::scriptvm::StaticPluginCatalog&);
+#include "script/plugin/plugin_runtime_scope.h"
+bool arp_add_arp_scene_static_plugin(arp::script::StaticPluginCatalog&);
+bool arp_add_arp_scene2d_static_plugin(arp::script::StaticPluginCatalog&);
 
 namespace arp::survivors {
-inline bool installNativePlugins(scriptvm::ScriptPluginRuntimeScope& scope,
+inline bool installNativePlugins(script::ScriptPluginRuntimeScope& scope,
     scene::Scene& scene,
     scene::MainSceneRegistry& scenes,
     physics2d::PhysicsWorld2D& world)

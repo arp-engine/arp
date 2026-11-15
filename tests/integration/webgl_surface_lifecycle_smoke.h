@@ -2,9 +2,11 @@
 
 #include "rhi/backends/webgl/webgl_device.h"
 #include "rhi/backends/webgl/webgl_pipeline_internal.h"
+#include "rhi/frontend/pipeline/pipeline_state_copy.h"
 
 #include <GLES2/gl2.h>
 #include <emscripten.h>
+#include <utility>
 
 namespace arp::rhi::tests {
 EM_JS(void, lifecyclePageAvailability, (int available), {
@@ -42,9 +44,9 @@ public:
     bool run(webgl::WebGlDevice&, const std::shared_ptr<RenderPipeline>&, bool, double (*)());
 
 private:
-    static semantics::WebGlPreparedCommandsRequest reservation()
+    static semantics::PreparedGraphicsCommandsRequest reservation()
     {
-        semantics::WebGlPreparedCommandsRequest request;
+        semantics::PreparedGraphicsCommandsRequest request;
         request.contractVersion = 1;
         request.prototypeOptIn = true;
         request.maxDraws = 1;
@@ -95,19 +97,22 @@ inline bool WebGlSurfaceLifecycleSmoke::clear(webgl::WebGlDevice& device,
         false,
         {},
         {0, 0, 1, 1}});
-    SURFACE_REQUIRE(!device.prepareCommand(pipeline, target, request, quota), device.diagnostic());
-    auto encoder = device.createCommandEncoder({});
+    const auto rejectedLoadPreparation = device.prepareCommand(pipeline, target, request, quota);
+    SURFACE_REQUIRE(rejectedLoadPreparation.ok(), rejectedLoadPreparation.diagnosticId());
+    auto encoder = device.createCommandEncoder({}).takeValue();
     SURFACE_REQUIRE(encoder && !encoder->beginRenderPass(pass), "SURFACE-RESUME-LOAD-REJECTED");
     encoder.reset();
     SURFACE_REQUIRE(!quota->liveBytes(), "SURFACE-REJECTED-RECORD-QUOTA-RETIRED");
     pass.colorAttachments[0].loadOp = LoadOp::Clear;
-    SURFACE_REQUIRE(!device.prepareCommand(pipeline, target, request, quota), device.diagnostic());
-    encoder = device.createCommandEncoder({});
-    auto render = encoder ? encoder->beginRenderPass(pass) : core::UniquePtr<RenderPassEncoder>{};
-    SURFACE_REQUIRE(render && render->end().success, "SURFACE-FIRST-FRAME-CLEAR-RECORD");
+    const auto clearPreparation = device.prepareCommand(pipeline, target, request, quota);
+    SURFACE_REQUIRE(clearPreparation.ok(), clearPreparation.diagnosticId());
+    encoder = device.createCommandEncoder({}).takeValue();
+    SURFACE_REQUIRE(encoder, "SURFACE-FIRST-FRAME-ENCODER");
+    auto render = encoder->beginRenderPass(pass);
+    SURFACE_REQUIRE(render && render.value()->end().ok(), "SURFACE-FIRST-FRAME-CLEAR-RECORD");
     auto commands = encoder->finish();
-    SURFACE_REQUIRE(
-        commands && device.queue().submit(*commands).success, "SURFACE-FIRST-FRAME-CLEAR-ISSUE");
+    SURFACE_REQUIRE(commands && device.queue().submit(*commands.value()).success,
+        "SURFACE-FIRST-FRAME-CLEAR-ISSUE");
     std::array<std::uint8_t, 64 * 64 * 4> pixels{};
     glReadPixels(0, 0, extent.width, extent.height, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
     SURFACE_REQUIRE(glGetError() == GL_NO_ERROR, "SURFACE-COLD-ORACLE-READBACK");
@@ -116,8 +121,8 @@ inline bool WebGlSurfaceLifecycleSmoke::clear(webgl::WebGlDevice& device,
     SURFACE_REQUIRE(canvas.present(frame).success, "SURFACE-CLEAR-BROWSER-HANDOFF");
     (void)nextFrame();
     ++frames;
-    commands.reset();
-    render.reset();
+    std::move(commands).takeValue().reset();
+    std::move(render).takeValue().reset();
     encoder.reset();
     target.reset();
     SURFACE_REQUIRE(!quota->liveBytes() && !device.recycleCanvas(canvas, frame, image.texture)
@@ -137,14 +142,14 @@ inline bool WebGlSurfaceLifecycleSmoke::run(webgl::WebGlDevice& device,
         dynamic_cast<webgl::WebGlRenderPipeline*>(pipeline.get())->impl->definition);
     definition.shaderPackage = nullptr;
     definition.depthFormat = definition.depthStencil.format = TextureFormat::Unknown;
-    auto clearPipeline = core::shareUnique(device.createRenderPipeline(definition));
+    auto clearPipeline = core::shareUnique(device.createRenderPipeline(definition).takeValue());
     SURFACE_REQUIRE(clearPipeline, device.diagnostic());
     SwapchainDesc desc;
     desc.surfaceName = "#canvas";
     desc.extent = {64, 64};
     desc.format = TextureFormat::Rgba8Unorm;
     desc.imageCount = 0;
-    auto canvas = device.createSwapchain(desc);
+    auto canvas = device.createSwapchain(desc).takeValue();
     SURFACE_REQUIRE(canvas, device.diagnostic());
     const auto oldFrame = canvas->acquireNextFrame();
     auto oldImage = canvas->acquiredImage(oldFrame);
@@ -154,9 +159,9 @@ inline bool WebGlSurfaceLifecycleSmoke::run(webgl::WebGlDevice& device,
         "SURFACE-LEASED-RESIZE-REJECTED");
     const auto request = reservation();
     auto quota = core::makeShared<core::CpuMemoryQuota>(request.issue.maxCpuMetadataBytes);
-    SURFACE_REQUIRE(
-        !device.prepareCommand(clearPipeline, target, request, quota), device.diagnostic());
-    auto encoder = device.createCommandEncoder({});
+    const auto prepared = device.prepareCommand(clearPipeline, target, request, quota);
+    SURFACE_REQUIRE(prepared.ok(), prepared.diagnosticId());
+    auto encoder = device.createCommandEncoder({}).takeValue();
     RenderPassDesc pass;
     pass.colorAttachments.push_back({{},
         oldImage.ref.image,
@@ -166,28 +171,29 @@ inline bool WebGlSurfaceLifecycleSmoke::run(webgl::WebGlDevice& device,
         false,
         {},
         {0, 0, 1, 1}});
-    auto render = encoder ? encoder->beginRenderPass(pass) : core::UniquePtr<RenderPassEncoder>{};
-    SURFACE_REQUIRE(render && render->end().success, "SURFACE-PREPAUSE-RECORD");
+    SURFACE_REQUIRE(encoder, "SURFACE-PREPAUSE-ENCODER");
+    auto render = encoder->beginRenderPass(pass);
+    SURFACE_REQUIRE(render && render.value()->end().ok(), "SURFACE-PREPAUSE-RECORD");
     auto commands = encoder->finish();
     SURFACE_REQUIRE(commands, "SURFACE-PREPAUSE-FINISH");
     const auto submissions = device.queue().submitCount();
     SURFACE_REQUIRE(canvas->setSurfaceAvailable(false).success
             && canvas->setSurfaceAvailable(false).success && !canvas->acquireNextFrame().success
             && !device.createSwapchain(desc) && !canvas->isFrameAcquired(oldFrame)
-            && !device.queue().submit(*commands).hasAcceptedWork()
+            && !device.queue().submit(*commands.value()).accepted()
             && device.queue().submitCount() == submissions,
         "SURFACE-CALLER-PAUSE-IMMEDIATE-AND-IDEMPOTENT");
     SURFACE_REQUIRE(canvas->setSurfaceAvailable(true).success && !canvas->isFrameAcquired(oldFrame)
-            && !device.createSwapchain(desc) && !device.queue().submit(*commands).success,
+            && !device.createSwapchain(desc) && !device.queue().submit(*commands.value()).success,
         "SURFACE-RESUME-OLD-OWNERS-STAY-STALE");
-    commands.reset();
-    render.reset();
+    std::move(commands).takeValue().reset();
+    std::move(render).takeValue().reset();
     encoder.reset();
     SURFACE_REQUIRE(!quota->liveBytes(), "SURFACE-CANCELED-COMMAND-QUOTA-RETURNED");
     target.reset();
     oldImage.texture.reset();
     canvas.reset();
-    canvas = device.createSwapchain(desc);
+    canvas = device.createSwapchain(desc).takeValue();
     SURFACE_REQUIRE(canvas, device.diagnostic());
     lifecyclePageAvailability(0);
     SURFACE_REQUIRE(!canvas->acquireNextFrame().success && !device.createSwapchain(desc),
@@ -196,7 +202,7 @@ inline bool WebGlSurfaceLifecycleSmoke::run(webgl::WebGlDevice& device,
     SURFACE_REQUIRE(
         !canvas->acquireNextFrame().success, "SURFACE-PAGE-SHOW-DOES-NOT-REVIVE-OLD-EPOCH");
     canvas.reset();
-    canvas = device.createSwapchain(desc);
+    canvas = device.createSwapchain(desc).takeValue();
     SURFACE_REQUIRE(canvas, device.diagnostic());
     lifecycleDocumentVisibility(1);
     SURFACE_REQUIRE(!canvas->acquireNextFrame().success && !device.createSwapchain(desc),
@@ -206,7 +212,7 @@ inline bool WebGlSurfaceLifecycleSmoke::run(webgl::WebGlDevice& device,
         !canvas->acquireNextFrame().success && device.queue().submitCount() == submissions,
         "SURFACE-VISIBLE-DOES-NOT-REVIVE-OR-ISSUE-EMPTY-WORK");
     canvas.reset();
-    canvas = device.createSwapchain(desc);
+    canvas = device.createSwapchain(desc).takeValue();
     SURFACE_REQUIRE(
         canvas && !canvas->resize({UINT32_MAX, 32}).success && lifecycleAuthoredExtent(64, 64),
         "SURFACE-INVALID-EXTENT-HAS-NO-NATIVE-MUTATION");
@@ -217,7 +223,7 @@ inline bool WebGlSurfaceLifecycleSmoke::run(webgl::WebGlDevice& device,
         "SURFACE-EXPLICIT-NONZERO-COLD-RESIZE");
     canvas.reset();
     desc.extent = {48, 32};
-    canvas = device.createSwapchain(desc);
+    canvas = device.createSwapchain(desc).takeValue();
     SURFACE_REQUIRE(canvas && !device.enableCanvasReuse(*canvas, {1, true, 2})
             && clear(device, *canvas, clearPipeline, desc.extent, nextFrame),
         diagnostic);
@@ -225,7 +231,7 @@ inline bool WebGlSurfaceLifecycleSmoke::run(webgl::WebGlDevice& device,
         "SURFACE-RESIZED-OLD-TEXTURE-IS-NOT-RELABELED");
     canvas.reset();
     desc.extent = {64, 64};
-    canvas = device.createSwapchain(desc);
+    canvas = device.createSwapchain(desc).takeValue();
     SURFACE_REQUIRE(canvas && !device.enableCanvasReuse(*canvas, {1, true, 2})
             && clear(device, *canvas, clearPipeline, desc.extent, nextFrame),
         diagnostic);

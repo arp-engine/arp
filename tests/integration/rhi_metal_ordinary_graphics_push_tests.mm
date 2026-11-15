@@ -56,7 +56,7 @@ public:
         desc.descriptorLayouts = {f().inputs};
         desc.descriptorSets = {{0u, f().inputs.name}};
         desc.pushConstantRanges = {{stages(depth), 0u, sizeof(valueA)}};
-        auto layout = f().device->createPipelineLayout(desc);
+        auto layout = f().device->createPipelineLayout(desc).takeValue();
         assert(layout);
         RenderPipelineDesc state;
         state.label = "SecondPushProvider";
@@ -322,7 +322,7 @@ void execute(const char* vs, const char* fs, bool depth, bool dropped, bool sele
         command.reset();
     assert(!done->isComplete() && !observed.expired() && !provider.expired());
     signalMetalRhiNativeSharedEvent(gate, 1u);
-    done->wait();
+    done->wait().requireSuccess();
     assert(observed.expired() && provider.expired());
     p.verify(selectionB);
     std::printf(
@@ -425,7 +425,7 @@ void transition(const char* vs, const char* fs, bool admitted)
     MetalRhiNativeQueueStats queue;
     auto done = command->preparedCompletionState();
     assert(command->submit(queue, done, {}, 0u, {}, 0u, f.diagnostic));
-    done->wait();
+    done->wait().requireSuccess();
     assert(observedA.expired() && observedB.expired());
     p.verify(admitted);
     std::printf(
@@ -508,7 +508,7 @@ void indirectPush(const char* vs, const char* fs, bool admitted)
     MetalRhiNativeQueueStats queue;
     auto done = command->preparedCompletionState();
     assert(command->submit(queue, done, {}, 0u, {}, 0u, f.diagnostic));
-    done->wait();
+    done->wait().requireSuccess();
     assert(done->outcome() == MetalRhiCompletionState::Outcome::Completed && observedA.expired()
         && observedB.expired());
     p.verify(admitted);

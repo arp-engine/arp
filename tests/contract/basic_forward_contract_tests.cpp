@@ -34,6 +34,11 @@ int main()
                     {64, 64}})
                 .success);
         assert(!pipeline.resize({64, 64}).success);
+        render_graph::FrameGraph graph(*device);
+        RenderPipelineGraphCompositionContext untyped;
+        untyped.sceneEnabled = true;
+        const auto rejected = pipeline.composeGraph(graph, {}, untyped, {});
+        assert(!rejected.success && rejected.diagnostics == "BASIC-FORWARD-TYPED-FRAME-REQUIRED");
         std::uint32_t id = 0;
         resource::ShaderPackageResource shader;
         assert(!pipeline.registerMesh({}, {}, {}, shader, {}, {}, id).success && id == UINT32_MAX);

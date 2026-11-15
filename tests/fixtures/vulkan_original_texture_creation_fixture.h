@@ -44,14 +44,17 @@ public:
                 assert(!owner || !owner->liveBytes());
                 owner = core::makeShared<core::CpuMemoryQuota>(bytes);
             }
-            auto device = createVulkanRhiDevice(desc);
+            auto device = createVulkanRhiDevice(desc).takeValue();
             assert(device);
-            assert(!device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, q[0]));
-            assert(!device->prepareOriginalDeviceNativeResultLoss({1u, true, 1u, 2u, bytes}, q[1]));
+            assert(device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, q[0]).ok());
+            assert(device->prepareOriginalDeviceNativeResultLoss({1u, true, 1u, 2u, bytes}, q[1])
+                    .ok());
             constexpr auto owners = OriginalResourceRegistrationContract::fixedOwnerCount
                 + 2u * OriginalResourceRegistrationContract::perResourceOwnerCount;
-            assert(!device->prepareOriginalResourceRegistration(
-                {1u, true, 0u, 1u, 1u, owners, bytes}, q[2]));
+            assert(device
+                    ->prepareOriginalResourceRegistration(
+                        {1u, true, 0u, 1u, 1u, owners, bytes}, q[2])
+                    .ok());
             const char* id = nullptr;
             TextureDesc target;
             target.extent = {8u, 8u, 1u};
@@ -61,7 +64,8 @@ public:
             target.usage =
                 TextureUsage::RenderAttachment | TextureUsage::Sampled | TextureUsage::CopySrc;
             target.initialState = ResourceState::Undefined;
-            const auto required = device->queryOriginalContentTextureAllocation(target, id, 4u);
+            const auto required =
+                device->queryOriginalContentTextureAllocation(target, 4u).takeValue();
             assert(required && !id);
             std::uint64_t texels = 0u;
             assert(!semantics::TextureUploadDestinationValidation::footprint(target, texels));
@@ -71,7 +75,7 @@ public:
             const auto gpuBaseline = device->memoryStats().allocatedBytes;
             const auto make = [&] {
                 core::CpuMemoryQuotaScope resource(q[3]);
-                return device->createOriginalContentTexture(target, budget, q[4], id);
+                return device->createOriginalContentTexture(target, budget, q[4]);
             };
             for (unsigned failure = 0u; failure < 3u; ++failure) {
                 auto small = budget;
@@ -82,8 +86,10 @@ public:
                 if (failure == 2u)
                     --small.maxContentCells;
                 core::CpuMemoryQuotaScope resource(q[3]);
-                assert(!device->createOriginalContentTexture(target, small, q[4], id));
-                expect(id,
+                const auto contentRefusal88 =
+                    device->createOriginalContentTexture(target, small, q[4]);
+                assert(!contentRefusal88);
+                expect(contentRefusal88.status().diagnosticId(),
                     failure == 0u       ? "RHI-VULKAN-CONTENT-CREATION-NATIVE-CAPACITY"
                         : failure == 1u ? "RHI-CANONICAL-CONTENT-CREATION-BYTE-CAPACITY"
                                         : "RHI-ORIGINAL-TEXTURE-RANGE-CELL-CAPACITY");
@@ -92,8 +98,11 @@ public:
             }
             for (const auto index : {0u, 1u, 2u, 3u}) {
                 core::CpuMemoryQuotaScope resource(q[3]);
-                assert(!device->createOriginalContentTexture(target, budget, q[index], id));
-                expect(id, "RHI-CANONICAL-CONTENT-CREATION-QUOTA-DOMAIN");
+                const auto contentRefusal98 =
+                    device->createOriginalContentTexture(target, budget, q[index]);
+                assert(!contentRefusal98);
+                expect(contentRefusal98.status().diagnosticId(),
+                    "RHI-CANONICAL-CONTENT-CREATION-QUOTA-DOMAIN");
             }
             for (const auto index : {2u, 3u, 4u}) {
                 CpuQuotaFactoryFixture pressure(q[index]);
@@ -101,7 +110,7 @@ public:
                 pressure.verify(peak, make);
                 assert(device->memoryStats().allocatedBytes == gpuBaseline);
             }
-            auto texture = make();
+            auto texture = make().takeValue();
             assert(texture && !id && texture->originalContentExclusive());
             assert(texture->state() == ResourceState::Undefined
                 && texture->allocation().estimatedSizeBytes == required
@@ -127,7 +136,7 @@ public:
             viewDesc.arrayLayerCount = 2u;
             viewDesc.aspect =
                 isDepthTextureFormat(format) ? TextureAspect::Depth : TextureAspect::Color;
-            auto view = device->createTextureView(*texture, viewDesc);
+            auto view = device->createTextureView(*texture, viewDesc).takeValue();
             assert(view);
             const auto payload = vulkanRhiNativePayload(*texture),
                        viewPayload = vulkanRhiNativePayload(*view);
@@ -191,14 +200,16 @@ public:
         std::array<std::shared_ptr<core::CpuMemoryQuota>, 5> q;
         for (auto& owner : q)
             owner = core::makeShared<core::CpuMemoryQuota>(bytes);
-        auto device = createVulkanRhiDevice(desc);
+        auto device = createVulkanRhiDevice(desc).takeValue();
         assert(device);
-        assert(!device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, q[0]));
-        assert(!device->prepareOriginalDeviceNativeResultLoss({1u, true, 1u, 2u, bytes}, q[1]));
+        assert(device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, q[0]).ok());
+        assert(device->prepareOriginalDeviceNativeResultLoss({1u, true, 1u, 2u, bytes}, q[1]).ok());
         constexpr auto registrationOwners = OriginalResourceRegistrationContract::fixedOwnerCount
             + 2u * OriginalResourceRegistrationContract::perResourceOwnerCount;
-        assert(!device->prepareOriginalResourceRegistration(
-            {1u, true, 0u, 1u, 1u, registrationOwners, bytes}, q[2]));
+        assert(device
+                ->prepareOriginalResourceRegistration(
+                    {1u, true, 0u, 1u, 1u, registrationOwners, bytes}, q[2])
+                .ok());
         const char* id = nullptr;
         TextureDesc textureDesc;
         textureDesc.extent = {2u, 2u, 1u};
@@ -206,27 +217,34 @@ public:
         textureDesc.format = TextureFormat::Rgba8Unorm;
         textureDesc.usage = TextureUsage::CopyDst | TextureUsage::CopySrc | TextureUsage::Sampled;
         textureDesc.initialState = ResourceState::Undefined;
-        const auto required = device->queryOriginalContentTextureAllocation(textureDesc, id);
+        const auto required =
+            device->queryOriginalContentTextureAllocation(textureDesc).takeValue();
         assert(required && !id);
         OriginalTextureContentCreationBudget budget{3u, true, 1u, 1u, 20u, 4u, bytes, 0u, required};
         const auto gpuBaseline = device->memoryStats().allocatedBytes;
         const auto make = [&]() {
             core::CpuMemoryQuotaScope scope(q[3]);
-            return device->createOriginalContentTexture(textureDesc, budget, q[4], id);
+            return device->createOriginalContentTexture(textureDesc, budget, q[4]);
         };
         {
             auto tooSmall = budget;
             --tooSmall.maxNativeAllocationBytes;
             core::CpuMemoryQuotaScope scope(q[3]);
-            assert(!device->createOriginalContentTexture(textureDesc, tooSmall, q[4], id));
-            expect(id, "RHI-VULKAN-CONTENT-CREATION-NATIVE-CAPACITY");
+            const auto contentRefusal226 =
+                device->createOriginalContentTexture(textureDesc, tooSmall, q[4]);
+            assert(!contentRefusal226);
+            expect(contentRefusal226.status().diagnosticId(),
+                "RHI-VULKAN-CONTENT-CREATION-NATIVE-CAPACITY");
             assert(!q[4]->liveBytes() && !q[3]->liveBytes()
                 && device->memoryStats().allocatedBytes == gpuBaseline);
         }
         for (const auto index : {0u, 1u, 2u, 3u}) {
             core::CpuMemoryQuotaScope scope(q[3]);
-            assert(!device->createOriginalContentTexture(textureDesc, budget, q[index], id));
-            expect(id, "RHI-CANONICAL-CONTENT-CREATION-QUOTA-DOMAIN");
+            const auto contentRefusal233 =
+                device->createOriginalContentTexture(textureDesc, budget, q[index]);
+            assert(!contentRefusal233);
+            expect(contentRefusal233.status().diagnosticId(),
+                "RHI-CANONICAL-CONTENT-CREATION-QUOTA-DOMAIN");
         }
         for (const auto index : {2u, 3u, 4u}) {
             CpuQuotaFactoryFixture pressure(q[index]);
@@ -238,7 +256,7 @@ public:
             // A live registry retains its measured bucket capacity; texture and
             // content retirement must return to that existing device baseline.
             const auto resourceBaseline = q[3]->liveBytes(), contentBaseline = q[4]->liveBytes();
-            auto texture = make();
+            auto texture = make().takeValue();
             assert(texture && !id);
             OriginalUndefinedTextureUploadPlanFixture::verifyRoot(
                 *device, std::move(texture), q[4]);
@@ -246,7 +264,7 @@ public:
                 && device->memoryStats().allocatedBytes == gpuBaseline);
         }
         {
-            auto texture = make();
+            auto texture = make().takeValue();
             assert(texture && !id && texture->originalContentExclusive());
             assert(texture->desc().initialState == ResourceState::Undefined
                 && texture->state() == ResourceState::Undefined);
@@ -264,8 +282,8 @@ public:
                 ResourceState::Undefined,
                 ResourceState::CopyDst};
             auto legacy = transitionVulkanRhiTexture(*texture, barrier);
-            assert(!legacy.success);
-            expect(legacy.diagnostics.c_str(), "RHI-TEXTURE-CONTENT-EXCLUSIVE-USE");
+            assert(!legacy.ok());
+            expect(legacy.status().diagnosticId(), "RHI-TEXTURE-CONTENT-EXCLUSIVE-USE");
             assert(texture->state() == ResourceState::Undefined && !observation->diagnostic());
             const auto payload = vulkanRhiNativePayload(*texture);
             assert(payload && payload->backendVulkanOriginalContentExclusive());
@@ -304,28 +322,32 @@ public:
                     && !resources.stats().nativeImageToBufferCopyRecordCount
                     && !resources.stats().nativeImageToImageCopyRecordCount);
             }
-            auto encoder = device->createCommandEncoder({"content-exclusive rejection"});
+            CommandEncoderDesc recording{"content-exclusive rejection"};
+            // This probe references one texture. Declare its ordinary owner
+            // budget so rejection exercises content exclusivity, not capacity.
+            recording.maxResourceOwners = 1u;
+            auto encoder = device->createCommandEncoder(recording).takeValue();
             assert(encoder);
             auto rejected = encoder->transition(*texture, barrier);
-            assert(!rejected.success);
-            expect(rejected.diagnostics.c_str(), "RHI-TEXTURE-CONTENT-EXCLUSIVE-USE");
+            assert(!rejected.ok());
+            expect(rejected.status().diagnosticId(), "RHI-TEXTURE-CONTENT-EXCLUSIVE-USE");
             encoder.reset();
             assert(texture->state() == ResourceState::Undefined);
             TextureViewDesc viewDesc;
             viewDesc.format = textureDesc.format;
             viewDesc.usage = TextureUsage::Sampled;
-            auto view = device->createTextureView(*texture, viewDesc);
+            auto view = device->createTextureView(*texture, viewDesc).takeValue();
             assert(view);
             const auto viewPayload = vulkanRhiNativePayload(*view);
             assert(viewPayload && viewPayload->backendVulkanOriginalContentExclusive());
             {
-                auto arena =
-                    device->createDescriptorArena({"exclusive descriptor refusal", 1u, 1u});
+                auto arena = device->createDescriptorArena({"exclusive descriptor refusal", 1u, 1u})
+                                 .takeValue();
                 assert(arena);
                 DescriptorLayoutDesc layout;
                 layout.name = "exclusive sampled texture";
                 layout.bindings = {{0u, DescriptorType::SampledTexture, ShaderStage::Compute}};
-                auto set = arena->allocateDescriptorSet({"exclusive set", layout});
+                auto set = arena->allocateDescriptorSet({"exclusive set", layout}).takeValue();
                 assert(set);
                 auto write = set->write({0u,
                     DescriptorType::SampledTexture,
@@ -337,8 +359,12 @@ public:
                 assert(!set->stats().writtenBindings);
                 set.reset();
                 arena->reset();
-                auto table = arena->allocateDescriptorTable(
-                    {"exclusive table", DescriptorType::SampledTexture, ShaderStage::Compute, 1u});
+                auto table = arena
+                                 ->allocateDescriptorTable({"exclusive table",
+                                     DescriptorType::SampledTexture,
+                                     ShaderStage::Compute,
+                                     1u})
+                                 .takeValue();
                 assert(table);
                 write = table->write({0u,
                     DescriptorType::SampledTexture,
@@ -360,18 +386,23 @@ public:
         {
             auto limitedDesc = desc;
             limitedDesc.memoryBudgetBytes = required - 1u;
-            auto limited = createVulkanRhiDevice(limitedDesc);
+            auto limited = createVulkanRhiDevice(limitedDesc).takeValue();
             assert(limited);
-            assert(!limited->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, q[0]));
-            assert(
-                !limited->prepareOriginalDeviceNativeResultLoss({1u, true, 1u, 2u, bytes}, q[1]));
+            assert(limited->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, q[0]).ok());
+            assert(limited->prepareOriginalDeviceNativeResultLoss({1u, true, 1u, 2u, bytes}, q[1])
+                    .ok());
             constexpr auto limitedOwners = OriginalResourceRegistrationContract::fixedOwnerCount
                 + OriginalResourceRegistrationContract::perResourceOwnerCount;
-            assert(!limited->prepareOriginalResourceRegistration(
-                {1u, true, 0u, 1u, 0u, limitedOwners, bytes}, q[2]));
+            assert(limited
+                    ->prepareOriginalResourceRegistration(
+                        {1u, true, 0u, 1u, 0u, limitedOwners, bytes}, q[2])
+                    .ok());
             core::CpuMemoryQuotaScope scope(q[3]);
-            assert(!limited->createOriginalContentTexture(textureDesc, budget, q[4], id));
-            expect(id, "RHI-VULKAN-CONTENT-CREATION-DEVICE-CAPACITY");
+            const auto contentRefusal380 =
+                limited->createOriginalContentTexture(textureDesc, budget, q[4]);
+            assert(!contentRefusal380);
+            expect(contentRefusal380.status().diagnosticId(),
+                "RHI-VULKAN-CONTENT-CREATION-DEVICE-CAPACITY");
             assert(
                 !limited->memoryStats().allocatedBytes && !q[3]->liveBytes() && !q[4]->liveBytes());
             limited.reset();

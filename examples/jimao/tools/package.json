@@ -1,0 +1,6 @@
+{
+  "name": "jimao-source-contract-tools",
+  "private": true,
+  "description": "Build/test-only declarative source inspection; never a game runtime dependency",
+  "dependencies": { "acorn": "8.19.0" }
+}

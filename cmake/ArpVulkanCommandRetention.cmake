@@ -9,10 +9,10 @@ if(TARGET arp_rhi_vulkan AND NOT APPLE AND NOT EMSCRIPTEN)
     add_test(NAME arp_rhi_vulkan_render_pass_cache_tests COMMAND arp_rhi_vulkan_render_pass_cache_tests)
     target_sources(arp_rhi_vulkan PRIVATE
         src/rhi/backends/vulkan/vulkan_original_graphics_pipeline.cpp
-        src/rhi/backends/vulkan/vulkan_original_compute_pipeline.cpp
-        src/rhi/backends/vulkan/vulkan_original_graphics_binding.cpp)
+        src/rhi/backends/vulkan/vulkan_original_compute_pipeline.cpp)
     add_executable(arp_rhi_vulkan_original_graphics_tests tests/integration/rhi_vulkan_original_graphics_tests.cpp)
     target_link_libraries(arp_rhi_vulkan_original_graphics_tests PRIVATE arp_rhi_vulkan)
+    target_link_libraries(arp_rhi_vulkan_original_graphics_tests PRIVATE arp_rhi_null)
     target_include_directories(arp_rhi_vulkan_original_graphics_tests PRIVATE .)
     target_compile_options(arp_rhi_vulkan_original_graphics_tests PRIVATE -UNDEBUG)
     target_compile_definitions(arp_rhi_vulkan_original_graphics_tests PRIVATE
@@ -49,7 +49,10 @@ if(TARGET arp_rhi_vulkan AND NOT APPLE AND NOT EMSCRIPTEN)
     set_tests_properties(arp_rhi_vulkan_original_prepared_device_native PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
     if(TARGET arp_renderer)
         add_executable(arp_cloud_original_frame_graph_tests tests/integration/rhi_vulkan_original_graphics_tests.cpp)
-        target_link_libraries(arp_cloud_original_frame_graph_tests PRIVATE arp_renderer arp_rhi_vulkan arp_scriptvm_runtime)
+        # The cloud producer fixture constructs logical components explicitly;
+        # renderer itself stays independent of all game-scene targets.
+        target_link_libraries(arp_cloud_original_frame_graph_tests PRIVATE arp_renderer arp_3d arp_rhi_vulkan arp_script_runtime)
+        target_link_libraries(arp_cloud_original_frame_graph_tests PRIVATE arp_rhi_null)
         target_include_directories(arp_cloud_original_frame_graph_tests PRIVATE .)
         target_compile_options(arp_cloud_original_frame_graph_tests PRIVATE -UNDEBUG)
         get_target_property(original_test_definitions arp_rhi_vulkan_original_graphics_tests COMPILE_DEFINITIONS)
@@ -61,7 +64,8 @@ if(TARGET arp_rhi_vulkan AND NOT APPLE AND NOT EMSCRIPTEN)
         target_compile_definitions(arp_cloud_original_frame_graph_tests PRIVATE
             ARP_CLOUD_FOREGROUND_MODULE="${cloud_foreground_module}"
             ARP_SCENE_OPAQUE_MODULE="${scene_opaque_module}"
-            ARP_SCENE_PBR_MODULE="${scene_pbr_module}")
+            ARP_SCENE_PBR_MODULE="${scene_pbr_module}"
+            ARP_SCENE_PBR_SKINNED_MODULE="${scene_pbr_skinned_module}")
         if(WIN32 AND EXISTS "C:/Program Files/RenderDoc/renderdoc_app.h")
             target_include_directories(arp_cloud_original_frame_graph_tests PRIVATE "C:/Program Files/RenderDoc")
         endif()
@@ -70,6 +74,9 @@ if(TARGET arp_rhi_vulkan AND NOT APPLE AND NOT EMSCRIPTEN)
         add_dependencies(arp_cloud_original_frame_graph_tests arp_cloud_foreground_module)
         add_dependencies(arp_cloud_original_frame_graph_tests arp_scene_opaque_module)
         add_dependencies(arp_cloud_original_frame_graph_tests arp_scene_pbr_module)
+        add_dependencies(arp_cloud_original_frame_graph_tests arp_scene_pbr_skinned_module)
+        add_test(NAME arp_scene_pbr_skinning_native COMMAND arp_cloud_original_frame_graph_tests --pbr-skinning)
+        set_tests_properties(arp_scene_pbr_skinning_native PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180 LABELS "renderer;pbr;skinning;native")
         add_test(NAME arp_scene_pbr_sampling_native COMMAND arp_cloud_original_frame_graph_tests --pbr-sampling)
         set_tests_properties(arp_scene_pbr_sampling_native PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180 LABELS "renderer;pbr;upload;native")
         foreach(camera perspective orthographic)
@@ -87,6 +94,7 @@ if(TARGET arp_rhi_vulkan AND NOT APPLE AND NOT EMSCRIPTEN)
         arp_add_mingw_static_runtime(arp_cloud_original_frame_graph_tests)
         add_test(NAME arp_cloud_original_frame_graph_contract COMMAND arp_cloud_original_frame_graph_tests --contract)
         add_test(NAME arp_cloud_original_frame_graph_null_smoke COMMAND arp_cloud_original_frame_graph_tests --null-hidden-frame)
+        set_tests_properties(arp_cloud_original_frame_graph_null_smoke PROPERTIES WORKING_DIRECTORY "${CMAKE_BINARY_DIR}")
         foreach(reference_case clear sparse thick below inside above horizon backlit occlusion orthographic)
             add_test(NAME arp_cloud_p03_reference_${reference_case}
                 COMMAND arp_cloud_original_frame_graph_tests --reference-case ${reference_case})
@@ -182,7 +190,7 @@ if(TARGET arp_rhi_vulkan AND NOT APPLE AND NOT EMSCRIPTEN)
                 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
         endforeach()
     endif()
-    target_sources(arp_rhi_vulkan PRIVATE src/rhi/backends/vulkan/vulkan_render_pass_storage.cpp)
+    target_sources(arp_rhi_vulkan PRIVATE src/rhi/backends/vulkan/vulkan_native_commands.cpp)
     add_executable(arp_rhi_vulkan_render_pass_storage_tests tests/integration/rhi_vulkan_render_pass_storage_tests.cpp)
     target_link_libraries(arp_rhi_vulkan_render_pass_storage_tests PRIVATE arp_rhi_vulkan)
     target_include_directories(arp_rhi_vulkan_render_pass_storage_tests PRIVATE .)
@@ -194,11 +202,6 @@ if(TARGET arp_rhi_vulkan AND NOT APPLE AND NOT EMSCRIPTEN)
     arp_add_mingw_static_runtime(arp_rhi_vulkan_render_pass_storage_tests)
     add_test(NAME arp_rhi_vulkan_render_pass_storage_native COMMAND arp_rhi_vulkan_render_pass_storage_tests)
     set_tests_properties(arp_rhi_vulkan_render_pass_storage_native PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
-    target_sources(arp_rhi_vulkan PRIVATE src/rhi/backends/vulkan/vulkan_retained_compute.cpp)
-    target_sources(arp_rhi_vulkan PRIVATE src/rhi/backends/vulkan/vulkan_retained_state.cpp)
-    target_sources(arp_rhi_vulkan PRIVATE src/rhi/backends/vulkan/vulkan_retained_clear.cpp)
-    target_sources(arp_rhi_vulkan PRIVATE src/rhi/backends/vulkan/vulkan_retained_bindings.cpp)
-    target_sources(arp_rhi_vulkan PRIVATE src/rhi/backends/vulkan/vulkan_retained_graphics.cpp)
     add_executable(arp_rhi_vulkan_command_retention_tests
         tests/integration/rhi_vulkan_command_retention_tests.cpp)
     target_link_libraries(arp_rhi_vulkan_command_retention_tests PRIVATE arp_rhi_vulkan)
@@ -209,10 +212,17 @@ if(TARGET arp_rhi_vulkan AND NOT APPLE AND NOT EMSCRIPTEN)
         target_include_directories(arp_rhi_vulkan_command_retention_tests PRIVATE "C:/Program Files/RenderDoc")
         target_compile_definitions(arp_rhi_vulkan_command_retention_tests PRIVATE ARP_RENDERDOC_APP_AVAILABLE=1)
     endif()
+    add_test(NAME arp_rhi_vulkan_pool_reuse_native
+        COMMAND arp_rhi_vulkan_command_retention_tests --pool-reuse)
+    set_tests_properties(arp_rhi_vulkan_pool_reuse_native PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
     add_test(NAME arp_rhi_vulkan_command_retention_contract
         COMMAND arp_rhi_vulkan_command_retention_tests --contract)
     add_test(NAME arp_rhi_vulkan_command_retention_native
         COMMAND arp_rhi_vulkan_command_retention_tests)
+    add_test(NAME arp_rhi_vulkan_buffer_stream_completion_native
+        COMMAND arp_rhi_vulkan_command_retention_tests --buffer-streams)
+    set_tests_properties(arp_rhi_vulkan_buffer_stream_completion_native PROPERTIES
+        SKIP_RETURN_CODE 77 TIMEOUT 60 LABELS "rhi;transfer;completion;native")
     add_test(NAME arp_rhi_vulkan_original_program_custody_native
         COMMAND arp_rhi_vulkan_command_retention_tests --original-program-custody)
     set_tests_properties(arp_rhi_vulkan_original_program_custody_native PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)

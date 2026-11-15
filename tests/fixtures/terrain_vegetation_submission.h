@@ -32,12 +32,13 @@ public:
         for (const auto& tile : snapshot->tiles())
             for (const auto& prototype : tile.prototypes) {
                 const auto bytes = prototype.buffer->desc().sizeBytes;
-                auto owned = core::makeShared<core::UniquePtr<rhi::GpuBuffer>>(
-                    device.createBuffer({"TerrainVegetation.ConsumptionReadback",
-                        bytes,
-                        rhi::ResourceUsage::CopyDst,
-                        rhi::MemoryUsage::GpuToCpu,
-                        rhi::ResourceState::CopyDst}));
+                auto owned = core::makeShared<core::UniquePtr<rhi::GpuBuffer>>(device
+                        .createBuffer({"TerrainVegetation.ConsumptionReadback",
+                            bytes,
+                            rhi::ResourceUsage::CopyDst,
+                            rhi::MemoryUsage::GpuToCpu,
+                            rhi::ResourceState::CopyDst})
+                        .takeValue());
                 assert(*owned);
                 outputs.emplace_back(owned, owned->get());
                 const auto input = graph.importBufferRef({snapshot, prototype.buffer.get()});
@@ -64,9 +65,9 @@ public:
                     auto pass = context.commands().beginTransferPass(
                         {"TerrainVegetation.ConsumeInstances"});
                     assert(pass);
-                    const auto copied = pass->copyBufferToBuffer(
+                    const auto copied = pass.value()->copyBufferToBuffer(
                         {graph.buffer(input).id(), graph.buffer(output).id(), 0u, 0u, bytes});
-                    assert(copied.success && pass->end().success);
+                    assert(copied.ok() && pass.value()->end().ok());
                 });
             }
     }

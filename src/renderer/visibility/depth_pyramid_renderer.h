@@ -65,7 +65,7 @@ public:
 
 private:
     RendererResult createExecutionResources(const core::pmr::String& shaderPath);
-    RendererResult createPyramidTexture();
+    RendererResult replacePyramidTexture(DepthPyramidExtent extent, std::uint32_t levels);
     void recordCopyPass(render_graph::RenderContext& context,
         rhi::GpuTexture& sourceDepth,
         std::uint32_t frameSlot);

@@ -25,14 +25,19 @@ def named_types(facts):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--directory", type=Path, required=True)
-    directory = ap.parse_args().directory
+    ap.add_argument("--skinning", action="store_true")
+    args = ap.parse_args()
+    directory = args.directory
+    skinning = args.skinning
+    module = "scene_pbr_skinned" if skinning else "scene_pbr"
     root = Path(__file__).resolve().parents[2]
-    source = (root / "shaders/renderer/scene_pbr.slang").read_text(encoding="utf-8")
+    source = (root / "shaders/renderer/scene_pbr_types.slang").read_text(encoding="utf-8")
+    implementation = (root / "shaders/renderer/scene_pbr_impl.slang").read_text(encoding="utf-8")
     assert "    float4x4 viewProjection;" in source
     assert "row_major float4x4" not in source and "column_major float4x4" not in source
-    assert "mul(SceneFrame.viewProjection, vertex.position)" in source
+    assert "mul(SceneFrame.viewProjection, vertex.position)" in implementation
     for stage in ("", "Vertex", "Fragment"):
-        prefix = directory / stage / "scene_pbr"
+        prefix = directory / stage / module
         facts = SpirvLayoutFacts(prefix.with_suffix(".spv"))
         assert not facts.push_constant_layouts()
         layouts = facts.buffer_layouts()
@@ -59,6 +64,17 @@ def main():
                 assert facts.member_decoration(material, i, 35) == offset
             assert [members[(material, i)] for i in range(4)] == ["baseColor", "emissive", "factors", "flags"]
         expected = {(0, 0), (0, 1)} if stage == "Vertex" else {(0, 0), (0, 2)} if stage == "Fragment" else {(0, 0), (0, 1), (0, 2)}
+        if skinning and stage != "Fragment":
+            expected |= {(0, 9), (0, 10)}
+            assert layouts[(0, 9)]["runtimeArrayStrideBytes"] == 32
+            assert layouts[(0, 10)]["runtimeArrayStrideBytes"] == 64
+            for type_name, field_names, offsets in (
+                    ("ScenePbrInfluences_std430", ("joints", "weights"), (0, 16)),
+                    ("ScenePbrSkinRows_std430", ("row0", "row1", "row2", "row3"), (0, 16, 32, 48))):
+                type_id = next(i for i, name in names.items() if name == type_name)
+                assert [members[(type_id, i)] for i in range(len(field_names))] == list(field_names)
+                for i, offset in enumerate(offsets):
+                    assert facts.member_decoration(type_id, i, 35) == offset
         assert set(layouts) == expected, layouts
         for suffix in (".metal", ".wgsl", ".reflection.yaml"):
             assert prefix.with_suffix(suffix).stat().st_size > 0
@@ -72,8 +88,10 @@ def main():
             **{i: ("SampledTexture", 2) for i in range(3, 8)},
             8: ("Sampler", 2),
         }
+        if skinning and stage != "Fragment":
+            expected_bindings.update({9: ("ReadOnlyStorageBuffer", 1), 10: ("ReadOnlyStorageBuffer", 1)})
         if stage == "Vertex":
-            expected_bindings = {i: expected_bindings[i] for i in (0, 1)}
+            expected_bindings = {i: expected_bindings[i] for i in ((0, 1, 9, 10) if skinning else (0, 1))}
         elif stage == "Fragment":
             expected_bindings.pop(1)
             expected_bindings[0] = ("UniformBuffer", 2)

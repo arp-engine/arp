@@ -3,12 +3,12 @@
 #include "rhi/backends/metal/metal_bindless_root.h"
 #include "rhi/backends/metal/metal_original_bindless_graphics_pass.h"
 #include "rhi/backends/metal/metal_original_command_custody.h"
-#include "rhi/frontend/bindless_graphics_execution.h"
-#include "rhi/frontend/bindless_graphics_pass_sequence.h"
-#include "rhi/frontend/bindless_root_fence_execution.h"
-#include "rhi/frontend/bindless_root_native_sequence.h"
-#include "rhi/frontend/bindless_root_readback_sequence.h"
-#include "rhi/frontend/command_buffer_readback.h"
+#include "rhi/frontend/bindless/bindless_graphics_execution.h"
+#include "rhi/frontend/bindless/bindless_graphics_pass_sequence.h"
+#include "rhi/frontend/bindless/bindless_root_fence_execution.h"
+#include "rhi/frontend/bindless/bindless_root_native_sequence.h"
+#include "rhi/frontend/bindless/bindless_root_readback_sequence.h"
+#include "rhi/frontend/command/command_buffer_readback.h"
 
 namespace arp::rhi_metal {
 class MetalRhiNativeCommandPayload;

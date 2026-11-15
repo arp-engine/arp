@@ -1,9 +1,9 @@
 #pragma once
 
 #include "cpu_quota_factory_fixture.h"
-#include "rhi/frontend/command_recording.h"
-#include "rhi/frontend/command_sources.h"
-#include "rhi/frontend/command_transfer_validation.h"
+#include "rhi/frontend/command/command_recording.h"
+#include "rhi/frontend/command/command_sources.h"
+#include "rhi/frontend/command/command_transfer_validation.h"
 #include "rhi/semantics/command_lowering.h"
 
 #include <cassert>

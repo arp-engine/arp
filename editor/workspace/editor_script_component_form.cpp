@@ -18,7 +18,7 @@ void require(bool condition, const char* diagnostic)
 } // namespace
 
 EditorScriptComponentForm::EditorScriptComponentForm(const EditorSceneDocument& document,
-    const scriptvm::ScriptComponentIdentity& identity,
+    const script::ScriptComponentIdentity& identity,
     bool enabled,
     EditorScriptArchiveBudget budget)
     : catalog_(document.scriptCatalog()), owner_(document.ownerTicket()), identity_(identity),
@@ -38,7 +38,7 @@ EditorScriptComponentForm::EditorScriptComponentForm(const EditorSceneDocument& 
 }
 
 EditorScriptComponentForm EditorScriptComponentForm::create(const EditorSceneDocument& document,
-    const scriptvm::ScriptComponentIdentity& identity,
+    const script::ScriptComponentIdentity& identity,
     bool enabled,
     EditorScriptArchiveBudget budget)
 {

@@ -11,6 +11,31 @@ endif()
 if(ARP_SPIRV_CROSS_LIBRARY)
     list(APPEND original_cloud_publication_tools "${ARP_SPIRV_CROSS_LIBRARY}")
 endif()
+# Owning skin/pose storage extends the same PBR fragment/material ABI.
+set(scene_pbr_skinned_dir "${CMAKE_CURRENT_BINARY_DIR}/shaders/scene-pbr-skinned")
+set(scene_pbr_skinned_module "${scene_pbr_skinned_dir}/scene_pbr_skinned.graphics.module.yaml")
+set(scene_pbr_skinned_payloads)
+foreach(stage_directory "" "Vertex/" "Fragment/")
+    foreach(extension slang spv metal wgsl reflection.yaml artifact-set.yaml)
+        list(APPEND scene_pbr_skinned_payloads "${scene_pbr_skinned_dir}/${stage_directory}scene_pbr_skinned.${extension}")
+    endforeach()
+endforeach()
+list(APPEND scene_pbr_skinned_payloads
+    "${scene_pbr_skinned_dir}/Vertex/scene_pbr_skinned.vertexMain.entry.yaml"
+    "${scene_pbr_skinned_dir}/Fragment/scene_pbr_skinned.fragmentMain.entry.yaml")
+add_custom_command(OUTPUT "${scene_pbr_skinned_module}"
+    BYPRODUCTS ${scene_pbr_skinned_payloads}
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/compile_shaders.py" ${ARP_SHADER_TOOL_INPUT_ARGS}
+        --module scene_pbr_skinned --graphics-module --out-dir "${scene_pbr_skinned_dir}"
+        ${original_graphics_compiler_args}
+    DEPENDS ${ARP_SHADER_TOOL_INPUT_DEPENDENCIES} shaders/renderer/scene_pbr_skinned.slang
+        shaders/renderer/scene_pbr_skinning.slang shaders/renderer/scene_pbr.slang
+        shaders/renderer/scene_pbr_types.slang shaders/renderer/scene_pbr_impl.slang
+        shaders/renderer/pbr_brdf.slang shaders/core/pbr_material.slang shaders/core/leaf_surface.slang
+        scripts/compile_shaders.py scripts/shader_bindings_codegen.py
+        ${original_cloud_publication_tools} VERBATIM)
+add_custom_target(arp_scene_pbr_skinned_module DEPENDS "${scene_pbr_skinned_module}")
+
 set(original_cloud_module_payloads)
 foreach(module_directory "" "Vertex/" "Fragment/")
     foreach(module_extension slang spv metal wgsl reflection.yaml artifact-set.yaml)
@@ -164,7 +189,8 @@ add_custom_command(OUTPUT "${scene_pbr_module}"
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/compile_shaders.py" ${ARP_SHADER_TOOL_INPUT_ARGS}
         --module scene_pbr --graphics-module --out-dir "${scene_pbr_dir}"
         ${original_graphics_compiler_args}
-    DEPENDS ${ARP_SHADER_TOOL_INPUT_DEPENDENCIES} shaders/renderer/scene_pbr.slang shaders/renderer/pbr_brdf.slang
+    DEPENDS ${ARP_SHADER_TOOL_INPUT_DEPENDENCIES} shaders/renderer/scene_pbr.slang
+        shaders/renderer/scene_pbr_types.slang shaders/renderer/scene_pbr_impl.slang shaders/renderer/pbr_brdf.slang
         shaders/core/pbr_material.slang shaders/core/leaf_surface.slang
         scripts/compile_shaders.py scripts/shader_bindings_codegen.py
         ${original_cloud_publication_tools} VERBATIM)
@@ -173,6 +199,11 @@ add_test(NAME arp_scene_pbr_shader_contract
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/scene_pbr_shader_tests.py"
         --directory "${scene_pbr_dir}")
 if(TARGET arp_shader_tests)
-    add_dependencies(arp_shader_tests arp_scene_pbr_module)
-    target_compile_definitions(arp_shader_tests PRIVATE ARP_SCENE_PBR_MODULE_DIR="${scene_pbr_dir}")
+    add_dependencies(arp_shader_tests arp_scene_pbr_module arp_scene_pbr_skinned_module)
+    target_compile_definitions(arp_shader_tests PRIVATE ARP_SCENE_PBR_MODULE_DIR="${scene_pbr_dir}"
+        ARP_SCENE_PBR_SKINNED_MODULE_DIR="${scene_pbr_skinned_dir}")
 endif()
+
+add_test(NAME arp_scene_pbr_skinning_shader_contract
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/scene_pbr_shader_tests.py"
+        --directory "${scene_pbr_skinned_dir}" --skinning)

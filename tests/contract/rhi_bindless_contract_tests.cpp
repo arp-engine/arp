@@ -1,4 +1,5 @@
 #include "../fixtures/canonical_graphics_color_contract_fixture.h"
+#include "../fixtures/capability_override_device.h"
 #include "../fixtures/completion_admission_transaction_fixture.h"
 #include "../fixtures/original_bindless_graphics_content_contract_fixture.h"
 #include "../fixtures/original_mixed_entry_flow_fixture.h"
@@ -12,17 +13,17 @@
 #include "renderer/render_graph/compiled_frame_graph.h"
 #include "renderer/render_graph/render_graph.h"
 #include "rhi/backends/null/null_backend.h"
-#include "rhi/frontend/bindless_image_and_indirect_validation.h"
-#include "rhi/frontend/bindless_indirect_packet.h"
-#include "rhi/frontend/bindless_recording_validation.h"
-#include "rhi/frontend/bindless_root_execution.h"
-#include "rhi/frontend/bindless_root_fence_execution.h"
-#include "rhi/frontend/bindless_snapshot.h"
-#include "rhi/frontend/bindless_snapshot_metadata.h"
-#include "rhi/frontend/completed_depth_read_input.h"
-#include "rhi/frontend/completed_depth_texture_source.h"
-#include "rhi/frontend/descriptor_completed_texture.h"
-#include "rhi/frontend/descriptor_resource_validation.h"
+#include "rhi/frontend/bindless/bindless_image_and_indirect_validation.h"
+#include "rhi/frontend/bindless/bindless_indirect_packet.h"
+#include "rhi/frontend/bindless/bindless_recording_validation.h"
+#include "rhi/frontend/bindless/bindless_root_execution.h"
+#include "rhi/frontend/bindless/bindless_root_fence_execution.h"
+#include "rhi/frontend/bindless/bindless_snapshot.h"
+#include "rhi/frontend/bindless/bindless_snapshot_metadata.h"
+#include "rhi/frontend/descriptor/descriptor_completed_texture.h"
+#include "rhi/frontend/descriptor/descriptor_resource_validation.h"
+#include "rhi/frontend/resource/completed_depth_read_input.h"
+#include "rhi/frontend/resource/completed_depth_texture_source.h"
 #include "rhi/gpu_bindless.h"
 #include "rhi/gpu_extensions.h"
 #include "rhi/semantics/bindless_completed_image_lowering.h"
@@ -36,6 +37,7 @@
 #include "shader/shader_pipeline_reflection_validator.h"
 #include "shader/shader_reflection_cache.h"
 
+#include <algorithm>
 #include <cassert>
 #include <cstring>
 #include <iostream>
@@ -152,79 +154,21 @@ static void verifyCompletePipelineInterface()
     using Contract = arp::rhi::semantics::BindlessPipelineInterfaceContract;
     {
         DescriptorBindingDesc lhs, rhs;
-        lhs.type = DescriptorType::StorageTexture;
-        rhs.type = DescriptorType::SampledTexture;
-        TextureSubresourceRange a{1u, 1u, 0u, 1u, TextureAspect::Color}, b = a;
-        for (const auto backend :
-            {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGPU}) {
-            const auto* id = Contract::textureAliasDiagnostic(backend, true, lhs, a, rhs, b);
-            assert(bool(id) == (backend == Backend::WebGPU));
-            if (id)
-                assert(
-                    std::string_view(id) == "RHI-WEBGPU-BINDLESS-PIPELINE-WRITABLE-TEXTURE-ALIAS");
+        TextureSubresourceRange range;
+        DescriptorBindingWrite left, right;
+        for (const auto backend : {Backend::Null, Backend::Vulkan, Backend::Metal}) {
+            assert(!Contract::textureAliasDiagnostic(backend, true, lhs, range, rhs, range));
+            assert(!Contract::bufferAliasDiagnostic(backend, left, 16u, right, 16u));
         }
-        const auto conflict = [&] {
-            return Contract::textureAliasDiagnostic(Backend::WebGPU, true, lhs, a, rhs, b);
-        };
-        assert(!Contract::textureAliasDiagnostic(Backend::WebGPU, false, lhs, a, rhs, b));
-        b.baseMipLevel = 2u;
-        assert(!conflict());
-        a.mipLevelCount = 2u;
-        assert(conflict());
-        b.baseArrayLayer = 1u;
-        assert(!conflict());
-        a.arrayLayerCount = 2u;
-        assert(conflict());
-        b.aspect = TextureAspect::Depth;
-        assert(!conflict());
-        b.aspect = a.aspect;
-        lhs.storageTextureAccess = StorageTextureAccess::ReadOnly;
-        assert(!conflict());
-        rhs.type = DescriptorType::StorageTexture;
-        assert(conflict());
-        rhs.storageTextureAccess = StorageTextureAccess::ReadOnly;
-        assert(!conflict());
-        lhs.storageTextureAccess = StorageTextureAccess::ReadWrite;
-        assert(conflict());
-        lhs.type = DescriptorType::Sampler;
-        assert(!conflict());
-        lhs.type = rhs.type = DescriptorType::SampledTexture;
-        assert(!conflict());
-        // Overflow-safe interval comparison does not wrap a large mip range.
-        lhs.type = DescriptorType::StorageTexture;
-        a.baseMipLevel = UINT32_MAX - 1u;
-        a.mipLevelCount = 2u;
-        b.baseMipLevel = UINT32_MAX;
-        assert(conflict());
+        for (const bool sameParent : {false, true})
+            assert(std::string_view(Contract::textureAliasDiagnostic(
+                       Backend::WebGPU, sameParent, lhs, range, rhs, range))
+                == "RHI-WEBGPU-BINDLESS-UNSUPPORTED");
+        assert(std::string_view(
+                   Contract::bufferAliasDiagnostic(Backend::WebGPU, left, 16u, right, 16u))
+            == "RHI-WEBGPU-BINDLESS-UNSUPPORTED");
     }
-    {
-        DescriptorBindingWrite lhs, rhs;
-        lhs.resource = rhs.resource = GpuResourceId{1u};
-        lhs.type = DescriptorType::StorageBuffer;
-        rhs.type = DescriptorType::ReadOnlyStorageBuffer;
-        for (const auto backend :
-            {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGPU}) {
-            const auto* id = Contract::bufferAliasDiagnostic(backend, lhs, 16u, rhs, 16u);
-            assert(bool(id) == (backend == Backend::WebGPU));
-            if (id)
-                assert(
-                    std::string_view(id) == "RHI-WEBGPU-BINDLESS-PIPELINE-WRITABLE-BUFFER-ALIAS");
-        }
-        rhs.resource = GpuResourceId{2u};
-        assert(!Contract::bufferAliasDiagnostic(Backend::WebGPU, lhs, 16u, rhs, 16u));
-        rhs.resource = lhs.resource;
-        lhs.type = DescriptorType::ReadOnlyStorageBuffer;
-        assert(!Contract::bufferAliasDiagnostic(Backend::WebGPU, lhs, 16u, rhs, 16u));
-        lhs.type = DescriptorType::StorageBuffer;
-        lhs.bufferBindingRange = {2u, 0u, 8u};
-        rhs.bufferBindingRange = {2u, 8u, 8u};
-        assert(!Contract::bufferAliasDiagnostic(Backend::WebGPU, lhs, 16u, rhs, 16u));
-        rhs.bufferBindingRange = {2u, 7u, 8u};
-        assert(Contract::bufferAliasDiagnostic(Backend::WebGPU, lhs, 16u, rhs, 16u));
-        rhs.type = DescriptorType::UniformBuffer;
-        assert(Contract::bufferAliasDiagnostic(Backend::WebGPU, lhs, 16u, rhs, 16u));
-    }
-    for (const auto backend : {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGPU}) {
+    for (const auto backend : {Backend::Null, Backend::Vulkan, Backend::Metal}) {
         const auto lowering = Contract::lowering(backend);
         const bool executable = backend != Backend::Null;
         assert(lowering.interfaceInspectionAvailable && lowering.executionAvailable == executable
@@ -432,25 +376,27 @@ void BindlessContractFixture::verifyOwnershipAndProducerContracts()
     }
     {
         auto device = createNullDevice();
-        auto buffer = device->createBuffer({"monotonic buffer protection",
-            16u,
-            ResourceUsage::StorageBuffer | ResourceUsage::CopyDst,
-            MemoryUsage::CpuToGpu,
-            ResourceState::ShaderRead});
+        auto buffer = device
+                          ->createBuffer({"monotonic buffer protection",
+                              16u,
+                              ResourceUsage::StorageBuffer | ResourceUsage::CopyDst,
+                              MemoryUsage::CpuToGpu,
+                              ResourceState::ShaderRead})
+                          .takeValue();
         const std::array<std::uint32_t, 4> words{};
-        assert(buffer && device->writeBuffer(*buffer, words.data(), sizeof(words)).success);
+        assert(buffer && device->writeBuffer(*buffer, words.data(), sizeof(words)).ok());
         buffer->sealHostWrites();
         buffer->sealHostWrites();
         assert(buffer->hostWritesSealed() && !buffer->gpuWritesSealed()
             && !buffer->gpuTransferWritesSealed());
-        assert(device->writeBuffer(*buffer, words.data(), sizeof(words)).diagnostics
+        assert(device->writeBuffer(*buffer, words.data(), sizeof(words)).diagnosticIdView()
             == "RHI-BUFFER-HOST-WRITES-SEALED");
         DescriptorLayoutDesc layout;
         layout.name = "host sealed shader writer";
         layout.bindings = {{3u, DescriptorType::StorageBuffer, ShaderStage::Fragment}};
-        auto arena = device->createDescriptorArena({"host sealed writer", 1u, 1u});
+        auto arena = device->createDescriptorArena({"host sealed writer", 1u, 1u}).takeValue();
         assert(arena);
-        auto set = arena->allocateDescriptorSet({"writer", layout});
+        auto set = arena->allocateDescriptorSet({"writer", layout}).takeValue();
         assert(set);
         assert(
             set->write({3u,
@@ -464,7 +410,7 @@ void BindlessContractFixture::verifyOwnershipAndProducerContracts()
         buffer->sealWrites();
         assert(buffer->hostWritesSealed() && buffer->gpuWritesSealed()
             && buffer->gpuTransferWritesSealed());
-        assert(device->writeBuffer(*buffer, words.data(), sizeof(words)).diagnostics
+        assert(device->writeBuffer(*buffer, words.data(), sizeof(words)).diagnosticIdView()
             == "RHI-BUFFER-HOST-WRITES-SEALED");
         buffer->sealHostWrites();
         assert(buffer->gpuWritesSealed() && buffer->gpuTransferWritesSealed());
@@ -473,8 +419,7 @@ void BindlessContractFixture::verifyOwnershipAndProducerContracts()
     }
     {
         using Cold = CanonicalZeroBaseIndirectColdBindingContract;
-        for (const auto backend :
-            {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGPU}) {
+        for (const auto backend : {Backend::Null, Backend::Vulkan, Backend::Metal}) {
             const auto lowering = Cold::lowering(backend);
             assert(!lowering.executable && lowering.diagnosticId);
             assert(lowering.validatorOnly == (backend == Backend::Null));
@@ -613,6 +558,33 @@ void BindlessContractFixture::verifyOwnershipAndProducerContracts()
         assert(allocations == arp::core::defaultCpuAllocator().stats().allocationCount);
     }
     {
+        // Test-owned failures exercise candidate rollback and stop order, not
+        // native authority. A failed latch must not trigger readback creation.
+        auto device = createNullDevice();
+        arp::tests::CapabilityOverrideDevice failing(*device, nullptr);
+        BindlessFaultDomainDesc desc;
+        desc.label = "FailedFaultDomain";
+        desc.maxResidentBytes = BindlessOwnedFaultDomain::minimumBytes;
+        arp::core::pmr::String diagnostic;
+        diagnostic.reserve(Status::maxDiagnosticIdBytes);
+        const auto before = device->memoryStats().allocatedBytes;
+        for (unsigned reject = 0u; reject < 2u; ++reject) {
+            failing.failObjectCreation(desc.label, reject);
+            const auto calls = failing.bufferCreateAttempts();
+            auto domain = BindlessOwnedFaultDomain::create(failing, desc, diagnostic);
+            assert(!domain && failing.bufferCreateAttempts() == calls + reject + 1u);
+            assert(diagnostic == "TEST-OBJECT-CREATE-FAILED"
+                && failing.objectCreationsAfterFailure() == 0u);
+            assert(device->memoryStats().allocatedBytes == before);
+        }
+        failing.failObjectCreation({});
+        const auto calls = failing.bufferCreateAttempts();
+        auto retry = BindlessOwnedFaultDomain::create(failing, desc, diagnostic);
+        assert(retry && failing.bufferCreateAttempts() == calls + 2u && diagnostic.empty());
+        retry.reset();
+        assert(device->memoryStats().allocatedBytes == before);
+    }
+    {
         auto device = createNullDevice();
         arp::core::pmr::String diagnostic;
         diagnostic.reserve(256u);
@@ -631,7 +603,8 @@ void BindlessContractFixture::verifyOwnershipAndProducerContracts()
             && domain->reportedResidentBytes() <= desc.maxResidentBytes);
         assert(domain->faultLatchPriorState() == ResourceState::Undefined);
         const std::uint32_t zero = 0u;
-        assert(device->writeBuffer(*domain->faultLatchBuffer(), &zero, sizeof(zero)).diagnostics
+        assert(
+            device->writeBuffer(*domain->faultLatchBuffer(), &zero, sizeof(zero)).diagnosticIdView()
             == "RHI-BUFFER-HOST-WRITES-SEALED");
         assert(domain->faultLatchBuffer()->gpuTransferWritesSealed()
             && !domain->faultLatchBuffer()->gpuWritesSealed());
@@ -926,8 +899,7 @@ static void verifyDepthSnapshotPreparationContract()
         callback.intent = {8u, true};
         assert(arp::core::StringView(callback.validate())
             == "RHI-ORIGINAL-ROOT-EXECUTION-FENCE-BUDGET-REQUIRED");
-        for (const auto backend :
-            {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGPU}) {
+        for (const auto backend : {Backend::Null, Backend::Vulkan, Backend::Metal}) {
             const auto d = semantics::OriginalBindlessExecutionLowering::lowering(backend, 8u);
             assert(
                 d.executionAvailable == (backend == Backend::Metal || backend == Backend::Vulkan));
@@ -1029,7 +1001,7 @@ static void verifyDepthSnapshotPreparationContract()
         f.artifact.snapshotMetadata.stages = ShaderStage::Fragment;
         f.reject("RHI-BINDLESS-ORIGINAL-PREPARATION-SCOPE");
     }
-    for (const auto backend : {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGPU}) {
+    for (const auto backend : {Backend::Null, Backend::Vulkan, Backend::Metal}) {
         const bool native = backend == Backend::Vulkan || backend == Backend::Metal;
         const auto prep = semantics::OriginalBindlessPreparationLowering::lowering(backend, 6u);
         assert(prep.preparationAvailable == native && !prep.executionAvailable
@@ -1188,7 +1160,7 @@ static void verifyDepthSnapshotPreparationContract()
         b.sampledTextureFilterable = true;
         f.reject("RHI-BINDLESS-ORIGINAL-EXECUTION-SCOPE");
     }
-    for (const auto backend : {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGPU}) {
+    for (const auto backend : {Backend::Null, Backend::Vulkan, Backend::Metal}) {
         const auto execution = semantics::OriginalBindlessExecutionLowering::lowering(backend, 5u);
         assert(execution.executionAvailable == (backend == Backend::WebGPU)
             && execution.completionAvailable == (backend == Backend::WebGPU));
@@ -1343,8 +1315,7 @@ static void verifySampledGraphicsPreparationContract()
                 access == StorageTextureAccess::ReadWrite ? StorageTextureAccess::WriteOnly
                                                           : StorageTextureAccess::ReadWrite,
                 1u));
-            for (const auto backend :
-                {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGPU}) {
+            for (const auto backend : {Backend::Null, Backend::Vulkan, Backend::Metal}) {
                 const auto d = Lowering::lowering(backend, format, 1u);
                 assert(d.target && !d.diagnostic && !d.grantsExecution);
                 assert(d.requiresStorageFormatSupport == (backend != Backend::Null));
@@ -1375,8 +1346,7 @@ static void verifySampledGraphicsPreparationContract()
         denied.originalPreparationContractVersion = 0u;
         denied.execution = BindlessExecution::Emulated;
         assert(!Completed::acceptsPlan(denied, scope));
-        for (const auto backend :
-            {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGPU}) {
+        for (const auto backend : {Backend::Null, Backend::Vulkan, Backend::Metal}) {
             const auto d =
                 semantics::OriginalBindlessCompletedImageLowering::lowering(backend, scope);
             const bool native = backend == Backend::Vulkan || backend == Backend::Metal;
@@ -1552,8 +1522,7 @@ static void verifySampledGraphicsPreparationContract()
         assert(!OriginalBindlessRootNativeExecutionContract::hasExecutionPlan(sampled.plan(), 3u));
         assert(!OriginalBindlessRootNativeExecutionContract::validateProfile(
             {3u, true}, plan, {12u, true, 1u, 12u, 12u, 128u, 128u, 128u, 65536u, 65536u, 65536u}));
-        for (const auto backend :
-            {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGPU}) {
+        for (const auto backend : {Backend::Null, Backend::Vulkan, Backend::Metal}) {
             const auto execution =
                 semantics::OriginalBindlessExecutionLowering::lowering(backend, 3u);
             const auto closure =
@@ -1580,8 +1549,7 @@ static void verifySampledGraphicsPreparationContract()
         assert(!OriginalBindlessRootNativeExecutionContract::validateProfile({4u, true},
             arrayPlan,
             {12u, true, 1u, 12u, 12u, 128u, 128u, 128u, 65536u, 65536u, 65536u}));
-        for (const auto backend :
-            {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGPU}) {
+        for (const auto backend : {Backend::Null, Backend::Vulkan, Backend::Metal}) {
             const auto execution =
                 semantics::OriginalBindlessExecutionLowering::lowering(backend, 4u);
             const auto closure =
@@ -1692,8 +1660,7 @@ void BindlessContractFixture::verifyReflectionAndLowering()
         const auto selected = selectBindlessVariant(
             BindlessPolicy::Required, selection.caps, selection.request, &selection.artifact, 1u);
         assert(selected.path == BindlessSelectionPath::Rejected);
-        for (const auto backend :
-            {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGPU}) {
+        for (const auto backend : {Backend::Null, Backend::Vulkan, Backend::Metal}) {
             const auto lowering = semantics::OriginalBindlessPreparationLowering::lowering(backend);
             assert(!lowering.executionAvailable);
             assert(lowering.preparationAvailable == (backend == Backend::WebGPU));
@@ -1990,8 +1957,7 @@ void BindlessContractFixture::verifyReflectionAndLowering()
             assert(
                 OriginalBindlessRootNativeExecutionContract::hasExecutionPlan(native.plan(), 7u));
             assert(OriginalBindlessRootNativeExecutionContract::lifecycleVersion(7u) == 6u);
-            for (const auto backend :
-                {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGPU}) {
+            for (const auto backend : {Backend::Null, Backend::Vulkan, Backend::Metal}) {
                 const auto lowering =
                     semantics::OriginalBindlessExecutionLowering::lowering(backend, 7u);
                 assert(lowering.executionAvailable == (backend == Backend::Metal));
@@ -2023,8 +1989,7 @@ void BindlessContractFixture::verifyReflectionAndLowering()
             domain.layout.bindings.push_back(binding);
             composed.artifact.additionalDomains.push_back(domain);
             assert(composed.plan().success);
-            for (const auto backend :
-                {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGPU}) {
+            for (const auto backend : {Backend::Null, Backend::Vulkan, Backend::Metal}) {
                 const auto d = semantics::BindlessPipelineInterfaceContract::lowering(backend);
                 assert(d.interfaceInspectionAvailable
                     && d.executionAvailable == (backend != Backend::Null));
@@ -2544,25 +2509,77 @@ void BindlessContractFixture::verifyNullPacketAndFaultContracts()
         auto snapshot = pool.prepareShared(consumer.request, consumer.artifact, diagnostic);
         assert(snapshot);
         for (const auto bytes : {16u, 28u, 36u}) {
-            auto buffer = device->createBuffer({"rejected mapping extent",
-                bytes,
-                ResourceUsage::StorageBuffer,
-                MemoryUsage::CpuToGpu,
-                ResourceState::ShaderRead});
+            auto buffer = device
+                              ->createBuffer({"rejected mapping extent",
+                                  bytes,
+                                  ResourceUsage::StorageBuffer,
+                                  MemoryUsage::CpuToGpu,
+                                  ResourceState::ShaderRead})
+                              .takeValue();
             assert(buffer
                 && snapshot->writeOrdinaryBuffer(0u, *buffer).diagnostics
                     == "RHI-BINDLESS-INDIRECT-INSTANCE-CONSUMER-RANGE");
         }
-        auto mapping = device->createBuffer({"valid mapping extent",
-            32u,
-            ResourceUsage::StorageBuffer,
-            MemoryUsage::CpuToGpu,
-            ResourceState::ShaderRead});
+        auto mapping = device
+                           ->createBuffer({"valid mapping extent",
+                               32u,
+                               ResourceUsage::StorageBuffer,
+                               MemoryUsage::CpuToGpu,
+                               ResourceState::ShaderRead})
+                           .takeValue();
         assert(mapping && snapshot->writeOrdinaryBuffer(0u, *mapping).success);
         constexpr std::uint64_t payloadBytes = sizeof(DrawIndexedIndirectCommand)
             + sizeof(IndirectInstanceBase) + sizeof(ZeroBaseIndirectProducerParams);
         consumer.artifact.indirectInstanceConsumer.recordIndex = 0u;
         ZeroBaseIndirectProducerParams parameters{5u, 7u, 0u, 1u};
+        {
+            // Refuse actual Null factories/writes through the existing proxy.
+            // A refusal must release the unpublished prefix and both pool leases.
+            arp::tests::CapabilityOverrideDevice failing(*device, nullptr);
+            BindlessIndirectPacketPool recovery(failing, {1u, payloadBytes, payloadBytes});
+            const auto before = device->memoryStats().allocatedBytes;
+            using Storage = BindlessIndirectPacketStorageContract;
+            for (std::size_t i = 0u; i < Storage::roles.size(); ++i) {
+                const auto spec = Storage::descriptor(Storage::roles[i]);
+                failing.failObjectCreation(spec.label);
+                const auto attempts = failing.bufferCreateAttempts();
+                const auto writes = failing.bufferWriteAttempts();
+                auto refused = recovery.prepareShared(
+                    consumer.request, consumer.artifact, parameters, diagnostic);
+                assert(!refused
+                    && diagnostic == "RHI-BINDLESS-INDIRECT-PACKET-RESOURCE-CREATION-FAILED");
+                assert(failing.bufferCreateAttempts() == attempts + i + 1u
+                    && failing.objectCreationsAfterFailure() == 0u
+                    && failing.bufferWriteAttempts() == writes);
+                assert(!recovery.livePackets() && !recovery.chargedBytes()
+                    && device->memoryStats().allocatedBytes == before);
+                failing.failObjectCreation({});
+                auto retry = recovery.prepareShared(
+                    consumer.request, consumer.artifact, parameters, diagnostic);
+                assert(retry && diagnostic.empty() && retry->validate().success);
+                retry.reset();
+                assert(!recovery.livePackets() && !recovery.chargedBytes()
+                    && device->memoryStats().allocatedBytes == before);
+            }
+            for (std::size_t i = 0u; i < Storage::roles.size(); ++i) {
+                failing.failBufferWrites(Storage::descriptor(Storage::roles[i]).label);
+                const auto writes = failing.bufferWriteAttempts();
+                auto refused = recovery.prepareShared(
+                    consumer.request, consumer.artifact, parameters, diagnostic);
+                assert(
+                    !refused && diagnostic == "RHI-BINDLESS-INDIRECT-PACKET-INITIALIZATION-FAILED");
+                assert(failing.bufferWriteAttempts() == writes + i + 1u);
+                assert(!recovery.livePackets() && !recovery.chargedBytes()
+                    && device->memoryStats().allocatedBytes == before);
+                failing.failBufferWrites({});
+                auto retry = recovery.prepareShared(
+                    consumer.request, consumer.artifact, parameters, diagnostic);
+                assert(retry && diagnostic.empty() && retry->validate().success);
+                retry.reset();
+                assert(!recovery.livePackets() && !recovery.chargedBytes()
+                    && device->memoryStats().allocatedBytes == before);
+            }
+        }
         BindlessIndirectPacketPool packets(*device, {1u, payloadBytes, payloadBytes});
         auto packet =
             packets.prepareShared(consumer.request, consumer.artifact, parameters, diagnostic);
@@ -2607,8 +2624,7 @@ void BindlessContractFixture::verifyNullPacketAndFaultContracts()
                 == std::string_view("RHI-BINDLESS-INDIRECT-PACKET-PARAMETERS"));
             for (auto byte : encoded)
                 assert(!byte);
-            for (const auto backend :
-                {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGPU}) {
+            for (const auto backend : {Backend::Null, Backend::Vulkan, Backend::Metal}) {
                 const auto decision = Storage::coldLowering(backend);
                 assert(!decision.consumerIssued
                     && decision.validatorOnly == (backend == Backend::Null)
@@ -2671,7 +2687,7 @@ void BindlessContractFixture::verifyNullPacketAndFaultContracts()
                     UINT64_MAX,
                     "RHI-BINDLESS-INDIRECT-PACKET-STORAGE-ACCOUNTING");
                 allocation.estimatedSizeBytes = savedBytes;
-                auto unsealed = device->createBuffer(saved);
+                auto unsealed = device->createBuffer(saved).takeValue();
                 assert(unsealed);
                 auto changed = buffers;
                 changed[role] = unsealed.get();
@@ -2758,24 +2774,26 @@ void BindlessContractFixture::verifyNullPacketAndFaultContracts()
             {packet->physicalArgs(), packet->instanceMappings(), packet->producerParameters()}) {
             assert(output->hostWritesSealed() && output->gpuWritesSealed()
                 && output->gpuTransferWritesSealed());
-            assert(device->writeBuffer(*output, &zero, sizeof(zero)).diagnostics
+            assert(device->writeBuffer(*output, &zero, sizeof(zero)).diagnosticIdView()
                 == "RHI-BUFFER-HOST-WRITES-SEALED");
             BufferCopyDesc copy;
             copy.sourceBuffer = mapping->id();
             copy.destinationBuffer = output->id();
             copy.sizeBytes = sizeof(zero);
-            auto encoder = device->createCommandEncoder({});
+            auto encoder = device->createCommandEncoder({}).takeValue();
             auto transfer = encoder->beginTransferPass({});
-            assert(
-                transfer->copyBufferToBuffer(copy).diagnostics == "RHI-BUFFER-GPU-WRITES-SEALED");
+            assert(transfer.value()->copyBufferToBuffer(copy).status().diagnosticIdView()
+                == "RHI-BUFFER-GPU-WRITES-SEALED");
         }
-        auto writableArena = device->createDescriptorArena({"packet write rejection", 1u, 1u});
+        auto writableArena =
+            device->createDescriptorArena({"packet write rejection", 1u, 1u}).takeValue();
         DescriptorLayoutDesc writableLayout;
         writableLayout.name = "packet write rejection";
         writableLayout.bindings.push_back(
             {0u, DescriptorType::StorageBuffer, ShaderStage::Compute, 1u});
         auto writableSet =
-            writableArena->allocateDescriptorSet({"packet write rejection", writableLayout});
+            writableArena->allocateDescriptorSet({"packet write rejection", writableLayout})
+                .takeValue();
         assert(writableSet);
         DescriptorBindingWrite write;
         write.binding = 0u;
@@ -2797,18 +2815,20 @@ void BindlessContractFixture::verifyNullPacketAndFaultContracts()
             packet->validateConsumer(*readonlySnapshot, packet->consumerPlan(), snapshotGeneration)
                 .diagnostics
             == "RHI-BINDLESS-SNAPSHOT-NOT-SEALED");
-        auto sampled = device->createTexture({"packet consumer sampled",
-            {2u, 2u, 1u},
-            TextureFormat::Rgba8Unorm,
-            TextureUsage::Sampled,
-            MemoryUsage::GpuOnly,
-            ResourceState::ShaderRead});
+        auto sampled = device
+                           ->createTexture({"packet consumer sampled",
+                               {2u, 2u, 1u},
+                               TextureFormat::Rgba8Unorm,
+                               TextureUsage::Sampled,
+                               MemoryUsage::GpuOnly,
+                               ResourceState::ShaderRead})
+                           .takeValue();
         assert(sampled);
         TextureViewDesc sampledViewDesc;
         sampledViewDesc.label = "packet consumer sampled";
         sampledViewDesc.format = TextureFormat::Rgba8Unorm;
         sampledViewDesc.usage = TextureUsage::Sampled;
-        auto sampledView = device->createTextureView(*sampled, sampledViewDesc);
+        auto sampledView = device->createTextureView(*sampled, sampledViewDesc).takeValue();
         assert(sampled && sampledView);
         const auto complete = [&](BindlessSnapshot& target) {
             for (std::uint32_t index = 0u; index < 2u; ++index)
@@ -2823,11 +2843,13 @@ void BindlessContractFixture::verifyNullPacketAndFaultContracts()
             packet->validateConsumer(*readonlySnapshot, packet->consumerPlan(), snapshotGeneration)
                 .success);
         BindlessSnapshotPool wrongPool(*device, consumer.request.budget);
-        auto unrelatedMapping = device->createBuffer({"same-sized unrelated mapping",
-            sizeof(IndirectInstanceBase),
-            ResourceUsage::StorageBuffer,
-            MemoryUsage::CpuToGpu,
-            ResourceState::ShaderRead});
+        auto unrelatedMapping = device
+                                    ->createBuffer({"same-sized unrelated mapping",
+                                        sizeof(IndirectInstanceBase),
+                                        ResourceUsage::StorageBuffer,
+                                        MemoryUsage::CpuToGpu,
+                                        ResourceState::ShaderRead})
+                                    .takeValue();
         assert(unrelatedMapping);
         auto wrongMapping =
             wrongPool.prepareShared(consumer.request, consumer.artifact, diagnostic);
@@ -2923,11 +2945,13 @@ void BindlessContractFixture::verifyNullPacketAndFaultContracts()
                 .validateForRecord(*packet, *readonlySnapshot, changedPlan, snapshotGeneration, 17u)
                 .diagnostics
             == "RHI-BINDLESS-INDIRECT-PACKET-PLAN-MISMATCH");
-        auto source = device->createBuffer({"packet logical args",
-            40u,
-            ResourceUsage::StorageBuffer,
-            MemoryUsage::GpuOnly,
-            ResourceState::ShaderRead});
+        auto source = device
+                          ->createBuffer({"packet logical args",
+                              40u,
+                              ResourceUsage::StorageBuffer,
+                              MemoryUsage::GpuOnly,
+                              ResourceState::ShaderRead})
+                          .takeValue();
         assert(source);
         auto producerAccess = packet->producerAccesses(*source);
         const auto declarations = [&] {
@@ -2969,20 +2993,24 @@ void BindlessContractFixture::verifyNullPacketAndFaultContracts()
         assert(packet->validateProducerAccess(*source, BindlessAccessArray(nullptr, 1u)).diagnostics
             == "RHI-BINDLESS-ACCESS-SET-INVALID");
         for (const auto bytes : {36u, 41u}) {
-            auto invalidSource = device->createBuffer({"packet source range",
-                bytes,
-                ResourceUsage::StorageBuffer,
-                MemoryUsage::GpuOnly,
-                ResourceState::ShaderRead});
+            auto invalidSource = device
+                                     ->createBuffer({"packet source range",
+                                         bytes,
+                                         ResourceUsage::StorageBuffer,
+                                         MemoryUsage::GpuOnly,
+                                         ResourceState::ShaderRead})
+                                     .takeValue();
             assert(invalidSource
                 && packet->validateProducerAccess(*invalidSource, declarations()).diagnostics
                     == "RHI-BINDLESS-INDIRECT-PRODUCER-SOURCE-INVALID");
         }
-        auto invalidSource = device->createBuffer({"packet source usage",
-            40u,
-            ResourceUsage::VertexBuffer,
-            MemoryUsage::GpuOnly,
-            ResourceState::ShaderRead});
+        auto invalidSource = device
+                                 ->createBuffer({"packet source usage",
+                                     40u,
+                                     ResourceUsage::VertexBuffer,
+                                     MemoryUsage::GpuOnly,
+                                     ResourceState::ShaderRead})
+                                 .takeValue();
         assert(invalidSource
             && packet->validateProducerAccess(*invalidSource, declarations()).diagnostics
                 == "RHI-BINDLESS-INDIRECT-PRODUCER-SOURCE-INVALID");
@@ -3018,9 +3046,10 @@ void BindlessContractFixture::verifyNullPacketAndFaultContracts()
         readonlyLayout.name = "packet readonly mapping";
         readonlyLayout.bindings.push_back(
             {0u, DescriptorType::ReadOnlyStorageBuffer, ShaderStage::Vertex, 1u});
-        auto readonlyArena = device->createDescriptorArena({readonlyLayout.name, 1u, 1u});
+        auto readonlyArena =
+            device->createDescriptorArena({readonlyLayout.name, 1u, 1u}).takeValue();
         auto readonlySet =
-            readonlyArena->allocateDescriptorSet({readonlyLayout.name, readonlyLayout});
+            readonlyArena->allocateDescriptorSet({readonlyLayout.name, readonlyLayout}).takeValue();
         write.resource = packet->instanceMappings()->id();
         write.type = DescriptorType::ReadOnlyStorageBuffer;
         assert(readonlySet && readonlySet->write(write).success
@@ -3115,12 +3144,15 @@ void BindlessContractFixture::verifyNullPacketAndFaultContracts()
                 consumer.request, consumer.artifact, parameters, diagnostic);
         }
         assert(survivor && survivor->validate().success);
-        auto temporaryTexture = temporaryDevice->createTexture({"epoch consumer sampled",
-            {2u, 2u, 1u},
-            TextureFormat::Rgba8Unorm,
-            TextureUsage::Sampled});
+        auto temporaryTexture = temporaryDevice
+                                    ->createTexture({"epoch consumer sampled",
+                                        {2u, 2u, 1u},
+                                        TextureFormat::Rgba8Unorm,
+                                        TextureUsage::Sampled})
+                                    .takeValue();
         assert(temporaryTexture);
-        auto temporaryView = temporaryDevice->createTextureView(*temporaryTexture, sampledViewDesc);
+        auto temporaryView =
+            temporaryDevice->createTextureView(*temporaryTexture, sampledViewDesc).takeValue();
         assert(temporaryView);
         std::shared_ptr<BindlessSnapshot> epochSnapshot;
         {
@@ -3229,12 +3261,16 @@ void BindlessContractFixture::verifyNullPacketAndFaultContracts()
             }
             assert(rejected);
         }
-        auto texture = device->createTexture(
-            {"guarded-sampled", {2, 2, 1}, TextureFormat::Rgba8Unorm, TextureUsage::Sampled});
+        auto texture = device
+                           ->createTexture({"guarded-sampled",
+                               {2, 2, 1},
+                               TextureFormat::Rgba8Unorm,
+                               TextureUsage::Sampled})
+                           .takeValue();
         TextureViewDesc viewDesc;
         viewDesc.format = TextureFormat::Rgba8Unorm;
         viewDesc.usage = TextureUsage::Sampled;
-        auto view = device->createTextureView(*texture, viewDesc);
+        auto view = device->createTextureView(*texture, viewDesc).takeValue();
         assert(view);
         const OriginalCompletedTextureDescriptorRequest depthPublication{
             3u, true, 1u, 1u, OriginalCompletedDepthTextureSource::completeRetainedOwnerCount};
@@ -3275,21 +3311,23 @@ void BindlessContractFixture::verifyNullPacketAndFaultContracts()
         const std::uint32_t zeroFault = 0;
         assert(
             device->writeBuffer(*guardedSnapshot->faultLatchBuffer(), &zeroFault, sizeof(zeroFault))
-                .diagnostics
+                .diagnosticIdView()
             == "RHI-BUFFER-HOST-WRITES-SEALED");
-        auto faultCopySource = device->createBuffer({"fault-copy-source",
-            sizeof(zeroFault),
-            ResourceUsage::CopySrc,
-            MemoryUsage::CpuToGpu,
-            ResourceState::CopySrc});
+        auto faultCopySource = device
+                                   ->createBuffer({"fault-copy-source",
+                                       sizeof(zeroFault),
+                                       ResourceUsage::CopySrc,
+                                       MemoryUsage::CpuToGpu,
+                                       ResourceState::CopySrc})
+                                   .takeValue();
         assert(faultCopySource);
-        auto faultCopyEncoder = device->createCommandEncoder({});
+        auto faultCopyEncoder = device->createCommandEncoder({}).takeValue();
         auto faultCopyPass = faultCopyEncoder->beginTransferPass({});
         BufferCopyDesc faultCopy;
         faultCopy.sourceBuffer = faultCopySource->id();
         faultCopy.destinationBuffer = guardedSnapshot->faultLatchBuffer()->id();
         faultCopy.sizeBytes = sizeof(zeroFault);
-        assert(faultCopyPass->copyBufferToBuffer(faultCopy).diagnostics
+        assert(faultCopyPass.value()->copyBufferToBuffer(faultCopy).status().diagnosticIdView()
             == "RHI-BUFFER-GPU-WRITES-SEALED");
         {
             arp::render_graph::FrameGraph graph(*device);
@@ -3382,6 +3420,55 @@ void BindlessContractFixture::verifyNullSnapshotContracts()
     f.request.deviceIdentity = extension->capabilities().deviceIdentity;
     f.useBuffer();
     arp::core::pmr::String diagnostic{&arp::core::defaultCpuMemoryResource()};
+    {
+        auto guarded = f;
+        guarded.artifact.activePrefixContractVersion = 2u;
+        guarded.artifact.tables.front().metadataWordOffset = 4u;
+        guarded.artifact.snapshotMetadata = {1u, 13u, 10u, ShaderStage::Fragment};
+        guarded.artifact.faultLatch = {1u, 14u, ShaderStage::Fragment};
+        guarded.artifact.physicalLayout.bindings.push_back(
+            {13u, DescriptorType::ReadOnlyStorageBuffer, ShaderStage::Fragment, 1u});
+        guarded.artifact.physicalLayout.bindings.push_back(
+            {14u, DescriptorType::StorageBuffer, ShaderStage::Fragment, 1u});
+        arp::tests::CapabilityOverrideDevice failing(*device, nullptr);
+        failing.observeDescriptorWrites();
+        BindlessSnapshotPool recovery(failing, guarded.request.budget);
+        const auto before = device->memoryStats().allocatedBytes;
+        const auto retry = [&] {
+            auto candidate = recovery.prepare(guarded.request, guarded.artifact, diagnostic);
+            assert(candidate && diagnostic.empty() && recovery.liveSnapshots() == 1u);
+            candidate.reset();
+            assert(!recovery.liveSnapshots() && !recovery.chargedBytes()
+                && device->memoryStats().allocatedBytes == before);
+        };
+        constexpr std::array labels{std::string_view("BindlessSnapshotMetadata"),
+            std::string_view("BindlessFaultLatch"),
+            std::string_view("bindless-contract-fixture")};
+        constexpr std::array ids{std::string_view("RHI-BINDLESS-METADATA-CREATION-FAILED"),
+            std::string_view("RHI-BINDLESS-FAULT-LATCH-CREATION-FAILED"),
+            std::string_view("RHI-BINDLESS-ARENA-CREATION-FAILED")};
+        for (std::size_t i = 0u; i < labels.size(); ++i) {
+            failing.failObjectCreation(labels[i]);
+            const auto allocations = failing.descriptorSetAllocationAttempts();
+            const auto buffers = failing.bufferCreateAttempts();
+            auto refused = recovery.prepare(guarded.request, guarded.artifact, diagnostic);
+            assert(!refused && diagnostic == ids[i] && failing.objectCreationsAfterFailure() == 0u);
+            assert(failing.bufferCreateAttempts() == buffers + std::min(i + 1u, std::size_t{2u})
+                && failing.descriptorSetAllocationAttempts() == allocations);
+            assert(!recovery.liveSnapshots() && !recovery.chargedBytes()
+                && device->memoryStats().allocatedBytes == before);
+            failing.failObjectCreation({});
+            retry();
+        }
+        failing.failDescriptorSetAllocation(0u);
+        auto refused = recovery.prepare(guarded.request, guarded.artifact, diagnostic);
+        assert(!refused && diagnostic == "RHI-BINDLESS-SET-CREATION-FAILED"
+            && failing.descriptorSetAllocationAttempts() == 1u);
+        assert(!recovery.liveSnapshots() && !recovery.chargedBytes()
+            && device->memoryStats().allocatedBytes == before);
+        failing.failDescriptorSetAllocation();
+        retry();
+    }
     BindlessSnapshotPool pool(*device, f.request.budget);
     auto snapshot = pool.prepare(f.request, f.artifact, diagnostic);
     assert(snapshot && diagnostic.empty());
@@ -3393,40 +3480,50 @@ void BindlessContractFixture::verifyNullSnapshotContracts()
     candidate.reset();
     assert(pool.liveSnapshots() == 1 && pool.chargedBytes() == 128);
     assert(!snapshot->seal(*device).success && !snapshot->descriptorSet());
-    auto bufferA = device->createBuffer({"bindless-a",
-        16,
-        ResourceUsage::StorageBuffer,
-        MemoryUsage::GpuOnly,
-        ResourceState::ShaderRead});
-    auto bufferB = device->createBuffer({"bindless-b",
-        16,
-        ResourceUsage::StorageBuffer,
-        MemoryUsage::GpuOnly,
-        ResourceState::ShaderRead});
+    auto bufferA = device
+                       ->createBuffer({"bindless-a",
+                           16,
+                           ResourceUsage::StorageBuffer,
+                           MemoryUsage::GpuOnly,
+                           ResourceState::ShaderRead})
+                       .takeValue();
+    auto bufferB = device
+                       ->createBuffer({"bindless-b",
+                           16,
+                           ResourceUsage::StorageBuffer,
+                           MemoryUsage::GpuOnly,
+                           ResourceState::ShaderRead})
+                       .takeValue();
     assert(bufferA && bufferB);
     auto h0 = snapshot->handle(1, 0);
     auto h1 = snapshot->handle(1, 1);
-    auto badSize = device->createBuffer({"partial-element",
-        15,
-        ResourceUsage::StorageBuffer,
-        MemoryUsage::GpuOnly,
-        ResourceState::ShaderRead});
-    auto badUsage = device->createBuffer({"wrong-buffer-usage",
-        16,
-        ResourceUsage::VertexBuffer,
-        MemoryUsage::GpuOnly,
-        ResourceState::ShaderRead});
+    auto badSize = device
+                       ->createBuffer({"partial-element",
+                           15,
+                           ResourceUsage::StorageBuffer,
+                           MemoryUsage::GpuOnly,
+                           ResourceState::ShaderRead})
+                       .takeValue();
+    auto badUsage = device
+                        ->createBuffer({"wrong-buffer-usage",
+                            16,
+                            ResourceUsage::VertexBuffer,
+                            MemoryUsage::GpuOnly,
+                            ResourceState::ShaderRead})
+                        .takeValue();
     assert(badSize && badUsage);
     assert(!snapshot->writeBuffer(h0, *badSize).success);
     assert(!snapshot->writeBuffer(h0, *badUsage).success);
     assert(snapshot->bufferElementCount(h0) == 0u);
     assert(h0.generation && !snapshot->handle(1, 2).generation);
     auto foreignDevice = createNullDevice();
-    auto foreignBuffer = foreignDevice->createBuffer({"foreign",
-        16,
-        ResourceUsage::StorageBuffer,
-        MemoryUsage::GpuOnly,
-        ResourceState::ShaderRead});
+    auto foreignBuffer = foreignDevice
+                             ->createBuffer({"foreign",
+                                 16,
+                                 ResourceUsage::StorageBuffer,
+                                 MemoryUsage::GpuOnly,
+                                 ResourceState::ShaderRead})
+                             .takeValue();
     assert(foreignBuffer && !snapshot->writeBuffer(h0, *foreignBuffer).success);
     DescriptorBindingWrite w;
     w.type = DescriptorType::ReadOnlyStorageBuffer;
@@ -3461,6 +3558,47 @@ void BindlessContractFixture::verifyNullSnapshotContracts()
     auto wrongPlan = snapshot->plan();
     ++wrongPlan.shaderPackageIdentity;
     assert(!snapshot->validateForRecord(wrongPlan, snapshot->generation(), access, 2).success);
+
+    class CountedAccesses final : public BindlessAccessDeclarations {
+    public:
+        explicit CountedAccesses(const BindlessResourceAccess* values) : values_(values) {}
+
+        bool valid() const noexcept override { return true; }
+
+        std::size_t size() const noexcept override { return 2u; }
+
+        bool read(std::size_t index, BindlessResourceAccess& value) const override
+        {
+            ++reads;
+            if (index >= 2u)
+                return false;
+            value = values_[index];
+            return true;
+        }
+
+        mutable std::size_t reads = 0u;
+
+    private:
+        const BindlessResourceAccess* values_;
+    } counted(access);
+
+    assert(snapshot
+            ->validateForRecord(
+                snapshot->plan(), snapshot->generation(), counted, ShaderStage::Fragment)
+            .success);
+    const auto singleTraversalReads = counted.reads;
+    counted.reads = 0u;
+    const DescriptorSet* recordedDescriptor = nullptr;
+    assert(snapshot
+            ->descriptorForRecord(snapshot->plan(),
+                snapshot->plan(),
+                snapshot->generation(),
+                counted,
+                ShaderStage::Fragment,
+                recordedDescriptor)
+            .success);
+    assert(
+        recordedDescriptor == snapshot->descriptorSet() && counted.reads == singleTraversalReads);
     using PlanMutation = void (*)(BindlessLoweringPlan&);
     for (const PlanMutation mutate : {PlanMutation{[](BindlessLoweringPlan& p) {
                                           p.success = false;
@@ -3507,6 +3645,26 @@ void BindlessContractFixture::verifyNullSnapshotContracts()
         auto changed = snapshot->plan();
         mutate(changed);
         assert(!bindlessPlansMatch(snapshot->plan(), changed));
+        // Matching identity alone must never authorize a different plan.
+        recordedDescriptor = snapshot->descriptorSet();
+        assert(!snapshot
+                ->descriptorForRecord(snapshot->plan(),
+                    changed,
+                    snapshot->generation(),
+                    counted,
+                    ShaderStage::Fragment,
+                    recordedDescriptor)
+                .success);
+        assert(!recordedDescriptor);
+        assert(!snapshot
+                ->descriptorForRecord(changed,
+                    snapshot->plan(),
+                    snapshot->generation(),
+                    counted,
+                    ShaderStage::Fragment,
+                    recordedDescriptor)
+                .success);
+        assert(!recordedDescriptor);
         assert(snapshot->validateForRecord(changed, snapshot->generation(), access, 2).diagnostics
             == "RHI-BINDLESS-RECORD-PLAN-MISMATCH");
     }
@@ -3524,6 +3682,15 @@ void BindlessContractFixture::verifyNullSnapshotContracts()
     assert(!snapshot->write(h1, w).success);
     assert(!snapshot->writeOrdinary(w).success);
     bufferB.reset();
+    assert(!snapshot
+               ->descriptorForRecord(snapshot->plan(),
+                   snapshot->plan(),
+                   snapshot->generation(),
+                   counted,
+                   ShaderStage::Fragment,
+                   recordedDescriptor)
+               .success
+        && !recordedDescriptor);
     assert(!snapshot->validate().success && !snapshot->descriptorSet());
     // A caller cannot fabricate Native support and turn the validator factory
     // into an unproven execution path.
@@ -3608,21 +3775,27 @@ void BindlessContractFixture::verifyNullSnapshotContracts()
         BindlessSnapshotPool uniformPool(*device, uniform.request.budget);
         auto uniforms = uniformPool.prepare(uniform.request, uniform.artifact, diagnostic);
         assert(uniforms);
-        auto oversized = device->createBuffer({"uniform-over-device-limit",
-            65552u,
-            ResourceUsage::UniformBuffer,
-            MemoryUsage::GpuOnly,
-            ResourceState::ShaderRead});
-        auto undersized = device->createBuffer({"uniform-under-shader-minimum",
-            4u,
-            ResourceUsage::UniformBuffer,
-            MemoryUsage::GpuOnly,
-            ResourceState::ShaderRead});
-        auto valid = device->createBuffer({"uniform-valid-range",
-            16u,
-            ResourceUsage::UniformBuffer,
-            MemoryUsage::GpuOnly,
-            ResourceState::ShaderRead});
+        auto oversized = device
+                             ->createBuffer({"uniform-over-device-limit",
+                                 65552u,
+                                 ResourceUsage::UniformBuffer,
+                                 MemoryUsage::GpuOnly,
+                                 ResourceState::ShaderRead})
+                             .takeValue();
+        auto undersized = device
+                              ->createBuffer({"uniform-under-shader-minimum",
+                                  4u,
+                                  ResourceUsage::UniformBuffer,
+                                  MemoryUsage::GpuOnly,
+                                  ResourceState::ShaderRead})
+                              .takeValue();
+        auto valid = device
+                         ->createBuffer({"uniform-valid-range",
+                             16u,
+                             ResourceUsage::UniformBuffer,
+                             MemoryUsage::GpuOnly,
+                             ResourceState::ShaderRead})
+                         .takeValue();
         assert(oversized && undersized && valid);
         const auto first = uniforms->handle(1, 0);
         assert(!uniforms->writeBuffer(first, *oversized).success);
@@ -3638,16 +3811,20 @@ void BindlessContractFixture::verifyNullSnapshotContracts()
     static_assert(!arp::core::containsUnsignedRange<std::uint64_t>(0, 10, 1, 0));
 
     {
-        auto indirect = device->createBuffer({"bindless-indirect-args",
-            64u,
-            ResourceUsage::StorageBuffer | ResourceUsage::IndirectBuffer,
-            MemoryUsage::GpuOnly,
-            ResourceState::Undefined});
-        auto nonIndirect = device->createBuffer({"bindless-non-indirect",
-            64u,
-            ResourceUsage::StorageBuffer,
-            MemoryUsage::GpuOnly,
-            ResourceState::Undefined});
+        auto indirect = device
+                            ->createBuffer({"bindless-indirect-args",
+                                64u,
+                                ResourceUsage::StorageBuffer | ResourceUsage::IndirectBuffer,
+                                MemoryUsage::GpuOnly,
+                                ResourceState::Undefined})
+                            .takeValue();
+        auto nonIndirect = device
+                               ->createBuffer({"bindless-non-indirect",
+                                   64u,
+                                   ResourceUsage::StorageBuffer,
+                                   MemoryUsage::GpuOnly,
+                                   ResourceState::Undefined})
+                               .takeValue();
         assert(indirect && nonIndirect);
         BindlessResourceAccess declaration;
         declaration.resource = indirect->id();
@@ -3820,14 +3997,14 @@ void BindlessContractFixture::verifyNullSnapshotContracts()
         desc.format = TextureFormat::R32Float;
         desc.usage = TextureUsage::Storage;
         desc.mipLevelCount = 2;
-        auto texture = device->createTexture(desc);
+        auto texture = device->createTexture(desc).takeValue();
         assert(texture);
         TextureViewDesc viewDesc;
         viewDesc.label = "bindless-mip1";
         viewDesc.format = desc.format;
         viewDesc.usage = TextureUsage::Storage;
         viewDesc.baseMipLevel = 1;
-        auto view = device->createTextureView(*texture, viewDesc);
+        auto view = device->createTextureView(*texture, viewDesc).takeValue();
         assert(view);
         auto handle = textureSnapshot->handle(1, 0);
         assert(!textureSnapshot->writeTexture(handle, *view, ResourceState::ShaderRead).success);
@@ -3861,10 +4038,10 @@ void BindlessContractFixture::verifyNullSnapshotContracts()
             texturePool.prepare(textures.request, textures.artifact, diagnostic);
         assert(wrongFormatSnapshot);
         desc.format = TextureFormat::Rgba8Unorm;
-        auto wrongTexture = device->createTexture(desc);
+        auto wrongTexture = device->createTexture(desc).takeValue();
         assert(wrongTexture);
         viewDesc.format = desc.format;
-        auto wrongView = device->createTextureView(*wrongTexture, viewDesc);
+        auto wrongView = device->createTextureView(*wrongTexture, viewDesc).takeValue();
         assert(wrongView);
         const auto rejected = wrongFormatSnapshot->writeTexture(
             wrongFormatSnapshot->handle(1, 0), *wrongView, ResourceState::ShaderWrite);
@@ -3938,10 +4115,9 @@ static void verifyInitializedGraphicsProfileContract()
     assert(Contract::select(profile, {2u, 78u, true}).diagnostic);
     assert(Contract::select(profile, {1u, 77u, true}).diagnostic);
     assert(Contract::select(profile, {2u, 77u, false}).diagnostic);
-    for (auto backend :
-        {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGPU, Backend::WebGL}) {
+    for (auto backend : {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGL}) {
         const bool native = backend == Backend::Vulkan || backend == Backend::Metal;
-        const bool emulated = backend == Backend::WebGPU;
+        const bool emulated = false;
         const auto* id = Contract::lowering(backend, 2u, native ? 3u : 5u, true, true, emulated);
         assert(bool(id) == (!native && !emulated));
         assert(Contract::lowering(backend, 1u, 3u, true, true, emulated));
@@ -4094,7 +4270,7 @@ int main()
     invalidDepthPlan = depthPlan;
     invalidDepthPlan.maxReadbackCommands = 1u;
     assert(DepthPlan::validateIntent(invalidDepthPlan));
-    for (const auto backend : {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGPU}) {
+    for (const auto backend : {Backend::Null, Backend::Vulkan, Backend::Metal}) {
         const auto decision = DepthPlan::lowering(backend);
         assert(
             decision.contractVersion == 11u && !decision.executionAvailable && decision.diagnostic);
@@ -4169,7 +4345,7 @@ int main()
     const auto missingDepth = DepthRead::inspect({}, {}, depthReadBudget);
     assert(missingDepth.diagnostic && !missingDepth.cells && !missingDepth.textureTexelBytes
         && !missingDepth.nativeExecutionProven());
-    for (const auto backend : {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGPU}) {
+    for (const auto backend : {Backend::Null, Backend::Vulkan, Backend::Metal}) {
         const auto decision = DepthRead::lowering(backend);
         assert(decision.validatorOnly == (backend == Backend::Null));
         assert(decision.nativeInputValidationAvailable == (backend == Backend::WebGPU));
@@ -4197,7 +4373,7 @@ int main()
     insufficient.prototypeOptIn = false;
     assert(Publication::validateIntent(insufficient));
     assert(Publication::validateSource(std::shared_ptr<const DepthSource>{}, 3u));
-    for (const auto backend : {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGPU}) {
+    for (const auto backend : {Backend::Null, Backend::Vulkan, Backend::Metal}) {
         const auto decision = Publication::lowering(backend, 3u);
         assert(decision.validatorOnly == (backend == Backend::Null));
         assert(decision.publicationAvailable == (backend == Backend::WebGPU));
@@ -4226,9 +4402,10 @@ int main()
         layout.bindings.front().depthTexture = true;
         layout.bindings.front().textureViewDimensionConstrained = true;
         layout.bindings.front().textureViewDimension = TextureViewDimension::Texture2D;
-        auto arena = device->createDescriptorArena({"depth publication refusal", 1u, 1u});
+        auto arena =
+            device->createDescriptorArena({"depth publication refusal", 1u, 1u}).takeValue();
         assert(arena);
-        auto set = arena->allocateDescriptorSet({"depth publication refusal", layout});
+        auto set = arena->allocateDescriptorSet({"depth publication refusal", layout}).takeValue();
         assert(set);
         const auto revision = set->contentRevision();
         DescriptorBindingWrite write;
@@ -4244,7 +4421,7 @@ int main()
     for (const auto control : {1u, 2u, 3u, 4u, 5u})
         assert(Publication::validateControl(control, 3u));
     using Program = OriginalBindlessRootProgramContract;
-    for (const auto backend : {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGPU}) {
+    for (const auto backend : {Backend::Null, Backend::Vulkan, Backend::Metal}) {
         const auto program = semantics::OriginalBindlessRootProgramLowering::lowering(backend, 2u);
         assert(program.preparationAvailable == (backend == Backend::WebGPU));
         assert(!program.executionAvailable && !program.completionAvailable);
@@ -4282,7 +4459,7 @@ int main()
     assert(Creation::isCellCreation(5u) && !Creation::hasNativeAllocationBudget(5u));
     assert(Creation::cellControlMatchesPlan(5u, 9u) && !Creation::cellControlMatchesPlan(5u, 2u)
         && !Creation::cellControlMatchesPlan(5u, 3u) && !Creation::cellControlMatchesPlan(2u, 9u));
-    for (const auto backend : {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGPU}) {
+    for (const auto backend : {Backend::Null, Backend::Vulkan, Backend::Metal}) {
         const auto cell = Creation::lowering(backend, 5u);
         assert(cell.exclusiveCreationAvailable == (backend == Backend::WebGPU)
             && !cell.nativeContentExecutionAvailable);
@@ -4305,7 +4482,7 @@ int main()
     invalidRegistry = rootRegistry;
     invalidRegistry.maxPipelineLayouts = invalidRegistry.maxGraphicsPipelines = 1u;
     assert(DescriptorLoss::validate({3u, true}, invalidRegistry));
-    for (const auto backend : {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGPU}) {
+    for (const auto backend : {Backend::Null, Backend::Vulkan, Backend::Metal}) {
         const auto join = DescriptorLoss::lowering(backend, 3u);
         assert(
             join.registrationAvailable == (backend == Backend::WebGPU) && !join.executionAvailable);
@@ -4329,8 +4506,7 @@ int main()
     assert(Range::validateIntent({1u, true, 2u}));
     assert(!Range::validateIntent({1u, true, 1u}));
     arp::test::CompletionAdmissionTransactionFixture::verify();
-    for (const auto backend :
-        {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGPU, Backend::WebGL}) {
+    for (const auto backend : {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGL}) {
         const auto projection =
             semantics::OriginalBindlessEntryAccessContract::lowering(backend, 3u);
         assert(projection.projectionAvailable == (backend != Backend::WebGL)

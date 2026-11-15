@@ -2,7 +2,7 @@
 
 #include "renderer/volumetric_cloud/cloud_reconstruction.h"
 #include "renderer/volumetric_cloud/volumetric_cloud_feature.h"
-#include "rhi/frontend/resource_leases.h"
+#include "rhi/frontend/resource/resource_leases.h"
 
 namespace arp::renderer::cloud {
 
@@ -113,13 +113,13 @@ public:
     const char* validateGraph(const CloudPreparedGraphContext& context) const;
     const char* validateSubmission(render_graph::PassSubmissionToken token) const noexcept override;
     void onSubmitted(render_graph::PassSubmissionToken token,
-        const std::shared_ptr<const rhi::GpuFence>& completion) noexcept override;
+        const std::shared_ptr<const rhi::GpuCompletion>& completion) noexcept override;
 
 private:
     struct Slot {
         CloudPreparedHistorySlot resources;
         CloudFrameState frame;
-        std::shared_ptr<const rhi::GpuFence> completion;
+        std::shared_ptr<const rhi::GpuCompletion> completion;
     };
 
     rhi::GpuDevice* device_ = nullptr;

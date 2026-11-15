@@ -1,6 +1,7 @@
 #pragma once
 
-#include "rhi/gpu_pipeline.h"
+#include "rhi/frontend/model/pipeline_state.h"
+#include "rhi/semantics/metal_direct_binding_validation.h"
 
 #include <array>
 
@@ -16,7 +17,7 @@ namespace arp::rhi::semantics {
 // Texture/sampler slots do not reserve buffer slots. Argument-buffer, push-
 // constant, tessellation and counted-indirect ABI buffer indices do.
 struct MetalVertexStreamMapping {
-    static constexpr std::uint32_t capacity = 31u;
+    static constexpr std::uint32_t capacity = metalBufferBindingSlotCount;
     std::array<std::uint32_t, capacity> slots = [] {
         std::array<std::uint32_t, capacity> value;
         value.fill(UINT32_MAX);

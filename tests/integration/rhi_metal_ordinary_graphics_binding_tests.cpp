@@ -56,17 +56,22 @@ void check(Fixture& f)
         for (const auto& array : stage->arrays)
             assert(owns(array.buffer));
     }
-    auto replacement = f.device->createTexture({"IdentityReplacement",
-        {1u, 1u, 1u},
-        TextureFormat::Rgba8Unorm,
-        TextureUsage::Sampled,
-        MemoryUsage::GpuOnly,
-        ResourceState::ShaderRead});
+    auto replacement = f.device
+                           ->createTexture({"IdentityReplacement",
+                               {1u, 1u, 1u},
+                               TextureFormat::Rgba8Unorm,
+                               TextureUsage::Sampled,
+                               MemoryUsage::GpuOnly,
+                               ResourceState::ShaderRead})
+                           .takeValue();
     assert(replacement);
-    auto replacementView = f.device->createTextureView(
-        *replacement, {"IdentityView", TextureFormat::Rgba8Unorm, TextureUsage::Sampled});
+    auto replacementView =
+        f.device
+            ->createTextureView(
+                *replacement, {"IdentityView", TextureFormat::Rgba8Unorm, TextureUsage::Sampled})
+            .takeValue();
     assert(replacementView);
-    auto replacementSampler = f.device->createSampler({});
+    auto replacementSampler = f.device->createSampler({}).takeValue();
     assert(replacementSampler);
     for (const auto& binding : p.descriptors->bindings) {
         auto& resource =
@@ -110,7 +115,7 @@ void check(Fixture& f)
     assert(f.diagnostic.find("PROVIDER-QUOTA-MISMATCH") != f.diagnostic.npos);
     auto wrongShape = f.inputs;
     wrongShape.bindings[0].stages = ShaderStage::Vertex | ShaderStage::Fragment;
-    auto wrongSet = f.arena->allocateDescriptorSet({"Wrong", wrongShape});
+    auto wrongSet = f.arena->allocateDescriptorSet({"Wrong", wrongShape}).takeValue();
     assert(wrongSet);
     assert(!MetalRhiOrdinaryPreparedGraphicsBinding::prepare(
         f.provider, *wrongSet, f.setIndex(), f.registry, f.budget(), f.quota, f.diagnostic));
@@ -173,7 +178,7 @@ int main(int argc, char** argv)
         PipelineLayoutDesc desc;
         desc.descriptorLayouts = {f.inputs};
         desc.descriptorSets = {{0u, f.inputs.name}};
-        auto layout = f.device->createPipelineLayout(desc);
+        auto layout = f.device->createPipelineLayout(desc).takeValue();
         assert(layout);
         RenderPipelineDesc state;
         state.layout = layout.get();

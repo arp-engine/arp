@@ -4,6 +4,7 @@
 #include "renderer/render_graph/frame_graph_resource_pool.h"
 #include "renderer/render_graph/render_graph.h"
 #include "rhi/backends/null/null_backend.h"
+#include "rhi/frontend/resource/resource_device_validation.h"
 #include "rhi/semantics/frame_graph_retirement_budget.h"
 
 #include <array>
@@ -25,7 +26,7 @@ static_assert(std::is_nothrow_move_constructible_v<Reservation>);
 static_assert(std::is_nothrow_move_assignable_v<Reservation>);
 static_assert(!std::is_constructible_v<Reservation, core::PoolHandle>);
 static_assert(!std::is_constructible_v<Reservation, Budget>);
-static_assert(!std::is_constructible_v<Reservation, rhi::QueueSubmitResult>);
+static_assert(!std::is_constructible_v<Reservation, rhi::SubmitResult>);
 static_assert(!std::is_constructible_v<Reservation, rhi::GpuFence*>);
 
 void expect(const char* actual, const char* expected)
@@ -38,7 +39,7 @@ auto device()
     auto result = rhi::createNullDevice();
     assert(result);
     auto quota = core::makeShared<core::CpuMemoryQuota>(fixtureCpuBudget);
-    assert(!result->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, fixtureCpuBudget}, quota));
+    assert(result->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, fixtureCpuBudget}, quota).ok());
     return result;
 }
 
@@ -203,8 +204,8 @@ void quotaAndIntent()
     expect(pool.prepareRetirementMetadata({1u, true, 1u, fixtureCpuBudget}, mismatched),
         "RG-RETIREMENT-METADATA-QUOTA");
     auto sharedDevice = rhi::createNullDevice();
-    assert(
-        !sharedDevice->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, fixtureCpuBudget}, quota));
+    assert(sharedDevice->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, fixtureCpuBudget}, quota)
+            .ok());
     {
         Pool shared(*sharedDevice);
         const auto before = quota->liveBytes();
@@ -359,7 +360,7 @@ void compiledSource()
     {
         FrameGraph imported(*original, pool);
         auto quota = prepareGraph(imported);
-        auto texture = core::shareUnique(original->createTexture(sourceTextureDesc()));
+        auto texture = core::shareUnique(original->createTexture(sourceTextureDesc()).takeValue());
         assert(texture);
         const auto handle = imported.importTextureRef(texture);
         auto before = imported.compile();
@@ -872,11 +873,12 @@ void storageSource()
         else if (kind == 1u)
             graph.createBuffer(buffer);
         else if (kind == 2u)
-            graph.importTextureRef(core::shareUnique(original->createTexture(sourceTextureDesc())));
+            graph.importTextureRef(
+                core::shareUnique(original->createTexture(sourceTextureDesc()).takeValue()));
         else if (kind == 3u)
-            graph.importBufferRef(core::shareUnique(original->createBuffer(buffer)));
+            graph.importBufferRef(core::shareUnique(original->createBuffer(buffer).takeValue()));
         else
-            graph.importTexture(original->createTexture(sourceTextureDesc()));
+            graph.importTexture(original->createTexture(sourceTextureDesc()).takeValue());
         expectCompileFailure(graph,
             (kind == 0u || kind == 4u) ? "RG-FRAME-STORAGE-TEXTURE-CAPACITY"
                 : kind == 1u           ? "RG-FRAME-STORAGE-BUFFER-CAPACITY"

@@ -1,6 +1,7 @@
 #include "rhi/backends/null/null_backend.h"
-#include "rhi/backends/null/null_hidden_frame_smoke.h"
-#include "rhi/frontend/original_texture_upload_device.h"
+#include "rhi/frontend/transfer/original_texture_upload_device.h"
+#include "tests/fixtures/generated_shader_package_fixture.h"
+#include "tests/fixtures/null_hidden_frame_fixture.h"
 
 #include <cassert>
 #include <iostream>
@@ -107,9 +108,10 @@ void nullSmoke()
     assert(!OriginalTextureUploadDeviceExtension::query(*device, request, id));
     assert(std::string_view(id) == "RHI-ORDINARY-TEXTURE-UPLOAD-NULL-VALIDATOR");
     assert(!device->queryInterface(OriginalTextureUploadDeviceExtension::id));
-    NullHiddenFrameSmokeRunner runner(*device);
+    arp::test::NullHiddenFrameFixture runner(*device);
+    const auto package = rhi::test::GeneratedShaderPackageFixture::nullHiddenFrame();
     const auto smoke = runner.run(
-        {"OriginalTextureUpload.NullRefusal", {16u, 16u}, TextureFormat::Bgra8Unorm, 2u});
+        {"OriginalTextureUpload.NullRefusal", {16u, 16u}, TextureFormat::Bgra8Unorm, 2u, &package});
     assert(smoke.success && smoke.submittedFrameCount == 2u);
 }
 } // namespace

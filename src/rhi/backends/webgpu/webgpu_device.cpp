@@ -5,10 +5,8 @@
 #include "rhi/backends/null/dummy_sync.h"
 #include "rhi/backends/webgpu/webgpu_allocator.h"
 #include "rhi/backends/webgpu/webgpu_backend_objects.h"
-#include "rhi/backends/webgpu/webgpu_bindless_preparation.h"
-#include "rhi/backends/webgpu/webgpu_bindless_root_issuer_preparation.h"
-#include "rhi/backends/webgpu/webgpu_conformance_clear.h"
-#include "rhi/backends/webgpu/webgpu_native_indirect_processor.h"
+#include "rhi/backends/webgpu/webgpu_native_cold_texture.h"
+#include "rhi/backends/webgpu/webgpu_native_idle.h"
 #include "rhi/backends/webgpu/webgpu_native_payloads.h"
 #include "rhi/backends/webgpu/webgpu_native_runtime.h"
 #include "rhi/backends/webgpu/webgpu_original_geometry_content.h"
@@ -18,29 +16,27 @@
 #include "rhi/backends/webgpu/webgpu_query_pool.h"
 #include "rhi/backends/webgpu/webgpu_staging_upload_pool.h"
 #include "rhi/backends/webgpu/webgpu_transfer_retention.h"
-#include "rhi/frontend/bindless_indirect_packet.h"
-#include "rhi/frontend/bindless_shader_package.h"
-#include "rhi/frontend/bindless_snapshot.h"
-#include "rhi/frontend/buffer_placement.h"
-#include "rhi/frontend/command_recorded_state.h"
-#include "rhi/frontend/device_validation.h"
-#include "rhi/frontend/transfer_readback_borrowed_retirement.h"
-#include "rhi/gpu_bindless.h"
+#include "rhi/frontend/command/command_recorded_state.h"
+#include "rhi/frontend/device/device_validation.h"
+#include "rhi/frontend/device/fallback_planner.h"
+#include "rhi/frontend/memory/buffer_placement.h"
+#include "rhi/frontend/memory/memory_physical_budget_ledger.h"
+#include "rhi/frontend/memory/memory_shutdown_drain.h"
+#include "rhi/frontend/pipeline/pipeline_lowering_input.h"
+#include "rhi/frontend/resource/resource_device_validation.h"
+#include "rhi/frontend/transfer/cold_texture_initialization.h"
+#include "rhi/frontend/transfer/transfer_readback_borrowed_retirement.h"
 #include "rhi/gpu_descriptors.h"
 #include "rhi/gpu_extensions.h"
 #include "rhi/gpu_pipeline.h"
-#include "rhi/semantics/bindless_original_execution_lowering.h"
-#include "rhi/semantics/bindless_original_preparation_lowering.h"
-#include "rhi/semantics/bindless_pipeline_interface.h"
 #include "rhi/semantics/device_idle_lowering.h"
-#include "rhi/semantics/fallback_plan.h"
 #include "rhi/semantics/native_backend_capabilities.h"
-#include "rhi/semantics/native_engine_fallback_bridge.h"
 #include "rhi/semantics/native_pipeline_state_lowering.h"
 #include "rhi/semantics/webgpu_canvas_lifecycle_bridge.h"
 
 #include <iostream>
 #include <limits>
+#include <new>
 #include <utility>
 
 #if defined(__EMSCRIPTEN__)
@@ -190,9 +186,9 @@ bool validateWebGpuCapabilityContract(const WebGpuRhiDeviceDesc& desc, std::pmr:
         || !requireExact(rhi::semantics::NativeBackendFeature::TextureCompressionBc,
             profile.optionalFeatures.textureCompressionBc,
             "TextureCompressionBc")
-        || !requireExact(rhi::semantics::NativeBackendFeature::SceneGeometryRayQuery,
-            profile.optionalFeatures.sceneGeometryRayQuery,
-            "SceneGeometryRayQuery")
+        || !requireExact(rhi::semantics::NativeBackendFeature::StructuredStorageBufferPair,
+            profile.optionalFeatures.structuredStorageBufferPair,
+            "StructuredStorageBufferPair")
         || !requireExact(rhi::semantics::NativeBackendFeature::TimestampQueries,
             profile.optionalFeatures.timestampQuery,
             "TimestampQueries")
@@ -225,7 +221,7 @@ bool validateWebGpuCapabilityContract(const WebGpuRhiDeviceDesc& desc, std::pmr:
             || feature == rhi::semantics::NativeBackendFeature::Rgba16FloatStorageTexture
             || feature == rhi::semantics::NativeBackendFeature::StorageBufferBinding
             || feature == rhi::semantics::NativeBackendFeature::TextureCompressionBc
-            || feature == rhi::semantics::NativeBackendFeature::SceneGeometryRayQuery
+            || feature == rhi::semantics::NativeBackendFeature::StructuredStorageBufferPair
             || feature == rhi::semantics::NativeBackendFeature::IndirectDraw
             || feature == rhi::semantics::NativeBackendFeature::DescriptorIndexing
             || feature == rhi::semantics::NativeBackendFeature::SeparatePassSubpassInputAttachment
@@ -265,7 +261,7 @@ WebGpuRhiStagingUploadPoolDesc uploadStagingPoolDescFor(const WebGpuRhiDeviceDes
     // Transfer staging has its own workload-owned bounded budget and must not
     // reuse the push-constant ring capacity. Zero remains zero: the backend
     // must not invent a transfer budget from policy defaults.
-    return {
+    WebGpuRhiStagingUploadPoolDesc pool{
         desc.label.empty() ? "WebGpuUploadStaging" : desc.label + "UploadStaging",
         desc.uploadStagingByteCapacity,
         // Upload row pitches and buffer offsets use the WebGPU 256-byte
@@ -273,6 +269,8 @@ WebGpuRhiStagingUploadPoolDesc uploadStagingPoolDescFor(const WebGpuRhiDeviceDes
         256,
         true,
     };
+    pool.metadata = desc.uploadStagingMetadata;
+    return pool;
 }
 
 platform::PlatformLifecycleEvent platformEventFor(WebGpuRhiCanvasEvent event)
@@ -299,59 +297,70 @@ public:
         : commandStats_(std::move(commandStats))
     {}
 
-    rhi::QueueSubmitResult submit(const rhi::CommandBuffer& commandBuffer) override
+    rhi::SubmitResult executeSubmit(const rhi::CommandBuffer& commandBuffer) override
     {
-        return submit(commandBuffer, nullptr, 0u, nullptr, 0u, nullptr);
+        return executeSubmit(commandBuffer, nullptr, 0u, nullptr, 0u, nullptr);
     }
 
-    rhi::QueueSubmitResult submit(
+    rhi::SubmitResult executeSubmit(
         const rhi::CommandBuffer& commandBuffer, rhi::GpuFence* signalFence) override
     {
-        return submit(commandBuffer, nullptr, 0u, nullptr, 0u, signalFence);
+        return executeSubmit(commandBuffer, nullptr, 0u, nullptr, 0u, signalFence);
     }
 
-    rhi::QueueSubmitResult submit(const rhi::CommandBuffer& commandBuffer,
+    rhi::SubmitResult executeSubmit(const rhi::CommandBuffer& commandBuffer,
         rhi::GpuTimelineSemaphore* waitSemaphore,
         uint64_t waitValue,
         rhi::GpuTimelineSemaphore* signalSemaphore,
         uint64_t signalValue,
         rhi::GpuFence* signalFence) override
     {
+        if (signalFence)
+            return rhi::SubmitResult::rejected(
+                rhi::Status::failure("RHI-WEBGPU-PUBLIC-FENCE-RESOURCE-GRAPH-UNAVAILABLE"));
         auto prototype = webGpuNativePayloadFor(commandBuffer);
-        if (prototype && prototype->prototypeBatchPrepared()) {
-            if (prototype->prototypeBatchSubmitted())
-                return {false, "RHI-PROTOTYPE-BATCH-ONE-SHOT-SUBMISSION", 0};
+        if (prototype && prototype->commandBatchPrepared()) {
+            if (prototype->commandBatchSubmitted())
+                return rhi::SubmitResult::rejected(
+                    rhi::Status::failure("RHI-PROTOTYPE-BATCH-ONE-SHOT-SUBMISSION"), 0);
             if (waitSemaphore || signalSemaphore)
-                return {false, "RHI-PROTOTYPE-BATCH-TIMELINE-UNSUPPORTED", 0};
+                return rhi::SubmitResult::rejected(
+                    rhi::Status::failure("RHI-PROTOTYPE-BATCH-TIMELINE-UNSUPPORTED"), 0);
             core::pmr::String diagnostics;
             const bool success =
-                prototype->submitPrototypeBatch(prototype, signalFence, commandStats_, diagnostics);
-            const bool accepted = prototype->prototypeBatchSubmitted();
+                prototype->submitCommandBatch(prototype, commandStats_, diagnostics);
+            const bool accepted = prototype->commandBatchSubmitted();
             if (accepted) {
+                ++submitCount_;
                 markWebGpuRhiCommandBufferSubmitted(commandBuffer);
                 if (!rhi::acceptRecordedCommandOwnership(commandBuffer))
-                    return {false,
-                        "RHI-PROTOTYPE-BATCH-RECORDED-OWNERSHIP",
+                    return rhi::SubmitResult::accepted(prototype->commandBatchCompletion(),
                         commandBuffer.commandCount(),
-                        true};
-                ++submitCount_;
+                        rhi::Status::failure("RHI-PROTOTYPE-BATCH-RECORDED-OWNERSHIP"));
             }
-            return {success, std::move(diagnostics), commandBuffer.commandCount(), accepted};
+            const auto status =
+                success ? rhi::Status::success() : rhi::Status::failure(diagnostics);
+            return accepted
+                ? rhi::SubmitResult::accepted(
+                      prototype->commandBatchCompletion(), commandBuffer.commandCount(), status)
+                : rhi::SubmitResult::rejected(status, commandBuffer.commandCount());
         }
-        if (signalFence)
-            return {false, "RHI-WEBGPU-PUBLIC-FENCE-RESOURCE-GRAPH-UNAVAILABLE", 0};
         // WebGPU core has no queue-side timeline wait/signal primitive. A
         // callback completion state cannot satisfy the L2 ordering contract;
         // reject both timeline directions before native submission.
         if (waitSemaphore || signalSemaphore) {
             (void)waitValue;
             (void)signalValue;
-            return {false, "WebGPU RHI timeline synchronization is unsupported by WebGPU core", 0};
+            return rhi::SubmitResult::rejected(
+                rhi::Status::failure(
+                    "WebGPU RHI timeline synchronization is unsupported by WebGPU core"),
+                0);
         }
         // No original general command graph/envelope exists yet. Reject before
         // fence reset, native work or recorded ownership/counter mutation.
-        return {
-            false, webGpuGenericCompletionResourceGraphDiagnostic, commandBuffer.commandCount()};
+        return rhi::SubmitResult::rejected(
+            rhi::Status::failure(webGpuGenericCompletionResourceGraphDiagnostic),
+            commandBuffer.commandCount());
     }
 
     std::uint32_t submitCount() const override { return submitCount_; }
@@ -364,646 +373,78 @@ private:
 class WebGpuTextureReadbackExtensionImpl final
     : public rhi::RetiredTextureReadbackExtension<rhi::Backend::WebGPU> {};
 
-class WebGpuBindlessCrossExtension final : public rhi::BindlessCrossExtension {
-public:
-    explicit WebGpuBindlessCrossExtension(const WebGpuNativeDeviceLimits& limits,
-        std::shared_ptr<WebGpuRhiResourceRegistry> registry,
-        std::uint32_t pendingSubmissionBudget,
-        WebGpuRhiAllocator& allocator)
-        : registry_(std::move(registry)), allocator_(allocator)
-    {
-        caps_.deviceIdentity = rhi::allocateGpuResourceId().value;
-        const bool completeLimits = limits.maxDescriptorBindings != 0u && limits.maxBindGroups != 0u
-            && limits.maxSampledTexturesPerShaderStage != 0u
-            && limits.maxSamplersPerShaderStage != 0u
-            && limits.maxStorageTexturesPerShaderStage != 0u
-            && limits.maxUniformBuffersPerShaderStage != 0u
-            && limits.maxStorageBuffersPerShaderStage != 0u
-            && limits.maxUniformBufferBindingSize != 0u && limits.maxStorageBufferBindingSize != 0u;
-        if (!completeLimits)
-            return;
-
-        caps_.limitsQueried = true;
-        caps_.indirectFirstInstance = webGpuNativeDeviceSupportsIndirectFirstInstance();
-        // Queried limits are planning facts. Public execution also needs the
-        // complete generic command ownership/completion graph, which is absent.
-        caps_.execution = rhi::BindlessExecution::DiagnosticFailure;
-        caps_.executablePayload = false;
-        // Independent buffer Compute execution consumes OriginalRootProgram/1
-        // through Lifecycle11. The full scene execution gate stays closed.
-        if (webGpuNativeDeviceAvailable() && !webGpuNativeDeviceLost()) {
-            if (limits.uniformBufferOffsetAlignment && limits.maxUniformBufferBindingSize
-                && limits.maxUniformBuffersPerShaderStage)
-                caps_.originalGraphicsPushContractVersion = 1u;
-            caps_.originalPreparationContractVersion = 1u;
-            caps_.originalGraphicsPreparationContractVersion = 2u;
-            caps_.originalSampledGraphicsPreparationContractVersion = 3u;
-            // Snapshot ownership only; /4 cannot authorize a depth pipeline.
-            caps_.originalDepthSnapshotPreparationContractVersion = 4u;
-            caps_.originalDepthRootPreparationContractVersion = 5u;
-            // WebGPU core rgba16float is sampled, renderable and WriteOnly
-            // storage-capable. This publishes cold metadata only; the queried
-            // complete limits above still constrain every physical binding.
-            caps_.originalStoragePreparationContractVersion = 7u;
-            caps_.originalStorageRootPreparationContractVersion = 8u;
-            caps_.originalMixedImageSnapshotPreparationContractVersion = 9u;
-            caps_.originalMixedImageRootPreparationContractVersion = 10u;
-            caps_.originalOrdinaryColorGraphicsPreparationContractVersion = 11u;
-            // WebGPU core depth2D/comparison declarations use queried limits.
-            // Cold public pipeline preparation grants no Root or execution.
-            caps_.originalOrdinaryDepthGraphicsPreparationContractVersion = 12u;
-            caps_.preparedGraphicsBindingContractVersion = 1u;
-            if (pendingSubmissionBudget) {
-                caps_.originalExecutionContractVersion = 1u;
-                caps_.originalFragmentGraphicsExecutionContractVersion = 2u;
-                caps_.originalSampledFragmentGraphicsExecutionContractVersion = 3u;
-                caps_.originalArrayFragmentGraphicsExecutionContractVersion = 4u;
-                // WebGPU core vertex/index draws compose only when the
-                // caller supplies authentic initialized actors and Geometry/1.
-                caps_.originalInitializedGeometryExecutionContractVersion = 1u;
-                // Independent canonical whole-upload ordinary color profile.
-                // It retains generic ordinary-image refusal and requires the
-                // original Graphics callback completion pool and Closure18.
-                caps_.originalOrdinaryColorGraphicsExecutionContractVersion = 13u;
-                caps_.originalOrdinaryDepthGraphicsExecutionContractVersion = 14u;
-                caps_.originalDepthComputeExecutionContractVersion = 5u;
-                caps_.originalEmulatedStorageComputeExecutionContractVersion = 10u;
-                if (caps_.originalMixedImageRootPreparationContractVersion == 10u)
-                    caps_.originalEmulatedMixedComputeExecutionContractVersion = 12u;
-                caps_.faultReadbackContractVersion = 1u;
-            }
-            caps_.preparedComputeBindingContractVersion = 1u;
-            // Scalar buffer domains use queried stage/binding limits and the
-            // original Root/2 closure. No ordinary image execution is granted.
-            caps_.ordinaryDescriptorDomains[3u] = true;
-            caps_.ordinaryDescriptorDomains[4u] = true;
-            caps_.ordinaryDescriptorDomains[5u] = true;
-        }
-        (void)pendingSubmissionBudget;
-        caps_.maxBindingsPerGroup = limits.maxDescriptorBindings;
-        caps_.maxBindGroups = limits.maxBindGroups;
-        caps_.maxUniformBufferBindingSize = limits.maxUniformBufferBindingSize;
-        caps_.maxStorageBufferBindingSize = limits.maxStorageBufferBindingSize;
-        caps_.uniformBufferOffsetAlignment = limits.uniformBufferOffsetAlignment;
-        caps_.storageBufferOffsetAlignment = limits.storageBufferOffsetAlignment;
-        caps_.workloadResourceLimits = {1u,
-            limits.maxBufferSize,
-            limits.maxUniformBufferBindingSize,
-            limits.maxStorageBufferBindingSize,
-            limits.uniformBufferOffsetAlignment,
-            limits.storageBufferOffsetAlignment,
-            limits.maxTexture2DSize,
-            limits.maxTexture3DSize,
-            limits.maxTextureArrayLayers};
-        for (auto& stage : caps_.stageLimits) {
-            stage.sampledTextures = limits.maxSampledTexturesPerShaderStage;
-            stage.samplers = limits.maxSamplersPerShaderStage;
-            stage.storageTextures = limits.maxStorageTexturesPerShaderStage;
-            stage.uniformBuffers = limits.maxUniformBuffersPerShaderStage;
-            stage.storageBuffers = limits.maxStorageBuffersPerShaderStage;
-        }
-
-        // Publish only operations exercised through the public snapshot,
-        // authorization, pass, queue completion and readback contracts.
-        using rhi::BindlessOperation;
-        caps_.support[2][0] = {
-            BindlessOperation::Load | BindlessOperation::Query | BindlessOperation::SampleLevel,
-            true};
-        caps_.support[2][1] = {BindlessOperation::None, true};
-        caps_.support[2][2] = {
-            BindlessOperation::Load | BindlessOperation::Query | BindlessOperation::Store, true};
-        caps_.support[2][3] = {BindlessOperation::Load, true};
-        caps_.support[2][4] = {BindlessOperation::Load | BindlessOperation::Query, true};
-        caps_.support[2][5] = {BindlessOperation::Load | BindlessOperation::Query
-                | BindlessOperation::Store | BindlessOperation::Atomic,
-            true};
-        caps_.support[1][0] = {BindlessOperation::Load | BindlessOperation::Query
-                | BindlessOperation::SampleLevel | BindlessOperation::SampleGrad,
-            true};
-        caps_.support[1][1] = {BindlessOperation::None, true};
-        caps_.support[1][3] = {BindlessOperation::Load, true};
-        caps_.support[1][4] = {BindlessOperation::Load | BindlessOperation::Query, true};
-        caps_.support[1][5] = {BindlessOperation::Load | BindlessOperation::Query
-                | BindlessOperation::Store | BindlessOperation::Atomic,
-            true};
-    }
-
-    const rhi::BindlessCapabilities& capabilities() const noexcept override { return caps_; }
-
-    std::shared_ptr<const rhi::OriginalInitializedGeometrySource>
-    prepareOriginalInitializedBufferPayload(rhi::GpuDevice& device,
-        const rhi::OriginalInitializedBufferRequest& request,
-        const char*& diagnostic) const override
-    {
-        return WebGpuOriginalGeometryContent::prepareOriginal(device,
-            request.desc,
-            request.bytes,
-            request.byteCount,
-            request.budget,
-            request.quotas,
-            diagnostic);
-    }
-
-    std::shared_ptr<const rhi::OriginalBindlessRootExecution> prepareOriginalRootExecutionPayload(
-        rhi::GpuDevice& device,
-        const rhi::OriginalBindlessRootExecutionInputs& inputs,
-        const rhi::OriginalBindlessRootExecutionBudget& budget,
-        core::pmr::String& diagnostic) const override
-    {
-        const char* id = nullptr;
-        auto fail = [&]() -> std::shared_ptr<const rhi::OriginalBindlessRootExecution> {
-            diagnostic = id;
-            return {};
-        };
-        // Join the same inventory/transaction/result. Every native object stays
-        // behind this public extension and the original completion pool.
-        const auto prepareClosure = [&](const auto& root, const char*& failure) {
-            core::CpuMemoryQuotaScope nativeScope(inputs.nativeQuota);
-            const auto& limits = inputs.roots.closureBudget(root, budget.closure);
-            const auto selected = inputs.roots.initializedSources(root,
-                {inputs.geometry,
-                    inputs.geometryCount,
-                    inputs.initializedShader,
-                    inputs.initializedShaderCount});
-            core::pmr::Vector<std::shared_ptr<const WebGpuOriginalGeometryContent>> geometry{
-                &core::defaultCpuMemoryResource()};
-            core::pmr::Vector<std::shared_ptr<const WebGpuOriginalGeometryContent>> shader{
-                &core::defaultCpuMemoryResource()};
-            if ((failure = rhi::OriginalBindlessInitializedSourcesContract::project(
-                     limits, selected, geometry, shader)))
-                return std::shared_ptr<const WebGpuBindlessRootNativeClosure>{};
-            return WebGpuBindlessRootNativeClosure::prepareOriginal(root,
-                inputs.inventory,
-                device,
-                limits,
-                inputs.nativeQuota,
-                failure,
-                {geometry.data(), geometry.size(), shader.data(), shader.size()});
-        };
-        using Sequence = rhi::OriginalBindlessRootNativeSequence<WebGpuBindlessRootNativeClosure>;
-        std::array<Sequence::Owner, 3u> historical;
-        try {
-            if ((id = Sequence::prepareHistoricalInput(
-                     {inputs.root, inputs.nextRoot, inputs.finalRoot}, historical, prepareClosure)))
-                return fail();
-        } catch (const std::bad_alloc&) {
-            id = "RHI-WEBGPU-ROOT-GEOMETRY-ADAPTER-CAPACITY";
-            return fail();
-        } catch (const std::length_error&) {
-            id = "RHI-WEBGPU-ROOT-GEOMETRY-ADAPTER-CAPACITY";
-            return fail();
-        }
-        const auto& closure = historical[0u];
-        const auto& next = historical[1u];
-        const auto& final = historical[2u];
-        core::pmr::Vector<Sequence::Owner> closures{&core::defaultCpuMemoryResource()};
-        try {
-            core::CpuMemoryQuotaScope scope(inputs.nativeQuota);
-            if ((id = Sequence::preparePublicInput(inputs.roots,
-                     {closure, next, final},
-                     inputs.inventory,
-                     inputs.readback->originalProgram(),
-                     closures,
-                     prepareClosure)))
-                return fail();
-        } catch (const std::bad_alloc&) {
-            id = "RHI-WEBGPU-ROOT-SEQUENCE-ADAPTER-CAPACITY";
-            return fail();
-        } catch (const std::length_error&) {
-            id = "RHI-WEBGPU-ROOT-SEQUENCE-ADAPTER-CAPACITY";
-            return fail();
-        }
-        const auto nativeRoots = inputs.roots.empty()
-            ? Sequence::Input{}
-            : Sequence::Input{closures.data(), closures.size(), inputs.roots.budget};
-        if ((id = inputs.producedGeometry.inspectNative(closures.data(),
-                 closures.size(),
-                 inputs.transaction->originalGraph(),
-                 inputs.readback->originalProgram(),
-                 inputs.readback,
-                 inputs.readbacks,
-                 webGpuNativeDeviceLimits().maxComputeWorkgroupsPerDimension,
-                 capabilities().indirectFirstInstance)))
-            return fail();
-        if (inputs.transaction->hasOriginalBindlessProducedGeometryProfile()) {
-            const auto program = rhi::OriginalBindlessProducedProgramContract::inspectNative<
-                WebGpuBindlessRootNativeClosure>(inputs.readback->originalProgram(),
-                nativeRoots,
-                inputs.readback,
-                inputs.readbacks,
-                inputs.producedGeometry.commands);
-            if ((id = program.diagnostic))
-                return fail();
-        }
-        WebGpuBindlessRootColdAdmission::Requirements required;
-        if ((id = WebGpuBindlessRootColdAdmission::deriveRequirements(closure,
-                 inputs.transaction,
-                 inputs.readback,
-                 budget.admission,
-                 required,
-                 next,
-                 final,
-                 inputs.readbacks,
-                 nativeRoots)))
-            return fail();
-        if ((id = WebGpuNativeCommandPreparation::preflightBindlessRootPushUpload(inputs, budget)))
-            return fail();
-        auto seal = rhi::OriginalCommandRecordingSeal::prepareOriginal(inputs.transaction,
-            device,
-            budget.lifecycle,
-            inputs.submissionQuota,
-            inputs.callbackQuota,
-            id);
-        if (!seal)
-            return fail();
-        auto reservation =
-            rhi::OriginalCommandLifecycleReservation::prepareOriginal(seal, required.capacity, id);
-        if (!reservation)
-            return fail();
-        auto admission = WebGpuBindlessRootColdAdmission::prepareOriginal(closure,
-            reservation,
-            inputs.readback,
-            device,
-            budget.admission,
-            id,
-            next,
-            final,
-            inputs.readbacks,
-            nativeRoots,
-            inputs.producedGeometry,
-            inputs.initializedGraphics);
-        if (!admission)
-            return fail();
-        auto storage = WebGpuCanonicalReadbackResultStorage::prepareOriginalBuffer(
-            admission, device, budget.result, id);
-        if (!storage)
-            return fail();
-        auto command = WebGpuBindlessRootColdCommand::prepareOriginal(
-            admission, storage, budget.command, id, &allocator_);
-        if (!command)
-            return fail();
-        auto custody =
-            WebGpuBindlessRootCallbackCustody::prepareOriginal(command, budget.custody, id);
-        if (!custody)
-            return fail();
-        auto issuers =
-            WebGpuBindlessRootIssuerPreparation::prepareOriginal(custody, budget.issuers, id);
-        if (!issuers)
-            return fail();
-        return issuers;
-    }
-
-    const std::shared_ptr<WebGpuProducerCompletionOwner>& processorCompletion() const noexcept
-    {
-        return processorCompletion_;
-    }
-
-    core::UniquePtr<rhi::BindlessIndirectProcessorPool> createIndirectProcessorPool(
-        rhi::GpuDevice& device,
-        const rhi::BindlessIndirectProcessorBudget& budget,
-        core::pmr::String& diagnostic) const override
-    {
-        diagnostic.clear();
-        if (device.queryInterface(rhi::kExtensionBindlessCross) != this) {
-            diagnostic = "RHI-WEBGPU-INDIRECT-PROCESSOR-DEVICE-MISMATCH";
-            return {};
-        }
-        if (caps_.zeroBaseIndirectProducerContractVersion != 1u || !processorCompletion_
-            || !webGpuNativeDeviceAvailable()) {
-            diagnostic = "RHI-BINDLESS-INDIRECT-PROCESSOR-EXECUTION-UNAVAILABLE";
-            return {};
-        }
-        if (!budget.maxProcessors || !budget.maxBytesPerProcessor || !budget.maxResidentBytes
-            || budget.maxBytesPerProcessor > budget.maxResidentBytes) {
-            diagnostic = "RHI-WEBGPU-INDIRECT-PROCESSOR-BUDGET";
-            return {};
-        }
-        return core::makeUnique<WebGpuRhiIndirectProcessorPool>(device, budget);
-    }
-
-    core::UniquePtr<rhi::ComputePipeline> createComputePipeline(
-        std::shared_ptr<const rhi::BindlessAuthorization> authorization,
-        std::string_view entry,
-        core::pmr::String& diagnostic) const override
-    {
-        diagnostic.clear();
-        if (!authorization || !authorization->issuedBy(this, authorization)
-            || authorization->plan().execution != rhi::BindlessExecution::Emulated
-            || (!authorization->plan().executable
-                && !rhi::semantics::OriginalBindlessPreparationLowering::hasPlan(
-                    authorization->plan(), 1u)
-                && !rhi::semantics::OriginalBindlessPreparationLowering::hasPlan(
-                    authorization->plan(), 5u)
-                && !rhi::semantics::OriginalBindlessPreparationLowering::hasPlan(
-                    authorization->plan(), 8u)
-                && !rhi::semantics::OriginalBindlessPreparationLowering::hasMixedImageResourcePlan(
-                    authorization->plan()))
-            || authorization->plan().deviceIdentity != caps_.deviceIdentity
-            || authorization->plan().shaderPackageIdentity
-                != authorization->package().artifact().shaderPackageIdentity) {
-            diagnostic = "RHI-WEBGPU-BINDLESS-PIPELINE-AUTHORIZATION-INVALID";
-            return {};
-        }
-        return createWebGpuRhiAuthorizedBindlessComputePipeline(
-            std::move(authorization), entry, diagnostic);
-    }
-
-    core::UniquePtr<rhi::RenderPipeline> createRenderPipeline(
-        std::shared_ptr<const rhi::BindlessAuthorization> authorization,
-        const rhi::RenderPipelineDesc& state,
-        std::string_view vertexEntry,
-        std::string_view fragmentEntry,
-        core::pmr::String& diagnostic) const override
-    {
-        return createRenderPipelineImpl(
-            std::move(authorization), state, vertexEntry, fragmentEntry, diagnostic, nullptr);
-    }
-
-    core::UniquePtr<rhi::RenderPipeline> createRenderPipeline(
-        std::shared_ptr<const rhi::BindlessAuthorization> authorization,
-        const rhi::RenderPipelineDesc& state,
-        std::string_view vertexEntry,
-        std::string_view fragmentEntry,
-        const rhi::BindlessGraphicsPushRequest& push,
-        core::pmr::String& diagnostic) const override
-    {
-        if (const auto* id = push.diagnostic()) {
-            diagnostic = id;
-            return {};
-        }
-        if (caps_.originalGraphicsPushContractVersion != 1u) {
-            diagnostic = "RHI-WEBGPU-BINDLESS-GRAPHICS-PUSH-UNAVAILABLE";
-            return {};
-        }
-        return createRenderPipelineImpl(
-            std::move(authorization), state, vertexEntry, fragmentEntry, diagnostic, &push);
-    }
-
-private:
-    core::UniquePtr<rhi::RenderPipeline> createRenderPipelineImpl(
-        std::shared_ptr<const rhi::BindlessAuthorization> authorization,
-        const rhi::RenderPipelineDesc& state,
-        std::string_view vertexEntry,
-        std::string_view fragmentEntry,
-        core::pmr::String& diagnostic,
-        const rhi::BindlessGraphicsPushRequest* push) const
-    {
-        diagnostic.clear();
-        if (!authorization || !authorization->issuedBy(this, authorization)
-            || authorization->plan().execution != rhi::BindlessExecution::Emulated
-            || (!authorization->plan().executable
-                && !rhi::semantics::OriginalBindlessPreparationLowering::hasPlan(
-                    authorization->plan(), 2u)
-                && !rhi::semantics::OriginalBindlessPreparationLowering::hasPlan(
-                    authorization->plan(), 3u)
-                && !rhi::semantics::OriginalBindlessPreparationLowering::hasPlan(
-                    authorization->plan(), 5u)
-                && !rhi::semantics::OriginalBindlessPreparationLowering::hasPlan(
-                    authorization->plan(), 11u)
-                && !rhi::semantics::OriginalBindlessPreparationLowering::hasPlan(
-                    authorization->plan(), 12u))
-            || authorization->plan().deviceIdentity != caps_.deviceIdentity
-            || authorization->plan().shaderPackageIdentity
-                != authorization->package().artifact().shaderPackageIdentity) {
-            diagnostic = "RHI-WEBGPU-BINDLESS-PIPELINE-AUTHORIZATION-INVALID";
-            return {};
-        }
-        return createWebGpuRhiAuthorizedBindlessRenderPipeline(
-            std::move(authorization), state, vertexEntry, fragmentEntry, diagnostic, push);
-    }
-
-protected:
-    std::uint64_t queryOriginalSnapshotBufferAllocation(
-        const rhi::BufferDesc& desc, const char*& diagnostic) const override
-    {
-        diagnostic = "RHI-WEBGPU-BINDLESS-SNAPSHOT-ALLOCATION-RUNTIME";
-        if (!registry_ || !webGpuNativeDeviceAvailable() || webGpuNativeDeviceLost())
-            return 0u;
-        // WebGPU's dedicated-buffer accounting uses the validated native size.
-        diagnostic = nullptr;
-        return desc.sizeBytes;
-    }
-
-    std::shared_ptr<const rhi::BindlessPreparedGraphicsBinding> prepareGraphicsBinding(
-        std::shared_ptr<const rhi::BindlessGraphicsBindingOwners> owners,
-        const rhi::BindlessGraphicsBindingBudget&,
-        core::pmr::String& diagnostic) const override
-    {
-        return prepareWebGpuOriginalBindlessGraphics(*this, std::move(owners), diagnostic);
-    }
-
-    std::shared_ptr<const rhi::BindlessPreparedComputeBinding> prepareComputeBinding(
-        std::shared_ptr<const rhi::BindlessComputeBindingOwners> owners,
-        const rhi::BindlessComputeBindingBudget&,
-        core::pmr::String& diagnostic) const override
-    {
-        return prepareWebGpuOriginalBindlessCompute(*this, std::move(owners), diagnostic);
-    }
-
-    rhi::ValidationResult validateIndirectProcessorSource(
-        const rhi::GpuBuffer& source) const override
-    {
-        if (!registry_ || caps_.indirectPacketStorageContractVersion != 1u
-            || !webGpuNativeDeviceAvailable())
-            return {false, "RHI-BINDLESS-INDIRECT-PROCESSOR-PREPARATION-UNAVAILABLE"};
-#if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
-        const auto registered = registry_->find(source.id());
-        const auto native = webGpuNativePayloadFor(source);
-        if (!registered || !native || !native->buffer || registered->buffer != native)
-            return {false, "RHI-BINDLESS-INDIRECT-PROCESSOR-SOURCE-DEVICE-MISMATCH"};
-        if (native->sizeBytes != source.desc().sizeBytes
-            || wgpuBufferGetSize(native->buffer) != native->sizeBytes
-            || (wgpuBufferGetUsage(native->buffer) & WGPUBufferUsage_Storage) == 0u)
-            return {false, "RHI-BINDLESS-INDIRECT-PROCESSOR-SOURCE-PAYLOAD-INVALID"};
-        return {true, {}};
-#else
-        return {false, "RHI-BINDLESS-INDIRECT-PROCESSOR-PREPARATION-UNAVAILABLE"};
-#endif
-    }
-
-    rhi::ValidationResult validateIndirectPacketCreation(
-        const rhi::BindlessLoweringPlan& plan) const override
-    {
-        if (caps_.indirectPacketStorageContractVersion != 1u || !registry_)
-            return {false, "RHI-BINDLESS-INDIRECT-PACKET-STORAGE-UNAVAILABLE"};
-        return validateSnapshotCreation(plan);
-    }
-
-    rhi::ValidationResult validateIndirectPacketPayload(
-        const rhi::BindlessIndirectPacket& packet) const override
-    {
-        const auto creation = validateIndirectPacketCreation(packet.consumerPlan());
-        if (!creation.success)
-            return creation;
-        const auto live = packet.validate();
-        if (!live.success)
-            return live;
-#if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
-        const std::array<const rhi::GpuBuffer*, 3> buffers{
-            packet.physicalArgs(), packet.instanceMappings(), packet.producerParameters()};
-        const std::array<std::uint64_t, 3> sizes{sizeof(rhi::DrawIndexedIndirectCommand),
-            sizeof(rhi::IndirectInstanceBase),
-            sizeof(rhi::ZeroBaseIndirectProducerParams)};
-        const std::array<WGPUBufferUsage, 3> usages{WGPUBufferUsage_Storage
-                | WGPUBufferUsage_Indirect | WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst,
-            WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst,
-            WGPUBufferUsage_Uniform | WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst};
-        for (std::size_t index = 0u; index < buffers.size(); ++index) {
-            const auto& buffer = *buffers[index];
-            const auto registered = registry_->find(buffer.id());
-            const auto native = webGpuNativePayloadFor(buffer);
-            if (!registered || registered->buffer != native || !native || !native->buffer)
-                return {false, "RHI-WEBGPU-INDIRECT-PACKET-REGISTRY-MISMATCH"};
-            if (buffer.desc().sizeBytes != sizes[index] || native->sizeBytes != sizes[index]
-                || wgpuBufferGetSize(native->buffer) != sizes[index]
-                || (wgpuBufferGetUsage(native->buffer) & usages[index]) != usages[index]
-                || !buffer.hostWritesSealed() || !registered->gpuWritesSealed
-                || !registered->gpuTransferWritesSealed)
-                return {false, "RHI-WEBGPU-INDIRECT-PACKET-PAYLOAD-INVALID"};
-        }
-        return {true, {}};
-#else
-        return {false, "RHI-WEBGPU-INDIRECT-PACKET-NATIVE-UNAVAILABLE"};
-#endif
-    }
-
-    rhi::ValidationResult validateSnapshotCreation(
-        const rhi::BindlessLoweringPlan& plan) const override
-    {
-        if (plan.originalExecutionContractVersion) {
-            const auto lowering = rhi::semantics::OriginalBindlessExecutionLowering::lowering(
-                rhi::Backend::WebGPU, plan.originalExecutionContractVersion);
-            // Only the independent buffer Compute profile has a live
-            // queue/fault/map completion contract. Preparation cannot promote.
-            if (!lowering.executionAvailable || !lowering.completionAvailable
-                || lowering.diagnostic)
-                return {false, lowering.diagnostic};
-            if (!plan.success || !plan.executable || plan.originalPreparationContractVersion
-                || plan.execution != rhi::BindlessExecution::Emulated
-                || !rhi::semantics::OriginalBindlessExecutionLowering::capabilityAvailable(
-                    caps_, plan.originalExecutionContractVersion)
-                || caps_.faultReadbackContractVersion != 1u
-                || plan.deviceIdentity != caps_.deviceIdentity || !registry_
-                || !webGpuNativeDeviceAvailable() || webGpuNativeDeviceLost())
-                return {false, "RHI-WEBGPU-BINDLESS-ORIGINAL-EXECUTION-UNAVAILABLE"};
-            return {true, {}};
-        }
-        if (plan.originalPreparationContractVersion) {
-            const auto lowering = rhi::semantics::OriginalBindlessPreparationLowering::lowering(
-                rhi::Backend::WebGPU, plan.originalPreparationContractVersion);
-            if (!lowering.preparationAvailable || lowering.diagnostic || plan.executable
-                || plan.execution != rhi::BindlessExecution::Emulated
-                || plan.deviceIdentity != caps_.deviceIdentity || !caps_.limitsQueried
-                || !rhi::semantics::OriginalBindlessPreparationLowering::capabilityAvailable(
-                    caps_, plan.originalPreparationContractVersion)
-                || !registry_ || !webGpuNativeDeviceAvailable() || webGpuNativeDeviceLost())
-                return {false, "RHI-WEBGPU-BINDLESS-ORIGINAL-PREPARATION-UNAVAILABLE"};
-            return {true, {}};
-        }
-        if (plan.execution != rhi::BindlessExecution::Emulated || !plan.executable
-            || plan.deviceIdentity != caps_.deviceIdentity || !caps_.limitsQueried
-            || !caps_.executablePayload || caps_.faultReadbackContractVersion != 1u
-            || !webGpuNativeDeviceAvailable()) {
-            return {false, "RHI-WEBGPU-BINDLESS-SNAPSHOT-EXECUTION-UNAVAILABLE"};
-        }
-        return {true, {}};
-    }
-
-    rhi::ValidationResult validateAuthorization(const rhi::BindlessShaderPackage& package,
-        const rhi::BindlessSnapshot& snapshot) const override
-    {
-        if (snapshot.plan().originalPreparationContractVersion == 7u)
-            return {false, "RHI-BINDLESS-ORIGINAL-STORAGE-PREPARATION-SNAPSHOT-ONLY"};
-        if (rhi::semantics::OriginalBindlessPreparationLowering::hasMixedImageSnapshotPlan(
-                snapshot.plan()))
-            return {false, "RHI-BINDLESS-ORIGINAL-MIXED-IMAGE-SNAPSHOT-ONLY"};
-        const auto creation = validateSnapshotCreation(snapshot.plan());
-        if (!creation.success)
-            return creation;
-        const auto& artifact = package.artifact();
-        if (!artifact.additionalDomains.empty()
-            && !rhi::semantics::BindlessPipelineInterfaceContract::originalEmulatedBufferDomains(
-                artifact,
-                snapshot.plan().originalPreparationContractVersion
-                    ? snapshot.plan().originalPreparationContractVersion
-                    : snapshot.plan().originalExecutionContractVersion,
-                snapshot.plan().originalPreparationContractVersion != 0u))
-            return {false, "RHI-BINDLESS-PIPELINE-DOMAINS-EXECUTION-UNAVAILABLE"};
-        if (artifact.execution != rhi::BindlessExecution::Emulated
-            || (!snapshot.plan().executable
-                && !rhi::semantics::OriginalBindlessPreparationLowering::hasPlan(
-                    snapshot.plan(), 1u)
-                && !rhi::semantics::OriginalBindlessPreparationLowering::hasPlan(
-                    snapshot.plan(), 2u)
-                && !rhi::semantics::OriginalBindlessPreparationLowering::hasPlan(
-                    snapshot.plan(), 3u)
-                && !rhi::semantics::OriginalBindlessPreparationLowering::hasPlan(
-                    snapshot.plan(), 5u)
-                && !rhi::semantics::OriginalBindlessPreparationLowering::hasPlan(
-                    snapshot.plan(), 8u)
-                && !rhi::semantics::OriginalBindlessPreparationLowering::hasPlan(
-                    snapshot.plan(), 11u)
-                && !rhi::semantics::OriginalBindlessPreparationLowering::hasPlan(
-                    snapshot.plan(), 12u)
-                && !rhi::semantics::OriginalBindlessPreparationLowering::hasMixedImageResourcePlan(
-                    snapshot.plan()))
-            || snapshot.plan().execution != rhi::BindlessExecution::Emulated
-            || artifact.faultReportingContractVersion != 1u
-            || artifact.faultLatch.contractVersion != 1u || !snapshot.faultLatchBuffer()
-            || !snapshot.faultReadbackBuffer() || !snapshot.descriptorSet()) {
-            return {false, "RHI-WEBGPU-BINDLESS-AUTHORIZATION-PAYLOAD-INCOMPLETE"};
-        }
-        const auto latch = webGpuNativePayloadFor(*snapshot.faultLatchBuffer());
-        const auto readback = webGpuNativePayloadFor(*snapshot.faultReadbackBuffer());
-        const auto descriptors =
-            rhi::semantics::OriginalBindlessPreparationLowering::hasImageCellBindingPlan(
-                snapshot.plan())
-            ? prepareWebGpuOriginalImageCellDescriptors(snapshot)
-            : webGpuNativePayloadFor(*snapshot.descriptorSet());
-#if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
-        if (!latch || !latch->buffer || !readback || !readback->buffer || !descriptors
-            || descriptors->bindings.empty()) {
-            return {false, "RHI-WEBGPU-BINDLESS-AUTHORIZATION-NATIVE-PAYLOAD-MISSING"};
-        }
-#else
-        (void)latch;
-        (void)readback;
-        (void)descriptors;
-        return {false, "RHI-WEBGPU-BINDLESS-NATIVE-RUNTIME-UNAVAILABLE"};
-#endif
-        return {true, {}};
-    }
-
-private:
-    rhi::BindlessCapabilities caps_;
-    std::shared_ptr<WebGpuRhiResourceRegistry> registry_;
-    WebGpuRhiAllocator& allocator_;
-    std::shared_ptr<WebGpuProducerCompletionOwner> processorCompletion_;
-};
-
 } // namespace
 
-class WebGpuRhiDevice final : public rhi::GpuDevice {
+class WebGpuRhiDevice final : public rhi::GpuDevice, public rhi::ColdTextureInitializationBackend {
 public:
+    rhi::Result<core::UniquePtr<rhi::GpuTexture>> createPrivateColdTexture(
+        const rhi::TextureDesc& desc, const rhi::ColdTextureInitialization& input) override
+    {
+        using Output = rhi::Result<core::UniquePtr<rhi::GpuTexture>>;
+        core::UniquePtr<rhi::GpuTexture> texture;
+
+        struct Creation {
+            WebGpuRhiDevice& device;
+            const rhi::TextureDesc& desc;
+            core::UniquePtr<rhi::GpuTexture>& texture;
+            rhi::Status status;
+        } creation{*this, desc, texture};
+
+        const auto* diagnostic = createAndInitializeWebGpuColdTexture(
+            input,
+            &creation,
+            +[](void* context, WebGpuNativeTexturePayload*& result) noexcept -> const char* {
+                auto& creation = *static_cast<Creation*>(context);
+                try {
+                    auto texture = creation.device.executeTextureCreation(creation.desc);
+                    if (!texture) {
+                        creation.status = texture.status();
+                        return creation.status.diagnosticId();
+                    }
+                    auto published = creation.device.completeOriginalResourceCreation(
+                        std::move(texture).takeValue());
+                    if (!published) {
+                        creation.status = published.status();
+                        return creation.status.diagnosticId();
+                    }
+                    creation.texture = std::move(published).takeValue();
+                    if (!creation.texture)
+                        return "RHI-COLD-TEXTURE-CREATION";
+                    const auto payload = webGpuNativePayloadFor(*creation.texture);
+                    const auto registered = creation.device.registry_->find(creation.texture->id());
+                    if (!payload || !registered || registered->texture != payload)
+                        return "RHI-COLD-TEXTURE-ORIGINAL-RESOURCE";
+                    result = payload.get();
+                    return nullptr;
+                } catch (...) {
+                    return "RHI-COLD-TEXTURE-CREATION";
+                }
+            });
+        if (!creation.status)
+            return Output::failure(creation.status);
+        if (diagnostic)
+            return Output::failure(diagnostic);
+        return texture ? Output::success(std::move(texture))
+                       : Output::failure("RHI-COLD-TEXTURE-CREATION");
+    }
+
     explicit WebGpuRhiDevice(WebGpuRhiDeviceDesc desc, bool hostDiagnostic = false)
-        : desc_(std::move(desc)), hostDiagnostic_(hostDiagnostic),
-          allocator_({
-              desc_.label,
-              desc_.memoryBudgetBytes,
-              desc_.allowNativeHandleExposureToUpperLayers,
-          }),
+        : rhi::GpuDevice(desc.diagnosticSink), desc_(std::move(desc)),
+          hostDiagnostic_(hostDiagnostic), allocator_({
+                                               desc_.label,
+                                               desc_.memoryBudgetBytes,
+                                               desc_.allowNativeHandleExposureToUpperLayers,
+                                           }),
           commandStats_(arp::core::makeShared<WebGpuNativeCommandStats>()),
           swapchainStats_(arp::core::makeShared<WebGpuNativeSwapchainStats>()),
           stagingUploadPool_(
               arp::core::makeShared<WebGpuRhiStagingUploadPool>(uploadStagingPoolDescFor(desc_))),
-          queue_(commandStats_), ownedTextureReadbackExtension_(registry_),
-          bindless_(webGpuNativeDeviceLimits(),
-              registry_,
-              desc_.runtimeProfile.logicalFrameSlots,
-              allocator_)
+          queue_(commandStats_), ownedTextureReadbackExtension_(registry_)
     {
         desc_.capabilityContract.pushConstantUploadRingBudgetBytes =
             resolvePushConstantBudget(desc_).ringByteCapacity;
+        bindSubmissionQueue(queue_);
+        publishCapabilities(discoverCapabilities());
     }
 
     ~WebGpuRhiDevice() override { closeOriginalDeviceLifetimeForShutdown(); }
@@ -1012,8 +453,21 @@ public:
 
     void waitIdle() override
     {
+#if defined(__EMSCRIPTEN__)
+        const auto lowering = rhi::semantics::DeviceIdleLowering::lower(backend(), 2u);
+        if (lowering.disposition
+            != rhi::semantics::DeviceIdleLowering::Disposition::NativeCompletionRequired)
+            throw core::DiagnosticError(lowering.diagnostic);
+        const auto result = WebGpuNativeIdle::wait();
+        if (result == WebGpuNativeIdle::Result::Completed)
+            return;
+        throw core::DiagnosticError(result == WebGpuNativeIdle::Result::Unavailable
+                ? "RHI-WEBGPU-IDLE-COOPERATIVE-UNAVAILABLE"
+                : "RHI-WEBGPU-IDLE-NATIVE-FAILED");
+#else
         throw core::DiagnosticError(
             rhi::semantics::DeviceIdleLowering::lower(backend()).diagnostic);
+#endif
     }
 
     rhi::semantics::ShutdownDrainReport drainForShutdown(
@@ -1024,32 +478,53 @@ public:
             return rhi::semantics::rejectedShutdownDrainReport(
                 backend(), started, request, started);
         }
-        // Browser queue completion is callback-driven.  A synchronous host
-        // drain would either block the browser event loop or fake completion,
-        // neither of which preserves ShutdownDrain/1.
         rhi::semantics::ShutdownDrainReport report;
         report.backend = backend();
+#if defined(__EMSCRIPTEN__)
+        const auto result = WebGpuNativeIdle::wait(request.deadline);
+        if (result == WebGpuNativeIdle::Result::Completed) {
+            report.outcome = rhi::semantics::ShutdownDrainOutcome::Equivalent;
+            report.state = rhi::semantics::ShutdownDrainState::Completed;
+        } else if (result == WebGpuNativeIdle::Result::DeadlineExpired) {
+            report.state = rhi::semantics::ShutdownDrainState::DeadlineExpired;
+            report.diagnosticId = rhi::semantics::kShutdownDrainDeadlineExpiredDiagnostic;
+        } else {
+            report.diagnosticId = result == WebGpuNativeIdle::Result::Unavailable
+                ? "ARP-RHI-WEBGPU-SHUTDOWN-DRAIN-COOPERATIVE-UNAVAILABLE"
+                : "ARP-RHI-WEBGPU-SHUTDOWN-DRAIN-NATIVE-FAILED";
+        }
+#else
         report.diagnosticId = "ARP-RHI-WEBGPU-SHUTDOWN-DRAIN-DEADLINE-UNSUPPORTED";
+#endif
         rhi::semantics::finalizeShutdownDrainTiming(
             report, started, request, std::chrono::steady_clock::now());
         return report;
     }
 
-    bool timestampQueriesSupported() const override
+    bool discoverTimestampQueriesSupported() const
     {
         return webGpuNativeDeviceAvailable() && !webGpuNativeDeviceLost()
             && rhi::semantics::hasExecutableOptionalNativeFeature(
                 desc_.capabilityContract, rhi::semantics::NativeBackendFeature::TimestampQueries);
     }
 
-    bool transientAliasingSupported() const override { return false; }
+    bool discoverTransientAliasingSupported() const { return false; }
 
-    rhi::DeviceCapabilities capabilities() const override
+    bool backendDeviceLost() const noexcept override
+    {
+        return webGpuNativeDeviceLost()
+            || (!hostDiagnostic_ && !originalLossSource_.matchesCurrentDevice());
+    }
+
+    rhi::DeviceCapabilities discoverCapabilities() const
     {
         auto caps =
             rhi::makeSharedDeviceCapabilities(rhi::Backend::WebGPU, "RHI WebGPU", desc_.label);
         const bool nativeAvailable = webGpuNativeDeviceAvailable() && !webGpuNativeDeviceLost();
+        caps.explicitFeatures.ordinaryResourceOwnerReservation = false;
         caps.prototypeCommandBatch = webGpuNativePrototypeBatchCapabilities();
+        caps.ownedGraphicsCommandBatch = webGpuNativeOwnedGraphicsBatchCapabilities();
+        caps.ownedTransferCommandBatch = webGpuNativeOwnedTransferBatchCapabilities();
         // A writable profile can restrict the actual device; it cannot replace it.
         caps.core.graphics = nativeAvailable
             && desc_.runtimeProfile.requiredFeatures.sampledTextures
@@ -1090,7 +565,7 @@ public:
             {rhi::EngineFeature::Rg16FloatStorageTexture, {}},
             {rhi::EngineFeature::Rgba16FloatStorageTexture, {}},
             {rhi::EngineFeature::StorageBufferBinding, {}},
-            {rhi::EngineFeature::SceneGeometryRayQuery, {}},
+            {rhi::EngineFeature::StructuredStorageBufferPair, {}},
             {rhi::EngineFeature::IndirectDraw, {}},
         };
         auto plan =
@@ -1124,7 +599,7 @@ public:
             && compute.maxStorageBufferBindingSizeBytes != 0u;
         compute.mode =
             complete ? rhi::CapabilityMode::Native : rhi::CapabilityMode::DiagnosticFailure;
-        caps.features.timestampQueries = timestampQueriesSupported();
+        caps.features.timestampQueries = discoverTimestampQueriesSupported();
         caps.features.textureCompressionBc = hasFeature(
             desc_.capabilityContract, rhi::semantics::NativeBackendFeature::TextureCompressionBc);
         // R32SampledUpload/1 remains fail-closed until the browser/native
@@ -1142,8 +617,6 @@ public:
         caps.features.transientAliasing = false;
 
         caps.features.computeDispatch = caps.features.computeDispatch && caps.core.compute;
-        caps.features.sceneGeometryRayQuery =
-            caps.features.sceneGeometryRayQuery && caps.features.computeDispatch;
         if (!nativeAvailable)
             rhi::revokeUnavailableNativeDeviceCapabilities(caps);
         rhi::synchronizeExecutionStatuses(caps);
@@ -1178,17 +651,15 @@ public:
 
         if (desc_.uploadStagingByteCapacity != 0u && stagingUploadPool_) {
             const auto staging = stagingUploadPool_->stats();
-            if (staging.boundedCapacity) {
-                report.category(rhi::semantics::PhysicalBudgetCategory::UploadStaging) =
-                    rhi::semantics::observedPhysicalBudgetObservation(
-                        rhi::semantics::PhysicalBudgetUnit::Bytes,
-                        desc_.uploadStagingByteCapacity,
-                        staging.liveBytes,
-                        staging.peakBytes,
-                        staging.failedWriteCount,
-                        staging.liveSliceCount,
-                        staging.retiredSliceCount);
-            }
+            report.category(rhi::semantics::PhysicalBudgetCategory::UploadStaging) =
+                rhi::semantics::observedPhysicalBudgetObservation(
+                    rhi::semantics::PhysicalBudgetUnit::Bytes,
+                    desc_.uploadStagingByteCapacity,
+                    staging.liveBytes,
+                    staging.peakBytes,
+                    staging.failedWriteCount,
+                    staging.liveWriteCount,
+                    staging.releasedWriteCount);
         }
         if (descriptorCache_) {
             const auto descriptors = descriptorCache_->budgetStats();
@@ -1241,11 +712,11 @@ public:
 
     rhi::semantics::UploadStagingReadiness uploadStagingReadiness() const override
     {
-        const auto completed =
-            stagingUploadPool_ ? stagingUploadPool_->completedSubmissionSerial() : nullptr;
+        // Queue-write copies its CPU source synchronously; no GPU staging
+        // reservation is waiting for a completion epoch on this path.
         return {
             rhi::semantics::UploadStagingReadinessStatus::Available,
-            completed ? completed->load(std::memory_order_acquire) : 0u,
+            0u,
             nullptr,
         };
     }
@@ -1254,9 +725,6 @@ public:
 
     void* queryInterface(std::string_view extensionId) noexcept override
     {
-        if (extensionId == rhi::kExtensionBindlessCross) {
-            return static_cast<rhi::BindlessCrossExtension*>(&bindless_);
-        }
         if (extensionId == rhi::kExtensionTextureReadback) {
             return &textureReadbackExtension_;
         }
@@ -1267,30 +735,28 @@ public:
         return nullptr;
     }
 
-    arp::core::UniquePtr<rhi::GpuBuffer> createBuffer(const rhi::BufferDesc& bufferDesc) override
+private:
+    rhi::Result<core::UniquePtr<rhi::GpuBuffer>> executeBufferCreation(
+        const rhi::BufferDesc& bufferDesc) override
     {
         return createBufferWithInitializer(bufferDesc, {});
     }
 
-    core::UniquePtr<rhi::GpuBuffer> createBufferWithInitializer(
+    rhi::Result<core::UniquePtr<rhi::GpuBuffer>> createBufferWithInitializer(
         const rhi::BufferDesc& bufferDesc, const WebGpuNativeBufferInitializer& initializer)
     {
+        using BufferResult = rhi::Result<core::UniquePtr<rhi::GpuBuffer>>;
         if (const auto* id = rhi::HostVisibleDeviceLocalBufferContract::validate(
                 bufferDesc, rhi::Backend::WebGPU, false)) {
-            rhi::RhiErrorHandler::get().report(rhi::RhiSeverity::Error, id);
-            return {};
+            return BufferResult::failure(id);
         }
-        if (!creationRuntimeAdmitted())
-            return nullptr;
+        if (hostDiagnostic_ == webGpuNativeDeviceAvailable())
+            return BufferResult::failure("RHI-WEBGPU-NATIVE-DEVICE-UNAVAILABLE");
 
         std::pmr::string capabilityDiagnostic;
         if (!validateWebGpuBufferCapability(
                 bufferDesc, desc_.capabilityContract, capabilityDiagnostic)) {
-            std::cerr << "[arp-webgpu] buffer capability rejected label="
-                      << bufferDesc.label.c_str() << " reason=" << capabilityDiagnostic.c_str()
-                      << '\n';
-            publishWebGpuDeviceDiagnostic("capability-rejected", capabilityDiagnostic.c_str());
-            return nullptr;
+            return BufferResult::failure(capabilityDiagnostic);
         }
         const auto allocation = allocator_.allocate({
             bufferDesc.label,
@@ -1298,21 +764,32 @@ public:
             bufferDesc.memory,
         });
         if (!allocation.success) {
-            std::cerr << "[arp-webgpu] buffer allocation rejected label="
-                      << bufferDesc.label.c_str() << " bytes=" << bufferDesc.sizeBytes
-                      << " reason=" << allocation.diagnostics.c_str() << '\n';
-            return nullptr;
+            return BufferResult::failure(allocation.diagnostics);
         }
-        auto buffer = createWebGpuRhiBuffer(nextResourceId(),
+        auto created = createWebGpuRhiBuffer(nextResourceId(),
             bufferDesc,
             allocation,
             nativePayloadPolicy(),
             registry_,
             initializer);
-        if (buffer) {
-            registry_->registerBuffer(*buffer);
-        }
-        return completeOriginalResourceCreation(std::move(buffer));
+        if (!created)
+            return created;
+        auto buffer = std::move(created).takeValue();
+        registry_->registerBuffer(*buffer);
+        return BufferResult::success(std::move(buffer));
+    }
+
+public:
+    rhi::Result<core::UniquePtr<rhi::GpuBuffer>> createOriginalBufferWithInitializer(
+        const rhi::BufferDesc& desc, const WebGpuNativeBufferInitializer& initializer)
+    {
+        using BufferResult = rhi::Result<core::UniquePtr<rhi::GpuBuffer>>;
+        if (const auto current = availability(); !current.active())
+            return BufferResult::failure(current.diagnosticId);
+        auto candidate = createBufferWithInitializer(desc, initializer);
+        if (!candidate)
+            return candidate;
+        return completeOriginalResourceCreation(std::move(candidate).takeValue());
     }
 
     const char* captureOriginalGeometry(
@@ -1328,80 +805,91 @@ public:
         return observation.capture(buffer.id(), *registered);
     }
 
-    rhi::CommandValidationResult writeBuffer(rhi::GpuBuffer& buffer,
+private:
+    rhi::Status executeBufferWrite(rhi::GpuBuffer& buffer,
         const void* data,
         std::uint64_t sizeBytes,
         std::uint64_t offsetBytes = 0) override
     {
         if (buffer.hostWritesSealed())
-            return {false, "RHI-BUFFER-HOST-WRITES-SEALED", 0};
+            return rhi::Status::failure("RHI-BUFFER-HOST-WRITES-SEALED");
         if (!data || sizeBytes == 0u || offsetBytes > buffer.desc().sizeBytes
             || sizeBytes > buffer.desc().sizeBytes - offsetBytes) {
-            return {false, "WebGPU RHI buffer write desc is invalid", 0};
+            return rhi::Status::failure("WebGPU RHI buffer write desc is invalid");
         }
         if (!hasResourceUsage(buffer.desc().usage, rhi::ResourceUsage::CopyDst)) {
-            return {false, "WebGPU RHI buffer write requires CopyDst usage", 0};
+            return rhi::Status::failure("WebGPU RHI buffer write requires CopyDst usage");
         }
         if ((offsetBytes & 3u) != 0u || (sizeBytes & 3u) != 0u) {
-            return {false, "WebGPU RHI buffer write offset and size must be 4-byte aligned", 0};
+            return rhi::Status::failure(
+                "WebGPU RHI buffer write offset and size must be 4-byte aligned");
         }
         const auto nativePayload = webGpuNativePayloadFor(buffer);
         const auto registered = registry_->find(buffer.id());
-        if (!registered || registered->buffer != nativePayload) {
-            return {false, "RHI-WEBGPU-BUFFER-WRITE-DEVICE-MISMATCH", 0};
+        if (!registered
+            || !core::SharedOwnerProjection::sameOwner(registered->buffer, nativePayload)) {
+            return rhi::Status::failure("RHI-WEBGPU-BUFFER-WRITE-DEVICE-MISMATCH");
         }
         if (!nativePayload) {
-            return {false, "WebGPU RHI buffer write requires a native buffer payload", 0};
+            return rhi::Status::failure("WebGPU RHI buffer write requires a native buffer payload");
         }
-        std::pmr::string diagnostics;
-        if (!writeWebGpuNativeBufferPayload(
-                *nativePayload, data, sizeBytes, offsetBytes, diagnostics)) {
-            return {false, std::move(diagnostics), 0};
-        }
-        return {true, "", 1};
+        return writeWebGpuNativeBufferPayload(*nativePayload, data, sizeBytes, offsetBytes);
     }
 
-    arp::core::UniquePtr<rhi::GpuBufferView> createBufferView(
+public:
+private:
+    rhi::Result<core::UniquePtr<rhi::GpuBufferView>> executeBufferViewCreation(
         const rhi::GpuBuffer& buffer, const rhi::BufferViewDesc& viewDesc) override
     {
-        if (!creationRuntimeAdmitted())
-            return nullptr;
+        using ViewResult = rhi::Result<core::UniquePtr<rhi::GpuBufferView>>;
+        if (hostDiagnostic_ == webGpuNativeDeviceAvailable())
+            return ViewResult::failure("RHI-WEBGPU-NATIVE-DEVICE-UNAVAILABLE");
 
-        return createWebGpuRhiBufferView(nextResourceId(), buffer.id(), viewDesc);
+        return ViewResult::success(
+            createWebGpuRhiBufferView(nextResourceId(), buffer.id(), viewDesc));
     }
 
-    arp::core::UniquePtr<rhi::GpuTexture> createTexture(
+public:
+private:
+    rhi::Result<core::UniquePtr<rhi::GpuTexture>> executeTextureCreation(
         const rhi::TextureDesc& textureDesc) override
     {
-        if (!creationRuntimeAdmitted())
-            return nullptr;
+        if (hostDiagnostic_ == webGpuNativeDeviceAvailable())
+            return rhi::Result<core::UniquePtr<rhi::GpuTexture>>::failure(
+                "RHI-WEBGPU-NATIVE-DEVICE-UNAVAILABLE");
 
         return createTexturePayload(textureDesc, nullptr, nullptr);
     }
 
-    core::UniquePtr<rhi::GpuTexture> createOriginalContentTexturePayload(
+public:
+    rhi::Result<core::UniquePtr<rhi::GpuTexture>> createOriginalContentTexturePayload(
         const rhi::TextureDesc& desc,
         const rhi::OriginalTextureContentCreationContract::Decision& decision,
-        const rhi::OriginalTextureContentCreationBudget&,
-        const char*& diagnostic) override
+        const rhi::OriginalTextureContentCreationBudget&) override
     {
-        return createTexturePayload(desc, &decision, &diagnostic);
+        using TextureResult = rhi::Result<core::UniquePtr<rhi::GpuTexture>>;
+        const char* diagnostic = nullptr;
+        auto texture = createTexturePayload(desc, &decision, &diagnostic);
+        if (!texture)
+            return TextureResult::failure(diagnostic);
+        return completeOriginalResourceCreation(std::move(texture).takeValue());
     }
 
-    core::UniquePtr<rhi::GpuTexture> createTexturePayload(const rhi::TextureDesc& textureDesc,
+    rhi::Result<core::UniquePtr<rhi::GpuTexture>> createTexturePayload(
+        const rhi::TextureDesc& textureDesc,
         const rhi::OriginalTextureContentCreationContract::Decision* content,
         const char** diagnostic)
     {
-        std::pmr::string capabilityDiagnostic;
+        using TextureResult = rhi::Result<core::UniquePtr<rhi::GpuTexture>>;
+        const auto reject = [&](const char* id) -> TextureResult {
+            if (diagnostic)
+                *diagnostic = id;
+            return TextureResult::failure(id);
+        };
+        core::pmr::String capabilityDiagnostic;
         if (!validateWebGpuTextureCapability(
                 textureDesc, desc_.capabilityContract, capabilityDiagnostic)) {
-            if (diagnostic)
-                *diagnostic = "RHI-CANONICAL-CONTENT-CREATION-CAPABILITY";
-            std::cerr << "[arp-webgpu] texture capability rejected label="
-                      << textureDesc.label.c_str() << " reason=" << capabilityDiagnostic.c_str()
-                      << '\n';
-            publishWebGpuDeviceDiagnostic("capability-rejected", capabilityDiagnostic.c_str());
-            return nullptr;
+            return reject("RHI-CANONICAL-CONTENT-CREATION-CAPABILITY");
         }
         const auto allocation = allocator_.allocate({
             textureDesc.label,
@@ -1409,14 +897,7 @@ public:
             textureDesc.memory,
         });
         if (!allocation.success) {
-            if (diagnostic)
-                *diagnostic = "RHI-CANONICAL-CONTENT-CREATION-GPU-ALLOCATION";
-            std::cerr << "[arp-webgpu] texture allocation rejected label="
-                      << textureDesc.label.c_str()
-                      << " bytes=" << estimateWebGpuRhiTextureBytes(textureDesc)
-                      << " reason=" << allocation.diagnostics.c_str() << '\n';
-            publishWebGpuDeviceDiagnostic("allocation-rejected", allocation.diagnostics.c_str());
-            return nullptr;
+            return reject("RHI-CANONICAL-CONTENT-CREATION-GPU-ALLOCATION");
         }
         auto texture = content
             ? createWebGpuRhiTexture(nextResourceId(),
@@ -1429,125 +910,114 @@ public:
         if (texture) {
             registry_->registerTexture(*texture);
         } else {
-            if (diagnostic)
-                *diagnostic = "RHI-CANONICAL-CONTENT-CREATION-NATIVE-PAYLOAD";
-            publishWebGpuDeviceDiagnostic(
-                "native-resource-create-failed", textureDesc.label.c_str());
+            return reject("RHI-CANONICAL-CONTENT-CREATION-NATIVE-PAYLOAD");
         }
-        auto result = completeOriginalResourceCreation(std::move(texture));
-        if (diagnostic && !result && !*diagnostic)
-            *diagnostic = "RHI-CANONICAL-CONTENT-CREATION-REGISTRATION";
-        return result;
+        return TextureResult::success(std::move(texture));
     }
 
-    rhi::ResourceBarrierResult prepareTextureForPoolReuse(rhi::GpuTexture& texture) override
+private:
+    rhi::Status executeTexturePoolReuse(rhi::GpuTexture& texture) override
     {
-        if (texture.state() == rhi::ResourceState::Undefined) {
-            return {true,
-                "",
-                texture.id(),
-                rhi::ResourceState::Undefined,
-                rhi::ResourceState::Undefined,
-                true};
-        }
-        return transitionWebGpuRhiTexture(texture,
+        if (!webGpuRhiResourceRegistryMatches(texture, registry_))
+            return rhi::Status::failure("RHI-POOL-REUSE-TEXTURE-BACKEND-MISMATCH");
+        if (const auto* diagnostic = poolReuseStateDiagnostic(texture))
+            return rhi::Status::failure(diagnostic);
+        if (texture.state() == rhi::ResourceState::Undefined)
+            return rhi::Status::success();
+        const auto result = transitionWebGpuRhiTexture(texture,
             rhi::ResourceBarrierDesc{texture.id(),
                 rhi::defaultTextureSubresourceRange(texture.desc()),
                 texture.state(),
                 rhi::ResourceState::Undefined});
+        return result.status();
     }
 
-    rhi::ResourceBarrierResult prepareBufferForPoolReuse(rhi::GpuBuffer& buffer) override
+    rhi::Status executeBufferPoolReuse(rhi::GpuBuffer& buffer) override
     {
-        if (buffer.state() == rhi::ResourceState::Undefined) {
-            return {true,
-                "",
-                buffer.id(),
-                rhi::ResourceState::Undefined,
-                rhi::ResourceState::Undefined};
-        }
-        return transitionWebGpuRhiBuffer(buffer,
+        if (!webGpuRhiResourceRegistryMatches(buffer, registry_))
+            return rhi::Status::failure("RHI-POOL-REUSE-BUFFER-BACKEND-MISMATCH");
+        if (const auto* diagnostic = poolReuseStateDiagnostic(buffer))
+            return rhi::Status::failure(diagnostic);
+        if (buffer.state() == rhi::ResourceState::Undefined)
+            return rhi::Status::success();
+        const auto result = transitionWebGpuRhiBuffer(buffer,
             rhi::ResourceBarrierDesc{
                 buffer.id(), {}, buffer.state(), rhi::ResourceState::Undefined});
+        return result.status();
     }
 
-    rhi::TexturePlacementRequirements queryTexturePlacementRequirements(
+public:
+    ::arp::rhi::Result<::arp::rhi::TexturePlacementRequirements> executeTexturePlacementQuery(
         const rhi::TextureDesc& /*desc*/) override
     {
-        rhi::RhiErrorHandler::get().report(
-            rhi::RhiSeverity::Error, "RHI-WEBGPU-HEAP-PLACEMENT-UNAVAILABLE");
-        return {};
+        using Output = ::arp::rhi::Result<::arp::rhi::TexturePlacementRequirements>;
+        return Output::failure("RHI-WEBGPU-HEAP-PLACEMENT-UNAVAILABLE");
     }
 
-    arp::core::UniquePtr<rhi::GpuMemoryHeap> createMemoryHeap(
-        std::uint64_t sizeBytes, std::uint64_t alignmentBytes, rhi::MemoryUsage /*usage*/) override
+private:
+    rhi::Result<core::UniquePtr<rhi::GpuMemoryHeap>> executeMemoryHeapCreation(
+        std::uint64_t, std::uint64_t, rhi::MemoryUsage) override
     {
-        heapCreationAttempted_ = true;
-        rhi::RhiErrorHandler::get().report(
-            rhi::RhiSeverity::Error, "RHI-WEBGPU-HEAP-PLACEMENT-UNAVAILABLE");
-        (void)sizeBytes;
-        (void)alignmentBytes;
-        // WebGPU has no placed-resource or heap-aliasing primitive.  A
-        // size-only heap would make a Degraded capability look executable.
-        return nullptr;
+        // No placed-resource primitive; never publish a size-only heap.
+        return rhi::Result<core::UniquePtr<rhi::GpuMemoryHeap>>::failure(
+            "RHI-WEBGPU-HEAP-PLACEMENT-UNAVAILABLE");
     }
 
-    std::string_view lastMemoryHeapCreationDiagnostic() const override
-    {
-        return heapCreationAttempted_ ? "RHI-WEBGPU-HEAP-PLACEMENT-UNAVAILABLE" : "";
-    }
-
+public:
     /// WebGPU placed texture: aliasing is not supported by the WebGPU API.
     /// The capability-gated transient allocator uses ordinary pool allocation;
     /// this direct placed-resource entry point must fail closed.
-    arp::core::UniquePtr<rhi::GpuTexture> createPlacedTexture(const rhi::TextureDesc& desc,
-        const rhi::GpuMemoryHeap& /*heap*/,
-        std::uint64_t /*offsetBytes*/) override
+private:
+    rhi::Result<core::UniquePtr<rhi::GpuTexture>> executePlacedTextureCreation(
+        const rhi::TextureDesc&, const rhi::GpuMemoryHeap&, std::uint64_t) override
     {
-        rhi::RhiErrorHandler::get().report(
-            rhi::RhiSeverity::Error, "RHI-WEBGPU-HEAP-PLACEMENT-UNAVAILABLE");
-        (void)desc;
-        // Returning an independently allocated texture here would violate the
-        // placed-resource ownership contract.  WebGPU uses the ordinary pool
-        // allocation path when transient aliasing is degraded.
-        return nullptr;
+        return rhi::Result<core::UniquePtr<rhi::GpuTexture>>::failure(
+            "RHI-WEBGPU-HEAP-PLACEMENT-UNAVAILABLE");
     }
 
-    arp::core::UniquePtr<rhi::GpuTextureView> createTextureView(
+private:
+    rhi::Result<core::UniquePtr<rhi::GpuTextureView>> executeTextureViewCreation(
         const rhi::GpuTexture& texture, const rhi::TextureViewDesc& viewDesc) override
     {
-        if (!creationRuntimeAdmitted())
-            return nullptr;
+        if (hostDiagnostic_ == webGpuNativeDeviceAvailable())
+            return rhi::Result<core::UniquePtr<rhi::GpuTextureView>>::failure(
+                "RHI-WEBGPU-NATIVE-DEVICE-UNAVAILABLE");
 
-        auto view = createWebGpuRhiTextureView(
+        auto created = createWebGpuRhiTextureView(
             nextResourceId(), texture.id(), texture, viewDesc, nativePayloadPolicy(), registry_);
-        if (view) {
-            registry_->registerTextureView(*view);
-        }
-        return completeOriginalResourceCreation(std::move(view), &texture);
+        if (!created)
+            return rhi::Result<core::UniquePtr<rhi::GpuTextureView>>::failure(created.status());
+        auto view = std::move(created).takeValue();
+        registry_->registerTextureView(*view);
+        return rhi::Result<core::UniquePtr<rhi::GpuTextureView>>::success(std::move(view));
     }
 
-    arp::core::UniquePtr<rhi::GpuSampler> createSampler(
+public:
+    rhi::Result<core::UniquePtr<rhi::GpuSampler>> executeSamplerCreation(
         const rhi::SamplerDesc& samplerDesc) override
     {
-        if (!creationRuntimeAdmitted())
-            return nullptr;
-
+        using SamplerResult = rhi::Result<core::UniquePtr<rhi::GpuSampler>>;
+        if (hostDiagnostic_ == webGpuNativeDeviceAvailable())
+            return SamplerResult::failure("RHI-WEBGPU-NATIVE-DEVICE-UNAVAILABLE");
         auto sampler =
             createWebGpuRhiSampler(nextResourceId(), samplerDesc, nativePayloadPolicy(), registry_);
-        if (sampler) {
+        if (sampler)
             registry_->registerSampler(*sampler);
-        }
-        return completeOriginalResourceCreation(std::move(sampler));
+        return SamplerResult::success(std::move(sampler));
     }
 
-    arp::core::UniquePtr<rhi::PipelineLayout> createPipelineLayout(
-        const rhi::PipelineLayoutDesc& layoutDesc) override
+    ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::PipelineLayout>>
+    executePipelineLayoutCreation(const rhi::PipelineLayoutDesc& layoutDesc) override
     {
-        if (!creationRuntimeAdmitted())
-            return nullptr;
+        using Output = ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::PipelineLayout>>;
+        if (hostDiagnostic_ == webGpuNativeDeviceAvailable())
+            return Output::failure("RHI-WEBGPU-NATIVE-DEVICE-UNAVAILABLE");
 
-        return createWebGpuRhiPipelineLayout(layoutDesc);
+        {
+            auto candidate = createWebGpuRhiPipelineLayout(layoutDesc);
+            return candidate ? Output::success(std::move(candidate))
+                             : Output::failure("RHI-WEBGPU-PIPELINE-LAYOUT-CREATION-FAILED");
+        }
     }
 
     rhi::PipelineValidationReport validateRenderPipeline(
@@ -1562,194 +1032,111 @@ public:
         return validateWebGpuRhiComputePipeline(pipelineDesc);
     }
 
-    arp::core::UniquePtr<rhi::RenderPipeline> createRenderPipeline(
-        const rhi::RenderPipelineDesc& pipelineDesc) override
+    ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::RenderPipeline>>
+    executeRenderPipelineCreation(const rhi::RenderPipelineDesc& pipelineDesc) override
     {
-        if (!creationRuntimeAdmitted())
-            return nullptr;
+        using Output = ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::RenderPipeline>>;
+        if (hostDiagnostic_ == webGpuNativeDeviceAvailable())
+            return Output::failure("RHI-WEBGPU-NATIVE-DEVICE-UNAVAILABLE");
 
         // Capability lowering gate: run the L2 lowering decision (which
         // includes validateRenderPipelineState plus per-backend capability
         // checks) before delegating to the backend pipeline builder. A
         // descriptor the device cannot lower must fail closed instead of
         // producing a payload that silently drops the unsupported state.
-        const auto decision =
-            rhi::semantics::lowerRenderPipelineState(desc_.capabilityContract, pipelineDesc);
+        const auto decision = rhi::semantics::lowerRenderPipelineState(
+            desc_.capabilityContract, ::arp::rhi::buildRenderPipelineLoweringInput(pipelineDesc));
         if (!decision.success) {
-            rhi::RhiErrorHandler::get().report(
-                rhi::RhiSeverity::Error, decision.diagnostics.c_str());
-            return nullptr;
+            return Output::failure(decision.diagnostics.c_str());
         }
-        return createWebGpuRhiRenderPipeline(pipelineDesc, nativePayloadPolicy());
+        auto result = createWebGpuRhiRenderPipeline(pipelineDesc, nativePayloadPolicy());
+        if (!result)
+            return Output::failure(result.status());
+        auto pipeline = std::move(result).takeValue();
+        if (auto native = webGpuNativePayloadFor(*pipeline))
+            native->creationRegistry = registry_;
+        return Output::success(std::move(pipeline));
     }
 
-    arp::core::UniquePtr<rhi::ComputePipeline> createComputePipeline(
-        const rhi::ComputePipelineDesc& pipelineDesc) override
+    ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::ComputePipeline>>
+    executeComputePipelineCreation(const rhi::ComputePipelineDesc& pipelineDesc) override
     {
-        if (!creationRuntimeAdmitted())
-            return nullptr;
+        using Output = ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::ComputePipeline>>;
+        if (hostDiagnostic_ == webGpuNativeDeviceAvailable())
+            return Output::failure("RHI-WEBGPU-NATIVE-DEVICE-UNAVAILABLE");
 
         // Capability lowering gate: run the L2 compute lowering decision
         // (which includes validateComputePipelineState) before delegating to
         // the backend pipeline builder.
-        const auto decision =
-            rhi::semantics::lowerComputePipelineState(desc_.capabilityContract, pipelineDesc);
+        const auto decision = rhi::semantics::lowerComputePipelineState(
+            desc_.capabilityContract, ::arp::rhi::buildComputePipelineLoweringInput(pipelineDesc));
         if (!decision.success) {
-            rhi::RhiErrorHandler::get().report(
-                rhi::RhiSeverity::Error, decision.diagnostics.c_str());
-            return nullptr;
+            return Output::failure(decision.diagnostics.c_str());
         }
         return createWebGpuRhiComputePipeline(pipelineDesc, nativePayloadPolicy());
     }
 
-    core::UniquePtr<rhi::RenderPipeline> createAcceptedOriginalGraphicsPipeline(
+    rhi::Result<core::UniquePtr<rhi::RenderPipeline>> createAcceptedOriginalGraphicsPipeline(
         const rhi::RenderPipelineDesc& desc,
         const std::shared_ptr<const rhi::OriginalGraphicsPipelineCreation>& creation,
-        const std::shared_ptr<core::CpuMemoryQuota>& quota,
-        const char*& diagnostic) override
+        const std::shared_ptr<core::CpuMemoryQuota>& quota) override
     {
-        const auto decision =
-            rhi::semantics::lowerRenderPipelineState(desc_.capabilityContract, desc);
+        using CandidateResult = rhi::Result<core::UniquePtr<rhi::RenderPipeline>>;
+        const char* diagnostic = nullptr;
+        const auto decision = rhi::semantics::lowerRenderPipelineState(
+            desc_.capabilityContract, ::arp::rhi::buildRenderPipelineLoweringInput(desc));
         if (!decision.success) {
             diagnostic = "RHI-ACCEPTED-GRAPHICS-FACTORY-STATE";
-            return {};
+            return CandidateResult::failure(diagnostic);
         }
-        return WebGpuAcceptedOriginalGraphicsPipelineFactory::create(
+        auto candidate = WebGpuAcceptedOriginalGraphicsPipelineFactory::create(
             desc, creation, quota, diagnostic);
+        return candidate ? CandidateResult::success(std::move(candidate))
+                         : CandidateResult::failure(
+                               diagnostic ? diagnostic : "RHI-ORIGINAL-PIPELINE-FACTORY-FAILED");
     }
 
-    core::UniquePtr<rhi::ComputePipeline> createAcceptedOriginalComputePipeline(
+    rhi::Result<core::UniquePtr<rhi::ComputePipeline>> createAcceptedOriginalComputePipeline(
         const rhi::ComputePipelineDesc& desc,
         const std::shared_ptr<const rhi::OriginalComputePipelineCreation>& creation,
-        const std::shared_ptr<core::CpuMemoryQuota>& quota,
-        const char*& diagnostic) override
+        const std::shared_ptr<core::CpuMemoryQuota>& quota) override
     {
-        const auto decision =
-            rhi::semantics::lowerComputePipelineState(desc_.capabilityContract, desc);
+        using CandidateResult = rhi::Result<core::UniquePtr<rhi::ComputePipeline>>;
+        const char* diagnostic = nullptr;
+        const auto decision = rhi::semantics::lowerComputePipelineState(
+            desc_.capabilityContract, ::arp::rhi::buildComputePipelineLoweringInput(desc));
         if (!decision.success) {
             diagnostic = "RHI-ACCEPTED-COMPUTE-FACTORY-STATE";
-            return {};
+            return CandidateResult::failure(diagnostic);
         }
-        return WebGpuAcceptedOriginalComputePipelineFactory::create(
-            desc, creation, quota, diagnostic);
+        auto candidate =
+            WebGpuAcceptedOriginalComputePipelineFactory::create(desc, creation, quota, diagnostic);
+        return candidate ? CandidateResult::success(std::move(candidate))
+                         : CandidateResult::failure(
+                               diagnostic ? diagnostic : "RHI-ORIGINAL-PIPELINE-FACTORY-FAILED");
     }
 
-    arp::core::UniquePtr<rhi::DescriptorArena> createDescriptorArena(
-        const rhi::DescriptorArenaDesc& arenaDesc) override
+    ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::DescriptorArena>>
+    executeDescriptorArenaCreation(const rhi::DescriptorArenaDesc& arenaDesc) override
     {
-        if (!creationRuntimeAdmitted())
-            return nullptr;
+        using Output = ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::DescriptorArena>>;
+        if (hostDiagnostic_ == webGpuNativeDeviceAvailable())
+            return Output::failure("RHI-WEBGPU-NATIVE-DEVICE-UNAVAILABLE");
 
-        return createWebGpuRhiDescriptorArena(arenaDesc, registry_, nativePayloadPolicy());
-    }
-
-    core::UniquePtr<rhi::OriginalConformanceClearExecution> createConformanceClearExecution(
-        core::UniquePtr<rhi::ConformanceClearWorkload> workload,
-        const rhi::ConformanceClearExecutionRequest& request,
-        const std::shared_ptr<core::CpuMemoryQuota>& quota,
-        const char*& diagnostic) override
-    {
-        diagnostic = rhi::ConformanceClearExecutionContract::validate(request);
-        if (diagnostic)
-            return {};
-        if ((diagnostic = originalDeviceNativeLossDiagnostic()))
-            return {};
-        if (!quota || quota->limitBytes() != request.observation.maxCpuMetadataBytes) {
-            diagnostic = "RHI-CONFORMANCE-ORIGINAL-QUOTA";
-            return {};
-        }
-        try {
-            core::CpuMemoryQuotaScope scope(quota);
-            auto execution = core::makeUnique<WebGpuConformanceClearExecution>(
-                WebGpuConformanceClearExecution::Key{},
-                *this,
-                desc_.capabilityContract,
-                request,
-                quota);
-            diagnostic = execution->initialize(std::move(workload));
-            if (diagnostic)
-                return {};
-            return execution;
-        } catch (const std::bad_alloc&) {
-            diagnostic = "RHI-CONFORMANCE-ORIGINAL-CPU-ALLOCATION";
-            return {};
+        {
+            auto candidate =
+                createWebGpuRhiDescriptorArena(arenaDesc, registry_, nativePayloadPolicy());
+            return candidate ? Output::success(std::move(candidate))
+                             : Output::failure("RHI-WEBGPU-DESCRIPTOR-ARENA-CREATION-FAILED");
         }
     }
 
-    core::UniquePtr<rhi::OriginalConformanceSampledExecution> createConformanceSampledExecution(
-        core::UniquePtr<rhi::ConformanceSampledWorkload> workload,
-        const rhi::ConformanceSampledExecutionRequest& request,
-        const std::shared_ptr<core::CpuMemoryQuota>& quota,
-        const char*& diagnostic) override
+    ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::CommandEncoder>>
+    executeCommandEncoderCreation(const rhi::CommandEncoderDesc& commandDesc) override
     {
-        diagnostic = rhi::ConformanceSampledExecutionContract::validate(request);
-        if (!diagnostic)
-            diagnostic = request.artifacts.diagnostic();
-        if (!diagnostic)
-            diagnostic = originalDeviceNativeLossDiagnostic();
-        if (diagnostic)
-            return {};
-        if (!quota || quota->limitBytes() != request.execution.observation.maxCpuMetadataBytes) {
-            diagnostic = "RHI-CONFORMANCE-ORIGINAL-QUOTA";
-            return {};
-        }
-        try {
-            core::CpuMemoryQuotaScope scope(quota);
-            auto execution = core::makeUnique<WebGpuConformanceClearExecution>(
-                WebGpuConformanceClearExecution::Key{},
-                *this,
-                desc_.capabilityContract,
-                request.execution,
-                quota);
-            diagnostic = execution->initialize(std::move(workload), request);
-            if (diagnostic)
-                return {};
-            return execution;
-        } catch (const std::bad_alloc&) {
-            diagnostic = "RHI-CONFORMANCE-ORIGINAL-CPU-ALLOCATION";
-            return {};
-        }
-    }
-
-    core::UniquePtr<rhi::OriginalConformanceStorageMrtExecution>
-    createConformanceStorageMrtExecution(
-        core::UniquePtr<rhi::ConformanceStorageMrtWorkload> workload,
-        const rhi::ConformanceStorageMrtExecutionRequest& request,
-        const std::shared_ptr<core::CpuMemoryQuota>& quota,
-        const char*& diagnostic) override
-    {
-        diagnostic = rhi::ConformanceStorageMrtExecutionContract::validateWebGpu(request);
-        if (!diagnostic)
-            diagnostic = originalDeviceNativeLossDiagnostic();
-        if (diagnostic)
-            return {};
-        if (!quota || quota->limitBytes() != request.execution.observation.maxCpuMetadataBytes) {
-            diagnostic = "RHI-CONFORMANCE-ORIGINAL-QUOTA";
-            return {};
-        }
-        try {
-            core::CpuMemoryQuotaScope scope(quota);
-            auto execution = core::makeUnique<WebGpuConformanceClearExecution>(
-                WebGpuConformanceClearExecution::Key{},
-                *this,
-                desc_.capabilityContract,
-                request.execution,
-                quota);
-            diagnostic = execution->initialize(std::move(workload), request);
-            if (diagnostic)
-                return {};
-            return execution;
-        } catch (const std::bad_alloc&) {
-            diagnostic = "RHI-CONFORMANCE-ORIGINAL-CPU-ALLOCATION";
-            return {};
-        }
-    }
-
-    arp::core::UniquePtr<rhi::CommandEncoder> createCommandEncoder(
-        const rhi::CommandEncoderDesc& commandDesc) override
-    {
-        if (!creationRuntimeAdmitted())
-            return nullptr;
+        using Output = ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::CommandEncoder>>;
+        if (hostDiagnostic_ == webGpuNativeDeviceAvailable())
+            return Output::failure("RHI-WEBGPU-NATIVE-DEVICE-UNAVAILABLE");
 
         const auto pushBudget = resolvePushConstantBudget(desc_);
         return createWebGpuRhiCommandEncoder(commandDesc,
@@ -1757,84 +1144,100 @@ public:
             nativePayloadPolicy(),
             commandStats_,
             desc_.capabilityContract,
+            capabilities().prototypeCommandBatch,
             pushBudget.ringByteCapacity,
             desc_.runtimeProfile.limits.maxUniformBufferBindingSize,
             pushBudget.uniformOffsetAlignment,
-            bindless_.capabilities().executablePayload,
             stagingUploadPool_,
-            bindless_.processorCompletion());
+            capabilities().ownedGraphicsCommandBatch,
+            capabilities().ownedTransferCommandBatch);
     }
 
-    arp::core::UniquePtr<rhi::SecondaryCommandEncoder> createSecondaryCommandEncoder(
+    ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::SecondaryCommandEncoder>>
+    executeSecondaryCommandEncoderCreation(
         const rhi::SecondaryCommandEncoderDesc& commandDesc) override
     {
-        if (!creationRuntimeAdmitted())
-            return nullptr;
+        using Output =
+            ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::SecondaryCommandEncoder>>;
+        if (hostDiagnostic_ == webGpuNativeDeviceAvailable())
+            return Output::failure("RHI-WEBGPU-NATIVE-DEVICE-UNAVAILABLE");
 
         if (!commandDesc.allowCpuReplay) {
-            return nullptr;
+            return Output::failure("RHI-WEBGPU-SECONDARY-COMMAND-ENCODER-CREATION-FAILED");
         }
-        return createWebGpuRhiSecondaryCommandEncoder(commandDesc);
+        {
+            auto candidate =
+                createWebGpuRhiSecondaryCommandEncoder(commandDesc, desc_.capabilityContract);
+            return candidate
+                ? Output::success(std::move(candidate))
+                : Output::failure("RHI-WEBGPU-SECONDARY-COMMAND-ENCODER-CREATION-FAILED");
+        }
     }
 
-    arp::core::UniquePtr<rhi::RenderBundleEncoder> createRenderBundleEncoder(
-        const rhi::RenderBundleDesc& bundleDesc) override
+    ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::RenderBundleEncoder>>
+    executeRenderBundleEncoderCreation(const rhi::RenderBundleDesc& bundleDesc) override
     {
-        if (!creationRuntimeAdmitted())
-            return nullptr;
+        using Output = ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::RenderBundleEncoder>>;
+        if (hostDiagnostic_ == webGpuNativeDeviceAvailable())
+            return Output::failure("RHI-WEBGPU-NATIVE-DEVICE-UNAVAILABLE");
 
         return createWebGpuRhiRenderBundleEncoder(
-            bundleDesc, nativePayloadPolicy(), desc_.capabilityContract);
+            bundleDesc, nativePayloadPolicy(), desc_.capabilityContract, registry_);
     }
 
-    arp::core::UniquePtr<rhi::Swapchain> createSwapchain(
+    ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::Swapchain>> executeSwapchainCreation(
         const rhi::SwapchainDesc& swapchainDesc) override
     {
-        if (!creationRuntimeAdmitted())
-            return nullptr;
+        using Output = ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::Swapchain>>;
+        if (hostDiagnostic_ == webGpuNativeDeviceAvailable())
+            return Output::failure("RHI-WEBGPU-NATIVE-DEVICE-UNAVAILABLE");
 
         const auto policy = nativePayloadPolicy();
         std::printf("[wgpu-swap] policy enabled=%d required=%d surface='%s'\n",
             policy.enabled,
             policy.required,
             swapchainDesc.surfaceName.c_str());
-        return createWebGpuRhiSwapchain(swapchainDesc, policy, swapchainStats_, registry_);
+        {
+            auto candidate =
+                createWebGpuRhiSwapchain(swapchainDesc, policy, swapchainStats_, registry_);
+            return candidate ? Output::success(std::move(candidate))
+                             : Output::failure("RHI-WEBGPU-SWAPCHAIN-CREATION-FAILED");
+        }
     }
 
-    arp::core::UniquePtr<rhi::GpuFence> createFence() override
+    ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::GpuFence>> executeFenceCreation() override
     {
-        rhi::RhiErrorHandler::get().report(
-            rhi::RhiSeverity::Error, "RHI-WEBGPU-PUBLIC-FENCE-RESOURCE-GRAPH-UNAVAILABLE");
-        return nullptr;
+        using Output = ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::GpuFence>>;
+        return Output::failure("RHI-WEBGPU-PUBLIC-FENCE-RESOURCE-GRAPH-UNAVAILABLE");
     }
 
-    arp::core::UniquePtr<rhi::GpuSemaphore> createSemaphore() override { return nullptr; }
-
-    arp::core::UniquePtr<rhi::GpuTimelineSemaphore> createTimelineSemaphore(
-        uint64_t initialValue = 0) override
+    ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::GpuSemaphore>>
+    executeSemaphoreCreation() override
     {
-        if (!creationRuntimeAdmitted())
-            return nullptr;
+        using Output = ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::GpuSemaphore>>;
+        return Output::failure("RHI-WEBGPU-SEMAPHORE-CREATION-FAILED");
+    }
 
-        if (!creationRuntimeAdmitted())
-            return nullptr;
+    ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::GpuTimelineSemaphore>>
+    executeTimelineSemaphoreCreation(uint64_t initialValue = 0) override
+    {
+        using Output = ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::GpuTimelineSemaphore>>;
+        if (hostDiagnostic_ == webGpuNativeDeviceAvailable())
+            return Output::failure("RHI-WEBGPU-NATIVE-DEVICE-UNAVAILABLE");
 
         (void)initialValue;
         // Queue completion callbacks can retire backend-owned resources, but
         // WebGPU core cannot encode an L2 queue-side timeline wait/signal.
         // Never expose the callback counter as a timeline semaphore.
-        return nullptr;
+        return Output::failure("RHI-WEBGPU-TIMELINE-SEMAPHORE-CREATION-FAILED");
     }
 
-    arp::core::UniquePtr<rhi::QueryPool> createQueryPool(const rhi::QueryPoolDesc& desc) override
+    rhi::Result<core::UniquePtr<rhi::QueryPool>> executeQueryPoolCreation(
+        const rhi::QueryPoolDesc& desc) override
     {
-        if (!creationRuntimeAdmitted())
-            return nullptr;
-
-        if (!rhi::semantics::hasExecutableOptionalNativeFeature(
-                desc_.capabilityContract, rhi::semantics::NativeBackendFeature::TimestampQueries)) {
-            return nullptr;
-        }
+        if (hostDiagnostic_ == webGpuNativeDeviceAvailable())
+            return rhi::Result<core::UniquePtr<rhi::QueryPool>>::failure(
+                "RHI-WEBGPU-NATIVE-DEVICE-UNAVAILABLE");
         return createWebGpuRhiQueryPool(desc, desc_.capabilityContract);
     }
 
@@ -1855,24 +1258,34 @@ public:
     }
 
 private:
-    std::shared_ptr<rhi::OriginalDeviceNativeLossBinding> bindOriginalDeviceNativeLoss(
-        const rhi::OriginalDeviceLifetime::NativeLossReceiver& receiver,
+    rhi::Result<std::shared_ptr<rhi::OriginalDeviceNativeLossBinding>> bindOriginalDeviceNativeLoss(
+        const rhi::OriginalDeviceNativeLossReceiver& receiver,
         const rhi::OriginalDeviceNativeLossBudget& budget,
-        std::shared_ptr<core::CpuMemoryQuota> quota,
-        const char*& diagnostic) override
+        std::shared_ptr<core::CpuMemoryQuota> quota) override
     {
-        return originalLossSource_.prepare(receiver, budget, std::move(quota), diagnostic);
+        using Output = rhi::Result<std::shared_ptr<rhi::OriginalDeviceNativeLossBinding>>;
+        const char* diagnostic = nullptr;
+        auto binding = originalLossSource_.prepare(receiver, budget, std::move(quota), diagnostic);
+        if (!binding)
+            return Output::failure(
+                diagnostic ? diagnostic : "RHI-ORIGINAL-DEVICE-LOSS-PAYLOAD-MISSING");
+        return Output::success(std::move(binding));
     }
 
-    std::shared_ptr<rhi::OriginalDeviceNativeLossBinding> bindOriginalObservedNativeLoss(
-        const rhi::OriginalDeviceLifetime::NativeLossReceiver& receiver,
+    rhi::Result<std::shared_ptr<rhi::OriginalDeviceNativeLossBinding>>
+    bindOriginalObservedNativeLoss(const rhi::OriginalDeviceNativeLossReceiver& receiver,
         const rhi::OriginalDeviceNativeLossBudget& budget,
         const rhi::OriginalDeviceNativeLossObserverRequest& request,
-        std::shared_ptr<core::CpuMemoryQuota> quota,
-        const char*& diagnostic) override
+        std::shared_ptr<core::CpuMemoryQuota> quota) override
     {
-        return originalLossSource_.prepareObserved(
+        using Output = rhi::Result<std::shared_ptr<rhi::OriginalDeviceNativeLossBinding>>;
+        const char* diagnostic = nullptr;
+        auto binding = originalLossSource_.prepareObserved(
             receiver, budget, request, std::move(quota), diagnostic);
+        if (!binding)
+            return Output::failure(
+                diagnostic ? diagnostic : "RHI-ORIGINAL-DEVICE-LOSS-PAYLOAD-MISSING");
+        return Output::success(std::move(binding));
     }
 
     const char* validateOriginalNativeLossResource(
@@ -1923,7 +1336,7 @@ private:
         return originalLossSource_.validate(pipeline);
     }
 
-    WebGpuOriginalDeviceLossSource originalLossSource_;
+    WebGpuOriginalDeviceLossSource originalLossSource_{diagnosticLease()};
 
     rhi::GpuResourceId nextResourceId() { return rhi::allocateGpuResourceId(); }
 
@@ -1940,18 +1353,8 @@ private:
         };
     }
 
-    bool creationRuntimeAdmitted() const
-    {
-        if (hostDiagnostic_ != webGpuNativeDeviceAvailable())
-            return true;
-        rhi::RhiErrorHandler::get().report(
-            rhi::RhiSeverity::Error, "RHI-WEBGPU-NATIVE-DEVICE-UNAVAILABLE");
-        return false;
-    }
-
     WebGpuRhiDeviceDesc desc_;
     const bool hostDiagnostic_;
-    bool heapCreationAttempted_ = false;
     WebGpuRhiAllocator allocator_;
     std::shared_ptr<WebGpuNativeCommandStats> commandStats_;
     std::shared_ptr<WebGpuNativeSwapchainStats> swapchainStats_;
@@ -1961,7 +1364,6 @@ private:
     std::shared_ptr<WebGpuRhiResourceRegistry> registry_ =
         arp::core::makeShared<WebGpuRhiResourceRegistry>();
     WebGpuOwnedTextureReadbackExtension ownedTextureReadbackExtension_;
-    WebGpuBindlessCrossExtension bindless_;
     arp::core::UniquePtr<rhi::PipelineCache> pipelineCache_;
     arp::core::UniquePtr<rhi::DescriptorCache> descriptorCache_;
 
@@ -1992,10 +1394,10 @@ WebGpuRhiDeviceReport describeWebGpuRhiDevice(const WebGpuRhiDeviceDesc& desc)
     report.storageBufferPromotionValidated = desc.runtimeProfile.optionalFeatures.storageBuffer
         && hasFeature(
             desc.capabilityContract, rhi::semantics::NativeBackendFeature::StorageBufferBinding);
-    report.sceneGeometryRayQueryPromotionValidated =
-        desc.runtimeProfile.optionalFeatures.sceneGeometryRayQuery
-        && hasFeature(
-            desc.capabilityContract, rhi::semantics::NativeBackendFeature::SceneGeometryRayQuery);
+    report.structuredStorageBufferPairPromotionValidated =
+        desc.runtimeProfile.optionalFeatures.structuredStorageBufferPair
+        && hasFeature(desc.capabilityContract,
+            rhi::semantics::NativeBackendFeature::StructuredStorageBufferPair);
     report.backendDescriptorGroupsIntegrated = desc.enableBackendDescriptorGroups;
     report.backendDescriptorVocabularyHiddenFromPublicApi = true;
     report.pushConstantUploadRingEmulated = desc.enablePushConstantUploadRing;
@@ -2021,6 +1423,8 @@ WebGpuRhiDeviceReport describeWebGpuRhiDevice(const WebGpuRhiDeviceDesc& desc)
     report.backendOwnedUploadStagingSupported = true;
     report.uploadStagingNativeHandlesHidden = true;
     report.uploadStagingByteCapacity = desc.uploadStagingByteCapacity;
+    report.uploadStagingMetadataLowering = rhi::semantics::lowerUploadStagingMetadata(
+        rhi::Backend::WebGPU, desc.uploadStagingMetadata);
     report.uploadStagingBounded =
         desc.enablePushConstantUploadRing && report.uploadStagingByteCapacity > 0;
     report.publicDeviceRuntimeBackingRequired = desc.runtimeProfile.browserRuntime
@@ -2062,54 +1466,78 @@ WebGpuRhiDeviceReport describeWebGpuRhiDevice(const WebGpuRhiDeviceDesc& desc)
     report.perFrameShaderCompilationAllowed = desc.allowPerFrameShaderCompilation;
 
     if (desc.runtimeProfile.backend != rhi::Backend::WebGPU) {
-        report.diagnostics = "WebGPU RHI device requires a WebGPU runtime profile";
+        report.creationStatus =
+            rhi::Status::failure("WebGPU RHI device requires a WebGPU runtime profile");
+        report.diagnostics = report.creationStatus.diagnosticId();
         return report;
     }
     if (desc.runtimeProfile.status == rhi::WebGpuRuntimeProfileStatus::DiagnosticFailure) {
-        report.diagnostics = "WebGPU RHI device requires a valid runtime profile";
+        report.creationStatus =
+            rhi::Status::failure("WebGPU RHI device requires a valid runtime profile");
+        report.diagnostics = report.creationStatus.diagnosticId();
         arp::core::appendDiagnostic(report.diagnostics, desc.runtimeProfile.diagnostics);
         return report;
     }
     if (!desc.runtimeProfile.browserRuntime || !desc.runtimeProfile.canvasSurface) {
-        report.diagnostics = "WebGPU RHI device requires browser canvas runtime facts";
+        report.creationStatus =
+            rhi::Status::failure("WebGPU RHI device requires browser canvas runtime facts");
+        report.diagnostics = report.creationStatus.diagnosticId();
         return report;
     }
     if (desc.runtimeProfile.status == rhi::WebGpuRuntimeProfileStatus::PlatformValidated
         && !report.runtimeCapabilityPromotedFromProbe) {
-        report.diagnostics = "WebGPU RHI device requires runtime capability promotion from a "
-                             "queried runtime profile";
+        report.creationStatus =
+            rhi::Status::failure("WebGPU RHI device requires runtime capability promotion from a "
+                                 "queried runtime profile");
+        report.diagnostics = report.creationStatus.diagnosticId();
         return report;
     }
     if (desc.runtimeProfile.status != rhi::WebGpuRuntimeProfileStatus::PlatformValidated
         && desc.capabilityContract.queriedFromNativeDevice) {
-        report.diagnostics = "WebGPU RHI device cannot promote unqueried runtime capabilities";
+        report.creationStatus =
+            rhi::Status::failure("WebGPU RHI device cannot promote unqueried runtime capabilities");
+        report.diagnostics = report.creationStatus.diagnosticId();
         return report;
     }
     std::pmr::string capabilityContractDiagnostic;
     if (!validateWebGpuCapabilityContract(desc, capabilityContractDiagnostic)) {
+        report.creationStatus = rhi::Status::failure("RHI-WEBGPU-DEVICE-CAPABILITY-CONTRACT");
         report.diagnostics = std::move(capabilityContractDiagnostic);
         return report;
     }
     if (!hasFeature(desc.capabilityContract, rhi::semantics::NativeBackendFeature::RuntimeLimits)
         || !hasFeature(desc.capabilityContract,
             rhi::semantics::NativeBackendFeature::OptionalRuntimeFeatures)) {
-        report.diagnostics = "WebGPU RHI device requires runtime limits and optional feature facts";
+        report.creationStatus = rhi::Status::failure(
+            "WebGPU RHI device requires runtime limits and optional feature facts");
+        report.diagnostics = report.creationStatus.diagnosticId();
         return report;
     }
     if (desc.requireComputeStorageRuntimePromotion
         && (!report.runtimeCapabilityPromotedFromProbe || !report.computePromotionValidated
             || !report.storageTexturePromotionValidated
             || !report.storageBufferPromotionValidated)) {
-        report.diagnostics =
-            "WebGPU RHI device requires truthful runtime compute/storage promotion";
+        report.creationStatus = rhi::Status::failure(
+            "WebGPU RHI device requires truthful runtime compute/storage promotion");
+        report.diagnostics = report.creationStatus.diagnosticId();
         return report;
     }
     if (!desc.enableBackendDescriptorGroups) {
-        report.diagnostics = "WebGPU RHI device requires backend-owned descriptor groups";
+        report.creationStatus =
+            rhi::Status::failure("WebGPU RHI device requires backend-owned descriptor groups");
+        report.diagnostics = report.creationStatus.diagnosticId();
+        return report;
+    }
+    if (report.uploadStagingMetadataLowering.diagnostic) {
+        report.creationStatus =
+            rhi::Status::failure(report.uploadStagingMetadataLowering.diagnostic);
+        report.diagnostics = report.creationStatus.diagnosticId();
         return report;
     }
     if (desc.uploadStagingByteCapacity == 0u) {
-        report.diagnostics = "WebGPU RHI device requires a declared upload staging budget";
+        report.creationStatus =
+            rhi::Status::failure("WebGPU RHI device requires a declared upload staging budget");
+        report.diagnostics = report.creationStatus.diagnosticId();
         return report;
     }
     if (!desc.enablePushConstantUploadRing
@@ -2117,18 +1545,22 @@ WebGpuRhiDeviceReport describeWebGpuRhiDevice(const WebGpuRhiDeviceDesc& desc)
         || pushBudget.ringByteCapacity == 0u || pushBudget.uniformOffsetAlignment == 0u
         || desc.runtimeProfile.limits.maxUniformBufferBindingSize
             < rhi::kL2AtomicPushConstantLimitBytes) {
-        report.diagnostics =
-            "WebGPU RHI device requires a declared, aligned push-constant upload-ring budget";
+        report.creationStatus = rhi::Status::failure(
+            "WebGPU RHI device requires a declared, aligned push-constant upload-ring budget");
+        report.diagnostics = report.creationStatus.diagnosticId();
         return report;
     }
     if (!desc.enableCanvasLifecycleDiagnostics || !desc.enableResizeDiagnostics
         || !desc.enableSurfaceLostDiagnostics || !desc.enableHiddenTabFrameSkipping) {
-        report.diagnostics =
-            "WebGPU RHI device requires resize, surface-lost, and hidden-tab lifecycle diagnostics";
+        report.creationStatus = rhi::Status::failure(
+            "WebGPU RHI device requires resize, surface-lost, and hidden-tab lifecycle diagnostics");
+        report.diagnostics = report.creationStatus.diagnosticId();
         return report;
     }
     if (desc.allowBlockingSurfaceAcquire) {
-        report.diagnostics = "WebGPU RHI device must use bounded canvas surface synchronization";
+        report.creationStatus = rhi::Status::failure(
+            "WebGPU RHI device must use bounded canvas surface synchronization");
+        report.diagnostics = report.creationStatus.diagnosticId();
         return report;
     }
 
@@ -2140,6 +1572,7 @@ WebGpuRhiDeviceReport describeWebGpuRhiDevice(const WebGpuRhiDeviceDesc& desc)
         desc.allowPerDrawPipelineCreation,
         desc.allowPerFrameShaderCompilation);
     if (!invariants.success) {
+        report.creationStatus = invariants.creationStatus;
         report.diagnostics = invariants.diagnostics;
         return report;
     }
@@ -2215,9 +1648,9 @@ core::UniquePtr<rhi::GpuBuffer> createWebGpuRhiOriginalGeometryBuffer(rhi::GpuDe
         diagnostic = "RHI-WEBGPU-GEOMETRY-CONTENT-MAPPED-SIZE-ALIGNMENT";
         return {};
     }
-    auto result = original->createBufferWithInitializer(desc, initializer);
+    auto result = original->createOriginalBufferWithInitializer(desc, initializer);
     diagnostic = result ? nullptr : "RHI-WEBGPU-GEOMETRY-CONTENT-CREATE";
-    return result;
+    return result ? std::move(result).takeValue() : core::UniquePtr<rhi::GpuBuffer>{};
 }
 
 const char* captureWebGpuRhiOriginalGeometryBuffer(rhi::GpuDevice& device,
@@ -2229,35 +1662,41 @@ const char* captureWebGpuRhiOriginalGeometryBuffer(rhi::GpuDevice& device,
                     : "RHI-WEBGPU-GEOMETRY-CONTENT-DEVICE";
 }
 
-arp::core::UniquePtr<rhi::GpuDevice> createWebGpuRhiDevice(const WebGpuRhiDeviceDesc& desc)
+rhi::Result<arp::core::UniquePtr<rhi::GpuDevice>> createWebGpuRhiDevice(
+    const WebGpuRhiDeviceDesc& desc)
 {
+    using Output = rhi::Result<arp::core::UniquePtr<rhi::GpuDevice>>;
     if (!webGpuNativeDeviceAvailable()) {
-        rhi::RhiErrorHandler::get().report(
-            rhi::RhiSeverity::Error, "RHI-WEBGPU-NATIVE-DEVICE-UNAVAILABLE");
-        return nullptr;
+        return Output::failure("RHI-WEBGPU-NATIVE-DEVICE-UNAVAILABLE");
     }
-    if (!describeWebGpuRhiDevice(desc).success) {
-        return nullptr;
+    try {
+        const auto report = describeWebGpuRhiDevice(desc);
+        if (!report.creationStatus)
+            return Output::failure(report.creationStatus);
+        return Output::success(arp::core::makeUnique<WebGpuRhiDevice>(desc));
+    } catch (const std::bad_alloc&) {
+        return Output::failure("RHI-DEVICE-CREATION-ALLOCATION");
     }
-    return arp::core::makeUnique<WebGpuRhiDevice>(desc);
 }
 
-arp::core::UniquePtr<rhi::GpuDevice> createWebGpuRhiHostDiagnosticDevice(
+rhi::Result<arp::core::UniquePtr<rhi::GpuDevice>> createWebGpuRhiHostDiagnosticDevice(
     const WebGpuRhiDeviceDesc& desc, std::uint32_t contractVersion)
 {
+    using Output = rhi::Result<arp::core::UniquePtr<rhi::GpuDevice>>;
     if (contractVersion != 1u) {
-        rhi::RhiErrorHandler::get().report(
-            rhi::RhiSeverity::Error, "RHI-HOST-DIAGNOSTIC-DEVICE-VERSION");
-        return nullptr;
+        return Output::failure("RHI-HOST-DIAGNOSTIC-DEVICE-VERSION");
     }
     if (webGpuNativeDeviceAvailable()) {
-        rhi::RhiErrorHandler::get().report(
-            rhi::RhiSeverity::Error, "RHI-HOST-DIAGNOSTIC-DEVICE-NATIVE-RUNTIME");
-        return nullptr;
+        return Output::failure("RHI-HOST-DIAGNOSTIC-DEVICE-NATIVE-RUNTIME");
     }
-    if (!describeWebGpuRhiDevice(desc).success)
-        return nullptr;
-    return arp::core::makeUnique<WebGpuRhiDevice>(desc, true);
+    try {
+        const auto report = describeWebGpuRhiDevice(desc);
+        if (!report.creationStatus)
+            return Output::failure(report.creationStatus);
+        return Output::success(arp::core::makeUnique<WebGpuRhiDevice>(desc, true));
+    } catch (const std::bad_alloc&) {
+        return Output::failure("RHI-DEVICE-CREATION-ALLOCATION");
+    }
 }
 
 WebGpuNativeCommandStats inspectWebGpuRhiNativeCommandStats(const rhi::GpuDevice& device)

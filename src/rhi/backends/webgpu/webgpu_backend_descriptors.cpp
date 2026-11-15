@@ -5,17 +5,14 @@
 #include "rhi/backends/webgpu/webgpu_completed_texture_publication.h"
 #include "rhi/backends/webgpu/webgpu_native_payloads.h"
 #include "rhi/backends/webgpu/webgpu_ordinary_descriptor_observation.h"
-#include "rhi/frontend/bindless_snapshot.h"
-#include "rhi/frontend/command_sources.h"
-#include "rhi/frontend/descriptor_buffer_write_validation.h"
-#include "rhi/frontend/descriptor_resource_validation.h"
-#include "rhi/frontend/descriptor_state_copy.h"
-#include "rhi/frontend/descriptor_table_publication.h"
-#include "rhi/frontend/descriptor_whole_buffer_binding.h"
-#include "rhi/frontend/resource_leases.h"
-#include "rhi/semantics/bindless_ordinary_color_domain.h"
-#include "rhi/semantics/bindless_ordinary_depth_pipeline.h"
-#include "rhi/semantics/bindless_original_preparation_lowering.h"
+#include "rhi/frontend/command/command_sources.h"
+#include "rhi/frontend/descriptor/descriptor_buffer_write_validation.h"
+#include "rhi/frontend/descriptor/descriptor_general_write_validation.h"
+#include "rhi/frontend/descriptor/descriptor_resource_validation.h"
+#include "rhi/frontend/descriptor/descriptor_state_copy.h"
+#include "rhi/frontend/descriptor/descriptor_table_publication.h"
+#include "rhi/frontend/descriptor/descriptor_whole_buffer_binding.h"
+#include "rhi/frontend/resource/resource_leases.h"
 
 #include <algorithm>
 #include <memory>
@@ -529,103 +526,6 @@ public:
             if (publication.cellIdentity || publication.colorPublicationVersion == 6u)
                 return nullptr;
         return isCurrentAllocation() ? nativePayload_ : nullptr;
-    }
-
-    std::shared_ptr<WebGpuNativeDescriptorGroupPayload> imageCellPayload(
-        const rhi::BindlessSnapshot& snapshot) const
-    {
-        if (snapshot.descriptorSet() != this
-            || !rhi::semantics::OriginalBindlessPreparationLowering::hasImageCellBindingPlan(
-                snapshot.plan())
-            || !isCurrentAllocation() || !nativePayload_ || completedTextures_.empty())
-            return {};
-        bool storage = false;
-        const bool produced =
-            rhi::semantics::OriginalBindlessPreparationLowering::hasProducedImageReadPlan(
-                snapshot.plan());
-        for (const auto& binding : layout_.bindings) {
-            if (binding.stages != rhi::ShaderStage::Compute
-                || !validateBindingElement(binding.binding, 0u).success)
-                return {};
-            if (binding.type == rhi::DescriptorType::SampledTexture
-                || binding.type == rhi::DescriptorType::StorageTexture) {
-                const auto proof = std::find_if(
-                    completedTextures_.begin(), completedTextures_.end(), [&](const auto& p) {
-                        return p.write.binding == binding.binding;
-                    });
-                if (proof == completedTextures_.end()
-                    || rhi::semantics::OriginalBindlessPreparationLowering::imageProofDiagnostic(
-                        snapshot.plan(),
-                        binding,
-                        bool(proof->depthContent),
-                        bool(proof->cellIdentity)))
-                    return {};
-                if (produced
-                    && !rhi::OriginalTextureCellDescriptorContract::isProducedImageRead(
-                        proof->cellRequest.contractVersion))
-                    return {};
-                storage =
-                    storage || produced || binding.type == rhi::DescriptorType::StorageTexture;
-            }
-        }
-        return storage ? nativePayload_ : nullptr;
-    }
-
-    std::shared_ptr<WebGpuNativeDescriptorGroupPayload> originalOrdinaryGraphicsPayload(
-        const rhi::OriginalCommandDescriptorSetSource& source, bool depthScope) const
-    {
-        using Domain = rhi::semantics::OriginalBindlessOrdinaryColorDomain;
-        if (source.originalObject() != this || !isCurrentAllocation() || !nativePayload_
-            || !nativePayload_->sharedOwnerMatches(nativePayload_)
-            || source.frozenElements().size() != writes_.size()
-            || nativePayload_->bindings.size() != writes_.size())
-            return {};
-        std::size_t images = 0u;
-        for (const auto& element : source.frozenElements()) {
-            const auto& write = element.declaration.write;
-            const auto* binding = findBinding(write.binding);
-            if (!binding || !validateBindingElement(write.binding, write.arrayElement).success)
-                return {};
-            if (binding->type == rhi::DescriptorType::UniformBuffer
-                || binding->type == rhi::DescriptorType::ReadOnlyStorageBuffer
-                || binding->type == rhi::DescriptorType::StorageBuffer)
-                continue;
-            const bool depthBinding = binding->depthTexture || binding->comparisonSampler;
-            if (depthScope && depthBinding
-                    ? rhi::semantics::OriginalBindlessOrdinaryDepthPipelineDeclaration::inspect(
-                          rhi::Backend::WebGPU, *binding)
-                        != nullptr
-                    : !Domain::acceptsGraphicsBinding(*binding))
-                return {};
-            if (binding->type == rhi::DescriptorType::Sampler)
-                continue;
-            const auto* owner =
-                std::get_if<std::shared_ptr<const rhi::OriginalCommandTextureViewSource>>(
-                    &element.resourceOwner);
-            const auto proof = std::find_if(
-                completedTextures_.begin(), completedTextures_.end(), [&](const auto& p) {
-                    return rhi::descriptorBindingWriteMatches(p.write, write);
-                });
-            if (!owner || !*owner || proof == completedTextures_.end() || proof->cellIdentity
-                || !core::SharedOwnerProjection::sameOwner(proof->source, *owner))
-                return {};
-            if (depthScope && binding->depthTexture) {
-                if (!proof->depthContent || proof->content
-                    || proof->depthContent.get() != element.completedDepth.get()
-                    || !core::SharedOwnerProjection::sameOwner(
-                        proof->depthContent, element.completedDepth))
-                    return {};
-            } else if (!proof->content || proof->depthContent
-                || proof->colorPublicationVersion != 6u
-                || Domain::completedViewDiagnostic(
-                    (*owner)->originalParentLease()->originalObject()->desc(),
-                    (*owner)->originalObject()->desc(),
-                    proof->content->controlVersion(),
-                    3u))
-                return {};
-            ++images;
-        }
-        return images == completedTextures_.size() ? nativePayload_ : nullptr;
     }
 
     const auto& registry() const noexcept { return registry_; }
@@ -1327,8 +1227,11 @@ private:
         // All checks precede this allocation-free publication. Both storage
         // arrays and the native candidate were allocated in cold preparation.
         for (std::size_t i = 0u; i < writes.size(); ++i)
-            descriptors_[i] = {
-                writes[i].write, nullptr, depthCandidate_->bindings[i].textureView, nullptr, true};
+            descriptors_[i] = {writes[i].write,
+                nullptr,
+                depthCandidate_->bindingPayloads()[i].textureView,
+                nullptr,
+                true};
         writtenDescriptors_.swap(depthCandidate_->depthCandidateIndices());
         depthCandidate_->commitOriginalFinite();
         nativePayload_.swap(depthCandidate_);
@@ -1457,22 +1360,25 @@ public:
         return {true, "", setIndex, capacity};
     }
 
-    arp::core::UniquePtr<rhi::DescriptorSet> allocateDescriptorSet(
+    ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::DescriptorSet>> allocateDescriptorSet(
         const rhi::DescriptorSetDesc& desc) override
-    {
+    try {
+        using Output = ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::DescriptorSet>>;
         auto copied = arp::rhi::DescriptorStateCopy::copy(desc);
-        return core::withMutationRollback(
-            [&]() -> core::UniquePtr<rhi::DescriptorSet> {
-                auto allocation = allocateSet(copied.layout);
-                return allocation.success
-                    ? arp::core::makeUnique<WebGpuRhiDescriptorSet>(allocation,
-                          std::move(copied.layout),
-                          registry_,
-                          nativePayloadPolicy_,
-                          generation_)
-                    : nullptr;
-            },
-            stats_);
+        core::MutationSnapshot snapshot0(stats_);
+        core::MutationJournal journal;
+        if (!(snapshot0.prepare(journal)))
+            throw core::DiagnosticError("RHI-DESCRIPTOR-ALLOCATION-JOURNAL");
+        auto allocation = allocateSet(copied.layout);
+        if (!allocation.success)
+            return Output::failure(allocation.diagnostics.c_str());
+        auto candidate = arp::core::makeUnique<WebGpuRhiDescriptorSet>(
+            allocation, std::move(copied.layout), registry_, nativePayloadPolicy_, generation_);
+        journal.commit();
+        return Output::success(std::move(candidate));
+    } catch (const std::bad_alloc&) {
+        return ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::DescriptorSet>>::failure(
+            "RHI-DESCRIPTOR-ALLOCATION-CPU-ALLOCATION");
     }
 
     rhi::DescriptorTableAllocation allocateTable(const rhi::DescriptorTableDesc& desc) override
@@ -1513,32 +1419,37 @@ public:
         return {true, "", tableIndex, desc.capacity};
     }
 
-    arp::core::UniquePtr<rhi::DescriptorTable> allocateDescriptorTable(
+    ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::DescriptorTable>> allocateDescriptorTable(
         const rhi::DescriptorTableDesc& desc) override
-    {
+    try {
+        using Output = ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::DescriptorTable>>;
         auto copied = arp::rhi::DescriptorStateCopy::copy(desc);
-        return core::withMutationRollback(
-            [&]() -> core::UniquePtr<rhi::DescriptorTable> {
-                auto allocation = allocateTable(copied);
-                return allocation.success
-                    ? arp::core::makeUnique<WebGpuRhiDescriptorTable>(allocation,
-                          std::move(copied),
-                          registry_,
-                          nativePayloadPolicy_,
-                          generation_)
-                    : nullptr;
-            },
-            stats_);
+        core::MutationSnapshot snapshot0(stats_);
+        core::MutationJournal journal;
+        if (!(snapshot0.prepare(journal)))
+            throw core::DiagnosticError("RHI-DESCRIPTOR-ALLOCATION-JOURNAL");
+        auto allocation = allocateTable(copied);
+        if (!allocation.success)
+            return Output::failure(allocation.diagnostics.c_str());
+        auto candidate = arp::core::makeUnique<WebGpuRhiDescriptorTable>(
+            allocation, std::move(copied), registry_, nativePayloadPolicy_, generation_);
+        journal.commit();
+        return Output::success(std::move(candidate));
+    } catch (const std::bad_alloc&) {
+        return ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::DescriptorTable>>::failure(
+            "RHI-DESCRIPTOR-ALLOCATION-CPU-ALLOCATION");
     }
 
     rhi::DescriptorArenaStats stats() const override { return stats_; }
 
-    void reset() override
+    rhi::Status reset() override
     {
         stats_.allocatedSets = 0;
         stats_.allocatedTables = 0;
         stats_.allocatedDescriptors = 0;
         generation_.advance();
+        return generation_.isActive() ? rhi::Status::success()
+                                      : rhi::Status::failure("RHI-DESCRIPTOR-GENERATION-EXHAUSTED");
     }
 
     core::LifetimeEpoch::Ticket allocationEpochTicket() const noexcept override
@@ -1555,6 +1466,14 @@ private:
 };
 
 } // namespace
+
+bool webGpuRhiResourceRegistryMatches(const rhi::DescriptorSet& resource,
+    const std::shared_ptr<WebGpuRhiResourceRegistry>& registry) noexcept
+{
+    const auto* source = dynamic_cast<const WebGpuRhiDescriptorSet*>(&resource);
+    return source && registry
+        && core::SharedOwnerProjection::sameOwner(source->registry(), registry);
+}
 
 const char* validateWebGpuOriginalDescriptorLossSource(const rhi::DescriptorArena& arena,
     const std::shared_ptr<WebGpuRhiResourceRegistry>& registry) noexcept
@@ -1621,7 +1540,7 @@ core::UniquePtr<WebGpuOrdinaryDescriptorObservation> WebGpuOrdinaryDescriptorObs
         return {};
     }
     const auto& layout = descriptor.layout().bindings;
-    if (layout.size() > budget.maxBindings || payload->bindings.size() > budget.maxWrites
+    if (layout.size() > budget.maxBindings || payload->bindingPayloads().size() > budget.maxWrites
         || offsetCount > budget.maxDynamicOffsets) {
         diagnostic = "RHI-WEBGPU-ORDINARY-DESCRIPTOR-CAPACITY";
         return {};
@@ -1649,7 +1568,8 @@ core::UniquePtr<WebGpuOrdinaryDescriptorObservation> WebGpuOrdinaryDescriptorObs
         result->offsetBindings_.reserve(budget.maxDynamicOffsets);
         result->offsets_.reserve(budget.maxDynamicOffsets);
         result->layout_.assign(layout.begin(), layout.end());
-        result->bindings_.assign(payload->bindings.begin(), payload->bindings.end());
+        result->bindings_.assign(
+            payload->bindingPayloads().begin(), payload->bindingPayloads().end());
         for (const auto& binding : layout)
             if (binding.dynamicOffset)
                 result->offsetBindings_.push_back(binding.binding);
@@ -1701,9 +1621,9 @@ const char* WebGpuOrdinaryDescriptorObservation::validate() const noexcept
         || !payload_->sharedOwnerMatches(payload_) || payload_->tableBacked
         || payload_->shaderPackageHash != packageHash_
         || payload_->containsLoweredInputAttachment != loweredInput_
-        || payload_->dynamicOffsetCount != offsets_.size()
-        || payload_->dynamicOffsetBindings != offsetBindings_
-        || payload_->bindings.size() != bindings_.size())
+        || payload_->dynamicCount() != offsets_.size()
+        || payload_->dynamicBindings() != offsetBindings_
+        || payload_->bindingPayloads().size() != bindings_.size())
         return "RHI-WEBGPU-ORDINARY-DESCRIPTOR-PAYLOAD";
     const auto& currentLayout = descriptor->layout().bindings;
     if (currentLayout.size() != layout_.size() || bindings_.size() != layout_.size()
@@ -1723,7 +1643,7 @@ const char* WebGpuOrdinaryDescriptorObservation::validate() const noexcept
     }
     for (std::size_t index = 0u; index < bindings_.size(); ++index) {
         const auto& frozen = bindings_[index];
-        const auto& current = payload_->bindings[index];
+        const auto& current = payload_->bindingPayloads()[index];
         const auto* layoutBinding =
             rhi::findDescriptorSetBinding(descriptor->layout(), frozen.binding.binding);
         if (!layoutBinding || frozen.binding.stages != layoutBinding->stages
@@ -1783,50 +1703,6 @@ arp::core::UniquePtr<rhi::DescriptorArena> createWebGpuRhiDescriptorArena(
         arp::rhi::DescriptorStateCopy::copy(desc), std::move(registry), nativePayloadPolicy);
 }
 
-std::shared_ptr<WebGpuNativeDescriptorGroupPayload> prepareWebGpuOriginalImageCellDescriptors(
-    const rhi::BindlessSnapshot& snapshot)
-{
-    const auto* set = dynamic_cast<const WebGpuRhiDescriptorSet*>(snapshot.descriptorSet());
-    return set ? set->imageCellPayload(snapshot) : nullptr;
-}
-
-std::shared_ptr<WebGpuNativeDescriptorGroupPayload>
-prepareWebGpuOriginalOrdinaryGraphicsDescriptors(
-    const std::shared_ptr<const rhi::OriginalCommandBindlessRootSource>& root,
-    std::uint32_t logicalSet,
-    std::uint32_t closureVersion)
-{
-    using Contract = rhi::OriginalBindlessRootNativeClosureContract;
-    if (!Contract::canonicalGraphicsVersion(closureVersion)
-        || rhi::OriginalCommandBindlessRootSource::validateOriginal(root)
-        || Contract::canonicalGraphicsColorRootDiagnostic(*root, closureVersion)
-        || Contract::canonicalGraphicsDepthRootDiagnostic(*root, closureVersion))
-        return {};
-    for (const auto& domain : root->ordinaryDomains()) {
-        if (domain.set != logicalSet)
-            continue;
-        const auto* set =
-            dynamic_cast<const WebGpuRhiDescriptorSet*>(domain.source->originalObject());
-        return set ? set->originalOrdinaryGraphicsPayload(*domain.source,
-                         closureVersion == Contract::canonicalGraphicsDepthVersion
-                             || closureVersion == Contract::canonicalGraphicsDepthExecutionVersion)
-                   : nullptr;
-    }
-    return {};
-}
-
-std::shared_ptr<WebGpuNativeDescriptorGroupPayload> prepareWebGpuOriginalOrdinaryColorDescriptors(
-    const std::shared_ptr<const rhi::OriginalCommandBindlessRootSource>& root,
-    std::uint32_t logicalSet,
-    std::uint32_t closureVersion)
-{
-    using Contract = rhi::OriginalBindlessRootNativeClosureContract;
-    return closureVersion == Contract::canonicalGraphicsColorVersion
-            || closureVersion == Contract::canonicalGraphicsColorExecutionVersion
-        ? prepareWebGpuOriginalOrdinaryGraphicsDescriptors(root, logicalSet, closureVersion)
-        : nullptr;
-}
-
 std::shared_ptr<WebGpuNativeDescriptorGroupPayload> webGpuNativePayloadFor(
     const rhi::DescriptorSet& descriptorSet)
 {
@@ -1840,7 +1716,7 @@ const char* observeWebGpuDescriptorResource(const rhi::DescriptorSet& descriptor
 {
     const auto* source = dynamic_cast<const WebGpuRhiDescriptorSet*>(&descriptor);
     if (!source || !source->isCurrentAllocation() || !source->registry())
-        return "RHI-WEBGPU-BINDLESS-PREPARED-RESOURCE-REGISTRY";
+        return "RHI-WEBGPU-DESCRIPTOR-RESOURCE-REGISTRY";
     return source->registry()->observeOrdinaryResources(&id, 1u, &output);
 }
 

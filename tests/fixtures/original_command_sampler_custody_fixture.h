@@ -5,7 +5,8 @@
 #include "original_general_descriptor_binding_fixture.h"
 #include "rhi/backends/null/null_backend.h"
 #include "rhi/backends/webgpu/webgpu_original_device_native_loss.h"
-#include "rhi/frontend/command_usage.h"
+#include "rhi/frontend/command/command_usage.h"
+#include "rhi/frontend/resource/resource_loss_validation.h"
 #include "webgpu_foreign_device_fixture.h"
 
 namespace arp::test {
@@ -228,25 +229,30 @@ public:
         const auto prepare = [&](std::uint32_t version = 7u) {
             auto device = create();
             assert(device);
-            assert(!device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, domain));
-            assert(!device->prepareOriginalDeviceNativeLoss(
-                {{1u, true, 1u, 1u, bytes}, 1u}, {1u, true, 3u, 4u, bytes}, subscription));
-            const char* id = nullptr;
-            auto observed = device->observeOriginalDeviceNativeLoss(id);
-            assert(observed && !id);
+            assert(device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, domain).ok());
+            assert(device
+                    ->prepareOriginalDeviceNativeLoss(
+                        {{1u, true, 1u, 1u, bytes}, 1u}, {1u, true, 3u, 4u, bytes}, subscription)
+                    .ok());
+
+            auto observed = device->observeOriginalDeviceNativeLoss();
+            assert(observed);
             if (version == 7u)
-                assert(!device->prepareOriginalTypedNativeLossRegistration(
-                    {1u, true}, nativeBudget(), registration, *observed));
+                assert(device
+                        ->prepareOriginalTypedNativeLossRegistration(
+                            {1u, true}, nativeBudget(), registration, observed.value())
+                        .ok());
             else
-                assert(!device->prepareOriginalResourceRegistration(
-                    nativeBudget(version), registration));
+                assert(
+                    device->prepareOriginalResourceRegistration(nativeBudget(version), registration)
+                        .ok());
             return device;
         };
         {
             auto legacy = prepare(6u);
-            assert(!legacy->createSampler({}));
-            is(legacy->lastOriginalResourceRegistrationDiagnostic().data(),
-                "RHI-ORIGINAL-SAMPLER-LOSS-REGISTRATION-PROFILE");
+            auto rejected = legacy->createSampler({});
+            assert(!rejected);
+            is(rejected.status().diagnosticId(), "RHI-ORIGINAL-SAMPLER-LOSS-REGISTRATION-PROFILE");
         }
         assert(!domain->liveBytes() && !subscription->liveBytes() && !registration->liveBytes());
         auto device = prepare();
@@ -260,11 +266,12 @@ public:
         pressure.verify(peak, factory);
         {
             core::CpuMemoryQuotaLease full(registration, bytes - registration->liveBytes());
-            assert(full.charged() && !factory());
-            is(device->lastOriginalResourceRegistrationDiagnostic().data(),
-                "RHI-ORIGINAL-REGISTRATION-ALLOCATION");
+            auto rejected = factory();
+            assert(full.charged() && !rejected);
+            is(rejected.status().diagnosticId(), "RHI-ORIGINAL-REGISTRATION-ALLOCATION");
         }
         {
+            auto replacedDevice = prepare();
             WebGpuForeignDeviceFixture foreign;
             core::UniquePtr<rhi::GpuDevice> foreignDevice;
             core::UniquePtr<rhi::GpuSampler> foreignSampler;
@@ -272,27 +279,37 @@ public:
                 WebGpuForeignDeviceFixture::Scope scope(foreign);
                 foreignDevice = create();
                 assert(foreignDevice);
-                foreignSampler = foreignDevice->createSampler({});
+                foreignSampler = foreignDevice->createSampler({}).takeValue();
                 assert(foreignSampler);
-                assert(!factory());
-                is(device->lastOriginalResourceRegistrationDiagnostic().data(),
-                    "RHI-ORIGINAL-SAMPLER-LOSS-NATIVE-SOURCE");
+                {
+                    auto failure = replacedDevice->createSampler({});
+                    assert(!failure);
+                    assert(failure.status().diagnosticIdView() == "RHI-DEVICE-LOST");
+                }
             }
+            auto rejected = replacedDevice->createSampler({});
+            assert(!rejected && rejected.status().diagnosticIdView() == "RHI-DEVICE-LOST");
+            assert(!replacedDevice->availability().active());
+            replacedDevice.reset();
+            assert(device->availability().active());
             is(nativeSource.validate(*foreignSampler), "RHI-ORIGINAL-SAMPLER-LOSS-NATIVE-SOURCE");
             foreignSampler.reset();
             foreignDevice.reset();
         }
         auto nullDevice = rhi::createNullDevice();
-        auto absent = nullDevice->createSampler({});
+        auto absent = nullDevice->createSampler({}).takeValue();
         assert(absent);
         is(nativeSource.validate(*absent), "RHI-ORIGINAL-SAMPLER-LOSS-NATIVE-SOURCE");
         absent.reset();
         nullDevice.reset();
-        auto sampler = factory();
+        auto sampler = factory().takeValue();
         assert(sampler && !nativeSource.validate(*sampler));
-        assert(!factory());
-        is(device->lastOriginalResourceRegistrationDiagnostic().data(),
-            "RHI-ORIGINAL-REGISTRATION-KIND-CAPACITY");
+        {
+            auto failure = factory();
+            assert(!failure);
+            assert(
+                failure.status().diagnosticIdView() == "RHI-ORIGINAL-REGISTRATION-KIND-CAPACITY");
+        }
         auto payload = rhi_webgpu::webGpuNativePayloadFor(*sampler);
         assert(payload && payload->sampler && payload->ownerDevice);
         const auto handle = payload->sampler;
@@ -330,13 +347,14 @@ public:
             lease,
             source);
         foreignLogicalDevice.reset();
-        auto observed = device->observeOriginalDeviceNativeLoss(id);
-        assert(observed && !id);
+        auto observed = device->observeOriginalDeviceNativeLoss();
+        assert(observed);
         OriginalDescriptorBufferBindingFixture::verifyNoHotQueries([&] {
             assert(!CpuQuotaFactoryFixture::verifyHotNoAllocation(
                 std::array{domain, subscription, registration, source, resource},
                 [&]() noexcept -> const char* {
-                    if (const auto* result = device->validateOriginalTypedNativeLossJoin(*observed))
+                    if (const auto* result =
+                            device->validateOriginalTypedNativeLossJoin(observed.value()))
                         return result;
                     return device->validateOriginalResourceRegistration(*lease->originalObject());
                 }));
@@ -346,7 +364,7 @@ public:
         is(ticket.diagnostic(), "RHI-ORIGINAL-DEVICE-LIFETIME-SHUTDOWN");
         lease.reset();
         ticket = {};
-        observed.reset();
+        static_cast<void>(std::move(observed).takeValue());
         assert(!domain->liveBytes() && !subscription->liveBytes() && !registration->liveBytes()
             && !source->liveBytes() && !resource->liveBytes());
 
@@ -358,11 +376,12 @@ public:
             {
                 WebGpuForeignDeviceFixture::Scope scope(foreign);
                 device = prepare();
-                sampler = factory();
+                sampler = factory().takeValue();
                 assert(sampler);
-                const auto candidateObservation = device->observeOriginalDeviceNativeLoss(id);
-                assert(candidateObservation && !id);
-                observed.emplace(*candidateObservation);
+                const auto candidateObservation = device->observeOriginalDeviceNativeLoss();
+                assert(candidateObservation);
+                observed = rhi::Result<rhi::OriginalDeviceNativeLossObservation>::success(
+                    candidateObservation.value());
                 ticket = sampler->originalResourceRegistration();
                 lease = L::prepareOriginal(
                     sampler, {1u, true, L::retainedOwnerCount, bytes}, source, id);
@@ -384,14 +403,14 @@ public:
             }
         }
         assert(WebGpuAsyncWaitFixture::until([&] {
-            return observed->diagnostic() != nullptr;
+            return observed.value().diagnostic() != nullptr;
         }));
-        is(observed->diagnostic(), "RHI-ORIGINAL-DEVICE-LIFETIME-NATIVE-LOST");
+        is(observed.value().diagnostic(), "RHI-ORIGINAL-DEVICE-LIFETIME-NATIVE-LOST");
         is(ticket.diagnostic(), "RHI-ORIGINAL-DEVICE-LIFETIME-NATIVE-LOST");
         is(Sources::validateRegisteredLifetime(retained, *device),
             "RHI-ORIGINAL-DEVICE-LIFETIME-NATIVE-LOST");
         assert(source->liveBytes() && resource->liveBytes());
-        assert(!observed->nativeExecutionProven());
+        assert(!observed.value().nativeExecutionProven());
         assert(!factory());
         OriginalDescriptorBufferBindingFixture::verifyNoHotQueries([&] {
             assert(!CpuQuotaFactoryFixture::verifyHotNoAllocation(
@@ -400,7 +419,7 @@ public:
                     retained.reset();
                     device.reset();
                     ticket = {};
-                    observed.reset();
+                    static_cast<void>(std::move(observed).takeValue());
                     return nullptr;
                 }));
         });
@@ -421,33 +440,35 @@ public:
         OriginalGeneralDescriptorWriteFixture::verifyUnsupported(*device);
         OriginalCommandResourceLeaseFixture::verifySamplerLease(*device);
         auto domain = quota(), registration = quota(), source = quota(), resource = quota();
-        assert(!device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, domain));
+        assert(device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, domain).ok());
         rhi::OriginalResourceRegistrationBudget budget;
         budget.contractVersion = 1u;
         budget.prototypeOptIn = true;
         budget.maxCpuMetadataBytes = bytes;
         budget.maxRetainedOwners = C::fixedOwnerCount + C::perResourceOwnerCount;
         budget.samplers = {1u, true, 1u};
-        auto legacy = device->createSampler({});
+        auto legacy = device->createSampler({}).takeValue();
         assert(legacy);
         auto invalid = budget;
         invalid.samplers.prototypeOptIn = false;
-        is(device->prepareOriginalResourceRegistration(invalid, registration),
+        is(device->prepareOriginalResourceRegistration(invalid, registration).diagnosticId(),
             "RHI-ORIGINAL-SAMPLER-REGISTRATION-OPT-IN");
         invalid = budget;
         --invalid.maxRetainedOwners;
-        is(device->prepareOriginalResourceRegistration(invalid, registration),
+        is(device->prepareOriginalResourceRegistration(invalid, registration).diagnosticId(),
             "RHI-ORIGINAL-REGISTRATION-OWNER-BUDGET");
         assert(!registration->liveBytes());
-        assert(!device->prepareOriginalResourceRegistration(budget, registration));
+        assert(device->prepareOriginalResourceRegistration(budget, registration).ok());
         // Existing profiles retain their legacy sampler behavior after prepare.
         auto foreignDomain = quota(), foreignRegistration = quota();
-        assert(!foreign->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, foreignDomain));
+        assert(
+            foreign->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, foreignDomain).ok());
         auto legacyBudget = budget;
         legacyBudget.samplers = {};
         legacyBudget.maxBuffers = 1u;
-        assert(!foreign->prepareOriginalResourceRegistration(legacyBudget, foreignRegistration));
-        auto legacyAfterPrepare = foreign->createSampler({});
+        assert(
+            foreign->prepareOriginalResourceRegistration(legacyBudget, foreignRegistration).ok());
+        auto legacyAfterPrepare = foreign->createSampler({}).takeValue();
         assert(legacyAfterPrepare);
         is(legacyAfterPrepare->originalResourceRegistration().diagnostic(),
             "RHI-ORIGINAL-REGISTRATION-EXPIRED");
@@ -465,11 +486,14 @@ public:
         {
             core::CpuMemoryQuotaLease full(registration, bytes - baseline);
             assert(full.charged());
-            assert(!factory());
-            is(device->lastOriginalResourceRegistrationDiagnostic().data(),
-                "RHI-ORIGINAL-REGISTRATION-ALLOCATION");
+            {
+                auto failure = factory();
+                assert(!failure);
+                assert(
+                    failure.status().diagnosticIdView() == "RHI-ORIGINAL-REGISTRATION-ALLOCATION");
+            }
         }
-        auto object = factory();
+        auto object = factory().takeValue();
         assert(object);
         auto ticket = object->originalResourceRegistration();
         const auto generation = ticket.generation();
@@ -481,9 +505,12 @@ public:
         assert(!device->validateOriginalResourceRegistration(*object));
         is(foreign->validateOriginalResourceRegistration(ticket),
             "RHI-ORIGINAL-REGISTRATION-FOREIGN-DEVICE");
-        assert(!factory());
-        is(device->lastOriginalResourceRegistrationDiagnostic().data(),
-            "RHI-ORIGINAL-REGISTRATION-KIND-CAPACITY");
+        {
+            auto failure = factory();
+            assert(!failure);
+            assert(
+                failure.status().diagnosticIdView() == "RHI-ORIGINAL-REGISTRATION-KIND-CAPACITY");
+        }
         const auto* original = object.get();
         const auto allocation = core::inspectCpuAllocationContaining(original);
         const char* diagnostic = nullptr;
@@ -538,7 +565,7 @@ public:
         observed.reset();
         is(ticket.diagnostic(), "RHI-ORIGINAL-REGISTRATION-EXPIRED");
         assert(!source->liveBytes());
-        auto replacement = factory();
+        auto replacement = factory().takeValue();
         assert(replacement);
         assert(replacement->originalResourceRegistration().generation() > generation);
         device->retireOriginalDeviceLifetime();

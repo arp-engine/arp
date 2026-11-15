@@ -76,8 +76,7 @@ public:
         assert(!quota->liveBytes());
         auto owner =
             rhi_webgpu::prepareWebGpuOrdinaryTransferCompletionOwner(budget, quota, diagnostic);
-        assert(
-            owner && owner->ordinaryTransfers.capacity() == 2u && owner->retained.capacity() == 0u);
+        assert(owner && owner->ordinaryTransfers.capacity() == 2u);
         std::printf("BINDLESS_RHI_TRANSFER_COMPLETION_PREPARATION_OK %llu\n",
             static_cast<unsigned long long>(quota->liveBytes()));
         return owner;
@@ -211,7 +210,8 @@ private:
                 const auto allocation = allocator_.allocate({desc.label, bytes, memory});
                 assert(allocation.success);
                 buffers_[index] = createWebGpuRhiBuffer(
-                    allocateGpuResourceId(), desc, allocation, {true, true}, registry_);
+                    allocateGpuResourceId(), desc, allocation, {true, true}, registry_)
+                                      .takeValue();
                 assert(buffers_[index]);
                 registry_->registerBuffer(*buffers_[index]);
             };
@@ -249,8 +249,7 @@ private:
         std::memcpy(expected_.data() + 256u, last.data(), last.size());
         const auto source = webGpuNativePayloadFor(*buffers_[0]);
         assert(source
-            && writeWebGpuNativeBufferPayload(
-                *source, expected_.data(), expected_.size(), 0u, diagnostic_));
+            && writeWebGpuNativeBufferPayload(*source, expected_.data(), expected_.size(), 0u));
         assert(allocator_.memoryStats().allocatedBytes == resourceBytes);
     }
 
@@ -582,7 +581,6 @@ private:
         assert(!commands.recordTextureUpload(*target, {}, diagnostic_));
         assert(!commands.scheduleTextureReadback(
             target, TextureFormat::Rgba8Unorm, {2u, 2u, 1u}, "unsupported map", diagnostic_));
-        assert(!commands.scheduleBindlessFaultReadback(source, diagnostic_));
         assert(!commands.recordBufferBarrier(*source, {}, diagnostic_));
         assert(diagnostic_ == "RHI-WEBGPU-TRANSFER-UNSUPPORTED-COMMAND");
         assert(!commands.recordTextureBarrier(*target, {}, diagnostic_));

@@ -2,8 +2,8 @@
 #include "cpu_quota_factory_fixture.h"
 #include "rhi/backends/webgpu/webgpu_canonical_native_closure.h"
 #include "rhi/backends/webgpu/webgpu_completed_texture_publication.h"
-#include "rhi/frontend/completed_depth_texture_source.h"
-#include "rhi/frontend/transfer_upload_destination_validation.h"
+#include "rhi/frontend/resource/completed_depth_texture_source.h"
+#include "rhi/semantics/transfer_upload_destination_validation.h"
 
 namespace arp::test {
 // Consumes the existing genuine clear/store journal. Never issues completion.

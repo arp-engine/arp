@@ -27,7 +27,7 @@
 //     a frame; waitFrameCompleted(target) blocks the producer until
 //     completedFrameSerial_ >= target.
 //
-// Style follows src/rhi/frontend/frame_slot_state_machine.h: header-only,
+// Style follows src/rhi/frontend/frame/frame_slot_state_machine.h: header-only,
 // noexcept where possible, no owned native resources. Unlike that helper
 // (which is a pure slot tracker with no producer/consumer semantics), this one
 // owns the submission storage and provides publish/consume + stop/fence

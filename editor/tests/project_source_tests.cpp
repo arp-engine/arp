@@ -230,11 +230,11 @@ void cycle(Fixture& fixture, core::SharedPtr<ManagedFileBackend> backend)
             *snapshot, host.files, epoch, invalid, fixture.domains.scope.modules(), prepared, issue)
         && prepared == retained);
     assert(issue == "EDITOR-SCRIPT-SOURCE-NOT-ACQUIRED");
-    scriptvm::ModuleRegistry unprepared;
+    script::ModuleRegistry unprepared;
     unsigned resolverCalls = 0;
-    unprepared.setDeclaredSourceResolver([&](const auto&) -> scriptvm::ModuleResolution {
+    unprepared.setDeclaredSourceResolver([&](const auto&) -> script::ModuleResolution {
         ++resolverCalls;
-        return {scriptvm::ModuleResolutionStatus::Ready,
+        return {script::ModuleResolutionStatus::Ready,
             fixture.domains.scope.modules().loadModule("arp_scene"),
             {}};
     });

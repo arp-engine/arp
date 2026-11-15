@@ -6,7 +6,7 @@
 #include "core/ownership/versioned_shared_owner.h"
 #include "rhi/backends/webgpu/webgpu_native_runtime.h"
 #include "rhi/backends/webgpu/webgpu_original_depth_table_expansion_pipeline_definition.h"
-#include "rhi/frontend/descriptor_set_validation.h"
+#include "rhi/frontend/descriptor/descriptor_set_validation.h"
 #include "rhi/semantics/viewport_scissor_validation.h"
 
 namespace arp::rhi_webgpu {
@@ -35,6 +35,13 @@ struct WebGpuNativeDescriptorBindingLowering {
         return logicalSet == other.logicalSet && logicalBinding == other.logicalBinding
             && webGpuGroup == other.webGpuGroup && webGpuBinding == other.webGpuBinding;
     }
+};
+
+// Creation-owned physical order and logical dynamic-offset ordinal. No resource
+// or caller-controlled execution authority is stored in this projection.
+struct WebGpuNativePhysicalDescriptorBinding {
+    WebGpuNativeDescriptorBindingLowering mapping;
+    std::uint32_t dynamicOffsetIndex = UINT32_MAX;
 };
 
 struct WebGpuNativeDescriptorTableLowering {
@@ -219,17 +226,6 @@ public:
         createWebGpuNativeComputePipelinePayload(const rhi::ComputePipelineDesc&);
         friend std::shared_ptr<WebGpuNativeRenderPipelinePayload>
         createWebGpuNativeRenderPipelinePayload(const rhi::RenderPipelineDesc&);
-        friend std::shared_ptr<WebGpuNativeComputePipelinePayload>
-        createWebGpuNativeBindlessComputePipelinePayload(
-            const rhi::BindlessShaderPackage&, std::string_view, core::pmr::String&);
-        friend std::shared_ptr<WebGpuNativeRenderPipelinePayload>
-        createWebGpuNativeBindlessRenderPipelinePayload(const rhi::BindlessShaderPackage&,
-            std::string_view,
-            std::string_view,
-            const rhi::RenderPipelineDesc&,
-            core::pmr::String&,
-            const rhi::BindlessAuthorization*,
-            const rhi::BindlessGraphicsPushRequest*);
         ConstructionKey() = default;
 
     public:
@@ -291,6 +287,8 @@ public:
 
     const auto& facts() const noexcept { return facts_; }
 
+    const auto& physicalBindings() const noexcept { return physicalBindings_; }
+
     const auto& quota() const noexcept { return quota_; }
 
     const auto& stages() const noexcept { return stages_; }
@@ -336,6 +334,9 @@ private:
     const core::pmr::Vector<WebGpuNativeDescriptorBindingLowering> bindings_;
     const core::pmr::Vector<WebGpuNativeDescriptorTableLowering> tables_;
     const core::pmr::Vector<WebGpuNativePipelineBindingFact> facts_;
+    static core::pmr::Vector<WebGpuNativePhysicalDescriptorBinding> preparePhysicalBindings(
+        const core::pmr::Vector<WebGpuNativePipelineBindingFact>&);
+    const core::pmr::Vector<WebGpuNativePhysicalDescriptorBinding> physicalBindings_;
     const core::pmr::Vector<WebGpuNativePipelineStageFact> stages_;
     const WebGpuNativePipelineGraphicsCompatibility graphics_;
     const std::shared_ptr<core::CpuMemoryQuota> quota_;
@@ -359,8 +360,6 @@ public:
         std::shared_ptr<const rhi::OriginalGraphicsPipelineInput> graphicsInput = {})
     {
         if (issued_ || !device || !object || !layout || semantics.contractVersion != 1u) {
-            rhi::RhiErrorHandler::get().report(
-                rhi::RhiSeverity::Error, "RHI-WEBGPU-PIPELINE-ISSUANCE-INVALID");
             return false;
         }
         issued_ = core::makeUnique<WebGpuNativeIssuedPipelineContract>(key,

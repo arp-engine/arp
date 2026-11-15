@@ -141,7 +141,7 @@ class UnifiedIoInventory:
             return 'resource', 'M2', 'ShaderArtifactGraphSourceProjection', 'ReviewedAcquisitionOnly'
         if path == 'src/ui/ui_document_resource.cpp':
             return 'ui', 'M2', 'SourceOnlyDocumentAndPreparedMount', 'ReviewedSourceMigration'
-        if path == 'src/ui/ui_theme_resource.cpp':
+        if path in {'src/ui/ui_theme_resource.cpp', 'src/ui/ui_atlas_metadata_resource.cpp'}:
             return 'ui', 'M2', 'SourceOnlyThemeAtlasMetadataAndExplicitBinding', 'ReviewedSourceMigration'
         if path == 'src/ui/ui_atlas_image_resource.cpp':
             return 'ui', 'M2', 'BoundedImageSourceAndMetadataPath', 'ReviewedSourceMigration'
@@ -180,27 +180,27 @@ class UnifiedIoInventory:
             return 'scene', 'M3', 'AcquiredPackageSourcesWithColdHostEntry', 'ReviewedPartialMigration'
         if path == 'src/scene/scene_asset_resource.cpp':
             return 'scene', 'M3', 'OriginBoundSceneDocumentTextAndFingerprint', 'ReviewedSourceMigration'
-        if path == 'src/scriptvm/plugin/script_source_snapshot.cpp':
-            return 'scriptvm/plugin', 'M3', 'SealedBoundedSourceBytesAndDecodedText', 'ReviewedSourceMigration'
-        if path == 'src/scriptvm/aot/aot_package.cpp':
-            return 'scriptvm/aot', 'M3', 'SourceOnlyCompilerWithExplicitHostInputOutputBoundary', 'ReviewedPartialMigration'
-        if path == 'src/scriptvm/plugin/cpp_plugin_importer.cpp':
-            return 'scriptvm/plugin', 'M3', 'ExplicitSourceBindingsWithLegacyDiscoveryAndNativeToolIo', 'ReviewedPartialMigration'
-        if path == 'src/scriptvm/plugin/detail/cpp_plugin_source_reader.h':
-            return 'scriptvm/plugin', 'M3', 'BoundedNativeSnapshotInputWithExplicitLegacyReader', 'ReviewedPartialMigration'
-        if path in {'src/scriptvm/plugin/plugin_host_text_reader.cpp',
-                    'src/scriptvm/plugin/plugin_host_text_reader.h'}:
-            return 'scriptvm/plugin', 'M3', 'BoundedNativeGeneratedTextAndEscapedLogPrefixStillUsingBlockingAdapter', 'ReviewedPartialMigration'
-        if path in {'src/scriptvm/plugin/immutable_build_input_snapshot.cpp',
-                    'src/scriptvm/plugin/immutable_build_input_snapshot.h'}:
-            return 'scriptvm/plugin', 'M3', 'NativeCompilerStagingCopyAndVerificationWithRemainingUnboundedVersionText', 'ReviewedPartialMigration'
-        if path in {'src/scriptvm/plugin/compiler_toolchain_layout.cpp',
-                    'src/scriptvm/plugin/compiler_toolchain_layout.h'}:
-            return 'scriptvm/plugin', 'M3', 'ExplicitHostInstallationAndSdkCaptureWithRemainingVersionTextDependencies', 'ReviewedPartialMigration'
-        if path == 'src/scriptvm/plugin/detail/apple_clang_toolchain.h':
-            return 'scriptvm/plugin', 'M3', 'ExplicitAppleSdkPhysicalQueriesWithRemainingUnboundedQueryText', 'ReviewedPartialMigration'
-        if path == 'src/scriptvm/plugin/aot_dynamic_package.cpp':
-            return 'scriptvm/plugin', 'M3', 'BoundedHostTextWithRemainingToolchainBinaryAndOutputIo', 'ReviewedPartialMigration'
+        if path == 'src/script/plugin/script_source_snapshot.cpp':
+            return 'script/plugin', 'M3', 'SealedBoundedSourceBytesAndDecodedText', 'ReviewedSourceMigration'
+        if path == 'src/script/aot/aot_package.cpp':
+            return 'script/aot', 'M3', 'SourceOnlyCompilerWithExplicitHostInputOutputBoundary', 'ReviewedPartialMigration'
+        if path == 'src/script/plugin/cpp_plugin_importer.cpp':
+            return 'script/plugin', 'M3', 'ExplicitSourceBindingsWithLegacyDiscoveryAndNativeToolIo', 'ReviewedPartialMigration'
+        if path == 'src/script/plugin/detail/cpp_plugin_source_reader.h':
+            return 'script/plugin', 'M3', 'BoundedNativeSnapshotInputWithExplicitLegacyReader', 'ReviewedPartialMigration'
+        if path in {'src/script/plugin/plugin_host_text_reader.cpp',
+                    'src/script/plugin/plugin_host_text_reader.h'}:
+            return 'script/plugin', 'M3', 'BoundedNativeGeneratedTextAndEscapedLogPrefixStillUsingBlockingAdapter', 'ReviewedPartialMigration'
+        if path in {'src/script/plugin/immutable_build_input_snapshot.cpp',
+                    'src/script/plugin/immutable_build_input_snapshot.h'}:
+            return 'script/plugin', 'M3', 'NativeCompilerStagingCopyAndVerificationWithRemainingUnboundedVersionText', 'ReviewedPartialMigration'
+        if path in {'src/script/plugin/compiler_toolchain_layout.cpp',
+                    'src/script/plugin/compiler_toolchain_layout.h'}:
+            return 'script/plugin', 'M3', 'ExplicitHostInstallationAndSdkCaptureWithRemainingVersionTextDependencies', 'ReviewedPartialMigration'
+        if path == 'src/script/plugin/detail/apple_clang_toolchain.h':
+            return 'script/plugin', 'M3', 'ExplicitAppleSdkPhysicalQueriesWithRemainingUnboundedQueryText', 'ReviewedPartialMigration'
+        if path == 'src/script/plugin/aot_dynamic_package.cpp':
+            return 'script/plugin', 'M3', 'BoundedHostTextWithRemainingToolchainBinaryAndOutputIo', 'ReviewedPartialMigration'
         if path == 'tools/asset_importer/script_runner.cpp':
             return 'tools/asset_importer', 'M6', 'SealedSourceClosureConsumptionWithRemainingPluginRootQueriesAndAotHostIo', 'ReviewedPartialMigration'
         if path in {'tools/io/cold_tool_files.cpp', 'tools/io/cold_tool_files.h'}:
@@ -356,7 +356,7 @@ class UnifiedIoInventory:
         if path == 'editor/cli/main.cpp':
             return 'editor/cli', 'M4', 'NativeBootstrapFileServiceBytesAndConsoleOutputWithOriginalInterpreter', 'ReviewedSourceMigration'
         if path in {'editor/cli/cli_source.h', 'editor/cli/cli_source.cpp'}:
-            return 'editor/cli', 'M4', 'BoundedNativeOnlyBootstrapWithRetiredFileServiceAndByteExactScriptVmInput', 'ReviewedSourceMigration'
+            return 'editor/cli', 'M4', 'BoundedNativeOnlyBootstrapWithRetiredFileServiceAndByteExactScriptInput', 'ReviewedSourceMigration'
         if path in {'editor/workspace/editor_shell.cpp', 'editor/workspace/editor_shell.h'}:
             return 'editor/workspace', 'M4', 'ExplicitPreparedUiTextAndSharedInitializationWithRemainingLegacyWorkspaceMetadata', 'ReviewedPartialMigration'
         if path in {'editor/app/editor_startup_resource_host.cpp', 'editor/app/editor_startup_resource_host.h',
@@ -381,9 +381,7 @@ class UnifiedIoInventory:
         if path in {'src/renderer/shader_package_reflection.h',
                     'src/renderer/shader_package_reflection.cpp'}:
             return 'renderer', 'M2', 'ImmutableOwnerOrAcquiredSourcePreparationWithExplicitConventionalColdOverloads', 'ReviewedPartialMigration'
-        if path in {'src/renderer/postprocess/ssr_renderer.h',
-                    'src/renderer/postprocess/ssr_temporal_renderer.h',
-                    'src/renderer/gi/ddgi_renderer.h',
+        if path in {'src/renderer/gi/ddgi_renderer.h',
                     'src/renderer/visibility/depth_pyramid_renderer.cpp',
                     'src/renderer/lighting/forward_plus_feature.cpp',
                     'src/renderer/rhi_production_frame.cpp'}:
@@ -567,7 +565,7 @@ class UnifiedIoInventory:
         if parts[0] in {'samples', 'examples', 'games'}:
             return owner, 'M7', 'HostOrRuntime', 'PendingMigration'
         batch = {'resource': 'M1', 'shader': 'M2', 'ui': 'M2', 'renderer': 'M2',
-                 'scene': 'M3', 'scriptvm': 'M3', 'assets': 'M6', '2d': 'M5',
+                 'scene': 'M3', 'script': 'M3', 'assets': 'M6', '2d': 'M5',
                  '3d': 'M5', 'audio': 'M5', 'core': 'I1'}.get(parts[1], 'M7')
         if parts[0] == 'editor':
             batch = 'M4'

@@ -1,6 +1,6 @@
 #pragma once
 #include "core/io/file_io.h"
-#include "rhi/frontend/bindless_shader_package.h"
+#include "rhi/frontend/bindless/bindless_shader_package.h"
 #include "shader/shader_artifact_files.h"
 
 #include <array>

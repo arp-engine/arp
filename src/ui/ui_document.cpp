@@ -2015,30 +2015,44 @@ DocumentComponentMountResult DocumentComponentMounter::mount(
     if (desc.documentSource.empty() || desc.inputRoute.empty() || desc.renderRoute.empty())
         return DocumentComponentMountResult::failure(UiDiagnosticCode::RuntimeLoadFailed,
             diagnosticText("UI-DOCUMENT-SOURCE-AND-ROUTES-REQUIRED"));
+    auto planned = buildUiDrawPlan(loaded);
+    if (!planned.ok())
+        return DocumentComponentMountResult::failure(
+            planned.diagnostic().code, planned.diagnostic().message);
+    auto drawPlan = planned.plan();
+
+    const auto root = loaded.runtime().rootId();
+    component.markMountedForRuntime(
+        root, root, static_cast<uint32_t>(loaded.runtime().controlCount()), std::move(drawPlan));
+    return DocumentComponentMountResult::success();
+}
+
+DrawPlanResult buildUiDrawPlan(const UiArpuiRuntimeLoadResult& loaded)
+{
     if (!loaded.ok()) {
-        return DocumentComponentMountResult::failure(loaded.diagnostic().code,
+        return DrawPlanResult::failure(loaded.diagnostic().code,
             arp::core::pmr::String(
                 loaded.diagnostic().message.c_str(), &arp::core::defaultCpuMemoryResource()));
     }
     if (!loaded.hasRuntime())
-        return DocumentComponentMountResult::failure(
+        return DrawPlanResult::failure(
             UiDiagnosticCode::RuntimeLoadFailed, diagnosticText("UI-DOCUMENT-RUNTIME-REQUIRED"));
 
     const auto layout = loaded.runtime().canvas().resolveLayout();
     if (!layout.ok()) {
-        return DocumentComponentMountResult::failure(layout.diagnostic().code,
+        return DrawPlanResult::failure(layout.diagnostic().code,
             arp::core::pmr::String(
                 layout.diagnostic().message.c_str(), &arp::core::defaultCpuMemoryResource()));
     }
     const auto extracted = RenderExtractor().extract(loaded.runtime().canvas(), layout);
     if (!extracted.ok()) {
-        return DocumentComponentMountResult::failure(extracted.diagnostic().code,
+        return DrawPlanResult::failure(extracted.diagnostic().code,
             arp::core::pmr::String(
                 extracted.diagnostic().message.c_str(), &arp::core::defaultCpuMemoryResource()));
     }
     auto planned = DrawPlanner().plan(extracted.queue());
     if (!planned.ok()) {
-        return DocumentComponentMountResult::failure(planned.diagnostic().code,
+        return DrawPlanResult::failure(planned.diagnostic().code,
             arp::core::pmr::String(
                 planned.diagnostic().message.c_str(), &arp::core::defaultCpuMemoryResource()));
     }
@@ -2061,10 +2075,7 @@ DocumentComponentMountResult DocumentComponentMounter::mount(
         record.hasTextureSourceRect = true;
     }
 
-    const auto root = loaded.runtime().rootId();
-    component.markMountedForRuntime(
-        root, root, static_cast<uint32_t>(loaded.runtime().controlCount()), std::move(drawPlan));
-    return DocumentComponentMountResult::success();
+    return DrawPlanResult::success(std::move(drawPlan));
 }
 
 bool isSupportedControlType(UiControlType controlType)

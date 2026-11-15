@@ -1,8 +1,8 @@
 #include "../fixtures/generated_shader_package_fixture.h"
 #include "rhi/backends/null/null_backend.h"
-#include "rhi/backends/null/null_hidden_frame_smoke.h"
-#include "rhi/frontend/memory_allocator_backing.h"
-#include "rhi/frontend/memory_allocator_backing_ledger.h"
+#include "rhi/frontend/memory/memory_allocator_backing.h"
+#include "rhi/frontend/memory/memory_allocator_backing_ledger.h"
+#include "tests/fixtures/null_hidden_frame_fixture.h"
 
 #include <array>
 #include <cassert>
@@ -128,9 +128,9 @@ int main(int argc, char** argv)
     assert(device->observeAllocatorBacking(0u).state == AllocatorBackingState::DiagnosticFailure);
     if (argc == 2 && !std::strcmp(argv[1], "--null-hidden-frame")) {
         const auto package = test::GeneratedShaderPackageFixture::nullHiddenFrame();
-        NullHiddenFrameSmokeConfig config;
+        arp::test::NullHiddenFrameSmokeConfig config;
         config.shaderPackage = &package;
-        const auto smoke = NullHiddenFrameSmokeRunner(*device).run(config);
+        const auto smoke = arp::test::NullHiddenFrameFixture(*device).run(config);
         if (!smoke.success)
             std::fprintf(stderr, "Allocator Null smoke failed: %s\n", smoke.diagnostics.c_str());
         assert(smoke.success);

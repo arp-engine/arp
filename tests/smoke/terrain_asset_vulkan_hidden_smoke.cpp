@@ -12,7 +12,7 @@ namespace {
 arp::core::UniquePtr<arp::rhi::DescriptorSet> makeTerrainPageSet(
     arp::rhi::GpuDevice& device, arp::core::UniquePtr<arp::rhi::DescriptorArena>& arena)
 {
-    arena = device.createDescriptorArena({"TerrainAssetVulkanDescriptorArena", 1u, 4u});
+    arena = device.createDescriptorArena({"TerrainAssetVulkanDescriptorArena", 1u, 4u}).takeValue();
     if (!arena)
         return {};
     arp::rhi::DescriptorLayoutDesc layout;
@@ -35,7 +35,7 @@ arp::core::UniquePtr<arp::rhi::DescriptorSet> makeTerrainPageSet(
     layout.bindings[0].textureViewDimension = arp::rhi::TextureViewDimension::Texture2DArray;
     layout.bindings[1].textureViewDimensionConstrained = true;
     layout.bindings[1].textureViewDimension = arp::rhi::TextureViewDimension::Texture2DArray;
-    return arena->allocateDescriptorSet({"TerrainAssetVulkanPbrPageSet", layout});
+    return arena->allocateDescriptorSet({"TerrainAssetVulkanPbrPageSet", layout}).takeValue();
 }
 
 } // namespace

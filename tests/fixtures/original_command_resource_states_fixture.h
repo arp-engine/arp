@@ -3,7 +3,7 @@
 #include "cpu_quota_factory_fixture.h"
 #include "original_command_access_fixture.h"
 #include "original_state_transaction_ownership_fixture.h"
-#include "rhi/frontend/command_state.h"
+#include "rhi/frontend/command/command_state.h"
 #include "rhi/semantics/command_lowering.h"
 
 #include <cstdio>
@@ -39,14 +39,16 @@ public:
         {
             auto device = create();
             assert(device);
-            assert(!device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, domain));
-            assert(!device->prepareOriginalResourceRegistration(
-                {1u, true, 1u, 2u, 1u, 11u, bytes}, registry));
+            assert(device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, domain).ok());
+            assert(device
+                    ->prepareOriginalResourceRegistration(
+                        {1u, true, 1u, 2u, 1u, 11u, bytes}, registry)
+                    .ok());
             rhi::BufferDesc buffer;
             buffer.sizeBytes = 256u;
             buffer.usage = rhi::ResourceUsage::CopySrc;
             buffer.initialState = S::CopySrc;
-            auto bufferObject = device->createBuffer(buffer);
+            auto bufferObject = device->createBuffer(buffer).takeValue();
             assert(bufferObject);
             rhi::TextureDesc desc;
             desc.extent = {4u, 4u, 1u};
@@ -56,9 +58,9 @@ public:
             desc.initialState = S::CopySrc;
             desc.usage = rhi::TextureUsage::CopySrc | rhi::TextureUsage::CopyDst
                 | rhi::TextureUsage::RenderAttachment | rhi::TextureUsage::Sampled;
-            auto a = device->createTexture(desc);
+            auto a = device->createTexture(desc).takeValue();
             desc.initialState = S::CopyDst;
-            auto b = device->createTexture(desc);
+            auto b = device->createTexture(desc).takeValue();
             assert(a && b);
             auto* originalA = a.get();
             auto* originalB = b.get();
@@ -73,7 +75,7 @@ public:
             view.baseArrayLayer = range.baseArrayLayer;
             view.arrayLayerCount = range.arrayLayerCount;
             view.dimension = rhi::TextureViewDimension::Texture2DArray;
-            auto viewObject = device->createTextureView(*b, view);
+            auto viewObject = device->createTextureView(*b, view).takeValue();
             assert(viewObject);
             const auto viewId = viewObject->id();
             const char* diagnostic = nullptr;
@@ -567,11 +569,11 @@ public:
                         assert(geometry->cellRange(cell, point));
                         const auto current = originalA->subresourceState(point);
                         if (current != S::CopySrc)
-                            assert(transition(*originalA, point, current, S::CopySrc, nullptr)
-                                    .success);
+                            assert(
+                                transition(*originalA, point, current, S::CopySrc, nullptr).ok());
                     }
                 } else
-                    assert(transition(*originalA, whole, S::CopyDst, S::CopySrc, nullptr).success);
+                    assert(transition(*originalA, whole, S::CopyDst, S::CopySrc, nullptr).ok());
                 graph = factory();
                 assert(graph);
                 std::printf(
@@ -706,10 +708,12 @@ public:
             auto foreign = create();
             auto foreignDomain = quota(), foreignRegistry = quota();
             assert(foreign);
-            assert(
-                !foreign->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, foreignDomain));
-            assert(!foreign->prepareOriginalResourceRegistration(
-                {1u, true, 1u, 2u, 1u, 11u, bytes}, foreignRegistry));
+            assert(foreign->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, foreignDomain)
+                    .ok());
+            assert(foreign
+                    ->prepareOriginalResourceRegistration(
+                        {1u, true, 1u, 2u, 1u, 11u, bytes}, foreignRegistry)
+                    .ok());
             is(graph->compareOriginalInputs(inputs, *foreign),
                 "RHI-ORIGINAL-DEVICE-LIFETIME-FOREIGN-DEVICE");
             assert(!Graph::prepareOriginal(inputs, *foreign, stateBudget, stateQuota, diagnostic));
@@ -745,7 +749,7 @@ public:
                 descriptors[2] = old;
             }
             core::MutationJournal journal;
-            assert(transition(*originalA, range, S::CopySrc, S::CopyDst, &journal).success);
+            assert(transition(*originalA, range, S::CopySrc, S::CopyDst, &journal).ok());
             is(graph->validate(), "RHI-ORIGINAL-TEXTURE-STATE-PENDING");
             assert(!factory());
             journal.rollback();
@@ -767,7 +771,7 @@ public:
                                 backend)
                                 .originalIssuerAvailable)
                             return "TEST-EXECUTION-OPEN";
-                    if (!transition(*originalA, range, S::CopySrc, S::CopyDst, &journal).success)
+                    if (!transition(*originalA, range, S::CopySrc, S::CopyDst, &journal).ok())
                         return "TEST-ORIGINAL-WRITE";
                     if (!graph->validate())
                         return "TEST-PENDING-ACCEPTED";
@@ -776,7 +780,7 @@ public:
                 }));
             graph = factory();
             assert(graph);
-            assert(transition(*originalA, range, S::CopySrc, S::CopyDst, &journal).success);
+            assert(transition(*originalA, range, S::CopySrc, S::CopyDst, &journal).ok());
             journal.commit();
             is(graph->validate(), "RHI-ORIGINAL-TEXTURE-STATE-STALE");
             graph = factory();

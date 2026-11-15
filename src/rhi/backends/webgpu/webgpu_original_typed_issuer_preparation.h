@@ -2,9 +2,9 @@
 
 #include "rhi/backends/webgpu/webgpu_original_typed_callback_custody.h"
 #include "rhi/backends/webgpu/webgpu_transfer_retention.h"
-#include "rhi/frontend/command_shader_validation.h"
-#include "rhi/frontend/command_transfer_validation.h"
-#include "rhi/frontend/command_usage_projection.h"
+#include "rhi/frontend/command/command_shader_validation.h"
+#include "rhi/frontend/command/command_transfer_validation.h"
+#include "rhi/frontend/command/command_usage_projection.h"
 #include "rhi/semantics/command_lowering.h"
 
 namespace arp::test {

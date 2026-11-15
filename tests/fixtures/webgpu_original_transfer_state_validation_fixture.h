@@ -1,8 +1,7 @@
 #pragma once
 #include "rhi/backends/webgpu/webgpu_original_transfer_dependency_validation.h"
 #include "rhi/backends/webgpu/webgpu_original_transfer_state_validation.h"
-#include "rhi/backends/webgpu/webgpu_original_transfer_stream_validation.h"
-#include "rhi/frontend/command_encoder_base.h"
+#include "rhi/frontend/command/command_encoder_base.h"
 #include "transfer_dependency_lowering_fixture.h"
 #include "webgpu_original_dependency_inputs_fixture.h"
 #include "webgpu_original_state_transaction_fixture.h"

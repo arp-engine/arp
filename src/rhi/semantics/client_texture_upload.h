@@ -1,7 +1,7 @@
 #pragma once
-
 #include "core/container/array_view.h"
 #include "rhi/gpu_common.h"
+#include "rhi/gpu_resource_types.h"
 
 namespace arp::rhi::semantics {
 // Keep the original public type and mangled signatures. Rows are top-left,

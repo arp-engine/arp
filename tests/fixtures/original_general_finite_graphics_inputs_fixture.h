@@ -2,7 +2,7 @@
 
 #include "original_general_finite_consumption_fixture.h"
 #include "original_general_finite_inputs_fixture.h"
-#include "rhi/frontend/command_arguments.h"
+#include "rhi/frontend/command/command_arguments.h"
 
 namespace arp::test {
 class OriginalGeneralFiniteGraphicsInputsFixture final {

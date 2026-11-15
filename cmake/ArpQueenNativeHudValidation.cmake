@@ -6,12 +6,12 @@ function(arp_add_queen_native_hud_validation)
     target_include_directories(arp_queen_native_hud_sources_tests PRIVATE . src)
     if(APPLE)
         target_link_libraries(arp_queen_native_hud_sources_tests PRIVATE arp_build_a_queen_scene
-            arp_ui_runtime arp_resource arp_scriptvm_host_plugin_runtime arp_3d
+            arp_ui_runtime arp_resource arp_script_host_plugin_runtime arp_3d
             arp_renderer_rhi_contracts arp_rhi arp_rhi_semantics)
     else()
         target_link_libraries(arp_queen_native_hud_sources_tests PRIVATE arp_build_a_queen_scene
-            "$<LINK_GROUP:RESCAN,arp_ui_runtime,arp_resource,arp_scriptvm_host_plugin_runtime,arp_3d>"
-            "$<LINK_GROUP:RESCAN,arp_renderer_rhi_contracts,arp_rhi,arp_rhi_semantics>")
+            "$<LINK_GROUP:RESCAN,arp_ui_runtime,arp_resource,arp_script_host_plugin_runtime,arp_3d,arp_ui_render_resources,arp_sprite_resources>"
+            "$<LINK_GROUP:RESCAN,arp_renderer_rhi_contracts,arp_rhi,arp_rhi_semantics,arp_rhi_null,arp_rhi_conformance>")
     endif()
     target_compile_options(arp_queen_native_hud_sources_tests PRIVATE -UNDEBUG)
     arp_add_mingw_static_runtime(arp_queen_native_hud_sources_tests)

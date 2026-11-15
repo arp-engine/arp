@@ -22,6 +22,10 @@ class ARP_API SkinnedMeshPlayer {
 public:
     explicit SkinnedMeshPlayer(const arp::assets::AnimatedMeshAsset& asset);
 
+    /// Copy mutable evaluation state between players retaining the same asset.
+    /// The destination owns its pose buffers; the immutable asset is not copied.
+    bool copyStateFrom(const SkinnedMeshPlayer& source);
+
     bool valid() const;
     bool update(const std::pmr::string& clipName, float timeSeconds);
     bool updateLooping(const std::pmr::string& clipName, float timeSeconds);
@@ -48,6 +52,10 @@ public:
     /// to animated bones - multiply the prop's model-space offset by the bone
     /// matrix to get the prop's world-frame placement.
     const std::pmr::vector<Mat4>& modelPose() const { return modelPose_; }
+
+    /// Evaluated local TRS, including local corrections. Display interpolation
+    /// rebuilds model/skin matrices from these endpoints, never blends matrices.
+    const std::pmr::vector<LocalTransform>& localPose() const { return localPose_; }
 
     /// Apply an ADDITIVE local-space rotation to a joint for subsequent
     /// update() calls. The extra rotation is composed (post-multiplied) onto
@@ -95,15 +103,15 @@ public:
 private:
     const arp::assets::AnimatedMeshAsset& asset_;
     bool valid_ = false;
-    std::pmr::vector<JointTransform> sampledPose_;
-    std::pmr::vector<LocalTransform> localPose_;
-    std::pmr::vector<Mat4> modelPose_;
-    std::pmr::vector<Mat4> skinMatrices_;
+    std::pmr::vector<JointTransform> sampledPose_{&arp::core::defaultCpuMemoryResource()};
+    std::pmr::vector<LocalTransform> localPose_{&arp::core::defaultCpuMemoryResource()};
+    std::pmr::vector<Mat4> modelPose_{&arp::core::defaultCpuMemoryResource()};
+    std::pmr::vector<Mat4> skinMatrices_{&arp::core::defaultCpuMemoryResource()};
 
     /// Additive swing overrides: parallel arrays of joint index + extra
     /// local-space rotation, applied after the clip is sampled.
-    std::pmr::vector<int> overrideJointIndices_;
-    std::pmr::vector<Quat> overrideRotations_;
+    std::pmr::vector<int> overrideJointIndices_{&arp::core::defaultCpuMemoryResource()};
+    std::pmr::vector<Quat> overrideRotations_{&arp::core::defaultCpuMemoryResource()};
 
     /// Foot IK configuration. footIkEnabled_ is false when no ground query
     /// is set (default), so finalizeFromLocalPose() skips the IK pass.
@@ -112,7 +120,7 @@ private:
     arp::core::Vec3 rootWorldPos_{0.0f, 0.0f, 0.0f};
     /// Scratch buffer for applyFootIK output (reused per frame to avoid
     /// per-frame allocation -- hot-path invariant, AGENTS.md §6).
-    std::pmr::vector<LocalTransform> footIkScratch_;
+    std::pmr::vector<LocalTransform> footIkScratch_{&arp::core::defaultCpuMemoryResource()};
 
     const AnimationClip* findClip(const std::pmr::string& clipName) const;
 

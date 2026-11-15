@@ -1,7 +1,7 @@
 #pragma once
 
 #include "rhi/backends/metal/metal_native_pipelines.h"
-#include "rhi/frontend/bindless_shader_package.h"
+#include "rhi/frontend/bindless/bindless_shader_package.h"
 
 #include <cassert>
 

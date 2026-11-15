@@ -1,6 +1,6 @@
 #pragma once
 #include "cpu_quota_factory_fixture.h"
-#include "rhi/frontend/resource_texture_validation.h"
+#include "rhi/frontend/resource/resource_texture_validation.h"
 
 #include <array>
 #include <cassert>

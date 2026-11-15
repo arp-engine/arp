@@ -5,33 +5,111 @@
 #include "renderer/frame/render_frame_payload_adapter.h"
 #include "renderer/frame/render_pass_provider.h"
 #include "renderer/pipeline/scene_runtime_pipeline_payload.h"
+#include "renderer/render_graph/compiled_frame_graph.h"
 #include "renderer/render_graph/render_graph.h"
-#include "renderer/scene_runtime_frame.h"
 #include "renderer/scene_runtime_frame_rhi_planner.h"
 #include "rhi/backends/null/null_backend.h"
+#include "scene/presentation/scene_runtime_metadata.h"
 #include "scene/scene_traversal_snapshot.h"
+#include "tests/fixtures/owned_render_payload.h"
 #include "ui/ui.h"
 
+#include <array>
 #include <cassert>
+#include <stdexcept>
+#include <string_view>
+#include <type_traits>
 #include <utility>
 
 namespace {
 
+// These were independent borrowed transport channels. They must remain absent
+// even when owning custody has been supplied for the rest of a custom frame.
+template <class T, class = void> struct HasBorrowedRequest : std::false_type {};
+
+template <class T>
+struct HasBorrowedRequest<T, std::void_t<decltype(std::declval<T>().pipelinePayload)>>
+    : std::true_type {};
+
+template <class T, class = void> struct HasBorrowedRequestName : std::false_type {};
+
+template <class T>
+struct HasBorrowedRequestName<T,
+    std::void_t<decltype(std::declval<T>().pipelinePayloadContractName)>> : std::true_type {};
+
+template <class T, class = void> struct HasBorrowedRequestVersion : std::false_type {};
+
+template <class T>
+struct HasBorrowedRequestVersion<T,
+    std::void_t<decltype(std::declval<T>().pipelinePayloadContractVersion)>> : std::true_type {};
+
+static_assert(!HasBorrowedRequest<arp::renderer::RenderFrameRequest>::value);
+static_assert(!HasBorrowedRequestName<arp::renderer::RenderFrameRequest>::value);
+static_assert(!HasBorrowedRequestVersion<arp::renderer::RenderFrameRequest>::value);
+
 constexpr const char* kSceneContract = "tests/DirectorScenePayload";
 constexpr const char* kGuiContract = "tests/DirectorGuiPayload";
 
-arp::renderer::CustomWorkloadPayloadRef makePayloadRef(
-    arp::renderer::CustomWorkloadPayloadKind kind,
+struct DirectorSceneTag {
+    static constexpr auto name = kSceneContract;
+};
+
+struct DirectorGuiTag {
+    static constexpr auto name = kGuiContract;
+};
+
+struct LegacyOnlyTag {
+    static constexpr auto name = "tests/LegacyOnlyPayload";
+};
+
+struct LegacySceneTag {
+    static constexpr auto name = "tests/LegacySceneFallback";
+};
+
+struct UncoveredParticleTag {
+    static constexpr auto name = "tests/UncoveredParticlePayload";
+};
+
+using DirectorScenePayload =
+    arp::test::RenderPayloadToken<arp::renderer::CustomWorkloadPayloadKind::SceneDrawPlan,
+        DirectorSceneTag>;
+using DirectorGuiPayload =
+    arp::test::RenderPayloadToken<arp::renderer::CustomWorkloadPayloadKind::GuiDrawData,
+        DirectorGuiTag>;
+using LegacyOnlyPayload =
+    arp::test::RenderPayloadToken<arp::renderer::CustomWorkloadPayloadKind::SceneDrawPlan,
+        LegacyOnlyTag>;
+using LegacyScenePayload = arp::test::
+    RenderPayloadToken<arp::renderer::CustomWorkloadPayloadKind::SceneDrawPlan, LegacySceneTag, 7>;
+using UncoveredParticlePayload =
+    arp::test::RenderPayloadToken<arp::renderer::CustomWorkloadPayloadKind::ParticleDrawPlan,
+        UncoveredParticleTag>;
+
+arp::renderer::OwnedRenderPayload makePayloadRef(arp::renderer::CustomWorkloadPayloadKind kind,
     const void* object,
     const char* contractName,
     std::uint32_t contractVersion)
 {
-    return {
-        kind,
-        object,
-        contractName,
-        contractVersion,
-    };
+    if (contractName
+        && std::strcmp(contractName, arp::renderer::kSceneRuntimePipelinePayloadContract) == 0
+        && contractVersion == arp::renderer::kSceneRuntimePipelinePayloadVersion)
+        return arp::test::captureRenderPayload(
+            *static_cast<const arp::renderer::SceneRuntimePipelinePayload*>(object));
+    if (contractName && std::strcmp(contractName, kSceneContract) == 0)
+        return arp::test::captureRenderPayload(
+            DirectorScenePayload{*static_cast<const int*>(object)});
+    if (contractName && std::strcmp(contractName, kGuiContract) == 0)
+        return arp::test::captureRenderPayload(
+            DirectorGuiPayload{*static_cast<const int*>(object)});
+    if (contractName && std::strcmp(contractName, LegacyOnlyTag::name) == 0)
+        return arp::test::captureRenderPayload(LegacyOnlyPayload{*static_cast<const int*>(object)});
+    if (contractName && std::strcmp(contractName, LegacySceneTag::name) == 0)
+        return arp::test::captureRenderPayload(
+            LegacyScenePayload{*static_cast<const int*>(object)});
+    if (contractName && std::strcmp(contractName, UncoveredParticleTag::name) == 0)
+        return arp::test::captureRenderPayload(
+            UncoveredParticlePayload{*static_cast<const int*>(object)});
+    return {};
 }
 
 arp::renderer::CustomRenderFrameWorkloadDesc makeBaseWorkloadDesc()
@@ -64,27 +142,27 @@ void allowPrototypeLegacyFallback(arp::renderer::CustomRenderFrameWorkloadDesc& 
 arp::render_graph::TextureHandle createBackbuffer(
     arp::render_graph::FrameGraph& graph, arp::rhi::GpuDevice& device)
 {
-    return graph.importTexture(device.createTexture({
-        "DirectorBackbuffer",
-        {320u, 180u, 1u},
-        arp::rhi::TextureFormat::Bgra8Unorm,
-        arp::rhi::TextureUsage::RenderAttachment | arp::rhi::TextureUsage::Sampled,
-        arp::rhi::MemoryUsage::GpuOnly,
-        arp::rhi::ResourceState::Present,
-        1u,
-    }));
+    return graph.importTexture(device
+            .createTexture({
+                "DirectorBackbuffer",
+                {320u, 180u, 1u},
+                arp::rhi::TextureFormat::Bgra8Unorm,
+                arp::rhi::TextureUsage::RenderAttachment | arp::rhi::TextureUsage::Sampled,
+                arp::rhi::MemoryUsage::GpuOnly,
+                arp::rhi::ResourceState::Present,
+                1u,
+            })
+            .takeValue());
 }
 
 arp::renderer::RenderPipelineGraphCompositionContext makeCompositionContext(
-    const arp::renderer::CustomWorkloadPayloadRef& payload, bool sceneEnabled)
+    const arp::renderer::OwnedRenderPayload& payload, bool sceneEnabled)
 {
     arp::renderer::RenderFrameRequest request;
     request.view.extent = {320, 180};
     request.view.colorFormat = arp::rhi::TextureFormat::Bgra8Unorm;
     request.view.frameIndex = 1u;
-    request.pipelinePayload = payload.object;
-    request.pipelinePayloadContractName = payload.contractName;
-    request.pipelinePayloadContractVersion = payload.contractVersion;
+    request.ownedPayload = payload;
 
     arp::rhi::AcquiredFrame acquired;
     acquired.success = true;
@@ -110,7 +188,11 @@ arp::renderer::RendererRhiFramePlanDesc makePreparedSceneRuntimeFramePlan(
         256u,
         16u,
     });
-    const auto planned = planner.plan(frame);
+    const std::array<arp::render_graph::RhiDrawIndexedCommand, 3> arguments{
+        {{3u, 1u, 0u, 0, 0u}, {6u, 2u, 3u, -1, 2u}, {12u, 1u, 9u, 4, 7u}}};
+    arp::renderer::RendererSceneRuntimeFrameRhiPlanRequest request;
+    request.frame = &frame;
+    const auto planned = planner.plan(request, {1u, arguments});
     assert(planned.ok());
     return planned.framePlan();
 }
@@ -130,7 +212,7 @@ public:
     arp::renderer::RenderFramePayloadAdapterKey key() const override { return key_; }
 
     arp::renderer::RenderFramePayloadAdapterResult adapt(
-        const arp::renderer::CustomWorkloadPayloadRef&) const override
+        const arp::renderer::OwnedRenderPayload&) const override
     {
         ++callCount_;
         arp::renderer::RenderFramePayloadAdapterResult result;
@@ -191,6 +273,109 @@ private:
     mutable int callCount_ = 0;
 };
 
+// Exercises the production base composition rather than a second feature registry.
+class GraphRecordingPipeline final : public arp::renderer::RenderPipeline {
+public:
+    explicit GraphRecordingPipeline(
+        arp::core::pmr::Vector<arp::core::pmr::String>& trace, bool failScene = false)
+        : trace_(trace), failScene_(failScene)
+    {
+        desc_.name = "GraphComposition";
+        desc_.colorFormat = arp::rhi::TextureFormat::Bgra8Unorm;
+        desc_.depthFormat = arp::rhi::TextureFormat::D32Float;
+        desc_.extent = {320u, 180u};
+        desc_.usesDepth = true;
+    }
+
+    const arp::renderer::RenderPipelineDesc& desc() const override { return desc_; }
+
+    arp::renderer::RendererResult create(const arp::renderer::RenderPipelineCreateContext&) override
+    {
+        return {true, {}};
+    }
+
+    arp::renderer::RendererResult resize(arp::rhi::Extent2D) override { return {true, {}}; }
+
+    arp::renderer::RendererResult render(arp::renderer::RenderPipelineContext&) override
+    {
+        assert(false); // Graph composition must not submit a standalone render.
+        return {false, "TEST-STANDALONE-RENDER-UNEXPECTED"};
+    }
+
+    arp::renderer::RendererResult recordGraph(
+        arp::render_graph::RenderContext&, arp::renderer::RenderPipelineContext& context) override
+    {
+        assert(context.colorTexture && context.colorTarget.target == context.colorTexture->id());
+        assert(context.depthTexture && context.depthTarget);
+        assert(context.depthTarget->target == context.depthTexture->id());
+        assert(context.depthTarget->format == desc_.depthFormat);
+        trace_.push_back("Scene");
+        return failScene_ ? arp::renderer::RendererResult{false, "TEST-COMPOSE-SCENE-FAILURE"}
+                          : arp::renderer::RendererResult{true, {}};
+    }
+
+private:
+    arp::renderer::RenderPipelineDesc desc_;
+    arp::core::pmr::Vector<arp::core::pmr::String>& trace_;
+    bool failScene_;
+};
+
+void pipeline_composes_real_graph_callbacks_and_stops_on_failure()
+{
+    for (const bool failScene : {false, true}) {
+        auto device = arp::rhi::createNullDevice();
+        arp::render_graph::FrameGraph graph(*device);
+        graph.setPassCullingEnabled(false);
+        const auto backbuffer = createBackbuffer(graph, *device);
+        arp::core::pmr::Vector<arp::core::pmr::String> trace;
+        GraphRecordingPipeline pipeline(trace, failScene);
+        arp::renderer::RenderPipelineFrameFeatures features;
+        features.particlesWithColor =
+            [&](arp::render_graph::RenderContext&,
+                const arp::renderer::RenderGraphColorTargetContext& target) {
+                assert(target.valid());
+                assert(target.colorTexture == &graph.texture(backbuffer));
+                trace.push_back("Particles");
+            };
+        features.gui = [&](arp::render_graph::RenderContext&) {
+            trace.push_back("Gui");
+        };
+        features.debugOverlay = [&](arp::render_graph::RenderContext&) {
+            trace.push_back("DebugOverlay");
+        };
+        const auto composed = pipeline.composeGraph(
+            graph, backbuffer, makeCompositionContext({}, true), std::move(features));
+        assert(composed.success);
+        assert(trace.empty()); // Composition only declares work; callbacks run on execution.
+        const auto compiled = graph.compile();
+        assert(compiled.passes().size() == 4u);
+        arp::rhi::CommandEncoderDesc recording{"GraphComposition"};
+        // Callbacks only observe CPU contexts; the graph owns all recorded barriers.
+        recording.maxRecordedCommandCount =
+            static_cast<std::uint32_t>(compiled.barrierPlan().size());
+        recording.maxVertexBufferSlots = 0u;
+        recording.maxResourceOwners = 2u; // Imported color and graph-owned depth.
+        recording.maxDescriptorStorageBytes = 0u;
+        graph.setCommandEncoderDesc(std::move(recording));
+        bool rejected = false;
+        try {
+            graph.execute();
+        } catch (const std::runtime_error& error) {
+            rejected = std::string_view(error.what()).find("TEST-COMPOSE-SCENE-FAILURE")
+                != std::string_view::npos;
+        }
+        assert(rejected == failScene);
+        assert(graph.lastExecutionSubmitted() == !failScene);
+        assert(trace.size() == (failScene ? 1u : 4u));
+        assert(trace[0] == "Scene");
+        if (!failScene) {
+            assert(trace[1] == "Particles");
+            assert(trace[2] == "Gui");
+            assert(trace[3] == "DebugOverlay");
+        }
+    }
+}
+
 class LegacyPipeline final : public arp::renderer::RenderPipeline {
 public:
     const arp::renderer::RenderPipelineDesc& desc() const override { return desc_; }
@@ -213,29 +398,33 @@ public:
         arp::renderer::RenderPipelineFrameFeatures) override
     {
         ++composeCalls_;
-        lastPayload_ = context.request.pipelinePayload;
-        lastPayloadContractName_ = context.request.pipelinePayloadContractName;
-        lastPayloadContractVersion_ = context.request.pipelinePayloadContractVersion;
+        lastPayload_ = context.request.ownedPayload;
         graph.addPass("LegacyFallbackPass")
             .write(backbuffer, arp::rhi::ResourceState::ColorAttachment)
-            .execute([](arp::render_graph::RenderContext&) {});
+            .execute([owner = lastPayload_, this](arp::render_graph::RenderContext&) {
+                if (const auto* payload = owner.as<LegacyScenePayload>())
+                    observedValue_ = payload->value;
+            });
         return {true, {}};
     }
 
     int composeCalls() const { return composeCalls_; }
 
-    const void* lastPayload() const { return lastPayload_; }
+    const arp::renderer::OwnedRenderPayload& lastPayload() const { return lastPayload_; }
 
-    const char* lastPayloadContractName() const { return lastPayloadContractName_; }
+    const char* lastPayloadContractName() const { return lastPayload_.contractName(); }
 
-    std::uint32_t lastPayloadContractVersion() const { return lastPayloadContractVersion_; }
+    std::uint32_t lastPayloadContractVersion() const { return lastPayload_.contractVersion(); }
+
+    void releasePayload() { lastPayload_ = {}; }
+
+    int observedValue() const { return observedValue_; }
 
 private:
     arp::renderer::RenderPipelineDesc desc_;
     int composeCalls_ = 0;
-    const void* lastPayload_ = nullptr;
-    const char* lastPayloadContractName_ = nullptr;
-    std::uint32_t lastPayloadContractVersion_ = 0u;
+    arp::renderer::OwnedRenderPayload lastPayload_;
+    int observedValue_ = -1;
 };
 
 arp::scene::SceneTraversalSnapshot makeSnapshot()
@@ -315,12 +504,7 @@ struct SceneRuntimeFixture {
     SceneRuntimeFixture()
         : snapshot(makeSnapshot()), cameras(makeCameras()), queue3D(make3DQueue()),
           queue2D(make2DQueue()), uiQueue(makeUiQueue()), frame(makeFrame()), payload({
-                                                                                  &snapshot,
-                                                                                  &cameras,
-                                                                                  &queue3D,
-                                                                                  &queue2D,
-                                                                                  &uiQueue,
-                                                                                  &frame,
+                                                                                  frame,
                                                                               })
     {}
 
@@ -340,7 +524,7 @@ struct SceneRuntimeFixture {
     }
 };
 
-void director_adapts_all_enabled_payloads_and_invokes_providers()
+void director_rejects_declarations_without_executable_submit()
 {
     static int scenePayload = 0;
     static int guiPayload = 0;
@@ -378,16 +562,15 @@ void director_adapts_all_enabled_payloads_and_invokes_providers()
         nullptr,
         {},
     });
-    assert(result.success);
-    assert(result.decision.mode == arp::renderer::RenderFrameExecutionMode::ComposeGraph);
+    assert(!result.success);
+    assert(result.decision.mode == arp::renderer::RenderFrameExecutionMode::DiagnosticFailure);
+    assert(result.diagnostics.front().code
+        == arp::renderer::RenderFrameDirectorDiagnosticCode::MissingExecutableSubmit);
     assert(sceneAdapter.callCount() == 1);
     assert(guiAdapter.callCount() == 1);
     assert(provider.callCount() == 2);
 
-    graph.execute();
-    assert(graph.executionTrace().size() == 2u);
-    assert(graph.executionTrace()[0] == arp::core::pmr::String("DirectorScenePass"));
-    assert(graph.executionTrace()[1] == arp::core::pmr::String("DirectorGuiPass"));
+    assert(graph.compile().passes().empty());
 }
 
 void director_rejects_legacy_pipeline_without_explicit_fallback_contract()
@@ -426,6 +609,43 @@ void director_rejects_legacy_pipeline_without_explicit_fallback_contract()
     assert(legacy.composeCalls() == 0);
 }
 
+void director_rejects_missing_custody_before_invocation()
+{
+    using namespace arp::renderer;
+    auto desc = makeBaseWorkloadDesc();
+    desc.scene = CustomWorkloadSection::enabled({});
+    auto device = arp::rhi::createNullDevice();
+    arp::render_graph::FrameGraph graph(*device);
+    const auto backbuffer = createBackbuffer(graph, *device);
+    graph.addPass("AlreadyValid").externalSideEffects().execute([](auto&) {});
+    CountingAdapter adapter(
+        CustomWorkloadPayloadKind::SceneDrawPlan, kSceneContract, "tests/SceneIntent");
+    RenderFrameDirector director({false});
+    assert(director.registerPayloadAdapter(adapter).success);
+    LegacyPipeline legacy;
+    const auto rejected = director.compose({CustomRenderFrameWorkload(desc),
+        graph,
+        backbuffer,
+        makeCompositionContext(desc.scene.payload(), true),
+        &legacy,
+        {}});
+    assert(!rejected.success && adapter.callCount() == 0 && legacy.composeCalls() == 0);
+    assert(rejected.diagnostics.front().code
+        == RenderFrameDirectorDiagnosticCode::WorkloadValidationFailed);
+    assert(graph.compile().passes().size() == 1);
+    allowPrototypeLegacyFallback(desc);
+    const auto prototype = director.compose({CustomRenderFrameWorkload(desc),
+        graph,
+        backbuffer,
+        makeCompositionContext(desc.scene.payload(), true),
+        &legacy,
+        {}});
+    assert(!prototype.success && adapter.callCount() == 0 && legacy.composeCalls() == 0);
+    assert(prototype.diagnostics.front().code
+        == RenderFrameDirectorDiagnosticCode::WorkloadValidationFailed);
+    assert(graph.compile().passes().size() == 1);
+}
+
 void director_uses_legacy_pipeline_for_explicit_prototype_fallback_contracts()
 {
     static int scenePayload = 0;
@@ -444,11 +664,13 @@ void director_uses_legacy_pipeline_for_explicit_prototype_fallback_contracts()
     LegacyPipeline legacy;
 
     arp::renderer::RenderFrameDirector director({false});
+    auto context =
+        makeCompositionContext(arp::test::captureRenderPayload(LegacyScenePayload{99}), true);
     const auto result = director.compose({
         workload,
         graph,
         backbuffer,
-        makeCompositionContext(desc.scene.payload(), true),
+        context,
         &legacy,
         {},
     });
@@ -460,6 +682,8 @@ void director_uses_legacy_pipeline_for_explicit_prototype_fallback_contracts()
     assert(result.diagnostics.front().message.find("Prototype/Legacy fallback")
         != arp::core::pmr::String::npos);
     assert(legacy.composeCalls() == 1);
+    assert(legacy.lastPayload().as<LegacyOnlyPayload>());
+    assert(!legacy.lastPayload().as<LegacyScenePayload>());
 
     graph.execute();
     assert(graph.executionTrace()[0] == arp::core::pmr::String("LegacyFallbackPass"));
@@ -468,7 +692,6 @@ void director_uses_legacy_pipeline_for_explicit_prototype_fallback_contracts()
 void director_routes_legacy_scene_fallback_payload_only_for_fallback()
 {
     SceneRuntimeFixture fixture;
-    static int legacyScenePayload = 0;
     static int uncoveredParticlePayload = 0;
     auto desc = makeBaseWorkloadDesc();
     desc.scene = arp::renderer::CustomWorkloadSection::enabled(
@@ -476,11 +699,15 @@ void director_routes_legacy_scene_fallback_payload_only_for_fallback()
             &fixture.payload,
             arp::renderer::kSceneRuntimePipelinePayloadContract,
             arp::renderer::kSceneRuntimePipelinePayloadVersion));
-    desc.legacySceneFallback = arp::renderer::CustomWorkloadSection::enabled(
-        makePayloadRef(arp::renderer::CustomWorkloadPayloadKind::SceneDrawPlan,
-            &legacyScenePayload,
+    desc.legacySceneFallback = [] {
+        int source = 73;
+        auto captured = makePayloadRef(arp::renderer::CustomWorkloadPayloadKind::SceneDrawPlan,
+            &source,
             "tests/LegacySceneFallback",
-            7u));
+            7u);
+        source = -1;
+        return arp::renderer::CustomWorkloadSection::enabled(captured);
+    }();
     desc.particles = arp::renderer::CustomWorkloadSection::enabled(
         makePayloadRef(arp::renderer::CustomWorkloadPayloadKind::ParticleDrawPlan,
             &uncoveredParticlePayload,
@@ -498,6 +725,9 @@ void director_routes_legacy_scene_fallback_payload_only_for_fallback()
     const auto backbuffer = createBackbuffer(graph, *device);
     LegacyPipeline legacy;
 
+    auto preparedPlan = makePreparedSceneRuntimeFramePlan(fixture.frame);
+    arp::renderer::RenderFramePreparedRendererFrameConfig preparedConfig;
+    preparedConfig.preparedFramePlan = &preparedPlan;
     arp::renderer::RenderFrameDirector director;
     const auto result = director.compose({
         workload,
@@ -506,15 +736,23 @@ void director_routes_legacy_scene_fallback_payload_only_for_fallback()
         makeCompositionContext(desc.scene.payload(), true),
         &legacy,
         {},
+        preparedConfig,
     });
     assert(result.success);
     assert(result.decision.mode == arp::renderer::RenderFrameExecutionMode::LegacyPipelineFallback);
     assert(legacy.composeCalls() == 1);
-    assert(legacy.lastPayload() == &legacyScenePayload);
+    const auto compiled = graph.compile();
+    assert(compiled.passes().size() == 1u);
+    assert(compiled.passes().front().name == "LegacyFallbackPass");
+    const auto* retained = legacy.lastPayload().as<LegacyScenePayload>();
+    assert(retained && retained->value == 73);
     assert(arp::core::pmr::String(legacy.lastPayloadContractName()) == "tests/LegacySceneFallback");
     assert(legacy.lastPayloadContractVersion() == 7u);
     assert(result.diagnostics.front().message.find("Prototype/Legacy fallback")
         != arp::core::pmr::String::npos);
+    legacy.releasePayload();
+    graph.execute();
+    assert(legacy.observedValue() == 73);
 }
 
 void director_uses_default_scene_runtime_adapter_and_provider_before_legacy_pipeline()
@@ -566,8 +804,15 @@ void director_uses_default_scene_runtime_adapter_and_provider_before_legacy_pipe
         == arp::core::pmr::String("tests/explicit-scene-runtime-artifacts"));
     assert(!prepared.nativeHandleExposedToUpperLayer);
 
-    graph.execute();
-    assert(graph.executionTrace()[0] == arp::core::pmr::String("SceneRuntimeWorldUiPass"));
+    assert(result.decision.graphPasses.size() == 1u);
+    assert(result.decision.graphPasses.front().requiresPreparedSubmit);
+    assert(graph.compile().passes().empty());
+    // Submission requirements remain independent of their cold input.
+    const auto expectedArguments = prepared.framePlan.drawPlans.front().drawCommands;
+    preparedPlan.drawPlans.clear();
+    fixture.payload.rendererFrame.reset();
+    assert(prepared.framePlan.drawPlans.front().drawCommands.size() == expectedArguments.size());
+    assert(prepared.framePlan.drawPlans.front().drawCommands[1].indexCount == 6u);
 }
 
 void director_rejects_prepared_submit_when_draw_contract_differs_from_prepared_plan()
@@ -602,6 +847,7 @@ void director_rejects_prepared_submit_when_draw_contract_differs_from_prepared_p
     });
 
     assert(!result.success);
+    assert(graph.compile().passes().empty());
     assert(result.decision.mode == arp::renderer::RenderFrameExecutionMode::DiagnosticFailure);
     assert(!result.diagnostics.empty());
     assert(result.diagnostics.front().message.find(
@@ -609,15 +855,101 @@ void director_rejects_prepared_submit_when_draw_contract_differs_from_prepared_p
         != arp::core::pmr::String::npos);
 }
 
+void director_requires_explicit_owned_draw_plan_before_touching_graph()
+{
+    SceneRuntimeFixture fixture;
+    auto desc = makeBaseWorkloadDesc();
+    desc.scene = arp::renderer::CustomWorkloadSection::enabled(
+        makePayloadRef(arp::renderer::CustomWorkloadPayloadKind::SceneDrawPlan,
+            &fixture.payload,
+            arp::renderer::kSceneRuntimePipelinePayloadContract,
+            arp::renderer::kSceneRuntimePipelinePayloadVersion));
+    const arp::renderer::CustomRenderFrameWorkload workload(desc);
+    auto device = arp::rhi::createNullDevice();
+    arp::render_graph::FrameGraph graph(*device);
+    const auto backbuffer = createBackbuffer(graph, *device);
+    graph.addPass("ExistingExecutablePass")
+        .externalSideEffects()
+        .execute([](arp::render_graph::RenderContext&) {});
+    arp::renderer::RenderFrameDirector director;
+    arp::renderer::RenderFramePreparedRendererFrameConfig config;
+    const auto reject = [&](const char* diagnostic) {
+        const auto result = director.compose({workload,
+            graph,
+            backbuffer,
+            makeCompositionContext(desc.scene.payload(), true),
+            nullptr,
+            {},
+            config});
+        assert(!result.success);
+        assert(result.diagnostics.front().code
+            == arp::renderer::RenderFrameDirectorDiagnosticCode::PreparedSubmitRejected);
+        assert(result.diagnostics.front().message.find(diagnostic) != arp::core::pmr::String::npos);
+        const auto compiled = graph.compile();
+        assert(compiled.passes().size() == 1u);
+        assert(compiled.passes().front().name == "ExistingExecutablePass");
+    };
+    reject("RENDER-FRAME-PREPARED-PLAN-MISSING");
+    auto plan = makePreparedSceneRuntimeFramePlan(fixture.frame);
+    config.preparedFramePlan = &plan;
+    plan.drawPlans.front().drawCommands.clear();
+    reject("RENDER-FRAME-DRAW-ARGUMENTS-MISSING");
+    plan = makePreparedSceneRuntimeFramePlan(fixture.frame);
+    config.framePlanBridge.logicalFrameSlots = 0u;
+    reject("RenderFrameDirector prepared submit rejected:");
+}
+
+void director_rejects_unexecutable_section_alongside_prepared_scene()
+{
+    SceneRuntimeFixture fixture;
+    static int guiPayload = 0;
+    auto desc = makeBaseWorkloadDesc();
+    desc.scene = arp::renderer::CustomWorkloadSection::enabled(
+        makePayloadRef(arp::renderer::CustomWorkloadPayloadKind::SceneDrawPlan,
+            &fixture.payload,
+            arp::renderer::kSceneRuntimePipelinePayloadContract,
+            arp::renderer::kSceneRuntimePipelinePayloadVersion));
+    desc.gui = arp::renderer::CustomWorkloadSection::enabled(makePayloadRef(
+        arp::renderer::CustomWorkloadPayloadKind::GuiDrawData, &guiPayload, kGuiContract, 1u));
+    const arp::renderer::CustomRenderFrameWorkload workload(desc);
+    auto device = arp::rhi::createNullDevice();
+    arp::render_graph::FrameGraph graph(*device);
+    const auto backbuffer = createBackbuffer(graph, *device);
+    auto plan = makePreparedSceneRuntimeFramePlan(fixture.frame);
+    arp::renderer::RenderFramePreparedRendererFrameConfig config;
+    config.preparedFramePlan = &plan;
+    CountingAdapter adapter(
+        arp::renderer::CustomWorkloadPayloadKind::GuiDrawData, kGuiContract, "tests/GuiIntent");
+    CountingProvider provider;
+    arp::renderer::RenderFrameDirector director;
+    assert(director.registerPayloadAdapter(adapter).success);
+    assert(director.registerPassProvider(provider).success);
+    const auto result = director.compose({workload,
+        graph,
+        backbuffer,
+        makeCompositionContext(desc.scene.payload(), true),
+        nullptr,
+        {},
+        config});
+    assert(!result.success);
+    assert(result.diagnostics.front().code
+        == arp::renderer::RenderFrameDirectorDiagnosticCode::MissingExecutableSubmit);
+    assert(graph.compile().passes().empty());
+}
+
 } // namespace
 
 int main()
 {
-    director_adapts_all_enabled_payloads_and_invokes_providers();
+    pipeline_composes_real_graph_callbacks_and_stops_on_failure();
+    director_rejects_declarations_without_executable_submit();
     director_rejects_legacy_pipeline_without_explicit_fallback_contract();
+    director_rejects_missing_custody_before_invocation();
     director_uses_legacy_pipeline_for_explicit_prototype_fallback_contracts();
     director_routes_legacy_scene_fallback_payload_only_for_fallback();
     director_uses_default_scene_runtime_adapter_and_provider_before_legacy_pipeline();
     director_rejects_prepared_submit_when_draw_contract_differs_from_prepared_plan();
+    director_requires_explicit_owned_draw_plan_before_touching_graph();
+    director_rejects_unexecutable_section_alongside_prepared_scene();
     return 0;
 }

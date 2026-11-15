@@ -1,6 +1,6 @@
 #pragma once
 #include "cpu_quota_factory_fixture.h"
-#include "rhi/backends/webgpu/webgpu_original_query_source_gate.h"
+#include "rhi/backends/webgpu/webgpu_original_query_binding.h"
 
 #include <array>
 #include <cassert>
@@ -10,7 +10,7 @@
 
 namespace arp::test {
 class WebGpuOriginalQuerySourceGateFixture final {
-    using Lowering = rhi::semantics::OriginalQuerySourceLowering;
+    using Lowering = rhi::OriginalQuerySourcePreparation;
     using Gate = rhi_webgpu::WebGpuOriginalQuerySourceGate;
     using Input = rhi::QueryPoolInputSnapshot;
     static constexpr std::uint64_t cpuBytes = 65536u;

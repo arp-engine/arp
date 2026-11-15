@@ -2,6 +2,7 @@
 #include "rhi/backends/webgl/webgl_device.h"
 #include "rhi/backends/webgl/webgl_execution.h"
 #include "rhi/backends/webgl/webgl_pipeline_internal.h"
+#include "rhi/frontend/pipeline/pipeline_state_copy.h"
 #include "rhi/gpu_device.h"
 #include "webgl_basic_forward_smoke.h"
 #include "webgl_command_budget_smoke.h"
@@ -18,6 +19,7 @@
 #include <GLES2/gl2.h>
 #include <emscripten.h>
 #include <emscripten/html5.h>
+#include <utility>
 
 using namespace arp;
 using namespace arp::rhi;
@@ -222,8 +224,9 @@ public:
     core::pmr::String failureStorage{&core::defaultCpuMemoryResource()};
     const char* failure = "";
     int orderedFrames = 0;
+    int scene2dRecoveryCases = 0;
     int conformancePixels = 0;
-    bool conformanceSealed = false, conformanceAcceptedOnFailure = false,
+    bool conformanceObserved = false, conformanceAcceptedOnFailure = false,
          conformanceRetired = false, conformanceLost = false;
     core::pmr::String conformanceHash;
     int variants = 0;
@@ -486,7 +489,7 @@ bool PipelineSmoke::run()
     setDesc.layout.bindings.push_back({0, DescriptorType::UniformBuffer, ShaderStage::Vertex});
     setDesc.layout.bindings.push_back({1, DescriptorType::SampledTexture, ShaderStage::Fragment});
     setDesc.layout.bindings.push_back({2, DescriptorType::Sampler, ShaderStage::Fragment});
-    auto descriptors = arena->allocateDescriptorSet(setDesc);
+    auto descriptors = arena->allocateDescriptorSet(setDesc).takeValue();
     REQUIRE(
         descriptors && !arena->allocateDescriptorSet(setDesc) && !descriptors->hasWrittenBinding(0),
         "DESCRIPTOR-CAPACITY-AND-UNINITIALIZED");
@@ -544,7 +547,7 @@ bool PipelineSmoke::run()
     REQUIRE(!epoch.isCurrent() && !descriptors->isCurrentAllocation()
             && !descriptors->write(write).success && !arena->stats().allocatedSets,
         "DESCRIPTOR-RESET-INVALIDATES-OLD-SET");
-    auto newSet = arena->allocateDescriptorSet(setDesc);
+    auto newSet = arena->allocateDescriptorSet(setDesc).takeValue();
     REQUIRE(newSet && newSet->isCurrentAllocation(), "DESCRIPTOR-NEW-EPOCH");
     arena.reset();
     REQUIRE(!newSet->isCurrentAllocation(), "DESCRIPTOR-ARENA-DESTRUCTION-INVALIDATES");
@@ -574,7 +577,7 @@ bool PipelineSmoke::run()
     REQUIRE(frontend.validateRenderPipeline(deviceState).success
             && originalResources->counters().objectCount == beforeValidation,
         "DEVICE-VALIDATION-NO-NATIVE-PUBLICATION");
-    auto devicePipeline = core::shareUnique(frontend.createRenderPipeline(deviceState));
+    auto devicePipeline = core::shareUnique(frontend.createRenderPipeline(deviceState).takeValue());
     REQUIRE(devicePipeline && frontend.pipelineCache().budgetStats().configured
             && frontend.descriptorCache().budgetStats().configured,
         device->diagnostic());
@@ -588,10 +591,10 @@ bool PipelineSmoke::run()
             &nextBrowserFrame);
         orderedFrames = sampled.frames;
         conformancePixels = sampled.verifiedPixels;
-        conformanceSealed = sampled.sealedOutputValidated;
+        conformanceObserved = sampled.actualOutputValidated;
         conformanceAcceptedOnFailure = sampled.rejectedAfterSubmit;
-        conformanceRetired = sampled.retiredAuditRejected;
-        conformanceLost = sampled.contextLossAuditRejected;
+        conformanceRetired = sampled.retiredExecutionRejected;
+        conformanceLost = sampled.contextLossExecutionRejected;
         conformanceHash = sampled.hash;
         return check(success, sampled.diagnostic.c_str());
     }
@@ -600,9 +603,9 @@ bool PipelineSmoke::run()
         const auto success = clear.run(std::move(device), devicePipeline, &nextBrowserFrame);
         orderedFrames = clear.frames;
         conformancePixels = clear.verifiedPixels;
-        conformanceSealed = clear.sealedOutputValidated;
+        conformanceObserved = clear.actualOutputValidated;
         conformanceAcceptedOnFailure = clear.rejectedAfterSubmit;
-        conformanceRetired = clear.retiredAuditRejected;
+        conformanceRetired = clear.retiredExecutionRejected;
         conformanceHash = clear.hash;
         return check(success, clear.diagnostic.c_str());
     }
@@ -620,8 +623,9 @@ bool PipelineSmoke::run()
     }
     if (webgl::test::scene2dMode()) {
         webgl::test::Scene2DSmoke scene2d;
-        const auto success = scene2d.run(std::move(device), &nextBrowserFrame);
+        const auto success = scene2d.run(std::move(device), &nextBrowserFrame, metadata, uploads);
         orderedFrames = scene2d.frames;
+        scene2dRecoveryCases = scene2d.recoveryCases;
         return check(success, scene2d.diagnostic.c_str());
     }
     if (webgl::test::orderedGraphicsMode()) {
@@ -688,18 +692,18 @@ bool PipelineSmoke::recovery(webgl::WebGlDevice& old,
     BufferDesc bufferDesc;
     bufferDesc.sizeBytes = 16;
     bufferDesc.usage = ResourceUsage::UniformBuffer | ResourceUsage::CopyDst;
-    auto buffer = gpu.createBuffer(bufferDesc);
-    auto arena = gpu.createDescriptorArena({{}, 1, 5});
+    auto buffer = gpu.createBuffer(bufferDesc).takeValue();
+    auto arena = gpu.createDescriptorArena({{}, 1, 5}).takeValue();
     DescriptorSetDesc setDesc;
     setDesc.layout = pipeline->layout()->desc().descriptorLayouts[0];
-    auto descriptors =
-        arena ? arena->allocateDescriptorSet(setDesc) : core::UniquePtr<DescriptorSet>{};
+    auto descriptors = arena ? arena->allocateDescriptorSet(setDesc).takeValue()
+                             : core::UniquePtr<DescriptorSet>{};
     SwapchainDesc canvasDesc;
     canvasDesc.surfaceName = "#canvas";
     canvasDesc.extent = {64, 64};
     canvasDesc.format = TextureFormat::Rgba8Unorm;
     canvasDesc.imageCount = 0;
-    auto canvas = gpu.createSwapchain(canvasDesc);
+    auto canvas = gpu.createSwapchain(canvasDesc).takeValue();
     REQUIRE(buffer && descriptors && canvas, old.diagnostic());
     auto frame = canvas->acquireNextFrame();
     auto image = canvas->acquiredImage(frame);
@@ -708,8 +712,8 @@ bool PipelineSmoke::recovery(webgl::WebGlDevice& old,
         dynamic_cast<webgl::WebGlRenderPipeline*>(pipeline.get())->impl->definition);
     state.shaderPackage = nullptr;
     state.depthFormat = state.depthStencil.format = TextureFormat::Unknown;
-    auto canvasPipeline = core::shareUnique(gpu.createRenderPipeline(state));
-    WebGlPreparedCommandsRequest command;
+    auto canvasPipeline = core::shareUnique(gpu.createRenderPipeline(state).takeValue());
+    PreparedGraphicsCommandsRequest command;
     command.contractVersion = 1;
     command.prototypeOptIn = true;
     command.maxDraws = 1;
@@ -717,10 +721,10 @@ bool PipelineSmoke::recovery(webgl::WebGlDevice& old,
     command.maxAnalysisIndices = 3;
     command.issue = {1, true, 3, 8, 12, 256 * 1024, 16};
     auto commandQuota = core::makeShared<core::CpuMemoryQuota>(command.issue.maxCpuMetadataBytes);
-    REQUIRE(target && canvasPipeline
-            && !old.prepareCommand(canvasPipeline, target, command, commandQuota),
-        old.diagnostic());
-    auto encoder = gpu.createCommandEncoder({});
+    REQUIRE(target && canvasPipeline, old.diagnostic());
+    const auto prepared = old.prepareCommand(canvasPipeline, target, command, commandQuota);
+    REQUIRE(prepared.ok(), prepared.diagnosticId());
+    auto encoder = gpu.createCommandEncoder({}).takeValue();
     RenderPassDesc passDesc;
     passDesc.colorAttachments.push_back({{},
         image.ref.image,
@@ -730,8 +734,9 @@ bool PipelineSmoke::recovery(webgl::WebGlDevice& old,
         false,
         {},
         {1, 0, 1, 1}});
-    auto pass = encoder ? encoder->beginRenderPass(passDesc) : core::UniquePtr<RenderPassEncoder>{};
-    REQUIRE(pass && pass->end().success, "RECOVERY-ORIGINAL-COMMAND-RECORDED");
+    REQUIRE(encoder, "RECOVERY-ORIGINAL-ENCODER-CREATED");
+    auto pass = encoder->beginRenderPass(passDesc);
+    REQUIRE(pass && pass.value()->end().ok(), "RECOVERY-ORIGINAL-COMMAND-RECORDED");
     auto commands = encoder->finish();
     REQUIRE(commands && old.contextPhase() == WebGlContextPhase::Ready, "RECOVERY-ORIGINAL-READY");
     const auto* oldProfile = &old.profile();
@@ -742,7 +747,7 @@ bool PipelineSmoke::recovery(webgl::WebGlDevice& old,
     const auto beforeLost = old.executionTelemetry().execution;
     REQUIRE(syntheticLossNow() && old.contextPhase() == WebGlContextPhase::Lost
             && !descriptors->isCurrentAllocation() && !canvas->isFrameAcquired(frame)
-            && !gpu.queue().submit(*commands).hasAcceptedWork(),
+            && !gpu.queue().submit(*commands.value()).accepted(),
         "RECOVERY-NATIVE-LOSS-IMMEDIATELY-INVALIDATES-OLD-GENERATION");
     const auto lostReport = old.executionTelemetry();
     REQUIRE(lostReport.complete && lostReport.execution.lost == beforeLost.lost + 1
@@ -753,8 +758,8 @@ bool PipelineSmoke::recovery(webgl::WebGlDevice& old,
     REQUIRE(syntheticRestoreAfterLoss(), "RECOVERY-NATIVE-TEST-EXTENSION");
     REQUIRE(old.contextPhase() == WebGlContextPhase::RestorePending
             && !descriptors->isCurrentAllocation() && !canvas->isFrameAcquired(frame)
-            && !gpu.queue().submit(*commands).hasAcceptedWork()
-            && !gpu.queue().submit(*commands).success,
+            && !gpu.queue().submit(*commands.value()).accepted()
+            && !gpu.queue().submit(*commands.value()).success,
         "RECOVERY-NATIVE-RESTORED-DOES-NOT-REVIVE-OLD-DOMAIN");
     const char* diagnostic = nullptr;
     auto rejected = old.restoreResources(ownership,
@@ -772,7 +777,7 @@ bool PipelineSmoke::recovery(webgl::WebGlDevice& old,
             && &old.profile() == oldProfile && &resources->profile() != oldProfile,
         diagnostic);
     REQUIRE(!old.restoreResources(ownership, metadata, uploads, diagnostic) && diagnostic
-            && !gpu.createBuffer(bufferDesc) && !gpu.queue().submit(*commands).success
+            && !gpu.createBuffer(bufferDesc) && !gpu.queue().submit(*commands.value()).success
             && !descriptors->isCurrentAllocation() && !canvas->isFrameAcquired(frame),
         "RECOVERY-OLD-GENERATION-STAYS-STALE-AFTER-READY");
     DescriptorBindingWrite write;
@@ -790,7 +795,8 @@ bool PipelineSmoke::recovery(webgl::WebGlDevice& old,
     REQUIRE(next, diagnostic);
     // The original immutable publication is the explicit retained reload recipe.
     // The old layout/pipeline cannot be imported into this new resource registry.
-    auto layout = core::shareUnique(next->createPipelineLayout(pipeline->layout()->desc()));
+    auto layout =
+        core::shareUnique(next->createPipelineLayout(pipeline->layout()->desc()).takeValue());
     auto* original = dynamic_cast<webgl::WebGlRenderPipeline*>(pipeline.get());
     REQUIRE(layout
             && next->selectPipelineInputs(original->impl->layout, artifact, original->impl->request)
@@ -799,11 +805,11 @@ bool PipelineSmoke::recovery(webgl::WebGlDevice& old,
     state = RenderPipelineStateCopy::copy(original->impl->definition);
     state.shaderPackage = nullptr;
     state.layout = layout.get();
-    auto rebuilt = core::shareUnique(next->createRenderPipeline(state));
+    auto rebuilt = core::shareUnique(next->createRenderPipeline(state).takeValue());
     REQUIRE(rebuilt, next->diagnostic());
     // Retire old native numeric handles while the new context/pipeline is live.
-    commands.reset();
-    pass.reset();
+    std::move(commands).takeValue().reset();
+    std::move(pass).takeValue().reset();
     encoder.reset();
     target.reset();
     canvas.reset();
@@ -862,12 +868,12 @@ bool PipelineSmoke::multipass(
     shape.format = TextureFormat::Rgba8Unorm;
     shape.usage = TextureUsage::RenderAttachment | TextureUsage::Sampled | TextureUsage::CopyDst;
     shape.initialState = ResourceState::ColorAttachment;
-    auto source = gpu.createTexture(shape);
-    auto output = gpu.createTexture(shape);
+    auto source = gpu.createTexture(shape).takeValue();
+    auto output = gpu.createTexture(shape).takeValue();
     shape.format = TextureFormat::Depth24Stencil8;
     shape.usage = TextureUsage::RenderAttachment;
     shape.initialState = ResourceState::DepthAttachment;
-    auto depth = gpu.createTexture(shape);
+    auto depth = gpu.createTexture(shape).takeValue();
     REQUIRE(source && output && depth, device.diagnostic());
     const std::array<std::shared_ptr<webgl::WebGlFramebuffer>, 2> targets{
         core::shareUnique(device.createFramebuffer(*source, depth.get())),
@@ -876,20 +882,20 @@ bool PipelineSmoke::multipass(
     TextureViewDesc vd;
     vd.format = TextureFormat::Rgba8Unorm;
     vd.usage = TextureUsage::Sampled;
-    auto view = gpu.createTextureView(*source, vd);
+    auto view = gpu.createTextureView(*source, vd).takeValue();
     SamplerDesc sd;
     sd.minFilter = sd.magFilter = SamplerFilter::Nearest;
     sd.mipFilter = SamplerMipFilter::None;
-    auto sampler = gpu.createSampler(sd);
+    auto sampler = gpu.createSampler(sd).takeValue();
     BufferDesc bd;
     bd.sizeBytes = 128;
     bd.usage = ResourceUsage::UniformBuffer | ResourceUsage::CopyDst;
     bd.memory = MemoryUsage::CpuToGpu;
     bd.initialState = ResourceState::ShaderRead;
-    auto uniform = gpu.createBuffer(bd);
+    auto uniform = gpu.createBuffer(bd).takeValue();
     bd.sizeBytes = 27 * sizeof(float);
     bd.usage = ResourceUsage::VertexBuffer | ResourceUsage::CopyDst;
-    auto vertex = gpu.createBuffer(bd);
+    auto vertex = gpu.createBuffer(bd).takeValue();
     const std::array<float, 27> vertices{-1,
         -1,
         .25f,
@@ -921,14 +927,14 @@ bool PipelineSmoke::multipass(
     for (std::size_t i : {0u, 5u, 10u, 15u, 16u, 17u, 18u, 19u, 20u, 21u, 22u, 23u})
         constants[i] = 1;
     REQUIRE(view && sampler && uniform && vertex
-            && gpu.writeBuffer(*uniform, constants.data(), sizeof(constants), 0).success
-            && gpu.writeBuffer(*vertex, vertices.data(), sizeof(vertices), 0).success,
+            && gpu.writeBuffer(*uniform, constants.data(), sizeof(constants), 0).ok()
+            && gpu.writeBuffer(*vertex, vertices.data(), sizeof(vertices), 0).ok(),
         device.diagnostic());
-    auto arena = gpu.createDescriptorArena({{}, 1, 5});
+    auto arena = gpu.createDescriptorArena({{}, 1, 5}).takeValue();
     REQUIRE(arena, device.diagnostic());
     DescriptorSetDesc setDesc;
     setDesc.layout = pipeline->layout()->desc().descriptorLayouts[0];
-    auto descriptors = arena->allocateDescriptorSet(setDesc);
+    auto descriptors = arena->allocateDescriptorSet(setDesc).takeValue();
     REQUIRE(descriptors, device.diagnostic());
     DescriptorBindingWrite write;
     write.resource = uniform->id();
@@ -947,7 +953,7 @@ bool PipelineSmoke::multipass(
         write.resourceKind = DescriptorResourceKind::Sampler;
         REQUIRE(descriptors->write(write).success, "MULTIPASS-SAMPLER-BINDING");
     }
-    WebGlPreparedCommandsRequest request;
+    PreparedGraphicsCommandsRequest request;
     request.contractVersion = 3;
     request.prototypeOptIn = true;
     request.maxDraws = 1;
@@ -988,33 +994,32 @@ bool PipelineSmoke::multipass(
     const std::array<float, 8> push{0, 0, 0, 0, 1, 1, 1, 0};
     auto* original = dynamic_cast<webgl::WebGlTexture*>(source.get());
     const auto prepare = [&]() {
-        if (device.prepareCommand(pipelines, targets, request, quota))
+        if (!device.prepareCommand(pipelines, targets, request, quota))
             return core::UniquePtr<CommandEncoder>{};
-        return gpu.createCommandEncoder({});
+        return gpu.createCommandEncoder({}).takeValue();
     };
     const auto bind = [&](RenderPassEncoder& pass) {
-        return pass.setPipeline(*pipeline).success && pass.setViewport({0, 0, 32, 32, 0, 1}).success
-            && pass.setScissor({0, 0, 32, 32}).success && pass.bindVertexBuffer(3, *vertex).success
-            && pass.bindDescriptorSet(0, *descriptors).success
+        return pass.setPipeline(*pipeline).ok() && pass.setViewport({0, 0, 32, 32, 0, 1}).ok()
+            && pass.setScissor({0, 0, 32, 32}).ok() && pass.bindVertexBuffer(3, *vertex).ok()
+            && pass.bindDescriptorSet(0, *descriptors).ok()
             && pass.pushConstants(
                        ShaderStage::Vertex | ShaderStage::Fragment, 0, sizeof(push), push.data())
-                   .success;
+                   .ok();
     };
     // Abandoning a finished command must restore the original state as well.
     {
         auto encoder = prepare();
-        REQUIRE(
-            encoder && encoder->transition(*source, barrier).success, "MULTIPASS-ROLLBACK-RECORD");
+        REQUIRE(encoder && encoder->transition(*source, barrier).ok(), "MULTIPASS-ROLLBACK-RECORD");
         const std::array<std::uint8_t, 4> pendingPixel{255, 0, 255, 255};
         WebGlColdTextureUpload pendingUpload;
         pendingUpload.contractVersion = 1;
         pendingUpload.extent = {1, 1, 1};
         pendingUpload.bytesPerRow = 4;
         pendingUpload.bytes = pendingPixel;
-        REQUIRE(!device.uploadTexture(*source, pendingUpload).success,
+        REQUIRE(!device.uploadTexture(*source, pendingUpload).ok(),
             "MULTIPASS-PENDING-TRANSITION-REJECTS-UPLOAD");
         auto pass = encoder->beginRenderPass(second);
-        REQUIRE(pass && pass->end().success, "MULTIPASS-ROLLBACK-PASS");
+        REQUIRE(pass && pass.value()->end().ok(), "MULTIPASS-ROLLBACK-PASS");
         auto commands = encoder->finish();
         REQUIRE(
             commands && source->state() == ResourceState::ShaderRead, "MULTIPASS-PENDING-STATE");
@@ -1026,11 +1031,11 @@ bool PipelineSmoke::multipass(
         auto encoder = prepare();
         first.colorAttachments[0].storeOp = mode ? StoreOp::DontCare : StoreOp::Store;
         auto a = encoder->beginRenderPass(first);
-        REQUIRE(a && a->end().success, "MULTIPASS-NEGATIVE-FIRST");
+        REQUIRE(a && a.value()->end().ok(), "MULTIPASS-NEGATIVE-FIRST");
         if (mode)
-            REQUIRE(encoder->transition(*source, barrier).success, "MULTIPASS-DONTCARE-TRANSITION");
+            REQUIRE(encoder->transition(*source, barrier).ok(), "MULTIPASS-DONTCARE-TRANSITION");
         auto b = encoder->beginRenderPass(second);
-        REQUIRE(b && bind(*b) && !b->draw(3, 1, 0, 0).success,
+        REQUIRE(b && bind(*b.value()) && !b.value()->draw(3, 1, 0, 0).ok(),
             "MULTIPASS-MISSING-STATE-OR-CONTENT-REJECTED");
     }
     first.colorAttachments[0].storeOp = StoreOp::Store;
@@ -1054,30 +1059,32 @@ bool PipelineSmoke::multipass(
     bufferReady.destinationStages = bufferBarrier.sourceStages;
     bufferReady.destinationAccess = bufferBarrier.sourceAccess;
     const auto before = core::defaultCpuAllocator().stats().allocationCount;
-    REQUIRE(encoder->transition(*vertex, bufferBarrier).success
-            && encoder->transition(*vertex, bufferReady).success,
+    REQUIRE(encoder->transition(*vertex, bufferBarrier).ok()
+            && encoder->transition(*vertex, bufferReady).ok(),
         "MULTIPASS-BUFFER-STATE-SEQUENCE");
     auto a = encoder->beginRenderPass(first);
-    REQUIRE(a && a->end().success && encoder->transition(*source, barrier).success,
+    REQUIRE(a && a.value()->end().ok() && encoder->transition(*source, barrier).ok(),
         "MULTIPASS-OFFSCREEN-TRANSITION");
     auto b = encoder->beginRenderPass(second);
-    REQUIRE(b, encoder->lastValidation().diagnostics.c_str());
-    REQUIRE(bind(*b), "MULTIPASS-BIND");
-    const auto sampledDraw = b->draw(3, 1, 0, 0);
-    REQUIRE(sampledDraw.success, sampledDraw.diagnostics.c_str());
+    REQUIRE(b,
+        arp::core::pmr::String(
+            b.status().diagnosticIdView(), &arp::core::defaultCpuMemoryResource())
+            .c_str());
+    REQUIRE(bind(*b.value()), "MULTIPASS-BIND");
+    const auto sampledDraw = b.value()->draw(3, 1, 0, 0);
+    REQUIRE(sampledDraw.ok(), sampledDraw.status().diagnosticId());
     REQUIRE(
-        b->end().success && encoder->transition(*vertex, bufferBarrier).success, "MULTIPASS-END");
+        b.value()->end().ok() && encoder->transition(*vertex, bufferBarrier).ok(), "MULTIPASS-END");
     auto commands = encoder->finish();
     REQUIRE(commands && core::defaultCpuAllocator().stats().allocationCount == before,
         "MULTIPASS-NO-HOT-ALLOCATION");
-    REQUIRE(!a->setScissor({0, 0, 32, 32}).success, "MULTIPASS-OLD-PASS-HANDLE-REJECTED");
+    REQUIRE(!a.value()->setScissor({0, 0, 32, 32}).ok(), "MULTIPASS-OLD-PASS-HANDLE-REJECTED");
     ++original->payload->revision; // Test-only later-input staleness.
-    const auto stale = gpu.queue().submit(*commands);
-    REQUIRE(
-        !stale.success && !stale.hasAcceptedWork(), "MULTIPASS-ALL-PASSES-PREFLIGHT-BEFORE-NATIVE");
+    const auto stale = gpu.queue().submit(*commands.value());
+    REQUIRE(!stale.success && !stale.accepted(), "MULTIPASS-ALL-PASSES-PREFLIGHT-BEFORE-NATIVE");
     --original->payload->revision;
-    const auto accepted = gpu.queue().submit(*commands);
-    REQUIRE(accepted.success && accepted.submittedCommandCount == commands->commandCount(),
+    const auto accepted = gpu.queue().submit(*commands.value());
+    REQUIRE(accepted.success && accepted.submittedCommandCount == commands.value()->commandCount(),
         "MULTIPASS-REAL-QUEUE");
     REQUIRE(source->state() == ResourceState::ShaderRead && original->payload->gpuColorInitialized
             && !original->payload->state.pending(),
@@ -1092,9 +1099,9 @@ bool PipelineSmoke::multipass(
         REQUIRE(
             pixels[i] == 255 && pixels[i + 1] == 0 && pixels[i + 2] == 255 && pixels[i + 3] == 255,
             "MULTIPASS-ALL-PIXELS-OFFSCREEN-MAGENTA");
-    commands.reset();
-    a.reset();
-    b.reset();
+    std::move(commands).takeValue().reset();
+    std::move(a).takeValue().reset();
+    std::move(b).takeValue().reset();
     encoder.reset();
     REQUIRE(!quota->liveBytes(), "MULTIPASS-COMMAND-RETIREMENT");
     // Default drawing buffer is a real leased image, never a sampled texture.
@@ -1104,7 +1111,7 @@ bool PipelineSmoke::multipass(
     canvasDesc.format = TextureFormat::Rgba8Unorm;
     canvasDesc.imageCount = 0;
     {
-        auto discarded = gpu.createSwapchain(canvasDesc);
+        auto discarded = gpu.createSwapchain(canvasDesc).takeValue();
         REQUIRE(discarded, device.diagnostic());
         const auto acquired = discarded->acquireNextFrame();
         REQUIRE(acquired.success && discarded->discardFrame(acquired).success
@@ -1113,7 +1120,7 @@ bool PipelineSmoke::multipass(
             "CANVAS-UNSUBMITTED-DISCARD-SINGLE-USE");
     }
     {
-        auto discarded = gpu.createSwapchain(canvasDesc);
+        auto discarded = gpu.createSwapchain(canvasDesc).takeValue();
         REQUIRE(discarded && !device.enableCanvasReuse(*discarded, {1, true, 2}),
             "CANVAS-REUSE-DISCARD-SETUP");
         auto frame = discarded->acquireNextFrame();
@@ -1127,7 +1134,7 @@ bool PipelineSmoke::multipass(
                 && device.recycleCanvas(*discarded, next, returned.texture),
             "CANVAS-REUSE-DISCARD-WITHOUT-IMAGE-BUDGET");
     }
-    auto canvas = gpu.createSwapchain(canvasDesc);
+    auto canvas = gpu.createSwapchain(canvasDesc).takeValue();
     REQUIRE(canvas && !gpu.createSwapchain(canvasDesc), "CANVAS-EXCLUSIVE-ORIGINAL-OWNER");
     // Fixture workload declares eight sequential leases; production has no frame default.
     constexpr std::uint32_t frameCount = 8;
@@ -1154,15 +1161,16 @@ bool PipelineSmoke::multipass(
         dynamic_cast<webgl::WebGlRenderPipeline*>(pipeline.get())->impl->definition);
     canvasState.shaderPackage = nullptr;
     canvasState.depthFormat = canvasState.depthStencil.format = TextureFormat::Unknown;
-    auto canvasPipeline = core::shareUnique(gpu.createRenderPipeline(canvasState));
+    auto canvasPipeline = core::shareUnique(gpu.createRenderPipeline(canvasState).takeValue());
     REQUIRE(canvasPipeline, device.diagnostic());
     const std::array<std::shared_ptr<RenderPipeline>, 1> canvasPipelines{canvasPipeline};
-    REQUIRE(
-        !device.prepareCommand(canvasPipelines, canvasTarget, request, quota), device.diagnostic());
-    auto canvasEncoder = gpu.createCommandEncoder({});
-    REQUIRE(canvasEncoder && canvasEncoder->transition(*vertex, bufferReady).success,
+    const auto canvasPrepared =
+        device.prepareCommand(canvasPipelines, canvasTarget, request, quota);
+    REQUIRE(canvasPrepared.ok(), canvasPrepared.diagnosticId());
+    auto canvasEncoder = gpu.createCommandEncoder({}).takeValue();
+    REQUIRE(canvasEncoder && canvasEncoder->transition(*vertex, bufferReady).ok(),
         "CANVAS-VERTEX-STATE");
-    REQUIRE(!gpu.writeBuffer(*vertex, vertices.data(), sizeof(vertices), 0).success,
+    REQUIRE(!gpu.writeBuffer(*vertex, vertices.data(), sizeof(vertices), 0).ok(),
         "CANVAS-PENDING-TRANSITION-REJECTS-BUFFER-WRITE");
     RenderPassDesc canvasPassDesc;
     canvasPassDesc.colorAttachments.push_back({{},
@@ -1178,16 +1186,16 @@ bool PipelineSmoke::multipass(
     canvasPassDesc.colorAttachments[0].loadOp = LoadOp::Clear;
     const auto beforeCanvas = core::defaultCpuAllocator().stats().allocationCount;
     auto canvasPass = canvasEncoder->beginRenderPass(canvasPassDesc);
-    REQUIRE(canvasPass && canvasPass->setPipeline(*canvasPipeline).success
-            && canvasPass->setViewport({0, 0, 64, 64, 0, 1}).success
-            && canvasPass->setScissor({0, 0, 64, 64}).success
-            && canvasPass->bindVertexBuffer(3, *vertex).success
-            && canvasPass->bindDescriptorSet(0, *descriptors).success
-            && canvasPass
+    REQUIRE(canvasPass && canvasPass.value()->setPipeline(*canvasPipeline).ok()
+            && canvasPass.value()->setViewport({0, 0, 64, 64, 0, 1}).ok()
+            && canvasPass.value()->setScissor({0, 0, 64, 64}).ok()
+            && canvasPass.value()->bindVertexBuffer(3, *vertex).ok()
+            && canvasPass.value()->bindDescriptorSet(0, *descriptors).ok()
+            && canvasPass.value()
                 ->pushConstants(
                     ShaderStage::Vertex | ShaderStage::Fragment, 0, sizeof(push), push.data())
-                .success
-            && canvasPass->draw(3, 1, 0, 0).success && canvasPass->end().success,
+                .ok()
+            && canvasPass.value()->draw(3, 1, 0, 0).ok() && canvasPass.value()->end().ok(),
         "CANVAS-ORIGINAL-SAMPLED-DRAW");
     auto canvasCommands = canvasEncoder->finish();
     REQUIRE(canvasCommands && core::defaultCpuAllocator().stats().allocationCount == beforeCanvas,
@@ -1195,11 +1203,12 @@ bool PipelineSmoke::multipass(
     REQUIRE(!canvas->resize({32, 64}).success && !canvas->reconfigure({}).success,
         "CANVAS-LEASED-LIFECYCLE-MUTATION-REJECTED");
     resizeCanvasForOracle(32);
-    const auto resized = gpu.queue().submit(*canvasCommands);
-    REQUIRE(!resized.success && !resized.hasAcceptedWork() && !canvas->isFrameAcquired(acquired),
+    const auto resized = gpu.queue().submit(*canvasCommands.value());
+    REQUIRE(!resized.success && !resized.accepted() && !canvas->isFrameAcquired(acquired),
         "CANVAS-EXTERNAL-RESIZE-PREFLIGHT-BEFORE-ISSUE");
     resizeCanvasForOracle(64);
-    REQUIRE(gpu.queue().submit(*canvasCommands).success, "CANVAS-DEFAULT-FRAMEBUFFER-EXECUTION");
+    REQUIRE(gpu.queue().submit(*canvasCommands.value()).success,
+        "CANVAS-DEFAULT-FRAMEBUFFER-EXECUTION");
     REQUIRE(!canvas->discardFrame(acquired).success, "CANVAS-SUBMITTED-DISCARD-REJECTED");
     std::array<std::uint8_t, 64 * 64 * 4> canvasPixels{};
     glReadPixels(0, 0, 64, 64, GL_RGBA, GL_UNSIGNED_BYTE, canvasPixels.data());
@@ -1215,8 +1224,8 @@ bool PipelineSmoke::multipass(
         "CANVAS-BROWSER-HANDOFF-NOT-GPU-COMPLETION");
     REQUIRE(device.recycleCanvas(*canvas, acquired, image.texture) && image.texture,
         "CANVAS-REUSE-RETAINED-COMMAND-REJECTED");
-    canvasCommands.reset();
-    canvasPass.reset();
+    std::move(canvasCommands).takeValue().reset();
+    std::move(canvasPass).takeValue().reset();
     canvasEncoder.reset();
     canvasTarget.reset();
     REQUIRE(!quota->liveBytes(), "CANVAS-REUSE-COLD-COMMAND-QUOTA-RETURNED");
@@ -1256,49 +1265,49 @@ bool PipelineSmoke::multipass(
         webgl::test::poisonNativeState();
         webgl::test::ExecutionAudit updateAudit(device, "ordered-updates");
         const auto beforeUpdates = core::defaultCpuAllocator().stats().allocationCount;
-        REQUIRE(device.uploadTexture(*source, update).success
-                && gpu.writeBuffer(*uniform, constants.data(), sizeof(constants), 0).success
-                && gpu.writeBuffer(*vertex, vertices.data(), sizeof(vertices), 0).success
+        REQUIRE(device.uploadTexture(*source, update).ok()
+                && gpu.writeBuffer(*uniform, constants.data(), sizeof(constants), 0).ok()
+                && gpu.writeBuffer(*vertex, vertices.data(), sizeof(vertices), 0).ok()
                 && core::defaultCpuAllocator().stats().allocationCount == beforeUpdates,
             "CANVAS-REUSE-BOUNDED-ORDERED-UPDATES-NO-ALLOCATION");
         REQUIRE(updateAudit.finish(), "QUALITY-UPDATE-CALLS-BYTES-NO-ALLOCATION");
         canvasTarget = device.canvasFramebuffer(*canvas, acquired);
         webgl::test::ExecutionAudit prepareAudit(device, "cold-prepare");
-        REQUIRE(
-            canvasTarget && !device.prepareCommand(canvasPipelines, canvasTarget, request, quota),
-            device.diagnostic());
-        canvasEncoder = gpu.createCommandEncoder({});
+        REQUIRE(canvasTarget, device.diagnostic());
+        const auto prepared = device.prepareCommand(canvasPipelines, canvasTarget, request, quota);
+        REQUIRE(prepared.ok(), prepared.diagnosticId());
+        canvasEncoder = gpu.createCommandEncoder({}).takeValue();
         REQUIRE(canvasEncoder, device.diagnostic());
         REQUIRE(prepareAudit.finish(true), "QUALITY-COLD-PREPARE-NO-GL-CREATION");
         webgl::test::ExecutionAudit recordAudit(device, "record-finish");
         const auto beforeRecord = core::defaultCpuAllocator().stats().allocationCount;
         canvasPass = canvasEncoder->beginRenderPass(canvasPassDesc);
-        REQUIRE(canvasPass && canvasPass->setPipeline(*canvasPipeline).success
-                && canvasPass->setViewport({0, 0, 64, 64, 0, 1}).success
-                && canvasPass->setScissor({0, 0, 64, 64}).success
-                && canvasPass->bindVertexBuffer(3, *vertex).success
-                && canvasPass->bindDescriptorSet(0, *descriptors).success
-                && canvasPass
+        REQUIRE(canvasPass && canvasPass.value()->setPipeline(*canvasPipeline).ok()
+                && canvasPass.value()->setViewport({0, 0, 64, 64, 0, 1}).ok()
+                && canvasPass.value()->setScissor({0, 0, 64, 64}).ok()
+                && canvasPass.value()->bindVertexBuffer(3, *vertex).ok()
+                && canvasPass.value()->bindDescriptorSet(0, *descriptors).ok()
+                && canvasPass.value()
                     ->pushConstants(
                         ShaderStage::Vertex | ShaderStage::Fragment, 0, sizeof(push), push.data())
-                    .success
-                && canvasPass->draw(3, 1, 0, 0).success && canvasPass->end().success,
+                    .ok()
+                && canvasPass.value()->draw(3, 1, 0, 0).ok() && canvasPass.value()->end().ok(),
             "CANVAS-REUSE-ORIGINAL-PIPELINE-RECORD");
         canvasCommands = canvasEncoder->finish();
         REQUIRE(
             canvasCommands && core::defaultCpuAllocator().stats().allocationCount == beforeRecord,
             "CANVAS-REUSE-RECORD-FINISH-NO-ALLOCATION");
         REQUIRE(recordAudit.finish(), "QUALITY-RECORD-ZERO-GL-AND-ALLOCATION");
-        REQUIRE(!device.uploadTexture(*source, update).success
-                && !gpu.writeBuffer(*vertex, vertices.data(), sizeof(vertices), 0).success,
+        REQUIRE(!device.uploadTexture(*source, update).ok()
+                && !gpu.writeBuffer(*vertex, vertices.data(), sizeof(vertices), 0).ok(),
             "CANVAS-REUSE-RECORDED-READS-REJECT-UPDATES");
         webgl::test::poisonNativeState();
         const auto beforeIssue = device.executionTelemetry().execution;
         webgl::test::ExecutionAudit issueAudit(device, "submit");
-        REQUIRE(gpu.queue().submit(*canvasCommands).success, "CANVAS-REUSE-ISSUE-ONCE");
+        REQUIRE(gpu.queue().submit(*canvasCommands.value()).success, "CANVAS-REUSE-ISSUE-ONCE");
         REQUIRE(issueAudit.finish(), "QUALITY-ISSUE-EXACT-CALLS-BYTES-NO-ALLOCATION");
         webgl::test::ExecutionAudit rejectionAudit(device, "diagnostic-rejection");
-        REQUIRE(!gpu.queue().submit(*canvasCommands).success && rejectionAudit.finish(true),
+        REQUIRE(!gpu.queue().submit(*canvasCommands.value()).success && rejectionAudit.finish(true),
             "QUALITY-REJECTION-NO-NATIVE-EFFECTS");
         const auto afterIssue = device.executionTelemetry().execution;
         webgl::test::observeOutcome("submit-and-repeat", beforeIssue, afterIssue);
@@ -1315,8 +1324,8 @@ bool PipelineSmoke::multipass(
                 && device.recycleCanvas(*canvas, acquired, image.texture),
             "CANVAS-REUSE-RETAINED-ISSUED-OWNER-REJECTED");
         REQUIRE(presentAudit.finish(), "QUALITY-PRESENT-EXACT-CALLS");
-        canvasCommands.reset();
-        canvasPass.reset();
+        std::move(canvasCommands).takeValue().reset();
+        std::move(canvasPass).takeValue().reset();
         canvasEncoder.reset();
         canvasTarget.reset();
         REQUIRE(!quota->liveBytes() && core::defaultCpuAllocator().stats().liveBytes == stableCpu
@@ -1336,14 +1345,13 @@ bool PipelineSmoke::multipass(
     canvasPipeline.reset();
     for (std::size_t i = 0; i < updatePixels.size(); ++i)
         canvasPixels[i] = std::array<std::uint8_t, 4>{255, 0, 255, 255}[i % 4];
-    REQUIRE(
-        device.uploadTexture(*source, update).success, "CANVAS-REUSE-RESTORE-DECLARED-BASELINE");
+    REQUIRE(device.uploadTexture(*source, update).ok(), "CANVAS-REUSE-RESTORE-DECLARED-BASELINE");
     REQUIRE(!quota->liveBytes(), "CANVAS-EXACT-COMMAND-RETIREMENT");
     // A separately retained sampled command must reject an attachment writer.
     auto reader = prepare();
     REQUIRE(reader && vertex->state() == ResourceState::ShaderRead, "MULTIPASS-BUFFER-NEXT-READER");
     b = reader->beginRenderPass(second);
-    REQUIRE(b && bind(*b) && b->draw(3, 1, 0, 0).success && b->end().success,
+    REQUIRE(b && bind(*b.value()) && b.value()->draw(3, 1, 0, 0).ok() && b.value()->end().ok(),
         "MULTIPASS-EXTERNAL-READER");
     auto reading = reader->finish();
     auto writer = prepare();
@@ -1354,12 +1362,12 @@ bool PipelineSmoke::multipass(
     reverse.sourceAccess = barrier.destinationAccess;
     reverse.destinationStages = barrier.sourceStages;
     reverse.destinationAccess = barrier.sourceAccess;
-    REQUIRE(writer && writer->transition(*source, reverse).success, "MULTIPASS-WRITER-TRANSITION");
+    REQUIRE(writer && writer->transition(*source, reverse).ok(), "MULTIPASS-WRITER-TRANSITION");
     a = writer->beginRenderPass(first);
-    REQUIRE(a && a->end().success, "MULTIPASS-WRITER-RECORD");
+    REQUIRE(a && a.value()->end().ok(), "MULTIPASS-WRITER-RECORD");
     auto writing = writer->finish();
-    const auto rejected = gpu.queue().submit(*writing);
-    REQUIRE(!rejected.success && !rejected.hasAcceptedWork()
+    const auto rejected = gpu.queue().submit(*writing.value());
+    REQUIRE(!rejected.success && !rejected.accepted()
             && std::string_view(rejected.diagnostics) == "RHI-WEBGL1-ATTACHMENT-RETAINED-READ",
         "MULTIPASS-EXTERNAL-READER-BLOCKS-WRITE");
     return true;
@@ -1379,7 +1387,7 @@ bool PipelineSmoke::execute(webgl::WebGlDevice& device,
     variant.colorTargets[0].colorBlend = {
         BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, BlendOp::Add};
     variant.colorTargets[0].alphaBlend = {BlendFactor::One, BlendFactor::Zero, BlendOp::Add};
-    auto alternateDraw = core::shareUnique(frontend.createRenderPipeline(variant));
+    auto alternateDraw = core::shareUnique(frontend.createRenderPipeline(variant).takeValue());
     REQUIRE(alternateDraw, device.diagnostic());
     const std::array<std::shared_ptr<RenderPipeline>, 2> catalog{pipeline, alternateDraw};
     TextureDesc targetDesc;
@@ -1387,10 +1395,10 @@ bool PipelineSmoke::execute(webgl::WebGlDevice& device,
     targetDesc.format = TextureFormat::Rgba8Unorm;
     targetDesc.usage = TextureUsage::RenderAttachment;
     targetDesc.initialState = ResourceState::ColorAttachment;
-    auto color = frontend.createTexture(targetDesc);
+    auto color = frontend.createTexture(targetDesc).takeValue();
     targetDesc.format = TextureFormat::Depth24Stencil8;
     targetDesc.initialState = ResourceState::DepthAttachment;
-    auto depth = frontend.createTexture(targetDesc);
+    auto depth = frontend.createTexture(targetDesc).takeValue();
     REQUIRE(color && depth, resources.diagnostic());
     auto framebuffer = core::shareUnique(device.createFramebuffer(*color, depth.get()));
     REQUIRE(framebuffer, resources.diagnostic());
@@ -1398,31 +1406,31 @@ bool PipelineSmoke::execute(webgl::WebGlDevice& device,
     targetDesc.format = TextureFormat::Rgba8Unorm;
     targetDesc.usage = TextureUsage::Sampled | TextureUsage::CopyDst;
     targetDesc.initialState = ResourceState::ShaderRead;
-    auto texture = frontend.createTexture(targetDesc);
+    auto texture = frontend.createTexture(targetDesc).takeValue();
     const std::array<std::uint8_t, 4> white{255, 255, 255, 255};
     WebGlColdTextureUpload upload{1, 0, {0, 0, 0}, {1, 1, 1}, 4, white};
-    REQUIRE(texture && device.uploadTexture(*texture, upload).success, resources.diagnostic());
+    REQUIRE(texture && device.uploadTexture(*texture, upload).ok(), resources.diagnostic());
     TextureViewDesc viewDesc;
     viewDesc.format = TextureFormat::Rgba8Unorm;
     viewDesc.usage = TextureUsage::Sampled;
-    auto view = frontend.createTextureView(*texture, viewDesc);
-    auto sampler = frontend.createSampler({});
+    auto view = frontend.createTextureView(*texture, viewDesc).takeValue();
+    auto sampler = frontend.createSampler({}).takeValue();
     SamplerDesc nearest;
     nearest.minFilter = nearest.magFilter = SamplerFilter::Nearest;
-    auto otherSampler = frontend.createSampler(nearest);
+    auto otherSampler = frontend.createSampler(nearest).takeValue();
     REQUIRE(view && sampler && otherSampler, resources.diagnostic());
     BufferDesc bufferDesc;
     bufferDesc.sizeBytes = 128;
     bufferDesc.usage = ResourceUsage::UniformBuffer | ResourceUsage::CopyDst;
     bufferDesc.memory = MemoryUsage::CpuToGpu;
     bufferDesc.initialState = ResourceState::ShaderRead;
-    auto uniform = frontend.createBuffer(bufferDesc);
+    auto uniform = frontend.createBuffer(bufferDesc).takeValue();
     bufferDesc.sizeBytes = 3 * 9 * sizeof(float);
     bufferDesc.usage = ResourceUsage::VertexBuffer | ResourceUsage::CopyDst;
-    auto vertex = frontend.createBuffer(bufferDesc);
+    auto vertex = frontend.createBuffer(bufferDesc).takeValue();
     bufferDesc.sizeBytes = 4 * sizeof(std::uint16_t);
     bufferDesc.usage = ResourceUsage::IndexBuffer | ResourceUsage::CopyDst;
-    auto index = frontend.createBuffer(bufferDesc);
+    auto index = frontend.createBuffer(bufferDesc).takeValue();
     REQUIRE(uniform && vertex && index, resources.diagnostic());
     const std::array<float, 27> vertices{-1,
         -1,
@@ -1452,14 +1460,14 @@ bool PipelineSmoke::execute(webgl::WebGlDevice& device,
         1,
         1};
     const std::array<std::uint16_t, 4> indices{0, 1, 2, 9};
-    REQUIRE(frontend.writeBuffer(*vertex, vertices.data(), sizeof(vertices), 0).success
-            && frontend.writeBuffer(*index, indices.data(), sizeof(indices), 0).success,
+    REQUIRE(frontend.writeBuffer(*vertex, vertices.data(), sizeof(vertices), 0).ok()
+            && frontend.writeBuffer(*index, indices.data(), sizeof(indices), 0).ok(),
         resources.diagnostic());
-    auto arena = frontend.createDescriptorArena({{}, 1, 5});
+    auto arena = frontend.createDescriptorArena({{}, 1, 5}).takeValue();
     const auto& layout = pipeline->layout()->desc();
     DescriptorSetDesc setDesc;
     setDesc.layout = layout.descriptorLayouts[0];
-    auto descriptors = arena->allocateDescriptorSet(setDesc);
+    auto descriptors = arena->allocateDescriptorSet(setDesc).takeValue();
     REQUIRE(descriptors, resources.diagnostic());
     DescriptorBindingWrite write;
     write.type = DescriptorType::UniformBuffer;
@@ -1478,7 +1486,7 @@ bool PipelineSmoke::execute(webgl::WebGlDevice& device,
         write.resource = sampler->id();
         REQUIRE(descriptors->write(write).success, "EXECUTION-SAMPLER-WRITE");
     }
-    WebGlPreparedCommandsRequest request;
+    PreparedGraphicsCommandsRequest request;
     request.contractVersion = 2;
     request.maxPipelines = 2;
     request.prototypeOptIn = true;
@@ -1487,23 +1495,26 @@ bool PipelineSmoke::execute(webgl::WebGlDevice& device,
     request.maxAnalysisIndices = 3;
     request.issue = {1, true, 4, 7, 16, 256 * 1024, 15};
     auto commandQuota = core::makeShared<core::CpuMemoryQuota>(request.issue.maxCpuMetadataBytes);
-    const char* diagnostic = nullptr;
+    Status preparation = Status::success();
     variant.vertexBuffers[0].strideBytes += sizeof(float);
-    auto wrongPipeline = core::shareUnique(frontend.createRenderPipeline(variant));
+    auto wrongPipeline = core::shareUnique(frontend.createRenderPipeline(variant).takeValue());
     REQUIRE(wrongPipeline, device.diagnostic());
     const std::array<std::shared_ptr<RenderPipeline>, 2> wrongCatalog{pipeline, wrongPipeline};
-    REQUIRE(device.prepareCommand(wrongCatalog, framebuffer, request, commandQuota)
+    const auto rejectedPreparation =
+        device.prepareCommand(wrongCatalog, framebuffer, request, commandQuota);
+    REQUIRE(!rejectedPreparation
+            && rejectedPreparation.diagnosticIdView() == "RHI-WEBGL1-PREPARED-PIPELINE-ABI-MISMATCH"
             && !commandQuota->liveBytes() && !frontend.createCommandEncoder({}),
         "DEVICE-CATALOG-ABI-MISMATCH-PREFLIGHT");
     auto prepare = [&]() {
-        diagnostic = device.prepareCommand(catalog, framebuffer, request, commandQuota);
-        if (diagnostic)
+        preparation = device.prepareCommand(catalog, framebuffer, request, commandQuota);
+        if (!preparation)
             return core::UniquePtr<CommandEncoder>{};
         CommandEncoderDesc unsupported;
         unsupported.maxBindlessPipelines = 1;
         if (frontend.createCommandEncoder(unsupported))
             return core::UniquePtr<CommandEncoder>{};
-        auto result = frontend.createCommandEncoder({});
+        auto result = frontend.createCommandEncoder({}).takeValue();
         if (frontend.createCommandEncoder({}))
             return core::UniquePtr<CommandEncoder>{};
         return result;
@@ -1526,8 +1537,7 @@ bool PipelineSmoke::execute(webgl::WebGlDevice& device,
     for (std::size_t i : {0u, 5u, 10u, 15u})
         budgetConstants[i] = 1;
     std::array<float, 8> budgetPush{};
-    REQUIRE(
-        frontend.writeBuffer(*uniform, budgetConstants.data(), sizeof(budgetConstants), 0).success,
+    REQUIRE(frontend.writeBuffer(*uniform, budgetConstants.data(), sizeof(budgetConstants), 0).ok(),
         "QUALITY-BUDGET-UNIFORM-SOURCE");
     webgl::test::beginNativeAudit("budget-fixture-init");
     const double auditInitialized = emscripten_get_now();
@@ -1538,21 +1548,21 @@ bool PipelineSmoke::execute(webgl::WebGlDevice& device,
         device, catalog, framebuffer, passDesc, *vertex, *index, *descriptors, budgetPush};
     REQUIRE(budgetSmoke.run(), "QUALITY-ORIGINAL-WORKLOAD-EXACT-ONE-LESS-EXHAUSTED-OVERFLOW");
     auto encoder = prepare();
-    REQUIRE(encoder, diagnostic);
+    REQUIRE(encoder, preparation.diagnosticId());
     const auto allocationsBeforePass = core::defaultCpuAllocator().stats().allocationCount;
     auto pass = encoder->beginRenderPass(passDesc);
     REQUIRE(pass && core::defaultCpuAllocator().stats().allocationCount == allocationsBeforePass,
         "EXECUTION-PASS-NO-HOT-ALLOCATION");
-    REQUIRE(
-        pass && !pass->setPipeline(*wrongPipeline).success, "DEVICE-UNDECLARED-PIPELINE-REJECTED");
+    REQUIRE(pass && !pass.value()->setPipeline(*wrongPipeline).ok(),
+        "DEVICE-UNDECLARED-PIPELINE-REJECTED");
     wrongPipeline.reset();
     const auto allocationsBeforeState = core::defaultCpuAllocator().stats().allocationCount;
-    REQUIRE(pass && pass->setPipeline(*pipeline).success
-            && pass->setViewport({0, 0, 64, 64, 0, 1}).success
-            && pass->setScissor({0, 0, 32, 64}).success
-            && pass->bindVertexBuffer(3, *vertex).success
-            && pass->bindIndexBuffer(*index, IndexFormat::Uint16).success
-            && pass->bindDescriptorSet(0, *descriptors).success,
+    REQUIRE(pass && pass.value()->setPipeline(*pipeline).ok()
+            && pass.value()->setViewport({0, 0, 64, 64, 0, 1}).ok()
+            && pass.value()->setScissor({0, 0, 32, 64}).ok()
+            && pass.value()->bindVertexBuffer(3, *vertex).ok()
+            && pass.value()->bindIndexBuffer(*index, IndexFormat::Uint16).ok()
+            && pass.value()->bindDescriptorSet(0, *descriptors).ok(),
         "EXECUTION-RECORD-STATE");
     REQUIRE(core::defaultCpuAllocator().stats().allocationCount == allocationsBeforeState,
         "EXECUTION-STATE-NO-HOT-ALLOCATION");
@@ -1563,52 +1573,52 @@ bool PipelineSmoke::execute(webgl::WebGlDevice& device,
     for (std::size_t i = 20; i < 24; ++i)
         constants[i] = 1;
     std::array<float, 8> push{0, 0, 0, 0, 1, 0, 0, 0};
-    REQUIRE(frontend.writeBuffer(*uniform, constants.data(), sizeof(constants), 0).success
-            && pass
+    REQUIRE(frontend.writeBuffer(*uniform, constants.data(), sizeof(constants), 0).ok()
+            && pass.value()
                 ->pushConstants(
                     ShaderStage::Vertex | ShaderStage::Fragment, 0, sizeof(push), push.data())
-                .success,
+                .ok(),
         "EXECUTION-FIRST-CONSTANTS");
     // Index extrema prove actual vertex fetch; the invalid fourth index cannot
     // be accepted merely because the index byte range is inside its buffer.
-    REQUIRE(!pass->drawIndexed(4, 1, 0, 0, 0).success, "EXECUTION-INDEX-EXTREMA-NEGATIVE");
+    REQUIRE(!pass.value()->drawIndexed(4, 1, 0, 0, 0).ok(), "EXECUTION-INDEX-EXTREMA-NEGATIVE");
     auto* indexSource = dynamic_cast<webgl::WebGlBuffer*>(index.get());
     indexSource->payload->retainedReads = UINT32_MAX; // Test-only exhaustion.
-    REQUIRE(!pass->drawIndexed(3, 1, 0, 0, 0).success, "EXECUTION-RETAINED-READ-EXHAUSTION");
+    REQUIRE(!pass.value()->drawIndexed(3, 1, 0, 0, 0).ok(), "EXECUTION-RETAINED-READ-EXHAUSTION");
     indexSource->payload->retainedReads = 0;
     const auto beforeDraw = core::defaultCpuAllocator().stats().allocationCount;
-    REQUIRE(pass->drawIndexed(3, 1, 0, 0, 0).success, "EXECUTION-FIRST-INDEXED-DRAW");
+    REQUIRE(pass.value()->drawIndexed(3, 1, 0, 0, 0).ok(), "EXECUTION-FIRST-INDEXED-DRAW");
     REQUIRE(core::defaultCpuAllocator().stats().allocationCount == beforeDraw,
         "EXECUTION-DRAW-NO-HOT-ALLOCATION");
-    REQUIRE(!frontend.writeBuffer(*vertex, vertices.data(), sizeof(vertices), 0).success,
+    REQUIRE(!frontend.writeBuffer(*vertex, vertices.data(), sizeof(vertices), 0).ok(),
         "EXECUTION-RETAINED-VERTEX-WRITE-REJECTED");
     constants[16] = 0;
     constants[17] = 1;
     push[4] = 0;
     push[5] = 1;
-    REQUIRE(frontend.writeBuffer(*uniform, constants.data(), sizeof(constants), 0).success
-            && pass
+    REQUIRE(frontend.writeBuffer(*uniform, constants.data(), sizeof(constants), 0).ok()
+            && pass.value()
                 ->pushConstants(
                     ShaderStage::Vertex | ShaderStage::Fragment, 0, sizeof(push), push.data())
-                .success
-            && pass->setScissor({32, 0, 32, 64}).success,
+                .ok()
+            && pass.value()->setScissor({32, 0, 32, 64}).ok(),
         "EXECUTION-SECOND-CONSTANTS");
-    REQUIRE(pass->setPipeline(*alternateDraw).success, "EXECUTION-CATALOG-PIPELINE-SWITCH");
+    REQUIRE(pass.value()->setPipeline(*alternateDraw).ok(), "EXECUTION-CATALOG-PIPELINE-SWITCH");
     // Same native texture with conflicting ES2 sampler state fails before a
     // draw snapshot is committed. Correcting the write makes recording usable.
     write.binding = 4;
     write.resource = otherSampler->id();
-    REQUIRE(descriptors->write(write).success && !pass->draw(3, 1, 0, 0).success,
+    REQUIRE(descriptors->write(write).success && !pass.value()->draw(3, 1, 0, 0).ok(),
         "EXECUTION-SAMPLER-CONFLICT-NEGATIVE");
     write.resource = sampler->id();
-    REQUIRE(descriptors->write(write).success && pass->draw(3, 1, 0, 0).success,
+    REQUIRE(descriptors->write(write).success && pass.value()->draw(3, 1, 0, 0).ok(),
         "EXECUTION-SECOND-NONINDEXED-DRAW");
     // Restore A after recording B: immutable draw state must still issue B.
-    REQUIRE(pass->setPipeline(*pipeline).success, "EXECUTION-RESTORE-PIPELINE-AFTER-SNAPSHOT");
+    REQUIRE(pass.value()->setPipeline(*pipeline).ok(), "EXECUTION-RESTORE-PIPELINE-AFTER-SNAPSHOT");
     // Native errors are neither caused nor consumed by recording.
     REQUIRE(glGetError() == GL_NO_ERROR, "EXECUTION-RECORD-NATIVE-ERROR");
     constants.fill(0);
-    REQUIRE(frontend.writeBuffer(*uniform, constants.data(), sizeof(constants), 0).success,
+    REQUIRE(frontend.writeBuffer(*uniform, constants.data(), sizeof(constants), 0).ok(),
         "EXECUTION-MUTATE-UNIFORM-AFTER-DRAW");
     arena->reset();
     descriptors.reset();
@@ -1621,13 +1631,13 @@ bool PipelineSmoke::execute(webgl::WebGlDevice& device,
     texture.reset();
     sampler.reset();
     otherSampler.reset();
-    REQUIRE(pass->end().success, "EXECUTION-END");
+    REQUIRE(pass.value()->end().ok(), "EXECUTION-END");
     auto commands = encoder->finish();
     REQUIRE(commands && !encoder->finish(), "EXECUTION-ONE-SHOT-FINISH");
-    pass.reset();
+    std::move(pass).takeValue().reset();
     encoder.reset();
     ++originalIndex->revision; // Test-only stale native-source fault.
-    const auto stale = webgl::WebGlExecution::submit(resources, *commands);
+    const auto stale = webgl::WebGlExecution::submit(resources, *commands.value());
     REQUIRE(!stale.success && !stale.acceptedOperations && !stale.mayHaveNativeSideEffects
             && std::string_view(stale.diagnostic) == "RHI-WEBGL1-DRAW-INDEX-STALE",
         "EXECUTION-FULL-PREFLIGHT-BEFORE-CLEAR");
@@ -1638,16 +1648,17 @@ bool PipelineSmoke::execute(webgl::WebGlDevice& device,
     originalIndex.reset();
     REQUIRE(frontend.queue().role() == GpuQueueRole::Graphics && !frontend.queue().submitCount(),
         "EXECUTION-ORIGINAL-L2-QUEUE");
-    const auto badSync = frontend.queue().submit(*commands, nullptr, 1, nullptr, 0, nullptr);
-    REQUIRE(!badSync.success && !badSync.hasAcceptedWork() && !frontend.queue().submitCount(),
+    const auto badSync =
+        frontend.queue().submit(*commands.value(), nullptr, 1, nullptr, 0, nullptr);
+    REQUIRE(!badSync.success && !badSync.accepted() && !frontend.queue().submitCount(),
         "EXECUTION-L2-QUEUE-NATIVE-SYNC-REJECTED");
-    const auto submitted = webgl::WebGlExecution::submit(resources, *commands);
+    const auto submitted = webgl::WebGlExecution::submit(resources, *commands.value());
     REQUIRE(submitted.success && submitted.acceptedOperations == 4
             && submitted.mayHaveNativeSideEffects && !submitted.gpuCompleted,
         submitted.diagnostic ? submitted.diagnostic : "EXECUTION-REAL-SUBMISSION");
     REQUIRE(
         glIsEnabled(GL_BLEND) && glIsEnabled(GL_DEPTH_TEST), "EXECUTION-FROZEN-PIPELINE-B-ISSUED");
-    const auto repeated = webgl::WebGlExecution::submit(resources, *commands);
+    const auto repeated = webgl::WebGlExecution::submit(resources, *commands.value());
     REQUIRE(!repeated.success && !repeated.acceptedOperations && !repeated.mayHaveNativeSideEffects,
         "EXECUTION-ONE-SHOT-SUBMIT");
     auto* colorPayload = dynamic_cast<webgl::WebGlTexture*>(color.get());
@@ -1672,7 +1683,7 @@ bool PipelineSmoke::execute(webgl::WebGlDevice& device,
                     && pixels[offset + 2] == 0 && pixels[offset + 3] == 255,
                 "EXECUTION-IMMUTABLE-TWO-DRAW-PIXELS");
         }
-    commands.reset();
+    std::move(commands).takeValue().reset();
     // Store/DontCare invalidates later Load without synthesizing CPU contents.
     passDesc.colorAttachments[0].loadOp = LoadOp::Load;
     passDesc.colorAttachments[0].storeOp = StoreOp::DontCare;
@@ -1680,25 +1691,25 @@ bool PipelineSmoke::execute(webgl::WebGlDevice& device,
         LoadOp::Load;
     for (unsigned attempt = 0; attempt < 2; ++attempt) {
         encoder = prepare();
-        REQUIRE(encoder, diagnostic);
+        REQUIRE(encoder, preparation.diagnosticId());
         pass = encoder->beginRenderPass(passDesc);
-        REQUIRE(pass && pass->end().success, "EXECUTION-LOAD-RECORD");
+        REQUIRE(pass && pass.value()->end().ok(), "EXECUTION-LOAD-RECORD");
         commands = encoder->finish();
         REQUIRE(commands, "EXECUTION-LOAD-FINISH");
-        auto load = frontend.queue().submit(*commands);
+        auto load = frontend.queue().submit(*commands.value());
         if (!attempt) {
             REQUIRE(load.success && load.submittedCommandCount == 2
                     && frontend.queue().submitCount() == 1,
                 "EXECUTION-INITIALIZED-LOAD");
         } else {
-            REQUIRE(!load.success && !load.submittedCommandCount && !load.hasAcceptedWork()
+            REQUIRE(!load.success && !load.submittedCommandCount && !load.accepted()
                     && frontend.queue().submitCount() == 1
                     && std::string_view(load.diagnostics)
                         == "RHI-WEBGL1-ATTACHMENT-LOAD-UNINITIALIZED",
                 "EXECUTION-UNINITIALIZED-LOAD-NO-SIDE-EFFECT");
         }
-        commands.reset();
-        pass.reset();
+        std::move(commands).takeValue().reset();
+        std::move(pass).takeValue().reset();
         encoder.reset();
     }
     REQUIRE(multipass(device, pipeline), failure);
@@ -1706,16 +1717,16 @@ bool PipelineSmoke::execute(webgl::WebGlDevice& device,
     passDesc.depthStencilAttachment.depthLoadOp = passDesc.depthStencilAttachment.stencilLoadOp =
         LoadOp::Clear;
     encoder = prepare();
-    REQUIRE(encoder, diagnostic);
+    REQUIRE(encoder, preparation.diagnosticId());
     pass = encoder->beginRenderPass(passDesc);
-    REQUIRE(pass && pass->end().success, "EXECUTION-FAULT-RECORD");
+    REQUIRE(pass && pass.value()->end().ok(), "EXECUTION-FAULT-RECORD");
     commands = encoder->finish();
     REQUIRE(commands, "EXECUTION-FAULT-FINISH");
     const auto beforeFaultSubmissions = frontend.queue().submitCount();
     const auto beforePartial = device.executionTelemetry().execution;
     faultOnFinalUnbind();
-    const auto partial = frontend.queue().submit(*commands);
-    REQUIRE(!partial.success && partial.submittedCommandCount == 1 && partial.hasAcceptedWork()
+    const auto partial = frontend.queue().submit(*commands.value());
+    REQUIRE(!partial.success && partial.submittedCommandCount == 1 && partial.accepted()
             && frontend.queue().submitCount() == beforeFaultSubmissions + 1
             && !colorPayload->payload->nativeContentsValid && resources.currentDiagnostic(),
         "EXECUTION-NATIVE-PARTIAL-ACCEPTANCE-FAIL-CLOSED");
@@ -1725,8 +1736,8 @@ bool PipelineSmoke::execute(webgl::WebGlDevice& device,
             && afterPartial.acceptedOperations == beforePartial.acceptedOperations + 1
             && afterPartial.nativeCalls > beforePartial.nativeCalls,
         "QUALITY-PARTIAL-FAILURE-RETAINS-EFFECTS");
-    commands.reset();
-    pass.reset();
+    std::move(commands).takeValue().reset();
+    std::move(pass).takeValue().reset();
     encoder.reset();
     framebuffer.reset();
     color.reset();
@@ -1755,7 +1766,7 @@ int main()
             test.conformanceHash.c_str(),
             test.orderedFrames,
             test.conformancePixels,
-            test.conformanceSealed,
+            test.conformanceObserved,
             test.conformanceAcceptedOnFailure,
             test.conformanceRetired,
             test.conformanceLost);
@@ -1767,7 +1778,7 @@ int main()
             test.conformanceHash.c_str(),
             test.orderedFrames,
             test.conformancePixels,
-            test.conformanceSealed,
+            test.conformanceObserved,
             test.conformanceAcceptedOnFailure,
             test.conformanceRetired);
         return success ? 0 : 1;
@@ -1781,7 +1792,8 @@ int main()
         return success ? 0 : 1;
     }
     if (webgl::test::scene2dMode()) {
-        webgl::test::reportScene2D(success, test.failure, test.orderedFrames);
+        webgl::test::reportScene2D(
+            success, test.failure, test.orderedFrames, test.scene2dRecoveryCases);
         return success ? 0 : 1;
     }
     if (webgl::test::orderedGraphicsMode()) {

@@ -20,7 +20,8 @@ public:
         assert(decision.diagnostic && !decision.typedLifetimeIssuerAvailable
             && !decision.executionAvailable);
         const auto allocations = core::defaultCpuAllocator().stats().allocationCount;
-        const auto* id = device.prepareOriginalResourceRegistration(b, quota);
+        const auto idStatus = device.prepareOriginalResourceRegistration(b, quota);
+        const auto* id = idStatus.diagnosticId();
         assert(id && std::string_view(id) == decision.diagnostic && !quota->liveBytes()
             && core::defaultCpuAllocator().stats().allocationCount == allocations);
     }

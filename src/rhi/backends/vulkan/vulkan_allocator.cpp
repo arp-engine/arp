@@ -2,13 +2,15 @@
 
 #include "core/memory/cpu_allocator.h"
 #include "rhi/backends/vulkan/vulkan_runtime.h"
-#include "rhi/frontend/buffer_placement.h"
-#include "rhi/frontend/memory_allocator_backing_ledger.h"
-#include "rhi/frontend/memory_budget_ledger.h"
+#include "rhi/frontend/memory/allocation_lifetime.h"
+#include "rhi/frontend/memory/buffer_placement.h"
+#include "rhi/frontend/memory/memory_allocator_backing.h"
+#include "rhi/frontend/memory/memory_allocator_backing_ledger.h"
+#include "rhi/frontend/memory/memory_budget_ledger.h"
 
 #ifndef ARP_RHI_NO_VMA
 #define VMA_STATIC_VULKAN_FUNCTIONS 0
-#define VMA_DYNAMIC_VULKAN_FUNCTIONS 1
+#define VMA_DYNAMIC_VULKAN_FUNCTIONS 0
 #define VMA_IMPLEMENTATION
 #include <vk_mem_alloc.h>
 #endif
@@ -212,8 +214,48 @@ VulkanRhiAllocator::VulkanRhiAllocator(
         return;
     }
 
-    vma_->functions.vkGetInstanceProcAddr = runtime_->getInstanceProcAddr();
-    vma_->functions.vkGetDeviceProcAddr = runtime_->getDeviceProcAddr();
+    // VMA consumes the immutable initialization table. No VMA path may resolve
+    // symbols later, including allocation and teardown. Vulkan 1.2 is the
+    // explicit allocator API contract below; KHR fields take their core aliases.
+#define ARP_VMA_FUNCTION(Field, Scope, Name)                                                       \
+    vma_->functions.Field =                                                                        \
+        reinterpret_cast<decltype(vma_->functions.Field)>(runtime_->Scope(#Name));                 \
+    if (!vma_->functions.Field) {                                                                  \
+        vma_->diagnostics = "RHI-VULKAN-VMA-ENTRYPOINT-MISSING: " #Name;                           \
+        return;                                                                                    \
+    }
+    ARP_VMA_FUNCTION(
+        vkGetPhysicalDeviceProperties, getInstanceProcAddr, vkGetPhysicalDeviceProperties)
+    ARP_VMA_FUNCTION(vkGetPhysicalDeviceMemoryProperties,
+        getInstanceProcAddr,
+        vkGetPhysicalDeviceMemoryProperties)
+    ARP_VMA_FUNCTION(vkAllocateMemory, getDeviceProcAddr, vkAllocateMemory)
+    ARP_VMA_FUNCTION(vkFreeMemory, getDeviceProcAddr, vkFreeMemory)
+    ARP_VMA_FUNCTION(vkMapMemory, getDeviceProcAddr, vkMapMemory)
+    ARP_VMA_FUNCTION(vkUnmapMemory, getDeviceProcAddr, vkUnmapMemory)
+    ARP_VMA_FUNCTION(vkFlushMappedMemoryRanges, getDeviceProcAddr, vkFlushMappedMemoryRanges)
+    ARP_VMA_FUNCTION(
+        vkInvalidateMappedMemoryRanges, getDeviceProcAddr, vkInvalidateMappedMemoryRanges)
+    ARP_VMA_FUNCTION(vkBindBufferMemory, getDeviceProcAddr, vkBindBufferMemory)
+    ARP_VMA_FUNCTION(vkBindImageMemory, getDeviceProcAddr, vkBindImageMemory)
+    ARP_VMA_FUNCTION(
+        vkGetBufferMemoryRequirements, getDeviceProcAddr, vkGetBufferMemoryRequirements)
+    ARP_VMA_FUNCTION(vkGetImageMemoryRequirements, getDeviceProcAddr, vkGetImageMemoryRequirements)
+    ARP_VMA_FUNCTION(vkCreateBuffer, getDeviceProcAddr, vkCreateBuffer)
+    ARP_VMA_FUNCTION(vkDestroyBuffer, getDeviceProcAddr, vkDestroyBuffer)
+    ARP_VMA_FUNCTION(vkCreateImage, getDeviceProcAddr, vkCreateImage)
+    ARP_VMA_FUNCTION(vkDestroyImage, getDeviceProcAddr, vkDestroyImage)
+    ARP_VMA_FUNCTION(vkCmdCopyBuffer, getDeviceProcAddr, vkCmdCopyBuffer)
+    ARP_VMA_FUNCTION(
+        vkGetBufferMemoryRequirements2KHR, getDeviceProcAddr, vkGetBufferMemoryRequirements2)
+    ARP_VMA_FUNCTION(
+        vkGetImageMemoryRequirements2KHR, getDeviceProcAddr, vkGetImageMemoryRequirements2)
+    ARP_VMA_FUNCTION(vkBindBufferMemory2KHR, getDeviceProcAddr, vkBindBufferMemory2)
+    ARP_VMA_FUNCTION(vkBindImageMemory2KHR, getDeviceProcAddr, vkBindImageMemory2)
+    ARP_VMA_FUNCTION(vkGetPhysicalDeviceMemoryProperties2KHR,
+        getInstanceProcAddr,
+        vkGetPhysicalDeviceMemoryProperties2)
+#undef ARP_VMA_FUNCTION
 
     VmaAllocatorCreateInfo createInfo{};
     const VmaDeviceMemoryCallbacks callbacks{&VmaState::allocated, &VmaState::released, vma_.get()};
@@ -534,6 +576,17 @@ VulkanRhiVmaImageAllocation VulkanRhiAllocator::createImage(const rhi::TextureDe
         allocationInfo.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
         // Query this exact unbound image, with the same flags/shape as the
         // eventual allocation. No resident memory is allocated before admission.
+        const auto vkCreateImage =
+            reinterpret_cast<PFN_vkCreateImage>(runtime_->getDeviceProcAddr("vkCreateImage"));
+        const auto vkDestroyImage =
+            reinterpret_cast<PFN_vkDestroyImage>(runtime_->getDeviceProcAddr("vkDestroyImage"));
+        const auto vkGetImageMemoryRequirements =
+            reinterpret_cast<PFN_vkGetImageMemoryRequirements>(
+                runtime_->getDeviceProcAddr("vkGetImageMemoryRequirements"));
+        if (!vkCreateImage || !vkDestroyImage || !vkGetImageMemoryRequirements) {
+            result.diagnostics = "RHI-VULKAN-ALLOCATION-QUERY-ENTRYPOINT-MISSING";
+            return result;
+        }
         created = vkCreateImage(runtime_->logicalDevice(), &imageInfo, nullptr, &image);
         if (created == VK_SUCCESS) {
             VkMemoryRequirements requirements{};

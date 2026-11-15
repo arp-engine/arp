@@ -1,10 +1,10 @@
 #pragma once
 
 #include "core/text/number_format.h"
-#include "scriptvm/runtime/diagnostics.h"
+#include "script/runtime/diagnostics.h"
 
 namespace arp::tools::asset_importer::detail {
-inline core::pmr::String diagnosticText(const scriptvm::ScriptDiagnostic& diagnostic)
+inline core::pmr::String diagnosticText(const script::ScriptDiagnostic& diagnostic)
 {
     core::pmr::String result{&core::defaultCpuMemoryResource()};
     if (!diagnostic.file.empty()) {

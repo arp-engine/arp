@@ -1,9 +1,9 @@
 #pragma once
 #include "rhi/backends/metal/metal_native_descriptors.h"
 #include "rhi/backends/metal/metal_original_geometry_content.h"
-#include "rhi/frontend/bindless_completed_image_domain.h"
-#include "rhi/frontend/bindless_root_initialized_shader.h"
-#include "rhi/frontend/command_sources.h"
+#include "rhi/frontend/bindless/bindless_root_initialized_shader.h"
+#include "rhi/frontend/command/command_sources.h"
+#include "rhi/frontend/model/bindless_completed_image_domain.h"
 
 namespace arp::rhi_metal {
 // Backend-private correspondence over the same original inventory. No new

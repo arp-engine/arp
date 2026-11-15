@@ -1,7 +1,7 @@
 #include "3d/scene_3d.h"
 #include "assets/cloud/cloud_asset.h"
+#include "assets/cloud/simplex_noise.h"
 #include "core/hash/sha256.h"
-#include "pcg/simplex_noise.h"
 #include "reflection/serialization.h"
 #include "resource/cloud_asset_cooked.h"
 #include "resource/cloud_asset_resource.h"
@@ -14,12 +14,12 @@
 #include <iostream>
 #include <limits>
 
-namespace arp::scriptvm {
+namespace arp::script {
 class ModuleRegistration;
 }
 
 namespace arp::reflection::generated {
-bool register_cloud_contract_reflection(arp::scriptvm::ModuleRegistration*);
+bool register_cloud_contract_reflection(arp::script::ModuleRegistration*);
 }
 
 using namespace arp;
@@ -39,14 +39,14 @@ void noiseRange()
     CloudAsset a;
     assert(CloudAssetCooker::cook(d, a).success);
     // The first shape cell lies at (.25,.25,.25). Independently evaluate its
-    // eight periodic images in double accumulation, using the PCG range API.
+    // eight periodic images in double accumulation, using the simplex range API.
     double expected = 0;
     const double f = .25 * .25 * (3 - 2 * .25);
     for (int z = 0; z < 2; ++z)
         for (int y = 0; y < 2; ++y)
             for (int x = 0; x < 2; ++x)
                 expected += (x ? f : 1 - f) * (y ? f : 1 - f) * (z ? f : 1 - f)
-                    * pcg::simplex3D(.25f - x, .25f - y, .25f - z, d.seed + 0x30000u);
+                    * noise::simplex3D(.25f - x, .25f - y, .25f - z, d.seed + 0x30000u);
     assert(std::fabs(a.cells[kCloudHeightProfileCount + 4].x - expected) < .000001);
     d.algorithmVersion = 1;
     assert(CloudAssetCooker::cook(d, a).diagnostic

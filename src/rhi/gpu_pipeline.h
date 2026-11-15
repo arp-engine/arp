@@ -2,16 +2,20 @@
 
 #include "core/api.h"
 #include "core/memory/cpu_allocator.h"
-#include "core/ownership/quota_bound_shared_identity.h"
 #include "core/text/number_format.h"
-#include "rhi/frontend/descriptor_buffer_write_validation.h"
-#include "rhi/frontend/memory_cache_budget.h"
-#include "rhi/frontend/resource_registration.h"
+#include "rhi/frontend/model/command_recording_state.h"
+#include "rhi/frontend/model/descriptor_buffer_binding_range.h"
+#include "rhi/frontend/model/memory_cache_budget.h"
+#include "rhi/frontend/model/pipeline_state.h"
+#include "rhi/frontend/model/shader_reflection.h"
+#include "rhi/frontend/model/viewport_state.h"
+#include "rhi/frontend/resource/resource_registration.h"
 #include "rhi/gpu_descriptors.h"
+#include "rhi/gpu_result.h"
 #include "rhi/gpu_subpass.h"
+#include "rhi/semantics/push_constant_validation_values.h"
 #include "rhi/semantics/shader_buffer_member_memory.h"
 #include "rhi/semantics/subpass_input_lowering.h"
-#include "shader/shader_compiler.h"
 
 #include <cstdint>
 #include <cstring>
@@ -23,33 +27,24 @@
 
 namespace arp::shader {
 class GeneratedShaderArtifactSet;
-}
-
-namespace arp::rhi_webgpu {
-class WebGpuOriginalArtifactComputeCreation;
-class WebGpuOriginalArtifactGraphicsCreation;
-class WebGpuAcceptedOriginalComputePipelineFactory;
-class WebGpuAcceptedOriginalGraphicsPipelineFactory;
-} // namespace arp::rhi_webgpu
-
-namespace arp::rhi_vulkan {
-class VulkanOriginalArtifactComputeCreation;
-class VulkanAcceptedOriginalComputePipelineFactory;
-class VulkanOriginalArtifactGraphicsCreation;
-class VulkanAcceptedOriginalGraphicsPipelineFactory;
-} // namespace arp::rhi_vulkan
-
-namespace arp::rhi_metal {
-class MetalOriginalArtifactGraphicsCreation;
-class MetalOriginalArtifactComputeCreation;
-class MetalAcceptedOriginalComputePipelineFactory;
-class MetalAcceptedOriginalGraphicsPipelineFactory;
-} // namespace arp::rhi_metal
+struct ShaderReflection;
+enum class ShaderStage;
+enum class TargetBackend;
+enum class BindingType;
+} // namespace arp::shader
 
 namespace arp::rhi {
 
+struct OriginalSynchronousComputeCreationBudget;
+struct OriginalSynchronousGraphicsCreationBudget;
+struct OriginalAcceptedPipelineFactoryBudget;
+struct OriginalRenderPassPreparationRequest;
+class GpuDevice;
+class PipelinePublicationIssuer;
 class BindlessAuthorization;
 struct BindlessPackageModule;
+class OriginalComputePipelineCreation;
+class OriginalGraphicsPipelineCreation;
 class OriginalSingleEntryPipelineInput;
 class OriginalGraphicsPipelineInput;
 class RenderPipeline;
@@ -93,112 +88,26 @@ struct ShaderGeneratedArtifacts {
     core::pmr::String publicationPath{&core::defaultCpuMemoryResource()};
 };
 
-struct ShaderReflectionBinding {
-    std::uint32_t set = 0;
-    std::uint32_t binding = 0;
-    DescriptorType type = DescriptorType::SampledTexture;
-    ShaderStage stages = ShaderStage::None;
-    std::uint32_t arrayCount = 1;
-    /// Logical FrameGraph attachment consumed by an InputAttachment binding.
-    /// UINT32_MAX means that the binding is not an input attachment.
-    std::uint32_t subpassAttachmentIndex = UINT32_MAX;
-    /// True for an input attachment backed by a depth texture. This is
-    /// reflected separately because WebGPU requires a depth sample type.
-    bool depthTexture = false;
-};
-
 /// Convert an authored descriptor layout entry into the reflection ABI used by
 /// pipeline validation. Keep semantic flags such as depthTexture in this
 /// conversion; aggregate initializers that copy only type/stages are lossy.
-inline ShaderReflectionBinding makeShaderReflectionBinding(
+ARP_API ShaderReflectionBinding makeShaderReflectionBinding(
     const std::uint32_t set, const DescriptorBindingDesc& descriptor);
-
-struct ShaderPushConstantMemberDesc {
-    core::pmr::String name{&core::defaultCpuMemoryResource()};
-    core::pmr::String scalarType{&core::defaultCpuMemoryResource()};
-    std::uint32_t scalarWidth = 0;
-    std::uint32_t vecSize = 0;
-    std::uint32_t matrixRows = 0;
-    std::uint32_t matrixCols = 0;
-    std::uint32_t matrixStride = 0;
-    bool rowMajor = false;
-    core::pmr::Vector<std::uint32_t> arrayDims{&core::defaultCpuMemoryResource()};
-    std::uint32_t arrayStride = 0;
-    std::uint32_t offset = 0;
-    std::uint32_t size = 0;
-    std::uint32_t decorations = 0;
-};
-
-struct ShaderReflectionDesc {
-    core::pmr::String reflectionContractVersion{&core::defaultCpuMemoryResource()};
-    core::pmr::String sourceSha256{&core::defaultCpuMemoryResource()};
-    core::pmr::String bindlessContractVersion{&core::defaultCpuMemoryResource()};
-    core::pmr::String bindlessExecution{&core::defaultCpuMemoryResource()};
-    core::pmr::String bindlessLoweringSha256{&core::defaultCpuMemoryResource()};
-    core::pmr::Vector<ShaderReflectionBinding> descriptorBindings{
-        &core::defaultCpuMemoryResource()};
-    core::pmr::Vector<ShaderPushConstantMemberDesc> pushConstantMembers{
-        &core::defaultCpuMemoryResource()};
-    std::uint32_t pushConstantByteCount = 0;
-    // Track A P5: enriched reflection metadata consumed by runtime.
-    core::pmr::String pushConstantContractVersion{&core::defaultCpuMemoryResource()};
-    core::pmr::String pushConstantStages{&core::defaultCpuMemoryResource()};
-    // UINT32_MAX means the generated WGSL artifact did not publish a physical
-    // push-constant slot. WebGPU must reject that package rather than infer a
-    // historical group/binding convention.
-    std::uint32_t pushConstantWebGpuBindingGroup = UINT32_MAX;
-    std::uint32_t pushConstantWebGpuBindingIndex = UINT32_MAX;
-    // UINT32_MAX means the selected MSL artifact did not declare the
-    // physical push-constant slot. Metal must reject that shader rather than
-    // guessing buffer(0).
-    std::uint32_t pushConstantMetalBufferIndex = UINT32_MAX;
-    // Compute dispatch dimensions are part of the shader lowering contract:
-    // RHI dispatch arguments are workgroup counts, while Metal additionally
-    // requires the compiled threadgroup dimensions.
-    std::uint32_t computeWorkgroupSizeX = 0;
-    std::uint32_t computeWorkgroupSizeY = 0;
-    std::uint32_t computeWorkgroupSizeZ = 0;
-    std::uint32_t tessellationControlPointCount = 0;
-    // Metal GPU-counted indirect lowering is an explicit shader ABI. The
-    // vertex artifact must consume [[draw_id]] and make every draw whose id
-    // is >= the GPU-written count produce no raster/depth side effects.
-    core::pmr::String metalGpuCountedIndirectContractVersion{&core::defaultCpuMemoryResource()};
-    core::pmr::String metalGpuCountedIndirectStatus{&core::defaultCpuMemoryResource()};
-    std::uint32_t metalGpuCountedIndirectCountBufferIndex = UINT32_MAX;
-    bool metalGpuCountedIndirectUsesDrawId = false;
-    bool metalGpuCountedIndirectMasksOutOfRange = false;
-    // Metal tessellation uses a generated post-tessellation vertex ABI. The
-    // separate L2 control/evaluation entry points are not themselves native
-    // Metal function slots; the generated entry point and its factor ABI must
-    // be reflected explicitly before a PatchList pipeline is executable.
-    core::pmr::String metalTessellationContractVersion{&core::defaultCpuMemoryResource()};
-    core::pmr::String metalTessellationStatus{&core::defaultCpuMemoryResource()};
-    core::pmr::String metalTessellationVertexEntryPoint{&core::defaultCpuMemoryResource()};
-    std::uint32_t metalTessellationFactorBufferIndex = UINT32_MAX;
-    std::uint32_t metalTessellationControlPointCount = 0;
-    /// Target ABI values required to configure the Metal tessellation
-    /// pipeline. UINT32_MAX means that the generated artifact did not expose
-    /// the corresponding executable fact.
-    std::uint32_t metalTessellationPatchType = UINT32_MAX;
-    std::uint32_t metalTessellationFactorFormat = UINT32_MAX;
-    std::uint32_t metalTessellationFactorBytesPerPatch = 0;
-    std::uint32_t metalTessellationFactorInstanceStrideBytes = 0;
-};
 
 inline constexpr std::string_view kMetalGpuCountedIndirectContractVersion =
     "MetalGpuCountedIndirect/1";
 inline constexpr std::string_view kMetalTessellationContractVersion = "MetalTessellation/1";
 
-inline bool hasMetalGpuCountedIndirectMaskAbi(const ShaderReflectionDesc& reflection);
+ARP_API bool hasMetalGpuCountedIndirectMaskAbi(const ShaderReflectionDesc& reflection);
 
-inline bool hasMetalTessellationAbi(
+ARP_API bool hasMetalTessellationAbi(
     const ShaderReflectionDesc& reflection, std::uint32_t patchControlPointCount);
 
 /// Validates one render-graph input-attachment route against logical shader
 /// reflection.  This is intentionally backend-neutral: Vulkan consumes the
 /// logical InputAttachment and WebGPU consumes a generated physical artifact,
 /// but both must agree on the same set/binding and FrameGraph attachment.
-inline ValidationResult validateSubpassInputBindingAgainstReflection(
+ARP_API ValidationResult validateSubpassInputBindingAgainstReflection(
     const ShaderReflectionDesc& reflection,
     const semantics::SubpassInputBindingReference& reference);
 
@@ -238,56 +147,56 @@ struct GeneratedShaderTargetInput {
 ARP_API ValidationResult selectGeneratedShaderPackageTarget(
     const ShaderPackageDesc&, shader::TargetBackend, GeneratedShaderTargetInput&);
 
-inline bool hasShaderPathSuffix(const std::pmr::string& path, const std::pmr::string& suffix);
+ARP_API bool hasShaderPathSuffix(const std::pmr::string& path, const std::pmr::string& suffix);
 
-inline std::uint64_t hashShaderString(std::uint64_t hash, const std::pmr::string& value);
+ARP_API std::uint64_t hashShaderString(std::uint64_t hash, const std::pmr::string& value);
 
-inline std::uint64_t hashShaderValue(std::uint64_t hash, std::uint64_t value);
+ARP_API std::uint64_t hashShaderValue(std::uint64_t hash, std::uint64_t value);
 
-inline std::uint64_t stableShaderPackageHash(const ShaderPackageDesc& desc);
+ARP_API std::uint64_t stableShaderPackageHash(const ShaderPackageDesc& desc);
 
-inline std::optional<ShaderStage> parseShaderReflectionPushConstantStages(
+ARP_API std::optional<ShaderStage> parseShaderReflectionPushConstantStages(
     const std::pmr::string& encoded);
 
-inline ValidationResult validateShaderPackageAuthorization(
+ARP_API ValidationResult validateShaderPackageAuthorization(
     const ShaderPackageDesc& desc, bool authorizedBindless);
 
-inline ValidationResult validateShaderPackageSourcePaths(const ShaderPackageDesc& desc);
+ARP_API ValidationResult validateShaderPackageSourcePaths(const ShaderPackageDesc& desc);
 
-inline ValidationResult validateShaderPackageAuxiliaryPaths(const ShaderPackageDesc& desc);
+ARP_API ValidationResult validateShaderPackageAuxiliaryPaths(const ShaderPackageDesc& desc);
 
 // Logical interface facts only; never target availability or native authority.
-inline ValidationResult validateShaderPackageInterface(const ShaderPackageDesc& desc);
+ARP_API ValidationResult validateShaderPackageInterface(const ShaderPackageDesc& desc);
 
-inline ValidationResult validateShaderPackageImpl(
+ARP_API ValidationResult validateShaderPackageImpl(
     const ShaderPackageDesc& desc, bool authorizedBindless);
 
-inline ValidationResult validateShaderPackage(const ShaderPackageDesc& desc);
+ARP_API ValidationResult validateShaderPackage(const ShaderPackageDesc& desc);
 
 // Used only by backend factories after consuming a device-issued ticket tied to
 // an immutable, hash-verified bindless package. Ordinary pipeline paths remain
 // closed to bindless reflection.
-inline ValidationResult validateAuthorizedBindlessShaderPackage(const ShaderPackageDesc& desc);
+ARP_API ValidationResult validateAuthorizedBindlessShaderPackage(const ShaderPackageDesc& desc);
 
-inline const DescriptorLayoutDesc* findPipelineDescriptorLayout(
+ARP_API const DescriptorLayoutDesc* findPipelineDescriptorLayout(
     const PipelineLayoutDesc& layout, const std::pmr::string& layoutName);
 
-inline const DescriptorBindingDesc* findDescriptorBinding(
+ARP_API const DescriptorBindingDesc* findDescriptorBinding(
     const DescriptorLayoutDesc& layout, const ShaderReflectionBinding& binding);
 
-inline ValidationResult validateDescriptorSetBindingAgainstReflection(
+ARP_API ValidationResult validateDescriptorSetBindingAgainstReflection(
     const PipelineLayoutDesc& layout, const ShaderReflectionBinding& binding);
 
-inline ValidationResult validateDescriptorTableBindingAgainstReflection(
+ARP_API ValidationResult validateDescriptorTableBindingAgainstReflection(
     const PipelineLayoutDesc& layout, const ShaderReflectionBinding& binding);
 
-inline std::optional<ShaderStage> parseShaderReflectionPushConstantStages(
+ARP_API std::optional<ShaderStage> parseShaderReflectionPushConstantStages(
     const std::pmr::string& encoded);
 
-inline ValidationResult validatePipelineLayoutAgainstShaderReflection(
+ARP_API ValidationResult validatePipelineLayoutAgainstShaderReflection(
     const PipelineLayoutDesc& layout, const ShaderReflectionDesc& reflection);
 
-inline PipelineLayoutDesc buildPipelineLayoutDescFromShaderReflection(
+ARP_API PipelineLayoutDesc buildPipelineLayoutDescFromShaderReflection(
     const ShaderReflectionDesc& reflection);
 
 class ARP_API PipelineLayout : public core::SharedObjectIdentity, public OriginalRegisteredObject {
@@ -303,151 +212,6 @@ public:
     virtual std::uint32_t pushConstantByteCount() const = 0;
     virtual bool backendFallbacksHiddenFromUpperLayer() const = 0;
     virtual bool nativeHandleExposedToUpperLayer() const = 0;
-};
-
-// ColorBlendFactors/1: component color factors use RGB in the color equation
-// and the corresponding alpha component in the alpha equation. Preserve IDs.
-enum class BlendFactor {
-    Zero = 0,
-    One = 1,
-    SrcAlpha = 2,
-    OneMinusSrcAlpha = 3,
-    DstAlpha = 4,
-    OneMinusDstAlpha = 5,
-    SrcColor = 6,
-    OneMinusSrcColor = 7,
-    DstColor = 8,
-    OneMinusDstColor = 9
-};
-
-enum class BlendOp { Add, Subtract, ReverseSubtract, Min, Max };
-
-enum class ColorWriteMask : std::uint32_t {
-    None = 0,
-    Red = 1u << 0,
-    Green = 1u << 1,
-    Blue = 1u << 2,
-    Alpha = 1u << 3,
-    All = 0x0fu
-};
-
-inline ColorWriteMask operator|(ColorWriteMask lhs, ColorWriteMask rhs)
-{
-    return static_cast<ColorWriteMask>(
-        static_cast<std::uint32_t>(lhs) | static_cast<std::uint32_t>(rhs));
-}
-
-inline ColorWriteMask operator&(ColorWriteMask lhs, ColorWriteMask rhs)
-{
-    return static_cast<ColorWriteMask>(
-        static_cast<std::uint32_t>(lhs) & static_cast<std::uint32_t>(rhs));
-}
-
-// Note: CompareOp is defined in gpu_common.h (included transitively via
-// gpu_descriptors.h → gpu_resources.h) so that SamplerDesc can reference it
-// without a circular include.
-
-enum class StencilOp { Keep, Zero, Replace, IncrementClamp, DecrementClamp, Invert };
-
-enum class PrimitiveTopology { TriangleList, TriangleStrip, LineList, PointList, PatchList };
-
-enum class CullMode { None, Front, Back };
-
-enum class FrontFace { CounterClockwise, Clockwise };
-
-struct BlendComponent {
-    BlendFactor sourceFactor = BlendFactor::One;
-    BlendFactor destinationFactor = BlendFactor::Zero;
-    BlendOp operation = BlendOp::Add;
-};
-
-struct ColorTargetState {
-    TextureFormat format = TextureFormat::Unknown;
-    bool blendEnabled = false;
-    BlendComponent colorBlend;
-    BlendComponent alphaBlend;
-    ColorWriteMask writeMask = ColorWriteMask::All;
-    bool resolveTargetRequired = false;
-};
-
-struct StencilFaceState {
-    StencilOp failOp = StencilOp::Keep;
-    StencilOp depthFailOp = StencilOp::Keep;
-    StencilOp passOp = StencilOp::Keep;
-    CompareOp compare = CompareOp::Always;
-};
-
-struct DepthStencilState {
-    TextureFormat format = TextureFormat::Unknown;
-    bool depthTestEnabled = false;
-    bool depthWriteEnabled = false;
-    CompareOp depthCompare = CompareOp::LessEqual;
-    bool stencilEnabled = false;
-    StencilFaceState front;
-    StencilFaceState back;
-    std::uint32_t stencilReadMask = 0xffu;
-    std::uint32_t stencilWriteMask = 0xffu;
-    bool depthBiasEnabled = false;
-    float depthBiasConstantFactor = 0.0f;
-    float depthBiasClamp = 0.0f;
-    float depthBiasSlopeFactor = 0.0f;
-};
-
-struct MultisampleState {
-    std::uint32_t sampleCount = 1;
-    std::uint64_t sampleMask = 0xffffffffffffffffull;
-    bool alphaToCoverageEnabled = false;
-};
-
-struct ViewportState {
-    float x = 0.0f;
-    float y = 0.0f;
-    float width = 0.0f;
-    float height = 0.0f;
-    float minDepth = 0.0f;
-    float maxDepth = 1.0f;
-};
-
-struct ScissorState {
-    std::int32_t x = 0;
-    std::int32_t y = 0;
-    std::uint32_t width = 0;
-    std::uint32_t height = 0;
-};
-
-enum class VertexFormat {
-    /// One 32-bit float, without padding or normalization. Null retains the
-    /// scalar attribute; Vulkan lowers to R32_SFLOAT, Metal to Float, and
-    /// WebGPU to Float32. Buffer stride and attribute offset remain explicit.
-    Float32x1,
-    Float32x2,
-    Float32x3,
-    Float32x4
-};
-
-/// Per-vertex vs per-instance vertex buffer advance rate. Mirrors
-/// Vulkan's VkVertexInputRate, Metal's MTLVertexStepFunction, and
-/// WebGPU's WGPUVertexStepMode. An Instance-rate buffer advances once
-/// per instance (driven by firstInstance/instanceCount on the draw call),
-/// enabling true hardware instancing without baking transforms into vertices.
-enum class VertexInputRate { Vertex, Instance };
-
-struct VertexAttributeDesc {
-    std::uint32_t shaderLocation = 0;
-    std::uint32_t offsetBytes = 0;
-    VertexFormat format = VertexFormat::Float32x3;
-};
-
-struct VertexBufferLayoutDesc {
-    // VertexStreamBinding/1: a logical vertex-stream slot is independent of
-    // descriptor bindings and push constants. Backend lowering must preserve
-    // all three concurrently, even where the native API shares buffer indices.
-    std::uint32_t slot = 0;
-    std::uint32_t strideBytes = 0;
-    /// How often the buffer advances to the next element. Vertex (default)
-    /// advances per vertex; Instance advances once per draw instance.
-    VertexInputRate inputRate = VertexInputRate::Vertex;
-    core::pmr::Vector<VertexAttributeDesc> attributes{&core::defaultCpuMemoryResource()};
 };
 
 struct RenderPipelineDesc {
@@ -509,58 +273,6 @@ struct ComputePipelineDesc {
     ShaderEntrypoint computeShader;
 };
 
-// L2 creation evidence only. Approved actors alone may construct this original
-// owner; callers see immutable intent and live diagnostics, never GPU payloads.
-class OriginalComputePipelineCreation : public core::QuotaBoundSharedObjectIdentity {
-    friend class rhi_metal::MetalOriginalArtifactComputeCreation;
-    friend class rhi_webgpu::WebGpuOriginalArtifactComputeCreation;
-    friend class rhi_vulkan::VulkanOriginalArtifactComputeCreation;
-    OriginalComputePipelineCreation() = default;
-
-public:
-    virtual ~OriginalComputePipelineCreation() = default;
-    virtual const std::shared_ptr<const OriginalSingleEntryPipelineInput>&
-    originalInput() const noexcept = 0;
-    virtual const std::shared_ptr<PipelineLayout>& originalLayout() const noexcept = 0;
-    virtual const ComputePipelineDesc& definition() const noexcept = 0;
-    virtual const char* validate() const noexcept = 0;
-    virtual bool usesCpuQuotaDomain(
-        const std::shared_ptr<core::CpuMemoryQuota>& quota) const noexcept = 0;
-
-    static const char* validateOriginal(
-        const std::shared_ptr<const OriginalComputePipelineCreation>& self) noexcept
-    {
-        if (!self || !self->hasQuotaBoundSharedOwner(self))
-            return "RHI-ORIGINAL-COMPUTE-CREATION-OWNER";
-        return self->validate();
-    }
-};
-
-class OriginalGraphicsPipelineCreation : public core::QuotaBoundSharedObjectIdentity {
-    friend class rhi_metal::MetalOriginalArtifactGraphicsCreation;
-    friend class rhi_webgpu::WebGpuOriginalArtifactGraphicsCreation;
-    friend class rhi_vulkan::VulkanOriginalArtifactGraphicsCreation;
-    OriginalGraphicsPipelineCreation() = default;
-
-public:
-    virtual ~OriginalGraphicsPipelineCreation() = default;
-    virtual const std::shared_ptr<const OriginalGraphicsPipelineInput>&
-    originalInput() const noexcept = 0;
-    virtual const std::shared_ptr<PipelineLayout>& originalLayout() const noexcept = 0;
-    virtual const RenderPipelineDesc& definition() const noexcept = 0;
-    virtual const char* validate() const noexcept = 0;
-    virtual bool usesCpuQuotaDomain(
-        const std::shared_ptr<core::CpuMemoryQuota>& quota) const noexcept = 0;
-
-    static const char* validateOriginal(
-        const std::shared_ptr<const OriginalGraphicsPipelineCreation>& self) noexcept
-    {
-        if (!self || !self->hasQuotaBoundSharedOwner(self))
-            return "RHI-ORIGINAL-GRAPHICS-CREATION-OWNER";
-        return self->validate();
-    }
-};
-
 struct PipelineValidationReport {
     bool success = false;
     core::pmr::String diagnostics{&core::defaultCpuMemoryResource()};
@@ -604,35 +316,49 @@ struct PipelineValidationReport {
 // Private factory custody of exact original layout and copied package metadata.
 // Paths/hydration are metadata only, never immutable native artifact evidence.
 class OriginalRegisteredPipeline : public OriginalRegisteredObject {
-    friend class rhi_metal::MetalAcceptedOriginalComputePipelineFactory;
-    friend class rhi_metal::MetalAcceptedOriginalGraphicsPipelineFactory;
+    friend class PipelinePublicationIssuer;
     friend class GpuDevice;
-    friend class rhi_webgpu::WebGpuAcceptedOriginalComputePipelineFactory;
-    friend class rhi_webgpu::WebGpuAcceptedOriginalGraphicsPipelineFactory;
-    friend class rhi_vulkan::VulkanAcceptedOriginalGraphicsPipelineFactory;
-    friend class rhi_vulkan::VulkanAcceptedOriginalComputePipelineFactory;
 
 public:
+    static ARP_API Result<std::shared_ptr<ComputePipeline>> createCompute(GpuDevice&,
+        const std::shared_ptr<const OriginalSingleEntryPipelineInput>&,
+        const std::shared_ptr<PipelineLayout>&,
+        const ComputePipelineDesc&,
+        const OriginalSynchronousComputeCreationBudget&,
+        const OriginalAcceptedPipelineFactoryBudget&,
+        const std::shared_ptr<core::CpuMemoryQuota>& ownerQuota,
+        const std::shared_ptr<core::CpuMemoryQuota>& nativeQuota,
+        const std::shared_ptr<core::CpuMemoryQuota>& wrapperQuota);
+    static ARP_API Result<std::shared_ptr<RenderPipeline>> createGraphics(GpuDevice&,
+        const OriginalRenderPassPreparationRequest&,
+        const std::shared_ptr<const OriginalGraphicsPipelineInput>&,
+        const std::shared_ptr<PipelineLayout>&,
+        const RenderPipelineDesc&,
+        const OriginalSynchronousGraphicsCreationBudget&,
+        const OriginalAcceptedPipelineFactoryBudget&,
+        const std::shared_ptr<core::CpuMemoryQuota>& ownerQuota,
+        const std::shared_ptr<core::CpuMemoryQuota>& nativeQuota,
+        const std::shared_ptr<core::CpuMemoryQuota>& wrapperQuota);
+
     // The accepted factory records allocation provenance. Shared publication
     // uses that same quota; generic shareUnique cannot claim this receipt.
     template <class T>
-    static std::shared_ptr<T> shareAcceptedOriginal(
-        core::UniquePtr<T> object, const char*& diagnostic)
+    static Result<std::shared_ptr<T>> shareAcceptedOriginal(Result<core::UniquePtr<T>> candidate)
     {
         static_assert(std::is_same_v<T, RenderPipeline> || std::is_same_v<T, ComputePipeline>);
-        diagnostic = nullptr;
-        if (!object || !object->originalWrapperQuota_ || !object->originalWrapperCpuBytes_) {
-            diagnostic = "RHI-ORIGINAL-PIPELINE-SHARED-QUOTA-RECEIPT";
-            return {};
-        }
+        using SharedResult = Result<std::shared_ptr<T>>;
+        if (!candidate)
+            return SharedResult::failure(candidate.status());
+        auto object = std::move(candidate).takeValue();
+        if (!object || !object->originalWrapperQuota_ || !object->originalWrapperCpuBytes_)
+            return SharedResult::failure("RHI-ORIGINAL-PIPELINE-SHARED-QUOTA-RECEIPT");
         try {
             core::CpuMemoryQuotaScope scope(object->originalWrapperQuota_);
             auto shared = core::shareUnique(std::move(object));
             shared->originalAcceptedShared_ = true;
-            return shared;
+            return SharedResult::success(std::move(shared));
         } catch (const std::bad_alloc&) {
-            diagnostic = "RHI-ORIGINAL-PIPELINE-SHARED-ALLOCATION";
-            return {};
+            return SharedResult::failure("RHI-ORIGINAL-PIPELINE-SHARED-ALLOCATION");
         }
     }
 
@@ -653,20 +379,8 @@ public:
         return originalComputeDefinition_;
     }
 
-    const char* independentAcceptedCpuQuotaDiagnostic(
-        const std::shared_ptr<core::CpuMemoryQuota>& quota) const noexcept
-    {
-        if (const auto* id = originalResourceRegistration().independentCpuQuotaDiagnostic(quota))
-            return id;
-        if (!originalWrapperQuota_
-            || originalWrapperQuota_->limitBytes() != originalWrapperCpuBytes_)
-            return "RHI-ORIGINAL-PIPELINE-WRAPPER-QUOTA";
-        if (core::SharedOwnerProjection::overlapsOwner(quota, originalWrapperQuota_)
-            || (originalComputeCreation_ && originalComputeCreation_->usesCpuQuotaDomain(quota))
-            || (originalGraphicsCreation_ && originalGraphicsCreation_->usesCpuQuotaDomain(quota)))
-            return "RHI-ORIGINAL-PIPELINE-QUOTA-DOMAIN";
-        return nullptr;
-    }
+    ARP_API const char* independentAcceptedCpuQuotaDiagnostic(
+        const std::shared_ptr<core::CpuMemoryQuota>& quota) const noexcept;
 
     const ShaderPackageDesc* originalShaderPackageMetadata() const noexcept
     {
@@ -685,83 +399,19 @@ public:
 
     const auto& originalComputeCreation() const noexcept { return originalComputeCreation_; }
 
-    const char* originalArtifactComputeDiagnostic() const noexcept
-    {
-        if (const auto* id = originalFullDefinitionDiagnostic())
-            return id;
-        if (const auto* id =
-                OriginalComputePipelineCreation::validateOriginal(originalComputeCreation_))
-            return id;
-        if (const auto* id = acceptedWrapperSealDiagnostic(originalComputeCreation_))
-            return id;
-        if (originalComputeCreation_->originalLayout() != originalLayoutOwner_)
-            return "RHI-ORIGINAL-COMPUTE-CREATION-LAYOUT";
-        return nullptr;
-    }
+    ARP_API const char* originalArtifactComputeDiagnostic() const noexcept;
 
     const auto& originalGraphicsCreation() const noexcept { return originalGraphicsCreation_; }
 
-    const char* originalArtifactGraphicsDiagnostic() const noexcept
-    {
-        if (const auto* id = originalFullDefinitionDiagnostic())
-            return id;
-        if (const auto* id =
-                OriginalGraphicsPipelineCreation::validateOriginal(originalGraphicsCreation_))
-            return id;
-        if (const auto* id = acceptedWrapperSealDiagnostic(originalGraphicsCreation_))
-            return id;
-        if (originalGraphicsCreation_->originalLayout() != originalLayoutOwner_)
-            return "RHI-ORIGINAL-GRAPHICS-CREATION-LAYOUT";
-        return nullptr;
-    }
+    ARP_API const char* originalArtifactGraphicsDiagnostic() const noexcept;
 
-    const char* originalDescriptorBufferBindingDiagnostic(
-        const OriginalDescriptorBufferBindingContract::Request& request,
+    ARP_API const char* originalDescriptorBufferBindingDiagnostic(
+        const OriginalDescriptorBufferBindingRequest& request,
         DescriptorType type,
         std::uint64_t bufferBytes,
-        std::uint32_t dynamicOffset) const noexcept
-    {
-        if (const auto* id = OriginalDescriptorBufferBindingContract::validateRequest(request))
-            return id;
-        const auto kind = originalRegisteredKind();
-        if (kind == OriginalRegisteredResourceKind::ComputePipeline) {
-            if (const auto* id = originalArtifactComputeDiagnostic())
-                return id;
-        } else if (kind == OriginalRegisteredResourceKind::GraphicsPipeline) {
-            if (const auto* id = originalArtifactGraphicsDiagnostic())
-                return id;
-        } else
-            return "RHI-ORIGINAL-DESCRIPTOR-BUFFER-PIPELINE-KIND";
-        return OriginalDescriptorBufferBindingContract::validateBinding(
-            type, bufferBytes, dynamicOffset, originalDescriptorBufferLimits_);
-    }
+        std::uint32_t dynamicOffset) const noexcept;
 
-    const char* originalFullDefinitionDiagnostic() const noexcept
-    {
-        if (const auto* id = originalResourceRegistration().diagnostic())
-            return id;
-        if (!originalLayoutOwner_
-            || !originalLayoutOwner_->sharedOwnerMatches(originalLayoutOwner_))
-            return "RHI-ORIGINAL-PIPELINE-LAYOUT-OWNER";
-        if (!originalResourceRegistration().matchesParent(
-                originalLayoutOwner_->originalResourceRegistration()))
-            return "RHI-ORIGINAL-PIPELINE-DEFINITION-PARENT";
-        const auto kind = originalRegisteredKind();
-        const auto* render = originalRenderPipelineDefinition();
-        const auto* compute = originalComputePipelineDefinition();
-        if ((kind == OriginalRegisteredResourceKind::GraphicsPipeline && (!render || compute))
-            || (kind == OriginalRegisteredResourceKind::ComputePipeline && (!compute || render)))
-            return "RHI-ORIGINAL-PIPELINE-FULL-DEFINITION-MISSING";
-        if (!originalPackageOwner_
-            || (render
-                && (render->layout != originalLayoutOwner_.get()
-                    || render->shaderPackage != originalPackageOwner_.get()))
-            || (compute
-                && (compute->layout != originalLayoutOwner_.get()
-                    || compute->shaderPackage != originalPackageOwner_.get())))
-            return "RHI-ORIGINAL-PIPELINE-DEFINITION-RELATIONSHIP";
-        return nullptr;
-    }
+    ARP_API const char* originalFullDefinitionDiagnostic() const noexcept;
 
 protected:
     explicit OriginalRegisteredPipeline(OriginalRegisteredResourceKind kind) noexcept
@@ -771,27 +421,13 @@ protected:
     ~OriginalRegisteredPipeline() = default;
 
 private:
-    const char* acceptedWrapperSealDiagnostic(
-        const std::shared_ptr<const OriginalComputePipelineCreation>& creation) const noexcept
-    {
-        return creation
-                && core::SharedOwnerProjection::sameOwner(
-                    acceptedComputeWrapperCreation_.lock(), creation)
-            ? nullptr
-            : "RHI-ACCEPTED-COMPUTE-FACTORY-WRAPPER-SEAL";
-    }
+    ARP_API const char* acceptedWrapperSealDiagnostic(
+        const std::shared_ptr<const OriginalComputePipelineCreation>& creation) const noexcept;
 
-    const char* acceptedWrapperSealDiagnostic(
-        const std::shared_ptr<const OriginalGraphicsPipelineCreation>& creation) const noexcept
-    {
-        return creation
-                && core::SharedOwnerProjection::sameOwner(
-                    acceptedGraphicsWrapperCreation_.lock(), creation)
-            ? nullptr
-            : "RHI-ACCEPTED-GRAPHICS-FACTORY-WRAPPER-SEAL";
-    }
+    ARP_API const char* acceptedWrapperSealDiagnostic(
+        const std::shared_ptr<const OriginalGraphicsPipelineCreation>& creation) const noexcept;
 
-    OriginalDescriptorBufferBindingContract::Limits originalDescriptorBufferLimits_;
+    DescriptorBufferBindingLimits originalDescriptorBufferLimits_;
     std::weak_ptr<const OriginalComputePipelineCreation> acceptedComputeWrapperCreation_;
     std::weak_ptr<const OriginalGraphicsPipelineCreation> acceptedGraphicsWrapperCreation_;
     std::shared_ptr<core::CpuMemoryQuota> originalWrapperQuota_;
@@ -825,9 +461,12 @@ struct ShaderBufferMemoryRequirement {
 class ARP_API RenderPipeline : public core::SharedObjectIdentity,
                                public OriginalRegisteredPipeline {
 public:
-    RenderPipeline() noexcept
-        : OriginalRegisteredPipeline(OriginalRegisteredResourceKind::GraphicsPipeline)
-    {}
+    RenderPipeline(const PipelineLayout* = nullptr, const ShaderReflectionDesc* = nullptr) noexcept;
+
+    const semantics::PushConstantBindingFacts& pushConstantBinding() const noexcept
+    {
+        return pushConstants_;
+    }
 
     virtual ~RenderPipeline() = default;
     virtual const PipelineLayout* layout() const = 0;
@@ -902,14 +541,21 @@ public:
     /// lifecycle. The default keeps existing non-tessellation backends
     /// source-compatible; PatchList backends override it explicitly.
     virtual bool usesPatchListTessellation() const { return false; }
+
+private:
+    const semantics::PushConstantBindingFacts pushConstants_;
 };
 
 class ARP_API ComputePipeline : public core::SharedObjectIdentity,
                                 public OriginalRegisteredPipeline {
 public:
-    ComputePipeline() noexcept
-        : OriginalRegisteredPipeline(OriginalRegisteredResourceKind::ComputePipeline)
-    {}
+    ComputePipeline(
+        const PipelineLayout* = nullptr, const ShaderReflectionDesc* = nullptr) noexcept;
+
+    const semantics::PushConstantBindingFacts& pushConstantBinding() const noexcept
+    {
+        return pushConstants_;
+    }
 
     virtual ~ComputePipeline() = default;
     virtual const PipelineLayout* layout() const = 0;
@@ -925,6 +571,9 @@ public:
     {
         return {};
     }
+
+private:
+    const semantics::PushConstantBindingFacts pushConstants_;
 };
 
 template <class T> struct OriginalRegisteredPipelineTraits {
@@ -956,52 +605,53 @@ struct PipelineStateValidationResult {
     std::uint64_t pipelineCacheKey = 0;
 };
 
-inline bool hasColorWriteMask(ColorWriteMask mask);
+ARP_API bool hasColorWriteMask(ColorWriteMask mask);
 
-inline bool isColorRenderTargetFormat(TextureFormat format);
+ARP_API bool isColorRenderTargetFormat(TextureFormat format);
 
-inline bool isDepthStencilFormat(TextureFormat format);
+ARP_API bool isDepthStencilFormat(TextureFormat format);
 
-inline bool hasStencilAspect(TextureFormat format);
+ARP_API bool hasStencilAspect(TextureFormat format);
 
-inline bool isSupportedMultisampleCount(std::uint32_t sampleCount);
+ARP_API bool isSupportedMultisampleCount(std::uint32_t sampleCount);
 
-inline bool isSupportedPrimitiveTopology(PrimitiveTopology topology);
+ARP_API bool isSupportedPrimitiveTopology(PrimitiveTopology topology);
 
-inline bool isSupportedCullMode(CullMode cullMode);
+ARP_API bool isSupportedCullMode(CullMode cullMode);
 
-inline bool isSupportedFrontFace(FrontFace frontFace);
+ARP_API bool isSupportedFrontFace(FrontFace frontFace);
 
-inline std::uint32_t pipelineFloatBits(float value);
+ARP_API std::uint32_t pipelineFloatBits(float value);
 
-inline ColorTargetState fallbackColorTargetState(TextureFormat format);
+ARP_API ColorTargetState fallbackColorTargetState(TextureFormat format);
 
-inline std::uint32_t effectiveColorTargetCount(const RenderPipelineDesc& desc);
+ARP_API std::uint32_t effectiveColorTargetCount(const RenderPipelineDesc& desc);
 
-inline ColorTargetState effectiveColorTargetAt(const RenderPipelineDesc& desc, std::uint32_t index);
+ARP_API ColorTargetState effectiveColorTargetAt(
+    const RenderPipelineDesc& desc, std::uint32_t index);
 
-inline TextureFormat effectiveDepthStencilFormat(const RenderPipelineDesc& desc);
+ARP_API TextureFormat effectiveDepthStencilFormat(const RenderPipelineDesc& desc);
 
-inline bool renderPipelineHasDepthStencilState(const RenderPipelineDesc& desc);
+ARP_API bool renderPipelineHasDepthStencilState(const RenderPipelineDesc& desc);
 
-inline bool isDepthOnlyRenderPipeline(const RenderPipelineDesc& desc);
+ARP_API bool isDepthOnlyRenderPipeline(const RenderPipelineDesc& desc);
 
 // Forward declaration: stablePipelineLayoutKey is defined below (after the
 // render/compute state-key functions) but is used by those keys to fold the
 // FULL pipeline layout (every descriptor set, binding, table and push-constant
 // range) into the cache key. See the definition for the hashed fields.
-inline std::uint64_t stablePipelineLayoutKey(const PipelineLayoutDesc& desc);
+ARP_API std::uint64_t stablePipelineLayoutKey(const PipelineLayoutDesc& desc);
 
-inline std::uint64_t stableRenderPipelineStateKey(const RenderPipelineDesc& desc);
+ARP_API std::uint64_t stableRenderPipelineStateKey(const RenderPipelineDesc& desc);
 
-inline bool renderPipelineRequiresResolve(const RenderPipelineDesc& desc);
+ARP_API bool renderPipelineRequiresResolve(const RenderPipelineDesc& desc);
 
-inline PipelineStateValidationResult validateRenderPipelineState(const RenderPipelineDesc& desc);
+ARP_API PipelineStateValidationResult validateRenderPipelineState(const RenderPipelineDesc& desc);
 
 /// Stable hash for a compute pipeline state. Combines the shader package
 /// hash with the compute entrypoint path/name and a layout-derived key.
 /// Used as the cache key for PipelineCache compute pipeline lookup.
-inline std::uint64_t stableComputePipelineStateKey(const ComputePipelineDesc& desc);
+ARP_API std::uint64_t stableComputePipelineStateKey(const ComputePipelineDesc& desc);
 
 /// L2 compute pipeline state validation result. Mirrors the shape of
 /// `PipelineStateValidationResult` (render) but only carries the compute-
@@ -1029,12 +679,12 @@ struct ComputePipelineStateValidationResult {
 /// `lowerComputePipelineState` runs this first so a descriptor that fails
 /// L2 state validation produces a deterministic diagnostic failure rather
 /// than reaching the native compute pipeline builder.
-inline ComputePipelineStateValidationResult validateComputePipelineState(
+ARP_API ComputePipelineStateValidationResult validateComputePipelineState(
     const ComputePipelineDesc& desc);
 
 /// Stable hash for a pipeline layout descriptor. Used as the cache key for
 /// PipelineCache layout lookup.
-inline std::uint64_t stablePipelineLayoutKey(const PipelineLayoutDesc& desc);
+ARP_API std::uint64_t stablePipelineLayoutKey(const PipelineLayoutDesc& desc);
 
 class GpuDevice;
 
@@ -1087,21 +737,22 @@ public:
     PipelineCache& operator=(const PipelineCache&) = delete;
 
     /// Acquire a render pipeline. Returns a cached pipeline on hit, or
-    /// creates and caches a new one on miss. Returns nullptr on creation
-    /// failure (the device's createRenderPipeline returned null).
-    RenderPipeline* acquireRenderPipeline(const RenderPipelineDesc& desc);
+    /// creates and caches a new one on miss. Failure owns the operation's
+    /// diagnostic; no mutable cache error slot is consulted.
+    Result<RenderPipeline*> acquireRenderPipeline(const RenderPipelineDesc& desc);
 
     /// Acquire a compute pipeline. Same semantics as acquireRenderPipeline.
-    ComputePipeline* acquireComputePipeline(const ComputePipelineDesc& desc);
+    Result<ComputePipeline*> acquireComputePipeline(const ComputePipelineDesc& desc);
 
     /// Acquire a pipeline layout. Same semantics.
-    PipelineLayout* acquirePipelineLayout(const PipelineLayoutDesc& desc);
+    Result<PipelineLayout*> acquirePipelineLayout(const PipelineLayoutDesc& desc);
 
     // Cold, externally serialized preparation. Leases own frozen definitions
     // and layouts across stale eviction/cache teardown. Hashes only select
     // candidates; complete descriptor identity is checked before every hit.
-    RenderPipelineLease acquireRenderPipelineLease(const RenderPipelineDesc& desc);
-    core::SharedPtr<PipelineLayout> acquireSharedPipelineLayout(const PipelineLayoutDesc& desc);
+    Result<RenderPipelineLease> acquireRenderPipelineLease(const RenderPipelineDesc& desc);
+    Result<core::SharedPtr<PipelineLayout>> acquireSharedPipelineLayout(
+        const PipelineLayoutDesc& desc);
 
     /// Mark the current frame as complete. All entries hit during this frame
     /// have their lastUsedFrameSerial updated.
@@ -1130,10 +781,8 @@ public:
 
     /// Must be called before the first cache entry is created. An invalid or
     /// late policy is rejected without changing cache state.
-    bool configureBudget(const semantics::CacheBudget& budget) noexcept;
+    Status configureBudget(const semantics::CacheBudget& budget) noexcept;
     semantics::CacheBudgetStats budgetStats() const noexcept;
-
-    const char* lastBudgetDiagnostic() const noexcept { return lastBudgetDiagnostic_; }
 
     /// Reset all telemetry counters (for testing).
     void resetTelemetry();
@@ -1184,7 +833,7 @@ private:
     semantics::CacheBudget budget_;
     std::uint64_t peakEntryCount_ = 0u;
     std::uint64_t budgetRejectionCount_ = 0u;
-    const char* lastBudgetDiagnostic_ = nullptr;
+    Status failure(Status status) const noexcept;
 };
 
 } // namespace arp::rhi
@@ -1204,23 +853,7 @@ ARP_API ValidationResult validateSingleEntryVertexInput(
 
 ARP_API std::optional<DescriptorType> descriptorTypeFromShaderBinding(shader::BindingType) noexcept;
 
-inline constexpr std::optional<ShaderStage> shaderStageFromCompilerStage(
-    shader::ShaderStage stage) noexcept
-{
-    switch (stage) {
-    case shader::ShaderStage::Vertex:
-        return ShaderStage::Vertex;
-    case shader::ShaderStage::Fragment:
-        return ShaderStage::Fragment;
-    case shader::ShaderStage::Compute:
-        return ShaderStage::Compute;
-    case shader::ShaderStage::TessellationControl:
-        return ShaderStage::TessellationControl;
-    case shader::ShaderStage::TessellationEvaluation:
-        return ShaderStage::TessellationEvaluation;
-    }
-    return std::nullopt;
-}
+ARP_API std::optional<ShaderStage> shaderStageFromCompilerStage(shader::ShaderStage stage) noexcept;
 
 // Sealed startup facts only; the caller supplies quota scope and owns the result.
 ARP_API ValidationResult populateSingleEntryShaderInterface(
@@ -1257,6 +890,25 @@ ARP_API void copyArtifactOwnedShaderReflection(
 
 } // namespace arp::rhi
 
-// Inline definitions follow the complete public declarations.
-#include "rhi/frontend/blend_state_contract.inl"
-#include "rhi/frontend/pipeline_interface_validation.inl"
+namespace arp::rhi::semantics {
+
+/// Validate the bound layout and its push-constant range before recording.
+/// If reflection is provided, its push-constant contract must match the layout.
+ARP_API ValidationResult validatePushConstantBinding(const PipelineLayout* pipelineLayout,
+    ShaderStage passType,
+    ShaderStage stages,
+    std::uint32_t offsetBytes,
+    std::uint32_t sizeBytes,
+    const ShaderReflectionDesc* reflection = nullptr);
+
+// Runtime consumes the factory-frozen numerical ABI; Full audits the source.
+ARP_API ValidationResult validatePushConstantBinding(const PushConstantBindingFacts&,
+    const PipelineLayout*,
+    ShaderStage passType,
+    ShaderStage stages,
+    std::uint32_t offsetBytes,
+    std::uint32_t sizeBytes,
+    const ShaderReflectionDesc*,
+    CommandValidationMode);
+
+} // namespace arp::rhi::semantics

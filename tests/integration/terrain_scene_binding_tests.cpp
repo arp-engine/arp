@@ -1,20 +1,26 @@
+#include "3d/terrain/integration/scene_terrain_preparation.h"
+#include "3d/terrain/integration/terrain_scene_binding.h"
 #include "renderer/gi/ddgi_renderer.h"
 #include "renderer/gi/ddgi_terrain_surface.h"
 #include "renderer/gi/ddgi_terrain_surface_gpu.h"
-#include "renderer/scene_terrain_preparation.h"
 #include "renderer/terrain_gpu_rhi_uploader.h"
 #include "renderer/terrain_gpu_runtime.h"
 #include "renderer/terrain_pbr_page_descriptors.h"
-#include "renderer/terrain_scene_binding.h"
-#include "renderer/terrain_vegetation_rhi_runtime.h"
 #include "renderer/terrain_vegetation_runtime.h"
 #include "resource/vegetation_catalog_resource.h"
 #include "rhi/backends/null/null_backend.h"
+#include "tests/fixtures/capability_override_device.h"
+#include "tests/fixtures/command_record_failure.h"
+#include "tests/fixtures/terrain_vegetation_delayed_queue.h"
 
+#include <array>
 #include <cassert>
 #include <cstring>
 #include <filesystem>
 #include <string>
+#include <string_view>
+#include <thread>
+#include <utility>
 
 namespace {
 
@@ -147,6 +153,168 @@ void validatesDdgiBakedTerrainHierarchy()
     assert(arp::renderer::buildDdgiTerrainMinMaxHierarchy(grid).empty());
 }
 
+void preservesRhiUploadFailures()
+{
+    using namespace arp;
+
+    class FailureDevice final : public tests::CapabilityOverrideDevice {
+    public:
+        enum class Point { None, Texture, View, Encoder, Finish };
+
+        FailureDevice(rhi::GpuDevice& source, Point point)
+            : CapabilityOverrideDevice(source, nullptr), source_(source), point_(point)
+        {}
+
+        void failAt(Point point) { point_ = point; }
+
+    private:
+        rhi::Result<core::UniquePtr<rhi::GpuTexture>> executeTextureCreation(
+            const rhi::TextureDesc& desc) override
+        {
+            using Output = rhi::Result<core::UniquePtr<rhi::GpuTexture>>;
+            return point_ == Point::Texture ? Output::failure("TEST-TERRAIN-TEXTURE-REFUSED")
+                                            : source_.createTexture(desc);
+        }
+
+        rhi::Result<core::UniquePtr<rhi::GpuTextureView>> executeTextureViewCreation(
+            const rhi::GpuTexture& texture, const rhi::TextureViewDesc& desc) override
+        {
+            using Output = rhi::Result<core::UniquePtr<rhi::GpuTextureView>>;
+            return point_ == Point::View ? Output::failure("TEST-TERRAIN-VIEW-REFUSED")
+                                         : source_.createTextureView(texture, desc);
+        }
+
+        rhi::Result<core::UniquePtr<rhi::CommandEncoder>> executeCommandEncoderCreation(
+            const rhi::CommandEncoderDesc& desc) override
+        {
+            using Output = rhi::Result<core::UniquePtr<rhi::CommandEncoder>>;
+            if (point_ == Point::Encoder)
+                return Output::failure("TEST-TERRAIN-ENCODER-REFUSED");
+            auto encoder = source_.createCommandEncoder(desc);
+            if (!encoder)
+                return encoder;
+            return Output::success(
+                core::makeUnique<tests::CommandRecordFailure>(std::move(encoder).takeValue(),
+                    point_ == Point::Finish ? tests::CommandRecordFailure::Point::Finish
+                                            : tests::CommandRecordFailure::Point::None,
+                    ""));
+        }
+
+        rhi::GpuDevice& source_;
+        Point point_;
+    };
+
+    auto device = rhi::createNullDevice();
+    assert(device->capabilities().explicitFeatures.ordinaryResourceOwnerReservation);
+    renderer::DdgiBakedTerrainGrid grid;
+    grid.bounds = {-1.0f, 1.0f, -1.0f, 1.0f};
+    grid.samplesX = grid.samplesZ = 2u;
+    grid.heights.assign(4u, 2.0f);
+    renderer::TerrainGpuRhiUploaderDesc desc;
+    desc.samplesPerEdge = 2u;
+    desc.maxTilePages = desc.maxPageTableSnapshots = 2u;
+    const std::array<std::uint8_t, 16u> weights{};
+    renderer::TerrainGpuTilePayload tile;
+    tile.worldBounds = grid.bounds;
+    tile.samplesPerEdge = 2u;
+    tile.resourceGeneration = 1u;
+    tile.heights = grid.heights.data();
+    tile.heightCount = grid.heights.size();
+    tile.weightPageA = tile.weightPageB = weights.data();
+    tile.weightPageAByteCount = tile.weightPageBByteCount = weights.size();
+    assert(tile.valid());
+
+    for (auto point : {FailureDevice::Point::Texture,
+             FailureDevice::Point::View,
+             FailureDevice::Point::Encoder,
+             FailureDevice::Point::Finish}) {
+        FailureDevice proxy(*device, point);
+        const auto expected = point == FailureDevice::Point::Texture
+            ? "TEST-TERRAIN-TEXTURE-REFUSED"
+            : point == FailureDevice::Point::View    ? "TEST-TERRAIN-VIEW-REFUSED"
+            : point == FailureDevice::Point::Encoder ? "TEST-TERRAIN-ENCODER-REFUSED"
+                                                     : "TEST-COMMAND-FINISH-FAILED";
+        const auto submissions = device->queue().submitCount();
+        renderer::DdgiTerrainSurfaceGpuPayload ddgi;
+        const auto uploaded = ddgi.create(proxy, grid, 1u);
+        assert(!uploaded.success && uploaded.diagnostics == expected);
+        assert(!ddgi.ready() && !ddgi.texture() && !ddgi.view());
+        renderer::TerrainGpuRhiUploader terrain;
+        const auto created = terrain.create(proxy, desc);
+        assert(!created.success && created.diagnostics == expected && !terrain.ready());
+        assert(
+            !terrain.heightPagesView() && !terrain.weightPageAView() && !terrain.weightPageBView());
+        assert(device->queue().submitCount() == submissions);
+    }
+
+    // Explicit validator failure injection: no claim about native retention.
+    for (bool accepted : {false, true}) {
+        for (unsigned path = 0u; path < 3u; ++path) {
+            tests::DelayedValidatorQueue queue;
+            queue.rejected = !accepted;
+            queue.acceptedError = accepted;
+            FailureDevice proxy(*device, FailureDevice::Point::None);
+            const auto expected = accepted ? "FIXTURE-ACCEPTED-ERROR" : "FIXTURE-REJECTED";
+            if (path == 0u) {
+                proxy.overrideQueue(&queue);
+                renderer::DdgiTerrainSurfaceGpuPayload payload;
+                const auto result = payload.create(proxy, grid, 1u);
+                assert(!result.success && result.diagnostics == expected && !payload.ready());
+            } else {
+                renderer::TerrainGpuRhiUploader payload;
+                if (path == 2u)
+                    assert(payload.create(proxy, desc).success);
+                proxy.overrideQueue(&queue);
+                const auto result =
+                    path == 1u ? payload.create(proxy, desc) : payload.upload(tile, 0u, 1u);
+                assert(!result.success && result.diagnostics == expected);
+                assert(!result.pages.valid() && payload.ready() == (path == 2u));
+            }
+            if (accepted) {
+                assert(queue.pending && !queue.pending->completed());
+                queue.complete();
+            } else {
+                assert(!queue.pending);
+            }
+        }
+    }
+
+    FailureDevice proxy(*device, FailureDevice::Point::None);
+    renderer::TerrainGpuRhiUploader terrain;
+    assert(terrain.create(proxy, desc).success);
+    for (auto point : {FailureDevice::Point::Encoder, FailureDevice::Point::Finish}) {
+        proxy.failAt(point);
+        const auto submissions = device->queue().submitCount();
+        const auto uploaded = terrain.upload(tile, 0u, 1u);
+        assert(!uploaded.success && !uploaded.pages.valid() && terrain.ready());
+        assert(uploaded.diagnostics
+            == (point == FailureDevice::Point::Encoder ? "TEST-TERRAIN-ENCODER-REFUSED"
+                                                       : "TEST-COMMAND-FINISH-FAILED"));
+        assert(device->queue().submitCount() == submissions);
+    }
+    proxy.failAt(FailureDevice::Point::None);
+    assert(terrain.upload(tile, 0u, 1u).success);
+    core::pmr::Vector<renderer::TerrainGpuPageTableEntry> entries{
+        &core::defaultCpuMemoryResource()};
+    assert(terrain.writePageTable(entries, 1u).success);
+    const auto previous = terrain.pageTableSnapshot();
+    for (const auto* label :
+        {"TerrainAssetPagesPageTableGeneration", "TerrainAssetPagesPageTableParamsGeneration"}) {
+        proxy.failBufferCreation(label);
+        const auto failed = terrain.writePageTable(entries, 2u);
+        assert(!failed.success && failed.diagnostics == "TEST-BUFFER-CREATE-FAILED");
+        const auto current = terrain.pageTableSnapshot();
+        assert(current.generation == previous.generation && current.entries == previous.entries
+            && current.params == previous.params);
+    }
+    proxy.failBufferCreation("");
+    proxy.failBufferWritesWithDiagnostic(
+        "TerrainAssetPagesPageTableParamsGeneration", true, "TEST-TERRAIN-WRITE-AFTER-FAILURE");
+    const auto written = terrain.writePageTable(entries, 2u);
+    assert(!written.success && written.diagnostics == "TEST-TERRAIN-WRITE-AFTER-FAILURE");
+    assert(terrain.pageTableSnapshot().generation == previous.generation);
+}
+
 struct UploadTelemetry final {
     std::size_t count = 0u;
 };
@@ -263,7 +431,7 @@ void bindsOnlyResolvedRuntimeState()
     const auto firstPageTableSnapshot = uploader.pageTableSnapshot();
     assert(firstPageTableSnapshot.valid() && firstPageTableSnapshot.generation == 1u);
     auto terrainDescriptorArena =
-        nullDevice->createDescriptorArena({"TerrainAssetDescriptorArena", 1u, 4u});
+        nullDevice->createDescriptorArena({"TerrainAssetDescriptorArena", 1u, 4u}).takeValue();
     assert(terrainDescriptorArena);
     arp::rhi::DescriptorLayoutDesc terrainPageLayout;
     terrainPageLayout.name = "TerrainAssetPbrPages";
@@ -287,8 +455,9 @@ void bindsOnlyResolvedRuntimeState()
     terrainPageLayout.bindings[1].textureViewDimensionConstrained = true;
     terrainPageLayout.bindings[1].textureViewDimension =
         arp::rhi::TextureViewDimension::Texture2DArray;
-    auto terrainPageSet = terrainDescriptorArena->allocateDescriptorSet(
-        {"TerrainAssetPbrPageSet", terrainPageLayout});
+    auto terrainPageSet =
+        terrainDescriptorArena->allocateDescriptorSet({"TerrainAssetPbrPageSet", terrainPageLayout})
+            .takeValue();
     assert(terrainPageSet);
     const auto firstDescriptorWrite = arp::renderer::writeTerrainPbrPageDescriptors(
         *terrainPageSet, uploader, firstPageTableSnapshot);
@@ -423,15 +592,6 @@ void bindsOnlyResolvedRuntimeState()
     assert(!arp::renderer::lowerTerrainVegetationInstancesForCull(
         nonRepresentableVegetation, cullVegetationInstances, gpuVegetationDiagnostics));
     assert(gpuVegetationDiagnostics.find("cannot be represented") != arp::core::pmr::String::npos);
-    arp::renderer::TerrainVegetationRhiRuntime vegetationGpuRuntime;
-    const auto vegetationGpuActivated =
-        vegetationGpuRuntime.activate(*nullDevice, *activeVegetationPage, 7u);
-    assert(vegetationGpuActivated.success && !vegetationGpuActivated.unchanged);
-    const auto* uploadedVegetationPage = vegetationGpuRuntime.page({0, 0});
-    assert(uploadedVegetationPage != nullptr && !uploadedVegetationPage->prototypes.empty());
-    assert(uploadedVegetationPage->prototypes.front().instanceBuffer != nullptr);
-    assert(vegetationGpuRuntime.deactivate({0, 0}, 7u));
-    assert(vegetationGpuRuntime.reapCompleted(8u) == 1u);
     const auto unchanged = vegetationRuntime.activate(
         *terrainResource.get(), *catalog.get(), {0, 0}, 7u, uploadVegetationPage, &uploadTelemetry);
     assert(unchanged.success && unchanged.unchanged && uploadTelemetry.count == 1u);
@@ -442,7 +602,7 @@ void bindsOnlyResolvedRuntimeState()
 
     arp::scene3d::TerrainComponent component;
     component.set_resource_id(text(kTerrainId));
-    arp::renderer::RuntimeScene runtimeScene;
+    arp::scene::SceneResourceBindings runtimeScene;
     auto material = runtimeScene.addMaterial("terrain/pbr");
     arp::renderer::TerrainSceneBinding::Desc desc;
     desc.runtime.worldHalfExtent = 1.0f;
@@ -507,7 +667,7 @@ void preparesStandardSceneLifecycle()
     assert(resources.declareResource(kMaterialId, "MaterialResource").success);
     assert(resource::loadTerrainAssetResource(resources, reference(), path / "terrain.asset.yaml")
             .success);
-    renderer::RuntimeScene runtime;
+    scene::SceneResourceBindings runtime;
     auto material = runtime.addMaterial("terrain/standard");
     scene::Scene scene(text("terrain-standard"));
     auto& object = scene.createObject(text("Terrain"));
@@ -551,6 +711,34 @@ void preparesStandardSceneLifecycle()
         preparation.synchronizeWithGate(scene, resources, runtime, desc, gate, &probe);
     assert(core::defaultCpuAllocator().stats().allocationCount == probe.allocations);
     assert(first.success && first.bound == 1u);
+    const auto beforeForeignHandle = component.desc().terrain;
+    const auto beforeForeignGateCalls = probe.calls;
+    unsigned foreignRejected = 0u;
+    std::thread foreign([&] {
+        const auto rejects = [&](auto operation) {
+            try {
+                operation();
+            } catch (const std::runtime_error& error) {
+                assert(std::string_view(error.what()) == "SCENE-RESOURCE-BINDINGS-WRONG-THREAD");
+                ++foreignRejected;
+            }
+        };
+        rejects([&] {
+            (void)preparation.synchronizeWithGate(scene, resources, runtime, desc, gate, &probe);
+        });
+        rejects([&] {
+            preparation.clear(scene, runtime);
+        });
+        rejects([&] {
+            (void)renderer::TerrainSceneBinding().bind(component, resources, runtime, desc.binding);
+        });
+        rejects([&] {
+            renderer::TerrainSceneBinding().clear(component, runtime);
+        });
+    });
+    foreign.join();
+    assert(foreignRejected == 4u && probe.calls == beforeForeignGateCalls);
+    assert(preparation.terrainCount() == 1u && component.desc().terrain == beforeForeignHandle);
     assert(component.desc().terrain.id == 1u); // Rejected candidate did not consume a handle.
     const auto surface = preparation.worldSurface(component.id());
     assert(surface && surface->bounds().minX == 110.0f);
@@ -625,6 +813,7 @@ void preparesStandardSceneLifecycle()
 int main()
 {
     validatesDdgiBakedTerrainHierarchy();
+    preservesRhiUploadFailures();
     bindsOnlyResolvedRuntimeState();
     preparesStandardSceneLifecycle();
     return 0;

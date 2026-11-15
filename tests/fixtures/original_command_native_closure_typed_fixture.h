@@ -1,4 +1,5 @@
 #include "original_typed_usage_projection_fixture.h"
+#include "rhi/frontend/resource/resource_loss_validation.h"
 #pragma once
 #include "cpu_quota_factory_fixture.h"
 #include "original_descriptor_native_identity_fixture.h"
@@ -267,19 +268,24 @@ public:
         assert(!Closure::prepareOriginalTypedLossBound(
                    state.transaction, state.stream.program, device, budget, unissued, id)
             && core::StringView(id) == "RHI-ORIGINAL-DEVICE-LOSS-OBSERVATION-UNISSUED");
-        assert(!device.observeOriginalDeviceNativeLoss(id)
-            && core::StringView(id) == "RHI-ORIGINAL-DEVICE-LOSS-UNPREPARED");
+        const auto missing = device.observeOriginalDeviceNativeLoss();
+        assert(!missing
+            && missing.status().diagnosticIdView() == "RHI-ORIGINAL-DEVICE-LOSS-UNPREPARED");
         auto bound = create();
         assert(bound);
         auto domain = core::makeShared<core::CpuMemoryQuota>(budget.maxCpuMetadataBytes);
         auto subscription = core::makeShared<core::CpuMemoryQuota>(budget.maxCpuMetadataBytes);
         auto registryQuota = core::makeShared<core::CpuMemoryQuota>(budget.maxCpuMetadataBytes);
-        assert(!bound->prepareOriginalDeviceLifetime(
-            {1u, true, 1u, 2u, budget.maxCpuMetadataBytes}, domain));
-        assert(!bound->prepareOriginalDeviceNativeLoss(
-            {{1u, true, 1u, 1u, budget.maxCpuMetadataBytes}, 1u}, subscription));
-        auto loss = bound->observeOriginalDeviceNativeLoss(id);
-        assert(loss && !id);
+        assert(bound
+                ->prepareOriginalDeviceLifetime(
+                    {1u, true, 1u, 2u, budget.maxCpuMetadataBytes}, domain)
+                .ok());
+        assert(bound
+                ->prepareOriginalDeviceNativeLoss(
+                    {{1u, true, 1u, 1u, budget.maxCpuMetadataBytes}, 1u}, subscription)
+                .ok());
+        auto loss = bound->observeOriginalDeviceNativeLoss();
+        assert(loss);
         OriginalTypedUsageProjectionFixture::verifyUnavailable(state, *bound, "foreign-device");
         rhi::OriginalResourceRegistrationBudget registry;
         registry.contractVersion = 5u;
@@ -294,33 +300,43 @@ public:
             + Registration::ownerCount(Kind::DescriptorArena, 5u)
             + Registration::ownerCount(Kind::Descriptor, 5u);
         registry.maxCpuMetadataBytes = budget.maxCpuMetadataBytes;
-        assert(!bound->prepareOriginalResourceRegistration(registry, registryQuota));
+        assert(bound->prepareOriginalResourceRegistration(registry, registryQuota).ok());
         OriginalDescriptorBufferBindingFixture::verifyNoHotQueries([&] {
             assert(!CpuQuotaFactoryFixture::verifyHotNoAllocation(
                 std::array{
                     domain, subscription, registryQuota, state.recordingQuota, state.stream.quota},
                 [&]() noexcept -> const char* {
-                    assert(!Closure::prepareOriginalTypedLossBound(
-                               state.transaction, state.stream.program, device, budget, *loss, id)
+                    assert(!Closure::prepareOriginalTypedLossBound(state.transaction,
+                               state.stream.program,
+                               device,
+                               budget,
+                               loss.value(),
+                               id)
                         && core::StringView(id) == "RHI-ORIGINAL-DEVICE-LOSS-OBSERVATION-FOREIGN");
                     // Authentic observation on its own original device still lacks
                     // approved typed registration joins; reject before root/allocation.
-                    assert(!Closure::prepareOriginalTypedLossBound(
-                               state.transaction, state.stream.program, *bound, budget, *loss, id)
+                    assert(!Closure::prepareOriginalTypedLossBound(state.transaction,
+                               state.stream.program,
+                               *bound,
+                               budget,
+                               loss.value(),
+                               id)
                         && core::StringView(id)
                             == "RHI-ORIGINAL-NATIVE-CLOSURE-TYPED-LOSS-WEBGPU-JOIN-MISSING");
-                    assert(!bound->createOriginalPipelineLayout(layout)
-                        && bound->lastOriginalResourceRegistrationDiagnostic()
+                    auto layoutFailure = bound->createOriginalPipelineLayout(layout);
+                    assert(!layoutFailure
+                        && layoutFailure.status().diagnosticIdView()
                             == "RHI-ORIGINAL-PIPELINE-NATIVE-LOSS-JOIN-MISSING");
                     rhi::DescriptorArenaDesc arena;
                     arena.maxSets = arena.maxDescriptors = 1u;
-                    assert(!bound->createOriginalDescriptorArena(arena)
-                        && bound->lastOriginalResourceRegistrationDiagnostic()
+                    auto arenaFailure = bound->createOriginalDescriptorArena(arena);
+                    assert(!arenaFailure
+                        && arenaFailure.status().diagnosticIdView()
                             == "RHI-ORIGINAL-DESCRIPTOR-NATIVE-LOSS-JOIN-MISSING");
                     return nullptr;
                 }));
         });
-        loss.reset();
+        static_cast<void>(std::move(loss).takeValue());
         bound.reset();
         assert(!domain->liveBytes() && !subscription->liveBytes() && !registryQuota->liveBytes());
         std::puts(

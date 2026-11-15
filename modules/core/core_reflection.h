@@ -3,4 +3,4 @@
 // including a native header alone never exposes its declarations to scripts.
 
 #include "core/math/math.h"
-#include "scriptvm/bindings/script_types.h"
+#include "script/bindings/script_types.h"

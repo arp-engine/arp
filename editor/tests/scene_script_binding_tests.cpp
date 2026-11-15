@@ -58,7 +58,7 @@ void contracts(Fixture& files)
         check(entry.module->liveInstances() == 0);
     auto* module = catalog->modules().find({primaryId, "Mover", 1});
     check(module != nullptr);
-    scriptvm::Value result;
+    script::Value result;
     check(module->session().call("read_name", {}, result), module->diagnostic());
     check(result.cast<core::pmr::String>() == "InitializerExecuted"
         && document.scene().name() == "InitializerExecuted");

@@ -1,8 +1,11 @@
 #include "core/ownership/lifetime_epoch.h"
 #include "core/ownership/monotonic_id_sequence.h"
 #include "rhi/backends/null/null_backend.h"
+#include "rhi/backends/null/null_backend_internal.h"
 #include "rhi/backends/webgpu/webgpu_backend_objects.h"
 #include "tests/fixtures/descriptor_liveness_contract.h"
+#include "tests/fixtures/pool_reuse_result_fixture.h"
+#include "tests/fixtures/pool_reuse_state_fixture.h"
 #include "tests/fixtures/resource_identity_contract.h"
 
 #include <algorithm>
@@ -59,9 +62,12 @@ void verifyWebGpuFailedWriteTransaction(
     layout.name = "WriteFailure";
     layout.bindings.push_back({0u, DescriptorType::SampledTexture, ShaderStage::Fragment});
     layout.bindings.push_back({1u, DescriptorType::SampledTexture, ShaderStage::Fragment});
-    auto set = arena->allocateDescriptorSet({"WriteFailure", layout});
-    auto table = arena->allocateDescriptorTable(
-        {"WriteFailureTable", DescriptorType::SampledTexture, ShaderStage::Fragment, 2u});
+    auto set = arena->allocateDescriptorSet({"WriteFailure", layout}).takeValue();
+    auto table =
+        arena
+            ->allocateDescriptorTable(
+                {"WriteFailureTable", DescriptorType::SampledTexture, ShaderStage::Fragment, 2u})
+            .takeValue();
     assert(set && table);
     assert(
         set->write({0u, DescriptorType::SampledTexture, view, DescriptorResourceKind::TextureView})
@@ -178,11 +184,42 @@ void verifyWebGpuMetadataIdentity(bool liveness)
     foreignRegistry->registerTexture(*foreign);
     TextureViewDesc viewDesc;
     viewDesc.usage = TextureUsage::Sampled;
+    const auto beforeViewRejections = arp::core::defaultCpuAllocator().stats().allocationCount;
+    auto invalidViewDesc = viewDesc;
+    invalidViewDesc.baseMipLevel = desc.mipLevelCount;
+    const auto invalidViewId = allocateGpuResourceId();
+    const auto invalidView = createWebGpuRhiTextureView(
+        invalidViewId, local->id(), *local, invalidViewDesc, {}, localRegistry);
+    assert(!invalidView
+        && invalidView.status().diagnosticIdView()
+            == "WebGPU RHI texture view is incompatible with its parent texture");
+    invalidViewDesc = viewDesc;
+    invalidViewDesc.usage = TextureUsage::Storage;
+    const auto invalidUsage = createWebGpuRhiTextureView(
+        allocateGpuResourceId(), local->id(), *local, invalidViewDesc, {}, localRegistry);
+    assert(!invalidUsage
+        && invalidUsage.status().diagnosticIdView() == invalidView.status().diagnosticIdView());
+    const auto disabledPayload = createWebGpuRhiTextureView(
+        allocateGpuResourceId(), local->id(), *local, viewDesc, {false, true}, localRegistry);
+    const auto missingPayload = createWebGpuRhiTextureView(
+        allocateGpuResourceId(), local->id(), *local, viewDesc, {true, true}, localRegistry);
+    assert(!disabledPayload
+        && disabledPayload.status().diagnosticIdView() == "RHI-WEBGPU-TEXTURE-VIEW-NATIVE-CREATE");
+    assert(!missingPayload
+        && missingPayload.status().diagnosticIdView()
+            == disabledPayload.status().diagnosticIdView());
+    assert(!localRegistry->find(invalidViewId)
+        && arp::core::defaultCpuAllocator().stats().allocationCount == beforeViewRejections);
     auto localView = createWebGpuRhiTextureView(
-        allocateGpuResourceId(), local->id(), *local, viewDesc, {}, localRegistry);
+        allocateGpuResourceId(), local->id(), *local, viewDesc, {}, localRegistry)
+                         .takeValue();
     auto foreignView = createWebGpuRhiTextureView(
-        allocateGpuResourceId(), foreign->id(), *foreign, viewDesc, {}, foreignRegistry);
+        allocateGpuResourceId(), foreign->id(), *foreign, viewDesc, {}, foreignRegistry)
+                           .takeValue();
     assert(localView && foreignView);
+    assert(invalidView.status().diagnosticIdView()
+        == "WebGPU RHI texture view is incompatible with its parent texture");
+    assert(disabledPayload.status().diagnosticIdView() == "RHI-WEBGPU-TEXTURE-VIEW-NATIVE-CREATE");
     localRegistry->registerTextureView(*localView);
     foreignRegistry->registerTextureView(*foreignView);
     verifyWebGpuFailedWriteTransaction(localRegistry, localView->id());
@@ -200,7 +237,8 @@ void verifyWebGpuMetadataIdentity(bool liveness)
         assert(arrayParent);
         localRegistry->registerTexture(*arrayParent);
         auto arrayView = createWebGpuRhiTextureView(
-            allocateGpuResourceId(), arrayParent->id(), *arrayParent, viewDesc, {}, localRegistry);
+            allocateGpuResourceId(), arrayParent->id(), *arrayParent, viewDesc, {}, localRegistry)
+                             .takeValue();
         auto arrayArena =
             createWebGpuRhiDescriptorArena({"WebArrayArena", 2u, 4u}, localRegistry, {});
         assert(arrayView && arrayArena);
@@ -211,9 +249,12 @@ void verifyWebGpuMetadataIdentity(bool liveness)
         DescriptorLayoutDesc layout;
         layout.name = "WebLiveness";
         layout.bindings.push_back({0u, DescriptorType::SampledTexture, ShaderStage::Fragment});
-        auto set = arena->allocateDescriptorSet({"WebLiveness", layout});
-        auto table = arena->allocateDescriptorTable(
-            {"WebLivenessTable", DescriptorType::SampledTexture, ShaderStage::Fragment, 1u});
+        auto set = arena->allocateDescriptorSet({"WebLiveness", layout}).takeValue();
+        auto table =
+            arena
+                ->allocateDescriptorTable(
+                    {"WebLivenessTable", DescriptorType::SampledTexture, ShaderStage::Fragment, 1u})
+                .takeValue();
         assert(set && table);
         const DescriptorBindingWrite write{0u,
             DescriptorType::SampledTexture,
@@ -238,7 +279,8 @@ void verifyWebGpuMetadataIdentity(bool liveness)
         assert(!validateDescriptorResources(*table, DescriptorContentRequirement::CompleteLayout)
                 .success);
         auto replacement = createWebGpuRhiTextureView(
-            allocateGpuResourceId(), local->id(), *local, viewDesc, {}, localRegistry);
+            allocateGpuResourceId(), local->id(), *local, viewDesc, {}, localRegistry)
+                               .takeValue();
         assert(replacement);
         localRegistry->registerTextureView(*replacement);
         arp::tests::verifyDescriptorConsumptionObservers(*arena, replacement->id());
@@ -252,7 +294,8 @@ void verifyWebGpuMetadataIdentity(bool liveness)
         assert(parentArena && second);
         localRegistry->registerTexture(*second);
         auto secondView = createWebGpuRhiTextureView(
-            allocateGpuResourceId(), second->id(), *second, viewDesc, {}, localRegistry);
+            allocateGpuResourceId(), second->id(), *second, viewDesc, {}, localRegistry)
+                              .takeValue();
         assert(secondView);
         localRegistry->registerTextureView(*secondView);
         arp::tests::verifyDescriptorParentValidity(*parentArena,
@@ -278,13 +321,15 @@ void verifyWebGpuMetadataIdentity(bool liveness)
         auto storageViewDesc = viewDesc;
         storageViewDesc.usage = TextureUsage::Storage;
         auto storageView = createWebGpuRhiTextureView(
-            allocateGpuResourceId(), storage->id(), *storage, storageViewDesc, {}, localRegistry);
+            allocateGpuResourceId(), storage->id(), *storage, storageViewDesc, {}, localRegistry)
+                               .takeValue();
         auto storageReplacementView = createWebGpuRhiTextureView(allocateGpuResourceId(),
             storageReplacement->id(),
             *storageReplacement,
             storageViewDesc,
             {},
-            localRegistry);
+            localRegistry)
+                                          .takeValue();
         assert(storageView && storageReplacementView);
         localRegistry->registerTextureView(*storageView);
         localRegistry->registerTextureView(*storageReplacementView);
@@ -337,26 +382,55 @@ int main(int argc, char** argv)
     auto local = arp::rhi::createNullDevice();
     auto foreign = arp::rhi::createNullDevice();
     assert(local && foreign);
+    arp::tests::PoolReuseResultFixture::verify(*local, *foreign);
+    arp::tests::PoolReuseStateFixture::verify(
+        *local,
+        [](GpuBuffer& buffer,
+            ResourceState before,
+            ResourceState after,
+            arp::core::MutationJournal* journal) {
+            return dynamic_cast<arp::rhi::null_backend::StatefulResource&>(buffer).transitionState(
+                before, after, journal);
+        },
+        [](GpuTexture& texture,
+            const TextureSubresourceRange& range,
+            ResourceState before,
+            ResourceState after,
+            arp::core::MutationJournal* journal) {
+            return dynamic_cast<arp::rhi::null_backend::StatefulTextureResource&>(texture)
+                .transitionSubresourceState(range, before, after, journal);
+        });
+    arp::tests::PoolReuseStateFixture::verifyDepthStencil(*local,
+        [](GpuTexture& texture,
+            const TextureSubresourceRange& range,
+            ResourceState before,
+            ResourceState after,
+            arp::core::MutationJournal* journal) {
+            return dynamic_cast<arp::rhi::null_backend::StatefulTextureResource&>(texture)
+                .transitionSubresourceState(range, before, after, journal);
+        });
     arp::tests::verifyForeignDescriptorResources(*local, *foreign);
     if (liveness)
         arp::tests::verifyDescriptorWrapperLiveness(*local);
     std::puts("ResourceIdentity/1 Null foreign set/table: PASS");
     const auto baseline = local->memoryStats();
-    auto heap = local->createMemoryHeap(256u, 16u, MemoryUsage::GpuOnly);
+    auto heapCreation = local->createMemoryHeap(256u, 16u, MemoryUsage::GpuOnly);
+    auto heap = heapCreation ? std::move(heapCreation).takeValue() : nullptr;
     assert(heap && heap->id().isValid());
     const auto heapId = heap->id();
     assert(local->memoryStats().allocatedBytes == baseline.allocatedBytes + 256u);
     heap.reset();
     assert(local->memoryStats().allocatedBytes == baseline.allocatedBytes);
     assert(local->memoryStats().liveResourceCount == baseline.liveResourceCount);
-    auto nextHeap = local->createMemoryHeap(256u, 16u, MemoryUsage::GpuOnly);
+    auto nextHeapCreation = local->createMemoryHeap(256u, 16u, MemoryUsage::GpuOnly);
+    auto nextHeap = nextHeapCreation ? std::move(nextHeapCreation).takeValue() : nullptr;
     assert(nextHeap && nextHeap->id() != heapId);
     const auto nextHeapId = nextHeap->id();
     nextHeap.reset();
     SwapchainDesc swapDesc;
     swapDesc.extent = {8u, 8u};
     swapDesc.format = TextureFormat::Rgba8Unorm;
-    auto swapchain = local->createSwapchain(swapDesc);
+    auto swapchain = local->createSwapchain(swapDesc).takeValue();
     assert(swapchain);
     std::array<GpuResourceId, 8u> acquiredIds{};
     for (auto& id : acquiredIds) {
@@ -373,11 +447,13 @@ int main(int argc, char** argv)
             assert(acquiredIds[i] != acquiredIds[j]);
     swapchain.reset();
     auto recreated = arp::rhi::createNullDevice();
-    auto recreatedBuffer = recreated->createBuffer({"Recreated",
-        256u,
-        ResourceUsage::UniformBuffer,
-        MemoryUsage::CpuToGpu,
-        ResourceState::ShaderRead});
+    auto recreatedBuffer = recreated
+                               ->createBuffer({"Recreated",
+                                   256u,
+                                   ResourceUsage::UniformBuffer,
+                                   MemoryUsage::CpuToGpu,
+                                   ResourceState::ShaderRead})
+                               .takeValue();
     assert(recreatedBuffer && recreatedBuffer->id() != heapId);
     for (auto id : acquiredIds)
         assert(recreatedBuffer->id() != id);
@@ -390,8 +466,8 @@ int main(int argc, char** argv)
     desc.memoryBudgetBytes = 1024u * 1024u;
     desc.uploadStagingPageSizeBytes = 4096u;
     desc.uploadStagingMaxPageCount = 1u;
-    auto metalLocal = arp::rhi_metal::createMetalRhiDevice(desc);
-    auto metalForeign = arp::rhi_metal::createMetalRhiDevice(desc);
+    auto metalLocal = arp::rhi_metal::createMetalRhiDevice(desc).takeValue();
+    auto metalForeign = arp::rhi_metal::createMetalRhiDevice(desc).takeValue();
     assert(metalLocal && metalForeign);
     arp::tests::verifyForeignDescriptorResources(*metalLocal, *metalForeign);
     if (liveness)

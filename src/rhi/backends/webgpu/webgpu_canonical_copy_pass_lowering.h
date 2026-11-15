@@ -1,7 +1,7 @@
 #pragma once
 
 #include "rhi/backends/webgpu/webgpu_canonical_callback_custody.h"
-#include "rhi/frontend/command_transfer_validation.h"
+#include "rhi/frontend/command/command_transfer_validation.h"
 #include "rhi/semantics/command_lowering.h"
 
 namespace arp::test {

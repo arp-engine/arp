@@ -780,12 +780,19 @@ static std::shared_ptr<MetalRhiNativePipelinePayload> createMetalRhiNativeRender
         return payload;
     }
     payload->vertexStreams = vertexStreams;
+    payload->vertexInputStreams.reserve(desc.vertexBuffers.size());
     for (const auto& stream : desc.vertexBuffers) {
         if (stream.slot >= vertexStreams.capacity
             || vertexStreams.slots[stream.slot] >= vertexStreams.capacity) {
             payload->diagnostics = "RHI-METAL-VERTEX-DESCRIPTOR-STREAM-DOMAIN";
             return payload;
         }
+        rhi::VertexInputStreamInspection shape{};
+        if (const auto* id = rhi::VertexInputValidation::inspectStream(stream, shape)) {
+            payload->diagnostics = id;
+            return payload;
+        }
+        payload->vertexInputStreams.push_back(shape);
         for (const auto& attribute : stream.attributes)
             if (attribute.shaderLocation >= MetalRhiVertexInputFacts::attributeCapacity
                 || !MetalRhiVertexInputFacts::nativeFormat(attribute.format)) {

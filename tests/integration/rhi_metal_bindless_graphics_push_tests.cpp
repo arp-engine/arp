@@ -119,7 +119,7 @@ int main(int argc, char** argv)
         for (const bool fault : {false, true}) {
             auto desc = test::MetalPublicGraphicsFixture::deviceDesc();
             desc.memoryBudgetBytes = 64u * 1024u * 1024u;
-            auto device = rhi_metal::createMetalRhiDevice(desc);
+            auto device = rhi_metal::createMetalRhiDevice(desc).takeValue();
             assert(device && device->backend() == rhi::Backend::Metal);
             auto data = Data::block(fault);
             test::MetalOriginalBindlessGraphicsContentFixture observer;

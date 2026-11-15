@@ -3,7 +3,7 @@
 #include "cpu_quota_factory_fixture.h"
 #include "original_descriptor_buffer_binding_fixture.h"
 #include "original_general_finite_consumption_fixture.h"
-#include "rhi/frontend/command_stream_program.h"
+#include "rhi/frontend/command/command_stream_program.h"
 
 #include <cassert>
 #include <cstdio>

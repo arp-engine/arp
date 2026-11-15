@@ -2,6 +2,7 @@
 # cloud-specific executor or a renderer-owned native query implementation.
 add_executable(arp_query_pass_timing_tests tests/contract/query_pass_timing_tests.cpp)
 target_link_libraries(arp_query_pass_timing_tests PRIVATE arp_rhi arp_rhi_semantics)
+target_link_libraries(arp_query_pass_timing_tests PRIVATE arp_rhi_null)
 target_include_directories(arp_query_pass_timing_tests PRIVATE .)
 target_compile_options(arp_query_pass_timing_tests PRIVATE -UNDEBUG)
 arp_add_mingw_static_runtime(arp_query_pass_timing_tests)
@@ -11,6 +12,7 @@ set_tests_properties(arp_query_pass_timing_null_smoke PROPERTIES LABELS "rhi;nul
 
 add_executable(arp_query_native_loss_tests tests/contract/query_native_loss_tests.cpp)
 target_link_libraries(arp_query_native_loss_tests PRIVATE arp_rhi arp_rhi_semantics)
+target_link_libraries(arp_query_native_loss_tests PRIVATE arp_rhi_null)
 target_include_directories(arp_query_native_loss_tests PRIVATE .)
 target_compile_options(arp_query_native_loss_tests PRIVATE -UNDEBUG)
 arp_add_mingw_static_runtime(arp_query_native_loss_tests)

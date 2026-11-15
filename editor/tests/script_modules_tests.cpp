@@ -109,7 +109,7 @@ void contract(Fixture& f)
         check(entry.module->liveInstances() == 0 && entry.imports.size() == 1);
         check(!entry.imports[0].exportContractHash.empty()
             && !entry.imports[0].reflectionRegistryHash.empty());
-        scriptvm::Value probe;
+        script::Value probe;
         check(entry.module->session().call("read_probes", {}, probe));
         check(probe.cast<int>() == 0);
     }

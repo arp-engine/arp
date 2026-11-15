@@ -4,7 +4,7 @@
 #include "core/text/utf8.h"
 #include "rhi/backends/webgpu/webgpu_native_error_scope_batch.h"
 #include "rhi/backends/webgpu/webgpu_native_string_view.h"
-#include "rhi/frontend/query_creation.h"
+#include "rhi/frontend/query/query_creation.h"
 #if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
 #include <emscripten/emscripten.h>
 #endif

@@ -3,36 +3,29 @@
 namespace arp::rhi_metal {
 MetalDispatchValidationSession::~MetalDispatchValidationSession() = default;
 
-std::shared_ptr<rhi::OriginalComputeDispatchValidation> MetalDispatchValidationSession::prepareL2(
-    rhi::GpuDevice&,
-    const rhi::ComputeDispatchValidationRequest&,
-    const Budget&,
-    Quotas,
-    const char*& diagnostic)
+rhi::Result<std::shared_ptr<rhi::OriginalComputeDispatchValidation>>
+MetalDispatchValidationSession::prepareL2(
+    rhi::GpuDevice&, const rhi::ComputeDispatchValidationRequest&, const Budget&, Quotas)
 {
-    diagnostic = "RHI-DISPATCH-SESSION-NATIVE-UNAVAILABLE";
-    return {};
+    return rhi::Result<std::shared_ptr<rhi::OriginalComputeDispatchValidation>>::failure(
+        "RHI-DISPATCH-SESSION-NATIVE-UNAVAILABLE");
 }
 
-std::shared_ptr<const rhi::ComputeDispatchValidationDomain>
+rhi::Result<std::shared_ptr<const rhi::ComputeDispatchValidationDomain>>
 MetalDispatchValidationSession::issueDomain(rhi::GpuDevice&,
     const rhi::ComputeDispatchValidationDomainBudget&,
-    std::shared_ptr<core::CpuMemoryQuota>,
-    const char*& diagnostic) const
+    std::shared_ptr<core::CpuMemoryQuota>) const
 {
-    diagnostic = "RHI-DISPATCH-SESSION-NATIVE-UNAVAILABLE";
-    return {};
+    return rhi::Result<std::shared_ptr<const rhi::ComputeDispatchValidationDomain>>::failure(
+        "RHI-DISPATCH-SESSION-NATIVE-UNAVAILABLE");
 }
 
-std::shared_ptr<MetalDispatchValidationSession> MetalDispatchValidationSession::prepare(
-    rhi::GpuDevice&,
-    const rhi::ComputeDispatchValidationRequest&,
-    const Budget&,
-    Quotas,
-    const char*& diagnostic)
+rhi::Result<std::shared_ptr<MetalDispatchValidationSession>>
+MetalDispatchValidationSession::prepare(
+    rhi::GpuDevice&, const rhi::ComputeDispatchValidationRequest&, const Budget&, Quotas)
 {
-    diagnostic = "RHI-DISPATCH-SESSION-NATIVE-UNAVAILABLE";
-    return {};
+    return rhi::Result<std::shared_ptr<MetalDispatchValidationSession>>::failure(
+        "RHI-DISPATCH-SESSION-NATIVE-UNAVAILABLE");
 }
 
 const char* MetalDispatchValidationSession::advance()

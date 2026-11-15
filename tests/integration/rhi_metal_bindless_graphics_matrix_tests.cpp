@@ -415,7 +415,9 @@ int main(int argc, char** argv)
         desc.uploadStagingPageSizeBytes =
             test::OrdinaryMaterialReferenceFixture<MatrixBuffers::Data>::uploadStagingBytes;
         desc.uploadStagingMaxPageCount = 1u;
-        auto device = rhi_metal::createMetalRhiDevice(desc);
+        desc.uploadStagingMetadata =
+            test::OrdinaryMaterialReferenceFixture<MatrixBuffers::Data>::uploadStagingMetadata;
+        auto device = rhi_metal::createMetalRhiDevice(desc).takeValue();
         assert(device);
         test::OrdinaryMaterialReferenceFixture<MatrixBuffers::Data>::execute(*device,
             ARP_BINDLESS_DIRECT_REFERENCE_PREFIX,
@@ -437,7 +439,7 @@ int main(int argc, char** argv)
 #ifdef ARP_BINDLESS_SAMPLED_MATERIAL_FIXTURE
         desc.enableBindlessGraphicsImages = true;
 #endif
-        auto device = rhi_metal::createMetalRhiDevice(desc);
+        auto device = rhi_metal::createMetalRhiDevice(desc).takeValue();
         assert(device && device->backend() == rhi::Backend::Metal);
         test::MetalOriginalBindlessGraphicsContentFixture observer;
         observer.execute = true;

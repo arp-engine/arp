@@ -87,6 +87,8 @@ bool VulkanRhiTimelineSemaphorePayload::belongsTo(const VulkanRhiRuntime& runtim
 
 VkResult VulkanRhiTimelineSemaphorePayload::hostSignal(std::uint64_t value) const
 {
+    if (runtime_->deviceLost())
+        return VK_ERROR_DEVICE_LOST;
     if (!semaphore_ || !signal_)
         return VK_ERROR_INITIALIZATION_FAILED;
     VkSemaphoreSignalInfo info{VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO};
@@ -100,6 +102,8 @@ VkResult VulkanRhiTimelineSemaphorePayload::hostSignal(std::uint64_t value) cons
 VkResult VulkanRhiTimelineSemaphorePayload::hostWait(
     std::uint64_t value, std::uint64_t timeoutNs) const
 {
+    if (runtime_->deviceLost())
+        return VK_ERROR_DEVICE_LOST;
     if (!semaphore_ || !wait_)
         return VK_ERROR_INITIALIZATION_FAILED;
     VkSemaphoreWaitInfo info{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
@@ -113,6 +117,8 @@ VkResult VulkanRhiTimelineSemaphorePayload::hostWait(
 
 VkResult VulkanRhiTimelineSemaphorePayload::queryCounter(std::uint64_t& value) const
 {
+    if (runtime_->deviceLost())
+        return VK_ERROR_DEVICE_LOST;
     if (!semaphore_ || !query_)
         return VK_ERROR_INITIALIZATION_FAILED;
     std::uint64_t queried = 0u;

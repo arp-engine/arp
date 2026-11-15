@@ -1,4 +1,5 @@
 #include "rhi/backends/metal/metal_native_format.h"
+#include "rhi/frontend/pipeline/pipeline_lowering_input.h"
 #include "rhi/semantics/native_pipeline_state_lowering.h"
 
 #include <cassert>
@@ -23,8 +24,12 @@ int main()
         layout.attributes.push_back({0u, 0u, VertexFormat::Float32x1});
         desc.vertexBuffers.push_back(layout);
         const auto contract = nativeBackendCapabilityContract(backend);
-        assert(lowerRenderPipelineState(contract, desc).success);
+        assert(
+            lowerRenderPipelineState(contract, ::arp::rhi::buildRenderPipelineLoweringInput(desc))
+                .success);
         desc.vertexBuffers[0].strideBytes = 0u;
-        assert(!lowerRenderPipelineState(contract, desc).success);
+        assert(
+            !lowerRenderPipelineState(contract, ::arp::rhi::buildRenderPipelineLoweringInput(desc))
+                .success);
     }
 }

@@ -1,7 +1,7 @@
 #pragma once
 #include "cpu_quota_factory_fixture.h"
-#include "rhi/frontend/bindless_root_initialized_shader.h"
-#include "rhi/frontend/command_recording.h"
+#include "rhi/frontend/bindless/bindless_root_initialized_shader.h"
+#include "rhi/frontend/command/command_recording.h"
 #include "rhi/gpu_extensions.h"
 
 namespace arp::test {
@@ -109,7 +109,7 @@ public:
                     .writeBuffer(*const_cast<GpuBuffer*>(lease->originalObject()),
                         bytes.data(),
                         bytes.size())
-                    .success);
+                    .ok());
             {
                 using Custody = OriginalBindlessInitializedShaderContract;
                 const std::array<std::shared_ptr<const OriginalInitializedGeometrySource>, 1u>

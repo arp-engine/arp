@@ -1,9 +1,11 @@
 #pragma once
+
 #include "canonical_initialized_buffer_staging_contract_fixture.h"
 #include "cpu_quota_factory_fixture.h"
 #include "original_command_buffer_upload_inputs_fixture.h"
 #include "original_descriptor_buffer_binding_fixture.h"
 #include "rhi/backends/webgpu/webgpu_upload_preparation.h"
+#include "rhi/frontend/resource/resource_loss_validation.h"
 #include "webgpu_async_wait_fixture.h"
 #include "webgpu_canonical_upload_cold_fixture.h"
 #include "webgpu_canonical_upload_joins_fixture.h"
@@ -33,25 +35,30 @@ class WebGpuCanonicalBufferUploadSourceFixture final {
             assert(device);
             for (std::size_t i = 0u; i < quotas.size(); ++i)
                 quotas[i] = core::makeShared<core::CpuMemoryQuota>(metadataBytes);
-            assert(!device->prepareOriginalDeviceLifetime(
-                {1u, true, 1u, 2u, metadataBytes}, quotas[5]));
-            assert(!device->prepareOriginalDeviceNativeLoss(
-                {{1u, true, 1u, 1u, metadataBytes}, 1u}, quotas[7]));
-            const char* diagnostic = nullptr;
-            auto observed = device->observeOriginalDeviceNativeLoss(diagnostic);
-            assert(observed && !diagnostic);
-            loss.emplace(*observed);
-            assert(!device->prepareOriginalResourceRegistration(
-                {1u,
-                    true,
-                    buffers,
-                    0u,
-                    0u,
-                    rhi::OriginalResourceRegistrationContract::fixedOwnerCount
-                        + (buffers)*rhi::OriginalResourceRegistrationContract::
-                            perResourceOwnerCount,
-                    metadataBytes},
-                quotas[6]));
+            assert(
+                device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, metadataBytes}, quotas[5])
+                    .ok());
+            assert(device
+                    ->prepareOriginalDeviceNativeLoss(
+                        {{1u, true, 1u, 1u, metadataBytes}, 1u}, quotas[7])
+                    .ok());
+
+            auto observed = device->observeOriginalDeviceNativeLoss();
+            assert(observed);
+            loss.emplace(observed.value());
+            assert(device
+                    ->prepareOriginalResourceRegistration(
+                        {1u,
+                            true,
+                            buffers,
+                            0u,
+                            0u,
+                            rhi::OriginalResourceRegistrationContract::fixedOwnerCount
+                                + (buffers)*rhi::OriginalResourceRegistrationContract::
+                                    perResourceOwnerCount,
+                            metadataBytes},
+                        quotas[6])
+                    .ok());
             for (std::size_t i = 0u; i < data.size(); ++i)
                 data[i] = static_cast<std::uint8_t>(i + 1u);
             if (profile == 1u || profile == 2u) {
@@ -86,7 +93,7 @@ class WebGpuCanonicalBufferUploadSourceFixture final {
             desc.initialState =
                 rhi::OriginalCommandInitializedBufferStagingContract::expectedState(selected);
             core::CpuMemoryQuotaScope resource(quotas[2]);
-            candidate = device->createBuffer(desc);
+            candidate = device->createBuffer(desc).takeValue();
             assert(candidate);
         }
 
@@ -442,7 +449,7 @@ public:
                         desc.initialState = rhi::ResourceState::CopyDst;
                         {
                             core::CpuMemoryQuotaScope resource(context.quotas[2]);
-                            destination = context.device->createBuffer(desc);
+                            destination = context.device->createBuffer(desc).takeValue();
                         }
                         assert(destination);
                         auto lease = rhi::OriginalCommandBufferLease::prepareOriginal(destination,
@@ -831,7 +838,7 @@ private:
             core::UniquePtr<rhi::GpuBuffer> candidate;
             {
                 core::CpuMemoryQuotaScope resource(context.quotas[2]);
-                candidate = context.device->createBuffer(desc);
+                candidate = context.device->createBuffer(desc).takeValue();
             }
             assert(candidate);
             auto lease = rhi::OriginalCommandBufferLease::prepareOriginal(
@@ -930,7 +937,7 @@ private:
         core::UniquePtr<rhi::GpuBuffer> candidate;
         {
             core::CpuMemoryQuotaScope resource(context->quotas[2]);
-            candidate = context->device->createBuffer(desc);
+            candidate = context->device->createBuffer(desc).takeValue();
         }
         assert(candidate);
         auto target = rhi::OriginalCommandBufferLease::prepareOriginal(

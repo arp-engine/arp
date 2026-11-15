@@ -4,7 +4,7 @@
 
 #include "renderer/particles/particle_draw_plan.h"
 #include "renderer/particles/particle_system.h"
-#include "renderer/scene/scene.h"
+#include "renderer/scene/scene_constants.h"
 
 #include <cstdint>
 #include <cstdio>

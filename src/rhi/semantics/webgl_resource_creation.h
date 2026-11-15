@@ -1,9 +1,9 @@
 #pragma once
 
 #include "core/container/array_view.h"
-#include "rhi/frontend/resource_state_validation.h"
-#include "rhi/frontend/transfer_validation.h"
 #include "rhi/semantics/client_texture_upload.h"
+#include "rhi/semantics/resource_state_validation.h"
+#include "rhi/semantics/transfer_validation.h"
 #include "rhi/semantics/webgl_extension_execution.h"
 #include "rhi/semantics/webgl_graphics_request.h"
 

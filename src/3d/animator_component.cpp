@@ -1,8 +1,8 @@
 #include "3d/animator_component.h"
 
 #include "3d/components.h" // Scene3DAnimationExtractPayload (extract contract)
-#include "animation/animator_controller.h"
-#include "animation/skinned_mesh_player.h"
+#include "animation/animator_playback.h"
+#include "animation/animator_playback_asset.h"
 #include "assets/glb_animated_mesh_importer.h"
 #include "resource/prefab_asset_resources.h"
 
@@ -15,21 +15,6 @@ namespace {
 arp::core::pmr::String makeString(const char* value)
 {
     return arp::core::pmr::String(value, &arp::core::defaultCpuMemoryResource());
-}
-
-const arp::core::pmr::String* requestedStateName(
-    const AnimatorComponentDesc& desc, const AnimatorEvaluationRequest& request)
-{
-    if (!request.stateName.empty()) {
-        return &request.stateName;
-    }
-    if (!desc.defaultStateName.empty()) {
-        return &desc.defaultStateName;
-    }
-    if (desc.controller != nullptr && !desc.controller->defaultStateName.empty()) {
-        return &desc.controller->defaultStateName;
-    }
-    return nullptr;
 }
 
 Bounds3D boundsFromMesh(const arp::assets::MeshAsset& mesh)
@@ -70,11 +55,6 @@ Bounds3D boundsFromMesh(const arp::assets::MeshAsset& mesh)
         });
 }
 
-float clampedDeltaSeconds(const float deltaSeconds)
-{
-    return deltaSeconds < 0.0f ? 0.0f : deltaSeconds;
-}
-
 } // namespace
 
 AnimatorEvaluationFrame::AnimatorEvaluationFrame(Bounds3D bounds,
@@ -107,12 +87,8 @@ AnimatorComponent::AnimatorComponent(AnimatorComponentDesc desc,
     arp::core::SharedCallback<arp::resource::ResourceManager*()> resourceManagerProvider)
     : desc_(std::move(desc)), resourceManagerProvider_(std::move(resourceManagerProvider))
 {
-    if (desc_.controller != nullptr) {
-        animator_ = arp::core::makeUnique<animation::AnimatorControllerRuntime>(*desc_.controller);
-    }
-    if (desc_.character != nullptr) {
-        player_ = arp::core::makeUnique<animation::SkinnedMeshPlayer>(*desc_.character);
-    }
+    playback_ =
+        arp::core::makeUnique<animation::AnimatorPlayback>(desc_.character, desc_.controller);
 }
 
 AnimatorComponent::~AnimatorComponent() = default;
@@ -209,14 +185,12 @@ bool AnimatorComponent::bindResource(
 
 void AnimatorComponent::clearBorrowedViews()
 {
-    animator_.reset();
-    player_.reset();
+    playback_.reset();
     desc_.character = nullptr;
     desc_.controller = nullptr;
     desc_.clip = nullptr;
     desc_.materialCount = 0;
     desc_.defaultStateName.clear();
-    currentStateName_.clear();
 }
 
 void AnimatorComponent::clearResourceBinding()
@@ -235,8 +209,7 @@ void AnimatorComponent::installBorrowedViews(const arp::assets::AnimatedMeshAsse
     const animation::AnimatorControllerAsset* controller,
     arp::core::StringView requestedState)
 {
-    arp::core::UniquePtr<animation::AnimatorControllerRuntime> animator;
-    arp::core::UniquePtr<animation::SkinnedMeshPlayer> player;
+    arp::core::UniquePtr<animation::AnimatorPlayback> playback;
     arp::core::pmr::String state(&arp::core::defaultCpuMemoryResource());
     const animation::AnimationClip* clip = nullptr;
     if (mesh && controller) {
@@ -254,12 +227,10 @@ void AnimatorComponent::installBorrowedViews(const arp::assets::AnimatedMeshAsse
             if (found != mesh->clips.end())
                 clip = &*found;
         }
-        animator = arp::core::makeUnique<animation::AnimatorControllerRuntime>(*controller);
-        player = arp::core::makeUnique<animation::SkinnedMeshPlayer>(*mesh);
+        playback = arp::core::makeUnique<animation::AnimatorPlayback>(mesh, controller);
     }
     clearBorrowedViews();
-    animator_ = std::move(animator);
-    player_ = std::move(player);
+    playback_ = std::move(playback);
     desc_.character = mesh;
     desc_.controller = controller;
     desc_.clip = clip;
@@ -411,6 +382,18 @@ void AnimatorComponent::extract(
     sink.accept(ctx, payload);
 }
 
+const char* AnimatorComponent::capturePlaybackAsset(
+    const animation::AnimatorPlaybackAssetDesc& desc,
+    arp::core::SharedPtr<const animation::AnimatorPlaybackAsset>& output)
+{
+    if (!refreshResourceBinding())
+        return "ANIMATOR-PRESENTATION-RESOURCE-NOT-READY";
+    if (!desc_.character || !desc_.controller)
+        return "ANIMATOR-PRESENTATION-INPUT-MISSING";
+    return animation::AnimatorPlaybackAsset::capture(
+        *desc_.character, *desc_.controller, desc, output);
+}
+
 AnimatorEvaluationResult AnimatorComponent::evaluate(const AnimatorEvaluationRequest& request)
 {
     if (!refreshResourceBinding()) {
@@ -421,43 +404,41 @@ AnimatorEvaluationResult AnimatorComponent::evaluate(const AnimatorEvaluationReq
         return AnimatorEvaluationResult::failure(AnimatorEvaluationDiagnosticCode::MissingAsset,
             "AnimatorComponent requires an animated mesh asset.");
     }
-    if (desc_.controller == nullptr || !animator_) {
+    if (desc_.controller == nullptr || !playback_) {
         return AnimatorEvaluationResult::failure(AnimatorEvaluationDiagnosticCode::MissingAnimator,
             "AnimatorComponent requires animator controller data.");
     }
-    if (!player_ || !player_->valid()) {
+    switch (playback_->evaluate(request.stateName, desc_.defaultStateName, request.deltaSeconds)) {
+    case animation::AnimatorPlaybackStatus::MissingAsset:
+        return AnimatorEvaluationResult::failure(AnimatorEvaluationDiagnosticCode::MissingAsset,
+            "AnimatorComponent requires an animated mesh asset.");
+    case animation::AnimatorPlaybackStatus::MissingController:
+        return AnimatorEvaluationResult::failure(AnimatorEvaluationDiagnosticCode::MissingAnimator,
+            "AnimatorComponent requires animator controller data.");
+    case animation::AnimatorPlaybackStatus::InvalidSkinnedMesh:
         return AnimatorEvaluationResult::failure(
             AnimatorEvaluationDiagnosticCode::MissingSkinnedMesh,
             "AnimatorComponent requires valid skinned mesh data.");
-    }
-
-    const auto* stateName = requestedStateName(desc_, request);
-    if (stateName == nullptr || stateName->empty()) {
+    case animation::AnimatorPlaybackStatus::MissingState:
         return AnimatorEvaluationResult::failure(
             AnimatorEvaluationDiagnosticCode::MissingAnimationState,
             "AnimatorComponent requires an explicit animation state.");
-    }
-
-    if (*stateName != currentStateName_) {
-        if (!animator_->playState(*stateName)) {
-            return AnimatorEvaluationResult::failure(
-                AnimatorEvaluationDiagnosticCode::MissingAnimationState,
-                "AnimatorComponent could not find the requested animation state.");
-        }
-        currentStateName_ = *stateName;
-    }
-
-    animator_->advance(clampedDeltaSeconds(request.deltaSeconds));
-    const auto& clipName = animator_->activeClipName();
-    if (clipName.empty()) {
+    case animation::AnimatorPlaybackStatus::UnknownState:
+        return AnimatorEvaluationResult::failure(
+            AnimatorEvaluationDiagnosticCode::MissingAnimationState,
+            "AnimatorComponent could not find the requested animation state.");
+    case animation::AnimatorPlaybackStatus::MissingClip:
         return AnimatorEvaluationResult::failure(
             AnimatorEvaluationDiagnosticCode::MissingActiveClip,
             "AnimatorComponent active animation state has no clip.");
-    }
-
-    if (!player_->update(clipName, animator_->clipTimeSeconds())) {
+    case animation::AnimatorPlaybackStatus::InvalidClock:
+        return AnimatorEvaluationResult::failure(AnimatorEvaluationDiagnosticCode::SkinningFailed,
+            "AnimatorComponent requires a finite animation delta.");
+    case animation::AnimatorPlaybackStatus::SkinningFailed:
         return AnimatorEvaluationResult::failure(AnimatorEvaluationDiagnosticCode::SkinningFailed,
             "AnimatorComponent failed to evaluate skinned mesh pose.");
+    case animation::AnimatorPlaybackStatus::Success:
+        break;
     }
 
     // GPU-skinning-only path (Phase 3): the frame carries animation-state
@@ -468,9 +449,9 @@ AnimatorEvaluationResult AnimatorComponent::evaluate(const AnimatorEvaluationReq
     const auto& bindPoseMesh = desc_.character->mesh;
     return AnimatorEvaluationResult::success(AnimatorEvaluationFrame(boundsFromMesh(bindPoseMesh),
         desc_.materialCount,
-        *stateName,
-        clipName,
-        animator_->clipTimeSeconds(),
+        playback_->stateName(),
+        playback_->clipName(),
+        playback_->clipTimeSeconds(),
         desc_.character->skeleton.jointCount()));
 }
 

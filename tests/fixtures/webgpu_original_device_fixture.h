@@ -70,6 +70,8 @@ public:
         probe.maxComputeInvocationsPerWorkgroup = limits.maxComputeInvocationsPerWorkgroup;
         probe.maxComputeWorkgroupSizeX = limits.maxComputeWorkgroupSizeX;
         probe.maxComputeWorkgroupSizeY = limits.maxComputeWorkgroupSizeY;
+        probe.maxComputeWorkgroupSizeZ = limits.maxComputeWorkgroupSizeZ;
+        probe.maxComputeWorkgroupsPerDimension = limits.maxComputeWorkgroupsPerDimension;
         probe.maxComputeWorkgroupStorageSize = limits.maxComputeWorkgroupStorageSize;
         WebGpuRhiDeviceDesc desc;
         desc.label = label;

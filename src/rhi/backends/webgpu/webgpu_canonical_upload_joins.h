@@ -1,8 +1,8 @@
 #pragma once
 
 #include "rhi/backends/webgpu/webgpu_transfer_retention.h"
-#include "rhi/frontend/command_state.h"
-#include "rhi/frontend/command_transfer_validation.h"
+#include "rhi/frontend/command/command_state.h"
+#include "rhi/frontend/command/command_transfer_validation.h"
 #include "rhi/semantics/command_lowering.h"
 
 namespace arp::rhi {

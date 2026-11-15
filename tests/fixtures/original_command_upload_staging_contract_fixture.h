@@ -1,6 +1,6 @@
 #pragma once
 
-#include "rhi/frontend/command_transfer_validation.h"
+#include "rhi/frontend/command/command_transfer_validation.h"
 #include "rhi/semantics/command_lowering.h"
 
 #include <cassert>

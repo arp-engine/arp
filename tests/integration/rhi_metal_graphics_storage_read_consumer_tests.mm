@@ -113,11 +113,13 @@ void freshness(const char* vs, const char* fs, const char* readVs, const char* r
         assert(p.retentionStorage()->resourceOwnerCount() == owners
             && p.stats()->nativeViewportSetCount == 1u && command->commandCount() == 4u);
     };
-    auto replacement = g.device->createBuffer({"ConsumerIdentityProbe",
-        sizeof(f.initial),
-        ResourceUsage::UniformBuffer | ResourceUsage::StorageBuffer,
-        MemoryUsage::CpuToGpu,
-        ResourceState::ShaderRead});
+    auto replacement = g.device
+                           ->createBuffer({"ConsumerIdentityProbe",
+                               sizeof(f.initial),
+                               ResourceUsage::UniformBuffer | ResourceUsage::StorageBuffer,
+                               MemoryUsage::CpuToGpu,
+                               ResourceState::ShaderRead})
+                           .takeValue();
     assert(replacement);
     const auto source = metalRhiNativePayloadFor(*f.buffer),
                other = metalRhiNativePayloadFor(*replacement);
@@ -201,11 +203,13 @@ void delayed(const char* vs, const char* fs, const char* readVs, const char* rea
         f.producer(*command->payload());
         assert(command->payload()->recordOrdinaryPreparedWriteDependency(f.write, g.diagnostic));
         f.consumer(*command->payload(), root);
-        auto replacement = g.device->createBuffer({"ConsumerCompletionReplacement",
-            sizeof(f.initial),
-            ResourceUsage::UniformBuffer | ResourceUsage::StorageBuffer,
-            MemoryUsage::CpuToGpu,
-            ResourceState::ShaderRead});
+        auto replacement = g.device
+                               ->createBuffer({"ConsumerCompletionReplacement",
+                                   sizeof(f.initial),
+                                   ResourceUsage::UniformBuffer | ResourceUsage::StorageBuffer,
+                                   MemoryUsage::CpuToGpu,
+                                   ResourceState::ShaderRead})
+                               .takeValue();
         assert(replacement);
         auto& source = metalRhiNativePayloadFor(*f.buffer)->resource;
         std::weak_ptr<void> object = source.nativeObject, token = source.allocationReleaseToken;
@@ -227,7 +231,7 @@ void delayed(const char* vs, const char* fs, const char* readVs, const char* rea
             && !token.expired());
         assert(done->outcome() == MetalRhiCompletionState::Outcome::Pending);
         signalMetalRhiNativeSharedEvent(gate, 1u);
-        done->wait();
+        done->wait().requireSuccess();
         assert(done->outcome() == MetalRhiCompletionState::Outcome::Completed);
         assert(observed.expired() && wrapper.expired() && object.expired() && token.expired());
         f.pass.verifyColor({0u, 255u, 0u, 255u});
@@ -339,7 +343,7 @@ void execute(const char* vs, const char* fs, const char* readVs, const char* rea
     auto done = p.preparedCompletionState();
     MetalRhiNativeQueueStats queue;
     assert(command->submit(queue, {}, 0u, g.diagnostic));
-    done->wait();
+    done->wait().requireSuccess();
     assert(done->outcome() == MetalRhiCompletionState::Outcome::Completed);
     f.pass.verifyColor({0u, 255u, 0u, 255u});
     f.words(true);
@@ -353,14 +357,16 @@ void mismatchControl(const char* vs, const char* fs, const char* readVs, const c
 {
     ConsumerFixture f(vs, fs, readVs, readFs);
     auto& g = f.pass.graphics;
-    auto buffer = g.device->createBuffer({"AuthoredUniformMismatch",
-        4u,
-        ResourceUsage::UniformBuffer,
-        MemoryUsage::CpuToGpu,
-        ResourceState::ShaderRead});
+    auto buffer = g.device
+                      ->createBuffer({"AuthoredUniformMismatch",
+                          4u,
+                          ResourceUsage::UniformBuffer,
+                          MemoryUsage::CpuToGpu,
+                          ResourceState::ShaderRead})
+                      .takeValue();
     assert(buffer);
     const std::uint32_t mismatch = 0x12345679u;
-    assert(g.device->writeBuffer(*buffer, &mismatch, sizeof(mismatch)).success);
+    assert(g.device->writeBuffer(*buffer, &mismatch, sizeof(mismatch)).ok());
     buffer->sealWrites();
     assert(f.set
             ->write(
@@ -377,7 +383,7 @@ void mismatchControl(const char* vs, const char* fs, const char* readVs, const c
     auto done = command->preparedCompletionState();
     MetalRhiNativeQueueStats queue;
     assert(command->submit(queue, done, {}, 0u, {}, 0u, d));
-    done->wait();
+    done->wait().requireSuccess();
     f.pass.verifyColor({255u, 0u, 0u, 255u});
     std::puts(
         "Actual selected consumer rejects word0x12345679 with red pixels; equality is full-word, not nonzero PASS");

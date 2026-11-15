@@ -483,7 +483,7 @@ void test_logical_cache_and_alias_placement_budgets_are_separate()
     const auto compiled = graph.compile();
     assert(compiled.aliasPlan().size() == 2u);
     assert(compiled.transientPeakBytes() == 2u * 3u * 2u * 4u);
-    const auto placement = device->queryTexturePlacementRequirements(desc);
+    const auto placement = device->queryTexturePlacementRequirements(desc).takeValue();
     std::uint64_t aligned = 0u;
     assert(core::roundUpUnsigned(placement.sizeBytes, placement.alignmentBytes, aligned));
     assert(compiled.transientPhysicalPeakBytes() == aligned);

@@ -435,6 +435,10 @@ private:
     arp::core::pmr::Vector<UiRuntimeNodeBinding> bindings_;
 };
 
+// UI-owner layout/extraction with owning records. This requires no logical
+// Scene or DocumentComponent and is also used by the authoring component adapter.
+ARP_API DrawPlanResult buildUiDrawPlan(const UiArpuiRuntimeLoadResult& loaded);
+
 ARP_API UiArpuiRuntimeLoadResult instantiateUiDocument(
     UiDocument, const UiControlFactoryRegistry* = nullptr, size_t maxWidgetCount = 0);
 

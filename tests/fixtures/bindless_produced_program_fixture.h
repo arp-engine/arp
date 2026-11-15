@@ -1,6 +1,6 @@
 #pragma once
-#include "rhi/frontend/bindless_graphics_pass_preparation.h"
-#include "rhi/frontend/bindless_produced_program.h"
+#include "rhi/frontend/bindless/bindless_graphics_pass_preparation.h"
+#include "rhi/frontend/bindless/bindless_produced_program.h"
 
 #include <array>
 #include <cassert>
@@ -98,7 +98,7 @@ public:
             assert(Attachments::validateIntent({0u, true}));
             assert(Attachments::validateIntent({2u, true}));
             for (const auto backend :
-                {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGPU, Backend::WebGL}) {
+                {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGL}) {
                 const auto lowering = Attachments::lowering(backend, 1u);
                 assert(lowering.preparationAvailable == (backend == Backend::WebGPU)
                     && lowering.validatorOnly == (backend == Backend::Null)

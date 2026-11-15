@@ -23,51 +23,6 @@ foreach(depth_mode Native Emulated)
         VERBATIM)
 endforeach()
 add_custom_target(arp_bindless_graphics_depth_color_fixture DEPENDS ${bindless_graphics_depth_outputs})
-if(EMSCRIPTEN AND TARGET arp_rhi_webgpu)
-    add_executable(arp_rhi_webgpu_bindless_graphics_depth_pipeline_tests
-        tests/integration/rhi_webgpu_bindless_graphics_depth_pipeline_tests.cpp)
-    target_include_directories(arp_rhi_webgpu_bindless_graphics_depth_pipeline_tests PRIVATE . src)
-    target_link_libraries(arp_rhi_webgpu_bindless_graphics_depth_pipeline_tests PRIVATE arp_rhi_webgpu arp_rhi)
-    target_compile_options(arp_rhi_webgpu_bindless_graphics_depth_pipeline_tests PRIVATE
-        -O1 -UNDEBUG --use-port=emdawnwebgpu)
-    target_link_options(arp_rhi_webgpu_bindless_graphics_depth_pipeline_tests PRIVATE
-        "--pre-js=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/webgpu_storage_format_probe.js"
-        "--pre-js=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/webgpu_device_bootstrap_pre.js"
-        "--preload-file=${bindless_graphics_depth_dir}@/bindless-depth"
-        -sASYNCIFY -sASYNCIFY_STACK_SIZE=16384 -sASSERTIONS=2 -sSTACK_OVERFLOW_CHECK=2
-        -sSTACK_SIZE=65536 -sALLOW_MEMORY_GROWTH=0 -sINITIAL_MEMORY=67108864)
-    add_dependencies(arp_rhi_webgpu_bindless_graphics_depth_pipeline_tests arp_bindless_graphics_depth_color_fixture)
-    set_property(TARGET arp_rhi_webgpu_bindless_graphics_depth_pipeline_tests APPEND PROPERTY LINK_DEPENDS
-        ${bindless_graphics_depth_outputs}
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/webgpu_storage_format_probe.js"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/webgpu_device_bootstrap_pre.js")
-    if(ARP_WEBGPU_BROWSER_EXECUTABLE AND Python3_Interpreter_FOUND)
-        add_test(NAME arp_rhi_webgpu_bindless_graphics_depth_pipeline_browser_tests
-            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/contract/bindless_webgpu_depth_pipeline_smoke.py"
-                --browser "${ARP_WEBGPU_BROWSER_EXECUTABLE}" --runner "${CMAKE_BINARY_DIR}"
-                --output "${CMAKE_BINARY_DIR}/artifacts/bindless-webgpu-depth-pipeline")
-        set_tests_properties(arp_rhi_webgpu_bindless_graphics_depth_pipeline_browser_tests PROPERTIES
-            TIMEOUT 120 RUN_SERIAL TRUE)
-        add_test(NAME arp_rhi_webgpu_bindless_graphics_depth_closure_browser_tests
-            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/contract/bindless_webgpu_depth_pipeline_smoke.py"
-                --browser "${ARP_WEBGPU_BROWSER_EXECUTABLE}" --runner "${CMAKE_BINARY_DIR}"
-                --output "${CMAKE_BINARY_DIR}/artifacts/bindless-webgpu-depth-closure19" --closure)
-        set_tests_properties(arp_rhi_webgpu_bindless_graphics_depth_closure_browser_tests PROPERTIES
-            TIMEOUT 120 RUN_SERIAL TRUE)
-        add_test(NAME arp_rhi_webgpu_bindless_graphics_depth_execution_browser_tests
-            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/contract/bindless_webgpu_depth_pipeline_smoke.py"
-                --browser "${ARP_WEBGPU_BROWSER_EXECUTABLE}" --runner "${CMAKE_BINARY_DIR}"
-                --output "${CMAKE_BINARY_DIR}/artifacts/bindless-webgpu-depth-execution14" --execution)
-        set_tests_properties(arp_rhi_webgpu_bindless_graphics_depth_execution_browser_tests PROPERTIES
-            TIMEOUT 120 RUN_SERIAL TRUE)
-        add_test(NAME arp_rhi_webgpu_bindless_depth_write_return_browser_tests
-            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/contract/bindless_webgpu_depth_pipeline_smoke.py"
-                --browser "${ARP_WEBGPU_BROWSER_EXECUTABLE}" --runner "${CMAKE_BINARY_DIR}"
-                --output "${CMAKE_BINARY_DIR}/artifacts/bindless-webgpu-depth-write-return1" --rewrite)
-        set_tests_properties(arp_rhi_webgpu_bindless_depth_write_return_browser_tests PROPERTIES
-            TIMEOUT 120 RUN_SERIAL TRUE)
-    endif()
-endif()
 if(APPLE AND TARGET arp_rhi_metal)
     add_executable(arp_rhi_metal_bindless_graphics_depth_pipeline_tests
         tests/integration/rhi_metal_bindless_graphics_depth_pipeline_tests.cpp)

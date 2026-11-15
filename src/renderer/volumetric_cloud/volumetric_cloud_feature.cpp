@@ -1,5 +1,6 @@
 #include "renderer/volumetric_cloud/volumetric_cloud_feature.h"
 
+#include "core/diagnostics/diagnostic_error.h"
 #include "renderer/raster_viewport.h"
 #include "renderer/render_graph/original_frame_graph_execution.h"
 #include "renderer/renderer_common.h"
@@ -19,6 +20,7 @@ struct VolumetricCloudFeature::PreparedState {
     // Destruction drains history before dropping its pipelines.
     CloudPreparedResources resources;
     std::shared_ptr<const CloudSceneBinding> sceneBinding;
+    RenderResourceLease sceneResource;
     std::uint64_t contributedGeneration = 0u;
 };
 
@@ -56,7 +58,7 @@ bool sameResources(
         && a.maxDescriptorElements == b.maxDescriptorElements;
 }
 
-template <class Result> void require(const Result& result)
+void require(const rhi::ValidationResult& result)
 {
     if (!result.success)
         throw std::runtime_error(core::toStdString(result.diagnostics));
@@ -98,7 +100,7 @@ CloudResult VolumetricCloudFeature::create(
         return CloudResult::failure("CLOUD-PREPARED-FEATURE-STATE-QUOTA");
     try {
         core::CpuMemoryQuotaScope state(c.stateQuota);
-        const auto capabilities = c.resources.device.capabilities();
+        const auto& capabilities = c.resources.device.capabilities();
         CloudPreparedResourcePlan planned;
         if (const auto result =
                 CloudPreparedResources::validateCreate(c.resources, capabilities, planned);
@@ -128,23 +130,22 @@ CloudResult VolumetricCloudFeature::create(
     }
 }
 
-CloudResult VolumetricCloudFeature::createScene(
-    const std::shared_ptr<const CloudSceneBinding>& binding,
-    const scene3d::Scene3DRenderQueue& queue,
-    const resource::ResourceManager& resources,
+CloudResult VolumetricCloudFeature::createScene(const RenderCloudState& state,
     const CloudPreparedFeatureCreateContext& context,
     core::pmr::String& diagnostic)
 {
     diagnostic.clear();
-    if (!binding)
+    const auto binding = std::dynamic_pointer_cast<const CloudSceneBinding>(state.density.data);
+    if (!CloudSceneBinding::from(state) || !binding->asset())
         return CloudResult::failure("CLOUD-SCENE-BINDING-EMPTY");
-    if (const auto result = binding->validateCurrent(queue, resources); !result.success)
-        return result;
+    if (const auto* id = scene3d::CloudLayerValidator::diagnostic(state.layer))
+        return CloudResult::failure(id);
     if (&context.resources.asset != binding->asset().get())
         return CloudResult::failure("CLOUD-SCENE-FEATURE-ASSET");
     if (const auto result = create(context, diagnostic); !result.success)
         return result;
     prepared_->sceneBinding = binding;
+    prepared_->sceneResource = state.density;
     return {};
 }
 
@@ -161,6 +162,24 @@ const CloudPreparedPipelines* VolumetricCloudFeature::preparedPipelines() const 
 const CloudSceneBinding* VolumetricCloudFeature::preparedSceneBinding() const noexcept
 {
     return prepared_ ? prepared_->sceneBinding.get() : nullptr;
+}
+
+const RenderResourceLease* VolumetricCloudFeature::preparedSceneResource() const noexcept
+{
+    return prepared_ && prepared_->sceneBinding ? &prepared_->sceneResource : nullptr;
+}
+
+bool VolumetricCloudFeature::matchesSceneResource(const RenderCloudState& state) const noexcept
+{
+    const auto* accepted = preparedSceneResource();
+    const auto& incoming = state.density;
+    return accepted && CloudSceneBinding::from(state) && accepted->id.slot == incoming.id.slot
+        && accepted->id.generation == incoming.id.generation
+        && accepted->id.version == incoming.id.version
+        && accepted->storageSlot == incoming.storageSlot
+        && accepted->data.get() == incoming.data.get()
+        && !accepted->data.owner_before(incoming.data)
+        && !incoming.data.owner_before(accepted->data);
 }
 
 CloudPreparedHistory* VolumetricCloudFeature::preparedHistory() noexcept
@@ -182,18 +201,17 @@ CloudResult VolumetricCloudFeature::prepareFrame(
     return prepareFrameInternal(c, output);
 }
 
-CloudResult VolumetricCloudFeature::prepareSceneFrame(const scene3d::Scene3DRenderQueue& queue,
-    const resource::ResourceManager& resources,
-    CloudGraphContext context,
-    CloudPreparedFrameBuffers& output)
+CloudResult VolumetricCloudFeature::prepareSceneFrame(
+    const RenderCloudState& state, CloudGraphContext context, CloudPreparedFrameBuffers& output)
 {
     output = {};
     if (!prepared_ || !prepared_->sceneBinding)
         return CloudResult::failure("CLOUD-SCENE-FEATURE-NOT-CREATED");
-    if (const auto result = prepared_->sceneBinding->validateCurrent(queue, resources);
-        !result.success)
-        return result;
-    context.layer = queue.cloud().layer;
+    if (!matchesSceneResource(state))
+        return CloudResult::failure("CLOUD-SCENE-FEATURE-RESOURCE");
+    if (const auto* id = scene3d::CloudLayerValidator::diagnostic(state.layer))
+        return CloudResult::failure(id);
+    context.layer = state.layer;
     return prepareFrameInternal(context, output);
 }
 
@@ -321,7 +339,7 @@ try {
         || !sameSelection(c.selection, prepared_->pipelines.selection()))
         return CloudResult::failure("CLOUD-PREPARED-FEATURE-RESIZE-MISMATCH");
     core::CpuMemoryQuotaScope state(prepared_->quota);
-    const auto capabilities = c.device.capabilities();
+    const auto& capabilities = c.device.capabilities();
     CloudPreparedResourcePlan planned;
     if (const auto result = CloudPreparedResources::validateCreate(c, capabilities, planned);
         !result.success)
@@ -401,11 +419,16 @@ CloudResult VolumetricCloudFeature::create(const CloudCreateContext& context)
     desc.usage = rhi::ResourceUsage::StorageBuffer | rhi::ResourceUsage::CopyDst;
     desc.memory = rhi::MemoryUsage::CpuToGpu;
     desc.initialState = rhi::ResourceState::ShaderRead;
-    asset_ = core::shareUnique(device_->createBuffer(desc));
-    if (!asset_)
-        result = CloudResult::failure("CLOUD-ASSET-BUFFER");
-    else if (!device_->writeBuffer(*asset_, context.asset.cells.data(), assetBytes_).success)
-        result = CloudResult::failure("CLOUD-ASSET-UPLOAD");
+    auto bufferCreation0 = device_->createBuffer(desc);
+    if (!bufferCreation0)
+        result = CloudResult::failure("CLOUD-ASSET-BUFFER", bufferCreation0.status());
+    else {
+        asset_ = core::shareUnique(std::move(bufferCreation0).takeValue());
+        if (const auto written =
+                device_->writeBuffer(*asset_, context.asset.cells.data(), assetBytes_);
+            !written)
+            result = CloudResult::failure("CLOUD-ASSET-UPLOAD", written);
+    }
     if (result.success)
         result = createPipelines();
     if (result.success)
@@ -440,9 +463,10 @@ CloudResult VolumetricCloudFeature::createPipelines()
         rhi::PipelineLayoutDesc layout;
         layout.descriptorLayouts.push_back(p.bindings);
         layout.descriptorSets.push_back({0u, p.bindings.name});
-        p.layout = device_->createPipelineLayout(layout);
-        if (!p.layout)
-            return CloudResult::failure("CLOUD-PIPELINE-LAYOUT");
+        auto objectCreation0 = device_->createPipelineLayout(layout);
+        if (!objectCreation0)
+            return CloudResult::failure("CLOUD-PIPELINE-LAYOUT", objectCreation0.status());
+        p.layout = std::move(objectCreation0).takeValue();
         const auto path = shaderDirectory_ + "/" + names[i] + ".slang";
         if (i == 2u)
             p.package = renderer::detail::makeGraphicsShaderPackage(names[i], path, 0u);
@@ -474,18 +498,20 @@ CloudResult VolumetricCloudFeature::createPipelines()
             d.cullMode = rhi::CullMode::None;
             d.frontFace = rhi::FrontFace::CounterClockwise;
             d.topology = rhi::PrimitiveTopology::TriangleList;
-            p.graphics = device_->createRenderPipeline(d);
-            if (!p.graphics)
-                return CloudResult::failure("CLOUD-GRAPHICS-PIPELINE");
+            auto objectCreation1 = device_->createRenderPipeline(d);
+            if (!objectCreation1)
+                return CloudResult::failure("CLOUD-GRAPHICS-PIPELINE", objectCreation1.status());
+            p.graphics = std::move(objectCreation1).takeValue();
         } else {
             rhi::ComputePipelineDesc d;
             d.label = names[i];
             d.layout = p.layout.get();
             d.shaderPackage = &p.package;
             d.computeShader = p.package.entrypoints.front();
-            p.compute = device_->createComputePipeline(d);
-            if (!p.compute)
-                return CloudResult::failure("CLOUD-COMPUTE-PIPELINE");
+            auto objectCreation2 = device_->createComputePipeline(d);
+            if (!objectCreation2)
+                return CloudResult::failure("CLOUD-COMPUTE-PIPELINE", objectCreation2.status());
+            p.compute = std::move(objectCreation2).takeValue();
         }
     }
     return {};
@@ -493,14 +519,18 @@ CloudResult VolumetricCloudFeature::createPipelines()
 
 CloudResult VolumetricCloudFeature::createSlots()
 {
-    arena_ = device_->createDescriptorArena({"Cloud.Descriptors",
+    auto objectCreation3 = device_->createDescriptorArena({"Cloud.Descriptors",
         config_.framesInFlight * kCloudPipelineCount,
         config_.framesInFlight * kCloudDescriptorElementsPerSlot});
-    if (!arena_)
-        return CloudResult::failure("CLOUD-DESCRIPTOR-BUDGET");
+    if (!objectCreation3)
+        return CloudResult::failure("CLOUD-DESCRIPTOR-BUDGET", objectCreation3.status());
+    arena_ = std::move(objectCreation3).takeValue();
     slots_.resize(config_.framesInFlight);
     for (auto& slot : slots_) {
-        const auto buffer = [this](const char* label, std::uint64_t size, bool uniform) {
+        const auto buffer = [this](std::shared_ptr<rhi::GpuBuffer>& destination,
+                                const char* label,
+                                std::uint64_t size,
+                                bool uniform) -> rhi::Status {
             rhi::BufferDesc d;
             d.label = label;
             d.sizeBytes = size;
@@ -509,13 +539,23 @@ CloudResult VolumetricCloudFeature::createSlots()
             d.memory = uniform ? rhi::MemoryUsage::CpuToGpu : rhi::MemoryUsage::GpuOnly;
             d.initialState =
                 uniform ? rhi::ResourceState::ShaderRead : rhi::ResourceState::Undefined;
-            return core::shareUnique(device_->createBuffer(d));
+            auto bufferCreation1 = device_->createBuffer(d);
+            if (!bufferCreation1)
+                return bufferCreation1.status();
+            destination = core::shareUnique(std::move(bufferCreation1).takeValue());
+            return rhi::Status::success();
         };
-        slot.constants = buffer("Cloud.Constants", sizeof(CloudGpuConstants), true);
-        slot.raw = buffer("Cloud.Raw", plan_.sampleBufferBytes, false);
-        slot.resolved = buffer("Cloud.Resolved", plan_.sampleBufferBytes, false);
-        if (!slot.constants || !slot.raw || !slot.resolved)
-            return CloudResult::failure("CLOUD-BUFFER-CREATE");
+        if (const auto result =
+                buffer(slot.constants, "Cloud.Constants", sizeof(CloudGpuConstants), true);
+            !result)
+            return CloudResult::failure("CLOUD-BUFFER-CREATE", result);
+        if (const auto result = buffer(slot.raw, "Cloud.Raw", plan_.sampleBufferBytes, false);
+            !result)
+            return CloudResult::failure("CLOUD-BUFFER-CREATE", result);
+        if (const auto result =
+                buffer(slot.resolved, "Cloud.Resolved", plan_.sampleBufferBytes, false);
+            !result)
+            return CloudResult::failure("CLOUD-BUFFER-CREATE", result);
         rhi::TextureDesc d;
         d.label = "Cloud.HdrComposite";
         d.extent = {plan_.extent.width, plan_.extent.height, 1u};
@@ -523,14 +563,17 @@ CloudResult VolumetricCloudFeature::createSlots()
         d.usage = rhi::TextureUsage::RenderAttachment | rhi::TextureUsage::Sampled
             | rhi::TextureUsage::CopySrc;
         d.memory = rhi::MemoryUsage::GpuOnly;
-        slot.color = core::shareUnique(device_->createTexture(d));
-        if (!slot.color)
-            return CloudResult::failure("CLOUD-TEXTURE-CREATE");
+        auto textureCreation0 = device_->createTexture(d);
+        if (!textureCreation0)
+            return CloudResult::failure("CLOUD-TEXTURE-CREATE", textureCreation0.status());
+        slot.color = core::shareUnique(std::move(textureCreation0).takeValue());
         for (std::uint32_t i = 0; i < pipelines_.size(); ++i) {
-            slot.sets[i] = arena_->allocateDescriptorSet(
+            auto descriptorCreation0 = arena_->allocateDescriptorSet(
                 {pipelines_[i].bindings.name, pipelines_[i].bindings});
-            if (!slot.sets[i])
-                return CloudResult::failure("CLOUD-DESCRIPTOR-ALLOCATE");
+            if (!descriptorCreation0)
+                return CloudResult::failure(
+                    "CLOUD-DESCRIPTOR-ALLOCATE", descriptorCreation0.status());
+            slot.sets[i] = std::move(descriptorCreation0).takeValue();
         }
     }
     return {};
@@ -543,7 +586,7 @@ bool VolumetricCloudFeature::frameReady() const noexcept
     if (!created() || pending_)
         return false;
     for (std::size_t i = 0; i < slots_.size(); ++i)
-        if (i != previousSlot_ && (!slots_[i].completion || slots_[i].completion->isSignaled()))
+        if (i != previousSlot_ && (!slots_[i].completion || slots_[i].completion->completed()))
             return true;
     return false;
 }
@@ -555,7 +598,7 @@ bool VolumetricCloudFeature::idle() const noexcept
     if (pending_)
         return false;
     for (const auto& slot : slots_)
-        if (slot.completion && !slot.completion->isSignaled())
+        if (slot.completion && !slot.completion->completed())
             return false;
     return true;
 }
@@ -640,7 +683,7 @@ const char* VolumetricCloudFeature::validateSubmission(
 }
 
 void VolumetricCloudFeature::onSubmitted(render_graph::PassSubmissionToken token,
-    const std::shared_ptr<const rhi::GpuFence>& completion) noexcept
+    const std::shared_ptr<const rhi::GpuCompletion>& completion) noexcept
 {
     if (prepared_) {
         preparedSubmission_.onSubmitted(token, completion);
@@ -667,21 +710,29 @@ void VolumetricCloudFeature::bindTexture(Slot& slot,
     rhi::GpuTexture& texture,
     bool depth)
 {
+    core::UniquePtr<rhi::GpuTextureView> candidate;
     if (!slot.views[view] || slot.viewedTextures[view] != texture.id()) {
         rhi::TextureViewDesc d;
         d.label = "Cloud.InputView";
         d.format = texture.desc().format;
         d.usage = rhi::TextureUsage::Sampled;
         d.aspect = depth ? rhi::TextureAspect::Depth : rhi::TextureAspect::Color;
-        slot.views[view] = device_->createTextureView(texture, d);
-        if (!slot.views[view])
-            throw std::runtime_error("CLOUD-TEXTURE-VIEW");
-        slot.viewedTextures[view] = texture.id();
+        auto textureCreation1 = device_->createTextureView(texture, d);
+        if (!textureCreation1)
+            throw core::DiagnosticError(
+                core::pmr::String("CLOUD-TEXTURE-VIEW: ", &core::defaultCpuMemoryResource())
+                    .append(textureCreation1.status().diagnosticIdView()));
+        candidate = std::move(textureCreation1).takeValue();
     }
+    const auto& selected = candidate ? candidate : slot.views[view];
     require(set.write({binding,
         rhi::DescriptorType::SampledTexture,
-        slot.views[view]->id(),
+        selected->id(),
         rhi::DescriptorResourceKind::TextureView}));
+    if (candidate) {
+        slot.views[view] = std::move(candidate);
+        slot.viewedTextures[view] = texture.id();
+    }
 }
 
 void VolumetricCloudFeature::recordCompute(
@@ -689,16 +740,27 @@ void VolumetricCloudFeature::recordCompute(
 {
     auto encoder = context.commands().beginComputePass({pipelines_[pass].bindings.name});
     if (!encoder)
-        throw std::runtime_error("CLOUD-COMPUTE-ENCODER");
+        throw core::DiagnosticError(
+            core::pmr::String("CLOUD-COMPUTE-ENCODER: ", &core::defaultCpuMemoryResource())
+                .append(encoder.status().diagnosticIdView()));
     if (context.gpuTimingPool())
-        require(encoder->writeTimestamp(*context.gpuTimingPool(), context.gpuTimingBeginQuery()));
-    require(encoder->setPipeline(*pipelines_[pass].compute));
-    require(encoder->bindDescriptorSet(0u, *slots_[slot].sets[pass]));
-    require(encoder->dispatch(
-        plan_.dispatchGroups.width, plan_.dispatchGroups.height, plan_.dispatchGroups.depth));
+        encoder.value()
+            ->writeTimestamp(*context.gpuTimingPool(), context.gpuTimingBeginQuery())
+            .status()
+            .requireSuccess();
+    encoder.value()->setPipeline(*pipelines_[pass].compute).status().requireSuccess();
+    encoder.value()->bindDescriptorSet(0u, *slots_[slot].sets[pass]).status().requireSuccess();
+    encoder.value()
+        ->dispatch(
+            plan_.dispatchGroups.width, plan_.dispatchGroups.height, plan_.dispatchGroups.depth)
+        .status()
+        .requireSuccess();
     if (context.gpuTimingPool())
-        require(encoder->writeTimestamp(*context.gpuTimingPool(), context.gpuTimingEndQuery()));
-    require(encoder->end());
+        encoder.value()
+            ->writeTimestamp(*context.gpuTimingPool(), context.gpuTimingEndQuery())
+            .status()
+            .requireSuccess();
+    encoder.value()->end().status().requireSuccess();
 }
 
 CloudResult VolumetricCloudFeature::contributeGraph(
@@ -735,7 +797,7 @@ CloudResult VolumetricCloudFeature::contributeGraph(
         return built;
     std::uint32_t index = static_cast<std::uint32_t>(slots_.size());
     for (std::uint32_t i = 0; i < slots_.size(); ++i)
-        if (i != previousSlot_ && (!slots_[i].completion || slots_[i].completion->isSignaled())) {
+        if (i != previousSlot_ && (!slots_[i].completion || slots_[i].completion->completed())) {
             index = i;
             break;
         }
@@ -746,8 +808,8 @@ CloudResult VolumetricCloudFeature::contributeGraph(
     auto& p = slot.frame.parameters;
     const bool history = slot.frame.historyUsed;
     const auto& old = slots_[previousSlot_];
-    if (!device_->writeBuffer(*slot.constants, &p, sizeof(p)).success)
-        return CloudResult::failure("CLOUD-CONSTANT-UPLOAD");
+    if (const auto written = device_->writeBuffer(*slot.constants, &p, sizeof(p)); !written)
+        return CloudResult::failure("CLOUD-CONSTANT-UPLOAD", written);
     using D = rhi::DescriptorType;
     for (auto& set : slot.sets)
         bindBuffer(*set, 0u, D::UniformBuffer, *slot.constants);
@@ -808,9 +870,11 @@ CloudResult VolumetricCloudFeature::contributeGraph(
             auto& s = slots_[index];
             bindTexture(s, 1u, *s.sets[2], 2u, graph.texture(colorHandle), false);
             bindTexture(s, 0u, *s.sets[2], 3u, graph.texture(depthHandle), true);
-            require(bindRasterPipeline(encoder, *pipelines_[2].graphics, plan_.extent));
-            require(encoder.bindDescriptorSet(0u, *s.sets[2]));
-            require(encoder.draw(3u, 1u, 0u, 0u));
+            bindRasterPipeline(encoder, *pipelines_[2].graphics, plan_.extent)
+                .status()
+                .requireSuccess();
+            encoder.bindDescriptorSet(0u, *s.sets[2]).status().requireSuccess();
+            encoder.draw(3u, 1u, 0u, 0u).status().requireSuccess();
         });
     output = {outputColor, resolved, constants, history, plan_.retainedGpuBytes};
     return {};

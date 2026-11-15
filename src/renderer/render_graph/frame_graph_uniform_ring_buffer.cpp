@@ -22,18 +22,15 @@ FrameGraphUniformRingBuffer::FrameGraphUniformRingBuffer(rhi::GpuDevice& device,
     slots_.reserve(frameSlotCount);
     for (std::uint32_t slot = 0; slot < frameSlotCount; ++slot) {
         Slot s;
-        s.buffer = device.createBuffer({
+        auto bufferCreation0 = device.createBuffer({
             "FrameGraphUniformRingSlot" + arp::core::toPmrString(std::to_string(slot)),
             bytesPerSlot,
             rhi::ResourceUsage::UniformBuffer | rhi::ResourceUsage::CopyDst,
             rhi::MemoryUsage::CpuToGpu,
             initialState,
         });
-        if (!s.buffer) {
-            throw std::runtime_error(
-                "FrameGraphUniformRingBuffer: failed to create backing buffer for slot "
-                + std::to_string(slot));
-        }
+        bufferCreation0.status().requireSuccess();
+        s.buffer = std::move(bufferCreation0).takeValue();
         s.capacity = bytesPerSlot;
         slots_.push_back(std::move(s));
         ++bufferCreationCount_;
@@ -80,7 +77,7 @@ void FrameGraphUniformRingBuffer::resetOrdered(
     auto& slot = slots_[frameSlot];
     if (slot.buffer->desc().memory != rhi::MemoryUsage::CpuToGpu)
         throw core::DiagnosticError("RG-ORDERED-UNIFORM-STAGING-INTENT");
-    if (const auto* id = issuer.payload_->reuseDiagnostic(*slot.buffer))
+    if (const auto* id = issuer.resourceReuseDiagnostic(*slot.buffer))
         throw core::DiagnosticError(id);
     slot.cursor = 0;
 }

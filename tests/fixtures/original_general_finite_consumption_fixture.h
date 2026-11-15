@@ -2,7 +2,7 @@
 
 #include "cpu_quota_factory_fixture.h"
 #include "original_descriptor_buffer_binding_fixture.h"
-#include "rhi/frontend/command_usage.h"
+#include "rhi/frontend/command/command_usage.h"
 
 #include <cassert>
 #include <cstdio>

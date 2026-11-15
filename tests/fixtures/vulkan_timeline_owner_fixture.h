@@ -11,6 +11,8 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <optional>
+#include <utility>
 
 namespace arp::tests {
 
@@ -28,6 +30,8 @@ class VulkanTimelineOwnerFixture final {
         bool guard = false, completed = false, rejectQueue = false, rejectIdle = false;
         bool allOwned = true, signalObserved = false, failCreate = false;
         const char* missingEntrypoint = nullptr;
+        VkResult hostResult = VK_SUCCESS;
+        unsigned hostCalls = 0u;
     };
 
     inline static Observation* observation_ = nullptr;
@@ -127,11 +131,50 @@ class VulkanTimelineOwnerFixture final {
         return result;
     }
 
+    static VKAPI_ATTR VkResult VKAPI_CALL hostSignal(
+        VkDevice device, const VkSemaphoreSignalInfo* info)
+    {
+        if (observation_ && device == observation_->device) {
+            ++observation_->hostCalls;
+            if (observation_->hostResult != VK_SUCCESS)
+                return observation_->hostResult;
+        }
+        return vkSignalSemaphore(device, info);
+    }
+
+    static VKAPI_ATTR VkResult VKAPI_CALL hostWait(
+        VkDevice device, const VkSemaphoreWaitInfo* info, std::uint64_t timeout)
+    {
+        if (observation_ && device == observation_->device) {
+            ++observation_->hostCalls;
+            if (observation_->hostResult != VK_SUCCESS)
+                return observation_->hostResult;
+        }
+        return vkWaitSemaphores(device, info, timeout);
+    }
+
+    static VKAPI_ATTR VkResult VKAPI_CALL hostQuery(
+        VkDevice device, VkSemaphore semaphore, std::uint64_t* value)
+    {
+        if (observation_ && device == observation_->device) {
+            ++observation_->hostCalls;
+            if (observation_->hostResult != VK_SUCCESS)
+                return observation_->hostResult;
+        }
+        return vkGetSemaphoreCounterValue(device, semaphore, value);
+    }
+
     static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL resolve(VkDevice device, const char* name)
     {
         if (observation_ && device == observation_->device && observation_->missingEntrypoint
             && std::strcmp(name, observation_->missingEntrypoint) == 0)
             return nullptr;
+        if (std::strcmp(name, "vkSignalSemaphore") == 0)
+            return reinterpret_cast<PFN_vkVoidFunction>(hostSignal);
+        if (std::strcmp(name, "vkWaitSemaphores") == 0)
+            return reinterpret_cast<PFN_vkVoidFunction>(hostWait);
+        if (std::strcmp(name, "vkGetSemaphoreCounterValue") == 0)
+            return reinterpret_cast<PFN_vkVoidFunction>(hostQuery);
         if (std::strcmp(name, "vkCreateSemaphore") == 0)
             return reinterpret_cast<PFN_vkVoidFunction>(createSemaphore);
         if (std::strcmp(name, "vkDestroySemaphore") == 0)
@@ -161,7 +204,7 @@ class VulkanTimelineOwnerFixture final {
         snapshot.supportsTimelineSynchronization = native.runtime()->timelineSemaphoreEnabled();
         desc.capabilityContract =
             rhi::semantics::vulkan::buildVulkanNativeCapabilityContract(snapshot);
-        return rhi_vulkan::createVulkanRhiDevice(desc);
+        return rhi_vulkan::createVulkanRhiDevice(desc).takeValue();
     }
 
 public:
@@ -192,9 +235,20 @@ public:
         observation_ = &o;
         auto device = makeDevice(*native);
         assert(device && device->capabilities().features.timelineSync);
-        auto wait = device->createTimelineSemaphore(0u);
-        assert(wait && o.created == 1u && wait->getValue() == 0u);
+        auto wait = device->createTimelineSemaphore(0u).takeValue();
+        assert(wait && o.created == 1u && wait->getValue().takeValue() == 0u);
         if (mode == Mode::Admission) {
+            assert(wait->hostWait(1u, 0u).diagnosticIdView() == "RHI-TIMELINE-HOST-WAIT-TIMEOUT");
+            o.hostResult = VK_ERROR_OUT_OF_HOST_MEMORY;
+            assert(wait->signal(1u).diagnosticIdView() == "RHI-VULKAN-TIMELINE-HOST-SIGNAL-FAILED");
+            assert(wait->hostWait(1u, 0u).diagnosticIdView()
+                == "RHI-VULKAN-TIMELINE-HOST-WAIT-FAILED");
+            const auto failedQuery = wait->getValue();
+            assert(!failedQuery
+                && failedQuery.status().diagnosticIdView()
+                    == "RHI-VULKAN-TIMELINE-HOST-QUERY-FAILED");
+            o.hostResult = VK_SUCCESS;
+            assert(wait->getValue().takeValue() == 0u);
             core::pmr::String diagnostic;
             for (const auto* name : {"vkCreateSemaphore",
                      "vkDestroySemaphore",
@@ -202,7 +256,10 @@ public:
                      "vkWaitSemaphores",
                      "vkGetSemaphoreCounterValue"}) {
                 o.missingEntrypoint = name;
-                assert(!VulkanRhiTimelineSemaphorePayload::create(rescue, 0u, diagnostic));
+                auto cold = native->createSiblingRuntime();
+                assert(rescue->getDeviceProcAddr(name));
+                assert(!cold->getDeviceProcAddr(name));
+                assert(!VulkanRhiTimelineSemaphorePayload::create(cold, 0u, diagnostic));
                 assert(diagnostic == "RHI-VULKAN-TIMELINE-ENTRYPOINT-UNAVAILABLE");
             }
             o.missingEntrypoint = nullptr;
@@ -219,6 +276,14 @@ public:
                 && initialized->hostWait(9u, 1'000'000'000u) == VK_SUCCESS
                 && initialized->queryCounter(value) == VK_SUCCESS && value == 9u);
             initialized.reset();
+            o.hostResult = VK_ERROR_DEVICE_LOST;
+            assert(wait->signal(1u).diagnosticIdView() == "RHI-DEVICE-LOST");
+            const auto callsAfterLoss = o.hostCalls;
+            assert(wait->signal(2u).diagnosticIdView() == "RHI-DEVICE-LOST");
+            assert(wait->hostWait(2u, 0u).diagnosticIdView() == "RHI-DEVICE-LOST");
+            const auto lostQuery = wait->getValue();
+            assert(!lostQuery && lostQuery.status().diagnosticIdView() == "RHI-DEVICE-LOST"
+                && o.hostCalls == callsAfterLoss);
             wait.reset();
             device.reset();
             native.reset();
@@ -240,9 +305,9 @@ public:
             const bool retained = rescue.use_count() > 1;
             if (retained)
                 rescue.reset();
-            wait->signal(3u);
-            wait->hostWait(3u, 1'000'000'000u);
-            const bool nativeUse = wait->getValue() == 3u;
+            wait->signal(3u).requireSuccess();
+            wait->hostWait(3u, 1'000'000'000u).requireSuccess();
+            const bool nativeUse = wait->getValue().takeValue() == 3u;
             wait.reset();
             rescue.reset();
             const bool released = o.runtime.expired() && o.owner.expired();
@@ -258,31 +323,32 @@ public:
             assert(retained && nativeUse && o.allOwned && o.destroyed == 1u && released);
             return 0;
         }
-        auto signal = device->createTimelineSemaphore(0u);
+        auto signal = device->createTimelineSemaphore(0u).takeValue();
         assert(signal && o.created == 2u);
-        auto encoder = device->createCommandEncoder({"timeline command"});
+        auto encoder = device->createCommandEncoder({"timeline command"}).takeValue();
         assert(encoder);
         auto command = encoder->finish();
         encoder.reset();
         assert(command);
-        auto payload = vulkanRhiCommandPayload(*command);
+        auto payload = vulkanRhiCommandPayload(*command.value());
         assert(payload);
         core::pmr::String diagnostic;
         if (mode == Mode::WrongDevice) {
             std::fprintf(stderr, "timeline-owner: stage=wrong-device-submit\n");
             auto otherDevice = makeDevice(other);
-            auto foreign = otherDevice->createTimelineSemaphore(0u);
+            auto foreign = otherDevice->createTimelineSemaphore(0u).takeValue();
             assert(foreign);
             o.rejectQueue = true; // Never issue an invalid cross-device native call on red.
-            const auto result = device->queue().submit(*command, foreign.get(), 1u, nullptr, 0u);
+            const auto result =
+                device->queue().submit(*command.value(), foreign.get(), 1u, nullptr, 0u);
             o.rejectQueue = false;
-            const bool rejected = !result.success && !result.hasAcceptedWork()
+            const bool rejected = !result.success && !result.accepted()
                 && result.diagnostics == "RHI-VULKAN-TIMELINE-SYNC-OWNER-MISMATCH"
                 && o.submits == 0u && o.fences == 0u;
             std::fprintf(stderr, "timeline-owner: stage=foreign-payload-release\n");
             foreign.reset();
             otherDevice.reset();
-            command.reset();
+            std::move(command).takeValue().reset();
             payload.reset();
             wait.reset();
             signal.reset();
@@ -304,17 +370,18 @@ public:
         o.guard = true;
         o.rejectQueue = mode == Mode::Unproven;
         const auto allocationsBefore = core::defaultCpuAllocator().stats().allocationCount;
-        const auto result = device->queue().submit(*command, wait.get(), 1u, signal.get(), 2u);
+        std::optional<rhi::SubmitResult> result{
+            device->queue().submit(*command.value(), wait.get(), 1u, signal.get(), 2u)};
         const auto submitAllocations =
             core::defaultCpuAllocator().stats().allocationCount - allocationsBefore;
         o.rejectQueue = false;
-        const bool accepted = result.success && result.hasAcceptedWork();
-        const bool unproven = !result.success && !result.hasAcceptedWork()
-            && result.diagnostics == "RHI-VULKAN-TIMELINE-SUBMIT-UNPROVEN";
+        const bool accepted = result->success && result->accepted();
+        const bool unproven = !result->success && !result->accepted()
+            && result->diagnostics == "RHI-VULKAN-TIMELINE-SUBMIT-UNPROVEN";
         const auto signalHandle = o.semaphores[1];
         wait.reset();
         signal.reset();
-        command.reset();
+        std::move(command).takeValue().reset();
         device.reset();
         native.reset();
         const bool retained = o.destroyAttempts == 0u;
@@ -352,6 +419,11 @@ public:
         }
         retireCompletedVulkanRhiSubmittedCommands(*rescue);
         drainVulkanRhiSubmittedCommandsForShutdown(*rescue);
+        if (accepted)
+            assert(result->completion()->poll().state == rhi::GpuCompletionState::Completed);
+        // A retained read-only completion owns its runtime even after native
+        // work retires. Release the result before asserting final owner death.
+        result.reset();
         // Red cleanup only; green must not need any deferred native destroy.
         for (unsigned i = 0u; i < o.deferredCount; ++i)
             vkDestroySemaphore(o.device, o.deferred[i], nullptr);

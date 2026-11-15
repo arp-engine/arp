@@ -3,12 +3,12 @@
 #include "resource/serialization_reference_resolver.h"
 #include "scene/scene_asset_resource.h"
 
-namespace arp::scriptvm {
+namespace arp::script {
 class ModuleRegistration;
 }
 
 namespace arp::reflection::generated {
-bool register_scene_authoring_reflection(arp::scriptvm::ModuleRegistration*);
+bool register_scene_authoring_reflection(arp::script::ModuleRegistration*);
 }
 
 namespace arp::scene {

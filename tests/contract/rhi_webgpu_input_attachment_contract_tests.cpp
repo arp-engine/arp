@@ -94,10 +94,12 @@ targets:
     const auto allocation = arena->allocateSet(inputLayout);
     assert(allocation.success);
 
-    auto descriptorSet = arena->allocateDescriptorSet({
-        "InputAttachmentSet",
-        inputLayout,
-    });
+    auto descriptorSet = arena
+                             ->allocateDescriptorSet({
+                                 "InputAttachmentSet",
+                                 inputLayout,
+                             })
+                             .takeValue();
     assert(descriptorSet);
     assert(descriptorSet->isCurrentAllocation());
     assert(descriptorSet->stats().writtenBindings == 0u);
@@ -118,10 +120,12 @@ targets:
     auto activeArena =
         createWebGpuRhiDescriptorArena({"ActiveInputAttachmentArena", 1, 1}, registry, {});
     assert(activeArena);
-    auto activeSet = activeArena->allocateDescriptorSet({
-        "ActiveInputAttachmentSet",
-        inputLayout,
-    });
+    auto activeSet = activeArena
+                         ->allocateDescriptorSet({
+                             "ActiveInputAttachmentSet",
+                             inputLayout,
+                         })
+                         .takeValue();
     assert(activeSet);
     const auto activeInputWrite = activeSet->write({
         0,
@@ -158,7 +162,7 @@ targets:
     assert(!rejectedInputAttachmentTable);
 
     tableDesc.type = DescriptorType::SampledTexture;
-    auto descriptorTable = tableArena->allocateDescriptorTable(tableDesc);
+    auto descriptorTable = tableArena->allocateDescriptorTable(tableDesc).takeValue();
     assert(descriptorTable);
     assert(descriptorTable->isCurrentAllocation());
     tableArena->reset();

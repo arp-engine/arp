@@ -5,6 +5,7 @@
 #include "rhi/backends/metal/metal_native_resources.h"
 #include "tests/fixtures/capability_override_device.h"
 #include "tests/fixtures/flat_terrain_surface.h"
+#include "tests/fixtures/submission_completion.h"
 
 #include <array>
 #include <cassert>
@@ -69,7 +70,7 @@ bool verifyTrace(arp::rhi::GpuDevice& device)
     layoutDesc.descriptorLayouts.push_back(descriptors);
     layoutDesc.descriptorSets.push_back({0u, descriptors.name});
     layoutDesc.pushConstantRanges.push_back({ShaderStage::Compute, 0u, sizeof(TracePushConstants)});
-    auto layout = device.createPipelineLayout(layoutDesc);
+    auto layout = device.createPipelineLayout(layoutDesc).takeValue();
     assert(layout);
     const core::pmr::String prefix = ARP_INPUT_SHADER_DIR "/ddgi_bvh_trace_consumer";
     ShaderPackageDesc package;
@@ -92,28 +93,32 @@ bool verifyTrace(arp::rhi::GpuDevice& device)
     pipelineDesc.layout = layout.get();
     pipelineDesc.shaderPackage = &package;
     pipelineDesc.computeShader = package.entrypoints[0];
-    auto pipeline = device.createComputePipeline(pipelineDesc);
+    auto pipeline = device.createComputePipeline(pipelineDesc).takeValue();
     assert(pipeline);
-    auto output = device.createBuffer({"BvhTraceOutput",
-        32u,
-        ResourceUsage::StorageBuffer | ResourceUsage::CopySrc,
-        MemoryUsage::GpuOnly,
-        ResourceState::Undefined});
-    auto readback = device.createBuffer({"BvhTraceReadback",
-        32u,
-        ResourceUsage::CopyDst,
-        MemoryUsage::GpuToCpu,
-        ResourceState::CopyDst});
-    auto arena = device.createDescriptorArena({"BvhTraceConsumer", 1u, 8u});
+    auto output = device
+                      .createBuffer({"BvhTraceOutput",
+                          32u,
+                          ResourceUsage::StorageBuffer | ResourceUsage::CopySrc,
+                          MemoryUsage::GpuOnly,
+                          ResourceState::Undefined})
+                      .takeValue();
+    auto readback = device
+                        .createBuffer({"BvhTraceReadback",
+                            32u,
+                            ResourceUsage::CopyDst,
+                            MemoryUsage::GpuToCpu,
+                            ResourceState::CopyDst})
+                        .takeValue();
+    auto arena = device.createDescriptorArena({"BvhTraceConsumer", 1u, 8u}).takeValue();
     assert(output && readback && arena);
-    auto set = arena->allocateDescriptorSet({"BvhTraceConsumer", descriptors});
+    auto set = arena->allocateDescriptorSet({"BvhTraceConsumer", descriptors}).takeValue();
     assert(set);
     assert(
         set->write(
                {6u, DescriptorType::StorageBuffer, output->id(), DescriptorResourceKind::Buffer})
             .success);
     const auto record = [&](const TracePushConstants& pc, bool writeBindings = true) {
-        auto encoder = device.createCommandEncoder({"BvhTraceConsumer"});
+        auto encoder = device.createCommandEncoder({"BvhTraceConsumer"}).takeValue();
         assert(encoder);
         for (std::size_t i = 0u; i < labels.size(); ++i) {
             auto* buffer = observed.observedBuffer(i);
@@ -126,22 +131,24 @@ bool verifyTrace(arp::rhi::GpuDevice& device)
                                    DescriptorResourceKind::Buffer})
                         .success);
             if (buffer->state() != ResourceState::ShaderRead)
-                assert(encoder->transition(*buffer, buffer->state(), ResourceState::ShaderRead)
-                        .success);
+                assert(
+                    encoder->transition(*buffer, buffer->state(), ResourceState::ShaderRead).ok());
         }
-        assert(encoder->transition(*output, output->state(), ResourceState::ShaderWrite).success);
+        assert(encoder->transition(*output, output->state(), ResourceState::ShaderWrite).ok());
         auto pass = encoder->beginComputePass({"BvhTraceConsumer"});
-        assert(pass && pass->setPipeline(*pipeline).success);
-        assert(pass->bindDescriptorSet(0u, *set).success);
-        assert(pass->pushConstants(ShaderStage::Compute, 0u, sizeof(pc), &pc).success);
-        assert(pass->dispatch(1u, 1u, 1u).success && pass->end().success);
-        assert(encoder->transition(*output, ResourceState::ShaderWrite, ResourceState::CopySrc)
-                .success);
-        auto copy = encoder->beginTransferPass({"BvhTraceReadback"});
+        assert(pass && pass.value()->setPipeline(*pipeline).ok());
+        assert(pass.value()->bindDescriptorSet(0u, *set).ok());
+        assert(pass.value()->pushConstants(ShaderStage::Compute, 0u, sizeof(pc), &pc).ok());
+        assert(pass.value()->dispatch(1u, 1u, 1u).ok() && pass.value()->end().ok());
         assert(
-            copy && copy->copyBufferToBuffer({output->id(), readback->id(), 0u, 0u, 32u}).success);
-        assert(copy->end().success);
-        return encoder->finish();
+            encoder->transition(*output, ResourceState::ShaderWrite, ResourceState::CopySrc).ok());
+        auto copy = encoder->beginTransferPass({"BvhTraceReadback"});
+        assert(copy
+            && copy.value()->copyBufferToBuffer({output->id(), readback->id(), 0u, 0u, 32u}).ok());
+        assert(copy.value()->end().ok());
+        auto finished = encoder->finish();
+        finished.status().requireSuccess();
+        return std::move(finished).takeValue();
     };
     const auto read = [&] {
         std::array<float, 8> sample{};
@@ -156,10 +163,10 @@ bool verifyTrace(arp::rhi::GpuDevice& device)
     };
     const auto trace = [&](const TracePushConstants& pc) {
         auto commands = record(pc);
-        auto completion = device.createFence();
+        auto completion = device.createFence().takeValue();
         assert(commands && completion
-            && device.queue().submit(*commands, completion.get()).hasAcceptedWork());
-        completion->wait();
+            && device.queue().submit(*commands, completion.get()).accepted());
+        completion->wait().requireSuccess();
         device.waitIdle();
         return read();
     };
@@ -475,21 +482,17 @@ bool verifyTrace(arp::rhi::GpuDevice& device)
             }
             const auto initial = ddgi.updateSceneBvh(leased);
             assert(initial.success);
-            const auto fence = [&] {
-                auto owner = core::makeShared<core::UniquePtr<GpuFence>>(device.createFence());
-                return std::shared_ptr<GpuFence>(owner, owner->get());
-            };
-            auto firstDone = fence();
-            auto secondDone = fence();
-            auto gate = device.createTimelineSemaphore(0u);
-            assert(firstDone && secondDone && gate);
+            std::shared_ptr<const GpuCompletion> firstDone;
+            std::shared_ptr<const GpuCompletion> secondDone;
+            auto gate = device.createTimelineSemaphore(0u).takeValue();
+            assert(gate);
             prepare.scrollOffsetFrame[3] = static_cast<float>(firstSlot);
             assert(ddgi.prepareProbeUpdateSchedule(prepare, 1u).success);
             auto firstCommands = record({initial.shaderParameters()});
             assert(firstCommands);
-            assert(device.queue()
-                    .submit(*firstCommands, gate.get(), 1u, nullptr, 0u, firstDone.get())
-                    .hasAcceptedWork());
+            assert(tests::submitWithCompletion(
+                device.queue(), *firstCommands, gate.get(), 1u, nullptr, 0u, firstDone)
+                    .accepted());
             const bool firstAccepted =
                 ddgi.acceptPreparedInput(ddgi.preparedHistoryToken(), firstDone);
             prepare.scrollOffsetFrame[3] = static_cast<float>(1u - firstSlot);
@@ -498,11 +501,11 @@ bool verifyTrace(arp::rhi::GpuDevice& device)
             // pending. Both packets consume the same immutable bindings.
             auto secondCommands = record({initial.shaderParameters()}, false);
             assert(secondCommands);
-            const auto secondSubmitted = device.queue().submit(
-                *secondCommands, gate.get(), 2u, nullptr, 0u, secondDone.get());
-            const bool secondAccepted = secondSubmitted.hasAcceptedWork()
+            const auto secondSubmitted = tests::submitWithCompletion(
+                device.queue(), *secondCommands, gate.get(), 2u, nullptr, 0u, secondDone);
+            const bool secondAccepted = secondSubmitted.accepted()
                 && ddgi.acceptPreparedInput(ddgi.preparedHistoryToken(), secondDone);
-            const bool pending = !firstDone->isSignaled() && !secondDone->isSignaled();
+            const bool pending = !firstDone->completed() && !secondDone->completed();
             const auto reused = ddgi.updateSceneBvh(leased);
             const auto receipt = ddgi.preparedHistoryToken();
             const auto writes = observed.bufferWriteAttempts();
@@ -522,15 +525,15 @@ bool verifyTrace(arp::rhi::GpuDevice& device)
                 && observed.bufferCreateAttempts() == allocations
                 && ddgi.preparedHistoryToken().generation == receipt.generation;
             gate->signal(1u);
-            firstDone->wait();
+            assert(firstDone->wait().ok());
             const auto firstSample = read();
-            const bool secondPending = !secondDone->isSignaled();
+            const bool secondPending = !secondDone->completed();
             const auto oneBusy = ddgi.updateSceneBvh(leased);
             const bool onePreserved = observed.bufferWriteAttempts() == writes
                 && observed.bufferCreateAttempts() == allocations
                 && ddgi.preparedHistoryToken().generation == receipt.generation;
             gate->signal(2u);
-            secondDone->wait();
+            assert(secondDone->wait().ok());
             device.waitIdle();
             const auto secondSample = read();
             // Check observations only after releasing all native wait gates.
@@ -614,7 +617,7 @@ int main()
     desc.memoryBudgetBytes = 64u * 1024u * 1024u;
     desc.uploadStagingPageSizeBytes = 128u * 1024u;
     desc.uploadStagingMaxPageCount = 8u;
-    auto device = rhi_metal::createMetalRhiDevice(desc);
+    auto device = rhi_metal::createMetalRhiDevice(desc).takeValue();
     assert(device);
     const bool correct = verifyTrace(*device);
     device->waitIdle();

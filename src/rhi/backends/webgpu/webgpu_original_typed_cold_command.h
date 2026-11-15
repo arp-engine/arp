@@ -2,7 +2,7 @@
 
 #include "rhi/backends/webgpu/webgpu_native_command_preparation.h"
 #include "rhi/backends/webgpu/webgpu_original_typed_cold_admission.h"
-#include "rhi/frontend/command_shader_validation.h"
+#include "rhi/frontend/command/command_shader_validation.h"
 #include "rhi/semantics/command_lowering.h"
 
 namespace arp::rhi_webgpu {

@@ -1,7 +1,7 @@
 #pragma once
 #include "cpu_quota_factory_fixture.h"
 #include "rhi/backends/webgpu/webgpu_readback_results.h"
-#include "rhi/frontend/transfer_texture_readback_batch.h"
+#include "rhi/frontend/transfer/transfer_texture_readback_batch.h"
 #include "texture_readback_cold_budget_fixture.h"
 #include "texture_readback_request_declaration_fixture.h"
 #include "webgpu_original_texture_readback_early_admission_fixture.h"

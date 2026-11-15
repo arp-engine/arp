@@ -1,8 +1,9 @@
 #include "core/memory/cpu_allocator.h"
 #include "null_backend_internal.h"
-#include "rhi/frontend/pipeline_push_constant_abi_identity.h"
-#include "rhi/frontend/pipeline_state_copy.h"
-#include "rhi/frontend/pipeline_validation_report_builder.h"
+#include "rhi/frontend/pipeline/pipeline_push_constant_abi_identity.h"
+#include "rhi/frontend/pipeline/pipeline_state_copy.h"
+#include "rhi/frontend/pipeline/pipeline_validation_report_builder.h"
+#include "rhi/semantics/subpass_input_lowering.h"
 #include "shader/generated_shader_artifact_set.h"
 #include "shader/shader_pipeline_reflection_validator.h"
 #include "shader/shader_reflection_cache.h"
@@ -39,44 +40,6 @@ bool packageContainsEntrypoint(const ShaderPackageDesc& package, const ShaderEnt
         }
     }
     return false;
-}
-
-DescriptorType descriptorTypeFromShaderBinding(shader::BindingType type)
-{
-    switch (type) {
-    case shader::BindingType::UniformBuffer:
-        return DescriptorType::UniformBuffer;
-    case shader::BindingType::StorageBuffer:
-        return DescriptorType::StorageBuffer;
-    case shader::BindingType::ReadOnlyStorageBuffer:
-        return DescriptorType::ReadOnlyStorageBuffer;
-    case shader::BindingType::SampledTexture:
-        return DescriptorType::SampledTexture;
-    case shader::BindingType::StorageTexture:
-        return DescriptorType::StorageTexture;
-    case shader::BindingType::Sampler:
-        return DescriptorType::Sampler;
-    case shader::BindingType::InputAttachment:
-        return DescriptorType::InputAttachment;
-    }
-    return DescriptorType::UniformBuffer;
-}
-
-ShaderStage shaderStageFromReflection(shader::ShaderStage stage)
-{
-    switch (stage) {
-    case shader::ShaderStage::Vertex:
-        return ShaderStage::Vertex;
-    case shader::ShaderStage::Fragment:
-        return ShaderStage::Fragment;
-    case shader::ShaderStage::Compute:
-        return ShaderStage::Compute;
-    case shader::ShaderStage::TessellationControl:
-        return ShaderStage::TessellationControl;
-    case shader::ShaderStage::TessellationEvaluation:
-        return ShaderStage::TessellationEvaluation;
-    }
-    return ShaderStage::None;
 }
 
 bool nullArtifactReflectionMatchesPackage(
@@ -165,7 +128,7 @@ bool nullArtifactReflectionMatchesPackage(
         const auto found = std::find_if(
             reflected.entryPoints.begin(), reflected.entryPoints.end(), [&](const auto& candidate) {
                 return candidate.name == entrypoint.entryPoint
-                    && shaderStageFromReflection(candidate.stage) == entrypoint.stage;
+                    && shaderStageFromCompilerStage(candidate.stage) == entrypoint.stage;
             });
         if (found == reflected.entryPoints.end()
             || found->computeWorkgroupSizeX != entrypoint.computeWorkgroupSizeX
@@ -388,11 +351,18 @@ private:
 
 class NullRenderPipeline final : public RenderPipeline {
 public:
+    std::uint64_t recordingIdentity(const ResourceRegistryPtr& registry) const noexcept
+    {
+        return registry && registry_.lock() == registry ? recordingIdentity_ : 0u;
+    }
+
     NullRenderPipeline(RenderPipelineDesc desc,
         PipelineValidationReport validation,
-        ShaderReflectionDesc reflection)
-        : desc_(std::move(desc)), validation_(std::move(validation)),
-          reflection_(std::move(reflection))
+        ShaderReflectionDesc reflection,
+        const ResourceRegistryPtr& registry)
+        : RenderPipeline(desc.layout, &reflection), desc_(std::move(desc)),
+          validation_(std::move(validation)), reflection_(std::move(reflection)),
+          registry_(registry)
     {}
 
     const PipelineLayout* layout() const override { return desc_.layout; }
@@ -417,21 +387,59 @@ public:
         return desc_.topology == rhi::PrimitiveTopology::PatchList;
     }
 
+    const auto& vertexBuffers() const noexcept { return desc_.vertexBuffers; }
+
+    const char* passCompatibilityDiagnostic(
+        const RenderPassDesc& pass, std::uint32_t subpassIndex) const noexcept
+    {
+        if (desc_.subpassIndex != subpassIndex)
+            return "RHI-NULL-PIPELINE-SUBPASS-INDEX-MISMATCH";
+        // Named-only passes are the existing stat-only validator contract.
+        // Explicit attachments and subpass graphs require actual format agreement.
+        if (pass.colorAttachments.empty() && !pass.hasDepthStencilAttachment
+            && pass.subpasses.empty() && !desc_.renderPassCompatibility.enabled())
+            return nullptr;
+        using Issue = semantics::RenderPassCompatibilityIssue;
+        switch (semantics::renderPassCompatibilityIssue(desc_.renderPassCompatibility,
+            validation_.colorFormats,
+            validation_.depthStencilFormat,
+            pass)) {
+        case Issue::None:
+            return nullptr;
+        case Issue::Attachment:
+            return "RHI-NULL-PIPELINE-RENDER-PASS-ATTACHMENT-MISMATCH";
+        case Issue::ColorFormat:
+            return "RHI-NULL-PIPELINE-RENDER-PASS-COLOR-FORMAT-MISMATCH";
+        case Issue::SubpassGraph:
+            return "RHI-NULL-PIPELINE-SUBPASS-COMPATIBILITY-MISMATCH";
+        }
+        return "RHI-NULL-PIPELINE-SUBPASS-COMPATIBILITY-MISMATCH";
+    }
+
 private:
+    const std::uint64_t recordingIdentity_ = allocateGpuResourceId().value;
     RenderPipelineDesc desc_;
     PipelineValidationReport validation_;
     ShaderReflectionDesc reflection_;
+    std::weak_ptr<ResourceRegistry> registry_;
     core::SharedPtr<const shader::GeneratedShaderArtifactSet> generatedArtifactSet_ =
         desc_.shaderPackage ? desc_.shaderPackage->generatedArtifactSet : nullptr;
 };
 
 class NullComputePipeline final : public ComputePipeline {
 public:
+    std::uint64_t recordingIdentity(const ResourceRegistryPtr& registry) const noexcept
+    {
+        return registry && registry_.lock() == registry ? recordingIdentity_ : 0u;
+    }
+
     NullComputePipeline(ComputePipelineDesc desc,
         PipelineValidationReport validation,
-        ShaderReflectionDesc reflection)
-        : desc_(std::move(desc)), validation_(std::move(validation)),
-          reflection_(std::move(reflection))
+        ShaderReflectionDesc reflection,
+        const ResourceRegistryPtr& registry)
+        : ComputePipeline(desc.layout, &reflection), desc_(std::move(desc)),
+          validation_(std::move(validation)), reflection_(std::move(reflection)),
+          registry_(registry)
     {}
 
     const PipelineLayout* layout() const override { return desc_.layout; }
@@ -450,14 +458,41 @@ public:
     bool nativeHandleExposedToUpperLayer() const override { return false; }
 
 private:
+    const std::uint64_t recordingIdentity_ = allocateGpuResourceId().value;
     ComputePipelineDesc desc_;
     PipelineValidationReport validation_;
     ShaderReflectionDesc reflection_;
+    std::weak_ptr<ResourceRegistry> registry_;
     core::SharedPtr<const shader::GeneratedShaderArtifactSet> generatedArtifactSet_ =
         desc_.shaderPackage ? desc_.shaderPackage->generatedArtifactSet : nullptr;
 };
 
 } // namespace
+
+std::uint64_t ordinaryPipelineRecordingIdentity(
+    const RenderPipeline& pipeline, const ResourceRegistryPtr& registry) noexcept
+{
+    const auto* ordinary = dynamic_cast<const NullRenderPipeline*>(&pipeline);
+    return ordinary ? ordinary->recordingIdentity(registry) : 0u;
+}
+
+std::uint64_t ordinaryPipelineRecordingIdentity(
+    const ComputePipeline& pipeline, const ResourceRegistryPtr& registry) noexcept
+{
+    const auto* ordinary = dynamic_cast<const NullComputePipeline*>(&pipeline);
+    return ordinary ? ordinary->recordingIdentity(registry) : 0u;
+}
+
+const char* renderPipelinePassDiagnostic(const RenderPipeline& pipeline,
+    const RenderPassDesc& pass,
+    std::uint32_t subpassIndex,
+    const core::pmr::Vector<VertexBufferLayoutDesc>*& vertexLayouts) noexcept
+{
+    const auto* original = dynamic_cast<const NullRenderPipeline*>(&pipeline);
+    vertexLayouts = original ? &original->vertexBuffers() : nullptr;
+    return original ? original->passCompatibilityDiagnostic(pass, subpassIndex)
+                    : "RHI-NULL-RENDER-PIPELINE-IDENTITY";
+}
 
 void applyPipelineStateValidation(
     PipelineValidationReport& report, const PipelineStateValidationResult& stateValidation)
@@ -543,16 +578,20 @@ PipelineValidationReport validateRenderPipeline(const RenderPipelineDesc& desc)
     return report;
 }
 
-arp::core::UniquePtr<RenderPipeline> createRenderPipeline(const RenderPipelineDesc& desc)
+Result<arp::core::UniquePtr<RenderPipeline>> createRenderPipeline(
+    const RenderPipelineDesc& desc, const ResourceRegistryPtr& registry)
 {
+    using Output = Result<arp::core::UniquePtr<RenderPipeline>>;
     const auto validation = validateRenderPipeline(desc);
     if (!validation.success) {
-        return nullptr;
+        return Output::failure(validation.diagnostics);
     }
-    return arp::core::makeUnique<NullRenderPipeline>(desc,
-        validation,
-        filterReflectionForStages(
-            desc.shaderPackage->reflection, ShaderStage::Vertex | ShaderStage::Fragment));
+    return Output::success(
+        arp::core::makeUnique<NullRenderPipeline>(RenderPipelineStateCopy::copy(desc),
+            validation,
+            filterReflectionForStages(
+                desc.shaderPackage->reflection, ShaderStage::Vertex | ShaderStage::Fragment),
+            registry));
 }
 
 PipelineValidationReport validateComputePipeline(const ComputePipelineDesc& desc)
@@ -607,15 +646,17 @@ PipelineValidationReport validateComputePipeline(const ComputePipelineDesc& desc
     return report;
 }
 
-arp::core::UniquePtr<ComputePipeline> createComputePipeline(const ComputePipelineDesc& desc)
+Result<core::UniquePtr<ComputePipeline>> createComputePipeline(
+    const ComputePipelineDesc& desc, const ResourceRegistryPtr& registry)
 {
+    using Output = Result<core::UniquePtr<ComputePipeline>>;
     const auto validation = validateComputePipeline(desc);
-    if (!validation.success) {
-        return nullptr;
-    }
-    return arp::core::makeUnique<NullComputePipeline>(desc,
+    if (!validation.success)
+        return Output::failure(validation.diagnostics);
+    return Output::success(arp::core::makeUnique<NullComputePipeline>(desc,
         validation,
-        filterReflectionForStages(desc.shaderPackage->reflection, ShaderStage::Compute));
+        filterReflectionForStages(desc.shaderPackage->reflection, ShaderStage::Compute),
+        registry));
 }
 
 } // namespace arp::rhi::null_backend

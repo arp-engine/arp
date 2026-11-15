@@ -2,7 +2,7 @@
 
 #include "renderer/pipeline/basic_forward_contract.h"
 #include "renderer/pipeline/render_pipeline.h"
-#include "rhi/frontend/ordered_graphics_execution.h"
+#include "rhi/frontend/command/ordered_graphics_execution.h"
 
 namespace arp::renderer {
 struct BasicForwardPipelineDesc {
@@ -34,8 +34,8 @@ struct BasicForwardFrame {
     rhi::Color clear;
 };
 
-// BasicForwardFrame/1 is a graph snapshot. Registration is cold; frame input
-// overwrite is gated by graph reservations AND the original resource owner.
+// addPass consumes BasicForwardFrame synchronously and records the inputs into
+// an owned slot. Graph reservations and GPU completion gate slot reuse.
 class BasicForwardRenderPipeline final : public RenderPipeline {
 public:
     explicit BasicForwardRenderPipeline(const BasicForwardPipelineDesc& d) : config_(d) {}

@@ -26,6 +26,8 @@ class RuntimeDomainDependencies:
 
     def source_diagnostics(self) -> list[str]:
         diagnostics = []
+        if (self.root / "src/pcg").exists():
+            diagnostics.append("RUNTIME-DOMAIN-REMOVED-MODULE: src/pcg")
         for domain in ("lod", "terrain", "vegetation"):
             if (self.root / "src" / domain).exists():
                 diagnostics.append(f"RUNTIME-DOMAIN-LEGACY-DIRECTORY: src/{domain}")
@@ -36,8 +38,6 @@ class RuntimeDomainDependencies:
             text = path.read_text(encoding="utf-8-sig")
             if re.search(r'#\s*include\s*[<"](?:lod|terrain|vegetation)[/\\]', text):
                 diagnostics.append(f"RUNTIME-DOMAIN-LEGACY-INCLUDE: {relative}")
-            if relative.startswith("src/pcg/"):
-                continue
             if re.search(r'#\s*include\s*[<"](?:[^"<>]*[/\\])?pcg[/\\]', text) or re.search(r'\bpcg::', text):
                 diagnostics.append(f"RUNTIME-DOMAIN-PCG-DEPENDENCY: {relative}")
             if relative.startswith(self.domain_source_roots):
@@ -65,6 +65,8 @@ class RuntimeDomainDependencies:
     @classmethod
     def target_diagnostics(cls, targets: dict[str, tuple[str, str]]) -> list[str]:
         diagnostics = []
+        if "arp_pcg" in targets:
+            diagnostics.append("RUNTIME-DOMAIN-REMOVED-TARGET: arp_pcg")
         for entry in dict.fromkeys(cls.runtime_targets + cls.integration_dependencies):
             if entry not in targets:
                 if entry in cls.runtime_targets:

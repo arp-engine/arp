@@ -1,4 +1,5 @@
 #include "rhi/backends/null/null_backend.h"
+#include "rhi/frontend/resource/resource_device_validation.h"
 #include "tests/fixtures/cpu_quota_factory_fixture.h"
 
 #ifdef ARP_TEST_VULKAN
@@ -32,8 +33,8 @@ rhi::OriginalResourceRegistrationBudget budget()
 
 void prepare(rhi::GpuDevice& device, const std::shared_ptr<core::CpuMemoryQuota>& metadata)
 {
-    assert(!device.prepareOriginalDeviceLifetime({1u, true, 1u, 2u, cpuBytes}, quota()));
-    assert(!device.prepareOriginalResourceRegistration(budget(), metadata));
+    assert(device.prepareOriginalDeviceLifetime({1u, true, 1u, 2u, cpuBytes}, quota()).ok());
+    assert(device.prepareOriginalResourceRegistration(budget(), metadata).ok());
 }
 
 rhi::TextureDesc textureDesc()
@@ -103,10 +104,11 @@ void identity(rhi::GpuDevice& device, rhi::GpuDevice& other)
     auto metadata = quota();
     prepare(device, metadata);
     prepare(other, quota());
-    const auto req = device.queryTexturePlacementRequirements(textureDesc());
+    const auto req = device.queryTexturePlacementRequirements(textureDesc()).takeValue();
     assert(req.sizeBytes && req.alignmentBytes);
-    auto heap =
+    auto heapCreation =
         device.createMemoryHeap(req.sizeBytes, req.alignmentBytes, rhi::MemoryUsage::Transient);
+    auto heap = heapCreation ? std::move(heapCreation).takeValue() : nullptr;
     assert(heap && !device.validateOriginalResourceRegistration(*heap));
     const auto ticket = heap->originalResourceRegistration();
     const auto originalGeneration = ticket.generation();
@@ -124,18 +126,20 @@ void identity(rhi::GpuDevice& device, rhi::GpuDevice& other)
     }));
     assert(other.validateOriginalResourceRegistration(*heap));
     assert(!other.createPlacedTexture(textureDesc(), *heap, 0u));
-    auto texture = device.createPlacedTexture(textureDesc(), *heap, 0u);
+    auto texture = device.createPlacedTexture(textureDesc(), *heap, 0u).takeValue();
     assert(texture && !device.validateOriginalResourceRegistration(*texture));
     const auto before = device.memoryStats();
-    assert(
-        !device.createMemoryHeap(req.sizeBytes, req.alignmentBytes, rhi::MemoryUsage::Transient));
-    assert(device.lastOriginalResourceRegistrationDiagnostic()
+    auto rejectedHeap0 =
+        device.createMemoryHeap(req.sizeBytes, req.alignmentBytes, rhi::MemoryUsage::Transient);
+    assert(!rejectedHeap0);
+    assert(std::string_view(rejectedHeap0.status().diagnosticId())
         == "RHI-ORIGINAL-REGISTRATION-KIND-CAPACITY");
     assert(device.memoryStats().allocatedBytes == before.allocatedBytes);
     heap.reset();
     assert(ticket.diagnostic());
-    auto next =
+    auto nextCreation =
         device.createMemoryHeap(req.sizeBytes, req.alignmentBytes, rhi::MemoryUsage::Transient);
+    auto next = nextCreation ? std::move(nextCreation).takeValue() : nullptr;
     assert(next && next->originalResourceRegistration().generation() > originalGeneration);
     device.retireOriginalDeviceLifetime();
     assert(device.validateOriginalResourceRegistration(*next));
@@ -150,7 +154,7 @@ void nullQuota()
     auto metadata = quota();
     prepare(*device, metadata);
     const auto baseline = metadata->liveBytes();
-    const auto req = device->queryTexturePlacementRequirements(textureDesc());
+    const auto req = device->queryTexturePlacementRequirements(textureDesc()).takeValue();
     const auto factory = [&]() {
         return device->createMemoryHeap(
             req.sizeBytes, req.alignmentBytes, rhi::MemoryUsage::Transient);
@@ -170,9 +174,12 @@ void nullQuota()
         assert(!device->memoryStats().allocatedBytes);
     }
     // A failed backend factory must return its canonical reservation too.
-    assert(!device->createMemoryHeap(0u, req.alignmentBytes, rhi::MemoryUsage::Transient));
+    const auto refused =
+        device->createMemoryHeap(0u, req.alignmentBytes, rhi::MemoryUsage::Transient);
+    assert(!refused && refused.status().diagnosticIdView() == "RHI-HEAP-SIZE-ZERO");
     assert(metadata->liveBytes() == baseline);
     assert(factory());
+    assert(refused.status().diagnosticIdView() == "RHI-HEAP-SIZE-ZERO");
     auto resourceQuota = core::makeShared<core::CpuMemoryQuota>(cpuBytes);
     {
         core::CpuMemoryQuotaLease full(resourceQuota, cpuBytes);
@@ -188,20 +195,22 @@ void nullQuota()
 void legacy()
 {
     auto device = rhi::createNullDevice();
-    assert(!device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, cpuBytes}, quota()));
+    assert(device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, cpuBytes}, quota()).ok());
     auto b = budget();
     b.heaps = {};
-    assert(!device->prepareOriginalResourceRegistration(b, quota()));
-    const auto req = device->queryTexturePlacementRequirements(textureDesc());
-    auto heap =
+    assert(device->prepareOriginalResourceRegistration(b, quota()).ok());
+    const auto req = device->queryTexturePlacementRequirements(textureDesc()).takeValue();
+    auto heapCreation =
         device->createMemoryHeap(req.sizeBytes, req.alignmentBytes, rhi::MemoryUsage::Transient);
+    auto heap = heapCreation ? std::move(heapCreation).takeValue() : nullptr;
     assert(heap && heap->originalResourceRegistration().diagnostic());
     assert(device->createPlacedTexture(textureDesc(), *heap, 0u));
     {
         auto owner = rhi::createNullDevice();
         prepare(*owner, quota());
-        auto registered =
+        auto registeredCreation =
             owner->createMemoryHeap(req.sizeBytes, req.alignmentBytes, rhi::MemoryUsage::Transient);
+        auto registered = registeredCreation ? std::move(registeredCreation).takeValue() : nullptr;
         assert(registered);
         const auto ticket = registered->originalResourceRegistration();
         owner.reset();
@@ -211,17 +220,19 @@ void legacy()
     {
         auto owner = rhi::createNullDevice();
         auto domain = quota();
-        assert(!owner->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, cpuBytes}, domain));
+        assert(owner->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, cpuBytes}, domain).ok());
         auto b = budget();
         b.heaps.maxHeaps = 2u;
         b.maxRetainedOwners = 5u;
-        assert(!owner->prepareOriginalResourceRegistration(b, quota()));
-        auto first =
+        assert(owner->prepareOriginalResourceRegistration(b, quota()).ok());
+        auto firstCreation =
             owner->createMemoryHeap(req.sizeBytes, req.alignmentBytes, rhi::MemoryUsage::Transient);
+        auto first = firstCreation ? std::move(firstCreation).takeValue() : nullptr;
         assert(first);
-        assert(!owner->createMemoryHeap(
-            req.sizeBytes, req.alignmentBytes, rhi::MemoryUsage::Transient));
-        assert(owner->lastOriginalResourceRegistrationDiagnostic()
+        auto rejectedHeap1 =
+            owner->createMemoryHeap(req.sizeBytes, req.alignmentBytes, rhi::MemoryUsage::Transient);
+        assert(!rejectedHeap1);
+        assert(std::string_view(rejectedHeap1.status().diagnosticId())
             == "RHI-ORIGINAL-REGISTRATION-OWNER-CAPACITY");
     }
 }

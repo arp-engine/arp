@@ -1,7 +1,6 @@
 #pragma once
 
-#include "rhi/frontend/completed_depth_read_input.h"
-#include "rhi/frontend/resource_leases.h"
+#include "rhi/frontend/resource/completed_depth_read_input.h"
 #include "rhi/gpu_commands.h"
 
 namespace arp::rhi {

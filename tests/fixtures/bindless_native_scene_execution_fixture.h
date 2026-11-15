@@ -3,7 +3,7 @@
 #include "bindless_scene_geometry_data_fixture.h"
 #include "bindless_scene_geometry_readback_fixture.h"
 #include "original_bindless_graphics_stream_fixture.h"
-#include "rhi/frontend/bindless_graphics_execution.h"
+#include "rhi/frontend/bindless/bindless_graphics_execution.h"
 
 #include <chrono>
 #include <cmath>

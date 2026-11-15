@@ -4,6 +4,7 @@ from tempfile import TemporaryDirectory
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 import hashlib
+import re
 import unittest
 from unittest.mock import patch
 
@@ -14,6 +15,27 @@ from rhi_backend_inventory import RhiBackendInventory, main
 
 
 class BackendInventoryTests(unittest.TestCase):
+    def test_public_lifecycle_receipts_do_not_include_owning_runtime(self):
+        root = Path(__file__).resolve().parents[2] / "src"
+        pending = [root / "rhi/gpu_device.h", root / "rhi/gpu_resources.h", root / "rhi/gpu_lifetime.h"]
+        seen = set()
+        forbidden = {"rhi/frontend/resource/resource_registration_runtime.h",
+                     "rhi/frontend/resource/resource_device_lifetime.h"}
+        while pending:
+            path = pending.pop()
+            if path in seen:
+                continue
+            seen.add(path)
+            for include in re.findall(r'^\s*#\s*include\s*"([^"\n]+)"',
+                                      path.read_text(encoding="utf-8-sig"), re.MULTILINE):
+                self.assertNotIn(include, forbidden, str(path))
+                self.assertFalse(include.startswith(("rhi/backends/", "rhi/conformance/")), str(path))
+                self.assertFalse(include.endswith(".inl"), str(path))
+                candidate = root / include
+                if candidate.is_file():
+                    pending.append(candidate)
+
+
     def test_repository_backend_switches_explicitly_cover_webgl(self):
         root = Path(__file__).resolve().parents[2]
         report = RhiBackendInventory(root).collect()

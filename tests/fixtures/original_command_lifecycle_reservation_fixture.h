@@ -1,6 +1,6 @@
 #pragma once
 #include "original_command_native_lifecycle_fixture.h"
-#include "rhi/frontend/command_recording.h"
+#include "rhi/frontend/command/command_recording.h"
 
 namespace arp::test {
 class OriginalCommandLifecycleReservationFixture final {

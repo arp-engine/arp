@@ -3,7 +3,8 @@
 #include "original_descriptor_buffer_binding_fixture.h"
 #include "original_descriptor_native_identity_fixture.h"
 #include "rhi/backends/webgpu/webgpu_backend_objects.h"
-#include "rhi/frontend/descriptor_buffer_write_validation.h"
+#include "rhi/frontend/descriptor/descriptor_buffer_write_validation.h"
+#include "rhi/frontend/pipeline/pipeline_creation_authority.h"
 #include "rhi/gpu_device.h"
 #if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)                                             \
     && defined(WGPU_POP_ERROR_SCOPE_CALLBACK_INFO_INIT)
@@ -157,7 +158,7 @@ public:
         rhi::DescriptorArenaDesc desc;
         desc.maxSets = 1u;
         desc.maxDescriptors = 1u;
-        auto arena = device.createDescriptorArena(desc);
+        auto arena = device.createDescriptorArena(desc).takeValue();
         assert(arena);
         rhi::DescriptorSetDesc set;
         set.layout.name = "whole-write Null validator";
@@ -165,7 +166,7 @@ public:
         binding.type = rhi::DescriptorType::StorageBuffer;
         binding.stages = rhi::ShaderStage::Compute;
         set.layout.bindings.push_back(binding);
-        auto object = arena->allocateDescriptorSet(set);
+        auto object = arena->allocateDescriptorSet(set).takeValue();
         assert(object);
         rhi::OriginalWholeDescriptorWriteRequest request{1u,
             true,

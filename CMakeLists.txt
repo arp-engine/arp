@@ -10,6 +10,8 @@ endif()
 
 project(AnimeRenderPipeline LANGUAGES C CXX)
 
+include(cmake/ArpWebMemoryViews.cmake)
+
 include(cmake/ShaderFileInputs.cmake)
 
 include(cmake/ArpWebRhiSelection.cmake)
@@ -49,7 +51,7 @@ function(arp_add_mingw_static_runtime target_name)
 endfunction()
 
 # Release Windows/Web consumers are strict AotOnly products.  Editor and
-# Debug builds retain the complete ScriptVM for differential testing and
+# Debug builds retain the complete Script for differential testing and
 # authoring, while production targets link only the host/plugin and semantic
 # AOT runtime layers.
 set(ARP_SCRIPT_AOT_ONLY_RELEASE FALSE)
@@ -62,9 +64,19 @@ set(ARP_IOS_BUNDLE_IDENTIFIER "com.animerenderpipeline.metal-smoke" CACHE STRING
     "Bundle identifier used by the generated iOS application target")
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
-    add_compile_options(-matomics -mbulk-memory -fexceptions)
-    add_link_options(-fexceptions -sDISABLE_EXCEPTION_CATCHING=0
-        "--js-library=${CMAKE_CURRENT_SOURCE_DIR}/src/scriptvm/runtime/wasm_random_get.js")
+    set(ARP_WEB_EXCEPTION_HANDLING "emscripten" CACHE STRING "Web exception ABI: emscripten or wasm")
+    set_property(CACHE ARP_WEB_EXCEPTION_HANDLING PROPERTY STRINGS emscripten wasm)
+    if(ARP_WEB_EXCEPTION_HANDLING STREQUAL "wasm")
+        add_compile_options(-fwasm-exceptions)
+        add_link_options(-fwasm-exceptions)
+    elseif(ARP_WEB_EXCEPTION_HANDLING STREQUAL "emscripten")
+        add_compile_options(-fexceptions)
+        add_link_options(-fexceptions -sDISABLE_EXCEPTION_CATCHING=0)
+    else()
+        message(FATAL_ERROR "ARP-WEB-EXCEPTION-ABI: expected emscripten or wasm")
+    endif()
+    add_compile_options(-matomics -mbulk-memory)
+    add_link_options("--js-library=${CMAKE_CURRENT_SOURCE_DIR}/src/script/runtime/wasm_random_get.js")
 endif()
 
 if(APPLE)
@@ -121,7 +133,7 @@ add_dependencies(arp_reflection_codegen_inheritance_contract_tests
     arp_reflection_codegen_inheritance_generated)
 target_include_directories(arp_reflection_codegen_inheritance_contract_tests PRIVATE . src tests)
 target_link_libraries(arp_reflection_codegen_inheritance_contract_tests PRIVATE
-    arp_reflection arp_scriptvm_runtime)
+    arp_reflection arp_script_runtime)
 target_compile_definitions(arp_reflection_codegen_inheritance_contract_tests PRIVATE
     ARP_REFLECTION_CODEGEN_INHERITANCE_META="${ARP_REFLECTION_CODEGEN_INHERITANCE_META}")
 
@@ -160,7 +172,7 @@ add_dependencies(arp_reflection_codegen_scene_object_contract_tests
     arp_reflection_codegen_scene_objects_generated)
 target_include_directories(arp_reflection_codegen_scene_object_contract_tests PRIVATE . src tests)
 target_link_libraries(arp_reflection_codegen_scene_object_contract_tests PRIVATE
-    arp_reflection arp_scriptvm_runtime arp_scene)
+    arp_reflection arp_script_runtime arp_scene)
 target_compile_definitions(arp_reflection_codegen_scene_object_contract_tests PRIVATE
     ARP_REFLECTION_CODEGEN_SCENE_OBJECT_META="${ARP_REFLECTION_CODEGEN_SCENE_OBJECT_META}")
 
@@ -290,10 +302,10 @@ function(arp_add_script_plugin)
     set(_arp_plugin_link_libraries ${ARP_PLUGIN_LINK_LIBRARIES})
     if(ARP_SCRIPT_AOT_ONLY_RELEASE)
         list(REMOVE_ITEM _arp_plugin_link_libraries
-            arp_scriptvm_runtime arp_scriptvm_ir arp_scriptvm_frontend arp_scriptvm_interpreter
-            arp_scriptvm_aot_tooling)
+            arp_script_runtime arp_script_ir arp_script_frontend arp_script_interpreter
+            arp_script_aot_tooling)
         list(APPEND _arp_plugin_link_libraries
-            arp_scriptvm_host_plugin_runtime)
+            arp_script_host_plugin_runtime)
     endif()
     if(CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
         add_library(${ARP_PLUGIN_TARGET} STATIC "${_arp_plugin_manifest_dir}/${_arp_plugin_source}")
@@ -433,14 +445,14 @@ target_include_directories(arp_core PUBLIC src)
 target_include_directories(arp_core PRIVATE 3rd/assimp-6.0.5/contrib/rapidjson/include)
 target_link_libraries(arp_core PUBLIC arp_core_foundation arp_network_http_transport)
 
-# Compiler installation and build-input snapshots belong to ScriptVM plugins.
-add_library(arp_scriptvm_plugin_build
-    src/scriptvm/plugin/plugin_host_text_reader.cpp
-    src/scriptvm/plugin/script_source_snapshot.cpp
-    src/scriptvm/plugin/immutable_build_input_snapshot.cpp
-    src/scriptvm/plugin/compiler_toolchain_layout.cpp)
-target_link_libraries(arp_scriptvm_plugin_build PUBLIC arp_core)
-target_include_directories(arp_scriptvm_plugin_build PUBLIC src)
+# Compiler installation and build-input snapshots belong to Script plugins.
+add_library(arp_script_plugin_build
+    src/script/plugin/plugin_host_text_reader.cpp
+    src/script/plugin/script_source_snapshot.cpp
+    src/script/plugin/immutable_build_input_snapshot.cpp
+    src/script/plugin/compiler_toolchain_layout.cpp)
+target_link_libraries(arp_script_plugin_build PUBLIC arp_core)
+target_include_directories(arp_script_plugin_build PUBLIC src)
 
 # Runtime domains have no dependency on procedural generation.
 add_library(arp_lod INTERFACE)
@@ -451,15 +463,6 @@ add_library(arp_terrain src/3d/terrain/terrain_runtime.cpp)
 target_include_directories(arp_terrain PUBLIC src)
 target_link_libraries(arp_terrain PUBLIC arp_lod arp_reflection)
 
-option(ARP_ENABLE_PCG "Build optional procedural generation and baking" ON)
-if(ARP_ENABLE_PCG)
-    add_library(arp_pcg
-        src/pcg/foliage_card_baker.cpp
-        src/pcg/procedural_textures.cpp
-        src/pcg/world_terrain.cpp)
-    target_include_directories(arp_pcg PUBLIC src)
-    target_link_libraries(arp_pcg PUBLIC arp_terrain arp_vegetation)
-endif()
 
 # Bundle manifest verification is intentionally synchronous and hashes every
 # staged file. Keep this security-critical loop optimized in Debug so a full
@@ -527,12 +530,14 @@ add_executable(arp_original_target_memory_tests tests/contract/original_target_m
 add_executable(arp_bindless_package_matrix_memory_tests tests/contract/bindless_package_matrix_memory_tests.cpp)
 add_executable(arp_bindless_package_push_memory_tests tests/contract/bindless_package_push_memory_tests.cpp)
 target_link_libraries(arp_bindless_package_push_memory_tests PRIVATE arp_rhi arp_rhi_semantics)
+target_link_libraries(arp_bindless_package_push_memory_tests PRIVATE arp_rhi_null)
 if(MSVC)
     target_compile_options(arp_bindless_package_push_memory_tests PRIVATE /UNDEBUG)
 else()
     target_compile_options(arp_bindless_package_push_memory_tests PRIVATE -UNDEBUG)
 endif()
 target_link_libraries(arp_bindless_package_matrix_memory_tests PRIVATE arp_rhi arp_rhi_semantics)
+target_link_libraries(arp_bindless_package_matrix_memory_tests PRIVATE arp_rhi_null)
 if(MSVC)
     target_compile_options(arp_bindless_package_matrix_memory_tests PRIVATE /UNDEBUG)
 else()
@@ -827,6 +832,11 @@ add_library(arp_animation
 target_include_directories(arp_animation PUBLIC src)
 target_link_libraries(arp_animation PUBLIC arp_core)
 
+add_library(arp_assets_polygon STATIC src/assets/mesh/polygon_triangulator.cpp)
+target_include_directories(arp_assets_polygon PUBLIC src PRIVATE 3rd/assimp-6.0.5/contrib/earcut-hpp)
+target_link_libraries(arp_assets_polygon PUBLIC arp_core)
+target_compile_features(arp_assets_polygon PUBLIC cxx_std_20)
+
 add_library(arp_assets
     src/assets/animated_mesh_source_import.cpp
     src/assets/animated_mesh_coordinate_conversion.cpp
@@ -960,6 +970,7 @@ target_include_directories(arp_reflection_native_scene_lifetime_smoke PRIVATE . 
 target_link_libraries(arp_reflection_native_scene_lifetime_smoke PRIVATE arp_scene)
 
 add_library(arp_physics
+    src/physics/3d/kinematic_capsule_controller.cpp
     src/physics/3d/backends/jolt/jolt_contact_listener_bridge.cpp
     src/physics/3d/backends/jolt/jolt_physics_world.cpp
     src/physics/3d/backends/jolt/jolt_shape_factory.cpp
@@ -979,7 +990,6 @@ endif()
 add_library(arp_3d
     src/3d/animator_component.cpp
     src/3d/bounds.cpp
-    src/3d/bvh.cpp
     src/3d/dynamic_aabb_tree.cpp
     src/3d/scene_3d_spatial_index.cpp
     src/3d/collider_component.cpp
@@ -994,20 +1004,23 @@ target_include_directories(arp_3d PUBLIC src)
 target_link_libraries(arp_3d PUBLIC arp_scene arp_animation arp_physics arp_resource)
 
 # Terrain scene integration sits above the independent terrain/3D runtime.
-# Keep it out of arp_terrain/arp_3d: renderer already consumes those targets.
-add_library(arp_terrain_scene_runtime src/3d/terrain/integration/terrain_scene_session.cpp)
+# Keep logical terrain ownership in this producer-side integration target.
+add_library(arp_terrain_scene_runtime
+    src/3d/terrain/integration/terrain_scene_session.cpp
+    src/3d/terrain/integration/terrain_scene_binding.cpp
+    src/3d/terrain/integration/scene_terrain_preparation.cpp
+)
 target_include_directories(arp_terrain_scene_runtime PUBLIC src)
-target_link_libraries(arp_terrain_scene_runtime PUBLIC arp_renderer arp_3d arp_resource)
+target_link_libraries(arp_terrain_scene_runtime PUBLIC arp_renderer arp_3d arp_resource arp_terrain)
 
 add_library(arp_2d
     src/2d/bounds.cpp
     src/2d/components.cpp
-    src/2d/sprite_resources.cpp
     src/2d/scene_2d_render_queue.cpp
     src/2d/scene_2d_streaming.cpp
 )
 target_include_directories(arp_2d PUBLIC src)
-target_link_libraries(arp_2d PUBLIC arp_scene)
+target_link_libraries(arp_2d PUBLIC arp_scene arp_sprite_resources)
 
 add_library(arp_input
     src/input/input.cpp
@@ -1015,15 +1028,17 @@ add_library(arp_input
 target_include_directories(arp_input PUBLIC src)
 target_link_libraries(arp_input PUBLIC arp_scene)
 
-add_library(arp_audio
-    src/audio/audio_components.cpp
+add_library(arp_audio_runtime
     src/audio/audio_cue_presenter.cpp
     src/audio/audio_importer.cpp
     src/audio/audio_system.cpp
     src/audio/miniaudio_backend.cpp
 )
-target_include_directories(arp_audio PUBLIC src 3rd/miniaudio)
-target_link_libraries(arp_audio PUBLIC arp_core arp_scene)
+target_include_directories(arp_audio_runtime PUBLIC src 3rd/miniaudio)
+target_link_libraries(arp_audio_runtime PUBLIC arp_core)
+add_library(arp_audio src/audio/audio_components.cpp)
+target_include_directories(arp_audio PUBLIC src)
+target_link_libraries(arp_audio PUBLIC arp_audio_runtime arp_scene)
 
 add_library(arp_resource
     src/resource/cooked_resource.cpp
@@ -1040,6 +1055,7 @@ add_library(arp_resource
     src/resource/asset_package_payload.cpp
     src/resource/asset_package_closure.cpp
     src/resource/mesh_asset_resources.cpp
+    src/resource/material_content_fingerprint.cpp
     src/resource/particle_asset_resources.cpp
     src/resource/prefab_asset_resources.cpp
     src/resource/resource_contract.cpp
@@ -1056,7 +1072,7 @@ add_library(arp_resource
     src/resource/vegetation_catalog_build_service.cpp
 )
 target_include_directories(arp_resource PUBLIC src tools/unity_import)
-target_link_libraries(arp_resource PUBLIC arp_reflection arp_assets arp_fkyaml_headers arp_audio arp_vegetation arp_terrain arp_shader)
+target_link_libraries(arp_resource PUBLIC arp_reflection arp_assets arp_fkyaml_headers arp_audio_runtime arp_vegetation arp_shader)
 
 add_library(arp_ui_font
     src/ui/ui_font.cpp
@@ -1067,18 +1083,37 @@ add_library(arp_ui_font
 target_include_directories(arp_ui_font PUBLIC src)
 target_link_libraries(arp_ui_font PUBLIC arp_core arp_freetype)
 
+add_library(arp_sprite_resources STATIC src/2d/sprite_resources.cpp)
+target_include_directories(arp_sprite_resources PUBLIC src)
+target_link_libraries(arp_sprite_resources PUBLIC arp_resource arp_assets)
+
+add_library(arp_ui_render_resources
+    src/ui/ui_atlas_metadata_resource.cpp
+    src/ui/ui_atlas_image_resource.cpp
+    src/ui/ui_font_set_resource.cpp
+    src/ui/ui_bitmap_font_resource.cpp
+)
+target_include_directories(arp_ui_render_resources PUBLIC src)
+target_link_libraries(arp_ui_render_resources PUBLIC arp_resource arp_ui_font arp_sprite_resources)
+
 add_library(arp_ui_runtime
     src/ui/ui.cpp
     src/ui/ui_control_events.cpp
-    src/ui/ui_atlas_image_resource.cpp
     src/ui/ui_document.cpp
     src/ui/ui_document_resource.cpp
     src/ui/ui_cooked_resources.cpp
-    src/ui/ui_font_set_resource.cpp
     src/ui/ui_theme_resource.cpp
 )
 target_include_directories(arp_ui_runtime PUBLIC src)
-target_link_libraries(arp_ui_runtime PUBLIC arp_input arp_scene arp_resource arp_ui_font arp_assets arp_fkyaml_headers)
+target_link_libraries(arp_ui_runtime PUBLIC arp_input arp_scene arp_resource arp_ui_font arp_assets arp_fkyaml_headers arp_ui_render_resources)
+
+# Authoring/theme/document composition is a UI presentation producer.
+# Neither GPU consumption nor the lower UI runtime imports this target.
+add_library(arp_ui_presentation_resources
+    src/ui/presentation/ui_startup_bundle_resource.cpp
+)
+target_include_directories(arp_ui_presentation_resources PUBLIC src)
+target_link_libraries(arp_ui_presentation_resources PUBLIC arp_ui_runtime arp_renderer)
 
 add_library(arp_gui
     src/gui/gui.cpp
@@ -1094,16 +1129,12 @@ target_link_libraries(arp_render_graph_rhi_plan PUBLIC arp_core)
 add_library(arp_render_graph
     src/renderer/render_graph/original_frame_graph_execution.cpp
     src/renderer/render_graph/frame_graph_ordered_execution.cpp
-    src/renderer/render_graph/conformance_sampled_recorder.cpp
-    src/renderer/render_graph/conformance_storage_mrt_recorder.cpp
     src/renderer/render_graph/compiled_retirement_source.cpp
     src/renderer/render_graph/frame_graph_resource_pool.cpp
-    src/renderer/render_graph/frame_graph_rhi_active_executor.cpp
     src/renderer/render_graph/frame_graph_rhi_diagnostics_adapter.cpp
     src/renderer/render_graph/frame_graph_uniform_ring_buffer.cpp
     src/renderer/render_graph/render_graph.cpp
     src/renderer/render_graph/frame_graph_compile_cache.cpp
-    src/renderer/render_graph/render_graph_resource_management_smoke.cpp
     src/renderer/render_graph/render_graph_topology_dump.cpp
     src/renderer/render_graph/transient_resource_allocator.cpp
 )
@@ -1119,7 +1150,6 @@ add_library(arp_renderer
     src/renderer/pipeline/basic_forward_contract.cpp
     src/renderer/pipeline/basic_forward_pipeline.cpp
     src/renderer/gui/gui_ordered_renderer.cpp
-    src/renderer/frame/executable_render_feature.cpp
     src/renderer/frame/render_frame_director.cpp
     src/renderer/frame/render_frame_intent.cpp
     src/renderer/frame/render_frame_payload_adapter.cpp
@@ -1131,20 +1161,17 @@ add_library(arp_renderer
     src/renderer/volumetric_fog/fog_contract.cpp
     src/renderer/volumetric_fog/volumetric_fog_feature.cpp
     src/renderer/particles/particle_texture_resource.cpp
+    src/renderer/particles/particle_renderer.cpp
     src/renderer/pipeline/render_pipeline.cpp
     src/renderer/pipeline/scene_runtime_pipeline_payload.cpp
     src/renderer/pipeline/scene_runtime_pipeline_rhi_parity.cpp
-    src/renderer/pipeline/scene_runtime_render_pipeline.cpp
     src/renderer/rhi_production_frame.cpp
     src/renderer/shader_package_reflection.cpp
-    src/renderer/scene_runtime_frame.cpp
     src/renderer/scene_runtime_frame_rhi_planner.cpp
     src/renderer/terrain_gpu_runtime.cpp
       src/renderer/terrain_gpu_rhi_uploader.cpp
       src/renderer/gi/ddgi_terrain_surface_gpu.cpp
       src/renderer/terrain_pbr_page_descriptors.cpp
-    src/renderer/terrain_scene_binding.cpp
-    src/renderer/scene_terrain_preparation.cpp
     src/renderer/terrain_vegetation_runtime.cpp
     src/renderer/terrain_vegetation_binding.cpp
     src/renderer/terrain_vegetation_draw_preparation.cpp
@@ -1152,61 +1179,73 @@ add_library(arp_renderer
     src/renderer/terrain_vegetation_gpu_upload.cpp
     src/renderer/terrain_vegetation_gpu_publication.cpp
     src/renderer/terrain_vegetation_submission.cpp
-    src/renderer/terrain_vegetation_rhi_runtime.cpp
-    src/renderer/vegetation_scene_runtime.cpp
     src/renderer/ui/ui_atlas_texture_resource.cpp
-    src/renderer/ui/ui_startup_bundle_resource.cpp
     src/renderer/visibility/depth_pyramid_renderer.cpp
 )
-target_link_libraries(arp_renderer PUBLIC arp_terrain arp_vegetation arp_render_graph arp_renderer_rhi_contracts arp_3d arp_2d arp_ui_runtime arp_assets arp_shader arp_resource)
+target_link_libraries(arp_renderer PUBLIC arp_vegetation arp_render_graph arp_renderer_rhi_contracts arp_ui_render_resources arp_assets arp_shader arp_resource)
+
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/ArpRhiContractLibraries.cmake")
+
+# Pure value/validation headers; no runtime/backend/conformance link dependency.
+add_library(arp_rhi_contracts INTERFACE)
+target_include_directories(arp_rhi_contracts INTERFACE src)
+target_link_libraries(arp_rhi_contracts INTERFACE arp_core)
+# Public descriptor validation reaches the shader artifact YAML contract.
+target_link_libraries(arp_rhi_contracts INTERFACE arp_fkyaml_headers)
+
+add_executable(arp_rhi_creation_requirements_tests
+    tests/contract/rhi_creation_requirements_tests.cpp)
+target_link_libraries(arp_rhi_creation_requirements_tests PRIVATE arp_rhi_semantics)
+arp_add_mingw_static_runtime(arp_rhi_creation_requirements_tests)
+if(MSVC)
+    target_compile_options(arp_rhi_creation_requirements_tests PRIVATE /UNDEBUG)
+else()
+    target_compile_options(arp_rhi_creation_requirements_tests PRIVATE -UNDEBUG)
+endif()
+add_test(NAME arp_rhi_creation_requirements_tests COMMAND arp_rhi_creation_requirements_tests)
 
 add_library(arp_rhi
-    src/rhi/backends/null/null_backend.cpp
-    src/rhi/backends/null/null_commands.cpp
-    src/rhi/backends/null/null_descriptors.cpp
-    src/rhi/backends/null/null_hidden_frame_smoke.cpp
-    src/rhi/backends/null/null_bindless.cpp
-    src/rhi/backends/null/null_pipelines.cpp
-    src/rhi/backends/null/null_resources.cpp
-    src/rhi/backends/null/null_swapchain.cpp
-    src/rhi/frontend/descriptor_cache.cpp
-    src/rhi/conformance/clear_workload.cpp
-    src/rhi/conformance/sampled_workload.cpp
-    src/rhi/conformance/storage_mrt_workload.cpp
-    src/rhi/conformance/matrix.cpp
-    src/rhi/conformance/runner.cpp
-    src/rhi/frontend/telemetry_debug_telemetry.cpp
-    src/rhi/frontend/command_push_constant_binding.cpp
-    src/rhi/frontend/webgpu_runtime_telemetry.cpp
-    src/rhi/frontend/descriptor_descriptors.cpp
-    src/rhi/frontend/bindless_command_source.cpp
-    src/rhi/frontend/command_source_assembly.cpp
-    src/rhi/semantics/bindless_lowering.cpp
-    src/rhi/frontend/bindless_snapshot.cpp
-    src/rhi/frontend/descriptor_completed_texture.cpp
-    src/rhi/frontend/descriptor_original_buffer_range.cpp
-    src/rhi/frontend/bindless_fault_domain.cpp
-    src/rhi/frontend/bindless_indirect_packet.cpp
-    src/rhi/frontend/bindless_shader_package.cpp
-    src/rhi/frontend/pipeline_package_reflection.cpp
-    src/rhi/frontend/generated_shader_package_input.cpp
-    src/rhi/frontend/pipeline_single_entry_input.cpp
-    src/rhi/frontend/pipeline_depth_table_lowering_validation.cpp
-    src/rhi/frontend/pipeline_graphics_input.cpp
-    src/rhi/frontend/bindless_authorization.cpp
-    src/rhi/frontend/bindless_compute_binding.cpp
-    src/rhi/frontend/bindless_root_fence_execution.cpp
-    src/rhi/frontend/bindless_initialized_buffer.cpp
-    src/rhi/frontend/bindless_binding_preparation.cpp
-    src/rhi/frontend/bindless_graphics_binding.cpp
-    src/rhi/frontend/fallback_planner.cpp
-    src/rhi/frontend/frame_validation.cpp
-    src/rhi/frontend/frame_resources.cpp
-    src/rhi/frontend/memory_lifetime_validation.cpp
-    src/rhi/frontend/resource_identity.cpp
-    src/rhi/frontend/transfer_texture_readback_batch.cpp
-    src/rhi/frontend/pipeline_cache.cpp
-    src/rhi/frontend/webgpu_runtime_profile.cpp
+    src/rhi/frontend/device/device_runtime.cpp
+    src/rhi/frontend/device/gpu_device.cpp
+    src/rhi/frontend/transfer/index_range_copy.cpp
+    src/rhi/frontend/submission/gpu_queue.cpp
+    src/rhi/frontend/command/command_recording.cpp
+    src/rhi/frontend/pipeline/pipeline_creation.cpp
+    src/rhi/frontend/device/device_resource_registration.cpp
+    src/rhi/frontend/pipeline/pipeline_validation.cpp
+    src/rhi/frontend/query/query_observation.cpp
+    src/rhi/frontend/transfer/cold_texture_initialization.cpp
+    src/rhi/frontend/descriptor/descriptor_cache.cpp
+    src/rhi/frontend/diagnostics/telemetry_debug_telemetry.cpp
+    src/rhi/frontend/diagnostics/webgpu_runtime_telemetry.cpp
+    src/rhi/frontend/descriptor/descriptor_descriptors.cpp
+    src/rhi/frontend/bindless/bindless_command_source.cpp
+    src/rhi/frontend/command/command_source_assembly.cpp
+    src/rhi/frontend/bindless/bindless_lowering.cpp
+    src/rhi/frontend/bindless/bindless_snapshot.cpp
+    src/rhi/frontend/descriptor/descriptor_completed_texture.cpp
+    src/rhi/frontend/descriptor/descriptor_set.cpp
+    src/rhi/frontend/descriptor/descriptor_original_buffer_range.cpp
+    src/rhi/frontend/bindless/bindless_fault_domain.cpp
+    src/rhi/frontend/bindless/bindless_indirect_packet.cpp
+    src/rhi/frontend/bindless/bindless_shader_package.cpp
+    src/rhi/frontend/pipeline/pipeline_package_reflection.cpp
+    src/rhi/frontend/pipeline/generated_shader_package_input.cpp
+    src/rhi/frontend/pipeline/pipeline_single_entry_input.cpp
+    src/rhi/frontend/pipeline/pipeline_depth_table_lowering_validation.cpp
+    src/rhi/frontend/pipeline/pipeline_graphics_input.cpp
+    src/rhi/frontend/bindless/bindless_authorization.cpp
+    src/rhi/frontend/bindless/bindless_extension.cpp
+    src/rhi/frontend/bindless/bindless_compute_binding.cpp
+    src/rhi/frontend/bindless/bindless_binding_preparation.cpp
+    src/rhi/frontend/bindless/bindless_graphics_binding.cpp
+    src/rhi/frontend/device/fallback_planner.cpp
+    src/rhi/frontend/frame/frame_validation.cpp
+    src/rhi/frontend/resource/resource_identity.cpp
+    src/rhi/frontend/transfer/transfer_texture_readback_batch.cpp
+    src/rhi/frontend/pipeline/pipeline_cache.cpp
+    src/rhi/frontend/pipeline/pipeline_lowering_input.cpp
+    src/rhi/frontend/device/webgpu_runtime_profile.cpp
 )
 target_include_directories(arp_rhi PUBLIC src)
 set(bindless_zero_base_identity "${CMAKE_CURRENT_BINARY_DIR}/generated/rhi/bindless_zero_base_identity.h")
@@ -1241,11 +1280,13 @@ add_custom_command(OUTPUT "${bindless_zero_base_identity}"
     VERBATIM)
 target_sources(arp_rhi PRIVATE "${bindless_zero_base_identity}")
 target_include_directories(arp_rhi PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated/rhi")
-target_link_libraries(arp_rhi PUBLIC arp_core arp_shader arp_reflection)
+target_link_libraries(arp_rhi PUBLIC arp_rhi_contracts arp_core)
+target_link_libraries(arp_rhi PRIVATE arp_shader)
 if(MINGW)
     # RHI ownership contracts instantiate more than COFF's small-object section
     # limit with GCC 16 Debug. Consumers instantiate the same public templates.
     target_compile_options(arp_rhi PUBLIC "-Wa,-mbig-obj")
+    target_compile_options(arp_rhi_contracts INTERFACE "-Wa,-mbig-obj")
 endif()
 # Real publications are generated by UnifiedIoValidation. A later configure
 # must not overwrite their hash-bound bytes with the legacy checked-in fixture.
@@ -1260,21 +1301,131 @@ endif()
 
 
 
-add_library(arp_rhi_semantics
-    src/rhi/semantics/gpu_timing_lowering.cpp
-    src/rhi/semantics/native_backend_capabilities.cpp
-    src/rhi/semantics/native_command_lowering.cpp
-    src/rhi/frontend/native_engine_fallback_bridge.cpp
-    src/rhi/semantics/native_pipeline_state_lowering.cpp
-    src/rhi/semantics/native_platform_lifecycle_lowering.cpp
-    src/rhi/semantics/push_constant_validation.cpp
-    src/rhi/semantics/viewport_scissor_validation.cpp
-    src/rhi/semantics/vulkan_device_capability_query.cpp
-    src/rhi/semantics/webgpu_canvas_lifecycle_bridge.cpp
-    src/rhi/semantics/webgpu_runtime_capability_bridge.cpp
+arp_add_rhi_semantics_library()
+target_link_libraries(arp_rhi PUBLIC arp_rhi_semantics)
+
+# Independent validator and workload libraries: runtime never links back to either.
+add_library(arp_rhi_null
+    src/rhi/backends/null/null_backend.cpp
+    src/rhi/backends/null/null_commands.cpp
+    src/rhi/backends/null/null_descriptors.cpp
+    src/rhi/backends/null/null_bindless.cpp
+    src/rhi/backends/null/null_pipelines.cpp
+    src/rhi/backends/null/null_resources.cpp
+    src/rhi/backends/null/null_swapchain.cpp
 )
-target_include_directories(arp_rhi_semantics PUBLIC src)
-target_link_libraries(arp_rhi_semantics PUBLIC arp_rhi)
+target_link_libraries(arp_rhi_null PUBLIC arp_rhi)
+
+# The hidden-frame driver is test-owned and shared by its actual consumers.
+add_library(arp_test_null_hidden_frame STATIC tests/fixtures/null_hidden_frame_fixture.cpp)
+target_include_directories(arp_test_null_hidden_frame PUBLIC . src)
+target_link_libraries(arp_test_null_hidden_frame PUBLIC arp_rhi_conformance)
+if(MSVC)
+    target_compile_options(arp_test_null_hidden_frame PRIVATE /UNDEBUG)
+else()
+    target_compile_options(arp_test_null_hidden_frame PRIVATE -UNDEBUG)
+endif()
+
+
+add_executable(arp_rhi_allocation_accounting_authority_tests
+    tests/contract/rhi_allocation_accounting_authority_tests.cpp)
+target_link_libraries(arp_rhi_allocation_accounting_authority_tests PRIVATE arp_rhi_null)
+arp_add_mingw_static_runtime(arp_rhi_allocation_accounting_authority_tests)
+if(MSVC)
+    target_compile_options(arp_rhi_allocation_accounting_authority_tests PRIVATE /UNDEBUG)
+else()
+    target_compile_options(arp_rhi_allocation_accounting_authority_tests PRIVATE -UNDEBUG)
+endif()
+add_test(NAME arp_rhi_allocation_accounting_authority_tests COMMAND arp_rhi_allocation_accounting_authority_tests)
+
+arp_add_rhi_conformance_library()
+arp_add_rhi_conformance_graph_fixture(arp_render_graph)
+
+# Validator accounting tests remain independent of native completion evidence.
+add_executable(arp_rhi_frame_resource_accounting_tests tests/integration/rhi_frame_resource_recycler_tests.cpp)
+add_executable(arp_rhi_memory_lifetime_validation_tests tests/contract/rhi_memory_lifetime_validation_tests.cpp)
+foreach(arp_accounting_test IN ITEMS arp_rhi_frame_resource_accounting_tests arp_rhi_memory_lifetime_validation_tests)
+    target_link_libraries(${arp_accounting_test} PRIVATE arp_rhi_conformance)
+    if(MSVC)
+        target_compile_options(${arp_accounting_test} PRIVATE /UNDEBUG)
+    else()
+        target_compile_options(${arp_accounting_test} PRIVATE -UNDEBUG)
+    endif()
+    arp_add_mingw_static_runtime(${arp_accounting_test})
+    add_test(NAME ${arp_accounting_test} COMMAND ${arp_accounting_test})
+endforeach()
+
+add_executable(arp_rhi_command_encoder_base_tests tests/integration/rhi_command_encoder_base_tests.cpp)
+target_link_libraries(arp_rhi_command_encoder_base_tests PRIVATE arp_rhi_null)
+arp_add_mingw_static_runtime(arp_rhi_command_encoder_base_tests)
+if(MSVC)
+    target_compile_options(arp_rhi_command_encoder_base_tests PRIVATE /UNDEBUG)
+else()
+    target_compile_options(arp_rhi_command_encoder_base_tests PRIVATE -UNDEBUG)
+endif()
+add_test(NAME arp_rhi_command_encoder_base_tests COMMAND arp_rhi_command_encoder_base_tests)
+
+add_executable(arp_rhi_recording_lifecycle_tests tests/contract/rhi_recording_lifecycle_tests.cpp)
+target_link_libraries(arp_rhi_recording_lifecycle_tests PRIVATE arp_rhi_null)
+target_include_directories(arp_rhi_recording_lifecycle_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+arp_add_mingw_static_runtime(arp_rhi_recording_lifecycle_tests)
+if(MSVC)
+    target_compile_options(arp_rhi_recording_lifecycle_tests PRIVATE /UNDEBUG)
+else()
+    target_compile_options(arp_rhi_recording_lifecycle_tests PRIVATE -UNDEBUG)
+endif()
+add_test(NAME arp_rhi_recording_lifecycle_tests COMMAND arp_rhi_recording_lifecycle_tests)
+
+add_executable(arp_rhi_operation_result_tests tests/contract/rhi_operation_result_tests.cpp)
+target_link_libraries(arp_rhi_operation_result_tests PRIVATE arp_rhi_contracts arp_core)
+arp_add_mingw_static_runtime(arp_rhi_operation_result_tests)
+if(MSVC)
+    target_compile_options(arp_rhi_operation_result_tests PRIVATE /UNDEBUG)
+else()
+    target_compile_options(arp_rhi_operation_result_tests PRIVATE -UNDEBUG)
+endif()
+add_test(NAME arp_rhi_operation_result_tests COMMAND arp_rhi_operation_result_tests)
+
+add_executable(arp_rhi_device_diagnostic_tests tests/contract/rhi_device_diagnostic_tests.cpp)
+target_link_libraries(arp_rhi_device_diagnostic_tests PRIVATE arp_rhi_null)
+arp_add_mingw_static_runtime(arp_rhi_device_diagnostic_tests)
+if(MSVC)
+    target_compile_options(arp_rhi_device_diagnostic_tests PRIVATE /UNDEBUG)
+else()
+    target_compile_options(arp_rhi_device_diagnostic_tests PRIVATE -UNDEBUG)
+endif()
+add_test(NAME arp_rhi_device_diagnostic_tests COMMAND arp_rhi_device_diagnostic_tests)
+
+add_executable(arp_rhi_device_runtime_tests tests/contract/rhi_device_runtime_tests.cpp)
+target_link_libraries(arp_rhi_device_runtime_tests PRIVATE arp_rhi_null)
+arp_add_mingw_static_runtime(arp_rhi_device_runtime_tests)
+if(MSVC)
+    target_compile_options(arp_rhi_device_runtime_tests PRIVATE /UNDEBUG)
+else()
+    target_compile_options(arp_rhi_device_runtime_tests PRIVATE -UNDEBUG)
+endif()
+add_test(NAME arp_rhi_device_runtime_tests COMMAND arp_rhi_device_runtime_tests)
+
+# A real link test: semantics must not acquire runtime/backend/conformance symbols.
+add_executable(arp_rhi_pipeline_authority_tests tests/contract/rhi_pipeline_authority_tests.cpp)
+target_link_libraries(arp_rhi_pipeline_authority_tests PRIVATE arp_rhi)
+arp_add_mingw_static_runtime(arp_rhi_pipeline_authority_tests)
+if(MSVC)
+    target_compile_options(arp_rhi_pipeline_authority_tests PRIVATE /UNDEBUG)
+else()
+    target_compile_options(arp_rhi_pipeline_authority_tests PRIVATE -UNDEBUG)
+endif()
+add_test(NAME arp_rhi_pipeline_authority_tests COMMAND arp_rhi_pipeline_authority_tests)
+
+add_executable(arp_rhi_semantics_link_tests tests/contract/rhi_semantics_link_tests.cpp)
+target_link_libraries(arp_rhi_semantics_link_tests PRIVATE arp_rhi_semantics)
+arp_add_mingw_static_runtime(arp_rhi_semantics_link_tests)
+if(MSVC)
+    target_compile_options(arp_rhi_semantics_link_tests PRIVATE /UNDEBUG)
+else()
+    target_compile_options(arp_rhi_semantics_link_tests PRIVATE -UNDEBUG)
+endif()
+add_test(NAME arp_rhi_semantics_link_tests COMMAND arp_rhi_semantics_link_tests)
 
 include(cmake/ArpWebGl.cmake)
 
@@ -1288,7 +1439,7 @@ add_library(arp_renderer_deployment
     src/renderer/deployment/webgpu_framegraph_runtime_bridge.cpp
 )
 target_include_directories(arp_renderer_deployment PUBLIC src)
-target_link_libraries(arp_renderer_deployment PUBLIC arp_rhi_semantics)
+target_link_libraries(arp_renderer_deployment PUBLIC arp_rhi_semantics PRIVATE arp_rhi)
 
 # Pure-value platform window mappings (neutral key tables, input bridge).
 # Kept out of arp_platform so contract tests can link them without the full
@@ -1310,7 +1461,6 @@ add_library(arp_platform
     src/platform/common/render_system_frame_loop.cpp
     src/platform/common/render_system_rhi_active_frame_loop.cpp
     src/platform/common/render_system_rhi_dry_run.cpp
-    src/platform/common/render_system_rhi_production_migration.cpp
     src/platform/common/render_system_rhi_startup_readiness.cpp
 )
 target_include_directories(arp_platform PUBLIC src)
@@ -1325,7 +1475,7 @@ if(ARP_EDITOR_WEBGL_PRODUCT)
         include(cmake/ArpWebGlRuntime.cmake)
         arp_add_webgl_runtime(arp_core arp_shader)
     endif()
-    target_link_libraries(arp_rhi_webgl PUBLIC arp_rhi arp_render_graph)
+    target_link_libraries(arp_rhi_webgl PUBLIC arp_rhi)
     target_sources(arp_platform PRIVATE src/platform/web/window_web.cpp src/platform/web/render_system_webgl.cpp)
     target_link_libraries(arp_platform PUBLIC arp_rhi_webgl)
 endif()
@@ -1373,35 +1523,30 @@ if(NOT APPLE AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
     add_library(arp_rhi_vulkan
         src/rhi/backends/vulkan/vulkan_allocator.cpp
         src/rhi/backends/vulkan/vulkan_command_objects.cpp
-        src/rhi/backends/vulkan/vulkan_commands.cpp
         src/rhi/backends/vulkan/vulkan_descriptors.cpp
         src/rhi/backends/vulkan/vulkan_device.cpp
         src/rhi/backends/vulkan/vulkan_graphics_pass.cpp
         src/rhi/backends/vulkan/vulkan_heap_placement.cpp
         src/rhi/backends/vulkan/vulkan_native_commands.cpp
-        src/rhi/backends/vulkan/vulkan_native_graphics_commands.cpp
-        src/rhi/backends/vulkan/vulkan_native_pipelines.cpp
         src/rhi/backends/vulkan/vulkan_native_resources.cpp
         src/rhi/backends/vulkan/vulkan_bindless_root.cpp
-        src/rhi/backends/vulkan/vulkan_original_bindless_command.cpp
-        src/rhi/backends/vulkan/vulkan_original_bindless_compute_execution.cpp
         src/rhi/backends/vulkan/vulkan_original_bindless_graphics_pass.cpp
         src/rhi/backends/vulkan/vulkan_original_texture_upload.cpp
-        src/rhi/backends/vulkan/vulkan_original_geometry_content.cpp
         src/rhi/backends/vulkan/vulkan_pipeline.cpp
         src/rhi/backends/vulkan/vulkan_query_pool.cpp
         src/rhi/backends/vulkan/vulkan_resources.cpp
         src/rhi/backends/vulkan/vulkan_runtime.cpp
         src/rhi/backends/vulkan/vulkan_original_device_native_loss.cpp
-        src/rhi/backends/vulkan/vulkan_conformance_clear.cpp
-        src/rhi/backends/vulkan/vulkan_conformance_sampled.cpp
-        src/rhi/backends/vulkan/vulkan_conformance_storage_mrt.cpp
+
+
+
         src/rhi/backends/vulkan/vulkan_staging_upload_pool.cpp
         src/rhi/backends/vulkan/vulkan_timeline_semaphore.cpp
         src/rhi/backends/vulkan/vulkan_swapchain.cpp
     )
     target_include_directories(arp_rhi_vulkan PUBLIC src)
-    target_link_libraries(arp_rhi_vulkan PUBLIC arp_rhi_semantics arp_shader)
+    target_link_libraries(arp_rhi_vulkan PUBLIC arp_rhi arp_shader)
+
 endif()
 
 set(ARP_RHI_METAL_PLATFORM_SOURCES)
@@ -1432,13 +1577,15 @@ else()
         src/rhi/backends/metal/metal_native_secondary_stub.cpp
         src/rhi/backends/metal/metal_native_features_stub.cpp
         src/rhi/backends/metal/metal_native_swapchain_stub.cpp
-        src/rhi/backends/metal/metal_staging_upload_pool.cpp
+        src/rhi/backends/metal/metal_staging_upload_pool_stub.cpp
     )
 endif()
 
 add_library(arp_rhi_metal
     src/rhi/backends/metal/metal_allocator.cpp
     src/rhi/backends/metal/metal_backend_commands.cpp
+    src/rhi/backends/metal/metal_native_commands_common.cpp
+    src/rhi/backends/metal/metal_staging_upload_pool.cpp
     src/rhi/backends/metal/metal_backend_descriptors.cpp
     src/rhi/backends/metal/metal_backend_objects.cpp
     src/rhi/backends/metal/metal_bindless_root.cpp
@@ -1456,14 +1603,13 @@ add_library(arp_rhi_metal
     src/rhi/backends/metal/metal_backend_queries.cpp
     src/rhi/backends/metal/metal_backend_pipelines.cpp
     src/rhi/backends/metal/metal_backend_swapchain.cpp
-    src/rhi/backends/metal/metal_commands.cpp
     src/rhi/backends/metal/metal_device.cpp
     src/rhi/backends/metal/metal_texture_readback.cpp
     src/rhi/backends/metal/metal_runtime_smoke.cpp
     ${ARP_RHI_METAL_PLATFORM_SOURCES}
 )
 target_include_directories(arp_rhi_metal PUBLIC src)
-target_link_libraries(arp_rhi_metal PUBLIC arp_rhi_semantics arp_shader)
+target_link_libraries(arp_rhi_metal PUBLIC arp_rhi arp_shader)
 if(APPLE)
     add_executable(arp_rhi_metal_pipeline_archive_tests tests/integration/rhi_metal_pipeline_archive_tests.mm)
     target_include_directories(arp_rhi_metal_pipeline_archive_tests PRIVATE src)
@@ -1476,6 +1622,7 @@ if(APPLE)
     add_executable(arp_rhi_metal_original_texture_upload_tests tests/integration/rhi_metal_original_texture_upload_tests.mm)
     target_include_directories(arp_rhi_metal_original_texture_upload_tests PRIVATE . src)
     target_link_libraries(arp_rhi_metal_original_texture_upload_tests PRIVATE arp_rhi_metal)
+    target_link_libraries(arp_rhi_metal_original_texture_upload_tests PRIVATE arp_rhi_null)
     target_compile_options(arp_rhi_metal_original_texture_upload_tests PRIVATE -UNDEBUG)
     add_test(NAME arp_rhi_metal_original_texture_upload_tests COMMAND arp_rhi_metal_original_texture_upload_tests)
     set_tests_properties(arp_rhi_metal_original_texture_upload_tests PROPERTIES TIMEOUT 120 ENVIRONMENT "MTL_DEBUG_LAYER=1")
@@ -1489,36 +1636,36 @@ add_library(arp_rhi_webgpu
     src/rhi/backends/webgpu/webgpu_allocator.cpp
     src/rhi/backends/webgpu/webgpu_backend_commands.cpp
     src/rhi/backends/webgpu/webgpu_backend_descriptors.cpp
-    src/rhi/backends/webgpu/webgpu_bindless_preparation.cpp
-    src/rhi/backends/webgpu/webgpu_bindless_root.cpp
     src/rhi/backends/webgpu/webgpu_original_geometry_content.cpp
     src/rhi/backends/webgpu/webgpu_backend_objects.cpp
     src/rhi/backends/webgpu/webgpu_backend_swapchain.cpp
     src/rhi/backends/webgpu/webgpu_binding_space_lowering.cpp
-    src/rhi/backends/webgpu/webgpu_original_depth_table_expansion_binding_space.cpp
     src/rhi/backends/webgpu/webgpu_commands.cpp
+    src/rhi/backends/webgpu/webgpu_original_depth_table_expansion_binding_space.cpp
     src/rhi/backends/webgpu/webgpu_device.cpp
     src/rhi/backends/webgpu/webgpu_native_commands.cpp
-    src/rhi/backends/webgpu/webgpu_prototype_batch.cpp
     src/rhi/backends/webgpu/webgpu_native_resources.cpp
     src/rhi/backends/webgpu/webgpu_native_runtime.cpp
+    src/rhi/backends/webgpu/webgpu_native_idle.cpp
+    src/rhi/backends/webgpu/webgpu_native_cold_texture.cpp
+    src/rhi/backends/webgpu/webgpu_native_cooperative_transaction.cpp
+    src/rhi/backends/webgpu/webgpu_native_texture_upload.cpp
+    src/rhi/backends/webgpu/webgpu_native_dynamic_offsets.cpp
     src/rhi/backends/webgpu/webgpu_native_swapchain.cpp
-    src/rhi/backends/webgpu/webgpu_native_transfer_commands.cpp
     src/rhi/backends/webgpu/webgpu_native_ordinary_physical_groups.cpp
     src/rhi/backends/webgpu/webgpu_native_ordinary_shader_validation.cpp
     src/rhi/backends/webgpu/webgpu_native_ordinary_scalar_compute_range.cpp
     src/rhi/backends/webgpu/webgpu_native_ordinary_graphics_triangle_range.cpp
-    src/rhi/backends/webgpu/webgpu_native_ordinary_recording.cpp
-    src/rhi/backends/webgpu/webgpu_native_ordinary_submission.cpp
     src/rhi/backends/webgpu/webgpu_native_command_preparation.cpp
-    src/rhi/backends/webgpu/webgpu_conformance_clear.cpp
-    src/rhi/backends/webgpu/webgpu_conformance_sampled.cpp
-    src/rhi/backends/webgpu/webgpu_conformance_storage_mrt.cpp
+
+
+
     src/rhi/backends/webgpu/webgpu_query_pool.cpp
     src/rhi/backends/webgpu/webgpu_staging_upload_pool.cpp
 )
 target_include_directories(arp_rhi_webgpu PUBLIC src)
-target_link_libraries(arp_rhi_webgpu PUBLIC arp_rhi_semantics arp_shader)
+target_link_libraries(arp_rhi_webgpu PUBLIC arp_rhi arp_shader)
+
 if(ARP_SELECTED_WEB_RHI STREQUAL "webgpu")
     target_compile_options(arp_rhi_webgpu PRIVATE --use-port=emdawnwebgpu)
     # Original device-loss registrations use the supported emscripten::val
@@ -1535,25 +1682,25 @@ endif()
 arp_add_script_plugin(
     MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/modules/arp.core_module.arpplugin"
     TARGET arp_script_plugin_core
-    LINK_LIBRARIES arp_scriptvm_runtime arp_scriptvm_ir arp_scriptvm_frontend arp_scriptvm_interpreter arp_scriptvm_aot_tooling)
+    LINK_LIBRARIES arp_script_runtime arp_script_ir arp_script_frontend arp_script_interpreter arp_script_aot_tooling)
 arp_add_script_plugin(
     MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/modules/arp.scene_module.arpplugin"
     TARGET arp_script_plugin_scene
-    LINK_LIBRARIES arp_scriptvm_runtime arp_scriptvm_ir arp_scriptvm_frontend arp_scriptvm_interpreter arp_scriptvm_aot_tooling arp_scene arp_2d)
+    LINK_LIBRARIES arp_script_runtime arp_script_ir arp_script_frontend arp_script_interpreter arp_script_aot_tooling arp_scene arp_2d)
 arp_add_script_plugin(
     MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/modules/arp.scene3d_module.arpplugin"
     TARGET arp_script_plugin_scene3d
-    LINK_LIBRARIES arp_scriptvm_runtime arp_scriptvm_ir arp_scriptvm_frontend arp_scriptvm_interpreter arp_scriptvm_aot_tooling arp_3d arp_resource)
+    LINK_LIBRARIES arp_script_runtime arp_script_ir arp_script_frontend arp_script_interpreter arp_script_aot_tooling arp_3d arp_resource)
 arp_add_script_plugin(
     MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/modules/arp.resources_module.arpplugin"
     TARGET arp_script_plugin_resources
     REFLECTION_OWNER arp_resource
-    LINK_LIBRARIES arp_resource arp_scriptvm_runtime arp_scriptvm_ir arp_scriptvm_frontend arp_scriptvm_interpreter arp_scriptvm_aot_tooling)
+    LINK_LIBRARIES arp_resource arp_script_runtime arp_script_ir arp_script_frontend arp_script_interpreter arp_script_aot_tooling)
 arp_add_script_plugin(
     MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/modules/arp.network_module.arpplugin"
     TARGET arp_script_plugin_network
     REFLECTION_OWNER arp_network
-    LINK_LIBRARIES arp_network arp_scriptvm_runtime arp_scriptvm_ir arp_scriptvm_frontend arp_scriptvm_interpreter arp_scriptvm_aot_tooling)
+    LINK_LIBRARIES arp_network arp_script_runtime arp_script_ir arp_script_frontend arp_script_interpreter arp_script_aot_tooling)
 
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
     add_executable(arp_rhi_webgpu_device_contract_tests
@@ -1571,6 +1718,11 @@ add_executable(arp_rhi_l1_webgpu_runtime_capability_bridge_tests
 target_include_directories(arp_rhi_l1_webgpu_runtime_capability_bridge_tests PRIVATE . src)
 target_link_libraries(arp_rhi_l1_webgpu_runtime_capability_bridge_tests PRIVATE
     arp_rhi_semantics arp_rhi)
+if(MSVC)
+    target_compile_options(arp_rhi_l1_webgpu_runtime_capability_bridge_tests PRIVATE /UNDEBUG)
+else()
+    target_compile_options(arp_rhi_l1_webgpu_runtime_capability_bridge_tests PRIVATE -UNDEBUG)
+endif()
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
     target_compile_definitions(arp_rhi_l1_webgpu_runtime_capability_bridge_tests PRIVATE
         ARP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
@@ -1653,19 +1805,18 @@ if(NOT ARP_SCRIPT_AOT_ONLY_RELEASE
    AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
     add_executable(arp_asset_importer_script_unit_tests
         tests/unit/asset_importer_script_module_tests.cpp
-        tools/asset_importer/script_runner.cpp
     )
     add_executable(arp_script_source_dependency_tests
         tests/unit/script_source_dependency_tests.cpp
         tools/asset_importer/script_runner.cpp)
     target_include_directories(arp_script_source_dependency_tests PRIVATE . src 3rd/fkYAML/include)
-    target_link_libraries(arp_script_source_dependency_tests PRIVATE arp_scriptvm_runtime)
+    target_link_libraries(arp_script_source_dependency_tests PRIVATE arp_script_runtime)
     target_compile_definitions(arp_script_source_dependency_tests PRIVATE ARP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
     if(MINGW)
         target_link_options(arp_script_source_dependency_tests PRIVATE -static-libstdc++ -static-libgcc)
     endif()
     add_test(NAME arp_script_source_dependency_tests COMMAND arp_script_source_dependency_tests)
-    set_tests_properties(arp_script_source_dependency_tests PROPERTIES TIMEOUT 30 LABELS "scriptvm;source-modules")
+    set_tests_properties(arp_script_source_dependency_tests PROPERTIES TIMEOUT 30 LABELS "script;source-modules")
     target_include_directories(arp_asset_importer_script_unit_tests PRIVATE
         . src 3rd/fkYAML/include)
     target_link_libraries(arp_asset_importer_script_unit_tests PRIVATE arp_engine)
@@ -1681,7 +1832,6 @@ if(NOT ARP_SCRIPT_AOT_ONLY_RELEASE
 
     add_executable(arp_asset_importer_script_smoke
         tests/smoke/asset_importer_script_smoke.cpp
-        tools/asset_importer/script_runner.cpp
     )
     target_include_directories(arp_asset_importer_script_smoke PRIVATE
         . src 3rd/fkYAML/include)
@@ -1700,14 +1850,6 @@ if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
     target_compile_definitions(arp_platform_capabilities PRIVATE ARP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 endif()
 
-add_executable(arp_terrain_heightfield_tests
-    tests/integration/terrain_heightfield_tests.cpp
-)
-target_include_directories(arp_terrain_heightfield_tests PRIVATE . src)
-target_link_libraries(arp_terrain_heightfield_tests PRIVATE arp_core)
-if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
-    target_compile_definitions(arp_terrain_heightfield_tests PRIVATE ARP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
-endif()
 
 add_executable(arp_terrain_streamer_stitch_tests
     tests/integration/terrain_streamer_stitch_tests.cpp
@@ -1724,7 +1866,7 @@ target_include_directories(arp_vegetation_catalog_serialization_tests PRIVATE . 
 target_link_libraries(arp_vegetation_catalog_serialization_tests PRIVATE arp_resource)
 if(EMSCRIPTEN OR APPLE)
     target_link_libraries(arp_vegetation_catalog_serialization_tests PRIVATE
-        arp_scriptvm_host_plugin_runtime arp_3d)
+        arp_script_host_plugin_runtime arp_3d)
 endif()
 if(MSVC)
     target_compile_options(arp_vegetation_catalog_serialization_tests PRIVATE /UNDEBUG)
@@ -1753,9 +1895,9 @@ add_test(NAME arp_static_glb_geometry_smoke COMMAND arp_static_glb_geometry_cont
 add_executable(arp_vegetation_catalog_cooked_tests tests/contract/vegetation_catalog_cooked_tests.cpp)
 target_include_directories(arp_vegetation_catalog_cooked_tests PRIVATE . src)
 if(EMSCRIPTEN OR APPLE)
-    target_link_libraries(arp_vegetation_catalog_cooked_tests PRIVATE arp_resource arp_scriptvm_host_plugin_runtime arp_3d)
+    target_link_libraries(arp_vegetation_catalog_cooked_tests PRIVATE arp_resource arp_script_host_plugin_runtime arp_3d)
 else()
-    target_link_libraries(arp_vegetation_catalog_cooked_tests PRIVATE "$<LINK_GROUP:RESCAN,arp_resource,arp_scriptvm_host_plugin_runtime,arp_3d>")
+    target_link_libraries(arp_vegetation_catalog_cooked_tests PRIVATE "$<LINK_GROUP:RESCAN,arp_resource,arp_script_host_plugin_runtime,arp_3d,arp_ui_render_resources,arp_sprite_resources>")
 endif()
 if(MSVC)
     target_compile_options(arp_vegetation_catalog_cooked_tests PRIVATE /UNDEBUG)
@@ -1819,9 +1961,9 @@ target_include_directories(arp_terrain_asset_build_service_tests PRIVATE . src)
 foreach(_arp_terrain_tool_target IN ITEMS arp_terrain_asset_tool arp_terrain_asset_build_service_tests
     arp_terrain_asset_resource_contract_tests)
     if(EMSCRIPTEN OR APPLE)
-        target_link_libraries(${_arp_terrain_tool_target} PRIVATE arp_resource arp_scriptvm_host_plugin_runtime arp_3d)
+        target_link_libraries(${_arp_terrain_tool_target} PRIVATE arp_resource arp_script_host_plugin_runtime arp_3d)
     else()
-        target_link_libraries(${_arp_terrain_tool_target} PRIVATE "$<LINK_GROUP:RESCAN,arp_resource,arp_scriptvm_host_plugin_runtime,arp_3d>")
+        target_link_libraries(${_arp_terrain_tool_target} PRIVATE "$<LINK_GROUP:RESCAN,arp_resource,arp_script_host_plugin_runtime,arp_3d,arp_ui_render_resources,arp_sprite_resources>")
     endif()
 endforeach()
 if(MSVC)
@@ -1846,10 +1988,10 @@ add_executable(arp_prefab_asset_resource_contract_tests
 target_include_directories(arp_prefab_asset_resource_contract_tests PRIVATE . src)
 if(EMSCRIPTEN OR APPLE)
     target_link_libraries(arp_prefab_asset_resource_contract_tests PRIVATE
-        arp_resource arp_scriptvm_host_plugin_runtime arp_3d)
+        arp_resource arp_script_host_plugin_runtime arp_3d)
 else()
     target_link_libraries(arp_prefab_asset_resource_contract_tests PRIVATE
-        "$<LINK_GROUP:RESCAN,arp_resource,arp_scriptvm_host_plugin_runtime,arp_3d>")
+        "$<LINK_GROUP:RESCAN,arp_resource,arp_script_host_plugin_runtime,arp_3d,arp_ui_render_resources,arp_sprite_resources>")
 endif()
 if(MSVC)
     target_compile_options(arp_prefab_asset_resource_contract_tests PRIVATE /UNDEBUG)
@@ -1866,10 +2008,10 @@ add_executable(arp_resource_manager_contract_tests
 target_include_directories(arp_resource_manager_contract_tests PRIVATE . src)
 if(EMSCRIPTEN OR APPLE)
     target_link_libraries(arp_resource_manager_contract_tests PRIVATE
-        arp_resource arp_scriptvm_host_plugin_runtime arp_3d)
+        arp_resource arp_script_host_plugin_runtime arp_3d)
 else()
     target_link_libraries(arp_resource_manager_contract_tests PRIVATE
-        "$<LINK_GROUP:RESCAN,arp_resource,arp_scriptvm_host_plugin_runtime,arp_3d>")
+        "$<LINK_GROUP:RESCAN,arp_resource,arp_script_host_plugin_runtime,arp_3d,arp_ui_render_resources,arp_sprite_resources>")
 endif()
 if(MSVC)
     target_compile_options(arp_resource_manager_contract_tests PRIVATE /UNDEBUG)
@@ -1886,10 +2028,10 @@ foreach(resource_contract material_resource_fingerprint resource_reload_contract
     target_include_directories(arp_${resource_contract}_tests PRIVATE . src)
     if(EMSCRIPTEN OR APPLE)
         target_link_libraries(arp_${resource_contract}_tests PRIVATE
-            arp_resource arp_scriptvm_host_plugin_runtime arp_3d)
+            arp_resource arp_script_host_plugin_runtime arp_3d)
     else()
         target_link_libraries(arp_${resource_contract}_tests PRIVATE
-            "$<LINK_GROUP:RESCAN,arp_resource,arp_scriptvm_host_plugin_runtime,arp_3d>")
+            "$<LINK_GROUP:RESCAN,arp_resource,arp_script_host_plugin_runtime,arp_3d,arp_ui_render_resources,arp_sprite_resources>")
     endif()
     if(MSVC)
         target_compile_options(arp_${resource_contract}_tests PRIVATE /UNDEBUG)
@@ -1904,10 +2046,10 @@ add_executable(arp_internal_asset_package_contract_tests
 target_include_directories(arp_internal_asset_package_contract_tests PRIVATE . src)
 if(EMSCRIPTEN OR APPLE)
     target_link_libraries(arp_internal_asset_package_contract_tests PRIVATE
-        arp_resource arp_scriptvm_host_plugin_runtime arp_3d)
+        arp_resource arp_script_host_plugin_runtime arp_3d)
 else()
     target_link_libraries(arp_internal_asset_package_contract_tests PRIVATE
-        "$<LINK_GROUP:RESCAN,arp_resource,arp_scriptvm_host_plugin_runtime,arp_3d>")
+        "$<LINK_GROUP:RESCAN,arp_resource,arp_script_host_plugin_runtime,arp_3d,arp_ui_render_resources,arp_sprite_resources>")
 endif()
 if(MSVC)
     target_compile_options(arp_internal_asset_package_contract_tests PRIVATE /UNDEBUG)
@@ -1931,15 +2073,30 @@ add_executable(arp_renderer_data_model_tests
     tests/integration/renderer_data_model_tests.cpp
 )
 target_include_directories(arp_renderer_data_model_tests PRIVATE . src)
-target_link_libraries(arp_renderer_data_model_tests PRIVATE arp_renderer arp_rhi arp_rhi_semantics)
+target_link_libraries(arp_renderer_data_model_tests PRIVATE arp_renderer arp_terrain arp_rhi arp_rhi_semantics)
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
     target_compile_definitions(arp_renderer_data_model_tests PRIVATE ARP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 endif()
+
+add_executable(arp_renderer_rhi_production_frame_tests
+    tests/integration/renderer_rhi_production_frame_tests.cpp)
+target_include_directories(arp_renderer_rhi_production_frame_tests PRIVATE . src)
+target_link_libraries(arp_renderer_rhi_production_frame_tests PRIVATE arp_renderer arp_rhi_null)
+arp_add_mingw_static_runtime(arp_renderer_rhi_production_frame_tests)
+if(MSVC)
+    target_compile_options(arp_renderer_rhi_production_frame_tests PRIVATE /UNDEBUG)
+else()
+    target_compile_options(arp_renderer_rhi_production_frame_tests PRIVATE -UNDEBUG)
+endif()
+add_test(NAME arp_renderer_rhi_production_frame_tests COMMAND arp_renderer_rhi_production_frame_tests)
+set_tests_properties(arp_renderer_rhi_production_frame_tests PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_BINARY_DIR}")
 
 add_executable(arp_mesh_section_spatial_partition_tests
     tests/contract/mesh_section_spatial_partition_tests.cpp)
 target_include_directories(arp_mesh_section_spatial_partition_tests PRIVATE . src)
 target_link_libraries(arp_mesh_section_spatial_partition_tests PRIVATE arp_core arp_rhi arp_rhi_semantics)
+target_link_libraries(arp_mesh_section_spatial_partition_tests PRIVATE arp_rhi_null)
 if(MSVC)
     target_compile_options(arp_mesh_section_spatial_partition_tests PRIVATE /UNDEBUG)
 else()
@@ -1950,33 +2107,13 @@ add_test(NAME arp_mesh_section_spatial_partition_tests COMMAND arp_mesh_section_
 add_executable(arp_static_mesh_source_ranges_tests tests/contract/static_mesh_source_ranges_tests.cpp)
 target_include_directories(arp_static_mesh_source_ranges_tests PRIVATE . src)
 target_link_libraries(arp_static_mesh_source_ranges_tests PRIVATE arp_core arp_rhi arp_rhi_semantics)
+target_link_libraries(arp_static_mesh_source_ranges_tests PRIVATE arp_rhi_null)
 if(MSVC)
     target_compile_options(arp_static_mesh_source_ranges_tests PRIVATE /UNDEBUG)
 else()
     target_compile_options(arp_static_mesh_source_ranges_tests PRIVATE -UNDEBUG)
 endif()
 add_test(NAME arp_static_mesh_source_ranges_tests COMMAND arp_static_mesh_source_ranges_tests)
-
-add_executable(arp_immutable_mesh_upload_tests tests/contract/immutable_mesh_upload_tests.cpp)
-target_include_directories(arp_immutable_mesh_upload_tests PRIVATE . src)
-target_link_libraries(arp_immutable_mesh_upload_tests PRIVATE arp_core arp_rhi arp_rhi_semantics)
-if(MSVC)
-    target_compile_options(arp_immutable_mesh_upload_tests PRIVATE /UNDEBUG)
-else()
-    target_compile_options(arp_immutable_mesh_upload_tests PRIVATE -UNDEBUG)
-endif()
-add_test(NAME arp_immutable_mesh_upload_tests COMMAND arp_immutable_mesh_upload_tests)
-
-add_executable(arp_static_mesh_shadow_lod_gpu_tests tests/contract/static_mesh_shadow_lod_gpu_tests.cpp)
-target_include_directories(arp_static_mesh_shadow_lod_gpu_tests PRIVATE . src)
-target_link_libraries(arp_static_mesh_shadow_lod_gpu_tests PRIVATE arp_core arp_rhi arp_rhi_semantics)
-if(MSVC)
-    target_compile_options(arp_static_mesh_shadow_lod_gpu_tests PRIVATE /UNDEBUG)
-else()
-    target_compile_options(arp_static_mesh_shadow_lod_gpu_tests PRIVATE -UNDEBUG)
-endif()
-add_test(NAME arp_static_mesh_shadow_lod_gpu_tests COMMAND arp_static_mesh_shadow_lod_gpu_tests)
-
 
 add_executable(arp_orthographic_error_projection_tests tests/contract/orthographic_error_projection_tests.cpp)
 target_include_directories(arp_orthographic_error_projection_tests PRIVATE . src)
@@ -1991,6 +2128,7 @@ add_test(NAME arp_orthographic_error_projection_tests COMMAND arp_orthographic_e
 add_executable(arp_perspective_surface_error_projection_tests tests/contract/perspective_surface_error_projection_tests.cpp)
 target_include_directories(arp_perspective_surface_error_projection_tests PRIVATE . src)
 target_link_libraries(arp_perspective_surface_error_projection_tests PRIVATE arp_core arp_rhi arp_rhi_semantics)
+target_link_libraries(arp_perspective_surface_error_projection_tests PRIVATE arp_rhi_null)
 if(MSVC)
     target_compile_options(arp_perspective_surface_error_projection_tests PRIVATE /UNDEBUG)
 else()
@@ -2110,12 +2248,15 @@ if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
     target_compile_definitions(arp_render_thread_contract_tests PRIVATE ARP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 endif()
 
-add_executable(arp_rhi_swapchain_contract_tests tests/contract/rhi_swapchain_contract_tests.cpp)
+add_executable(arp_rhi_swapchain_contract_tests tests/contract/rhi_swapchain_contract_tests.cpp
+    tests/fixtures/render_graph_resource_management_smoke.cpp)
 add_executable(arp_rhi_color_blend_tests tests/contract/rhi_color_blend_tests.cpp)
 target_link_libraries(arp_rhi_color_blend_tests PRIVATE arp_rhi arp_rhi_semantics)
+target_link_libraries(arp_rhi_color_blend_tests PRIVATE arp_rhi_null)
 arp_add_mingw_static_runtime(arp_rhi_color_blend_tests)
 target_include_directories(arp_rhi_swapchain_contract_tests PRIVATE . src)
-target_link_libraries(arp_rhi_swapchain_contract_tests PRIVATE arp_rhi arp_rhi_semantics)
+target_link_libraries(arp_rhi_swapchain_contract_tests PRIVATE arp_render_graph arp_rhi arp_rhi_semantics)
+target_link_libraries(arp_rhi_swapchain_contract_tests PRIVATE arp_rhi_null)
 add_executable(arp_rhi_frame_slot_state_machine_tests
     tests/integration/rhi_frame_slot_state_machine_tests.cpp)
 target_include_directories(arp_rhi_frame_slot_state_machine_tests PRIVATE . src)
@@ -2135,6 +2276,7 @@ add_executable(arp_rhi_command_contract_tests
 )
 target_include_directories(arp_rhi_command_contract_tests PRIVATE . src)
 target_link_libraries(arp_rhi_command_contract_tests PRIVATE arp_rhi arp_rhi_semantics)
+target_link_libraries(arp_rhi_command_contract_tests PRIVATE arp_rhi_null)
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
     target_compile_definitions(arp_rhi_command_contract_tests PRIVATE ARP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 endif()
@@ -2146,122 +2288,13 @@ if(MSVC)
 else()
     target_compile_options(arp_core_utf8_tests PRIVATE -UNDEBUG)
 endif()
-add_test(NAME arp_core_utf8_tests COMMAND arp_core_utf8_tests)
-
-add_executable(arp_core_mutation_journal_tests tests/unit/mutation_journal_tests.cpp)
-target_link_libraries(arp_core_mutation_journal_tests PRIVATE arp_core)
-if(MSVC)
-    target_compile_options(arp_core_mutation_journal_tests PRIVATE /UNDEBUG)
-else()
-    target_compile_options(arp_core_mutation_journal_tests PRIVATE -UNDEBUG)
-endif()
-add_test(NAME arp_core_mutation_journal_tests COMMAND arp_core_mutation_journal_tests)
-
-add_executable(arp_core_page_slice_allocator_tests
-    tests/unit/core_page_slice_allocator_tests.cpp)
-target_link_libraries(arp_core_page_slice_allocator_tests PRIVATE arp_core)
-add_executable(arp_core_memory_budget_ledger_tests
-    tests/perf/core_memory_budget_ledger_tests.cpp)
-target_link_libraries(arp_core_memory_budget_ledger_tests PRIVATE arp_core)
-add_executable(arp_rhi_recorded_staging_upload_tests
-    tests/unit/recorded_staging_upload_tests.cpp)
-target_include_directories(arp_rhi_recorded_staging_upload_tests PRIVATE src)
-target_link_libraries(arp_rhi_recorded_staging_upload_tests PRIVATE arp_core arp_rhi)
-foreach(recorded_staging_test IN ITEMS
-        arp_core_page_slice_allocator_tests arp_core_memory_budget_ledger_tests
-        arp_rhi_recorded_staging_upload_tests)
-    if(MSVC)
-        target_compile_options(${recorded_staging_test} PRIVATE /UNDEBUG)
-    else()
-        target_compile_options(${recorded_staging_test} PRIVATE -UNDEBUG)
-    endif()
-    add_test(NAME ${recorded_staging_test} COMMAND ${recorded_staging_test})
-endforeach()
-
-add_executable(arp_core_atomic_file_precondition_tests tests/unit/atomic_file_precondition_tests.cpp)
-target_include_directories(arp_core_atomic_file_precondition_tests PRIVATE .)
-target_link_libraries(arp_core_atomic_file_precondition_tests PRIVATE arp_core arp_fkyaml_headers)
-target_compile_options(arp_core_atomic_file_precondition_tests PRIVATE -UNDEBUG)
-add_test(NAME arp_core_atomic_file_precondition_tests COMMAND arp_core_atomic_file_precondition_tests)
-add_test(NAME arp_core_atomic_file_precondition_smoke COMMAND arp_core_atomic_file_precondition_tests --smoke)
-set_tests_properties(arp_core_atomic_file_precondition_tests arp_core_atomic_file_precondition_smoke PROPERTIES TIMEOUT 60)
-
-add_executable(arp_core_atomic_capacity_tests tests/unit/atomic_capacity_tests.cpp)
-target_link_libraries(arp_core_atomic_capacity_tests PRIVATE arp_core)
-target_compile_options(arp_core_atomic_capacity_tests PRIVATE -UNDEBUG)
-add_test(NAME arp_core_atomic_capacity_tests COMMAND arp_core_atomic_capacity_tests)
-
-add_executable(arp_core_bounded_retention_tests tests/unit/bounded_retention_tests.cpp)
-target_link_libraries(arp_core_bounded_retention_tests PRIVATE arp_core)
-add_executable(arp_core_versioned_shared_owner_tests tests/unit/versioned_shared_owner_tests.cpp)
-target_link_libraries(arp_core_versioned_shared_owner_tests PRIVATE arp_core)
-add_test(NAME arp_core_versioned_shared_owner_tests COMMAND arp_core_versioned_shared_owner_tests)
-if(MSVC)
-    target_compile_options(arp_core_versioned_shared_owner_tests PRIVATE /UNDEBUG)
-else()
-    target_compile_options(arp_core_versioned_shared_owner_tests PRIVATE -UNDEBUG)
-endif()
-add_executable(arp_rhi_command_retention_contract_tests tests/contract/rhi_command_retention_contract_tests.cpp)
-target_link_libraries(arp_rhi_command_retention_contract_tests PRIVATE arp_rhi arp_rhi_semantics arp_rhi_webgpu)
-add_test(NAME arp_rhi_command_recording_api_inventory_tests
-    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/command_recording_api_inventory_test.py")
-add_test(NAME arp_rhi_package_layout_tests
-    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/rhi_package_layout_test.py")
-add_test(NAME arp_bindless_finite_lifecycle_acceptance_tests
-    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/bindless_finite_lifecycle_acceptance_test.py")
-add_test(NAME arp_bindless_finite_lifecycle_evidence_tests
-    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/bindless_finite_lifecycle_evidence_test.py")
-add_test(NAME arp_bindless_webgpu_lifecycle_driver_tests
-    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/bindless_webgpu_lifecycle_driver_test.py")
-add_test(NAME arp_browser_http_port_tests
-    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/browser_http_port_test.py")
-add_test(NAME arp_wgsl_struct_syntax_tests
-    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/wgsl_struct_syntax_test.py")
-add_test(NAME arp_webgpu_shader_trace_tests
-    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/webgpu_shader_trace_tests.py")
-add_test(NAME arp_rhi_source_style_tests
-    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/rhi_source_style_test.py")
-add_test(NAME arp_rhi_abstract_root_inventory_tests
-    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/rhi_abstract_root_inventory_test.py")
-add_executable(arp_rhi_vertex_input_contract_tests tests/contract/rhi_vertex_input_contract_tests.cpp)
-target_link_libraries(arp_rhi_vertex_input_contract_tests PRIVATE arp_rhi arp_shader)
-add_executable(arp_rhi_index_input_contract_tests tests/contract/rhi_index_input_contract_tests.cpp)
-target_link_libraries(arp_rhi_index_input_contract_tests PRIVATE arp_rhi)
-add_executable(arp_rhi_indirect_argument_contract_tests tests/contract/rhi_indirect_argument_contract_tests.cpp)
-target_link_libraries(arp_rhi_indirect_argument_contract_tests PRIVATE arp_rhi)
-add_executable(arp_rhi_gpu_indirect_producer_contract_tests tests/contract/rhi_gpu_indirect_producer_contract_tests.cpp)
-target_link_libraries(arp_rhi_gpu_indirect_producer_contract_tests PRIVATE arp_rhi)
-add_executable(arp_rhi_zero_base_indirect_source_contract_tests tests/contract/rhi_zero_base_indirect_source_contract_tests.cpp)
-target_link_libraries(arp_rhi_zero_base_indirect_source_contract_tests PRIVATE arp_rhi arp_rhi_semantics)
-add_executable(arp_rhi_metal_buffer_pointee_contract_tests tests/contract/rhi_metal_buffer_pointee_contract_tests.cpp)
-target_link_libraries(arp_rhi_metal_buffer_pointee_contract_tests PRIVATE arp_rhi)
-add_executable(arp_rhi_graphics_storage_write_contract_tests tests/contract/rhi_graphics_storage_write_contract_tests.cpp)
-target_link_libraries(arp_rhi_graphics_storage_write_contract_tests PRIVATE arp_rhi)
-if(TARGET arp_single_entry_shader_fixture)
-    add_dependencies(arp_rhi_vertex_input_contract_tests arp_single_entry_shader_fixture)
-    add_test(NAME arp_rhi_vertex_input_artifact_tests COMMAND arp_rhi_vertex_input_contract_tests
-        "${CMAKE_CURRENT_BINARY_DIR}/single-entry-fixture/streamVertex/vertex_stream_instancing.vertexMain.entry.yaml")
-endif()
-foreach(retention_test IN ITEMS arp_core_bounded_retention_tests arp_rhi_command_retention_contract_tests arp_rhi_vertex_input_contract_tests arp_rhi_index_input_contract_tests arp_rhi_indirect_argument_contract_tests arp_rhi_gpu_indirect_producer_contract_tests arp_rhi_zero_base_indirect_source_contract_tests arp_rhi_metal_buffer_pointee_contract_tests arp_rhi_graphics_storage_write_contract_tests)
-    if(MSVC)
-        target_compile_options(${retention_test} PRIVATE /UNDEBUG)
-    else()
-        target_compile_options(${retention_test} PRIVATE -UNDEBUG)
-    endif()
-    add_test(NAME ${retention_test} COMMAND ${retention_test})
-endforeach()
-
-add_executable(arp_rhi_cache_budget_tests tests/unit/rhi_cache_budget_tests.cpp)
-target_include_directories(arp_rhi_cache_budget_tests PRIVATE src)
-target_link_libraries(arp_rhi_cache_budget_tests PRIVATE arp_rhi arp_rhi_semantics)
-target_compile_options(arp_rhi_cache_budget_tests PRIVATE -UNDEBUG)
-add_test(NAME arp_rhi_cache_budget_tests COMMAND arp_rhi_cache_budget_tests)
 
 add_executable(arp_rhi_fallback_contract_tests
     tests/contract/rhi_fallback_contract_tests.cpp
 )
 add_executable(arp_rhi_bindless_contract_tests tests/contract/rhi_bindless_contract_tests.cpp)
 target_link_libraries(arp_rhi_bindless_contract_tests PRIVATE arp_rhi arp_rhi_semantics arp_shader arp_render_graph)
+target_link_libraries(arp_rhi_bindless_contract_tests PRIVATE arp_rhi_null)
 if(MSVC)
     target_compile_options(arp_rhi_bindless_contract_tests PRIVATE /UNDEBUG)
 else()
@@ -2278,6 +2311,11 @@ if(EMSCRIPTEN)
     target_link_options(arp_rhi_bindless_contract_tests PRIVATE
         "-sSTACK_SIZE=1048576" "-sSTACK_OVERFLOW_CHECK=2")
 endif()
+add_executable(arp_rhi_webgpu_bindless_removal_tests tests/contract/rhi_webgpu_bindless_removal_tests.cpp)
+target_link_libraries(arp_rhi_webgpu_bindless_removal_tests PRIVATE arp_rhi_semantics)
+target_compile_features(arp_rhi_webgpu_bindless_removal_tests PRIVATE cxx_std_20)
+target_compile_options(arp_rhi_webgpu_bindless_removal_tests PRIVATE -UNDEBUG)
+add_test(NAME arp_rhi_webgpu_bindless_removal_tests COMMAND arp_rhi_webgpu_bindless_removal_tests)
 add_executable(arp_rhi_bindless_native_depth_execution_tests tests/contract/rhi_bindless_native_depth_execution_tests.cpp)
 target_link_libraries(arp_rhi_bindless_native_depth_execution_tests PRIVATE arp_rhi arp_rhi_semantics)
 if(MSVC)
@@ -2290,6 +2328,7 @@ add_executable(arp_rhi_bindless_package_tests tests/contract/rhi_bindless_packag
     tests/contract/canonical_closed_consumer_values_tests.cpp
     tests/contract/bindless_visibility_root_composition_tests.cpp)
 target_link_libraries(arp_rhi_bindless_package_tests PRIVATE arp_rhi_webgpu arp_rhi_metal arp_rhi arp_rhi_semantics arp_shader arp_render_graph)
+target_link_libraries(arp_rhi_bindless_package_tests PRIVATE arp_rhi_null)
 if(CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
     # This Node-only CTest verifier reads the exact generated host fixture paths
     # supplied by CMake. Give it explicit host filesystem access; the browser
@@ -2297,146 +2336,15 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
     target_link_options(arp_rhi_bindless_package_tests PRIVATE "-sNODERAWFS=1")
 endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "Emscripten" AND Python3_EXECUTABLE AND SLANGC_EXECUTABLE)
-    set(ARP_BINDLESS_WEBGPU_RHI_FIXTURE_DIR "${CMAKE_BINARY_DIR}/bindless-rhi-fixture")
-    # Debug RHI recording has a deeper Asyncify continuation than the small
-    # standalone shader runner; keep its stack budget explicit and bounded.
-    set(ARP_BINDLESS_WEBGPU_RHI_ASYNCIFY_STACK_SIZE 16384)
-    set(ARP_BINDLESS_WEBGPU_ROOT_PREPARATION_PUBLICATION
-        "${ARP_BINDLESS_WEBGPU_RHI_FIXTURE_DIR}/original-root/MetalComputeBuffers.emulated.bindless.yaml")
-    set(ARP_BINDLESS_WEBGPU_ROOT_GRAPHICS_PUBLICATIONS)
-    set(root_composed_publication "${ARP_BINDLESS_WEBGPU_RHI_FIXTURE_DIR}/original-root/MetalComputeDomains.emulated.bindless.yaml")
-    list(APPEND ARP_BINDLESS_WEBGPU_ROOT_GRAPHICS_PUBLICATIONS "${root_composed_publication}")
-    add_custom_command(OUTPUT "${root_composed_publication}"
-        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/compile_shaders.py" ${ARP_SHADER_TOOL_INPUT_ARGS}
-            --slangc "${SLANGC_EXECUTABLE}" --spirv-reflect "${SPIRV_REFLECT_EXECUTABLE}"
-            --bindless-variant "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/bindless_metal_domains.yaml"
-            --bindless-source "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/bindless_pipeline_domains.slang"
-            --bindless-entry computeMain --bindless-entry faultMain --bindless-mode Emulated
-            --out-dir "${ARP_BINDLESS_WEBGPU_RHI_FIXTURE_DIR}/original-root"
-        DEPENDS ${ARP_SHADER_TOOL_INPUT_DEPENDENCIES} tests/fixtures/bindless_metal_domains.yaml tests/fixtures/bindless_pipeline_domains.slang
-            scripts/bindless_codegen.py scripts/buffer_vector_record.py scripts/slang_resource_switch.py
-            scripts/compile_shaders.py scripts/shader_bindings_codegen.py scripts/spirv_layout.py
-            "${SLANGC_EXECUTABLE}" "${SPIRV_REFLECT_EXECUTABLE}"
-        VERBATIM)
-    set(root_domains_publication "${ARP_BINDLESS_WEBGPU_RHI_FIXTURE_DIR}/original-root/GraphicsDomains.emulated.bindless.yaml")
-    list(APPEND ARP_BINDLESS_WEBGPU_ROOT_GRAPHICS_PUBLICATIONS "${root_domains_publication}")
-    add_custom_command(OUTPUT "${root_domains_publication}"
-        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/compile_shaders.py" ${ARP_SHADER_TOOL_INPUT_ARGS}
-            --slangc "${SLANGC_EXECUTABLE}" --spirv-reflect "${SPIRV_REFLECT_EXECUTABLE}"
-            --bindless-variant "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/bindless_graphics_domains.yaml"
-            --bindless-source "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/bindless_graphics_domains.slang"
-            --bindless-entry vertexMain --bindless-entry cleanFragment --bindless-entry faultFragment --bindless-mode Emulated
-            --out-dir "${ARP_BINDLESS_WEBGPU_RHI_FIXTURE_DIR}/original-root"
-        DEPENDS ${ARP_SHADER_TOOL_INPUT_DEPENDENCIES} tests/fixtures/bindless_graphics_domains.yaml tests/fixtures/bindless_graphics_domains.slang
-            scripts/bindless_codegen.py scripts/buffer_vector_record.py scripts/slang_resource_switch.py
-            scripts/compile_shaders.py scripts/shader_bindings_codegen.py scripts/spirv_layout.py
-            "${SLANGC_EXECUTABLE}" "${SPIRV_REFLECT_EXECUTABLE}"
-        VERBATIM)
-    foreach(root_graphics_fixture buffers records)
-        if(root_graphics_fixture STREQUAL "buffers")
-            set(root_graphics_name RootFragmentBuffers)
-        else()
-            set(root_graphics_name RootFragmentRecords)
-        endif()
-        set(root_graphics_publication "${ARP_BINDLESS_WEBGPU_RHI_FIXTURE_DIR}/original-root/${root_graphics_name}.emulated.bindless.yaml")
-        list(APPEND ARP_BINDLESS_WEBGPU_ROOT_GRAPHICS_PUBLICATIONS "${root_graphics_publication}")
-        add_custom_command(OUTPUT "${root_graphics_publication}"
-            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/compile_shaders.py" ${ARP_SHADER_TOOL_INPUT_ARGS}
-                --slangc "${SLANGC_EXECUTABLE}" --spirv-reflect "${SPIRV_REFLECT_EXECUTABLE}"
-                --bindless-variant "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/bindless_original_fragment_${root_graphics_fixture}.yaml"
-                --bindless-source "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/bindless_original_graphics_${root_graphics_fixture}.slang"
-                --bindless-entry vertexUnindexed --bindless-entry cleanFragment --bindless-entry faultFragment
-                --bindless-mode Emulated --out-dir "${ARP_BINDLESS_WEBGPU_RHI_FIXTURE_DIR}/original-root"
-            DEPENDS ${ARP_SHADER_TOOL_INPUT_DEPENDENCIES} "tests/fixtures/bindless_original_fragment_${root_graphics_fixture}.yaml"
-                "tests/fixtures/bindless_original_graphics_${root_graphics_fixture}.slang"
-                scripts/bindless_codegen.py scripts/buffer_vector_record.py scripts/slang_resource_switch.py
-                scripts/compile_shaders.py scripts/shader_bindings_codegen.py scripts/spirv_layout.py
-                "${SLANGC_EXECUTABLE}" "${SPIRV_REFLECT_EXECUTABLE}"
-            VERBATIM)
-    endforeach()
-    foreach(sampled_fixture completed_graphics_root original_graphics_array)
-        if(sampled_fixture STREQUAL "completed_graphics_root")
-            set(sampled_name CompletedGraphicsRoot)
-            set(sampled_entries --bindless-entry vertexMain --bindless-entry fragmentMain --bindless-entry faultFragment)
-        else()
-            set(sampled_name RootGraphicsArray)
-            set(sampled_entries --bindless-entry vertexMain --bindless-entry cleanFragment --bindless-entry faultFragment)
-        endif()
-        set(sampled_publication "${ARP_BINDLESS_WEBGPU_RHI_FIXTURE_DIR}/original-root/${sampled_name}.emulated.bindless.yaml")
-        list(APPEND ARP_BINDLESS_WEBGPU_ROOT_GRAPHICS_PUBLICATIONS "${sampled_publication}")
-        add_custom_command(OUTPUT "${sampled_publication}"
-            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/compile_shaders.py" ${ARP_SHADER_TOOL_INPUT_ARGS}
-                --slangc "${SLANGC_EXECUTABLE}" --spirv-reflect "${SPIRV_REFLECT_EXECUTABLE}"
-                --bindless-variant "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/bindless_${sampled_fixture}.yaml"
-                --bindless-source "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/bindless_${sampled_fixture}.slang"
-                ${sampled_entries} --bindless-mode Emulated --out-dir "${ARP_BINDLESS_WEBGPU_RHI_FIXTURE_DIR}/original-root"
-            DEPENDS ${ARP_SHADER_TOOL_INPUT_DEPENDENCIES} "tests/fixtures/bindless_${sampled_fixture}.yaml" "tests/fixtures/bindless_${sampled_fixture}.slang"
-                scripts/bindless_codegen.py scripts/buffer_vector_record.py scripts/slang_resource_switch.py
-                scripts/compile_shaders.py scripts/shader_bindings_codegen.py scripts/spirv_layout.py
-                "${SLANGC_EXECUTABLE}" "${SPIRV_REFLECT_EXECUTABLE}"
-            VERBATIM)
-    endforeach()
-    foreach(geometry_rate Vertex Instance)
-        string(TOLOWER "${geometry_rate}" geometry_rate_lower)
-        set(geometry_publication "${ARP_BINDLESS_WEBGPU_RHI_FIXTURE_DIR}/original-root/RootGeometry${geometry_rate}.emulated.bindless.yaml")
-        list(APPEND ARP_BINDLESS_WEBGPU_ROOT_GRAPHICS_PUBLICATIONS "${geometry_publication}")
-        add_custom_command(OUTPUT "${geometry_publication}"
-            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/bindless_completed_graphics_fixture.py"
-                --slangc "${SLANGC_EXECUTABLE}" --spirv-reflect "${SPIRV_REFLECT_EXECUTABLE}"
-                --geometry-only "${geometry_rate}" --mode Emulated
-                --output "${ARP_BINDLESS_WEBGPU_RHI_FIXTURE_DIR}/original-root"
-            DEPENDS tests/fixtures/bindless_completed_graphics_fixture.py
-                tests/fixtures/bindless_completed_graphics_root.yaml
-                "tests/fixtures/bindless_original_geometry_${geometry_rate_lower}.slang"
-                scripts/bindless_codegen.py scripts/compile_shaders.py
-            VERBATIM)
-    endforeach()
-    add_custom_command(OUTPUT "${ARP_BINDLESS_WEBGPU_ROOT_PREPARATION_PUBLICATION}"
-        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/compile_shaders.py" ${ARP_SHADER_TOOL_INPUT_ARGS}
-            --slangc "${SLANGC_EXECUTABLE}" --spirv-reflect "${SPIRV_REFLECT_EXECUTABLE}"
-            --bindless-variant "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/bindless_metal_compute.yaml"
-            --bindless-source "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/bindless_metal_compute.slang"
-            --bindless-entry cleanMain --bindless-entry faultMain --bindless-mode Emulated
-            --out-dir "${ARP_BINDLESS_WEBGPU_RHI_FIXTURE_DIR}/original-root"
-        DEPENDS ${ARP_SHADER_TOOL_INPUT_DEPENDENCIES} tests/fixtures/bindless_metal_compute.yaml tests/fixtures/bindless_metal_compute.slang
-            scripts/bindless_codegen.py scripts/buffer_vector_record.py scripts/slang_resource_switch.py
-            scripts/compile_shaders.py scripts/shader_bindings_codegen.py scripts/spirv_layout.py
-            "${SLANGC_EXECUTABLE}" "${SPIRV_REFLECT_EXECUTABLE}"
-        VERBATIM)
-    add_custom_target(arp_bindless_webgpu_root_preparation_fixture
-        DEPENDS "${ARP_BINDLESS_WEBGPU_ROOT_PREPARATION_PUBLICATION}" ${ARP_BINDLESS_WEBGPU_ROOT_GRAPHICS_PUBLICATIONS})
-    set(ARP_BINDLESS_WEBGPU_RHI_PUBLICATION
-        "${ARP_BINDLESS_WEBGPU_RHI_FIXTURE_DIR}/BindlessFixture.emulated.bindless.yaml")
-    add_custom_command(
-        OUTPUT "${ARP_BINDLESS_WEBGPU_RHI_PUBLICATION}"
-        COMMAND "${Python3_EXECUTABLE}"
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/bindless_webgpu_smoke.py"
-            --compile-only --slangc "${SLANGC_EXECUTABLE}"
-            --output "${ARP_BINDLESS_WEBGPU_RHI_FIXTURE_DIR}"
-        DEPENDS
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/bindless_webgpu_smoke.py"
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/bindless_variant.yaml"
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/bindless_access.slang"
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/bindless_vertex.slang"
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/bindless_fragment_buffer.slang"
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/bindless_webgpu_public_compute.yaml"
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/bindless_webgpu_public_compute.slang"
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/bindless_webgpu_public_graphics.yaml"
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/bindless_webgpu_public_graphics.slang"
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/bindless_indirect_consumer.yaml"
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/bindless_indirect_consumer.slang"
-            "${CMAKE_CURRENT_SOURCE_DIR}/scripts/bindless_codegen.py"
-            "${CMAKE_CURRENT_SOURCE_DIR}/scripts/buffer_vector_record.py"
-            "${CMAKE_CURRENT_SOURCE_DIR}/scripts/slang_resource_switch.py"
-            "${CMAKE_CURRENT_SOURCE_DIR}/scripts/compile_shaders.py"
-        VERBATIM)
-    add_custom_target(arp_bindless_webgpu_rhi_fixture
-        DEPENDS "${ARP_BINDLESS_WEBGPU_RHI_PUBLICATION}")
+    set(ARP_WEBGPU_BROWSER_EXECUTABLE "" CACHE FILEPATH "Browser executable for ordinary WebGPU smoke")
+    set(ARP_WEBGPU_ORDINARY_ASYNCIFY_STACK_SIZE 16384)
     set(ARP_ORDINARY_WEBGPU_PIPELINE_FIXTURE_DIR "${CMAKE_BINARY_DIR}/ordinary-pipeline-fixture")
     set(ARP_ORDINARY_WEBGPU_PIPELINE_OUTPUTS)
     foreach(fixture ordinary_indirect_producer ordinary_graphics_storage_read ordinary_graphics_storage ordinary_graphics_push ordinary_graphics_uniform vertex_stream_instancing original_vertex_geometry_execution original_general_shader_resources original_general_readonly_shader_resources original_general_graphics_shader_resources original_general_graphics_readonly_shader_resources)
-        set(fixture_output "${ARP_ORDINARY_WEBGPU_PIPELINE_FIXTURE_DIR}/${fixture}/${fixture}.reflection.yaml")
-        set(fixture_outputs "${fixture_output}")
+        set(fixture_outputs)
+        foreach(role slang spv metal wgsl reflection.yaml artifact-set.yaml)
+            list(APPEND fixture_outputs "${ARP_ORDINARY_WEBGPU_PIPELINE_FIXTURE_DIR}/${fixture}/${fixture}.${role}")
+        endforeach()
         set(fixture_entry_args)
         if(fixture STREQUAL "ordinary_indirect_producer" OR fixture STREQUAL "original_general_shader_resources" OR fixture STREQUAL "original_general_readonly_shader_resources")
             set(fixture_entry_args --single-entry computeMain)
@@ -2444,9 +2352,6 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Emscripten" AND Python3_EXECUTABLE AND SLANGC_EXE
         elseif(fixture STREQUAL "ordinary_graphics_storage_read" OR fixture STREQUAL "ordinary_graphics_storage" OR fixture STREQUAL "ordinary_graphics_push" OR fixture STREQUAL "ordinary_graphics_uniform" OR fixture STREQUAL "original_vertex_geometry_execution" OR fixture STREQUAL "original_general_graphics_shader_resources" OR fixture STREQUAL "original_general_graphics_readonly_shader_resources")
             set(fixture_entry_args --graphics-module)
             list(APPEND fixture_outputs "${ARP_ORDINARY_WEBGPU_PIPELINE_FIXTURE_DIR}/${fixture}/${fixture}.graphics.module.yaml")
-            foreach(role slang spv metal wgsl)
-                list(APPEND fixture_outputs "${ARP_ORDINARY_WEBGPU_PIPELINE_FIXTURE_DIR}/${fixture}/${fixture}.${role}")
-            endforeach()
             foreach(stage Vertex Fragment)
                 foreach(role slang spv metal wgsl reflection.yaml)
                     list(APPEND fixture_outputs "${ARP_ORDINARY_WEBGPU_PIPELINE_FIXTURE_DIR}/${fixture}/${stage}/${fixture}.${role}")
@@ -2472,115 +2377,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Emscripten" AND Python3_EXECUTABLE AND SLANGC_EXE
     add_test(NAME arp_original_general_graphics_artifact_tests
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/original_general_graphics_artifact_test.py"
             --fixture-root "${ARP_ORDINARY_WEBGPU_PIPELINE_FIXTURE_DIR}")
-    add_executable(arp_rhi_webgpu_bindless_pipeline_browser_smoke
-        tests/integration/rhi_webgpu_bindless_pipeline_browser_smoke.cpp)
-    if(ARP_RHI_WEBGPU_POST_SUPPRESSION_CONTRACT_PROBES)
-        get_target_property(ARP_POST_SUPPRESSION_BACKEND_TYPE arp_rhi_webgpu TYPE)
-        if(NOT ARP_POST_SUPPRESSION_BACKEND_TYPE STREQUAL "STATIC_LIBRARY")
-            message(FATAL_ERROR "Post-suppression probes require static backend linkage")
-        endif()
-        target_sources(arp_rhi_webgpu_bindless_pipeline_browser_smoke PRIVATE
-            tests/integration/webgpu_post_suppression_command_preparation.cpp)
-        target_compile_definitions(arp_rhi_webgpu_bindless_pipeline_browser_smoke PRIVATE
-            ARP_RHI_WEBGPU_POST_SUPPRESSION_CONTRACT_PROBES=1)
-    endif()
-    target_include_directories(arp_rhi_webgpu_bindless_pipeline_browser_smoke PRIVATE .)
-    target_link_libraries(arp_rhi_webgpu_bindless_pipeline_browser_smoke PRIVATE
-        arp_rhi_webgpu arp_rhi)
-    target_compile_options(arp_rhi_webgpu_bindless_pipeline_browser_smoke PRIVATE
-        -UNDEBUG --use-port=emdawnwebgpu)
-    set_property(TARGET arp_rhi_webgpu_bindless_pipeline_browser_smoke APPEND PROPERTY LINK_DEPENDS
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/webgpu_storage_format_probe.js"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/webgpu_device_bootstrap_pre.js")
-    # The full typed recording fixture saves 16508 bytes at a genuine Debug
-    # callback wait (Asyncify data header). Author the next power-of-two bound
-    # for this test target only; production/resource quotas remain unchanged.
-    set(ARP_BINDLESS_WEBGPU_PIPELINE_ASYNCIFY_STACK_SIZE 32768)
-    target_link_options(arp_rhi_webgpu_bindless_pipeline_browser_smoke PRIVATE
-        "--pre-js=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/webgpu_storage_format_probe.js"
-        "--pre-js=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/webgpu_device_bootstrap_pre.js"
-        "--preload-file=${ARP_BINDLESS_WEBGPU_RHI_FIXTURE_DIR}@/bindless-rhi-fixture"
-        "--preload-file=${ARP_ORDINARY_WEBGPU_PIPELINE_FIXTURE_DIR}@/ordinary-pipeline-fixture"
-        -sASYNCIFY "-sASYNCIFY_STACK_SIZE=${ARP_BINDLESS_WEBGPU_PIPELINE_ASYNCIFY_STACK_SIZE}"
-        # Authored fixed smoke-harness ceiling, including persistent device-loss
-        # owners and failed native graphs retained until the actual loss case.
-        # Never use unbounded growth to conceal a production quota failure.
-        "-sALLOW_MEMORY_GROWTH=0" "-sINITIAL_MEMORY=67108864")
-    add_dependencies(arp_rhi_webgpu_bindless_pipeline_browser_smoke
-        arp_bindless_webgpu_rhi_fixture arp_ordinary_webgpu_pipeline_fixture)
-    set(ARP_IMPLICIT_REFERENCE_PUBLICATIONS)
-    foreach(implicit_fixture ordinary_implicit_2d ordinary_implicit_array)
-        set(implicit_directory "${CMAKE_BINARY_DIR}/bindless-implicit-reference/${implicit_fixture}")
-        set(implicit_publication "${implicit_directory}/${implicit_fixture}.graphics.module.yaml")
-        list(APPEND ARP_IMPLICIT_REFERENCE_PUBLICATIONS "${implicit_publication}")
-        add_custom_command(OUTPUT "${implicit_publication}"
-            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/compile_shaders.py" ${ARP_SHADER_TOOL_INPUT_ARGS}
-                --slangc "${SLANGC_EXECUTABLE}" --spirv-reflect "${SPIRV_REFLECT_EXECUTABLE}"
-                --fixture "${implicit_fixture}" --graphics-module --preserve-implicit-sampling
-                --out-dir "${implicit_directory}"
-            DEPENDS ${ARP_SHADER_TOOL_INPUT_DEPENDENCIES} "tests/fixtures/${implicit_fixture}.slang" scripts/compile_shaders.py
-                scripts/shader_bindings_codegen.py scripts/spirv_layout.py
-                "${SLANGC_EXECUTABLE}" "${SPIRV_REFLECT_EXECUTABLE}"
-            VERBATIM)
-    endforeach()
-    add_custom_target(arp_bindless_implicit_reference_fixture DEPENDS ${ARP_IMPLICIT_REFERENCE_PUBLICATIONS})
-    add_test(NAME arp_bindless_implicit_reference_contract_tests
-        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/implicit_sampling_reference_test.py"
-            --runner "${CMAKE_BINARY_DIR}")
-    set_tests_properties(arp_bindless_implicit_reference_contract_tests PROPERTIES TIMEOUT 30)
-    add_executable(arp_rhi_webgpu_original_bindless_root_browser_smoke
-        tests/integration/rhi_webgpu_original_bindless_root_browser_smoke.cpp)
-    target_link_libraries(arp_rhi_webgpu_original_bindless_root_browser_smoke PRIVATE arp_rhi_webgpu arp_rhi)
-    # Keep the large assertion-enabled template fixture compact enough for the
-    # browser's Wasm compiler. An unoptimized Asyncify build exhausted renderer
-    # commit while compiling it (Chrome exception 0xe0000008). Backend libraries
-    # and all explicit fixture/resource/continuation quotas remain unchanged.
-    target_compile_options(arp_rhi_webgpu_original_bindless_root_browser_smoke PRIVATE
-        -O1 -UNDEBUG --use-port=emdawnwebgpu)
-    # The retained finite-range fixture saves 24660 bytes at its first Debug
-    # callback wait (measured from Asyncify's actual data header). Use the next
-    # power-of-two bound for this fixture; unrelated runners keep their budget.
-    set(ARP_BINDLESS_WEBGPU_ROOT_ASYNCIFY_STACK_SIZE 32768)
-    # The production-layout skinning256 Root/readback/oracle path attempts
-    # 91184 bytes of C++ stack (checked SP 0x7c300, original top 0x92730).
-    # Bound this test target at the next power of two; retain runtime checks.
-    # This is separate from Asyncify and all GPU/resource/owner budgets.
-    set(ARP_BINDLESS_WEBGPU_ROOT_STACK_SIZE 131072)
-    set_property(TARGET arp_rhi_webgpu_original_bindless_root_browser_smoke APPEND PROPERTY LINK_DEPENDS
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/webgpu_storage_format_probe.js"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/webgpu_device_bootstrap_pre.js")
-    target_link_options(arp_rhi_webgpu_original_bindless_root_browser_smoke PRIVATE
-        "--pre-js=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/webgpu_storage_format_probe.js"
-        "--pre-js=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/webgpu_device_bootstrap_pre.js"
-        "--preload-file=${ARP_BINDLESS_WEBGPU_RHI_FIXTURE_DIR}@/bindless-rhi-fixture"
-        -sASYNCIFY "-sASYNCIFY_STACK_SIZE=${ARP_BINDLESS_WEBGPU_ROOT_ASYNCIFY_STACK_SIZE}"
-        -sSTACK_OVERFLOW_CHECK=2 -sASSERTIONS=2
-        "-sSTACK_SIZE=${ARP_BINDLESS_WEBGPU_ROOT_STACK_SIZE}"
-        "-sALLOW_MEMORY_GROWTH=0" "-sINITIAL_MEMORY=67108864")
-    add_dependencies(arp_rhi_webgpu_original_bindless_root_browser_smoke
-        arp_bindless_webgpu_rhi_fixture arp_bindless_webgpu_root_preparation_fixture arp_bindless_implicit_reference_fixture)
-    # Repack the actual validated bytes when a publication changes. Target
-    # ordering alone does not invalidate Emscripten's preload data archive.
-    set_property(TARGET arp_rhi_webgpu_original_bindless_root_browser_smoke APPEND PROPERTY LINK_DEPENDS
-        "${ARP_BINDLESS_WEBGPU_ROOT_PREPARATION_PUBLICATION}" ${ARP_BINDLESS_WEBGPU_ROOT_GRAPHICS_PUBLICATIONS})
-    set(ARP_BINDLESS_WEBGPU_ROOT_RUNNER_FILES)
-    foreach(root_runner_file tests/fixtures/bindless_webgpu_original_root_runner.html scripts/browser_progress_transport.js
-            tests/fixtures/bindless_implicit_reference.js)
-        get_filename_component(root_runner_name "${root_runner_file}" NAME)
-        set(root_runner_output "${CMAKE_CURRENT_BINARY_DIR}/${root_runner_name}")
-        list(APPEND ARP_BINDLESS_WEBGPU_ROOT_RUNNER_FILES "${root_runner_output}")
-        # External browser assets are not Wasm link inputs. Stage their final
-        # bytes independently so a diagnostic-script edit cannot leave a stale
-        # oracle or trigger another expensive Asyncify link.
-        add_custom_command(OUTPUT "${root_runner_output}"
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/${root_runner_file}"
-                "${root_runner_output}"
-            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/${root_runner_file}" VERBATIM)
-    endforeach()
-    add_custom_target(arp_bindless_webgpu_root_runner_files DEPENDS ${ARP_BINDLESS_WEBGPU_ROOT_RUNNER_FILES})
-    add_dependencies(arp_rhi_webgpu_original_bindless_root_browser_smoke arp_bindless_webgpu_root_runner_files)
     add_executable(arp_rhi_webgpu_shared_conformance_browser_smoke
         tests/integration/rhi_webgpu_shared_conformance_browser_smoke.cpp)
+    target_link_libraries(arp_rhi_webgpu_shared_conformance_browser_smoke PRIVATE arp_rhi_conformance_graph_fixture)
     set(ARP_WEBGPU_SHARED_GRAPHICS_DIR "${CMAKE_CURRENT_BINARY_DIR}/shared-conformance-graphics")
     set(ARP_WEBGPU_SHARED_GRAPHICS_MODULE "${ARP_WEBGPU_SHARED_GRAPHICS_DIR}/webgl1_graphics.graphics.module.yaml")
     add_custom_command(OUTPUT "${ARP_WEBGPU_SHARED_GRAPHICS_MODULE}"
@@ -2608,6 +2407,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Emscripten" AND Python3_EXECUTABLE AND SLANGC_EXE
     add_dependencies(arp_rhi_webgpu_shared_conformance_browser_smoke arp_webgpu_shared_storage_fixture)
     target_link_libraries(arp_rhi_webgpu_shared_conformance_browser_smoke PRIVATE
         arp_rhi_webgpu arp_render_graph arp_rhi)
+    target_link_libraries(arp_rhi_webgpu_shared_conformance_browser_smoke PRIVATE arp_rhi_conformance)
     target_compile_options(arp_rhi_webgpu_shared_conformance_browser_smoke PRIVATE
         -UNDEBUG --use-port=emdawnwebgpu)
     target_link_options(arp_rhi_webgpu_shared_conformance_browser_smoke PRIVATE
@@ -2619,7 +2419,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Emscripten" AND Python3_EXECUTABLE AND SLANGC_EXE
         "--preload-file=${ARP_WEBGPU_SHARED_GRAPHICS_DIR}@/shared-graphics"
         "--preload-file=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/rhi_conformance_storage_mrt.yaml@/conformance-storage.yaml"
         "--preload-file=${ARP_WEBGPU_SHARED_STORAGE_DIR}@/shared-storage"
-        -sASYNCIFY "-sASYNCIFY_STACK_SIZE=${ARP_BINDLESS_WEBGPU_RHI_ASYNCIFY_STACK_SIZE}"
+        -sASYNCIFY "-sASYNCIFY_STACK_SIZE=${ARP_WEBGPU_ORDINARY_ASYNCIFY_STACK_SIZE}"
         "-sALLOW_MEMORY_GROWTH=0" "-sINITIAL_MEMORY=67108864")
     foreach(shared_runner_file IN ITEMS tests/fixtures/webgpu_shared_conformance_runner.html)
         get_filename_component(shared_runner_name "${shared_runner_file}" NAME)
@@ -2647,10 +2447,20 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Emscripten" AND Python3_EXECUTABLE AND SLANGC_EXE
             --output "${CMAKE_CURRENT_BINARY_DIR}/webgpu-shared-conformance-storage")
     set_tests_properties(arp_rhi_webgpu_shared_conformance_storage_browser_smoke PROPERTIES
         LABELS "conformance;webgpu;backend-native;prototype" RUN_SERIAL TRUE TIMEOUT 210)
+    add_test(NAME arp_rhi_webgpu_shared_conformance_sampled_browser_smoke
+        COMMAND ${Python3_EXECUTABLE} -X utf8
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/webgpu_shared_conformance_browser.py"
+            --sampled
+            --directory "$<TARGET_FILE_DIR:arp_rhi_webgpu_shared_conformance_browser_smoke>"
+            --browser "${ARP_WEBGPU_BROWSER_EXECUTABLE}"
+            --output "${CMAKE_CURRENT_BINARY_DIR}/webgpu-shared-conformance-sampled")
+    set_tests_properties(arp_rhi_webgpu_shared_conformance_sampled_browser_smoke PROPERTIES
+        LABELS "conformance;webgpu;backend-native;prototype" RUN_SERIAL TRUE TIMEOUT 300)
     add_executable(arp_rhi_webgpu_general_graphics_content_root_browser_smoke
         tests/integration/rhi_webgpu_general_graphics_content_root_browser_smoke.cpp)
     target_link_libraries(arp_rhi_webgpu_general_graphics_content_root_browser_smoke PRIVATE
         arp_rhi_webgpu arp_rhi)
+    target_link_libraries(arp_rhi_webgpu_general_graphics_content_root_browser_smoke PRIVATE arp_rhi_null)
     target_compile_options(arp_rhi_webgpu_general_graphics_content_root_browser_smoke PRIVATE
         -UNDEBUG --use-port=emdawnwebgpu)
     set_property(TARGET arp_rhi_webgpu_general_graphics_content_root_browser_smoke APPEND PROPERTY LINK_DEPENDS
@@ -2659,12 +2469,11 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Emscripten" AND Python3_EXECUTABLE AND SLANGC_EXE
     target_link_options(arp_rhi_webgpu_general_graphics_content_root_browser_smoke PRIVATE
         "--pre-js=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/webgpu_storage_format_probe.js"
         "--pre-js=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/webgpu_device_bootstrap_pre.js"
-        "--preload-file=${ARP_BINDLESS_WEBGPU_RHI_FIXTURE_DIR}@/bindless-rhi-fixture"
         "--preload-file=${ARP_ORDINARY_WEBGPU_PIPELINE_FIXTURE_DIR}@/ordinary-pipeline-fixture"
-        -sASYNCIFY "-sASYNCIFY_STACK_SIZE=${ARP_BINDLESS_WEBGPU_RHI_ASYNCIFY_STACK_SIZE}"
+        -sASYNCIFY "-sASYNCIFY_STACK_SIZE=${ARP_WEBGPU_ORDINARY_ASYNCIFY_STACK_SIZE}"
         "-sALLOW_MEMORY_GROWTH=0" "-sINITIAL_MEMORY=67108864")
     add_dependencies(arp_rhi_webgpu_general_graphics_content_root_browser_smoke
-        arp_bindless_webgpu_rhi_fixture arp_ordinary_webgpu_pipeline_fixture)
+        arp_ordinary_webgpu_pipeline_fixture)
     foreach(graphics_runner_file IN ITEMS
             tests/fixtures/webgpu_storage_format_probe.js
             tests/fixtures/webgpu_device_bootstrap_pre.js
@@ -2680,806 +2489,55 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Emscripten" AND Python3_EXECUTABLE AND SLANGC_EXE
                 "${CMAKE_CURRENT_SOURCE_DIR}/${graphics_runner_file}"
                 "$<TARGET_FILE_DIR:arp_rhi_webgpu_general_graphics_content_root_browser_smoke>/${graphics_runner_name}")
     endforeach()
-    set_property(TARGET arp_rhi_webgpu_bindless_pipeline_browser_smoke APPEND PROPERTY LINK_DEPENDS
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/webgpu_storage_format_probe.js"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/webgpu_device_bootstrap_pre.js"
-        "${CMAKE_CURRENT_SOURCE_DIR}/scripts/browser_progress_transport.js"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/bindless_webgpu_rhi_runner.html")
-    add_custom_command(TARGET arp_rhi_webgpu_bindless_pipeline_browser_smoke POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/bindless_webgpu_rhi_runner.html"
-            "$<TARGET_FILE_DIR:arp_rhi_webgpu_bindless_pipeline_browser_smoke>/bindless_webgpu_rhi_runner.html"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${CMAKE_CURRENT_SOURCE_DIR}/scripts/browser_progress_transport.js"
-            "$<TARGET_FILE_DIR:arp_rhi_webgpu_bindless_pipeline_browser_smoke>/browser_progress_transport.js")
-    set(ARP_WEBGPU_BROWSER_EXECUTABLE "" CACHE FILEPATH
-        "Browser executable for WebGPU RHI bindless smoke")
-    # The complete Release browser suite measured 117.8s; assertion-enabled
-    # Debug measured 233.3s with the complete original dependency actor tests.
-    # These bounded harness deadlines are separate from production CPU/GPU quotas.
-    if(CMAKE_BUILD_TYPE STREQUAL "Debug")
-        set(ARP_BINDLESS_WEBGPU_RHI_BROWSER_DEFAULT_TIMEOUT_SECONDS 360)
-    else()
-        set(ARP_BINDLESS_WEBGPU_RHI_BROWSER_DEFAULT_TIMEOUT_SECONDS 180)
-    endif()
-    set(ARP_BINDLESS_WEBGPU_RHI_BROWSER_TIMEOUT_SECONDS
-        ${ARP_BINDLESS_WEBGPU_RHI_BROWSER_DEFAULT_TIMEOUT_SECONDS} CACHE STRING
-        "Wall-clock deadline for the complete original WebGPU browser contract suite")
+    add_executable(arp_rhi_webgpu_ordinary_pipeline_browser_smoke
+        tests/integration/rhi_webgpu_ordinary_pipeline_browser_smoke.cpp
+        tests/integration/rhi_webgpu_ordinary_device_contracts.cpp
+        tests/integration/rhi_webgpu_ordinary_device_contracts_0.cpp
+        tests/integration/rhi_webgpu_ordinary_device_contracts_1.cpp
+        tests/integration/rhi_webgpu_ordinary_device_contracts_2.cpp
+        tests/integration/rhi_webgpu_ordinary_device_contracts_3.cpp
+        tests/integration/rhi_webgpu_ordinary_device_contracts_4.cpp
+        tests/integration/rhi_webgpu_ordinary_device_contracts_5.cpp)
+    target_include_directories(arp_rhi_webgpu_ordinary_pipeline_browser_smoke PRIVATE . src)
+    target_link_libraries(arp_rhi_webgpu_ordinary_pipeline_browser_smoke PRIVATE arp_rhi_webgpu arp_rhi arp_rhi_null)
+    target_compile_options(arp_rhi_webgpu_ordinary_pipeline_browser_smoke PRIVATE -UNDEBUG --use-port=emdawnwebgpu)
+    # Keep debug test Wasm below browser module-size limits.
+    target_link_options(arp_rhi_webgpu_ordinary_pipeline_browser_smoke PRIVATE -g0)
+    target_link_options(arp_rhi_webgpu_shared_conformance_browser_smoke PRIVATE -g0)
+    target_link_options(arp_rhi_webgpu_ordinary_pipeline_browser_smoke PRIVATE
+        "--pre-js=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/webgpu_storage_format_probe.js"
+        "--pre-js=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/webgpu_device_bootstrap_pre.js"
+        "--preload-file=${ARP_ORDINARY_WEBGPU_PIPELINE_FIXTURE_DIR}@/ordinary-pipeline-fixture"
+        -sASYNCIFY -sASYNCIFY_STACK_SIZE=32768 -sSTACK_SIZE=131072
+        -sALLOW_MEMORY_GROWTH=0 -sINITIAL_MEMORY=67108864)
+    add_dependencies(arp_rhi_webgpu_ordinary_pipeline_browser_smoke arp_ordinary_webgpu_pipeline_fixture)
+    configure_file(tests/fixtures/webgpu_ordinary_device_runner.html
+        "${CMAKE_BINARY_DIR}/webgpu_ordinary_device_runner.html" COPYONLY)
     if(ARP_WEBGPU_BROWSER_EXECUTABLE)
-        foreach(graphics_root_type IN ITEMS uniform readonly-storage)
-            foreach(graphics_root_range IN ITEMS static dynamic whole)
-                set(graphics_root_args)
-                if(graphics_root_range STREQUAL "whole")
-                    list(APPEND graphics_root_args --general-source-whole)
-                elseif(graphics_root_range STREQUAL "dynamic")
-                    list(APPEND graphics_root_args --general-content-plan-dynamic)
-                endif()
-                foreach(graphics_root_terminal IN ITEMS abandon drop)
-                add_test(NAME arp_rhi_webgpu_general_graphics_content_root_${graphics_root_type}_${graphics_root_range}_${graphics_root_terminal}_browser_smoke
-                    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/bindless_webgpu_rhi_smoke.py"
-                        --browser "${ARP_WEBGPU_BROWSER_EXECUTABLE}"
-                        --runner "$<TARGET_FILE_DIR:arp_rhi_webgpu_general_graphics_content_root_browser_smoke>"
-                        --timeout-seconds "${ARP_BINDLESS_WEBGPU_RHI_BROWSER_TIMEOUT_SECONDS}"
-                        --general-finite-graphics-content-root --general-content-buffer-type "${graphics_root_type}"
-                        --general-graphics-root-terminal "${graphics_root_terminal}"
-                        ${graphics_root_args}
-                        --output "${CMAKE_BINARY_DIR}/artifacts/general-graphics-content-root-${graphics_root_type}-${graphics_root_range}-${graphics_root_terminal}")
-                add_test(NAME arp_rhi_webgpu_general_graphics_shader_buffer_${graphics_root_type}_${graphics_root_range}_${graphics_root_terminal}_browser_smoke
-                    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/bindless_webgpu_rhi_smoke.py"
-                        --browser "${ARP_WEBGPU_BROWSER_EXECUTABLE}"
-                        --runner "$<TARGET_FILE_DIR:arp_rhi_webgpu_general_graphics_content_root_browser_smoke>"
-                        --timeout-seconds "${ARP_BINDLESS_WEBGPU_RHI_BROWSER_TIMEOUT_SECONDS}"
-                        --general-finite-graphics-content-root --general-graphics-shader-content
-                        --general-content-buffer-type "${graphics_root_type}"
-                        --general-graphics-root-terminal "${graphics_root_terminal}" ${graphics_root_args}
-                        --output "${CMAKE_BINARY_DIR}/artifacts/general-graphics-shader-buffer-${graphics_root_type}-${graphics_root_range}-${graphics_root_terminal}")
-                add_test(NAME arp_rhi_webgpu_general_graphics_native_custody_${graphics_root_type}_${graphics_root_range}_${graphics_root_terminal}_browser_smoke
-                    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/bindless_webgpu_rhi_smoke.py"
-                        --browser "${ARP_WEBGPU_BROWSER_EXECUTABLE}"
-                        --runner "$<TARGET_FILE_DIR:arp_rhi_webgpu_general_graphics_content_root_browser_smoke>"
-                        --timeout-seconds "${ARP_BINDLESS_WEBGPU_RHI_BROWSER_TIMEOUT_SECONDS}"
-                        --general-finite-graphics-content-root --general-graphics-shader-content --general-graphics-native-custody
-                        --general-content-buffer-type "${graphics_root_type}"
-                        --general-graphics-root-terminal "${graphics_root_terminal}" ${graphics_root_args}
-                        --output "${CMAKE_BINARY_DIR}/artifacts/general-graphics-native-custody-${graphics_root_type}-${graphics_root_range}-${graphics_root_terminal}")
-                add_test(NAME arp_rhi_webgpu_general_graphics_dependency_freeze_${graphics_root_type}_${graphics_root_range}_${graphics_root_terminal}_browser_smoke
-                    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/bindless_webgpu_rhi_smoke.py"
-                        --browser "${ARP_WEBGPU_BROWSER_EXECUTABLE}"
-                        --runner "$<TARGET_FILE_DIR:arp_rhi_webgpu_general_graphics_content_root_browser_smoke>"
-                        --timeout-seconds "${ARP_BINDLESS_WEBGPU_RHI_BROWSER_TIMEOUT_SECONDS}"
-                        --general-finite-graphics-content-root --general-graphics-shader-content --general-graphics-native-custody
-                        --general-graphics-dependency-freeze --general-content-buffer-type "${graphics_root_type}"
-                        --general-graphics-root-terminal "${graphics_root_terminal}" ${graphics_root_args}
-                        --output "${CMAKE_BINARY_DIR}/artifacts/general-graphics-dependency-freeze-${graphics_root_type}-${graphics_root_range}-${graphics_root_terminal}")
-                add_test(NAME arp_rhi_webgpu_general_graphics_native_payload_${graphics_root_type}_${graphics_root_range}_${graphics_root_terminal}_browser_smoke
-                    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/bindless_webgpu_rhi_smoke.py"
-                        --browser "${ARP_WEBGPU_BROWSER_EXECUTABLE}"
-                        --runner "$<TARGET_FILE_DIR:arp_rhi_webgpu_general_graphics_content_root_browser_smoke>"
-                        --timeout-seconds "${ARP_BINDLESS_WEBGPU_RHI_BROWSER_TIMEOUT_SECONDS}"
-                        --general-finite-graphics-content-root --general-graphics-shader-content --general-graphics-native-custody
-                        --general-graphics-dependency-freeze --general-graphics-native-payload --general-content-buffer-type "${graphics_root_type}"
-                        --general-graphics-root-terminal "${graphics_root_terminal}" ${graphics_root_args}
-                        --output "${CMAKE_BINARY_DIR}/artifacts/general-graphics-native-payload-${graphics_root_type}-${graphics_root_range}-${graphics_root_terminal}")
-                add_test(NAME arp_rhi_webgpu_general_graphics_native_cold_${graphics_root_type}_${graphics_root_range}_${graphics_root_terminal}_browser_smoke
-                    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/bindless_webgpu_rhi_smoke.py"
-                        --browser "${ARP_WEBGPU_BROWSER_EXECUTABLE}"
-                        --runner "$<TARGET_FILE_DIR:arp_rhi_webgpu_general_graphics_content_root_browser_smoke>"
-                        --timeout-seconds "${ARP_BINDLESS_WEBGPU_RHI_BROWSER_TIMEOUT_SECONDS}"
-                        --general-finite-graphics-content-root --general-graphics-shader-content --general-graphics-native-custody
-                        --general-graphics-dependency-freeze --general-graphics-native-payload --general-graphics-native-cold
-                        --general-content-buffer-type "${graphics_root_type}"
-                        --general-graphics-root-terminal "${graphics_root_terminal}" ${graphics_root_args}
-                        --output "${CMAKE_BINARY_DIR}/artifacts/general-graphics-native-cold-${graphics_root_type}-${graphics_root_range}-${graphics_root_terminal}")
-                add_test(NAME arp_rhi_webgpu_general_graphics_native_command_${graphics_root_type}_${graphics_root_range}_${graphics_root_terminal}_browser_smoke
-                    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/bindless_webgpu_rhi_smoke.py"
-                        --browser "${ARP_WEBGPU_BROWSER_EXECUTABLE}"
-                        --runner "$<TARGET_FILE_DIR:arp_rhi_webgpu_general_graphics_content_root_browser_smoke>"
-                        --timeout-seconds "${ARP_BINDLESS_WEBGPU_RHI_BROWSER_TIMEOUT_SECONDS}"
-                        --general-finite-graphics-content-root --general-graphics-shader-content --general-graphics-native-custody
-                        --general-graphics-dependency-freeze --general-graphics-native-payload --general-graphics-native-cold --general-graphics-native-command
-                        --general-content-buffer-type "${graphics_root_type}"
-                        --general-graphics-root-terminal "${graphics_root_terminal}" ${graphics_root_args}
-                        --output "${CMAKE_BINARY_DIR}/artifacts/general-graphics-native-command-${graphics_root_type}-${graphics_root_range}-${graphics_root_terminal}")
-                add_test(NAME arp_rhi_webgpu_general_graphics_native_callback_${graphics_root_type}_${graphics_root_range}_${graphics_root_terminal}_browser_smoke
-                    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/bindless_webgpu_rhi_smoke.py"
-                        --browser "${ARP_WEBGPU_BROWSER_EXECUTABLE}"
-                        --runner "$<TARGET_FILE_DIR:arp_rhi_webgpu_general_graphics_content_root_browser_smoke>"
-                        --timeout-seconds "${ARP_BINDLESS_WEBGPU_RHI_BROWSER_TIMEOUT_SECONDS}"
-                        --general-finite-graphics-content-root --general-graphics-shader-content --general-graphics-native-custody
-                        --general-graphics-dependency-freeze --general-graphics-native-payload --general-graphics-native-cold --general-graphics-native-command --general-graphics-native-callback
-                        --general-content-buffer-type "${graphics_root_type}"
-                        --general-graphics-root-terminal "${graphics_root_terminal}" ${graphics_root_args}
-                        --output "${CMAKE_BINARY_DIR}/artifacts/general-graphics-native-callback-${graphics_root_type}-${graphics_root_range}-${graphics_root_terminal}")
-                endforeach()
-            endforeach()
-        endforeach()
-        foreach(graphics_output_type IN ITEMS uniform readonly-storage)
-            foreach(graphics_output_range IN ITEMS static dynamic whole)
-                set(graphics_output_args)
-                if(graphics_output_range STREQUAL "dynamic")
-                    list(APPEND graphics_output_args --general-content-plan-dynamic)
-                elseif(graphics_output_range STREQUAL "whole")
-                    list(APPEND graphics_output_args --general-source-whole)
-                endif()
-                set(graphics_output_terminals numerical)
-                if((graphics_output_type STREQUAL "uniform" AND graphics_output_range STREQUAL "static")
-                        OR (graphics_output_type STREQUAL "readonly-storage" AND graphics_output_range STREQUAL "dynamic"))
-                    list(APPEND graphics_output_terminals drop)
-                endif()
-                foreach(graphics_output_terminal IN LISTS graphics_output_terminals)
-                    set(graphics_output_terminal_args)
-                    if(graphics_output_terminal STREQUAL "drop")
-                        list(APPEND graphics_output_terminal_args --general-graphics-output-terminal drop)
-                    endif()
-                    add_test(NAME arp_rhi_webgpu_graphics_output3_${graphics_output_type}_${graphics_output_range}_${graphics_output_terminal}_browser_smoke
-                        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/bindless_webgpu_rhi_smoke.py"
-                            --browser "${ARP_WEBGPU_BROWSER_EXECUTABLE}"
-                            --runner "$<TARGET_FILE_DIR:arp_rhi_webgpu_general_graphics_content_root_browser_smoke>"
-                            --timeout-seconds "${ARP_BINDLESS_WEBGPU_RHI_BROWSER_TIMEOUT_SECONDS}"
-                            --general-finite-graphics-content-root --general-graphics-shader-content
-                            --general-graphics-native-custody --general-graphics-dependency-freeze
-                            --general-graphics-native-payload --general-graphics-native-cold
-                            --general-graphics-native-command --general-graphics-native-callback
-                            --general-content-buffer-type "${graphics_output_type}"
-                            --general-graphics-root-terminal abandon --general-graphics-recording-terminal cancel
-                            --general-graphics-native-submission --general-graphics-output-readback
-                            ${graphics_output_args} ${graphics_output_terminal_args}
-                            --output "${CMAKE_BINARY_DIR}/artifacts/graphics-output3-${graphics_output_type}-${graphics_output_range}-${graphics_output_terminal}")
-                    set_tests_properties(arp_rhi_webgpu_graphics_output3_${graphics_output_type}_${graphics_output_range}_${graphics_output_terminal}_browser_smoke
-                        PROPERTIES RUN_SERIAL TRUE)
-                endforeach()
-            endforeach()
-        endforeach()
-        foreach(graphics_lifetime_type IN ITEMS uniform readonly-storage)
-            set(graphics_lifetime_args)
-            if(graphics_lifetime_type STREQUAL "readonly-storage")
-                list(APPEND graphics_lifetime_args --general-content-plan-dynamic)
-            endif()
-            foreach(graphics_lifetime_terminal IN ITEMS retired shutdown)
-                add_test(NAME arp_rhi_webgpu_graphics_submission3_${graphics_lifetime_type}_${graphics_lifetime_terminal}_browser_smoke
-                    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/bindless_webgpu_rhi_smoke.py"
-                        --browser "${ARP_WEBGPU_BROWSER_EXECUTABLE}"
-                        --runner "$<TARGET_FILE_DIR:arp_rhi_webgpu_general_graphics_content_root_browser_smoke>"
-                        --timeout-seconds "${ARP_BINDLESS_WEBGPU_RHI_BROWSER_TIMEOUT_SECONDS}"
-                        --general-finite-graphics-content-root --general-graphics-shader-content
-                        --general-graphics-native-custody --general-graphics-dependency-freeze
-                        --general-graphics-native-payload --general-graphics-native-cold
-                        --general-graphics-native-command --general-graphics-native-callback
-                        --general-content-buffer-type "${graphics_lifetime_type}"
-                        --general-graphics-root-terminal abandon --general-graphics-recording-terminal cancel
-                        --general-graphics-native-submission
-                        --general-graphics-submission-terminal "${graphics_lifetime_terminal}"
-                        ${graphics_lifetime_args}
-                        --output "${CMAKE_BINARY_DIR}/artifacts/graphics-submission3-${graphics_lifetime_type}-${graphics_lifetime_terminal}")
-                set_tests_properties(arp_rhi_webgpu_graphics_submission3_${graphics_lifetime_type}_${graphics_lifetime_terminal}_browser_smoke
-                    PROPERTIES RUN_SERIAL TRUE)
-            endforeach()
-        endforeach()
-        foreach(graphics_recording_lifetime_type IN ITEMS uniform readonly-storage)
-            set(graphics_recording_lifetime_args)
-            if(graphics_recording_lifetime_type STREQUAL "readonly-storage")
-                list(APPEND graphics_recording_lifetime_args --general-content-plan-dynamic)
-            endif()
-            foreach(graphics_recording_lifetime_terminal IN ITEMS retired shutdown)
-                add_test(NAME arp_rhi_webgpu_graphics_recording8_${graphics_recording_lifetime_type}_${graphics_recording_lifetime_terminal}_browser_smoke
-                    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/bindless_webgpu_rhi_smoke.py"
-                        --browser "${ARP_WEBGPU_BROWSER_EXECUTABLE}"
-                        --runner "$<TARGET_FILE_DIR:arp_rhi_webgpu_general_graphics_content_root_browser_smoke>"
-                        --timeout-seconds "${ARP_BINDLESS_WEBGPU_RHI_BROWSER_TIMEOUT_SECONDS}"
-                        --general-finite-graphics-content-root --general-graphics-shader-content
-                        --general-graphics-native-custody --general-graphics-dependency-freeze
-                        --general-graphics-native-payload --general-graphics-native-cold
-                        --general-graphics-native-command --general-graphics-native-callback
-                        --general-content-buffer-type "${graphics_recording_lifetime_type}"
-                        --general-graphics-root-terminal abandon
-                        --general-graphics-recording-terminal "${graphics_recording_lifetime_terminal}"
-                        ${graphics_recording_lifetime_args}
-                        --output "${CMAKE_BINARY_DIR}/artifacts/graphics-recording8-${graphics_recording_lifetime_type}-${graphics_recording_lifetime_terminal}")
-                set_tests_properties(arp_rhi_webgpu_graphics_recording8_${graphics_recording_lifetime_type}_${graphics_recording_lifetime_terminal}_browser_smoke
-                    PROPERTIES RUN_SERIAL TRUE)
-            endforeach()
-        endforeach()
-        foreach(graphics_recording_terminal IN ITEMS cancel drop native-error reverse-scopes)
-            add_test(NAME arp_rhi_webgpu_graphics_recording8_uniform_${graphics_recording_terminal}_browser_smoke
-                COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/bindless_webgpu_rhi_smoke.py"
-                    --browser "${ARP_WEBGPU_BROWSER_EXECUTABLE}"
-                    --runner "$<TARGET_FILE_DIR:arp_rhi_webgpu_general_graphics_content_root_browser_smoke>"
-                    --timeout-seconds "${ARP_BINDLESS_WEBGPU_RHI_BROWSER_TIMEOUT_SECONDS}"
-                    --general-finite-graphics-content-root --general-graphics-shader-content
-                    --general-graphics-native-custody --general-graphics-dependency-freeze
-                    --general-graphics-native-payload --general-graphics-native-cold
-                    --general-graphics-native-command --general-graphics-native-callback
-                    --general-content-buffer-type uniform --general-graphics-root-terminal abandon
-                    --general-graphics-recording-terminal "${graphics_recording_terminal}"
-                    --output "${CMAKE_BINARY_DIR}/artifacts/graphics-recording8-uniform-${graphics_recording_terminal}")
-            set_tests_properties(arp_rhi_webgpu_graphics_recording8_uniform_${graphics_recording_terminal}_browser_smoke
-                PROPERTIES RUN_SERIAL TRUE)
-        endforeach()
-        foreach(graphics_loss_type IN ITEMS uniform readonly-storage)
-            set(graphics_loss_args)
-            if(graphics_loss_type STREQUAL "readonly-storage")
-                list(APPEND graphics_loss_args --general-content-plan-dynamic)
-            endif()
-            foreach(graphics_loss_terminal IN ITEMS queue-uncertain recording-shutdown partial-push recording-exception)
-                add_test(NAME arp_rhi_webgpu_graphics_loss4_${graphics_loss_type}_${graphics_loss_terminal}_browser_smoke
-                    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/bindless_webgpu_rhi_smoke.py"
-                        --browser "${ARP_WEBGPU_BROWSER_EXECUTABLE}"
-                        --runner "$<TARGET_FILE_DIR:arp_rhi_webgpu_general_graphics_content_root_browser_smoke>"
-                        --timeout-seconds "${ARP_BINDLESS_WEBGPU_RHI_BROWSER_TIMEOUT_SECONDS}"
-                        --general-finite-graphics-content-root --general-graphics-shader-content
-                        --general-graphics-native-custody --general-graphics-dependency-freeze
-                        --general-graphics-native-payload --general-graphics-native-cold
-                        --general-graphics-native-command --general-graphics-native-callback
-                        --general-content-buffer-type "${graphics_loss_type}"
-                        --general-graphics-root-terminal abandon --general-graphics-recording-terminal cancel
-                        --general-graphics-native-submission
-                        --general-graphics-physical-loss "${graphics_loss_terminal}"
-                        ${graphics_loss_args}
-                        --output "${CMAKE_BINARY_DIR}/artifacts/graphics-loss4-${graphics_loss_type}-${graphics_loss_terminal}")
-                set_tests_properties(arp_rhi_webgpu_graphics_loss4_${graphics_loss_type}_${graphics_loss_terminal}_browser_smoke
-                    PROPERTIES RUN_SERIAL TRUE)
-            endforeach()
-        endforeach()
-        add_test(NAME arp_rhi_webgpu_bindless_pipeline_browser_smoke
-            COMMAND "${Python3_EXECUTABLE}"
-                "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/bindless_webgpu_rhi_smoke.py"
-                --browser "${ARP_WEBGPU_BROWSER_EXECUTABLE}"
-                --runner "$<TARGET_FILE_DIR:arp_rhi_webgpu_bindless_pipeline_browser_smoke>"
-                --timeout-seconds "${ARP_BINDLESS_WEBGPU_RHI_BROWSER_TIMEOUT_SECONDS}"
-                --output "${CMAKE_BINARY_DIR}/artifacts/bindless-webgpu-rhi-pipeline")
-        add_test(NAME arp_rhi_webgpu_original_bindless_root_preparation_browser_smoke
-            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/bindless_webgpu_rhi_smoke.py"
-                --browser "${ARP_WEBGPU_BROWSER_EXECUTABLE}"
-                --runner "$<TARGET_FILE_DIR:arp_rhi_webgpu_original_bindless_root_browser_smoke>"
-                --timeout-seconds "1200"
-                --original-bindless-root-preparation
-                # Keep this Debug/Asyncify correctness cohort within bounded
-                # compiler memory; GPU execution and all assertions stay real.
-                # This compiler policy is not Release performance evidence.
-                --wasm-baseline-only
-                --output "${CMAKE_BINARY_DIR}/artifacts/bindless-original-root-preparation")
-        set_tests_properties(arp_rhi_webgpu_original_bindless_root_preparation_browser_smoke
-            # Real completed uploads plus 110 Debug lifecycle flows can exceed
-            # 480 seconds under host load. Keep both deadlines bounded while
-            # allowing the complete matrix to report its actual terminal result.
-            PROPERTIES TIMEOUT 1260 RUN_SERIAL TRUE)
-        add_test(NAME arp_rhi_webgpu_original_bindless_root_sampled_execution_browser_smoke
-            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/bindless_webgpu_rhi_smoke.py"
-                --browser "${ARP_WEBGPU_BROWSER_EXECUTABLE}"
-                --runner "$<TARGET_FILE_DIR:arp_rhi_webgpu_original_bindless_root_browser_smoke>"
-                --timeout-seconds "480" --original-bindless-root-preparation
-                --original-root-sampled-execution-only --wasm-baseline-only
-                --output "${CMAKE_BINARY_DIR}/artifacts/bindless-original-root-sampled-execution")
-        set_tests_properties(arp_rhi_webgpu_original_bindless_root_sampled_execution_browser_smoke
-            PROPERTIES TIMEOUT 540 RUN_SERIAL TRUE)
-        add_test(NAME arp_rhi_webgpu_original_bindless_root_geometry_execution_browser_smoke
-            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/bindless_webgpu_rhi_smoke.py"
-                --browser "${ARP_WEBGPU_BROWSER_EXECUTABLE}"
-                --runner "$<TARGET_FILE_DIR:arp_rhi_webgpu_original_bindless_root_browser_smoke>"
-                --timeout-seconds "480" --original-bindless-root-preparation
-                --original-root-geometry-execution-only --wasm-baseline-only
-                --output "${CMAKE_BINARY_DIR}/artifacts/bindless-original-root-geometry-execution")
-        set_tests_properties(arp_rhi_webgpu_original_bindless_root_geometry_execution_browser_smoke
-            PROPERTIES TIMEOUT 540 RUN_SERIAL TRUE)
-        add_test(NAME arp_rhi_webgpu_original_bindless_root_composed_execution_browser_smoke
-            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/bindless_webgpu_rhi_smoke.py"
-                --browser "${ARP_WEBGPU_BROWSER_EXECUTABLE}"
-                --runner "$<TARGET_FILE_DIR:arp_rhi_webgpu_original_bindless_root_browser_smoke>"
-                --timeout-seconds "480" --original-bindless-root-preparation
-                --original-root-composed-execution-only --wasm-baseline-only
-                --output "${CMAKE_BINARY_DIR}/artifacts/bindless-original-root-composed-execution")
-        set_tests_properties(arp_rhi_webgpu_original_bindless_root_composed_execution_browser_smoke
-            PROPERTIES TIMEOUT 540 RUN_SERIAL TRUE)
-        add_test(NAME arp_rhi_webgpu_original_bindless_root_array_execution_browser_smoke
-            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/bindless_webgpu_rhi_smoke.py"
-                --browser "${ARP_WEBGPU_BROWSER_EXECUTABLE}"
-                --runner "$<TARGET_FILE_DIR:arp_rhi_webgpu_original_bindless_root_browser_smoke>"
-                --timeout-seconds "480" --original-bindless-root-preparation
-                --original-root-array-execution-only --wasm-baseline-only
-                --output "${CMAKE_BINARY_DIR}/artifacts/bindless-original-root-array-execution")
-        set_tests_properties(arp_rhi_webgpu_original_bindless_root_array_execution_browser_smoke
-            PROPERTIES TIMEOUT 540 RUN_SERIAL TRUE)
-        foreach(implicit_domain sampled array)
-            add_test(NAME arp_rhi_webgpu_original_bindless_root_${implicit_domain}_implicit_parity_browser_smoke
-                COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/bindless_webgpu_rhi_smoke.py"
-                    --browser "${ARP_WEBGPU_BROWSER_EXECUTABLE}"
-                    --runner "$<TARGET_FILE_DIR:arp_rhi_webgpu_original_bindless_root_browser_smoke>"
-                    --timeout-seconds "480" --original-bindless-root-preparation
-                    "--original-root-${implicit_domain}-execution-only" --original-root-implicit-parity --wasm-baseline-only
-                    --output "${CMAKE_BINARY_DIR}/artifacts/bindless-original-root-${implicit_domain}-implicit-parity")
-            set_tests_properties(arp_rhi_webgpu_original_bindless_root_${implicit_domain}_implicit_parity_browser_smoke
-                PROPERTIES TIMEOUT 540 RUN_SERIAL TRUE)
-        endforeach()
-        add_test(NAME arp_rhi_webgpu_bindless_without_indirect_feature_browser_smoke
-            COMMAND "${Python3_EXECUTABLE}"
-                "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/bindless_webgpu_rhi_smoke.py"
-                --browser "${ARP_WEBGPU_BROWSER_EXECUTABLE}"
-                --runner "$<TARGET_FILE_DIR:arp_rhi_webgpu_bindless_pipeline_browser_smoke>"
-                --timeout-seconds "${ARP_BINDLESS_WEBGPU_RHI_BROWSER_TIMEOUT_SECONDS}"
-                --output "${CMAKE_BINARY_DIR}/artifacts/bindless-webgpu-rhi-indirect-feature-disabled"
-                --disable-indirect-first-instance)
-        add_test(NAME arp_rhi_webgpu_general_shader_usage_values_browser_smoke
-            COMMAND "${Python3_EXECUTABLE}"
-                "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/bindless_webgpu_rhi_smoke.py"
-                --browser "${ARP_WEBGPU_BROWSER_EXECUTABLE}"
-                --runner "$<TARGET_FILE_DIR:arp_rhi_webgpu_bindless_pipeline_browser_smoke>"
-                --timeout-seconds "${ARP_BINDLESS_WEBGPU_RHI_BROWSER_TIMEOUT_SECONDS}"
-                --shader-usage-values-scenario
-                --output "${CMAKE_BINARY_DIR}/artifacts/general-shader-usage-values")
-        add_test(NAME arp_rhi_webgpu_general_resource_projection_browser_smoke
-            COMMAND "${Python3_EXECUTABLE}"
-                "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/bindless_webgpu_rhi_smoke.py"
-                --browser "${ARP_WEBGPU_BROWSER_EXECUTABLE}"
-                --runner "$<TARGET_FILE_DIR:arp_rhi_webgpu_bindless_pipeline_browser_smoke>"
-                --timeout-seconds "${ARP_BINDLESS_WEBGPU_RHI_BROWSER_TIMEOUT_SECONDS}"
-                --general-resource-projection-scenario
-                --output "${CMAKE_BINARY_DIR}/artifacts/general-resource-projection")
-        add_test(NAME arp_rhi_webgpu_general_finite_binding_browser_smoke
-            COMMAND "${Python3_EXECUTABLE}"
-                "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/bindless_webgpu_rhi_smoke.py"
-                --browser "${ARP_WEBGPU_BROWSER_EXECUTABLE}"
-                --runner "$<TARGET_FILE_DIR:arp_rhi_webgpu_bindless_pipeline_browser_smoke>"
-                --timeout-seconds "${ARP_BINDLESS_WEBGPU_RHI_BROWSER_TIMEOUT_SECONDS}"
-                --general-resource-projection-scenario --general-finite-binding
-                --output "${CMAKE_BINARY_DIR}/artifacts/bindless-continuation/general-finite-binding2")
-        foreach(general_plan_type uniform readonly-storage)
-            foreach(general_plan_range static dynamic whole)
-                set(general_plan_arguments)
-                if(general_plan_range STREQUAL "dynamic")
-                    list(APPEND general_plan_arguments --general-content-plan-dynamic)
-                elseif(general_plan_range STREQUAL "whole")
-                    list(APPEND general_plan_arguments --general-source-whole)
-                endif()
-                add_test(NAME arp_rhi_webgpu_general_content_plan_${general_plan_type}_${general_plan_range}_browser_smoke
-                    COMMAND "${Python3_EXECUTABLE}"
-                        "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/bindless_webgpu_rhi_smoke.py"
-                        --browser "${ARP_WEBGPU_BROWSER_EXECUTABLE}"
-                        --runner "$<TARGET_FILE_DIR:arp_rhi_webgpu_bindless_pipeline_browser_smoke>"
-                        --timeout-seconds "${ARP_BINDLESS_WEBGPU_RHI_BROWSER_TIMEOUT_SECONDS}"
-                        --general-resource-projection-scenario --general-finite-content-plan
-                        --general-content-buffer-type ${general_plan_type} ${general_plan_arguments}
-                        --output "${CMAKE_BINARY_DIR}/artifacts/bindless-continuation/general-content-plan5-${general_plan_type}-${general_plan_range}")
-            endforeach()
-        endforeach()
-        foreach(general_closure_type uniform readonly-storage)
-            foreach(general_closure_range static dynamic whole)
-                set(general_closure_arguments)
-                if(general_closure_range STREQUAL "dynamic")
-                    list(APPEND general_closure_arguments --general-content-plan-dynamic)
-                elseif(general_closure_range STREQUAL "whole")
-                    list(APPEND general_closure_arguments --general-source-whole)
-                endif()
-                add_test(NAME arp_rhi_webgpu_general_native_closure_${general_closure_type}_${general_closure_range}_browser_smoke
-                    COMMAND "${Python3_EXECUTABLE}"
-                        "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/bindless_webgpu_rhi_smoke.py"
-                        --browser "${ARP_WEBGPU_BROWSER_EXECUTABLE}"
-                        --runner "$<TARGET_FILE_DIR:arp_rhi_webgpu_bindless_pipeline_browser_smoke>"
-                        --timeout-seconds "${ARP_BINDLESS_WEBGPU_RHI_BROWSER_TIMEOUT_SECONDS}"
-                        --general-resource-projection-scenario --general-finite-native-closure
-                        --general-content-buffer-type ${general_closure_type} ${general_closure_arguments}
-                        --output "${CMAKE_BINARY_DIR}/artifacts/bindless-continuation/general-native-closure9-${general_closure_type}-${general_closure_range}")
-            endforeach()
-        endforeach()
-        foreach(general_payload_type uniform readonly-storage)
-            foreach(general_payload_range static dynamic whole)
-                set(general_payload_arguments)
-                if(general_payload_range STREQUAL "dynamic")
-                    list(APPEND general_payload_arguments --general-content-plan-dynamic)
-                elseif(general_payload_range STREQUAL "whole")
-                    list(APPEND general_payload_arguments --general-source-whole)
-                endif()
-                add_test(NAME arp_rhi_webgpu_general_native_payload_${general_payload_type}_${general_payload_range}_browser_smoke
-                    COMMAND "${Python3_EXECUTABLE}"
-                        "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/bindless_webgpu_rhi_smoke.py"
-                        --browser "${ARP_WEBGPU_BROWSER_EXECUTABLE}"
-                        --runner "$<TARGET_FILE_DIR:arp_rhi_webgpu_bindless_pipeline_browser_smoke>"
-                        --timeout-seconds "${ARP_BINDLESS_WEBGPU_RHI_BROWSER_TIMEOUT_SECONDS}"
-                        --general-resource-projection-scenario --general-finite-native-payload
-                        --general-content-buffer-type ${general_payload_type} ${general_payload_arguments}
-                        --output "${CMAKE_BINARY_DIR}/artifacts/bindless-continuation/general-native-payload7-${general_payload_type}-${general_payload_range}")
-            endforeach()
-        endforeach()
-        foreach(general_recording_type uniform readonly-storage)
-            foreach(general_recording_range static dynamic whole)
-                set(general_recording_arguments)
-                if(general_recording_range STREQUAL "dynamic")
-                    list(APPEND general_recording_arguments --general-content-plan-dynamic)
-                elseif(general_recording_range STREQUAL "whole")
-                    list(APPEND general_recording_arguments --general-source-whole)
-                endif()
-                add_test(NAME arp_rhi_webgpu_general_native_recording_${general_recording_type}_${general_recording_range}_browser_smoke
-                    COMMAND "${Python3_EXECUTABLE}"
-                        "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/bindless_webgpu_rhi_smoke.py"
-                        --browser "${ARP_WEBGPU_BROWSER_EXECUTABLE}"
-                        --runner "$<TARGET_FILE_DIR:arp_rhi_webgpu_bindless_pipeline_browser_smoke>"
-                        --timeout-seconds "${ARP_BINDLESS_WEBGPU_RHI_BROWSER_TIMEOUT_SECONDS}"
-                        --general-resource-projection-scenario --general-finite-native-recording
-                        --general-content-buffer-type ${general_recording_type} ${general_recording_arguments}
-                        --output "${CMAKE_BINARY_DIR}/artifacts/bindless-continuation/general-native-recording7-${general_recording_type}-${general_recording_range}")
-            endforeach()
-        endforeach()
-        foreach(general_lifecycle_type uniform readonly-storage)
-            foreach(general_lifecycle_range static dynamic whole)
-                set(general_lifecycle_arguments)
-                if(general_lifecycle_range STREQUAL "dynamic")
-                    list(APPEND general_lifecycle_arguments --general-content-plan-dynamic)
-                elseif(general_lifecycle_range STREQUAL "whole")
-                    list(APPEND general_lifecycle_arguments --general-source-whole)
-                endif()
-                foreach(general_lifecycle_terminal cancel drop native-error reverse-scopes)
-                    add_test(NAME arp_rhi_webgpu_general_finite_recording_terminal_${general_lifecycle_type}_${general_lifecycle_range}_${general_lifecycle_terminal}_browser_smoke
-                        COMMAND "${Python3_EXECUTABLE}"
-                            "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/bindless_webgpu_rhi_smoke.py"
-                            --browser "${ARP_WEBGPU_BROWSER_EXECUTABLE}"
-                            --runner "$<TARGET_FILE_DIR:arp_rhi_webgpu_bindless_pipeline_browser_smoke>"
-                            --timeout-seconds "${ARP_BINDLESS_WEBGPU_RHI_BROWSER_TIMEOUT_SECONDS}"
-                            --general-resource-projection-scenario --general-finite-lifecycle
-                            --general-recording-terminal ${general_lifecycle_terminal}
-                            --general-content-buffer-type ${general_lifecycle_type} ${general_lifecycle_arguments}
-                            --output "${CMAKE_BINARY_DIR}/artifacts/bindless-continuation/general-finite-recording4-${general_lifecycle_type}-${general_lifecycle_range}-${general_lifecycle_terminal}")
-                endforeach()
-            endforeach()
-        endforeach()
-        foreach(general_claim_type uniform readonly-storage)
-            foreach(general_claim_range static dynamic whole)
-                set(general_claim_arguments)
-                if(general_claim_range STREQUAL "dynamic")
-                    list(APPEND general_claim_arguments --general-content-plan-dynamic)
-                elseif(general_claim_range STREQUAL "whole")
-                    list(APPEND general_claim_arguments --general-source-whole)
-                endif()
-                foreach(general_claim_terminal cancel drop retired shutdown physical-loss)
-                    add_test(NAME arp_rhi_webgpu_general_finite_claim_terminal_${general_claim_type}_${general_claim_range}_${general_claim_terminal}_browser_smoke
-                        COMMAND "${Python3_EXECUTABLE}"
-                            "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/bindless_webgpu_rhi_smoke.py"
-                            --browser "${ARP_WEBGPU_BROWSER_EXECUTABLE}"
-                            --runner "$<TARGET_FILE_DIR:arp_rhi_webgpu_bindless_pipeline_browser_smoke>"
-                            --timeout-seconds "${ARP_BINDLESS_WEBGPU_RHI_BROWSER_TIMEOUT_SECONDS}"
-                            --general-resource-projection-scenario --general-finite-lifecycle
-                            --general-claim-terminal ${general_claim_terminal}
-                            --general-content-buffer-type ${general_claim_type} ${general_claim_arguments}
-                            --output "${CMAKE_BINARY_DIR}/artifacts/bindless-continuation/general-finite-claim4-${general_claim_type}-${general_claim_range}-${general_claim_terminal}")
-                endforeach()
-            endforeach()
-        endforeach()
-        foreach(general_submission_type uniform readonly-storage)
-            if(ARP_RHI_WEBGPU_POST_SUPPRESSION_CONTRACT_PROBES)
-                foreach(general_post_range static dynamic whole)
-                    set(general_post_arguments)
-                    if(general_post_range STREQUAL "dynamic")
-                        list(APPEND general_post_arguments --general-content-plan-dynamic)
-                    elseif(general_post_range STREQUAL "whole")
-                        list(APPEND general_post_arguments --general-source-whole)
-                    endif()
-                    foreach(general_post_failure commit publication)
-                        add_test(NAME arp_rhi_webgpu_general_finite_post_suppression_${general_submission_type}_${general_post_range}_${general_post_failure}_browser_smoke
-                            COMMAND "${Python3_EXECUTABLE}"
-                                "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/bindless_webgpu_rhi_smoke.py"
-                                --browser "${ARP_WEBGPU_BROWSER_EXECUTABLE}"
-                                --runner "$<TARGET_FILE_DIR:arp_rhi_webgpu_bindless_pipeline_browser_smoke>"
-                                --timeout-seconds "${ARP_BINDLESS_WEBGPU_RHI_BROWSER_TIMEOUT_SECONDS}"
-                                --general-resource-projection-scenario --general-finite-lifecycle
-                                --general-post-suppression-failure ${general_post_failure}
-                                --general-content-buffer-type ${general_submission_type} ${general_post_arguments}
-                                --output "${CMAKE_BINARY_DIR}/artifacts/bindless-continuation/general-finite-postsuppression4-${general_submission_type}-${general_post_range}-${general_post_failure}")
-                    endforeach()
-                endforeach()
-            endif()
-            foreach(general_submission_range static dynamic whole)
-                set(general_submission_arguments)
-                if(general_submission_range STREQUAL "dynamic")
-                    list(APPEND general_submission_arguments --general-content-plan-dynamic)
-                elseif(general_submission_range STREQUAL "whole")
-                    list(APPEND general_submission_arguments --general-source-whole)
-                endif()
-                foreach(general_submission_terminal cancel retired shutdown throw-before throw-after native-error reverse-scopes partial-scope)
-                    add_test(NAME arp_rhi_webgpu_general_finite_submission_terminal_${general_submission_type}_${general_submission_range}_${general_submission_terminal}_browser_smoke
-                        COMMAND "${Python3_EXECUTABLE}"
-                            "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/bindless_webgpu_rhi_smoke.py"
-                            --browser "${ARP_WEBGPU_BROWSER_EXECUTABLE}"
-                            --runner "$<TARGET_FILE_DIR:arp_rhi_webgpu_bindless_pipeline_browser_smoke>"
-                            --timeout-seconds "${ARP_BINDLESS_WEBGPU_RHI_BROWSER_TIMEOUT_SECONDS}"
-                            --general-resource-projection-scenario --general-finite-lifecycle
-                            --general-submission-terminal ${general_submission_terminal}
-                            --general-content-buffer-type ${general_submission_type} ${general_submission_arguments}
-                            --output "${CMAKE_BINARY_DIR}/artifacts/bindless-continuation/general-finite-submission4-${general_submission_type}-${general_submission_range}-${general_submission_terminal}")
-                endforeach()
-            endforeach()
-        endforeach()
-        foreach(general_loss_type uniform readonly-storage)
-            foreach(general_loss_range static dynamic whole)
-                set(general_loss_arguments)
-                if(general_loss_range STREQUAL "dynamic")
-                    list(APPEND general_loss_arguments --general-content-plan-dynamic)
-                elseif(general_loss_range STREQUAL "whole")
-                    list(APPEND general_loss_arguments --general-source-whole)
-                endif()
-                foreach(general_loss_terminal queue-uncertain recording-shutdown partial-push recording-exception)
-                    add_test(NAME arp_rhi_webgpu_general_finite_physical_loss_${general_loss_type}_${general_loss_range}_${general_loss_terminal}_browser_smoke
-                        COMMAND "${Python3_EXECUTABLE}"
-                            "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/bindless_webgpu_rhi_smoke.py"
-                            --browser "${ARP_WEBGPU_BROWSER_EXECUTABLE}"
-                            --runner "$<TARGET_FILE_DIR:arp_rhi_webgpu_bindless_pipeline_browser_smoke>"
-                            --timeout-seconds "${ARP_BINDLESS_WEBGPU_RHI_BROWSER_TIMEOUT_SECONDS}"
-                            --general-resource-projection-scenario --general-finite-lifecycle
-                            --general-physical-loss ${general_loss_terminal}
-                            --general-content-buffer-type ${general_loss_type} ${general_loss_arguments}
-                            --output "${CMAKE_BINARY_DIR}/artifacts/bindless-continuation/general-finite-loss4-${general_loss_type}-${general_loss_range}-${general_loss_terminal}")
-                endforeach()
-            endforeach()
-        endforeach()
-        foreach(general_map_type uniform readonly-storage)
-            foreach(general_map_range static dynamic whole)
-                set(general_map_arguments)
-                if(general_map_range STREQUAL "dynamic")
-                    list(APPEND general_map_arguments --general-content-plan-dynamic)
-                elseif(general_map_range STREQUAL "whole")
-                    list(APPEND general_map_arguments --general-source-whole)
-                endif()
-                foreach(general_map_terminal cancel native-error read-error scope-native-error throw-before throw-after scope-registration unmap-throw pending-loss reverse-scopes published-loss)
-                    add_test(NAME arp_rhi_webgpu_general_finite_map_terminal_${general_map_type}_${general_map_range}_${general_map_terminal}_browser_smoke
-                        COMMAND "${Python3_EXECUTABLE}"
-                            "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/bindless_webgpu_rhi_smoke.py"
-                            --browser "${ARP_WEBGPU_BROWSER_EXECUTABLE}"
-                            --runner "$<TARGET_FILE_DIR:arp_rhi_webgpu_bindless_pipeline_browser_smoke>"
-                            --timeout-seconds "${ARP_BINDLESS_WEBGPU_RHI_BROWSER_TIMEOUT_SECONDS}"
-                            --general-resource-projection-scenario --general-finite-lifecycle
-                            --general-map-terminal ${general_map_terminal}
-                            --general-content-buffer-type ${general_map_type} ${general_map_arguments}
-                            --output "${CMAKE_BINARY_DIR}/artifacts/bindless-continuation/general-finite-map4-${general_map_type}-${general_map_range}-${general_map_terminal}")
-                endforeach()
-            endforeach()
-        endforeach()
-        foreach(general_execution_type uniform readonly-storage)
-            foreach(general_execution_range static dynamic whole)
-                set(general_execution_arguments)
-                if(general_execution_range STREQUAL "dynamic")
-                    list(APPEND general_execution_arguments --general-content-plan-dynamic)
-                elseif(general_execution_range STREQUAL "whole")
-                    list(APPEND general_execution_arguments --general-source-whole)
-                endif()
-                add_test(NAME arp_rhi_webgpu_general_finite_execution_${general_execution_type}_${general_execution_range}_browser_smoke
-                    COMMAND "${Python3_EXECUTABLE}"
-                        "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/bindless_webgpu_rhi_smoke.py"
-                        --browser "${ARP_WEBGPU_BROWSER_EXECUTABLE}"
-                        --runner "$<TARGET_FILE_DIR:arp_rhi_webgpu_bindless_pipeline_browser_smoke>"
-                        --timeout-seconds "${ARP_BINDLESS_WEBGPU_RHI_BROWSER_TIMEOUT_SECONDS}"
-                        --general-resource-projection-scenario --general-finite-execution
-                        --general-content-buffer-type ${general_execution_type} ${general_execution_arguments}
-                        --output "${CMAKE_BINARY_DIR}/artifacts/bindless-continuation/general-finite-execution7-${general_execution_type}-${general_execution_range}")
-            endforeach()
-        endforeach()
-        add_test(NAME arp_rhi_webgpu_general_finite_source_browser_smoke
-            COMMAND "${Python3_EXECUTABLE}"
-                "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/bindless_webgpu_rhi_smoke.py"
-                --browser "${ARP_WEBGPU_BROWSER_EXECUTABLE}"
-                --runner "$<TARGET_FILE_DIR:arp_rhi_webgpu_bindless_pipeline_browser_smoke>"
-                --timeout-seconds "${ARP_BINDLESS_WEBGPU_RHI_BROWSER_TIMEOUT_SECONDS}"
-                --general-resource-projection-scenario --general-finite-source
-                --output "${CMAKE_BINARY_DIR}/artifacts/bindless-continuation/general-finite-source5")
-        add_test(NAME arp_rhi_webgpu_general_finite_source_whole_browser_smoke
-            COMMAND "${Python3_EXECUTABLE}"
-                "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/bindless_webgpu_rhi_smoke.py"
-                --browser "${ARP_WEBGPU_BROWSER_EXECUTABLE}"
-                --runner "$<TARGET_FILE_DIR:arp_rhi_webgpu_bindless_pipeline_browser_smoke>"
-                --timeout-seconds "${ARP_BINDLESS_WEBGPU_RHI_BROWSER_TIMEOUT_SECONDS}"
-                --general-resource-projection-scenario --general-finite-source --general-source-whole
-                --output "${CMAKE_BINARY_DIR}/artifacts/bindless-continuation/general-finite-source5-whole")
-        foreach(general_source_terminal retired device-loss)
-            add_test(NAME arp_rhi_webgpu_general_finite_source_${general_source_terminal}_browser_smoke
-                COMMAND "${Python3_EXECUTABLE}"
-                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/bindless_webgpu_rhi_smoke.py"
-                    --browser "${ARP_WEBGPU_BROWSER_EXECUTABLE}"
-                    --runner "$<TARGET_FILE_DIR:arp_rhi_webgpu_bindless_pipeline_browser_smoke>"
-                    --timeout-seconds "${ARP_BINDLESS_WEBGPU_RHI_BROWSER_TIMEOUT_SECONDS}"
-                    --general-resource-projection-scenario --general-finite-source
-                    --general-source-terminal "${general_source_terminal}"
-                    --output "${CMAKE_BINARY_DIR}/artifacts/bindless-continuation/general-finite-source5-${general_source_terminal}")
-        endforeach()
-        foreach(general_inputs_case finite whole retired device-loss)
-            set(general_inputs_args)
-            if(general_inputs_case STREQUAL "whole")
-                list(APPEND general_inputs_args --general-source-whole)
-            elseif(NOT general_inputs_case STREQUAL "finite")
-                list(APPEND general_inputs_args --general-source-terminal "${general_inputs_case}")
-            endif()
-            add_test(NAME arp_rhi_webgpu_general_finite_inputs_${general_inputs_case}_browser_smoke
-                COMMAND "${Python3_EXECUTABLE}"
-                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/bindless_webgpu_rhi_smoke.py"
-                    --browser "${ARP_WEBGPU_BROWSER_EXECUTABLE}"
-                    --runner "$<TARGET_FILE_DIR:arp_rhi_webgpu_bindless_pipeline_browser_smoke>"
-                    --timeout-seconds "${ARP_BINDLESS_WEBGPU_RHI_BROWSER_TIMEOUT_SECONDS}"
-                    --general-resource-projection-scenario --general-finite-source --general-finite-inputs
-                    ${general_inputs_args}
-                    --output "${CMAKE_BINARY_DIR}/artifacts/bindless-continuation/general-finite-inputs6-${general_inputs_case}")
-        endforeach()
-        foreach(general_consumption_case finite whole retired device-loss)
-            set(general_consumption_args)
-            if(general_consumption_case STREQUAL "whole")
-                list(APPEND general_consumption_args --general-source-whole)
-            elseif(NOT general_consumption_case STREQUAL "finite")
-                list(APPEND general_consumption_args --general-source-terminal "${general_consumption_case}")
-            endif()
-            add_test(NAME arp_rhi_webgpu_general_finite_consumption_${general_consumption_case}_browser_smoke
-                COMMAND "${Python3_EXECUTABLE}"
-                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/bindless_webgpu_rhi_smoke.py"
-                    --browser "${ARP_WEBGPU_BROWSER_EXECUTABLE}"
-                    --runner "$<TARGET_FILE_DIR:arp_rhi_webgpu_bindless_pipeline_browser_smoke>"
-                    --timeout-seconds "${ARP_BINDLESS_WEBGPU_RHI_BROWSER_TIMEOUT_SECONDS}"
-                    --general-resource-projection-scenario --general-finite-source --general-finite-inputs --general-finite-consumption
-                    ${general_consumption_args}
-                    --output "${CMAKE_BINARY_DIR}/artifacts/bindless-continuation/general-finite-consumption4-${general_consumption_case}")
-        endforeach()
-        foreach(general_state_case finite whole retired device-loss)
-            set(general_state_args)
-            if(general_state_case STREQUAL "whole")
-                list(APPEND general_state_args --general-source-whole)
-            elseif(NOT general_state_case STREQUAL "finite")
-                list(APPEND general_state_args --general-source-terminal "${general_state_case}")
-            endif()
-            add_test(NAME arp_rhi_webgpu_general_finite_state_stream_${general_state_case}_browser_smoke
-                COMMAND "${Python3_EXECUTABLE}"
-                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/bindless_webgpu_rhi_smoke.py"
-                    --browser "${ARP_WEBGPU_BROWSER_EXECUTABLE}"
-                    --runner "$<TARGET_FILE_DIR:arp_rhi_webgpu_bindless_pipeline_browser_smoke>"
-                    --timeout-seconds "${ARP_BINDLESS_WEBGPU_RHI_BROWSER_TIMEOUT_SECONDS}"
-                    --general-resource-projection-scenario --general-finite-source --general-finite-inputs --general-finite-consumption --general-finite-state-stream
-                    ${general_state_args}
-                    --output "${CMAKE_BINARY_DIR}/artifacts/bindless-continuation/general-finite-state-stream5-${general_state_case}")
-        endforeach()
-        foreach(general_usage_case finite whole retired device-loss)
-            set(general_usage_args)
-            if(general_usage_case STREQUAL "whole")
-                list(APPEND general_usage_args --general-source-whole)
-            elseif(NOT general_usage_case STREQUAL "finite")
-                list(APPEND general_usage_args --general-source-terminal "${general_usage_case}")
-            endif()
-            add_test(NAME arp_rhi_webgpu_general_finite_usage_${general_usage_case}_browser_smoke
-                COMMAND "${Python3_EXECUTABLE}"
-                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/bindless_webgpu_rhi_smoke.py"
-                    --browser "${ARP_WEBGPU_BROWSER_EXECUTABLE}"
-                    --runner "$<TARGET_FILE_DIR:arp_rhi_webgpu_bindless_pipeline_browser_smoke>"
-                    --timeout-seconds "${ARP_BINDLESS_WEBGPU_RHI_BROWSER_TIMEOUT_SECONDS}"
-                    --general-resource-projection-scenario --general-finite-source --general-finite-inputs
-                    --general-finite-consumption --general-finite-state-stream --general-finite-usage
-                    ${general_usage_args}
-                    --output "${CMAKE_BINARY_DIR}/artifacts/bindless-continuation/general-finite-usage6-${general_usage_case}")
-        endforeach()
-        foreach(general_readonly_usage_case finite whole retired device-loss)
-            set(general_readonly_usage_args)
-            if(general_readonly_usage_case STREQUAL "whole")
-                list(APPEND general_readonly_usage_args --general-source-whole)
-            elseif(NOT general_readonly_usage_case STREQUAL "finite")
-                list(APPEND general_readonly_usage_args --general-source-terminal "${general_readonly_usage_case}")
-            endif()
-            add_test(NAME arp_rhi_webgpu_general_readonly_usage_${general_readonly_usage_case}_browser_smoke
-                COMMAND "${Python3_EXECUTABLE}"
-                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/bindless_webgpu_rhi_smoke.py"
-                    --browser "${ARP_WEBGPU_BROWSER_EXECUTABLE}"
-                    --runner "$<TARGET_FILE_DIR:arp_rhi_webgpu_bindless_pipeline_browser_smoke>"
-                    --timeout-seconds "${ARP_BINDLESS_WEBGPU_RHI_BROWSER_TIMEOUT_SECONDS}"
-                    --general-resource-projection-scenario --general-finite-source --general-finite-inputs
-                    --general-finite-consumption --general-finite-state-stream --general-finite-usage
-                    --general-finite-content --general-content-buffer-type readonly-storage
-                    ${general_readonly_usage_args}
-                    --output "${CMAKE_BINARY_DIR}/artifacts/bindless-continuation/general-readonly-usage6-${general_readonly_usage_case}")
-        endforeach()
-        foreach(general_content_case finite whole retired device-loss)
-            set(general_content_args)
-            if(general_content_case STREQUAL "whole")
-                list(APPEND general_content_args --general-source-whole)
-            elseif(NOT general_content_case STREQUAL "finite")
-                list(APPEND general_content_args --general-source-terminal "${general_content_case}")
-            endif()
-            add_test(NAME arp_rhi_webgpu_general_finite_content_${general_content_case}_browser_smoke
-                COMMAND "${Python3_EXECUTABLE}"
-                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/bindless_webgpu_rhi_smoke.py"
-                    --browser "${ARP_WEBGPU_BROWSER_EXECUTABLE}"
-                    --runner "$<TARGET_FILE_DIR:arp_rhi_webgpu_bindless_pipeline_browser_smoke>"
-                    --timeout-seconds "${ARP_BINDLESS_WEBGPU_RHI_BROWSER_TIMEOUT_SECONDS}"
-                    --general-resource-projection-scenario --general-finite-content ${general_content_args}
-                    --output "${CMAKE_BINARY_DIR}/artifacts/bindless-continuation/general-finite-content1-${general_content_case}")
-        endforeach()
-        foreach(general_initialization_terminal cancel-before cancel-pending native-error pending-loss cancel-drop-pending pending-drop-loss)
-            set(general_initialization_args)
-            if(general_initialization_terminal STREQUAL "pending-loss" OR general_initialization_terminal STREQUAL "pending-drop-loss")
-                list(APPEND general_initialization_args --general-source-whole)
-            endif()
-            add_test(NAME arp_rhi_webgpu_general_finite_initialization_${general_initialization_terminal}_browser_smoke
-                COMMAND "${Python3_EXECUTABLE}"
-                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/bindless_webgpu_rhi_smoke.py"
-                    --browser "${ARP_WEBGPU_BROWSER_EXECUTABLE}"
-                    --runner "$<TARGET_FILE_DIR:arp_rhi_webgpu_bindless_pipeline_browser_smoke>"
-                    --timeout-seconds "${ARP_BINDLESS_WEBGPU_RHI_BROWSER_TIMEOUT_SECONDS}"
-                    --general-resource-projection-scenario --general-finite-content ${general_initialization_args}
-                    --general-content-initialization-terminal "${general_initialization_terminal}"
-                    --output "${CMAKE_BINARY_DIR}/artifacts/bindless-continuation/general-finite-initialization1-${general_initialization_terminal}")
-        endforeach()
-        foreach(general_readonly_case finite whole retired device-loss)
-            set(general_readonly_args)
-            if(general_readonly_case STREQUAL "whole")
-                list(APPEND general_readonly_args --general-source-whole)
-            elseif(NOT general_readonly_case STREQUAL "finite")
-                list(APPEND general_readonly_args --general-source-terminal "${general_readonly_case}")
-            endif()
-            add_test(NAME arp_rhi_webgpu_general_readonly_content_${general_readonly_case}_browser_smoke
-                COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/bindless_webgpu_rhi_smoke.py"
-                    --browser "${ARP_WEBGPU_BROWSER_EXECUTABLE}"
-                    --runner "$<TARGET_FILE_DIR:arp_rhi_webgpu_bindless_pipeline_browser_smoke>"
-                    --timeout-seconds "${ARP_BINDLESS_WEBGPU_RHI_BROWSER_TIMEOUT_SECONDS}"
-                    --general-resource-projection-scenario --general-finite-content --general-content-buffer-type readonly-storage ${general_readonly_args}
-                    --output "${CMAKE_BINARY_DIR}/artifacts/bindless-continuation/general-readonly-content1-${general_readonly_case}")
-        endforeach()
-        foreach(general_readonly_terminal cancel-before cancel-pending native-error pending-loss cancel-drop-pending pending-drop-loss)
-            set(general_readonly_args)
-            if(general_readonly_terminal STREQUAL "pending-loss" OR general_readonly_terminal STREQUAL "pending-drop-loss")
-                list(APPEND general_readonly_args --general-source-whole)
-            endif()
-            add_test(NAME arp_rhi_webgpu_general_readonly_initialization_${general_readonly_terminal}_browser_smoke
-                COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/bindless_webgpu_rhi_smoke.py"
-                    --browser "${ARP_WEBGPU_BROWSER_EXECUTABLE}"
-                    --runner "$<TARGET_FILE_DIR:arp_rhi_webgpu_bindless_pipeline_browser_smoke>"
-                    --timeout-seconds "${ARP_BINDLESS_WEBGPU_RHI_BROWSER_TIMEOUT_SECONDS}"
-                    --general-resource-projection-scenario --general-finite-content --general-content-buffer-type readonly-storage ${general_readonly_args}
-                    --general-content-initialization-terminal "${general_readonly_terminal}"
-                    --output "${CMAKE_BINARY_DIR}/artifacts/bindless-continuation/general-readonly-initialization1-${general_readonly_terminal}")
-        endforeach()
-        foreach(general_recording_terminal_case cancel drop native-error reverse-scopes)
-            add_test(NAME arp_rhi_webgpu_general_recording_${general_recording_terminal_case}_browser_smoke
-                COMMAND "${Python3_EXECUTABLE}"
-                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/bindless_webgpu_rhi_smoke.py"
-                    --browser "${ARP_WEBGPU_BROWSER_EXECUTABLE}"
-                    --runner "$<TARGET_FILE_DIR:arp_rhi_webgpu_bindless_pipeline_browser_smoke>"
-                    --timeout-seconds "${ARP_BINDLESS_WEBGPU_RHI_BROWSER_TIMEOUT_SECONDS}"
-                    --general-resource-projection-scenario
-                    --general-recording-terminal "${general_recording_terminal_case}"
-                    --output "${CMAKE_BINARY_DIR}/artifacts/bindless-continuation/general-recording-${general_recording_terminal_case}")
-        endforeach()
-        foreach(general_submission_terminal_case cancel retired shutdown throw-before throw-after native-error reverse-scopes partial-scope)
-            add_test(NAME arp_rhi_webgpu_general_submission_${general_submission_terminal_case}_browser_smoke
-                COMMAND "${Python3_EXECUTABLE}"
-                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/bindless_webgpu_rhi_smoke.py"
-                    --browser "${ARP_WEBGPU_BROWSER_EXECUTABLE}"
-                    --runner "$<TARGET_FILE_DIR:arp_rhi_webgpu_bindless_pipeline_browser_smoke>"
-                    --timeout-seconds "${ARP_BINDLESS_WEBGPU_RHI_BROWSER_TIMEOUT_SECONDS}"
-                    --general-resource-projection-scenario
-                    --general-submission-terminal "${general_submission_terminal_case}"
-                    --output "${CMAKE_BINARY_DIR}/artifacts/bindless-continuation/general-submission-${general_submission_terminal_case}")
-        endforeach()
-        foreach(general_physical_loss_case queue-uncertain recording-shutdown partial-push recording-exception)
-            add_test(NAME arp_rhi_webgpu_general_physical_${general_physical_loss_case}_browser_smoke
-                COMMAND "${Python3_EXECUTABLE}"
-                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/bindless_webgpu_rhi_smoke.py"
-                    --browser "${ARP_WEBGPU_BROWSER_EXECUTABLE}"
-                    --runner "$<TARGET_FILE_DIR:arp_rhi_webgpu_bindless_pipeline_browser_smoke>"
-                    --timeout-seconds "${ARP_BINDLESS_WEBGPU_RHI_BROWSER_TIMEOUT_SECONDS}"
-                    --general-resource-projection-scenario
-                    --general-physical-loss "${general_physical_loss_case}"
-                    --output "${CMAKE_BINARY_DIR}/artifacts/bindless-continuation/general-physical-${general_physical_loss_case}")
-        endforeach()
-        foreach(general_map_terminal_case cancel native-error read-error scope-native-error throw-before throw-after scope-registration unmap-throw pending-loss reverse-scopes published-loss)
-            add_test(NAME arp_rhi_webgpu_general_map_${general_map_terminal_case}_browser_smoke
-                COMMAND "${Python3_EXECUTABLE}"
-                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/bindless_webgpu_rhi_smoke.py"
-                    --browser "${ARP_WEBGPU_BROWSER_EXECUTABLE}"
-                    --runner "$<TARGET_FILE_DIR:arp_rhi_webgpu_bindless_pipeline_browser_smoke>"
-                    --timeout-seconds "${ARP_BINDLESS_WEBGPU_RHI_BROWSER_TIMEOUT_SECONDS}"
-                    --general-resource-projection-scenario
-                    --general-map-terminal "${general_map_terminal_case}"
-                    --output "${CMAKE_BINARY_DIR}/artifacts/bindless-continuation/general-map-${general_map_terminal_case}")
-        endforeach()
-        foreach(geometry_lifecycle_case recording-cancel submission-loss map-loss)
-            add_test(NAME arp_rhi_webgpu_geometry_readback_${geometry_lifecycle_case}_browser_smoke
-                COMMAND "${Python3_EXECUTABLE}"
-                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/bindless_webgpu_rhi_smoke.py"
-                    --browser "${ARP_WEBGPU_BROWSER_EXECUTABLE}"
-                    --runner "$<TARGET_FILE_DIR:arp_rhi_webgpu_bindless_pipeline_browser_smoke>"
-                    --timeout-seconds "${ARP_BINDLESS_WEBGPU_RHI_BROWSER_TIMEOUT_SECONDS}"
-                    --stream-geometry-lifecycle-scenario "${geometry_lifecycle_case}"
-                    --output "${CMAKE_BINARY_DIR}/artifacts/geometry-readback-${geometry_lifecycle_case}")
+        add_test(NAME arp_rhi_webgpu_ordinary_pipeline_browser_smoke
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/webgpu_ordinary_device_browser.py"
+                --browser "${ARP_WEBGPU_BROWSER_EXECUTABLE}" --directory "${CMAKE_BINARY_DIR}"
+                --output "${CMAKE_BINARY_DIR}/artifacts/webgpu-ordinary-device")
+        set_tests_properties(arp_rhi_webgpu_ordinary_pipeline_browser_smoke PROPERTIES TIMEOUT 210 RUN_SERIAL TRUE)
+        add_test(NAME arp_rhi_webgpu_ordinary_pipeline_only_browser_smoke
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/webgpu_ordinary_device_browser.py"
+                --browser "${ARP_WEBGPU_BROWSER_EXECUTABLE}" --directory "${CMAKE_BINARY_DIR}"
+                --pipeline-only --output "${CMAKE_BINARY_DIR}/artifacts/webgpu-ordinary-pipeline-only")
+        set_tests_properties(arp_rhi_webgpu_ordinary_pipeline_only_browser_smoke
+            PROPERTIES TIMEOUT 210 RUN_SERIAL TRUE LABELS "webgpu;backend-native;contract")
+        foreach(ordinary_contract_part RANGE 0 6)
+            add_test(NAME arp_rhi_webgpu_ordinary_contract_part_${ordinary_contract_part}_browser
+                COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/webgpu_ordinary_device_browser.py"
+                    --browser "${ARP_WEBGPU_BROWSER_EXECUTABLE}" --directory "${CMAKE_BINARY_DIR}"
+                    --part "${ordinary_contract_part}"
+                    --output "${CMAKE_BINARY_DIR}/artifacts/webgpu-ordinary-contract-${ordinary_contract_part}")
+            set_tests_properties(arp_rhi_webgpu_ordinary_contract_part_${ordinary_contract_part}_browser
+                PROPERTIES TIMEOUT 210 RUN_SERIAL TRUE LABELS "webgpu;backend-native;contract")
         endforeach()
     endif()
+
 endif()
+
 if(MSVC)
     target_compile_options(arp_rhi_bindless_package_tests PRIVATE /UNDEBUG)
 else()
@@ -3610,6 +2668,7 @@ if(Python3_EXECUTABLE AND SLANGC_EXECUTABLE AND SPIRV_REFLECT_EXECUTABLE)
         add_executable(arp_rhi_metal_bindless_images_tests tests/integration/rhi_metal_bindless_images_tests.cpp)
         target_include_directories(arp_rhi_metal_bindless_images_tests PRIVATE . src)
         target_link_libraries(arp_rhi_metal_bindless_images_tests PRIVATE arp_rhi_metal)
+        target_link_libraries(arp_rhi_metal_bindless_images_tests PRIVATE arp_rhi_null)
         target_compile_options(arp_rhi_metal_bindless_images_tests PRIVATE -UNDEBUG)
         target_compile_definitions(arp_rhi_metal_bindless_images_tests PRIVATE
             ARP_METAL_IMAGES_PUBLICATION="${ARP_METAL_IMAGES_FIXTURE_DIR}/MetalComputeImages.native.bindless.yaml")
@@ -3646,6 +2705,7 @@ if(APPLE AND Python3_EXECUTABLE AND SLANGC_EXECUTABLE AND SPIRV_REFLECT_EXECUTAB
     add_custom_target(arp_bindless_metal_compute_fixture DEPENDS "${ARP_METAL_BINDLESS_PUBLICATION}")
     add_executable(arp_rhi_metal_bindless_compute_tests tests/integration/rhi_metal_bindless_compute_tests.cpp)
     target_link_libraries(arp_rhi_metal_bindless_compute_tests PRIVATE arp_rhi_metal)
+    target_link_libraries(arp_rhi_metal_bindless_compute_tests PRIVATE arp_rhi_null)
     target_compile_options(arp_rhi_metal_bindless_compute_tests PRIVATE -UNDEBUG)
     target_compile_definitions(arp_rhi_metal_bindless_compute_tests PRIVATE
         ARP_METAL_BINDLESS_PUBLICATION="${ARP_METAL_BINDLESS_PUBLICATION}")
@@ -3723,6 +2783,7 @@ if(Python3_EXECUTABLE AND SLANGC_EXECUTABLE AND SPIRV_REFLECT_EXECUTABLE)
     add_custom_target(arp_bindless_graphics_domains_fixture DEPENDS ${ARP_GRAPHICS_DOMAINS_PUBLICATIONS})
     add_executable(arp_bindless_graphics_runtime_memory_tests tests/contract/bindless_graphics_runtime_memory_tests.cpp)
     target_link_libraries(arp_bindless_graphics_runtime_memory_tests PRIVATE arp_rhi arp_rhi_semantics)
+    target_link_libraries(arp_bindless_graphics_runtime_memory_tests PRIVATE arp_rhi_null)
     target_compile_options(arp_bindless_graphics_runtime_memory_tests PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/UNDEBUG,-UNDEBUG>)
     add_dependencies(arp_bindless_graphics_runtime_memory_tests arp_bindless_graphics_domains_fixture)
     if(CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
@@ -3795,6 +2856,7 @@ if(Python3_EXECUTABLE AND SLANGC_EXECUTABLE AND SPIRV_REFLECT_EXECUTABLE)
         add_executable(arp_rhi_metal_bindless_graphics_tests tests/integration/rhi_metal_bindless_graphics_tests.cpp
             tests/fixtures/metal_completed_graphics_readback_fixture.mm)
         target_link_libraries(arp_rhi_metal_bindless_graphics_tests PRIVATE arp_rhi_metal)
+        target_link_libraries(arp_rhi_metal_bindless_graphics_tests PRIVATE arp_rhi_null)
         target_compile_options(arp_rhi_metal_bindless_graphics_tests PRIVATE -UNDEBUG)
         target_compile_definitions(arp_rhi_metal_bindless_graphics_tests PRIVATE
             ARP_METAL_GRAPHICS_PUBLICATION="${ARP_METAL_GRAPHICS_FIXTURE_DIR}/MetalGraphicsBuffers.native.bindless.yaml")
@@ -3988,6 +3050,7 @@ if(Python3_EXECUTABLE AND SLANGC_EXECUTABLE AND SPIRV_REFLECT_EXECUTABLE)
         tests/contract/original_depth_table_expansion_artifact_tests.cpp)
     target_include_directories(arp_original_depth_table_expansion_artifact_tests PRIVATE . src)
     target_link_libraries(arp_original_depth_table_expansion_artifact_tests PRIVATE arp_shader arp_rhi arp_rhi_webgpu)
+    target_link_libraries(arp_original_depth_table_expansion_artifact_tests PRIVATE arp_rhi_null)
     add_dependencies(arp_original_depth_table_expansion_artifact_tests arp_bindless_sampled_depth_fixture)
     if(MSVC)
         target_compile_options(arp_original_depth_table_expansion_artifact_tests PRIVATE /UNDEBUG)
@@ -4223,9 +3286,11 @@ if(Python3_EXECUTABLE AND SLANGC_EXECUTABLE AND SPIRV_REFLECT_EXECUTABLE)
             "${ARP_ORIGINAL_DESCRIPTOR_DEPTH_FIXTURE_DIR}/descriptor_depth/descriptor_depth.graphics.module.yaml")
     endif()
 endif()
-if(TARGET arp_rhi_webgpu_bindless_pipeline_browser_smoke AND TARGET arp_original_descriptor_depth_fixture)
-    add_dependencies(arp_rhi_webgpu_bindless_pipeline_browser_smoke arp_original_descriptor_depth_fixture)
-    target_link_options(arp_rhi_webgpu_bindless_pipeline_browser_smoke PRIVATE
+if(TARGET arp_rhi_webgpu_ordinary_pipeline_browser_smoke AND TARGET arp_original_descriptor_depth_fixture)
+    add_dependencies(arp_rhi_webgpu_ordinary_pipeline_browser_smoke arp_original_descriptor_depth_fixture)
+    # Keep debug test Wasm below browser module-size limits.
+    target_link_options(arp_rhi_webgpu_shared_conformance_browser_smoke PRIVATE -g0)
+    target_link_options(arp_rhi_webgpu_ordinary_pipeline_browser_smoke PRIVATE
         "--preload-file=${ARP_ORIGINAL_DESCRIPTOR_DEPTH_FIXTURE_DIR}@/original-descriptor-depth-fixture")
 endif()
 
@@ -4246,9 +3311,11 @@ if(Python3_EXECUTABLE AND SLANGC_EXECUTABLE AND SPIRV_REFLECT_EXECUTABLE)
     add_test(NAME arp_descriptor_state_slots_artifact_tests COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/descriptor_state_slots_artifact_test.py"
         --fixture-dir "${descriptor_state_slots_dir}")
-    if(TARGET arp_rhi_webgpu_bindless_pipeline_browser_smoke)
-        add_dependencies(arp_rhi_webgpu_bindless_pipeline_browser_smoke arp_descriptor_state_slots_fixture)
-        target_link_options(arp_rhi_webgpu_bindless_pipeline_browser_smoke PRIVATE
+    if(TARGET arp_rhi_webgpu_ordinary_pipeline_browser_smoke)
+        add_dependencies(arp_rhi_webgpu_ordinary_pipeline_browser_smoke arp_descriptor_state_slots_fixture)
+        # Keep debug test Wasm below browser module-size limits.
+    target_link_options(arp_rhi_webgpu_shared_conformance_browser_smoke PRIVATE -g0)
+    target_link_options(arp_rhi_webgpu_ordinary_pipeline_browser_smoke PRIVATE
             "--preload-file=${descriptor_state_slots_dir}@/descriptor-state-slots")
     endif()
     set(buffer_layout_probe_dir "${CMAKE_BINARY_DIR}/buffer-layout-probe")
@@ -4325,9 +3392,11 @@ if(Python3_EXECUTABLE AND SLANGC_EXECUTABLE AND SPIRV_REFLECT_EXECUTABLE)
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/original_runtime_length_test.py"
             --executable $<TARGET_FILE:arp_original_runtime_length_tests> --fixture-dir "${runtime_length_fixture_dir}/original")
     endif()
-    if(TARGET arp_rhi_webgpu_bindless_pipeline_browser_smoke)
-        add_dependencies(arp_rhi_webgpu_bindless_pipeline_browser_smoke arp_runtime_array_length_compiler_fixture)
-        target_link_options(arp_rhi_webgpu_bindless_pipeline_browser_smoke PRIVATE
+    if(TARGET arp_rhi_webgpu_ordinary_pipeline_browser_smoke)
+        add_dependencies(arp_rhi_webgpu_ordinary_pipeline_browser_smoke arp_runtime_array_length_compiler_fixture)
+        # Keep debug test Wasm below browser module-size limits.
+    target_link_options(arp_rhi_webgpu_shared_conformance_browser_smoke PRIVATE -g0)
+    target_link_options(arp_rhi_webgpu_ordinary_pipeline_browser_smoke PRIVATE
             "--preload-file=${runtime_length_fixture_dir}@/runtime-length-fixture")
     endif()
     set(buffer_layout_probe_outputs)
@@ -4412,6 +3481,7 @@ if(Python3_EXECUTABLE AND SLANGC_EXECUTABLE AND SPIRV_REFLECT_EXECUTABLE)
         add_executable(arp_rhi_vulkan_bindless_graphics_push_tests tests/integration/rhi_vulkan_bindless_graphics_push_tests.cpp)
         target_include_directories(arp_rhi_vulkan_bindless_graphics_push_tests PRIVATE . src)
         target_link_libraries(arp_rhi_vulkan_bindless_graphics_push_tests PRIVATE arp_rhi_vulkan)
+        target_link_libraries(arp_rhi_vulkan_bindless_graphics_push_tests PRIVATE arp_rhi_null)
         target_compile_options(arp_rhi_vulkan_bindless_graphics_push_tests PRIVATE -UNDEBUG)
         add_dependencies(arp_rhi_vulkan_bindless_graphics_push_tests arp_bindless_push_memory_fixture)
         if(WIN32 AND EXISTS "C:/Program Files/RenderDoc/renderdoc_app.h")
@@ -4481,6 +3551,7 @@ if(Python3_EXECUTABLE AND SLANGC_EXECUTABLE AND SPIRV_REFLECT_EXECUTABLE)
     add_custom_target(arp_bindless_skinning256_fixture DEPENDS ${bindless_skinning256_outputs})
     add_executable(arp_bindless_skinning256_memory_tests tests/contract/bindless_skinning256_memory_tests.cpp)
     target_link_libraries(arp_bindless_skinning256_memory_tests PRIVATE arp_rhi arp_rhi_semantics)
+    target_link_libraries(arp_bindless_skinning256_memory_tests PRIVATE arp_rhi_null)
     target_compile_options(arp_bindless_skinning256_memory_tests PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/UNDEBUG,-UNDEBUG>)
     add_dependencies(arp_bindless_skinning256_memory_tests arp_bindless_skinning256_fixture)
     if(EMSCRIPTEN)
@@ -4511,6 +3582,7 @@ if(Python3_EXECUTABLE AND SLANGC_EXECUTABLE AND SPIRV_REFLECT_EXECUTABLE)
         add_executable(arp_rhi_vulkan_bindless_skinning256_tests tests/integration/rhi_vulkan_bindless_graphics_matrix_tests.cpp)
         target_include_directories(arp_rhi_vulkan_bindless_skinning256_tests PRIVATE . src)
         target_link_libraries(arp_rhi_vulkan_bindless_skinning256_tests PRIVATE arp_rhi_vulkan)
+        target_link_libraries(arp_rhi_vulkan_bindless_skinning256_tests PRIVATE arp_rhi_null)
         target_compile_options(arp_rhi_vulkan_bindless_skinning256_tests PRIVATE -UNDEBUG)
         target_compile_definitions(arp_rhi_vulkan_bindless_skinning256_tests PRIVATE ARP_BINDLESS_SKINNING256_FIXTURE=1)
         add_dependencies(arp_rhi_vulkan_bindless_skinning256_tests arp_bindless_skinning256_fixture)
@@ -4522,54 +3594,9 @@ if(Python3_EXECUTABLE AND SLANGC_EXECUTABLE AND SPIRV_REFLECT_EXECUTABLE)
             "${bindless_skinning256_dir}/GraphicsSkinning256.native.bindless.yaml")
         set_tests_properties(arp_rhi_vulkan_bindless_skinning256_tests PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60 RUN_SERIAL TRUE)
     endif()
-    if(TARGET arp_rhi_webgpu_original_bindless_root_browser_smoke)
-        add_dependencies(arp_rhi_webgpu_original_bindless_root_browser_smoke arp_bindless_push_memory_fixture)
-        target_link_options(arp_rhi_webgpu_original_bindless_root_browser_smoke PRIVATE
-            "--preload-file=${bindless_push_memory_dir}@/bindless-push-memory")
-        set_property(TARGET arp_rhi_webgpu_original_bindless_root_browser_smoke APPEND PROPERTY LINK_DEPENDS
-            ${bindless_push_memory_outputs})
-        if(ARP_WEBGPU_BROWSER_EXECUTABLE AND Python3_Interpreter_FOUND)
-            add_test(NAME arp_rhi_webgpu_original_bindless_graphics_push_browser_smoke
-                COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/bindless_webgpu_rhi_smoke.py"
-                    --browser "${ARP_WEBGPU_BROWSER_EXECUTABLE}"
-                    --runner "$<TARGET_FILE_DIR:arp_rhi_webgpu_original_bindless_root_browser_smoke>"
-                    --timeout-seconds "480" --original-bindless-root-preparation
-                    --original-root-push-execution-only --wasm-baseline-only
-                    --output "${CMAKE_BINARY_DIR}/artifacts/bindless-original-root-graphics-push")
-            set_tests_properties(arp_rhi_webgpu_original_bindless_graphics_push_browser_smoke
-                PROPERTIES TIMEOUT 540 RUN_SERIAL TRUE)
-        endif()
-    endif()
-    if(TARGET arp_rhi_webgpu_original_bindless_root_browser_smoke)
-        add_dependencies(arp_rhi_webgpu_original_bindless_root_browser_smoke arp_bindless_graphics_matrix_fixture arp_bindless_skinning256_fixture)
-        target_link_options(arp_rhi_webgpu_original_bindless_root_browser_smoke PRIVATE
-            "--preload-file=${bindless_graphics_matrix_dir}@/bindless-graphics-matrix"
-            "--preload-file=${bindless_skinning256_dir}@/bindless-skinning256")
-        set_property(TARGET arp_rhi_webgpu_original_bindless_root_browser_smoke APPEND PROPERTY LINK_DEPENDS
-            ${bindless_graphics_matrix_outputs} ${bindless_skinning256_outputs})
-        if(ARP_WEBGPU_BROWSER_EXECUTABLE AND Python3_Interpreter_FOUND)
-            add_test(NAME arp_rhi_webgpu_original_bindless_graphics_matrix_browser_smoke
-                COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/bindless_webgpu_rhi_smoke.py"
-                    --browser "${ARP_WEBGPU_BROWSER_EXECUTABLE}"
-                    --runner "$<TARGET_FILE_DIR:arp_rhi_webgpu_original_bindless_root_browser_smoke>"
-                    --timeout-seconds "480" --original-bindless-root-preparation
-                    --original-root-matrix-execution-only --wasm-baseline-only
-                    --output "${CMAKE_BINARY_DIR}/artifacts/bindless-original-root-graphics-matrix")
-            set_tests_properties(arp_rhi_webgpu_original_bindless_graphics_matrix_browser_smoke
-                PROPERTIES TIMEOUT 540 RUN_SERIAL TRUE)
-            add_test(NAME arp_rhi_webgpu_original_bindless_skinning256_browser_smoke
-                COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/bindless_webgpu_rhi_smoke.py"
-                    --browser "${ARP_WEBGPU_BROWSER_EXECUTABLE}"
-                    --runner "$<TARGET_FILE_DIR:arp_rhi_webgpu_original_bindless_root_browser_smoke>"
-                    --timeout-seconds "480" --original-bindless-root-preparation
-                    --original-root-matrix-execution-only --original-root-skinning256 --wasm-baseline-only
-                    --output "${CMAKE_BINARY_DIR}/artifacts/bindless-original-root-skinning256")
-            set_tests_properties(arp_rhi_webgpu_original_bindless_skinning256_browser_smoke
-                PROPERTIES TIMEOUT 540 RUN_SERIAL TRUE)
-        endif()
-    endif()
     add_executable(arp_bindless_graphics_matrix_memory_tests tests/contract/bindless_graphics_matrix_memory_tests.cpp)
     target_link_libraries(arp_bindless_graphics_matrix_memory_tests PRIVATE arp_rhi arp_rhi_semantics)
+    target_link_libraries(arp_bindless_graphics_matrix_memory_tests PRIVATE arp_rhi_null)
     target_compile_options(arp_bindless_graphics_matrix_memory_tests PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/UNDEBUG,-UNDEBUG>)
     add_dependencies(arp_bindless_graphics_matrix_memory_tests arp_bindless_graphics_matrix_fixture)
     if(CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
@@ -4591,6 +3618,7 @@ if(Python3_EXECUTABLE AND SLANGC_EXECUTABLE AND SPIRV_REFLECT_EXECUTABLE)
         add_executable(arp_rhi_vulkan_bindless_graphics_matrix_tests tests/integration/rhi_vulkan_bindless_graphics_matrix_tests.cpp)
         target_include_directories(arp_rhi_vulkan_bindless_graphics_matrix_tests PRIVATE . src)
         target_link_libraries(arp_rhi_vulkan_bindless_graphics_matrix_tests PRIVATE arp_rhi_vulkan)
+        target_link_libraries(arp_rhi_vulkan_bindless_graphics_matrix_tests PRIVATE arp_rhi_null)
         target_compile_options(arp_rhi_vulkan_bindless_graphics_matrix_tests PRIVATE -UNDEBUG)
         add_dependencies(arp_rhi_vulkan_bindless_graphics_matrix_tests arp_bindless_graphics_matrix_fixture)
         if(WIN32 AND EXISTS "C:/Program Files/RenderDoc/renderdoc_app.h")
@@ -4606,6 +3634,7 @@ if(Python3_EXECUTABLE AND SLANGC_EXECUTABLE AND SPIRV_REFLECT_EXECUTABLE)
         add_executable(arp_rhi_metal_bindless_skinning256_tests tests/integration/rhi_metal_bindless_graphics_matrix_tests.cpp)
         target_include_directories(arp_rhi_metal_bindless_skinning256_tests PRIVATE . src)
         target_link_libraries(arp_rhi_metal_bindless_skinning256_tests PRIVATE arp_rhi_metal)
+        target_link_libraries(arp_rhi_metal_bindless_skinning256_tests PRIVATE arp_rhi_null)
         target_compile_options(arp_rhi_metal_bindless_skinning256_tests PRIVATE -UNDEBUG)
         target_compile_definitions(arp_rhi_metal_bindless_skinning256_tests PRIVATE ARP_BINDLESS_SKINNING256_FIXTURE=1)
         add_dependencies(arp_rhi_metal_bindless_skinning256_tests arp_bindless_skinning256_fixture)
@@ -4621,6 +3650,7 @@ if(Python3_EXECUTABLE AND SLANGC_EXECUTABLE AND SPIRV_REFLECT_EXECUTABLE)
         add_executable(arp_rhi_metal_bindless_graphics_matrix_tests tests/integration/rhi_metal_bindless_graphics_matrix_tests.cpp)
         target_include_directories(arp_rhi_metal_bindless_graphics_matrix_tests PRIVATE . src)
         target_link_libraries(arp_rhi_metal_bindless_graphics_matrix_tests PRIVATE arp_rhi_metal)
+        target_link_libraries(arp_rhi_metal_bindless_graphics_matrix_tests PRIVATE arp_rhi_null)
         target_compile_options(arp_rhi_metal_bindless_graphics_matrix_tests PRIVATE -UNDEBUG)
         add_dependencies(arp_rhi_metal_bindless_graphics_matrix_tests arp_bindless_graphics_matrix_fixture)
         add_test(NAME arp_rhi_metal_bindless_graphics_matrix_tests COMMAND arp_rhi_metal_bindless_graphics_matrix_tests
@@ -4629,6 +3659,7 @@ if(Python3_EXECUTABLE AND SLANGC_EXECUTABLE AND SPIRV_REFLECT_EXECUTABLE)
         add_executable(arp_rhi_metal_bindless_graphics_push_tests tests/integration/rhi_metal_bindless_graphics_push_tests.cpp)
         target_include_directories(arp_rhi_metal_bindless_graphics_push_tests PRIVATE . src)
         target_link_libraries(arp_rhi_metal_bindless_graphics_push_tests PRIVATE arp_rhi_metal)
+        target_link_libraries(arp_rhi_metal_bindless_graphics_push_tests PRIVATE arp_rhi_null)
         target_compile_options(arp_rhi_metal_bindless_graphics_push_tests PRIVATE -UNDEBUG)
         add_dependencies(arp_rhi_metal_bindless_graphics_push_tests arp_bindless_push_memory_fixture)
         add_test(NAME arp_rhi_metal_bindless_graphics_push_tests COMMAND arp_rhi_metal_bindless_graphics_push_tests
@@ -4745,9 +3776,11 @@ if(Python3_EXECUTABLE AND SLANGC_EXECUTABLE AND SPIRV_REFLECT_EXECUTABLE)
                 ENVIRONMENT "ARP_BUFFER_TYPE_LAYOUT_VERIFIER=$<TARGET_FILE:arp_buffer_declaration_type_layout_tests>")
         endif()
     endif()
-    if(TARGET arp_rhi_webgpu_bindless_pipeline_browser_smoke)
-        add_dependencies(arp_rhi_webgpu_bindless_pipeline_browser_smoke arp_buffer_layout_probe_fixture)
-        target_link_options(arp_rhi_webgpu_bindless_pipeline_browser_smoke PRIVATE
+    if(TARGET arp_rhi_webgpu_ordinary_pipeline_browser_smoke)
+        add_dependencies(arp_rhi_webgpu_ordinary_pipeline_browser_smoke arp_buffer_layout_probe_fixture)
+        # Keep debug test Wasm below browser module-size limits.
+    target_link_options(arp_rhi_webgpu_shared_conformance_browser_smoke PRIVATE -g0)
+    target_link_options(arp_rhi_webgpu_ordinary_pipeline_browser_smoke PRIVATE
             "--preload-file=${buffer_layout_probe_dir}@/buffer-layout-probe")
     endif()
 endif()
@@ -4757,6 +3790,7 @@ add_executable(arp_rhi_descriptor_contract_tests
 )
 target_include_directories(arp_rhi_descriptor_contract_tests PRIVATE . src)
 target_link_libraries(arp_rhi_descriptor_contract_tests PRIVATE arp_rhi arp_rhi_semantics)
+target_link_libraries(arp_rhi_descriptor_contract_tests PRIVATE arp_rhi_null arp_rhi_webgpu)
 if(MSVC)
     target_compile_options(arp_rhi_descriptor_contract_tests PRIVATE /UNDEBUG)
 else()
@@ -4771,79 +3805,13 @@ add_executable(arp_rhi_general_descriptor_contract_tests
 target_include_directories(arp_rhi_general_descriptor_contract_tests PRIVATE . src)
 target_link_libraries(arp_rhi_general_descriptor_contract_tests PRIVATE
     arp_rhi arp_rhi_semantics arp_rhi_webgpu)
+target_link_libraries(arp_rhi_general_descriptor_contract_tests PRIVATE arp_rhi_null)
 arp_add_mingw_static_runtime(arp_rhi_general_descriptor_contract_tests)
 if(MSVC)
     target_compile_options(arp_rhi_general_descriptor_contract_tests PRIVATE /UNDEBUG)
 else()
     target_compile_options(arp_rhi_general_descriptor_contract_tests PRIVATE -UNDEBUG)
 endif()
-add_test(NAME arp_rhi_general_descriptor_contract_tests
-    COMMAND arp_rhi_general_descriptor_contract_tests)
-
-add_executable(arp_original_general_graphics_input_contract_tests
-    tests/contract/original_general_graphics_input_contract_tests.cpp)
-target_link_libraries(arp_original_general_graphics_input_contract_tests PRIVATE arp_rhi arp_rhi_webgpu)
-arp_add_mingw_static_runtime(arp_original_general_graphics_input_contract_tests)
-if(MSVC)
-    target_compile_options(arp_original_general_graphics_input_contract_tests PRIVATE /UNDEBUG)
-else()
-    target_compile_options(arp_original_general_graphics_input_contract_tests PRIVATE -UNDEBUG)
-endif()
-if(TARGET arp_ordinary_webgpu_pipeline_fixture)
-    add_dependencies(arp_original_general_graphics_input_contract_tests arp_ordinary_webgpu_pipeline_fixture)
-    foreach(general_graphics_fixture original_general_graphics_shader_resources original_general_graphics_readonly_shader_resources)
-        add_test(NAME arp_original_general_graphics_input_${general_graphics_fixture}_contract_tests
-            COMMAND arp_original_general_graphics_input_contract_tests
-                "${ARP_ORDINARY_WEBGPU_PIPELINE_FIXTURE_DIR}/${general_graphics_fixture}/${general_graphics_fixture}.graphics.module.yaml")
-    endforeach()
-endif()
-
-add_executable(arp_original_general_graphics_state_stream_contract_tests
-    tests/contract/original_general_graphics_state_stream_contract_tests.cpp)
-target_link_libraries(arp_original_general_graphics_state_stream_contract_tests PRIVATE arp_rhi arp_rhi_semantics)
-arp_add_mingw_static_runtime(arp_original_general_graphics_state_stream_contract_tests)
-if(MSVC)
-    target_compile_options(arp_original_general_graphics_state_stream_contract_tests PRIVATE /UNDEBUG)
-else()
-    target_compile_options(arp_original_general_graphics_state_stream_contract_tests PRIVATE -UNDEBUG)
-endif()
-add_test(NAME arp_original_general_graphics_state_stream_contract_tests
-    COMMAND arp_original_general_graphics_state_stream_contract_tests)
-
-add_executable(arp_original_general_graphics_content_contract_tests
-    tests/contract/original_general_graphics_content_contract_tests.cpp)
-target_link_libraries(arp_original_general_graphics_content_contract_tests PRIVATE arp_rhi arp_rhi_semantics)
-target_link_libraries(arp_original_general_graphics_content_contract_tests PRIVATE arp_rhi_webgpu)
-arp_add_mingw_static_runtime(arp_original_general_graphics_content_contract_tests)
-if(MSVC)
-    target_compile_options(arp_original_general_graphics_content_contract_tests PRIVATE /UNDEBUG)
-else()
-    target_compile_options(arp_original_general_graphics_content_contract_tests PRIVATE -UNDEBUG)
-endif()
-add_test(NAME arp_original_general_graphics_content_contract_tests
-    COMMAND arp_original_general_graphics_content_contract_tests)
-if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
-    add_test(NAME arp_original_general_graphics_content_null_smoke_tests
-        COMMAND arp_original_general_graphics_content_contract_tests --smoke)
-endif()
-
-if(Python3_EXECUTABLE)
-    add_test(NAME arp_bindless_finite_graphics_root_evidence_tests
-        COMMAND "${Python3_EXECUTABLE}" -X utf8
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/bindless_finite_graphics_root_evidence_test.py")
-endif()
-
-add_executable(arp_rhi_graphics_output_readback_contract_tests
-    tests/contract/rhi_graphics_output_readback_contract_tests.cpp)
-target_link_libraries(arp_rhi_graphics_output_readback_contract_tests PRIVATE arp_rhi arp_rhi_semantics)
-arp_add_mingw_static_runtime(arp_rhi_graphics_output_readback_contract_tests)
-if(MSVC)
-    target_compile_options(arp_rhi_graphics_output_readback_contract_tests PRIVATE /UNDEBUG)
-else()
-    target_compile_options(arp_rhi_graphics_output_readback_contract_tests PRIVATE -UNDEBUG)
-endif()
-add_test(NAME arp_rhi_graphics_output_readback_contract_tests
-    COMMAND arp_rhi_graphics_output_readback_contract_tests)
 
 add_executable(arp_rhi_device_validation_tests
     tests/integration/rhi_device_validation_tests.cpp
@@ -4853,6 +3821,7 @@ add_executable(arp_rhi_resource_identity_contract_tests
     tests/contract/rhi_resource_identity_contract_tests.cpp)
 target_include_directories(arp_rhi_resource_identity_contract_tests PRIVATE . src)
 target_link_libraries(arp_rhi_resource_identity_contract_tests PRIVATE arp_rhi arp_rhi_semantics arp_rhi_webgpu)
+target_link_libraries(arp_rhi_resource_identity_contract_tests PRIVATE arp_rhi_null)
 if(MSVC)
     target_compile_options(arp_rhi_resource_identity_contract_tests PRIVATE /UNDEBUG)
 else()
@@ -4871,6 +3840,7 @@ add_executable(arp_rhi_retained_allocation_contract_tests
     tests/contract/rhi_retained_allocation_contract_tests.cpp)
 target_include_directories(arp_rhi_retained_allocation_contract_tests PRIVATE . src)
 target_link_libraries(arp_rhi_retained_allocation_contract_tests PRIVATE arp_rhi arp_rhi_webgpu)
+target_link_libraries(arp_rhi_retained_allocation_contract_tests PRIVATE arp_rhi_null)
 if(MSVC)
     target_compile_options(arp_rhi_retained_allocation_contract_tests PRIVATE /UNDEBUG)
 else()
@@ -4879,6 +3849,7 @@ endif()
 add_test(NAME arp_rhi_retained_allocation_contract_tests COMMAND arp_rhi_retained_allocation_contract_tests)
 target_include_directories(arp_rhi_sampled_depth_descriptor_tests PRIVATE . src)
 target_link_libraries(arp_rhi_sampled_depth_descriptor_tests PRIVATE arp_rhi arp_rhi_semantics arp_rhi_webgpu)
+target_link_libraries(arp_rhi_sampled_depth_descriptor_tests PRIVATE arp_rhi_null)
 if(MSVC)
     target_compile_options(arp_rhi_sampled_depth_descriptor_tests PRIVATE /UNDEBUG)
 else()
@@ -4904,9 +3875,11 @@ add_executable(arp_rhi_dynamic_viewport_scissor_contract_tests
 )
 target_include_directories(arp_rhi_dynamic_viewport_scissor_contract_tests PRIVATE . src)
 target_link_libraries(arp_rhi_dynamic_viewport_scissor_contract_tests PRIVATE arp_rhi arp_rhi_semantics)
+target_link_libraries(arp_rhi_dynamic_viewport_scissor_contract_tests PRIVATE arp_rhi_null)
 add_executable(arp_rhi_depth_bias_clamp_contract_tests tests/contract/rhi_depth_bias_clamp_contract_tests.cpp)
 target_include_directories(arp_rhi_depth_bias_clamp_contract_tests PRIVATE . src)
 target_link_libraries(arp_rhi_depth_bias_clamp_contract_tests PRIVATE arp_rhi arp_rhi_semantics)
+target_link_libraries(arp_rhi_depth_bias_clamp_contract_tests PRIVATE arp_rhi_null)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
     target_compile_options(arp_rhi_depth_bias_clamp_contract_tests PRIVATE -UNDEBUG)
 endif()
@@ -4919,6 +3892,7 @@ add_executable(arp_rhi_texture_format_rg16f_contract_tests
 )
 target_include_directories(arp_rhi_texture_format_rg16f_contract_tests PRIVATE . src)
 target_link_libraries(arp_rhi_texture_format_rg16f_contract_tests PRIVATE arp_rhi arp_rhi_semantics)
+target_link_libraries(arp_rhi_texture_format_rg16f_contract_tests PRIVATE arp_rhi_null)
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
     target_compile_definitions(arp_rhi_texture_format_rg16f_contract_tests PRIVATE ARP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 endif()
@@ -4928,6 +3902,7 @@ add_executable(arp_rhi_texture_format_bc7_contract_tests
 )
 target_include_directories(arp_rhi_texture_format_bc7_contract_tests PRIVATE . src)
 target_link_libraries(arp_rhi_texture_format_bc7_contract_tests PRIVATE arp_rhi arp_rhi_semantics)
+target_link_libraries(arp_rhi_texture_format_bc7_contract_tests PRIVATE arp_rhi_null)
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
     target_compile_definitions(arp_rhi_texture_format_bc7_contract_tests PRIVATE ARP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 endif()
@@ -4937,6 +3912,7 @@ add_executable(arp_rhi_pipeline_contract_tests
 )
 target_include_directories(arp_rhi_pipeline_contract_tests PRIVATE . src)
 target_link_libraries(arp_rhi_pipeline_contract_tests PRIVATE arp_rhi arp_rhi_semantics)
+target_link_libraries(arp_rhi_pipeline_contract_tests PRIVATE arp_rhi_null)
 foreach(descriptor_record_test arp_rhi_pipeline_contract_tests arp_rhi_command_contract_tests)
     if(MSVC)
         target_compile_options(${descriptor_record_test} PRIVATE /UNDEBUG)
@@ -4967,18 +3943,6 @@ if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
 endif()
 
 if(TARGET arp_rhi_vulkan)
-    add_executable(arp_immutable_mesh_upload_vulkan_tests
-        tests/integration/immutable_mesh_upload_vulkan_tests.cpp)
-    target_include_directories(arp_immutable_mesh_upload_vulkan_tests PRIVATE . src)
-    target_link_libraries(arp_immutable_mesh_upload_vulkan_tests PRIVATE
-        arp_core arp_rhi arp_rhi_semantics arp_rhi_vulkan)
-    if(MSVC)
-        target_compile_options(arp_immutable_mesh_upload_vulkan_tests PRIVATE /UNDEBUG)
-    else()
-        target_compile_options(arp_immutable_mesh_upload_vulkan_tests PRIVATE -UNDEBUG)
-    endif()
-    add_test(NAME arp_immutable_mesh_upload_vulkan_tests COMMAND arp_immutable_mesh_upload_vulkan_tests)
-    set_tests_properties(arp_immutable_mesh_upload_vulkan_tests PROPERTIES SKIP_RETURN_CODE 77)
     foreach(vulkan_identity_fixture native_resource swapchain)
         add_executable(arp_rhi_vulkan_${vulkan_identity_fixture}_tests
             tests/integration/rhi_vulkan_${vulkan_identity_fixture}_tests.cpp)
@@ -4993,6 +3957,7 @@ if(TARGET arp_rhi_vulkan)
             target_compile_options(arp_rhi_vulkan_${vulkan_identity_fixture}_tests PRIVATE -UNDEBUG)
         endif()
         if(vulkan_identity_fixture STREQUAL "swapchain")
+            target_link_libraries(arp_rhi_vulkan_swapchain_tests PRIVATE arp_rhi_null)
             add_test(NAME arp_rhi_vulkan_swapchain_tests
                 COMMAND arp_rhi_vulkan_swapchain_tests)
         endif()
@@ -5017,9 +3982,9 @@ endif()
 
 add_executable(arp_rhi_webgpu_staging_upload_pool_tests
     tests/integration/rhi_webgpu_staging_upload_pool_tests.cpp
-    src/platform/common/platform_lifecycle_state.cpp
 )
 target_include_directories(arp_rhi_webgpu_staging_upload_pool_tests PRIVATE . src)
+target_compile_features(arp_rhi_webgpu_staging_upload_pool_tests PRIVATE cxx_std_20)
 target_link_libraries(arp_rhi_webgpu_staging_upload_pool_tests PRIVATE arp_core arp_rhi arp_rhi_semantics arp_rhi_webgpu)
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
         target_compile_definitions(arp_rhi_webgpu_staging_upload_pool_tests PRIVATE ARP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
@@ -5032,7 +3997,7 @@ if(TARGET arp_rhi_metal)
             set(ARP_DEPTH_SHADER_DIR "${CMAKE_CURRENT_BINARY_DIR}/descriptor_depth_fixture")
             set(ARP_COMPUTE_SHADER_DIR "${CMAKE_CURRENT_BINARY_DIR}/descriptor_compute_fixture")
             set(ARP_DEPTH_COMPUTE_SHADER_DIR "${CMAKE_CURRENT_BINARY_DIR}/descriptor_depth_compute_fixture")
-            foreach(descriptor_fixture descriptor_array descriptor_depth descriptor_compute descriptor_depth_compute ddgi_atlas_fill ddgi_atlas_consumer ddgi_sampling_consumer ddgi_uniform_consumer ddgi_shared_input_consumer ddgi_bvh_input_consumer ddgi_bvh_trace_consumer vertex_stream_instancing)
+            foreach(descriptor_fixture descriptor_array descriptor_depth descriptor_compute descriptor_depth_compute ordinary_graphics_uniform_array ddgi_atlas_fill ddgi_atlas_consumer ddgi_sampling_consumer ddgi_uniform_consumer ddgi_shared_input_consumer ddgi_bvh_input_consumer ddgi_bvh_trace_consumer vertex_stream_instancing)
                 set(descriptor_fixture_dir "${CMAKE_CURRENT_BINARY_DIR}/${descriptor_fixture}_fixture")
                 add_custom_command(
                     OUTPUT "${descriptor_fixture_dir}/${descriptor_fixture}.reflection.yaml"
@@ -5055,6 +4020,7 @@ if(TARGET arp_rhi_metal)
             add_executable(arp_rhi_metal_ddgi_input_tests tests/integration/rhi_metal_ddgi_input_tests.cpp)
             target_include_directories(arp_rhi_metal_ddgi_input_tests PRIVATE . src "${CMAKE_BINARY_DIR}/shaders")
             target_link_libraries(arp_rhi_metal_ddgi_input_tests PRIVATE arp_renderer arp_rhi_metal)
+            target_link_libraries(arp_rhi_metal_ddgi_input_tests PRIVATE arp_rhi_null)
             target_compile_definitions(arp_rhi_metal_ddgi_input_tests PRIVATE
                 ARP_SHADER_DIR="${CMAKE_BINARY_DIR}/shaders"
                 ARP_INPUT_SHADER_DIR="${CMAKE_CURRENT_BINARY_DIR}/ddgi_sampling_consumer_fixture")
@@ -5360,6 +4326,7 @@ if(TARGET arp_rhi_metal)
             endforeach()
             add_executable(arp_rhi_metal_zero_base_source_preparation_tests tests/integration/rhi_metal_zero_base_source_preparation_tests.mm)
             target_link_libraries(arp_rhi_metal_zero_base_source_preparation_tests PRIVATE arp_rhi_metal)
+            target_link_libraries(arp_rhi_metal_zero_base_source_preparation_tests PRIVATE arp_rhi_null)
             target_compile_options(arp_rhi_metal_zero_base_source_preparation_tests PRIVATE -UNDEBUG)
             add_dependencies(arp_rhi_metal_zero_base_source_preparation_tests arp_single_entry_shader_fixture arp_canonical_zero_base_fixture arp_bindless_prepared_fixture)
             add_test(NAME arp_rhi_metal_zero_base_source_preparation_tests COMMAND arp_rhi_metal_zero_base_source_preparation_tests
@@ -5542,9 +4509,12 @@ if(TARGET arp_rhi_metal)
             set_tests_properties(arp_rhi_metal_graphics_storage_write_execution_tests PROPERTIES TIMEOUT 30 ENVIRONMENT "MTL_DEBUG_LAYER=1")
             add_executable(arp_rhi_metal_ordinary_graphics_vertex_tests tests/integration/rhi_metal_ordinary_graphics_vertex_tests.mm)
             add_executable(arp_rhi_metal_ordinary_graphics_storage_array_tests tests/integration/rhi_metal_ordinary_graphics_storage_array_tests.mm)
-            target_link_libraries(arp_rhi_metal_ordinary_graphics_storage_array_tests PRIVATE arp_rhi_metal)
+            target_link_libraries(arp_rhi_metal_ordinary_graphics_storage_array_tests PRIVATE arp_rhi_metal arp_renderer)
+            target_compile_definitions(arp_rhi_metal_ordinary_graphics_storage_array_tests PRIVATE
+                ARP_ORDINARY_UNIFORM_ARRAY_SHADER_DIR="${CMAKE_CURRENT_BINARY_DIR}/ordinary_graphics_uniform_array_fixture")
             target_compile_options(arp_rhi_metal_ordinary_graphics_storage_array_tests PRIVATE -UNDEBUG)
-            add_dependencies(arp_rhi_metal_ordinary_graphics_storage_array_tests arp_single_entry_shader_fixture)
+            add_dependencies(arp_rhi_metal_ordinary_graphics_storage_array_tests arp_single_entry_shader_fixture
+                arp_compile_ordinary_graphics_uniform_array_fixture)
             add_test(NAME arp_rhi_metal_ordinary_graphics_storage_array_tests COMMAND arp_rhi_metal_ordinary_graphics_storage_array_tests
                 "${CMAKE_CURRENT_BINARY_DIR}/single-entry-fixture/storageArrayVertex/ordinary_graphics_storage_array.vertexMain.entry.yaml"
                 "${CMAKE_CURRENT_BINARY_DIR}/single-entry-fixture/storageArrayFragment/ordinary_graphics_storage_array.fragmentMain.entry.yaml")
@@ -5618,6 +4588,7 @@ if(TARGET arp_rhi_metal)
         tests/integration/rhi_metal_staging_upload_pool_tests.cpp
     )
     target_include_directories(arp_rhi_metal_staging_upload_pool_tests PRIVATE . src)
+target_compile_features(arp_rhi_metal_staging_upload_pool_tests PRIVATE cxx_std_20)
     target_link_libraries(arp_rhi_metal_staging_upload_pool_tests PRIVATE
         arp_core arp_rhi arp_rhi_semantics arp_rhi_metal)
     if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
@@ -5658,6 +4629,7 @@ if(TARGET arp_bindless_color_gi_fixture)
             tests/fixtures/metal_sampled_material_readback_fixture.mm)
         target_include_directories(arp_rhi_metal_bindless_graphics_color_gi_tests PRIVATE . src)
         target_link_libraries(arp_rhi_metal_bindless_graphics_color_gi_tests PRIVATE arp_rhi_metal)
+        target_link_libraries(arp_rhi_metal_bindless_graphics_color_gi_tests PRIVATE arp_rhi_null)
         target_compile_options(arp_rhi_metal_bindless_graphics_color_gi_tests PRIVATE -UNDEBUG)
         add_dependencies(arp_rhi_metal_bindless_graphics_color_gi_tests arp_bindless_graphics_color_gi_fixture)
         add_test(NAME arp_rhi_metal_bindless_graphics_color_gi_tests
@@ -5689,15 +4661,6 @@ if(TARGET arp_bindless_graphics_color_gi_fixture)
             VERBATIM)
     endforeach()
     add_custom_target(arp_bindless_graphics_hdr_gi_fixture DEPENDS ${graphics_hdr_gi_outputs})
-    if(TARGET arp_rhi_webgpu_original_bindless_root_browser_smoke)
-        add_dependencies(arp_rhi_webgpu_original_bindless_root_browser_smoke
-            arp_bindless_graphics_color_gi_fixture arp_bindless_graphics_hdr_gi_fixture)
-        target_link_options(arp_rhi_webgpu_original_bindless_root_browser_smoke PRIVATE
-            "--preload-file=${graphics_color_gi_dir}@/bindless-graphics-color-gi"
-            "--preload-file=${graphics_hdr_gi_dir}@/bindless-graphics-hdr-gi")
-        set_property(TARGET arp_rhi_webgpu_original_bindless_root_browser_smoke APPEND PROPERTY LINK_DEPENDS
-            ${graphics_color_gi_outputs} ${graphics_hdr_gi_outputs})
-    endif()
     add_test(NAME arp_bindless_graphics_hdr_gi_codegen_tests
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/contract/bindless_codegen_tests.py"
             --slangc "${SLANGC_EXECUTABLE}" --spirv-reflect "${SPIRV_REFLECT_EXECUTABLE}"
@@ -5709,6 +4672,7 @@ if(TARGET arp_bindless_graphics_color_gi_fixture)
             tests/fixtures/metal_sampled_material_readback_fixture.mm)
         target_include_directories(arp_rhi_metal_bindless_graphics_hdr_gi_tests PRIVATE . src)
         target_link_libraries(arp_rhi_metal_bindless_graphics_hdr_gi_tests PRIVATE arp_rhi_metal)
+        target_link_libraries(arp_rhi_metal_bindless_graphics_hdr_gi_tests PRIVATE arp_rhi_null)
         target_compile_options(arp_rhi_metal_bindless_graphics_hdr_gi_tests PRIVATE -UNDEBUG)
         add_dependencies(arp_rhi_metal_bindless_graphics_hdr_gi_tests arp_bindless_graphics_hdr_gi_fixture)
         add_test(NAME arp_rhi_metal_bindless_graphics_hdr_gi_tests
@@ -5727,6 +4691,7 @@ if(NOT APPLE AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
             tests/integration/rhi_vulkan_bindless_graphics_color_gi_tests.cpp)
         target_include_directories(arp_rhi_vulkan_bindless_graphics_color_gi_tests PRIVATE . src)
         target_link_libraries(arp_rhi_vulkan_bindless_graphics_color_gi_tests PRIVATE arp_rhi_vulkan)
+        target_link_libraries(arp_rhi_vulkan_bindless_graphics_color_gi_tests PRIVATE arp_rhi_null)
         add_dependencies(arp_rhi_vulkan_bindless_graphics_color_gi_tests arp_bindless_graphics_color_gi_fixture)
         if(MSVC)
             target_compile_options(arp_rhi_vulkan_bindless_graphics_color_gi_tests PRIVATE /UNDEBUG)
@@ -5746,6 +4711,7 @@ if(NOT APPLE AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
             tests/integration/rhi_vulkan_bindless_graphics_hdr_gi_tests.cpp)
         target_include_directories(arp_rhi_vulkan_bindless_graphics_hdr_gi_tests PRIVATE . src)
         target_link_libraries(arp_rhi_vulkan_bindless_graphics_hdr_gi_tests PRIVATE arp_rhi_vulkan)
+        target_link_libraries(arp_rhi_vulkan_bindless_graphics_hdr_gi_tests PRIVATE arp_rhi_null)
         add_dependencies(arp_rhi_vulkan_bindless_graphics_hdr_gi_tests arp_bindless_graphics_hdr_gi_fixture)
         if(MSVC)
             target_compile_options(arp_rhi_vulkan_bindless_graphics_hdr_gi_tests PRIVATE /UNDEBUG)
@@ -5765,6 +4731,7 @@ if(NOT APPLE AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
             tests/integration/rhi_vulkan_bindless_graphics_wocc_ibl_tests.cpp)
         target_include_directories(arp_rhi_vulkan_bindless_graphics_wocc_ibl_tests PRIVATE . src)
         target_link_libraries(arp_rhi_vulkan_bindless_graphics_wocc_ibl_tests PRIVATE arp_rhi_vulkan)
+        target_link_libraries(arp_rhi_vulkan_bindless_graphics_wocc_ibl_tests PRIVATE arp_rhi_null)
         add_dependencies(arp_rhi_vulkan_bindless_graphics_wocc_ibl_tests arp_bindless_graphics_wocc_ibl_fixture arp_bindless_graphics_wocc_ibl_reference_fixture)
         if(MSVC)
             target_compile_options(arp_rhi_vulkan_bindless_graphics_wocc_ibl_tests PRIVATE /UNDEBUG)
@@ -5786,6 +4753,7 @@ if(NOT APPLE AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
         add_executable(arp_rhi_vulkan_bindless_domains_tests tests/integration/rhi_vulkan_bindless_domains_tests.cpp)
         target_include_directories(arp_rhi_vulkan_bindless_domains_tests PRIVATE . src)
         target_link_libraries(arp_rhi_vulkan_bindless_domains_tests PRIVATE arp_rhi_vulkan)
+        target_link_libraries(arp_rhi_vulkan_bindless_domains_tests PRIVATE arp_rhi_null)
         add_dependencies(arp_rhi_vulkan_bindless_domains_tests arp_bindless_color_gi_fixture)
         if(MSVC)
             target_compile_options(arp_rhi_vulkan_bindless_domains_tests PRIVATE /UNDEBUG)
@@ -5804,6 +4772,7 @@ if(NOT APPLE AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
         tests/integration/rhi_vulkan_bindless_compute_tests.cpp)
     target_include_directories(arp_rhi_vulkan_bindless_compute_tests PRIVATE . src)
     target_link_libraries(arp_rhi_vulkan_bindless_compute_tests PRIVATE arp_rhi_vulkan)
+    target_link_libraries(arp_rhi_vulkan_bindless_compute_tests PRIVATE arp_rhi_null)
     if(TARGET arp_bindless_completed_color_fixture)
         add_dependencies(arp_rhi_vulkan_bindless_compute_tests arp_bindless_completed_color_fixture)
         foreach(color_case "color8;CompletedTextureRoot" "array8;CompletedArrayRoot")
@@ -5904,6 +4873,7 @@ if(NOT APPLE AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
     # Shared custody fixtures instantiate WebGPU native-loss validation callbacks.
     # Keep this dependency on the test executable, independent of Vulkan production linkage.
     target_link_libraries(arp_rhi_vulkan_device_contract_tests PRIVATE arp_rhi arp_rhi_semantics arp_rhi_vulkan arp_rhi_webgpu)
+    target_link_libraries(arp_rhi_vulkan_device_contract_tests PRIVATE arp_rhi_null)
     target_compile_definitions(arp_rhi_vulkan_device_contract_tests PRIVATE
         ARP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
         ARP_SHADER_DIR="${CMAKE_BINARY_DIR}/shaders")
@@ -5919,6 +4889,7 @@ add_executable(arp_rhi_metal_device_contract_tests
 )
 target_include_directories(arp_rhi_metal_device_contract_tests PRIVATE . src)
 target_link_libraries(arp_rhi_metal_device_contract_tests PRIVATE arp_rhi arp_rhi_semantics arp_rhi_metal arp_rhi_webgpu)
+target_link_libraries(arp_rhi_metal_device_contract_tests PRIVATE arp_rhi_null)
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
     target_compile_definitions(arp_rhi_metal_device_contract_tests PRIVATE ARP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 endif()
@@ -5993,7 +4964,7 @@ add_executable(arp_forward_plus_tests
 add_executable(arp_rhi_sample_coverage_contract_tests
     tests/contract/rhi_sample_coverage_contract_tests.cpp)
 target_include_directories(arp_rhi_sample_coverage_contract_tests PRIVATE src)
-target_link_libraries(arp_rhi_sample_coverage_contract_tests PRIVATE arp_rhi_semantics)
+target_link_libraries(arp_rhi_sample_coverage_contract_tests PRIVATE arp_rhi arp_rhi_semantics)
 if(MSVC)
     target_compile_options(arp_rhi_sample_coverage_contract_tests PRIVATE /UNDEBUG)
 else()
@@ -6015,6 +4986,7 @@ add_executable(arp_rhi_shutdown_drain_contract_tests
     tests/contract/rhi_shutdown_drain_contract_tests.cpp)
 target_include_directories(arp_rhi_shutdown_drain_contract_tests PRIVATE . src)
 target_link_libraries(arp_rhi_shutdown_drain_contract_tests PRIVATE arp_rhi arp_rhi_semantics)
+target_link_libraries(arp_rhi_shutdown_drain_contract_tests PRIVATE arp_rhi_null)
 if(MSVC)
     target_compile_options(arp_rhi_shutdown_drain_contract_tests PRIVATE /UNDEBUG)
 else()
@@ -6022,9 +4994,25 @@ else()
 endif()
 add_test(NAME arp_rhi_shutdown_drain_contract_tests COMMAND arp_rhi_shutdown_drain_contract_tests)
 
+include(cmake/ArpColdTextureInitialization.cmake)
+include(cmake/ArpWebGpuDynamicOffsets.cmake)
+
+if(NOT EMSCRIPTEN)
+    add_executable(arp_webgpu_cold_queue_drain_contract_tests
+        tests/contract/webgpu_cold_queue_drain_contract_tests.cpp
+        src/rhi/backends/webgpu/webgpu_native_idle.cpp)
+    target_include_directories(arp_webgpu_cold_queue_drain_contract_tests PRIVATE src)
+    target_link_libraries(arp_webgpu_cold_queue_drain_contract_tests PRIVATE arp_core_foundation)
+    target_compile_options(arp_webgpu_cold_queue_drain_contract_tests PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang>:-UNDEBUG>)
+    arp_add_mingw_static_runtime(arp_webgpu_cold_queue_drain_contract_tests)
+    add_test(NAME arp_webgpu_cold_queue_drain_contract_tests COMMAND arp_webgpu_cold_queue_drain_contract_tests)
+endif()
+
 add_executable(arp_rhi_texture_readback_batch_tests tests/contract/rhi_texture_readback_batch_tests.cpp)
 target_include_directories(arp_rhi_texture_readback_batch_tests PRIVATE src)
 target_link_libraries(arp_rhi_texture_readback_batch_tests PRIVATE arp_rhi arp_rhi_semantics)
+target_link_libraries(arp_rhi_texture_readback_batch_tests PRIVATE arp_rhi_null)
 if(MSVC)
     target_compile_options(arp_rhi_texture_readback_batch_tests PRIVATE /UNDEBUG)
 else()
@@ -6057,6 +5045,7 @@ target_include_directories(arp_forward_plus_tests PRIVATE . src)
 target_link_libraries(arp_forward_plus_tests PRIVATE
     arp_renderer
     ${ARP_RENDERER_RHI_LINK_LIBS})
+target_link_libraries(arp_forward_plus_tests PRIVATE arp_rhi_null)
 target_compile_definitions(arp_forward_plus_tests PRIVATE
     ARP_SHADER_DIR="${CMAKE_BINARY_DIR}/shaders")
 
@@ -6067,6 +5056,7 @@ target_include_directories(arp_depth_pyramid_contract_tests PRIVATE . src)
 target_link_libraries(arp_depth_pyramid_contract_tests PRIVATE
     arp_renderer
     ${ARP_RENDERER_RHI_LINK_LIBS})
+target_link_libraries(arp_depth_pyramid_contract_tests PRIVATE arp_rhi_null)
 target_compile_definitions(arp_depth_pyramid_contract_tests PRIVATE
     ARP_SHADER_DIR="${CMAKE_BINARY_DIR}/shaders")
 
@@ -6077,6 +5067,7 @@ target_include_directories(arp_rhi_upload_staging_budget_tests PRIVATE . src)
 target_link_libraries(arp_rhi_upload_staging_budget_tests PRIVATE arp_rhi_semantics)
 
 include(cmake/ArpOriginalSubmissionContracts.cmake)
+include(cmake/ArpIndependentRenderWorld.cmake)
 
 add_executable(arp_rhi_physical_budget_ledger_tests
     tests/unit/rhi_physical_budget_ledger_tests.cpp
@@ -6098,23 +5089,6 @@ if(MSVC)
     target_compile_options(arp_gpu_resource_retire_queue_contract_tests PRIVATE /UNDEBUG)
 else()
     target_compile_options(arp_gpu_resource_retire_queue_contract_tests PRIVATE -UNDEBUG)
-endif()
-
-add_executable(arp_executable_render_feature_tests
-    tests/unit/executable_render_feature_tests.cpp
-)
-target_include_directories(arp_executable_render_feature_tests PRIVATE . src)
-target_link_libraries(arp_executable_render_feature_tests PRIVATE
-    arp_renderer
-    ${ARP_RENDERER_RHI_LINK_LIBS})
-
-add_executable(arp_poisson_scatter_tests
-    tests/unit/poisson_scatter_tests.cpp
-)
-target_include_directories(arp_poisson_scatter_tests PRIVATE . src)
-target_link_libraries(arp_poisson_scatter_tests PRIVATE arp_core)
-if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
-    target_compile_definitions(arp_poisson_scatter_tests PRIVATE ARP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 endif()
 
 add_executable(arp_ddgi_chebyshev_tests
@@ -6175,15 +5149,45 @@ target_include_directories(arp_particle_system_hidden_smoke_tests PRIVATE . src)
 target_link_libraries(arp_particle_system_hidden_smoke_tests PRIVATE arp_renderer)
 arp_add_mingw_static_runtime(arp_particle_system_hidden_smoke_tests)
 
+add_executable(arp_rhi_particle_textured_hidden_smoke
+    tests/smoke/rhi_particle_textured_hidden_smoke.cpp)
+target_include_directories(arp_rhi_particle_textured_hidden_smoke PRIVATE . src)
+target_link_libraries(arp_rhi_particle_textured_hidden_smoke PRIVATE arp_renderer arp_rhi_null)
+target_compile_definitions(arp_rhi_particle_textured_hidden_smoke PRIVATE
+    ARP_SHADER_DIR="${CMAKE_BINARY_DIR}/shaders")
+if(TARGET arp_rhi_vulkan)
+    target_link_libraries(arp_rhi_particle_textured_hidden_smoke PRIVATE arp_rhi_vulkan)
+    target_compile_definitions(arp_rhi_particle_textured_hidden_smoke PRIVATE ARP_PARTICLE_VULKAN_SMOKE=1)
+    if(WIN32 AND EXISTS "C:/Program Files/RenderDoc/renderdoc_app.h")
+        target_include_directories(arp_rhi_particle_textured_hidden_smoke PRIVATE "C:/Program Files/RenderDoc")
+        target_compile_definitions(arp_rhi_particle_textured_hidden_smoke PRIVATE ARP_RENDERDOC_APP_AVAILABLE=1)
+    endif()
+endif()
+arp_add_mingw_static_runtime(arp_rhi_particle_textured_hidden_smoke)
+foreach(arp_particle_check IN ITEMS arp_particle_system_tests arp_rhi_particle_textured_hidden_smoke)
+    if(MSVC)
+        target_compile_options(${arp_particle_check} PRIVATE /UNDEBUG)
+    else()
+        target_compile_options(${arp_particle_check} PRIVATE -UNDEBUG)
+    endif()
+endforeach()
+
 add_executable(arp_render_graph_topology_dump_tests
     tests/integration/render_graph_topology_dump_tests.cpp
 )
 target_include_directories(arp_render_graph_topology_dump_tests PRIVATE . src)
 target_link_libraries(arp_render_graph_topology_dump_tests PRIVATE arp_render_graph arp_rhi arp_rhi_semantics)
+target_link_libraries(arp_render_graph_topology_dump_tests PRIVATE arp_rhi_null)
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
     target_compile_definitions(arp_render_graph_topology_dump_tests PRIVATE ARP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 endif()
 arp_add_mingw_static_runtime(arp_render_graph_topology_dump_tests)
+
+# The legacy recording driver is a fixture, not a second production executor.
+add_library(arp_test_frame_graph_execution STATIC
+    tests/fixtures/frame_graph_rhi_execution_fixture.cpp)
+target_include_directories(arp_test_frame_graph_execution PUBLIC . src)
+target_link_libraries(arp_test_frame_graph_execution PUBLIC arp_render_graph)
 
 foreach(_render_graph_test IN ITEMS
     render_graph_tests
@@ -6194,7 +5198,7 @@ foreach(_render_graph_test IN ITEMS
         tests/integration/${_render_graph_test}.cpp)
     target_include_directories(arp_${_render_graph_test} PRIVATE . src tests)
     target_link_libraries(arp_${_render_graph_test} PRIVATE
-        arp_render_graph arp_rhi arp_rhi_semantics)
+        arp_render_graph arp_rhi arp_rhi_semantics arp_rhi_null)
     arp_add_mingw_static_runtime(arp_${_render_graph_test})
 endforeach()
 
@@ -6210,10 +5214,15 @@ foreach(_graph_contract IN ITEMS arp_forward_plus_tests arp_render_graph_tests
 endforeach()
 
 add_executable(arp_rhi_null_hidden_frame_smoke_tests
-    tests/smoke/rhi_null_hidden_frame_smoke_tests.cpp)
+    tests/smoke/rhi_null_hidden_frame_smoke_tests.cpp
+    tests/smoke/rhi_null_hidden_frame_contracts_0.cpp
+    tests/smoke/rhi_null_hidden_frame_contracts_1.cpp
+    tests/smoke/rhi_null_hidden_frame_contracts_2.cpp
+    tests/smoke/rhi_null_hidden_frame_contracts_3.cpp
+    tests/smoke/rhi_null_hidden_frame_contracts_4.cpp)
 target_include_directories(arp_rhi_null_hidden_frame_smoke_tests PRIVATE . src)
 target_link_libraries(arp_rhi_null_hidden_frame_smoke_tests PRIVATE
-    arp_rhi arp_rhi_semantics arp_rhi_webgpu)
+    arp_rhi arp_rhi_semantics arp_rhi_null arp_rhi_conformance arp_rhi_webgpu)
 arp_add_mingw_static_runtime(arp_rhi_null_hidden_frame_smoke_tests)
 if(CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
     # Null validates the same authored package through the Wasm filesystem.
@@ -6235,7 +5244,7 @@ if(TARGET arp_graphics_shader_module_fixture)
     add_dependencies(arp_rhi_metal_device_contract_tests arp_graphics_shader_module_fixture)
     target_compile_definitions(arp_rhi_metal_device_contract_tests PRIVATE
         ARP_CACHE_TEST_PUBLICATION="${graphics_module_publication}")
-    foreach(original_artifact_owner_test IN ITEMS arp_rhi_command_retention_contract_tests arp_rhi_null_hidden_frame_smoke_tests)
+    foreach(original_artifact_owner_test IN ITEMS arp_rhi_null_hidden_frame_smoke_tests)
         add_dependencies(${original_artifact_owner_test} arp_graphics_shader_module_fixture)
         target_compile_definitions(${original_artifact_owner_test} PRIVATE
             ARP_ORIGINAL_ARTIFACT_OWNER_SMOKE_PUBLICATION="${graphics_module_publication}")
@@ -6259,6 +5268,7 @@ add_executable(arp_render_graph_resource_management_tests
 target_include_directories(arp_render_graph_resource_management_tests PRIVATE . src)
 target_link_libraries(arp_render_graph_resource_management_tests PRIVATE
     arp_render_graph arp_rhi arp_rhi_semantics)
+target_link_libraries(arp_render_graph_resource_management_tests PRIVATE arp_rhi_null)
 arp_add_mingw_static_runtime(arp_render_graph_resource_management_tests)
 if(MSVC)
     target_compile_options(arp_render_graph_resource_management_tests PRIVATE /UNDEBUG)
@@ -6267,10 +5277,12 @@ else()
 endif()
 
 add_executable(arp_render_graph_resource_management_smoke_tests
-    tests/smoke/render_graph_resource_management_smoke_tests.cpp)
+    tests/smoke/render_graph_resource_management_smoke_tests.cpp
+    tests/fixtures/render_graph_resource_management_smoke.cpp)
 target_include_directories(arp_render_graph_resource_management_smoke_tests PRIVATE . src)
 target_link_libraries(arp_render_graph_resource_management_smoke_tests PRIVATE
     arp_render_graph arp_rhi arp_rhi_semantics)
+target_link_libraries(arp_render_graph_resource_management_smoke_tests PRIVATE arp_rhi_null)
 arp_add_mingw_static_runtime(arp_render_graph_resource_management_smoke_tests)
 if(CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
     target_link_libraries(arp_render_graph_resource_management_smoke_tests PRIVATE
@@ -6349,8 +5361,10 @@ if(NOT APPLE AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
     set_tests_properties(arp_conformance_storage_mrt_shader_artifact_tests PROPERTIES LABELS "host-contract;shader;conformance")
     add_executable(arp_rhi_conformance_storage_mrt_smoke
         tests/smoke/rhi_conformance_storage_mrt_smoke.cpp src/platform/common/platform_lifecycle_state.cpp)
+    target_link_libraries(arp_rhi_conformance_storage_mrt_smoke PRIVATE arp_rhi_conformance_graph_fixture)
     target_include_directories(arp_rhi_conformance_storage_mrt_smoke PRIVATE . src)
     target_link_libraries(arp_rhi_conformance_storage_mrt_smoke PRIVATE arp_platform arp_render_graph arp_rhi arp_rhi_semantics)
+    target_link_libraries(arp_rhi_conformance_storage_mrt_smoke PRIVATE arp_rhi_null)
     target_compile_options(arp_rhi_conformance_storage_mrt_smoke PRIVATE -UNDEBUG)
     arp_add_mingw_static_runtime(arp_rhi_conformance_storage_mrt_smoke)
     add_dependencies(arp_rhi_conformance_storage_mrt_smoke arp_conformance_storage_shader)
@@ -6362,18 +5376,12 @@ if(NOT APPLE AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
         set_tests_properties(arp_rhi_conformance_storage_mrt_${mode}_smoke PROPERTIES LABELS "conformance;${mode}-smoke" TIMEOUT 60)
     endforeach()
     set_tests_properties(arp_rhi_conformance_storage_mrt_vulkan_smoke PROPERTIES SKIP_RETURN_CODE 77)
-    add_test(NAME arp_rhi_conformance_storage_mrt_vulkan_original_output_smoke
-        COMMAND arp_rhi_conformance_storage_mrt_smoke --vulkan-original
+    add_test(NAME arp_rhi_conformance_storage_mrt_vulkan_production_negative_smoke
+        COMMAND arp_rhi_conformance_storage_mrt_smoke --vulkan-negative
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/rhi_conformance_storage_mrt.yaml"
             "${ARP_CONFORMANCE_STORAGE_MODULE}" "${ARP_CONFORMANCE_STORAGE_COMPUTE}")
-    set_tests_properties(arp_rhi_conformance_storage_mrt_vulkan_original_output_smoke
-        PROPERTIES LABELS "conformance;original-output;vulkan-native" TIMEOUT 60)
-    add_test(NAME arp_rhi_conformance_storage_mrt_vulkan_original_negative_smoke
-        COMMAND arp_rhi_conformance_storage_mrt_smoke --vulkan-original-negative
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/rhi_conformance_storage_mrt.yaml"
-            "${ARP_CONFORMANCE_STORAGE_MODULE}" "${ARP_CONFORMANCE_STORAGE_COMPUTE}")
-    set_tests_properties(arp_rhi_conformance_storage_mrt_vulkan_original_negative_smoke
-        PROPERTIES LABELS "conformance;original-output;vulkan-native" TIMEOUT 60)
+    set_tests_properties(arp_rhi_conformance_storage_mrt_vulkan_production_negative_smoke
+        PROPERTIES LABELS "conformance;production;vulkan-native;negative" TIMEOUT 60 SKIP_RETURN_CODE 77)
     if(WIN32 AND EXISTS "C:/Program Files/RenderDoc/renderdoc_app.h")
         target_include_directories(arp_rhi_conformance_storage_mrt_smoke PRIVATE "C:/Program Files/RenderDoc")
         target_compile_definitions(arp_rhi_conformance_storage_mrt_smoke PRIVATE ARP_RENDERDOC_APP_AVAILABLE=1)
@@ -6383,12 +5391,15 @@ endif()
 if(NOT APPLE AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
     add_executable(arp_rhi_conformance_sampled_smoke
         tests/smoke/rhi_conformance_sampled_smoke.cpp src/platform/common/platform_lifecycle_state.cpp)
+    target_link_libraries(arp_rhi_conformance_sampled_smoke PRIVATE arp_rhi_conformance_graph_fixture)
     target_include_directories(arp_rhi_conformance_sampled_smoke PRIVATE . src)
     target_link_libraries(arp_rhi_conformance_sampled_smoke PRIVATE arp_platform arp_render_graph arp_rhi arp_rhi_semantics)
+    target_link_libraries(arp_rhi_conformance_sampled_smoke PRIVATE arp_rhi_null)
     target_compile_options(arp_rhi_conformance_sampled_smoke PRIVATE -UNDEBUG)
     arp_add_mingw_static_runtime(arp_rhi_conformance_sampled_smoke)
     set(ARP_CONFORMANCE_GRAPHICS_MODULE "${CMAKE_CURRENT_BINARY_DIR}/webgl1-program/webgl1_graphics.graphics.module.yaml"
         CACHE FILEPATH "Original graphics module for shared conformance execution")
+    target_link_libraries(arp_rhi_metal_original_pipeline_tests PRIVATE arp_rhi_conformance_graph_fixture)
     add_dependencies(arp_rhi_metal_original_pipeline_tests arp_conformance_storage_shader arp_webgl_shader_program_artifacts)
     add_test(NAME arp_rhi_metal_original_pipeline_contract_tests
         COMMAND arp_rhi_metal_original_pipeline_tests --contract
@@ -6416,21 +5427,12 @@ if(NOT APPLE AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
         set_tests_properties(arp_rhi_conformance_pingpong_${mode}_smoke PROPERTIES LABELS "conformance;${mode}-smoke" TIMEOUT 60)
     endforeach()
     set_tests_properties(arp_rhi_conformance_pingpong_vulkan_smoke PROPERTIES SKIP_RETURN_CODE 77)
-    foreach(workload sampled pingpong)
-        add_test(NAME arp_rhi_conformance_${workload}_vulkan_original_output_smoke
-            COMMAND arp_rhi_conformance_sampled_smoke --vulkan-original
-                "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/rhi_conformance_${workload}.yaml"
-                "${ARP_CONFORMANCE_GRAPHICS_MODULE}")
-        set_tests_properties(arp_rhi_conformance_${workload}_vulkan_original_output_smoke
-            PROPERTIES LABELS "conformance;vulkan-native;original-output" TIMEOUT 60 SKIP_RETURN_CODE 77
-            ENVIRONMENT "ARP_RHI_BACKEND=vulkan;ARP_VULKAN_VALIDATION=1")
-    endforeach()
-    add_test(NAME arp_rhi_conformance_sampled_vulkan_original_output_negative_smoke
-        COMMAND arp_rhi_conformance_sampled_smoke --vulkan-original-negative
+    add_test(NAME arp_rhi_conformance_sampled_vulkan_production_negative_smoke
+        COMMAND arp_rhi_conformance_sampled_smoke --vulkan-negative
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/rhi_conformance_sampled.yaml"
             "${ARP_CONFORMANCE_GRAPHICS_MODULE}")
-    set_tests_properties(arp_rhi_conformance_sampled_vulkan_original_output_negative_smoke
-        PROPERTIES LABELS "conformance;vulkan-native;original-output;negative" TIMEOUT 60 SKIP_RETURN_CODE 77
+    set_tests_properties(arp_rhi_conformance_sampled_vulkan_production_negative_smoke
+        PROPERTIES LABELS "conformance;vulkan-native;production;negative" TIMEOUT 60 SKIP_RETURN_CODE 77
         ENVIRONMENT "ARP_RHI_BACKEND=vulkan;ARP_VULKAN_VALIDATION=1")
     set_property(TEST arp_rhi_conformance_pingpong_vulkan_smoke arp_rhi_conformance_sampled_vulkan_smoke
         arp_rhi_conformance_storage_mrt_vulkan_smoke APPEND PROPERTY LABELS "backend-native;vulkan")
@@ -6444,22 +5446,18 @@ if(NOT APPLE AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
         src/platform/common/platform_lifecycle_state.cpp)
     target_include_directories(arp_rhi_conformance_clear_smoke PRIVATE . src)
     target_link_libraries(arp_rhi_conformance_clear_smoke PRIVATE
-        arp_platform arp_render_graph arp_rhi arp_rhi_semantics)
+        arp_platform arp_render_graph arp_rhi arp_rhi_semantics arp_rhi_conformance)
+    target_link_libraries(arp_rhi_conformance_clear_smoke PRIVATE arp_rhi_null)
     target_compile_options(arp_rhi_conformance_clear_smoke PRIVATE -UNDEBUG)
     target_link_options(arp_rhi_conformance_clear_smoke PRIVATE -static-libstdc++ -static-libgcc)
     add_test(NAME arp_rhi_conformance_clear_null_smoke COMMAND arp_rhi_conformance_clear_smoke
         --null "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/rhi_conformance_clear.yaml")
     add_test(NAME arp_rhi_conformance_clear_vulkan_smoke COMMAND arp_rhi_conformance_clear_smoke
         --vulkan "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/rhi_conformance_clear.yaml")
-    add_test(NAME arp_rhi_conformance_clear_vulkan_original_output_smoke
-        COMMAND arp_rhi_conformance_clear_smoke --vulkan
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/rhi_conformance_clear.yaml" --certified)
-    add_test(NAME arp_rhi_conformance_clear_vulkan_original_output_negative_smoke
+    add_test(NAME arp_rhi_conformance_clear_vulkan_production_negative_smoke
         COMMAND arp_rhi_conformance_clear_smoke --vulkan
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/rhi_conformance_clear.yaml" --negatives)
-    set_tests_properties(arp_rhi_conformance_clear_vulkan_original_output_negative_smoke
-        PROPERTIES SKIP_RETURN_CODE 77 LABELS "native-smoke;conformance" TIMEOUT 60)
-    set_tests_properties(arp_rhi_conformance_clear_vulkan_original_output_smoke
+    set_tests_properties(arp_rhi_conformance_clear_vulkan_production_negative_smoke
         PROPERTIES SKIP_RETURN_CODE 77 LABELS "native-smoke;conformance" TIMEOUT 60)
     set_tests_properties(arp_rhi_conformance_clear_null_smoke PROPERTIES LABELS "null-smoke;conformance")
     set_tests_properties(arp_rhi_conformance_clear_vulkan_smoke PROPERTIES
@@ -6470,8 +5468,10 @@ if(NOT APPLE AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
     endif()
     add_executable(arp_render_graph_resource_management_vulkan_hidden_smoke
         tests/smoke/render_graph_resource_management_vulkan_hidden_smoke.cpp
+        tests/fixtures/render_graph_resource_management_smoke.cpp
         src/platform/common/platform_lifecycle_state.cpp)
     target_include_directories(arp_render_graph_resource_management_vulkan_hidden_smoke PRIVATE . src)
+    target_compile_options(arp_render_graph_resource_management_vulkan_hidden_smoke PRIVATE -UNDEBUG)
     target_link_libraries(arp_render_graph_resource_management_vulkan_hidden_smoke PRIVATE
         arp_platform arp_render_graph arp_rhi arp_rhi_semantics)
     target_link_options(arp_render_graph_resource_management_vulkan_hidden_smoke PRIVATE
@@ -6512,14 +5512,14 @@ if(NOT APPLE AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
         target_link_libraries(arp_ui_text_vulkan_hidden_smoke PRIVATE
             arp_platform arp_renderer arp_render_graph arp_rhi arp_rhi_semantics
             arp_gui arp_ui_runtime arp_resource arp_gui arp_ui_runtime arp_resource
-            arp_scriptvm_runtime arp_scriptvm_ir arp_scriptvm_frontend arp_scriptvm_interpreter
-            arp_scriptvm_aot_tooling)
+            arp_script_runtime arp_script_ir arp_script_frontend arp_script_interpreter
+            arp_script_aot_tooling)
     else()
         target_link_libraries(arp_ui_text_vulkan_hidden_smoke PRIVATE
             arp_platform arp_renderer arp_render_graph arp_rhi arp_rhi_semantics
-            "$<LINK_GROUP:RESCAN,arp_gui,arp_ui_runtime,arp_resource>"
-            arp_scriptvm_runtime arp_scriptvm_ir arp_scriptvm_frontend arp_scriptvm_interpreter
-            arp_scriptvm_aot_tooling)
+            "$<LINK_GROUP:RESCAN,arp_gui,arp_ui_runtime,arp_resource,arp_ui_render_resources,arp_sprite_resources>"
+            arp_script_runtime arp_script_ir arp_script_frontend arp_script_interpreter
+            arp_script_aot_tooling)
     endif()
     target_link_options(arp_ui_text_vulkan_hidden_smoke PRIVATE
         -static-libstdc++ -static-libgcc)
@@ -6550,6 +5550,7 @@ add_executable(arp_audio_system_tests
 )
 target_include_directories(arp_audio_system_tests PRIVATE . src)
 target_link_libraries(arp_audio_system_tests PRIVATE arp_audio)
+target_compile_options(arp_audio_system_tests PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/UNDEBUG,-UNDEBUG>)
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
     target_compile_definitions(arp_audio_system_tests PRIVATE ARP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 endif()
@@ -6609,6 +5610,14 @@ if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
     target_compile_definitions(arp_audio_resource_lifecycle_tests PRIVATE ARP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 endif()
 
+# Resource/runtime isolation must also exercise lifecycle assertions in Release.
+foreach(_arp_audio_contract IN ITEMS arp_audio_clip_resource_tests arp_audio_component_tests
+    arp_audio_importer_tests arp_audio_cue_lifecycle_tests arp_audio_package_tests
+    arp_audio_resource_lifecycle_tests)
+    target_compile_options(${_arp_audio_contract} PRIVATE
+        $<IF:$<CXX_COMPILER_ID:MSVC>,/UNDEBUG,-UNDEBUG>)
+endforeach()
+
 add_executable(arp_audio_backend_smoke
     tests/smoke/audio_backend_smoke.cpp
 )
@@ -6618,17 +5627,17 @@ if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
     target_compile_definitions(arp_audio_backend_smoke PRIVATE ARP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 endif()
 
-add_executable(arp_scriptvm_vm_tests
-    tests/unit/scriptvm_vm_tests.cpp
+add_executable(arp_script_vm_tests
+    tests/unit/script_vm_tests.cpp
 )
-target_include_directories(arp_scriptvm_vm_tests PRIVATE . src)
-target_link_libraries(arp_scriptvm_vm_tests PRIVATE arp_scriptvm_runtime arp_scriptvm_ir arp_scriptvm_frontend arp_scriptvm_interpreter arp_scriptvm_aot_tooling)
+target_include_directories(arp_script_vm_tests PRIVATE . src)
+target_link_libraries(arp_script_vm_tests PRIVATE arp_script_runtime arp_script_ir arp_script_frontend arp_script_interpreter arp_script_aot_tooling)
 if(CMAKE_NM AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
-    add_custom_command(TARGET arp_scriptvm_vm_tests POST_BUILD
+    add_custom_command(TARGET arp_script_vm_tests POST_BUILD
         COMMAND "${CMAKE_COMMAND}"
             -DNM_EXECUTABLE=${CMAKE_NM}
-            -DARTIFACT=$<TARGET_FILE:arp_scriptvm_vm_tests>
-            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/VerifyScriptVmTargetBoundary.cmake"
+            -DARTIFACT=$<TARGET_FILE:arp_script_vm_tests>
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/VerifyScriptTargetBoundary.cmake"
         VERBATIM)
 endif()
 
@@ -6639,6 +5648,7 @@ target_include_directories(arp_taa_renderer_tests PRIVATE . src)
 target_link_libraries(arp_taa_renderer_tests PRIVATE
     arp_renderer
     ${ARP_RENDERER_RHI_LINK_LIBS})
+target_link_libraries(arp_taa_renderer_tests PRIVATE arp_rhi_null)
 target_compile_definitions(arp_taa_renderer_tests PRIVATE
     ARP_SHADER_DIR="${CMAKE_BINARY_DIR}/shaders")
 if(TARGET arp_compile_shaders)
@@ -6672,8 +5682,9 @@ add_executable(arp_terrain_scene_binding_tests
 )
 target_include_directories(arp_terrain_scene_binding_tests PRIVATE . src ${CMAKE_BINARY_DIR}/shaders)
 target_link_libraries(arp_terrain_scene_binding_tests PRIVATE
-    arp_renderer
+    arp_terrain_scene_runtime
     ${ARP_RENDERER_RHI_LINK_LIBS})
+target_link_libraries(arp_terrain_scene_binding_tests PRIVATE arp_rhi_null)
 if(MSVC)
     target_compile_options(arp_terrain_scene_binding_tests PRIVATE /UNDEBUG)
 else()
@@ -6684,11 +5695,11 @@ if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
 endif()
 add_executable(arp_terrain_physics_binding_tests tests/integration/terrain_physics_binding_tests.cpp)
 target_include_directories(arp_terrain_physics_binding_tests PRIVATE . src)
-target_link_libraries(arp_terrain_physics_binding_tests PRIVATE arp_renderer ${ARP_RENDERER_RHI_LINK_LIBS})
+target_link_libraries(arp_terrain_physics_binding_tests PRIVATE arp_terrain_scene_runtime ${ARP_RENDERER_RHI_LINK_LIBS})
 if(EMSCRIPTEN OR APPLE)
-    target_link_libraries(arp_terrain_physics_binding_tests PRIVATE arp_resource arp_scriptvm_host_plugin_runtime arp_3d)
+    target_link_libraries(arp_terrain_physics_binding_tests PRIVATE arp_resource arp_script_host_plugin_runtime arp_3d)
 else()
-    target_link_libraries(arp_terrain_physics_binding_tests PRIVATE "$<LINK_GROUP:RESCAN,arp_resource,arp_scriptvm_host_plugin_runtime,arp_3d>")
+    target_link_libraries(arp_terrain_physics_binding_tests PRIVATE "$<LINK_GROUP:RESCAN,arp_resource,arp_script_host_plugin_runtime,arp_3d,arp_ui_render_resources,arp_sprite_resources>")
 endif()
 if(MSVC)
     target_compile_options(arp_terrain_physics_binding_tests PRIVATE /UNDEBUG)
@@ -6697,25 +5708,14 @@ else()
 endif()
 add_test(NAME arp_terrain_physics_binding_tests COMMAND arp_terrain_physics_binding_tests)
 
-if(TARGET arp_pcg)
-    add_executable(arp_critter_field_tests tests/integration/critter_field_tests.cpp)
-    target_include_directories(arp_critter_field_tests PRIVATE . src)
-    target_link_libraries(arp_critter_field_tests PRIVATE arp_pcg)
-    if(MSVC)
-        target_compile_options(arp_critter_field_tests PRIVATE /UNDEBUG)
-    else()
-        target_compile_options(arp_critter_field_tests PRIVATE -UNDEBUG)
-    endif()
-    add_test(NAME arp_critter_field_tests COMMAND arp_critter_field_tests)
-endif()
 
 add_executable(arp_terrain_scene_session_tests tests/integration/terrain_scene_session_tests.cpp)
 target_include_directories(arp_terrain_scene_session_tests PRIVATE . src)
 target_link_libraries(arp_terrain_scene_session_tests PRIVATE arp_terrain_scene_runtime ${ARP_RENDERER_RHI_LINK_LIBS})
 if(EMSCRIPTEN OR APPLE)
-    target_link_libraries(arp_terrain_scene_session_tests PRIVATE arp_resource arp_scriptvm_host_plugin_runtime arp_3d)
+    target_link_libraries(arp_terrain_scene_session_tests PRIVATE arp_resource arp_script_host_plugin_runtime arp_3d)
 else()
-    target_link_libraries(arp_terrain_scene_session_tests PRIVATE "$<LINK_GROUP:RESCAN,arp_resource,arp_scriptvm_host_plugin_runtime,arp_3d>")
+    target_link_libraries(arp_terrain_scene_session_tests PRIVATE "$<LINK_GROUP:RESCAN,arp_resource,arp_script_host_plugin_runtime,arp_3d,arp_ui_render_resources,arp_sprite_resources>")
 endif()
 if(MSVC)
     target_compile_options(arp_terrain_scene_session_tests PRIVATE /UNDEBUG)
@@ -6726,10 +5726,11 @@ add_test(NAME arp_terrain_scene_session_tests COMMAND arp_terrain_scene_session_
 add_executable(arp_terrain_vegetation_binding_tests tests/integration/terrain_vegetation_binding_tests.cpp)
 target_include_directories(arp_terrain_vegetation_binding_tests PRIVATE . src)
 target_link_libraries(arp_terrain_vegetation_binding_tests PRIVATE arp_terrain_scene_runtime ${ARP_RENDERER_RHI_LINK_LIBS})
+target_link_libraries(arp_terrain_vegetation_binding_tests PRIVATE arp_rhi_null)
 if(EMSCRIPTEN OR APPLE)
-    target_link_libraries(arp_terrain_vegetation_binding_tests PRIVATE arp_resource arp_scriptvm_host_plugin_runtime arp_3d)
+    target_link_libraries(arp_terrain_vegetation_binding_tests PRIVATE arp_resource arp_script_host_plugin_runtime arp_3d)
 else()
-    target_link_libraries(arp_terrain_vegetation_binding_tests PRIVATE "$<LINK_GROUP:RESCAN,arp_resource,arp_scriptvm_host_plugin_runtime,arp_3d>")
+    target_link_libraries(arp_terrain_vegetation_binding_tests PRIVATE "$<LINK_GROUP:RESCAN,arp_resource,arp_script_host_plugin_runtime,arp_3d,arp_ui_render_resources,arp_sprite_resources>")
 endif()
 if(MSVC)
     target_compile_options(arp_terrain_vegetation_binding_tests PRIVATE /UNDEBUG)
@@ -6740,6 +5741,7 @@ add_test(NAME arp_terrain_vegetation_binding_tests COMMAND arp_terrain_vegetatio
 add_executable(arp_terrain_vegetation_gpu_upload_tests tests/integration/terrain_vegetation_gpu_upload_tests.cpp)
 target_include_directories(arp_terrain_vegetation_gpu_upload_tests PRIVATE . src)
 target_link_libraries(arp_terrain_vegetation_gpu_upload_tests PRIVATE arp_renderer ${ARP_RENDERER_RHI_LINK_LIBS})
+target_link_libraries(arp_terrain_vegetation_gpu_upload_tests PRIVATE arp_rhi_null)
 if(MSVC)
     target_compile_options(arp_terrain_vegetation_gpu_upload_tests PRIVATE /UNDEBUG)
 else()
@@ -6749,6 +5751,7 @@ add_test(NAME arp_terrain_vegetation_gpu_upload_tests COMMAND arp_terrain_vegeta
 add_executable(arp_terrain_vegetation_gpu_publication_tests tests/integration/terrain_vegetation_gpu_publication_tests.cpp)
 target_include_directories(arp_terrain_vegetation_gpu_publication_tests PRIVATE . src)
 target_link_libraries(arp_terrain_vegetation_gpu_publication_tests PRIVATE arp_renderer ${ARP_RENDERER_RHI_LINK_LIBS})
+target_link_libraries(arp_terrain_vegetation_gpu_publication_tests PRIVATE arp_rhi_null)
 if(MSVC)
     target_compile_options(arp_terrain_vegetation_gpu_publication_tests PRIVATE /UNDEBUG)
 else()
@@ -6758,6 +5761,7 @@ add_test(NAME arp_terrain_vegetation_gpu_publication_tests COMMAND arp_terrain_v
 add_executable(arp_terrain_vegetation_submission_tests tests/integration/terrain_vegetation_submission_tests.cpp)
 target_include_directories(arp_terrain_vegetation_submission_tests PRIVATE . src)
 target_link_libraries(arp_terrain_vegetation_submission_tests PRIVATE arp_renderer arp_render_graph ${ARP_RENDERER_RHI_LINK_LIBS})
+target_link_libraries(arp_terrain_vegetation_submission_tests PRIVATE arp_rhi_null)
 if(MSVC)
     target_compile_options(arp_terrain_vegetation_submission_tests PRIVATE /UNDEBUG)
 else()
@@ -6768,9 +5772,9 @@ add_executable(arp_terrain_vegetation_geometry_tests tests/integration/terrain_v
 target_include_directories(arp_terrain_vegetation_geometry_tests PRIVATE . src)
 target_link_libraries(arp_terrain_vegetation_geometry_tests PRIVATE arp_renderer ${ARP_RENDERER_RHI_LINK_LIBS})
 if(EMSCRIPTEN OR APPLE)
-    target_link_libraries(arp_terrain_vegetation_geometry_tests PRIVATE arp_resource arp_scriptvm_host_plugin_runtime arp_3d)
+    target_link_libraries(arp_terrain_vegetation_geometry_tests PRIVATE arp_resource arp_script_host_plugin_runtime arp_3d)
 else()
-    target_link_libraries(arp_terrain_vegetation_geometry_tests PRIVATE "$<LINK_GROUP:RESCAN,arp_resource,arp_scriptvm_host_plugin_runtime,arp_3d>")
+    target_link_libraries(arp_terrain_vegetation_geometry_tests PRIVATE "$<LINK_GROUP:RESCAN,arp_resource,arp_script_host_plugin_runtime,arp_3d,arp_ui_render_resources,arp_sprite_resources>")
 endif()
 if(MSVC)
     target_compile_options(arp_terrain_vegetation_geometry_tests PRIVATE /UNDEBUG)
@@ -6859,11 +5863,11 @@ if(NOT EMSCRIPTEN)
     set_tests_properties(arp_terrain_physics_scene_smoke PROPERTIES TIMEOUT 90)
 endif()
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
-    target_compile_definitions(arp_scriptvm_vm_tests PRIVATE ARP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+    target_compile_definitions(arp_script_vm_tests PRIVATE ARP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 endif()
 
-add_executable(arp_scriptvm_domain_plugin_tests
-    tests/unit/scriptvm_domain_plugin_tests.cpp
+add_executable(arp_script_domain_plugin_tests
+    tests/unit/script_domain_plugin_tests.cpp
     modules/core/core_module.cpp
     modules/scene/scene_module.cpp
     modules/scene3d/scene3d_module.cpp
@@ -6871,88 +5875,81 @@ add_executable(arp_scriptvm_domain_plugin_tests
     "${CMAKE_CURRENT_BINARY_DIR}/generated/reflection/arp_scene/arp_scene.reflection.gen.cpp"
     "${CMAKE_CURRENT_BINARY_DIR}/generated/reflection/arp_scene3d/arp_scene3d.reflection.gen.cpp"
 )
-add_dependencies(arp_scriptvm_domain_plugin_tests
+add_dependencies(arp_script_domain_plugin_tests
     arp_script_plugin_core_arp_core_reflection_generated
     arp_script_plugin_scene_arp_scene_reflection_generated
     arp_script_plugin_scene3d_arp_scene3d_reflection_generated)
-target_include_directories(arp_scriptvm_domain_plugin_tests PRIVATE . src)
-target_link_libraries(arp_scriptvm_domain_plugin_tests PRIVATE
-    arp_scriptvm_runtime arp_scriptvm_ir arp_scriptvm_frontend arp_scriptvm_interpreter arp_scriptvm_aot_tooling
+target_include_directories(arp_script_domain_plugin_tests PRIVATE . src)
+target_link_libraries(arp_script_domain_plugin_tests PRIVATE
+    arp_script_runtime arp_script_ir arp_script_frontend arp_script_interpreter arp_script_aot_tooling
     arp_scene
     arp_3d
     arp_resource)
 if(MSVC)
-    target_compile_options(arp_scriptvm_domain_plugin_tests PRIVATE /UNDEBUG)
+    target_compile_options(arp_script_domain_plugin_tests PRIVATE /UNDEBUG)
 else()
-    target_compile_options(arp_scriptvm_domain_plugin_tests PRIVATE -UNDEBUG)
+    target_compile_options(arp_script_domain_plugin_tests PRIVATE -UNDEBUG)
 endif()
 if(MINGW)
-    target_compile_options(arp_scriptvm_domain_plugin_tests PRIVATE "-Wa,-mbig-obj")
+    target_compile_options(arp_script_domain_plugin_tests PRIVATE "-Wa,-mbig-obj")
 endif()
 
-add_executable(arp_scriptvm_resource_network_plugin_parity_tests
-    tests/unit/scriptvm_resource_network_plugin_parity_tests.cpp
+add_executable(arp_script_resource_network_plugin_parity_tests
+    tests/unit/script_resource_network_plugin_parity_tests.cpp
     modules/resources_plugin.cpp
     modules/network_plugin.cpp)
-add_dependencies(arp_scriptvm_resource_network_plugin_parity_tests
+add_dependencies(arp_script_resource_network_plugin_parity_tests
     arp_resource_arp_resources_reflection_generated
     arp_network_arp_network_reflection_generated)
-target_include_directories(arp_scriptvm_resource_network_plugin_parity_tests PRIVATE . src modules)
-target_link_libraries(arp_scriptvm_resource_network_plugin_parity_tests PRIVATE
-    arp_scriptvm_runtime arp_scriptvm_ir arp_scriptvm_frontend arp_scriptvm_interpreter arp_scriptvm_aot_tooling
+target_include_directories(arp_script_resource_network_plugin_parity_tests PRIVATE . src modules)
+target_link_libraries(arp_script_resource_network_plugin_parity_tests PRIVATE
+    arp_script_runtime arp_script_ir arp_script_frontend arp_script_interpreter arp_script_aot_tooling
     arp_resource arp_network)
 if(MSVC)
-    target_compile_options(arp_scriptvm_resource_network_plugin_parity_tests PRIVATE /UNDEBUG)
+    target_compile_options(arp_script_resource_network_plugin_parity_tests PRIVATE /UNDEBUG)
 else()
-    target_compile_options(arp_scriptvm_resource_network_plugin_parity_tests PRIVATE -UNDEBUG)
+    target_compile_options(arp_script_resource_network_plugin_parity_tests PRIVATE -UNDEBUG)
 endif()
 if(MINGW)
-    target_compile_options(arp_scriptvm_resource_network_plugin_parity_tests PRIVATE "-Wa,-mbig-obj")
+    target_compile_options(arp_script_resource_network_plugin_parity_tests PRIVATE "-Wa,-mbig-obj")
 endif()
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
-    target_compile_definitions(arp_scriptvm_resource_network_plugin_parity_tests PRIVATE
+    target_compile_definitions(arp_script_resource_network_plugin_parity_tests PRIVATE
         ARP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 endif()
 
-add_executable(arp_scriptvm_five_domain_plugin_gate_tests
-    tests/unit/scriptvm_five_domain_plugin_gate_tests.cpp
-    modules/core/core_module.cpp
-    modules/scene/scene_module.cpp
-    modules/scene3d/scene3d_module.cpp
-    modules/resources_plugin.cpp
+add_executable(arp_script_five_domain_plugin_gate_tests
+    tests/unit/script_five_domain_plugin_gate_tests.cpp
     modules/network_plugin.cpp
-    "${CMAKE_CURRENT_BINARY_DIR}/generated/reflection/arp_core/arp_core.reflection.gen.cpp"
-    "${CMAKE_CURRENT_BINARY_DIR}/generated/reflection/arp_scene/arp_scene.reflection.gen.cpp"
-    "${CMAKE_CURRENT_BINARY_DIR}/generated/reflection/arp_scene3d/arp_scene3d.reflection.gen.cpp"
     "${CMAKE_CURRENT_BINARY_DIR}/arp_script_plugins/arp_core.cpp"
     "${CMAKE_CURRENT_BINARY_DIR}/arp_script_plugins/arp_scene.cpp"
     "${CMAKE_CURRENT_BINARY_DIR}/arp_script_plugins/arp_scene3d.cpp"
     "${CMAKE_CURRENT_BINARY_DIR}/arp_script_plugins/arp_resources.cpp"
     "${CMAKE_CURRENT_BINARY_DIR}/arp_script_plugins/arp_network.cpp")
-add_dependencies(arp_scriptvm_five_domain_plugin_gate_tests
+add_dependencies(arp_script_five_domain_plugin_gate_tests
     arp_script_plugin_core_arp_core_reflection_generated
     arp_script_plugin_scene_arp_scene_reflection_generated
     arp_script_plugin_scene3d_arp_scene3d_reflection_generated
     arp_resource_arp_resources_reflection_generated
     arp_network_arp_network_reflection_generated)
-target_include_directories(arp_scriptvm_five_domain_plugin_gate_tests PRIVATE . src modules)
-target_link_libraries(arp_scriptvm_five_domain_plugin_gate_tests PRIVATE
-    arp_scriptvm_runtime arp_scriptvm_ir arp_scriptvm_frontend arp_scriptvm_interpreter arp_scriptvm_aot_tooling
+target_include_directories(arp_script_five_domain_plugin_gate_tests PRIVATE . src modules)
+target_link_libraries(arp_script_five_domain_plugin_gate_tests PRIVATE
+    arp_script_runtime arp_script_ir arp_script_frontend arp_script_interpreter arp_script_aot_tooling
     arp_scene arp_2d arp_3d arp_resource arp_network)
 if(MSVC)
-    target_compile_options(arp_scriptvm_five_domain_plugin_gate_tests PRIVATE /UNDEBUG)
+    target_compile_options(arp_script_five_domain_plugin_gate_tests PRIVATE /UNDEBUG)
 else()
-    target_compile_options(arp_scriptvm_five_domain_plugin_gate_tests PRIVATE -UNDEBUG)
+    target_compile_options(arp_script_five_domain_plugin_gate_tests PRIVATE -UNDEBUG)
 endif()
 if(MINGW)
-    target_compile_options(arp_scriptvm_five_domain_plugin_gate_tests PRIVATE "-Wa,-mbig-obj")
+    target_compile_options(arp_script_five_domain_plugin_gate_tests PRIVATE "-Wa,-mbig-obj")
 endif()
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
-    target_compile_definitions(arp_scriptvm_five_domain_plugin_gate_tests PRIVATE
+    target_compile_definitions(arp_script_five_domain_plugin_gate_tests PRIVATE
         ARP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 endif()
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
-    target_compile_definitions(arp_scriptvm_domain_plugin_tests PRIVATE
+    target_compile_definitions(arp_script_domain_plugin_tests PRIVATE
         ARP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 endif()
 
@@ -6965,126 +5962,126 @@ if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
     target_compile_definitions(arp_scene_script_behavior_tests PRIVATE ARP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 endif()
 
-add_executable(arp_scriptvm_vm_smoke
-    tests/smoke/scriptvm_vm_smoke.cpp
+add_executable(arp_script_vm_smoke
+    tests/smoke/script_vm_smoke.cpp
 )
-target_include_directories(arp_scriptvm_vm_smoke PRIVATE . src)
-target_link_libraries(arp_scriptvm_vm_smoke PRIVATE arp_scriptvm_runtime arp_scriptvm_ir arp_scriptvm_frontend arp_scriptvm_interpreter arp_scriptvm_aot_tooling)
+target_include_directories(arp_script_vm_smoke PRIVATE . src)
+target_link_libraries(arp_script_vm_smoke PRIVATE arp_script_runtime arp_script_ir arp_script_frontend arp_script_interpreter arp_script_aot_tooling)
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
-    target_compile_definitions(arp_scriptvm_vm_smoke PRIVATE ARP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+    target_compile_definitions(arp_script_vm_smoke PRIVATE ARP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 endif()
 
-add_executable(arp_scriptvm_lexer_tests
-    tests/unit/scriptvm_lexer_tests.cpp
+add_executable(arp_script_lexer_tests
+    tests/unit/script_lexer_tests.cpp
 )
-target_include_directories(arp_scriptvm_lexer_tests PRIVATE . src)
-target_link_libraries(arp_scriptvm_lexer_tests PRIVATE arp_scriptvm_runtime arp_scriptvm_ir arp_scriptvm_frontend arp_scriptvm_interpreter arp_scriptvm_aot_tooling)
+target_include_directories(arp_script_lexer_tests PRIVATE . src)
+target_link_libraries(arp_script_lexer_tests PRIVATE arp_script_runtime arp_script_ir arp_script_frontend arp_script_interpreter arp_script_aot_tooling)
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
-    target_compile_definitions(arp_scriptvm_lexer_tests PRIVATE ARP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+    target_compile_definitions(arp_script_lexer_tests PRIVATE ARP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 endif()
 
-add_executable(arp_scriptvm_lexer_smoke
-    tests/smoke/scriptvm_lexer_smoke.cpp
+add_executable(arp_script_lexer_smoke
+    tests/smoke/script_lexer_smoke.cpp
 )
-target_include_directories(arp_scriptvm_lexer_smoke PRIVATE . src)
-target_link_libraries(arp_scriptvm_lexer_smoke PRIVATE arp_scriptvm_runtime arp_scriptvm_ir arp_scriptvm_frontend arp_scriptvm_interpreter arp_scriptvm_aot_tooling)
+target_include_directories(arp_script_lexer_smoke PRIVATE . src)
+target_link_libraries(arp_script_lexer_smoke PRIVATE arp_script_runtime arp_script_ir arp_script_frontend arp_script_interpreter arp_script_aot_tooling)
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
-    target_compile_definitions(arp_scriptvm_lexer_smoke PRIVATE ARP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+    target_compile_definitions(arp_script_lexer_smoke PRIVATE ARP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 endif()
 
-add_executable(arp_scriptvm_parser_tests
-    tests/unit/scriptvm_parser_tests.cpp
+add_executable(arp_script_parser_tests
+    tests/unit/script_parser_tests.cpp
 )
-target_include_directories(arp_scriptvm_parser_tests PRIVATE . src)
-target_link_libraries(arp_scriptvm_parser_tests PRIVATE arp_scriptvm_runtime arp_scriptvm_ir arp_scriptvm_frontend arp_scriptvm_interpreter arp_scriptvm_aot_tooling)
+target_include_directories(arp_script_parser_tests PRIVATE . src)
+target_link_libraries(arp_script_parser_tests PRIVATE arp_script_runtime arp_script_ir arp_script_frontend arp_script_interpreter arp_script_aot_tooling)
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
-    target_compile_definitions(arp_scriptvm_parser_tests PRIVATE ARP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+    target_compile_definitions(arp_script_parser_tests PRIVATE ARP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 endif()
 
-add_executable(arp_scriptvm_parser_smoke
-    tests/smoke/scriptvm_parser_smoke.cpp
+add_executable(arp_script_parser_smoke
+    tests/smoke/script_parser_smoke.cpp
 )
-target_include_directories(arp_scriptvm_parser_smoke PRIVATE . src)
-target_link_libraries(arp_scriptvm_parser_smoke PRIVATE arp_scriptvm_runtime arp_scriptvm_ir arp_scriptvm_frontend arp_scriptvm_interpreter arp_scriptvm_aot_tooling)
+target_include_directories(arp_script_parser_smoke PRIVATE . src)
+target_link_libraries(arp_script_parser_smoke PRIVATE arp_script_runtime arp_script_ir arp_script_frontend arp_script_interpreter arp_script_aot_tooling)
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
-    target_compile_definitions(arp_scriptvm_parser_smoke PRIVATE ARP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+    target_compile_definitions(arp_script_parser_smoke PRIVATE ARP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 endif()
 
-add_executable(arp_scriptvm_sema_tests
-    tests/unit/scriptvm_sema_tests.cpp
+add_executable(arp_script_sema_tests
+    tests/unit/script_sema_tests.cpp
 )
-target_include_directories(arp_scriptvm_sema_tests PRIVATE . src)
-target_link_libraries(arp_scriptvm_sema_tests PRIVATE arp_scriptvm_runtime arp_scriptvm_ir arp_scriptvm_frontend arp_scriptvm_interpreter arp_scriptvm_aot_tooling)
+target_include_directories(arp_script_sema_tests PRIVATE . src)
+target_link_libraries(arp_script_sema_tests PRIVATE arp_script_runtime arp_script_ir arp_script_frontend arp_script_interpreter arp_script_aot_tooling)
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
-    target_compile_definitions(arp_scriptvm_sema_tests PRIVATE ARP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+    target_compile_definitions(arp_script_sema_tests PRIVATE ARP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 endif()
 
-add_executable(arp_scriptvm_sema_smoke
-    tests/smoke/scriptvm_sema_smoke.cpp
+add_executable(arp_script_sema_smoke
+    tests/smoke/script_sema_smoke.cpp
 )
-target_include_directories(arp_scriptvm_sema_smoke PRIVATE . src)
-target_link_libraries(arp_scriptvm_sema_smoke PRIVATE arp_scriptvm_runtime arp_scriptvm_ir arp_scriptvm_frontend arp_scriptvm_interpreter arp_scriptvm_aot_tooling)
+target_include_directories(arp_script_sema_smoke PRIVATE . src)
+target_link_libraries(arp_script_sema_smoke PRIVATE arp_script_runtime arp_script_ir arp_script_frontend arp_script_interpreter arp_script_aot_tooling)
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
-    target_compile_definitions(arp_scriptvm_sema_smoke PRIVATE ARP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+    target_compile_definitions(arp_script_sema_smoke PRIVATE ARP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 endif()
 
-add_executable(arp_scriptvm_interpreter_pipeline_tests
-    tests/unit/scriptvm_interpreter_pipeline_tests.cpp
+add_executable(arp_script_interpreter_pipeline_tests
+    tests/unit/script_interpreter_pipeline_tests.cpp
 )
-target_include_directories(arp_scriptvm_interpreter_pipeline_tests PRIVATE . src)
-target_link_libraries(arp_scriptvm_interpreter_pipeline_tests PRIVATE arp_scriptvm_runtime arp_scriptvm_ir arp_scriptvm_frontend arp_scriptvm_interpreter arp_scriptvm_aot_tooling)
+target_include_directories(arp_script_interpreter_pipeline_tests PRIVATE . src)
+target_link_libraries(arp_script_interpreter_pipeline_tests PRIVATE arp_script_runtime arp_script_ir arp_script_frontend arp_script_interpreter arp_script_aot_tooling)
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
-    target_compile_definitions(arp_scriptvm_interpreter_pipeline_tests PRIVATE ARP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+    target_compile_definitions(arp_script_interpreter_pipeline_tests PRIVATE ARP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 endif()
 
-add_executable(arp_scriptvm_interpreter_pipeline_full_smoke
-    tests/smoke/scriptvm_interpreter_pipeline_full_smoke.cpp
+add_executable(arp_script_interpreter_pipeline_full_smoke
+    tests/smoke/script_interpreter_pipeline_full_smoke.cpp
 )
-target_include_directories(arp_scriptvm_interpreter_pipeline_full_smoke PRIVATE . src)
-target_link_libraries(arp_scriptvm_interpreter_pipeline_full_smoke PRIVATE arp_scriptvm_runtime arp_scriptvm_ir arp_scriptvm_frontend arp_scriptvm_interpreter arp_scriptvm_aot_tooling)
+target_include_directories(arp_script_interpreter_pipeline_full_smoke PRIVATE . src)
+target_link_libraries(arp_script_interpreter_pipeline_full_smoke PRIVATE arp_script_runtime arp_script_ir arp_script_frontend arp_script_interpreter arp_script_aot_tooling)
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
-    target_compile_definitions(arp_scriptvm_interpreter_pipeline_full_smoke PRIVATE ARP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+    target_compile_definitions(arp_script_interpreter_pipeline_full_smoke PRIVATE ARP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 endif()
 
-add_executable(arp_scriptvm_typed_ir_tests
-    tests/unit/scriptvm_typed_ir_tests.cpp
+add_executable(arp_script_typed_ir_tests
+    tests/unit/script_typed_ir_tests.cpp
 )
-target_include_directories(arp_scriptvm_typed_ir_tests PRIVATE . src)
-target_link_libraries(arp_scriptvm_typed_ir_tests PRIVATE arp_scriptvm_runtime arp_scriptvm_ir arp_scriptvm_frontend arp_scriptvm_interpreter arp_scriptvm_aot_tooling)
+target_include_directories(arp_script_typed_ir_tests PRIVATE . src)
+target_link_libraries(arp_script_typed_ir_tests PRIVATE arp_script_runtime arp_script_ir arp_script_frontend arp_script_interpreter arp_script_aot_tooling)
 if(CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
-    target_link_options(arp_scriptvm_typed_ir_tests PRIVATE
+    target_link_options(arp_script_typed_ir_tests PRIVATE
         "-sALLOW_MEMORY_GROWTH=0" "-sINITIAL_MEMORY=536870912")
 endif()
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
-    target_compile_definitions(arp_scriptvm_typed_ir_tests PRIVATE ARP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+    target_compile_definitions(arp_script_typed_ir_tests PRIVATE ARP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 endif()
 
-add_executable(arp_scriptvm_semantic_runtime_tests
-    tests/unit/scriptvm_semantic_runtime_tests.cpp
+add_executable(arp_script_semantic_runtime_tests
+    tests/unit/script_semantic_runtime_tests.cpp
 )
-add_executable(arp_scriptvm_bytecode_lowering_tests
-    tests/unit/scriptvm_bytecode_lowering_tests.cpp
+add_executable(arp_script_bytecode_lowering_tests
+    tests/unit/script_bytecode_lowering_tests.cpp
 )
-target_include_directories(arp_scriptvm_bytecode_lowering_tests PRIVATE . src)
-target_link_libraries(arp_scriptvm_bytecode_lowering_tests PRIVATE
-    arp_scriptvm_runtime arp_scriptvm_ir arp_scriptvm_frontend arp_scriptvm_interpreter
-    arp_scriptvm_aot_tooling)
+target_include_directories(arp_script_bytecode_lowering_tests PRIVATE . src)
+target_link_libraries(arp_script_bytecode_lowering_tests PRIVATE
+    arp_script_runtime arp_script_ir arp_script_frontend arp_script_interpreter
+    arp_script_aot_tooling)
 
-add_executable(arp_scriptvm_interpreter_pipeline_smoke
-    tests/smoke/scriptvm_interpreter_pipeline_smoke.cpp
+add_executable(arp_script_interpreter_pipeline_smoke
+    tests/smoke/script_interpreter_pipeline_smoke.cpp
 )
-target_include_directories(arp_scriptvm_interpreter_pipeline_smoke PRIVATE . src)
-target_link_libraries(arp_scriptvm_interpreter_pipeline_smoke PRIVATE
-    arp_scriptvm_runtime arp_scriptvm_ir arp_scriptvm_frontend arp_scriptvm_interpreter
-    arp_scriptvm_aot_tooling)
-target_include_directories(arp_scriptvm_semantic_runtime_tests PRIVATE . src)
-target_link_libraries(arp_scriptvm_semantic_runtime_tests PRIVATE arp_scriptvm_runtime arp_scriptvm_ir arp_scriptvm_frontend arp_scriptvm_interpreter arp_scriptvm_aot_tooling)
+target_include_directories(arp_script_interpreter_pipeline_smoke PRIVATE . src)
+target_link_libraries(arp_script_interpreter_pipeline_smoke PRIVATE
+    arp_script_runtime arp_script_ir arp_script_frontend arp_script_interpreter
+    arp_script_aot_tooling)
+target_include_directories(arp_script_semantic_runtime_tests PRIVATE . src)
+target_link_libraries(arp_script_semantic_runtime_tests PRIVATE arp_script_runtime arp_script_ir arp_script_frontend arp_script_interpreter arp_script_aot_tooling)
 if(CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
-    target_link_options(arp_scriptvm_semantic_runtime_tests PRIVATE
+    target_link_options(arp_script_semantic_runtime_tests PRIVATE
         "-sALLOW_MEMORY_GROWTH=0" "-sINITIAL_MEMORY=536870912")
 endif()
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
-    target_compile_definitions(arp_scriptvm_semantic_runtime_tests PRIVATE ARP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+    target_compile_definitions(arp_script_semantic_runtime_tests PRIVATE ARP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 endif()
 
 include(cmake/GuiReuseValidation.cmake)
@@ -7103,15 +6100,15 @@ if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
     if(APPLE)
         target_link_libraries(arp_ui_text_rendering_contract_tests PRIVATE
             arp_gui arp_ui_runtime arp_resource arp_gui arp_ui_runtime arp_resource
-            arp_scriptvm_editor_runtime)
+            arp_script_editor_runtime)
     else()
         target_link_libraries(arp_ui_text_rendering_contract_tests PRIVATE
-            "$<LINK_GROUP:RESCAN,arp_gui,arp_ui_runtime,arp_resource>"
-            arp_scriptvm_editor_runtime)
+            "$<LINK_GROUP:RESCAN,arp_gui,arp_ui_runtime,arp_resource,arp_ui_render_resources,arp_sprite_resources>"
+            arp_script_editor_runtime)
     endif()
 else()
     target_link_libraries(arp_ui_text_rendering_contract_tests PRIVATE
-        arp_gui arp_scriptvm_editor_runtime)
+        arp_gui arp_script_editor_runtime)
 endif()
 
 add_executable(arp_ddgi_recording_tests tests/integration/ddgi_recording_tests.cpp)
@@ -7120,21 +6117,25 @@ target_include_directories(arp_ddgi_recording_tests PRIVATE . src "${CMAKE_BINAR
 # direction rhi_semantics->rhi), but null_backend inside the rhi archive
 # references semantics symbols; GNU ld needs semantics after rhi.
 target_link_libraries(arp_ddgi_recording_tests PRIVATE arp_renderer arp_rhi arp_rhi_semantics)
+target_link_libraries(arp_ddgi_recording_tests PRIVATE arp_rhi_null)
 target_compile_definitions(arp_ddgi_recording_tests PRIVATE ARP_SHADER_DIR="${CMAKE_BINARY_DIR}/shaders")
 arp_add_mingw_static_runtime(arp_ddgi_recording_tests)
 add_executable(arp_ddgi_bvh_ownership_tests tests/integration/ddgi_bvh_ownership_tests.cpp)
 target_include_directories(arp_ddgi_bvh_ownership_tests PRIVATE . src "${CMAKE_BINARY_DIR}/shaders")
 target_link_libraries(arp_ddgi_bvh_ownership_tests PRIVATE arp_renderer arp_rhi arp_rhi_semantics)
+target_link_libraries(arp_ddgi_bvh_ownership_tests PRIVATE arp_rhi_null)
 target_compile_definitions(arp_ddgi_bvh_ownership_tests PRIVATE ARP_SHADER_DIR="${CMAKE_BINARY_DIR}/shaders")
 arp_add_mingw_static_runtime(arp_ddgi_bvh_ownership_tests)
 add_executable(arp_ddgi_uniform_ownership_tests tests/integration/ddgi_uniform_ownership_tests.cpp)
 target_include_directories(arp_ddgi_uniform_ownership_tests PRIVATE . src "${CMAKE_BINARY_DIR}/shaders")
 target_link_libraries(arp_ddgi_uniform_ownership_tests PRIVATE arp_renderer arp_rhi arp_rhi_semantics)
+target_link_libraries(arp_ddgi_uniform_ownership_tests PRIVATE arp_rhi_null)
 target_compile_definitions(arp_ddgi_uniform_ownership_tests PRIVATE ARP_SHADER_DIR="${CMAKE_BINARY_DIR}/shaders")
 arp_add_mingw_static_runtime(arp_ddgi_uniform_ownership_tests)
 add_executable(arp_ddgi_descriptor_recovery_tests tests/integration/ddgi_descriptor_recovery_tests.cpp)
 target_include_directories(arp_ddgi_descriptor_recovery_tests PRIVATE . src "${CMAKE_BINARY_DIR}/shaders")
 target_link_libraries(arp_ddgi_descriptor_recovery_tests PRIVATE arp_renderer arp_rhi arp_rhi_semantics)
+target_link_libraries(arp_ddgi_descriptor_recovery_tests PRIVATE arp_rhi_null)
 target_compile_definitions(arp_ddgi_descriptor_recovery_tests PRIVATE ARP_SHADER_DIR="${CMAKE_BINARY_DIR}/shaders")
 arp_add_mingw_static_runtime(arp_ddgi_descriptor_recovery_tests)
 foreach(_ddgi_contract IN ITEMS arp_ddgi_recording_tests arp_ddgi_bvh_ownership_tests arp_ddgi_uniform_ownership_tests arp_ddgi_descriptor_recovery_tests arp_renderer_data_model_tests)
@@ -7151,6 +6152,7 @@ add_executable(arp_ddgi_retry_tests
 target_include_directories(arp_ddgi_retry_tests PRIVATE . src tests "${CMAKE_BINARY_DIR}/shaders")
 target_compile_definitions(arp_ddgi_retry_tests PRIVATE ARP_SHADER_DIR="${CMAKE_BINARY_DIR}/shaders")
 target_link_libraries(arp_ddgi_retry_tests PRIVATE arp_renderer arp_rhi arp_rhi_semantics)
+target_link_libraries(arp_ddgi_retry_tests PRIVATE arp_rhi_null)
 if(MSVC)
     target_compile_options(arp_ddgi_retry_tests PRIVATE /UNDEBUG)
 else()
@@ -7166,6 +6168,7 @@ if(APPLE AND TARGET arp_rhi_metal)
     target_compile_definitions(arp_rhi_metal_ddgi_schedule_tests PRIVATE ARP_SHADER_DIR="${CMAKE_BINARY_DIR}/shaders")
     target_compile_options(arp_rhi_metal_ddgi_schedule_tests PRIVATE -UNDEBUG)
     target_link_libraries(arp_rhi_metal_ddgi_schedule_tests PRIVATE arp_renderer arp_rhi_metal)
+    target_link_libraries(arp_rhi_metal_ddgi_schedule_tests PRIVATE arp_rhi_null)
     add_test(NAME arp_rhi_metal_ddgi_schedule_tests COMMAND arp_rhi_metal_ddgi_schedule_tests)
 endif()
 
@@ -7285,7 +6288,6 @@ target_compile_definitions(arp_build_split_contract_tests PRIVATE
 
 add_executable(arp_render_system_contract_tests
     tests/contract/render_system_contract_tests.cpp
-    src/platform/common/platform_lifecycle_state.cpp
 )
 target_include_directories(arp_render_system_contract_tests PRIVATE . src)
 target_link_libraries(arp_render_system_contract_tests PRIVATE arp_platform arp_rhi_semantics)
@@ -7310,7 +6312,7 @@ if(APPLE)
     add_executable(arp_macos_metal_surface_smoke
         tests/smoke/macos_metal_surface_smoke.cpp)
     target_include_directories(arp_macos_metal_surface_smoke PRIVATE . src)
-    target_link_libraries(arp_macos_metal_surface_smoke PRIVATE arp_platform)
+    target_link_libraries(arp_macos_metal_surface_smoke PRIVATE arp_platform arp_rhi_metal)
     set_target_properties(arp_macos_metal_surface_smoke PROPERTIES
         MACOSX_BUNDLE TRUE
         MACOSX_BUNDLE_INFO_PLIST
@@ -7326,7 +6328,6 @@ if(IOS)
         src/platform/ios/app/main.mm
         src/platform/ios/app/ios_app_delegate.mm
         src/platform/ios/app/ios_metal_view.mm
-        src/platform/ios/ios_runtime_contract.cpp
     )
     target_include_directories(arp_ios_smoke_app PRIVATE src)
     target_link_libraries(arp_ios_smoke_app PRIVATE
@@ -7354,76 +6355,76 @@ if(IOS)
     )
 endif()
 
-add_executable(arp_scriptvm_inheritance_smoke
-    tests/smoke/scriptvm_inheritance_smoke.cpp
+add_executable(arp_script_inheritance_smoke
+    tests/smoke/script_inheritance_smoke.cpp
 )
-target_include_directories(arp_scriptvm_inheritance_smoke PRIVATE . src)
-target_link_libraries(arp_scriptvm_inheritance_smoke PRIVATE arp_scriptvm_runtime arp_scriptvm_ir arp_scriptvm_frontend arp_scriptvm_interpreter arp_scriptvm_aot_tooling)
+target_include_directories(arp_script_inheritance_smoke PRIVATE . src)
+target_link_libraries(arp_script_inheritance_smoke PRIVATE arp_script_runtime arp_script_ir arp_script_frontend arp_script_interpreter arp_script_aot_tooling)
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
-    target_compile_definitions(arp_scriptvm_inheritance_smoke PRIVATE ARP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+    target_compile_definitions(arp_script_inheritance_smoke PRIVATE ARP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 endif()
 
-add_executable(arp_scriptvm_e2e_contract_tests
-    tests/contract/scriptvm_e2e_contract_tests.cpp
+add_executable(arp_script_e2e_contract_tests
+    tests/contract/script_e2e_contract_tests.cpp
 )
-target_include_directories(arp_scriptvm_e2e_contract_tests PRIVATE . src)
-target_link_libraries(arp_scriptvm_e2e_contract_tests PRIVATE arp_scriptvm_runtime arp_scriptvm_ir arp_scriptvm_frontend arp_scriptvm_interpreter arp_scriptvm_aot_tooling)
+target_include_directories(arp_script_e2e_contract_tests PRIVATE . src)
+target_link_libraries(arp_script_e2e_contract_tests PRIVATE arp_script_runtime arp_script_ir arp_script_frontend arp_script_interpreter arp_script_aot_tooling)
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
-    target_compile_definitions(arp_scriptvm_e2e_contract_tests PRIVATE ARP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+    target_compile_definitions(arp_script_e2e_contract_tests PRIVATE ARP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 endif()
 
-add_executable(arp_scriptvm_e2e_smoke
-    tests/smoke/scriptvm_e2e_smoke.cpp
+add_executable(arp_script_e2e_smoke
+    tests/smoke/script_e2e_smoke.cpp
 )
-target_include_directories(arp_scriptvm_e2e_smoke PRIVATE . src)
-target_link_libraries(arp_scriptvm_e2e_smoke PRIVATE arp_scriptvm_runtime arp_scriptvm_ir arp_scriptvm_frontend arp_scriptvm_interpreter arp_scriptvm_aot_tooling)
+target_include_directories(arp_script_e2e_smoke PRIVATE . src)
+target_link_libraries(arp_script_e2e_smoke PRIVATE arp_script_runtime arp_script_ir arp_script_frontend arp_script_interpreter arp_script_aot_tooling)
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
-    target_compile_definitions(arp_scriptvm_e2e_smoke PRIVATE ARP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+    target_compile_definitions(arp_script_e2e_smoke PRIVATE ARP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 endif()
 
-add_executable(arp_scriptvm_fastpath_tests
-    tests/unit/scriptvm_fastpath_tests.cpp
+add_executable(arp_script_fastpath_tests
+    tests/unit/script_fastpath_tests.cpp
 )
-target_include_directories(arp_scriptvm_fastpath_tests PRIVATE . src)
-target_link_libraries(arp_scriptvm_fastpath_tests PRIVATE arp_scriptvm_runtime arp_scriptvm_ir arp_scriptvm_frontend arp_scriptvm_interpreter arp_scriptvm_aot_tooling)
+target_include_directories(arp_script_fastpath_tests PRIVATE . src)
+target_link_libraries(arp_script_fastpath_tests PRIVATE arp_script_runtime arp_script_ir arp_script_frontend arp_script_interpreter arp_script_aot_tooling)
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
-    target_compile_definitions(arp_scriptvm_fastpath_tests PRIVATE ARP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+    target_compile_definitions(arp_script_fastpath_tests PRIVATE ARP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 endif()
 
 # Experimental pooled-frame reference ownership has its own contract suite.
-add_executable(arp_scriptvm_private_reference_tests
-    tests/unit/scriptvm_private_reference_tests.cpp
+add_executable(arp_script_private_reference_tests
+    tests/unit/script_private_reference_tests.cpp
 )
-target_include_directories(arp_scriptvm_private_reference_tests PRIVATE . src)
-target_link_libraries(arp_scriptvm_private_reference_tests PRIVATE arp_scriptvm_runtime arp_scriptvm_ir arp_scriptvm_frontend arp_scriptvm_interpreter arp_scriptvm_aot_tooling)
+target_include_directories(arp_script_private_reference_tests PRIVATE . src)
+target_link_libraries(arp_script_private_reference_tests PRIVATE arp_script_runtime arp_script_ir arp_script_frontend arp_script_interpreter arp_script_aot_tooling)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    target_compile_options(arp_scriptvm_private_reference_tests PRIVATE -UNDEBUG)
+    target_compile_options(arp_script_private_reference_tests PRIVATE -UNDEBUG)
 endif()
 if(MINGW)
-    target_link_options(arp_scriptvm_private_reference_tests PRIVATE -static-libstdc++ -static-libgcc)
+    target_link_options(arp_script_private_reference_tests PRIVATE -static-libstdc++ -static-libgcc)
 endif()
 
-add_executable(arp_scriptvm_module_tests
-    tests/unit/scriptvm_module_tests.cpp
+add_executable(arp_script_module_tests
+    tests/unit/script_module_tests.cpp
 )
-target_include_directories(arp_scriptvm_module_tests PRIVATE . src)
-target_link_libraries(arp_scriptvm_module_tests PRIVATE arp_scriptvm_runtime arp_scriptvm_ir arp_scriptvm_frontend arp_scriptvm_interpreter arp_scriptvm_aot_tooling)
+target_include_directories(arp_script_module_tests PRIVATE . src)
+target_link_libraries(arp_script_module_tests PRIVATE arp_script_runtime arp_script_ir arp_script_frontend arp_script_interpreter arp_script_aot_tooling)
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
-    target_compile_definitions(arp_scriptvm_module_tests PRIVATE ARP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+    target_compile_definitions(arp_script_module_tests PRIVATE ARP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 endif()
 
-add_executable(arp_scriptvm_fib_benchmark
-    tests/bench/scriptvm_fib_benchmark.cpp
+add_executable(arp_script_fib_benchmark
+    tests/bench/script_fib_benchmark.cpp
 )
-target_include_directories(arp_scriptvm_fib_benchmark PRIVATE . src)
-target_link_libraries(arp_scriptvm_fib_benchmark PRIVATE arp_scriptvm_runtime arp_scriptvm_ir arp_scriptvm_frontend arp_scriptvm_interpreter arp_scriptvm_aot_tooling)
+target_include_directories(arp_script_fib_benchmark PRIVATE . src)
+target_link_libraries(arp_script_fib_benchmark PRIVATE arp_script_runtime arp_script_ir arp_script_frontend arp_script_interpreter arp_script_aot_tooling)
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
-    target_compile_definitions(arp_scriptvm_fib_benchmark PRIVATE ARP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+    target_compile_definitions(arp_script_fib_benchmark PRIVATE ARP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 endif()
-arp_add_mingw_static_runtime(arp_scriptvm_fib_benchmark)
+arp_add_mingw_static_runtime(arp_script_fib_benchmark)
 
-add_executable(arp_scriptvm_stress_benchmark
-    tests/bench/scriptvm_stress_benchmark.cpp
+add_executable(arp_script_stress_benchmark
+    tests/bench/script_stress_benchmark.cpp
 )
 
 # One source of truth for the interpreter and offline AOT compiler, also in Wasm.
@@ -7432,22 +6433,22 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/aot/stress.arp" ARP_STRESS_CORPUS_SOURCE)
 configure_file(tests/fixtures/aot/stress_source.h.in
     "${CMAKE_CURRENT_BINARY_DIR}/generated/script-bench/stress_corpus_source.h" @ONLY)
-target_include_directories(arp_scriptvm_stress_benchmark PRIVATE
+target_include_directories(arp_script_stress_benchmark PRIVATE
     "${CMAKE_CURRENT_BINARY_DIR}/generated/script-bench")
-target_include_directories(arp_scriptvm_stress_benchmark PRIVATE . src)
-target_link_libraries(arp_scriptvm_stress_benchmark PRIVATE arp_scriptvm_runtime arp_scriptvm_ir arp_scriptvm_frontend arp_scriptvm_interpreter arp_scriptvm_aot_tooling)
+target_include_directories(arp_script_stress_benchmark PRIVATE . src)
+target_link_libraries(arp_script_stress_benchmark PRIVATE arp_script_runtime arp_script_ir arp_script_frontend arp_script_interpreter arp_script_aot_tooling)
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
-    target_compile_definitions(arp_scriptvm_stress_benchmark PRIVATE ARP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+    target_compile_definitions(arp_script_stress_benchmark PRIVATE ARP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 endif()
-arp_add_mingw_static_runtime(arp_scriptvm_stress_benchmark)
+arp_add_mingw_static_runtime(arp_script_stress_benchmark)
 if(CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
-    target_link_options(arp_scriptvm_stress_benchmark PRIVATE
+    target_link_options(arp_script_stress_benchmark PRIVATE
         "-sALLOW_MEMORY_GROWTH=0"
         "-sINITIAL_MEMORY=536870912"
         "-sSTACK_SIZE=1048576")
 endif()
 arp_add_script_aot_package(
-    TARGET arp_scriptvm_stress_benchmark
+    TARGET arp_script_stress_benchmark
     MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/aot/stress.package.yaml"
     OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated/script-aot/stress"
     MODULES stress
@@ -7457,23 +6458,23 @@ if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
     # These tests load a C++ plugin through arp_engine.dll. Linking the test
     # executable to the same DLL keeps reflection, allocator, and plugin ABI
     # state in one process-wide engine instance.
-    add_executable(arp_scriptvm_cpp_plugin_tests
-        tests/unit/scriptvm_cpp_plugin_tests.cpp)
-    target_include_directories(arp_scriptvm_cpp_plugin_tests PRIVATE . src)
-    target_link_libraries(arp_scriptvm_cpp_plugin_tests PRIVATE arp_engine)
-    add_dependencies(arp_scriptvm_cpp_plugin_tests arp_engine arp_reflect_codegen)
-    target_compile_definitions(arp_scriptvm_cpp_plugin_tests PRIVATE
+    add_executable(arp_script_cpp_plugin_tests
+        tests/unit/script_cpp_plugin_tests.cpp)
+    target_include_directories(arp_script_cpp_plugin_tests PRIVATE . src)
+    target_link_libraries(arp_script_cpp_plugin_tests PRIVATE arp_engine)
+    add_dependencies(arp_script_cpp_plugin_tests arp_engine arp_reflect_codegen)
+    target_compile_definitions(arp_script_cpp_plugin_tests PRIVATE
         ARP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
         ARP_TEST_CXX_COMPILER="${CMAKE_CXX_COMPILER}"
         ARP_TEST_HOST_LIBRARY="$<TARGET_FILE:arp_engine>"
         ARP_TEST_REFLECTION_CODEGEN="$<TARGET_FILE:arp_reflect_codegen>"
         ARP_CPP_PLUGIN_DIFFERENTIAL_TEST=$<IF:$<BOOL:${ARP_SCRIPT_AOT_ONLY_RELEASE}>,0,1>)
-    add_executable(arp_scriptvm_cpp_plugin_smoke
-        tests/smoke/scriptvm_cpp_plugin_smoke.cpp)
-    target_include_directories(arp_scriptvm_cpp_plugin_smoke PRIVATE . src)
-    target_link_libraries(arp_scriptvm_cpp_plugin_smoke PRIVATE arp_engine)
-    add_dependencies(arp_scriptvm_cpp_plugin_smoke arp_engine arp_reflect_codegen)
-    target_compile_definitions(arp_scriptvm_cpp_plugin_smoke PRIVATE
+    add_executable(arp_script_cpp_plugin_smoke
+        tests/smoke/script_cpp_plugin_smoke.cpp)
+    target_include_directories(arp_script_cpp_plugin_smoke PRIVATE . src)
+    target_link_libraries(arp_script_cpp_plugin_smoke PRIVATE arp_engine)
+    add_dependencies(arp_script_cpp_plugin_smoke arp_engine arp_reflect_codegen)
+    target_compile_definitions(arp_script_cpp_plugin_smoke PRIVATE
         ARP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
         ARP_TEST_CXX_COMPILER="${CMAKE_CXX_COMPILER}"
         ARP_TEST_HOST_LIBRARY="$<TARGET_FILE:arp_engine>"
@@ -7496,21 +6497,21 @@ if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
     add_executable(arp_core_process_runner_tests
         tests/unit/core_process_runner_tests.cpp)
     target_include_directories(arp_core_process_runner_tests PRIVATE . src)
-    target_link_libraries(arp_core_process_runner_tests PRIVATE arp_core arp_scriptvm_plugin_build)
+    target_link_libraries(arp_core_process_runner_tests PRIVATE arp_core arp_script_plugin_build)
     target_compile_definitions(arp_core_process_runner_tests PRIVATE
         ARP_TEST_CXX_COMPILER="${CMAKE_CXX_COMPILER}")
 endif()
 
 if(ARP_SCRIPT_AOT_ONLY_RELEASE)
     set(ARP_SCRIPT_RUNTIME_TARGETS
-        arp_scriptvm_host_plugin_runtime
-        arp_scriptvm_semantic_runtime_core_aot)
+        arp_script_host_plugin_runtime
+        arp_script_semantic_runtime_core_aot)
 else()
     set(ARP_SCRIPT_RUNTIME_TARGETS
-        arp_scriptvm_runtime
-        arp_scriptvm_ir arp_scriptvm_frontend
-        arp_scriptvm_interpreter
-        arp_scriptvm_aot_tooling)
+        arp_script_runtime
+        arp_script_ir arp_script_frontend
+        arp_script_interpreter
+        arp_script_aot_tooling)
 endif()
 
 add_executable(arp_main_scene_registry_tests
@@ -7523,18 +6524,18 @@ if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
 endif()
 
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
-    add_executable(arp_scriptvm_editor_hot_update_hidden_smoke
-        tests/smoke/scriptvm_editor_hot_update_hidden_smoke.cpp)
-    target_include_directories(arp_scriptvm_editor_hot_update_hidden_smoke PRIVATE
+    add_executable(arp_script_editor_hot_update_hidden_smoke
+        tests/smoke/script_editor_hot_update_hidden_smoke.cpp)
+    target_include_directories(arp_script_editor_hot_update_hidden_smoke PRIVATE
         . src)
-    target_link_libraries(arp_scriptvm_editor_hot_update_hidden_smoke PRIVATE
-        arp_scriptvm_editor_runtime)
+    target_link_libraries(arp_script_editor_hot_update_hidden_smoke PRIVATE
+        arp_script_editor_runtime)
     if(CMAKE_NM)
-        add_custom_command(TARGET arp_scriptvm_editor_hot_update_hidden_smoke POST_BUILD
+        add_custom_command(TARGET arp_script_editor_hot_update_hidden_smoke POST_BUILD
             COMMAND "${CMAKE_COMMAND}"
                 -DNM_EXECUTABLE=${CMAKE_NM}
-                -DARTIFACT=$<TARGET_FILE:arp_scriptvm_editor_hot_update_hidden_smoke>
-                -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/VerifyScriptVmTargetBoundary.cmake"
+                -DARTIFACT=$<TARGET_FILE:arp_script_editor_hot_update_hidden_smoke>
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/VerifyScriptTargetBoundary.cmake"
             VERBATIM)
     endif()
 endif()
@@ -7556,9 +6557,13 @@ set(ARP_ENGINE_MODULE_TARGETS
     arp_3d
     arp_2d
     arp_input
+    arp_audio_runtime
     arp_audio
+    arp_sprite_resources
     arp_ui_font
+    arp_ui_render_resources
     arp_ui_runtime
+    arp_ui_presentation_resources
     arp_gui
     arp_render_graph_rhi_plan
     arp_render_graph
@@ -7573,9 +6578,6 @@ set(ARP_ENGINE_MODULE_TARGETS
 )
 if(NOT APPLE AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
     list(APPEND ARP_ENGINE_MODULE_TARGETS arp_rhi_vulkan)
-endif()
-if(ARP_ENABLE_PCG)
-    list(APPEND ARP_ENGINE_MODULE_TARGETS arp_pcg)
 endif()
 foreach(moduleTarget IN LISTS ARP_ENGINE_MODULE_TARGETS)
     target_compile_definitions(${moduleTarget}
@@ -7600,7 +6602,7 @@ if(CMAKE_NM)
         COMMAND "${CMAKE_COMMAND}"
             -DNM_EXECUTABLE=${CMAKE_NM}
             -DARTIFACT=$<TARGET_FILE:arp_engine>
-            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/VerifyScriptVmTargetBoundary.cmake"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/VerifyScriptTargetBoundary.cmake"
         VERBATIM)
 endif()
 if(ARP_SCRIPT_AOT_ONLY_RELEASE AND CMAKE_NM)
@@ -7630,9 +6632,33 @@ endif()
 
 if(TARGET arp_rhi_vulkan)
     if(ARP_HAS_VULKAN_HEADERS AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
-        target_link_libraries(arp_rhi_vulkan PUBLIC
-            arp_vulkan_headers
-            "${ARP_VULKAN_SDK}/Lib/vulkan-1.lib")
+        set(_arp_volk_dispatch "${CMAKE_CURRENT_BINARY_DIR}/generated/volk/vulkan_dispatch_entries.inc")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+            "${CMAKE_CURRENT_SOURCE_DIR}/3rd/volk/volk.h"
+            "${CMAKE_CURRENT_SOURCE_DIR}/scripts/generate_volk_dispatch.py")
+        execute_process(COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/scripts/generate_volk_dispatch.py"
+            "${CMAKE_CURRENT_SOURCE_DIR}/3rd/volk/volk.h" "${_arp_volk_dispatch}"
+            COMMAND_ERROR_IS_FATAL ANY)
+        target_include_directories(arp_rhi_vulkan PUBLIC 3rd/volk
+            PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated/volk")
+        target_compile_definitions(arp_rhi_vulkan PUBLIC VK_NO_PROTOTYPES)
+        if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+            set_source_files_properties(src/rhi/backends/vulkan/vulkan_runtime.cpp
+                PROPERTIES COMPILE_OPTIONS -fvisibility=hidden)
+        endif()
+        target_link_libraries(arp_rhi_vulkan PUBLIC arp_vulkan_headers PRIVATE ${CMAKE_DL_LIBS})
+        add_executable(arp_vulkan_volk_dispatch_tests tests/contract/vulkan_volk_dispatch_tests.cpp)
+        target_link_libraries(arp_vulkan_volk_dispatch_tests PRIVATE arp_rhi_vulkan)
+        if(MINGW)
+            target_link_options(arp_vulkan_volk_dispatch_tests PRIVATE -static-libstdc++ -static-libgcc)
+        endif()
+        if(MSVC)
+            target_compile_options(arp_vulkan_volk_dispatch_tests PRIVATE /UNDEBUG)
+        else()
+            target_compile_options(arp_vulkan_volk_dispatch_tests PRIVATE -UNDEBUG)
+        endif()
+        add_test(NAME arp_vulkan_volk_dispatch_tests COMMAND arp_vulkan_volk_dispatch_tests)
     else()
         target_compile_definitions(arp_rhi_vulkan PUBLIC ARP_NO_VULKAN_HEADERS=1)
     endif()
@@ -7901,6 +6927,8 @@ if(SLANGC_EXECUTABLE)
             "${CMAKE_CURRENT_SOURCE_DIR}/shaders/wocc/fxaa.slang"
             "${CMAKE_CURRENT_SOURCE_DIR}/shaders/gui/overlay.slang"
             "${CMAKE_CURRENT_SOURCE_DIR}/shaders/wocc/particles.slang"
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/renderer/trail_beam.slang"
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/renderer/mesh_particle.slang"
             "${CMAKE_CURRENT_SOURCE_DIR}/shaders/wocc/pbr_scene.slang"
             "${CMAKE_CURRENT_SOURCE_DIR}/shaders/renderer/scene_pbr.slang"
             "${CMAKE_CURRENT_SOURCE_DIR}/shaders/renderer/pbr_brdf.slang"
@@ -8060,6 +7088,7 @@ if(SLANGC_EXECUTABLE)
         "${CMAKE_BINARY_DIR}/shaders/webgpu_compute_smoke.reflection.yaml"
     )
 
+    add_dependencies(arp_renderer_rhi_production_frame_tests arp_compile_shaders)
     add_dependencies(arp_ddgi_recording_tests arp_compile_shaders)
     add_dependencies(arp_ddgi_bvh_ownership_tests arp_compile_shaders)
     add_dependencies(arp_ddgi_uniform_ownership_tests arp_compile_shaders)
@@ -8095,6 +7124,9 @@ if(SLANGC_EXECUTABLE)
     if(TARGET arp_forward_plus_tests)
         add_dependencies(arp_forward_plus_tests arp_compile_shaders)
     endif()
+    if(TARGET arp_depth_pyramid_contract_tests)
+        add_dependencies(arp_depth_pyramid_contract_tests arp_compile_shaders)
+    endif()
     if(TARGET arp_rhi_vulkan_device_contract_tests)
         add_dependencies(arp_rhi_vulkan_device_contract_tests arp_compile_shaders)
     endif()
@@ -8103,6 +7135,9 @@ if(SLANGC_EXECUTABLE)
     endif()
     if(TARGET arp_shader)
         add_dependencies(arp_shader arp_compile_shaders)
+    endif()
+    if(TARGET arp_rhi_particle_textured_hidden_smoke)
+        add_dependencies(arp_rhi_particle_textured_hidden_smoke arp_compile_shaders)
     endif()
 endif()  # SLANGC_EXECUTABLE
 
@@ -8117,6 +7152,21 @@ if(TARGET arp_ios_smoke_app AND TARGET arp_compile_shaders)
 elseif(TARGET arp_ios_smoke_app)
     message(FATAL_ERROR "arp_ios_smoke_app requires an explicit SLANGC_EXECUTABLE")
 endif()
+
+# These suites use assert for both contract checks and fixture operations.
+# Release must execute the same assertions as Debug.
+foreach(arp_staging_contract_target IN ITEMS
+    arp_rhi_vulkan_staging_upload_pool_tests
+    arp_rhi_metal_staging_upload_pool_tests
+    arp_rhi_webgpu_staging_upload_pool_tests)
+    if(TARGET ${arp_staging_contract_target})
+        if(MSVC)
+            target_compile_options(${arp_staging_contract_target} PRIVATE /UNDEBUG)
+        else()
+            target_compile_options(${arp_staging_contract_target} PRIVATE -UNDEBUG)
+        endif()
+    endif()
+endforeach()
 
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
     enable_testing()
@@ -8160,11 +7210,11 @@ if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
     add_test(NAME arp_scene_reparent_safety_tests COMMAND arp_scene_reparent_safety_tests)
     add_test(NAME arp_scene_reparent_safety_smoke COMMAND arp_scene_reparent_safety_tests --smoke)
     add_test(NAME arp_ibl_bake_contract_tests COMMAND arp_ibl_bake_contract_tests)
-    add_test(NAME arp_scriptvm_domain_plugin_tests COMMAND arp_scriptvm_domain_plugin_tests)
-    add_test(NAME arp_scriptvm_resource_network_plugin_parity_tests
-        COMMAND arp_scriptvm_resource_network_plugin_parity_tests)
-    add_test(NAME arp_scriptvm_five_domain_plugin_gate_tests
-        COMMAND arp_scriptvm_five_domain_plugin_gate_tests)
+    add_test(NAME arp_script_domain_plugin_tests COMMAND arp_script_domain_plugin_tests)
+    add_test(NAME arp_script_resource_network_plugin_parity_tests
+        COMMAND arp_script_resource_network_plugin_parity_tests)
+    add_test(NAME arp_script_five_domain_plugin_gate_tests
+        COMMAND arp_script_five_domain_plugin_gate_tests)
     add_test(NAME arp_bvh_serialize_tests COMMAND arp_bvh_serialize_tests)
     add_test(NAME arp_ddgi_chebyshev_tests COMMAND arp_ddgi_chebyshev_tests)
     add_test(NAME arp_ddgi_runtime_tests COMMAND arp_ddgi_runtime_tests)
@@ -8184,9 +7234,15 @@ if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
     add_test(NAME arp_ik_solver_tests COMMAND arp_ik_solver_tests)
     add_test(NAME arp_particle_system_tests COMMAND arp_particle_system_tests)
     add_test(NAME arp_particle_system_hidden_smoke_tests COMMAND arp_particle_system_hidden_smoke_tests)
+    add_test(NAME arp_rhi_particle_textured_hidden_smoke COMMAND arp_rhi_particle_textured_hidden_smoke)
+    if(TARGET arp_rhi_vulkan)
+        add_test(NAME arp_rhi_particle_vulkan_retention_smoke
+            COMMAND arp_rhi_particle_textured_hidden_smoke --vulkan)
+        set_tests_properties(arp_rhi_particle_vulkan_retention_smoke PROPERTIES
+            SKIP_RETURN_CODE 77 TIMEOUT 60 LABELS "rhi;particles;vulkan;native-retention")
+    endif()
     add_test(NAME arp_physics_jolt_backend_tests COMMAND arp_physics_jolt_backend_tests)
     add_test(NAME arp_physics_l2_contract_tests COMMAND arp_physics_l2_contract_tests)
-    add_test(NAME arp_poisson_scatter_tests COMMAND arp_poisson_scatter_tests)
     add_test(NAME arp_render_graph_topology_dump_tests COMMAND arp_render_graph_topology_dump_tests)
     add_test(NAME arp_render_graph_tests COMMAND arp_render_graph_tests)
     add_test(NAME arp_render_graph_transient_aliasing_tests COMMAND arp_render_graph_transient_aliasing_tests)
@@ -8256,6 +7312,9 @@ if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
         set_tests_properties(arp_rhi_vulkan_device_contract_tests PROPERTIES LABELS "host-contract;vulkan")
     endif()
     add_test(NAME arp_rhi_webgpu_device_contract_tests COMMAND arp_rhi_webgpu_device_contract_tests)
+    add_test(NAME arp_rhi_webgpu_bindless_extension_removal_tests
+        COMMAND arp_rhi_webgpu_device_contract_tests --bindless-removal-only)
+    set_tests_properties(arp_rhi_webgpu_bindless_extension_removal_tests PROPERTIES LABELS "host-contract;webgpu")
     set_tests_properties(arp_rhi_webgpu_device_contract_tests PROPERTIES LABELS "host-contract;webgpu")
     add_test(NAME arp_rhi_l1_webgpu_runtime_capability_bridge_tests COMMAND arp_rhi_l1_webgpu_runtime_capability_bridge_tests)
     add_test(NAME arp_rhi_webgpu_input_attachment_contract_tests COMMAND arp_rhi_webgpu_input_attachment_contract_tests)
@@ -8267,15 +7326,15 @@ if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
     if(TARGET arp_rhi_metal_staging_upload_pool_tests)
         add_test(NAME arp_rhi_metal_staging_upload_pool_tests COMMAND arp_rhi_metal_staging_upload_pool_tests)
     endif()
-    add_test(NAME arp_scriptvm_interpreter_pipeline_tests COMMAND arp_scriptvm_interpreter_pipeline_tests)
-    add_test(NAME arp_scriptvm_e2e_contract_tests COMMAND arp_scriptvm_e2e_contract_tests)
-    add_test(NAME arp_scriptvm_fastpath_tests COMMAND arp_scriptvm_fastpath_tests)
-    add_test(NAME arp_scriptvm_private_reference_tests COMMAND arp_scriptvm_private_reference_tests)
-    add_test(NAME arp_scriptvm_lexer_tests COMMAND arp_scriptvm_lexer_tests)
-    add_test(NAME arp_scriptvm_module_tests COMMAND arp_scriptvm_module_tests)
-    add_test(NAME arp_scriptvm_parser_tests COMMAND arp_scriptvm_parser_tests)
-    add_test(NAME arp_scriptvm_sema_tests COMMAND arp_scriptvm_sema_tests)
-    add_test(NAME arp_scriptvm_vm_tests COMMAND arp_scriptvm_vm_tests)
+    add_test(NAME arp_script_interpreter_pipeline_tests COMMAND arp_script_interpreter_pipeline_tests)
+    add_test(NAME arp_script_e2e_contract_tests COMMAND arp_script_e2e_contract_tests)
+    add_test(NAME arp_script_fastpath_tests COMMAND arp_script_fastpath_tests)
+    add_test(NAME arp_script_private_reference_tests COMMAND arp_script_private_reference_tests)
+    add_test(NAME arp_script_lexer_tests COMMAND arp_script_lexer_tests)
+    add_test(NAME arp_script_module_tests COMMAND arp_script_module_tests)
+    add_test(NAME arp_script_parser_tests COMMAND arp_script_parser_tests)
+    add_test(NAME arp_script_sema_tests COMMAND arp_script_sema_tests)
+    add_test(NAME arp_script_vm_tests COMMAND arp_script_vm_tests)
     add_test(NAME arp_scene_script_behavior_tests COMMAND arp_scene_script_behavior_tests)
     add_test(NAME arp_main_scene_registry_tests COMMAND arp_main_scene_registry_tests)
     add_test(NAME arp_reflection_native_object_tests COMMAND arp_reflection_native_object_tests)
@@ -8322,67 +7381,67 @@ if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
         COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/tooling/direct_object_boundary_contract.py"
             "${CMAKE_CURRENT_SOURCE_DIR}")
-    add_test(NAME arp_scriptvm_typed_ir_tests COMMAND arp_scriptvm_typed_ir_tests)
-    add_test(NAME arp_scriptvm_bytecode_lowering_tests
-        COMMAND arp_scriptvm_bytecode_lowering_tests)
-    add_test(NAME arp_scriptvm_interpreter_pipeline_smoke
-        COMMAND arp_scriptvm_interpreter_pipeline_smoke)
-    add_test(NAME arp_scriptvm_semantic_runtime_tests COMMAND arp_scriptvm_semantic_runtime_tests)
-    add_test(NAME arp_scriptvm_stress_differential
+    add_test(NAME arp_script_typed_ir_tests COMMAND arp_script_typed_ir_tests)
+    add_test(NAME arp_script_bytecode_lowering_tests
+        COMMAND arp_script_bytecode_lowering_tests)
+    add_test(NAME arp_script_interpreter_pipeline_smoke
+        COMMAND arp_script_interpreter_pipeline_smoke)
+    add_test(NAME arp_script_semantic_runtime_tests COMMAND arp_script_semantic_runtime_tests)
+    add_test(NAME arp_script_stress_differential
         COMMAND "${Python3_EXECUTABLE}"
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench/scriptvm_stress_benchmark.py"
-            "$<TARGET_FILE:arp_scriptvm_stress_benchmark>" --quick)
-    add_test(NAME arp_scriptvm_benchmark_contract_tests
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench/script_stress_benchmark.py"
+            "$<TARGET_FILE:arp_script_stress_benchmark>" --quick)
+    add_test(NAME arp_script_benchmark_contract_tests
         COMMAND "${Python3_EXECUTABLE}"
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/tooling/scriptvm_benchmark_contract_tests.py")
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/tooling/script_benchmark_contract_tests.py")
     if(WIN32)
-        add_test(NAME arp_scriptvm_benchmark_frontend_tests
+        add_test(NAME arp_script_benchmark_frontend_tests
             COMMAND "${Python3_EXECUTABLE}"
-                "${CMAKE_CURRENT_SOURCE_DIR}/tests/tooling/scriptvm_benchmark_frontend_tests.py"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/tooling/script_benchmark_frontend_tests.py"
                 "$<TARGET_FILE:arp_script_aotc>"
-                --output "${CMAKE_CURRENT_BINARY_DIR}/tests/scriptvm-benchmark-frontend.yaml")
-        add_test(NAME arp_scriptvm_python_benchmark_smoke
+                --output "${CMAKE_CURRENT_BINARY_DIR}/tests/script-benchmark-frontend.yaml")
+        add_test(NAME arp_script_python_benchmark_smoke
             COMMAND "${Python3_EXECUTABLE}"
-                "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench/scriptvm_benchmark_suite.py"
-                "$<TARGET_FILE:arp_scriptvm_stress_benchmark>"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench/script_benchmark_suite.py"
+                "$<TARGET_FILE:arp_script_stress_benchmark>"
                 --sizes small --repeat 1 --target-ms 1
-                --output "${CMAKE_CURRENT_BINARY_DIR}/tests/scriptvm-python-benchmark-smoke")
-        set_tests_properties(arp_scriptvm_python_benchmark_smoke PROPERTIES
+                --output "${CMAKE_CURRENT_BINARY_DIR}/tests/script-python-benchmark-smoke")
+        set_tests_properties(arp_script_python_benchmark_smoke PROPERTIES
             CONFIGURATIONS Release TIMEOUT 120)
     endif()
-    add_test(NAME arp_scriptvm_aot_v5_endurance_smoke
+    add_test(NAME arp_script_aot_v5_endurance_smoke
         COMMAND "${Python3_EXECUTABLE}"
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench/scriptvm_aot_v5_endurance.py"
-            "$<TARGET_FILE:arp_scriptvm_aot_v5_randomized_differential_tests>"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench/script_aot_v5_endurance.py"
+            "$<TARGET_FILE:arp_script_aot_v5_randomized_differential_tests>"
             --duration-seconds 1 --seed 0xA075EED)
-    add_custom_target(arp_scriptvm_aot_v5_nightly_endurance
+    add_custom_target(arp_script_aot_v5_nightly_endurance
         COMMAND "${Python3_EXECUTABLE}"
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench/scriptvm_aot_v5_endurance.py"
-            "$<TARGET_FILE:arp_scriptvm_aot_v5_randomized_differential_tests>"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench/script_aot_v5_endurance.py"
+            "$<TARGET_FILE:arp_script_aot_v5_randomized_differential_tests>"
             --duration-seconds 3600 --seed 0xA075EED
-        DEPENDS arp_scriptvm_aot_v5_randomized_differential_tests
+        DEPENDS arp_script_aot_v5_randomized_differential_tests
         USES_TERMINAL)
-    add_custom_target(arp_scriptvm_aot_v5_release_candidate_endurance
+    add_custom_target(arp_script_aot_v5_release_candidate_endurance
         COMMAND "${Python3_EXECUTABLE}"
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench/scriptvm_aot_v5_endurance.py"
-            "$<TARGET_FILE:arp_scriptvm_aot_v5_randomized_differential_tests>"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench/script_aot_v5_endurance.py"
+            "$<TARGET_FILE:arp_script_aot_v5_randomized_differential_tests>"
             --duration-seconds 28800 --seed 0xA075EED
-        DEPENDS arp_scriptvm_aot_v5_randomized_differential_tests
+        DEPENDS arp_script_aot_v5_randomized_differential_tests
         USES_TERMINAL)
     if(CMAKE_BUILD_TYPE MATCHES "^[Rr]elease$")
-        add_test(NAME arp_scriptvm_stress_release_performance_corpus
+        add_test(NAME arp_script_stress_release_performance_corpus
             COMMAND "${Python3_EXECUTABLE}"
-                "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench/scriptvm_stress_benchmark.py"
-                "$<TARGET_FILE:arp_scriptvm_stress_benchmark>"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench/script_stress_benchmark.py"
+                "$<TARGET_FILE:arp_script_stress_benchmark>"
                 --scale 1 --repeat 3 --gate)
     elseif(CMAKE_BUILD_TYPE MATCHES "^[Dd]ebug$")
     else()
     endif()
-    if(TARGET arp_scriptvm_cpp_plugin_tests)
-        add_test(NAME arp_scriptvm_cpp_plugin_tests COMMAND arp_scriptvm_cpp_plugin_tests)
+    if(TARGET arp_script_cpp_plugin_tests)
+        add_test(NAME arp_script_cpp_plugin_tests COMMAND arp_script_cpp_plugin_tests)
     endif()
-    if(TARGET arp_scriptvm_cpp_plugin_smoke)
-        add_test(NAME arp_scriptvm_cpp_plugin_smoke COMMAND arp_scriptvm_cpp_plugin_smoke)
+    if(TARGET arp_script_cpp_plugin_smoke)
+        add_test(NAME arp_script_cpp_plugin_smoke COMMAND arp_script_cpp_plugin_smoke)
     endif()
     add_test(NAME arp_script_plugin_codegen_contract
         COMMAND "${Python3_EXECUTABLE}"
@@ -8411,7 +7470,6 @@ if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
     add_test(NAME arp_jitter_tests COMMAND arp_jitter_tests)
     add_test(NAME arp_taa_renderer_tests COMMAND arp_taa_renderer_tests)
     add_test(NAME arp_spsc_frame_double_buffer_contract_tests COMMAND arp_spsc_frame_double_buffer_contract_tests)
-    add_test(NAME arp_terrain_heightfield_tests COMMAND arp_terrain_heightfield_tests)
     add_test(NAME arp_terrain_streamer_stitch_tests COMMAND arp_terrain_streamer_stitch_tests)
     add_test(NAME arp_terrain_asset_resource_contract_tests COMMAND arp_terrain_asset_resource_contract_tests)
     add_test(NAME arp_prefab_asset_resource_contract_tests COMMAND arp_prefab_asset_resource_contract_tests)
@@ -8433,12 +7491,12 @@ else()
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/tooling/script_plugin_codegen_contract_tests.py"
                 "${CMAKE_CURRENT_SOURCE_DIR}"
                 "${CMAKE_BINARY_DIR}")
-        add_test(NAME arp_scriptvm_typed_ir_tests_wasm
-            COMMAND "${ARP_NODE_EXECUTABLE}" "$<TARGET_FILE:arp_scriptvm_typed_ir_tests>")
-        add_test(NAME arp_scriptvm_semantic_runtime_tests_wasm
-            COMMAND "${ARP_NODE_EXECUTABLE}" "$<TARGET_FILE:arp_scriptvm_semantic_runtime_tests>")
+        add_test(NAME arp_script_typed_ir_tests_wasm
+            COMMAND "${ARP_NODE_EXECUTABLE}" "$<TARGET_FILE:arp_script_typed_ir_tests>")
+        add_test(NAME arp_script_semantic_runtime_tests_wasm
+            COMMAND "${ARP_NODE_EXECUTABLE}" "$<TARGET_FILE:arp_script_semantic_runtime_tests>")
     else()
-        message(WARNING "Node.js was not found; Emscripten ScriptVM CTest entries are unavailable")
+        message(WARNING "Node.js was not found; Emscripten Script CTest entries are unavailable")
     endif()
 endif()
 
@@ -8453,7 +7511,7 @@ set_tests_properties(arp_ui_mutation_safety_tests arp_ui_mutation_safety_smoke P
 
 add_executable(arp_ui_text_input_budget_tests tests/contract/ui_text_input_budget_tests.cpp)
 target_include_directories(arp_ui_text_input_budget_tests PRIVATE . src)
-target_link_libraries(arp_ui_text_input_budget_tests PRIVATE arp_ui_runtime arp_resource arp_scriptvm_host_plugin_runtime)
+target_link_libraries(arp_ui_text_input_budget_tests PRIVATE arp_ui_runtime arp_resource arp_script_host_plugin_runtime)
 target_compile_options(arp_ui_text_input_budget_tests PRIVATE -UNDEBUG)
 add_test(NAME arp_ui_text_input_budget_tests COMMAND arp_ui_text_input_budget_tests)
 add_test(NAME arp_ui_text_input_budget_smoke COMMAND arp_ui_text_input_budget_tests --smoke)
@@ -8475,7 +7533,7 @@ add_test(NAME arp_ui_control_event_routing_tests COMMAND arp_ui_control_event_ro
 if(WIN32)
     add_executable(arp_ui_control_input_hidden_smoke tests/smoke/ui_control_input_hidden_smoke.cpp src/platform/windows/window_win32.cpp)
     target_include_directories(arp_ui_control_input_hidden_smoke PRIVATE . src)
-    target_link_libraries(arp_ui_control_input_hidden_smoke PRIVATE arp_ui_runtime arp_platform_window_mapping arp_vulkan_headers gdi32)
+    target_link_libraries(arp_ui_control_input_hidden_smoke PRIVATE arp_ui_runtime arp_platform_window_mapping arp_rhi_vulkan gdi32)
     target_compile_options(arp_ui_control_input_hidden_smoke PRIVATE -UNDEBUG)
     arp_add_mingw_static_runtime(arp_ui_control_input_hidden_smoke)
     add_test(NAME arp_ui_control_input_hidden_smoke COMMAND arp_ui_control_input_hidden_smoke)
@@ -8484,7 +7542,7 @@ endif()
 
 add_executable(arp_ui_control_factory_lifecycle_tests tests/contract/ui_control_factory_lifecycle_tests.cpp)
 target_include_directories(arp_ui_control_factory_lifecycle_tests PRIVATE . src)
-target_link_libraries(arp_ui_control_factory_lifecycle_tests PRIVATE arp_ui_runtime arp_resource arp_scriptvm_host_plugin_runtime)
+target_link_libraries(arp_ui_control_factory_lifecycle_tests PRIVATE arp_ui_runtime arp_resource arp_script_host_plugin_runtime)
 target_compile_options(arp_ui_control_factory_lifecycle_tests PRIVATE -UNDEBUG)
 add_test(NAME arp_ui_control_factory_lifecycle_tests COMMAND arp_ui_control_factory_lifecycle_tests)
 
@@ -8500,7 +7558,7 @@ foreach(ui_migration_test IN ITEMS ui_typed_controls_contract ui_public_surface_
         target_include_directories(arp_${ui_migration_test}_tests PRIVATE . src)
         target_compile_definitions(arp_${ui_migration_test}_tests PRIVATE ARP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
         target_compile_options(arp_${ui_migration_test}_tests PRIVATE -UNDEBUG)
-        target_link_libraries(arp_${ui_migration_test}_tests PRIVATE arp_gui arp_ui_runtime arp_resource arp_scriptvm_host_plugin_runtime)
+        target_link_libraries(arp_${ui_migration_test}_tests PRIVATE arp_gui arp_ui_runtime arp_resource arp_script_host_plugin_runtime)
         add_test(NAME arp_${ui_migration_test}_tests COMMAND arp_${ui_migration_test}_tests)
         set_tests_properties(arp_${ui_migration_test}_tests PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
     endif()
@@ -8509,7 +7567,7 @@ endforeach()
 add_executable(arp_ui_scene_runtime_smoke tests/smoke/scene_runtime_smoke_tests.cpp)
 target_include_directories(arp_ui_scene_runtime_smoke PRIVATE . src)
 target_compile_options(arp_ui_scene_runtime_smoke PRIVATE -UNDEBUG)
-target_link_libraries(arp_ui_scene_runtime_smoke PRIVATE arp_renderer arp_2d arp_3d arp_ui_runtime arp_scriptvm_host_plugin_runtime)
+target_link_libraries(arp_ui_scene_runtime_smoke PRIVATE arp_renderer arp_2d arp_3d arp_ui_runtime arp_script_host_plugin_runtime)
 add_test(NAME arp_ui_scene_runtime_smoke COMMAND arp_ui_scene_runtime_smoke)
 
 include(cmake/ArpEditor.cmake)
@@ -8522,7 +7580,7 @@ add_executable(arp_ui_control_events_example examples/ui/control_events.cpp)
 target_include_directories(arp_ui_control_events_example PRIVATE . src)
 target_compile_definitions(arp_ui_control_events_example PRIVATE ARP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 target_compile_options(arp_ui_control_events_example PRIVATE -UNDEBUG)
-target_link_libraries(arp_ui_control_events_example PRIVATE arp_ui_runtime arp_resource arp_scriptvm_host_plugin_runtime)
+target_link_libraries(arp_ui_control_events_example PRIVATE arp_ui_runtime arp_resource arp_script_host_plugin_runtime)
 add_test(NAME arp_ui_control_events_example COMMAND arp_ui_control_events_example)
 
 if(TARGET arp_ui_text_vulkan_hidden_smoke)
@@ -8534,14 +7592,14 @@ if(TARGET arp_ui_text_vulkan_hidden_smoke)
         target_compile_definitions(arp_ui_control_events_vulkan_hidden_smoke PRIVATE ARP_RENDERDOC_APP_AVAILABLE=1)
     endif()
     target_compile_options(arp_ui_control_events_vulkan_hidden_smoke PRIVATE -UNDEBUG)
-    target_link_libraries(arp_ui_control_events_vulkan_hidden_smoke PRIVATE arp_platform arp_renderer arp_render_graph arp_rhi arp_rhi_semantics "$<LINK_GROUP:RESCAN,arp_gui,arp_ui_runtime,arp_resource>" arp_scriptvm_runtime arp_scriptvm_ir arp_scriptvm_frontend arp_scriptvm_interpreter arp_scriptvm_aot_tooling)
+    target_link_libraries(arp_ui_control_events_vulkan_hidden_smoke PRIVATE arp_platform arp_renderer arp_render_graph arp_rhi arp_rhi_semantics "$<LINK_GROUP:RESCAN,arp_gui,arp_ui_runtime,arp_resource,arp_ui_render_resources,arp_sprite_resources>" arp_script_runtime arp_script_ir arp_script_frontend arp_script_interpreter arp_script_aot_tooling)
     arp_add_mingw_static_runtime(arp_ui_control_events_vulkan_hidden_smoke)
     add_dependencies(arp_ui_control_events_vulkan_hidden_smoke arp_compile_shaders)
     add_test(NAME arp_ui_control_events_vulkan_hidden_smoke COMMAND arp_ui_control_events_vulkan_hidden_smoke)
     set_tests_properties(arp_ui_control_events_vulkan_hidden_smoke PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE)
 endif()
 
-if(TARGET arp_rhi_vulkan_bindless_compute_tests OR TARGET arp_rhi_metal_original_texture_upload_tests OR TARGET arp_rhi_webgpu_original_bindless_root_browser_smoke)
+if(TARGET arp_rhi_vulkan_bindless_compute_tests OR TARGET arp_rhi_metal_original_texture_upload_tests)
     include(cmake/BindlessStorageRootFixture.cmake)
 endif()
 include(cmake/BindlessMetalDepthFixture.cmake)
@@ -8557,11 +7615,22 @@ include(cmake/BindlessNativeSceneLifecycle.cmake)
 include(cmake/BindlessGraphicsDepthFixture.cmake)
 include(cmake/ArpVolumetricFog.cmake)
 include(cmake/ArpVolumetricCloud.cmake)
+include(cmake/ArpJimao.cmake)
 include(cmake/ArpOriginalTextureUpload.cmake)
 include(cmake/ArpVulkanCommandRetention.cmake)
+include(cmake/ArpIndexBufferUpload.cmake)
+include(cmake/ArpIndexRangeCopy.cmake)
+include(cmake/ArpResidentMesh.cmake)
 include(cmake/ArpQueryPassTiming.cmake)
 
 # Terrain/vegetation/LOD dependency governance regressions.
+add_executable(arp_primitive_mesh_builder_tests tests/unit/primitive_mesh_builder_tests.cpp)
+target_link_libraries(arp_primitive_mesh_builder_tests PRIVATE arp_core arp_fkyaml_headers)
+if(NOT MSVC)
+    target_compile_options(arp_primitive_mesh_builder_tests PRIVATE -UNDEBUG)
+endif()
+add_test(NAME arp_primitive_mesh_builder_tests COMMAND arp_primitive_mesh_builder_tests)
+
 add_executable(arp_lod_profile_tests tests/unit/lod_profile_tests.cpp)
 target_link_libraries(arp_lod_profile_tests PRIVATE arp_lod)
 add_test(NAME arp_lod_profile_tests COMMAND arp_lod_profile_tests)
@@ -8587,18 +7656,12 @@ add_executable(arp_terrain_domain_load_smoke tests/smoke/terrain_domain_load_smo
 target_include_directories(arp_terrain_domain_load_smoke PRIVATE .)
 target_link_libraries(arp_terrain_domain_load_smoke PRIVATE arp_resource arp_terrain arp_vegetation)
 add_test(NAME arp_terrain_domain_load_smoke COMMAND arp_terrain_domain_load_smoke "${ARP_DOMAIN_SMOKE_ASSET_DIR}")
-if(ARP_ENABLE_PCG)
-    target_link_libraries(arp_terrain_heightfield_tests PRIVATE arp_pcg)
-    add_executable(arp_terrain_domain_bake_smoke tests/smoke/terrain_domain_bake_smoke.cpp)
-    target_include_directories(arp_terrain_domain_bake_smoke PRIVATE .)
-    target_link_libraries(arp_terrain_domain_bake_smoke PRIVATE arp_pcg arp_resource)
-    add_test(NAME arp_terrain_domain_bake_smoke COMMAND arp_terrain_domain_bake_smoke "${ARP_DOMAIN_SMOKE_ASSET_DIR}")
-    set_tests_properties(arp_terrain_domain_bake_smoke PROPERTIES FIXTURES_SETUP terrain_domain_asset)
-    set_tests_properties(arp_terrain_domain_load_smoke PROPERTIES FIXTURES_REQUIRED terrain_domain_asset)
-else()
-    set_target_properties(arp_terrain_heightfield_tests PROPERTIES EXCLUDE_FROM_ALL TRUE)
-    set_tests_properties(arp_terrain_heightfield_tests PROPERTIES DISABLED TRUE)
-endif()
+add_executable(arp_terrain_domain_bake_smoke tests/smoke/terrain_domain_bake_smoke.cpp)
+target_include_directories(arp_terrain_domain_bake_smoke PRIVATE .)
+target_link_libraries(arp_terrain_domain_bake_smoke PRIVATE arp_resource)
+add_test(NAME arp_terrain_domain_bake_smoke COMMAND arp_terrain_domain_bake_smoke "${ARP_DOMAIN_SMOKE_ASSET_DIR}")
+set_tests_properties(arp_terrain_domain_bake_smoke PROPERTIES FIXTURES_SETUP terrain_domain_asset)
+set_tests_properties(arp_terrain_domain_load_smoke PROPERTIES FIXTURES_REQUIRED terrain_domain_asset)
 
 foreach(_arp_domain_check IN ITEMS
     arp_lod_profile_tests arp_lod_runtime_smoke arp_terrain_mesh_samples_tests
@@ -8635,12 +7698,22 @@ include(cmake/ArpMetalDispatchProbe.cmake)
 
 add_executable(arp_resource_cook tools/resource_cook/main.cpp)
 target_include_directories(arp_resource_cook PRIVATE src)
-target_link_libraries(arp_resource_cook PRIVATE "$<LINK_GROUP:RESCAN,arp_resource,arp_scriptvm_host_plugin_runtime,arp_3d>")
+if(EMSCRIPTEN OR APPLE)
+    target_link_libraries(arp_resource_cook PRIVATE
+        arp_resource arp_script_host_plugin_runtime arp_3d arp_ui_render_resources arp_sprite_resources)
+else()
+    target_link_libraries(arp_resource_cook PRIVATE "$<LINK_GROUP:RESCAN,arp_resource,arp_script_host_plugin_runtime,arp_3d,arp_ui_render_resources,arp_sprite_resources>")
+endif()
 arp_add_mingw_static_runtime(arp_resource_cook)
 
 add_executable(arp_cooked_resource_tests tests/contract/cooked_resource_tests.cpp)
 target_include_directories(arp_cooked_resource_tests PRIVATE . src)
-target_link_libraries(arp_cooked_resource_tests PRIVATE "$<LINK_GROUP:RESCAN,arp_resource,arp_scriptvm_host_plugin_runtime,arp_3d>")
+if(EMSCRIPTEN OR APPLE)
+    target_link_libraries(arp_cooked_resource_tests PRIVATE
+        arp_resource arp_script_host_plugin_runtime arp_3d arp_ui_render_resources arp_sprite_resources)
+else()
+    target_link_libraries(arp_cooked_resource_tests PRIVATE "$<LINK_GROUP:RESCAN,arp_resource,arp_script_host_plugin_runtime,arp_3d,arp_ui_render_resources,arp_sprite_resources>")
+endif()
 arp_add_mingw_static_runtime(arp_cooked_resource_tests)
 if(NOT MSVC)
     target_compile_options(arp_cooked_resource_tests PRIVATE -UNDEBUG)
@@ -8648,3 +7721,98 @@ endif()
 add_test(NAME arp_cooked_resource_tests COMMAND arp_cooked_resource_tests)
 add_test(NAME arp_cooked_resource_smoke COMMAND arp_cooked_resource_tests --smoke)
 set_tests_properties(arp_cooked_resource_tests arp_cooked_resource_smoke PROPERTIES TIMEOUT 120 LABELS "resource;cooked;cpu")
+
+add_executable(arp_rhi_command_retention_contract_tests tests/contract/rhi_command_retention_contract_tests.cpp)
+target_link_libraries(arp_rhi_command_retention_contract_tests PRIVATE arp_rhi_null arp_rhi_semantics arp_rhi_webgpu)
+add_test(NAME arp_rhi_command_recording_api_inventory_tests
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/command_recording_api_inventory_test.py")
+add_test(NAME arp_rhi_package_layout_tests
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/rhi_package_layout_test.py")
+add_test(NAME arp_bindless_finite_lifecycle_acceptance_tests
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/bindless_finite_lifecycle_acceptance_test.py")
+add_test(NAME arp_bindless_finite_lifecycle_evidence_tests
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/bindless_finite_lifecycle_evidence_test.py")
+add_test(NAME arp_bindless_webgpu_lifecycle_driver_tests
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/bindless_webgpu_lifecycle_driver_test.py")
+add_test(NAME arp_browser_http_port_tests
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/browser_http_port_test.py")
+add_test(NAME arp_wgsl_struct_syntax_tests
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/wgsl_struct_syntax_test.py")
+add_test(NAME arp_webgpu_shader_trace_tests
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/webgpu_shader_trace_tests.py")
+add_test(NAME arp_rhi_source_style_tests
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/rhi_source_style_test.py")
+add_test(NAME arp_rhi_abstract_root_inventory_tests
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/rhi_abstract_root_inventory_test.py")
+target_compile_options(arp_rhi_command_retention_contract_tests PRIVATE -UNDEBUG)
+arp_add_mingw_static_runtime(arp_rhi_command_retention_contract_tests)
+add_test(NAME arp_rhi_command_retention_contract_tests COMMAND arp_rhi_command_retention_contract_tests)
+
+add_executable(arp_rhi_cache_budget_tests tests/unit/rhi_cache_budget_tests.cpp)
+target_link_libraries(arp_rhi_cache_budget_tests PRIVATE arp_rhi_null arp_rhi_semantics)
+target_compile_options(arp_rhi_cache_budget_tests PRIVATE -UNDEBUG)
+arp_add_mingw_static_runtime(arp_rhi_cache_budget_tests)
+add_test(NAME arp_rhi_cache_budget_tests COMMAND arp_rhi_cache_budget_tests)
+
+# Register after other deferred target setup so the export observes its result.
+include(cmake/ArpRhiArchitectureChecks.cmake)
+add_test(NAME arp_rhi_generator_boundary_tests
+    COMMAND "${Python3_EXECUTABLE}" -X utf8
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/tooling/rhi_generator_boundary_tests.py")
+
+# Test-only native JS bridges have one definition per linked browser executable.
+if(EMSCRIPTEN)
+    foreach(arp_webgpu_observation_consumer IN ITEMS
+        arp_original_depth_table_expansion_artifact_tests
+        arp_rhi_command_retention_contract_tests
+        arp_rhi_general_descriptor_contract_tests
+        arp_rhi_metal_device_contract_tests
+        arp_rhi_vulkan_device_contract_tests
+        arp_rhi_webgpu_device_contract_tests
+        arp_rhi_webgpu_ordinary_pipeline_browser_smoke
+        arp_rhi_webgpu_general_graphics_content_root_browser_smoke
+        arp_rhi_webgpu_staging_upload_pool_tests
+        arp_rhi_null_hidden_frame_smoke_tests)
+        if(TARGET ${arp_webgpu_observation_consumer})
+            target_sources(${arp_webgpu_observation_consumer} PRIVATE
+                tests/fixtures/webgpu_native_observations_fixture.cpp)
+        endif()
+    endforeach()
+endif()
+
+# Test-only hidden-frame consumers; production libraries never link this driver.
+foreach(arp_null_frame_test IN ITEMS
+    arp_allocator_backing_tests
+    arp_cloud_compact_history_tests
+    arp_cloud_original_frame_graph_tests
+    arp_cloud_scene_binding_tests
+    arp_independent_render_world_tests
+    arp_original_general_graphics_content_contract_tests
+    arp_perspective_surface_error_projection_tests
+    arp_query_native_loss_tests
+    arp_query_pass_timing_tests
+    arp_rhi_buffer_placement_tests
+    arp_rhi_null_hidden_frame_smoke_tests
+    arp_rhi_render_pass_storage_tests
+    arp_rhi_texture_upload_device_tests
+    arp_rhi_vulkan_original_graphics_tests
+    arp_render_graph_rhi_execution_tests
+    arp_scene_opaque_producer_tests
+    arp_scene_pbr_producer_tests
+    arp_scene_render_publisher_tests
+    arp_surface_render_capture_tests
+    arp_sprite_render_publisher_tests
+    arp_static_mesh_source_ranges_tests
+    arp_volumetric_cloud_tests
+)
+    if(TARGET ${arp_null_frame_test})
+        target_link_libraries(${arp_null_frame_test} PRIVATE arp_test_null_hidden_frame)
+    endif()
+endforeach()
+
+target_link_libraries(arp_render_graph_rhi_execution_tests PRIVATE arp_test_frame_graph_execution)
+
+include(cmake/ArpSceneRuntimePlanning.cmake)
+include(cmake/ArpUiDrawInput.cmake)
+include(cmake/ArpParticleDrawInput.cmake)
+include(cmake/ArpRenderWorldSdk.cmake)

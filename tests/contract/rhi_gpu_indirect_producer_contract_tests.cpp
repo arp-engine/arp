@@ -1,6 +1,6 @@
 #include "../fixtures/single_storage_contract_fixture.h"
-#include "rhi/frontend/command_draw_validation.h"
-#include "rhi/frontend/command_gpu_indirect_output_sequence.h"
+#include "rhi/frontend/command/command_draw_validation.h"
+#include "rhi/frontend/command/command_gpu_indirect_output_sequence.h"
 
 #include <cassert>
 #include <cstdio>

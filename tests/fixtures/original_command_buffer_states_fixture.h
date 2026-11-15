@@ -1,7 +1,7 @@
 #pragma once
-
 #include "cpu_quota_factory_fixture.h"
-#include "rhi/frontend/command_state.h"
+#include "rhi/frontend/command/command_state.h"
+#include "rhi/frontend/resource/resource_device_validation.h"
 #include "rhi/semantics/command_lowering.h"
 
 #include <cstdio>
@@ -36,16 +36,18 @@ public:
         {
             auto device = create();
             assert(device);
-            assert(!device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, domain));
-            assert(!device->prepareOriginalResourceRegistration(
-                {1u, true, 2u, 0u, 0u, 7u, bytes}, registry));
+            assert(device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, domain).ok());
+            assert(device
+                    ->prepareOriginalResourceRegistration(
+                        {1u, true, 2u, 0u, 0u, 7u, bytes}, registry)
+                    .ok());
             rhi::BufferDesc desc;
             desc.sizeBytes = 64u;
             desc.usage = rhi::ResourceUsage::CopySrc | rhi::ResourceUsage::CopyDst;
             desc.initialState = S::CopySrc;
-            auto a = device->createBuffer(desc);
+            auto a = device->createBuffer(desc).takeValue();
             desc.initialState = S::CopyDst;
-            auto b = device->createBuffer(desc);
+            auto b = device->createBuffer(desc).takeValue();
             assert(a && b);
             auto* original = a.get();
             const rhi::BufferCopyDesc copy{a->id(), b->id(), 0u, 0u, 16u};
@@ -147,17 +149,19 @@ public:
             auto foreign = create();
             auto foreignDomain = quota(), foreignRegistry = quota();
             assert(foreign);
-            assert(
-                !foreign->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, foreignDomain));
-            assert(!foreign->prepareOriginalResourceRegistration(
-                {1u, true, 2u, 0u, 0u, 7u, bytes}, foreignRegistry));
+            assert(foreign->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, foreignDomain)
+                    .ok());
+            assert(foreign
+                    ->prepareOriginalResourceRegistration(
+                        {1u, true, 2u, 0u, 0u, 7u, bytes}, foreignRegistry)
+                    .ok());
             is(graph->compareOriginalInputs(inputs, *foreign),
                 "RHI-ORIGINAL-DEVICE-LIFETIME-FOREIGN-DEVICE");
             assert(!Graph::prepareOriginal(inputs, *foreign, stateBudget, stateQuota, diagnostic));
             is(diagnostic, "RHI-ORIGINAL-REGISTRATION-FOREIGN-DEVICE");
             core::MutationJournal journal;
             const auto observed = graph->entries()[0].observation;
-            assert(transition(*original, S::CopySrc, S::CopyDst, &journal).success);
+            assert(transition(*original, S::CopySrc, S::CopyDst, &journal).ok());
             is(graph->validate(), "RHI-ORIGINAL-BUFFER-STATE-PENDING");
             assert(!factory());
             journal.rollback();
@@ -182,7 +186,7 @@ public:
                                 backend)
                                 .originalIssuerAvailable)
                             return "TEST-EXECUTION-OPEN";
-                    if (!transition(*original, S::CopySrc, S::CopyDst, &journal).success)
+                    if (!transition(*original, S::CopySrc, S::CopyDst, &journal).ok())
                         return "TEST-ORIGINAL-WRITE";
                     if (!graph->validate())
                         return "TEST-PENDING-ACCEPTED";
@@ -191,7 +195,7 @@ public:
                 }));
             graph = factory();
             assert(graph);
-            assert(transition(*original, S::CopySrc, S::CopyDst, &journal).success);
+            assert(transition(*original, S::CopySrc, S::CopyDst, &journal).ok());
             journal.commit();
             is(graph->validate(), "RHI-ORIGINAL-BUFFER-STATE-STALE");
             graph = factory();

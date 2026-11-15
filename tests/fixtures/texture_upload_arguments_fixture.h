@@ -1,7 +1,7 @@
 #pragma once
 #include "cpu_quota_factory_fixture.h"
 #include "rhi/backends/webgpu/webgpu_original_command_inputs.h"
-#include "rhi/frontend/transfer_upload_input.h"
+#include "rhi/frontend/transfer/transfer_upload_input.h"
 
 #include <array>
 #include <cassert>

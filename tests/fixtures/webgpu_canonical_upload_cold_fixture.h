@@ -1,7 +1,9 @@
 #pragma once
+
 #include "original_command_buffer_upload_inputs_fixture.h"
 #include "original_command_texture_upload_inputs_fixture.h"
 #include "rhi/backends/webgpu/webgpu_canonical_cold_command.h"
+#include "rhi/frontend/resource/resource_loss_validation.h"
 #include "webgpu_canonical_upload_joins_fixture.h"
 
 namespace arp::test {

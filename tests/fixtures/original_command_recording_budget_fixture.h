@@ -1,6 +1,6 @@
 #pragma once
 
-#include "rhi/frontend/command_stream_program.h"
+#include "rhi/frontend/command/command_stream_program.h"
 
 #include <cassert>
 #include <cstdio>

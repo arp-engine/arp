@@ -329,8 +329,56 @@ bool spirvHasEntryPoint(
 
 } // namespace
 
-int main()
+int main(int argc, char** argv)
 {
+    constexpr uint32_t spirvDecorationRowMajor = 4u;
+    constexpr uint32_t spirvDecorationColMajor = 5u;
+
+    if (argc == 2 && std::strcmp(argv[1], "--particle-shaders") == 0) {
+        for (const auto& item :
+            {std::pair<const char*, const char*>{"particles", "ParticlePushConstants"},
+                {"trail_beam", "TrailBeamPushConstants"},
+                {"mesh_particle", "MeshParticlePushConstants"}}) {
+            const auto prefix = std::pmr::string("shaders/") + item.first;
+            const auto source = readTextFile((prefix + ".slang").c_str());
+            assert(source.find("    float4x4 viewProjection;") != std::pmr::string::npos);
+            assert(source.find("row_major float4x4") == std::pmr::string::npos);
+            assert(source.find("column_major float4x4") == std::pmr::string::npos);
+            const auto loaded = arp::shader::ShaderReflectionCache::loadFromYaml(
+                readTextFile((prefix + ".reflection.yaml").c_str()));
+            assert(loaded.success);
+            const auto size = std::strcmp(item.first, "particles") == 0 ? 112u : 80u;
+            assert(loaded.module.reflection.pushConstantSizeBytes == size);
+            const auto& member = loaded.module.reflection.pushConstantMembers.front();
+            assert(member.name == "viewProjection" && member.offset == 0 && member.size == 64);
+            assert(member.matrixRows == 4 && member.matrixCols == 4 && member.matrixStride == 16
+                && member.rowMajor);
+            const auto binary = readBinaryFile((prefix + ".spv").c_str());
+            const auto type = std::pmr::string(item.second) + "_std430";
+            assert(
+                spirvMemberHasDecoration(binary, type, "viewProjection", spirvDecorationColMajor));
+            assert(
+                !spirvMemberHasDecoration(binary, type, "viewProjection", spirvDecorationRowMajor));
+            assert(
+                fileExists((prefix + ".metal").c_str()) && fileExists((prefix + ".wgsl").c_str()));
+            if (std::strcmp(item.first, "particles") == 0) {
+                assert(loaded.module.reflection.bindings.size() == 4);
+                bool depth = false;
+                for (const auto& binding : loaded.module.reflection.bindings)
+                    if (binding.name == "DepthTexture")
+                        depth = binding.depthTexture;
+                assert(depth
+                    && source.find("DepthTexture.SampleLevel(DepthSampler")
+                        != std::pmr::string::npos);
+            }
+            // Asymmetric CPU upload fixture, alongside the actual binary major/stride facts.
+            arp::core::Mat4 matrix{};
+            matrix.m = {2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 0, 0, 0, 1};
+            const auto value = arp::core::transformPoint(matrix, {1, 2, 3});
+            assert(value.x == 30 && value.y == 107 && value.z == 211);
+        }
+        return 0;
+    }
     arp::shader::ShaderCompiler compiler;
     const std::pmr::string source = "cbuffer SceneConstants;"
                                     "StructuredBuffer<float4> ClusterLightList;"
@@ -742,8 +790,6 @@ targets:
     // ----------------------------------------------------------------
     // SPV decoration ids (declared here, outside the guarded block, because
     // later sections - wocc_sky, pbr_scene, etc. - also consume them).
-    constexpr uint32_t spirvDecorationRowMajor = 4u;
-    constexpr uint32_t spirvDecorationColMajor = 5u;
     constexpr uint32_t spirvDecorationMatrixStride = 7u;
 #ifdef ARP_SCENE_OPAQUE_MODULE_DIR
     {
@@ -778,25 +824,29 @@ targets:
 #endif
 #ifdef ARP_SCENE_PBR_MODULE_DIR
     {
-        const auto source = readTextFile("shaders/renderer/scene_pbr.slang");
+        const auto source = readTextFile("shaders/renderer/scene_pbr_types.slang");
         assert(source.find("    float4x4 viewProjection;") != source.npos);
         assert(source.find("row_major float4x4") == source.npos);
         assert(source.find("column_major float4x4") == source.npos);
-        for (const auto* stage : {"/", "/Vertex/", "/Fragment/"}) {
-            const auto prefix = std::pmr::string(ARP_SCENE_PBR_MODULE_DIR) + stage + "scene_pbr";
-            const auto binary = readBinaryFile((prefix + ".spv").c_str());
-            assert(spirvMemberHasDecoration(binary,
-                "ScenePbrFrameConstants_std140",
-                "viewProjection",
-                spirvDecorationColMajor));
-            assert(!spirvMemberHasDecoration(binary,
-                "ScenePbrFrameConstants_std140",
-                "viewProjection",
-                spirvDecorationRowMajor));
-            const auto reflection = arp::shader::ShaderReflectionCache::loadFromYaml(
-                readTextFile((prefix + ".reflection.yaml").c_str()));
-            assert(reflection.success && reflection.module.reflection.pushConstantSizeBytes == 0u);
-        }
+        const std::array modules{std::pair{ARP_SCENE_PBR_MODULE_DIR, "scene_pbr"},
+            std::pair{ARP_SCENE_PBR_SKINNED_MODULE_DIR, "scene_pbr_skinned"}};
+        for (const auto& [directory, module] : modules)
+            for (const auto* stage : {"/", "/Vertex/", "/Fragment/"}) {
+                const auto prefix = std::pmr::string(directory) + stage + module;
+                const auto binary = readBinaryFile((prefix + ".spv").c_str());
+                assert(spirvMemberHasDecoration(binary,
+                    "ScenePbrFrameConstants_std140",
+                    "viewProjection",
+                    spirvDecorationColMajor));
+                assert(!spirvMemberHasDecoration(binary,
+                    "ScenePbrFrameConstants_std140",
+                    "viewProjection",
+                    spirvDecorationRowMajor));
+                const auto reflection = arp::shader::ShaderReflectionCache::loadFromYaml(
+                    readTextFile((prefix + ".reflection.yaml").c_str()));
+                assert(
+                    reflection.success && reflection.module.reflection.pushConstantSizeBytes == 0u);
+            }
         arp::core::Mat4 matrix{};
         matrix.m = {.5f, .125f, 0, .125f, .0625f, -.5f, 0, .0625f, 0, 0, .5f, .25f, 0, 0, 0, 1};
         const auto value = arp::core::transformPoint(matrix, {.25f, -.5f, .75f});
@@ -1750,7 +1800,7 @@ targets:
         const auto fxaaRendererSource = readTextFile("src/renderer/postprocess/fxaa_renderer.h");
         assert(
             rhiRendererFacadeSource.find("buildStylizedSceneDrawPlan") == std::pmr::string::npos);
-        assert(guiRendererSource.find("buildGuiDrawPlan") != std::pmr::string::npos);
+        assert(guiRendererSource.find("updateGuiDrawPlan") != std::pmr::string::npos);
         assert(fxaaRendererSource.find("recordFxaaPass") != std::pmr::string::npos);
         const auto stylizedRendererSource =
             readTextFile("samples/stylized/stylized_scene_renderer.h");
@@ -1949,6 +1999,10 @@ targets:
         assert(guiShaderSource.find("pixel.y / gGui.screenSize.y * 2.0 - 1.0")
             != std::pmr::string::npos);
         assert(guiShaderSource.find("128.0 / 255.0") != std::pmr::string::npos);
+        assert(guiShaderSource.find("GuiAtlasTexture.Sample(")
+            < guiShaderSource.find("if (input.textured > 0.5)"));
+        assert(guiShaderSource.find("length(float2(ddx(distance), ddy(distance)))")
+            < guiShaderSource.find("if (input.textured > 0.5)"));
         assert(guiShaderSource.find("length(float2(ddx(distance), ddy(distance)))")
             != std::pmr::string::npos);
         assert(guiShaderSource.find("0.5 * max(pixelDistance, 1.0 / 255.0)")
@@ -3545,8 +3599,8 @@ targets:
         assert(parsed.module.metalPath.find("particles.metal") != std::pmr::string::npos);
         assert(parsed.module.wgslPath.find("particles.wgsl") != std::pmr::string::npos);
 
-        // Push constants: viewProjection(64) + 9 fields(36) = 100 bytes
-        assert(parsed.module.reflection.pushConstantSizeBytes == 100);
+        // Current ParticlePushConstants: matrix64 + eight scalars32 + pad vector16.
+        assert(parsed.module.reflection.pushConstantSizeBytes == 112);
 
         // Entry points
         assert(parsed.module.reflection.entryPoints.size() == 2);
@@ -4685,6 +4739,88 @@ targets:
         std::cerr
             << "[ok] Editor viewport PBR ABI: 6 bindings, 256B push constants, row-major matrix lowering\n";
     }
+
+#ifdef ARP_JIMAO_SHADER_DIR
+    {
+        const auto source = readTextFile("shaders/examples/jimao_world.slang");
+        assert(source.find("    float4x4 viewProjection;") != source.npos);
+        assert(source.find("row_major float4x4") == source.npos);
+        const auto spv = readBinaryFile(ARP_JIMAO_SHADER_DIR "/jimao_world.spv");
+        assert(spirvMemberHasDecoration(
+            spv, "JimaoPushConstants_std430", "viewProjection", spirvDecorationColMajor));
+        assert(!spirvMemberHasDecoration(
+            spv, "JimaoPushConstants_std430", "viewProjection", spirvDecorationRowMajor));
+        const auto reflection = arp::shader::ShaderReflectionCache::loadFromYaml(
+            readTextFile(ARP_JIMAO_SHADER_DIR "/jimao_world.reflection.yaml"));
+        assert(reflection.success && reflection.module.reflection.pushConstantSizeBytes == 160u);
+        assert(source.find("    float4x4 lightViewProjection;") != source.npos);
+        assert(spirvMemberHasDecoration(
+            spv, "JimaoPushConstants_std430", "lightViewProjection", spirvDecorationColMajor));
+        assert(!spirvMemberHasDecoration(
+            spv, "JimaoPushConstants_std430", "lightViewProjection", spirvDecorationRowMajor));
+        const auto shadowSource = readTextFile("shaders/examples/jimao_shadow.slang");
+        assert(shadowSource.find("    float4x4 lightViewProjection;") != shadowSource.npos);
+        assert(shadowSource.find("row_major float4x4") == shadowSource.npos);
+        const auto shadowSpv = readBinaryFile(ARP_JIMAO_SHADER_DIR "/jimao_shadow.spv");
+        assert(spirvMemberHasDecoration(shadowSpv,
+            "JimaoShadowPushConstants_std430",
+            "lightViewProjection",
+            spirvDecorationColMajor));
+        assert(!spirvMemberHasDecoration(shadowSpv,
+            "JimaoShadowPushConstants_std430",
+            "lightViewProjection",
+            spirvDecorationRowMajor));
+        const auto shadowReflection = arp::shader::ShaderReflectionCache::loadFromYaml(
+            readTextFile(ARP_JIMAO_SHADER_DIR "/jimao_shadow.reflection.yaml"));
+        assert(shadowReflection.success
+            && shadowReflection.module.reflection.pushConstantSizeBytes == 64u);
+        arp::core::Mat4 m{};
+        m.m = {.5f, .125f, 0, .125f, .0625f, -.5f, 0, .0625f, 0, 0, .5f, .25f, 0, 0, 0, 1};
+        const auto value = arp::core::transformPoint(m, {.25f, -.5f, .75f});
+        assert(std::fabs(value.x - .1875f) < .00001f && std::fabs(value.y - .328125f) < .00001f
+            && std::fabs(value.z - .625f) < .00001f);
+    }
+    {
+        const auto verifyMatrix = [](const char* module, const char* structure, const char* field) {
+            const auto root = arp::core::pmr::String(ARP_JIMAO_SHADER_DIR) + "/" + module;
+            const auto source = readTextFile(
+                (arp::core::pmr::String("shaders/examples/") + module + ".slang").c_str());
+            assert(
+                source.find(arp::core::pmr::String("    float4x4 ") + field + ";") != source.npos);
+            assert(
+                source.find(arp::core::pmr::String("row_major float4x4 ") + field) == source.npos);
+            assert(source.find(arp::core::pmr::String("column_major float4x4 ") + field)
+                == source.npos);
+            const auto spv = readBinaryFile((root + ".spv").c_str());
+            assert(spirvMemberHasDecoration(spv, structure, field, spirvDecorationColMajor));
+            assert(!spirvMemberHasDecoration(spv, structure, field, spirvDecorationRowMajor));
+        };
+        for (const char* module : {"jimao_source", "jimao_source_effect"}) {
+            verifyMatrix(module, "JimaoSourcePushConstants_std430", "viewProjection");
+            verifyMatrix(module, "JimaoSourcePushConstants_std430", "lightViewProjection");
+            const auto reflection = arp::shader::ShaderReflectionCache::loadFromYaml(readTextFile(
+                (arp::core::pmr::String(ARP_JIMAO_SHADER_DIR) + "/" + module + ".reflection.yaml")
+                    .c_str()));
+            assert(
+                reflection.success && reflection.module.reflection.pushConstantSizeBytes == 256u);
+        }
+        verifyMatrix("jimao_source_effect", "SourceEffectUniforms_std140", "view");
+        verifyMatrix("jimao_source_post", "JimaoPostFrame_std140", "shadow");
+        verifyMatrix("jimao_source_post", "JimaoPostFrame_std140", "cameraWorld");
+        verifyMatrix("jimao_source_post", "JimaoPostFrame_std140", "inverseViewProjection");
+        verifyMatrix("jimao_source_post", "JimaoPostFrame_std140", "previousViewProjection");
+        verifyMatrix("jimao_source", "JimaoSourceReflection_std140", "matrix");
+        const auto post = arp::shader::ShaderReflectionCache::loadFromYaml(
+            readTextFile(ARP_JIMAO_SHADER_DIR "/jimao_source_post.reflection.yaml"));
+        assert(post.success && post.module.reflection.pushConstantSizeBytes == 64u);
+        // All source matrices share this non-symmetric row-major numerical fixture.
+        arp::core::Mat4 matrix{};
+        matrix.m = {2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 0, 0, 0, 1};
+        const auto point = arp::core::transformPoint(matrix, {1, 2, 3});
+        assert(point.x == 30 && point.y == 107 && point.z == 211);
+    }
+
+#endif
 
     // SSAO consumes a real D32 sampled-depth texture. Slang's
     // Texture2D<float> spelling is otherwise ambiguous with an R32 color

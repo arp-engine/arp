@@ -8,7 +8,7 @@ import subprocess
 def run(args):
     symbols = subprocess.check_output([str(args.nm), '-C', str(args.executable)],
         text=True, encoding='utf-8', errors='replace', timeout=60)
-    assert 'arp::scriptvm::ScriptSourceSnapshot::add(' in symbols
+    assert 'arp::script::ScriptSourceSnapshot::add(' in symbols
     assert re.search(r'\bI __imp__ZN3arp4core24defaultCpuMemoryResourceEv\b', symbols)
     for prohibited in ('MimallocCpuAllocationBackend', 'FallbackCpuAllocationBackend',
                        'CoreCpuAllocationLedger', 'mi_malloc', 'mi_heap_malloc'):

@@ -20,21 +20,21 @@ public:
 
     rhi::QueryType type() const override { return desc_.type; }
 
-    rhi::CommandValidationResult reset() override { return resetMetalRhiNativeQueryPool(payload_); }
+    const std::shared_ptr<MetalRhiNativeQueryPoolPayload>& payload() const { return payload_; }
 
-    rhi::QueryExecutionStatus executionStatus() const override
+private:
+    rhi::Status executeReset() override { return resetMetalRhiNativeQueryPool(payload_); }
+
+    rhi::Result<rhi::QueryExecutionStatus> executeStatusObservation() const override
     {
         return metalRhiNativeQueryPoolExecutionStatus(payload_);
     }
 
-    const std::shared_ptr<MetalRhiNativeQueryPoolPayload>& payload() const { return payload_; }
-
-private:
     std::shared_ptr<MetalRhiNativeQueryPoolPayload> payload_;
     rhi::QueryPoolDesc desc_;
 };
 
-arp::core::UniquePtr<rhi::QueryPool> createMetalRhiQueryPool(const rhi::QueryPoolDesc& desc,
+rhi::Result<core::UniquePtr<rhi::QueryPool>> createMetalRhiQueryPool(const rhi::QueryPoolDesc& desc,
     const rhi::semantics::NativeBackendCapabilityContract& capabilityContract);
 
 const MetalRhiQueryPool* asMetalRhiQueryPool(const rhi::QueryPool& pool);

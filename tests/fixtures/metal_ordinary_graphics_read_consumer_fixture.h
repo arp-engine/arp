@@ -29,7 +29,7 @@ public:
         rhi::PipelineLayoutDesc authored;
         authored.descriptorLayouts = {readLayout};
         authored.descriptorSets = {{0u, readLayout.name}};
-        auto layout = g.device->createPipelineLayout(authored);
+        auto layout = g.device->createPipelineLayout(authored).takeValue();
         assert(layout);
         rhi::RenderPipelineDesc state;
         state.label = "ExactWordReader";
@@ -44,7 +44,7 @@ public:
         if (!provider)
             std::fprintf(stderr, "Read provider: %s\n", g.diagnostic.c_str());
         assert(provider);
-        set = g.arena->allocateDescriptorSet({"Reader", readLayout});
+        set = g.arena->allocateDescriptorSet({"Reader", readLayout}).takeValue();
         assert(set);
         assert(
             set->write({3u,

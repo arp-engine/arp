@@ -3,9 +3,10 @@
 #include "../fixtures/original_general_finite_initialized_content_fixture.h"
 #include "../fixtures/original_typed_native_cold_contract_fixture.h"
 #include "rhi/backends/null/null_backend.h"
-#include "rhi/backends/null/null_hidden_frame_smoke.h"
 #include "rhi/backends/webgpu/webgpu_canonical_native_closure.h"
-#include "rhi/frontend/command_usage_projection.h"
+#include "rhi/frontend/command/command_usage_projection.h"
+#include "rhi/frontend/resource/resource_loss_validation.h"
+#include "tests/fixtures/null_hidden_frame_fixture.h"
 
 #ifdef NDEBUG
 #error Finite Graphics content contracts require assertions
@@ -576,7 +577,7 @@ int main(int argc, char** argv)
         changed = content;
         changed.maxProjectionVisits = 0u;
         reject(changed, "RHI-FINITE-GRAPHICS-CONTENT-BUDGET");
-        arp::rhi::NullHiddenFrameSmokeRunner runner(*device);
+        arp::test::NullHiddenFrameFixture runner(*device);
         const auto report = runner.run({"FiniteGraphicsContent6Schema",
             {320u, 180u},
             arp::rhi::TextureFormat::Bgra8Unorm,

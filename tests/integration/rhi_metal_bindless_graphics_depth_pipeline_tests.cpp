@@ -24,9 +24,10 @@ int main(int argc, char** argv)
         auto registryQuota = core::makeShared<core::CpuMemoryQuota>(cpuBytes);
         auto desc = test::MetalPublicGraphicsFixture::deviceDesc();
         desc.enableBindlessGraphicsImages = images;
-        auto device = createMetalRhiDevice(desc);
+        auto device = createMetalRhiDevice(desc).takeValue();
         assert(device);
-        assert(!device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, cpuBytes}, lifetimeQuota));
+        assert(device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, cpuBytes}, lifetimeQuota)
+                .ok());
         OriginalResourceRegistrationBudget registration;
         registration.contractVersion = 3u;
         registration.prototypeOptIn = true;
@@ -39,7 +40,7 @@ int main(int argc, char** argv)
             + OriginalResourceRegistrationContract::perDescriptorOwnerCount
                 * registration.maxDescriptorSets;
         registration.maxCpuMetadataBytes = cpuBytes;
-        assert(!device->prepareOriginalResourceRegistration(registration, registryQuota));
+        assert(device->prepareOriginalResourceRegistration(registration, registryQuota).ok());
         auto* extension =
             static_cast<BindlessCrossExtension*>(device->queryInterface(kExtensionBindlessCross));
         assert(extension);
@@ -56,11 +57,13 @@ int main(int argc, char** argv)
         if (!snapshot)
             std::fprintf(stderr, "depth declaration snapshot: %s\n", diagnostic.c_str());
         assert(snapshot);
-        auto output = device->createBuffer({"DepthDeclarationResults40",
-            40u * sizeof(float),
-            ResourceUsage::StorageBuffer,
-            MemoryUsage::CpuToGpu,
-            ResourceState::ShaderWrite});
+        auto output = device
+                          ->createBuffer({"DepthDeclarationResults40",
+                              40u * sizeof(float),
+                              ResourceUsage::StorageBuffer,
+                              MemoryUsage::CpuToGpu,
+                              ResourceState::ShaderWrite})
+                          .takeValue();
         assert(output && snapshot->writeBuffer(snapshot->handle(1u, 0u), *output).success);
         assert(snapshot->seal(*device).success);
         auto authorization = extension->authorize(package, *snapshot, diagnostic);

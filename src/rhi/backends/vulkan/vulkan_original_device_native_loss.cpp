@@ -2,7 +2,7 @@
 
 namespace arp::rhi_vulkan {
 VulkanOriginalDeviceNativeResultLoss::VulkanOriginalDeviceNativeResultLoss(ConstructionKey,
-    const rhi::OriginalDeviceLifetime::NativeLossReceiver& receiver,
+    const rhi::OriginalDeviceNativeLossReceiver& receiver,
     rhi::OriginalDeviceNativeResultLossBudget budget,
     std::shared_ptr<VulkanRhiRuntime> runtime)
     : receiver_(receiver), budget_(budget), runtime_(std::move(runtime))
@@ -15,7 +15,7 @@ VulkanOriginalDeviceNativeResultLoss::~VulkanOriginalDeviceNativeResultLoss()
 
 std::shared_ptr<rhi::OriginalDeviceNativeLossBinding> VulkanOriginalDeviceNativeResultLoss::prepare(
     std::shared_ptr<VulkanRhiRuntime> runtime,
-    const rhi::OriginalDeviceLifetime::NativeLossReceiver& receiver,
+    const rhi::OriginalDeviceNativeLossReceiver& receiver,
     const rhi::OriginalDeviceNativeResultLossBudget& budget,
     std::shared_ptr<core::CpuMemoryQuota> quota,
     const char*& diagnostic)

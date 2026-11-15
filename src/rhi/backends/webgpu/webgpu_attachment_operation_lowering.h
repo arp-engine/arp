@@ -1,7 +1,7 @@
 #pragma once
 
 #include "rhi/backends/webgpu/webgpu_native_payloads.h"
-#include "rhi/frontend/command_attachment_validation.h"
+#include "rhi/frontend/command/command_attachment_validation.h"
 
 namespace arp::rhi_webgpu {
 // DepthStencilAttachmentInput/1. Native-only mapping consumes complete L2

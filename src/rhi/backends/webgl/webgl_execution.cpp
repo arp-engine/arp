@@ -3,15 +3,17 @@
 #include "rhi/backends/webgl/webgl_canvas_internal.h"
 #include "rhi/backends/webgl/webgl_descriptors_internal.h"
 #include "rhi/backends/webgl/webgl_pipeline_internal.h"
-#include "rhi/frontend/command_attachment_validation.h"
-#include "rhi/frontend/command_encoder_base.h"
-#include "rhi/frontend/command_ordered_issue.h"
-#include "rhi/frontend/resource_access_usage.h"
-#include "rhi/frontend/resource_state_sequence.h"
+#include "rhi/frontend/command/command_attachment_validation.h"
+#include "rhi/frontend/command/command_encoder_base.h"
+#include "rhi/frontend/command/command_ordered_issue.h"
+#include "rhi/frontend/model/command_recording_state.h"
+#include "rhi/frontend/resource/resource_access_usage.h"
 #include "rhi/gpu_device.h"
+#include "rhi/gpu_pipeline.h"
 #include "rhi/semantics/attachment_content.h"
 #include "rhi/semantics/ordered_graphics_dependency.h"
-#include "rhi/semantics/push_constant_validation.h"
+#include "rhi/semantics/push_constant_validation_values.h"
+#include "rhi/semantics/resource_state_sequence.h"
 #include "rhi/semantics/viewport_scissor_validation.h"
 #include "rhi/semantics/webgl_shader_coordinates.h"
 #include "shader/webgl_uniform_snapshots.h"
@@ -161,7 +163,7 @@ struct CommandState {
     core::pmr::Vector<TextureTransition> transitions{&core::defaultCpuMemoryResource()};
     core::pmr::Vector<BufferUse> bufferUses{&core::defaultCpuMemoryResource()};
     std::shared_ptr<core::MutationJournal> journal;
-    semantics::WebGlPreparedCommandsRequest request;
+    semantics::PreparedGraphicsCommandsRequest request;
     std::shared_ptr<core::CpuMemoryQuota> quota;
     core::UniquePtr<common::OrderedCommandIssue> issue;
 
@@ -210,8 +212,9 @@ struct CommandState {
     std::uint32_t bufferUseCount = 0;
     bool simulating = false;
     bool bound = false, viewportSet = false, scissorSet = false, pushInPass = false;
-    bool begun = false, open = false, ended = false, finished = false;
-    CommandValidationResult validation{true, "", 0, CommandValidationStatus::Success, ""};
+    bool begun = false, ended = false;
+    RecordingLifecycle lifecycle;
+    CommandValidationResult validation = arp::rhi::CommandValidationResult::recorded(0);
 
     CommandValidationResult* encoderValidation = nullptr;
 
@@ -225,11 +228,8 @@ struct CommandState {
     {
         if (!id)
             ++commandCount;
-        validation = {id == nullptr,
-            id ? id : "",
-            commandCount,
-            id ? CommandValidationStatus::DiagnosticFailure : CommandValidationStatus::Success,
-            id ? id : ""};
+        validation = id ? CommandValidationResult::failure(id, commandCount)
+                        : CommandValidationResult::recorded(commandCount);
         if (encoderValidation)
             *encoderValidation = validation;
         return validation;
@@ -244,12 +244,13 @@ struct CommandState {
         return WebGlRenderPipeline::current(*pipeline);
     }
 
-    const char* recording(std::uint32_t ordinal) const noexcept
+    Status recording(std::uint32_t ordinal) const noexcept
     {
         if (const auto* id = current())
-            return id;
-        return open && !finished && ordinal == currentPass ? nullptr
-                                                           : "RHI-WEBGL1-RENDER-PASS-NOT-OPEN";
+            return Status::failure(id);
+        if (!lifecycle.active() || ordinal != currentPass)
+            return Status::failure("RHI-WEBGL1-RENDER-PASS-NOT-OPEN");
+        return lifecycle.availability();
     }
 
     const WebGlDescriptorSet::Cell* cell(std::uint32_t set, std::uint32_t binding) const noexcept
@@ -715,8 +716,8 @@ private:
 CommandValidationResult RenderPass::setPipeline(const RenderPipeline& value)
 {
     auto& s = *s_;
-    if (const auto* id = s.recording(ordinal_))
-        return s.result(id);
+    if (const auto status = s.recording(ordinal_); !status)
+        return s.result(status.diagnosticId());
     const auto* p = dynamic_cast<const WebGlRenderPipeline*>(&value);
     if (!p || std::find(s.pipelines.begin(), s.pipelines.end(), p->impl) == s.pipelines.end())
         return s.result("RHI-WEBGL1-PREPARED-PIPELINE-NOT-DECLARED");
@@ -761,8 +762,8 @@ CommandValidationResult RenderPass::setPipeline(const RenderPipeline& value)
 CommandValidationResult RenderPass::setViewport(const ViewportState& v)
 {
     auto& s = *s_;
-    if (const auto* id = s.recording(ordinal_))
-        return s.result(id);
+    if (const auto status = s.recording(ordinal_); !status)
+        return s.result(status.diagnosticId());
     if (!s.bound || !s.pipeline->definition.dynamicViewportScissor)
         return s.result("RHI-WEBGL1-VIEWPORT-PIPELINE-STATE");
     if (const auto* id = semantics::viewportCommandDiagnostic(v))
@@ -785,8 +786,8 @@ CommandValidationResult RenderPass::setViewport(const ViewportState& v)
 CommandValidationResult RenderPass::setScissor(const ScissorState& v)
 {
     auto& s = *s_;
-    if (const auto* id = s.recording(ordinal_))
-        return s.result(id);
+    if (const auto status = s.recording(ordinal_); !status)
+        return s.result(status.diagnosticId());
     if (!s.bound || !s.pipeline->definition.dynamicViewportScissor)
         return s.result("RHI-WEBGL1-SCISSOR-PIPELINE-STATE");
     if (const auto* id = semantics::scissorCommandDiagnostic(v))
@@ -804,8 +805,8 @@ CommandValidationResult RenderPass::bindVertexBuffer(
     std::uint32_t slot, const GpuBuffer& value, std::uint64_t offset)
 {
     auto& s = *s_;
-    if (const auto* id = s.recording(ordinal_))
-        return s.result(id);
+    if (const auto status = s.recording(ordinal_); !status)
+        return s.result(status.diagnosticId());
     const auto* p = dynamic_cast<const WebGlBuffer*>(&value);
     if (!p || p->payload->domain != s.domain || !p->payload->current()
         || (p->desc().usage & ResourceUsage::VertexBuffer) == ResourceUsage::None
@@ -824,8 +825,8 @@ CommandValidationResult RenderPass::bindIndexBuffer(
     const GpuBuffer& value, IndexFormat format, std::uint64_t offset)
 {
     auto& s = *s_;
-    if (const auto* id = s.recording(ordinal_))
-        return s.result(id);
+    if (const auto status = s.recording(ordinal_); !status)
+        return s.result(status.diagnosticId());
     const auto* p = dynamic_cast<const WebGlBuffer*>(&value);
     if (!p || p->payload->domain != s.domain || !p->payload->current()
         || (p->desc().usage & ResourceUsage::IndexBuffer) == ResourceUsage::None
@@ -845,8 +846,8 @@ CommandValidationResult RenderPass::bindDescriptorSet(std::uint32_t set,
     std::uint32_t count)
 {
     auto& s = *s_;
-    if (const auto* id = s.recording(ordinal_))
-        return s.result(id);
+    if (const auto status = s.recording(ordinal_); !status)
+        return s.result(status.diagnosticId());
     const auto* p = dynamic_cast<const WebGlDescriptorSet*>(&value);
     if (!s.bound || !p || p->object->domain != s.domain || !p->isCurrentAllocation())
         return s.result("RHI-WEBGL1-DESCRIPTOR-BINDING");
@@ -886,17 +887,20 @@ CommandValidationResult RenderPass::pushConstants(
     ShaderStage stages, std::uint32_t offset, std::uint32_t bytes, const void* data)
 {
     auto& s = *s_;
-    if (const auto* id = s.recording(ordinal_))
-        return s.result(id);
+    if (const auto status = s.recording(ordinal_); !status)
+        return s.result(status.diagnosticId());
     auto a = semantics::validatePushConstantCommand(stages, offset, bytes, data);
     if (!a.success)
         return s.result(a.diagnostics.c_str());
-    a = semantics::validatePushConstantBinding(s.bound ? s.pipeline->layout.get() : nullptr,
+    a = semantics::validatePushConstantBinding(
+        s.bound ? s.pipeline->pushBinding : semantics::PushConstantBindingFacts{},
+        s.bound ? s.pipeline->layout.get() : nullptr,
         ShaderStage::Vertex | ShaderStage::Fragment,
         stages,
         offset,
         bytes,
-        &s.pipeline->package.reflection);
+        s.bound ? &s.pipeline->package.reflection : nullptr,
+        s.lifecycle.validationMode());
     if (!a.success)
         return s.result(a.diagnostics.c_str());
     if (s.pushConsumption.hasUnconsumedUpdate())
@@ -933,8 +937,8 @@ CommandValidationResult RenderPass::recordDraw(bool indexed,
     std::uint32_t firstInstance)
 {
     auto& s = *s_;
-    if (const auto* id = s.recording(ordinal_))
-        return s.result(id);
+    if (const auto status = s.recording(ordinal_); !status)
+        return s.result(status.diagnosticId());
     if (!s.bound || !s.viewportSet || !s.scissorSet)
         return s.result("RHI-WEBGL1-DRAW-STATE-INCOMPLETE");
     if (s.pipeline->definition.depthFormat
@@ -1035,7 +1039,7 @@ CommandValidationResult RenderPass::recordDraw(bool indexed,
         return s.result(id);
     if (const auto* id = s.snapshots().record(s.sources.data(), s.sources.size(), d.snapshot)) {
         s.issue->fail(common::OrderedCommandIssue::Failure::PayloadValidation);
-        s.open = false;
+        s.lifecycle.fail();
         return s.result(id);
     }
     d.indexed = indexed;
@@ -1068,15 +1072,18 @@ CommandValidationResult RenderPass::recordDraw(bool indexed,
 CommandValidationResult RenderPass::end()
 {
     auto& s = *s_;
-    if (const auto* id = s.recording(ordinal_))
-        return s.result(id);
+    if (const auto status = s.recording(ordinal_); !status)
+        return s.result(status.diagnosticId());
     const std::uint32_t end = CommandState::endMarker(s.currentPass);
     if (const auto* id = s.issue->recordOperation(nullptr, 0, &end, sizeof(end)))
         return s.result(id);
-    s.open = false;
+    auto endAttempt = s.lifecycle.beginEnd();
+    if (!endAttempt)
+        return s.result("RHI-COMMAND-PASS-NOT-ACTIVE");
     s.ended = true;
     s.recordPassContents(s.passes[s.currentPass]);
     s.pushConsumption.onPassEnd();
+    endAttempt.commit();
     return s.result();
 }
 
@@ -1093,7 +1100,8 @@ public:
 
 class Encoder final : public CommandEncoderBase {
 public:
-    explicit Encoder(std::shared_ptr<CommandState> s) : s_(std::move(s))
+    explicit Encoder(std::shared_ptr<CommandState> s)
+        : CommandEncoderBase(s->lifecycle), s_(std::move(s))
     {
         s_->encoderValidation = &lastValidation_;
         journal_ = core::shareUnique(std::move(recordedStates_));
@@ -1106,30 +1114,35 @@ public:
 
     ~Encoder() override { s_->encoderValidation = nullptr; }
 
-    core::UniquePtr<RenderPassEncoder> beginRenderPass(const RenderPassDesc& desc) override;
+    rhi::Result<core::UniquePtr<RenderPassEncoder>> executeBeginRenderPass(
+        const RenderPassDesc& desc) override;
 
-    core::UniquePtr<ComputePassEncoder> beginComputePass(const ComputePassDesc&) override
+    rhi::Result<core::UniquePtr<ComputePassEncoder>> executeBeginComputePass(
+        const ComputePassDesc&) override
     {
         markCommandFail("RHI-WEBGL1-COMPUTE-UNSUPPORTED");
-        return {};
+        return rhi::Result<core::UniquePtr<ComputePassEncoder>>::failure(lastValidation_.status());
     }
 
-    core::UniquePtr<TransferPassEncoder> beginTransferPass(const TransferPassDesc&) override
+    rhi::Result<core::UniquePtr<TransferPassEncoder>> executeBeginTransferPass(
+        const TransferPassDesc&) override
     {
         markCommandFail("RHI-WEBGL1-PREPARED-TRANSFER-UNSUPPORTED");
-        return {};
+        return rhi::Result<core::UniquePtr<TransferPassEncoder>>::failure(lastValidation_.status());
     }
 
     ResourceBarrierResult transition(GpuBuffer& buffer, const ResourceBarrierDesc& barrier) override
     {
+        if (const auto status = recordingAvailability(); !status)
+            return rhi::ResourceBarrierResult{status};
         auto& s = *s_;
         auto reject = [&](const char* id) {
             markCommandFail(id);
-            return ResourceBarrierResult{false, id};
+            return ResourceBarrierResult{arp::rhi::Status::failure(id)};
         };
         if (s.request.contractVersion < 3)
             return reject("RHI-WEBGL1-PREPARED-BARRIER-UNSUPPORTED");
-        if (s.open || s.finished)
+        if (s.lifecycle.active() || s.lifecycle.terminal())
             return reject("RHI-WEBGL1-TRANSITION-RECORDING-STATE");
         if (const auto* id = s.current())
             return reject(id);
@@ -1156,18 +1169,20 @@ public:
             nullptr, use, barrier, static_cast<std::uint32_t>(s.issue->operationCount())};
         s.result();
         markCommandOk();
-        return {true, ""};
+        return {arp::rhi::Status::success()};
     }
 
     ResourceBarrierResult memoryBarrier(
         GpuTexture& texture, const ResourceMemoryBarrierDesc& barrier) override
     {
+        if (const auto status = recordingAvailability(); !status)
+            return rhi::ResourceBarrierResult{status};
         auto& s = *s_;
         const auto reject = [&](const char* id) {
             markCommandFail(id);
-            return ResourceBarrierResult{false, id};
+            return ResourceBarrierResult{arp::rhi::Status::failure(id)};
         };
-        if (s.request.contractVersion < 3 || s.open || s.finished)
+        if (s.request.contractVersion < 3 || s.lifecycle.active() || s.lifecycle.terminal())
             return reject("RHI-WEBGL1-TRANSITION-RECORDING-STATE");
         if (const auto* id = s.current())
             return reject(id);
@@ -1202,7 +1217,7 @@ public:
                 payload};
             s.result();
             markCommandOk();
-            return {true, ""};
+            return {arp::rhi::Status::success()};
         }
         const auto* original = dynamic_cast<const WebGlTexture*>(&texture);
         if (!original || original->payload->domain != s.domain || !original->payload->current()
@@ -1230,16 +1245,18 @@ public:
             use, nullptr, dependency, static_cast<std::uint32_t>(s.issue->operationCount())};
         s.result();
         markCommandOk();
-        return {true, ""};
+        return {arp::rhi::Status::success()};
     }
 
     ResourceBarrierResult memoryBarrier(
         GpuBuffer& buffer, const ResourceMemoryBarrierDesc& barrier) override
     {
+        if (const auto status = recordingAvailability(); !status)
+            return rhi::ResourceBarrierResult{status};
         if (const auto* id = semantics::OrderedGraphicsDependency::memory(
                 Backend::WebGL, 1, s_->request.prototypeOptIn, barrier, buffer.state())) {
             markCommandFail(id);
-            return {false, id};
+            return {arp::rhi::Status::failure(id)};
         }
         return transition(buffer,
             {barrier.resource,
@@ -1255,14 +1272,16 @@ public:
     ResourceBarrierResult transition(
         GpuTexture& texture, const ResourceBarrierDesc& barrier) override
     {
+        if (const auto status = recordingAvailability(); !status)
+            return rhi::ResourceBarrierResult{status};
         auto& s = *s_;
         auto reject = [&](const char* id) {
             markCommandFail(id);
-            return ResourceBarrierResult{false, id};
+            return ResourceBarrierResult{arp::rhi::Status::failure(id)};
         };
         if (s.request.contractVersion < 3)
             return reject("RHI-WEBGL1-PREPARED-BARRIER-UNSUPPORTED");
-        if (s.open || s.finished)
+        if (s.lifecycle.active() || s.lifecycle.terminal())
             return reject("RHI-WEBGL1-TRANSITION-RECORDING-STATE");
         if (const auto* id = s.current())
             return reject(id);
@@ -1289,28 +1308,28 @@ public:
             use, nullptr, barrier, static_cast<std::uint32_t>(s.issue->operationCount())};
         s.result();
         markCommandOk();
-        return {true, ""};
+        return {arp::rhi::Status::success()};
     }
 
-    core::UniquePtr<CommandBuffer> finish() override
+    rhi::Result<core::UniquePtr<CommandBuffer>> executeFinish() override
     {
-        activePass_ = s_->open;
         if (!s_->ended) {
             markCommandFail("RHI-WEBGL1-UNCLOSED-PASS");
-            return {};
+            return rhi::Result<core::UniquePtr<CommandBuffer>>::failure(lastValidation_.status());
         }
         if (!finishGuard("RHI-WEBGL1-UNCLOSED-PASS"))
-            return {};
+            return rhi::Result<core::UniquePtr<CommandBuffer>>::failure(lastValidation_.status());
         if (const auto* id = s_->current()) {
             markCommandFail(id);
-            return {};
+            return rhi::Result<core::UniquePtr<CommandBuffer>>::failure(lastValidation_.status());
         }
         for (std::uint32_t i = 0; i < s_->textureUseCount; ++i) {
             auto& use = s_->textureUses[i];
             const auto state = use.texture->state.uniformWholeState();
             if (!state || !use.texture->state.active()) {
                 markCommandFail("RHI-WEBGL1-FINISH-TEXTURE-STATE");
-                return {};
+                return rhi::Result<core::UniquePtr<CommandBuffer>>::failure(
+                    lastValidation_.status());
             }
             use.finalState = *state;
             use.stateRevision = use.texture->state.revision();
@@ -1319,7 +1338,8 @@ public:
                     defaultTextureSubresourceRange(use.texture->desc), *journal_);
                 if (!use.pending) {
                     markCommandFail("RHI-WEBGL1-FINISH-TEXTURE-JOURNAL");
-                    return {};
+                    return rhi::Result<core::UniquePtr<CommandBuffer>>::failure(
+                        lastValidation_.status());
                 }
             }
         }
@@ -1327,7 +1347,8 @@ public:
             auto& use = s_->bufferUses[i];
             if (!use.buffer->state.active()) {
                 markCommandFail("RHI-WEBGL1-FINISH-BUFFER-STATE");
-                return {};
+                return rhi::Result<core::UniquePtr<CommandBuffer>>::failure(
+                    lastValidation_.status());
             }
             use.finalState = use.buffer->state.state();
             use.stateRevision = use.buffer->state.revision();
@@ -1335,28 +1356,38 @@ public:
                 use.pending = use.buffer->state.observePending(*journal_);
                 if (!use.pending) {
                     markCommandFail("RHI-WEBGL1-FINISH-BUFFER-JOURNAL");
-                    return {};
+                    return rhi::Result<core::UniquePtr<CommandBuffer>>::failure(
+                        lastValidation_.status());
                 }
             }
         }
         if (const auto* id = s_->issue->seal()) {
             markCommandFail(id);
-            return {};
+            return rhi::Result<core::UniquePtr<CommandBuffer>>::failure(lastValidation_.status());
         }
-        s_->finished = true;
-        return std::move(buffer_);
+        finishSucceeded();
+        return rhi::Result<core::UniquePtr<CommandBuffer>>::success(std::move(buffer_));
     }
 
-    void pushDebugGroup(std::string_view) override
+    rhi::Status pushDebugGroup(std::string_view) override
     {
-        markCommandFail("RHI-WEBGL1-PREPARED-DEBUG-UNSUPPORTED");
+        if (const auto status = recordingAvailability(); !status)
+            return status;
+        return markCommandFail("RHI-WEBGL1-PREPARED-DEBUG-UNSUPPORTED").status();
     }
 
-    void popDebugGroup() override { markCommandFail("RHI-WEBGL1-PREPARED-DEBUG-UNSUPPORTED"); }
-
-    void insertDebugMarker(std::string_view) override
+    rhi::Status popDebugGroup() override
     {
-        markCommandFail("RHI-WEBGL1-PREPARED-DEBUG-UNSUPPORTED");
+        if (const auto status = recordingAvailability(); !status)
+            return status;
+        return markCommandFail("RHI-WEBGL1-PREPARED-DEBUG-UNSUPPORTED").status();
+    }
+
+    rhi::Status insertDebugMarker(std::string_view) override
+    {
+        if (const auto status = recordingAvailability(); !status)
+            return status;
+        return markCommandFail("RHI-WEBGL1-PREPARED-DEBUG-UNSUPPORTED").status();
     }
 
 private:
@@ -1366,20 +1397,20 @@ private:
     core::UniquePtr<Buffer> buffer_;
 };
 
-core::UniquePtr<RenderPassEncoder> Encoder::beginRenderPass(const RenderPassDesc& desc)
+rhi::Result<core::UniquePtr<RenderPassEncoder>> Encoder::executeBeginRenderPass(
+    const RenderPassDesc& desc)
 {
     auto& s = *s_;
     if (s.passCount == s.passes.size()) {
         markCommandFail("RHI-WEBGL1-PREPARED-SECOND-PASS");
-        return {};
+        return rhi::Result<core::UniquePtr<RenderPassEncoder>>::failure(lastValidation_.status());
     }
-    activePass_ = s.open;
-    if (!beginPassGuard("RHI-WEBGL1-PASS-ACTIVE"))
-        return {};
-    auto reject = [&](const char* id) -> core::UniquePtr<RenderPassEncoder> {
-        rollbackPassBegin();
+    auto reservation = reservePass("RHI-WEBGL1-PASS-ACTIVE");
+    if (!reservation)
+        return rhi::Result<core::UniquePtr<RenderPassEncoder>>::failure(lastValidation_.status());
+    auto reject = [&](const char* id) -> rhi::Result<core::UniquePtr<RenderPassEncoder>> {
         markCommandFail(id);
-        return {};
+        return rhi::Result<core::UniquePtr<RenderPassEncoder>>::failure(lastValidation_.status());
     };
     std::shared_ptr<WebGlFramebuffer> framebuffer;
     const WebGlFramebuffer::Impl* target = nullptr;
@@ -1455,6 +1486,7 @@ core::UniquePtr<RenderPassEncoder> Encoder::beginRenderPass(const RenderPassDesc
     const std::shared_ptr<const void> owners[]{s.pipeline, framebuffer};
     if (const auto* id = s.issue->recordOperation(owners, 2, &begin, sizeof(begin)))
         return reject(id);
+    reservation.nativeOperation();
     s.framebuffer = std::move(framebuffer);
     s.target = target;
     s.currentPass = s.passCount++;
@@ -1473,11 +1505,13 @@ core::UniquePtr<RenderPassEncoder> Encoder::beginRenderPass(const RenderPassDesc
         set.object = nullptr;
         set.lifetime = {};
     }
-    s.begun = s.open = true;
+    s.begun = true;
+    reservation.commit();
     s.ended = false;
     s.result();
     markCommandOk();
-    return std::move(passes_[s.currentPass]);
+    return rhi::Result<core::UniquePtr<RenderPassEncoder>>::success(
+        std::move(passes_[s.currentPass]));
 }
 #ifdef __EMSCRIPTEN__
 void issueUniforms(const CommandState& s, const Draw& d) noexcept
@@ -1751,72 +1785,53 @@ const char* issueDraw(CommandState& s, const Draw& d) noexcept
 #endif
 } // namespace
 
-core::UniquePtr<CommandEncoder> WebGlExecution::prepare(WebGlResources& resources,
-    const std::shared_ptr<RenderPipeline>& pipeline,
-    const std::shared_ptr<WebGlFramebuffer>& target,
-    const semantics::WebGlPreparedCommandsRequest& request,
-    const std::shared_ptr<core::CpuMemoryQuota>& quota,
-    const char*& diagnostic)
-{
-    return prepare(resources, {&pipeline, 1}, target, request, quota, diagnostic);
-}
-
-core::UniquePtr<CommandEncoder> WebGlExecution::prepare(WebGlResources& resources,
-    core::ArrayView<std::shared_ptr<RenderPipeline>> pipelines,
-    const std::shared_ptr<WebGlFramebuffer>& target,
-    const semantics::WebGlPreparedCommandsRequest& request,
-    const std::shared_ptr<core::CpuMemoryQuota>& quota,
-    const char*& diagnostic)
-{
-    return prepare(resources, pipelines, {&target, 1}, request, quota, diagnostic);
-}
-
-core::UniquePtr<CommandEncoder> WebGlExecution::prepare(WebGlResources& resources,
+Result<core::UniquePtr<CommandEncoder>> WebGlExecution::prepare(WebGlResources& resources,
     core::ArrayView<std::shared_ptr<RenderPipeline>> pipelines,
     core::ArrayView<std::shared_ptr<WebGlFramebuffer>> targets,
-    const semantics::WebGlPreparedCommandsRequest& request,
-    const std::shared_ptr<core::CpuMemoryQuota>& quota,
-    const char*& diagnostic)
+    const semantics::PreparedGraphicsCommandsRequest& request,
+    const std::shared_ptr<core::CpuMemoryQuota>& quota)
 {
-    diagnostic = semantics::WebGlPreparedCommandsContract::validate(Backend::WebGL, request);
+    using Prepared = Result<core::UniquePtr<CommandEncoder>>;
+    const char* diagnostic =
+        semantics::PreparedGraphicsCommandsContract::validate(Backend::WebGL, request);
     if (diagnostic)
-        return {};
+        return Prepared::failure(diagnostic);
     if ((diagnostic = resources.currentDiagnostic()))
-        return {};
+        return Prepared::failure(diagnostic);
     if (!pipelines.data() || pipelines.empty()
         || pipelines.size() > (request.contractVersion == 1 ? 1 : request.maxPipelines)) {
         diagnostic = "RHI-WEBGL1-PREPARED-PIPELINE-CAPACITY";
-        return {};
+        return Prepared::failure(diagnostic);
     }
     if (!targets.data() || targets.empty()
         || targets.size() > (request.contractVersion >= 3 ? request.maxTargets : 1)) {
         diagnostic = "RHI-WEBGL1-PREPARED-TARGET-CAPACITY";
-        return {};
+        return Prepared::failure(diagnostic);
     }
     const auto& target = targets[0];
     auto p = std::dynamic_pointer_cast<WebGlRenderPipeline>(pipelines[0]);
     if (!p || p->impl->object->domain != resources.domain_ || !target
         || target->impl_->object->domain != resources.domain_) {
         diagnostic = "RHI-WEBGL1-PREPARED-FOREIGN-OWNER";
-        return {};
+        return Prepared::failure(diagnostic);
     }
     if (!quota || quota->limitBytes() != request.issue.maxCpuMetadataBytes
         || quota == resources.domain_->metadataQuota || quota == resources.domain_->uploadQuota) {
         diagnostic = "RHI-WEBGL1-PREPARED-CPU-QUOTA";
-        return {};
+        return Prepared::failure(diagnostic);
     }
     if ((diagnostic = target->currentDiagnostic())
         || (diagnostic = WebGlRenderPipeline::current(*p->impl)))
-        return {};
+        return Prepared::failure(diagnostic);
     if (!p->impl->definition.dynamicViewportScissor) {
         diagnostic = "RHI-WEBGL1-PREPARED-DYNAMIC-RECTANGLES-REQUIRED";
-        return {};
+        return Prepared::failure(diagnostic);
     }
     if (request.contractVersion < 5
         && bool(target->impl_->depthStencil)
             != (p->impl->definition.depthFormat != TextureFormat::Unknown)) {
         diagnostic = "RHI-WEBGL1-PREPARED-PIPELINE-ATTACHMENT-MISMATCH";
-        return {};
+        return Prepared::failure(diagnostic);
     }
     for (const auto& entry : pipelines) {
         const auto candidate = std::dynamic_pointer_cast<WebGlRenderPipeline>(entry);
@@ -1824,12 +1839,12 @@ core::UniquePtr<CommandEncoder> WebGlExecution::prepare(WebGlResources& resource
             || (diagnostic = WebGlRenderPipeline::current(*candidate->impl))) {
             if (!diagnostic)
                 diagnostic = "RHI-WEBGL1-PREPARED-FOREIGN-OWNER";
-            return {};
+            return Prepared::failure(diagnostic);
         }
         if (request.contractVersion < 4
             && !WebGlRenderPipeline::compatiblePreparedInputs(*p->impl, *candidate->impl)) {
             diagnostic = "RHI-WEBGL1-PREPARED-PIPELINE-ABI-MISMATCH";
-            return {};
+            return Prepared::failure(diagnostic);
         }
         if (request.contractVersion >= 4) {
             const auto& a = p->impl->vertexInput.streams();
@@ -1844,7 +1859,7 @@ core::UniquePtr<CommandEncoder> WebGlExecution::prepare(WebGlResources& resource
             if ((request.contractVersion == 4 && !matches)
                 || !candidate->impl->definition.dynamicViewportScissor) {
                 diagnostic = "RHI-ORDERED-GRAPHICS-CATALOG-TOPOLOGY";
-                return {};
+                return Prepared::failure(diagnostic);
             }
         }
     }
@@ -1854,17 +1869,17 @@ core::UniquePtr<CommandEncoder> WebGlExecution::prepare(WebGlResources& resource
             || (diagnostic = entry->currentDiagnostic())) {
             if (!diagnostic)
                 diagnostic = "RHI-WEBGL1-PREPARED-FOREIGN-OWNER";
-            return {};
+            return Prepared::failure(diagnostic);
         }
         if (request.contractVersion < 4
             && bool(entry->impl_->depthStencil) != bool(target->impl_->depthStencil)) {
             diagnostic = "RHI-WEBGL1-PREPARED-PIPELINE-ATTACHMENT-MISMATCH";
-            return {};
+            return Prepared::failure(diagnostic);
         }
         for (std::size_t j = 0; j < i; ++j)
             if (targets[j]->impl_->colorId() == entry->impl_->colorId()) {
                 diagnostic = "RHI-WEBGL1-PREPARED-TARGET-AMBIGUOUS";
-                return {};
+                return Prepared::failure(diagnostic);
             }
     }
     try {
@@ -1892,7 +1907,7 @@ core::UniquePtr<CommandEncoder> WebGlExecution::prepare(WebGlResources& resource
         s->issue = common::OrderedCommandIssue::prepare(
             request.issue, quota, resources.domain_->runtime->epoch(), diagnostic);
         if (!s->issue)
-            return {};
+            return Prepared::failure(diagnostic);
         s->uniformBanks.reserve(pipelines.size());
         s->pipelineBanks.reserve(pipelines.size());
         std::uint64_t uniformCapacity = 0;
@@ -1912,7 +1927,7 @@ core::UniquePtr<CommandEncoder> WebGlExecution::prepare(WebGlResources& resource
                 if ((diagnostic = b.snapshots.prepare(
                          WebGlRenderPipeline::program(*s->pipelines[i]).artifact,
                          {request.maxDraws, request.maxUniformBytes - uniformCapacity})))
-                    return {};
+                    return Prepared::failure(diagnostic);
                 uniformCapacity += b.snapshots.capacityBytes();
                 for (const auto& slot : b.snapshots.slots())
                     if (slot.push)
@@ -1933,7 +1948,7 @@ core::UniquePtr<CommandEncoder> WebGlExecution::prepare(WebGlResources& resource
         const auto catalog =
             semantics::PreparedGraphicsCatalogContract::assess(request, catalogShapes);
         if ((diagnostic = catalog.diagnostic))
-            return {};
+            return Prepared::failure(diagnostic);
         s->sets.reserve(catalog.descriptorSets);
         s->vertices.reserve(catalog.vertexStreams);
         s->sources.reserve(maxSources);
@@ -1955,13 +1970,13 @@ core::UniquePtr<CommandEncoder> WebGlExecution::prepare(WebGlResources& resource
             d.textures.reserve(maxTextures);
             d.textures.resize(s->sampled.size());
         }
-        return core::makeUnique<Encoder>(std::move(s));
+        return Prepared::success(core::makeUnique<Encoder>(std::move(s)));
     } catch (const std::bad_alloc&) {
         diagnostic = "RHI-WEBGL1-PREPARED-CPU-ALLOCATION";
     } catch (const std::length_error&) {
         diagnostic = "RHI-WEBGL1-PREPARED-CAPACITY";
     }
-    return {};
+    return Prepared::failure(diagnostic);
 }
 
 WebGlExecution::CommandBudgetReport WebGlExecution::commandBudget(
@@ -1988,221 +2003,6 @@ WebGlExecution::CommandBudgetReport WebGlExecution::commandBudget(
         draws};
 }
 
-const char* WebGlExecution::validateConformance(WebGlResources& resources,
-    const CommandBuffer& commands,
-    const OriginalConformanceRun& run) noexcept
-{
-    if (!run.device_.isCurrent() || !run.context_.isCurrent() || !run.domain_.isCurrent())
-        return "RHI-CONFORMANCE-ORIGINAL-OWNER-RETIRED";
-    if (const auto* id = run.ownerDiagnostic_(run.owner_.get()))
-        return id;
-    if (run.quota_->limitBytes() != run.quotaBytes_)
-        return "RHI-CONFORMANCE-ORIGINAL-QUOTA";
-    if (run.failure_)
-        return run.failure_;
-    if (run.next_ >= run.frames_.size())
-        return "RHI-CONFORMANCE-ORIGINAL-FRAMES-EXHAUSTED";
-    if (run.next_ && !run.frames_[run.next_ - 1].presented)
-        return "RHI-CONFORMANCE-ORIGINAL-PRESENT-INCOMPLETE";
-    const auto* buffer = dynamic_cast<const Buffer*>(&commands);
-    if (!buffer || buffer->state->domain != resources.domain_)
-        return "RHI-CONFORMANCE-ORIGINAL-COMMAND-OWNER";
-    const auto& s = *buffer->state;
-    if (const auto* id = s.current())
-        return id;
-    if (!s.finished || !s.ended || s.open
-        || s.issue->phase() != common::OrderedCommandIssue::Phase::Sealed)
-        return "RHI-CONFORMANCE-ORIGINAL-COMMAND-STATE";
-    const auto& output = run.frames_[run.next_];
-    const auto* input = run.sampled_ ? &run.sampled_->frames()[run.next_] : nullptr;
-    const auto draws = input ? input->draws.size() : 0;
-    const auto passes = input ? draws + 2 : 1;
-    if (s.passCount != passes || s.drawCount != draws
-        || s.issue->operationCount() != passes * 2 + draws)
-        return "RHI-CONFORMANCE-ORIGINAL-PASS-DRAW-COUNT";
-    const auto sameColor = [](Color a, Color b) noexcept {
-        return a.r == b.r && a.g == b.g && a.b == b.b && a.a == b.a;
-    };
-    std::array<const WebGlTexturePayload*, 5> textures{};
-    const auto outputIndex = static_cast<std::size_t>(ConformanceSampledResource::Output);
-    for (std::size_t i = 0; i < passes; ++i) {
-        const auto& pass = s.passes[i];
-        const auto& target = *pass.target;
-        const auto extent = target.extent();
-        const bool canvas = i + 1 == passes;
-        if (bool(target.canvas) != canvas || target.depthStencil
-            || extent.width != output.extent.width || extent.height != output.extent.height
-            || extent.depth != 1 || pass.color.format != TextureFormat::Rgba8Unorm
-            || pass.color.target != target.colorId() || pass.color.loadOp != LoadOp::Clear
-            || pass.color.storeOp != StoreOp::Store)
-            return "RHI-CONFORMANCE-ORIGINAL-ATTACHMENT";
-        if (canvas) {
-            if (const auto* id = target.canvas->diagnostic())
-                return id;
-            if (target.canvas->phase != WebGlCanvasPayload::Phase::Acquired)
-                return "RHI-CONFORMANCE-ORIGINAL-CANVAS-LEASE";
-        } else if (target.color->desc.format != TextureFormat::Rgba8Unorm)
-            return "RHI-CONFORMANCE-ORIGINAL-TEXTURE-FORMAT";
-        const auto color = !input ? run.clear_->frames()[run.next_].clearColor()
-            : i < 2
-            ? ConformanceClearFrame{input->extent, i ? input->sourceB : input->sourceA}.clearColor()
-            : Color{0, 0, 0, 1};
-        if (!sameColor(pass.color.clearColor, color))
-            return "RHI-CONFORMANCE-ORIGINAL-CLEAR";
-        if (!input)
-            continue;
-        const auto targetIndex = i < 2 ? i : static_cast<std::size_t>(input->draws[i - 2].target);
-        if ((targetIndex == outputIndex) != canvas)
-            return "RHI-CONFORMANCE-ORIGINAL-TARGET-ORDER";
-        if (!canvas) {
-            if (textures[targetIndex] && textures[targetIndex] != target.color.get())
-                return "RHI-CONFORMANCE-ORIGINAL-TARGET-IDENTITY";
-            for (std::size_t n = 0; n < textures.size(); ++n)
-                if (n != targetIndex && textures[n] == target.color.get())
-                    return "RHI-CONFORMANCE-ORIGINAL-TARGET-ALIAS";
-            textures[targetIndex] = target.color.get();
-        }
-        if (i < 2)
-            continue;
-        const auto& expected = input->draws[i - 2];
-        const auto& d = s.draws[i - 2];
-        if (d.pass != i || d.indexed != expected.indexed || d.instanced || d.count != 3 || d.first
-            || d.instanceCount != 1 || d.vertices.size() != 1 || d.textures.size() != 2
-            || d.viewport.x != 0 || d.viewport.y != 0 || d.viewport.minDepth != 0
-            || d.viewport.maxDepth != 1 || d.viewport.width != output.extent.width
-            || d.viewport.height != output.extent.height || d.scissor.x || d.scissor.y
-            || d.scissor.width != output.extent.width || d.scissor.height != output.extent.height)
-            return "RHI-CONFORMANCE-ORIGINAL-DRAW";
-        const auto& pipeline = *d.pipeline;
-        const auto& definition = pipeline.definition;
-        const auto& artifact = pipeline.program->artifact();
-        if (shader::WebGlShaderProgramArtifact::validateOriginal(artifact)
-            || pipeline.package.reflection.sourceSha256 != run.sampled_->shaderSourceSha256()
-            || artifact->vertex().original->module().reflection.sourceSha256
-                != run.sampled_->shaderSourceSha256()
-            || artifact->fragment().original->module().reflection.sourceSha256
-                != run.sampled_->shaderSourceSha256())
-            return "RHI-CONFORMANCE-ORIGINAL-SHADER";
-        if (definition.topology != PrimitiveTopology::TriangleList
-            || definition.cullMode != CullMode::None || !definition.dynamicViewportScissor
-            || definition.colorTargets.size() != 1 || definition.colorTargets[0].blendEnabled
-            || definition.colorTargets[0].writeMask != ColorWriteMask::All
-            || definition.depthFormat != TextureFormat::Unknown
-            || definition.depthStencil.depthTestEnabled || definition.depthStencil.stencilEnabled
-            || definition.multisample.sampleCount != 1
-            || definition.multisample.alphaToCoverageEnabled
-            || definition.vertexBuffers.size() != 1)
-            return "RHI-CONFORMANCE-ORIGINAL-PIPELINE";
-        const auto& stream = definition.vertexBuffers[0];
-        if (stream.slot != 3 || stream.strideBytes != 9 * sizeof(float)
-            || stream.inputRate != VertexInputRate::Vertex || stream.attributes.size() != 3)
-            return "RHI-CONFORMANCE-ORIGINAL-VERTEX-LAYOUT";
-        constexpr std::array<VertexFormat, 3> formats{
-            VertexFormat::Float32x3, VertexFormat::Float32x2, VertexFormat::Float32x4};
-        constexpr std::array<std::uint32_t, 3> offsets{0, 3 * sizeof(float), 5 * sizeof(float)};
-        for (std::size_t a = 0; a < 3; ++a)
-            if (stream.attributes[a].shaderLocation != a
-                || stream.attributes[a].format != formats[a]
-                || stream.attributes[a].offsetBytes != offsets[a])
-                return "RHI-CONFORMANCE-ORIGINAL-VERTEX-LAYOUT";
-        const auto& v = d.vertices[0];
-        if (v.offset || !v.buffer->content
-            || v.buffer->content->size() != sizeof(run.sampled_->vertices())
-            || !v.buffer->content->initialized(0, sizeof(run.sampled_->vertices()))
-            || std::memcmp(v.buffer->content->data(),
-                run.sampled_->vertices().data(),
-                sizeof(run.sampled_->vertices())))
-            return "RHI-CONFORMANCE-ORIGINAL-VERTICES";
-        if (expected.indexed
-            && (d.indexFormat != IndexFormat::Uint16 || d.indexOffset || !d.index
-                || !d.index->content || d.index->content->size() != sizeof(run.sampled_->indices())
-                || !d.index->content->initialized(0, sizeof(run.sampled_->indices()))
-                || std::memcmp(d.index->content->data(),
-                    run.sampled_->indices().data(),
-                    sizeof(run.sampled_->indices()))))
-            return "RHI-CONFORMANCE-ORIGINAL-INDICES";
-        const auto& snapshots = s.uniformBanks[d.uniformBank].snapshots;
-        if (snapshots.slots().size() != 2)
-            return "RHI-CONFORMANCE-ORIGINAL-UNIFORM-COVERAGE";
-        for (const auto& slot : snapshots.slots()) {
-            const auto* bytes = snapshots.data(d.snapshot, slot);
-            const auto size = slot.push ? sizeof(expected.push) : sizeof(input->uniforms);
-            const void* source =
-                slot.push ? static_cast<const void*>(expected.push.data()) : input->uniforms.data();
-            if (!bytes || slot.size != size || (!slot.push && (slot.set || slot.binding))
-                || std::memcmp(bytes, source, size))
-                return "RHI-CONFORMANCE-ORIGINAL-UNIFORM-SNAPSHOT";
-        }
-        for (std::size_t t = 0; t < 2; ++t) {
-            const auto index = static_cast<std::size_t>(t ? expected.sourceB : expected.sourceA);
-            const auto& binding = d.textures[t];
-            const auto& sampler = binding.sampler->definition;
-            if (!textures[index] || binding.view->texture.get() != textures[index]
-                || sampler.minFilter != SamplerFilter::Nearest
-                || sampler.magFilter != SamplerFilter::Nearest
-                || sampler.addressU != SamplerAddressMode::ClampToEdge
-                || sampler.addressV != SamplerAddressMode::ClampToEdge
-                || sampler.mipFilter != SamplerMipFilter::None
-                || sampler.compareOp != CompareOp::Never)
-                return "RHI-CONFORMANCE-ORIGINAL-SAMPLED-IDENTITY";
-        }
-    }
-    return nullptr;
-}
-
-const char* WebGlExecution::observeConformance(
-    WebGlResources& resources, const CommandBuffer& commands, OriginalConformanceRun& run) noexcept
-{
-    const auto* buffer = dynamic_cast<const Buffer*>(&commands);
-    if (!buffer || buffer->state->domain != resources.domain_ || run.next_ >= run.frames_.size())
-        return "RHI-CONFORMANCE-ORIGINAL-COMMAND-OWNER";
-    const auto& s = *buffer->state;
-    const auto& canvas = s.passes[s.passCount - 1].target->canvas;
-    if (const auto* id = resources.currentDiagnostic())
-        return id;
-    if (!canvas || canvas->phase != WebGlCanvasPayload::Phase::Submitted)
-        return "RHI-CONFORMANCE-ORIGINAL-OUTPUT-LEASE";
-    if (const auto* id = canvas->diagnostic())
-        return id;
-#ifndef __EMSCRIPTEN__
-    return "RHI-WEBGL1-CONTEXT-PLATFORM-UNAVAILABLE";
-#else
-    auto& frame = run.frames_[run.next_];
-    WebGlNativeCallScope scope(*resources.domain_);
-    if (const auto* id = resources.domain_->nativeResult())
-        return id;
-    resources.domain_->nativeCall([&] {
-        glBindFramebuffer(GL_FRAMEBUFFER, canvas->native);
-    });
-    resources.domain_->nativeCall([&] {
-        glPixelStorei(GL_PACK_ALIGNMENT, 1);
-    });
-    resources.domain_->nativeCall([&] {
-        glReadPixels(0,
-            0,
-            frame.extent.width,
-            frame.extent.height,
-            GL_RGBA,
-            GL_UNSIGNED_BYTE,
-            frame.pixels.data());
-    });
-    if (const auto* id = resources.domain_->nativeResult())
-        return id;
-    const auto& expected = run.clear_ ? run.clear_->frames()[run.next_].rgba8
-                                      : run.sampled_->frames()[run.next_].expected;
-    for (std::size_t i = 0; i < frame.pixels.size(); ++i)
-        if (frame.pixels[i] != expected[i % expected.size()])
-            return "RHI-CONFORMANCE-ORIGINAL-OUTPUT-MISMATCH";
-    if (run.sampled_)
-        frame.shaderArtifact = s.draws[s.drawCount - 1].pipeline->program->artifact();
-    frame.canvas = canvas->id;
-    frame.serial = canvas->serial;
-    frame.observed = true;
-    ++run.next_;
-    return nullptr;
-#endif
-}
-
 WebGlExecution::Submission WebGlExecution::submit(
     WebGlResources& resources, const CommandBuffer& commands) noexcept
 {
@@ -2217,7 +2017,8 @@ WebGlExecution::Submission WebGlExecution::submit(
         auto& s = *buffer->state;
         if ((result.diagnostic = s.current()))
             return result;
-        if (!s.finished || !s.ended || s.open
+        if (s.lifecycle.state() != CommandRecordingState::Finished || !s.ended
+            || s.lifecycle.active()
             || s.issue->phase() != common::OrderedCommandIssue::Phase::Sealed) {
             result.diagnostic = "RHI-WEBGL1-SUBMIT-COMMAND-STATE";
             return result;
@@ -2381,35 +2182,54 @@ WebGlExecution::Submission WebGlExecution::submit(
 }
 
 namespace {
+class WebGlPrototypeCompletion final : public GpuCompletion {
+public:
+    GpuCompletionKind kind() const noexcept override { return GpuCompletionKind::Prototype; }
+
+    GpuCompletionObservation poll() const noexcept override
+    {
+        return {
+            GpuCompletionState::Failed, Status::failure("RHI-WEBGL1-GPU-COMPLETION-UNAVAILABLE")};
+    }
+
+    Status wait() const override { return poll().status; }
+};
+
 class GraphicsQueue final : public GpuQueue {
 public:
-    explicit GraphicsQueue(WebGlResources& resources) : resources_(resources) {}
+    GraphicsQueue(WebGlResources& resources, semantics::WebGlExecutionTelemetry& telemetry)
+        : resources_(resources), telemetry_(telemetry)
+    {}
 
     GpuQueueRole role() const override { return GpuQueueRole::Graphics; }
 
     std::uint32_t submitCount() const override { return submissions_; }
 
-    QueueSubmitResult submit(const CommandBuffer& commands) override
+    SubmitResult executeSubmit(const CommandBuffer& commands) override
     {
         if (submissions_ == UINT32_MAX)
-            return {false, "RHI-WEBGL1-QUEUE-SUBMISSION-EXHAUSTED"};
+            return rhi::SubmitResult::rejected(
+                rhi::Status::failure("RHI-WEBGL1-QUEUE-SUBMISSION-EXHAUSTED"), 0u);
         const auto result = WebGlExecution::submit(resources_, commands);
         if (result.mayHaveNativeSideEffects)
             ++submissions_;
-        return {result.success,
-            result.diagnostic ? result.diagnostic : "",
-            result.success ? commands.commandCount() : result.acceptedOperations,
-            result.mayHaveNativeSideEffects};
+        const auto status = result.success ? Status::success() : Status::failure(result.diagnostic);
+        return result.mayHaveNativeSideEffects
+            ? SubmitResult::accepted(completion_,
+                  result.success ? commands.commandCount() : result.acceptedOperations,
+                  status)
+            : SubmitResult::rejected(status, result.acceptedOperations);
     }
 
-    QueueSubmitResult submit(const CommandBuffer& commands, GpuFence* fence) override
+    SubmitResult executeSubmit(const CommandBuffer& commands, GpuFence* fence) override
     {
         if (fence)
-            return {false, "RHI-WEBGL1-GPU-COMPLETION-UNAVAILABLE"};
-        return submit(commands);
+            return rhi::SubmitResult::rejected(
+                rhi::Status::failure("RHI-WEBGL1-GPU-COMPLETION-UNAVAILABLE"), 0u);
+        return executeSubmit(commands);
     }
 
-    QueueSubmitResult submit(const CommandBuffer& commands,
+    SubmitResult executeSubmit(const CommandBuffer& commands,
         GpuTimelineSemaphore* wait,
         std::uint64_t waitValue,
         GpuTimelineSemaphore* signal,
@@ -2417,18 +2237,30 @@ public:
         GpuFence* fence) override
     {
         if (wait || waitValue || signal || signalValue || fence)
-            return {false, "RHI-WEBGL1-GPU-COMPLETION-UNAVAILABLE"};
-        return submit(commands);
+            return rhi::SubmitResult::rejected(
+                rhi::Status::failure("RHI-WEBGL1-GPU-COMPLETION-UNAVAILABLE"), 0u);
+        return executeSubmit(commands);
     }
 
 private:
+    void observeRejectedSubmission(const DeviceAvailability& current) noexcept override
+    {
+        telemetry_.submission(current.state == DeviceAvailabilityState::Lost
+                ? semantics::WebGlSubmissionOutcome::Lost
+                : semantics::WebGlSubmissionOutcome::Failed,
+            0u);
+    }
+
     WebGlResources& resources_;
+    semantics::WebGlExecutionTelemetry& telemetry_;
+    const std::shared_ptr<const GpuCompletion> completion_ =
+        core::makeShared<WebGlPrototypeCompletion>();
     std::uint32_t submissions_ = 0;
 };
 } // namespace
 
 core::UniquePtr<GpuQueue> WebGlExecution::createQueue(WebGlResources& resources)
 {
-    return core::makeUnique<GraphicsQueue>(resources);
+    return core::makeUnique<GraphicsQueue>(resources, resources.domain_->telemetry);
 }
 } // namespace arp::rhi::webgl

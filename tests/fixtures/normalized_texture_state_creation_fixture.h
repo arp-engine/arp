@@ -1,7 +1,7 @@
 #pragma once
 #include "cpu_quota_factory_fixture.h"
-#include "rhi/frontend/resource_texture_validation.h"
-#include "rhi/frontend/resource_whole_state_view.h"
+#include "rhi/frontend/resource/resource_texture_validation.h"
+#include "rhi/frontend/resource/resource_whole_state_view.h"
 
 #include <cassert>
 #include <cstdio>

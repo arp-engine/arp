@@ -107,7 +107,7 @@ bool storageTextureFormatProbe(id<MTLDevice> device, MTLPixelFormat format, NSSt
     return result;
 }
 
-bool softwareBvhProbe(id<MTLDevice> device)
+bool structuredStorageBufferPairProbe(id<MTLDevice> device)
 {
     NSString* source = @"#include <metal_stdlib>\nusing namespace metal;\n"
                         "struct BvhNode { uint leftChild; uint rightChild; };\n"
@@ -328,7 +328,7 @@ MetalRhiNativeFeatureProbe probeMetalRhiNativeFeatures()
             storageTextureFormatProbe(device, MTLPixelFormatRG16Float, @"half");
         probe.rgba16FloatStorageTexture =
             storageTextureFormatProbe(device, MTLPixelFormatRGBA16Float, @"half");
-        probe.sceneGeometryRayQuery = softwareBvhProbe(device);
+        probe.structuredStorageBufferPair = structuredStorageBufferPairProbe(device);
         MTLTextureDescriptor* depthDesc =
             [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
                                                                width:4

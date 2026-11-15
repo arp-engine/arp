@@ -1,12 +1,14 @@
 #include "3d/terrain/terrain_runtime.h"
 #include "assets/asset_pipeline.h"
 #include "renderer/renderer_result.h"
-#include "renderer/runtime_scene.h"
 #include "renderer/terrain_gpu_runtime.h"
+#include "scene/presentation/scene_resource_bindings.h"
 #include "tests/fixtures/flat_terrain_surface.h"
 
 #include <cassert>
 #include <memory>
+#include <string_view>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -27,10 +29,10 @@ int main()
     const RendererResult terminalResult{false, "descriptor allocation failed"};
     assert(!terminalResult.isDeferred());
 
-    RuntimeScene scene;
+    arp::scene::SceneResourceBindings scene;
     const auto mesh = scene.addMesh("tree_mesh");
     const auto material = scene.addMaterial("leaf_material");
-    const auto instance = scene.addInstance(RuntimeRenderableDesc{mesh, material, 0});
+    const auto instance = scene.addInstance(arp::scene::RuntimeRenderableDesc{mesh, material, 0});
     assert(mesh.valid());
     assert(material.valid());
     assert(instance.valid());
@@ -45,11 +47,58 @@ int main()
     assert(scene.meshAsset(registered) == &replacement);
     assert(scene.unloadMesh(registered));
     assert(scene.meshAsset(registered) == nullptr);
+
     assert(!scene.updateMesh(registered, &first));
 
     const auto next = scene.registerMesh("next_runtime_mesh", &first);
     assert(next.id != registered.id);
     assert(scene.meshAsset(registered) == nullptr);
+
+    unsigned wrongThreadRejected = 0;
+    std::thread foreign([&] {
+        const auto rejects = [&](auto operation) {
+            try {
+                operation();
+            } catch (const std::runtime_error& error) {
+                assert(std::string_view(error.what()) == "SCENE-RESOURCE-BINDINGS-WRONG-THREAD");
+                ++wrongThreadRejected;
+            }
+        };
+        rejects([&] {
+            (void)scene.meshAsset(next);
+        });
+        rejects([&] {
+            (void)scene.meshes();
+        });
+        rejects([&] {
+            (void)scene.meshCount();
+        });
+        rejects([&] {
+            (void)scene.unloadMesh(next);
+        });
+        rejects([&] {
+            (void)scene.registerMesh("foreign", &replacement);
+        });
+        rejects([&] {
+            (void)scene.registerTerrain(nullptr);
+        });
+        rejects([&] {
+            (void)scene.terrain({1});
+        });
+        rejects([&] {
+            arp::scene::SceneResourceBindings stolen(std::move(scene));
+        });
+        rejects([&] {
+            arp::scene::SceneResourceBindings foreignDestination;
+            foreignDestination = std::move(scene);
+        });
+        rejects([&] {
+            arp::scene::SceneResourceBindings foreignSource;
+            scene = std::move(foreignSource);
+        });
+    });
+    foreign.join();
+    assert(wrongThreadRejected == 10 && scene.meshAsset(next) == &first);
 
     auto terrainRuntime = arp::core::makeShared<arp::terrain::TerrainRuntime>();
     terrainRuntime->setTerrainSurface(std::make_shared<FlatTerrainSurface>());

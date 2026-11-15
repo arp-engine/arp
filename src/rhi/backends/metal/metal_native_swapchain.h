@@ -40,15 +40,18 @@ public:
 
     void completed(bool success, const char* diagnostics)
     {
-        pending_.fetch_sub(1u, std::memory_order_relaxed);
         if (success) {
             completions_.fetch_add(1u, std::memory_order_relaxed);
+            pending_.fetch_sub(1u, std::memory_order_release);
             return;
         }
-        failures_.fetch_add(1u, std::memory_order_relaxed);
-        totalFailures_.fetch_add(1u, std::memory_order_relaxed);
-        std::scoped_lock lock(mutex_);
-        lastDiagnostics_ = diagnostics ? diagnostics : "Metal drawable present failed";
+        {
+            std::scoped_lock lock(mutex_);
+            lastDiagnostics_ = diagnostics ? diagnostics : "Metal drawable present failed";
+            totalFailures_.fetch_add(1u, std::memory_order_relaxed);
+            failures_.fetch_add(1u, std::memory_order_release);
+        }
+        pending_.fetch_sub(1u, std::memory_order_release);
     }
 
     std::uint32_t pendingCount() const noexcept { return pending_.load(std::memory_order_acquire); }
@@ -80,7 +83,7 @@ private:
     std::atomic<std::uint32_t> failures_ = 0;
     std::atomic<std::uint32_t> totalFailures_ = 0;
     std::mutex mutex_;
-    std::string lastDiagnostics_;
+    core::pmr::String lastDiagnostics_{&core::defaultCpuMemoryResource()};
 };
 
 /// Backend-private completion credential for exactly one logical frame slot.

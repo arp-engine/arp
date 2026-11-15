@@ -1,5 +1,6 @@
-#include "rhi/frontend/memory_direct_object_budget.h"
-#include "rhi/frontend/memory_physical_budget_ledger.h"
+#include "rhi/frontend/diagnostics/telemetry_direct_objects.h"
+#include "rhi/frontend/memory/memory_direct_object_budget.h"
+#include "rhi/frontend/memory/memory_physical_budget_ledger.h"
 
 #include <cassert>
 

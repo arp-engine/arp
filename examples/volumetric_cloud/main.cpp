@@ -1,5 +1,6 @@
 #include "../../tests/fixtures/cloud/cloud_fixture.h"
 #include "../../tests/fixtures/cloud/cloud_reference_cases.h"
+#include "3d/cloud_render_capture.h"
 #include "3d/scene_3d.h"
 #include "core/diagnostics/frame_time_statistics.h"
 #include "core/io/file_io.h"
@@ -12,8 +13,11 @@
 #include "renderer/volumetric_cloud/cloud_scene_binding.h"
 #include "renderer/volumetric_cloud/volumetric_cloud_feature.h"
 #include "resource/cloud_asset_cooked.h"
+#include "resource/cloud_asset_resource.h"
 #include "resource/resource_contract.h"
 #include "rhi/backends/null/null_backend.h"
+#include "rhi/frontend/diagnostics/telemetry_direct_objects.h"
+#include "rhi/frontend/memory/memory_physical_budget_ledger.h"
 #include "rhi/semantics/command_lowering.h"
 #include "rhi/semantics/render_target_coordinates.h"
 
@@ -31,6 +35,11 @@ using namespace arp;
 namespace cloud = renderer::cloud;
 
 namespace {
+void require(const rhi::CommandValidationResult& result)
+{
+    result.status().requireSuccess();
+}
+
 template <class T> void require(const T& result)
 {
     if (!result.success)
@@ -183,17 +192,17 @@ Options parse(int argc, char** argv)
 
 struct Flight final : render_graph::PassSubmissionObserver {
     core::UniquePtr<render_graph::FrameGraph> graph;
-    std::shared_ptr<const rhi::GpuFence> completion;
+    std::shared_ptr<const rhi::GpuCompletion> completion;
     core::UniquePtr<rhi::GpuTextureView> view;
     core::UniquePtr<rhi::DescriptorSet> set;
 
     void onSubmitted(render_graph::PassSubmissionToken,
-        const std::shared_ptr<const rhi::GpuFence>& value) noexcept override
+        const std::shared_ptr<const rhi::GpuCompletion>& value) noexcept override
     {
         completion = value;
     }
 
-    bool ready() const { return !completion || completion->isSignaled(); }
+    bool ready() const { return !completion || completion->completed(); }
 };
 
 // Declared after graphs, so exception unwinding drains before graph destruction.
@@ -397,10 +406,25 @@ int run(const Options& o)
             binding.maxReferenceBytes = 128u;
             binding.maxCpuBytes = 64u * 1024u;
             binding.quota = core::makeShared<core::CpuMemoryQuota>(binding.maxCpuBytes);
-            requireCloud(cloud::CloudSceneBinding::create(
-                visibleQueue, *sceneResources, binding, request.sceneBinding));
-            request.sceneQueue = &visibleQueue;
-            request.sceneResources = sceneResources.get();
+            cloud::CloudResourceRequest source;
+            requireCloud(scene3d::CloudRenderCapture::captureRequest(
+                visibleQueue, binding.maxReferenceBytes, source));
+            std::shared_ptr<const cloud::CloudSceneBinding> snapshot;
+            requireCloud(
+                cloud::CloudSceneBinding::create(source, *sceneResources, binding, snapshot));
+            renderer::RenderResourceRegistry renderResources({1, 1, snapshot->ownedBytes(), 0});
+            const auto published = renderResources.publish({0, 1, 1}, snapshot);
+            if (published.status != renderer::RenderResourceStatus::Success)
+                throw std::runtime_error("CLOUD-DEMO-RENDER-RESOURCE");
+            renderer::RenderScene renderScene(1, &renderResources);
+            renderer::RenderSceneUpdateBatch batch(0);
+            batch.revision = 1;
+            batch.environment = renderer::RenderEnvironment{
+                renderer::RenderCloudState{source.layer, published.lease}};
+            if (renderScene.apply(batch) != renderer::RenderSceneStatus::Success
+                || renderScene.buildDrawPacket({}, request.scenePacket)
+                    != renderer::RenderSceneStatus::Success)
+                throw std::runtime_error("CLOUD-DEMO-RENDER-ENVIRONMENT");
         }
         return cloud_demo::runPreparedOffscreen(request);
     }
@@ -419,7 +443,9 @@ int run(const Options& o)
     rhi::PipelineLayoutDesc ld;
     ld.descriptorLayouts.push_back(bindings);
     ld.descriptorSets.push_back({0u, bindings.name});
-    auto layout = device->createPipelineLayout(ld);
+    auto objectCreation0 = device->createPipelineLayout(ld);
+    auto layout = (objectCreation0 ? std::move(objectCreation0).takeValue()
+                                   : decltype(std::move(objectCreation0).takeValue()){});
     if (!layout)
         throw std::runtime_error("CLOUD-DEMO-PIPELINE-LAYOUT");
     auto pd = renderer::detail::makeRenderPipelineDesc("Cloud.DemoPresent",
@@ -428,8 +454,13 @@ int run(const Options& o)
         swapchain ? system->colorFormat() : rhi::TextureFormat::Bgra8Unorm,
         extent);
     renderer::useDynamicRasterViewport(pd);
-    auto present = device->createRenderPipeline(pd);
-    auto arena = device->createDescriptorArena({"Cloud.DemoDescriptors", frameSlots, frameSlots});
+    auto objectCreation1 = device->createRenderPipeline(pd);
+    auto present = (objectCreation1 ? std::move(objectCreation1).takeValue()
+                                    : decltype(std::move(objectCreation1).takeValue()){});
+    auto objectCreation2 =
+        device->createDescriptorArena({"Cloud.DemoDescriptors", frameSlots, frameSlots});
+    auto arena = (objectCreation2 ? std::move(objectCreation2).takeValue()
+                                  : decltype(std::move(objectCreation2).takeValue()){});
     if (!present || !arena)
         throw std::runtime_error("CLOUD-DEMO-PIPELINE");
     core::UniquePtr<rhi::PipelineLayout> foregroundLayout;
@@ -451,7 +482,9 @@ int run(const Options& o)
         rhi::PipelineLayoutDesc layoutDesc;
         layoutDesc.descriptorLayouts.push_back(binding);
         layoutDesc.descriptorSets.push_back({0u, binding.name});
-        foregroundLayout = device->createPipelineLayout(layoutDesc);
+        auto objectCreation3 = device->createPipelineLayout(layoutDesc);
+        foregroundLayout = (objectCreation3 ? std::move(objectCreation3).takeValue()
+                                            : decltype(std::move(objectCreation3).takeValue()){});
         if (!foregroundLayout)
             throw std::runtime_error("CLOUD-REFERENCE-FOREGROUND-LAYOUT");
         auto pipeline = renderer::detail::makeRenderPipelineDesc(binding.name,
@@ -463,20 +496,30 @@ int run(const Options& o)
         pipeline.depthStencil.depthTestEnabled = pipeline.depthStencil.depthWriteEnabled = true;
         pipeline.depthStencil.depthCompare = rhi::CompareOp::Less;
         renderer::useDynamicRasterViewport(pipeline);
-        foregroundPipeline = device->createRenderPipeline(pipeline);
+        auto objectCreation4 = device->createRenderPipeline(pipeline);
+        foregroundPipeline = (objectCreation4 ? std::move(objectCreation4).takeValue()
+                                              : decltype(std::move(objectCreation4).takeValue()){});
         rhi::BufferDesc buffer;
         buffer.label = binding.name;
         buffer.sizeBytes = 16u;
         buffer.usage = rhi::ResourceUsage::UniformBuffer | rhi::ResourceUsage::CopyDst;
         buffer.memory = rhi::MemoryUsage::CpuToGpu;
         buffer.initialState = rhi::ResourceState::ShaderRead;
-        foregroundConstants = device->createBuffer(buffer);
-        foregroundArena = device->createDescriptorArena({binding.name, 1u, 1u});
+        auto bufferCreation0 = device->createBuffer(buffer);
+        foregroundConstants =
+            (bufferCreation0 ? std::move(bufferCreation0).takeValue()
+                             : decltype(std::move(bufferCreation0).takeValue()){});
+        auto objectCreation5 = device->createDescriptorArena({binding.name, 1u, 1u});
+        foregroundArena = (objectCreation5 ? std::move(objectCreation5).takeValue()
+                                           : decltype(std::move(objectCreation5).takeValue()){});
         if (!foregroundPipeline || !foregroundConstants || !foregroundArena)
             throw std::runtime_error("CLOUD-REFERENCE-FOREGROUND-RESOURCE");
         const std::array<float, 4u> color{.125f, .375f, .75f, .625f};
-        require(device->writeBuffer(*foregroundConstants, color.data(), sizeof(color)));
-        foregroundSet = foregroundArena->allocateDescriptorSet({binding.name, binding});
+        device->writeBuffer(*foregroundConstants, color.data(), sizeof(color)).requireSuccess();
+        auto descriptorCreation0 = foregroundArena->allocateDescriptorSet({binding.name, binding});
+        foregroundSet =
+            (descriptorCreation0 ? std::move(descriptorCreation0).takeValue()
+                                 : decltype(std::move(descriptorCreation0).takeValue()){});
         if (!foregroundSet)
             throw std::runtime_error("CLOUD-REFERENCE-FOREGROUND-SET");
         require(foregroundSet->write({0u,
@@ -487,7 +530,9 @@ int run(const Options& o)
     std::array<Flight, frameSlots> flights;
     DeviceDrain drain(*device);
     for (auto& f : flights) {
-        f.set = arena->allocateDescriptorSet({bindings.name, bindings});
+        auto descriptorCreation1 = arena->allocateDescriptorSet({bindings.name, bindings});
+        f.set = (descriptorCreation1 ? std::move(descriptorCreation1).takeValue()
+                                     : decltype(std::move(descriptorCreation1).takeValue()){});
         if (!f.set)
             throw std::runtime_error("CLOUD-DEMO-DESCRIPTOR");
     }
@@ -629,10 +674,12 @@ int run(const Options& o)
                 .executeRenderPass([&flight, &graph, handle = output.color, &present, extent](
                                        render_graph::RenderPassContext& rc) {
                     auto& texture = graph.texture(handle);
-                    flight.view = rc.device().createTextureView(texture,
+                    auto viewCreation = rc.device().createTextureView(texture,
                         {"Cloud.DemoPresentInput",
                             texture.desc().format,
                             rhi::TextureUsage::Sampled});
+                    viewCreation.status().requireSuccess();
+                    flight.view = std::move(viewCreation).takeValue();
                     if (!flight.view)
                         throw std::runtime_error("CLOUD-DEMO-TEXTURE-VIEW");
                     require(flight.set->write({0u,

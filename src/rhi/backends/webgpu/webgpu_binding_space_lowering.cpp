@@ -1,10 +1,8 @@
 #include "rhi/backends/webgpu/webgpu_binding_space_lowering.h"
 
-#include "rhi/frontend/bindless_shader_package.h"
-#include "rhi/frontend/pipeline_graphics_input.h"
-#include "rhi/frontend/pipeline_push_constant_abi_identity.h"
-#include "rhi/frontend/pipeline_single_entry_input.h"
-#include "rhi/semantics/bindless_pipeline_interface.h"
+#include "rhi/frontend/pipeline/pipeline_graphics_input.h"
+#include "rhi/frontend/pipeline/pipeline_push_constant_abi_identity.h"
+#include "rhi/frontend/pipeline/pipeline_single_entry_input.h"
 #include "shader/generated_shader_artifact_set.h"
 #include "shader/shader_pipeline_reflection_validator.h"
 #include "shader/shader_reflection_cache.h"
@@ -45,8 +43,6 @@ const rhi::ShaderReflectionBinding* findArtifactBinding(
     return nullptr;
 }
 
-rhi::DescriptorType descriptorTypeFromShaderBinding(shader::BindingType type);
-
 bool descriptorReflectionMatches(
     const shader::ShaderReflection& cached, const rhi::ShaderReflectionDesc& package)
 {
@@ -61,7 +57,7 @@ bool descriptorReflectionMatches(
                     && candidate.binding == cachedBinding.binding;
             });
         if (found == package.descriptorBindings.end()
-            || descriptorTypeFromShaderBinding(cachedBinding.type) != found->type
+            || rhi::descriptorTypeFromShaderBinding(cachedBinding.type) != found->type
             || cachedBinding.arrayCount != found->arrayCount
             || cachedBinding.stageMask != static_cast<std::uint32_t>(found->stages)
             || cachedBinding.subpassAttachmentIndex != found->subpassAttachmentIndex
@@ -70,27 +66,6 @@ bool descriptorReflectionMatches(
         }
     }
     return true;
-}
-
-rhi::DescriptorType descriptorTypeFromShaderBinding(shader::BindingType type)
-{
-    switch (type) {
-    case shader::BindingType::UniformBuffer:
-        return rhi::DescriptorType::UniformBuffer;
-    case shader::BindingType::StorageBuffer:
-        return rhi::DescriptorType::StorageBuffer;
-    case shader::BindingType::ReadOnlyStorageBuffer:
-        return rhi::DescriptorType::ReadOnlyStorageBuffer;
-    case shader::BindingType::SampledTexture:
-        return rhi::DescriptorType::SampledTexture;
-    case shader::BindingType::StorageTexture:
-        return rhi::DescriptorType::StorageTexture;
-    case shader::BindingType::Sampler:
-        return rhi::DescriptorType::Sampler;
-    case shader::BindingType::InputAttachment:
-        return rhi::DescriptorType::InputAttachment;
-    }
-    return rhi::DescriptorType::UniformBuffer;
 }
 
 WebGpuBindingSpaceLoweringLoadResult lowerWebGpuBindingSpaceReflection(
@@ -173,7 +148,7 @@ WebGpuBindingSpaceLoweringLoadResult lowerWebGpuBindingSpaceReflection(
         result.lowering.artifactBindings.push_back({
             source.set,
             source.binding,
-            descriptorTypeFromShaderBinding(source.type),
+            *rhi::descriptorTypeFromShaderBinding(source.type),
             static_cast<rhi::ShaderStage>(source.stageMask),
             source.arrayCount,
             source.subpassAttachmentIndex,
@@ -181,6 +156,11 @@ WebGpuBindingSpaceLoweringLoadResult lowerWebGpuBindingSpaceReflection(
         });
     }
     for (const auto& source : module.reflection.webGpuBindingSpace) {
+        const auto type = rhi::descriptorTypeFromShaderBinding(source.physicalType);
+        if (!type) {
+            result.diagnostics = "RHI-SHADER-BINDING-TYPE-UNSUPPORTED";
+            return result;
+        }
         result.lowering.entries.push_back({
             core::pmr::String(source.name, &core::defaultCpuMemoryResource()),
             source.set,
@@ -188,7 +168,7 @@ WebGpuBindingSpaceLoweringLoadResult lowerWebGpuBindingSpaceReflection(
             source.group,
             source.webGpuBinding,
             source.active,
-            descriptorTypeFromShaderBinding(source.physicalType),
+            *type,
             rhi::semantics::SubpassInputLoadSemantics::CurrentFragment,
             source.loadSemantics == "CurrentFragment",
             source.requiresSampler,
@@ -241,357 +221,7 @@ WebGpuBindingSpaceLoweringLoadResult loadOriginalWebGpuGraphicsBindingSpaceLower
     return lowerWebGpuBindingSpaceReflection(input->package(), input->artifact()->module());
 }
 
-WebGpuBindingSpaceLoweringLoadResult loadBindlessWebGpuBindingSpaceLowering(
-    const rhi::BindlessShaderPackage& package,
-    std::string_view entry,
-    rhi::ShaderStage stage,
-    bool explicitPush)
-{
-    WebGpuBindingSpaceLoweringLoadResult result;
-    core::StringView wgslBytes;
-    if (!rhi::selectBindlessEmulatedWgsl(package, entry, stage, wgslBytes, result.diagnostics))
-        return result;
-    const auto module = std::find_if(
-        package.modules().begin(), package.modules().end(), [&](const auto& candidate) {
-            return candidate.entry == entry;
-        });
-    if (module == package.modules().end()) {
-        result.diagnostics = "RHI-BINDLESS-WEBGPU-ENTRY-MISMATCH";
-        return result;
-    }
-    const auto& reflection = module->reflection.reflection;
-    if (reflection.webGpuBindingSpaceStatus != "Available"
-        || reflection.webGpuBindingSpaceContractVersion != kContractVersion
-        || (reflection.pushConstantSizeBytes != 0u && !explicitPush)) {
-        result.diagnostics = "RHI-BINDLESS-WEBGPU-LOWERING-UNAVAILABLE";
-        return result;
-    }
-    result.lowering.contractVersion = reflection.webGpuBindingSpaceContractVersion;
-    result.lowering.physicalGroupCount = reflection.webGpuBindingSpaceGroupCount;
-    result.lowering.pushConstantGroup = reflection.pushConstantWebGpuBindingGroup;
-    result.lowering.pushConstantBinding = reflection.pushConstantWebGpuBindingIndex;
-    std::uint32_t highestGroup = 0;
-    bool hasActiveGroup = false;
-    for (const auto& source : reflection.bindings) {
-        const auto* domain = rhi::semantics::BindlessPipelineInterfaceContract::descriptorLayout(
-            package.artifact(), source.set);
-        if (!domain) {
-            result.diagnostics = "RHI-BINDLESS-WEBGPU-REFLECTION-MISMATCH";
-            return result;
-        }
-        const auto physical = std::find_if(
-            domain->bindings.begin(), domain->bindings.end(), [&](const auto& candidate) {
-                return candidate.binding == source.binding;
-            });
-        if (physical == domain->bindings.end()
-            || physical->type != descriptorTypeFromShaderBinding(source.type)
-            || physical->arrayCount != source.arrayCount
-            || (static_cast<std::uint32_t>(physical->stages) & source.stageMask)
-                != source.stageMask) {
-            result.diagnostics = "RHI-BINDLESS-WEBGPU-REFLECTION-MISMATCH";
-            return result;
-        }
-        result.lowering.artifactBindings.push_back({
-            source.set,
-            source.binding,
-            descriptorTypeFromShaderBinding(source.type),
-            static_cast<rhi::ShaderStage>(source.stageMask),
-            source.arrayCount,
-            source.subpassAttachmentIndex,
-            source.depthTexture,
-        });
-    }
-    for (const auto& source : reflection.webGpuBindingSpace) {
-        if (!source.active)
-            continue;
-        const auto logical = std::find_if(
-            reflection.bindings.begin(), reflection.bindings.end(), [&](const auto& candidate) {
-                return candidate.set == source.set && candidate.binding == source.binding;
-            });
-        if (logical == reflection.bindings.end() || source.physicalType != logical->type
-            || source.arrayElement != 0u || source.capacity != logical->arrayCount
-            || source.capacity != 1u || source.group >= result.lowering.physicalGroupCount
-            || source.webGpuBinding == UINT32_MAX || !source.loadSemantics.empty()) {
-            result.diagnostics = "RHI-BINDLESS-WEBGPU-SCALAR-MAPPING-MISMATCH";
-            return result;
-        }
-        for (const auto& existing : result.lowering.entries) {
-            if ((existing.set == source.set && existing.binding == source.binding)
-                || (existing.group == source.group
-                    && existing.webGpuBinding == source.webGpuBinding)) {
-                result.diagnostics = "RHI-BINDLESS-WEBGPU-SCALAR-MAPPING-MISMATCH";
-                return result;
-            }
-        }
-        result.lowering.entries.push_back({
-            core::pmr::String(source.name, &core::defaultCpuMemoryResource()),
-            source.set,
-            source.binding,
-            source.group,
-            source.webGpuBinding,
-            true,
-            descriptorTypeFromShaderBinding(source.physicalType),
-            rhi::semantics::SubpassInputLoadSemantics::CurrentFragment,
-            false,
-            source.requiresSampler,
-            source.depthTexture,
-            source.arrayElement,
-            source.capacity,
-        });
-        highestGroup = std::max(highestGroup, source.group);
-        hasActiveGroup = true;
-    }
-    for (const auto& logical : reflection.bindings) {
-        if (std::none_of(result.lowering.entries.begin(),
-                result.lowering.entries.end(),
-                [&](const auto& source) {
-                    return source.set == logical.set && source.binding == logical.binding;
-                })) {
-            result.diagnostics = "RHI-BINDLESS-WEBGPU-SCALAR-MAPPING-MISMATCH";
-            return result;
-        }
-    }
-    if (reflection.pushConstantSizeBytes) {
-        if (reflection.pushConstantContractVersion != "AtomicFullBlockPush/1"
-            || reflection.pushConstantWebGpuBindingGroup == UINT32_MAX
-            || reflection.pushConstantWebGpuBindingIndex == UINT32_MAX) {
-            result.diagnostics = "RHI-BINDLESS-WEBGPU-PUSH-MAPPING";
-            return result;
-        }
-        highestGroup = std::max(highestGroup, reflection.pushConstantWebGpuBindingGroup);
-        hasActiveGroup = true;
-    }
-    if ((hasActiveGroup && result.lowering.physicalGroupCount != highestGroup + 1u)
-        || (!hasActiveGroup && result.lowering.physicalGroupCount != 0u)) {
-        result.diagnostics = "RHI-BINDLESS-WEBGPU-GROUP-COUNT-MISMATCH";
-        return result;
-    }
-    result.success = true;
-    return result;
-}
-
-namespace {
-rhi::ValidationResult buildBindlessActiveLayout(const rhi::BindlessShaderArtifact& artifact,
-    const rhi::ShaderReflectionDesc& reflection,
-    rhi::ShaderStage stages,
-    rhi::PipelineLayoutDesc& layout)
-{
-    for (const auto& reflected : reflection.descriptorBindings) {
-        const auto* domain = rhi::semantics::BindlessPipelineInterfaceContract::descriptorLayout(
-            artifact, reflected.set);
-        if (!domain || reflected.stages == rhi::ShaderStage::None
-            || (reflected.stages & stages) != reflected.stages)
-            return {false, "RHI-BINDLESS-WEBGPU-ACTIVE-REFLECTION-MISMATCH"};
-        const auto binding = std::find_if(
-            domain->bindings.begin(), domain->bindings.end(), [&](const auto& candidate) {
-                return candidate.binding == reflected.binding;
-            });
-        if (binding == domain->bindings.end())
-            return {false, "RHI-BINDLESS-WEBGPU-ACTIVE-REFLECTION-MISMATCH"};
-        auto selected = *binding;
-        selected.stages = reflected.stages;
-        const auto mapping = std::find_if(
-            layout.descriptorSets.begin(), layout.descriptorSets.end(), [&](const auto& set) {
-                return set.set == reflected.set;
-            });
-        if (mapping == layout.descriptorSets.end()) {
-            rhi::DescriptorLayoutDesc active;
-            active.name = domain->name;
-            active.bindings.push_back(std::move(selected));
-            layout.descriptorLayouts.push_back(std::move(active));
-            layout.descriptorSets.push_back({reflected.set, domain->name});
-        } else {
-            const auto active = std::find_if(layout.descriptorLayouts.begin(),
-                layout.descriptorLayouts.end(),
-                [&](const auto& candidate) {
-                    return candidate.name == mapping->layoutName;
-                });
-            active->bindings.push_back(std::move(selected));
-        }
-    }
-    return {true, {}};
-}
-} // namespace
-
-WebGpuBindlessComputeInterface prepareBindlessWebGpuComputeInterface(
-    const rhi::BindlessShaderPackage& package, std::string_view entry)
-{
-    WebGpuBindlessComputeInterface result;
-    const auto lowered =
-        loadBindlessWebGpuBindingSpaceLowering(package, entry, rhi::ShaderStage::Compute);
-    if (!lowered.success) {
-        result.diagnostics = lowered.diagnostics;
-        return result;
-    }
-    result.lowering = lowered.lowering;
-    result.shader.label = package.artifact().physicalLayout.name;
-    result.shader.generatedReflectionHydrated = true;
-    if (!rhi::appendBindlessShaderEntry(
-            package, entry, rhi::ShaderStage::Compute, result.shader, result.diagnostics))
-        return result;
-
-    const auto active = buildBindlessActiveLayout(
-        package.artifact(), result.shader.reflection, rhi::ShaderStage::Compute, result.layout);
-    if (!active.success) {
-        result.diagnostics = active.diagnostics;
-        return result;
-    }
-    const auto layoutValidation = rhi::validatePipelineLayout(result.layout);
-    if (!layoutValidation.success) {
-        result.diagnostics = layoutValidation.diagnostics;
-        return result;
-    }
-    const auto reflectionValidation =
-        rhi::validatePipelineLayoutAgainstShaderReflection(result.layout, result.shader.reflection);
-    if (!reflectionValidation.success) {
-        result.diagnostics = reflectionValidation.diagnostics;
-        return result;
-    }
-    const auto loweringValidation = validateWebGpuBindingSpaceLowering(result.layout,
-        result.shader.reflection,
-        result.lowering,
-        result.lowering.pushConstantGroup);
-    if (!loweringValidation.success) {
-        result.diagnostics = loweringValidation.diagnostics;
-        return result;
-    }
-    result.success = true;
-    return result;
-}
-
-WebGpuBindlessRenderInterface prepareBindlessWebGpuRenderInterface(
-    const rhi::BindlessShaderPackage& package,
-    std::string_view vertexEntry,
-    std::string_view fragmentEntry,
-    const std::shared_ptr<const rhi::BindlessShaderPackage>& pushOwner)
-{
-    WebGpuBindlessRenderInterface result;
-    const auto vertex = loadBindlessWebGpuBindingSpaceLowering(
-        package, vertexEntry, rhi::ShaderStage::Vertex, bool(pushOwner));
-    if (!vertex.success) {
-        result.diagnostics = vertex.diagnostics;
-        return result;
-    }
-    const auto fragment = loadBindlessWebGpuBindingSpaceLowering(
-        package, fragmentEntry, rhi::ShaderStage::Fragment, bool(pushOwner));
-    if (!fragment.success) {
-        result.diagnostics = fragment.diagnostics;
-        return result;
-    }
-    result.shader.label = package.artifact().physicalLayout.name;
-    result.shader.generatedReflectionHydrated = true;
-    if (pushOwner) {
-        if (pushOwner.get() != &package) {
-            result.diagnostics = "RHI-BINDLESS-WEBGPU-PUSH-PACKAGE-OWNER";
-            return result;
-        }
-        rhi::BindlessGraphicsPipelineEntries selected;
-        const auto composed = rhi::BindlessGraphicsPipelineEntries::compose(
-            pushOwner, vertexEntry, fragmentEntry, result.shader, result.layout, selected);
-        if (!composed.success) {
-            result.diagnostics = composed.diagnostics;
-            return result;
-        }
-    } else if (!rhi::appendBindlessShaderEntry(package,
-                   vertexEntry,
-                   rhi::ShaderStage::Vertex,
-                   result.shader,
-                   result.diagnostics)
-        || !rhi::appendBindlessShaderEntry(
-            package, fragmentEntry, rhi::ShaderStage::Fragment, result.shader, result.diagnostics))
-        return result;
-
-    result.lowering = fragment.lowering;
-    if (pushOwner) {
-        // The authenticated selected interface also covers vertex-only push.
-        // Its merged slot is authoritative when Fragment declares no block.
-        result.lowering.pushConstantGroup = result.shader.reflection.pushConstantWebGpuBindingGroup;
-        result.lowering.pushConstantBinding =
-            result.shader.reflection.pushConstantWebGpuBindingIndex;
-    }
-    result.lowering.physicalGroupCount =
-        std::max(vertex.lowering.physicalGroupCount, fragment.lowering.physicalGroupCount);
-    for (const auto& entry : vertex.lowering.entries) {
-        const auto existing = std::find_if(result.lowering.entries.begin(),
-            result.lowering.entries.end(),
-            [&](const auto& candidate) {
-                return candidate.set == entry.set && candidate.binding == entry.binding;
-            });
-        if (existing != result.lowering.entries.end()) {
-            if (existing->group != entry.group || existing->webGpuBinding != entry.webGpuBinding
-                || existing->physicalType != entry.physicalType
-                || existing->capacity != entry.capacity
-                || existing->arrayElement != entry.arrayElement
-                || existing->requiresSampler != entry.requiresSampler
-                || existing->depthTexture != entry.depthTexture
-                || existing->hasLoadSemantics != entry.hasLoadSemantics
-                || existing->loadSemantics != entry.loadSemantics) {
-                result.diagnostics = "RHI-BINDLESS-WEBGPU-RENDER-MAPPING-MISMATCH";
-                return result;
-            }
-        } else {
-            if (std::any_of(result.lowering.entries.begin(),
-                    result.lowering.entries.end(),
-                    [&](const auto& candidate) {
-                        return candidate.group == entry.group
-                            && candidate.webGpuBinding == entry.webGpuBinding;
-                    })) {
-                result.diagnostics = "RHI-BINDLESS-WEBGPU-RENDER-MAPPING-MISMATCH";
-                return result;
-            }
-            result.lowering.entries.push_back(entry);
-        }
-    }
-    for (const auto& binding : vertex.lowering.artifactBindings) {
-        const auto existing = std::find_if(result.lowering.artifactBindings.begin(),
-            result.lowering.artifactBindings.end(),
-            [&](const auto& candidate) {
-                return candidate.set == binding.set && candidate.binding == binding.binding;
-            });
-        if (existing == result.lowering.artifactBindings.end()) {
-            result.lowering.artifactBindings.push_back(binding);
-        } else if (existing->type != binding.type || existing->arrayCount != binding.arrayCount
-            || existing->subpassAttachmentIndex != binding.subpassAttachmentIndex
-            || existing->depthTexture != binding.depthTexture) {
-            result.diagnostics = "RHI-BINDLESS-WEBGPU-RENDER-REFLECTION-MISMATCH";
-            return result;
-        } else {
-            existing->stages = existing->stages | binding.stages;
-        }
-    }
-    auto activeLayout = rhi::PipelineLayoutDesc{};
-    const auto active = buildBindlessActiveLayout(package.artifact(),
-        result.shader.reflection,
-        rhi::ShaderStage::Vertex | rhi::ShaderStage::Fragment,
-        activeLayout);
-    if (!active.success) {
-        result.diagnostics = active.diagnostics;
-        return result;
-    }
-    activeLayout.pushConstantRanges = result.layout.pushConstantRanges;
-    result.layout = std::move(activeLayout);
-    const auto layoutValidation = rhi::validatePipelineLayout(result.layout);
-    if (!layoutValidation.success) {
-        result.diagnostics = layoutValidation.diagnostics;
-        return result;
-    }
-    const auto reflectionValidation =
-        rhi::validatePipelineLayoutAgainstShaderReflection(result.layout, result.shader.reflection);
-    if (!reflectionValidation.success) {
-        result.diagnostics = reflectionValidation.diagnostics;
-        return result;
-    }
-    const auto loweringValidation = validateWebGpuBindingSpaceLowering(result.layout,
-        result.shader.reflection,
-        result.lowering,
-        result.lowering.pushConstantGroup);
-    if (!loweringValidation.success) {
-        result.diagnostics = loweringValidation.diagnostics;
-        return result;
-    }
-    result.success = true;
-    return result;
-}
+namespace {} // namespace
 
 rhi::ValidationResult validateWebGpuBindingSpaceLowering(const rhi::PipelineLayoutDesc& layout,
     const rhi::ShaderReflectionDesc& logicalReflection,

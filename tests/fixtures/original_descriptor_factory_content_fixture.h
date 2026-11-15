@@ -1,7 +1,7 @@
 #pragma once
 #include "cpu_quota_factory_fixture.h"
 #include "descriptor_buffer_binding_range_fixture.h"
-#include "rhi/frontend/descriptor_set_validation.h"
+#include "rhi/frontend/descriptor/descriptor_set_validation.h"
 #include "rhi/gpu_device.h"
 
 #include <cassert>
@@ -76,8 +76,8 @@ public:
         auto domain = quota(), metadata = quota(), objects = quota();
         auto original = create();
         assert(original);
-        assert(!original->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, domain));
-        assert(!original->prepareOriginalResourceRegistration(policy(), metadata));
+        assert(original->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, domain).ok());
+        assert(original->prepareOriginalResourceRegistration(policy(), metadata).ok());
         rhi::DescriptorArenaDesc arenaDesc;
         arenaDesc.label = "OriginalDescriptorArena";
         arenaDesc.maxSets = 2u;
@@ -93,7 +93,7 @@ public:
         const auto arenaPeak = pressure.measure(arenaFactory);
         auto unique = arenaFactory();
         assert(unique);
-        auto arena = core::shareUnique(std::move(unique));
+        auto arena = core::shareUnique(std::move(unique).takeValue());
         assert(arena->sharedOwnerMatches(arena));
         rhi::DescriptorSetDesc setDesc;
         setDesc.label = "OriginalDescriptorSet";
@@ -144,28 +144,31 @@ public:
         {
             core::CpuMemoryQuotaLease full(metadata, bytes - baseline);
             assert(full.charged());
-            assert(!setFactory());
-            is(original->lastOriginalResourceRegistrationDiagnostic().data(),
-                "RHI-ORIGINAL-REGISTRATION-ALLOCATION");
+            auto exhausted = setFactory();
+            assert(!exhausted);
+            is(exhausted.status().diagnosticId(), "RHI-ORIGINAL-REGISTRATION-ALLOCATION");
             assert(arena->stats().allocatedSets == allocations.allocatedSets
                 && arena->stats().allocatedDescriptors == allocations.allocatedDescriptors);
         }
         auto forged = std::shared_ptr<rhi::DescriptorArena>(objects, arena.get());
-        assert(!original->allocateOriginalDescriptorSet(forged, setDesc));
-        is(original->lastOriginalResourceRegistrationDiagnostic().data(),
-            "RHI-ORIGINAL-DESCRIPTOR-ARENA-OWNER");
+        auto forgedArenaFailure = original->allocateOriginalDescriptorSet(forged, setDesc);
+        assert(!forgedArenaFailure);
+        is(forgedArenaFailure.status().diagnosticId(), "RHI-ORIGINAL-DESCRIPTOR-ARENA-OWNER");
         auto foreign = create();
-        assert(foreign && !foreign->allocateOriginalDescriptorSet(arena, setDesc));
-        is(foreign->lastOriginalResourceRegistrationDiagnostic().data(),
-            "RHI-ORIGINAL-REGISTRATION-UNPREPARED");
+        assert(foreign);
+        auto unprepared = foreign->allocateOriginalDescriptorSet(arena, setDesc);
+        assert(!unprepared);
+        is(unprepared.status().diagnosticId(), "RHI-ORIGINAL-REGISTRATION-UNPREPARED");
         auto foreignDomain = quota(), foreignMetadata = quota();
-        assert(!foreign->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, foreignDomain));
-        assert(!foreign->prepareOriginalResourceRegistration(policy(), foreignMetadata));
-        assert(!foreign->allocateOriginalDescriptorSet(arena, setDesc));
-        is(foreign->lastOriginalResourceRegistrationDiagnostic().data(),
+        assert(
+            foreign->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, foreignDomain).ok());
+        assert(foreign->prepareOriginalResourceRegistration(policy(), foreignMetadata).ok());
+        auto foreignDeviceFailure = foreign->allocateOriginalDescriptorSet(arena, setDesc);
+        assert(!foreignDeviceFailure);
+        is(foreignDeviceFailure.status().diagnosticId(),
             "RHI-ORIGINAL-REGISTRATION-FOREIGN-DEVICE");
-        auto set = setFactory();
-        auto table = tableFactory();
+        auto set = setFactory().takeValue();
+        auto table = tableFactory().takeValue();
         assert(set && table);
         assert(!original->validateOriginalResourceRegistration(*set)
             && !original->validateOriginalResourceRegistration(*table));
@@ -176,9 +179,9 @@ public:
         assert(table->originalResourceRegistration().matchesParent(
             arena->originalResourceRegistration()));
         assert(set->allocationEpochTicket().sameCurrentEpoch(arena->allocationEpochTicket()));
-        assert(!setFactory());
-        is(original->lastOriginalResourceRegistrationDiagnostic().data(),
-            "RHI-ORIGINAL-REGISTRATION-KIND-CAPACITY");
+        auto capacityFailure = setFactory();
+        assert(!capacityFailure);
+        is(capacityFailure.status().diagnosticId(), "RHI-ORIGINAL-REGISTRATION-KIND-CAPACITY");
         // Content observations are facts only; no ordinary observation is
         // adopted into the original registry or used as Source authority.
         auto contentDevice = create();
@@ -203,6 +206,11 @@ public:
         const auto backend = original->backend();
         original.reset();
         foreign.reset();
+        is(forgedArenaFailure.status().diagnosticId(), "RHI-ORIGINAL-DESCRIPTOR-ARENA-OWNER");
+        is(unprepared.status().diagnosticId(), "RHI-ORIGINAL-REGISTRATION-UNPREPARED");
+        is(foreignDeviceFailure.status().diagnosticId(),
+            "RHI-ORIGINAL-REGISTRATION-FOREIGN-DEVICE");
+        is(capacityFailure.status().diagnosticId(), "RHI-ORIGINAL-REGISTRATION-KIND-CAPACITY");
         assert(!domain->liveBytes() && !metadata->liveBytes() && !objects->liveBytes()
             && !foreignDomain->liveBytes() && !foreignMetadata->liveBytes());
         verifyOwnerAndVersion(create, arenaDesc, setDesc);
@@ -222,25 +230,25 @@ public:
         rhi::DescriptorArenaDesc desc;
         desc.maxSets = 2u;
         desc.maxDescriptors = 4u;
-        auto arena = device.createDescriptorArena(desc);
+        auto arena = device.createDescriptorArena(desc).takeValue();
         assert(arena);
         rhi::DescriptorLayoutDesc layout;
         layout.name = "ExactDescriptorContent";
         layout.bindings.push_back(
             {7u, rhi::DescriptorType::UniformBuffer, rhi::ShaderStage::Compute, 2u});
-        auto set = arena->allocateDescriptorSet({"ExactSet", layout});
+        auto set = arena->allocateDescriptorSet({"ExactSet", layout}).takeValue();
         rhi::DescriptorTableDesc td;
         td.label = "ExactTable";
         td.type = rhi::DescriptorType::UniformBuffer;
         td.stages = rhi::ShaderStage::Compute;
         td.capacity = 2u;
-        auto table = arena->allocateDescriptorTable(td);
+        auto table = arena->allocateDescriptorTable(td).takeValue();
         assert(set && table);
         is(device.validateOriginalResourceRegistration(*set), "RHI-ORIGINAL-REGISTRATION-EXPIRED");
         rhi::BufferDesc bd;
         bd.sizeBytes = 64u;
         bd.usage = rhi::ResourceUsage::UniformBuffer;
-        auto buffer = device.createBuffer(bd);
+        auto buffer = device.createBuffer(bd).takeValue();
         assert(buffer);
         const char* diagnostic = nullptr;
         assert(!set->observeSuccessfulBindingWrite(7u, 1u, diagnostic));
@@ -311,20 +319,24 @@ public:
         auto domain = quota(), metadata = quota(), subscription = quota();
         auto device = create();
         assert(device);
-        assert(!device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, domain));
-        assert(!device->prepareOriginalDeviceNativeLoss(
-            {{1u, true, 1u, 1u, bytes}, 1u}, subscription));
-        assert(!device->prepareOriginalResourceRegistration(policy(), metadata));
+        assert(device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, domain).ok());
+        assert(
+            device->prepareOriginalDeviceNativeLoss({{1u, true, 1u, 1u, bytes}, 1u}, subscription)
+                .ok());
+        assert(device->prepareOriginalResourceRegistration(policy(), metadata).ok());
         assert(!CpuQuotaFactoryFixture::verifyHotNoAllocation(
             std::array{domain, metadata}, [&]() noexcept {
-                assert(!device->createOriginalDescriptorArena({}));
-                is(device->lastOriginalResourceRegistrationDiagnostic().data(),
+                auto arenaLossFailure = device->createOriginalDescriptorArena({});
+                assert(!arenaLossFailure);
+                is(arenaLossFailure.status().diagnosticId(),
                     "RHI-ORIGINAL-DESCRIPTOR-NATIVE-LOSS-JOIN-MISSING");
-                assert(!device->allocateOriginalDescriptorSet({}, {}));
-                is(device->lastOriginalResourceRegistrationDiagnostic().data(),
+                auto setLossFailure = device->allocateOriginalDescriptorSet({}, {});
+                assert(!setLossFailure);
+                is(setLossFailure.status().diagnosticId(),
                     "RHI-ORIGINAL-DESCRIPTOR-NATIVE-LOSS-JOIN-MISSING");
-                assert(!device->allocateOriginalDescriptorTable({}, {}));
-                is(device->lastOriginalResourceRegistrationDiagnostic().data(),
+                auto tableLossFailure = device->allocateOriginalDescriptorTable({}, {});
+                assert(!tableLossFailure);
+                is(tableLossFailure.status().diagnosticId(),
                     "RHI-ORIGINAL-DESCRIPTOR-NATIVE-LOSS-JOIN-MISSING");
                 return static_cast<const char*>(nullptr);
             }));
@@ -343,31 +355,34 @@ private:
         auto domain = quota(), metadata = quota();
         auto device = create();
         assert(device);
-        assert(!device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, domain));
+        assert(device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, domain).ok());
         auto b = policy();
         b.maxRetainedOwners = 7u; // fixed3 + arena2 leaves a child one owner short.
-        assert(!device->prepareOriginalResourceRegistration(b, metadata));
-        auto arena = core::shareUnique(device->createOriginalDescriptorArena(arenaDesc));
+        assert(device->prepareOriginalResourceRegistration(b, metadata).ok());
+        auto arena =
+            core::shareUnique(device->createOriginalDescriptorArena(arenaDesc).takeValue());
         assert(arena);
-        assert(!device->allocateOriginalDescriptorSet(arena, setDesc));
-        is(device->lastOriginalResourceRegistrationDiagnostic().data(),
+        auto ownerCapacityFailure = device->allocateOriginalDescriptorSet(arena, setDesc);
+        assert(!ownerCapacityFailure);
+        is(ownerCapacityFailure.status().diagnosticId(),
             "RHI-ORIGINAL-REGISTRATION-OWNER-CAPACITY");
         assert(!arena->stats().allocatedSets && !arena->stats().allocatedDescriptors);
         device->retireOriginalDeviceLifetime();
-        assert(!device->allocateOriginalDescriptorSet(arena, setDesc));
-        is(device->lastOriginalResourceRegistrationDiagnostic().data(),
-            "RHI-ORIGINAL-DEVICE-LIFETIME-RETIRED");
+        auto retiredFailure = device->allocateOriginalDescriptorSet(arena, setDesc);
+        assert(!retiredFailure);
+        is(retiredFailure.status().diagnosticId(), "RHI-ORIGINAL-DEVICE-LIFETIME-RETIRED");
         arena.reset();
         device.reset();
         assert(!domain->liveBytes() && !metadata->liveBytes());
         for (const auto version : {1u, 2u}) {
             device = create();
             assert(device
-                && !device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, domain));
+                && device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, domain).ok());
             b = {version, true, 1u, 0u, 0u, 5u, bytes};
-            assert(!device->prepareOriginalResourceRegistration(b, metadata));
-            assert(!device->createOriginalDescriptorArena(arenaDesc));
-            is(device->lastOriginalResourceRegistrationDiagnostic().data(),
+            assert(device->prepareOriginalResourceRegistration(b, metadata).ok());
+            auto versionFailure = device->createOriginalDescriptorArena(arenaDesc);
+            assert(!versionFailure);
+            is(versionFailure.status().diagnosticId(),
                 "RHI-ORIGINAL-REGISTRATION-DESCRIPTOR-VERSION");
             device.reset();
             assert(!domain->liveBytes() && !metadata->liveBytes());

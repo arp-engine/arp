@@ -291,7 +291,7 @@ std::shared_ptr<WebGpuNativeTexturePayload> WebGpuNativeSwapchainPayload::takeCa
             currentTexture,
             impl_->lastIssuedCanvas))
         return nullptr;
-    const auto stateDesc = WebGpuCanvasTextureContract::describe(impl_->desc);
+    const auto stateDesc = describeTexture(impl_->desc);
     releaseTexture(impl_->lastIssuedCanvas);
     wgpuTextureAddRef(currentTexture);
     impl_->lastIssuedCanvas = currentTexture;

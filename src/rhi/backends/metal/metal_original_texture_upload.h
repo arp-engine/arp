@@ -2,8 +2,8 @@
 #include "core/ownership/external_object_slot.h"
 #include "rhi/backends/metal/metal_native_resources.h"
 #include "rhi/backends/metal/metal_original_command_custody.h"
-#include "rhi/frontend/command_recording.h"
-#include "rhi/frontend/command_texture_upload_staging.h"
+#include "rhi/frontend/command/command_recording.h"
+#include "rhi/frontend/command/command_texture_upload_staging.h"
 
 namespace arp::rhi_metal {
 class MetalRhiResourceRegistry;

@@ -3,13 +3,14 @@
 #include "rhi/backends/vulkan/vulkan_bindless_root.h"
 #include "rhi/backends/vulkan/vulkan_native_commands.h"
 #include "rhi/backends/vulkan/vulkan_original_bindless_command.h"
-#include "rhi/frontend/bindless_compute_binding.h"
-#include "rhi/frontend/bindless_graphics_binding.h"
-#include "rhi/frontend/bindless_shader_package.h"
-#include "rhi/frontend/bindless_snapshot.h"
-#include "rhi/frontend/command_indirect_commands.h"
+#include "rhi/frontend/bindless/bindless_compute_binding.h"
+#include "rhi/frontend/bindless/bindless_graphics_binding.h"
+#include "rhi/frontend/bindless/bindless_shader_package.h"
+#include "rhi/frontend/bindless/bindless_snapshot.h"
+#include "rhi/frontend/model/command_indirect_commands.h"
 #include "rhi/gpu_bindless.h"
 #include "rhi/gpu_extensions.h"
+#include "rhi/semantics/vulkan_device_capability_query.h"
 #include "tests/fixtures/original_bindless_root_source_fixture.h"
 #include "tests/fixtures/original_graphics_runtime_memory_fixture.h"
 #include "tests/fixtures/original_storage_root_closure_fixture.h"
@@ -34,9 +35,33 @@
 #include <cstring>
 #include <filesystem>
 #include <iostream>
+#include <utility>
 #include <vector>
 
 using RootFenceNegativeObservation = arp::test::RootFenceNegativeObservation;
+
+// Observe the actual declaration reads without changing the declarations.
+class CountedBindingAccesses final : public arp::rhi::BindlessAccessDeclarations {
+public:
+    explicit CountedBindingAccesses(const arp::rhi::BindlessAccessDeclarations& source)
+        : source_(source)
+    {}
+
+    bool valid() const noexcept override { return source_.valid(); }
+
+    std::size_t size() const noexcept override { return source_.size(); }
+
+    bool read(std::size_t index, arp::rhi::BindlessResourceAccess& value) const override
+    {
+        ++reads;
+        return source_.read(index, value);
+    }
+
+    mutable std::size_t reads = 0u;
+
+private:
+    const arp::rhi::BindlessAccessDeclarations& source_;
+};
 
 struct VulkanRootFenceFixture {
     static constexpr bool enabled = true;
@@ -48,6 +73,7 @@ struct VulkanRootFenceFixture {
     bool deviceIdleDrain = false;
     bool rejectInvocation = false;
     std::array<std::uint32_t, 2u> expectedCounters{14u, 16u};
+    bool retirementCapacityRace = false;
 
     template <class Result, class Request>
     void verifyRetiredResult(const Result& result, const Request& request) const
@@ -196,7 +222,7 @@ struct VulkanRootFenceFixture {
                 binding->originalMetadataQuota(),
                 binding->originalResult()->originalMetadataQuota()};
             arp::test::VulkanOriginalRootTerminalFixture::verify(
-                {uncertainSubmit, deviceIdleDrain, rejectInvocation, false},
+                {uncertainSubmit, deviceIdleDrain, rejectInvocation, false, retirementCapacityRace},
                 command,
                 closure,
                 seal,
@@ -318,20 +344,22 @@ struct VulkanComposedRootFenceFixture final : VulkanRootFenceFixture {
                 std::get<std::shared_ptr<const arp::rhi::BindlessPreparedComputeBinding>>(
                     root->originalPrepared());
             auto encoder =
-                device.createCommandEncoder({"Root/2 standalone snapshot refusal", 1u, 1u});
+                device.createCommandEncoder({"Root/2 standalone snapshot refusal", 1u, 1u})
+                    .takeValue();
             assert(encoder);
             auto pass = encoder->beginComputePass({"Root/2 standalone snapshot refusal"});
-            assert(pass && pass->setPipeline(*prepared->owners()->desc().pipeline).success);
+            assert(pass && pass.value()->setPipeline(*prepared->owners()->desc().pipeline).ok());
             auto* extension = static_cast<arp::rhi::BindlessPassExtension*>(
-                pass->queryInterface(arp::rhi::kExtensionBindlessCross));
+                pass.value()->queryInterface(arp::rhi::kExtensionBindlessCross));
             assert(extension);
             const auto& snapshot = root->originalSnapshot();
             const auto refused = extension->bindSnapshot(snapshot,
                 snapshot->plan(),
                 snapshot->generation(),
                 arp::rhi::BindlessAccessArray(nullptr, 0u));
-            assert(!refused.success
-                && refused.diagnostics == "RHI-BINDLESS-PIPELINE-DOMAINS-ORIGINAL-ROOT-REQUIRED");
+            assert(!refused.ok()
+                && refused.status().diagnosticIdView()
+                    == "RHI-BINDLESS-PIPELINE-DOMAINS-ORIGINAL-ROOT-REQUIRED");
         }
         VulkanRootFenceFixture::operator()(root, inventory, binding, tx, device);
         if (submit && !uncertainSubmit) {
@@ -501,6 +529,7 @@ int validateComposedRoot(const char* publication, bool graphics = false)
         desc.memoryBudgetBytes = 64u * 1024u * 1024u;
         VulkanComposedRootFenceFixture execute;
         execute.expectedCounters = {49u, 49u};
+        execute.retirementCapacityRace = mode == 0u && !graphics;
         execute.indexedFault = mode == 1u;
         execute.expectedFault = execute.indexedFault ? 1u : 0u;
         execute.submit = mode != 2u;
@@ -511,7 +540,7 @@ int validateComposedRoot(const char* publication, bool graphics = false)
             execute.deviceIdleDrain = false;
             execute.rejectInvocation = false;
         }
-        auto device = rhi_vulkan::createVulkanRhiDevice(desc);
+        auto device = rhi_vulkan::createVulkanRhiDevice(desc).takeValue();
         assert(device);
         if (graphics) {
             test::VulkanOriginalBindlessGraphicsContentFixture observer;
@@ -646,7 +675,7 @@ int main(int argc, char** argv)
                 test::VulkanOriginalStorageExecutionFixture::terminal = terminal;
                 test::VulkanOriginalStorageExecutionFixture::fault = fault;
                 test::OriginalStorageTextureCreationFixture::verifyDevice(
-                    createVulkanRhiDevice(desc),
+                    createVulkanRhiDevice(desc).takeValue(),
                     nullptr,
                     nullptr,
                     test::VulkanOriginalStorageExecutionFixture::execute);
@@ -708,7 +737,7 @@ int main(int argc, char** argv)
                 data.mixedContent = true;
                 data.retireDevice = (scenario == 2u || scenario == 4u);
                 test::validateOriginalBindlessRootSource(load(ARP_VULKAN_ROOT_GRAPHICS_PUBLICATION),
-                    createVulkanRhiDevice(desc),
+                    createVulkanRhiDevice(desc).takeValue(),
                     "cleanMain",
                     false,
                     observer,
@@ -737,7 +766,7 @@ int main(int argc, char** argv)
         desc.memoryBudgetBytes = 64u * 1024u * 1024u;
         desc.requireNativeResourceAllocation = true;
         arp::test::OriginalStorageTextureCreationFixture::verifyDevice(
-            createVulkanRhiDevice(desc),
+            createVulkanRhiDevice(desc).takeValue(),
             [](const DescriptorSet& set) {
                 assert(!vulkanRhiNativePayload(set));
             },
@@ -780,7 +809,7 @@ int main(int argc, char** argv)
                 fixture.nativeStagingCeiling = desc.memoryBudgetBytes;
                 fixture.repeatAfterCompletion = !captureOnly;
                 arp::test::validateOriginalBindlessRootSource(package,
-                    createVulkanRhiDevice(desc),
+                    createVulkanRhiDevice(desc).takeValue(),
                     fault ? "faultMain" : "cleanMain",
                     false,
                     fixture,
@@ -885,9 +914,23 @@ int main(int argc, char** argv)
     assert(resources.stats().nativeShaderModuleCreateCount == shaderModulesBeforeDepth + 1u);
     VulkanRhiDeviceDesc deviceDesc;
     deviceDesc.label = "native bindless compute fixture";
-    deviceDesc.capabilityContract = semantics::nativeBackendCapabilityContract(Backend::Vulkan);
+    semantics::vulkan::VulkanDeviceCapabilitySnapshot snapshot;
+    snapshot.queriedFromNativeDevice = native.runtime()->valid();
+    snapshot.queriedExtendedFeatures = native.runtime()->coreQueueCapabilityDiagnostic() == nullptr;
+    snapshot.maxPushConstantSizeBytes = native.runtime()->nativeLimits().maxPushConstantsSize;
+    snapshot.supportsTimelineSynchronization = native.runtime()->timelineSemaphoreEnabled();
+    snapshot.queueFamilyCount = native.runtime()->queueFamilyCount();
+    for (std::uint32_t i = 0u; i < native.runtime()->memoryProperties().memoryTypeCount; ++i) {
+        const auto flags = native.runtime()->memoryProperties().memoryTypes[i].propertyFlags;
+        snapshot.hasDeviceLocalMemory |= (flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0u;
+        snapshot.hasHostVisibleMemory |= (flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0u;
+    }
+    deviceDesc.capabilityContract =
+        semantics::vulkan::buildVulkanNativeCapabilityContract(snapshot);
     deviceDesc.runtime = native.runtime();
     deviceDesc.memoryBudgetBytes = 64u * 1024u * 1024u;
+    // The ordinary graphics initialization uploads two sampled images.
+    deviceDesc.uploadStagingMetadata = {2u, 64u * 1024u};
     deviceDesc.requireNativeResourceAllocation = true;
 #ifdef ARP_VULKAN_ROOT_GRAPHICS_PUBLICATION
     const auto publicDepthPublication = [&] {
@@ -911,7 +954,7 @@ int main(int argc, char** argv)
         arp::test::VulkanOriginalGraphicsBufferDataFixture publicationResources;
         publicationResources.ordinaryDepthRoot = bool(publication.ordinaryGraphicsPackage);
         arp::test::validateOriginalBindlessRootSource(graphicsRoot,
-            createVulkanRhiDevice(deviceDesc),
+            createVulkanRhiDevice(deviceDesc).takeValue(),
             "cleanMain",
             false,
             publication,
@@ -927,10 +970,10 @@ int main(int argc, char** argv)
         return 0;
     }
 #endif
-    auto device = createVulkanRhiDevice(deviceDesc);
+    auto device = createVulkanRhiDevice(deviceDesc).takeValue();
     assert(device);
     arp::test::OriginalStorageTextureCreationFixture::verifyDevice(
-        createVulkanRhiDevice(deviceDesc),
+        createVulkanRhiDevice(deviceDesc).takeValue(),
         [](const DescriptorSet& set) {
             assert(!vulkanRhiNativePayload(set));
         },
@@ -965,7 +1008,7 @@ int main(int argc, char** argv)
                 textureRoot.abandon = scenario == 2u;
                 textureRoot.nativeStagingCeiling = deviceDesc.memoryBudgetBytes;
                 arp::test::validateOriginalBindlessRootSource(texturePackage,
-                    createVulkanRhiDevice(deviceDesc),
+                    createVulkanRhiDevice(deviceDesc).takeValue(),
                     textureRoot.fault ? "faultMain" : "cleanMain",
                     false,
                     textureRoot,
@@ -992,7 +1035,7 @@ int main(int argc, char** argv)
                         textureRoot.repeatAfterCompletion = false;
                         textureRoot.nativeStagingCeiling = deviceDesc.memoryBudgetBytes;
                         arp::test::validateOriginalBindlessRootSource(texturePackage,
-                            createVulkanRhiDevice(deviceDesc),
+                            createVulkanRhiDevice(deviceDesc).takeValue(),
                             fault ? "faultMain" : "cleanMain",
                             false,
                             textureRoot,
@@ -1013,7 +1056,7 @@ int main(int argc, char** argv)
         for (const auto& scenario : std::array<VulkanRootFenceFixture, 3u>{
                  {{false, 0u, false, {}}, {true, 0u, false, {}}, {true, 1u, false, {}}}})
             arp::test::validateOriginalBindlessRootSource(rootPackage,
-                createVulkanRhiDevice(deviceDesc),
+                createVulkanRhiDevice(deviceDesc).takeValue(),
                 scenario.expectedFault ? "faultMain" : "cleanMain",
                 true,
                 arp::test::OriginalBindlessRootFixtureObserver{},
@@ -1021,7 +1064,7 @@ int main(int argc, char** argv)
         std::cout << "BINDLESS_VULKAN_CANONICAL_ROOT_BUFFER_EXECUTION 1\n";
         if (std::getenv("ARP_VULKAN_ROOT_UNCERTAIN_SUBMIT")) {
             arp::test::validateOriginalBindlessRootSource(rootPackage,
-                createVulkanRhiDevice(deviceDesc),
+                createVulkanRhiDevice(deviceDesc).takeValue(),
                 "cleanMain",
                 true,
                 arp::test::OriginalBindlessRootFixtureObserver{},
@@ -1035,7 +1078,7 @@ int main(int argc, char** argv)
                     {true, 0u, true, {}, true},
                     {true, 0u, true, {}, true, true}}})
                 arp::test::validateOriginalBindlessRootSource(rootPackage,
-                    createVulkanRhiDevice(deviceDesc),
+                    createVulkanRhiDevice(deviceDesc).takeValue(),
                     scenario.expectedFault ? "faultMain" : "cleanMain",
                     true,
                     arp::test::OriginalBindlessRootFixtureObserver{},
@@ -1050,7 +1093,7 @@ int main(int argc, char** argv)
             diagnostic);
         assert(graphicsRoot);
         arp::test::validateOriginalBindlessRootSource(graphicsRoot,
-            createVulkanRhiDevice(deviceDesc),
+            createVulkanRhiDevice(deviceDesc).takeValue(),
             "cleanMain",
             false,
             arp::test::VulkanOriginalBindlessGraphicsContentFixture{},
@@ -1069,7 +1112,7 @@ int main(int argc, char** argv)
         arp::test::VulkanCompletedTextureRootFixture uploaded;
         uploaded.nativeStagingCeiling = deviceDesc.memoryBudgetBytes;
         arp::test::validateOriginalBindlessRootSource(graphicsRoot,
-            createVulkanRhiDevice(deviceDesc),
+            createVulkanRhiDevice(deviceDesc).takeValue(),
             "cleanMain",
             false,
             arp::test::VulkanOriginalBindlessGraphicsContentFixture{},
@@ -1080,7 +1123,7 @@ int main(int argc, char** argv)
         sampledGraphics.verifyOrdinaryBuffers =
             arp::test::VulkanCompletedTextureRootFixture::verifyGraphicsOrdinaryBuffers<false>;
         arp::test::validateOriginalBindlessRootSource(graphicsRoot,
-            createVulkanRhiDevice(deviceDesc),
+            createVulkanRhiDevice(deviceDesc).takeValue(),
             "cleanMain",
             false,
             sampledGraphics,
@@ -1098,7 +1141,7 @@ int main(int argc, char** argv)
             diagnostic);
         assert(geometryRoot);
         arp::test::validateOriginalBindlessRootSource(geometryRoot,
-            createVulkanRhiDevice(deviceDesc),
+            createVulkanRhiDevice(deviceDesc).takeValue(),
             "cleanMain",
             false,
             geometryObserver,
@@ -1113,7 +1156,7 @@ int main(int argc, char** argv)
             diagnostic);
         assert(geometryRoot);
         arp::test::validateOriginalBindlessRootSource(geometryRoot,
-            createVulkanRhiDevice(deviceDesc),
+            createVulkanRhiDevice(deviceDesc).takeValue(),
             "cleanMain",
             false,
             geometryObserver,
@@ -1138,7 +1181,7 @@ int main(int argc, char** argv)
                     arp::test::VulkanCompletedTextureRootFixture::verifyGraphicsOrdinaryBuffers<
                         false>;
                 arp::test::validateOriginalBindlessRootSource(graphicsRoot,
-                    createVulkanRhiDevice(deviceDesc),
+                    createVulkanRhiDevice(deviceDesc).takeValue(),
                     "cleanMain",
                     false,
                     graphics,
@@ -1170,7 +1213,7 @@ int main(int argc, char** argv)
             observer.attachmentClearOptIn = true;
             observer.expectedFaultBits = fault ? 1u : 0u;
             arp::test::validateOriginalBindlessRootSource(package,
-                createVulkanRhiDevice(deviceDesc),
+                createVulkanRhiDevice(deviceDesc).takeValue(),
                 "cleanMain",
                 false,
                 observer,
@@ -1202,7 +1245,7 @@ int main(int argc, char** argv)
             graphics.bufferSideEffects = true;
             graphics.expectedFaultBits = fault ? 1u : 0u;
             arp::test::validateOriginalBindlessRootSource(graphicsRoot,
-                createVulkanRhiDevice(deviceDesc),
+                createVulkanRhiDevice(deviceDesc).takeValue(),
                 "cleanMain",
                 false,
                 graphics,
@@ -1229,7 +1272,7 @@ int main(int argc, char** argv)
             graphics.verifyOrdinaryBuffers =
                 arp::test::VulkanCompletedTextureRootFixture::verifyGraphicsOrdinaryBuffers<true>;
             arp::test::validateOriginalBindlessRootSource(graphicsRoot,
-                createVulkanRhiDevice(deviceDesc),
+                createVulkanRhiDevice(deviceDesc).takeValue(),
                 "cleanMain",
                 false,
                 graphics,
@@ -1256,7 +1299,7 @@ int main(int argc, char** argv)
                 arp::test::VulkanOriginalGraphicsRecordDataFixture data;
                 data.finiteRanges = finite;
                 arp::test::validateOriginalBindlessRootSource(graphicsRoot,
-                    createVulkanRhiDevice(deviceDesc),
+                    createVulkanRhiDevice(deviceDesc).takeValue(),
                     "cleanMain",
                     false,
                     graphics,
@@ -1340,7 +1383,7 @@ int main(int argc, char** argv)
             auto forged = std::shared_ptr<const Closure>(nativeQuota, retainedClosure.get());
             assert(std::string_view(Closure::validateOriginal(forged))
                 == "RHI-VULKAN-BINDLESS-ROOT-NATIVE-OWNER");
-            auto foreignDevice = createVulkanRhiDevice(deviceDesc);
+            auto foreignDevice = createVulkanRhiDevice(deviceDesc).takeValue();
             assert(!Closure::prepareOriginal(root, inventory, *foreignDevice, b, nativeQuota, id));
             assert(!arp::test::CpuQuotaFactoryFixture::verifyHotNoAllocation(
                 std::array<std::shared_ptr<core::CpuMemoryQuota>, 2u>{
@@ -1349,10 +1392,13 @@ int main(int argc, char** argv)
                     return Closure::validateOriginal(retainedClosure);
                 }));
         };
-        arp::test::validateOriginalBindlessRootSource(
-            publicPackage, createVulkanRhiDevice(deviceDesc), "computeMain", false, observe);
+        arp::test::validateOriginalBindlessRootSource(publicPackage,
+            createVulkanRhiDevice(deviceDesc).takeValue(),
+            "computeMain",
+            false,
+            observe);
         arp::test::validateOriginalBindlessRootSource(publicGraphicsPackage,
-            createVulkanRhiDevice(deviceDesc),
+            createVulkanRhiDevice(deviceDesc).takeValue(),
             "computeMain",
             false,
             observe);
@@ -1432,28 +1478,35 @@ int main(int argc, char** argv)
     auto publicSnapshot = core::shareUnique(std::move(publicSnapshotCandidate));
     assert(publicSnapshots.liveSnapshots() == 1u
         && publicSnapshots.chargedBytes() == publicPlan.snapshotBytes);
-    auto publicEncoder = device->createCommandEncoder({"bindless execution gate", 1u, 1u});
+    auto publicEncoder =
+        device->createCommandEncoder({"bindless execution gate", 1u, 1u}).takeValue();
     assert(publicEncoder);
     auto publicGatePass = publicEncoder->beginComputePass({"bindless execution gate"});
     assert(publicGatePass);
-    assert(publicGatePass->queryInterface(kExtensionBindlessCross) != nullptr);
-    assert(publicGatePass->end().success);
-    auto arena = device->createDescriptorArena({"native arrays", 1, 15});
+    assert(publicGatePass.value()->queryInterface(kExtensionBindlessCross) != nullptr);
+    assert(publicGatePass.value()->end().ok());
+    auto arena = device->createDescriptorArena({"native arrays", 1, 15}).takeValue();
     auto descriptors =
-        arena->allocateDescriptorSet({"native arrays", package->artifact().physicalLayout});
+        arena->allocateDescriptorSet({"native arrays", package->artifact().physicalLayout})
+            .takeValue();
     assert(descriptors);
     auto buffer = [&](const char* name,
                       const void* bytes,
                       std::size_t size,
                       ResourceUsage usage,
                       MemoryUsage memory = MemoryUsage::CpuToGpu) {
-        auto result = device->createBuffer({name, size, usage, memory, ResourceState::Undefined});
+        auto result = device
+                          ->createBuffer({name,
+                              size,
+                              bytes ? usage | ResourceUsage::CopyDst : usage,
+                              memory,
+                              bytes ? ResourceState::CopyDst : ResourceState::Undefined})
+                          .takeValue();
         assert(result);
         const auto payload = vulkanRhiNativePayload(*result);
         assert(payload && payload->backendMappedData());
         if (bytes) {
-            std::memcpy(payload->backendMappedData(), bytes, size);
-            assert(payload->backendFlushMappedWrite(0, size, diagnostic));
+            device->writeBuffer(*result, bytes, size).requireSuccess();
         }
         return result;
     };
@@ -1502,21 +1555,23 @@ int main(int argc, char** argv)
         for (std::uint32_t i = 0; i < metadataWords[offset + 1]; ++i)
             metadataWords[offset + 4 + i] = table.bufferLayout.elementStrideBytes ? 1u : 0u;
     }
-    auto inaccessibleMetadata = device->createBuffer({"unmappable metadata",
-        metadataWords.size() * 4u,
-        ResourceUsage::StorageBuffer,
-        MemoryUsage::GpuOnly,
-        ResourceState::ShaderRead});
+    auto inaccessibleMetadata = device
+                                    ->createBuffer({"unmappable metadata",
+                                        metadataWords.size() * 4u,
+                                        ResourceUsage::StorageBuffer,
+                                        MemoryUsage::GpuOnly,
+                                        ResourceState::ShaderRead})
+                                    .takeValue();
     assert(inaccessibleMetadata);
     assert(
         !device->writeBuffer(*inaccessibleMetadata, metadataWords.data(), metadataWords.size() * 4u)
-            .success);
+            .ok());
     inaccessibleMetadata.reset();
     auto metadata = buffer("immutable snapshot metadata",
         nullptr,
         metadataWords.size() * 4u,
         ResourceUsage::StorageBuffer);
-    assert(device->writeBuffer(*metadata, metadataWords.data(), metadataWords.size() * 4u).success);
+    assert(device->writeBuffer(*metadata, metadataWords.data(), metadataWords.size() * 4u).ok());
     write(metadataLayout.binding,
         0,
         DescriptorType::ReadOnlyStorageBuffer,
@@ -1566,13 +1621,16 @@ int main(int argc, char** argv)
         assert(foreignRuntime.runtime());
         auto foreignDesc = deviceDesc;
         foreignDesc.runtime = foreignRuntime.runtime();
-        auto foreignDevice = createVulkanRhiDevice(foreignDesc);
+        auto foreignDevice = createVulkanRhiDevice(foreignDesc).takeValue();
         assert(foreignDevice);
-        auto foreignLatch = foreignDevice->createBuffer({"foreign latch",
-            sizeof(zeroLatch),
-            ResourceUsage::StorageBuffer | ResourceUsage::CopySrc | ResourceUsage::CopyDst,
-            MemoryUsage::CpuToGpu,
-            ResourceState::ShaderWrite});
+        auto foreignLatch =
+            foreignDevice
+                ->createBuffer({"foreign latch",
+                    sizeof(zeroLatch),
+                    ResourceUsage::StorageBuffer | ResourceUsage::CopySrc | ResourceUsage::CopyDst,
+                    MemoryUsage::CpuToGpu,
+                    ResourceState::ShaderWrite})
+                .takeValue();
         assert(foreignLatch);
         auto foreignCommand =
             createVulkanRhiNativeCommandPayload(resources, diagnostic, {"foreign fault", 0, 1});
@@ -1626,12 +1684,12 @@ int main(int argc, char** argv)
         texture.extent = {1, 1, 1};
         texture.format = TextureFormat::R32Float;
         texture.usage = TextureUsage::Storage | TextureUsage::CopySrc | TextureUsage::CopyDst;
-        outputs[i] = device->createTexture(texture);
+        outputs[i] = device->createTexture(texture).takeValue();
         assert(outputs[i]);
         TextureViewDesc view;
         view.format = texture.format;
         view.usage = texture.usage;
-        outputViews[i] = device->createTextureView(*outputs[i], view);
+        outputViews[i] = device->createTextureView(*outputs[i], view).takeValue();
         assert(outputViews[i]);
         write(4,
             i,
@@ -1657,16 +1715,16 @@ int main(int argc, char** argv)
         texture.usage = TextureUsage::Sampled | TextureUsage::CopyDst;
         texture.extent = {2, 2, 1};
         texture.mipLevelCount = 2;
-        images[i] = device->createTexture(texture);
+        images[i] = device->createTexture(texture).takeValue();
         assert(images[i]);
         view.format = texture.format;
         view.usage = TextureUsage::Sampled;
         view.mipLevelCount = 2;
-        imageViews[i] = device->createTextureView(*images[i], view);
+        imageViews[i] = device->createTextureView(*images[i], view).takeValue();
         SamplerDesc sampler;
         sampler.minFilter = sampler.magFilter = i ? SamplerFilter::Linear : SamplerFilter::Nearest;
         sampler.mipFilter = i ? SamplerMipFilter::Linear : SamplerMipFilter::Nearest;
-        samplers[i] = device->createSampler(sampler);
+        samplers[i] = device->createSampler(sampler).takeValue();
         assert(images[i] && imageViews[i] && samplers[i]);
         TextureSubresourceRange allMips;
         allMips.mipLevelCount = 2;
@@ -1718,12 +1776,12 @@ int main(int argc, char** argv)
         desc.extent = {1u, 1u, 1u};
         desc.format = TextureFormat::R32Float;
         desc.usage = TextureUsage::Storage | TextureUsage::CopySrc;
-        publicOutputs[i] = device->createTexture(desc);
+        publicOutputs[i] = device->createTexture(desc).takeValue();
         assert(publicOutputs[i]);
         TextureViewDesc view;
         view.format = desc.format;
         view.usage = desc.usage;
-        publicOutputViews[i] = device->createTextureView(*publicOutputs[i], view);
+        publicOutputViews[i] = device->createTextureView(*publicOutputs[i], view).takeValue();
         assert(publicOutputViews[i]);
     }
     std::array<std::uint32_t, 5> publicFaultOutputInitial{};
@@ -1881,13 +1939,14 @@ int main(int argc, char** argv)
     faultOutputAccess.bufferSize = publicFaultOutput->desc().sizeBytes;
     declaredAccesses.push_back(faultOutputAccess);
 
-    auto publicCommandEncoder = device->createCommandEncoder({"public bindless compute", 1u, 1u});
+    auto publicCommandEncoder =
+        device->createCommandEncoder({"public bindless compute", 1u, 1u}).takeValue();
     assert(publicCommandEncoder);
     for (const auto& requirement : publicRequest.tables) {
         if ((requirement.binding.stages & ShaderStage::Compute) == ShaderStage::None)
             continue;
         for (std::uint32_t i = 0; i < requirement.resourceCount; ++i) {
-            ResourceBarrierResult barrier;
+            ResourceBarrierResult barrier{arp::rhi::Status::success()};
             if (requirement.binding.type == DescriptorType::StorageTexture) {
                 barrier = publicCommandEncoder->transition(
                     *publicOutputs[i], ResourceState::Undefined, ResourceState::ShaderWrite);
@@ -1899,24 +1958,23 @@ int main(int argc, char** argv)
                         || requirement.binding.type == DescriptorType::ReadOnlyStorageBuffer
                     ? ResourceState::ShaderRead
                     : ResourceState::ShaderWrite;
-                barrier =
-                    publicCommandEncoder->transition(*resource, ResourceState::Undefined, after);
+                barrier = publicCommandEncoder->transition(*resource, resource->state(), after);
             }
-            assert(barrier.success);
+            assert(barrier.ok());
         }
     }
     assert(publicCommandEncoder
-            ->transition(*publicFaultOutput, ResourceState::Undefined, ResourceState::ShaderWrite)
-            .success);
+            ->transition(*publicFaultOutput, publicFaultOutput->state(), ResourceState::ShaderWrite)
+            .ok());
     auto publicPass = publicCommandEncoder->beginComputePass({"public bindless compute"});
     assert(publicPass);
-    assert(publicPass->setPipeline(*publicPipeline).success);
-    auto* publicBindlessPass =
-        static_cast<BindlessPassExtension*>(publicPass->queryInterface(kExtensionBindlessCross));
+    assert(publicPass.value()->setPipeline(*publicPipeline).ok());
+    auto* publicBindlessPass = static_cast<BindlessPassExtension*>(
+        publicPass.value()->queryInterface(kExtensionBindlessCross));
     assert(publicBindlessPass
         && publicBindlessPass->recordingIdentity() == publicCommandEncoder->recordingIdentity());
     const BindlessAccessArray publicAccessView(declaredAccesses.data(), declaredAccesses.size());
-    assert(!publicBindlessPass->bindPreparedComputeBinding({}, publicAccessView).success);
+    assert(!publicBindlessPass->bindPreparedComputeBinding({}, publicAccessView).ok());
     // A native factory payload called outside the frontend pool has no issuance
     // receipt. It must not acquire recording authority merely by being native.
     auto* vulkanExtension = dynamic_cast<VulkanBindlessCrossExtension*>(extension);
@@ -1925,26 +1983,44 @@ int main(int argc, char** argv)
         {1u, computeBindingBytes, computeBindingBytes, 1u, 1u},
         diagnostic);
     assert(unissuedCompute
-        && !publicBindlessPass->bindPreparedComputeBinding(unissuedCompute, publicAccessView)
-            .success);
+        && !publicBindlessPass->bindPreparedComputeBinding(unissuedCompute, publicAccessView).ok());
     unissuedCompute.reset();
     assert(!publicBindlessPass
             ->bindPreparedComputeBinding(
                 preparedCompute, BindlessAccessArray(declaredAccesses.data(), 1u))
+            .ok());
+    CountedBindingAccesses computeReads(publicAccessView);
+    const DescriptorSet* preparedDescriptor = nullptr;
+    assert(preparedCompute->descriptorForRecord(*publicPipeline, computeReads, preparedDescriptor)
             .success);
+    assert(preparedDescriptor == preparedCompute->owners()->desc().snapshot->descriptorSet());
+    const auto computeTraversalReads = computeReads.reads;
+    assert(computeTraversalReads != 0u);
+    preparedDescriptor = preparedCompute->owners()->desc().snapshot->descriptorSet();
+    assert(!preparedCompute
+            ->descriptorForRecord(*publicPipeline,
+                BindlessAccessArray(declaredAccesses.data(), 1u),
+                preparedDescriptor)
+            .success);
+    assert(!preparedDescriptor);
+    computeReads.reads = 0u;
+    const auto computeBindAllocations = core::defaultCpuAllocator().stats().allocationCount;
     const auto bound =
-        publicBindlessPass->bindPreparedComputeBinding(preparedCompute, publicAccessView);
-    if (!bound.success)
-        std::cerr << bound.diagnostics << '\n';
-    assert(bound.success);
+        publicBindlessPass->bindPreparedComputeBinding(preparedCompute, computeReads);
+    assert(computeReads.reads == computeTraversalReads);
+    assert(core::defaultCpuAllocator().stats().allocationCount == computeBindAllocations);
+    if (!bound.ok())
+        std::cerr << bound.status().diagnosticIdView() << '\n';
+    assert(bound.ok());
     BindlessComputeBindingPool secondBindingPool(
         *extension, {1u, computeBindingBytes, computeBindingBytes, 1u, 1u});
     auto secondPrepared = secondBindingPool.prepare(computeBindingDesc, diagnostic);
     assert(secondPrepared);
     const auto capacityRefused =
         publicBindlessPass->bindPreparedComputeBinding(secondPrepared, publicAccessView);
-    assert(!capacityRefused.success
-        && capacityRefused.diagnostics == "RHI-BINDLESS-PREPARED-COMPUTE-COMMAND-BUDGET");
+    assert(!capacityRefused.ok()
+        && capacityRefused.status().diagnosticIdView()
+            == "RHI-BINDLESS-PREPARED-COMPUTE-COMMAND-BUDGET");
     secondPrepared.reset();
     assert(secondBindingPool.liveBindings() == 0u && secondBindingPool.chargedBytes() == 0u);
     const std::array<std::uint32_t, 3> indirectGroups{1u, 1u, 1u};
@@ -1952,57 +2028,58 @@ int main(int argc, char** argv)
         indirectGroups.data(),
         sizeof(indirectGroups),
         ResourceUsage::IndirectBuffer);
-    const auto rejectedIndirect = publicPass->dispatchIndirect(*rejectedIndirectArgs, 0u);
-    assert(!rejectedIndirect.success
-        && rejectedIndirect.diagnostics == "RHI-BINDLESS-INDIRECT-DISPATCH-UNSUPPORTED");
-    assert(publicPass->dispatch(1u, 1u, 1u).success);
-    assert(publicPass->end().success);
+    const auto rejectedIndirect = publicPass.value()->dispatchIndirect(*rejectedIndirectArgs, 0u);
+    assert(!rejectedIndirect.ok()
+        && rejectedIndirect.status().diagnosticIdView()
+            == "RHI-BINDLESS-INDIRECT-DISPATCH-UNSUPPORTED");
+    assert(publicPass.value()->dispatch(1u, 1u, 1u).ok());
+    assert(publicPass.value()->end().ok());
     preparedCompute.reset();
     assert(!preparedComputeObserver.expired() && computeBindingPool.liveBindings() == 1u
         && computeBindingPool.chargedBytes() == computeBindingBytes);
     assert(publicCommandEncoder
             ->transition(*publicCounters[0], ResourceState::ShaderWrite, ResourceState::CopySrc)
-            .success);
+            .ok());
     if (publicRequest.tables.back().resourceCount > 1u)
         assert(publicCommandEncoder
                 ->transition(*publicCounters[1], ResourceState::ShaderWrite, ResourceState::CopySrc)
-                .success);
+                .ok());
     assert(publicCommandEncoder
             ->transition(*publicReadback, ResourceState::Undefined, ResourceState::CopyDst)
-            .success);
+            .ok());
     auto publicTransfer = publicCommandEncoder->beginTransferPass({"bindless result readback"});
     assert(publicTransfer);
-    assert(publicTransfer
+    assert(publicTransfer.value()
             ->copyBufferToBuffer(
                 {publicCounters[0]->id(), publicReadback->id(), 0u, 0u, sizeof(std::uint32_t)})
-            .success);
+            .ok());
     if (publicRequest.tables.back().resourceCount > 1u)
-        assert(publicTransfer
+        assert(publicTransfer.value()
                 ->copyBufferToBuffer({publicCounters[1]->id(),
                     publicReadback->id(),
                     0u,
                     sizeof(std::uint32_t),
                     sizeof(std::uint32_t)})
-                .success);
-    assert(publicTransfer->end().success);
+                .ok());
+    assert(publicTransfer.value()->end().ok());
     auto publicCommandBuffer = publicCommandEncoder->finish();
     assert(publicCommandBuffer);
     assert(!preparedComputeObserver.expired() && computeBindingPool.liveBindings() == 1u);
     auto* publicFaultReports = static_cast<BindlessCommandBufferExtension*>(
-        publicCommandBuffer->queryInterface(kExtensionBindlessCross));
+        publicCommandBuffer.value()->queryInterface(kExtensionBindlessCross));
     assert(publicFaultReports);
     auto pendingReport = publicFaultReports->faultReport(publicSnapshot->generation());
     assert(pendingReport.status == BindlessFaultValidationStatus::Pending
         && !pendingReport.validate().success);
-    auto publicFence = device->createFence();
+    auto publicFence = device->createFence().takeValue();
     assert(publicFence);
     auto* publicQueue = device->computeQueue();
     if (!publicQueue)
         publicQueue = &device->queue();
-    const auto submitted = publicQueue->submit(*publicCommandBuffer, publicFence.get());
+    const auto submitted = publicQueue->submit(*publicCommandBuffer.value(), publicFence.get());
     if (!submitted.success)
         std::cerr << submitted.diagnostics << '\n';
-    assert(submitted.success && submitted.hasAcceptedWork());
+    assert(submitted.success && submitted.accepted());
     assert(!preparedComputeObserver.expired() && computeBindingPool.liveBindings() == 1u);
     publicFence->wait();
     const auto completedReport = publicFaultReports->faultReport(publicSnapshot->generation());
@@ -2014,23 +2091,23 @@ int main(int argc, char** argv)
         assert(cancelledBinding);
         std::weak_ptr<const BindlessPreparedComputeBinding> cancelledObserver = cancelledBinding;
         auto cancelledEncoder =
-            device->createCommandEncoder({"unsubmitted prepared abandonment", 1u, 1u});
+            device->createCommandEncoder({"unsubmitted prepared abandonment", 1u, 1u}).takeValue();
         auto cancelledPass =
             cancelledEncoder->beginComputePass({"unsubmitted prepared abandonment"});
-        assert(cancelledPass && cancelledPass->setPipeline(*publicPipeline).success);
+        assert(cancelledPass && cancelledPass.value()->setPipeline(*publicPipeline).ok());
         auto* cancelledExtension = static_cast<BindlessPassExtension*>(
-            cancelledPass->queryInterface(kExtensionBindlessCross));
+            cancelledPass.value()->queryInterface(kExtensionBindlessCross));
         assert(cancelledExtension->bindPreparedComputeBinding(cancelledBinding, publicAccessView)
-                .success);
-        assert(cancelledPass->end().success);
+                .ok());
+        assert(cancelledPass.value()->end().ok());
         auto cancelledCommands = cancelledEncoder->finish();
         assert(cancelledCommands);
         cancelledBinding.reset();
         assert(!cancelledObserver.expired() && computeBindingPool.liveBindings() == 1u);
-        cancelledPass.reset();
+        std::move(cancelledPass).takeValue().reset();
         cancelledEncoder.reset();
         assert(!cancelledObserver.expired() && computeBindingPool.liveBindings() == 1u);
-        cancelledCommands.reset();
+        std::move(cancelledCommands).takeValue().reset();
         assert(cancelledObserver.expired() && computeBindingPool.liveBindings() == 0u
             && computeBindingPool.chargedBytes() == 0u);
         auto reacquired = computeBindingPool.prepare(computeBindingDesc, diagnostic);
@@ -2092,18 +2169,24 @@ int main(int argc, char** argv)
     std::array<core::UniquePtr<GpuTextureView>, 2> graphicsImageViews;
     const std::array<std::array<std::uint8_t, 8>, 2> graphicsRows{
         {{{40, 90, 150, 255, 90, 130, 180, 255}}, {{150, 70, 50, 255, 180, 100, 80, 255}}}};
-    auto graphicsUpload = device->createCommandEncoder({"bindless graphics texture upload"});
+    CommandEncoderDesc graphicsUploadRecording{"bindless graphics texture upload"};
+    graphicsUploadRecording.maxResourceOwners = static_cast<std::uint32_t>(graphicsImages.size());
+    graphicsUploadRecording.maxStagingUploads = static_cast<std::uint32_t>(graphicsImages.size());
+    graphicsUploadRecording.maxStagingUploadMetadataBytes =
+        CommandEncoderDesc::stagingUploadMetadataBytesRequired(
+            graphicsUploadRecording.maxStagingUploads);
+    auto graphicsUpload = device->createCommandEncoder(graphicsUploadRecording).takeValue();
     assert(graphicsUpload);
     for (std::size_t i = 0; i < graphicsImages.size(); ++i) {
         TextureDesc desc;
         desc.extent = {2u, 2u, 1u};
         desc.format = TextureFormat::Rgba8Unorm;
         desc.usage = TextureUsage::Sampled | TextureUsage::CopyDst;
-        graphicsImages[i] = device->createTexture(desc);
+        graphicsImages[i] = device->createTexture(desc).takeValue();
         assert(graphicsImages[i]);
         assert(graphicsUpload
                 ->transition(*graphicsImages[i], ResourceState::Undefined, ResourceState::CopyDst)
-                .success);
+                .ok());
     }
     auto graphicsTextureUploadPass =
         graphicsUpload->beginTransferPass({"bindless graphics texture upload"});
@@ -2123,29 +2206,29 @@ int main(int argc, char** argv)
         uploadDesc.subresources.arrayLayerCount = 1u;
         uploadDesc.pixelData = packedRows.data();
         uploadDesc.pixelDataSize = static_cast<std::uint32_t>(packedRows.size());
-        const auto uploaded = graphicsTextureUploadPass->uploadTexture(uploadDesc);
-        if (!uploaded.success)
-            std::cerr << uploaded.diagnostics << '\n';
-        assert(uploaded.success);
+        const auto uploaded = graphicsTextureUploadPass.value()->uploadTexture(uploadDesc);
+        if (!uploaded.ok())
+            std::cerr << uploaded.status().diagnosticIdView() << '\n';
+        assert(uploaded.ok());
         TextureViewDesc view;
         view.format = TextureFormat::Rgba8Unorm;
         view.usage = TextureUsage::Sampled;
-        graphicsImageViews[i] = device->createTextureView(*graphicsImages[i], view);
+        graphicsImageViews[i] = device->createTextureView(*graphicsImages[i], view).takeValue();
         assert(graphicsImageViews[i]);
     }
-    assert(graphicsTextureUploadPass->end().success);
+    assert(graphicsTextureUploadPass.value()->end().ok());
     for (const auto& image : graphicsImages)
         assert(graphicsUpload->transition(*image, ResourceState::CopyDst, ResourceState::ShaderRead)
-                .success);
+                .ok());
     auto graphicsUploadCommands = graphicsUpload->finish();
     assert(graphicsUploadCommands);
-    auto graphicsUploadFence = device->createFence();
+    auto graphicsUploadFence = device->createFence().takeValue();
     assert(graphicsUploadFence);
     const auto graphicsUploadSubmit =
-        device->queue().submit(*graphicsUploadCommands, graphicsUploadFence.get());
+        device->queue().submit(*graphicsUploadCommands.value(), graphicsUploadFence.get());
     if (!graphicsUploadSubmit.success)
         std::cerr << graphicsUploadSubmit.diagnostics << '\n';
-    assert(graphicsUploadSubmit.success && graphicsUploadSubmit.hasAcceptedWork());
+    assert(graphicsUploadSubmit.success && graphicsUploadSubmit.accepted());
     graphicsUploadFence->wait();
 
     for (const auto& requirement : graphicsRequest.tables) {
@@ -2219,18 +2302,13 @@ int main(int argc, char** argv)
     graphicsTargetDesc.extent = {2u, 2u, 1u};
     graphicsTargetDesc.format = TextureFormat::Rgba8Unorm;
     graphicsTargetDesc.usage = TextureUsage::RenderAttachment | TextureUsage::CopySrc;
-    auto graphicsTarget = device->createTexture(graphicsTargetDesc);
+    auto graphicsTarget = device->createTexture(graphicsTargetDesc).takeValue();
     auto graphicsPixels = buffer("public bindless graphics pixel readback",
         nullptr,
         512u,
         ResourceUsage::CopyDst,
         MemoryUsage::GpuToCpu);
     assert(graphicsTarget && graphicsPixels);
-    auto graphicsEncoder = device->createCommandEncoder({"public bindless graphics draw", 1u, 1u});
-    assert(graphicsEncoder);
-    assert(graphicsEncoder
-            ->transition(*graphicsTarget, ResourceState::Undefined, ResourceState::ColorAttachment)
-            .success);
     auto publicRenderPassDesc = RenderPassDesc{"public bindless graphics pass"};
     RenderPassColorAttachmentDesc graphicsAttachment;
     graphicsAttachment.target = graphicsTarget->id();
@@ -2238,18 +2316,47 @@ int main(int argc, char** argv)
     graphicsAttachment.loadOp = LoadOp::Clear;
     graphicsAttachment.storeOp = StoreOp::Store;
     publicRenderPassDesc.colorAttachments.push_back(graphicsAttachment);
+    {
+        auto rejectedEncoder =
+            device->createCommandEncoder({"missing bindless snapshot at pass end", 1u, 1u})
+                .takeValue();
+        assert(rejectedEncoder
+            && rejectedEncoder
+                ->transition(
+                    *graphicsTarget, ResourceState::Undefined, ResourceState::ColorAttachment)
+                .ok());
+        auto rejectedPass = rejectedEncoder->beginRenderPass(publicRenderPassDesc);
+        assert(rejectedPass && rejectedPass.value()->setPipeline(*publicGraphicsPipeline).ok());
+        const auto commands = rejectedEncoder->recordedCommandCount();
+        const auto nativeEnds =
+            inspectVulkanRhiNativeResourceStats(*device).nativeRenderPassEndRecordCount;
+        const auto rejectedEnd = rejectedPass.value()->end();
+        assert(!rejectedEnd.ok()
+            && rejectedEnd.status().diagnosticIdView() == "RHI-BINDLESS-RECORD-SNAPSHOT-REQUIRED");
+        assert(rejectedEncoder->recordedCommandCount() == commands
+            && inspectVulkanRhiNativeResourceStats(*device).nativeRenderPassEndRecordCount
+                == nativeEnds);
+        assert(!rejectedPass.value()->end().ok() && !rejectedEncoder->finish());
+    }
+    assert(graphicsTarget->state() == ResourceState::Undefined);
+    auto graphicsEncoder =
+        device->createCommandEncoder({"public bindless graphics draw", 1u, 1u}).takeValue();
+    assert(graphicsEncoder);
+    assert(graphicsEncoder
+            ->transition(*graphicsTarget, ResourceState::Undefined, ResourceState::ColorAttachment)
+            .ok());
     auto publicRenderPass = graphicsEncoder->beginRenderPass(publicRenderPassDesc);
     assert(publicRenderPass);
-    assert(!publicRenderPass
+    assert(!publicRenderPass.value()
             ->bindDescriptorSet(
                 graphicsSnapshot->setIndex(), *graphicsSnapshot->descriptorSet(), nullptr, 0u)
-            .success);
-    assert(publicRenderPass->setPipeline(*publicGraphicsPipeline).success);
+            .ok());
+    assert(publicRenderPass.value()->setPipeline(*publicGraphicsPipeline).ok());
     auto* publicGraphicsBindless = static_cast<BindlessPassExtension*>(
-        publicRenderPass->queryInterface(kExtensionBindlessCross));
+        publicRenderPass.value()->queryInterface(kExtensionBindlessCross));
     assert(publicGraphicsBindless
         && publicGraphicsBindless->recordingIdentity() == graphicsEncoder->recordingIdentity());
-    assert(publicRenderPass->draw(3u, 1u, 0u, 0u).diagnostics
+    assert(publicRenderPass.value()->draw(3u, 1u, 0u, 0u).status().diagnosticIdView()
         == "RHI-BINDLESS-RECORD-SNAPSHOT-REQUIRED");
     auto mismatchedGraphicsPlan = graphicsPlan;
     ++mismatchedGraphicsPlan.identity;
@@ -2258,7 +2365,7 @@ int main(int argc, char** argv)
                 mismatchedGraphicsPlan,
                 graphicsSnapshot->generation(),
                 BindlessAccessArray(graphicsAccesses.data(), graphicsAccesses.size()))
-            .success);
+            .ok());
     auto mismatchedGraphicsPackage = graphicsPlan;
     ++mismatchedGraphicsPackage.shaderPackageIdentity;
     assert(!publicGraphicsBindless
@@ -2266,13 +2373,13 @@ int main(int argc, char** argv)
                 mismatchedGraphicsPackage,
                 graphicsSnapshot->generation(),
                 BindlessAccessArray(graphicsAccesses.data(), graphicsAccesses.size()))
-            .success);
+            .ok());
     assert(!publicGraphicsBindless
             ->bindSnapshot(graphicsSnapshot,
                 graphicsPlan,
                 graphicsSnapshot->generation(),
                 BindlessAccessArray(graphicsAccesses.data(), 4u))
-            .success);
+            .ok());
     auto missingVertexAccesses = graphicsAccesses;
     missingVertexAccesses[0].stages = ShaderStage::Fragment;
     missingVertexAccesses[0].pipelineStages = PipelineStage::FragmentShader;
@@ -2280,37 +2387,56 @@ int main(int argc, char** argv)
         graphicsPlan,
         graphicsSnapshot->generation(),
         BindlessAccessArray(missingVertexAccesses.data(), missingVertexAccesses.size()));
-    assert(!missingVertexAccess.success
-        && missingVertexAccess.diagnostics == "RHI-BINDLESS-ACCESS-SET-INCOMPLETE");
+    assert(!missingVertexAccess.ok()
+        && missingVertexAccess.status().diagnosticIdView() == "RHI-BINDLESS-ACCESS-SET-INCOMPLETE");
+    const BindlessAccessArray graphicsAccessView(graphicsAccesses.data(), graphicsAccesses.size());
+    CountedBindingAccesses graphicsReads(graphicsAccessView);
+    preparedDescriptor = nullptr;
+    assert(preparedGraphics
+            ->descriptorForRecord(
+                *preparedGraphics->owners()->desc().pipeline, graphicsReads, preparedDescriptor)
+            .success);
+    assert(preparedDescriptor == graphicsSnapshot->descriptorSet());
+    const auto graphicsTraversalReads = graphicsReads.reads;
+    assert(graphicsTraversalReads != 0u);
+    assert(!preparedGraphics
+            ->descriptorForRecord(*preparedGraphics->owners()->desc().pipeline,
+                BindlessAccessArray(graphicsAccesses.data(), 4u),
+                preparedDescriptor)
+            .success);
+    assert(!preparedDescriptor);
+    graphicsReads.reads = 0u;
     const auto graphicsBindAllocations = core::defaultCpuAllocator().stats().allocationCount;
-    const auto graphicsBound = publicGraphicsBindless->bindPreparedGraphicsBinding(
-        preparedGraphics, BindlessAccessArray(graphicsAccesses.data(), graphicsAccesses.size()));
-    if (!graphicsBound.success)
-        std::cerr << graphicsBound.diagnostics << '\n';
-    assert(graphicsBound.success);
+    const auto graphicsBound =
+        publicGraphicsBindless->bindPreparedGraphicsBinding(preparedGraphics, graphicsReads);
+    // One validation traversal plus the retained indirect-access copy.
+    assert(graphicsReads.reads == graphicsTraversalReads + graphicsAccessView.size());
+    if (!graphicsBound.ok())
+        std::cerr << graphicsBound.status().diagnosticIdView() << '\n';
+    assert(graphicsBound.ok());
     assert(core::defaultCpuAllocator().stats().allocationCount == graphicsBindAllocations);
     const auto indirectRejected =
-        publicRenderPass->drawIndexedIndirect(*graphicsPixels, 0u, 1u, 20u);
-    assert(!indirectRejected.success
-        && indirectRejected.diagnostics
+        publicRenderPass.value()->drawIndexedIndirect(*graphicsPixels, 0u, 1u, 20u);
+    assert(!indirectRejected.ok()
+        && indirectRejected.status().diagnosticIdView()
             == (published.indirectFirstInstance
                     ? "RHI-BINDLESS-INDIRECT-ARGS-INVALID"
                     : "RHI-BINDLESS-INDIRECT-FIRST-INSTANCE-UNAVAILABLE"));
-    assert(publicRenderPass->setViewport(publicGraphicsState.viewport).success);
-    assert(publicRenderPass->setScissor(publicGraphicsState.scissor).success);
+    assert(publicRenderPass.value()->setViewport(publicGraphicsState.viewport).ok());
+    assert(publicRenderPass.value()->setScissor(publicGraphicsState.scissor).ok());
     const auto graphicsDrawAllocations = core::defaultCpuAllocator().stats().allocationCount;
-    assert(publicRenderPass->draw(3u, 1u, 0u, 0u).success);
+    assert(publicRenderPass.value()->draw(3u, 1u, 0u, 0u).ok());
     assert(core::defaultCpuAllocator().stats().allocationCount == graphicsDrawAllocations);
-    assert(publicRenderPass->end().success);
+    assert(publicRenderPass.value()->end().ok());
     preparedGraphics.reset();
     assert(!preparedGraphicsObserver.expired() && graphicsBindingPool.liveBindings() == 1u
         && graphicsBindingPool.chargedBytes() == graphicsBindingBytes);
     assert(graphicsEncoder
             ->transition(*graphicsTarget, ResourceState::ColorAttachment, ResourceState::CopySrc)
-            .success);
+            .ok());
     assert(graphicsEncoder
             ->transition(*graphicsPixels, ResourceState::Undefined, ResourceState::CopyDst)
-            .success);
+            .ok());
     auto graphicsReadbackPass =
         graphicsEncoder->beginTransferPass({"public bindless graphics pixel readback"});
     assert(graphicsReadbackPass);
@@ -2321,22 +2447,23 @@ int main(int argc, char** argv)
     graphicsCopy.bytesPerRow = 256u;
     graphicsCopy.rowsPerImage = 2u;
     graphicsCopy.extent = graphicsTargetDesc.extent;
-    assert(graphicsReadbackPass->copyTextureToBuffer(graphicsCopy).success);
-    assert(graphicsReadbackPass->end().success);
+    assert(graphicsReadbackPass.value()->copyTextureToBuffer(graphicsCopy).ok());
+    assert(graphicsReadbackPass.value()->end().ok());
     auto graphicsCommands = graphicsEncoder->finish();
     assert(graphicsCommands);
     auto* graphicsFaultReports = static_cast<BindlessCommandBufferExtension*>(
-        graphicsCommands->queryInterface(kExtensionBindlessCross));
+        graphicsCommands.value()->queryInterface(kExtensionBindlessCross));
     assert(graphicsFaultReports);
     auto graphicsPending = graphicsFaultReports->faultReport(graphicsSnapshot->generation());
     assert(graphicsPending.status == BindlessFaultValidationStatus::Pending
         && !graphicsPending.validate().success);
-    auto graphicsFence = device->createFence();
+    auto graphicsFence = device->createFence().takeValue();
     assert(graphicsFence);
-    const auto graphicsSubmit = device->queue().submit(*graphicsCommands, graphicsFence.get());
+    const auto graphicsSubmit =
+        device->queue().submit(*graphicsCommands.value(), graphicsFence.get());
     if (!graphicsSubmit.success)
         std::cerr << graphicsSubmit.diagnostics << '\n';
-    assert(graphicsSubmit.success && graphicsSubmit.hasAcceptedWork());
+    assert(graphicsSubmit.success && graphicsSubmit.accepted());
     assert(!preparedGraphicsObserver.expired() && graphicsBindingPool.liveBindings() == 1u);
     graphicsFence->wait();
     const auto graphicsFault = graphicsFaultReports->faultReport(graphicsSnapshot->generation());
@@ -2393,18 +2520,19 @@ int main(int argc, char** argv)
         assert(vertexBinding->validateForRecord(*publicDepthPipeline, vertexAccessView).success);
         TextureDesc targetDesc = graphicsTargetDesc;
         targetDesc.format = TextureFormat::D32Float;
-        auto target = device->createTexture(targetDesc);
+        auto target = device->createTexture(targetDesc).takeValue();
         auto pixels = buffer("public prepared depth readback",
             nullptr,
             512u,
             ResourceUsage::CopyDst,
             MemoryUsage::GpuToCpu);
         assert(target && pixels);
-        auto encoder = device->createCommandEncoder({"public prepared vertex-only draw", 1u, 1u});
+        auto encoder =
+            device->createCommandEncoder({"public prepared vertex-only draw", 1u, 1u}).takeValue();
         assert(encoder
             && encoder->transition(
                           *target, ResourceState::Undefined, ResourceState::DepthAttachment)
-                .success);
+                .ok());
         RenderPassDesc depthPassDesc{"public prepared vertex-only depth"};
         depthPassDesc.hasDepthStencilAttachment = true;
         depthPassDesc.depthStencilAttachment.target = target->id();
@@ -2412,34 +2540,34 @@ int main(int argc, char** argv)
         depthPassDesc.depthStencilAttachment.depthLoadOp = LoadOp::Clear;
         depthPassDesc.depthStencilAttachment.depthStoreOp = StoreOp::Store;
         auto pass = encoder->beginRenderPass(depthPassDesc);
-        assert(pass && pass->setPipeline(*publicDepthPipeline).success);
-        auto* indexed =
-            static_cast<BindlessPassExtension*>(pass->queryInterface(kExtensionBindlessCross));
+        assert(pass && pass.value()->setPipeline(*publicDepthPipeline).ok());
+        auto* indexed = static_cast<BindlessPassExtension*>(
+            pass.value()->queryInterface(kExtensionBindlessCross));
         const auto vertexBound =
             indexed->bindPreparedGraphicsBinding(vertexBinding, vertexAccessView);
-        if (!vertexBound.success)
-            std::cerr << vertexBound.diagnostics << '\n';
-        assert(vertexBound.success && pass->setViewport(publicDepthState.viewport).success
-            && pass->setScissor(publicDepthState.scissor).success);
-        assert(pass->draw(3u, 1u, 0u, 0u).success && pass->end().success);
+        if (!vertexBound.ok())
+            std::cerr << vertexBound.status().diagnosticIdView() << '\n';
+        assert(vertexBound.ok() && pass.value()->setViewport(publicDepthState.viewport).ok()
+            && pass.value()->setScissor(publicDepthState.scissor).ok());
+        assert(pass.value()->draw(3u, 1u, 0u, 0u).ok() && pass.value()->end().ok());
         vertexBinding.reset();
         assert(!vertexObserver.expired() && graphicsBindingPool.liveBindings() == 1u);
         assert(encoder->transition(*target, ResourceState::DepthAttachment, ResourceState::CopySrc)
-                .success);
-        assert(
-            encoder->transition(*pixels, ResourceState::Undefined, ResourceState::CopyDst).success);
+                .ok());
+        assert(encoder->transition(*pixels, ResourceState::Undefined, ResourceState::CopyDst).ok());
         auto transfer = encoder->beginTransferPass({"public prepared depth readback"});
         auto copy = graphicsCopy;
         copy.sourceTexture = target->id();
         copy.destinationBuffer = pixels->id();
         copy.textureSubresources = defaultTextureSubresourceRange(targetDesc);
-        assert(transfer && transfer->copyTextureToBuffer(copy).success && transfer->end().success);
+        assert(transfer && transfer.value()->copyTextureToBuffer(copy).ok()
+            && transfer.value()->end().ok());
         auto commands = encoder->finish();
         auto* reports = static_cast<BindlessCommandBufferExtension*>(
-            commands->queryInterface(kExtensionBindlessCross));
-        auto fence = device->createFence();
-        assert(
-            commands && reports && fence && device->queue().submit(*commands, fence.get()).success);
+            commands.value()->queryInterface(kExtensionBindlessCross));
+        auto fence = device->createFence().takeValue();
+        assert(commands && reports && fence
+            && device->queue().submit(*commands.value(), fence.get()).success);
         assert(!vertexObserver.expired() && graphicsBindingPool.liveBindings() == 1u);
         fence->wait();
         assert(reports->faultReport(graphicsSnapshot->generation()).validate().success);
@@ -2475,7 +2603,7 @@ int main(int argc, char** argv)
             512u,
             ResourceUsage::CopyDst,
             MemoryUsage::GpuToCpu);
-        auto indirectTarget = device->createTexture(graphicsTargetDesc);
+        auto indirectTarget = device->createTexture(graphicsTargetDesc).takeValue();
         assert(indirectTarget && indexBuffer && indirectBuffer && undeclaredIndirectBuffer
             && indirectPixels);
         std::array<BindlessResourceAccess, 6> indirectAccesses{};
@@ -2487,72 +2615,76 @@ int main(int argc, char** argv)
         indirectAccesses[5].state = ResourceState::ShaderRead;
         indirectAccesses[5].bufferSize = sizeof(indirectRecord);
         auto indirectEncoder =
-            device->createCommandEncoder({"public bindless indirect", 1u, 1u, 1u});
+            device->createCommandEncoder({"public bindless indirect", 1u, 1u, 1u}).takeValue();
         assert(indirectEncoder);
         assert(indirectEncoder
                 ->transition(
                     *indirectTarget, ResourceState::Undefined, ResourceState::ColorAttachment)
-                .success);
+                .ok());
         assert(indirectEncoder
-                ->transition(*indirectBuffer, ResourceState::Undefined, ResourceState::ShaderRead)
-                .success);
+                ->transition(*indirectBuffer, ResourceState::CopyDst, ResourceState::ShaderRead)
+                .ok());
         RenderPassDesc indirectDesc = publicRenderPassDesc;
         indirectDesc.colorAttachments[0].target = indirectTarget->id();
         auto indirectPass = indirectEncoder->beginRenderPass(indirectDesc);
-        assert(indirectPass && indirectPass->setPipeline(*publicGraphicsPipeline).success);
+        assert(indirectPass && indirectPass.value()->setPipeline(*publicGraphicsPipeline).ok());
         auto* indirectExtension = static_cast<BindlessPassExtension*>(
-            indirectPass->queryInterface(kExtensionBindlessCross));
+            indirectPass.value()->queryInterface(kExtensionBindlessCross));
         assert(indirectExtension);
         assert(indirectExtension
                 ->bindSnapshot(graphicsSnapshot,
                     graphicsPlan,
                     graphicsSnapshot->generation(),
                     BindlessAccessArray(indirectAccesses.data(), indirectAccesses.size()))
-                .success);
+                .ok());
         indirectAccesses[5].resource = graphicsPixels->id();
-        assert(indirectPass
+        assert(indirectPass.value()
                    ->drawIndexedIndirect(*undeclaredIndirectBuffer, 0u, 1u, sizeof(indirectRecord))
-                   .diagnostics
+                   .status()
+                   .diagnosticIdView()
             == "RHI-BINDLESS-INDIRECT-ACCESS-INCOMPLETE");
-        assert(indirectPass->drawIndexedIndirect(*indirectBuffer, 0u, 2u, sizeof(indirectRecord))
-                   .diagnostics
+        assert(indirectPass.value()
+                   ->drawIndexedIndirect(*indirectBuffer, 0u, 2u, sizeof(indirectRecord))
+                   .status()
+                   .diagnosticIdView()
             == "RHI-BINDLESS-INDIRECT-MULTIDRAW-UNAVAILABLE");
-        assert(indirectPass->setViewport(publicGraphicsState.viewport).success);
-        assert(indirectPass->setScissor(publicGraphicsState.scissor).success);
-        assert(indirectPass->bindIndexBuffer(*indexBuffer, IndexFormat::Uint32, 0u).success);
-        const auto indirectDraw =
-            indirectPass->drawIndexedIndirect(*indirectBuffer, 0u, 1u, sizeof(indirectRecord));
-        if (!indirectDraw.success)
-            std::cerr << indirectDraw.diagnostics << '\n';
-        assert(indirectDraw.success && indirectPass->end().success);
+        assert(indirectPass.value()->setViewport(publicGraphicsState.viewport).ok());
+        assert(indirectPass.value()->setScissor(publicGraphicsState.scissor).ok());
+        assert(indirectPass.value()->bindIndexBuffer(*indexBuffer, IndexFormat::Uint32, 0u).ok());
+        const auto indirectDraw = indirectPass.value()->drawIndexedIndirect(
+            *indirectBuffer, 0u, 1u, sizeof(indirectRecord));
+        if (!indirectDraw.ok())
+            std::cerr << indirectDraw.status().diagnosticIdView() << '\n';
+        assert(indirectDraw.ok() && indirectPass.value()->end().ok());
         assert(indirectEncoder
                 ->transition(
                     *indirectTarget, ResourceState::ColorAttachment, ResourceState::CopySrc)
-                .success);
+                .ok());
         assert(indirectEncoder
                 ->transition(*indirectPixels, ResourceState::Undefined, ResourceState::CopyDst)
-                .success);
+                .ok());
         auto indirectReadback =
             indirectEncoder->beginTransferPass({"bindless indirect pixel readback"});
         assert(indirectReadback);
         TextureToBufferCopyDesc indirectCopy = graphicsCopy;
         indirectCopy.sourceTexture = indirectTarget->id();
         indirectCopy.destinationBuffer = indirectPixels->id();
-        assert(indirectReadback->copyTextureToBuffer(indirectCopy).success);
-        assert(indirectReadback->end().success);
+        assert(indirectReadback.value()->copyTextureToBuffer(indirectCopy).ok());
+        assert(indirectReadback.value()->end().ok());
         auto indirectCommands = indirectEncoder->finish();
         assert(indirectCommands);
         auto* indirectFaults = static_cast<BindlessCommandBufferExtension*>(
-            indirectCommands->queryInterface(kExtensionBindlessCross));
+            indirectCommands.value()->queryInterface(kExtensionBindlessCross));
         assert(indirectFaults
             && indirectFaults->faultReport(graphicsSnapshot->generation()).status
                 == BindlessFaultValidationStatus::Pending);
-        auto indirectFence = device->createFence();
+        auto indirectFence = device->createFence().takeValue();
         assert(indirectFence);
-        const auto indirectSubmit = device->queue().submit(*indirectCommands, indirectFence.get());
+        const auto indirectSubmit =
+            device->queue().submit(*indirectCommands.value(), indirectFence.get());
         if (!indirectSubmit.success)
             std::cerr << indirectSubmit.diagnostics << '\n';
-        assert(indirectSubmit.success && indirectSubmit.hasAcceptedWork());
+        assert(indirectSubmit.success && indirectSubmit.accepted());
         indirectFence->wait();
         assert(indirectFaults->faultReport(graphicsSnapshot->generation()).status
             == BindlessFaultValidationStatus::Clean);
@@ -2567,23 +2699,24 @@ int main(int argc, char** argv)
             }
         assert(written);
         auto limitedEncoder =
-            device->createCommandEncoder({"public bindless indirect budget", 1u, 1u});
+            device->createCommandEncoder({"public bindless indirect budget", 1u, 1u}).takeValue();
         assert(limitedEncoder);
         assert(limitedEncoder
                 ->transition(
                     *indirectTarget, ResourceState::CopySrc, ResourceState::ColorAttachment)
-                .success);
+                .ok());
         auto limitedPass = limitedEncoder->beginRenderPass(indirectDesc);
-        assert(limitedPass && limitedPass->setPipeline(*publicGraphicsPipeline).success);
+        assert(limitedPass && limitedPass.value()->setPipeline(*publicGraphicsPipeline).ok());
         auto* limitedExtension = static_cast<BindlessPassExtension*>(
-            limitedPass->queryInterface(kExtensionBindlessCross));
+            limitedPass.value()->queryInterface(kExtensionBindlessCross));
         indirectAccesses[5].resource = indirectBuffer->id();
         assert(limitedExtension
                    ->bindSnapshot(graphicsSnapshot,
                        graphicsPlan,
                        graphicsSnapshot->generation(),
                        BindlessAccessArray(indirectAccesses.data(), indirectAccesses.size()))
-                   .diagnostics
+                   .status()
+                   .diagnosticIdView()
             == "RHI-BINDLESS-INDIRECT-ACCESS-BUDGET");
         std::cout << "BINDLESS_VULKAN_INDIRECT_EXECUTED 1\n";
     } else {
@@ -2660,7 +2793,7 @@ int main(int argc, char** argv)
     targetDesc.extent = {2, 2, 1};
     targetDesc.format = TextureFormat::Rgba8Unorm;
     targetDesc.usage = TextureUsage::RenderAttachment | TextureUsage::CopySrc;
-    auto target = device->createTexture(targetDesc);
+    auto target = device->createTexture(targetDesc).takeValue();
     assert(target);
     const auto targetPayload = vulkanRhiNativePayload(*target);
     command->retainResource(targetPayload);
@@ -2696,7 +2829,7 @@ int main(int argc, char** argv)
     depthDesc.extent = {2, 2, 1};
     depthDesc.format = TextureFormat::D32Float;
     depthDesc.usage = TextureUsage::RenderAttachment | TextureUsage::CopySrc;
-    auto depthTarget = device->createTexture(depthDesc);
+    auto depthTarget = device->createTexture(depthDesc).takeValue();
     assert(depthTarget);
     const auto depthPayload = vulkanRhiNativePayload(*depthTarget);
     command->retainResource(depthPayload);

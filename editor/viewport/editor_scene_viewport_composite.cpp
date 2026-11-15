@@ -1,5 +1,7 @@
 #include "editor/viewport/editor_scene_viewport_composite.h"
 
+#include "rhi/frontend/descriptor/descriptor_set_validation.h"
+
 namespace arp::editor {
 
 bool EditorSceneViewportComposite::create(
@@ -15,7 +17,9 @@ bool EditorSceneViewportComposite::create(
     colorDesc.format = profile.color;
     colorDesc.usage = rhi::TextureUsage::RenderAttachment | rhi::TextureUsage::Sampled;
     colorDesc.initialState = rhi::ResourceState::Undefined;
-    auto color = device.createTexture(colorDesc);
+    auto textureCreation0 = device.createTexture(colorDesc);
+    auto color = (textureCreation0 ? std::move(textureCreation0).takeValue()
+                                   : decltype(std::move(textureCreation0).takeValue()){});
 
     rhi::TextureDesc depthDesc;
     depthDesc.label = "ArpEditorSceneViewportDepth";
@@ -23,7 +27,9 @@ bool EditorSceneViewportComposite::create(
     depthDesc.format = profile.depth;
     depthDesc.usage = rhi::TextureUsage::RenderAttachment;
     depthDesc.initialState = rhi::ResourceState::Undefined;
-    auto depth = device.createTexture(depthDesc);
+    auto textureCreation1 = device.createTexture(depthDesc);
+    auto depth = (textureCreation1 ? std::move(textureCreation1).takeValue()
+                                   : decltype(std::move(textureCreation1).takeValue()){});
     if (!color || !depth)
         return false;
 
@@ -31,7 +37,9 @@ bool EditorSceneViewportComposite::create(
     viewDesc.label = "ArpEditorSceneViewportColorView";
     viewDesc.format = colorDesc.format;
     viewDesc.usage = rhi::TextureUsage::Sampled;
-    auto view = device.createTextureView(*color, viewDesc);
+    auto textureCreation2 = device.createTextureView(*color, viewDesc);
+    auto view = (textureCreation2 ? std::move(textureCreation2).takeValue()
+                                  : decltype(std::move(textureCreation2).takeValue()){});
     if (!view)
         return false;
 
@@ -40,18 +48,25 @@ bool EditorSceneViewportComposite::create(
     samplerDesc.minFilter = rhi::SamplerFilter::Linear;
     samplerDesc.magFilter = rhi::SamplerFilter::Linear;
     samplerDesc.mipFilter = rhi::SamplerMipFilter::None;
-    auto sampler = device.createSampler(samplerDesc);
+    auto samplerCreation = device.createSampler(samplerDesc);
+    if (!samplerCreation)
+        return false;
+    auto sampler = std::move(samplerCreation).takeValue();
     if (!sampler)
         return false;
 
-    auto arena = device.createDescriptorArena({"ArpEditorSceneViewportGuiArena", 1u, 2u});
+    auto objectCreation0 = device.createDescriptorArena({"ArpEditorSceneViewportGuiArena", 1u, 2u});
+    auto arena = (objectCreation0 ? std::move(objectCreation0).takeValue()
+                                  : decltype(std::move(objectCreation0).takeValue()){});
     if (!arena)
         return false;
     rhi::DescriptorSetDesc setDesc;
     setDesc.label = "ArpEditorSceneViewportGuiSet";
     setDesc.layout = renderer::detail::guiAtlasDescriptorLayout();
-    auto set = arena->allocateDescriptorSet(setDesc);
-    if (!set)
+    auto descriptorCreation0 = arena->allocateDescriptorSet(setDesc);
+    auto set = (descriptorCreation0 ? std::move(descriptorCreation0).takeValue()
+                                    : decltype(std::move(descriptorCreation0).takeValue()){});
+    if (!set || !rhi::descriptorLayoutDefinitionMatches(setDesc.layout, set->layout()))
         return false;
 
     rhi::DescriptorBindingWrite textureWrite;
@@ -83,9 +98,9 @@ bool EditorSceneViewportComposite::create(
 
 bool EditorSceneViewportComposite::valid() const noexcept
 {
+    // The privately owned set has the immutable atlas layout validated by creation.
     return ownerDevice_ != nullptr && colorTarget_ && depthTarget_ && colorView_ && sampler_
-        && descriptorArena_ && guiDescriptorSet_
-        && renderer::guiAtlasLayoutCompatible(guiDescriptorSet_->layout());
+        && descriptorArena_ && guiDescriptorSet_;
 }
 
 rhi::Extent2D EditorSceneViewportComposite::extent() const noexcept

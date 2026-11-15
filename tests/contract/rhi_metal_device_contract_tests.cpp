@@ -12,6 +12,7 @@
 #include "rhi/backends/metal/metal_binding_validation.h"
 #include "rhi/backends/metal/metal_bindless_validation.h"
 #include "rhi/backends/metal/metal_device.h"
+#include "rhi/backends/metal/metal_dispatch_validation_session.h"
 #include "rhi/backends/metal/metal_graphics_preparation.h"
 #include "rhi/backends/metal/metal_native_commands.h"
 #include "rhi/backends/metal/metal_native_descriptors.h"
@@ -20,24 +21,33 @@
 #include "rhi/backends/metal/metal_native_swapchain.h"
 #include "rhi/backends/metal/metal_ordinary_binding.h"
 #include "rhi/backends/metal/metal_runtime_smoke.h"
-#include "rhi/frontend/bindless_graphics_binding.h"
-#include "rhi/frontend/bindless_shader_package.h"
-#include "rhi/frontend/bindless_snapshot.h"
-#include "rhi/frontend/descriptor_set_validation.h"
+#include "rhi/frontend/bindless/bindless_graphics_binding.h"
+#include "rhi/frontend/bindless/bindless_shader_package.h"
+#include "rhi/frontend/bindless/bindless_snapshot.h"
+#include "rhi/frontend/descriptor/descriptor_set_validation.h"
+#include "rhi/frontend/diagnostics/telemetry_direct_objects.h"
+#include "rhi/frontend/memory/memory_physical_budget_ledger.h"
+#include "rhi/frontend/memory/memory_shutdown_drain.h"
 #include "rhi/gpu_bindless.h"
 #include "rhi/gpu_descriptors.h"
 #include "rhi/gpu_extensions.h"
 #include "rhi/gpu_pipeline.h"
+#include "rhi/semantics/push_constant_validation_values.h"
 #include "tests/fixtures/device_idle_failure_fixture.h"
 #include "tests/fixtures/metal_host_diagnostic_device_fixture.h"
+#include "tests/fixtures/pool_reuse_result_fixture.h"
+#include "tests/fixtures/pool_reuse_state_fixture.h"
 
 #include <cassert>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <memory>
 #include <sstream>
 #include <stdexcept>
+#include <thread>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 #if defined(NDEBUG)
@@ -45,6 +55,26 @@
 #endif
 
 namespace {
+
+template <class T>
+auto hostCanCompleteMetalSubmission(int)
+    -> decltype(std::declval<T&>().complete(true), std::true_type{});
+template <class> auto hostCanCompleteMetalSubmission(...) -> std::false_type;
+
+template <class T>
+auto hostCanResetMetalSubmission(int) -> decltype(std::declval<T&>().reset(), std::true_type{});
+template <class> auto hostCanResetMetalSubmission(...) -> std::false_type;
+
+static_assert(
+    !decltype(hostCanCompleteMetalSubmission<arp::rhi_metal::MetalRhiCompletionState>(0))::value);
+static_assert(
+    !decltype(hostCanResetMetalSubmission<arp::rhi_metal::MetalRhiCompletionState>(0))::value);
+static_assert(
+    std::is_same_v<decltype(std::declval<arp::rhi_metal::MetalRhiCompletionState&>().wait()),
+        arp::rhi::Status>);
+static_assert(
+    std::is_same_v<decltype(std::declval<const arp::rhi_metal::MetalRhiCompletionState&>().wait()),
+        arp::rhi::Status>);
 
 arp::tests::CppSourceEvidence readText(const char* path)
 {
@@ -218,6 +248,53 @@ void assertMetalRhiSwapchainUsesPrivateNativePayloads()
 #endif
 }
 
+void assertMetalPresentCallbackPublication()
+{
+    using namespace arp;
+    // Shared-state contract only. No host notification certifies native work.
+    rhi_metal::MetalRhiNativePresentCompletionState completion;
+    const auto allocations = core::defaultCpuAllocator().stats().allocationCount;
+    completion.submitted();
+    completion.completed(true, nullptr);
+    assert(completion.pendingCount() == 0u && completion.completionCount() == 1u);
+    assert(core::defaultCpuAllocator().stats().allocationCount == allocations);
+    core::pmr::String diagnostic;
+    assert(!completion.consumeFailure(diagnostic));
+    {
+        const core::pmr::String cause(1024u, 'x', &core::defaultCpuMemoryResource());
+        completion.submitted();
+        completion.completed(false, cause.c_str());
+    }
+    assert(!completion.pendingCount() && completion.failureCount() == 1u);
+    assert(completion.consumeFailure(diagnostic) && diagnostic.size() == 1024u
+        && diagnostic == core::pmr::String(1024u, 'x', &core::defaultCpuMemoryResource()));
+    assert(!completion.consumeFailure(diagnostic));
+
+    constexpr unsigned callbacks = 256u;
+    for (unsigned i = 0u; i < callbacks; ++i)
+        completion.submitted();
+    std::thread producer([&] {
+        for (unsigned i = 0u; i < callbacks; ++i)
+            completion.completed(false, "TEST-METAL-PRESENT-CALLBACK-FAILURE");
+    });
+    unsigned consumed = 0u;
+    bool correctDiagnostic = true;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (consumed < callbacks && std::chrono::steady_clock::now() < deadline) {
+        if (completion.consumeFailure(diagnostic)) {
+            ++consumed;
+            correctDiagnostic =
+                correctDiagnostic && diagnostic == "TEST-METAL-PRESENT-CALLBACK-FAILURE";
+        } else {
+            std::this_thread::yield();
+        }
+    }
+    producer.join();
+    assert(consumed == callbacks && correctDiagnostic && !completion.pendingCount());
+    assert(completion.failureCount() == callbacks + 1u && completion.completionCount() == 1u);
+    assert(!completion.consumeFailure(diagnostic));
+}
+
 void assertMetalRhiMinGwDiagnosticOnlyGuardrails()
 {
 #if defined(ARP_SOURCE_DIR) && (defined(__MINGW32__) || defined(__MINGW64__))
@@ -294,7 +371,8 @@ void assertMetalDefaultTextureTransitionInfersFormatAspect()
     // CommandEncoderBase final overload rather than each backend's encoder.
     // Verify the base header provides it and that the Metal encoder no longer
     // carries a local copy of the delegation.
-    const auto baseHeader = readText(ARP_SOURCE_DIR "/src/rhi/frontend/command_encoder_base.h");
+    const auto baseHeader =
+        readText(ARP_SOURCE_DIR "/src/rhi/frontend/command/command_encoder_base.h");
     assert(baseHeader.find("defaultTextureSubresourceRange") != std::pmr::string::npos);
     assert(baseHeader.find("makeInferredResourceBarrier(") != std::pmr::string::npos);
     assert(baseHeader.find("texture.id(), defaultTextureSubresourceRange(texture.desc()),")
@@ -322,7 +400,8 @@ void assertMetalRhiQueryAndProbeContracts()
     const auto commandHeader = readText(metalRoot / "metal_native_commands.h");
     const auto commandSource = readText(metalRoot / "metal_native_commands.mm");
     const auto commandStub = readText(metalRoot / "metal_native_commands_stub.cpp");
-    const auto commandBackend = readText(metalRoot / "metal_backend_commands.cpp");
+    const auto commandBackend = readText(metalRoot / "metal_backend_commands.cpp")
+        + readText(metalRoot / "metal_native_commands_common.cpp");
     const auto featureSource = readText(metalRoot / "metal_native_features.mm");
     const auto deviceSource = readText(metalRoot / "metal_device.cpp");
     const auto resourceSource = readText(metalRoot / "metal_native_resources.mm");
@@ -1267,6 +1346,7 @@ void assertOrdinaryPreparationBudgetAndShape()
 
 int main()
 {
+    assertMetalPresentCallbackPublication();
     if (!arp::rhi_metal::describeMetalRhiNativeRuntimeBoundary().runtimeAvailableOnThisPlatform) {
         arp::rhi_metal::MetalRhiDeviceDesc host;
         host.capabilityContract =
@@ -1277,11 +1357,29 @@ int main()
         host.uploadStagingPageSizeBytes = 4096u;
         host.uploadStagingMaxPageCount = 1u;
         assert(arp::rhi_metal::describeMetalRhiDevice(host).success);
-        assert(!arp::rhi_metal::createMetalRhiDevice(host));
-        for (const auto version : {0u, 2u, 0xffffffffu})
-            assert(!arp::rhi_metal::createMetalRhiHostDiagnosticDevice(host, version));
-        auto fixture = arp::rhi_metal::createMetalRhiHostDiagnosticDevice(host, 1u);
+        const auto unavailable = arp::rhi_metal::createMetalRhiDevice(host);
+        assert(!unavailable
+            && unavailable.status().diagnosticIdView() == "RHI-METAL-NATIVE-DEVICE-UNAVAILABLE");
+        for (const auto version : {0u, 2u, 0xffffffffu}) {
+            const auto rejected = arp::rhi_metal::createMetalRhiHostDiagnosticDevice(host, version);
+            assert(!rejected
+                && rejected.status().diagnosticIdView() == "RHI-HOST-DIAGNOSTIC-DEVICE-VERSION");
+        }
+        auto fixture = arp::rhi_metal::createMetalRhiHostDiagnosticDevice(host, 1u).takeValue();
         assert(fixture && !fixture->capabilities().core.graphics);
+        assert(!fixture->capabilities().explicitFeatures.ordinaryResourceOwnerReservation);
+#if !defined(__APPLE__)
+        using Session = arp::rhi_metal::MetalDispatchValidationSession;
+        const auto allocations = arp::core::defaultCpuAllocator().stats().allocationCount;
+        const auto preparation = Session::prepare(*fixture, {}, {}, {});
+        const auto payload = Session::prepareL2(*fixture, {}, {}, {});
+        assert(!preparation
+            && preparation.status().diagnosticIdView()
+                == "RHI-DISPATCH-SESSION-NATIVE-UNAVAILABLE");
+        assert(!payload
+            && payload.status().diagnosticIdView() == "RHI-DISPATCH-SESSION-NATIVE-UNAVAILABLE");
+        assert(allocations == arp::core::defaultCpuAllocator().stats().allocationCount);
+#endif
         arp::tests::DeviceIdleFailureFixture::verify(
             *fixture, "RHI-METAL-IDLE-NATIVE-RUNTIME-UNAVAILABLE");
         const auto numeric = fixture->capabilities().computeResources;
@@ -1292,7 +1390,12 @@ int main()
             && !numeric.maxSampledTextureBindingsPerStage && !numeric.maxTexture2DDimension);
         auto invalid = host;
         invalid.uploadStagingMaxPageCount = 0u;
-        assert(!arp::rhi_metal::createMetalRhiHostDiagnosticDevice(invalid, 1u));
+        const auto invalidReport = arp::rhi_metal::describeMetalRhiDevice(invalid);
+        const auto rejected = arp::rhi_metal::createMetalRhiHostDiagnosticDevice(invalid, 1u);
+        assert(!rejected
+            && rejected.status().diagnosticIdView()
+                == invalidReport.creationStatus.diagnosticIdView());
+        assert(unavailable.status().diagnosticIdView() == "RHI-METAL-NATIVE-DEVICE-UNAVAILABLE");
     }
     {
         using namespace arp;
@@ -1492,6 +1595,7 @@ int main()
 
     MetalRhiAppleRuntimeSmokeDesc smokeDesc;
     smokeDesc.deviceDesc = desc;
+    smokeDesc.deviceDesc.uploadStagingMetadata = {1u, 64u * 1024u};
     smokeDesc.extent = {320, 180};
     smokeDesc.colorFormat = TextureFormat::Bgra8Unorm;
     const auto smokeReport = runMetalRhiAppleRuntimeSmoke(smokeDesc);
@@ -1511,7 +1615,29 @@ int main()
     }
     auto device = arp::tests::createMetalContractDevice(desc);
     assert(device);
-    auto originalFence = device->createFence();
+    {
+        auto foreign = arp::tests::createMetalContractDevice(desc);
+        assert(foreign);
+        arp::tests::PoolReuseResultFixture::verify(*device, *foreign);
+        arp::tests::PoolReuseStateFixture::verify(
+            *device,
+            [](GpuBuffer& buffer,
+                ResourceState before,
+                ResourceState after,
+                arp::core::MutationJournal* journal) {
+                return setMetalRhiBufferStateForBarrier(
+                    buffer, {buffer.id(), {}, before, after}, journal);
+            },
+            [](GpuTexture& texture,
+                const TextureSubresourceRange& range,
+                ResourceState before,
+                ResourceState after,
+                arp::core::MutationJournal* journal) {
+                return setMetalRhiTextureStateForBarrier(
+                    texture, {texture.id(), range, before, after}, journal);
+            });
+    }
+    auto originalFence = device->createFence().takeValue();
     assert(originalFence && !originalFence->isSignaled());
     bool hostSignalRejected = false;
     try {
@@ -1537,13 +1663,14 @@ int main()
         placement.usage = TextureUsage::Sampled;
         placement.memory = MemoryUsage::GpuToCpu;
         const auto invalid = device->queryTexturePlacementRequirements(placement);
-        assert(!invalid.sizeBytes && !invalid.alignmentBytes);
-        assert(!device->createMemoryHeap(1024u, 256u, MemoryUsage::CpuToGpu));
-        assert(device->lastMemoryHeapCreationDiagnostic() == "RHI-HEAP-MEMORY-INTENT");
+        assert(!invalid);
+        auto heapFailure0 = device->createMemoryHeap(1024u, 256u, MemoryUsage::CpuToGpu);
+        assert(!heapFailure0);
+        assert(std::string_view(heapFailure0.status().diagnosticId()) == "RHI-HEAP-MEMORY-INTENT");
 #if defined(__MINGW32__) || defined(__MINGW64__)
         placement.memory = MemoryUsage::GpuOnly;
         const auto unavailable = device->queryTexturePlacementRequirements(placement);
-        assert(!unavailable.sizeBytes && !unavailable.alignmentBytes);
+        assert(!unavailable);
 #endif
     }
 
@@ -2014,12 +2141,14 @@ int main()
     assert(!caps.features.pushConstants);
     assert(!caps.pushConstantLoweringHasExecutablePayload);
 
-    auto invalidResizeSwapchain = device->createSwapchain({
-        "MetalDrawableInvalidResizeContract",
-        {320u, 180u},
-        TextureFormat::Bgra8Unorm,
-        2u,
-    });
+    auto invalidResizeSwapchain = device
+                                      ->createSwapchain({
+                                          "MetalDrawableInvalidResizeContract",
+                                          {320u, 180u},
+                                          TextureFormat::Bgra8Unorm,
+                                          2u,
+                                      })
+                                      .takeValue();
     assert(invalidResizeSwapchain);
     const auto invalidSwapchainResize = invalidResizeSwapchain->resize({0u, 180u});
     assert(!invalidSwapchainResize.success);
@@ -2031,49 +2160,60 @@ int main()
     assert(validSwapchainResize.extent.width == 640u);
     assert(validSwapchainResize.extent.height == 360u);
 
-    auto privateBuffer = device->createBuffer({
-        "MetalPrivateVertexBuffer",
-        4096,
-        ResourceUsage::VertexBuffer | ResourceUsage::CopyDst,
-        MemoryUsage::GpuOnly,
-        ResourceState::CopyDst,
-    });
-    auto sharedUpload = device->createBuffer({
-        "MetalSharedUploadBuffer",
-        4096,
-        ResourceUsage::CopySrc,
-        MemoryUsage::CpuToGpu,
-        ResourceState::CopySrc,
-    });
-    auto managedReadback = device->createBuffer({
-        "MetalManagedReadbackBuffer",
-        4096,
-        ResourceUsage::CopyDst,
-        MemoryUsage::GpuToCpu,
-        ResourceState::CopyDst,
-    });
-    auto memorylessColor = device->createTexture({
-        "MetalMemorylessColor",
-        {64, 64, 1},
-        TextureFormat::Bgra8Unorm,
-        TextureUsage::RenderAttachment | TextureUsage::CopySrc | TextureUsage::CopyDst,
-        MemoryUsage::Transient,
-        ResourceState::Undefined,
-    });
+    auto privateBuffer = device
+                             ->createBuffer({
+                                 "MetalPrivateVertexBuffer",
+                                 4096,
+                                 ResourceUsage::VertexBuffer | ResourceUsage::CopyDst,
+                                 MemoryUsage::GpuOnly,
+                                 ResourceState::CopyDst,
+                             })
+                             .takeValue();
+    auto sharedUpload = device
+                            ->createBuffer({
+                                "MetalSharedUploadBuffer",
+                                4096,
+                                ResourceUsage::CopySrc,
+                                MemoryUsage::CpuToGpu,
+                                ResourceState::CopySrc,
+                            })
+                            .takeValue();
+    auto managedReadback = device
+                               ->createBuffer({
+                                   "MetalManagedReadbackBuffer",
+                                   4096,
+                                   ResourceUsage::CopyDst,
+                                   MemoryUsage::GpuToCpu,
+                                   ResourceState::CopyDst,
+                               })
+                               .takeValue();
+    auto memorylessColor =
+        device
+            ->createTexture({
+                "MetalMemorylessColor",
+                {64, 64, 1},
+                TextureFormat::Bgra8Unorm,
+                TextureUsage::RenderAttachment | TextureUsage::CopySrc | TextureUsage::CopyDst,
+                MemoryUsage::Transient,
+                ResourceState::Undefined,
+            })
+            .takeValue();
     assert(privateBuffer && sharedUpload && managedReadback && memorylessColor);
     {
-        auto sealed = device->createBuffer({"HostSealContract",
-            4u,
-            ResourceUsage::CopyDst,
-            MemoryUsage::CpuToGpu,
-            ResourceState::CopyDst});
+        auto sealed = device
+                          ->createBuffer({"HostSealContract",
+                              4u,
+                              ResourceUsage::CopyDst,
+                              MemoryUsage::CpuToGpu,
+                              ResourceState::CopyDst})
+                          .takeValue();
         assert(sealed);
         sealed->sealHostWrites();
         sealed->sealHostWrites();
         assert(sealed->hostWritesSealed() && !sealed->gpuWritesSealed()
             && !sealed->gpuTransferWritesSealed());
         const std::uint32_t word = 1u;
-        assert(device->writeBuffer(*sealed, &word, sizeof(word)).diagnostics
+        assert(device->writeBuffer(*sealed, &word, sizeof(word)).diagnosticIdView()
             == "RHI-BUFFER-HOST-WRITES-SEALED");
         sealed->sealWrites();
         sealed->sealHostWrites();
@@ -2107,26 +2247,30 @@ int main()
     assert(memorylessTexturePayload.storageMode == MetalRhiNativeStorageMode::Memoryless);
     assert(!memorylessTexturePayload.nativeHandleExposedToUpperLayer);
 
-    auto colorView = device->createTextureView(*memorylessColor,
-        {
-            "MetalMemorylessColorView",
-            TextureFormat::Bgra8Unorm,
-            TextureUsage::Sampled,
-            TextureViewDimension::Texture2D,
-            0,
-            1,
-            0,
-            1,
-            TextureAspect::Color,
-        });
-    auto sampler = device->createSampler({
-        "MetalLinearSampler",
-        SamplerFilter::Linear,
-        SamplerFilter::Linear,
-        SamplerAddressMode::ClampToEdge,
-        SamplerAddressMode::Repeat,
-        SamplerAddressMode::ClampToEdge,
-    });
+    auto colorView = device
+                         ->createTextureView(*memorylessColor,
+                             {
+                                 "MetalMemorylessColorView",
+                                 TextureFormat::Bgra8Unorm,
+                                 TextureUsage::Sampled,
+                                 TextureViewDimension::Texture2D,
+                                 0,
+                                 1,
+                                 0,
+                                 1,
+                                 TextureAspect::Color,
+                             })
+                         .takeValue();
+    auto sampler = device
+                       ->createSampler({
+                           "MetalLinearSampler",
+                           SamplerFilter::Linear,
+                           SamplerFilter::Linear,
+                           SamplerAddressMode::ClampToEdge,
+                           SamplerAddressMode::Repeat,
+                           SamplerAddressMode::ClampToEdge,
+                       })
+                       .takeValue();
     assert(colorView && sampler);
 
     const auto viewPayload = inspectMetalRhiNativePayload(*colorView);
@@ -2139,85 +2283,103 @@ int main()
     assert(samplerPayload.storageMode == MetalRhiNativeStorageMode::None);
     assert(!samplerPayload.nativeHandleExposedToUpperLayer);
 
-    auto uniformBuffer = device->createBuffer({
-        "MetalUniformBuffer",
-        256,
-        ResourceUsage::UniformBuffer | ResourceUsage::CopyDst,
-        MemoryUsage::CpuToGpu,
-        ResourceState::CopyDst,
-    });
-    auto storageBuffer = device->createBuffer({
-        "MetalStorageBuffer",
-        512,
-        ResourceUsage::StorageBuffer | ResourceUsage::CopySrc | ResourceUsage::CopyDst,
-        MemoryUsage::GpuOnly,
-        ResourceState::ShaderWrite,
-    });
-    auto sampledTexture = device->createTexture({
-        "MetalSampledTexture",
-        {32, 32, 1},
-        TextureFormat::Bgra8Unorm,
-        TextureUsage::Sampled | TextureUsage::CopyDst,
-        MemoryUsage::GpuOnly,
-        ResourceState::ShaderRead,
-    });
-    auto storageTexture = device->createTexture({
-        "MetalStorageTexture",
-        {32, 32, 1},
-        TextureFormat::Rgba8Unorm,
-        TextureUsage::Storage | TextureUsage::CopySrc | TextureUsage::CopyDst,
-        MemoryUsage::GpuOnly,
-        ResourceState::ShaderWrite,
-    });
+    auto uniformBuffer = device
+                             ->createBuffer({
+                                 "MetalUniformBuffer",
+                                 256,
+                                 ResourceUsage::UniformBuffer | ResourceUsage::CopyDst,
+                                 MemoryUsage::CpuToGpu,
+                                 ResourceState::CopyDst,
+                             })
+                             .takeValue();
+    auto storageBuffer =
+        device
+            ->createBuffer({
+                "MetalStorageBuffer",
+                512,
+                ResourceUsage::StorageBuffer | ResourceUsage::CopySrc | ResourceUsage::CopyDst,
+                MemoryUsage::GpuOnly,
+                ResourceState::ShaderWrite,
+            })
+            .takeValue();
+    auto sampledTexture = device
+                              ->createTexture({
+                                  "MetalSampledTexture",
+                                  {32, 32, 1},
+                                  TextureFormat::Bgra8Unorm,
+                                  TextureUsage::Sampled | TextureUsage::CopyDst,
+                                  MemoryUsage::GpuOnly,
+                                  ResourceState::ShaderRead,
+                              })
+                              .takeValue();
+    auto storageTexture =
+        device
+            ->createTexture({
+                "MetalStorageTexture",
+                {32, 32, 1},
+                TextureFormat::Rgba8Unorm,
+                TextureUsage::Storage | TextureUsage::CopySrc | TextureUsage::CopyDst,
+                MemoryUsage::GpuOnly,
+                ResourceState::ShaderWrite,
+            })
+            .takeValue();
     assert(uniformBuffer && storageBuffer && sampledTexture && storageTexture);
 
-    auto sampledView = device->createTextureView(*sampledTexture,
-        {
-            "MetalSampledTextureView",
-            TextureFormat::Bgra8Unorm,
-            TextureUsage::Sampled,
-            TextureViewDimension::Texture2D,
-            0,
-            1,
-            0,
-            1,
-            TextureAspect::Color,
-        });
-    auto storageView = device->createTextureView(*storageTexture,
-        {
-            "MetalStorageTextureView",
-            TextureFormat::Rgba8Unorm,
-            TextureUsage::Storage,
-            TextureViewDimension::Texture2D,
-            0,
-            1,
-            0,
-            1,
-            TextureAspect::Color,
-        });
-    auto cubeTexture = device->createTexture({
-        "MetalSampledCube",
-        {1, 1, 1},
-        TextureFormat::Rgba16Float,
-        TextureUsage::Sampled,
-        MemoryUsage::GpuOnly,
-        ResourceState::ShaderRead,
-        1,
-        6,
-        true,
-    });
-    auto cubeView = device->createTextureView(*cubeTexture,
-        {
-            "MetalSampledCubeView",
-            TextureFormat::Rgba16Float,
-            TextureUsage::Sampled,
-            TextureViewDimension::TextureCube,
-            0,
-            1,
-            0,
-            6,
-            TextureAspect::Color,
-        });
+    auto sampledView = device
+                           ->createTextureView(*sampledTexture,
+                               {
+                                   "MetalSampledTextureView",
+                                   TextureFormat::Bgra8Unorm,
+                                   TextureUsage::Sampled,
+                                   TextureViewDimension::Texture2D,
+                                   0,
+                                   1,
+                                   0,
+                                   1,
+                                   TextureAspect::Color,
+                               })
+                           .takeValue();
+    auto storageView = device
+                           ->createTextureView(*storageTexture,
+                               {
+                                   "MetalStorageTextureView",
+                                   TextureFormat::Rgba8Unorm,
+                                   TextureUsage::Storage,
+                                   TextureViewDimension::Texture2D,
+                                   0,
+                                   1,
+                                   0,
+                                   1,
+                                   TextureAspect::Color,
+                               })
+                           .takeValue();
+    auto cubeTexture = device
+                           ->createTexture({
+                               "MetalSampledCube",
+                               {1, 1, 1},
+                               TextureFormat::Rgba16Float,
+                               TextureUsage::Sampled,
+                               MemoryUsage::GpuOnly,
+                               ResourceState::ShaderRead,
+                               1,
+                               6,
+                               true,
+                           })
+                           .takeValue();
+    auto cubeView = device
+                        ->createTextureView(*cubeTexture,
+                            {
+                                "MetalSampledCubeView",
+                                TextureFormat::Rgba16Float,
+                                TextureUsage::Sampled,
+                                TextureViewDimension::TextureCube,
+                                0,
+                                1,
+                                0,
+                                6,
+                                TextureAspect::Color,
+                            })
+                        .takeValue();
     assert(sampledView && storageView && cubeTexture && cubeView);
 
     DescriptorLayoutDesc argumentLayout;
@@ -2229,15 +2391,19 @@ int main()
     argumentLayout.bindings.push_back({3, DescriptorType::StorageTexture, ShaderStage::Compute});
     argumentLayout.bindings.push_back({4, DescriptorType::Sampler, ShaderStage::Fragment});
 
-    auto descriptorArena = device->createDescriptorArena({
-        "MetalArgumentDescriptorArena",
-        2,
-        16,
-    });
-    auto descriptorSet = descriptorArena->allocateDescriptorSet({
-        "MetalMaterialArgumentSet",
-        argumentLayout,
-    });
+    auto descriptorArena = device
+                               ->createDescriptorArena({
+                                   "MetalArgumentDescriptorArena",
+                                   2,
+                                   16,
+                               })
+                               .takeValue();
+    auto descriptorSet = descriptorArena
+                             ->allocateDescriptorSet({
+                                 "MetalMaterialArgumentSet",
+                                 argumentLayout,
+                             })
+                             .takeValue();
     assert(descriptorSet);
     const auto wrongKindWrite = descriptorSet->write({
         0,
@@ -2292,10 +2458,12 @@ int main()
         {0, DescriptorType::SampledTexture, ShaderStage::Fragment});
     cubeArgumentLayout.bindings.back().textureViewDimensionConstrained = true;
     cubeArgumentLayout.bindings.back().textureViewDimension = TextureViewDimension::TextureCube;
-    auto cubeDescriptorSet = descriptorArena->allocateDescriptorSet({
-        "MetalCubeArgumentSet",
-        cubeArgumentLayout,
-    });
+    auto cubeDescriptorSet = descriptorArena
+                                 ->allocateDescriptorSet({
+                                     "MetalCubeArgumentSet",
+                                     cubeArgumentLayout,
+                                 })
+                                 .takeValue();
     assert(cubeDescriptorSet);
     const auto metal2DAsCube = cubeDescriptorSet->write({
         0,
@@ -2411,7 +2579,7 @@ int main()
         && pipelineCacheBudget.unit == semantics::PhysicalBudgetUnit::PipelineEntries
         && pipelineCacheBudget.capacity == 1u && pipelineCacheBudget.current == 1u);
 
-    auto layout = device->createPipelineLayout(layoutDesc);
+    auto layout = device->createPipelineLayout(layoutDesc).takeValue();
     assert(layout);
     auto shaderPackage = makeMetalShaderPackage();
     assert(validateShaderPackage(shaderPackage).success);
@@ -2468,7 +2636,7 @@ int main()
     assert(renderPipelineReport.success);
     assert(renderPipelineReport.backend == Backend::Metal);
     assert(renderPipelineReport.pipelineCacheKeyStable);
-    auto renderPipeline = device->createRenderPipeline(renderPipelineDesc);
+    auto renderPipeline = device->createRenderPipeline(renderPipelineDesc).takeValue();
     assert(renderPipeline);
     assert(!renderPipeline->nativeHandleExposedToUpperLayer());
     const auto renderPayload = inspectMetalRhiPipelinePayload(*renderPipeline);
@@ -2491,7 +2659,7 @@ int main()
     const auto computePipelineReport = device->validateComputePipeline(computePipelineDesc);
     assert(computePipelineReport.success);
     assert(computePipelineReport.backend == Backend::Metal);
-    auto computePipeline = device->createComputePipeline(computePipelineDesc);
+    auto computePipeline = device->createComputePipeline(computePipelineDesc).takeValue();
     assert(computePipeline);
     assert(!computePipeline->bindlessAuthorization());
     const auto computePayload = inspectMetalRhiPipelinePayload(*computePipeline);
@@ -2516,7 +2684,7 @@ int main()
         == !runtimeBoundary.runtimeAvailableOnThisPlatform);
     assert(!verifiedMslPayload->nativeHandleExposedToUpperLayer);
 
-    auto encoder = device->createCommandEncoder({"MetalRhiFrame"});
+    auto encoder = device->createCommandEncoder({"MetalRhiFrame"}).takeValue();
     {
         assert(device->capabilities().commandRetention.contractVersion == 0u);
         CommandEncoderDesc bounded;
@@ -2536,12 +2704,13 @@ int main()
             assert(!first->isComplete());
         assert(arp::core::defaultCpuAllocator().stats().allocationCount == allocations);
     }
-    const auto beforeGraphicsIntent = encoder->lastValidation().recordedCommandCount;
+    const auto beforeGraphicsIntent = encoder->recordedCommandCount();
     const auto closedGraphicsIntent =
         encoder->prepareBindlessGraphicsPass({}, BindlessAccessArray(nullptr, 0u));
-    assert(!closedGraphicsIntent.success
-        && closedGraphicsIntent.diagnostics == "RHI-BINDLESS-GRAPHICS-PASS-SCOPE-UNAVAILABLE"
-        && closedGraphicsIntent.recordedCommandCount == beforeGraphicsIntent);
+    assert(!closedGraphicsIntent.ok()
+        && closedGraphicsIntent.status().diagnosticIdView()
+            == "RHI-BINDLESS-GRAPHICS-PASS-SCOPE-UNAVAILABLE"
+        && closedGraphicsIntent.recordedCommandCount() == beforeGraphicsIntent);
     ResourceBarrierDesc barrier;
     barrier.resource = memorylessColor->id();
     barrier.textureSubresources = {0, 1, 0, 1, TextureAspect::Color};
@@ -2551,7 +2720,7 @@ int main()
     barrier.destinationStages = PipelineStage::ColorAttachmentOutput;
     barrier.destinationAccess = ResourceAccess::ColorAttachmentWrite;
     const auto barrierResult = encoder->transition(*memorylessColor, barrier);
-    assert(barrierResult.success);
+    assert(barrierResult.ok());
     assert(barrierResult.stageAccessAware);
 
     RenderPassDesc passDesc;
@@ -2566,30 +2735,31 @@ int main()
     });
     auto pass = encoder->beginRenderPass(passDesc);
     assert(pass);
-    assert(pass->queryInterface(kExtensionBindlessCross) == nullptr);
-    assert(pass->setPipeline(*renderPipeline).success);
-    assert(pass->bindDescriptorSet(0, *descriptorSet).success);
+    assert(pass.value()->queryInterface(kExtensionBindlessCross) == nullptr);
+    assert(pass.value()->setPipeline(*renderPipeline).ok());
+    assert(pass.value()->bindDescriptorSet(0, *descriptorSet).ok());
     const auto renderPush =
-        pass->pushConstants(ShaderStage::Vertex | ShaderStage::Fragment, 0, 64, kPushData);
-    assert(renderPush.success);
-    assert(renderPush.recordedCommandCount == 5u);
-    assert(pass->drawIndexed(3, 1, 0, 0, 0).success);
-    assert(pass->end().success);
+        pass.value()->pushConstants(ShaderStage::Vertex | ShaderStage::Fragment, 0, 64, kPushData);
+    assert(renderPush.ok());
+    assert(renderPush.recordedCommandCount() == 5u);
+    assert(pass.value()->drawIndexed(3, 1, 0, 0, 0).ok());
+    assert(pass.value()->end().ok());
 
     auto computePass = encoder->beginComputePass({"MetalComputePass"});
     assert(computePass);
-    assert(computePass->queryInterface(kExtensionBindlessCross) == nullptr);
-    assert(computePass->setPipeline(*computePipeline).success);
-    assert(computePass->bindDescriptorSet(0, *descriptorSet).success);
-    const auto computePush = computePass->pushConstants(ShaderStage::Compute, 0, 64, kPushData);
-    assert(computePush.success);
-    assert(computePush.recordedCommandCount == 10u);
-    assert(computePass->dispatch(1, 1, 1).success);
-    assert(computePass->end().success);
+    assert(computePass.value()->queryInterface(kExtensionBindlessCross) == nullptr);
+    assert(computePass.value()->setPipeline(*computePipeline).ok());
+    assert(computePass.value()->bindDescriptorSet(0, *descriptorSet).ok());
+    const auto computePush =
+        computePass.value()->pushConstants(ShaderStage::Compute, 0, 64, kPushData);
+    assert(computePush.ok());
+    assert(computePush.recordedCommandCount() == 10u);
+    assert(computePass.value()->dispatch(1, 1, 1).ok());
+    assert(computePass.value()->end().ok());
 
     auto transferPass = encoder->beginTransferPass({"MetalBlitPass"});
     assert(transferPass);
-    assert(transferPass
+    assert(transferPass.value()
             ->copyBufferToBuffer({
                 storageBuffer->id(),
                 uniformBuffer->id(),
@@ -2597,19 +2767,19 @@ int main()
                 0,
                 128,
             })
-            .success);
-    assert(transferPass->end().success);
+            .ok());
+    assert(transferPass.value()->end().ok());
 
     auto commands = encoder->finish();
     assert(commands);
     auto* bindlessReports = static_cast<BindlessCommandBufferExtension*>(
-        commands->queryInterface(kExtensionBindlessCross));
+        commands.value()->queryInterface(kExtensionBindlessCross));
     assert(bindlessReports);
     const auto unscheduledFault = bindlessReports->faultReport(0x4d455441u);
     assert(unscheduledFault.snapshotGeneration == 0x4d455441u);
     assert(unscheduledFault.status == BindlessFaultValidationStatus::Unavailable);
     assert(unscheduledFault.faultBits == 0u);
-    const auto commandStats = inspectMetalRhiNativeCommandStats(*commands);
+    const auto commandStats = inspectMetalRhiNativeCommandStats(*commands.value());
     assert(commandStats.backendPayloadPresent);
     assert(commandStats.nativeCommandBufferCreated);
     assert(commandStats.nativeRenderEncoderCreated);
@@ -2630,9 +2800,9 @@ int main()
     assert(commandStats.nativeRuntimeDiagnosticOnly
         == !runtimeBoundary.runtimeAvailableOnThisPlatform);
 
-    const auto submitted = device->queue().submit(*commands);
+    const auto submitted = device->queue().submit(*commands.value());
     assert(submitted.success);
-    assert(submitted.submittedCommandCount == commands->commandCount());
+    assert(submitted.submittedCommandCount == commands.value()->commandCount());
     const auto queueStats = inspectMetalRhiNativeQueueStats(device->queue());
     assert(queueStats.backendPayloadPresent);
     assert(queueStats.nativeQueueSubmitCount >= 1u);
@@ -2643,18 +2813,24 @@ int main()
     assert(
         queueStats.nativeRuntimeDiagnosticOnly == !runtimeBoundary.runtimeAvailableOnThisPlatform);
 
-    auto swapchain = device->createSwapchain({
-        "MetalDrawableSurface",
-        {320, 180},
-        TextureFormat::Bgra8Unorm,
-        2,
-    });
+    const auto presentsBeforeLifecycle =
+        inspectMetalRhiNativeSwapchainStats(*device).nativeDrawablePresentCount;
+    auto swapchain = device
+                         ->createSwapchain({
+                             "MetalDrawableSurface",
+                             {320, 180},
+                             TextureFormat::Bgra8Unorm,
+                             2,
+                         })
+                         .takeValue();
     assert(swapchain);
     assert(swapchain->maxFramesInFlight() == 2u);
     auto frame = swapchain->acquireNextFrame();
     assert(frame.success);
     const auto presented = swapchain->present(frame);
-    assert(presented.success);
+    assert(!presented.success && presented.diagnostics == "RHI-FRAME-PRESENT-IMAGE-MISSING");
+    assert(swapchain->isFrameAcquired(frame));
+    assert(swapchain->discardFrame(frame).success);
     const auto duplicatePresent = swapchain->present(frame);
     assert(!duplicatePresent.success);
     auto firstInFlight = swapchain->acquireNextFrame();
@@ -2665,12 +2841,12 @@ int main()
     const auto saturatedFrame = swapchain->acquireNextFrame();
     assert(!saturatedFrame.success);
     assert(saturatedFrame.diagnostics.find("no free") != std::pmr::string::npos);
-    assert(swapchain->present(firstInFlight).success);
+    assert(swapchain->discardFrame(firstInFlight).success);
     auto recycledFrame = swapchain->acquireNextFrame();
     assert(recycledFrame.success);
     assert(recycledFrame.frameIndex == firstInFlight.frameIndex);
-    assert(swapchain->present(secondInFlight).success);
-    assert(swapchain->present(recycledFrame).success);
+    assert(swapchain->discardFrame(secondInFlight).success);
+    assert(swapchain->discardFrame(recycledFrame).success);
     device->waitIdle();
     const auto resized = swapchain->resize({640, 360});
     assert(resized.success);
@@ -2686,7 +2862,7 @@ int main()
     assert(layerRestored.acquireAllowed);
     auto restoredFrame = swapchain->acquireNextFrame();
     assert(restoredFrame.success);
-    assert(swapchain->present(restoredFrame).success);
+    assert(swapchain->discardFrame(restoredFrame).success);
 
     const auto swapchainStats = inspectMetalRhiNativeSwapchainStats(*device);
     assert(swapchainStats.backendPayloadPresent);
@@ -2703,7 +2879,7 @@ int main()
     if (runtimeBoundary.runtimeAvailableOnThisPlatform) {
         assert(swapchainStats.nativeLayerCreateCount >= 1u);
         assert(swapchainStats.nativeDrawableAcquireCount >= 1u);
-        assert(swapchainStats.nativeDrawablePresentCount >= 1u);
+        assert(swapchainStats.nativeDrawablePresentCount == presentsBeforeLifecycle);
         assert(swapchainStats.nativeResizeCount >= 1u);
     } else {
         assert(swapchainStats.nativeLayerCreateCount == 0u);
@@ -2743,13 +2919,6 @@ int main()
     // FrameInFlightSyncDesc / validateFrameInFlightSync removed during RHI
     // collapse — sync now backend-owned, validated at device creation.
 
-    const auto commandSlice = describeMetalRhiCommandSlice();
-    assert(commandSlice.backendVocabularyHiddenFromUpperLayer);
-    assert(!commandSlice.nativeCommandHandleExposedToUpperLayer);
-    assert(commandSlice.pushConstantUploadBufferSupported);
-    assert(commandSlice.drawableLifecycleGuarded);
-    assert(commandSlice.logicalFrameSlots == 2u);
-
     auto leakingDesc = desc;
     leakingDesc.allowNativeHandleExposureToUpperLayers = true;
     const auto leakingReport = describeMetalRhiDevice(leakingDesc);
@@ -2780,11 +2949,11 @@ int main()
     };
     auto boundedDevice = arp::tests::createMetalContractDevice(boundedDirectObjects);
     assert(boundedDevice);
-    auto directLayout = boundedDevice->createPipelineLayout({});
+    auto directLayout = boundedDevice->createPipelineLayout({}).takeValue();
     assert(directLayout);
     assert(!boundedDevice->createPipelineLayout({}));
     auto directArena =
-        boundedDevice->createDescriptorArena({"MetalDirectObjectBudgetArena", 1u, 4u});
+        boundedDevice->createDescriptorArena({"MetalDirectObjectBudgetArena", 1u, 4u}).takeValue();
     assert(directArena);
     assert(!boundedDevice->createDescriptorArena({"MetalDirectObjectBudgetOneShort", 1u, 1u}));
     const auto directBudgetLedger = boundedDevice->physicalBudgetLedger();

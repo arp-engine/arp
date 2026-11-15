@@ -3,7 +3,7 @@
 #include "core/ownership/lifetime_epoch.h"
 #include "renderer/render_graph/compiled_frame_graph.h"
 #include "renderer/render_graph/render_graph.h"
-#include "rhi/frontend/original_texture_upload_device.h"
+#include "rhi/frontend/transfer/original_texture_upload_device.h"
 
 #include <stdexcept>
 
@@ -343,9 +343,10 @@ void FrameGraph::publishCompiledRetirementSource(CompiledFrameGraph& compiled)
                 throw core::DiagnosticError("RG-FRAME-STORAGE-REFERENCE-CAPACITY");
         }
         if (retainOwned)
-            if (const auto* id =
-                    resourcePool_->adoptRetirementFrameOwners(source->slot, *this, source))
-                throw core::DiagnosticError(id);
+            if (const auto status =
+                    resourcePool_->adoptRetirementFrameOwners(source->slot, *this, source);
+                !status)
+                throw core::DiagnosticError(status.diagnosticId());
         // Binding storage was allocated before any ownership change. These
         // trivial bounded appends cannot allocate; /3 now observes real objects.
         for (const auto& record : textures_) {

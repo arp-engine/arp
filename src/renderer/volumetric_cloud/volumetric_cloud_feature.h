@@ -2,6 +2,7 @@
 
 #include "assets/cloud/cloud_asset.h"
 #include "renderer/render_graph/render_graph.h"
+#include "renderer/scene/render_environment.h"
 #include "renderer/volumetric_cloud/cloud_execution_plan.h"
 #include "renderer/volumetric_cloud/cloud_frame_parameters.h"
 #include "renderer/volumetric_cloud/cloud_gpu_contract.h"
@@ -9,14 +10,6 @@
 
 namespace arp::render_graph {
 class OriginalFrameGraphExecution;
-}
-
-namespace arp::resource {
-class ResourceManager;
-}
-
-namespace arp::scene3d {
-class Scene3DRenderQueue;
 }
 
 namespace arp::renderer::cloud {
@@ -94,9 +87,7 @@ public:
     // Explicit original path: all budgets, publications and memory intents
     // come from the caller. No conversion from legacy creation is inferred.
     CloudResult create(const CloudPreparedFeatureCreateContext&, core::pmr::String& diagnostic);
-    CloudResult createScene(const std::shared_ptr<const CloudSceneBinding>&,
-        const scene3d::Scene3DRenderQueue&,
-        const resource::ResourceManager&,
+    CloudResult createScene(const RenderCloudState&,
         const CloudPreparedFeatureCreateContext&,
         core::pmr::String& diagnostic);
     CloudResult resize(rhi::Extent2D extent);
@@ -108,14 +99,14 @@ public:
     CloudResult validateGraph(const CloudPreparedFeatureGraphContext&);
     // Cold preparation precedes assembly of the caller's single inventory.
     CloudResult prepareFrame(const CloudGraphContext&, CloudPreparedFrameBuffers&);
-    // Cold registry validation precedes the same ordinary frame preparation.
-    CloudResult prepareSceneFrame(const scene3d::Scene3DRenderQueue&,
-        const resource::ResourceManager&,
-        CloudGraphContext,
-        CloudPreparedFrameBuffers&);
+    // Uses the accepted immutable version without querying the source world.
+    CloudResult prepareSceneFrame(
+        const RenderCloudState&, CloudGraphContext, CloudPreparedFrameBuffers&);
     const CloudPreparedResources* preparedResources() const noexcept;
     const CloudPreparedPipelines* preparedPipelines() const noexcept;
     const CloudSceneBinding* preparedSceneBinding() const noexcept;
+    const RenderResourceLease* preparedSceneResource() const noexcept;
+    bool matchesSceneResource(const RenderCloudState&) const noexcept;
     CloudPreparedHistory* preparedHistory() noexcept;
     render_graph::PassSubmissionToken preparedToken() const noexcept;
     static CloudResult contributePreparedGraph(
@@ -136,7 +127,7 @@ public:
 
     const char* validateSubmission(render_graph::PassSubmissionToken token) const noexcept override;
     void onSubmitted(render_graph::PassSubmissionToken token,
-        const std::shared_ptr<const rhi::GpuFence>& completion) noexcept override;
+        const std::shared_ptr<const rhi::GpuCompletion>& completion) noexcept override;
 
 private:
     CloudResult prepareFrameInternal(const CloudGraphContext&, CloudPreparedFrameBuffers&);
@@ -165,7 +156,7 @@ private:
         std::array<core::UniquePtr<rhi::DescriptorSet>, kCloudPipelineCount> sets;
         std::array<core::UniquePtr<rhi::GpuTextureView>, 2> views;
         std::array<rhi::GpuResourceId, 2> viewedTextures{};
-        std::shared_ptr<const rhi::GpuFence> completion;
+        std::shared_ptr<const rhi::GpuCompletion> completion;
         CloudFrameState frame;
     };
 

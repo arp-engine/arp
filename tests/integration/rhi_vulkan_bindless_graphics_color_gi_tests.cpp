@@ -1,4 +1,4 @@
-#include "rhi/frontend/bindless_ordinary_opaque_binding.h"
+#include "rhi/frontend/bindless/bindless_ordinary_opaque_binding.h"
 #include "rhi/semantics/native_backend_capabilities.h"
 #include "tests/fixtures/original_graphics_color_gi_data_fixture.h"
 #include "tests/fixtures/renderdoc_capture.h"
@@ -115,7 +115,7 @@ int main(int argc, char** argv)
         desc.capabilityContract = semantics::nativeBackendCapabilityContract(Backend::Vulkan);
         desc.requireNativeResourceAllocation = true;
         desc.memoryBudgetBytes = 64u * 1024u * 1024u;
-        auto device = rhi_vulkan::createVulkanRhiDevice(desc);
+        auto device = rhi_vulkan::createVulkanRhiDevice(desc).takeValue();
         assert(device);
         test::VulkanOriginalBindlessGraphicsContentFixture observer;
         observer.execute = true;

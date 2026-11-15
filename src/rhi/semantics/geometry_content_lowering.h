@@ -14,12 +14,17 @@ public:
     {
         if (!version && !optIn)
             return nullptr;
+
+        if (backend == Backend::WebGPU)
+            return "RHI-WEBGPU-BINDLESS-UNSUPPORTED";
         if (version != 1u || !optIn)
             return "RHI-BINDLESS-ROOT-GEOMETRY-ATTACHMENT-PROFILE";
         switch (backend) {
         case Backend::Null:
-        case Backend::WebGPU:
+
             return nullptr;
+        case Backend::WebGPU:
+            return "RHI-WEBGPU-BINDLESS-UNSUPPORTED";
         case Backend::Vulkan:
         case Backend::Metal:
         case Backend::WebGL:
@@ -35,6 +40,12 @@ public:
 
     static constexpr Decision current(Backend backend, std::uint32_t version = 1u) noexcept
     {
+        if (backend == Backend::WebGPU) {
+            Decision unavailable{};
+            unavailable.diagnostic = "RHI-WEBGPU-BINDLESS-UNSUPPORTED";
+            return unavailable;
+        }
+
         if (version != 1u)
             return {false, false, "RHI-BINDLESS-GEOMETRY-EXECUTION-VERSION"};
         switch (backend) {
@@ -44,8 +55,12 @@ public:
             return {false, true, nullptr};
         case Backend::Metal:
             return {false, true, nullptr};
-        case Backend::WebGPU:
-            return {false, false, "RHI-BINDLESS-GEOMETRY-EXECUTION-WEBGPU-UNAVAILABLE"};
+
+        case Backend::WebGPU: {
+            Decision unavailable{};
+            unavailable.diagnostic = "RHI-WEBGPU-BINDLESS-UNSUPPORTED";
+            return unavailable;
+        }
         case Backend::WebGL:
             return {false, false, "RHI-WEBGL1-BINDLESS-GEOMETRY-UNSUPPORTED"};
         }
@@ -64,6 +79,12 @@ public:
 
     static constexpr Decision current(Backend backend, std::uint32_t version = 1u) noexcept
     {
+        if (backend == Backend::WebGPU) {
+            Decision unavailable{};
+            unavailable.diagnostic = "RHI-WEBGPU-BINDLESS-UNSUPPORTED";
+            return unavailable;
+        }
+
         if (version != 1u)
             return {false, false, false, "RHI-BINDLESS-INITIALIZED-SHADER-VERSION"};
         switch (backend) {
@@ -71,8 +92,13 @@ public:
             return {true, false, false, "RHI-BINDLESS-INITIALIZED-SHADER-NULL-VALIDATOR"};
         case Backend::Vulkan:
         case Backend::Metal:
-        case Backend::WebGPU:
+
             return {false, true, false, nullptr};
+        case Backend::WebGPU: {
+            Decision unavailable{};
+            unavailable.diagnostic = "RHI-WEBGPU-BINDLESS-UNSUPPORTED";
+            return unavailable;
+        }
         case Backend::WebGL:
             return {false, false, false, "RHI-WEBGL1-BINDLESS-INITIALIZED-SHADER-UNSUPPORTED"};
         }

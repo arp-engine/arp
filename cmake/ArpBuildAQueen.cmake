@@ -4,6 +4,13 @@ if(NOT ARP_BUILD_A_QUEEN)
 endif()
 include(cmake/ArpExampleStartupFiles.cmake)
 
+# Emscripten and Apple use their native archive resolution without GNU groups.
+set(_arp_queen_ui_resources arp_gui arp_ui_runtime arp_resource arp_ui_render_resources arp_sprite_resources)
+if(NOT EMSCRIPTEN AND NOT APPLE)
+    set(_arp_queen_ui_resources
+        "$<LINK_GROUP:RESCAN,arp_gui,arp_ui_runtime,arp_resource,arp_ui_render_resources,arp_sprite_resources>")
+endif()
+
 add_library(arp_build_a_queen_game STATIC examples/build_a_queen/game.cpp)
 target_include_directories(arp_build_a_queen_game PUBLIC examples/build_a_queen src)
 target_link_libraries(arp_build_a_queen_game PUBLIC arp_core)
@@ -26,9 +33,10 @@ add_executable(arp_build_a_queen
 target_include_directories(arp_build_a_queen PRIVATE . src)
 target_link_libraries(arp_build_a_queen PRIVATE
     arp_build_a_queen_scene arp_platform arp_2d_renderer arp_2d_resources arp_example_startup_files
-    "$<LINK_GROUP:RESCAN,arp_gui,arp_ui_runtime,arp_resource>"
-    arp_scriptvm_runtime arp_scriptvm_ir arp_scriptvm_frontend arp_scriptvm_interpreter
-    arp_scriptvm_aot_tooling)
+    ${_arp_queen_ui_resources}
+    arp_script_runtime arp_script_ir arp_script_frontend arp_script_interpreter
+    arp_script_aot_tooling)
+target_link_libraries(arp_build_a_queen PRIVATE arp_rhi_null arp_test_null_hidden_frame)
 arp_add_mingw_static_runtime(arp_build_a_queen)
 add_dependencies(arp_build_a_queen arp_compile_shaders)
 add_custom_command(TARGET arp_build_a_queen POST_BUILD
@@ -76,9 +84,9 @@ add_test(NAME arp_build_a_queen_game_tests COMMAND arp_build_a_queen_game_tests)
 add_executable(arp_queen_hud_tests examples/build_a_queen/tests/hud_tests.cpp
     examples/build_a_queen/hud_content.cpp)
 target_link_libraries(arp_queen_hud_tests PRIVATE arp_build_a_queen_game arp_2d_resources
-    "$<LINK_GROUP:RESCAN,arp_gui,arp_ui_runtime,arp_resource>"
-    arp_scriptvm_runtime arp_scriptvm_ir arp_scriptvm_frontend arp_scriptvm_interpreter
-    arp_scriptvm_aot_tooling)
+    ${_arp_queen_ui_resources}
+    arp_script_runtime arp_script_ir arp_script_frontend arp_script_interpreter
+    arp_script_aot_tooling)
 target_compile_options(arp_queen_hud_tests PRIVATE -UNDEBUG)
 arp_add_mingw_static_runtime(arp_queen_hud_tests)
 add_test(NAME arp_queen_hud_tests COMMAND arp_queen_hud_tests

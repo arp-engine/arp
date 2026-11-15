@@ -5,10 +5,11 @@
 #include "original_bindless_graphics_content_contract_fixture.h"
 #include "original_workload_resource_inspection_fixture.h"
 #include "rhi/backends/null/null_backend.h"
-#include "rhi/frontend/command_buffer_readback.h"
-#include "rhi/frontend/command_state.h"
-#include "rhi/frontend/command_stream_program.h"
-#include "rhi/frontend/command_transfer_validation.h"
+#include "rhi/frontend/command/command_buffer_readback.h"
+#include "rhi/frontend/command/command_state.h"
+#include "rhi/frontend/command/command_stream_program.h"
+#include "rhi/frontend/command/command_transfer_validation.h"
+#include "rhi/frontend/resource/resource_device_validation.h"
 
 namespace arp::test {
 template <class T, class = void> struct OriginalRootSceneAllocationFixture : std::false_type {};
@@ -238,7 +239,7 @@ inline void validateOriginalBindlessRootSource(
             == "RHI-ORIGINAL-BINDLESS-ROOT-ORDINARY-SCHEMA");
         composed.contractVersion = 3u;
         assert(StringView(Root::validateBudget(composed)) == "RHI-ORIGINAL-BINDLESS-ROOT-VERSION");
-        for (auto backend : {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGPU}) {
+        for (auto backend : {Backend::Null, Backend::Vulkan, Backend::Metal}) {
             const auto decision =
                 semantics::OriginalBindlessRootSourceLowering::lowering(backend, 2u);
             assert(
@@ -287,15 +288,17 @@ inline void validateOriginalBindlessRootSource(
     std::shared_ptr<const OriginalCommandBufferReadbackResultSnapshot> retiredBufferResult;
     if (!device)
         device = createNullDevice();
-    assert(!device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, cpuBytes}, lifetimeQuota));
+    assert(device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, cpuBytes}, lifetimeQuota).ok());
     if constexpr (OriginalBindlessCanonicalCompletionFixture<Execute>::value)
         if (originalGraphicsAttachment)
-            assert(!device->prepareOriginalDeviceNativeLoss(
-                {{1u, true, 1u, 1u, cpuBytes}, 1u}, quota()));
+            assert(
+                device->prepareOriginalDeviceNativeLoss({{1u, true, 1u, 1u, cpuBytes}, 1u}, quota())
+                    .ok());
     if (originalGraphicsAttachment && !OriginalBindlessCompletedTextureFixture<Execute>::value
         && !OriginalBindlessCanonicalCompletionFixture<Execute>::value) {
-        const auto* lossDiagnostic =
+        const auto lossDiagnosticStatus =
             device->prepareOriginalDeviceNativeResultLoss({1u, true, 1u, 2u, cpuBytes}, quota());
+        const auto* lossDiagnostic = lossDiagnosticStatus.diagnosticId();
         if (device->backend() == Backend::Null)
             assert(lossDiagnostic
                 && StringView(lossDiagnostic) == "RHI-ORIGINAL-RESULT-LOSS-NULL-VALIDATOR-ONLY");
@@ -419,23 +422,27 @@ inline void validateOriginalBindlessRootSource(
         execute.configureRegistration(registration);
     if constexpr (OriginalBindlessRegistrationFixture<Execute>::value)
         execute.configureAdditionalRegistration(registration);
+    if constexpr (OriginalBindlessRegistrationFixture<Observe>::value)
+        observe.configureAdditionalRegistration(registration);
     if constexpr (OriginalBindlessCompletedTextureFixture<Execute>::value)
         execute.prepareRegistration(*device, registration, registryQuota);
     else if (originalGraphicsAttachment && device->backend() != Backend::Null) {
         registration.contractVersion = 9u;
-        const char* lossDiagnostic = nullptr;
-        const auto loss = device->observeOriginalDeviceNativeLoss(lossDiagnostic);
-        assert(loss && !lossDiagnostic);
-        assert(!device->prepareOriginalDescriptorNativeLossRegistration(
-            {OriginalBindlessCanonicalCompletionFixture<Execute>::value ? 3u
-                    : registration.samplers.requested()                 ? 2u
-                                                                        : 1u,
-                true},
-            registration,
-            registryQuota,
-            *loss));
+
+        const auto loss = device->observeOriginalDeviceNativeLoss();
+        assert(loss);
+        assert(device
+                ->prepareOriginalDescriptorNativeLossRegistration(
+                    {OriginalBindlessCanonicalCompletionFixture<Execute>::value ? 3u
+                            : registration.samplers.requested()                 ? 2u
+                                                                                : 1u,
+                        true},
+                    registration,
+                    registryQuota,
+                    loss.value())
+                .ok());
     } else
-        assert(!device->prepareOriginalResourceRegistration(registration, registryQuota));
+        assert(device->prepareOriginalResourceRegistration(registration, registryQuota).ok());
     auto request =
         BindlessPackageRequestFixture::make(artifact, extension->capabilities().deviceIdentity);
     if constexpr (OriginalBindlessRequestFixture<Execute>::value)
@@ -482,7 +489,7 @@ inline void validateOriginalBindlessRootSource(
                 SamplerDesc samplerDesc;
                 if constexpr (OriginalBindlessCompletedTextureFixture<Execute>::value)
                     execute.configureSampler(samplerDesc, i);
-                auto sampler = device->createSampler(samplerDesc);
+                auto sampler = device->createSampler(samplerDesc).takeValue();
                 assert(sampler
                     && snapshot->writeSampler(snapshot->handle(table.tableId, i), *sampler)
                         .success);
@@ -510,7 +517,7 @@ inline void validateOriginalBindlessRootSource(
                     assert(!storage);
                     parent = execute.createCompletedTexture(*device, desc, sourceQuota, i);
                 } else
-                    texture = device->createTexture(desc);
+                    texture = device->createTexture(desc).takeValue();
                 const auto* object = parent ? parent->originalObject() : texture.get();
                 assert(object);
                 TextureViewDesc viewDesc;
@@ -521,7 +528,7 @@ inline void validateOriginalBindlessRootSource(
                 viewDesc.mipLevelCount = object->desc().mipLevelCount;
                 viewDesc.dimension = binding->textureViewDimension;
                 viewDesc.arrayLayerCount = object->desc().arrayLayerCount;
-                auto view = device->createTextureView(*object, viewDesc);
+                auto view = device->createTextureView(*object, viewDesc).takeValue();
                 assert(view);
                 if (!parent)
                     parent = OriginalCommandTextureLease::prepareOriginal(
@@ -577,7 +584,7 @@ inline void validateOriginalBindlessRootSource(
                 lease = execute.createOriginalTableBuffer(
                     *device, bufferDesc, table, i, *snapshot, leaseBudget, sourceQuota);
             } else {
-                auto buffer = device->createBuffer(bufferDesc);
+                auto buffer = device->createBuffer(bufferDesc).takeValue();
                 assert(buffer);
                 if constexpr (Execute::enabled
                     || OriginalBindlessTableBufferDataFixture<Execute>::value)
@@ -645,7 +652,9 @@ inline void validateOriginalBindlessRootSource(
             lease = execute.createOriginalOrdinaryBuffer(
                 *device, desc, artifact.set, binding, *snapshot, leaseBudget, sourceQuota);
         } else {
-            auto buffer = device->createBuffer(desc);
+            auto creation = device->createBuffer(desc);
+            creation.status().requireSuccess();
+            auto buffer = std::move(creation).takeValue();
             assert(buffer);
             if constexpr (OriginalBindlessOrdinaryBufferFixture<Execute>::value)
                 execute.initializeOrdinaryBuffer(*buffer, artifact.set, binding);
@@ -690,33 +699,35 @@ inline void validateOriginalBindlessRootSource(
                 || device->backend() == Backend::Null;
             const auto required = logicalAttachment
                 ? 0u
-                : device->queryOriginalContentTextureAllocation(desc, stable, 4u);
+                : device->queryOriginalContentTextureAllocation(desc, 4u).takeValue();
             assert((logicalAttachment || required) && !stable);
             std::uint64_t texelBytes = 0u;
             assert(
                 !OriginalTextureContentCreationContract::inspectCellLayout(desc, 1u, texelBytes));
             core::CpuMemoryQuotaScope resource(sourceQuota);
-            texture = device->createOriginalContentTexture(desc,
+            auto creation = device->createOriginalContentTexture(desc,
                 {logicalAttachment ? 5u : 4u, true, 1u, 1u, texelBytes, 8u, cpuBytes, 1u, required},
-                quota(),
-                stable);
+                quota());
             if (device->backend() == Backend::Null) {
-                assert(!texture && stable
-                    && StringView(stable) == "RHI-CANONICAL-CONTENT-CREATION-NULL-VALIDATOR-ONLY");
+                assert(!creation && !stable
+                    && creation.status().diagnosticIdView()
+                        == "RHI-CANONICAL-CONTENT-CREATION-NULL-VALIDATOR-ONLY");
                 // Null validates the refusal. Its ordinary textures cannot
                 // impersonate an exclusive content domain or native completion.
                 std::puts("BINDLESS_ROOT_NULL_ATTACHMENT_REFUSED");
                 return;
             }
+            creation.status().requireSuccess();
+            texture = std::move(creation).takeValue();
         } else
-            texture = device->createTexture(desc);
+            texture = device->createTexture(desc).takeValue();
         assert(texture && !stable);
         TextureViewDesc viewDesc;
         viewDesc.format = desc.format;
         viewDesc.usage = TextureUsage::RenderAttachment;
         if (originalDepthAttachment)
             viewDesc.aspect = TextureAspect::Depth;
-        auto view = device->createTextureView(*texture, viewDesc);
+        auto view = device->createTextureView(*texture, viewDesc).takeValue();
         assert(view);
         attachmentId = view->id();
         auto parent =
@@ -745,11 +756,15 @@ inline void validateOriginalBindlessRootSource(
     pmr::Vector<DescriptorArena*> mutableOrdinaryArenas;
     for (const auto& domain : artifact.additionalDomains) {
         CpuMemoryQuotaScope scope(sourceQuota);
-        auto arena = shareUnique(device->createOriginalDescriptorArena(
-            {domain.layout.name, 1u, static_cast<std::uint32_t>(domain.layout.bindings.size())}));
+        auto arena = shareUnique(device
+                ->createOriginalDescriptorArena({domain.layout.name,
+                    1u,
+                    static_cast<std::uint32_t>(domain.layout.bindings.size())})
+                .takeValue());
         assert(arena);
         auto object =
-            device->allocateOriginalDescriptorSet(arena, {domain.layout.name, domain.layout});
+            device->allocateOriginalDescriptorSet(arena, {domain.layout.name, domain.layout})
+                .takeValue();
         assert(object);
         mutableOrdinarySets.push_back(object.get());
         mutableOrdinaryArenas.push_back(arena.get());
@@ -767,7 +782,7 @@ inline void validateOriginalBindlessRootSource(
                     desc.minFilter = desc.magFilter = SamplerFilter::Nearest;
                     desc.mipFilter = SamplerMipFilter::Nearest;
                 }
-                auto sampler = device->createSampler(desc);
+                auto sampler = device->createSampler(desc).takeValue();
                 assert(sampler);
                 auto lease = OriginalCommandSamplerLease::prepareOriginal(
                     sampler, leaseBudget, sourceQuota, stable);
@@ -809,7 +824,7 @@ inline void validateOriginalBindlessRootSource(
                     parent = execute.createCompletedOrdinaryTexture(
                         *device, desc, sourceQuota, domain.set, binding);
                 else
-                    texture = device->createTexture(desc);
+                    texture = device->createTexture(desc).takeValue();
                 const auto* object = parent ? parent->originalObject() : texture.get();
                 assert(object);
                 TextureViewDesc viewDesc;
@@ -820,7 +835,7 @@ inline void validateOriginalBindlessRootSource(
                 viewDesc.arrayLayerCount = desc.arrayLayerCount;
                 viewDesc.aspect =
                     binding.depthTexture ? TextureAspect::Depth : TextureAspect::Color;
-                auto view = device->createTextureView(*object, viewDesc);
+                auto view = device->createTextureView(*object, viewDesc).takeValue();
                 assert(view);
                 if (!parent)
                     parent = OriginalCommandTextureLease::prepareOriginal(
@@ -882,7 +897,9 @@ inline void validateOriginalBindlessRootSource(
                 lease = execute.createOriginalOrdinaryBuffer(
                     *device, desc, domain.set, binding, *snapshot, leaseBudget, sourceQuota);
             } else {
-                auto buffer = device->createBuffer(desc);
+                auto creation = device->createBuffer(desc);
+                creation.status().requireSuccess();
+                auto buffer = std::move(creation).takeValue();
                 assert(buffer);
                 if constexpr (OriginalBindlessOrdinaryBufferFixture<Execute>::value)
                     execute.initializeOrdinaryBuffer(*buffer, domain.set, binding);
@@ -2849,7 +2866,7 @@ inline void validateOriginalBindlessRootSource(
     assert(snapshots.liveSnapshots() == 0u && snapshots.chargedBytes() == 0u
         && bindings.liveBindings() == 0u && computeBindings.liveBindings() == 0u
         && sourceQuota->liveBytes() == 0u && graphQuota->liveBytes() == 0u);
-    for (const auto backend : {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGPU}) {
+    for (const auto backend : {Backend::Null, Backend::Vulkan, Backend::Metal}) {
         for (const auto version : {1u, 2u}) {
             const auto lowering =
                 semantics::OriginalBufferReadbackBindingLowering::lowering(backend, version);

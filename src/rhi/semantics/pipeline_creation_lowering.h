@@ -1,10 +1,167 @@
 #pragma once
+#include "rhi/frontend/model/pipeline_creation_requirements.h"
+#include "rhi/gpu_capabilities.h"
 #include "rhi/gpu_common.h"
 
 namespace arp::rhi::semantics {
+// Shader artifact acceptance is one rule with stage-specific diagnostics.
+// API presence grants creation eligibility only, never command execution.
+class OriginalArtifactCreationLowering final {
+public:
+    struct Facts {
+        bool device = false, shader = false, pipeline = false, bindGroupLayout = false,
+             pipelineLayout = false, pushScope = false, popScope = false;
+    };
+
+    struct Decision {
+        CapabilityMode mode = CapabilityMode::DiagnosticFailure;
+        bool validatorOnly = false, creationEligible = false, executionAvailable = false;
+        const char* diagnostic = nullptr;
+    };
+
+    static constexpr Decision decideCompute(Backend backend, Facts facts) noexcept
+    {
+        return decide(backend,
+            facts,
+            {"RHI-ARTIFACT-CREATION-BACKEND",
+                "RHI-ARTIFACT-CREATION-NULL-VALIDATOR-ONLY",
+                "RHI-ARTIFACT-CREATION-VULKAN-PAYLOAD-MISSING",
+                "RHI-ARTIFACT-CREATION-METAL-PAYLOAD-MISSING",
+                "RHI-ARTIFACT-CREATION-WEBGPU-DEVICE",
+                "RHI-ARTIFACT-CREATION-WEBGPU-API"});
+    }
+
+    static constexpr Decision decideGraphics(Backend backend, Facts facts) noexcept
+    {
+        return decide(backend,
+            facts,
+            {"RHI-GRAPHICS-CREATION-BACKEND",
+                "RHI-GRAPHICS-CREATION-NULL-VALIDATOR-ONLY",
+                "RHI-GRAPHICS-CREATION-VULKAN-PAYLOAD-MISSING",
+                "RHI-GRAPHICS-CREATION-METAL-PAYLOAD-MISSING",
+                "RHI-GRAPHICS-CREATION-WEBGPU-DEVICE",
+                "RHI-GRAPHICS-CREATION-WEBGPU-API"});
+    }
+
+private:
+    struct Diagnostics {
+        const char* backend;
+        const char* nullValidator;
+        const char* vulkan;
+        const char* metal;
+        const char* device;
+        const char* methods;
+    };
+
+    static constexpr Decision decide(Backend backend, Facts facts, Diagnostics ids) noexcept
+    {
+        switch (backend) {
+        case Backend::Null:
+            return {CapabilityMode::Equivalent, true, false, false, ids.nullValidator};
+        case Backend::Vulkan:
+            return {CapabilityMode::DiagnosticFailure, false, false, false, ids.vulkan};
+        case Backend::Metal:
+            return {CapabilityMode::DiagnosticFailure, false, false, false, ids.metal};
+        case Backend::WebGPU:
+            if (!facts.device)
+                return {CapabilityMode::DiagnosticFailure, false, false, false, ids.device};
+            if (!facts.shader || !facts.pipeline || !facts.bindGroupLayout || !facts.pipelineLayout
+                || !facts.pushScope || !facts.popScope)
+                return {CapabilityMode::DiagnosticFailure, false, false, false, ids.methods};
+            return {CapabilityMode::Native, false, true, false, nullptr};
+        case Backend::WebGL:
+            break;
+        }
+        return {CapabilityMode::DiagnosticFailure, false, false, false, ids.backend};
+    }
+};
+
+// Actual native-device and executable payload facts, never OS-name inference.
+// Creation eligibility alone grants neither native execution nor output evidence.
+class OriginalSynchronousPipelineCreationLowering final {
+public:
+    struct Facts {
+        bool device = false, queriedCapabilities = false, immutableTarget = false;
+    };
+
+    struct Decision {
+        CapabilityMode mode = CapabilityMode::DiagnosticFailure;
+        bool validatorOnly = false, creationEligible = false, executionAvailable = false;
+        const char* diagnostic = nullptr;
+    };
+
+    static constexpr Decision decide(Backend backend, Facts f) noexcept
+    {
+        switch (backend) {
+        case Backend::Null:
+            return {CapabilityMode::Equivalent,
+                true,
+                false,
+                false,
+                "RHI-ORIGINAL-SYNC-PIPELINE-NULL-VALIDATOR-ONLY"};
+        case Backend::Vulkan:
+        case Backend::WebGPU:
+            return {CapabilityMode::DiagnosticFailure,
+                false,
+                false,
+                false,
+                "RHI-ORIGINAL-SYNC-PIPELINE-EXISTING-ISSUER-REQUIRED"};
+        case Backend::Metal:
+            if (!f.immutableTarget)
+                return {CapabilityMode::DiagnosticFailure,
+                    false,
+                    false,
+                    false,
+                    "RHI-ORIGINAL-SYNC-PIPELINE-TARGET"};
+            if (!f.queriedCapabilities)
+                return {CapabilityMode::DiagnosticFailure,
+                    false,
+                    false,
+                    false,
+                    "RHI-ORIGINAL-SYNC-PIPELINE-CAPABILITY-QUERY"};
+            if (!f.device)
+                return {CapabilityMode::DiagnosticFailure,
+                    false,
+                    false,
+                    false,
+                    "RHI-ORIGINAL-SYNC-PIPELINE-NATIVE-DEVICE"};
+            return {CapabilityMode::Native, false, true, false, nullptr};
+        case Backend::WebGL:
+            return {CapabilityMode::DiagnosticFailure,
+                false,
+                false,
+                false,
+                "RHI-ORIGINAL-SYNC-PIPELINE-ORDERED-ISSUER-REQUIRED"};
+        }
+        return {CapabilityMode::DiagnosticFailure,
+            false,
+            false,
+            false,
+            "RHI-ORIGINAL-SYNC-PIPELINE-BACKEND"};
+    }
+};
+
 // Versioned value-only decisions. Template results preserve existing public decision types.
 class PipelineCreationLowering final {
 public:
+    template <class Budget>
+    static const char* validateArtifactCreationEnvelope(const Budget& b,
+        PipelineCreationRequirements requirements,
+        const char* version,
+        const char* optIn,
+        const char* capacity) noexcept
+    {
+        if (b.contractVersion != 1u)
+            return version;
+        if (!b.prototypeOptIn)
+            return optIn;
+        if (requirements.contractVersion != 1u || !requirements.completionCallbackCount
+            || b.maxCallbacks < requirements.completionCallbackCount || !b.maxLabelBytes
+            || !b.maxDiagnosticBytes || !b.maxCpuOwnerBytes || !b.maxCpuCallbackBytes)
+            return capacity;
+        return nullptr;
+    }
+
     template <class Result>
     static constexpr Result acceptedSynchronousFactory(
         Backend backend, bool accepted, const char* missing, const char* profile) noexcept

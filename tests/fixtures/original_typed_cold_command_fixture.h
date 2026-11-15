@@ -277,9 +277,9 @@ public:
         const auto& sources = inputs->originalScalars()->originalUsage()->originalSources();
         const auto& source = sources->originalBudget();
         const char* id = nullptr;
-        const auto loss = device.observeOriginalDeviceNativeLoss(id);
+        const auto loss = device.observeOriginalDeviceNativeLoss();
         assert(loss);
-        OriginalTypedColdAdmissionFixture::freezeComputeOriginal(state, device, *loss, id);
+        OriginalTypedColdAdmissionFixture::freezeComputeOriginal(state, device, loss.value(), id);
         const auto admissionRequest =
             OriginalTypedColdAdmissionFixture::requestFor(state.typedNativePayload);
         const auto demand =
@@ -334,7 +334,8 @@ public:
             assert(!sources->originalStateTransactionCount()
                 && !sources->originalReservedSubmissionCount());
             OriginalCommandDescriptorStateFixture::prepareRetainedPlan(state, device, id);
-            OriginalTypedColdAdmissionFixture::freezeComputeOriginal(state, device, *loss, id);
+            OriginalTypedColdAdmissionFixture::freezeComputeOriginal(
+                state, device, loss.value(), id);
             bind();
         };
         const auto factory = [&] {

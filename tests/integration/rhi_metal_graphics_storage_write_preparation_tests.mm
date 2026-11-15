@@ -48,7 +48,7 @@ public:
         assert(!buffer->hostWritesSealed());
         buffer->sealHostWrites();
         assert(!buffer->gpuWritesSealed() && !buffer->gpuTransferWritesSealed());
-        assert(f.device->writeBuffer(*buffer, initial.data(), sizeof(initial)).diagnostics
+        assert(f.device->writeBuffer(*buffer, initial.data(), sizeof(initial)).diagnosticIdView()
             == "RHI-BUFFER-HOST-WRITES-SEALED");
         producer.bufferSize++;
         reject("SCOPE-MISMATCH");
@@ -61,11 +61,13 @@ public:
         consumer.bufferSize++;
         {
             core::CpuMemoryQuotaScope scope(f.quota);
-            auto other = core::shareUnique(f.device->createBuffer({"WrongOwnedWriter",
-                sizeof(initial),
-                ResourceUsage::StorageBuffer | ResourceUsage::CopySrc,
-                MemoryUsage::CpuToGpu,
-                ResourceState::ShaderWrite}));
+            auto other = core::shareUnique(f.device
+                    ->createBuffer({"WrongOwnedWriter",
+                        sizeof(initial),
+                        ResourceUsage::StorageBuffer | ResourceUsage::CopySrc,
+                        MemoryUsage::CpuToGpu,
+                        ResourceState::ShaderWrite})
+                    .takeValue());
             assert(other);
             other->sealHostWrites();
             BindlessAccessArray declarations(&producer, 1u);
@@ -143,8 +145,9 @@ public:
                 assert(prepareMetalRhiRecordedState(*owned, *recording));
                 const auto conflict =
                     setMetalRhiBufferStateForBarrier(*owned, root->dependency(), conflicting.get());
-                assert(!conflict.success
-                    && conflict.diagnostics == "RHI-RESOURCE-STATE-RECORDING-CONFLICT"
+                assert(!conflict.ok()
+                    && conflict.status().diagnosticIdView()
+                        == "RHI-RESOURCE-STATE-RECORDING-CONFLICT"
                     && owned->state() == ResourceState::ShaderWrite);
                 recording->rollback();
             }
@@ -159,8 +162,8 @@ public:
             assert(canPrepareMetalRhiRecordedState(*owned, *recording)
                 && !canPrepareMetalRhiRecordedState(*owned, *conflicting) && conflicting->empty());
             assert(!prepareMetalRhiRecordedState(*owned, *conflicting));
-            assert(setMetalRhiBufferStateForBarrier(*owned, root->dependency(), recording.get())
-                    .success);
+            assert(
+                setMetalRhiBufferStateForBarrier(*owned, root->dependency(), recording.get()).ok());
             assert(
                 owned->state() == ResourceState::ShaderRead && root->validateObservation().success);
             auto finished = std::move(recording);
@@ -175,7 +178,7 @@ public:
             assert(owned);
             assert(prepareMetalRhiRecordedState(*owned, *conflicting));
             assert(setMetalRhiBufferStateForBarrier(*owned, root->dependency(), conflicting.get())
-                    .success);
+                    .ok());
             conflicting->commit();
             assert(conflicting->empty() && owned->state() == ResourceState::ShaderRead);
             assert(canPrepareMetalRhiRecordedState(*owned, *conflicting) && conflicting->empty());
@@ -187,7 +190,7 @@ public:
             restore.destinationStages = root->dependency().sourceStages;
             restore.destinationAccess = root->dependency().sourceAccess;
             assert(prepareMetalRhiRecordedState(*owned, *conflicting));
-            assert(setMetalRhiBufferStateForBarrier(*owned, restore, conflicting.get()).success);
+            assert(setMetalRhiBufferStateForBarrier(*owned, restore, conflicting.get()).ok());
             conflicting->rollback();
             assert(owned->state() == ResourceState::ShaderRead);
             std::pmr::set_default_resource(previous);
@@ -197,7 +200,7 @@ public:
             // against the wrong current state.
             buffer = std::move(owned);
             reject("PRODUCER-STATE");
-            assert(setMetalRhiBufferStateForBarrier(*buffer, restore, conflicting.get()).success);
+            assert(setMetalRhiBufferStateForBarrier(*buffer, restore, conflicting.get()).ok());
             conflicting->commit();
             assert(root->validateObservation().success);
         }
@@ -324,7 +327,7 @@ public:
         root.reset();
         binding.reset();
         f.set.reset();
-        f.set = f.arena->allocateDescriptorSet({"after reset", f.inputs});
+        f.set = f.arena->allocateDescriptorSet({"after reset", f.inputs}).takeValue();
         assert(f.set);
         assert(f.set
                 ->write({3u,
@@ -338,7 +341,7 @@ public:
         assert(!root->validateObservation().success);
         root.reset();
         binding.reset();
-        f.set = f.arena->allocateDescriptorSet({"fresh", f.inputs});
+        f.set = f.arena->allocateDescriptorSet({"fresh", f.inputs}).takeValue();
         assert(f.set);
         assert(f.set
                 ->write({3u,

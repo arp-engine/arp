@@ -3,7 +3,7 @@
 #include "core/memory/cpu_allocator.h"
 #include "renderer/rhi_draw_plan_bridge.h"
 #include "rhi/semantics/native_backend_capabilities.h"
-#include "rhi/semantics/native_engine_fallback_bridge.h"
+#include "rhi/frontend/device/fallback_planner.h"
 
 namespace arp::renderer::deployment {
 

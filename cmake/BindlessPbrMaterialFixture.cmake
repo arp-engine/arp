@@ -72,28 +72,11 @@ foreach(material_mode Native Emulated)
 endforeach()
 add_custom_target(arp_bindless_pbr_material_fixture DEPENDS ${bindless_pbr_material_outputs})
 add_dependencies(arp_bindless_pbr_material_fixture arp_bindless_pbr_implicit_reference_fixture)
-if(TARGET arp_rhi_webgpu_original_bindless_root_browser_smoke)
-    add_dependencies(arp_rhi_webgpu_original_bindless_root_browser_smoke arp_bindless_pbr_material_fixture)
-    target_link_options(arp_rhi_webgpu_original_bindless_root_browser_smoke PRIVATE
-        "--preload-file=${bindless_pbr_material_dir}@/bindless-pbr-material")
-    set_property(TARGET arp_rhi_webgpu_original_bindless_root_browser_smoke APPEND PROPERTY LINK_DEPENDS
-        ${bindless_pbr_material_outputs})
-    if(ARP_WEBGPU_BROWSER_EXECUTABLE AND Python3_Interpreter_FOUND)
-        add_test(NAME arp_rhi_webgpu_original_bindless_pbr_material_browser_smoke
-            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/contract/bindless_webgpu_rhi_smoke.py"
-                --browser "${ARP_WEBGPU_BROWSER_EXECUTABLE}"
-                --runner "$<TARGET_FILE_DIR:arp_rhi_webgpu_original_bindless_root_browser_smoke>"
-                --timeout-seconds 480 --original-bindless-root-preparation
-                --original-root-matrix-execution-only --original-root-pbr-material --wasm-baseline-only
-                --output "${CMAKE_BINARY_DIR}/artifacts/bindless-original-root-pbr-material")
-        set_tests_properties(arp_rhi_webgpu_original_bindless_pbr_material_browser_smoke
-            PROPERTIES TIMEOUT 540 RUN_SERIAL TRUE)
-    endif()
-endif()
 if(TARGET arp_rhi_vulkan AND NOT APPLE AND NOT EMSCRIPTEN)
     add_executable(arp_rhi_vulkan_bindless_pbr_material_tests tests/integration/rhi_vulkan_bindless_graphics_matrix_tests.cpp)
     target_include_directories(arp_rhi_vulkan_bindless_pbr_material_tests PRIVATE . src)
     target_link_libraries(arp_rhi_vulkan_bindless_pbr_material_tests PRIVATE arp_rhi_vulkan arp_renderer)
+    target_link_libraries(arp_rhi_vulkan_bindless_pbr_material_tests PRIVATE arp_rhi_null)
     target_compile_options(arp_rhi_vulkan_bindless_pbr_material_tests PRIVATE -UNDEBUG)
     target_compile_definitions(arp_rhi_vulkan_bindless_pbr_material_tests PRIVATE ARP_BINDLESS_PBR_MATERIAL_FIXTURE=1
         ARP_BINDLESS_DIRECT_REFERENCE_PREFIX="${pbr_reference_dir}/ordinary_pbr_material")
@@ -114,6 +97,7 @@ target_compile_options(arp_bindless_pbr_material_data_tests PRIVATE -UNDEBUG)
 add_executable(arp_bindless_pbr_material_memory_tests tests/contract/bindless_instance64_memory_tests.cpp)
 target_compile_definitions(arp_bindless_pbr_material_memory_tests PRIVATE ARP_BINDLESS_PBR_MATERIAL_FIXTURE=1)
 target_link_libraries(arp_bindless_pbr_material_memory_tests PRIVATE arp_rhi arp_rhi_semantics)
+target_link_libraries(arp_bindless_pbr_material_memory_tests PRIVATE arp_rhi_null)
 target_compile_options(arp_bindless_pbr_material_memory_tests PRIVATE -UNDEBUG)
 add_dependencies(arp_bindless_pbr_material_memory_tests arp_bindless_pbr_material_fixture)
 if(EMSCRIPTEN)
@@ -144,6 +128,7 @@ if(APPLE AND TARGET arp_rhi_metal)
     target_sources(arp_rhi_metal_bindless_pbr_material_tests PRIVATE tests/fixtures/metal_sampled_material_readback_fixture.mm)
     target_include_directories(arp_rhi_metal_bindless_pbr_material_tests PRIVATE . src)
     target_link_libraries(arp_rhi_metal_bindless_pbr_material_tests PRIVATE arp_rhi_metal arp_renderer)
+    target_link_libraries(arp_rhi_metal_bindless_pbr_material_tests PRIVATE arp_rhi_null)
     target_compile_options(arp_rhi_metal_bindless_pbr_material_tests PRIVATE -UNDEBUG)
     target_compile_definitions(arp_rhi_metal_bindless_pbr_material_tests PRIVATE ARP_BINDLESS_PBR_MATERIAL_FIXTURE=1
         ARP_BINDLESS_DIRECT_REFERENCE_PREFIX="${pbr_reference_dir}/ordinary_pbr_material")

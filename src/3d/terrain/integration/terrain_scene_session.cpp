@@ -1,16 +1,18 @@
 #include "3d/terrain/integration/terrain_scene_session.h"
 
+#include "rhi/frontend/memory/memory_shutdown_drain.h"
+
 #include <cmath>
 
 namespace arp::engine {
 TerrainSceneSession::TerrainSceneSession(const resource::ResourceManager& resources,
-    renderer::RuntimeScene& runtime,
+    scene::SceneResourceBindings& runtime,
     physics::PhysicsWorld& world)
     : resources_(resources), runtime_(runtime), world_(world), collider_(world)
 {}
 
 TerrainSceneSession::TerrainSceneSession(const resource::ResourceManager& resources,
-    renderer::RuntimeScene& runtime,
+    scene::SceneResourceBindings& runtime,
     physics::PhysicsWorld& world,
     rhi::GpuDevice& device,
     const renderer::TerrainVegetationGpuUpload::Desc& upload)

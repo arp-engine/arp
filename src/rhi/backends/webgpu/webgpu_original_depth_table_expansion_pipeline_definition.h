@@ -1,7 +1,7 @@
 #pragma once
 #include "rhi/backends/webgpu/webgpu_pipeline_preflight.h"
-#include "rhi/frontend/pipeline_definition_identity.h"
-#include "rhi/frontend/pipeline_state_copy.h"
+#include "rhi/frontend/pipeline/pipeline_definition_identity.h"
+#include "rhi/frontend/pipeline/pipeline_state_copy.h"
 
 namespace arp::rhi_webgpu {
 // Externally serialized cold preparation. Immutable backend-private definition custody, not a canonical candidate,

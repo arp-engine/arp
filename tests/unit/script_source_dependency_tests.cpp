@@ -69,7 +69,7 @@ int main()
         const auto signedConstants = runner.runFile(workspace.root / "signed_entry.arp");
         bool signedValues = false;
         require(signedConstants.success, signedConstants.diagnostics.c_str());
-        require(arp::scriptvm::tryGetBool(signedConstants.value, signedValues) && signedValues,
+        require(arp::script::tryGetBool(signedConstants.value, signedValues) && signedValues,
             "Cross-module signed numeric literal constants were omitted or changed type");
         require(!arp::tools::asset_importer::ToolScriptSourceHost::prepareNative({}, workspace.root)
                     .sources
@@ -81,7 +81,7 @@ int main()
             const auto result = runner.runFile(workspace.root / "entry.arp");
             require(result.success, result.diagnostics.c_str());
             int actual = 0;
-            require(arp::scriptvm::tryGetInt(result.value, actual) && actual == expected,
+            require(arp::script::tryGetInt(result.value, actual) && actual == expected,
                 "Shared dependency returned stale or duplicate class state");
         };
         run(7);
@@ -91,7 +91,7 @@ int main()
         workspace.write("leaf.arp", leaf(11));
         const auto held = runner.runPreparedFunction(*prepared.sources, "main");
         int original = 0;
-        require(held.success && arp::scriptvm::tryGetInt(held.value, original) && original == 7,
+        require(held.success && arp::script::tryGetInt(held.value, original) && original == 7,
             "Prepared source reopened a changed dependency after IO retirement");
         run(11);
         workspace.write("branch_0.arp", "import branch_20\n");
@@ -117,7 +117,7 @@ int main()
         const auto fresh = runner.runFile(workspace.root / "missing_entry.arp");
         int freshValue = 0;
         require(
-            fresh.success && arp::scriptvm::tryGetInt(fresh.value, freshValue) && freshValue == 31,
+            fresh.success && arp::script::tryGetInt(fresh.value, freshValue) && freshValue == 31,
             "Next source operation did not observe the newly created file");
         const auto small = arp::tools::asset_importer::ToolScriptSourceHost::prepareNative(
             workspace.root / "missing_entry.arp", workspace.root);

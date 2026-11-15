@@ -2,6 +2,7 @@
 
 #include "renderer/render_graph/render_graph.h"
 #include "renderer/terrain_vegetation_gpu_upload.h"
+#include "rhi/frontend/memory/memory_shutdown_drain.h"
 
 namespace arp::renderer {
 
@@ -34,7 +35,7 @@ public:
     const char* beginUse(render_graph::RenderContext&, render_graph::PassSubmissionToken) noexcept;
     const char* validateSubmission(render_graph::PassSubmissionToken) const noexcept override;
     void onSubmitted(render_graph::PassSubmissionToken,
-        const std::shared_ptr<const rhi::GpuFence>&) noexcept override;
+        const std::shared_ptr<const rhi::GpuCompletion>&) noexcept override;
     bool poll() noexcept;
     bool cancel() noexcept;
     Result drainAndClear(const rhi::semantics::ShutdownDrainRequest&);
@@ -52,7 +53,7 @@ private:
     std::uint64_t recordingIdentity_ = 0u;
     std::shared_ptr<core::AtomicCapacityLease> submissionLease_;
     std::shared_ptr<const TerrainVegetationGpuSnapshot> snapshot_;
-    std::shared_ptr<const rhi::GpuFence> completion_;
+    std::shared_ptr<const rhi::GpuCompletion> completion_;
 };
 
 } // namespace arp::renderer

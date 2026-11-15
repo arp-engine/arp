@@ -27,8 +27,8 @@ target_sources(arp_editor PRIVATE web/browser_workspace.cpp
     viewport/editor_scene_viewport_sprite_renderer.cpp)
 target_link_libraries(arp_editor PRIVATE arp_editor_web_startup_sources arp_editor_shell arp_assets arp_platform arp_renderer
     arp_render_graph arp_rhi arp_rhi_semantics arp_gui arp_ui_runtime arp_resource arp_2d_resources
-    arp_scriptvm_runtime arp_scriptvm_ir arp_scriptvm_frontend arp_scriptvm_interpreter
-    arp_scriptvm_aot_tooling)
+    arp_script_runtime arp_script_ir arp_script_frontend arp_script_interpreter
+    arp_script_aot_tooling)
 # Explicit worker and Wasm budgets. The browser host yields between polls; it
 # never waits synchronously for file workers on the UI thread.
 target_link_options(arp_editor PRIVATE

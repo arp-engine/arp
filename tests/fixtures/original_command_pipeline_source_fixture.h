@@ -3,7 +3,8 @@
 #include "cpu_quota_factory_fixture.h"
 #include "original_command_pipeline_binding_fixture.h"
 #include "original_vertex_geometry_execution_fixture.h"
-#include "rhi/frontend/command_state.h"
+#include "rhi/frontend/command/command_state.h"
+#include "rhi/frontend/pipeline/pipeline_creation_authority.h"
 #include "rhi/semantics/command_lowering.h"
 
 #include <cstdio>
@@ -108,21 +109,30 @@ public:
              state = core::makeShared<core::CpuMemoryQuota>(bytes);
         const char* diagnostic = nullptr;
         {
-            auto ordinaryShared = core::shareUnique(publish());
+            auto ordinaryShared = core::shareUnique(publish().takeValue());
             assert(ordinaryShared);
             assert(!A::prepareOriginal(
                 ordinaryShared, budget<Pipeline>(ordinaryShared), source, device, diagnostic));
             is(diagnostic, "RHI-ORIGINAL-PIPELINE-SOURCE-SHARED-QUOTA-RECEIPT");
         }
         const auto sharedFactory = [&] {
-            return rhi::OriginalRegisteredPipeline::shareAcceptedOriginal(publish(), diagnostic);
+            return rhi::OriginalRegisteredPipeline::shareAcceptedOriginal(publish());
         };
         CpuQuotaFactoryFixture wrapperPressure(factoryQuotas[6]);
         const auto sharedPeak = wrapperPressure.measure(sharedFactory);
         wrapperPressure.verify(sharedPeak, sharedFactory);
-        is(diagnostic, "RHI-ORIGINAL-PIPELINE-SHARED-ALLOCATION");
-        auto first = sharedFactory();
-        auto second = sharedFactory();
+        {
+            const auto baseline = factoryQuotas[6]->liveBytes();
+            core::CpuMemoryQuotaLease pressure(
+                factoryQuotas[6], factoryQuotas[6]->limitBytes() - baseline - sharedPeak + 1u);
+            assert(pressure.charged());
+            auto failure = sharedFactory();
+            assert(!failure
+                && failure.status().diagnosticIdView()
+                    == "RHI-ORIGINAL-PIPELINE-SHARED-ALLOCATION");
+        }
+        auto first = sharedFactory().takeValue();
+        auto second = sharedFactory().takeValue();
         assert(first && second);
         assert(first->originalResourceRegistration().generation()
             != second->originalResourceRegistration().generation());
@@ -196,8 +206,8 @@ public:
             assert(foreignDevice);
             auto lifetime = core::makeShared<core::CpuMemoryQuota>(bytes),
                  metadata = core::makeShared<core::CpuMemoryQuota>(bytes);
-            assert(
-                !foreignDevice->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, lifetime));
+            assert(foreignDevice->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, bytes}, lifetime)
+                    .ok());
             rhi::OriginalResourceRegistrationBudget registration;
             registration.contractVersion = 6u;
             registration.prototypeOptIn = true;
@@ -205,7 +215,7 @@ public:
             registration.maxComputePipelines = 1u;
             registration.maxRetainedOwners = 11u;
             registration.maxCpuMetadataBytes = bytes;
-            assert(!foreignDevice->prepareOriginalResourceRegistration(registration, metadata));
+            assert(foreignDevice->prepareOriginalResourceRegistration(registration, metadata).ok());
             is(A::validateOriginal(a, *foreignDevice), "RHI-ORIGINAL-REGISTRATION-FOREIGN-DEVICE");
             assert(!A::prepareOriginal(first, b, source, *foreignDevice, diagnostic));
             is(diagnostic, "RHI-ORIGINAL-REGISTRATION-FOREIGN-DEVICE");
@@ -234,7 +244,7 @@ public:
         core::UniquePtr<rhi::GpuBuffer> object;
         {
             core::CpuMemoryQuotaScope scope(factoryQuotas[2]);
-            object = device.createBuffer(desc);
+            object = device.createBuffer(desc).takeValue();
         }
         assert(object);
         auto lease = rhi::OriginalCommandBufferLease::prepareOriginal(

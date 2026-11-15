@@ -6,10 +6,12 @@
 #include "renderer/volumetric_cloud/cloud_prepared_descriptors.h"
 #include "renderer/volumetric_cloud/cloud_prepared_feature.h"
 #include "renderer/volumetric_cloud/cloud_scene_binding.h"
-#include "rhi/frontend/query_pool_arguments.h"
-#include "rhi/frontend/transfer_upload_destination_validation.h"
-#include "rhi/frontend/transfer_validation.h"
+#include "rhi/frontend/memory/memory_allocator_backing.h"
+#include "rhi/frontend/query/query_creation.h"
+#include "rhi/frontend/query/query_pool_arguments.h"
 #include "rhi/semantics/render_target_coordinates.h"
+#include "rhi/semantics/transfer_upload_destination_validation.h"
+#include "rhi/semantics/transfer_validation.h"
 
 #include <chrono>
 #include <iostream>
@@ -59,18 +61,18 @@ struct Flight final : PassSubmissionObserver {
     std::shared_ptr<core::CpuMemoryQuota> intent = quota(), states = quota(), recording = quota();
     core::UniquePtr<FrameGraph> graph;
     core::UniquePtr<OriginalFrameGraphExecution> execution;
-    std::shared_ptr<const GpuFence> completion;
+    std::shared_ptr<const GpuCompletion> completion;
     std::shared_ptr<QueryPool> timingPool;
     std::uint64_t timingSerial = 0u;
     bool historyUsed = false;
 
     void onSubmitted(
-        PassSubmissionToken, const std::shared_ptr<const GpuFence>& fence) noexcept override
+        PassSubmissionToken, const std::shared_ptr<const GpuCompletion>& fence) noexcept override
     {
         completion = fence;
     }
 
-    bool ready() const noexcept { return !completion || completion->isSignaled(); }
+    bool ready() const noexcept { return !completion || completion->completed(); }
 
     void retire()
     {
@@ -124,9 +126,10 @@ void createFeature(const PreparedOffscreenRequest& request,
     // Explicit caller-owned prerequisites; the legacy device path has not
     // opted into original factory registration. These L2 APIs grant no new
     // backend support and preserve their independent native-loss validation.
-    require(request.device.prepareOriginalDeviceLifetime({1u, true, 1u, 2u, cpuBytes}, quota()));
-    require(request.device.prepareOriginalDeviceNativeResultLoss(
-        {1u, true, 1u, 2u, cpuBytes}, quota()));
+    request.device.prepareOriginalDeviceLifetime({1u, true, 1u, 2u, cpuBytes}, quota())
+        .requireSuccess();
+    request.device.prepareOriginalDeviceNativeResultLoss({1u, true, 1u, 2u, cpuBytes}, quota())
+        .requireSuccess();
     OriginalResourceRegistrationBudget registry;
     registry.contractVersion = 10u;
     registry.prototypeOptIn = true;
@@ -147,12 +150,12 @@ void createFeature(const PreparedOffscreenRequest& request,
         registry.maxRetainedOwners += OriginalResourceRegistrationContract::ownerCount(
             OriginalRegisteredResourceKind::QueryPool, registry.contractVersion);
     }
-    const char* id = nullptr;
-    const auto loss = request.device.observeOriginalDeviceNativeLoss(id);
-    require(id);
+    const auto loss = request.device.observeOriginalDeviceNativeLoss();
+    loss.status().requireSuccess();
     require(loss ? nullptr : "CLOUD-DEMO-NATIVE-LOSS-OBSERVATION");
-    require(request.device.prepareOriginalTypedNativeLossRegistration(
-        {3u, true}, registry, quota(), *loss));
+    request.device
+        .prepareOriginalTypedNativeLossRegistration({3u, true}, registry, quota(), loss.value())
+        .requireSuccess();
     p.orchestrationQuota = quota();
     auto& b = p.budget;
     b.maxCpuOrchestrationBytes = cpuBytes;
@@ -188,9 +191,8 @@ void createFeature(const PreparedOffscreenRequest& request,
     c.maxCpuStateBytes = cpuBytes;
     c.stateQuota = quota();
     core::pmr::String diagnostic;
-    const auto result = request.sceneBinding
-        ? feature.createScene(
-              request.sceneBinding, *request.sceneQueue, *request.sceneResources, c, diagnostic)
+    const auto result = request.scenePacket.environment.cloud
+        ? feature.createScene(*request.scenePacket.environment.cloud, c, diagnostic)
         : feature.create(c, diagnostic);
     if (!result.success)
         throw std::runtime_error(
@@ -222,12 +224,15 @@ public:
         d.format = format;
         d.usage = TextureUsage::RenderAttachment | extra;
         const char* id = nullptr;
-        const auto allocation = device_.queryOriginalContentTextureAllocation(d, id, 4u);
+        const auto allocation = device_.queryOriginalContentTextureAllocation(d, 4u).takeValue();
         require(id);
         std::uint64_t footprint = 0u;
         require(semantics::TextureUploadDestinationValidation::footprint(d, footprint));
-        auto object = device_.createOriginalContentTexture(
-            d, {4u, true, 1u, 1u, footprint, 1u, cpuBytes, 1u, allocation}, quota_, id);
+        auto object =
+            device_
+                .createOriginalContentTexture(
+                    d, {4u, true, 1u, 1u, footprint, 1u, cpuBytes, 1u, allocation}, quota_)
+                .takeValue();
         require(id);
         auto lease = OriginalCommandTextureLease::prepareOriginal(
             object, {1u, true, 2u, cpuBytes}, quota_, id);
@@ -244,7 +249,9 @@ public:
         d.aspect =
             d.format == TextureFormat::D32Float ? TextureAspect::Depth : TextureAspect::Color;
         d.usage = usage;
-        auto object = device_.createTextureView(*texture->originalObject(), d);
+        auto textureCreation0 = device_.createTextureView(*texture->originalObject(), d);
+        auto object = (textureCreation0 ? std::move(textureCreation0).takeValue()
+                                        : decltype(std::move(textureCreation0).takeValue()){});
         const char* id = nullptr;
         auto lease = OriginalCommandTextureViewLease::prepareOriginal(
             object, {1u, true, 2u, cpuBytes}, quota_, id);
@@ -263,14 +270,16 @@ public:
         d.memory = MemoryUsage::GpuToCpu;
         d.usage = ResourceUsage::CopyDst;
         d.initialState = ResourceState::CopyDst;
-        auto object = device_.createBuffer(d);
+        auto bufferCreation0 = device_.createBuffer(d);
+        auto object = (bufferCreation0 ? std::move(bufferCreation0).takeValue()
+                                       : decltype(std::move(bufferCreation0).takeValue()){});
         require(object ? nullptr : "CLOUD-DEMO-READBACK-CREATE");
         {
             const auto scratch = quota(initializationBytes);
             core::CpuMemoryQuotaScope scope(scratch);
             core::pmr::Vector<std::byte> zeros(static_cast<std::size_t>(bytes));
             const auto result = device_.writeBuffer(*object, zeros.data(), bytes);
-            require(result.success ? nullptr : "CLOUD-DEMO-READBACK-INITIALIZATION");
+            require(result.ok() ? nullptr : "CLOUD-DEMO-READBACK-INITIALIZATION");
         }
         object->sealHostWrites();
         const char* id = nullptr;
@@ -432,8 +441,8 @@ void assembleFrame(const PreparedOffscreenRequest& r,
     c.ambientRadiance = {.3f, .4f, .55f};
     c.time = 10.f;
     CloudPreparedFrameBuffers buffers;
-    if (r.sceneBinding)
-        require(feature.prepareSceneFrame(*r.sceneQueue, *r.sceneResources, c, buffers));
+    if (r.scenePacket.environment.cloud)
+        require(feature.prepareSceneFrame(*r.scenePacket.environment.cloud, c, buffers));
     else
         require(feature.prepareFrame(c, buffers));
     flight.historyUsed = feature.preparedHistory()->pendingFrame().historyUsed;
@@ -484,8 +493,10 @@ void assembleFrame(const PreparedOffscreenRequest& r,
     const std::array pipelineIndices{sources.appendPipeline(inventory, pipelines.raymarch()),
         sources.appendPipeline(inventory, pipelines.resolve()),
         sources.appendPipeline(inventory, pipelines.composite())};
-    auto arena = r.device.createOriginalDescriptorArena(
+    auto arenaCreation = r.device.createOriginalDescriptorArena(
         {"Cloud.DemoPrepared", 3u, r.reconstruction ? 15u : 12u});
+    arenaCreation.status().requireSuccess();
+    auto arena = std::move(arenaCreation).takeValue();
     require(arena ? nullptr : "CLOUD-DEMO-DESCRIPTOR-ARENA");
     CloudPreparedDescriptorPublishContext publication{
         r.device, *feature.preparedResources(), pipelines, inventory, arena};
@@ -606,19 +617,22 @@ void createTimingPool(const PreparedOffscreenRequest& r, Flight& flight)
         quota(),
         id);
     require(id);
-    flight.timingPool = r.device.createOriginalQueryPool(
-        input, {1u, true, 1u, desc.count, scopes.size(), desc.label.size(), cpuBytes}, quota(), id);
-    require(id);
+    auto created = r.device.createOriginalQueryPool(
+        input, {1u, true, 1u, desc.count, scopes.size(), desc.label.size(), cpuBytes}, quota());
+    created.status().requireSuccess();
+    flight.timingPool = std::move(created).takeValue();
     require(flight.timingPool ? nullptr : "CLOUD-DEMO-TIMING-POOL");
 }
 } // namespace
 
 int runPreparedOffscreen(const PreparedOffscreenRequest& request)
 {
-    const bool scene = request.sceneBinding != nullptr;
-    require(scene == (request.sceneQueue != nullptr) && scene == (request.sceneResources != nullptr)
-            ? nullptr
-            : "CLOUD-DEMO-SCENE-INPUT");
+    const auto* sceneBinding = request.scenePacket.environment.cloud
+        ? renderer::cloud::CloudSceneBinding::from(*request.scenePacket.environment.cloud)
+        : nullptr;
+    const bool scene = sceneBinding != nullptr;
+    require(scene == request.scenePacket.environment.cloud.has_value() ? nullptr
+                                                                       : "CLOUD-DEMO-SCENE-INPUT");
     require(!request.compactHistory || request.reconstruction
             ? nullptr
             : "CLOUD-DEMO-COMPACT-REQUIRES-RECONSTRUCTION");
@@ -736,10 +750,10 @@ int runPreparedOffscreen(const PreparedOffscreenRequest& request)
         }
     }
     if (scene)
-        std::cout << "CloudSceneBinding/1 Prototype resource=" << request.sceneBinding->resourceId()
-                  << " generation=" << request.sceneBinding->generation()
-                  << " accepted=" << submitted << " completed=" << completed
-                  << " source=visibleSceneQueue loader=CloudAssetResource\n";
+        std::cout << "CloudSceneBinding/1 Prototype resource=" << sceneBinding->resourceId()
+                  << " generation=" << sceneBinding->generation() << " accepted=" << submitted
+                  << " completed=" << completed
+                  << " source=RenderDrawPacket loader=CloudAssetResource\n";
     std::cout << "CloudPreparedDemo/1 Prototype submitted=" << submitted
               << " completed=" << completed << " resolve="
               << (request.compactHistory          ? "Reconstruction/2"

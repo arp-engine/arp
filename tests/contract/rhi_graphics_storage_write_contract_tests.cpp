@@ -1,6 +1,6 @@
 #include "../fixtures/single_storage_contract_fixture.h"
-#include "rhi/frontend/command_draw_validation.h"
-#include "rhi/frontend/command_graphics_storage_write_sequence.h"
+#include "rhi/frontend/command/command_draw_validation.h"
+#include "rhi/frontend/command/command_graphics_storage_write_sequence.h"
 
 #include <array>
 #include <cassert>

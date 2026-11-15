@@ -1,5 +1,5 @@
 #pragma once
-#include "rhi/frontend/finite_graphics_content_validation.h"
+#include "rhi/frontend/command/finite_graphics_content_validation.h"
 
 #include <algorithm>
 #include <cassert>

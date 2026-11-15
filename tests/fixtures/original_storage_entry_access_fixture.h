@@ -1,6 +1,6 @@
 #pragma once
-#include "rhi/frontend/bindless_shader_package.h"
-#include "rhi/frontend/command_texture_ranges.h"
+#include "rhi/frontend/bindless/bindless_shader_package.h"
+#include "rhi/frontend/command/command_texture_ranges.h"
 
 #include <cassert>
 #include <cstdio>

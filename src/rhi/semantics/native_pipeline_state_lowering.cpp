@@ -1,7 +1,5 @@
 #include "rhi/semantics/native_pipeline_state_lowering.h"
 
-#include "rhi/gpu_pipeline.h"
-
 namespace arp::rhi::semantics {
 
 namespace {
@@ -14,7 +12,7 @@ void addUnique(NativePipelineStateLoweringDecision& decision, NativePipelineStat
 }
 
 NativePipelineStateLoweringDecision makeDecision(
-    const NativeBackendCapabilityContract& contract, const rhi::RenderPipelineDesc& desc)
+    const NativeBackendCapabilityContract& contract, const rhi::RenderPipelineLoweringInput& desc)
 {
     NativePipelineStateLoweringDecision decision;
     decision.success = true;
@@ -22,17 +20,17 @@ NativePipelineStateLoweringDecision makeDecision(
     decision.fallbackMode = rhi::FallbackMode::Native;
     decision.nativeHandleExposedToUpperLayer = false;
     decision.backendVocabularyHiddenFromUpperLayer = true;
-    decision.colorTargetCount = rhi::effectiveColorTargetCount(desc);
-    decision.sampleCount = desc.multisample.sampleCount;
+    decision.colorTargetCount = desc.colorTargetCount;
+    decision.sampleCount = desc.sampleCount;
     // The lowering decision MUST reuse the shared stable key so that the
     // decision and the pipeline cache agree on pipeline identity. Do not
     // re-hash here.
-    decision.pipelineCacheKey = rhi::stableRenderPipelineStateKey(desc);
+    decision.pipelineCacheKey = desc.pipelineCacheKey;
     return decision;
 }
 
 NativePipelineStateLoweringDecision makeFailure(const NativeBackendCapabilityContract& contract,
-    const rhi::RenderPipelineDesc& desc,
+    const rhi::RenderPipelineLoweringInput& desc,
     const char* diagnostics)
 {
     auto decision = makeDecision(contract, desc);
@@ -43,23 +41,23 @@ NativePipelineStateLoweringDecision makeFailure(const NativeBackendCapabilityCon
     return decision;
 }
 
-bool isDepthOnly(const rhi::RenderPipelineDesc& desc)
+bool isDepthOnly(const rhi::RenderPipelineLoweringInput& desc)
 {
-    return rhi::isDepthOnlyRenderPipeline(desc);
+    return desc.depthOnly;
 }
 
-bool hasVertexInputState(const rhi::RenderPipelineDesc& desc)
+bool hasVertexInputState(const rhi::RenderPipelineLoweringInput& desc)
 {
-    return !desc.vertexBuffers.empty();
+    return desc.vertexInput;
 }
 
-bool hasResolveState(const rhi::RenderPipelineDesc& desc)
+bool hasResolveState(const rhi::RenderPipelineLoweringInput& desc)
 {
-    return rhi::renderPipelineRequiresResolve(desc);
+    return desc.resolve;
 }
 
 void addNullSemantics(
-    NativePipelineStateLoweringDecision& decision, const rhi::RenderPipelineDesc& desc)
+    NativePipelineStateLoweringDecision& decision, const rhi::RenderPipelineLoweringInput& desc)
 {
     addUnique(decision, NativePipelineStateSemantic::NullRecordedPipelineState);
     if (isDepthOnly(desc)) {
@@ -71,7 +69,7 @@ void addNullSemantics(
         addUnique(decision, NativePipelineStateSemantic::NullVertexInputState);
         decision.vertexInputStateLowered = true;
     }
-    if (desc.topology == rhi::PrimitiveTopology::PatchList) {
+    if (desc.patchList) {
         addUnique(decision, NativePipelineStateSemantic::L2PatchListTessellation);
     }
     // Null validates but does not execute; report the same lowered flags as
@@ -79,10 +77,10 @@ void addNullSemantics(
     if (decision.colorTargetCount > 0u) {
         decision.blendWriteMaskLowered = true;
     }
-    if (desc.depthStencil.stencilEnabled) {
+    if (desc.stencilEnabled) {
         decision.stencilStateLowered = true;
     }
-    if (desc.depthStencil.depthBiasEnabled) {
+    if (desc.depthBiasEnabled) {
         decision.depthBiasStateLowered = true;
     }
     decision.rasterStateLowered = true;
@@ -94,7 +92,7 @@ void addNullSemantics(
 }
 
 void addVulkanSemantics(
-    NativePipelineStateLoweringDecision& decision, const rhi::RenderPipelineDesc& desc)
+    NativePipelineStateLoweringDecision& decision, const rhi::RenderPipelineLoweringInput& desc)
 {
     addUnique(decision, NativePipelineStateSemantic::VulkanGraphicsPipelineState);
     addUnique(decision, NativePipelineStateSemantic::VulkanRasterizationState);
@@ -104,10 +102,10 @@ void addVulkanSemantics(
         decision.blendWriteMaskLowered = true;
     }
     addUnique(decision, NativePipelineStateSemantic::VulkanDepthStencilState);
-    if (desc.depthStencil.stencilEnabled) {
+    if (desc.stencilEnabled) {
         decision.stencilStateLowered = true;
     }
-    if (desc.depthStencil.depthBiasEnabled) {
+    if (desc.depthBiasEnabled) {
         decision.depthBiasStateLowered = true;
     }
     addUnique(decision, NativePipelineStateSemantic::VulkanDynamicViewportScissor);
@@ -129,16 +127,16 @@ void addVulkanSemantics(
 }
 
 void addMetalSemantics(
-    NativePipelineStateLoweringDecision& decision, const rhi::RenderPipelineDesc& desc)
+    NativePipelineStateLoweringDecision& decision, const rhi::RenderPipelineLoweringInput& desc)
 {
     addUnique(decision, NativePipelineStateSemantic::MetalRenderPipelineDescriptor);
     addUnique(decision, NativePipelineStateSemantic::MetalRasterizationState);
     decision.rasterStateLowered = true;
     addUnique(decision, NativePipelineStateSemantic::MetalDepthStencilDescriptor);
-    if (desc.depthStencil.stencilEnabled) {
+    if (desc.stencilEnabled) {
         decision.stencilStateLowered = true;
     }
-    if (desc.depthStencil.depthBiasEnabled) {
+    if (desc.depthBiasEnabled) {
         decision.depthBiasStateLowered = true;
     }
     addUnique(decision, NativePipelineStateSemantic::MetalViewportScissorState);
@@ -152,7 +150,7 @@ void addMetalSemantics(
         addUnique(decision, NativePipelineStateSemantic::MetalVertexDescriptorState);
         decision.vertexInputStateLowered = true;
     }
-    if (desc.topology == rhi::PrimitiveTopology::PatchList) {
+    if (desc.patchList) {
         addUnique(decision, NativePipelineStateSemantic::L2PatchListTessellation);
         addUnique(decision, NativePipelineStateSemantic::MetalTessellationPipelineState);
     }
@@ -167,17 +165,17 @@ void addMetalSemantics(
 }
 
 void addWebGpuSemantics(
-    NativePipelineStateLoweringDecision& decision, const rhi::RenderPipelineDesc& desc)
+    NativePipelineStateLoweringDecision& decision, const rhi::RenderPipelineLoweringInput& desc)
 {
     addUnique(decision, NativePipelineStateSemantic::WebGpuRenderPipelineDescriptor);
     addUnique(decision, NativePipelineStateSemantic::WebGpuPrimitiveState);
     decision.rasterStateLowered = true;
     decision.topologyLowered = true;
     addUnique(decision, NativePipelineStateSemantic::WebGpuDepthStencilState);
-    if (desc.depthStencil.stencilEnabled) {
+    if (desc.stencilEnabled) {
         decision.stencilStateLowered = true;
     }
-    if (desc.depthStencil.depthBiasEnabled) {
+    if (desc.depthBiasEnabled) {
         decision.depthBiasStateLowered = true;
     }
     addUnique(decision, NativePipelineStateSemantic::WebGpuViewportScissorState);
@@ -201,7 +199,7 @@ void addWebGpuSemantics(
 }
 
 void addBackendSemantics(NativePipelineStateLoweringDecision& decision,
-    const rhi::RenderPipelineDesc& desc,
+    const rhi::RenderPipelineLoweringInput& desc,
     const NativeBackendCapabilityContract& contract)
 {
     switch (contract.backend) {
@@ -226,22 +224,21 @@ void addBackendSemantics(NativePipelineStateLoweringDecision& decision,
 } // namespace
 
 NativePipelineStateLoweringDecision lowerRenderPipelineState(
-    const NativeBackendCapabilityContract& contract, const rhi::RenderPipelineDesc& desc)
+    const NativeBackendCapabilityContract& contract, const rhi::RenderPipelineLoweringInput& desc)
 {
-    // Run the shared L2 validation first. A descriptor that fails validation
-    // cannot be lowered by any backend; report a deterministic diagnostic
-    // failure rather than letting each backend discover the problem at native
-    // pipeline creation time.
-    const auto validation = rhi::validateRenderPipelineState(desc);
-    if (!validation.success) {
-        return makeFailure(contract, desc, validation.diagnostics.c_str());
+    if (desc.contractVersion != PipelineLoweringValidation::currentVersion)
+        return makeFailure(contract, desc, "RHI-PIPELINE-LOWERING-INPUT-VERSION");
+    // Frontend validation projects immutable values; lowering grants no execution authority.
+    if (!desc.validated) {
+        return makeFailure(contract,
+            desc,
+            desc.diagnostics.empty() ? "RHI-PIPELINE-LOWERING-INPUT-UNVALIDATED"
+                                     : desc.diagnostics.c_str());
     }
 
-    if (desc.topology == rhi::PrimitiveTopology::PatchList) {
+    if (desc.patchList) {
         if (contract.backend == rhi::Backend::Metal) {
-            if (desc.shaderPackage == nullptr
-                || !rhi::hasMetalTessellationAbi(
-                    desc.shaderPackage->reflection, desc.patchControlPointCount)) {
+            if (!desc.metalTessellationAbi) {
                 return makeFailure(
                     contract, desc, "RHI-METAL-PATCH-LIST-TESSELLATION-ABI-NOT-LOWERED");
             }
@@ -258,16 +255,9 @@ NativePipelineStateLoweringDecision lowerRenderPipelineState(
     if (!decision.success) {
         return decision;
     }
-    for (std::uint32_t index = 0; index < decision.colorTargetCount; ++index) {
-        const auto target = rhi::effectiveColorTargetAt(desc, index);
-        const auto component = [](const rhi::BlendComponent& blend) {
-            return blend.sourceFactor >= rhi::BlendFactor::SrcColor
-                || blend.destinationFactor >= rhi::BlendFactor::SrcColor;
-        };
-        if (target.blendEnabled && (component(target.colorBlend) || component(target.alphaBlend)))
-            addUnique(decision, NativePipelineStateSemantic::L2ComponentColorBlendFactors);
-    }
-    decision.tessellationStateLowered = desc.topology != rhi::PrimitiveTopology::PatchList
+    if (desc.componentColorBlendFactors)
+        addUnique(decision, NativePipelineStateSemantic::L2ComponentColorBlendFactors);
+    decision.tessellationStateLowered = !desc.patchList
         || hasNativePipelineStateSemantic(
             decision, NativePipelineStateSemantic::MetalTessellationPipelineState)
         || contract.backend == rhi::Backend::Null;
@@ -283,7 +273,7 @@ NativePipelineStateLoweringDecision lowerRenderPipelineState(
     }
 
     if (contract.backend == rhi::Backend::Metal
-        && !sampleMaskHasFullCoverage(desc.multisample.sampleCount, desc.multisample.sampleMask)) {
+        && !sampleMaskHasFullCoverage(desc.sampleCount, desc.sampleMask)) {
         return makeFailure(contract, desc, "RHI-METAL-SAMPLE-MASK-SHADER-LOWERING-REQUIRED");
     }
 
@@ -293,8 +283,7 @@ NativePipelineStateLoweringDecision lowerRenderPipelineState(
     // Null reports true for parity. Without this gate the native path would
     // silently drop the clamp value (or, on Vulkan, emit an invalid pipeline)
     // instead of failing closed as the RHI contract requires.
-    const bool depthBiasClampUsed =
-        desc.depthStencil.depthBiasEnabled && desc.depthStencil.depthBiasClamp != 0.0f;
+    const bool depthBiasClampUsed = desc.depthBiasEnabled && desc.depthBiasClamp != 0.0f;
     if (depthBiasClampUsed && !contract.depthBiasClampSupported) {
         auto failure = makeFailure(contract,
             desc,
@@ -340,7 +329,7 @@ void addComputeUnique(NativeComputePipelineStateLoweringDecision& decision,
 }
 
 NativeComputePipelineStateLoweringDecision makeComputeDecision(
-    const NativeBackendCapabilityContract& contract, const rhi::ComputePipelineDesc& desc)
+    const NativeBackendCapabilityContract& contract, const rhi::ComputePipelineLoweringInput& desc)
 {
     NativeComputePipelineStateLoweringDecision decision;
     decision.success = true;
@@ -350,13 +339,13 @@ NativeComputePipelineStateLoweringDecision makeComputeDecision(
     decision.backendVocabularyHiddenFromUpperLayer = true;
     // Reuse the shared stable key so the lowering decision and the pipeline
     // cache agree on pipeline identity. Do not re-hash here.
-    decision.pipelineCacheKey = rhi::stableComputePipelineStateKey(desc);
+    decision.pipelineCacheKey = desc.pipelineCacheKey;
     return decision;
 }
 
 NativeComputePipelineStateLoweringDecision makeComputeFailure(
     const NativeBackendCapabilityContract& contract,
-    const rhi::ComputePipelineDesc& desc,
+    const rhi::ComputePipelineLoweringInput& desc,
     const char* diagnostics)
 {
     auto decision = makeComputeDecision(contract, desc);
@@ -368,8 +357,8 @@ NativeComputePipelineStateLoweringDecision makeComputeFailure(
     return decision;
 }
 
-void addNullComputeSemantics(
-    NativeComputePipelineStateLoweringDecision& decision, const rhi::ComputePipelineDesc& /*desc*/)
+void addNullComputeSemantics(NativeComputePipelineStateLoweringDecision& decision,
+    const rhi::ComputePipelineLoweringInput& /*desc*/)
 {
     addComputeUnique(
         decision, NativeComputePipelineStateSemantic::NullRecordedComputePipelineState);
@@ -382,8 +371,8 @@ void addNullComputeSemantics(
     decision.descriptorBindingStateLowered = true;
 }
 
-void addVulkanComputeSemantics(
-    NativeComputePipelineStateLoweringDecision& decision, const rhi::ComputePipelineDesc& /*desc*/)
+void addVulkanComputeSemantics(NativeComputePipelineStateLoweringDecision& decision,
+    const rhi::ComputePipelineLoweringInput& /*desc*/)
 {
     addComputeUnique(decision, NativeComputePipelineStateSemantic::VulkanComputePipelineState);
     addComputeUnique(decision, NativeComputePipelineStateSemantic::VulkanComputeShaderStage);
@@ -395,8 +384,8 @@ void addVulkanComputeSemantics(
     decision.descriptorBindingStateLowered = true;
 }
 
-void addMetalComputeSemantics(
-    NativeComputePipelineStateLoweringDecision& decision, const rhi::ComputePipelineDesc& /*desc*/)
+void addMetalComputeSemantics(NativeComputePipelineStateLoweringDecision& decision,
+    const rhi::ComputePipelineLoweringInput& /*desc*/)
 {
     addComputeUnique(decision, NativeComputePipelineStateSemantic::MetalComputePipelineState);
     addComputeUnique(decision, NativeComputePipelineStateSemantic::MetalComputeShaderFunction);
@@ -408,8 +397,8 @@ void addMetalComputeSemantics(
     decision.descriptorBindingStateLowered = true;
 }
 
-void addWebGpuComputeSemantics(
-    NativeComputePipelineStateLoweringDecision& decision, const rhi::ComputePipelineDesc& /*desc*/)
+void addWebGpuComputeSemantics(NativeComputePipelineStateLoweringDecision& decision,
+    const rhi::ComputePipelineLoweringInput& /*desc*/)
 {
     addComputeUnique(decision, NativeComputePipelineStateSemantic::WebGpuComputePipelineDescriptor);
     addComputeUnique(decision, NativeComputePipelineStateSemantic::WebGpuComputeShaderModule);
@@ -422,7 +411,7 @@ void addWebGpuComputeSemantics(
 }
 
 void addBackendComputeSemantics(NativeComputePipelineStateLoweringDecision& decision,
-    const rhi::ComputePipelineDesc& desc,
+    const rhi::ComputePipelineLoweringInput& desc,
     const NativeBackendCapabilityContract& contract)
 {
     switch (contract.backend) {
@@ -447,15 +436,16 @@ void addBackendComputeSemantics(NativeComputePipelineStateLoweringDecision& deci
 } // namespace
 
 NativeComputePipelineStateLoweringDecision lowerComputePipelineState(
-    const NativeBackendCapabilityContract& contract, const rhi::ComputePipelineDesc& desc)
+    const NativeBackendCapabilityContract& contract, const rhi::ComputePipelineLoweringInput& desc)
 {
-    // Run the shared L2 validation first. A descriptor that fails validation
-    // cannot be lowered by any backend; report a deterministic diagnostic
-    // failure rather than letting each backend discover the problem at native
-    // compute pipeline creation time.
-    const auto validation = rhi::validateComputePipelineState(desc);
-    if (!validation.success) {
-        return makeComputeFailure(contract, desc, validation.diagnostics.c_str());
+    if (desc.contractVersion != PipelineLoweringValidation::currentVersion)
+        return makeComputeFailure(contract, desc, "RHI-PIPELINE-LOWERING-INPUT-VERSION");
+    // Frontend validation projects immutable values; lowering grants no execution authority.
+    if (!desc.validated) {
+        return makeComputeFailure(contract,
+            desc,
+            desc.diagnostics.empty() ? "RHI-PIPELINE-LOWERING-INPUT-UNVALIDATED"
+                                     : desc.diagnostics.c_str());
     }
 
     auto decision = makeComputeDecision(contract, desc);

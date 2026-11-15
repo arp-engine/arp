@@ -6,7 +6,7 @@
 #include <cstdio>
 #include <fstream>
 using namespace arp;
-using namespace scriptvm;
+using namespace script;
 extern "C" int arp_register_components_v5(AotRegistrationHostV5*);
 
 int main(int argc, char**)

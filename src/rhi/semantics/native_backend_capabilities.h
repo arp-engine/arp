@@ -61,16 +61,11 @@ enum class NativeBackendFeature {
     /// Vulkan, Metal, WebGPU, and Null when the backend's direct descriptor
     /// lowering contract is available.
     StorageBufferBinding,
-    /// Scene geometry ray query via software BVH (DDGI Phase 4). Not a native
-    /// backend API feature per se - it is an engine-level capability whose
-    /// lowering reuses StorageBufferBinding + ComputeDispatch as the substrate
-    /// (CPU-built BVH uploaded as two SSBOs and traversed in a compute shader).
-    /// Listed Native only on backends where the complete software-BVH lowering
-    /// contract is executable. WebGPU promotes it from a dedicated DDGI
-    /// node/leaf binding and compute-pipeline probe in addition to its generic
-    /// compute and storage-buffer probes; Metal requires its native compute,
-    /// descriptor, and shader probe contracts.
-    SceneGeometryRayQuery,
+    /// A validated two-buffer structured-storage shader/binding payload.
+    /// Vulkan derives it from its core descriptor contract; WebGPU and Metal
+    /// retain their dedicated native pair/pipeline probes. This fact neither
+    /// composes generic compute/storage gates nor grants scene-query execution.
+    StructuredStorageBufferPair,
     /// Indirect draw (drawIndexedIndirect). Core on Vulkan since 1.0 and
     /// WebGPU, and executable through the native indirect draw call on Metal.
     IndirectDraw,

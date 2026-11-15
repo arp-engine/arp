@@ -3,7 +3,7 @@
 #include "rhi/backends/webgpu/webgpu_backend_objects.h"
 #include "rhi/backends/webgpu/webgpu_device.h"
 #include "rhi/backends/webgpu/webgpu_native_runtime.h"
-#include "rhi/frontend/command_recording.h"
+#include "rhi/frontend/command/command_recording.h"
 
 #include <cstring>
 
@@ -106,10 +106,21 @@ std::shared_ptr<const WebGpuOriginalGeometryContent> WebGpuOriginalGeometryConte
                 quotas,
                 *state));
         diagnostic = result ? result->validate() : "RHI-WEBGPU-GEOMETRY-CONTENT-ALLOCATION";
-        return diagnostic ? std::shared_ptr<const WebGpuOriginalGeometryContent>{} : result;
+        if (diagnostic)
+            return {};
+        result->payload_->originalGeometryContent_ = result;
+        return result;
     } catch (const std::bad_alloc&) {
         return reject("RHI-WEBGPU-GEOMETRY-CONTENT-ALLOCATION");
     }
+}
+
+std::shared_ptr<const WebGpuOriginalGeometryContent> WebGpuOriginalGeometryContent::forPayload(
+    const std::shared_ptr<WebGpuNativeBufferPayload>& payload) noexcept
+{
+    if (!payload)
+        return {};
+    return payload->originalGeometryContent_.lock();
 }
 
 const char* WebGpuOriginalGeometryContent::validateOriginal(

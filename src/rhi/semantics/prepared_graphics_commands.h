@@ -3,9 +3,7 @@
 #include "rhi/semantics/ordered_command_issue.h"
 
 namespace arp::rhi::semantics {
-// Keep the original public type identity and mangled signatures. New engine
-// callers use the neutral alias; descriptor layout and diagnostic IDs are frozen.
-struct WebGlPreparedCommandsRequest {
+struct PreparedGraphicsCommandsRequest {
     std::uint32_t contractVersion = 0;
     bool prototypeOptIn = false;
     std::uint32_t maxDraws = 0;
@@ -17,8 +15,6 @@ struct WebGlPreparedCommandsRequest {
     // never descriptor-set or vertex-stream slot numbers.
     std::uint32_t maxVertexStreams = 0, maxDescriptorSets = 0, maxSampledTextures = 0;
 };
-
-using PreparedGraphicsCommandsRequest = WebGlPreparedCommandsRequest;
 
 class PreparedGraphicsCommandsContract final {
 public:
@@ -49,6 +45,23 @@ public:
             || r.issue.maxSnapshotBytes < operations * sizeof(std::uint32_t))
             return "RHI-WEBGL1-PREPARED-COMMAND-BUDGET";
         return nullptr;
+    }
+
+    static const char* validate(Backend backend, const PreparedGraphicsCommandsRequest& r) noexcept
+    {
+        if (const auto* id = validate(r))
+            return id;
+        switch (backend) {
+        case Backend::WebGL:
+            return nullptr;
+        case Backend::Null:
+            return "RHI-WEBGL1-PREPARED-COMMAND-VALIDATOR-ONLY";
+        case Backend::Vulkan:
+        case Backend::Metal:
+        case Backend::WebGPU:
+            return "RHI-WEBGL1-PREPARED-COMMAND-BACKEND-NOT-APPLICABLE";
+        }
+        return "RHI-WEBGL1-PREPARED-COMMAND-BACKEND-UNKNOWN";
     }
 
     // Version4 explicitly admits different immutable shader/layout/input ABIs

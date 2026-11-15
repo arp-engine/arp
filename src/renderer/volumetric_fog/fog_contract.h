@@ -1,14 +1,18 @@
 #pragma once
 
-#include "3d/scene_3d_render_queue.h"
+#include "renderer/scene/render_fog_resource.h"
 #include "renderer/volume/medium_integration.h"
 #include "rhi/gpu_capabilities.h"
+#include "rhi/gpu_result.h"
 
 #include <array>
 #include <cmath>
 #include <limits>
+#include <utility>
 
 namespace arp::renderer::fog {
+
+using ::arp::renderer::FogGpuVolume;
 
 inline constexpr std::uint32_t kFogContractVersion = 1u;
 inline constexpr std::uint32_t kFogScatteringStride = 32u;
@@ -38,21 +42,13 @@ struct FogGrid {
 struct FogResult {
     bool success = true;
     core::pmr::String diagnostic;
+    rhi::Status cause;
 
-    static FogResult failure(const char* id) { return {false, core::pmr::String(id)}; }
+    static FogResult failure(const char* id, rhi::Status cause = {})
+    {
+        return {false, core::pmr::String(id), std::move(cause)};
+    }
 };
-
-struct alignas(16) FogGpuVolume {
-    core::Mat4 worldToLocal;
-    core::Vec4 scatteringDensity;
-    core::Vec4 shapeEdgeScaleStrength;
-    core::Vec4 velocity; // xyz flow, w FogDensityNoiseContrast/1 exponent
-    std::array<std::uint32_t, 4> seed{};
-};
-
-static_assert(sizeof(FogGpuVolume) == 128u);
-static_assert(
-    offsetof(FogGpuVolume, scatteringDensity) == 64u && offsetof(FogGpuVolume, seed) == 112u);
 
 struct alignas(16) FogConstants {
     core::Mat4 inverseViewProjection;
@@ -92,7 +88,5 @@ FogResult planFog(const FogConfig& config,
     rhi::Extent2D extent,
     const rhi::DeviceCapabilities& capabilities,
     FogGrid& grid);
-FogResult buildFogVolumes(
-    const scene3d::Scene3DRenderQueue& queue, core::pmr::Vector<FogGpuVolume>& volumes);
 
 } // namespace arp::renderer::fog

@@ -1,7 +1,7 @@
 #pragma once
-
 #include "core/api.h"
 #include "core/memory/cpu_allocator.h"
+#include "gui/draw_data.h"
 #include "ui/ui.h"
 #include "ui/ui_font.h"
 
@@ -15,33 +15,9 @@ namespace arp::gui {
 using Axis = arp::ui::Axis;
 using Align = arp::ui::Align;
 using Size = arp::ui::Size;
-using Rect = arp::ui::Rect;
 using Spacing = arp::ui::Spacing;
 
-struct Color {
-    float r = 1.0f;
-    float g = 1.0f;
-    float b = 1.0f;
-    float a = 1.0f;
-};
-
 using Style = arp::ui::Style;
-
-enum class NodeType {
-    Panel,
-    Label,
-    Button,
-    Slider,
-    Checkbox,
-    TextInput,
-    NumericInput,
-    ScrollView,
-    Dropdown,
-    Tabs,
-    TreeView,
-    ColorPicker,
-    Image
-};
 
 enum class PointerEventType { Move, Down, Up };
 
@@ -81,8 +57,6 @@ struct PointerEventResult {
     bool expanded = false;
     uint32_t selectedIndex = 0;
 };
-
-enum class VisualState { Normal, Hovered, Active, Focused, Disabled };
 
 struct DebugNode {
     DebugNode() = default;
@@ -519,30 +493,6 @@ private:
 
     arp::ui::Runtime& runtime_;
     arp::core::pmr::UnorderedMap<uint64_t, arp::ui::WidgetId> widgets_;
-};
-
-struct DebugDrawQuad {
-    uint64_t nodeId = 0;
-    NodeType type = NodeType::Panel;
-    Rect rect;
-    VisualState visualState = VisualState::Normal;
-    Color color;
-    bool customColor = false;
-    std::pmr::string textureResourceId;
-    Rect textureUvRect;
-    bool textured = false;
-};
-
-struct DebugDrawTextQuad {
-    uint64_t nodeId = 0;
-    Rect rect;
-    Color color;
-};
-
-struct ARP_API DebugDrawData {
-    std::pmr::vector<DebugDrawQuad> quads;
-    std::pmr::vector<DebugDrawTextQuad> textQuads;
-    const DebugDrawQuad* quadFor(uint64_t nodeId) const;
 };
 
 struct FontAtlasPlan {

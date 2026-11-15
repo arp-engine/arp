@@ -6,7 +6,8 @@
 #include "rhi/backends/vulkan/vulkan_backend_objects.h"
 #include "rhi/backends/vulkan/vulkan_native_commands.h"
 #include "rhi/backends/vulkan/vulkan_original_texture_upload.h"
-#include "rhi/frontend/bindless_snapshot.h"
+#include "rhi/frontend/bindless/bindless_snapshot.h"
+#include "rhi/frontend/resource/resource_device_validation.h"
 
 #include <array>
 #include <cassert>
@@ -73,11 +74,13 @@ private:
         for (auto& owner : q)
             owner = core::makeShared<core::CpuMemoryQuota>(cpuBytes);
         {
-            auto device = createVulkanRhiDevice(desc);
+            auto device = createVulkanRhiDevice(desc).takeValue();
             assert(device);
-            require(device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, cpuBytes}, q[0]));
+            require(device->prepareOriginalDeviceLifetime({1u, true, 1u, 2u, cpuBytes}, q[0])
+                    .diagnosticId());
             require(
-                device->prepareOriginalDeviceNativeResultLoss({1u, true, 1u, 2u, cpuBytes}, q[1]));
+                device->prepareOriginalDeviceNativeResultLoss({1u, true, 1u, 2u, cpuBytes}, q[1])
+                    .diagnosticId());
             // The snapshot domain is prepared before staging so registry bucket
             // capacity is stable during the existing exact/one-less checks.
             auto* extension = static_cast<const BindlessCrossExtension*>(
@@ -109,26 +112,37 @@ private:
                     OriginalResourceRegistrationContract::perResourceOwnerCount;
             }
             if (publish) {
-                const char* lossId = nullptr;
-                const auto loss = device->observeOriginalDeviceNativeLoss(lossId);
-                require(lossId);
+
+                const auto loss = device->observeOriginalDeviceNativeLoss();
+                loss.status().requireSuccess();
                 assert(loss);
-                assert(device->prepareOriginalResourceRegistration(
-                    registration, q[2])); // Ordinary opt-in cannot issue /9.
-                assert(device->prepareOriginalDescriptorNativeLossRegistration(
-                    {1u, false}, registration, q[2], *loss));
+                assert(!device->prepareOriginalResourceRegistration(registration, q[2])
+                        .ok()); // Ordinary opt-in cannot issue /9.
+                assert(!device
+                        ->prepareOriginalDescriptorNativeLossRegistration(
+                            {1u, false}, registration, q[2], loss.value())
+                        .ok());
                 if (samplerJoin) {
-                    assert(device->prepareOriginalDescriptorNativeLossRegistration(
-                        {1u, true}, registration, q[2], *loss));
-                    assert(device->prepareOriginalDescriptorNativeLossRegistration(
-                        {2u, false}, registration, q[2], *loss));
-                    require(device->prepareOriginalDescriptorNativeLossRegistration(
-                        {2u, true}, registration, q[2], *loss));
+                    assert(!device
+                            ->prepareOriginalDescriptorNativeLossRegistration(
+                                {1u, true}, registration, q[2], loss.value())
+                            .ok());
+                    assert(!device
+                            ->prepareOriginalDescriptorNativeLossRegistration(
+                                {2u, false}, registration, q[2], loss.value())
+                            .ok());
+                    require(device
+                            ->prepareOriginalDescriptorNativeLossRegistration(
+                                {2u, true}, registration, q[2], loss.value())
+                            .diagnosticId());
                 } else
-                    require(device->prepareOriginalDescriptorNativeLossRegistration(
-                        {1u, true}, registration, q[2], *loss));
+                    require(device
+                            ->prepareOriginalDescriptorNativeLossRegistration(
+                                {1u, true}, registration, q[2], loss.value())
+                            .diagnosticId());
             } else
-                require(device->prepareOriginalResourceRegistration(registration, q[2]));
+                require(
+                    device->prepareOriginalResourceRegistration(registration, q[2]).diagnosticId());
             const auto gpuBaseline = device->memoryStats().allocatedBytes;
             std::uint64_t stagingRegistryBytes = 0u;
             const char* id = nullptr;
@@ -139,16 +153,19 @@ private:
                 td.arrayLayerCount = layers;
                 td.mipLevelCount = 2u;
                 td.usage = TextureUsage::CopyDst | TextureUsage::CopySrc | TextureUsage::Sampled;
-                const auto nativeBytes = device->queryOriginalContentTextureAllocation(td, id);
+                const auto nativeBytes =
+                    device->queryOriginalContentTextureAllocation(td).takeValue();
                 require(id);
                 assert(nativeBytes);
                 core::UniquePtr<GpuTexture> texture;
                 {
                     core::CpuMemoryQuotaScope scope(q[3]);
-                    texture = device->createOriginalContentTexture(td,
-                        {3u, true, 1u, 1u, 20u * layers, 4u, cpuBytes, 0u, nativeBytes},
-                        q[4],
-                        id);
+                    texture =
+                        device
+                            ->createOriginalContentTexture(td,
+                                {3u, true, 1u, 1u, 20u * layers, 4u, cpuBytes, 0u, nativeBytes},
+                                q[4])
+                            .takeValue();
                 }
                 require(id);
                 assert(texture);
@@ -179,7 +196,7 @@ private:
                     vd.arrayLayerCount = layers;
                     {
                         core::CpuMemoryQuotaScope scope(q[6]);
-                        view = device->createTextureView(*object, vd);
+                        view = device->createTextureView(*object, vd).takeValue();
                         assert(view);
                         DescriptorBindingDesc binding{
                             0u, DescriptorType::SampledTexture, ShaderStage::Compute, 1u};
@@ -191,21 +208,24 @@ private:
                         if (samplerJoin)
                             layout.bindings.push_back(
                                 {1u, DescriptorType::Sampler, ShaderStage::Compute, 1u});
-                        arena = core::shareUnique(device->createOriginalDescriptorArena(
-                            {layout.name, 1u, samplerJoin ? 2u : 1u}));
+                        arena = core::shareUnique(device
+                                ->createOriginalDescriptorArena(
+                                    {layout.name, 1u, samplerJoin ? 2u : 1u})
+                                .takeValue());
                         assert(arena);
-                        set = device->allocateOriginalDescriptorSet(arena, {layout.name, layout});
+                        set = device->allocateOriginalDescriptorSet(arena, {layout.name, layout})
+                                  .takeValue();
                         assert(set);
                         if (samplerJoin) {
-                            auto sampler = device->createSampler({});
+                            auto sampler = device->createSampler({}).takeValue();
                             assert(sampler);
                             require(device->validateOriginalResourceRegistration(*sampler));
                             samplerLease = OriginalCommandSamplerLease::prepareOriginal(
                                 sampler, {1u, true, 2u, cpuBytes}, q[5], id);
                             require(id);
                             assert(samplerLease && !sampler);
-                            assert(
-                                !device->createSampler({})); // Exact registered sampler capacity.
+                            assert(!device->createSampler({})
+                                    .takeValue()); // Exact registered sampler capacity.
                         }
                     }
                     viewLease = OriginalCommandTextureViewLease::prepareOriginal(
@@ -351,8 +371,8 @@ private:
                 const auto* buffer = staging->originalStagingLease()->originalObject();
                 assert(buffer->hostWritesSealed() && buffer->gpuWritesSealed()
                     && buffer->state() == ResourceState::CopySrc);
-                assert(!device->writeBuffer(*const_cast<GpuBuffer*>(buffer), pixels.data(), 1u)
-                        .success);
+                assert(
+                    !device->writeBuffer(*const_cast<GpuBuffer*>(buffer), pixels.data(), 1u).ok());
                 auto forged = std::shared_ptr<const Staging>(q[12], staging.get());
                 assert(Staging::validateOriginal(forged));
                 forged.reset();
@@ -505,10 +525,7 @@ private:
                             std::chrono::steady_clock::now() + std::chrono::milliseconds(1),
                             diagnostic));
                         assert(!weakSeal.expired());
-                        Negative::omitIdleEntrypoint = true;
-                        tests::DeviceIdleFailureFixture::verify(
-                            *device, "RHI-VULKAN-IDLE-COMPLETION-ENTRYPOINT");
-                        Negative::omitIdleEntrypoint = false;
+                        tests::VulkanSubmissionAdmissionFixture::verifyColdMissingEntrypoints();
                         assert(!weakSeal.expired());
                         Negative::uncertainIdleResult = true;
                         tests::DeviceIdleFailureFixture::verify(
@@ -569,12 +586,16 @@ private:
                                         *device, wrong, viewSource, *completed, publication)
                                     .success);
                             {
-                                auto foreign = createVulkanRhiDevice(desc);
+                                auto foreign = createVulkanRhiDevice(desc).takeValue();
                                 assert(foreign);
-                                require(foreign->prepareOriginalDeviceLifetime(
-                                    {1u, true, 1u, 2u, cpuBytes}, q[7]));
-                                require(foreign->prepareOriginalResourceRegistration(
-                                    {1u, true, 1u, 0u, 0u, 5u, cpuBytes}, q[8]));
+                                require(foreign
+                                        ->prepareOriginalDeviceLifetime(
+                                            {1u, true, 1u, 2u, cpuBytes}, q[7])
+                                        .diagnosticId());
+                                require(foreign
+                                        ->prepareOriginalResourceRegistration(
+                                            {1u, true, 1u, 0u, 0u, 5u, cpuBytes}, q[8])
+                                        .diagnosticId());
                                 assert(
                                     !set->writeOriginalCompletedTexture(
                                             *foreign, sampled, viewSource, *completed, publication)
@@ -641,7 +662,7 @@ private:
                                 viewSource;
                             auto nativeSet = vulkanRhiNativePayload(*set);
                             assert(nativeSet);
-                            require(device->detachOriginalDeviceNativeLoss());
+                            require(device->detachOriginalDeviceNativeLoss().diagnosticId());
                             if (samplerLease) {
                                 require(
                                     OriginalCommandSamplerLease::validateOriginal(samplerLease));

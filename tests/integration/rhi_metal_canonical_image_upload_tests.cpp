@@ -2,7 +2,7 @@
 #include "rhi/backends/metal/metal_device.h"
 #include "rhi/backends/metal/metal_native_commands.h"
 #include "rhi/backends/metal/metal_texture_inventory_observation.h"
-#include "rhi/frontend/bindless_image_and_indirect_validation.h"
+#include "rhi/frontend/bindless/bindless_image_and_indirect_validation.h"
 
 #include <cassert>
 #include <cstdio>
@@ -56,18 +56,20 @@ void verifyUpload(GpuDevice& device,
     std::uint64_t serial)
 {
     const auto before = device.memoryStats().allocatedBytes;
-    auto texture = device.createTexture({"CanonicalNPOTImage",
-        parentExtent,
-        TextureFormat::Rgba8Unorm,
-        TextureUsage::Sampled | TextureUsage::CopyDst | TextureUsage::CopySrc,
-        MemoryUsage::GpuOnly,
-        ResourceState::ShaderRead,
-        mipCount});
+    auto texture = device
+                       .createTexture({"CanonicalNPOTImage",
+                           parentExtent,
+                           TextureFormat::Rgba8Unorm,
+                           TextureUsage::Sampled | TextureUsage::CopyDst | TextureUsage::CopySrc,
+                           MemoryUsage::GpuOnly,
+                           ResourceState::ShaderRead,
+                           mipCount})
+                       .takeValue();
     assert(texture && inspectMetalRhiNativePayload(*texture).nativeRuntimeBacked);
     TextureViewDesc viewDesc{
         "CanonicalSelectedMip", TextureFormat::Rgba8Unorm, TextureUsage::Sampled};
     viewDesc.baseMipLevel = mip;
-    auto view = device.createTextureView(*texture, viewDesc);
+    auto view = device.createTextureView(*texture, viewDesc).takeValue();
     assert(view);
     const auto registry = metalRhiIssuingResourceRegistry(device);
     BindlessTextureInventoryResource image;
@@ -98,40 +100,46 @@ void verifyUpload(GpuDevice& device,
     assert(native && native->resource.storageMode == MetalRhiNativeStorageMode::Private);
     assert(!MetalRhiTextureInventoryObservation::capture(
         registry, native->resource.nativeDevice, view->id(), observation));
-    auto readback = device.createBuffer({"CanonicalImageReadback",
-        payloadSize,
-        ResourceUsage::CopyDst,
-        MemoryUsage::GpuToCpu,
-        ResourceState::CopyDst});
+    auto readback = device
+                        .createBuffer({"CanonicalImageReadback",
+                            payloadSize,
+                            ResourceUsage::CopyDst,
+                            MemoryUsage::GpuToCpu,
+                            ResourceState::CopyDst})
+                        .takeValue();
     assert(readback);
     core::ByteBuffer poison(payloadSize, std::uint8_t{0xcdu}, &core::defaultCpuMemoryResource());
-    assert(device.writeBuffer(*readback, poison.data(), poison.size()).success);
+    assert(device.writeBuffer(*readback, poison.data(), poison.size()).ok());
     readback->sealHostWrites();
     const auto textureCharge = texture->allocation().estimatedSizeBytes,
                readbackCharge = readback->allocation().estimatedSizeBytes;
     assert(textureCharge && readbackCharge >= payloadSize);
-    auto encoder = device.createCommandEncoder({"CanonicalImageUploadReadback"});
+    CommandEncoderDesc recording{"CanonicalImageUploadReadback"};
+    recording.maxStagingUploads = 1u;
+    recording.maxStagingUploadMetadataBytes =
+        CommandEncoderDesc::stagingUploadMetadataBytesRequired(recording.maxStagingUploads);
+    auto encoder = device.createCommandEncoder(recording).takeValue();
     assert(encoder);
     assert(encoder
             ->transition(
                 *texture, dependency(*content, ResourceState::ShaderRead, ResourceState::CopyDst))
-            .success);
+            .ok());
     auto pass = encoder->beginTransferPass({"CanonicalImageUpload"});
     assert(pass);
     UploadTextureDesc upload;
     assert(!content->describeUpload(revision, serial, upload));
-    assert(pass->uploadTexture(upload).success);
-    assert(pass->end().success);
+    assert(pass.value()->uploadTexture(upload).ok());
+    assert(pass.value()->end().ok());
     // Snapshot and staging bytes must survive authoring reuse.
     authoring.assign(authoring.size(), std::uint8_t{0xeeu});
     assert(encoder
             ->transition(
                 *texture, dependency(*content, ResourceState::CopyDst, ResourceState::ShaderRead))
-            .success);
+            .ok());
     assert(encoder
             ->transition(
                 *texture, dependency(*content, ResourceState::ShaderRead, ResourceState::CopySrc))
-            .success);
+            .ok());
     pass = encoder->beginTransferPass({"CanonicalImageReadback"});
     assert(pass);
     TextureToBufferCopyDesc copy;
@@ -142,15 +150,15 @@ void verifyUpload(GpuDevice& device,
     copy.bytesPerRow = content->bytesPerRow();
     copy.rowsPerImage = content->rowsPerImage();
     copy.extent = content->extent();
-    assert(pass->copyTextureToBuffer(copy).success);
-    assert(pass->end().success);
+    assert(pass.value()->copyTextureToBuffer(copy).ok());
+    assert(pass.value()->end().ok());
     assert(encoder
             ->transition(
                 *texture, dependency(*content, ResourceState::CopySrc, ResourceState::ShaderRead))
-            .success);
+            .ok());
     auto command = encoder->finish();
-    assert(command && command->commandCount() == 10u);
-    const auto commandPayload = metalRhiNativePayloadFor(*command);
+    assert(command && command.value()->commandCount() == 10u);
+    const auto commandPayload = metalRhiNativePayloadFor(*command.value());
     assert(commandPayload && commandPayload->stats());
     const auto& stats = *commandPayload->stats();
     assert(stats.nativeRuntimeBacked && !stats.nativeRuntimeDiagnosticOnly
@@ -161,7 +169,7 @@ void verifyUpload(GpuDevice& device,
         && commandPayload->readbackCompletionStatus() == MetalReadbackCompletion::Pending);
     const auto submitBefore =
         inspectMetalRhiNativeQueueStats(device.queue()).nativeQueueSubmitCount;
-    assert(device.queue().submit(*command).success);
+    assert(device.queue().submit(*command.value()).success);
     core::pmr::String diagnostic;
     assert(waitMetalRhiNativeQueueIdle(diagnostic));
     assert(commandPayload->readbackWasSubmitted()
@@ -213,7 +221,7 @@ void verifyUpload(GpuDevice& device,
         static_cast<unsigned long long>(textureCharge),
         static_cast<unsigned long long>(readbackCharge),
         static_cast<unsigned long long>(cpuLiveBeforeProbe),
-        command->commandCount());
+        command.value()->commandCount());
     // Native observations intentionally retain allocation charge after wrappers.
     readback.reset();
     view.reset();
@@ -240,7 +248,8 @@ int main()
         desc.memoryBudgetBytes = 64u * 1024u;
         desc.uploadStagingPageSizeBytes = maximumPayload;
         desc.uploadStagingMaxPageCount = 1u;
-        auto device = createMetalRhiDevice(desc);
+        desc.uploadStagingMetadata = {1u, 64u * 1024u}; // uploads complete serially
+        auto device = createMetalRhiDevice(desc).takeValue();
         assert(device);
         for (std::uint32_t image = 0u; image < fixtureImageCount; ++image)
             for (std::uint32_t mip = 0u; mip < mipCount; ++mip)

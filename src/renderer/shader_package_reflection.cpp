@@ -8,27 +8,6 @@
 
 namespace arp::renderer {
 
-namespace {
-
-rhi::ShaderStage rhiStageFor(shader::ShaderStage stage)
-{
-    switch (stage) {
-    case shader::ShaderStage::Vertex:
-        return rhi::ShaderStage::Vertex;
-    case shader::ShaderStage::Fragment:
-        return rhi::ShaderStage::Fragment;
-    case shader::ShaderStage::Compute:
-        return rhi::ShaderStage::Compute;
-    case shader::ShaderStage::TessellationControl:
-        return rhi::ShaderStage::TessellationControl;
-    case shader::ShaderStage::TessellationEvaluation:
-        return rhi::ShaderStage::TessellationEvaluation;
-    }
-    return rhi::ShaderStage::None;
-}
-
-} // namespace
-
 bool hydrateShaderPackageReflectionFromArtifact(rhi::ShaderPackageDesc& package,
     const ShaderPackagePreparationDesc& desc,
     core::pmr::String& diagnostic)
@@ -69,7 +48,7 @@ bool hydrateShaderPackageReflectionFromArtifact(rhi::ShaderPackageDesc& package,
                 reflection.entryPoints.end(),
                 [&](const auto& reflected) {
                     return reflected.name == entrypoint.entryPoint
-                        && rhiStageFor(reflected.stage) == entrypoint.stage;
+                        && rhi::shaderStageFromCompilerStage(reflected.stage) == entrypoint.stage;
                 });
             if (found == reflection.entryPoints.end()) {
                 diagnostic = "RHI-GENERATED-PACKAGE-ENTRY-ABI";

@@ -1,5 +1,5 @@
 #include "core/memory/cpu_allocator.h"
-#include "rhi/frontend/frame_resources.h"
+#include "rhi/conformance/frame_resource_accounting.h"
 
 #include <cassert>
 #include <string>

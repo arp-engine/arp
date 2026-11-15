@@ -1,8 +1,8 @@
 #pragma once
 #include "cpu_quota_factory_fixture.h"
 #include "rhi/backends/webgpu/webgpu_binding_space_lowering.h"
-#include "rhi/frontend/pipeline_graphics_input.h"
-#include "rhi/frontend/pipeline_state_copy.h"
+#include "rhi/frontend/pipeline/pipeline_graphics_input.h"
+#include "rhi/frontend/pipeline/pipeline_state_copy.h"
 
 #include <cassert>
 #include <cstdio>
@@ -211,9 +211,8 @@ public:
         }
         ++package.reflection.pushConstantByteCount;
         const auto failed = rhi_webgpu::loadWebGpuBindingSpaceLowering(package);
-        assert(!failed.success
-            && failed.diagnostics
-                == "WebGPU reflection artifact disagrees with package reflection metadata");
+        assert(
+            !failed.success && failed.diagnostics == "RHI-GENERATED-PACKAGE-REFLECTION-MISMATCH");
         std::puts(
             "BINDLESS_RHI_ORIGINAL_GRAPHICS_MEMORY_FILE_EQUIVALENCE_OK same-lowering package-disagreement-rejected");
     }

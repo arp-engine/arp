@@ -3,6 +3,7 @@
 #include "rhi/backends/metal/metal_device.h"
 #include "rhi/backends/metal/metal_native_commands.h"
 #include "rhi/backends/metal/metal_staging_upload_pool.h"
+#include "rhi/frontend/device/device_runtime.h"
 #include "rhi/semantics/native_backend_capabilities.h"
 
 #include <array>
@@ -11,6 +12,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string_view>
+#include <utility>
 
 namespace {
 
@@ -30,11 +32,32 @@ bool allCommandCapacityAvailable()
     return capacity && capacity->charged();
 }
 
+arp::rhi::CommandEncoderDesc textureUploadRecording(std::string_view label, std::uint32_t uploads)
+{
+    arp::rhi::CommandEncoderDesc desc;
+    desc.label = label;
+    desc.maxStagingUploads = uploads;
+    desc.maxStagingUploadMetadataBytes =
+        arp::rhi::CommandEncoderDesc::stagingUploadMetadataBytesRequired(uploads);
+    return desc;
+}
+
 struct RecordingFixture {
     explicit RecordingFixture(std::uint64_t stagingBytes = kUploadBytes)
         : registry(arp::core::makeShared<arp::rhi_metal::MetalRhiResourceRegistry>()),
-          staging({"RecordingAbandonStaging", stagingBytes, 1u, 256u, true})
+          staging({"RecordingAbandonStaging", stagingBytes, 1u, 256u, true, {2u, 64u * 1024u}})
     {
+        capability = arp::rhi::semantics::nativeBackendCapabilityContract(arp::rhi::Backend::Metal);
+        arp::rhi_metal::MetalRhiDeviceDesc desc;
+        desc.label = "RecordingAbandonDevice";
+        desc.capabilityContract = capability;
+        desc.capabilityContract.queriedFromNativeDevice = true;
+        desc.capabilityContract.queriedExtendedFeatures = true;
+        desc.uploadStagingPageSizeBytes = stagingBytes;
+        desc.uploadStagingMaxPageCount = 1u;
+        desc.uploadStagingMetadata = {2u, 64u * 1024u};
+        desc.memoryBudgetBytes = 1024u * 1024u;
+        device = arp::rhi_metal::createMetalRhiDevice(desc).takeValue();
         arp::rhi::TextureDesc textureDesc;
         textureDesc.label = "RecordingAbandonTexture";
         textureDesc.extent = {kTextureWidth, kTextureHeight, 1u};
@@ -46,8 +69,6 @@ struct RecordingFixture {
             {1u}, textureDesc, {}, std::shared_ptr<void>{}, registry);
         if (texture)
             registry->registerTexture(*texture);
-
-        capability = arp::rhi::semantics::nativeBackendCapabilityContract(arp::rhi::Backend::Metal);
     }
 
     arp::rhi::UploadTextureDesc upload(std::string_view label) const
@@ -68,6 +89,7 @@ struct RecordingFixture {
         return desc;
     }
 
+    arp::core::UniquePtr<arp::rhi::GpuDevice> device;
     std::shared_ptr<arp::rhi_metal::MetalRhiResourceRegistry> registry;
     arp::rhi_metal::MetalRhiStagingUploadPool staging;
     arp::rhi::semantics::NativeBackendCapabilityContract capability;
@@ -75,6 +97,57 @@ struct RecordingFixture {
     std::array<std::uint8_t, kUploadBytes> pixels{};
     arp::rhi::TextureSubresourceRange range{0u, 1u, 0u, 1u, arp::rhi::TextureAspect::Color};
 };
+
+bool verifyJournalAdmission()
+{
+    using namespace arp;
+    RecordingFixture fixture(kUploadBytes * 2u);
+    const auto create = [&](const rhi::CommandEncoderDesc& desc) {
+        auto result = rhi_metal::createMetalRhiCommandEncoder(
+            desc, fixture.capability, &fixture.staging, fixture.registry);
+        if (result)
+            rhi::DeviceRuntime::bindRecording(*result.value(), *fixture.device);
+        return result;
+    };
+    auto insufficient = textureUploadRecording("JournalBytesOneLess", 1u);
+    --insufficient.maxStagingUploadMetadataBytes;
+    const auto refused = create(insufficient);
+    if (refused || refused.status().diagnosticIdView() != "RHI-STAGING-JOURNAL-CPU-CAPACITY"
+        || !allCommandCapacityAvailable() || fixture.staging.stats().allocatedPageCount)
+        return false;
+    for (const auto count : {0u, 1u}) {
+        {
+            auto creation = create(textureUploadRecording("JournalEntryCapacity", count));
+            if (!creation)
+                return false;
+            auto encoder = std::move(creation).takeValue();
+            if (!encoder
+                    ->transition(*fixture.texture,
+                        fixture.range,
+                        rhi::ResourceState::Undefined,
+                        rhi::ResourceState::CopyDst)
+                    .ok())
+                return false;
+            auto transfer = encoder->beginTransferPass({}).takeValue();
+            if (count && !transfer->uploadTexture(fixture.upload("AdmittedJournalEntry")).ok())
+                return false;
+            const auto upload = fixture.upload("ExhaustedJournalEntry");
+            const auto before = fixture.staging.stats();
+            const auto allocations = core::defaultCpuAllocator().stats().allocationCount;
+            const auto denied = transfer->uploadTexture(upload);
+            if (denied.ok()
+                || denied.status().diagnosticIdView() != "RHI-STAGING-JOURNAL-ENTRY-CAPACITY"
+                || fixture.staging.stats().liveSliceCount != count
+                || fixture.staging.stats().failedAllocationCount != before.failedAllocationCount
+                || core::defaultCpuAllocator().stats().allocationCount != allocations)
+                return false;
+        }
+        if (fixture.staging.stats().liveSliceCount || !allCommandCapacityAvailable()
+            || fixture.texture->state() != rhi::ResourceState::Undefined)
+            return false;
+    }
+    return true;
+}
 
 bool prepareExhaustedPartialRecording(RecordingFixture& fixture)
 {
@@ -85,29 +158,34 @@ bool prepareExhaustedPartialRecording(RecordingFixture& fixture)
     bool ended = false;
     std::pmr::string secondDiagnostic;
     {
-        auto encoder = arp::rhi_metal::createMetalRhiCommandEncoder(
-            {"RecordingAbandonPartial"}, fixture.capability, &fixture.staging, fixture.registry);
-        if (!encoder)
+        auto encoderCreation0 = arp::rhi_metal::createMetalRhiCommandEncoder(
+            textureUploadRecording("RecordingAbandonPartial", 2u),
+            fixture.capability,
+            &fixture.staging,
+            fixture.registry);
+        if (!encoderCreation0)
             return false;
+        auto encoder = std::move(encoderCreation0).takeValue();
+        arp::rhi::DeviceRuntime::bindRecording(*encoder, *fixture.device);
         transitioned = encoder
                            ->transition(*fixture.texture,
                                fixture.range,
                                arp::rhi::ResourceState::Undefined,
                                arp::rhi::ResourceState::CopyDst)
-                           .success;
+                           .ok();
         if (!transitioned)
             return false;
         auto transfer = encoder->beginTransferPass({"RecordingAbandonPartial"});
-        began = transfer != nullptr;
+        began = bool(transfer);
         if (!transfer)
             return false;
-        firstSucceeded = transfer->uploadTexture(fixture.upload("PartialFirst")).success;
-        const auto second = transfer->uploadTexture(fixture.upload("PartialSecond"));
-        secondDiagnostic = second.diagnostics;
-        secondFailedWithBudget = !second.success
-            && second.diagnostics.find("ARP-RHI-STAGING-PAGE-COUNT-EXCEEDED")
+        firstSucceeded = transfer.value()->uploadTexture(fixture.upload("PartialFirst")).ok();
+        const auto second = transfer.value()->uploadTexture(fixture.upload("PartialSecond"));
+        secondDiagnostic = second.status().diagnosticIdView();
+        secondFailedWithBudget = !second.ok()
+            && second.status().diagnosticIdView().find("ARP-RHI-STAGING-PAGE-COUNT-EXCEEDED")
                 != std::pmr::string::npos;
-        ended = transfer->end().success;
+        ended = transfer.value()->end().ok();
         // Deliberately do not call finish(). Destruction must abandon the
         // partially recorded native command and roll back recorded state.
     }
@@ -142,8 +220,7 @@ bool prepareExhaustedPartialRecording(RecordingFixture& fixture)
 bool repeatExhaustedRecordingAbandon(RecordingFixture& fixture)
 {
     if (fixture.staging.stats().liveSliceCount == 0u) {
-        const auto primed =
-            fixture.staging.allocate({"ExhaustedRetryPrime", kUploadBytes, 256u, kFrameSerial});
+        const auto primed = fixture.staging.allocate({"ExhaustedRetryPrime", kUploadBytes, 256u});
         if (!primed.success)
             return false;
     }
@@ -158,24 +235,30 @@ bool repeatExhaustedRecordingAbandon(RecordingFixture& fixture)
         }
         bool iterationValid = false;
         {
-            auto encoder =
-                arp::rhi_metal::createMetalRhiCommandEncoder({"RecordingAbandonExhausted"},
-                    fixture.capability,
-                    &fixture.staging,
-                    fixture.registry);
-            if (encoder) {
+            auto encoderCreation1 = arp::rhi_metal::createMetalRhiCommandEncoder(
+                textureUploadRecording("RecordingAbandonExhausted", 1u),
+                fixture.capability,
+                &fixture.staging,
+                fixture.registry);
+            if (encoderCreation1) {
+                auto encoder = std::move(encoderCreation1).takeValue();
+                arp::rhi::DeviceRuntime::bindRecording(*encoder, *fixture.device);
                 const auto transitioned = encoder->transition(*fixture.texture,
                     fixture.range,
                     arp::rhi::ResourceState::Undefined,
                     arp::rhi::ResourceState::CopyDst);
-                auto transfer = transitioned.success
+                auto transfer = transitioned.ok()
                     ? encoder->beginTransferPass({"RecordingAbandonExhausted"})
-                    : nullptr;
+                    : arp::rhi::Result<arp::core::UniquePtr<arp::rhi::TransferPassEncoder>>::
+                          failure(
+                              arp::rhi::Status::failure(transitioned.status().diagnosticIdView()));
                 if (transfer) {
-                    const auto upload = transfer->uploadTexture(fixture.upload("ExhaustedRetry"));
-                    const auto ended = transfer->end();
-                    iterationValid = !upload.success && ended.success
-                        && upload.diagnostics.find("ARP-RHI-STAGING-PAGE-COUNT-EXCEEDED")
+                    const auto upload =
+                        transfer.value()->uploadTexture(fixture.upload("ExhaustedRetry"));
+                    const auto ended = transfer.value()->end();
+                    iterationValid = !upload.ok() && ended.ok()
+                        && upload.status().diagnosticIdView().find(
+                               "ARP-RHI-STAGING-PAGE-COUNT-EXCEEDED")
                             != std::pmr::string::npos;
                 }
                 // Deliberately abandon without finish(), as the WOCC upload
@@ -216,13 +299,15 @@ bool repeatOpenPassAbandon(RecordingFixture& fixture)
     std::uint64_t completedAttempts = 0u;
     for (std::uint64_t attempt = 0u; attempt < kAbandonAttempts; ++attempt) {
         {
-            auto encoder =
+            auto encoderCreation2 =
                 arp::rhi_metal::createMetalRhiCommandEncoder({"RecordingAbandonOpenPass"},
                     fixture.capability,
                     &fixture.staging,
                     fixture.registry);
-            if (!encoder)
+            if (!encoderCreation2)
                 return false;
+            auto encoder = std::move(encoderCreation2).takeValue();
+            arp::rhi::DeviceRuntime::bindRecording(*encoder, *fixture.device);
             auto transfer = encoder->beginTransferPass({"RecordingAbandonOpenPass"});
             if (!transfer)
                 return false;
@@ -257,28 +342,34 @@ bool verifyRecoveryAfterRetirement(RecordingFixture& fixture)
     desc.capabilityContract.queriedExtendedFeatures = true;
     desc.uploadStagingPageSizeBytes = kUploadBytes;
     desc.uploadStagingMaxPageCount = 1u;
+    desc.uploadStagingMetadata = {2u, 64u * 1024u};
     desc.memoryBudgetBytes = 1024u * 1024u;
-    auto device = arp::rhi_metal::createMetalRhiDevice(desc);
-    if (!device)
+    auto deviceCreation = arp::rhi_metal::createMetalRhiDevice(desc);
+    if (!deviceCreation)
         return false;
-    auto texture = device->createTexture({
-        "RecordingAbandonRecoveryTexture",
-        {kTextureWidth, kTextureHeight, 1u},
-        arp::rhi::TextureFormat::Rgba8Unorm,
-        arp::rhi::TextureUsage::CopyDst | arp::rhi::TextureUsage::Sampled,
-        arp::rhi::MemoryUsage::GpuOnly,
-        arp::rhi::ResourceState::Undefined,
-    });
+    auto device = std::move(deviceCreation).takeValue();
+    auto texture = device
+                       ->createTexture({
+                           "RecordingAbandonRecoveryTexture",
+                           {kTextureWidth, kTextureHeight, 1u},
+                           arp::rhi::TextureFormat::Rgba8Unorm,
+                           arp::rhi::TextureUsage::CopyDst | arp::rhi::TextureUsage::Sampled,
+                           arp::rhi::MemoryUsage::GpuOnly,
+                           arp::rhi::ResourceState::Undefined,
+                       })
+                       .takeValue();
     if (!texture)
         return false;
-    auto encoder = device->createCommandEncoder({"RecordingAbandonRecovery"});
+    auto encoder =
+        device->createCommandEncoder(textureUploadRecording("RecordingAbandonRecovery", 1u))
+            .takeValue();
     if (!encoder
         || !encoder
             ->transition(*texture,
                 fixture.range,
                 arp::rhi::ResourceState::Undefined,
                 arp::rhi::ResourceState::CopyDst)
-            .success) {
+            .ok()) {
         return false;
     }
     auto transfer = encoder->beginTransferPass({"RecordingAbandonRecovery"});
@@ -288,28 +379,28 @@ bool verifyRecoveryAfterRetirement(RecordingFixture& fixture)
     upload.destinationTexture = texture->id();
     upload.frameSerial = 2u;
     upload.resourceGeneration = 2u;
-    const auto uploaded = transfer->uploadTexture(upload);
-    const auto ended = transfer->end();
-    if (!uploaded.success || !ended.success
+    const auto uploaded = transfer.value()->uploadTexture(upload);
+    const auto ended = transfer.value()->end();
+    if (!uploaded.ok() || !ended.ok()
         || !encoder
             ->transition(*texture,
                 fixture.range,
                 arp::rhi::ResourceState::CopyDst,
                 arp::rhi::ResourceState::ShaderRead)
-            .success) {
+            .ok()) {
         return false;
     }
     auto commands = encoder->finish();
     if (!commands)
         return false;
-    const auto submitted = device->queue().submit(*commands);
+    const auto submitted = device->queue().submit(*commands.value());
     if (!submitted.success)
         return false;
     device->waitIdle();
     const bool capacityReturned = allCommandCapacityAvailable();
     std::fprintf(stderr,
         "recording-abandon recovery uploaded=%d submitted=%d capacity=%d retired=%u\n",
-        uploaded.success,
+        uploaded.ok(),
         submitted.success,
         capacityReturned,
         retiredStats.retiredSliceCount);
@@ -327,18 +418,22 @@ bool verifyAcceptedCompletionRetiresStaging()
     desc.capabilityContract.queriedExtendedFeatures = true;
     desc.uploadStagingPageSizeBytes = kUploadBytes;
     desc.uploadStagingMaxPageCount = 1u;
+    desc.uploadStagingMetadata = {2u, 64u * 1024u};
     desc.memoryBudgetBytes = 1024u * 1024u;
-    auto device = arp::rhi_metal::createMetalRhiDevice(desc);
-    if (!device)
+    auto deviceCreation = arp::rhi_metal::createMetalRhiDevice(desc);
+    if (!deviceCreation)
         return false;
-    auto texture = device->createTexture({
-        "AcceptedCompletionTexture",
-        {kTextureWidth, kTextureHeight, 1u},
-        arp::rhi::TextureFormat::Rgba8Unorm,
-        arp::rhi::TextureUsage::CopyDst | arp::rhi::TextureUsage::Sampled,
-        arp::rhi::MemoryUsage::GpuOnly,
-        arp::rhi::ResourceState::Undefined,
-    });
+    auto device = std::move(deviceCreation).takeValue();
+    auto texture = device
+                       ->createTexture({
+                           "AcceptedCompletionTexture",
+                           {kTextureWidth, kTextureHeight, 1u},
+                           arp::rhi::TextureFormat::Rgba8Unorm,
+                           arp::rhi::TextureUsage::CopyDst | arp::rhi::TextureUsage::Sampled,
+                           arp::rhi::MemoryUsage::GpuOnly,
+                           arp::rhi::ResourceState::Undefined,
+                       })
+                       .takeValue();
     if (!texture)
         return false;
 
@@ -346,10 +441,12 @@ bool verifyAcceptedCompletionRetiresStaging()
     const arp::rhi::TextureSubresourceRange range{0u, 1u, 0u, 1u, arp::rhi::TextureAspect::Color};
     const auto submitUpload =
         [&](arp::rhi::ResourceState before, std::uint64_t generation, arp::rhi::GpuFence* fence) {
-            auto encoder = device->createCommandEncoder({"AcceptedCompletionUpload"});
+            auto encoder =
+                device->createCommandEncoder(textureUploadRecording("AcceptedCompletionUpload", 1u))
+                    .takeValue();
             if (!encoder
                 || !encoder->transition(*texture, range, before, arp::rhi::ResourceState::CopyDst)
-                    .success) {
+                    .ok()) {
                 return false;
             }
             auto transfer = encoder->beginTransferPass({"AcceptedCompletionUpload"});
@@ -367,22 +464,22 @@ bool verifyAcceptedCompletionRetiresStaging()
             upload.pixelDataSize = static_cast<std::uint32_t>(pixels.size());
             upload.backendOwnedStaging = true;
             upload.resourceGeneration = generation;
-            const auto uploaded = transfer->uploadTexture(upload);
-            const auto ended = transfer->end();
-            if (!uploaded.success || !ended.success
+            const auto uploaded = transfer.value()->uploadTexture(upload);
+            const auto ended = transfer.value()->end();
+            if (!uploaded.ok() || !ended.ok()
                 || !encoder
                     ->transition(*texture,
                         range,
                         arp::rhi::ResourceState::CopyDst,
                         arp::rhi::ResourceState::ShaderRead)
-                    .success) {
+                    .ok()) {
                 return false;
             }
             auto commands = encoder->finish();
-            return commands && device->queue().submit(*commands, fence).success;
+            return commands && device->queue().submit(*commands.value(), fence).success;
         };
 
-    auto firstFence = device->createFence();
+    auto firstFence = device->createFence().takeValue();
     if (!firstFence || firstFence->isSignaled())
         return false;
     bool hostSignalRejected = false;
@@ -416,6 +513,158 @@ bool verifyAcceptedCompletionRetiresStaging()
         && readinessAfterFirst.available() && readinessAfterFirst.advancedSince(readinessBefore);
 }
 
+bool verifyRetiredPassEnds()
+{
+    using namespace arp;
+    using namespace rhi_metal;
+    RecordingFixture fixture;
+    if (!fixture.device)
+        return false;
+    const rhi::TextureDesc colorDesc{"RetiredPassColor",
+        {kTextureWidth, kTextureHeight, 1u},
+        rhi::TextureFormat::Rgba8Unorm,
+        rhi::TextureUsage::RenderAttachment,
+        rhi::MemoryUsage::GpuOnly,
+        rhi::ResourceState::ColorAttachment};
+    auto color = createMetalRhiTexture(
+        rhi::allocateGpuResourceId(), colorDesc, {}, std::shared_ptr<void>{}, fixture.registry);
+    if (!color)
+        return false;
+    fixture.registry->registerTexture(*color);
+    const auto make = [&] {
+        auto result = createMetalRhiCommandEncoder(
+            {"RetiredPassEnd"}, fixture.capability, &fixture.staging, fixture.registry);
+        if (result)
+            rhi::DeviceRuntime::bindRecording(*result.value(), *fixture.device);
+        return result;
+    };
+    auto renderEncoder = make();
+    auto computeEncoder = make();
+    auto transferEncoder = make();
+    if (!renderEncoder || !computeEncoder || !transferEncoder)
+        return false;
+    rhi::RenderPassDesc renderDesc;
+    rhi::RenderPassColorAttachmentDesc attachment;
+    attachment.target = color->id();
+    attachment.format = colorDesc.format;
+    attachment.loadOp = rhi::LoadOp::Clear;
+    renderDesc.colorAttachments.push_back(attachment);
+    auto render = renderEncoder.value()->beginRenderPass(renderDesc);
+    auto compute = computeEncoder.value()->beginComputePass({"RetiredCompute"});
+    auto transfer = transferEncoder.value()->beginTransferPass({"RetiredTransfer"});
+    if (!render || !compute || !transfer)
+        return false;
+    const auto renderNative = metalRhiNativePayloadFor(*renderEncoder.value());
+    const auto computeNative = metalRhiNativePayloadFor(*computeEncoder.value());
+    const auto transferNative = metalRhiNativePayloadFor(*transferEncoder.value());
+    if (!renderNative || !computeNative || !transferNative
+        || !renderNative->stats()->nativeRenderEncoderCreated
+        || !computeNative->stats()->nativeComputeEncoderCreated
+        || !transferNative->stats()->nativeBlitEncoderCreated)
+        return false;
+    const auto renderCount = renderEncoder.value()->recordedCommandCount();
+    const auto computeCount = computeEncoder.value()->recordedCommandCount();
+    const auto transferCount = transferEncoder.value()->recordedCommandCount();
+    fixture.device->retireOriginalDeviceLifetime();
+    const auto allocations = core::defaultCpuAllocator().stats().allocationCount;
+    for (unsigned i = 0u; i < 1000u; ++i)
+        if (render.value()->end().status().diagnosticIdView() != "RHI-DEVICE-RETIRED"
+            || compute.value()->end().status().diagnosticIdView() != "RHI-DEVICE-RETIRED"
+            || transfer.value()->end().status().diagnosticIdView() != "RHI-DEVICE-RETIRED")
+            return false;
+    const bool refused =
+        renderEncoder.value()->finish().status().diagnosticIdView() == "RHI-DEVICE-RETIRED"
+        && computeEncoder.value()->finish().status().diagnosticIdView() == "RHI-DEVICE-RETIRED"
+        && transferEncoder.value()->finish().status().diagnosticIdView() == "RHI-DEVICE-RETIRED";
+    return refused && renderEncoder.value()->recordedCommandCount() == renderCount
+        && computeEncoder.value()->recordedCommandCount() == computeCount
+        && transferEncoder.value()->recordedCommandCount() == transferCount
+        && !renderNative->stats()->nativeCommandBufferFinished
+        && !computeNative->stats()->nativeCommandBufferFinished
+        && !transferNative->stats()->nativeCommandBufferFinished
+        && core::defaultCpuAllocator().stats().allocationCount == allocations;
+}
+
+bool verifyOrdinaryOwnerCapacity()
+{
+    using namespace arp;
+    using namespace rhi_metal;
+    for (const auto capacity : {0u, 1u, 2u}) {
+        RecordingFixture fixture;
+        if (!fixture.texture)
+            return false;
+        core::pmr::String diagnostic;
+        diagnostic.reserve(256u);
+        auto command = createMetalRhiNativeCommandPayload(
+            "OrdinaryOwnerCapacity", fixture.registry, &diagnostic, 0u, 0u, 0u, {}, capacity);
+        if (!command || !command->stats()->nativeRuntimeBacked)
+            return false;
+        const auto slice = fixture.staging.allocate({"BoundedOwnerUpload", kUploadBytes, 256u});
+        if (!slice.success || !slice.mappedData)
+            return false;
+        std::memcpy(slice.mappedData, fixture.pixels.data(), kUploadBytes);
+        auto journal = core::makeUnique<rhi::RecordedStagingUploadJournal>();
+        if (journal->prepareBounded(
+                1u, rhi::RecordedStagingUploadJournal::metadataBytesRequired(1u)))
+            throw std::runtime_error("journal metadata preparation failed");
+        if (!fixture.staging.enlist(
+                *journal, {slice.pageIndex, slice.offsetBytes, slice.sizeBytes, slice.frameSerial}))
+            return false;
+        const auto upload = fixture.upload("BoundedOwnerUpload");
+        std::weak_ptr<MetalRhiNativeTexturePayload> texture =
+            metalRhiNativePayloadFor(*fixture.texture);
+        if (!prepareMetalRhiNativeStagingBufferForGpu(
+                slice.payload, slice.offsetBytes, kUploadBytes, diagnostic)
+            || !command->recordBlitPassBegin(diagnostic))
+            return false;
+        const auto copied = command->recordUploadStagingTextureCopy(
+            slice.payload, slice.offsetBytes, upload, diagnostic);
+        if (capacity < 2u) {
+            if (copied || diagnostic != "RHI-RECORDING-RESOURCE-OWNER-CAPACITY"
+                || command->stats()->nativeBlitCopyEncoded)
+                return false;
+            // A failed texture+staging batch must not retain its first owner.
+            fixture.texture.reset();
+            if (!texture.expired())
+                return false;
+            command.reset();
+            journal.reset();
+            if (fixture.staging.stats().liveSliceCount != 0u)
+                return false;
+            continue;
+        }
+        if (!copied || !command->stats()->nativeBlitCopyEncoded)
+            return false;
+        auto exhausted = core::makeShared<core::CpuMemoryQuota>(1u);
+        const auto before = core::defaultCpuAllocator().stats().allocationCount;
+        {
+            core::CpuMemoryQuotaScope scope(exhausted);
+            if (!command->recordUploadStagingTextureCopy(
+                    slice.payload, slice.offsetBytes, upload, diagnostic))
+                return false;
+        }
+        if (core::defaultCpuAllocator().stats().allocationCount != before
+            || !command->recordBlitPassEnd(diagnostic) || !command->finish(diagnostic))
+            return false;
+        command->adoptStagingUploads(std::move(journal));
+        command->markStagingUpload(fixture.staging.completedSubmissionEpoch());
+        // Release the wrapper before submit: recorded owners, not registry
+        // entries or an upper-layer lifetime, must carry the native texture.
+        fixture.texture.reset();
+        if (texture.expired())
+            return false;
+        MetalRhiNativeQueueStats queue;
+        auto completion = command->preparedCompletionState();
+        if (!command->submit(queue, completion, {}, 0u, {}, 0u, diagnostic))
+            return false;
+        command.reset();
+        if (!completion->wait() || !texture.expired()
+            || fixture.staging.stats().liveSliceCount != 0u)
+            return false;
+    }
+    return true;
+}
+
 bool verifyReverseSubmissionRetiresExactStaging()
 {
     using namespace arp;
@@ -428,11 +677,14 @@ bool verifyReverseSubmissionRetiresExactStaging()
         auto command = createMetalRhiNativeCommandPayload(label, fixture.registry, &diagnostic);
         if (!command)
             return command;
-        const auto slice = fixture.staging.allocate({label, kUploadBytes, 256u, 1u});
+        const auto slice = fixture.staging.allocate({label, kUploadBytes, 256u});
         if (!slice.success || !slice.mappedData)
             return std::shared_ptr<MetalRhiNativeCommandPayload>{};
         std::memcpy(slice.mappedData, fixture.pixels.data(), kUploadBytes);
         auto journal = core::makeUnique<rhi::RecordedStagingUploadJournal>();
+        if (journal->prepareBounded(
+                1u, rhi::RecordedStagingUploadJournal::metadataBytesRequired(1u)))
+            throw std::runtime_error("journal metadata preparation failed");
         if (!fixture.staging.enlist(
                 *journal, {slice.pageIndex, slice.offsetBytes, slice.sizeBytes, slice.frameSerial}))
             return std::shared_ptr<MetalRhiNativeCommandPayload>{};
@@ -455,9 +707,10 @@ bool verifyReverseSubmissionRetiresExactStaging()
     auto completed = second->preparedCompletionState();
     if (!second->submit(queue, completed, {}, 0u, {}, 0u, diagnostic))
         return false;
-    completed->wait();
+    if (!completed->wait())
+        return false;
     const auto afterSecond = fixture.staging.stats();
-    const auto tail = fixture.staging.allocate({"ExactTail", kUploadBytes, 256u, 1u});
+    const auto tail = fixture.staging.allocate({"ExactTail", kUploadBytes, 256u});
     const bool exact = afterSecond.liveSliceCount == 1u && afterSecond.retiredSliceCount == 1u
         && tail.success && tail.offsetBytes == kUploadBytes;
     if (tail.success)
@@ -465,7 +718,8 @@ bool verifyReverseSubmissionRetiresExactStaging()
     completed = first->preparedCompletionState();
     if (!first->submit(queue, completed, {}, 0u, {}, 0u, diagnostic))
         return false;
-    completed->wait();
+    if (!completed->wait())
+        return false;
     const auto afterFirst = fixture.staging.stats();
     std::fprintf(stderr,
         "metal-staging reverse-submission retained=%u retired=%u finalLive=%u exact=%d\n",
@@ -482,16 +736,19 @@ int main()
 {
     @autoreleasepool {
         RecordingFixture fixture;
-        if (!fixture.texture || !allCommandCapacityAvailable())
+        if (!fixture.device || !fixture.texture || !allCommandCapacityAvailable())
             return 1;
-        const bool partial = prepareExhaustedPartialRecording(fixture);
+        const bool owners = verifyJournalAdmission() && verifyOrdinaryOwnerCapacity();
+        const bool partial = owners && prepareExhaustedPartialRecording(fixture);
         const bool repeated = repeatExhaustedRecordingAbandon(fixture);
         const bool openPass = repeated && repeatOpenPassAbandon(fixture);
         const bool recovered = openPass && verifyRecoveryAfterRetirement(fixture);
         const bool completionRetired = recovered && verifyAcceptedCompletionRetiresStaging();
         const bool reverseRetired =
             completionRetired && verifyReverseSubmissionRetiresExactStaging();
+        const bool retiredPassEnds = reverseRetired && verifyRetiredPassEnds();
         return partial && repeated && openPass && recovered && completionRetired && reverseRetired
+                && retiredPassEnds
             ? 0
             : 1;
     }

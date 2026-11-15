@@ -1,0 +1,10 @@
+add_executable(arp_rhi_index_range_copy_tests tests/contract/rhi_index_range_copy_tests.cpp)
+target_link_libraries(arp_rhi_index_range_copy_tests PRIVATE arp_rhi arp_rhi_null arp_test_null_hidden_frame)
+target_include_directories(arp_rhi_index_range_copy_tests PRIVATE .)
+target_compile_options(arp_rhi_index_range_copy_tests PRIVATE -UNDEBUG)
+arp_add_mingw_static_runtime(arp_rhi_index_range_copy_tests)
+add_test(NAME arp_rhi_index_range_copy_contract COMMAND arp_rhi_index_range_copy_tests)
+add_test(NAME arp_rhi_index_range_copy_null_smoke COMMAND arp_rhi_index_range_copy_tests --null-hidden-frame)
+set_tests_properties(arp_rhi_index_range_copy_contract arp_rhi_index_range_copy_null_smoke
+    PROPERTIES TIMEOUT 30 LABELS "rhi;render-world;ownership;transfer")
+set_tests_properties(arp_rhi_index_range_copy_null_smoke PROPERTIES WORKING_DIRECTORY "${CMAKE_BINARY_DIR}")

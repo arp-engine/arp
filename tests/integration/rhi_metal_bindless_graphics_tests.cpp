@@ -16,8 +16,8 @@
 #include "rhi/backends/metal/metal_device.h"
 #include "rhi/backends/metal/metal_native_runtime.h"
 #include "rhi/backends/null/null_backend.h"
-#include "rhi/frontend/bindless_snapshot_metadata.h"
-#include "rhi/frontend/command_indirect_commands.h"
+#include "rhi/frontend/bindless/bindless_snapshot_metadata.h"
+#include "rhi/frontend/model/command_indirect_commands.h"
 #include "rhi/gpu_extensions.h"
 
 #include <algorithm>
@@ -25,6 +25,7 @@
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <utility>
 
 namespace {
 using namespace arp;
@@ -52,7 +53,7 @@ public:
         desc.uploadStagingMaxPageCount = 1u;
         desc.memoryBudgetBytes = 1024u * 1024u;
         if (!device_)
-            device_ = core::shareUnique(createMetalRhiDevice(desc));
+            device_ = core::shareUnique(createMetalRhiDevice(desc).takeValue());
         assert(device_);
         const auto* extension =
             static_cast<BindlessCrossExtension*>(device_->queryInterface(kExtensionBindlessCross));
@@ -176,7 +177,8 @@ public:
         for (unsigned mode = 0u; mode < 2u; ++mode) {
             auto domain = BindlessOwnedFaultDomain::create(*device_, desc, diagnostic);
             assert(domain);
-            auto encoder = device_->createCommandEncoder({"GraphicsDomainCancel", 1u, 1u});
+            auto encoder =
+                device_->createCommandEncoder({"GraphicsDomainCancel", 1u, 1u}).takeValue();
             assert(encoder);
             auto native = metalRhiNativePayloadFor(*encoder);
             assert(native);
@@ -196,7 +198,7 @@ public:
                 auto commands = encoder->finish();
                 assert(commands);
                 encoder.reset();
-                commands.reset();
+                std::move(commands).takeValue().reset();
                 assert(readback->status() == BindlessFaultValidationStatus::Abandoned);
             } else
                 encoder.reset();
@@ -207,7 +209,7 @@ public:
         auto null = createNullDevice();
         auto foreignNull = BindlessOwnedFaultDomain::create(*null, desc, diagnostic);
         assert(foreignNull);
-        auto encoder = device_->createCommandEncoder({"GraphicsDomainForeign", 1u, 1u});
+        auto encoder = device_->createCommandEncoder({"GraphicsDomainForeign", 1u, 1u}).takeValue();
         assert(encoder);
         auto native = metalRhiNativePayloadFor(*encoder);
         assert(native);
@@ -224,7 +226,7 @@ public:
         otherDesc.uploadStagingPageSizeBytes = 4096u;
         otherDesc.uploadStagingMaxPageCount = 1u;
         otherDesc.memoryBudgetBytes = 1024u * 1024u;
-        auto other = createMetalRhiDevice(otherDesc);
+        auto other = createMetalRhiDevice(otherDesc).takeValue();
         assert(other);
         auto foreignMetal = BindlessOwnedFaultDomain::create(*other, desc, diagnostic);
         assert(foreignMetal);
@@ -389,32 +391,38 @@ public:
         const auto rowBytes = static_cast<std::uint32_t>(footprint.alignedValue),
                    pixelBytes = rowBytes * height;
         constexpr unsigned dataBytes = 2u * sizeof(std::uint32_t);
-        auto target = device_->createTexture({"GraphicsExecutionTarget",
-            {width, height, 1u},
-            TextureFormat::Rgba8Unorm,
-            TextureUsage::RenderAttachment | TextureUsage::CopySrc,
-            MemoryUsage::GpuOnly,
-            ResourceState::ColorAttachment});
-        auto readback = device_->createBuffer({"GraphicsExecutionReadback",
-            pixelBytes + dataBytes,
-            ResourceUsage::CopyDst,
-            MemoryUsage::GpuToCpu,
-            ResourceState::CopyDst});
+        auto target = device_
+                          ->createTexture({"GraphicsExecutionTarget",
+                              {width, height, 1u},
+                              TextureFormat::Rgba8Unorm,
+                              TextureUsage::RenderAttachment | TextureUsage::CopySrc,
+                              MemoryUsage::GpuOnly,
+                              ResourceState::ColorAttachment})
+                          .takeValue();
+        auto readback = device_
+                            ->createBuffer({"GraphicsExecutionReadback",
+                                pixelBytes + dataBytes,
+                                ResourceUsage::CopyDst,
+                                MemoryUsage::GpuToCpu,
+                                ResourceState::CopyDst})
+                            .takeValue();
         assert(target && readback);
-        auto encoder = device_->createCommandEncoder({"PrivateGraphicsExecution",
-            1u,
-            1u,
-            0u,
-            0u,
-            static_cast<std::uint32_t>(accesses_.size())});
+        auto encoder = device_
+                           ->createCommandEncoder({"PrivateGraphicsExecution",
+                               1u,
+                               1u,
+                               0u,
+                               0u,
+                               static_cast<std::uint32_t>(accesses_.size())})
+                           .takeValue();
         assert(encoder);
         auto native = metalRhiNativePayloadFor(*encoder);
         assert(native);
         BindlessAccessArray declarations(accesses_.data(), accesses_.size());
-        const auto beforeIntent = encoder->lastValidation().recordedCommandCount;
-        assert(encoder->prepareBindlessGraphicsPass({}, declarations).diagnostics
+        const auto beforeIntent = encoder->recordedCommandCount();
+        assert(encoder->prepareBindlessGraphicsPass({}, declarations).status().diagnosticIdView()
             == "RHI-BINDLESS-GRAPHICS-PASS-SCOPE-UNAVAILABLE");
-        assert(encoder->lastValidation().recordedCommandCount == beforeIntent);
+        assert(encoder->recordedCommandCount() == beforeIntent);
         assert(
             !native->prepareGraphicsPassScope(
                 std::shared_ptr<const BindlessPreparedGraphicsBinding>{}, declarations, diagnostic)
@@ -449,7 +457,8 @@ public:
             && diagnostic == "RHI-METAL-GRAPHICS-SCOPE-NOT-CONSUMED");
         assert(
             !native->finish(diagnostic) && diagnostic == "RHI-METAL-GRAPHICS-SCOPE-NOT-CONSUMED");
-        auto competing = device_->createCommandEncoder({"GraphicsCompetingFaultLease", 1u, 1u});
+        auto competing =
+            device_->createCommandEncoder({"GraphicsCompetingFaultLease", 1u, 1u}).takeValue();
         assert(competing);
         assert(!metalRhiNativePayloadFor(*competing)
                    ->recordBindlessFaultLatchClearBeforePass(
@@ -471,26 +480,32 @@ public:
         assert(!native->stats()->nativeRenderEncoderCreated);
         auto pass = encoder->beginRenderPass(render);
         assert(pass);
-        assert(!pass->queryInterface(kExtensionBindlessCross));
-        assert(pass->nextSubpass().diagnostics == "RHI-METAL-GRAPHICS-SCOPE-SUBPASS-UNSUPPORTED");
-        assert(pass->drawIndexedIndirect(*readback, 0u, 1u, sizeof(DrawIndexedIndirectCommand))
-                   .diagnostics
+        assert(!pass.value()->queryInterface(kExtensionBindlessCross));
+        assert(pass.value()->nextSubpass().status().diagnosticIdView()
+            == "RHI-METAL-GRAPHICS-SCOPE-SUBPASS-UNSUPPORTED");
+        assert(pass.value()
+                   ->drawIndexedIndirect(*readback, 0u, 1u, sizeof(DrawIndexedIndirectCommand))
+                   .status()
+                   .diagnosticIdView()
             == "RHI-METAL-GRAPHICS-SCOPE-INDIRECT-UNSUPPORTED");
-        assert(pass->drawIndexedIndirectCount(
+        assert(pass.value()
+                   ->drawIndexedIndirectCount(
                        *readback, 0u, *readback, 0u, 1u, sizeof(DrawIndexedIndirectCommand))
-                   .diagnostics
+                   .status()
+                   .diagnosticIdView()
             == "RHI-METAL-GRAPHICS-SCOPE-INDIRECT-UNSUPPORTED");
         auto nullDevice = createNullDevice();
         auto secondaryEncoder =
-            nullDevice->createSecondaryCommandEncoder({"RejectedGraphicsSecondary"});
-        auto bundleEncoder = nullDevice->createRenderBundleEncoder({"RejectedGraphicsBundle"});
+            nullDevice->createSecondaryCommandEncoder({"RejectedGraphicsSecondary"}).takeValue();
+        auto bundleEncoder =
+            nullDevice->createRenderBundleEncoder({"RejectedGraphicsBundle"}).takeValue();
         assert(secondaryEncoder && bundleEncoder);
         auto secondary = secondaryEncoder->finish();
         auto bundle = bundleEncoder->finish();
         assert(secondary && bundle);
-        assert(pass->executeSecondary(*secondary).diagnostics
+        assert(pass.value()->executeSecondary(*secondary.value()).status().diagnosticIdView()
             == "RHI-METAL-GRAPHICS-SCOPE-SECONDARY-UNSUPPORTED");
-        assert(pass->executeRenderBundle(*bundle).diagnostics
+        assert(pass.value()->executeRenderBundle(*bundle.value()).status().diagnosticIdView()
             == "RHI-METAL-GRAPHICS-SCOPE-SECONDARY-UNSUPPORTED");
         auto otherPipeline = fixture.create();
         assert(otherPipeline);
@@ -540,31 +555,48 @@ public:
             && diagnostic == "RHI-METAL-GRAPHICS-SCOPE-SECONDARY-UNSUPPORTED");
         assert(native->recordDraw(3u, 1u, 0u, 0u, diagnostic));
         assert(core::defaultCpuAllocator().stats().allocationCount == allocations);
-        check(pass->end());
-        assert(pass->draw(3u, 1u, 0u, 0u).diagnostics == "RHI-METAL-GRAPHICS-PASS-NOT-OPEN");
+        pass.value()->end().status().requireSuccess();
+        const auto afterRenderEnd = encoder->recordedCommandCount();
+        const auto duplicateEnd = pass.value()->end();
+        assert(!duplicateEnd
+            && duplicateEnd.status().diagnosticIdView() == "RHI-COMMAND-PASS-NOT-ACTIVE"
+            && encoder->recordedCommandCount() == afterRenderEnd);
+        assert(pass.value()->draw(3u, 1u, 0u, 0u).status().diagnosticIdView()
+            == "RHI-METAL-GRAPHICS-PASS-NOT-OPEN");
         assert(native->bindlessFaultReport(faultDomain_->generation()).status
             == BindlessFaultValidationStatus::Pending);
         TextureSubresourceRange range;
-        check(encoder->transition(
-            *target, range, ResourceState::ColorAttachment, ResourceState::CopySrc));
+        encoder->transition(*target, range, ResourceState::ColorAttachment, ResourceState::CopySrc)
+            .status()
+            .requireSuccess();
         for (auto* counter : counters_)
-            check(
-                encoder->transition(*counter, ResourceState::ShaderWrite, ResourceState::CopySrc));
+            encoder->transition(*counter, ResourceState::ShaderWrite, ResourceState::CopySrc)
+                .status()
+                .requireSuccess();
         auto copy = encoder->beginTransferPass({"GraphicsExecutionReadback"});
         assert(copy);
-        check(copy->copyTextureToBuffer(
-            {target->id(), readback->id(), range, 0u, rowBytes, height, target->desc().extent}));
+        const auto afterTransferBegin = encoder->recordedCommandCount();
+        assert(!pass.value()->end() && encoder->recordedCommandCount() == afterTransferBegin);
+        copy.value()
+            ->copyTextureToBuffer(
+                {target->id(), readback->id(), range, 0u, rowBytes, height, target->desc().extent})
+            .status()
+            .requireSuccess();
         for (unsigned i = 0u; i < counters_.size(); ++i)
-            check(copy->copyBufferToBuffer({counters_[i]->id(),
-                readback->id(),
-                0u,
-                pixelBytes + i * sizeof(std::uint32_t),
-                sizeof(std::uint32_t)}));
-        check(copy->end());
+            copy.value()
+                ->copyBufferToBuffer({counters_[i]->id(),
+                    readback->id(),
+                    0u,
+                    pixelBytes + i * sizeof(std::uint32_t),
+                    sizeof(std::uint32_t)})
+                .status()
+                .requireSuccess();
+        copy.value()->end().status().requireSuccess();
         if (!releaseOwners)
             for (auto* counter : counters_)
-                check(encoder->transition(
-                    *counter, ResourceState::CopySrc, ResourceState::ShaderWrite));
+                encoder->transition(*counter, ResourceState::CopySrc, ResourceState::ShaderWrite)
+                    .status()
+                    .requireSuccess();
         auto commands = encoder->finish();
         assert(commands);
         std::weak_ptr<const MetalRhiNativePreparedGraphicsBindings> observed = prepared;
@@ -578,16 +610,19 @@ public:
         std::weak_ptr<BindlessOwnedFaultDomain> observedDomain = faultDomain_;
         if (releaseOwners)
             faultDomain_.reset();
-        auto timeline = device_->createTimelineSemaphore(0u);
-        auto fence = device_->createFence();
+        auto timeline = device_->createTimelineSemaphore(0u).takeValue();
+        auto fence = device_->createFence().takeValue();
         assert(timeline && fence);
-        check(device_->queue().submit(*commands, timeline.get(), 1u, nullptr, 0u, fence.get()));
-        commands.reset();
+        device_->queue()
+            .submit(*commands.value(), timeline.get(), 1u, nullptr, 0u, fence.get())
+            .status()
+            .requireSuccess();
+        std::move(commands).takeValue().reset();
         encoder.reset();
         assert(!fence->isSignaled() && !observed.expired() && !observedDomain.expired());
         assert(native->bindlessFaultReport(generation).status
             == BindlessFaultValidationStatus::Pending);
-        timeline->signal(1u);
+        timeline->signal(1u).requireSuccess();
         fence->wait();
         assert(observed.expired()
             && (releaseOwners ? observedDomain.expired() : !observedDomain.expired()));
@@ -660,7 +695,7 @@ public:
                 mode == 2u       ? 0u
                     : mode == 3u ? count - 1u
                                  : count};
-            auto encoder = device_->createCommandEncoder(desc);
+            auto encoder = device_->createCommandEncoder(desc).takeValue();
             assert(encoder);
             auto native = metalRhiNativePayloadFor(*encoder);
             assert(native);
@@ -673,7 +708,8 @@ public:
                 && !native->stats()->nativeRenderEncoderCreated);
         }
         auto encoder =
-            device_->createCommandEncoder({"GraphicsScopeDeclarations", 1u, 1u, 0u, 0u, count});
+            device_->createCommandEncoder({"GraphicsScopeDeclarations", 1u, 1u, 0u, 0u, count})
+                .takeValue();
         assert(encoder);
         auto native = metalRhiNativePayloadFor(*encoder);
         assert(native);
@@ -719,12 +755,14 @@ public:
         assert(!native->stats()->nativeBlitEncoderCreated);
         encoder.reset();
 
-        auto target = device_->createTexture({"ScopeCancellationAttachment",
-            {2u, 2u, 1u},
-            TextureFormat::Rgba8Unorm,
-            TextureUsage::RenderAttachment,
-            MemoryUsage::GpuOnly,
-            ResourceState::ColorAttachment});
+        auto target = device_
+                          ->createTexture({"ScopeCancellationAttachment",
+                              {2u, 2u, 1u},
+                              TextureFormat::Rgba8Unorm,
+                              TextureUsage::RenderAttachment,
+                              MemoryUsage::GpuOnly,
+                              ResourceState::ColorAttachment})
+                          .takeValue();
         assert(target);
         RenderPassDesc render;
         RenderPassColorAttachmentDesc color;
@@ -735,7 +773,8 @@ public:
         render.colorAttachments.push_back(color);
         for (unsigned mode = 0u; mode < 3u; ++mode) {
             encoder =
-                device_->createCommandEncoder({"GraphicsScopeCancellation", 1u, 1u, 0u, 0u, count});
+                device_->createCommandEncoder({"GraphicsScopeCancellation", 1u, 1u, 0u, 0u, count})
+                    .takeValue();
             assert(encoder);
             native = metalRhiNativePayloadFor(*encoder);
             assert(native);
@@ -757,7 +796,7 @@ public:
                     == BindlessFaultValidationStatus::Pending);
                 auto commands = encoder->finish();
                 assert(commands);
-                commands.reset();
+                std::move(commands).takeValue().reset();
             }
             encoder.reset();
             assert(observed.expired()
@@ -790,25 +829,31 @@ public:
         assert(pitch.success && pitch.alignedValue <= UINT32_MAX);
         const auto rowBytes = static_cast<std::uint32_t>(pitch.alignedValue),
                    pixelBytes = rowBytes * height;
-        auto target = device_->createTexture({"ScopedAttachmentPreservation",
-            {width, height, 1u},
-            format,
-            TextureUsage::RenderAttachment | TextureUsage::CopySrc,
-            MemoryUsage::GpuOnly,
-            initial});
+        auto target = device_
+                          ->createTexture({"ScopedAttachmentPreservation",
+                              {width, height, 1u},
+                              format,
+                              TextureUsage::RenderAttachment | TextureUsage::CopySrc,
+                              MemoryUsage::GpuOnly,
+                              initial})
+                          .takeValue();
         assert(target);
-        auto output = device_->createBuffer({"ScopedAttachmentReadback",
-            pixelBytes + sizeof(std::uint32_t) * counters_.size(),
-            ResourceUsage::CopyDst,
-            MemoryUsage::GpuToCpu,
-            ResourceState::CopyDst});
+        auto output = device_
+                          ->createBuffer({"ScopedAttachmentReadback",
+                              pixelBytes + sizeof(std::uint32_t) * counters_.size(),
+                              ResourceUsage::CopyDst,
+                              MemoryUsage::GpuToCpu,
+                              ResourceState::CopyDst})
+                          .takeValue();
         assert(output);
-        auto encoder = device_->createCommandEncoder({"ScopedAttachmentPreservation",
-            1u,
-            1u,
-            0u,
-            0u,
-            static_cast<std::uint32_t>(accesses_.size())});
+        auto encoder = device_
+                           ->createCommandEncoder({"ScopedAttachmentPreservation",
+                               1u,
+                               1u,
+                               0u,
+                               0u,
+                               static_cast<std::uint32_t>(accesses_.size())})
+                           .takeValue();
         assert(encoder);
         auto native = metalRhiNativePayloadFor(*encoder);
         assert(native);
@@ -848,26 +893,38 @@ public:
             == BindlessFaultValidationStatus::Pending);
         TextureSubresourceRange range;
         range.aspect = depth ? TextureAspect::Depth : TextureAspect::Color;
-        check(encoder->transition(*target, range, initial, ResourceState::CopySrc));
+        encoder->transition(*target, range, initial, ResourceState::CopySrc)
+            .status()
+            .requireSuccess();
         for (auto* counter : counters_)
-            check(
-                encoder->transition(*counter, ResourceState::ShaderWrite, ResourceState::CopySrc));
+            encoder->transition(*counter, ResourceState::ShaderWrite, ResourceState::CopySrc)
+                .status()
+                .requireSuccess();
         auto copy = encoder->beginTransferPass({"ScopedAttachmentReadback"});
         assert(copy);
-        check(copy->copyTextureToBuffer(
-            {target->id(), output->id(), range, 0u, rowBytes, height, target->desc().extent}));
+        copy.value()
+            ->copyTextureToBuffer(
+                {target->id(), output->id(), range, 0u, rowBytes, height, target->desc().extent})
+            .status()
+            .requireSuccess();
         for (unsigned i = 0u; i < counters_.size(); ++i)
-            check(copy->copyBufferToBuffer({counters_[i]->id(),
-                output->id(),
-                0u,
-                pixelBytes + i * sizeof(std::uint32_t),
-                sizeof(std::uint32_t)}));
-        check(copy->end());
+            copy.value()
+                ->copyBufferToBuffer({counters_[i]->id(),
+                    output->id(),
+                    0u,
+                    pixelBytes + i * sizeof(std::uint32_t),
+                    sizeof(std::uint32_t)})
+                .status()
+                .requireSuccess();
+        copy.value()->end().status().requireSuccess();
         auto commands = encoder->finish();
         assert(commands);
-        auto fence = device_->createFence();
+        auto fence = device_->createFence().takeValue();
         assert(fence);
-        check(device_->queue().submit(*commands, nullptr, 0u, nullptr, 0u, fence.get()));
+        device_->queue()
+            .submit(*commands.value(), nullptr, 0u, nullptr, 0u, fence.get())
+            .status()
+            .requireSuccess();
         fence->wait();
         assert(faultDomain_->faultLatchPriorState() == ResourceState::CopySrc);
         const auto report = native->bindlessFaultReport(faultDomain_->generation());
@@ -919,23 +976,27 @@ public:
         auto clean = prepare(cleanPipeline, "cleanFragment"),
              fault = peer.prepare(faultPipeline, "faultFragment");
         const auto createTarget = [&] {
-            return device_->createTexture({"MultipleScopeAttachment",
-                {2u, 2u, 1u},
-                TextureFormat::Rgba8Unorm,
-                TextureUsage::RenderAttachment,
-                MemoryUsage::GpuOnly,
-                ResourceState::ColorAttachment});
+            return device_
+                ->createTexture({"MultipleScopeAttachment",
+                    {2u, 2u, 1u},
+                    TextureFormat::Rgba8Unorm,
+                    TextureUsage::RenderAttachment,
+                    MemoryUsage::GpuOnly,
+                    ResourceState::ColorAttachment})
+                .takeValue();
         };
         auto firstTarget = createTarget(), secondTarget = createTarget();
         assert(firstTarget && secondTarget);
         core::pmr::String diagnostic;
         diagnostic.reserve(256u);
-        auto encoder = device_->createCommandEncoder({"MultipleGraphicsScopes",
-            mode == 0u ? 1u : 2u,
-            mode == 1u ? 1u : 2u,
-            0u,
-            0u,
-            static_cast<std::uint32_t>(accesses_.size())});
+        auto encoder = device_
+                           ->createCommandEncoder({"MultipleGraphicsScopes",
+                               mode == 0u ? 1u : 2u,
+                               mode == 1u ? 1u : 2u,
+                               0u,
+                               0u,
+                               static_cast<std::uint32_t>(accesses_.size())})
+                           .takeValue();
         assert(encoder);
         auto native = metalRhiNativePayloadFor(*encoder);
         assert(native);
@@ -987,7 +1048,7 @@ public:
             }
             auto commands = encoder->finish();
             assert(commands);
-            commands.reset();
+            std::move(commands).takeValue().reset();
             encoder.reset();
             assert(native->bindlessFaultReport(faultDomain_->generation()).status
                 == BindlessFaultValidationStatus::Abandoned);
@@ -1025,17 +1086,20 @@ public:
             peer.faultDomain_.reset();
             firstTarget.reset();
             secondTarget.reset();
-            auto timeline = device_->createTimelineSemaphore(0u);
-            auto fence = device_->createFence();
+            auto timeline = device_->createTimelineSemaphore(0u).takeValue();
+            auto fence = device_->createFence().takeValue();
             assert(timeline && fence);
             const auto submitAllocations = core::defaultCpuAllocator().stats().allocationCount;
-            check(device_->queue().submit(*commands, timeline.get(), 1u, nullptr, 0u, fence.get()));
+            device_->queue()
+                .submit(*commands.value(), timeline.get(), 1u, nullptr, 0u, fence.get())
+                .status()
+                .requireSuccess();
             assert(core::defaultCpuAllocator().stats().allocationCount == submitAllocations + 1u);
-            commands.reset();
+            std::move(commands).takeValue().reset();
             encoder.reset();
             assert(!firstOwner.expired() && !secondOwner.expired() && !firstDomain.expired()
                 && !secondDomain.expired());
-            timeline->signal(1u);
+            timeline->signal(1u).requireSuccess();
             fence->wait();
             assert(firstOwner.expired() && secondOwner.expired() && firstDomain.expired()
                 && secondDomain.expired());
@@ -1109,9 +1173,10 @@ private:
         ResourceState state,
         const void* data)
     {
-        auto result = device_->createBuffer({label, bytes, usage, MemoryUsage::CpuToGpu, state});
+        auto result =
+            device_->createBuffer({label, bytes, usage, MemoryUsage::CpuToGpu, state}).takeValue();
         assert(result);
-        check(device_->writeBuffer(*result, data, bytes));
+        device_->writeBuffer(*result, data, bytes).requireSuccess();
         return result;
     }
 
@@ -1308,7 +1373,7 @@ int main(int argc, char** argv)
                 data.ordinaryDepth = ordinaryDepth;
                 data.retireDevice = terminal == 2u || terminal == 4u;
                 test::validateOriginalBindlessRootSource(package,
-                    createMetalRhiDevice(desc),
+                    createMetalRhiDevice(desc).takeValue(),
                     "cleanMain",
                     false,
                     test::MetalOriginalCompletedDepthFixture{depth,
@@ -1340,7 +1405,8 @@ int main(int argc, char** argv)
         argc == 3 && std::strcmp(argv[1], "--capture-original-sampled-graphics") == 0;
     if (sampled || captureSampled) {
         {
-            auto base = createMetalRhiDevice(test::MetalPublicGraphicsFixture::deviceDesc());
+            auto base =
+                createMetalRhiDevice(test::MetalPublicGraphicsFixture::deviceDesc()).takeValue();
             assert(base);
             auto* extension =
                 static_cast<BindlessCrossExtension*>(base->queryInterface(kExtensionBindlessCross));
@@ -1387,7 +1453,7 @@ int main(int argc, char** argv)
                             ? test::verifyMetalCompletedSampledGraphicsArray
                             : test::verifyMetalCompletedSampledGraphics2D;
                         test::validateOriginalBindlessRootSource(package,
-                            createMetalRhiDevice(desc),
+                            createMetalRhiDevice(desc).takeValue(),
                             "cleanMain",
                             false,
                             observer,
@@ -1433,7 +1499,8 @@ int main(int argc, char** argv)
                             if (composedGraphics)
                                 test::validateOriginalBindlessRootSource(package,
                                     createMetalRhiDevice(
-                                        test::MetalPublicGraphicsFixture::deviceDesc()),
+                                        test::MetalPublicGraphicsFixture::deviceDesc())
+                                        .takeValue(),
                                     "cleanMain",
                                     false,
                                     test::MetalOriginalBindlessGraphicsContentFixture{
@@ -1449,7 +1516,8 @@ int main(int argc, char** argv)
                             else
                                 test::validateOriginalBindlessRootSource(package,
                                     createMetalRhiDevice(
-                                        test::MetalPublicGraphicsFixture::deviceDesc()),
+                                        test::MetalPublicGraphicsFixture::deviceDesc())
+                                        .takeValue(),
                                     "cleanMain",
                                     false,
                                     test::MetalOriginalBindlessGraphicsContentFixture{
@@ -1478,7 +1546,8 @@ int main(int argc, char** argv)
         for (const auto faulted : {false, true}) {
             if (captureDomains)
                 test::validateOriginalBindlessRootSource(package,
-                    createMetalRhiDevice(test::MetalPublicGraphicsFixture::deviceDesc()),
+                    createMetalRhiDevice(test::MetalPublicGraphicsFixture::deviceDesc())
+                        .takeValue(),
                     "cleanMain",
                     false,
                     test::MetalOriginalBindlessGraphicsContentFixture{
@@ -1489,7 +1558,8 @@ int main(int argc, char** argv)
                     faulted ? "faultFragment" : "cleanFragment");
             else
                 test::validateOriginalBindlessRootSource(package,
-                    createMetalRhiDevice(test::MetalPublicGraphicsFixture::deviceDesc()),
+                    createMetalRhiDevice(test::MetalPublicGraphicsFixture::deviceDesc())
+                        .takeValue(),
                     "cleanMain",
                     false,
                     test::MetalOriginalBindlessGraphicsContentFixture{
@@ -1528,7 +1598,7 @@ int main(int argc, char** argv)
                     observer.geometry = data.initialized;
                     observer.verifyOutputs = test::verifyMetalInitializedGeometryGraphics;
                     test::validateOriginalBindlessRootSource(package,
-                        createMetalRhiDevice(desc),
+                        createMetalRhiDevice(desc).takeValue(),
                         "cleanMain",
                         false,
                         observer,
@@ -1551,7 +1621,7 @@ int main(int argc, char** argv)
     if (argc == 2 && std::strcmp(argv[1], "--original-graphics-content") == 0) {
         for (const auto entry : {"cleanFragment", "faultFragment"})
             test::validateOriginalBindlessRootSource(package,
-                createMetalRhiDevice(test::MetalPublicGraphicsFixture::deviceDesc()),
+                createMetalRhiDevice(test::MetalPublicGraphicsFixture::deviceDesc()).takeValue(),
                 "cleanMain",
                 false,
                 test::MetalOriginalBindlessGraphicsContentFixture{},
@@ -1563,7 +1633,7 @@ int main(int argc, char** argv)
     if (originalRoot) {
         for (const auto entry : {"cleanFragment", "faultFragment"})
             test::validateOriginalBindlessRootSource(package,
-                createMetalRhiDevice(test::MetalPublicGraphicsFixture::deviceDesc()),
+                createMetalRhiDevice(test::MetalPublicGraphicsFixture::deviceDesc()).takeValue(),
                 "cleanMain",
                 false,
                 test::MetalOriginalBindlessRootFixture{},

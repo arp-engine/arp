@@ -5,6 +5,7 @@ to the RDC and ARP_QUEEN_SOURCE_PHASE set explicitly to running or result.
 The offsets below are checked against the actual reflected palette members
 and vertex input descriptions before any captured bytes are interpreted.
 """
+import hashlib
 import json
 import math
 import os
@@ -105,6 +106,8 @@ def main():
             assert any(abs(p[3]) > 0 for p in positions)
             report['draws'].append(dict(event=action.eventId, vertices=count,
                 extent=[texture.width, texture.height], paletteJoints=joint_count,
+                paletteResource=str(descriptor.resource), paletteOffset=descriptor.byteOffset,
+                paletteSha256=hashlib.sha256(palette).hexdigest(),
                 usedJointRange=[min(used), max(used)], checkedFinitePostVs=len(positions),
                 vertexStride=stream.byteStride, paletteBytes=len(palette), depthOnly=depth_only))
         assert final is not None
@@ -115,6 +118,14 @@ def main():
         shadow = [d for d in report['draws'] if d['depthOnly']]
         assert {d['vertices'] for d in world} == expected
         assert {d['vertices'] for d in shadow} == expected
+        assert len(shadow) == (1 if phase == 'running' else 2)
+        assert len(world) == len(shadow) + 1  # One independent Idle preview.
+        palettes = lambda draws: {
+            (d['paletteResource'], d['paletteOffset']): d['paletteSha256'] for d in draws}
+        world_palettes, shadow_palettes = palettes(world), palettes(shadow)
+        assert len(world_palettes) == len(world)
+        assert len(shadow_palettes) == len(shadow)
+        assert all(world_palettes.get(key) == value for key, value in shadow_palettes.items())
         controller.SetFrameEvent(final[0], True)
         texture = textures[final[1]]
         pixels = rgba8_pixels(texture_bytes(controller, final[1]), texture.format.Name())

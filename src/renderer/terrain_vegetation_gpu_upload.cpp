@@ -1,5 +1,8 @@
 #include "renderer/terrain_vegetation_gpu_upload.h"
 
+#include "rhi/frontend/memory/memory_shutdown_drain.h"
+#include "rhi/gpu_diagnostics.h"
+
 #include <algorithm>
 #include <cstring>
 
@@ -47,6 +50,7 @@ TerrainVegetationGpuUpload::Decision TerrainVegetationGpuUpload::plan(
     case rhi::Backend::Metal:
     case rhi::Backend::WebGPU:
         break;
+    case rhi::Backend::WebGL:
     default:
         return decision;
     }
@@ -71,8 +75,8 @@ TerrainVegetationGpuUpload::Decision TerrainVegetationGpuUpload::plan(
 
 TerrainVegetationGpuUpload::~TerrainVegetationGpuUpload()
 {
-    if (outstanding() && (!completion_ || !completion_->isSignaled()))
-        rhi::RhiErrorHandler::get().fatal("VEGETATION-GPU-DESTROY-BEFORE-COMPLETION");
+    if (outstanding() && (!completion_ || !completion_->completed()))
+        rhi::fatalInvariant("VEGETATION-GPU-DESTROY-BEFORE-COMPLETION");
 }
 
 bool TerrainVegetationGpuUpload::outstanding() const noexcept
@@ -124,6 +128,10 @@ TerrainVegetationGpuUpload::Result TerrainVegetationGpuUpload::prepareWithQuota(
             copies += count;
         }
     }
+    // One source/destination pair per prototype, reused by all its copy chunks.
+    // Commands add one barrier per pair and a single transfer begin/end.
+    if (groups > UINT32_MAX / 2u || copies > UINT32_MAX - 2u - groups)
+        return {false, "VEGETATION-GPU-RECORDING-BUDGET-RANGE"};
     try {
         if (!quota)
             quota = core::makeShared<core::CpuMemoryQuota>(desc.maxCpuBytes);
@@ -146,14 +154,6 @@ TerrainVegetationGpuUpload::Result TerrainVegetationGpuUpload::prepareWithQuota(
             if (!candidate->instanceLease_->charged())
                 return {false, "VEGETATION-GPU-LIVE-INSTANCE-BUDGET"};
         }
-        // StandaloneCompletion/1 is independent of the broader NativeSync
-        // capability. The existing L2 factory grants an authentic fence or null.
-        core::UniquePtr<rhi::GpuFence> completion;
-        if (groups) {
-            completion = device.createFence();
-            if (!completion)
-                return {false, "VEGETATION-GPU-COMPLETION-UNAVAILABLE"};
-        }
         candidate->source_ = std::move(source);
         candidate->validatorOnly_ = decision_.validatorOnly;
         candidate->device_ = &device;
@@ -168,22 +168,26 @@ TerrainVegetationGpuUpload::Result TerrainVegetationGpuUpload::prepareWithQuota(
             for (const auto& prototype : tile.prototypes) {
                 const auto bytes =
                     std::uint64_t(prototype.instances.size()) * sizeof(vegetation::InstanceDataGpu);
-                auto destination = device.createBuffer({"TerrainVegetation.WorldInstances",
+                auto bufferCreation0 = device.createBuffer({"TerrainVegetation.WorldInstances",
                     bytes,
                     rhi::ResourceUsage::StorageBuffer | rhi::ResourceUsage::CopyDst
                         | rhi::ResourceUsage::CopySrc,
                     rhi::MemoryUsage::GpuOnly,
                     rhi::ResourceState::CopyDst});
-                auto upload = device.createBuffer({"TerrainVegetation.WorldUpload",
+                if (!bufferCreation0)
+                    return {false, "VEGETATION-GPU-BUFFER-CREATE", bufferCreation0.status()};
+                auto destination = std::move(bufferCreation0).takeValue();
+                auto bufferCreation1 = device.createBuffer({"TerrainVegetation.WorldUpload",
                     bytes,
                     rhi::ResourceUsage::CopySrc,
                     rhi::MemoryUsage::CpuToGpu,
                     rhi::ResourceState::CopySrc});
-                if (!destination || !upload)
-                    return {false, "VEGETATION-GPU-BUFFER-CREATE"};
+                if (!bufferCreation1)
+                    return {false, "VEGETATION-GPU-BUFFER-CREATE", bufferCreation1.status()};
+                auto upload = std::move(bufferCreation1).takeValue();
                 const auto written = device.writeBuffer(*upload, prototype.instances.data(), bytes);
-                if (!written.success)
-                    return {false, written.diagnostics};
+                if (!written.ok())
+                    return {false, written.diagnosticId(), written};
                 upload->sealHostWrites();
                 output.prototypes.push_back({prototype.prototypeId,
                     static_cast<std::uint32_t>(prototype.instances.size()),
@@ -194,29 +198,42 @@ TerrainVegetationGpuUpload::Result TerrainVegetationGpuUpload::prepareWithQuota(
         }
         core::UniquePtr<rhi::CommandBuffer> commands;
         if (groups) {
-            auto encoder = device.createCommandEncoder({"TerrainVegetation.WorldUpload"});
-            if (!encoder)
-                return {false, "VEGETATION-GPU-ENCODER-CREATE"};
+            rhi::CommandEncoderDesc recording{"TerrainVegetation.WorldUpload"};
+            recording.maxVertexBufferSlots = 0u;
+            recording.maxRecordedCommandCount = static_cast<std::uint32_t>(copies + groups + 2u);
+            recording.maxDescriptorStorageBytes = 0u;
+            if (device.capabilities().explicitFeatures.ordinaryResourceOwnerReservation)
+                recording.maxResourceOwners = static_cast<std::uint32_t>(2u * groups);
+            auto objectCreation1 = device.createCommandEncoder(recording);
+            if (!objectCreation1)
+                return {false, "VEGETATION-GPU-ENCODER-CREATE", objectCreation1.status()};
+            auto encoder = std::move(objectCreation1).takeValue();
             auto transfer = encoder->beginTransferPass({"TerrainVegetation.WorldCopy"});
             if (!transfer)
-                return {false, "VEGETATION-GPU-TRANSFER-BEGIN"};
+                return {false, "VEGETATION-GPU-TRANSFER-BEGIN", transfer.status()};
             std::size_t group = 0u;
             for (const auto& tile : candidate->tiles_)
                 for (const auto& prototype : tile.prototypes) {
                     const auto bytes = prototype.buffer->desc().sizeBytes;
                     for (std::uint64_t offset = 0u; offset < bytes;) {
                         const auto chunk = std::min(desc.maxCopyBytes, bytes - offset);
-                        const auto copied = transfer->copyBufferToBuffer(
+                        const auto copied = transfer.value()->copyBufferToBuffer(
                             {uploads[group]->id(), prototype.buffer->id(), offset, offset, chunk});
-                        if (!copied.success)
-                            return {false, copied.diagnostics};
+                        if (!copied.ok())
+                            return {false,
+                                core::pmr::String(copied.status().diagnosticIdView(),
+                                    &core::defaultCpuMemoryResource()),
+                                copied.status()};
                         offset += chunk;
                     }
                     ++group;
                 }
-            const auto ended = transfer->end();
-            if (!ended.success)
-                return {false, ended.diagnostics};
+            const auto ended = transfer.value()->end();
+            if (!ended.ok())
+                return {false,
+                    core::pmr::String(
+                        ended.status().diagnosticIdView(), &core::defaultCpuMemoryResource()),
+                    ended.status()};
             for (const auto& tile : candidate->tiles_)
                 for (const auto& prototype : tile.prototypes) {
                     rhi::ResourceBarrierDesc barrier;
@@ -229,18 +246,21 @@ TerrainVegetationGpuUpload::Result TerrainVegetationGpuUpload::prepareWithQuota(
                     barrier.sourceAccess = rhi::ResourceAccess::TransferWrite;
                     barrier.destinationAccess = rhi::ResourceAccess::ShaderRead;
                     const auto transitioned = encoder->transition(*prototype.buffer, barrier);
-                    if (!transitioned.success)
-                        return {false, transitioned.diagnostics};
+                    if (!transitioned.ok())
+                        return {false,
+                            core::pmr::String(transitioned.status().diagnosticIdView(),
+                                &core::defaultCpuMemoryResource()),
+                            transitioned.status()};
                 }
-            commands = encoder->finish();
-            if (!commands)
-                return {false, "VEGETATION-GPU-COMMAND-FINISH"};
+            auto finished = encoder->finish();
+            if (!finished)
+                return {false, "VEGETATION-GPU-COMMAND-FINISH", finished.status()};
+            commands = std::move(finished).takeValue();
         }
         // No fallible operation remains after candidate custody transfers.
         candidate_ = std::move(candidate);
         uploads_ = std::move(uploads);
         commands_ = std::move(commands);
-        completion_ = std::move(completion);
         device_ = &device;
         state_ = groups ? State::Prepared : State::Completed;
         return {true, {}};
@@ -256,19 +276,23 @@ TerrainVegetationGpuUpload::Result TerrainVegetationGpuUpload::submit()
     if (state_ != State::Prepared)
         return {false, "VEGETATION-GPU-NOT-PREPARED"};
     state_ = State::AcceptedError;
-    const auto submitted = device_->queue().submit(*commands_, completion_.get());
-    if (!submitted.hasAcceptedWork())
+    const auto submitted = device_->queue().submit(*commands_);
+    if (submitted.accepted())
+        completion_ = submitted.completion();
+    if (!submitted.accepted())
         state_ = State::Rejected;
     else if (submitted.success)
         state_ = State::AcceptedPending;
-    return {submitted.success, submitted.diagnostics};
+    return {submitted.success,
+        core::pmr::String(submitted.diagnostics, &core::defaultCpuMemoryResource()),
+        submitted.status()};
 }
 
 bool TerrainVegetationGpuUpload::poll()
 {
     if (state_ == State::Completed)
         return true;
-    if (state_ != State::AcceptedPending || !completion_->isSignaled())
+    if (state_ != State::AcceptedPending || !completion_->completed())
         return false;
     for (const auto& tile : candidate_->tiles_)
         for (const auto& prototype : tile.prototypes)
@@ -282,7 +306,7 @@ bool TerrainVegetationGpuUpload::poll()
 
 bool TerrainVegetationGpuUpload::cancel()
 {
-    if (outstanding() && (!completion_ || !completion_->isSignaled()))
+    if (outstanding() && (!completion_ || !completion_->completed()))
         return false;
     reset();
     return true;

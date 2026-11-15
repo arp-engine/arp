@@ -37,9 +37,12 @@ public:
 
     const char* create(std::shared_ptr<const renderer::ScenePbrGeometry>& output) const
     {
-        const std::array bindings{opaque.binding()};
-        return renderer::ScenePbrGeometry::create(
-            opaque.queue(), bindings, opaque.shader, opaque.shaderId, budget, output);
+        auto next = opaque.packet();
+        if (const auto* id = renderer::ScenePbrGeometry::create(
+                next, opaque.shader, opaque.shaderId, budget, output))
+            return id;
+        opaque.publishedPacket = std::move(next);
+        return nullptr;
     }
 };
 } // namespace arp::tests

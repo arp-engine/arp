@@ -162,8 +162,14 @@ struct MetalOriginalBindlessExecutionFixture {
             assert(!CpuQuotaFactoryFixture::verifyHotNoAllocation(
                 quotas, [&]() noexcept -> const char* {
                     signalMetalRhiNativeSharedEvent(gate, 1u);
-                    done->wait();
-                    blocked->wait();
+                    const auto result = done->wait();
+                    if (result.ok() == retireDevice)
+                        return "Metal original completion status mismatch";
+                    if (!result && result.diagnosticIdView() != "RHI-METAL-FENCE-SUBMISSION-FAILED")
+                        return "Metal original completion diagnostic mismatch";
+                    const auto blockerResult = blocked->wait();
+                    if (!blockerResult)
+                        return "Metal original blocker completion failed";
                     return done->outcome()
                             == (retireDevice ? MetalRhiCompletionState::Outcome::Failed
                                              : MetalRhiCompletionState::Outcome::Completed)
@@ -277,20 +283,22 @@ struct MetalComposedBindlessExecutionFixture : MetalOriginalBindlessExecutionFix
         {
             const auto& prepared = std::get<std::shared_ptr<const BindlessPreparedComputeBinding>>(
                 root->originalPrepared());
-            auto encoder = device.createCommandEncoder({"Root2 standalone refusal", 1u, 1u});
+            auto encoder =
+                device.createCommandEncoder({"Root2 standalone refusal", 1u, 1u}).takeValue();
             assert(encoder);
             auto pass = encoder->beginComputePass({"Root2 standalone refusal"});
             assert(pass);
-            assert(pass->setPipeline(*prepared->owners()->desc().pipeline).success);
-            auto* indexed =
-                static_cast<BindlessPassExtension*>(pass->queryInterface(kExtensionBindlessCross));
+            assert(pass.value()->setPipeline(*prepared->owners()->desc().pipeline).ok());
+            auto* indexed = static_cast<BindlessPassExtension*>(
+                pass.value()->queryInterface(kExtensionBindlessCross));
             assert(indexed);
             const auto refused =
                 indexed->bindPreparedComputeBinding(prepared, BindlessAccessArray(nullptr, 0u));
-            assert(!refused.success
-                && refused.diagnostics == "RHI-BINDLESS-PIPELINE-DOMAINS-ORIGINAL-ROOT-REQUIRED");
-            assert(!pass->dispatch(1u, 1u, 1u).success);
-            assert(pass->end().success);
+            assert(!refused.ok()
+                && refused.status().diagnosticIdView()
+                    == "RHI-BINDLESS-PIPELINE-DOMAINS-ORIGINAL-ROOT-REQUIRED");
+            assert(!pass.value()->dispatch(1u, 1u, 1u).ok());
+            assert(pass.value()->end().ok());
         }
         MetalOriginalBindlessExecutionFixture::operator()(root, inventory, binding, tx, device);
         if (submit) {
@@ -489,7 +497,7 @@ struct MetalPublicBindlessExecutionFixture final : MetalComposedBindlessExecutio
                 assert(words[0] == 49u && words[1] == 49u + std::uint32_t(indexedFault));
             }
             issuer.reset();
-            blocked->wait();
+            blocked->wait().requireSuccess();
             blocker.reset();
         }
         for (const auto& quota : q)

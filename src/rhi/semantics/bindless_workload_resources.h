@@ -1,8 +1,8 @@
 #pragma once
-#include "rhi/frontend/descriptor_buffer_binding_range.h"
-#include "rhi/frontend/transfer_upload_destination_validation.h"
-#include "rhi/gpu_descriptors.h"
+#include "rhi/frontend/model/descriptor_buffer_binding_range.h"
+#include "rhi/frontend/model/descriptor_write.h"
 #include "rhi/semantics/bindless_workload_resource_types.h"
+#include "rhi/semantics/transfer_upload_destination_validation.h"
 
 #include <algorithm>
 #include <numeric>
@@ -37,9 +37,15 @@ public:
     // Preflight is a prerequisite only, never execution authority.
     static constexpr DevicePreflightDecision devicePreflightLowering(Backend backend) noexcept
     {
+        if (backend == Backend::WebGPU) {
+            DevicePreflightDecision unavailable{};
+            unavailable.diagnostic = "RHI-WEBGPU-BINDLESS-UNSUPPORTED";
+            return unavailable;
+        }
+
         switch (backend) {
         case Backend::Vulkan:
-        case Backend::WebGPU:
+
             return {true, true, nullptr};
         case Backend::Metal:
             return {true, false, nullptr};
@@ -47,6 +53,11 @@ public:
             return {false, false, "RHI-BINDLESS-WORKLOAD-DEVICE-VALIDATOR-ONLY"};
         case Backend::WebGL:
             return {};
+        case Backend::WebGPU: {
+            DevicePreflightDecision unavailable{};
+            unavailable.diagnostic = "RHI-WEBGPU-BINDLESS-UNSUPPORTED";
+            return unavailable;
+        }
         }
         return {};
     }
@@ -71,15 +82,23 @@ public:
 
     static constexpr Decision lowering(Backend backend) noexcept
     {
+        if (backend == Backend::WebGPU) {
+            Decision unavailable{};
+            unavailable.diagnostic = "RHI-WEBGPU-BINDLESS-UNSUPPORTED";
+            return unavailable;
+        }
+
         switch (backend) {
         case Backend::Null:
             return {true, true, false, nullptr};
         case Backend::Vulkan:
         case Backend::Metal:
-        case Backend::WebGPU:
+
             return {true, false, false, nullptr};
         case Backend::WebGL:
             return {};
+        case Backend::WebGPU:
+            break;
         }
         return {};
     }

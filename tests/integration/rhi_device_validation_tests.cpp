@@ -1,5 +1,5 @@
 // Contract tests for the shared device validation helpers in
-// rhi/frontend/device_validation.h.
+// rhi/frontend/device/device_validation.h.
 //
 // validateSharedDeviceInvariants consolidates the 5 invariant checks that were
 // previously duplicated verbatim across describeVulkanRhiDevice,
@@ -8,9 +8,9 @@
 // pipeline creation, no per-frame shader compilation). makeSharedDeviceCapabilities
 // consolidates the common DeviceCapabilities skeleton.
 //
-// Status: Contract Complete.
+// P4 source changes await whole-stage acceptance.
 
-#include "rhi/frontend/device_validation.h"
+#include "rhi/frontend/device/device_validation.h"
 #include "rhi/gpu_capabilities.h"
 #include "rhi/semantics/native_backend_capabilities.h"
 
@@ -44,6 +44,7 @@ void assertValidDescPassesAndStampsReportFields()
     const auto report = validateSharedDeviceInvariants(
         Backend::Vulkan, "Vulkan", contract.backend, 64u * 1024u * 1024u, false, false, false);
     assert(report.success);
+    assert(report.creationStatus.ok());
     assert(report.diagnostics.empty());
     assert(!report.nativeHandleExposedToUpperLayer);
     assert(!report.perDrawPipelineCreationAllowed);
@@ -58,6 +59,7 @@ void assertCapabilityContractBackendMismatchFailsFirst()
     const auto report = validateSharedDeviceInvariants(
         Backend::Metal, "Metal", contract.backend, 64u * 1024u * 1024u, false, false, false);
     assert(!report.success);
+    assert(report.creationStatus.diagnosticIdView() == "RHI-DEVICE-CAPABILITY-BACKEND-MISMATCH");
     assert(report.diagnostics.find("capability contract backend does not match")
         != std::pmr::string::npos);
 }
@@ -68,6 +70,7 @@ void assertZeroMemoryBudgetFails()
     const auto report = validateSharedDeviceInvariants(
         Backend::Vulkan, "Vulkan", contract.backend, 0, false, false, false);
     assert(!report.success);
+    assert(report.creationStatus.diagnosticIdView() == "RHI-DEVICE-MEMORY-BUDGET");
     assert(report.diagnostics.find("sanitized memory budget telemetry") != std::pmr::string::npos);
 }
 
@@ -77,6 +80,7 @@ void assertNativeHandleExposureFails()
     const auto report = validateSharedDeviceInvariants(
         Backend::Metal, "Metal", contract.backend, 1024u, true, false, false);
     assert(!report.success);
+    assert(report.creationStatus.diagnosticIdView() == "RHI-DEVICE-NATIVE-HANDLE-EXPOSURE");
     assert(report.diagnostics.find("must not expose native handles") != std::pmr::string::npos);
 }
 
@@ -86,6 +90,7 @@ void assertPerDrawPipelineCreationFails()
     const auto report = validateSharedDeviceInvariants(
         Backend::WebGPU, "WebGPU", contract.backend, 1024u, false, true, false);
     assert(!report.success);
+    assert(report.creationStatus.diagnosticIdView() == "RHI-DEVICE-PER-DRAW-PIPELINE");
     assert(report.diagnostics.find("per-draw pipeline creation") != std::pmr::string::npos);
 }
 
@@ -95,6 +100,7 @@ void assertPerFrameShaderCompilationFails()
     const auto report = validateSharedDeviceInvariants(
         Backend::WebGPU, "WebGPU", contract.backend, 1024u, false, false, true);
     assert(!report.success);
+    assert(report.creationStatus.diagnosticIdView() == "RHI-DEVICE-PER-FRAME-SHADER");
     assert(report.diagnostics.find("per-frame shader compilation") != std::pmr::string::npos);
 }
 
@@ -212,6 +218,18 @@ void assertConstructionIdentityAndOptionMatrix()
                 assert(result.success
                     == (implemented && expected == supplied && budget
                         && (extension || (!handles && !draws && !shaders))));
+                assert(result.creationStatus.ok() == result.success);
+                const auto* firstId = !implemented ? expected == Backend::WebGL
+                        ? "RHI-WEBGL1-DEVICE-CONSTRUCTION-UNAVAILABLE"
+                        : "RHI-DEVICE-CONSTRUCTION-BACKEND-UNKNOWN"
+                    : expected != supplied         ? "RHI-DEVICE-CAPABILITY-BACKEND-MISMATCH"
+                    : !budget                      ? "RHI-DEVICE-MEMORY-BUDGET"
+                    : !extension && handles        ? "RHI-DEVICE-NATIVE-HANDLE-EXPOSURE"
+                    : !extension && draws          ? "RHI-DEVICE-PER-DRAW-PIPELINE"
+                    : !extension && shaders        ? "RHI-DEVICE-PER-FRAME-SHADER"
+                                                   : nullptr;
+                if (firstId)
+                    assert(result.creationStatus.diagnosticIdView() == firstId);
                 if (!implemented) {
                     const char* id = expected == Backend::WebGL
                         ? "RHI-WEBGL1-DEVICE-CONSTRUCTION-UNAVAILABLE"
@@ -280,6 +298,29 @@ void assertRevocationAndOwnedMetadata()
     }
 }
 
+void assertFirstConstructionFailureSurvivesLaterInspection()
+{
+    const auto rejected = validateSharedDeviceInvariants(
+        Backend::Vulkan, "Vulkan", Backend::Metal, 0, true, true, true);
+    assert(!rejected.success);
+    const auto first = rejected.diagnostics;
+    const auto firstStatus = rejected.creationStatus;
+    const auto other = validateSharedDeviceInvariants(
+        Backend::Metal, "Metal", Backend::Metal, 0, false, false, false);
+    assert(!other.success && other.diagnostics != first);
+    auto capabilities = makeSharedDeviceCapabilities(Backend::WebGPU, "WebGPU", {});
+    revokeUnavailableNativeDeviceCapabilities(capabilities);
+    assert(
+        capabilities.pushConstantLoweringDiagnosticId == "RHI-DEVICE-NATIVE-RUNTIME-UNAVAILABLE");
+    assert(rejected.diagnostics == first);
+    const auto accepted = validateSharedDeviceInvariants(
+        Backend::Vulkan, "Vulkan", Backend::Vulkan, 1024, false, false, false);
+    assert(accepted.success && rejected.diagnostics == first);
+    assert(firstStatus.diagnosticIdView() == "RHI-DEVICE-CAPABILITY-BACKEND-MISMATCH"
+        && rejected.creationStatus.diagnosticIdView() == firstStatus.diagnosticIdView()
+        && accepted.creationStatus.ok());
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -308,5 +349,6 @@ int main(int argc, char** argv)
     assertUnimplementedAndUnknownConstructionIsRejected();
     assertConstructionIdentityAndOptionMatrix();
     assertRevocationAndOwnedMetadata();
+    assertFirstConstructionFailureSurvivesLaterInspection();
     return 0;
 }

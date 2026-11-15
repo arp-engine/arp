@@ -1,8 +1,8 @@
 #pragma once
 #include "cpu_quota_factory_fixture.h"
-#include "rhi/frontend/bindless_image_and_indirect_validation.h"
-#include "rhi/frontend/transfer_upload_generation_validation.h"
-#include "rhi/frontend/transfer_upload_packing.h"
+#include "rhi/frontend/bindless/bindless_image_and_indirect_validation.h"
+#include "rhi/frontend/transfer/transfer_upload_generation_validation.h"
+#include "rhi/frontend/transfer/transfer_upload_packing.h"
 #include "texture_upload_packed_copy_fixture.h"
 
 #include <array>

@@ -64,6 +64,29 @@ public:
             == "RHI-WEBGPU-ORDINARY-RESOURCE-QUERY-UNSUPPORTED");
         WebGpuOrdinaryResourceObservation unavailable;
         assert(!unavailable.matches());
+        const auto beforeViewRejections = core::defaultCpuAllocator().stats().allocationCount;
+        WebGpuNativeTexturePayload emptyTexture;
+        const auto unresolvedView = getOrCreateWebGpuNativeTextureViewPayload(emptyTexture, {});
+        assert(!unresolvedView
+            && unresolvedView.status().diagnosticIdView()
+                == "RHI-WEBGPU-TEXTURE-VIEW-USAGE-UNRESOLVED");
+        rhi::TextureViewDesc resolvedView;
+        resolvedView.format = rhi::TextureFormat::Rgba8Unorm;
+        resolvedView.usage = rhi::TextureUsage::Sampled;
+        const auto unavailableView =
+            getOrCreateWebGpuNativeTextureViewPayload(emptyTexture, resolvedView);
+#if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
+        assert(!unavailableView
+            && unavailableView.status().diagnosticIdView()
+                == "RHI-WEBGPU-TEXTURE-VIEW-NATIVE-CREATE");
+#else
+        assert(!unavailableView
+            && unavailableView.status().diagnosticIdView()
+                == "RHI-WEBGPU-NATIVE-DEVICE-UNAVAILABLE");
+#endif
+        assert(
+            unresolvedView.status().diagnosticIdView() == "RHI-WEBGPU-TEXTURE-VIEW-USAGE-UNRESOLVED"
+            && core::defaultCpuAllocator().stats().allocationCount == beforeViewRejections);
 #if !defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
         WebGpuRhiRegisteredResource resource;
         assert(std::string_view(unavailable.capture(missing, resource, nullptr))
@@ -97,7 +120,8 @@ public:
             allocator.allocate({textureDesc.label, textureBytes, textureDesc.memory});
         assert(bufferAllocation.success && textureAllocation.success);
         auto buffer = createWebGpuRhiBuffer(
-            allocateGpuResourceId(), bufferDesc, bufferAllocation, {true, true}, registry);
+            allocateGpuResourceId(), bufferDesc, bufferAllocation, {true, true}, registry)
+                          .takeValue();
         auto texture = createWebGpuRhiTexture(
             allocateGpuResourceId(), textureDesc, textureAllocation, {true, true}, registry);
         assert(buffer && texture);
@@ -108,10 +132,12 @@ public:
             TextureFormat::Rgba8Unorm,
             TextureUsage::Sampled};
         auto viewA = createWebGpuRhiTextureView(
-            allocateGpuResourceId(), textureId, *texture, viewDesc, {true, true}, registry);
+            allocateGpuResourceId(), textureId, *texture, viewDesc, {true, true}, registry)
+                         .takeValue();
         viewDesc.baseMipLevel = 1u;
         auto viewB = createWebGpuRhiTextureView(
-            allocateGpuResourceId(), textureId, *texture, viewDesc, {true, true}, registry);
+            allocateGpuResourceId(), textureId, *texture, viewDesc, {true, true}, registry)
+                         .takeValue();
         auto sampler = createWebGpuRhiSampler(allocateGpuResourceId(),
             {"ordinary sampler original state with a long label"},
             {true, true},
@@ -177,18 +203,36 @@ public:
         auto nativeSampler = webGpuNativePayloadFor(*sampler);
         auto nativeBuffer = webGpuNativePayloadFor(*buffer);
         auto nativeTexture = webGpuNativePayloadFor(*texture);
-        bool unresolvedUsageRejected = false;
-        RhiErrorHandler::get().setCallback(
-            [](RhiSeverity severity, const char* id, void* state) {
-                *static_cast<bool*>(state) = severity == RhiSeverity::Error
-                    && std::string_view(id) == "RHI-WEBGPU-TEXTURE-VIEW-USAGE-UNRESOLVED";
-            },
-            &unresolvedUsageRejected);
-        const auto beforeUnresolved = core::defaultCpuAllocator().stats().allocationCount;
-        assert(!getOrCreateWebGpuNativeTextureViewPayload(*nativeTexture, {}));
-        RhiErrorHandler::get().setCallback(nullptr);
-        assert(unresolvedUsageRejected
-            && core::defaultCpuAllocator().stats().allocationCount == beforeUnresolved);
+        {
+            auto invalidView = viewA->desc();
+            invalidView.format = static_cast<TextureFormat>(UINT32_MAX);
+            auto relabelledView = viewA->desc();
+            relabelledView.label = "same native view with a different descriptive label";
+            const auto beforeUnresolved = core::defaultCpuAllocator().stats().allocationCount;
+            const auto cacheEntries = nativeTexture->viewCache.size();
+            const auto unresolved = getOrCreateWebGpuNativeTextureViewPayload(*nativeTexture, {});
+            assert(!unresolved
+                && unresolved.status().diagnosticIdView()
+                    == "RHI-WEBGPU-TEXTURE-VIEW-USAGE-UNRESOLVED"
+                && nativeTexture->viewCache.size() == cacheEntries
+                && core::defaultCpuAllocator().stats().allocationCount == beforeUnresolved);
+            const auto invalidFormat =
+                getOrCreateWebGpuNativeTextureViewPayload(*nativeTexture, invalidView);
+            assert(!invalidFormat
+                && invalidFormat.status().diagnosticIdView()
+                    == "RHI-WEBGPU-TEXTURE-VIEW-NATIVE-CREATION-INTENT"
+                && nativeTexture->viewCache.size() == cacheEntries);
+            auto cached = getOrCreateWebGpuNativeTextureViewPayload(*nativeTexture, viewA->desc());
+            assert(cached && cached.value() == nativeA
+                && nativeTexture->viewCache.size() == cacheEntries);
+            auto relabelled =
+                getOrCreateWebGpuNativeTextureViewPayload(*nativeTexture, relabelledView);
+            assert(relabelled && relabelled.value() == nativeA
+                && nativeTexture->viewCache.size() == cacheEntries);
+            assert(
+                unresolved.status().diagnosticIdView() == "RHI-WEBGPU-TEXTURE-VIEW-USAGE-UNRESOLVED"
+                && core::defaultCpuAllocator().stats().allocationCount == beforeUnresolved);
+        }
         const auto key = nativeA->creationKey;
         ++nativeA->creationKey.baseMipLevel;
         assert(!factory()
@@ -220,7 +264,8 @@ public:
                 *aliasTexture,
                 viewDesc,
                 {true, true},
-                registry);
+                registry)
+                                 .takeValue();
             assert(aliasView);
             registry->registerTextureView(*aliasView);
             const std::array aliases{ids[1], aliasView->id()};

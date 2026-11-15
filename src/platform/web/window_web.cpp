@@ -119,8 +119,8 @@ WindowMouseButton mouseButtonFromDom(unsigned short button)
     }
 }
 
-// clang-format off
 EM_JS(int, windowCanvasClientPosition, (int clientX, int clientY, float* output), {
+    // clang-format off
     const canvas = Module.canvas;
     if (!canvas || !canvas.isConnected) return 0;
     const rect = canvas.getBoundingClientRect();
@@ -129,8 +129,8 @@ EM_JS(int, windowCanvasClientPosition, (int clientX, int clientY, float* output)
     HEAPF32[output >> 2] = clientX - rect.left;
     HEAPF32[(output >> 2) + 1] = clientY - rect.top;
     return 1;
+    // clang-format on
 });
-// clang-format on
 
 bool queueDomPointerMove(WindowSystemState& state, const EmscriptenMouseEvent& event)
 {

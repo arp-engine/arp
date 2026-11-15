@@ -1,15 +1,13 @@
 #pragma once
-#include "rhi/backends/webgpu/webgpu_bindless_root_cold_admission.h"
 #include "rhi/backends/webgpu/webgpu_canonical_cold_admission.h"
 #include "rhi/backends/webgpu/webgpu_native_command_preparation.h"
 #include "rhi/backends/webgpu/webgpu_original_typed_cold_admission.h"
-#include "rhi/frontend/command_recording.h"
-#include "rhi/frontend/command_sources.h"
-#include "rhi/frontend/command_transfer_validation.h"
+#include "rhi/frontend/command/command_recording.h"
+#include "rhi/frontend/command/command_sources.h"
+#include "rhi/frontend/command/command_transfer_validation.h"
 
 namespace arp::test {
 class WebGpuCanonicalReadbackJoinsFixture;
-class WebGpuOriginalBindlessPreparationFixture;
 } // namespace arp::test
 
 namespace arp::rhi_webgpu {
@@ -20,25 +18,11 @@ class WebGpuCanonicalReadbackResultStorage final : public core::QuotaBoundShared
     friend class WebGpuCanonicalCallbackCustody;
     friend class WebGpuNativeCommandPreparation;
     friend class arp::test::WebGpuCanonicalReadbackJoinsFixture;
-    friend class arp::test::WebGpuOriginalBindlessPreparationFixture;
     using Contract = rhi::OriginalCommandReadbackResultStorageContract;
     using Admission = WebGpuCanonicalColdAdmission;
     using TypedAdmission = WebGpuOriginalTypedColdAdmission;
-    using BufferAdmission = WebGpuBindlessRootColdAdmission;
-    using BufferSnapshot = rhi::OriginalCommandBufferReadbackResultSnapshot;
     using Snapshot = rhi::OriginalCommandReadbackResultSnapshot;
     using Request = rhi::TextureReadbackRequestDeclaration;
-
-    struct BufferResult {
-        std::shared_ptr<const BufferSnapshot> snapshot;
-        std::shared_ptr<WebGpuNativeBufferPayload> buffer;
-        std::uint64_t bytes = 0u;
-        rhi::BufferReadbackRangeContract::Range mapRange;
-#if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
-        WGPUBuffer handle = nullptr;
-        WGPUDevice device = nullptr;
-#endif
-    };
 
     class ConstructionKey {
         friend class WebGpuCanonicalReadbackResultStorage;
@@ -69,74 +53,8 @@ public:
               static_cast<std::size_t>(typedAdmission_->requirements().readback.resultDeclarations))
     {}
 
-    WebGpuCanonicalReadbackResultStorage(
-        ConstructionKey, std::shared_ptr<const BufferAdmission> admission, Budget budget)
-        : bufferAdmission_(std::move(admission)), quota_(bufferAdmission_->originalReadbackBinding()
-                                                          ->originalResult()
-                                                          ->originalMetadataQuota()),
-          budget_(budget), snapshots_(0u),
-          buffers_(bufferAdmission_->originalReadbackBindings().size())
-    {
-        for (const auto& binding : bufferAdmission_->originalReadbackBindings()) {
-            BufferResult entry;
-            entry.snapshot = binding->originalResult();
-            entry.buffer =
-                webGpuNativePayloadFor(*binding->originalReadbackSource()->originalObject());
-            entry.bytes = entry.buffer ? entry.buffer->sizeBytes : 0u;
-            entry.mapRange = {entry.bytes,
-                binding->originalRequest()->offsetBytes(),
-                binding->originalRequest()->byteCapacity()};
-#if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
-            entry.handle = entry.buffer ? entry.buffer->buffer : nullptr;
-            entry.device = entry.buffer ? entry.buffer->ownerDevice : nullptr;
-#endif
-            (void)buffers_.append(std::move(entry));
-        }
-    }
-
     // Retain the exact preallocated buffer Result; do not allocate another
     // snapshot or silently reinterpret its Request as texture readback.
-    static std::shared_ptr<const WebGpuCanonicalReadbackResultStorage> prepareOriginalBuffer(
-        std::shared_ptr<const BufferAdmission> admission,
-        const rhi::GpuDevice& device,
-        const Budget& budget,
-        const char*& diagnostic)
-    {
-        if ((diagnostic = inspectBuffer(admission, budget)))
-            return {};
-        const auto lowering =
-            rhi::semantics::OriginalCommandReadbackResultStorageLowering::bufferLowering(
-                device.backend(), budget.contractVersion);
-        if (!lowering.coldStorageAvailable) {
-            diagnostic = lowering.diagnostic;
-            return {};
-        }
-        if ((diagnostic = rhi::OriginalCommandResourceSources::validateRegisteredLifetime(
-                 admission->originalClosure()->originalInventory(), device)))
-            return {};
-        for (const auto& binding : admission->originalReadbackBindings()) {
-            const auto& lease = binding->originalReadbackSource();
-            if ((diagnostic = binding->originalRequest()->matchesOriginalSource(lease, device)))
-                return {};
-            if (!webGpuNativePayloadFor(*lease->originalObject())) {
-                diagnostic = "RHI-WEBGPU-BUFFER-READBACK-STORAGE-PAYLOAD";
-                return {};
-            }
-        }
-        try {
-            core::CpuMemoryQuotaScope metadata(admission->originalRoot()->originalMetadataQuota());
-            auto result = shareOriginal(core::makeUnique<WebGpuCanonicalReadbackResultStorage>(
-                ConstructionKey{}, std::move(admission), budget));
-            if ((diagnostic = result->validate()))
-                return {};
-            return result;
-        } catch (const std::bad_alloc&) {
-            diagnostic = "RHI-WEBGPU-READBACK-STORAGE-ALLOCATION";
-        } catch (const std::length_error&) {
-            diagnostic = "RHI-WEBGPU-READBACK-STORAGE-ALLOCATION";
-        }
-        return {};
-    }
 
     static std::shared_ptr<const WebGpuCanonicalReadbackResultStorage> prepareOriginal(
         std::shared_ptr<const Admission> admission,
@@ -225,11 +143,6 @@ public:
 
     const char* validate() const noexcept
     {
-        if (bufferAdmission_) {
-            if (const auto* id = inspectBuffer(bufferAdmission_, budget_))
-                return id;
-            return validateBufferSnapshot();
-        }
         if (const auto* id = typedAdmission_ ? inspect(typedAdmission_, budget_, quota_)
                                              : inspect(admission_, budget_, quota_))
             return id;
@@ -239,8 +152,6 @@ public:
 private:
     const char* validateSnapshots() const noexcept
     {
-        if (bufferAdmission_)
-            return validateBufferSnapshot();
         if (!core::SharedOwnerProjection::sameOwner(
                 originalMetadataQuota(), originalRoot()->originalMetadataQuota()))
             return "RHI-WEBGPU-READBACK-STORAGE-QUOTA";
@@ -266,48 +177,31 @@ public:
 
     const auto& originalTypedAdmission() const noexcept { return typedAdmission_; }
 
-    const auto& originalBufferAdmission() const noexcept { return bufferAdmission_; }
-
     const std::shared_ptr<rhi::OriginalCommandStateTransaction>& originalRoot() const noexcept
     {
-        return bufferAdmission_ ? bufferAdmission_->originalRoot()
-            : typedAdmission_   ? typedAdmission_->originalRoot()
-                                : admission_->originalRoot();
+        return typedAdmission_ ? typedAdmission_->originalRoot() : admission_->originalRoot();
     }
 
     rhi::OriginalCommandReadbackResultContract::Requirements readbackRequirements() const noexcept
     {
-        return bufferAdmission_ ? bufferAdmission_->requirements().readback
-            : typedAdmission_   ? typedAdmission_->requirements().readback
-                                : admission_->requirements().readback;
+        return typedAdmission_ ? typedAdmission_->requirements().readback
+                               : admission_->requirements().readback;
     }
 
     rhi::OriginalCommandReadbackMapContract::Requirements readbackMapRequirements() const noexcept
     {
-        return bufferAdmission_ ? bufferAdmission_->requirements().readbackMap
-            : typedAdmission_   ? typedAdmission_->requirements().readbackMap
-                                : admission_->requirements().readbackMap;
+        return typedAdmission_ ? typedAdmission_->requirements().readbackMap
+                               : admission_->requirements().readbackMap;
     }
 
     const auto& originalResultQuota() const noexcept { return quota_; }
 
     const auto& snapshots() const noexcept { return snapshots_.values(); }
 
-    std::size_t snapshotCount() const noexcept
-    {
-        return bufferAdmission_ ? buffers_.values().size() : snapshots_.values().size();
-    }
-
-    const auto& originalBufferSnapshot() const noexcept
-    {
-        return bufferAdmission_->originalReadbackBinding()->originalResult();
-    }
+    std::size_t snapshotCount() const noexcept { return snapshots_.values().size(); }
 
     std::uint32_t retainedOwnerCount() const noexcept
     {
-        if (bufferAdmission_)
-            return bufferAdmission_->retainedOwnerCount() + Contract::fixedAdditionalOwners
-                + 2u * static_cast<std::uint32_t>(buffers_.values().size());
         return (typedAdmission_ ? typedAdmission_->retainedOwnerCount()
                                 : admission_->retainedOwnerCount())
             + Contract::fixedAdditionalOwners
@@ -324,75 +218,6 @@ public:
     }
 
 private:
-    static const char* inspectBuffer(
-        const std::shared_ptr<const BufferAdmission>& admission, const Budget& budget) noexcept
-    {
-        if (const auto* id = Contract::validateBufferIntent(budget))
-            return id;
-        if (const auto* id = BufferAdmission::validateOriginal(admission))
-            return id;
-        const auto& requirements = admission->requirements().readback;
-        const auto count = admission->originalReadbackBindings().size();
-        if (!count || requirements.resultDeclarations != count
-            || (count == 1u && requirements.uniqueResultBytes != sizeof(std::uint32_t)))
-            return "RHI-WEBGPU-BUFFER-READBACK-STORAGE-FAULT-PROFILE";
-        if (const auto* id = Contract::validateBufferRequirements(
-                requirements, admission->retainedOwnerCount(), budget))
-            return id;
-        const auto& binding = admission->originalReadbackBinding();
-        const auto& quota = binding->originalResult()->originalMetadataQuota();
-        if (quota->limitBytes() != budget.maxCpuResultBytes)
-            return "RHI-WEBGPU-READBACK-STORAGE-RESULT-QUOTA";
-        const auto& lifecycle = admission->originalReservation()->originalSeal()->originalBudget();
-        const auto owners = std::uint64_t(admission->retainedOwnerCount())
-            + Contract::fixedAdditionalOwners + 2u * count;
-        const auto& source = admission->originalClosure()->originalInventory()->originalBudget();
-        if (owners > budget.maxRetainedOwners || owners > lifecycle.maxRecordingOwners
-            || owners > lifecycle.maxSubmissionOwners || owners > lifecycle.maxCallbackOwners
-            || owners > source.maxGraphOwners)
-            return "RHI-WEBGPU-BUFFER-READBACK-STORAGE-OWNER-CAPACITY";
-        return nullptr;
-    }
-
-    const char* validateBufferSnapshot() const noexcept
-    {
-        const auto& bindings = bufferAdmission_->originalReadbackBindings();
-        if (!snapshots_.values().empty() || buffers_.values().size() != bindings.size()
-            || !core::SharedOwnerProjection::sameOwner(
-                originalMetadataQuota(), bufferAdmission_->originalRoot()->originalMetadataQuota()))
-            return "RHI-WEBGPU-BUFFER-READBACK-STORAGE-ORIGINAL-RESULT";
-        for (std::size_t i = 0u; i < bindings.size(); ++i) {
-            const auto& binding = bindings[i];
-            const auto& entry = buffers_.values()[i];
-            if (!core::SharedOwnerProjection::sameOwner(entry.snapshot, binding->originalResult())
-                || !core::SharedOwnerProjection::sameOwner(
-                    quota_, entry.snapshot->originalMetadataQuota()))
-                return "RHI-WEBGPU-BUFFER-READBACK-STORAGE-ORIGINAL-RESULT";
-            if (const auto* id = BufferSnapshot::validateOriginalCold(
-                    entry.snapshot, binding->originalRequest()))
-                return id;
-            const auto& lease = binding->originalReadbackSource();
-            const auto payload = webGpuNativePayloadFor(*lease->originalObject());
-            if (!entry.buffer || !core::SharedOwnerProjection::sameOwner(entry.buffer, payload)
-                || entry.bytes != entry.buffer->sizeBytes
-                || !entry.mapRange.matches({entry.bytes,
-                    binding->originalRequest()->offsetBytes(),
-                    binding->originalRequest()->byteCapacity()})
-                || entry.mapRange.diagnostic() || entry.mapRange.sizeBytes > SIZE_MAX)
-                return "RHI-WEBGPU-BUFFER-READBACK-STORAGE-NATIVE-BINDING";
-#if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
-            if (!entry.handle || entry.handle != entry.buffer->buffer
-                || entry.device != entry.buffer->ownerDevice)
-                return "RHI-WEBGPU-BUFFER-READBACK-STORAGE-NATIVE-BINDING";
-#else
-            return "RHI-WEBGPU-BUFFER-READBACK-STORAGE-NATIVE-UNAVAILABLE";
-#endif
-        }
-        return nullptr;
-    }
-
-    const char* validateBufferMapReceipt(
-        const WebGpuNativeBufferMapReceipt& receipt, std::size_t index) const noexcept;
     // Only the original custody can consume a genuine receipt. No caller gets
     // a mutable CPU range, and successful copying grants no publication.
     static const char* readOriginalUnpublished(
@@ -420,10 +245,9 @@ private:
     {
         if (!self || !self->hasQuotaBoundSharedOwner(self))
             return "RHI-WEBGPU-READBACK-STORAGE-OWNER";
-        const auto& reservation = self->bufferAdmission_
-            ? self->bufferAdmission_->originalReservation()
-            : self->typedAdmission_ ? self->typedAdmission_->originalReservation()
-                                    : self->admission_->originalReservation();
+        const auto& reservation = self->typedAdmission_
+            ? self->typedAdmission_->originalReservation()
+            : self->admission_->originalReservation();
         if (!seal || !seal->hasQuotaBoundSharedOwner(seal)
             || !core::SharedOwnerProjection::sameOwner(seal, reservation->originalSeal()))
             return "RHI-WEBGPU-READBACK-STORAGE-RETAINED-SEAL";
@@ -432,22 +256,6 @@ private:
             return "RHI-WEBGPU-READBACK-STORAGE-RETAINED-PENDING";
         if (bool(request) != bool(receipt))
             return "RHI-WEBGPU-READBACK-STORAGE-MAP-BINDING";
-        if (self->bufferAdmission_) {
-            if (!self->originalRoot()->originalPlannedSequenceBudget()
-                || !rhi::OriginalBindlessRootCallbackColdContract::matchesCompletionProfile(
-                    seal->originalBudget().contractVersion,
-                    self->bufferAdmission_->originalBudget().contractVersion,
-                    self->originalRoot()->originalContentPlanContractVersion()))
-                return "RHI-WEBGPU-ROOT-READBACK-RETAINED-PROFILE";
-            for (const auto& binding : self->bufferAdmission_->originalReadbackBindings())
-                if (!binding->supportsOriginalPendingCustody()
-                    || !core::SharedOwnerProjection::sameOwner(
-                        binding->originalGraph(), self->originalRoot()->originalGraph())
-                    || !binding->matchesOriginalSequence(
-                        *self->originalRoot()->originalPlannedSequenceBudget()))
-                    return "RHI-WEBGPU-ROOT-READBACK-RETAINED-PROFILE";
-            return self->validateBufferSnapshot();
-        }
         if (const auto* id = self->typedAdmission_
                 ? inspect(
                       self->typedAdmission_, self->budget_, self->quota_, false, request, receipt)
@@ -597,10 +405,8 @@ private:
 
     const std::shared_ptr<const Admission> admission_;
     const std::shared_ptr<const TypedAdmission> typedAdmission_;
-    const std::shared_ptr<const BufferAdmission> bufferAdmission_;
     const std::shared_ptr<core::CpuMemoryQuota> quota_;
     const Budget budget_;
     core::BoundedSequence<std::shared_ptr<const Snapshot>> snapshots_;
-    core::BoundedSequence<BufferResult> buffers_{0u};
 };
 } // namespace arp::rhi_webgpu

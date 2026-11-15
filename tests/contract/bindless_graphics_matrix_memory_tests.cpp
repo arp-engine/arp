@@ -4,7 +4,7 @@
 #include "../fixtures/original_bindless_root_source_fixture.h"
 #include "../fixtures/original_graphics_matrix_memory_fixture.h"
 #include "rhi/backends/metal/metal_bindless_validation.h"
-#include "rhi/frontend/command_texture_ranges.h"
+#include "rhi/frontend/command/command_texture_ranges.h"
 #include "rhi/semantics/bindless_fragment_store_lowering.h"
 #include "rhi/semantics/bindless_graphics_entry_selection_lowering.h"
 #include "rhi/semantics/bindless_graphics_member_memory_lowering.h"

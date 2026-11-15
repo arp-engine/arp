@@ -148,9 +148,9 @@ struct BindlessSceneGeometryDataFixture : OriginalBindlessRootFixtureExecution,
                 geometry->leases[i] = geometry->actors[i]->originalLease();
             } else {
                 assert(device.backend() == Backend::Null);
-                auto buffer = device.createBuffer(desc);
-                assert(buffer
-                    && device.writeBuffer(*buffer, contents.data(), contents.size()).success);
+                auto buffer = device.createBuffer(desc).takeValue();
+                assert(
+                    buffer && device.writeBuffer(*buffer, contents.data(), contents.size()).ok());
                 const char* id = nullptr;
                 geometry->leases[i] = OriginalCommandBufferLease::prepareOriginal(
                     buffer, leaseBudget, leaseQuota, id);
@@ -163,7 +163,7 @@ struct BindlessSceneGeometryDataFixture : OriginalBindlessRootFixtureExecution,
             ResourceUsage::CopyDst,
             MemoryUsage::GpuToCpu,
             ResourceState::CopyDst};
-        auto result = device.createBuffer(desc);
+        auto result = device.createBuffer(desc).takeValue();
         assert(result);
         const char* id = nullptr;
         geometry->resultReadback =

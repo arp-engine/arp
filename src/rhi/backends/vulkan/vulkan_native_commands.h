@@ -4,8 +4,8 @@
 #include "rhi/backends/vulkan/vulkan_command_domain.h"
 #include "rhi/backends/vulkan/vulkan_native_resources.h"
 #include "rhi/backends/vulkan/vulkan_timeline_semaphore.h"
-#include "rhi/frontend/original_texture_upload_device.h"
-#include "rhi/frontend/transfer_upload_recording_validation.h"
+#include "rhi/frontend/transfer/original_texture_upload_device.h"
+#include "rhi/frontend/transfer/transfer_upload_recording_validation.h"
 #include "rhi/gpu_bindless.h"
 #include "rhi/gpu_common.h"
 #include "rhi/gpu_device.h"
@@ -94,8 +94,12 @@ struct VulkanRhiTimelineSubmitInfo {
 
 class VulkanRhiNativeCommandPayload final
     : public VulkanRhiNativeResourcePayload,
+      public rhi::GpuCompletion,
       public std::enable_shared_from_this<VulkanRhiNativeCommandPayload> {
 public:
+    rhi::GpuCompletionKind kind() const noexcept override;
+    rhi::GpuCompletionObservation poll() const noexcept override;
+    rhi::Status wait() const override;
     struct Impl;
 
     ~VulkanRhiNativeCommandPayload() override;
@@ -103,8 +107,7 @@ public:
     explicit VulkanRhiNativeCommandPayload(core::UniquePtr<Impl> impl);
 
     bool record(std::pmr::string& diagnostics);
-    bool rejectConformanceClearWork(core::pmr::String&);
-    bool conformanceComputePass(bool begin, core::pmr::String&);
+
     bool retainRecordedStagingUploads(
         core::UniquePtr<rhi::RecordedStagingUploadJournal>& journal, std::pmr::string& diagnostics);
     bool flushPendingBarriers(std::pmr::string& diagnostics);
@@ -209,6 +212,7 @@ public:
         rhi::IndexFormat format,
         std::uint64_t offsetBytes,
         std::pmr::string& diagnostics);
+    const char* retainIndexContent(const rhi::GpuBuffer::InitializedIndexContent&) noexcept;
     bool recordPushConstants(rhi::ShaderStage stages,
         std::uint32_t offsetBytes,
         std::uint32_t sizeBytes,
@@ -266,8 +270,7 @@ public:
     bool submit(const VulkanRhiTimelineSubmitInfo& timeline,
         std::pmr::string& diagnostics,
         bool* acceptedThisAttempt = nullptr);
-    void retainResource(const std::shared_ptr<VulkanRhiNativeResourcePayload>& payload);
-    void retainResource(std::shared_ptr<VulkanRhiNativeResourcePayload>&& payload);
+    const char* retainResource(const std::shared_ptr<VulkanRhiNativeResourcePayload>& payload);
     // Private original-derived storage preflight. No mutation/allocation.
     const char* recordingBarrierStorageDiagnostic(rhi::CommandUsageKind kind) const noexcept;
     const char* resourceRetentionStorageDiagnostic(std::size_t count) const noexcept;
@@ -279,6 +282,7 @@ public:
     bool recordingStorageBound() const noexcept;
     // Cancel entries without destroying the journal aliased by ordinary wrappers.
     void abandonOrdinaryRecording() noexcept;
+    const core::MutationJournal* recordingJournal() const noexcept;
     const char* internalTimingDiagnostic() const noexcept;
     const rhi::common::CommandRetentionStorage* queryRecordingStorage() const noexcept;
     void rejectRecordingStorage(const char* diagnostic) noexcept;
@@ -296,9 +300,17 @@ public:
     const std::shared_ptr<VulkanRhiRuntime>& runtime() const noexcept;
     bool submittedFenceCompleted();
     bool acceptOrdinaryRecordedOwnership() const noexcept;
+    const char* presentationStateDiagnostic(
+        const rhi::common::RecordedTextureStateControl&) const noexcept;
     // Private original ordinary attachment profile; no public capability is
     // inferred from these backend implementation entrypoints.
     bool hasOrdinaryAttachments() const noexcept;
+    // Exact original lease referenced by this command, including query-only
+    // recording. These observations never issue resource or execution authority.
+    const char* originalResourceIdentityDiagnostic(
+        const rhi::GpuBuffer&, std::uint32_t) const noexcept;
+    const char* originalResourceIdentityDiagnostic(
+        const rhi::GpuTexture&, std::uint32_t) const noexcept;
     bool hasOrdinaryMixedPasses() const noexcept;
     // Shared backend-private pass wrapper gateway. Authenticates the original
     // identity/ordinal/slot and consumes only the already selected meter.
@@ -326,7 +338,6 @@ private:
     bool prepareOrdinaryTextureUploads(rhi::GpuDevice&,
         VulkanRhiStagingUploadPool&,
         rhi::RecordedStagingUploadJournal&,
-        std::uint64_t,
         const rhi::OriginalOrdinaryTextureUploadContract::Budget&,
         const rhi::OriginalOrdinaryTextureUploadContract::Binding*,
         std::size_t,
@@ -367,7 +378,7 @@ private:
         core::MutationJournal*,
         const VulkanRhiNativeCommandPayload*);
     const char* recordOrdinaryTextureUpload(std::uint32_t, const rhi::UploadTextureDesc&) noexcept;
-    bool adoptOriginalStreamJournal(core::UniquePtr<core::MutationJournal>&,
+    bool adoptRecordingJournal(core::UniquePtr<core::MutationJournal>&,
         core::pmr::String&,
         std::uint64_t recordingIdentity = 0u);
     bool adoptOriginalQueryJournal(core::UniquePtr<core::MutationJournal>&,
@@ -391,13 +402,11 @@ private:
         std::pmr::string& diagnostics);
     void resolveSubmittedCompletion();
     core::UniquePtr<Impl> impl_;
-    friend class VulkanConformanceClearExecution;
-    friend class VulkanConformanceClearFrame;
+
     friend class VulkanOriginalBindlessCommand;
     friend class VulkanOriginalBindlessGraphicsExecutionView;
     friend class VulkanOriginalBindlessComputeExecutionView;
     friend class VulkanOriginalTextureUploadCommand;
-    friend class VulkanRhiRetainedCommand;
     friend void drainVulkanRhiSubmittedCommandsForShutdown(const VulkanRhiRuntime& runtime);
     bool prepareInternalProfiling(core::pmr::String&);
     friend const char* waitIdleAndRetireVulkanRhiSubmittedCommands(

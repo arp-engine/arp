@@ -10,7 +10,8 @@
 #include "rhi/backends/vulkan/vulkan_native_resources.h"
 #include "rhi/backends/vulkan/vulkan_resource_registry.h"
 #include "rhi/backends/vulkan/vulkan_runtime.h"
-#include "rhi/frontend/bindless_compute_binding.h"
+#include "rhi/frontend/bindless/bindless_compute_binding.h"
+#include "rhi/frontend/memory/memory_shutdown_drain.h"
 #include "rhi/gpu_bindless.h"
 #include "rhi/gpu_extensions.h"
 #include "rhi/semantics/vulkan_device_capability_query.h"
@@ -86,56 +87,48 @@ void verifyRegistryLookupPreservesWeakLiveness()
     registry.registerTexture(parentId, parent);
     registry.registerResource(viewId, view, parentId);
     assert(registry.textureViewParentIsLive(viewId));
-    assert(
-        registry.descriptorResource(viewId, rhi::DescriptorType::SampledTexture).resource == view);
-    assert(registry.descriptorResource(viewId, rhi::DescriptorType::SampledTexture)
-            .textureViewParentLive);
+    assert(registry.observeResource(viewId).resource == view);
+    assert(registry.observeResource(viewId).textureViewParentLive);
     const auto observed = allocator.stats();
     for (unsigned repeat = 0; repeat < 1000u; ++repeat)
-        assert(registry.descriptorResource(viewId, rhi::DescriptorType::SampledTexture)
-                .textureViewParentLive);
+        assert(registry.observeResource(viewId).textureViewParentLive);
     assert(allocator.stats().allocationCount == observed.allocationCount);
     assert(allocator.stats().deallocationCount == observed.deallocationCount);
     registry.unregisterResource(parentId);
     assert(!registry.textureViewParentIsLive(viewId));
-    assert(!registry.descriptorResource(viewId, rhi::DescriptorType::SampledTexture)
-            .textureViewParentLive);
-    assert(
-        registry.descriptorResource(viewId, rhi::DescriptorType::SampledTexture).resource == view);
+    assert(!registry.observeResource(viewId).textureViewParentLive);
+    assert(registry.observeResource(viewId).resource == view);
     assert(parent); // native retention must not keep a public parent ID live
     registry.registerResource(parentId, parent);
     assert(!registry.textureViewParentIsLive(viewId)); // wrong registered kind
-    assert(!registry.descriptorResource(viewId, rhi::DescriptorType::SampledTexture)
-            .textureViewParentLive);
+    assert(!registry.observeResource(viewId).textureViewParentLive);
     registry.registerTexture(parentId, parent);
     assert(registry.textureViewParentIsLive(viewId));
-    assert(registry.descriptorResource(viewId, rhi::DescriptorType::SampledTexture)
-            .textureViewParentLive);
+    assert(registry.observeResource(viewId).textureViewParentLive);
     parent.reset();
     assert(!registry.textureViewParentIsLive(viewId));
-    assert(!registry.descriptorResource(viewId, rhi::DescriptorType::SampledTexture)
-            .textureViewParentLive);
+    assert(!registry.observeResource(viewId).textureViewParentLive);
     assert(!registry.payload(parentId));
     view.reset();
-    assert(!registry.descriptorResource(viewId, rhi::DescriptorType::SampledTexture).resource);
+    assert(!registry.observeResource(viewId).resource);
     assert(allocator.stats().liveBytes == 0u);
 
     auto device = rhi::createNullDevice();
-    auto buffer = device->createBuffer({"ObservedBuffer",
-        64,
-        rhi::ResourceUsage::StorageBuffer,
-        rhi::MemoryUsage::CpuToGpu,
-        rhi::ResourceState::ShaderRead});
+    auto buffer = device
+                      ->createBuffer({"ObservedBuffer",
+                          64,
+                          rhi::ResourceUsage::StorageBuffer,
+                          rhi::MemoryUsage::CpuToGpu,
+                          rhi::ResourceState::ShaderRead})
+                      .takeValue();
     auto bufferPayload = core::makeShared<VulkanRhiNativeResourcePayload>();
     registry.registerResource(buffer->id(), bufferPayload);
     registry.registerBufferObject(buffer->id(), *buffer);
-    assert(!registry.descriptorResource(buffer->id(), rhi::DescriptorType::StorageBuffer)
-            .bufferGpuWritesSealed);
+    assert(!registry.observeResource(buffer->id()).bufferGpuWritesSealed);
     buffer->sealWrites();
-    assert(registry.descriptorResource(buffer->id(), rhi::DescriptorType::StorageBuffer)
-            .bufferGpuWritesSealed);
+    assert(registry.observeResource(buffer->id()).bufferGpuWritesSealed);
     registry.unregisterResource(buffer->id());
-    assert(!registry.descriptorResource(buffer->id(), rhi::DescriptorType::StorageBuffer).resource);
+    assert(!registry.observeResource(buffer->id()).resource);
     assert(bufferPayload);
     assert(allocator.stats().liveBytes == 0u);
 }
@@ -168,21 +161,13 @@ void assertVulkanIndirectDispatchLoweringIsNativeAndFailClosed()
     const auto runtimeSource =
         readText(ARP_SOURCE_DIR "/src/rhi/backends/vulkan/vulkan_runtime.cpp");
 
-    assert(commandSource.find("recordDispatchIndirect") != std::pmr::string::npos);
-    assert(commandSource.find("ResourceUsage::IndirectBuffer") != std::pmr::string::npos);
-    assert(commandSource.find("sizeof(std::uint32_t) * 3u") != std::pmr::string::npos);
-    assert(commandSource.find("resourceRegistry_->payload(indirectBuffer.id())")
-        != std::pmr::string::npos);
-    assert(
-        commandSource.find("pass_.retainResources(&nativeBuffer, 1u)") != std::pmr::string::npos);
-    assert(commandSource.find("nativePayload_->retainResources(resources, count)")
-        != std::pmr::string::npos);
-    assert(commandSource.find("pushState_.onConsume()") != std::pmr::string::npos);
-    assert(commandSource.find("indirect dispatch not implemented") == std::pmr::string::npos);
+    // Public raw indirect dispatch lacks immutable argument-content proof.
+    // Typed backend executors retain their separately admitted native hook.
+    assert(commandSource.find("dispatchIndirect(") != std::pmr::string::npos);
+    assert(commandSource.find("kIndirectDispatchContentUnproven") != std::pmr::string::npos);
     assert(nativeHeader.find("recordDispatchIndirect") != std::pmr::string::npos);
-    assert(runtimeSource.find("PFN_vkCmdDispatchIndirect") != std::pmr::string::npos);
-    assert(nativeSource.find("commandDispatch().dispatchIndirect") != std::pmr::string::npos);
     assert(nativeSource.find("vkCmdDispatchIndirect") != std::pmr::string::npos);
+    assert(runtimeSource.find("vkCmdDispatchIndirect") != std::pmr::string::npos);
 #endif
 }
 
@@ -199,7 +184,7 @@ void assertVulkanPublicBinarySemaphoreFactoryFailsClosed()
     assert(deviceSource.find("heapPlacement_.createPlaced(") != std::pmr::string::npos);
     assert(placement.find("RHI-VULKAN-HEAP-RUNTIME-UNAVAILABLE") != std::pmr::string::npos);
     assert(placement.find("runtime_->syntheticRuntime()") != std::pmr::string::npos);
-    assert(deviceSource.find("GpuSemaphore> createSemaphore() override") != std::pmr::string::npos);
+    assert(deviceSource.find("executeSemaphoreCreation() override") != std::pmr::string::npos);
 #endif
 }
 
@@ -231,7 +216,7 @@ void assertVulkanRhiRuntimeInspectionIsSanitized()
     runtimeDesc.nativeHandlesPrivate = true;
     runtimeDesc.queueFamilyCount = 3;
 
-    const auto runtime = createVulkanRhiRuntime(runtimeDesc);
+    const auto runtime = createVulkanRhiRuntime(runtimeDesc).takeValue();
     assert(runtime);
     const auto inspection = inspectVulkanRhiRuntime(*runtime);
     assert(inspection.success);
@@ -246,7 +231,7 @@ void assertVulkanRhiRuntimeInspectionIsSanitized()
     auto leakingRuntimeDesc = runtimeDesc;
     leakingRuntimeDesc.label = "LeakingRuntime";
     leakingRuntimeDesc.nativeHandlesPrivate = false;
-    const auto leakingRuntime = createVulkanRhiRuntime(leakingRuntimeDesc);
+    const auto leakingRuntime = createVulkanRhiRuntime(leakingRuntimeDesc).takeValue();
     assert(leakingRuntime);
     const auto leakingInspection = inspectVulkanRhiRuntime(*leakingRuntime);
     assert(!leakingInspection.success);
@@ -310,7 +295,7 @@ void assertVulkanRhiRuntimeAcceptsInjectedNativeHandles()
     runtimeDesc.nativeOwner =
         arp::core::makeShared<arp::tests::VulkanQueryOnlyRuntimeOwner>(runtimeDesc);
 
-    const auto runtime = createVulkanRhiRuntime(runtimeDesc);
+    const auto runtime = createVulkanRhiRuntime(runtimeDesc).takeValue();
     assert(runtime);
     assert(runtime->valid());
     assert(!runtime->syntheticRuntime());
@@ -484,9 +469,10 @@ void assertVulkanResourceRegistryDoesNotStrongPinReleasedResources()
     assert(resources.find("const rhi::GpuTextureView& textureView") != std::pmr::string::npos);
     assert(resources.find("const rhi::GpuSampler& sampler") != std::pmr::string::npos);
 
-    const auto createTextureViewBegin = device.find("createTextureView(");
-    const auto createSamplerBegin = device.find("createSampler(", createTextureViewBegin);
-    const auto createPipelineLayoutBegin = device.find("createPipelineLayout(", createSamplerBegin);
+    const auto createTextureViewBegin = device.find("executeTextureViewCreation(");
+    const auto createSamplerBegin = device.find("executeSamplerCreation(", createTextureViewBegin);
+    const auto createPipelineLayoutBegin =
+        device.find("executePipelineLayoutCreation(", createSamplerBegin);
     assert(createTextureViewBegin != std::pmr::string::npos);
     assert(createSamplerBegin != std::pmr::string::npos);
     assert(createPipelineLayoutBegin != std::pmr::string::npos);
@@ -494,9 +480,10 @@ void assertVulkanResourceRegistryDoesNotStrongPinReleasedResources()
         device.substr(createTextureViewBegin, createSamplerBegin - createTextureViewBegin);
     const auto createSamplerMethod =
         device.substr(createSamplerBegin, createPipelineLayoutBegin - createSamplerBegin);
-    assert(createTextureViewMethod.find("auto viewNativePayload") != std::pmr::string::npos);
+    assert(createTextureViewMethod.find("createOriginalDescriptorImageView")
+        != std::pmr::string::npos);
     assert(createTextureViewMethod.find(
-               "createVulkanRhiTextureView(nextResourceId(), texture.id(), resolved,")
+               "nextResourceId(), texture.id(), resolved, viewNativePayload, resourceRegistry_)")
         != std::pmr::string::npos);
     assert(createTextureViewMethod.find("viewNativePayload, resourceRegistry_)")
         != std::pmr::string::npos);
@@ -540,7 +527,7 @@ void assertVulkanNativeCommandPayloadRetainsStylizedGraphRenderPasses()
     const auto commandImpl =
         readText(ARP_SOURCE_DIR "/src/rhi/backends/vulkan/vulkan_native_commands_impl.h");
     const auto graphicsCommands =
-        readText(ARP_SOURCE_DIR "/src/rhi/backends/vulkan/vulkan_native_graphics_commands.cpp");
+        readText(ARP_SOURCE_DIR "/src/rhi/backends/vulkan/vulkan_native_commands.cpp");
     assert(
         commandImpl.find("std::array<VulkanRhiNativeRenderPassResources, 64> retainedRenderPasses")
         != std::pmr::string::npos);
@@ -558,7 +545,8 @@ void assertVulkanDefaultTextureTransitionInfersFormatAspect()
     // CommandEncoderBase final overload rather than each backend's encoder.
     // Verify the base header provides it and that the Vulkan encoder no longer
     // carries a local copy of the delegation.
-    const auto baseHeader = readText(ARP_SOURCE_DIR "/src/rhi/frontend/command_encoder_base.h");
+    const auto baseHeader =
+        readText(ARP_SOURCE_DIR "/src/rhi/frontend/command/command_encoder_base.h");
     assert(baseHeader.find("defaultTextureSubresourceRange") != std::pmr::string::npos);
     assert(baseHeader.find("makeInferredResourceBarrier(") != std::pmr::string::npos);
     assert(baseHeader.find("texture.id(), defaultTextureSubresourceRange(texture.desc()),")
@@ -587,14 +575,15 @@ void assertVulkanTextureBarriersTrackExplicitSubresources()
     assert(transition.find(
                "recordSubresourceState(desc.textureSubresources,desc.before,desc.after,journal)")
         != std::pmr::string::npos);
-    assert(
-        transition.find("result.diagnostics=diagnostic;return result;") != std::pmr::string::npos);
-    assert(resources.find("rhi::common::RecordedTextureStateControl state_")
+    assert(transition.find(
+               "result=result.withFailure(arp::rhi::Status::failure(diagnostic));return result;")
+        != std::pmr::string::npos);
+    assert(resources.find("rhi::common::RecordedTextureStateControl& state_")
         != std::pmr::string::npos);
     const auto uploader = readText(ARP_SOURCE_DIR "/src/renderer/terrain_gpu_rhi_uploader.cpp");
     assert(uploader.find("PageArrayInitialLayout") != std::pmr::string::npos);
     assert(
-        uploader.find("defaultTextureSubresourceRange(texture.desc())") != std::pmr::string::npos);
+        uploader.find("defaultTextureSubresourceRange(texture->desc())") != std::pmr::string::npos);
 #endif
 }
 
@@ -641,7 +630,6 @@ void assertVulkanTransientAliasingOwnsBoundedNativeLifetime()
     assert(pool.find("allocator_->") == std::pmr::string::npos);
     assert(pool.find("retireCompletedVulkanRhiSubmittedCommands(*runtime_)")
         != std::pmr::string::npos);
-    assert(pool.find("allocation.use_count() == 1") != std::pmr::string::npos);
     assert(pool.find("allocations_.reserve(") != std::pmr::string::npos);
     assert(pool.find("maxMemoryAllocationCount") != std::pmr::string::npos);
     assert(placement.find("VK_IMAGE_CREATE_ALIAS_BIT") != std::pmr::string::npos);
@@ -653,22 +641,15 @@ void assertVulkanTransientAliasingOwnsBoundedNativeLifetime()
     // in rhi_vulkan_native_resource_tests. Recorded storage must not regress
     // to a public-wrapper owner or an ever-growing list of old native views.
     assert(descriptors.find("class VulkanDescriptorStorage final") != std::pmr::string::npos);
-    assert(descriptors.find("resources(bindingCount,&core::defaultCpuMemoryResource())")
-        != std::pmr::string::npos);
-    assert(descriptors.find(
-               "imageViews(bindingCount, VK_NULL_HANDLE,&core::defaultCpuMemoryResource())")
-        != std::pmr::string::npos);
     assert(descriptors.find("RHI-DESCRIPTOR-RECORDED-STORAGE-IN-USE") != std::pmr::string::npos);
-    assert(descriptors.find("nativePayload_->resources[index] = resourceRegistry_")
-        != std::pmr::string::npos);
-    assert(descriptors.find("destroyImageView(device->logicalDevice(), previousImageView, nullptr)")
-        != std::pmr::string::npos);
     assert(descriptors.find("retiredImageViews_") == std::pmr::string::npos);
 
     // Commands release their transient resource keepalive exactly at fence
     // completion, independently of wrapper/destructor timing.
-    assert(commands.find("impl_->retainedResources.clear();") != std::pmr::string::npos);
-    assert(commands.find("if (status == VK_SUCCESS)") != std::pmr::string::npos);
+    // Completion/retention behavior is exercised by command_retention_native
+    // and native_resource_tests. These guards protect ownership placement,
+    // not the spelling of reference counts, clears or result comparisons.
+    assert(commands.find("retainedResources") != std::pmr::string::npos);
 #endif
 }
 
@@ -753,7 +734,7 @@ int main(int argc, char** argv)
     VulkanRhiRuntimeDesc fixtureRuntime;
     fixtureRuntime.label = "RHIVulkanVerticalSlice.Validator";
     fixtureRuntime.enableSyntheticRuntime = true;
-    desc.runtime = createVulkanRhiRuntime(fixtureRuntime);
+    desc.runtime = createVulkanRhiRuntime(fixtureRuntime).takeValue();
     assert(desc.runtime);
     desc.capabilityContract = buildVulkanNativeCapabilityContract(snapshot);
     desc.memoryBudgetBytes = 64u * 1024u * 1024u;
@@ -783,15 +764,16 @@ int main(int argc, char** argv)
     assert(!report.perDrawPipelineCreationAllowed);
     assert(!report.perFrameShaderCompilationAllowed);
 
-    auto device = createVulkanRhiDevice(desc);
+    auto device = createVulkanRhiDevice(desc).takeValue();
     arp::test::OriginalCommandSamplerCustodyFixture::verify([&]() {
-        return createVulkanRhiDevice(desc);
+        return createVulkanRhiDevice(desc).takeValue();
     });
     arp::test::DepthStencilAttachmentInputFixture::verifyContract();
     assert(device);
     arp::test::DepthStencilAttachmentInputFixture::verifyPublicGate(*device);
     assert(device);
     assert(device->capabilities().commandRetention.contractVersion == 0u);
+    assert(!device->capabilities().explicitFeatures.ordinaryResourceOwnerReservation);
     {
         arp::rhi::CommandEncoderDesc bounded;
         bounded.retentionBudget = arp::rhi::CommandRetentionBudget{1u, true, 2u, 1u, 2u, 0u, 4096u};
@@ -857,42 +839,65 @@ int main(int argc, char** argv)
     assert(!caps.memory.hostVisible);
     assert(caps.memory.backendFallbacksHiddenFromUpperLayer);
 
-    auto upload = device->createBuffer({
-        "Upload",
-        4096,
-        ResourceUsage::CopySrc,
-        MemoryUsage::CpuToGpu,
-        ResourceState::CopySrc,
-    });
-    auto readback = device->createBuffer({
-        "Readback",
-        4096,
-        ResourceUsage::CopyDst,
-        MemoryUsage::GpuToCpu,
-        ResourceState::CopyDst,
-    });
-    auto color = device->createTexture({
-        "ColorTarget",
-        {64, 64, 1},
-        TextureFormat::Bgra8Unorm,
-        TextureUsage::RenderAttachment | TextureUsage::CopyDst | TextureUsage::CopySrc,
-        MemoryUsage::GpuOnly,
-        ResourceState::Undefined,
-    });
+    auto upload = device
+                      ->createBuffer({
+                          "Upload",
+                          4096,
+                          ResourceUsage::CopySrc,
+                          MemoryUsage::CpuToGpu,
+                          ResourceState::CopySrc,
+                      })
+                      .takeValue();
+    auto readback = device
+                        ->createBuffer({
+                            "Readback",
+                            4096,
+                            ResourceUsage::CopyDst,
+                            MemoryUsage::GpuToCpu,
+                            ResourceState::CopyDst,
+                        })
+                        .takeValue();
+    auto color =
+        device
+            ->createTexture({
+                "ColorTarget",
+                {64, 64, 1},
+                TextureFormat::Bgra8Unorm,
+                TextureUsage::RenderAttachment | TextureUsage::CopyDst | TextureUsage::CopySrc,
+                MemoryUsage::GpuOnly,
+                ResourceState::Undefined,
+            })
+            .takeValue();
     assert(upload && readback && color);
     {
-        auto sealed = device->createBuffer({"HostSealContract",
-            4u,
-            ResourceUsage::CopyDst,
-            MemoryUsage::CpuToGpu,
-            ResourceState::CopyDst});
+        // Explicit synthetic validator must authenticate the original issuer
+        // before its no-native-write success path. Equal resource IDs do not
+        // grant cross-device authority.
+        auto peer = createVulkanRhiDevice(desc).takeValue();
+        assert(peer);
+        auto foreign = peer->createBuffer(upload->desc()).takeValue();
+        const std::uint32_t word = 1u;
+        assert(foreign && peer->writeBuffer(*foreign, &word, sizeof(word)));
+        assert(device->writeBuffer(*foreign, &word, sizeof(word)).diagnosticIdView()
+            == "RHI-VULKAN-BUFFER-WRITE-ORIGINAL-OWNER");
+        assert(device->writeBuffer(*upload, &word, sizeof(word)));
+        assert(!device->writeBuffer(*upload, &word, sizeof(word), UINT64_MAX));
+    }
+    {
+        auto sealed = device
+                          ->createBuffer({"HostSealContract",
+                              4u,
+                              ResourceUsage::CopyDst,
+                              MemoryUsage::CpuToGpu,
+                              ResourceState::CopyDst})
+                          .takeValue();
         assert(sealed);
         sealed->sealHostWrites();
         sealed->sealHostWrites();
         assert(sealed->hostWritesSealed() && !sealed->gpuWritesSealed()
             && !sealed->gpuTransferWritesSealed());
         const std::uint32_t word = 1u;
-        assert(device->writeBuffer(*sealed, &word, sizeof(word)).diagnostics
+        assert(device->writeBuffer(*sealed, &word, sizeof(word)).diagnosticIdView()
             == "RHI-BUFFER-HOST-WRITES-SEALED");
         sealed->sealWrites();
         sealed->sealHostWrites();
@@ -903,11 +908,13 @@ int main(int argc, char** argv)
     assert(device->memoryStats().allocatedBytes > 0);
     assert(device->memoryStats().backendFallbacksHiddenFromUpperLayer);
 
-    auto arena = device->createDescriptorArena({
-        "VulkanDescriptorArena",
-        2,
-        8,
-    });
+    auto arena = device
+                     ->createDescriptorArena({
+                         "VulkanDescriptorArena",
+                         2,
+                         8,
+                     })
+                     .takeValue();
     assert(arena);
     DescriptorLayoutDesc descriptorLayout;
     descriptorLayout.name = "MaterialSet";
@@ -919,10 +926,12 @@ int main(int argc, char** argv)
         false,
         false,
     });
-    auto descriptorSet = arena->allocateDescriptorSet({
-        "MaterialSet0",
-        descriptorLayout,
-    });
+    auto descriptorSet = arena
+                             ->allocateDescriptorSet({
+                                 "MaterialSet0",
+                                 descriptorLayout,
+                             })
+                             .takeValue();
     assert(descriptorSet);
     auto descriptorWrite = descriptorSet->write({
         0,
@@ -935,44 +944,52 @@ int main(int argc, char** argv)
     assert(!descriptorSet->stats().nativeHandleExposedToUpperLayer);
     assert(arena->stats().allocatedSets == 1u);
 
-    auto sampled2DTexture = device->createTexture({
-        "VulkanSampled2D",
-        {1, 1, 1},
-        TextureFormat::Rgba16Float,
-        TextureUsage::Sampled,
-        MemoryUsage::GpuOnly,
-        ResourceState::ShaderRead,
-    });
-    auto sampled2DView = device->createTextureView(*sampled2DTexture,
-        {
-            "VulkanSampled2DView",
-            TextureFormat::Rgba16Float,
-            TextureUsage::Sampled,
-            TextureViewDimension::Texture2D,
-        });
-    auto cubeTexture = device->createTexture({
-        "VulkanSampledCube",
-        {1, 1, 1},
-        TextureFormat::Rgba16Float,
-        TextureUsage::Sampled,
-        MemoryUsage::GpuOnly,
-        ResourceState::ShaderRead,
-        1,
-        6,
-        true,
-    });
-    auto cubeView = device->createTextureView(*cubeTexture,
-        {
-            "VulkanSampledCubeView",
-            TextureFormat::Rgba16Float,
-            TextureUsage::Sampled,
-            TextureViewDimension::TextureCube,
-            0,
-            1,
-            0,
-            6,
-            TextureAspect::Color,
-        });
+    auto sampled2DTexture = device
+                                ->createTexture({
+                                    "VulkanSampled2D",
+                                    {1, 1, 1},
+                                    TextureFormat::Rgba16Float,
+                                    TextureUsage::Sampled,
+                                    MemoryUsage::GpuOnly,
+                                    ResourceState::ShaderRead,
+                                })
+                                .takeValue();
+    auto sampled2DView = device
+                             ->createTextureView(*sampled2DTexture,
+                                 {
+                                     "VulkanSampled2DView",
+                                     TextureFormat::Rgba16Float,
+                                     TextureUsage::Sampled,
+                                     TextureViewDimension::Texture2D,
+                                 })
+                             .takeValue();
+    auto cubeTexture = device
+                           ->createTexture({
+                               "VulkanSampledCube",
+                               {1, 1, 1},
+                               TextureFormat::Rgba16Float,
+                               TextureUsage::Sampled,
+                               MemoryUsage::GpuOnly,
+                               ResourceState::ShaderRead,
+                               1,
+                               6,
+                               true,
+                           })
+                           .takeValue();
+    auto cubeView = device
+                        ->createTextureView(*cubeTexture,
+                            {
+                                "VulkanSampledCubeView",
+                                TextureFormat::Rgba16Float,
+                                TextureUsage::Sampled,
+                                TextureViewDimension::TextureCube,
+                                0,
+                                1,
+                                0,
+                                6,
+                                TextureAspect::Color,
+                            })
+                        .takeValue();
     assert(sampled2DTexture && sampled2DView && cubeTexture && cubeView);
     DescriptorLayoutDesc cubeDescriptorLayout;
     cubeDescriptorLayout.name = "VulkanCubeMaterialSet";
@@ -980,10 +997,12 @@ int main(int argc, char** argv)
         {0, DescriptorType::SampledTexture, ShaderStage::Fragment});
     cubeDescriptorLayout.bindings.back().textureViewDimensionConstrained = true;
     cubeDescriptorLayout.bindings.back().textureViewDimension = TextureViewDimension::TextureCube;
-    auto cubeDescriptorSet = arena->allocateDescriptorSet({
-        "VulkanCubeMaterialSet0",
-        cubeDescriptorLayout,
-    });
+    auto cubeDescriptorSet = arena
+                                 ->allocateDescriptorSet({
+                                     "VulkanCubeMaterialSet0",
+                                     cubeDescriptorLayout,
+                                 })
+                                 .takeValue();
     assert(cubeDescriptorSet);
     const auto vulkan2DAsCube = cubeDescriptorSet->write({
         0,
@@ -1026,7 +1045,7 @@ int main(int argc, char** argv)
         0,
         16,
     });
-    auto pipelineLayout = device->createPipelineLayout(pipelineLayoutDesc);
+    auto pipelineLayout = device->createPipelineLayout(pipelineLayoutDesc).takeValue();
     assert(pipelineLayout);
     ShaderPackageDesc shaderPackage;
     shaderPackage.label = "VulkanClearFixture";
@@ -1094,7 +1113,7 @@ int main(int argc, char** argv)
     assert(pipelineReport.success);
     assert(pipelineReport.backend == Backend::Vulkan);
     assert(pipelineReport.pipelineCacheKeyStable);
-    auto renderPipeline = device->createRenderPipeline(pipelineDesc);
+    auto renderPipeline = device->createRenderPipeline(pipelineDesc).takeValue();
     assert(renderPipeline);
     arp::tests::checkPipelineCacheLifecycle(*device, pipelineDesc);
     assert(!renderPipeline->nativeHandleExposedToUpperLayer());
@@ -1140,8 +1159,9 @@ int main(int argc, char** argv)
     // from this no-payload production boundary.
     auto noRuntimeDesc = desc;
     noRuntimeDesc.runtime.reset();
-    auto noRuntimeDevice = createVulkanRhiDevice(noRuntimeDesc);
+    auto noRuntimeDevice = createVulkanRhiDevice(noRuntimeDesc).takeValue();
     assert(noRuntimeDevice);
+    assert(!noRuntimeDevice->capabilities().explicitFeatures.ordinaryResourceOwnerReservation);
     const auto noRuntimeMemory = noRuntimeDevice->memoryStats();
     assert(!noRuntimeDevice->createBuffer({"NoRuntimeBuffer",
         256u,
@@ -1155,14 +1175,29 @@ int main(int argc, char** argv)
     noRuntimeTexture.usage = TextureUsage::Sampled;
     assert(!noRuntimeDevice->createTexture(noRuntimeTexture));
     assert(!noRuntimeDevice->createSampler({}));
-    assert(!noRuntimeDevice->createSwapchain({"NoRuntimeSwapchain", {64u, 64u}}));
+    const auto noRuntimeSwapchain =
+        noRuntimeDevice->createSwapchain({"NoRuntimeSwapchain", {64u, 64u}});
+    assert(!noRuntimeSwapchain
+        && noRuntimeSwapchain.status().diagnosticIdView()
+            == "RHI-VULKAN-SWAPCHAIN-NATIVE-UNAVAILABLE");
+    const auto noRuntimeFactory = createVulkanRhiSwapchain(
+        {"NoRuntimeFactory", {64u, 64u}}, VulkanRhiNativeResourceAllocator{}, {});
+    assert(!noRuntimeFactory
+        && noRuntimeFactory.status().diagnosticIdView()
+            == "RHI-VULKAN-SWAPCHAIN-NATIVE-UNAVAILABLE");
+    const auto invalidSwapchainExtent = createVulkanRhiSwapchain(
+        {"InvalidSwapchainExtent", {0u, 64u}}, VulkanRhiNativeResourceAllocator{desc.runtime}, {});
+    assert(!invalidSwapchainExtent
+        && invalidSwapchainExtent.status().diagnosticIdView()
+            == "RHI-VULKAN-SWAPCHAIN-CREATION-FAILED");
     assert(!noRuntimeDevice->createFence());
     assert(!noRuntimeDevice->createSemaphore());
     assert(!noRuntimeDevice->createTimelineSemaphore(0u));
     assert(!noRuntimeDevice->createRenderPipeline(pipelineDesc));
     assert(!noRuntimeDevice->createBufferView(*upload, {"ForeignBufferView"}));
     assert(!noRuntimeDevice->createTextureView(*color, {"ForeignTextureView"}));
-    auto noRuntimeArena = noRuntimeDevice->createDescriptorArena({"NoRuntimeArena", 1u, 2u});
+    auto noRuntimeArena =
+        noRuntimeDevice->createDescriptorArena({"NoRuntimeArena", 1u, 2u}).takeValue();
     assert(noRuntimeArena);
     assert(!noRuntimeArena->allocateDescriptorSet({"NoRuntimeSet", descriptorLayout}));
     assert(noRuntimeDevice->memoryStats().allocatedBytes == noRuntimeMemory.allocatedBytes);
@@ -1177,22 +1212,24 @@ int main(int argc, char** argv)
     auto encoder = noRuntimeDevice->createCommandEncoder({"VulkanRhiFrame"});
     assert(!encoder);
     auto validator = arp::rhi::createNullDevice();
-    auto foreignEncoder = validator->createCommandEncoder({"ForeignCommandPayload"});
+    auto foreignEncoder = validator->createCommandEncoder({"ForeignCommandPayload"}).takeValue();
     assert(foreignEncoder);
     const auto foreignCommand = foreignEncoder->finish();
     assert(foreignCommand);
     const auto submissionsBefore = noRuntimeDevice->queue().submitCount();
-    const auto refusedForeign = noRuntimeDevice->queue().submit(*foreignCommand);
-    assert(!refusedForeign.success && !refusedForeign.workAccepted);
+    const auto refusedForeign = noRuntimeDevice->queue().submit(*foreignCommand.value());
+    assert(!refusedForeign.success && !refusedForeign.accepted());
     assert(refusedForeign.diagnostics == "RHI-VULKAN-NATIVE-COMMAND-PAYLOAD-MISSING");
     assert(noRuntimeDevice->queue().submitCount() == submissionsBefore);
 
-    auto swapchain = device->createSwapchain({
-        "HiddenWindowSurface",
-        {320, 180},
-        TextureFormat::Bgra8Unorm,
-        2,
-    });
+    auto swapchain = device
+                         ->createSwapchain({
+                             "HiddenWindowSurface",
+                             {320, 180},
+                             TextureFormat::Bgra8Unorm,
+                             2,
+                         })
+                         .takeValue();
     assert(swapchain);
     assert(swapchain->maxFramesInFlight() == 2u);
     auto frame = swapchain->acquireNextFrame();

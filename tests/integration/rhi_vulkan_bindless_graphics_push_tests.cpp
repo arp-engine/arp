@@ -102,7 +102,7 @@ int main(int argc, char** argv)
             rhi::semantics::nativeBackendCapabilityContract(rhi::Backend::Vulkan);
         desc.requireNativeResourceAllocation = true;
         desc.memoryBudgetBytes = 64u * 1024u * 1024u;
-        auto device = rhi_vulkan::createVulkanRhiDevice(desc);
+        auto device = rhi_vulkan::createVulkanRhiDevice(desc).takeValue();
         auto data = Data::block(fault);
         test::VulkanOriginalBindlessGraphicsContentFixture observer;
         observer.execute = true;

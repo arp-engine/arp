@@ -68,7 +68,7 @@ if(NOT registry_text MATCHES "arp_register_script_aot_package_v5")
 endif()
 
 set(forbidden_patterns
-    "scriptvm/aot/legacy/"
+    "script/aot/legacy/"
     "AotModuleDescriptorV1"
     "AotFunctionDescriptorV1"
     "Interpreter"
@@ -76,10 +76,10 @@ set(forbidden_patterns
     "IrExecutorPrototypeLegacy"
     "executeAotFunction"
     "executeAotNativeValueFrameMachine"
-    "arp::scriptvm::Lexer"
-    "arp::scriptvm::Parser"
-    "arp::scriptvm::Compiler"
-    "arp::scriptvm::Vm::")
+    "arp::script::Lexer"
+    "arp::script::Parser"
+    "arp::script::Compiler"
+    "arp::script::Vm::")
 foreach(file IN LISTS text_files)
     # package.d is intentionally allowed to name source inputs for incremental
     # builds; it is not linked or loaded by the published runtime.

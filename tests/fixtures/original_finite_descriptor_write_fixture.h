@@ -5,10 +5,10 @@
 #include "original_command_native_closure_typed_fixture.h"
 #include "original_descriptor_buffer_binding_fixture.h"
 #include "original_descriptor_native_identity_fixture.h"
-#include "rhi/frontend/command_sources.h"
-#include "rhi/frontend/command_state.h"
-#include "rhi/frontend/descriptor_buffer_write_validation.h"
-#include "rhi/frontend/descriptor_state_copy.h"
+#include "rhi/frontend/command/command_sources.h"
+#include "rhi/frontend/command/command_state.h"
+#include "rhi/frontend/descriptor/descriptor_buffer_write_validation.h"
+#include "rhi/frontend/descriptor/descriptor_state_copy.h"
 #include "rhi/semantics/command_input_admission_lowering.h"
 #include "rhi/semantics/command_lowering.h"
 
@@ -43,7 +43,7 @@ public:
         desc.label = "original finite transaction test";
         desc.maxSets = 2u;
         desc.maxDescriptors = 4u;
-        arena = core::shareUnique(context.device->createOriginalDescriptorArena(desc));
+        arena = core::shareUnique(context.device->createOriginalDescriptorArena(desc).takeValue());
         assert(arena);
         allocateTarget(context);
     }
@@ -53,7 +53,7 @@ public:
         core::CpuMemoryQuotaScope scope(context.quotas[2]);
         rhi::DescriptorSetDesc set;
         set.layout = rhi::DescriptorStateCopy::copy(context.layout->desc().descriptorLayouts[0]);
-        descriptor = context.device->allocateOriginalDescriptorSet(arena, set);
+        descriptor = context.device->allocateOriginalDescriptorSet(arena, set).takeValue();
         assert(descriptor);
     }
 
@@ -279,7 +279,8 @@ public:
     {
         const auto& quota = writes[0].buffer->originalMetadataQuota();
         return c.device->diagnoseOriginalFiniteDescriptorSource(
-            {1u, true, descriptor->contentRevision(), quota->limitBytes()},
+            rhi::OriginalFiniteDescriptorSourceDiagnosticRequest{
+                1u, true, descriptor->contentRevision(), quota->limitBytes()},
             *descriptor,
             pipeline,
             0u,
@@ -674,7 +675,7 @@ public:
                 core::CpuMemoryQuotaScope scope(c.quotas[2]);
                 rhi::DescriptorSetDesc set;
                 set.layout = rhi::DescriptorStateCopy::copy(c.layout->desc().descriptorLayouts[0]);
-                candidate = c.device->allocateOriginalDescriptorSet(arena, set);
+                candidate = c.device->allocateOriginalDescriptorSet(arena, set).takeValue();
             }
             assert(candidate
                 && !c.device->beginOriginalFiniteDescriptorWrite(
@@ -875,8 +876,8 @@ public:
                                      .estimatedSizeBytes;
             if (dependencyLossCandidate) {
                 assert(c.lossQuota);
-                const auto loss = c.device->observeOriginalDeviceNativeLoss(id);
-                assert(loss && !id);
+                const auto loss = c.device->observeOriginalDeviceNativeLoss();
+                assert(loss);
                 typedState.nativeClosure =
                     rhi_webgpu::WebGpuCanonicalNativeClosure::prepareOriginalTypedLossBound(
                         typedState.transaction,
@@ -891,7 +892,7 @@ public:
                             bytes,
                             1u,
                             1u},
-                        *loss,
+                        loss.value(),
                         id);
                 assert(typedState.nativeClosure && !id);
             } else {
@@ -905,8 +906,8 @@ public:
                 if (c.lossQuota) {
                     const auto owners = typedState.nativeClosure->retainedOwnerCount();
                     typedState.nativeClosure.reset();
-                    const auto loss = c.device->observeOriginalDeviceNativeLoss(id);
-                    assert(loss && !id);
+                    const auto loss = c.device->observeOriginalDeviceNativeLoss();
+                    assert(loss);
                     OriginalDescriptorBufferBindingFixture::verifyNoHotQueries([&] {
                         assert(!CpuQuotaFactoryFixture::verifyHotNoAllocation(
                             std::array{c.lossQuota, quotas[0], quotas[1], quotas[2]},
@@ -947,7 +948,7 @@ public:
                             boundPressure,
                             std::is_same_v<Pipeline, rhi::ComputePipeline> ? "finite-compute"
                                                                            : "finite-graphics",
-                            &*loss);
+                            &loss.value());
                     assert(typedState.nativeClosure->retainedOwnerCount() == owners + 1u);
                     const auto limit = c.lossQuota->limitBytes();
                     c.lossQuota->setLimitBytes(limit - 1u);
@@ -1190,7 +1191,7 @@ public:
                 rhi::DescriptorSetDesc fields;
                 fields.layout = rhi::DescriptorStateCopy::copy(
                     pipeline->originalLayoutOwner()->desc().descriptorLayouts[0u]);
-                candidate = c.device->allocateOriginalDescriptorSet(arena, fields);
+                candidate = c.device->allocateOriginalDescriptorSet(arena, fields).takeValue();
             }
             assert(candidate);
             std::array<Source::Element, 2u> elements;
@@ -1344,7 +1345,7 @@ public:
             core::CpuMemoryQuotaScope scope(c.quotas[2]);
             rhi::DescriptorSetDesc set;
             set.layout = rhi::DescriptorStateCopy::copy(descriptor->layout());
-            dropped = c.device->allocateOriginalDescriptorSet(arena, set);
+            dropped = c.device->allocateOriginalDescriptorSet(arena, set).takeValue();
         }
         assert(dropped
             && !c.device->beginOriginalFiniteDescriptorWrite(

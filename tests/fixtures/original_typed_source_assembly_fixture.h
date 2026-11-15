@@ -1,7 +1,8 @@
 #pragma once
 #include "cpu_quota_factory_fixture.h"
 #include "original_command_table_binding_fixture.h"
-#include "rhi/frontend/command_state.h"
+#include "rhi/frontend/command/command_state.h"
+#include "rhi/frontend/descriptor/descriptor_state_copy.h"
 
 #include <cassert>
 #include <cstdio>
@@ -83,12 +84,12 @@ public:
             ad.label = "CanonicalTypedSourceArena";
             ad.maxSets = 2u;
             ad.maxDescriptors = 4u;
-            auto arena = core::shareUnique(device.createOriginalDescriptorArena(ad));
+            auto arena = core::shareUnique(device.createOriginalDescriptorArena(ad).takeValue());
             assert(arena);
             rhi::DescriptorSetDesc sd{"CanonicalTypedSet", rhi::DescriptorStateCopy::copy(layout)};
             const auto freshSet = [&] {
                 arena->reset();
-                auto set = device.allocateOriginalDescriptorSet(arena, sd);
+                auto set = device.allocateOriginalDescriptorSet(arena, sd).takeValue();
                 assert(set);
                 for (const auto& element : elements)
                     assert(set->write(element.write).success);
@@ -96,7 +97,7 @@ public:
             };
             const auto freshTable = [&] {
                 arena->reset();
-                auto table = device.allocateOriginalDescriptorTable(arena, tableDesc);
+                auto table = device.allocateOriginalDescriptorTable(arena, tableDesc).takeValue();
                 assert(table);
                 assert(table->write(tableElement.write).success);
                 return table;
@@ -188,14 +189,14 @@ public:
                 tableFactory);
             table.reset();
             arena->reset();
-            set = device.allocateOriginalDescriptorSet(arena, sd);
+            set = device.allocateOriginalDescriptorSet(arena, sd).takeValue();
             assert(set);
             for (const auto& element : elements)
                 assert(set->write(element.write).success);
             auto* mutableSet = set.get();
             auto setSource = setFactory();
             assert(setSource);
-            table = device.allocateOriginalDescriptorTable(arena, tableDesc);
+            table = device.allocateOriginalDescriptorTable(arena, tableDesc).takeValue();
             assert(table && table->write(tableElement.write).success);
             auto tableSource = tableFactory();
             assert(tableSource);

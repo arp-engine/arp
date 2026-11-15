@@ -39,6 +39,16 @@ def inspect_integral(controller, event):
         'minTransmittance': min(r[3] for r in records),
         'maxRadiance': max(max(r[:3]) for r in records),
         'finiteNonnegative': True, 'monotoneTransmittance': True}
+    result['lightDirectionIntensity'] = list(floats[168:172])
+    result['lightColor'] = list(floats[172:175])
+    expected_light = os.environ.get('ARP_FOG_EXPECT_LIGHT_JSON')
+    if expected_light:
+        expected = json.loads(expected_light)
+        actual = result['lightDirectionIntensity'] + result['lightColor']
+        assert len(expected) == len(actual)
+        error = max(abs(a - e) for a, e in zip(actual, expected))
+        assert error < 0.00001, (actual, expected, error)
+        result['lightProxyMaxAbsoluteError'] = error
     if os.environ.get('ARP_FOG_HOMOGENEOUS') == '1':
         assert floats[161] == 0 and floats[167] == 0, 'fixture must be homogeneous and isotropic'
         def world(x, y, depth):
@@ -100,7 +110,8 @@ def main():
         assert len(set(pixels)) >= 3, 'blank or constant output'
         bmp = os.path.splitext(path)[0] + '.bmp'
         write_bmp(bmp, target.width, target.height, pixels)
-        errors = [m.description for m in controller.GetDebugMessages() if 'Error' in str(m.severity)]
+        errors = [m.description for m in controller.GetDebugMessages()
+            if any(severity in str(m.severity) for severity in ('Error', 'High'))]
         assert not errors, errors
         counters = controller.FetchCounters([rd.GPUCounter.EventGPUDuration])
         report.update(width=target.width, height=target.height, screenshot=bmp,

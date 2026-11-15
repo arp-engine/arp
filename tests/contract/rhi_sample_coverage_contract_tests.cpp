@@ -1,3 +1,5 @@
+#include "rhi/frontend/pipeline/pipeline_lowering_input.h"
+#include "rhi/gpu_pipeline.h"
 #include "rhi/semantics/native_pipeline_state_lowering.h"
 
 #include <cassert>
@@ -19,10 +21,12 @@ int main()
         auto contract = nativeBackendCapabilityContract(backend);
         RenderPipelineDesc desc;
         desc.colorFormat = TextureFormat::Bgra8Unorm;
-        auto full = lowerRenderPipelineState(contract, desc);
+        auto full =
+            lowerRenderPipelineState(contract, ::arp::rhi::buildRenderPipelineLoweringInput(desc));
         assert(full.success);
         desc.multisample.sampleMask = 0u;
-        auto zero = lowerRenderPipelineState(contract, desc);
+        auto zero =
+            lowerRenderPipelineState(contract, ::arp::rhi::buildRenderPipelineLoweringInput(desc));
         if (backend == Backend::Metal) {
             assert(!zero.success);
             assert(zero.fallbackMode == FallbackMode::DiagnosticFailure);

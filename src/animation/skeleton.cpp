@@ -167,6 +167,17 @@ std::pmr::vector<Mat4> buildModelPose(
     }
 
     modelPose.resize(skeleton.joints.size());
+    buildModelPose(skeleton, localPose, modelPose);
+    return modelPose;
+}
+
+bool buildModelPose(const Skeleton& skeleton,
+    const std::pmr::vector<LocalTransform>& localPose,
+    std::pmr::vector<Mat4>& modelPose)
+{
+    if (!skeleton.valid() || localPose.size() != skeleton.joints.size()
+        || modelPose.size() != skeleton.joints.size())
+        return false;
     for (std::size_t index = 0; index < skeleton.joints.size(); ++index) {
         const auto localMatrix = toMatrix(localPose[index]);
         const auto parent = skeleton.joints[index].parentIndex;
@@ -174,7 +185,7 @@ std::pmr::vector<Mat4> buildModelPose(
             ? localMatrix
             : multiply(modelPose[static_cast<std::size_t>(parent)], localMatrix);
     }
-    return modelPose;
+    return true;
 }
 
 std::pmr::vector<Mat4> buildSkinMatrices(
@@ -185,12 +196,22 @@ std::pmr::vector<Mat4> buildSkinMatrices(
         return skinMatrices;
     }
 
-    skinMatrices.reserve(skeleton.joints.size());
-    for (std::size_t index = 0; index < skeleton.joints.size(); ++index) {
-        skinMatrices.push_back(
-            multiply(modelPose[index], skeleton.joints[index].inverseBindMatrix));
-    }
+    skinMatrices.resize(skeleton.joints.size());
+    buildSkinMatrices(skeleton, modelPose, skinMatrices);
     return skinMatrices;
+}
+
+bool buildSkinMatrices(const Skeleton& skeleton,
+    const std::pmr::vector<Mat4>& modelPose,
+    std::pmr::vector<Mat4>& skinMatrices)
+{
+    if (!skeleton.valid() || modelPose.size() != skeleton.joints.size()
+        || skinMatrices.size() != skeleton.joints.size())
+        return false;
+    for (std::size_t index = 0; index < skeleton.joints.size(); ++index) {
+        skinMatrices[index] = multiply(modelPose[index], skeleton.joints[index].inverseBindMatrix);
+    }
+    return true;
 }
 
 } // namespace animation

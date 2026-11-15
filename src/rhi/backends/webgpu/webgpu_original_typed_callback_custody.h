@@ -2,7 +2,7 @@
 
 #include "rhi/backends/webgpu/webgpu_canonical_callback_custody.h"
 #include "rhi/backends/webgpu/webgpu_original_typed_cold_command.h"
-#include "rhi/frontend/command_shader_validation.h"
+#include "rhi/frontend/command/command_shader_validation.h"
 #include "rhi/semantics/command_lowering.h"
 
 namespace arp::test {
@@ -70,8 +70,6 @@ public:
     }
 
 private:
-    std::weak_ptr<const void> stateForInspection() const noexcept { return state_; }
-
     const std::shared_ptr<State> state_;
     const Request request_;
 };

@@ -1,7 +1,7 @@
 #pragma once
 
-#include "rhi/frontend/descriptor_bound_descriptor_slots.h"
-#include "rhi/frontend/descriptor_resource_validation.h"
+#include "rhi/frontend/descriptor/descriptor_bound_descriptor_slots.h"
+#include "rhi/frontend/descriptor/descriptor_resource_validation.h"
 #include "rhi/gpu_device.h"
 #include "tests/fixtures/descriptor_array_contract.h"
 
@@ -24,9 +24,12 @@ inline void verifyDescriptorConsumptionObservers(
     DescriptorLayoutDesc layout;
     layout.name = "ConsumptionObservers";
     layout.bindings.push_back({0u, DescriptorType::SampledTexture, ShaderStage::Fragment});
-    auto set = arena.allocateDescriptorSet({"ConsumptionSet", layout});
-    auto table = arena.allocateDescriptorTable(
-        {"ConsumptionTable", DescriptorType::SampledTexture, ShaderStage::Fragment, 1u});
+    auto set = arena.allocateDescriptorSet({"ConsumptionSet", layout}).takeValue();
+    auto table =
+        arena
+            .allocateDescriptorTable(
+                {"ConsumptionTable", DescriptorType::SampledTexture, ShaderStage::Fragment, 1u})
+            .takeValue();
     assert(set && table);
     const DescriptorBindingWrite write{
         0u, DescriptorType::SampledTexture, liveView, DescriptorResourceKind::TextureView};
@@ -80,7 +83,7 @@ inline void verifyDescriptorConsumptionObservers(
     // Reset frees arena capacity; a same-shaped replacement cannot revive an
     // expired observer, even if its allocation reuses the same memory address.
     arena.reset();
-    set = arena.allocateDescriptorSet({"ConsumptionReplacement", layout});
+    set = arena.allocateDescriptorSet({"ConsumptionReplacement", layout}).takeValue();
     assert(set && set->write(write).success);
     assert(!slots.validateLiveBindings().success);
     for (std::uint32_t i = 0; i < BoundDescriptorSlots::kMaxTrackedSlots; ++i)
@@ -109,15 +112,15 @@ inline void verifyDescriptorArenaLifetime(
         0u, DescriptorType::SampledTexture, liveView, DescriptorResourceKind::TextureView};
     const DescriptorTableWrite tableWrite{
         0u, DescriptorType::SampledTexture, liveView, DescriptorResourceKind::TextureView};
-    auto set = arena->allocateDescriptorSet(setDesc);
-    auto table = arena->allocateDescriptorTable(tableDesc);
+    auto set = arena->allocateDescriptorSet(setDesc).takeValue();
+    auto table = arena->allocateDescriptorTable(tableDesc).takeValue();
     assert(set && table);
     assert(set->write(write).success && table->write(tableWrite).success);
     assert(set->isCurrentAllocation() && table->isCurrentAllocation());
     arena->reset();
     assert(!set->isCurrentAllocation() && !table->isCurrentAllocation());
-    auto currentSet = arena->allocateDescriptorSet(setDesc);
-    auto currentTable = arena->allocateDescriptorTable(tableDesc);
+    auto currentSet = arena->allocateDescriptorSet(setDesc).takeValue();
+    auto currentTable = arena->allocateDescriptorTable(tableDesc).takeValue();
     assert(currentSet && currentTable);
     assert(currentSet->write(write).success && currentTable->write(tableWrite).success);
     assert(currentSet->validateBinding(0u).success);
@@ -159,13 +162,15 @@ inline void verifyDescriptorParentValidity(rhi::DescriptorArena& arena,
     DescriptorLayoutDesc layout;
     layout.name = "ParentValidity";
     layout.bindings.push_back({0u, type, ShaderStage::Fragment});
-    auto set = arena.allocateDescriptorSet({"ParentSet", layout});
-    auto unwritten = arena.allocateDescriptorSet({"ParentUnwritten", layout});
+    auto set = arena.allocateDescriptorSet({"ParentSet", layout}).takeValue();
+    auto unwritten = arena.allocateDescriptorSet({"ParentUnwritten", layout}).takeValue();
     auto table = includeTables
         ? arena.allocateDescriptorTable({"ParentTable", type, ShaderStage::Fragment, 1u})
+              .takeValue()
         : nullptr;
     auto emptyTable = includeTables
         ? arena.allocateDescriptorTable({"ParentEmptyTable", type, ShaderStage::Fragment, 1u})
+              .takeValue()
         : nullptr;
     assert(parent && set && unwritten && (!includeTables || (table && emptyTable)));
     if (!includeTables) {
@@ -245,13 +250,14 @@ inline void verifyDescriptorParentLiveness(rhi::GpuDevice& device, bool inputAtt
             usage,
             MemoryUsage::GpuOnly,
             ResourceState::ShaderRead};
-        auto parent = device.createTexture(desc), replacement = device.createTexture(desc);
+        auto parent = device.createTexture(desc).takeValue(),
+             replacement = device.createTexture(desc).takeValue();
         assert(parent && replacement && parent->id() != replacement->id());
         TextureViewDesc viewDesc;
         viewDesc.usage = usage;
-        auto view = device.createTextureView(*parent, viewDesc);
-        auto newView = device.createTextureView(*replacement, viewDesc);
-        auto arena = device.createDescriptorArena({"ParentArena", 4u, 4u});
+        auto view = device.createTextureView(*parent, viewDesc).takeValue();
+        auto newView = device.createTextureView(*replacement, viewDesc).takeValue();
+        auto arena = device.createDescriptorArena({"ParentArena", 4u, 4u}).takeValue();
         assert(view && newView && arena);
         verifyDescriptorParentValidity(*arena,
             parent,
@@ -259,15 +265,15 @@ inline void verifyDescriptorParentLiveness(rhi::GpuDevice& device, bool inputAtt
             newView->id(),
             type,
             type != DescriptorType::InputAttachment || inputAttachmentTables);
-        auto laterParent = device.createTexture(desc);
+        auto laterParent = device.createTexture(desc).takeValue();
         assert(laterParent && laterParent->id() != view->textureId());
-        auto laterView = device.createTextureView(*laterParent, viewDesc);
+        auto laterView = device.createTextureView(*laterParent, viewDesc).takeValue();
         assert(laterView);
         arena->reset();
         DescriptorLayoutDesc layout;
         layout.name = "LaterParent";
         layout.bindings.push_back({0u, type, ShaderStage::Fragment});
-        auto fresh = arena->allocateDescriptorSet({"LaterParentSet", layout});
+        auto fresh = arena->allocateDescriptorSet({"LaterParentSet", layout}).takeValue();
         assert(fresh);
         const DescriptorBindingWrite orphan{
             0u, type, view->id(), DescriptorResourceKind::TextureView};
@@ -287,17 +293,19 @@ inline void verifyDescriptorWrapperLiveness(
     verifyDescriptorArrayDevice(device);
     verifyDescriptorParentLiveness(device, inputAttachmentTables);
     // Three scalar sets plus one scalar table; Null counts both in maxSets.
-    auto arena = device.createDescriptorArena({"LivenessArena", 4u, 4u});
+    auto arena = device.createDescriptorArena({"LivenessArena", 4u, 4u}).takeValue();
     assert(arena);
     DescriptorLayoutDesc bufferLayout;
     bufferLayout.name = "LivenessBuffer";
     bufferLayout.bindings.push_back({0u, DescriptorType::UniformBuffer, ShaderStage::Vertex});
-    auto buffer = device.createBuffer({"LivenessBuffer",
-        256u,
-        ResourceUsage::UniformBuffer,
-        MemoryUsage::CpuToGpu,
-        ResourceState::ShaderRead});
-    auto bufferSet = arena->allocateDescriptorSet({"LivenessBufferSet", bufferLayout});
+    auto buffer = device
+                      .createBuffer({"LivenessBuffer",
+                          256u,
+                          ResourceUsage::UniformBuffer,
+                          MemoryUsage::CpuToGpu,
+                          ResourceState::ShaderRead})
+                      .takeValue();
+    auto bufferSet = arena->allocateDescriptorSet({"LivenessBufferSet", bufferLayout}).takeValue();
     assert(buffer && bufferSet);
     assert(validateDescriptorResources(*bufferSet, DescriptorContentRequirement::WrittenElements)
             .success);
@@ -318,23 +326,28 @@ inline void verifyDescriptorWrapperLiveness(
     assert(!validateDescriptorResources(*bufferSet, DescriptorContentRequirement::WrittenElements)
             .success);
 
-    auto texture = device.createTexture({"LivenessTexture",
-        {8u, 8u, 1u},
-        TextureFormat::Rgba8Unorm,
-        TextureUsage::Sampled,
-        MemoryUsage::GpuOnly,
-        ResourceState::ShaderRead});
+    auto texture = device
+                       .createTexture({"LivenessTexture",
+                           {8u, 8u, 1u},
+                           TextureFormat::Rgba8Unorm,
+                           TextureUsage::Sampled,
+                           MemoryUsage::GpuOnly,
+                           ResourceState::ShaderRead})
+                       .takeValue();
     assert(texture);
     TextureViewDesc viewDesc;
     viewDesc.usage = TextureUsage::Sampled;
-    auto view = device.createTextureView(*texture, viewDesc);
+    auto view = device.createTextureView(*texture, viewDesc).takeValue();
     assert(view);
     DescriptorLayoutDesc textureLayout;
     textureLayout.name = "LivenessTexture";
     textureLayout.bindings.push_back({0u, DescriptorType::SampledTexture, ShaderStage::Fragment});
-    auto set = arena->allocateDescriptorSet({"LivenessTextureSet", textureLayout});
-    auto table = arena->allocateDescriptorTable(
-        {"LivenessTextureTable", DescriptorType::SampledTexture, ShaderStage::Fragment, 1u});
+    auto set = arena->allocateDescriptorSet({"LivenessTextureSet", textureLayout}).takeValue();
+    auto table =
+        arena
+            ->allocateDescriptorTable(
+                {"LivenessTextureTable", DescriptorType::SampledTexture, ShaderStage::Fragment, 1u})
+            .takeValue();
     assert(set && table);
     const DescriptorBindingWrite viewWrite{
         0u, DescriptorType::SampledTexture, view->id(), DescriptorResourceKind::TextureView};
@@ -355,7 +368,7 @@ inline void verifyDescriptorWrapperLiveness(
         !validateDescriptorResources(*set, DescriptorContentRequirement::WrittenElements).success);
     assert(!validateDescriptorResources(*table, DescriptorContentRequirement::WrittenElements)
             .success);
-    auto replacement = device.createTextureView(*texture, viewDesc);
+    auto replacement = device.createTextureView(*texture, viewDesc).takeValue();
     assert(replacement && replacement->id() != viewWrite.resource);
     assert(!set->validateBinding(0u).success && !table->validateDescriptor(0u).success);
     assert(
@@ -371,11 +384,12 @@ inline void verifyDescriptorWrapperLiveness(
                 DescriptorResourceKind::TextureView})
             .success);
     assert(set->validateBinding(0u).success && table->validateDescriptor(0u).success);
-    auto sampler = device.createSampler({});
+    auto sampler = device.createSampler({}).takeValue();
     DescriptorLayoutDesc samplerLayout;
     samplerLayout.name = "LivenessSampler";
     samplerLayout.bindings.push_back({0u, DescriptorType::Sampler, ShaderStage::Fragment});
-    auto samplerSet = arena->allocateDescriptorSet({"LivenessSamplerSet", samplerLayout});
+    auto samplerSet =
+        arena->allocateDescriptorSet({"LivenessSamplerSet", samplerLayout}).takeValue();
     assert(sampler && samplerSet);
     const DescriptorBindingWrite samplerWrite{
         0u, DescriptorType::Sampler, sampler->id(), DescriptorResourceKind::Sampler};

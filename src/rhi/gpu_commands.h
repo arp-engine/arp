@@ -2,10 +2,15 @@
 
 #include "core/api.h"
 #include "core/memory/cpu_allocator.h"
-#include "rhi/frontend/indirect_sequence_range.h"
-#include "rhi/frontend/resource_barrier_values.h"
+#include "core/ownership/lifetime_epoch.h"
+#include "rhi/frontend/model/attachment_operations.h"
+#include "rhi/frontend/model/command_encoder_desc.h"
+#include "rhi/frontend/model/command_scalar_types.h"
+#include "rhi/frontend/model/resource_barrier_values.h"
+#include "rhi/frontend/model/transfer_policy.h"
 #include "rhi/gpu_descriptors.h"
 #include "rhi/gpu_pipeline.h"
+#include "rhi/gpu_result.h"
 
 #include <cstdint>
 #include <memory>
@@ -20,78 +25,10 @@ class QueryPool;
 class BindlessPreparedGraphicsBinding;
 class BindlessAccessDeclarations;
 class GpuFence;
-
-struct CommandEncoderDesc {
-    std::pmr::string label;
-    // Preparation-time reservations. Zero disables indexed command retention.
-    std::uint32_t maxBindlessPipelines = 0;
-    std::uint32_t maxBindlessSnapshots = 0;
-    // Number of indirect access declarations retained by an indexed render pass.
-    std::uint32_t maxBindlessIndirectAccesses = 0;
-    // Prepared closed processors and their distinct fault reports per command.
-    std::uint32_t maxBindlessIndirectProcessors = 0;
-    // Complete retained intent for PreparedGraphicsPassFaultScope/1.
-    std::uint32_t maxBindlessGraphicsAccesses = 0;
-    // Explicit optional contract. Absence grants no ordinary retention bound.
-    std::optional<CommandRetentionBudget> retentionBudget;
-    std::optional<PrototypeCommandBatchBudget> prototypeBatch;
-};
-
-enum class LoadOp { Load, Clear, DontCare };
-
-enum class StoreOp { Store, DontCare };
-
-struct RenderPassColorAttachmentDesc {
-    std::pmr::string label;
-    GpuResourceId target;
-    TextureFormat format = TextureFormat::Unknown;
-    LoadOp loadOp = LoadOp::Load;
-    StoreOp storeOp = StoreOp::Store;
-    bool hasResolveTarget = false;
-    GpuResourceId resolveTarget;
-    Color clearColor;
-};
-
-struct RenderPassDepthStencilAttachmentDesc {
-    std::pmr::string label;
-    GpuResourceId target;
-    TextureFormat format = TextureFormat::Unknown;
-    LoadOp depthLoadOp = LoadOp::Load;
-    StoreOp depthStoreOp = StoreOp::Store;
-    LoadOp stencilLoadOp = LoadOp::Load;
-    StoreOp stencilStoreOp = StoreOp::Store;
-    // DepthStencilAttachmentInput/1. Clear values are L2 intent, including
-    // when the selected load operation does not consume them. Read-only
-    // enforcement requires a complete pass/pipeline proof and currently fails
-    // closed on every backend.
-    float depthClearValue = 1.0f;
-    std::uint32_t stencilClearValue = 0u;
-    bool depthReadOnly = false;
-    bool stencilReadOnly = false;
-};
-
-struct RenderPassDesc {
-    std::pmr::string colorTargetName;
-    std::pmr::string label;
-    std::pmr::vector<RenderPassColorAttachmentDesc> colorAttachments;
-    bool hasDepthStencilAttachment = false;
-    RenderPassDepthStencilAttachmentDesc depthStencilAttachment;
-
-    /// Multi-subpass layout. Empty (default) = single subpass with all color
-    /// attachments + depth (existing behavior). Non-empty = explicit subpass
-    /// layout; the backend creates a render pass with subpassCount > 1 and
-    /// the executor calls nextSubpass() between subpass recordings.
-    std::pmr::vector<SubpassDesc> subpasses;
-    /// Dependencies between subpasses (tile-local barriers). Ignored when
-    /// `subpasses` is empty.
-    std::pmr::vector<SubpassDependency> subpassDependencies;
-    /// Explicit opt-in for rendering to a 2D texture-array view. Every color,
-    /// resolve, and depth attachment must expose the same layer count greater
-    /// than one, and the selected fragment entry point must declare the
-    /// render-target-array-index ABI. A multi-layer view is never interpreted
-    /// as layered rendering implicitly.
-    bool layeredRendering = false;
-};
+class DeviceDiagnosticChannel;
+class DeviceRuntime;
+class GpuDevice;
+class RecordingLifecycle;
 
 struct ComputePassDesc {
     std::pmr::string label;
@@ -126,8 +63,6 @@ struct RenderBundleDesc {
     TextureFormat depthStencilFormat = TextureFormat::Unknown;
     std::uint32_t sampleCount = 1u;
 };
-
-enum class IndexFormat { Uint16, Uint32 };
 
 // PushConstant command descriptor — L2 contract entry point.
 //
@@ -250,11 +185,6 @@ struct UploadBufferDesc {
     std::uint64_t frameSerial = 0;
 };
 
-/// Explicit L2 staging row-pitch contract shared by Null, Vulkan, Metal and
-/// WebGPU texture upload lowerings. Callers pack staging rows to this value;
-/// backend-owned copies then consume the same declared layout.
-inline constexpr std::uint32_t kTextureUploadRowPitchAlignment = 256u;
-
 struct UploadTextureDesc {
     std::pmr::string label;
     GpuResourceId destinationTexture;
@@ -316,23 +246,53 @@ struct ReadbackTextureDesc {
     std::uint64_t destinationOffsetBytes = 0;
 };
 
-enum class CommandValidationStatus {
-    Success,
-    DiagnosticFailure,
-    Deferred,
-};
-
-struct CommandValidationResult {
-    bool success = false;
-    std::pmr::string diagnostics;
-    std::uint32_t recordedCommandCount = 0;
-    CommandValidationStatus status = CommandValidationStatus::DiagnosticFailure;
-    std::pmr::string diagnosticId;
-
-    bool isDeferred() const noexcept
+class CommandValidationResult final {
+public:
+    static CommandValidationResult recorded(std::uint32_t count = 0u) noexcept
     {
-        return !success && status == CommandValidationStatus::Deferred;
+        return CommandValidationResult(Status::success(), count, false);
     }
+
+    static CommandValidationResult failure(Status status, std::uint32_t count = 0u)
+    {
+        return rejected(std::move(status), count, false);
+    }
+
+    static CommandValidationResult failure(std::string_view diagnosticId, std::uint32_t count = 0u)
+    {
+        return failure(Status::failure(diagnosticId), count);
+    }
+
+    static CommandValidationResult deferred(Status status, std::uint32_t count)
+    {
+        return rejected(std::move(status), count, true);
+    }
+
+    bool ok() const noexcept { return status_.ok(); }
+
+    explicit operator bool() const noexcept { return ok(); }
+
+    const Status& status() const noexcept { return status_; }
+
+    std::uint32_t recordedCommandCount() const noexcept { return recordedCommandCount_; }
+
+    bool isDeferred() const noexcept { return deferred_; }
+
+private:
+    static CommandValidationResult rejected(Status status, std::uint32_t count, bool deferred)
+    {
+        if (status)
+            throw core::DiagnosticError("RHI-COMMAND-FAILURE-STATUS-REQUIRED");
+        return CommandValidationResult(std::move(status), count, deferred);
+    }
+
+    CommandValidationResult(Status status, std::uint32_t count, bool deferred) noexcept
+        : status_(std::move(status)), recordedCommandCount_(count), deferred_(deferred)
+    {}
+
+    Status status_;
+    std::uint32_t recordedCommandCount_;
+    bool deferred_;
 };
 
 class ARP_API CommandBuffer {
@@ -342,23 +302,37 @@ public:
     virtual void* queryInterface(std::string_view) noexcept { return nullptr; }
 
     virtual std::uint32_t commandCount() const = 0;
-
-    // An exact command-owned native completion, prepared before submission.
-    // Empty retains the existing caller-fence contract. Never host signaled.
-    virtual std::shared_ptr<GpuFence> ownedSubmissionFence() const { return {}; }
 };
 
 class ARP_API RenderBundle {
 public:
+    RenderBundle() = default;
+    RenderBundle(const RenderBundle&) = delete;
+    RenderBundle& operator=(const RenderBundle&) = delete;
     virtual ~RenderBundle() = default;
     virtual std::uint32_t commandCount() const = 0;
+
+private:
+    friend class RenderBundleEncoder;
+    friend class RecordingLifecycle;
+    core::LifetimeObserver<const GpuDevice> device_;
+    std::uint64_t deviceGeneration_ = 0u;
 };
 
 class ARP_API SecondaryCommandBuffer {
 public:
+    SecondaryCommandBuffer() = default;
+    SecondaryCommandBuffer(const SecondaryCommandBuffer&) = delete;
+    SecondaryCommandBuffer& operator=(const SecondaryCommandBuffer&) = delete;
     virtual ~SecondaryCommandBuffer() = default;
     virtual std::uint32_t commandCount() const = 0;
     virtual bool softSecondary() const = 0;
+
+private:
+    friend class SecondaryCommandEncoder;
+    friend class RecordingLifecycle;
+    core::LifetimeObserver<const GpuDevice> device_;
+    std::uint64_t deviceGeneration_ = 0u;
 };
 
 class ARP_API RenderPassEncoder {
@@ -404,7 +378,8 @@ public:
     virtual CommandValidationResult bindTessellationFactorBuffer(
         const GpuBuffer&, std::uint64_t, std::uint32_t)
     {
-        return {false, "RHI tessellation factor buffer lowering is unavailable", 0};
+        return arp::rhi::CommandValidationResult::failure(
+            "RHI tessellation factor buffer lowering is unavailable", 0);
     }
 
     virtual CommandValidationResult bindDescriptorSet(std::uint32_t set,
@@ -445,26 +420,6 @@ public:
         std::uint32_t drawCount,
         std::uint32_t stride) = 0;
 
-    /// SingleRecordIndirectSequence/1: ordered GPU argument reads with the
-    /// identity of separate single draws. No native multi-draw capability,
-    /// CPU readback or per-record state changes. Full range preflight first.
-    virtual CommandValidationResult drawIndexedIndirectSequence(
-        const GpuBuffer& buffer, std::uint64_t offset, std::uint32_t count, std::uint32_t stride)
-    {
-        const IndexedIndirectSequenceRange range(buffer.desc(), offset, count, stride);
-        if (!range.valid())
-            return {false, "RHI-INDIRECT-SEQUENCE-RANGE-INVALID", 0u};
-        CommandValidationResult result{};
-        for (std::uint32_t ordinal = 0; ordinal < count; ++ordinal) {
-            std::uint64_t address = 0;
-            range.offset(ordinal, address);
-            result = drawIndexedIndirect(buffer, address, 1u, stride);
-            if (!result.success)
-                return result;
-        }
-        return result;
-    }
-
     /// Indirect draw with GPU-provided draw count. Reads up to maxDrawCount
     /// DrawIndexedIndirectCommand records from argsBuffer (starting at
     /// argsOffset), but the actual draw count is read from countBuffer
@@ -492,7 +447,8 @@ public:
     /// reinterpreted as a statistics pool.
     virtual CommandValidationResult writePipelineStatistics(const QueryPool&, std::uint32_t)
     {
-        return {false, "RHI pipeline-statistics query lowering is unavailable", 0};
+        return arp::rhi::CommandValidationResult::failure(
+            "RHI pipeline-statistics query lowering is unavailable", 0);
     }
 
     /// Advance to the next subpass. Must be called between subpass recordings
@@ -544,7 +500,8 @@ public:
 
     virtual CommandValidationResult writePipelineStatistics(const QueryPool&, std::uint32_t)
     {
-        return {false, "RHI pipeline-statistics query lowering is unavailable", 0};
+        return arp::rhi::CommandValidationResult::failure(
+            "RHI pipeline-statistics query lowering is unavailable", 0);
     }
 
     virtual CommandValidationResult end() = 0;
@@ -573,7 +530,8 @@ public:
     /// must preserve the same topology/attachment compatibility contract.
     virtual CommandValidationResult setPipeline(const RenderPipeline&)
     {
-        return {false, "RHI render-bundle pipeline lowering is unavailable", 0};
+        return arp::rhi::CommandValidationResult::failure(
+            "RHI render-bundle pipeline lowering is unavailable", 0);
     }
 
     /// Native render bundles capture vertex-buffer state. The consuming pass
@@ -581,13 +539,15 @@ public:
     virtual CommandValidationResult bindVertexBuffer(
         std::uint32_t, const GpuBuffer&, std::uint64_t = 0)
     {
-        return {false, "RHI render-bundle vertex-buffer lowering is unavailable", 0};
+        return arp::rhi::CommandValidationResult::failure(
+            "RHI render-bundle vertex-buffer lowering is unavailable", 0);
     }
 
     virtual CommandValidationResult bindDescriptorSet(
         std::uint32_t, const DescriptorSet&, const std::uint32_t* = nullptr, std::uint32_t = 0)
     {
-        return {false, "RHI render-bundle descriptor-set lowering is unavailable", 0};
+        return arp::rhi::CommandValidationResult::failure(
+            "RHI render-bundle descriptor-set lowering is unavailable", 0);
     }
 
     /// Bind the dedicated tessellation-factor buffer for a PatchList bundle.
@@ -598,7 +558,8 @@ public:
     virtual CommandValidationResult bindTessellationFactorBuffer(
         const GpuBuffer&, std::uint64_t, std::uint32_t)
     {
-        return {false, "RHI render-bundle tessellation factor buffer lowering is unavailable", 0};
+        return arp::rhi::CommandValidationResult::failure(
+            "RHI render-bundle tessellation factor buffer lowering is unavailable", 0);
     }
 
     /// Index-buffer state belongs to the bundle because native indirect
@@ -606,7 +567,8 @@ public:
     virtual CommandValidationResult bindIndexBuffer(
         const GpuBuffer&, IndexFormat, std::uint64_t = 0)
     {
-        return {false, "RHI render-bundle index-buffer lowering is unavailable", 0};
+        return arp::rhi::CommandValidationResult::failure(
+            "RHI render-bundle index-buffer lowering is unavailable", 0);
     }
 
     virtual CommandValidationResult drawIndexed(std::uint32_t indexCount,
@@ -618,7 +580,17 @@ public:
         std::uint32_t instanceCount,
         std::uint32_t firstVertex,
         std::uint32_t firstInstance) = 0;
-    virtual arp::core::UniquePtr<RenderBundle> finish() = 0;
+    Result<core::UniquePtr<RenderBundle>> finish();
+
+protected:
+    Status recordingAvailability() const noexcept;
+    virtual Result<core::UniquePtr<RenderBundle>> executeFinish() = 0;
+
+private:
+    friend class DeviceRuntime;
+    core::LifetimeObserver<const GpuDevice> device_;
+    std::uint64_t deviceGeneration_ = 0u;
+    std::shared_ptr<const DeviceDiagnosticChannel> diagnostics_;
 };
 
 class ARP_API SecondaryCommandEncoder {
@@ -631,7 +603,8 @@ public:
     virtual CommandValidationResult bindTessellationFactorBuffer(
         const GpuBuffer&, std::uint64_t, std::uint32_t)
     {
-        return {false, "RHI secondary tessellation factor buffer lowering is unavailable", 0};
+        return arp::rhi::CommandValidationResult::failure(
+            "RHI secondary tessellation factor buffer lowering is unavailable", 0);
     }
 
     // AtomicFullBlockPush profile requires non-null data.
@@ -661,7 +634,17 @@ public:
         std::uint32_t instanceCount,
         std::uint32_t firstVertex,
         std::uint32_t firstInstance) = 0;
-    virtual arp::core::UniquePtr<SecondaryCommandBuffer> finish() = 0;
+    Result<core::UniquePtr<SecondaryCommandBuffer>> finish();
+
+protected:
+    Status recordingAvailability() const noexcept;
+    virtual Result<core::UniquePtr<SecondaryCommandBuffer>> executeFinish() = 0;
+
+private:
+    friend class DeviceRuntime;
+    core::LifetimeObserver<const GpuDevice> device_;
+    std::uint64_t deviceGeneration_ = 0u;
+    std::shared_ptr<const DeviceDiagnosticChannel> diagnostics_;
 };
 
 class ARP_API CommandEncoder {
@@ -679,9 +662,8 @@ public:
     virtual CommandValidationResult prepareBindlessGraphicsPass(
         std::shared_ptr<const BindlessPreparedGraphicsBinding>, const BindlessAccessDeclarations&)
     {
-        return {false,
-            "RHI-BINDLESS-GRAPHICS-PASS-SCOPE-UNAVAILABLE",
-            lastValidation().recordedCommandCount};
+        return arp::rhi::CommandValidationResult::failure(
+            "RHI-BINDLESS-GRAPHICS-PASS-SCOPE-UNAVAILABLE", recordedCommandCount());
     }
 
     virtual ResourceBarrierResult transition(
@@ -700,58 +682,80 @@ public:
     virtual ResourceBarrierResult memoryBarrier(
         GpuBuffer& buffer, const ResourceMemoryBarrierDesc& desc)
     {
-        ResourceBarrierResult result;
-        result.resource = buffer.id();
-        result.before = buffer.state();
-        result.after = buffer.state();
-        result.sourceStages = desc.sourceStages;
-        result.destinationStages = desc.destinationStages;
-        result.sourceAccess = desc.sourceAccess;
-        result.destinationAccess = desc.destinationAccess;
-        result.stageAccessAware = true;
-        result.diagnostics = "RHI-RESOURCE-MEMORY-BARRIER-UNSUPPORTED";
-        return result;
+        const auto state = buffer.state();
+        return {Status::failure("RHI-RESOURCE-MEMORY-BARRIER-UNSUPPORTED"),
+            buffer.id(),
+            state,
+            state,
+            false,
+            true,
+            desc.sourceStages,
+            desc.destinationStages,
+            desc.sourceAccess,
+            desc.destinationAccess};
     }
 
     virtual ResourceBarrierResult memoryBarrier(
         GpuTexture& texture, const ResourceMemoryBarrierDesc& desc)
     {
-        ResourceBarrierResult result;
-        result.resource = texture.id();
-        result.before = texture.state();
-        result.after = texture.state();
-        result.sourceStages = desc.sourceStages;
-        result.destinationStages = desc.destinationStages;
-        result.sourceAccess = desc.sourceAccess;
-        result.destinationAccess = desc.destinationAccess;
-        result.stageAccessAware = true;
-        result.diagnostics = "RHI-RESOURCE-MEMORY-BARRIER-UNSUPPORTED";
-        return result;
+        const auto state = texture.state();
+        return {Status::failure("RHI-RESOURCE-MEMORY-BARRIER-UNSUPPORTED"),
+            texture.id(),
+            state,
+            state,
+            false,
+            true,
+            desc.sourceStages,
+            desc.destinationStages,
+            desc.sourceAccess,
+            desc.destinationAccess};
     }
 
     virtual ResourceBarrierResult aliasBarrier(const AliasingBarrierDesc& desc)
     {
-        ResourceBarrierResult result;
-        result.resource = desc.afterResource;
-        result.sourceStages = desc.sourceStages;
-        result.destinationStages = desc.destinationStages;
-        result.sourceAccess = desc.sourceAccess;
-        result.destinationAccess = desc.destinationAccess;
-        result.stageAccessAware = true;
-        result.diagnostics = "RHI-ALIAS-BARRIER-UNSUPPORTED";
-        return result;
+        return {Status::failure("RHI-ALIAS-BARRIER-UNSUPPORTED"),
+            desc.afterResource,
+            ResourceState::Undefined,
+            ResourceState::Undefined,
+            false,
+            true,
+            desc.sourceStages,
+            desc.destinationStages,
+            desc.sourceAccess,
+            desc.destinationAccess};
     }
 
-    virtual arp::core::UniquePtr<RenderPassEncoder> beginRenderPass(const RenderPassDesc& desc) = 0;
-    virtual arp::core::UniquePtr<ComputePassEncoder> beginComputePass(
+    Result<core::UniquePtr<RenderPassEncoder>> beginRenderPass(const RenderPassDesc& desc);
+    Result<core::UniquePtr<ComputePassEncoder>> beginComputePass(const ComputePassDesc& desc);
+    Result<core::UniquePtr<TransferPassEncoder>> beginTransferPass(const TransferPassDesc& desc);
+    Result<core::UniquePtr<CommandBuffer>> finish();
+    virtual std::uint32_t recordedCommandCount() const noexcept = 0;
+    virtual Status pushDebugGroup(std::string_view label) = 0;
+    virtual Status popDebugGroup() = 0;
+    virtual Status insertDebugMarker(std::string_view label) = 0;
+
+protected:
+    Status recordingAvailability(std::uint32_t additionalCommands = 1u) const noexcept;
+
+    void attachRecordingLifecycle(RecordingLifecycle& lifecycle) noexcept
+    {
+        recordingLifecycle_ = &lifecycle;
+    }
+
+    virtual Result<core::UniquePtr<RenderPassEncoder>> executeBeginRenderPass(
+        const RenderPassDesc& desc) = 0;
+    virtual Result<core::UniquePtr<ComputePassEncoder>> executeBeginComputePass(
         const ComputePassDesc& desc) = 0;
-    virtual arp::core::UniquePtr<TransferPassEncoder> beginTransferPass(
+    virtual Result<core::UniquePtr<TransferPassEncoder>> executeBeginTransferPass(
         const TransferPassDesc& desc) = 0;
-    virtual arp::core::UniquePtr<CommandBuffer> finish() = 0;
-    virtual CommandValidationResult lastValidation() const = 0;
-    virtual void pushDebugGroup(std::string_view label) = 0;
-    virtual void popDebugGroup() = 0;
-    virtual void insertDebugMarker(std::string_view label) = 0;
+    virtual Result<core::UniquePtr<CommandBuffer>> executeFinish() = 0;
+
+private:
+    friend class DeviceRuntime;
+    core::LifetimeObserver<const GpuDevice> device_;
+    std::uint64_t deviceGeneration_ = 0u;
+    std::shared_ptr<const DeviceDiagnosticChannel> diagnostics_;
+    RecordingLifecycle* recordingLifecycle_ = nullptr;
 };
 
 } // namespace arp::rhi

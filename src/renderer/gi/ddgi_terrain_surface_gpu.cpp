@@ -5,11 +5,13 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <string_view>
 
 namespace arp::renderer {
 namespace {
 
-DdgiTerrainSurfaceGpuResult failure(DdgiTerrainSurfaceGpuStatus status, const char* diagnostics)
+DdgiTerrainSurfaceGpuResult failure(
+    DdgiTerrainSurfaceGpuStatus status, std::string_view diagnostics)
 {
     DdgiTerrainSurfaceGpuResult result;
     result.status = status;
@@ -45,28 +47,24 @@ DdgiTerrainSurfaceGpuResult DdgiTerrainSurfaceGpuPayload::create(
     textureDesc.usage = rhi::TextureUsage::Sampled | rhi::TextureUsage::CopyDst;
     textureDesc.memory = rhi::MemoryUsage::GpuOnly;
     textureDesc.initialState = rhi::ResourceState::Undefined;
-    texture_ = device.createTexture(textureDesc);
-    if (!texture_) {
-        return failure(DdgiTerrainSurfaceGpuStatus::DiagnosticFailure,
-            "DDGI-BAKED-TERRAIN-TEXTURE-CREATE-FAILED");
-    }
+    auto texture = device.createTexture(textureDesc);
+    if (!texture)
+        return failure(
+            DdgiTerrainSurfaceGpuStatus::DiagnosticFailure, texture.status().diagnosticIdView());
     rhi::TextureViewDesc viewDesc;
     viewDesc.label = "DdgiBakedTerrainHeightView";
     viewDesc.format = rhi::TextureFormat::R32Float;
     viewDesc.usage = rhi::TextureUsage::Sampled;
     viewDesc.dimension = rhi::TextureViewDimension::Texture2D;
-    view_ = device.createTextureView(*texture_, viewDesc);
-    if (!view_) {
-        clear();
-        return failure(DdgiTerrainSurfaceGpuStatus::DiagnosticFailure,
-            "DDGI-BAKED-TERRAIN-VIEW-CREATE-FAILED");
-    }
+    auto view = device.createTextureView(*texture.value(), viewDesc);
+    if (!view)
+        return failure(
+            DdgiTerrainSurfaceGpuStatus::DiagnosticFailure, view.status().diagnosticIdView());
 
     const auto tightRowBytes = static_cast<std::size_t>(grid.samplesX) * sizeof(float);
     const auto rowPitch =
         core::alignCpuAllocationOffsetUp(tightRowBytes, rhi::kTextureUploadRowPitchAlignment);
     if (!rowPitch.success || rowPitch.alignedValue > std::numeric_limits<std::uint32_t>::max()) {
-        clear();
         return failure(DdgiTerrainSurfaceGpuStatus::DiagnosticFailure,
             "DDGI-BAKED-TERRAIN-UPLOAD-ROW-PITCH-INVALID");
     }
@@ -77,30 +75,34 @@ DdgiTerrainSurfaceGpuResult DdgiTerrainSurfaceGpuPayload::create(
             grid.heights.data() + static_cast<std::size_t>(z) * grid.samplesX,
             tightRowBytes);
     }
-    auto encoder = device.createCommandEncoder({"DdgiBakedTerrainUpload"});
-    if (!encoder) {
-        clear();
-        return failure(DdgiTerrainSurfaceGpuStatus::DiagnosticFailure,
-            "DDGI-BAKED-TERRAIN-UPLOAD-ENCODER-CREATE-FAILED");
-    }
+    rhi::CommandEncoderDesc recording{"DdgiBakedTerrainUpload"};
+    recording.maxVertexBufferSlots = 0u;
+    recording.maxRecordedCommandCount = 2u + 2u + 1u;
+    recording.maxDescriptorStorageBytes = 0u;
+    recording.maxStagingUploads = 1u;
+    if (device.capabilities().explicitFeatures.ordinaryResourceOwnerReservation)
+        recording.maxResourceOwners = 1u + recording.maxStagingUploads;
+    recording.maxStagingUploadMetadataBytes =
+        rhi::CommandEncoderDesc::stagingUploadMetadataBytesRequired(recording.maxStagingUploads);
+    auto encoder = device.createCommandEncoder(recording);
+    if (!encoder)
+        return failure(
+            DdgiTerrainSurfaceGpuStatus::DiagnosticFailure, encoder.status().diagnosticIdView());
     const rhi::TextureSubresourceRange range{0u, 1u, 0u, 1u, rhi::TextureAspect::Color};
-    if (!encoder
-            ->transition(
-                *texture_, range, texture_->subresourceState(range), rhi::ResourceState::CopyDst)
-            .success) {
-        clear();
-        return failure(DdgiTerrainSurfaceGpuStatus::DiagnosticFailure,
-            "DDGI-BAKED-TERRAIN-UPLOAD-TRANSITION-FAILED");
-    }
-    auto transfer = encoder->beginTransferPass({"DdgiBakedTerrainUploadTransfer"});
-    if (!transfer) {
-        clear();
-        return failure(DdgiTerrainSurfaceGpuStatus::DiagnosticFailure,
-            "DDGI-BAKED-TERRAIN-UPLOAD-TRANSFER-BEGIN-FAILED");
-    }
+    const auto toCopy = encoder.value()->transition(*texture.value(),
+        range,
+        texture.value()->subresourceState(range),
+        rhi::ResourceState::CopyDst);
+    if (!toCopy.ok())
+        return failure(
+            DdgiTerrainSurfaceGpuStatus::DiagnosticFailure, toCopy.status().diagnosticIdView());
+    auto transfer = encoder.value()->beginTransferPass({"DdgiBakedTerrainUploadTransfer"});
+    if (!transfer)
+        return failure(
+            DdgiTerrainSurfaceGpuStatus::DiagnosticFailure, transfer.status().diagnosticIdView());
     rhi::UploadTextureDesc upload;
     upload.label = "DdgiBakedTerrainHeightUpload";
-    upload.destinationTexture = texture_->id();
+    upload.destinationTexture = texture.value()->id();
     upload.extent = {grid.samplesX, grid.samplesZ, 1u};
     upload.format = rhi::TextureFormat::R32Float;
     upload.bytesPerRow = static_cast<std::uint32_t>(rowPitch.alignedValue);
@@ -111,29 +113,31 @@ DdgiTerrainSurfaceGpuResult DdgiTerrainSurfaceGpuPayload::create(
     upload.backendOwnedStaging = true;
     upload.frameSerial = terrainGeneration;
     upload.resourceGeneration = terrainGeneration;
-    auto recorded = transfer->uploadTexture(upload);
-    if (recorded.success)
-        recorded = transfer->end();
-    if (recorded.success) {
-        const auto transitioned = encoder->transition(
-            *texture_, range, rhi::ResourceState::CopyDst, rhi::ResourceState::ShaderRead);
-        recorded.success = transitioned.success;
-        recorded.diagnostics = transitioned.diagnostics;
-    }
-    if (!recorded.success) {
-        clear();
-        auto result = failure(DdgiTerrainSurfaceGpuStatus::DiagnosticFailure,
-            "DDGI-BAKED-TERRAIN-UPLOAD-RECORD-FAILED");
-        result.diagnostics += ": ";
-        result.diagnostics += recorded.diagnostics;
-        return result;
-    }
-    auto commands = encoder->finish();
-    if (!commands || !device.queue().submit(*commands).success) {
-        clear();
-        return failure(DdgiTerrainSurfaceGpuStatus::DiagnosticFailure,
-            "DDGI-BAKED-TERRAIN-UPLOAD-SUBMIT-FAILED");
-    }
+    const auto uploaded = transfer.value()->uploadTexture(upload);
+    if (!uploaded.ok())
+        return failure(
+            DdgiTerrainSurfaceGpuStatus::DiagnosticFailure, uploaded.status().diagnosticIdView());
+    const auto ended = transfer.value()->end();
+    if (!ended.ok())
+        return failure(
+            DdgiTerrainSurfaceGpuStatus::DiagnosticFailure, ended.status().diagnosticIdView());
+    const auto toRead = encoder.value()->transition(
+        *texture.value(), range, rhi::ResourceState::CopyDst, rhi::ResourceState::ShaderRead);
+    if (!toRead.ok())
+        return failure(
+            DdgiTerrainSurfaceGpuStatus::DiagnosticFailure, toRead.status().diagnosticIdView());
+    auto commands = encoder.value()->finish();
+    if (!commands)
+        return failure(
+            DdgiTerrainSurfaceGpuStatus::DiagnosticFailure, commands.status().diagnosticIdView());
+    const auto submitted = device.queue().submit(*commands.value());
+    if (!submitted.ok())
+        return failure(
+            DdgiTerrainSurfaceGpuStatus::DiagnosticFailure, submitted.status().diagnosticIdView());
+    // The backend retains accepted native payloads, including accepted errors.
+    // Publish only usable uploads; a failed operation does not undo acceptance.
+    texture_ = std::move(texture).takeValue();
+    view_ = std::move(view).takeValue();
     grid_ = grid;
     DdgiTerrainSurfaceGpuResult result;
     result.success = true;

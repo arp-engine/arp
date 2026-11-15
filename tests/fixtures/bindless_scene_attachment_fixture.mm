@@ -1,7 +1,7 @@
 #include "bindless_scene_attachment_fixture.h"
 
 #include "metal_native_texture_readback_fixture.h"
-#include "rhi/frontend/transfer_upload_packing.h"
+#include "rhi/frontend/transfer/transfer_upload_packing.h"
 
 namespace arp::test {
 void BindlessSceneAttachmentFixture::observeMetal(const rhi::GpuTexture& texture,
