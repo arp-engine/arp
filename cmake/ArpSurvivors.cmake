@@ -236,6 +236,10 @@ target_link_libraries(arp_survivors PRIVATE arp_survivors_game arp_rhi arp_rhi_s
     arp_survivors_gameplay_sources arp_survivors_content_sources arp_example_startup_files arp_survivors_records
     arp_render_world_contracts)
 target_link_libraries(arp_survivors PRIVATE arp_rhi_null arp_test_null_hidden_frame)
+if(APPLE)
+    target_link_libraries(arp_survivors PRIVATE arp_2d_renderer arp_platform arp_ui_runtime)
+    target_sources(arp_survivors PRIVATE src/platform/common/renderdoc_capture_scope.cpp)
+endif()
 arp_add_mingw_static_runtime(arp_survivors)
 add_test(NAME arp_survivors_null_smoke COMMAND arp_survivors --null-smoke --seed 42)
 set_tests_properties(arp_survivors_null_smoke PROPERTIES TIMEOUT 30)

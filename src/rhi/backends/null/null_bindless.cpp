@@ -119,7 +119,10 @@ public:
         if (!valid.success)
             return valid;
         const auto* descriptor = this->owners()->desc().snapshot->descriptorSet();
-        return validateRecordPayload(*descriptor);
+        return descriptor
+            ? validateRecordPayload(*descriptor)
+            : ValidationResult{false,
+                  bindlessBindingDiagnostic(Domain, BindlessBindingDiagnostic::PayloadMismatch)};
     }
 
 private:

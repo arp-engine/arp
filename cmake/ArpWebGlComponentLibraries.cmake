@@ -17,6 +17,7 @@ function(arp_add_webgl_component_libraries)
     include("${arp_component_root}/cmake/ArpMimalloc.cmake")
     add_library(arp_core_foundation STATIC
         "${arp_component_root}/src/core/text/text_decoder.cpp"
+        "${arp_component_root}/src/core/time/deadline_waiter.cpp"
         "${arp_component_root}/src/core/memory/cpu_allocator.cpp"
         "${arp_component_root}/src/core/runtime/completion_queue.cpp"
         "${arp_component_root}/src/core/runtime/work_service.cpp"

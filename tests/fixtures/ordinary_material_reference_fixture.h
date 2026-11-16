@@ -63,7 +63,13 @@ public:
         const auto stagingBefore =
             device.physicalBudgetLedger().category(PhysicalBudgetCategory::UploadStaging);
         assert(stagingBefore.observed() && !stagingBefore.liveCount);
-        assert(baseline >= stagingBefore.current);
+        const bool overlappingStaging = stagingBefore.chargeRelation
+            == PhysicalBudgetChargeRelation::OverlapsResourceAllocation;
+        assert(overlappingStaging
+            || stagingBefore.chargeRelation == PhysicalBudgetChargeRelation::Independent);
+        const auto baselineResourceBytes =
+            baseline - (overlappingStaging ? stagingBefore.current : 0u);
+        assert(!overlappingStaging || baseline >= stagingBefore.current);
         {
             std::array<DescriptorLayoutDesc, 2u> descriptors;
             descriptors[0].name = "OrdinaryMaterialInputs";
@@ -200,6 +206,9 @@ public:
             std::array<core::UniquePtr<GpuTexture>, textureCount> textures;
             std::array<core::UniquePtr<GpuTextureView>, textureCount> views;
             CommandEncoderDesc recording{"OrdinaryMaterialReference"};
+            // Immutable parents and each upload slice; draws retain their pipeline and descriptors below.
+            recording.maxResourceOwners = 2u * textureCount + 16u;
+            recording.maxDescriptorStorageBytes = 64u * 1024u;
             recording.maxStagingUploads = uploadStagingMetadata.maxLiveSlicesPerPage;
             recording.maxStagingUploadMetadataBytes =
                 CommandEncoderDesc::stagingUploadMetadataBytesRequired(recording.maxStagingUploads);
@@ -372,11 +381,11 @@ public:
         const auto stagingAfter =
             device.physicalBudgetLedger().category(PhysicalBudgetCategory::UploadStaging);
         assert(stagingAfter.observed() && !stagingAfter.liveCount
-            && stagingAfter.chargeRelation
-                == PhysicalBudgetChargeRelation::OverlapsResourceAllocation);
+            && stagingAfter.chargeRelation == stagingBefore.chargeRelation);
         const auto allocated = device.memoryStats().allocatedBytes;
-        assert(allocated >= stagingAfter.current
-            && allocated - stagingAfter.current == baseline - stagingBefore.current);
+        assert(!overlappingStaging || allocated >= stagingAfter.current);
+        assert(
+            allocated - (overlappingStaging ? stagingAfter.current : 0u) == baselineResourceBytes);
         ready_ = true;
         std::printf(
             "BINDLESS_NATIVE_TRADITIONAL_REFERENCE_OK %s lanes128 pixels4 implicit-samples real-fence retirement\n",

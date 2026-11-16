@@ -38,6 +38,10 @@
 #include <string_view>
 #include <variant>
 
+namespace arp::rhi {
+class OriginalCommandRecordingSeal;
+}
+
 namespace arp::test {
 class MetalCommandCancellationFixture;
 }
@@ -459,7 +463,9 @@ public:
         std::int32_t vertexOffset,
         std::uint32_t firstInstance,
         std::pmr::string& diagnostics,
-        rhi::CommandValidationMode validationMode = rhi::CommandValidationMode::Runtime);
+        rhi::CommandValidationMode validationMode = rhi::CommandValidationMode::Runtime,
+        const std::shared_ptr<const rhi::OriginalCommandRecordingSeal>& pendingSeal = {},
+        const rhi::GpuBuffer::CommittedStateObservation* pendingState = nullptr);
     bool recordOrdinaryPreparedIndexedDraw(
         const std::shared_ptr<const MetalRhiOrdinaryPreparedIndexedDraw>&, core::pmr::String&);
     bool recordOrdinaryPreparedIndirectDraw(
@@ -690,7 +696,8 @@ private:
     bool validateOrdinaryGraphicsBinding(
         const std::shared_ptr<const MetalRhiOrdinaryPreparedGraphicsBinding>&,
         core::pmr::String&,
-        const MetalRhiOrdinaryPreparedGraphicsWrite* write = nullptr) const;
+        const MetalRhiOrdinaryPreparedGraphicsWrite* write = nullptr,
+        bool checkPassCompatibility = true) const;
     bool recordOrdinaryPreparedRenderPassBeginAt(
         const std::shared_ptr<const MetalRhiOrdinaryPreparedRenderPass>&,
         const std::shared_ptr<const MetalRhiOrdinaryPreparedGraphicsBinding>&,

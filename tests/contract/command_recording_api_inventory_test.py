@@ -15,7 +15,7 @@ class CommandRecordingApiInventoryTest(unittest.TestCase):
         header = self.read_source("src/rhi/backends/metal/metal_native_commands.h")
         native = self.read_source("src/rhi/backends/metal/metal_native_commands.mm")
         stub = self.read_source("src/rhi/backends/metal/metal_native_commands_stub.cpp")
-        for method, count, mode in (("recordBufferBarrier", 1, False), ("recordDrawIndexed", 7, True)):
+        for method, count, mode in (("recordBufferBarrier", 1, False), ("recordDrawIndexed", 9, True)):
             for source in (header, native, stub):
                 with self.subTest(method=method, native=source is native, stub=source is stub):
                     signature = re.search(r"\bbool\s+(?:MetalRhiNativeCommandPayload::)?" + method + r"\s*\(([^)]*)\)", source)
@@ -23,6 +23,9 @@ class CommandRecordingApiInventoryTest(unittest.TestCase):
                     parameters = signature.group(1).split(",")
                     self.assertEqual(len(parameters), count)
                     self.assertEqual("CommandValidationMode" in signature.group(1), mode)
+                    if method == "recordDrawIndexed":
+                        self.assertIn("OriginalCommandRecordingSeal", parameters[7])
+                        self.assertIn("CommittedStateObservation", parameters[8])
 
     def read_test_program(self, relative):
         """Read the exact translation units linked into a test, including split smoke fixtures."""
@@ -4212,8 +4215,13 @@ class CommandRecordingApiInventoryTest(unittest.TestCase):
     def test_original_sparse_texture_projection_uses_command_index_lookup(self):
         inputs=self.read_validation_section("src/rhi/frontend/command/command_usage.h","original_command_inputs")
         lookup=inputs.split("const Descriptor* descriptorAt",1)[1].split("std::uint32_t retainedOwnerCount",1)[0]
-        self.assertIn("descriptors_.findIf",lookup)
-        self.assertIn("value.commandIndex==command",lookup)
+        # Sparse lookup behavior is executable in OriginalCommandInputsFixture.
+        # This inventory protects the read-only boundary, not a container method.
+        for forbidden in ["makeShared", "makeUnique", "MutationJournal", "reserve(", "push_back("]:
+            self.assertNotIn(forbidden,lookup)
+        fixture=self.read_source("tests/fixtures/original_command_inputs_fixture.h")
+        self.assertIn("frozen->descriptorAt(record.commandIndex)==&record.arguments",fixture)
+        self.assertIn("!frozen->descriptorAt(5u)",fixture)
         ranges=self.read_source("src/rhi/frontend/command/command_texture_ranges.h")
         self.assertIn("inputs->descriptorAt(commandIndex)",ranges)
         self.assertNotIn("descriptorIndex++",ranges)
@@ -4360,7 +4368,7 @@ class CommandRecordingApiInventoryTest(unittest.TestCase):
 
     def test_typed_stream_uses_same_state_root_and_keeps_native_authority_closed(self):
         source=self.read_validation_section("src/rhi/frontend/command/command_stream_program.h","original_command_stream_program")
-        for token in ["using Root=std::variant", "inputs_.descriptorAt(index)", "inspectTyped", "prepareOriginalTyped",
+        for token in ["using Root=std::variant", "CommandInputContract::consumeDescriptor", "inspectTyped", "prepareOriginalTyped",
                       "OriginalCommandAccessValidation::inspect", "graph_->visitDescriptorAccesses", "compareOriginalStates",
                       "RHI-ORIGINAL-STREAM-FOOTPRINT-MISMATCH", "RHI-ORIGINAL-STREAM-TYPED-STATE-REQUIRED",
                       "maxPipelineBinds", "maxDescriptorBinds", "maxConsumptions", "maxImplicitAccesses"]:
@@ -7651,8 +7659,16 @@ class CommandRecordingApiInventoryTest(unittest.TestCase):
         for method, following in (("drawIndexedIndirect(", "drawIndexedIndirectCount("),
                                   ("drawIndexedIndirectCount(", "draw(")):
             body = metal.split(method, 1)[1].split(following, 1)[0]
-            self.assertIn("indirectLowering_[", body)
+            self.assertIn("boundPipelinePayload_->indirectLowering[", body)
             self.assertNotIn("lowerCommandWorkload", body)
+        render = metal.split("class MetalRhiRenderPassEncoder", 1)[1].split("class MetalRhiComputePassEncoder", 1)[0]
+        for method, following in (("setPipeline(", "setViewport("),
+                                  ("setViewport(", "setScissor("),
+                                  ("setScissor(", "bindVertexBuffer(")):
+            body = render.split(method, 1)[1].split(following, 1)[0]
+            self.assertNotIn("lowerCommandWorkload", body)
+            self.assertNotIn("metalCommandLoweringAllows", body)
+            self.assertNotIn("prepareCommandLowering", body)
         native = self.read_source("src/rhi/backends/metal/metal_native_commands.mm")
         commit = native.split("index<resolvedCount", 1)[1].split("return true;", 1)[0]
         self.assertIn("resolved.array", commit)

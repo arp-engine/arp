@@ -198,6 +198,7 @@ std::shared_ptr<const MetalRhiClosedConsumerImages> MetalRhiClosedConsumerImages
         }
         rhi::CommandEncoderDesc recording{""};
         recording.maxStagingUploads = Contract::imageCount;
+        recording.maxResourceOwners = 2u * Contract::imageCount;
         recording.maxStagingUploadMetadataBytes =
             rhi::CommandEncoderDesc::stagingUploadMetadataBytesRequired(
                 recording.maxStagingUploads);

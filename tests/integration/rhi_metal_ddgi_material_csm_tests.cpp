@@ -43,6 +43,7 @@ core::UniquePtr<GpuTexture> texture(GpuDevice& device, bool depth, bool alternat
     const TextureSubresourceRange range{
         0u, 1u, 0u, 1u, depth ? TextureAspect::Depth : TextureAspect::Color};
     CommandEncoderDesc recording{"DdgiConsumerInitialize"};
+    recording.maxResourceOwners = 2u; // Destination and staging slice.
     recording.maxStagingUploads = 1u;
     recording.maxStagingUploadMetadataBytes =
         CommandEncoderDesc::stagingUploadMetadataBytesRequired(recording.maxStagingUploads);
@@ -162,11 +163,15 @@ bool verify(GpuDevice& device, unsigned category)
         ddgi.setMaterialAlbedo(category, albedo, *sampler);
         ddgi.setCsmShadowMap(shadow, *sampler);
         assert(ddgi.prepareProbeUpdateSchedule(pc, 1u).success);
-        auto encoder = device.createCommandEncoder({"ProductionDdgiTrace"}).takeValue();
-        auto* states = observed.observedBuffer(1u);
-        assert(states
-            && encoder->transition(*states, states->state(), ResourceState::ShaderWrite).ok());
+        CommandEncoderDesc recordingProductionDdgiTrace{"ProductionDdgiTrace"};
+        // Relocate + trace retain two prepared descriptor closures.
+        recordingProductionDdgiTrace.maxResourceOwners = 128u;
+        recordingProductionDdgiTrace.maxDescriptorStorageBytes = 64u * 1024u;
+        auto encoder = device.createCommandEncoder(recordingProductionDdgiTrace).takeValue();
+        assert(observed.observedBuffer(1u));
         render_graph::RenderContext context(device, *encoder);
+        // Trace consumes classification authored by the production relocation pass.
+        ddgi.recordProbeRelocatePass(context, *lit, *colorA, pc, slot);
         ddgi.recordProbeTracePass(context, *lit, *colorA, pc, slot);
         auto* traces = observed.observedBuffer(0u);
         assert(traces

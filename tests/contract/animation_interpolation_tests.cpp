@@ -5,6 +5,7 @@
 #include "core/math/math.h"
 #include "tests/fixtures/prefab_runtime_package_fixture.h"
 
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <cstdio>
@@ -47,6 +48,53 @@ void mathContracts()
     assert(core::lerpStable(max, max, .75f) == max);
     assert(core::lerpStable(-max, max, 0) == -max);
     assert(core::lerpStable(-max, max, 1) == max);
+}
+
+void transformCompositionContracts()
+{
+    const auto reference = [](const animation::LocalTransform& local) {
+        return animation::multiply(
+            animation::multiply(animation::Mat4::translation(local.translation),
+                animation::Mat4::rotation(local.rotation)),
+            animation::Mat4::scale(local.scale));
+    };
+    const auto compare = [&](const animation::LocalTransform& local) {
+        const auto expected = reference(local), actual = animation::toMatrix(local);
+        for (unsigned i = 0; i < 16; ++i) {
+            if (std::isnan(expected.m[i]))
+                assert(std::isnan(actual.m[i]));
+            else if (std::isinf(expected.m[i]))
+                assert(expected.m[i] == actual.m[i]);
+            else
+                assert(std::abs(expected.m[i] - actual.m[i])
+                    <= .000001f * std::max(1.f, std::abs(expected.m[i])));
+        }
+    };
+    for (int sample = -400; sample <= 400; ++sample) {
+        const auto t = sample / 37.f;
+        // Non-unit quaternions, nonuniform, reflected and zero scale. These
+        // also exercise the existing column-major animation boundary.
+        animation::LocalTransform local{
+            {t, -2 * t, 3 * t}, {std::sin(t), .3f, std::cos(t), .7f}, {t, -t / 3, 2 + t}};
+        compare(local);
+        local.rotation = {0, 0, 0, 0};
+        compare(local);
+    }
+    for (float value : {NAN,
+             INFINITY,
+             -INFINITY,
+             std::numeric_limits<float>::max(),
+             std::numeric_limits<float>::denorm_min()}) {
+        animation::LocalTransform local;
+        local.translation.x = value;
+        compare(local);
+        local = {};
+        local.scale.y = value;
+        compare(local);
+        local = {};
+        local.rotation.z = value;
+        compare(local);
+    }
 }
 
 void samplingContracts()
@@ -168,6 +216,103 @@ void failureContracts()
     assert(!animation::sampleClip(invalid, .25f, pose) && pose[0].rotation.w == 4);
     invalid.channels[0].jointIndex = 2;
     assert(!animation::sampleClip(invalid, .25f, pose) && pose[0].rotation.w == 4);
+}
+
+void preparedSamplingContracts()
+{
+    const auto identical = [](const auto& a, const auto& b) {
+        assert(a.size() == b.size());
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            assert(a[i].translation.x == b[i].translation.x
+                && a[i].translation.y == b[i].translation.y
+                && a[i].translation.z == b[i].translation.z && a[i].rotation.x == b[i].rotation.x
+                && a[i].rotation.y == b[i].rotation.y && a[i].rotation.z == b[i].rotation.z
+                && a[i].rotation.w == b[i].rotation.w && a[i].scale.x == b[i].scale.x
+                && a[i].scale.y == b[i].scale.y && a[i].scale.z == b[i].scale.z);
+        }
+    };
+    for (auto mode : {Mode::LegacyLinear, Mode::GltfLinear}) {
+        auto source = rotation(mode);
+        auto& channel = source.channels[0];
+        channel.keyframes.clear();
+        source.durationSeconds = 4;
+        for (unsigned key = 0; key <= 256; ++key) {
+            const auto time = key / 64.f;
+            animation::JointKeyframe frame;
+            frame.timeSeconds = time;
+            frame.transform.rotation = {0, std::sin(time), 0, std::cos(time)};
+            channel.keyframes.push_back(frame);
+        }
+        auto translation = channel;
+        translation.targetPath = "translation";
+        for (auto& key : translation.keyframes)
+            key.transform.translation = {key.timeSeconds, -key.timeSeconds, 8};
+        source.channels.push_back(translation);
+        auto scale = translation;
+        scale.targetPath = "scale";
+        source.channels.push_back(scale);
+        for (unsigned variant = 0; variant < (mode == Mode::LegacyLinear ? 5u : 1u); ++variant) {
+            auto version = source;
+            auto& keys = version.channels[0].keyframes;
+            if (variant == 1)
+                keys[128].timeSeconds = keys[127].timeSeconds;
+            else if (variant == 2)
+                std::swap(keys[100], keys[130]);
+            else if (variant == 3)
+                keys[100].timeSeconds = NAN;
+            else if (variant == 4)
+                keys.clear();
+            auto owner = core::makeShared<const animation::AnimationClip>(version);
+            std::weak_ptr<const animation::AnimationClip> retained = owner;
+            animation::PreparedClipSampler sampler(owner);
+            owner.reset();
+            assert(!retained.expired());
+            core::pmr::Vector<animation::JointTransform> reference(1), prepared(1);
+            const auto allocations = core::defaultCpuAllocator().stats().allocationCount;
+            // Both seek directions, exact keys, endpoints and clamping.
+            for (int step = 1100; step >= -100; --step) {
+                const auto t = step / 256.f;
+                assert(animation::sampleClip(version, t, reference));
+                assert(sampler.sample(t, prepared));
+                identical(reference, prepared);
+            }
+            assert(core::defaultCpuAllocator().stats().allocationCount == allocations);
+            core::pmr::Vector<animation::JointTransform> empty;
+            assert(!sampler.sample(.5f, empty) && empty.empty());
+            if (mode == Mode::GltfLinear) {
+                const auto previous = prepared;
+                assert(!sampler.sample(NAN, prepared) && !sampler.sample(INFINITY, prepared));
+                identical(previous, prepared);
+            }
+        }
+    }
+    auto rejected = [](core::SharedPtr<const animation::AnimationClip> clip, const char* id) {
+        try {
+            animation::PreparedClipSampler invalid(std::move(clip));
+            assert(false);
+        } catch (const core::DiagnosticError& error) {
+            assert(core::StringView(error.what()) == id);
+        }
+    };
+    rejected({}, "ANIMATION-SAMPLER-CLIP-REQUIRED");
+    auto corrupt = rotation();
+    corrupt.channels[0].keyframes[1].timeSeconds = 0;
+    rejected(
+        core::makeShared<const animation::AnimationClip>(corrupt), "ANIMATION-GLTF-LINEAR-TIME");
+    corrupt = rotation();
+    corrupt.channels[0].interpolation = static_cast<Mode>(255);
+    rejected(core::makeShared<const animation::AnimationClip>(corrupt),
+        "ANIMATION-INTERPOLATION-UNKNOWN");
+    auto legacy = rotation(Mode::LegacyLinear);
+    legacy.channels[0].jointIndex = UINT32_MAX;
+    animation::PreparedClipSampler overflow(
+        core::makeShared<const animation::AnimationClip>(legacy));
+    core::pmr::Vector<animation::JointTransform> pose(1);
+    assert(!overflow.sample(.5f, pose));
+    legacy.channels[0].targetPath = "ignored";
+    animation::PreparedClipSampler ignored(
+        core::makeShared<const animation::AnimationClip>(legacy));
+    assert(ignored.sample(.5f, pose));
 }
 
 void retargetContracts()
@@ -334,8 +479,10 @@ int main(int argc, char** argv)
     const auto temporary = std::filesystem::path(
         argc > 2 ? "animation-interpolation-smoke-output" : "animation-interpolation-output");
     mathContracts();
+    transformCompositionContracts();
     samplingContracts();
     failureContracts();
+    preparedSamplingContracts();
     retargetContracts();
     legacyFixture(legacy);
     packageContracts(temporary);

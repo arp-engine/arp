@@ -122,9 +122,10 @@ MetalRhiOrdinaryPreparedGraphicsWrite::prepare(
     }
 }
 
-rhi::ValidationResult MetalRhiOrdinaryPreparedGraphicsWrite::validateObservation() const
+rhi::ValidationResult MetalRhiOrdinaryPreparedGraphicsWrite::validateObservation(
+    rhi::CommandValidationMode mode) const
 {
-    const auto observed = binding_->validateObservation();
+    const auto observed = binding_->validateObservation(mode);
     if (!observed.success)
         return observed;
     const auto seal = buffer_->gpuWriteSealToken().lock();
@@ -134,29 +135,34 @@ rhi::ValidationResult MetalRhiOrdinaryPreparedGraphicsWrite::validateObservation
         return {false, "RHI-METAL-ORDINARY-WRITE-SEAL-MISMATCH"};
     if (buffer_->desc().sizeBytes != bufferBytes_ || buffer_->desc().usage != usage_)
         return {false, "RHI-METAL-ORDINARY-WRITE-EXTENT-MISMATCH"};
-    if (!contract_ || contract_->diagnostic() || proof_.contractVersion != 1u || proof_.byteOffset
-        || proof_.byteCount != rhi::GraphicsStorageWriteContract::footprintBytes
-        || !contract_->descriptors().matchesBindings(binding_->provider()->interface().reflection))
-        return {false, "RHI-METAL-ORDINARY-WRITE-PROOF-CAPTURE-MISMATCH"};
-    const auto declared = contract_->validateProducerScope(buffer_->id(), producer_);
-    if (!declared.success)
-        return declared;
-    if (const auto* id = contract_->validateDependency(buffer_->id(), dependency_, consumer_, true))
-        return {false, id};
-    MetalRhiStageBufferRange current;
-    if (const auto* id = captureRange(*binding_, *buffer_, proof_, current))
-        return {false, id};
+    if (mode == rhi::CommandValidationMode::Full) {
+        if (!contract_ || contract_->diagnostic() || proof_.contractVersion != 1u
+            || proof_.byteOffset
+            || proof_.byteCount != rhi::GraphicsStorageWriteContract::footprintBytes
+            || !contract_->descriptors().matchesBindings(
+                binding_->provider()->interface().reflection))
+            return {false, "RHI-METAL-ORDINARY-WRITE-PROOF-CAPTURE-MISMATCH"};
+        const auto declared = contract_->validateProducerScope(buffer_->id(), producer_);
+        if (!declared.success)
+            return declared;
+        if (const auto* id =
+                contract_->validateDependency(buffer_->id(), dependency_, consumer_, true))
+            return {false, id};
+        MetalRhiStageBufferRange current;
+        if (const auto* id = captureRange(*binding_, *buffer_, proof_, current))
+            return {false, id};
+    }
     if (const auto* id = MetalRhiStageBufferRangeValidator::validate(
             binding_->provider()->native()->graphicsBufferFacts[1],
             rhi::ShaderStage::Fragment,
-            current.fact.slot,
+            range_.fact.slot,
             0u,
             bufferBytes_,
             range_))
         return {false, id};
     if (!range_.nativeIdentity.matches(metalRhiNativePayloadFor(*buffer_)->resource))
         return {false, "RHI-METAL-ORDINARY-WRITE-NATIVE-CAPTURE-MISMATCH"};
-    if (!owners_.matches([&](auto&& visit) {
+    if (mode == rhi::CommandValidationMode::Full && !owners_.matches([&](auto&& visit) {
             projectOwners(visit);
         }))
         return {false, "RHI-METAL-ORDINARY-WRITE-OWNER-MISMATCH"};

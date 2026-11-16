@@ -15,8 +15,16 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#define ARP_TEST_NATIVE_DIRECTORY 1
 #include <windows.h>
 #include <winioctl.h>
+#elif defined(__APPLE__)
+#include <TargetConditionals.h>
+#if TARGET_OS_OSX
+#define ARP_TEST_NATIVE_DIRECTORY 1
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 #endif
 
 namespace unified_io_fixture {
@@ -127,6 +135,13 @@ public:
             std::fprintf(stderr, "junction fixture error: %lu\n", GetLastError());
         CloseHandle(file);
         return created;
+    }
+#elif defined(ARP_TEST_NATIVE_DIRECTORY)
+    bool createJunction()
+    {
+        std::error_code error;
+        std::filesystem::create_directory_symlink(base_ / "outside", root / "link", error);
+        return !error;
     }
 #endif
     std::filesystem::path root;

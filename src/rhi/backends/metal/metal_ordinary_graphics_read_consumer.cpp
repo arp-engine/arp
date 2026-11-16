@@ -88,44 +88,47 @@ MetalRhiOrdinaryPreparedGraphicsReadConsumer::prepare(
     }
 }
 
-rhi::ValidationResult MetalRhiOrdinaryPreparedGraphicsReadConsumer::validateObservation() const
+rhi::ValidationResult MetalRhiOrdinaryPreparedGraphicsReadConsumer::validateObservation(
+    rhi::CommandValidationMode mode) const
 {
-    const auto writer = write_->validateObservation();
+    const auto writer = write_->validateObservation(mode);
     if (!writer.success)
         return writer;
-    const auto binding = binding_->validateObservation();
+    const auto binding = binding_->validateObservation(mode);
     if (!binding.success)
         return binding;
-    const auto pass = pass_->validateObservation();
+    const auto pass = pass_->validateObservation(mode);
     if (!pass.success)
         return pass;
-    if (proof_.contractVersion != 1u || proof_.byteOffset
-        || proof_.byteCount != sizeof(std::uint32_t)
-        || (proof_.storageClass != shader::ScalarStorageBinaryProof::uniformStorageClass
-            && proof_.storageClass != shader::ScalarStorageBinaryProof::storageBufferClass)
-        || proof_.replacement != write_->proof().replacement)
-        return {false, "RHI-METAL-ORDINARY-READ-CONSUMER-PROOF"};
-    MetalRhiStageBufferRange current;
-    if (const auto* id = MetalRhiScalarStorageBindingValidator::capture(*binding_,
-            write_->resource(),
-            proof_.set,
-            proof_.binding,
-            proof_.storageClass == shader::ScalarStorageBinaryProof::uniformStorageClass
-                ? rhi::DescriptorType::UniformBuffer
-                : rhi::DescriptorType::ReadOnlyStorageBuffer,
-            current))
-        return {false, id};
+    if (mode == rhi::CommandValidationMode::Full) {
+        if (proof_.contractVersion != 1u || proof_.byteOffset
+            || proof_.byteCount != sizeof(std::uint32_t)
+            || (proof_.storageClass != shader::ScalarStorageBinaryProof::uniformStorageClass
+                && proof_.storageClass != shader::ScalarStorageBinaryProof::storageBufferClass)
+            || proof_.replacement != write_->proof().replacement)
+            return {false, "RHI-METAL-ORDINARY-READ-CONSUMER-PROOF"};
+        MetalRhiStageBufferRange current;
+        if (const auto* id = MetalRhiScalarStorageBindingValidator::capture(*binding_,
+                write_->resource(),
+                proof_.set,
+                proof_.binding,
+                proof_.storageClass == shader::ScalarStorageBinaryProof::uniformStorageClass
+                    ? rhi::DescriptorType::UniformBuffer
+                    : rhi::DescriptorType::ReadOnlyStorageBuffer,
+                current))
+            return {false, id};
+    }
     if (const auto* id = MetalRhiStageBufferRangeValidator::validate(
             binding_->provider()->native()->graphicsBufferFacts[1],
             rhi::ShaderStage::Fragment,
-            current.fact.slot,
+            range_.fact.slot,
             0u,
             write_->resource().desc().sizeBytes,
             range_))
         return {false, id};
     if (!range_.nativeIdentity.matches(metalRhiNativePayloadFor(write_->resource())->resource))
         return {false, "RHI-METAL-ORDINARY-READ-CONSUMER-NATIVE-CAPTURE"};
-    if (!owners_.matches([&](auto&& visit) {
+    if (mode == rhi::CommandValidationMode::Full && !owners_.matches([&](auto&& visit) {
             projectOwners(visit);
         }))
         return {false, "RHI-METAL-ORDINARY-READ-CONSUMER-OWNERS"};

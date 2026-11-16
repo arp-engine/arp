@@ -429,7 +429,7 @@ MetalDispatchValidationSession::prepareImpl(rhi::GpuDevice& device,
             }
             state->lowering = rhi::semantics::ComputeDispatchValidationLowering::decide(
                 device.backend(),
-                {!lifetime.diagnostic() && !loss->diagnostic(),
+                {!lifetime.diagnostic() && !loss.value().diagnostic(),
                     bool(nativeDevice) && !state->lossSource->lost(),
                     probePinned,
                     bool(result->deviceSlot) && bool(result->reservation)

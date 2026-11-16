@@ -59,7 +59,7 @@ function(arp_add_native_gui_shader_source_validation)
     target_include_directories(arp_renderer_prepared_shader_tests PRIVATE . src)
     if(APPLE)
         target_link_libraries(arp_renderer_prepared_shader_tests PRIVATE
-            arp_renderer arp_resource arp_script_host_plugin_runtime arp_3d)
+            arp_renderer arp_ui_runtime arp_resource arp_script_host_plugin_runtime arp_3d)
         target_link_libraries(arp_renderer_prepared_shader_tests PRIVATE arp_rhi_null)
     else()
         target_link_libraries(arp_renderer_prepared_shader_tests PRIVATE

@@ -63,6 +63,9 @@ set(cloud_shader_compiler_args)
 if(SLANGC_EXECUTABLE)
     list(APPEND cloud_shader_compiler_args --slangc "${SLANGC_EXECUTABLE}")
 endif()
+if(SPIRV_REFLECT_EXECUTABLE)
+    list(APPEND cloud_shader_compiler_args --spirv-reflect "${SPIRV_REFLECT_EXECUTABLE}")
+endif()
 foreach(cloud_shader cloud_raymarch cloud_temporal cloud_composite cloud_demo_present cloud_density_slice cloud_asset_slice
         cloud_spatial_resolve cloud_spatial_composite cloud_compact_resolve cloud_compact_composite)
     if(cloud_shader STREQUAL "cloud_demo_present")
@@ -84,7 +87,7 @@ foreach(cloud_shader cloud_raymarch cloud_temporal cloud_composite cloud_demo_pr
             shaders/renderer/cloud_composite_impl.slang shaders/renderer/cloud_sample_storage.slang shaders/renderer/cloud_spatial_resolve_impl.slang
             shaders/renderer/cloud_spatial_resolve.slang shaders/renderer/cloud_spatial_composite.slang
             shaders/renderer/cloud_common.slang shaders/renderer/volume/medium_integration.slang
-            scripts/compile_shaders.py VERBATIM)
+            scripts/compile_shaders.py "${SLANGC_EXECUTABLE}" "${SPIRV_REFLECT_EXECUTABLE}" VERBATIM)
     list(APPEND cloud_shader_outputs "${cloud_reflection}")
 endforeach()
 add_custom_target(arp_volumetric_cloud_shaders DEPENDS ${cloud_shader_outputs})

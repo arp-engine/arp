@@ -230,6 +230,11 @@ bool establishDdgiHistory(rhi::GpuDevice& device,
     std::uint32_t frame = 0u;
     DdgiSubmission submission(renderer);
     render_graph::FrameGraph graph(device);
+    rhi::CommandEncoderDesc recording{"DdgiFixture"};
+    // Two sets of up to 32 DDGI bindings plus attachments and pipelines.
+    recording.maxResourceOwners = 128u;
+    recording.maxDescriptorStorageBytes = 64u * 1024u;
+    graph.setCommandEncoderDesc(recording);
     auto binding = populateDdgiGraph(graph, renderer, extent, push, frame, submission);
     // The original graph must not commit a candidate prepared afterwards.
     const auto replacement = renderer.prepareProbeUpdateSchedule(push, 0u);
@@ -573,7 +578,7 @@ bool uploadDeterministicFixture(rhi::GpuDevice& device,
 
     rhi::CommandEncoderDesc recording{"FeatureLab.FixtureUpload"};
     recording.maxStagingUploads = 1u;
-    recording.maxResourceOwners = 1u; // Uploaded texture; staging journal owns its slices.
+    recording.maxResourceOwners = 2u; // Texture and immutable staging slice.
     recording.maxStagingUploadMetadataBytes =
         rhi::CommandEncoderDesc::stagingUploadMetadataBytesRequired(recording.maxStagingUploads);
     auto encoder = device.createCommandEncoder(recording).takeValue();
@@ -1458,7 +1463,8 @@ PostProcessFixtureResult runDdgiFeatureFixtureFrames(rhi::GpuDevice& device,
     rhi::Extent2D extent,
     std::uint32_t frameCount,
     rhi::Swapchain* presentationSwapchain,
-    DdgiFixtureFault recordingFault)
+    DdgiFixtureFault recordingFault,
+    DdgiCompletedFrameObserver completedFrameObserver)
 {
     // DDGI L05 accepts production-sized extents so the Vulkan timing smoke can
     // measure the configured performance resolution instead of a tiny fixture.
@@ -1819,6 +1825,10 @@ PostProcessFixtureResult runDdgiFeatureFixtureFrames(rhi::GpuDevice& device,
         const bool graphWasCached = cachedCompiled[readIndex] != nullptr;
         if (!cachedGraphs[readIndex]) {
             cachedGraphs[readIndex] = core::makeUnique<render_graph::FrameGraph>(device);
+            rhi::CommandEncoderDesc recording{"DdgiFixture"};
+            recording.maxResourceOwners = 128u;
+            recording.maxDescriptorStorageBytes = 64u * 1024u;
+            cachedGraphs[readIndex]->setCommandEncoderDesc(recording);
         }
         auto& graph = *cachedGraphs[readIndex];
         if (!cachedCompiled[readIndex]) {
@@ -1935,6 +1945,8 @@ PostProcessFixtureResult runDdgiFeatureFixtureFrames(rhi::GpuDevice& device,
             && irradianceSample.finiteCount == irradianceSample.sampleCount;
         const bool distanceFinite = distanceAvailable && distanceSample.sampleCount > 0u
             && distanceSample.finiteCount == distanceSample.sampleCount;
+        if (completedFrameObserver)
+            completedFrameObserver(device, renderer, frame, writeIndex);
         frameEvidence.push_back({{giSample.channelStatistics,
                                      irradianceSample.channelStatistics,
                                      distanceSample.channelStatistics},

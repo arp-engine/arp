@@ -51,6 +51,8 @@ int main()
     deviceDesc.memoryBudgetBytes = 4u * 1024u * 1024u;
     deviceDesc.uploadStagingPageSizeBytes = 4096u;
     deviceDesc.uploadStagingMaxPageCount = 2u;
+    // Three tile planes are uploaded before the one submission completes.
+    deviceDesc.uploadStagingMetadata = {3u, 64u * 1024u};
     auto device = arp::rhi_metal::createMetalRhiDevice(deviceDesc).takeValue();
     assert(device);
 

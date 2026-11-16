@@ -3,6 +3,8 @@
 #include "rhi/frontend/bindless/bindless_snapshot.h"
 #include "rhi/gpu_bindless.h"
 
+#include <type_traits>
+
 namespace arp::rhi {
 
 enum class BindlessBindingDomain { Compute, Graphics };
@@ -26,6 +28,7 @@ enum class BindlessBindingDiagnostic {
 class ARP_API BindlessPreparedBinding : public core::SharedObjectIdentity {
     friend class BindlessComputeBindingPool;
     friend class BindlessGraphicsBindingPool;
+    friend class OriginalCommandBindlessRootSource;
 
 public:
     virtual ~BindlessPreparedBinding() = default;
@@ -133,19 +136,31 @@ ValidationResult validatePreparedBindlessBindingForRecord(const Binding& binding
             false, bindlessBindingDiagnostic(domain, BindlessBindingDiagnostic::OwnersMismatch)};
     const auto& desc = binding.owners()->desc();
     if (!desc.pipeline->sharedOwnerMatches(desc.pipeline))
-        return {false, bindlessBindingDiagnostic(domain, BindlessBindingDiagnostic::OwnersMismatch)};
-    auto valid = validateBindlessBindingIdentity(domain, desc.optIn, desc.snapshot, desc.plan,
-        desc.generation, binding.owners()->authorization(), pipeline.bindlessAuthorization());
+        return {
+            false, bindlessBindingDiagnostic(domain, BindlessBindingDiagnostic::OwnersMismatch)};
+    auto valid = validateBindlessBindingIdentity(domain,
+        desc.optIn,
+        desc.snapshot,
+        desc.plan,
+        desc.generation,
+        binding.owners()->authorization(),
+        pipeline.bindlessAuthorization());
     if (!valid.success)
         return valid;
-    if constexpr (requires { binding.owners()->stages(); }) {
-        if ((stages != ShaderStage::Vertex && stages != (ShaderStage::Vertex | ShaderStage::Fragment))
+    if constexpr (std::is_same_v<Pipeline, RenderPipeline>) {
+        if ((stages != ShaderStage::Vertex
+                && stages != (ShaderStage::Vertex | ShaderStage::Fragment))
             || pipeline.bindlessShaderStages() != stages)
-            return {false, bindlessBindingDiagnostic(domain, BindlessBindingDiagnostic::StageMismatch)};
+            return {
+                false, bindlessBindingDiagnostic(domain, BindlessBindingDiagnostic::StageMismatch)};
     }
     const DescriptorSet* candidate = nullptr;
     valid = desc.snapshot->descriptorForRecord(desc.plan,
-        binding.owners()->authorization()->plan(), desc.generation, accesses, stages, candidate);
+        binding.owners()->authorization()->plan(),
+        desc.generation,
+        accesses,
+        stages,
+        candidate);
     if (!valid.success)
         return valid;
     valid = validatePayload(*candidate);

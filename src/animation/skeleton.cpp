@@ -108,9 +108,25 @@ Mat4 multiply(const Mat4& lhs, const Mat4& rhs)
 
 Mat4 toMatrix(const LocalTransform& transform)
 {
-    return multiply(
-        multiply(Mat4::translation(transform.translation), Mat4::rotation(transform.rotation)),
-        Mat4::scale(transform.scale));
+    auto rotation = Mat4::rotation(transform.rotation);
+    const auto& t = transform.translation;
+    const auto& s = transform.scale;
+    const auto& q = transform.rotation;
+    // Keep legacy propagation for invalid input. Finite TRS has an affine last
+    // row: T*R*S scales the rotation columns and copies translation, so no
+    // general matrix products are needed for each sampled joint.
+    if (!std::isfinite(t.x) || !std::isfinite(t.y) || !std::isfinite(t.z) || !std::isfinite(s.x)
+        || !std::isfinite(s.y) || !std::isfinite(s.z) || !std::isfinite(q.x) || !std::isfinite(q.y)
+        || !std::isfinite(q.z) || !std::isfinite(q.w))
+        return multiply(multiply(Mat4::translation(t), rotation), Mat4::scale(s));
+    const float scale[3]{s.x, s.y, s.z};
+    for (unsigned column = 0; column < 3; ++column)
+        for (unsigned row = 0; row < 3; ++row)
+            rotation.m[column * 4 + row] *= scale[column];
+    rotation.m[12] = t.x;
+    rotation.m[13] = t.y;
+    rotation.m[14] = t.z;
+    return rotation;
 }
 
 LocalTransform lerp(const LocalTransform& a, const LocalTransform& b, const float t)

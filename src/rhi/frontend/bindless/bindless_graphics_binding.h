@@ -19,6 +19,7 @@ struct BindlessGraphicsBindingDesc {
 // Backend capability publication is independent from Root/2 execution support.
 
 class ARP_API BindlessGraphicsBindingOwners final : public core::SharedObjectIdentity {
+    friend class OriginalCommandBindlessRootSource;
     friend class BindlessGraphicsBindingPool;
 
     class ConstructionKey {
@@ -62,6 +63,7 @@ public:
     }
 
 private:
+    ValidationResult validateIdentity() const;
     std::shared_ptr<core::AtomicCapacityLease> count_, bytes_;
     BindlessGraphicsBindingDesc desc_;
     std::shared_ptr<const BindlessAuthorization> authorization_;

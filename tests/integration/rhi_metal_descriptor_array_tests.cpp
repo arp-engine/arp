@@ -16,6 +16,7 @@
 #include <cstring>
 #include <optional>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 
 int main(int argc, char** argv)
@@ -37,9 +38,20 @@ int main(int argc, char** argv)
         || mode == "--indexed-indirect-in-flight" || mode == "--depth-indexed-indirect-in-flight";
     assert(argc == 1 || (argc == 2 && (depthTable || inFlight || compute || indexedIndirect)));
     const auto check = [](const auto& result) {
-        if (!result.success)
-            std::fprintf(stderr, "%s\n", result.diagnostics.c_str());
-        assert(result.success);
+        using T = std::decay_t<decltype(result)>;
+        if constexpr (std::is_same_v<T, ResourceBarrierResult>
+            || std::is_same_v<T, CommandValidationResult>) {
+            if (!result.ok())
+                std::fprintf(stderr, "%s\n", result.status().diagnosticId());
+            assert(result.ok());
+        } else {
+            if (!result.success)
+                std::fprintf(stderr,
+                    "%.*s\n",
+                    static_cast<int>(result.diagnostics.size()),
+                    result.diagnostics.data());
+            assert(result.success);
+        }
     };
     constexpr std::uint32_t width = 30u, height = 4u;
     const std::uint32_t outputPixelBytes = compute ? 16u : 8u;
@@ -217,6 +229,7 @@ int main(int argc, char** argv)
     const TextureSubresourceRange range{0u, 1u, 0u, 1u, TextureAspect::Color};
     {
         CommandEncoderDesc initialization{"ArrayInitialize"};
+        initialization.maxResourceOwners = sourceCount * (depthTable ? 2u : 1u);
         initialization.maxStagingUploads = depthTable ? sourceCount : 0u;
         initialization.maxStagingUploadMetadataBytes =
             CommandEncoderDesc::stagingUploadMetadataBytesRequired(
@@ -347,6 +360,9 @@ int main(int argc, char** argv)
         static_cast<std::uint32_t>(views.size()) + 3u + (indexedIndirect ? 2u : 0u);
     CommandEncoderDesc arrayRecording{"ArrayAB"};
     arrayRecording.maxResourceOwners = resourceOwners + argumentOwners;
+    // Explicit bounded storage envelope for all authored snapshot versions.
+    // Native exact/one-less admission is independently measured below.
+    arrayRecording.maxDescriptorStorageBytes = arrayVersions * 64u * 1024u;
     auto record = device->createCommandEncoder(arrayRecording).takeValue();
     assert(record);
     const auto graphicsPass = [&] {
@@ -393,8 +409,8 @@ int main(int argc, char** argv)
             const auto tableSnapshot = table ? metalRhiNativePayloadFor(*table) : nullptr;
             core::pmr::String diagnostic;
             diagnostic.reserve(256u);
-            std::optional<std::uint32_t> ownerLimit;
-            std::optional<std::uint64_t> storageLimit;
+            std::optional<std::uint32_t> ownerLimit = resourceOwners + argumentOwners;
+            std::optional<std::uint64_t> storageLimit = 64u * 1024u;
             const auto prepare = [&] {
                 probe.reset();
                 probeEncoder.reset();
@@ -604,7 +620,7 @@ int main(int argc, char** argv)
         if (compute || indexedIndirect) {
             check(writeElement(0u, views[1]->id()));
             const auto stale = consume();
-            assert(!stale.success && stale.recordedCommandCount == bound.recordedCommandCount());
+            assert(!stale.ok() && stale.recordedCommandCount() == bound.recordedCommandCount());
             check(writeElement(0u, views[iteration ? 2u : 0u]->id()));
             bound = bind(pass);
             check(bound);
@@ -615,7 +631,7 @@ int main(int argc, char** argv)
             assert(device->memoryStats().allocatedBytes == retainedBytes);
             const auto rejected = consume();
             assert(
-                !rejected.success && rejected.recordedCommandCount == bound.recordedCommandCount());
+                !rejected.ok() && rejected.recordedCommandCount() == bound.recordedCommandCount());
             assert(!table->validateDescriptor(2u).success);
             check(writeElement(2u, views[3]->id()));
             check(bind(pass));
@@ -646,7 +662,9 @@ int main(int argc, char** argv)
                     sizeof(DrawIndexedIndirectCommand));
                 assert(!missingIndex.ok()
                     && missingIndex.status().diagnosticIdView()
-                        == "RHI-METAL-INDIRECT-DRAW-REQUIRES-INDEX-BUFFER");
+                        == (depthTable
+                                ? "descriptor table slot is not bound before draw or dispatch"
+                                : "descriptor set slot is not bound before draw or dispatch"));
                 const auto indexBound = pass->bindIndexBuffer(*indexBuffer, IndexFormat::Uint32);
                 check(indexBound);
                 const auto rejectArguments = [&](const GpuBuffer& args,

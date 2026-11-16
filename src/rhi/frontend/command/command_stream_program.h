@@ -881,7 +881,11 @@ private:
                 CommandInputContract::family(command.kind),
                 0u,
                 0u};
-            const auto* positional = inputs_.descriptorAt(index);
+            const auto& descriptors = inputs_.descriptors();
+            const auto* positional =
+                consumed_ < descriptors.size() && descriptors[consumed_].commandIndex == index
+                ? &descriptors[consumed_].arguments
+                : nullptr;
             if (!budget_.bindlessRoots.empty()) {
                 using K = CommandUsageKind;
                 if (command.kind == K::BindPreparedComputeBinding

@@ -16,7 +16,9 @@
 
 #include <algorithm>
 #include <array>
+#include <functional>
 #include <memory>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -72,7 +74,7 @@ struct VulkanRhiNativeCommandPayload::Impl {
             && !retention.maxBindlessGraphicsAccesses)
             maxResourceOwners = retention.maxResourceOwners.value_or(0u);
         if (maxResourceOwners)
-            retainedResources.reserve(*maxResourceOwners);
+            reserveResourceOwners(*maxResourceOwners);
         pendingBindlessFaults.reserve(retention.maxBindlessSnapshots);
         bindlessFaultOutcomes.reserve(retention.maxBindlessSnapshots);
         leasedBindlessFaultLatches.reserve(retention.maxBindlessSnapshots);
@@ -89,13 +91,86 @@ struct VulkanRhiNativeCommandPayload::Impl {
             pendingBufferBarriers.reserve(storage->bufferBarriers);
             pendingImageBarriers.reserve(storage->imageBarriers);
             pendingMemoryBarriers.reserve(storage->memoryBarriers);
-            retainedResources.reserve(storage->resourceReferences);
+            reserveResourceOwners(storage->resourceReferences);
             if (storage->originalQueries) {
                 retainedTimingPools.reserve(storage->originalQueries->budget.maxQueryPools);
                 recordedTimestampQueries.reserve(
                     storage->originalQueries->budget.maxTimestampWrites);
             }
         }
+    }
+
+    // An append-only owner array keeps indices stable. Its bounded open-address
+    // index hashes addresses but compares both address and shared control block.
+    // Two slots per admitted owner plus one empty slot bound every probe and
+    // avoid hot allocation in explicitly reserved recording profiles.
+    static constexpr std::size_t noResourceOwner = SIZE_MAX;
+
+    std::size_t resourceOwnerBucket(const VulkanRhiNativeResourcePayload* object) const noexcept
+    {
+        return std::hash<const VulkanRhiNativeResourcePayload*>{}(object)
+            % resourceOwnerIndex.size();
+    }
+
+    std::size_t findResourceOwner(
+        const std::shared_ptr<VulkanRhiNativeResourcePayload>& owner) const noexcept
+    {
+        if (resourceOwnerIndex.empty())
+            return noResourceOwner;
+        auto bucket = resourceOwnerBucket(owner.get());
+        for (std::size_t visit = 0u; visit < resourceOwnerIndex.size(); ++visit) {
+            const auto index = resourceOwnerIndex[bucket];
+            if (index == noResourceOwner)
+                return noResourceOwner;
+            const auto& stored = retainedResources[index];
+            if (stored.get() == owner.get() && !stored.owner_before(owner)
+                && !owner.owner_before(stored))
+                return index;
+            bucket = (bucket + 1u) % resourceOwnerIndex.size();
+        }
+        return noResourceOwner;
+    }
+
+    std::size_t findUniqueResourceOwner(const VulkanRhiNativeResourcePayload* object) const noexcept
+    {
+        if (resourceOwnerIndex.empty())
+            return noResourceOwner;
+        auto bucket = resourceOwnerBucket(object);
+        auto found = noResourceOwner;
+        for (std::size_t visit = 0u; visit < resourceOwnerIndex.size(); ++visit) {
+            const auto index = resourceOwnerIndex[bucket];
+            if (index == noResourceOwner)
+                return found;
+            if (retainedResources[index].get() == object) {
+                if (found != noResourceOwner)
+                    return noResourceOwner;
+                found = index;
+            }
+            bucket = (bucket + 1u) % resourceOwnerIndex.size();
+        }
+        return found;
+    }
+
+    void indexResourceOwner(std::size_t index) noexcept
+    {
+        auto bucket = resourceOwnerBucket(retainedResources[index].get());
+        while (resourceOwnerIndex[bucket] != noResourceOwner)
+            bucket = (bucket + 1u) % resourceOwnerIndex.size();
+        resourceOwnerIndex[bucket] = index;
+    }
+
+    void reserveResourceOwners(std::size_t count)
+    {
+        if (!count || count <= resourceOwnerCapacity)
+            return;
+        if (count > (resourceOwnerIndex.max_size() - 1u) / 2u)
+            throw std::length_error("Vulkan command resource owner index capacity");
+        core::pmr::Vector<std::size_t> index(count * 2u + 1u, noResourceOwner);
+        retainedResources.reserve(count);
+        resourceOwnerIndex.swap(index);
+        resourceOwnerCapacity = count;
+        for (std::size_t i = 0u; i < retainedResources.size(); ++i)
+            indexResourceOwner(i);
     }
 
     std::shared_ptr<VulkanRhiRuntime> deviceOwner;
@@ -138,6 +213,8 @@ struct VulkanRhiNativeCommandPayload::Impl {
     VkPipelineStageFlags pendingSourceStages = 0;
     VkPipelineStageFlags pendingDestinationStages = 0;
     core::pmr::Vector<std::shared_ptr<VulkanRhiNativeResourcePayload>> retainedResources;
+    core::pmr::Vector<std::size_t> resourceOwnerIndex;
+    std::size_t resourceOwnerCapacity = 0u;
     std::size_t lastRetainedResourceIndex = 0u;
     std::optional<std::uint32_t> maxResourceOwners;
     // Logical references remain charged per recording operation, even when

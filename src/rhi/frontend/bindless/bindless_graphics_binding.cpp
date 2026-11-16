@@ -18,6 +18,12 @@ bool validGraphicsStages(ShaderStage stages)
 
 ValidationResult BindlessGraphicsBindingOwners::validate() const
 {
+    const auto identity = validateIdentity();
+    return identity.success ? desc_.snapshot->validate() : identity;
+}
+
+ValidationResult BindlessGraphicsBindingOwners::validateIdentity() const
+{
     if (desc_.pipeline && !desc_.pipeline->sharedOwnerMatches(desc_.pipeline))
         return {
             false, bindlessBindingDiagnostic(domain, BindlessBindingDiagnostic::OwnersMismatch)};
@@ -32,7 +38,7 @@ ValidationResult BindlessGraphicsBindingOwners::validate() const
         return valid;
     if (!validGraphicsStages(stages_) || desc_.pipeline->bindlessShaderStages() != stages_)
         return {false, bindlessBindingDiagnostic(domain, BindlessBindingDiagnostic::StageMismatch)};
-    return desc_.snapshot->validate();
+    return {true, {}};
 }
 
 ValidationResult BindlessPreparedGraphicsBinding::validateForRecord(

@@ -75,7 +75,7 @@ void hostCycle(const std::filesystem::path& root)
 
 void save(const std::filesystem::path& root)
 {
-#if defined(_WIN32)
+#if defined(ARP_TEST_NATIVE_DIRECTORY)
     tools::io::ColdToolFiles files(4096, 1);
     const auto mount = files.mountDirectory("output", root, true);
     assert(mount && files.service().saveCapability(mount).observedBaselineReplace);

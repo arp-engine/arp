@@ -338,9 +338,15 @@ MetalRhiOrdinaryPreparedGraphicsBinding::prepare(
     return {};
 }
 
+rhi::ValidationResult MetalRhiOrdinaryPreparedGraphicsBinding::inspectExecutionDomain(bool) const
+{
+    return {false, "RHI-METAL-ORDINARY-PREPARED-NATIVE-RUNTIME-UNAVAILABLE"};
+}
+
 bool validateMetalRhiNativeGraphicsBindings(
     const std::shared_ptr<const MetalRhiNativePreparedGraphicsBindings>&,
-    core::pmr::String& diagnostic)
+    core::pmr::String& diagnostic,
+    rhi::CommandValidationMode)
 {
     diagnostic = "RHI-METAL-ORDINARY-PREPARED-NATIVE-RUNTIME-UNAVAILABLE";
     return false;
@@ -675,7 +681,9 @@ bool MetalRhiNativeCommandPayload::recordDrawIndexed(std::uint32_t indexCount,
     std::int32_t,
     std::uint32_t,
     std::pmr::string& diagnostics,
-    rhi::CommandValidationMode validationMode)
+    rhi::CommandValidationMode validationMode,
+    const std::shared_ptr<const rhi::OriginalCommandRecordingSeal>&,
+    const rhi::GpuBuffer::CommittedStateObservation*)
 {
     (void)validationMode;
     (void)indexCount;

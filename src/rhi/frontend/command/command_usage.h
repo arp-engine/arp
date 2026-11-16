@@ -20,6 +20,8 @@
 #include "rhi/semantics/command_input_admission_lowering.h"
 #include "rhi/semantics/command_lowering.h"
 
+#include <algorithm>
+
 // region Command usage
 // region original_command_usage
 namespace arp::rhi {
@@ -2121,10 +2123,15 @@ public:
     // position is the original command index, never a non-Scalar ordinal.
     const Descriptor* descriptorAt(std::size_t command) const noexcept
     {
-        const auto* record = descriptors_.findIf([&](const auto& value) noexcept {
-            return value.commandIndex == command;
-        });
-        return record ? &record->arguments : nullptr;
+        const auto& records = descriptors_.values();
+        const auto found = std::lower_bound(records.begin(),
+            records.end(),
+            command,
+            [](const auto& record, std::size_t index) noexcept {
+                return record.commandIndex < index;
+            });
+        return found != records.end() && found->commandIndex == command ? &found->arguments
+                                                                        : nullptr;
     }
 
     std::uint32_t retainedOwnerCount() const noexcept { return ownerCount_; }

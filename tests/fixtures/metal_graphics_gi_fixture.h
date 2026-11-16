@@ -43,8 +43,7 @@ public:
             poison.data(),
             sizeof(poison),
             0u,
-            buffer.desc().sizeBytes,
-            diagnostic));
+            buffer.desc().sizeBytes));
     }
 
     void configureOrdinaryBuffer(
@@ -64,8 +63,7 @@ public:
                 frame.data(),
                 sizeof(frame),
                 0u,
-                buffer.desc().sizeBytes,
-                diagnostic));
+                buffer.desc().sizeBytes));
     }
 
     std::shared_ptr<const OriginalCommandTextureLease> createCompletedOrdinaryTexture(

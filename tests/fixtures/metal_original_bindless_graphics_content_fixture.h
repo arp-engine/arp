@@ -54,8 +54,7 @@ public:
             data,
             buffer.desc().sizeBytes,
             0u,
-            buffer.desc().sizeBytes,
-            diagnostic));
+            buffer.desc().sizeBytes));
     }
 
     static void verify(const rhi::OriginalCommandBindlessRootSource& root)
@@ -133,8 +132,7 @@ public:
             &value,
             sizeof(value),
             0u,
-            buffer.desc().sizeBytes,
-            diagnostic));
+            buffer.desc().sizeBytes));
     }
 
     void configureOrdinaryBuffer(
@@ -160,8 +158,7 @@ public:
             words.data(),
             sizeof(words),
             0u,
-            buffer.desc().sizeBytes,
-            diagnostic));
+            buffer.desc().sizeBytes));
     }
 
 private:
@@ -201,6 +198,10 @@ public:
         const bool indexed = bool(geometry);
         if (!device) {
             assert(!root && !inventory);
+            // Final fixture observation occurs after completed/abandoned work.
+            // Release caller-owned initializer leases before shared quota checks.
+            if (geometry)
+                geometry->actors = {};
             return;
         }
         // Retained usage consumes the same caller-authored graph ceiling as
@@ -752,6 +753,14 @@ public:
                     && tx->status() == OriginalCommandStateTransaction::Status::Pending
                     && !result->publishedBytes() && !object.observeOriginalContent(range));
                 assert(Public::record(issuer, {1u, true}));
+                if (indexed) {
+                    // Successful recording consumes authenticated Pending evidence;
+                    // the cold API must still refuse that same pending resource.
+                    assert(
+                        std::string_view(rhi_metal::MetalOriginalGeometryContent::validateOriginal(
+                            geometry->actors[1]))
+                        == "RHI-METAL-GEOMETRY-CONTENT-STATE");
+                }
                 if (cancel) {
                     require(issuer->cancel());
                     assert(tx->status() == OriginalCommandStateTransaction::Status::Abandoned

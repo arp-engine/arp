@@ -3435,6 +3435,7 @@ core::UniquePtr<rhi::RenderPipeline> buildRetainedMetalGraphicsPipeline(
             : core::pmr::String("RHI-METAL-BINDLESS-GRAPHICS-NATIVE-PAYLOAD-MISSING");
         return {};
     }
+    payload->prepareCommandLowering(capabilityContract);
     return core::makeUnique<MetalRhiRenderPipeline>(std::move(desc),
         std::move(report),
         std::move(payload),
@@ -3516,44 +3517,46 @@ void MetalRhiNativePipelinePayload::prepareCommandLowering(
         contract, viewport, rhi::semantics::CommandRecordingIntent::PrimaryCommandBuffer);
     viewportScissorLowering = {dynamic.success, dynamic.diagnostics};
     if (viewportScissorLowering.success) {
-        for (const auto& item : {
-                 std::pair{rhi::semantics::NativeCommandSemantic::MetalCommandBuffer, "Metal command buffer"},
-                 std::pair{rhi::semantics::NativeCommandSemantic::MetalRenderCommandEncoder, "Metal render pass"},
-                 std::pair{rhi::semantics::NativeCommandSemantic::MetalSetViewportCommand, "Metal viewport"},
-                 std::pair{rhi::semantics::NativeCommandSemantic::MetalSetScissorCommand, "Metal scissor"}}) {
+        for (const auto& item :
+            {std::pair{
+                 rhi::semantics::NativeCommandSemantic::MetalCommandBuffer, "Metal command buffer"},
+                std::pair{rhi::semantics::NativeCommandSemantic::MetalRenderCommandEncoder,
+                    "Metal render pass"},
+                std::pair{rhi::semantics::NativeCommandSemantic::MetalSetViewportCommand,
+                    "Metal viewport"},
+                std::pair{rhi::semantics::NativeCommandSemantic::MetalSetScissorCommand,
+                    "Metal scissor"}}) {
             viewportScissorLowering = rhi::semantics::validateNativeCommandLoweringUse(
                 dynamic, item.first, dynamic.fallbackMode, item.second);
             if (!viewportScissorLowering.success)
                 break;
         }
     }
-        for (std::size_t counted = 0u; counted < indirectLowering.size(); ++counted) {
-            rhi::semantics::CommandWorkloadDesc workload;
-            workload.commandCount = 1u;
-            workload.usesRenderPass = true;
-            workload.usesIndirectDraw = true;
-            workload.usesGpuCountedIndirectDraw = counted != 0u;
-            workload.usesPatchListIndirectDraw =
-                primitiveTopology == rhi::PrimitiveTopology::PatchList;
-            workload.usesMetalGpuCountedIndirectMaskAbi = counted
-                && metalGpuCountedIndirectContractVersion
-                    == rhi::kMetalGpuCountedIndirectContractVersion
-                && metalGpuCountedIndirectStatus == "Available"
-                && metalGpuCountedIndirectUsesDrawId
-                && metalGpuCountedIndirectMasksOutOfRange
-                && metalGpuCountedIndirectCountBufferIndex < 31u;
-            const auto decision = rhi::semantics::lowerCommandWorkload(
-                contract, workload, rhi::semantics::CommandRecordingIntent::PrimaryCommandBuffer);
+    for (std::size_t counted = 0u; counted < indirectLowering.size(); ++counted) {
+        rhi::semantics::CommandWorkloadDesc workload;
+        workload.commandCount = 1u;
+        workload.usesRenderPass = true;
+        workload.usesIndirectDraw = true;
+        workload.usesGpuCountedIndirectDraw = counted != 0u;
+        workload.usesPatchListIndirectDraw = primitiveTopology == rhi::PrimitiveTopology::PatchList;
+        workload.usesMetalGpuCountedIndirectMaskAbi = counted
+            && metalGpuCountedIndirectContractVersion
+                == rhi::kMetalGpuCountedIndirectContractVersion
+            && metalGpuCountedIndirectStatus == "Available" && metalGpuCountedIndirectUsesDrawId
+            && metalGpuCountedIndirectMasksOutOfRange
+            && metalGpuCountedIndirectCountBufferIndex < 31u;
+        const auto decision = rhi::semantics::lowerCommandWorkload(
+            contract, workload, rhi::semantics::CommandRecordingIntent::PrimaryCommandBuffer);
+        indirectLowering[counted] = rhi::semantics::validateNativeCommandLoweringUse(decision,
+            rhi::semantics::NativeCommandSemantic::MetalIndirectDrawCommand,
+            counted ? rhi::FallbackMode::Emulated : rhi::FallbackMode::Native,
+            counted ? "Metal GPU-counted indirect draw" : "Metal indirect draw");
+        if (counted && indirectLowering[counted].success)
             indirectLowering[counted] = rhi::semantics::validateNativeCommandLoweringUse(decision,
-                rhi::semantics::NativeCommandSemantic::MetalIndirectDrawCommand,
-                counted ? rhi::FallbackMode::Emulated : rhi::FallbackMode::Native,
-                counted ? "Metal GPU-counted indirect draw" : "Metal indirect draw");
-            if (counted && indirectLowering[counted].success)
-                indirectLowering[counted] = rhi::semantics::validateNativeCommandLoweringUse(decision,
-                    rhi::semantics::NativeCommandSemantic::MetalGpuCountedIndirectMask,
-                    rhi::FallbackMode::Emulated,
-                    "Metal GPU-counted indirect mask");
-        }
+                rhi::semantics::NativeCommandSemantic::MetalGpuCountedIndirectMask,
+                rhi::FallbackMode::Emulated,
+                "Metal GPU-counted indirect mask");
+    }
 }
 
 rhi::Result<core::UniquePtr<rhi::RenderPipeline>> createMetalRhiRenderPipeline(

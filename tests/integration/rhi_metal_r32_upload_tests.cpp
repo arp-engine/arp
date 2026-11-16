@@ -247,6 +247,7 @@ void verifyUpload(arp::rhi::GpuDevice& device,
     assert(readback);
     const TextureSubresourceRange range{0u, 1u, 0u, 1u, TextureAspect::Color};
     CommandEncoderDesc recording{"R32Upload"};
+    recording.maxResourceOwners = 5u; // Two textures, direct/extension readbacks and staging.
     recording.maxStagingUploads = 1u;
     recording.maxStagingUploadMetadataBytes =
         CommandEncoderDesc::stagingUploadMetadataBytesRequired(recording.maxStagingUploads);
@@ -375,7 +376,13 @@ void verifyUpload(arp::rhi::GpuDevice& device,
         && extensionSample.sampleHash == expectedStatistics.sampleHash);
     assert(!extension->poll(extensionSample));
     assert(extension->supportsTrackedRequests());
-    auto tracked = device.createCommandEncoder({"TrackedReadback"}).takeValue();
+    auto tracked = device
+                       .createCommandEncoder([&] {
+                           CommandEncoderDesc d{"TrackedReadback"};
+                           d.maxResourceOwners = 2u;
+                           return d;
+                       }())
+                       .takeValue();
     TextureReadbackBatch<1> batch;
     assert(batch.begin(serial + 100u, serial + 200u));
     assert(batch.expect("tracked", *texture) && batch.seal());
@@ -401,7 +408,13 @@ void verifyUpload(arp::rhi::GpuDevice& device,
     assert(batch.complete() == expectedValid && batch.finish() == expectedValid);
     assert(!extension->poll(extensionSample));
     if (serial == 1u) {
-        auto abandoned = device.createCommandEncoder({"AbandonedReadback"}).takeValue();
+        auto abandoned = device
+                             .createCommandEncoder([&] {
+                                 CommandEncoderDesc d{"AbandonedReadback"};
+                                 d.maxResourceOwners = 2u;
+                                 return d;
+                             }())
+                             .takeValue();
         TextureReadbackBatch<1> abandonedBatch;
         assert(abandonedBatch.begin(identity.frameSerial, identity.resourceGeneration));
         assert(abandonedBatch.expect("abandoned", *texture) && abandonedBatch.seal());
@@ -422,7 +435,13 @@ void verifyUpload(arp::rhi::GpuDevice& device,
         assert(first.expect("cross-batch", *texture) && first.seal());
         assert(second.expect("cross-batch", *texture) && second.seal());
         assert(first.requestIdentity(0u).requestId != second.requestIdentity(0u).requestId);
-        auto sharedCommands = device.createCommandEncoder({"TwoReadbackBatches"}).takeValue();
+        auto sharedCommands = device
+                                  .createCommandEncoder([&] {
+                                      CommandEncoderDesc d{"TwoReadbackBatches"};
+                                      d.maxResourceOwners = 3u;
+                                      return d;
+                                  }())
+                                  .takeValue();
         assert(sharedCommands);
         assert(first.schedule(*extension, *sharedCommands, 0u, *texture));
         assert(second.schedule(*extension, *sharedCommands, 0u, *texture));
@@ -449,7 +468,13 @@ void verifyUpload(arp::rhi::GpuDevice& device,
             assert(discardedBatch.begin(identity.frameSerial, identity.resourceGeneration));
             assert(discardedBatch.expect("discard-a", *texture));
             assert(discardedBatch.expect("discard-b", *texture) && discardedBatch.seal());
-            auto recording = device.createCommandEncoder({"MultiReadbackOwnership"}).takeValue();
+            auto recording = device
+                                 .createCommandEncoder([&] {
+                                     CommandEncoderDesc d{"MultiReadbackOwnership"};
+                                     d.maxResourceOwners = 3u;
+                                     return d;
+                                 }())
+                                 .takeValue();
             auto nativeObserver = metalRhiNativePayloadFor(*recording);
             assert(discardedBatch.schedule(*extension, *recording, 0u, *texture));
             assert(discardedBatch.schedule(*extension, *recording, 1u, *texture));
@@ -564,7 +589,13 @@ void verifyRenderedCopy(arp::rhi::GpuDevice& device, bool placed)
     const TextureSubresourceRange range{0u, 1u, 0u, 1u, TextureAspect::Color};
     arp::core::pmr::Vector<std::uint8_t> bytes(pitch * height);
     for (unsigned iteration = 0; iteration < (placed ? 1u : 16u); ++iteration) {
-        auto encoder = device.createCommandEncoder({"RenderedCopy"}).takeValue();
+        auto encoder = device
+                           .createCommandEncoder([&] {
+                               CommandEncoderDesc d{"RenderedCopy"};
+                               d.maxResourceOwners = 3u + unsigned(bool(alias));
+                               return d;
+                           }())
+                           .takeValue();
         assert(encoder);
         assert(encoder
                 ->transition(*source,
@@ -691,7 +722,13 @@ void verifyDepthAttachmentInput(arp::rhi::GpuDevice& device)
     arp::core::pmr::Vector<std::uint8_t> bytes(readbackBytes);
     bool first = true;
     for (const auto expected : {0.125f, 0.375f, 0.875f}) {
-        auto encoder = device.createCommandEncoder({"DepthStencilInputClearReadback"}).takeValue();
+        auto encoder = device
+                           .createCommandEncoder([&] {
+                               CommandEncoderDesc d{"DepthStencilInputClearReadback"};
+                               d.maxResourceOwners = 2u;
+                               return d;
+                           }())
+                           .takeValue();
         assert(encoder);
         assert(encoder
                 ->transition(*depth,
@@ -811,7 +848,9 @@ void verifyRetainedAllocationBudget(arp::rhi_metal::MetalRhiDeviceDesc desc)
     for (std::size_t i = 0; i < input.size(); ++i)
         input[i] = static_cast<std::uint8_t>(i);
     assert(device->writeBuffer(*source, input.data(), input.size()).ok());
-    auto encoder = device->createCommandEncoder({"RetainedCopy"}).takeValue();
+    CommandEncoderDesc recording{"RetainedCopy"};
+    recording.maxResourceOwners = 2u; // Source and destination survive actual completion.
+    auto encoder = device->createCommandEncoder(recording).takeValue();
     auto transfer = encoder->beginTransferPass({"RetainedCopy"});
     assert(transfer
         && transfer.value()->copyBufferToBuffer({source->id(), target->id(), 0, 0, bytes}).ok());

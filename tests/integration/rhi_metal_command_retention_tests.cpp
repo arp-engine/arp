@@ -59,7 +59,8 @@ public:
 
     core::UniquePtr<common::CommandRetentionStorage> prepare(std::uint32_t owners = 8u)
     {
-        CommandRetentionBudget budget{1u, true, owners, 0u, 0u, 0u, 16384u};
+        CommandRetentionBudget budget{
+            1u, true, owners, 0u, 0u, 0u, sizeof(MetalRhiNativeCommandPayload) + 16384u};
         quota = core::makeShared<core::CpuMemoryQuota>(budget.maxCpuMetadataBytes);
         const char* id = nullptr;
         auto storage = common::CommandRetentionStorage::prepare(budget, quota, id);
@@ -204,7 +205,8 @@ public:
         }
         // Initialize through ordinary native transfers before measuring the
         // prototype's hot path. This also verifies preserved non-budget paths.
-        auto setup = ordinary();
+        // Input, clear buffer, source and destination textures.
+        auto setup = ordinary(4u);
         assert(setup->recordBlitPassBegin(context.diagnostic));
         auto initialize = toTexture;
         initialize.sourceBuffer = (kind == Kind::TextureBuffer || kind == Kind::TextureTexture)
@@ -226,10 +228,10 @@ public:
             slice.payload, slice.offsetBytes, byteCount, context.diagnostic));
     }
 
-    std::shared_ptr<MetalRhiNativeCommandPayload> ordinary()
+    std::shared_ptr<MetalRhiNativeCommandPayload> ordinary(std::uint32_t owners = 2u)
     {
         auto result = createMetalRhiNativeCommandPayload(
-            "TextureTransferSetup", context.registry, &context.diagnostic);
+            "TextureTransferSetup", context.registry, &context.diagnostic, 0u, 0u, 0u, {}, owners);
         assert(result);
         return result;
     }
@@ -780,29 +782,38 @@ void verifyTextureTransferExhaustionAndSeals()
 
 void verifyOrdinaryOwnerAllocationFailure()
 {
-    // One byte refuses the first owner; one owner slot permits the source but
-    // refuses growth for the destination. Both fail before any native copy.
+    // Owner storage must fail at cold preparation, before native recording.
     for (const auto allowance : {std::size_t{1u}, sizeof(std::shared_ptr<void>)})
         for (const bool retry : {false, true}) {
             CopyFixture fixture;
-            auto payload = createMetalRhiNativeCommandPayload(
-                "OrdinaryOwnerAllocation", fixture.registry, &fixture.diagnostic);
-            assert(payload && payload->recordBlitPassBegin(fixture.diagnostic));
             auto quota = core::makeShared<core::CpuMemoryQuota>(allowance);
             std::weak_ptr<MetalRhiNativeBufferPayload> observed =
                 metalRhiNativePayloadFor(*fixture.source);
             {
                 core::CpuMemoryQuotaScope pressure(quota);
-                assert(!payload->recordBlitCopy(fixture.copy, fixture.diagnostic));
+                assert(!createMetalRhiNativeCommandPayload(
+                    "OwnerQuota", fixture.registry, &fixture.diagnostic, 0u, 0u, 0u, {}, 2u));
             }
-            assert(fixture.diagnostic == "RHI-RECORDING-CPU-ALLOCATION"
-                && !payload->stats()->nativeBlitCopyEncoded);
+            assert(fixture.diagnostic == "RHI-COMMAND-RETENTION-PREPARATION-ALLOCATION-FAILED"
+                && !quota->liveBytes());
             fixture.verify(fixture.sentinel);
+            auto payload = createMetalRhiNativeCommandPayload("OrdinaryOwnerRetry",
+                fixture.registry,
+                &fixture.diagnostic,
+                0u,
+                0u,
+                0u,
+                {},
+                retry ? 2u : 0u);
+            assert(payload && payload->recordBlitPassBegin(fixture.diagnostic));
             if (retry) {
                 assert(payload->recordBlitCopy(fixture.copy, fixture.diagnostic));
                 fixture.source.reset();
                 assert(!observed.expired());
             } else {
+                assert(!payload->recordBlitCopy(fixture.copy, fixture.diagnostic)
+                    && fixture.diagnostic == "RHI-RECORDING-RESOURCE-OWNER-CAPACITY"
+                    && !payload->stats()->nativeBlitCopyEncoded);
                 fixture.source.reset();
                 assert(observed.expired());
             }
@@ -821,7 +832,7 @@ void verifyOrdinaryOwnerAllocationFailure()
     // A later refusal cannot discard owners of an earlier real native copy.
     CopyFixture fixture;
     auto payload = createMetalRhiNativeCommandPayload(
-        "OrdinaryOwnerPreservation", fixture.registry, &fixture.diagnostic);
+        "OrdinaryOwnerPreservation", fixture.registry, &fixture.diagnostic, 0u, 0u, 0u, {}, 2u);
     assert(payload && payload->recordBlitPassBegin(fixture.diagnostic)
         && payload->recordBlitCopy(fixture.copy, fixture.diagnostic));
     auto extra = fixture.device
@@ -844,7 +855,7 @@ void verifyOrdinaryOwnerAllocationFailure()
         core::CpuMemoryQuotaScope pressure(quota);
         assert(!payload->recordBlitCopy(refusedCopy, fixture.diagnostic));
     }
-    assert(fixture.diagnostic == "RHI-RECORDING-CPU-ALLOCATION");
+    assert(fixture.diagnostic == "RHI-RECORDING-RESOURCE-OWNER-CAPACITY");
     extra.reset();
     fixture.source.reset();
     assert(refused.expired() && !accepted.expired());
@@ -864,17 +875,29 @@ void verifyOrdinaryStagingAllocationFailure()
         for (const auto allowance : {std::size_t{1u}, sizeof(std::shared_ptr<void>)})
             for (const bool retry : {false, true}) {
                 TextureTransferFixture fixture(kind);
-                auto payload = fixture.ordinary();
-                assert(payload->recordBlitPassBegin(fixture.context.diagnostic));
                 auto quota = core::makeShared<core::CpuMemoryQuota>(allowance);
                 {
                     core::CpuMemoryQuotaScope pressure(quota);
-                    assert(!fixture.record(payload));
+                    assert(!createMetalRhiNativeCommandPayload("StagingQuota",
+                        fixture.context.registry,
+                        &fixture.context.diagnostic,
+                        0u,
+                        0u,
+                        0u,
+                        {},
+                        2u));
                 }
-                assert(fixture.context.diagnostic == "RHI-RECORDING-CPU-ALLOCATION"
-                    && !payload->stats()->nativeBlitCopyEncoded);
+                assert(fixture.context.diagnostic
+                        == "RHI-COMMAND-RETENTION-PREPARATION-ALLOCATION-FAILED"
+                    && !quota->liveBytes());
+                auto payload = fixture.ordinary(retry ? 2u : 0u);
+                assert(payload->recordBlitPassBegin(fixture.context.diagnostic));
                 if (retry)
                     assert(fixture.record(payload));
+                else
+                    assert(!fixture.record(payload)
+                        && fixture.context.diagnostic == "RHI-RECORDING-RESOURCE-OWNER-CAPACITY"
+                        && !payload->stats()->nativeBlitCopyEncoded);
                 const auto observed = fixture.dropSource();
                 assert(observed.expired() != retry);
                 fixture.complete(payload);

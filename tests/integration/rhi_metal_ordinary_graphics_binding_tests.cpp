@@ -23,6 +23,12 @@ void check(Fixture& f)
     auto prepared = f.prepare();
     assert(prepared->validateObservation().success);
     std::pmr::set_default_resource(previous);
+    const auto allocationCount = core::defaultCpuAllocator().stats().allocationCount;
+    for (unsigned repeat = 0; repeat < 64u; ++repeat) {
+        assert(prepared->validateObservation(CommandValidationMode::Runtime).success);
+        assert(prepared->validateExecutionDomain(false).success);
+    }
+    assert(core::defaultCpuAllocator().stats().allocationCount == allocationCount);
     const auto& p = *prepared->payload();
     assert(p.pipeline == f.provider->native() && p.set == f.setIndex());
     assert(p.descriptors != metalRhiNativePayloadFor(*f.set));
@@ -80,13 +86,20 @@ void check(Fixture& f)
             ? metalRhiNativePayloadFor(*replacementView)->resource
             : metalRhiNativePayloadFor(*replacementSampler)->resource;
         test::MetalNativeIdentityMutationProbe::verify(resource, other, [&] {
-            const auto invalid = prepared->validateObservation();
-            assert(!invalid.success
-                && invalid.diagnostics.find("RESOURCE-NATIVE-IDENTITY-MISMATCH")
-                    != invalid.diagnostics.npos);
+            for (const auto mode : {CommandValidationMode::Runtime, CommandValidationMode::Full}) {
+                const auto invalid = prepared->validateObservation(mode);
+                assert(!invalid.success
+                    && invalid.diagnostics.find("RESOURCE-NATIVE-IDENTITY-MISMATCH")
+                        != invalid.diagnostics.npos);
+            }
         });
         assert(prepared->validateObservation().success);
     }
+    const auto state = f.provider->native()->pipelineState;
+    f.provider->native()->pipelineState.reset();
+    for (const auto mode : {CommandValidationMode::Runtime, CommandValidationMode::Full})
+        assert(!prepared->validateObservation(mode).success);
+    f.provider->native()->pipelineState = state;
     auto disabled = f.budget();
     disabled.optIn = false;
     f.reject(disabled, "BUDGET-INVALID");
@@ -126,7 +139,9 @@ void check(Fixture& f)
     }
     auto mutableLayout = std::const_pointer_cast<MetalRhiPreparedGraphicsStageLayout>(p.layouts[1]);
     mutableLayout->entry += "Wrong";
-    assert(!prepared->validateObservation().success);
+    // Deliberate corruption of frozen metadata is an independent Full audit.
+    assert(prepared->validateObservation(CommandValidationMode::Runtime).success);
+    assert(!prepared->validateObservation(CommandValidationMode::Full).success);
     mutableLayout->entry.resize(mutableLayout->entry.size() - 5u);
     auto mutableStage =
         std::const_pointer_cast<MetalRhiNativePreparedFunctionBindings>(p.stages[1]);
@@ -136,14 +151,17 @@ void check(Fixture& f)
     mutableStage->function = function;
     assert(prepared->validateObservation().success);
     f.write();
-    assert(prepared->validateObservation().diagnostics.find("CONTENT-CHANGED")
-        != core::pmr::String::npos);
+    for (const auto mode : {CommandValidationMode::Runtime, CommandValidationMode::Full})
+        assert(prepared->validateObservation(mode).diagnostics.find("CONTENT-CHANGED")
+            != core::pmr::String::npos);
     prepared = f.prepare();
     f.arena->reset();
-    assert(!prepared->validateObservation().success);
+    for (const auto mode : {CommandValidationMode::Runtime, CommandValidationMode::Full})
+        assert(!prepared->validateObservation(mode).success);
     f.set.reset();
-    assert(prepared->validateObservation().diagnostics.find("OBJECT-NOT-LIVE")
-        != core::pmr::String::npos);
+    for (const auto mode : {CommandValidationMode::Runtime, CommandValidationMode::Full})
+        assert(prepared->validateObservation(mode).diagnostics.find("OBJECT-NOT-LIVE")
+            != core::pmr::String::npos);
     f.provider.reset();
     assert(prepared->payload()->pipeline->pipelineState);
 }

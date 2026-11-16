@@ -157,7 +157,7 @@ set_tests_properties(arp_independent_render_world_tests arp_independent_render_w
     PROPERTIES TIMEOUT 30 LABELS "render-world;contract")
 
 set_tests_properties(arp_independent_render_world_null_hidden_frame
-    PROPERTIES WORKING_DIRECTORY "${CMAKE_BINARY_DIR}")
+    PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
 
 add_test(NAME arp_independent_render_world_boundaries
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/../tests/tooling/independent_render_world_boundary_tests.py")

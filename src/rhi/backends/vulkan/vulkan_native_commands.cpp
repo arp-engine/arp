@@ -971,6 +971,8 @@ void VulkanRhiNativeCommandPayload::resolveSubmittedCompletion()
     if (impl_->stagingUploads)
         (void)impl_->stagingUploads->retireCompleted();
     impl_->retainedResources.clear();
+    std::fill(
+        impl_->resourceOwnerIndex.begin(), impl_->resourceOwnerIndex.end(), Impl::noResourceOwner);
     impl_->retainedResourceReferenceCount = 0u;
     impl_->preparedBindings.clear();
     impl_->indexedPipelines.clear();
@@ -1261,59 +1263,51 @@ const char* VulkanRhiNativeCommandPayload::retainResources(
             return "RHI-VULKAN-COLD-RESOURCE-PAYLOAD-MISSING";
         }
     }
-    const auto less = [](const auto& lhs, const auto& rhs) noexcept {
-        if (lhs.get() != rhs.get())
-            return std::less<const VulkanRhiNativeResourcePayload*>{}(lhs.get(), rhs.get());
-        return lhs.owner_before(rhs);
+    const auto same = [](const auto& lhs, const auto& rhs) noexcept {
+        return lhs.get() == rhs.get() && !lhs.owner_before(rhs) && !rhs.owner_before(lhs);
     };
     auto& retained = impl_->retainedResources;
-    // Rebinding the same exact physical version still charges a logical
-    // reference, but needs neither a binary search nor another owner copy.
-    if (count == 1u && impl_->lastRetainedResourceIndex < retained.size()) {
-        const auto& previous = retained[impl_->lastRetainedResourceIndex];
-        if (!less(previous, payloads[0]) && !less(payloads[0], previous)) {
-            ++impl_->retainedResourceReferenceCount;
-            return nullptr;
-        }
+    if (count == 1u && impl_->lastRetainedResourceIndex < retained.size()
+        && same(retained[impl_->lastRetainedResourceIndex], payloads[0])) {
+        ++impl_->retainedResourceReferenceCount;
+        return nullptr;
     }
     try {
-        // Cold recording already reserved its complete reference ceiling.
-        // Single-owner insert has the vector's strong allocation guarantee;
-        // a larger batch needs all storage before its first owner insertion.
-        if (impl_->maxResourceOwners
-            || (count > 1u && count > retained.capacity() - retained.size())) {
-            std::size_t additional = 0u;
-            for (std::size_t i = 0u; i < count; ++i) {
-                const auto position =
-                    std::lower_bound(retained.begin(), retained.end(), payloads[i], less);
-                if (position != retained.end() && !less(payloads[i], *position))
-                    continue;
-                const auto duplicate = std::any_of(payloads, payloads + i, [&](const auto& prior) {
-                    return !less(prior, payloads[i]) && !less(payloads[i], prior);
-                });
-                additional += !duplicate;
-            }
-            if (additional > retained.max_size() - retained.size())
-                throw std::length_error("Vulkan command resource owner capacity");
-            if (impl_->maxResourceOwners) {
-                if (additional > *impl_->maxResourceOwners - retained.size()) {
-                    rejectRecordingStorage("RHI-RECORDING-RESOURCE-OWNER-CAPACITY");
-                    return "RHI-RECORDING-RESOURCE-OWNER-CAPACITY";
-                }
-            } else {
-                retained.reserve(retained.size() + additional);
-            }
-        }
-        // Shared-owner copies/moves and exact-version ordering cannot throw.
-        // A multi-owner commit fits its already prepared storage; charge the
-        // logical references only after the complete insertion succeeds.
+        // Preflight all owners before publishing any part of the batch. The
+        // uncommon multi-owner input duplicate scan owns no temporary storage.
+        std::size_t additional = 0u;
         for (std::size_t i = 0u; i < count; ++i) {
-            const auto position =
-                std::lower_bound(retained.begin(), retained.end(), payloads[i], less);
-            const auto stored = position == retained.end() || less(payloads[i], *position)
-                ? retained.insert(position, payloads[i])
-                : position;
-            impl_->lastRetainedResourceIndex = static_cast<std::size_t>(stored - retained.begin());
+            if (impl_->findResourceOwner(payloads[i]) != Impl::noResourceOwner)
+                continue;
+            const auto duplicate = std::any_of(payloads, payloads + i, [&](const auto& prior) {
+                return same(prior, payloads[i]);
+            });
+            additional += !duplicate;
+        }
+        if (additional > retained.max_size() - retained.size())
+            throw std::length_error("Vulkan command resource owner capacity");
+        if (impl_->maxResourceOwners && additional > *impl_->maxResourceOwners - retained.size()) {
+            rejectRecordingStorage("RHI-RECORDING-RESOURCE-OWNER-CAPACITY");
+            return "RHI-RECORDING-RESOURCE-OWNER-CAPACITY";
+        }
+        if (retained.size() + additional > impl_->resourceOwnerCapacity) {
+            // Legacy/synthetic profiles keep their existing allocator admission;
+            // explicit owner/reference ceilings are fully reserved cold.
+            const auto needed = retained.size() + additional;
+            const auto growth = impl_->resourceOwnerCapacity <= retained.max_size() / 2u
+                ? impl_->resourceOwnerCapacity * 2u
+                : needed;
+            impl_->reserveResourceOwners(std::max(needed, growth));
+        }
+        // All allocations succeeded before this nonthrowing ownership commit.
+        for (std::size_t i = 0u; i < count; ++i) {
+            auto index = impl_->findResourceOwner(payloads[i]);
+            if (index == Impl::noResourceOwner) {
+                index = retained.size();
+                retained.push_back(payloads[i]);
+                impl_->indexResourceOwner(index);
+            }
+            impl_->lastRetainedResourceIndex = index;
         }
         impl_->retainedResourceReferenceCount += count;
     } catch (const std::bad_alloc&) {
@@ -4376,15 +4370,9 @@ bool framebufferKey(const VulkanRhiNativeCommandPayload::Impl& impl,
     if (depth) {
         // The existing raw depth borrow is authenticated by its already
         // retained owner. Ambiguous ownership stays on the uncached path.
-        const auto found = std::lower_bound(impl.retainedResources.begin(),
-            impl.retainedResources.end(),
-            depth,
-            [](const auto& owner, const auto* object) {
-                return std::less<const VulkanRhiNativeResourcePayload*>{}(owner.get(), object);
-            });
-        if (found == impl.retainedResources.end() || found->get() != depth
-            || (found + 1 != impl.retainedResources.end() && (found + 1)->get() == depth)
-            || !project(*found, key.attachments[colors.size()], true))
+        const auto found = impl.findUniqueResourceOwner(depth);
+        if (found == VulkanRhiNativeCommandPayload::Impl::noResourceOwner
+            || !project(impl.retainedResources[found], key.attachments[colors.size()], true))
             return false;
     }
     return true;
@@ -5048,11 +5036,27 @@ bool VulkanRhiNativeCommandPayload::recordRenderPassBegin(const rhi::RenderPassD
     return true;
 }
 
+const char* VulkanRhiNativeCommandPayload::graphicsPipelineBindingDiagnostic(
+    const VulkanRhiNativeResourcePayload& pipeline) const noexcept
+{
+    if (!impl_ || !impl_->recording || !impl_->activeRenderPass.renderPass)
+        return "Vulkan RHI native graphics bind requires an active render pass";
+    if (impl_->device.syntheticRuntime())
+        return nullptr; // Explicit Null-like metadata fixture, never native evidence.
+    if (pipeline.backendVulkanDeviceHandle() != impl_->device.logicalDevice())
+        return "RHI-VULKAN-NATIVE-PIPELINE-DEVICE-MISMATCH";
+    if (!pipeline.backendVulkanRenderPipelineHandle())
+        return "Vulkan RHI native graphics bind requires a native pipeline payload";
+    if (!impl_->device.commandDispatch().bindPipeline)
+        return "Vulkan RHI native command buffer missing vkCmdBindPipeline";
+    return nullptr;
+}
+
 bool VulkanRhiNativeCommandPayload::recordGraphicsPipelineBind(
     const VulkanRhiNativeResourcePayload& pipeline, std::pmr::string& diagnostics)
 {
-    if (!impl_ || !impl_->recording || !impl_->activeRenderPass.renderPass) {
-        diagnostics = "Vulkan RHI native graphics bind requires an active render pass";
+    if (const auto* id = graphicsPipelineBindingDiagnostic(pipeline)) {
+        diagnostics = id;
         return false;
     }
     if (impl_->device.syntheticRuntime()) {
@@ -5063,19 +5067,7 @@ bool VulkanRhiNativeCommandPayload::recordGraphicsPipelineBind(
         return true;
     }
     const auto handle = pipeline.backendVulkanRenderPipelineHandle();
-    if (pipeline.backendVulkanDeviceHandle() != impl_->device.logicalDevice()) {
-        diagnostics = "RHI-VULKAN-NATIVE-PIPELINE-DEVICE-MISMATCH";
-        return false;
-    }
-    if (!handle) {
-        diagnostics = "Vulkan RHI native graphics bind requires a native pipeline payload";
-        return false;
-    }
     auto* cmdBindPipeline = impl_->device.commandDispatch().bindPipeline;
-    if (!cmdBindPipeline) {
-        diagnostics = "Vulkan RHI native command buffer missing vkCmdBindPipeline";
-        return false;
-    }
     cmdBindPipeline(impl_->commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, handle);
     impl_->boundGraphicsPipelineLayout = pipeline.backendVulkanRenderPipelineLayoutHandle();
     impl_->boundGraphicsPushConstantStages = pipeline.backendVulkanPushConstantStageFlags();

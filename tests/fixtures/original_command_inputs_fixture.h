@@ -251,6 +251,21 @@ public:
             assert(frozen->descriptorAt(record.commandIndex) == &record.arguments);
         assert(!frozen->descriptorAt(5u) && !frozen->descriptorAt(commands.size())
             && !frozen->descriptorAt(SIZE_MAX));
+        // Reverse and permuted sparse queries share immutable admission order;
+        // random access adds neither a dynamic index nor a runtime allocation.
+        const auto lookupAllocations = core::defaultCpuAllocator().stats().allocationCount;
+        for (unsigned repeat = 0u; repeat < 64u; ++repeat) {
+            for (std::size_t command = commands.size(); command-- > 0u;) {
+                const Inputs::Descriptor* expected = nullptr;
+                for (const auto& record : frozen->descriptors())
+                    if (record.commandIndex == command)
+                        expected = &record.arguments;
+                assert(frozen->descriptorAt(command) == expected);
+            }
+            for (const auto& record : frozen->descriptors())
+                assert(frozen->descriptorAt(record.commandIndex) == &record.arguments);
+        }
+        assert(core::defaultCpuAllocator().stats().allocationCount == lookupAllocations);
         if (requireRegistered) {
             const auto quota = core::makeShared<core::CpuMemoryQuota>(metadataBytes);
             assert(!rhi::OriginalCommandBufferStates::prepareOriginal(

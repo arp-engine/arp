@@ -392,11 +392,18 @@ public:
     }
 
 private:
-    template <class Result> static void check(const Result& result)
+    static void check(const rhi::ValidationResult& result)
     {
         if (!result.success)
             std::fprintf(stderr, "%s\n", result.diagnostics.c_str());
         assert(result.success);
+    }
+
+    static void check(const rhi::CommandValidationResult& result)
+    {
+        if (!result.ok())
+            std::fprintf(stderr, "%s\n", result.status().diagnosticId());
+        assert(result.ok());
     }
 
     void validateGates(const std::shared_ptr<const rhi::BindlessPreparedGraphicsBinding>& binding,

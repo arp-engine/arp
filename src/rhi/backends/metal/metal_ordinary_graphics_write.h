@@ -39,7 +39,8 @@ public:
         const rhi::ResourceBarrierDesc&,
         const rhi::BindlessResourceAccess&,
         core::pmr::String&);
-    rhi::ValidationResult validateObservation() const;
+    rhi::ValidationResult validateObservation(
+        rhi::CommandValidationMode mode = rhi::CommandValidationMode::Full) const;
 
     const auto& binding() const noexcept { return binding_; }
 

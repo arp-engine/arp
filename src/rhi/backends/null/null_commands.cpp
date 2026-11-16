@@ -890,7 +890,7 @@ public:
             return state_->fail("RHI-BINDLESS-RECORD-SNAPSHOT-REQUIRED");
         }
         const auto bindingValidation =
-            validateDescriptorSetBinding(pipelineLayout_, set, descriptorSet);
+            boundDescriptors_.validateSetBinding(pipelineLayout_, set, descriptorSet);
         if (!bindingValidation.success) {
             return state_->fail(bindingValidation.diagnostics);
         }
@@ -1444,7 +1444,7 @@ public:
             return state_->fail("RHI-BINDLESS-RECORD-SNAPSHOT-REQUIRED");
         }
         const auto bindingValidation =
-            validateDescriptorSetBinding(pipelineLayout_, set, descriptorSet);
+            boundDescriptors_.validateSetBinding(pipelineLayout_, set, descriptorSet);
         if (!bindingValidation.success) {
             return state_->fail(bindingValidation.diagnostics);
         }

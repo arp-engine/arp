@@ -27,12 +27,13 @@ float4 fsMain(VertexOutput input) : SV_Target
     return input.color * pc.data0;
 }
 
-groupshared float4 computeScratch;
 
 [shader("compute")]
 [numthreads(1, 1, 1)]
 void csMain(uint3 dispatchId : SV_DispatchThreadID)
 {
-    computeScratch = pc.data0;
-    GroupMemoryBarrierWithGroupSync();
+    // Keep a compute-side push-constant use and synchronization without
+    // threadgroup storage leaking into the combined graphics MSL module.
+    if (pc.data0.x != 0.0f)
+        GroupMemoryBarrierWithGroupSync();
 }

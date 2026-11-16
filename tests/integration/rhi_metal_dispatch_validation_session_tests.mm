@@ -19,6 +19,7 @@
 #include "rhi/backends/metal/metal_original_graphics_creation.h"
 #include "rhi/backends/metal/metal_original_pipeline.h"
 #include "rhi/backends/null/null_backend.h"
+#include "rhi/frontend/command/command_recorded_state.h"
 #include "rhi/frontend/command/command_sources.h"
 #include "rhi/frontend/command/compute_dispatch_recording.h"
 #include "rhi/frontend/command/compute_dispatch_validation_preparation.h"
@@ -253,14 +254,32 @@ public:
             rhi::LoadOp::Clear,
             rhi::StoreOp::Store});
 
+        // Original preparation may derive a ceiling from an admitted Program;
+        // an ordinary native command with omitted capacity must still reject.
+        {
+            core::pmr::String diagnostic;
+            auto command = rhi_metal::createMetalRhiNativeCommandPayload(
+                "CancellationOmittedOwnerCapacity", registry, &diagnostic);
+            assert(command && !command->recordRenderPassBegin(pass, diagnostic));
+            assert(diagnostic == "RHI-RECORDING-RESOURCE-OWNER-CAPACITY"
+                && !command->nativeRenderEncoder_ && command->retainedResourcePayloads_.empty());
+            command->abandonUnsubmitted();
+        }
+
         // Actual render, compute and blit encoders; active cancellation,
         // recording poison, early and late submit refusals, and real completion.
         for (unsigned scope = 0u; scope < 3u; ++scope)
             for (unsigned mode = 0u; mode < 6u; ++mode) {
                 core::pmr::String diagnostic;
                 diagnostic.reserve(256u);
-                auto command = rhi_metal::createMetalRhiNativeCommandPayload(
-                    "CancellationScope", registry, &diagnostic);
+                auto command = rhi_metal::createMetalRhiNativeCommandPayload("CancellationScope",
+                    registry,
+                    &diagnostic,
+                    0u,
+                    0u,
+                    0u,
+                    {},
+                    scope == 0u ? 1u : 0u);
                 assert(command && command->stats()->nativeRuntimeBacked);
                 auto probe = core::makeShared<Probe>(*command, mode);
                 command->originalCommandCustody_ = probe;
@@ -1659,7 +1678,7 @@ void originalComputeCreation(const char* path, unsigned revoke, bool accept = fa
                 layoutResult.status().diagnosticIdView().data());
         assert(layoutResult);
         auto layout = core::shareUnique(std::move(layoutResult).takeValue());
-        else if (const auto* layoutId = d->validateOriginalResourceRegistration(*layout))
+        if (const auto* layoutId = d->validateOriginalResourceRegistration(*layout))
             std::fprintf(stderr, "original Metal layout registration: %s\n", layoutId);
         assert(layout && !d->validateOriginalResourceRegistration(*layout));
         rhi::ComputePipelineDesc desc;
@@ -2436,8 +2455,9 @@ void ordinaryBufferBindings(rhi::GpuDevice& d,
     using Source = Inspection::Contract::PipelineSource<compute>;
     const char* id = nullptr;
     core::CpuMemoryQuotaScope scope(resourceQuota);
-    auto pipeline =
-        rhi::OriginalRegisteredPipeline::shareAcceptedOriginal(std::move(unique)).takeValue();
+    auto pipeline = rhi::OriginalRegisteredPipeline::shareAcceptedOriginal(
+        rhi::Result<core::UniquePtr<Pipeline>>::success(std::move(unique)))
+                        .takeValue();
     assert(pipeline && !id);
     auto source = Source::prepareOriginal(pipeline,
         {2u,
@@ -3264,8 +3284,10 @@ void ordinaryNativeMemory(const std::filesystem::path& directory, bool bindingIn
                                 std::fprintf(
                                     stderr, "binding graphics creation: %s\n", id ? id : "missing");
                             assert(receipt && !id);
-                            return d->createOriginalArtifactGraphicsPipeline(
-                                receipt, {2u, true, metadata}, q[4]);
+                            return d
+                                ->createOriginalArtifactGraphicsPipeline(
+                                    receipt, {2u, true, metadata}, q[4])
+                                .takeValue();
                         }
                         return rhi_metal::MetalOriginalPipeline::create(desc,
                             input,
@@ -3329,8 +3351,10 @@ void ordinaryNativeMemory(const std::filesystem::path& directory, bool bindingIn
                                 std::fprintf(
                                     stderr, "binding compute creation: %s\n", id ? id : "missing");
                             assert(receipt && !id);
-                            return d->createOriginalArtifactComputePipeline(
-                                receipt, {2u, true, metadata}, q[4]);
+                            return d
+                                ->createOriginalArtifactComputePipeline(
+                                    receipt, {2u, true, metadata}, q[4])
+                                .takeValue();
                         }
                         return rhi_metal::MetalOriginalPipeline::create(desc,
                             input,
@@ -3448,9 +3472,9 @@ void ordinaryOwnerClearCopy(const std::filesystem::path& directory,
         assert(!id);
     };
     const auto requireResult = [](const auto& result) {
-        if (!result.success)
-            std::fprintf(stderr, "ordinary recording: %s\n", result.diagnostics.c_str());
-        assert(result.success);
+        if (!result.ok())
+            std::fprintf(stderr, "ordinary recording: %s\n", result.status().diagnosticId());
+        assert(result.ok());
     };
     const auto requireCloud = [](const renderer::cloud::CloudResult& result) {
         if (!result.success)
@@ -5116,8 +5140,8 @@ void ordinaryOwnerClearCopy(const std::filesystem::path& directory,
             wrong.label = "different compute label";
             const auto rejected = encoder->beginComputePass(wrong);
             assert(!rejected);
-            rejectedCompute(
-                {false, rejected.status().diagnosticId(), encoder->recordedCommandCount()},
+            rejectedCompute(CommandValidationResult::failure(
+                                rejected.status(), encoder->recordedCommandCount()),
                 "RHI-METAL-ORDINARY-PASS-LABEL");
             return;
         }

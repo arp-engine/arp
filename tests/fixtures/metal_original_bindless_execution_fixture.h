@@ -49,7 +49,7 @@ struct MetalOriginalBindlessExecutionFixture {
             counters[index] = native;
         core::pmr::String diagnostic;
         assert(rhi_metal::writeMetalRhiNativeBuffer(
-            native, bytes.data(), bytes.size(), 0u, buffer.desc().sizeBytes, diagnostic));
+            native, bytes.data(), bytes.size(), 0u, buffer.desc().sizeBytes));
     }
 
     template <class Result, class Request>
@@ -127,8 +127,8 @@ struct MetalOriginalBindlessExecutionFixture {
         if (submit) {
             auto gate = createMetalRhiNativeSharedEventPayload("OriginalRootDelayedCompletion");
             assert(gate && gate->nativeRuntimeBacked);
-            auto blocker = createMetalRhiNativeCommandPayload(
-                "OriginalRootQueueGate", metalRhiIssuingResourceRegistry(device), &diagnostic);
+            auto blocker =
+                createMetalRhiNativeCommandPayload("OriginalRootQueueGate", {}, &diagnostic);
             assert(blocker && blocker->finish(diagnostic));
             auto blocked = blocker->preparedCompletionState();
             MetalRhiNativeQueueStats queue;
@@ -238,7 +238,7 @@ struct MetalComposedBindlessExecutionFixture : MetalOriginalBindlessExecutionFix
         const std::uint32_t value = 777u;
         core::pmr::String diagnostic;
         assert(rhi_metal::writeMetalRhiNativeBuffer(
-            native, &value, sizeof(value), 0u, buffer.desc().sizeBytes, diagnostic));
+            native, &value, sizeof(value), 0u, buffer.desc().sizeBytes));
         counters[index] = native;
     }
 
@@ -266,8 +266,7 @@ struct MetalComposedBindlessExecutionFixture : MetalOriginalBindlessExecutionFix
             words.data(),
             sizeof(words),
             0u,
-            buffer.desc().sizeBytes,
-            diagnostic));
+            buffer.desc().sizeBytes));
     }
 
     template <class Root, class Inventory, class Binding, class Transaction>

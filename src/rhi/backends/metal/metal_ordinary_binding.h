@@ -23,7 +23,8 @@ public:
 
     const auto& registry() const noexcept { return registry_; }
 
-    rhi::ValidationResult validate(const MetalRhiNativeDescriptorGroupPayload&) const;
+    rhi::ValidationResult validate(const MetalRhiNativeDescriptorGroupPayload&,
+        rhi::CommandValidationMode mode = rhi::CommandValidationMode::Full) const;
 
 private:
     core::LifetimeObserver<const rhi::DescriptorSet> descriptor_;
@@ -37,10 +38,13 @@ struct MetalRhiOrdinaryBindingBudget {
     std::uint64_t maxCpuMetadataBytes = 0u;
     std::uint32_t maxArgumentBuffers = 0u;
     std::uint64_t maxArgumentBufferBytes = 0u;
+    rhi::CommandValidationMode validationMode = rhi::CommandValidationMode::Runtime;
 
     const char* validate(const std::shared_ptr<core::CpuMemoryQuota>& quota) const noexcept
     {
-        if (contractVersion != 1u || !optIn || !maxCpuMetadataBytes
+        if ((validationMode != rhi::CommandValidationMode::Runtime
+                && validationMode != rhi::CommandValidationMode::Full)
+            || contractVersion != 1u || !optIn || !maxCpuMetadataBytes
             || static_cast<bool>(maxArgumentBuffers) != static_cast<bool>(maxArgumentBufferBytes))
             return "RHI-METAL-ORDINARY-PREPARED-BUDGET-INVALID";
         if (!quota || quota->limitBytes() != maxCpuMetadataBytes)
@@ -205,7 +209,8 @@ public:
 
     std::uint32_t requiredPushBytes() const noexcept { return pushBytes_; }
 
-    rhi::ValidationResult validateObservation() const;
+    rhi::ValidationResult validateObservation(
+        rhi::CommandValidationMode mode = rhi::CommandValidationMode::Full) const;
 
     // This excludes the outer prepared wrapper. The recorder projects it as
     // owner0, then every child; transitive ownership cannot bypass owner counts.
@@ -223,6 +228,9 @@ private:
     MetalRhiOrdinaryBindingBudget budget_;
     std::shared_ptr<core::CpuMemoryQuota> quota_;
     std::uint32_t pushBytes_;
+    // Fixed native identities replace recursive owner projection in Runtime.
+    std::array<std::shared_ptr<const void>, 9> pipelineOwners_;
+    std::shared_ptr<void> descriptorDevice_, descriptorObject_;
     core::SharedOwnerProjection owners_;
 };
 

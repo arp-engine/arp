@@ -495,6 +495,7 @@ if(SLANGC_EXECUTABLE AND SPIRV_REFLECT_EXECUTABLE)
         endif()
     endforeach()
     foreach(target IN ITEMS arp_sprite_render_publisher_tests arp_independent_render_world_tests arp_scene_render_publisher_tests arp_surface_render_capture_tests arp_rhi_null_hidden_frame_smoke_tests arp_rhi_vulkan_original_graphics_tests
+        arp_rhi_vulkan_native_resource_tests
         arp_allocator_backing_tests arp_rhi_pipeline_contract_tests
         arp_rhi_command_contract_tests arp_rhi_dynamic_viewport_scissor_contract_tests
         arp_rhi_depth_bias_clamp_contract_tests arp_rhi_webgl_profile_contract_tests arp_render_graph_tests

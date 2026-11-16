@@ -115,6 +115,7 @@ void verifyUpload(GpuDevice& device,
                readbackCharge = readback->allocation().estimatedSizeBytes;
     assert(textureCharge && readbackCharge >= payloadSize);
     CommandEncoderDesc recording{"CanonicalImageUploadReadback"};
+    recording.maxResourceOwners = 3u; // Texture, copy/readback and staging owners.
     recording.maxStagingUploads = 1u;
     recording.maxStagingUploadMetadataBytes =
         CommandEncoderDesc::stagingUploadMetadataBytesRequired(recording.maxStagingUploads);

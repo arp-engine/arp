@@ -7,13 +7,6 @@
 // region Metal prepared binding validation
 namespace arp::rhi_metal {
 
-struct MetalRhiPreparedBindingLocation {
-    bool active = false;
-    bool array = false;
-    std::uint32_t slot = UINT32_MAX;
-    std::uint32_t argumentIndex = UINT32_MAX;
-};
-
 enum class MetalRhiPreparedMappingDiagnostic {
     Binding,
     Type,

@@ -26,6 +26,7 @@
 #include <array>
 #include <charconv>
 #include <cstring>
+#include <exception>
 #include <limits>
 #include <memory>
 #include <utility>
@@ -365,7 +366,7 @@ const WebGpuNativeCommandPayload::Impl::BoundDescriptorSet* findBoundDescriptorS
     std::uint32_t logicalSet)
 {
     for (const auto& set : sets) {
-        if (set.logicalSet == logicalSet) {
+        if (set.payload && set.logicalSet == logicalSet) {
             return &set;
         }
     }
@@ -469,7 +470,8 @@ bool appendPhysicalDescriptorEntry(const WebGpuNativePhysicalDescriptorBinding& 
     std::uint32_t offsetCount,
     core::pmr::Vector<WGPUBindGroupEntry>* entries,
     core::pmr::Vector<std::uint32_t>& physicalOffsets,
-    std::pmr::string& diagnostics)
+    std::pmr::string& diagnostics,
+    bool dynamicOffsetsValidated = false)
 {
     if (offsetCount != payload.dynamicCount() || (offsetCount && !offsets)) {
         diagnostics = "RHI-WEBGPU-COMPACT-REMAP-DYNAMIC-OFFSET-COUNT-MISMATCH";
@@ -493,7 +495,8 @@ bool appendPhysicalDescriptorEntry(const WebGpuNativePhysicalDescriptorBinding& 
             diagnostics = "RHI-WEBGPU-COMPACT-REMAP-DYNAMIC-OFFSET-METADATA-MISSING";
             return false;
         }
-        if (!validateDynamicOffsetValue(payload,
+        if (!dynamicOffsetsValidated
+            && !validateDynamicOffsetValue(payload,
                 physical.mapping.logicalBinding,
                 offsets[index],
                 "RHI-WEBGPU-COMPACT-REMAP-DYNAMIC-OFFSET",
@@ -530,25 +533,14 @@ bool buildCompactDescriptorGroup(WebGpuNativeCommandPayload::Impl& impl,
     }
 
     const auto* previous = findBoundDescriptorSet(impl.boundDescriptorSets, logicalSet);
-    if (previous && previous->payload.get() == &replacement
+    const bool reuse = previous && previous->payload.get() == &replacement
         && replacement.sharedOwnerMatches(previous->payload)
-        && previous->dynamicOffsets.size() == dynamicOffsetCount
-        && (!dynamicOffsetCount
-            || (dynamicOffsets
-                && std::equal(previous->dynamicOffsets.begin(),
-                    previous->dynamicOffsets.end(),
-                    dynamicOffsets)))
-        && impl.activeDescriptorGroups[physicalGroup]) {
-        candidateDynamicOffsets = impl.activeDescriptorOffsets[physicalGroup];
-        candidateGroup = impl.activeDescriptorGroups[physicalGroup];
-        wgpuBindGroupAddRef(candidateGroup);
-        if (impl.stats)
-            ++impl.stats->nativeCompactBindGroupReuseCount;
-        return true;
-    }
-
+        && impl.activeDescriptorGroups[physicalGroup];
     auto& entries = impl.candidateDescriptorEntries;
-    entries.clear();
+    if (!reuse)
+        entries.clear();
+    // Even exact-owner reuse checks current resources and all physical offsets.
+    // Immutable native entries are needed only when publishing a new group.
     for (const auto& physical : impl.activePhysicalBindings) {
         const auto& mapping = physical.mapping;
         if (mapping.webGpuGroup != physicalGroup)
@@ -579,10 +571,20 @@ bool buildCompactDescriptorGroup(WebGpuNativeCommandPayload::Impl& impl,
                 *payload,
                 offsets,
                 offsetCount,
-                entries,
+                reuse ? nullptr : &entries,
                 candidateDynamicOffsets,
-                diagnostics))
+                diagnostics,
+                // Both primary entrypoints validate all replacement offsets
+                // before this call, including when another set is still missing.
+                mapping.logicalSet == logicalSet))
             return false;
+    }
+    if (reuse) {
+        candidateGroup = impl.activeDescriptorGroups[physicalGroup];
+        wgpuBindGroupAddRef(candidateGroup);
+        if (impl.stats)
+            ++impl.stats->nativeCompactBindGroupReuseCount;
+        return true;
     }
     if (entries.empty()) {
         diagnostics = "RHI-WEBGPU-COMPACT-REMAP-GROUP-EMPTY";
@@ -593,15 +595,6 @@ bool buildCompactDescriptorGroup(WebGpuNativeCommandPayload::Impl& impl,
     groupDesc.layout = impl.activeDescriptorGroupLayouts[physicalGroup];
     groupDesc.entryCount = static_cast<std::uint32_t>(entries.size());
     groupDesc.entries = entries.data();
-    if (previous && previous->payload.get() == &replacement
-        && replacement.sharedOwnerMatches(previous->payload)
-        && impl.activeDescriptorGroups[physicalGroup]) {
-        candidateGroup = impl.activeDescriptorGroups[physicalGroup];
-        wgpuBindGroupAddRef(candidateGroup);
-        if (impl.stats)
-            ++impl.stats->nativeCompactBindGroupReuseCount;
-        return true;
-    }
     candidateGroup = wgpuDeviceCreateBindGroup(impl.device, &groupDesc);
     if (candidateGroup && impl.stats)
         ++impl.stats->nativeCompactBindGroupCreateCount;
@@ -618,26 +611,24 @@ void retainBoundDescriptorSet(WebGpuNativeCommandPayload::Impl& impl,
     const std::uint32_t* dynamicOffsets,
     std::uint32_t dynamicOffsetCount)
 {
+    WebGpuNativeCommandPayload::Impl::BoundDescriptorSet* destination = nullptr;
     for (auto& bound : impl.boundDescriptorSets) {
-        if (bound.logicalSet != logicalSet) {
-            continue;
+        if (bound.payload && bound.logicalSet == logicalSet) {
+            destination = &bound;
+            break;
         }
-        bound.payload = payload;
-        bound.dynamicOffsets.clear();
-        if (dynamicOffsetCount > 0u) {
-            bound.dynamicOffsets.insert(
-                bound.dynamicOffsets.end(), dynamicOffsets, dynamicOffsets + dynamicOffsetCount);
-        }
-        return;
+        if (!bound.payload && !destination)
+            destination = &bound;
     }
-    WebGpuNativeCommandPayload::Impl::BoundDescriptorSet bound;
-    bound.logicalSet = logicalSet;
-    bound.payload = payload;
-    if (dynamicOffsetCount > 0u) {
-        bound.dynamicOffsets.insert(
-            bound.dynamicOffsets.end(), dynamicOffsets, dynamicOffsets + dynamicOffsetCount);
-    }
-    impl.boundDescriptorSets.push_back(std::move(bound));
+    // Pipeline admission reserved one slot per issued logical set, including
+    // nested offset storage. A native-accepted bind cannot grow this sequence.
+    if (!destination)
+        std::terminate(); // Issued logical-set capacity is an internal invariant.
+    destination->logicalSet = logicalSet;
+    destination->payload = payload;
+    destination->dynamicOffsets.clear();
+    if (dynamicOffsetCount)
+        destination->dynamicOffsets.assign(dynamicOffsets, dynamicOffsets + dynamicOffsetCount);
 }
 
 void clearActiveDescriptorState(WebGpuNativeCommandPayload::Impl& impl)
@@ -653,7 +644,10 @@ void clearActiveDescriptorState(WebGpuNativeCommandPayload::Impl& impl)
     impl.activeDescriptorBindings = {};
     impl.activeDescriptorTables = {};
     impl.activePhysicalBindings = {};
-    impl.boundDescriptorSets.clear();
+    for (auto& bound : impl.boundDescriptorSets) {
+        bound.payload.reset();
+        bound.dynamicOffsets.clear();
+    }
     impl.activeDescriptorSetGroups = {};
     impl.activePipelineOwner.reset();
     impl.activeRenderPipeline = nullptr;
@@ -1321,7 +1315,8 @@ bool recordWebGpuNativeRenderBundleDescriptorSet(
         // Keep every distinct owner until completion, including superseded
         // versions. Logical command/quota accounting remains at the encoder.
         const auto retained = std::find_if(bundle->retainedDescriptorGroups.begin(),
-            bundle->retainedDescriptorGroups.end(), [&](const auto& owner) {
+            bundle->retainedDescriptorGroups.end(),
+            [&](const auto& owner) {
                 return owner == descriptorGroup && descriptorGroup->sharedOwnerMatches(owner);
             });
         if (retained == bundle->retainedDescriptorGroups.end())
@@ -1346,7 +1341,8 @@ bool recordWebGpuNativeRenderBundleDescriptorSet(
             auto selectedCount = dynamicOffsetCount;
             if (physical.mapping.logicalSet != set) {
                 const auto selected = std::find_if(bundle->boundDescriptorSets.begin(),
-                    bundle->boundDescriptorSets.end(), [&](const auto& bound) {
+                    bundle->boundDescriptorSets.end(),
+                    [&](const auto& bound) {
                         return bound.logicalSet == physical.mapping.logicalSet;
                     });
                 if (selected == bundle->boundDescriptorSets.end() || !selected->payload) {
@@ -1357,15 +1353,21 @@ bool recordWebGpuNativeRenderBundleDescriptorSet(
                 selectedOffsets = selected->dynamicOffsets.data();
                 selectedCount = static_cast<std::uint32_t>(selected->dynamicOffsets.size());
             }
-            if (const auto* id = selectedPayload->ordinaryTextureAccessDiagnostic()) {
-                diagnostics = id;
-                return false;
-            }
-            if (!appendPhysicalDescriptorEntry(physical, *selectedPayload,
-                    selectedOffsets, selectedCount, nullptr, physicalOffsets, diagnostics))
+            // Each physical entry checks its current native resource and texture
+            // policy below. Sibling payload shape/membership is immutable and was
+            // proven when this active group was built; do not rescan the entire
+            // logical group once per physical binding.
+            if (!appendPhysicalDescriptorEntry(physical,
+                    *selectedPayload,
+                    selectedOffsets,
+                    selectedCount,
+                    nullptr,
+                    physicalOffsets,
+                    diagnostics))
                 return false;
         }
-        if (!setWebGpuBindGroupFixed(bundle->encoder, physicalGroup,
+        if (!setWebGpuBindGroupFixed(bundle->encoder,
+                physicalGroup,
                 bundle->activeDescriptorGroups[physicalGroup],
                 static_cast<std::uint32_t>(physicalOffsets.size()),
                 physicalOffsets.empty() ? nullptr : physicalOffsets.data())) {
@@ -2315,6 +2317,10 @@ bool WebGpuNativeCommandPayload::recordGraphicsPipelineBind(
     for (auto& offsets : impl_->activeDescriptorOffsets)
         offsets.reserve(pipeline.descriptorBindings.size());
     impl_->candidateDescriptorEntries.reserve(pipeline.issuedContract()->physicalBindings().size());
+    if (impl_->boundDescriptorSets.size() < pipeline.descriptorSetGroups.size())
+        impl_->boundDescriptorSets.resize(pipeline.descriptorSetGroups.size());
+    for (auto& bound : impl_->boundDescriptorSets)
+        bound.dynamicOffsets.reserve(pipeline.descriptorBindings.size());
     WGPUBindGroupLayout newPushConstantLayout = nullptr;
     WGPUBindGroup newPushConstantBindGroup = nullptr;
     if (pipeline.usesPushConstantGroup) {
@@ -3055,6 +3061,10 @@ bool WebGpuNativeCommandPayload::recordComputePipelineBind(
     for (auto& offsets : impl_->activeDescriptorOffsets)
         offsets.reserve(pipeline.descriptorBindings.size());
     impl_->candidateDescriptorEntries.reserve(pipeline.issuedContract()->physicalBindings().size());
+    if (impl_->boundDescriptorSets.size() < pipeline.descriptorSetGroups.size())
+        impl_->boundDescriptorSets.resize(pipeline.descriptorSetGroups.size());
+    for (auto& bound : impl_->boundDescriptorSets)
+        bound.dynamicOffsets.reserve(pipeline.descriptorBindings.size());
     WGPUBindGroupLayout newPushConstantLayout = nullptr;
     WGPUBindGroup newPushConstantBindGroup = nullptr;
     if (pipeline.usesPushConstantGroup) {

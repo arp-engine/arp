@@ -415,15 +415,29 @@ public:
                     && bundle->retainedNativeDescriptorGroups.size() == nativeGroups
                     && bundle->activeDescriptorGroups == activeGroups);
                 message.clear();
+                // Rejected candidates above may leave empty scratch. Seed an
+                // independent sentinel rather than relying on a failed candidate.
+                bundle->candidateDescriptorEntries.clear();
+                bundle->candidateDescriptorEntries.push_back(WGPU_BIND_GROUP_ENTRY_INIT);
+                const auto entryCount = bundle->candidateDescriptorEntries.size();
+                auto* const entryStorage = bundle->candidateDescriptorEntries.data();
+                // Scratch is not executable state. A reuse must leave it untouched,
+                // proving it did not reconstruct native entries before the cache hit.
+                bundle->candidateDescriptorEntries.front().binding = UINT32_MAX;
                 const auto repeatAllocations = core::defaultCpuAllocator().stats().allocationCount;
-                assert(recordWebGpuNativeRenderBundleDescriptorSet(bundle,
-                    logicalSet,
-                    *graphics,
-                    originalGroup,
-                    offsets ? &zeroOffset : nullptr,
-                    offsets,
-                    message));
+                for (unsigned repeat = 0u; repeat < 64u; ++repeat)
+                    assert(recordWebGpuNativeRenderBundleDescriptorSet(bundle,
+                        logicalSet,
+                        *graphics,
+                        originalGroup,
+                        offsets ? &zeroOffset : nullptr,
+                        offsets,
+                        message));
                 assert(core::defaultCpuAllocator().stats().allocationCount == repeatAllocations);
+                assert(bundle->candidateDescriptorEntries.size() == entryCount
+                    && bundle->candidateDescriptorEntries.data() == entryStorage
+                    && bundle->candidateDescriptorEntries.front().binding == UINT32_MAX);
+                assert(bundle->retainedDescriptorGroups.size() == retained);
                 assert(bundle->retainedNativeDescriptorGroups.size() == nativeGroups
                     && bundle->activeDescriptorGroups == activeGroups);
                 // Dynamic validation must still run on the reuse path.
@@ -445,7 +459,7 @@ public:
                     message));
                 assert(bundle->retainedNativeDescriptorGroups.size() == nativeGroups + 1u);
                 std::puts(
-                    "WEBGPU_BUNDLE_REUSE_OK zero-allocation rejected-offset pipeline-invalidation");
+                    "WEBGPU_BUNDLE_REUSE_OK zero-allocation unchanged-entries unique-retention rejected-offset pipeline-invalidation");
             }
             canonical = sets[0].observation;
             sets[0].observation = wrongObservation;

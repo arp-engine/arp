@@ -46,7 +46,13 @@ public:
                 rejected();
                 *fields[i] = saved;
             }
-            const auto alias = std::shared_ptr<void>(replacement.nativeObject, saved.get());
+            // Metal may intern identical native objects (notably samplers).
+            // Use the existing device owner when the object owner is shared.
+            const auto& aliasOwner = !saved.owner_before(replacement.nativeObject)
+                    && !replacement.nativeObject.owner_before(saved)
+                ? replacement.nativeDevice
+                : replacement.nativeObject;
+            const auto alias = std::shared_ptr<void>(aliasOwner, saved.get());
             assert(alias == saved && (alias.owner_before(saved) || saved.owner_before(alias)));
             *fields[i] = alias;
             rejected();

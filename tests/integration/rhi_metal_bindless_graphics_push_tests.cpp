@@ -41,8 +41,7 @@ public:
             &poison,
             sizeof(poison),
             0u,
-            sizeof(poison),
-            id));
+            sizeof(poison)));
     }
 
     static void verify(const rhi::OriginalCommandBindlessRootSource& root, bool fault)

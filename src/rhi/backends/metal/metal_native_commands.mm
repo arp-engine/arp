@@ -878,6 +878,7 @@ public:
         result->function = function_;
         result->arrays.reserve(encoders_.size());
         result->direct.reserve(descriptors_->bindings.size());
+        result->locations.reserve(descriptors_->bindings.size());
         const auto fail = [&](std::string_view suffix) -> std::shared_ptr<const Prepared> {
             budget.fail(diagnostic, suffix);
             return {};
@@ -922,7 +923,12 @@ public:
         }
         for (std::size_t i = 0u; i < descriptors_->bindings.size(); ++i) {
             MetalRhiPreparedBindingLocation location;
-            layout_.resolve(set_, descriptors_->bindings[i], location);
+            const auto mapped = layout_.resolve(set_, descriptors_->bindings[i], location);
+            if (!mapped.success) {
+                diagnostic = mapped.diagnostics;
+                return {};
+            }
+            result->locations.push_back(location);
             if (location.active && !location.array)
                 result->direct.push_back({static_cast<std::uint32_t>(i), location.slot});
         }
@@ -952,7 +958,7 @@ public:
         : prepared_(prepared), layout_(layout)
     {}
 
-    bool validate(core::pmr::String& diagnostic) const
+    bool validate(core::pmr::String& diagnostic, rhi::CommandValidationMode mode) const
     {
         const auto fail = [&] {
             diagnostic = prepared_.stage == rhi::ShaderStage::Compute
@@ -967,24 +973,47 @@ public:
             diagnostic = id;
             return false;
         }
-        const auto valid = layout_.validate(*prepared_.descriptors, prepared_.set);
-        if (!valid.success) {
-            diagnostic = valid.diagnostics;
-            return false;
+        if (prepared_.locations.size() != prepared_.descriptors->bindings.size())
+            return fail();
+        if (mode == rhi::CommandValidationMode::Full) {
+            const auto valid = layout_.validate(*prepared_.descriptors, prepared_.set);
+            if (!valid.success) {
+                diagnostic = valid.diagnostics;
+                return false;
+            }
         }
         const auto device = reinterpret_cast<id<MTLDevice>>(prepared_.pipeline->nativeDevice.get());
         const auto function = reinterpret_cast<id<MTLFunction>>(prepared_.function.get());
         if (device == nil || function.device != device
             || prepared_.descriptors->nativeDevice != prepared_.pipeline->nativeDevice)
             return fail();
+        // Argument storage can be replaced internally: retain its exact native
+        // identity check in both modes, without searching it for every binding.
+        for (const auto& array : prepared_.arrays) {
+            if (!array.preparedNativeIdentity.matches(
+                    prepared_.pipeline->nativeDevice, array.buffer)) {
+                diagnostic = "RHI-METAL-PREPARED-ARGUMENT-STORAGE-IDENTITY-MISMATCH";
+                return false;
+            }
+            const auto storage = reinterpret_cast<id<MTLBuffer>>(array.buffer.get());
+            if (storage == nil || storage.device != device || !storage.length)
+                return fail();
+        }
         std::size_t expectedDirect = 0u, expectedArrays = 0u;
         for (std::size_t i = 0u; i < prepared_.descriptors->bindings.size(); ++i) {
             const auto& binding = prepared_.descriptors->bindings[i];
-            MetalRhiPreparedBindingLocation location;
-            const auto mapped = layout_.resolve(prepared_.set, binding, location);
-            if (!mapped.success) {
-                diagnostic = mapped.diagnostics;
-                return false;
+            const auto& location = prepared_.locations[i];
+            if (mode == rhi::CommandValidationMode::Full) {
+                MetalRhiPreparedBindingLocation actual;
+                const auto mapped = layout_.resolve(prepared_.set, binding, actual);
+                if (!mapped.success) {
+                    diagnostic = mapped.diagnostics;
+                    return false;
+                }
+                if (actual.active != location.active || actual.array != location.array
+                    || actual.slot != location.slot
+                    || actual.argumentIndex != location.argumentIndex)
+                    return fail();
             }
             if (!location.active)
                 continue;
@@ -1083,35 +1112,38 @@ public:
             }
             if (actualDevice != device)
                 return fail();
-            unsigned matches = 0u;
-            if (location.array) {
-                if (binding.arrayElement != 0u)
-                    continue;
-                ++expectedArrays;
-                for (const auto& array : prepared_.arrays) {
-                    if (array.binding != binding.binding || array.slot != location.slot)
+            if (mode == rhi::CommandValidationMode::Full) {
+                unsigned matches = 0u;
+                if (location.array) {
+                    if (binding.arrayElement != 0u)
                         continue;
-                    if (!array.preparedNativeIdentity.matches(
-                            prepared_.pipeline->nativeDevice, array.buffer)) {
-                        diagnostic = "RHI-METAL-PREPARED-ARGUMENT-STORAGE-IDENTITY-MISMATCH";
-                        return false;
-                    }
-                    const auto storage = reinterpret_cast<id<MTLBuffer>>(array.buffer.get());
-                    if (storage == nil || storage.device != device || !storage.length)
-                        return fail();
-                    ++matches;
-                }
-            } else {
-                ++expectedDirect;
-                for (const auto& direct : prepared_.direct)
-                    if (direct.element == i && direct.slot == location.slot)
+                    ++expectedArrays;
+                    for (const auto& array : prepared_.arrays) {
+                        if (array.binding != binding.binding || array.slot != location.slot)
+                            continue;
+                        if (!array.preparedNativeIdentity.matches(
+                                prepared_.pipeline->nativeDevice, array.buffer)) {
+                            diagnostic = "RHI-METAL-PREPARED-ARGUMENT-STORAGE-IDENTITY-MISMATCH";
+                            return false;
+                        }
+                        const auto storage = reinterpret_cast<id<MTLBuffer>>(array.buffer.get());
+                        if (storage == nil || storage.device != device || !storage.length)
+                            return fail();
                         ++matches;
+                    }
+                } else {
+                    ++expectedDirect;
+                    for (const auto& direct : prepared_.direct)
+                        if (direct.element == i && direct.slot == location.slot)
+                            ++matches;
+                }
+                if (matches != 1u)
+                    return fail();
             }
-            if (matches != 1u)
-                return fail();
         }
-        return expectedDirect == prepared_.direct.size()
-                && expectedArrays == prepared_.arrays.size()
+        return mode != rhi::CommandValidationMode::Full
+                || (expectedDirect == prepared_.direct.size()
+                    && expectedArrays == prepared_.arrays.size())
             ? true
             : fail();
     }
@@ -1120,9 +1152,9 @@ public:
     {
         const bool vertex = prepared_.stage == rhi::ShaderStage::Vertex;
         const auto stages = vertex ? MTLRenderStageVertex : MTLRenderStageFragment;
-        for (const auto& binding : prepared_.descriptors->bindings) {
-            MetalRhiPreparedBindingLocation location;
-            layout_.resolve(prepared_.set, binding, location);
+        for (std::size_t i = 0u; i < prepared_.descriptors->bindings.size(); ++i) {
+            const auto& binding = prepared_.descriptors->bindings[i];
+            const auto& location = prepared_.locations[i];
             if (!location.active || !location.array)
                 continue;
             const auto use = metalRhiArgumentResourceUse(binding.type);
@@ -1288,7 +1320,7 @@ bool validateMetalRhiNativePreparedComputeBindings(
     }
     return MetalRhiNativeFunctionBindingRecording(
         *prepared, metalRhiPreparedComputeLayoutValidator(*prepared->pipeline))
-        .validate(diagnostic);
+        .validate(diagnostic, rhi::CommandValidationMode::Full);
 }
 
 std::shared_ptr<MetalRhiNativeCommandPayload> MetalOriginalTextureUploadCommand::prepareOriginal(
@@ -2341,6 +2373,14 @@ bool MetalOriginalBindlessCommand::record(
             break;
         }
         case K::DrawIndexed: {
+            // Reuse the exact cold observation authenticated by validatePending.
+            // A Pending journal intentionally has no committed-state observation.
+            const GpuBuffer::CommittedStateObservation* indexState = nullptr;
+            if (graphicsClosure)
+                for (const auto& entry : graphicsClosure->entries_)
+                    if (entry.initializedGeometry == command.indexContent_
+                        && entry.initializedGeometryState)
+                        indexState = &*entry.initializedGeometryState;
             const auto* draw = inputs->originalScalars()
                                    ->originalArguments()
                                    ->records()[op.commandIndex]
@@ -2351,7 +2391,10 @@ bool MetalOriginalBindlessCommand::record(
                     draw->firstIndex,
                     draw->vertexOffset,
                     draw->firstInstance,
-                    diagnostic))
+                    diagnostic,
+                    CommandValidationMode::Runtime,
+                    seal,
+                    indexState))
                 return false;
             break;
         }
@@ -3679,11 +3722,15 @@ std::shared_ptr<MetalOriginalOrdinaryCommand> MetalOriginalOrdinaryCommand::prep
             return reject("RHI-METAL-ORDINARY-RETENTION-CAPACITY");
         retainers += extra;
     }
-    if (retainers > SIZE_MAX)
+    if (retainers > UINT32_MAX || retainers > SIZE_MAX)
         return reject("RHI-METAL-ORDINARY-RETENTION-CAPACITY");
     command.retainedResourcePayloads_.reserve(static_cast<std::size_t>(retainers));
     if (const auto* error = owner->validate())
         return reject(error);
+    // The Original program supplies its own finite recording budget. Publish
+    // the same ceiling that was reserved above instead of the ordinary zero
+    // default; native recording must not grow beyond this cold reservation.
+    command.maxResourceOwners_ = static_cast<std::uint32_t>(retainers);
     return owner;
 }
 
@@ -4221,9 +4268,16 @@ bool MetalRhiNativeCommandPayload::recordGraphicsPipelineBindUnchecked(
     const auto encoder = reinterpret_cast<id<MTLRenderCommandEncoder>>(nativeRenderEncoder_.get());
     const auto state = reinterpret_cast<id<MTLRenderPipelineState>>(pipeline->pipelineState.get());
     const auto tessellationFactor = nativeBuffer(tessellationFactorBuffer_);
-    if (!retainResourcePayloads(
-            retainedResourcePayloads_, maxResourceOwners_, {pipeline}, diagnostics))
+    if (recordingRetention_ && !recordingRetention_->indexContentOnly()) {
+        const std::shared_ptr<const void> owner = pipeline;
+        if (const auto* id = recordingRetention_->retainResources(&owner, 1u)) {
+            diagnostics = id;
+            return false;
+        }
+    } else if (!retainResourcePayloads(
+                   retainedResourcePayloads_, maxResourceOwners_, {pipeline}, diagnostics)) {
         return false;
+    }
     [encoder setRenderPipelineState:state];
     // StaticViewportScissor/1: static L2 state is encoder state on Metal.
     // Restore it on every bind, including after a dynamic pipeline.
@@ -4369,7 +4423,8 @@ bool MetalRhiNativeCommandPayload::recordOrdinaryPreparedVertexBinding(
         diagnostic = "RHI-METAL-ORDINARY-VERTEX-RECORDING-MISMATCH";
         return false;
     }
-    const auto pass = ordinaryGraphicsPass_->validateObservation();
+    const auto pass = ordinaryGraphicsPass_->validateObservation(
+        ordinaryGraphicsContract_->budget().validationMode);
     if (!pass.success) {
         diagnostic = pass.diagnostics;
         return false;
@@ -4541,67 +4596,34 @@ bool MetalRhiNativeCommandPayload::validateTessellationFactorBufferRange(
         diagnostics);
 }
 
-bool MetalRhiNativeCommandPayload::validateOrdinaryGraphicsBinding(
-    const std::shared_ptr<const MetalRhiOrdinaryPreparedGraphicsBinding>& binding,
-    core::pmr::String& diagnostic,
-    const MetalRhiOrdinaryPreparedGraphicsWrite* write) const
+rhi::ValidationResult MetalRhiOrdinaryPreparedGraphicsBinding::inspectExecutionDomain(
+    bool writable) const
 {
-    if (!binding || !recordingRetention_ || binding->registry() != resourceRegistry_
-        || !binding->payload() || !binding->provider()
-        || !commandDeviceMatches(nativeDevice_, binding->provider()->native()->nativeDevice)) {
-        diagnostic = "RHI-METAL-ORDINARY-GRAPHICS-RECORDING-MISMATCH";
-        return false;
-    }
-    if (binding->quota() != recordingRetention_->quota()) {
-        diagnostic = "RHI-COMMAND-RETENTION-CPU-QUOTA-MISMATCH";
-        return false;
-    }
-    const auto& native = *binding->provider()->native();
-    if (write) {
-        if (!ordinaryWriteStates_ || write->binding() != binding
-            || write->resource().state() != rhi::ResourceState::ShaderWrite) {
-            diagnostic = "RHI-METAL-ORDINARY-WRITE-RECORDING-MISMATCH";
-            return false;
-        }
-        const auto writable = write->validateObservation();
-        if (!writable.success) {
-            diagnostic = writable.diagnostics;
-            return false;
-        }
-    }
-    for (const auto& resource : binding->provider()->interface().reflection.descriptorBindings) {
-        if (write && resource.type == rhi::DescriptorType::StorageBuffer)
+    const auto& native = *provider_->native();
+    for (const auto& resource : provider_->interface().reflection.descriptorBindings) {
+        if (writable && resource.type == rhi::DescriptorType::StorageBuffer)
             continue;
         if (!MetalRhiOrdinaryGraphicsResourceDomain::allowsDescriptor(
                 resource.type, resource.arrayCount, resource.depthTexture)) {
-            diagnostic = "RHI-METAL-ORDINARY-GRAPHICS-RESOURCE-DOMAIN-UNIMPLEMENTED";
-            return false;
+            return {false, "RHI-METAL-ORDINARY-GRAPHICS-RESOURCE-DOMAIN-UNIMPLEMENTED"};
         }
     }
     if (native.hasViewport || native.hasScissor
         || native.primitiveTopology != rhi::PrimitiveTopology::TriangleList
         || native.sampleCount != 1u) {
-        diagnostic = "RHI-METAL-ORDINARY-GRAPHICS-DOMAIN-UNIMPLEMENTED";
-        return false;
-    }
-    const auto observed = binding->validateObservation();
-    if (!observed.success) {
-        diagnostic = observed.diagnostics;
-        return false;
+        return {false, "RHI-METAL-ORDINARY-GRAPHICS-DOMAIN-UNIMPLEMENTED"};
     }
     if (native.graphicsTextureFactsVersion != 1u) {
-        diagnostic = "RHI-METAL-ORDINARY-GRAPHICS-TEXTURE-FACTS-UNQUERIED";
-        return false;
+        return {false, "RHI-METAL-ORDINARY-GRAPHICS-TEXTURE-FACTS-UNQUERIED"};
     }
-    const auto& prepared = *binding->payload();
+    const auto& prepared = *payload_;
     for (const auto& resource : prepared.descriptors->bindings) {
-        if (write && resource.type == rhi::DescriptorType::StorageBuffer)
+        if (writable && resource.type == rhi::DescriptorType::StorageBuffer)
             continue;
         if (!MetalRhiOrdinaryGraphicsResourceDomain::allowsDescriptor(
                 resource.type, resource.arrayCount, resource.depthTexture)
             || (resource.sampler && resource.sampler->comparisonEnabled)) {
-            diagnostic = "RHI-METAL-ORDINARY-GRAPHICS-RESOURCE-DOMAIN-UNIMPLEMENTED";
-            return false;
+            return {false, "RHI-METAL-ORDINARY-GRAPHICS-RESOURCE-DOMAIN-UNIMPLEMENTED"};
         }
         if (resource.type != rhi::DescriptorType::SampledTexture)
             continue;
@@ -4612,8 +4634,7 @@ bool MetalRhiNativeCommandPayload::validateOrdinaryGraphicsBinding(
             const auto resolved =
                 layout->resolve(resource, prepared.set, native.nativeBindingStages, location);
             if (!resolved.success) {
-                diagnostic = resolved.diagnostics;
-                return false;
+                return resolved;
             }
             if (!location.active)
                 continue;
@@ -4625,8 +4646,7 @@ bool MetalRhiNativeCommandPayload::validateOrdinaryGraphicsBinding(
                     || candidate.argumentIndex != index)
                     continue;
                 if (fact) {
-                    diagnostic = "RHI-METAL-ORDINARY-GRAPHICS-TEXTURE-FACT-AMBIGUOUS";
-                    return false;
+                    return {false, "RHI-METAL-ORDINARY-GRAPHICS-TEXTURE-FACT-AMBIGUOUS"};
                 }
                 fact = &candidate;
             }
@@ -4638,12 +4658,51 @@ bool MetalRhiNativeCommandPayload::validateOrdinaryGraphicsBinding(
                 || rhi::isDepthTextureFormat(resource.textureView->format)
                 || fact->scalarDataType != MTLDataTypeFloat
                 || fact->textureType != texture.textureType) {
-                diagnostic = "RHI-METAL-ORDINARY-GRAPHICS-TEXTURE-ABI-MISMATCH";
-                return false;
+                return {false, "RHI-METAL-ORDINARY-GRAPHICS-TEXTURE-ABI-MISMATCH"};
             }
         }
     }
-    if (ordinaryGraphicsPass_) {
+    return {true, {}};
+}
+
+bool MetalRhiNativeCommandPayload::validateOrdinaryGraphicsBinding(
+    const std::shared_ptr<const MetalRhiOrdinaryPreparedGraphicsBinding>& binding,
+    core::pmr::String& diagnostic,
+    const MetalRhiOrdinaryPreparedGraphicsWrite* write,
+    bool checkPassCompatibility) const
+{
+    if (!binding || !recordingRetention_ || binding->registry() != resourceRegistry_
+        || !binding->payload() || !binding->provider()
+        || !commandDeviceMatches(nativeDevice_, binding->provider()->native()->nativeDevice)) {
+        diagnostic = "RHI-METAL-ORDINARY-GRAPHICS-RECORDING-MISMATCH";
+        return false;
+    }
+    if (binding->quota() != recordingRetention_->quota()) {
+        diagnostic = "RHI-COMMAND-RETENTION-CPU-QUOTA-MISMATCH";
+        return false;
+    }
+    if (write) {
+        if (!ordinaryWriteStates_ || write->binding() != binding
+            || write->resource().state() != rhi::ResourceState::ShaderWrite) {
+            diagnostic = "RHI-METAL-ORDINARY-WRITE-RECORDING-MISMATCH";
+            return false;
+        }
+    }
+    // A write observation already validates this exact binding.
+    const auto observed = write ? write->validateObservation(binding->budget().validationMode)
+                                : binding->validateObservation(binding->budget().validationMode);
+    if (!observed.success) {
+        diagnostic = observed.diagnostics;
+        return false;
+    }
+    const auto domain = binding->validateExecutionDomain(write != nullptr);
+    if (!domain.success) {
+        diagnostic = domain.diagnostics;
+        return false;
+    }
+    if (ordinaryGraphicsPass_
+        && (checkPassCompatibility
+            || binding->budget().validationMode == rhi::CommandValidationMode::Full)) {
         const auto compatible = ordinaryGraphicsPass_->validateProvider(*binding->provider());
         if (!compatible.success) {
             diagnostic = compatible.diagnostics;
@@ -4793,7 +4852,7 @@ bool MetalRhiNativeCommandPayload::recordOrdinaryPreparedReadConsumerBegin(
         diagnostic = "RHI-METAL-ORDINARY-READ-CONSUMER-STATE-MISMATCH";
         return false;
     }
-    const auto valid = consumer->validateObservation();
+    const auto valid = consumer->validateObservation(consumer->binding()->budget().validationMode);
     if (!valid.success) {
         diagnostic = valid.diagnostics;
         return false;
@@ -4852,7 +4911,7 @@ bool MetalRhiNativeCommandPayload::recordOrdinaryPreparedRenderPassBeginAt(
         diagnostic = "RHI-COMMAND-RETENTION-CPU-QUOTA-MISMATCH";
         return false;
     }
-    const auto valid = pass->validateObservation();
+    const auto valid = pass->validateObservation(binding->budget().validationMode);
     if (!valid.success) {
         diagnostic = valid.diagnostics;
         return false;
@@ -5017,7 +5076,7 @@ bool MetalRhiNativeCommandPayload::recordOrdinaryPreparedWriteDependency(
         diagnostic = id;
         return false;
     }
-    const auto observed = write->validateObservation();
+    const auto observed = write->validateObservation(write->binding()->budget().validationMode);
     if (!observed.success) {
         diagnostic = observed.diagnostics;
         return false;
@@ -5173,7 +5232,8 @@ bool MetalRhiNativeCommandPayload::recordOrdinaryPreparedGraphicsBinding(
         diagnostic = "RHI-METAL-ORDINARY-GRAPHICS-PASS-REQUIRED";
         return false;
     }
-    const auto pass = ordinaryGraphicsPass_->validateObservation();
+    const auto pass = ordinaryGraphicsPass_->validateObservation(
+        ordinaryGraphicsContract_->budget().validationMode);
     if (!pass.success) {
         diagnostic = pass.diagnostics;
         return false;
@@ -5236,7 +5296,8 @@ bool MetalRhiNativeCommandPayload::validateOrdinaryGraphicsDraw(core::pmr::Strin
             diagnostic = "RHI-METAL-ORDINARY-READ-CONSUMER-DRAW-BUDGET";
             return false;
         }
-        const auto observed = ordinaryReadConsumer_->validateObservation();
+        const auto observed = ordinaryReadConsumer_->validateObservation(
+            ordinaryReadConsumer_->binding()->budget().validationMode);
         if (!observed.success) {
             diagnostic = observed.diagnostics;
             return false;
@@ -5285,7 +5346,8 @@ bool MetalRhiNativeCommandPayload::validateOrdinaryGraphicsFixed(
         diagnostic = "RHI-METAL-ORDINARY-GRAPHICS-BINDING-REQUIRED";
         return false;
     }
-    const auto pass = ordinaryGraphicsPass_->validateObservation();
+    const auto pass = ordinaryGraphicsPass_->validateObservation(
+        ordinaryGraphicsContract_->budget().validationMode);
     if (!pass.success) {
         diagnostic = pass.diagnostics;
         return false;
@@ -5297,12 +5359,17 @@ bool MetalRhiNativeCommandPayload::validateOrdinaryGraphicsFixed(
             diagnostic = "RHI-METAL-ORDINARY-GRAPHICS-PROVIDER-IDENTITY-MISMATCH";
             return false;
         }
-        if (!validateOrdinaryGraphicsBinding(binding, diagnostic, write))
+        if (!validateOrdinaryGraphicsBinding(binding, diagnostic, write, false))
             return false;
     }
-    const auto complete = ordinaryGraphicsDescriptors_.validateForExecution(
-        ordinaryGraphicsContract_->provider()->consumption(),
-        renderPipeline_->preparedGraphicsStages);
+    const auto complete =
+        ordinaryGraphicsContract_->budget().validationMode == rhi::CommandValidationMode::Full
+        ? ordinaryGraphicsDescriptors_.validateComplete(
+              ordinaryGraphicsContract_->provider()->consumption(),
+              renderPipeline_->preparedGraphicsStages)
+        : ordinaryGraphicsDescriptors_.validateForExecution(
+              ordinaryGraphicsContract_->provider()->consumption(),
+              renderPipeline_->preparedGraphicsStages);
     if (!complete.success) {
         diagnostic = complete.diagnostics;
         return false;
@@ -5357,7 +5424,7 @@ bool MetalRhiNativeCommandPayload::recordOrdinaryPreparedComputeBinding(
         diagnostic = "RHI-COMMAND-RETENTION-CPU-QUOTA-MISMATCH";
         return false;
     }
-    const auto observation = prepared->validateObservation();
+    const auto observation = prepared->validateObservation(prepared->budget().validationMode);
     if (!observation.success) {
         diagnostic = observation.diagnostics;
         return false;
@@ -5371,7 +5438,7 @@ bool MetalRhiNativeCommandPayload::recordOrdinaryPreparedComputeBinding(
     }
     MetalRhiNativeFunctionBindingRecording recording(
         function, metalRhiPreparedComputeLayoutValidator(*function.pipeline));
-    if (!recording.validate(diagnostic))
+    if (!recording.validate(diagnostic, prepared->budget().validationMode))
         return false;
     const bool changedPipeline = computePipeline_ != function.pipeline;
     if ((push || changedPipeline) && ordinaryComputePushState_.hasUnconsumedUpdate()) {
@@ -5583,7 +5650,8 @@ bool MetalRhiNativeCommandPayload::validatePreparedGraphicsStorage(
 
 bool validateMetalRhiNativeGraphicsBindings(
     const std::shared_ptr<const MetalRhiNativePreparedGraphicsBindings>& prepared,
-    core::pmr::String& diagnostic)
+    core::pmr::String& diagnostic,
+    rhi::CommandValidationMode mode)
 {
     if (prepared && !prepared->sharedOwnerMatches(prepared)) {
         diagnostic = "RHI-METAL-PREPARED-GRAPHICS-OWNER-MISMATCH";
@@ -5631,21 +5699,24 @@ bool validateMetalRhiNativeGraphicsBindings(
             diagnostic = "RHI-METAL-PREPARED-GRAPHICS-FUNCTION-STAGE-ENTRY-MISMATCH";
             return false;
         }
-        const auto function = reinterpret_cast<id<MTLFunction>>(stage->function.get());
-        const bool typeMatches = i == 0u ? function.functionType == MTLFunctionTypeVertex
-                                         : function.functionType == MTLFunctionTypeFragment;
-        if (!typeMatches || !function.name.UTF8String
-            || layout->entry != function.name.UTF8String) {
-            diagnostic = "RHI-METAL-PREPARED-GRAPHICS-FUNCTION-STAGE-ENTRY-MISMATCH";
-            return false;
-        }
-        const auto valid = layout->validate(*prepared->descriptors,
-            prepared->set,
-            pipeline.nativeBindingStages,
-            pipeline.vertexStreams);
-        if (!valid.success) {
-            diagnostic = valid.diagnostics;
-            return false;
+        if (mode == rhi::CommandValidationMode::Full) {
+            const auto function = reinterpret_cast<id<MTLFunction>>(stage->function.get());
+            const bool typeMatches = i == 0u ? function.functionType == MTLFunctionTypeVertex
+                                             : function.functionType == MTLFunctionTypeFragment;
+            if (!typeMatches || !function.name.UTF8String
+                || layout->entry != function.name.UTF8String) {
+                diagnostic = "RHI-METAL-PREPARED-GRAPHICS-FUNCTION-STAGE-ENTRY-MISMATCH";
+                return false;
+            }
+
+            const auto valid = layout->validate(*prepared->descriptors,
+                prepared->set,
+                pipeline.nativeBindingStages,
+                pipeline.vertexStreams);
+            if (!valid.success) {
+                diagnostic = valid.diagnostics;
+                return false;
+            }
         }
         if (!MetalRhiNativeFunctionBindingRecording(*stage,
                 MetalRhiPreparedBindingLayoutValidator(layout->direct,
@@ -5653,7 +5724,7 @@ bool validateMetalRhiNativeGraphicsBindings(
                     pipeline.nativeBindingStages,
                     stage->stage,
                     layout->pushSlot))
-                .validate(diagnostic))
+                .validate(diagnostic, mode))
             return false;
     }
     return true;
@@ -8018,7 +8089,9 @@ bool MetalRhiNativeCommandPayload::recordDrawIndexed(std::uint32_t indexCount,
     std::int32_t vertexOffset,
     std::uint32_t firstInstance,
     std::pmr::string& diagnostics,
-    rhi::CommandValidationMode validationMode)
+    rhi::CommandValidationMode validationMode,
+    const std::shared_ptr<const rhi::OriginalCommandRecordingSeal>& pendingSeal,
+    const rhi::GpuBuffer::CommittedStateObservation* pendingState)
 {
     if (!retentionRecordingAllows(false, diagnostics))
         return false;
@@ -8071,7 +8144,9 @@ bool MetalRhiNativeCommandPayload::recordDrawIndexed(std::uint32_t indexCount,
                            firstIndex,
                            indexCount,
                            vertexOffset,
-                           fetch)) {
+                           fetch,
+                           pendingSeal,
+                           pendingState)) {
             diagnostics = id;
             return false;
         }
@@ -8526,7 +8601,8 @@ bool MetalRhiNativeCommandPayload::recordRenderPassEnd(std::pmr::string& diagnos
         return false;
     }
     if (ordinaryGraphicsPass_) {
-        const auto valid = ordinaryGraphicsPass_->validateObservation();
+        const auto valid = ordinaryGraphicsPass_->validateObservation(
+            ordinaryGraphicsContract_->budget().validationMode);
         if (!valid.success) {
             diagnostics = valid.diagnostics;
             return false;
@@ -8535,7 +8611,8 @@ bool MetalRhiNativeCommandPayload::recordRenderPassEnd(std::pmr::string& diagnos
     if (ordinaryWrite_
         && ordinaryWriteSequence_.phase()
             == rhi::GraphicsStorageWriteSequence::Phase::ProducerOpen) {
-        const auto valid = ordinaryWrite_->validateObservation();
+        const auto valid =
+            ordinaryWrite_->validateObservation(ordinaryWrite_->binding()->budget().validationMode);
         if (!valid.success) {
             diagnostics = valid.diagnostics;
             return false;
@@ -8552,7 +8629,8 @@ bool MetalRhiNativeCommandPayload::recordRenderPassEnd(std::pmr::string& diagnos
     if (ordinaryReadConsumer_
         && ordinaryWriteSequence_.phase()
             == rhi::GraphicsStorageWriteSequence::Phase::ConsumerOpen) {
-        const auto valid = ordinaryReadConsumer_->validateObservation();
+        const auto valid = ordinaryReadConsumer_->validateObservation(
+            ordinaryReadConsumer_->binding()->budget().validationMode);
         if (!valid.success) {
             diagnostics = valid.diagnostics;
             return false;
@@ -9080,7 +9158,7 @@ bool MetalRhiNativeCommandPayload::recordDispatch(
         for (const auto& binding : ordinaryComputeBindings_) {
             if (!binding)
                 continue;
-            const auto valid = binding->validateObservation();
+            const auto valid = binding->validateObservation(binding->budget().validationMode);
             if (!valid.success) {
                 diagnostics = valid.diagnostics;
                 return false;
@@ -9094,7 +9172,7 @@ bool MetalRhiNativeCommandPayload::recordDispatch(
             }
             MetalRhiNativeFunctionBindingRecording recording(
                 function, metalRhiPreparedComputeLayoutValidator(*computePipeline_));
-            if (!recording.validate(diagnostics))
+            if (!recording.validate(diagnostics, binding->budget().validationMode))
                 return false;
         }
         if (!ordinaryComputePipelineValid(*computePipeline_, nativeDevice_)) {

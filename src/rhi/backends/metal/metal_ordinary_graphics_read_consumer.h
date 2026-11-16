@@ -32,7 +32,8 @@ public:
         std::shared_ptr<const MetalRhiOrdinaryPreparedGraphicsBinding>,
         std::shared_ptr<const MetalRhiOrdinaryPreparedRenderPass>,
         core::pmr::String&);
-    rhi::ValidationResult validateObservation() const;
+    rhi::ValidationResult validateObservation(
+        rhi::CommandValidationMode mode = rhi::CommandValidationMode::Full) const;
 
     const auto& write() const noexcept { return write_; }
 

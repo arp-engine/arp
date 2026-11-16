@@ -1,3 +1,4 @@
+#include "metal_gpu_budget_pressure_fixture.h"
 #pragma once
 #include "cpu_quota_factory_fixture.h"
 #include "metal_ordinary_graphics_fixture.h"
@@ -27,15 +28,14 @@ public:
                 for (std::size_t i = 0u; i < buffers.size(); ++i) {
                     const auto bytes =
                         i ? sizeof(IndirectInstanceBase) : sizeof(DrawIndexedIndirectCommand);
-                    buffers[i] = core::shareUnique(f_.device
-                            ->createBuffer({"SharedAdmissionReadback",
-                                bytes,
-                                ResourceUsage::CopyDst,
-                                MemoryUsage::GpuToCpu,
-                                ResourceState::CopyDst})
-                            .takeValue());
-                    if (!buffers[i])
+                    auto created = f_.device->createBuffer({"SharedAdmissionReadback",
+                        bytes,
+                        ResourceUsage::CopyDst,
+                        MemoryUsage::GpuToCpu,
+                        ResourceState::CopyDst});
+                    if (!created)
                         return std::nullopt;
+                    buffers[i] = core::shareUnique(std::move(created).takeValue());
                     buffers[i]->sealHostWrites();
                 }
                 return buffers;
@@ -53,13 +53,8 @@ public:
         const auto capacity = f_.device->memoryStats().budgetCapacityBytes;
         for (const auto available :
             {Builder::Producer::minimumNewBytes, Builder::Producer::minimumNewBytes - 1u}) {
-            auto pressure = f_.device
-                                ->createBuffer({"SharedAdmissionGpuBudget",
-                                    capacity - before - available,
-                                    ResourceUsage::StorageBuffer,
-                                    MemoryUsage::CpuToGpu,
-                                    ResourceState::ShaderRead})
-                                .takeValue();
+            arp::test::MetalGpuBudgetPressureFixture pressure(
+                *f_.device, capacity - before - available);
             assert(pressure);
             auto candidate = prepare();
             if (available == Builder::Producer::minimumNewBytes)

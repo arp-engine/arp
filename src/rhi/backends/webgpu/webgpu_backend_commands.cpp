@@ -176,17 +176,17 @@ public:
         if (pipeline.bindlessAuthorization()
             || !pipeline.shaderReflection().bindlessContractVersion.empty())
             return commandFail("RHI-WEBGPU-BINDLESS-UNSUPPORTED", commandCount_);
+        std::pmr::string diagnostics;
+        auto nativePipeline = webGpuNativePayloadFor(pipeline);
+        if (!nativePipeline)
+            return commandFail("RHI-WEBGPU-RENDER-PIPELINE-NATIVE-PAYLOAD", commandCount_);
+        if (!nativePayload_->recordGraphicsPipelineBind(nativePipeline, diagnostics)) {
+            return commandFail(diagnostics, commandCount_);
+        }
         pipelineLayout_ = pipeline.layout();
         shaderReflection_ = &pipeline.shaderReflection();
         pushBinding_ = pipeline.pushConstantBinding();
         pipelineTopology_ = pipeline.primitiveTopology();
-        std::pmr::string diagnostics;
-        auto nativePipeline = webGpuNativePayloadFor(pipeline);
-        if (!nativePipeline
-            || !nativePayload_->recordGraphicsPipelineBind(nativePipeline, diagnostics)) {
-            return commandFail(diagnostics, commandCount_);
-        }
-        activePipelineReport_ = pipeline.validationReport();
         boundDescriptors_.reset();
         pipelineBound_ = true;
         return commandOk(++commandCount_);
@@ -323,6 +323,10 @@ public:
             descriptorSet, rhi::DescriptorContentRequirement::WrittenElements);
         if (!resources.success)
             return commandFail(resources.diagnostics, commandCount_);
+        const auto layout =
+            boundDescriptors_.validateSetLayout(pipelineLayout_, set, descriptorSet);
+        if (!layout.success)
+            return commandFail(layout.diagnostics, commandCount_);
         const auto dynamicValidation = rhi::validateDynamicOffsetArguments(
             descriptorSet.layout(), dynamicOffsets, dynamicOffsetCount);
         if (!dynamicValidation.success) {
@@ -358,6 +362,9 @@ public:
         const auto trackingCapacity = boundDescriptors_.validateTableCapacity(set);
         if (!trackingCapacity.success)
             return commandFail(trackingCapacity.diagnostics, commandCount_);
+        const auto nativeTable = webGpuNativePayloadFor(table);
+        if (!nativeTable)
+            return commandFail("RHI-WEBGPU-DESCRIPTOR-TABLE-NATIVE-PAYLOAD-MISSING", commandCount_);
         if (!pipelineLayout_)
             return commandFail("pipeline must be bound before descriptor table", commandCount_);
         const auto slot =
@@ -376,9 +383,7 @@ public:
                 commandCount_);
         }
         std::pmr::string diagnostics;
-        const auto nativeTable = webGpuNativePayloadFor(table);
-        if (!nativeTable
-            || !nativePayload_->recordRenderDescriptorSetBind(
+        if (!nativePayload_->recordRenderDescriptorSetBind(
                 set, nativeTable, nullptr, 0u, diagnostics)) {
             return commandFail(diagnostics, commandCount_);
         }
@@ -736,7 +741,6 @@ private:
     const rhi::ShaderReflectionDesc* shaderReflection_ = nullptr;
     rhi::semantics::PushConstantBindingFacts pushBinding_;
     rhi::PrimitiveTopology pipelineTopology_ = rhi::PrimitiveTopology::TriangleList;
-    rhi::PipelineValidationReport activePipelineReport_;
     rhi::semantics::PushConstantConsumptionState pushState_;
     bool pipelineBound_ = false; // L2 gate for setViewport/setScissor
     std::optional<std::uint32_t> maxVertexBufferSlots_;
@@ -768,14 +772,15 @@ public:
         if (pipeline.bindlessAuthorization()
             || !pipeline.shaderReflection().bindlessContractVersion.empty())
             return commandFail("RHI-WEBGPU-BINDLESS-UNSUPPORTED", commandCount_);
+        std::pmr::string diagnostics;
+        auto nativePipeline = webGpuNativePayloadFor(pipeline);
+        if (!nativePipeline)
+            return commandFail("RHI-WEBGPU-COMPUTE-PIPELINE-NATIVE-PAYLOAD", commandCount_);
+        if (!nativePayload_->recordComputePipelineBind(nativePipeline, diagnostics))
+            return commandFail(diagnostics, commandCount_);
         pipelineLayout_ = pipeline.layout();
         shaderReflection_ = &pipeline.shaderReflection();
         pushBinding_ = pipeline.pushConstantBinding();
-        std::pmr::string diagnostics;
-        auto nativePipeline = webGpuNativePayloadFor(pipeline);
-        if (!nativePipeline
-            || !nativePayload_->recordComputePipelineBind(nativePipeline, diagnostics))
-            return commandFail(diagnostics, commandCount_);
         boundDescriptors_.reset();
         return commandOk(++commandCount_);
     }
@@ -797,6 +802,10 @@ public:
             descriptorSet, rhi::DescriptorContentRequirement::WrittenElements);
         if (!resources.success)
             return commandFail(resources.diagnostics, commandCount_);
+        const auto layout =
+            boundDescriptors_.validateSetLayout(pipelineLayout_, set, descriptorSet);
+        if (!layout.success)
+            return commandFail(layout.diagnostics, commandCount_);
         const auto dynamicValidation = rhi::validateDynamicOffsetArguments(
             descriptorSet.layout(), dynamicOffsets, dynamicOffsetCount);
         if (!dynamicValidation.success) {
@@ -809,6 +818,8 @@ public:
         }
         std::pmr::string diagnostics;
         auto nativeDescriptorSet = webGpuNativePayloadFor(descriptorSet);
+        if (!nativeDescriptorSet)
+            return commandFail("RHI-WEBGPU-DESCRIPTOR-SET-NATIVE-PAYLOAD-MISSING", commandCount_);
         if (!nativeDescriptorSet
             || !nativePayload_->recordDescriptorSetBind(
                 set, nativeDescriptorSet, dynamicOffsets, dynamicOffsetCount, diagnostics)) {
@@ -829,6 +840,9 @@ public:
         const auto trackingCapacity = boundDescriptors_.validateTableCapacity(set);
         if (!trackingCapacity.success)
             return commandFail(trackingCapacity.diagnostics, commandCount_);
+        const auto nativeTable = webGpuNativePayloadFor(table);
+        if (!nativeTable)
+            return commandFail("RHI-WEBGPU-DESCRIPTOR-TABLE-NATIVE-PAYLOAD-MISSING", commandCount_);
         if (!pipelineLayout_)
             return commandFail("pipeline must be bound before descriptor table", commandCount_);
         const auto slot =
@@ -847,10 +861,7 @@ public:
                 commandCount_);
         }
         std::pmr::string diagnostics;
-        const auto nativeTable = webGpuNativePayloadFor(table);
-        if (!nativeTable
-            || !nativePayload_->recordDescriptorSetBind(
-                set, nativeTable, nullptr, 0u, diagnostics)) {
+        if (!nativePayload_->recordDescriptorSetBind(set, nativeTable, nullptr, 0u, diagnostics)) {
             return commandFail(diagnostics, commandCount_);
         }
         const auto tracked = boundDescriptors_.bindTable(set, table);

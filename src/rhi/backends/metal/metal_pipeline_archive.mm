@@ -83,7 +83,7 @@ public:
         report.input = input.success    ? "IncompatibleRejected"
             : inputExists || inputError ? "ReadFailedOrOversized"
                                         : "EmptyOrMissing";
-        TemporaryFile staged;
+        auto& staged = inputFile_;
         if (input.success
             && MetalPipelineArchiveIdentity::matches(
                 {input.bytes.data(), input.bytes.size()}, identity_)) {
@@ -206,8 +206,15 @@ private:
                     serializeToURL:[NSURL
                                        fileURLWithPath:[NSString stringWithUTF8String:staged.path
                                                                                           .c_str()]]
-                             error:&error])
+                             error:&error]) {
+                if (error)
+                    std::fprintf(stderr,
+                        "[metal-pipeline-cache] serialize domain=%s code=%ld detail=%s\n",
+                        error.domain.UTF8String,
+                        static_cast<long>(error.code),
+                        error.localizedDescription.UTF8String);
                 return;
+            }
             auto bytes = core::readBinaryFile(staged.path.c_str(),
                 MetalPipelineArchiveIdentity::maximumFileBytes
                     - MetalPipelineArchiveIdentity::envelopeBytes);
@@ -231,6 +238,9 @@ private:
     id<MTLBinaryArchive> archive_ = nil;
     MetalPipelineArchiveIdentity::Device identity_{};
     core::pmr::String path_{&core::defaultCpuMemoryResource()};
+    // Metal may read the URL lazily, including during subsequent serialization.
+    // Keep its exact validated payload until after the native archive is released.
+    TemporaryFile inputFile_;
 };
 
 Archive& archive()

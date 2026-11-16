@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <iostream>
 #include <map>
@@ -2633,6 +2634,7 @@ void FrameGraphExecutor::executeImpl(const CompiledFrameGraph& compiled,
         }
         const auto passCpuStart =
             cpuDiag ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        std::array<double, 4> passCpuParts{};
 
         // Phase 6: subgraph boundary marker. Push/pop debug group when
         // crossing into or out of a subgraph's pass range.
@@ -2674,8 +2676,12 @@ void FrameGraphExecutor::executeImpl(const CompiledFrameGraph& compiled,
                 dynamicDesc->subpassDependencies = passRecord.subpassGroup->subpassDependencies;
             }
             const auto& desc = preparedDesc ? *passRecord.originalRenderPass : *dynamicDesc;
+            const auto beginStarted = cpuDiag ? std::chrono::steady_clock::now()
+                                              : std::chrono::steady_clock::time_point{};
             auto renderPass = commands.beginRenderPass(desc);
             renderPass.status().requireSuccess();
+            const auto beginFinished = cpuDiag ? std::chrono::steady_clock::now()
+                                               : std::chrono::steady_clock::time_point{};
             try {
                 if (timingSlot)
                     renderPass.value()
@@ -2707,7 +2713,19 @@ void FrameGraphExecutor::executeImpl(const CompiledFrameGraph& compiled,
                 renderPass.value()->end();
                 throw;
             }
+            const auto callbackFinished = cpuDiag ? std::chrono::steady_clock::now()
+                                                  : std::chrono::steady_clock::time_point{};
             renderPass.value()->end().status().requireSuccess();
+            if (cpuDiag) {
+                const auto endFinished = std::chrono::steady_clock::now();
+                const auto ms = [](const auto a, const auto b) {
+                    return std::chrono::duration<double, std::milli>(b - a).count();
+                };
+                passCpuParts = {ms(passCpuStart, beginStarted),
+                    ms(beginStarted, beginFinished),
+                    ms(beginFinished, callbackFinished),
+                    ms(callbackFinished, endFinished)};
+            }
         } else {
             context.setGpuTimingScope(timingSlot != nullptr ? timingPool.get() : nullptr,
                 timingSlot != nullptr ? timingSlot->beginQuery : 0u,
@@ -2716,11 +2734,19 @@ void FrameGraphExecutor::executeImpl(const CompiledFrameGraph& compiled,
             context.setGpuTimingScope(nullptr, 0u, 0u);
         }
         if (cpuDiag) {
-            std::cerr << "[frame-graph-cpu-pass] " << passRecord.name << "="
-                      << std::chrono::duration<double, std::milli>(
-                             std::chrono::steady_clock::now() - passCpuStart)
-                             .count()
-                      << '\n';
+            const auto passFinished = std::chrono::steady_clock::now();
+            std::array<char, 768> text;
+            const auto size = std::snprintf(text.data(),
+                text.size(),
+                "[frame-graph-cpu-pass] %.256s=%g setup=%g begin=%g callback=%g end=%g\n",
+                passRecord.name.c_str(),
+                std::chrono::duration<double, std::milli>(passFinished - passCpuStart).count(),
+                passCpuParts[0],
+                passCpuParts[1],
+                passCpuParts[2],
+                passCpuParts[3]);
+            if (size > 0 && std::size_t(size) < text.size())
+                std::fwrite(text.data(), 1, std::size_t(size), stderr);
         }
     }
 
@@ -2746,9 +2772,13 @@ void FrameGraphExecutor::executeImpl(const CompiledFrameGraph& compiled,
         throw core::DiagnosticError(state.diagnosticId);
     recordMeasurement.finish();
     core::CpuWorkMeasurementScope submitMeasurement(measurements ? &measurements->submit : nullptr);
+    const auto submitStarted =
+        cpuDiag ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const auto submitted = ordered ? ordered->submit(*commandBuffer.value())
                                    : graph_.device_.queue().submit(*commandBuffer.value());
     submitMeasurement.finish();
+    const auto submitFinished =
+        cpuDiag ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (submitted.accepted()) {
         graph_.submissionFence_ = submitted.completion();
         graph_.lastExecutionSubmitted_ = true;
@@ -2764,16 +2794,27 @@ void FrameGraphExecutor::executeImpl(const CompiledFrameGraph& compiled,
     }
     submitted.status().requireSuccess();
     if (cpuDiag) {
+        const auto executorFinished = std::chrono::steady_clock::now();
         const auto elapsedMs = [](const auto begin, const auto end) {
             return std::chrono::duration<double, std::milli>(end - begin).count();
         };
-        std::cerr << "[frame-graph-cpu] encoder-and-timing=" << elapsedMs(cpuStart, encoderReady)
-                  << " trace-setup=" << elapsedMs(encoderReady, traceReady)
-                  << " pass-execution=" << elapsedMs(traceReady, passExecutionReady)
-                  << " command-finish=" << elapsedMs(passExecutionReady, commandFinished)
-                  << " fence-create=" << elapsedMs(commandFinished, fenceCreated)
-                  << " queue-submit=" << elapsedMs(cpuStart, std::chrono::steady_clock::now())
-                  << '\n';
+        std::array<char, 768> text;
+        const auto size = std::snprintf(text.data(),
+            text.size(),
+            "[frame-graph-cpu] encoder-and-timing=%g trace-setup=%g pass-execution=%g "
+            "command-finish=%g fence-create=%g submission-validation=%g queue-submit=%g "
+            "submission-observers=%g executor-total=%g\n",
+            elapsedMs(cpuStart, encoderReady),
+            elapsedMs(encoderReady, traceReady),
+            elapsedMs(traceReady, passExecutionReady),
+            elapsedMs(passExecutionReady, commandFinished),
+            elapsedMs(commandFinished, fenceCreated),
+            elapsedMs(fenceCreated, submitStarted),
+            elapsedMs(submitStarted, submitFinished),
+            elapsedMs(submitFinished, executorFinished),
+            elapsedMs(cpuStart, executorFinished));
+        if (size > 0 && std::size_t(size) < text.size())
+            std::fwrite(text.data(), 1, std::size_t(size), stderr);
     }
 }
 
@@ -2832,12 +2873,18 @@ void FrameGraph::execute(const CompiledFrameGraph& compiled)
         const auto elapsedMs = [](const auto begin, const auto end) {
             return std::chrono::duration<double, std::milli>(end - begin).count();
         };
-        std::cerr << "[frame-graph-cpu-outer] recycle=" << elapsedMs(outerStart, recycled)
-                  << " configure=" << elapsedMs(recycled, configured)
-                  << " allocate=" << elapsedMs(configured, allocated)
-                  << " views=" << elapsedMs(allocated, viewsPrepared)
-                  << " executor=" << elapsedMs(viewsPrepared, executed)
-                  << " total=" << elapsedMs(outerStart, executed) << '\n';
+        std::array<char, 512> text;
+        const auto size = std::snprintf(text.data(),
+            text.size(),
+            "[frame-graph-cpu-outer] recycle=%g configure=%g allocate=%g views=%g executor=%g total=%g\n",
+            elapsedMs(outerStart, recycled),
+            elapsedMs(recycled, configured),
+            elapsedMs(configured, allocated),
+            elapsedMs(allocated, viewsPrepared),
+            elapsedMs(viewsPrepared, executed),
+            elapsedMs(outerStart, executed));
+        if (size > 0 && std::size_t(size) < text.size())
+            std::fwrite(text.data(), 1, std::size_t(size), stderr);
     }
 }
 

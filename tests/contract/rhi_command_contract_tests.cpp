@@ -53,6 +53,42 @@ int main()
         }
     }
 
+    // A finished command's plan is consumed repeatedly without replanning.
+    // A native payload must not execute the replay semantic (or vice versa).
+    for (const auto backend : {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGPU})
+        for (const auto intent : {semantics::CommandRecordingIntent::SoftSecondaryCommandBuffer,
+                 semantics::CommandRecordingIntent::RenderBundle})
+            for (const bool replay : {false, true}) {
+                semantics::CommandWorkloadDesc workload;
+                workload.commandCount = 2u;
+                workload.allowCpuReplay = replay;
+                workload.usesRenderPass = true;
+                workload.usesRenderBundle =
+                    intent == semantics::CommandRecordingIntent::RenderBundle;
+                const auto plan = semantics::lowerCommandWorkload(
+                    semantics::nativeBackendCapabilityContract(backend), workload, intent);
+                if (!plan.success) {
+                    assert(plan.fallbackMode == FallbackMode::DiagnosticFailure
+                        && !plan.diagnostics.empty());
+                    continue;
+                }
+                assert(plan.commandCount == workload.commandCount && plan.intent == intent
+                    && plan.backend == backend && !plan.semantics.empty());
+                const auto semantic = plan.semantics.back();
+                const auto allocations = arp::core::defaultCpuAllocator().stats().allocationCount;
+                for (unsigned repeat = 0u; repeat < 64u; ++repeat)
+                    assert(semantics::validateNativeCommandLoweringUse(
+                        plan, semantic, plan.fallbackMode, "finished command")
+                            .success);
+                assert(arp::core::defaultCpuAllocator().stats().allocationCount == allocations);
+                const auto wrongMode = plan.fallbackMode == FallbackMode::Native
+                    ? FallbackMode::CpuReplay
+                    : FallbackMode::Native;
+                assert(!semantics::validateNativeCommandLoweringUse(
+                    plan, semantic, wrongMode, "finished command")
+                        .success);
+            }
+
     // Pipeline-fixed Metal topology/mask facts must retain the same deterministic
     // lowering for fixed and counted draws. No native execution is claimed here.
     {

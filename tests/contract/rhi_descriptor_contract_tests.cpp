@@ -17,19 +17,25 @@
 
 #include <cassert>
 #include <memory>
+#include <optional>
 
 namespace {
 class CountingDescriptorSet final : public arp::rhi::DescriptorSet {
 public:
-    CountingDescriptorSet()
+    explicit CountingDescriptorSet(const char* name = "")
     {
+        layout_.name = name;
         layout_.bindings.push_back(
             {0u, arp::rhi::DescriptorType::UniformBuffer, arp::rhi::ShaderStage::Vertex});
     }
 
     const arp::rhi::DescriptorSetAllocation& allocation() const override { return allocation_; }
 
-    const arp::rhi::DescriptorLayoutDesc& layout() const override { return layout_; }
+    const arp::rhi::DescriptorLayoutDesc& layout() const override
+    {
+        ++layoutReads;
+        return layout_;
+    }
 
     bool isCurrentAllocation() const override
     {
@@ -61,6 +67,7 @@ public:
 
     arp::rhi::DescriptorSetStats stats() const override { return {}; }
 
+    mutable unsigned layoutReads = 0u;
     mutable unsigned arenaChecks = 0u, elementChecks = 0u, bindingChecks = 0u, writtenChecks = 0u;
     bool live = true, written = true, resourceLive = true;
 
@@ -73,6 +80,124 @@ private:
     arp::rhi::DescriptorSetAllocation allocation_{true};
     arp::rhi::DescriptorLayoutDesc layout_;
 };
+
+// Layout correspondence never walks runtime content. The full binding gate
+// still observes arena/resource liveness on every call.
+void layout_binding_preserves_runtime_validation()
+{
+    using namespace arp::rhi;
+    auto device = createNullDevice();
+    CountingDescriptorSet set("Counting");
+    PipelineLayoutDesc desc;
+    desc.descriptorSets = {{4u, set.layout().name}};
+    desc.descriptorLayouts = {set.layout()};
+    auto layout = device->createPipelineLayout(desc).takeValue();
+    assert(layout);
+    assert(validateDescriptorSetLayoutBinding(layout.get(), 4u, set).success);
+    assert(!set.arenaChecks && !set.bindingChecks && !set.elementChecks && !set.writtenChecks);
+    assert(!validateDescriptorSetLayoutBinding(nullptr, 4u, set).success);
+    assert(!validateDescriptorSetLayoutBinding(layout.get(), 0u, set).success);
+    const auto before = arp::core::defaultCpuAllocator().stats().allocationCount;
+    for (unsigned repeat = 0u; repeat < 64u; ++repeat)
+        assert(validateDescriptorSetBinding(layout.get(), 4u, set).success);
+    assert(set.elementChecks == 64u);
+    assert(arp::core::defaultCpuAllocator().stats().allocationCount == before);
+    set.resourceLive = false;
+    assert(!validateDescriptorSetBinding(layout.get(), 4u, set).success);
+    set.resourceLive = true;
+    set.live = false;
+    assert(!validateDescriptorSetBinding(layout.get(), 4u, set).success);
+    set.live = true;
+    // Generic coverage deliberately remains distinct from ExactOriginal.
+    desc.descriptorLayouts[0].bindings[0].arrayCount = 2u;
+    layout = device->createPipelineLayout(desc).takeValue();
+    assert(layout && validateDescriptorSetLayoutBinding(layout.get(), 4u, set).success);
+    assert(!validateExactDescriptorSetLayout(desc.descriptorLayouts[0], set).success);
+    desc.descriptorLayouts[0].bindings[0].type = DescriptorType::StorageBuffer;
+    layout = device->createPipelineLayout(desc).takeValue();
+    assert(layout && !validateDescriptorSetLayoutBinding(layout.get(), 4u, set).success);
+    desc.descriptorLayouts[0] = set.layout();
+    desc.descriptorSets[0].layoutName = desc.descriptorLayouts[0].name = "Other";
+    layout = device->createPipelineLayout(desc).takeValue();
+    assert(layout && !validateDescriptorSetLayoutBinding(layout.get(), 4u, set).success);
+}
+
+// Rejection-only metadata fixture: counts immutable desc traversals and permits
+// destruction/reconstruction at exactly the same address. No native success.
+class CountingPipelineLayout final : public arp::rhi::PipelineLayout {
+public:
+    explicit CountingPipelineLayout(const arp::rhi::DescriptorLayoutDesc& set)
+    {
+        value.descriptorLayouts = {set};
+        value.descriptorSets = {{4u, set.name}};
+    }
+
+    const arp::rhi::PipelineLayoutDesc& desc() const override
+    {
+        ++reads;
+        return value;
+    }
+
+    std::uint32_t descriptorSetCount() const override { return 1u; }
+
+    std::uint32_t descriptorTableCount() const override { return 0u; }
+
+    std::uint32_t pushConstantByteCount() const override { return 0u; }
+
+    bool backendFallbacksHiddenFromUpperLayer() const override { return true; }
+
+    bool nativeHandleExposedToUpperLayer() const override { return false; }
+
+    mutable unsigned reads = 0u;
+    arp::rhi::PipelineLayoutDesc value;
+};
+
+void binding_layout_cache_is_identity_bound()
+{
+    using namespace arp::rhi;
+    for (const auto mode : {CommandValidationMode::Runtime, CommandValidationMode::Full}) {
+        std::optional<CountingDescriptorSet> set(std::in_place, "Counting");
+        std::optional<CountingPipelineLayout> layout(std::in_place, set->layout());
+        BoundDescriptorSlots slots(mode);
+        assert(slots.validateSetLayout(&*layout, 4u, *set).success);
+        const auto reads = layout->reads;
+        const auto setReads = set->layoutReads;
+        const auto allocations = arp::core::defaultCpuAllocator().stats().allocationCount;
+        for (unsigned i = 0u; i < 1000u; ++i)
+            assert(slots.validateSetLayout(&*layout, 4u, *set).success);
+        assert(layout->reads == reads + (mode == CommandValidationMode::Full ? 1000u : 0u));
+        assert(mode == CommandValidationMode::Full || set->layoutReads == setReads);
+        assert(arp::core::defaultCpuAllocator().stats().allocationCount == allocations);
+        assert(!slots.validateSetLayout(nullptr, 4u, *set).success);
+        assert(!slots.validateSetLayout(&*layout, 0u, *set).success);
+        // Necessary resource/arena checks still run on cache hits.
+        assert(slots.validateSetBinding(&*layout, 4u, *set).success);
+        set->resourceLive = false;
+        assert(!slots.validateSetBinding(&*layout, 4u, *set).success);
+        set->resourceLive = true;
+        set->live = false;
+        assert(!slots.validateSetBinding(&*layout, 4u, *set).success);
+        set->live = true;
+        assert(set->write({}).success);
+        assert(slots.validateSetBinding(&*layout, 4u, *set).success);
+        // Reused addresses must not inherit a successful static correspondence.
+        const auto* address = &*set;
+        set.reset();
+        set.emplace("Other");
+        assert(&*set == address && !slots.validateSetLayout(&*layout, 4u, *set).success);
+        const auto* layoutAddress = &*layout;
+        layout.reset();
+        layout.emplace(set->layout());
+        assert(&*layout == layoutAddress && slots.validateSetLayout(&*layout, 4u, *set).success);
+        assert(layout->reads == 1u);
+        slots.resetBindings();
+        assert(slots.validateSetLayout(&*layout, 4u, *set).success);
+        assert(layout->reads == (mode == CommandValidationMode::Full ? 2u : 1u));
+        slots.reset();
+        assert(slots.validateSetLayout(&*layout, 4u, *set).success);
+        assert(layout->reads == (mode == CommandValidationMode::Full ? 3u : 2u));
+    }
+}
 
 void contextual_descriptor_consumption()
 {
@@ -132,8 +257,11 @@ void execution_caches_only_fixed_completeness()
     assert(runtime.validateForExecution(layout, reflection, ShaderStage::Vertex).success);
     const auto writes = set.writtenChecks;
     const auto allocations = arp::core::defaultCpuAllocator().stats().allocationCount;
-    for (unsigned i = 0u; i != 1000u; ++i)
+    for (unsigned i = 0u; i != 1000u; ++i) {
+        const std::uint32_t offset = i;
+        assert(runtime.bindSet(0u, set, &offset, 1u).success);
         assert(runtime.validateForExecution(layout, reflection, ShaderStage::Vertex).success);
+    }
     assert(set.writtenChecks == writes);
     assert(set.elementChecks == 1001u);
     assert(arp::core::defaultCpuAllocator().stats().allocationCount == allocations);
@@ -167,11 +295,168 @@ void execution_caches_only_fixed_completeness()
     assert(full.bindSet(0u, set, nullptr, 0u).success);
     assert(full.validateForExecution(layout, reflection, ShaderStage::Vertex).success);
     const auto beforeFull = set.writtenChecks;
+    assert(full.bindSet(0u, set, nullptr, 0u).success);
     assert(full.validateForExecution(layout, reflection, ShaderStage::Vertex).success);
     assert(set.writtenChecks > beforeFull);
     // Explicit validation remains complete regardless of execution-cache state.
     set.written = false;
     assert(!full.validateForExecution(layout, reflection, ShaderStage::Vertex).success);
+}
+
+// Alternating palettes/materials must not invalidate a stable camera set.
+// New objects and revisions must still prove their own written requirements.
+void descriptor_rebind_invalidates_only_changed_slot()
+{
+    using namespace arp::rhi;
+    for (const auto mode : {CommandValidationMode::Runtime, CommandValidationMode::Full}) {
+        CountingDescriptorSet camera, paletteA, paletteB, incomplete;
+        incomplete.written = false;
+        PipelineLayoutDesc layout;
+        layout.descriptorSets = {{0u, "Camera"}, {1u, "Palette"}};
+        ShaderReflectionDesc reflection;
+        ShaderReflectionBinding binding;
+        binding.stages = ShaderStage::Vertex;
+        reflection.descriptorBindings.push_back(binding);
+        binding.set = 1u;
+        reflection.descriptorBindings.push_back(binding);
+        BoundDescriptorSlots slots(mode);
+        assert(slots.bindSet(0u, camera, nullptr, 0u).success);
+        assert(slots.bindSet(1u, paletteA, nullptr, 0u).success);
+        assert(slots.validateForExecution(layout, reflection, ShaderStage::Vertex).success);
+        const auto writes = camera.writtenChecks;
+        const auto allocations = arp::core::defaultCpuAllocator().stats().allocationCount;
+        for (unsigned i = 0u; i < 100u; ++i) {
+            auto& palette = i % 2u ? paletteA : paletteB;
+            assert(slots.bindSet(1u, palette, nullptr, 0u).success);
+            assert(slots.validateForExecution(layout, reflection, ShaderStage::Vertex).success);
+        }
+        assert(camera.writtenChecks == writes + (mode == CommandValidationMode::Full ? 100u : 0u));
+        assert(camera.elementChecks == 101u);
+        assert(arp::core::defaultCpuAllocator().stats().allocationCount == allocations);
+        assert(slots.bindSet(1u, incomplete, nullptr, 0u).success);
+        assert(!slots.validateForExecution(layout, reflection, ShaderStage::Vertex).success);
+        assert(slots.bindSet(1u, paletteA, nullptr, 0u).success);
+        assert(slots.validateForExecution(layout, reflection, ShaderStage::Vertex).success);
+        camera.resourceLive = false;
+        assert(!slots.validateForExecution(layout, reflection, ShaderStage::Vertex).success);
+        camera.resourceLive = true;
+        assert(camera.write({}).success);
+        assert(!slots.validateForExecution(layout, reflection, ShaderStage::Vertex).success);
+        assert(slots.bindSet(0u, camera, nullptr, 0u).success);
+        const auto beforeRebind = camera.writtenChecks;
+        assert(slots.validateForExecution(layout, reflection, ShaderStage::Vertex).success);
+        assert(camera.writtenChecks > beforeRebind);
+        // An explicit full check remains independent of the incremental cache.
+        camera.written = false;
+        assert(!slots.validateComplete(layout, reflection, ShaderStage::Vertex).success);
+        camera.written = true;
+        slots.resetBindings();
+        assert(!slots.validateForExecution(layout, reflection, ShaderStage::Vertex).success);
+    }
+}
+
+void descriptor_address_reuse_invalidates_completeness()
+{
+    using namespace arp::rhi;
+    PipelineLayoutDesc layout;
+    layout.descriptorSets.push_back({0u, "Required"});
+    ShaderReflectionDesc reflection;
+    ShaderReflectionBinding required;
+    required.stages = ShaderStage::Vertex;
+    reflection.descriptorBindings.push_back(required);
+    std::optional<CountingDescriptorSet> object(std::in_place);
+    const auto* address = &*object;
+    BoundDescriptorSlots slots;
+    assert(slots.bindSet(0u, *object, nullptr, 0u).success);
+    assert(slots.validateForExecution(layout, reflection, ShaderStage::Vertex).success);
+    object.reset();
+    object.emplace();
+    assert(&*object == address);
+    assert(slots.bindSet(0u, *object, nullptr, 0u).success);
+    assert(slots.validateForExecution(layout, reflection, ShaderStage::Vertex).success);
+    assert(object->writtenChecks == 1u);
+    object->resourceLive = false;
+    assert(slots.bindSet(0u, *object, nullptr, 0u).success);
+    assert(!slots.validateForExecution(layout, reflection, ShaderStage::Vertex).success);
+}
+
+class CountingDescriptorTable final : public arp::rhi::DescriptorTable {
+public:
+    CountingDescriptorTable() { desc_.capacity = 1u; }
+
+    const arp::rhi::DescriptorTableAllocation& allocation() const override { return allocation_; }
+
+    const arp::rhi::DescriptorTableDesc& desc() const override { return desc_; }
+
+    bool isCurrentAllocation() const override { return live; }
+
+    bool hasWrittenDescriptor(std::uint32_t) const override
+    {
+        ++writtenChecks;
+        return true;
+    }
+
+    arp::rhi::ValidationResult validateDescriptor(std::uint32_t) const override
+    {
+        ++resourceChecks;
+        return {resourceLive, "COUNTING-TABLE-RESOURCE"};
+    }
+
+    arp::rhi::DescriptorTableStats stats() const override { return {}; }
+
+    mutable unsigned writtenChecks = 0u, resourceChecks = 0u;
+    bool live = true, resourceLive = true;
+
+private:
+    arp::rhi::ValidationResult writeImpl(const arp::rhi::DescriptorTableWrite&) override
+    {
+        return {true, {}};
+    }
+
+    arp::rhi::DescriptorTableAllocation allocation_{};
+    arp::rhi::DescriptorTableDesc desc_{};
+};
+
+void repeated_table_binding_preserves_only_static_checks()
+{
+    using namespace arp::rhi;
+    PipelineLayoutDesc layout;
+    layout.descriptorTables.push_back({});
+    ShaderReflectionDesc reflection;
+    ShaderReflectionBinding required;
+    required.stages = ShaderStage::Vertex;
+    reflection.descriptorBindings.push_back(required);
+    for (const auto mode : {CommandValidationMode::Runtime, CommandValidationMode::Full}) {
+        std::optional<CountingDescriptorTable> table(std::in_place);
+        BoundDescriptorSlots slots(mode);
+        assert(slots.bindTable(0u, *table).success);
+        assert(slots.validateForExecution(layout, reflection, ShaderStage::Vertex).success);
+        auto writes = table->writtenChecks;
+        for (unsigned i = 0u; i < 1000u; ++i) {
+            assert(slots.bindTable(0u, *table).success);
+            assert(slots.validateForExecution(layout, reflection, ShaderStage::Vertex).success);
+        }
+        // One live element query per use; only Full repeats reflection completeness.
+        assert(
+            table->writtenChecks == writes + (mode == CommandValidationMode::Full ? 2000u : 1000u));
+        assert(table->resourceChecks == 1001u);
+        assert(table->write({}).success);
+        assert(slots.bindTable(0u, *table).success);
+        assert(slots.validateForExecution(layout, reflection, ShaderStage::Vertex).success);
+        assert(table->writtenChecks > writes);
+        table.reset();
+        table.emplace();
+        assert(slots.bindTable(0u, *table).success);
+        assert(slots.validateForExecution(layout, reflection, ShaderStage::Vertex).success);
+        assert(table->writtenChecks == 2u);
+        table->resourceLive = false;
+        assert(slots.bindTable(0u, *table).success);
+        assert(!slots.validateForExecution(layout, reflection, ShaderStage::Vertex).success);
+        table->resourceLive = true;
+        table->live = false;
+        assert(slots.bindTable(0u, *table).success);
+        assert(!slots.validateForExecution(layout, reflection, ShaderStage::Vertex).success);
+    }
 }
 
 void complete_metadata_delegation_observes_live_bindings_once()
@@ -247,7 +532,12 @@ int main()
         assert(!set.validateResources(Requirement::WrittenElements).success
             && set.elementChecks == 1u);
     }
+    layout_binding_preserves_runtime_validation();
+    binding_layout_cache_is_identity_bound();
     execution_caches_only_fixed_completeness();
+    descriptor_rebind_invalidates_only_changed_slot();
+    descriptor_address_reuse_invalidates_completeness();
+    repeated_table_binding_preserves_only_static_checks();
     complete_metadata_delegation_observes_live_bindings_once();
     required_bindings_do_not_repeat_resource_validation();
     arp::test::DescriptorSlotShapeFixture::verify();

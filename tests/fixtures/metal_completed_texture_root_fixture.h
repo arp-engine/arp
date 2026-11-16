@@ -95,12 +95,8 @@ public:
         assert(native);
         std::array<std::uint8_t, 64u> zeros{};
         core::pmr::String diagnostic;
-        assert(rhi_metal::writeMetalRhiNativeBuffer(native,
-            zeros.data(),
-            buffer.desc().sizeBytes,
-            0u,
-            buffer.desc().sizeBytes,
-            diagnostic));
+        assert(rhi_metal::writeMetalRhiNativeBuffer(
+            native, zeros.data(), buffer.desc().sizeBytes, 0u, buffer.desc().sizeBytes));
     }
 
     std::shared_ptr<const rhi::OriginalCommandTextureLease> createCompletedTexture(

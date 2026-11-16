@@ -11,7 +11,7 @@ using namespace unified_io_fixture;
 
 int main()
 {
-#if defined(_WIN32)
+#if defined(ARP_TEST_NATIVE_DIRECTORY)
     Workspace workspace;
     auto backend = makeShared<NativeDirectoryFileBackend>(workspace.descriptor());
     assert(backend->capability().supportsMetadata && backend->capability().supportsContentVersion);
@@ -157,6 +157,44 @@ int main()
         if (entry.name == "link")
             listedLink = entry.metadata.kind == FileEntryKind::Link;
     assert(listedLink);
+#if defined(__APPLE__)
+    // O_NONBLOCK must reject a FIFO without waiting for an external producer.
+    assert(::mkfifo((workspace.root / "pipe").c_str(), S_IRUSR | S_IWUSR) == 0);
+    read.path = "pipe";
+    performRead();
+    assert(readProbe.result.status == FileIoStatus::Unsupported);
+    assert(readProbe.result.bytes.empty());
+    std::filesystem::remove(workspace.root / "pipe");
+    // A leaf symlink is rejected as well as a directory traversal symlink.
+    std::filesystem::create_symlink(workspace.root / "a.bin", workspace.root / "leaf-link");
+    read.path = "leaf-link";
+    performRead();
+    assert(readProbe.result.status == FileIoStatus::PermissionDenied);
+    // Native names must be valid UTF-8; enumeration cannot silently omit them.
+    const std::string invalidName(1, static_cast<char>(0xff));
+    // APFS itself rejects malformed UTF-8 names. Independently prove that the
+    // FileService rejects the same bytes before scheduling native access.
+    auto malformed = query(FileQueryOperation::Stat);
+    malformed.path = invalidName;
+    const auto beforeMalformed = probe.calls;
+    assert(service.query(malformed, {Probe<FileQueryResult>::complete, &probe})
+        == FileIoStatus::InvalidRequest);
+    assert(probe.calls == beforeMalformed);
+    auto linkedDesc = workspace.descriptor();
+    linkedDesc.rootPath += "/link";
+    NativeDirectoryFileBackend linked(linkedDesc);
+    FileService linkedService(queue, linked);
+    Probe<FileQueryResult> linkedProbe;
+    assert(linkedService.query(
+               query(FileQueryOperation::Stat), {Probe<FileQueryResult>::complete, &linkedProbe})
+        == FileIoStatus::Accepted);
+    wait(queue, [&] {
+        return linkedProbe.calls == 1;
+    });
+    assert(linkedProbe.result.status == FileIoStatus::PermissionDenied);
+    linked.shutdown();
+    assert(linked.telemetry().openNativeObjects == 0);
+#endif
     backend->shutdown();
     assert(backend->telemetry().inFlight == 0 && backend->telemetry().reservedBytes == 0);
     assert(backend->telemetry().openNativeObjects == 0);

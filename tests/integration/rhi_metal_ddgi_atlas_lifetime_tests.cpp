@@ -165,7 +165,10 @@ bool verify(arp::rhi::GpuDevice& device, unsigned domain, bool shaderReader)
                         .takeValue();
         assert(view);
         fill.bind(*view);
-        auto initialize = device.createCommandEncoder({"AtlasInitialize"}).takeValue();
+        CommandEncoderDesc recording{"AtlasInitialize"};
+        recording.maxResourceOwners = 8u;
+        recording.maxDescriptorStorageBytes = 64u * 1024u;
+        auto initialize = device.createCommandEncoder(recording).takeValue();
         assert(initialize
             && initialize->transition(*texture, range, texture->state(), ResourceState::ShaderWrite)
                 .ok());
@@ -190,7 +193,10 @@ bool verify(arp::rhi::GpuDevice& device, unsigned domain, bool shaderReader)
                             MemoryUsage::GpuToCpu,
                             ResourceState::CopyDst})
                         .takeValue();
-    auto encoder = device.createCommandEncoder({"AtlasOldReader"}).takeValue();
+    CommandEncoderDesc recordingAtlasOldReader{"AtlasOldReader"};
+    recordingAtlasOldReader.maxResourceOwners = 8u;
+    recordingAtlasOldReader.maxDescriptorStorageBytes = 64u * 1024u;
+    auto encoder = device.createCommandEncoder(recordingAtlasOldReader).takeValue();
     assert(readback && encoder);
     core::UniquePtr<AtlasProgram> consumer;
     core::UniquePtr<GpuTextureView> sampled;
@@ -368,7 +374,10 @@ bool verifyRebinding(GpuDevice& device, unsigned domain, unsigned firstSlot)
                             .takeValue();
             assert(view);
             fill.bind(*view);
-            auto encoder = device.createCommandEncoder({"AtlasVersionFill"}).takeValue();
+            CommandEncoderDesc recordingAtlasVersionFill{"AtlasVersionFill"};
+            recordingAtlasVersionFill.maxResourceOwners = 8u;
+            recordingAtlasVersionFill.maxDescriptorStorageBytes = 64u * 1024u;
+            auto encoder = device.createCommandEncoder(recordingAtlasVersionFill).takeValue();
             assert(encoder
                 && encoder->transition(texture, range, texture.state(), ResourceState::ShaderWrite)
                     .ok());
@@ -420,7 +429,10 @@ bool verifyRebinding(GpuDevice& device, unsigned domain, unsigned firstSlot)
         // The exact same descriptor set is rewritten after A is accepted.
         // Both the sampled view and output buffer must be snapshotted per dispatch.
         consumer->bind(*views[version], outputs[version].get());
-        auto encoder = device.createCommandEncoder({"AtlasVersionRead"}).takeValue();
+        CommandEncoderDesc recordingAtlasVersionRead{"AtlasVersionRead"};
+        recordingAtlasVersionRead.maxResourceOwners = 8u;
+        recordingAtlasVersionRead.maxDescriptorStorageBytes = 64u * 1024u;
+        auto encoder = device.createCommandEncoder(recordingAtlasVersionRead).takeValue();
         assert(encoder
             && encoder
                 ->transition(
@@ -440,7 +452,7 @@ bool verifyRebinding(GpuDevice& device, unsigned domain, unsigned firstSlot)
                     readbacks[version]->desc().sizeBytes})
                 .ok()
             && transfer.value()->end().ok());
-        commands[version] = encoder->finish();
+        commands[version] = encoder->finish().takeValue();
         renderer::DdgiPushConstants pc{};
         for (unsigned axis = 0; axis < 3u; ++axis)
             pc.probeGridSpacingStrength[axis] = 1.f;
@@ -509,6 +521,8 @@ int main()
     desc.memoryBudgetBytes = 64u * 1024u * 1024u;
     desc.uploadStagingPageSizeBytes = 128u * 1024u;
     desc.uploadStagingMaxPageCount = 8u;
+    // One awaited terrain upload; the pool also covers the declared DDGI frames.
+    desc.uploadStagingMetadata = {1u, 64u * 1024u};
     auto device = rhi_metal::createMetalRhiDevice(desc).takeValue();
     assert(device);
     bool correct = true;

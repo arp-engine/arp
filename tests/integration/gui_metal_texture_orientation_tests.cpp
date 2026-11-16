@@ -15,7 +15,10 @@ constexpr std::uint32_t kRowPitch = 256u;
 void requireSuccess(const arp::renderer::RendererResult& result)
 {
     if (!result.success)
-        std::fprintf(stderr, "%s\n", result.diagnostics.c_str());
+        std::fprintf(stderr,
+            "%.*s\n",
+            static_cast<int>(result.diagnostics.size()),
+            result.diagnostics.data());
     assert(result.success);
 }
 
@@ -29,7 +32,10 @@ void requireSuccess(const arp::rhi::CommandValidationResult& result)
 void requireSuccess(const arp::rhi::SubmitResult& result)
 {
     if (!result.success)
-        std::fprintf(stderr, "%s\n", result.diagnostics.c_str());
+        std::fprintf(stderr,
+            "%.*s\n",
+            static_cast<int>(result.diagnostics.size()),
+            result.diagnostics.data());
     assert(result.success);
 }
 
@@ -61,6 +67,7 @@ int main()
     deviceDesc.memoryBudgetBytes = 32u * 1024u * 1024u;
     deviceDesc.uploadStagingPageSizeBytes = 2u * 1024u * 1024u;
     deviceDesc.uploadStagingMaxPageCount = 1u;
+    deviceDesc.uploadStagingMetadata = {1u, 64u * 1024u};
     auto device = createMetalRhiDevice(deviceDesc).takeValue();
     assert(device);
 
@@ -164,7 +171,9 @@ int main()
     requireSuccess(gui.drawFrame(frame, drawData));
 
     const TextureSubresourceRange colorRange{0u, 1u, 0u, 1u, TextureAspect::Color};
-    auto encoder = device->createCommandEncoder({"GuiMetalOrientationReadback"}).takeValue();
+    CommandEncoderDesc recordingGuiMetalOrientationReadback{"GuiMetalOrientationReadback"};
+    recordingGuiMetalOrientationReadback.maxResourceOwners = 2u;
+    auto encoder = device->createCommandEncoder(recordingGuiMetalOrientationReadback).takeValue();
     assert(encoder);
     requireSuccess(encoder->transition(
         *target, colorRange, ResourceState::ColorAttachment, ResourceState::CopySrc));

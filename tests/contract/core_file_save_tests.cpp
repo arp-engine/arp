@@ -158,7 +158,7 @@ void contracts()
     service.shutdown();
 }
 
-#if defined(_WIN32)
+#if defined(ARP_TEST_NATIVE_DIRECTORY)
 void expectDisk(const Workspace& workspace, std::string_view path, std::string_view text)
 {
     const auto read = readBinaryFile(workspace.root / std::filesystem::u8path(path), 4096);
@@ -226,7 +226,8 @@ void nativeCycle(Workspace& workspace)
     assert(probe.result.status == FileIoStatus::VersionMismatch);
     assert(!std::filesystem::exists(workspace.root / "does-not-exist.arp"));
 
-    // An external read-only handle denies rename after baseline observation.
+    // Windows sharing flags, unlike POSIX advisory locks, deny rename.
+#if defined(_WIN32)
     workspace.write("locked.arp", "locked");
     const auto locked = CreateFileW((workspace.root / "locked.arp").c_str(),
         GENERIC_READ,
@@ -243,6 +244,19 @@ void nativeCycle(Workspace& workspace)
     assert(probe.result.commitState == FileCommitState::NotCommitted);
     assert(CloseHandle(locked));
     expectDisk(workspace, "locked.arp", "locked");
+#else
+    // A real directory destination cannot be replaced by a file.
+    std::filesystem::create_directory(workspace.root / "directory.arp");
+    request = saveRequest("directory.arp", "replacement");
+    expectBaseline(request, "");
+    submit(request);
+    assert(probe.result.status == FileIoStatus::InvalidRequest);
+    assert(probe.result.commitState == FileCommitState::NotCommitted);
+    assert(std::filesystem::is_directory(workspace.root / "directory.arp"));
+    workspace.write("locked.arp", "locked");
+    request = saveRequest("locked.arp", "replacement");
+    expectBaseline(request, "locked");
+#endif
     noTemporary(workspace);
 
     // Baseline scan budget and allocation rejection preserve the destination.
@@ -386,7 +400,7 @@ void nativePolicy()
 int main(int argc, char** argv)
 {
     contracts();
-#if defined(_WIN32)
+#if defined(ARP_TEST_NATIVE_DIRECTORY)
     nativePolicy();
     Workspace workspace;
     const unsigned cycles = argc > 1 && std::string_view(argv[1]) == "--smoke" ? 20 : 1;

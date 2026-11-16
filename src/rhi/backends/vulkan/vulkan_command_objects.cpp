@@ -431,23 +431,26 @@ public:
             if (!nativePayload_->retainIndexedPipeline(authorization, retentionDiagnostic))
                 return commandFail(retentionDiagnostic, 0);
         }
-        pipelineLayout_ = pipeline.layout();
-        shaderReflection_ = &pipeline.shaderReflection();
-        pushBinding_ = pipeline.pushConstantBinding();
-        nativeComputePipeline_ = vulkanRhiNativePayload(pipeline);
-        if (!pass_.retainResources(&nativeComputePipeline_, 1u))
+        auto nativePipeline = vulkanRhiNativePayload(pipeline);
+        if (!nativePipeline)
+            return commandFail(
+                "Vulkan RHI native compute bind requires a native pipeline", pass_.commandCount());
+        if (!pass_.retainResources(&nativePipeline, 1u))
             return pass_.rejected();
         std::pmr::string diagnostics;
-        if (!nativeComputePipeline_
-            || !nativePayload_->recordComputePipelineBind(*nativeComputePipeline_, diagnostics)) {
+        if (!nativePayload_->recordComputePipelineBind(*nativePipeline, diagnostics)) {
             return commandFail(diagnostics.empty()
                     ? "Vulkan RHI native compute bind requires a native pipeline"
                     : diagnostics,
                 0);
         }
+        pipelineLayout_ = pipeline.layout();
+        shaderReflection_ = &pipeline.shaderReflection();
+        pushBinding_ = pipeline.pushConstantBinding();
+        nativeComputePipeline_ = std::move(nativePipeline);
         activeAuthorization_ = authorization;
         activePipeline_ = &pipeline;
-        boundDescriptors_.reset();
+        boundDescriptors_.resetBindings();
         return pass_.record();
     }
 
@@ -476,10 +479,12 @@ public:
         if (set.stats().nativeHandleExposedToUpperLayer) {
             return commandFail("Vulkan RHI descriptor set exposed native handle", 0);
         }
-        const auto resources = rhi::validateDescriptorResources(
-            set, rhi::DescriptorContentRequirement::WrittenElements);
+        const auto resources = validateVulkanDescriptorBinding(set, active_.validationMode());
         if (!resources.success)
             return commandFail(resources.diagnostics, pass_.commandCount());
+        const auto layout = boundDescriptors_.validateSetLayout(pipelineLayout_, setIndex, set);
+        if (!layout.success)
+            return commandFail(layout.diagnostics, pass_.commandCount());
         const auto dynamicValidation =
             rhi::validateDynamicOffsetArguments(set.layout(), dynamicOffsets, dynamicOffsetCount);
         if (!dynamicValidation.success) {
@@ -697,7 +702,8 @@ private:
             pipelineLayout_, shaderReflection_, rhi::ShaderStage::Compute, [&](const auto& object) {
                 return validateVulkanDescriptorConsumption(object,
                     nativePayload_ ? nativePayload_->recordingJournal() : nullptr,
-                    stateDiagnostic);
+                    stateDiagnostic,
+                    active_.validationMode());
             });
         if (!complete.success)
             return complete;

@@ -199,7 +199,9 @@ public:
                 std::array{quota_}, [&]() noexcept -> const char* {
                     assert(!MetalOriginalBindlessCommand::prepareOriginal(
                         retained_, {}, {}, *device, diagnostic));
-                    return diagnostic == "RHI-METAL-BINDLESS-ROOT-IMAGE-EXECUTION-UNAVAILABLE"
+                    // The missing reservation is rejected before any native
+                    // execution gate; the image capability is checked above.
+                    return diagnostic == "RHI-ORIGINAL-LIFECYCLE-CAPACITY-OWNER"
                         ? nullptr
                         : "image execution gate";
                 }));

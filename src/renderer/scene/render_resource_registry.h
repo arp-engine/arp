@@ -92,6 +92,10 @@ struct RenderResourcePublication {
     core::SharedPtr<const RenderResourceData> data;
 };
 
+struct RenderResourceCollection {
+    std::size_t inspected = 0, reclaimed = 0;
+};
+
 // Render-owned immutable version registry. Retiring CPU lookup ownership never
 // revokes an existing lease. RHI submission owners must retain their leases until
 // real GPU completion; this class has no CPU-serial-based GPU reclamation API.
@@ -300,18 +304,30 @@ public:
             && version.prepared;
     }
 
-    void collect()
+    void collect() { collect(versions_.size()); }
+
+    // Bounded owner maintenance. Only expired CPU version control blocks can
+    // be reclaimed; a retained submission lease remains authoritative. The
+    // cursor wraps so repeated bounded calls eventually visit every version.
+    RenderResourceCollection collect(std::size_t maximumVersions)
     {
         if (!owned())
             throw core::DiagnosticError("RENDER-RESOURCE-WRONG-THREAD");
-        for (std::size_t i = 0; i < versions_.size(); ++i) {
-            auto& version = versions_[i];
+        RenderResourceCollection result;
+        const auto count = std::min(maximumVersions, versions_.size());
+        for (; result.inspected < count; ++result.inspected) {
+            const auto slot = collectionCursor_;
+            auto& version = versions_[slot];
+            if (++collectionCursor_ == versions_.size())
+                collectionCursor_ = 0;
             if (version.active && version.data.expired()) {
                 liveBytes_ -= version.bytes;
                 version = {};
-                freeVersions_.push_back(i);
+                freeVersions_.push_back(slot);
+                ++result.reclaimed;
             }
         }
+        return result;
     }
 
     std::size_t liveBytes() const noexcept { return liveBytes_; }
@@ -413,6 +429,6 @@ private:
     core::pmr::Vector<core::SharedPtr<const RenderResourceData>> publicationVersions_{
         &core::defaultCpuMemoryResource()};
     bool prepared_ = false;
-    std::size_t liveBytes_ = 0;
+    std::size_t liveBytes_ = 0, collectionCursor_ = 0;
 };
 } // namespace arp::renderer

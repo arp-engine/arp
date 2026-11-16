@@ -19,6 +19,16 @@
 #endif
 #include <windows.h>
 #include <winternl.h>
+#elif defined(__APPLE__)
+#include <TargetConditionals.h>
+#if TARGET_OS_OSX
+#define ARP_IO_DARWIN 1
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/attr.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 #endif
 
 namespace arp::core::io::detail {
@@ -203,8 +213,148 @@ NativeError readAt(HANDLE file, std::uint64_t offset, std::uint8_t* output, std:
     return {};
 }
 
+using NativeFile = HANDLE;
+using NativeInformation = BY_HANDLE_FILE_INFORMATION;
+
+bool directory(const NativeInformation& info)
+{
+    return info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY;
+}
+
+#elif defined(ARP_IO_DARWIN)
+
+using NativeFile = int;
+using NativeInformation = struct stat;
+
+struct NativeError {
+    FileIoStatus status = FileIoStatus::Success;
+    const char* diagnostic = nullptr;
+};
+
+NativeError error(int code, const char* diagnostic)
+{
+    const auto status = code == ENOENT ? FileIoStatus::MissingFile
+        : code == EACCES || code == EPERM || code == ELOOP || code == ENOTDIR
+        ? FileIoStatus::PermissionDenied
+        : code == ERANGE || code == ENOBUFS ? FileIoStatus::BudgetExceeded
+        : code == ENOTSUP || code == ENOSYS ? FileIoStatus::Unsupported
+                                            : FileIoStatus::BackendUnavailable;
+    return {status, diagnostic};
+}
+
+class NativeHandle final {
+public:
+    NativeHandle() = default;
+
+    NativeHandle(int value, std::atomic_uint64_t& count) : value_(value), count_(&count)
+    {
+        if (valid())
+            ++*count_;
+    }
+
+    NativeHandle(const NativeHandle&) = delete;
+    NativeHandle& operator=(const NativeHandle&) = delete;
+
+    NativeHandle(NativeHandle&& other) noexcept
+        : value_(std::exchange(other.value_, -1)), count_(std::exchange(other.count_, nullptr))
+    {}
+
+    NativeHandle& operator=(NativeHandle&& other) noexcept
+    {
+        if (this != &other) {
+            reset();
+            value_ = std::exchange(other.value_, -1);
+            count_ = std::exchange(other.count_, nullptr);
+        }
+        return *this;
+    }
+
+    ~NativeHandle() { reset(); }
+
+    void reset() noexcept
+    {
+        if (valid()) {
+            ::close(value_);
+            --*count_;
+        }
+        value_ = -1;
+        count_ = nullptr;
+    }
+
+    bool valid() const noexcept { return value_ >= 0; }
+
+    int get() const noexcept { return value_; }
+
+private:
+    int value_ = -1;
+    std::atomic_uint64_t* count_ = nullptr;
+};
+
+bool directory(const NativeInformation& info)
+{
+    return S_ISDIR(info.st_mode);
+}
+
+FileMetadata metadata(const NativeInformation& info)
+{
+    FileMetadata value;
+    value.kind = S_ISLNK(info.st_mode) ? FileEntryKind::Link
+        : directory(info)              ? FileEntryKind::Directory
+                                       : FileEntryKind::RegularFile;
+    value.sizeBytes = S_ISREG(info.st_mode) ? static_cast<std::uint64_t>(info.st_size) : 0;
+    core::Sha256 hash;
+    hash.update("ArpDarwinMetadataObservation/1");
+    FileVersionEncoding::appendNumber(hash, info.st_dev);
+    FileVersionEncoding::appendNumber(hash, info.st_ino);
+    FileVersionEncoding::appendNumber(hash, info.st_mode);
+    FileVersionEncoding::appendNumber(hash, value.sizeBytes);
+    FileVersionEncoding::appendNumber(hash, info.st_mtimespec.tv_sec);
+    FileVersionEncoding::appendNumber(hash, info.st_mtimespec.tv_nsec);
+    FileVersionEncoding::appendNumber(hash, info.st_ctimespec.tv_sec);
+    FileVersionEncoding::appendNumber(hash, info.st_ctimespec.tv_nsec);
+    value.version = FileVersionEncoding::finish(hash, FileVersionKind::MetadataObservation);
+    return value;
+}
+
+NativeError information(int file, NativeInformation& info)
+{
+    if (::fstat(file, &info) < 0)
+        return error(errno, "IO-LOCAL-HANDLE-INFORMATION");
+    if (S_ISLNK(info.st_mode))
+        return {FileIoStatus::PermissionDenied, "IO-LOCAL-REPARSE-DENIED"};
+    if (!S_ISREG(info.st_mode) && !S_ISDIR(info.st_mode))
+        return {FileIoStatus::Unsupported, "IO-LOCAL-NON-DISK-OBJECT"};
+    if (info.st_size < 0)
+        return {FileIoStatus::InvalidRange, "IO-LOCAL-FILE-SIZE"};
+    return {};
+}
+
+NativeError readAt(int file, std::uint64_t offset, std::uint8_t* output, std::size_t size)
+{
+    if (offset > static_cast<std::uint64_t>(INT64_MAX)
+        || size > static_cast<std::uint64_t>(INT64_MAX) - offset)
+        return {FileIoStatus::InvalidRange, "IO-LOCAL-OFFSET"};
+    while (size) {
+        const auto received = ::pread(
+            file, output, std::min<std::size_t>(size, SSIZE_MAX), static_cast<off_t>(offset));
+        if (received < 0 && errno == EINTR)
+            continue;
+        if (received < 0)
+            return error(errno, "IO-LOCAL-READ");
+        if (!received)
+            return {FileIoStatus::PartialReadDenied, "IO-LOCAL-TRUNCATED"};
+        output += received;
+        size -= received;
+        offset += received;
+    }
+    return {};
+}
+#endif
+
+#if defined(_WIN32) || defined(ARP_IO_DARWIN)
+
 // The range, when present, is extracted from the very stream being hashed.
-NativeError scan(HANDLE file,
+NativeError scan(NativeFile file,
     std::uint64_t size,
     std::uint64_t maxBytes,
     std::size_t chunkBytes,
@@ -395,6 +545,93 @@ struct NativeDirectoryAccess::Impl {
             begin = separator + 1;
         }
     }
+#elif defined(ARP_IO_DARWIN)
+    NativeHandle root;
+    bool initialized = false;
+    NativeError rootError;
+
+    NativeError ensureRoot()
+    {
+        if (initialized)
+            return rootError;
+        // Resolve the configured absolute root one segment at a time too:
+        // no intermediate host-path symlink can silently redirect the mount.
+        root = NativeHandle(::open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC), objects);
+        if (!root.valid())
+            rootError = error(errno, "IO-LOCAL-ROOT-OPEN");
+        std::string_view path(desc.rootPath);
+        std::size_t begin = 1;
+        while (!rootError.diagnostic && begin < path.size()) {
+            const auto end = path.find('/', begin);
+            const auto segment =
+                path.substr(begin, end == path.npos ? path.size() - begin : end - begin);
+            if (!segment.empty()) {
+                if (segment == "." || segment == "..") {
+                    rootError = {FileIoStatus::InvalidRequest, "IO-LOCAL-ROOT-SEGMENT"};
+                    break;
+                }
+                auto next = child(root.get(), segment, true, rootError);
+                if (!rootError.diagnostic)
+                    root = std::move(next);
+            }
+            if (end == path.npos)
+                break;
+            begin = end + 1;
+        }
+        initialized = true;
+        return rootError;
+    }
+
+    NativeHandle child(int parent,
+        std::string_view segment,
+        bool isDirectory,
+        NativeError& failure,
+        bool createTemporary = false)
+    {
+        core::pmr::String name(segment, &core::defaultCpuMemoryResource());
+        const auto flags = O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK
+            | (createTemporary ? O_WRONLY | O_CREAT | O_EXCL : O_RDONLY)
+            | (isDirectory ? O_DIRECTORY : 0);
+        NativeHandle opened(::openat(parent, name.c_str(), flags, S_IRUSR | S_IWUSR), objects);
+        if (!opened.valid()) {
+            failure = error(errno, "IO-LOCAL-RELATIVE-OPEN");
+            return {};
+        }
+        NativeInformation info{};
+        failure = information(opened.get(), info);
+        if (failure.diagnostic)
+            return {};
+        return opened;
+    }
+
+    NativeHandle resolve(std::string_view path, bool isDirectory, NativeError& failure)
+    {
+        failure = ensureRoot();
+        if (failure.diagnostic)
+            return {};
+        if (path.empty()) {
+            // Independent directory cursor for every bounded enumeration.
+            return child(root.get(), ".", true, failure);
+        }
+        NativeHandle current;
+        int parent = root.get();
+        std::size_t begin = 0;
+        for (;;) {
+            const auto end = path.find('/', begin);
+            const bool last = end == path.npos;
+            auto next = child(parent,
+                path.substr(begin, last ? path.size() - begin : end - begin),
+                !last || isDirectory,
+                failure);
+            if (failure.diagnostic)
+                return {};
+            current = std::move(next);
+            parent = current.get();
+            if (last)
+                return current;
+            begin = end + 1;
+        }
+    }
 #endif
 };
 
@@ -408,6 +645,8 @@ bool NativeDirectoryAccess::supported() const noexcept
 {
 #if defined(_WIN32)
     return impl_->open && impl_->dosError && impl_->scope;
+#elif defined(ARP_IO_DARWIN)
+    return impl_->scope != 0;
 #else
     return false;
 #endif
@@ -415,7 +654,7 @@ bool NativeDirectoryAccess::supported() const noexcept
 
 void NativeDirectoryAccess::shutdown() noexcept
 {
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(ARP_IO_DARWIN)
     impl_->root.reset();
 #endif
 }
@@ -429,6 +668,8 @@ bool NativeDirectoryAccess::saveSupported() const noexcept
 {
 #if defined(_WIN32)
     return supported() && impl_->setInformation;
+#elif defined(ARP_IO_DARWIN)
+    return supported();
 #else
     return false;
 #endif
@@ -445,6 +686,15 @@ std::uint64_t NativeDirectoryAccess::saveScratchBytes() const noexcept
     if (path > (UINT64_MAX - fixed) / (2 * sizeof(wchar_t)) - 1)
         return UINT64_MAX;
     const auto paths = (path + 1) * 2 * sizeof(wchar_t) + fixed;
+    if (impl_->desc.ioChunkBytes > UINT64_MAX - paths)
+        return UINT64_MAX;
+    return paths + impl_->desc.ioChunkBytes;
+#elif defined(ARP_IO_DARWIN)
+    const auto path = impl_->desc.maxPathBytes;
+    constexpr auto fixed = sizeof(AtomicFileWriter::Suffix) + core::Sha256::digestByteCount;
+    if (path > (UINT64_MAX - fixed) / 2 - 1)
+        return UINT64_MAX;
+    const auto paths = (path + 1) * 2 + fixed;
     if (impl_->desc.ioChunkBytes > UINT64_MAX - paths)
         return UINT64_MAX;
     return paths + impl_->desc.ioChunkBytes;
@@ -509,7 +759,10 @@ FileSaveResult NativeDirectoryAccess::save(const FileSaveRequest& request)
     if (leafName.empty())
         return fail(FileIoStatus::InvalidRequest, "IO-SAVE-LEAF-ENCODING");
     const auto leafBytes = (leafName.size() - 1) * sizeof(wchar_t);
-    const auto renameBytes = offsetof(FILE_RENAME_INFORMATION, FileName) + leafBytes;
+    // NT requires the full structure even when a one-character leaf ends
+    // before its trailing alignment padding.
+    const auto renameBytes = std::max<std::size_t>(
+        sizeof(FILE_RENAME_INFORMATION), offsetof(FILE_RENAME_INFORMATION, FileName) + leafBytes);
     if (renameBytes > MAXDWORD)
         return fail(FileIoStatus::BudgetExceeded, "IO-SAVE-RENAME-BUDGET");
     core::pmr::Vector<std::max_align_t> renameStorage{&core::defaultCpuMemoryResource()};
@@ -562,6 +815,92 @@ FileSaveResult NativeDirectoryAccess::save(const FileSaveRequest& request)
     result.status = FileIoStatus::Success;
     result.commitState = FileCommitState::Committed;
     result.committedVersion = version;
+
+#elif defined(ARP_IO_DARWIN)
+    const auto fail = [&](FileIoStatus status, const char* diagnostic) {
+        result.fail(status, diagnostic);
+        return result;
+    };
+    if (!impl_->desc.allowObservedBaselineReplace || !saveSupported())
+        return fail(FileIoStatus::Unsupported, "IO-SAVE-READ-ONLY");
+    if (request.cancellation.cancelled())
+        return fail(FileIoStatus::Cancelled, "IO-SAVE-CANCELLED-BEFORE-COMMIT");
+    const std::string_view path(request.path);
+    const auto separator = path.rfind('/');
+    const auto parentPath = separator == path.npos ? std::string_view{} : path.substr(0, separator);
+    const auto leaf = separator == path.npos ? path : path.substr(separator + 1);
+    NativeError failure;
+    auto parent = impl_->resolve(parentPath, true, failure);
+    if (failure.diagnostic)
+        return fail(failure.status, failure.diagnostic);
+    auto previous = impl_->child(parent.get(), leaf, false, failure);
+    if (failure.diagnostic && failure.status != FileIoStatus::MissingFile)
+        return fail(failure.status, failure.diagnostic);
+    if (request.precondition == FileSavePrecondition::MustBeMissing) {
+        if (previous.valid())
+            return fail(FileIoStatus::VersionMismatch, "IO-SAVE-PRECONDITION-EXISTS");
+    } else {
+        if (!previous.valid())
+            return fail(FileIoStatus::VersionMismatch, "IO-SAVE-PRECONDITION-MISSING");
+        NativeInformation info{};
+        failure = information(previous.get(), info);
+        if (failure.diagnostic)
+            return fail(failure.status, failure.diagnostic);
+        if (directory(info))
+            return fail(FileIoStatus::InvalidRequest, "IO-SAVE-DESTINATION-DIRECTORY");
+        FileVersionToken baseline;
+        failure = scan(previous.get(),
+            metadata(info).sizeBytes,
+            request.maxBaselineBytes,
+            impl_->desc.ioChunkBytes,
+            request.cancellation,
+            baseline);
+        if (failure.diagnostic)
+            return fail(failure.status, failure.diagnostic);
+        if (baseline != request.expectedVersion)
+            return fail(FileIoStatus::VersionMismatch, "IO-SAVE-CONTENT-VERSION-MISMATCH");
+    }
+    // No owned allocations after temporary creation or the rename commit point.
+    const auto version = FileSaveContract::contentVersion(request);
+    const core::pmr::String leafName(leaf, &core::defaultCpuMemoryResource());
+    AtomicFileWriter::Suffix suffix;
+    if (!AtomicFileWriter::temporarySuffix(suffix))
+        return fail(FileIoStatus::BackendUnavailable, "IO-SAVE-TEMP-ID-EXHAUSTED");
+    if (request.cancellation.cancelled())
+        return fail(FileIoStatus::Cancelled, "IO-SAVE-CANCELLED-BEFORE-COMMIT");
+    NativeHandle temporary(::openat(parent.get(),
+                               suffix,
+                               O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                               S_IRUSR | S_IWUSR),
+        impl_->objects);
+    if (!temporary.valid())
+        return fail(error(errno, "IO-SAVE-TEMP-CREATE").status, "IO-SAVE-TEMP-CREATE");
+    const auto discard = [&](FileIoStatus status, const char* diagnostic) {
+        if (::unlinkat(parent.get(), suffix, 0) < 0)
+            return fail(FileIoStatus::BackendUnavailable, "IO-SAVE-TEMP-CLEANUP-FAILED");
+        return fail(status, diagnostic);
+    };
+    const auto written = AtomicFileWriter::writeAndFlush(temporary.get(),
+        {reinterpret_cast<const char*>(request.bytes.data()), request.bytes.size()},
+        request.cancellation);
+    if (written != AtomicFileWriter::WriteResult::Flushed)
+        return discard(written == AtomicFileWriter::WriteResult::Cancelled
+                ? FileIoStatus::Cancelled
+                : FileIoStatus::BackendUnavailable,
+            "IO-SAVE-TEMP-WRITE");
+    if (request.cancellation.cancelled())
+        return discard(FileIoStatus::Cancelled, "IO-SAVE-CANCELLED-BEFORE-COMMIT");
+    const auto flags =
+        request.precondition == FileSavePrecondition::MustBeMissing ? RENAME_EXCL : 0;
+    if (::renameatx_np(parent.get(), suffix, parent.get(), leafName.c_str(), flags) < 0) {
+        const auto code = errno;
+        return discard(
+            code == EEXIST ? FileIoStatus::VersionMismatch : error(code, "IO-SAVE-RENAME").status,
+            "IO-SAVE-RENAME");
+    }
+    result.status = FileIoStatus::Success;
+    result.commitState = FileCommitState::Committed;
+    result.committedVersion = version;
 #else
     (void)request;
     result.fail(FileIoStatus::Unsupported, "IO-SAVE-NATIVE-HOST-UNSUPPORTED");
@@ -571,18 +910,18 @@ FileSaveResult NativeDirectoryAccess::save(const FileSaveRequest& request)
 
 FileReadResult NativeDirectoryAccess::read(const FileReadRequest& request)
 {
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(ARP_IO_DARWIN)
     NativeError failure;
     auto file = impl_->resolve(request.path, false, failure);
     if (failure.diagnostic)
         return readFailure(failure.status, failure.diagnostic);
-    BY_HANDLE_FILE_INFORMATION info{};
+    NativeInformation info{};
     failure = information(file.get(), info);
     if (failure.diagnostic)
         return readFailure(failure.status, failure.diagnostic);
-    if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+    if (directory(info))
         return readFailure(FileIoStatus::InvalidRequest, "IO-LOCAL-READ-DIRECTORY");
-    const auto size = (static_cast<std::uint64_t>(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
+    const auto size = metadata(info).sizeBytes;
     const auto range = FileReadContract::resolveRange(request, size);
     if (range.diagnostic)
         return readFailure(range.status, range.diagnostic);
@@ -618,7 +957,7 @@ FileQueryResult NativeDirectoryAccess::query(const FileQueryRequest& request)
 {
     FileQueryResult result;
     result.backendKind = FileBackendKind::NativeDirectoryFileBackend;
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(ARP_IO_DARWIN)
     NativeError failure;
     auto file =
         impl_->resolve(request.path, request.operation == FileQueryOperation::Enumerate, failure);
@@ -626,7 +965,7 @@ FileQueryResult NativeDirectoryAccess::query(const FileQueryRequest& request)
         result.fail(failure.status, failure.diagnostic);
         return result;
     }
-    BY_HANDLE_FILE_INFORMATION info{};
+    NativeInformation info{};
     failure = information(file.get(), info);
     if (failure.diagnostic) {
         result.fail(failure.status, failure.diagnostic);
@@ -653,6 +992,7 @@ FileQueryResult NativeDirectoryAccess::query(const FileQueryRequest& request)
             result.fail(FileIoStatus::BudgetExceeded, "IO-LOCAL-METADATA-BUDGET");
         return result;
     }
+#if defined(_WIN32)
     if (impl_->desc.directoryBufferBytes > MAXDWORD
         || impl_->desc.directoryBufferBytes % alignof(FILE_ID_BOTH_DIR_INFO)
         || impl_->desc.directoryBufferBytes < sizeof(FILE_ID_BOTH_DIR_INFO)) {
@@ -756,6 +1096,104 @@ FileQueryResult NativeDirectoryAccess::query(const FileQueryRequest& request)
             "IO-LOCAL-DIRECTORY-CHANGED-DURING-SCAN");
         return result;
     }
+
+#elif defined(ARP_IO_DARWIN)
+    // ATTR_BULK_REQUIRED defines the packed record order: length, returned
+    // attribute_set_t, then ATTR_CMN_NAME's relative reference. memcpy avoids
+    // assumptions about native record alignment.
+    constexpr std::size_t prefix = sizeof(std::uint32_t) + sizeof(attribute_set_t);
+    constexpr std::size_t minimum = prefix + sizeof(attrreference_t);
+    const auto budget = impl_->desc.directoryBufferBytes;
+    if (budget < minimum || budget % sizeof(std::uint64_t)
+        || budget > std::numeric_limits<std::size_t>::max() - sizeof(std::uint64_t)) {
+        result.fail(FileIoStatus::BudgetExceeded, "IO-LOCAL-DIRECTORY-BUFFER");
+        return result;
+    }
+    core::pmr::Vector<std::uint64_t> storage{&core::defaultCpuMemoryResource()};
+    storage.resize((budget + sizeof(std::uint64_t) - 1) / sizeof(std::uint64_t));
+    auto* buffer = reinterpret_cast<std::uint8_t*>(storage.data());
+    core::pmr::Vector<FileDirectoryEntry> entries{&core::defaultCpuMemoryResource()};
+    entries.reserve(request.maxScanEntries);
+    std::uint64_t nameBytes = 0;
+    struct attrlist attributes{};
+    attributes.bitmapcount = ATTR_BIT_MAP_COUNT;
+    attributes.commonattr = ATTR_BULK_REQUIRED;
+    for (;;) {
+        if (request.cancellation.cancelled()) {
+            result.fail(FileIoStatus::Cancelled, "IO-LOCAL-CANCELLED");
+            return result;
+        }
+        const auto count =
+            ::getattrlistbulk(file.get(), &attributes, buffer, budget, FSOPT_NOFOLLOW);
+        if (count < 0) {
+            failure = error(errno, "IO-LOCAL-ENUMERATE");
+            result.fail(failure.status, failure.diagnostic);
+            return result;
+        }
+        if (!count)
+            break;
+        std::size_t offset = 0;
+        for (int i = 0; i < count; ++i) {
+            std::uint32_t length = 0;
+            if (budget - offset < minimum) {
+                result.fail(FileIoStatus::BackendUnavailable, "IO-LOCAL-DIRECTORY-RECORD");
+                return result;
+            }
+            std::memcpy(&length, buffer + offset, sizeof(length));
+            attribute_set_t returned{};
+            std::memcpy(&returned, buffer + offset + sizeof(length), sizeof(returned));
+            attrreference_t reference{};
+            std::memcpy(&reference, buffer + offset + prefix, sizeof(reference));
+            if (length < minimum || length > budget - offset
+                || (returned.commonattr & ATTR_BULK_REQUIRED) != ATTR_BULK_REQUIRED
+                || reference.attr_dataoffset < static_cast<std::int32_t>(sizeof(reference))
+                || static_cast<std::uint64_t>(reference.attr_dataoffset) > length - prefix
+                || reference.attr_length < 2
+                || reference.attr_length > length - prefix - reference.attr_dataoffset) {
+                result.fail(FileIoStatus::BackendUnavailable, "IO-LOCAL-DIRECTORY-NAME");
+                return result;
+            }
+            const auto* name =
+                reinterpret_cast<const char*>(buffer + offset + prefix + reference.attr_dataoffset);
+            const std::string_view text(name, reference.attr_length - 1);
+            if (name[reference.attr_length - 1] != '\0' || text.find('\0') != text.npos
+                || core::Utf8Decoder::validate(text)) {
+                result.fail(FileIoStatus::InvalidRequest, "IO-LOCAL-NAME-ENCODING");
+                return result;
+            }
+            if (text.size() > impl_->desc.maxPathBytes
+                || text.size() > request.maxScanNameBytes - nameBytes
+                || entries.size() >= request.maxScanEntries) {
+                result.fail(FileIoStatus::BudgetExceeded, "IO-LOCAL-SCAN-ENTRY-OR-NAME-BUDGET");
+                return result;
+            }
+            FileDirectoryEntry entry;
+            entry.name = text;
+            NativeInformation childInfo{};
+            if (::fstatat(file.get(), entry.name.c_str(), &childInfo, AT_SYMLINK_NOFOLLOW) < 0) {
+                result.fail(
+                    FileIoStatus::VersionMismatch, "IO-LOCAL-DIRECTORY-CHANGED-DURING-SCAN");
+                return result;
+            }
+            if (!S_ISREG(childInfo.st_mode) && !S_ISDIR(childInfo.st_mode)
+                && !S_ISLNK(childInfo.st_mode)) {
+                result.fail(FileIoStatus::Unsupported, "IO-LOCAL-NON-DISK-OBJECT");
+                return result;
+            }
+            entry.metadata = metadata(childInfo);
+            nameBytes += text.size();
+            entries.push_back(std::move(entry));
+            offset += length;
+        }
+    }
+    NativeInformation after{};
+    failure = information(file.get(), after);
+    if (failure.diagnostic || metadata(after).version != metadata(info).version) {
+        result.fail(failure.diagnostic ? failure.status : FileIoStatus::VersionMismatch,
+            "IO-LOCAL-DIRECTORY-CHANGED-DURING-SCAN");
+        return result;
+    }
+#endif
     result = FileQueryContract::page(request, std::move(entries), impl_->scope);
     result.backendKind = FileBackendKind::NativeDirectoryFileBackend;
 #else

@@ -70,13 +70,10 @@ const rhi::DescriptorBindingDesc* findBinding(
     return nullptr;
 }
 
-rhi::ValidationResult validateRegisteredDescriptorViewShape(
+rhi::ValidationResult validateRegisteredDescriptorViewLive(
     const VulkanRhiResourceRegistry::ResourceObservation& registered,
     rhi::DescriptorResourceKind kind,
-    rhi::DescriptorType type,
-    bool dimensionConstrained,
-    rhi::TextureViewDimension dimension,
-    bool depthTexture)
+    rhi::DescriptorType type)
 {
     const auto& resource = registered.resource;
     if (!resource)
@@ -89,9 +86,27 @@ rhi::ValidationResult validateRegisteredDescriptorViewShape(
     if (kind != rhi::DescriptorResourceKind::TextureView
         || !resource->backendVulkanTextureViewDescAvailable())
         return {false, "Vulkan RHI descriptor requires a texture view payload"};
-    const auto parent = rhi::validateDescriptorTextureParent(registered.textureViewParentLive);
-    if (!parent.success)
-        return parent;
+    return rhi::validateDescriptorTextureParent(registered.textureViewParentLive);
+}
+
+rhi::ValidationResult validateRegisteredDescriptorViewShape(
+    const VulkanRhiResourceRegistry::ResourceObservation& registered,
+    rhi::DescriptorResourceKind kind,
+    rhi::DescriptorType type,
+    bool dimensionConstrained,
+    rhi::TextureViewDimension dimension,
+    bool depthTexture)
+{
+    const auto live = validateRegisteredDescriptorViewLive(registered, kind, type);
+    if (!live.success)
+        return live;
+    if (type != rhi::DescriptorType::SampledTexture && type != rhi::DescriptorType::StorageTexture
+        && type != rhi::DescriptorType::InputAttachment)
+        return {true, {}};
+    const auto& resource = registered.resource;
+    if (kind != rhi::DescriptorResourceKind::TextureView
+        || !resource->backendVulkanTextureViewDescAvailable())
+        return {false, "Vulkan RHI descriptor requires a texture view payload"};
     const auto* originalView = resource->backendVulkanOriginalTextureViewDesc();
     if (!originalView)
         return {false, "Vulkan RHI descriptor requires original texture view metadata"};
@@ -126,8 +141,8 @@ rhi::ValidationResult validateRegisteredDescriptorView(
         registered, kind, type, dimensionConstrained, dimension, depthTexture);
 }
 
-const char* descriptorResourceStateDiagnostic(const VulkanRhiResourceRegistry& registry,
-    rhi::GpuResourceId resource,
+const char* descriptorResourceStateDiagnostic(
+    const VulkanRhiResourceRegistry::ResourceObservation& current,
     rhi::DescriptorType type,
     rhi::ResourceState textureState,
     const core::MutationJournal* journal) noexcept
@@ -136,7 +151,6 @@ const char* descriptorResourceStateDiagnostic(const VulkanRhiResourceRegistry& r
     // render-pass/subpass mapping, including attachment-local layout changes.
     if (type == rhi::DescriptorType::Sampler || type == rhi::DescriptorType::InputAttachment)
         return nullptr;
-    const auto current = registry.observeResource(resource);
     if (type == rhi::DescriptorType::UniformBuffer || type == rhi::DescriptorType::StorageBuffer
         || type == rhi::DescriptorType::ReadOnlyStorageBuffer) {
         const auto* buffer = current.buffer;
@@ -169,6 +183,16 @@ const char* descriptorResourceStateDiagnostic(const VulkanRhiResourceRegistry& r
             : "RHI-VULKAN-DESCRIPTOR-TEXTURE-STATE";
     }
     return "RHI-VULKAN-DESCRIPTOR-RESOURCE-STATE-TYPE";
+}
+
+const char* descriptorResourceStateDiagnostic(const VulkanRhiResourceRegistry& registry,
+    rhi::GpuResourceId resource,
+    rhi::DescriptorType type,
+    rhi::ResourceState textureState,
+    const core::MutationJournal* journal) noexcept
+{
+    return descriptorResourceStateDiagnostic(
+        registry.observeResource(resource), type, textureState, journal);
 }
 
 struct VulkanCompletedTexturePublication {
@@ -750,17 +774,14 @@ public:
     }
 
     std::shared_ptr<VulkanRhiNativeResourcePayload> imageCellPayload(
-        const rhi::BindlessSnapshot& snapshot) const
+        const rhi::BindlessLoweringPlan& plan) const
     {
-        if (snapshot.descriptorSet() != this
-            || !rhi::semantics::OriginalBindlessPreparationLowering::hasImageCellBindingPlan(
-                snapshot.plan())
+        if (!rhi::semantics::OriginalBindlessPreparationLowering::hasImageCellBindingPlan(plan)
             || !isCurrentAllocation() || !nativePayload_->hasNativeSet())
             return {};
         bool storage = false;
         const bool produced =
-            rhi::semantics::OriginalBindlessPreparationLowering::hasProducedImageReadPlan(
-                snapshot.plan());
+            rhi::semantics::OriginalBindlessPreparationLowering::hasProducedImageReadPlan(plan);
         for (const auto& binding : layout_.bindings)
             for (std::uint32_t i = 0u; i < binding.arrayCount; ++i) {
                 if (binding.stages != rhi::ShaderStage::Compute
@@ -771,10 +792,7 @@ public:
                     || binding.type == rhi::DescriptorType::StorageTexture) {
                     const auto& proof = nativePayload_->completedTextures[index];
                     if (rhi::semantics::OriginalBindlessPreparationLowering::imageProofDiagnostic(
-                            snapshot.plan(),
-                            binding,
-                            bool(proof.depthContent),
-                            bool(proof.cellIdentity)))
+                            plan, binding, bool(proof.depthContent), bool(proof.cellIdentity)))
                         return {};
                     if (produced
                         && !rhi::OriginalTextureCellDescriptorContract::isProducedImageRead(
@@ -1076,7 +1094,8 @@ public:
     rhi::ValidationResult validateResourcesForUse(rhi::DescriptorContentRequirement content,
         const core::MutationJournal* journal,
         const char*& stateDiagnostic,
-        bool inspectState = true) const
+        bool inspectState = true,
+        rhi::CommandValidationMode mode = rhi::CommandValidationMode::Full) const
     {
         if (!isCurrentAllocation())
             return {false, "RHI-DESCRIPTOR-ALLOCATION-STALE: descriptor set bind"};
@@ -1097,19 +1116,47 @@ public:
                 if (content == rhi::DescriptorContentRequirement::WrittenElements
                     && !written_[index])
                     continue;
-                const auto result = validateCurrentBindingElement(binding, index);
+                if (!written_[index])
+                    return {false, "Vulkan descriptor array element is not written"};
+                const auto& write = lastWrites_[index];
+                // One fresh registry observation per consumption. It is never
+                // cached: public destruction, seals and logical access stay live.
+                const auto current = resourceRegistry_
+                    ? resourceRegistry_->observeResource(write.resource)
+                    : VulkanRhiResourceRegistry::ResourceObservation{};
+                const auto& publication = nativePayload_->completedTextures[index];
+                rhi::ValidationResult result;
+                if (publication.source) {
+                    result = validateCompletedTexture(binding, write, publication, &current);
+                } else {
+                    if (current.resource
+                        && current.resource->backendVulkanOriginalContentExclusive())
+                        return {false, "RHI-TEXTURE-CONTENT-EXCLUSIVE-USE"};
+                    result = validateRegisteredDescriptorViewLive(
+                        current, write.resourceKind, binding.type);
+                    if (result.success) {
+                        const auto& prepared = nativePayload_->resources[index];
+                        if (current.resource.get() != prepared.get()
+                            || !core::SharedOwnerProjection::sameOwner(current.resource, prepared))
+                            return {false, "RHI-VULKAN-DESCRIPTOR-RESOURCE-IDENTITY"};
+                        // The successful write prepared shape for this exact
+                        // retained immutable payload and binding. Full audits it.
+                        if (mode == rhi::CommandValidationMode::Full)
+                            result = validateRegisteredDescriptorViewShape(current,
+                                write.resourceKind,
+                                binding.type,
+                                binding.textureViewDimensionConstrained,
+                                binding.textureViewDimension,
+                                binding.depthTexture);
+                    }
+                }
                 if (!result.success)
                     return result;
-                if (inspectState && written_[index] && !stateDiagnostic) {
-                    const auto& write = lastWrites_[index];
+                if (inspectState && !stateDiagnostic)
                     stateDiagnostic = resourceRegistry_
-                        ? descriptorResourceStateDiagnostic(*resourceRegistry_,
-                              write.resource,
-                              write.type,
-                              write.resourceState,
-                              journal)
+                        ? descriptorResourceStateDiagnostic(
+                              current, write.type, write.resourceState, journal)
                         : "RHI-VULKAN-DESCRIPTOR-RESOURCE-STATE-REGISTRY";
-                }
             }
         return {true, {}};
     }
@@ -1274,7 +1321,8 @@ private:
 
     rhi::ValidationResult validateCompletedTexture(const rhi::DescriptorBindingDesc& binding,
         const rhi::DescriptorBindingWrite& write,
-        const VulkanCompletedTexturePublication& publication) const
+        const VulkanCompletedTexturePublication& publication,
+        const VulkanRhiResourceRegistry::ResourceObservation* observed = nullptr) const
     {
         const bool cell = bool(publication.cellIdentity);
         if (!publication.source
@@ -1308,9 +1356,9 @@ private:
         const auto view = vulkanRhiNativePayload(*publication.source->originalObject());
         const auto parent =
             vulkanRhiNativePayload(*publication.source->originalParentLease()->originalObject());
-        const auto registered = resourceRegistry_
-            ? resourceRegistry_->observeResource(write.resource)
-            : VulkanRhiResourceRegistry::ResourceObservation{};
+        const auto registered = observed ? *observed
+            : resourceRegistry_          ? resourceRegistry_->observeResource(write.resource)
+                                         : VulkanRhiResourceRegistry::ResourceObservation{};
         if (!runtime || !runtime->valid() || runtime->syntheticRuntime()
             || (!cell && write.type != rhi::DescriptorType::SampledTexture)
             || binding.type != write.type
@@ -1857,7 +1905,14 @@ std::shared_ptr<VulkanRhiNativeResourcePayload> prepareVulkanOriginalImageCellDe
     const rhi::BindlessSnapshot& snapshot)
 {
     const auto* set = dynamic_cast<const VulkanRhiDescriptorSet*>(snapshot.descriptorSet());
-    return set ? set->imageCellPayload(snapshot) : nullptr;
+    return set ? set->imageCellPayload(snapshot.plan()) : nullptr;
+}
+
+std::shared_ptr<VulkanRhiNativeResourcePayload> vulkanRhiImageCellPayload(
+    const rhi::DescriptorSet& descriptor, const rhi::BindlessLoweringPlan& plan)
+{
+    const auto* set = dynamic_cast<const VulkanRhiDescriptorSet*>(&descriptor);
+    return set ? set->imageCellPayload(plan) : nullptr;
 }
 
 std::shared_ptr<VulkanRhiNativeResourcePayload> vulkanRhiNativePayload(
@@ -1913,19 +1968,35 @@ const char* validateVulkanOriginalDescriptorLossSource(const rhi::DescriptorSet&
                     : "RHI-VULKAN-DESCRIPTOR-LOSS-SET-SOURCE";
 }
 
-rhi::ValidationResult validateVulkanDescriptorConsumption(const rhi::DescriptorSet& object,
-    const core::MutationJournal* journal,
-    const char*& stateDiagnostic)
+rhi::ValidationResult validateVulkanDescriptorBinding(
+    const rhi::DescriptorSet& object, rhi::CommandValidationMode mode)
 {
     const auto* set = dynamic_cast<const VulkanRhiDescriptorSet*>(&object);
-    return set ? set->validateResourcesForUse(
-                     rhi::DescriptorContentRequirement::WrittenElements, journal, stateDiagnostic)
+    const char* unused = nullptr;
+    return set
+        ? set->validateResourcesForUse(
+              rhi::DescriptorContentRequirement::WrittenElements, nullptr, unused, false, mode)
+        : rhi::ValidationResult{false, "RHI-VULKAN-DESCRIPTOR-RESOURCE-STATE-IDENTITY"};
+}
+
+rhi::ValidationResult validateVulkanDescriptorConsumption(const rhi::DescriptorSet& object,
+    const core::MutationJournal* journal,
+    const char*& stateDiagnostic,
+    rhi::CommandValidationMode mode)
+{
+    const auto* set = dynamic_cast<const VulkanRhiDescriptorSet*>(&object);
+    return set ? set->validateResourcesForUse(rhi::DescriptorContentRequirement::WrittenElements,
+                     journal,
+                     stateDiagnostic,
+                     true,
+                     mode)
                : rhi::ValidationResult{false, "RHI-VULKAN-DESCRIPTOR-RESOURCE-STATE-IDENTITY"};
 }
 
 rhi::ValidationResult validateVulkanDescriptorConsumption(const rhi::DescriptorTable& object,
     const core::MutationJournal* journal,
-    const char*& stateDiagnostic)
+    const char*& stateDiagnostic,
+    rhi::CommandValidationMode)
 {
     const auto live = rhi::validateDescriptorResources(
         object, rhi::DescriptorContentRequirement::WrittenElements);

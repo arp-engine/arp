@@ -132,7 +132,10 @@ bool verifyBvh(arp::rhi::GpuDevice& device, Domain domain, bool mutate)
                        DescriptorResourceKind::Buffer})
             .success);
     const auto record = [&] {
-        auto encoder = device.createCommandEncoder({"BvhInputConsumer"}).takeValue();
+        CommandEncoderDesc recordingBvhInputConsumer{"BvhInputConsumer"};
+        recordingBvhInputConsumer.maxResourceOwners = 8u;
+        recordingBvhInputConsumer.maxDescriptorStorageBytes = 64u * 1024u;
+        auto encoder = device.createCommandEncoder(recordingBvhInputConsumer).takeValue();
         assert(encoder);
         for (auto* input : {&leafBuffer, &nodeBuffer})
             if (input->state() != ResourceState::ShaderRead)
@@ -245,6 +248,8 @@ int main()
     desc.memoryBudgetBytes = 64u * 1024u * 1024u;
     desc.uploadStagingPageSizeBytes = 128u * 1024u;
     desc.uploadStagingMaxPageCount = 8u;
+    // One awaited terrain upload; the pool also covers the declared DDGI frames.
+    desc.uploadStagingMetadata = {1u, 64u * 1024u};
     auto device = rhi_metal::createMetalRhiDevice(desc).takeValue();
     assert(device);
     bool controls = true, mutations = true;

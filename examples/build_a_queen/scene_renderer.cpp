@@ -843,23 +843,30 @@ renderer::RendererResult SceneRenderer::draw(rhi::GpuTexture& target,
         return status;
     };
 
-    auto transition =
-        encoder->transition(target, target.state(), rhi::ResourceState::ColorAttachment);
-    if (!transition.ok())
-        return {false,
-            arp::core::pmr::String(
-                transition.status().diagnosticIdView(), &arp::core::defaultCpuMemoryResource())};
-    transition = encoder->transition(*depth_, depth_->state(), rhi::ResourceState::DepthAttachment);
-    if (!transition.ok())
-        return {false,
-            arp::core::pmr::String(
-                transition.status().diagnosticIdView(), &arp::core::defaultCpuMemoryResource())};
-    transition = encoder->transition(
-        *shadowDepth_, shadowDepth_->state(), rhi::ResourceState::DepthAttachment);
-    if (!transition.ok())
-        return {false,
-            arp::core::pmr::String(
-                transition.status().diagnosticIdView(), &arp::core::defaultCpuMemoryResource())};
+    if (target.state() != rhi::ResourceState::ColorAttachment) {
+        const auto transition =
+            encoder->transition(target, target.state(), rhi::ResourceState::ColorAttachment);
+        if (!transition.ok())
+            return {false,
+                arp::core::pmr::String(transition.status().diagnosticIdView(),
+                    &arp::core::defaultCpuMemoryResource())};
+    }
+    if (depth_->state() != rhi::ResourceState::DepthAttachment) {
+        const auto transition =
+            encoder->transition(*depth_, depth_->state(), rhi::ResourceState::DepthAttachment);
+        if (!transition.ok())
+            return {false,
+                arp::core::pmr::String(transition.status().diagnosticIdView(),
+                    &arp::core::defaultCpuMemoryResource())};
+    }
+    if (shadowDepth_->state() != rhi::ResourceState::DepthAttachment) {
+        const auto transition = encoder->transition(
+            *shadowDepth_, shadowDepth_->state(), rhi::ResourceState::DepthAttachment);
+        if (!transition.ok())
+            return {false,
+                arp::core::pmr::String(transition.status().diagnosticIdView(),
+                    &arp::core::defaultCpuMemoryResource())};
+    }
 
     rhi::RenderPassDesc shadowPassDesc;
     shadowPassDesc.label = "BuildAQueenShadowDepth";
@@ -928,7 +935,7 @@ renderer::RendererResult SceneRenderer::draw(rhi::GpuTexture& target,
         return {false,
             arp::core::pmr::String(
                 shadowEnded.status().diagnosticIdView(), &arp::core::defaultCpuMemoryResource())};
-    transition = encoder->transition(
+    auto transition = encoder->transition(
         *shadowDepth_, rhi::ResourceState::DepthAttachment, rhi::ResourceState::ShaderRead);
     if (!transition.ok())
         return {false,

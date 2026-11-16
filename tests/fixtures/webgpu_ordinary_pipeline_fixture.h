@@ -132,6 +132,108 @@ public:
     }
 
 private:
+    // Missing-native candidate is rejection-only; it cannot simulate a successful
+    // backend pipeline. A failed bind must not publish its different layout.
+    class MissingNativeComputePipeline final : public arp::rhi::ComputePipeline {
+    public:
+        explicit MissingNativeComputePipeline(const arp::rhi::PipelineLayout* layout)
+            : layout_(layout)
+        {}
+
+        const arp::rhi::PipelineLayout* layout() const override { return layout_; }
+
+        const arp::rhi::PipelineValidationReport& validationReport() const override
+        {
+            return report_;
+        }
+
+        const arp::rhi::ShaderReflectionDesc& shaderReflection() const override
+        {
+            return reflection_;
+        }
+
+        arp::rhi::ShaderSourceLanguage shaderSourceLanguage() const override
+        {
+            return arp::rhi::ShaderSourceLanguage::Slang;
+        }
+
+        bool backendFallbacksHiddenFromUpperLayer() const override { return true; }
+
+        bool nativeHandleExposedToUpperLayer() const override { return false; }
+
+    private:
+        const arp::rhi::PipelineLayout* layout_;
+        arp::rhi::PipelineValidationReport report_;
+        arp::rhi::ShaderReflectionDesc reflection_;
+    };
+
+    // Foreign implementations are rejection-only. They match authored static
+    // metadata but can never issue a WebGPU native descriptor payload.
+    class MissingNativeSet final : public rhi::DescriptorSet {
+    public:
+        explicit MissingNativeSet(rhi::DescriptorLayoutDesc layout) : layout_(std::move(layout)) {}
+
+        const rhi::DescriptorSetAllocation& allocation() const override { return allocation_; }
+
+        const rhi::DescriptorLayoutDesc& layout() const override { return layout_; }
+
+        bool isCurrentAllocation() const override { return true; }
+
+        bool hasWrittenBinding(std::uint32_t) const override { return true; }
+
+        rhi::ValidationResult validateBinding(std::uint32_t) const override { return {true, {}}; }
+
+        rhi::ValidationResult validateBindingElement(std::uint32_t, std::uint32_t) const override
+        {
+            return {true, {}};
+        }
+
+        rhi::DescriptorSetStats stats() const override { return {}; }
+
+    private:
+        rhi::ValidationResult writeImpl(const rhi::DescriptorBindingWrite&) override
+        {
+            return {false, "FIXTURE-REJECTION-ONLY"};
+        }
+
+        rhi::DescriptorSetAllocation allocation_{true};
+        rhi::DescriptorLayoutDesc layout_;
+    };
+
+    class MissingNativeTable final : public rhi::DescriptorTable {
+    public:
+        MissingNativeTable()
+        {
+            desc_.label = "Missing";
+            desc_.stages = rhi::ShaderStage::Compute | rhi::ShaderStage::Fragment;
+            desc_.capacity = 1u;
+        }
+
+        const rhi::DescriptorTableAllocation& allocation() const override { return allocation_; }
+
+        const rhi::DescriptorTableDesc& desc() const override { return desc_; }
+
+        bool isCurrentAllocation() const override { return true; }
+
+        bool hasWrittenDescriptor(std::uint32_t) const override { return true; }
+
+        rhi::ValidationResult validateDescriptor(std::uint32_t) const override
+        {
+            return {true, {}};
+        }
+
+        rhi::DescriptorTableStats stats() const override { return {}; }
+
+    private:
+        rhi::ValidationResult writeImpl(const rhi::DescriptorTableWrite&) override
+        {
+            return {false, "FIXTURE-REJECTION-ONLY"};
+        }
+
+        rhi::DescriptorTableAllocation allocation_{true};
+        rhi::DescriptorTableDesc desc_;
+    };
+
     static void verifyCompute()
     {
         using namespace rhi_webgpu;
@@ -148,6 +250,165 @@ private:
         compute.shaderPackage = &computePackage;
         compute.computeShader.entryPoint = "computeMain";
         compute.computeShader.stage = ShaderStage::Compute;
+        const auto take = [](auto result, const char* operation) {
+            if (!result) {
+                const auto id = result.status().diagnosticIdView();
+                std::fprintf(stderr,
+                    "primary binding %s: %.*s\n",
+                    operation,
+                    static_cast<int>(id.size()),
+                    id.data());
+            }
+            assert(result);
+            return std::move(result).takeValue();
+        };
+        // Real public owning batch: no raw-recording authorization bypass.
+        auto device = take(createWebGpuRhiDevice(WebGpuOriginalDeviceFixture::describe(
+                               "primary binding commit", 1024u * 1024u, 4096u, 4096u)),
+            "device");
+        assert(device);
+        auto ownedLayout = take(device->createPipelineLayout(computeFacts.layout), "ownedLayout");
+        auto ownedState = compute;
+        ownedState.layout = ownedLayout.get();
+        auto ownedPipeline = take(device->createComputePipeline(ownedState), "ownedPipeline");
+        auto buffer = take(device->createBuffer({"primary binding",
+                               64u,
+                               ResourceUsage::StorageBuffer,
+                               MemoryUsage::CpuToGpu,
+                               ResourceState::ShaderWrite}),
+            "buffer");
+        auto arena = take(device->createDescriptorArena({"primary binding", 2u, 2u}), "arena");
+        auto set = take(arena->allocateDescriptorSet(
+                            {"primary binding", computeFacts.layout.descriptorLayouts[0]}),
+            "set");
+        assert(ownedPipeline && buffer && set);
+        assert(
+            set->write({3u,
+                           DescriptorType::StorageBuffer,
+                           buffer->id(),
+                           DescriptorResourceKind::Buffer})
+                .success);
+        auto wrongLayout = computeFacts.layout.descriptorLayouts[0];
+        wrongLayout.name = "Wrong";
+        auto wrong = take(arena->allocateDescriptorSet({"wrong binding", wrongLayout}), "wrong");
+        assert(wrong
+            && wrong
+                ->write({3u,
+                    DescriptorType::StorageBuffer,
+                    buffer->id(),
+                    DescriptorResourceKind::Buffer})
+                .success);
+        CommandEncoderDesc commandDesc{"primary binding commit"};
+        commandDesc.ownedBatch = OwnedGraphicsCommandBatchBudget{
+            1u, 80u, 1024u * 1024u, 160u, 160u * buffer->desc().sizeBytes};
+        auto encoder = take(device->createCommandEncoder(commandDesc), "encoder");
+        auto pass = encoder->beginComputePass({"primary binding commit"});
+        assert(pass);
+        const std::uint32_t zero = 0u;
+        assert(!pass.value()->bindDescriptorSet(0u, *set, &zero, 1u));
+        assert(pass.value()->setPipeline(*ownedPipeline));
+        const auto count = encoder->recordedCommandCount();
+        assert(!pass.value()->bindDescriptorSet(1u, *set, &zero, 1u));
+        assert(!pass.value()->bindDescriptorSet(0u, *wrong, &zero, 1u));
+        auto emptyLayout = take(device->createPipelineLayout({}), "emptyLayout");
+        MissingNativeComputePipeline missing(emptyLayout.get());
+        const auto rejectedPipeline = pass.value()->setPipeline(missing);
+        assert(!rejectedPipeline
+            && rejectedPipeline.status().diagnosticIdView()
+                == "RHI-WEBGPU-COMPUTE-PIPELINE-NATIVE-PAYLOAD");
+        assert(encoder->recordedCommandCount() == count);
+        MissingNativeSet missingSet(computeFacts.layout.descriptorLayouts[0]);
+        MissingNativeTable missingTable;
+        const auto rejectedSet = pass.value()->bindDescriptorSet(0u, missingSet, &zero, 1u);
+        const auto rejectedTable = pass.value()->bindDescriptorTable(1u, missingTable);
+        assert(!rejectedSet
+            && rejectedSet.status().diagnosticIdView()
+                == "RHI-WEBGPU-DESCRIPTOR-SET-NATIVE-PAYLOAD-MISSING");
+        assert(!rejectedTable
+            && rejectedTable.status().diagnosticIdView()
+                == "RHI-WEBGPU-DESCRIPTOR-TABLE-NATIVE-PAYLOAD-MISSING");
+        assert(encoder->recordedCommandCount() == count);
+        for (unsigned repeat = 0u; repeat < 64u; ++repeat)
+            assert(pass.value()->bindDescriptorSet(0u, *set, &zero, 1u));
+        assert(pass.value()->setPipeline(*ownedPipeline));
+        assert(pass.value()->bindDescriptorSet(0u, *set, &zero, 1u));
+        assert(pass.value()->end());
+        const auto nativeBefore = inspectWebGpuRhiNativeCommandStats(*device);
+        auto commands = encoder->finish(); // replays the authentic captured records
+        if (!commands)
+            std::fprintf(stderr,
+                "primary binding commit finish: %.*s\n",
+                static_cast<int>(commands.status().diagnosticIdView().size()),
+                commands.status().diagnosticIdView().data());
+        assert(commands);
+        const auto nativeAfter = inspectWebGpuRhiNativeCommandStats(*device);
+        assert(nativeAfter.nativeCompactBindGroupCreateCount
+            == nativeBefore.nativeCompactBindGroupCreateCount + 2u);
+        assert(nativeAfter.nativeCompactBindGroupReuseCount
+            == nativeBefore.nativeCompactBindGroupReuseCount + 63u);
+        assert(nativeAfter.nativeDescriptorBindRecordCount
+            == nativeBefore.nativeDescriptorBindRecordCount + 65u);
+        std::puts(
+            "WEBGPU_PRIMARY_BINDING_COMMIT_OK failed-pipeline retained-layout 63-reuses pipeline-invalidation");
+        // Finish holds the native scope transaction until submit or discard.
+        // This fixture records no dispatch; discard before preparing another batch.
+        std::move(commands).takeValue().reset();
+        // OwnedBatch captures bindings first; native dynamic-range rejection
+        // occurs during finish replay, both before and after group reuse.
+        for (const unsigned validBinds : {0u, 64u}) {
+            auto invalidEncoder = take(device->createCommandEncoder(commandDesc), "offset encoder");
+            auto invalidPass = invalidEncoder->beginComputePass({"invalid dynamic range"});
+            assert(invalidPass && invalidPass.value()->setPipeline(*ownedPipeline));
+            for (unsigned repeat = 0u; repeat < validBinds; ++repeat)
+                assert(invalidPass.value()->bindDescriptorSet(0u, *set, &zero, 1u));
+            const std::uint32_t nonzeroOffset = 1u;
+            assert(invalidPass.value()->bindDescriptorSet(0u, *set, &nonzeroOffset, 1u));
+            assert(invalidPass.value()->end());
+            const auto invalidCommands = invalidEncoder->finish();
+            assert(!invalidCommands
+                && invalidCommands.status().diagnosticIdView().find(
+                       "RHI-DESCRIPTOR-WHOLE-BUFFER-DYNAMIC-RANGE-UNPROVEN")
+                    != std::string_view::npos);
+        }
+        // Real render pipeline/pass. No table layout capability is requested:
+        // foreign payload rejection happens before unsupported layout execution.
+        SingleStorageContractFixture graphicsFacts(
+            ShaderStage::Fragment, DescriptorType::ReadOnlyStorageBuffer);
+        auto graphicsPackage =
+            generatedOrdinaryPackage("ordinary_graphics_storage_read", graphicsFacts.reflection);
+        auto graphicsLayout =
+            take(device->createPipelineLayout(graphicsFacts.layout), "rejection layout");
+        auto graphicsDesc = graphicsState();
+        graphicsDesc.layout = graphicsLayout.get();
+        graphicsDesc.shaderPackage = &graphicsPackage;
+        graphicsDesc.vertexShader = graphicsPackage.entrypoints[0];
+        graphicsDesc.fragmentShader = graphicsPackage.entrypoints[1];
+        auto graphics = take(device->createRenderPipeline(graphicsDesc), "rejection pipeline");
+        auto color = take(device->createTexture({"rejection",
+                              {2u, 2u, 1u},
+                              TextureFormat::Rgba8Unorm,
+                              TextureUsage::RenderAttachment,
+                              MemoryUsage::GpuOnly,
+                              ResourceState::ColorAttachment}),
+            "rejection color");
+        auto renderEncoder = take(device->createCommandEncoder(commandDesc), "rejection encoder");
+        RenderPassDesc renderDesc;
+        renderDesc.colorAttachments.push_back(
+            {"rejection", color->id(), TextureFormat::Rgba8Unorm, LoadOp::Clear, StoreOp::Store});
+        auto render = renderEncoder->beginRenderPass(renderDesc);
+        assert(render && render.value()->setPipeline(*graphics));
+        const auto renderCount = renderEncoder->recordedCommandCount();
+        const auto rejectedRenderTable = render.value()->bindDescriptorTable(1u, missingTable);
+        assert(!rejectedRenderTable
+            && rejectedRenderTable.status().diagnosticIdView()
+                == "RHI-WEBGPU-DESCRIPTOR-TABLE-NATIVE-PAYLOAD-MISSING"
+            && renderEncoder->recordedCommandCount() == renderCount);
+        assert(render.value()->end());
+        auto renderCommands = take(renderEncoder->finish(), "rejection render finish");
+        assert(renderCommands);
+        renderCommands.reset();
+        std::puts(
+            "WEBGPU_MISSING_DESCRIPTOR_PAYLOAD_OK compute-set compute-table render-table stable-rejection");
         auto genericCompute = [&] {
             return createWebGpuNativeComputePipelinePayload(compute);
         };

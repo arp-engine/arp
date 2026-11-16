@@ -100,7 +100,10 @@ bool verify(arp::rhi::GpuDevice& device)
                {2u, DescriptorType::StorageBuffer, output->id(), DescriptorResourceKind::Buffer})
             .success);
     const auto record = [&] {
-        auto encoder = device.createCommandEncoder({"SharedUniformConsumer"}).takeValue();
+        CommandEncoderDesc recordingSharedUniformConsumer{"SharedUniformConsumer"};
+        recordingSharedUniformConsumer.maxResourceOwners = 8u;
+        recordingSharedUniformConsumer.maxDescriptorStorageBytes = 64u * 1024u;
+        auto encoder = device.createCommandEncoder(recordingSharedUniformConsumer).takeValue();
         assert(encoder
             && encoder->transition(*output, output->state(), ResourceState::ShaderWrite).ok());
         auto pass = encoder->beginComputePass({"SharedUniformConsumer"});
@@ -257,6 +260,8 @@ int main()
     desc.memoryBudgetBytes = 64u * 1024u * 1024u;
     desc.uploadStagingPageSizeBytes = 128u * 1024u;
     desc.uploadStagingMaxPageCount = 8u;
+    // One awaited terrain upload; the pool also covers the declared DDGI frames.
+    desc.uploadStagingMetadata = {1u, 64u * 1024u};
     auto device = rhi_metal::createMetalRhiDevice(desc).takeValue();
     assert(device);
     const bool correct = verify(*device);

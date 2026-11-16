@@ -2,6 +2,7 @@
 #include "../fixtures/cpu_quota_factory_fixture.h"
 #include "../fixtures/metal_closed_consumer_fixture.h"
 #include "../fixtures/metal_closed_consumer_images_fixture.h"
+#include "../fixtures/metal_gpu_budget_pressure_fixture.h"
 #include "../fixtures/metal_indirect_execution_fixture.h"
 #include "../fixtures/metal_native_identity_fixture.h"
 #include "../fixtures/zero_base_indirect_source_fixture.h"
@@ -253,13 +254,7 @@ std::shared_ptr<const MetalRhiZeroBaseIndirectColdBindings> coldBindingsPrerequi
     const auto gpu = f.device->memoryStats().allocatedBytes,
                capacity = f.device->memoryStats().budgetCapacityBytes;
     for (const auto remaining : {Contract::minimumOwnedBytes, Contract::minimumOwnedBytes - 1u}) {
-        auto pressure = f.device
-                            ->createBuffer({"ColdBindingsGpuBudget",
-                                capacity - gpu - remaining,
-                                ResourceUsage::StorageBuffer,
-                                MemoryUsage::CpuToGpu,
-                                ResourceState::ShaderRead})
-                            .takeValue();
+        arp::test::MetalGpuBudgetPressureFixture pressure(*f.device, capacity - gpu - remaining);
         assert(pressure);
         auto candidate = prepare();
         if (remaining == Contract::minimumOwnedBytes)
@@ -542,13 +537,7 @@ void packetPrerequisite(test::OrdinaryGraphicsFixture& f,
                capacity = f.device->memoryStats().budgetCapacityBytes;
     for (const auto remaining :
         {Packet::Contract::minimumBytes, Packet::Contract::minimumBytes - 1u}) {
-        auto pressure = f.device
-                            ->createBuffer({"ColdPacketGpuBudget",
-                                capacity - gpu - remaining,
-                                ResourceUsage::StorageBuffer,
-                                MemoryUsage::CpuToGpu,
-                                ResourceState::ShaderRead})
-                            .takeValue();
+        arp::test::MetalGpuBudgetPressureFixture pressure(*f.device, capacity - gpu - remaining);
         assert(pressure);
         auto candidate = prepare();
         if (remaining == Packet::Contract::minimumBytes)
@@ -1001,13 +990,7 @@ void consumerGeometryPrerequisite(test::OrdinaryGraphicsFixture& f,
     const auto gpu = f.device->memoryStats().allocatedBytes,
                capacity = f.device->memoryStats().budgetCapacityBytes;
     for (const auto available : {bytes.size(), bytes.size() - 1u}) {
-        auto pressure = f.device
-                            ->createBuffer({"GeometryGpuBudget",
-                                capacity - gpu - available,
-                                ResourceUsage::StorageBuffer,
-                                MemoryUsage::CpuToGpu,
-                                ResourceState::ShaderRead})
-                            .takeValue();
+        arp::test::MetalGpuBudgetPressureFixture pressure(*f.device, capacity - gpu - available);
         assert(pressure);
         auto candidate = prepare();
         if (available == bytes.size())
@@ -1187,13 +1170,7 @@ void canonicalRecordingPrerequisite(test::OrdinaryGraphicsFixture& f,
     const auto gpu = f.device->memoryStats().allocatedBytes,
                capacity = f.device->memoryStats().budgetCapacityBytes;
     for (const auto remaining : {Prep::minimumNewBytes, Prep::minimumNewBytes - 1u}) {
-        auto pressure = f.device
-                            ->createBuffer({"CanonicalPrepGpuBudget",
-                                capacity - gpu - remaining,
-                                ResourceUsage::StorageBuffer,
-                                MemoryUsage::CpuToGpu,
-                                ResourceState::ShaderRead})
-                            .takeValue();
+        arp::test::MetalGpuBudgetPressureFixture pressure(*f.device, capacity - gpu - remaining);
         assert(pressure);
         auto candidate = prepare();
         if (remaining == Prep::minimumNewBytes)
@@ -1904,13 +1881,7 @@ void consumerColdPrerequisite(test::OrdinaryGraphicsFixture& f,
                capacity = f.device->memoryStats().budgetCapacityBytes;
     for (const auto remaining :
         {Cold::Contract::minimumOwnedBytes, Cold::Contract::minimumOwnedBytes - 1u}) {
-        auto pressure = f.device
-                            ->createBuffer({"ConsumerColdGpuBudget",
-                                capacity - gpu - remaining,
-                                ResourceUsage::StorageBuffer,
-                                MemoryUsage::CpuToGpu,
-                                ResourceState::ShaderRead})
-                            .takeValue();
+        arp::test::MetalGpuBudgetPressureFixture pressure(*f.device, capacity - gpu - remaining);
         assert(pressure);
         auto candidate = prepare();
         if (remaining == Cold::Contract::minimumOwnedBytes)
@@ -2116,15 +2087,19 @@ std::shared_ptr<core::CpuMemoryQuota> run(char** argv,
     assert(root && !root->validate());
     const auto gpu = f.device->memoryStats().allocatedBytes,
                capacity = f.device->memoryStats().budgetCapacityBytes;
-    const auto required = values.source.size() + sizeof(ZeroBaseIndirectProducerParams);
+    const char* allocationDiagnostic = nullptr;
+    const auto sourceCharge = observeMetalRhiNativeBufferAllocation(
+        root->sourceBuffer()->resource, values.source.size(), allocationDiagnostic);
+    assert(sourceCharge && !allocationDiagnostic);
+    const auto parameterCharge =
+        observeMetalRhiNativeBufferAllocation(root->parameterBuffer()->resource,
+            sizeof(ZeroBaseIndirectProducerParams),
+            allocationDiagnostic);
+    assert(parameterCharge && !allocationDiagnostic);
+    const auto required = sourceCharge + parameterCharge;
+    // Native pressure respects the actual allocation quantum, not logical byte lengths.
     for (const auto remaining : {required, required - 1u}) {
-        auto pressure = f.device
-                            ->createBuffer({"ExactSourceGpuBudget",
-                                capacity - gpu - remaining,
-                                ResourceUsage::StorageBuffer,
-                                MemoryUsage::CpuToGpu,
-                                ResourceState::ShaderRead})
-                            .takeValue();
+        arp::test::MetalGpuBudgetPressureFixture pressure(*f.device, capacity - gpu - remaining);
         assert(pressure);
         auto candidate = prepare();
         if (remaining == required)

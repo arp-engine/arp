@@ -169,6 +169,8 @@ int main()
 
     const TextureSubresourceRange range{0u, 1u, 0u, 1u, TextureAspect::Color};
     CommandEncoderDesc encoderDesc{"TwoStreamInstancing"};
+    // Target, pipeline, vertex/instance/index buffers and readback.
+    encoderDesc.maxResourceOwners = 6u;
     encoderDesc.maxVertexBufferSlots = 2u;
     encoderDesc.maxIndexContentObservations = 1u;
     encoderDesc.maxIndexContentMetadataBytes =
@@ -213,9 +215,9 @@ int main()
         pass.value()->bindVertexBuffer(1u, *instanceBuffer).status().requireSuccess();
         pass.value()->bindIndexBuffer(*indexBuffer, IndexFormat::Uint32).status().requireSuccess();
         const auto beforeInvalidDraw = encoder->recordedCommandCount();
-        assert(pass.value()->draw(4u, 1u).status().diagnosticIdView()
+        assert(pass.value()->draw(4u, 1u, 0u, 0u).status().diagnosticIdView()
             == "RHI-VERTEX-INPUT-FETCH-RANGE");
-        assert(pass.value()->draw(3u, 1u, 1u).status().diagnosticIdView()
+        assert(pass.value()->draw(3u, 1u, 1u, 0u).status().diagnosticIdView()
             == "RHI-VERTEX-INPUT-FETCH-RANGE");
         assert(pass.value()->drawIndexed(3u, 2u, 0u, 0, 1u).status().diagnosticIdView()
             == "RHI-VERTEX-INPUT-FETCH-RANGE");

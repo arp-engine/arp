@@ -76,6 +76,25 @@ ARP_API bool sampleClip(
 // existing interpretation; unknown modes and invalid explicit glTF data fail.
 ARP_API const char* validateClipSampling(const AnimationClip& clip) noexcept;
 
+// Cold sampling plan for a retained, immutable clip version. The publisher must
+// not retain mutable aliases. Channel ordering and glTF content are validated
+// once; sampling still checks dynamic time and output capacity before writes.
+// Sorted legacy keys retain first-key boundary semantics, including duplicates;
+// unordered/nonfinite legacy keys keep their existing linear interpretation.
+class ARP_API PreparedClipSampler final {
+public:
+    explicit PreparedClipSampler(arp::core::SharedPtr<const AnimationClip> clip);
+    bool sample(float timeSeconds, std::pmr::vector<JointTransform>& outPose) const;
+
+    const AnimationClip& clip() const { return *clip_; }
+
+private:
+    arp::core::SharedPtr<const AnimationClip> clip_;
+    arp::core::pmr::Vector<std::uint8_t> sorted_{&arp::core::defaultCpuMemoryResource()};
+    std::uint64_t requiredJoints_ = 0;
+    bool finiteTimeRequired_ = false;
+};
+
 ARP_API void collectEvents(const AnimationClip& clip,
     float previousTimeSeconds,
     float currentTimeSeconds,

@@ -1,3 +1,4 @@
+#include "metal_gpu_budget_pressure_fixture.h"
 #pragma once
 #include "cpu_quota_factory_fixture.h"
 #include "metal_native_identity_fixture.h"
@@ -110,13 +111,8 @@ public:
         const auto gpu = f_.device->memoryStats().allocatedBytes,
                    capacity = f_.device->memoryStats().budgetCapacityBytes;
         for (const auto available : {Root::minimumNewBytes, Root::minimumNewBytes - 1u}) {
-            auto pressure = f_.device
-                                ->createBuffer({"ClosedAdmissionGpuBudget",
-                                    capacity - gpu - available,
-                                    ResourceUsage::StorageBuffer,
-                                    MemoryUsage::CpuToGpu,
-                                    ResourceState::ShaderRead})
-                                .takeValue();
+            arp::test::MetalGpuBudgetPressureFixture pressure(
+                *f_.device, capacity - gpu - available);
             assert(pressure);
             auto candidate = prepare();
             if (available == Root::minimumNewBytes)

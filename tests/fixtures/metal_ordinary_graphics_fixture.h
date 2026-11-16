@@ -150,7 +150,12 @@ public:
 
     MetalRhiOrdinaryBindingBudget budget() const
     {
-        return {1u, true, cpuBytes, arrays ? arrayArgumentBuffers : 0u, arrays ? 65536u : 0u};
+        return {1u,
+            true,
+            cpuBytes,
+            arrays ? arrayArgumentBuffers : 0u,
+            arrays ? 65536u : 0u,
+            validationMode};
     }
 
     auto prepare(const std::uint32_t* offsets = nullptr, std::uint32_t count = 0u)
@@ -183,6 +188,7 @@ public:
     }
 
     static constexpr std::uint64_t cpuBytes = 1024u * 1024u;
+    CommandValidationMode validationMode = CommandValidationMode::Runtime;
     bool arrays;
     std::uint32_t arrayArgumentBuffers;
     core::pmr::String diagnostic{&core::defaultCpuMemoryResource()};
@@ -289,8 +295,14 @@ public:
                               ResourceState::CopyDst})
                           .takeValue();
         assert(output);
-        auto copyCommand = createMetalRhiNativeCommandPayload(
-            "OrdinaryGraphicsReadback", graphics.registry, &graphics.diagnostic);
+        auto copyCommand = createMetalRhiNativeCommandPayload("OrdinaryGraphicsReadback",
+            graphics.registry,
+            &graphics.diagnostic,
+            0u,
+            0u,
+            0u,
+            {},
+            2u);
         assert(copyCommand);
         TextureToBufferCopyDesc copy;
         copy.sourceTexture = target->id();

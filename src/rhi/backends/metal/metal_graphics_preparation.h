@@ -163,7 +163,9 @@ public:
 
     const auto& registry() const noexcept { return observation_.registry(); }
 
-    rhi::ValidationResult validateObservation() const;
+    rhi::ValidationResult validateObservation(
+        rhi::CommandValidationMode mode = rhi::CommandValidationMode::Full) const;
+    rhi::ValidationResult validateExecutionDomain(bool writable) const;
 
     std::size_t childOwnerCount() const noexcept { return owners_.size(); }
 
@@ -173,6 +175,8 @@ public:
     }
 
 private:
+    rhi::ValidationResult inspectExecutionDomain(bool writable) const;
+
     template <class Visitor> void projectOwners(Visitor&& visitor) const
     {
         const auto add = [&](std::shared_ptr<const void> owner) {
@@ -199,6 +203,9 @@ private:
     MetalRhiOrdinaryBindingBudget budget_;
     std::shared_ptr<core::CpuMemoryQuota> quota_;
     core::SharedOwnerProjection owners_;
+    std::shared_ptr<void> nativeDevice_, pipelineState_;
+    // Computed before publication; the prepared payload and provider are immutable.
+    rhi::ValidationResult readDomain_, writeDomain_;
 };
 
 // endregion Metal ordinary graphics binding
@@ -412,7 +419,8 @@ public:
         const MetalRhiOrdinaryBindingBudget&,
         std::shared_ptr<core::CpuMemoryQuota>,
         core::pmr::String&);
-    rhi::ValidationResult validateObservation() const;
+    rhi::ValidationResult validateObservation(
+        rhi::CommandValidationMode mode = rhi::CommandValidationMode::Full) const;
     rhi::ValidationResult validateProvider(const MetalRhiOrdinaryGraphicsProvider&) const;
 
     const auto& provider() const noexcept { return provider_; }

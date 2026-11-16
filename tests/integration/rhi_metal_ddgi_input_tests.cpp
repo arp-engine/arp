@@ -135,7 +135,10 @@ void verifyPendingInput(arp::rhi::GpuDevice& device, bool updateHistory)
                        DescriptorResourceKind::TextureView})
             .success);
     const auto record = [&] {
-        auto encoder = device.createCommandEncoder({"SamplingConsumer"}).takeValue();
+        CommandEncoderDesc recordingSamplingConsumer{"SamplingConsumer"};
+        recordingSamplingConsumer.maxResourceOwners = 16u;
+        recordingSamplingConsumer.maxDescriptorStorageBytes = 64u * 1024u;
+        auto encoder = device.createCommandEncoder(recordingSamplingConsumer).takeValue();
         assert(encoder->transition(*output, output->state(), ResourceState::ShaderWrite).ok());
         const TextureSubresourceRange cacheRange{0u, 1u, 0u, 1u, TextureAspect::Color};
         assert(encoder->transition(*cache, cacheRange, cache->state(), ResourceState::ShaderWrite)
@@ -259,6 +262,8 @@ int main()
     desc.memoryBudgetBytes = 64u * 1024u * 1024u;
     desc.uploadStagingPageSizeBytes = 128u * 1024u;
     desc.uploadStagingMaxPageCount = 8u;
+    // One awaited terrain upload; the pool also covers the declared DDGI frames.
+    desc.uploadStagingMetadata = {1u, 64u * 1024u};
     auto device = rhi_metal::createMetalRhiDevice(desc).takeValue();
     assert(device);
     verifyPendingInput(*device, true);

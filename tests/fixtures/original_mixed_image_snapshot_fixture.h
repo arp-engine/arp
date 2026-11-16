@@ -75,6 +75,10 @@ public:
         EntryCheck entryCheck)
     {
         using namespace rhi;
+        // Binding clones have their own metadata domain; snapshot resource quotas
+        // retain their exact allocation-pressure tests.
+        auto bindingQuota = core::makeShared<core::CpuMemoryQuota>(4u * 1024u * 1024u);
+        core::CpuMemoryQuotaScope bindingScope(bindingQuota);
         auto authorization = extension.authorize(package, *snapshot, diagnostic);
         if (!authorization)
             std::fprintf(stderr, "mixed preparation10 authorization: %s\n", diagnostic.c_str());

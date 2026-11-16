@@ -54,9 +54,14 @@ public:
         std::array<core::CpuMemoryQuotaLease, Domains> pressure;
         for (std::size_t i = 0u; i < Domains; ++i) {
             assert(quotas[i]);
-            pressure[i] = core::CpuMemoryQuotaLease(
-                quotas[i], quotas[i]->limitBytes() - quotas[i]->liveBytes());
-            assert(pressure[i].charged());
+            const auto available = quotas[i]->limitBytes() - quotas[i]->liveBytes();
+            // A domain can already be full, including an aliased quota listed
+            // twice. A zero-byte lease would charge one byte, not zero.
+            if (available) {
+                pressure[i] = core::CpuMemoryQuotaLease(quotas[i], available);
+                assert(pressure[i].charged());
+            }
+            assert(quotas[i]->liveBytes() == quotas[i]->limitBytes());
         }
         const auto allocations = core::defaultCpuAllocator().stats().allocationCount;
         auto* previous = std::pmr::set_default_resource(std::pmr::null_memory_resource());

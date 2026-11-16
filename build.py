@@ -564,7 +564,7 @@ def _auto_discover_modules() -> Dict[str, ModuleDef]:
             "arp_renderer", "library",
             srcs=rr_srcs,
             deps=["arp_render_graph", "arp_renderer_rhi_contracts",
-                  "arp_terrain", "arp_vegetation", "arp_shader",
+                  "arp_vegetation", "arp_shader",
                   "arp_ui_render_resources", "arp_assets", "arp_resource",
                   "arp_render_world_contracts"],
         )

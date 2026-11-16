@@ -10,7 +10,7 @@ using namespace arp::core;
 using namespace arp::core::io;
 using namespace unified_io_fixture;
 
-#if defined(_WIN32)
+#if defined(ARP_TEST_NATIVE_DIRECTORY)
 template <class Predicate> void pump(runtime::AsyncRuntime& runtime, Predicate done)
 {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
@@ -116,23 +116,28 @@ void cycle(const Workspace& workspace)
 
 int main()
 {
-#if defined(_WIN32)
+#if defined(ARP_TEST_NATIVE_DIRECTORY)
     Workspace workspace;
     // Fixed warmup includes Windows process wait-object first-use caches.
     for (unsigned i = 0; i < 20; ++i)
         cycle(workspace);
     const auto before = defaultCpuAllocator().stats();
+#if defined(_WIN32)
     DWORD beforeHandles = 0;
     assert(GetProcessHandleCount(GetCurrentProcess(), &beforeHandles));
+#endif
     for (unsigned i = 0; i < 20; ++i)
         cycle(workspace);
     const auto after = defaultCpuAllocator().stats();
+#if defined(_WIN32)
     DWORD afterHandles = 0;
     assert(GetProcessHandleCount(GetCurrentProcess(), &afterHandles));
     std::fprintf(stderr, "native handle baseline=%lu after=%lu\n", beforeHandles, afterHandles);
+#endif
     assert(before.liveBytes == after.liveBytes);
     assert(before.allocationCount - before.deallocationCount
         == after.allocationCount - after.deallocationCount);
+#if defined(_WIN32)
     // Process-wide BCrypt wait caches are outside the IO handle owner. Their
     // creation stack is recorded in i1-native/handle-trace.log; report the raw
     // process observation without treating it as an IO ownership counter.
@@ -140,6 +145,11 @@ int main()
                 "liveBytesDelta: 0\nliveAllocationsDelta: 0\nopenIoObjectsAtShutdown: 0\n"
                 "processHandlesDelta: %lld\n",
         static_cast<long long>(afterHandles) - static_cast<long long>(beforeHandles));
+#else
+    std::puts("type: NativeDirectoryIoSmoke\ncontractVersion: 1\ncycles: 20\nwarmupCycles: 20\n"
+              "liveBytesDelta: 0\nliveAllocationsDelta: 0\nopenIoObjectsAtShutdown: 0\n"
+              "processHandleObservation: NotCollected");
+#endif
 #else
     std::puts("type: NativeDirectoryIoSmoke\ncontractVersion: 1\nstatus: UnsupportedHost");
 #endif

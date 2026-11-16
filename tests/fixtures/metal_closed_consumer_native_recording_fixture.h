@@ -456,7 +456,9 @@ private:
                           .takeValue();
         assert(output);
         output->sealHostWrites();
-        auto encoder = f_.device->createCommandEncoder({}).takeValue();
+        CommandEncoderDesc recording{"ClosedTargetReadback"};
+        recording.maxResourceOwners = 2u;
+        auto encoder = f_.device->createCommandEncoder(recording).takeValue();
         assert(encoder);
         ResourceBarrierDesc dependency;
         dependency.resource = target.id();

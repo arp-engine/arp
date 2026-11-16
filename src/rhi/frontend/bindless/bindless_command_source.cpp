@@ -1035,16 +1035,24 @@ const char* OriginalCommandBindlessRootSource::validate() const noexcept
         return "RHI-ORIGINAL-BINDLESS-ROOT-AUTHORIZATION";
     const auto* bindingId = std::visit(
         [&](const auto& prepared) -> const char* {
-            if (!prepared || !prepared->originalFactoryOwnerMatches(prepared)
-                || !prepared->validateOwners().success || !prepared->validatePayload().success)
+            if (!prepared || !prepared->originalFactoryOwnerMatches(prepared))
                 return "RHI-ORIGINAL-BINDLESS-ROOT-PREPARED";
             const auto& owners = prepared->owners();
+            if (!owners || !owners->sharedOwnerMatches(owners)
+                || !owners->validateIdentity().success)
+                return "RHI-ORIGINAL-BINDLESS-ROOT-PREPARED";
             if (!core::SharedOwnerProjection::sameOwner(owners->desc().snapshot, snapshot_)
                 || !core::SharedOwnerProjection::sameOwner(
                     prepared->authorization(), authorization_)
                 || !owners->originalCountLease() || !owners->originalByteLease()
                 || !owners->originalCountLease()->charged()
                 || !owners->originalByteLease()->charged())
+                return "RHI-ORIGINAL-BINDLESS-ROOT-PREPARED";
+            // The Root authenticated the snapshot once above. Owners now check
+            // only their identity; this hook consumes the same private set.
+            if (!static_cast<const BindlessPreparedBinding&>(*prepared)
+                    .validateRecordPayload(*snapshot_->set_)
+                    .success)
                 return "RHI-ORIGINAL-BINDLESS-ROOT-PREPARED";
             return nullptr;
         },

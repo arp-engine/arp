@@ -940,6 +940,22 @@ std::optional<MetalRhiRegisteredResource> MetalRhiResourceRegistry::find(
                         : std::nullopt;
 }
 
+const char* metalRhiDescriptorResourceAccessDiagnostic(
+    const MetalRhiRegisteredResource& resource, rhi::DescriptorType type) noexcept
+{
+    if (const auto* id = metalRhiOriginalTextureAccessDiagnostic(resource))
+        return id;
+    if (type == rhi::DescriptorType::StorageTexture && resource.immutableTextureRevision)
+        return "RHI-METAL-IMMUTABLE-TEXTURE-WRITE-FORBIDDEN";
+    if ((type == rhi::DescriptorType::SampledTexture || type == rhi::DescriptorType::StorageTexture
+            || type == rhi::DescriptorType::InputAttachment)
+        && !resource.parentTextureLive)
+        return "RHI-DESCRIPTOR-PARENT-NOT-LIVE: descriptor texture view parent texture is not registered";
+    return type == rhi::DescriptorType::StorageBuffer && resource.gpuWritesSealed
+        ? "RHI-BUFFER-GPU-WRITES-SEALED"
+        : nullptr;
+}
+
 const char* metalRhiOriginalTextureAccessDiagnostic(
     const MetalRhiRegisteredResource& resource) noexcept
 {

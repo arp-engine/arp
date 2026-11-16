@@ -291,7 +291,9 @@ public:
                        mode == 2u ? "vertexMain" : "cleanFragment",
                        contract,
                        diagnostic)
-                && diagnostic == "RHI-BINDLESS-PIPELINE-ENTRY-MISMATCH");
+                && diagnostic
+                    == (mode == 0u ? "RHI-BINDLESS-INITIALIZED-GRAPHICS-ENTRY"
+                                   : "RHI-BINDLESS-INITIALIZED-GRAPHICS-STAGE"));
         }
         auto unsupported = contract;
         unsupported.backend = Backend::Null;
@@ -504,9 +506,9 @@ public:
         auto bundle = bundleEncoder->finish();
         assert(secondary && bundle);
         assert(pass.value()->executeSecondary(*secondary.value()).status().diagnosticIdView()
-            == "RHI-METAL-GRAPHICS-SCOPE-SECONDARY-UNSUPPORTED");
+            == "RHI-RECORDING-FOREIGN-DEVICE-DOMAIN");
         assert(pass.value()->executeRenderBundle(*bundle.value()).status().diagnosticIdView()
-            == "RHI-METAL-GRAPHICS-SCOPE-SECONDARY-UNSUPPORTED");
+            == "RHI-RECORDING-FOREIGN-DEVICE-DOMAIN");
         auto otherPipeline = fixture.create();
         assert(otherPipeline);
         assert(!native->recordGraphicsPipelineBind(otherPipeline, diagnostic)
@@ -562,7 +564,7 @@ public:
             && duplicateEnd.status().diagnosticIdView() == "RHI-COMMAND-PASS-NOT-ACTIVE"
             && encoder->recordedCommandCount() == afterRenderEnd);
         assert(pass.value()->draw(3u, 1u, 0u, 0u).status().diagnosticIdView()
-            == "RHI-METAL-GRAPHICS-PASS-NOT-OPEN");
+            == "RHI-COMMAND-PASS-NOT-ACTIVE");
         assert(native->bindlessFaultReport(faultDomain_->generation()).status
             == BindlessFaultValidationStatus::Pending);
         TextureSubresourceRange range;

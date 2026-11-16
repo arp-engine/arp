@@ -3448,6 +3448,36 @@ void nativeRecordingStorage(const std::shared_ptr<VulkanRhiRuntime>& runtime)
         native.reset();
         assert(!allowance->liveBytes());
     }
+    {
+        CommandEncoderDesc recording{"ExactControlBlockOwners"};
+        recording.maxResourceOwners = 3u;
+        auto native = createVulkanRhiNativeCommandPayload(t.f.resources, t.f.diagnostic, recording);
+        assert(native);
+        // Same raw object through a distinct genuine control block must not be
+        // collapsed. The alias owner pins source, so neither deleter can dangle.
+        auto separateOwner =
+            core::makeShared<std::shared_ptr<VulkanRhiNativeResourcePayload>>(source);
+        std::shared_ptr<VulkanRhiNativeResourcePayload> distinct(separateOwner, source.get());
+        std::shared_ptr<VulkanRhiNativeResourcePayload> alias(source, destination.get());
+        const auto sourceCount = source.use_count(), destinationCount = destination.use_count();
+        const auto separateCount = separateOwner.use_count();
+        const std::shared_ptr<VulkanRhiNativeResourcePayload> batch[]{
+            source, distinct, alias, source};
+        const auto before = core::defaultCpuAllocator().stats().allocationCount;
+        assert(!native->retainResources(batch, 4u));
+        for (unsigned repeat = 0u; repeat < 64u; ++repeat)
+            assert(!native->retainResources(batch, 4u));
+        assert(core::defaultCpuAllocator().stats().allocationCount == before
+            && source.use_count() == sourceCount + 3u + 2u
+            && separateOwner.use_count() == separateCount + 1u + 1u
+            && destination.use_count() == destinationCount);
+        assert(native->end(t.f.diagnostic) && native->submit(t.f.diagnostic));
+        assert(native->waitSubmittedFenceUntil(
+            std::chrono::steady_clock::now() + std::chrono::seconds(5), t.f.diagnostic));
+        retireCompletedVulkanRhiSubmittedCommands(*runtime);
+        assert(source.use_count() == sourceCount + 3u
+            && separateOwner.use_count() == separateCount + 1u);
+    }
     // A successful exact reservation still reaches genuine queue completion.
     // This proves native ownership/completion, not shader or index-fetch output.
     {

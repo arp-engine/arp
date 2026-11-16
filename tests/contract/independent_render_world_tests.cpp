@@ -377,6 +377,44 @@ void transportResourceRetirement()
     }
 }
 
+void boundedResourceCollection()
+{
+    using namespace renderer;
+    RenderResourceRegistry resources({2, 8, 128});
+    auto first =
+        resources.publish({0, 1, 1}, core::makeShared<TestResource>(RenderResourceKind::Mesh));
+    auto retained =
+        resources.publish({1, 1, 1}, core::makeShared<TestResource>(RenderResourceKind::Mesh));
+    assert(first.status == RenderResourceStatus::Success
+        && retained.status == RenderResourceStatus::Success);
+    assert(resources.retire(first.lease.id) == RenderResourceStatus::Success);
+    assert(resources.retire(retained.lease.id) == RenderResourceStatus::Success);
+    first.lease = {};
+    assert(resources.collect(0).inspected == 0 && resources.liveBytes() == 32);
+    std::size_t reclaimed = 0;
+    for (unsigned i = 0; i < 8; ++i) {
+        const auto result = resources.collect(1);
+        assert(result.inspected == 1 && result.reclaimed <= 1);
+        reclaimed += result.reclaimed;
+    }
+    assert(reclaimed == 1 && resources.liveBytes() == 16);
+    assert(resources.validates(retained.lease, RenderResourceKind::Mesh));
+    retained.lease = {};
+    const auto wrapped = resources.collect(99);
+    assert(wrapped.inspected == 8 && wrapped.reclaimed == 1 && resources.liveBytes() == 0);
+    for (std::uint64_t version = 2; version < 100; ++version) {
+        auto next = resources.publish(
+            {0, 1, version}, core::makeShared<TestResource>(RenderResourceKind::Mesh));
+        assert(next.status == RenderResourceStatus::Success);
+        assert(resources.retire(next.lease.id) == RenderResourceStatus::Success);
+        next.lease = {};
+        const auto result = resources.collect(3);
+        assert(result.inspected == 3);
+    }
+    resources.collect();
+    assert(resources.liveBytes() == 0);
+}
+
 void resourceLifetime()
 {
     using namespace renderer;
@@ -999,6 +1037,7 @@ int main(int argc, char** argv)
     spatialTransactions();
     sparseSceneTransactions();
     resourceLifetime();
+    boundedResourceCollection();
     transportResourceRetirement();
     customResources();
     resourceBatchTransaction();

@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <tuple>
 #include <utility>
 
 namespace arp::renderer::ui {
@@ -270,17 +271,24 @@ private:
     TextShapingCapability capability_ = TextShapingCapability::None;
 };
 
+struct TextLayoutCacheDesc {
+    // Bounded CPU memoization; zero keeps uncached metric evaluation.
+    std::size_t maxGlyphMetricsEntries = 4096;
+};
+
 class TextLayoutCache final {
 public:
     TextLayoutCache() = default;
 
-    explicit TextLayoutCache(const arp::core::pmr::Vector<arp::ui::UiFontFaceDesc>& fontFaces)
-        : fontFaces_(fontFaces)
+    explicit TextLayoutCache(const arp::core::pmr::Vector<arp::ui::UiFontFaceDesc>& fontFaces,
+        TextLayoutCacheDesc desc = {})
+        : fontFaces_(fontFaces), desc_(desc)
     {}
 
     void setFontFaces(const arp::core::pmr::Vector<arp::ui::UiFontFaceDesc>& fontFaces)
     {
         fontFaces_ = fontFaces;
+        clearGlyphMetrics();
         runs_.clear();
         cacheHitCount_ = 0u;
         cacheMissCount_ = 0u;
@@ -300,6 +308,7 @@ public:
     void setFontFaceCache(arp::ui::UiFontFaceCache* cache)
     {
         fontFaceCache_ = cache;
+        clearGlyphMetrics();
         runs_.clear();
         cacheHitCount_ = 0u;
         cacheMissCount_ = 0u;
@@ -428,6 +437,12 @@ public:
 
     std::size_t cacheMissCount() const { return cacheMissCount_; }
 
+    std::size_t glyphMetricCount() const { return glyphMetrics_.size(); }
+
+    std::size_t glyphMetricHitCount() const { return glyphMetricHits_; }
+
+    std::size_t glyphMetricMissCount() const { return glyphMetricMisses_; }
+
     bool exposesNativeBackendHandles() const { return false; }
 
 private:
@@ -440,6 +455,20 @@ private:
         arp::ui::LayoutRect inkRect;
         arp::core::pmr::String diagnostics{&arp::core::defaultCpuMemoryResource()};
     };
+
+    struct GlyphMetricLess {
+        bool operator()(const GlyphKey& a, const GlyphKey& b) const
+        {
+            return std::tie(a.fontToken, a.glyphId, a.sizePx, a.renderMode)
+                < std::tie(b.fontToken, b.glyphId, b.sizePx, b.renderMode);
+        }
+    };
+
+    void clearGlyphMetrics()
+    {
+        glyphMetrics_.clear();
+        glyphMetricHits_ = glyphMetricMisses_ = 0;
+    }
 
     static arp::core::pmr::String text(const char* value)
     {
@@ -494,6 +523,27 @@ private:
     }
 
     GlyphMetrics glyphMetrics(const TextLayoutKey& key, std::uint32_t codepoint) const
+    {
+        // Metrics depend on the prepared font/fallback configuration, glyph,
+        // raster size and mode, not the changing counter/tooltip text. Face
+        // rebinding invalidates this owner-local cache, including source leases.
+        const GlyphKey glyph{key.fontToken, codepoint, key.sizePx, key.renderMode, 0};
+        if (const auto found = glyphMetrics_.find(glyph); found != glyphMetrics_.end()) {
+            ++glyphMetricHits_;
+            return found->second;
+        }
+        ++glyphMetricMisses_;
+        auto metrics = evaluateGlyphMetrics(key, codepoint);
+        if (metrics.ok && desc_.maxGlyphMetricsEntries) {
+            // Evict one entry at capacity; saturation changes only hit rate.
+            if (glyphMetrics_.size() == desc_.maxGlyphMetricsEntries)
+                glyphMetrics_.erase(glyphMetrics_.begin());
+            glyphMetrics_.emplace(glyph, metrics);
+        }
+        return metrics;
+    }
+
+    GlyphMetrics evaluateGlyphMetrics(const TextLayoutKey& key, std::uint32_t codepoint) const
     {
         GlyphMetrics metrics;
         arp::core::pmr::String diagnostics{&arp::core::defaultCpuMemoryResource()};
@@ -585,6 +635,10 @@ private:
     arp::core::pmr::Vector<TextLayoutRun> runs_{&arp::core::defaultCpuMemoryResource()};
     arp::core::pmr::Vector<arp::ui::UiFontFaceDesc> fontFaces_{
         &arp::core::defaultCpuMemoryResource()};
+    TextLayoutCacheDesc desc_;
+    mutable arp::core::pmr::Map<GlyphKey, GlyphMetrics, GlyphMetricLess> glyphMetrics_{
+        &arp::core::defaultCpuMemoryResource()};
+    mutable std::size_t glyphMetricHits_ = 0, glyphMetricMisses_ = 0;
     TextShapingService shaping_{};
     // Optional persistent FT_Face cache (owned by UnifiedUiAtlasRuntime).
     // When non-null, glyphMetrics() passes it to UiFontTextRasterizer to

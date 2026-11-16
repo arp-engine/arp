@@ -80,6 +80,15 @@ void preparation(const char* vs, const char* fs, const char* readVs, const char*
     assert(root);
     assert(root->validateObservation().success
         && root->proof().replacement == f.write->proof().replacement);
+    // Pass/provider compatibility is frozen at preparation. Nested observations
+    // must preserve Runtime instead of silently falling back to default Full.
+    auto& formats = f.provider->native()->colorFormats;
+    assert(!formats.empty());
+    const auto format = formats.front();
+    formats.front() = TextureFormat::Rgba16Float;
+    assert(root->validateObservation(CommandValidationMode::Runtime).success);
+    assert(!root->validateObservation(CommandValidationMode::Full).success);
+    formats.front() = format;
     test::CpuQuotaFactoryFixture budget(g.quota);
     const auto factory = [&] {
         return f.prepareConsumer();
@@ -90,8 +99,9 @@ void preparation(const char* vs, const char* fs, const char* readVs, const char*
     {
         core::CpuMemoryQuotaLease pressure(g.quota, g.cpuBytes - g.quota->liveBytes());
         auto previous = std::pmr::set_default_resource(std::pmr::null_memory_resource());
-        for (unsigned i = 0u; i < 1000u; ++i)
-            assert(root->validateObservation().success);
+        for (const auto mode : {CommandValidationMode::Runtime, CommandValidationMode::Full})
+            for (unsigned i = 0u; i < 1000u; ++i)
+                assert(root->validateObservation(mode).success);
         std::pmr::set_default_resource(previous);
     }
     assert(core::defaultCpuAllocator().stats().allocationCount == allocations);

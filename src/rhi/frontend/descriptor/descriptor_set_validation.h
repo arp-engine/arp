@@ -245,17 +245,13 @@ private:
     bool valid_ = true;
 };
 
-inline ValidationResult validateDescriptorSetBinding(
+// Immutable pipeline/set layout correspondence only. Resource, arena and
+// content validation remains mandatory at each recording entry.
+inline ValidationResult validateDescriptorSetLayoutBinding(
     const PipelineLayout* pipelineLayout, std::uint32_t set, const DescriptorSet& descriptorSet)
 {
     if (!pipelineLayout)
         return {false, "pipeline must be bound before descriptor set"};
-    if (descriptorSet.hasOriginalFiniteContent())
-        return {false, "RHI-ORIGINAL-FINITE-WRITE-EMISSION-CLOSED"};
-    if (!descriptorSet.isCurrentAllocation()) {
-        return {false, "descriptor set bind rejected after descriptor arena reset"};
-    }
-
     const auto& layout = pipelineLayout->desc();
     const auto* slot = findDescriptorSetSlot(layout, set);
     if (!slot)
@@ -269,8 +265,22 @@ inline ValidationResult validateDescriptorSetBinding(
             return {false, "descriptor set layout does not match pipeline layout"};
         }
     }
-    return validateDescriptorResources(
-        descriptorSet, DescriptorContentRequirement::WrittenElements);
+    return {true, {}};
+}
+
+inline ValidationResult validateDescriptorSetBinding(
+    const PipelineLayout* pipelineLayout, std::uint32_t set, const DescriptorSet& descriptorSet)
+{
+    if (!pipelineLayout)
+        return {false, "pipeline must be bound before descriptor set"};
+    if (descriptorSet.hasOriginalFiniteContent())
+        return {false, "RHI-ORIGINAL-FINITE-WRITE-EMISSION-CLOSED"};
+    if (!descriptorSet.isCurrentAllocation())
+        return {false, "descriptor set bind rejected after descriptor arena reset"};
+    const auto layout = validateDescriptorSetLayoutBinding(pipelineLayout, set, descriptorSet);
+    return layout.success
+        ? validateDescriptorResources(descriptorSet, DescriptorContentRequirement::WrittenElements)
+        : layout;
 }
 
 } // namespace arp::rhi

@@ -452,6 +452,9 @@ private:
     {
         CommandEncoderDesc recording{"ImageFixtureUpload"};
         recording.maxStagingUploads = static_cast<std::uint32_t>(images_.size()) * (2u + 1u);
+        // Each sampled/output parent plus the six upload-slice owners.
+        recording.maxResourceOwners = static_cast<std::uint32_t>(images_.size() + outputs_.size())
+            + recording.maxStagingUploads;
         recording.maxStagingUploadMetadataBytes =
             CommandEncoderDesc::stagingUploadMetadataBytesRequired(recording.maxStagingUploads);
         auto encoder = device_->createCommandEncoder(recording).takeValue();

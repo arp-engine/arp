@@ -152,6 +152,9 @@ std::uint64_t estimateMetalRhiTextureBytes(const rhi::TextureDesc& desc);
 // Observes original parent/view payload marker. Does not issue a revision.
 const char* metalRhiTextureWriteDiagnostic(
     const std::shared_ptr<MetalRhiResourceRegistry>&, rhi::GpuResourceId) noexcept;
+// Dynamic access conditions shared by descriptor publication and prepared use.
+const char* metalRhiDescriptorResourceAccessDiagnostic(
+    const MetalRhiRegisteredResource&, rhi::DescriptorType) noexcept;
 const char* metalRhiOriginalTextureAccessDiagnostic(const MetalRhiRegisteredResource&) noexcept;
 const char* metalRhiOriginalTextureAccessDiagnostic(
     const std::shared_ptr<MetalRhiResourceRegistry>&, rhi::GpuResourceId) noexcept;

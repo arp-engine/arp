@@ -1,4 +1,5 @@
 #include "../fixtures/cpu_quota_factory_fixture.h"
+#include "../fixtures/metal_gpu_budget_pressure_fixture.h"
 #include "../fixtures/metal_indirect_execution_fixture.h"
 #include "../fixtures/metal_indirect_producer_pipeline_fixture.h"
 #include "../fixtures/metal_native_identity_fixture.h"
@@ -425,18 +426,17 @@ std::shared_ptr<core::CpuMemoryQuota> run(const char* vs, const char* fs, const 
     const auto gpuBaseline = f.device->memoryStats().allocatedBytes;
     const auto gpuCapacity = f.device->memoryStats().budgetCapacityBytes;
     assert(gpuCapacity > gpuBaseline + sizeof(DrawIndexedIndirectCommand));
-    for (const auto remaining :
-        {sizeof(DrawIndexedIndirectCommand), sizeof(DrawIndexedIndirectCommand) - 1u}) {
-        auto pressure = f.device
-                            ->createBuffer({"ExactGpuOutputBudget",
-                                gpuCapacity - gpuBaseline - remaining,
-                                ResourceUsage::StorageBuffer,
-                                MemoryUsage::CpuToGpu,
-                                ResourceState::ShaderRead})
-                            .takeValue();
+    const char* allocationDiagnostic = nullptr;
+    const auto outputCharge = observeMetalRhiNativeBufferAllocation(
+        root->buffer()->resource, sizeof(DrawIndexedIndirectCommand), allocationDiagnostic);
+    assert(outputCharge && !allocationDiagnostic);
+    // The physical allocator admits native allocation sizes, not sizeof(command).
+    for (const auto remaining : {outputCharge, outputCharge - 1u}) {
+        arp::test::MetalGpuBudgetPressureFixture pressure(
+            *f.device, gpuCapacity - gpuBaseline - remaining);
         assert(pressure);
         auto admitted = s.prepare();
-        if (remaining == sizeof(DrawIndexedIndirectCommand)) {
+        if (remaining == outputCharge) {
             assert(admitted && f.device->memoryStats().allocatedBytes == gpuCapacity);
         } else {
             assert(!admitted && f.diagnostic == "RHI-METAL-INDIRECT-OUTPUT-BUFFER-CREATION-FAILED");

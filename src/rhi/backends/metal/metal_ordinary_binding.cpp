@@ -2847,14 +2847,17 @@ const char* validateMetalRhiNativeRenderPassResources(
     return nullptr;
 }
 
-rhi::ValidationResult MetalRhiOrdinaryPreparedRenderPass::validateObservation() const
+rhi::ValidationResult MetalRhiOrdinaryPreparedRenderPass::validateObservation(
+    rhi::CommandValidationMode mode) const
 {
     if (!provider_ || !quota_ || provider_->quota() != quota_ || !registry_ || !native_.descriptor
         || native_.attachmentCount == 0u || native_.attachmentCount > native_.attachments.size())
         return {false, "RHI-METAL-ORDINARY-PASS-PREPARATION-INVALID"};
-    const auto provider = validateProvider(*provider_);
-    if (!provider.success)
-        return provider;
+    if (mode == rhi::CommandValidationMode::Full) {
+        const auto provider = validateProvider(*provider_);
+        if (!provider.success)
+            return provider;
+    }
     if (const auto* id = validateMetalRhiNativeRenderPassResources(
             native_, registry_, provider_->native()->nativeDevice))
         return {false, id};
@@ -2889,70 +2892,81 @@ MetalRhiOrdinaryPreparedGraphicsBinding::MetalRhiOrdinaryPreparedGraphicsBinding
     owners_.capture([&](auto&& visitor) {
         projectOwners(visitor);
     });
+    nativeDevice_ = provider_->native()->nativeDevice;
+    pipelineState_ = provider_->native()->pipelineState;
+    readDomain_ = inspectExecutionDomain(false);
+    writeDomain_ = inspectExecutionDomain(true);
 }
 
-rhi::ValidationResult MetalRhiOrdinaryPreparedGraphicsBinding::validateObservation() const
+rhi::ValidationResult MetalRhiOrdinaryPreparedGraphicsBinding::validateObservation(
+    rhi::CommandValidationMode mode) const
 {
     if (const auto* id = budget_.validate(quota_))
         return {false, id};
     if (!provider_ || provider_->quota() != quota_ || !payload_ || !payload_->descriptors
         || payload_->pipeline != provider_->native())
         return {false, "RHI-METAL-ORDINARY-GRAPHICS-PROVIDER-IDENTITY-MISMATCH"};
-    if (!provider_->consumption().matchesBindings(provider_->interface().reflection))
-        return {false, "RHI-METAL-ORDINARY-GRAPHICS-REFLECTION-CAPTURE-MISMATCH"};
-    if (!provider_->vertexMappingMatches())
-        return {false, "RHI-METAL-ORDINARY-VERTEX-MAPPING-MISMATCH"};
-    const auto observed = observation_.validate(*payload_->descriptors);
+    const auto observed = observation_.validate(*payload_->descriptors, mode);
     if (!observed.success)
         return observed;
-    for (const auto& stage : payload_->stages)
-        if (stage && (!stage->pipeline || !stage->descriptors))
-            return {false, "RHI-METAL-ORDINARY-OWNER-PROJECTION-MISMATCH"};
-    if (!owners_.matches([&](auto&& visitor) {
-            projectOwners(visitor);
-        }))
+    if (!core::SharedOwnerProjection::sameOwner(nativeDevice_, provider_->native()->nativeDevice)
+        || !core::SharedOwnerProjection::sameOwner(
+            pipelineState_, provider_->native()->pipelineState))
         return {false, "RHI-METAL-ORDINARY-OWNER-PROJECTION-MISMATCH"};
-    const auto layout = provider_->setLayouts().validate(payload_->set, *descriptor());
-    if (!layout.success)
-        return layout;
-    for (std::size_t i = 0; i < payload_->layouts.size(); ++i) {
-        const auto& expected = provider_->stages()[i];
-        const auto& actual = payload_->layouts[i];
-        if (static_cast<bool>(expected) != static_cast<bool>(actual)
-            || (expected && !expected->matches(*actual)))
-            return {false, "RHI-METAL-ORDINARY-GRAPHICS-STAGE-MAP-IDENTITY-MISMATCH"};
-        if (!actual)
-            continue;
-        for (const auto& binding : payload_->descriptors->bindings) {
-            if (!MetalRhiOrdinaryGraphicsResourceDomain::isReadOnlyBuffer(binding.type))
+    if (mode == rhi::CommandValidationMode::Full) {
+        if (!provider_->consumption().matchesBindings(provider_->interface().reflection))
+            return {false, "RHI-METAL-ORDINARY-GRAPHICS-REFLECTION-CAPTURE-MISMATCH"};
+        if (!provider_->vertexMappingMatches())
+            return {false, "RHI-METAL-ORDINARY-VERTEX-MAPPING-MISMATCH"};
+        for (const auto& stage : payload_->stages)
+            if (stage && (!stage->pipeline || !stage->descriptors))
+                return {false, "RHI-METAL-ORDINARY-OWNER-PROJECTION-MISMATCH"};
+        if (!owners_.matches([&](auto&& visitor) {
+                projectOwners(visitor);
+            }))
+            return {false, "RHI-METAL-ORDINARY-OWNER-PROJECTION-MISMATCH"};
+        const auto layout = provider_->setLayouts().validate(payload_->set, *descriptor());
+        if (!layout.success)
+            return layout;
+        for (std::size_t i = 0; i < payload_->layouts.size(); ++i) {
+            const auto& expected = provider_->stages()[i];
+            const auto& actual = payload_->layouts[i];
+            if (static_cast<bool>(expected) != static_cast<bool>(actual)
+                || (expected && !expected->matches(*actual)))
+                return {false, "RHI-METAL-ORDINARY-GRAPHICS-STAGE-MAP-IDENTITY-MISMATCH"};
+            if (!actual)
                 continue;
-            if ((binding.type == rhi::DescriptorType::ReadOnlyStorageBuffer
-                    || binding.arrayCount > 1u)
-                && binding.bufferOffsetBytes)
-                return {false, "RHI-METAL-ORDINARY-OFFSET-DOMAIN-UNIMPLEMENTED"};
-            MetalRhiPreparedBindingLocation location;
-            const auto mapped = actual->resolve(
-                binding, payload_->set, payload_->pipeline->nativeBindingStages, location);
-            if (!mapped.success)
-                return mapped;
-            const auto& direct = binding.graphicsBufferRanges[i];
-            const auto& pointee = binding.graphicsBufferPointeeRanges[i];
-            if (!location.active) {
-                if (direct.stage != rhi::ShaderStage::None
+            for (const auto& binding : payload_->descriptors->bindings) {
+                if (!MetalRhiOrdinaryGraphicsResourceDomain::isReadOnlyBuffer(binding.type))
+                    continue;
+                if ((binding.type == rhi::DescriptorType::ReadOnlyStorageBuffer
+                        || binding.arrayCount > 1u)
+                    && binding.bufferOffsetBytes)
+                    return {false, "RHI-METAL-ORDINARY-OFFSET-DOMAIN-UNIMPLEMENTED"};
+                MetalRhiPreparedBindingLocation location;
+                const auto mapped = actual->resolve(
+                    binding, payload_->set, payload_->pipeline->nativeBindingStages, location);
+                if (!mapped.success)
+                    return mapped;
+                const auto& direct = binding.graphicsBufferRanges[i];
+                const auto& pointee = binding.graphicsBufferPointeeRanges[i];
+                if (!location.active) {
+                    if (direct.stage != rhi::ShaderStage::None
+                        || pointee.stage != rhi::ShaderStage::None)
+                        return {false, "RHI-METAL-ORDINARY-POINTEE-INACTIVE-CAPTURE-MISMATCH"};
+                    continue;
+                }
+                if (location.array) {
+                    if (!MetalRhiOrdinaryGraphicsResourceDomain::isReadOnlyBufferArray(
+                            binding.type, binding.arrayCount)
+                        || pointee.stage != actual->stage || direct.stage != rhi::ShaderStage::None)
+                        return {false, "RHI-METAL-ORDINARY-POINTEE-CAPTURE-MISMATCH"};
+                    continue;
+                }
+                if (binding.arrayCount != 1u || direct.stage != actual->stage
                     || pointee.stage != rhi::ShaderStage::None)
-                    return {false, "RHI-METAL-ORDINARY-POINTEE-INACTIVE-CAPTURE-MISMATCH"};
-                continue;
+                    return {false, "RHI-METAL-ORDINARY-OFFSET-CAPTURE-MISMATCH"};
             }
-            if (location.array) {
-                if (!MetalRhiOrdinaryGraphicsResourceDomain::isReadOnlyBufferArray(
-                        binding.type, binding.arrayCount)
-                    || pointee.stage != actual->stage || direct.stage != rhi::ShaderStage::None)
-                    return {false, "RHI-METAL-ORDINARY-POINTEE-CAPTURE-MISMATCH"};
-                continue;
-            }
-            if (binding.arrayCount != 1u || direct.stage != actual->stage
-                || pointee.stage != rhi::ShaderStage::None)
-                return {false, "RHI-METAL-ORDINARY-OFFSET-CAPTURE-MISMATCH"};
         }
     }
     if (payload_->argumentCount > budget_.maxArgumentBuffers
@@ -2960,9 +2974,18 @@ rhi::ValidationResult MetalRhiOrdinaryPreparedGraphicsBinding::validateObservati
         || payload_->encodedArgumentBytes > payload_->argumentBytes)
         return {false, "RHI-METAL-ORDINARY-GRAPHICS-ARGUMENT-BUDGET-MISMATCH"};
     core::pmr::String diagnostic{&core::defaultCpuMemoryResource()};
-    if (!validateMetalRhiNativeGraphicsBindings(payload_, diagnostic))
+    if (!validateMetalRhiNativeGraphicsBindings(payload_, diagnostic, mode))
         return {false, std::move(diagnostic)};
     return {true, {}};
+}
+
+rhi::ValidationResult MetalRhiOrdinaryPreparedGraphicsBinding::validateExecutionDomain(
+    bool writable) const
+{
+    if (budget_.validationMode == rhi::CommandValidationMode::Full)
+        return inspectExecutionDomain(writable);
+    const auto& result = writable ? writeDomain_ : readDomain_;
+    return result.success ? rhi::ValidationResult{true, {}} : result;
 }
 
 MetalRhiOrdinaryPushBlock::MetalRhiOrdinaryPushBlock(const rhi::PushConstantsDesc& desc,
@@ -3179,23 +3202,41 @@ MetalRhiOrdinaryPreparedComputeBinding::MetalRhiOrdinaryPreparedComputeBinding(C
     : function_(std::move(function)),
       consumption_(pipeline.layout()->desc(), pipeline.shaderReflection()),
       observation_(descriptor, std::move(registry)), budget_(budget), quota_(std::move(quota)),
-      pushBytes_(pipeline.shaderReflection().pushConstantByteCount)
+      pushBytes_(pipeline.shaderReflection().pushConstantByteCount),
+      pipelineOwners_(MetalRhiPreparedFunctionOwnership::pipelineOwners(function_->pipeline)),
+      descriptorDevice_(function_->descriptors->nativeDevice),
+      descriptorObject_(function_->descriptors->nativeObject)
 {
     owners_.capture([&](auto&& visitor) {
         MetalRhiPreparedFunctionOwnership::visit(function_, observation_.registry(), visitor);
     });
 }
 
-rhi::ValidationResult MetalRhiOrdinaryPreparedComputeBinding::validateObservation() const
+rhi::ValidationResult MetalRhiOrdinaryPreparedComputeBinding::validateObservation(
+    rhi::CommandValidationMode mode) const
 {
     if (const auto* id = budget_.validate(quota_))
         return {false, id};
     if (!function_ || !function_->pipeline || !function_->descriptors)
         return {false, "RHI-METAL-ORDINARY-OWNER-PROJECTION-MISMATCH"};
-    const auto resources = observation_.validate(*function_->descriptors);
+    const auto currentOwners =
+        MetalRhiPreparedFunctionOwnership::pipelineOwners(function_->pipeline);
+    for (std::size_t i = 0u; i < pipelineOwners_.size(); ++i)
+        if (!core::SharedOwnerProjection::sameOwner(pipelineOwners_[i], currentOwners[i]))
+            return {false, "RHI-METAL-ORDINARY-OWNER-PROJECTION-MISMATCH"};
+    if (!core::SharedOwnerProjection::sameOwner(
+            descriptorDevice_, function_->descriptors->nativeDevice)
+        || !core::SharedOwnerProjection::sameOwner(
+            descriptorObject_, function_->descriptors->nativeObject))
+        return {false, "RHI-METAL-ORDINARY-OWNER-PROJECTION-MISMATCH"};
+    for (const auto& argument : function_->arrays)
+        if (!argument.preparedNativeIdentity.matches(
+                function_->pipeline->nativeDevice, argument.buffer))
+            return {false, "RHI-METAL-ORDINARY-OWNER-PROJECTION-MISMATCH"};
+    const auto resources = observation_.validate(*function_->descriptors, mode);
     if (!resources.success)
         return resources;
-    if (!owners_.matches([&](auto&& visitor) {
+    if (mode == rhi::CommandValidationMode::Full && !owners_.matches([&](auto&& visitor) {
             MetalRhiPreparedFunctionOwnership::visit(function_, observation_.registry(), visitor);
         }))
         return {false, "RHI-METAL-ORDINARY-OWNER-PROJECTION-MISMATCH"};
@@ -3203,29 +3244,44 @@ rhi::ValidationResult MetalRhiOrdinaryPreparedComputeBinding::validateObservatio
 }
 
 rhi::ValidationResult MetalRhiOrdinaryDescriptorObservation::validate(
-    const MetalRhiNativeDescriptorGroupPayload& snapshot) const
+    const MetalRhiNativeDescriptorGroupPayload& snapshot, rhi::CommandValidationMode mode) const
 {
-    if (const auto* id = MetalRhiPreparedDescriptorIdentityValidator::validate(snapshot))
-        return {false, id};
     const auto* object = descriptor_.get();
     if (!object)
         return {false, "RHI-DESCRIPTOR-OBJECT-NOT-LIVE: ordinary prepared binding"};
     if (!registry_ || !metalRhiDescriptorRegistryMatches(*object, registry_))
         return {false, "RHI-METAL-ORDINARY-PREPARED-REGISTRY-MISMATCH"};
-    const auto live = rhi::validateDescriptorResources(
-        *object, rhi::DescriptorContentRequirement::WrittenElements);
-    if (!live.success)
-        return live;
+    if (!object->isCurrentAllocation())
+        return {false, "RHI-DESCRIPTOR-ALLOCATION-STALE: ordinary prepared binding"};
     if (object->contentRevision() != revision_)
         return {false, "RHI-DESCRIPTOR-CONTENT-CHANGED: prepare a new ordinary binding"};
+    if (mode == rhi::CommandValidationMode::Full) {
+        const auto live = rhi::validateDescriptorResources(
+            *object, rhi::DescriptorContentRequirement::WrittenElements);
+        if (!live.success)
+            return live;
+    }
+    // Successful preparation bound this immutable snapshot to the descriptor
+    // revision. Runtime observes each public ID once and checks only facts that
+    // can change; Full independently rechecks the original layout and writes.
     for (const auto& binding : snapshot.bindings) {
+        const auto* native = metalRhiCanonicalNativeResource(
+            binding.resourceKind, binding.buffer, {}, binding.textureView, binding.sampler);
+        if (!native || !binding.preparedNativeIdentity.matches(*native))
+            return {false, "RHI-METAL-PREPARED-RESOURCE-NATIVE-IDENTITY-MISMATCH"};
         const auto resource = registry_->find(binding.resourceId);
+        if (!resource)
+            return {false,
+                "RHI-DESCRIPTOR-RESOURCE-NOT-LIVE: Metal RHI descriptor resource is unknown"};
         const auto expected = binding.payloadOwner();
-        const auto resolved = resource ? resource->payloadOwner() : nullptr;
+        const auto resolved = resource->payloadOwner();
         if (!expected || !resolved || expected != resolved || expected.owner_before(resolved)
             || resolved.owner_before(expected) || resource->kind != binding.resourceKind)
             return {false, "RHI-METAL-ORDINARY-PREPARED-RESOURCE-IDENTITY-MISMATCH"};
-        if (binding.type == rhi::DescriptorType::StorageTexture) {
+        if (const auto* id = metalRhiDescriptorResourceAccessDiagnostic(*resource, binding.type))
+            return {false, id};
+        if (mode == rhi::CommandValidationMode::Full
+            && binding.type == rhi::DescriptorType::StorageTexture) {
             const auto* declared = rhi::findDescriptorSetBinding(object->layout(), binding.binding);
             if (!declared || !binding.textureView)
                 return {false, "RHI-DESCRIPTOR-STORAGE-FORMAT-MISSING"};

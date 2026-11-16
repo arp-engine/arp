@@ -94,7 +94,9 @@ public:
         std::uint64_t,
         std::uint64_t,
         std::int32_t,
-        rhi::IndexInputConsumptionContract::DrawRange&) noexcept;
+        rhi::IndexInputConsumptionContract::DrawRange&,
+        const std::shared_ptr<const rhi::OriginalCommandRecordingSeal>& pendingSeal = {},
+        const rhi::GpuBuffer::CommittedStateObservation* pendingState = nullptr) noexcept;
     static const char* validateInitializedVertices(
         const std::shared_ptr<const MetalOriginalGeometryContent>&,
         const std::shared_ptr<const Lease>&,

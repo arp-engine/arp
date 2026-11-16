@@ -194,6 +194,8 @@ public:
     /// Advance to the next subpass within the active render pass. Calls
     /// vkCmdNextSubpass. No-op if the render pass has only one subpass.
     bool recordNextSubpass(std::pmr::string& diagnostics);
+    const char* graphicsPipelineBindingDiagnostic(
+        const VulkanRhiNativeResourcePayload&) const noexcept;
     bool recordGraphicsPipelineBind(
         const VulkanRhiNativeResourcePayload& pipeline, std::pmr::string& diagnostics);
     /// Record vkCmdSetViewport for the active render pass. Vulkan 1.0 core;

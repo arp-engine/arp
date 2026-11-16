@@ -30,7 +30,10 @@ constexpr TextureSubresourceRange kDepthRange{0u, 1u, 0u, 1u, TextureAspect::Dep
 template <typename Result> void check(const Result& result)
 {
     if (!result.success)
-        std::fprintf(stderr, "%s\n", result.diagnostics.c_str());
+        std::fprintf(stderr,
+            "%.*s\n",
+            static_cast<int>(result.diagnostics.size()),
+            result.diagnostics.data());
     assert(result.success);
 }
 
@@ -72,6 +75,7 @@ public:
         desc.capabilityContract.queriedExtendedFeatures = true;
         desc.uploadStagingPageSizeBytes = 16u * 1024u;
         desc.uploadStagingMaxPageCount = 1u;
+        desc.uploadStagingMetadata = {4u, 64u * 1024u};
         desc.memoryBudgetBytes = 256u * 1024u;
         device_ = rhi_metal::createMetalRhiDevice(desc).takeValue();
         assert(device_);
@@ -236,7 +240,13 @@ private:
             }
         }
 
-        auto encoder = device_->createCommandEncoder({"TaaMetalUpload"}).takeValue();
+        CommandEncoderDesc recordingTaaMetalUpload{"TaaMetalUpload"};
+        recordingTaaMetalUpload.maxResourceOwners = 8u;
+        recordingTaaMetalUpload.maxStagingUploads = 4u;
+        recordingTaaMetalUpload.maxStagingUploadMetadataBytes =
+            CommandEncoderDesc::stagingUploadMetadataBytesRequired(
+                recordingTaaMetalUpload.maxStagingUploads);
+        auto encoder = device_->createCommandEncoder(recordingTaaMetalUpload).takeValue();
         assert(encoder);
         encoder->transition(current, kColorRange, ResourceState::Undefined, ResourceState::CopyDst)
             .status()
@@ -334,7 +344,10 @@ private:
         auto historyMoments = taa.historyWriteMomentsRef();
         assert(historyColor && historyDepth && historyMoments);
 
-        auto encoder = device_->createCommandEncoder({"TaaMetalHistoryCopy"}).takeValue();
+        CommandEncoderDesc recordingTaaMetalHistoryCopy{"TaaMetalHistoryCopy"};
+        // Seven unique resources, each retaining its payload and allocation owner.
+        recordingTaaMetalHistoryCopy.maxResourceOwners = 14u;
+        auto encoder = device_->createCommandEncoder(recordingTaaMetalHistoryCopy).takeValue();
         assert(encoder);
         encoder
             ->transition(color, kColorRange, ResourceState::ColorAttachment, ResourceState::CopySrc)
@@ -415,7 +428,10 @@ private:
 
     void copyToReadback(GpuTexture& texture, GpuBuffer& readback, std::uint64_t offset)
     {
-        auto encoder = device_->createCommandEncoder({"TaaMetalReadback"}).takeValue();
+        CommandEncoderDesc recordingTaaMetalReadback{"TaaMetalReadback"};
+        // Texture and destination buffer each retain payload + allocation.
+        recordingTaaMetalReadback.maxResourceOwners = 4u;
+        auto encoder = device_->createCommandEncoder(recordingTaaMetalReadback).takeValue();
         assert(encoder);
         encoder
             ->transition(

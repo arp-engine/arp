@@ -332,8 +332,7 @@ public:
             &value,
             sizeof(value),
             0u,
-            buffer.desc().sizeBytes,
-            diagnostic));
+            buffer.desc().sizeBytes));
     }
 };
 

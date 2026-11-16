@@ -74,7 +74,8 @@ bool runFrames(arp::platform::RenderSystem& renderSystem,
     arp::platform::WindowSystem& platform,
     const arp::platform::PlatformWindow& window,
     Report& report,
-    const std::uint32_t frameCount)
+    const std::uint32_t frameCount,
+    arp::rhi::AcquiredFrame* lastPresented = nullptr)
 {
     constexpr std::uint32_t kMaxNotReadyEventWaits = 120u;
     std::uint32_t completedFrames = 0u;
@@ -97,13 +98,65 @@ bool runFrames(arp::platform::RenderSystem& renderSystem,
             return false;
         }
         ++report.acquireCount;
-        const auto presented = renderSystem.presentFrame(frame);
+        auto& device = *renderSystem.gpuDevice();
+        auto image = renderSystem.swapchain()->acquiredImage(frame);
+        if (!image.success || !image.texture) {
+            setFailure(report, "RHI-METAL-SURFACE-IMAGE-FAILED");
+            return false;
+        }
+        arp::rhi::CommandEncoderDesc recording{"SurfaceSmokeClear"};
+        recording.maxResourceOwners = 1u;
+        auto creation = device.createCommandEncoder(recording);
+        if (!creation) {
+            setFailure(report, creation.status().diagnosticId());
+            return false;
+        }
+        auto encoder = std::move(creation).takeValue();
+        arp::rhi::RenderPassDesc pass;
+        arp::rhi::RenderPassColorAttachmentDesc color;
+        color.target = image.ref.image;
+        color.format = image.ref.format;
+        color.loadOp = arp::rhi::LoadOp::Clear;
+        color.storeOp = arp::rhi::StoreOp::Store;
+        color.clearColor = {0.125f, 0.5f, 0.75f, 1.0f};
+        pass.colorAttachments.push_back(color);
+        if (!encoder
+                ->transition(*image.texture,
+                    image.texture->state(),
+                    arp::rhi::ResourceState::ColorAttachment)
+                .ok()) {
+            setFailure(report, "RHI-METAL-SURFACE-TRANSITION-FAILED");
+            return false;
+        }
+        auto render = encoder->beginRenderPass(pass);
+        if (!render || !render.value()->end().ok()
+            || !encoder
+                ->transition(*image.texture,
+                    arp::rhi::ResourceState::ColorAttachment,
+                    arp::rhi::ResourceState::Present)
+                .ok()) {
+            setFailure(report, "RHI-METAL-SURFACE-CLEAR-FAILED");
+            return false;
+        }
+        auto commands = encoder->finish();
+        if (!commands) {
+            setFailure(report, commands.status().diagnosticId());
+            return false;
+        }
+        const auto submitted = device.queue().submit(*commands.value());
+        if (!submitted.ok() || !submitted.completion() || !submitted.completion()->wait()) {
+            setFailure(report, "RHI-METAL-SURFACE-SUBMISSION-FAILED");
+            return false;
+        }
+        const auto presented = renderSystem.presentFrame(frame, {submitted.completion()});
         if (!presented.success) {
             setFailure(report, "RHI-METAL-SURFACE-PRESENT-FAILED");
             return false;
         }
         ++report.presentCount;
         ++completedFrames;
+        if (lastPresented)
+            *lastPresented = frame;
     }
     drainEvents(report, platform, window);
     return true;
@@ -124,7 +177,9 @@ bool verifyPresentRefusal(arp::platform::RenderSystem& renderSystem)
         return false;
     core::SharedPtr<const rhi::GpuCompletion> completion;
     {
-        auto creation = device.createCommandEncoder({"PresentRefusalClear"});
+        rhi::CommandEncoderDesc recording{"PresentRefusalClear"};
+        recording.maxResourceOwners = 1u; // The acquired swapchain image.
+        auto creation = device.createCommandEncoder(recording);
         if (!creation)
             return false;
         auto encoder = std::move(creation).takeValue();
@@ -313,8 +368,9 @@ bool runWindowScenario(
     drainEvents(report, platform, window);
     report.focus = report.focusLostEvents > 0u && report.focusGainedEvents > 0u;
     if (!report.focus) {
+        // Preserve the focus gap while exercising the independent loss and
+        // duplicate-present checks in the current graphical session.
         setFailure(report, "RHI-METAL-FOCUS-TRANSITION-NOT-OBSERVED");
-        return false;
     }
 
     const auto lost = renderSystem.swapchain()->setSurfaceAvailable(false);
@@ -329,19 +385,18 @@ bool runWindowScenario(
         return false;
     }
 
-    const auto reuseFrame = renderSystem.acquireFrame();
-    if (!reuseFrame.success) {
+    arp::rhi::AcquiredFrame reuseFrame;
+    if (!runFrames(renderSystem, platform, window, report, 1u, &reuseFrame)) {
         setFailure(report, "RHI-METAL-PRESENT-REUSE-SETUP-FAILED");
         return false;
     }
-    const auto firstPresent = renderSystem.presentFrame(reuseFrame);
     const auto secondPresent = renderSystem.presentFrame(reuseFrame);
-    report.presentReuseRejected = firstPresent.success && !secondPresent.success;
+    report.presentReuseRejected = !secondPresent.success;
     if (!report.presentReuseRejected) {
         setFailure(report, "RHI-METAL-PRESENT-REUSE-NOT-REJECTED");
         return false;
     }
-    return true;
+    return report.focus;
 }
 
 void writeReport(const Report& report, const bool success)

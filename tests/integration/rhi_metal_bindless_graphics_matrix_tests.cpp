@@ -158,7 +158,7 @@ public:
         arp::core::pmr::String diagnostic;
         assert(bytes == buffer.desc().sizeBytes);
         assert(arp::rhi_metal::writeMetalRhiNativeBuffer(
-            arp::rhi_metal::metalRhiNativePayloadFor(buffer), data, bytes, 0u, bytes, diagnostic));
+            arp::rhi_metal::metalRhiNativePayloadFor(buffer), data, bytes, 0u, bytes));
     }
 
     template <class Table>

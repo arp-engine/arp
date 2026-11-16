@@ -24,11 +24,117 @@
 #include "rhi/semantics/vertex_input_validation.h"
 #include "rhi/semantics/viewport_scissor_validation.h"
 
+#include <array>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <utility>
 
 namespace arp::rhi_vulkan {
 
 namespace {
+
+// Explicit diagnostic recording only: fixed storage, no per-command logging or
+// allocation. Totals are inclusive; draw substeps must not be added to draw.
+class VulkanGraphicsCpuDiagnostic final {
+public:
+    enum Operation {
+        Pipeline,
+        Vertex,
+        Index,
+        Descriptor,
+        Push,
+        Draw,
+        Bindings,
+        IndexRange,
+        VertexRange,
+        RetainIndex,
+        NativeDraw,
+        Count
+    };
+
+    class Scope final {
+    public:
+        Scope(VulkanGraphicsCpuDiagnostic& owner, Operation operation)
+            : owner_(owner.enabled_ ? &owner : nullptr), operation_(operation)
+        {
+            if (owner_)
+                started_ = Clock::now();
+        }
+
+        ~Scope()
+        {
+            if (!owner_)
+                return;
+            const double ms =
+                std::chrono::duration<double, std::milli>(Clock::now() - started_).count();
+            auto& value = owner_->values_[operation_];
+            ++value.calls;
+            value.total += ms;
+            value.maximum = std::max(value.maximum, ms);
+        }
+
+        Scope(const Scope&) = delete;
+        Scope& operator=(const Scope&) = delete;
+
+    private:
+        using Clock = std::chrono::steady_clock;
+        VulkanGraphicsCpuDiagnostic* owner_;
+        Operation operation_;
+        Clock::time_point started_;
+    };
+
+    void report(std::string_view label) const
+    {
+        if (!enabled_)
+            return;
+        static constexpr std::array names{"pipeline",
+            "vertex",
+            "index",
+            "descriptor",
+            "push",
+            "draw",
+            "draw-bindings",
+            "draw-index-range",
+            "draw-vertex-range",
+            "draw-retain-index",
+            "draw-native"};
+        // One write per pass. cerr's unitbuf would flush every field and turn
+        // diagnostic formatting into a large apparent pass-recording cost.
+        std::array<char, 4096> text;
+        auto written = std::snprintf(text.data(),
+            text.size(),
+            "[vulkan-graphics-cpu] pass=%.*s",
+            int(std::min(label.size(), std::size_t{256})),
+            label.data());
+        if (written < 0 || std::size_t(written) >= text.size())
+            return;
+        auto used = std::size_t(written);
+        for (std::size_t i = 0; i < values_.size(); ++i) {
+            written = std::snprintf(text.data() + used,
+                text.size() - used,
+                " %s=%g,%llu,%g",
+                names[i],
+                values_[i].total,
+                static_cast<unsigned long long>(values_[i].calls),
+                values_[i].maximum);
+            if (written < 0 || std::size_t(written) >= text.size() - used)
+                return;
+            used += std::size_t(written);
+        }
+        text[used++] = '\n';
+        std::fwrite(text.data(), 1, used, stderr);
+    }
+
+private:
+    struct Value {
+        double total = 0, maximum = 0;
+        std::uint64_t calls = 0;
+    };
+
+    inline static const bool enabled_ = std::getenv("ARP_VULKAN_RECORD_CPU_DIAG") != nullptr;
+    std::array<Value, Count> values_{};
+};
 
 rhi::CommandValidationResult commandOk(std::uint32_t count)
 {
@@ -98,6 +204,8 @@ public:
 
     rhi::CommandValidationResult setPipeline(const rhi::RenderPipeline& pipeline) override
     {
+        VulkanGraphicsCpuDiagnostic::Scope cpu(
+            cpuDiagnostic_, VulkanGraphicsCpuDiagnostic::Pipeline);
         if (const auto status = active_.validate(); !status)
             return rhi::CommandValidationResult::failure(status, commandCount_);
         if (originalPass_)
@@ -107,7 +215,6 @@ public:
         if (boundSnapshot_) {
             return commandFail("RHI-BINDLESS-PIPELINE-CHANGE-AFTER-SNAPSHOT", commandCount_);
         }
-        indirectAccesses_.clear();
         if (pipeline.nativeHandleExposedToUpperLayer()) {
             return commandFail("Vulkan RHI render pipeline exposed native handle", 0);
         }
@@ -131,32 +238,42 @@ public:
         if (const auto* id = vulkanRhiRenderPassPipelineDiagnostic(
                 pipeline, passDescriptor(), subpassIndex_, vertexBuffers, vertexInput))
             return commandFail(id, commandCount_);
+        const auto candidate = vulkanRhiNativePayload(pipeline);
+        if (!candidate)
+            return commandFail("RHI-VULKAN-NATIVE-PIPELINE-PAYLOAD-MISSING", commandCount_);
+        if (const auto* id = nativePayload_->graphicsPipelineBindingDiagnostic(*candidate))
+            return commandFail(id, commandCount_);
+        // The indexed report owns strings/vectors. Prepare its copy before any
+        // irreversible native bind; ordinary pipelines never copy it.
+        std::optional<rhi::PipelineValidationReport> candidateReport;
         if (authorization) {
+            candidateReport.emplace(pipeline.validationReport());
             std::pmr::string retentionDiagnostic;
             if (!nativePayload_->retainIndexedPipeline(authorization, retentionDiagnostic))
                 return commandFail(retentionDiagnostic, 0);
         }
-        pipelineLayout_ = pipeline.layout();
-        shaderReflection_ = &pipeline.shaderReflection();
-        pushBinding_ = pipeline.pushConstantBinding();
-        nativeRenderPipeline_ = vulkanRhiNativePayload(pipeline);
-        if (const auto* id = nativePayload_->retainResource(nativeRenderPipeline_))
+        if (const auto* id = nativePayload_->retainResource(candidate))
             return commandFail(id, commandCount_);
         std::pmr::string diagnostics;
-        if (!nativePayload_->recordGraphicsPipelineBind(*nativeRenderPipeline_, diagnostics)) {
+        if (!nativePayload_->recordGraphicsPipelineBind(*candidate, diagnostics)) {
             return commandFail(diagnostics.empty()
                     ? "Vulkan RHI native graphics bind requires a native pipeline"
                     : diagnostics,
                 0);
         }
+        pipelineLayout_ = pipeline.layout();
+        shaderReflection_ = &pipeline.shaderReflection();
+        pushBinding_ = pipeline.pushConstantBinding();
+        nativeRenderPipeline_ = candidate;
+        indirectAccesses_.clear();
         activeAuthorization_ = authorization;
         activePipeline_ = &pipeline;
         vertexBuffers_ = std::move(vertexBuffers);
         vertexInput_ = std::move(vertexInput);
         pipelineBound_ = true;
-        boundDescriptors_.reset();
+        boundDescriptors_.resetBindings();
         if (authorization)
-            activePipelineReport_ = pipeline.validationReport();
+            activePipelineReport_ = std::move(*candidateReport);
         return commandOk(++commandCount_);
     }
 
@@ -353,6 +470,7 @@ public:
     rhi::CommandValidationResult bindVertexBuffer(
         std::uint32_t slot, const rhi::GpuBuffer& buffer, std::uint64_t offsetBytes) override
     {
+        VulkanGraphicsCpuDiagnostic::Scope cpu(cpuDiagnostic_, VulkanGraphicsCpuDiagnostic::Vertex);
         if (const auto status = active_.validate(); !status)
             return rhi::CommandValidationResult::failure(status, commandCount_);
         if (originalPass_)
@@ -387,6 +505,7 @@ public:
     rhi::CommandValidationResult bindIndexBuffer(
         const rhi::GpuBuffer& buffer, rhi::IndexFormat format, std::uint64_t offsetBytes) override
     {
+        VulkanGraphicsCpuDiagnostic::Scope cpu(cpuDiagnostic_, VulkanGraphicsCpuDiagnostic::Index);
         if (const auto status = active_.validate(); !status)
             return rhi::CommandValidationResult::failure(status, commandCount_);
         if (originalPass_)
@@ -427,6 +546,8 @@ public:
         const std::uint32_t* dynamicOffsets,
         std::uint32_t dynamicOffsetCount) override
     {
+        VulkanGraphicsCpuDiagnostic::Scope cpu(
+            cpuDiagnostic_, VulkanGraphicsCpuDiagnostic::Descriptor);
         if (const auto status = active_.validate(); !status)
             return rhi::CommandValidationResult::failure(status, commandCount_);
         if (originalPass_) {
@@ -446,13 +567,15 @@ public:
         if (set.stats().nativeHandleExposedToUpperLayer) {
             return commandFail("Vulkan RHI descriptor set exposed native handle", 0);
         }
-        const auto resources = rhi::validateDescriptorResources(
-            set, rhi::DescriptorContentRequirement::WrittenElements);
+        const auto resources = validateVulkanDescriptorBinding(set, active_.validationMode());
         if (!resources.success)
             return commandFail(resources.diagnostics, commandCount_);
         if (!nativePayload_) {
             return commandFail("RHI-VULKAN-NATIVE-RENDER-PASS-PAYLOAD-MISSING", 0);
         }
+        const auto layout = boundDescriptors_.validateSetLayout(pipelineLayout_, setIndex, set);
+        if (!layout.success)
+            return commandFail(layout.diagnostics, commandCount_);
         const auto dynamicValidation =
             rhi::validateDynamicOffsetArguments(set.layout(), dynamicOffsets, dynamicOffsetCount);
         if (!dynamicValidation.success) {
@@ -495,6 +618,7 @@ public:
         std::uint32_t sizeBytes,
         const void* data) override
     {
+        VulkanGraphicsCpuDiagnostic::Scope cpu(cpuDiagnostic_, VulkanGraphicsCpuDiagnostic::Push);
         if (const auto status = active_.validate(); !status)
             return rhi::CommandValidationResult::failure(status, commandCount_);
         if (originalPass_)
@@ -564,6 +688,7 @@ public:
         std::int32_t vertexOffset,
         std::uint32_t firstInstance) override
     {
+        VulkanGraphicsCpuDiagnostic::Scope cpu(cpuDiagnostic_, VulkanGraphicsCpuDiagnostic::Draw);
         if (const auto status = active_.validate(); !status)
             return rhi::CommandValidationResult::failure(status, commandCount_);
         if (originalPass_)
@@ -571,8 +696,12 @@ public:
         if (activeAuthorization_ && !boundSnapshot_) {
             return commandFail("RHI-BINDLESS-RECORD-SNAPSHOT-REQUIRED", commandCount_);
         }
-        if (const auto bindings = validateDrawBindings(); !bindings)
-            return bindings;
+        {
+            VulkanGraphicsCpuDiagnostic::Scope part(
+                cpuDiagnostic_, VulkanGraphicsCpuDiagnostic::Bindings);
+            if (const auto bindings = validateDrawBindings(); !bindings)
+                return bindings;
+        }
         if (indexCount == 0) {
             return commandFail("Vulkan RHI draw indexed requires indices", 0);
         }
@@ -588,6 +717,8 @@ public:
             return commandFail("RHI-VULKAN-INDEX-BUFFER-RANGE", commandCount_);
         rhi::IndexInputConsumptionContract::DrawRange fetch;
         if (!vertexBuffers_->empty()) {
+            VulkanGraphicsCpuDiagnostic::Scope part(
+                cpuDiagnostic_, VulkanGraphicsCpuDiagnostic::IndexRange);
             if (ordinaryIndexContent_) {
                 if (const auto* id = ordinaryIndexContent_->analyze(indexFormat_,
                         indexOffset_,
@@ -610,13 +741,22 @@ public:
                                fetch))
                 return commandFail(id, commandCount_);
         }
-        if (const auto* id = validateVertexStreams(
-                fetch.vertexCount, fetch.firstVertex, instanceCount, firstInstance))
-            return commandFail(id, commandCount_);
-        if (ordinaryIndexContent_)
+        {
+            VulkanGraphicsCpuDiagnostic::Scope part(
+                cpuDiagnostic_, VulkanGraphicsCpuDiagnostic::VertexRange);
+            if (const auto* id = validateVertexStreams(
+                    fetch.vertexCount, fetch.firstVertex, instanceCount, firstInstance))
+                return commandFail(id, commandCount_);
+        }
+        if (ordinaryIndexContent_) {
+            VulkanGraphicsCpuDiagnostic::Scope part(
+                cpuDiagnostic_, VulkanGraphicsCpuDiagnostic::RetainIndex);
             if (const auto* id = nativePayload_->retainIndexContent(*ordinaryIndexContent_))
                 return commandFail(id, commandCount_);
+        }
         std::pmr::string diagnostics;
+        VulkanGraphicsCpuDiagnostic::Scope native(
+            cpuDiagnostic_, VulkanGraphicsCpuDiagnostic::NativeDraw);
         if (!nativePayload_->recordDrawIndexed(
                 indexCount, instanceCount, firstIndex, vertexOffset, firstInstance, diagnostics)) {
             return commandFail(diagnostics, 0);
@@ -870,6 +1010,7 @@ public:
             activeAuthorization_.reset();
         }
         endAttempt.commit();
+        cpuDiagnostic_.report(passDescriptor().label);
         return commandOk(++commandCount_);
     }
 
@@ -919,7 +1060,8 @@ private:
         const auto inspect = [&](const auto& object) {
             return validateVulkanDescriptorConsumption(object,
                 nativePayload_ ? nativePayload_->recordingJournal() : nullptr,
-                stateDiagnostic);
+                stateDiagnostic,
+                active_.validationMode());
         };
         const auto descriptors = activeAuthorization_
             ? boundDescriptors_.validateLiveBindings()
@@ -971,6 +1113,7 @@ private:
         return originalPass_ ? originalPass_->desc() : passDesc_;
     }
 
+    VulkanGraphicsCpuDiagnostic cpuDiagnostic_;
     rhi::BoundDescriptorSlots boundDescriptors_;
     std::uint32_t& commandCount_;
     rhi::RecordingPassScope active_;

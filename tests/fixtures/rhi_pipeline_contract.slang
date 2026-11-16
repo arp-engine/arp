@@ -19,7 +19,6 @@ struct RhiPipelinePushConstants
 [[vk::binding(0, 1)]] Texture2D<float4> materialTexture;
 [[vk::push_constant]] RhiPipelinePushConstants pc;
 
-groupshared uint computeScratch;
 
 struct VertexOutput
 {
@@ -46,6 +45,8 @@ float4 fsMain(VertexOutput input) : SV_Target
 [numthreads(1, 1, 1)]
 void csMain(uint3 dispatchId : SV_DispatchThreadID)
 {
-    computeScratch = asuint(pc.data0.x);
-    GroupMemoryBarrierWithGroupSync();
+    // Keep a compute-side push-constant use and synchronization without
+    // threadgroup storage leaking into the combined graphics MSL module.
+    if (pc.data0.x != 0.0f)
+        GroupMemoryBarrierWithGroupSync();
 }

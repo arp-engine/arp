@@ -128,7 +128,7 @@ public:
                     .maxSourceOwners[static_cast<std::size_t>(CommandReferenceDomain::Buffer)] = 1u;
                 admission.maxCpuBytes.fill(cpu);
                 const OriginalCommandResourceSources::Source source{lease};
-                auto sourceQuota = core::makeShared<core::CpuMemoryQuota>(cpu);
+                const auto sourceQuota = lease->originalMetadataQuota();
                 auto inventory = OriginalCommandResourceSources::prepareOriginal(
                     &source, 1u, admission, sourceQuota, id);
                 assert(inventory && !id);

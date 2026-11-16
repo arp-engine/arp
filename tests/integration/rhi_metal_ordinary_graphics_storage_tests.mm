@@ -278,8 +278,12 @@ void execute(const char* vs, const char* fs, bool transition, bool dropped)
         assert(core::defaultCpuAllocator().stats().allocationCount == allocations);
         const auto reject = [&](const char* expected) {
             assert(!command->recordDraw(3u, 1u, 0u, 0u, f.diagnostic));
+            if (f.diagnostic.find(expected) == f.diagnostic.npos)
+                std::fprintf(stderr, "Expected %s: %s\n", expected, f.diagnostic.c_str());
             assert(f.diagnostic.find(expected) != f.diagnostic.npos);
             assert(!command->recordOrdinaryPreparedGraphicsBinding(first, f.diagnostic));
+            if (f.diagnostic.find(expected) == f.diagnostic.npos)
+                std::fprintf(stderr, "Expected %s: %s\n", expected, f.diagnostic.c_str());
             assert(f.diagnostic.find(expected) != f.diagnostic.npos);
             assert(command->retentionStorage()->resourceOwnerCount() == initial
                 && !command->recordingPoisoned());
@@ -297,7 +301,7 @@ void execute(const char* vs, const char* fs, bool transition, bool dropped)
         reject("CAPTURE-MISMATCH");
         element.graphicsBufferRanges = captured;
         element.bufferOffsetBytes = 4u;
-        reject("OFFSET-DOMAIN-UNIMPLEMENTED");
+        reject("OFFSET-RANGE");
         element.bufferOffsetBytes = 0u;
         auto& facts = f.provider->native()->graphicsBufferFacts[1];
         const auto saved = facts.entries[0];
@@ -306,13 +310,20 @@ void execute(const char* vs, const char* fs, bool transition, bool dropped)
         facts.entries[0] = saved;
         auto& resource = const_cast<ShaderPackageDesc&>(f.provider->interface())
                              .reflection.descriptorBindings.front();
+        const auto auditFrozenReflection = [&] {
+            assert(first->validateObservation(CommandValidationMode::Runtime).success
+                && first->validateExecutionDomain(false).success);
+            const auto audit = first->validateObservation(CommandValidationMode::Full);
+            assert(!audit.success
+                && audit.diagnostics.find("REFLECTION-CAPTURE-MISMATCH") != audit.diagnostics.npos);
+        };
         const auto type = resource.type;
         resource.type = DescriptorType::StorageBuffer;
-        reject("RESOURCE-DOMAIN-UNIMPLEMENTED");
+        auditFrozenReflection();
         resource.type = type;
         const auto count = resource.arrayCount;
         resource.arrayCount = 2u;
-        reject("REFLECTION-CAPTURE-MISMATCH");
+        auditFrozenReflection();
         resource.arrayCount = count;
         const auto retryAllocations = core::defaultCpuAllocator().stats().allocationCount;
         assert(command->recordOrdinaryPreparedGraphicsBinding(second, f.diagnostic) == transition);

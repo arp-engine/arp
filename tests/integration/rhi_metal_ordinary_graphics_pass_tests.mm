@@ -169,6 +169,8 @@ int main(int argc, char** argv)
             CommandEncoderDesc initialization{"OrdinaryScalarInitialize"};
             initialization.maxStagingUploads =
                 1u + (mode ? static_cast<std::uint32_t>(extraTextures.size()) : 0u);
+            // Each upload retains its destination texture and staging buffer.
+            initialization.maxResourceOwners = 2u * initialization.maxStagingUploads;
             initialization.maxStagingUploadMetadataBytes =
                 CommandEncoderDesc::stagingUploadMetadataBytesRequired(
                     initialization.maxStagingUploads);
@@ -300,22 +302,38 @@ int main(int argc, char** argv)
             auto& reflected = const_cast<ShaderPackageDesc&>(f.graphics.provider->interface())
                                   .reflection.descriptorBindings.front();
             const auto originalReflection = reflected;
-            for (const auto type :
-                {DescriptorType::ReadOnlyStorageBuffer, DescriptorType::UniformBuffer}) {
-                reflected.type = type;
-                rejectRecording("REFLECTION-CAPTURE-MISMATCH");
-                reflected = originalReflection;
-            }
-            for (const auto type : {DescriptorType::StorageBuffer,
+            const auto auditFrozenReflection = [&] {
+                assert(binding->validateObservation(CommandValidationMode::Runtime).success
+                    && binding->validateExecutionDomain(false).success);
+                const auto audit = binding->validateObservation(CommandValidationMode::Full);
+                assert(!audit.success
+                    && audit.diagnostics.find("REFLECTION-CAPTURE-MISMATCH")
+                        != audit.diagnostics.npos);
+            };
+            for (const auto type : {DescriptorType::ReadOnlyStorageBuffer,
+                     DescriptorType::UniformBuffer,
+                     DescriptorType::StorageBuffer,
                      DescriptorType::StorageTexture,
                      DescriptorType::InputAttachment}) {
                 reflected.type = type;
-                rejectRecording("RESOURCE-DOMAIN-UNIMPLEMENTED");
+                auditFrozenReflection();
                 reflected = originalReflection;
             }
             reflected.depthTexture = true;
-            rejectRecording("RESOURCE-DOMAIN-UNIMPLEMENTED");
+            auditFrozenReflection();
             reflected = originalReflection;
+            // Native reflection facts are immutable creation data. Sabotage is
+            // audited only when the fixture explicitly requests Full validation.
+            auto fullBudget = f.graphics.budget();
+            fullBudget.validationMode = CommandValidationMode::Full;
+            binding = MetalRhiOrdinaryPreparedGraphicsBinding::prepare(f.graphics.provider,
+                *f.graphics.set,
+                f.graphics.setIndex(),
+                f.graphics.registry,
+                fullBudget,
+                f.graphics.quota,
+                f.graphics.diagnostic);
+            assert(binding);
             native.graphicsTextureFactsVersion = 0u;
             rejectRecording("TEXTURE-FACTS-UNQUERIED");
             native.graphicsTextureFactsVersion = 1u;
@@ -351,6 +369,7 @@ int main(int argc, char** argv)
                 rejectRecording("RESOURCE-DOMAIN-UNIMPLEMENTED");
                 sampler->comparisonEnabled = false;
             }
+            binding = f.graphics.prepare(); // Return to Runtime for dynamic and allocation checks.
             auto replacement = f.graphics.device
                                    ->createTexture({"NativeIdentityReplacement",
                                        {1u, 1u, 1u},
@@ -400,6 +419,23 @@ int main(int argc, char** argv)
             mutations([&] {
                 rejectConsumption("RESOURCE-NATIVE-IDENTITY-MISMATCH");
             });
+            // The complete immutable native owner projection is a Full audit.
+            // Runtime resource-identity failures were exercised above.
+            identityCommand->abandonUnsubmitted();
+            identityCommand.reset();
+            binding = MetalRhiOrdinaryPreparedGraphicsBinding::prepare(f.graphics.provider,
+                *f.graphics.set,
+                f.graphics.setIndex(),
+                f.graphics.registry,
+                fullBudget,
+                f.graphics.quota,
+                f.graphics.diagnostic);
+            assert(binding);
+            identityCommand = command(128u);
+            assert(identityCommand->recordOrdinaryPreparedRenderPassBegin(
+                pass, binding, f.graphics.diagnostic));
+            assert(identityCommand->retentionStorage()->resourceOwnerCount() == admittedOwners
+                && identityCommand->stats()->nativeArgumentBufferReuseCount == admittedReuse);
             const auto otherNative =
                 metalRhiNativePayloadFor(*replacementSampler)->resource.nativeObject;
             const auto ownerPipeline = binding->provider()->native();
@@ -463,6 +499,7 @@ int main(int argc, char** argv)
             std::printf(
                 "ordinary Graphics native identity: mode=%u all scalar/array/sampler elements and generated storage reject before begin/bind/draw mutation\n",
                 mode);
+            binding = f.graphics.prepare();
             auto probe = command(128u);
             assert(
                 probe->recordOrdinaryPreparedRenderPassBegin(pass, binding, f.graphics.diagnostic));
@@ -499,11 +536,14 @@ int main(int argc, char** argv)
                         binding, f.graphics.diagnostic));
                 const auto reuse = recorded->stats()->nativeArgumentBufferReuseCount;
                 native.graphicsTextureFacts[factIndex].scalarDataType = MTLDataTypeUInt;
-                assert(!recorded->recordDraw(3u, 1u, 0u, 0u, f.graphics.diagnostic));
-                assert(!recorded->recordOrdinaryPreparedGraphicsBinding(
+                // Runtime consumes frozen texture ABI; Full sabotage rejection
+                // was checked above. Dynamic identities remain checked here.
+                assert(recorded->recordDraw(3u, 1u, 0u, 0u, f.graphics.diagnostic));
+                assert(recorded->recordOrdinaryPreparedGraphicsBinding(
                     binding, f.graphics.diagnostic));
                 assert(recorded->retentionStorage()->resourceOwnerCount() == owners
-                    && recorded->stats()->nativeArgumentBufferReuseCount == reuse);
+                    && recorded->stats()->nativeArgumentBufferReuseCount
+                        == reuse + binding->payload()->argumentCount);
                 native.graphicsTextureFacts[factIndex] = originalFact;
                 assert(recorded->recordDraw(3u, 1u, 0u, 0u, f.graphics.diagnostic));
                 assert(recorded->recordRenderPassEnd(f.graphics.diagnostic));
@@ -524,8 +564,14 @@ int main(int argc, char** argv)
                                     ResourceState::CopyDst})
                                 .takeValue();
             assert(readback);
-            auto copy = createMetalRhiNativeCommandPayload(
-                "OrdinaryReadback", f.graphics.registry, &f.graphics.diagnostic);
+            auto copy = createMetalRhiNativeCommandPayload("OrdinaryReadback",
+                f.graphics.registry,
+                &f.graphics.diagnostic,
+                0u,
+                0u,
+                0u,
+                {},
+                2u);
             assert(copy);
             assert(copy->recordBlitPassBegin(f.graphics.diagnostic));
             TextureToBufferCopyDesc copyDesc;

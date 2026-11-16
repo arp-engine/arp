@@ -184,6 +184,54 @@ void combining_marks_and_complex_scripts_fail_deterministically()
             "UI text layout fallback chain exhausted for font token: font.ui.body; last diagnostic: UI font does not contain the requested glyph"));
 }
 
+void changing_counters_reuse_metrics_without_changing_layout()
+{
+    namespace ui = arp::renderer::ui;
+    auto faces = arp::tests::preparedUiFontFaces("font.ui.body");
+    arp::ui::UiFontFaceCache faceCache;
+    ui::TextLayoutCache cached(faces), reference(faces, {0});
+    cached.setFontFaceCache(&faceCache);
+    reference.setFontFaceCache(&faceCache);
+    for (auto value : {"10", "01", "11", "100"}) {
+        const auto key = layoutKey(value);
+        const auto a = cached.resolve(key), b = reference.resolve(key);
+        assert(a.ok() && b.ok());
+        assert(a.run().widthPx == b.run().widthPx && a.run().heightPx == b.run().heightPx);
+        assert(a.run().glyphQuads.size() == b.run().glyphQuads.size());
+        for (std::size_t i = 0; i < a.run().glyphQuads.size(); ++i) {
+            const auto& x = a.run().glyphQuads[i];
+            const auto& y = b.run().glyphQuads[i];
+            assert(x.glyph == y.glyph && x.advanceX == y.advanceX);
+            assert(x.localRect.x == y.localRect.x && x.localRect.y == y.localRect.y
+                && x.localRect.width == y.localRect.width
+                && x.localRect.height == y.localRect.height);
+        }
+    }
+    assert(cached.glyphMetricCount() == 2 && cached.glyphMetricMissCount() == 2
+        && cached.glyphMetricHitCount() == 7 && reference.glyphMetricCount() == 0);
+    auto key = layoutKey("10");
+    key.sizePx *= 2;
+    assert(cached.resolve(key).ok() && cached.glyphMetricCount() == 4);
+    key.renderMode = ui::GlyphRenderMode::Sdf;
+    assert(cached.resolve(key).ok() && cached.glyphMetricCount() == 6);
+
+    // Rebinding the face/cache must reject stale metrics, including a source
+    // reloaded under the same font token. Failures are not memoized.
+    cached.setFontFaceCache(&faceCache);
+    assert(cached.glyphMetricCount() == 0 && cached.glyphMetricHitCount() == 0);
+    assert(cached.resolve(key).ok());
+    arp::tests::setCorruptUiFontSource(faces[0]);
+    cached.setFontFaces(faces);
+    assert(cached.glyphMetricCount() == 0 && !cached.resolve(key).ok());
+    assert(cached.glyphMetricCount() == 0 && !cached.resolve(key).ok());
+
+    ui::TextLayoutCache bounded(arp::tests::preparedUiFontFaces("font.ui.body"), {2});
+    for (auto value : {"01", "23", "45", "67", "89", "01"}) {
+        assert(bounded.resolve(layoutKey(value)).ok());
+        assert(bounded.glyphMetricCount() <= 2);
+    }
+}
+
 } // namespace
 
 int main()
@@ -195,5 +243,6 @@ int main()
     unsupported_text_layout_semantics_fail_deterministically();
     utf8_latin_requires_explicit_capability_and_decodes_to_codepoints();
     combining_marks_and_complex_scripts_fail_deterministically();
+    changing_counters_reuse_metrics_without_changing_layout();
     return 0;
 }

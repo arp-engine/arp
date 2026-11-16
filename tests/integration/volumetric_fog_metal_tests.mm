@@ -85,6 +85,12 @@ public:
         float maxIntegralError = 0, maxCompositeError = 0;
         for (unsigned frame = 0; frame != 3; ++frame) {
             render_graph::FrameGraph graph(*device_);
+            CommandEncoderDesc recording{"FogValidation"};
+            // Explicit fixture envelope for clear, inject, integrate, composite,
+            // history resources, descriptor encodings and the readback copy.
+            recording.maxResourceOwners = 64u;
+            recording.maxDescriptorStorageBytes = 64u * 1024u;
+            graph.setCommandEncoderDesc(recording);
             const auto color = graph.createTransientTexture({"Fog.TestColor",
                 {64, 48, 1},
                 TextureFormat::Rgba16Float,

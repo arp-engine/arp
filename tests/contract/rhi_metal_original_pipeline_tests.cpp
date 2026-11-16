@@ -1,3 +1,4 @@
+#include "../fixtures/conformance_graph_recorder.h"
 #include "rhi/backends/metal/metal_backend_objects.h"
 #include "rhi/backends/metal/metal_compute_workgroup_limits.h"
 #include "rhi/backends/metal/metal_native_features.h"
@@ -8,7 +9,6 @@
 #include "rhi/frontend/pipeline/pipeline_single_entry_input.h"
 #include "rhi/frontend/pipeline/pipeline_state_copy.h"
 #include "rhi/semantics/pipeline_creation_lowering.h"
-#include "tests/fixtures/conformance_graph_recorder.h"
 
 #include <cassert>
 #include <cstdio>

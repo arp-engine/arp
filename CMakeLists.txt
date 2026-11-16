@@ -412,6 +412,7 @@ add_library(arp_core_foundation
     src/core/memory/cpu_allocator.cpp
     src/core/system/process_runner.cpp
     src/core/system/process_identity_lock.cpp
+    src/core/time/deadline_waiter.cpp
     src/core/concurrency/interactive_thread_scope.cpp
     src/core/diagnostics/log.cpp
     src/core/hash/sha256.cpp
@@ -765,6 +766,7 @@ if(Python3_EXECUTABLE AND SLANGC_EXECUTABLE AND SPIRV_REFLECT_EXECUTABLE
             DEPENDS ${ARP_SHADER_TOOL_INPUT_DEPENDENCIES} ${entry_source_dependency} scripts/compile_shaders.py scripts/shader_bindings_codegen.py scripts/spirv_layout.py arp_fragment_atomic_write_verifier
             VERBATIM)
         list(APPEND single_entry_publications "${publication}")
+        add_custom_target(arp_single_entry_${entry_case}_fixture DEPENDS "${publication}")
         if(NOT entry_case MATCHES "^scalar")
             list(APPEND single_entry_test_args --publication "${publication}")
         endif()
@@ -3968,6 +3970,8 @@ if(TARGET arp_rhi_vulkan)
         COMMAND arp_rhi_vulkan_native_resource_tests --descriptor-liveness)
     add_test(NAME arp_rhi_vulkan_resource_identity_tests
         COMMAND arp_rhi_vulkan_native_resource_tests --resource-identity)
+    add_test(NAME arp_rhi_vulkan_graphics_binding_commit_tests
+        COMMAND arp_rhi_vulkan_native_resource_tests --graphics-binding-commit)
     add_executable(arp_rhi_vulkan_staging_upload_pool_tests
         tests/integration/rhi_vulkan_staging_upload_pool_tests.cpp
     )
@@ -4235,7 +4239,9 @@ if(TARGET arp_rhi_metal)
             add_executable(arp_rhi_metal_ordinary_graphics_provider_tests tests/integration/rhi_metal_ordinary_graphics_provider_tests.cpp)
             target_link_libraries(arp_rhi_metal_ordinary_graphics_provider_tests PRIVATE arp_rhi_metal)
             target_compile_options(arp_rhi_metal_ordinary_graphics_provider_tests PRIVATE -UNDEBUG)
-            add_dependencies(arp_rhi_metal_ordinary_graphics_provider_tests arp_single_entry_shader_fixture)
+            add_dependencies(arp_rhi_metal_ordinary_graphics_provider_tests
+                arp_single_entry_vertexMain_fixture arp_single_entry_fragmentMain_fixture
+                arp_single_entry_shadowVertex_fixture)
             add_test(NAME arp_rhi_metal_ordinary_graphics_provider_tests
                 COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/metal_ordinary_graphics_provider_test.py"
                     --executable $<TARGET_FILE:arp_rhi_metal_ordinary_graphics_provider_tests>
@@ -4246,7 +4252,9 @@ if(TARGET arp_rhi_metal)
             add_executable(arp_rhi_metal_ordinary_graphics_binding_tests tests/integration/rhi_metal_ordinary_graphics_binding_tests.cpp)
             target_link_libraries(arp_rhi_metal_ordinary_graphics_binding_tests PRIVATE arp_rhi_metal)
             target_compile_options(arp_rhi_metal_ordinary_graphics_binding_tests PRIVATE -UNDEBUG)
-            add_dependencies(arp_rhi_metal_ordinary_graphics_binding_tests arp_single_entry_shader_fixture)
+            add_dependencies(arp_rhi_metal_ordinary_graphics_binding_tests
+                arp_single_entry_vertexMain_fixture arp_single_entry_fragmentMain_fixture
+                arp_single_entry_scalarVertex_fixture arp_single_entry_scalarFragment_fixture)
             add_test(NAME arp_rhi_metal_ordinary_graphics_binding_tests COMMAND arp_rhi_metal_ordinary_graphics_binding_tests
                 "${CMAKE_CURRENT_BINARY_DIR}/single-entry-fixture/vertexMain/descriptor_array.vertexMain.entry.yaml"
                 "${CMAKE_CURRENT_BINARY_DIR}/single-entry-fixture/fragmentMain/descriptor_array.fragmentMain.entry.yaml"
@@ -4256,7 +4264,9 @@ if(TARGET arp_rhi_metal)
             add_executable(arp_rhi_metal_ordinary_graphics_pass_tests tests/integration/rhi_metal_ordinary_graphics_pass_tests.mm)
             target_link_libraries(arp_rhi_metal_ordinary_graphics_pass_tests PRIVATE arp_rhi_metal)
             target_compile_options(arp_rhi_metal_ordinary_graphics_pass_tests PRIVATE -UNDEBUG)
-            add_dependencies(arp_rhi_metal_ordinary_graphics_pass_tests arp_single_entry_shader_fixture)
+            add_dependencies(arp_rhi_metal_ordinary_graphics_pass_tests
+                arp_single_entry_scalarVertex_fixture arp_single_entry_scalarFragment_fixture
+                arp_single_entry_vertexMain_fixture arp_single_entry_fragmentMain_fixture)
             add_test(NAME arp_rhi_metal_ordinary_graphics_pass_tests COMMAND arp_rhi_metal_ordinary_graphics_pass_tests
                 "${CMAKE_CURRENT_BINARY_DIR}/single-entry-fixture/scalarVertex/wocc_water_blend.vertexMain.entry.yaml"
                 "${CMAKE_CURRENT_BINARY_DIR}/single-entry-fixture/scalarFragment/wocc_water_blend.fragmentMain.entry.yaml"
@@ -4266,7 +4276,8 @@ if(TARGET arp_rhi_metal)
             add_executable(arp_rhi_metal_ordinary_graphics_storage_tests tests/integration/rhi_metal_ordinary_graphics_storage_tests.mm)
             target_link_libraries(arp_rhi_metal_ordinary_graphics_storage_tests PRIVATE arp_rhi_metal)
             target_compile_options(arp_rhi_metal_ordinary_graphics_storage_tests PRIVATE -UNDEBUG)
-            add_dependencies(arp_rhi_metal_ordinary_graphics_storage_tests arp_single_entry_shader_fixture)
+            add_dependencies(arp_rhi_metal_ordinary_graphics_storage_tests
+                arp_single_entry_storageVertex_fixture arp_single_entry_storageFragment_fixture)
             add_test(NAME arp_rhi_metal_ordinary_graphics_storage_tests COMMAND arp_rhi_metal_ordinary_graphics_storage_tests
                 "${CMAKE_CURRENT_BINARY_DIR}/single-entry-fixture/storageVertex/ordinary_graphics_storage.vertexMain.entry.yaml"
                 "${CMAKE_CURRENT_BINARY_DIR}/single-entry-fixture/storageFragment/ordinary_graphics_storage.fragmentMain.entry.yaml")
@@ -4526,7 +4537,8 @@ if(TARGET arp_rhi_metal)
             set_tests_properties(arp_rhi_metal_ordinary_graphics_uniform_array_tests PROPERTIES TIMEOUT 30 ENVIRONMENT "MTL_DEBUG_LAYER=1")
             target_link_libraries(arp_rhi_metal_ordinary_graphics_vertex_tests PRIVATE arp_rhi_metal)
             target_compile_options(arp_rhi_metal_ordinary_graphics_vertex_tests PRIVATE -UNDEBUG)
-            add_dependencies(arp_rhi_metal_ordinary_graphics_vertex_tests arp_single_entry_shader_fixture)
+            add_dependencies(arp_rhi_metal_ordinary_graphics_vertex_tests
+                arp_single_entry_streamVertex_fixture arp_single_entry_streamFragment_fixture)
             add_test(NAME arp_rhi_metal_ordinary_graphics_vertex_tests COMMAND arp_rhi_metal_ordinary_graphics_vertex_tests
                 "${CMAKE_CURRENT_BINARY_DIR}/single-entry-fixture/streamVertex/vertex_stream_instancing.vertexMain.entry.yaml"
                 "${CMAKE_CURRENT_BINARY_DIR}/single-entry-fixture/streamFragment/vertex_stream_instancing.fragmentMain.entry.yaml")
@@ -4534,7 +4546,8 @@ if(TARGET arp_rhi_metal)
             add_executable(arp_rhi_metal_ordinary_graphics_uniform_tests tests/integration/rhi_metal_ordinary_graphics_uniform_tests.mm)
             target_link_libraries(arp_rhi_metal_ordinary_graphics_uniform_tests PRIVATE arp_rhi_metal)
             target_compile_options(arp_rhi_metal_ordinary_graphics_uniform_tests PRIVATE -UNDEBUG)
-            add_dependencies(arp_rhi_metal_ordinary_graphics_uniform_tests arp_single_entry_shader_fixture)
+            add_dependencies(arp_rhi_metal_ordinary_graphics_uniform_tests
+                arp_single_entry_uniformVertex_fixture arp_single_entry_uniformFragment_fixture)
             add_test(NAME arp_rhi_metal_ordinary_graphics_uniform_tests COMMAND arp_rhi_metal_ordinary_graphics_uniform_tests
                 "${CMAKE_CURRENT_BINARY_DIR}/single-entry-fixture/uniformVertex/ordinary_graphics_uniform.vertexMain.entry.yaml"
                 "${CMAKE_CURRENT_BINARY_DIR}/single-entry-fixture/uniformFragment/ordinary_graphics_uniform.fragmentMain.entry.yaml")
@@ -4542,7 +4555,8 @@ if(TARGET arp_rhi_metal)
             add_executable(arp_rhi_metal_ordinary_graphics_push_tests tests/integration/rhi_metal_ordinary_graphics_push_tests.mm)
             target_link_libraries(arp_rhi_metal_ordinary_graphics_push_tests PRIVATE arp_rhi_metal)
             target_compile_options(arp_rhi_metal_ordinary_graphics_push_tests PRIVATE -UNDEBUG)
-            add_dependencies(arp_rhi_metal_ordinary_graphics_push_tests arp_single_entry_shader_fixture)
+            add_dependencies(arp_rhi_metal_ordinary_graphics_push_tests
+                arp_single_entry_pushVertex_fixture arp_single_entry_pushFragment_fixture)
             add_test(NAME arp_rhi_metal_ordinary_graphics_push_tests COMMAND arp_rhi_metal_ordinary_graphics_push_tests
                 "${CMAKE_CURRENT_BINARY_DIR}/single-entry-fixture/pushVertex/ordinary_graphics_push.vertexMain.entry.yaml"
                 "${CMAKE_CURRENT_BINARY_DIR}/single-entry-fixture/pushFragment/ordinary_graphics_push.fragmentMain.entry.yaml")
@@ -5299,7 +5313,7 @@ endif()
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
     add_executable(arp_rhi_metal_original_pipeline_tests
         tests/contract/rhi_metal_original_pipeline_tests.cpp)
-    target_link_libraries(arp_rhi_metal_original_pipeline_tests PRIVATE arp_rhi_metal arp_rhi)
+    target_link_libraries(arp_rhi_metal_original_pipeline_tests PRIVATE arp_rhi_metal arp_rhi arp_rhi_conformance_graph_fixture)
     target_compile_options(arp_rhi_metal_original_pipeline_tests PRIVATE -UNDEBUG)
     arp_add_mingw_static_runtime(arp_rhi_metal_original_pipeline_tests)
     add_test(NAME arp_rhi_metal_compute_workgroup_limits
@@ -6494,6 +6508,11 @@ if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
     add_executable(arp_interactive_thread_scope_tests tests/unit/interactive_thread_scope_tests.cpp)
     target_include_directories(arp_interactive_thread_scope_tests PRIVATE src)
     target_link_libraries(arp_interactive_thread_scope_tests PRIVATE arp_core_foundation)
+    add_executable(arp_deadline_waiter_tests tests/unit/deadline_waiter_tests.cpp)
+    target_link_libraries(arp_deadline_waiter_tests PRIVATE arp_core_foundation)
+    if(MINGW)
+        target_link_options(arp_deadline_waiter_tests PRIVATE -static-libstdc++ -static-libgcc)
+    endif()
     add_executable(arp_core_process_runner_tests
         tests/unit/core_process_runner_tests.cpp)
     target_include_directories(arp_core_process_runner_tests PRIVATE . src)
@@ -7187,6 +7206,7 @@ if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
     add_test(NAME arp_cpu_allocator_lifetime_tests
         COMMAND arp_cpu_allocator_lifetime_tests)
     add_test(NAME arp_interactive_thread_scope_tests COMMAND arp_interactive_thread_scope_tests)
+    add_test(NAME arp_deadline_waiter_tests COMMAND arp_deadline_waiter_tests)
     add_test(NAME arp_core_process_runner_tests
         COMMAND arp_core_process_runner_tests)
     add_test(NAME arp_animation_pose_blend_tests COMMAND arp_animation_pose_blend_tests)

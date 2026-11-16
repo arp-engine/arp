@@ -4,6 +4,7 @@
 #include "rhi/backends/metal/metal_native_resources.h"
 #include "rhi/backends/metal/metal_resource_ownership.h"
 #include "rhi/frontend/bindless/bindless_compute_binding.h"
+#include "rhi/frontend/model/command_recording_state.h"
 #include "rhi/gpu_descriptors.h"
 
 #include <array>
@@ -166,6 +167,13 @@ struct MetalRhiPreparedFunctionArgumentBuffer {
     MetalRhiNativeResourceObservation preparedNativeIdentity;
 };
 
+struct MetalRhiPreparedBindingLocation {
+    bool active = false;
+    bool array = false;
+    std::uint32_t slot = UINT32_MAX;
+    std::uint32_t argumentIndex = UINT32_MAX;
+};
+
 struct MetalRhiNativePreparedFunctionBindings {
     std::shared_ptr<MetalRhiNativePipelinePayload> pipeline;
     std::shared_ptr<const MetalRhiNativeDescriptorGroupPayload> descriptors;
@@ -173,6 +181,7 @@ struct MetalRhiNativePreparedFunctionBindings {
     rhi::ShaderStage stage = rhi::ShaderStage::None;
     std::shared_ptr<void> function;
     std::uint64_t argumentBytes = 0;
+    core::pmr::Vector<MetalRhiPreparedBindingLocation> locations{&core::defaultCpuMemoryResource()};
     core::pmr::Vector<MetalRhiPreparedFunctionDirectBinding> direct{
         &core::defaultCpuMemoryResource()};
     core::pmr::Vector<MetalRhiPreparedFunctionArgumentBuffer> arrays{
@@ -247,7 +256,8 @@ bool validateMetalRhiNativePreparedComputeBindings(
 
 bool validateMetalRhiNativeGraphicsBindings(
     const std::shared_ptr<const MetalRhiNativePreparedGraphicsBindings>&,
-    core::pmr::String& diagnostic);
+    core::pmr::String& diagnostic,
+    rhi::CommandValidationMode mode = rhi::CommandValidationMode::Full);
 
 // Private preparation prerequisite only; no public Graphics execution ticket.
 std::shared_ptr<const MetalRhiNativePreparedGraphicsBindings> prepareMetalRhiNativeGraphicsBindings(

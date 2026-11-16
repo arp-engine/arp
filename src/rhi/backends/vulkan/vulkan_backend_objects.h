@@ -108,12 +108,19 @@ std::shared_ptr<VulkanRhiNativeResourcePayload> vulkanRhiNativePayload(
 arp::core::UniquePtr<rhi::PipelineLayout> createVulkanRhiPipelineLayout(
     const rhi::PipelineLayoutDesc& desc, rhi::semantics::DirectObjectBudgetLease budgetLease = {});
 
+rhi::ValidationResult validateVulkanDescriptorBinding(
+    const rhi::DescriptorSet&, rhi::CommandValidationMode);
+
 // Ordinary consumption checks the current logical access and the exact
 // recording journal; descriptor shape/revision validation remains shared.
-rhi::ValidationResult validateVulkanDescriptorConsumption(
-    const rhi::DescriptorSet&, const core::MutationJournal*, const char*&);
-rhi::ValidationResult validateVulkanDescriptorConsumption(
-    const rhi::DescriptorTable&, const core::MutationJournal*, const char*&);
+rhi::ValidationResult validateVulkanDescriptorConsumption(const rhi::DescriptorSet&,
+    const core::MutationJournal*,
+    const char*&,
+    rhi::CommandValidationMode);
+rhi::ValidationResult validateVulkanDescriptorConsumption(const rhi::DescriptorTable&,
+    const core::MutationJournal*,
+    const char*&,
+    rhi::CommandValidationMode);
 
 rhi::PipelineValidationReport validateVulkanRhiRenderPipeline(const rhi::RenderPipelineDesc& desc);
 
@@ -176,6 +183,11 @@ std::shared_ptr<VulkanRhiNativeResourcePayload> vulkanRhiNativePayload(
 bool vulkanRhiDescriptorSetContextMatches(const rhi::DescriptorSet&,
     const std::shared_ptr<VulkanRhiRuntime>&,
     const std::shared_ptr<VulkanRhiResourceRegistry>&) noexcept;
+
+// Native descriptor projection only; validates current image-cell proof and
+// plan. It grants no snapshot ownership, authorization or recording permission.
+std::shared_ptr<VulkanRhiNativeResourcePayload> vulkanRhiImageCellPayload(
+    const rhi::DescriptorSet&, const rhi::BindlessLoweringPlan&);
 
 // Cold storage preparation only; does not authorize native recording.
 std::shared_ptr<VulkanRhiNativeResourcePayload> prepareVulkanOriginalImageCellDescriptors(

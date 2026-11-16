@@ -75,9 +75,9 @@ struct MetalRhiNativePipelinePayload {
     void prepareCommandLowering(const rhi::semantics::NativeBackendCapabilityContract&);
     rhi::ValidationResult viewportScissorLowering{
         false, "RHI-METAL-RENDER-PIPELINE-NATIVE-PAYLOAD-MISSING"};
-    std::array<rhi::ValidationResult, 2u> indirectLowering{{
-        {false, "RHI-METAL-RENDER-PIPELINE-NATIVE-PAYLOAD-MISSING"},
-        {false, "RHI-METAL-RENDER-PIPELINE-NATIVE-PAYLOAD-MISSING"}}};
+    std::array<rhi::ValidationResult, 2u> indirectLowering{
+        {{false, "RHI-METAL-RENDER-PIPELINE-NATIVE-PAYLOAD-MISSING"},
+            {false, "RHI-METAL-RENDER-PIPELINE-NATIVE-PAYLOAD-MISSING"}}};
     std::shared_ptr<void> nativeDevice;
     bool shaderModulePayloadPresent = false;
     bool renderPipelinePayloadPresent = false;

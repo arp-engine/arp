@@ -7,6 +7,7 @@
 #include "rhi/backends/metal/metal_device.h"
 #include "rhi/backends/metal/metal_native_sync.h"
 #include "rhi/backends/metal/metal_ordinary_binding.h"
+#include "rhi/backends/metal/metal_resource_ownership.h"
 
 #include <array>
 #include <cassert>
@@ -238,8 +239,8 @@ public:
             assert(views[i]);
         }
         assert(device->writeBuffer(*packed, bytes.data(), bytes.size()).ok());
-        auto command =
-            createMetalRhiNativeCommandPayload("OrdinaryTextureInitialize", registry, &diagnostic);
+        auto command = createMetalRhiNativeCommandPayload(
+            "OrdinaryTextureInitialize", registry, &diagnostic, 0u, 0u, 0u, {}, 4u);
         assert(command);
         assert(command->recordBlitPassBegin(diagnostic));
         for (unsigned i = 0u; i < 3u; ++i) {
@@ -290,7 +291,7 @@ public:
 
     MetalRhiOrdinaryBindingBudget bindingBudget() const
     {
-        return {1u, true, cpuBytes, arrays ? 1u : 0u, arrays ? 4096u : 0u};
+        return {1u, true, cpuBytes, arrays ? 1u : 0u, arrays ? 4096u : 0u, validationMode};
     }
 
     std::shared_ptr<const MetalRhiOrdinaryPreparedComputeBinding> prepare(
@@ -361,6 +362,7 @@ public:
     }
 
     static constexpr std::uint64_t cpuBytes = 65536u;
+    CommandValidationMode validationMode = CommandValidationMode::Runtime;
     const bool arrays, dynamic;
     std::array<std::uint32_t, 2u> offsetA{}, offsetB{};
     const float colors[3][4]{
@@ -470,12 +472,15 @@ public:
     void copy(const std::shared_ptr<MetalRhiNativeCommandPayload>& command, unsigned index)
     {
         TextureToBufferCopyDesc copy;
-        copy.sourceTexture = f.views[index]->id();
+        copy.sourceTexture = f.textures[index]->id();
         copy.destinationBuffer = f.outputs[index]->id();
         copy.bytesPerRow = pitch;
         copy.rowsPerImage = extent.height;
         copy.extent = extent;
-        assert(command->recordBlitTextureToBuffer(copy, f.diagnostic));
+        const bool recorded = command->recordBlitTextureToBuffer(copy, f.diagnostic);
+        if (!recorded)
+            std::fprintf(stderr, "Storage image readback: %s\n", f.diagnostic.c_str());
+        assert(recorded);
     }
 
     void verify(unsigned index)
@@ -914,6 +919,50 @@ void verifyRecordingIdentityAndFailureCleanup()
         "OFFSET-COUNT");
 }
 
+// Corrupt only a frozen logical mapping, while retaining the actual prepared
+// locations/native payload. Runtime consumes the prepared mapping; Full audits
+// the source independently. Public lifetime/revision mutations reject in both.
+void verifyRecordingValidationMode(bool arrays)
+{
+    for (const auto mode : {CommandValidationMode::Runtime, CommandValidationMode::Full}) {
+        OrdinaryFixture f(arrays);
+        f.validationMode = mode;
+        auto input = f.prepare(0u);
+        auto output = arrays ? f.prepare(1u) : nullptr;
+        auto command = f.command(64u);
+        assert(command->recordComputePassBegin(f.diagnostic));
+        assert(command->recordOrdinaryPreparedComputeBinding(input, f.diagnostic));
+        if (output)
+            assert(command->recordOrdinaryPreparedComputeBinding(output, f.diagnostic));
+        auto native = metalRhiNativePayloadFor(*f.pipeline);
+        assert(!native->metalBindingSpace.empty());
+        auto& mapping = native->metalBindingSpace.front();
+        const auto slot = mapping.metalSlot;
+        mapping.metalSlot = UINT32_MAX;
+        const auto allocations = core::defaultCpuAllocator().stats().allocationCount;
+        const bool rebound = command->recordOrdinaryPreparedComputeBinding(input, f.diagnostic);
+        assert(rebound == (mode == CommandValidationMode::Runtime));
+        for (unsigned repeat = 0u; repeat < 32u; ++repeat) {
+            const bool recorded = command->recordDispatch(arrays ? 6u : 1u, 1u, 1u, f.diagnostic);
+            assert(recorded == (mode == CommandValidationMode::Runtime));
+        }
+        if (mode == CommandValidationMode::Runtime)
+            assert(core::defaultCpuAllocator().stats().allocationCount == allocations);
+        mapping.metalSlot = slot;
+        f.dispatch(command);
+        assert(command->recordComputePassEnd(f.diagnostic));
+        f.submit(command);
+        f.verify(0u);
+        f.writeInputs(false, 0u);
+        for (const auto selected : {CommandValidationMode::Runtime, CommandValidationMode::Full})
+            assert(!input->validateObservation(selected).success);
+        input = f.prepare(0u);
+        f.arena->reset();
+        for (const auto selected : {CommandValidationMode::Runtime, CommandValidationMode::Full})
+            assert(!input->validateObservation(selected).success);
+    }
+}
+
 void verifyPreviouslyBoundSetsAndPipelineSwitch()
 {
     OrdinaryFixture f(true);
@@ -1030,7 +1079,8 @@ void verifyStorageImageExecution(bool dropCommand)
     StorageImageFixture image;
     auto& f = image.f;
     auto first = f.prepare(0u), second = f.prepare(1u);
-    auto command = f.command(30u);
+    auto command =
+        f.command(34u); // 24 binding owners + 2 * (registry + 2 payload/allocation pairs).
     assert(command->recordComputePassBegin(f.diagnostic));
     assert(command->recordOrdinaryPreparedComputeBinding(first, f.diagnostic));
     const auto allocations = core::defaultCpuAllocator().stats().allocationCount;
@@ -1049,7 +1099,7 @@ void verifyStorageImageExecution(bool dropCommand)
         command->recordComputePassEnd(f.diagnostic) && command->recordBlitPassBegin(f.diagnostic));
     image.copy(command, 0u);
     image.copy(command, 1u);
-    assert(command->retentionStorage()->resourceOwnerCount() == 30u);
+    assert(command->retentionStorage()->resourceOwnerCount() == 34u);
     assert(command->recordBlitPassEnd(f.diagnostic) && command->finish(f.diagnostic));
     std::array<std::weak_ptr<MetalRhiNativeTextureViewPayload>, 2> views;
     std::array<std::weak_ptr<void>, 2> allocationsHeld;
@@ -1085,7 +1135,7 @@ void verifyStorageImageExecution(bool dropCommand)
     }
     assert(prepared.expired());
     std::printf(
-        "ordinaryStorageImage: dropped=%d exact 3x2 RGBA16F A/B and padding; owner24/30; rebind32/dispatch allocation0; actual delayed view/allocation retirement\n",
+        "ordinaryStorageImage: dropped=%d exact 3x2 RGBA16F A/B and padding; owner24/34; rebind32/dispatch allocation0; actual delayed view/allocation retirement\n",
         dropCommand);
 }
 
@@ -1127,6 +1177,7 @@ void verifyStorageImageRejectionAndCancellation()
             f.diagnostic,
             "STORAGE-FORMAT-MISMATCH");
         assert(!f.quota->liveBytes());
+        f.validationMode = CommandValidationMode::Full;
         auto first = f.prepare(0u);
         auto command = f.command(15u);
         assert(command->recordComputePassBegin(f.diagnostic));
@@ -1197,11 +1248,15 @@ void verifyStorageImageRejectionAndCancellation()
         f.dispatch(command);
         assert(command->recordComputePassEnd(f.diagnostic));
         f.submit(command);
-        auto copy = createMetalRhiNativeCommandPayload(
-            "OrdinaryStorageLegalReadback", f.registry, &f.diagnostic);
+        // Both independent resources have four owners. The shared native device
+        // is deduplicated and the registry adds one owner in its place.
+        constexpr auto readbackOwners =
+            2u * MetalRhiResourceOwnerProjection::independentResourceOwnerCount;
+        auto copy = f.command(readbackOwners);
         assert(copy);
         assert(copy->recordBlitPassBegin(f.diagnostic));
         image.copy(copy, 0u);
+        assert(copy->retentionStorage()->resourceOwnerCount() == readbackOwners);
         assert(copy->recordBlitPassEnd(f.diagnostic));
         f.submit(copy);
         image.verify(0u);
@@ -1431,6 +1486,9 @@ void verifyPushAtomicAdmissionAndLifecycle()
 {
     TraceFixture t;
     auto& f = t.f;
+    // This case deliberately corrupts the frozen shader mapping after preparation.
+    // Full audits that metadata; Runtime consumes the already prepared locations.
+    f.validationMode = CommandValidationMode::Full;
     TracePushConstants a, b;
     b.origin[1] = 7.0f;
     auto first = f.prepare(0u), second = f.prepare(1u);
@@ -1930,6 +1988,7 @@ void verifyNativeIdentities(bool arrays, bool dropped)
 int main()
 {
     for (const bool arrays : {false, true}) {
+        verifyRecordingValidationMode(arrays);
         verifyPreparationBudgets(arrays);
         verifyOwnerAdmission(arrays);
         for (const bool dropped : {false, true}) {

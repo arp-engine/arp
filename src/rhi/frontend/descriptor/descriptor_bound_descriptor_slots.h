@@ -2,6 +2,7 @@
 
 #include "rhi/frontend/command/recording_lifecycle.h"
 #include "rhi/frontend/descriptor/descriptor_resource_validation.h"
+#include "rhi/frontend/descriptor/descriptor_set_validation.h"
 #include "rhi/frontend/descriptor/descriptor_validation.h"
 
 #include <array>
@@ -38,8 +39,11 @@ public:
         ShaderStage stages,
         Inspect inspect = {}) const
     {
-        return consume(layout, reflection, stages, inspect, [&] {
-            return validateComplete(layout, reflection, stages, inspect);
+        return consume(layout, reflection, stages, inspect, [&](bool incremental) {
+            if (!layout || !reflection)
+                return validateComplete(layout, reflection, stages, inspect);
+            return validateMetadataComplete(
+                layout->desc(), *reflection, stages, inspect, incremental);
         });
     }
 
@@ -49,8 +53,8 @@ public:
         ShaderStage stages,
         Inspect inspect = {}) const
     {
-        return consume(&layout, &reflection, stages, inspect, [&] {
-            return validateComplete(layout, reflection, stages, inspect);
+        return consume(&layout, &reflection, stages, inspect, [&](bool incremental) {
+            return validateMetadataComplete(layout, reflection, stages, inspect, incremental);
         });
     }
 
@@ -59,9 +63,46 @@ public:
         ShaderStage stages,
         Inspect inspect = {}) const
     {
-        return consume(&contract, nullptr, stages, inspect, [&] {
-            return validateComplete(contract, stages, inspect);
+        return consume(&contract, nullptr, stages, inspect, [&](bool incremental) {
+            return validateContractComplete(contract, stages, inspect, incremental);
         });
+    }
+
+    ValidationResult validateSetLayout(
+        const PipelineLayout* layout, std::uint32_t set, const DescriptorSet& descriptor) const
+    {
+        const auto mode = lifecycle_ ? lifecycle_->validationMode() : mode_;
+        if (mode == CommandValidationMode::Runtime) {
+            for (const auto& checked : layoutChecks_)
+                if (layout && checked.set == set && checked.layout == layout
+                    && checked.descriptor == &descriptor && checked.layoutLifetime.isCurrent()
+                    && checked.descriptorLifetime.isCurrent())
+                    return {true, {}};
+        }
+        auto result = validateDescriptorSetLayoutBinding(layout, set, descriptor);
+        if (result.success && mode == CommandValidationMode::Runtime) {
+            // Fixed recording storage; eviction only changes hit rate. Both
+            // lifetime tickets reject address reuse. Content remains dynamic.
+            layoutChecks_[nextLayoutCheck_] = {
+                set, layout, &descriptor, layout->lifetimeTicket(), descriptor.lifetimeTicket()};
+            nextLayoutCheck_ = (nextLayoutCheck_ + 1u) % kMaxTrackedSlots;
+        }
+        return result;
+    }
+
+    ValidationResult validateSetBinding(
+        const PipelineLayout* layout, std::uint32_t set, const DescriptorSet& descriptor) const
+    {
+        if (!layout)
+            return {false, "pipeline must be bound before descriptor set"};
+        if (descriptor.hasOriginalFiniteContent())
+            return {false, "RHI-ORIGINAL-FINITE-WRITE-EMISSION-CLOSED"};
+        if (!descriptor.isCurrentAllocation())
+            return {false, "descriptor set bind rejected after descriptor arena reset"};
+        auto result = validateSetLayout(layout, set, descriptor);
+        return result.success
+            ? validateDescriptorResources(descriptor, DescriptorContentRequirement::WrittenElements)
+            : result;
     }
 
     ValidationResult validateSetCapacity(std::uint32_t set) const
@@ -130,6 +171,15 @@ public:
 
     void reset()
     {
+        resetBindings();
+        layoutChecks_ = {};
+        nextLayoutCheck_ = 0u;
+    }
+
+    // A pipeline change clears native bindings, not immutable correspondence
+    // facts. Cache entries retain weak lifetime tickets for both objects.
+    void resetBindings()
+    {
         complete_ = false;
         for (std::uint32_t i = 0; i < setCount_; ++i)
             sets_[i] = {};
@@ -151,6 +201,7 @@ public:
                 && binding->revision == descriptorSet.contentRevision())
                 return {true, ""};
             complete_ = false;
+            binding->complete = false;
             binding->descriptorSet = {&descriptorSet, descriptorSet.lifetimeTicket()};
             binding->revision = descriptorSet.contentRevision();
             return {true, ""};
@@ -174,6 +225,7 @@ public:
                 && binding->revision == descriptorTable.contentRevision())
                 return {true, ""};
             complete_ = false;
+            binding->complete = false;
             binding->descriptorTable = {&descriptorTable, descriptorTable.lifetimeTicket()};
             binding->revision = descriptorTable.contentRevision();
             return {true, ""};
@@ -221,16 +273,7 @@ public:
         ShaderStage requiredStages,
         Inspect inspect = {}) const
     {
-        return validateCompleteBindings(
-            shaderReflection.descriptorBindings,
-            requiredStages,
-            [&](std::uint32_t set) {
-                return declaresDescriptorSetSlot(layout, set);
-            },
-            [&](std::uint32_t set) {
-                return declaresDescriptorTableSlot(layout, set);
-            },
-            inspect);
+        return validateMetadataComplete(layout, shaderReflection, requiredStages, inspect, false);
     }
 
     template <class Inspect = ResourceInspection>
@@ -238,16 +281,7 @@ public:
         ShaderStage stages,
         Inspect inspect = {}) const
     {
-        return validateCompleteBindings(
-            contract.bindings(),
-            stages,
-            [&](std::uint32_t set) {
-                return contract.declaresSet(set);
-            },
-            [&](std::uint32_t set) {
-                return contract.declaresTable(set);
-            },
-            inspect);
+        return validateContractComplete(contract, stages, inspect, false);
     }
 
 private:
@@ -259,22 +293,72 @@ private:
         Validate validate) const
     {
         const auto mode = lifecycle_ ? lifecycle_->validationMode() : mode_;
-        if (mode == CommandValidationMode::Runtime && complete_ && layout_ == layout
-            && reflection_ == reflection && stages_ == stages) {
+        const bool incremental = mode == CommandValidationMode::Runtime && layout_ == layout
+            && reflection_ == reflection && stages_ == stages;
+        if (incremental && complete_) {
             auto result = validateLiveBindings(inspect);
             if (!result.success)
                 complete_ = false;
             return result;
         }
+        if (!incremental) {
+            for (std::uint32_t i = 0u; i < setCount_; ++i)
+                sets_[i].complete = false;
+            for (std::uint32_t i = 0u; i < tableCount_; ++i)
+                tables_[i].complete = false;
+        }
         complete_ = false;
-        auto result = validate();
+        auto result = validate(incremental);
         if (result.success) {
             layout_ = layout;
             reflection_ = reflection;
             stages_ = stages;
+            for (std::uint32_t i = 0u; i < setCount_; ++i)
+                sets_[i].complete = true;
+            for (std::uint32_t i = 0u; i < tableCount_; ++i)
+                tables_[i].complete = true;
             complete_ = true;
         }
         return result;
+    }
+
+    template <class Inspect>
+    ValidationResult validateMetadataComplete(const PipelineLayoutDesc& layout,
+        const ShaderReflectionDesc& reflection,
+        ShaderStage stages,
+        Inspect inspect,
+        bool incremental) const
+    {
+        return validateCompleteBindings(
+            reflection.descriptorBindings,
+            stages,
+            [&](std::uint32_t set) {
+                return declaresDescriptorSetSlot(layout, set);
+            },
+            [&](std::uint32_t set) {
+                return declaresDescriptorTableSlot(layout, set);
+            },
+            inspect,
+            incremental);
+    }
+
+    template <class Inspect>
+    ValidationResult validateContractComplete(const DescriptorConsumptionContract& contract,
+        ShaderStage stages,
+        Inspect inspect,
+        bool incremental) const
+    {
+        return validateCompleteBindings(
+            contract.bindings(),
+            stages,
+            [&](std::uint32_t set) {
+                return contract.declaresSet(set);
+            },
+            [&](std::uint32_t set) {
+                return contract.declaresTable(set);
+            },
+            inspect,
+            incremental);
     }
 
     template <class DeclaresSet, class DeclaresTable, class Inspect>
@@ -283,7 +367,8 @@ private:
         ShaderStage requiredStages,
         DeclaresSet declaresSet,
         DeclaresTable declaresTable,
-        Inspect inspect) const
+        Inspect inspect,
+        bool incremental) const
     {
         const auto live = validateLiveBindings(inspect);
         if (!live.success)
@@ -300,6 +385,8 @@ private:
                 const auto* object = table->descriptorTable.get();
                 if (!object)
                     return {false, "RHI-DESCRIPTOR-OBJECT-NOT-LIVE: table consumed"};
+                if (incremental && table->complete)
+                    continue;
                 // Written contents were validated by the live traversal. Only
                 // ask the backend for its existing unwritten-slot diagnostic.
                 if (!object->hasWrittenDescriptor(binding.binding))
@@ -314,6 +401,8 @@ private:
                 const auto* object = set->descriptorSet.get();
                 if (!object)
                     return {false, "RHI-DESCRIPTOR-OBJECT-NOT-LIVE: set consumed"};
+                if (incremental && set->complete)
+                    continue;
                 // Preserve the existing binding-level completeness contract;
                 // do not make unused layout array elements mandatory here.
                 if (!object->hasWrittenBinding(binding.binding))
@@ -331,12 +420,14 @@ private:
         std::uint32_t set = 0;
         core::LifetimeObserver<const DescriptorSet> descriptorSet;
         std::uint64_t revision = 0u;
+        mutable bool complete = false;
     };
 
     struct BoundTable {
         std::uint32_t set = 0;
         core::LifetimeObserver<const DescriptorTable> descriptorTable;
         std::uint64_t revision = 0u;
+        mutable bool complete = false;
     };
 
     using SetArray = std::array<BoundSet, kMaxTrackedSlots>;
@@ -402,6 +493,18 @@ private:
         return false;
     }
 
+    struct LayoutCheck {
+        std::uint32_t set = 0u;
+        // Compare inert addresses before acquiring weak epoch observations.
+        // A match is accepted only after both lifetime tickets are current.
+        const PipelineLayout* layout = nullptr;
+        const DescriptorSet* descriptor = nullptr;
+        core::LifetimeEpoch::Ticket layoutLifetime;
+        core::LifetimeEpoch::Ticket descriptorLifetime;
+    };
+
+    mutable std::array<LayoutCheck, kMaxTrackedSlots> layoutChecks_{};
+    mutable std::uint32_t nextLayoutCheck_ = 0u;
     SetArray sets_{};
     TableArray tables_{};
     std::uint32_t setCount_ = 0;

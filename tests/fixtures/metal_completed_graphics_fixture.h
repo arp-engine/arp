@@ -40,8 +40,7 @@ public:
             words.data(),
             sizeof(words),
             0u,
-            sizeof(words),
-            diagnostic));
+            sizeof(words)));
     }
 };
 

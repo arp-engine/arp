@@ -103,6 +103,10 @@ std::pmr::string readTextFile(const char* path)
         if (file.is_open()) {
             std::pmr::string content;
             content.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+            // Source contracts are independent of the checkout's line endings.
+            for (auto pos = content.find("\r\n"); pos != content.npos;
+                pos = content.find("\r\n", pos))
+                content.erase(pos, 1u);
             // An empty result from an "open" stream on Windows can be a
             // spurious match (e.g. a directory or a phantom file descriptor).
             // Only accept non-empty content so the real file is found via a

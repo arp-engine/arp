@@ -1,3 +1,4 @@
+#include "metal_gpu_budget_pressure_fixture.h"
 #pragma once
 #include "cpu_quota_factory_fixture.h"
 #include "metal_closed_consumer_fixture.h"
@@ -131,13 +132,8 @@ public:
         const auto gpu = f_.device->memoryStats().allocatedBytes,
                    capacity = f_.device->memoryStats().budgetCapacityBytes;
         for (const auto available : {estimate, estimate - 1u}) {
-            auto pressure = f_.device
-                                ->createBuffer({"ImagesGpuBudget",
-                                    capacity - gpu - available,
-                                    ResourceUsage::StorageBuffer,
-                                    MemoryUsage::CpuToGpu,
-                                    ResourceState::ShaderRead})
-                                .takeValue();
+            arp::test::MetalGpuBudgetPressureFixture pressure(
+                *f_.device, capacity - gpu - available);
             assert(pressure);
             auto candidate = prepare();
             if (available == estimate)
@@ -257,7 +253,9 @@ private:
             content.bytes().size(), std::uint8_t{0xcdu}, &core::defaultCpuMemoryResource());
         assert(f_.device->writeBuffer(*buffer, actual.data(), actual.size()).ok());
         buffer->sealHostWrites();
-        auto encoder = f_.device->createCommandEncoder({}).takeValue();
+        CommandEncoderDesc recording{"SealedImageReadback"};
+        recording.maxResourceOwners = 2u;
+        auto encoder = f_.device->createCommandEncoder(recording).takeValue();
         assert(encoder);
         assert(encoder
                 ->transition(*root.parent(i),

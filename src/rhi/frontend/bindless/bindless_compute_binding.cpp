@@ -186,6 +186,12 @@ OriginalBindlessMixedEntryFlowContract::Inspection OriginalBindlessMixedEntryFlo
 
 ValidationResult BindlessComputeBindingOwners::validate() const
 {
+    const auto identity = validateIdentity();
+    return identity.success ? desc_.snapshot->validate() : identity;
+}
+
+ValidationResult BindlessComputeBindingOwners::validateIdentity() const
+{
     if (desc_.pipeline && !desc_.pipeline->sharedOwnerMatches(desc_.pipeline))
         return {false,
             bindlessBindingDiagnostic(
@@ -197,7 +203,7 @@ ValidationResult BindlessComputeBindingOwners::validate() const
         desc_.generation,
         authorization_,
         desc_.pipeline ? desc_.pipeline->bindlessAuthorization() : nullptr);
-    return valid.success ? desc_.snapshot->validate() : valid;
+    return valid;
 }
 
 ValidationResult BindlessPreparedComputeBinding::validateForRecord(

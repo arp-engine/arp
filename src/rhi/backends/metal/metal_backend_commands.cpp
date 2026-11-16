@@ -58,7 +58,10 @@ public:
         const auto live = validateOwners();
         if (!live.success)
             return live;
-        return validateRecordPayload(*owners()->desc().snapshot->descriptorSet());
+        const auto* descriptor = owners()->desc().snapshot->descriptorSet();
+        return descriptor
+            ? validateRecordPayload(*descriptor)
+            : rhi::ValidationResult{false, "RHI-METAL-BINDLESS-PREPARED-PAYLOAD-MISMATCH"};
     }
 
 private:
@@ -112,7 +115,10 @@ public:
         const auto live = validateOwners();
         if (!live.success)
             return live;
-        return validateRecordPayload(*owners()->desc().snapshot->descriptorSet());
+        const auto* descriptor = owners()->desc().snapshot->descriptorSet();
+        return descriptor
+            ? validateRecordPayload(*descriptor)
+            : rhi::ValidationResult{false, "RHI-METAL-BINDLESS-PREPARED-GRAPHICS-PAYLOAD-MISMATCH"};
     }
 
 private:
@@ -409,21 +415,6 @@ bool checkedMetalAdd(std::uint64_t lhs, std::uint64_t rhs, std::uint64_t& result
     return true;
 }
 
-bool descriptorSetMatchesPipeline(const rhi::PipelineLayout* pipelineLayout,
-    std::uint32_t set,
-    const rhi::DescriptorSet& descriptorSet)
-{
-    if (!pipelineLayout) {
-        return false;
-    }
-    for (const auto& slot : pipelineLayout->desc().descriptorSets) {
-        if (slot.set == set) {
-            return slot.layoutName == descriptorSet.layout().name;
-        }
-    }
-    return false;
-}
-
 bool declaresDescriptorTableSlot(const rhi::PipelineLayout* pipelineLayout,
     std::uint32_t set,
     const rhi::DescriptorTable& descriptorTable)
@@ -633,8 +624,7 @@ public:
           graphicsExecutable_(graphicsExecutable), recordingIdentity_(recordingIdentity),
           scope_(std::move(scope)),
           graphicsScope_(nativePayload_ && nativePayload_->hasGraphicsPassScope()),
-          drawLowering_(std::move(drawLowering)),
-          maxVertexBufferSlots_(maxVertexBufferSlots)
+          drawLowering_(std::move(drawLowering)), maxVertexBufferSlots_(maxVertexBufferSlots)
     {
         colorFormats_.reserve(colorAttachments.size());
         for (const auto& attachment : colorAttachments) {
@@ -981,7 +971,7 @@ public:
         if (!offsets.success) {
             return failCommand(offsets.diagnostics, commandCount_);
         }
-        if (!descriptorSetMatchesPipeline(pipelineLayout_, set, descriptorSet)) {
+        if (!boundDescriptors_.validateSetLayout(pipelineLayout_, set, descriptorSet).success) {
             return failCommand(
                 "Metal RHI descriptor set does not match the bound pipeline layout", commandCount_);
         }
@@ -1773,7 +1763,7 @@ public:
         if (!offsets.success) {
             return failCommand(offsets.diagnostics, commandCount_);
         }
-        if (!descriptorSetMatchesPipeline(pipelineLayout_, set, descriptorSet)) {
+        if (!boundDescriptors_.validateSetLayout(pipelineLayout_, set, descriptorSet).success) {
             return failCommand(
                 "Metal RHI descriptor set does not match the bound pipeline layout", commandCount_);
         }
@@ -3909,9 +3899,10 @@ public:
     MetalRhiSecondaryCommandBuffer(std::shared_ptr<MetalRhiNativeSecondaryCommandPayload> payload,
         std::uint32_t commandCount,
         core::pmr::Vector<MetalRhiSecondaryCommand> commands,
-        core::pmr::Vector<std::uint8_t> pushData)
+        core::pmr::Vector<std::uint8_t> pushData,
+        rhi::semantics::NativeCommandLoweringDecision lowering)
         : payload_(std::move(payload)), commandCount_(commandCount), commands_(std::move(commands)),
-          pushData_(std::move(pushData))
+          pushData_(std::move(pushData)), lowering_(std::move(lowering))
     {}
 
     std::uint32_t commandCount() const override { return commandCount_; }
@@ -3927,8 +3918,11 @@ public:
 
     const core::pmr::Vector<std::uint8_t>& pushData() const { return pushData_; }
 
+    const auto& lowering() const noexcept { return lowering_; }
+
 private:
     std::shared_ptr<MetalRhiNativeSecondaryCommandPayload> payload_;
+    rhi::semantics::NativeCommandLoweringDecision lowering_;
     std::uint32_t commandCount_ = 0u;
     core::pmr::Vector<MetalRhiSecondaryCommand> commands_{&core::defaultCpuMemoryResource()};
     core::pmr::Vector<std::uint8_t> pushData_{&core::defaultCpuMemoryResource()};
@@ -4375,10 +4369,33 @@ public:
         }
         if (!payload_ || (!payload_->nativeRuntimeBacked && !payload_->cpuReplay))
             return Output::failure("RHI-METAL-SECONDARY-COMMAND-PAYLOAD-MISSING");
+        rhi::semantics::CommandWorkloadDesc workload;
+        workload.commandCount = commandCount_;
+        workload.allowCpuReplay = payload_->cpuReplay;
+        workload.usesRenderPass = true;
+        for (const auto& command : commands_)
+            workload.usesPushConstants |=
+                command.kind == MetalRhiSecondaryCommandKind::PushConstants;
+        auto lowering = rhi::semantics::lowerCommandWorkload(capabilityContract_,
+            workload,
+            rhi::semantics::CommandRecordingIntent::SoftSecondaryCommandBuffer);
+        if (commandCount_) {
+            const auto approved = rhi::semantics::validateNativeCommandLoweringUse(lowering,
+                payload_->cpuReplay
+                    ? rhi::semantics::NativeCommandSemantic::MetalSecondaryCommandReplay
+                    : rhi::semantics::NativeCommandSemantic::MetalIndirectCommandBuffer,
+                payload_->cpuReplay ? rhi::FallbackMode::CpuReplay : rhi::FallbackMode::Native,
+                "Metal secondary command");
+            if (!approved.success)
+                return Output::failure(approved.diagnostics);
+        }
         if (!recording_.beginFinish())
             return Output::failure("RHI-COMMAND-PASS-RESERVATION-ACTIVE");
-        auto result = core::makeUnique<MetalRhiSecondaryCommandBuffer>(
-            payload_, commandCount_, std::move(commands_), std::move(pushData_));
+        auto result = core::makeUnique<MetalRhiSecondaryCommandBuffer>(payload_,
+            commandCount_,
+            std::move(commands_),
+            std::move(pushData_),
+            std::move(lowering));
         recording_.finish();
         return Output::success(std::move(result));
     }
@@ -4464,17 +4481,7 @@ rhi::CommandValidationResult MetalRhiRenderPassEncoder::executeSecondary(
         return commandFail("RHI-METAL-SECONDARY-COMMAND-COUNT-MISMATCH", commandCount_);
     }
     if (secondary->commandCount() != 0u) {
-        rhi::semantics::CommandWorkloadDesc workload;
-        workload.commandCount = secondary->commandCount();
-        workload.allowCpuReplay = secondary->softSecondary();
-        workload.usesRenderPass = true;
-        for (const auto& command : secondary->commands()) {
-            workload.usesPushConstants = workload.usesPushConstants
-                || command.kind == MetalRhiSecondaryCommandKind::PushConstants;
-        }
-        const auto lowering = rhi::semantics::lowerCommandWorkload(capabilityContract_,
-            workload,
-            rhi::semantics::CommandRecordingIntent::SoftSecondaryCommandBuffer);
+        const auto& lowering = secondary->lowering();
         const auto loweringUse = rhi::semantics::validateNativeCommandLoweringUse(lowering,
             secondary->softSecondary()
                 ? rhi::semantics::NativeCommandSemantic::MetalSecondaryCommandReplay
@@ -4483,15 +4490,6 @@ rhi::CommandValidationResult MetalRhiRenderPassEncoder::executeSecondary(
             "Metal secondary command");
         if (!loweringUse.success) {
             return commandFail(loweringUse.diagnostics, commandCount_);
-        }
-    }
-    if (!secondary->softSecondary()) {
-        for (const auto& command : secondary->commands()) {
-            if (command.kind == MetalRhiSecondaryCommandKind::PushConstants) {
-                return commandFail("[PC-E014] Metal native secondary command buffers cannot "
-                                   "execute push constants",
-                    commandCount_);
-            }
         }
     }
     {
@@ -4517,36 +4515,7 @@ rhi::CommandValidationResult MetalRhiRenderPassEncoder::executeSecondary(
             std::pmr::string diagnostics;
             switch (command.kind) {
             case MetalRhiSecondaryCommandKind::PushConstants: {
-                if (command.pushDataOffset > secondary->pushData().size()
-                    || command.sizeBytes > secondary->pushData().size() - command.pushDataOffset) {
-                    return commandFail(rhi::semantics::PushConstantDiagCode::kSecondaryDataRange
-                            + std::pmr::string("secondary push-constant payload range is invalid"),
-                        commandCount_);
-                }
                 const auto* data = secondary->pushData().data() + command.pushDataOffset;
-                const auto commandValidation = rhi::semantics::validatePushConstantCommand(
-                    command.stages, command.offsetBytes, command.sizeBytes, data);
-                if (!commandValidation.success) {
-                    return commandFail(commandValidation.diagnostics, commandCount_);
-                }
-                const auto bindingValidation =
-                    rhi::semantics::validatePushConstantBinding(pushBinding_,
-                        pipelineLayout_,
-                        rhi::ShaderStage::Vertex | rhi::ShaderStage::Fragment,
-                        command.stages,
-                        command.offsetBytes,
-                        command.sizeBytes,
-                        shaderReflection_,
-                        active_.validationMode());
-                if (!bindingValidation.success) {
-                    return commandFail(bindingValidation.diagnostics, commandCount_);
-                }
-                if (replayPushState.hasUnconsumedUpdate()) {
-                    return commandFail(rhi::semantics::PushConstantDiagCode::kDuplicateUnconsumed
-                            + std::pmr::string(
-                                "secondary push constants already set without an intervening draw"),
-                        commandCount_);
-                }
                 if (!nativePayload_->recordPushConstants(command.stages,
                         command.offsetBytes,
                         command.sizeBytes,
@@ -4621,43 +4590,9 @@ rhi::CommandValidationResult MetalRhiRenderPassEncoder::executeSecondary(
     for (const auto& command : secondary->commands()) {
         std::pmr::string diagnostics;
         switch (command.kind) {
-        case MetalRhiSecondaryCommandKind::PushConstants: {
-            if (command.pushDataOffset > secondary->pushData().size()
-                || command.sizeBytes > secondary->pushData().size() - command.pushDataOffset) {
-                return commandFail(rhi::semantics::PushConstantDiagCode::kSecondaryDataRange
-                        + std::pmr::string("secondary push-constant payload range is invalid"),
-                    commandCount_);
-            }
-            const auto* data = secondary->pushData().data() + command.pushDataOffset;
-            const auto commandValidation = rhi::semantics::validatePushConstantCommand(
-                command.stages, command.offsetBytes, command.sizeBytes, data);
-            if (!commandValidation.success) {
-                return commandFail(commandValidation.diagnostics, commandCount_);
-            }
-            const auto bindingValidation = rhi::semantics::validatePushConstantBinding(pushBinding_,
-                pipelineLayout_,
-                rhi::ShaderStage::Vertex | rhi::ShaderStage::Fragment,
-                command.stages,
-                command.offsetBytes,
-                command.sizeBytes,
-                shaderReflection_,
-                active_.validationMode());
-            if (!bindingValidation.success) {
-                return commandFail(bindingValidation.diagnostics, commandCount_);
-            }
-            if (replayPushState.hasUnconsumedUpdate()) {
-                return commandFail(rhi::semantics::PushConstantDiagCode::kDuplicateUnconsumed
-                        + std::pmr::string(
-                            "secondary push constants already set without an intervening draw"),
-                    commandCount_);
-            }
-            if (!nativePayload_->recordPushConstants(
-                    command.stages, command.offsetBytes, command.sizeBytes, data, diagnostics)) {
-                return commandFail(diagnostics, commandCount_);
-            }
-            replayPushState.onPush();
-            break;
-        }
+        case MetalRhiSecondaryCommandKind::PushConstants:
+            return commandFail(
+                "[PC-E014] Metal native replay cannot execute push constants", commandCount_);
         case MetalRhiSecondaryCommandKind::BindIndexBuffer:
             if (!command.indexBuffer) {
                 return commandFail(
@@ -4720,9 +4655,12 @@ public:
     MetalRhiRenderBundle(std::shared_ptr<MetalRhiNativeSecondaryCommandPayload> payload,
         rhi::RenderBundleDesc desc,
         std::uint32_t commandCount,
-        core::pmr::Vector<MetalRhiSecondaryCommand> commands)
+        core::pmr::Vector<MetalRhiSecondaryCommand> commands,
+        rhi::semantics::NativeCommandLoweringDecision lowering,
+        bool consumesPush)
         : payload_(std::move(payload)), desc_(std::move(desc)), commandCount_(commandCount),
-          commands_(std::move(commands))
+          commands_(std::move(commands)), lowering_(std::move(lowering)),
+          consumesPush_(consumesPush)
     {}
 
     std::uint32_t commandCount() const override { return commandCount_; }
@@ -4744,9 +4682,15 @@ public:
 
     const core::pmr::Vector<MetalRhiSecondaryCommand>& commands() const { return commands_; }
 
+    const auto& lowering() const noexcept { return lowering_; }
+
+    bool consumesPush() const noexcept { return consumesPush_; }
+
 private:
     std::shared_ptr<MetalRhiNativeSecondaryCommandPayload> payload_;
     rhi::RenderBundleDesc desc_;
+    rhi::semantics::NativeCommandLoweringDecision lowering_;
+    bool consumesPush_;
     std::uint32_t commandCount_ = 0u;
     core::pmr::Vector<MetalRhiSecondaryCommand> commands_{&core::defaultCpuMemoryResource()};
 };
@@ -4970,10 +4914,36 @@ public:
             return Output::failure("RHI-RENDER-BUNDLE-ENCODER-FINISHED");
         if (!executable())
             return Output::failure("RHI-METAL-RENDER-BUNDLE-PAYLOAD-MISSING");
+        rhi::semantics::CommandWorkloadDesc workload;
+        workload.commandCount = commandCount_;
+        workload.allowCpuReplay = payload_->cpuReplay;
+        workload.usesRenderPass = true;
+        workload.usesRenderBundle = true;
+        auto lowering = rhi::semantics::lowerCommandWorkload(
+            capabilityContract_, workload, rhi::semantics::CommandRecordingIntent::RenderBundle);
+        if (commandCount_) {
+            const auto approved = rhi::semantics::validateNativeCommandLoweringUse(lowering,
+                payload_->cpuReplay
+                    ? rhi::semantics::NativeCommandSemantic::MetalRenderBundleReplay
+                    : rhi::semantics::NativeCommandSemantic::MetalRenderBundleIndirectCommandBuffer,
+                payload_->cpuReplay ? rhi::FallbackMode::CpuReplay : rhi::FallbackMode::Native,
+                "Metal render bundle");
+            if (!approved.success)
+                return Output::failure(approved.diagnostics);
+        }
+        const bool consumesPush =
+            std::any_of(commands_.begin(), commands_.end(), [](const auto& command) {
+                return command.kind == MetalRhiSecondaryCommandKind::Draw
+                    || command.kind == MetalRhiSecondaryCommandKind::DrawIndexed;
+            });
         if (!recording_.beginFinish())
             return Output::failure("RHI-COMMAND-PASS-RESERVATION-ACTIVE");
-        auto result = arp::core::makeUnique<MetalRhiRenderBundle>(
-            payload_, std::move(desc_), commandCount_, std::move(commands_));
+        auto result = arp::core::makeUnique<MetalRhiRenderBundle>(payload_,
+            std::move(desc_),
+            commandCount_,
+            std::move(commands_),
+            std::move(lowering),
+            consumesPush);
         recording_.finish();
         return Output::success(std::move(result));
     }
@@ -5079,13 +5049,7 @@ rhi::CommandValidationResult MetalRhiRenderPassEncoder::executeRenderBundle(
         return commandFail("RHI-METAL-RENDER-BUNDLE-COMMAND-COUNT-MISMATCH", commandCount_);
     }
     if (metalBundle->commandCount() != 0u) {
-        rhi::semantics::CommandWorkloadDesc workload;
-        workload.commandCount = metalBundle->commandCount();
-        workload.allowCpuReplay = metalBundle->payload() && metalBundle->payload()->cpuReplay;
-        workload.usesRenderPass = true;
-        workload.usesRenderBundle = true;
-        const auto lowering = rhi::semantics::lowerCommandWorkload(
-            capabilityContract_, workload, rhi::semantics::CommandRecordingIntent::RenderBundle);
+        const auto& lowering = metalBundle->lowering();
         const auto loweringUse = rhi::semantics::validateNativeCommandLoweringUse(lowering,
             metalBundle->payload() && metalBundle->payload()->cpuReplay
                 ? rhi::semantics::NativeCommandSemantic::MetalRenderBundleReplay
@@ -5138,12 +5102,8 @@ rhi::CommandValidationResult MetalRhiRenderPassEncoder::executeRenderBundle(
                 diagnostics.empty() ? "RHI-METAL-RENDER-BUNDLE-ICB-EXECUTION-FAILED" : diagnostics,
                 commandCount_);
         }
-        for (const auto& command : metalBundle->commands()) {
-            if (command.kind == MetalRhiSecondaryCommandKind::Draw
-                || command.kind == MetalRhiSecondaryCommandKind::DrawIndexed) {
-                replayPushState.onConsume();
-            }
-        }
+        if (metalBundle->consumesPush())
+            replayPushState.onConsume();
         pushState_ = replayPushState;
         commandCount_ += metalBundle->commandCount();
         replayTransaction.commit();

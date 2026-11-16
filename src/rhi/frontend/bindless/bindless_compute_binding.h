@@ -15,6 +15,7 @@ struct BindlessComputeBindingDesc {
 // Closed owner bundle. Backends may encode it but cannot replace its device,
 // pipeline, plan or snapshot. Reservations survive the preparing pool.
 class ARP_API BindlessComputeBindingOwners final : public core::SharedObjectIdentity {
+    friend class OriginalCommandBindlessRootSource;
     friend class BindlessComputeBindingPool;
 
     class ConstructionKey {
@@ -56,6 +57,7 @@ public:
     }
 
 private:
+    ValidationResult validateIdentity() const;
     // Owners are destroyed before accounting is released.
     std::shared_ptr<core::AtomicCapacityLease> count_;
     std::shared_ptr<core::AtomicCapacityLease> bytes_;

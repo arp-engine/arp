@@ -3,6 +3,8 @@
 #include "core/ownership/monotonic_id_sequence.h"
 #include "core/runtime/cancellation_token.h"
 
+#include <cerrno>
+#include <climits>
 #include <cstdio>
 #include <limits>
 #include <string_view>
@@ -44,9 +46,9 @@ public:
         return count > 0 && static_cast<std::size_t>(count) < sizeof(suffix);
     }
 
-#if defined(_WIN32)
     enum class WriteResult { Flushed, Failed, Cancelled };
 
+#if defined(_WIN32)
     static WriteResult writeAndFlush(HANDLE file,
         std::string_view bytes,
         const runtime::CancellationToken& cancellation = {}) noexcept
@@ -65,6 +67,33 @@ public:
         if (cancellation.cancelled())
             return WriteResult::Cancelled;
         return FlushFileBuffers(file) ? WriteResult::Flushed : WriteResult::Failed;
+    }
+#elif defined(__APPLE__)
+    static WriteResult writeAndFlush(int file,
+        std::string_view bytes,
+        const runtime::CancellationToken& cancellation = {}) noexcept
+    {
+        std::size_t offset = 0;
+        while (offset < bytes.size()) {
+            if (cancellation.cancelled())
+                return WriteResult::Cancelled;
+            const auto amount = bytes.size() - offset > static_cast<std::size_t>(SSIZE_MAX)
+                ? static_cast<std::size_t>(SSIZE_MAX)
+                : bytes.size() - offset;
+            const auto written = ::write(file, bytes.data() + offset, amount);
+            if (written < 0 && errno == EINTR)
+                continue;
+            if (written <= 0)
+                return WriteResult::Failed;
+            offset += static_cast<std::size_t>(written);
+        }
+        if (cancellation.cancelled())
+            return WriteResult::Cancelled;
+        int flushed;
+        do {
+            flushed = ::fsync(file);
+        } while (flushed < 0 && errno == EINTR);
+        return flushed == 0 ? WriteResult::Flushed : WriteResult::Failed;
     }
 #endif
 };

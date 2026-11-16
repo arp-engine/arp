@@ -63,6 +63,57 @@ private:
     const arp::rhi::BindlessAccessDeclarations& source_;
 };
 
+// Independent implementations keep the conservative validation path. A hostile
+// payload hook cannot override the nonvirtual identity/resource/access gate.
+class PreparedComputePayloadProbe final : public arp::rhi::BindlessPreparedComputeBinding {
+public:
+    explicit PreparedComputePayloadProbe(
+        std::shared_ptr<const arp::rhi::BindlessComputeBindingOwners> owners)
+        : BindlessPreparedComputeBinding(std::move(owners))
+    {}
+
+    arp::rhi::ValidationResult validatePayload() const override
+    {
+        ++independentCalls;
+        return {false, "PROBE-INDEPENDENT-PAYLOAD"};
+    }
+
+    std::uint32_t argumentBufferCount() const noexcept override { return 0u; }
+
+    std::uint64_t argumentBufferBytes() const noexcept override { return 0u; }
+
+    mutable unsigned independentCalls = 0u, recordCalls = 0u;
+    bool reject = false;
+
+private:
+    arp::rhi::ValidationResult validateRecordPayload(const arp::rhi::DescriptorSet&) const override
+    {
+        ++recordCalls;
+        return reject ? arp::rhi::ValidationResult{false, "PROBE-RECORD-PAYLOAD"}
+                      : arp::rhi::ValidationResult{true, {}};
+    }
+};
+
+class IndependentComputePayloadProbe final : public arp::rhi::BindlessPreparedComputeBinding {
+public:
+    explicit IndependentComputePayloadProbe(
+        std::shared_ptr<const arp::rhi::BindlessComputeBindingOwners> owners)
+        : BindlessPreparedComputeBinding(std::move(owners))
+    {}
+
+    arp::rhi::ValidationResult validatePayload() const override
+    {
+        ++calls;
+        return {false, "PROBE-INDEPENDENT-PAYLOAD"};
+    }
+
+    std::uint32_t argumentBufferCount() const noexcept override { return 0u; }
+
+    std::uint64_t argumentBufferBytes() const noexcept override { return 0u; }
+
+    mutable unsigned calls = 0u;
+};
+
 struct VulkanRootFenceFixture {
     static constexpr bool enabled = true;
     bool submit = true;
@@ -1994,6 +2045,30 @@ int main(int argc, char** argv)
     assert(preparedCompute->descriptorForRecord(*publicPipeline, computeReads, preparedDescriptor)
             .success);
     assert(preparedDescriptor == preparedCompute->owners()->desc().snapshot->descriptorSet());
+    {
+        PreparedComputePayloadProbe hostile(preparedCompute->owners());
+        const DescriptorSet* candidate = preparedDescriptor;
+        assert(!hostile
+                .descriptorForRecord(
+                    *publicPipeline, BindlessAccessArray(declaredAccesses.data(), 1u), candidate)
+                .success);
+        assert(!candidate && !hostile.recordCalls && !hostile.independentCalls);
+        assert(hostile.descriptorForRecord(*publicPipeline, publicAccessView, candidate).success);
+        assert(candidate == preparedDescriptor && hostile.recordCalls == 1u);
+        hostile.reject = true;
+        const auto rejected =
+            hostile.descriptorForRecord(*publicPipeline, publicAccessView, candidate);
+        assert(!rejected.success && rejected.diagnostics == "PROBE-RECORD-PAYLOAD" && !candidate);
+        assert(hostile.recordCalls == 2u && !hostile.independentCalls);
+        const auto standalone = hostile.validatePayload();
+        assert(!standalone.success && hostile.independentCalls == 1u);
+        IndependentComputePayloadProbe independent(preparedCompute->owners());
+        const auto conservative =
+            independent.descriptorForRecord(*publicPipeline, publicAccessView, candidate);
+        assert(!conservative.success && conservative.diagnostics == "PROBE-INDEPENDENT-PAYLOAD");
+        assert(!candidate && independent.calls == 1u);
+        std::puts("PREPARED_BINDING_GATE_OK hostile-hook independent-payload null-on-failure");
+    }
     const auto computeTraversalReads = computeReads.reads;
     assert(computeTraversalReads != 0u);
     preparedDescriptor = preparedCompute->owners()->desc().snapshot->descriptorSet();

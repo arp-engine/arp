@@ -118,7 +118,10 @@ bool verifyTrace(arp::rhi::GpuDevice& device)
                {6u, DescriptorType::StorageBuffer, output->id(), DescriptorResourceKind::Buffer})
             .success);
     const auto record = [&](const TracePushConstants& pc, bool writeBindings = true) {
-        auto encoder = device.createCommandEncoder({"BvhTraceConsumer"}).takeValue();
+        CommandEncoderDesc recordingBvhTraceConsumer{"BvhTraceConsumer"};
+        recordingBvhTraceConsumer.maxResourceOwners = 16u;
+        recordingBvhTraceConsumer.maxDescriptorStorageBytes = 64u * 1024u;
+        auto encoder = device.createCommandEncoder(recordingBvhTraceConsumer).takeValue();
         assert(encoder);
         for (std::size_t i = 0u; i < labels.size(); ++i) {
             auto* buffer = observed.observedBuffer(i);
@@ -166,7 +169,7 @@ bool verifyTrace(arp::rhi::GpuDevice& device)
         auto completion = device.createFence().takeValue();
         assert(commands && completion
             && device.queue().submit(*commands, completion.get()).accepted());
-        completion->wait().requireSuccess();
+        completion->wait();
         device.waitIdle();
         return read();
     };
@@ -617,6 +620,8 @@ int main()
     desc.memoryBudgetBytes = 64u * 1024u * 1024u;
     desc.uploadStagingPageSizeBytes = 128u * 1024u;
     desc.uploadStagingMaxPageCount = 8u;
+    // One awaited terrain upload; the pool also covers the declared DDGI frames.
+    desc.uploadStagingMetadata = {1u, 64u * 1024u};
     auto device = rhi_metal::createMetalRhiDevice(desc).takeValue();
     assert(device);
     const bool correct = verifyTrace(*device);

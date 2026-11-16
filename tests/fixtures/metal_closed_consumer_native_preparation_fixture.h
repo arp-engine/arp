@@ -1,3 +1,4 @@
+#include "metal_gpu_budget_pressure_fixture.h"
 #pragma once
 #include "cpu_quota_factory_fixture.h"
 #include "metal_native_identity_fixture.h"
@@ -78,13 +79,8 @@ public:
         assert(f_.diagnostic == "RHI-METAL-CLOSED-CONSUMER-NATIVE-ALLOCATION-FAILED");
         const auto capacity = f_.device->memoryStats().budgetCapacityBytes;
         for (const auto available : {512u, 511u}) {
-            auto pressure = f_.device
-                                ->createBuffer({"NativeConsumerGpuBudget",
-                                    capacity - gpu - available,
-                                    ResourceUsage::StorageBuffer,
-                                    MemoryUsage::CpuToGpu,
-                                    ResourceState::ShaderRead})
-                                .takeValue();
+            arp::test::MetalGpuBudgetPressureFixture pressure(
+                *f_.device, capacity - gpu - available);
             assert(pressure);
             auto candidate = prepare();
             if (available == 512u)

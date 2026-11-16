@@ -2,6 +2,7 @@
 
 #include "core/api.h"
 #include "core/memory/cpu_allocator.h"
+#include "core/ownership/lifetime_epoch.h"
 #include "core/text/number_format.h"
 #include "rhi/frontend/model/command_recording_state.h"
 #include "rhi/frontend/model/descriptor_buffer_binding_range.h"
@@ -201,17 +202,23 @@ ARP_API PipelineLayoutDesc buildPipelineLayoutDescFromShaderReflection(
 
 class ARP_API PipelineLayout : public core::SharedObjectIdentity, public OriginalRegisteredObject {
 public:
-    PipelineLayout() noexcept
-        : OriginalRegisteredObject(OriginalRegisteredResourceKind::PipelineLayout)
-    {}
+    PipelineLayout() : OriginalRegisteredObject(OriginalRegisteredResourceKind::PipelineLayout) {}
 
     virtual ~PipelineLayout() = default;
+
+    // Immutable correspondence caches observe lifetime without retaining the
+    // public wrapper. Cold creation owns this core-allocated epoch.
+    core::LifetimeEpoch::Ticket lifetimeTicket() const noexcept { return lifetime_.ticket(); }
+
     virtual const PipelineLayoutDesc& desc() const = 0;
     virtual std::uint32_t descriptorSetCount() const = 0;
     virtual std::uint32_t descriptorTableCount() const = 0;
     virtual std::uint32_t pushConstantByteCount() const = 0;
     virtual bool backendFallbacksHiddenFromUpperLayer() const = 0;
     virtual bool nativeHandleExposedToUpperLayer() const = 0;
+
+private:
+    core::LifetimeEpoch lifetime_;
 };
 
 struct RenderPipelineDesc {

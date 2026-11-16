@@ -227,10 +227,21 @@ const char* MetalOriginalGeometryContent::analyzeInitializedIndices(
     std::uint64_t first,
     std::uint64_t count,
     std::int32_t base,
-    IndexInputConsumptionContract::DrawRange& output) noexcept
+    IndexInputConsumptionContract::DrawRange& output,
+    const std::shared_ptr<const OriginalCommandRecordingSeal>& pendingSeal,
+    const GpuBuffer::CommittedStateObservation* pendingState) noexcept
 {
     output = {};
-    if (const auto* id = validateLease(self, lease))
+    if (pendingSeal || pendingState) {
+        if (!pendingSeal || !pendingState)
+            return "RHI-METAL-GEOMETRY-CONTENT-PENDING-SEAL";
+        if (const auto* id = validateOriginalPending(self, pendingSeal, *pendingState))
+            return id;
+        if (const auto* id = Lease::validateOriginal(lease))
+            return id;
+        if (!core::SharedOwnerProjection::sameOwner(lease, self->lease_))
+            return "RHI-METAL-GEOMETRY-CONTENT-LEASE-JOIN";
+    } else if (const auto* id = validateLease(self, lease))
         return id;
     return Contract::analyzeIndexBytes(self->budget_.definition,
         self->bytes_.data(),

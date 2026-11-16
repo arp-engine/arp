@@ -160,6 +160,9 @@ void empty_fallback_chain_fails_deterministically()
     arp::tests::setCorruptUiFontSource(primary);
     primary.supportedScripts.push_back(text("Latin"));
     primary.sizePx = 16u;
+    // Keep the metadata valid so this exercises the corrupt source/fallback
+    // diagnostic rather than the earlier line-height validation.
+    primary.lineHeightPx = 20u;
     // No fallbackChain entries.
     faces.push_back(std::move(primary));
 

@@ -170,6 +170,8 @@ MetalRhiAppleRuntimeSmokeReport runMetalRhiAppleRuntimeSmoke(
 
     rhi::CommandEncoderDesc recording{"MetalRuntimeSmokeCommands"};
     recording.maxStagingUploads = 1u;
+    // Buffer-copy pair, texture/staging pair, and texture-view/readback trio.
+    recording.maxResourceOwners = 2u + 2u + 3u;
     recording.maxStagingUploadMetadataBytes =
         rhi::CommandEncoderDesc::stagingUploadMetadataBytesRequired(recording.maxStagingUploads);
     auto objectCreation0 = device->createCommandEncoder(recording);
@@ -252,7 +254,9 @@ MetalRhiAppleRuntimeSmokeReport runMetalRhiAppleRuntimeSmoke(
                 report, "Metal RHI Apple runtime smoke native sync signal host wait timed out");
         }
 
-        auto objectCreation2 = device->createCommandEncoder({"MetalRuntimeSmokeSyncWaitCommands"});
+        rhi::CommandEncoderDesc syncRecording{"MetalRuntimeSmokeSyncWaitCommands"};
+        syncRecording.maxResourceOwners = 2u; // Source and destination buffer.
+        auto objectCreation2 = device->createCommandEncoder(syncRecording);
         if (!objectCreation2)
             return failSmoke(report, objectCreation2.status().diagnosticIdView());
         auto syncEncoder = std::move(objectCreation2).takeValue();

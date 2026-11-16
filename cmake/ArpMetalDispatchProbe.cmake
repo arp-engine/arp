@@ -49,7 +49,7 @@ if(Python3_EXECUTABLE AND SLANGC_EXECUTABLE)
         add_dependencies(arp_rhi_metal arp_compute_dispatch_probe_pin)
         add_executable(arp_rhi_metal_dispatch_validation_session_tests
             tests/integration/rhi_metal_dispatch_validation_session_tests.mm)
-        target_link_libraries(arp_rhi_metal_dispatch_validation_session_tests PRIVATE arp_rhi_metal arp_renderer)
+        target_link_libraries(arp_rhi_metal_dispatch_validation_session_tests PRIVATE arp_rhi_metal arp_renderer arp_3d)
         target_link_libraries(arp_rhi_metal_dispatch_validation_session_tests PRIVATE arp_rhi_null)
         target_compile_options(arp_rhi_metal_dispatch_validation_session_tests PRIVATE -UNDEBUG)
         add_test(NAME arp_rhi_metal_dispatch_validation_session

@@ -7,6 +7,7 @@
 
 #import <Metal/Metal.h>
 #include <array>
+#include <limits>
 
 #ifdef NDEBUG
 #error Native vertex tests require assertions
@@ -698,23 +699,45 @@ void indirectPreparation(const char* vs, const char* fs)
         assert(f.diagnostic == "RHI-METAL-ORDINARY-INDIRECT-PREPARATION-ALLOCATION-FAILED");
         const auto gpuBefore = f.device->memoryStats().allocatedBytes;
         const auto argumentBytes = root->content().bytes().size();
-        for (const auto available : {argumentBytes, argumentBytes - 1u}) {
-            const auto reserveBytes =
-                f.device->memoryStats().budgetCapacityBytes - gpuBefore - available;
-            auto reserve = f.device
-                               ->createBuffer({"IndirectGpuBudgetProbe",
-                                   reserveBytes,
-                                   ResourceUsage::CopySrc,
-                                   MemoryUsage::CpuToGpu,
-                                   ResourceState::CopySrc})
-                               .takeValue();
-            assert(reserve);
+        const char* allocationDiagnostic = nullptr;
+        const auto argumentAllocation = observeMetalRhiNativeBufferAllocation(
+            root->buffer()->resource, argumentBytes, allocationDiagnostic);
+        assert(argumentAllocation && !allocationDiagnostic);
+        // Retain exact native charges; one large, nonaligned buffer can round up.
+        for (const auto available : {argumentAllocation, argumentAllocation - 1u}) {
+            auto remaining = f.device->memoryStats().budgetCapacityBytes - gpuBefore - available;
+            std::array<core::UniquePtr<GpuBuffer>, std::numeric_limits<std::uint64_t>::digits>
+                reserve;
+            std::size_t count = 0u;
+            while (remaining) {
+                std::uint64_t bytes = 1u;
+                while (bytes <= remaining / 2u)
+                    bytes *= 2u;
+                auto created = f.device->createBuffer({"IndirectGpuBudgetProbe",
+                    bytes,
+                    ResourceUsage::CopySrc,
+                    MemoryUsage::CpuToGpu,
+                    ResourceState::CopySrc});
+                assert(created && count < reserve.size());
+                reserve[count] = std::move(created).takeValue();
+                const auto actual = observeMetalRhiNativeBufferAllocation(
+                    metalRhiNativePayloadFor(*reserve[count])->resource,
+                    bytes,
+                    allocationDiagnostic);
+                assert(!allocationDiagnostic && actual == bytes);
+                remaining -= actual;
+                ++count;
+            }
+            assert(
+                f.device->memoryStats().budgetCapacityBytes - f.device->memoryStats().allocatedBytes
+                == available);
             auto candidate = factory();
-            assert(static_cast<bool>(candidate) == (available == argumentBytes));
+            assert(static_cast<bool>(candidate) == (available == argumentAllocation));
             if (!candidate)
                 assert(f.diagnostic == "RHI-METAL-ORDINARY-INDIRECT-BUFFER-CREATION-FAILED");
             candidate.reset();
-            reserve.reset();
+            for (auto& buffer : reserve)
+                buffer.reset();
             assert(f.device->memoryStats().allocatedBytes == gpuBefore);
         }
         auto binding = f.prepare();
@@ -1094,7 +1117,7 @@ void indirectExecution(
         assert(weak.expired());
     s.pass.verifyColor({0u, 255u, 0u, 255u});
     std::printf(
-        "native host indirect format=%u positiveBase=%d dropped=%d owners%u/%u, 32calls/128records/132commands including extreme no-ops, exact green pixels/allocation0/delayed original retirement PASS\n",
+        "native host indirect format=%u positiveBase=%d dropped=%d owners%zu/%zu, 32calls/128records/132commands including extreme no-ops, exact green pixels/allocation0/delayed original retirement PASS\n",
         unsigned(format),
         positive,
         dropped,

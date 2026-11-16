@@ -144,7 +144,7 @@ void ordinaryMultiStage(const char* vs, const char* fs)
     // factory. The prepared provider above supplies no generic mapping here.
     const auto nativePipeline = metalRhiNativePayloadFor(*pipeline);
     auto group = metalRhiNativePayloadFor(*f.set);
-    constexpr auto stages = ShaderStage::Vertex | ShaderStage::Fragment;
+    const auto stages = ShaderStage::Vertex | ShaderStage::Fragment;
     auto exhausted = core::makeShared<core::CpuMemoryQuota>(1u);
     core::UniquePtr<CommandEncoder> encoder;
     std::shared_ptr<MetalRhiNativeCommandPayload> native;
@@ -164,9 +164,19 @@ void ordinaryMultiStage(const char* vs, const char* fs)
     auto bind = [&](const auto& snapshot) {
         return native->recordDescriptorSetBind(0u, snapshot, stages, nullptr, 0u, f.diagnostic);
     };
+    // The combined generated MSL explicitly declares both array roots in
+    // both stages. Single-entry publications above have three active roots;
+    // this combined publication requires four, as its native ABI declares.
+    constexpr std::uint64_t nativeEncodings = 4u;
     // Observe actual native allocatedSize; no guessed per-stage byte constant.
     prepare(64u * 1024u);
-    assert(bind(group) && native->stats()->nativeArgumentBufferAllocationCount == 3u);
+    const bool initialBound = bind(group);
+    if (!initialBound || native->stats()->nativeArgumentBufferAllocationCount != nativeEncodings)
+        std::fprintf(stderr,
+            "Initial array bind: %s allocations=%llu\n",
+            f.diagnostic.c_str(),
+            static_cast<unsigned long long>(native->stats()->nativeArgumentBufferAllocationCount));
+    assert(initialBound && native->stats()->nativeArgumentBufferAllocationCount == nativeEncodings);
     const auto bytes = native->stats()->nativeArgumentBufferAllocatedBytes;
     assert(bytes);
     native->abandonUnsubmitted();
@@ -198,7 +208,7 @@ void ordinaryMultiStage(const char* vs, const char* fs)
             for (std::size_t i = 0; i < owners.size(); ++i)
                 assert(metalRhiNativePayloadFor(*s.buffers[i]).use_count() == owners[i]);
         } else {
-            assert(stats->nativeArgumentBufferAllocationCount == 3u
+            assert(stats->nativeArgumentBufferAllocationCount == nativeEncodings
                 && stats->nativeArgumentBufferAllocatedBytes == bytes);
             const auto repeatAllocations = core::defaultCpuAllocator().stats().allocationCount;
             {
@@ -206,7 +216,7 @@ void ordinaryMultiStage(const char* vs, const char* fs)
                 assert(bind(group));
             }
             assert(core::defaultCpuAllocator().stats().allocationCount == repeatAllocations
-                && stats->nativeArgumentBufferReuseCount == 3u);
+                && stats->nativeArgumentBufferReuseCount == nativeEncodings);
             assert(f.set
                     ->write({3u,
                         DescriptorType::UniformBuffer,
@@ -215,10 +225,10 @@ void ordinaryMultiStage(const char* vs, const char* fs)
                     .success);
             const auto rewritten = metalRhiNativePayloadFor(*f.set);
             assert(!bind(rewritten) && f.diagnostic == "RHI-RECORDING-DESCRIPTOR-STORAGE-CAPACITY"
-                && stats->nativeArgumentBufferAllocationCount == 3u
+                && stats->nativeArgumentBufferAllocationCount == nativeEncodings
                 && stats->nativeArgumentBufferAllocatedBytes == bytes
-                && stats->nativeArgumentBufferReuseCount == 3u);
-            assert(bind(group) && stats->nativeArgumentBufferReuseCount == 6u);
+                && stats->nativeArgumentBufferReuseCount == nativeEncodings);
+            assert(bind(group) && stats->nativeArgumentBufferReuseCount == 2u * nativeEncodings);
             assert(f.set
                     ->write({3u,
                         DescriptorType::UniformBuffer,
@@ -445,6 +455,7 @@ void execute(const char* vs, const char* fs, bool transition, bool dropped, Desc
 {
     ReadOnlyBufferArrayFixture s(vs, fs, type);
     auto& f = s.pass.graphics;
+    f.validationMode = CommandValidationMode::Full;
     auto first = f.prepare(), second = s.second();
     auto pass = s.pass.prepare();
     auto probe = s.pass.command(128u);
@@ -483,8 +494,12 @@ void execute(const char* vs, const char* fs, bool transition, bool dropped, Desc
         assert(core::defaultCpuAllocator().stats().allocationCount == allocations);
         const auto reject = [&](const char* expected) {
             assert(!command->recordDraw(3u, 1u, 0u, 0u, f.diagnostic));
+            if (f.diagnostic.find(expected) == f.diagnostic.npos)
+                std::fprintf(stderr, "Expected %s: %s\n", expected, f.diagnostic.c_str());
             assert(f.diagnostic.find(expected) != f.diagnostic.npos);
             assert(!command->recordOrdinaryPreparedGraphicsBinding(first, f.diagnostic));
+            if (f.diagnostic.find(expected) == f.diagnostic.npos)
+                std::fprintf(stderr, "Expected %s: %s\n", expected, f.diagnostic.c_str());
             assert(f.diagnostic.find(expected) != f.diagnostic.npos);
             assert(command->retentionStorage()->resourceOwnerCount() == initial
                 && !command->recordingPoisoned());
@@ -503,7 +518,7 @@ void execute(const char* vs, const char* fs, bool transition, bool dropped, Desc
                 test::MetalNativeIdentityMutationProbe::verifyOwner(array.buffer,
                     metalRhiNativePayloadFor(*replacement)->resource.nativeObject,
                     [&] {
-                        reject("OWNER-PROJECTION-MISMATCH");
+                        reject("ORDINARY-OWNER-PROJECTION-MISMATCH");
                     });
                 const auto identity = array.preparedNativeIdentity;
                 array.preparedNativeIdentity =
@@ -556,7 +571,7 @@ void execute(const char* vs, const char* fs, bool transition, bool dropped, Desc
                              .reflection.descriptorBindings.front();
         const auto type = resource.type;
         resource.type = DescriptorType::StorageBuffer;
-        reject("RESOURCE-DOMAIN-UNIMPLEMENTED");
+        reject("REFLECTION-CAPTURE-MISMATCH");
         resource.type = type;
         const auto logicalCount = resource.arrayCount;
         resource.arrayCount += 1u;

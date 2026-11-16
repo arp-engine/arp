@@ -9,7 +9,8 @@
 
 namespace arp::renderer {
 struct ShaderPackagePreparationDesc;
-}
+class DdgiRenderer;
+} // namespace arp::renderer
 
 namespace arp::rhi {
 class Swapchain;
@@ -108,6 +109,11 @@ PostProcessFixtureResult runPostFeatureFixture(rhi::GpuDevice& device,
     const renderer::ShaderPackagePreparationDesc* preparation,
     FixtureReadbackPolicy policy);
 
+// Optional tooling observation runs after real completion, outside measured CPU work.
+// It borrows production resources without adding backend access to this fixture.
+using DdgiCompletedFrameObserver = void (*)(
+    rhi::GpuDevice&, const renderer::DdgiRenderer&, std::uint32_t frame, int writeIndex);
+
 // Uses the engine-owned DDGI renderer with a minimal probe grid and one
 // synthetic triangle. It validates creation, persistent ping-pong resources,
 // and the production BVH upload contract without requiring WoCC assets.
@@ -117,7 +123,8 @@ PostProcessFixtureResult runDdgiFeatureFixtureFrames(rhi::GpuDevice& device,
     rhi::Extent2D extent,
     std::uint32_t frameCount,
     rhi::Swapchain* presentationSwapchain = nullptr,
-    DdgiFixtureFault recordingFault = DdgiFixtureFault::None);
+    DdgiFixtureFault recordingFault = DdgiFixtureFault::None,
+    DdgiCompletedFrameObserver completedFrameObserver = nullptr);
 PostProcessFixtureResult runDdgiFeatureFixtureFrames(
     rhi::Extent2D extent, std::uint32_t frameCount);
 

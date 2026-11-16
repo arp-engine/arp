@@ -7,12 +7,16 @@
 #include "rhi/semantics/vulkan_device_capability_query.h"
 #include "tests/fixtures/descriptor_liveness_contract.h"
 #include "tests/fixtures/device_idle_failure_fixture.h"
+#include "tests/fixtures/generated_shader_package_fixture.h"
 #include "tests/fixtures/recorded_resource_state_checks.h"
 #include "tests/fixtures/resource_identity_contract.h"
 #include "tests/fixtures/sampled_depth_descriptor_contract.h"
+#include "tests/fixtures/vulkan_headless_runtime.h"
 
+#include <algorithm>
 #include <array>
 #include <cassert>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -23,6 +27,119 @@
 #include <utility>
 
 namespace {
+
+// Exercise the real Vulkan descriptor consumer in both modes. Synthetic native
+// storage establishes CPU contract evidence only; the graphics smoke is separate.
+void verifyPreparedDescriptorConsumption(arp::rhi::GpuDevice& device)
+{
+    using namespace arp::rhi;
+    for (auto mode : {CommandValidationMode::Runtime, CommandValidationMode::Full}) {
+        auto arena = device.createDescriptorArena({"PreparedDescriptor", 3u, 3u}).takeValue();
+        DescriptorLayoutDesc layout;
+        layout.name = "PreparedDescriptor";
+        layout.bindings.push_back({0u, DescriptorType::UniformBuffer, ShaderStage::Vertex});
+        auto set = arena->allocateDescriptorSet({"PreparedDescriptor", layout}).takeValue();
+        auto buffer = device
+                          .createBuffer({"PreparedDescriptor",
+                              256u,
+                              ResourceUsage::UniformBuffer | ResourceUsage::CopyDst,
+                              MemoryUsage::CpuToGpu,
+                              ResourceState::ShaderRead})
+                          .takeValue();
+        assert(set && buffer);
+        const DescriptorBindingWrite write{
+            0u, DescriptorType::UniformBuffer, buffer->id(), DescriptorResourceKind::Buffer};
+        assert(set->write(write).success);
+        const auto consume = [&] {
+            const char* state = nullptr;
+            const auto live =
+                arp::rhi_vulkan::validateVulkanDescriptorConsumption(*set, nullptr, state, mode);
+            return live.success && !state;
+        };
+        assert(consume());
+        {
+            auto encoder = device.createCommandEncoder({"PreparedWrongState"}).takeValue();
+            assert(encoder->transition(*buffer, buffer->state(), ResourceState::CopyDst).ok());
+            // Bind only checks resource validity. Consumption must also reject
+            // the incompatible access and uncommitted foreign recording journal.
+            assert(arp::rhi_vulkan::validateVulkanDescriptorBinding(*set, mode).success);
+            assert(!consume());
+        }
+        assert(consume());
+        buffer.reset(); // retained native storage cannot revive the public ID
+        assert(!arp::rhi_vulkan::validateVulkanDescriptorBinding(*set, mode).success);
+        assert(!consume());
+
+        TextureDesc textureDesc{"PreparedTexture",
+            {4u, 4u, 1u},
+            TextureFormat::Rgba8Unorm,
+            TextureUsage::Sampled,
+            MemoryUsage::GpuOnly,
+            ResourceState::ShaderRead};
+        auto texture = device.createTexture(textureDesc).takeValue();
+        assert(texture);
+        TextureViewDesc viewDesc;
+        viewDesc.format = textureDesc.format;
+        viewDesc.usage = TextureUsage::Sampled;
+        auto view = device.createTextureView(*texture, viewDesc).takeValue();
+        DescriptorLayoutDesc imageLayout;
+        imageLayout.name = "PreparedImage";
+        imageLayout.bindings.push_back({0u, DescriptorType::SampledTexture, ShaderStage::Fragment});
+        auto image = arena->allocateDescriptorSet({"PreparedImage", imageLayout}).takeValue();
+        assert(image && view);
+        assert(image
+                ->write({0u,
+                    DescriptorType::SampledTexture,
+                    view->id(),
+                    DescriptorResourceKind::TextureView})
+                .success);
+        const char* imageState = nullptr;
+        const auto consumeImage = [&] {
+            imageState = nullptr;
+            return arp::rhi_vulkan::validateVulkanDescriptorConsumption(
+                *image, nullptr, imageState, mode);
+        };
+        assert(arp::rhi_vulkan::validateVulkanDescriptorBinding(*image, mode).success);
+        // Fresh VkImages start Undefined: a prepared static shape never grants
+        // shader access to an image whose content/state has not been established.
+        assert(consumeImage().success);
+        assert(imageState && std::string_view(imageState) == "RHI-VULKAN-DESCRIPTOR-TEXTURE-STATE");
+        texture.reset();
+        const auto orphan = consumeImage();
+        assert(!orphan.success && orphan.diagnostics.find("RHI-DESCRIPTOR-PARENT-NOT-LIVE") == 0u);
+        arena->reset();
+        const auto stale = consumeImage();
+        assert(!stale.success && stale.diagnostics.find("RHI-DESCRIPTOR-ALLOCATION-STALE") == 0u);
+    }
+}
+
+// Missing-native candidate is rejection-only; it cannot simulate a successful
+// backend pipeline. A failed bind must not publish its different layout.
+class MissingNativeComputePipeline final : public arp::rhi::ComputePipeline {
+public:
+    explicit MissingNativeComputePipeline(const arp::rhi::PipelineLayout* layout) : layout_(layout)
+    {}
+
+    const arp::rhi::PipelineLayout* layout() const override { return layout_; }
+
+    const arp::rhi::PipelineValidationReport& validationReport() const override { return report_; }
+
+    const arp::rhi::ShaderReflectionDesc& shaderReflection() const override { return reflection_; }
+
+    arp::rhi::ShaderSourceLanguage shaderSourceLanguage() const override
+    {
+        return arp::rhi::ShaderSourceLanguage::Slang;
+    }
+
+    bool backendFallbacksHiddenFromUpperLayer() const override { return true; }
+
+    bool nativeHandleExposedToUpperLayer() const override { return false; }
+
+private:
+    const arp::rhi::PipelineLayout* layout_;
+    arp::rhi::PipelineValidationReport report_;
+    arp::rhi::ShaderReflectionDesc reflection_;
+};
 
 void verifySharedNativeView(arp::rhi::GpuDevice& device)
 {
@@ -161,7 +278,9 @@ void verifyRecordedDescriptorStorage(arp::rhi::GpuDevice& device)
     assert(set->stats().writtenBindings == 4u);
     auto encoder = device.createCommandEncoder({"RecordedDescriptorStorage"}).takeValue();
     auto pass = encoder->beginComputePass({"RecordedDescriptorStorage"});
-    assert(pass && pass.value()->bindDescriptorSet(0u, *set).ok());
+    assert(pass && !pass.value()->bindDescriptorSet(0u, *set).ok());
+    // Exercise ownership itself; no pipeline-less descriptor bind is executable.
+    assert(!vulkanRhiCommandPayload(*encoder)->retainResource(vulkanRhiNativePayload(*set)));
     assert(pass.value()->end().ok());
     auto commands = encoder->finish();
     assert(commands);
@@ -213,7 +332,8 @@ void verifyRecordedDescriptorStorage(arp::rhi::GpuDevice& device)
     encoder = device.createCommandEncoder({"RecordedRewrite"}).takeValue();
     pass = encoder->beginComputePass({"RecordedRewrite"});
     const auto bound = pass.value()->bindDescriptorSet(0u, *set);
-    assert(bound.ok());
+    assert(!bound.ok());
+    assert(!vulkanRhiCommandPayload(*encoder)->retainResource(vulkanRhiNativePayload(*set)));
     const auto revision = set->contentRevision();
     for (unsigned retry = 0; retry < 3u; ++retry) {
         const auto rejected = set->write(
@@ -552,10 +672,171 @@ void assertVulkanCommandBufferRetainsStylizedRenderPassBudget()
     assert(commands.value()->commandCount() >= stylizedVisiblePassBudget * 2u);
 }
 
+void verifyNativeGraphicsBindingCommit()
+{
+    using namespace arp;
+    using namespace rhi;
+    using namespace rhi_vulkan;
+    tests::VulkanHeadlessRuntime local, foreign;
+    const auto makeDevice = [](const auto& runtime) {
+        VulkanRhiDeviceDesc desc;
+        desc.runtime = runtime;
+        VkPhysicalDeviceProperties properties{};
+        vkGetPhysicalDeviceProperties(runtime->physicalDevice(), &properties);
+        rhi::semantics::vulkan::VulkanDeviceCapabilitySnapshot facts;
+        facts.queriedFromNativeDevice = true;
+        facts.maxPushConstantSizeBytes = properties.limits.maxPushConstantsSize;
+        desc.capabilityContract =
+            rhi::semantics::vulkan::buildVulkanNativeCapabilityContract(facts);
+        desc.memoryBudgetBytes = 4u * 1024u * 1024u;
+        return createVulkanRhiDevice(desc).takeValue();
+    };
+    auto a = makeDevice(local.runtime()), b = makeDevice(foreign.runtime());
+    assert(
+        a && b && !local.runtime()->syntheticRuntime() && !foreign.runtime()->syntheticRuntime());
+    auto shader = rhi::test::GeneratedShaderPackageFixture::nullHiddenFrame();
+    PipelineLayoutDesc layoutDesc;
+    DescriptorLayoutDesc setDesc;
+    setDesc.name = "Local";
+    setDesc.bindings = {
+        {0u, DescriptorType::UniformBuffer, ShaderStage::Vertex | ShaderStage::Fragment}};
+    layoutDesc.descriptorLayouts = {setDesc};
+    layoutDesc.descriptorSets = {{0u, "Local"}};
+    layoutDesc.pushConstantRanges = {{ShaderStage::Vertex | ShaderStage::Fragment, 0u, 64u}};
+    auto layoutA = a->createPipelineLayout(layoutDesc).takeValue();
+    layoutDesc.descriptorLayouts[0].name = layoutDesc.descriptorSets[0].layoutName = "Foreign";
+    auto layoutB = b->createPipelineLayout(layoutDesc).takeValue();
+    RenderPipelineDesc pipelineDesc;
+    pipelineDesc.layout = layoutA.get();
+    pipelineDesc.shaderPackage = &shader;
+    pipelineDesc.vertexShader = shader.entrypoints[0];
+    pipelineDesc.fragmentShader = shader.entrypoints[1];
+    pipelineDesc.colorFormat = TextureFormat::Rgba8Unorm;
+    pipelineDesc.hasViewport = pipelineDesc.hasScissor = true;
+    pipelineDesc.viewport = {0, 0, 8, 8, 0, 1};
+    pipelineDesc.scissor = {0, 0, 8, 8};
+    auto pipelineA = a->createRenderPipeline(pipelineDesc).takeValue();
+    pipelineDesc.layout = layoutB.get();
+    auto pipelineB = b->createRenderPipeline(pipelineDesc).takeValue();
+    assert(pipelineA && pipelineB);
+    auto color = a->createTexture({"Commit",
+                                      {8u, 8u, 1u},
+                                      TextureFormat::Rgba8Unorm,
+                                      TextureUsage::RenderAttachment,
+                                      MemoryUsage::GpuOnly,
+                                      ResourceState::ColorAttachment})
+                     .takeValue();
+    auto buffer = a->createBuffer({"Commit",
+                                      256u,
+                                      ResourceUsage::UniformBuffer,
+                                      MemoryUsage::CpuToGpu,
+                                      ResourceState::ShaderRead})
+                      .takeValue();
+    auto arena = a->createDescriptorArena({"Commit", 1u, 1u}).takeValue();
+    auto set = arena->allocateDescriptorSet({"Commit", setDesc}).takeValue();
+    assert(
+        set->write(
+               {0u, DescriptorType::UniformBuffer, buffer->id(), DescriptorResourceKind::Buffer})
+            .success);
+    CommandEncoderDesc encoderDesc{"Commit"};
+    encoderDesc.maxResourceOwners = 4u;
+    auto encoder = a->createCommandEncoder(encoderDesc).takeValue();
+    RenderPassDesc passDesc;
+    passDesc.colorAttachments.push_back(
+        {"Commit", color->id(), TextureFormat::Rgba8Unorm, LoadOp::Clear, StoreOp::Store});
+    auto pass = encoder->beginRenderPass(passDesc);
+    assert(pass && pass.value()->setPipeline(*pipelineA));
+    assert(pass.value()->bindDescriptorSet(0u, *set));
+    const auto before = encoder->recordedCommandCount();
+    const auto records =
+        inspectVulkanRhiNativeResourceStats(*a).nativeGraphicsPipelineBindRecordCount;
+    const auto owners = vulkanRhiNativePayload(*pipelineB).use_count();
+    const auto rejected = pass.value()->setPipeline(*pipelineB);
+    assert(!rejected
+        && rejected.status().diagnosticIdView() == "RHI-VULKAN-NATIVE-PIPELINE-DEVICE-MISMATCH"
+        && encoder->recordedCommandCount() == before
+        && inspectVulkanRhiNativeResourceStats(*a).nativeGraphicsPipelineBindRecordCount == records
+        && vulkanRhiNativePayload(*pipelineB).use_count() == owners);
+    // Native A and frontend A must still agree; B's matching shader has a
+    // differently named immutable descriptor layout and cannot accept this set.
+    assert(pass.value()->bindDescriptorSet(0u, *set));
+    assert(pass.value()->end());
+    auto command = encoder->finish();
+    assert(command);
+    auto native = vulkanRhiCommandPayload(*command.value());
+    core::pmr::String diagnostic;
+    assert(native && native->submit(diagnostic));
+    assert(native->waitSubmittedFenceUntil(
+        std::chrono::steady_clock::now() + std::chrono::seconds(5), diagnostic));
+    retireCompletedVulkanRhiSubmittedCommands(*a);
+    std::puts(
+        "VULKAN_GRAPHICS_BINDING_COMMIT_OK native A / foreign B rejected / A layout preserved / actual completion");
+}
+
+void measureRetention()
+{
+    using namespace arp;
+    using namespace rhi_vulkan;
+    tests::VulkanHeadlessRuntime native;
+    assert(native.runtime() && native.runtime()->valid());
+    VulkanRhiDeviceDesc deviceDesc;
+    deviceDesc.label = "RetentionMeasurement";
+    deviceDesc.runtime = native.runtime();
+    deviceDesc.capabilityContract.backend = rhi::Backend::Vulkan;
+    deviceDesc.memoryBudgetBytes = 1024u * 1024u;
+    auto device = createVulkanRhiDevice(deviceDesc).takeValue();
+    for (const std::uint32_t count : {256u, 1024u, 4096u}) {
+        core::pmr::Vector<std::shared_ptr<VulkanRhiNativeResourcePayload>> owners;
+        owners.reserve(count);
+        for (std::uint32_t i = 0u; i < count; ++i)
+            owners.push_back(core::makeShared<VulkanRhiNativeResourcePayload>());
+        std::sort(owners.begin(), owners.end(), [](const auto& a, const auto& b) {
+            return std::less<const VulkanRhiNativeResourcePayload*>{}(a.get(), b.get());
+        });
+        for (unsigned order = 0u; order < 3u; ++order) {
+            rhi::CommandEncoderDesc desc{"RetentionMeasurement"};
+            desc.maxResourceOwners = count;
+            auto encoder = device->createCommandEncoder(desc).takeValue();
+            auto payload = vulkanRhiCommandPayload(*encoder);
+            const auto allocations = core::defaultCpuAllocator().stats().allocationCount;
+            const auto start = std::chrono::steady_clock::now();
+            for (std::uint32_t i = 0u; i < count; ++i) {
+                // Odd multiplier permutes every power-of-two fixture size.
+                const auto index = order == 0u ? i
+                    : order == 1u              ? count - 1u - i
+                                               : (i * 4051u) % count;
+                assert(!payload->retainResource(owners[index]));
+            }
+            const auto unique = std::chrono::steady_clock::now();
+            for (std::uint32_t i = 0u; i < count; ++i)
+                assert(!payload->retainResource(owners.back()));
+            const auto repeated = std::chrono::steady_clock::now();
+            assert(core::defaultCpuAllocator().stats().allocationCount == allocations);
+            std::printf(
+                "RETENTION_METADATA count=%u order=%u unique_us=%lld repeat_us=%lld allocations=0\n",
+                count,
+                order,
+                static_cast<long long>(
+                    std::chrono::duration_cast<std::chrono::microseconds>(unique - start).count()),
+                static_cast<long long>(
+                    std::chrono::duration_cast<std::chrono::microseconds>(repeated - unique)
+                        .count()));
+        }
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv)
 {
+    if (argc == 2 && std::string_view(argv[1]) == "--graphics-binding-commit") {
+        verifyNativeGraphicsBindingCommit();
+        return 0;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "--retention-benchmark") {
+        measureRetention();
+        return 0; // CPU metadata measurement, never native execution evidence.
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--recorded-state-synthetic") {
         auto device = createSyntheticVulkanDevice("RecordedStateSynthetic", 1024u * 1024u);
         assert(device);
@@ -576,6 +857,7 @@ int main(int argc, char** argv)
         assert(local && foreign);
         arp::tests::verifyForeignDescriptorResources(*local, *foreign);
         if (std::string_view(argv[1]) == "--descriptor-liveness") {
+            verifyPreparedDescriptorConsumption(*local);
             arp::tests::verifySampledDepthDescriptors(*local);
             verifyRecordedDescriptorStorage(*local);
             arp::tests::verifyDescriptorWrapperLiveness(*local);
@@ -603,40 +885,32 @@ int main(int argc, char** argv)
             auto pass = encoder->beginComputePass({"VulkanStaleBind"});
             assert(pass);
             const auto bound = pass.value()->bindDescriptorSet(0u, *set);
-            assert(bound.ok());
+            assert(!bound.ok());
+            const auto count = bound.recordedCommandCount();
+            BoundDescriptorSlots observers;
+            assert(observers.bindSet(0u, *set, nullptr, 0u).success);
             assert(
                 set->write({0u,
                                DescriptorType::UniformBuffer,
                                buffer->id(),
                                DescriptorResourceKind::Buffer})
                     .success);
-            const auto changedDispatch = pass.value()->dispatch(1u, 1u, 1u);
-            assert(!changedDispatch.ok()
-                && changedDispatch.recordedCommandCount() == bound.recordedCommandCount());
             assert(
-                changedDispatch.status().diagnosticIdView().find("RHI-DESCRIPTOR-CONTENT-CHANGED")
+                observers.validateLiveBindings().diagnostics.find("RHI-DESCRIPTOR-CONTENT-CHANGED")
                 == 0u);
-            const auto rebound = pass.value()->bindDescriptorSet(0u, *set);
-            assert(rebound.ok());
-            const auto count = rebound.recordedCommandCount();
+            assert(observers.bindSet(0u, *set, nullptr, 0u).success);
             buffer.reset();
-            // Actual backend entry, explicitly synthetic command payload. This
-            // negative case must reject before native binding/pipeline access.
+            // Public bind still checks resource liveness before pipeline/native.
             const auto rejected = pass.value()->bindDescriptorSet(0u, *set);
             assert(!rejected.ok() && rejected.recordedCommandCount() == count);
             assert(rejected.status().diagnosticIdView().find("RHI-DESCRIPTOR-RESOURCE-NOT-LIVE")
                 == 0u);
-            const auto staleDispatch = pass.value()->dispatch(1u, 1u, 1u);
-            assert(!staleDispatch.ok() && staleDispatch.recordedCommandCount() == count);
-            assert(
-                staleDispatch.status().diagnosticIdView().find("RHI-DESCRIPTOR-RESOURCE-NOT-LIVE")
+            assert(observers.validateLiveBindings().diagnostics.find(
+                       "RHI-DESCRIPTOR-RESOURCE-NOT-LIVE")
                 == 0u);
             set.reset();
-            const auto destroyedSetDispatch = pass.value()->dispatch(1u, 1u, 1u);
             assert(
-                !destroyedSetDispatch.ok() && destroyedSetDispatch.recordedCommandCount() == count);
-            assert(destroyedSetDispatch.status().diagnosticIdView().find(
-                       "RHI-DESCRIPTOR-OBJECT-NOT-LIVE")
+                observers.validateLiveBindings().diagnostics.find("RHI-DESCRIPTOR-OBJECT-NOT-LIVE")
                 == 0u);
             assert(pass.value()->end().ok());
             assert(encoder->finish());
@@ -1164,10 +1438,45 @@ int main(int argc, char** argv)
     assert(renderPass.value()->end().ok());
     auto computePass = encoder->beginComputePass({"NativeComputePass"});
     assert(computePass);
+    const auto unbound = computePass.value()->bindDescriptorSet(0u, *computeDescriptorSet);
+    assert(!unbound
+        && unbound.status().diagnosticIdView().find("pipeline must be bound")
+            != std::string_view::npos);
     assert(computePass.value()->setPipeline(*computePipeline).ok());
+    const auto beforeBinding = encoder->recordedCommandCount();
+    const auto beforeNativeBinding = arp::rhi_vulkan::inspectVulkanRhiNativeResourceStats(*device);
+    const auto undeclared = computePass.value()->bindDescriptorSet(1u, *computeDescriptorSet);
+    assert(!undeclared
+        && undeclared.status().diagnosticIdView().find("slot is not declared")
+            != std::string_view::npos);
+    const auto wrongName = computePass.value()->bindDescriptorSet(0u, *descriptorSet);
+    assert(!wrongName
+        && wrongName.status().diagnosticIdView().find("layout name") != std::string_view::npos);
+    MissingNativeComputePipeline missing(renderPipelineLayout.get());
+    assert(!computePass.value()->setPipeline(missing));
+    assert(encoder->recordedCommandCount() == beforeBinding);
+    assert(arp::rhi_vulkan::inspectVulkanRhiNativeResourceStats(*device)
+               .nativeDescriptorBindRecordCount
+        == beforeNativeBinding.nativeDescriptorBindRecordCount);
     assert(computePass.value()->bindDescriptorSet(0, *computeDescriptorSet).ok());
+    assert(computeDescriptorSet
+            ->write({0u,
+                arp::rhi::DescriptorType::StorageBuffer,
+                buffer->id(),
+                arp::rhi::DescriptorResourceKind::Buffer})
+            .success);
+    const auto changed = computePass.value()->dispatch(1u, 1u, 1u);
+    assert(!changed
+        && changed.status().diagnosticIdView().find("RHI-DESCRIPTOR-CONTENT-CHANGED") == 0u);
+    assert(computePass.value()->bindDescriptorSet(0u, *computeDescriptorSet).ok());
     assert(computePass.value()->dispatch(1, 1, 1).ok());
+    computeDescriptorSet.reset();
+    const auto destroyed = computePass.value()->dispatch(1u, 1u, 1u);
+    assert(!destroyed
+        && destroyed.status().diagnosticIdView().find("RHI-DESCRIPTOR-OBJECT-NOT-LIVE") == 0u);
     assert(computePass.value()->end().ok());
+    std::puts(
+        "VULKAN_BINDING_COMMIT_OK missing-pipeline layout-slot name failed-pipeline content-revision object-loss");
     auto commandBuffer = encoder->finish();
     assert(commandBuffer);
     assert(commandBuffer.value()->commandCount() >= 16u);
@@ -1204,7 +1513,7 @@ int main(int argc, char** argv)
     assert(nativeStats.nativeDescriptorPoolCreateCount == 2u);
     assert(nativeStats.nativeDescriptorSetAllocateCount == 2u);
     assert(nativeStats.nativeDescriptorWriteCount >= 2u);
-    assert(nativeStats.nativeDescriptorBindRecordCount == 1u);
+    assert(nativeStats.nativeDescriptorBindRecordCount == 2u);
     assert(nativeStats.nativeShaderModuleCreateCount >= 2u);
     assert(nativeStats.nativePipelineLayoutCreateCount >= 2u);
     assert(nativeStats.nativeRenderPipelineCreateCount == 2u);

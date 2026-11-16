@@ -1,11 +1,103 @@
+#include "core/math/half_float.h"
 #include "fixtures/recorded_resource_state_checks.h"
 #include "renderer/gi/ddgi_renderer.h"
+#include "rhi/backends/metal/metal_backend_objects.h"
 #include "rhi/backends/metal/metal_device.h"
+#include "rhi/backends/metal/metal_native_resources.h"
 #include "rhi/gpu_extensions.h"
 #include "tests/fixtures/postprocess_fixture.h"
 
 #include <cassert>
+#include <cmath>
+#include <cstring>
 #include <iostream>
+
+namespace {
+// The full atlas contains unchecked/inactive cells. Validate distance moments
+// against the actual completed classification, rather than treating zeros as hits.
+void verifyCompletedProbeDistances(arp::rhi::GpuDevice& device,
+    const arp::renderer::DdgiRenderer& renderer,
+    std::uint32_t frame,
+    int writeIndex)
+{
+    using namespace arp;
+    using namespace rhi;
+    constexpr std::uint32_t tile = renderer::DdgiRenderer::kDistancePhysicalTexels;
+    constexpr std::uint32_t width = 2u * tile, height = 4u * tile;
+    constexpr std::uint32_t pitch = width * 8u;
+    static_assert(pitch % kTextureUploadRowPitchAlignment == 0u);
+    std::array<renderer::ProbeState, 8> states{};
+    core::pmr::String diagnostic;
+    auto state = renderer.probeStateBuffer(writeIndex);
+    assert(rhi_metal::readMetalRhiNativeBuffer(rhi_metal::metalRhiNativePayloadFor(*state),
+        states.data(),
+        sizeof(states),
+        0u,
+        sizeof(states),
+        diagnostic));
+    auto texture = renderer.probeDepthMoments(writeIndex);
+    auto readback = device
+                        .createBuffer({"DdgiClassifiedDistanceReadback",
+                            pitch * height,
+                            ResourceUsage::CopyDst,
+                            MemoryUsage::GpuToCpu,
+                            ResourceState::CopyDst})
+                        .takeValue();
+    CommandEncoderDesc recording{"DdgiClassifiedDistanceReadback"};
+    recording.maxResourceOwners = 4u; // Two payload/allocation pairs.
+    auto encoder = device.createCommandEncoder(recording).takeValue();
+    const auto before = texture->state();
+    encoder->transition(*texture, before, ResourceState::CopySrc).status().requireSuccess();
+    auto pass = encoder->beginTransferPass({"DdgiClassifiedDistanceReadback"});
+    pass.value()
+        ->copyTextureToBuffer({texture->id(),
+            readback->id(),
+            defaultTextureSubresourceRange(texture->desc()),
+            0u,
+            pitch,
+            height,
+            texture->desc().extent})
+        .status()
+        .requireSuccess();
+    pass.value()->end().status().requireSuccess();
+    encoder->transition(*texture, ResourceState::CopySrc, before).status().requireSuccess();
+    auto commands = encoder->finish();
+    auto submitted = device.queue().submit(*commands.value());
+    assert(submitted.accepted() && submitted.completion());
+    submitted.completion()->wait().requireSuccess();
+    std::array<std::uint16_t, width * height * 4u> pixels{};
+    assert(rhi_metal::readMetalRhiNativeBuffer(rhi_metal::metalRhiNativePayloadFor(*readback),
+        pixels.data(),
+        sizeof(pixels),
+        0u,
+        sizeof(pixels),
+        diagnostic));
+    unsigned active = 0u, finiteHits = 0u, inactiveZeroTexels = 0u;
+    for (unsigned probe = 0u; probe < states.size(); ++probe) {
+        const bool enabled = states[probe].classification == 1u;
+        active += enabled;
+        const unsigned baseX = (probe % 2u) * tile, baseY = (probe / 2u) * tile;
+        for (unsigned y = 1u; y + 1u < tile; ++y)
+            for (unsigned x = 1u; x + 1u < tile; ++x) {
+                const auto offset = ((baseY + y) * width + baseX + x) * 4u;
+                const float distance = core::halfToFloat(pixels[offset]);
+                const float squared = core::halfToFloat(pixels[offset + 1u]);
+                assert(std::isfinite(distance) && std::isfinite(squared));
+                if (enabled) {
+                    assert(distance > 0.f && distance <= 8.f && squared > 0.f && squared <= 64.f);
+                    finiteHits += distance < 8.f;
+                } else {
+                    assert(distance == 0.f && squared == 0.f);
+                    ++inactiveZeroTexels;
+                }
+            }
+    }
+    assert(active > 0u && finiteHits > 0u);
+    std::cout << "DDGI classified frame=" << frame << " active=" << active
+              << " hitTexels=" << finiteHits << " inactiveZeroTexels=" << inactiveZeroTexels
+              << '\n';
+}
+} // namespace
 
 int main()
 {
@@ -20,6 +112,8 @@ int main()
     desc.memoryBudgetBytes = 64u * 1024u * 1024u;
     desc.uploadStagingPageSizeBytes = 128u * 1024u;
     desc.uploadStagingMaxPageCount = 8u;
+    // One awaited terrain upload; the pool also covers the declared DDGI frames.
+    desc.uploadStagingMetadata = {1u, 64u * 1024u};
     auto device = rhi_metal::createMetalRhiDevice(desc).takeValue();
     assert(device);
     tests::checkRecordedResourceStates(*device);
@@ -36,7 +130,12 @@ int main()
     assert(row.success);
     core::pmr::String diagnostic;
     assert(readback->configureBudget({2u * row.alignedValue * atlasHeight, 1u}, diagnostic));
-    const auto result = tests::postprocess::runDdgiFeatureFixtureFrames(*device, {32u, 32u}, 3u);
+    const auto result = tests::postprocess::runDdgiFeatureFixtureFrames(*device,
+        {32u, 32u},
+        3u,
+        nullptr,
+        tests::postprocess::DdgiFixtureFault::None,
+        verifyCompletedProbeDistances);
     if (!result.success)
         std::cerr << result.diagnostic << '\n';
     assert(result.success && result.graphPassCount == 10u);
@@ -56,8 +155,9 @@ int main()
                 if (attachment == 1u)
                     assert(stats.maxValue > 0.0 && stats.meanValue > 0.0);
                 if (attachment == 2u && channel == 0u)
-                    assert(stats.minValue > 0.0 && stats.minValue < 8.0 && stats.maxValue <= 8.0
-                        && stats.maxValue > stats.minValue);
+                    // Per-cell positive/hit assertions run above against native
+                    // classification. Inactive startup cells must remain zero.
+                    assert(stats.minValue == 0.0 && stats.maxValue <= 8.0 && stats.meanValue > 0.0);
             }
         }
     }
@@ -73,7 +173,7 @@ int main()
              tests::postprocess::DdgiFixtureFault::AfterResolve}) {
         std::cout << "DDGI retry fault=" << static_cast<int>(fault) << std::endl;
         const auto recovered = tests::postprocess::runDdgiFeatureFixtureFrames(
-            *device, {32u, 32u}, 3u, nullptr, fault);
+            *device, {32u, 32u}, 3u, nullptr, fault, verifyCompletedProbeDistances);
         if (!recovered.success)
             std::cerr << recovered.diagnostic << '\n';
         assert(recovered.success && recovered.ddgiRejectedFrames == 1u);

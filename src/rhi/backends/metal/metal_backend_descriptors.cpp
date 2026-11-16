@@ -141,8 +141,11 @@ rhi::ValidationResult validateRegisteredResource(const MetalRhiRegisteredResourc
             || !hasResourceUsage(resource->bufferUsage, rhi::ResourceUsage::StorageBuffer)) {
             return {false, "Metal RHI descriptor buffer usage mismatch"};
         }
-        if (type == rhi::DescriptorType::StorageBuffer && resource->gpuWritesSealed)
-            return {false, "RHI-BUFFER-GPU-WRITES-SEALED"};
+        // Preserve descriptor publication's usage-before-seal diagnostic order.
+        // Prepared recording already captured usage and shares this access rule.
+        if (type == rhi::DescriptorType::StorageBuffer)
+            if (const auto* id = metalRhiDescriptorResourceAccessDiagnostic(*resource, type))
+                return {false, id};
         break;
     case rhi::DescriptorType::SampledTexture:
         if (kind != rhi::DescriptorResourceKind::TextureView

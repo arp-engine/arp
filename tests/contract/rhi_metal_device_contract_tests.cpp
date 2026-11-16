@@ -17,6 +17,7 @@
 #include "rhi/backends/metal/metal_native_commands.h"
 #include "rhi/backends/metal/metal_native_descriptors.h"
 #include "rhi/backends/metal/metal_native_features.h"
+#include "rhi/backends/metal/metal_native_pipelines.h"
 #include "rhi/backends/metal/metal_native_runtime.h"
 #include "rhi/backends/metal/metal_native_swapchain.h"
 #include "rhi/backends/metal/metal_ordinary_binding.h"
@@ -1344,9 +1345,83 @@ void assertOrdinaryPreparationBudgetAndShape()
     assert(destroyed);
 }
 
+void assertPipelineFixedCommandLowering()
+{
+    using namespace arp::rhi;
+    using namespace arp::rhi_metal;
+    for (const auto backend : {Backend::Null, Backend::Vulkan, Backend::Metal, Backend::WebGPU})
+        for (const bool restricted : {false, true})
+            for (const bool patch : {false, true})
+                for (const bool mask : {false, true}) {
+                    auto contract = semantics::nativeBackendCapabilityContract(backend);
+                    contract.runtimeFeaturesQueried = restricted;
+                    MetalRhiNativePipelinePayload pipeline;
+                    pipeline.primitiveTopology =
+                        patch ? PrimitiveTopology::PatchList : PrimitiveTopology::TriangleList;
+                    if (mask) {
+                        pipeline.metalGpuCountedIndirectContractVersion =
+                            kMetalGpuCountedIndirectContractVersion;
+                        pipeline.metalGpuCountedIndirectStatus = "Available";
+                        pipeline.metalGpuCountedIndirectUsesDrawId = true;
+                        pipeline.metalGpuCountedIndirectMasksOutOfRange = true;
+                        pipeline.metalGpuCountedIndirectCountBufferIndex = 0u;
+                    }
+                    pipeline.prepareCommandLowering(contract);
+                    for (const bool counted : {false, true}) {
+                        semantics::CommandWorkloadDesc workload;
+                        workload.commandCount = 1u;
+                        workload.usesRenderPass = true;
+                        workload.usesIndirectDraw = true;
+                        workload.usesPatchListIndirectDraw = patch;
+                        workload.usesGpuCountedIndirectDraw = counted;
+                        workload.usesMetalGpuCountedIndirectMaskAbi = mask && counted;
+                        const auto decision = semantics::lowerCommandWorkload(contract,
+                            workload,
+                            semantics::CommandRecordingIntent::PrimaryCommandBuffer);
+                        auto expected = semantics::validateNativeCommandLoweringUse(decision,
+                            semantics::NativeCommandSemantic::MetalIndirectDrawCommand,
+                            counted ? FallbackMode::Emulated : FallbackMode::Native,
+                            counted ? "Metal GPU-counted indirect draw" : "Metal indirect draw");
+                        if (counted && expected.success)
+                            expected = semantics::validateNativeCommandLoweringUse(decision,
+                                semantics::NativeCommandSemantic::MetalGpuCountedIndirectMask,
+                                FallbackMode::Emulated,
+                                "Metal GPU-counted indirect mask");
+                        assert(expected.success == pipeline.indirectLowering[counted].success);
+                        assert(
+                            expected.diagnostics == pipeline.indirectLowering[counted].diagnostics);
+                    }
+                    semantics::CommandWorkloadDesc dynamic;
+                    dynamic.commandCount = 1u;
+                    dynamic.usesRenderPass = dynamic.usesDynamicViewportScissor = true;
+                    const auto decision = semantics::lowerCommandWorkload(
+                        contract, dynamic, semantics::CommandRecordingIntent::PrimaryCommandBuffer);
+                    auto expected = ValidationResult{decision.success, decision.diagnostics};
+                    if (expected.success)
+                        for (const auto item :
+                            {std::pair{semantics::NativeCommandSemantic::MetalCommandBuffer,
+                                 "Metal command buffer"},
+                                std::pair{
+                                    semantics::NativeCommandSemantic::MetalRenderCommandEncoder,
+                                    "Metal render pass"},
+                                std::pair{semantics::NativeCommandSemantic::MetalSetViewportCommand,
+                                    "Metal viewport"},
+                                std::pair{semantics::NativeCommandSemantic::MetalSetScissorCommand,
+                                    "Metal scissor"}}) {
+                            expected = semantics::validateNativeCommandLoweringUse(
+                                decision, item.first, decision.fallbackMode, item.second);
+                            if (!expected.success)
+                                break;
+                        }
+                    assert(expected.success == pipeline.viewportScissorLowering.success);
+                    assert(expected.diagnostics == pipeline.viewportScissorLowering.diagnostics);
+                }
+}
+
 int main()
 {
     assertMetalPresentCallbackPublication();
+    assertPipelineFixedCommandLowering();
     if (!arp::rhi_metal::describeMetalRhiNativeRuntimeBoundary().runtimeAvailableOnThisPlatform) {
         arp::rhi_metal::MetalRhiDeviceDesc host;
         host.capabilityContract =
@@ -2995,6 +3070,16 @@ int main()
 
 void assertMetalNativeAliasingAndCompletionContract()
 {
+    {
+        using namespace arp;
+        auto quota = core::makeShared<core::CpuMemoryQuota>(4096u);
+        rhi_metal::MetalRhiOrdinaryBindingBudget budget{1u, true, 4096u, 0u, 0u};
+        assert(!budget.validate(quota));
+        budget.validationMode = rhi::CommandValidationMode::Full;
+        assert(!budget.validate(quota));
+        budget.validationMode = static_cast<rhi::CommandValidationMode>(~0u);
+        assert(budget.validate(quota));
+    }
 #if defined(ARP_SOURCE_DIR)
     const auto root = std::filesystem::path(ARP_SOURCE_DIR);
     const auto metalRoot = root / "src" / "rhi" / "backends" / "metal";
@@ -3081,6 +3166,25 @@ void assertMetalGpuCountedAndPatchListContracts()
     const auto nativeCommands = readText(root / "src/rhi/backends/metal/metal_native_commands.mm");
     const auto backendCommands =
         readText(root / "src/rhi/backends/metal/metal_backend_commands.cpp");
+    const auto executionBody = [&](std::string_view method) {
+        const auto begin = backendCommands.find(method);
+        assert(begin != std::pmr::string::npos);
+        const auto open = backendCommands.find('{', begin);
+        unsigned depth = 1u;
+        auto end = open + 1u;
+        for (; depth && end < backendCommands.size(); ++end) {
+            depth += backendCommands[end] == '{';
+            depth -= backendCommands[end] == '}';
+        }
+        assert(depth == 0u);
+        return backendCommands.substr(open, end - open);
+    };
+    for (const auto method : {"MetalRhiRenderPassEncoder::executeSecondary(",
+             "MetalRhiRenderPassEncoder::executeRenderBundle("}) {
+        const auto body = executionBody(method);
+        assert(body.find("lowerCommandWorkload") == body.npos);
+        assert(body.find("preflightMetalReplayCommands") != body.npos);
+    }
     const auto commandLowering = readText(root / "src/rhi/semantics/native_command_lowering.cpp");
     const auto codegen = readText(root / "scripts/compile_shaders.py");
     const auto device = readText(root / "src/rhi/backends/metal/metal_device.cpp");

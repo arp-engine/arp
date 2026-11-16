@@ -133,7 +133,10 @@ bool verifySharedLight(arp::rhi::GpuDevice& device, bool mutateOtherSlot)
                        DescriptorResourceKind::Buffer})
             .success);
     const auto record = [&] {
-        auto encoder = device.createCommandEncoder({"SharedInputConsumer"}).takeValue();
+        CommandEncoderDesc recordingSharedInputConsumer{"SharedInputConsumer"};
+        recordingSharedInputConsumer.maxResourceOwners = 8u;
+        recordingSharedInputConsumer.maxDescriptorStorageBytes = 64u * 1024u;
+        auto encoder = device.createCommandEncoder(recordingSharedInputConsumer).takeValue();
         assert(encoder);
         if (lightBuffer.state() != ResourceState::ShaderRead) {
             const auto lightTransition =
@@ -308,6 +311,8 @@ int main()
     desc.memoryBudgetBytes = 64u * 1024u * 1024u;
     desc.uploadStagingPageSizeBytes = 128u * 1024u;
     desc.uploadStagingMaxPageCount = 8u;
+    // One awaited terrain upload; the pool also covers the declared DDGI frames.
+    desc.uploadStagingMetadata = {1u, 64u * 1024u};
     auto device = rhi_metal::createMetalRhiDevice(desc).takeValue();
     assert(device);
     const bool control = verifySharedLight(*device, false);
