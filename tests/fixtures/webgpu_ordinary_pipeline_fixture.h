@@ -4,10 +4,14 @@
 #include "generated_shader_package_fixture.h"
 #include "graphics_shader_module_artifact_fixture.h"
 #include "rhi/backends/webgpu/webgpu_backend_objects.h"
+#include "rhi/backends/webgpu/webgpu_native_buffer_map_receipt.h"
 #include "rhi/backends/webgpu/webgpu_native_payloads.h"
 #include "rhi/backends/webgpu/webgpu_pipeline_preparation.h"
+#include "rhi/frontend/command/render_pass_boundary_timing.h"
+#include "rhi/frontend/transfer/transfer_index_buffer_upload.h"
 #include "rhi/gpu_device.h"
 #include "single_storage_contract_fixture.h"
+#include "webgpu_async_wait_fixture.h"
 #include "webgpu_ordinary_physical_groups_fixture.h"
 #include "webgpu_original_device_fixture.h"
 
@@ -127,6 +131,7 @@ public:
         verifyGraphics();
         verifyStaticGraphics();
         verifyEmptyGraphics();
+        verifyBundlePushConstants();
         std::puts("BINDLESS_RHI_ORDINARY_PIPELINE_OWNERSHIP_OK 7");
         return {};
     }
@@ -328,9 +333,25 @@ private:
             && rejectedTable.status().diagnosticIdView()
                 == "RHI-WEBGPU-DESCRIPTOR-TABLE-NATIVE-PAYLOAD-MISSING");
         assert(encoder->recordedCommandCount() == count);
+        std::uint32_t callerOffset = 0u;
         for (unsigned repeat = 0u; repeat < 64u; ++repeat)
-            assert(pass.value()->bindDescriptorSet(0u, *set, &zero, 1u));
+            assert(pass.value()->bindDescriptorSet(0u, *set, &callerOffset, 1u));
+        callerOffset = 1u;
         assert(pass.value()->setPipeline(*ownedPipeline));
+        assert(pass.value()->bindDescriptorSet(0u, *set, &zero, 1u));
+        auto replacement = take(device->createBuffer({"replacement binding",
+                                    64u,
+                                    ResourceUsage::StorageBuffer,
+                                    MemoryUsage::CpuToGpu,
+                                    ResourceState::ShaderWrite}),
+            "replacement buffer");
+        assert(replacement
+            && set
+                ->write({3u,
+                    DescriptorType::StorageBuffer,
+                    replacement->id(),
+                    DescriptorResourceKind::Buffer})
+                .success);
         assert(pass.value()->bindDescriptorSet(0u, *set, &zero, 1u));
         assert(pass.value()->end());
         const auto nativeBefore = inspectWebGpuRhiNativeCommandStats(*device);
@@ -345,11 +366,11 @@ private:
         assert(nativeAfter.nativeCompactBindGroupCreateCount
             == nativeBefore.nativeCompactBindGroupCreateCount + 2u);
         assert(nativeAfter.nativeCompactBindGroupReuseCount
-            == nativeBefore.nativeCompactBindGroupReuseCount + 63u);
+            == nativeBefore.nativeCompactBindGroupReuseCount + 64u);
         assert(nativeAfter.nativeDescriptorBindRecordCount
-            == nativeBefore.nativeDescriptorBindRecordCount + 65u);
+            == nativeBefore.nativeDescriptorBindRecordCount + 66u);
         std::puts(
-            "WEBGPU_PRIMARY_BINDING_COMMIT_OK failed-pipeline retained-layout 63-reuses pipeline-invalidation");
+            "WEBGPU_PRIMARY_BINDING_COMMIT_OK failed-pipeline retained-layout 64-reuses descriptor-revision");
         // Finish holds the native scope transaction until submit or discard.
         // This fixture records no dispatch; discard before preparing another batch.
         std::move(commands).takeValue().reset();
@@ -361,8 +382,9 @@ private:
             assert(invalidPass && invalidPass.value()->setPipeline(*ownedPipeline));
             for (unsigned repeat = 0u; repeat < validBinds; ++repeat)
                 assert(invalidPass.value()->bindDescriptorSet(0u, *set, &zero, 1u));
-            const std::uint32_t nonzeroOffset = 1u;
+            std::uint32_t nonzeroOffset = 1u;
             assert(invalidPass.value()->bindDescriptorSet(0u, *set, &nonzeroOffset, 1u));
+            nonzeroOffset = 0u;
             assert(invalidPass.value()->end());
             const auto invalidCommands = invalidEncoder->finish();
             assert(!invalidCommands
@@ -370,6 +392,7 @@ private:
                        "RHI-DESCRIPTOR-WHOLE-BUFFER-DYNAMIC-RANGE-UNPROVEN")
                     != std::string_view::npos);
         }
+        std::puts("WEBGPU_OWNED_BATCH_DESCRIPTOR_OFFSETS_OK caller-mutation replay-validation");
         // Real render pipeline/pass. No table layout capability is requested:
         // foreign payload rejection happens before unsupported layout execution.
         SingleStorageContractFixture graphicsFacts(
@@ -384,6 +407,25 @@ private:
         graphicsDesc.vertexShader = graphicsPackage.entrypoints[0];
         graphicsDesc.fragmentShader = graphicsPackage.entrypoints[1];
         auto graphics = take(device->createRenderPipeline(graphicsDesc), "rejection pipeline");
+        graphicsDesc.label = "compatible graphics sibling";
+        auto sibling = take(device->createRenderPipeline(graphicsDesc), "sibling pipeline");
+        auto graphicsArena =
+            take(device->createDescriptorArena({"compatible groups", 1u, 1u}), "graphics arena");
+        auto graphicsSet = take(graphicsArena->allocateDescriptorSet({"compatible groups",
+                                    graphicsFacts.layout.descriptorLayouts[0]}),
+            "graphics set");
+        auto graphicsBuffer = take(device->createBuffer({"compatible groups",
+                                       64u,
+                                       ResourceUsage::StorageBuffer,
+                                       MemoryUsage::CpuToGpu,
+                                       ResourceState::ShaderRead}),
+            "graphics buffer");
+        assert(graphicsSet
+                ->write({3u,
+                    DescriptorType::ReadOnlyStorageBuffer,
+                    graphicsBuffer->id(),
+                    DescriptorResourceKind::Buffer})
+                .success);
         auto color = take(device->createTexture({"rejection",
                               {2u, 2u, 1u},
                               TextureFormat::Rgba8Unorm,
@@ -403,9 +445,20 @@ private:
             && rejectedRenderTable.status().diagnosticIdView()
                 == "RHI-WEBGPU-DESCRIPTOR-TABLE-NATIVE-PAYLOAD-MISSING"
             && renderEncoder->recordedCommandCount() == renderCount);
+        assert(render.value()->bindDescriptorSet(0u, *graphicsSet));
+        assert(render.value()->setPipeline(*sibling));
+        assert(render.value()->bindDescriptorSet(0u, *graphicsSet));
         assert(render.value()->end());
+        const auto renderBefore = inspectWebGpuRhiNativeCommandStats(*device);
         auto renderCommands = take(renderEncoder->finish(), "rejection render finish");
         assert(renderCommands);
+        const auto renderAfter = inspectWebGpuRhiNativeCommandStats(*device);
+        assert(renderAfter.nativeCompactBindGroupCreateCount
+            == renderBefore.nativeCompactBindGroupCreateCount + 1u);
+        assert(renderAfter.nativeCompactBindGroupReuseCount
+            == renderBefore.nativeCompactBindGroupReuseCount + 1u);
+        assert(renderAfter.nativeDescriptorBindRecordCount
+            == renderBefore.nativeDescriptorBindRecordCount + 2u);
         renderCommands.reset();
         std::puts(
             "WEBGPU_MISSING_DESCRIPTOR_PAYLOAD_OK compute-set compute-table render-table stable-rejection");
@@ -448,6 +501,111 @@ private:
         WebGpuOrdinaryPhysicalGroupsFixture::verifyActual(
             verifyFactory(genericGraphics, "ordinary-graphics", false, &graphicsPackage),
             "ordinary-graphics");
+        verifyBundleDescriptorSnapshot(state, graphicsFacts.layout);
+    }
+
+    static void verifyBundleDescriptorSnapshot(
+        rhi::RenderPipelineDesc state, const rhi::PipelineLayoutDesc& layoutDesc)
+    {
+        using namespace rhi;
+        using namespace rhi_webgpu;
+        const auto deviceDesc = WebGpuOriginalDeviceFixture::describe(
+            "bundle descriptor snapshot", 128u * 1024u, kL2AtomicPushConstantLimitBytes, 4096u);
+        auto device = createWebGpuRhiDevice(deviceDesc).takeValue();
+        auto layout = device->createPipelineLayout(layoutDesc).takeValue();
+        state.layout = layout.get();
+        state.vertexShader = state.shaderPackage->entrypoints[0];
+        state.fragmentShader = state.shaderPackage->entrypoints[1];
+        state.cullMode = CullMode::None;
+        auto pipeline = device->createRenderPipeline(state).takeValue();
+        const auto createInput = [&](const char* label, std::uint32_t value) {
+            auto input = device
+                             ->createBuffer({label,
+                                 64u,
+                                 ResourceUsage::StorageBuffer | ResourceUsage::CopyDst,
+                                 MemoryUsage::CpuToGpu,
+                                 ResourceState::ShaderRead})
+                             .takeValue();
+            device->writeBuffer(*input, &value, sizeof(value)).requireSuccess();
+            return input;
+        };
+        auto original = createInput("bundle original input", 305419896u);
+        auto replacement = createInput("bundle replacement input", 0u);
+        auto arena = device->createDescriptorArena({"bundle material", 1u, 1u}).takeValue();
+        auto set =
+            arena->allocateDescriptorSet({"bundle material", layoutDesc.descriptorLayouts[0]})
+                .takeValue();
+        const auto bindInput = [&](GpuBuffer& input) {
+            assert(
+                set->write({3u,
+                               DescriptorType::ReadOnlyStorageBuffer,
+                               input.id(),
+                               DescriptorResourceKind::Buffer})
+                    .success);
+        };
+        bindInput(*original);
+        RenderBundleDesc bundleDesc;
+        bundleDesc.colorFormats = {state.colorFormat};
+        bundleDesc.maxCommandCount = 3u;
+        const auto recordBundle = [&](const RenderPipeline& selected) {
+            auto recorder = device->createRenderBundleEncoder(bundleDesc).takeValue();
+            recorder->setPipeline(selected).status().requireSuccess();
+            recorder->bindDescriptorSet(0u, *set).status().requireSuccess();
+            recorder->draw(3u, 1u, 0u, 0u).status().requireSuccess();
+            return recorder->finish().takeValue();
+        };
+        auto firstBundle = recordBundle(*pipeline);
+        firstBundle.reset();
+        const auto originalGroup = webGpuNativePayloadFor(*set);
+        assert(originalGroup && originalGroup->bundleGroups[0].native
+            && originalGroup->nextBundleGroup == 1u);
+        state.label = "compatible bundle descriptor pipeline";
+        auto sibling = device->createRenderPipeline(state).takeValue();
+        auto bundle = recordBundle(*sibling);
+        assert(originalGroup->nextBundleGroup == 1u && !originalGroup->bundleGroups[1].native);
+        bindInput(*replacement);
+        assert(webGpuNativePayloadFor(*set) != originalGroup);
+
+        auto target = device
+                          ->createTexture({"bundle descriptor color",
+                              {2u, 2u, 1u},
+                              state.colorFormat,
+                              TextureUsage::RenderAttachment | TextureUsage::CopySrc,
+                              MemoryUsage::GpuOnly,
+                              ResourceState::ColorAttachment,
+                              1u})
+                          .takeValue();
+        RenderPassDesc passDesc;
+        passDesc.label = "bundle descriptor pass";
+        passDesc.colorAttachments.push_back(
+            {"color", target->id(), state.colorFormat, LoadOp::Clear, StoreOp::Store});
+        constexpr std::uint64_t metadata = 1024u * 1024u;
+        CommandEncoderDesc frameDesc{"bundle descriptor pass"};
+        // One target, a parent pipeline, a bundle, its pipeline and its descriptor group.
+        frameDesc.ownedBatch = OwnedGraphicsCommandBatchBudget{1u, 16u, metadata, 5u, 65536u, true};
+        {
+            auto encoder = device->createCommandEncoder(frameDesc).takeValue();
+            auto pass = encoder->beginRenderPass(passDesc).takeValue();
+            pass->setPipeline(*pipeline).status().requireSuccess();
+            const auto refused = pass->executeRenderBundle(*bundle);
+            assert(!refused
+                && refused.status().diagnosticIdView() == "RHI-OWNED-BATCH-RESOURCE-REFERENCES");
+        }
+        ++frameDesc.ownedBatch->maxResourceReferences;
+        auto encoder = device->createCommandEncoder(frameDesc).takeValue();
+        auto pass = encoder->beginRenderPass(passDesc).takeValue();
+        pass->setPipeline(*pipeline).status().requireSuccess();
+        pass->executeRenderBundle(*bundle).status().requireSuccess();
+        bundle.reset();
+        set.reset();
+        pass->end().status().requireSuccess();
+        auto frame = encoder->finish().takeValue();
+        auto submitted = device->queue().submit(*frame);
+        submitted.status().requireSuccess();
+        assert(submitted.completion()->kind() == GpuCompletionKind::Native);
+        submitted.completion()->wait().requireSuccess();
+        verifyGreenPixel(*target);
+        std::puts("WEBGPU_BUNDLE_DESCRIPTOR_SNAPSHOT_OK rgba=0,255,0,255 budget=6");
     }
 
     static void verifyStaticGraphics()
@@ -506,6 +664,326 @@ private:
             verifyFactory(zeroGroups, "ordinary-zero-groups", true, &emptyPackage),
             "ordinary-zero-groups");
         verifyRenderBundleRecording(state);
+        verifyOrderedWorkerBundles(state);
+    }
+
+    static void verifyOrderedWorkerBundles(rhi::RenderPipelineDesc state)
+    {
+        using namespace rhi;
+        using namespace rhi_webgpu;
+        // Publish only bounded scalar draw arguments from the worker. The
+        // owner resolves pipelines, buffers and native bundle handles.
+        EM_ASM({
+            // clang-format off
+            Module.bundleWorkerSlots = [];
+            const source = `onmessage = ({data: instanceCount}) => {
+                for (let slot = instanceCount - 1; slot >= 0; --slot)
+                    postMessage({slot, vertexCount: 3, instanceCount: 1, firstInstance: slot});
+            };`;
+            const url = URL.createObjectURL(new Blob([source], {type: 'application/javascript'}));
+            const worker = new Worker(url);
+            worker.onmessage = ({data}) => {
+                Module.bundleWorkerSlots.push(data);
+                if (Module.bundleWorkerSlots.length === 2) {
+                    worker.terminate();
+                    URL.revokeObjectURL(url);
+                }
+            };
+            worker.postMessage(2);
+            // clang-format on
+        });
+        const auto deviceDesc = WebGpuOriginalDeviceFixture::describe(
+            "ordered WebGPU bundles", 128u * 1024u, kL2AtomicPushConstantLimitBytes, 4096u);
+        const auto timestampFacts = webGpuNativeTimestampCommandPointFacts();
+        auto device = createWebGpuRhiDevice(deviceDesc).takeValue();
+        auto layout = device->createPipelineLayout({}).takeValue();
+        state.layout = layout.get();
+        state.vertexShader = state.shaderPackage->entrypoints[0];
+        state.fragmentShader = state.shaderPackage->entrypoints[1];
+        state.cullMode = CullMode::None;
+        auto pipeline = device->createRenderPipeline(state).takeValue();
+        constexpr float vertices[] = {-1.f, -1.f, 3.f, -1.f, -1.f, 3.f};
+        constexpr float instances[] = {0.f, 0.f, 1.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 1.f};
+        const auto buffer = [&](const char* label, const float* data, std::size_t size) {
+            auto value = device
+                             ->createBuffer({label,
+                                 size,
+                                 ResourceUsage::VertexBuffer | ResourceUsage::CopyDst,
+                                 MemoryUsage::CpuToGpu,
+                                 ResourceState::ShaderRead})
+                             .takeValue();
+            device->writeBuffer(*value, data, size).requireSuccess();
+            return value;
+        };
+        auto vertexBuffer = buffer("ordered bundle vertices", vertices, sizeof(vertices));
+        auto instanceBuffer = buffer("ordered bundle instances", instances, sizeof(instances));
+        constexpr std::uint32_t indices[]{0u, 1u, 2u};
+        constexpr std::uint64_t metadata = 1024u * 1024u;
+        IndexBufferUploadBudget uploadBudget{1u, sizeof(indices), metadata, 16u, 3u, metadata};
+        uploadBudget.ownedTransferBatch = OwnedTransferCommandBatchBudget{
+            1u, OwnedTransferBatchDomain::BufferCopy, 16u, metadata, 64u, 4096u};
+        auto upload = device
+                          ->uploadIndexBuffer(
+                              {{reinterpret_cast<const std::uint8_t*>(indices), sizeof(indices)},
+                                  IndexFormat::Uint32,
+                                  3u},
+                              uploadBudget,
+                              core::makeShared<core::CpuMemoryQuota>(metadata))
+                          .takeValue();
+        upload.submission.completion()->wait().requireSuccess();
+        assert(WebGpuAsyncWaitFixture::until([] {
+            return EM_ASM_INT({ return Module.bundleWorkerSlots.length; }) == 2;
+        }));
+        RenderBundleDesc bundleDesc;
+        bundleDesc.colorFormats = {state.colorFormat};
+        bundleDesc.maxCommandCount = 5u;
+        std::array<core::UniquePtr<RenderBundle>, 2> bundles;
+        for (std::uint32_t arrival = 0; arrival < bundles.size(); ++arrival) {
+            const auto slot = EM_ASM_INT({ return Module.bundleWorkerSlots[$0].slot; }, arrival);
+            const auto vertexCount =
+                EM_ASM_INT({ return Module.bundleWorkerSlots[$0].vertexCount; }, arrival);
+            const auto instanceCount =
+                EM_ASM_INT({ return Module.bundleWorkerSlots[$0].instanceCount; }, arrival);
+            const auto firstInstance =
+                EM_ASM_INT({ return Module.bundleWorkerSlots[$0].firstInstance; }, arrival);
+            assert(slot == 1 - static_cast<int>(arrival) && firstInstance == slot);
+            assert(vertexCount == 3 && instanceCount == 1);
+            auto bundle = device->createRenderBundleEncoder(bundleDesc).takeValue();
+            bundle->setPipeline(*pipeline).status().requireSuccess();
+            bundle->bindVertexBuffer(0u, *vertexBuffer, 0u).status().requireSuccess();
+            bundle->bindVertexBuffer(1u, *instanceBuffer, 0u).status().requireSuccess();
+            bundle->bindIndexBuffer(*upload.buffer, IndexFormat::Uint32, 0u)
+                .status()
+                .requireSuccess();
+            bundle->drawIndexed(vertexCount, instanceCount, 0u, 0, firstInstance)
+                .status()
+                .requireSuccess();
+            bundles[slot] = bundle->finish().takeValue();
+        }
+        EM_ASM({ delete Module.bundleWorkerSlots; });
+        auto target = device
+                          ->createTexture({"ordered bundle color",
+                              {2u, 2u, 1u},
+                              state.colorFormat,
+                              TextureUsage::RenderAttachment | TextureUsage::CopySrc,
+                              MemoryUsage::GpuOnly,
+                              ResourceState::ColorAttachment,
+                              1u})
+                          .takeValue();
+        RenderPassDesc passDesc;
+        passDesc.label = "ordered bundle pass";
+        passDesc.colorAttachments.push_back(
+            {"color", target->id(), state.colorFormat, LoadOp::Clear, StoreOp::Store});
+        CommandEncoderDesc frameDesc{"ordered bundle pass"};
+        frameDesc.ownedBatch = OwnedGraphicsCommandBatchBudget{1u, 48u, metadata, 96u, 65536u};
+        {
+            auto encoder = device->createCommandEncoder(frameDesc).takeValue();
+            auto pass = encoder->beginRenderPass(passDesc).takeValue();
+            pass->setPipeline(*pipeline).status().requireSuccess();
+            const auto refused = pass->executeRenderBundle(*bundles[0]);
+            assert(!refused
+                && refused.status().diagnosticIdView()
+                    == "RHI-OWNED-BATCH-RENDER-BUNDLES-NOT-ENABLED");
+        }
+        frameDesc.ownedBatch->renderBundles = true;
+        constexpr auto extension = RenderPassBoundaryTimingEncoding::extension;
+        auto encoder = device->createCommandEncoder(frameDesc).takeValue();
+        auto* timing =
+            static_cast<RenderPassBoundaryTimingEncoding*>(encoder->queryInterface(extension));
+        assert(bool(timing) == timestampFacts.supportsPassBoundaryTiming());
+        if (timing) {
+            auto rejected = device->createCommandEncoder(frameDesc).takeValue();
+            auto* rejectedTiming =
+                static_cast<RenderPassBoundaryTimingEncoding*>(rejected->queryInterface(extension));
+            assert(rejectedTiming);
+            auto clear = rejectedTiming->beginTimedRenderPass(passDesc, 51).takeValue();
+            clear->end().status().requireSuccess();
+            const auto duplicate = rejectedTiming->beginTimedRenderPass(passDesc, 51);
+            assert(!duplicate
+                && duplicate.status().diagnosticIdView()
+                    == "RHI-WEBGPU-PASS-TIMING-DUPLICATE-SCOPE");
+            assert(device->latestGpuTiming().availability == GpuTimingAvailability::Pending);
+            auto first = timing->beginTimedRenderPass(passDesc, 51).takeValue();
+            first->end().status().requireSuccess();
+        }
+        auto pass = timing ? timing->beginTimedRenderPass(passDesc, 73).takeValue()
+                           : encoder->beginRenderPass(passDesc).takeValue();
+        for (auto& bundle : bundles) {
+            pass->setPipeline(*pipeline).status().requireSuccess();
+            pass->executeRenderBundle(*bundle).status().requireSuccess();
+            bundle.reset();
+        }
+        pass->end().status().requireSuccess();
+        auto frame = encoder->finish().takeValue();
+        auto submitted = device->queue().submit(*frame);
+        submitted.status().requireSuccess();
+        assert(submitted.completion()->kind() == GpuCompletionKind::Native);
+        submitted.completion()->wait().requireSuccess();
+        verifyGreenPixel(*target);
+        if (timing) {
+            assert(WebGpuAsyncWaitFixture::until([&] {
+                return device->latestGpuTiming().availability == GpuTimingAvailability::Available;
+            }));
+            const auto sample = device->latestGpuTiming();
+            assert(sample.completedFrameSerial && sample.scopeCount == 2u);
+            assert(sample.scopes[0].scopeId == 51u && sample.scopes[1].scopeId == 73u);
+            assert(sample.scopes[0].elapsedMs >= 0.0f && sample.scopes[1].elapsedMs >= 0.0f);
+            std::puts("WEBGPU_OWNED_PASS_TIMING_OK duplicate-rejected scope-order=51,73");
+        }
+        std::puts(
+            "WEBGPU_WORKER_BUNDLES_ORDERED_READBACK_OK arrival=1,0 execute=0,1 rgba=0,255,0,255");
+    }
+
+    static void verifyBundlePushConstants()
+    {
+        using namespace rhi;
+        using namespace rhi_webgpu;
+        const auto stages = ShaderStage::Vertex | ShaderStage::Fragment;
+
+        struct Constants {
+            std::array<float, 4> transform;
+            std::array<float, 4> color;
+        };
+
+        static_assert(sizeof(Constants) == 32u);
+        auto package = generatedOrdinaryPackage("ordinary_graphics_push", {});
+        auto device = createWebGpuRhiDevice(
+            WebGpuOriginalDeviceFixture::describe(
+                "bundle constants", 128u * 1024u, kL2AtomicPushConstantLimitBytes, 4096u))
+                          .takeValue();
+        PipelineLayoutDesc layoutDesc;
+        layoutDesc.pushConstantRanges.push_back({stages, 0u, sizeof(Constants)});
+        auto layout = device->createPipelineLayout(layoutDesc).takeValue();
+        auto state = graphicsState();
+        state.layout = layout.get();
+        state.shaderPackage = &package;
+        state.vertexShader = package.entrypoints[0];
+        state.fragmentShader = package.entrypoints[1];
+        state.cullMode = CullMode::None;
+        state.depthFormat = TextureFormat::D32Float;
+        auto pipeline = device->createRenderPipeline(state).takeValue();
+        auto target = device
+                          ->createTexture({"bundle constants color",
+                              {2u, 2u, 1u},
+                              state.colorFormat,
+                              TextureUsage::RenderAttachment | TextureUsage::CopySrc,
+                              MemoryUsage::GpuOnly,
+                              ResourceState::ColorAttachment,
+                              1u})
+                          .takeValue();
+        auto depth = device
+                         ->createTexture({"bundle constants depth",
+                             {2u, 2u, 1u},
+                             state.depthFormat,
+                             TextureUsage::RenderAttachment,
+                             MemoryUsage::GpuOnly,
+                             ResourceState::DepthAttachment,
+                             1u})
+                         .takeValue();
+
+        RenderBundleDesc bundleDesc;
+        bundleDesc.colorFormats = {state.colorFormat};
+        bundleDesc.depthStencilFormat = state.depthFormat;
+        bundleDesc.maxCommandCount = 6u;
+        bundleDesc.maxPushConstantUpdates = 2u;
+        auto bundleEncoder = device->createRenderBundleEncoder(bundleDesc).takeValue();
+        bundleEncoder->setPipeline(*pipeline).status().requireSuccess();
+        const auto missing = bundleEncoder->draw(3u, 1u, 0u, 0u);
+        assert(!missing
+            && missing.status().diagnosticIdView()
+                == "RHI-WEBGPU-RENDER-BUNDLE-PUSH-CONSTANTS-REQUIRED");
+        Constants input{{1.f, 0.f, 0.f, 0.f}, {1.f, 0.f, 0.f, 1.f}};
+        bundleEncoder->pushConstants(stages, 0u, sizeof(input), &input).status().requireSuccess();
+        const auto duplicate = bundleEncoder->pushConstants(stages, 0u, sizeof(input), &input);
+        assert(!duplicate);
+        bundleEncoder->draw(3u, 1u, 0u, 0u).status().requireSuccess();
+        input = {{1.f, 1.f, 0.f, 0.f}, {0.f, 1.f, 0.f, 1.f}};
+        bundleEncoder->pushConstants(stages, 0u, sizeof(input), &input).status().requireSuccess();
+        bundleEncoder->draw(3u, 1u, 0u, 0u).status().requireSuccess();
+        input = {};
+        const auto excess = bundleEncoder->pushConstants(stages, 0u, sizeof(input), &input);
+        assert(!excess
+            && excess.status().diagnosticIdView() == "RHI-RENDER-BUNDLE-PUSH-CONSTANT-BUDGET");
+        auto bundle = bundleEncoder->finish().takeValue();
+        bundleEncoder.reset();
+
+        RenderPassDesc passDesc;
+        passDesc.colorAttachments.push_back(
+            {"color", target->id(), state.colorFormat, LoadOp::Clear, StoreOp::Store});
+        passDesc.hasDepthStencilAttachment = true;
+        passDesc.depthStencilAttachment.target = depth->id();
+        passDesc.depthStencilAttachment.format = state.depthFormat;
+        passDesc.depthStencilAttachment.depthLoadOp = LoadOp::Clear;
+        CommandEncoderDesc encoderDesc{"bundle constants pass"};
+        encoderDesc.ownedBatch =
+            OwnedGraphicsCommandBatchBudget{1u, 24u, 1024u * 1024u, 8u, 65536u, true};
+        auto encoder = device->createCommandEncoder(encoderDesc).takeValue();
+        auto pass = encoder->beginRenderPass(passDesc).takeValue();
+        pass->setPipeline(*pipeline).status().requireSuccess();
+        pass->executeRenderBundle(*bundle).status().requireSuccess();
+        bundle.reset();
+        pass->end().status().requireSuccess();
+        auto frame = encoder->finish().takeValue();
+        auto submitted = device->queue().submit(*frame);
+        submitted.status().requireSuccess();
+        submitted.completion()->wait().requireSuccess();
+        constexpr std::array<std::uint8_t, 8> expected{255u, 0u, 0u, 255u, 0u, 255u, 0u, 255u};
+        assert(readFirstRow(*target) == expected);
+        std::puts("WEBGPU_BUNDLE_PUSH_CONSTANTS_OK red=255,0,0,255 green=0,255,0,255");
+    }
+
+    static void verifyGreenPixel(const rhi::GpuTexture& target)
+    {
+        const auto bytes = readFirstRow(target);
+        assert(bytes[0] == 0u && bytes[1] == 255u && bytes[2] == 0u && bytes[3] == 255u);
+    }
+
+    static std::array<std::uint8_t, 8> readFirstRow(const rhi::GpuTexture& target)
+    {
+        using namespace rhi;
+        using namespace rhi_webgpu;
+        const auto native = webGpuNativePayloadFor(target);
+        assert(native && native->ownerDevice && native->texture);
+        constexpr auto pitch = kTextureUploadRowPitchAlignment;
+        const auto queue = wgpuDeviceGetQueue(native->ownerDevice);
+        auto readbackDesc = WGPU_BUFFER_DESCRIPTOR_INIT;
+        readbackDesc.size = pitch;
+        readbackDesc.usage = WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead;
+        const auto readback = wgpuDeviceCreateBuffer(native->ownerDevice, &readbackDesc);
+        const auto copy = wgpuDeviceCreateCommandEncoder(native->ownerDevice, nullptr);
+        assert(queue && readback && copy);
+        auto source = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+        source.texture = native->texture;
+        auto destination = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
+        destination.buffer = readback;
+        destination.layout.bytesPerRow = pitch;
+        const WGPUExtent3D extent{2u, 1u, 1u};
+        wgpuCommandEncoderCopyTextureToBuffer(copy, &source, &destination, &extent);
+        const auto copyCommands = wgpuCommandEncoderFinish(copy, nullptr);
+        assert(copyCommands);
+        wgpuQueueSubmit(queue, 1u, &copyCommands);
+        WebGpuNativeBufferMapReceipt receipt;
+        bool delivered = false;
+        assert(!receipt.prepareCold(readback,
+            pitch,
+            &delivered,
+            [](void* context, WebGpuNativeBufferMapReceipt::Outcome outcome) noexcept {
+                assert(outcome == WebGpuNativeBufferMapReceipt::Outcome::Success);
+                *static_cast<bool*>(context) = true;
+            }));
+        assert(!receipt.start());
+        assert(WebGpuAsyncWaitFixture::until([&] {
+            return delivered;
+        }));
+        std::array<std::uint8_t, pitch> bytes{};
+        assert(!receipt.readAndUnmap(bytes.data(), bytes.size()));
+        wgpuCommandBufferRelease(copyCommands);
+        wgpuCommandEncoderRelease(copy);
+        wgpuBufferRelease(readback);
+        wgpuQueueRelease(queue);
+        std::array<std::uint8_t, 8> result{};
+        std::copy_n(bytes.begin(), result.size(), result.begin());
+        return result;
     }
 
     static void verifyRenderBundleRecording(rhi::RenderPipelineDesc state)

@@ -1,5 +1,6 @@
 #include "core/io/file_io.h"
 #include "editor/workspace/editor_script_component_catalog.h"
+#include "editor/workspace/editor_script_hybrid_baselines.h"
 #include "editor/workspace/editor_script_modules.h"
 #include "tests/fixtures/script_component_fixture.h"
 
@@ -8,6 +9,7 @@
 #include <chrono>
 #include <cstdio>
 #include <fstream>
+#include <thread>
 
 namespace {
 using namespace arp;
@@ -321,6 +323,75 @@ void catalogLifecycle(Fixture& f)
 int main(int argc, char** argv)
 {
     Fixture fixture;
+#if defined(ARP_EDITOR_HYBRID_TEST_HOST)
+    if (argc == 2 && std::string_view(argv[1]) == "--hybrid") {
+        EditorScriptHybridBaselines::Config config;
+        config.toolchain.hostLibrary = ARP_EDITOR_HYBRID_TEST_HOST;
+        config.toolchain.currentExecutableHost = true;
+        config.toolchain.cacheRoot = ARP_EDITOR_HYBRID_TEST_CACHE;
+        config.toolchain.includeRoot = ARP_SOURCE_DIR "/src";
+        config.toolchain.aotCompiler = ARP_EDITOR_HYBRID_TEST_AOTC;
+        config.toolchain.cxxCompiler = ARP_EDITOR_HYBRID_TEST_CXX;
+        config.toolchain.symbolInspector = ARP_EDITOR_HYBRID_TEST_NM;
+        config.toolchain.objectInspector = ARP_EDITOR_HYBRID_TEST_OBJDUMP;
+        config.maxBuildBytes = 256 * 1024 * 1024;
+        config.maxPackages = 8;
+        EditorScriptHybridBaselines compiler(std::move(config));
+        for (auto& module : fixture.manifest.scriptModules) {
+            module.authoring->executionMode = ProjectScriptAuthoring::Mode::Hybrid;
+            module.authoring->maxRetainedVersions = 8;
+        }
+        core::pmr::String diagnostic, encoded;
+        ProjectDiagnostic projectIssue;
+        check(ProjectManifestCodec::encode(fixture.manifest, encoded, projectIssue));
+        ProjectManifest decoded;
+        check(ProjectManifestCodec::decode(encoded, decoded, projectIssue));
+        check(decoded.scriptModules[0].authoring->executionMode
+            == ProjectScriptAuthoring::Mode::Hybrid);
+        // Explicit source dependency uses the primary module's cold function
+        // exports and the same generated Native import ABI as host modules.
+        fixture.manifest.scriptModules[1].dependencies = {"primary"};
+        fixture.manifest.scriptModules[1].authoring->imports.push_back("primary");
+        const auto primary = core::readTextFile(fixture.root / "primary.arp").text;
+        fixture.write(
+            "primary.arp", primary + "\ndef read_primary_probes() -> int:\n    return probes\n");
+        const auto secondary = core::readTextFile(fixture.root / "secondary.arp").text;
+        fixture.write("secondary.arp",
+            "import primary\n" + secondary
+                + "\ndef imported_probe() -> int:\n    return primary.read_primary_probes() + 100\n");
+        core::SharedPtr<const EditorScriptModules> snapshot;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(180);
+        while (!EditorScriptModules::prepare(fixture.root,
+            fixture.manifest,
+            fixture.domains.scope.modules(),
+            snapshot,
+            diagnostic,
+            &compiler)) {
+            check(diagnostic == EditorScriptHybridBaselines::pendingDiagnostic, diagnostic);
+            check(std::chrono::steady_clock::now() < deadline,
+                "Hybrid background compilation deadline");
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        check(snapshot->isHybrid() && fixture.domains.mainScene.name() == "scene");
+        const auto& entry = snapshot->entries().front();
+        check(entry.module->session().hybrid()->version() == 1);
+        bool native = false;
+        for (const auto& plan : entry.module->session().hybrid()->executionPlan())
+            native |= plan.backend == script::HybridFunctionBackend::Native;
+        check(native, "real generated Native baseline required");
+        script::Value imported;
+        auto& importedSession = snapshot->entries()[1].module->session();
+        check(importedSession.call("imported_probe", {}, imported) && imported.cast<int>() == 100,
+            importedSession.diagnostic());
+        check(importedSession.hybrid()->nativeInvocations() == 1,
+            "editor source import caller executes Native code");
+        check(snapshot->entries()[0].module->session().hybrid()->nativeInvocations() > 0,
+            "editor source import executes a real Native export");
+        std::puts(
+            "PASS Windows background Hybrid DLL, cold preparation and explicit source import Native call");
+        return 0;
+    }
+#endif
     if (argc == 2 && std::string_view(argv[1]) == "--smoke")
         lifecycle(fixture);
     else if (argc == 2 && std::string_view(argv[1]) == "--catalog")

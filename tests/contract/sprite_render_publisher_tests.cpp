@@ -176,9 +176,9 @@ int main(int argc, char**)
     assert(std::memcmp(&retained, &packet.instances.front(), sizeof(retained)) == 0);
     renderer::RenderSceneUpdateBatch update(4);
     update.revision = runtime.renderScene().revision() + 1;
-    update.upserts = invalid.proxies;
+    update.upserts.assign(invalid.proxies.begin(), invalid.proxies.end());
     assert(runtime.renderScene().apply(update) == renderer::RenderSceneStatus::InvalidTransform);
-    update.upserts = proxies.proxies;
+    update.upserts.assign(proxies.proxies.begin(), proxies.proxies.end());
     std::get<renderer::SpriteProxy>(update.upserts.front().payload).texture.data.reset();
     assert(runtime.renderScene().apply(update) == renderer::RenderSceneStatus::InvalidResource);
     assert(runtime.renderScene().buildDrawPacket(view, proxies)

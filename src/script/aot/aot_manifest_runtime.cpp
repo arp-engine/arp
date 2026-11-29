@@ -168,6 +168,11 @@ ScriptResult parseAotPackageManifestV5(
             || functions == nullptr || !functions->is_sequence()) {
             return ScriptResult::failure(error("AOT v5 module manifest schema is incomplete"));
         }
+        if (const auto* hybrid = field(moduleNode, "hybrid-compatibility-hash")) {
+            if (!hybrid->is_string())
+                return ScriptResult::failure(error("ARP-HYBRID-MANIFEST-SCHEMA"));
+            module.hybridCompatibilityHash = stringValue(*hybrid);
+        }
         module.moduleId = stringValue(*moduleId);
         const auto moduleVersionValue = moduleVersion->get_value<YamlNode::integer_type>();
         const auto semanticAbiValue = semanticAbi->get_value<YamlNode::integer_type>();
@@ -283,6 +288,16 @@ ScriptResult parseAotPackageManifestV5(
                 return ScriptResult::failure(error("AOT v5 function is not DirectNative"));
             }
             AotPackageManifestFunctionV5 function;
+            if (!module.hybridCompatibilityHash.empty()) {
+                const auto* implementation = field(functionNode, "implementation-hash");
+                const auto* slot = field(functionNode, "route-slot");
+                if (!implementation || !implementation->is_string() || !slot || !slot->is_integer()
+                    || slot->get_value<YamlNode::integer_type>() < 0)
+                    return ScriptResult::failure(error("ARP-HYBRID-MANIFEST-SCHEMA"));
+                function.implementationHash = stringValue(*implementation);
+                function.routeSlot =
+                    static_cast<std::size_t>(slot->get_value<YamlNode::integer_type>());
+            }
             function.functionId = stringValue(*functionId);
             function.functionIdentity = stringValue(*functionIdentity);
             function.signatureHash = stringValue(*signature);

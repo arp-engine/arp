@@ -10,6 +10,10 @@
 
 namespace arp::renderer {
 struct PackedRgba8TextureRows {
+    PackedRgba8TextureRows() = default;
+
+    explicit PackedRgba8TextureRows(std::pmr::memory_resource* resource) : pixels(resource) {}
+
     core::pmr::Vector<std::uint8_t> pixels{&core::defaultCpuMemoryResource()};
     std::uint32_t bytesPerRow = 0u;
     core::pmr::String diagnostics{&core::defaultCpuMemoryResource()};
@@ -22,9 +26,10 @@ inline PackedRgba8TextureRows packRgba8TextureRows(const std::uint8_t* rgba8,
     std::uint32_t width,
     std::uint32_t height,
     std::uint64_t maxStagingBytes,
-    std::uint32_t sourceBytesPerRow = 0u)
+    std::uint32_t sourceBytesPerRow = 0u,
+    std::pmr::memory_resource* resource = &core::defaultCpuMemoryResource())
 {
-    PackedRgba8TextureRows result;
+    PackedRgba8TextureRows result(resource);
     if (rgba8 == nullptr || width == 0u || height == 0u || maxStagingBytes == 0u) {
         result.diagnostics =
             "RGBA8 row packing requires pixels, dimensions, and an explicit staging budget";

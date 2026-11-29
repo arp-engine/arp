@@ -1030,6 +1030,29 @@ targets:
 #endif
 #ifdef ARP_WEBGL_PROGRAM_DIR
     {
+        const auto source = readTextFile("shaders/renderer/pretransformed_layer_surface.slang");
+        assert(source.find("    float4x4 viewProjection;") != source.npos);
+        assert(source.find("row_major float4x4") == source.npos);
+        assert(source.find("column_major float4x4") == source.npos);
+        const auto binary =
+            readBinaryFile(ARP_WEBGL_PROGRAM_DIR "/Vertex/pretransformed_layer_surface.spv");
+        assert(!binary.empty());
+        assert(spirvMemberHasDecoration(
+            binary, "SurfaceFrameConstants_std140", "viewProjection", spirvDecorationColMajor));
+        assert(!spirvMemberHasDecoration(
+            binary, "SurfaceFrameConstants_std140", "viewProjection", spirvDecorationRowMajor));
+        const auto reflection = arp::shader::ShaderReflectionCache::loadFromYaml(
+            readTextFile(ARP_WEBGL_PROGRAM_DIR "/pretransformed_layer_surface.reflection.yaml"));
+        assert(reflection.success && reflection.module.reflection.pushConstantSizeBytes == 64u);
+        arp::core::pmr::Vector<arp::shader::SpirvBufferDeclarationLayout> buffers;
+        assert(!arp::shader::SpirvBufferDeclarationLayoutVerifier::verify(
+            binary.data(), binary.size(), 5u, buffers));
+        const auto sceneFrame = std::find_if(buffers.begin(), buffers.end(), [](const auto& b) {
+            return b.set == 0u && b.binding == 0u;
+        });
+        assert(sceneFrame != buffers.end() && sceneFrame->staticOccupiedExtentBytes == 64u);
+    }
+    {
         const auto source = readTextFile("shaders/basic/depth_receiver.slang");
         assert(source.find("BasicDepth.Sample(BasicSampler, input.depthUv)")
             != std::pmr::string::npos);

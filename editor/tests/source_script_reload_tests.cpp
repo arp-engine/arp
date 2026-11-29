@@ -2,6 +2,7 @@
 #include "editor/workspace/editor_scene_script_reload.h"
 
 #include <cstdio>
+#include <thread>
 
 namespace {
 using namespace arp;
@@ -39,7 +40,7 @@ void saveScript(Host& host, EditorShell& shell, std::string_view text)
     check(result.scriptSaveReceipt.published && !shell.scriptDirty());
 }
 
-void cycle(FixtureSource& source, unsigned mode)
+void cycle(FixtureSource& source, unsigned mode, bool hybrid = false)
 {
     // Native writes affect the disposable project. Each cycle starts from the
     // same explicit corpus, independent of the previous cycle's saved bindings.
@@ -48,7 +49,23 @@ void cycle(FixtureSource& source, unsigned mode)
     Host host(source, mode, {}, true);
     EditorShell shell;
     host.open(shell);
-    ScriptSceneShellFixture::succeeded(host.finish(shell, Host::begin(shell, "scene.yaml")));
+    const auto finish = [&](std::uint64_t id) {
+        if (!hybrid)
+            return host.finish(shell, id);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(300);
+        EditorStateSnapshot result;
+        do {
+            host.queue.dispatch(8);
+            shell.pollTasks();
+            result = Host::command(shell, GetScenePersistenceTaskQuery{id}).snapshot;
+            if (result.scenePersistenceTaskStatus != ScenePersistenceTaskStatus::Pending)
+                return result;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        } while (std::chrono::steady_clock::now() < deadline);
+        check(false, "Hybrid scene preparation deadline");
+        return result;
+    };
+    ScriptSceneShellFixture::succeeded(finish(Host::begin(shell, "scene.yaml")));
     auto oldReceiver =
         shell.sceneDocument().scene().findComponent(source.fixture.scriptId)->scriptInstance();
     const auto selected = shell.sceneDocument().selectedObject();
@@ -58,12 +75,18 @@ void cycle(FixtureSource& source, unsigned mode)
     Host::command(shell, OpenScriptCommand{"primary.arp"});
     projectFinish(host, shell);
     core::pmr::String changed(Fixture::primarySource);
+    if (hybrid) {
+        const auto body = changed.find("return main_scene.object_name");
+        check(body != core::pmr::String::npos);
+        changed.replace(
+            body, std::string_view("return main_scene.object_name").size(), "return \"updated\"");
+    }
     changed += "\n# explicit reload one\n";
     saveScript(host, shell, changed);
     // Ordinary disk load must keep its strict source guard and retain the live
     // document even though the registered file has already been saved.
     const auto oldOwner = shell.sceneDocument().ownerTicket();
-    const auto failed = host.finish(shell, Host::begin(shell, "scene.yaml"));
+    const auto failed = finish(Host::begin(shell, "scene.yaml"));
     check(failed.scenePersistenceTaskStatus == ScenePersistenceTaskStatus::Failed);
     check(oldOwner.sameCurrentEpoch(shell.sceneDocument().ownerTicket()));
     // Exercise the authored button through the real REST allowlist and panel
@@ -93,7 +116,32 @@ void cycle(FixtureSource& source, unsigned mode)
         }
     }
     check(hasScriptFields);
-    check(!oldReceiver.ptr<reflection::instance>()->alive());
+    check(oldReceiver.ptr<reflection::instance>()->alive() == hybrid);
+    if (hybrid) {
+        check(shell.sceneDocument()
+                  .scene()
+                  .findComponent(source.fixture.scriptId)
+                  ->scriptInstance()
+                  .storageIdentity()
+            == oldReceiver.storageIdentity());
+        const auto* session = shell.sceneDocument()
+                                  .scriptCatalog()
+                                  ->modules()
+                                  .entries()
+                                  .front()
+                                  .module->session()
+                                  .hybrid();
+        check(session && session->version() == 2);
+        bool modified = false, native = false;
+        for (const auto& plan : session->executionPlan()) {
+            modified |= plan.reason == "ModifiedBody";
+            native |= plan.backend == script::HybridFunctionBackend::Native;
+        }
+        check(modified && native,
+            "editor publication retains Native functions and routes the edited body to VM");
+        check(shell.sceneHistoryUsage().undoEntries == 0
+            && shell.sceneHistoryUsage().redoEntries == 0);
+    }
     check(shell.sceneDocument().selectedObject() == selected);
     check(shell.sceneDocument().scene().name() == "Shell script root");
     check(shell.sceneDocument().scene().findObject(source.fixture.child)->name()
@@ -141,23 +189,23 @@ void cycle(FixtureSource& source, unsigned mode)
     SaveSceneCommand other("bom.yaml");
     other.overwriteExisting = true;
     const auto otherId = Host::command(shell, other).snapshot.scenePersistenceTaskId;
-    const auto rejected = host.finish(shell, otherId);
+    const auto rejected = finish(otherId);
     check(rejected.scenePersistenceTaskStatus == ScenePersistenceTaskStatus::Failed
         && !rejected.sceneSaveReceipt.submitted && !rejected.scenePersistenceTaskCommitted);
     if (mode == 1) {
         source.write("scene.yaml", source.scene + "\n# outside writer\n");
         const auto id =
             Host::command(shell, SaveSceneCommand("scene.yaml")).snapshot.scenePersistenceTaskId;
-        const auto conflict = host.finish(shell, id);
+        const auto conflict = finish(id);
         check(conflict.scenePersistenceTaskStatus == ScenePersistenceTaskStatus::Failed
             && !conflict.scenePersistenceTaskCommitted && shell.sceneDirty());
         source.write("scene.yaml", source.scene);
     }
     const auto saved = Host::command(shell, SaveSceneCommand("scene.yaml")).snapshot;
-    const auto completed = host.finish(shell, saved.scenePersistenceTaskId);
+    const auto completed = finish(saved.scenePersistenceTaskId);
     ScriptSceneShellFixture::succeeded(completed, true);
     check(completed.sceneSaveReceipt.published && !shell.sceneDirty());
-    ScriptSceneShellFixture::succeeded(host.finish(shell, Host::begin(shell, "scene.yaml")));
+    ScriptSceneShellFixture::succeeded(finish(Host::begin(shell, "scene.yaml")));
     check(shell.sceneDocument().scene().findObject(source.fixture.child)->name()
         == "Reload retained child");
     const auto stable = shell.sceneDocument().ownerTicket();
@@ -194,13 +242,49 @@ void cycle(FixtureSource& source, unsigned mode)
     denied.preparationBytes = 1;
     check(!EditorSceneScriptReload::prepare(
         shell.sceneDocument(), denied, "", "", nullptr, diagnostic));
-    check(prepared->candidate().scene().findObject(source.fixture.child) != nullptr);
+    if (hybrid)
+        check(prepared->isHybrid());
+    else
+        check(prepared->candidate().scene().findObject(source.fixture.child) != nullptr);
 }
 } // namespace
 
 int runSourceScriptReloadTests(int argc, char** argv)
 {
     const auto option = argc > 1 ? std::string_view(argv[1]) : std::string_view{};
+#if defined(ARP_EDITOR_HYBRID_TEST_HOST)
+    if (option == "--hybrid-reload") {
+        EditorScriptHybridBaselines::Config config;
+        config.toolchain.hostLibrary = ARP_EDITOR_HYBRID_TEST_HOST;
+        config.toolchain.currentExecutableHost = true;
+        config.toolchain.cacheRoot = ARP_EDITOR_HYBRID_TEST_CACHE;
+        config.toolchain.includeRoot = ARP_SOURCE_DIR "/src";
+        config.toolchain.aotCompiler = ARP_EDITOR_HYBRID_TEST_AOTC;
+        config.toolchain.cxxCompiler = ARP_EDITOR_HYBRID_TEST_CXX;
+        config.toolchain.symbolInspector = ARP_EDITOR_HYBRID_TEST_NM;
+        config.toolchain.objectInspector = ARP_EDITOR_HYBRID_TEST_OBJDUMP;
+        config.maxBuildBytes = 256 * 1024 * 1024;
+        config.maxPackages = 16;
+        auto compiler = core::makeShared<EditorScriptHybridBaselines>(std::move(config));
+        EditorSceneScriptPolicy::hybridBaselines = compiler;
+        {
+            FixtureSource source;
+            for (auto& module : source.fixture.files.manifest.scriptModules) {
+                module.authoring->executionMode = ProjectScriptAuthoring::Mode::Hybrid;
+                module.authoring->maxRetainedVersions = 8;
+            }
+            core::pmr::String manifest;
+            ProjectDiagnostic issue;
+            check(ProjectManifestCodec::encode(source.fixture.files.manifest, manifest, issue));
+            source.write("project.arp.yaml", manifest);
+            cycle(source, 1, true);
+        }
+        EditorSceneScriptPolicy::hybridBaselines.reset();
+        std::puts(
+            "PASS Hybrid owner publication, preserved receiver/fields, save proof, Undo clearing and atomic rejection");
+        return 0;
+    }
+#endif
     if (option != "--reload" && option != "--reload-smoke" && option != "--reload-native"
         && option != "--reload-native-smoke")
         return -1;

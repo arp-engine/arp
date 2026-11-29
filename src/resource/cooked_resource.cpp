@@ -39,25 +39,28 @@ core::pmr::String digest(core::ArrayView<const std::uint8_t> b)
 
 struct CatalogSections {
     bool packed;
+    bool compact;
     core::ArrayView<const std::uint8_t> records;
     core::ArrayView<const std::uint8_t> metadata;
 };
 
-CatalogSections catalogSections(core::ArrayView<const std::uint8_t> bytes)
+CatalogSections catalogSections(core::ArrayView<const std::uint8_t> bytes, bool verifyHash = true)
 {
     R r(bytes);
     require(r.integer() == catalogMagic, "COOKED-CATALOG-FORMAT-RECOOK");
     const auto format = r.integer(4);
-    require(format == 1 || format == 2, "COOKED-CATALOG-FORMAT-RECOOK");
+    require(format == 1 || format == 2 || format == 3, "COOKED-CATALOG-FORMAT-RECOOK");
     const auto size = r.integer();
     const auto hash = r.raw(32);
     const auto body = r.raw(size);
     const auto metadata = r.raw(r.remaining());
-    require(format == 2 || metadata.empty(), "COOKED-CATALOG-TRAILING");
-    const auto actual = core::Sha256::digest(
-        view({bytes.data() + catalogHeaderSize, bytes.size() - catalogHeaderSize}));
-    require(std::equal(actual.begin(), actual.end(), hash.begin()), "COOKED-CATALOG-HASH");
-    return {format == 2, body, metadata};
+    require(format != 1 || metadata.empty(), "COOKED-CATALOG-TRAILING");
+    if (verifyHash) {
+        const auto actual = core::Sha256::digest(
+            view({bytes.data() + catalogHeaderSize, bytes.size() - catalogHeaderSize}));
+        require(std::equal(actual.begin(), actual.end(), hash.begin()), "COOKED-CATALOG-HASH");
+    }
+    return {format != 1, format == 3, body, metadata};
 }
 
 core::pmr::String string(const V& n)
@@ -139,6 +142,93 @@ CookedResourceEntry entry(const V& n)
         e.dependencies.push_back({{string(d["id"]), string(d["usage"])}, string(d["type"])});
     }
     return e;
+}
+
+void writeDigest(W& writer, core::StringView value)
+{
+    require(value.substr(0, 7) == "sha256:" && core::Sha256::isHexDigest(value.substr(7)),
+        "COOKED-DIGEST");
+    constexpr auto digit = [](char c) -> unsigned {
+        return c <= '9' ? c - '0' : c - 'a' + 10;
+    };
+    for (std::size_t i = 7; i < value.size(); i += 2)
+        writer.integer((digit(value[i]) << 4) | digit(value[i + 1]), 1);
+}
+
+core::pmr::String readDigest(R& reader)
+{
+    constexpr char hex[] = "0123456789abcdef";
+    core::pmr::String value("sha256:", &core::defaultCpuMemoryResource());
+    value.reserve(7 + core::Sha256::digestByteCount * 2);
+    for (auto b : reader.raw(core::Sha256::digestByteCount)) {
+        value.push_back(hex[b >> 4]);
+        value.push_back(hex[b & 15]);
+    }
+    return value;
+}
+
+CookedBytes compactRecords(const CookedResourceCatalog& catalog, CookedResourceBudget budget)
+{
+    W writer(budget.maxMetadataBytes);
+    writer.integer(catalog.entries().size());
+    for (const auto& e : catalog.entries()) {
+        writer.text(e.reference.id);
+        writer.text(e.reference.type);
+        writer.text(e.reference.alias);
+        writer.text(e.reference.displayName);
+        writer.integer(e.reference.status == "Prototype Complete", 1);
+        writer.integer(e.schema);
+        writer.integer(e.metadataBytes);
+        writer.integer(e.payloadBytes);
+        writeDigest(writer, e.contentVersion);
+        writeDigest(writer, e.metadataHash);
+        writeDigest(writer, e.payloadHash);
+        writer.integer(e.dependencies.size());
+        for (const auto& d : e.dependencies) {
+            writer.text(d.binding.id);
+            writer.text(d.binding.usage);
+            writer.text(d.expectedType);
+        }
+    }
+    return writer.take();
+}
+
+void readCompactRecords(core::ArrayView<const std::uint8_t> bytes,
+    CookedResourceBudget budget,
+    core::pmr::Vector<CookedResourceEntry>& entries)
+{
+    R reader(bytes);
+    const auto count = reader.integer();
+    constexpr std::size_t minEntryBytes = 8 * 8 + 1 + 3 * core::Sha256::digestByteCount;
+    require(
+        count > 0 && count <= budget.maxResources && count <= reader.remaining() / minEntryBytes,
+        "COOKED-CATALOG-BUDGET-OR-REGISTRY");
+    for (std::uint64_t i = 0; i < count; ++i) {
+        CookedResourceEntry e;
+        e.reference.id = reader.text(budget.maxMetadataBytes);
+        e.reference.type = reader.text(budget.maxMetadataBytes);
+        e.reference.alias = reader.text(budget.maxMetadataBytes);
+        e.reference.displayName = reader.text(budget.maxMetadataBytes);
+        const auto status = reader.integer(1);
+        require(status <= 1, "COOKED-STATUS");
+        e.reference.status = status ? "Prototype Complete" : "Contract Complete";
+        e.file = e.reference.id + ".arpres.bin";
+        e.schema = reader.integer();
+        e.metadataBytes = reader.integer();
+        e.payloadBytes = reader.integer();
+        e.contentVersion = readDigest(reader);
+        e.metadataHash = readDigest(reader);
+        e.payloadHash = readDigest(reader);
+        const auto dependencies = reader.integer();
+        require(dependencies <= reader.remaining() / (3 * sizeof(std::uint64_t)),
+            "COOKED-DEPENDENCIES");
+        for (std::uint64_t j = 0; j < dependencies; ++j)
+            e.dependencies.push_back(
+                {{reader.text(budget.maxMetadataBytes), reader.text(budget.maxMetadataBytes)},
+                    reader.text(budget.maxMetadataBytes)});
+        entries.push_back(std::move(e));
+    }
+    require(!reader.remaining(), "COOKED-CATALOG-RECORDS-TRAILING");
 }
 
 void validate(const core::pmr::Vector<CookedResourceEntry>& entries,
@@ -223,19 +313,8 @@ CookedBytes header(const CookedResourceEntry& e)
     w.integer(e.payloadBytes);
     w.integer(e.schema);
     // SHA-256 raw bytes have fixed width; the catalog stores canonical display form.
-    for (const auto& hash : {e.metadataHash, e.payloadHash}) {
-        require(hash.size() == 71 && hash.substr(0, 7) == "sha256:", "COOKED-DIGEST");
-        for (std::size_t i = 7; i < hash.size(); i += 2) {
-            const auto digit = [](char c) -> unsigned {
-                if (c >= '0' && c <= '9')
-                    return c - '0';
-                if (c >= 'a' && c <= 'f')
-                    return c - 'a' + 10;
-                throw std::runtime_error("COOKED-DIGEST");
-            };
-            w.integer((digit(hash[i]) << 4) | digit(hash[i + 1]), 1);
-        }
-    }
+    writeDigest(w, e.metadataHash);
+    writeDigest(w, e.payloadHash);
     return w.take();
 }
 
@@ -391,12 +470,16 @@ CookedResourceResult CookedResourceCatalog::read(core::ArrayView<const std::uint
     try {
         require(bytes.size() <= b.maxMetadataBytes, "COOKED-CATALOG-BUDGET");
         const auto sections = catalogSections(bytes);
-        auto decoded = reflection::decode_serialization_value(sections.records, options(b));
-        require(decoded.success, decoded.diagnostics.c_str());
-        require(decoded.value.is_sequence(), "COOKED-CATALOG-SCHEMA");
         core::pmr::Vector<CookedResourceEntry> entries{&core::defaultCpuMemoryResource()};
-        for (const auto& n : decoded.value.get_value_ref<const V::sequence_type&>())
-            entries.push_back(entry(n));
+        if (sections.compact)
+            readCompactRecords(sections.records, b, entries);
+        else {
+            auto decoded = reflection::decode_serialization_value(sections.records, options(b));
+            require(decoded.success, decoded.diagnostics.c_str());
+            require(decoded.value.is_sequence(), "COOKED-CATALOG-SCHEMA");
+            for (const auto& n : decoded.value.get_value_ref<const V::sequence_type&>())
+                entries.push_back(entry(n));
+        }
         if (sections.packed) {
             require(std::is_sorted(entries.begin(),
                         entries.end(),
@@ -435,7 +518,7 @@ CookedResourcePlan buildPlan(const std::filesystem::path& root,
         result.metadataReadBytes += catalog.bytes.size();
         auto loaded = result.catalog.read({catalog.bytes.data(), catalog.bytes.size()}, *codecs, b);
         require(loaded.success, loaded.diagnostics.c_str());
-        const auto sections = catalogSections({catalog.bytes.data(), catalog.bytes.size()});
+        const auto sections = catalogSections({catalog.bytes.data(), catalog.bytes.size()}, false);
         R packedMetadata(sections.metadata);
         std::uint64_t payloadOffset = 0;
         const auto packedVersion = sections.packed
@@ -472,8 +555,9 @@ CookedResourcePlan buildPlan(const std::filesystem::path& root,
                 metadata = reader(intent);
                 result.metadataReadBytes += metadata.bytes.size();
             }
-            require(digest({metadata.bytes.data(), metadata.bytes.size()}) == e.metadataHash,
-                "COOKED-METADATA-HASH");
+            if (!sections.packed)
+                require(digest({metadata.bytes.data(), metadata.bytes.size()}) == e.metadataHash,
+                    "COOKED-METADATA-HASH");
             auto spec = core::makeShared<CookedResourceSpec>();
             spec->entry = e;
             spec->metadata = std::move(metadata.bytes);
@@ -552,25 +636,23 @@ bool CookedResourceLoader::planFileReadIntents(const std::filesystem::path& root
         if (!acquired)
             return true;
         require(acquired->bytes.size() <= b.maxMetadataBytes, "COOKED-CATALOG-BUDGET");
-        // Read-only shape parsing discovers ranges. Full integrity/schema/DAG
-        // validation is repeated by planSources before any registration.
-        const auto sections = catalogSections({acquired->bytes.data(), acquired->bytes.size()});
+        // Packed packages need no additional reads at this stage. The
+        // candidate validates their bytes and metadata before registration.
+        const auto bytes =
+            core::ArrayView<const std::uint8_t>(acquired->bytes.data(), acquired->bytes.size());
+        if (catalogSections(bytes, false).packed)
+            return true;
+        const auto sections = catalogSections(bytes);
         auto decoded = reflection::decode_serialization_value(sections.records, options(b));
         require(decoded.success && decoded.value.is_sequence()
                 && decoded.value.size() <= b.maxResources,
             "COOKED-CATALOG-BUDGET");
         std::size_t total = acquired->bytes.size();
-        R packedMetadata(sections.metadata);
         for (const auto& node : decoded.value.get_value_ref<const V::sequence_type&>()) {
             const auto e = entry(node);
             require(e.file == e.reference.id + ".arpres.bin" && isResourceUuid(e.reference.id)
                     && e.metadataBytes && e.metadataBytes <= b.maxMetadataBytes,
                 "COOKED-METADATA-BUDGET");
-            if (sections.packed) {
-                require(digest(packedMetadata.raw(e.metadataBytes)) == e.metadataHash,
-                    "COOKED-METADATA-HASH");
-                continue;
-            }
             require(e.metadataBytes <= b.maxMetadataBytes - total, "COOKED-METADATA-BUDGET");
             total += static_cast<std::size_t>(e.metadataBytes);
             std::filesystem::path path;
@@ -585,7 +667,6 @@ bool CookedResourceLoader::planFileReadIntents(const std::filesystem::path& root
             intent.maxBytes = static_cast<std::size_t>(e.metadataBytes);
             reads.push_back(std::move(intent));
         }
-        require(!sections.packed || !packedMetadata.remaining(), "COOKED-METADATA-TRAILING");
         return true;
     } catch (const std::exception& e) {
         error = e.what();
@@ -650,16 +731,14 @@ CookedResourceResult ResourceCookService::pack(const std::filesystem::path& sour
         }
         payload.close();
         require(bool(payload), "COOKED-PACK-WRITE");
-        auto records = plan.catalog.write(b);
-        require(records.success, records.diagnostics.c_str());
-        const auto sections = catalogSections({records.bytes.data(), records.bytes.size()});
+        const auto records = compactRecords(plan.catalog, b);
         W content(b.maxMetadataBytes);
-        content.raw(sections.records);
+        content.raw({records.data(), records.size()});
         content.raw({metadata.bytes().data(), metadata.bytes().size()});
         W catalog(b.maxMetadataBytes);
         catalog.integer(catalogMagic);
-        catalog.integer(2, 4);
-        catalog.integer(sections.records.size());
+        catalog.integer(3, 4);
+        catalog.integer(records.size());
         const auto hash =
             core::Sha256::digest(view({content.bytes().data(), content.bytes().size()}));
         catalog.raw({hash.data(), hash.size()});

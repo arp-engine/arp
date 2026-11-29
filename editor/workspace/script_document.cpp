@@ -213,6 +213,26 @@ void EditorShell::appendScriptSnapshot(EditorStateSnapshot& snapshot) const
     snapshot.hasActiveDocument = scriptDocuments_.active() != nullptr;
     snapshot.scriptDirty = scriptDocuments_.active() && scriptDocuments_.active()->dirty();
     snapshot.scriptPresentationFailed = scriptPresentationFailed_;
+    if (const auto catalog = sceneDocument_.scriptCatalog())
+        for (const auto& entry : catalog->modules().entries()) {
+            const auto* hybrid = entry.module ? entry.module->session().hybrid() : nullptr;
+            if (!hybrid)
+                continue;
+            EditorHybridExecutionReport report;
+            report.moduleId = entry.declaration.id;
+            report.version = hybrid->version();
+            report.nativeCalls = hybrid->nativeInvocations();
+            report.interpreterCalls = hybrid->interpreterInvocations();
+            report.memoryBytes = hybrid->memoryBytes();
+            report.retainedVersions = hybrid->retainedVersionIds();
+            for (const auto& plan : hybrid->executionPlan())
+                report.functions.push_back({plan.functionId,
+                    plan.backend == script::HybridFunctionBackend::Native ? "Native"
+                                                                          : "Interpreter",
+                    plan.reason,
+                    plan.nativeArtifact});
+            snapshot.hybridExecution.push_back(std::move(report));
+        }
     if (const auto* document = scriptDocuments_.active()) {
         snapshot.scriptText = document->text;
         snapshot.scriptSourceMounted = document->sourceBound();

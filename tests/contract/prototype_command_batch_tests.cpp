@@ -93,9 +93,31 @@ int main()
         assert(!Owned::lowering(backend, ownedBudget, ownedCaps).executable);
     ownedCaps = {1u, rhi::CapabilityMode::Native, true, true, true, true, true, true};
     assert(Owned::lowering(rhi::Backend::WebGPU, ownedBudget, ownedCaps).executable);
+    auto copyBudget = ownedBudget;
+    copyBudget.contractVersion = Owned::bufferCopyVersion;
+    assert(!Owned::lowering(rhi::Backend::WebGPU, copyBudget, ownedCaps).executable);
+    ownedCaps.bufferCopies = true;
+    assert(Owned::lowering(rhi::Backend::WebGPU, copyBudget, ownedCaps).executable);
     for (auto backend :
-        {rhi::Backend::Null, rhi::Backend::Vulkan, rhi::Backend::Metal, rhi::Backend::WebGL})
+        {rhi::Backend::Null, rhi::Backend::Vulkan, rhi::Backend::Metal, rhi::Backend::WebGL}) {
         assert(!Owned::lowering(backend, ownedBudget, ownedCaps).executable);
+        assert(!Owned::lowering(backend, copyBudget, ownedCaps).executable);
+    }
+    {
+        using Domain = rhi::semantics::CommandBatchDomain;
+        using Barrier = rhi::semantics::CommandBatchBarrierLowering;
+        rhi::ResourceBarrierDesc dependency{};
+        dependency.resource = {1u};
+        dependency.before = rhi::ResourceState::ShaderWrite;
+        dependency.after = rhi::ResourceState::CopySrc;
+        dependency.sourceStages = rhi::PipelineStage::ComputeShader;
+        dependency.destinationStages = rhi::PipelineStage::Transfer;
+        dependency.sourceAccess = rhi::ResourceAccess::ShaderWrite;
+        dependency.destinationAccess = rhi::ResourceAccess::TransferRead;
+        assert(Barrier::transition(dependency, false, Domain::Graphics));
+        assert(Barrier::transition(dependency, true, Domain::GraphicsBufferCopy));
+        assert(!Barrier::transition(dependency, false, Domain::GraphicsBufferCopy));
+    }
     for (unsigned i = 0; i < 7u; ++i) {
         auto missing = ownedCaps;
         if (i == 0)
@@ -1368,6 +1390,51 @@ int main()
                 .executable);
         rhi::CommandEncoderDesc own{"OwnedGraphicsNativeLifecycle"};
         own.ownedBatch = ownedBudget;
+        {
+            auto copyDesc = own;
+            copyDesc.ownedBatch = copyBudget;
+            assert(Owned::lowering(
+                       rhi::Backend::WebGPU, copyBudget, nativeCaps.ownedGraphicsCommandBatch)
+                       .executable);
+            constexpr std::array<std::uint32_t, 4> values{3u, 1u, 4u, 2u};
+            auto source = native->createBuffer({"GraphicsCopySource",
+                sizeof(values),
+                rhi::ResourceUsage::StorageBuffer | rhi::ResourceUsage::CopySrc
+                    | rhi::ResourceUsage::CopyDst,
+                rhi::MemoryUsage::CpuToGpu,
+                rhi::ResourceState::ShaderRead}).takeValue();
+            auto destination = native->createBuffer({"GraphicsCopyDestination",
+                sizeof(values),
+                rhi::ResourceUsage::UniformBuffer | rhi::ResourceUsage::CopySrc
+                    | rhi::ResourceUsage::CopyDst,
+                rhi::MemoryUsage::GpuOnly,
+                rhi::ResourceState::CopyDst}).takeValue();
+            assert(native->writeBuffer(*source, values.data(), sizeof(values)));
+            auto v1 = native->createCommandEncoder(own).takeValue();
+            assert(!v1->beginTransferPass({"GraphicsV1RejectsCopy"}));
+            auto encoder = native->createCommandEncoder(copyDesc).takeValue();
+            assert(encoder->transition(*source,
+                {source->id(), {}, rhi::ResourceState::ShaderRead, rhi::ResourceState::CopySrc,
+                    rhi::PipelineStage::ComputeShader, rhi::PipelineStage::Transfer,
+                    rhi::ResourceAccess::ShaderRead, rhi::ResourceAccess::TransferRead}));
+            auto transfer = encoder->beginTransferPass({"GraphicsV2BufferCopy"}).takeValue();
+            assert(transfer->copyBufferToBuffer(
+                {source->id(), destination->id(), 0u, 0u, sizeof(values)}));
+            assert(transfer->end());
+            assert(encoder->transition(*destination,
+                {destination->id(), {}, rhi::ResourceState::CopyDst, rhi::ResourceState::ShaderRead,
+                    rhi::PipelineStage::Transfer, rhi::PipelineStage::VertexShader,
+                    rhi::ResourceAccess::TransferWrite, rhi::ResourceAccess::ShaderRead}));
+            auto commands = encoder->finish().takeValue();
+            const auto submitted = native->queue().submit(*commands);
+            assert(submitted.accepted() && submitted.success);
+            assert(test::WebGpuAsyncWaitFixture::until(
+                [&] { return submitted.completion()->completed(); }));
+            auto copied = rhi_webgpu::webGpuNativePayloadFor(*destination);
+            assert(observePrototypeTransferBytes(reinterpret_cast<std::uintptr_t>(copied->buffer),
+                       reinterpret_cast<const std::uint8_t*>(values.data()),
+                       sizeof(values)) == 1);
+        }
         for (bool impossibleCount : {false, true}) {
             auto insufficient = own;
             insufficient.ownedBatch->maxCommands =

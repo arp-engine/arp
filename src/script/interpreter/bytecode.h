@@ -16,6 +16,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <string_view>
 
 namespace arp::reflection {
 class InstanceFieldLayout;
@@ -284,11 +285,20 @@ struct Function {
 
     explicit Function(core::pmr::String n) : name(std::move(n)) {}
 
+    const SourcePos* profileSource() const noexcept
+    {
+        return profileSourceIndex_ < code.size() ? &code[profileSourceIndex_].pos : nullptr;
+    }
+
+    const void* profileLocation() const noexcept { return profileLocation_; }
+
 private:
     friend class ValidatedInterpreterProgram;
     // Never serialized or trusted from input. Snapshot creation overwrites it.
     bool verifiedStackBound_ = false;
     bool scalarDispatch_ = false;
+    std::size_t profileSourceIndex_ = static_cast<std::size_t>(-1);
+    const void* profileLocation_ = nullptr;
     ScalarExpressionPlan scalarExpressions_;
     InterpreterHandlerFilterPlan handlerFilters_;
 };
@@ -314,6 +324,17 @@ struct HostFunctionEntry {
     void* functionObject = nullptr;
 };
 
+// Function names and stable IDs retain owned keys, but callers may borrow a
+// length-delimited name for lookup without allocating an allocator-specific key.
+struct InterpreterFunctionNameLess {
+    using is_transparent = void;
+
+    bool operator()(std::string_view left, std::string_view right) const noexcept
+    {
+        return left < right;
+    }
+};
+
 struct Program {
     std::uint32_t bytecodeVersion = 0u;
     core::pmr::String bytecodeFingerprint{&core::defaultCpuMemoryResource()};
@@ -322,8 +343,10 @@ struct Program {
     // before Hybrid may pair them with an AOT descriptor.
     ScriptArtifactIdentity artifactIdentity;
     core::pmr::Vector<Function> functions{&core::defaultCpuMemoryResource()};
-    core::pmr::Map<core::pmr::String, int> funcIndex{&core::defaultCpuMemoryResource()};
-    core::pmr::Map<core::pmr::String, int> functionIdIndex{&core::defaultCpuMemoryResource()};
+    core::pmr::Map<core::pmr::String, int, InterpreterFunctionNameLess> funcIndex{
+        &core::defaultCpuMemoryResource()};
+    core::pmr::Map<core::pmr::String, int, InterpreterFunctionNameLess> functionIdIndex{
+        &core::defaultCpuMemoryResource()};
     // typeName -> (methodName -> funcIndex)
     core::pmr::Map<core::pmr::String, core::pmr::Map<core::pmr::String, int>> methodSets{
         &core::defaultCpuMemoryResource()};

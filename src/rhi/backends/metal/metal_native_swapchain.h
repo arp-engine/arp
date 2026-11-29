@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/memory/atomic_capacity.h"
 #include "core/memory/cpu_allocator.h"
 #include "rhi/backends/metal/metal_native_resources.h"
 #include "rhi/gpu_swapchain.h"
@@ -9,6 +10,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 
 namespace arp::rhi_metal {
@@ -91,11 +93,32 @@ private:
 /// ordered after that frame's render command on the Metal queue, completes.
 class MetalRhiNativeFrameSlotCompletionState final {
 public:
-    void complete() noexcept { completed_.store(true, std::memory_order_release); }
+    // The owner rearms only after observing completion and retiring the render
+    // submission. The native callback retains this slot through its last store.
+    bool reserveCommand(const std::shared_ptr<core::AtomicCapacityBudget>& budget) noexcept
+    {
+        if (reservation_)
+            return false;
+        if (!reservation_.emplace(budget, 1u).charged()) {
+            reservation_.reset();
+            return false;
+        }
+        completed_.store(false, std::memory_order_relaxed);
+        return true;
+    }
+
+    void cancelUnsubmittedCommand() noexcept { reservation_.reset(); }
+
+    void complete() noexcept
+    {
+        reservation_.reset();
+        completed_.store(true, std::memory_order_release);
+    }
 
     bool isComplete() const noexcept { return completed_.load(std::memory_order_acquire); }
 
 private:
+    std::optional<core::AtomicCapacityLease> reservation_;
     std::atomic<bool> completed_ = false;
 };
 

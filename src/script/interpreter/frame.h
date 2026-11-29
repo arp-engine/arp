@@ -12,6 +12,7 @@
 // outer variable share one cell (upvalue sharing, like goes/Lua).
 
 #include "core/memory/cpu_allocator.h"
+#include "core/memory/shared_storage.h"
 #include "script/interpreter/bytecode.h"
 #include "script/runtime/execution_slot.h"
 #include "script/runtime/value.h"
@@ -31,8 +32,9 @@ struct Frame {
 private:
     friend class Vm;
     friend struct detail::FrameReferenceContract;
+    core::storage::StorageAllocator<std::byte> storage_;
     // Declared first: root metadata outlives every slot during destruction.
-    core::UniquePtr<detail::ExecutionReferenceDomain> referenceDomain_;
+    std::shared_ptr<detail::ExecutionReferenceDomain> referenceDomain_;
     detail::ExecutionReferenceDomain* activeReferenceDomain_ = nullptr;
 
     void enablePrivateReferences(const std::shared_ptr<core::CpuMemoryQuota>* quota)
@@ -42,7 +44,8 @@ private:
             return;
         if (!referenceDomain_) {
             try {
-                referenceDomain_ = core::makeUnique<detail::ExecutionReferenceDomain>(quota);
+                referenceDomain_ = core::storage::makeStored<detail::ExecutionReferenceDomain>(
+                    storage_.storage(), quota, storage_.resource());
             } catch (const std::bad_alloc&) {
                 return;
             }
@@ -85,16 +88,15 @@ public:
     const Function* function = nullptr;
     int ip = 0;     // instruction pointer
     int lastIp = 0; // last executed instruction (for traceback)
-    ExecutionSlotBuffer locals{&arp::core::defaultCpuMemoryResource()};
-    arp::core::pmr::Vector<std::shared_ptr<ScriptCell>> captures{
-        &arp::core::defaultCpuMemoryResource()};
-    ExecutionSlotBuffer stack{&arp::core::defaultCpuMemoryResource()};
+    ExecutionSlotBuffer locals{storage_.resource()};
+    arp::core::pmr::Vector<std::shared_ptr<ScriptCell>> captures{storage_.resource()};
+    ExecutionSlotBuffer stack{storage_.resource()};
     // Ephemeral evaluation workspace, not continuation/Value state. A pooled
     // frame retains capacity; copied/adopted frames may start with it empty.
-    core::pmr::Vector<int> integerScratch{&arp::core::defaultCpuMemoryResource()};
-    core::pmr::Vector<double> floatScratch{&arp::core::defaultCpuMemoryResource()};
-    PrivateDictionaryWriteScratch dictionaryScratch{&arp::core::defaultCpuMemoryResource()};
-    arp::core::pmr::Vector<HandlerInfo> handlers{&arp::core::defaultCpuMemoryResource()};
+    core::pmr::Vector<int> integerScratch{storage_.resource()};
+    core::pmr::Vector<double> floatScratch{storage_.resource()};
+    PrivateDictionaryWriteScratch dictionaryScratch{storage_.resource()};
+    arp::core::pmr::Vector<HandlerInfo> handlers{storage_.resource()};
     // MakeInstance may need a script constructor's internal return to be
     // replaced by its preallocated receiver. This travels with a suspended
     // constructor frame so resumption and backend adoption preserve it.
@@ -102,6 +104,7 @@ public:
     // Most frames never replace their return. Keep that empty state inline;
     // a real receiver/imported override retains its exact Value carrier.
     ExecutionSlot returnValue;
+
     // Lazy per-slot cell cache: when a local is captured (AddrLocal), the
     // current value is moved into a shared ScriptCell and the slot is
     // replaced with a ScriptPointer to that cell. Subsequent AddrLocal on
@@ -109,31 +112,16 @@ public:
     // (Go-style upvalue hoisting would migrate the cell into captures; here
     //  we keep it on the stack for simplicity -- the slot holds a Pointer.)
 
-    Frame() = default;
-
-    Frame(const Frame& other)
-        : function(other.function), ip(other.ip), lastIp(other.lastIp),
-          locals(other.locals, &arp::core::defaultCpuMemoryResource()),
-          captures(other.captures, &arp::core::defaultCpuMemoryResource()),
-          stack(other.stack, &arp::core::defaultCpuMemoryResource()),
-          handlers(other.handlers, &arp::core::defaultCpuMemoryResource()),
-          replaceReturnValue(other.replaceReturnValue), returnValue(other.returnValue)
+    explicit Frame(core::storage::Storage storage = {})
+        : storage_(storage ? std::move(storage)
+                           : core::storage::Storage(
+                                 core::storage::Storage{}, &core::defaultCpuMemoryResource()))
     {}
 
-    Frame(Frame&& other) noexcept
-        : function(other.publishForMove()), ip(other.ip), lastIp(other.lastIp),
-          locals(std::move(other.locals), &arp::core::defaultCpuMemoryResource()),
-          captures(std::move(other.captures), &arp::core::defaultCpuMemoryResource()),
-          stack(std::move(other.stack), &arp::core::defaultCpuMemoryResource()),
-          handlers(std::move(other.handlers), &arp::core::defaultCpuMemoryResource()),
-          replaceReturnValue(other.replaceReturnValue), returnValue(std::move(other.returnValue))
-    {}
+    Frame(const Frame& other) : Frame(other, other.storage_.storage()) {}
 
-    Frame& operator=(const Frame& other)
+    Frame(const Frame& other, core::storage::Storage storage) : Frame(std::move(storage))
     {
-        if (this == &other)
-            return *this;
-        activeReferenceDomain_ = nullptr;
         function = other.function;
         ip = other.ip;
         lastIp = other.lastIp;
@@ -143,36 +131,45 @@ public:
         handlers = other.handlers;
         replaceReturnValue = other.replaceReturnValue;
         returnValue = other.returnValue;
+    }
+
+    Frame(Frame&& other) noexcept
+        : storage_(other.storage_), function(other.publishForMove()), ip(other.ip),
+          lastIp(other.lastIp), locals(std::move(other.locals)),
+          captures(std::move(other.captures)), stack(std::move(other.stack)),
+          integerScratch(std::move(other.integerScratch)),
+          floatScratch(std::move(other.floatScratch)),
+          dictionaryScratch(std::move(other.dictionaryScratch)),
+          handlers(std::move(other.handlers)), replaceReturnValue(other.replaceReturnValue),
+          returnValue(std::move(other.returnValue))
+    {}
+
+    Frame& operator=(const Frame& other)
+    {
+        if (this != &other) {
+            Frame candidate(other, storage_.storage());
+            *this = std::move(candidate);
+        }
         return *this;
     }
 
     Frame& operator=(Frame&& other) noexcept
     {
-        if (this == &other)
-            return *this;
-        other.publishForMove();
-        activeReferenceDomain_ = nullptr;
-        function = other.function;
-        ip = other.ip;
-        lastIp = other.lastIp;
-        locals = std::move(other.locals);
-        captures = std::move(other.captures);
-        stack = std::move(other.stack);
-        handlers = std::move(other.handlers);
-        replaceReturnValue = other.replaceReturnValue;
-        returnValue = std::move(other.returnValue);
+        if (this != &other) {
+            // PMR assignment cannot propagate its resource. Move the whole
+            // frame instead: the old Values retire only after the new owner
+            // and all buffers are installed, so release callbacks see live state.
+            Frame retired(std::move(*this));
+            this->~Frame();
+            ::new (static_cast<void*>(this)) Frame(std::move(other));
+        }
         return *this;
     }
 
-    explicit Frame(const Function* fn)
-        : function(fn),
-          locals(fn ? fn->locals : 0, ExecutionSlot(), &arp::core::defaultCpuMemoryResource()),
-          stack(fn ? static_cast<std::size_t>(fn->maxStack) : 0,
-              ExecutionSlot(),
-              &arp::core::defaultCpuMemoryResource())
+    explicit Frame(const Function* fn, core::storage::Storage storage = {})
+        : Frame(std::move(storage))
     {
-        // stack logical size starts at 0; capacity = maxStack.
-        stack.clear();
+        reset(fn);
     }
 
     void reset(const Function* fn)
@@ -299,18 +296,23 @@ public:
 // A suspended script function. The Program is owned by the caller of the VM;
 // the generator therefore remains valid only while that Program is alive.
 struct ScriptGenerator {
+private:
+    core::storage::StorageAllocator<std::byte> storage_;
+
+public:
     Frame frame;
     const Program* program = nullptr;
     std::shared_ptr<ScriptModuleRetentionLease> retentionLease;
     std::shared_ptr<const Program> programOwner;
     Vm* ownerVm = nullptr;
     std::shared_ptr<Vm> ownerVmOwner;
-    core::pmr::String moduleId{&arp::core::defaultCpuMemoryResource()};
+    std::shared_ptr<void> retainedValueMemory;
+    core::pmr::String moduleId{storage_.resource()};
     std::uint32_t moduleVersion = 0;
     // Explicit cross-backend identity token supplied by the owning VM. An
     // Interpreter generator without this token cannot be adopted by a native
     // parent, even when module id/version happen to match.
-    core::pmr::String bridgeArtifactIdentity{&arp::core::defaultCpuMemoryResource()};
+    core::pmr::String bridgeArtifactIdentity{storage_.resource()};
     int funcIndex = -1;
     std::shared_ptr<Frame> suspendedFrame;
     Value suspendedAwaitable;
@@ -325,16 +327,14 @@ struct ScriptGenerator {
     // hints identify the active/caller programs after validated adoption.
     const Program* suspendedFrameProgram = nullptr;
     std::shared_ptr<const Program> suspendedFrameProgramOwner;
-    core::pmr::Vector<const Program*> suspendedCallerPrograms{
-        &arp::core::defaultCpuMemoryResource()};
+    core::pmr::Vector<const Program*> suspendedCallerPrograms{storage_.resource()};
     core::pmr::Vector<std::shared_ptr<const Program>> suspendedCallerProgramOwners{
-        &arp::core::defaultCpuMemoryResource()};
+        storage_.resource()};
     Value yieldedValue;
     // Caller frames are ordered from the immediate caller outward. They are
     // populated when a generator suspends inside an ordinary callee.
-    core::pmr::Vector<Frame> suspendedCallers{&arp::core::defaultCpuMemoryResource()};
-    core::pmr::Vector<std::uint8_t> suspendedCallerPushResults{
-        &arp::core::defaultCpuMemoryResource()};
+    core::pmr::Vector<Frame> suspendedCallers{storage_.resource()};
+    core::pmr::Vector<std::uint8_t> suspendedCallerPushResults{storage_.resource()};
     bool resumingSuspendedCallers = false;
     // Bounded yield-from protocol state. The source slot and the last parent
     // Yield PC let send/close forward to a delegated child without guessing a
@@ -350,9 +350,69 @@ struct ScriptGenerator {
     bool done = false;
     bool started = false;
 
-    ScriptGenerator() = default;
+    explicit ScriptGenerator(const Function* fn = nullptr, core::storage::Storage storage = {})
+        : storage_(storage ? std::move(storage)
+                           : core::storage::Storage(
+                                 core::storage::Storage{}, &core::defaultCpuMemoryResource())),
+          frame(fn, storage_.storage())
+    {}
 
-    explicit ScriptGenerator(const Function* fn) : frame(fn) {}
+    ScriptGenerator(ScriptGenerator&&) noexcept = default;
+
+    ScriptGenerator(const ScriptGenerator& other)
+        : ScriptGenerator(nullptr, other.storage_.storage())
+    {
+        frame = other.frame;
+        program = other.program;
+        retentionLease = other.retentionLease;
+        programOwner = other.programOwner;
+        ownerVm = other.ownerVm;
+        ownerVmOwner = other.ownerVmOwner;
+        retainedValueMemory = other.retainedValueMemory;
+        moduleId = other.moduleId;
+        moduleVersion = other.moduleVersion;
+        bridgeArtifactIdentity = other.bridgeArtifactIdentity;
+        funcIndex = other.funcIndex;
+        suspendedFrame = other.suspendedFrame;
+        suspendedAwaitable = other.suspendedAwaitable;
+        suspendedAwaitInjection = other.suspendedAwaitInjection;
+        suspendedAwaitInjectionReady = other.suspendedAwaitInjectionReady;
+        suspendedFrameProgram = other.suspendedFrameProgram;
+        suspendedFrameProgramOwner = other.suspendedFrameProgramOwner;
+        suspendedCallerPrograms = other.suspendedCallerPrograms;
+        suspendedCallerProgramOwners = other.suspendedCallerProgramOwners;
+        yieldedValue = other.yieldedValue;
+        suspendedCallers = other.suspendedCallers;
+        suspendedCallerPushResults = other.suspendedCallerPushResults;
+        resumingSuspendedCallers = other.resumingSuspendedCallers;
+        delegatedSourceSlot = other.delegatedSourceSlot;
+        delegatedYieldPc = other.delegatedYieldPc;
+        delegatedActive = other.delegatedActive;
+        delegatedPendingRangePc = other.delegatedPendingRangePc;
+        delegatedPendingYieldPc = other.delegatedPendingYieldPc;
+        delegatedChildPending = other.delegatedChildPending;
+        done = other.done;
+        started = other.started;
+    }
+
+    ScriptGenerator& operator=(const ScriptGenerator& other)
+    {
+        if (this != &other) {
+            ScriptGenerator candidate(other);
+            *this = std::move(candidate);
+        }
+        return *this;
+    }
+
+    ScriptGenerator& operator=(ScriptGenerator&& other) noexcept
+    {
+        if (this != &other) {
+            ScriptGenerator retired(std::move(*this));
+            this->~ScriptGenerator();
+            ::new (static_cast<void*>(this)) ScriptGenerator(std::move(other));
+        }
+        return *this;
+    }
 };
 
 } // namespace arp::script

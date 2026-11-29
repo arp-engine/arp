@@ -32,6 +32,7 @@
 #include "rhi/frontend/bindless/bindless_root_callback.h"
 #include "rhi/frontend/command/command_attachment_validation.h"
 #include "rhi/frontend/command/command_push_consumption.h"
+#include "rhi/frontend/command/portable_render_pass_commands.h"
 #include "rhi/frontend/descriptor/descriptor_set_validation.h"
 #include "rhi/frontend/memory/memory_shutdown_drain.h"
 #include "rhi/frontend/model/command_indirect_commands.h"
@@ -4058,8 +4059,9 @@ MetalRhiOrdinaryPreparedRenderPass::prepare(const rhi::RenderPassDesc& desc,
     }
 }
 
-bool MetalRhiNativeCommandPayload::recordRenderPassBegin(
-    const rhi::RenderPassDesc& desc, std::pmr::string& diagnostics)
+bool MetalRhiNativeCommandPayload::recordRenderPassBegin(const rhi::RenderPassDesc& desc,
+    std::pmr::string& diagnostics,
+    const rhi::RenderPassSectionBudget* sections)
 {
     if (const auto* id = metalRhiRenderPassWriteDiagnostic(resourceRegistry_, desc)) {
         diagnostics = id;
@@ -4067,8 +4069,8 @@ bool MetalRhiNativeCommandPayload::recordRenderPassBegin(
     }
     if (!retentionRecordingAllows(false, diagnostics))
         return false;
-    if (!nativeCommandBuffer_ || !resourceRegistry_ || nativeRenderEncoder_ || nativeComputeEncoder_
-        || nativeBlitEncoder_) {
+    if (!nativeCommandBuffer_ || !resourceRegistry_ || nativeRenderEncoder_
+        || nativeParallelRenderEncoder_ || nativeComputeEncoder_ || nativeBlitEncoder_) {
         diagnostics = "RHI-METAL-RENDER-PASS-NATIVE-PAYLOAD-MISSING";
         return false;
     }
@@ -4109,7 +4111,188 @@ bool MetalRhiNativeCommandPayload::recordRenderPassBegin(
             },
             diagnostics))
         return false;
-    return beginPreparedNativeRenderPass(prepared, {}, diagnostics);
+    return sections ? beginNativeGraphicsSections(prepared, *sections, diagnostics)
+                    : beginPreparedNativeRenderPass(prepared, {}, diagnostics);
+}
+
+bool MetalRhiNativeCommandPayload::beginNativeGraphicsSections(
+    const MetalRhiNativeRenderPassPreparation& prepared,
+    const rhi::RenderPassSectionBudget& budget,
+    core::pmr::String& diagnostics)
+{
+    if (!budget.count || budget.count > graphicsSections_.size() || !budget.ownersPerSection
+        || !maxResourceOwners_ || budget.ownersPerSection > *maxResourceOwners_
+        || (recordingRetention_ && !recordingRetention_->indexContentOnly())
+        || (budget.indexObservationsPerSection
+            && (!recordingRetention_
+                || budget.indexObservationsPerSection
+                    > recordingRetention_->budget().maxResourceOwners))
+        || !maxDescriptorStorageBytes_ || pendingGraphicsBinding_ || prepared.layered
+        || prepared.subpassCount > 1) {
+        diagnostics = "RHI-METAL-PARALLEL-PASS-OR-BUDGET";
+        return false;
+    }
+
+    // Allocate private binding state and index journals before opening the Metal pass.
+    decltype(graphicsSections_) children;
+    for (std::uint32_t index = 0; index < budget.count; ++index) {
+        auto child = core::makeShared<MetalRhiNativeCommandPayload>(
+            core::makeShared<MetalRhiNativeCommandStats>(), nullptr, nullptr, resourceRegistry_);
+        child->nativeDevice_ = nativeDevice_;
+        child->maxResourceOwners_ = budget.ownersPerSection;
+        child->maxDescriptorStorageBytes_ = *maxDescriptorStorageBytes_ - descriptorStorageBytes_;
+        child->renderPassWidth_ = prepared.width;
+        child->renderPassHeight_ = prepared.height;
+        if (budget.indexObservationsPerSection) {
+            rhi::CommandEncoderDesc desc;
+            desc.maxIndexContentObservations = budget.indexObservationsPerSection;
+            desc.maxIndexContentMetadataBytes =
+                rhi::CommandEncoderDesc::indexContentMetadataBytesRequired(
+                    budget.indexObservationsPerSection);
+            const char* diagnostic = nullptr;
+            child->recordingRetention_ =
+                rhi::common::CommandRetentionStorage::prepareIndexContents(desc, diagnostic);
+            if (!child->recordingRetention_) {
+                diagnostics = diagnostic ? diagnostic : "RHI-METAL-PARALLEL-INDEX-RETENTION";
+                return false;
+            }
+            child->usesRecordingRetention_ = true;
+        }
+        children[index] = std::move(child);
+    }
+
+    @autoreleasepool {
+        const auto command = reinterpret_cast<id<MTLCommandBuffer>>(nativeCommandBuffer_.get());
+        auto* descriptor = reinterpret_cast<MTLRenderPassDescriptor*>(prepared.descriptor.get());
+        const auto parallel = [command parallelRenderCommandEncoderWithDescriptor:descriptor];
+        if (!parallel) {
+            diagnostics = "RHI-METAL-PARALLEL-ENCODER-UNAVAILABLE";
+            return false;
+        }
+        // Creation order determines GPU order. Workers begin only after all children exist.
+        try {
+            nativeParallelRenderEncoder_ = retainBorrowedNativeObject(parallel);
+            graphicsSections_ = std::move(children);
+            graphicsSectionCount_ = budget.count;
+            for (std::uint32_t index = 0; index < graphicsSectionCount_; ++index) {
+                const auto encoder = [parallel renderCommandEncoder];
+                if (!encoder) {
+                    diagnostics = "RHI-METAL-PARALLEL-CHILD-ENCODER-UNAVAILABLE";
+                    closeNativeGraphicsSections();
+                    return false;
+                }
+                try {
+                    graphicsSections_[index]->nativeRenderEncoder_ =
+                        retainBorrowedNativeObject(encoder);
+                } catch (...) {
+                    [encoder endEncoding];
+                    throw;
+                }
+            }
+        } catch (const std::bad_alloc&) {
+            if (nativeParallelRenderEncoder_)
+                closeNativeGraphicsSections();
+            else
+                [parallel endEncoding];
+            diagnostics = "RHI-RECORDING-CPU-ALLOCATION";
+            return false;
+        }
+    }
+    stats_->nativeRenderEncoderCreated = true;
+    stats_->nativeDepthStencilAttachmentRecorded =
+        prepared.depthFormat != rhi::TextureFormat::Unknown;
+    if (prepared.colorCount) {
+        stats_->nativeColorClearValueRecorded = true;
+        stats_->nativeColorClearValue = prepared.firstClearColor;
+    }
+    return true;
+}
+
+std::shared_ptr<MetalRhiNativeCommandPayload> MetalRhiNativeCommandPayload::graphicsSection(
+    std::uint32_t index) const noexcept
+{
+    return index < graphicsSectionCount_ ? graphicsSections_[index] : nullptr;
+}
+
+rhi::Status MetalRhiNativeCommandPayload::replayGraphicsSection(
+    const rhi::PortableRenderPassCommands& commands, rhi::RenderPassEncoder& encoder)
+{
+    @autoreleasepool {
+        if (const auto status = commands.replay(encoder); !status)
+            return status;
+        core::pmr::String diagnostics;
+        if (!recordRenderPassEnd(diagnostics))
+            return rhi::Status::failure(diagnostics);
+        if (recordingRetention_ && !recordingRetention_->sealForSubmission())
+            return rhi::Status::failure("RHI-METAL-PARALLEL-INDEX-RETENTION");
+        return rhi::Status::success();
+    }
+}
+
+bool MetalRhiNativeCommandPayload::executeGraphicsSections(core::pmr::String& diagnostics)
+{
+    if (!nativeParallelRenderEncoder_) {
+        diagnostics = "RHI-METAL-PARALLEL-PASS-NOT-ACTIVE";
+        return false;
+    }
+    auto descriptorBytes = descriptorStorageBytes_;
+    for (std::uint32_t index = 0; index < graphicsSectionCount_; ++index) {
+        const auto& child = *graphicsSections_[index];
+        if (child.nativeRenderEncoder_) {
+            diagnostics = "RHI-GRAPHICS-SECTION-NOT-SEALED";
+            return false;
+        }
+        if (child.descriptorStorageBytes_ > *maxDescriptorStorageBytes_ - descriptorBytes) {
+            diagnostics = "RHI-RECORDING-DESCRIPTOR-STORAGE-CAPACITY";
+            return false;
+        }
+        descriptorBytes += child.descriptorStorageBytes_;
+        if (!retainResourceProjection(
+                retainedResourcePayloads_,
+                maxResourceOwners_,
+                child.retainedResourcePayloads_.size(),
+                [&](std::size_t i) {
+                    return std::optional{std::array{child.retainedResourcePayloads_[i]}};
+                },
+                diagnostics))
+            return false;
+        if (child.recordingRetention_) {
+            if (const auto* id =
+                    recordingRetention_->retainIndexContentsFrom(*child.recordingRetention_)) {
+                diagnostics = id;
+                return false;
+            }
+        }
+    }
+    descriptorStorageBytes_ = descriptorBytes;
+    stats_->nativeArgumentBufferAllocatedBytes = descriptorBytes;
+    stats_->nativeParallelRenderSectionCount += graphicsSectionCount_;
+    for (std::uint32_t index = 0; index < graphicsSectionCount_; ++index) {
+        const auto& child = *graphicsSections_[index]->stats_;
+        stats_->nativeGraphicsPipelineBound |= child.nativeGraphicsPipelineBound;
+        stats_->nativeDescriptorArgumentBound |= child.nativeDescriptorArgumentBound;
+        stats_->nativeIndexedDrawEncoded |= child.nativeIndexedDrawEncoded;
+        stats_->nativeDrawEncoded |= child.nativeDrawEncoded;
+        stats_->nativeViewportSet |= child.nativeViewportSet;
+        stats_->nativeScissorSet |= child.nativeScissorSet;
+        stats_->nativeViewportSetCount += child.nativeViewportSetCount;
+        stats_->nativeScissorSetCount += child.nativeScissorSetCount;
+    }
+    closeNativeGraphicsSections();
+    return true;
+}
+
+void MetalRhiNativeCommandPayload::closeNativeGraphicsSections() noexcept
+{
+    // On abandon, any section the owner joined without sealing still has an open encoder.
+    for (auto& child : graphicsSections_)
+        child.reset();
+    graphicsSectionCount_ = 0;
+    if (nativeParallelRenderEncoder_) {
+        [reinterpret_cast<id<MTLParallelRenderCommandEncoder>>(nativeParallelRenderEncoder_.get())
+            endEncoding];
+        nativeParallelRenderEncoder_.reset();
+    }
 }
 
 bool MetalRhiNativeCommandPayload::beginPreparedNativeRenderPass(
@@ -10295,7 +10478,8 @@ bool MetalRhiNativeCommandPayload::finish(std::pmr::string& diagnostics)
         diagnostics = "RHI-METAL-BINDLESS-FAULT-READBACK-NOT-SCHEDULED";
         return false;
     }
-    if (nativeRenderEncoder_ || nativeComputeEncoder_ || nativeBlitEncoder_) {
+    if (nativeRenderEncoder_ || nativeParallelRenderEncoder_ || nativeComputeEncoder_
+        || nativeBlitEncoder_) {
         diagnostics = "RHI-METAL-COMMAND-BUFFER-HAS-OPEN-ENCODER";
         return false;
     }
@@ -10345,6 +10529,7 @@ void MetalRhiNativeCommandPayload::cancelIndirectExecution(bool failure) noexcep
 
 void MetalRhiNativeCommandPayload::closeUnsubmittedNativeScopes() noexcept
 {
+    closeNativeGraphicsSections();
     if (nativeRenderEncoder_)
         [reinterpret_cast<id<MTLRenderCommandEncoder>>(nativeRenderEncoder_.get()) endEncoding];
     if (nativeComputeEncoder_)

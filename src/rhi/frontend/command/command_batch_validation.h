@@ -5,7 +5,7 @@
 
 namespace arp::rhi::semantics {
 
-enum class CommandBatchDomain { Shader, Graphics, BufferTransfer, TextureUpload };
+enum class CommandBatchDomain { Shader, Graphics, BufferTransfer, TextureUpload, GraphicsBufferCopy };
 
 class CommandBatchPassContract final {
 public:
@@ -77,6 +77,9 @@ private:
             return !texture
                 && ((source && value == ResourceState::Undefined) || value == ResourceState::CopySrc
                     || value == ResourceState::CopyDst || value == ResourceState::ShaderRead);
+        if (domain == CommandBatchDomain::GraphicsBufferCopy && !texture
+            && (value == ResourceState::CopySrc || value == ResourceState::CopyDst))
+            return true;
         return (source && value == ResourceState::Undefined) || value == ResourceState::ShaderRead
             || value == ResourceState::ShaderWrite
             || (texture
@@ -109,10 +112,14 @@ private:
             | ResourceAccess::ColorAttachmentRead | ResourceAccess::ColorAttachmentWrite
             | ResourceAccess::DepthStencilRead | ResourceAccess::DepthStencilWrite
             | ResourceAccess::PresentRead;
-        if (domain == CommandBatchDomain::Graphics) {
+        if (domain == CommandBatchDomain::Graphics || domain == CommandBatchDomain::GraphicsBufferCopy) {
             permittedStages = permittedStages | PipelineStage::VertexInput;
             permittedAccess =
                 permittedAccess | ResourceAccess::VertexAttributeRead | ResourceAccess::IndexRead;
+        }
+        if (domain == CommandBatchDomain::GraphicsBufferCopy) {
+            permittedStages = permittedStages | PipelineStage::Transfer;
+            permittedAccess = permittedAccess | ResourceAccess::TransferRead | ResourceAccess::TransferWrite;
         }
         return (stages & permittedStages) == stages && (access & permittedAccess) == access;
     }

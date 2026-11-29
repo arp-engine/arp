@@ -77,6 +77,37 @@ public:
         return true;
     }
 
+    // Prepared source exports are installed without materializing user globals.
+    // Identity is immutable; replacing a table is a different registry/domain.
+    bool installSourceModule(const core::pmr::String& name, std::shared_ptr<ModuleExports> exports)
+    {
+        if (name.empty() || !exports || !exports->moduleVersion
+            || exports->exportContractHash.empty() || exports->reflectionRegistryHash.empty()
+            || exports->scriptFunctionContracts.empty())
+            return false;
+        for (const auto& [symbol, contract] : exports->scriptFunctionContracts)
+            if (!contract.nativeBindingValid()
+                || exports->symbols.find(symbol) == exports->symbols.end())
+                return false;
+        const auto found = sourceCache_.find(name);
+        if (found != sourceCache_.end())
+            return found->second == exports;
+        sourceCache_.emplace(name, std::move(exports));
+        return true;
+    }
+
+    // Roll back only this preparation's exact table. A failed candidate must
+    // neither leave dead routed exports nor erase an existing domain binding.
+    bool removeSourceModule(
+        const core::pmr::String& name, const std::shared_ptr<ModuleExports>& expected)
+    {
+        const auto found = sourceCache_.find(name);
+        if (found == sourceCache_.end() || found->second != expected)
+            return false;
+        sourceCache_.erase(found);
+        return true;
+    }
+
     // Load a module by name at runtime (called by the VM's LoadModule opcode).
     // Checks installed plugin/source cache, then source and plugin resolvers.
     // Caches results so each module is materialized at most once.

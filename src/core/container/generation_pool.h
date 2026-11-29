@@ -1,5 +1,5 @@
 #pragma once
-#include "core/memory/cpu_allocator.h"
+#include "core/memory/shared_storage.h"
 #include "core/ownership/monotonic_id_sequence.h"
 
 #include <limits>
@@ -30,8 +30,11 @@ struct PoolHandle {
 // Fixed capacity, single owner thread. Inline payloads; no allocation after
 // construction unless T itself allocates. Clear invalidates every live ticket.
 template <class T> class GenerationPool final {
+    storage::StorageAllocator<std::byte> storage_;
+
 public:
-    explicit GenerationPool(std::uint32_t capacity)
+    explicit GenerationPool(std::uint32_t capacity, storage::Storage memory = {})
+        : storage_(storage::cpuStorage(std::move(memory)))
     {
         slots_.resize(capacity);
         free_.reserve(capacity);
@@ -127,8 +130,8 @@ private:
         std::uint64_t generation = 0;
     };
 
-    core::pmr::Vector<Slot> slots_{&core::defaultCpuMemoryResource()};
-    core::pmr::Vector<std::uint32_t> free_{&core::defaultCpuMemoryResource()};
+    storage::Vector<Slot> slots_{storage_};
+    storage::Vector<std::uint32_t> free_{storage_};
     std::uint32_t live_ = 0;
     const char* diagnostic_ = nullptr;
 };

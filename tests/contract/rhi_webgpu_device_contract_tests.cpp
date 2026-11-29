@@ -1554,8 +1554,11 @@ int main(int argc, char** argv)
         RenderBundleDesc bundle;
         bundle.colorFormats = {TextureFormat::Rgba8Unorm};
         bundle.maxCommandCount = 1u;
-        const auto rejected = createWebGpuRhiRenderBundleEncoder(
-            bundle, {true, true}, unavailable, arp::core::makeShared<WebGpuRhiResourceRegistry>());
+        const auto rejected = createWebGpuRhiRenderBundleEncoder(bundle,
+            {true, true},
+            unavailable,
+            arp::core::makeShared<WebGpuRhiResourceRegistry>(),
+            {});
         assert(!rejected
             && rejected.status().diagnosticIdView()
                 == "RHI-WEBGPU-RENDER-BUNDLE-NATIVE-CAPABILITY-UNAVAILABLE");

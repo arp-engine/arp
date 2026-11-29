@@ -4,12 +4,41 @@
 
 #import <Cocoa/Cocoa.h>
 #import <IOKit/hidsystem/IOLLEvent.h>
+#import <objc/runtime.h>
 #include <cassert>
 #include <cstdio>
 
 namespace {
 using namespace arp::platform;
 using Kind = WindowInputEvent::Kind;
+
+NSView* cursorView = nil;
+NSCursor* registeredCursor = nil;
+NSRect registeredRect = {};
+IMP addCursorRectOriginal = nullptr;
+
+void observeCursorRect(NSView* view, SEL selector, NSRect rect, NSCursor* cursor)
+{
+    if (view == cursorView) {
+        registeredCursor = cursor;
+        registeredRect = rect;
+    }
+    using AddCursorRect = void (*)(NSView*, SEL, NSRect, NSCursor*);
+    reinterpret_cast<AddCursorRect>(addCursorRectOriginal)(view, selector, rect, cursor);
+}
+
+NSCursor* cursorForContent(NSView* view)
+{
+    cursorView = view;
+    registeredCursor = nil;
+    Method method = class_getInstanceMethod(NSView.class, @selector(addCursorRect:cursor:));
+    addCursorRectOriginal = method_setImplementation(method, reinterpret_cast<IMP>(observeCursorRect));
+    [view discardCursorRects];
+    [view resetCursorRects];
+    method_setImplementation(method, addCursorRectOriginal);
+    cursorView = nil;
+    return registeredCursor;
+}
 
 class CocoaInputFixture {
 public:
@@ -155,6 +184,23 @@ int main()
         assert(fixture.batch.inputEvents[0].key == WindowKey::A);
         [unrelated release];
 
+        assert(cursorForContent(fixture.native.contentView) == nil);
+        fixture.window.setCursorVisible(false);
+        fixture.window.setCursorVisible(false);
+        NSCursor* transparent = cursorForContent(fixture.native.contentView);
+        assert(transparent != nil);
+        assert(NSEqualRects(registeredRect, fixture.native.contentView.visibleRect));
+        NSBitmapImageRep* image =
+            [NSBitmapImageRep imageRepWithData:transparent.image.TIFFRepresentation];
+        assert(image != nil && [image colorAtX:0 y:0].alphaComponent == 0.0);
+        assert(cursorForContent(secondNative.contentView) == nil);
+        fixture.window.setCursorVisible(true);
+        assert(cursorForContent(fixture.native.contentView) == nil);
+        second.setCursorVisible(false);
+        assert(cursorForContent(secondNative.contentView) != nil);
+        second = PlatformWindow{};
+        assert(cursorForContent(secondNative.contentView) == nil);
+
         // Modifier releases must distinguish the two sides even when the
         // opposite Shift remains held (the aggregate Shift bit stays set).
         fixture.key(
@@ -226,6 +272,6 @@ int main()
         assert(fixture.batch.inputEvents.size() == 1);
         assert(fixture.expect(0, Kind::MouseWheel).wheelDelta == 2);
         std::puts(
-            "Cocoa input smoke: key/text/repeat, window routing, wait, modifiers, click, drag, middle button, wheel PASS");
+            "Cocoa input smoke: key/text/repeat, window routing, cursor visibility, wait, modifiers, click, drag, middle button, wheel PASS");
     }
 }

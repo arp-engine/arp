@@ -68,6 +68,10 @@ struct ModuleExports {
     // any script module value remains reachable.
     std::shared_ptr<void> nativeLifetime;
 
+    // Weak Hybrid dispatcher identity; importing modules pin its code at the
+    // top-level invocation boundary without creating registry ownership cycles.
+    std::weak_ptr<void> hybridOwner;
+
     ModuleExports() = default;
 };
 
@@ -76,6 +80,7 @@ struct ModuleExports {
 struct HostCallable {
     HostFn fn;
     HostCallableContract contract;
+    core::pmr::String profileName{&core::defaultCpuMemoryResource()};
 
     explicit HostCallable(HostFn f) : fn(std::move(f)) {}
 

@@ -16,8 +16,13 @@ public:
         std::uint32_t copies,
         std::uint64_t recordingBytes,
         const std::optional<OwnedTransferCommandBatchBudget>& owned = {},
-        const OwnedTransferCommandBatchCapabilities& ownedCapabilities = {}) noexcept
+        const OwnedTransferCommandBatchCapabilities& ownedCapabilities = {},
+        bool paired = false) noexcept
     {
+        const auto barriers = paired ? 2u : 1u;
+        const auto overhead = 2u + barriers;
+        if (copies > UINT32_MAX - overhead)
+            return "RHI-BUFFER-UPLOAD-COMMAND-CAPACITY";
         if (owned) {
             if (prototype)
                 return "RHI-OWNED-TRANSFER-PROFILE";
@@ -27,9 +32,8 @@ public:
                 OwnedTransferCommandBatchContract::lowering(backend, *owned, ownedCapabilities);
             if (!decision.executable)
                 return decision.diagnostic;
-            if (copies > UINT32_MAX - 3u || owned->maxCommands < copies + 3u
-                || owned->maxCpuBytes != recordingBytes
-                || owned->maxResourceReferences < std::uint64_t(copies) * 2u + 1u)
+            if (owned->maxCommands < copies + overhead || owned->maxCpuBytes != recordingBytes
+                || owned->maxResourceReferences < std::uint64_t(copies) * 2u + barriers)
                 return "RHI-BUFFER-UPLOAD-OWNED-BUDGET";
             return nullptr;
         }
@@ -42,8 +46,7 @@ public:
             PrototypeCommandBatchContract::lowering(backend, *prototype, capabilities);
         if (!decision.executable)
             return decision.diagnostic;
-        if (copies > UINT32_MAX - 3u || prototype->maxCommands < copies + 3u
-            || prototype->maxCpuBytes != recordingBytes)
+        if (prototype->maxCommands < copies + overhead || prototype->maxCpuBytes != recordingBytes)
             return "RHI-BUFFER-UPLOAD-PROTOTYPE-BUDGET";
         return nullptr;
     }
@@ -51,15 +54,16 @@ public:
     static void configure(CommandEncoderDesc& desc,
         const std::optional<PrototypeCommandBatchBudget>& prototype,
         std::uint32_t copies,
-        const std::optional<OwnedTransferCommandBatchBudget>& owned = {})
+        const std::optional<OwnedTransferCommandBatchBudget>& owned = {},
+        bool paired = false)
     {
         if (owned)
             desc.ownedTransferBatch = owned;
         else if (prototype)
             desc.prototypeBatch = prototype;
         else {
-            desc.maxResourceOwners = 2u;
-            desc.maxRecordedCommandCount = copies + 3u;
+            desc.maxResourceOwners = paired ? 4u : 2u;
+            desc.maxRecordedCommandCount = copies + (paired ? 4u : 3u);
         }
     }
 };

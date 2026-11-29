@@ -1497,6 +1497,13 @@ Result<core::UniquePtr<RenderBundleEncoder>> GpuDevice::createRenderBundleEncode
 {
     auto result = createOrdinaryObject<RenderBundleEncoder>(
         [&] {
+            if (desc.maxPushConstantUpdates > desc.maxCommandCount)
+                return Result<core::UniquePtr<RenderBundleEncoder>>::failure(
+                    "RHI-RENDER-BUNDLE-PUSH-CONSTANT-BUDGET");
+            if (desc.maxPushConstantUpdates
+                && !capabilities().ownedGraphicsCommandBatch.renderBundles)
+                return Result<core::UniquePtr<RenderBundleEncoder>>::failure(
+                    "RHI-RENDER-BUNDLE-PUSH-CONSTANTS-UNAVAILABLE");
             return executeRenderBundleEncoderCreation(desc);
         },
         DiagnosticOperation::Recording);

@@ -19,10 +19,20 @@ WorkService::WorkService(WorkServiceDesc desc)
 
     if (!desc_.inlineExecution) {
         workers_.reserve(desc_.workerCount);
-        for (std::size_t index = 0; index < desc_.workerCount; ++index) {
-            workers_.emplace_back([this] {
-                workerLoop();
-            });
+        try {
+            for (std::size_t index = 0; index < desc_.workerCount; ++index) {
+                workers_.emplace_back([this] {
+                    workerLoop();
+                    if (desc_.shutdownYield)
+                        exitedWorkers_.fetch_add(1u, std::memory_order_acq_rel);
+                });
+                // Detach while the thread is still waiting for its first job.
+                if (desc_.shutdownYield)
+                    workers_.back().detach();
+            }
+        } catch (...) {
+            shutdown();
+            throw;
         }
     }
 }
@@ -171,6 +181,10 @@ void WorkService::shutdown(WorkShutdownPolicy policy)
         if (worker.joinable()) {
             worker.join();
         }
+    }
+    if (desc_.shutdownYield) {
+        while (exitedWorkers_.load(std::memory_order_acquire) < workers_.size())
+            desc_.shutdownYield();
     }
     workers_.clear();
 }

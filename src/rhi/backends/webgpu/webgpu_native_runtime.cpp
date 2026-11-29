@@ -2084,6 +2084,7 @@ rhi::OwnedGraphicsCommandBatchCapabilities webGpuNativeOwnedGraphicsBatchCapabil
         caps.nonblockingFinishSubmit = true;
         caps.nativeCompletion = true;
         caps.acquiredImageLeaseValidation = true;
+        caps.renderBundles = true;
     }
     return caps;
 }

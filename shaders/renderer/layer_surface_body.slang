@@ -1,33 +1,45 @@
 // Shared surface math. Callers explicitly author the texture and vertex ABI.
 VertexOutput surfaceVertex(VertexInput input)
 {
+#ifdef ARP_INSTANCED_SKINNING
+    uint paletteRow = uint(input.paletteRow);
+    float4 worldTranslationAndScale = gPaletteRows[paletteRow + kMaxSurfaceJoints * 4u];
+    float4 worldRotation = gPaletteRows[paletteRow + kMaxSurfaceJoints * 4u + 1u];
+    uint2 paletteInfo = asuint(gPaletteRows[paletteRow + kMaxSurfaceJoints * 4u + 2u].xy);
+#define ARP_SURFACE_MATRIX(index) paletteMatrix(paletteRow, index)
+#else
+    float4 worldTranslationAndScale = gSkinning.worldTranslationAndScale;
+    float4 worldRotation = gSkinning.worldRotation;
+    uint2 paletteInfo = uint2(gSkinning.jointCount, gSkinning.pad0);
+#define ARP_SURFACE_MATRIX(index) gSkinning.skinMatrices[index]
+#endif
     ArpSkinningBlend blend = arpEmptySkinningBlend();
     [unroll]
     for (uint lane = 0; lane < 4; ++lane)
     {
         uint joint = uint(max(input.joints[lane], 0.0));
         float weight = input.weights[lane];
-        if (weight > 0.0 && joint < gSkinning.jointCount && joint < kMaxSurfaceJoints)
+        if (weight > 0.0 && joint < paletteInfo.x && joint < kMaxSurfaceJoints)
         {
-            float4x4 matrix = gSkinning.skinMatrices[joint];
+            float4x4 matrix = ARP_SURFACE_MATRIX(joint);
             float3 previousNormal = blend.normal;
             arpAccumulateSkinning(blend, matrix, matrix, false, weight,
                 input.position, input.normal, float3(1.0, 0.0, 0.0));
             // Optional CPU-validated inverse-transpose matrices for full
             // affine instances. Default zero preserves existing palettes.
-            uint normalIndex = gSkinning.pad0 + joint;
-            if (gSkinning.pad0 != 0 && normalIndex < kMaxSurfaceJoints)
+            uint normalIndex = paletteInfo.y + joint;
+            if (paletteInfo.y != 0 && normalIndex < kMaxSurfaceJoints)
             {
                 blend.normal = previousNormal
-                    + mul((float3x3)gSkinning.skinMatrices[normalIndex], input.normal) * weight;
+                    + mul((float3x3)ARP_SURFACE_MATRIX(normalIndex), input.normal) * weight;
             }
         }
     }
     VertexOutput output;
     float3 worldPosition = arpSkinningWorldPosition(blend.currentPosition, blend.weightSum,
-        gSkinning.worldTranslationAndScale, gSkinning.worldRotation);
+        worldTranslationAndScale, worldRotation);
     output.position = mul(gSurface.viewProjection, float4(worldPosition, 1.0));
-    output.normal = arpRotateSkinningDirection(blend.normal, gSkinning.worldRotation);
+    output.normal = arpRotateSkinningDirection(blend.normal, worldRotation);
     output.uv = input.uv;
     assignSurfaceLayer(output, input);
     uint materialFlags = uint(gSurface.surfaceParameters.y);
@@ -45,13 +57,21 @@ VertexOutput surfaceVertex(VertexInput input)
     }
     uint uvMatrix = materialFlags >> 8u;
     if ((materialFlags & 4u) != 0u && uvMatrix < kMaxSurfaceJoints)
-        output.uv = mul(gSkinning.skinMatrices[uvMatrix], float4(output.uv, 0.0, 1.0)).xy;
+        output.uv = mul(ARP_SURFACE_MATRIX(uvMatrix), float4(output.uv, 0.0, 1.0)).xy;
+#undef ARP_SURFACE_MATRIX
+#ifdef ARP_INSTANCED_SKINNING
+    output.tint = input.tint;
+#endif
     return output;
 }
 
 float4 surfaceFragment(VertexOutput input)
 {
+#ifdef ARP_INSTANCED_SKINNING
+    float4 color = sampleSurfaceLayer(input) * input.tint;
+#else
     float4 color = sampleSurfaceLayer(input) * gSurface.tintAndAlpha;
+#endif
     if (color.a < gSurface.surfaceParameters.x)
         discard;
     float lengthSquared = dot(input.normal, input.normal);

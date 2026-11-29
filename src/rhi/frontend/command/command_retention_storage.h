@@ -140,6 +140,16 @@ public:
         return nullptr;
     }
 
+    const char* retainIndexContentsFrom(const CommandRetentionStorage& section) noexcept
+    {
+        if (section.state_ != State::Sealed)
+            return "RHI-GRAPHICS-SECTION-NOT-SEALED";
+        for (const auto& content : section.indexContents_.values())
+            if (const auto* id = retainIndexContent(content))
+                return id;
+        return nullptr;
+    }
+
     // Only the native submit adapter calls this boundary. A read pin is a
     // host-mutation blocker, never command or completion authority. Roll back
     // partial acquisition before an uninvoked failure can return to its caller.

@@ -190,6 +190,16 @@ public:
     bool recordRenderPassBegin(const rhi::RenderPassDesc& desc,
         const std::pmr::vector<std::shared_ptr<VulkanRhiNativeResourcePayload>>& colorTargets,
         const VulkanRhiNativeResourcePayload* depthTarget,
+        std::pmr::string& diagnostics,
+        bool secondaryContents = false);
+    static constexpr std::size_t maxGraphicsSections = 4u;
+    std::shared_ptr<VulkanRhiNativeCommandPayload> createGraphicsSection(std::uint32_t maxOwners,
+        std::uint32_t maxIndexObservations,
+        const core::MutationJournal* passJournal,
+        std::pmr::string& diagnostics);
+    bool sealGraphicsSection(std::pmr::string& diagnostics);
+    bool executeGraphicsSections(const std::shared_ptr<VulkanRhiNativeCommandPayload>* sections,
+        std::size_t count,
         std::pmr::string& diagnostics);
     /// Advance to the next subpass within the active render pass. Calls
     /// vkCmdNextSubpass. No-op if the render pass has only one subpass.

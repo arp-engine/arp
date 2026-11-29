@@ -113,17 +113,31 @@ set_tests_properties(arp_editor_browser_workspace_tests arp_editor_browser_works
     PROPERTIES TIMEOUT 60 LABELS "editor;io;archive")
 
 add_library(arp_editor_script_authoring STATIC
+    workspace/editor_script_hybrid_baselines.cpp
     workspace/editor_script_modules.cpp workspace/editor_script_component_catalog.cpp
     workspace/editor_scene_script_bindings.cpp workspace/editor_script_component_archive.cpp
     workspace/editor_script_component_form.cpp)
 target_include_directories(arp_editor_script_authoring PUBLIC "${ARP_EDITOR_ENGINE_ROOT}" "${ARP_EDITOR_ENGINE_ROOT}/src")
 target_link_libraries(arp_editor_script_authoring PUBLIC arp_editor_project arp_script_components
-    arp_scene_script_reflection arp_scene2d_script_reflection)
+    arp_scene_script_reflection arp_scene2d_script_reflection arp_script_dynamic_package)
 
 add_executable(arp_editor_script_modules_tests tests/script_modules_tests.cpp)
 target_compile_definitions(arp_editor_script_modules_tests PRIVATE ARP_SOURCE_DIR="${ARP_EDITOR_ENGINE_ROOT}")
 target_compile_options(arp_editor_script_modules_tests PRIVATE -UNDEBUG)
 target_link_libraries(arp_editor_script_modules_tests PRIVATE arp_editor_script_authoring arp_scene_script_reflection)
+if(MINGW)
+    arp_enable_script_hybrid_host(arp_editor_script_modules_tests)
+    target_compile_definitions(arp_editor_script_modules_tests PRIVATE
+        ARP_EDITOR_HYBRID_TEST_HOST="$<TARGET_FILE:arp_editor_script_modules_tests>"
+        ARP_EDITOR_HYBRID_TEST_CACHE="${CMAKE_BINARY_DIR}/eh"
+        ARP_EDITOR_HYBRID_TEST_AOTC="$<TARGET_FILE:arp_script_aotc>"
+        ARP_EDITOR_HYBRID_TEST_CXX="${CMAKE_CXX_COMPILER}"
+        ARP_EDITOR_HYBRID_TEST_NM="${CMAKE_NM}"
+        ARP_EDITOR_HYBRID_TEST_OBJDUMP="${CMAKE_OBJDUMP}")
+    add_dependencies(arp_editor_script_modules_tests arp_script_aotc)
+    add_test(NAME arp_editor_hybrid_baseline_smoke COMMAND arp_editor_script_modules_tests --hybrid)
+    set_tests_properties(arp_editor_hybrid_baseline_smoke PROPERTIES TIMEOUT 240)
+endif()
 add_test(NAME arp_editor_script_modules_tests COMMAND arp_editor_script_modules_tests)
 add_test(NAME arp_editor_script_modules_smoke COMMAND arp_editor_script_modules_tests --smoke)
 add_test(NAME arp_editor_script_catalog_tests COMMAND arp_editor_script_modules_tests --catalog)
@@ -1286,6 +1300,19 @@ if(NOT EMSCRIPTEN)
 endif()
 add_executable(arp_editor_source_scene_save_tests tests/source_scene_save_tests.cpp
     tests/source_script_reload_tests.cpp)
+if(MINGW)
+    arp_enable_script_hybrid_host(arp_editor_source_scene_save_tests)
+    target_compile_definitions(arp_editor_source_scene_save_tests PRIVATE
+        ARP_EDITOR_HYBRID_TEST_HOST="$<TARGET_FILE:arp_editor_source_scene_save_tests>"
+        ARP_EDITOR_HYBRID_TEST_CACHE="${CMAKE_BINARY_DIR}/ehr"
+        ARP_EDITOR_HYBRID_TEST_AOTC="$<TARGET_FILE:arp_script_aotc>"
+        ARP_EDITOR_HYBRID_TEST_CXX="${CMAKE_CXX_COMPILER}"
+        ARP_EDITOR_HYBRID_TEST_NM="${CMAKE_NM}"
+        ARP_EDITOR_HYBRID_TEST_OBJDUMP="${CMAKE_OBJDUMP}")
+    add_dependencies(arp_editor_source_scene_save_tests arp_script_aotc)
+    add_test(NAME arp_editor_hybrid_reload_smoke COMMAND arp_editor_source_scene_save_tests --hybrid-reload)
+    set_tests_properties(arp_editor_hybrid_reload_smoke PROPERTIES TIMEOUT 600 RUN_SERIAL TRUE)
+endif()
 target_compile_options(arp_editor_source_scene_save_tests PRIVATE -UNDEBUG)
 if(MINGW)
     target_compile_options(arp_editor_source_scene_save_tests PRIVATE -Wa,-mbig-obj)
@@ -1605,6 +1632,9 @@ else()
         "$<LINK_GROUP:RESCAN,arp_editor_project,arp_editor_shell,arp_editor_script_authoring,arp_script_components,arp_scene_script_reflection,arp_scene2d_script_reflection,arp_ui_runtime,arp_resource,arp_script_host_plugin_runtime,arp_3d,arp_2d_resources,arp_scene3d_assets,arp_scene_assets,arp_2d,arp_ui_render_resources,arp_sprite_resources>")
 endif()
 target_compile_options(arp_editor_command_tests PRIVATE -UNDEBUG)
+if(MINGW)
+    target_compile_options(arp_editor_command_tests PRIVATE -Wa,-mbig-obj)
+endif()
 add_test(NAME arp_editor_command_tests COMMAND arp_editor_command_tests)
 add_executable(arp_editor_command_receipt_tests tests/command_receipt_tests.cpp command/editor_command.cpp)
 target_include_directories(arp_editor_command_receipt_tests PRIVATE "${ARP_EDITOR_ENGINE_ROOT}")
@@ -1842,6 +1872,29 @@ if(NOT EMSCRIPTEN)
 endif()
 target_include_directories(arp_editor PRIVATE "${ARP_EDITOR_ENGINE_ROOT}" "${ARP_EDITOR_ENGINE_ROOT}/src")
 target_sources(arp_editor PRIVATE app/editor_workspace_connection_profile.cpp)
+if(MINGW)
+    # Generated Native packages import the same Value/allocator implementation
+    # used by the static desktop host. No second runtime DLL is loaded.
+    arp_enable_script_hybrid_host(arp_editor)
+    # The dynamic loader consumes the import library beside the executable.
+    set_target_properties(arp_editor PROPERTIES
+        ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/..")
+    foreach(phase before after)
+        add_test(NAME arp_editor_hybrid_${phase}_hidden_smoke
+            COMMAND arp_editor --smoke --inspector-safety-smoke script_hybrid_${phase})
+        set_tests_properties(arp_editor_hybrid_${phase}_hidden_smoke
+            PROPERTIES TIMEOUT 600 RUN_SERIAL TRUE)
+    endforeach()
+    target_compile_definitions(arp_editor PRIVATE
+        ARP_EDITOR_HYBRID_HOST="$<TARGET_FILE:arp_editor>"
+        ARP_EDITOR_HYBRID_CACHE="${CMAKE_BINARY_DIR}/editor-hybrid-cache"
+        ARP_EDITOR_HYBRID_AOTC="$<TARGET_FILE:arp_script_aotc>"
+        ARP_EDITOR_HYBRID_CXX="${CMAKE_CXX_COMPILER}"
+        ARP_EDITOR_HYBRID_NM="${CMAKE_NM}"
+        ARP_EDITOR_HYBRID_OBJDUMP="${CMAKE_OBJDUMP}"
+        ARP_EDITOR_HYBRID_INCLUDE="${ARP_EDITOR_ENGINE_ROOT}/src")
+    add_dependencies(arp_editor arp_script_aotc)
+endif()
 if(ARP_EDITOR_WEBGL_PRODUCT)
     include(web/EditorWebGl.cmake)
 elseif(EMSCRIPTEN)

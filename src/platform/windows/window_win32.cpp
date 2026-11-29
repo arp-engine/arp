@@ -14,6 +14,7 @@
 //   PlatformWindow is a movable {state pointer, window id} handle.
 
 #include "core/memory/cpu_allocator.h"
+#include "platform/common/window_event_drain.h"
 #include "platform/window.h"
 #include "platform/window_input_mapping.h"
 #include "platform/windows/windows_application_icon.h"
@@ -29,6 +30,7 @@
 #define VK_USE_PLATFORM_WIN32_KHR
 #include "rhi/backends/vulkan/vulkan_runtime.h"
 
+#include <algorithm>
 #include <iterator>
 #include <string>
 #include <utility>
@@ -567,21 +569,6 @@ LRESULT CALLBACK windowProcedure(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
     return DefWindowProcW(hwnd, message, wParam, lParam);
 }
 
-std::size_t drainQueued(WindowSystemState& state, WindowEventBatch& outBatch)
-{
-    const std::size_t count = state.queued.windowEvents.size() + state.queued.inputEvents.size();
-    if (count == 0)
-        return 0;
-    outBatch.windowEvents.insert(outBatch.windowEvents.end(),
-        std::make_move_iterator(state.queued.windowEvents.begin()),
-        std::make_move_iterator(state.queued.windowEvents.end()));
-    outBatch.inputEvents.insert(outBatch.inputEvents.end(),
-        std::make_move_iterator(state.queued.inputEvents.begin()),
-        std::make_move_iterator(state.queued.inputEvents.end()));
-    state.queued.clear();
-    return count;
-}
-
 bool registerWindowClass(WindowSystemState& state)
 {
     if (state.windowClassRegistered)
@@ -1027,17 +1014,69 @@ bool WindowSystem::primaryDisplayBounds(int& outX, int& outY, int& outWidth, int
     return true;
 }
 
-std::size_t WindowSystem::pumpEvents(WindowEventBatch& outBatch)
+std::size_t WindowSystem::pumpEvents(WindowEventBatch& outBatch, WindowPumpTelemetry* telemetry)
 {
+    if (telemetry)
+        *telemetry = {};
     if (!initialized_ || !state_)
         return 0;
     auto& state = *state_;
+    // A zero-time wait also signals sent messages and system events. Previously
+    // seen input must wake us as well. On failure use the normal message pump.
+    const bool hasInput =
+        MsgWaitForMultipleObjectsEx(0, nullptr, 0, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+        != WAIT_TIMEOUT;
+    if (telemetry) {
+        LARGE_INTEGER frequency{};
+        QueryPerformanceFrequency(&frequency);
+        telemetry->supported = true;
+        telemetry->tickFrequency = frequency.QuadPart;
+        const auto now = [] {
+            LARGE_INTEGER counter{};
+            QueryPerformanceCounter(&counter);
+            return static_cast<std::uint64_t>(counter.QuadPart);
+        };
+        MSG message{};
+        while (hasInput) {
+            const auto started = now();
+            const auto available = PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE);
+            const auto peeked = now();
+            const auto peekTicks = peeked - started;
+            ++telemetry->peekCalls;
+            telemetry->peekTicks += peekTicks;
+            telemetry->maxPeekTicks = std::max(telemetry->maxPeekTicks, peekTicks);
+            // Include the final empty PeekMessage: it can dispatch sent messages
+            // and execute OS work even when no queued message is returned.
+            if (!available)
+                break;
+            ++telemetry->messages;
+            TranslateMessage(&message);
+            const auto translated = now();
+            const auto translateTicks = translated - peeked;
+            telemetry->translateTicks += translateTicks;
+            if (translateTicks > telemetry->maxTranslateTicks) {
+                telemetry->maxTranslateTicks = translateTicks;
+                telemetry->slowestTranslateMessage = message.message;
+            }
+            DispatchMessageW(&message);
+            const auto dispatchTicks = now() - translated;
+            telemetry->dispatchTicks += dispatchTicks;
+            if (dispatchTicks > telemetry->maxDispatchTicks) {
+                telemetry->maxDispatchTicks = dispatchTicks;
+                telemetry->slowestDispatchMessage = message.message;
+            }
+        }
+        const auto started = now();
+        const auto count = drainWindowEvents(state.queued, outBatch);
+        telemetry->drainTicks = now() - started;
+        return count;
+    }
     MSG message;
-    while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+    while (hasInput && PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
         TranslateMessage(&message);
         DispatchMessageW(&message);
     }
-    return drainQueued(state, outBatch);
+    return drainWindowEvents(state.queued, outBatch);
 }
 
 PlatformResult WindowSystem::waitForEvents(std::uint32_t timeoutMs, WindowEventBatch& outBatch)
@@ -1045,6 +1084,8 @@ PlatformResult WindowSystem::waitForEvents(std::uint32_t timeoutMs, WindowEventB
     if (!initialized_ || !state_) {
         return PlatformResult{false, pmrText("WindowSystem not initialized")};
     }
+    if (drainWindowEvents(state_->queued, outBatch) != 0)
+        return PlatformResult{true, {}};
     const DWORD wait =
         MsgWaitForMultipleObjectsEx(0, nullptr, timeoutMs, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
     if (wait == WAIT_FAILED) {
@@ -1053,7 +1094,8 @@ PlatformResult WindowSystem::waitForEvents(std::uint32_t timeoutMs, WindowEventB
                 + std::to_string(GetLastError()) + ")")
                     .c_str())};
     }
-    drainQueued(*state_, outBatch);
+    if (wait != WAIT_TIMEOUT)
+        pumpEvents(outBatch);
     return PlatformResult{true, {}};
 }
 

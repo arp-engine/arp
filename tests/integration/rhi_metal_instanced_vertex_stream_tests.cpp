@@ -3,6 +3,7 @@
 #include "rhi/backends/metal/metal_backend_objects.h"
 #include "rhi/backends/metal/metal_device.h"
 #include "rhi/backends/metal/metal_native_resources.h"
+#include "rhi/frontend/command/render_pass_sections.h"
 #include "tests/fixtures/resource_identity_contract.h"
 
 #include <array>
@@ -10,6 +11,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <thread>
 #include <utility>
 
 namespace {
@@ -52,7 +54,8 @@ int main()
         {{0.0f, 0.0f}, {0.0f, 1.0f, 0.0f, 1.0f}},
     }};
     constexpr std::uint64_t targetBytes = width * height * 8u;
-    constexpr std::uint64_t readbackBytes = 2u * pitch * height;
+    constexpr std::uint32_t frameCount = 4u;
+    constexpr std::uint64_t readbackBytes = frameCount * pitch * height;
 
     MetalRhiDeviceDesc deviceDesc;
     deviceDesc.capabilityContract = semantics::nativeBackendCapabilityContract(Backend::Metal);
@@ -172,17 +175,20 @@ int main()
     // Target, pipeline, vertex/instance/index buffers and readback.
     encoderDesc.maxResourceOwners = 6u;
     encoderDesc.maxVertexBufferSlots = 2u;
+    encoderDesc.maxDescriptorStorageBytes = 0u;
     encoderDesc.maxIndexContentObservations = 1u;
     encoderDesc.maxIndexContentMetadataBytes =
         rhi::CommandEncoderDesc::indexContentMetadataBytesRequired(
             encoderDesc.maxIndexContentObservations);
     auto encoder = device->createCommandEncoder(encoderDesc).takeValue();
     assert(encoder);
-    for (std::uint32_t firstInstance = 0u; firstInstance < 2u; ++firstInstance) {
+    for (std::uint32_t frame = 0u; frame < frameCount; ++frame) {
+        const bool parallel = frame >= 2u;
+        const auto firstInstance = frame % 2u;
         encoder
             ->transition(*target,
                 range,
-                firstInstance == 0u ? ResourceState::Undefined : ResourceState::CopySrc,
+                frame == 0u ? ResourceState::Undefined : ResourceState::CopySrc,
                 ResourceState::ColorAttachment)
             .status()
             .requireSuccess();
@@ -194,35 +200,73 @@ int main()
         color.storeOp = StoreOp::Store;
         color.clearColor = {0.0f, 0.0f, 0.0f, 0.0f};
         passDesc.colorAttachments.push_back(color);
-        auto pass = encoder->beginRenderPass(passDesc);
+        auto* sectionEncoding = static_cast<RenderPassSectionEncoding*>(
+            encoder->queryInterface(RenderPassSectionEncoding::extension));
+        assert(!parallel || sectionEncoding);
+        auto pass = parallel ? sectionEncoding->beginRenderPassSections(passDesc, {2u, 4u, 1u, 5u})
+                             : encoder->beginRenderPass(passDesc);
         assert(pass);
-        pass.value()->setPipeline(*pipeline).status().requireSuccess();
-        const auto beforeVertexCapacity = encoder->recordedCommandCount();
-        assert(pass.value()->bindVertexBuffer(2u, *vertexBuffer).status().diagnosticIdView()
-            == "RHI-VERTEX-INPUT-SLOT-CAPACITY");
-        assert(encoder->recordedCommandCount() == beforeVertexCapacity);
-        const arp::tests::BufferIdentityImpostor vertexImpostor(*vertexBuffer);
-        const arp::tests::BufferIdentityImpostor indexImpostor(*indexBuffer);
-        assert(pass.value()->bindVertexBuffer(0u, vertexImpostor).status().diagnosticIdView()
-            == "RHI-METAL-VERTEX-BUFFER-IDENTITY");
-        assert(pass.value()
-                   ->bindIndexBuffer(indexImpostor, IndexFormat::Uint32)
-                   .status()
-                   .diagnosticIdView()
-            == "RHI-METAL-INDEX-BUFFER-IDENTITY");
-        assert(encoder->recordedCommandCount() == beforeVertexCapacity);
-        pass.value()->bindVertexBuffer(0u, *vertexBuffer).status().requireSuccess();
-        pass.value()->bindVertexBuffer(1u, *instanceBuffer).status().requireSuccess();
-        pass.value()->bindIndexBuffer(*indexBuffer, IndexFormat::Uint32).status().requireSuccess();
-        const auto beforeInvalidDraw = encoder->recordedCommandCount();
-        assert(pass.value()->draw(4u, 1u, 0u, 0u).status().diagnosticIdView()
-            == "RHI-VERTEX-INPUT-FETCH-RANGE");
-        assert(pass.value()->draw(3u, 1u, 1u, 0u).status().diagnosticIdView()
-            == "RHI-VERTEX-INPUT-FETCH-RANGE");
-        assert(pass.value()->drawIndexed(3u, 2u, 0u, 0, 1u).status().diagnosticIdView()
-            == "RHI-VERTEX-INPUT-FETCH-RANGE");
-        assert(encoder->recordedCommandCount() == beforeInvalidDraw);
-        pass.value()->drawIndexed(3u, 1u, 0u, 0, firstInstance).status().requireSuccess();
+        if (parallel) {
+            auto* sections = static_cast<RenderPassSections*>(
+                pass.value()->queryInterface(RenderPassSections::extension));
+            assert(sections);
+            assert(!sections->executeSections());
+
+            struct Draw {
+                const RenderPipeline& pipeline;
+                const GpuBuffer& vertex;
+                const GpuBuffer& instance;
+                const GpuBuffer& indices;
+                std::uint32_t firstInstance;
+            } front{*pipeline, *vertexBuffer, *instanceBuffer, *indexBuffer, firstInstance ^ 1u},
+                back{*pipeline, *vertexBuffer, *instanceBuffer, *indexBuffer, firstInstance};
+
+            const auto record = [](RenderPassEncoder& child, void* data) {
+                const auto& draw = *static_cast<const Draw*>(data);
+                child.setPipeline(draw.pipeline).status().requireSuccess();
+                child.bindVertexBuffer(0u, draw.vertex).status().requireSuccess();
+                child.bindVertexBuffer(1u, draw.instance).status().requireSuccess();
+                child.bindIndexBuffer(draw.indices, IndexFormat::Uint32).status().requireSuccess();
+                child.drawIndexed(3u, 1u, 0u, 0, draw.firstInstance).status().requireSuccess();
+            };
+            std::thread worker([&] {
+                sections->recordSection(1u, record, &back).requireSuccess();
+            });
+            worker.join();
+            sections->recordSection(0u, record, &front).requireSuccess();
+            sections->executeSections().requireSuccess();
+        } else {
+            pass.value()->setPipeline(*pipeline).status().requireSuccess();
+            const auto beforeVertexCapacity = encoder->recordedCommandCount();
+            assert(pass.value()->bindVertexBuffer(2u, *vertexBuffer).status().diagnosticIdView()
+                == "RHI-VERTEX-INPUT-SLOT-CAPACITY");
+            assert(encoder->recordedCommandCount() == beforeVertexCapacity);
+            const arp::tests::BufferIdentityImpostor vertexImpostor(*vertexBuffer);
+            const arp::tests::BufferIdentityImpostor indexImpostor(*indexBuffer);
+            assert(pass.value()->bindVertexBuffer(0u, vertexImpostor).status().diagnosticIdView()
+                == "RHI-METAL-VERTEX-BUFFER-IDENTITY");
+            assert(pass.value()
+                       ->bindIndexBuffer(indexImpostor, IndexFormat::Uint32)
+                       .status()
+                       .diagnosticIdView()
+                == "RHI-METAL-INDEX-BUFFER-IDENTITY");
+            assert(encoder->recordedCommandCount() == beforeVertexCapacity);
+            pass.value()->bindVertexBuffer(0u, *vertexBuffer).status().requireSuccess();
+            pass.value()->bindVertexBuffer(1u, *instanceBuffer).status().requireSuccess();
+            pass.value()
+                ->bindIndexBuffer(*indexBuffer, IndexFormat::Uint32)
+                .status()
+                .requireSuccess();
+            const auto beforeInvalidDraw = encoder->recordedCommandCount();
+            assert(pass.value()->draw(4u, 1u, 0u, 0u).status().diagnosticIdView()
+                == "RHI-VERTEX-INPUT-FETCH-RANGE");
+            assert(pass.value()->draw(3u, 1u, 1u, 0u).status().diagnosticIdView()
+                == "RHI-VERTEX-INPUT-FETCH-RANGE");
+            assert(pass.value()->drawIndexed(3u, 2u, 0u, 0, 1u).status().diagnosticIdView()
+                == "RHI-VERTEX-INPUT-FETCH-RANGE");
+            assert(encoder->recordedCommandCount() == beforeInvalidDraw);
+            pass.value()->drawIndexed(3u, 1u, 0u, 0, firstInstance).status().requireSuccess();
+        }
         pass.value()->end().status().requireSuccess();
         encoder->transition(*target, range, ResourceState::ColorAttachment, ResourceState::CopySrc)
             .status()
@@ -233,7 +277,7 @@ int main()
             ->copyTextureToBuffer({target->id(),
                 readback->id(),
                 range,
-                firstInstance * pitch * height,
+                frame * pitch * height,
                 pitch,
                 height,
                 target->desc().extent})
@@ -244,6 +288,8 @@ int main()
 
     auto commands = encoder->finish();
     assert(commands);
+    assert(inspectMetalRhiNativeCommandStats(*commands.value()).nativeParallelRenderSectionCount
+        == 4u);
     device->queue().submit(*commands.value()).status().requireSuccess();
     device->waitIdle();
 
@@ -259,7 +305,7 @@ int main()
         {{1.0f, 0.0f, 0.0f, 1.0f}},
         {{0.0f, 1.0f, 0.0f, 1.0f}},
     }};
-    for (std::uint32_t draw = 0u; draw < 2u; ++draw) {
+    for (std::uint32_t draw = 0u; draw < frameCount; ++draw) {
         for (std::uint32_t y = 0u; y < height; ++y) {
             for (std::uint32_t x = 0u; x < width; ++x) {
                 const auto pixelOffset = draw * pitch * height + y * pitch + x * 8u;
@@ -269,7 +315,7 @@ int main()
                         &bits, bytes.data() + pixelOffset + channel * sizeof(bits), sizeof(bits));
                     const float actual = core::halfToFloat(bits);
                     assert(std::isfinite(actual));
-                    assert(std::abs(actual - expected[draw][channel]) <= 0.001f);
+                    assert(std::abs(actual - expected[draw % 2u][channel]) <= 0.001f);
                 }
             }
         }

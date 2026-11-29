@@ -50,6 +50,9 @@ struct AsyncRuntimeDesc {
     // Set enableThreadPoolFileBackend=false when injecting. The runtime owns
     // shutdown of this producer; other shared owners only extend its lifetime.
     core::SharedPtr<io::ManagedFileBackend> fileBackend;
+    // Opt in only for browser callers with a reserved pthread pool and
+    // worker-safe tasks. The default preserves cooperative browser clients.
+    bool enableBrowserWorkerThreads = false;
 };
 
 struct AsyncRuntimeTelemetry {

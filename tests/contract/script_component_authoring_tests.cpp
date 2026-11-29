@@ -310,6 +310,12 @@ void roundtrip(Fixture& f)
 
 void lifetime(Fixture& f)
 {
+    // First inspection registers the field-state reflection types, invalidating
+    // the class lookup cache. Warm the resulting cache before recording bytes.
+    {
+        const auto warm = f.inspect(f.document);
+        check(warm.success, warm.diagnostics);
+    }
     core::CpuMemoryStats baseline;
     for (unsigned cycle = 0; cycle <= 20; ++cycle) {
         const auto checked = f.inspect(f.document);
@@ -317,6 +323,17 @@ void lifetime(Fixture& f)
         const auto now = core::defaultCpuAllocator().stats();
         if (!cycle)
             baseline = now;
+        if (now.liveBytes != baseline.liveBytes
+            || now.allocationCount - now.deallocationCount
+                != baseline.allocationCount - baseline.deallocationCount)
+            std::fprintf(stderr,
+                "inspection cycle=%u liveBytes=%llu baselineBytes=%llu liveCount=%llu baselineCount=%llu\n",
+                cycle,
+                static_cast<unsigned long long>(now.liveBytes),
+                static_cast<unsigned long long>(baseline.liveBytes),
+                static_cast<unsigned long long>(now.allocationCount - now.deallocationCount),
+                static_cast<unsigned long long>(
+                    baseline.allocationCount - baseline.deallocationCount));
         check(now.liveBytes == baseline.liveBytes
             && now.allocationCount - now.deallocationCount
                 == baseline.allocationCount - baseline.deallocationCount);
@@ -420,6 +437,17 @@ void moduleLifetime()
         const auto now = core::defaultCpuAllocator().stats();
         if (!cycle)
             baseline = now;
+        if (now.liveBytes != baseline.liveBytes
+            || now.allocationCount - now.deallocationCount
+                != baseline.allocationCount - baseline.deallocationCount)
+            std::fprintf(stderr,
+                "module cycle=%u liveBytes=%llu baselineBytes=%llu liveCount=%llu baselineCount=%llu\n",
+                cycle,
+                static_cast<unsigned long long>(now.liveBytes),
+                static_cast<unsigned long long>(baseline.liveBytes),
+                static_cast<unsigned long long>(now.allocationCount - now.deallocationCount),
+                static_cast<unsigned long long>(
+                    baseline.allocationCount - baseline.deallocationCount));
         check(now.liveBytes == baseline.liveBytes
             && now.allocationCount - now.deallocationCount
                 == baseline.allocationCount - baseline.deallocationCount);

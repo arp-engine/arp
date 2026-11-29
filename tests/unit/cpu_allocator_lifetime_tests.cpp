@@ -1,4 +1,5 @@
 #include "core/memory/cpu_allocator.h"
+#include "core/memory/shared_fixed_storage.h"
 
 #include <array>
 #include <cassert>
@@ -10,6 +11,39 @@
 #include <thread>
 
 namespace {
+
+void fixedStorageSplitsAndCoalescesOutOfOrder()
+{
+    using arp::core::storage::SharedFixedStorage;
+    constexpr std::size_t capacity = 8192, alignment = 64;
+    const auto storage = SharedFixedStorage::create(capacity);
+    constexpr std::array<std::size_t, 7> sizes{128, 1024, 128, 128, 128, 128, 128};
+    std::array<void*, sizes.size()> blocks{};
+    for (std::size_t i = 0; i < sizes.size(); ++i) {
+        blocks[i] = storage->allocate(sizes[i], alignment);
+        std::memset(blocks[i], static_cast<int>(i), sizes[i]);
+    }
+    // Two recent holes are too small; splitting the older one must leave
+    // both small holes and the suffix reachable by later allocations.
+    for (const auto i : {1u, 3u, 5u})
+        SharedFixedStorage::release(blocks[i]);
+    auto* large = storage->allocate(768, alignment);
+    assert(large == blocks[1]);
+    SharedFixedStorage::release(blocks[4]); // Merge on both sides of a live block.
+    auto* merged = storage->allocate(384, alignment);
+    assert(merged == blocks[3]);
+    for (const auto i : {0u, 2u, 6u}) {
+        const auto* data = static_cast<const unsigned char*>(blocks[i]);
+        for (std::size_t j = 0; j < sizes[i]; ++j)
+            assert(data[j] == i);
+        SharedFixedStorage::release(blocks[i]);
+    }
+    SharedFixedStorage::release(large);
+    SharedFixedStorage::release(merged);
+    assert(storage->stats().usedBytes == 0);
+    SharedFixedStorage::release(storage->allocate(capacity - 256, alignment));
+    assert(storage->stats().usedBytes == 0);
+}
 
 void allocationScopeStateIsThreadIsolated()
 {
@@ -400,6 +434,7 @@ void allocationLedgerPreservesMixedQuotaOwnership()
 
 int main()
 {
+    fixedStorageSplitsAndCoalescesOutOfOrder();
     allocationScopeStateIsThreadIsolated();
     allocationGroupsPreserveMixedPayloadsAndTransferredBackingCharge();
     allocationGroupsPreserveIndependentLifetimes();

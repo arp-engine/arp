@@ -1,4 +1,5 @@
 #pragma once
+
 #include "core/api.h"
 #include "core/memory/atomic_capacity.h"
 #include "core/memory/cpu_allocator.h"
@@ -8,6 +9,7 @@
 #include "rhi/frontend/bindless/bindless_shader_package.h"
 #include "rhi/frontend/bindless/bindless_snapshot.h"
 #include "rhi/frontend/command/ordered_graphics_execution.h"
+#include "rhi/frontend/command/render_pass_sections.h"
 #include "rhi/frontend/model/resource_access_scope.h"
 #include "rhi/gpu_bindless.h"
 #include "rhi/gpu_capabilities.h"
@@ -103,6 +105,7 @@ class SubpassBuilder;
 class CompiledFrameGraph;
 class CompiledSubgraph;
 class FrameGraphCompiler;
+class FrameGraphDependencyWorker;
 class FrameGraphExecutor;
 
 /// Non-owning, per-pass CPU effect at queue acceptance, not GPU completion.
@@ -174,11 +177,15 @@ public:
         bool callbackOwnsTimestamps = false;
     };
 
+    // Controls resourceTrace() and barrierTrace() for ordinary command replay.
+    enum class BarrierTracing { Enabled, Disabled };
+
     /// The caller may provide a device-owned transient pool.  FrameGraph only
     /// borrows that pool for one graph lifetime; this keeps cache ownership
     /// independent from per-frame graph construction.
     explicit FrameGraph(
-        rhi::GpuDevice& device, std::shared_ptr<FrameGraphResourcePool> resourcePool = nullptr);
+        rhi::GpuDevice& device, std::shared_ptr<FrameGraphResourcePool> resourcePool = nullptr,
+        BarrierTracing barrierTracing = BarrierTracing::Enabled);
     ~FrameGraph();
 
     // Explicit cold CPU provenance prototype, not native frame admission.
@@ -294,6 +301,12 @@ public:
     /// Requests timestamp measurements for named graphics passes.
     /// Unsupported backends simply omit the samples; recording remains valid.
     void setGpuTimingPassScopes(std::pmr::vector<GpuTimingPassScope> scopes);
+    struct CpuExecutionTiming {
+        double prepareMs{}, setupMs{}, passesMs{}, finishMs{}, submitMs{};
+    };
+    /// Capture CPU wall times for the ordinary compiled execution path.
+    void enableCpuExecutionTiming() noexcept { cpuExecutionTiming_.emplace(); }
+    const std::optional<CpuExecutionTiming>& cpuExecutionTiming() const noexcept { return cpuExecutionTiming_; }
     void execute();
     /// Execute a graph that has already been compiled by this FrameGraph.
     /// This avoids compiling the same topology twice when callers need the
@@ -359,6 +372,7 @@ public:
 private:
     friend class CompiledFrameGraph;
     friend class FrameGraphResourcePool;
+    std::optional<CpuExecutionTiming> cpuExecutionTiming_;
     struct RetirementSourceState;
     std::shared_ptr<RetirementSourceState> retirementSourceState_;
     void invalidateCompiledRetirementSource() const noexcept;
@@ -376,6 +390,7 @@ private:
     friend class SubgraphBuilder;
     friend class FrameGraphCompiler;
     friend class FrameGraphCompileCache;
+    CompiledFrameGraph compileWithDependencyWorker(FrameGraphDependencyWorker* worker, bool* used);
     friend class FrameGraphExecutor;
 
     friend class OriginalFrameGraphExecution;
@@ -527,6 +542,7 @@ private:
         std::pmr::vector<BufferUse> bufferWrites;
         ExecuteCallback callback;
         RenderPassExecuteCallback renderPassCallback;
+        rhi::RenderPassSectionBudget renderPassSections;
         PassSubmissionObserver* submissionObserver = nullptr;
         PassSubmissionToken submissionToken{};
         /// Non-null when this PassRecord originated from a SubpassGraph native
@@ -585,6 +601,7 @@ private:
     bool lastExecutionSubmitted_ = false;
     bool hasExecutedCompiledGraph_ = false;
     const CompiledFrameGraph* executedCompiledGraph_ = nullptr;
+    const BarrierTracing barrierTracing_;
     bool reuseCompiledTrace_ = false;
     std::size_t resourceTraceCursor_ = 0u;
     std::size_t attachmentTraceCursor_ = 0u;
@@ -860,6 +877,7 @@ public:
     PassBuilder& queue(QueueRole queue);
     PassBuilder& asyncComputeEligible(bool eligible);
     PassBuilder& externalSideEffects(bool enabled = true);
+    PassBuilder& renderPassSections(rhi::RenderPassSectionBudget budget);
     PassBuilder& onSubmitted(PassSubmissionObserver& observer, PassSubmissionToken token = {});
     PassBuilder& addRhiDrawIndexedCommand(const RhiDrawIndexedCommand& command);
     PassBuilder& addRhiDispatchCommand(const RhiDispatchCommand& command);

@@ -88,8 +88,12 @@ EditorCommandOutcome EditorShell::completeSourceScenePersistence(std::uint64_t i
             auto input = EditorSceneScriptPolicy::inputs(projectRoot(), *projectManifest_);
             input.sources = &inputSource;
             if (!EditorSceneScriptCodec::prepare(yaml, sceneDocument_, input, candidate, diagnostic)
-                || !EditorSceneScriptCodec::observeContentHash(*candidate, input, hash, diagnostic))
+                || !EditorSceneScriptCodec::observeContentHash(
+                    *candidate, input, hash, diagnostic)) {
+                if (diagnostic == EditorScriptHybridBaselines::pendingDiagnostic)
+                    return {true, false, EditorDiagnosticCode::None};
                 return fail(diagnostic);
+            }
         } else {
             candidate = core::makeUnique<EditorSceneDocument>(false);
             candidate->copySceneServicesFrom(sceneDocument_);
@@ -323,6 +327,8 @@ EditorCommandOutcome EditorShell::completeSourceSceneSave(std::uint64_t id)
                     token,
                     diagnostic,
                     scriptReloadProof_.get())) {
+                if (diagnostic == EditorScriptHybridBaselines::pendingDiagnostic)
+                    return {true, false, EditorDiagnosticCode::None};
                 save.fail("EDITOR-SCENE-SOURCE-V4-PREFLIGHT-REJECTED");
                 task.diagnostic = diagnostic;
                 return finish(task.diagnostic.c_str());

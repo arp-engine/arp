@@ -116,11 +116,13 @@ rhi::ValidationResult validateVulkanDescriptorBinding(
 rhi::ValidationResult validateVulkanDescriptorConsumption(const rhi::DescriptorSet&,
     const core::MutationJournal*,
     const char*&,
-    rhi::CommandValidationMode);
+    rhi::CommandValidationMode,
+    VulkanRhiResourceRegistry::DrawReadScope* = nullptr);
 rhi::ValidationResult validateVulkanDescriptorConsumption(const rhi::DescriptorTable&,
     const core::MutationJournal*,
     const char*&,
-    rhi::CommandValidationMode);
+    rhi::CommandValidationMode,
+    VulkanRhiResourceRegistry::DrawReadScope* = nullptr);
 
 rhi::PipelineValidationReport validateVulkanRhiRenderPipeline(const rhi::RenderPipelineDesc& desc);
 

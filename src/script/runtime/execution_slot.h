@@ -612,7 +612,7 @@ public:
         // keep their inline representation and their exact reference identity.
         const auto count = std::min(operandCount, size());
         const auto start = size() - count;
-        core::pmr::Vector<Value> operands{&core::defaultCpuMemoryResource()};
+        core::pmr::Vector<Value> operands{get_allocator().resource()};
         operands.reserve(count);
         for (std::size_t index = start; index < size(); ++index)
             operands.push_back((*this)[index].boxed());

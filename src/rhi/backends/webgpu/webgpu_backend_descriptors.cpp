@@ -471,6 +471,49 @@ public:
         return validateCurrentBindingElement(binding, arrayElement);
     }
 
+    rhi::ValidationResult validateResources(
+        rhi::DescriptorContentRequirement content) const override
+    {
+        if (content != rhi::DescriptorContentRequirement::WrittenElements || !registry_
+            || !completedTextures_.empty())
+            return DescriptorSet::validateResources(content);
+        if (!isCurrentAllocation())
+            return {false, "RHI-DESCRIPTOR-ALLOCATION-STALE: descriptor set bind"};
+        if (writes_.empty())
+            return {true, {}};
+
+        return registry_->inspectDescriptorFacts([&](const auto& lookup) -> rhi::ValidationResult {
+            for (const auto& binding : layout_.bindings) {
+                for (std::uint32_t element = 0; element < binding.arrayCount; ++element) {
+                    const auto write =
+                        std::find_if(writes_.begin(), writes_.end(), [&](const auto& entry) {
+                            return entry.binding == binding.binding
+                                && entry.arrayElement == element;
+                        });
+                    if (write == writes_.end())
+                        continue;
+                    const auto result =
+                        validateOrdinaryWrite(binding, *write, lookup(write->resource));
+                    if (!result.success)
+                        return result;
+                }
+            }
+            return {true, {}};
+        });
+    }
+
+    static rhi::ValidationResult validateOrdinaryWrite(const rhi::DescriptorBindingDesc& desc,
+        const rhi::DescriptorBindingWrite& write,
+        const std::optional<WebGpuRhiDescriptorResourceFacts>& resource)
+    {
+        return validateRegisteredResource(resource ? &*resource : nullptr,
+            rhi::physicalDescriptorType(write),
+            write.resourceKind,
+            desc.textureViewDimensionConstrained,
+            desc.textureViewDimension,
+            desc.depthTexture);
+    }
+
     rhi::ValidationResult validateCurrentBindingElement(
         std::uint32_t binding, std::uint32_t arrayElement) const
     {
@@ -499,12 +542,7 @@ public:
             const auto resource =
                 registry_ ? registry_->findDescriptorFacts(write.resource) : std::nullopt;
             return desc
-                ? validateRegisteredResource(resource ? &*resource : nullptr,
-                      rhi::physicalDescriptorType(write),
-                      write.resourceKind,
-                      desc->textureViewDimensionConstrained,
-                      desc->textureViewDimension,
-                      desc->depthTexture)
+                ? validateOrdinaryWrite(*desc, write, resource)
                 : rhi::ValidationResult{false, "WebGPU RHI descriptor binding is not declared"};
         }
         return {false, "WebGPU RHI descriptor array element is not written"};

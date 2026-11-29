@@ -217,6 +217,11 @@ public:
     virtual std::uint32_t imageCount() const = 0;
     virtual std::uint32_t maxFramesInFlight() const = 0;
     virtual AcquiredFrame acquireNextFrame() = 0;
+
+    /// Opt in to reserving only a logical slot in acquireNextFrame. The native
+    /// image becomes valid in acquiredImage. Change the mode with no live slots.
+    virtual bool setDeferredImageAcquisition(bool) { return false; }
+
     /// AcquiredFrameValidity/1: same-owner, serialized, allocation-free query.
     /// Acquisition authority is distinct from native validity/GPU completion.
     virtual bool isFrameAcquired(const AcquiredFrame& frame) const noexcept = 0;

@@ -25,8 +25,10 @@ bool ScriptPluginRegistrar::exportCallable(core::pmr::String name, HostFn fn)
     if (frozen_ || name.empty() || !fn)
         return false;
     HostCallable callable(std::move(fn));
-    Value v{callable};
-    return exportValue(std::move(name), std::move(v));
+    callable.profileName = name_;
+    callable.profileName += '.';
+    callable.profileName += name;
+    return exportValue(std::move(name), Value{std::move(callable)});
 }
 
 bool ScriptPluginRegistrar::exportCallable(

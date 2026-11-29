@@ -16,6 +16,11 @@ struct WebGpuTimestampCommandPointFacts {
     bool mapRead = false;
     bool mappedRead = false;
     bool unmap = false;
+
+    bool supportsPassBoundaryTiming() const noexcept
+    {
+        return deviceFeatureEnabled && resolve && bufferCopy && mapRead && mappedRead && unmap;
+    }
 };
 
 struct WebGpuTimestampCommandPointDecision {

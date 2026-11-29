@@ -49,6 +49,15 @@ public:
 
     std::uint32_t maxFramesInFlight() const override { return 2; }
 
+    bool setDeferredImageAcquisition(bool enabled) override
+    {
+        recycleCompletedFrameSlots();
+        if (slots_.anySlotInFlight() || !nativeLifecycleAvailable())
+            return false;
+        deferredImageAcquisition_ = enabled;
+        return true;
+    }
+
     rhi::AcquiredFrame acquireNextFrame() override
     {
         recycleCompletedFrameSlots();
@@ -79,12 +88,10 @@ public:
                 0,
                 rhi::AcquireStatus::NotReady);
         }
-        resetFrameSlotCompletion(acquired.slot);
-        frameSlotSerials_[acquired.slot] = acquired.serial;
         std::pmr::string diagnostics;
-        if (!nativePayload_->acquireDrawable(acquired.slot, diagnostics)) {
+        if (!deferredImageAcquisition_
+            && !nativePayload_->acquireDrawable(acquired.slot, diagnostics)) {
             slots_.clearSlot(acquired.slot);
-            frameSlotSerials_[acquired.slot] = 0u;
             resetFrameSlotCompletion(acquired.slot);
             return rhi::makeAcquireFailureResult(
                 diagnostics, slots_.frameSerial(), acquired.slot, rhi::AcquireStatus::SurfaceLost);
@@ -112,6 +119,11 @@ public:
         }
         std::pmr::string diagnostics;
         auto nativeTexture = frameSlotImages_[frame.frameIndex];
+        if (deferredImageAcquisition_ && !drawableAcquired_[frame.frameIndex]) {
+            if (!nativePayload_->acquireDrawable(frame.frameIndex, diagnostics))
+                return {false, std::move(diagnostics), {}, nullptr};
+            drawableAcquired_[frame.frameIndex] = true;
+        }
         if (!nativeTexture)
             nativeTexture = nativePayload_->acquiredDrawableTexture(frame.frameIndex, diagnostics);
         if (!nativeTexture) {
@@ -185,7 +197,6 @@ public:
                 rhi::FrameDiscardStatus::SurfaceLost);
         }
         slots_.clearSlot(frame.frameIndex);
-        frameSlotSerials_[frame.frameIndex] = 0u;
         resetFrameSlotCompletion(frame.frameIndex);
         return rhi::makeFrameDiscardSuccessResult(frame.frameSerial, frame.frameIndex);
     }
@@ -239,6 +250,9 @@ public:
             return rhi::makePresentFailureResult(
                 stateDiagnostic, frame.frameSerial, frame.frameIndex);
         std::pmr::string diagnostics;
+        if (!frameSlotCompletions_[frame.frameIndex])
+            frameSlotCompletions_[frame.frameIndex] =
+                arp::core::makeShared<MetalRhiNativeFrameSlotCompletionState>();
         if (!nativePayload_->presentDrawable(
                 frame.frameIndex, frameSlotCompletions_[frame.frameIndex], diagnostics)) {
             return rhi::makePresentFailureResult(
@@ -428,8 +442,7 @@ public:
 private:
     void resetFrameSlotCompletion(const std::uint32_t slot)
     {
-        frameSlotCompletions_[slot] =
-            arp::core::makeShared<MetalRhiNativeFrameSlotCompletionState>();
+        drawableAcquired_[slot] = false;
         frameSlotRenderCompletions_[slot].reset();
         frameSlotImages_[slot].reset();
     }
@@ -437,12 +450,11 @@ private:
     void recycleCompletedFrameSlots()
     {
         for (std::uint32_t slot = 0u; slot < frameSlotCompletions_.size(); ++slot) {
-            if (slots_.slotInFlight(slot, frameSlotSerials_[slot]) && frameSlotCompletions_[slot]
+            if (slots_.slotPresented(slot) && frameSlotCompletions_[slot]
                 && frameSlotCompletions_[slot]->isComplete()
                 && (!frameSlotRenderCompletions_[slot]
                     || frameSlotRenderCompletions_[slot]->completed())) {
                 slots_.clearSlot(slot);
-                frameSlotSerials_[slot] = 0u;
                 resetFrameSlotCompletion(slot);
             }
         }
@@ -452,7 +464,6 @@ private:
     {
         slots_.clearAllSlots();
         for (std::uint32_t slot = 0u; slot < frameSlotCompletions_.size(); ++slot) {
-            frameSlotSerials_[slot] = 0u;
             resetFrameSlotCompletion(slot);
         }
     }
@@ -467,14 +478,12 @@ private:
     std::shared_ptr<MetalRhiNativeSwapchainStats> swapchainStats_;
     std::shared_ptr<MetalRhiResourceRegistry> registry_;
     bool surfaceAvailable_ = true;
+    bool deferredImageAcquisition_ = false;
+    std::array<bool, 2> drawableAcquired_{};
     rhi::FrameSlotStateMachine<2> slots_;
-    std::array<std::shared_ptr<MetalRhiNativeFrameSlotCompletionState>, 2> frameSlotCompletions_{
-        arp::core::makeShared<MetalRhiNativeFrameSlotCompletionState>(),
-        arp::core::makeShared<MetalRhiNativeFrameSlotCompletionState>(),
-    };
+    std::array<std::shared_ptr<MetalRhiNativeFrameSlotCompletionState>, 2> frameSlotCompletions_;
     std::array<std::shared_ptr<const rhi::GpuCompletion>, 2> frameSlotRenderCompletions_;
     std::array<std::shared_ptr<MetalRhiNativeTexturePayload>, 2> frameSlotImages_;
-    std::array<std::uint64_t, 2> frameSlotSerials_{};
 };
 
 } // namespace

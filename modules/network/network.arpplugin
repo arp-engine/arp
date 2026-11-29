@@ -9,4 +9,4 @@ requiredServices:
   - id: arp.network.io-context
     version: 1
 reflectionHeaders:
-  - network/network_module.h
+  - network_module.h

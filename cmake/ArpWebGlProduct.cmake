@@ -12,6 +12,11 @@ endif()
 if(NOT EXISTS "${ARP_WEBGL_PROGRAM_DIRECTORY}/webgl1_graphics.webgl-program.yaml")
     message(FATAL_ERROR "RHI-WEBGL1-PROTOTYPE-PRODUCT-ORIGINAL-PROGRAM")
 endif()
+option(ARP_WEBGL_RECORDING_THREADS "Run the WebGL recording contract with a Wasm worker" OFF)
+if(ARP_WEBGL_RECORDING_THREADS)
+    add_compile_options(-pthread)
+    add_link_options(-pthread -sPTHREAD_POOL_SIZE=1 -sPTHREAD_POOL_SIZE_STRICT=2)
+endif()
 include("${CMAKE_CURRENT_LIST_DIR}/ArpWebGlComponentLibraries.cmake")
 arp_add_webgl_component_libraries()
 add_executable(arp_webgl1_runtime_validation "${CMAKE_CURRENT_LIST_DIR}/../tests/integration/webgl_pipeline_smoke.cpp")
@@ -45,13 +50,35 @@ find_package(Python3 COMPONENTS Interpreter REQUIRED)
 find_program(ARP_WEBGL_RUNTIME_BROWSER NAMES chrome.exe msedge.exe
     HINTS "C:/Program Files/Google/Chrome/Application" "C:/Program Files (x86)/Microsoft/Edge/Application")
 if(ARP_WEBGL_RUNTIME_BROWSER)
+    set(browser_tests arp_webgl_upload_worker_browser)
+    if(ARP_WEBGL_RECORDING_THREADS)
+        set(recording_threads_arg --recording-threads)
+    endif()
     foreach(profile IN ITEMS pipeline extension_execution ordered_graphics scene2d gui basic_forward conformance_clear conformance_sampled)
+        set(profile_args)
+        if(profile STREQUAL "ordered_graphics" OR profile STREQUAL "pipeline")
+            list(APPEND profile_args ${recording_threads_arg})
+        endif()
+        if(profile STREQUAL "ordered_graphics"
+            AND EXISTS "${ARP_WEBGL_PROGRAM_DIRECTORY}/display_transfer_vertex_stream.webgl-program.yaml"
+            AND EXISTS "${ARP_WEBGL_PROGRAM_DIRECTORY}/pretransformed_layer_surface.webgl-program.yaml")
+            list(APPEND profile_args --portable-scene)
+        endif()
         add_test(NAME arp_webgl_${profile}_browser
             COMMAND "${Python3_EXECUTABLE}" -X utf8 "${CMAKE_CURRENT_LIST_DIR}/../tests/contract/webgl_${profile}_browser.py"
                 --directory "${CMAKE_CURRENT_BINARY_DIR}"
                 --output "${CMAKE_CURRENT_BINARY_DIR}/${profile}-browser-ctest"
-                --browser "${ARP_WEBGL_RUNTIME_BROWSER}")
-        set_tests_properties(arp_webgl_${profile}_browser PROPERTIES LABELS "browser-native;webgl1;prototype")
+                --browser "${ARP_WEBGL_RUNTIME_BROWSER}" ${profile_args})
+        list(APPEND browser_tests arp_webgl_${profile}_browser)
     endforeach()
+    add_test(NAME arp_webgl_upload_worker_browser
+        COMMAND "${Python3_EXECUTABLE}" -X utf8 "${CMAKE_CURRENT_LIST_DIR}/../tests/contract/webgl_pipeline_browser.py"
+            --directory "${CMAKE_CURRENT_BINARY_DIR}"
+            --output "${CMAKE_CURRENT_BINARY_DIR}/upload-worker-browser-ctest"
+            --browser "${ARP_WEBGL_RUNTIME_BROWSER}" --worker-preparation ${recording_threads_arg})
+    set_tests_properties(${browser_tests} PROPERTIES LABELS "browser-native;webgl1;prototype")
+    if(ARP_WEBGL_RECORDING_THREADS)
+        set_tests_properties(${browser_tests} PROPERTIES ENVIRONMENT "ARP_BROWSER_CONTRACT_CROSS_ORIGIN_ISOLATED=1")
+    endif()
 endif()
 message(STATUS "WebGL1 runtime component Prototype product; generic production factory remains closed")

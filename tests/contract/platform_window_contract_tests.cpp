@@ -1,6 +1,7 @@
 // WindowSystem/1 contract tests: neutral key tables, input bridge mapping,
 // descriptor invariants and the SDL-free architecture boundary.
 #include "input/input.h"
+#include "platform/common/window_event_drain.h"
 #include "platform/input_bridge.h"
 #include "platform/window.h"
 #include "platform/window_input_mapping.h"
@@ -263,6 +264,25 @@ void assertWindowDescriptorContract()
 
 int main()
 {
+    using namespace arp::platform;
+    WindowEventBatch queued, out;
+    queued.inputEvents.resize(1024);
+    queued.addWindowEvent({WindowEventType::FocusLost, 1});
+    const auto* buffer = queued.inputEvents.data();
+    assert(drainWindowEvents(queued, out) == 1026);
+    assert(queued.empty() && out.inputEvents.data() == buffer);
+    assert(out.inputEvents.back().kind == WindowInputEvent::Kind::FocusLost);
+    queued.inputEvents.push_back({});
+    queued.inputEvents.back().windowId = 2;
+    assert(drainWindowEvents(queued, out) == 1);
+    assert(out.inputEvents.size() == 1026 && out.inputEvents.back().windowId == 2);
+    assert(drainWindowEvents(queued, out) == 0);
+    std::pmr::monotonic_buffer_resource resource;
+    WindowEventBatch custom{
+        std::pmr::vector<WindowEvent>{&resource}, std::pmr::vector<WindowInputEvent>{&resource}};
+    assert(drainWindowEvents(out, custom) == 1027);
+    assert(custom.inputEvents.get_allocator().resource() == &resource);
+    assert(custom.inputEvents.back().windowId == 2 && out.empty());
     assertNeutralKeyContract();
     assertWin32VirtualKeyTable();
     assertMacVirtualKeyTable();

@@ -417,8 +417,11 @@ void idleOwnedDomain()
     auto acquired = domain.acquire(root);
     check(acquired.lease.ready(), "large catalog acquisition");
     const auto before = core::defaultCpuAllocator().stats().allocationCount;
-    for (unsigned i = 0; i < 128; ++i)
+    for (unsigned i = 0; i < 128; ++i) {
         check(domain.dispatch().success(), "idle dispatch");
+        check(domain.stateOf(root.id) == ResourceState::Ready,
+            "owned domain observation lost ready generation");
+    }
     check(core::defaultCpuAllocator().stats().allocationCount == before,
         "idle owned domain scanned registry with allocated lookups");
     check(observations.loads.size() == 1, "unrequested dormant entries were loaded");

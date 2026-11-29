@@ -88,27 +88,50 @@ bool validTransform(const ProxyProperties& p)
 }
 } // namespace
 
-RenderSceneUpdateBatch::RenderSceneUpdateBatch(std::size_t capacity)
+RenderSceneUpdateBatch::RenderSceneUpdateBatch(std::size_t capacity, core::storage::Storage storage)
+    : upserts(core::storage::cpuStorage(std::move(storage))), removals(upserts.get_allocator())
 {
     upserts.reserve(capacity);
     removals.reserve(capacity);
 }
 
-RenderDrawPacket::RenderDrawPacket(std::size_t capacity)
+RenderDrawPacket::RenderDrawPacket(std::size_t capacity, core::storage::Storage storage)
+    : proxies(core::storage::cpuStorage(std::move(storage)))
 {
     proxies.reserve(capacity);
 }
 
 RenderDrawPacket::RenderDrawPacket(const RenderDrawPacket& other)
-    : RenderDrawPacket(other.proxies.capacity())
+    : RenderDrawPacket(other.proxies.capacity(), other.proxies.get_allocator().storage())
 {
     proxies = other.proxies;
     environment = other.environment;
     revision = other.revision;
 }
 
-RenderScene::RenderScene(std::size_t capacity, RenderResourceRegistry* resources)
-    : resources_(resources), owner_(std::this_thread::get_id())
+RenderDrawPacket& RenderDrawPacket::operator=(RenderDrawPacket&& other)
+{
+    if (this == &other)
+        return *this;
+    if (proxies.get_allocator() == other.proxies.get_allocator()) {
+        proxies.swap(other.proxies);
+        other.proxies.clear();
+    } else {
+        // Prepare a destination-owned copy before moving the metadata or leases.
+        proxies = other.proxies;
+        other.proxies.clear();
+    }
+    environment = std::move(other.environment);
+    revision = other.revision;
+    return *this;
+}
+
+RenderScene::RenderScene(
+    std::size_t capacity, RenderResourceRegistry* resources, core::storage::Storage storage)
+    : slots_(core::storage::cpuStorage(std::move(storage))), scratch_(slots_.get_allocator()),
+      touched_(slots_.get_allocator()), changedSlots_(slots_.get_allocator()),
+      activeSlots_(slots_.get_allocator()), activePositions_(slots_.get_allocator()),
+      resources_(resources), owner_(std::this_thread::get_id())
 {
     if (!capacity || capacity > UINT32_MAX)
         throw std::invalid_argument("RENDER-SCENE-CAPACITY");
@@ -118,7 +141,8 @@ RenderScene::RenderScene(std::size_t capacity, RenderResourceRegistry* resources
     changedSlots_.reserve(capacity);
     activeSlots_.reserve(capacity);
     activePositions_.resize(capacity, UINT32_MAX);
-    spatial_ = core::makeUnique<RenderSpatialIndex>(capacity);
+    const auto owner = slots_.get_allocator().storage();
+    spatial_ = core::storage::makeStored<RenderSpatialIndex>(owner, capacity, owner);
 }
 
 RenderScene::~RenderScene() = default;

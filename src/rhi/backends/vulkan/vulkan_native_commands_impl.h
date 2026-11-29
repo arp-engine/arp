@@ -68,6 +68,7 @@ struct VulkanRhiNativeCommandPayload::Impl {
           indexedFaultLatches(retention.maxBindlessSnapshots)
     {
         maxResourceOwners = retention.maxResourceOwners;
+        maxSectionIndexObservations = retention.maxIndexContentObservations;
         if (!device.syntheticRuntime() && !storage && !retention.retentionBudget
             && !retention.maxBindlessPipelines && !retention.maxBindlessSnapshots
             && !retention.maxBindlessIndirectAccesses && !retention.maxBindlessIndirectProcessors
@@ -165,13 +166,17 @@ struct VulkanRhiNativeCommandPayload::Impl {
             return;
         if (count > (resourceOwnerIndex.max_size() - 1u) / 2u)
             throw std::length_error("Vulkan command resource owner index capacity");
-        core::pmr::Vector<std::size_t> index(count * 2u + 1u, noResourceOwner);
+        core::pmr::Vector<std::size_t> index(
+            count * 2u + 1u, noResourceOwner, resourceOwnerIndex.get_allocator());
         retainedResources.reserve(count);
         resourceOwnerIndex.swap(index);
         resourceOwnerCapacity = count;
         for (std::size_t i = 0u; i < retainedResources.size(); ++i)
             indexResourceOwner(i);
     }
+
+    void prepareGraphicsSectionStorage(std::uint32_t maxOwners, std::uint32_t maxObservations);
+    void recycleGraphicsSectionStorage() noexcept;
 
     std::shared_ptr<VulkanRhiRuntime> deviceOwner;
     const VulkanRhiRuntime& device;
@@ -197,6 +202,23 @@ struct VulkanRhiNativeCommandPayload::Impl {
     VkPipelineLayout boundGraphicsPipelineLayout = VK_NULL_HANDLE;
     VkShaderStageFlags boundGraphicsPushConstantStages = 0;
     VulkanRhiNativeRenderPassResources activeRenderPass;
+    // Sections borrow the active pass from their primary. A submitted primary
+    // owns every executed section through its existing retirement slot.
+    std::weak_ptr<VulkanRhiNativeCommandPayload> sectionParent;
+    const core::MutationJournal* sectionJournal = nullptr;
+    core::pmr::Vector<rhi::GpuBuffer::InitializedIndexContent> sectionIndexContents{
+        &core::defaultCpuMemoryResource()};
+    std::array<std::shared_ptr<VulkanRhiNativeCommandPayload>, maxGraphicsSections>
+        graphicsSections;
+    std::size_t retainedGraphicsSectionCount = 0u;
+    std::size_t issuedGraphicsSectionCount = 0u;
+    std::uint32_t maxSectionIndexObservations = 0u;
+    std::uint64_t sectionEpoch = 0u;
+    bool secondaryContents = false;
+    bool graphicsSection = false;
+    bool sectionConsumed = false;
+    bool sectionRetired = false;
+    bool sectionStorageCacheable = false;
     // Original Graphics custody owns these cold resources until real drain.
     // An interrupted recording must not destroy the same borrowed handles.
     bool originalRenderPassBorrowed = false;
@@ -212,8 +234,9 @@ struct VulkanRhiNativeCommandPayload::Impl {
     const char* recordingStorageFailure = nullptr;
     VkPipelineStageFlags pendingSourceStages = 0;
     VkPipelineStageFlags pendingDestinationStages = 0;
-    core::pmr::Vector<std::shared_ptr<VulkanRhiNativeResourcePayload>> retainedResources;
-    core::pmr::Vector<std::size_t> resourceOwnerIndex;
+    core::pmr::Vector<std::shared_ptr<VulkanRhiNativeResourcePayload>> retainedResources{
+        &core::defaultCpuMemoryResource()};
+    core::pmr::Vector<std::size_t> resourceOwnerIndex{&core::defaultCpuMemoryResource()};
     std::size_t resourceOwnerCapacity = 0u;
     std::size_t lastRetainedResourceIndex = 0u;
     std::optional<std::uint32_t> maxResourceOwners;
@@ -309,6 +332,9 @@ struct VulkanRhiNativeCommandPayload::Impl {
     bool ended = false;
     bool submitted = false;
     bool submitFenceCompleted = false;
+    // Cross-thread readers can consume a published result. Native fence
+    // queries and retirement stay on the Vulkan command owner.
+    std::atomic<rhi::GpuCompletionState> publishedCompletion{rhi::GpuCompletionState::Pending};
     bool timestampResolved = false;
     bool hasSwapchainFrameSync = false;
     std::shared_ptr<VulkanOriginalCommandCustody> originalBindlessCustody;

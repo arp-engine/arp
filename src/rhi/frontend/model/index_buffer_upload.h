@@ -19,11 +19,19 @@ struct IndexBufferUploadBudget {
     std::optional<OwnedTransferCommandBatchBudget> ownedTransferBatch;
 };
 
+// Synchronous host work; excludes asynchronous GPU execution and completion.
+struct BufferUploadCpuTimings {
+    std::uint64_t prepareNs = 0, createBuffersNs = 0, writeStagingNs = 0, recordNs = 0,
+                  submitNs = 0;
+};
+
 struct IndexBufferUploadDesc {
     core::ArrayView<std::uint8_t> littleEndianBytes;
     IndexFormat format = IndexFormat::Uint32;
     std::uint64_t maxAnalysisIndices = 0u;
     bool readbackSource = false;
+    BufferUploadCpuTimings* cpuTimings = nullptr;
+    core::ArrayView<std::uint8_t> vertexBytes{};
 };
 
 } // namespace arp::rhi

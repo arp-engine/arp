@@ -1,6 +1,7 @@
 #pragma once
 
 #include "editor/workspace/editor_scene_script_codec.h"
+#include "editor/workspace/editor_script_hybrid_baselines.h"
 
 namespace arp::editor {
 
@@ -8,6 +9,9 @@ namespace arp::editor {
 // inferred from file size. Project modules keep their own explicit budgets.
 class EditorSceneScriptPolicy final {
 public:
+    // Set by the desktop host before opening projects, never by project YAML.
+    inline static core::SharedPtr<EditorScriptHybridBaselines> hybridBaselines;
+
     static EditorScriptArchiveBudget fields()
     {
         return {256 * 1024, 64, 4 * 1024 * 1024, reflection::SerializationOptions{}};
@@ -22,7 +26,7 @@ public:
     {
         return {root,
             project,
-            {16 * 1024 * 1024, {4, 1024 * 1024}},
+            {16 * 1024 * 1024, {4, 1024 * 1024}, hybridBaselines},
             fields(),
             documentPreparationBytes};
     }

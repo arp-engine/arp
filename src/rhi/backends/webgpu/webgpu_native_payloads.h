@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <mutex>
 
 #if defined(__EMSCRIPTEN__) && defined(__has_include)
 #if __has_include(<webgpu/webgpu.h>)
@@ -623,12 +624,24 @@ public:
     /// pipeline's explicit table lowering before native bind-group creation.
     bool tableBacked = false;
 #if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
+    struct BundleGroup {
+        std::weak_ptr<const WebGpuNativeRenderPipelinePayload> layoutOwner;
+        WGPUBindGroup native = nullptr;
+        std::uint32_t physicalGroup = 0u;
+    };
+
+    std::mutex bundleGroupMutex;
+    std::array<BundleGroup, 2u> bundleGroups;
+    std::size_t nextBundleGroup = 0u;
     WGPUBindGroupLayout layout = nullptr;
     WGPUBindGroup group = nullptr;
 #endif
     ~WebGpuNativeDescriptorGroupPayload()
     {
 #if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
+        for (const auto& cached : bundleGroups)
+            if (cached.native)
+                wgpuBindGroupRelease(cached.native);
         if (group) {
             wgpuBindGroupRelease(group);
         }
@@ -771,6 +784,7 @@ struct WebGpuNativeComputePipelinePayload : WebGpuNativePipelineOwnership {
 struct WebGpuNativeRenderBundlePayload {
     bool nativeRuntimeBacked = false;
     bool finished = false;
+    bool hasUntrackedIndexedDraw = false;
     std::uint32_t commandCount = 0u;
     std::uint32_t maxCommandCount = 0u;
     WebGpuNativeDeviceLimits limits;
@@ -809,6 +823,13 @@ struct WebGpuNativeRenderBundlePayload {
     core::pmr::Vector<BoundDescriptorSet> boundDescriptorSets{&core::defaultCpuMemoryResource()};
     core::pmr::Vector<std::uint32_t> candidateLogicalOffsets{&core::defaultCpuMemoryResource()};
 #if defined(ARP_RHI_WEBGPU_NATIVE_PAYLOADS_HAS_NATIVE)
+    struct CpuProfile {
+        double descriptorMs = 0.0, createGroupMs = 0.0, pushMs = 0.0;
+        double unmapMs = 0.0, nativeFinishMs = 0.0;
+        std::uint32_t groupsCreated = 0u;
+    } profile;
+
+    bool profileEnabled = false;
     // Borrowed from retainedNativeDescriptorGroups; invalidated on every pipeline bind.
     core::pmr::Vector<WGPUBindGroup> activeDescriptorGroups{&core::defaultCpuMemoryResource()};
     core::pmr::Vector<WGPUBindGroup> retainedNativeDescriptorGroups{
@@ -816,6 +837,14 @@ struct WebGpuNativeRenderBundlePayload {
     core::pmr::Vector<WGPUBindGroupEntry> candidateDescriptorEntries{
         &core::defaultCpuMemoryResource()};
     core::pmr::Vector<std::uint32_t> candidateDescriptorOffsets{&core::defaultCpuMemoryResource()};
+    core::pmr::UnorderedMap<WGPUBindGroupLayout, WGPUBindGroup> pushConstantGroups{
+        &core::defaultCpuMemoryResource()};
+    WGPUBuffer pushConstantBuffer = nullptr;
+    std::byte* mappedPushConstants = nullptr;
+    std::uint64_t pushConstantCapacity = 0u;
+    std::uint64_t pushConstantCursor = 0u;
+    std::uint32_t pushConstantUpdatesRemaining = 0u;
+    bool pushConstantsBound = false;
     WGPURenderBundleEncoder encoder = nullptr;
     WGPURenderBundle bundle = nullptr;
 #endif
@@ -827,6 +856,13 @@ struct WebGpuNativeRenderBundlePayload {
         }
         if (bundle) {
             wgpuRenderBundleRelease(bundle);
+        }
+        for (const auto& entry : pushConstantGroups)
+            wgpuBindGroupRelease(entry.second);
+        if (pushConstantBuffer) {
+            if (mappedPushConstants)
+                wgpuBufferDestroy(pushConstantBuffer);
+            wgpuBufferRelease(pushConstantBuffer);
         }
         for (auto group : retainedNativeDescriptorGroups) {
             if (group) {

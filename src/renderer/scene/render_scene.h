@@ -1,7 +1,7 @@
 #pragma once
 
 #include "core/math/math.h"
-#include "core/memory/cpu_allocator.h"
+#include "core/memory/shared_storage.h"
 #include "renderer/scene/light_proxy.h"
 #include "renderer/scene/render_environment.h"
 #include "renderer/scene/render_view.h"
@@ -89,21 +89,21 @@ struct RenderProxy {
 };
 
 struct RenderSceneUpdateBatch {
-    explicit RenderSceneUpdateBatch(std::size_t capacity);
-    core::pmr::Vector<RenderProxy> upserts{&core::defaultCpuMemoryResource()};
-    core::pmr::Vector<RenderObjectId> removals{&core::defaultCpuMemoryResource()};
+    explicit RenderSceneUpdateBatch(std::size_t capacity, core::storage::Storage storage = {});
+    core::storage::Vector<RenderProxy> upserts;
+    core::storage::Vector<RenderObjectId> removals;
     // Absent retains the accepted environment; an empty value clears it.
     std::optional<RenderEnvironment> environment;
     std::uint64_t revision = 0;
 };
 
 struct RenderDrawPacket {
-    explicit RenderDrawPacket(std::size_t capacity);
+    explicit RenderDrawPacket(std::size_t capacity, core::storage::Storage storage = {});
     RenderDrawPacket(const RenderDrawPacket& other);
     RenderDrawPacket& operator=(const RenderDrawPacket&) = default;
     RenderDrawPacket(RenderDrawPacket&&) noexcept = default;
-    RenderDrawPacket& operator=(RenderDrawPacket&&) noexcept = default;
-    core::pmr::Vector<RenderProxy> proxies{&core::defaultCpuMemoryResource()};
+    RenderDrawPacket& operator=(RenderDrawPacket&& other);
+    core::storage::Vector<RenderProxy> proxies;
     RenderEnvironment environment;
     std::uint64_t revision = 0;
 };
@@ -128,7 +128,9 @@ class RenderSpatialIndex;
 
 class RenderScene final {
 public:
-    explicit RenderScene(std::size_t capacity, RenderResourceRegistry* resources = nullptr);
+    explicit RenderScene(std::size_t capacity,
+        RenderResourceRegistry* resources = nullptr,
+        core::storage::Storage storage = {});
     ~RenderScene();
     RenderScene(const RenderScene&) = delete;
     RenderScene& operator=(const RenderScene&) = delete;
@@ -163,15 +165,15 @@ private:
 
     bool owned() const noexcept { return owner_ == std::this_thread::get_id(); }
 
-    core::pmr::Vector<Slot> slots_{&core::defaultCpuMemoryResource()};
-    core::pmr::Vector<Slot> scratch_{&core::defaultCpuMemoryResource()};
-    core::pmr::Vector<std::uint8_t> touched_{&core::defaultCpuMemoryResource()};
+    core::storage::Vector<Slot> slots_;
+    core::storage::Vector<Slot> scratch_;
+    core::storage::Vector<std::uint8_t> touched_;
     // Sparse transaction overlay and dense live iteration. All storage is
     // reserved at construction; frame work scales with changes/live objects.
-    core::pmr::Vector<std::uint32_t> changedSlots_{&core::defaultCpuMemoryResource()};
-    core::pmr::Vector<std::uint32_t> activeSlots_{&core::defaultCpuMemoryResource()};
-    core::pmr::Vector<std::uint32_t> activePositions_{&core::defaultCpuMemoryResource()};
-    mutable core::UniquePtr<RenderSpatialIndex> spatial_;
+    core::storage::Vector<std::uint32_t> changedSlots_;
+    core::storage::Vector<std::uint32_t> activeSlots_;
+    core::storage::Vector<std::uint32_t> activePositions_;
+    core::SharedPtr<RenderSpatialIndex> spatial_;
     RenderEnvironment environment_, preparedEnvironment_;
     RenderResourceRegistry* resources_ = nullptr;
     std::thread::id owner_;

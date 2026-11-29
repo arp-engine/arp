@@ -188,6 +188,38 @@ public:
         return validateCurrentBindingElement(binding, element);
     }
 
+    ValidationResult validateResources(DescriptorContentRequirement content) const override
+    {
+        if (content != DescriptorContentRequirement::WrittenElements)
+            return DescriptorSet::validateResources(content);
+        if (!isCurrentAllocation())
+            return {false, "RHI-DESCRIPTOR-ALLOCATION-STALE: descriptor set bind"};
+
+        std::size_t offset = 0;
+        for (const auto& binding : desc_.layout.bindings) {
+            for (std::uint32_t element = 0; element < binding.arrayCount; ++element) {
+                const auto& stored = bindings_[offset++];
+                if (!stored.written)
+                    continue;
+                const auto result = validateCurrentWrite(binding, stored.write);
+                if (!result.success)
+                    return result;
+            }
+        }
+        return {true, {}};
+    }
+
+    ValidationResult validateCurrentWrite(
+        const DescriptorBindingDesc& binding, const DescriptorBindingWrite& write) const
+    {
+        return registry_->validateDescriptorResource(physicalDescriptorType(write),
+            write.resourceKind,
+            write.resource,
+            binding.textureViewDimensionConstrained,
+            binding.textureViewDimension,
+            binding.depthTexture);
+    }
+
     ValidationResult validateCurrentBindingElement(
         std::uint32_t binding, std::uint32_t element) const
     {
@@ -198,12 +230,7 @@ public:
         for (const auto& candidate : desc_.layout.bindings) {
             if (candidate.binding != binding)
                 continue;
-            return registry_->validateDescriptorResource(physicalDescriptorType(stored.write),
-                stored.write.resourceKind,
-                stored.write.resource,
-                candidate.textureViewDimensionConstrained,
-                candidate.textureViewDimension,
-                candidate.depthTexture);
+            return validateCurrentWrite(candidate, stored.write);
         }
         return {false, "descriptor binding is not declared by descriptor set layout"};
     }

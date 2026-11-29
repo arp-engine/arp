@@ -12,6 +12,20 @@ namespace animation {
 
 namespace {
 
+enum class SamplePath : std::uint8_t { Translation, Rotation, Scale, Ignored };
+constexpr std::uint8_t kSamplePathMask = 3u, kSortedKeys = 4u;
+
+SamplePath samplePath(const AnimationChannel& channel)
+{
+    if (channel.targetPath.empty() || channel.targetPath == "translation")
+        return SamplePath::Translation;
+    if (channel.targetPath == "rotation")
+        return SamplePath::Rotation;
+    if (channel.targetPath == "scale")
+        return SamplePath::Scale;
+    return SamplePath::Ignored;
+}
+
 float clampTime(const AnimationClip& clip, const float timeSeconds)
 {
     if (clip.durationSeconds <= 0.0f) {
@@ -73,12 +87,12 @@ Quat nlerp(Quat a, const Quat b, const float t)
 JointTransform interpolateTransform(const JointTransform& previous,
     const JointTransform& next,
     const AnimationChannel& channel,
+    SamplePath path,
     const float t)
 {
     auto result = previous;
-    const auto& targetPath = channel.targetPath;
     if (channel.interpolation == ChannelInterpolation::GltfLinear) {
-        if (targetPath == "rotation") {
+        if (path == SamplePath::Rotation) {
             arp::core::Quat a, b;
             arp::core::tryNormalize({previous.rotation.x,
                                         previous.rotation.y,
@@ -90,21 +104,21 @@ JointTransform interpolateTransform(const JointTransform& previous,
             const auto value = arp::core::quatSlerp(a, b, t);
             result.rotation = {value.x, value.y, value.z, value.w};
         } else {
-            const auto& a = targetPath == "scale" ? previous.scale : previous.translation;
-            const auto& b = targetPath == "scale" ? next.scale : next.translation;
+            const auto& a = path == SamplePath::Scale ? previous.scale : previous.translation;
+            const auto& b = path == SamplePath::Scale ? next.scale : next.translation;
             const Vec3 value{arp::core::lerpStable(a.x, b.x, t),
                 arp::core::lerpStable(a.y, b.y, t),
                 arp::core::lerpStable(a.z, b.z, t)};
-            if (targetPath == "scale")
+            if (path == SamplePath::Scale)
                 result.scale = value;
             else
                 result.translation = value;
         }
         return result;
     }
-    if (targetPath == "rotation") {
+    if (path == SamplePath::Rotation) {
         result.rotation = nlerp(previous.rotation, next.rotation, t);
-    } else if (targetPath == "scale") {
+    } else if (path == SamplePath::Scale) {
         result.scale = lerp(previous.scale, next.scale, t);
     } else {
         result.translation = lerp(previous.translation, next.translation, t);
@@ -113,7 +127,7 @@ JointTransform interpolateTransform(const JointTransform& previous,
 }
 
 JointTransform sampleChannel(
-    const AnimationChannel& channel, const float timeSeconds, bool sorted = false)
+    const AnimationChannel& channel, const float timeSeconds, SamplePath path, bool sorted)
 {
     if (channel.keyframes.empty()) {
         return JointTransform{};
@@ -134,7 +148,7 @@ JointTransform sampleChannel(
             });
         const auto& previous = *(next - 1);
         const auto t = normalizedBetween(previous.timeSeconds, next->timeSeconds, timeSeconds);
-        return interpolateTransform(previous.transform, next->transform, channel, t);
+        return interpolateTransform(previous.transform, next->transform, channel, path, t);
     }
 
     for (std::size_t i = 1; i < channel.keyframes.size(); ++i) {
@@ -142,7 +156,7 @@ JointTransform sampleChannel(
         const auto& next = channel.keyframes[i];
         if (timeSeconds <= next.timeSeconds) {
             const auto t = normalizedBetween(previous.timeSeconds, next.timeSeconds, timeSeconds);
-            return interpolateTransform(previous.transform, next.transform, channel, t);
+            return interpolateTransform(previous.transform, next.transform, channel, path, t);
         }
     }
     return channel.keyframes.back().transform;
@@ -188,38 +202,52 @@ const char* validateClipSampling(const AnimationClip& clip) noexcept
 }
 
 namespace {
+void sampleIntoJoint(const AnimationChannel& channel,
+    float sampledTime,
+    SamplePath path,
+    bool sorted,
+    JointTransform& output)
+{
+    const auto sampled = sampleChannel(channel, sampledTime, path, sorted);
+    if (path == SamplePath::Rotation) {
+        if (channel.interpolation == ChannelInterpolation::GltfLinear) {
+            arp::core::Quat value;
+            arp::core::tryNormalize(
+                {sampled.rotation.x, sampled.rotation.y, sampled.rotation.z, sampled.rotation.w},
+                value);
+            output.rotation = {value.x, value.y, value.z, value.w};
+        } else
+            output.rotation = sampled.rotation;
+    } else if (path == SamplePath::Scale) {
+        output.scale = sampled.scale;
+    } else {
+        output.translation = sampled.translation;
+    }
+}
+
 bool sampleClipChannels(const AnimationClip& clip,
     const float timeSeconds,
     std::pmr::vector<JointTransform>& outPose,
-    const std::uint8_t* sorted)
+    const std::uint8_t* plans)
 {
     const auto sampledTime = clampTime(clip, timeSeconds);
     for (std::size_t index = 0; index < clip.channels.size(); ++index) {
         const auto& channel = clip.channels[index];
-        if (!channel.targetPath.empty() && channel.targetPath != "translation"
-            && channel.targetPath != "rotation" && channel.targetPath != "scale") {
+        const auto path =
+            plans ? static_cast<SamplePath>(plans[index] & kSamplePathMask) : samplePath(channel);
+        if (path == SamplePath::Ignored) {
             continue;
         }
-        if (channel.jointIndex >= outPose.size()) {
+        // Prepared sampling has already checked its immutable maximum joint
+        // extent once, before any writes. The unprepared path retains its check.
+        if (!plans && channel.jointIndex >= outPose.size()) {
             return false;
         }
-        const auto sampled = sampleChannel(channel, sampledTime, sorted && sorted[index]);
-        if (channel.targetPath == "rotation") {
-            if (channel.interpolation == ChannelInterpolation::GltfLinear) {
-                arp::core::Quat value;
-                arp::core::tryNormalize({sampled.rotation.x,
-                                            sampled.rotation.y,
-                                            sampled.rotation.z,
-                                            sampled.rotation.w},
-                    value);
-                outPose[channel.jointIndex].rotation = {value.x, value.y, value.z, value.w};
-            } else
-                outPose[channel.jointIndex].rotation = sampled.rotation;
-        } else if (channel.targetPath == "scale") {
-            outPose[channel.jointIndex].scale = sampled.scale;
-        } else {
-            outPose[channel.jointIndex].translation = sampled.translation;
-        }
+        sampleIntoJoint(channel,
+            sampledTime,
+            path,
+            plans && (plans[index] & kSortedKeys),
+            outPose[channel.jointIndex]);
     }
     return true;
 }
@@ -249,28 +277,68 @@ PreparedClipSampler::PreparedClipSampler(arp::core::SharedPtr<const AnimationCli
         throw arp::core::DiagnosticError("ANIMATION-SAMPLER-CLIP-REQUIRED");
     if (const auto* issue = validateClipSampling(*clip_))
         throw arp::core::DiagnosticError(issue);
-    sorted_.reserve(clip_->channels.size());
+    channelPlans_.reserve(clip_->channels.size());
+    jointChannels_.reserve(clip_->channels.size());
     for (const auto& channel : clip_->channels) {
         finiteTimeRequired_ |= channel.interpolation == ChannelInterpolation::GltfLinear;
-        const auto active = channel.targetPath.empty() || channel.targetPath == "translation"
-            || channel.targetPath == "rotation" || channel.targetPath == "scale";
-        if (active)
+        const auto path = samplePath(channel);
+        if (path != SamplePath::Ignored) {
             requiredJoints_ = std::max(requiredJoints_, std::uint64_t(channel.jointIndex) + 1);
+            jointChannels_.push_back(channelPlans_.size());
+        }
         bool sorted = true;
         float previous = -INFINITY;
         for (const auto& key : channel.keyframes) {
             sorted &= std::isfinite(key.timeSeconds) && previous <= key.timeSeconds;
             previous = key.timeSeconds;
         }
-        sorted_.push_back(sorted);
+        channelPlans_.push_back(static_cast<std::uint8_t>(path) | (sorted ? kSortedKeys : 0u));
     }
+    std::sort(jointChannels_.begin(), jointChannels_.end(), [&](std::size_t a, std::size_t b) {
+        const auto x = clip_->channels[a].jointIndex, y = clip_->channels[b].jointIndex;
+        return x != y ? x < y : a < b;
+    });
 }
 
 bool PreparedClipSampler::sample(float timeSeconds, std::pmr::vector<JointTransform>& outPose) const
 {
     if ((finiteTimeRequired_ && !std::isfinite(timeSeconds)) || outPose.size() < requiredJoints_)
         return false;
-    return sampleClipChannels(*clip_, timeSeconds, outPose, sorted_.data());
+    return sampleClipChannels(*clip_, timeSeconds, outPose, channelPlans_.data());
+}
+
+bool PreparedClipSampler::sampleJoints(float timeSeconds,
+    arp::core::ArrayView<std::uint32_t> joints,
+    std::pmr::vector<JointTransform>& outPose) const
+{
+    if ((finiteTimeRequired_ && !std::isfinite(timeSeconds)) || outPose.size() != joints.size())
+        return false;
+    for (std::size_t output = 0; output < joints.size(); ++output)
+        if (!sampleJoint(timeSeconds, joints[output], outPose[output]))
+            return false;
+    return true;
+}
+
+bool PreparedClipSampler::sampleJoint(
+    float timeSeconds, std::uint32_t joint, JointTransform& output) const
+{
+    if ((finiteTimeRequired_ && !std::isfinite(timeSeconds)))
+        return false;
+    const auto time = clampTime(*clip_, timeSeconds);
+    auto channel = std::lower_bound(jointChannels_.begin(),
+        jointChannels_.end(),
+        joint,
+        [&](std::size_t index, std::uint32_t value) {
+            return clip_->channels[index].jointIndex < value;
+        });
+    for (; channel != jointChannels_.end() && clip_->channels[*channel].jointIndex == joint;
+        ++channel)
+        sampleIntoJoint(clip_->channels[*channel],
+            time,
+            static_cast<SamplePath>(channelPlans_[*channel] & kSamplePathMask),
+            (channelPlans_[*channel] & kSortedKeys) != 0,
+            output);
+    return true;
 }
 
 /// Determine the joint count a clip targets (max jointIndex + 1), so the

@@ -17,7 +17,12 @@ struct RenderSpatialTelemetry {
 // resolve a GameObject or invoke a component, even through a cached context.
 class RenderSpatialIndex final {
 public:
-    explicit RenderSpatialIndex(std::size_t capacity) { reserve(capacity); }
+    explicit RenderSpatialIndex(std::size_t capacity, core::storage::Storage storage = {})
+        : entries_(core::storage::cpuStorage(std::move(storage))),
+          tree_(entries_.get_allocator().storage())
+    {
+        reserve(capacity);
+    }
 
     void reserve(std::size_t capacity)
     {
@@ -133,11 +138,11 @@ private:
     };
 
     struct Sink final : scene3d::BvhQuerySink {
-        explicit Sink(core::pmr::Vector<Entry>& entries) : entries(entries) {}
+        explicit Sink(core::storage::Vector<Entry>& entries) : entries(entries) {}
 
         void accept(const scene3d::BvhLeaf& leaf) override { entries[leaf.handle].visible = true; }
 
-        core::pmr::Vector<Entry>& entries;
+        core::storage::Vector<Entry>& entries;
     };
 
     Entry& require(RenderObjectId id)
@@ -148,7 +153,7 @@ private:
         return entries_[id.slot];
     }
 
-    core::pmr::Vector<Entry> entries_{&core::defaultCpuMemoryResource()};
+    core::storage::Vector<Entry> entries_;
     scene3d::DynamicAabbTree tree_;
     RenderSpatialTelemetry telemetry_;
     std::optional<std::array<float, 16>> lastMatrix_;

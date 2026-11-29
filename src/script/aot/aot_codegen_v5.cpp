@@ -557,7 +557,7 @@ public:
                 for (const auto& operand : operands_) {
                     line += "stack[sp++] = " + slotExpression(operand) + "; ";
                 }
-                line += "context.remainingInstructions += nativeSequenceEnd - ";
+                line += "context.remainingInstructionBudget() += nativeSequenceEnd - ";
                 line += std::to_string(pc);
                 line += loop_ ? "u; goto aot_replay_pc_" : "u; goto aot_pc_";
                 line += std::to_string(pc);
@@ -615,7 +615,7 @@ public:
                 }
                 // Replay only the failing index operation. Its completed pure
                 // prefix and exact carriers are reconstructed above.
-                line += "context.remainingInstructions += nativeSequenceEnd - ";
+                line += "context.remainingInstructionBudget() += nativeSequenceEnd - ";
                 line += std::to_string(pc);
                 line += loop_ ? "u; goto aot_replay_pc_" : "u; goto aot_pc_";
                 line += std::to_string(pc);
@@ -725,13 +725,13 @@ public:
                 invocation += "} if (!" + name + "_taken) { ";
                 for (const auto& operand : operands_)
                     invocation += "stack[sp++] = " + slotExpression(operand) + "; ";
-                invocation += "context.remainingInstructions += nativeSequenceEnd - ";
+                invocation += "context.remainingInstructionBudget() += nativeSequenceEnd - ";
                 invocation += std::to_string(pc);
                 invocation += "u; goto aot_replay_pc_";
                 invocation += std::to_string(pc);
                 invocation += "; } const auto* " + name + "_ptr = " + name
                     + "_result.scalarPointer<int>(); if (!" + name
-                    + "_ptr || (error && error->code != ScriptDiagnosticCode::None)) { context.remainingInstructions += nativeSequenceEnd - ";
+                    + "_ptr || (error && error->code != ScriptDiagnosticCode::None)) { context.remainingInstructionBudget() += nativeSequenceEnd - ";
                 invocation += std::to_string(pc + 1u);
                 invocation +=
                     "u; goto aot_exception_dispatch; } const int " + name + " = *" + name + "_ptr;";
@@ -905,7 +905,8 @@ public:
                     }
                     line += " if (!";
                     line += name;
-                    line += "_result.ok()) { context.remainingInstructions += nativeSequenceEnd - ";
+                    line +=
+                        "_result.ok()) { context.remainingInstructionBudget() += nativeSequenceEnd - ";
                     line += std::to_string(pc + 1u);
                     line += "u; if (error != nullptr) { error->code = ";
                     line += name;
@@ -1007,8 +1008,8 @@ public:
             return start_;
         source += budgetProven_ ? " { "
             : loop_
-            ? "    if (context.remainingInstructions >= "
-            : "    if (context.operationBoundary == nullptr && frame == &localFrame && context.remainingInstructions >= ";
+            ? "    if (context.remainingInstructionBudget() >= "
+            : "    if (context.operationBoundary == nullptr && frame == &localFrame && context.remainingInstructionBudget() >= ";
         if (!budgetProven_) {
             source += std::to_string(end_ - start_);
             source += "u) { ";
@@ -1063,7 +1064,7 @@ public:
         source += guards_;
         source += " if (!(";
         source += condition_.empty() ? "true" : condition_;
-        source += ") || context.remainingInstructions < ";
+        source += ") || context.remainingInstructionBudget() < ";
         source += std::to_string(operationCount);
         source += "u) return false; ";
         source += "if (!context.enterLeafFunction(";
@@ -1129,7 +1130,7 @@ private:
         source += guards;
         source += "if (!(";
         source += condition_.empty() ? "true" : condition_;
-        source += ") || context.remainingInstructions < ";
+        source += ") || context.remainingInstructionBudget() < ";
         source += std::to_string(operationCount);
         source += "u) return false; if (!context.enterLeafFunction(";
         source += quote(function.id);
@@ -1144,7 +1145,7 @@ private:
     {
         source += "constexpr std::size_t nativeSequenceEnd = ";
         source += std::to_string(end_);
-        source += "u; context.remainingInstructions -= ";
+        source += "u; context.remainingInstructionBudget() -= ";
         source += std::to_string(end_ - start_);
         source += "u;\n";
         source += body_;
@@ -1237,8 +1238,8 @@ public:
     {
         source += budgetProven ? "{ "
             : loop
-            ? "if (context.remainingInstructions >= 8u) { "
-            : "if (context.operationBoundary == nullptr && frame == &localFrame && context.remainingInstructions >= 8u) { ";
+            ? "if (context.remainingInstructionBudget() >= 8u) { "
+            : "if (context.operationBoundary == nullptr && frame == &localFrame && context.remainingInstructionBudget() >= 8u) { ";
         source += "ScriptSemanticRuntime::IntegerIndexUpdate update; int previous; ";
         const String owner(
             std::to_string(operations[pc]->a).c_str(), &core::defaultCpuMemoryResource());
@@ -1255,7 +1256,7 @@ public:
         source += ">(previous, ";
         source += std::to_string(operations[pc + 5u]->i64);
         source +=
-            "); if (changed.ok()) { context.remainingInstructions -= 8u; update.commit(static_cast<int>(changed.value.integer())); context.commitSideEffect(resume, ";
+            "); if (changed.ok()) { context.remainingInstructionBudget() -= 8u; update.commit(static_cast<int>(changed.value.integer())); context.commitSideEffect(resume, ";
         source += std::to_string(pc + 7u);
         source += "u); goto aot_pc_";
         source += std::to_string(pc + 8u);
@@ -1564,7 +1565,7 @@ void emitScalarFunction(String& source,
         "    struct Scope { DirectNativeExecutionContext& context; ~Scope() { context.leaveNativeFunction(); } } scope { context };\n";
     if (localBudget)
         source +=
-            "std::uint64_t nativeBudget = context.remainingInstructions; struct BudgetScope { DirectNativeExecutionContext& context; std::uint64_t& remaining; ~BudgetScope() { context.remainingInstructions = remaining; } } budgetScope { context, nativeBudget };\n";
+            "std::uint64_t nativeBudget = context.remainingInstructionBudget(); struct BudgetScope { DirectNativeExecutionContext& context; std::uint64_t& remaining; ~BudgetScope() { context.remainingInstructionBudget() = remaining; } } budgetScope { context, nativeBudget };\n";
     source += "    int locals[";
     source += std::to_string(std::max(1, function.localCount));
     source += "]{};\n";
@@ -1599,7 +1600,7 @@ void emitScalarFunction(String& source,
         source += "aot_scalar_pc_";
         source += std::to_string(pc);
         source += ": {\n";
-        const char* counter = localBudget ? "nativeBudget" : "context.remainingInstructions";
+        const char* counter = localBudget ? "nativeBudget" : "context.remainingInstructionBudget()";
         source += "        if (";
         source += counter;
         source +=
@@ -1840,7 +1841,8 @@ public:
             return pc;
         source += "    if (";
         source += pristineLeafCallGate();
-        source += " && context.remainingInstructions >= 3u) { const Value& receiver = locals[";
+        source +=
+            " && context.remainingInstructionBudget() >= 3u) { const Value& receiver = locals[";
         source += std::to_string(operations[pc]->a);
         source +=
             "].boxed(); const auto* instance = checkedValuePayload<arp::reflection::instance>(receiver); if (instance && instance->alive() && instance->class_()) { const auto& actualClass = instance->class_()->name(); constexpr std::size_t count = ";
@@ -1850,10 +1852,10 @@ public:
         for (const auto& candidate : candidates) {
             source += "if (actualClass == ";
             source += quote(candidate.schema->className);
-            source += ") { context.remainingInstructions -= 3u; ";
+            source += ") { context.remainingInstructionBudget() -= 3u; ";
             emitLeafCallResult(
                 source, symbols[candidate.functionIndex], "leafArgs.data()", "nullptr", pc + 3u);
-            source += "context.remainingInstructions += 3u; } ";
+            source += "context.remainingInstructionBudget() += 3u; } ";
         }
         source += "} }\n";
         return pc + 3u;
@@ -1882,17 +1884,17 @@ public:
             return pc;
         source += "if (";
         source += pristineLeafCallGate();
-        source += " && context.remainingInstructions >= 2u) { const auto* closure = locals[";
+        source += " && context.remainingInstructionBudget() >= 2u) { const auto* closure = locals[";
         source += std::to_string(operations[pc]->a);
         source += "].closure(); if (closure && closure->captures.size() == ";
         source += std::to_string(call.closureCaptureCount);
         source += "u) { constexpr std::size_t count = ";
         source += std::to_string(call.b);
         source +=
-            "u; const std::size_t leafBase = sp - count; context.remainingInstructions -= 2u; ";
+            "u; const std::size_t leafBase = sp - count; context.remainingInstructionBudget() -= 2u; ";
         emitLeafCallResult(
             source, symbols[target], "stack.data() + leafBase", "&closure->captures", pc + 2u);
-        source += "context.remainingInstructions += 2u; } }\n";
+        source += "context.remainingInstructionBudget() += 2u; } }\n";
         return pc + 2u;
     }
 };
@@ -2006,7 +2008,7 @@ public:
             body += std::to_string(pc);
             body += ":;\n";
             if (pc == header && iterationBudget) {
-                body += "if (context.remainingInstructions < ";
+                body += "if (context.remainingInstructionBudget() < ";
                 body += std::to_string(last - header + 1u);
                 body += "u) goto aot_replay_pc_";
                 body += std::to_string(header);
@@ -2045,7 +2047,7 @@ public:
                     stringDestinations.push_back(destination);
                 const auto site = std::to_string(destination);
                 if (!iterationBudget) {
-                    body += "if (context.remainingInstructions < 4u) goto aot_replay_pc_";
+                    body += "if (context.remainingInstructionBudget() < 4u) goto aot_replay_pc_";
                     body += std::to_string(pc);
                     body += "; ";
                 }
@@ -2067,7 +2069,7 @@ public:
                 body += quote(operations[pc + 1u]->text);
                 body += ")) goto aot_replay_pc_";
                 body += std::to_string(pc);
-                body += "; } context.remainingInstructions -= 4u; goto aot_pc_";
+                body += "; } context.remainingInstructionBudget() -= 4u; goto aot_pc_";
                 body += std::to_string(pc + 4u);
                 body += ";\n";
                 pc += 4u;
@@ -2079,7 +2081,7 @@ public:
                 const int key = static_cast<std::int32_t>(packed >> 32u);
                 const int value = static_cast<std::int32_t>(packed);
                 if (!iterationBudget) {
-                    body += "if (context.remainingInstructions < 2u) goto aot_replay_pc_";
+                    body += "if (context.remainingInstructionBudget() < 2u) goto aot_replay_pc_";
                     body += std::to_string(pc);
                     body += "; ";
                 }
@@ -2091,7 +2093,7 @@ public:
                 body += "; ++index; locals[";
                 body += std::to_string(operation.b);
                 body +=
-                    "] = ScriptScalar(index); --context.remainingInstructions; auto step = ScriptSemanticRuntime::rangeNextCollectionStep(locals[";
+                    "] = ScriptScalar(index); --context.remainingInstructionBudget(); auto step = ScriptSemanticRuntime::rangeNextCollectionStep(locals[";
                 body += std::to_string(operation.a);
                 body +=
                     "], index); if (!step.ok()) { if (error) { error->code = step.code; error->message = \"range over non-iterable\"; } goto aot_exception_dispatch; } ";
@@ -2105,7 +2107,7 @@ public:
                     body += std::to_string(value);
                     body += "] = std::move(step.value); ";
                 }
-                body += "--context.remainingInstructions; if (!step.hasMore) goto aot_pc_";
+                body += "--context.remainingInstructionBudget(); if (!step.hasMore) goto aot_pc_";
                 body += std::to_string(operations[pc + 1u]->a);
                 body += "; } goto aot_pc_";
                 body += std::to_string(pc + 2u);
@@ -2113,11 +2115,11 @@ public:
                 pc += 2u;
             } else if (operations[pc]->opcode == TypedIrOpcode::Jump) {
                 if (!iterationBudget) {
-                    body += "if (context.remainingInstructions == 0u) goto aot_replay_pc_";
+                    body += "if (context.remainingInstructionBudget() == 0u) goto aot_replay_pc_";
                     body += std::to_string(pc);
                     body += "; ";
                 }
-                body += "--context.remainingInstructions; goto aot_pc_";
+                body += "--context.remainingInstructionBudget(); goto aot_pc_";
                 body += std::to_string(operations[pc]->a);
                 body += ";\n";
                 ++pc;
@@ -2168,8 +2170,14 @@ public:
                 }
                 continue;
             }
-            if (localBudget && body.compare(pos, 29u, "context.remainingInstructions") == 0) {
-                body.replace(pos, 29u, "native_loop_remaining");
+            if (localBudget
+                && body.compare(pos,
+                       std::string_view("context.remainingInstructionBudget()").size(),
+                       "context.remainingInstructionBudget()")
+                    == 0) {
+                body.replace(pos,
+                    std::string_view("context.remainingInstructionBudget()").size(),
+                    "native_loop_remaining");
                 pos += 21u;
                 continue;
             }
@@ -2276,7 +2284,7 @@ public:
         }
         if (localBudget) {
             source +=
-                "std::uint64_t native_loop_remaining = context.remainingInstructions; struct NativeLoopBudgetScope { DirectNativeExecutionContext& context; std::uint64_t& remaining; ~NativeLoopBudgetScope() { context.remainingInstructions = remaining; } } native_loop_budget_scope { context, native_loop_remaining };\n";
+                "std::uint64_t native_loop_remaining = context.remainingInstructionBudget(); struct NativeLoopBudgetScope { DirectNativeExecutionContext& context; std::uint64_t& remaining; ~NativeLoopBudgetScope() { context.remainingInstructionBudget() = remaining; } } native_loop_budget_scope { context, native_loop_remaining };\n";
         }
         for (std::size_t slot = 0; slot < bindings.kinds.size(); ++slot) {
             if (!bindings.contains(static_cast<int>(slot)))
@@ -2322,7 +2330,8 @@ void emitFunction(String& source,
     const core::pmr::Vector<String>& scalarSymbols,
     const core::pmr::Vector<std::uint8_t>& scalarCandidates,
     const core::pmr::Vector<std::uint8_t>& leafCandidates,
-    const String& functionIdentity)
+    const String& functionIdentity,
+    bool hybrid = false)
 {
     const auto& function = module.functions[functionIndex];
     const auto operations = flatten(function);
@@ -2352,6 +2361,8 @@ void emitFunction(String& source,
         });
     source += "Value ";
     source += symbols[functionIndex];
+    if (hybrid)
+        source += "_native";
     source +=
         "(DirectNativeExecutionContext& context, const Value* args, std::size_t argCount, DirectNativeResumeStateV5* suppliedResume, VmError* error) {\n";
     if (function.isGenerator) {
@@ -2606,15 +2617,16 @@ void emitFunction(String& source,
         source += ":\n";
         source +=
             "    if (context.operationBoundary != nullptr && !synchronizeFrameRoots()) return makeNil();\n";
-        NativeScalarLoop::emit(source,
-            module,
-            function,
-            operations,
-            scalarEntryTargets,
-            indexReads.sources,
-            leafCandidates,
-            symbols,
-            pc);
+        if (!hybrid)
+            NativeScalarLoop::emit(source,
+                module,
+                function,
+                operations,
+                scalarEntryTargets,
+                indexReads.sources,
+                leafCandidates,
+                symbols,
+                pc);
         if (!hasHandlerState && !function.isGenerator
             && NativeIndexUpdateSpan::matches(operations, pc)
             && std::none_of(scalarEntryTargets.begin() + pc + 1u,
@@ -2638,7 +2650,7 @@ void emitFunction(String& source,
             && scalarEntryTargets[pc + 1u] == 0u
             && privateIndexedLocal(operations, operations[pc + 1u]->a)) {
             source +=
-                "    if (context.operationBoundary == nullptr && frame == &localFrame && context.remainingInstructions >= 2u) { ExecutionSlotStackView operands(stack.data(), sp, stack.size()); ";
+                "    if (context.operationBoundary == nullptr && frame == &localFrame && context.remainingInstructionBudget() >= 2u) { ExecutionSlotStackView operands(stack.data(), sp, stack.size()); ";
             const auto destination = operations[pc + 1u]->a;
             if (constructions.owners[pc] >= 0) {
                 const auto site = std::to_string(pc);
@@ -2660,7 +2672,8 @@ void emitFunction(String& source,
                 source += site;
                 source += " && frame->constructionBorrow_";
                 source += site;
-                source += ".commit(operands)) { context.remainingInstructions -= 2u; goto aot_pc_";
+                source +=
+                    ".commit(operands)) { context.remainingInstructionBudget() -= 2u; goto aot_pc_";
                 source += std::to_string(pc + 2u);
                 source += "; } ";
             }
@@ -2681,7 +2694,7 @@ void emitFunction(String& source,
                 source += std::to_string(destination);
                 source += " = false; ";
             }
-            source += "context.remainingInstructions -= 2u; goto aot_pc_";
+            source += "context.remainingInstructionBudget() -= 2u; goto aot_pc_";
             source += std::to_string(pc + 2u);
             source += "; } }\n";
             nativeSequenceEnd = pc + 2u;
@@ -2696,7 +2709,7 @@ void emitFunction(String& source,
             && privateStringLocal(operations, operations[pc + 3u]->a)) {
             const int destination = operations[pc + 3u]->a;
             source +=
-                "    if (context.operationBoundary == nullptr && frame == &localFrame && context.remainingInstructions >= 4u) { ";
+                "    if (context.operationBoundary == nullptr && frame == &localFrame && context.remainingInstructionBudget() >= 4u) { ";
             if (destination != operation.a) {
                 source += "std::string_view prefix; if (locals[";
                 source += std::to_string(operation.a);
@@ -2708,7 +2721,7 @@ void emitFunction(String& source,
             source += std::to_string(destination);
             source += destination != operation.a ? "], prefix, " : "], ";
             source += quote(operations[pc + 1u]->text);
-            source += ")) { context.remainingInstructions -= 4u; goto aot_pc_";
+            source += ")) { context.remainingInstructionBudget() -= 4u; goto aot_pc_";
             source += std::to_string(pc + 4u);
             source += "; } }\n";
             nativeSequenceEnd = pc + 4u;
@@ -2754,7 +2767,7 @@ void emitFunction(String& source,
             source += "frame->captureCanonicalHandlers(frame->handlers); ";
         source += "}\n";
         source +=
-            "    if (context.operationBoundary == nullptr) { if (context.remainingInstructions == 0u) { if (error != nullptr) { error->code = ScriptDiagnosticCode::ExecutionBudgetExceeded; error->message = \"DirectNative instruction budget exceeded\"; } return makeNil(); } --context.remainingInstructions; } else if (!context.beginOperation(";
+            "    if (context.operationBoundary == nullptr) { if (context.remainingInstructionBudget() == 0u) { if (error != nullptr) { error->code = ScriptDiagnosticCode::ExecutionBudgetExceeded; error->message = \"DirectNative instruction budget exceeded\"; } return makeNil(); } --context.remainingInstructionBudget(); } else if (!context.beginOperation(";
         source += quote(function.id);
         source += ", ";
         source += std::to_string(pc);
@@ -2863,19 +2876,19 @@ void emitFunction(String& source,
             source += "    { Value& slot = locals[";
             source += std::to_string(operation.a);
             source +=
-                "]; if (!slot.is<ScriptPointer>()) { auto cell = arp::core::makeShared<ScriptCell>(slot); slot = Value { ScriptPointer { cell } }; } stack[sp++] = slot; }\n";
+                "]; if (!slot.is<ScriptPointer>()) { auto cell = makeScriptCell(slot); slot = makeScriptPointer(ScriptPointer { cell }); } stack[sp++] = slot; }\n";
         } else if (opcode == TypedIrOpcode::AddrCapture) {
             source += "    if (frame->captures[";
             source += std::to_string(operation.a);
             source +=
-                "] == nullptr) { if (error != nullptr) { error->code = ScriptDiagnosticCode::NilDeref; error->message = \"DirectNative capture cell is null\"; } return makeNil(); } stack[sp++] = Value { ScriptPointer { frame->captures[";
+                "] == nullptr) { if (error != nullptr) { error->code = ScriptDiagnosticCode::NilDeref; error->message = \"DirectNative capture cell is null\"; } return makeNil(); } stack[sp++] = makeScriptPointer(ScriptPointer { frame->captures[";
             source += std::to_string(operation.a);
-            source += "] } };\n";
+            source += "] });\n";
         } else if (opcode == TypedIrOpcode::AddrGlobal) {
-            source += "    { Value& slot = context.globals[";
+            source += "    { Value& slot = context.globalValues()[";
             source += std::to_string(operation.a);
             source +=
-                "]; if (!slot.is<ScriptPointer>()) { auto cell = arp::core::makeShared<ScriptCell>(slot); slot = Value { ScriptPointer { cell } }; } stack[sp++] = slot; }\n";
+                "]; if (!slot.is<ScriptPointer>()) { auto cell = makeScriptCell(slot); slot = makeScriptPointer(ScriptPointer { cell }); } stack[sp++] = slot; }\n";
         } else if (opcode == TypedIrOpcode::Deref) {
             source +=
                 "    { const Value pointerValue = stack[--sp]; const auto* pointer = pointerValue.ptr<ScriptPointer>(); if (pointer == nullptr) { if (error != nullptr) { error->code = ScriptDiagnosticCode::NilDeref; error->message = \"DirectNative dereference requires a script pointer\"; } return makeNil(); } auto semantic = ScriptSemanticRuntime::dereference(*pointer);\n";
@@ -2891,18 +2904,17 @@ void emitFunction(String& source,
             source += std::to_string(pc);
             source += "u); }\n";
         } else if (opcode == TypedIrOpcode::LoadGlobal) {
-            source += "    stack[sp++] = context.globals[";
+            source += "    stack[sp++] = context.globalValues()[";
             source += std::to_string(operation.a);
             source += "];\n";
         } else if (opcode == TypedIrOpcode::StoreGlobal) {
-            source += "    context.globals[";
+            source += "    context.globalValues()[";
             source += std::to_string(operation.a);
             source += "] = stack[--sp];\n";
         } else if (opcode == TypedIrOpcode::LoadModule) {
-            source +=
-                "    stack[sp++] = Value { DirectNativeModuleReferenceV5 { arp::core::pmr::String(";
+            source += "    stack[sp++] = makeDirectNativeModuleReferenceV5(arp::core::pmr::String(";
             source += quote(operation.text);
-            source += ", &arp::core::defaultCpuMemoryResource()) } };\n";
+            source += ", &arp::core::defaultCpuMemoryResource()));\n";
         } else if (opcode == TypedIrOpcode::LoadModuleExport
             && !operation.callableBindingId.empty()) {
             source += "    /* module reference remains in the callable operand slot */\n";
@@ -3367,7 +3379,7 @@ void emitFunction(String& source,
             source += ", std::move(captures) }; closure.functionId = ";
             source += quote(operation.targetId);
             source +=
-                "; closure.aotModule = context.moduleDescriptor; closure.nativeContextOwner = context.lifetimeOwner; stack[sp++] = Value { std::move(closure) }; }\n";
+                "; closure.aotModule = context.moduleDescriptor; closure.nativeContextOwner = context.lifetimeOwner; Value callable = makeScriptClosure(std::move(closure)); if (context.retainCallable) context.retainCallable(context.retainCallableUserData, callable); stack[sp++] = std::move(callable); }\n";
         } else if (opcode == TypedIrOpcode::MakeClosure) {
             const int targetIndex = resolveFunctionIndex(module, operation.targetId);
             source += "    { constexpr std::size_t count = ";
@@ -3378,7 +3390,7 @@ void emitFunction(String& source,
             source += ", std::move(captures) }; closure.functionId = ";
             source += quote(operation.targetId);
             source +=
-                "; closure.aotModule = context.moduleDescriptor; closure.nativeContextOwner = context.lifetimeOwner; stack[sp++] = Value { std::move(closure) }; }\n";
+                "; closure.aotModule = context.moduleDescriptor; closure.nativeContextOwner = context.lifetimeOwner; Value callable = makeScriptClosure(std::move(closure)); if (context.retainCallable) context.retainCallable(context.retainCallableUserData, callable); stack[sp++] = std::move(callable); }\n";
         } else if (opcode == TypedIrOpcode::MakeMethodValue) {
             if (pc + 1u < operations.size()
                 && operations[pc + 1u]->opcode == TypedIrOpcode::CallValue
@@ -3397,7 +3409,7 @@ void emitFunction(String& source,
                         + callbackNumber(resolveFunctionIndex(module, method->second)) + ";\n";
                 }
                 source +=
-                    "    if (methodIndex < 0) { if (error) { error->code = ScriptDiagnosticCode::AotArtifactInvalid; error->message = \"CheckedCallback/1 method class is outside the module\"; } goto aot_exception_dispatch; } ScriptMethod method{methodIndex, std::move(receiver)}; method.aotModule = context.moduleDescriptor; method.nativeContextOwner = context.lifetimeOwner; stack[sp++] = Value{std::move(method)}; }\n";
+                    "    if (methodIndex < 0) { if (error) { error->code = ScriptDiagnosticCode::AotArtifactInvalid; error->message = \"CheckedCallback/1 method class is outside the module\"; } goto aot_exception_dispatch; } ScriptMethod method{methodIndex, std::move(receiver)}; method.aotModule = context.moduleDescriptor; method.nativeContextOwner = context.lifetimeOwner; Value callable = makeScriptMethod(std::move(method)); if (context.retainCallable) context.retainCallable(context.retainCallableUserData, callable); stack[sp++] = std::move(callable); }\n";
             }
         } else if (opcode == TypedIrOpcode::CallValue
             && operation.closureCaptureCount == kScriptMethodProvenanceCaptureCount
@@ -3484,6 +3496,10 @@ void emitFunction(String& source,
                 source += std::to_string(operation.closureCaptureCount);
                 source +=
                     "u) { if (error != nullptr) { error->code = ScriptDiagnosticCode::AotArtifactInvalid; error->message = \"DirectNative closure value does not match proven target\"; } return makeNil(); } struct CaptureScope { DirectNativeExecutionContext& context; const arp::core::pmr::Vector<std::shared_ptr<ScriptCell>>* previous; ~CaptureScope() { context.activeCaptures = previous; } } captureScope { context, context.activeCaptures }; context.activeCaptures = &closure->captures; const Value result = ";
+                if (hybrid) {
+                    source +=
+                        "closure->route.invoke ? closure->route.invoke(closure->route.generation, closure->route.functionId, materializeExecutionSlots(stack, sp, count).data(), count, &closure->captures, false, error) : ";
+                }
                 source += symbols[targetIndex];
                 source += "(context, materializeExecutionSlots(stack, sp, count).data(), count, ";
                 source += target->isGenerator ? "nullptr" : "&frame->childResume";
@@ -3715,6 +3731,16 @@ void emitCheckedCallbacks(
                     module, signature.parameters[index], "args[" + callbackNumber(index) + "]")
                 + ")) return reject();\n";
         source +=
+            "    if (const auto* closure = checkedValuePayload<ScriptClosure>(callable); closure && closure->route.invoke) return closure->route.invoke(closure->route.generation, closure->route.functionId, args, "
+            + callbackNumber(signature.parameters.size())
+            + "u, &closure->captures, false, error);\n";
+        source +=
+            "    if (const auto* method = checkedValuePayload<ScriptMethod>(callable); method && method->route.invoke) { std::array<Value, "
+            + callbackNumber(signature.parameters.size() + 1u)
+            + "> values; values[0] = method->receiver; for (std::size_t i = 0; i < "
+            + callbackNumber(signature.parameters.size())
+            + "u; ++i) values[i+1u] = args[i]; return method->route.invoke(method->route.generation, method->route.functionId, values.data(), values.size(), nullptr, false, error); }\n";
+        source +=
             "    Value result; bool invoked = false; if (callable.is<HostCallable>()) { if (!context.invokeSynchronousHostCallback(callable, args, "
             + callbackNumber(signature.parameters.size())
             + "u, result, error)) return makeNil(); invoked = true; }\n";
@@ -3797,12 +3823,15 @@ String platformYaml(AotPlatform platforms)
 
 } // namespace
 
-ScriptResult verifyDirectNativeControlFlowV5(const TypedIrModule& module)
+ScriptResult verifyDirectNativeControlFlowV5(
+    const TypedIrModule& module, const char* onlyFunctionId)
 {
     const auto validation = validateTypedIr(module);
     if (!validation.ok())
         return validation;
     for (const auto& function : module.functions) {
+        if (onlyFunctionId && function.id != onlyFunctionId)
+            continue;
         if (function.signature.variadic)
             return unsupported(function, nullptr, "variadic ABI is not proven");
         if (!function.safepoints.empty() && !function.isGenerator)
@@ -3947,7 +3976,8 @@ DirectNativeGeneratedModuleV5 generateDirectNativeModuleV5(
     const TypedIrModule& module, const DirectNativeCodegenOptionsV5& options)
 {
     DirectNativeGeneratedModuleV5 result;
-    const auto proof = verifyDirectNativeControlFlowV5(module);
+    const bool hybrid = options.hybridContract != nullptr;
+    const auto proof = hybrid ? validateTypedIr(module) : verifyDirectNativeControlFlowV5(module);
     if (!proof.ok()) {
         result.error = proof.diagnostic();
         return result;
@@ -3968,12 +3998,29 @@ DirectNativeGeneratedModuleV5 generateDirectNativeModuleV5(
                 &core::defaultCpuMemoryResource())};
         return result;
     }
+    core::pmr::Vector<std::uint8_t> nativeCandidates(module.functions.size(), 1u);
+    if (hybrid) {
+        for (std::size_t index = 0; index < module.functions.size(); ++index) {
+            const auto* contract = options.hybridContract->find(module.functions[index].id);
+            if (!contract) {
+                result.error = ScriptDiagnostic{
+                    ScriptDiagnosticCode::AotArtifactInvalid, "ARP-HYBRID-CODEGEN-CONTRACT"};
+                return result;
+            }
+            nativeCandidates[index] = module.functions[index].id != module.moduleInitFunctionId
+                && !contract->interpreterChain
+                && verifyDirectNativeControlFlowV5(module, module.functions[index].id.c_str()).ok();
+        }
+    }
     // Delegation graphs may be cyclic. The runtime enters every generated
     // function through DirectNativeExecutionContext::enterFunction, so the
     // declared recursion budget is the authoritative bound. Rejecting a
     // statically discovered cycle here duplicated that runtime contract and
     // incorrectly excluded budgeted recursive generators.
     for (const auto& function : module.functions) {
+        if (hybrid
+            && !nativeCandidates[static_cast<std::size_t>(&function - module.functions.data())])
+            continue;
         const auto yieldFromProof = validateNativeYieldFromShape(module, function);
         if (!yieldFromProof.ok()) {
             result.error = yieldFromProof.diagnostic();
@@ -4041,6 +4088,10 @@ DirectNativeGeneratedModuleV5 generateDirectNativeModuleV5(
     String artifactSeed(options.packageIdentity, &core::defaultCpuMemoryResource());
     artifactSeed += "\n";
     artifactSeed += kDirectNativeLoweringRevisionV5;
+    if (hybrid) {
+        artifactSeed += "hybrid/1";
+        artifactSeed += options.hybridContract->compatibilityHash;
+    }
     artifactSeed += "\n";
     artifactSeed += module.fingerprint;
     artifactSeed += "\n";
@@ -4061,7 +4112,9 @@ DirectNativeGeneratedModuleV5 generateDirectNativeModuleV5(
     manifestModule.budget = options.budget;
     manifestModule.pluginDependencies = options.pluginDependencies;
     manifestModule.globalCount = static_cast<std::size_t>(module.globalCount);
-    manifestModule.moduleInitFunctionId = module.moduleInitFunctionId;
+    manifestModule.moduleInitFunctionId = hybrid ? String{} : module.moduleInitFunctionId;
+    if (hybrid)
+        manifestModule.hybridCompatibilityHash = options.hybridContract->compatibilityHash;
 
     core::pmr::Vector<String> symbols{&core::defaultCpuMemoryResource()};
     const auto moduleSymbol = symbolPart(module.moduleId);
@@ -4081,6 +4134,12 @@ DirectNativeGeneratedModuleV5 generateDirectNativeModuleV5(
         identitySeed += function.signatureHash;
         function.functionIdentity = sha256(identitySeed);
         function.entrySymbol = symbol;
+        if (hybrid) {
+            function.implementationHash =
+                options.hybridContract->find(function.functionId)->implementationHash;
+            function.routeSlot = index;
+            function.entrySymbol += "_native";
+        }
         function.osrCapability =
             AotOsrCapability::FunctionBoundary | AotOsrCapability::OperationBoundary;
         if (module.functions[index].isGenerator)
@@ -4118,7 +4177,9 @@ DirectNativeGeneratedModuleV5 generateDirectNativeModuleV5(
     result.source += "\n#include \"script/runtime/module_exports.h\"\n";
     result.source +=
         "\n#include \"script/runtime/semantic_runtime.h\"\n#include \"script/aot/native_slot_operations.h\"\n#include \"script/runtime/execution_slot_values.h\"\n#include <array>\n#include <cstring>\n#include <limits>\n#include <string_view>\n#include <utility>\n\nnamespace {\nusing namespace arp::script;\n";
-    const auto scalarCandidates = scalarFunctionCandidates(module);
+    auto scalarCandidates = scalarFunctionCandidates(module);
+    if (hybrid)
+        std::fill(scalarCandidates.begin(), scalarCandidates.end(), 0u);
     core::pmr::Vector<String> scalarSymbols{&core::defaultCpuMemoryResource()};
     core::pmr::Vector<String> scalarNativeSymbols{&core::defaultCpuMemoryResource()};
     for (std::size_t index = 0; index < module.functions.size(); ++index) {
@@ -4144,6 +4205,14 @@ DirectNativeGeneratedModuleV5 generateDirectNativeModuleV5(
         result.source +=
             "(DirectNativeExecutionContext&, const std::int64_t*, std::size_t, std::int64_t*, VmError*);\n";
     }
+    if (hybrid) {
+        for (std::size_t index = 0; index < module.functions.size(); ++index) {
+            result.source += "Value " + symbols[index]
+                + "(DirectNativeExecutionContext& context, const Value* args, std::size_t count, DirectNativeResumeStateV5*, VmError* error) { "
+                  "if (!context.functionRoute) { if (error) { error->code = ScriptDiagnosticCode::AotSwitchUnsupported; error->message = \"ARP-HYBRID-ROUTER-MISSING\"; } return makeNil(); } return context.functionRoute(context.functionRouteUserData, "
+                + callbackNumber(index) + "u, args, count, context.activeCaptures, error); }\n";
+        }
+    }
     emitCheckedCallbacks(result.source, module, symbols);
     for (std::size_t index = 0; index < module.functions.size(); ++index) {
         if (scalarCandidates[index] != 0u)
@@ -4157,7 +4226,7 @@ DirectNativeGeneratedModuleV5 generateDirectNativeModuleV5(
     }
     core::pmr::Vector<std::uint8_t> leafCandidates(
         module.functions.size(), 0u, &core::defaultCpuMemoryResource());
-    for (std::size_t index = 0; index < module.functions.size(); ++index) {
+    for (std::size_t index = 0; index < module.functions.size() && !hybrid; ++index) {
         const auto& function = module.functions[index];
         const auto operations = flatten(function);
         core::pmr::Vector<std::uint8_t> targets(
@@ -4167,16 +4236,23 @@ DirectNativeGeneratedModuleV5 generateDirectNativeModuleV5(
             leafCandidates[index] = 1u;
     }
     for (std::size_t index = 0; index < module.functions.size(); ++index)
-        emitFunction(result.source,
-            module,
-            index,
-            symbols,
-            scalarSymbols,
-            scalarCandidates,
-            leafCandidates,
-            result.manifest.modules[0].functions[index].functionIdentity);
-    result.source += "static const AotFunctionDescriptorV5 functions[] = {\n";
+        if (nativeCandidates[index])
+            emitFunction(result.source,
+                module,
+                index,
+                symbols,
+                scalarSymbols,
+                scalarCandidates,
+                leafCandidates,
+                result.manifest.modules[0].functions[index].functionIdentity,
+                hybrid);
+    const auto nativeCount =
+        static_cast<std::size_t>(std::count(nativeCandidates.begin(), nativeCandidates.end(), 1u));
+    result.source += "static const std::array<AotFunctionDescriptorV5, "
+        + callbackNumber(nativeCount) + "> functions = {{\n";
     for (std::size_t index = 0; index < module.functions.size(); ++index) {
+        if (!nativeCandidates[index])
+            continue;
         const auto& function = result.manifest.modules[0].functions[index];
         result.source += "    {";
         result.source += quote(function.functionId);
@@ -4188,14 +4264,22 @@ DirectNativeGeneratedModuleV5 generateDirectNativeModuleV5(
         result.source += quote(function.entrySymbol);
         result.source += ", &";
         result.source += symbols[index];
+        if (hybrid)
+            result.source += "_native";
         result.source +=
             ", kDirectNativeEntryAbiVersion, AotFunctionExecutionKind::DirectNative, AotOsrCapability::FunctionBoundary | AotOsrCapability::OperationBoundary";
         if (module.functions[index].isGenerator)
             result.source += " | AotOsrCapability::Resumable";
+        if (hybrid) {
+            result.source += ", "
+                + quote(
+                    options.hybridContract->find(module.functions[index].id)->implementationHash)
+                + ", " + callbackNumber(index) + "u";
+        }
         result.source += "},\n";
     }
     if (!module.globals.empty()) {
-        result.source += "};\nstatic const AotModuleExportV5 exports[] = {\n";
+        result.source += "}};\nstatic const AotModuleExportV5 exports[] = {\n";
         for (const auto& global : module.globals) {
             result.source += "    {";
             result.source += quote(global.name);
@@ -4205,7 +4289,7 @@ DirectNativeGeneratedModuleV5 generateDirectNativeModuleV5(
         }
     }
     const auto& manifestModuleRef = result.manifest.modules[0];
-    result.source += "};\n";
+    result.source += module.globals.empty() ? "}};\n" : "};\n";
     if (!manifestModuleRef.pluginDependencies.empty()) {
         for (std::size_t index = 0; index < manifestModuleRef.pluginDependencies.size(); ++index) {
             const auto& dependency = manifestModuleRef.pluginDependencies[index];
@@ -4280,12 +4364,12 @@ DirectNativeGeneratedModuleV5 generateDirectNativeModuleV5(
     result.source += std::to_string(options.budget.maxContinuationFrames);
     result.source += "u, ";
     result.source += std::to_string(options.budget.maxMemoryBytes);
-    result.source += "u}, nullptr, 0u, functions, ";
-    result.source += std::to_string(module.functions.size());
+    result.source += "u}, nullptr, 0u, functions.data(), ";
+    result.source += std::to_string(nativeCount);
     result.source += "u, ";
     result.source += std::to_string(module.globalCount);
     result.source += "u, ";
-    result.source += manifestModuleRef.moduleInitFunctionId.empty()
+    result.source += hybrid || manifestModuleRef.moduleInitFunctionId.empty()
         ? "nullptr"
         : quote(manifestModuleRef.moduleInitFunctionId);
     result.source += ", ";
@@ -4302,6 +4386,8 @@ DirectNativeGeneratedModuleV5 generateDirectNativeModuleV5(
         result.source += std::to_string(manifestModuleRef.pluginDependencies.size());
         result.source += "u";
     }
+    if (hybrid)
+        result.source += ", " + quote(options.hybridContract->compatibilityHash);
     result.source += "}};\n";
     result.source +=
         "static const AotPackageDescriptorV5 package = {kAotContractVersion, kAotPackageManifestType, ";
@@ -4322,6 +4408,15 @@ DirectNativeGeneratedModuleV5 generateDirectNativeModuleV5(
     result.source += descriptorSymbol;
     result.source += "() { return &modules[0]; }\n";
 
+    if (hybrid) {
+        auto& nativeFunctions = result.manifest.modules[0].functions;
+        nativeFunctions.erase(std::remove_if(nativeFunctions.begin(),
+                                  nativeFunctions.end(),
+                                  [&](const auto& function) {
+                                      return !nativeCandidates[function.routeSlot];
+                                  }),
+            nativeFunctions.end());
+    }
     result.manifestYaml = "type: arp.script.aot-package/v1\ncontract-version: 5\npackage: ";
     result.manifestYaml += options.packageId;
     result.manifestYaml += "\npackage-version: ";
@@ -4398,7 +4493,11 @@ DirectNativeGeneratedModuleV5 generateDirectNativeModuleV5(
             }
         }
     }
-    result.manifestYaml += "\n    functions:\n";
+    if (hybrid)
+        result.manifestYaml +=
+            "\n    hybrid-compatibility-hash: " + manifestModuleRef.hybridCompatibilityHash;
+    result.manifestYaml +=
+        manifestModuleRef.functions.empty() ? "\n    functions: []\n" : "\n    functions:\n";
     for (const auto& function : manifestModuleRef.functions) {
         result.manifestYaml += "      - id: ";
         result.manifestYaml += function.functionId;
@@ -4406,6 +4505,10 @@ DirectNativeGeneratedModuleV5 generateDirectNativeModuleV5(
         result.manifestYaml += function.functionIdentity;
         result.manifestYaml += "\n        signature-hash: ";
         result.manifestYaml += function.signatureHash;
+        if (hybrid) {
+            result.manifestYaml += "\n        implementation-hash: " + function.implementationHash;
+            result.manifestYaml += "\n        route-slot: " + callbackNumber(function.routeSlot);
+        }
         result.manifestYaml += "\n        entry: ";
         result.manifestYaml += function.entrySymbol;
         result.manifestYaml += "\n        entry-abi-version: ";

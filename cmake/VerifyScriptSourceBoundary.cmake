@@ -9,7 +9,10 @@ if(EXISTS "${retired_legacy_dir}")
         "Retired Script Legacy source directory must not exist: ${retired_legacy_entries}")
 endif()
 
-set(boundary_files)
+file(GLOB_RECURSE hybrid_sources
+    "${SOURCE_ROOT}/src/script/hybrid/*.h"
+    "${SOURCE_ROOT}/src/script/hybrid/*.cpp")
+set(boundary_files ${hybrid_sources})
 file(GLOB_RECURSE runtime_headers
     "${SOURCE_ROOT}/src/script/runtime/*.h")
 file(GLOB_RECURSE runtime_sources

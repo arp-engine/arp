@@ -10,7 +10,7 @@ endif()
 add_test(NAME arp_network_http_server_reflection_contract
     COMMAND ${Python3_EXECUTABLE} -X utf8 "${CMAKE_CURRENT_SOURCE_DIR}/scripts/reflection_contract_hash.py"
         --reflection "${CMAKE_CURRENT_BINARY_DIR}/generated/reflection/arp_network/arp_network.reflection.json"
-        --manifest "${CMAKE_CURRENT_SOURCE_DIR}/modules/arp.network_module.arpplugin")
+        --manifest "${CMAKE_CURRENT_SOURCE_DIR}/modules/network/network.arpplugin")
 
 add_executable(arp_http_server_example examples/network/http_server.cpp)
 target_link_libraries(arp_http_server_example PRIVATE arp_network)

@@ -22,6 +22,24 @@ static_assert(offsetof(DisplayTransferPushConstants, encodeSrgb) == 8);
 
 class DisplayTransferRenderer final {
 public:
+    static rhi::PipelineLayoutDesc vertexStreamPipelineLayoutDescription()
+    {
+        return pipelineLayoutDescription(rhi::ShaderStage::Fragment);
+    }
+
+private:
+    static rhi::PipelineLayoutDesc pipelineLayoutDescription(rhi::ShaderStage pushStages)
+    {
+        rhi::PipelineLayoutDesc layout;
+        layout.descriptorLayouts.push_back({"DisplayTransferInput",
+            {{0, rhi::DescriptorType::SampledTexture, rhi::ShaderStage::Fragment},
+                {1, rhi::DescriptorType::Sampler, rhi::ShaderStage::Fragment}}});
+        layout.descriptorSets.push_back({0, "DisplayTransferInput"});
+        layout.pushConstantRanges.push_back({pushStages, 0, sizeof(DisplayTransferPushConstants)});
+        return layout;
+    }
+
+public:
     void create(rhi::GpuDevice& device,
         core::StringView shaderPath,
         rhi::TextureFormat outputFormat,
@@ -29,7 +47,10 @@ public:
         std::uint32_t slots,
         rhi::semantics::TextureUvYTransform uvTransform)
     {
-        createImpl(device, shaderPath, outputFormat, extent, slots, uvTransform, nullptr);
+        const auto package = detail::makeGraphicsShaderPackage("DisplayTransfer",
+            core::pmr::String(shaderPath, &core::defaultCpuMemoryResource()),
+            sizeof(DisplayTransferPushConstants));
+        createImpl(device, outputFormat, extent, slots, uvTransform, package);
     }
 
     void create(rhi::GpuDevice& device,
@@ -48,17 +69,32 @@ public:
             preparation,
             rhi::ShaderStage::Vertex | rhi::ShaderStage::Fragment);
         require(prepared.success, prepared.diagnostics);
-        createImpl(device, shaderPath, outputFormat, extent, slots, uvTransform, &candidate);
+        createImpl(device, outputFormat, extent, slots, uvTransform, candidate);
+    }
+
+    // The ordered graphics issuer selects its shader artifact against the
+    // supplied layout before creating the pipeline. The linear target uses the
+    // RGBA8 format provided by that profile.
+    void createWithVertexStream(rhi::GpuDevice& device,
+        const rhi::ShaderPackageDesc& package,
+        core::SharedPtr<rhi::PipelineLayout> layout,
+        rhi::TextureFormat outputFormat,
+        rhi::Extent2D extent,
+        std::uint32_t slots,
+        rhi::semantics::TextureUvYTransform uvTransform)
+    {
+        require(bool(layout), "DISPLAY-TRANSFER-VERTEX-STREAM-LAYOUT");
+        createImpl(device, outputFormat, extent, slots, uvTransform, package, std::move(layout));
     }
 
 private:
     void createImpl(rhi::GpuDevice& device,
-        core::StringView shaderPath,
         rhi::TextureFormat outputFormat,
         rhi::Extent2D extent,
         std::uint32_t slots,
         rhi::semantics::TextureUvYTransform uvTransform,
-        const rhi::ShaderPackageDesc* preparedPackage)
+        const rhi::ShaderPackageDesc& package,
+        core::SharedPtr<rhi::PipelineLayout> vertexStreamLayout = {})
     {
         require(!device_ && slots > 0 && slots <= 8, "DISPLAY-TRANSFER-CREATE-STATE");
         try {
@@ -76,30 +112,35 @@ private:
             device_ = &device;
             rhi::semantics::writeTextureUvYScaleBias(
                 uvTransform, &push_.inputUvScaleBias[0], &push_.inputUvScaleBias[1]);
-            inputLayout_.name = "DisplayTransferInput";
-            inputLayout_.bindings.push_back(
-                {0, rhi::DescriptorType::SampledTexture, rhi::ShaderStage::Fragment});
-            inputLayout_.bindings.push_back(
-                {1, rhi::DescriptorType::Sampler, rhi::ShaderStage::Fragment});
-            rhi::PipelineLayoutDesc layout;
-            layout.descriptorLayouts.push_back(inputLayout_);
-            layout.descriptorSets.push_back({0, inputLayout_.name});
-            layout.pushConstantRanges.push_back(
-                {rhi::ShaderStage::Vertex | rhi::ShaderStage::Fragment, 0, sizeof(push_)});
-            auto objectCreation0 = device.createPipelineLayout(layout);
-            objectCreation0.status().requireSuccess();
-            layout_ = std::move(objectCreation0).takeValue();
-            shader_ = preparedPackage
-                ? *preparedPackage
-                : detail::makeGraphicsShaderPackage("DisplayTransfer",
-                      core::pmr::String(shaderPath, &core::defaultCpuMemoryResource()),
-                      sizeof(push_));
+            const bool explicitVertices = bool(vertexStreamLayout);
+            auto layout = explicitVertices
+                ? vertexStreamPipelineLayoutDescription()
+                : pipelineLayoutDescription(rhi::ShaderStage::Vertex | rhi::ShaderStage::Fragment);
+            inputLayout_ = layout.descriptorLayouts.front();
+            if (explicitVertices) {
+                layout_ = std::move(vertexStreamLayout);
+            } else {
+                auto created = device.createPipelineLayout(layout);
+                created.status().requireSuccess();
+                layout_ = core::shareUnique(std::move(created).takeValue());
+            }
+            linearFormat_ =
+                explicitVertices ? rhi::TextureFormat::Rgba8Unorm : rhi::TextureFormat::Rgba16Float;
+            shader_ = package;
             require(shader_.generatedReflectionHydrated, "DISPLAY-TRANSFER-REFLECTION");
-            for (const auto& binding : inputLayout_.bindings)
-                shader_.reflection.descriptorBindings.push_back(
-                    rhi::makeShaderReflectionBinding(0, binding));
+            if (!explicitVertices)
+                for (const auto& binding : inputLayout_.bindings)
+                    shader_.reflection.descriptorBindings.push_back(
+                        rhi::makeShaderReflectionBinding(0, binding));
             auto desc = detail::makeRenderPipelineDesc(
                 "DisplayTransfer", *layout_, shader_, outputFormat, extent);
+            if (explicitVertices) {
+                require(shader_.entrypoints.size() == 2u, "DISPLAY-TRANSFER-VERTEX-STREAM-ENTRIES");
+                // The ordered issuer has already selected the sealed stage artifacts.
+                desc.shaderPackage = nullptr;
+                desc.vertexShader = shader_.entrypoints[0];
+                desc.fragmentShader = shader_.entrypoints[1];
+            }
             useDynamicRasterViewport(desc);
             desc.cullMode = rhi::CullMode::None;
             desc.frontFace = rhi::FrontFace::CounterClockwise;
@@ -119,9 +160,25 @@ private:
             desc.multisample.sampleCount = 1;
             desc.multisample.sampleMask = UINT64_MAX;
             desc.multisample.alphaToCoverageEnabled = false;
+            if (explicitVertices) {
+                rhi::VertexBufferLayoutDesc stream;
+                stream.strideBytes = 2 * sizeof(float);
+                stream.attributes = {{0, 0, rhi::VertexFormat::Float32x2}};
+                desc.vertexBuffers.push_back(std::move(stream));
+                constexpr std::array<float, 6> clipTriangle{-1, -1, 3, -1, -1, 3};
+                auto vertices = device.createBuffer({"DisplayTransfer.Triangle",
+                    sizeof(clipTriangle),
+                    rhi::ResourceUsage::VertexBuffer | rhi::ResourceUsage::CopyDst,
+                    rhi::MemoryUsage::CpuToGpu,
+                    rhi::ResourceState::ShaderRead});
+                vertices.status().requireSuccess();
+                vertices_ = core::shareUnique(std::move(vertices).takeValue());
+                device.writeBuffer(*vertices_, clipTriangle.data(), sizeof(clipTriangle))
+                    .requireSuccess();
+            }
             auto objectCreation1 = device.createRenderPipeline(desc);
             objectCreation1.status().requireSuccess();
-            pipeline_ = std::move(objectCreation1).takeValue();
+            pipeline_ = core::shareUnique(std::move(objectCreation1).takeValue());
             rhi::SamplerDesc sampler;
             sampler.label = "DisplayTransfer.NearestClamp";
             sampler.minFilter = sampler.magFilter = rhi::SamplerFilter::Nearest;
@@ -140,6 +197,7 @@ private:
             arena_.reset();
             sampler_.reset();
             pipeline_.reset();
+            vertices_.reset();
             layout_.reset();
             shader_ = {};
             inputLayout_ = {};
@@ -154,8 +212,8 @@ public:
     {
         require(device_ && extent.width && extent.height, "DISPLAY-TRANSFER-EXTENT");
         constexpr std::uint64_t kTargetBudgetBytes = 256u * 1024u * 1024u;
-        require(std::uint64_t(extent.width) * extent.height
-                <= kTargetBudgetBytes / (slots_.size() * 8u),
+        require(std::uint64_t(extent.width) * extent.height <= kTargetBudgetBytes
+                    / (slots_.size() * (linearFormat_ == rhi::TextureFormat::Rgba8Unorm ? 4u : 8u)),
             "DISPLAY-TRANSFER-TARGET-BUDGET");
         // Build every replacement first. Failure leaves the current resources
         // intact, including the immutable descriptors of the previous extent.
@@ -170,7 +228,7 @@ public:
             auto& target = replacement.target;
             auto textureCreation0 = device_->createTexture({"DisplayTransfer.LinearScene",
                 {extent.width, extent.height, 1},
-                rhi::TextureFormat::Rgba16Float,
+                linearFormat_,
                 rhi::TextureUsage::RenderAttachment | rhi::TextureUsage::Sampled,
                 rhi::MemoryUsage::GpuOnly,
                 rhi::ResourceState::Undefined,
@@ -178,9 +236,7 @@ public:
             textureCreation0.status().requireSuccess();
             target.image = core::shareUnique(std::move(textureCreation0).takeValue());
             auto textureCreation1 = device_->createTextureView(*target.image,
-                {"DisplayTransfer.LinearScene",
-                    rhi::TextureFormat::Rgba16Float,
-                    rhi::TextureUsage::Sampled});
+                {"DisplayTransfer.LinearScene", linearFormat_, rhi::TextureUsage::Sampled});
             textureCreation1.status().requireSuccess();
             target.view = std::move(textureCreation1).takeValue();
             auto descriptorCreation0 =
@@ -213,14 +269,25 @@ public:
     {
         bindRasterPipeline(pass, *pipeline_, extent_).status().requireSuccess();
         pass.bindDescriptorSet(0, *slots_.at(slot).descriptors).status().requireSuccess();
-        pass.pushConstants(
-                rhi::ShaderStage::Vertex | rhi::ShaderStage::Fragment, 0, sizeof(push_), &push_)
-            .status()
-            .requireSuccess();
+        const auto stages = rhi::ShaderStage::Vertex | rhi::ShaderStage::Fragment;
+        if (vertices_) {
+            pass.bindVertexBuffer(0, *vertices_).status().requireSuccess();
+            const std::array<float, 4> parameters{
+                push_.inputUvScaleBias[0], push_.inputUvScaleBias[1], float(push_.encodeSrgb), 0};
+            pass.pushConstants(rhi::ShaderStage::Fragment, 0, sizeof(parameters), parameters.data())
+                .status()
+                .requireSuccess();
+        } else {
+            pass.pushConstants(stages, 0, sizeof(push_), &push_).status().requireSuccess();
+        }
         pass.draw(3, 1, 0, 0).status().requireSuccess();
     }
 
     const DisplayTransferPushConstants& pushConstants() const { return push_; }
+
+    const core::SharedPtr<rhi::RenderPipeline>& pipeline() const { return pipeline_; }
+
+    const core::SharedPtr<rhi::GpuBuffer>& vertexStream() const { return vertices_; }
 
 private:
     static void require(bool value, core::StringView diagnostic)
@@ -247,11 +314,13 @@ private:
 
     rhi::GpuDevice* device_ = nullptr;
     rhi::Extent2D extent_{};
+    rhi::TextureFormat linearFormat_ = rhi::TextureFormat::Rgba16Float;
     DisplayTransferPushConstants push_;
     rhi::DescriptorLayoutDesc inputLayout_;
     rhi::ShaderPackageDesc shader_;
-    core::UniquePtr<rhi::PipelineLayout> layout_;
-    core::UniquePtr<rhi::RenderPipeline> pipeline_;
+    core::SharedPtr<rhi::PipelineLayout> layout_;
+    core::SharedPtr<rhi::RenderPipeline> pipeline_;
+    core::SharedPtr<rhi::GpuBuffer> vertices_;
     core::UniquePtr<rhi::DescriptorArena> arena_;
     core::UniquePtr<rhi::GpuSampler> sampler_;
     core::pmr::Vector<Slot> slots_{&core::defaultCpuMemoryResource()};

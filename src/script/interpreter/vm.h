@@ -11,12 +11,12 @@
 
 #include "core/memory/cpu_allocator.h"
 #include "script/interpreter/bytecode.h"
-#include "script/interpreter/execution_session.h"
 #include "script/interpreter/frame.h"
 #include "script/interpreter/invocation_observer.h"
 #include "script/interpreter/suspended_frame.h"
 #include "script/ir/typed_ir.h"
 #include "script/runtime/diagnostics.h"
+#include "script/runtime/execution_session.h"
 #include "script/runtime/global_storage.h"
 #include "script/runtime/host.h"
 #include "script/runtime/module_registry.h"
@@ -44,8 +44,16 @@ struct Suspension {
 };
 
 class Vm {
+    core::storage::StorageAllocator<std::byte> storage_;
+
 public:
-    Vm();
+    explicit Vm(core::storage::Storage storage = {});
+    Vm(const Vm&) = delete;
+    Vm& operator=(const Vm&) = delete;
+    Vm(Vm&&) noexcept = default;
+    Vm& operator=(Vm&& other) noexcept;
+
+    core::storage::Storage executionStorage() const noexcept { return storage_.storage(); }
 
     void setInvocationAudit(std::shared_ptr<const ScriptInvocationAudit> audit)
     {
@@ -57,6 +65,96 @@ public:
     static const ScriptInvocation* currentInvocation() noexcept;
     static Value invokeCurrentValue(
         const Value& callable, const core::pmr::Vector<Value>& args, VmError* error = nullptr);
+
+    void setHybridInterpreterOnly(bool value) noexcept { hybridInterpreterOnly_ = value; }
+
+    using RetainedValueVisitor = bool (*)(void*, const Value&);
+    bool visitRetainedValues(void*, RetainedValueVisitor) const;
+    static bool visitGeneratorValues(const void*, void*, RetainedValueVisitor);
+    bool ownsGeneratorStorage(const ScriptGenerator&, const core::CpuMemoryQuota*) const noexcept;
+
+    void setValueCheckpoint(bool (*callback)(void*, const Vm&, const ScriptGenerator*, VmError&))
+    {
+        valueCheckpoint_ = callback;
+    }
+
+    bool checkpointRetainedValues(VmError& error) const
+    {
+        return !valueCheckpoint_
+            || valueCheckpoint_(callableRetainerContext_, *this, nullptr, error);
+    }
+
+    // Holds the owning Hybrid generation and budget across host reentry from
+    // every generator operation, including delegated send/throw/close callbacks.
+    using GeneratorExecutionScope = std::shared_ptr<void> (*)(
+        void*, const Program*, const std::shared_ptr<ScriptExecutionSession>&, VmError&);
+
+    void setGeneratorExecutionScope(GeneratorExecutionScope scope) noexcept
+    {
+        generatorExecutionScope_ = scope;
+    }
+
+    // Runtime authority follows each retained Program across an await boundary.
+    // This extends the existing per-program globals binding: registry, callable
+    // retention and owner checks must never be borrowed from another module.
+    struct ProgramRuntime final {
+        ValidatedInterpreterProgram validated;
+        std::shared_ptr<void> owner;
+        std::shared_ptr<core::CpuMemoryQuota> quota;
+        std::shared_ptr<ScriptModuleRetentionBudget> retention;
+        ModuleRegistry* registry = nullptr;
+        void* context = nullptr;
+        void (*retain)(void*, const Program&, Value&) = nullptr;
+        bool (*available)(void*) = nullptr;
+        bool (*checkpoint)(void*, const Vm&, const ScriptGenerator*, VmError&) = nullptr;
+        GeneratorExecutionScope executionScope = nullptr;
+        ScriptCallBridgeFn call = nullptr;
+        core::pmr::String moduleId;
+        std::uint32_t version = 0;
+        std::size_t maxFrameValues = 0, maxContainerValues = 0;
+        std::size_t maxCallArguments = 0, maxContinuationFrames = 0;
+        bool interpreterOnly = true;
+    };
+
+    void setProgramRuntime(
+        const std::shared_ptr<const Program>&, std::shared_ptr<const ProgramRuntime>);
+
+    void setCallableRetainer(void (*callback)(void*, const Program&, Value&),
+        std::shared_ptr<void> owner,
+        void* context,
+        bool (*ownerAvailable)(void*) = nullptr)
+    {
+        executionOwnerAvailable_ = ownerAvailable;
+        callableRetainer_ = callback;
+        runtimeOwner_ = std::move(owner);
+        callableRetainerContext_ = context;
+    }
+
+    bool initializeProgram(const Program& program, VmError& error)
+    {
+        return validateForExecution(program, error) && ensureProgramInitialized(program, error);
+    }
+
+    // A retained Interpreter callable must execute in this VM so awaiting
+    // preserves its caller frames. The code owner survives all continuations.
+    Value invokeRetained(const ValidatedInterpreterProgram&,
+        const std::shared_ptr<ScriptModuleGlobalStorage>&,
+        std::shared_ptr<void> codeOwner,
+        int index,
+        const core::pmr::Vector<Value>&,
+        const core::pmr::Vector<std::shared_ptr<ScriptCell>>&,
+        VmError*);
+
+    const std::shared_ptr<ScriptExecutionSession>& executionSession() const noexcept
+    {
+        return executionSession_;
+    }
+
+    Value invokeCaptured(const Program& program,
+        int index,
+        const core::pmr::Vector<Value>& args,
+        const core::pmr::Vector<std::shared_ptr<ScriptCell>>& captures,
+        VmError* error);
 
     // Set the host registry for CallHost opcode support.
     void setHostRegistry(HostRegistry* registry) { hostRegistry_ = registry; }
@@ -111,8 +209,9 @@ public:
 
     // Bind a complete immutable Program artifact to its module-owned globals.
     // The shared_ptr keeps the storage alive across adopted foreign frames.
-    void setProgramGlobalStorage(
-        std::shared_ptr<const Program> program, std::shared_ptr<ScriptModuleGlobalStorage> storage);
+    void setProgramGlobalStorage(std::shared_ptr<const Program> program,
+        std::shared_ptr<ScriptModuleGlobalStorage> storage,
+        bool borrowed = false);
 
     // A negative budget disables the limit. The budget is shared by nested
     // script calls in one top-level invocation.
@@ -228,6 +327,7 @@ public:
     void discardSuspendedFrame();
 
 private:
+    bool hybridInterpreterOnly_ = false;
     bool validateForExecution(const Program& program, VmError& error) const;
     ValidatedInterpreterProgram validatedProgram_;
     // Core executor: returns one Value. Multiple return values are represented
@@ -415,7 +515,7 @@ private:
         bool* produced = nullptr,
         ExecutionSlot* slotResult = nullptr);
 
-    core::pmr::Vector<ExecutionSlot> callSlots_{&core::defaultCpuMemoryResource()};
+    core::pmr::Vector<ExecutionSlot> callSlots_{storage_.resource()};
     bool collectSlotArguments(
         Frame& frame, int count, VmError& error, const char* underflowMessage);
 
@@ -439,27 +539,33 @@ private:
 
     // Globals storage, lazily sized to program.globalCount.
     arp::core::pmr::Vector<Value> globals_ = arp::core::pmr::Vector<Value>(
-        arp::core::pmr::Vector<Value>::allocator_type(&arp::core::defaultCpuMemoryResource()));
+        arp::core::pmr::Vector<Value>::allocator_type(storage_.resource()));
     arp::core::pmr::Vector<Value>* sharedGlobals_ = nullptr;
 
     arp::core::pmr::Vector<Value>& globalStorage(const Program& program);
     // Non-owning call-stack view used only for traceback construction. Frames
     // are owned by runFunctionInternal's local scope or framePool_.
-    arp::core::pmr::Vector<Frame*> frames_{&arp::core::defaultCpuMemoryResource()};
+    arp::core::pmr::Vector<Frame*> frames_{storage_.resource()};
 
     // Frame storage owns each allocated frame for the VM lifetime. The free
     // list only stores pointers, so recursive calls do not move the PMR
     // vectors in a Frame on entry or return.
-    arp::core::pmr::Vector<arp::core::UniquePtr<Frame>> frameStorage_{
-        &arp::core::defaultCpuMemoryResource()};
-    arp::core::pmr::Vector<Frame*> framePool_{&arp::core::defaultCpuMemoryResource()};
+    arp::core::pmr::Vector<std::shared_ptr<Frame>> frameStorage_{storage_.resource()};
+    arp::core::pmr::Vector<Frame*> framePool_{storage_.resource()};
 
     // Reusable argument buffer for Call/CallValue opcodes.
     // Avoids per-call PMR vector allocation.
     arp::core::pmr::Vector<Value> callArgs_ = arp::core::pmr::Vector<Value>(
-        arp::core::pmr::Vector<Value>::allocator_type(&arp::core::defaultCpuMemoryResource()));
+        arp::core::pmr::Vector<Value>::allocator_type(storage_.resource()));
 
     // Host registry (optional, set by caller for CallHost support).
+    GeneratorExecutionScope generatorExecutionScope_ = nullptr;
+    void (*callableRetainer_)(void*, const Program&, Value&) = nullptr;
+    void* callableRetainerContext_ = nullptr;
+    bool (*executionOwnerAvailable_)(void*) = nullptr;
+    bool (*valueCheckpoint_)(void*, const Vm&, const ScriptGenerator*, VmError&) = nullptr;
+    std::shared_ptr<void> runtimeOwner_;
+    core::pmr::Vector<std::shared_ptr<void>> retainedCodeOwners_{storage_.resource()};
     HostRegistry* hostRegistry_ = nullptr;
 
     // Module registry (optional, set by caller for LoadModule support).
@@ -467,23 +573,63 @@ private:
     std::shared_ptr<const Program> programOwner_;
     std::shared_ptr<const ScriptInvocationAudit> invocationAudit_;
 
-    struct ProgramGlobalBinding {
-        std::shared_ptr<const Program> program;
-        std::shared_ptr<ScriptModuleGlobalStorage> storage;
+    std::shared_ptr<const ProgramRuntime> activeRuntime_;
+    void activateRuntime(std::shared_ptr<const ProgramRuntime>);
+
+    class ActiveProgramScope final {
+    public:
+        ActiveProgramScope(Vm& vm, const Program& program)
+            : vm_(vm), previous_(vm.activeProgram_), previousOwner_(vm.activeProgramOwner_),
+              previousRuntime_(vm.activeRuntime_)
+        {
+            vm_.activeProgram_ = &program;
+            vm_.activeProgramOwner_.reset();
+            for (const auto& binding : vm_.programGlobalBindings_)
+                if (binding.program.get() == &program) {
+                    vm_.activeProgramOwner_ = binding.program;
+                    if (binding.runtime && binding.runtime != vm_.activeRuntime_)
+                        vm_.activateRuntime(binding.runtime);
+                    break;
+                }
+        }
+
+        ~ActiveProgramScope()
+        {
+            if (previousRuntime_ && previousRuntime_ != vm_.activeRuntime_)
+                vm_.activateRuntime(std::move(previousRuntime_));
+            vm_.activeProgram_ = previous_;
+            vm_.activeProgramOwner_ = std::move(previousOwner_);
+        }
+
+    private:
+        Vm& vm_;
+        const Program* previous_;
+        std::shared_ptr<const Program> previousOwner_;
+        std::shared_ptr<const ProgramRuntime> previousRuntime_;
     };
 
-    arp::core::pmr::Vector<ProgramGlobalBinding> programGlobalBindings_{
-        &arp::core::defaultCpuMemoryResource()};
+    struct ProgramGlobalBinding {
+        std::shared_ptr<const ProgramRuntime> runtime;
+        std::shared_ptr<const Program> program;
+        std::shared_ptr<ScriptModuleGlobalStorage> storage;
+        std::weak_ptr<ScriptModuleGlobalStorage> borrowed;
+
+        std::shared_ptr<ScriptModuleGlobalStorage> lock() const
+        {
+            return storage ? storage : borrowed.lock();
+        }
+    };
+
+    arp::core::pmr::Vector<ProgramGlobalBinding> programGlobalBindings_{storage_.resource()};
     // Module initializers establish persistent global object graphs. Keep
     // their execution state separate from value storage so an entry call
     // cannot recreate the module on every gameplay tick.
-    arp::core::pmr::Vector<const Program*> initializedPrograms_{
-        &arp::core::defaultCpuMemoryResource()};
+    arp::core::pmr::Vector<const Program*> initializedPrograms_{storage_.resource()};
     std::shared_ptr<ScriptModuleRetentionBudget> retentionBudget_;
     std::weak_ptr<Vm> owner_;
-    core::pmr::String moduleId_{&arp::core::defaultCpuMemoryResource()};
+    core::pmr::String moduleId_{storage_.resource()};
     std::uint32_t moduleVersion_ = 0;
-    core::pmr::String bridgeArtifactIdentity_{&arp::core::defaultCpuMemoryResource()};
+    core::pmr::String bridgeArtifactIdentity_{storage_.resource()};
     ScriptCallBridgeFn callBridge_ = nullptr;
     void* callBridgeUserData_ = nullptr;
     std::int64_t instructionBudget_ = -1;
@@ -554,7 +700,7 @@ private:
     static bool popPointer(Frame& f, std::shared_ptr<ScriptCell>& out, VmError& err);
     static bool popScriptPointer(Frame& f, ScriptPointer& out, VmError& err);
 
-    Frame suspendedFrame_;
+    Frame suspendedFrame_{storage_.storage()};
     Value suspendedAwaitable_;
     bool suspendedAwaiting_ = false;
     const Program* suspendedProgram_ = nullptr;
@@ -563,16 +709,14 @@ private:
     // same bytecode artifact that produced the canonical state.
     const Program* suspendedFrameProgram_ = nullptr;
     std::shared_ptr<const Program> suspendedFrameProgramOwner_;
-    arp::core::pmr::Vector<const Program*> suspendedCallerPrograms_{
-        &arp::core::defaultCpuMemoryResource()};
+    arp::core::pmr::Vector<const Program*> suspendedCallerPrograms_{storage_.resource()};
     arp::core::pmr::Vector<std::shared_ptr<const Program>> suspendedCallerProgramOwners_{
-        &arp::core::defaultCpuMemoryResource()};
+        storage_.resource()};
     const Program* activeProgram_ = nullptr;
     std::shared_ptr<const Program> activeProgramOwner_;
     ScriptGenerator* activeGenerator_ = nullptr;
-    arp::core::pmr::Vector<Frame> suspendedCallers_{&arp::core::defaultCpuMemoryResource()};
-    arp::core::pmr::Vector<std::uint8_t> suspendedCallerPushResults_{
-        &arp::core::defaultCpuMemoryResource()};
+    arp::core::pmr::Vector<Frame> suspendedCallers_{storage_.resource()};
+    arp::core::pmr::Vector<std::uint8_t> suspendedCallerPushResults_{storage_.resource()};
 };
 
 } // namespace arp::script

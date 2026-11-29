@@ -1,12 +1,14 @@
 #include "core/memory/cpu_allocator.h"
 #include "platform/render_system.h"
 #include "platform/window.h"
+#include "rhi/backends/metal/metal_backend_objects.h"
 #include "rhi/backends/metal/metal_native_commands.h"
 #include "rhi/gpu_device.h"
 
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
+#include <thread>
 
 namespace {
 
@@ -104,8 +106,10 @@ bool runFrames(arp::platform::RenderSystem& renderSystem,
             setFailure(report, "RHI-METAL-SURFACE-IMAGE-FAILED");
             return false;
         }
+        const bool parallel = (report.presentCount & 1u) != 0;
         arp::rhi::CommandEncoderDesc recording{"SurfaceSmokeClear"};
         recording.maxResourceOwners = 1u;
+        recording.maxDescriptorStorageBytes = 0u;
         auto creation = device.createCommandEncoder(recording);
         if (!creation) {
             setFailure(report, creation.status().diagnosticId());
@@ -128,7 +132,33 @@ bool runFrames(arp::platform::RenderSystem& renderSystem,
             setFailure(report, "RHI-METAL-SURFACE-TRANSITION-FAILED");
             return false;
         }
-        auto render = encoder->beginRenderPass(pass);
+        auto* sectionEncoding = static_cast<arp::rhi::RenderPassSectionEncoding*>(
+            encoder->queryInterface(arp::rhi::RenderPassSectionEncoding::extension));
+        if (parallel && !sectionEncoding) {
+            setFailure(report, "RHI-METAL-SURFACE-PARALLEL-EXTENSION");
+            return false;
+        }
+        auto render = parallel ? sectionEncoding->beginRenderPassSections(pass, {2u, 1u, 0u, 4u})
+                               : encoder->beginRenderPass(pass);
+        if (parallel && render) {
+            auto* sections = static_cast<arp::rhi::RenderPassSections*>(
+                render.value()->queryInterface(arp::rhi::RenderPassSections::extension));
+            const auto empty = [](arp::rhi::RenderPassEncoder&, void*) {};
+            if (!sections || sections->executeSections()) {
+                setFailure(report, "RHI-METAL-SURFACE-PARALLEL-ADMISSION");
+                return false;
+            }
+            auto workerResult = arp::rhi::Status::failure("RHI-METAL-SURFACE-WORKER");
+            std::thread worker([&] {
+                workerResult = sections->recordSection(1u, empty, nullptr);
+            });
+            worker.join();
+            if (!workerResult || !sections->recordSection(0u, empty, nullptr)
+                || !sections->executeSections() || sections->executeSections()) {
+                setFailure(report, "RHI-METAL-SURFACE-PARALLEL-ASSEMBLY");
+                return false;
+            }
+        }
         if (!render || !render.value()->end().ok()
             || !encoder
                 ->transition(*image.texture,
@@ -141,6 +171,12 @@ bool runFrames(arp::platform::RenderSystem& renderSystem,
         auto commands = encoder->finish();
         if (!commands) {
             setFailure(report, commands.status().diagnosticId());
+            return false;
+        }
+        if (arp::rhi_metal::inspectMetalRhiNativeCommandStats(*commands.value())
+                .nativeParallelRenderSectionCount
+            != (parallel ? 2u : 0u)) {
+            setFailure(report, "RHI-METAL-SURFACE-PARALLEL-NATIVE-ENCODERS");
             return false;
         }
         const auto submitted = device.queue().submit(*commands.value());

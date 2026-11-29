@@ -3,6 +3,7 @@
 #include "core/diagnostics/log.h"
 #include "core/memory/cpu_allocator.h"
 #include "reflection/reflection.h"
+#include "script/interpreter/vm_profiling.h"
 #include "script/ir/typed_ir.h"
 #include "script/runtime/semantic_runtime.h"
 
@@ -13,8 +14,93 @@
 #include <limits>
 #include <new>
 #include <optional>
+#include <string_view>
+
+#if defined(ARP_SCRIPT_TRACY)
+#include "script/interpreter/vm_tracy.h"
+
+#include <mutex>
+#include <tuple>
+#endif
 
 namespace arp::script {
+
+#if defined(ARP_SCRIPT_TRACY)
+thread_local bool vmProfilingEnabled = false;
+thread_local std::string_view vmProfilingRootFilter;
+thread_local unsigned vmProfilingDepth = 0;
+
+namespace {
+const tracy::SourceLocationData* internVmProfileLocation(std::string_view id,
+    std::string_view prefix,
+    std::string_view name,
+    const SourcePos* position) noexcept
+{
+    using Key = std::tuple<core::pmr::String, core::pmr::String, core::pmr::String, std::uint32_t>;
+
+    struct Locations {
+        std::mutex mutex;
+        core::pmr::Map<Key, tracy::SourceLocationData> entries{&core::defaultCpuMemoryResource()};
+    };
+
+    try {
+        // Tracy can query descriptors after the associated program has been retired.
+        static auto* locations = core::makeUnique<Locations>().release();
+        auto* memory = &core::defaultCpuMemoryResource();
+        core::pmr::String label(prefix, memory);
+        label.append(name);
+        const std::string_view file = position && !position->file.empty()
+            ? std::string_view(position->file)
+            : std::string_view("<ARPScript>");
+        Key key{core::pmr::String(id, memory),
+            std::move(label),
+            core::pmr::String(file, memory),
+            position && position->valid() ? static_cast<std::uint32_t>(position->line) : 0};
+        std::lock_guard<std::mutex> lock(locations->mutex);
+        auto& entries = locations->entries;
+        if (const auto it = entries.find(key); it != entries.end())
+            return &it->second;
+        constexpr std::size_t maxLocations = 65536;
+        if (entries.size() >= maxLocations)
+            return nullptr;
+        const auto it = entries.try_emplace(std::move(key)).first;
+        const auto& [functionId, display, source, line] = it->first;
+        it->second = {display.c_str(), display.c_str(), source.c_str(), line, 0};
+        return &it->second;
+    } catch (const std::bad_alloc&) {
+        return nullptr;
+    }
+}
+} // namespace
+
+const void* prepareVmProfileLocation(const Function& function, bool aot) noexcept
+{
+    return vmProfilingEnabled
+        ? internVmProfileLocation(
+              function.id, aot ? vmProfileAotPrefix : "", function.name, function.profileSource())
+        : nullptr;
+}
+
+const tracy::SourceLocationData* cachedVmHostProfileLocation(
+    const SourcePos& position, std::string_view binding) noexcept
+{
+    constexpr std::size_t cacheSize = 256;
+    thread_local std::array<const tracy::SourceLocationData*, cacheSize> cache{};
+    const std::string_view file =
+        position.file.empty() ? std::string_view("<ARPScript>") : std::string_view(position.file);
+    const auto line = position.valid() ? static_cast<std::uint32_t>(position.line) : 0;
+    // The instruction address only selects a slot. Validate the full key because
+    // hot reload can reuse the address and indirect bindings can change at runtime.
+    auto& entry = cache[((reinterpret_cast<std::uintptr_t>(&position) / alignof(SourcePos))
+                            ^ std::hash<std::string_view>{}(binding))
+        % cacheSize];
+    if (entry && entry->line == line && file == entry->file
+        && std::string_view(entry->name).substr(vmProfileHostPrefix.size()) == binding)
+        return entry;
+    entry = internVmProfileLocation({}, vmProfileHostPrefix, binding, &position);
+    return entry;
+}
+#endif
 
 namespace {
 
@@ -610,7 +696,7 @@ Value Vm::invokeCurrentValue(
     // A host caller may pass values borrowed from this VM's call scratch.
     // Own both carriers before recursive execution can reuse that scratch.
     const Value callee = callable;
-    core::pmr::Vector<Value> arguments(args, &core::defaultCpuMemoryResource());
+    core::pmr::Vector<Value> arguments(args, vm.storage_.resource());
     const core::pmr::Vector<std::shared_ptr<ScriptCell>>* captures = &emptyCaptures();
     int index = -1;
     if (const auto* method = checkedValuePayload<ScriptMethod>(callee)) {
@@ -635,11 +721,62 @@ Value Vm::invokeCurrentValue(
     return err.code == ScriptDiagnosticCode::None && produced ? value : makeNil();
 }
 
-Vm::Vm()
+VmProfilingScope::VmProfilingScope(bool enabled, std::string_view rootFilter) noexcept
+{
+#if defined(ARP_SCRIPT_TRACY)
+    previous_ = std::exchange(vmProfilingEnabled, enabled);
+    previousFilter_ = std::exchange(vmProfilingRootFilter, rootFilter);
+#else
+    (void)enabled;
+    (void)rootFilter;
+#endif
+}
+
+VmProfilingScope::~VmProfilingScope()
+{
+#if defined(ARP_SCRIPT_TRACY)
+    vmProfilingEnabled = previous_;
+    vmProfilingRootFilter = previousFilter_;
+#endif
+}
+
+bool VmProfilingScope::available() noexcept
+{
+#if defined(ARP_SCRIPT_TRACY)
+    return true;
+#else
+    return false;
+#endif
+}
+
+bool VmProfilingScope::active() noexcept
+{
+#if defined(ARP_SCRIPT_TRACY)
+    return vmProfilingEnabled && TracyIsConnected;
+#else
+    return false;
+#endif
+}
+
+Vm::Vm(core::storage::Storage storage)
+    : storage_(storage
+              ? core::storage::makeStored<core::CpuQuotaMemoryResource>(storage, storage)
+              : core::storage::Storage(core::storage::Storage{}, &core::defaultCpuMemoryResource()))
 {
     installInterpreterGeneratorBridge();
     registerScriptObjectReflection();
     registerModuleReflection();
+}
+
+Vm& Vm::operator=(Vm&& other) noexcept
+{
+    if (this != &other) {
+        assert(frames_.empty() && other.frames_.empty() && !quotaBinding_ && !other.quotaBinding_);
+        Vm retired(std::move(*this));
+        this->~Vm();
+        ::new (static_cast<void*>(this)) Vm(std::move(other));
+    }
+    return *this;
 }
 
 ScriptResult Vm::bindProgram(const ValidatedInterpreterProgram& program)
@@ -659,7 +796,9 @@ ScriptResult Vm::bindProgram(const ValidatedInterpreterProgram& program)
         for (const auto& binding : programGlobalBindings_)
             registered = registered || binding.program == program.owner();
         if (!registered)
-            setProgramGlobalStorage(program.owner(), core::makeShared<ScriptModuleGlobalStorage>());
+            setProgramGlobalStorage(program.owner(),
+                core::storage::makeStored<ScriptModuleGlobalStorage>(
+                    storage_.storage(), storage_.storage()));
         validatedProgram_ = program;
         programOwner_ = program.owner();
         return ScriptResult::success();
@@ -670,27 +809,71 @@ ScriptResult Vm::bindProgram(const ValidatedInterpreterProgram& program)
     }
 }
 
-void Vm::setProgramGlobalStorage(
-    std::shared_ptr<const Program> program, std::shared_ptr<ScriptModuleGlobalStorage> storage)
+void Vm::activateRuntime(std::shared_ptr<const ProgramRuntime> runtime)
+{
+    activeRuntime_ = std::move(runtime);
+    const auto& value = *activeRuntime_;
+    validatedProgram_ = value.validated;
+    programOwner_ = value.validated.owner();
+    runtimeOwner_ = value.owner;
+    memoryQuota_ = value.quota;
+    retentionBudget_ = value.retention;
+    moduleRegistry_ = value.registry;
+    callableRetainerContext_ = value.context;
+    callableRetainer_ = value.retain;
+    executionOwnerAvailable_ = value.available;
+    valueCheckpoint_ = value.checkpoint;
+    generatorExecutionScope_ = value.executionScope;
+    callBridge_ = value.call;
+    callBridgeUserData_ = value.context;
+    hybridInterpreterOnly_ = value.interpreterOnly;
+    maxFrameValues_ = value.maxFrameValues;
+    maxContainerValues_ = value.maxContainerValues;
+    maxCallArguments_ = value.maxCallArguments;
+    maxContinuationFrames_ = value.maxContinuationFrames;
+}
+
+void Vm::setProgramRuntime(
+    const std::shared_ptr<const Program>& program, std::shared_ptr<const ProgramRuntime> runtime)
+{
+    for (auto& binding : programGlobalBindings_)
+        if (binding.program == program) {
+            binding.runtime = std::move(runtime);
+            if (!activeRuntime_)
+                activateRuntime(binding.runtime);
+            return;
+        }
+    throw std::bad_alloc();
+}
+
+void Vm::setProgramGlobalStorage(std::shared_ptr<const Program> program,
+    std::shared_ptr<ScriptModuleGlobalStorage> storage,
+    bool borrowed)
 {
     if (program == nullptr || storage == nullptr)
         return;
     for (auto& binding : programGlobalBindings_) {
         if (binding.program.get() == program.get()) {
             binding.program = std::move(program);
-            binding.storage = std::move(storage);
+            binding.storage = borrowed ? nullptr : storage;
+            binding.borrowed = storage;
             return;
         }
     }
-    programGlobalBindings_.push_back(ProgramGlobalBinding{std::move(program), std::move(storage)});
+    ProgramGlobalBinding binding;
+    binding.program = std::move(program);
+    binding.borrowed = storage;
+    if (!borrowed)
+        binding.storage = std::move(storage);
+    programGlobalBindings_.push_back(std::move(binding));
 }
 
 arp::core::pmr::Vector<Value>& Vm::globalStorage(const Program& program)
 {
     for (const auto& binding : programGlobalBindings_) {
-        if (binding.program != nullptr && binding.storage != nullptr
-            && binding.program.get() == &program)
-            return binding.storage->values;
+        if (binding.program.get() == &program)
+            if (auto storage = binding.lock())
+                return storage->values;
     }
     return sharedGlobals_ != nullptr ? *sharedGlobals_ : globals_;
 }
@@ -1013,7 +1196,7 @@ Vm::InternalReturn<SlotReturn> Vm::runFunctionInternalImpl(const Program& progra
         lifetime.frame_ = frame;
         frame->reset(&fn);
     } else {
-        auto owner = arp::core::makeUnique<Frame>();
+        auto owner = core::storage::makeStored<Frame>(storage_.storage(), storage_.storage());
         frame = owner.get();
         frame->reset(&fn);
         frameStorage_.push_back(std::move(owner));
@@ -1060,6 +1243,9 @@ Vm::InternalReturn<SlotReturn> Vm::runFunctionInternalImpl(const Program& progra
     }
     bool frameProduced = false;
     const auto execute = [&]() -> InternalReturn<SlotReturn> {
+#if defined(ARP_SCRIPT_TRACY)
+        const VmProfileZone profile(fn);
+#endif
         if constexpr (ProvenStaticCall) {
             assert(validatedProgram_.owner().get() == &program
                 && validatedProgram_.hasVerifiedStackBoundOwned(&fn));
@@ -1179,7 +1365,7 @@ bool Vm::createGenerator(const Program& program,
     }
 
     auto& res = arp::core::defaultCpuMemoryResource();
-    ScriptGenerator generator{&fn};
+    ScriptGenerator generator{&fn, storage_.storage()};
     generator.retentionLease = makeScriptModuleRetentionLease(retentionBudget_);
     for (int i = 0; i < fixedParams; ++i)
         generator.frame.locals[i] = args[i];
@@ -1192,20 +1378,122 @@ bool Vm::createGenerator(const Program& program,
     }
     generator.frame.captures = captures;
     generator.program = &program;
-    generator.moduleId = moduleId_;
-    generator.moduleVersion = moduleVersion_;
-    generator.bridgeArtifactIdentity = bridgeArtifactIdentity_;
+    generator.moduleId = activeRuntime_ ? activeRuntime_->moduleId : moduleId_;
+    generator.moduleVersion = activeRuntime_ ? activeRuntime_->version : moduleVersion_;
+    // The validated Program fingerprint includes the complete source, ABI,
+    // dependency and bytecode identity. A shared VM must report the active
+    // Program's identity rather than another module's bridge configuration.
+    generator.bridgeArtifactIdentity = activeRuntime_
+        ? activeRuntime_->validated.program().bytecodeFingerprint
+        : bridgeArtifactIdentity_;
     if (programOwner_ != nullptr && programOwner_.get() == &program)
         generator.programOwner = programOwner_;
     generator.ownerVm = this;
     generator.ownerVmOwner = owner_.lock();
     generator.funcIndex = funcIndex;
     out = Value{std::move(generator)};
+    if (callableRetainer_)
+        callableRetainer_(callableRetainerContext_, program, out);
+    return true;
+}
+
+namespace {
+bool visitFrameValues(const Frame& frame, void* context, Vm::RetainedValueVisitor visit)
+{
+    for (const auto& slot : frame.locals)
+        if (!visit(context, slot.boxed()))
+            return false;
+    for (const auto& slot : frame.stack)
+        if (!visit(context, slot.boxed()))
+            return false;
+    for (const auto& cell : frame.captures)
+        if (cell && !visit(context, cell->value))
+            return false;
+    return visit(context, frame.returnValue.boxed());
+}
+} // namespace
+
+bool Vm::visitRetainedValues(void* context, RetainedValueVisitor visit) const
+{
+    for (const auto* frame : frames_)
+        if (frame && !visitFrameValues(*frame, context, visit))
+            return false;
+    if (!visitFrameValues(suspendedFrame_, context, visit) || !visit(context, suspendedAwaitable_))
+        return false;
+    for (const auto& frame : suspendedCallers_)
+        if (!visitFrameValues(frame, context, visit))
+            return false;
+    return true;
+}
+
+bool Vm::ownsGeneratorStorage(
+    const ScriptGenerator& generator, const core::CpuMemoryQuota* quota) const noexcept
+{
+    if (generator.ownerVm != this || generator.ownerVmOwner.get() != this || !generator.programOwner
+        || generator.programOwner.get() != generator.program)
+        return false;
+    const auto allocation = core::inspectCpuAllocationContaining(this);
+    if (!allocation.found || !allocation.quota)
+        return false;
+    for (const auto& binding : programGlobalBindings_) {
+        if (binding.program != generator.programOwner || !binding.runtime)
+            continue;
+        const auto& runtime = *binding.runtime;
+        return runtime.quota.get() == quota && runtime.validated.owner() == generator.programOwner
+            && runtime.moduleId == generator.moduleId && runtime.version == generator.moduleVersion;
+    }
+    return false;
+}
+
+bool Vm::visitGeneratorValues(const void* value, void* context, RetainedValueVisitor visit)
+{
+    const auto& generator = *static_cast<const ScriptGenerator*>(value);
+    if (!visitFrameValues(generator.frame, context, visit)
+        || (generator.suspendedFrame
+            && !visitFrameValues(*generator.suspendedFrame, context, visit))
+        || !visit(context, generator.suspendedAwaitable)
+        || !visit(context, generator.suspendedAwaitInjection)
+        || !visit(context, generator.yieldedValue))
+        return false;
+    for (const auto& frame : generator.suspendedCallers)
+        if (!visitFrameValues(frame, context, visit))
+            return false;
     return true;
 }
 
 Value Vm::resumeGenerator(ScriptGenerator& generator, VmError& err, bool injectError)
 {
+    std::optional<ActiveProgramScope> programScope;
+    if (generator.program)
+        programScope.emplace(*this, *generator.program);
+    ExecutionQuotaBinding quotaBinding(*this);
+    auto executionScope = generatorExecutionScope_
+        ? generatorExecutionScope_(
+              callableRetainerContext_, generator.program, executionSession_, err)
+        : std::shared_ptr<void>{};
+    if (generatorExecutionScope_ && !executionScope)
+        return makeNil();
+    if (executionOwnerAvailable_ && !executionOwnerAvailable_(callableRetainerContext_)) {
+        err.code = ScriptDiagnosticCode::AotModuleUnavailable;
+        err.message = "ARP-HYBRID-OWNER-RETIRED-OR-THREAD";
+        return makeNil();
+    }
+
+    if (valueCheckpoint_ && !valueCheckpoint_(callableRetainerContext_, *this, &generator, err))
+        return makeNil();
+
+    struct Checkpoint final {
+        Vm& vm;
+        ScriptGenerator& generator;
+        VmError& error;
+
+        ~Checkpoint()
+        {
+            if (vm.valueCheckpoint_)
+                vm.valueCheckpoint_(vm.callableRetainerContext_, vm, &generator, error);
+        }
+    } checkpoint{*this, generator, err};
+
     if (generator.done)
         return makeNil();
     if (generator.program == nullptr) {
@@ -1405,7 +1693,13 @@ Value Vm::resumeGenerator(ScriptGenerator& generator, VmError& err, bool injectE
     }
 
     bool produced = false;
-    Value result = executeFrameRef(*activeProgram_, *frame, err, &produced, injectError);
+    Value result;
+    {
+#if defined(ARP_SCRIPT_TRACY)
+        const VmProfileZone profile(*frame->function);
+#endif
+        result = executeFrameRef(*activeProgram_, *frame, err, &produced, injectError);
+    }
     if (err.code == ScriptDiagnosticCode::Suspended) {
         if (generator.suspendedFrame == nullptr && produced) {
             // A yield from the generator root is a value-producing
@@ -1451,7 +1745,12 @@ Value Vm::resumeGenerator(ScriptGenerator& generator, VmError& err, bool injectE
         produced = false;
         activeProgram_ = callerProgram;
         activeProgramOwner_ = callerProgramOwner;
-        result = executeFrameRef(*callerProgram, caller, err, &produced);
+        {
+#if defined(ARP_SCRIPT_TRACY)
+            const VmProfileZone profile(*caller.function);
+#endif
+            result = executeFrameRef(*callerProgram, caller, err, &produced);
+        }
         if (err.code == ScriptDiagnosticCode::Suspended) {
             if (generator.suspendedFrame == nullptr && produced) {
                 // The outermost frame is the generator itself and may yield
@@ -1504,6 +1803,12 @@ bool validateLoadedProgram(const Program& program, VmError& error)
 
 bool Vm::validateForExecution(const Program& program, VmError& error) const
 {
+    if (executionOwnerAvailable_ && !executionOwnerAvailable_(callableRetainerContext_)) {
+        error.code = ScriptDiagnosticCode::AotModuleUnavailable;
+        error.message = "ARP-HYBRID-OWNER-RETIRED-OR-THREAD";
+        return false;
+    }
+
     if (validatedProgram_.valid() && validatedProgram_.owner().get() == &program)
         return true;
     return validateLoadedProgram(program, error);
@@ -1565,6 +1870,21 @@ bool Vm::injectPendingGeneratorAwait(
 
 Value Vm::resumeGeneratorValueSend(ScriptGenerator& generator, const Value& value, VmError& err)
 {
+    std::optional<ActiveProgramScope> programScope;
+    if (generator.program)
+        programScope.emplace(*this, *generator.program);
+    ExecutionQuotaBinding quotaBinding(*this);
+    auto executionScope = generatorExecutionScope_
+        ? generatorExecutionScope_(
+              callableRetainerContext_, generator.program, executionSession_, err)
+        : std::shared_ptr<void>{};
+    if (generatorExecutionScope_ && !executionScope)
+        return makeNil();
+    if (executionOwnerAvailable_ && !executionOwnerAvailable_(callableRetainerContext_)) {
+        err.code = ScriptDiagnosticCode::AotModuleUnavailable;
+        err.message = "ARP-HYBRID-OWNER-RETIRED-OR-THREAD";
+        return makeNil();
+    }
     if (generator.done) {
         err.code = ScriptDiagnosticCode::None;
         err.message.clear();
@@ -1658,6 +1978,21 @@ Value Vm::resumeGeneratorValueSend(ScriptGenerator& generator, const Value& valu
 
 Value Vm::resumeGeneratorValueThrow(ScriptGenerator& generator, const Value& value, VmError& err)
 {
+    std::optional<ActiveProgramScope> programScope;
+    if (generator.program)
+        programScope.emplace(*this, *generator.program);
+    ExecutionQuotaBinding quotaBinding(*this);
+    auto executionScope = generatorExecutionScope_
+        ? generatorExecutionScope_(
+              callableRetainerContext_, generator.program, executionSession_, err)
+        : std::shared_ptr<void>{};
+    if (generatorExecutionScope_ && !executionScope)
+        return makeNil();
+    if (executionOwnerAvailable_ && !executionOwnerAvailable_(callableRetainerContext_)) {
+        err.code = ScriptDiagnosticCode::AotModuleUnavailable;
+        err.message = "ARP-HYBRID-OWNER-RETIRED-OR-THREAD";
+        return makeNil();
+    }
     if (generator.done) {
         err.code = ScriptDiagnosticCode::None;
         err.message.clear();
@@ -1762,6 +2097,19 @@ Value Vm::resumeGeneratorValueThrow(ScriptGenerator& generator, const Value& val
 
 void Vm::closeGenerator(ScriptGenerator& generator) noexcept
 {
+    std::optional<ActiveProgramScope> programScope;
+    if (generator.program)
+        programScope.emplace(*this, *generator.program);
+    VmError error;
+    ExecutionQuotaBinding quotaBinding(*this);
+    auto executionScope = generatorExecutionScope_
+        ? generatorExecutionScope_(
+              callableRetainerContext_, generator.program, executionSession_, error)
+        : std::shared_ptr<void>{};
+    if (generatorExecutionScope_ && !executionScope)
+        return;
+    if (executionOwnerAvailable_ && !executionOwnerAvailable_(callableRetainerContext_))
+        return;
     if (generator.delegatedActive && generator.delegatedSourceSlot >= 0
         && generator.delegatedSourceSlot < static_cast<int>(generator.frame.locals.size())) {
         Value& childValue =
@@ -1784,6 +2132,12 @@ void Vm::closeGenerator(ScriptGenerator& generator) noexcept
     generator.delegatedPendingYieldPc = -1;
     generator.delegatedChildPending = false;
     generator.done = true;
+    generator.frame.locals.clear();
+    generator.frame.captures.clear();
+    generator.frame.stack.clear();
+    generator.suspendedCallers.clear();
+    generator.yieldedValue = makeNil();
+    generator.retainedValueMemory.reset();
 }
 
 ScriptResult Vm::snapshotGeneratorFrame(const ScriptGenerator& generator,
@@ -2133,7 +2487,7 @@ ScriptResult Vm::adoptGeneratorFrame(
                     &core::defaultCpuMemoryResource()));
     }
 
-    Frame imported;
+    Frame imported{storage_.storage()};
     imported.reset(function);
     imported.ip = resumePc;
     imported.lastIp = resumePc > 0 ? resumePc - 1 : 0;
@@ -2156,10 +2510,9 @@ ScriptResult Vm::adoptGeneratorFrame(
             Frame::HandlerInfo{frame.handlerStack[index], frame.handlerStackDepths[index]});
     }
 
-    core::pmr::Vector<Frame> importedCallers{&core::defaultCpuMemoryResource()};
-    core::pmr::Vector<const Program*> importedCallerPrograms{&core::defaultCpuMemoryResource()};
-    core::pmr::Vector<std::shared_ptr<const Program>> importedCallerOwners{
-        &core::defaultCpuMemoryResource()};
+    core::pmr::Vector<Frame> importedCallers{storage_.resource()};
+    core::pmr::Vector<const Program*> importedCallerPrograms{storage_.resource()};
+    core::pmr::Vector<std::shared_ptr<const Program>> importedCallerOwners{storage_.resource()};
     for (const auto& caller : frame.callers) {
         const Program* callerProgram = &program;
         std::shared_ptr<const Program> callerProgramOwner = programOwner_;
@@ -2198,7 +2551,7 @@ ScriptResult Vm::adoptGeneratorFrame(
             return ScriptResult::failure(ScriptDiagnosticCode::AotMissingEntry,
                 core::pmr::String("canonical generator caller is unavailable in interpreter",
                     &core::defaultCpuMemoryResource()));
-        Frame importedCaller;
+        Frame importedCaller{storage_.storage()};
         importedCaller.reset(callerFunction);
         importedCaller.ip = caller.bytecodePc;
         importedCaller.lastIp = caller.bytecodePc > 0 ? caller.bytecodePc - 1 : 0;
@@ -2229,46 +2582,49 @@ ScriptResult Vm::adoptGeneratorFrame(
         importedCallerOwners.push_back(std::move(callerProgramOwner));
     }
 
-    generator.program = &program;
-    generator.suspendedFrameProgram = activeProgram;
-    generator.suspendedFrameProgramOwner = std::move(activeProgramOwner);
-    generator.moduleId = rootModuleId;
-    generator.moduleVersion = foreignActiveFrame
+    ScriptGenerator candidate(nullptr, storage_.storage());
+    candidate.program = &program;
+    candidate.suspendedFrameProgram = activeProgram;
+    candidate.suspendedFrameProgramOwner = std::move(activeProgramOwner);
+    candidate.moduleId = rootModuleId;
+    candidate.moduleVersion = foreignActiveFrame
         ? frame.moduleVersion
         : (moduleVersion_ != 0u ? moduleVersion_ : frame.moduleVersion);
-    generator.programOwner = programOwner_;
-    generator.ownerVm = this;
-    generator.ownerVmOwner = owner_.lock();
-    generator.funcIndex = generatorIndex;
-    generator.started = true;
-    generator.done = false;
-    generator.yieldedValue = frame.awaiting ? makeNil() : frame.suspendedValue;
-    generator.suspendedCallers = std::move(importedCallers);
-    generator.suspendedCallerPrograms = std::move(importedCallerPrograms);
-    generator.suspendedCallerProgramOwners = std::move(importedCallerOwners);
-    generator.suspendedCallerPushResults.clear();
-    generator.suspendedCallerPushResults.resize(generator.suspendedCallers.size(), 1u);
-    generator.resumingSuspendedCallers = false;
-    generator.delegatedSourceSlot = frame.delegatedSourceSlot;
-    generator.delegatedYieldPc = frame.delegatedYieldPc;
-    generator.delegatedActive = frame.delegatedActive;
-    generator.delegatedPendingRangePc = frame.delegatedChildAwaiting ? frame.bytecodePc : -1;
-    generator.delegatedPendingYieldPc =
+    candidate.programOwner = programOwner_;
+    candidate.ownerVm = this;
+    candidate.ownerVmOwner = owner_.lock();
+    candidate.funcIndex = generatorIndex;
+    candidate.started = true;
+    candidate.done = false;
+    candidate.yieldedValue = frame.awaiting ? makeNil() : frame.suspendedValue;
+    candidate.suspendedCallers = std::move(importedCallers);
+    candidate.suspendedCallerPrograms = std::move(importedCallerPrograms);
+    candidate.suspendedCallerProgramOwners = std::move(importedCallerOwners);
+    candidate.suspendedCallerPushResults.clear();
+    candidate.suspendedCallerPushResults.resize(candidate.suspendedCallers.size(), 1u);
+    candidate.resumingSuspendedCallers = false;
+    candidate.delegatedSourceSlot = frame.delegatedSourceSlot;
+    candidate.delegatedYieldPc = frame.delegatedYieldPc;
+    candidate.delegatedActive = frame.delegatedActive;
+    candidate.delegatedPendingRangePc = frame.delegatedChildAwaiting ? frame.bytecodePc : -1;
+    candidate.delegatedPendingYieldPc =
         frame.delegatedChildAwaiting ? frame.delegatedPendingYieldPc : -1;
-    generator.delegatedChildPending = frame.delegatedChildAwaiting;
+    candidate.delegatedChildPending = frame.delegatedChildAwaiting;
     // Adoption replaces the complete continuation. Never retain an
     // injection result or capability from the previous backend/frame.
-    generator.suspendedAwaitInjection = makeNil();
-    generator.suspendedAwaitInjectionReady = false;
+    candidate.suspendedAwaitInjection = makeNil();
+    candidate.suspendedAwaitInjectionReady = false;
     if (frame.awaiting) {
-        generator.frame.reset(generatorFunction);
-        generator.suspendedFrame = arp::core::makeShared<Frame>(std::move(imported));
-        generator.suspendedAwaitable = frame.suspendedValue;
+        candidate.frame.reset(generatorFunction);
+        candidate.suspendedFrame =
+            core::storage::makeStored<Frame>(storage_.storage(), std::move(imported));
+        candidate.suspendedAwaitable = frame.suspendedValue;
     } else {
-        generator.suspendedFrame.reset();
-        generator.suspendedAwaitable = makeNil();
-        generator.frame = std::move(imported);
+        candidate.suspendedFrame.reset();
+        candidate.suspendedAwaitable = makeNil();
+        candidate.frame = std::move(imported);
     }
+    generator = std::move(candidate);
     return ScriptResult::success();
 }
 
@@ -2284,6 +2640,7 @@ Value Vm::executeFrameRef(const Program& program,
     bool injectError,
     ExecutionSlot* slotResult)
 {
+    ActiveProgramScope runtimeScope(*this, program);
     const bool owned = validatedProgram_.valid() && validatedProgram_.owner().get() == &program;
     // Adopted/suspended frames retain their dynamic stack checks. Only a fresh
     // frame at the exact analyzed entry can consume the CFG stack proof.
@@ -2469,6 +2826,7 @@ Value Vm::executeFrameImpl(const Program& program,
     if (frames_.empty() && executionSession_ == nullptr)
         remainingInstructions_ = instructionBudget_ >= 0 ? instructionBudget_ : -1;
 
+    ActiveProgramScope activeProgramScope(*this, program);
     const auto& code = frame.function->code;
     const int codeSize = static_cast<int>(code.size());
     const ScalarExpressionPlan* integerPlan = nullptr;
@@ -3426,6 +3784,45 @@ dispatch:
                 err.message = "SCRIPT-INVOCATION-AUDIT-CALLABLE-UNSUPPORTED";
                 goto error_exit;
             }
+            const ScriptCallableRoute* route = closure ? &closure->route
+                : method                               ? &method->route
+                                                       : nullptr;
+            if (route && route->invoke) {
+                if (!collectSlotArguments(frame, argC, err, "hybrid callable arguments"))
+                    goto error_exit;
+                core::pmr::Vector<Value> routedArguments{storage_.resource()};
+                routedArguments.reserve(callSlots_.size() + (method ? 1u : 0u));
+                for (const auto& slot : callSlots_)
+                    routedArguments.push_back(slot.boxed());
+                if (method)
+                    routedArguments.insert(routedArguments.begin(), method->receiver);
+                const auto binding = *route;
+                const auto captures = closure ? closure->captures : emptyCaptures();
+                Value callResult = hybridInterpreterOnly_ && binding.invokeInterpreter
+                    ? binding.invokeInterpreter(binding.generation,
+                          binding.functionId,
+                          *this,
+                          routedArguments.data(),
+                          routedArguments.size(),
+                          &captures,
+                          &err)
+                    : binding.invoke(binding.generation,
+                          binding.functionId,
+                          routedArguments.data(),
+                          routedArguments.size(),
+                          &captures,
+                          hybridInterpreterOnly_,
+                          &err);
+                if (err.code == ScriptDiagnosticCode::Suspended) {
+                    result = std::move(callResult);
+                    preserveSuspendedCaller(std::move(frame));
+                    goto normal_exit;
+                }
+                if (err.code != ScriptDiagnosticCode::None)
+                    goto error_exit;
+                frame.push(std::move(callResult));
+                break;
+            }
             const bool localClosure = closure != nullptr && closure->aotModule == nullptr
                 && (closure->vmOwner == nullptr || closure->vmOwner.get() == this);
             const int localIndex = method != nullptr ? method->funcIndex
@@ -3531,7 +3928,7 @@ dispatch:
             // Foreign closures, generators and host calls retain the Value ABI.
             Value callee = calleeSlot.takeValue();
             arp::core::pmr::Vector<Value> args(
-                (arp::core::pmr::Vector<Value>::allocator_type(&res)));
+                (arp::core::pmr::Vector<Value>::allocator_type(storage_.resource())));
             args.reserve(argC);
             for (int i = 0; i < argC; ++i) {
                 if (stackInvalid(frame.stack.empty())) {
@@ -3596,6 +3993,13 @@ dispatch:
                     goto error_exit;
                 }
                 try {
+#if defined(ARP_SCRIPT_TRACY)
+                    std::string_view profileName = hc.contract.bindingId;
+                    if (profileName.empty())
+                        profileName = hc.profileName;
+                    const VmProfileZone profile(inst.pos,
+                        profileName.empty() ? std::string_view{"ARP host callable"} : profileName);
+#endif
                     frame.push(hc.fn(args));
                 } catch (const std::bad_alloc&) {
                     throw;
@@ -3662,7 +4066,7 @@ dispatch:
                         }
                         Value receiver = args.front();
                         arp::core::pmr::Vector<Value> memberArgs(
-                            (arp::core::pmr::Vector<Value>::allocator_type(&res)));
+                            (arp::core::pmr::Vector<Value>::allocator_type(storage_.resource())));
                         memberArgs.reserve(args.size() - 1u);
                         for (std::size_t index = 1; index < args.size(); ++index) {
                             memberArgs.push_back(args[index]);
@@ -3796,7 +4200,7 @@ dispatch:
                 goto error_exit;
             }
             arp::core::pmr::Vector<Value> hostArgs(
-                (arp::core::pmr::Vector<Value>::allocator_type(&res)));
+                (arp::core::pmr::Vector<Value>::allocator_type(storage_.resource())));
             hostArgs.reserve(argC);
             for (int i = 0; i < argC; ++i) {
                 if (stackInvalid(frame.stack.empty())) {
@@ -3808,6 +4212,11 @@ dispatch:
             }
             std::reverse(hostArgs.begin(), hostArgs.end());
             try {
+#if defined(ARP_SCRIPT_TRACY)
+                const VmProfileZone profile(inst.pos,
+                    inst.s.empty() ? std::string_view{"ARP registered host function"}
+                                   : std::string_view{inst.s});
+#endif
                 frame.push((*fn)(hostArgs));
             } catch (const std::bad_alloc&) {
                 throw;
@@ -3834,7 +4243,10 @@ dispatch:
                 closure.bridge = callBridge_;
                 closure.bridgeUserData = callBridgeUserData_;
             }
-            frame.push(Value{std::move(closure)});
+            Value callable{std::move(closure)};
+            if (callableRetainer_)
+                callableRetainer_(callableRetainerContext_, program, callable);
+            frame.push(std::move(callable));
             break;
         }
         case Opcode::MakeClosure: {
@@ -3862,13 +4274,19 @@ dispatch:
                 closure.bridge = callBridge_;
                 closure.bridgeUserData = callBridgeUserData_;
             }
-            frame.push(Value{std::move(closure)});
+            Value callable{std::move(closure)};
+            if (callableRetainer_)
+                callableRetainer_(callableRetainerContext_, program, callable);
+            frame.push(std::move(callable));
             break;
         }
         case Opcode::MakeMethodValue: {
             Value receiver = frame.pop<StackProven>(&integerValues);
             const int methodIndex = resolveScriptMethod(program, inst, receiver);
-            frame.push(ExecutionSlot(ScriptMethod{methodIndex, std::move(receiver)}));
+            Value callable{ScriptMethod{methodIndex, std::move(receiver)}};
+            if (callableRetainer_)
+                callableRetainer_(callableRetainerContext_, program, callable);
+            frame.push(std::move(callable));
             break;
         }
 
@@ -3984,7 +4402,7 @@ dispatch:
             }
 
             arp::core::pmr::Vector<Value> initArgs(
-                (arp::core::pmr::Vector<Value>::allocator_type(&res)));
+                (arp::core::pmr::Vector<Value>::allocator_type(storage_.resource())));
             if (!consumeConstructorSlots) {
                 initArgs.reserve(inst.b);
                 for (int i = 0; i < inst.b; ++i) {
@@ -4174,8 +4592,10 @@ dispatch:
                     if (methods != program.methodSets.end()) {
                         const auto method = methods->second.find(fname);
                         if (method != methods->second.end()) {
-                            frame.push(
-                                ExecutionSlot(ScriptMethod{method->second, std::move(base)}));
+                            Value callable{ScriptMethod{method->second, std::move(base)}};
+                            if (callableRetainer_)
+                                callableRetainer_(callableRetainerContext_, program, callable);
+                            frame.push(std::move(callable));
                             break;
                         }
                     }
@@ -4198,7 +4618,10 @@ dispatch:
                 if (methods != program.methodSets.end()) {
                     const auto method = methods->second.find(fname);
                     if (method != methods->second.end()) {
-                        frame.push(ExecutionSlot(ScriptMethod{method->second, std::move(base)}));
+                        Value callable{ScriptMethod{method->second, std::move(base)}};
+                        if (callableRetainer_)
+                            callableRetainer_(callableRetainerContext_, program, callable);
+                        frame.push(std::move(callable));
                         break;
                     }
                 }
@@ -4909,7 +5332,7 @@ dispatch:
                     // active frame is identified by the canonical frame; the
                     // generator object remains the root owner.
                     activeGenerator_->suspendedFrame =
-                        arp::core::makeShared<Frame>(std::move(frame));
+                        core::storage::makeStored<Frame>(storage_.storage(), std::move(frame));
                     activeGenerator_->suspendedAwaitable = std::move(awaitable);
                     activeGenerator_->suspendedAwaitInjection = makeNil();
                     activeGenerator_->suspendedAwaitInjectionReady = false;
@@ -5182,6 +5605,10 @@ void Vm::runStaticFunctionSlots(const Program& program,
 
 bool Vm::ensureProgramInitialized(const Program& program, VmError& error)
 {
+    for (const auto& binding : programGlobalBindings_)
+        if (binding.program.get() == &program)
+            if (auto storage = binding.lock(); storage && storage->initialized)
+                return true;
     for (const auto* initialized : initializedPrograms_) {
         if (initialized == &program)
             return true;
@@ -5198,6 +5625,10 @@ bool Vm::ensureProgramInitialized(const Program& program, VmError& error)
     }
     try {
         initializedPrograms_.push_back(&program);
+        for (const auto& binding : programGlobalBindings_)
+            if (binding.program.get() == &program)
+                if (auto storage = binding.lock())
+                    storage->initialized = true;
     } catch (const std::bad_alloc&) {
         error.code = ScriptDiagnosticCode::ResourceLimitExceeded;
         error.message = "script initializer state allocation failed";
@@ -5231,6 +5662,75 @@ Value Vm::run(const Program& program, VmError* err)
     return result;
 }
 
+Value Vm::invokeRetained(const ValidatedInterpreterProgram& retained,
+    const std::shared_ptr<ScriptModuleGlobalStorage>& globals,
+    std::shared_ptr<void> codeOwner,
+    int index,
+    const core::pmr::Vector<Value>& args,
+    const core::pmr::Vector<std::shared_ptr<ScriptCell>>& captures,
+    VmError* error)
+{
+    if (std::find(retainedCodeOwners_.begin(), retainedCodeOwners_.end(), codeOwner)
+        == retainedCodeOwners_.end()) {
+        if (retainedCodeOwners_.size() >= maxContinuationFrames_) {
+            error->code = ScriptDiagnosticCode::ResourceLimitExceeded;
+            error->message = "ARP-HYBRID-RETAINED-PROGRAM-BUDGET";
+            return makeNil();
+        }
+        retainedCodeOwners_.push_back(std::move(codeOwner));
+    }
+    ActiveProgramScope programScope(*this, retained.program());
+
+    struct RestoreBinding final {
+        Vm& vm;
+        ValidatedInterpreterProgram validated;
+        std::shared_ptr<const Program> owner;
+
+        ~RestoreBinding()
+        {
+            vm.validatedProgram_ = std::move(validated);
+            vm.programOwner_ = std::move(owner);
+        }
+    } restore{*this, validatedProgram_, programOwner_};
+
+    validatedProgram_ = retained;
+    programOwner_ = retained.owner();
+    setProgramGlobalStorage(programOwner_, globals, true);
+    return invokeCaptured(*programOwner_, index, args, captures, error);
+}
+
+Value Vm::invokeCaptured(const Program& program,
+    int index,
+    const core::pmr::Vector<Value>& args,
+    const core::pmr::Vector<std::shared_ptr<ScriptCell>>& captures,
+    VmError* error)
+{
+    VmError local;
+    if (!error)
+        error = &local;
+    if (!validateForExecution(program, *error) || !ensureProgramInitialized(program, *error))
+        return makeNil();
+    if (index < 0 || static_cast<std::size_t>(index) >= program.functions.size()) {
+        error->code = ScriptDiagnosticCode::InvalidOpcode;
+        error->message = "ARP-HYBRID-INVALID-PROGRAM-SLOT";
+        return makeNil();
+    }
+    ExecutionQuotaBinding quotaScope(*this);
+    core::pmr::Vector<Value> normalized{storage_.resource()};
+    if (!normalizePublicArguments(program.functions[index], args, normalized, *error))
+        return makeNil();
+    if (program.functions[index].isGenerator) {
+        Value result;
+        return createGenerator(program, index, normalized, captures, result, *error) ? result
+                                                                                     : makeNil();
+    }
+    bool produced = false;
+    auto result = runFunctionInternal(program, index, normalized, captures, error, &produced);
+    if (error->code == ScriptDiagnosticCode::Suspended)
+        suspendedProgram_ = &program;
+    return produced ? result : makeNil();
+}
+
 Value Vm::runFunction(
     const Program& program, int funcIndex, const arp::core::pmr::Vector<Value>& args, VmError* err)
 {
@@ -5241,7 +5741,7 @@ Value Vm::runFunction(
     if (!ensureProgramInitialized(program, *e))
         return makeNil();
     arp::core::pmr::Vector<Value> normalizedArgs(
-        (arp::core::pmr::Vector<Value>::allocator_type(&arp::core::defaultCpuMemoryResource())));
+        (arp::core::pmr::Vector<Value>::allocator_type(storage_.resource())));
     const arp::core::pmr::Vector<Value>* callArgs = &args;
     if (funcIndex >= 0 && funcIndex < static_cast<int>(program.functions.size())) {
         const Function& function = program.functions[funcIndex];
@@ -5320,7 +5820,7 @@ Value Vm::runMethodByName(const Program& program,
         return makeNil();
     }
     arp::core::pmr::Vector<Value> callArgs{
-        arp::core::pmr::Vector<Value>::allocator_type(&arp::core::defaultCpuMemoryResource())};
+        arp::core::pmr::Vector<Value>::allocator_type(storage_.resource())};
     callArgs.reserve(args.size() + 1u);
     callArgs.push_back(receiver);
     callArgs.insert(callArgs.end(), args.begin(), args.end());
@@ -5329,6 +5829,21 @@ Value Vm::runMethodByName(const Program& program,
 
 Value Vm::resume(const Program& program, VmError* err)
 {
+    ActiveProgramScope runtimeScope(
+        *this, suspendedFrameProgram_ ? *suspendedFrameProgram_ : program);
+    VmError scopeError;
+    auto executionScope = generatorExecutionScope_
+        ? generatorExecutionScope_(callableRetainerContext_,
+              suspendedFrameProgram_ ? suspendedFrameProgram_ : &program,
+              executionSession_,
+              scopeError)
+        : std::shared_ptr<void>{};
+    if (generatorExecutionScope_ && !executionScope) {
+        if (err)
+            *err = std::move(scopeError);
+        return makeNil();
+    }
+
     VmError localErr;
     VmError* e = err ? err : &localErr;
     if (!validateForExecution(program, *e))
@@ -5374,7 +5889,7 @@ Value Vm::resume(const Program& program, VmError* err)
             };
 
             Frame failedFrame = std::move(suspendedFrame_);
-            suspendedFrame_ = Frame{};
+            suspendedFrame_ = Frame{storage_.storage()};
             suspendedAwaitable_ = Value::undefined();
             suspendedAwaiting_ = false;
             suspendedProgram_ = nullptr;
@@ -5387,7 +5902,7 @@ Value Vm::resume(const Program& program, VmError* err)
             suspendedCallerPrograms_.clear();
             suspendedCallerProgramOwners_.clear();
 
-            Frame handledFrame;
+            Frame handledFrame{storage_.storage()};
             const Program* handledProgram =
                 suspendedFrameProgram_ != nullptr ? suspendedFrameProgram_ : &program;
             auto handledProgramOwner = suspendedFrameProgramOwner_;
@@ -5448,7 +5963,7 @@ Value Vm::resume(const Program& program, VmError* err)
     }
 
     Frame frame = std::move(suspendedFrame_);
-    suspendedFrame_ = Frame{};
+    suspendedFrame_ = Frame{storage_.storage()};
     suspendedAwaitable_ = Value::undefined();
     const bool pushAwaitedResult = suspendedAwaiting_;
     const Program* activeProgram =
@@ -5774,7 +6289,7 @@ ScriptResult Vm::adoptSuspendedFrame(const Program& program, const SuspendedScri
         return true;
     };
 
-    Frame imported;
+    Frame imported{storage_.storage()};
     if (!materialize(function,
             resumePc,
             frame.locals,
@@ -5788,10 +6303,9 @@ ScriptResult Vm::adoptSuspendedFrame(const Program& program, const SuspendedScri
             imported))
         return failure("canonical frame metadata cannot be adopted by the interpreter");
 
-    core::pmr::Vector<Frame> importedCallers{&core::defaultCpuMemoryResource()};
-    core::pmr::Vector<const Program*> importedCallerPrograms{&core::defaultCpuMemoryResource()};
-    core::pmr::Vector<std::shared_ptr<const Program>> importedCallerOwners{
-        &core::defaultCpuMemoryResource()};
+    core::pmr::Vector<Frame> importedCallers{storage_.resource()};
+    core::pmr::Vector<const Program*> importedCallerPrograms{storage_.resource()};
+    core::pmr::Vector<std::shared_ptr<const Program>> importedCallerOwners{storage_.resource()};
     for (const auto& caller : frame.callers) {
         const Program* callerProgram = nullptr;
         std::shared_ptr<const Program> callerProgramOwner;
@@ -5813,7 +6327,7 @@ ScriptResult Vm::adoptSuspendedFrame(const Program& program, const SuspendedScri
         }
         if (callerFunction == nullptr)
             return failure("canonical caller function is unavailable in the interpreter");
-        Frame importedCaller;
+        Frame importedCaller{storage_.storage()};
         if (!materialize(callerFunction,
                 caller.bytecodePc,
                 caller.locals,
@@ -5831,6 +6345,8 @@ ScriptResult Vm::adoptSuspendedFrame(const Program& program, const SuspendedScri
         importedCallerOwners.push_back(std::move(callerProgramOwner));
     }
 
+    core::pmr::Vector<std::uint8_t> importedPushResults(
+        importedCallers.size(), 1u, storage_.resource());
     suspendedFrame_ = std::move(imported);
     suspendedAwaitable_ = frame.suspendedValue;
     suspendedAwaiting_ = frame.awaiting;
@@ -5840,14 +6356,13 @@ ScriptResult Vm::adoptSuspendedFrame(const Program& program, const SuspendedScri
     suspendedCallers_ = std::move(importedCallers);
     suspendedCallerPrograms_ = std::move(importedCallerPrograms);
     suspendedCallerProgramOwners_ = std::move(importedCallerOwners);
-    suspendedCallerPushResults_.clear();
-    suspendedCallerPushResults_.resize(suspendedCallers_.size(), 1u);
+    suspendedCallerPushResults_ = std::move(importedPushResults);
     return ScriptResult::success();
 }
 
 void Vm::discardSuspendedFrame()
 {
-    suspendedFrame_ = Frame{};
+    suspendedFrame_ = Frame{storage_.storage()};
     suspendedAwaitable_ = Value::undefined();
     suspendedAwaiting_ = false;
     suspendedProgram_ = nullptr;

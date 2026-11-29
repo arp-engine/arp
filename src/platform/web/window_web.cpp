@@ -22,6 +22,7 @@
 //   primaryDisplayBounds-> false: the browser owns sizing.
 
 #include "core/memory/cpu_allocator.h"
+#include "platform/common/window_event_drain.h"
 #include "platform/window.h"
 #include "platform/window_input_mapping.h"
 
@@ -42,6 +43,7 @@ struct WindowSystemState {
     bool canvasWindowCreated = false;
     bool callbacksInstalled = false;
     bool hidden = false;
+    bool cursorVisible = true;
     int logicalWidth = 0;
     int logicalHeight = 0;
     float lastPointerX = 0.0f;
@@ -131,6 +133,35 @@ EM_JS(int, windowCanvasClientPosition, (int clientX, int clientY, float* output)
     return 1;
     // clang-format on
 });
+
+EM_JS(int, windowCanvasSetCursorVisible, (int visible), {
+    // clang-format off
+    if (visible) {
+        const saved = Module.arpCanvasCursor;
+        if (saved) {
+            saved.canvas.style.setProperty("cursor", saved.value, saved.priority);
+            delete Module.arpCanvasCursor;
+        }
+        return 1;
+    }
+    const canvas = Module.canvas;
+    if (!canvas || !canvas.isConnected) return 0;
+    const style = canvas.style;
+    Module.arpCanvasCursor = {
+        canvas,
+        value: style.getPropertyValue("cursor"),
+        priority: style.getPropertyPriority("cursor")
+    };
+    style.setProperty("cursor", "none", "important");
+    return 1;
+    // clang-format on
+});
+
+void setCanvasCursorVisible(WindowSystemState& state, bool visible)
+{
+    if (state.cursorVisible != visible && windowCanvasSetCursorVisible(visible))
+        state.cursorVisible = visible;
+}
 
 bool queueDomPointerMove(WindowSystemState& state, const EmscriptenMouseEvent& event)
 {
@@ -222,6 +253,8 @@ EM_BOOL handleWheel(int eventType, const EmscriptenWheelEvent* event, void* user
 EM_BOOL handleFocus(int eventType, const EmscriptenFocusEvent*, void* userData)
 {
     auto& state = callbackState(userData);
+    if (eventType == EMSCRIPTEN_EVENT_BLUR)
+        setCanvasCursorVisible(state, true);
     queueWindowEvent(state,
         WindowEvent{eventType == EMSCRIPTEN_EVENT_BLUR ? WindowEventType::FocusLost
                                                        : WindowEventType::FocusGained,
@@ -247,21 +280,6 @@ void installCallbacks(WindowSystemState& state)
     state.callbacksInstalled = true;
 }
 
-std::size_t drainQueued(WindowSystemState& state, WindowEventBatch& outBatch)
-{
-    const std::size_t count = state.queued.windowEvents.size() + state.queued.inputEvents.size();
-    if (count == 0)
-        return 0;
-    outBatch.windowEvents.insert(outBatch.windowEvents.end(),
-        std::make_move_iterator(state.queued.windowEvents.begin()),
-        std::make_move_iterator(state.queued.windowEvents.end()));
-    outBatch.inputEvents.insert(outBatch.inputEvents.end(),
-        std::make_move_iterator(state.queued.inputEvents.begin()),
-        std::make_move_iterator(state.queued.inputEvents.end()));
-    state.queued.clear();
-    return count;
-}
-
 } // namespace
 
 // ----------------------------------------------------------------------------
@@ -281,6 +299,7 @@ PlatformWindow::PlatformWindow(PlatformWindow&& other) noexcept
 PlatformWindow& PlatformWindow::operator=(PlatformWindow&& other) noexcept
 {
     if (this != &other) {
+        reset();
         systemState_ = other.systemState_;
         windowId_ = other.windowId_;
         other.systemState_ = nullptr;
@@ -296,6 +315,7 @@ PlatformWindow::~PlatformWindow()
 
 void PlatformWindow::reset()
 {
+    setCursorVisible(true);
     systemState_ = nullptr;
     windowId_ = 0;
 }
@@ -343,8 +363,10 @@ bool PlatformWindow::hidden() const
     return state != nullptr ? state->hidden : true;
 }
 
-void PlatformWindow::setCursorVisible(bool)
+void PlatformWindow::setCursorVisible(bool visible)
 {
+    if (auto* state = static_cast<WindowSystemState*>(systemState_))
+        setCanvasCursorVisible(*state, visible || state->hidden);
 }
 
 PlatformSurfaceKind PlatformWindow::surfaceKind() const
@@ -379,8 +401,10 @@ void PlatformWindow::show()
 void PlatformWindow::hide()
 {
     auto* state = static_cast<WindowSystemState*>(systemState_);
-    if (state != nullptr)
+    if (state != nullptr) {
         state->hidden = true;
+        setCanvasCursorVisible(*state, true);
+    }
 }
 
 void PlatformWindow::raise()
@@ -461,11 +485,13 @@ bool WindowSystem::primaryDisplayBounds(int&, int&, int&, int&)
     return false;
 }
 
-std::size_t WindowSystem::pumpEvents(WindowEventBatch& outBatch)
+std::size_t WindowSystem::pumpEvents(WindowEventBatch& outBatch, WindowPumpTelemetry* telemetry)
 {
+    if (telemetry)
+        *telemetry = {};
     if (!initialized_ || !state_)
         return 0;
-    return drainQueued(*state_, outBatch);
+    return drainWindowEvents(state_->queued, outBatch);
 }
 
 PlatformResult WindowSystem::waitForEvents(std::uint32_t timeoutMs, WindowEventBatch& outBatch)
@@ -473,8 +499,11 @@ PlatformResult WindowSystem::waitForEvents(std::uint32_t timeoutMs, WindowEventB
     if (!initialized_ || !state_) {
         return PlatformResult{false, pmrText("WindowSystem not initialized")};
     }
-    emscripten_sleep(timeoutMs);
-    drainQueued(*state_, outBatch);
+    if (drainWindowEvents(state_->queued, outBatch) != 0)
+        return PlatformResult{true, {}};
+    if (timeoutMs != 0)
+        emscripten_sleep(timeoutMs);
+    drainWindowEvents(state_->queued, outBatch);
     return PlatformResult{true, {}};
 }
 

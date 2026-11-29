@@ -6,6 +6,8 @@
 #include "core/memory/cpu_allocator.h"
 #include "script/aot/script_value_memory_accountant.h"
 #include "script/runtime/diagnostics.h"
+#include "script/runtime/execution_session.h"
+#include "script/runtime/global_storage.h"
 #include "script/runtime/source_pos.h"
 #include "script/runtime/suspended_frame.h"
 #include "script/runtime/value.h"
@@ -21,9 +23,9 @@ namespace arp::script {
 class DirectNativeExecutionContext;
 
 inline constexpr std::uint32_t kAotContractVersion = 5u;
-// ABI 2 carries native callback context identity in closure/method Values.
+// ABI 3 adds explicit function routing and generation-owned callable Values.
 // Packages built with the previous carrier layout must be regenerated.
-inline constexpr std::uint32_t kDirectNativeEntryAbiVersion = 2u;
+inline constexpr std::uint32_t kDirectNativeEntryAbiVersion = 3u;
 inline constexpr const char* kAotPackageManifestType = "arp.script.aot-package/v1";
 
 struct AotPackageDescriptorV5;
@@ -357,6 +359,8 @@ struct DirectNativeModuleReferenceV5 {
     explicit DirectNativeModuleReferenceV5(core::pmr::String value) : moduleId(std::move(value)) {}
 };
 
+ARP_API Value makeDirectNativeModuleReferenceV5(core::pmr::String moduleId);
+
 struct DirectNativeExecutionContext {
     AotExecutionBudgetV5 budget;
     // Stable identity copied from the registered module descriptor. Native
@@ -366,7 +370,14 @@ struct DirectNativeExecutionContext {
     core::pmr::String artifactIdentity{&core::defaultCpuMemoryResource()};
     const AotPackageDescriptorV5* packageDescriptor = nullptr;
     const AotModuleDescriptorV5* moduleDescriptor = nullptr;
-    std::uint64_t remainingInstructions = 0u;
+    std::int64_t remainingInstructions = 0;
+    std::shared_ptr<ScriptExecutionSession> executionSession;
+
+    std::int64_t& remainingInstructionBudget() noexcept
+    {
+        return executionSession ? executionSession->remainingInstructions : remainingInstructions;
+    }
+
     std::uint32_t recursionDepth = 0u;
     std::uint32_t continuationFrameCount = 0u;
     // Persistent generated frames have inline Value/stack storage which is
@@ -386,11 +397,29 @@ struct DirectNativeExecutionContext {
     std::shared_ptr<void> callbackOwner;
     DirectNativeOperationBoundaryV5 operationBoundary = nullptr;
     void* operationBoundaryUserData = nullptr;
+    // Hybrid-only, prepared slot dispatch. Missing routing is a hard failure;
+    // generated Hybrid entries never invoke a stale direct callee.
+    Value (*functionRoute)(void*,
+        std::size_t,
+        const Value*,
+        std::size_t,
+        const core::pmr::Vector<std::shared_ptr<ScriptCell>>*,
+        VmError*) = nullptr;
+    void* functionRouteUserData = nullptr;
+    void (*retainCallable)(void*, Value&) = nullptr;
+    void* retainCallableUserData = nullptr;
     DirectNativeBoundCallV5 boundCall = nullptr;
     void* boundCallUserData = nullptr;
     DirectNativeModuleExportV5 moduleExport = nullptr;
     void* moduleExportUserData = nullptr;
     core::pmr::Vector<Value> globals{&core::defaultCpuMemoryResource()};
+    std::shared_ptr<ScriptModuleGlobalStorage> sharedGlobalStorage;
+
+    core::pmr::Vector<Value>& globalValues() noexcept
+    {
+        return sharedGlobalStorage ? sharedGlobalStorage->values : globals;
+    }
+
     const core::pmr::Vector<std::shared_ptr<ScriptCell>>* activeCaptures = nullptr;
     bool moduleInitialized = false;
     bool memoryBudgetFailed = false;
@@ -398,6 +427,7 @@ struct DirectNativeExecutionContext {
     // Stable private token for globals that must remain accounted between
     // invocations even after frame/generator owners are released.
     std::uint8_t globalMemoryRootOwnerToken = 0u;
+    const void* sharedGlobalMemoryRootOwner = nullptr;
 
     void resetBudget(const AotExecutionBudgetV5& value) noexcept
     {
@@ -429,6 +459,8 @@ struct DirectNativeExecutionContext {
     // Inline successful synchronous entry; the existing ABI owns diagnostics.
     bool enterNativeFunction(const char* functionId, VmError* error)
     {
+        if (executionSession)
+            return enterFunction(functionId, error);
         if (!exceedsMemoryLimit() && recursionDepth < budget.recursionLimit) {
             ++recursionDepth;
             return true;
@@ -438,6 +470,10 @@ struct DirectNativeExecutionContext {
 
     void leaveNativeFunction() noexcept
     {
+        if (executionSession) {
+            leaveFunction();
+            return;
+        }
         assert(recursionDepth != 0u);
         --recursionDepth;
     }
@@ -593,6 +629,8 @@ struct AotFunctionDescriptorV5 {
     std::uint32_t entryAbiVersion = kDirectNativeEntryAbiVersion;
     AotFunctionExecutionKind executionKind = AotFunctionExecutionKind::DirectNative;
     AotOsrCapability osrCapability = AotOsrCapability::FunctionBoundary;
+    const char* implementationHash = nullptr;
+    std::size_t routeSlot = 0u;
 };
 
 struct AotModuleDependencyV5 {
@@ -650,6 +688,7 @@ struct AotModuleDescriptorV5 {
     std::size_t exportCount = 0u;
     const AotPluginDependencyV5* pluginDependencies = nullptr;
     std::size_t pluginDependencyCount = 0u;
+    const char* hybridCompatibilityHash = nullptr;
 };
 
 struct AotPackageDescriptorV5 {
@@ -675,6 +714,8 @@ struct AotRegistrationHostV5 {
 };
 
 struct AotPackageManifestFunctionV5 {
+    core::pmr::String implementationHash{&core::defaultCpuMemoryResource()};
+    std::size_t routeSlot = 0u;
     core::pmr::String functionId{&core::defaultCpuMemoryResource()};
     core::pmr::String functionIdentity{&core::defaultCpuMemoryResource()};
     core::pmr::String signatureHash{&core::defaultCpuMemoryResource()};
@@ -698,6 +739,7 @@ struct AotPluginDependencyManifestV5 {
 };
 
 struct AotPackageManifestModuleV5 {
+    core::pmr::String hybridCompatibilityHash{&core::defaultCpuMemoryResource()};
     core::pmr::String moduleId{&core::defaultCpuMemoryResource()};
     std::uint32_t moduleVersion = 0u;
     core::pmr::String artifactIdentity{&core::defaultCpuMemoryResource()};
@@ -738,12 +780,14 @@ ARP_API ScriptResult validateAotPackageManifestV5(
 
 class ARP_API ScriptAotPackageRegistry final {
 public:
-    ScriptResult registerPackage(
-        const AotPackageDescriptorV5& package, std::shared_ptr<void> owner = {});
+    ScriptResult registerPackage(const AotPackageDescriptorV5& package,
+        std::shared_ptr<void> owner = {},
+        std::size_t mappedMemoryBytes = 0);
     const AotPackageDescriptorV5* findPackage(const char* packageIdentity) const;
     const AotModuleDescriptorV5* findModule(
         const char* packageIdentity, const char* moduleId) const;
     std::shared_ptr<void> findOwner(const char* packageIdentity) const;
+    std::size_t mappedMemoryBytes(const char* packageIdentity) const noexcept;
 
     // A package that declares native Plugin dependencies is rejected unless
     // the embedding runtime supplies a resolver. Resolution happens during
@@ -761,6 +805,7 @@ private:
     struct Entry {
         const AotPackageDescriptorV5* package = nullptr;
         std::shared_ptr<void> owner;
+        std::size_t mappedMemoryBytes = 0;
     };
 
     static bool registerCallback(const AotPackageDescriptorV5* package, void* userData);

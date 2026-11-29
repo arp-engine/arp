@@ -1,8 +1,10 @@
 #pragma once
 
+#include "core/memory/cpu_allocator.h"
 #include "rhi/backends/vulkan/vulkan_framebuffer_cache.h"
 #include "rhi/backends/vulkan/vulkan_render_pass_cache.h"
 #include "rhi/gpu_common.h"
+#include "rhi/gpu_resources.h"
 
 #include <array>
 #include <atomic>
@@ -12,6 +14,7 @@
 
 namespace arp::rhi_vulkan {
 class VulkanRhiNativeCommandPayload;
+class VulkanRhiNativeResourcePayload;
 
 // Existing physical ceilings, now charged once to the original native runtime.
 inline constexpr std::size_t kVulkanMaxAsyncSubmittedCommands = 64u;
@@ -27,6 +30,19 @@ public:
         VkCommandPool commandPool = VK_NULL_HANDLE;
         VkCommandBuffer commandBuffer = VK_NULL_HANDLE;
         std::uint32_t queueFamilyIndex = 0u;
+    };
+
+    struct GraphicsSectionStorage {
+        // Only clear allocation storage enters the cache. Eight slots bound
+        // idle memory to 8 MiB per native command domain.
+        static constexpr std::size_t maxCachedBytes = 1024u * 1024u;
+        core::pmr::Vector<std::shared_ptr<VulkanRhiNativeResourcePayload>> owners{
+            &core::defaultCpuMemoryResource()};
+        core::pmr::Vector<std::size_t> ownerIndex{&core::defaultCpuMemoryResource()};
+        core::pmr::Vector<rhi::GpuBuffer::InitializedIndexContent> indexObservations{
+            &core::defaultCpuMemoryResource()};
+        std::size_t ownerLimit = 0u;
+        std::uint32_t observationLimit = 0u;
     };
 
     const char* bindOwner() noexcept
@@ -51,6 +67,8 @@ public:
     }
 
     std::array<ReusableCommandResources, reuseCapacity> reusableCommands{};
+    std::array<ReusableCommandResources, reuseCapacity> reusableGraphicsSections{};
+    std::array<GraphicsSectionStorage, reuseCapacity> reusableSectionStorage{};
     std::array<VkFence, reuseCapacity> reusableFences{};
     VulkanRhiRenderPassCache renderPassCache;
     VulkanRhiFramebufferCache framebufferCache;

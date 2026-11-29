@@ -15,6 +15,8 @@ try:
     query='&recoveryGate=1' if server.get('recoveryGate') else ''
     if server.get('extensionsOnly'): query += '&extensionsOnly=1'
     if server.get('orderedOnly'): query += '&orderedOnly=1'
+    if server.get('displayTransferOnly'): query += '&orderedOnly=1&displayTransfer=1'
+    if server.get('parallelRecording'): query += '&render-recording=parallel'
     if server.get('scene2dOnly'): query += '&scene2dOnly=1'
     if server.get('guiOnly'): query += '&guiOnly=1'
     if server.get('basicForwardOnly'): query += '&basicForwardOnly=1'

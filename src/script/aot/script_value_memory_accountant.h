@@ -18,6 +18,10 @@ struct ScriptValueMemoryDescriptor {
     // True only when the provider guarantees that retainedBytes is already
     // held by an external CpuMemoryQuotaLease for the full Value lifetime.
     bool externallyLeased = false;
+    // An opaque carrier can expose its retained Values without making this
+    // runtime accountant depend on its interpreter/backend representation.
+    const void* children = nullptr;
+    bool (*visitChildren)(const void*, void*, bool (*)(void*, const Value&)) = nullptr;
 };
 
 using ScriptValueMemoryDescriptorFn = bool (*)(

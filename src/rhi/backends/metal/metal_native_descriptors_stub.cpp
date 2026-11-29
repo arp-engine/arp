@@ -3,54 +3,11 @@
 
 namespace arp::rhi_metal {
 
-namespace {
-
-MetalRhiArgumentKind argumentKindFor(rhi::DescriptorType type)
+void finalizeMetalRhiNativeDescriptorGroupPayload(MetalRhiNativeDescriptorGroupPayload& payload)
 {
-    switch (type) {
-    case rhi::DescriptorType::UniformBuffer:
-    case rhi::DescriptorType::StorageBuffer:
-    case rhi::DescriptorType::ReadOnlyStorageBuffer:
-        return MetalRhiArgumentKind::Buffer;
-    case rhi::DescriptorType::SampledTexture:
-    case rhi::DescriptorType::StorageTexture:
-    case rhi::DescriptorType::InputAttachment:
-        return MetalRhiArgumentKind::Texture;
-    case rhi::DescriptorType::Sampler:
-        return MetalRhiArgumentKind::Sampler;
-    }
-    return MetalRhiArgumentKind::Texture;
-}
-
-} // namespace
-
-std::shared_ptr<MetalRhiNativeDescriptorGroupPayload> createMetalRhiNativeDescriptorGroupPayload(
-    const rhi::DescriptorLayoutDesc&,
-    const std::pmr::vector<MetalRhiNativeDescriptorBindingInput>& bindings)
-{
-    auto payload = arp::core::makeShared<MetalRhiNativeDescriptorGroupPayload>();
-    payload->nativeRuntimeDiagnosticOnly = true;
-    payload->diagnostics = "Metal RHI descriptor argument bindings are diagnostic-only outside "
-                           "Apple Objective-C++ builds";
-    payload->bindings.reserve(bindings.size());
-    for (const auto& binding : bindings) {
-        payload->bindings.push_back({
-            binding.binding.binding,
-            binding.binding.arrayCount,
-            binding.arrayElement,
-            binding.binding.type,
-            binding.binding.stages,
-            binding.binding.depthTexture,
-            binding.write.resourceKind,
-            argumentKindFor(binding.binding.type),
-            binding.buffer,
-            binding.textureView,
-            binding.sampler,
-            binding.dynamicOffsetIndex,
-            binding.write.resource,
-        });
-    }
-    return payload;
+    payload.nativeRuntimeDiagnosticOnly = true;
+    payload.diagnostics = "Metal RHI descriptor argument bindings are diagnostic-only outside "
+                          "Apple Objective-C++ builds";
 }
 
 std::shared_ptr<MetalRhiNativeDescriptorTablePayload> createMetalRhiNativeDescriptorTablePayload(

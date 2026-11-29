@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/api.h"
+#include "core/container/array_view.h"
 #include "core/memory/cpu_allocator.h"
 
 #include <cstdint>
@@ -86,11 +87,24 @@ public:
     explicit PreparedClipSampler(arp::core::SharedPtr<const AnimationClip> clip);
     bool sample(float timeSeconds, std::pmr::vector<JointTransform>& outPose) const;
 
+    // Output is compact: outPose[i] belongs to joints[i]. Caller initializes
+    // bind values for channels absent from the clip. No allocation, no writes
+    // on invalid time/shape; duplicate requests retain their own bind values.
+    bool sampleJoints(float timeSeconds,
+        arp::core::ArrayView<std::uint32_t> joints,
+        std::pmr::vector<JointTransform>& outPose) const;
+
+    // Sparse socket queries use the same prepared channel plan without allocating
+    // a one-element vector or touching unrelated skeleton joints.
+    bool sampleJoint(float timeSeconds, std::uint32_t joint, JointTransform& output) const;
+
     const AnimationClip& clip() const { return *clip_; }
 
 private:
     arp::core::SharedPtr<const AnimationClip> clip_;
-    arp::core::pmr::Vector<std::uint8_t> sorted_{&arp::core::defaultCpuMemoryResource()};
+    // Cold path classification and sorted-key flag, one byte per channel.
+    arp::core::pmr::Vector<std::uint8_t> channelPlans_{&arp::core::defaultCpuMemoryResource()};
+    arp::core::pmr::Vector<std::size_t> jointChannels_{&arp::core::defaultCpuMemoryResource()};
     std::uint64_t requiredJoints_ = 0;
     bool finiteTimeRequired_ = false;
 };

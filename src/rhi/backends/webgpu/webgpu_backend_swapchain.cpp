@@ -52,6 +52,15 @@ public:
 
     std::uint32_t maxFramesInFlight() const override { return 2; }
 
+    bool setDeferredImageAcquisition(bool enabled) override
+    {
+        recycleCompletedFrameSlots();
+        if (slots_.anySlotInFlight())
+            return false;
+        deferredImageAcquisition_ = enabled;
+        return true;
+    }
+
     rhi::AcquiredFrame acquireNextFrame() override
     {
         recycleCompletedFrameSlots();
@@ -71,7 +80,7 @@ public:
                 0,
                 rhi::AcquireStatus::NotReady);
         }
-        if (nativePayload_) {
+        if (nativePayload_ && !deferredImageAcquisition_) {
             std::pmr::string diagnostics;
             if (!nativePayload_->acquireCanvas(acquired.slot, diagnostics)) {
                 slots_.clearSlot(acquired.slot);
@@ -107,6 +116,12 @@ public:
                 {},
                 nullptr,
             };
+        }
+
+        if (deferredImageAcquisition_ && !frameSlotImages_[frame.frameIndex]) {
+            std::pmr::string diagnostics;
+            if (!nativePayload_->acquireCanvas(frame.frameIndex, diagnostics))
+                return {false, std::move(diagnostics), {}, nullptr};
         }
 
         // The wrapper and frame slot share native ownership. The slot must
@@ -345,6 +360,8 @@ public:
     }
 
 private:
+    bool deferredImageAcquisition_ = false;
+
     void recycleCompletedFrameSlots()
     {
         for (std::uint32_t slot = 0u; slot < frameSlotRenderCompletions_.size(); ++slot) {

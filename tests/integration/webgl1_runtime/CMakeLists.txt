@@ -3,6 +3,12 @@ project(ArpWebGlContextSmoke LANGUAGES C CXX)
 if(NOT EMSCRIPTEN)
     message(FATAL_ERROR "WebGL runtime smoke requires the actual Emscripten toolchain")
 endif()
+option(ARP_WEBGL_RECORDING_THREADS "Run the WebGL recording contract with a Wasm worker" OFF)
+if(ARP_WEBGL_RECORDING_THREADS)
+    add_compile_options(-pthread)
+    add_link_options(-pthread -sPTHREAD_POOL_SIZE=1 -sPTHREAD_POOL_SIZE_STRICT=2)
+    set(webgl_recording_thread_arg --recording-threads)
+endif()
 get_filename_component(arp_root "${CMAKE_CURRENT_SOURCE_DIR}/../../.." ABSOLUTE)
 include("${arp_root}/cmake/ArpWebGlComponentLibraries.cmake")
 arp_add_webgl_component_libraries()
@@ -24,6 +30,10 @@ set(ARP_WEBGL_PROGRAM_DIRECTORY "" CACHE PATH "Original host-generated P1 progra
 if(ARP_WEBGL_PROGRAM_DIRECTORY)
     if(NOT EXISTS "${ARP_WEBGL_PROGRAM_DIRECTORY}/webgl1_graphics.webgl-program.yaml")
         message(FATAL_ERROR "Original WebGL1 program publication is missing")
+    endif()
+    if(EXISTS "${ARP_WEBGL_PROGRAM_DIRECTORY}/display_transfer_vertex_stream.webgl-program.yaml"
+        AND EXISTS "${ARP_WEBGL_PROGRAM_DIRECTORY}/pretransformed_layer_surface.webgl-program.yaml")
+        set(webgl_portable_scene_arg --portable-scene)
     endif()
     add_executable(arp_webgl_owned_program_smoke
         "${arp_root}/tests/integration/webgl_owned_program_smoke.cpp"
@@ -105,12 +115,17 @@ if(ARP_WEBGL_RUNTIME_BROWSER)
             COMMAND "${Python3_EXECUTABLE}" -X utf8 "${arp_root}/tests/contract/webgl_pipeline_browser.py"
                 --directory "${CMAKE_CURRENT_BINARY_DIR}"
                 --output "${CMAKE_CURRENT_BINARY_DIR}/pipeline-browser-ctest"
-                --browser "${ARP_WEBGL_RUNTIME_BROWSER}")
+                --browser "${ARP_WEBGL_RUNTIME_BROWSER}" ${webgl_recording_thread_arg})
+        add_test(NAME arp_webgl_upload_worker_browser
+            COMMAND "${Python3_EXECUTABLE}" -X utf8 "${arp_root}/tests/contract/webgl_pipeline_browser.py"
+                --directory "${CMAKE_CURRENT_BINARY_DIR}"
+                --output "${CMAKE_CURRENT_BINARY_DIR}/upload-worker-browser-ctest"
+                --browser "${ARP_WEBGL_RUNTIME_BROWSER}" --worker-preparation ${webgl_recording_thread_arg})
         add_test(NAME arp_webgl_ordered_graphics_browser
             COMMAND "${Python3_EXECUTABLE}" -X utf8 "${arp_root}/tests/contract/webgl_ordered_graphics_browser.py"
                 --directory "${CMAKE_CURRENT_BINARY_DIR}"
                 --output "${CMAKE_CURRENT_BINARY_DIR}/ordered-browser-ctest"
-                --browser "${ARP_WEBGL_RUNTIME_BROWSER}")
+                --browser "${ARP_WEBGL_RUNTIME_BROWSER}" ${webgl_recording_thread_arg} ${webgl_portable_scene_arg})
         add_test(NAME arp_webgl_scene2d_browser
             COMMAND "${Python3_EXECUTABLE}" -X utf8 "${arp_root}/tests/contract/webgl_scene2d_browser.py"
                 --directory "${CMAKE_CURRENT_BINARY_DIR}"

@@ -1134,6 +1134,12 @@ std::optional<WebGpuRhiDescriptorResourceFacts> WebGpuRhiResourceRegistry::findD
     rhi::GpuResourceId id) const
 {
     std::scoped_lock lock(mutex_);
+    return findDescriptorFactsLocked(id);
+}
+
+std::optional<WebGpuRhiDescriptorResourceFacts>
+WebGpuRhiResourceRegistry::findDescriptorFactsLocked(rhi::GpuResourceId id) const
+{
     const auto found = resources_.find(id.value);
     if (found == resources_.end())
         return std::nullopt;

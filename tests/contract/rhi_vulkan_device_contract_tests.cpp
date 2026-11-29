@@ -20,10 +20,12 @@
 #include "tests/fixtures/vulkan_query_only_runtime_owner.h"
 
 #include <cassert>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <sstream>
 #include <string_view>
@@ -62,6 +64,17 @@ void verifyRegistryLookupPreservesWeakLiveness()
     const auto expiredId = rhi::allocateGpuResourceId();
     registry.registerResource(liveId, live);
     registry.registerResource(expiredId, expired);
+    {
+        VulkanRhiResourceRegistry::DrawReadScope first;
+        assert(first.observeRetained(registry, liveId, live, false).resource == live.get());
+        auto second = std::async(std::launch::async, [&] {
+            VulkanRhiResourceRegistry::DrawReadScope read;
+            return read.observeRetained(registry, liveId, live, false).resource == live.get();
+        });
+        const auto overlapped = second.wait_for(std::chrono::seconds(2));
+        first.end();
+        assert(second.get() && overlapped == std::future_status::ready);
+    }
     const auto registered = allocator.stats();
     expired.reset();
     // Unrelated lookups do not perform whole-device garbage collection.
@@ -418,7 +431,8 @@ void assertVulkanResourceRegistryDoesNotStrongPinReleasedResources()
 
     assert(
         registry.find("std::weak_ptr<VulkanRhiNativeResourcePayload>") != std::pmr::string::npos);
-    assert(registry.find("pruneExpired") != std::pmr::string::npos);
+    // Exact removal of expired entries is checked by the allocator-backed
+    // lookup test. This source check only guards weak registry ownership.
     assert(registry.find("entry.payload.lock()") != std::pmr::string::npos);
     assert(registry.find("std::shared_ptr<VulkanRhiNativeResourcePayload> payload;")
         == std::pmr::string::npos);

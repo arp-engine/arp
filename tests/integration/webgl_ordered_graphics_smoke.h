@@ -3,8 +3,15 @@
 #include "core/diagnostics/diagnostic_error.h"
 #include "platform/render_system.h"
 #include "platform/render_system_ordered_graphics.h"
+#include "renderer/postprocess/display_transfer_renderer.h"
 #include "renderer/render_graph/frame_graph_uniform_ring_buffer.h"
+#include "rhi/frontend/command/portable_render_pass_commands.h"
 #include "rhi/frontend/pipeline/pipeline_state_copy.h"
+
+#if defined(__EMSCRIPTEN_PTHREADS__)
+#include <atomic>
+#include <thread>
+#endif
 
 namespace arp::rhi::webgl::test {
 EM_JS(int, orderedGraphicsMode, (), {
@@ -23,16 +30,68 @@ EM_JS(int, orderedFaultMode, (), {
     // clang-format on
 });
 
-EM_JS(void, reportOrderedGraphics, (int success, const char* diagnostic, int frames), {
+EM_JS(bool, orderedParallelMode, (), {
     // clang-format off
+    return new URLSearchParams(location.search).get('render-recording') === 'parallel';
+    // clang-format on
+});
+
+EM_JS(bool, orderedDisplayTransferMode, (), {
+    // clang-format off
+    return new URLSearchParams(location.search).get('displayTransfer') === '1';
+    // clang-format on
+});
+
+EM_JS(void,
+    reportOrderedGraphics,
+    (int success, const char* diagnostic, int frames, int workerFrames),
+    {
+        // clang-format off
     fetch('/result',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
         type:'RenderSystemOrderedGraphicsSmoke',contractVersion:1,success:!!success,
-        diagnostic:UTF8ToString(diagnostic),frames,webGpuUnavailable:navigator.gpu===undefined,
+        diagnostic:UTF8ToString(diagnostic),frames,workerFrames,webGpuUnavailable:navigator.gpu===undefined,
         subscriptionsRetired:Module.webGlOwnedSubscriptions.size===0,
         gpuCompletionClaimed:false,productionReady:false})});
     Module.arpWorkloadFinished?.();
-    // clang-format on
-});
+        // clang-format on
+    });
+
+template <class Owner, class Worker>
+void recordOrderedSections(Owner&& ownerRecord, Worker&& workerRecord)
+{
+#if defined(__EMSCRIPTEN_PTHREADS__)
+    std::atomic<bool> done{false};
+    std::exception_ptr workerFailure;
+    const auto owner = std::this_thread::get_id();
+    std::thread worker([&] {
+        try {
+            if (std::this_thread::get_id() == owner)
+                throw core::DiagnosticError("ORDERED-SMOKE-RECORDING-THREAD");
+            workerRecord();
+        } catch (...) {
+            workerFailure = std::current_exception();
+        }
+        done.store(true, std::memory_order_release);
+    });
+    std::exception_ptr ownerFailure;
+    try {
+        ownerRecord();
+    } catch (...) {
+        ownerFailure = std::current_exception();
+    }
+    while (!done.load(std::memory_order_acquire))
+        emscripten_sleep(0);
+    worker.join();
+    if (ownerFailure)
+        std::rethrow_exception(ownerFailure);
+    if (workerFailure)
+        std::rethrow_exception(workerFailure);
+#else
+    (void)ownerRecord;
+    (void)workerRecord;
+    throw core::DiagnosticError("ORDERED-SMOKE-RECORDING-WORKER-UNAVAILABLE");
+#endif
+}
 
 class OrderedGraphicsWorkload final : public platform::OrderedGraphicsFrameWorkload {
 public:
@@ -94,6 +153,22 @@ public:
     core::ArrayView<std::shared_ptr<RenderPipeline>> pipelines() const noexcept override
     {
         return pipelines_;
+    }
+
+    void prepareRecording(Extent2D extent)
+    {
+        if (!orderedParallelMode())
+            return;
+        for (auto& recording : recordings_)
+            recording.clear();
+        recordOrderedSections(
+            [&] {
+                recordings_[0].setPipeline(*pipelines_[0]).status().requireSuccess();
+            },
+            [&] {
+                recordDraw(recordings_[1], extent);
+            });
+        preparedExtent_ = extent;
     }
 
     void build(render_graph::FrameGraph& graph, render_graph::TextureHandle canvas) override
@@ -158,19 +233,17 @@ public:
             .writeAttachment(canvas, ResourceState::ColorAttachment, LoadOp::Clear, StoreOp::Store)
             .executeRenderPass([this, extent](render_graph::RenderPassContext& context) {
                 auto& pass = context.renderPass();
-                (pass.setPipeline(*pipelines_[0])).status().requireSuccess();
-                (pass.setViewport({0, 0, float(extent.width), float(extent.height), 0, 1}))
-                    .status()
-                    .requireSuccess();
-                (pass.setScissor({0, 0, extent.width, extent.height})).status().requireSuccess();
-                (pass.bindVertexBuffer(3, *vertex_)).status().requireSuccess();
-                (pass.bindDescriptorSet(0, *descriptors_)).status().requireSuccess();
-                const std::array<float, 8> push{0, 0, 0, 0, 1, 1, 1, 0};
-                (pass.pushConstants(
-                     ShaderStage::Vertex | ShaderStage::Fragment, 0, sizeof(push), push.data()))
-                    .status()
-                    .requireSuccess();
-                (pass.draw(3, 1, 0, 0)).status().requireSuccess();
+                if (orderedParallelMode()) {
+                    if (preparedExtent_.width != extent.width
+                        || preparedExtent_.height != extent.height)
+                        throw core::DiagnosticError("ORDERED-SMOKE-RECORDING-EXTENT");
+                    for (const auto& recording : recordings_)
+                        recording.replay(pass).requireSuccess();
+                    preparedExtent_ = {};
+                    ++workerFrames;
+                } else {
+                    recordDraw(pass, {extent.width, extent.height});
+                }
                 bool retainedRejected = false;
                 try {
                     ring_->resetOrdered(0, *execution_);
@@ -190,9 +263,30 @@ public:
 
     std::array<GpuResourceId, 4> ids;
     int frames = 0;
+    int workerFrames = 0;
     void (*onRecorded)() = nullptr;
 
 private:
+    void recordDraw(RenderPassEncoder& pass, Extent2D extent)
+    {
+        (pass.setPipeline(*pipelines_[0])).status().requireSuccess();
+        (pass.setViewport({0, 0, float(extent.width), float(extent.height), 0, 1}))
+            .status()
+            .requireSuccess();
+        (pass.setScissor({0, 0, extent.width, extent.height})).status().requireSuccess();
+        (pass.bindVertexBuffer(3, *vertex_)).status().requireSuccess();
+        (pass.bindDescriptorSet(0, *descriptors_)).status().requireSuccess();
+        const std::array<float, 8> push{0, 0, 0, 0, 1, 1, 1, 0};
+        (pass.pushConstants(
+             ShaderStage::Vertex | ShaderStage::Fragment, 0, sizeof(push), push.data()))
+            .status()
+            .requireSuccess();
+        (pass.draw(3, 1, 0, 0)).status().requireSuccess();
+    }
+
+    std::array<PortableRenderPassCommands, 2> recordings_{
+        PortableRenderPassCommands{1u}, PortableRenderPassCommands{7u}};
+    Extent2D preparedExtent_{};
     GpuDevice& device_;
     std::array<std::shared_ptr<RenderPipeline>, 1> pipelines_;
     std::shared_ptr<OriginalOrderedGraphicsExecution> execution_;
@@ -208,6 +302,7 @@ class OrderedGraphicsSmoke final {
 public:
     core::pmr::String diagnostic{&core::defaultCpuMemoryResource()};
     int frames = 0;
+    int workerFrames = 0;
 
     bool run(core::UniquePtr<WebGlDevice> device,
         std::shared_ptr<RenderPipeline> depthPipeline,
@@ -216,6 +311,8 @@ public:
         void (*faultOnUnbind)())
     {
         try {
+            if (orderedDisplayTransferMode())
+                return runDisplayTransfer(std::move(device), nextFrame);
             auto state = RenderPipelineStateCopy::copy(
                 dynamic_cast<WebGlRenderPipeline*>(depthPipeline.get())->impl->definition);
             state.depthFormat = state.depthStencil.format = TextureFormat::Unknown;
@@ -324,6 +421,7 @@ public:
             createdPath.status().requireSuccess();
             auto path = std::move(createdPath).takeValue();
             auto render = [&](unsigned width, unsigned height) {
+                workload.prepareRecording({width, height});
                 if (!nextFrame())
                     throw core::DiagnosticError("ORDERED-SMOKE-RAF");
                 const auto result = path->renderFrame(workload);
@@ -342,6 +440,7 @@ public:
                         || pixels[i * 4 + 2] != 255 || pixels[i * 4 + 3] != 255)
                         throw core::DiagnosticError("ORDERED-SMOKE-PIXELS");
                 ++frames;
+                workerFrames = workload.workerFrames;
             };
             for (unsigned i = 0; i < 4; ++i)
                 render(64, 64);
@@ -389,6 +488,354 @@ public:
             diagnostic = error.what();
             return false;
         }
+    }
+
+private:
+    bool runDisplayTransfer(core::UniquePtr<WebGlDevice> device, double (*nextFrame)())
+    {
+        constexpr Extent2D extent{64, 64};
+        const shader::WebGlShaderLoadBudget load{
+            {4 * 1024 * 1024, 32 * 1024 * 1024, 32 * 1024 * 1024, 32}, 256, 32, 1024};
+        auto artifact = shader::WebGlShaderProgramArtifact::load(
+            "/artifacts/display_transfer_vertex_stream.webgl-program.yaml",
+            load,
+            core::makeShared<core::CpuMemoryQuota>(load.original.maxCpuMetadataBytes),
+            diagnostic);
+        if (!artifact)
+            throw core::DiagnosticError(diagnostic);
+        ShaderPackageDesc package;
+        core::requireSuccessfulResult(
+            populateSelectedGraphicsShaderInterface(
+                *artifact->vertex().original, artifact->fragment().original.get(), package),
+            "ORDERED-DISPLAY-TRANSFER-REFLECTION");
+        auto createdLayout = device->createPipelineLayout(
+            renderer::DisplayTransferRenderer::vertexStreamPipelineLayoutDescription());
+        createdLayout.status().requireSuccess();
+        auto layout = core::shareUnique(std::move(createdLayout).takeValue());
+        if (const auto* id =
+                device->selectPipelineInputs(layout, artifact, {1, {1, 1024, 4096}, {}}))
+            throw core::DiagnosticError(id);
+
+        core::UniquePtr<platform::RenderSystemOrderedGraphicsPath> path;
+
+        class Workload final : public platform::OrderedGraphicsFrameWorkload {
+        public:
+            core::ArrayView<std::shared_ptr<RenderPipeline>> pipelines() const noexcept override
+            {
+                return catalog;
+            }
+
+            void build(render_graph::FrameGraph& graph, render_graph::TextureHandle canvas) override
+            {
+                const auto source = graph.importTextureRef(transfer.linearTarget(0));
+                const auto vertices = graph.importBufferRef(transfer.vertexStream());
+                const auto page = graph.importTextureRef(layerPage);
+                const auto depth = graph.importTextureRef(sceneDepth);
+                graph.addPass("LayerPage")
+                    .writeAttachment(page,
+                        ResourceState::ColorAttachment,
+                        LoadOp::Clear,
+                        StoreOp::Store,
+                        {},
+                        {128.0f / 255, 32.0f / 255, 2.0f / 255, 128.0f / 255})
+                    .executeRenderPass([](render_graph::RenderPassContext&) {});
+                const auto sceneVertices = graph.importBufferRef(layerVertices);
+                const auto sceneCamera = graph.importBufferRef(camera);
+                graph.addPass("PretransformedSurface")
+                    .read(page, ResourceState::ShaderRead)
+                    .access(sceneVertices,
+                        {ResourceState::ShaderRead,
+                            PipelineStage::VertexInput,
+                            ResourceAccess::VertexAttributeRead},
+                        0,
+                        layerVertices->desc().sizeBytes)
+                    .access(sceneCamera,
+                        {ResourceState::ShaderRead,
+                            PipelineStage::VertexShader,
+                            ResourceAccess::ShaderRead},
+                        0,
+                        camera->desc().sizeBytes)
+                    .writeAttachment(source,
+                        ResourceState::ColorAttachment,
+                        LoadOp::Clear,
+                        StoreOp::Store,
+                        {},
+                        {0, 0, 0, 0})
+                    .writeAttachment(
+                        depth, ResourceState::DepthAttachment, LoadOp::Clear, StoreOp::Store)
+                    .executeRenderPass([this](render_graph::RenderPassContext& context) {
+                        auto& pass = context.renderPass();
+                        if (prepared)
+                            layerRecording.replay(pass).requireSuccess();
+                        else
+                            recordLayer(pass);
+                    });
+                graph.addPass("LinearToDisplay")
+                    .read(source, ResourceState::ShaderRead)
+                    .access(vertices,
+                        {ResourceState::ShaderRead,
+                            PipelineStage::VertexInput,
+                            ResourceAccess::VertexAttributeRead},
+                        0,
+                        6u * sizeof(float))
+                    .writeAttachment(
+                        canvas, ResourceState::ColorAttachment, LoadOp::Clear, StoreOp::Store)
+                    .executeRenderPass([this](render_graph::RenderPassContext& context) {
+                        if (prepared)
+                            displayRecording.replay(context.renderPass()).requireSuccess();
+                        else
+                            transfer.record(context.renderPass(), 0);
+                    });
+            }
+
+            void recordLayer(RenderPassEncoder& pass)
+            {
+                renderer::bindRasterPipeline(pass, *catalog[0], {64, 64}).status().requireSuccess();
+                pass.bindVertexBuffer(0, *layerVertices).status().requireSuccess();
+                pass.bindDescriptorSet(0, *layerSet).status().requireSuccess();
+                const std::array<float, 16> material{
+                    1, 1, 1, 1, 0.25f, 0.25f, 0.25f, 0.4f, 0, 0, 1, 0, 0.25f, 0.25f, 0.25f, 0};
+                pass.pushConstants(ShaderStage::Fragment, 0, sizeof(material), material.data())
+                    .status()
+                    .requireSuccess();
+                pass.draw(3, 1, 0, 0).status().requireSuccess();
+                auto occluded = material;
+                occluded[0] = 0;
+                pass.pushConstants(ShaderStage::Fragment, 0, sizeof(occluded), occluded.data())
+                    .status()
+                    .requireSuccess();
+                pass.draw(3, 1, 3, 0).status().requireSuccess();
+            }
+
+            void prepareRecording()
+            {
+                if (!orderedParallelMode())
+                    return;
+                recordOrderedSections(
+                    [&] {
+                        transfer.record(displayRecording, 0);
+                    },
+                    [&] {
+                        recordLayer(layerRecording);
+                    });
+                prepared = true;
+            }
+
+            PortableRenderPassCommands layerRecording{10u}, displayRecording{8u};
+            bool prepared = false;
+            std::array<std::shared_ptr<RenderPipeline>, 2> catalog;
+            std::shared_ptr<GpuTexture> layerPage, sceneDepth;
+            core::UniquePtr<GpuTextureView> layerView;
+            core::UniquePtr<GpuSampler> sampler;
+            std::shared_ptr<GpuBuffer> layerVertices, camera;
+            core::UniquePtr<DescriptorArena> arena;
+            core::UniquePtr<DescriptorSet> layerSet;
+            renderer::DisplayTransferRenderer transfer;
+        } workload;
+
+        workload.transfer.createWithVertexStream(*device,
+            package,
+            std::move(layout),
+            TextureFormat::Rgba8Unorm,
+            extent,
+            1,
+            semantics::TextureUvYTransform::Identity);
+
+        workload.catalog[1] = workload.transfer.pipeline();
+        auto layerArtifact = shader::WebGlShaderProgramArtifact::load(
+            "/artifacts/pretransformed_layer_surface.webgl-program.yaml",
+            load,
+            core::makeShared<core::CpuMemoryQuota>(load.original.maxCpuMetadataBytes),
+            diagnostic);
+        if (!layerArtifact)
+            throw core::DiagnosticError(diagnostic);
+        ShaderPackageDesc layerPackage;
+        core::requireSuccessfulResult(
+            populateSelectedGraphicsShaderInterface(*layerArtifact->vertex().original,
+                layerArtifact->fragment().original.get(),
+                layerPackage),
+            "ORDERED-LAYER-REFLECTION");
+        const auto layerLayoutDesc =
+            buildPipelineLayoutDescFromShaderReflection(layerPackage.reflection);
+        const auto& bindings = layerLayoutDesc.descriptorLayouts.at(0);
+        const auto take = [](auto result) {
+            result.status().requireSuccess();
+            return std::move(result).takeValue();
+        };
+        auto layerLayout = core::shareUnique(take(device->createPipelineLayout(layerLayoutDesc)));
+        if (const auto* id =
+                device->selectPipelineInputs(layerLayout, layerArtifact, {1, {1, 1024, 4096}, {}}))
+            throw core::DiagnosticError(id);
+        RenderPipelineDesc layerPipeline;
+        layerPipeline.layout = layerLayout.get();
+        layerPipeline.vertexShader = layerPackage.entrypoints[0];
+        layerPipeline.fragmentShader = layerPackage.entrypoints[1];
+        layerPipeline.colorFormat = TextureFormat::Rgba8Unorm;
+        layerPipeline.colorTargets.push_back({TextureFormat::Rgba8Unorm});
+        layerPipeline.depthFormat = TextureFormat::Depth24Stencil8;
+        layerPipeline.depthStencil.format = layerPipeline.depthFormat;
+        layerPipeline.depthStencil.depthTestEnabled = true;
+        layerPipeline.depthStencil.depthWriteEnabled = true;
+        layerPipeline.depthStencil.depthCompare = CompareOp::Less;
+        layerPipeline.dynamicViewportScissor = true;
+        VertexBufferLayoutDesc stream;
+        stream.strideBytes = 8 * sizeof(float);
+        stream.attributes = {{0, 0, VertexFormat::Float32x3},
+            {1, 12, VertexFormat::Float32x3},
+            {2, 24, VertexFormat::Float32x2}};
+        layerPipeline.vertexBuffers.push_back(std::move(stream));
+        workload.catalog[0] = core::shareUnique(take(device->createRenderPipeline(layerPipeline)));
+        const std::array<float, 48> worldTriangles{-1.5f,
+            -1,
+            0.25f,
+            0,
+            0,
+            1,
+            0,
+            0,
+            2.5f,
+            -1,
+            0.25f,
+            0,
+            0,
+            1,
+            2,
+            0,
+            -1.5f,
+            3,
+            0.25f,
+            0,
+            0,
+            1,
+            0,
+            2,
+            -1.5f,
+            -1,
+            0.75f,
+            0,
+            0,
+            1,
+            0,
+            0,
+            2.5f,
+            -1,
+            0.75f,
+            0,
+            0,
+            1,
+            2,
+            0,
+            -1.5f,
+            3,
+            0.75f,
+            0,
+            0,
+            1,
+            0,
+            2};
+        // Restore the fullscreen triangle with a non-symmetric row-major transform.
+        const std::array<float, 16> camera{1, 0, 0, 0.5f, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+        workload.layerVertices = core::shareUnique(take(device->createBuffer({"LayerVertices",
+            sizeof(worldTriangles),
+            ResourceUsage::VertexBuffer | ResourceUsage::CopyDst,
+            MemoryUsage::CpuToGpu,
+            ResourceState::ShaderRead})));
+        workload.camera = core::shareUnique(take(device->createBuffer({"LayerCamera",
+            sizeof(camera),
+            ResourceUsage::UniformBuffer | ResourceUsage::CopyDst,
+            MemoryUsage::CpuToGpu,
+            ResourceState::ShaderRead})));
+        device->writeBuffer(*workload.layerVertices, worldTriangles.data(), sizeof(worldTriangles))
+            .requireSuccess();
+        device->writeBuffer(*workload.camera, camera.data(), sizeof(camera)).requireSuccess();
+        workload.layerPage = core::shareUnique(take(device->createTexture({"LayerPage",
+            {1, 1, 1},
+            TextureFormat::Rgba8Unorm,
+            TextureUsage::Sampled | TextureUsage::RenderAttachment,
+            MemoryUsage::GpuOnly})));
+        workload.sceneDepth = core::shareUnique(take(device->createTexture({"LayerDepth",
+            {extent.width, extent.height, 1},
+            TextureFormat::Depth24Stencil8,
+            TextureUsage::RenderAttachment,
+            MemoryUsage::GpuOnly})));
+        workload.layerView = take(device->createTextureView(
+            *workload.layerPage, {"LayerPage", TextureFormat::Rgba8Unorm, TextureUsage::Sampled}));
+        SamplerDesc nearest;
+        nearest.mipFilter = SamplerMipFilter::None;
+        nearest.addressU = nearest.addressV = nearest.addressW = SamplerAddressMode::ClampToEdge;
+        workload.sampler = take(device->createSampler(nearest));
+        workload.arena = take(device->createDescriptorArena({"LayerMaterial", 1, 3}));
+        workload.layerSet = take(workload.arena->allocateDescriptorSet({bindings.name, bindings}));
+        const auto bind = [&](std::uint32_t index,
+                              DescriptorType type,
+                              GpuResourceId id,
+                              DescriptorResourceKind kind) {
+            core::requireSuccessfulResult(
+                workload.layerSet->write({index, type, id, kind}), "ORDERED-LAYER-DESCRIPTOR");
+        };
+        bind(0,
+            DescriptorType::UniformBuffer,
+            workload.camera->id(),
+            DescriptorResourceKind::Buffer);
+        bind(1,
+            DescriptorType::SampledTexture,
+            workload.layerView->id(),
+            DescriptorResourceKind::TextureView);
+        bind(2, DescriptorType::Sampler, workload.sampler->id(), DescriptorResourceKind::Sampler);
+
+        OrderedGraphicsExecutionRequest request;
+        request.contractVersion = 1;
+        request.prototypeOptIn = true;
+        request.maxSubmissions = 1;
+        request.maxCpuMetadataBytes = 256 * 1024;
+        request.requirements = {1, 1, 64, 64, 4, 32, 32, 0, 2};
+        auto createdExecution = device->createOrderedGraphicsExecution(
+            request, core::makeShared<core::CpuMemoryQuota>(request.maxCpuMetadataBytes));
+        createdExecution.status().requireSuccess();
+        auto execution = core::shareUnique(std::move(createdExecution).takeValue());
+        platform::RenderSystemOrderedGraphicsDesc desc;
+        desc.contractVersion = 1;
+        desc.prototypeOptIn = true;
+        desc.surface = {"#canvas", extent, TextureFormat::Rgba8Unorm, 0};
+        desc.commands = {5,
+            true,
+            3,
+            3u * (64u + 64u + 16u),
+            6,
+            {1, true, 10, 24, 48, 256 * 1024, 64},
+            2,
+            4,
+            3,
+            12,
+            1,
+            1,
+            1};
+        desc.maxFrameCpuMetadataBytes = 4 * 1024 * 1024;
+        desc.frameQuota = core::makeShared<core::CpuMemoryQuota>(desc.maxFrameCpuMetadataBytes);
+        desc.commandQuota =
+            core::makeShared<core::CpuMemoryQuota>(desc.commands.issue.maxCpuMetadataBytes);
+        auto createdPath =
+            platform::RenderSystem::createOrderedGraphicsPath(std::move(device), execution, desc);
+        createdPath.status().requireSuccess();
+        path = std::move(createdPath).takeValue();
+        workload.prepareRecording();
+        if (!nextFrame())
+            throw core::DiagnosticError("ORDERED-DISPLAY-TRANSFER-RAF");
+        const auto rendered = path->renderFrame(workload);
+        if (!rendered.success || !rendered.presented)
+            throw core::DiagnosticError(rendered.diagnostics);
+        std::array<std::uint8_t, 64 * 64 * 4> pixels{};
+        glReadPixels(0, 0, extent.width, extent.height, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+        if (glGetError() != GL_NO_ERROR)
+            throw core::DiagnosticError("ORDERED-DISPLAY-TRANSFER-READBACK");
+        // The ordered canvas contract presents to an opaque backbuffer.
+        constexpr std::array<int, 4> expected{137, 71, 13, 255};
+        for (std::size_t i = 0; i < pixels.size(); ++i)
+            if (std::abs(static_cast<int>(pixels[i]) - expected[i % 4]) > 1)
+                throw core::DiagnosticError("ORDERED-DISPLAY-TRANSFER-PIXELS");
+        ++frames;
+        workerFrames = workload.prepared ? 1 : 0;
+        return true;
     }
 };
 } // namespace arp::rhi::webgl::test

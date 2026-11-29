@@ -20,13 +20,15 @@ class OriginalCompletedDepthTextureSource;
 
 namespace arp::rhi_vulkan {
 
+class VulkanRhiDescriptorPoolPage;
 class VulkanRhiNativeCommandPayload;
 class VulkanOriginalGeometryContent;
 
 class VulkanRhiSwapchainFrameSyncState final {
 public:
-    explicit VulkanRhiSwapchainFrameSyncState(const std::shared_ptr<VulkanRhiRuntime>& runtime)
-        : runtime_(runtime)
+    VulkanRhiSwapchainFrameSyncState(
+        const std::shared_ptr<VulkanRhiRuntime>& runtime, bool deferredAcquire)
+        : runtime_(runtime), deferredAcquire_(deferredAcquire)
     {}
 
     VulkanRhiSwapchainFrameSyncState(const VulkanRhiSwapchainFrameSyncState&) = delete;
@@ -43,6 +45,8 @@ public:
 
     bool nativePresentAccepted() const noexcept { return nativePresentAccepted_; }
 
+    bool deferredAcquire() const noexcept { return deferredAcquire_; }
+
     auto* recordedImageState() noexcept { return imageState_ ? &*imageState_ : nullptr; }
 
     std::shared_ptr<VulkanRhiNativeCommandPayload> submittedCommand() const noexcept
@@ -55,6 +59,7 @@ private:
     friend class VulkanRhiSwapchain;
     bool nativePresentAccepted_ = false;
     std::weak_ptr<VulkanRhiRuntime> runtime_;
+    const bool deferredAcquire_;
     bool renderSubmitted_ = false;
     bool graphicsCompleted_ = false;
     // The command payload owns this state while it records/submits.  The
@@ -280,7 +285,9 @@ public:
         const rhi::TextureDesc& desc, std::uint64_t maxNativeAllocationBytes = 0u);
     std::uint64_t queryTextureAllocationBytes(
         const rhi::TextureDesc& desc, const char*& diagnostic) const;
-    VulkanRhiNativeResourceResult createDescriptorSet(const rhi::DescriptorLayoutDesc& layout);
+    VulkanRhiNativeResourceResult createDescriptorSet(const rhi::DescriptorLayoutDesc& layout,
+        core::pmr::Vector<std::shared_ptr<VulkanRhiDescriptorPoolPage>>& pages,
+        std::uint32_t availableSets);
     VkResult createOriginalDescriptorImageView(
         const VkImageViewCreateInfo&, VkImageView&) const noexcept;
     VulkanRhiNativeResourceResult createRenderPipeline(const rhi::RenderPipelineDesc& desc);

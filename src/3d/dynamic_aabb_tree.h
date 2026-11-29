@@ -1,7 +1,7 @@
 #pragma once
 
 #include "3d/bvh.h"
-#include "core/memory/cpu_allocator.h"
+#include "core/memory/shared_storage.h"
 
 namespace arp::scene3d {
 // Incremental, height-balanced AABB tree. Handles are internal node slots;
@@ -9,6 +9,13 @@ namespace arp::scene3d {
 class DynamicAabbTree final {
 public:
     static constexpr std::uint32_t invalid = UINT32_MAX;
+
+    DynamicAabbTree() : DynamicAabbTree(core::storage::Storage{}) {}
+
+    explicit DynamicAabbTree(core::storage::Storage storage)
+        : nodes_(core::storage::cpuStorage(std::move(storage)))
+    {}
+
     void reserve(std::size_t leaves);
     std::uint32_t insert(const BvhLeaf& leaf);
     void remove(std::uint32_t proxy);
@@ -33,7 +40,7 @@ private:
     std::uint32_t balance(std::uint32_t node);
     void refit(std::uint32_t node);
     void queryNode(std::uint32_t node, const BvhQuery& query, BvhQuerySink& sink) const;
-    core::pmr::Vector<Node> nodes_{&core::defaultCpuMemoryResource()};
+    core::storage::Vector<Node> nodes_;
     std::uint32_t root_ = invalid, free_ = invalid;
     std::size_t leaves_ = 0;
 };

@@ -29,8 +29,9 @@ class ExecutionReferenceDomain final {
 public:
     static constexpr std::size_t absent = std::numeric_limits<std::size_t>::max();
 
-    explicit ExecutionReferenceDomain(const std::shared_ptr<core::CpuMemoryQuota>* quota)
-        : domain_(&core::defaultCpuMemoryResource(), quota && *quota), quota_(quota)
+    explicit ExecutionReferenceDomain(const std::shared_ptr<core::CpuMemoryQuota>* quota,
+        std::pmr::memory_resource* memory = &core::defaultCpuMemoryResource())
+        : domain_(memory, quota && *quota), free_(memory), quota_(quota)
     {}
 
     bool onOwnerThread() const noexcept { return domain_.onOwnerThread(); }

@@ -9,6 +9,13 @@
 namespace arp::script {
 
 struct ARP_API WindowsDynamicScriptAotPackageDesc {
+    // Generated input is a complete package.aot-v5.yaml plus *.gen.cpp and
+    // headers produced from a validated frontend snapshot. The immutable build
+    // capture, MinGW compilation, ABI audit and DLL owner contract stay identical.
+    bool generatedInput = false;
+    // An exported desktop host may be the current executable. It must already
+    // be the process image; arbitrary executable loading is never permitted.
+    bool currentExecutableHost = false;
     std::filesystem::path manifest;
     std::filesystem::path cacheRoot;
     std::filesystem::path aotCompiler;

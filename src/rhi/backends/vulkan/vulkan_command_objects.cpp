@@ -13,6 +13,7 @@
 #include "rhi/frontend/command/command_encoder_base.h"
 #include "rhi/frontend/command/command_stream_program.h"
 #include "rhi/frontend/command/command_transfer_validation.h"
+#include "rhi/frontend/command/render_pass_sections.h"
 #include "rhi/frontend/descriptor/descriptor_bound_descriptor_slots.h"
 #include "rhi/frontend/descriptor/descriptor_resource_validation.h"
 #include "rhi/frontend/descriptor/descriptor_set_validation.h"
@@ -1229,7 +1230,8 @@ static_assert(std::is_nothrow_move_constructible_v<VulkanRhiComputePassEncoder>)
 static_assert(std::is_nothrow_move_constructible_v<VulkanRhiTransferPassEncoder>);
 
 class VulkanRhiCommandEncoder final : public rhi::CommandEncoderBase,
-                                      public VulkanTextureReadbackRecorder {
+                                      public VulkanTextureReadbackRecorder,
+                                      public rhi::RenderPassSectionEncoding {
 public:
     VulkanRhiCommandEncoder(VulkanRhiNativeResourceAllocator nativeResources,
         std::shared_ptr<VulkanRhiResourceRegistry> resourceRegistry,
@@ -1831,8 +1833,38 @@ public:
         return recorded ? result : result.withFailure(recorded);
     }
 
+    void* queryInterface(std::string_view extension) noexcept override
+    {
+#if !defined(__MINGW32__) || defined(_GLIBCXX_ATOMIC_WORD_BUILTINS)
+        if (extension == rhi::RenderPassSectionEncoding::extension && !coldStorage_
+            && nativePayload_ && !nativePayload_->runtime()->syntheticRuntime())
+            return static_cast<rhi::RenderPassSectionEncoding*>(this);
+#endif
+        return rhi::CommandEncoderBase::queryInterface(extension);
+    }
+
+    rhi::Result<core::UniquePtr<rhi::RenderPassEncoder>> beginRenderPassSections(
+        const rhi::RenderPassDesc& desc, const rhi::RenderPassSectionBudget& budget) override
+    {
+        using Output = rhi::Result<core::UniquePtr<rhi::RenderPassEncoder>>;
+        if (const auto status = recordingAvailability(); !status)
+            return Output::failure(status);
+        if (!queryInterface(rhi::RenderPassSectionEncoding::extension) || !budget.count
+            || budget.count > VulkanRhiNativeCommandPayload::maxGraphicsSections
+            || !budget.ownersPerSection || !budget.commandsPerSection || !desc.subpasses.empty()
+            || desc.layeredRendering)
+            return Output::failure("RHI-GRAPHICS-SECTIONS-PASS-UNSUPPORTED");
+        return beginGraphicsPass(desc, &budget);
+    }
+
     rhi::Result<arp::core::UniquePtr<rhi::RenderPassEncoder>> executeBeginRenderPass(
         const rhi::RenderPassDesc& desc) override
+    {
+        return beginGraphicsPass(desc, nullptr);
+    }
+
+    rhi::Result<core::UniquePtr<rhi::RenderPassEncoder>> beginGraphicsPass(
+        const rhi::RenderPassDesc& desc, const rhi::RenderPassSectionBudget* sections)
     {
         auto passReservation = reservePass("Vulkan RHI command encoder already has an active pass");
         if (!passReservation)
@@ -1903,7 +1935,9 @@ public:
             nativePayload_,
             resourceRegistry_,
             capabilityContract_,
-            maxVertexBufferSlots_);
+            maxVertexBufferSlots_,
+            sections,
+            sections ? statesForRecording() : nullptr);
         if (publishedPass)
             passReservation.commit();
         return publishedPass;

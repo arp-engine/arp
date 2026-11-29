@@ -107,7 +107,7 @@ public:
 
     ValidationResult validateSetCapacity(std::uint32_t set) const
     {
-        return findSet(set) || setCount_ < kMaxTrackedSlots
+        return setCount_ < kMaxTrackedSlots || findSet(set)
             ? ValidationResult{true, {}}
             : ValidationResult{false,
                   "RHI-DESCRIPTOR-TRACKING-CAPACITY: descriptor set tracking capacity exhausted"};
@@ -115,7 +115,7 @@ public:
 
     ValidationResult validateTableCapacity(std::uint32_t set) const
     {
-        return findTable(set) || tableCount_ < kMaxTrackedSlots
+        return tableCount_ < kMaxTrackedSlots || findTable(set)
             ? ValidationResult{true, {}}
             : ValidationResult{false,
                   "RHI-DESCRIPTOR-TRACKING-CAPACITY: descriptor table tracking capacity exhausted"};
@@ -176,10 +176,23 @@ public:
         nextLayoutCheck_ = 0u;
     }
 
+    // A compatible switch keeps ordinary sets, but the new shader may read
+    // additional bindings even when it shares exactly the same pipeline layout.
+    bool preserveSetsForPipeline() noexcept
+    {
+        if (tableCount_ != 0)
+            return false;
+        layout_ = nullptr;
+        reflection_ = nullptr;
+        complete_ = false;
+        return true;
+    }
+
     // A pipeline change clears native bindings, not immutable correspondence
     // facts. Cache entries retain weak lifetime tickets for both objects.
     void resetBindings()
     {
+        validatedSetsOnly_ = false;
         complete_ = false;
         for (std::uint32_t i = 0; i < setCount_; ++i)
             sets_[i] = {};
@@ -313,6 +326,7 @@ private:
             layout_ = layout;
             reflection_ = reflection;
             stages_ = stages;
+            validatedSetsOnly_ = tableCount_ == 0u;
             for (std::uint32_t i = 0u; i < setCount_; ++i)
                 sets_[i].complete = true;
             for (std::uint32_t i = 0u; i < tableCount_; ++i)
@@ -373,36 +387,39 @@ private:
         const auto live = validateLiveBindings(inspect);
         if (!live.success)
             return live;
+        // A successful check with no tables proved all required slots were sets.
+        // Replacing a material changes its contents, not that pipeline fact.
+        const bool knownSetsOnly = incremental && validatedSetsOnly_ && tableCount_ == 0u;
         for (const auto& binding : bindings) {
             if ((binding.stages & requiredStages) == ShaderStage::None) {
                 continue;
             }
-            if (declaresTable(binding.set)) {
+            if (!knownSetsOnly && declaresTable(binding.set)) {
                 const auto* table = findTable(binding.set);
                 if (!table) {
                     return {false, "descriptor table slot is not bound before draw or dispatch"};
                 }
+                if (incremental && table->complete)
+                    continue;
                 const auto* object = table->descriptorTable.get();
                 if (!object)
                     return {false, "RHI-DESCRIPTOR-OBJECT-NOT-LIVE: table consumed"};
-                if (incremental && table->complete)
-                    continue;
                 // Written contents were validated by the live traversal. Only
                 // ask the backend for its existing unwritten-slot diagnostic.
                 if (!object->hasWrittenDescriptor(binding.binding))
                     return object->validateDescriptor(binding.binding);
                 continue;
             }
-            if (declaresSet(binding.set)) {
+            if (knownSetsOnly || declaresSet(binding.set)) {
                 const auto* set = findSet(binding.set);
                 if (!set) {
                     return {false, "descriptor set slot is not bound before draw or dispatch"};
                 }
+                if (incremental && set->complete)
+                    continue;
                 const auto* object = set->descriptorSet.get();
                 if (!object)
                     return {false, "RHI-DESCRIPTOR-OBJECT-NOT-LIVE: set consumed"};
-                if (incremental && set->complete)
-                    continue;
                 // Preserve the existing binding-level completeness contract;
                 // do not make unused layout array elements mandatory here.
                 if (!object->hasWrittenBinding(binding.binding))
@@ -514,6 +531,7 @@ private:
     mutable const void* layout_ = nullptr;
     mutable const void* reflection_ = nullptr;
     mutable ShaderStage stages_ = ShaderStage::None;
+    mutable bool validatedSetsOnly_ = false;
     mutable bool complete_ = false;
 };
 

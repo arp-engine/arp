@@ -90,6 +90,8 @@ struct OwnedGraphicsCommandBatchCapabilities {
     bool nonblockingFinishSubmit = false;
     bool nativeCompletion = false;
     bool acquiredImageLeaseValidation = false;
+    bool bufferCopies = false;
+    bool renderBundles = false;
 };
 
 /// Numeric compute/resource facts required by algorithms such as Forward+.

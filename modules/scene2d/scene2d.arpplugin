@@ -2,7 +2,7 @@ type: arp.script.cpp-plugin
 contractVersion: 2
 module: arp_scene2d
 moduleVersion: 1
-source: scene2d/scene2d_module.cpp
+source: scene2d_module.cpp
 entry: arp_register_arp_scene2d
 exportContractHash: sha256:bf344278596b8b49ab7ddb765919f29ddd5f470624e60e76db9af42fa3782e25
 requiredServices:

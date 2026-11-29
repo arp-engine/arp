@@ -8,7 +8,8 @@
 
 namespace arp::rhi {
 class RenderPassArguments;
-}
+struct RenderPassSectionBudget;
+} // namespace arp::rhi
 
 namespace arp::rhi_vulkan {
 
@@ -54,6 +55,8 @@ rhi::Result<arp::core::UniquePtr<rhi::RenderPassEncoder>> createVulkanRhiRenderP
     std::shared_ptr<VulkanRhiNativeCommandPayload> nativePayload,
     std::shared_ptr<VulkanRhiResourceRegistry> resourceRegistry,
     const rhi::semantics::NativeBackendCapabilityContract* capabilityContract,
-    std::optional<std::uint32_t> maxVertexBufferSlots = {});
+    std::optional<std::uint32_t> maxVertexBufferSlots = {},
+    const rhi::RenderPassSectionBudget* sections = nullptr,
+    const core::MutationJournal* passJournal = nullptr);
 
 } // namespace arp::rhi_vulkan

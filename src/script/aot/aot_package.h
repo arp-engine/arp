@@ -29,6 +29,7 @@ struct ScriptAotCallableContractInput {
 };
 
 struct ScriptAotPackageDefinition {
+    bool hybrid = false;
     core::pmr::String type = kAotPackageManifestType;
     core::pmr::String packageId{&core::defaultCpuMemoryResource()};
     std::uint32_t packageVersion = 1u;

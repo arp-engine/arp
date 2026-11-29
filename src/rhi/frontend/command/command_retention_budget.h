@@ -29,7 +29,8 @@ struct PrototypeCommandBatchBudget {
     std::uint64_t timeoutNanoseconds = 0;
 };
 
-// OwnedGraphicsCommandBatch/1. Independent limits; repeated registered resource
+// OwnedGraphicsCommandBatch/1. Version 2 additionally admits buffer copies between
+// render/compute passes. Independent limits; repeated registered resource
 // references are charged repeatedly. This never opts into Prototype semantics.
 struct OwnedGraphicsCommandBatchBudget {
     std::uint32_t contractVersion = 1u;
@@ -37,6 +38,7 @@ struct OwnedGraphicsCommandBatchBudget {
     std::uint64_t maxCpuBytes = 0u;
     std::uint64_t maxResourceReferences = 0u;
     std::uint64_t maxRetainedResourceBytes = 0u;
+    bool renderBundles = false;
 };
 
 enum class OwnedTransferBatchDomain : std::uint8_t { BufferCopy, TextureRegionUpload };

@@ -62,6 +62,9 @@ struct RenderBundleDesc {
     std::pmr::vector<TextureFormat> colorFormats;
     TextureFormat depthStencilFormat = TextureFormat::Unknown;
     std::uint32_t sampleCount = 1u;
+    /// Atomic full-block updates reserved for a native owning render bundle.
+    /// Zero leaves push-constant recording disabled.
+    std::uint32_t maxPushConstantUpdates = 0u;
 };
 
 // PushConstant command descriptor — L2 contract entry point.
@@ -548,6 +551,12 @@ public:
     {
         return arp::rhi::CommandValidationResult::failure(
             "RHI render-bundle descriptor-set lowering is unavailable", 0);
+    }
+
+    virtual CommandValidationResult pushConstants(
+        ShaderStage, std::uint32_t, std::uint32_t, const void*)
+    {
+        return CommandValidationResult::failure("RHI-RENDER-BUNDLE-PUSH-CONSTANTS-UNAVAILABLE", 0);
     }
 
     /// Bind the dedicated tessellation-factor buffer for a PatchList bundle.

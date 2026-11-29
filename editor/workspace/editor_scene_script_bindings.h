@@ -12,6 +12,7 @@ namespace arp::editor {
 struct EditorScriptBindingBudget {
     std::uint64_t domainPreparationBytes = 0;
     EditorScriptCatalogBudget catalog;
+    core::SharedPtr<EditorScriptHybridBaselines> hybridBaselines;
 };
 
 // Editor-owned cold module/service lifetime, not a gameplay host. Only the
@@ -19,6 +20,7 @@ struct EditorScriptBindingBudget {
 class EditorSceneScriptBindings final {
 private:
     friend class EditorProjectSourceSaveTask;
+    friend class EditorSceneScriptReload;
     friend class EditorSceneDocument;
     static core::SharedPtr<EditorSceneScriptBindings> prepare(const std::filesystem::path&,
         const ProjectManifest&,

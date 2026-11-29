@@ -135,6 +135,8 @@ void encodedCapture()
     auto vertices = tests::residentEncodedVertices(source);
     const auto stream = tests::residentEncodedStream(vertices);
     const auto budget = tests::residentMeshBudget();
+    ResidentMeshUploadCpuTimings timings;
+    ResidentMeshUploadReceipts receipts;
     const auto create = [&](const ResidentMeshVertexStream& candidate,
                             const ResidentMeshBudget& limits) {
         return ResidentMeshResource::createEncoded(*device,
@@ -143,7 +145,9 @@ void encodedCapture()
             27u,
             limits,
             core::makeShared<core::CpuMemoryQuota>(limits.maxMetadataBytes),
-            core::makeShared<core::CpuMemoryQuota>(limits.maxIndexContentBytes));
+            core::makeShared<core::CpuMemoryQuota>(limits.maxIndexContentBytes),
+            &receipts,
+            &timings);
     };
     const auto before = device->queue().submitCount();
     const auto reject = [&](const ResidentMeshVertexStream& candidate, const char* diagnostic) {
@@ -190,10 +194,19 @@ void encodedCapture()
     insufficient.maxStagingBytes = stream.bytes.size(); // indices must fit as well
     auto failed = create(tests::residentEncodedStream(vertices), insufficient);
     assert(!failed && device->queue().submitCount() == before);
+    assert(!receipts.vertices && !receipts.indices && !timings.vertices.submitNs
+        && !timings.indices.submitNs);
     expect(failed.status().diagnosticId(), "RESIDENT-MESH-PAYLOAD-CAPACITY");
     auto result = create(tests::residentEncodedStream(vertices), budget);
     assert(result);
     auto owner = std::move(result).takeValue();
+    assert(device->queue().submitCount() == before + 2u);
+    assert(receipts.vertices == owner->vertexUploadCompletion()
+        && receipts.indices == owner->indexUploadCompletion());
+    assert(timings.vertices.prepareNs + timings.vertices.createBuffersNs + timings.vertices.recordNs
+        > 0u);
+    assert(timings.indices.prepareNs + timings.indices.createBuffersNs + timings.indices.recordNs
+        > 0u);
     vertices.clear();
     source = {};
     assert(owner->readiness() && owner->sourceGeneration() == 27u);
@@ -254,9 +267,14 @@ void submissionOutcomes()
             device.overrideQueue(&queue);
             auto metadata = core::makeShared<core::CpuMemoryQuota>(budget.maxMetadataBytes);
             auto content = core::makeShared<core::CpuMemoryQuota>(budget.maxIndexContentBytes);
-            auto result =
-                ResidentMeshResource::create(device, source, 1u, budget, metadata, content);
+            ResidentMeshUploadReceipts receipts;
+            auto result = ResidentMeshResource::create(
+                device, source, 1u, budget, metadata, content, &receipts);
             assert(!result && queue.submitCount() == failureAt);
+            assert(bool(receipts.vertices) == (failureAt == 2u || acceptedError));
+            assert(bool(receipts.indices) == (failureAt == 2u && acceptedError));
+            if (receipts.vertices)
+                assert(receipts.vertices == queue.completion);
             expect(result.status().diagnosticId(),
                 acceptedError ? "TEST-INDEX-UPLOAD-ACCEPTED-ERROR" : "TEST-INDEX-UPLOAD-REJECTED");
             assert(!metadata->liveBytes() && !content->liveBytes());
@@ -283,6 +301,55 @@ void submissionOutcomes()
     assert(owner->completionState() == rhi::GpuCompletionState::Failed);
     assert(core::defaultCpuAllocator().stats().allocationCount == allocations);
 }
+
+void combinedSubmission()
+{
+    const auto source = tests::residentMeshSource();
+    auto budget = tests::residentMeshBudget();
+    budget.combineUploads = true;
+    auto inner = rhi::createNullDevice();
+    auto owner = tests::residentMeshCreate(*inner, source, budget).takeValue();
+    assert(inner->queue().submitCount() == 1u);
+    assert(owner->readiness());
+    assert(owner->vertexUploadCompletion() == owner->indexUploadCompletion());
+    assert(owner->mesh().vertexBuffer().gpuTransferWritesSealed());
+
+    for (const auto state :
+        {rhi::SubmissionDisposition::Rejected, rhi::SubmissionDisposition::Accepted}) {
+        tests::CapabilityOverrideDevice device(*inner, nullptr);
+        tests::OutcomeQueue queue;
+        if (state == rhi::SubmissionDisposition::Accepted)
+            queue.acceptedErrorAt = 1u;
+        else
+            queue.rejectAt = 1u;
+        device.overrideQueue(&queue);
+        auto metadata = core::makeShared<core::CpuMemoryQuota>(budget.maxMetadataBytes);
+        auto content = core::makeShared<core::CpuMemoryQuota>(budget.maxIndexContentBytes);
+        ResidentMeshUploadReceipts receipts;
+        auto result =
+            ResidentMeshResource::create(device, source, 1u, budget, metadata, content, &receipts);
+        assert(!result && queue.submitCount() == 1u);
+        assert(receipts.vertices == receipts.indices);
+        assert(bool(receipts.indices) == (state == rhi::SubmissionDisposition::Accepted));
+        if (receipts.indices)
+            assert(receipts.indices == queue.completion);
+        assert(!metadata->liveBytes() && !content->liveBytes());
+    }
+
+    tests::CapabilityOverrideDevice device(*inner, nullptr);
+    tests::OutcomeQueue queue;
+    device.overrideQueue(&queue);
+    owner = tests::residentMeshCreate(device, source, budget).takeValue();
+    const auto& content = *owner->mesh().indexBuffer().initializedIndexContent();
+    rhi::IndexDrawRange range;
+    expect(content.analyze(rhi::IndexFormat::Uint32, 0, 0, 3, 0, range),
+        "RHI-INDEX-CONTENT-UPLOAD-PENDING");
+    expect(owner->readiness().diagnosticId(), "RESIDENT-MESH-UPLOAD-PENDING");
+    queue.completion->state = rhi::GpuCompletionState::Completed;
+    assert(owner->readiness());
+    assert(!content.analyze(rhi::IndexFormat::Uint32, 0, 0, 3, 0, range));
+    assert(range.firstVertex == 0u && range.vertexCount == 3u);
+}
 } // namespace
 
 int main(int argc, char** argv)
@@ -292,6 +359,7 @@ int main(int argc, char** argv)
     encodedCapture();
     exactMetadata();
     submissionOutcomes();
+    combinedSubmission();
     if (argc == 2 && std::strcmp(argv[1], "--null-hidden-frame") == 0) {
         auto device = rhi::createNullDevice();
         const auto owner = tests::residentMeshCreate(

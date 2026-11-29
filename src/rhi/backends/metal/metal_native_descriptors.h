@@ -305,9 +305,44 @@ struct MetalRhiDescriptorPayloadInspection {
     bool framebufferFetchBound = false;
 };
 
-std::shared_ptr<MetalRhiNativeDescriptorGroupPayload> createMetalRhiNativeDescriptorGroupPayload(
-    const rhi::DescriptorLayoutDesc& layout,
-    const std::pmr::vector<MetalRhiNativeDescriptorBindingInput>& bindings);
+inline MetalRhiNativeArgumentBindingPayload makeMetalRhiDirectDescriptorBinding(
+    const MetalRhiNativeDescriptorBindingInput& input)
+{
+    const auto type = input.binding.type;
+    const auto kind = type == rhi::DescriptorType::UniformBuffer
+            || type == rhi::DescriptorType::StorageBuffer
+            || type == rhi::DescriptorType::ReadOnlyStorageBuffer
+        ? MetalRhiArgumentKind::Buffer
+        : type == rhi::DescriptorType::Sampler ? MetalRhiArgumentKind::Sampler
+                                               : MetalRhiArgumentKind::Texture;
+    return {input.binding.binding,
+        input.binding.arrayCount,
+        input.arrayElement,
+        type,
+        input.binding.stages,
+        input.binding.depthTexture,
+        input.write.resourceKind,
+        kind,
+        input.buffer,
+        input.textureView,
+        input.sampler,
+        input.dynamicOffsetIndex,
+        input.write.resource};
+}
+
+void finalizeMetalRhiNativeDescriptorGroupPayload(MetalRhiNativeDescriptorGroupPayload&);
+
+inline std::shared_ptr<MetalRhiNativeDescriptorGroupPayload>
+createMetalRhiNativeDescriptorGroupPayload(const rhi::DescriptorLayoutDesc&,
+    const core::pmr::Vector<MetalRhiNativeDescriptorBindingInput>& inputs)
+{
+    auto payload = core::makeShared<MetalRhiNativeDescriptorGroupPayload>();
+    payload->bindings.reserve(inputs.size());
+    for (const auto& input : inputs)
+        payload->bindings.push_back(makeMetalRhiDirectDescriptorBinding(input));
+    finalizeMetalRhiNativeDescriptorGroupPayload(*payload);
+    return payload;
+}
 
 std::shared_ptr<MetalRhiNativeDescriptorTablePayload> createMetalRhiNativeDescriptorTablePayload(
     const rhi::DescriptorTableDesc& desc,

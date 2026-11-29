@@ -237,7 +237,7 @@ rhi::Status prepareMetalRhiBufferForPoolReuse(rhi::GpuBuffer& buffer);
 rhi::Status prepareMetalRhiTextureForPoolReuse(rhi::GpuTexture& texture);
 
 std::shared_ptr<MetalRhiNativeDescriptorGroupPayload> metalRhiNativePayloadFor(
-    const rhi::DescriptorSet& descriptorSet);
+    const rhi::DescriptorSet& descriptorSet, std::pmr::string* diagnostics = nullptr);
 std::shared_ptr<const MetalRhiNativeDescriptorGroupPayload> metalRhiOriginalSynchronousPayloadFor(
     const std::shared_ptr<const rhi::OriginalCommandDescriptorSetSource>&) noexcept;
 

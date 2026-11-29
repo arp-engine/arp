@@ -13,6 +13,7 @@
 #include "editor/remote/editor_remote_server.h"
 #include "editor/validation/editor_inspector_safety_smoke.h"
 #include "editor/validation/editor_object_view_smoke.h"
+#include "editor/validation/editor_script_command_smoke.h"
 #include "editor/validation/editor_transform_gesture_smoke.h"
 #include "editor/validation/editor_viewport_resource_smoke.h"
 #include "editor/workspace/editor_terrain_preview.h"
@@ -30,6 +31,7 @@
 #include "editor/workspace/editor_layout.h"
 #include "editor/workspace/editor_scene_authoring_codec.h"
 #include "editor/workspace/editor_scene_persistence.h"
+#include "editor/workspace/editor_scene_script_policy.h"
 #include "editor/workspace/editor_shell.h"
 #include "platform/input_bridge.h"
 #include "platform/render_system.h"
@@ -104,6 +106,25 @@ int EditorApplication::run(bool hidden,
     std::optional<std::string_view> uiBaseUrl)
 {
     using namespace arp;
+#if defined(ARP_EDITOR_HYBRID_HOST)
+    EditorScriptHybridBaselines::Config hybridConfig;
+    hybridConfig.toolchain.cacheRoot = ARP_EDITOR_HYBRID_CACHE;
+    hybridConfig.toolchain.aotCompiler = ARP_EDITOR_HYBRID_AOTC;
+    hybridConfig.toolchain.cxxCompiler = ARP_EDITOR_HYBRID_CXX;
+    hybridConfig.toolchain.symbolInspector = ARP_EDITOR_HYBRID_NM;
+    hybridConfig.toolchain.objectInspector = ARP_EDITOR_HYBRID_OBJDUMP;
+    hybridConfig.toolchain.includeRoot = ARP_EDITOR_HYBRID_INCLUDE;
+    hybridConfig.toolchain.hostLibrary = ARP_EDITOR_HYBRID_HOST;
+    hybridConfig.toolchain.currentExecutableHost = true;
+    hybridConfig.maxPackages = 256;
+    hybridConfig.maxBuildBytes = 256 * 1024 * 1024;
+    EditorSceneScriptPolicy::hybridBaselines =
+        core::makeShared<EditorScriptHybridBaselines>(std::move(hybridConfig));
+
+    struct RetireHybridHost {
+        ~RetireHybridHost() { EditorSceneScriptPolicy::hybridBaselines.reset(); }
+    } retireHybridHost;
+#endif
 #if defined(__EMSCRIPTEN__)
     if (viewportShaderBaseUrl)
         return fail("VIEWPORT-SHADER-SOURCES", "EDITOR-VIEWPORT-SHADER-NATIVE-HOST-REQUIRED");
@@ -117,6 +138,7 @@ int EditorApplication::run(bool hidden,
     ScopedTemporaryDirectory terrainResourceDirectory;
     EditorProjectSourceHost projectSourceHost;
     core::SharedPtr<const EditorUiSources> uiSources;
+    std::shared_ptr<void> hybridCaptureFixture;
     editor::EditorShell shell;
     const auto root = std::filesystem::path(ARP_SOURCE_DIR) / "editor/resources";
 #if !defined(__EMSCRIPTEN__)
@@ -1529,7 +1551,11 @@ int EditorApplication::run(bool hidden,
     }
     if (!inspectorSafetySmoke.empty() && !objectViewSmoke) {
         core::pmr::String diagnostic;
-        if (!EditorInspectorSafetySmoke::run(shell, inspectorSafetySmoke, diagnostic))
+        const bool valid = inspectorSafetySmoke.substr(0, 14) == "script_hybrid_"
+            ? EditorScriptCommandSmoke::runHybrid(
+                  shell, inspectorSafetySmoke, hybridCaptureFixture, diagnostic)
+            : EditorInspectorSafetySmoke::run(shell, inspectorSafetySmoke, diagnostic);
+        if (!valid)
             return fail("INSPECTOR-SAFETY-SMOKE", diagnostic);
     }
     auto authored = shell.drawCommands();

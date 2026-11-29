@@ -39,6 +39,7 @@ public:
         VertexBuffer,
         IndexBuffer,
         DrawIndexed,
+        RenderBundle,
         Dispatch,
         PushDebug,
         PopDebug,
@@ -57,6 +58,7 @@ public:
         WebGpuTransferResourceObservation destination;
         std::shared_ptr<WebGpuRhiStagingUploadPool> pool;
         std::shared_ptr<WebGpuNativeBufferPayload> staging;
+        core::ByteBuffer bytes{&core::defaultCpuMemoryResource()};
     };
 
     struct Record {
@@ -79,11 +81,10 @@ public:
         std::optional<rhi::GpuBuffer::InitializedIndexContent> ordinaryIndexContent;
         std::shared_ptr<WebGpuNativeTexturePayload> texture;
         std::shared_ptr<WebGpuNativeRenderPipelinePayload> graphics;
+        std::shared_ptr<WebGpuNativeRenderBundlePayload> bundle;
         std::shared_ptr<WebGpuNativeComputePipelinePayload> pipeline;
         std::shared_ptr<WebGpuNativeDescriptorGroupPayload> descriptors;
         core::pmr::Vector<std::shared_ptr<WebGpuNativeTexturePayload>> colors, resolves;
-        core::ByteBuffer bytes{&core::defaultCpuMemoryResource()};
-        core::pmr::Vector<std::uint32_t> offsets;
         core::pmr::String label;
         core::UniquePtr<BufferCopy> copy;
         core::UniquePtr<TextureUpload> upload;
@@ -132,6 +133,16 @@ public:
     using Domain = rhi::semantics::CommandBatchDomain;
 
     Domain domain() const noexcept { return config_.domain; }
+
+    bool graphics() const noexcept
+    {
+        return domain() == Domain::Graphics || domain() == Domain::GraphicsBufferCopy;
+    }
+
+    bool bufferCopies() const noexcept
+    {
+        return domain() == Domain::BufferTransfer || domain() == Domain::GraphicsBufferCopy;
+    }
 
     bool owned() const noexcept { return config_.owned; }
 
@@ -182,6 +193,8 @@ public:
 
     bool reject(const char*, core::pmr::String&);
     bool resource(Record&, rhi::GpuResourceId, const void*, bool, core::pmr::String&);
+    bool resource(
+        Record&, const WebGpuRhiRegisteredResource&, const void*, bool, core::pmr::String&);
     bool copy(const WebGpuNativeBufferPayload&,
         const WebGpuNativeBufferPayload&,
         const rhi::BufferCopyDesc&,
@@ -210,6 +223,8 @@ private:
     bool closeScopes(std::size_t, core::pmr::String&);
     bool wait(std::size_t, std::size_t, core::pmr::String&);
     bool charge(std::uint64_t, core::pmr::String&);
+    bool chargeDescriptorGroup(const WebGpuNativeDescriptorGroupPayload&, core::pmr::String&);
+    bool captureDescriptorOffsets(Record&, const std::uint32_t*, std::uint32_t, core::pmr::String&);
     static bool textureLeaseValid(const std::shared_ptr<WebGpuNativeTexturePayload>&) noexcept;
     void releaseIfDrained() noexcept;
     void cancelPrepared() noexcept;
@@ -221,16 +236,21 @@ private:
         bool owned, nonblocking;
         std::uint32_t legacyVersion, maxCommands;
         std::uint64_t maxCpuBytes, maxRetainedBytes, maxReferences, timeoutNanoseconds;
+        bool renderBundles = false;
     };
 
     WebGpuCommandBatch(Configuration,
         std::shared_ptr<core::CpuMemoryQuota>,
         std::shared_ptr<WebGpuRhiResourceRegistry>);
+    struct PassTiming;
+    core::UniquePtr<PassTiming> passTiming_;
     const Configuration config_;
     std::uint64_t references_ = 0;
     std::shared_ptr<core::CpuMemoryQuota> quota_;
     std::shared_ptr<WebGpuRhiResourceRegistry> registry_;
     core::BoundedSequence<Record> records_;
+    core::ByteBuffer pushBytes_{&core::defaultCpuMemoryResource()};
+    core::pmr::Vector<std::uint32_t> descriptorOffsets_{&core::defaultCpuMemoryResource()};
     core::UniquePtr<rhi::common::CommandRetentionStorage> indexRetention_;
     std::shared_ptr<Completion> completion_;
     std::array<Listener, 1 + WebGpuErrorScopeContract::count> listeners_{};

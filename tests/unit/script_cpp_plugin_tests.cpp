@@ -211,7 +211,7 @@ int main()
     arp::script::CppPluginImporterDesc domainDesc;
     domainDesc.sourceBudget = {16, 1024u * 1024u, 8u * 1024u * 1024u, 8u * 1024u * 1024u};
     domainDesc.sourceBindings.push_back({"arp_core",
-        "arp.core_module.arpplugin",
+        "core/core.arpplugin",
         {{"src/core/math/math.h",
              arp::script::CppPluginHeaderRoot::IncludeRoot,
              "core/math/math.h"},

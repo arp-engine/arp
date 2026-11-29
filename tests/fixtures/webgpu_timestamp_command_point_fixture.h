@@ -52,6 +52,7 @@ public:
             auto incomplete = complete;
             incomplete.*fields[index] = false;
             const auto decision = WebGpuTimestampCommandPointGate::decide(incomplete);
+            assert(incomplete.supportsPassBoundaryTiming() == (index >= 1u && index <= 3u));
             assert(!decision.apiSupported && decision.mode == rhi::CapabilityMode::Degraded);
             assert(std::string_view(decision.diagnosticId)
                 == (index == 0u       ? "RHI-WEBGPU-TIMESTAMP-FEATURE-UNAVAILABLE"

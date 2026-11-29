@@ -9,6 +9,8 @@
 #include "rhi/frontend/bindless/bindless_snapshot.h"
 #include "rhi/frontend/command/command_arguments.h"
 #include "rhi/frontend/command/command_draw_validation.h"
+#include "rhi/frontend/command/compatible_pipeline_binding.h"
+#include "rhi/frontend/command/render_pass_sections.h"
 #include "rhi/frontend/descriptor/descriptor_bound_descriptor_slots.h"
 #include "rhi/frontend/descriptor/descriptor_resource_validation.h"
 #include "rhi/frontend/descriptor/descriptor_set_validation.h"
@@ -84,6 +86,12 @@ public:
         Clock::time_point started_;
     };
 
+    void countDescriptorSlot(std::uint32_t slot)
+    {
+        if (enabled_)
+            ++descriptorSlots_[std::min<std::size_t>(slot, descriptorSlots_.size() - 1u)];
+    }
+
     void report(std::string_view label) const
     {
         if (!enabled_)
@@ -122,7 +130,16 @@ public:
                 return;
             used += std::size_t(written);
         }
-        text[used++] = '\n';
+        written = std::snprintf(text.data() + used,
+            text.size() - used,
+            " descriptor-slots=%u,%u,%u,%u\n",
+            descriptorSlots_[0],
+            descriptorSlots_[1],
+            descriptorSlots_[2],
+            descriptorSlots_[3]);
+        if (written < 0 || std::size_t(written) >= text.size() - used)
+            return;
+        used += std::size_t(written);
         std::fwrite(text.data(), 1, used, stderr);
     }
 
@@ -134,6 +151,7 @@ private:
 
     inline static const bool enabled_ = std::getenv("ARP_VULKAN_RECORD_CPU_DIAG") != nullptr;
     std::array<Value, Count> values_{};
+    std::array<std::uint32_t, 4> descriptorSlots_{}; // Slots 0, 1, 2, and all others.
 };
 
 rhi::CommandValidationResult commandOk(std::uint32_t count)
@@ -141,13 +159,10 @@ rhi::CommandValidationResult commandOk(std::uint32_t count)
     return arp::rhi::CommandValidationResult::recorded(count);
 }
 
-rhi::CommandValidationResult commandFail(std::string_view diagnostics, std::uint32_t count)
-{
-    return arp::rhi::CommandValidationResult::failure(diagnostics, count);
-}
-
 class VulkanRhiRenderPassEncoder final : public rhi::RenderPassEncoder,
-                                         public rhi::BindlessPassExtension {
+                                         public rhi::CompatiblePipelineBinding,
+                                         public rhi::BindlessPassExtension,
+                                         public rhi::RenderPassSections {
 public:
     VulkanRhiRenderPassEncoder(std::uint32_t& commandCount,
         rhi::RecordingLifecycle& active,
@@ -197,17 +212,116 @@ public:
 
     void* queryInterface(std::string_view extension) noexcept override
     {
+        if (extension == rhi::RenderPassSections::extension && sectionBudget_.count)
+            return static_cast<rhi::RenderPassSections*>(this);
+        if (extension == CompatiblePipelineBinding::extension)
+            return static_cast<CompatiblePipelineBinding*>(this);
         return bindlessExecutable_ && extension == rhi::kExtensionBindlessCross
             ? static_cast<rhi::BindlessPassExtension*>(this)
             : nullptr;
     }
 
+    rhi::Status prepareSections(const rhi::RenderPassSectionBudget& budget,
+        std::optional<std::uint32_t> vertexSlots,
+        const core::MutationJournal* passJournal)
+    {
+        sectionBudget_ = budget;
+        sectionVertexSlots_ = vertexSlots;
+        retireCompletedVulkanRhiSubmittedCommands(*nativePayload_->runtime());
+        for (std::size_t i = 0; i < sectionBudget_.count; ++i) {
+            core::pmr::String diagnostics;
+            sections_[i] = nativePayload_->createGraphicsSection(budget.ownersPerSection,
+                budget.indexObservationsPerSection,
+                passJournal,
+                diagnostics);
+            if (!sections_[i])
+                return rhi::Status::failure(diagnostics);
+        }
+        return rhi::Status::success();
+    }
+
+    rhi::Status recordSection(
+        std::uint32_t index, rhi::RenderPassSections::Record callback, void* data) override
+    {
+        if (index >= sectionBudget_.count || !callback || sectionStarted_[index])
+            return rhi::Status::failure("RHI-GRAPHICS-SECTION-RECORD-STATE");
+        sectionStarted_[index] = true;
+        auto& count = sectionCommands_[index];
+        rhi::RecordingLifecycle lifecycle;
+        if (const auto status = active_.initializeGraphicsSection(
+                lifecycle, count, sectionBudget_.commandsPerSection);
+            !status)
+            return status;
+        rhi::BindlessIndirectDeclarations indirect(0u);
+        VulkanRhiRenderPassEncoder child(count,
+            lifecycle,
+            recordingIdentity_,
+            false,
+            indirect,
+            passDesc_,
+            sections_[index],
+            resourceRegistry_,
+            capabilityContract_,
+            false,
+            {},
+            sectionVertexSlots_);
+        child.sectionChild_ = true;
+        callback(child, data);
+        if (!child.sectionFailure_)
+            return child.sectionFailure_;
+        core::pmr::String diagnostics;
+        if (!sections_[index]->sealGraphicsSection(diagnostics))
+            return rhi::Status::failure(diagnostics);
+        sectionSealed_[index] = true;
+        return rhi::Status::success();
+    }
+
+    rhi::Status executeSections() override
+    {
+        if (const auto status = active_.validate(); !status)
+            return status;
+        if (!sectionBudget_.count || sectionsExecuted_)
+            return rhi::Status::failure("RHI-GRAPHICS-SECTIONS-EXECUTE-STATE");
+        std::uint64_t commands = 0u;
+        for (std::size_t i = 0; i < sectionBudget_.count; ++i) {
+            if (!sectionSealed_[i])
+                return rhi::Status::failure("RHI-GRAPHICS-SECTION-NOT-SEALED");
+            commands += sectionCommands_[i];
+        }
+        if (commands >= UINT32_MAX)
+            return rhi::Status::failure("RHI-RECORDING-COMMAND-COUNT-OVERFLOW");
+        if (const auto capacity =
+                active_.commandCapacity(static_cast<std::uint32_t>(commands) + 1u);
+            !capacity)
+            return capacity;
+        core::pmr::String diagnostics;
+        if (!nativePayload_->executeGraphicsSections(
+                sections_.data(), sectionBudget_.count, diagnostics))
+            return rhi::Status::failure(diagnostics);
+        commandCount_ += static_cast<std::uint32_t>(commands);
+        sectionsExecuted_ = true;
+        return rhi::Status::success();
+    }
+
     rhi::CommandValidationResult setPipeline(const rhi::RenderPipeline& pipeline) override
+    {
+        return switchPipeline(pipeline, nullptr);
+    }
+
+    rhi::CommandValidationResult bindCompatiblePipeline(
+        const rhi::RenderPipeline& pipeline, bool& preserved) override
+    {
+        preserved = false;
+        return switchPipeline(pipeline, &preserved);
+    }
+
+    rhi::CommandValidationResult switchPipeline(
+        const rhi::RenderPipeline& pipeline, bool* preserved)
     {
         VulkanGraphicsCpuDiagnostic::Scope cpu(
             cpuDiagnostic_, VulkanGraphicsCpuDiagnostic::Pipeline);
-        if (const auto status = active_.validate(); !status)
-            return rhi::CommandValidationResult::failure(status, commandCount_);
+        if (const auto status = graphicsAvailability(); !status)
+            return commandFail(status, commandCount_);
         if (originalPass_)
             return originalCommand(rhi::CommandUsageKind::BindGraphicsPipeline,
                 rhi::CommandScalarArguments::None{},
@@ -261,7 +375,18 @@ public:
                     : diagnostics,
                 0);
         }
-        pipelineLayout_ = pipeline.layout();
+        const auto* layout = pipeline.layout();
+        const bool keepSets = preserved && !authorization && !activeAuthorization_ && layout
+            && nativeBindingLayout_.get() == layout
+            && active_.validationMode() == rhi::CommandValidationMode::Runtime
+            && boundDescriptors_.preserveSetsForPipeline();
+        if (authorization || nativeBindingLayout_.get() != layout) {
+            nativeSetBindings_ = {};
+        }
+        nativeBindingLayout_ = !authorization && layout
+            ? core::LifetimeObserver<const rhi::PipelineLayout>{layout, layout->lifetimeTicket()}
+            : core::LifetimeObserver<const rhi::PipelineLayout>{};
+        pipelineLayout_ = layout;
         shaderReflection_ = &pipeline.shaderReflection();
         pushBinding_ = pipeline.pushConstantBinding();
         nativeRenderPipeline_ = candidate;
@@ -271,7 +396,10 @@ public:
         vertexBuffers_ = std::move(vertexBuffers);
         vertexInput_ = std::move(vertexInput);
         pipelineBound_ = true;
-        boundDescriptors_.resetBindings();
+        if (!keepSets)
+            boundDescriptors_.resetBindings();
+        if (preserved)
+            *preserved = keepSets;
         if (authorization)
             activePipelineReport_ = std::move(*candidateReport);
         return commandOk(++commandCount_);
@@ -281,8 +409,8 @@ public:
         std::shared_ptr<const rhi::BindlessPreparedGraphicsBinding> binding,
         const rhi::BindlessAccessDeclarations& accesses) override
     {
-        if (const auto status = active_.validate(); !status)
-            return rhi::CommandValidationResult::failure(status, commandCount_);
+        if (const auto status = graphicsAvailability(); !status)
+            return commandFail(status, commandCount_);
         if (originalPass_)
             return rejectOriginal();
         if (!binding || !binding->originalFactoryOwnerMatches(binding)
@@ -323,8 +451,8 @@ private:
         const rhi::BindlessAccessDeclarations& accesses,
         const rhi::DescriptorSet* descriptors)
     {
-        if (const auto status = active_.validate(); !status)
-            return rhi::CommandValidationResult::failure(status, commandCount_);
+        if (const auto status = graphicsAvailability(); !status)
+            return commandFail(status, commandCount_);
         if (originalPass_)
             return rejectOriginal();
         if (!bindlessExecutable_ || !activeAuthorization_
@@ -410,8 +538,8 @@ private:
 public:
     rhi::CommandValidationResult setViewport(const rhi::ViewportState& viewport) override
     {
-        if (const auto status = active_.validate(); !status)
-            return rhi::CommandValidationResult::failure(status, commandCount_);
+        if (const auto status = graphicsAvailability(); !status)
+            return commandFail(status, commandCount_);
         if (originalPass_)
             return originalCommand(rhi::CommandUsageKind::SetViewport, viewport);
         // L1 value validation - every backend calls this before lowering.
@@ -442,8 +570,8 @@ public:
 
     rhi::CommandValidationResult setScissor(const rhi::ScissorState& scissor) override
     {
-        if (const auto status = active_.validate(); !status)
-            return rhi::CommandValidationResult::failure(status, commandCount_);
+        if (const auto status = graphicsAvailability(); !status)
+            return commandFail(status, commandCount_);
         if (originalPass_)
             return originalCommand(rhi::CommandUsageKind::SetScissor, scissor);
         const auto valueResult = rhi::semantics::validateScissorCommand(scissor);
@@ -471,14 +599,16 @@ public:
         std::uint32_t slot, const rhi::GpuBuffer& buffer, std::uint64_t offsetBytes) override
     {
         VulkanGraphicsCpuDiagnostic::Scope cpu(cpuDiagnostic_, VulkanGraphicsCpuDiagnostic::Vertex);
-        if (const auto status = active_.validate(); !status)
-            return rhi::CommandValidationResult::failure(status, commandCount_);
+        if (const auto status = graphicsAvailability(); !status)
+            return commandFail(status, commandCount_);
         if (originalPass_)
             return rejectOriginal();
         if (!nativePayload_) {
             return commandFail("RHI-VULKAN-NATIVE-RENDER-PASS-PAYLOAD-MISSING", 0);
         }
-        if (!resourceRegistry_ || !resourceRegistry_->bufferObjectMatches(buffer))
+        const auto nativeBuffer =
+            resourceRegistry_ ? resourceRegistry_->bufferPayload(buffer) : nullptr;
+        if (!nativeBuffer)
             return commandFail("RHI-VULKAN-VERTEX-BUFFER-IDENTITY", commandCount_);
         if ((buffer.desc().usage & rhi::ResourceUsage::VertexBuffer) == rhi::ResourceUsage::None)
             return commandFail("RHI-VULKAN-VERTEX-BUFFER-USAGE", commandCount_);
@@ -486,8 +616,6 @@ public:
             return commandFail("RHI-VULKAN-VERTEX-BUFFER-OFFSET", commandCount_);
         if (slot >= vertexBindings_.size())
             return commandFail("RHI-VULKAN-VERTEX-BUFFER-SLOT", commandCount_);
-        const auto nativeBuffer =
-            resourceRegistry_ ? resourceRegistry_->payload(buffer.id()) : nullptr;
         if (const auto* id = nativePayload_->retainResource(nativeBuffer))
             return commandFail(id, commandCount_);
         std::pmr::string diagnostics;
@@ -506,14 +634,16 @@ public:
         const rhi::GpuBuffer& buffer, rhi::IndexFormat format, std::uint64_t offsetBytes) override
     {
         VulkanGraphicsCpuDiagnostic::Scope cpu(cpuDiagnostic_, VulkanGraphicsCpuDiagnostic::Index);
-        if (const auto status = active_.validate(); !status)
-            return rhi::CommandValidationResult::failure(status, commandCount_);
+        if (const auto status = graphicsAvailability(); !status)
+            return commandFail(status, commandCount_);
         if (originalPass_)
             return rejectOriginal();
         if (!nativePayload_) {
             return commandFail("RHI-VULKAN-NATIVE-RENDER-PASS-PAYLOAD-MISSING", 0);
         }
-        if (!resourceRegistry_ || !resourceRegistry_->bufferObjectMatches(buffer))
+        const auto nativeBuffer =
+            resourceRegistry_ ? resourceRegistry_->bufferPayload(buffer) : nullptr;
+        if (!nativeBuffer)
             return commandFail("RHI-VULKAN-INDEX-BUFFER-IDENTITY", commandCount_);
         if ((buffer.desc().usage & rhi::ResourceUsage::IndexBuffer) == rhi::ResourceUsage::None)
             return commandFail("RHI-VULKAN-INDEX-BUFFER-USAGE", commandCount_);
@@ -522,7 +652,6 @@ public:
             return commandFail("RHI-INDEX-INPUT-FORMAT-UNKNOWN", commandCount_);
         if (offsetBytes >= buffer.desc().sizeBytes || offsetBytes % elementBytes)
             return commandFail("RHI-VULKAN-INDEX-BUFFER-OFFSET", commandCount_);
-        const auto nativeBuffer = resourceRegistry_->payload(buffer.id());
         if (const auto* id = nativePayload_->retainResource(nativeBuffer))
             return commandFail(id, commandCount_);
         std::pmr::string diagnostics;
@@ -536,6 +665,8 @@ public:
         indexElements_ = (buffer.desc().sizeBytes - offsetBytes) / elementBytes;
         indexContent_ = VulkanOriginalGeometryContent::forPayload(nativeBuffer);
         ordinaryIndexContent_ = buffer.initializedIndexContent();
+        ordinaryIndexRetained_ = false;
+        indexRange_.count = 0u;
         indexOffset_ = offsetBytes;
         indexFormat_ = format;
         return commandOk(++commandCount_);
@@ -548,8 +679,9 @@ public:
     {
         VulkanGraphicsCpuDiagnostic::Scope cpu(
             cpuDiagnostic_, VulkanGraphicsCpuDiagnostic::Descriptor);
-        if (const auto status = active_.validate(); !status)
-            return rhi::CommandValidationResult::failure(status, commandCount_);
+        cpuDiagnostic_.countDescriptorSlot(setIndex);
+        if (const auto status = graphicsAvailability(); !status)
+            return commandFail(status, commandCount_);
         if (originalPass_) {
             if (dynamicOffsetCount || dynamicOffsets)
                 return rejectOriginal();
@@ -584,13 +716,26 @@ public:
         auto descriptorSet = vulkanRhiNativePayload(set);
         if (const auto* id = nativePayload_->retainResource(descriptorSet))
             return commandFail(id, commandCount_);
-        std::pmr::string diagnostics;
-        if (!nativePayload_->recordDescriptorSetBind(
-                *descriptorSet, setIndex, dynamicOffsets, dynamicOffsetCount, diagnostics)) {
-            return commandFail(diagnostics.empty()
-                    ? "Vulkan RHI native descriptor bind requires a native descriptor set"
-                    : diagnostics,
-                0);
+        const auto revision = set.contentRevision();
+        auto* observed =
+            setIndex < nativeSetBindings_.size() ? &nativeSetBindings_[setIndex] : nullptr;
+        const bool reusable = observed && !dynamicOffsetCount && nativeBindingLayout_.get()
+            && active_.validationMode() == rhi::CommandValidationMode::Runtime;
+        // Plain graphics layouts are lowered from this immutable layout object.
+        // Keep logical binding, retention and draw-time validation unchanged.
+        if (!reusable || observed->payload != descriptorSet.get()
+            || observed->revision != revision) {
+            std::pmr::string diagnostics;
+            if (!nativePayload_->recordDescriptorSetBind(
+                    *descriptorSet, setIndex, dynamicOffsets, dynamicOffsetCount, diagnostics)) {
+                return commandFail(diagnostics.empty()
+                        ? "Vulkan RHI native descriptor bind requires a native descriptor set"
+                        : diagnostics,
+                    0);
+            }
+            if (observed)
+                *observed =
+                    reusable ? NativeSetBinding{descriptorSet.get(), revision} : NativeSetBinding{};
         }
         const auto tracked =
             boundDescriptors_.bindSet(setIndex, set, dynamicOffsets, dynamicOffsetCount);
@@ -602,8 +747,8 @@ public:
     rhi::CommandValidationResult bindDescriptorTable(
         std::uint32_t, const rhi::DescriptorTable& table) override
     {
-        if (const auto status = active_.validate(); !status)
-            return rhi::CommandValidationResult::failure(status, commandCount_);
+        if (const auto status = graphicsAvailability(); !status)
+            return commandFail(status, commandCount_);
         if (originalPass_)
             return rejectOriginal();
         if (activeAuthorization_) {
@@ -619,8 +764,8 @@ public:
         const void* data) override
     {
         VulkanGraphicsCpuDiagnostic::Scope cpu(cpuDiagnostic_, VulkanGraphicsCpuDiagnostic::Push);
-        if (const auto status = active_.validate(); !status)
-            return rhi::CommandValidationResult::failure(status, commandCount_);
+        if (const auto status = graphicsAvailability(); !status)
+            return commandFail(status, commandCount_);
         if (originalPass_)
             return rejectOriginal();
         auto cmdResult =
@@ -665,8 +810,8 @@ public:
     rhi::CommandValidationResult executeSecondary(
         const rhi::SecondaryCommandBuffer& commandBuffer) override
     {
-        if (const auto status = active_.validate(); !status)
-            return rhi::CommandValidationResult::failure(status, commandCount_);
+        if (const auto status = graphicsAvailability(); !status)
+            return commandFail(status, commandCount_);
         if (originalPass_)
             return rejectOriginal();
         (void)commandBuffer;
@@ -675,8 +820,8 @@ public:
 
     rhi::CommandValidationResult executeRenderBundle(const rhi::RenderBundle&) override
     {
-        if (const auto status = active_.validate(); !status)
-            return rhi::CommandValidationResult::failure(status, commandCount_);
+        if (const auto status = graphicsAvailability(); !status)
+            return commandFail(status, commandCount_);
         if (originalPass_)
             return rejectOriginal();
         return commandFail("Vulkan RHI render bundle has no executable native payload", 0);
@@ -689,8 +834,8 @@ public:
         std::uint32_t firstInstance) override
     {
         VulkanGraphicsCpuDiagnostic::Scope cpu(cpuDiagnostic_, VulkanGraphicsCpuDiagnostic::Draw);
-        if (const auto status = active_.validate(); !status)
-            return rhi::CommandValidationResult::failure(status, commandCount_);
+        if (const auto status = graphicsAvailability(); !status)
+            return commandFail(status, commandCount_);
         if (originalPass_)
             return rejectOriginal();
         if (activeAuthorization_ && !boundSnapshot_) {
@@ -720,13 +865,8 @@ public:
             VulkanGraphicsCpuDiagnostic::Scope part(
                 cpuDiagnostic_, VulkanGraphicsCpuDiagnostic::IndexRange);
             if (ordinaryIndexContent_) {
-                if (const auto* id = ordinaryIndexContent_->analyze(indexFormat_,
-                        indexOffset_,
-                        firstIndex,
-                        indexCount,
-                        vertexOffset,
-                        fetch,
-                        active_.validationMode()))
+                if (const auto* id =
+                        analyzeOrdinaryIndexRange(firstIndex, indexCount, vertexOffset, fetch))
                     return commandFail(id, commandCount_);
             } else if (!indexContent_) {
                 return commandFail("RHI-VULKAN-INDEX-CONTENT-SOURCE-MISSING", commandCount_);
@@ -751,8 +891,12 @@ public:
         if (ordinaryIndexContent_) {
             VulkanGraphicsCpuDiagnostic::Scope part(
                 cpuDiagnostic_, VulkanGraphicsCpuDiagnostic::RetainIndex);
-            if (const auto* id = nativePayload_->retainIndexContent(*ordinaryIndexContent_))
+            const bool reuse = ordinaryIndexRetained_
+                && active_.validationMode() == rhi::CommandValidationMode::Runtime;
+            if (const auto* id = reuse ? ordinaryIndexContent_->diagnostic()
+                                       : nativePayload_->retainIndexContent(*ordinaryIndexContent_))
                 return commandFail(id, commandCount_);
+            ordinaryIndexRetained_ = true;
         }
         std::pmr::string diagnostics;
         VulkanGraphicsCpuDiagnostic::Scope native(
@@ -770,8 +914,10 @@ public:
         std::uint32_t drawCount,
         std::uint32_t stride) override
     {
-        if (const auto status = active_.validate(); !status)
-            return rhi::CommandValidationResult::failure(status, commandCount_);
+        if (const auto status = graphicsAvailability(); !status)
+            return commandFail(status, commandCount_);
+        if (sectionChild_)
+            return commandFail("RHI-GRAPHICS-SECTION-COMMAND-UNSUPPORTED", commandCount_);
         if (originalPass_)
             return rejectOriginal();
         if (activeAuthorization_) {
@@ -822,8 +968,10 @@ public:
         std::uint32_t maxDrawCount,
         std::uint32_t stride) override
     {
-        if (const auto status = active_.validate(); !status)
-            return rhi::CommandValidationResult::failure(status, commandCount_);
+        if (const auto status = graphicsAvailability(); !status)
+            return commandFail(status, commandCount_);
+        if (sectionChild_)
+            return commandFail("RHI-GRAPHICS-SECTION-COMMAND-UNSUPPORTED", commandCount_);
         if (originalPass_)
             return rejectOriginal();
         if (activeAuthorization_) {
@@ -879,8 +1027,8 @@ public:
         std::uint32_t firstVertex,
         std::uint32_t firstInstance) override
     {
-        if (const auto status = active_.validate(); !status)
-            return rhi::CommandValidationResult::failure(status, commandCount_);
+        if (const auto status = graphicsAvailability(); !status)
+            return commandFail(status, commandCount_);
         if (originalPass_)
             return originalCommand(rhi::CommandUsageKind::Draw,
                 rhi::CommandScalarArguments::Draw{
@@ -911,8 +1059,10 @@ public:
     rhi::CommandValidationResult writeTimestamp(
         const rhi::QueryPool& pool, std::uint32_t queryIndex) override
     {
-        if (const auto status = active_.validate(); !status)
-            return rhi::CommandValidationResult::failure(status, commandCount_);
+        if (const auto status = graphicsAvailability(); !status)
+            return commandFail(status, commandCount_);
+        if (sectionChild_)
+            return commandFail("RHI-GRAPHICS-SECTION-COMMAND-UNSUPPORTED", commandCount_);
         if (originalPass_) {
             const auto* id = !nativePayload_
                 ? "RHI-MIXED-PASS-TIMING-WRAPPER"
@@ -920,7 +1070,7 @@ public:
                       pool, queryIndex, commandCount_, recordingIdentity_);
             if (id) {
                 publishOriginalFailure(id);
-                return rhi::CommandValidationResult::failure(id, commandCount_);
+                return commandFail(id, commandCount_);
             }
             return commandOk(++commandCount_);
         }
@@ -938,8 +1088,10 @@ public:
 
     rhi::CommandValidationResult nextSubpass() override
     {
-        if (const auto status = active_.validate(); !status)
-            return rhi::CommandValidationResult::failure(status, commandCount_);
+        if (const auto status = graphicsAvailability(); !status)
+            return commandFail(status, commandCount_);
+        if (sectionChild_)
+            return commandFail("RHI-GRAPHICS-SECTION-COMMAND-UNSUPPORTED", commandCount_);
         if (originalPass_)
             return rejectOriginal();
         if (activeAuthorization_) {
@@ -962,6 +1114,8 @@ public:
         pipelineLayout_ = nullptr;
         shaderReflection_ = nullptr;
         boundDescriptors_.reset();
+        nativeBindingLayout_ = {};
+        nativeSetBindings_ = {};
         indirectAccesses_.clear();
         return commandOk(++commandCount_);
     }
@@ -970,15 +1124,17 @@ public:
 
     rhi::CommandValidationResult end() override
     {
+        if (sectionChild_ || (sectionBudget_.count && !sectionsExecuted_))
+            return commandFail("RHI-GRAPHICS-SECTIONS-END-STATE", commandCount_);
         if (const auto status = active_.validate(); !status)
-            return rhi::CommandValidationResult::failure(status, commandCount_);
+            return commandFail(status, commandCount_);
         auto endAttempt = active_.beginEnd();
         if (originalPass_) {
             if (!nativePayload_)
                 return rejectOriginal();
             if (const auto* id = nativePayload_->recordOrdinaryRenderPassEnd(commandCount_)) {
                 publishOriginalFailure(id);
-                return rhi::CommandValidationResult::failure(id, commandCount_);
+                return commandFail(id, commandCount_);
             }
             /* End is committed after bookkeeping. */
             endAttempt.commit();
@@ -1015,6 +1171,25 @@ public:
     }
 
 private:
+    rhi::CommandValidationResult commandFail(rhi::Status status, std::uint32_t count) const
+    {
+        if (sectionChild_ && sectionFailure_)
+            sectionFailure_ = status;
+        return rhi::CommandValidationResult::failure(std::move(status), count);
+    }
+
+    rhi::CommandValidationResult commandFail(
+        std::string_view diagnostics, std::uint32_t count) const
+    {
+        return commandFail(rhi::Status::failure(diagnostics), count);
+    }
+
+    rhi::Status graphicsAvailability() const noexcept
+    {
+        return sectionBudget_.count ? rhi::Status::failure("RHI-GRAPHICS-SECTION-REQUIRED")
+                                    : active_.validate();
+    }
+
     // Declaration/identity checks only. Actual GPU-generated fetch bounds must
     // still come from the initialized-content or approved producer contract.
     const char* validateIndirectInput(
@@ -1052,16 +1227,41 @@ private:
         return nullptr;
     }
 
+    const char* analyzeOrdinaryIndexRange(std::uint32_t firstIndex,
+        std::uint32_t count,
+        std::int32_t vertexOffset,
+        rhi::IndexDrawRange& output) noexcept
+    {
+        const auto mode = active_.validationMode();
+        if (mode == rhi::CommandValidationMode::Runtime && indexRange_.count == count
+            && indexRange_.first == firstIndex && indexRange_.vertexOffset == vertexOffset) {
+            // Only the immutable extrema are cached. Pending, failed and stale
+            // index content is rejected even when draw arguments match.
+            if (const auto* id = ordinaryIndexContent_->diagnostic())
+                return id;
+            output = indexRange_.range;
+            return nullptr;
+        }
+        const auto* error = ordinaryIndexContent_->analyze(
+            indexFormat_, indexOffset_, firstIndex, count, vertexOffset, output, mode);
+        if (!error && mode == rhi::CommandValidationMode::Runtime)
+            indexRange_ = {firstIndex, count, vertexOffset, output};
+        return error;
+    }
+
     rhi::CommandValidationResult validateDrawBindings() const
     {
         if (!pipelineBound_)
             return commandFail("RHI-VULKAN-DRAW-REQUIRES-PIPELINE", commandCount_);
         const char* stateDiagnostic = nullptr;
+        VulkanRhiResourceRegistry::DrawReadScope drawRead;
+        const auto mode = active_.validationMode();
         const auto inspect = [&](const auto& object) {
             return validateVulkanDescriptorConsumption(object,
                 nativePayload_ ? nativePayload_->recordingJournal() : nullptr,
                 stateDiagnostic,
-                active_.validationMode());
+                mode,
+                mode == rhi::CommandValidationMode::Runtime ? &drawRead : nullptr);
         };
         const auto descriptors = activeAuthorization_
             ? boundDescriptors_.validateLiveBindings()
@@ -1088,7 +1288,7 @@ private:
             : nativePayload_->recordOrdinaryGraphicsCommand(commandCount_, *scalar, pipeline, set);
         if (id) {
             publishOriginalFailure(id);
-            return rhi::CommandValidationResult::failure(id, commandCount_);
+            return commandFail(id, commandCount_);
         }
         return commandOk(++commandCount_);
     }
@@ -1115,8 +1315,26 @@ private:
 
     VulkanGraphicsCpuDiagnostic cpuDiagnostic_;
     rhi::BoundDescriptorSlots boundDescriptors_;
+
+    struct NativeSetBinding {
+        const VulkanRhiNativeResourcePayload* payload = nullptr;
+        std::uint64_t revision = 0u;
+    };
+
+    core::LifetimeObserver<const rhi::PipelineLayout> nativeBindingLayout_;
+    std::array<NativeSetBinding, rhi::BoundDescriptorSlots::kMaxTrackedSlots> nativeSetBindings_{};
     std::uint32_t& commandCount_;
     rhi::RecordingPassScope active_;
+    static constexpr auto maxSections = VulkanRhiNativeCommandPayload::maxGraphicsSections;
+    static_assert(maxSections == rhi::RenderPassSectionBudget::maxSections);
+    rhi::RenderPassSectionBudget sectionBudget_{};
+    std::optional<std::uint32_t> sectionVertexSlots_;
+    std::array<std::shared_ptr<VulkanRhiNativeCommandPayload>, maxSections> sections_{};
+    std::array<std::uint32_t, maxSections> sectionCommands_{};
+    std::array<bool, maxSections> sectionStarted_{}, sectionSealed_{};
+    bool sectionsExecuted_ = false;
+    bool sectionChild_ = false;
+    mutable rhi::Status sectionFailure_ = rhi::Status::success();
     std::uint64_t recordingIdentity_ = 0u;
     bool indirectFirstInstanceEnabled_ = false;
     rhi::BindlessIndirectDeclarations& indirectAccesses_;
@@ -1152,6 +1370,14 @@ private:
     std::optional<std::uint64_t> indexElements_;
     std::shared_ptr<const VulkanOriginalGeometryContent> indexContent_;
     std::optional<rhi::GpuBuffer::InitializedIndexContent> ordinaryIndexContent_;
+    bool ordinaryIndexRetained_ = false;
+
+    struct {
+        std::uint32_t first = 0u, count = 0u;
+        std::int32_t vertexOffset = 0;
+        rhi::IndexDrawRange range;
+    } indexRange_;
+
     std::uint64_t indexOffset_ = 0u;
     rhi::IndexFormat indexFormat_ = rhi::IndexFormat::Uint16;
     bool pipelineBound_ = false; // L2 gate for setViewport/setScissor
@@ -1209,7 +1435,9 @@ rhi::Result<arp::core::UniquePtr<rhi::RenderPassEncoder>> createVulkanRhiRenderP
     std::shared_ptr<VulkanRhiNativeCommandPayload> nativePayload,
     std::shared_ptr<VulkanRhiResourceRegistry> resourceRegistry,
     const rhi::semantics::NativeBackendCapabilityContract* capabilityContract,
-    std::optional<std::uint32_t> maxVertexBufferSlots)
+    std::optional<std::uint32_t> maxVertexBufferSlots,
+    const rhi::RenderPassSectionBudget* sections,
+    const core::MutationJournal* passJournal)
 {
     using Output = rhi::Result<arp::core::UniquePtr<rhi::RenderPassEncoder>>;
     if (!nativePayload)
@@ -1246,7 +1474,8 @@ rhi::Result<arp::core::UniquePtr<rhi::RenderPassEncoder>> createVulkanRhiRenderP
         return Output::failure(
             "Vulkan RHI native render pass requires a tracked color or depth target");
     active.nativeOperation();
-    if (!nativePayload->recordRenderPassBegin(desc, colorTargets, depthTarget.get(), diagnostics))
+    if (!nativePayload->recordRenderPassBegin(
+            desc, colorTargets, depthTarget.get(), diagnostics, sections != nullptr))
         return Output::failure(diagnostics.empty()
                 ? "Vulkan RHI native render pass requires a tracked color or depth target"
                 : std::string_view(diagnostics));
@@ -1262,6 +1491,11 @@ rhi::Result<arp::core::UniquePtr<rhi::RenderPassEncoder>> createVulkanRhiRenderP
         bindlessExecutable,
         std::shared_ptr<const rhi::RenderPassArguments>{},
         maxVertexBufferSlots);
+    if (sections)
+        if (const auto prepared =
+                pass->prepareSections(*sections, maxVertexBufferSlots, passJournal);
+            !prepared)
+            return Output::failure(prepared);
     ++commandCount;
     return Output::success(std::move(pass));
 }

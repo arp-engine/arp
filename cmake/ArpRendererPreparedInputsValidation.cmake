@@ -15,7 +15,7 @@ function(arp_add_renderer_prepared_inputs_validation)
                 --out-dir "${directory}" --module "${module}"
             DEPENDS ${ARP_SHADER_TOOL_INPUT_DEPENDENCIES} scripts/compile_shaders.py scripts/spirv_layout.py scripts/shader_bindings_codegen.py
                 shaders/wocc/fxaa.slang shaders/wocc/taa.slang shaders/wocc/ssao.slang
-                shaders/renderer/display_transfer.slang shaders/2d/sprites.slang
+                shaders/renderer/display_transfer.slang shaders/renderer/display_transfer_srgb.slang shaders/2d/sprites.slang
                 "${SLANGC_EXECUTABLE}" "${SPIRV_REFLECT_EXECUTABLE}"
             VERBATIM)
         list(APPEND publications "${publication}")

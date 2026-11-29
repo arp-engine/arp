@@ -117,6 +117,10 @@ public:
             &WebGlRuntimeExtensions::derivatives};
         WebGlContextOwnershipRequest context;
         context.contractVersion = context.context.contractVersion = 1;
+#if defined(__EMSCRIPTEN_PTHREADS__)
+        context.contractVersion = 2;
+        context.mainBrowserThreadWithWorkersOptIn = true;
+#endif
         context.canvasSelector = "#canvas";
         context.colorSpace = WebGlCanvasColorSpace::SRgb;
         context.maxCpuMetadataBytes = 256 * 1024;
@@ -136,9 +140,9 @@ public:
             extensionQueryFilter(static_cast<int>(i));
             auto missing = WebGlRuntime::create(context, quota, id);
             extensionQueryFilter(-1);
-            if (!check(!missing && id && std::string_view(id) == "RHI-WEBGL1-EXTENSION-UNAVAILABLE"
-                        && !quota->liveBytes(),
-                    "EXTENSION-NATIVE-ABSENCE-REJECTED"))
+            if (!check(!missing && id && std::string_view(id) == "RHI-WEBGL1-EXTENSION-UNAVAILABLE",
+                    id ? id : "EXTENSION-NATIVE-ABSENCE-ACCEPTED")
+                || !check(!quota->liveBytes(), "EXTENSION-NATIVE-ABSENCE-QUOTA-LEAK"))
                 return false;
             ++negatives;
             auto consent = context;

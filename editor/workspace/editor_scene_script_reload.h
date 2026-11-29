@@ -18,6 +18,10 @@ public:
 
     EditorSceneDocument& candidate() const noexcept { return *candidate_; }
 
+    bool isHybrid() const noexcept { return bool(hybridBindings_); }
+
+    bool publishHybrid(EditorSceneDocument&, core::pmr::String& diagnostic);
+
     bool allowsPrevious(const EditorSceneDocument&,
         const EditorSceneScriptInputs&,
         std::string_view relative,
@@ -28,6 +32,11 @@ private:
     // Only after the original Scene replacement commits; never renew a proof.
     void published(const EditorSceneDocument&) noexcept;
     core::UniquePtr<EditorSceneDocument> candidate_;
+    core::SharedPtr<EditorSceneScriptBindings> hybridBindings_;
+    core::SharedPtr<const EditorScriptComponentCatalog> hybridCatalog_;
+    const EditorScriptComponentCatalog* expectedCatalog_ = nullptr;
+    ProjectSourceContext hybridSources_;
+    EditorScriptModules::HybridUpdate hybridUpdate_;
     core::LifetimeEpoch::Ticket owner_;
     const scene::Scene* scene_ = nullptr;
     const EditorScriptComponentCatalog* catalog_ = nullptr;

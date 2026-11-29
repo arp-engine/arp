@@ -28,6 +28,11 @@ namespace arp::rhi_metal {
 class MetalOriginalPipeline;
 
 struct MetalRhiNativeBindingSlot {
+    bool operator==(const MetalRhiNativeBindingSlot& other) const noexcept
+    {
+        return set == other.set && binding == other.binding && metalSlot == other.metalSlot
+            && type == other.type && active == other.active;
+    }
     std::uint32_t set = 0;
     std::uint32_t binding = 0;
     std::uint32_t metalSlot = UINT32_MAX;

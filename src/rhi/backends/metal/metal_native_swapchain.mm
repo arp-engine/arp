@@ -183,12 +183,14 @@ bool MetalRhiNativeSwapchainPayload::presentDrawable(std::uint32_t frameSlot,
         diagnostics = "Metal RHI native drawable present requires an acquired drawable";
         return false;
     }
-    const auto reservation = reserveSharedMetalRhiCommandCapacity(1u, diagnostics);
-    if (!reservation)
+    if (!frameCompletion->reserveCommand(sharedMetalRhiCommandCapacityBudget())) {
+        diagnostics = "RHI-METAL-COMMAND-CAPACITY-EXHAUSTED";
         return false;
+    }
     @autoreleasepool {
         id<MTLCommandBuffer> commandBuffer = [queue commandBuffer];
         if (commandBuffer == nil) {
+            frameCompletion->cancelUnsubmittedCommand();
             diagnostics = "Metal RHI native drawable present requires a command buffer";
             return false;
         }
@@ -197,7 +199,6 @@ bool MetalRhiNativeSwapchainPayload::presentDrawable(std::uint32_t frameSlot,
         [commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> completedCommandBuffer) {
             const bool success = completedCommandBuffer.status == MTLCommandBufferStatusCompleted;
             const char* error = completedCommandBuffer.error.localizedDescription.UTF8String;
-            reservation->release();
             completion->completed(success, error);
             // The present command is queued after the render command, so this
             // completion is also the exact retirement point for the logical

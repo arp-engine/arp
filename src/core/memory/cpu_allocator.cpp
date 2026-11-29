@@ -4,12 +4,14 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <limits>
 #include <map>
 #include <mutex>
 #include <new>
+#include <stdexcept>
 #include <utility>
 
 #if !defined(ARP_HAS_MIMALLOC) || !ARP_HAS_MIMALLOC
@@ -177,23 +179,22 @@ public:
     virtual const char* name() const noexcept = 0;
 };
 
-class MimallocCpuAllocationBackend final : public RawCpuAllocationBackend {
+class PlatformCpuAllocationBackend final : public RawCpuAllocationBackend {
 public:
-    MimallocCpuAllocationBackend() noexcept
-    {
 #if defined(__EMSCRIPTEN__)
-        // WasmBacking/1: use emmalloc-backed OS allocations directly. Reserving
-        // arenas consumes linear memory without virtual address reservation.
-        // Backend construction precedes its first raw or ledger allocation.
-        mi_option_set(mi_option_arena_reserve, 0);
-#endif
-    }
+    // Both libc and core share one bounded Wasm heap, with no virtual reserve.
+    void* allocate(std::size_t sizeBytes) noexcept override { return std::malloc(sizeBytes); }
 
+    void deallocate(void* ptr) noexcept override { std::free(ptr); }
+
+    const char* name() const noexcept override { return "emmalloc"; }
+#else
     void* allocate(std::size_t sizeBytes) noexcept override { return mi_malloc(sizeBytes); }
 
     void deallocate(void* ptr) noexcept override { mi_free(ptr); }
 
     const char* name() const noexcept override { return "mimalloc"; }
+#endif
 };
 
 RawCpuAllocationBackend& defaultRawAllocationBackend()
@@ -201,9 +202,9 @@ RawCpuAllocationBackend& defaultRawAllocationBackend()
     // Allocations owned by TLS and other static objects can be released during
     // process teardown. Keep the raw backend alive for the full process
     // lifetime so those late releases always have a valid dispatch target.
-    alignas(MimallocCpuAllocationBackend) static std::byte
-        storage[sizeof(MimallocCpuAllocationBackend)];
-    static auto* backend = ::new (static_cast<void*>(storage)) MimallocCpuAllocationBackend();
+    alignas(PlatformCpuAllocationBackend) static std::byte
+        storage[sizeof(PlatformCpuAllocationBackend)];
+    static auto* backend = ::new (static_cast<void*>(storage)) PlatformCpuAllocationBackend();
     return *backend;
 }
 
@@ -694,7 +695,7 @@ CpuAllocationResult DefaultCpuAllocator::allocate(const CpuAllocationDesc& desc)
     if (!raw) {
         if (quota != nullptr)
             quota->release(sizeBytes);
-        return failAllocation(impl_->recorder, desc, "mimalloc allocation returned null");
+        return failAllocation(impl_->recorder, desc, "raw CPU allocation returned null");
     }
 
     const auto rawAddress = reinterpret_cast<std::uintptr_t>(raw);
@@ -897,6 +898,52 @@ CpuMemoryResource::CpuMemoryResource(
     CpuAllocator& allocator, CpuAllocationIntent intent, std::string label)
     : allocator_(allocator), intent_(intent), label_(std::move(label))
 {}
+
+struct CpuQuotaMemoryResource::Allocation {
+    CpuMemoryQuotaLease quota;
+};
+
+CpuQuotaMemoryResource::CpuQuotaMemoryResource(std::shared_ptr<std::pmr::memory_resource> upstream)
+    : upstream_(std::move(upstream))
+{
+    if (!upstream_)
+        throw std::invalid_argument("quota memory resource requires a physical owner");
+}
+
+void* CpuQuotaMemoryResource::do_allocate(std::size_t bytes, std::size_t alignment)
+{
+    const auto offset = alignCpuAllocationOffsetUp(sizeof(Allocation), alignment);
+    if (!offset.success || bytes > std::numeric_limits<std::size_t>::max() - offset.alignedValue)
+        throw std::bad_alloc();
+    Allocation allocation;
+    const auto quota = currentCpuMemoryQuota();
+    if (quota && !allocation.quota.acquire(quota, bytes))
+        throw std::bad_alloc();
+    void* block;
+    {
+        // The explicit reservation above owns the logical charge. The physical
+        // backend must not charge it a second time if it also uses core.
+        CpuMemoryQuotaScope physical(nullptr);
+        block = upstream_->allocate(
+            offset.alignedValue + bytes, std::max(alignment, alignof(Allocation)));
+    }
+    ::new (block) Allocation{std::move(allocation.quota)};
+    return static_cast<std::byte*>(block) + offset.alignedValue;
+}
+
+void CpuQuotaMemoryResource::do_deallocate(void* ptr, std::size_t bytes, std::size_t alignment)
+{
+    const auto offset = alignCpuAllocationOffsetUp(sizeof(Allocation), alignment);
+    auto* block = static_cast<std::byte*>(ptr) - offset.alignedValue;
+    static_cast<Allocation*>(static_cast<void*>(block))->~Allocation();
+    upstream_->deallocate(
+        block, offset.alignedValue + bytes, std::max(alignment, alignof(Allocation)));
+}
+
+bool CpuQuotaMemoryResource::do_is_equal(const std::pmr::memory_resource& other) const noexcept
+{
+    return this == &other;
+}
 
 CpuAllocator& CpuMemoryResource::allocator() const
 {

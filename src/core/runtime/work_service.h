@@ -5,6 +5,7 @@
 #include "core/runtime/cancellation_token.h"
 #include "core/runtime/completion_queue.h"
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -75,6 +76,9 @@ struct WorkServiceDesc {
     // its completion through the normal CompletionQueue.
     bool inlineExecution = false;
     bool enabled = true;
+    // Serialized owner may suspend during shutdown. Workers stop touching the
+    // service before shutdown returns, without joining on the event-loop thread.
+    void (*shutdownYield)() noexcept = nullptr;
 };
 
 struct WorkSubmitResult {
@@ -148,6 +152,7 @@ private:
     std::condition_variable wake_;
     core::pmr::Deque<Task> tasks_;
     core::pmr::Vector<std::thread> workers_;
+    std::atomic<std::size_t> exitedWorkers_{0u};
     WorkServiceTelemetry telemetry_{};
     WorkServiceStatus status_ = WorkServiceStatus::Accepted;
     std::uint64_t nextId_ = 1;

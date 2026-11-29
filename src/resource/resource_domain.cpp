@@ -875,8 +875,7 @@ ResourceState ResourceDomain::stateOf(NameView id) const
 {
     if (!impl_->isOwner())
         throw std::logic_error("RESOURCE-DOMAIN-OWNER");
-    const auto found =
-        impl_->entries.find(core::pmr::String(id, &core::defaultCpuMemoryResource()));
+    const auto found = impl_->entries.find(id);
     if (found == impl_->entries.end())
         return ResourceState::Unloaded;
     switch (found->second->state) {

@@ -21,9 +21,11 @@ struct RenderStamp {
 // capacity before publishing the corresponding complete state. Publish a state
 // covering each event batch before reserving further batches: otherwise a
 // producer could fill its unacknowledged budget without a commit-able state.
-template <typename State, typename Events> class RenderExchange final {
+template <typename State, typename Events> class RenderExchange {
 public:
-    explicit RenderExchange(std::size_t eventCapacity) : events_(eventCapacity) {}
+    explicit RenderExchange(std::size_t eventCapacity, core::storage::Storage storage = {})
+        : events_(eventCapacity, std::move(storage))
+    {}
 
     template <typename PrepareState, typename PrepareEvents>
     void prepare(PrepareState&& state, PrepareEvents&& events)

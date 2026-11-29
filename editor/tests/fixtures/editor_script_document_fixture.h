@@ -99,6 +99,18 @@ def read_name() -> string:
     return main_scene.object_name
 
 
+def hybrid_c() -> string:
+    return "Hybrid before"
+
+
+def hybrid_b() -> string:
+    return hybrid_c()
+
+
+def hybrid_a():
+    main_scene.set_object_name(hybrid_b())
+
+
 main_scene.set_object_name("InitializerExecuted")
 )ARP";
     static constexpr const char* secondarySource = R"ARP(from arp_scene import main_scene

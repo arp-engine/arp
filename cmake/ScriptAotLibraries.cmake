@@ -51,6 +51,7 @@ target_link_libraries(arp_script_host_plugin_runtime PUBLIC
 
 add_library(arp_script_runtime OBJECT
     ${ARP_SCRIPT_PLUGIN_SOURCES}
+    src/script/runtime/bytecode_archive.cpp
     src/script/runtime/module_registration.cpp
     src/script/runtime/module_registry.cpp
     src/script/runtime/semantic_runtime.cpp
@@ -109,6 +110,68 @@ target_link_libraries(arp_script_aot_tooling PUBLIC
     arp_core arp_reflection arp_script_direct_native_runtime
     arp_script_ir arp_script_frontend arp_fkyaml_headers)
 
+# Native build/load support for hosts that already link the compiler and VM.
+# The AOT-only host keeps its separate runtime-only dependency closure.
+add_library(arp_script_dynamic_package STATIC src/script/plugin/aot_dynamic_package.cpp)
+target_include_directories(arp_script_dynamic_package PUBLIC src)
+target_compile_definitions(arp_script_dynamic_package PRIVATE ARP_BUILDING_DLL=1 INTERFACE ARP_STATIC_LINK=1)
+target_link_libraries(arp_script_dynamic_package PUBLIC arp_script_aot_tooling)
+
+# Hybrid metadata owns patch admission; it does not depend on either executor.
+add_library(arp_script_hybrid_contract STATIC
+    src/script/hybrid/hybrid_contract.cpp)
+target_include_directories(arp_script_hybrid_contract PUBLIC src)
+target_compile_definitions(arp_script_hybrid_contract PRIVATE ARP_BUILDING_DLL=1 INTERFACE ARP_STATIC_LINK=1)
+target_link_libraries(arp_script_hybrid_contract PUBLIC
+    arp_core arp_reflection arp_script_ir arp_script_frontend)
+
+target_link_libraries(arp_script_aot_tooling PUBLIC arp_script_hybrid_contract)
+
+add_executable(arp_script_hybrid_contract_tests
+    tests/unit/script_hybrid_contract_tests.cpp)
+target_link_libraries(arp_script_hybrid_contract_tests PRIVATE
+    arp_script_hybrid_contract arp_script_runtime arp_script_ir arp_script_frontend)
+if(COMMAND arp_add_mingw_static_runtime)
+    arp_add_mingw_static_runtime(arp_script_hybrid_contract_tests)
+endif()
+add_test(NAME arp_script_hybrid_contract_tests COMMAND arp_script_hybrid_contract_tests)
+add_test(NAME arp_script_hybrid_contract_report_smoke COMMAND arp_script_hybrid_contract_tests)
+
+add_executable(arp_script_hybrid_codegen_tests tests/unit/script_hybrid_codegen_tests.cpp)
+target_link_libraries(arp_script_hybrid_codegen_tests PRIVATE
+    arp_script_aot_tooling arp_script_runtime arp_script_frontend arp_script_ir)
+if(COMMAND arp_add_mingw_static_runtime)
+    arp_add_mingw_static_runtime(arp_script_hybrid_codegen_tests)
+endif()
+add_test(NAME arp_script_hybrid_codegen_tests COMMAND arp_script_hybrid_codegen_tests)
+
+add_library(arp_script_function_hybrid STATIC src/script/hybrid/hybrid_session.cpp)
+target_include_directories(arp_script_function_hybrid PUBLIC src)
+target_compile_definitions(arp_script_function_hybrid PRIVATE ARP_BUILDING_DLL=1 INTERFACE ARP_STATIC_LINK=1)
+target_link_libraries(arp_script_function_hybrid PUBLIC
+    arp_script_hybrid_contract arp_script_direct_native_runtime arp_script_interpreter)
+
+set(ARP_HYBRID_FIXTURE_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated/function_hybrid")
+add_custom_command(OUTPUT "${ARP_HYBRID_FIXTURE_DIR}/hybrid_fixture.cpp"
+    "${ARP_HYBRID_FIXTURE_DIR}/hybrid_fixture.h"
+    "${ARP_HYBRID_FIXTURE_DIR}/caller_fixture.cpp"
+    "${ARP_HYBRID_FIXTURE_DIR}/caller_fixture.h"
+    COMMAND arp_script_hybrid_codegen_tests "${ARP_HYBRID_FIXTURE_DIR}"
+    DEPENDS arp_script_hybrid_codegen_tests
+    VERBATIM)
+add_executable(arp_script_hybrid_session_tests tests/unit/script_hybrid_session_tests.cpp
+    "${ARP_HYBRID_FIXTURE_DIR}/hybrid_fixture.cpp"
+    "${ARP_HYBRID_FIXTURE_DIR}/caller_fixture.cpp")
+target_include_directories(arp_script_hybrid_session_tests PRIVATE "${ARP_HYBRID_FIXTURE_DIR}")
+target_link_libraries(arp_script_hybrid_session_tests PRIVATE
+    arp_script_function_hybrid arp_script_interpreter arp_script_runtime arp_script_ir arp_script_frontend)
+if(COMMAND arp_add_mingw_static_runtime)
+    arp_add_mingw_static_runtime(arp_script_hybrid_session_tests)
+endif()
+add_test(NAME arp_script_hybrid_session_tests COMMAND arp_script_hybrid_session_tests)
+add_test(NAME arp_script_hybrid_native_smoke COMMAND arp_script_hybrid_session_tests)
+
+
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
     add_executable(arp_script_aotc tools/script_aotc/main.cpp)
     target_include_directories(arp_script_aotc PRIVATE src 3rd/fkYAML/include)
@@ -137,6 +200,27 @@ if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
             VERBATIM)
     endif()
 endif()
+
+function(arp_enable_script_hybrid_host target)
+    if(NOT MINGW)
+        message(FATAL_ERROR "Hybrid executable hosts currently require MinGW")
+    endif()
+    set(_archives arp_core_foundation arp_core arp_reflection
+        arp_script_direct_native_runtime arp_script_semantic_runtime_core_aot)
+    set(_files)
+    foreach(_archive IN LISTS _archives)
+        list(APPEND _files "$<TARGET_FILE:${_archive}>")
+    endforeach()
+    set(_exports "${CMAKE_CURRENT_BINARY_DIR}/${target}-hybrid.def")
+    add_custom_command(OUTPUT "${_exports}"
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/scripts/script_hybrid_host_exports.py"
+            --nm "${CMAKE_NM}" --output "${_exports}" ${_files}
+        DEPENDS ${_archives} "${CMAKE_SOURCE_DIR}/scripts/script_hybrid_host_exports.py"
+        VERBATIM)
+    target_sources(${target} PRIVATE "${_exports}")
+    set_target_properties(${target} PROPERTIES ENABLE_EXPORTS ON)
+    target_link_options(${target} PRIVATE "-Wl,--exclude-all-symbols")
+endfunction()
 
 function(arp_add_script_aot_package)
     cmake_parse_arguments(AOT "EXTERNAL_RUNTIME"

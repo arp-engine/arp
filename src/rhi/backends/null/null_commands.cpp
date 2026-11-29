@@ -6,7 +6,9 @@
 #include "rhi/frontend/command/command_draw_validation.h"
 #include "rhi/frontend/command/command_recorded_state.h"
 #include "rhi/frontend/command/command_retention_storage.h"
+#include "rhi/frontend/command/compatible_pipeline_binding.h"
 #include "rhi/frontend/command/recording_lifecycle.h"
+#include "rhi/frontend/command/render_pass_sections.h"
 #include "rhi/frontend/descriptor/descriptor_bound_descriptor_slots.h"
 #include "rhi/frontend/descriptor/descriptor_resource_validation.h"
 #include "rhi/frontend/descriptor/descriptor_set_validation.h"
@@ -60,6 +62,7 @@ namespace {
 enum class ActivePassKind {
     None,
     Render,
+    SectionedRender,
     Compute,
     Transfer,
 };
@@ -105,6 +108,8 @@ struct RecorderState {
     RecordingLifecycle lifecycle;
     ActivePassKind activePass = ActivePassKind::None;
     CommandValidationResult lastValidation = arp::rhi::CommandValidationResult::recorded(0);
+    bool sectionChild = false;
+    Status sectionFailure = Status::success();
 
     CommandValidationResult succeed()
     {
@@ -121,6 +126,8 @@ struct RecorderState {
     CommandValidationResult fail(std::string_view diagnosticId)
     {
         lastValidation = CommandValidationResult::failure(diagnosticId, commandCount);
+        if (sectionChild && sectionFailure)
+            sectionFailure = lastValidation.status();
         return lastValidation;
     }
 
@@ -393,6 +400,9 @@ CommandValidationResult validatePassOpen(const RecorderStatePtr& state,
     const char* invalidScopePrefix = nullptr,
     std::uint32_t additionalCommands = 1u)
 {
+    if (expectedPass == ActivePassKind::Render
+        && state->activePass == ActivePassKind::SectionedRender)
+        return state->fail("RHI-GRAPHICS-SECTION-REQUIRED");
     const char* invalidScope = ended        ? "command pass already ended"
         : state->lifecycle.terminal()       ? "command encoder already finished"
         : state->activePass != expectedPass ? "command pass is not active"
@@ -406,6 +416,8 @@ CommandValidationResult validatePassOpen(const RecorderStatePtr& state,
     }
     if (const auto available = state->lifecycle.availability(additionalCommands); !available) {
         state->lastValidation = CommandValidationResult::failure(available, state->commandCount);
+        if (state->sectionChild && state->sectionFailure)
+            state->sectionFailure = available;
         return state->lastValidation;
     }
     return state->succeed();
@@ -606,7 +618,10 @@ ValidationResult validateIndexedUse(const RecorderStatePtr& state,
     return snapshot->validate();
 }
 
-class NullRenderPassEncoder final : public RenderPassEncoder, public BindlessPassExtension {
+class NullRenderPassEncoder final : public RenderPassEncoder,
+                                    public CompatiblePipelineBinding,
+                                    public BindlessPassExtension,
+                                    public RenderPassSections {
 public:
     CommandValidationResult bindPreparedGraphicsBinding(
         std::shared_ptr<const BindlessPreparedGraphicsBinding> binding,
@@ -653,8 +668,103 @@ public:
 
     void* queryInterface(std::string_view extension) noexcept override
     {
-        return extension == kExtensionBindlessCross ? static_cast<BindlessPassExtension*>(this)
-                                                    : nullptr;
+        if (extension == RenderPassSections::extension && sectionBudget_.count)
+            return static_cast<RenderPassSections*>(this);
+        if (extension == CompatiblePipelineBinding::extension)
+            return static_cast<CompatiblePipelineBinding*>(this);
+        return extension == kExtensionBindlessCross && !sectionBudget_.count
+                && !state_->sectionChild
+            ? static_cast<BindlessPassExtension*>(this)
+            : nullptr;
+    }
+
+    Status prepareSections(const RenderPassSectionBudget& budget, std::uint64_t indexMetadataBytes)
+    {
+        sectionBudget_ = budget;
+        CommandEncoderDesc desc;
+        desc.maxResourceOwners = budget.ownersPerSection;
+        desc.maxVertexBufferSlots = static_cast<std::uint32_t>(state_->vertexBindings.size());
+        desc.maxIndexContentObservations = budget.indexObservationsPerSection;
+        if (budget.indexObservationsPerSection) {
+            const auto required = CommandEncoderDesc::indexContentMetadataBytesRequired(
+                budget.indexObservationsPerSection);
+            if (!state_->indexContents || !required || required > indexMetadataBytes)
+                return Status::failure("RHI-INDEX-CONTENT-RETENTION-BUDGET");
+            desc.maxIndexContentMetadataBytes = required;
+        }
+        for (std::uint32_t i = 0; i != sectionBudget_.count; ++i) {
+            const char* diagnostic = nullptr;
+            auto indices = common::CommandRetentionStorage::prepareIndexContents(desc, diagnostic);
+            if (diagnostic)
+                return Status::failure(diagnostic);
+            auto recorder = core::makeShared<RecorderState>(
+                desc, nullptr, state_->registry, std::move(indices));
+            sections_[i].encoder = core::makeUnique<NullRenderPassEncoder>(
+                std::move(recorder), 1u, passDesc_, nullptr);
+        }
+        return Status::success();
+    }
+
+    Status recordSection(std::uint32_t index, Record callback, void* data) override
+    {
+        if (index >= sectionBudget_.count || !callback || sections_[index].started)
+            return Status::failure("RHI-GRAPHICS-SECTION-RECORD-STATE");
+        auto& section = sections_[index];
+        section.started = true;
+        auto& recorder = *section.encoder->state_;
+        const auto status = state_->lifecycle.initializeGraphicsSection(
+            recorder.lifecycle, recorder.commandCount, sectionBudget_.commandsPerSection);
+        if (!status)
+            return status;
+        recorder.activePass = ActivePassKind::Render;
+        recorder.sectionChild = true;
+        callback(*section.encoder, data);
+        if (!recorder.sectionFailure)
+            return recorder.sectionFailure;
+        recorder.lifecycle.endPass();
+        recorder.activePass = ActivePassKind::None;
+        if (recorder.indexContents && !recorder.indexContents->sealForSubmission())
+            return Status::failure("RHI-GRAPHICS-SECTION-NOT-SEALED");
+        section.sealed = true;
+        return Status::success();
+    }
+
+    Status executeSections() override
+    {
+        if (!sectionBudget_.count || sectionsExecuted_)
+            return Status::failure("RHI-GRAPHICS-SECTIONS-EXECUTE-STATE");
+        const auto availability = validatePassOpen(state_, ended_, ActivePassKind::SectionedRender);
+        if (!availability)
+            return availability.status();
+        std::uint64_t commands = 0u;
+        for (std::uint32_t i = 0; i != sectionBudget_.count; ++i) {
+            if (!sections_[i].sealed)
+                return Status::failure("RHI-GRAPHICS-SECTION-NOT-SEALED");
+            commands += sections_[i].encoder->state_->commandCount;
+        }
+        if (commands >= UINT32_MAX)
+            return Status::failure("RHI-RECORDING-COMMAND-COUNT-OVERFLOW");
+        if (const auto capacity =
+                state_->lifecycle.commandCapacity(static_cast<std::uint32_t>(commands) + 1u);
+            !capacity)
+            return capacity;
+        for (std::uint32_t i = 0; i != sectionBudget_.count; ++i) {
+            const auto& recorder = *sections_[i].encoder->state_;
+            if (!state_->admitOwners(recorder.resourceOwners.size(), [&](std::size_t j) {
+                    return std::optional{std::array{recorder.resourceOwners[j], std::uint64_t{0}}};
+                }))
+                return state_->lastValidation.status();
+            if (recorder.indexContents) {
+                if (const auto* id =
+                        state_->indexContents->retainIndexContentsFrom(*recorder.indexContents)) {
+                    state_->lifecycle.fail();
+                    return state_->fail(id).status();
+                }
+            }
+        }
+        state_->commandCount += static_cast<std::uint32_t>(commands);
+        sectionsExecuted_ = true;
+        return Status::success();
     }
 
     CommandValidationResult bindSnapshot(std::shared_ptr<const BindlessSnapshot> snapshot,
@@ -702,6 +812,18 @@ private:
 public:
     CommandValidationResult setPipeline(const RenderPipeline& pipeline) override
     {
+        return switchPipeline(pipeline, nullptr);
+    }
+
+    CommandValidationResult bindCompatiblePipeline(
+        const RenderPipeline& pipeline, bool& preserved) override
+    {
+        preserved = false;
+        return switchPipeline(pipeline, &preserved);
+    }
+
+    CommandValidationResult switchPipeline(const RenderPipeline& pipeline, bool* preserved)
+    {
         const auto validation = validatePassOpen(state_, ended_, ActivePassKind::Render);
         if (!validation.ok()) {
             return validation;
@@ -709,6 +831,8 @@ public:
         if (scope_ && scope_->owners()->desc().pipeline.get() != &pipeline)
             return state_->fail("RHI-BINDLESS-GRAPHICS-PASS-SCOPE-PIPELINE-MISMATCH");
         auto indexed = bindlessState(pipeline);
+        if (indexed && state_->sectionChild)
+            return state_->fail("RHI-GRAPHICS-SECTION-COMMAND-UNSUPPORTED");
         const auto* vertexLayouts = indexed ? &indexed->renderState.vertexBuffers : nullptr;
         if (!indexed) {
             if (!pipeline.shaderReflection().bindlessContractVersion.empty())
@@ -720,6 +844,9 @@ public:
         for (const auto& layout : *vertexLayouts)
             if (layout.slot >= state_->vertexBindings.size())
                 return state_->fail("RHI-VERTEX-INPUT-SLOT-CAPACITY");
+        const bool sameLayout = preserved && pipelineBound_ && !indexed_ && !indexed && !scope_
+            && state_->lifecycle.validationMode() == CommandValidationMode::Runtime
+            && ordinaryLayout_.get() && ordinaryLayout_.get() == pipeline.layout();
         pipelineBound_ = false;
         activePipeline_ = nullptr;
         scopeBound_ = false;
@@ -746,7 +873,12 @@ public:
         shaderReflection_ = &pipeline.shaderReflection();
         pushBinding_ = pipeline.pushConstantBinding();
         pipeline_usesPatchListTessellation_ = pipeline.usesPatchListTessellation();
-        boundDescriptors_.reset();
+        const bool keepSets = sameLayout && boundDescriptors_.preserveSetsForPipeline();
+        if (!keepSets)
+            boundDescriptors_.reset();
+        if (preserved)
+            *preserved = keepSets;
+        ordinaryLayout_ = {pipelineLayout_, pipelineLayout_->lifetimeTicket()};
         pipelineBound_ = true;
         activePipeline_ = &pipeline;
         vertexLayouts_ = vertexLayouts;
@@ -857,6 +989,8 @@ public:
         std::uint64_t offsetBytes,
         std::uint32_t instanceStrideBytes) override
     {
+        if (state_->sectionChild)
+            return state_->fail("RHI-GRAPHICS-SECTION-COMMAND-UNSUPPORTED");
         const auto validation = validatePassOpen(state_, ended_, ActivePassKind::Render);
         if (!validation.ok()) {
             return validation;
@@ -965,6 +1099,8 @@ public:
 
     CommandValidationResult executeSecondary(const SecondaryCommandBuffer& commandBuffer) override
     {
+        if (state_->sectionChild || sectionBudget_.count)
+            return state_->fail("RHI-GRAPHICS-SECTION-COMMAND-UNSUPPORTED");
         if (const auto status = state_->lifecycle.validateConsumption(commandBuffer); !status)
             return state_->fail(status.diagnosticIdView());
         if (state_->maxResourceOwners)
@@ -1003,6 +1139,8 @@ public:
 
     CommandValidationResult executeRenderBundle(const RenderBundle& bundle) override
     {
+        if (state_->sectionChild || sectionBudget_.count)
+            return state_->fail("RHI-GRAPHICS-SECTION-COMMAND-UNSUPPORTED");
         if (const auto status = state_->lifecycle.validateConsumption(bundle); !status)
             return state_->fail(status.diagnosticIdView());
         if (state_->maxResourceOwners)
@@ -1094,6 +1232,8 @@ public:
         std::uint32_t count,
         std::uint32_t stride) override
     {
+        if (state_->sectionChild || sectionBudget_.count)
+            return state_->fail("RHI-GRAPHICS-SECTION-COMMAND-UNSUPPORTED");
         if (!pipelineBound_)
             return state_->fail("RHI-BINDLESS-RECORD-PIPELINE-REQUIRED");
         if (indexed_) {
@@ -1123,6 +1263,8 @@ public:
         std::uint32_t maxDrawCount,
         std::uint32_t stride) override
     {
+        if (state_->sectionChild || sectionBudget_.count)
+            return state_->fail("RHI-GRAPHICS-SECTION-COMMAND-UNSUPPORTED");
         if (!pipelineBound_)
             return state_->fail("RHI-BINDLESS-RECORD-PIPELINE-REQUIRED");
         if (indexed_)
@@ -1175,12 +1317,16 @@ public:
 
     CommandValidationResult writeTimestamp(const QueryPool&, std::uint32_t) override
     {
+        if (state_->sectionChild)
+            return state_->fail("RHI-GRAPHICS-SECTION-COMMAND-UNSUPPORTED");
         return CommandValidationResult::failure(
             "RHI-NULL-TIMESTAMP-UNSUPPORTED", state_->commandCount);
     }
 
     CommandValidationResult nextSubpass() override
     {
+        if (state_->sectionChild || sectionBudget_.count)
+            return state_->fail("RHI-GRAPHICS-SECTION-COMMAND-UNSUPPORTED");
         const auto validation = validatePassOpen(state_, ended_, ActivePassKind::Render);
         if (!validation.ok()) {
             return validation;
@@ -1218,7 +1364,11 @@ public:
 
     CommandValidationResult end() override
     {
-        const auto validation = validatePassOpen(state_, ended_, ActivePassKind::Render);
+        if (state_->sectionChild || (sectionBudget_.count && !sectionsExecuted_))
+            return state_->fail("RHI-GRAPHICS-SECTIONS-END-STATE");
+        const auto validation = validatePassOpen(state_,
+            ended_,
+            sectionBudget_.count ? ActivePassKind::SectionedRender : ActivePassKind::Render);
         if (!validation.ok()) {
             return validation;
         }
@@ -1298,10 +1448,20 @@ private:
         return nullptr;
     }
 
+    struct Section {
+        core::UniquePtr<NullRenderPassEncoder> encoder;
+        bool started = false;
+        bool sealed = false;
+    };
+
     RecorderStatePtr state_;
+    RenderPassSectionBudget sectionBudget_{};
+    std::array<Section, RenderPassSectionBudget::maxSections> sections_{};
+    bool sectionsExecuted_ = false;
     RenderPassDesc passDesc_;
     std::shared_ptr<const BindlessPipelineState> indexed_;
     std::shared_ptr<const BindlessSnapshot> boundSnapshot_;
+    core::LifetimeObserver<const PipelineLayout> ordinaryLayout_;
     const PipelineLayout* pipelineLayout_ = nullptr;
     const ShaderReflectionDesc* shaderReflection_ = nullptr;
     rhi::semantics::PushConstantBindingFacts pushBinding_;
@@ -2031,7 +2191,7 @@ private:
     bool tessellationFactorBufferBound_ = false;
 };
 
-class NullCommandEncoder final : public CommandEncoder {
+class NullCommandEncoder final : public CommandEncoder, public RenderPassSectionEncoding {
 public:
     CommandValidationResult prepareBindlessGraphicsPass(
         std::shared_ptr<const BindlessPreparedGraphicsBinding> binding,
@@ -2074,7 +2234,8 @@ public:
         ResourceRegistryPtr registry,
         core::UniquePtr<common::CommandRetentionStorage> indices)
         : state_(arp::core::makeShared<RecorderState>(
-              desc, issuer, std::move(registry), std::move(indices)))
+              desc, issuer, std::move(registry), std::move(indices))),
+          sectionIndexMetadataBytes_(desc.maxIndexContentMetadataBytes)
     {
         attachRecordingLifecycle(state_->lifecycle);
     }
@@ -2347,6 +2508,35 @@ public:
     rhi::Result<arp::core::UniquePtr<RenderPassEncoder>> executeBeginRenderPass(
         const RenderPassDesc& desc) override
     {
+        return beginGraphicsPass(desc, nullptr);
+    }
+
+    void* queryInterface(std::string_view extension) noexcept override
+    {
+#if !defined(__MINGW32__) || defined(_GLIBCXX_ATOMIC_WORD_BUILTINS)
+        if (extension == RenderPassSectionEncoding::extension && !state_->pendingGraphics)
+            return static_cast<RenderPassSectionEncoding*>(this);
+#endif
+        return CommandEncoder::queryInterface(extension);
+    }
+
+    rhi::Result<core::UniquePtr<RenderPassEncoder>> beginRenderPassSections(
+        const RenderPassDesc& desc, const RenderPassSectionBudget& budget) override
+    {
+        using Output = rhi::Result<core::UniquePtr<RenderPassEncoder>>;
+        if (const auto status = recordingAvailability(); !status)
+            return Output::failure(status);
+        if (!queryInterface(RenderPassSectionEncoding::extension) || !budget.count
+            || budget.count > RenderPassSectionBudget::maxSections || !budget.ownersPerSection
+            || !budget.commandsPerSection || !desc.subpasses.empty() || desc.layeredRendering)
+            return Output::failure("RHI-GRAPHICS-SECTIONS-PASS-UNSUPPORTED");
+        return beginGraphicsPass(desc, &budget);
+    }
+
+private:
+    rhi::Result<core::UniquePtr<RenderPassEncoder>> beginGraphicsPass(
+        const RenderPassDesc& desc, const RenderPassSectionBudget* budget)
+    {
         const auto renderPassValidation = validateRenderPassDesc(desc);
         if (!renderPassValidation.success) {
             state_->fail(renderPassValidation.diagnostics);
@@ -2380,16 +2570,22 @@ public:
             desc.subpasses.empty() ? 1u : static_cast<std::uint32_t>(desc.subpasses.size());
         auto pass = arp::core::makeUnique<NullRenderPassEncoder>(
             state_, subpassCount, desc, state_->pendingGraphics);
+        if (budget) {
+            if (const auto status = pass->prepareSections(*budget, sectionIndexMetadataBytes_);
+                !status)
+                return rhi::Result<core::UniquePtr<RenderPassEncoder>>::failure(status);
+        }
         if (!state_->admitAttachments(desc))
             return rhi::Result<core::UniquePtr<RenderPassEncoder>>::failure(
                 state_->lastValidation.status());
         state_->pendingGraphics.reset();
-        state_->activePass = ActivePassKind::Render;
+        state_->activePass = budget ? ActivePassKind::SectionedRender : ActivePassKind::Render;
         reservation.commit();
         state_->record();
         return rhi::Result<arp::core::UniquePtr<RenderPassEncoder>>::success(std::move(pass));
     }
 
+public:
     rhi::Result<arp::core::UniquePtr<ComputePassEncoder>> executeBeginComputePass(
         const ComputePassDesc&) override
     {
@@ -2507,6 +2703,7 @@ private:
     }
 
     RecorderStatePtr state_;
+    const std::uint64_t sectionIndexMetadataBytes_;
     core::UniquePtr<core::MutationJournal> recordedStates_ =
         core::makeUnique<core::MutationJournal>();
 };

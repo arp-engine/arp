@@ -454,6 +454,19 @@ bool ScriptValueMemoryAccountant::synchronizeOwner(const void* owner,
             return false;
         }
         const bool firstDescriptor = visitedDescriptors.insert(described.allocationIdentity).second;
+        if (firstDescriptor && described.visitChildren) {
+            struct Children {
+                decltype(pending)& values;
+                VmError* error;
+            } children{pending, error};
+
+            if (!described.visitChildren(
+                    described.children, &children, [](void* context, const Value& child) {
+                        auto& state = *static_cast<Children*>(context);
+                        return pushValue(state.values, &child, state.error);
+                    }))
+                return false;
+        }
         if (!described.externallyLeased && firstDescriptor
             && !addCharge(
                 candidateCharges, described.allocationIdentity, described.retainedBytes, error)) {

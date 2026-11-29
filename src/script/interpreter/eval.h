@@ -67,4 +67,19 @@ ARP_API EvalResult runFunctionByName(const ValidatedInterpreterProgram& program,
     ModuleRegistry* moduleRegistry,
     std::shared_ptr<const ScriptInvocationAudit> audit);
 
+// A physical execution owner is explicit and independent of audit identity.
+// Value/Program payloads and exported canonical snapshots retain their own owners.
+ARP_API EvalResult runFunction(const ValidatedInterpreterProgram& program,
+    int funcIndex,
+    const core::pmr::Vector<Value>& args,
+    ModuleRegistry* moduleRegistry,
+    std::shared_ptr<const ScriptInvocationAudit> audit,
+    core::storage::Storage executionStorage);
+ARP_API EvalResult runFunctionByName(const ValidatedInterpreterProgram& program,
+    core::pmr::String name,
+    const core::pmr::Vector<Value>& args,
+    ModuleRegistry* moduleRegistry,
+    std::shared_ptr<const ScriptInvocationAudit> audit,
+    core::storage::Storage executionStorage);
+
 } // namespace arp::script

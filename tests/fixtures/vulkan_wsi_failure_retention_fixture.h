@@ -23,6 +23,11 @@ class VulkanWsiFailureRetentionFixture final {
     inline static bool failWait_ = false, failIdle_ = false, failPresent_ = false;
     inline static VkResult createSwapchainFailure_ = VK_SUCCESS;
     inline static unsigned acquireCalls_ = 0, presentCalls_ = 0, idleCalls_ = 0;
+    inline static bool observeDeferredAcquire_ = false, hideAcquireFence_ = false;
+    inline static VkSemaphore deferredSemaphore_ = VK_NULL_HANDLE;
+    inline static std::array<VkFence, 2> deferredFences_{};
+    inline static unsigned acquireFenceWaits_ = 0, deferredSubmits_ = 0;
+    inline static unsigned createdFences_ = 0;
     inline static unsigned destroyedSwapchains_ = 0, destroyedSemaphores_ = 0, destroyedFences_ = 0;
     inline static bool watchCreations_ = false;
     inline static std::array<VkSemaphore, 4> watchedSemaphores_{};
@@ -45,8 +50,19 @@ class VulkanWsiFailureRetentionFixture final {
         std::uint32_t* index)
     {
         ++acquireCalls_;
-        return original<PFN_vkAcquireNextImageKHR>("vkAcquireNextImageKHR")(
+        const auto result = original<PFN_vkAcquireNextImageKHR>("vkAcquireNextImageKHR")(
             device, swapchain, timeout, semaphore, fence, index);
+        if (observeDeferredAcquire_ && (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR)) {
+            deferredSemaphore_ = semaphore;
+            if (std::find(deferredFences_.begin(), deferredFences_.end(), fence)
+                == deferredFences_.end()) {
+                const auto free =
+                    std::find(deferredFences_.begin(), deferredFences_.end(), VkFence{});
+                assert(free != deferredFences_.end());
+                *free = fence;
+            }
+        }
+        return result;
     }
 
     static VKAPI_ATTR VkResult VKAPI_CALL wait(VkDevice device,
@@ -57,8 +73,35 @@ class VulkanWsiFailureRetentionFixture final {
     {
         if (failWait_)
             return VK_TIMEOUT;
+        if (observeDeferredAcquire_ && count == 1u
+            && std::find(deferredFences_.begin(), deferredFences_.end(), fences[0])
+                != deferredFences_.end()) {
+            if (timeout)
+                ++acquireFenceWaits_;
+            else if (hideAcquireFence_)
+                return VK_TIMEOUT;
+        }
         return original<PFN_vkWaitForFences>("vkWaitForFences")(
             device, count, fences, all, timeout);
+    }
+
+    static VKAPI_ATTR VkResult VKAPI_CALL submit(
+        VkQueue queue, std::uint32_t count, const VkSubmitInfo* submissions, VkFence fence)
+    {
+        if (observeDeferredAcquire_ && deferredSemaphore_) {
+            for (std::uint32_t n = 0; n < count; ++n) {
+                const auto& submission = submissions[n];
+                for (std::uint32_t slot = 0; slot < submission.waitSemaphoreCount; ++slot) {
+                    if (submission.pWaitSemaphores[slot] != deferredSemaphore_)
+                        continue;
+                    assert(
+                        submission.pWaitDstStageMask[slot] == VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+                    assert(acquireFenceWaits_ == 0u);
+                    ++deferredSubmits_;
+                }
+            }
+        }
+        return original<PFN_vkQueueSubmit>("vkQueueSubmit")(queue, count, submissions, fence);
     }
 
     static VKAPI_ATTR VkResult VKAPI_CALL idle(VkDevice device)
@@ -143,6 +186,8 @@ class VulkanWsiFailureRetentionFixture final {
     {
         const auto result =
             original<PFN_vkCreateFence>("vkCreateFence")(device, info, callbacks, output);
+        if (result == VK_SUCCESS)
+            ++createdFences_;
         if (watchCreations_ && result == VK_SUCCESS) {
             assert(watchedFenceCount_ < watchedFences_.size());
             watchedFences_[watchedFenceCount_++] = *output;
@@ -166,6 +211,8 @@ class VulkanWsiFailureRetentionFixture final {
             return reinterpret_cast<PFN_vkVoidFunction>(idle);
         if (std::strcmp(name, "vkQueuePresentKHR") == 0)
             return reinterpret_cast<PFN_vkVoidFunction>(present);
+        if (std::strcmp(name, "vkQueueSubmit") == 0)
+            return reinterpret_cast<PFN_vkVoidFunction>(submit);
         if (std::strcmp(name, "vkDestroySwapchainKHR") == 0)
             return reinterpret_cast<PFN_vkVoidFunction>(destroySwapchain);
         if (std::strcmp(name, "vkDestroySemaphore") == 0)
@@ -176,7 +223,7 @@ class VulkanWsiFailureRetentionFixture final {
     }
 
 public:
-    static int run(bool maintenance = false)
+    static int run(bool maintenance = false, bool deferredAcquire = false)
     {
         using namespace rhi_vulkan;
         platform::WindowSystem windowSystem;
@@ -208,6 +255,27 @@ public:
         auto runtime = createVulkanRhiRuntime(desc).takeValue();
         assert(runtime && runtime->valid() && runtime->surface());
         assert(runtime->presentFenceEnabled() == maintenance);
+        if (maintenance) {
+            const auto createdBefore = createdFences_;
+            const auto destroyedBefore = destroyedFences_;
+            VkFence previous = VK_NULL_HANDLE;
+            std::uint64_t previousToken = 0;
+            for (unsigned n = 0; n < 32; ++n) {
+                VkFence fence = VK_NULL_HANDLE;
+                std::uint64_t token = 0;
+                assert(runtime->reservePresentFence(fence, token, diagnostic));
+                assert(token > previousToken && (!previous || fence == previous));
+                assert(!runtime->presentFenceCompleted(token));
+                assert(!runtime->presentFenceCompleted(previousToken));
+                assert(original<PFN_vkQueueSubmit>("vkQueueSubmit")(
+                    runtime->graphicsQueue(), 0, nullptr, fence) == VK_SUCCESS);
+                assert(runtime->waitPresentFenceUntil(token,
+                    std::chrono::steady_clock::now() + std::chrono::seconds(2), diagnostic));
+                previous = fence;
+                previousToken = token;
+            }
+            assert(createdFences_ == createdBefore + 1 && destroyedFences_ == destroyedBefore);
+        }
         const std::weak_ptr<VulkanRhiRuntime> observedRuntime = runtime;
         desc.nativeOwner.reset();
         auto device = VulkanHeapOwnerFixture::makeDevice(runtime);
@@ -225,6 +293,47 @@ public:
             result.status().requireSuccess();
             return std::move(result).takeValue();
         };
+
+        if (deferredAcquire) {
+            auto swapchain = makeSwapchain();
+            observeDeferredAcquire_ = true;
+            const auto render = [&](std::uint32_t slots) {
+                render_graph::RenderGraphResourceManagementSmokeRunner runner(
+                    *device, swapchain.get());
+                const auto report =
+                    runner.run({slots, {64, 64, 1}, rhi::TextureFormat::Rgba8Unorm});
+                const bool presented = report.completedFrameCount == slots + 2u
+                    && report.externalFinalStateCorrect && report.budgetWithinBounds
+                    && report.prematureReuseCount == 0u && report.barrierFailureCount == 0u
+                    && report.fallbackCount == 0u;
+                if (!presented)
+                    std::fprintf(
+                        stderr, "deferred acquire smoke: %s\n", report.diagnostics.c_str());
+                // The resource pool can retain all eligible resources in flight
+                // across this short run. WSI correctness does not require a hit.
+                assert(presented);
+            };
+            render(4);
+            assert(deferredSubmits_ == 6u && acquireFenceWaits_ == 0u);
+            device->waitIdle();
+            const auto nativeAcquires = acquireCalls_;
+            hideAcquireFence_ = true;
+            const auto pending = swapchain->acquireNextFrame();
+            hideAcquireFence_ = false;
+            assert(!pending.success && pending.status == rhi::AcquireStatus::NotReady
+                && pending.diagnostics == "RHI-VULKAN-SWAPCHAIN-ACQUIRE-FENCE-PENDING"
+                && acquireCalls_ == nativeAcquires);
+            render(1);
+            device->waitIdle();
+            assert(swapchain->resize({400, 225}).success);
+            acquireFenceWaits_ = 0;
+            render(2);
+            assert(deferredSubmits_ == 13u && acquireFenceWaits_ == 0u);
+            observeDeferredAcquire_ = false;
+            std::puts(
+                "deferred acquire: native queue wait, pending slot retry, resize and replay PASS");
+            return 0;
+        }
 
         // Native creation refusal reaches the public Result intact. No success
         // payload is fabricated; the following acquisition cases prove retry.

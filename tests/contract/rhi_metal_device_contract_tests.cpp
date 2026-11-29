@@ -252,6 +252,26 @@ void assertMetalRhiSwapchainUsesPrivateNativePayloads()
 void assertMetalPresentCallbackPublication()
 {
     using namespace arp;
+    const auto budget = core::makeShared<core::AtomicCapacityBudget>(1u);
+    auto slot = core::makeShared<rhi_metal::MetalRhiNativeFrameSlotCompletionState>();
+    rhi_metal::MetalRhiNativeFrameSlotCompletionState other;
+    const auto beforeReuse = core::defaultCpuAllocator().stats().allocationCount;
+    for (unsigned frame = 0; frame < 256; ++frame) {
+        assert(slot->reserveCommand(budget));
+        assert(!slot->isComplete() && !other.reserveCommand(budget));
+        slot->cancelUnsubmittedCommand();
+        assert(!budget->used() && slot->reserveCommand(budget));
+        slot->complete();
+        assert(slot->isComplete() && !budget->used());
+    }
+    assert(core::defaultCpuAllocator().stats().allocationCount == beforeReuse);
+    assert(slot->reserveCommand(budget));
+    auto callbackOwner = slot;
+    slot.reset();
+    assert(budget->used() == 1u);
+    callbackOwner->complete();
+    assert(!budget->used());
+
     // Shared-state contract only. No host notification certifies native work.
     rhi_metal::MetalRhiNativePresentCompletionState completion;
     const auto allocations = core::defaultCpuAllocator().stats().allocationCount;
@@ -2900,6 +2920,23 @@ int main()
                          .takeValue();
     assert(swapchain);
     assert(swapchain->maxFramesInFlight() == 2u);
+    if (runtimeBoundary.runtimeAvailableOnThisPlatform) {
+        const auto acquiresBefore =
+            inspectMetalRhiNativeSwapchainStats(*device).nativeDrawableAcquireCount;
+        assert(swapchain->setDeferredImageAcquisition(true));
+        const auto unused = swapchain->acquireNextFrame();
+        assert(unused.success && !swapchain->setDeferredImageAcquisition(false));
+        assert(swapchain->discardFrame(unused).success);
+        const auto used = swapchain->acquireNextFrame();
+        assert(used.success);
+        assert(inspectMetalRhiNativeSwapchainStats(*device).nativeDrawableAcquireCount
+            == acquiresBefore);
+        assert(swapchain->acquiredImage(used).success && swapchain->acquiredImage(used).success);
+        assert(inspectMetalRhiNativeSwapchainStats(*device).nativeDrawableAcquireCount
+            == acquiresBefore + 1u);
+        assert(swapchain->discardFrame(used).success);
+        assert(swapchain->setDeferredImageAcquisition(false));
+    }
     auto frame = swapchain->acquireNextFrame();
     assert(frame.success);
     const auto presented = swapchain->present(frame);

@@ -2,6 +2,7 @@
 #include "rhi/backends/webgl/webgl_device.h"
 #include "rhi/backends/webgl/webgl_execution.h"
 #include "rhi/backends/webgl/webgl_pipeline_internal.h"
+#include "rhi/frontend/command/render_pass_sections.h"
 #include "rhi/frontend/pipeline/pipeline_state_copy.h"
 #include "rhi/gpu_device.h"
 #include "webgl_basic_forward_smoke.h"
@@ -19,6 +20,10 @@
 #include <GLES2/gl2.h>
 #include <emscripten.h>
 #include <emscripten/html5.h>
+#if defined(__EMSCRIPTEN_PTHREADS__)
+#include <atomic>
+#include <thread>
+#endif
 #include <utility>
 
 using namespace arp;
@@ -66,9 +71,90 @@ EM_JS(void,
         subscriptionsRetired:Module.webGlOwnedSubscriptions.size===0,
         productionBackendValidated:false,visualAcceptanceClaimed:false,gpuCompletionClaimed:false,
         quality:Module.webGlQuality || null,
+        workerPreparation:Module.webGlWorkerPreparation || [],
+        workerRecording:Module.webGlWorkerRecording === true,
         rafStamps:Module.arpRafStamps || [],repeatedRafTimestamps:Module.arpRepeatedRafStamps || 0,
         preparedDraws:full?2:0,immutableConstants:full,queuePreflight:full,originalDevice:!!success,pipelineCatalog:full,multiPass:full,offscreenSampling:full,canvasLease:full})});
         Module.arpWorkloadFinished?.();
+        // clang-format on
+    });
+
+EM_JS(bool, webGlUploadWorkerEnabled, (), {
+    // clang-format off
+    return new URLSearchParams(location.search).get('workerPreparation') === '1';
+    // clang-format on
+});
+
+EM_JS(bool, webGlParallelRecordingEnabled, (), {
+    // clang-format off
+    const params = new URLSearchParams(location.search);
+    const mode = params.get('render-recording');
+    return mode === 'parallel' || (mode === null && params.get('workerPreparation') === '1');
+    // clang-format on
+});
+
+#if defined(__EMSCRIPTEN_PTHREADS__)
+EM_JS(void, reportWebGlWorkerRecording, (), { Module.webGlWorkerRecording = true; });
+#endif
+
+EM_ASYNC_JS(bool,
+    prepareWebGlUploadFrames,
+    (std::uint8_t* output, unsigned bytesPerFrame, unsigned frameCount),
+    {
+        // clang-format off
+    const source = `onmessage = ({data: {bytesPerFrame, frameCount}}) => {
+        for (let frame = frameCount - 1; frame > 0; --frame) {
+            const pixels = new Uint8Array(bytesPerFrame);
+            const cyan = (frame % 2) !== 0;
+            for (let offset = 0; offset < pixels.length; offset += 4) {
+                pixels[offset] = cyan ? 0 : 255;
+                pixels[offset + 1] = cyan ? 255 : 0;
+                pixels[offset + 2] = 255;
+                pixels[offset + 3] = 255;
+            }
+            postMessage({frame, pixels}, [pixels.buffer]);
+        }
+    };`;
+    let url;
+    let worker;
+    let timeout;
+    try {
+        url = URL.createObjectURL(new Blob([source], {type: 'application/javascript'}));
+        worker = new Worker(url);
+        const received = await new Promise((resolve, reject) => {
+            const order = [];
+            const written = new Set();
+            timeout = setTimeout(() => reject(new Error('worker preparation timeout')), 5000);
+            worker.onerror = event => reject(new Error(event.message));
+            worker.onmessageerror = () => reject(new Error('invalid worker message'));
+            worker.onmessage = ({data: {frame, pixels}}) => {
+                if (!Number.isInteger(frame) || frame < 1 || frame >= frameCount
+                        || written.has(frame) || !(pixels instanceof Uint8Array)
+                        || pixels.byteLength !== bytesPerFrame) {
+                    reject(new Error('invalid worker upload frame'));
+                    return;
+                }
+                HEAPU8.set(pixels, output + (frame - 1) * bytesPerFrame);
+                written.add(frame);
+                order.push(frame);
+                if (written.size === frameCount - 1)
+                    resolve(order);
+            };
+            worker.postMessage({bytesPerFrame, frameCount});
+        });
+        if (!Module.webGlWorkerPreparation)
+            Module.webGlWorkerPreparation = [];
+        Module.webGlWorkerPreparation.push(received);
+        return true;
+    } catch (error) {
+        console.error(error);
+        return false;
+    } finally {
+        clearTimeout(timeout);
+        worker?.terminate();
+        if (url)
+            URL.revokeObjectURL(url);
+    }
         // clang-format on
     });
 
@@ -224,6 +310,7 @@ public:
     core::pmr::String failureStorage{&core::defaultCpuMemoryResource()};
     const char* failure = "";
     int orderedFrames = 0;
+    int orderedWorkerFrames = 0;
     int scene2dRecoveryCases = 0;
     int conformancePixels = 0;
     bool conformanceObserved = false, conformanceAcceptedOnFailure = false,
@@ -275,6 +362,10 @@ bool PipelineSmoke::run()
     REQUIRE(artifact, "PIPELINE-ORIGINAL-LOAD");
     WebGlContextOwnershipRequest context;
     context.contractVersion = context.context.contractVersion = 1;
+#if defined(__EMSCRIPTEN_PTHREADS__)
+    context.contractVersion = 2;
+    context.mainBrowserThreadWithWorkersOptIn = true;
+#endif
     context.canvasSelector = "#canvas";
     context.colorSpace = WebGlCanvasColorSpace::SRgb;
     context.maxCpuMetadataBytes = 256 * 1024;
@@ -636,6 +727,7 @@ bool PipelineSmoke::run()
             &syntheticLossNow,
             &faultOnFinalUnbind);
         orderedFrames = ordered.frames;
+        orderedWorkerFrames = ordered.workerFrames;
         return check(success, ordered.diagnostic.c_str());
     }
     if (retirementOnlyMode()) {
@@ -1065,18 +1157,75 @@ bool PipelineSmoke::multipass(
     auto a = encoder->beginRenderPass(first);
     REQUIRE(a && a.value()->end().ok() && encoder->transition(*source, barrier).ok(),
         "MULTIPASS-OFFSCREEN-TRANSITION");
-    auto b = encoder->beginRenderPass(second);
+    const bool portableSections = webGlParallelRecordingEnabled();
+    auto* sectionEncoding = static_cast<RenderPassSectionEncoding*>(
+        encoder->queryInterface(RenderPassSectionEncoding::extension));
+    REQUIRE(sectionEncoding, "MULTIPASS-PORTABLE-SECTIONS-EXTENSION");
+    REQUIRE(!sectionEncoding->beginRenderPassSections(second, {0, 0, 0, 8}),
+        "MULTIPASS-PORTABLE-SECTIONS-INVALID-BUDGET");
+    auto b = portableSections ? sectionEncoding->beginRenderPassSections(second, {2, 0, 0, 8})
+                              : encoder->beginRenderPass(second);
     REQUIRE(b,
         arp::core::pmr::String(
             b.status().diagnosticIdView(), &arp::core::defaultCpuMemoryResource())
             .c_str());
-    REQUIRE(bind(*b.value()), "MULTIPASS-BIND");
-    const auto sampledDraw = b.value()->draw(3, 1, 0, 0);
-    REQUIRE(sampledDraw.ok(), sampledDraw.status().diagnosticId());
+    if (portableSections) {
+        auto* sections = static_cast<RenderPassSections*>(
+            b.value()->queryInterface(RenderPassSections::extension));
+        REQUIRE(sections && !sections->executeSections() && !b.value()->end().ok(),
+            "MULTIPASS-PORTABLE-SECTIONS-PREMATURE-EXECUTION");
+        auto bindSection = bind;
+        using Bind = decltype(bindSection);
+        const auto draw = [](RenderPassEncoder& pass, void* data) {
+            if (!(*static_cast<Bind*>(data))(pass))
+                throw std::runtime_error("MULTIPASS-PORTABLE-SECTION-BIND");
+            pass.draw(3, 1, 0, 0).status().requireSuccess();
+        };
+        const auto tail = [](RenderPassEncoder& pass, void*) {
+            pass.setScissor({0, 0, 1, 1}).status().requireSuccess();
+        };
+#if defined(__EMSCRIPTEN_PTHREADS__)
+        std::atomic<bool> workerDone{false};
+        bool recordedOnWorker = false;
+        const auto owner = std::this_thread::get_id();
+        std::thread worker([&] {
+            try {
+                recordedOnWorker = std::this_thread::get_id() != owner
+                    && sections->recordSection(0, draw, &bindSection).ok();
+            } catch (...) {
+                recordedOnWorker = false;
+            }
+            workerDone.store(true, std::memory_order_release);
+        });
+        bool tailRecorded = false;
+        try {
+            tailRecorded = sections->recordSection(1, tail, nullptr).ok();
+        } catch (...) {
+            tailRecorded = false;
+        }
+        while (!workerDone.load(std::memory_order_acquire))
+            emscripten_sleep(0);
+        worker.join();
+        REQUIRE(tailRecorded && recordedOnWorker, "MULTIPASS-PORTABLE-SECTIONS-WORKER");
+        reportWebGlWorkerRecording();
+#else
+        REQUIRE(sections->recordSection(1, tail, nullptr)
+                && sections->recordSection(0, draw, &bindSection),
+            "MULTIPASS-PORTABLE-SECTIONS-RECORD");
+#endif
+        REQUIRE(!sections->recordSection(1, tail, nullptr) && sections->executeSections()
+                && !sections->executeSections(),
+            "MULTIPASS-PORTABLE-SECTIONS-ORDER");
+    } else {
+        REQUIRE(bind(*b.value()), "MULTIPASS-BIND");
+        const auto sampledDraw = b.value()->draw(3, 1, 0, 0);
+        REQUIRE(sampledDraw.ok(), sampledDraw.status().diagnosticId());
+    }
     REQUIRE(
         b.value()->end().ok() && encoder->transition(*vertex, bufferBarrier).ok(), "MULTIPASS-END");
     auto commands = encoder->finish();
-    REQUIRE(commands && core::defaultCpuAllocator().stats().allocationCount == before,
+    REQUIRE(commands
+            && (portableSections || core::defaultCpuAllocator().stats().allocationCount == before),
         "MULTIPASS-NO-HOT-ALLOCATION");
     REQUIRE(!a.value()->setScissor({0, 0, 32, 32}).ok(), "MULTIPASS-OLD-PASS-HANDLE-REJECTED");
     ++original->payload->revision; // Test-only later-input staleness.
@@ -1104,6 +1253,15 @@ bool PipelineSmoke::multipass(
     std::move(b).takeValue().reset();
     encoder.reset();
     REQUIRE(!quota->liveBytes(), "MULTIPASS-COMMAND-RETIREMENT");
+    // Publish bounded CPU-only inputs before any canvas lease is acquired.
+    constexpr std::uint32_t frameCount = 8;
+    constexpr std::uint32_t uploadRowBytes = 33 * 4;
+    constexpr std::uint32_t uploadBytes = 32 * uploadRowBytes;
+    std::array<std::uint8_t, (frameCount - 1) * uploadBytes> preparedUploads;
+    const bool workerPreparation = webGlUploadWorkerEnabled();
+    REQUIRE(!workerPreparation
+            || prepareWebGlUploadFrames(preparedUploads.data(), uploadBytes, frameCount),
+        "CANVAS-WORKER-PREPARATION-FAILED");
     // Default drawing buffer is a real leased image, never a sampled texture.
     SwapchainDesc canvasDesc;
     canvasDesc.surfaceName = "#canvas";
@@ -1137,7 +1295,6 @@ bool PipelineSmoke::multipass(
     auto canvas = gpu.createSwapchain(canvasDesc).takeValue();
     REQUIRE(canvas && !gpu.createSwapchain(canvasDesc), "CANVAS-EXCLUSIVE-ORIGINAL-OWNER");
     // Fixture workload declares eight sequential leases; production has no frame default.
-    constexpr std::uint32_t frameCount = 8;
     REQUIRE(!device.enableCanvasReuse(*canvas, {1, true, frameCount})
             && device.enableCanvasReuse(*canvas, {1, true, frameCount}),
         "CANVAS-REUSE-EXPLICIT-ONCE");
@@ -1235,12 +1392,10 @@ bool PipelineSmoke::multipass(
     double lastBrowserFrame = nextBrowserFrame();
     ++browserFrames;
     // Reuse the larger readback oracle buffer; do not add a second Wasm stack image.
-    core::ArrayView<std::uint8_t> updatePixels{canvasPixels.data(), 32 * 33 * 4};
     WebGlColdTextureUpload update;
     update.contractVersion = 1;
     update.extent = {32, 32, 1};
-    update.bytesPerRow = 33 * 4;
-    update.bytes = updatePixels;
+    update.bytesPerRow = uploadRowBytes;
     for (std::uint32_t frame = 1; frame < frameCount; ++frame) {
         REQUIRE(device.recycleCanvas(*canvas, acquired, source) && source && image.texture,
             "CANVAS-REUSE-FOREIGN-IMAGE-NOT-CONSUMED");
@@ -1260,8 +1415,13 @@ bool PipelineSmoke::multipass(
         const std::array<std::uint8_t, 4> expected = frame % 2
             ? std::array<std::uint8_t, 4>{0, 255, 255, 255}
             : std::array<std::uint8_t, 4>{255, 0, 255, 255};
-        for (std::size_t i = 0; i < updatePixels.size(); ++i)
-            canvasPixels[i] = expected[i % 4];
+        if (workerPreparation) {
+            update.bytes = {preparedUploads.data() + (frame - 1) * uploadBytes, uploadBytes};
+        } else {
+            for (std::size_t i = 0; i < uploadBytes; ++i)
+                canvasPixels[i] = expected[i % 4];
+            update.bytes = {canvasPixels.data(), uploadBytes};
+        }
         webgl::test::poisonNativeState();
         webgl::test::ExecutionAudit updateAudit(device, "ordered-updates");
         const auto beforeUpdates = core::defaultCpuAllocator().stats().allocationCount;
@@ -1343,8 +1503,9 @@ bool PipelineSmoke::multipass(
     canvas.reset();
     image.texture.reset();
     canvasPipeline.reset();
-    for (std::size_t i = 0; i < updatePixels.size(); ++i)
+    for (std::size_t i = 0; i < uploadBytes; ++i)
         canvasPixels[i] = std::array<std::uint8_t, 4>{255, 0, 255, 255}[i % 4];
+    update.bytes = {canvasPixels.data(), uploadBytes};
     REQUIRE(device.uploadTexture(*source, update).ok(), "CANVAS-REUSE-RESTORE-DECLARED-BASELINE");
     REQUIRE(!quota->liveBytes(), "CANVAS-EXACT-COMMAND-RETIREMENT");
     // A separately retained sampled command must reject an attachment writer.
@@ -1797,7 +1958,8 @@ int main()
         return success ? 0 : 1;
     }
     if (webgl::test::orderedGraphicsMode()) {
-        webgl::test::reportOrderedGraphics(success, test.failure, test.orderedFrames);
+        webgl::test::reportOrderedGraphics(
+            success, test.failure, test.orderedFrames, test.orderedWorkerFrames);
         return success ? 0 : 1;
     }
     reportPipeline(success,

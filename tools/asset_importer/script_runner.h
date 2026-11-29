@@ -26,6 +26,11 @@ struct ScriptAotToolchain {
 
 class ScriptToolRunner final {
 public:
+    void setExecutionStorage(core::storage::Storage storage)
+    {
+        executionStorage_ = std::move(storage);
+    }
+
     void setInvocationObserver(std::shared_ptr<script::ScriptInvocationObserver> observer)
     {
         invocationObserver_ = std::move(observer);
@@ -49,6 +54,11 @@ public:
     ScriptRunResult runPreparedFunction(const ToolScriptSources&,
         const char* functionName,
         const core::pmr::Vector<script::Value>& args = {});
+    ScriptRunResult compilePreparedBytecode(
+        const ToolScriptSources&, core::pmr::Vector<std::uint8_t>& output);
+    ScriptRunResult runBytecodeFunction(core::ArrayView<const std::uint8_t> bytes,
+        const char* functionName,
+        const core::pmr::Vector<script::Value>& args = {});
 #endif
 
     ScriptRunResult runPackageFunction(const std::filesystem::path& packageManifest,
@@ -64,7 +74,12 @@ private:
     std::filesystem::path sourceModuleRoot_;
     ScriptAotToolchain aotToolchain_;
     std::shared_ptr<script::ScriptInvocationObserver> invocationObserver_;
+    core::storage::Storage executionStorage_;
 #if !defined(ARP_SCRIPT_AOT_ONLY_TOOL)
+    ScriptRunResult runPreparedFunctionImpl(const ToolScriptSources&,
+        const char*,
+        const core::pmr::Vector<script::Value>&,
+        core::pmr::Vector<std::uint8_t>*);
     core::UniquePtr<script::CppPluginImporter> pluginImporter_;
 #endif
 };

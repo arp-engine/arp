@@ -20,7 +20,11 @@
 #include <utility>
 
 #if defined(_WIN32) || defined(__CYGWIN__)
+// psapi requires Windows declarations before its header.
+// clang-format off
 #include <windows.h>
+#include <psapi.h>
+// clang-format on
 #endif
 
 namespace arp::script {
@@ -401,7 +405,12 @@ core::pmr::String dynamicArtifactIdentity(std::string_view packageIdentity,
     core::ImmutableBuildInputContract contract;
     core::pmr::String diagnostics{&core::defaultCpuMemoryResource()};
     if (!contract.add("contract", "dynamic-package-abi-v5", diagnostics)
-        || !contract.add("package-identity", packageIdentity, diagnostics)) {
+        || !contract.add("package-identity", packageIdentity, diagnostics)
+        || !contract.add(
+            "input-mode", desc.generatedInput ? "generated/1" : "source/1", diagnostics)
+        || !contract.add("host-mode",
+            desc.currentExecutableHost ? "current-executable/1" : "library/1",
+            diagnostics)) {
         return {};
     }
     // packageIdentity intentionally captures semantic source/contracts but
@@ -612,21 +621,48 @@ WindowsDynamicScriptAotPackageResult WindowsDynamicScriptAotPackageLoader::load(
         return result;
     }
     const auto snapshotManifest = snapshot.path(manifestLogicalName);
-    const auto snapshotGenerationLog = stagingDirectory / "aotc-snapshot.log";
-    core::ProcessRunRequest snapshotPackageRequest;
-    snapshotPackageRequest.executable = snapshot.path("tools/aot-compiler");
-    snapshotPackageRequest.outputFile = snapshotGenerationLog;
-    addArgument(snapshotPackageRequest, "package");
-    addArgument(snapshotPackageRequest, snapshotManifest.string());
-    addArgument(snapshotPackageRequest, "--output");
-    addArgument(snapshotPackageRequest, generatedDirectory.string());
-    const auto snapshotPackageProcess = core::ProcessRunner().run(snapshotPackageRequest);
-    if (!snapshotPackageProcess.ok()) {
-        result.status = processFailure("snapshot AOT package generation failed",
-            snapshotGenerationLog,
-            snapshotPackageProcess,
-            desc.hostTextBudget);
-        return result;
+    if (desc.generatedInput) {
+        // The full producer directory was captured before compiling. Copy only
+        // its top-level code files; metadata and every include remain committed
+        // by the immutable snapshot and final input revalidation.
+        for (const auto& entry :
+            std::filesystem::directory_iterator(snapshotManifest.parent_path())) {
+            if (!entry.is_regular_file())
+                continue;
+            const auto name = entry.path().filename();
+            if (name == snapshotManifest.filename() || name.extension() == ".h"
+                || (name.extension() == ".cpp" && name.stem().extension() == ".gen")) {
+                std::filesystem::copy_file(entry.path(),
+                    generatedDirectory / name,
+                    std::filesystem::copy_options::overwrite_existing,
+                    directoryError);
+                if (directoryError) {
+                    result.status = failure("ARP-AOT-GENERATED-INPUT-CAPTURE");
+                    return result;
+                }
+            }
+        }
+        if (snapshotManifest.filename() != "package.aot-v5.yaml") {
+            result.status = failure("ARP-AOT-GENERATED-INPUT-METADATA-NAME");
+            return result;
+        }
+    } else {
+        const auto snapshotGenerationLog = stagingDirectory / "aotc-snapshot.log";
+        core::ProcessRunRequest snapshotPackageRequest;
+        snapshotPackageRequest.executable = snapshot.path("tools/aot-compiler");
+        snapshotPackageRequest.outputFile = snapshotGenerationLog;
+        addArgument(snapshotPackageRequest, "package");
+        addArgument(snapshotPackageRequest, snapshotManifest.string());
+        addArgument(snapshotPackageRequest, "--output");
+        addArgument(snapshotPackageRequest, generatedDirectory.string());
+        const auto snapshotPackageProcess = core::ProcessRunner().run(snapshotPackageRequest);
+        if (!snapshotPackageProcess.ok()) {
+            result.status = processFailure("snapshot AOT package generation failed",
+                snapshotGenerationLog,
+                snapshotPackageProcess,
+                desc.hostTextBudget);
+            return result;
+        }
     }
     const char* identityDiagnostic = nullptr;
     const auto snapshotPackageIdentity = generatedPackageIdentity(
@@ -646,6 +682,7 @@ WindowsDynamicScriptAotPackageResult WindowsDynamicScriptAotPackageLoader::load(
     // second engine registry and allocator state. Its content is still part
     // of dynamicArtifactIdentity and verified before/after LoadLibrary.
     snapshotDesc.hostLibrary = desc.hostLibrary;
+    snapshotDesc.currentExecutableHost = desc.currentExecutableHost;
     const auto snapshotHostLinkInput = snapshot.path("host/link-input");
     const auto snapshotArtifactDigest =
         dynamicArtifactIdentity(snapshotPackageIdentity, snapshotDesc, snapshotHostLinkInput);
@@ -794,7 +831,14 @@ WindowsDynamicScriptAotPackageResult WindowsDynamicScriptAotPackageLoader::load(
 
     auto owner = core::makeShared<DynamicPackageLifetime>();
     owner->artifact = result.artifactPath;
-    owner->host = LoadLibraryA(desc.hostLibrary.string().c_str());
+    if (desc.currentExecutableHost) {
+        if (!GetModuleHandleExA(0, desc.hostLibrary.string().c_str(), &owner->host)
+            || owner->host != GetModuleHandleA(nullptr)) {
+            result.status = failure("dynamic AOT host is not the current executable");
+            return result;
+        }
+    } else
+        owner->host = LoadLibraryA(desc.hostLibrary.string().c_str());
     owner->package = LoadLibraryA(result.artifactPath.string().c_str());
     if (owner->host == nullptr || owner->package == nullptr) {
         result.status = failure("dynamic AOT package DLL load failed");
@@ -828,7 +872,13 @@ WindowsDynamicScriptAotPackageResult WindowsDynamicScriptAotPackageLoader::load(
         result.status = failure("dynamic AOT package registration identity mismatch");
         return result;
     }
-    result.status = registry.registerPackage(*package, owner);
+    MODULEINFO image{};
+    if (!GetModuleInformation(GetCurrentProcess(), owner->package, &image, sizeof(image))
+        || image.lpBaseOfDll != owner->package || image.SizeOfImage == 0) {
+        result.status = failure("ARP-HYBRID-NATIVE-MAPPED-MEMORY-UNAVAILABLE");
+        return result;
+    }
+    result.status = registry.registerPackage(*package, owner, image.SizeOfImage);
     return result;
 #endif
 }

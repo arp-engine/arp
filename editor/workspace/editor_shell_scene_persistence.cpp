@@ -428,8 +428,12 @@ EditorCommandOutcome EditorShell::completeScenePersistence(std::uint64_t taskId)
             const auto input = EditorSceneScriptPolicy::inputs(projectRoot(), *projectManifest_);
             if (!EditorSceneScriptCodec::prepare(
                     byteText(file.bytes), sceneDocument_, input, candidate, diagnostic)
-                || !EditorSceneScriptCodec::observeContentHash(*candidate, input, hash, diagnostic))
+                || !EditorSceneScriptCodec::observeContentHash(
+                    *candidate, input, hash, diagnostic)) {
+                if (diagnostic == EditorScriptHybridBaselines::pendingDiagnostic)
+                    return {true, false, EditorDiagnosticCode::None};
                 return fail(diagnostic);
+            }
         } else {
             candidate = core::makeUnique<EditorSceneDocument>(false);
             candidate->copySceneServicesFrom(sceneDocument_);

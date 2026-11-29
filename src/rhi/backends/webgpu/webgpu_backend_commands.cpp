@@ -5,6 +5,9 @@
 #include "rhi/backends/webgpu/webgpu_staging_upload_pool.h"
 #include "rhi/frontend/command/command_attachment_validation.h"
 #include "rhi/frontend/command/command_encoder_base.h"
+#include "rhi/frontend/command/compatible_pipeline_binding.h"
+#include "rhi/frontend/command/portable_render_pass_commands.h"
+#include "rhi/frontend/command/render_pass_boundary_timing.h"
 #include "rhi/frontend/descriptor/descriptor_bound_descriptor_slots.h"
 #include "rhi/frontend/descriptor/descriptor_resource_validation.h"
 #include "rhi/frontend/descriptor/descriptor_set_validation.h"
@@ -144,7 +147,8 @@ private:
     core::pmr::Vector<std::uint8_t> pushData_{&core::defaultCpuMemoryResource()};
 };
 
-class WebGpuRhiRenderPassEncoder final : public rhi::RenderPassEncoder {
+class WebGpuRhiRenderPassEncoder final : public rhi::RenderPassEncoder,
+                                         public rhi::CompatiblePipelineBinding {
 public:
     WebGpuRhiRenderPassEncoder(std::uint32_t& commandCount,
         rhi::RecordingLifecycle& active,
@@ -160,9 +164,34 @@ public:
           capabilityContract_(capabilityContract), maxVertexBufferSlots_(maxVertexBufferSlots)
     {}
 
-    void* queryInterface(std::string_view) noexcept override { return nullptr; }
+    void* queryInterface(std::string_view extension) noexcept override
+    {
+        if (sections_ && extension == rhi::RenderPassSections::extension)
+            return static_cast<rhi::RenderPassSections*>(sections_.get());
+        return extension == rhi::CompatiblePipelineBinding::extension
+            ? static_cast<rhi::CompatiblePipelineBinding*>(this)
+            : nullptr;
+    }
+
+    void setSections(const rhi::RenderPassSectionBudget& budget)
+    {
+        sections_ = core::makeUnique<rhi::PortableRenderPassSections>(*this, budget);
+    }
 
     rhi::CommandValidationResult setPipeline(const rhi::RenderPipeline& pipeline) override
+    {
+        return switchPipeline(pipeline, nullptr);
+    }
+
+    rhi::CommandValidationResult bindCompatiblePipeline(
+        const rhi::RenderPipeline& pipeline, bool& preserved) override
+    {
+        preserved = false;
+        return switchPipeline(pipeline, &preserved);
+    }
+
+    rhi::CommandValidationResult switchPipeline(
+        const rhi::RenderPipeline& pipeline, bool* preserved)
     {
         if (const auto status = active_.validate(); !status)
             return rhi::CommandValidationResult::failure(status, commandCount_);
@@ -180,14 +209,24 @@ public:
         auto nativePipeline = webGpuNativePayloadFor(pipeline);
         if (!nativePipeline)
             return commandFail("RHI-WEBGPU-RENDER-PIPELINE-NATIVE-PAYLOAD", commandCount_);
-        if (!nativePayload_->recordGraphicsPipelineBind(nativePipeline, diagnostics)) {
+        const auto* layout = pipeline.layout();
+        const bool sameLayout = preserved && layout && ordinaryLayout_.get() == layout
+            && active_.validationMode() == rhi::CommandValidationMode::Runtime;
+        if (!nativePayload_->recordGraphicsPipelineBind(
+                nativePipeline, diagnostics, sameLayout ? preserved : nullptr)) {
             return commandFail(diagnostics, commandCount_);
         }
-        pipelineLayout_ = pipeline.layout();
+        pipelineLayout_ = layout;
+        ordinaryLayout_ = preserved && layout
+            ? core::LifetimeObserver<const rhi::PipelineLayout>{layout, layout->lifetimeTicket()}
+            : core::LifetimeObserver<const rhi::PipelineLayout>{};
         shaderReflection_ = &pipeline.shaderReflection();
         pushBinding_ = pipeline.pushConstantBinding();
         pipelineTopology_ = pipeline.primitiveTopology();
-        boundDescriptors_.reset();
+        if (preserved && *preserved)
+            *preserved = boundDescriptors_.preserveSetsForPipeline();
+        if (!preserved || !*preserved)
+            boundDescriptors_.resetBindings();
         pipelineBound_ = true;
         return commandOk(++commandCount_);
     }
@@ -707,6 +746,8 @@ public:
     {
         if (const auto status = active_.validate(); !status)
             return rhi::CommandValidationResult::failure(status, commandCount_);
+        if (sections_ && !sections_->completed())
+            return commandFail("RHI-PORTABLE-SECTIONS-NOT-EXECUTED", commandCount_);
         auto endAttempt = active_.beginEnd();
         if (!nativePayload_) {
             return commandFail(
@@ -724,7 +765,9 @@ public:
     }
 
 private:
+    core::UniquePtr<rhi::PortableRenderPassSections> sections_;
     rhi::BoundDescriptorSlots boundDescriptors_;
+    core::LifetimeObserver<const rhi::PipelineLayout> ordinaryLayout_;
     std::uint32_t& commandCount_;
     rhi::RecordingPassScope active_;
     std::uint64_t recordingIdentity_ = 0u;
@@ -781,7 +824,7 @@ public:
         pipelineLayout_ = pipeline.layout();
         shaderReflection_ = &pipeline.shaderReflection();
         pushBinding_ = pipeline.pushConstantBinding();
-        boundDescriptors_.reset();
+        boundDescriptors_.resetBindings();
         return commandOk(++commandCount_);
     }
 
@@ -1474,7 +1517,9 @@ private:
 };
 
 class WebGpuRhiCommandEncoder final : public rhi::CommandEncoderBase,
-                                      public WebGpuTextureReadbackRecorder {
+                                      public WebGpuTextureReadbackRecorder,
+                                      public rhi::RenderPassBoundaryTimingEncoding,
+                                      public rhi::RenderPassSectionEncoding {
 public:
     WebGpuRhiCommandEncoder(std::shared_ptr<WebGpuRhiResourceRegistry> registry,
         std::shared_ptr<WebGpuNativeCommandPayload> nativePayload,
@@ -1490,7 +1535,45 @@ public:
 
     std::shared_ptr<WebGpuNativeCommandPayload> nativePayload() const { return nativePayload_; }
 
-    void* queryInterface(std::string_view) noexcept override { return nullptr; }
+    void* queryInterface(std::string_view id) noexcept override
+    {
+        if (id == rhi::RenderPassSectionEncoding::extension && nativePayload_)
+            return static_cast<rhi::RenderPassSectionEncoding*>(this);
+        return id == rhi::RenderPassBoundaryTimingEncoding::extension && nativePayload_
+                && nativePayload_->passBoundaryTimingSupported()
+            ? static_cast<rhi::RenderPassBoundaryTimingEncoding*>(this)
+            : nullptr;
+    }
+
+    rhi::Result<core::UniquePtr<rhi::RenderPassEncoder>> beginTimedRenderPass(
+        const rhi::RenderPassDesc& desc, std::uint64_t scopeId) override
+    {
+        if (!scopeId || !nativePayload_ || !nativePayload_->passBoundaryTimingSupported())
+            return rhi::Result<core::UniquePtr<rhi::RenderPassEncoder>>::failure(
+                "RHI-WEBGPU-PASS-TIMING-SCOPE-OR-ENCODER");
+
+        struct ResetScope {
+            std::uint64_t& value;
+
+            ~ResetScope() { value = 0u; }
+        } reset{timingScopeId_};
+
+        timingScopeId_ = scopeId;
+        return beginRenderPass(desc);
+    }
+
+    rhi::Result<core::UniquePtr<rhi::RenderPassEncoder>> beginRenderPassSections(
+        const rhi::RenderPassDesc& desc, const rhi::RenderPassSectionBudget& budget) override
+    {
+        using Output = rhi::Result<core::UniquePtr<rhi::RenderPassEncoder>>;
+        if (!nativePayload_ || desc.subpasses.size() > 1
+            || !rhi::PortableRenderPassSections::validBudget(budget))
+            return Output::failure("RHI-WEBGPU-PORTABLE-SECTIONS-PASS-OR-BUDGET");
+        auto pass = beginRenderPass(desc);
+        if (pass)
+            static_cast<WebGpuRhiRenderPassEncoder&>(*pass.value()).setSections(budget);
+        return pass;
+    }
 
     rhi::ResourceBarrierResult transition(
         rhi::GpuBuffer& buffer, const rhi::ResourceBarrierDesc& desc) override
@@ -1890,7 +1973,8 @@ public:
                 colorTargets,
                 resolveTargets,
                 desc.hasDepthStencilAttachment ? depthTarget->texture.get() : nullptr,
-                diagnostics)) {
+                diagnostics,
+                timingScopeId_)) {
             markCommandFail(diagnostics);
             return rhi::Result<arp::core::UniquePtr<rhi::RenderPassEncoder>>::failure(
                 lastValidation_.status());
@@ -2053,6 +2137,7 @@ private:
     const rhi::semantics::NativeBackendCapabilityContract* capabilityContract_ = nullptr;
     std::shared_ptr<WebGpuRhiStagingUploadPool> stagingUploadPool_;
     std::optional<std::uint32_t> maxVertexBufferSlots_;
+    std::uint64_t timingScopeId_ = 0u;
     bool indirectFirstInstanceEnabled_ = false;
 };
 
@@ -2250,6 +2335,9 @@ public:
         if (recording_.terminal()) {
             return commandFail("RHI-WEBGPU-RENDER-BUNDLE-ENCODER-ALREADY-FINISHED", commandCount_);
         }
+        if (pushState_.hasUnconsumedUpdate())
+            return commandFail(
+                rhi::semantics::PushConstantDiagCode::kDuplicateUnconsumed, commandCount_);
         if (pipeline.bindlessAuthorization()
             || !pipeline.shaderReflection().bindlessContractVersion.empty())
             return commandFail("RHI-WEBGPU-BINDLESS-UNSUPPORTED", commandCount_);
@@ -2267,7 +2355,8 @@ public:
                     : diagnostics,
                 commandCount_);
         }
-        boundDescriptors_.reset();
+        boundDescriptors_.resetBindings();
+        pushBinding_ = pipeline.pushConstantBinding();
         return commandOk(++commandCount_);
     }
 
@@ -2380,6 +2469,32 @@ public:
         return commandOk(++commandCount_);
     }
 
+    rhi::CommandValidationResult pushConstants(rhi::ShaderStage stages,
+        std::uint32_t offsetBytes,
+        std::uint32_t sizeBytes,
+        const void* data) override
+    {
+        if (const auto status = commandAvailability(); !status)
+            return rhi::CommandValidationResult::failure(status, commandCount_);
+        if (const auto* diagnostic =
+                rhi::semantics::pushConstantCommandDiagnostic(stages, offsetBytes, sizeBytes, data))
+            return commandFail(diagnostic, commandCount_);
+        if (const auto* diagnostic =
+                pushBinding_.diagnostic(rhi::ShaderStage::Vertex | rhi::ShaderStage::Fragment,
+                    stages,
+                    offsetBytes,
+                    sizeBytes))
+            return commandFail(diagnostic, commandCount_);
+        if (pushState_.hasUnconsumedUpdate())
+            return commandFail(
+                rhi::semantics::PushConstantDiagCode::kDuplicateUnconsumed, commandCount_);
+        std::pmr::string diagnostics;
+        if (!recordWebGpuNativeRenderBundlePushConstants(payload_, sizeBytes, data, diagnostics))
+            return commandFail(diagnostics, commandCount_);
+        pushState_.onPush();
+        return commandOk(++commandCount_);
+    }
+
     rhi::CommandValidationResult drawIndexed(std::uint32_t indexCount,
         std::uint32_t instanceCount,
         std::uint32_t firstIndex,
@@ -2407,6 +2522,7 @@ public:
                 diagnostics.empty() ? "RHI-WEBGPU-RENDER-BUNDLE-INDEXED-DRAW-FAILED" : diagnostics,
                 commandCount_);
         }
+        pushState_.onConsume();
         return commandOk(++commandCount_);
     }
 
@@ -2430,6 +2546,7 @@ public:
                 diagnostics.empty() ? "RHI-WEBGPU-RENDER-BUNDLE-DRAW-FAILED" : diagnostics,
                 commandCount_);
         }
+        pushState_.onConsume();
         return commandOk(++commandCount_);
     }
 
@@ -2465,6 +2582,8 @@ private:
     }
 
     rhi::BoundDescriptorSlots boundDescriptors_;
+    rhi::semantics::PushConstantBindingFacts pushBinding_;
+    rhi::semantics::PushConstantConsumptionState pushState_;
     rhi::RenderBundleDesc desc_;
     std::shared_ptr<WebGpuNativeRenderBundlePayload> payload_;
     std::shared_ptr<WebGpuRhiResourceRegistry> registry_;
@@ -2632,7 +2751,8 @@ rhi::Result<arp::core::UniquePtr<rhi::RenderBundleEncoder>> createWebGpuRhiRende
     const rhi::RenderBundleDesc& desc,
     WebGpuRhiNativePayloadPolicy nativePayloadPolicy,
     const rhi::semantics::NativeBackendCapabilityContract& capabilityContract,
-    std::shared_ptr<WebGpuRhiResourceRegistry> registry)
+    std::shared_ptr<WebGpuRhiResourceRegistry> registry,
+    const WebGpuNativeDeviceLimits& deviceLimits)
 {
     using Output = rhi::Result<arp::core::UniquePtr<rhi::RenderBundleEncoder>>;
     if (desc.primitiveTopology == rhi::PrimitiveTopology::PatchList
@@ -2654,7 +2774,7 @@ rhi::Result<arp::core::UniquePtr<rhi::RenderBundleEncoder>> createWebGpuRhiRende
     if (!registry)
         return Output::failure("RHI-WEBGPU-RENDER-BUNDLE-DEVICE-MISMATCH");
     core::pmr::String diagnostics;
-    auto payload = createWebGpuNativeRenderBundlePayload(desc, diagnostics);
+    auto payload = createWebGpuNativeRenderBundlePayload(desc, diagnostics, &deviceLimits);
     if (!payload)
         return Output::failure(diagnostics);
     return Output::success(arp::core::makeUnique<WebGpuRhiRenderBundleEncoder>(

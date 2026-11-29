@@ -20,6 +20,7 @@ struct ResidentMeshBudget {
     bool readbackSource = false;
     std::optional<rhi::PrototypeCommandBatchBudget> prototypeBatch;
     std::optional<rhi::OwnedTransferCommandBatchBudget> ownedTransferBatch;
+    bool combineUploads = false;
 };
 
 // Synchronous capture only. The resource retains bytes in its sealed upload,
@@ -28,6 +29,14 @@ struct ResidentMeshVertexStream {
     std::uint32_t contractVersion = 0u;
     core::ArrayView<std::uint8_t> bytes;
     std::uint32_t strideBytes = 0u, positionOffsetBytes = 0u;
+};
+
+struct ResidentMeshUploadReceipts {
+    core::SharedPtr<const rhi::GpuCompletion> vertices, indices;
+};
+
+struct ResidentMeshUploadCpuTimings {
+    rhi::BufferUploadCpuTimings vertices, indices;
 };
 
 // Immutable render-side version. Only the cold factory may create a version;
@@ -66,7 +75,7 @@ public:
     // Exact backend-issued credentials, for bounded cold upload scheduling.
     const core::SharedPtr<const rhi::GpuCompletion>& vertexUploadCompletion() const noexcept
     {
-        return vertices_->completion();
+        return vertices_ ? vertices_->completion() : indices_->completion();
     }
 
     const core::SharedPtr<const rhi::GpuCompletion>& indexUploadCompletion() const noexcept
@@ -77,7 +86,9 @@ public:
     rhi::GpuCompletionState completionState() const noexcept
     {
         bool pending = false;
-        for (const auto* submission : {&*vertices_, &*indices_}) {
+        for (const auto* submission : {vertices_ ? &*vertices_ : nullptr, &*indices_}) {
+            if (!submission)
+                continue;
             if (!submission->success)
                 return rhi::GpuCompletionState::Failed;
             const auto observed = submission->completion()->poll();
@@ -107,7 +118,8 @@ public:
         std::uint64_t sourceGeneration,
         const ResidentMeshBudget& budget,
         core::SharedPtr<core::CpuMemoryQuota> metadataQuota,
-        core::SharedPtr<core::CpuMemoryQuota> indexContentQuota)
+        core::SharedPtr<core::CpuMemoryQuota> indexContentQuota,
+        ResidentMeshUploadReceipts* receipts = nullptr)
     {
         return createEncoded(device,
             source,
@@ -119,7 +131,8 @@ public:
             sourceGeneration,
             budget,
             std::move(metadataQuota),
-            std::move(indexContentQuota));
+            std::move(indexContentQuota),
+            receipts);
     }
 
     static Creation createEncoded(rhi::GpuDevice& device,
@@ -128,8 +141,15 @@ public:
         std::uint64_t sourceGeneration,
         const ResidentMeshBudget& budget,
         core::SharedPtr<core::CpuMemoryQuota> metadataQuota,
-        core::SharedPtr<core::CpuMemoryQuota> indexContentQuota)
+        core::SharedPtr<core::CpuMemoryQuota> indexContentQuota,
+        ResidentMeshUploadReceipts* receipts = nullptr,
+        ResidentMeshUploadCpuTimings* timings = nullptr)
     try {
+        if (timings)
+            *timings = {};
+        rhi::BufferUploadCpuTimer cpu(timings ? &timings->vertices : nullptr);
+        if (receipts)
+            *receipts = {};
         if (budget.contractVersion != 1u || !sourceGeneration)
             return Creation::failure("RESIDENT-MESH-VERSION-OR-GENERATION");
         if (!budget.maxDestinationBytes || !budget.maxStagingBytes || !budget.maxMetadataBytes
@@ -192,10 +212,13 @@ public:
                 rhi::semantics::BufferUploadRecordingContract::inspect(device.backend(),
                     budget.prototypeBatch,
                     caps.prototypeCommandBatch,
-                    static_cast<std::uint32_t>(std::max(vertexCopies, indexCopies)),
+                    static_cast<std::uint32_t>(budget.combineUploads
+                            ? vertexCopies + indexCopies
+                            : std::max(vertexCopies, indexCopies)),
                     budget.maxRecordingBytes,
                     budget.ownedTransferBatch,
-                    caps.ownedTransferCommandBatch))
+                    caps.ownedTransferCommandBatch,
+                    budget.combineUploads))
             return Creation::failure(id);
         const auto lowering = rhi::semantics::IndexBufferUploadContract::lowering(device.backend(),
             budget.prototypeBatch ? &*budget.prototypeBatch : nullptr,
@@ -223,99 +246,122 @@ public:
         next->destinationBytes_ = vertexBytes + indexBytes;
         next->vertexStrideBytes_ = stream.strideBytes;
         next->positionOffsetBytes_ = stream.positionOffsetBytes;
-        auto verticesCreation = device.createBuffer({"ResidentMesh.Vertices",
-            vertexBytes,
-            rhi::ResourceUsage::VertexBuffer | rhi::ResourceUsage::CopyDst
-                | (budget.readbackSource ? rhi::ResourceUsage::CopySrc : rhi::ResourceUsage::None),
-            rhi::MemoryUsage::GpuOnly,
-            rhi::ResourceState::CopyDst});
-        if (!verticesCreation)
-            return Creation::failure(verticesCreation.status());
-        auto vertices = std::move(verticesCreation).takeValue();
-        auto stagingCreation = device.createBuffer({"ResidentMesh.VertexUpload",
-            vertexBytes,
-            rhi::ResourceUsage::CopySrc | rhi::ResourceUsage::CopyDst,
-            rhi::MemoryUsage::CpuToGpu,
-            rhi::ResourceState::CopySrc});
-        if (!stagingCreation)
-            return Creation::failure(stagingCreation.status());
-        auto staging = std::move(stagingCreation).takeValue();
-        if (const auto written = device.writeBuffer(*staging, stream.bytes.data(), vertexBytes);
-            !written)
-            return Creation::failure(written);
-        staging->sealWrites();
-        vertices->sealHostWrites();
-        {
-            auto recordingQuota = core::makeShared<core::CpuMemoryQuota>(budget.maxRecordingBytes);
-            core::CpuMemoryQuotaScope scope(recordingQuota);
-            rhi::CommandEncoderDesc desc;
-            desc.label = "ResidentMesh.VertexUpload";
-            rhi::semantics::BufferUploadRecordingContract::configure(desc,
-                budget.prototypeBatch,
-                static_cast<std::uint32_t>(vertexCopies),
-                budget.ownedTransferBatch);
-            auto creation = device.createCommandEncoder(desc);
-            if (!creation)
-                return Creation::failure(creation.status());
-            auto encoder = std::move(creation).takeValue();
-            auto transferCreation = encoder->beginTransferPass({"ResidentMesh.VertexCopy"});
-            if (!transferCreation)
-                return Creation::failure(transferCreation.status());
-            auto transfer = std::move(transferCreation).takeValue();
-            for (std::uint64_t offset = 0u; offset < vertexBytes;) {
-                const auto bytes = std::min(budget.maxCopyBytes, vertexBytes - offset);
-                if (const auto copied = transfer->copyBufferToBuffer(
-                        {staging->id(), vertices->id(), offset, offset, bytes});
-                    !copied)
-                    return Creation::failure(copied.status());
-                offset += bytes;
+        cpu.mark(&rhi::BufferUploadCpuTimings::prepareNs);
+        core::UniquePtr<rhi::GpuBuffer> vertices;
+        if (!budget.combineUploads) {
+            auto verticesCreation = device.createBuffer({"ResidentMesh.Vertices",
+                vertexBytes,
+                rhi::ResourceUsage::VertexBuffer | rhi::ResourceUsage::CopyDst
+                    | (budget.readbackSource ? rhi::ResourceUsage::CopySrc
+                                             : rhi::ResourceUsage::None),
+                rhi::MemoryUsage::GpuOnly,
+                rhi::ResourceState::CopyDst});
+            if (!verticesCreation)
+                return Creation::failure(verticesCreation.status());
+            vertices = std::move(verticesCreation).takeValue();
+            auto stagingCreation = device.createBuffer({"ResidentMesh.VertexUpload",
+                vertexBytes,
+                rhi::ResourceUsage::CopySrc | rhi::ResourceUsage::CopyDst,
+                rhi::MemoryUsage::CpuToGpu,
+                rhi::ResourceState::CopySrc});
+            if (!stagingCreation)
+                return Creation::failure(stagingCreation.status());
+            auto staging = std::move(stagingCreation).takeValue();
+            cpu.mark(&rhi::BufferUploadCpuTimings::createBuffersNs);
+            if (const auto written = device.writeBuffer(*staging, stream.bytes.data(), vertexBytes);
+                !written)
+                return Creation::failure(written);
+            staging->sealWrites();
+            vertices->sealHostWrites();
+            cpu.mark(&rhi::BufferUploadCpuTimings::writeStagingNs);
+            {
+                auto recordingQuota =
+                    core::makeShared<core::CpuMemoryQuota>(budget.maxRecordingBytes);
+                core::CpuMemoryQuotaScope scope(recordingQuota);
+                rhi::CommandEncoderDesc desc;
+                desc.label = "ResidentMesh.VertexUpload";
+                rhi::semantics::BufferUploadRecordingContract::configure(desc,
+                    budget.prototypeBatch,
+                    static_cast<std::uint32_t>(vertexCopies),
+                    budget.ownedTransferBatch);
+                auto creation = device.createCommandEncoder(desc);
+                if (!creation)
+                    return Creation::failure(creation.status());
+                auto encoder = std::move(creation).takeValue();
+                auto transferCreation = encoder->beginTransferPass({"ResidentMesh.VertexCopy"});
+                if (!transferCreation)
+                    return Creation::failure(transferCreation.status());
+                auto transfer = std::move(transferCreation).takeValue();
+                for (std::uint64_t offset = 0u; offset < vertexBytes;) {
+                    const auto bytes = std::min(budget.maxCopyBytes, vertexBytes - offset);
+                    if (const auto copied = transfer->copyBufferToBuffer(
+                            {staging->id(), vertices->id(), offset, offset, bytes});
+                        !copied)
+                        return Creation::failure(copied.status());
+                    offset += bytes;
+                }
+                if (const auto ended = transfer->end(); !ended)
+                    return Creation::failure(ended.status());
+                transfer.reset();
+                rhi::ResourceBarrierDesc barrier;
+                barrier.resource = vertices->id();
+                barrier.before = rhi::ResourceState::CopyDst;
+                barrier.after = rhi::ResourceState::ShaderRead;
+                barrier.sourceStages = rhi::PipelineStage::Transfer;
+                barrier.destinationStages = rhi::PipelineStage::VertexInput;
+                barrier.sourceAccess = rhi::ResourceAccess::TransferWrite;
+                barrier.destinationAccess = rhi::ResourceAccess::VertexAttributeRead;
+                if (const auto transitioned = encoder->transition(*vertices, barrier);
+                    !transitioned)
+                    return Creation::failure(transitioned.status());
+                auto commandCreation = encoder->finish();
+                if (!commandCreation)
+                    return Creation::failure(commandCreation.status());
+                auto commands = std::move(commandCreation).takeValue();
+                cpu.mark(&rhi::BufferUploadCpuTimings::recordNs);
+                next->vertices_.emplace(device.queue().submit(*commands));
+                cpu.mark(&rhi::BufferUploadCpuTimings::submitNs);
             }
-            if (const auto ended = transfer->end(); !ended)
-                return Creation::failure(ended.status());
-            transfer.reset();
-            rhi::ResourceBarrierDesc barrier;
-            barrier.resource = vertices->id();
-            barrier.before = rhi::ResourceState::CopyDst;
-            barrier.after = rhi::ResourceState::ShaderRead;
-            barrier.sourceStages = rhi::PipelineStage::Transfer;
-            barrier.destinationStages = rhi::PipelineStage::VertexInput;
-            barrier.sourceAccess = rhi::ResourceAccess::TransferWrite;
-            barrier.destinationAccess = rhi::ResourceAccess::VertexAttributeRead;
-            if (const auto transitioned = encoder->transition(*vertices, barrier); !transitioned)
-                return Creation::failure(transitioned.status());
-            auto commandCreation = encoder->finish();
-            if (!commandCreation)
-                return Creation::failure(commandCreation.status());
-            auto commands = std::move(commandCreation).takeValue();
-            next->vertices_.emplace(device.queue().submit(*commands));
+            if (receipts && next->vertices_->accepted())
+                receipts->vertices = next->vertices_->completion();
+            if (!next->vertices_->accepted() || !next->vertices_->success)
+                return Creation::failure(next->vertices_->status());
+            vertices->sealWrites();
+            if (next->vertices_->completion()->kind() != lowering.completion)
+                return Creation::failure("RESIDENT-MESH-COMPLETION-KIND");
         }
-        if (!next->vertices_->accepted() || !next->vertices_->success)
-            return Creation::failure(next->vertices_->status());
-        vertices->sealWrites();
-        if (next->vertices_->completion()->kind() != lowering.completion)
-            return Creation::failure("RESIDENT-MESH-COMPLETION-KIND");
         const rhi::IndexBufferUploadBudget indexBudget{1u,
-            indexBytes,
+            budget.combineUploads ? vertexBytes + indexBytes : indexBytes,
             budget.maxIndexContentBytes,
             budget.maxCopyBytes,
-            static_cast<std::uint32_t>(indexCopies),
+            static_cast<std::uint32_t>(
+                budget.combineUploads ? vertexCopies + indexCopies : indexCopies),
             budget.maxRecordingBytes,
             budget.prototypeBatch,
             budget.ownedTransferBatch};
-        auto indexCreation =
-            device.uploadIndexBuffer({{reinterpret_cast<const std::uint8_t*>(source.indices.data()),
-                                          static_cast<std::size_t>(indexBytes)},
-                                         rhi::IndexFormat::Uint32,
-                                         source.indices.size(),
-                                         budget.readbackSource},
-                indexBudget,
-                std::move(indexContentQuota));
+        auto indexCreation = device.uploadIndexBuffer(
+            {{reinterpret_cast<const std::uint8_t*>(source.indices.data()),
+                 static_cast<std::size_t>(indexBytes)},
+                rhi::IndexFormat::Uint32,
+                source.indices.size(),
+                budget.readbackSource,
+                timings ? &timings->indices : nullptr,
+                budget.combineUploads ? stream.bytes : core::ArrayView<std::uint8_t>{}},
+            indexBudget,
+            std::move(indexContentQuota));
         if (!indexCreation)
             return Creation::failure(indexCreation.status());
         auto index = std::move(indexCreation).takeValue();
+        if (receipts && index.submission.accepted()) {
+            receipts->indices = index.submission.completion();
+            if (budget.combineUploads)
+                receipts->vertices = receipts->indices;
+        }
         if (!index.submission.success)
             return Creation::failure(index.submission.status());
         next->indices_.emplace(std::move(index.submission));
+        if (budget.combineUploads)
+            vertices = std::move(index.vertexBuffer);
         next->mesh_.reset(std::move(vertices),
             std::move(index.buffer),
             source.vertices.size(),

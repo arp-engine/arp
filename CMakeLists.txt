@@ -410,6 +410,7 @@ add_library(arp_core_foundation
     src/core/text/text_decoder.cpp
     src/core/encoding/base64.cpp
     src/core/memory/cpu_allocator.cpp
+    src/core/memory/shared_fixed_storage.cpp
     src/core/system/process_runner.cpp
     src/core/system/process_identity_lock.cpp
     src/core/time/deadline_waiter.cpp
@@ -1682,24 +1683,24 @@ endif()
 # Domain script plugins share v2 manifests between development DLLs and the
 # static object/catalog path. Web builds consume the static objects only.
 arp_add_script_plugin(
-    MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/modules/arp.core_module.arpplugin"
+    MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/modules/core/core.arpplugin"
     TARGET arp_script_plugin_core
     LINK_LIBRARIES arp_script_runtime arp_script_ir arp_script_frontend arp_script_interpreter arp_script_aot_tooling)
 arp_add_script_plugin(
-    MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/modules/arp.scene_module.arpplugin"
+    MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/modules/scene/scene.arpplugin"
     TARGET arp_script_plugin_scene
     LINK_LIBRARIES arp_script_runtime arp_script_ir arp_script_frontend arp_script_interpreter arp_script_aot_tooling arp_scene arp_2d)
 arp_add_script_plugin(
-    MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/modules/arp.scene3d_module.arpplugin"
+    MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/modules/scene3d/scene3d.arpplugin"
     TARGET arp_script_plugin_scene3d
     LINK_LIBRARIES arp_script_runtime arp_script_ir arp_script_frontend arp_script_interpreter arp_script_aot_tooling arp_3d arp_resource)
 arp_add_script_plugin(
-    MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/modules/arp.resources_module.arpplugin"
+    MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/modules/resources/resources.arpplugin"
     TARGET arp_script_plugin_resources
     REFLECTION_OWNER arp_resource
-    LINK_LIBRARIES arp_resource arp_script_runtime arp_script_ir arp_script_frontend arp_script_interpreter arp_script_aot_tooling)
+    LINK_LIBRARIES arp_resource arp_scene arp_script_runtime arp_script_ir arp_script_frontend arp_script_interpreter arp_script_aot_tooling)
 arp_add_script_plugin(
-    MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/modules/arp.network_module.arpplugin"
+    MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/modules/network/network.arpplugin"
     TARGET arp_script_plugin_network
     REFLECTION_OWNER arp_network
     LINK_LIBRARIES arp_network arp_script_runtime arp_script_ir arp_script_frontend arp_script_interpreter arp_script_aot_tooling)
@@ -5492,6 +5493,10 @@ if(NOT APPLE AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
         -static-libstdc++ -static-libgcc)
     add_test(NAME arp_rhi_webgl_production_factory_admission_tests
         COMMAND arp_render_graph_resource_management_vulkan_hidden_smoke --feature-gate-only)
+    add_test(NAME arp_render_graph_vulkan_parallel_secondary_prototype
+        COMMAND arp_render_graph_resource_management_vulkan_hidden_smoke --parallel-secondary-prototype)
+    set_tests_properties(arp_render_graph_vulkan_parallel_secondary_prototype PROPERTIES
+        SKIP_RETURN_CODE 77 TIMEOUT 30)
     add_test(NAME arp_rhi_vulkan_wsi_failure_retention_tests
         COMMAND arp_render_graph_resource_management_vulkan_hidden_smoke --wsi-failure-retention)
     set_tests_properties(arp_rhi_vulkan_wsi_failure_retention_tests PROPERTIES
@@ -5500,6 +5505,13 @@ if(NOT APPLE AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
         COMMAND arp_render_graph_resource_management_vulkan_hidden_smoke --wsi-maintenance-failure-retention)
     set_tests_properties(arp_rhi_vulkan_wsi_maintenance_failure_retention_tests PROPERTIES
         SKIP_RETURN_CODE 77 TIMEOUT 60)
+    add_test(NAME arp_rhi_vulkan_wsi_deferred_acquire_tests
+        COMMAND arp_render_graph_resource_management_vulkan_hidden_smoke --wsi-deferred-acquire)
+    add_test(NAME arp_rhi_vulkan_wsi_maintenance_deferred_acquire_tests
+        COMMAND arp_render_graph_resource_management_vulkan_hidden_smoke --wsi-maintenance-deferred-acquire)
+    set_tests_properties(arp_rhi_vulkan_wsi_deferred_acquire_tests
+        arp_rhi_vulkan_wsi_maintenance_deferred_acquire_tests PROPERTIES
+        SKIP_RETURN_CODE 77 TIMEOUT 60 ENVIRONMENT "ARP_VULKAN_DEFER_ACQUIRE_FENCE=1")
     if(WIN32 AND EXISTS "C:/Program Files/RenderDoc/renderdoc_app.h")
         target_include_directories(arp_render_graph_resource_management_vulkan_hidden_smoke PRIVATE
             "C:/Program Files/RenderDoc")
@@ -5910,15 +5922,15 @@ endif()
 
 add_executable(arp_script_resource_network_plugin_parity_tests
     tests/unit/script_resource_network_plugin_parity_tests.cpp
-    modules/resources_plugin.cpp
-    modules/network_plugin.cpp)
+    modules/resources/resources_plugin.cpp
+    modules/network/network_plugin.cpp)
 add_dependencies(arp_script_resource_network_plugin_parity_tests
     arp_resource_arp_resources_reflection_generated
     arp_network_arp_network_reflection_generated)
 target_include_directories(arp_script_resource_network_plugin_parity_tests PRIVATE . src modules)
 target_link_libraries(arp_script_resource_network_plugin_parity_tests PRIVATE
     arp_script_runtime arp_script_ir arp_script_frontend arp_script_interpreter arp_script_aot_tooling
-    arp_resource arp_network)
+    arp_resource arp_network arp_scene)
 if(MSVC)
     target_compile_options(arp_script_resource_network_plugin_parity_tests PRIVATE /UNDEBUG)
 else()
@@ -5933,21 +5945,11 @@ if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
 endif()
 
 add_executable(arp_script_five_domain_plugin_gate_tests
-    tests/unit/script_five_domain_plugin_gate_tests.cpp
-    modules/network_plugin.cpp
-    "${CMAKE_CURRENT_BINARY_DIR}/arp_script_plugins/arp_core.cpp"
-    "${CMAKE_CURRENT_BINARY_DIR}/arp_script_plugins/arp_scene.cpp"
-    "${CMAKE_CURRENT_BINARY_DIR}/arp_script_plugins/arp_scene3d.cpp"
-    "${CMAKE_CURRENT_BINARY_DIR}/arp_script_plugins/arp_resources.cpp"
-    "${CMAKE_CURRENT_BINARY_DIR}/arp_script_plugins/arp_network.cpp")
-add_dependencies(arp_script_five_domain_plugin_gate_tests
-    arp_script_plugin_core_arp_core_reflection_generated
-    arp_script_plugin_scene_arp_scene_reflection_generated
-    arp_script_plugin_scene3d_arp_scene3d_reflection_generated
-    arp_resource_arp_resources_reflection_generated
-    arp_network_arp_network_reflection_generated)
+    tests/unit/script_five_domain_plugin_gate_tests.cpp)
 target_include_directories(arp_script_five_domain_plugin_gate_tests PRIVATE . src modules)
 target_link_libraries(arp_script_five_domain_plugin_gate_tests PRIVATE
+    arp_script_plugin_core_static arp_script_plugin_scene_static arp_script_plugin_scene3d_static
+    arp_script_plugin_resources_static arp_script_plugin_network_static
     arp_script_runtime arp_script_ir arp_script_frontend arp_script_interpreter arp_script_aot_tooling
     arp_scene arp_2d arp_3d arp_resource arp_network)
 if(MSVC)
@@ -6269,6 +6271,9 @@ add_executable(arp_platform_window_contract_tests
 target_include_directories(arp_platform_window_contract_tests PRIVATE . src)
 target_link_libraries(arp_platform_window_contract_tests PRIVATE
     arp_core arp_input arp_platform_window_mapping)
+if(EMSCRIPTEN)
+    target_link_options(arp_platform_window_contract_tests PRIVATE "-sALLOW_MEMORY_GROWTH=1")
+endif()
 if(MSVC)
     target_compile_options(arp_platform_window_contract_tests PRIVATE /UNDEBUG)
 else()
@@ -6924,6 +6929,9 @@ if(SLANGC_EXECUTABLE)
             "${CMAKE_CURRENT_SOURCE_DIR}/shaders/renderer/terrain_layer_surface.slang"
             "${CMAKE_CURRENT_SOURCE_DIR}/shaders/renderer/layer_surface_body.slang"
             "${CMAKE_CURRENT_SOURCE_DIR}/shaders/renderer/display_transfer.slang"
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/renderer/display_transfer_srgb.slang"
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/renderer/display_transfer_vertex_stream.slang"
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/renderer/pretransformed_layer_surface.slang"
             "${CMAKE_CURRENT_SOURCE_DIR}/shaders/renderer/fog_inject.slang"
             "${CMAKE_CURRENT_SOURCE_DIR}/shaders/renderer/fog_scatter.slang"
             "${CMAKE_CURRENT_SOURCE_DIR}/shaders/renderer/fog_scatter_spatial.slang"
@@ -7836,3 +7844,4 @@ include(cmake/ArpSceneRuntimePlanning.cmake)
 include(cmake/ArpUiDrawInput.cmake)
 include(cmake/ArpParticleDrawInput.cmake)
 include(cmake/ArpRenderWorldSdk.cmake)
+include(cmake/ArpGpuAnimation.cmake)

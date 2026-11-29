@@ -19,7 +19,7 @@ AsyncRuntime::AsyncRuntime(AsyncRuntimeDesc desc)
           desc.workerCount,
           desc.workQueueCapacity,
 #if defined(__EMSCRIPTEN__)
-          true,
+          !desc.enableBrowserWorkerThreads,
 #else
           false,
 #endif

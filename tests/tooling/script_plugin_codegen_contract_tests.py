@@ -91,6 +91,9 @@ def check_module(root: Path, manifest: Path) -> list[str]:
     errors: list[str] = []
     values, headers, declared_service_exports = parse_manifest(manifest)
     prefix = str(manifest.relative_to(root))
+    package = manifest.parent.name
+    if manifest.relative_to(root / "modules").parts != (package, f"{package}.arpplugin"):
+        errors.append(f"{prefix}: manifest must use modules/<package>/<package>.arpplugin")
     if values.get("type") != "arp.script.cpp-plugin":
         errors.append(f"{prefix}: type must be arp.script.cpp-plugin")
     if values.get("contractVersion") != "2":
@@ -105,6 +108,8 @@ def check_module(root: Path, manifest: Path) -> list[str]:
         errors.append(f"{prefix}: module must be a flat identifier: {module!r}")
     source_name = values.get("source", "")
     source = manifest.parent / source_name
+    if Path(source_name).parts != (source_name,):
+        errors.append(f"{prefix}: entry source must be beside the manifest: {source_name!r}")
     if not source_name or not source.is_file():
         errors.append(f"{prefix}: source does not exist: {source_name!r}")
         return errors
@@ -117,9 +122,7 @@ def check_module(root: Path, manifest: Path) -> list[str]:
     # The entry source must reach generated registration. Some domain plugins
     # keep their service adapter in the implementation paired with a
     # reflection header (for example src/resource/resource_module.cpp), so
-    # include those paired files in the same manual-export audit. Do not scan
-    # the whole manifest directory: the flat compatibility manifests in
-    # modules/ would otherwise see exports belonging to every other plugin.
+    # include those paired files in the same manual-export audit.
     source_files = {source}
     for header in headers:
         header_path = resolve_header(root, manifest, header)

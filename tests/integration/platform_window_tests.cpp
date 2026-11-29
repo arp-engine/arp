@@ -151,6 +151,47 @@ void runWin32SyntheticInputTest(
     batch.clear();
 }
 
+void runWin32PumpTelemetryTest(arp::platform::WindowSystem& platform)
+{
+    const HWND hwnd = FindWindowW(L"ArpWindowSystemWindowClass", L"ARP Platform Window Test");
+    assert(hwnd != nullptr);
+    arp::platform::WindowEventBatch batch;
+    platform.pumpEvents(batch);
+    batch.clear();
+    // No truncation/coalescing: all posted keys must survive diagnostics in FIFO order.
+    constexpr int pairs = 128;
+    for (int i = 0; i < pairs; ++i) {
+        assert(PostMessageW(hwnd, WM_KEYDOWN, 0x45, 0));
+        assert(PostMessageW(hwnd, WM_KEYUP, 0x45, 0));
+    }
+    // Input already seen by another observer must still wake the queue probe.
+    MSG seen{};
+    assert(PeekMessageW(&seen, hwnd, WM_KEYFIRST, WM_KEYLAST, PM_NOREMOVE));
+    arp::platform::WindowPumpTelemetry telemetry;
+    platform.pumpEvents(batch, &telemetry);
+    assert(telemetry.supported && telemetry.tickFrequency > 0);
+    assert(telemetry.messages >= pairs * 2);
+    assert(telemetry.peekCalls == telemetry.messages + 1);
+    assert(telemetry.peekTicks >= telemetry.maxPeekTicks);
+    assert(telemetry.translateTicks >= telemetry.maxTranslateTicks);
+    assert(telemetry.dispatchTicks >= telemetry.maxDispatchTicks);
+    int keys = 0;
+    for (const auto& event : batch.inputEvents)
+        if (event.key == arp::platform::WindowKey::E) {
+            assert(event.kind
+                == (keys % 2 == 0 ? arp::platform::WindowInputEvent::Kind::KeyDown
+                                  : arp::platform::WindowInputEvent::Kind::KeyUp));
+            ++keys;
+        }
+    assert(keys == pairs * 2);
+    batch.clear();
+    telemetry.messages = UINT64_MAX;
+    platform.pumpEvents(batch, &telemetry);
+    assert(telemetry.messages < UINT64_MAX);
+    assert((telemetry.messages == 0 && telemetry.peekCalls == 0)
+        || telemetry.peekCalls == telemetry.messages + 1);
+}
+
 void runWin32DpiTransitionTest(
     arp::platform::WindowSystem& platform, arp::platform::PlatformWindow& window)
 {
@@ -283,6 +324,7 @@ int main()
 
 #if defined(_WIN32)
     runWin32SyntheticInputTest(platform, window);
+    runWin32PumpTelemetryTest(platform);
     runWin32DpiTransitionTest(platform, window);
 #endif
 

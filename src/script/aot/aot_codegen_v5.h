@@ -1,6 +1,7 @@
 #pragma once
 
 #include "script/aot/aot_v5.h"
+#include "script/hybrid/hybrid_contract.h"
 #include "script/ir/typed_ir.h"
 
 namespace arp::script {
@@ -8,7 +9,7 @@ namespace arp::script {
 // Private generated-frame layout and lowering revision. Include it in artifact
 // identity so frames produced by different generators cannot be interchanged.
 inline constexpr std::string_view kDirectNativeLoweringRevisionV5 =
-    "native-regions-2-checked-callbacks-1";
+    "native-regions-2-checked-callbacks-1-hybrid-4-control-flow-fingerprints";
 
 struct DirectNativeCodegenOptionsV5 {
     core::pmr::String packageId{&core::defaultCpuMemoryResource()};
@@ -23,6 +24,7 @@ struct DirectNativeCodegenOptionsV5 {
     core::pmr::String moduleDescriptorSymbol{&core::defaultCpuMemoryResource()};
     AotPlatform platforms = AotPlatform::None;
     AotExecutionBudgetV5 budget;
+    const HybridModuleContract* hybridContract = nullptr;
     core::pmr::Vector<AotPluginDependencyManifestV5> pluginDependencies{
         &core::defaultCpuMemoryResource()};
 };
@@ -38,7 +40,8 @@ struct DirectNativeGeneratedModuleV5 {
     bool ok() const { return error.code == ScriptDiagnosticCode::None; }
 };
 
-ARP_API ScriptResult verifyDirectNativeControlFlowV5(const TypedIrModule& module);
+ARP_API ScriptResult verifyDirectNativeControlFlowV5(
+    const TypedIrModule& module, const char* onlyFunctionId = nullptr);
 ARP_API DirectNativeGeneratedModuleV5 generateDirectNativeModuleV5(
     const TypedIrModule& module, const DirectNativeCodegenOptionsV5& options);
 

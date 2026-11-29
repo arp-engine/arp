@@ -1,6 +1,7 @@
 #include "renderer/render_graph/frame_graph_compile_cache.h"
 
 #include "renderer/render_graph/compiled_frame_graph.h"
+#include "renderer/render_graph/frame_graph_compiler.h"
 #include "renderer/render_graph/render_graph.h"
 
 #include <algorithm>
@@ -8,6 +9,9 @@
 #include <cstring>
 #include <stdexcept>
 #include <string_view>
+#ifdef __EMSCRIPTEN_PTHREADS__
+#include <emscripten/threading.h>
+#endif
 
 namespace arp::render_graph {
 namespace {
@@ -78,12 +82,33 @@ private:
 } // namespace
 
 FrameGraphCompileCache::FrameGraphCompileCache(rhi::GpuDevice& device, std::size_t maxEntries)
+    : FrameGraphCompileCache(device, maxEntries, false)
+{}
+
+FrameGraphCompileCache::FrameGraphCompileCache(
+    rhi::GpuDevice& device, std::size_t maxEntries, bool parallelDependencies)
+    : FrameGraphCompileCache(device, maxEntries, parallelDependencies, nullptr)
+{}
+
+FrameGraphCompileCache::FrameGraphCompileCache(rhi::GpuDevice& device,
+    std::size_t maxEntries,
+    bool parallelDependencies,
+    DependencyWorkerYield yield)
     : device_(device), capacity_(maxEntries)
 {
     if (!capacity_)
         throw std::invalid_argument("RG-COMPILE-CACHE-ZERO-CAPACITY");
     entries_.reserve(capacity_);
+#if defined(__EMSCRIPTEN_PTHREADS__)
+    parallelDependencies = parallelDependencies && yield && emscripten_has_threading_support();
+#elif defined(__EMSCRIPTEN__)
+    parallelDependencies = false;
+#endif
+    if (parallelDependencies)
+        dependencyWorker_ = core::makeUnique<FrameGraphDependencyWorker>(yield);
 }
+
+FrameGraphCompileCache::~FrameGraphCompileCache() = default;
 
 bool FrameGraphCompileCache::makeKey(const FrameGraph& graph)
 {
@@ -242,7 +267,11 @@ core::SharedPtr<const CompiledFrameGraph> FrameGraphCompileCache::compile(FrameG
             return entry.compiled;
         }
     ++misses_;
-    auto compiled = core::makeShared<CompiledFrameGraph>(graph.compile());
+    bool parallelDependenciesUsed = false;
+    auto compiled = core::makeShared<CompiledFrameGraph>(
+        graph.compileWithDependencyWorker(dependencyWorker_.get(), &parallelDependenciesUsed));
+    if (parallelDependenciesUsed)
+        ++parallelDependencyCompiles_;
     Entry* entry = nullptr;
     if (entries_.size() < capacity_) {
         entries_.emplace_back();

@@ -27,7 +27,10 @@ def main():
     if args.pipeline_only:
         messages = result.get('messages', [])
         if ('BINDLESS_RHI_ORDINARY_PIPELINE_OWNERSHIP_OK 7' not in messages
-                or 'WEBGPU_SCALAR_ENTRY_NEGATIVES_OK array-capacity element duplicate buffer texture sampler lowering-ticket unchanged-publication' not in messages):
+                or 'WEBGPU_SCALAR_ENTRY_NEGATIVES_OK array-capacity element duplicate buffer texture sampler lowering-ticket unchanged-publication' not in messages
+                or 'WEBGPU_WORKER_BUNDLES_ORDERED_READBACK_OK arrival=1,0 execute=0,1 rgba=0,255,0,255' not in messages
+                or 'WEBGPU_BUNDLE_DESCRIPTOR_SNAPSHOT_OK rgba=0,255,0,255 budget=6' not in messages
+                or 'WEBGPU_BUNDLE_PUSH_CONSTANTS_OK red=255,0,0,255 green=0,255,0,255' not in messages):
             raise RuntimeError('WEBGPU-ORDINARY-PIPELINE-COVERAGE: ' + repr(result))
     print('Ordinary WebGPU contracts passed; BindlessCross absent')
 

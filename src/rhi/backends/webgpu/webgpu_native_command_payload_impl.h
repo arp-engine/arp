@@ -8,6 +8,7 @@
 #include "rhi/backends/webgpu/webgpu_query_pool.h"
 #include "rhi/backends/webgpu/webgpu_transfer_retention.h"
 
+#include <array>
 #include <atomic>
 #include <memory>
 #include <optional>
@@ -116,6 +117,21 @@ struct WebGpuNativeCommandPayload::Impl {
         std::shared_ptr<WebGpuNativeDescriptorGroupPayload> payload;
         core::pmr::Vector<std::uint32_t> dynamicOffsets{&core::defaultCpuMemoryResource()};
     };
+
+    // Encoder-local cache for physical groups sourced from one immutable set.
+    // Weak identities keep cache entries from extending logical object lifetime.
+    struct CompactDescriptorGroup {
+        std::weak_ptr<const void> pipeline;
+        std::weak_ptr<const WebGpuNativeDescriptorGroupPayload> descriptor;
+        const WebGpuNativeIssuedPipelineContract* graphicsContract = nullptr;
+        const void* pipelineIdentity = nullptr;
+        const WebGpuNativeDescriptorGroupPayload* descriptorIdentity = nullptr;
+        std::uint32_t physicalGroup = 0u;
+        WGPUBindGroup native = nullptr;
+    };
+
+    std::array<CompactDescriptorGroup, 32> compactDescriptorGroups{};
+    std::size_t nextCompactDescriptorGroup = 0u;
 
     core::pmr::Vector<BoundDescriptorSet> boundDescriptorSets;
     core::ArrayView<WebGpuNativePhysicalDescriptorBinding> activePhysicalBindings;

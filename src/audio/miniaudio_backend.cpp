@@ -131,7 +131,7 @@ public:
         cursor_ = 0;
         // The locked direct-memory helper repeats backend cleanup when converter
         // initialization fails. The public callback initializer has one cleanup
-        // owner and consumes the same explicit Wave backend.
+        // owner and consumes the same explicit backend.
         initialized_ =
             ma_decoder_init(readMemory, seekMemory, this, &config, &decoder_) == MA_SUCCESS;
         return initialized_;
@@ -256,10 +256,10 @@ DecodedAudioPcm decodeAudioMemoryToRuntimePcm(const AudioMemoryImportDesc& desc)
             "audio memory import requires source bytes and finite positive budgets");
         return result;
     }
-    if (desc.format != AudioSourceFormat::Wave) {
+    if (desc.format != AudioSourceFormat::Wave && desc.format != AudioSourceFormat::Mp3) {
         failImport(result,
             "AUDIO-IMPORT-FORMAT-UNSUPPORTED",
-            "audio memory import requires an explicit supported Wave format");
+            "audio memory import requires an explicit Wave or MP3 format");
         return result;
     }
     if (desc.bytes.size() > desc.maxEncodedBytes) {
@@ -271,13 +271,14 @@ DecodedAudioPcm decodeAudioMemoryToRuntimePcm(const AudioMemoryImportDesc& desc)
     AudioDecoder decoder;
     try {
         auto config = ma_decoder_config_init(ma_format_f32, kAudioOutputChannels, kAudioSampleRate);
-        config.encodingFormat = ma_encoding_format_wav;
+        config.encodingFormat = desc.format == AudioSourceFormat::Wave ? ma_encoding_format_wav
+                                                                       : ma_encoding_format_mp3;
         config.allocationCallbacks = memory.callbacks();
-        // No custom decoders: explicit Wave failure cannot select MP3/FLAC.
+        // A declared format cannot fall through to another decoder.
         if (!decoder.openMemory(desc, config))
             failImport(result,
                 "AUDIO-IMPORT-FORMAT-MISMATCH",
-                "miniaudio could not decode the declared Wave source");
+                "miniaudio could not decode the declared audio source");
         else
             decoder.decode(desc.maxDecodedBytes, result);
     } catch (...) {

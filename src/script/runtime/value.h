@@ -299,15 +299,10 @@ public:
 // Nonallocating lookup of the exact thread-owned mutable cache carrier.
 ARP_API const Value* findCachedIntValue(int v) noexcept;
 
-inline Value makeInt64(std::int64_t v)
-{
-    return Value{v};
-}
-
-inline Value makeFloat(double v)
-{
-    return Value{v};
-}
+// Native packages must box values in the host. Their type-erased destructors
+// may outlive the generated DLL's last callable/generation reference.
+ARP_API Value makeInt64(std::int64_t v);
+ARP_API Value makeFloat(double v);
 
 ARP_API Value makeBool(bool v);
 
@@ -372,13 +367,36 @@ struct ScriptModuleRetentionLease {
 inline std::shared_ptr<ScriptModuleRetentionLease> makeScriptModuleRetentionLease(
     const std::shared_ptr<ScriptModuleRetentionBudget>& budget)
 {
+    if (budget && (budget->retired || budget->retainedValues >= budget->maxRetainedValues))
+        throw std::bad_alloc();
     return budget == nullptr ? nullptr : core::makeShared<ScriptModuleRetentionLease>(budget);
 }
 
 // A closure: function index + captured cells. Registered into reflection.
 // Owner metadata is part of the runtime value so hot reload cannot silently
 // reinterpret an old function index against a new module.
+struct ScriptCallableRoute {
+    std::shared_ptr<void> generation;
+    std::shared_ptr<void> memoryOwner;
+    core::pmr::String functionId;
+    Value (*invokeInterpreter)(const std::shared_ptr<void>&,
+        const core::pmr::String&,
+        Vm&,
+        const Value*,
+        std::size_t,
+        const core::pmr::Vector<std::shared_ptr<ScriptCell>>*,
+        VmError*) = nullptr;
+    Value (*invoke)(const std::shared_ptr<void>&,
+        const core::pmr::String&,
+        const Value*,
+        std::size_t,
+        const core::pmr::Vector<std::shared_ptr<ScriptCell>>*,
+        bool,
+        VmError*) = nullptr;
+};
+
 struct ScriptClosure {
+    ScriptCallableRoute route;
     int funcIndex = 0;
     arp::core::pmr::Vector<std::shared_ptr<ScriptCell>> captures{
         &arp::core::defaultCpuMemoryResource()};
@@ -435,6 +453,7 @@ struct ScriptPointer {
 // share the same instance storage. Script instances do not retain these values;
 // the VM creates them when a method field is loaded.
 struct ScriptMethod {
+    ScriptCallableRoute route;
     int funcIndex = 0;
     Value receiver;
     ScriptAotModuleHandle aotModule = nullptr;
@@ -444,6 +463,13 @@ struct ScriptMethod {
 
     ScriptMethod(int idx, Value object) : funcIndex(idx), receiver(std::move(object)) {}
 };
+
+// These factories also keep capture control blocks and variant dispatch code
+// in the host, allowing the final callable to retire its generated DLL safely.
+ARP_API Value makeScriptClosure(ScriptClosure value);
+ARP_API Value makeScriptMethod(ScriptMethod value);
+ARP_API Value makeScriptPointer(ScriptPointer value);
+ARP_API std::shared_ptr<ScriptCell> makeScriptCell(Value value);
 
 struct ScriptGenerator;
 

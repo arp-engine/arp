@@ -394,6 +394,21 @@ private:
     std::string label_;
 };
 
+// Forward physical allocations to an explicitly owned PMR resource while
+// retaining the active logical quota until each allocation is retired. The
+// reservation is stored in the physical block, without an auxiliary registry.
+class ARP_API CpuQuotaMemoryResource final : public std::pmr::memory_resource {
+public:
+    explicit CpuQuotaMemoryResource(std::shared_ptr<std::pmr::memory_resource> upstream);
+
+private:
+    struct Allocation;
+    void* do_allocate(std::size_t bytes, std::size_t alignment) override;
+    void do_deallocate(void* ptr, std::size_t bytes, std::size_t alignment) override;
+    bool do_is_equal(const std::pmr::memory_resource& other) const noexcept override;
+    std::shared_ptr<std::pmr::memory_resource> upstream_;
+};
+
 namespace pmr {
 
 template <class T> using Vector = std::pmr::vector<T>;

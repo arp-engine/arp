@@ -256,6 +256,18 @@ struct WindowInputEvent {
     std::pmr::string text;
 };
 
+// Optional fixed-storage diagnostics. Native call ticks are measured only when
+// requested. Unsupported platforms reset supported=false, never fabricate time.
+// Native message values are diagnostic labels, not portable input semantics.
+struct WindowPumpTelemetry {
+    bool supported = false;
+    std::uint64_t tickFrequency = 0;
+    std::uint64_t messages = 0, peekCalls = 0;
+    std::uint64_t peekTicks = 0, translateTicks = 0, dispatchTicks = 0, drainTicks = 0;
+    std::uint64_t maxPeekTicks = 0, maxTranslateTicks = 0, maxDispatchTicks = 0;
+    std::uint32_t slowestTranslateMessage = 0, slowestDispatchMessage = 0;
+};
+
 struct WindowEventBatch {
     std::pmr::vector<WindowEvent> windowEvents{&core::defaultCpuMemoryResource()};
     std::pmr::vector<WindowInputEvent> inputEvents{&core::defaultCpuMemoryResource()};
@@ -384,7 +396,7 @@ public:
     bool primaryDisplayBounds(int& outX, int& outY, int& outWidth, int& outHeight);
     /// Drain pending OS events without blocking. Appends to the batch and
     /// returns the total number of collected events.
-    std::size_t pumpEvents(WindowEventBatch& outBatch);
+    std::size_t pumpEvents(WindowEventBatch& outBatch, WindowPumpTelemetry* telemetry = nullptr);
     /// Block up to timeoutMs waiting for OS events, then drain. success=false
     /// is reserved for platform-level failure; a timeout is a successful
     /// empty drain.

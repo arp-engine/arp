@@ -8,6 +8,7 @@
 #include <cassert>
 #include <cstdio>
 #include <filesystem>
+#include <initializer_list>
 
 namespace {
 using namespace arp;
@@ -37,8 +38,50 @@ public:
         std::shared_ptr<script::ModuleExports> exports;
         {
             script::CppPluginImporterDesc desc;
-            // Existing multi-domain discovery remains an explicit Legacy smoke.
-            desc.sourceProfile = script::CppPluginSourceProfile::LegacyDiscoveryV1;
+            // Each load reads at most 11 headers plus the manifest and source,
+            // once from the workspace and once from the immutable snapshot.
+            desc.sourceBudget = {32, 1024u * 1024u, 8u * 1024u * 1024u, 8u * 1024u * 1024u};
+            const auto bind = [&](const char* module,
+                                  const char* manifest,
+                                  std::initializer_list<const char*> headers) {
+                auto& binding = desc.sourceBindings.emplace_back();
+                binding.module = module;
+                binding.manifest = manifest;
+                for (const auto* header : headers) {
+                    auto& entry = binding.headers.emplace_back();
+                    entry.authoredPath = "src/";
+                    entry.authoredPath += header;
+                    entry.root = script::CppPluginHeaderRoot::IncludeRoot;
+                    entry.relativePath = header;
+                }
+            };
+            bind("arp_core",
+                "core/core.arpplugin",
+                {"core/math/math.h", "script/bindings/script_types.h"});
+            bind("arp_scene",
+                "scene/scene.arpplugin",
+                {"scene/component.h",
+                    "scene/game_object.h",
+                    "scene/scene.h",
+                    "scene/diagnostics.h",
+                    "scene/transform.h",
+                    "scene/transform_component.h",
+                    "scene/camera_temporal_component.h",
+                    "scene/script_behavior_component.h",
+                    "scene/scene_runtime_profile_component.h",
+                    "2d/bounds.h",
+                    "2d/components.h"});
+            bind("arp_scene3d",
+                "scene3d/scene3d.arpplugin",
+                {"3d/bounds.h",
+                    "3d/components.h",
+                    "3d/fog_components.h",
+                    "3d/cloud_types.h",
+                    "3d/cloud_component.h",
+                    "3d/authoring_components.h",
+                    "3d/collider_component.h",
+                    "physics/3d/physics_types.h",
+                    "scene/camera.h"});
             desc.sourceRoot = std::filesystem::path(ARP_CLOUD_PLUGIN_SOURCE) / "modules";
             desc.includeRoot = std::filesystem::path(ARP_CLOUD_PLUGIN_SOURCE) / "src";
             desc.additionalIncludeRoots.emplace_back(ARP_CLOUD_PLUGIN_FKYAML);
@@ -49,7 +92,7 @@ public:
             desc.services = &services;
             script::CppPluginImporter importer(std::move(desc));
             assert(!importer.loadModule("arp_cloud_missing_module"));
-            assert(!importer.lastDiagnostics().empty());
+            assert(importer.lastDiagnostics() == "ARP-CPP-PLUGIN-UNDECLARED");
             const char* names[] = {"arp_core", "arp_scene"};
             const char* hashes[] = {
                 "sha256:64ec4ff4e94ccc7eeeda00410452a69ab80f21c3cd5133aeb5988981600e4ff8",

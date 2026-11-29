@@ -6,6 +6,8 @@
 #include "rhi/frontend/command/command_attachment_validation.h"
 #include "rhi/frontend/command/command_encoder_base.h"
 #include "rhi/frontend/command/command_ordered_issue.h"
+#include "rhi/frontend/command/compatible_pipeline_binding.h"
+#include "rhi/frontend/command/portable_render_pass_commands.h"
 #include "rhi/frontend/model/command_recording_state.h"
 #include "rhi/frontend/resource/resource_access_usage.h"
 #include "rhi/gpu_device.h"
@@ -638,13 +640,29 @@ const char* CommandState::preflight() noexcept
     return validation;
 }
 
-class RenderPass final : public RenderPassEncoder {
+class RenderPass final : public RenderPassEncoder, public CompatiblePipelineBinding {
 public:
     explicit RenderPass(std::shared_ptr<CommandState> s, std::uint32_t ordinal)
         : s_(std::move(s)), ordinal_(ordinal)
     {}
 
     CommandValidationResult setPipeline(const RenderPipeline&) override;
+
+    void* queryInterface(std::string_view extension) noexcept override
+    {
+        if (sections_ && extension == RenderPassSections::extension)
+            return static_cast<RenderPassSections*>(sections_.get());
+        return extension == CompatiblePipelineBinding::extension
+            ? static_cast<CompatiblePipelineBinding*>(this)
+            : nullptr;
+    }
+
+    void setSections(core::UniquePtr<PortableRenderPassSections> sections)
+    {
+        sections_ = std::move(sections);
+    }
+
+    CommandValidationResult bindCompatiblePipeline(const RenderPipeline&, bool&) override;
     CommandValidationResult setViewport(const ViewportState&) override;
     CommandValidationResult setScissor(const ScissorState&) override;
     CommandValidationResult bindVertexBuffer(
@@ -702,6 +720,8 @@ public:
     CommandValidationResult end() override;
 
 private:
+    CommandValidationResult switchPipeline(const RenderPipeline&, bool*);
+
     CommandValidationResult unsupported()
     {
         return s_->result("RHI-WEBGL1-PREPARED-COMMAND-UNSUPPORTED");
@@ -711,9 +731,22 @@ private:
         bool, std::uint32_t, std::uint32_t, std::uint32_t, std::int32_t, std::uint32_t);
     std::shared_ptr<CommandState> s_;
     std::uint32_t ordinal_;
+    core::UniquePtr<PortableRenderPassSections> sections_;
 };
 
 CommandValidationResult RenderPass::setPipeline(const RenderPipeline& value)
+{
+    return switchPipeline(value, nullptr);
+}
+
+CommandValidationResult RenderPass::bindCompatiblePipeline(
+    const RenderPipeline& value, bool& preserved)
+{
+    preserved = false;
+    return switchPipeline(value, &preserved);
+}
+
+CommandValidationResult RenderPass::switchPipeline(const RenderPipeline& value, bool* preserved)
 {
     auto& s = *s_;
     if (const auto status = s.recording(ordinal_); !status)
@@ -728,6 +761,9 @@ CommandValidationResult RenderPass::setPipeline(const RenderPipeline& value)
     const auto ordinal = std::size_t(
         std::find(s.pipelines.begin(), s.pipelines.end(), p->impl) - s.pipelines.begin());
     const auto bank = s.pipelineBanks[ordinal];
+    if (preserved)
+        *preserved = s.bound && sameAbi && bank == s.activeBank
+            && s.lifecycle.validationMode() == CommandValidationMode::Runtime;
     if (bank != s.activeBank) {
         s.activeBank = bank;
         s.sources.resize(s.snapshots().slots().size());
@@ -1074,6 +1110,8 @@ CommandValidationResult RenderPass::end()
     auto& s = *s_;
     if (const auto status = s.recording(ordinal_); !status)
         return s.result(status.diagnosticId());
+    if (sections_ && !sections_->completed())
+        return s.result("RHI-PORTABLE-SECTIONS-NOT-EXECUTED");
     const std::uint32_t end = CommandState::endMarker(s.currentPass);
     if (const auto* id = s.issue->recordOperation(nullptr, 0, &end, sizeof(end)))
         return s.result(id);
@@ -1098,7 +1136,7 @@ public:
     std::shared_ptr<CommandState> state;
 };
 
-class Encoder final : public CommandEncoderBase {
+class Encoder final : public CommandEncoderBase, public RenderPassSectionEncoding {
 public:
     explicit Encoder(std::shared_ptr<CommandState> s)
         : CommandEncoderBase(s->lifecycle), s_(std::move(s))
@@ -1113,6 +1151,30 @@ public:
     }
 
     ~Encoder() override { s_->encoderValidation = nullptr; }
+
+    void* queryInterface(std::string_view extension) noexcept override
+    {
+        return extension == RenderPassSectionEncoding::extension
+            ? static_cast<RenderPassSectionEncoding*>(this)
+            : nullptr;
+    }
+
+    rhi::Result<core::UniquePtr<RenderPassEncoder>> beginRenderPassSections(
+        const RenderPassDesc& desc, const RenderPassSectionBudget& budget) override
+    {
+        using Output = rhi::Result<core::UniquePtr<RenderPassEncoder>>;
+        if (!PortableRenderPassSections::validBudget(budget))
+            return Output::failure(Status::failure("RHI-WEBGL1-SECTION-BUDGET"));
+        // Prepare CPU recording storage before entering the pass lifecycle.
+        if (s_->passCount == passes_.size())
+            return Output::failure(Status::failure("RHI-WEBGL1-PREPARED-SECOND-PASS"));
+        auto sections =
+            core::makeUnique<PortableRenderPassSections>(*passes_[s_->passCount], budget);
+        auto pass = beginRenderPass(desc);
+        if (pass)
+            static_cast<RenderPass&>(*pass.value()).setSections(std::move(sections));
+        return pass;
+    }
 
     rhi::Result<core::UniquePtr<RenderPassEncoder>> executeBeginRenderPass(
         const RenderPassDesc& desc) override;

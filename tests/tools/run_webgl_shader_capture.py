@@ -40,6 +40,8 @@ def main():
     ap.add_argument('--recovery-gate', action='store_true')
     ap.add_argument('--extensions-only', action='store_true')
     ap.add_argument('--ordered-only', action='store_true')
+    ap.add_argument('--display-transfer-only', action='store_true')
+    ap.add_argument('--parallel-recording', action='store_true')
     ap.add_argument('--scene2d-only', action='store_true')
     ap.add_argument('--gui-only', action='store_true')
     ap.add_argument('--basic-forward-only', action='store_true')
@@ -110,6 +112,11 @@ def main():
         snapshot_product_inputs(args.directory.resolve(),args.entry,output,args.gui_only or args.basic_forward_only)
     class Handler(http.server.SimpleHTTPRequestHandler):
         def log_message(self,*unused):pass
+        def end_headers(self):
+            if args.parallel_recording:
+                self.send_header('Cross-Origin-Opener-Policy', 'same-origin')
+                self.send_header('Cross-Origin-Embedder-Policy', 'require-corp')
+            super().end_headers()
         def do_GET(self):
             if self.path=='/armed':
                 self.send_response(200 if (output/'armed').exists() else 404);self.end_headers();return
@@ -129,6 +136,8 @@ def main():
             (output/'server.json').write_text(json.dumps(dict(profile=profile.name,port=server.server_port,browser=str(args.browser),root=str(ROOT),recoveryGate=args.recovery_gate,captureFrames=args.capture_frames,extensionsOnly=args.extensions_only,orderedOnly=args.ordered_only,scene2dOnly=args.scene2d_only,guiOnly=args.gui_only,basicForwardOnly=args.basic_forward_only,conformanceClearOnly=args.conformance_clear_only,conformanceSampledOnly=args.conformance_sampled_only or args.conformance_pingpong_only,conformanceSampledVersion=2 if args.conformance_pingpong_only else 1,entry=args.entry)))
             server_state=json.loads((output/'server.json').read_text())
             server_state['conformanceStorageOnly']=args.conformance_storage_only
+            server_state['displayTransferOnly']=args.display_transfer_only
+            server_state['parallelRecording']=args.parallel_recording
             (output/'server.json').write_text(json.dumps(server_state))
             with (output/'qrenderdoc.log').open('w') as log:
                 subprocess.run([str(args.qrenderdoc),'--python',str(ROOT/'tests/tools/capture_webgl_shader_program.py')],env=env,stdout=log,stderr=log,timeout=60,check=True)
@@ -146,6 +155,8 @@ def main():
     runtime=json.loads((output/'runtime.json').read_text())
     (output/'runtime.yaml').write_text(yaml.safe_dump({k:v for k,v in runtime.items() if k!='rgba'},sort_keys=False))
     assert runtime['success'],runtime.get('diagnostic')
+    if args.parallel_recording:
+        assert runtime['workerFrames'] == runtime['frames'] > 0
     assert list(output.glob('*.rdc'))
     print('RenderDoc captured real browser program; replay/visual inspection remains required')
 

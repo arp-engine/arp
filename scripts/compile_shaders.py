@@ -3345,6 +3345,9 @@ def write_shader_reflection(source_path, module_name, spirv_path, metal_path, wg
 ShaderSrc = tuple
 
 SHADER_SOURCES = [
+    ("GpuAnimationPose", "gpu_animation_pose", "renderer/gpu_animation_pose.slang", ["sampleLocalMain", "buildPaletteMain"]),
+    ("GpuAnimationSurface", "gpu_animation_surface", "renderer/gpu_animation_surface.slang", ["writeSurfacePaletteMain"]),
+    ("GpuLocalSkinning", "gpu_local_skinning", "renderer/gpu_local_skinning.slang", ["localSkinningMain"]),
     ("JimaoWorld", "jimao_world", "examples/jimao_world.slang", ["vertexMain", "fragmentMain"]),
     ("JimaoGenerate", "jimao_generate", "examples/jimao_generate.slang", ["vertexMain", "fragmentMain"]),
     ("JimaoGeneratePost", "jimao_generate_post", "examples/jimao_generate_post.slang", ["vertexMain", "fragmentMain"]),
@@ -3407,6 +3410,8 @@ SHADER_SOURCES = [
     ("InstancedLayerSurface", "instanced_layer_surface", "renderer/instanced_layer_surface.slang", ["vertexMain", "fragmentMain"]),
     ("VertexColoredSurface", "vertex_colored_surface", "renderer/vertex_colored_surface.slang", ["vertexMain", "fragmentMain"]),
     ("DisplayTransfer", "display_transfer", "renderer/display_transfer.slang", ["vertexMain", "fragmentMain"]),
+    ("DisplayTransferVertexStream", "display_transfer_vertex_stream", "renderer/display_transfer_vertex_stream.slang", ["vertexMain", "fragmentMain"]),
+    ("PretransformedLayerSurface", "pretransformed_layer_surface", "renderer/pretransformed_layer_surface.slang", ["vertexMain", "fragmentMain"]),
     ("ScenePbr", "scene_pbr", "renderer/scene_pbr.slang", ["vertexMain", "fragmentMain"]),
     ("ScenePbrSkinned", "scene_pbr_skinned", "renderer/scene_pbr_skinned.slang", ["vertexMain", "fragmentMain"]),
     ("CloudComposite", "cloud_composite", "renderer/cloud_composite.slang", ["vertexMain", "fragmentMain"]),
@@ -3504,6 +3509,7 @@ SHADER_SOURCES = [
 SHADER_SHARED_SOURCES = (
     "renderer/layer_surface_body.slang",
     "renderer/pbr_brdf.slang",
+    "renderer/display_transfer_srgb.slang",
     "core/leaf_surface.slang",
     "core/pbr_material.slang",
     "examples/queen_surface.slang",
@@ -3522,6 +3528,8 @@ SHADER_SHARED_SOURCES = (
 
 # Shaders that need WGSL push constant binding annotation (keyed by prefix)
 WGSL_PUSH_CONSTANT_SHADERS = {
+    "display_transfer_vertex_stream",
+    "pretransformed_layer_surface",
     "jimao_source_depth_copy",
     "jimao_generate", "jimao_generate_post", "jimao_source", "jimao_source_sky", "jimao_source_effect", "jimao_source_post", "jimao_environment", "jimao_reflection",
     "jimao_world", "jimao_sky", "jimao_shadow",
@@ -3567,6 +3575,8 @@ WGSL_LEGACY_SURFACE_VERTEX_INPUT_SHADERS = {
 
 # Shaders that need WGSL vertex output location annotation (keyed by prefix)
 WGSL_VERTEX_LOCATION_SHADERS = {
+    "display_transfer_vertex_stream",
+    "pretransformed_layer_surface",
     "jimao_source_depth_copy",
     "jimao_generate", "jimao_generate_post", "jimao_source", "jimao_source_sky", "jimao_source_effect", "jimao_source_post", "jimao_environment", "jimao_reflection",
     "jimao_world", "jimao_sky", "jimao_shadow",

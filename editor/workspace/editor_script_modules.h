@@ -7,6 +7,7 @@
 #include "scene/script_component_persistence.h"
 
 namespace arp::editor {
+class EditorScriptHybridBaselines;
 
 // Immutable Editor authoring membership/source snapshot. Components remain the
 // engine's ScriptBehaviorComponent; no Editor gameplay host or runtime facade.
@@ -24,6 +25,25 @@ public:
         core::SharedPtr<script::ScriptComponentModule> module;
     };
 
+    class HybridUpdate final {
+        friend class EditorScriptModules;
+
+        struct Patch {
+            core::SharedPtr<script::ScriptComponentModule> module;
+            script::ScriptHybridSession::PreparedPatch plan;
+        };
+
+        core::pmr::Vector<Patch> patches_;
+
+    public:
+        // Validation of all owners precedes the first publication. The editor
+        // owns the synchronous boundary; no user code runs between these steps.
+        bool validate() const;
+        bool publish();
+    };
+
+    bool isHybrid() const noexcept;
+
     // Caller supplies an actual prepared domain registry. No filesystem import
     // resolver, guessed engine bindings, source concatenation or script execution.
     // root is canonical; borrowed domain services must outlive all prepared
@@ -32,7 +52,8 @@ public:
         const ProjectManifest&,
         script::ModuleRegistry&,
         core::SharedPtr<const EditorScriptModules>& destination,
-        core::pmr::String& diagnostic);
+        core::pmr::String& diagnostic,
+        EditorScriptHybridBaselines* baselines = nullptr);
 
     static bool prepareSources(const ProjectSourceSnapshot&,
         core::io::FileService&,
@@ -40,7 +61,10 @@ public:
         const ProjectManifest&,
         script::ModuleRegistry&,
         core::SharedPtr<const EditorScriptModules>& destination,
-        core::pmr::String& diagnostic);
+        core::pmr::String& diagnostic,
+        const EditorScriptModules* previous = nullptr,
+        HybridUpdate* update = nullptr,
+        EditorScriptHybridBaselines* baselines = nullptr);
 
     const core::pmr::Vector<Entry>& entries() const noexcept { return entries_; }
 
@@ -67,7 +91,10 @@ private:
         ProjectInputSnapshot&,
         SourceReader&,
         SourceVerifier&,
-        const ProjectSourceLocation*);
+        const ProjectSourceLocation*,
+        const EditorScriptModules* previous = nullptr,
+        HybridUpdate* update = nullptr,
+        EditorScriptHybridBaselines* baselines = nullptr);
     core::pmr::Vector<Entry> entries_;
     core::pmr::Vector<ProjectInputBinding> sources_;
     std::optional<ProjectSourceLocation> sourceLocation_;

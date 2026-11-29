@@ -10,8 +10,8 @@ namespace arp::resource {
 inline constexpr ResourceContractDescriptor kAudioClipContract{
     "AudioClipResource", "audio.clip/v1"};
 
-// Runtime clips are deliberately PCM-only. Decoding and resampling belong to
-// the import/package step so the audio callback never touches a codec or file.
+// Admitted clips are PCM-only. An encoded package is decoded before admission;
+// the audio callback never touches a codec or file.
 class AudioClipResource final : public ResourceBase {
 public:
     static constexpr const char* resourceTypeName() noexcept { return "AudioClipResource"; }

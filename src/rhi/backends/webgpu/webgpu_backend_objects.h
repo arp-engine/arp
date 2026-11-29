@@ -85,6 +85,16 @@ struct WebGpuRhiRegisteredResource {
 
 class WebGpuRhiResourceRegistry : public core::SharedObjectIdentity {
 public:
+    // The lookup and its borrowed entries are valid only during inspection.
+    template <class Inspect> auto inspectRegistrations(Inspect&& inspect) const
+    {
+        std::scoped_lock lock(mutex_);
+        return inspect([&](rhi::GpuResourceId id) -> const WebGpuRhiRegisteredResource* {
+            const auto found = resources_.find(id.value);
+            return found == resources_.end() ? nullptr : &found->second;
+        });
+    }
+
     /// Construct with an explicit CPU memory resource. When omitted, the
     /// process-wide default resource is used. Threaded through to the pmr
     /// resources map so a backend can bind a per-instance intent/budget
@@ -107,6 +117,15 @@ public:
     // Live scalar facts only: recording validation must not copy descriptor labels.
     std::optional<WebGpuRhiDescriptorResourceFacts> findDescriptorFacts(
         rhi::GpuResourceId id) const;
+
+    template <class Inspect> auto inspectDescriptorFacts(Inspect&& inspect) const
+    {
+        std::scoped_lock lock(mutex_);
+        return inspect([this](rhi::GpuResourceId id) {
+            return findDescriptorFactsLocked(id);
+        });
+    }
+
     // Cold destination slots; no label copy, allocation or blocking wait.
     const char* observeTransferResources(const rhi::GpuResourceId* ids,
         std::size_t count,
@@ -120,6 +139,8 @@ public:
         const WebGpuOrdinaryResourceObservation*, std::size_t count) const noexcept;
 
 private:
+    std::optional<WebGpuRhiDescriptorResourceFacts> findDescriptorFactsLocked(
+        rhi::GpuResourceId id) const;
     friend class WebGpuOriginalTextureUploadDestination;
     friend class WebGpuOriginalBufferUploadSource;
     bool tryRegisterFreshBuffer(const rhi::GpuBuffer&);
@@ -261,7 +282,8 @@ rhi::Result<arp::core::UniquePtr<rhi::RenderBundleEncoder>> createWebGpuRhiRende
     const rhi::RenderBundleDesc& desc,
     WebGpuRhiNativePayloadPolicy nativePayloadPolicy,
     const rhi::semantics::NativeBackendCapabilityContract& capabilityContract,
-    std::shared_ptr<WebGpuRhiResourceRegistry> registry);
+    std::shared_ptr<WebGpuRhiResourceRegistry> registry,
+    const WebGpuNativeDeviceLimits& deviceLimits);
 
 arp::core::UniquePtr<rhi::Swapchain> createWebGpuRhiSwapchain(const rhi::SwapchainDesc& desc,
     WebGpuRhiNativePayloadPolicy nativePayloadPolicy,

@@ -92,8 +92,11 @@ EditorCommandOutcome EditorShell::prepareSourceSceneScriptDomain()
         || !candidate.prepareScriptAuthoringSources(*sourceSceneAdmission_,
             *projectManifest_,
             EditorSceneScriptPolicy::inputs(projectRoot(), *projectManifest_).modules,
-            diagnostic))
+            diagnostic)) {
+        if (diagnostic == EditorScriptHybridBaselines::pendingDiagnostic)
+            return {true, false, EditorDiagnosticCode::None};
         return {false, false, EditorDiagnosticCode::SceneHistoryRestoreRejected};
+    }
     auto input = EditorSceneScriptPolicy::inputs(projectRoot(), *projectManifest_);
     input.sources = sourceSceneAdmission_;
     if (!EditorSceneScriptCodec::encode(candidate, input, verified, diagnostic))
@@ -157,6 +160,9 @@ EditorCommandOutcome EditorShell::completeSourceSceneAuthoring()
 
         outcome = execute(intent.command);
     }
+    if (outcome.success && !outcome.stateChanged
+        && std::holds_alternative<PrepareSceneScriptAuthoringCommand>(intent.command))
+        return {true, false, EditorDiagnosticCode::None};
     if (!outcome.success)
         return fail("EDITOR-SCRIPT-SOURCE-MUTATION-REJECTED");
     projectIo_->published();

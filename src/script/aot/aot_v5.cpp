@@ -309,8 +309,12 @@ ScriptResult validateManifestModule(const AotPackageManifestModuleV5& module,
         || !validSha256(descriptor.hostContractHash) || descriptor.semanticAbiVersion == 0u
         || descriptor.entryAbiVersion != kDirectNativeEntryAbiVersion
         || !hasAotPlatform(descriptor.platforms, requiredPlatform)
-        || !explicitBudget(descriptor.budget) || module.functions.empty()
-        || (module.globalCount != 0u && module.moduleInitFunctionId.empty())) {
+        || !explicitBudget(descriptor.budget)
+        || (module.functions.empty() && module.hybridCompatibilityHash.empty())
+        || (!module.hybridCompatibilityHash.empty()
+            && !validSha256(module.hybridCompatibilityHash.c_str()))
+        || (module.globalCount != 0u && module.moduleInitFunctionId.empty()
+            && module.hybridCompatibilityHash.empty())) {
         return invalid("AOT v5 manifest module contract is incomplete");
     }
     for (std::size_t index = 0; index < module.pluginDependencies.size(); ++index) {
@@ -340,6 +344,9 @@ ScriptResult validateManifestModule(const AotPackageManifestModuleV5& module,
     }
     for (std::size_t index = 0; index < module.functions.size(); ++index) {
         const auto& function = module.functions[index];
+        if (!module.hybridCompatibilityHash.empty()
+            && !validSha256(function.implementationHash.c_str()))
+            return invalid("ARP-HYBRID-INVALID-IMPLEMENTATION-HASH");
         if (function.functionId.empty() || function.functionIdentity.empty()
             || !validSha256(function.signatureHash.c_str()) || function.entrySymbol.empty()
             || function.entryAbiVersion != kDirectNativeEntryAbiVersion
@@ -673,7 +680,12 @@ bool DirectNativeExecutionContext::enterFunction(const char* functionId, VmError
         memoryLimitExceeded(*this, error);
         return false;
     }
-    if (budget.recursionLimit == 0u || recursionDepth >= budget.recursionLimit) {
+    if (executionSession) {
+        if (executionSession->tryEnterFrame())
+            return true;
+    }
+    if (executionSession || budget.recursionLimit == 0u
+        || recursionDepth >= budget.recursionLimit) {
         if (error != nullptr) {
             error->code = ScriptDiagnosticCode::RecursionLimitExceeded;
             error->message = "DirectNative recursion budget exceeded";
@@ -687,6 +699,7 @@ bool DirectNativeExecutionContext::enterFunction(const char* functionId, VmError
 
 bool DirectNativeExecutionContext::ensureGlobals(std::size_t count, VmError* error)
 {
+    auto& globals = globalValues();
     if (memoryLimitReached(*this)) {
         memoryLimitExceeded(*this, error);
         return false;
@@ -1217,6 +1230,10 @@ void DirectNativeExecutionContext::releaseContinuationFrame(std::size_t frameByt
 
 void DirectNativeExecutionContext::leaveFunction() noexcept
 {
+    if (executionSession) {
+        executionSession->leaveFrame();
+        return;
+    }
     if (recursionDepth != 0u) {
         --recursionDepth;
     }
@@ -1231,7 +1248,8 @@ bool DirectNativeExecutionContext::beginOperation(
     }
     if (resume.commitState == 2u && resume.pc == pc)
         resume.commitState = 0u;
-    if (remainingInstructions == 0u) {
+    auto& instructions = remainingInstructionBudget();
+    if (instructions == 0) {
         if (error != nullptr) {
             error->code = ScriptDiagnosticCode::ExecutionBudgetExceeded;
             error->message = "DirectNative instruction budget exceeded";
@@ -1239,7 +1257,7 @@ bool DirectNativeExecutionContext::beginOperation(
         }
         return false;
     }
-    --remainingInstructions;
+    --instructions;
     resume.pc = pc;
     if (operationBoundary != nullptr
         && !operationBoundary(operationBoundaryUserData, functionId, pc, resume, error)) {
@@ -1457,8 +1475,9 @@ bool DirectNativeExecutionContext::synchronizeMemoryRootsForOwner(const void* ow
     } else {
         maxVisitedValues += budget.maxContainerValues;
     }
-    if (!memoryAccountant->synchronizeOwner(&globalMemoryRootOwnerToken,
-            globals,
+    if (!memoryAccountant->synchronizeOwner(
+            sharedGlobalMemoryRootOwner ? sharedGlobalMemoryRootOwner : &globalMemoryRootOwnerToken,
+            globalValues(),
             nullptr,
             0u,
             nullptr,
@@ -1471,7 +1490,7 @@ bool DirectNativeExecutionContext::synchronizeMemoryRootsForOwner(const void* ow
         return false;
     }
     if (!memoryAccountant->synchronizeOwner(owner,
-            globals,
+            globalValues(),
             spans,
             spanCount,
             captures,
@@ -1490,6 +1509,11 @@ void DirectNativeExecutionContext::releaseMemoryRoots(const void* owner) noexcep
 {
     if (memoryAccountant != nullptr)
         memoryAccountant->releaseOwner(owner);
+}
+
+Value makeDirectNativeModuleReferenceV5(core::pmr::String moduleId)
+{
+    return Value{DirectNativeModuleReferenceV5{std::move(moduleId)}};
 }
 
 bool DirectNativeExecutionContext::transferMemoryRoots(
@@ -1552,10 +1576,14 @@ ScriptResult validateAotModuleV5(const AotModuleDescriptorV5& module, AotPlatfor
     if (!explicitBudget(module.budget)) {
         return invalid("AOT v5 module requires explicit non-zero budgets");
     }
-    if (module.functions == nullptr || module.functionCount == 0u) {
+    if (present(module.hybridCompatibilityHash) && !validSha256(module.hybridCompatibilityHash))
+        return invalid("ARP-HYBRID-INVALID-COMPATIBILITY-HASH");
+    if ((module.functionCount != 0u && module.functions == nullptr)
+        || (module.functionCount == 0u && !present(module.hybridCompatibilityHash))) {
         return invalid("AOT v5 module has no DirectNative functions");
     }
-    if (module.globalCount != 0u && !present(module.moduleInitFunctionId)) {
+    if (module.globalCount != 0u && !present(module.moduleInitFunctionId)
+        && !present(module.hybridCompatibilityHash)) {
         return invalid("AOT v5 module globals require an initializer identity");
     }
     if (module.dependencyCount != 0u && module.dependencies == nullptr) {
@@ -1578,6 +1606,9 @@ ScriptResult validateAotModuleV5(const AotModuleDescriptorV5& module, AotPlatfor
         }
     }
     for (std::size_t index = 0; index < module.functionCount; ++index) {
+        if (present(module.hybridCompatibilityHash)
+            && !validSha256(module.functions[index].implementationHash))
+            return invalid("ARP-HYBRID-INVALID-IMPLEMENTATION-HASH");
         const auto functionResult = validateFunction(module.functions[index]);
         if (!functionResult.ok()) {
             return functionResult;
@@ -1714,8 +1745,9 @@ ScriptResult validateAotPackageManifestV5(
     return ScriptResult::success();
 }
 
-ScriptResult ScriptAotPackageRegistry::registerPackage(
-    const AotPackageDescriptorV5& package, std::shared_ptr<void> owner)
+ScriptResult ScriptAotPackageRegistry::registerPackage(const AotPackageDescriptorV5& package,
+    std::shared_ptr<void> owner,
+    std::size_t mappedMemoryBytes)
 {
     const auto validation = validateAotPackageV5(package, currentAotPlatform());
     if (!validation.ok()) {
@@ -1745,7 +1777,7 @@ ScriptResult ScriptAotPackageRegistry::registerPackage(
         return ScriptResult::failure(ScriptDiagnosticCode::AotDuplicateEntry,
             text("AOT v5 package identity is already registered"));
     }
-    entries_.push_back({&package, std::move(owner)});
+    entries_.push_back({&package, std::move(owner), mappedMemoryBytes});
     return ScriptResult::success();
 }
 
@@ -1787,6 +1819,16 @@ std::shared_ptr<void> ScriptAotPackageRegistry::findOwner(const char* packageIde
             return entry.owner;
     }
     return {};
+}
+
+std::size_t ScriptAotPackageRegistry::mappedMemoryBytes(const char* packageIdentity) const noexcept
+{
+    if (!present(packageIdentity))
+        return 0;
+    for (const auto& entry : entries_)
+        if (std::strcmp(entry.package->packageIdentity, packageIdentity) == 0)
+            return entry.mappedMemoryBytes;
+    return 0;
 }
 
 bool ScriptAotPackageRegistry::registerCallback(
@@ -2168,6 +2210,9 @@ ScriptResult createAotOnlyModuleInstanceV5(const ScriptAotPackageRegistry& regis
     if (!validation.ok()) {
         return validation;
     }
+    for (std::uint32_t index = 0; index < package->moduleCount; ++index)
+        if (present(package->modules[index].hybridCompatibilityHash))
+            return invalid("ARP-AOT-ONLY-HYBRID-PACKAGE-REQUIRES-SESSION");
     output.packageIdentity = packageIdentity;
     output.moduleId = moduleId;
     output.module = module;

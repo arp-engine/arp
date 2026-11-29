@@ -1,5 +1,6 @@
 #include "rhi/backends/vulkan/vulkan_native_commands.h"
 
+#include "core/diagnostics/cpu_trace.h"
 #include "core/memory/cpu_allocator.h"
 #include "rhi/backends/vulkan/vulkan_attachment_operations.h"
 #include "rhi/backends/vulkan/vulkan_backend_objects.h"
@@ -9,6 +10,7 @@
 #include "rhi/backends/vulkan/vulkan_original_graphics_pipeline.h"
 #include "rhi/backends/vulkan/vulkan_query_pool.h"
 #include "rhi/backends/vulkan/vulkan_render_pass_storage.h"
+#include "rhi/backends/vulkan/vulkan_queue_call_timing.h"
 #include "rhi/backends/vulkan/vulkan_runtime.h"
 #include "rhi/backends/vulkan/vulkan_texture_descriptor.h"
 #include "rhi/frontend/command/command_attachment_validation.h"
@@ -288,6 +290,12 @@ VkImageAspectFlags aspectFor(rhi::TextureAspect aspect)
 
 using ReusableCommandResources = VulkanRhiCommandDomain::ReusableCommandResources;
 
+bool graphicsSectionStorageReuseEnabled()
+{
+    static const bool enabled = std::getenv("ARP_VULKAN_DISABLE_SECTION_STORAGE_REUSE") == nullptr;
+    return enabled;
+}
+
 void destroyReusableCommandResources(
     const VulkanRhiRuntime& runtime, ReusableCommandResources resources)
 {
@@ -301,6 +309,7 @@ bool acquireReusableFence(const std::shared_ptr<VulkanRhiRuntime>& runtime,
     VkFence& fence,
     core::pmr::String& diagnostics)
 {
+    ARP_CPU_TRACE("vk.fence.recycle");
     diagnostics.clear();
     if (!runtime)
         return false;
@@ -358,8 +367,10 @@ bool acquireReusableCommandResources(const std::shared_ptr<VulkanRhiRuntime>& ru
     std::uint32_t family,
     VkCommandPool& pool,
     VkCommandBuffer& buffer,
-    core::pmr::String& diagnostics)
+    core::pmr::String& diagnostics,
+    bool graphicsSection = false)
 {
+    ARP_CPU_TRACE("vk.encoder.recycle");
     diagnostics.clear();
     if (!runtime)
         return false;
@@ -367,7 +378,9 @@ bool acquireReusableCommandResources(const std::shared_ptr<VulkanRhiRuntime>& ru
         diagnostics = id;
         return false;
     }
-    for (auto& cached : runtime->commandDomain().reusableCommands) {
+    auto& slots = graphicsSection ? runtime->commandDomain().reusableGraphicsSections
+                                  : runtime->commandDomain().reusableCommands;
+    for (auto& cached : slots) {
         if (!cached.commandPool || cached.queueFamilyIndex != family)
             continue;
         const auto reset = vulkanNativeCommandsFunctionFrom<PFN_vkResetCommandPool>(
@@ -391,12 +404,15 @@ bool acquireReusableCommandResources(const std::shared_ptr<VulkanRhiRuntime>& ru
 void releaseReusableCommandResources(const std::shared_ptr<VulkanRhiRuntime>& runtime,
     std::uint32_t family,
     VkCommandPool pool,
-    VkCommandBuffer buffer)
+    VkCommandBuffer buffer,
+    bool graphicsSection = false)
 {
     if (!runtime || !pool)
         return;
-    if (!runtime->commandDomain().ownerDiagnostic())
-        for (auto& slot : runtime->commandDomain().reusableCommands)
+    auto& slots = graphicsSection ? runtime->commandDomain().reusableGraphicsSections
+                                  : runtime->commandDomain().reusableCommands;
+    if (buffer && !runtime->commandDomain().ownerDiagnostic() && !runtime->deviceLost())
+        for (auto& slot : slots)
             if (!slot.commandPool) {
                 slot = {pool, buffer, family};
                 return;
@@ -407,6 +423,10 @@ void releaseReusableCommandResources(const std::shared_ptr<VulkanRhiRuntime>& ru
 void clearReusableCommandResources(const VulkanRhiRuntime& runtime)
 {
     for (auto& cached : runtime.commandDomain().reusableCommands) {
+        destroyReusableCommandResources(runtime, cached);
+        cached = {};
+    }
+    for (auto& cached : runtime.commandDomain().reusableGraphicsSections) {
         destroyReusableCommandResources(runtime, cached);
         cached = {};
     }
@@ -464,6 +484,7 @@ void publishCompletedTimingPool(const VulkanRhiRuntime& runtime,
 
 void retireCompletedSubmittedCommands(const VulkanRhiRuntime& runtime)
 {
+    ARP_CPU_TRACE("vk.retire_commands");
     if (runtime.commandDomain().ownerDiagnostic())
         return;
     auto& commands = runtime.commandDomain().submitted;
@@ -481,9 +502,14 @@ std::shared_ptr<VulkanRhiNativeCommandPayload>* retainSubmittedCommandForAsyncRe
     std::shared_ptr<VulkanRhiNativeCommandPayload> command,
     std::pmr::string& diagnostics)
 {
-    retireCompletedSubmittedCommands(runtime);
     auto& commands = runtime.commandDomain().submitted;
-    const auto slot = std::find(commands.begin(), commands.end(), nullptr);
+    auto slot = std::find(commands.begin(), commands.end(), nullptr);
+    // Admission already polled the owner domain. Poll again only if intervening
+    // work used the last free slot before the native submission boundary.
+    if (slot == commands.end()) {
+        retireCompletedSubmittedCommands(runtime);
+        slot = std::find(commands.begin(), commands.end(), nullptr);
+    }
     if (slot == commands.end()) {
         diagnostics = "RHI-VULKAN-SUBMISSION-RETIREMENT-CAPACITY";
         return nullptr;
@@ -507,6 +533,72 @@ bool asyncSubmittedCommandRetirementHasCapacity(
 
 } // namespace
 
+void VulkanRhiNativeCommandPayload::Impl::prepareGraphicsSectionStorage(
+    std::uint32_t maxOwners, std::uint32_t maxObservations)
+{
+    maxResourceOwners = maxOwners;
+    maxSectionIndexObservations = maxObservations;
+    // A scoped quota must account for its own recording allocations. Cache only
+    // globally charged storage so device idle memory cannot retain a caller's quota.
+    sectionStorageCacheable = graphicsSectionStorageReuseEnabled()
+        && !device.commandDomain().ownerDiagnostic() && !core::currentCpuMemoryQuota();
+    if (sectionStorageCacheable) {
+        for (auto& cached : device.commandDomain().reusableSectionStorage) {
+            if (cached.ownerLimit != maxOwners || cached.observationLimit != maxObservations)
+                continue;
+            ARP_CPU_TRACE("vk.sections.reuse_cpu_storage");
+            retainedResources.swap(cached.owners);
+            resourceOwnerIndex.swap(cached.ownerIndex);
+            sectionIndexContents.swap(cached.indexObservations);
+            resourceOwnerCapacity = std::exchange(cached.ownerLimit, 0u);
+            cached.observationLimit = 0u;
+            return;
+        }
+    }
+    ARP_CPU_TRACE("vk.sections.allocate_cpu_storage");
+    reserveResourceOwners(maxOwners);
+    sectionIndexContents.reserve(maxObservations);
+}
+
+void VulkanRhiNativeCommandPayload::Impl::recycleGraphicsSectionStorage() noexcept
+{
+    if (!sectionStorageCacheable || !resourceOwnerCapacity
+        || device.commandDomain().ownerDiagnostic() || device.deviceLost()
+        || (sectionConsumed && !sectionRetired))
+        return;
+    auto budget = VulkanRhiCommandDomain::GraphicsSectionStorage::maxCachedBytes;
+    const auto charge = [&budget](const auto& values) {
+        constexpr auto elementSize = sizeof(*values.data());
+        if (values.capacity() > budget / elementSize)
+            return false;
+        budget -= values.capacity() * elementSize;
+        return true;
+    };
+    if (!charge(retainedResources) || !charge(resourceOwnerIndex) || !charge(sectionIndexContents))
+        return;
+    for (auto& cached : device.commandDomain().reusableSectionStorage) {
+        if (cached.ownerLimit)
+            continue;
+        // Remove hash entries in reverse insertion order. Each entry's original
+        // probe chain still contains all owners that preceded it.
+        for (auto remaining = retainedResources.size(); remaining > 0u; --remaining) {
+            const auto index = remaining - 1u;
+            auto bucket = resourceOwnerBucket(retainedResources[index].get());
+            while (resourceOwnerIndex[bucket] != index)
+                bucket = (bucket + 1u) % resourceOwnerIndex.size();
+            resourceOwnerIndex[bucket] = noResourceOwner;
+        }
+        retainedResources.clear();
+        sectionIndexContents.clear();
+        cached.owners.swap(retainedResources);
+        cached.ownerIndex.swap(resourceOwnerIndex);
+        cached.indexObservations.swap(sectionIndexContents);
+        cached.ownerLimit = resourceOwnerCapacity;
+        cached.observationLimit = maxSectionIndexObservations;
+        return;
+    }
+}
+
 VulkanRhiNativeCommandPayload::VulkanRhiNativeCommandPayload(core::UniquePtr<Impl> impl)
     : impl_(std::move(impl))
 {}
@@ -514,6 +606,15 @@ VulkanRhiNativeCommandPayload::VulkanRhiNativeCommandPayload(core::UniquePtr<Imp
 VulkanRhiNativeCommandPayload::~VulkanRhiNativeCommandPayload()
 {
     if (!impl_) {
+        return;
+    }
+    if (impl_->graphicsSection) {
+        impl_->recycleGraphicsSectionStorage();
+        releaseReusableCommandResources(impl_->deviceOwner,
+            impl_->device.graphicsQueueFamilyIndex(),
+            impl_->commandPool,
+            impl_->commandBuffer,
+            true);
         return;
     }
     auto* waitForFences = vulkanNativeCommandsFunctionFrom<PFN_vkWaitForFences>(
@@ -574,6 +675,11 @@ VulkanRhiNativeCommandPayload::~VulkanRhiNativeCommandPayload()
             destroyQueryPool(impl_->device.logicalDevice(), impl_->timestampQueryPool, nullptr);
         }
     }
+    if (!impl_->submitted)
+        for (const auto& section : impl_->graphicsSections)
+            if (section)
+                section->impl_->sectionRetired = true;
+    impl_->graphicsSections.fill({});
     if (!impl_->originalRenderPassBorrowed)
         destroyVulkanRhiNativeRenderPassResources(impl_->device, impl_->activeRenderPass);
     for (std::uint32_t index = 0; index < impl_->retainedRenderPassCount; ++index) {
@@ -623,6 +729,13 @@ rhi::GpuCompletionKind VulkanRhiNativeCommandPayload::kind() const noexcept
 
 rhi::GpuCompletionObservation VulkanRhiNativeCommandPayload::poll() const noexcept
 {
+    if (impl_ && impl_->device.commandDomain().ownerDiagnostic()) {
+        const auto state = impl_->publishedCompletion.load(std::memory_order_acquire);
+        return {state,
+            state == rhi::GpuCompletionState::Failed
+                ? rhi::Status::failure("RHI-VULKAN-COMPLETION-UNPROVEN")
+                : rhi::Status::success()};
+    }
     auto* self = const_cast<VulkanRhiNativeCommandPayload*>(this);
     if (self->submittedFenceCompleted()) {
         retireCompletedVulkanRhiSubmittedCommands(impl_->device);
@@ -752,11 +865,14 @@ bool VulkanRhiNativeCommandPayload::waitSubmittedFenceUntil(
     }
     const auto remaining =
         std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - beforeWait).count();
-    const auto waited = waitForFences(impl_->device.logicalDevice(),
-        1,
-        &impl_->submitFence,
-        VK_TRUE,
-        static_cast<std::uint64_t>(remaining));
+    const auto waited = [&] {
+        ARP_CPU_TRACE("vk.call.vkWaitForFences");
+        return waitForFences(impl_->device.logicalDevice(),
+            1,
+            &impl_->submitFence,
+            VK_TRUE,
+            static_cast<std::uint64_t>(remaining));
+    }();
     impl_->device.captureOriginalDeviceLoss(waited);
     if (waited != VK_SUCCESS) {
         if (waited != VK_TIMEOUT && impl_->originalBindlessCustody) {
@@ -831,6 +947,10 @@ void VulkanRhiNativeCommandPayload::resolveSubmittedCompletion()
     // Both retained commands and private ordinary cold preparation use this
     // same native owner array. Actual completion retires its objects before
     // any original source ownership can be released.
+    for (const auto& section : impl_->graphicsSections)
+        if (section)
+            section->impl_->sectionRetired = true;
+    impl_->graphicsSections.fill({});
     for (std::uint32_t i = 0u; i < impl_->retainedRenderPassCount; ++i)
         destroyVulkanRhiNativeRenderPassResources(impl_->device, impl_->retainedRenderPasses[i]);
     impl_->retainedRenderPassCount = 0u;
@@ -979,6 +1099,11 @@ void VulkanRhiNativeCommandPayload::resolveSubmittedCompletion()
     impl_->indexedSnapshots.clear();
     impl_->indexedFaultLatches.clear();
     impl_->submittedTimeline = {};
+    impl_->publishedCompletion.store(
+        impl_->originalSubmissionUnproven || impl_->recordingStorageFailure
+            ? rhi::GpuCompletionState::Failed
+            : rhi::GpuCompletionState::Completed,
+        std::memory_order_release);
 }
 
 void VulkanRhiNativeCommandPayload::resolveBindlessFaultReadbacks()
@@ -1060,6 +1185,15 @@ bool VulkanRhiNativeCommandPayload::retainIndexedSnapshot(
 const char* VulkanRhiNativeCommandPayload::retainIndexContent(
     const rhi::GpuBuffer::InitializedIndexContent& content) noexcept
 {
+    if (impl_ && impl_->graphicsSection) {
+        if (const auto* id = content.diagnostic())
+            return id;
+        auto& saved = impl_->sectionIndexContents;
+        if (saved.size() >= impl_->maxSectionIndexObservations)
+            return "RHI-VULKAN-GRAPHICS-SECTION-INDEX-CAPACITY";
+        saved.push_back(content);
+        return nullptr;
+    }
     if (!impl_ || !impl_->recordingRetention)
         return "RHI-INDEX-CONTENT-RETENTION-MISSING";
     return impl_->recordingRetention->retainIndexContent(content);
@@ -1272,6 +1406,14 @@ const char* VulkanRhiNativeCommandPayload::retainResources(
         ++impl_->retainedResourceReferenceCount;
         return nullptr;
     }
+    if (count == 1u) {
+        const auto index = impl_->findResourceOwner(payloads[0]);
+        if (index != Impl::noResourceOwner) {
+            impl_->lastRetainedResourceIndex = index;
+            ++impl_->retainedResourceReferenceCount;
+            return nullptr;
+        }
+    }
     try {
         // Preflight all owners before publishing any part of the batch. The
         // uncommon multi-owner input duplicate scan owns no temporary storage.
@@ -1322,7 +1464,9 @@ const char* VulkanRhiNativeCommandPayload::retainResources(
 
 const core::MutationJournal* VulkanRhiNativeCommandPayload::recordingJournal() const noexcept
 {
-    return impl_ ? impl_->retainedResourceStates.get() : nullptr;
+    if (!impl_)
+        return nullptr;
+    return impl_->graphicsSection ? impl_->sectionJournal : impl_->retainedResourceStates.get();
 }
 
 void VulkanRhiNativeCommandPayload::observeFrameSerial(std::uint64_t frameSerial)
@@ -1730,7 +1874,9 @@ bool VulkanRhiNativeCommandPayload::bindSwapchainFrameSync(
     impl_->hasSwapchainFrameSync = true;
     impl_->waitSemaphore = waitSemaphore;
     impl_->signalSemaphore = signalSemaphore;
-    impl_->waitStageMask = stageFor(firstUseState);
+    impl_->waitStageMask = syncState->deferredAcquire()
+        ? VkPipelineStageFlags{VK_PIPELINE_STAGE_ALL_COMMANDS_BIT}
+        : stageFor(firstUseState);
     impl_->swapchainFrameSyncState = std::move(syncState);
     impl_->frameSerial = std::max(impl_->frameSerial, frameSerial);
     return true;
@@ -1794,7 +1940,7 @@ bool VulkanRhiNativeCommandPayload::recordValidatedOriginalImageBarrier(
         diagnostics = "Vulkan RHI native image barrier requires a native image payload";
         return false;
     }
-    const auto sourceStages = desc.sourceStages == rhi::PipelineStage::None
+    auto sourceStages = desc.sourceStages == rhi::PipelineStage::None
         ? stageFor(desc.before)
         : stageMaskFor(desc.sourceStages);
     const auto destinationStages = desc.destinationStages == rhi::PipelineStage::None
@@ -1804,6 +1950,12 @@ bool VulkanRhiNativeCommandPayload::recordValidatedOriginalImageBarrier(
         diagnostics = "RHI-VULKAN-IMAGE-BARRIER-STAGE-MASK-INVALID";
         return false;
     }
+    // The initial layout transition must follow the acquire semaphore even
+    // when the previous layout is Undefined and there are no prior accesses.
+    if (desc.before == rhi::ResourceState::Undefined && impl_->swapchainFrameSyncState
+        && impl_->swapchainFrameSyncState->deferredAcquire()
+        && image.backendVulkanSwapchainFrameSyncAvailable())
+        sourceStages = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     const auto& range = desc.textureSubresources;
     VkImageMemoryBarrier barrier{};
     barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
@@ -3436,6 +3588,7 @@ bool VulkanRhiNativeCommandPayload::recordTimestamp(
 
 bool VulkanRhiNativeCommandPayload::end(std::pmr::string& diagnostics)
 {
+    ARP_CPU_TRACE("vk.encoder.end");
     const auto refuseProfiling = [&](const char* id) {
         if (impl_ && impl_->internalProfiling) {
             impl_->internalTimingFailure = id;
@@ -3518,7 +3671,10 @@ bool VulkanRhiNativeCommandPayload::end(std::pmr::string& diagnostics)
         if (impl_->stats)
             ++impl_->stats->nativeCommandBufferEndCount;
     }
-    const auto ended = endCommandBuffer(impl_->commandBuffer);
+    const auto ended = [&] {
+        ARP_CPU_TRACE("vk.call.vkEndCommandBuffer");
+        return endCommandBuffer(impl_->commandBuffer);
+    }();
     if (ended != VK_SUCCESS) {
         if (impl_->internalProfiling) {
             impl_->device.captureOriginalDeviceLoss(ended);
@@ -3575,6 +3731,7 @@ bool VulkanRhiNativeCommandPayload::submit(const VulkanRhiTimelineSubmitInfo& ti
     std::pmr::string& diagnostics,
     bool* acceptedThisAttempt)
 {
+    ARP_CPU_TRACE("vk.submit");
     if (const auto* id = ordinaryTextureUploadThreadDiagnostic()) {
         if (acceptedThisAttempt)
             *acceptedThisAttempt = false;
@@ -3817,8 +3974,10 @@ bool VulkanRhiNativeCommandPayload::submit(const VulkanRhiTimelineSubmitInfo& ti
     impl_->submittedTimeline = timeline;
     if (impl_->recordingRetention)
         (void)impl_->recordingRetention->markSubmitted();
-    const auto submitted =
-        queueSubmit(impl_->device.graphicsQueue(), 1, &submitInfo, impl_->submitFence);
+    const auto submitted = timeVulkanQueueCall("submit", impl_->frameSerial, [&] {
+        ARP_CPU_TRACE("vk.call.vkQueueSubmit");
+        return queueSubmit(impl_->device.graphicsQueue(), 1, &submitInfo, impl_->submitFence);
+    });
     impl_->device.captureOriginalDeviceLoss(submitted);
     if (submitted != VK_SUCCESS) {
         impl_->submitted = true;
@@ -3937,6 +4096,7 @@ std::shared_ptr<VulkanRhiNativeCommandPayload> createVulkanRhiNativeCommandPaylo
     const rhi::CommandEncoderDesc& retention,
     const VulkanRhiRecordingStorageLimits* storage)
 {
+    ARP_CPU_TRACE("vk.encoder.create");
     if (storage) {
         if (const auto* id = storage->diagnostic()) {
             diagnostics = id;
@@ -3985,6 +4145,7 @@ std::shared_ptr<VulkanRhiNativeCommandPayload> createVulkanRhiNativeCommandPaylo
     std::shared_ptr<VulkanRhiNativeCommandPayload> payload;
     std::optional<core::CpuMemoryQuotaScope> queryScope;
     try {
+        ARP_CPU_TRACE("vk.encoder.reserve_metadata");
         core::UniquePtr<rhi::common::CommandRetentionStorage> queryRetention;
         if (retention.maxIndexContentObservations || retention.maxIndexContentMetadataBytes) {
             if (storage) {
@@ -4118,6 +4279,7 @@ std::shared_ptr<VulkanRhiNativeCommandPayload> createVulkanRhiNativeCommandPaylo
     if (!reused && !diagnostics.empty())
         return {};
     if (!reused) {
+        ARP_CPU_TRACE("vk.encoder.allocate");
         VkCommandPoolCreateInfo poolInfo{};
         poolInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
         poolInfo.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
@@ -4152,7 +4314,10 @@ std::shared_ptr<VulkanRhiNativeCommandPayload> createVulkanRhiNativeCommandPaylo
     VkCommandBufferBeginInfo beginInfo{};
     beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    const auto began = beginCommandBuffer(commandBuffer, &beginInfo);
+    const auto began = [&] {
+        ARP_CPU_TRACE("vk.call.vkBeginCommandBuffer");
+        return beginCommandBuffer(commandBuffer, &beginInfo);
+    }();
     if (began != VK_SUCCESS) {
         destroyReusableCommandResources(device,
             {
@@ -4328,6 +4493,8 @@ bool adoptSwapchainFrameSync(VulkanRhiNativeCommandPayload::Impl& impl,
     impl.waitSemaphore = waitSemaphore;
     impl.signalSemaphore = signalSemaphore;
     impl.swapchainFrameSyncState = colorTarget.backendVulkanSwapchainFrameSyncState();
+    if (impl.swapchainFrameSyncState && impl.swapchainFrameSyncState->deferredAcquire())
+        impl.waitStageMask = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     impl.frameSerial = std::max(impl.frameSerial, colorTarget.backendVulkanSwapchainFrameSerial());
     return true;
 }
@@ -4428,7 +4595,8 @@ void destroyVulkanRhiNativeRenderPassResources(
 bool VulkanRhiNativeCommandPayload::recordRenderPassBegin(const rhi::RenderPassDesc& desc,
     const std::pmr::vector<std::shared_ptr<VulkanRhiNativeResourcePayload>>& colorTargets,
     const VulkanRhiNativeResourcePayload* depthTarget,
-    std::pmr::string& diagnostics)
+    std::pmr::string& diagnostics,
+    bool secondaryContents)
 {
     const auto operations = rhi::semantics::validateRenderPassAttachmentOperations(desc);
     if (!operations.success) {
@@ -4443,6 +4611,15 @@ bool VulkanRhiNativeCommandPayload::recordRenderPassBegin(const rhi::RenderPassD
         diagnostics = "Vulkan RHI native render pass is already active";
         return false;
     }
+    if (secondaryContents
+        && (!desc.subpasses.empty() || desc.layeredRendering || impl_->device.syntheticRuntime()
+            || impl_->recordingStorage || impl_->sectionEpoch == UINT64_MAX)) {
+        diagnostics = "RHI-VULKAN-GRAPHICS-SECTIONS-PASS-UNSUPPORTED";
+        return false;
+    }
+    impl_->secondaryContents = secondaryContents;
+    if (secondaryContents)
+        ++impl_->sectionEpoch;
     const bool depthOnlyRenderPass =
         desc.colorAttachments.empty() && desc.hasDepthStencilAttachment;
     if (desc.colorAttachments.empty() && !depthOnlyRenderPass) {
@@ -4836,7 +5013,10 @@ bool VulkanRhiNativeCommandPayload::recordRenderPassBegin(const rhi::RenderPassD
         beginInfo.renderArea.extent = {extent.width, extent.height};
         beginInfo.clearValueCount = totalAttachments;
         beginInfo.pClearValues = clearValues.data();
-        cmdBeginRenderPass(impl_->commandBuffer, &beginInfo, VK_SUBPASS_CONTENTS_INLINE);
+        cmdBeginRenderPass(impl_->commandBuffer,
+            &beginInfo,
+            secondaryContents ? VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS
+                              : VK_SUBPASS_CONTENTS_INLINE);
 
         impl_->activeRenderPass = std::move(resources);
         if (impl_->stats) {
@@ -5026,13 +5206,193 @@ bool VulkanRhiNativeCommandPayload::recordRenderPassBegin(const rhi::RenderPassD
     beginInfo.renderArea.extent = {extent.width, extent.height};
     beginInfo.clearValueCount = attachmentCount;
     beginInfo.pClearValues = clearValues.data();
-    cmdBeginRenderPass(impl_->commandBuffer, &beginInfo, VK_SUBPASS_CONTENTS_INLINE);
+    cmdBeginRenderPass(impl_->commandBuffer,
+        &beginInfo,
+        secondaryContents ? VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS
+                          : VK_SUBPASS_CONTENTS_INLINE);
 
     impl_->activeRenderPass = std::move(resources);
     if (impl_->stats) {
         ++impl_->stats->nativeCommandBufferRecordCount;
         ++impl_->stats->nativeRenderPassBeginRecordCount;
     }
+    return true;
+}
+
+std::shared_ptr<VulkanRhiNativeCommandPayload> VulkanRhiNativeCommandPayload::createGraphicsSection(
+    std::uint32_t maxOwners,
+    std::uint32_t maxIndexObservations,
+    const core::MutationJournal* passJournal,
+    std::pmr::string& diagnostics)
+{
+    ARP_CPU_TRACE("vk.sections.create");
+    if (!impl_ || !impl_->recording || !impl_->secondaryContents || impl_->graphicsSection
+        || !impl_->activeRenderPass.renderPass) {
+        diagnostics = "RHI-VULKAN-GRAPHICS-SECTION-ADMISSION";
+        return {};
+    }
+    if (!maxOwners || !impl_->maxResourceOwners || maxOwners > *impl_->maxResourceOwners) {
+        diagnostics = "RHI-VULKAN-GRAPHICS-SECTION-OWNER-CAPACITY";
+        return {};
+    }
+    if (impl_->issuedGraphicsSectionCount == maxGraphicsSections) {
+        diagnostics = "RHI-VULKAN-GRAPHICS-SECTION-COMMAND-POOL-CAPACITY";
+        return {};
+    }
+    if (maxIndexObservations > impl_->maxSectionIndexObservations) {
+        diagnostics = "RHI-VULKAN-GRAPHICS-SECTION-INDEX-CAPACITY";
+        return {};
+    }
+    auto& device = impl_->device;
+    const auto pool = vulkanNativeCommandsFunctionFrom<PFN_vkCreateCommandPool>(
+        device.getDeviceProcAddr("vkCreateCommandPool"));
+    const auto allocate = vulkanNativeCommandsFunctionFrom<PFN_vkAllocateCommandBuffers>(
+        device.getDeviceProcAddr("vkAllocateCommandBuffers"));
+    const auto begin = vulkanNativeCommandsFunctionFrom<PFN_vkBeginCommandBuffer>(
+        device.getDeviceProcAddr("vkBeginCommandBuffer"));
+    if (!pool || !allocate || !begin || !device.getDeviceProcAddr("vkDestroyCommandPool")) {
+        diagnostics = "RHI-VULKAN-GRAPHICS-SECTION-ENTRYPOINTS";
+        return {};
+    }
+    std::shared_ptr<VulkanRhiNativeCommandPayload> section;
+    try {
+        rhi::CommandEncoderDesc reservation;
+        auto state = core::makeUnique<Impl>(impl_->deviceOwner,
+            nullptr,
+            nullptr,
+            VK_NULL_HANDLE,
+            VK_NULL_HANDLE,
+            reservation,
+            nullptr);
+        state->graphicsSection = true;
+        state->sectionParent = weak_from_this();
+        state->sectionJournal = passJournal;
+        state->sectionEpoch = impl_->sectionEpoch;
+        state->activeRenderPass.renderPass = impl_->activeRenderPass.renderPass;
+        state->activeRenderPass.framebuffer = impl_->activeRenderPass.framebuffer;
+        state->activeRenderPass.subpassCount = 1u;
+        state->prepareGraphicsSectionStorage(maxOwners, maxIndexObservations);
+        section = core::makeShared<VulkanRhiNativeCommandPayload>(std::move(state));
+    } catch (const std::bad_alloc&) {
+        diagnostics = "RHI-VULKAN-GRAPHICS-SECTION-ALLOCATE";
+        return {};
+    } catch (const std::length_error&) {
+        diagnostics = "RHI-VULKAN-GRAPHICS-SECTION-ALLOCATE";
+        return {};
+    }
+    auto& child = *section->impl_;
+    VkCommandPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    poolInfo.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
+    poolInfo.queueFamilyIndex = device.graphicsQueueFamilyIndex();
+    const auto report = [&](VkResult status, const char* id) {
+        device.captureOriginalDeviceLoss(status);
+        diagnostics = id;
+    };
+    if (!acquireReusableCommandResources(impl_->deviceOwner,
+            poolInfo.queueFamilyIndex,
+            child.commandPool,
+            child.commandBuffer,
+            diagnostics,
+            true)) {
+        if (!diagnostics.empty())
+            return {};
+        auto result = pool(device.logicalDevice(), &poolInfo, nullptr, &child.commandPool);
+        if (result != VK_SUCCESS) {
+            report(result, "RHI-VULKAN-GRAPHICS-SECTION-POOL");
+            return {};
+        }
+        VkCommandBufferAllocateInfo info{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        info.commandPool = child.commandPool;
+        info.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY;
+        info.commandBufferCount = 1u;
+        result = allocate(device.logicalDevice(), &info, &child.commandBuffer);
+        if (result != VK_SUCCESS) {
+            report(result, "RHI-VULKAN-GRAPHICS-SECTION-COMMAND-BUFFER");
+            return {};
+        }
+    }
+    VkCommandBufferInheritanceInfo inheritance{VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO};
+    inheritance.renderPass = child.activeRenderPass.renderPass;
+    inheritance.framebuffer = child.activeRenderPass.framebuffer;
+    VkCommandBufferBeginInfo beginInfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT
+        | VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT;
+    beginInfo.pInheritanceInfo = &inheritance;
+    const auto result = begin(child.commandBuffer, &beginInfo);
+    if (result != VK_SUCCESS) {
+        report(result, "RHI-VULKAN-GRAPHICS-SECTION-BEGIN");
+        return {};
+    }
+    child.recording = true;
+    ++impl_->issuedGraphicsSectionCount;
+    return section;
+}
+
+bool VulkanRhiNativeCommandPayload::sealGraphicsSection(std::pmr::string& diagnostics)
+{
+    if (!impl_ || !impl_->graphicsSection || !impl_->recording || recordingStorageDiagnostic()) {
+        diagnostics = "RHI-VULKAN-GRAPHICS-SECTION-SEAL-STATE";
+        return false;
+    }
+    const auto end = vulkanNativeCommandsFunctionFrom<PFN_vkEndCommandBuffer>(
+        impl_->device.getDeviceProcAddr("vkEndCommandBuffer"));
+    impl_->recording = false;
+    impl_->sectionJournal = nullptr;
+    const auto result = end ? end(impl_->commandBuffer) : VK_ERROR_INITIALIZATION_FAILED;
+    impl_->device.captureOriginalDeviceLoss(result);
+    if (result != VK_SUCCESS) {
+        diagnostics = "RHI-VULKAN-GRAPHICS-SECTION-END";
+        return false;
+    }
+    impl_->ended = true;
+    return true;
+}
+
+bool VulkanRhiNativeCommandPayload::executeGraphicsSections(
+    const std::shared_ptr<VulkanRhiNativeCommandPayload>* sections,
+    std::size_t count,
+    std::pmr::string& diagnostics)
+{
+    ARP_CPU_TRACE("vk.sections.execute");
+    const auto refuse = [&](const char* id) {
+        diagnostics = id;
+        rejectRecordingStorage(id);
+        return false;
+    };
+    if (!impl_ || !impl_->recording || !impl_->secondaryContents || impl_->graphicsSection
+        || !impl_->activeRenderPass.renderPass || !sections || !count
+        || count > maxGraphicsSections - impl_->retainedGraphicsSectionCount)
+        return refuse("RHI-VULKAN-GRAPHICS-SECTIONS-EXECUTE-CAPACITY");
+    const auto execute = vulkanNativeCommandsFunctionFrom<PFN_vkCmdExecuteCommands>(
+        impl_->device.getDeviceProcAddr("vkCmdExecuteCommands"));
+    if (!execute)
+        return refuse("RHI-VULKAN-GRAPHICS-SECTION-ENTRYPOINTS");
+    std::array<VkCommandBuffer, maxGraphicsSections> handles{};
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto* child = sections[i] ? sections[i]->impl_.get() : nullptr;
+        if (!child || !child->graphicsSection || !child->ended || child->sectionConsumed
+            || child->sectionEpoch != impl_->sectionEpoch
+            || child->sectionParent.lock().get() != this
+            || std::find(handles.begin(), handles.begin() + i, child->commandBuffer)
+                != handles.begin() + i)
+            return refuse("RHI-VULKAN-GRAPHICS-SECTION-CONSUMPTION");
+        handles[i] = child->commandBuffer;
+    }
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto& child = *sections[i]->impl_;
+        ARP_CPU_TRACE("vk.sections.retain");
+        if (const auto* id =
+                retainResources(child.retainedResources.data(), child.retainedResources.size()))
+            return refuse(id);
+        for (const auto& content : child.sectionIndexContents)
+            if (const auto* id = retainIndexContent(content))
+                return refuse(id);
+    }
+    for (std::size_t i = 0; i < count; ++i) {
+        sections[i]->impl_->sectionConsumed = true;
+        impl_->graphicsSections[impl_->retainedGraphicsSectionCount++] = sections[i];
+    }
+    execute(impl_->commandBuffer, static_cast<std::uint32_t>(count), handles.data());
     return true;
 }
 

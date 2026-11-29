@@ -1,7 +1,7 @@
 #pragma once
 #include "core/container/array_view.h"
 #include "core/diagnostics/diagnostic_error.h"
-#include "core/memory/cpu_allocator.h"
+#include "core/memory/shared_storage.h"
 
 #include <algorithm>
 #include <thread>
@@ -103,7 +103,9 @@ class RenderResourceRegistry final {
 public:
     bool onOwnerThread() const noexcept { return owned(); }
 
-    explicit RenderResourceRegistry(RenderResourceRegistryDesc desc) : desc_(desc)
+    explicit RenderResourceRegistry(
+        RenderResourceRegistryDesc desc, core::storage::Storage storage = {})
+        : storage_(core::storage::cpuStorage(std::move(storage))), desc_(desc)
     {
         if (!desc.maxResources || desc.maxResources > UINT32_MAX || !desc.maxVersions
             || !desc.maxCpuBytes)
@@ -341,10 +343,10 @@ private:
         core::SharedPtr<const RenderResourceData> data;
     };
 
-    static core::SharedPtr<const RenderResourceData> ownVersion(
-        core::SharedPtr<const RenderResourceData> data)
+    core::SharedPtr<const RenderResourceData> ownVersion(
+        core::SharedPtr<const RenderResourceData> data) const
     {
-        auto owner = core::makeShared<VersionOwner>(std::move(data));
+        auto owner = core::storage::makeStored<VersionOwner>(storage_, std::move(data));
         return {owner, owner->data.get()};
     }
 
@@ -418,16 +420,16 @@ private:
 
     bool owned() const noexcept { return owner_ == std::this_thread::get_id(); }
 
+    core::storage::Storage storage_;
     RenderResourceRegistryDesc desc_;
     std::thread::id owner_ = std::this_thread::get_id();
-    core::pmr::Vector<Slot> slots_{&core::defaultCpuMemoryResource()};
-    core::pmr::Vector<std::uint8_t> publicationTouched_{&core::defaultCpuMemoryResource()};
-    core::pmr::Vector<Version> versions_{&core::defaultCpuMemoryResource()};
-    core::pmr::Vector<std::size_t> freeVersions_{&core::defaultCpuMemoryResource()};
-    core::pmr::Vector<CustomRenderResourceType> customTypes_{&core::defaultCpuMemoryResource()};
-    core::pmr::Vector<RenderResourceLease> preparedPublications_{&core::defaultCpuMemoryResource()};
-    core::pmr::Vector<core::SharedPtr<const RenderResourceData>> publicationVersions_{
-        &core::defaultCpuMemoryResource()};
+    core::storage::Vector<Slot> slots_{storage_};
+    core::storage::Vector<std::uint8_t> publicationTouched_{storage_};
+    core::storage::Vector<Version> versions_{storage_};
+    core::storage::Vector<std::size_t> freeVersions_{storage_};
+    core::storage::Vector<CustomRenderResourceType> customTypes_{storage_};
+    core::storage::Vector<RenderResourceLease> preparedPublications_{storage_};
+    core::storage::Vector<core::SharedPtr<const RenderResourceData>> publicationVersions_{storage_};
     bool prepared_ = false;
     std::size_t liveBytes_ = 0, collectionCursor_ = 0;
 };

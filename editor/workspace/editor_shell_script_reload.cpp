@@ -80,6 +80,8 @@ EditorCommandOutcome EditorShell::completeSceneScriptReload()
         auto reload = EditorSceneScriptReload::prepare(
             sceneDocument_, input, activeScenePath_, raw, scriptReloadProof_.get(), diagnostic);
         if (!reload) {
+            if (diagnostic == EditorScriptHybridBaselines::pendingDiagnostic)
+                return {true, false, EditorDiagnosticCode::None};
             projectIo_->fail(diagnostic.c_str());
             return {true, true, EditorDiagnosticCode::None};
         }
@@ -87,10 +89,27 @@ EditorCommandOutcome EditorShell::completeSceneScriptReload()
         auto selection = sceneViewportAdditionalSelection_;
         core::pmr::String message(
             "Script modules reloaded; scene Undo history cleared. Save the scene to persist new bindings.");
-        auto replacement = prepareSceneReplacement(reload->candidate(), diagnostic);
-        if (!replacement
-            || commitSceneReplacement(*replacement, reload->candidate())
-                != SceneReplacementResult::Committed) {
+        if (reload->isHybrid())
+            message =
+                "Hybrid functions published; scene instances retained and Undo history cleared. Save the scene to persist new bindings.";
+        core::UniquePtr<PreparedSceneReplacement> replacement;
+        bool committed = false;
+        if (reload->isHybrid()) {
+            committed = reload->publishHybrid(sceneDocument_, diagnostic);
+            if (committed) {
+                // Retire history whose source/binding receipts predate this plan.
+                // Existing Scene, components, fields and view selection stay live.
+                sceneUndoHistory_.clear();
+                sceneRedoHistory_.clear();
+                sceneHistoryEpoch_.advance();
+            }
+        } else {
+            replacement = prepareSceneReplacement(reload->candidate(), diagnostic);
+            committed = replacement
+                && commitSceneReplacement(*replacement, reload->candidate())
+                    == SceneReplacementResult::Committed;
+        }
+        if (!committed) {
             projectIo_->fail(
                 diagnostic.empty() ? "EDITOR-SCRIPT-RELOAD-PUBLISH-STALE" : diagnostic.c_str());
             return {true, true, EditorDiagnosticCode::None};

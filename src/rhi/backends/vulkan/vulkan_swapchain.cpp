@@ -1,6 +1,8 @@
+#include "core/diagnostics/cpu_trace.h"
 #include "core/memory/cpu_allocator.h"
 #include "rhi/backends/vulkan/vulkan_backend_objects.h"
 #include "rhi/backends/vulkan/vulkan_native_commands.h"
+#include "rhi/backends/vulkan/vulkan_queue_call_timing.h"
 #include "rhi/backends/vulkan/vulkan_runtime.h"
 #include "rhi/backends/vulkan/vulkan_swapchain_retirement.h"
 #include "rhi/semantics/vulkan_swapchain_policy.h"
@@ -10,6 +12,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <mutex>
@@ -473,6 +476,8 @@ public:
         }
         nativeRequested_ = device_ && device_->valid();
         if (nativeRequested_ && !device_->syntheticRuntime()) {
+            const auto* deferred = std::getenv("ARP_VULKAN_DEFER_ACQUIRE_FENCE");
+            deferredAcquire_ = deferred && std::strcmp(deferred, "1") == 0;
             lifetime_ = VulkanSwapchainLifetime::create(device_);
             if (!lifetime_) {
                 diagnostics_ = "RHI-VULKAN-SWAPCHAIN-LIFETIME-CAPACITY";
@@ -481,6 +486,8 @@ public:
         }
         if (nativeRequested_) {
             nativeReady_ = createNativeSwapchain(VK_NULL_HANDLE, desc_.extent, diagnostics_);
+            if (nativeReady_ && deferredAcquire_)
+                std::fputs("[vulkan-swapchain] deferred-acquire-fence=1\n", stderr);
         }
     }
 
@@ -598,8 +605,8 @@ public:
                 };
             }
             if (!frameSyncStates_[slot]) {
-                frameSyncStates_[slot] =
-                    arp::core::makeShared<VulkanRhiSwapchainFrameSyncState>(device_);
+                frameSyncStates_[slot] = arp::core::makeShared<VulkanRhiSwapchainFrameSyncState>(
+                    device_, deferredAcquire_);
             }
             payload = arp::core::makeShared<SwapchainImagePayload>(nativeImages_[nativeImageIndex],
                 nativeFormat,
@@ -797,6 +804,28 @@ public:
                             desc_.extent};
                     }
                 }
+                if (deferredAcquire_) {
+                    const auto wait = functionFrom<PFN_vkWaitForFences>(
+                        device_->getDeviceProcAddr("vkWaitForFences"));
+                    for (std::uint32_t slot = 0; slot < maxFramesInFlight(); ++slot) {
+                        if (acquireFenceIssued_[slot]
+                            && (!wait
+                                || wait(device_->logicalDevice(),
+                                       1u,
+                                       &imageAcquired_[slot],
+                                       VK_TRUE,
+                                       VulkanRhiFrameWaitPolicy::frameFenceTimeoutNanoseconds)
+                                    != VK_SUCCESS)) {
+                            return {false,
+                                "RHI-VULKAN-SWAPCHAIN-ACQUIRE-COMPLETION-UNPROVEN",
+                                surfaceAvailable_,
+                                surfaceAvailable_,
+                                true,
+                                true,
+                                desc_.extent};
+                        }
+                    }
+                }
                 if (device_->presentFenceEnabled()) {
                     const auto deadline = std::chrono::steady_clock::now()
                         + std::chrono::nanoseconds(
@@ -919,6 +948,7 @@ private:
 
     void clearFrameSlot(std::uint32_t slot)
     {
+        ARP_CPU_TRACE("vk.acquire.clear_frame_slot");
         if (slot >= maxFramesInFlight()) {
             return;
         }
@@ -956,6 +986,7 @@ private:
 
     bool retireCompletedNativeFrameSlots()
     {
+        ARP_CPU_TRACE("vk.acquire.retire_slots");
         for (std::uint32_t slot = 0; slot < maxFramesInFlight(); ++slot) {
             if (device_ && device_->presentFenceEnabled()) {
                 if (frameSlotsInFlight_[slot] && frameSlotsPresented_[slot]
@@ -1037,7 +1068,8 @@ private:
         nativePresentMode_ = presentMode;
         std::cerr << "[vulkan-swapchain] request="
                   << presentationRequestName(desc_.presentationMode)
-                  << " selected=" << presentModeName(presentMode) << " supported=";
+                  << " selected=" << presentModeName(presentMode)
+                  << " present_fence=" << device_->presentFenceEnabled() << " supported=";
         for (const auto mode : device_->presentModes())
             std::cerr << presentModeName(mode) << ',';
         std::cerr << '\n';
@@ -1191,13 +1223,17 @@ private:
             return rhi::makeAcquireFailureResult(diagnostics_, frameSerial_, 0);
         auto slot = findFreeFrameSlot();
         if (slot >= maxFramesInFlight() && device_ && device_->presentFenceEnabled()) {
-            for (std::uint32_t candidate = 0; candidate < maxFramesInFlight(); ++candidate) {
+            // With two occupied slots the one following the last acquisition
+            // is the older frame. Give its present fence the first chance to retire.
+            for (std::uint32_t offset = 0; offset < maxFramesInFlight(); ++offset) {
+                const auto candidate = (nextFrameSlot_ + offset) % maxFramesInFlight();
                 if (!frameSlotsInFlight_[candidate] || !frameSlotsPresented_[candidate]
                     || !presentFenceTokens_[candidate])
                     continue;
                 const auto deadline = std::chrono::steady_clock::now()
                     + std::chrono::nanoseconds(
                         VulkanRhiFrameWaitPolicy::frameFenceTimeoutNanoseconds);
+                ARP_CPU_TRACE("vk.acquire.wait_present_fence");
                 if (device_->waitPresentFenceUntil(
                         presentFenceTokens_[candidate], deadline, diagnostics_)) {
                     presentFenceTokens_[candidate] = 0;
@@ -1240,24 +1276,43 @@ private:
             const auto submittedCommand = frameSyncStates_[slot]->submittedCommand();
             if (submittedCommand) {
                 std::pmr::string retirementDiagnostics;
+                ARP_CPU_TRACE("vk.acquire.wait_frame_slot");
                 if (!submittedCommand->waitSubmittedFence(retirementDiagnostics)) {
                     return rhi::makeAcquireFailureResult(retirementDiagnostics, frameSerial_, slot);
                 }
             }
         }
         const auto fence = imageAcquired_[slot];
+        if (deferredAcquire_ && acquireFenceIssued_[slot]) {
+            ARP_CPU_TRACE("vk.acquire.poll_previous_image_fence");
+            const auto observed = waitForFences(device_->logicalDevice(), 1u, &fence, VK_TRUE, 0u);
+            if (observed == VK_TIMEOUT)
+                return rhi::makeAcquireFailureResult("RHI-VULKAN-SWAPCHAIN-ACQUIRE-FENCE-PENDING",
+                    frameSerial_,
+                    slot,
+                    rhi::AcquireStatus::NotReady);
+            if (observed != VK_SUCCESS) {
+                nativeFailure_ = true;
+                lifetime_->markUnproven();
+                return rhi::makeAcquireFailureResult(
+                    "RHI-VULKAN-SWAPCHAIN-ACQUIRE-COMPLETION-UNPROVEN", frameSerial_, slot);
+            }
+        }
         const auto reset = resetFences(device_->logicalDevice(), 1, &fence);
         if (reset != VK_SUCCESS) {
             return rhi::makeAcquireFailureResult(
                 vkFailure("vkResetFences", reset), frameSerial_, slot);
         }
         acquireFenceIssued_[slot] = false;
-        const auto acquired = acquireNextImage(device_->logicalDevice(),
-            nativeSwapchain_,
-            VulkanRhiFrameWaitPolicy::acquireNextImageTimeoutNanoseconds,
-            imageAvailable_[slot],
-            fence,
-            &imageIndex);
+        const auto acquired = [&] {
+            ARP_CPU_TRACE("vk.call.vkAcquireNextImageKHR");
+            return acquireNextImage(device_->logicalDevice(),
+                nativeSwapchain_,
+                VulkanRhiFrameWaitPolicy::acquireNextImageTimeoutNanoseconds,
+                imageAvailable_[slot],
+                fence,
+                &imageIndex);
+        }();
         if (acquired == VK_TIMEOUT) {
             return rhi::makeAcquireFailureResult(
                 "vkAcquireNextImageKHR timed out", frameSerial_, slot);
@@ -1281,16 +1336,19 @@ private:
         nativeImageIndex_ = imageIndex;
         nativeImageIndexBySlot_[slot] = imageIndex;
         markFrameSlotInFlight(slot, frameSerial_);
-        const auto waited = waitForFences(device_->logicalDevice(),
-            1,
-            &fence,
-            VK_TRUE,
-            VulkanRhiFrameWaitPolicy::frameFenceTimeoutNanoseconds);
-        if (waited != VK_SUCCESS) {
-            nativeFailure_ = true;
-            lifetime_->markUnproven();
-            return rhi::makeAcquireFailureResult(
-                "RHI-VULKAN-SWAPCHAIN-ACQUIRE-COMPLETION-UNPROVEN", frameSerial_, slot);
+        if (!deferredAcquire_) {
+            ARP_CPU_TRACE("vk.acquire.wait_image_fence");
+            const auto waited = waitForFences(device_->logicalDevice(),
+                1,
+                &fence,
+                VK_TRUE,
+                VulkanRhiFrameWaitPolicy::frameFenceTimeoutNanoseconds);
+            if (waited != VK_SUCCESS) {
+                nativeFailure_ = true;
+                lifetime_->markUnproven();
+                return rhi::makeAcquireFailureResult(
+                    "RHI-VULKAN-SWAPCHAIN-ACQUIRE-COMPLETION-UNPROVEN", frameSerial_, slot);
+            }
         }
         if (stats_) {
             ++stats_->nativeSwapchainAcquireCount;
@@ -1367,7 +1425,10 @@ private:
             fenceInfo.pFences = &presentFence;
             presentInfo.pNext = &fenceInfo;
         }
-        const auto presented = queuePresent(device_->presentQueue(), &presentInfo);
+        const auto presented = timeVulkanQueueCall("present", frame.frameSerial, [&] {
+            ARP_CPU_TRACE("vk.call.vkQueuePresentKHR");
+            return queuePresent(device_->presentQueue(), &presentInfo);
+        });
         const auto presentDecision = rhi::semantics::vulkan::lowerVulkanSwapchainPresentStatus(
             nativeFrameStatusFor(presented));
         if (!presentDecision.success) {
@@ -1501,6 +1562,7 @@ private:
     std::array<std::shared_ptr<VulkanRhiSwapchainFrameSyncState>, 2> frameSyncStates_{};
     std::pmr::string diagnostics_;
     bool nativeRequested_ = false;
+    bool deferredAcquire_ = false;
     bool nativeWorkIssued_ = false;
     bool nativeFailure_ = false;
     bool nativeReady_ = false;
@@ -1548,6 +1610,7 @@ VulkanPresentRetirementResult pollVulkanLegacyPresentRetirement(
         functionFrom<PFN_vkQueueWaitIdle>(runtime->getDeviceProcAddr("vkQueueWaitIdle"));
     if (!waitIdle || !runtime->presentQueue())
         return {Status::Failed, "RHI-VULKAN-PRESENT-RETIREMENT-IDLE-UNAVAILABLE"};
+    ARP_CPU_TRACE("vk.legacy.wait_present_queue_idle");
     const auto result = waitIdle(runtime->presentQueue());
     if (result != VK_SUCCESS)
         return {Status::Failed,

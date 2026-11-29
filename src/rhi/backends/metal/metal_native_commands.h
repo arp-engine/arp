@@ -17,6 +17,7 @@
 #include "rhi/frontend/command/command_indirect_recording_budget.h"
 #include "rhi/frontend/command/command_render_pass_preparation.h"
 #include "rhi/frontend/command/command_retention_storage.h"
+#include "rhi/frontend/command/render_pass_sections.h"
 #include "rhi/frontend/descriptor/descriptor_bound_descriptor_slots.h"
 #include "rhi/frontend/memory/memory_physical_budget_ledger.h"
 #include "rhi/frontend/memory/memory_shutdown_drain.h"
@@ -40,7 +41,8 @@
 
 namespace arp::rhi {
 class OriginalCommandRecordingSeal;
-}
+class PortableRenderPassCommands;
+} // namespace arp::rhi
 
 namespace arp::test {
 class MetalCommandCancellationFixture;
@@ -212,6 +214,7 @@ private:
 };
 
 struct MetalRhiNativeCommandStats {
+    std::uint32_t nativeParallelRenderSectionCount = 0u;
     std::uint32_t closedConsumerCommandCount = 0u;
     std::uint32_t canonicalProducerCommandCount = 0u;
     std::uint32_t ordinaryWriteCommandCount = 0u;
@@ -345,7 +348,14 @@ public:
         const std::shared_ptr<MetalRhiNativeTexturePayload>& beforeTexture,
         const std::shared_ptr<MetalRhiNativeTexturePayload>& afterTexture,
         std::pmr::string& diagnostics);
-    bool recordRenderPassBegin(const rhi::RenderPassDesc& desc, std::pmr::string& diagnostics);
+    bool recordRenderPassBegin(const rhi::RenderPassDesc& desc,
+        std::pmr::string& diagnostics,
+        const rhi::RenderPassSectionBudget* sections = nullptr);
+    std::shared_ptr<MetalRhiNativeCommandPayload> graphicsSection(
+        std::uint32_t index) const noexcept;
+    rhi::Status replayGraphicsSection(
+        const rhi::PortableRenderPassCommands&, rhi::RenderPassEncoder&);
+    bool executeGraphicsSections(std::pmr::string& diagnostics);
     bool recordGraphicsPipelineBind(const std::shared_ptr<MetalRhiNativePipelinePayload>& pipeline,
         std::pmr::string& diagnostics);
     bool recordSetViewport(const rhi::ViewportState& viewport, std::pmr::string& diagnostics);
@@ -660,6 +670,15 @@ private:
     std::shared_ptr<void> nativeSubmitWaitCommandBuffer_;
     std::shared_ptr<MetalRhiResourceRegistry> resourceRegistry_;
     std::shared_ptr<void> nativeRenderEncoder_;
+    std::shared_ptr<void> nativeParallelRenderEncoder_;
+    std::array<std::shared_ptr<MetalRhiNativeCommandPayload>,
+        rhi::RenderPassSectionBudget::maxSections>
+        graphicsSections_;
+    std::uint32_t graphicsSectionCount_ = 0;
+    bool beginNativeGraphicsSections(const MetalRhiNativeRenderPassPreparation&,
+        const rhi::RenderPassSectionBudget&,
+        core::pmr::String&);
+    void closeNativeGraphicsSections() noexcept;
     std::shared_ptr<core::ExternalObjectSlot> preparedRenderEncoderSlot_;
     std::shared_ptr<void> nativeComputeEncoder_;
     std::shared_ptr<void> nativeBlitEncoder_;
@@ -1002,6 +1021,7 @@ struct MetalRhiCommandCapacityStats {
     std::uint64_t rejectionCount = 0u;
 };
 
+std::shared_ptr<core::AtomicCapacityBudget> sharedMetalRhiCommandCapacityBudget();
 std::shared_ptr<core::AtomicCapacityLease> reserveSharedMetalRhiCommandCapacity(
     std::uint64_t count, std::pmr::string& diagnostics);
 MetalRhiCommandCapacityStats inspectSharedMetalRhiCommandCapacity() noexcept;

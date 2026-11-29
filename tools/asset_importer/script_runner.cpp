@@ -1,5 +1,6 @@
 #include "tools/asset_importer/script_runner.h"
 
+#include "core/encoding/binary_stream.h"
 #include "core/hash/sha256.h"
 #include "core/io/file_io.h"
 #include "script/aot/aot_v5.h"
@@ -8,6 +9,7 @@
 #include "script/interpreter/eval.h"
 #include "script/interpreter/pipeline.h"
 #include "script/plugin/aot_dynamic_package.h"
+#include "script/runtime/bytecode_archive.h"
 #include "script/runtime/module_registry.h"
 #include "script/runtime/semantic_runtime.h"
 #include "tools/asset_importer/script_plugin_sources.h"
@@ -18,6 +20,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <string_view>
@@ -354,6 +357,12 @@ ScriptRunResult ScriptToolRunner::runPackageFunction(const std::filesystem::path
     const char* functionName,
     const core::pmr::Vector<script::Value>& args)
 {
+    if (executionStorage_) {
+        ScriptRunResult unsupported;
+        unsupported.diagnostics = "TOOL-EXECUTION-STORAGE-BACKEND-UNSUPPORTED";
+        return unsupported;
+    }
+
     ScriptRunResult result;
     if (invocationObserver_) {
         result.diagnostics = "SCRIPT-INVOCATION-AUDIT-AOT-UNSUPPORTED";
@@ -514,6 +523,145 @@ struct SourceModuleLifetime final {
 };
 
 using detail::diagnosticText;
+core::pmr::String diagnosticText(const script::VmError& error);
+constexpr std::uint64_t bytecodeBundleMagic = 0x31444e42505241ull;
+constexpr std::size_t maxBundleModules = 1024;
+constexpr std::size_t maxBundleExports = 65536;
+
+void bindBytecodeExports(const std::shared_ptr<SourceModuleLifetime>& lifetime,
+    const std::shared_ptr<script::ModuleExports>& exports,
+    script::ModuleRegistry& modules,
+    const std::shared_ptr<const script::ScriptInvocationAudit>& audit,
+    const core::storage::Storage& storage)
+{
+    for (const auto& [name, index] : lifetime->program.program().funcIndex) {
+        if (name == "__module_init__" || name == "__entry__")
+            continue;
+        script::HostFn function =
+            [lifetime, index = index, registry = &modules, audit, storage](
+                const core::pmr::Vector<script::Value>& args) -> script::Value {
+            const auto evaluated =
+                script::runFunction(lifetime->program, index, args, registry, audit, storage);
+            if (!evaluated.ok()) {
+                const auto diagnostic = diagnosticText(evaluated.error);
+                throw script::ScriptHostException(
+                    diagnostic.empty() ? "source module function failed" : diagnostic.c_str());
+            }
+            return evaluated.value;
+        };
+        exports->symbols[name] = script::Value{script::HostCallable(std::move(function))};
+    }
+    exports->nativeLifetime = lifetime;
+}
+
+enum class ConstantTag : std::uint8_t { Int, Int64, Float, Bool, String };
+
+void writeBytecodeModule(core::encoding::BinaryWriter& bundle,
+    core::StringView name,
+    const script::Program& program,
+    const script::ModuleExports* constants)
+{
+    core::encoding::BinaryWriter record(script::kBytecodeArchiveLimit);
+    const auto image = script::writeBytecodeArchive(program);
+    record.integer(image.size());
+    record.raw({image.data(), image.size()});
+    record.integer(constants ? constants->symbols.size() : 0);
+    if (constants)
+        for (const auto& [key, value] : constants->symbols) {
+            record.text(key);
+            const auto tag = [&](ConstantTag type) {
+                record.integer(static_cast<std::uint8_t>(type), 1);
+            };
+            if (const auto* integer = script::checkedValuePayload<int>(value)) {
+                tag(ConstantTag::Int);
+                record.integer(static_cast<std::uint32_t>(*integer), 4);
+            } else if (const auto* wide = script::checkedValuePayload<std::int64_t>(value)) {
+                tag(ConstantTag::Int64);
+                record.integer(static_cast<std::uint64_t>(*wide));
+            } else if (const auto* real = script::checkedValuePayload<double>(value)) {
+                tag(ConstantTag::Float);
+                std::uint64_t bits;
+                std::memcpy(&bits, real, sizeof(bits));
+                record.integer(bits);
+            } else if (const auto* boolean = script::checkedValuePayload<bool>(value)) {
+                tag(ConstantTag::Bool);
+                record.integer(*boolean, 1);
+            } else if (const auto* text = script::checkedValuePayload<core::pmr::String>(value)) {
+                tag(ConstantTag::String);
+                record.text(*text);
+            } else
+                throw std::runtime_error("SCRIPT-BYTECODE-CONSTANT-TYPE");
+        }
+    bundle.text(name);
+    bundle.integer(record.bytes().size());
+    bundle.raw({record.bytes().data(), record.bytes().size()});
+}
+
+script::Value readBytecodeConstant(core::encoding::BinaryReader& record)
+{
+    switch (static_cast<ConstantTag>(record.integer(1))) {
+    case ConstantTag::Int: {
+        const auto bits = static_cast<std::uint32_t>(record.integer(4));
+        std::int32_t value;
+        std::memcpy(&value, &bits, sizeof(value));
+        return script::makeInt(value);
+    }
+    case ConstantTag::Int64: {
+        const auto bits = record.integer();
+        std::int64_t value;
+        std::memcpy(&value, &bits, sizeof(value));
+        return script::makeInt64(value);
+    }
+    case ConstantTag::Float: {
+        const auto bits = record.integer();
+        double value;
+        std::memcpy(&value, &bits, sizeof(value));
+        return script::makeFloat(value);
+    }
+    case ConstantTag::Bool: {
+        const auto value = record.integer(1);
+        if (value > 1)
+            throw std::runtime_error("SCRIPT-BYTECODE-CONSTANT-BOOL");
+        return script::makeBool(value != 0);
+    }
+    case ConstantTag::String:
+        return script::Value{record.text(1024u * 1024u)};
+    }
+    throw std::runtime_error("SCRIPT-BYTECODE-CONSTANT-TYPE");
+}
+
+std::shared_ptr<SourceModuleLifetime> readBytecodeModule(
+    core::ArrayView<const std::uint8_t> bytes, script::ModuleExports& exports)
+{
+    core::encoding::BinaryReader record(bytes);
+    auto lifetime = core::makeShared<SourceModuleLifetime>();
+    {
+        script::Program program;
+        const auto decoded = script::readBytecodeArchive(record.raw(record.integer()), program);
+        if (!decoded.ok())
+            throw std::runtime_error(decoded.diagnostic().message.c_str());
+        const auto validated =
+            script::ValidatedInterpreterProgram::create(program, lifetime->program);
+        if (!validated.ok())
+            throw std::runtime_error(validated.diagnostic().message.c_str());
+    }
+    const auto count = record.integer();
+    if (count > maxBundleExports)
+        throw std::runtime_error("SCRIPT-BYTECODE-EXPORT-COUNT");
+    for (std::uint64_t i = 0; i < count; ++i) {
+        auto name = record.text(1024);
+        if (name.empty()
+            || !exports.symbols.emplace(std::move(name), readBytecodeConstant(record)).second)
+            throw std::runtime_error("SCRIPT-BYTECODE-EXPORT-DUPLICATE");
+    }
+    if (record.remaining())
+        throw std::runtime_error("SCRIPT-BYTECODE-MODULE-TRAILING");
+    const auto& identity = lifetime->program.program().artifactIdentity;
+    exports.moduleVersion = identity.moduleVersion;
+    exports.exportContractHash = identity.typedIrFingerprint;
+    exports.reflectionRegistryHash = identity.reflectionRegistryHash;
+    return lifetime;
+}
 
 core::pmr::String sha256Contract(const core::pmr::String& text)
 {
@@ -845,6 +993,26 @@ ScriptRunResult ScriptToolRunner::runPreparedFunction(const ToolScriptSources& s
     const char* functionName,
     const core::pmr::Vector<script::Value>& args)
 {
+    return runPreparedFunctionImpl(sources, functionName, args, nullptr);
+}
+
+ScriptRunResult ScriptToolRunner::compilePreparedBytecode(
+    const ToolScriptSources& sources, core::pmr::Vector<std::uint8_t>& output)
+{
+    try {
+        return runPreparedFunctionImpl(sources, "main", {}, &output);
+    } catch (const std::exception& error) {
+        ScriptRunResult result;
+        result.diagnostics = error.what();
+        return result;
+    }
+}
+
+ScriptRunResult ScriptToolRunner::runPreparedFunctionImpl(const ToolScriptSources& sources,
+    const char* functionName,
+    const core::pmr::Vector<script::Value>& args,
+    core::pmr::Vector<std::uint8_t>* output)
+{
     ScriptRunResult result;
     if (!sources.ready() || !sources.entry() || !sources.entry()->source() || !functionName
         || !*functionName) {
@@ -853,6 +1021,9 @@ ScriptRunResult ScriptToolRunner::runPreparedFunction(const ToolScriptSources& s
     }
     const auto& source = *sources.entry()->source();
     const auto& sourceName = sources.entry()->displayName;
+    core::encoding::BinaryWriter bundle(script::kBytecodeArchiveLimit);
+    if (output)
+        bundle.integer(bytecodeBundleMagic);
 
     // Cold compilation telemetry identifies which representation owns the
     // wasm32 peak; it does not authorize a different compilation path.
@@ -908,13 +1079,17 @@ ScriptRunResult ScriptToolRunner::runPreparedFunction(const ToolScriptSources& s
     script::ModuleRegistry modules;
     modules.setCppPluginImporter(&pluginImporter);
     core::pmr::String sourceModuleDiagnostics{&core::defaultCpuMemoryResource()};
+    const auto executionStorage = executionStorage_;
     auto sourceResolver =
         [&sources,
             &modules,
             &sourceModuleDiagnostics,
             &pluginImporter,
+            &bundle,
+            output,
             audit,
             observeProgram,
+            executionStorage,
             traceColdCompilation](
             const core::pmr::String& moduleName) -> std::shared_ptr<script::ModuleExports> {
         sourceModuleDiagnostics.clear();
@@ -1044,27 +1219,9 @@ ScriptRunResult ScriptToolRunner::runPreparedFunction(const ToolScriptSources& s
         traceColdCompilation(moduleName, "ready");
         if (!observeProgram(lifetime->program, moduleName, false, sourceModuleDiagnostics))
             return nullptr;
-        for (const auto& [name, index] : lifetime->program.program().funcIndex) {
-            if (name == "__module_init__" || name == "__entry__") {
-                continue;
-            }
-            const auto capturedIndex = index;
-            script::ModuleRegistry* registry = &modules;
-            script::HostFn function =
-                [lifetime, capturedIndex, registry, audit](
-                    const core::pmr::Vector<script::Value>& args) -> script::Value {
-                const auto evaluated =
-                    script::runFunction(lifetime->program, capturedIndex, args, registry, audit);
-                if (!evaluated.ok()) {
-                    const auto diagnostic = diagnosticText(evaluated.error);
-                    throw script::ScriptHostException(
-                        diagnostic.empty() ? "source module function failed" : diagnostic.c_str());
-                }
-                return evaluated.value;
-            };
-            exports->symbols[name] = script::Value{script::HostCallable(std::move(function))};
-        }
-        exports->nativeLifetime = lifetime;
+        if (output)
+            writeBytecodeModule(bundle, moduleName, lifetime->program.program(), exports.get());
+        bindBytecodeExports(lifetime, exports, modules, audit, executionStorage);
         return exports;
     };
     modules.setDeclaredSourceResolver(
@@ -1147,13 +1304,24 @@ ScriptRunResult ScriptToolRunner::runPreparedFunction(const ToolScriptSources& s
     traceColdCompilation(sourceName, "ready");
     if (!observeProgram(program, sourceName, true, result.diagnostics))
         return result;
+    if (output) {
+        if (!program.program().funcIndex.count(functionName)) {
+            result.diagnostics = "SCRIPT-BYTECODE-ENTRY-FUNCTION";
+            return result;
+        }
+        writeBytecodeModule(bundle, {}, program.program(), nullptr);
+        *output = bundle.take();
+        result.success = true;
+        return result;
+    }
     script::EvalResult evaluated;
     try {
         evaluated = script::runFunctionByName(program,
             core::pmr::String(functionName, &core::defaultCpuMemoryResource()),
             args,
             &modules,
-            audit);
+            audit,
+            executionStorage);
     } catch (const std::exception& error) {
         result.diagnostics = error.what();
         return result;
@@ -1175,6 +1343,71 @@ ScriptRunResult ScriptToolRunner::runPreparedFunction(const ToolScriptSources& s
     }
     result.success = true;
     result.value = evaluated.value;
+    return result;
+}
+
+ScriptRunResult ScriptToolRunner::runBytecodeFunction(core::ArrayView<const std::uint8_t> bytes,
+    const char* functionName,
+    const core::pmr::Vector<script::Value>& args)
+{
+    ScriptRunResult result;
+    try {
+        if (invocationObserver_)
+            throw std::runtime_error("SCRIPT-BYTECODE-INVOCATION-OBSERVER-UNSUPPORTED");
+        core::encoding::BinaryReader bundle(bytes);
+        if (bytes.size() > script::kBytecodeArchiveLimit || bundle.integer() != bytecodeBundleMagic)
+            throw std::runtime_error("SCRIPT-BYTECODE-BUNDLE-VERSION");
+        using Image = core::ArrayView<const std::uint8_t>;
+        core::pmr::Map<core::pmr::String, Image> images{&core::defaultCpuMemoryResource()};
+        Image entry;
+        while (bundle.remaining()) {
+            auto name = bundle.text(1024);
+            auto image = bundle.raw(bundle.integer());
+            if (name.empty()) {
+                if (bundle.remaining())
+                    throw std::runtime_error("SCRIPT-BYTECODE-ENTRY-ORDER");
+                entry = image;
+                break;
+            }
+            if (images.size() == maxBundleModules || !images.emplace(std::move(name), image).second)
+                throw std::runtime_error("SCRIPT-BYTECODE-MODULE-INDEX");
+        }
+        if (entry.empty())
+            throw std::runtime_error("SCRIPT-BYTECODE-ENTRY-MISSING");
+        script::ModuleRegistry modules;
+        modules.setCppPluginImporter(pluginImporter_.get());
+        const auto storage = executionStorage_;
+        modules.setDeclaredSourceResolver(
+            [&](const core::pmr::String& name) -> script::ModuleResolution {
+                const auto found = images.find(name);
+                if (found == images.end())
+                    return {script::ModuleResolutionStatus::Failed,
+                        {},
+                        "SCRIPT-BYTECODE-IMPORT-MISSING"};
+                auto exports = core::makeShared<script::ModuleExports>();
+                auto lifetime = readBytecodeModule(found->second, *exports);
+                if (lifetime->program.program().artifactIdentity.moduleId != name)
+                    throw std::runtime_error("SCRIPT-BYTECODE-MODULE-IDENTITY");
+                bindBytecodeExports(lifetime, exports, modules, {}, storage);
+                return {script::ModuleResolutionStatus::Ready, std::move(exports), {}};
+            });
+        script::ModuleExports unused;
+        const auto program = readBytecodeModule(entry, unused);
+        const auto evaluated = script::runFunctionByName(
+            program->program, core::pmr::String(functionName), args, &modules, {}, storage);
+        if (!evaluated.ok()) {
+            result.diagnostics = diagnosticText(evaluated.error);
+            if (!modules.lastDiagnostics().empty()) {
+                result.diagnostics += "\nmodule loader: ";
+                result.diagnostics += modules.lastDiagnostics();
+            }
+            return result;
+        }
+        result.success = true;
+        result.value = evaluated.value;
+    } catch (const std::exception& error) {
+        result.diagnostics = error.what();
+    }
     return result;
 }
 

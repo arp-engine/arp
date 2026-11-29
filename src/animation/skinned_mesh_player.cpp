@@ -37,7 +37,11 @@ inline Quat asAnim(const arp::core::Quat& q)
 
 } // namespace
 
-SkinnedMeshPlayer::SkinnedMeshPlayer(const arp::assets::AnimatedMeshAsset& asset) : asset_(asset)
+SkinnedMeshPlayer::SkinnedMeshPlayer(
+    const arp::assets::AnimatedMeshAsset& asset, arp::core::storage::Storage storage)
+    : asset_(asset), storage_(arp::core::storage::cpuStorage(std::move(storage))),
+      sampledPose_(storage_.get()), localPose_(storage_.get()), modelPose_(storage_.get()),
+      skinMatrices_(storage_.get()), overrides_(storage_.get()), footIkScratch_(storage_.get())
 {
     const auto jointCount = asset_.skeleton.jointCount();
     valid_ = asset_.mesh.validForIndexedDraw()
@@ -52,6 +56,13 @@ SkinnedMeshPlayer::SkinnedMeshPlayer(const arp::assets::AnimatedMeshAsset& asset
     modelPose_.resize(jointCount);
     skinMatrices_.resize(jointCount);
     footIkScratch_.resize(jointCount);
+    overrides_.reserve(jointCount);
+}
+
+SkinnedMeshPlayer::SkinnedMeshPlayer(const SkinnedMeshPlayer& source)
+    : SkinnedMeshPlayer(source.asset_, source.storage_)
+{
+    copyStateFrom(source);
 }
 
 bool SkinnedMeshPlayer::valid() const
@@ -61,14 +72,13 @@ bool SkinnedMeshPlayer::valid() const
 
 bool SkinnedMeshPlayer::copyStateFrom(const SkinnedMeshPlayer& source)
 {
-    if (&asset_ != &source.asset_)
+    if (&asset_ != &source.asset_ || valid_ != source.valid_)
         return false;
     sampledPose_ = source.sampledPose_;
     localPose_ = source.localPose_;
     modelPose_ = source.modelPose_;
     skinMatrices_ = source.skinMatrices_;
-    overrideJointIndices_ = source.overrideJointIndices_;
-    overrideRotations_ = source.overrideRotations_;
+    overrides_ = source.overrides_;
     footIkScratch_ = source.footIkScratch_;
     footIkRequest_ = source.footIkRequest_;
     footIkEnabled_ = source.footIkEnabled_;
@@ -80,7 +90,24 @@ bool SkinnedMeshPlayer::copyStateFrom(const SkinnedMeshPlayer& source)
 bool SkinnedMeshPlayer::update(const std::pmr::string& clipName, const float timeSeconds)
 {
     const auto* clip = findClip(clipName);
-    if (clip == nullptr || !valid_) {
+    return clip && sampleAndFinalize(*clip, timeSeconds, nullptr);
+}
+
+bool SkinnedMeshPlayer::update(const PreparedClipSampler& sampler, const float timeSeconds)
+{
+    // A matching name or equivalent bytes do not authorize a foreign version.
+    const auto& clip = sampler.clip();
+    if (std::none_of(asset_.clips.begin(), asset_.clips.end(), [&](const auto& owned) {
+            return &owned == &clip;
+        }))
+        return false;
+    return sampleAndFinalize(clip, timeSeconds, &sampler);
+}
+
+bool SkinnedMeshPlayer::sampleAndFinalize(
+    const AnimationClip& clip, const float timeSeconds, const PreparedClipSampler* sampler)
+{
+    if (!valid_) {
         return false;
     }
 
@@ -96,7 +123,8 @@ bool SkinnedMeshPlayer::update(const std::pmr::string& clipName, const float tim
         sampledPose_[index].scale = localPose_[index].scale;
     }
 
-    if (!sampleClip(*clip, timeSeconds, sampledPose_)) {
+    if (!(sampler ? sampler->sample(timeSeconds, sampledPose_)
+                  : sampleClip(clip, timeSeconds, sampledPose_))) {
         return false;
     }
     for (std::size_t index = 0; index < jointCount; ++index) {
@@ -120,6 +148,17 @@ bool SkinnedMeshPlayer::updateLooping(const std::pmr::string& clipName, const fl
     if (wrappedTime < 0.0f)
         wrappedTime += clip->durationSeconds;
     return update(clipName, wrappedTime);
+}
+
+bool SkinnedMeshPlayer::updateLooping(const PreparedClipSampler& sampler, const float timeSeconds)
+{
+    const auto duration = sampler.clip().durationSeconds;
+    if (duration <= 0.0f || !std::isfinite(timeSeconds))
+        return false;
+    auto wrappedTime = std::fmod(timeSeconds, duration);
+    if (wrappedTime < 0.0f)
+        wrappedTime += duration;
+    return update(sampler, wrappedTime);
 }
 
 bool SkinnedMeshPlayer::update(const std::pmr::vector<LocalTransform>& localPose)
@@ -146,12 +185,10 @@ bool SkinnedMeshPlayer::finalizeFromLocalPose()
     // Because modelPose_ is built hierarchically from localPose_, rotating a
     // parent joint (e.g. the upper arm) also swings all of its descendants
     // (forearm, hand, hand-attached weapon) for free.
-    for (std::size_t oi = 0; oi < overrideJointIndices_.size(); ++oi) {
-        const int ji = overrideJointIndices_[oi];
-        if (ji >= 0 && ji < static_cast<int>(jointCount)) {
-            localPose_[ji].rotation = asAnim(arp::core::quatNormalize(arp::core::quatMul(
-                asCore(localPose_[ji].rotation), asCore(overrideRotations_[oi]))));
-        }
+    for (const auto& entry : overrides_) {
+        auto& rotation = localPose_[entry.index].rotation;
+        rotation = asAnim(
+            arp::core::quatNormalize(arp::core::quatMul(asCore(rotation), asCore(entry.rotation))));
     }
 
     // Build the initial model-space pose. This is the base for foot IK: the
@@ -220,23 +257,21 @@ const AnimationClip* SkinnedMeshPlayer::findClip(const std::pmr::string& clipNam
 void SkinnedMeshPlayer::setJointRotationAdditive(
     int jointIndex, float axisX, float axisY, float axisZ, float angleRadians)
 {
-    if (jointIndex < 0)
+    if (!valid_ || jointIndex < 0 || std::size_t(jointIndex) >= jointCount())
         return;
     const Quat extra = asAnim(arp::core::quatFromAxisAngle(axisX, axisY, axisZ, angleRadians));
-    for (std::size_t i = 0; i < overrideJointIndices_.size(); ++i) {
-        if (overrideJointIndices_[i] == jointIndex) {
-            overrideRotations_[i] = extra;
+    for (auto& entry : overrides_) {
+        if (entry.index == jointIndex) {
+            entry.rotation = extra;
             return;
         }
     }
-    overrideJointIndices_.push_back(jointIndex);
-    overrideRotations_.push_back(extra);
+    overrides_.push_back({jointIndex, extra});
 }
 
 void SkinnedMeshPlayer::clearJointRotationAdditives()
 {
-    overrideJointIndices_.clear();
-    overrideRotations_.clear();
+    overrides_.clear();
 }
 
 void SkinnedMeshPlayer::setFootIK(const FootIKLegInput& left,

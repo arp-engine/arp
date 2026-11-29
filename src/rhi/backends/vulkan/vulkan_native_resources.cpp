@@ -21,6 +21,8 @@
 #include "rhi/frontend/bindless/bindless_shader_package.h"
 #include "rhi/frontend/bindless/bindless_snapshot.h"
 #include "rhi/frontend/command/command_recording.h"
+#include "rhi/frontend/descriptor/descriptor_set_validation.h"
+#include "rhi/frontend/descriptor/descriptor_state_copy.h"
 #include "rhi/frontend/diagnostics/telemetry_direct_objects.h"
 #include "rhi/frontend/model/completed_color_texture_view.h"
 #include "rhi/frontend/pipeline/graphics_contract_input.h"
@@ -286,45 +288,68 @@ private:
     const bool originalContentExclusive_;
 };
 
-class NativeDescriptorSetPayload final : public VulkanRhiNativeResourcePayload {
+} // namespace
+
+// Logical sets and recorded submissions each retain their page. An arena reset
+// drops the allocation cursor without recycling a pool that is still in flight.
+class VulkanRhiDescriptorPoolPage final {
 public:
-    NativeDescriptorSetPayload(std::shared_ptr<VulkanRhiRuntime> device,
-        VkDescriptorSetLayout layout,
-        VkDescriptorPool pool,
-        VkDescriptorSet set)
-        : device_(std::move(device)), layout_(layout), pool_(pool), set_(set)
+    VulkanRhiDescriptorPoolPage(std::shared_ptr<VulkanRhiRuntime> runtime,
+        const rhi::DescriptorLayoutDesc& desc,
+        std::uint32_t capacity)
+        : device(std::move(runtime)), shape(rhi::DescriptorStateCopy::copy(desc)),
+          remaining(capacity)
     {}
 
-    ~NativeDescriptorSetPayload() override
+    ~VulkanRhiDescriptorPoolPage()
     {
-        auto* destroyDescriptorPool =
-            vulkanNativeResourcesFunctionFrom<PFN_vkDestroyDescriptorPool>(
-                device_->getDeviceProcAddr("vkDestroyDescriptorPool"));
-        auto* destroyDescriptorSetLayout =
-            vulkanNativeResourcesFunctionFrom<PFN_vkDestroyDescriptorSetLayout>(
-                device_->getDeviceProcAddr("vkDestroyDescriptorSetLayout"));
-        if (destroyDescriptorPool && pool_) {
-            destroyDescriptorPool(device_->logicalDevice(), pool_, nullptr);
-        }
-        if (destroyDescriptorSetLayout && layout_) {
-            destroyDescriptorSetLayout(device_->logicalDevice(), layout_, nullptr);
-        }
+        if (pool)
+            destroyPool(device->logicalDevice(), pool, nullptr);
+        if (layout)
+            destroyLayout(device->logicalDevice(), layout, nullptr);
     }
 
-    VkDevice backendVulkanDeviceHandle() const override { return device_->logicalDevice(); }
+    bool matches(const rhi::DescriptorLayoutDesc& desc) const
+    {
+        return std::equal(shape.bindings.begin(),
+            shape.bindings.end(),
+            desc.bindings.begin(),
+            desc.bindings.end(),
+            [](const auto& a, const auto& b) {
+                return a.stages == b.stages && rhi::descriptorBindingLayoutMatches(a, b);
+            });
+    }
 
-    VkDescriptorSet backendVulkanDescriptorSetHandle() const override { return set_; }
+    std::shared_ptr<VulkanRhiRuntime> device;
+    rhi::DescriptorLayoutDesc shape;
+    std::uint32_t remaining;
+    VkDescriptorSetLayout layout = VK_NULL_HANDLE;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    PFN_vkAllocateDescriptorSets allocate = nullptr;
+    PFN_vkDestroyDescriptorPool destroyPool = nullptr;
+    PFN_vkDestroyDescriptorSetLayout destroyLayout = nullptr;
+};
+
+namespace {
+class NativeDescriptorSetPayload final : public VulkanRhiNativeResourcePayload {
+public:
+    explicit NativeDescriptorSetPayload(std::shared_ptr<VulkanRhiDescriptorPoolPage> page)
+        : page_(std::move(page))
+    {}
+
+    VkDevice backendVulkanDeviceHandle() const override { return page_->device->logicalDevice(); }
+
+    VkDescriptorSet backendVulkanDescriptorSetHandle() const override { return set; }
 
     VkDescriptorSetLayout backendVulkanDescriptorSetLayoutHandle() const override
     {
-        return layout_;
+        return page_->layout;
     }
 
+    VkDescriptorSet set = VK_NULL_HANDLE;
+
 private:
-    std::shared_ptr<VulkanRhiRuntime> device_;
-    VkDescriptorSetLayout layout_ = VK_NULL_HANDLE;
-    VkDescriptorPool pool_ = VK_NULL_HANDLE;
-    VkDescriptorSet set_ = VK_NULL_HANDLE;
+    std::shared_ptr<VulkanRhiDescriptorPoolPage> page_;
 };
 
 class NativeSamplerPayload final : public VulkanRhiNativeResourcePayload {
@@ -597,7 +622,9 @@ VkResult VulkanRhiNativeResourceAllocator::createOriginalDescriptorImageView(
 }
 
 VulkanRhiNativeResourceResult VulkanRhiNativeResourceAllocator::createDescriptorSet(
-    const rhi::DescriptorLayoutDesc& layout)
+    const rhi::DescriptorLayoutDesc& layout,
+    core::pmr::Vector<std::shared_ptr<VulkanRhiDescriptorPoolPage>>& pages,
+    std::uint32_t availableSets)
 {
     VulkanRhiNativeResourceResult result;
     if (!connected()) {
@@ -618,121 +645,159 @@ VulkanRhiNativeResourceResult VulkanRhiNativeResourceAllocator::createDescriptor
         return result;
     }
 
-    auto* createDescriptorSetLayout =
-        vulkanNativeResourcesFunctionFrom<PFN_vkCreateDescriptorSetLayout>(
-            runtime_->getDeviceProcAddr("vkCreateDescriptorSetLayout"));
-    auto* destroyDescriptorSetLayout =
-        vulkanNativeResourcesFunctionFrom<PFN_vkDestroyDescriptorSetLayout>(
-            runtime_->getDeviceProcAddr("vkDestroyDescriptorSetLayout"));
-    auto* createDescriptorPool = vulkanNativeResourcesFunctionFrom<PFN_vkCreateDescriptorPool>(
-        runtime_->getDeviceProcAddr("vkCreateDescriptorPool"));
-    auto* destroyDescriptorPool = vulkanNativeResourcesFunctionFrom<PFN_vkDestroyDescriptorPool>(
-        runtime_->getDeviceProcAddr("vkDestroyDescriptorPool"));
-    auto* allocateDescriptorSets = vulkanNativeResourcesFunctionFrom<PFN_vkAllocateDescriptorSets>(
-        runtime_->getDeviceProcAddr("vkAllocateDescriptorSets"));
-    if (!createDescriptorSetLayout || !destroyDescriptorSetLayout || !createDescriptorPool
-        || !destroyDescriptorPool || !allocateDescriptorSets) {
-        result.diagnostics = "Vulkan RHI native descriptor allocation missing Vulkan entrypoints";
-        return result;
-    }
-
-    std::pmr::vector<VkDescriptorSetLayoutBinding> nativeBindings;
-    std::pmr::vector<VkDescriptorPoolSize> poolSizes;
-    nativeBindings.reserve(layout.bindings.size());
-    poolSizes.reserve(layout.bindings.size());
-    for (const auto& binding : layout.bindings) {
-        const auto nativeType =
-            vulkanNativeResourcesDescriptorTypeFor(binding.type, binding.dynamicOffset);
-        const auto nativeStages = vulkanNativeResourcesShaderStagesFor(binding.stages);
-        if (nativeType == VK_DESCRIPTOR_TYPE_MAX_ENUM || nativeStages == 0
-            || binding.arrayCount == 0) {
-            std::cerr << "[wocc] binding invalid: type=" << static_cast<int>(binding.type)
-                      << " nativeType=" << nativeType
-                      << " stages=" << static_cast<unsigned>(binding.stages)
-                      << " nativeStages=" << nativeStages << " arrayCount=" << binding.arrayCount
-                      << "\n";
-            result.diagnostics = "Vulkan RHI native descriptor binding is invalid";
+    auto found = std::find_if(pages.begin(), pages.end(), [&](const auto& page) {
+        return page->matches(layout);
+    });
+    const bool newPage = found == pages.end();
+    std::shared_ptr<VulkanRhiDescriptorPoolPage> page;
+    if (newPage) {
+        // Bound speculative backing for heterogeneous arenas. Small homogeneous
+        // arenas (such as actor textures) fit in one page.
+        constexpr std::uint32_t maxPageSets = 32;
+        page = core::makeShared<VulkanRhiDescriptorPoolPage>(
+            runtime_, layout, std::min(availableSets, maxPageSets));
+        auto* createDescriptorSetLayout =
+            vulkanNativeResourcesFunctionFrom<PFN_vkCreateDescriptorSetLayout>(
+                runtime_->getDeviceProcAddr("vkCreateDescriptorSetLayout"));
+        auto* destroyDescriptorSetLayout =
+            vulkanNativeResourcesFunctionFrom<PFN_vkDestroyDescriptorSetLayout>(
+                runtime_->getDeviceProcAddr("vkDestroyDescriptorSetLayout"));
+        auto* createDescriptorPool = vulkanNativeResourcesFunctionFrom<PFN_vkCreateDescriptorPool>(
+            runtime_->getDeviceProcAddr("vkCreateDescriptorPool"));
+        auto* destroyDescriptorPool =
+            vulkanNativeResourcesFunctionFrom<PFN_vkDestroyDescriptorPool>(
+                runtime_->getDeviceProcAddr("vkDestroyDescriptorPool"));
+        auto* allocateDescriptorSets =
+            vulkanNativeResourcesFunctionFrom<PFN_vkAllocateDescriptorSets>(
+                runtime_->getDeviceProcAddr("vkAllocateDescriptorSets"));
+        if (!createDescriptorSetLayout || !destroyDescriptorSetLayout || !createDescriptorPool
+            || !destroyDescriptorPool || !allocateDescriptorSets) {
+            result.diagnostics =
+                "Vulkan RHI native descriptor allocation missing Vulkan entrypoints";
             return result;
         }
-        nativeBindings.push_back(VkDescriptorSetLayoutBinding{
-            binding.binding,
-            nativeType,
-            binding.arrayCount,
-            nativeStages,
-            nullptr,
-        });
-        if (std::getenv("ARP_FORWARD_PLUS_LAYOUT_TRACE") != nullptr) {
-            std::cerr << "[vulkan-layout-trace] descriptor-set name=" << layout.name.c_str()
-                      << " binding=" << binding.binding
-                      << " type=" << static_cast<unsigned>(nativeType)
-                      << " count=" << binding.arrayCount << " stages=" << nativeStages << '\n';
-        }
-        auto poolSize = std::find_if(poolSizes.begin(),
-            poolSizes.end(),
-            [nativeType](const VkDescriptorPoolSize& candidate) {
-                return candidate.type == nativeType;
-            });
-        if (poolSize == poolSizes.end()) {
-            poolSizes.push_back(VkDescriptorPoolSize{
+
+        page->allocate = allocateDescriptorSets;
+        page->destroyLayout = destroyDescriptorSetLayout;
+        page->destroyPool = destroyDescriptorPool;
+        core::pmr::Vector<VkDescriptorSetLayoutBinding> nativeBindings{
+            &core::defaultCpuMemoryResource()};
+        core::pmr::Vector<VkDescriptorPoolSize> poolSizes{&core::defaultCpuMemoryResource()};
+        nativeBindings.reserve(layout.bindings.size());
+        poolSizes.reserve(layout.bindings.size());
+        for (const auto& binding : layout.bindings) {
+            const auto nativeType =
+                vulkanNativeResourcesDescriptorTypeFor(binding.type, binding.dynamicOffset);
+            const auto nativeStages = vulkanNativeResourcesShaderStagesFor(binding.stages);
+            if (nativeType == VK_DESCRIPTOR_TYPE_MAX_ENUM || nativeStages == 0
+                || binding.arrayCount == 0) {
+                std::cerr << "[wocc] binding invalid: type=" << static_cast<int>(binding.type)
+                          << " nativeType=" << nativeType
+                          << " stages=" << static_cast<unsigned>(binding.stages)
+                          << " nativeStages=" << nativeStages
+                          << " arrayCount=" << binding.arrayCount << "\n";
+                result.diagnostics = "Vulkan RHI native descriptor binding is invalid";
+                return result;
+            }
+            nativeBindings.push_back(VkDescriptorSetLayoutBinding{
+                binding.binding,
                 nativeType,
                 binding.arrayCount,
+                nativeStages,
+                nullptr,
             });
-        } else {
-            poolSize->descriptorCount += binding.arrayCount;
+            if (std::getenv("ARP_FORWARD_PLUS_LAYOUT_TRACE") != nullptr) {
+                std::cerr << "[vulkan-layout-trace] descriptor-set name=" << layout.name.c_str()
+                          << " binding=" << binding.binding
+                          << " type=" << static_cast<unsigned>(nativeType)
+                          << " count=" << binding.arrayCount << " stages=" << nativeStages << '\n';
+            }
+            auto poolSize = std::find_if(poolSizes.begin(),
+                poolSizes.end(),
+                [nativeType](const VkDescriptorPoolSize& candidate) {
+                    return candidate.type == nativeType;
+                });
+            if (poolSize == poolSizes.end()) {
+                poolSizes.push_back(VkDescriptorPoolSize{
+                    nativeType,
+                    binding.arrayCount,
+                });
+            } else {
+                poolSize->descriptorCount += binding.arrayCount;
+            }
         }
+
+        VkDescriptorSetLayoutCreateInfo layoutInfo{};
+        layoutInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        layoutInfo.bindingCount = static_cast<std::uint32_t>(nativeBindings.size());
+        layoutInfo.pBindings = nativeBindings.data();
+
+        VkDescriptorSetLayout nativeLayout = VK_NULL_HANDLE;
+        const auto layoutCreated = createDescriptorSetLayout(
+            runtime_->logicalDevice(), &layoutInfo, nullptr, &nativeLayout);
+        if (layoutCreated != VK_SUCCESS) {
+            result.diagnostics =
+                vulkanNativeResourcesVkFailure("vkCreateDescriptorSetLayout", layoutCreated);
+            return result;
+        }
+
+        page->layout = nativeLayout;
+        VkDescriptorPoolCreateInfo poolInfo{};
+        poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+        poolInfo.maxSets = page->remaining;
+        for (auto& size : poolSizes)
+            size.descriptorCount *= poolInfo.maxSets;
+        poolInfo.poolSizeCount = static_cast<std::uint32_t>(poolSizes.size());
+        poolInfo.pPoolSizes = poolSizes.data();
+
+        VkDescriptorPool nativePool = VK_NULL_HANDLE;
+        auto poolCreated =
+            createDescriptorPool(runtime_->logicalDevice(), &poolInfo, nullptr, &nativePool);
+        if (page->remaining > 1
+            && (poolCreated == VK_ERROR_OUT_OF_DEVICE_MEMORY
+                || poolCreated == VK_ERROR_OUT_OF_HOST_MEMORY)) {
+            for (auto& size : poolSizes)
+                size.descriptorCount /= page->remaining;
+            page->remaining = poolInfo.maxSets = 1;
+            poolCreated =
+                createDescriptorPool(runtime_->logicalDevice(), &poolInfo, nullptr, &nativePool);
+        }
+        if (poolCreated != VK_SUCCESS) {
+            result.diagnostics =
+                vulkanNativeResourcesVkFailure("vkCreateDescriptorPool", poolCreated);
+            return result;
+        }
+
+        page->pool = nativePool;
+        ++stats_->nativeDescriptorSetLayoutCreateCount;
+        ++stats_->nativeDescriptorPoolCreateCount;
+        if (page->remaining > 1u)
+            pages.reserve(pages.size() + 1u);
+    } else {
+        page = *found;
     }
-
-    VkDescriptorSetLayoutCreateInfo layoutInfo{};
-    layoutInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    layoutInfo.bindingCount = static_cast<std::uint32_t>(nativeBindings.size());
-    layoutInfo.pBindings = nativeBindings.data();
-
-    VkDescriptorSetLayout nativeLayout = VK_NULL_HANDLE;
-    const auto layoutCreated =
-        createDescriptorSetLayout(runtime_->logicalDevice(), &layoutInfo, nullptr, &nativeLayout);
-    if (layoutCreated != VK_SUCCESS) {
-        result.diagnostics =
-            vulkanNativeResourcesVkFailure("vkCreateDescriptorSetLayout", layoutCreated);
-        return result;
-    }
-
-    VkDescriptorPoolCreateInfo poolInfo{};
-    poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    poolInfo.maxSets = 1;
-    poolInfo.poolSizeCount = static_cast<std::uint32_t>(poolSizes.size());
-    poolInfo.pPoolSizes = poolSizes.data();
-
-    VkDescriptorPool nativePool = VK_NULL_HANDLE;
-    const auto poolCreated =
-        createDescriptorPool(runtime_->logicalDevice(), &poolInfo, nullptr, &nativePool);
-    if (poolCreated != VK_SUCCESS) {
-        destroyDescriptorSetLayout(runtime_->logicalDevice(), nativeLayout, nullptr);
-        result.diagnostics = vulkanNativeResourcesVkFailure("vkCreateDescriptorPool", poolCreated);
-        return result;
-    }
-
+    auto payload = core::makeShared<NativeDescriptorSetPayload>(page);
     VkDescriptorSetAllocateInfo allocateInfo{};
     allocateInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-    allocateInfo.descriptorPool = nativePool;
+    allocateInfo.descriptorPool = page->pool;
     allocateInfo.descriptorSetCount = 1;
-    allocateInfo.pSetLayouts = &nativeLayout;
+    allocateInfo.pSetLayouts = &page->layout;
 
-    VkDescriptorSet nativeSet = VK_NULL_HANDLE;
     const auto setAllocated =
-        allocateDescriptorSets(runtime_->logicalDevice(), &allocateInfo, &nativeSet);
+        page->allocate(runtime_->logicalDevice(), &allocateInfo, &payload->set);
     if (setAllocated != VK_SUCCESS) {
-        destroyDescriptorPool(runtime_->logicalDevice(), nativePool, nullptr);
-        destroyDescriptorSetLayout(runtime_->logicalDevice(), nativeLayout, nullptr);
         result.diagnostics =
             vulkanNativeResourcesVkFailure("vkAllocateDescriptorSets", setAllocated);
         return result;
     }
 
-    ++stats_->nativeDescriptorSetLayoutCreateCount;
-    ++stats_->nativeDescriptorPoolCreateCount;
+    --page->remaining;
+    if (newPage && page->remaining)
+        pages.push_back(page);
+    else if (!newPage && !page->remaining)
+        pages.erase(found);
     ++stats_->nativeDescriptorSetAllocateCount;
-    result.payload = arp::core::makeShared<NativeDescriptorSetPayload>(
-        runtime_, nativeLayout, nativePool, nativeSet);
+    result.payload = std::move(payload);
     result.success = true;
     return result;
 }

@@ -18,7 +18,7 @@ target_link_libraries(arp_physics2d_tests PRIVATE arp_physics2d)
 add_test(NAME arp_physics2d_tests COMMAND arp_physics2d_tests)
 add_library(arp_2d_resources STATIC src/2d/tile_resources.cpp src/2d/tile_map_runtime.cpp)
 target_include_directories(arp_2d_resources PUBLIC src)
-target_link_libraries(arp_2d_resources PUBLIC arp_resource arp_assets arp_physics2d arp_sprite_render_contracts arp_sprite_resources arp_ui_render_resources)
+target_link_libraries(arp_2d_resources PUBLIC arp_2d arp_resource arp_assets arp_physics2d arp_sprite_render_contracts arp_sprite_resources arp_ui_render_resources)
 add_library(arp_2d_renderer STATIC src/renderer/scene_2d_renderer.cpp src/renderer/scene_2d_ordered.cpp)
 add_library(arp_scene_assets STATIC src/scene/scene_asset_resource.cpp src/scene/scene_reflection_persistence.cpp src/scene/scene_component_persistence.cpp src/scene/scene_asset_package.cpp)
 arp_reflection_generate(

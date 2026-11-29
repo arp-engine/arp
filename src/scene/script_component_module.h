@@ -50,7 +50,9 @@ public:
         const core::pmr::Vector<core::pmr::String>& dependencies,
         AotExecutionBudgetV5,
         std::uint32_t maxInstances,
-        const AotPackageDescriptorV5* nativePackage = nullptr);
+        const AotPackageDescriptorV5* nativePackage = nullptr,
+        const ScriptAotPackageRegistry* hybridArtifacts = nullptr,
+        const HybridSessionOptions* hybridOptions = nullptr);
     bool bind(scene::Scene&);
     enum class RegistrationScope { Unqualified, ResourceQualified };
     bool bind(scene::Scene&, const core::pmr::Vector<core::pmr::String>& types, RegistrationScope);

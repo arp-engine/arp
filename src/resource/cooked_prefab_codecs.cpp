@@ -34,12 +34,67 @@ CookedBytes source(const std::filesystem::path& root, NameView relative, std::si
 
 class TextureCodec final : public ReflectedCookedResourceCodec<TextureResource> {
 public:
+    // The metadata framing has its own version. The schema and payload
+    // contract stay unchanged so existing reflected descriptors still load.
     std::uint64_t schema() const override
     {
         core::StableHash64 hash;
         hash.appendString("arp.texture.rgba8/v2");
         hash.appendU64(ReflectedCookedResourceCodec<TextureResource>::schema());
         return hash.value();
+    }
+
+    reflection::ReflectionBinaryResult writeMetadata(
+        const ResourceBase& base, reflection::SerializationOptions options) const override
+    {
+        try {
+            const auto* texture = dynamic_cast<const TextureResource*>(&base);
+            require(texture, "COOKED-TYPE-MISMATCH");
+            core::encoding::BinaryWriter writer(options.maxBytes);
+            writer.integer(metadataMagic);
+            writer.integer((texture->srgb ? 1u : 0u) | (texture->alpha ? 2u : 0u), 1);
+            writer.text(texture->name);
+            writer.text(texture->sourcePath);
+            writer.text(texture->sourceResourceId);
+            writer.text(texture->usage);
+            return {true, writer.take(), {}};
+        } catch (const std::exception& e) {
+            return {false, {}, core::pmr::String(e.what(), &core::defaultCpuMemoryResource())};
+        }
+    }
+
+    core::UniquePtr<ResourceBase> descriptor(
+        core::SharedPtr<const CookedResourceSpec> spec) const override
+    {
+        const auto& metadata = spec->metadata;
+        core::encoding::BinaryReader reader({metadata.data(), metadata.size()});
+        if (reader.remaining() < sizeof(metadataMagic) || reader.integer() != metadataMagic)
+            return ReflectedCookedResourceCodec<TextureResource>::descriptor(std::move(spec));
+
+        TextureResource texture;
+        const auto flags = reader.integer(1);
+        require(flags <= 3, "COOKED-TEXTURE-DESCRIPTOR-FLAGS");
+        texture.srgb = (flags & 1) != 0;
+        texture.alpha = (flags & 2) != 0;
+        const auto limit = spec->archiveOptions.maxBytes;
+        texture.name = reader.text(limit);
+        texture.sourcePath = reader.text(limit);
+        texture.sourceResourceId = reader.text(limit);
+        texture.usage = reader.text(limit);
+        require(!reader.remaining(), "COOKED-TEXTURE-DESCRIPTOR-TRAILING");
+        for (const auto& dependency : texture.dependencies())
+            require(std::any_of(spec->entry.dependencies.begin(),
+                        spec->entry.dependencies.end(),
+                        [&](const auto& declared) {
+                            return declared.binding.id == dependency.id
+                                && declared.binding.usage == dependency.usage;
+                        }),
+                "COOKED-UNDECLARED-FIELD-DEPENDENCY");
+        core::pmr::Vector<ResourceDependency> dependencies{&core::defaultCpuMemoryResource()};
+        for (const auto& declared : spec->entry.dependencies)
+            dependencies.push_back(declared.binding);
+        texture.configureMetadata(spec->entry.reference, std::move(dependencies));
+        return core::makeUnique<CookedResourceCandidate<TextureResource>>(std::move(spec), texture);
     }
 
     CookedBytes cookPayload(const ResourceBase& base,
@@ -56,7 +111,8 @@ public:
             budget.maxDecodedBytes);
         require(image.success, image.diagnostics.c_str());
         core::encoding::BinaryWriter w(budget.maxPayloadBytes);
-        w.integer(2, 4);
+        const bool compressed = encoded.size() < image.image.rgba8.size();
+        w.integer(compressed ? 3 : 2, 4);
         w.integer(image.image.width, 4);
         w.integer(image.image.height, 4);
         w.integer(image.image.srgb, 1);
@@ -64,7 +120,10 @@ public:
         // independent: an opaque RGB PNG may still be bound to an alpha material.
         w.integer(t.alpha, 1);
         w.integer(image.image.alpha, 1);
-        w.raw({image.image.rgba8.data(), image.image.rgba8.size()});
+        if (compressed)
+            w.raw({encoded.data(), encoded.size()});
+        else
+            w.raw({image.image.rgba8.data(), image.image.rgba8.size()});
         return w.take();
     }
 
@@ -74,28 +133,44 @@ public:
     {
         try {
             core::encoding::BinaryReader r(bytes);
-            require(r.integer(4) == 2, "COOKED-TEXTURE-VERSION");
+            const auto version = r.integer(4);
+            require(version == 2 || version == 3, "COOKED-TEXTURE-VERSION");
             const auto w = r.integer(4), h = r.integer(4), srgb = r.integer(1),
                        alpha = r.integer(1), sourceAlpha = r.integer(1);
             require(w && h && w <= UINT32_MAX && h <= UINT32_MAX && w <= budget / 4
                     && h <= budget / (w * 4),
                 "COOKED-TEXTURE-BUDGET");
             const auto size = w * h * 4;
-            require(r.remaining() == size && srgb <= 1 && alpha <= 1 && sourceAlpha <= 1,
+            require(srgb <= 1 && alpha <= 1 && sourceAlpha <= 1
+                    && (version == 2 ? r.remaining() == size : r.remaining() < size),
                 "COOKED-TEXTURE-SIZE");
-            auto pixels = r.raw(size);
             auto& t = dynamic_cast<TextureResource&>(base);
             require(t.srgb == (srgb != 0) && t.alpha == (alpha != 0), "COOKED-TEXTURE-METADATA");
+            const auto pixels = r.raw(r.remaining());
+            if (version == 3) {
+                auto image = assets::decodeImageToRgba8(pixels,
+                    core::pmr::String("image/png", &core::defaultCpuMemoryResource()),
+                    srgb != 0,
+                    static_cast<std::size_t>(size));
+                require(image.success && image.image.width == w && image.image.height == h
+                        && image.image.alpha == (sourceAlpha != 0)
+                        && image.image.rgba8.size() == size,
+                    "COOKED-TEXTURE-LOSSLESS-DECODE");
+                t.decodedRgba8 = std::move(image.image.rgba8);
+            } else
+                t.decodedRgba8.assign(pixels.begin(), pixels.end());
             t.decodedWidth = static_cast<std::uint32_t>(w);
             t.decodedHeight = static_cast<std::uint32_t>(h);
             t.decodedSrgb = srgb != 0;
             t.decodedHasAlpha = sourceAlpha != 0;
-            t.decodedRgba8.assign(pixels.begin(), pixels.end());
             return {true};
         } catch (const std::exception& e) {
             return {false, e.what()};
         }
     }
+
+private:
+    static constexpr std::uint64_t metadataMagic = 0x31444d5854505241ull; // ARPTXMD1
 };
 
 core::pmr::String binaryDocument(core::StringView yaml)

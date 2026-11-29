@@ -278,16 +278,21 @@ struct VulkanRhiRuntime::Impl {
         }
         const auto destroyPool =
             functionFrom<PFN_vkDestroyCommandPool>(deviceDispatch.find("vkDestroyCommandPool"));
-        if (destroyPool)
+        if (destroyPool) {
             for (const auto& entry : commands.reusableCommands)
                 if (entry.commandPool)
                     destroyPool(logicalDevice, entry.commandPool, nullptr);
+            for (const auto& entry : commands.reusableGraphicsSections)
+                if (entry.commandPool)
+                    destroyPool(logicalDevice, entry.commandPool, nullptr);
+        }
     }
 
     struct PresentFenceEntry {
         VkFence fence = VK_NULL_HANDLE;
         std::uint64_t token = 0;
         bool abandoned = false;
+        bool completed = false;
     };
 
     void ensurePipelineCache()
@@ -449,14 +454,11 @@ struct VulkanRhiRuntime::Impl {
     {
         const auto getStatus =
             functionFrom<PFN_vkGetFenceStatus>(deviceDispatch.find("vkGetFenceStatus"));
-        const auto destroyFence =
-            functionFrom<PFN_vkDestroyFence>(deviceDispatch.find("vkDestroyFence"));
-        if (!getStatus || !destroyFence)
+        if (!getStatus)
             return;
         for (auto& entry : presentFences) {
-            if (entry.fence && getStatus(logicalDevice, entry.fence) == VK_SUCCESS) {
-                destroyFence(logicalDevice, entry.fence, nullptr);
-                entry.fence = VK_NULL_HANDLE;
+            if (entry.token && !entry.completed && getStatus(logicalDevice, entry.fence) == VK_SUCCESS) {
+                entry.completed = true;
                 if (entry.abandoned)
                     entry.token = 0;
             }
@@ -1016,18 +1018,29 @@ bool VulkanRhiRuntime::reservePresentFence(
         diagnostics = "RHI-VULKAN-PRESENT-FENCE-TOKEN-EXHAUSTED";
         return false;
     }
-    const auto createFence = functionFrom<PFN_vkCreateFence>(getDeviceProcAddr("vkCreateFence"));
-    if (!createFence) {
-        diagnostics = "RHI-VULKAN-PRESENT-FENCE-CREATE-UNAVAILABLE";
-        return false;
-    }
-    VkFenceCreateInfo info{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-    if (createFence(impl_->logicalDevice, &info, nullptr, &fence) != VK_SUCCESS || !fence) {
-        diagnostics = "RHI-VULKAN-PRESENT-FENCE-CREATE-FAILED";
-        return false;
+    // A consumed token leaves a signaled fence owned by this runtime slot.
+    // Keep the old token invalid and publish the new one only after reset.
+    if (slot->fence) {
+        const auto resetFence = functionFrom<PFN_vkResetFences>(getDeviceProcAddr("vkResetFences"));
+        if (!resetFence || resetFence(impl_->logicalDevice, 1u, &slot->fence) != VK_SUCCESS) {
+            diagnostics = "RHI-VULKAN-PRESENT-FENCE-RESET-FAILED";
+            return false;
+        }
+        fence = slot->fence;
+    } else {
+        const auto createFence = functionFrom<PFN_vkCreateFence>(getDeviceProcAddr("vkCreateFence"));
+        if (!createFence) {
+            diagnostics = "RHI-VULKAN-PRESENT-FENCE-CREATE-UNAVAILABLE";
+            return false;
+        }
+        VkFenceCreateInfo info{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        if (createFence(impl_->logicalDevice, &info, nullptr, &fence) != VK_SUCCESS || !fence) {
+            diagnostics = "RHI-VULKAN-PRESENT-FENCE-CREATE-FAILED";
+            return false;
+        }
     }
     token = impl_->nextPresentToken++;
-    *slot = {fence, token, false};
+    *slot = {fence, token, false, false};
     diagnostics.clear();
     return true;
 }
@@ -1040,7 +1053,7 @@ bool VulkanRhiRuntime::presentFenceCompleted(std::uint64_t token) const
     impl_->retireCompletedPresentFences();
     for (auto& entry : impl_->presentFences)
         if (entry.token == token) {
-            if (entry.fence)
+            if (!entry.completed)
                 return false;
             entry.token = 0;
             return true;
@@ -1061,7 +1074,7 @@ bool VulkanRhiRuntime::waitPresentFenceUntil(std::uint64_t token,
     for (auto& entry : impl_->presentFences) {
         if (entry.token != token)
             continue;
-        if (!entry.fence) {
+        if (entry.completed) {
             entry.token = 0;
             diagnostics.clear();
             return true;
@@ -1087,7 +1100,7 @@ bool VulkanRhiRuntime::waitPresentFenceUntil(std::uint64_t token,
                                                  : "RHI-VULKAN-PRESENT-FENCE-WAIT-FAILED";
             return false;
         }
-        impl_->retireCompletedPresentFences();
+        entry.completed = true;
         entry.token = 0;
         diagnostics.clear();
         return true;
@@ -1104,7 +1117,7 @@ void VulkanRhiRuntime::abandonPresentFence(std::uint64_t token) const
     for (auto& entry : impl_->presentFences)
         if (entry.token == token) {
             entry.abandoned = true;
-            if (!entry.fence)
+            if (entry.completed)
                 entry.token = 0;
             break;
         }
@@ -1132,7 +1145,7 @@ bool VulkanRhiRuntime::drainPresentFencesUntil(
         return false;
     }
     for (auto& entry : impl_->presentFences) {
-        if (!entry.fence)
+        if (!entry.token || entry.completed)
             continue;
         const auto now = std::chrono::steady_clock::now();
         if (now >= deadline) {

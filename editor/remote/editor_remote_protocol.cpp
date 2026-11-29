@@ -404,6 +404,45 @@ void appendSnapshot(core::pmr::String& out, const EditorStateSnapshot& snapshot)
     out += snapshot.scriptPresentationFailed ? "true" : "false";
     out += ",\"scriptRelativePath\":";
     appendJsonString(out, snapshot.scriptRelativePath);
+    out += ",\"hybridExecution\":[";
+    bool firstModule = true;
+    for (const auto& report : snapshot.hybridExecution) {
+        if (!firstModule)
+            out += ',';
+        firstModule = false;
+        out += "{\"moduleId\":";
+        appendJsonString(out, report.moduleId);
+        out += ",\"version\":" + std::to_string(report.version);
+        out += ",\"nativeCalls\":" + std::to_string(report.nativeCalls);
+        out += ",\"interpreterCalls\":" + std::to_string(report.interpreterCalls);
+        out += ",\"memoryBytes\":" + std::to_string(report.memoryBytes);
+        out += ",\"retainedVersions\":[";
+        bool firstVersion = true;
+        for (const auto version : report.retainedVersions) {
+            if (!firstVersion)
+                out += ',';
+            firstVersion = false;
+            out += std::to_string(version);
+        }
+        out += "],\"functions\":[";
+        bool firstFunction = true;
+        for (const auto& function : report.functions) {
+            if (!firstFunction)
+                out += ',';
+            firstFunction = false;
+            out += "{\"id\":";
+            appendJsonString(out, function.id);
+            out += ",\"backend\":";
+            appendJsonString(out, function.backend);
+            out += ",\"reason\":";
+            appendJsonString(out, function.reason);
+            out += ",\"nativeArtifact\":";
+            appendJsonString(out, function.nativeArtifact);
+            out += '}';
+        }
+        out += "]}";
+    }
+    out += ']';
     out += ",\"scriptText\":";
     appendJsonString(out, snapshot.scriptText);
     out += ",\"exitRequested\":";
@@ -2718,7 +2757,7 @@ network::http::Response EditorRemoteProtocol::mcpMessage(
 {"name":"scene.component.add","description":"Add one allowlisted component, optionally applying typed initial Inspector properties atomically.","inputSchema":{"type":"object","properties":{"objectId":{"type":"integer","minimum":1},"type":{"type":"string","minLength":1,"maxLength":128},"properties":{"type":"array","maxItems":64,"items":{"type":"object","properties":{"property":{"type":"string","minLength":1,"maxLength":256},"kind":{"type":"string","enum":["boolean","integer","unsignedInteger","number","enumeration","vector2","vector2List","vector3","color4","string","resourceReference","sceneObjectReference"]},"value":{}},"required":["property","kind","value"],"additionalProperties":false}},"idempotencyKey":{"type":"string","maxLength":128},"expectedStateVersion":{"type":"integer","minimum":0}},"required":["objectId","type"],"additionalProperties":false}},
 {"name":"scene.component.remove","description":"Remove one non-Transform component by stable object and component IDs.","inputSchema":{"type":"object","properties":{"objectId":{"type":"integer","minimum":1},"componentId":{"type":"integer","minimum":1},"idempotencyKey":{"type":"string","maxLength":128},"expectedStateVersion":{"type":"integer","minimum":0}},"required":["objectId","componentId"],"additionalProperties":false}},
 {"name":"scene.script.prepare","description":"Source projects only: asynchronously verify project inputs, cold-prepare the configured ScriptComponent modules and explicitly upgrade a v3 Scene to v4. Replaces the document owner and clears scene history; retains the raw save point as dirty. No user code or file write. Query projectIoTask; cancel via project.io.cancel.","inputSchema":{"type":"object","properties":{"idempotencyKey":{"type":"string","maxLength":128},"expectedStateVersion":{"type":"integer","minimum":0}},"additionalProperties":false}},
-{"name":"scene.scripts.reload","description":"Source-backed v4 Scene only: explicitly reacquire registered module sources and cold-restore the same object/component identities, fields and references. Other project bytes must match. Dirty script/project, unknown saves or incompatible fields reject. Clears Scene Undo history, preserves the original save target as dirty, writes no file and executes no user code. Script text tabs retain their own explicit reload command. Query projectIoTask; cancel via project.io.cancel.","inputSchema":{"type":"object","properties":{"idempotencyKey":{"type":"string","maxLength":128},"expectedStateVersion":{"type":"integer","minimum":0}},"additionalProperties":false}},
+{"name":"scene.scripts.reload","description":"Source-backed v4 Scene: reacquire registered module sources. Hybrid publishes compatible function plans in place; Interpreter restores object/component identities, fields and references. Other project bytes must match. Dirty script/project, unknown saves or incompatible fields reject. Clears Scene Undo history, preserves the original save target as dirty, writes no file and executes no user code. Script text tabs retain their own explicit reload command. Query projectIoTask; cancel via project.io.cancel.","inputSchema":{"type":"object","properties":{"idempotencyKey":{"type":"string","maxLength":128},"expectedStateVersion":{"type":"integer","minimum":0}},"additionalProperties":false}},
 {"name":"scene.script.fields.set","description":"Replace complete explicit YAML fields and enabled state of one v4 ScriptComponent through shared history. Requires exact resource/module schema/type; never evaluates defaults or user code. fieldsYaml is limited to 262144 UTF-8 bytes, with 64 exact local references. Source projects return a pending projectIoTask; query editor.state.get and wait for Succeeded before assuming mutation.","inputSchema":{"type":"object","properties":{"objectId":{"type":"integer","minimum":1},"componentId":{"type":"integer","minimum":1},"resourceId":{"type":"string","minLength":36,"maxLength":36},"scriptType":{"type":"string","minLength":1,"maxLength":128},"moduleSchemaVersion":{"type":"integer","minimum":1,"maximum":4294967295},"fieldsYaml":{"type":"string","minLength":1,"maxLength":262144},"enabled":{"type":"boolean"},"idempotencyKey":{"type":"string","maxLength":128},"expectedStateVersion":{"type":"integer","minimum":0}},"required":["objectId","componentId","resourceId","scriptType","moduleSchemaVersion","fieldsYaml","enabled"],"additionalProperties":false}},
 {"name":"scene.script.add","description":"Attach one ScriptComponent to an explicit owner in a v4 document, with exact resource/module schema/type and complete initial YAML fields. Uses shared exact identity history; never evaluates defaults or user code. fieldsYaml is limited to 262144 UTF-8 bytes, with 64 exact local references. Source projects return a pending projectIoTask; query editor.state.get and wait for Succeeded before assuming mutation.","inputSchema":{"type":"object","properties":{"objectId":{"type":"integer","minimum":1},"resourceId":{"type":"string","minLength":36,"maxLength":36},"scriptType":{"type":"string","minLength":1,"maxLength":128},"moduleSchemaVersion":{"type":"integer","minimum":1,"maximum":4294967295},"fieldsYaml":{"type":"string","minLength":1,"maxLength":262144},"enabled":{"type":"boolean"},"idempotencyKey":{"type":"string","maxLength":128},"expectedStateVersion":{"type":"integer","minimum":0}},"required":["objectId","resourceId","scriptType","moduleSchemaVersion","fieldsYaml","enabled"],"additionalProperties":false}},
 {"name":"scene.component.property.set","description":"Set one typed scene component Inspector property through the editor command history.","inputSchema":{"type":"object","properties":{"objectId":{"type":"integer","minimum":1},"componentId":{"type":"integer","minimum":1},"property":{"type":"string","minLength":1,"maxLength":256},"kind":{"type":"string","enum":["boolean","integer","unsignedInteger","number","enumeration","vector2","vector2List","vector3","color4","string","resourceReference","sceneObjectReference"]},"value":{},"idempotencyKey":{"type":"string","maxLength":128},"expectedStateVersion":{"type":"integer","minimum":0}},"required":["objectId","componentId","property","kind","value"],"additionalProperties":false}},

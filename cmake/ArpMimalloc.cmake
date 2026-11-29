@@ -55,6 +55,16 @@ if(NOT _arp_mimalloc_is_imported)
         PRIVATE ARP_MIMALLOC_PROCESS_LIFETIME=1)
 endif()
 
+if(MINGW AND NOT _arp_mimalloc_is_imported AND EXISTS "${ARP_MIMALLOC_ROOT}/include/mimalloc/prim.h")
+    add_executable(arp_mimalloc_windows_commit_tests
+        "${CMAKE_CURRENT_LIST_DIR}/../tests/contract/mimalloc_windows_commit_tests.c")
+    target_include_directories(arp_mimalloc_windows_commit_tests PRIVATE "${ARP_MIMALLOC_ROOT}/include")
+    target_link_libraries(arp_mimalloc_windows_commit_tests PRIVATE ${_arp_mimalloc_target})
+    target_link_options(arp_mimalloc_windows_commit_tests PRIVATE
+        -Wl,--wrap=_mi_prim_alloc -Wl,--wrap=_mi_prim_commit -Wl,--wrap=_mi_prim_free)
+    add_test(NAME arp_mimalloc_windows_commit_tests COMMAND arp_mimalloc_windows_commit_tests)
+endif()
+
 add_library(arp_mimalloc INTERFACE)
 target_link_libraries(arp_mimalloc INTERFACE ${_arp_mimalloc_target})
 target_compile_definitions(arp_mimalloc INTERFACE ARP_HAS_MIMALLOC=1)

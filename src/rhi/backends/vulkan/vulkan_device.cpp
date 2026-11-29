@@ -1092,6 +1092,10 @@ public:
         try {
             auto result = createVulkanRhiTexture(
                 id, trackedDesc, allocation, nativeResource.payload, resourceRegistry_);
+            if (!result) {
+                resourceRegistry_->unregisterResource(id);
+                return reject("RHI-VULKAN-CONTENT-CREATION-REGISTRATION");
+            }
             if (diagnostic)
                 *diagnostic = result ? nullptr : "RHI-VULKAN-CONTENT-CREATION-REGISTRATION";
             return TextureResult::success(std::move(result));

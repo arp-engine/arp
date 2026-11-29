@@ -71,17 +71,24 @@ public:
             return "RHI-INDEX-INPUT-FORMAT-UNKNOWN";
         if (!desc.littleEndianBytes.data() || desc.littleEndianBytes.empty())
             return "RHI-INDEX-UPLOAD-SOURCE";
-        if (desc.littleEndianBytes.size() % 4u || budget.maxCopyBytes % 4u)
+        if ((!desc.vertexBytes.empty() && !desc.vertexBytes.data())
+            || desc.littleEndianBytes.size() % 4u || desc.vertexBytes.size() % 4u
+            || budget.maxCopyBytes % 4u)
             return "RHI-INDEX-UPLOAD-COPY-ALIGNMENT";
-        if (desc.littleEndianBytes.size() > budget.maxBufferBytes)
+        if (desc.littleEndianBytes.size() > budget.maxBufferBytes
+            || desc.vertexBytes.size() > budget.maxBufferBytes - desc.littleEndianBytes.size())
             return "RHI-INDEX-UPLOAD-PAYLOAD-CAPACITY";
         if (!desc.maxAnalysisIndices)
             return "RHI-INDEX-INPUT-ANALYSIS-CAPACITY";
-        const auto count = desc.littleEndianBytes.size() / budget.maxCopyBytes
-            + (desc.littleEndianBytes.size() % budget.maxCopyBytes != 0u);
-        if (count > budget.maxCopyCommands)
+        const auto copyCount = [&](std::uint64_t bytes) {
+            return bytes / budget.maxCopyBytes + (bytes % budget.maxCopyBytes != 0u);
+        };
+        const auto indexCopies = copyCount(desc.littleEndianBytes.size());
+        const auto vertexCopies = copyCount(desc.vertexBytes.size());
+        if (indexCopies > budget.maxCopyCommands
+            || vertexCopies > budget.maxCopyCommands - indexCopies)
             return "RHI-INDEX-UPLOAD-COPY-CAPACITY";
-        copies = static_cast<std::uint32_t>(count);
+        copies = static_cast<std::uint32_t>(indexCopies + vertexCopies);
         return nullptr;
     }
 };

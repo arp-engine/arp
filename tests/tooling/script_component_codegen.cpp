@@ -11,7 +11,8 @@ int main(int argc, char** argv)
     using namespace script;
     if (argc != 3 && argc != 4)
         return 2;
-    const bool domains = argc == 4;
+    const bool hybrid = argc == 4 && std::string_view(argv[3]) == "--hybrid";
+    const bool domains = argc == 4 && !hybrid;
     tests::ScriptComponentFixture fixture;
     if (!(domains ? fixture.installDomains() : fixture.install()))
         return 3;
@@ -57,7 +58,22 @@ int main(int argc, char** argv)
         d.reflectionRegistryHash = second->reflectionRegistryHash;
         options.pluginDependencies.push_back(std::move(d));
     }
-    options.registrationSymbol = "arp_register_components_v5";
+    HybridModuleContract hybridContract;
+    if (hybrid) {
+        const auto frontend = ScriptFrontend::compile(
+            ScriptComponentModule::compose(source), "components.arp", "components", &modules);
+        if (!frontend.ok())
+            return 7;
+        const auto contract = HybridModuleContract::build(
+            frontend.module, module.session().typedIr(), hybridContract);
+        if (!contract.ok())
+            return 8;
+        options.hybridContract = &hybridContract;
+        options.packageIdentity = "components-hybrid@1";
+        options.moduleDescriptorSymbol = "arp_aot_v5_module_descriptor_components_hybrid";
+    }
+    options.registrationSymbol =
+        hybrid ? "arp_register_components_hybrid_v5" : "arp_register_components_v5";
     options.platforms = currentAotPlatform();
     options.budget = budget;
     auto result = generateDirectNativeModuleV5(module.session().typedIr(), options);

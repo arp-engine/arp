@@ -1,4 +1,5 @@
 #include "animation/animation.h"
+#include "animation/skinned_mesh_player.h"
 #include "assets/avatar_retargeter.h"
 #include "core/diagnostics/diagnostic_error.h"
 #include "core/io/file_io.h"
@@ -315,6 +316,106 @@ void preparedSamplingContracts()
     assert(ignored.sample(.5f, pose));
 }
 
+void preparedPlayerContracts()
+{
+    const auto identical = [](const animation::SkinnedMeshPlayer& a,
+                               const animation::SkinnedMeshPlayer& b) {
+        assert(a.localPose().size() == b.localPose().size());
+        for (std::size_t i = 0; i < a.localPose().size(); ++i) {
+            const auto& x = a.localPose()[i];
+            const auto& y = b.localPose()[i];
+            assert(x.translation.x == y.translation.x && x.translation.y == y.translation.y
+                && x.translation.z == y.translation.z && x.rotation.x == y.rotation.x
+                && x.rotation.y == y.rotation.y && x.rotation.z == y.rotation.z
+                && x.rotation.w == y.rotation.w && x.scale.x == y.scale.x && x.scale.y == y.scale.y
+                && x.scale.z == y.scale.z);
+            assert(a.modelPose()[i].m == b.modelPose()[i].m);
+            assert(a.skinMatrices()[i].m == b.skinMatrices()[i].m);
+        }
+    };
+    for (const auto mode : {Mode::LegacyLinear, Mode::GltfLinear}) {
+        auto source = makeRuntimeAsset(mode);
+        source.bindPose[0].translation = {0, 2, 0};
+        for (unsigned i = 1; i < 4; ++i) {
+            animation::Joint joint;
+            joint.name = text(i == 1 ? "knee" : i == 2 ? "ankle" : "foot");
+            joint.parentIndex = i - 1;
+            source.skeleton.joints.push_back(joint);
+            animation::LocalTransform local;
+            local.translation = {0, i == 3 ? 0.f : -1.f, .1f};
+            source.bindPose.push_back(local);
+        }
+        for (auto& clip : source.clips) {
+            auto& channel = clip.channels.front();
+            channel.targetPath = "rotation";
+            channel.keyframes.clear();
+            for (unsigned i = 0; i <= 128; ++i) {
+                animation::JointKeyframe key;
+                key.timeSeconds = i / 128.f;
+                key.transform.rotation = {
+                    0, std::sin(key.timeSeconds), 0, std::cos(key.timeSeconds)};
+                channel.keyframes.push_back(key);
+            }
+        }
+        for (unsigned variant = 0; variant < (mode == Mode::LegacyLinear ? 3u : 1u); ++variant) {
+            auto value = source;
+            if (variant == 1)
+                value.clips[0].channels[0].keyframes[50].timeSeconds = 49 / 128.f;
+            if (variant == 2)
+                std::swap(value.clips[0].channels[0].keyframes[50],
+                    value.clips[0].channels[0].keyframes[60]);
+            auto owner = core::makeShared<const assets::AnimatedMeshAsset>(std::move(value));
+            animation::PreparedClipSampler sampler(
+                core::SharedPtr<const animation::AnimationClip>(owner, &owner->clips[0]));
+            animation::SkinnedMeshPlayer reference(*owner), prepared(*owner);
+            assert(reference.valid() && prepared.valid());
+            for (unsigned corrections = 0; corrections < 3; ++corrections) {
+                if (corrections == 1)
+                    for (auto* player : {&reference, &prepared})
+                        player->setJointRotationAdditive(1, 1, 0, 0, .2f);
+                unsigned groundSamples = 0;
+                if (corrections == 2) {
+                    animation::FootIKGroundQuery ground;
+                    ground.ctx = &groundSamples;
+                    ground.sampleHeight = [](void* context, float, float) {
+                        ++*static_cast<unsigned*>(context);
+                        return .2f;
+                    };
+                    for (auto* player : {&reference, &prepared}) {
+                        player->setFootIK({0, 1, 2, 3}, {}, ground);
+                        player->setFootContactWeights(1, 0);
+                        player->setRootWorldPos({.1f, 0, .3f});
+                    }
+                }
+                const auto allocations = core::defaultCpuAllocator().stats().allocationCount;
+                for (int step = -32; step <= 288; ++step) {
+                    const auto t = step / 128.f;
+                    assert(reference.update(owner->clips[0].name, t));
+                    assert(prepared.update(sampler, t));
+                    identical(reference, prepared);
+                    assert(reference.updateLooping(owner->clips[0].name, t));
+                    assert(prepared.updateLooping(sampler, t));
+                    identical(reference, prepared);
+                }
+                assert(core::defaultCpuAllocator().stats().allocationCount == allocations);
+                if (corrections == 2)
+                    assert(groundSamples > 0);
+            }
+            auto foreign = core::makeShared<const assets::AnimatedMeshAsset>(*owner);
+            animation::PreparedClipSampler wrongVersion(
+                core::SharedPtr<const animation::AnimationClip>(foreign, &foreign->clips[0]));
+            assert(!prepared.update(wrongVersion, .25f));
+            assert(!prepared.updateLooping(wrongVersion, -.25f));
+            identical(reference, prepared);
+            for (auto time : {float(NAN), float(INFINITY)}) {
+                assert(!prepared.updateLooping(sampler, time));
+                if (mode == Mode::GltfLinear)
+                    assert(!prepared.update(sampler, time));
+            }
+        }
+    }
+}
+
 void retargetContracts()
 {
     const auto asset = makeRuntimeAsset();
@@ -483,6 +584,7 @@ int main(int argc, char** argv)
     samplingContracts();
     failureContracts();
     preparedSamplingContracts();
+    preparedPlayerContracts();
     retargetContracts();
     legacyFixture(legacy);
     packageContracts(temporary);

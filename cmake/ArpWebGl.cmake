@@ -530,6 +530,36 @@ function(arp_add_webgl_shader_program_tests)
             "${SLANGC_EXECUTABLE}" "${webgl1_spirv_reflect_tool}" "${ARP_SPIRV_CROSS_LIBRARY}"
         VERBATIM)
     add_custom_target(arp_gui_bitmap_shader_publication_tests DEPENDS "${gui_program}")
+    set(portable_scene_programs)
+    set(portable_scene_modules display_transfer_vertex_stream pretransformed_layer_surface)
+    foreach(module IN LISTS portable_scene_modules)
+        set(portable_program "${program_dir}/${module}.webgl-program.yaml")
+        add_custom_command(OUTPUT "${portable_program}"
+            COMMAND "${Python3_EXECUTABLE}" -X utf8 "${CMAKE_CURRENT_SOURCE_DIR}/scripts/compile_shaders.py" ${ARP_SHADER_TOOL_INPUT_ARGS}
+                --slangc "${SLANGC_EXECUTABLE}" --spirv-reflect "${webgl1_spirv_reflect_tool}"
+                --module "${module}" --graphics-module --glsl-es-100
+                --spirv-cross-library "${ARP_SPIRV_CROSS_LIBRARY}" --out-dir "${program_dir}"
+            DEPENDS ${ARP_SHADER_TOOL_INPUT_DEPENDENCIES} scripts/compile_shaders.py scripts/webgl_shader_artifact.py
+                scripts/spirv_cross_api.py scripts/spirv_layout.py scripts/shader_bindings_codegen.py
+                "shaders/renderer/${module}.slang" shaders/renderer/display_transfer_srgb.slang
+                "${SLANGC_EXECUTABLE}" "${webgl1_spirv_reflect_tool}" "${ARP_SPIRV_CROSS_LIBRARY}"
+            VERBATIM)
+        list(APPEND portable_scene_programs "${portable_program}")
+    endforeach()
+    add_custom_target(arp_webgl_portable_scene_shader_artifacts DEPENDS ${portable_scene_programs})
+    add_dependencies(arp_webgl_shader_program_artifacts arp_webgl_portable_scene_shader_artifacts)
+    foreach(module IN LISTS portable_scene_modules)
+        if(module STREQUAL "display_transfer_vertex_stream")
+            set(portable_push_bytes 16)
+        else()
+            set(portable_push_bytes 64)
+        endif()
+        add_test(NAME arp_${module}_shader_publication
+            COMMAND "${Python3_EXECUTABLE}" -X utf8 "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/scene2d_shader_publication_test.py"
+                --directory "${program_dir}" --reflect "${webgl1_spirv_reflect_tool}"
+                --module "${module}" --push-bytes "${portable_push_bytes}" --vertex-entry vertexMain
+                --push-stage FS --forbid-required-extensions)
+    endforeach()
     set(basic_program "${program_dir}/basic_forward.webgl-program.yaml")
     add_custom_command(OUTPUT "${basic_program}"
         COMMAND "${Python3_EXECUTABLE}" -X utf8 "${CMAKE_CURRENT_SOURCE_DIR}/scripts/compile_shaders.py" ${ARP_SHADER_TOOL_INPUT_ARGS}

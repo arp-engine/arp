@@ -38,6 +38,7 @@ enum class SceneInspectorWriteResult : std::uint8_t { Rejected, Unchanged, Chang
 
 class EditorSceneDocument final {
     friend class EditorProjectSourceSaveTask;
+    friend class EditorSceneScriptReload;
 
     struct ServiceEpochs {
         core::LifetimeEpoch::Ticket resources, physics;

@@ -458,9 +458,11 @@ core::pmr::String manifestYaml(const InternalAssetPackageDesc& desc)
     core::pmr::String yaml(&core::defaultCpuMemoryResource());
     yaml += "format: ";
     yaml += kInternalAssetPackageFormat;
-    yaml += "\nversion: 1\nname: ";
-    yaml += desc.name;
-    yaml += "\nstatus: ";
+    yaml += "\nversion: 1\n";
+    auto name = core::YamlContract::Node::mapping();
+    name["name"] = desc.name.c_str();
+    yaml += core::YamlContract::serialize(name);
+    yaml += "status: ";
     yaml += desc.status;
     yaml += "\n";
     if (!desc.closurePath.empty()) {

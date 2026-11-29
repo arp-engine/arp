@@ -1,5 +1,6 @@
 #include "renderer/render_graph/render_graph.h"
 
+#include "core/diagnostics/cpu_trace.h"
 #include "core/diagnostics/diagnostic_error.h"
 #include "core/math/unsigned_range.h"
 #include "core/memory/cpu_allocator.h"
@@ -7,6 +8,7 @@
 #include "renderer/render_graph/frame_graph_compiler.h"
 #include "renderer/render_graph/frame_graph_executor.h"
 #include "renderer/render_graph/transient_resource_allocator.h"
+#include "rhi/frontend/command/render_pass_boundary_timing.h"
 #include "rhi/frontend/resource/resource_access_usage.h"
 #include "rhi/frontend/resource/resource_cache_accounting.h"
 #include "rhi/frontend/transfer/original_texture_upload_device.h"
@@ -30,6 +32,48 @@
 namespace arp::render_graph {
 
 namespace {
+
+// Compile-local metadata indexed by sorted live graph handles. Dense frames
+// use direct indexing; reset() gaps use binary lookup. Storage follows live
+// record count, never the maximum handle. No published output refers here.
+template <class T> class CompileResourceTable final {
+public:
+    template <class Records, class Initialize>
+    CompileResourceTable(const Records& records,
+        std::pmr::memory_resource* memory,
+        Initialize initialize,
+        ResourceKind kind)
+        : entries_(memory), kind_(kind)
+    {
+        entries_.reserve(records.size());
+        for (const auto& record : records)
+            entries_.push_back({record.handle.id, initialize(record)});
+    }
+
+    T& at(std::uint32_t handle)
+    {
+        if (handle && handle <= entries_.size() && entries_[handle - 1].handle == handle)
+            return entries_[handle - 1].value;
+        const auto found = std::lower_bound(
+            entries_.begin(), entries_.end(), handle, [](const auto& entry, auto id) {
+                return entry.handle < id;
+            });
+        if (found == entries_.end() || found->handle != handle)
+            throw std::runtime_error(std::string("invalid frame graph ")
+                + (kind_ == ResourceKind::Texture ? "texture" : "buffer") + " handle "
+                + std::to_string(handle));
+        return found->value;
+    }
+
+private:
+    struct Entry {
+        std::uint32_t handle;
+        T value;
+    };
+
+    core::pmr::Vector<Entry> entries_;
+    ResourceKind kind_;
+};
 
 std::pmr::string resourceStateName(rhi::ResourceState state)
 {
@@ -394,12 +438,13 @@ rhi::ValidationResult RenderPassContext::writeSubpassInputDescriptors(
     return {true, {}};
 }
 
-FrameGraph::FrameGraph(rhi::GpuDevice& device, std::shared_ptr<FrameGraphResourcePool> resourcePool)
+FrameGraph::FrameGraph(rhi::GpuDevice& device, std::shared_ptr<FrameGraphResourcePool> resourcePool,
+    BarrierTracing barrierTracing)
     : device_(device),
       resourcePool_(resourcePool ? std::move(resourcePool)
                                  : arp::core::makeShared<FrameGraphResourcePool>(device)),
       graphPoolLease_(resourcePool_->retainGraphOwner(resourcePool_, device)),
-      timestampQueriesSupported_(device.timestampQueriesSupported())
+      timestampQueriesSupported_(device.timestampQueriesSupported()), barrierTracing_(barrierTracing)
 {
     if (!graphPoolLease_.charged())
         throw core::DiagnosticError("RG-POOL-GRAPH-OWNER-CAPACITY");
@@ -933,6 +978,12 @@ PassBuilder FrameGraph::addPass(std::pmr::string name)
 
 CompiledFrameGraph FrameGraph::compile()
 {
+    return compileWithDependencyWorker(nullptr, nullptr);
+}
+
+CompiledFrameGraph FrameGraph::compileWithDependencyWorker(
+    FrameGraphDependencyWorker* worker, bool* used)
+{
     if (retirementSourceState_ && (!subgraphs_.empty() || !subpassGraphs_.empty()))
         throw core::DiagnosticError("RG-COMPILED-SOURCE-COMPOSITION");
     // Phase 7 [P0-B]: migrate subgraph pass records + transient textures
@@ -950,7 +1001,7 @@ CompiledFrameGraph FrameGraph::compile()
     for (auto it = subpassGraphs_.rbegin(); it != subpassGraphs_.rend(); ++it) {
         lowerSubpassGraph(**it);
     }
-    auto compiled = FrameGraphCompiler{}.compile(*this);
+    auto compiled = FrameGraphCompiler{}.compile(*this, worker, used);
     for (const auto& sub : subgraphs_) {
         sub->compileAndLink(compiled, *this);
     }
@@ -1405,39 +1456,43 @@ void FrameGraph::lowerSubpassGraph(SubpassGraph& group)
 void FrameGraphCompiler::validateGraph(const FrameGraph& graph) const
 {
     std::pmr::monotonic_buffer_resource scratch(&core::defaultCpuMemoryResource());
-    core::pmr::Map<uint32_t, core::pmr::String> textureProducers{&scratch};
-    core::pmr::Map<uint32_t, core::pmr::String> bufferProducers{&scratch};
-    core::pmr::Map<uint32_t, bool> textureWritten{&scratch};
-    core::pmr::Map<uint32_t, bool> bufferWritten{&scratch};
+    CompileResourceTable<bool> textureWritten(
+        graph.textures_,
+        &scratch,
+        [](const auto&) {
+            return false;
+        },
+        ResourceKind::Texture);
+    CompileResourceTable<bool> bufferWritten(
+        graph.buffers_,
+        &scratch,
+        [](const auto&) {
+            return false;
+        },
+        ResourceKind::Buffer);
 
     for (const auto& pass : graph.passes_) {
         for (const auto& write : pass.writes) {
-            textureWritten[write.handle.id] = true;
-            if (textureProducers[write.handle.id].empty()) {
-                textureProducers[write.handle.id] = pass.name;
-            }
+            textureWritten.at(write.handle.id) = true;
         }
         for (const auto& write : pass.bufferWrites) {
             if (graph.bufferRecord(write.handle).readOnly)
                 throw std::runtime_error("RG-BINDLESS-METADATA-READ-ONLY");
-            bufferWritten[write.handle.id] = true;
-            if (bufferProducers[write.handle.id].empty()) {
-                bufferProducers[write.handle.id] = pass.name;
-            }
+            bufferWritten.at(write.handle.id) = true;
         }
     }
 
     for (const auto& pass : graph.passes_) {
         for (const auto& read : pass.reads) {
             const auto& record = graph.textureRecord(read.handle);
-            if (!record.imported && textureWritten.find(read.handle.id) == textureWritten.end()) {
+            if (!record.imported && !textureWritten.at(read.handle.id)) {
                 throw std::runtime_error(arp::core::toStdString(
                     std::pmr::string("frame graph pass '") + pass.name + "' reads texture '"
                     + record.resolvedDesc().label + "' that was never written by any pass"));
             }
             if (read.state == rhi::ResourceState::ShaderRead
                 && record.resolvedState() == rhi::ResourceState::Undefined && !record.imported
-                && !textureWritten[read.handle.id]) {
+                && !textureWritten.at(read.handle.id)) {
                 throw std::runtime_error(arp::core::toStdString(
                     std::pmr::string("frame graph pass '") + pass.name + "' reads texture '"
                     + record.resolvedDesc().label
@@ -1450,7 +1505,7 @@ void FrameGraphCompiler::validateGraph(const FrameGraph& graph) const
                 read.access == rhi::ResourceAccess::None ? accessFor(read.state) : read.access;
             if (record.readOnly && rhi::semantics::resourceAccessWrites(access))
                 throw std::runtime_error("RG-BINDLESS-METADATA-READ-ONLY");
-            if (bufferWritten.find(read.handle.id) == bufferWritten.end()
+            if (!bufferWritten.at(read.handle.id)
                 && (!record.imported()
                     || record.resolveBuffer()->state() == rhi::ResourceState::Undefined)) {
                 throw std::runtime_error(
@@ -1548,7 +1603,9 @@ void FrameGraphCompiler::validateGraph(const FrameGraph& graph) const
     }
 }
 
-CompiledFrameGraph FrameGraphCompiler::compile(const FrameGraph& graph) const
+CompiledFrameGraph FrameGraphCompiler::compile(const FrameGraph& graph,
+    FrameGraphDependencyWorker* dependencyWorker,
+    bool* parallelDependenciesUsed) const
 {
     if (const auto* id = graph.ownedResourceSourceDiagnostic())
         throw core::DiagnosticError(id);
@@ -1559,6 +1616,12 @@ CompiledFrameGraph FrameGraphCompiler::compile(const FrameGraph& graph) const
     // in ordinary graphs; explicit source/quota domains keep their allocator.
     std::pmr::monotonic_buffer_resource scratch(&core::defaultCpuMemoryResource());
     CompiledFrameGraph compiled;
+    // These cardinalities are known from the live recipe. Grow the published
+    // containers once instead of repeatedly moving owned metadata at a miss.
+    compiled.passes_.reserve(graph.passes_.size());
+    compiled.passResourceUses_.reserve(graph.passes_.size());
+    compiled.executionOrder_.reserve(graph.passes_.size());
+    compiled.passBarrierBatches_.reserve(graph.passes_.size() + 1);
     auto* publishedMemory = &core::defaultCpuMemoryResource();
     if (!graph.retirementSourceState_ && !graph.originalIntentEpoch_ && !graph.orderedExecution_) {
         compiled.textMemory_ =
@@ -1620,88 +1683,101 @@ CompiledFrameGraph FrameGraphCompiler::compile(const FrameGraph& graph) const
         }
     }
 
-    for (size_t passIndex = 0; passIndex < graph.passes_.size(); ++passIndex) {
-        const auto& passRecord = graph.passes_[passIndex];
-        CompiledPass compiledPass{
-            passIndex,
-            core::pmr::String(passRecord.name, publishedMemory),
-            passRecord.kind,
-            passRecord.queue,
-            passRecord.asyncComputeEligible,
-            culled[passIndex],
-        };
-        compiledPass.rhiDrawCommands = passRecord.rhiDrawCommands;
-        compiledPass.rhiDispatchCommands = passRecord.rhiDispatchCommands;
-        compiledPass.rhiTransferCommands = passRecord.rhiTransferCommands;
-        compiled.addPass(std::move(compiledPass));
-        for (const auto& read : passRecord.reads) {
-            compiled.addPassResourceUse(passIndex,
-                CompiledResourceUse{
-                    core::pmr::String(
-                        graph.textureRecord(read.handle).resolvedDesc().label, publishedMemory),
-                    ResourceKind::Texture,
-                    ResourceAccess::Read,
-                    read.state,
-                    read.handle.id,
-                    read.stages == rhi::PipelineStage::None ? stageFor(read.state) : read.stages,
-                    read.access == rhi::ResourceAccess::None ? accessFor(read.state) : read.access,
-                    read.stages == rhi::PipelineStage::None
-                        ? rhi::defaultTextureSubresourceRange(graph.textureDesc(read.handle))
-                        : read.range});
+    const auto buildCompiledPasses = [&] {
+        ARP_CPU_TRACE("rg.compile.pass_metadata");
+        for (size_t passIndex = 0; passIndex < graph.passes_.size(); ++passIndex) {
+            const auto& passRecord = graph.passes_[passIndex];
+            CompiledPass compiledPass{
+                passIndex,
+                core::pmr::String(passRecord.name, publishedMemory),
+                passRecord.kind,
+                passRecord.queue,
+                passRecord.asyncComputeEligible,
+                culled[passIndex],
+            };
+            compiledPass.rhiDrawCommands = passRecord.rhiDrawCommands;
+            compiledPass.rhiDispatchCommands = passRecord.rhiDispatchCommands;
+            compiledPass.rhiTransferCommands = passRecord.rhiTransferCommands;
+            compiled.addPass(std::move(compiledPass));
+            compiled.passResourceUses_.back().reserve(passRecord.reads.size()
+                + passRecord.bufferReads.size() + passRecord.writes.size()
+                + passRecord.bufferWrites.size());
+            for (const auto& read : passRecord.reads) {
+                compiled.addPassResourceUse(passIndex,
+                    CompiledResourceUse{
+                        core::pmr::String(
+                            graph.textureRecord(read.handle).resolvedDesc().label, publishedMemory),
+                        ResourceKind::Texture,
+                        ResourceAccess::Read,
+                        read.state,
+                        read.handle.id,
+                        read.stages == rhi::PipelineStage::None ? stageFor(read.state)
+                                                                : read.stages,
+                        read.access == rhi::ResourceAccess::None ? accessFor(read.state)
+                                                                 : read.access,
+                        read.stages == rhi::PipelineStage::None
+                            ? rhi::defaultTextureSubresourceRange(graph.textureDesc(read.handle))
+                            : read.range});
+            }
+            for (const auto& read : passRecord.bufferReads) {
+                compiled.addPassResourceUse(passIndex,
+                    CompiledResourceUse{
+                        core::pmr::String(
+                            graph.bufferRecord(read.handle).resolveBuffer()->desc().label,
+                            publishedMemory),
+                        ResourceKind::Buffer,
+                        ResourceAccess::Read,
+                        read.state,
+                        read.handle.id,
+                        read.stages == rhi::PipelineStage::None ? stageFor(read.state)
+                                                                : read.stages,
+                        read.access == rhi::ResourceAccess::None ? accessFor(read.state)
+                                                                 : read.access,
+                        {},
+                        read.offset,
+                        read.stages == rhi::PipelineStage::None
+                            ? graph.bufferRecord(read.handle).resolveBuffer()->desc().sizeBytes
+                            : read.size});
+            }
+            for (const auto& write : passRecord.writes) {
+                compiled.addPassResourceUse(passIndex,
+                    CompiledResourceUse{
+                        core::pmr::String(graph.textureRecord(write.handle).resolvedDesc().label,
+                            publishedMemory),
+                        ResourceKind::Texture,
+                        ResourceAccess::Write,
+                        write.state,
+                        write.handle.id,
+                        write.stages == rhi::PipelineStage::None ? stageFor(write.state)
+                                                                 : write.stages,
+                        write.access == rhi::ResourceAccess::None ? accessFor(write.state)
+                                                                  : write.access,
+                        write.stages == rhi::PipelineStage::None
+                            ? rhi::defaultTextureSubresourceRange(graph.textureDesc(write.handle))
+                            : write.range});
+            }
+            for (const auto& write : passRecord.bufferWrites) {
+                compiled.addPassResourceUse(passIndex,
+                    CompiledResourceUse{
+                        core::pmr::String(
+                            graph.bufferRecord(write.handle).resolveBuffer()->desc().label,
+                            publishedMemory),
+                        ResourceKind::Buffer,
+                        ResourceAccess::Write,
+                        write.state,
+                        write.handle.id,
+                        write.stages == rhi::PipelineStage::None ? stageFor(write.state)
+                                                                 : write.stages,
+                        write.access == rhi::ResourceAccess::None ? accessFor(write.state)
+                                                                  : write.access,
+                        {},
+                        write.offset,
+                        write.stages == rhi::PipelineStage::None
+                            ? graph.bufferRecord(write.handle).resolveBuffer()->desc().sizeBytes
+                            : write.size});
+            }
         }
-        for (const auto& read : passRecord.bufferReads) {
-            compiled.addPassResourceUse(passIndex,
-                CompiledResourceUse{
-                    core::pmr::String(graph.bufferRecord(read.handle).resolveBuffer()->desc().label,
-                        publishedMemory),
-                    ResourceKind::Buffer,
-                    ResourceAccess::Read,
-                    read.state,
-                    read.handle.id,
-                    read.stages == rhi::PipelineStage::None ? stageFor(read.state) : read.stages,
-                    read.access == rhi::ResourceAccess::None ? accessFor(read.state) : read.access,
-                    {},
-                    read.offset,
-                    read.stages == rhi::PipelineStage::None
-                        ? graph.bufferRecord(read.handle).resolveBuffer()->desc().sizeBytes
-                        : read.size});
-        }
-        for (const auto& write : passRecord.writes) {
-            compiled.addPassResourceUse(passIndex,
-                CompiledResourceUse{
-                    core::pmr::String(
-                        graph.textureRecord(write.handle).resolvedDesc().label, publishedMemory),
-                    ResourceKind::Texture,
-                    ResourceAccess::Write,
-                    write.state,
-                    write.handle.id,
-                    write.stages == rhi::PipelineStage::None ? stageFor(write.state) : write.stages,
-                    write.access == rhi::ResourceAccess::None ? accessFor(write.state)
-                                                              : write.access,
-                    write.stages == rhi::PipelineStage::None
-                        ? rhi::defaultTextureSubresourceRange(graph.textureDesc(write.handle))
-                        : write.range});
-        }
-        for (const auto& write : passRecord.bufferWrites) {
-            compiled.addPassResourceUse(passIndex,
-                CompiledResourceUse{
-                    core::pmr::String(
-                        graph.bufferRecord(write.handle).resolveBuffer()->desc().label,
-                        publishedMemory),
-                    ResourceKind::Buffer,
-                    ResourceAccess::Write,
-                    write.state,
-                    write.handle.id,
-                    write.stages == rhi::PipelineStage::None ? stageFor(write.state) : write.stages,
-                    write.access == rhi::ResourceAccess::None ? accessFor(write.state)
-                                                              : write.access,
-                    {},
-                    write.offset,
-                    write.stages == rhi::PipelineStage::None
-                        ? graph.bufferRecord(write.handle).resolveBuffer()->desc().sizeBytes
-                        : write.size});
-        }
-    }
+    };
 
     const auto noPass = graph.passes_.size();
 
@@ -1709,6 +1785,7 @@ CompiledFrameGraph FrameGraphCompiler::compile(const FrameGraph& graph) const
         size_t lastWrite = 0;
         std::pmr::vector<size_t> lastReads;
         std::pmr::vector<size_t> pendingReadsBeforeFirstWrite;
+        bool hasWriter = false;
     };
 
     std::pmr::vector<std::pmr::vector<size_t>> edges(graph.passes_.size(), &scratch);
@@ -1735,12 +1812,18 @@ CompiledFrameGraph FrameGraphCompiler::compile(const FrameGraph& graph) const
         ++indegree[after];
     };
 
-    auto registerRead = [&](ResourceDependencyState& state,
+    auto registerRead = [&](const auto& emit,
+                            ResourceDependencyState& state,
                             size_t passIndex,
                             const std::pmr::string& resourceName,
                             ResourceKind resourceKind) {
+        // Read-only imported geometry/textures need barriers and lifetime
+        // records, but cannot introduce RAW/WAR/WAW ordering edges. Avoid
+        // allocating reader histories for this common scene resource set.
+        if (!state.hasWriter)
+            return;
         if (state.lastWrite != noPass) {
-            addEdge(state.lastWrite,
+            emit(state.lastWrite,
                 passIndex,
                 resourceName,
                 resourceKind,
@@ -1750,7 +1833,8 @@ CompiledFrameGraph FrameGraphCompiler::compile(const FrameGraph& graph) const
         }
         state.lastReads.push_back(passIndex);
     };
-    auto registerWrite = [&](ResourceDependencyState& state,
+    auto registerWrite = [&](const auto& emit,
+                             ResourceDependencyState& state,
                              size_t passIndex,
                              const std::pmr::string& resourceName,
                              ResourceKind resourceKind,
@@ -1759,14 +1843,14 @@ CompiledFrameGraph FrameGraphCompiler::compile(const FrameGraph& graph) const
         if (state.lastWrite == noPass && !state.pendingReadsBeforeFirstWrite.empty()) {
             for (const auto pendingRead : state.pendingReadsBeforeFirstWrite) {
                 if (preserveInitialContents) {
-                    addEdge(pendingRead,
+                    emit(pendingRead,
                         passIndex,
                         resourceName,
                         resourceKind,
                         TopologyDependencyKind::War,
                         renderTargetDependency);
                 } else {
-                    addEdge(passIndex,
+                    emit(passIndex,
                         pendingRead,
                         resourceName,
                         resourceKind,
@@ -1776,7 +1860,7 @@ CompiledFrameGraph FrameGraphCompiler::compile(const FrameGraph& graph) const
             }
         } else {
             if (state.lastWrite != noPass) {
-                addEdge(state.lastWrite,
+                emit(state.lastWrite,
                     passIndex,
                     resourceName,
                     resourceKind,
@@ -1784,7 +1868,7 @@ CompiledFrameGraph FrameGraphCompiler::compile(const FrameGraph& graph) const
                     renderTargetDependency);
             }
             for (const auto read : state.lastReads) {
-                addEdge(read,
+                emit(read,
                     passIndex,
                     resourceName,
                     resourceKind,
@@ -1797,37 +1881,55 @@ CompiledFrameGraph FrameGraphCompiler::compile(const FrameGraph& graph) const
         state.lastWrite = passIndex;
     };
 
-    std::pmr::map<uint32_t, ResourceDependencyState> textureStates{&scratch};
-    std::pmr::map<uint32_t, ResourceDependencyState> bufferStates{&scratch};
-    for (const auto& texture : graph.textures_) {
-        textureStates.emplace(texture.handle.id,
-            ResourceDependencyState{
-                noPass, core::pmr::Vector<size_t>(&scratch), core::pmr::Vector<size_t>(&scratch)});
-    }
-    for (const auto& buffer : graph.buffers_) {
-        bufferStates.emplace(buffer.handle.id,
-            ResourceDependencyState{
-                noPass, core::pmr::Vector<size_t>(&scratch), core::pmr::Vector<size_t>(&scratch)});
-    }
+    // A quota-scoped compile keeps its scratch allocations on the owner.
+    const bool parallel = dependencyWorker && noPass > 1u && !graph.textures_.empty()
+        && !graph.buffers_.empty() && !core::currentCpuMemoryQuota()
+        && (!dependencyWorker->canSuspendOwner()
+            || std::none_of(
+                graph.textures_.begin(), graph.textures_.end(), [](const auto& texture) {
+                    // Canvas acquisitions can expire at the next event-loop turn.
+                    return texture.presentableExternal || texture.orderedSwapchainImage;
+                }));
+    std::optional<std::pmr::monotonic_buffer_resource> textureScratch;
+    if (parallel)
+        textureScratch.emplace(&core::defaultCpuMemoryResource());
+    auto* textureMemory = parallel ? &*textureScratch : &scratch;
+    using DependencyStates = CompileResourceTable<ResourceDependencyState>;
+    const auto initialState = [&](std::pmr::memory_resource* memory) {
+        return ResourceDependencyState{
+            noPass, core::pmr::Vector<size_t>(memory), core::pmr::Vector<size_t>(memory)};
+    };
+    const auto markTextureWriters = [](DependencyStates& states, const auto& pass) {
+        for (const auto& write : pass.writes)
+            states.at(write.handle.id).hasWriter = true;
+    };
+    const auto markBufferWriters = [](DependencyStates& states, const auto& pass) {
+        for (const auto& write : pass.bufferWrites)
+            states.at(write.handle.id).hasWriter = true;
+    };
 
-    for (size_t passIndex = 0; passIndex < graph.passes_.size(); ++passIndex) {
-        if (culled[passIndex]) {
-            continue;
-        }
-
+    const auto textureReads = [&](DependencyStates& states, size_t passIndex, const auto& emit) {
         const auto& passRecord = graph.passes_[passIndex];
         for (const auto& read : passRecord.reads) {
-            registerRead(textureStates[read.handle.id],
+            registerRead(emit,
+                states.at(read.handle.id),
                 passIndex,
                 graph.textureRecord(read.handle).resolvedDesc().label,
                 ResourceKind::Texture);
         }
+    };
+    const auto bufferReads = [&](DependencyStates& states, size_t passIndex, const auto& emit) {
+        const auto& passRecord = graph.passes_[passIndex];
         for (const auto& read : passRecord.bufferReads) {
-            registerRead(bufferStates[read.handle.id],
+            registerRead(emit,
+                states.at(read.handle.id),
                 passIndex,
                 graph.bufferRecord(read.handle).resolveBuffer()->desc().label,
                 ResourceKind::Buffer);
         }
+    };
+    const auto textureWrites = [&](DependencyStates& states, size_t passIndex, const auto& emit) {
+        const auto& passRecord = graph.passes_[passIndex];
         for (const auto& write : passRecord.writes) {
             const auto& texture = graph.textureRecord(write.handle);
             const bool attachmentWrite = std::any_of(passRecord.attachmentWrites.begin(),
@@ -1835,19 +1937,142 @@ CompiledFrameGraph FrameGraphCompiler::compile(const FrameGraph& graph) const
                 [&](const auto& attachment) {
                     return attachment.handle.id == write.handle.id;
                 });
-            registerWrite(textureStates[write.handle.id],
+            registerWrite(emit,
+                states.at(write.handle.id),
                 passIndex,
                 texture.resolvedDesc().label,
                 ResourceKind::Texture,
                 texture.imported && texture.preserveInitialContents,
                 attachmentWrite);
         }
+    };
+    const auto bufferWrites = [&](DependencyStates& states, size_t passIndex, const auto& emit) {
+        const auto& passRecord = graph.passes_[passIndex];
         for (const auto& write : passRecord.bufferWrites) {
-            registerWrite(bufferStates[write.handle.id],
+            registerWrite(emit,
+                states.at(write.handle.id),
                 passIndex,
                 graph.bufferRecord(write.handle).resolveBuffer()->desc().label,
                 ResourceKind::Buffer,
                 graph.bufferRecord(write.handle).imported());
+        }
+    };
+
+    if (parallel) {
+        struct Candidate {
+            size_t pass;
+            unsigned phase;
+            size_t before, after;
+            const std::pmr::string* name;
+            ResourceKind resourceKind;
+            TopologyDependencyKind dependency;
+            bool renderTarget;
+        };
+
+        core::pmr::Vector<Candidate> textureEdges(textureMemory);
+        core::pmr::Vector<Candidate> bufferEdges(&scratch);
+        const auto collect = [&](auto& output,
+                                 DependencyStates& states,
+                                 const auto& markWriters,
+                                 const auto& reads,
+                                 const auto& writes,
+                                 unsigned readPhase) {
+            // Discover all producers before visiting readers, including when
+            // a consumer was declared before its producer.
+            for (const auto& pass : graph.passes_)
+                markWriters(states, pass);
+            for (size_t passIndex = 0; passIndex < noPass; ++passIndex) {
+                if (culled[passIndex])
+                    continue;
+                unsigned phase = readPhase;
+                const auto emit = [&](size_t before,
+                                      size_t after,
+                                      const std::pmr::string& name,
+                                      ResourceKind kind,
+                                      TopologyDependencyKind dependency,
+                                      bool renderTarget = false) {
+                    output.push_back(
+                        {passIndex, phase, before, after, &name, kind, dependency, renderTarget});
+                };
+                reads(states, passIndex, emit);
+                phase += 2u;
+                writes(states, passIndex, emit);
+            }
+        };
+        auto textures = [&] {
+            ARP_CPU_TRACE("rg.compile.dependencies.textures");
+            DependencyStates states(
+                graph.textures_,
+                textureMemory,
+                [&](const auto&) {
+                    return initialState(textureMemory);
+                },
+                ResourceKind::Texture);
+            collect(textureEdges, states, markTextureWriters, textureReads, textureWrites, 0u);
+        };
+        auto owner = [&] {
+            buildCompiledPasses();
+            ARP_CPU_TRACE("rg.compile.dependencies.buffers");
+            DependencyStates states(
+                graph.buffers_,
+                &scratch,
+                [&](const auto&) {
+                    return initialState(&scratch);
+                },
+                ResourceKind::Buffer);
+            collect(bufferEdges, states, markBufferWriters, bufferReads, bufferWrites, 1u);
+        };
+        dependencyWorker->run(textures, owner);
+        {
+            ARP_CPU_TRACE("rg.compile.dependencies.merge");
+            // Reproduce pass declaration order and the original access order
+            // within each pass, including the order of diagnostic edge records.
+            auto texture = textureEdges.begin();
+            auto buffer = bufferEdges.begin();
+            while (texture != textureEdges.end() || buffer != bufferEdges.end()) {
+                const auto& edge = buffer == bufferEdges.end()
+                        || (texture != textureEdges.end()
+                            && std::tie(texture->pass, texture->phase)
+                                < std::tie(buffer->pass, buffer->phase))
+                    ? *texture++
+                    : *buffer++;
+                addEdge(edge.before,
+                    edge.after,
+                    *edge.name,
+                    edge.resourceKind,
+                    edge.dependency,
+                    edge.renderTarget);
+            }
+        }
+        if (parallelDependenciesUsed)
+            *parallelDependenciesUsed = true;
+    } else {
+        buildCompiledPasses();
+        DependencyStates textureStates(
+            graph.textures_,
+            &scratch,
+            [&](const auto&) {
+                return initialState(&scratch);
+            },
+            ResourceKind::Texture);
+        DependencyStates bufferStates(
+            graph.buffers_,
+            &scratch,
+            [&](const auto&) {
+                return initialState(&scratch);
+            },
+            ResourceKind::Buffer);
+        for (const auto& pass : graph.passes_) {
+            markTextureWriters(textureStates, pass);
+            markBufferWriters(bufferStates, pass);
+        }
+        for (size_t passIndex = 0; passIndex < noPass; ++passIndex) {
+            if (culled[passIndex])
+                continue;
+            textureReads(textureStates, passIndex, addEdge);
+            bufferReads(bufferStates, passIndex, addEdge);
+            textureWrites(textureStates, passIndex, addEdge);
+            bufferWrites(bufferStates, passIndex, addEdge);
         }
     }
 
@@ -1941,6 +2166,7 @@ CompiledFrameGraph FrameGraphCompiler::compile(const FrameGraph& graph) const
         }
     }
 
+    compiled.queuePlan_.reserve(compiled.executionOrder().size());
     for (const auto& compiledPassIndex : compiled.executionOrder()) {
         const auto& pass = compiled.passes()[compiledPassIndex];
         compiled.addQueuePlan(QueuePlanRecord{
@@ -1951,6 +2177,10 @@ CompiledFrameGraph FrameGraphCompiler::compile(const FrameGraph& graph) const
         });
     }
 
+    compiled.externalResources_.reserve(
+        std::count_if(graph.textures_.begin(), graph.textures_.end(), [](const auto& texture) {
+            return texture.imported;
+        }));
     for (const auto& texture : graph.textures_) {
         if (!texture.imported) {
             continue;
@@ -2051,6 +2281,7 @@ CompiledFrameGraph FrameGraphCompiler::compile(const FrameGraph& graph) const
             lifetime.consumerPassNames.push_back(passRecord.name);
         }
     }
+    compiled.resourceLifetimes_.reserve(textureLifetimes.size() + bufferLifetimes.size());
     for (auto& item : textureLifetimes) {
         compiled.addResourceLifetime(std::move(item.second));
     }
@@ -2238,30 +2469,45 @@ CompiledFrameGraph FrameGraphCompiler::compile(const FrameGraph& graph) const
     }
 
     using Scope = rhi::semantics::ResourceAccessScope;
-    core::pmr::Map<std::uint32_t, Scope> textureHistory{&scratch}, bufferHistory{&scratch};
-    core::pmr::Map<std::uint32_t, Scope> textureAllUses{&scratch}, bufferAllUses{&scratch};
-    core::pmr::Set<std::pair<ResourceKind, std::uint32_t>> seenResources{&scratch};
-    for (const auto& texture : graph.textures_) {
-        // A pooled owner keeps its original recorded state. Graph ownership
-        // does not imply a newly allocated or discarded native resource.
-        const auto state =
-            texture.resolveTexture() ? texture.resolvedState() : rhi::ResourceState::Undefined;
-        textureHistory.emplace(texture.handle.id, Scope{state, stageFor(state), accessFor(state)});
-    }
-    for (const auto& buffer : graph.buffers_) {
-        const auto state = buffer.resolveBuffer()->state();
-        const auto initial = state == rhi::ResourceState::ShaderRead
-            ? rhi::semantics::ResourceAccessUsageValidation::conservativeBufferReadScope(
-                  buffer.resolveBuffer()->desc())
-            : Scope{state, stageFor(state), accessFor(state)};
-        bufferHistory.emplace(buffer.handle.id, initial);
-    }
+
+    struct ResourceScopes {
+        Scope history;
+        Scope allUses{};
+        Scope pass{};
+        size_t passIndex = std::numeric_limits<size_t>::max();
+        bool seen = false;
+    };
+
+    CompileResourceTable<ResourceScopes> textureScopes(
+        graph.textures_,
+        &scratch,
+        [&](const auto& texture) {
+            // Pooled owners retain recorded state, not permission to discard.
+            const auto state =
+                texture.resolveTexture() ? texture.resolvedState() : rhi::ResourceState::Undefined;
+            return ResourceScopes{Scope{state, stageFor(state), accessFor(state)}};
+        },
+        ResourceKind::Texture);
+    CompileResourceTable<ResourceScopes> bufferScopes(
+        graph.buffers_,
+        &scratch,
+        [&](const auto& buffer) {
+            const auto state = buffer.resolveBuffer()->state();
+            const auto initial = state == rhi::ResourceState::ShaderRead
+                ? rhi::semantics::ResourceAccessUsageValidation::conservativeBufferReadScope(
+                      buffer.resolveBuffer()->desc())
+                : Scope{state, stageFor(state), accessFor(state)};
+            return ResourceScopes{initial};
+        },
+        ResourceKind::Buffer);
+    const auto scopesFor = [&](ResourceKind kind, std::uint32_t handle) -> ResourceScopes& {
+        return (kind == ResourceKind::Texture ? textureScopes : bufferScopes).at(handle);
+    };
     // Precompute conservative scopes for replay across frame boundaries. These
     // are metadata only; the encoder still orders only preceding GPU work.
     for (const auto passIndex : compiled.executionOrder()) {
         for (const auto& use : compiled.passResourceUses()[passIndex]) {
-            auto& all =
-                (use.kind == ResourceKind::Texture ? textureAllUses : bufferAllUses)[use.handleId];
+            auto& all = scopesFor(use.kind, use.handleId).allUses;
             all.stages = all.stages | use.stages;
             all.access = all.access | use.resourceAccess;
         }
@@ -2271,10 +2517,11 @@ CompiledFrameGraph FrameGraphCompiler::compile(const FrameGraph& graph) const
                                 ResourceKind kind,
                                 std::uint32_t handle,
                                 Scope next) {
-        auto& previous =
-            (kind == ResourceKind::Texture ? textureHistory : bufferHistory).at(handle);
-        const auto& all = (kind == ResourceKind::Texture ? textureAllUses : bufferAllUses)[handle];
-        const bool firstUse = seenResources.emplace(kind, handle).second;
+        auto& resource = scopesFor(kind, handle);
+        auto& previous = resource.history;
+        const auto& all = resource.allUses;
+        const bool firstUse = !resource.seen;
+        resource.seen = true;
         const bool completedRead = kind == ResourceKind::Texture
             && graph.textureRecord(TextureHandle{handle}).completedSampledUpload;
         if ((firstUse && !completedRead) || previous.state != next.state
@@ -2312,6 +2559,13 @@ CompiledFrameGraph FrameGraphCompiler::compile(const FrameGraph& graph) const
             previous.access = previous.access | next.access;
         }
     };
+    // Sort only resources touched by each pass, preserving the previous map's
+    // (kind, handle) order. The list storage is reused across all passes.
+    core::pmr::Vector<std::pair<ResourceKind, std::uint32_t>> touchedScopes(&scratch);
+    size_t maxPassUses = 0;
+    for (const auto& uses : compiled.passResourceUses())
+        maxPassUses = std::max(maxPassUses, uses.size());
+    touchedScopes.reserve(maxPassUses);
     for (const auto& compiledPassIndex : compiled.executionOrder()) {
         const auto& compiledPass = compiled.passes()[compiledPassIndex];
         const auto& passRecord = graph.passes_[compiledPass.originalPassIndex];
@@ -2332,13 +2586,15 @@ CompiledFrameGraph FrameGraphCompiler::compile(const FrameGraph& graph) const
         }
         PassBarrierBatch batch;
         batch.passOriginalIndex = static_cast<std::uint32_t>(compiledPass.originalPassIndex);
-        core::pmr::Map<std::pair<ResourceKind, std::uint32_t>, Scope> passScopes{&scratch};
+        touchedScopes.clear();
         for (const auto& use : compiled.passResourceUses()[compiledPassIndex]) {
-            const auto key = std::make_pair(use.kind, use.handleId);
-            auto inserted =
-                passScopes.emplace(key, Scope{use.state, use.stages, use.resourceAccess});
-            if (!inserted.second) {
-                auto& scope = inserted.first->second;
+            auto& resource = scopesFor(use.kind, use.handleId);
+            auto& scope = resource.pass;
+            if (resource.passIndex != compiledPassIndex) {
+                resource.passIndex = compiledPassIndex;
+                scope = Scope{use.state, use.stages, use.resourceAccess};
+                touchedScopes.emplace_back(use.kind, use.handleId);
+            } else {
                 if (scope.state != use.state) {
                     // Native subpass groups have a separate, validated internal
                     // attachment transition/dependency contract. The outer
@@ -2364,12 +2620,10 @@ CompiledFrameGraph FrameGraphCompiler::compile(const FrameGraph& graph) const
                 scope.access = scope.access | use.resourceAccess;
             }
         }
-        for (const auto& item : passScopes)
-            appendDependency(batch.prePassBarriers,
-                passRecord.name,
-                item.first.first,
-                item.first.second,
-                item.second);
+        std::sort(touchedScopes.begin(), touchedScopes.end());
+        for (const auto& [kind, handle] : touchedScopes)
+            appendDependency(
+                batch.prePassBarriers, passRecord.name, kind, handle, scopesFor(kind, handle).pass);
         for (const auto& barrier : batch.prePassBarriers) {
             compiled.addBarrier(copyBarrierTraceText(barrier, publishedMemory));
         }
@@ -2383,7 +2637,7 @@ CompiledFrameGraph FrameGraphCompiler::compile(const FrameGraph& graph) const
         if (external.requiredFinalState == rhi::ResourceState::Undefined) {
             continue;
         }
-        auto& current = textureHistory.at(external.handleId).state;
+        auto& current = textureScopes.at(external.handleId).history.state;
         if (current == external.requiredFinalState) {
             continue;
         }
@@ -2485,21 +2739,32 @@ void FrameGraphExecutor::executeImpl(const CompiledFrameGraph& compiled,
     OrderedGraphicsMeasurements* measurements,
     bool preparedTrace)
 {
+    ARP_CPU_TRACE("rg.execute.record_and_submit");
     core::CpuWorkMeasurementScope recordMeasurement(measurements ? &measurements->record : nullptr);
     if (const auto* id = graph_.sharedImportSourceDiagnostic())
         throw core::DiagnosticError(id);
     if (const auto* id = graph_.compiledRetirementExecutionDiagnostic(compiled))
         throw core::DiagnosticError(id);
     const bool cpuDiag = std::getenv("ARP_FRAME_GRAPH_CPU_DIAG") != nullptr;
-    const auto cpuStart = std::chrono::steady_clock::now();
+    auto* timing = !ordered && graph_.cpuExecutionTiming_ ? &*graph_.cpuExecutionTiming_ : nullptr;
+    const auto diagnosticTime = [enabled = cpuDiag || timing] {
+        return enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    };
+    const auto cpuStart = diagnosticTime();
     if (!commandEncoder) {
+        ARP_CPU_TRACE("rg.execute.create_encoder");
         auto objectCreation0 = graph_.device_.createCommandEncoder(compiled.commandEncoderDesc());
         objectCreation0.status().requireSuccess();
         commandEncoder = std::move(objectCreation0).takeValue();
     }
 
     auto& commands = *commandEncoder;
+    auto* boundaryTiming = !preparedTrace && !graph_.gpuTimingPassScopes_.empty()
+        ? static_cast<rhi::RenderPassBoundaryTimingEncoding*>(
+              commands.queryInterface(rhi::RenderPassBoundaryTimingEncoding::extension))
+        : nullptr;
     std::pmr::vector<rhi::semantics::GpuTimingScopeRequest> timingRequests;
+    std::array<std::size_t, rhi::GpuTimingSample::kMaxScopes - 1u> timingPassIndices{};
     // Original prepared execution has already projected its exact scopes into
     // the canonical Program and callbacks. Do not create a second timing plan
     // or allocate timing requests while recording that prepared stream.
@@ -2512,11 +2777,14 @@ void FrameGraphExecutor::executeImpl(const CompiledFrameGraph& compiled,
                 const auto& passRecord = graph_.passes_[compiledPass.originalPassIndex];
                 if (!compiledPass.culled
                     && ((compiledPass.kind == PassKind::Graphics
-                            && (passRecord.renderPassCallback || passRecord.subpassGroup))
-                        || (compiledPass.kind == PassKind::Compute
+                            && (passRecord.renderPassCallback
+                                || (!boundaryTiming && passRecord.subpassGroup)))
+                        || (!boundaryTiming && compiledPass.kind == PassKind::Compute
                             && requested.callbackOwnsTimestamps))
                     && compiledPass.name == requested.passName) {
-                    if (timingRequests.size() < rhi::GpuTimingSample::kMaxScopes - 1u) {
+                    if (timingRequests.size() < timingPassIndices.size()) {
+                        // Names can recur for distinct views in the same graph.
+                        timingPassIndices[timingRequests.size()] = compiledPassIndex;
                         timingRequests.push_back({requested.scopeId, requested.passName, false});
                     }
                     break;
@@ -2525,17 +2793,20 @@ void FrameGraphExecutor::executeImpl(const CompiledFrameGraph& compiled,
         }
     const auto timingPlan = preparedTrace
         ? rhi::semantics::GpuTimingLoweringPlan{}
-        : rhi::semantics::lowerGpuTimingScopes(
-              graph_.device_.backend(), graph_.timestampQueriesSupported_, timingRequests);
+        : rhi::semantics::lowerGpuTimingScopes(graph_.device_.backend(),
+              boundaryTiming || graph_.timestampQueriesSupported_,
+              timingRequests);
     if (std::getenv("ARP_FRAME_GRAPH_GPU_TIMING_DIAG") != nullptr) {
         std::cerr << "[frame-graph-gpu-timing] requested=" << graph_.gpuTimingPassScopes_.size()
                   << " matched=" << timingRequests.size()
                   << " outcome=" << static_cast<unsigned>(timingPlan.outcome)
                   << " queries=" << timingPlan.queryCount << '\n';
     }
+    const bool executableTiming =
+        timingPlan.outcome == rhi::semantics::GpuTimingLoweringOutcome::Native
+        && rhi::semantics::gpuTimingPlanValid(timingPlan);
     arp::core::UniquePtr<rhi::QueryPool> timingPool;
-    if (timingPlan.outcome == rhi::semantics::GpuTimingLoweringOutcome::Native
-        && rhi::semantics::gpuTimingPlanValid(timingPlan)) {
+    if (executableTiming && !boundaryTiming) {
         core::pmr::Vector<std::uint64_t> scopeIds;
         scopeIds.reserve(timingPlan.slots.size());
         for (const auto& slot : timingPlan.slots)
@@ -2555,13 +2826,13 @@ void FrameGraphExecutor::executeImpl(const CompiledFrameGraph& compiled,
                       << (timingPool ? "created" : "unavailable") << '\n';
         }
     }
-    const auto encoderReady = std::chrono::steady_clock::now();
+    const auto encoderReady = diagnosticTime();
     const auto timingSlotFor =
-        [&](const std::pmr::string& passName) -> const rhi::semantics::GpuTimingScopeSlot* {
-        if (!timingPool)
+        [&](std::size_t passIndex) -> const rhi::semantics::GpuTimingScopeSlot* {
+        if (!executableTiming || (!timingPool && !boundaryTiming))
             return nullptr;
-        for (std::size_t i = 0; i < timingPlan.scopes.size(); ++i) {
-            if (timingPlan.scopes[i].label == passName)
+        for (std::size_t i = 0; i < timingPlan.slots.size(); ++i) {
+            if (timingPassIndices[i] == passIndex)
                 return &timingPlan.slots[i];
         }
         return nullptr;
@@ -2579,7 +2850,8 @@ void FrameGraphExecutor::executeImpl(const CompiledFrameGraph& compiled,
         graph_.resourceTrace_.clear();
         graph_.attachmentTrace_.clear();
         graph_.barrierTrace_.clear();
-        if (!graph_.retirementSourceState_ && !graph_.originalIntentEpoch_) {
+        if (graph_.barrierTracing_ == FrameGraph::BarrierTracing::Enabled
+            && !graph_.retirementSourceState_ && !graph_.originalIntentEpoch_) {
             graph_.resourceTrace_.reserve(compiled.barrierPlan().size());
             graph_.barrierTrace_.reserve(compiled.barrierPlan().size());
         }
@@ -2626,12 +2898,14 @@ void FrameGraphExecutor::executeImpl(const CompiledFrameGraph& compiled,
             });
         }
     }
-    const auto traceReady = std::chrono::steady_clock::now();
+    const auto traceReady = diagnosticTime();
     for (const auto compiledPassIndex : compiled.executionOrder()) {
         const auto& compiledPass = compiled.passes()[compiledPassIndex];
         if (compiledPass.culled) {
             continue;
         }
+        ARP_CPU_TRACE("rg.execute.pass");
+        ARP_CPU_TRACE_TEXT(compiledPass.name.data(), compiledPass.name.size());
         const auto passCpuStart =
             cpuDiag ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         std::array<double, 4> passCpuParts{};
@@ -2655,13 +2929,16 @@ void FrameGraphExecutor::executeImpl(const CompiledFrameGraph& compiled,
         const auto& passRecord = graph_.passes_[compiledPass.originalPassIndex];
         context.passUses_ =
             passRecord.subpassGroup ? nullptr : &compiled.passResourceUses()[compiledPassIndex];
-        const auto* timingSlot = timingSlotFor(passRecord.name);
+        const auto* timingSlot = timingSlotFor(compiledPassIndex);
         if (!preparedTrace)
             graph_.executionTrace_.push_back(passRecord.name);
-        graph_.replayPassBarriers(commands,
-            compiled,
-            static_cast<std::uint32_t>(compiledPass.originalPassIndex),
-            preparedTrace);
+        {
+            ARP_CPU_TRACE("rg.pass.barriers");
+            graph_.replayPassBarriers(commands,
+                compiled,
+                static_cast<std::uint32_t>(compiledPass.originalPassIndex),
+                preparedTrace);
+        }
         graph_.recordAttachmentTrace(passRecord);
         if (passRecord.subpassGroup || passRecord.renderPassCallback) {
             // Prepared passes already own their immutable description. Ordinary
@@ -2678,12 +2955,26 @@ void FrameGraphExecutor::executeImpl(const CompiledFrameGraph& compiled,
             const auto& desc = preparedDesc ? *passRecord.originalRenderPass : *dynamicDesc;
             const auto beginStarted = cpuDiag ? std::chrono::steady_clock::now()
                                               : std::chrono::steady_clock::time_point{};
-            auto renderPass = commands.beginRenderPass(desc);
+            auto renderPass = [&] {
+                ARP_CPU_TRACE("rg.pass.begin_render_pass");
+                if (boundaryTiming && timingSlot)
+                    return boundaryTiming->beginTimedRenderPass(desc, timingSlot->scopeId);
+                if (!preparedTrace && !timingSlot && !passRecord.subpassGroup
+                    && passRecord.renderPassSections.count) {
+                    auto* encoding = static_cast<rhi::RenderPassSectionEncoding*>(
+                        commands.queryInterface(rhi::RenderPassSectionEncoding::extension));
+                    if (encoding)
+                        return encoding->beginRenderPassSections(
+                            desc, passRecord.renderPassSections);
+                }
+                return commands.beginRenderPass(desc);
+            }();
             renderPass.status().requireSuccess();
             const auto beginFinished = cpuDiag ? std::chrono::steady_clock::now()
                                                : std::chrono::steady_clock::time_point{};
             try {
-                if (timingSlot)
+                ARP_CPU_TRACE("rg.pass.render_callback");
+                if (timingSlot && timingPool)
                     renderPass.value()
                         ->writeTimestamp(*timingPool, timingSlot->beginQuery)
                         .status()
@@ -2704,7 +2995,7 @@ void FrameGraphExecutor::executeImpl(const CompiledFrameGraph& compiled,
                         context, *renderPass.value(), &passRecord.subpassInputBindings);
                     passRecord.renderPassCallback(renderPassContext);
                 }
-                if (timingSlot)
+                if (timingSlot && timingPool)
                     renderPass.value()
                         ->writeTimestamp(*timingPool, timingSlot->endQuery)
                         .status()
@@ -2715,7 +3006,10 @@ void FrameGraphExecutor::executeImpl(const CompiledFrameGraph& compiled,
             }
             const auto callbackFinished = cpuDiag ? std::chrono::steady_clock::now()
                                                   : std::chrono::steady_clock::time_point{};
-            renderPass.value()->end().status().requireSuccess();
+            {
+                ARP_CPU_TRACE("rg.pass.end_render_pass");
+                renderPass.value()->end().status().requireSuccess();
+            }
             if (cpuDiag) {
                 const auto endFinished = std::chrono::steady_clock::now();
                 const auto ms = [](const auto a, const auto b) {
@@ -2727,6 +3021,7 @@ void FrameGraphExecutor::executeImpl(const CompiledFrameGraph& compiled,
                     ms(callbackFinished, endFinished)};
             }
         } else {
+            ARP_CPU_TRACE("rg.pass.non_render_callback");
             context.setGpuTimingScope(timingSlot != nullptr ? timingPool.get() : nullptr,
                 timingSlot != nullptr ? timingSlot->beginQuery : 0u,
                 timingSlot != nullptr ? timingSlot->endQuery : 0u);
@@ -2750,7 +3045,7 @@ void FrameGraphExecutor::executeImpl(const CompiledFrameGraph& compiled,
         }
     }
 
-    const auto passExecutionReady = std::chrono::steady_clock::now();
+    const auto passExecutionReady = diagnosticTime();
     // Phase 6: pop any subgraph still active at frame end.
     if (activeSubgraph != nullptr) {
         commands.popDebugGroup().requireSuccess();
@@ -2759,27 +3054,39 @@ void FrameGraphExecutor::executeImpl(const CompiledFrameGraph& compiled,
     }
 
     graph_.replayPassBarriers(commands, compiled, UINT32_MAX, preparedTrace);
-    auto commandBuffer = commands.finish();
+    auto commandBuffer = [&] {
+        ARP_CPU_TRACE("rg.execute.finish_commands");
+        return commands.finish();
+    }();
     commandBuffer.status().requireSuccess();
-    const auto commandFinished = std::chrono::steady_clock::now();
+    const auto commandFinished = diagnosticTime();
     // Keep every transient resource alive until the queue has consumed this
     // command buffer. WebGPU command submission is asynchronous; releasing a
     // texture directly from FrameGraph::~FrameGraph() would let the next
     // frame reuse or destroy it while the browser still owns the work.
-    const auto fenceCreated = std::chrono::steady_clock::now();
+    const auto fenceCreated = diagnosticTime();
     graph_.validateSubmissionObservers(compiled);
     if (const auto state = graph_.device_.availability(); !state.active())
         throw core::DiagnosticError(state.diagnosticId);
     recordMeasurement.finish();
     core::CpuWorkMeasurementScope submitMeasurement(measurements ? &measurements->submit : nullptr);
-    const auto submitStarted =
-        cpuDiag ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    const auto submitted = ordered ? ordered->submit(*commandBuffer.value())
-                                   : graph_.device_.queue().submit(*commandBuffer.value());
+    const auto submitStarted = diagnosticTime();
+    const auto submitted = [&] {
+        ARP_CPU_TRACE("rg.execute.queue_submit");
+        return ordered ? ordered->submit(*commandBuffer.value())
+                       : graph_.device_.queue().submit(*commandBuffer.value());
+    }();
     submitMeasurement.finish();
-    const auto submitFinished =
-        cpuDiag ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const auto submitFinished = diagnosticTime();
+    if (timing) {
+        using Ms = std::chrono::duration<double, std::milli>;
+        timing->setupMs = Ms(traceReady - cpuStart).count();
+        timing->passesMs = Ms(passExecutionReady - traceReady).count();
+        timing->finishMs = Ms(submitStarted - passExecutionReady).count();
+        timing->submitMs = Ms(submitFinished - submitStarted).count();
+    }
     if (submitted.accepted()) {
+        ARP_CPU_TRACE("rg.execute.publish_completion");
         graph_.submissionFence_ = submitted.completion();
         graph_.lastExecutionSubmitted_ = true;
         const std::shared_ptr<const rhi::GpuCompletion> completion = graph_.submissionFence_;
@@ -2831,6 +3138,9 @@ void FrameGraph::execute()
 
 void FrameGraph::execute(const CompiledFrameGraph& compiled)
 {
+    ARP_CPU_TRACE("rg.execute");
+    if (cpuExecutionTiming_)
+        *cpuExecutionTiming_ = {};
     lastExecutionSubmitted_ = false;
     if (orderedExecution_)
         throw core::DiagnosticError("RG-ORDERED-ISSUER-ENTRY-REQUIRED");
@@ -2841,11 +3151,17 @@ void FrameGraph::execute(const CompiledFrameGraph& compiled)
     validateSubmissionObservers(compiled);
     const bool cpuDiag = std::getenv("ARP_FRAME_GRAPH_CPU_DIAG") != nullptr;
     const bool retirementDiag = std::getenv("ARP_FRAME_GRAPH_RETIREMENT_DIAG") != nullptr;
-    const auto outerStart = std::chrono::steady_clock::now();
+    const auto diagnosticTime = [enabled = cpuDiag || cpuExecutionTiming_.has_value()] {
+        return enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    };
+    const auto outerStart = diagnosticTime();
     const auto poolBeforeRecycle =
         retirementDiag ? resourcePool_->report() : FrameGraphResourcePoolReport{};
-    resourcePool_->recycleCompleted();
-    const auto recycled = std::chrono::steady_clock::now();
+    {
+        ARP_CPU_TRACE("rg.execute.recycle_resources");
+        resourcePool_->recycleCompleted();
+    }
+    const auto recycled = diagnosticTime();
     if (retirementDiag) {
         const auto poolAfterRecycle = resourcePool_->report();
         std::cerr << "[rg-retirement] pool=" << &resourcePool()
@@ -2859,14 +3175,19 @@ void FrameGraph::execute(const CompiledFrameGraph& compiled)
     }
     resourcePool_->configureForCompiledGraph(
         compiled.transientPeakBytes(), compiled.transientResourceCount());
-    const auto configured = std::chrono::steady_clock::now();
-    allocateTransientTextures(compiled);
-    const auto allocated = std::chrono::steady_clock::now();
+    const auto configured = diagnosticTime();
+    {
+        ARP_CPU_TRACE("rg.execute.allocate_transients");
+        allocateTransientTextures(compiled);
+    }
+    const auto allocated = diagnosticTime();
     prepareSubpassInputViews();
-    const auto viewsPrepared = std::chrono::steady_clock::now();
+    const auto viewsPrepared = diagnosticTime();
+    if (cpuExecutionTiming_)
+        cpuExecutionTiming_->prepareMs = std::chrono::duration<double, std::milli>(viewsPrepared - outerStart).count();
     FrameGraphExecutor executor(*this);
     executor.execute(compiled);
-    const auto executed = std::chrono::steady_clock::now();
+    const auto executed = diagnosticTime();
     hasExecutedCompiledGraph_ = true;
     executedCompiledGraph_ = &compiled;
     if (cpuDiag) {
@@ -3253,6 +3574,7 @@ void FrameGraph::resetImpl(bool reusePassStorage)
             record.bufferWrites.clear();
             record.callback = {};
             record.renderPassCallback = {};
+            record.renderPassSections = {};
             record.submissionObserver = nullptr;
             record.submissionToken = {};
             record.subpassGroup.reset();
@@ -3655,18 +3977,38 @@ void FrameGraph::replayPassBarriers(rhi::CommandEncoder& commands,
     std::uint32_t passOriginalIndex,
     bool transitionDependencies)
 {
+    const bool traceBarriers = barrierTracing_ == BarrierTracing::Enabled || transitionDependencies
+        || retirementSourceState_ || originalIntentEpoch_;
     auto* textMemory = &core::defaultCpuMemoryResource();
-    if (!transitionDependencies && !retirementSourceState_ && !originalIntentEpoch_) {
+    if (traceBarriers && !transitionDependencies && !retirementSourceState_ && !originalIntentEpoch_) {
         if (!traceTextMemory_)
             traceTextMemory_ = core::makeUnique<std::pmr::unsynchronized_pool_resource>(
                 std::pmr::pool_options{}, &core::defaultCpuMemoryResource());
         textMemory = traceTextMemory_.get();
     }
-    const auto text = [textMemory](const core::pmr::String& value) {
-        return core::pmr::String(value, textMemory);
-    };
-    const auto appendTrace = [&](const BarrierTraceRecord& value) {
-        barrierTrace_.push_back(copyBarrierTraceText(value, textMemory));
+    const auto recordTrace = [&](const BarrierTraceRecord& barrier, const auto& target,
+                                 ResourceAccess access, auto before, auto stages, auto sourceAccess) {
+        if (!traceBarriers)
+            return;
+        if (reuseCompiledTrace_ && resourceTraceCursor_ < resourceTrace_.size()) {
+            auto& trace = resourceTrace_[resourceTraceCursor_];
+            trace.kind = barrier.kind;
+            trace.access = access;
+            trace.state = barrier.after;
+        } else {
+            resourceTrace_.push_back(ResourceTraceRecord{
+                core::pmr::String(barrier.passName, textMemory),
+                core::pmr::String(target.desc().label, textMemory),
+                barrier.kind, access, barrier.after});
+        }
+        ++resourceTraceCursor_;
+        if (!reuseCompiledTrace_ || barrierTraceCursor_ >= barrierTrace_.size())
+            barrierTrace_.push_back(copyBarrierTraceText(barrier, textMemory));
+        auto& trace = barrierTrace_[barrierTraceCursor_++];
+        trace.before = before;
+        trace.memoryOnly = before == barrier.after;
+        trace.srcStage = stages;
+        trace.srcAccess = sourceAccess;
     };
     for (const auto& handoff : compiled.aliasHandoffs()) {
         if (handoff.consumerPass != passOriginalIndex) {
@@ -3706,21 +4048,6 @@ void FrameGraph::replayPassBarriers(rhi::CommandEncoder& commands,
             }
             if (barrier.kind == ResourceKind::Texture) {
                 auto& target = texture(TextureHandle{barrier.handleId});
-                if (reuseCompiledTrace_ && resourceTraceCursor_ < resourceTrace_.size()) {
-                    auto& trace = resourceTrace_[resourceTraceCursor_++];
-                    trace.kind = ResourceKind::Texture;
-                    trace.access = access;
-                    trace.state = barrier.after;
-                } else {
-                    resourceTrace_.push_back(ResourceTraceRecord{
-                        text(barrier.passName),
-                        text(target.desc().label),
-                        ResourceKind::Texture,
-                        access,
-                        barrier.after,
-                    });
-                    ++resourceTraceCursor_;
-                }
                 auto runtimeBefore = barrier.before;
                 auto runtimeSourceStages = barrier.srcStage;
                 auto runtimeSourceAccess = barrier.srcAccess;
@@ -3729,22 +4056,8 @@ void FrameGraph::replayPassBarriers(rhi::CommandEncoder& commands,
                     runtimeSourceStages = runtimeSourceStages | barrier.replaySourceStages;
                     runtimeSourceAccess = runtimeSourceAccess | barrier.replaySourceAccess;
                 }
-                const bool runtimeMemoryOnly = runtimeBefore == barrier.after;
-                if (reuseCompiledTrace_ && barrierTraceCursor_ < barrierTrace_.size()) {
-                    auto& trace = barrierTrace_[barrierTraceCursor_++];
-                    trace.before = runtimeBefore;
-                    trace.memoryOnly = runtimeMemoryOnly;
-                    trace.srcStage = runtimeSourceStages;
-                    trace.srcAccess = runtimeSourceAccess;
-                } else {
-                    appendTrace(barrier);
-                    auto& trace = barrierTrace_.back();
-                    trace.before = runtimeBefore;
-                    trace.memoryOnly = runtimeMemoryOnly;
-                    trace.srcStage = runtimeSourceStages;
-                    trace.srcAccess = runtimeSourceAccess;
-                    ++barrierTraceCursor_;
-                }
+                recordTrace(barrier, target, access, runtimeBefore,
+                    runtimeSourceStages, runtimeSourceAccess);
                 const bool memoryOnly = runtimeBefore == barrier.after;
                 // An unused external release can already be in its final
                 // state on replay. No earlier graph access needs ordering.
@@ -3777,21 +4090,6 @@ void FrameGraph::replayPassBarriers(rhi::CommandEncoder& commands,
                 }
             } else {
                 auto& target = buffer(BufferHandle{barrier.handleId});
-                if (reuseCompiledTrace_ && resourceTraceCursor_ < resourceTrace_.size()) {
-                    auto& trace = resourceTrace_[resourceTraceCursor_++];
-                    trace.kind = ResourceKind::Buffer;
-                    trace.access = access;
-                    trace.state = barrier.after;
-                } else {
-                    resourceTrace_.push_back(ResourceTraceRecord{
-                        text(barrier.passName),
-                        text(target.desc().label),
-                        ResourceKind::Buffer,
-                        access,
-                        barrier.after,
-                    });
-                    ++resourceTraceCursor_;
-                }
                 auto runtimeBefore = barrier.before;
                 auto runtimeSourceStages = barrier.srcStage;
                 auto runtimeSourceAccess = barrier.srcAccess;
@@ -3800,22 +4098,8 @@ void FrameGraph::replayPassBarriers(rhi::CommandEncoder& commands,
                     runtimeSourceStages = runtimeSourceStages | barrier.replaySourceStages;
                     runtimeSourceAccess = runtimeSourceAccess | barrier.replaySourceAccess;
                 }
-                const bool runtimeMemoryOnly = runtimeBefore == barrier.after;
-                if (reuseCompiledTrace_ && barrierTraceCursor_ < barrierTrace_.size()) {
-                    auto& trace = barrierTrace_[barrierTraceCursor_++];
-                    trace.before = runtimeBefore;
-                    trace.memoryOnly = runtimeMemoryOnly;
-                    trace.srcStage = runtimeSourceStages;
-                    trace.srcAccess = runtimeSourceAccess;
-                } else {
-                    appendTrace(barrier);
-                    auto& trace = barrierTrace_.back();
-                    trace.before = runtimeBefore;
-                    trace.memoryOnly = runtimeMemoryOnly;
-                    trace.srcStage = runtimeSourceStages;
-                    trace.srcAccess = runtimeSourceAccess;
-                    ++barrierTraceCursor_;
-                }
+                recordTrace(barrier, target, access, runtimeBefore,
+                    runtimeSourceStages, runtimeSourceAccess);
                 const bool memoryOnly = runtimeBefore == barrier.after;
                 // An unused external release can already be in its final
                 // state on replay. No earlier graph access needs ordering.
@@ -4057,6 +4341,13 @@ void PassBuilder::execute(FrameGraph::ExecuteCallback callback)
     passRecord.originalRenderPass.reset();
     passRecord.callback = std::move(callback);
     passRecord.renderPassCallback = {};
+    passRecord.renderPassSections = {};
+}
+
+PassBuilder& PassBuilder::renderPassSections(rhi::RenderPassSectionBudget budget)
+{
+    graph_.passes_[passId_].renderPassSections = budget;
+    return *this;
 }
 
 void PassBuilder::executeRenderPass(RenderPassExecuteCallback callback)

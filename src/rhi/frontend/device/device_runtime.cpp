@@ -170,6 +170,7 @@ Result<IndexBufferUpload> GpuDevice::uploadIndexBuffer(const IndexBufferUploadDe
     std::shared_ptr<core::CpuMemoryQuota> contentQuota)
 try {
     using UploadResult = Result<IndexBufferUpload>;
+    BufferUploadCpuTimer cpu(desc.cpuTimings);
     const auto current = availability();
     if (!current.active())
         return UploadResult::failure(current.diagnosticId);
@@ -178,13 +179,15 @@ try {
             desc, budget, contentQuota ? contentQuota->limitBytes() : 0u, copies))
         return UploadResult::failure(id);
     const auto caps = capabilities();
+    const bool paired = !desc.vertexBytes.empty();
     if (const auto* id = semantics::BufferUploadRecordingContract::inspect(backend(),
             budget.prototypeBatch,
             caps.prototypeCommandBatch,
             copies,
             budget.maxRecordingCpuBytes,
             budget.ownedTransferBatch,
-            caps.ownedTransferCommandBatch))
+            caps.ownedTransferCommandBatch,
+            paired))
         return UploadResult::failure(id);
     const auto lowering = semantics::IndexBufferUploadContract::lowering(backend(),
         budget.prototypeBatch ? &*budget.prototypeBatch : nullptr,
@@ -211,6 +214,7 @@ try {
     if (const auto* id = indices->diagnostic())
         return UploadResult::failure(id);
     const auto bytes = indices->bytes().size();
+    cpu.mark(&BufferUploadCpuTimings::prepareNs);
     auto destinationCreation = createBuffer({"IndexUpload.Destination",
         bytes,
         ResourceUsage::IndexBuffer | ResourceUsage::CopyDst
@@ -228,33 +232,72 @@ try {
     if (!stagingCreation)
         return UploadResult::failure(stagingCreation.status());
     auto staging = std::move(stagingCreation).takeValue();
+    core::UniquePtr<GpuBuffer> vertices, vertexStaging;
+    if (paired) {
+        auto vertexCreation = createBuffer({"ResidentMesh.Vertices",
+            desc.vertexBytes.size(),
+            ResourceUsage::VertexBuffer | ResourceUsage::CopyDst
+                | (desc.readbackSource ? ResourceUsage::CopySrc : ResourceUsage::None),
+            MemoryUsage::GpuOnly,
+            ResourceState::CopyDst});
+        if (!vertexCreation)
+            return UploadResult::failure(vertexCreation.status());
+        vertices = std::move(vertexCreation).takeValue();
+        auto sourceCreation = createBuffer({"ResidentMesh.VertexUpload",
+            desc.vertexBytes.size(),
+            ResourceUsage::CopySrc | ResourceUsage::CopyDst,
+            MemoryUsage::CpuToGpu,
+            ResourceState::CopySrc});
+        if (!sourceCreation)
+            return UploadResult::failure(sourceCreation.status());
+        vertexStaging = std::move(sourceCreation).takeValue();
+    }
+    cpu.mark(&BufferUploadCpuTimings::createBuffersNs);
     if (const auto written = writeBuffer(*staging, indices->bytes().data(), bytes); !written)
         return UploadResult::failure(written);
     staging->sealWrites();
     destination->sealHostWrites();
+    if (paired) {
+        if (const auto written =
+                writeBuffer(*vertexStaging, desc.vertexBytes.data(), desc.vertexBytes.size());
+            !written)
+            return UploadResult::failure(written);
+        vertexStaging->sealWrites();
+        vertices->sealHostWrites();
+    }
+    cpu.mark(&BufferUploadCpuTimings::writeStagingNs);
 
     CommandEncoderDesc commandsDesc;
-    commandsDesc.label = "IndexUpload";
+    commandsDesc.label = paired ? "ResidentMesh.Upload" : "IndexUpload";
     semantics::BufferUploadRecordingContract::configure(
-        commandsDesc, budget.prototypeBatch, copies, budget.ownedTransferBatch);
+        commandsDesc, budget.prototypeBatch, copies, budget.ownedTransferBatch, paired);
     auto recordingQuota = core::makeShared<core::CpuMemoryQuota>(budget.maxRecordingCpuBytes);
     core::CpuMemoryQuotaScope recordingScope(recordingQuota);
     auto encoderCreation = createCommandEncoder(commandsDesc);
     if (!encoderCreation)
         return UploadResult::failure(encoderCreation.status());
     auto encoder = std::move(encoderCreation).takeValue();
-    auto passCreation = encoder->beginTransferPass({"IndexUpload.Copy"});
+    auto passCreation =
+        encoder->beginTransferPass({paired ? "ResidentMesh.Copy" : "IndexUpload.Copy"});
     if (!passCreation)
         return UploadResult::failure(passCreation.status());
     auto pass = std::move(passCreation).takeValue();
-    for (std::uint64_t offset = 0u; offset < bytes;) {
-        const auto count = std::min(budget.maxCopyBytes, std::uint64_t(bytes) - offset);
-        if (const auto copied =
-                pass->copyBufferToBuffer({staging->id(), destination->id(), offset, offset, count});
-            !copied)
-            return UploadResult::failure(copied.status());
-        offset += count;
-    }
+    const auto recordCopies = [&](const GpuBuffer& source, const GpuBuffer& target) {
+        for (std::uint64_t offset = 0u; offset < target.desc().sizeBytes;) {
+            const auto count = std::min(budget.maxCopyBytes, target.desc().sizeBytes - offset);
+            const auto copied =
+                pass->copyBufferToBuffer({source.id(), target.id(), offset, offset, count});
+            if (!copied)
+                return copied.status();
+            offset += count;
+        }
+        return Status::success();
+    };
+    if (const auto copied = recordCopies(*staging, *destination); !copied)
+        return UploadResult::failure(copied);
+    if (paired)
+        if (const auto copied = recordCopies(*vertexStaging, *vertices); !copied)
+            return UploadResult::failure(copied);
     if (const auto ended = pass->end(); !ended)
         return UploadResult::failure(ended.status());
     pass.reset();
@@ -268,19 +311,30 @@ try {
     barrier.destinationAccess = ResourceAccess::IndexRead;
     if (const auto transitioned = encoder->transition(*destination, barrier); !transitioned)
         return UploadResult::failure(transitioned.status());
+    if (paired) {
+        barrier.resource = vertices->id();
+        barrier.destinationAccess = ResourceAccess::VertexAttributeRead;
+        if (const auto transitioned = encoder->transition(*vertices, barrier); !transitioned)
+            return UploadResult::failure(transitioned.status());
+    }
     auto commandCreation = encoder->finish();
     if (!commandCreation)
         return UploadResult::failure(commandCreation.status());
     auto commands = std::move(commandCreation).takeValue();
+    cpu.mark(&BufferUploadCpuTimings::recordNs);
     auto submitted = queue().submit(*commands);
+    cpu.mark(&BufferUploadCpuTimings::submitNs);
     if (!submitted.accepted())
         return UploadResult::failure(submitted.status());
     // No fallible allocation after acceptance. The backend command retains
     // staging/destination payloads independently of these public wrappers.
     destination->sealWrites();
+    if (paired)
+        vertices->sealWrites();
     if (submitted.completion()->kind() != lowering.completion)
         return UploadResult::success({std::move(destination),
-            submitted.withFailure(Status::failure("RHI-INDEX-UPLOAD-COMPLETION-KIND"))});
+            submitted.withFailure(Status::failure("RHI-INDEX-UPLOAD-COMPLETION-KIND")),
+            std::move(vertices)});
     if (submitted.success) {
         destination->gpuWriteSeal_->indexContentRevision_.store(1u, std::memory_order_release);
         destination->initializedIndexContent_ =
@@ -290,7 +344,8 @@ try {
                 desc.maxAnalysisIndices,
                 submitted.completion());
     }
-    return UploadResult::success({std::move(destination), std::move(submitted)});
+    return UploadResult::success(
+        {std::move(destination), std::move(submitted), std::move(vertices)});
 } catch (const std::bad_alloc&) {
     return Result<IndexBufferUpload>::failure("RHI-INDEX-UPLOAD-CPU-ALLOCATION");
 } catch (const std::length_error&) {

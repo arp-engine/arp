@@ -18,6 +18,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
+#include <string>
 #include <string_view>
 
 using namespace arp::script;
@@ -125,6 +127,100 @@ void require(bool cond, const char* label)
         std::printf("FAIL: %s\n", label);
         ++g_failures;
     }
+}
+
+void testFunctionIndexBorrowedLookup()
+{
+    namespace core = arp::core;
+    static constexpr char binaryName[] = "namespace_longer_than_inline_storage\0suffix";
+    constexpr std::string_view names[]{"",
+        "a",
+        "a.prefix",
+        "z.last",
+        "namespace_longer_than_inline_storage",
+        {binaryName, sizeof(binaryName) - 1},
+        "\x80.high"};
+    Program program;
+    core::pmr::Map<core::pmr::String, int> reference{&core::defaultCpuMemoryResource()};
+    for (int i = 6; i >= 0; --i) {
+        core::pmr::String key(names[i], &core::defaultCpuMemoryResource());
+        program.funcIndex.emplace(key, i);
+        program.functionIdIndex.emplace(key, i);
+        reference.emplace(key, i);
+    }
+    const auto fingerprint = computeInterpreterBytecodeFingerprint(program);
+    const std::string foreignName(names[4]);
+    const std::string_view boundedName(binaryName, names[4].size());
+    const auto before = core::defaultCpuAllocator().stats();
+    {
+        // Catch accidental PMR temporary keys as well as allocations through core.
+        struct RestoreDefaultResource {
+            std::pmr::memory_resource* previous =
+                std::pmr::set_default_resource(std::pmr::null_memory_resource());
+
+            ~RestoreDefaultResource() { std::pmr::set_default_resource(previous); }
+        } restore;
+
+        for (auto* index : {&program.funcIndex, &program.functionIdIndex}) {
+            const auto& readonly = *index;
+            auto old = reference.begin();
+            for (const auto& [key, value] : readonly) {
+                require(old != reference.end() && old->first == key && old->second == value,
+                    "borrowed lookup retains legacy owned-key ordering");
+                ++old;
+            }
+            for (int repeat = 0; repeat < 1000; ++repeat) {
+                for (int i = 0; i < 7; ++i) {
+                    const auto found = readonly.find(names[i]);
+                    const auto range = index->equal_range(names[i]);
+                    const auto lower = index->lower_bound(names[i]);
+                    require(found != readonly.end() && found->second == i
+                            && index->count(names[i]) == 1 && range.first != index->end()
+                            && range.first->second == i && lower != index->end()
+                            && lower->second == i,
+                        "borrowed function lookup preserves exact length and index");
+                }
+                const auto foreign = readonly.find(foreignName);
+                const auto bounded = readonly.find(boundedName);
+                const auto terminated = readonly.find(binaryName);
+                require(
+                    readonly.find("missing_function_longer_than_inline_storage") == readonly.end()
+                        && foreign != readonly.end() && foreign->second == 4
+                        && bounded != readonly.end() && bounded->second == 4
+                        && terminated != readonly.end() && terminated->second == 4,
+                    "lookup accepts foreign strings, bounded views, and C strings");
+            }
+        }
+    }
+    const auto after = core::defaultCpuAllocator().stats();
+    require(after.allocationCount == before.allocationCount,
+        "function-name and stable-ID lookup allocate no core memory");
+    require(computeInterpreterBytecodeFingerprint(program) == fingerprint,
+        "borrowed lookups do not mutate fingerprinted program data");
+
+    auto compiled =
+        test::buildInterpreter("def first_function_with_long_name() -> int:\n    return 1\n"
+                               "def second_function_with_long_name() -> int:\n    return 2\n",
+            "function-index.arp",
+            "function-index");
+    require(compiled.ok(), "function index identity fixture compiles");
+    if (!compiled.ok())
+        return;
+    ValidatedInterpreterProgram snapshot;
+    require(ValidatedInterpreterProgram::create(compiled.program, snapshot).ok(),
+        "transparent function indices survive validated snapshot copying");
+    for (int stableId = 0; stableId < 2; ++stableId) {
+        auto corrupt = compiled.program;
+        auto& index = stableId ? corrupt.functionIdIndex : corrupt.funcIndex;
+        auto first = index.begin();
+        auto second = std::next(first);
+        std::swap(first->second, second->second);
+        corrupt.bytecodeFingerprint = computeInterpreterBytecodeFingerprint(corrupt);
+        ValidatedInterpreterProgram rejected;
+        require(!ValidatedInterpreterProgram::create(corrupt, rejected).ok(),
+            "recomputed fingerprint cannot authorize a name or ID mapped to another function");
+    }
+    std::printf("PASSED: testFunctionIndexBorrowedLookup (zero allocation; exact identity)\n");
 }
 
 void requireInt(const Value& v, int expected, const char* label)
@@ -964,7 +1060,7 @@ void testDictConstruction()
     requireInt(result.value, 2, "dict['b'] == 2");
 }
 
-void testGeneratorAwaitContinuation()
+void testGeneratorAwaitContinuation(arp::core::storage::Storage storage = {})
 {
     Program program;
     Function& generator = program.functions.emplace_back("generator_await");
@@ -997,7 +1093,7 @@ void testGeneratorAwaitContinuation()
     arp::core::pmr::Vector<Value> args{&arp::core::defaultCpuMemoryResource()};
     args.push_back(Value{awaitable});
 
-    Vm vm;
+    Vm vm(std::move(storage));
     VmError error;
     Value generatorValue = vm.runFunction(program, 1, args, &error);
     require(error.code == ScriptDiagnosticCode::None && generatorValue.is<ScriptGenerator>(),
@@ -1019,7 +1115,7 @@ void testGeneratorAwaitContinuation()
         "VM generator continues after an awaited yield");
 }
 
-void testGeneratorFailedAwaitUnwindsCallerHandler()
+void testGeneratorFailedAwaitUnwindsCallerHandler(arp::core::storage::Storage storage = {})
 {
     Program program;
     Function& awaitChild = program.functions.emplace_back("await_child");
@@ -1075,7 +1171,7 @@ void testGeneratorFailedAwaitUnwindsCallerHandler()
     arp::core::pmr::Vector<Value> args{&arp::core::defaultCpuMemoryResource()};
     args.push_back(Value{awaitable});
 
-    Vm vm;
+    Vm vm(std::move(storage));
     VmError error;
     Value value = vm.runFunction(program, 2, args, &error);
     require(error.code == ScriptDiagnosticCode::None && value.is<ScriptGenerator>(),
@@ -2190,11 +2286,195 @@ void testContiguousFieldInitialization()
     }
 }
 
+// The test owns all physical backing up front. Rejection cannot allocate from
+// a global fallback, and outstanding requests must retire before the owner.
+class ExecutionStorageProbe final : public std::pmr::memory_resource {
+public:
+    std::size_t used = 0, peak = 0, calls = 0, failures = 0;
+    int remaining = -1;
+
+private:
+    std::array<std::byte, 4 * 1024 * 1024> bytes_{};
+    std::pmr::monotonic_buffer_resource region_{
+        bytes_.data(), bytes_.size(), std::pmr::null_memory_resource()};
+
+    void* do_allocate(std::size_t bytes, std::size_t alignment) override
+    {
+        if (remaining == 0) {
+            ++failures;
+            throw std::bad_alloc();
+        }
+        if (remaining > 0)
+            --remaining;
+        auto* result = region_.allocate(bytes, alignment);
+        ++calls;
+        used += bytes;
+        peak = std::max(peak, used);
+        return result;
+    }
+
+    void do_deallocate(void* ptr, std::size_t bytes, std::size_t alignment) override
+    {
+        require(used >= bytes, "execution storage never retires an unowned request");
+        used -= bytes;
+        region_.deallocate(ptr, bytes, alignment);
+    }
+
+    bool do_is_equal(const std::pmr::memory_resource& other) const noexcept override
+    {
+        return this == &other;
+    }
+};
+
+void testPhysicalExecutionStorage()
+{
+    namespace core = arp::core;
+    auto root = core::makeShared<ExecutionStorageProbe>();
+    const auto quota = core::makeShared<core::CpuMemoryQuota>(64);
+    {
+        auto resource = core::storage::makeStored<core::CpuQuotaMemoryResource>(root, root);
+        void* allocation;
+        {
+            core::CpuMemoryQuotaScope scope(quota);
+            allocation = resource->allocate(32, 256);
+            require(
+                quota->liveBytes() == 32 && reinterpret_cast<std::uintptr_t>(allocation) % 256 == 0,
+                "physical resource retains one aligned logical quota charge");
+            const auto calls = root->calls;
+            try {
+                auto* unexpected = resource->allocate(33, 64);
+                resource->deallocate(unexpected, 33, 64);
+                require(false, "physical resource must reject logical quota exhaustion");
+            } catch (const std::bad_alloc&) {
+            }
+            require(root->calls == calls && quota->liveBytes() == 32,
+                "quota refusal does not touch backing or lose the existing charge");
+        }
+        resource->deallocate(allocation, 32, 256);
+        require(!quota->liveBytes(), "retirement after execution scope releases the exact quota");
+        {
+            core::CpuMemoryQuotaScope scope(quota);
+            root->remaining = 0;
+            try {
+                auto* unexpected = resource->allocate(32, 64);
+                resource->deallocate(unexpected, 32, 64);
+                require(false, "physical backend refusal cannot fall back");
+            } catch (const std::bad_alloc&) {
+            }
+            root->remaining = -1;
+            require(
+                !quota->liveBytes(), "physical refusal rolls back its tentative logical charge");
+        }
+    }
+    require(!root->used, "quota resource and its control block physically retire");
+    {
+        auto other = core::makeShared<ExecutionStorageProbe>();
+        Function function("frame");
+        function.locals = 2;
+        function.maxStack = 4;
+        Frame source(&function, root), target(&function, other);
+        source.locals[0] = makeInt(19);
+        const auto calls = root->calls;
+        target = std::move(source);
+        require(target.locals.get_allocator().resource() == root.get()
+                && target.stack.get_allocator().resource() == root.get() && root->calls == calls
+                && !other->used,
+            "cross-resource Frame move transfers the owner without allocating or retaining the old buffers");
+        Frame copied(target);
+        require(copied.locals.get_allocator().resource() == root.get(),
+            "Frame copy retains a real backing owner");
+        Frame unchanged(&function, other);
+        unchanged.locals[0] = makeInt(23);
+        other->remaining = 0;
+        try {
+            unchanged = target;
+            require(false, "Frame copy must expose destination physical exhaustion");
+        } catch (const std::bad_alloc&) {
+        }
+        other->remaining = -1;
+        requireInt(unchanged.locals[0].boxed(),
+            23,
+            "failed Frame copy does not replace the destination state");
+    }
+    require(!root->used, "copied and moved Frame requests all retire");
+    testGeneratorAwaitContinuation(root);
+    require(!root->used, "generator await and resume retire their real storage");
+    testGeneratorFailedAwaitUnwindsCallerHandler(root);
+    require(!root->used, "failed child await retires the caller chain without replay");
+
+    auto compiled = test::buildInterpreter(
+        "def nested(depth: int) -> int:\n    if depth == 0:\n        return 7\n    return nested(depth - 1) + 1\n",
+        "physical-vm.arp",
+        "physical-vm");
+    require(compiled.ok(), "physical VM recursion fixture compiles");
+    if (!compiled.ok())
+        return;
+    ValidatedInterpreterProgram artifact;
+    require(ValidatedInterpreterProgram::create(compiled.program, artifact).ok(),
+        "physical VM snapshot");
+    core::pmr::Vector<Value> args{&core::defaultCpuMemoryResource()};
+    args.emplace_back(8);
+    Value retained;
+    {
+        Vm vm(root);
+        require(vm.bindProgram(artifact).ok(), "physical VM binds its global owner");
+        VmError error;
+        retained = vm.runFunctionByName(artifact.program(), "nested", args, &error);
+        require(error.code == ScriptDiagnosticCode::None, "physical VM nested execution");
+        requireInt(retained, 15, "physical VM nested return");
+        Vm moved(std::move(vm));
+        requireInt(moved.runFunctionByName(artifact.program(), "nested", args, &error),
+            15,
+            "inactive VM move preserves its physical buffers");
+        const auto baseline = quota->liveBytes();
+        moved.setMemoryQuota(quota);
+        args[0] = makeInt(50);
+        moved.runFunctionByName(artifact.program(), "nested", args, &error);
+        require(error.code == ScriptDiagnosticCode::ResourceLimitExceeded
+                && quota->liveBytes() == baseline,
+            "custom physical storage does not bypass the existing VM logical quota");
+    }
+    require(
+        !root->used, "VM globals, frames and call scratch retire before retained scalar output");
+    std::weak_ptr<ExecutionStorageProbe> lifetime = root;
+    root.reset();
+    require(lifetime.expired(), "retained scalar result does not pin execution-only storage");
+    requireInt(retained, 15, "retained result remains independent of retired execution storage");
+    {
+        auto owner = core::makeShared<ExecutionStorageProbe>();
+        std::weak_ptr<ExecutionStorageProbe> weakOwner = owner;
+        std::optional<Vm> destination;
+        {
+            Vm source(owner);
+            require(source.bindProgram(artifact).ok(), "owned VM handoff bind");
+            VmError error;
+            args[0] = makeInt(8);
+            requireInt(source.runFunctionByName(artifact.program(), "nested", args, &error),
+                15,
+                "owned VM before handoff");
+            destination.emplace(std::move(source));
+        }
+        owner.reset();
+        require(!weakOwner.expired(),
+            "moved VM retains backing after source and external owner retire");
+        VmError error;
+        requireInt(destination->runFunctionByName(artifact.program(), "nested", args, &error),
+            15,
+            "moved VM executes after original owner retires");
+        destination.reset();
+        require(weakOwner.expired(), "last moved VM releases actual backing");
+    }
+    std::puts(
+        "PASSED: testPhysicalExecutionStorage (quota, move/copy, recursive call, await, retirement)");
+}
+
 } // namespace
 
 int main()
 {
     try {
+        testPhysicalExecutionStorage();
+        testFunctionIndexBorrowedLookup();
         testConstructionSnapshotAndFieldSpans();
         testContiguousFieldInitialization();
         testLocalNilComparison();

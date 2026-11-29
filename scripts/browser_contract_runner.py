@@ -2,6 +2,7 @@
 import functools
 import http.server
 import json
+import os
 import pathlib
 import shutil
 import subprocess
@@ -198,7 +199,9 @@ class BrowserContractRunner:
         if type(disable_background_timer_throttling) is not bool:
             raise ValueError("BROWSER-CONTRACT-TIMER-POLICY")
         self.disable_background_timer_throttling = disable_background_timer_throttling
-        self.cross_origin_isolated = cross_origin_isolated
+        self.cross_origin_isolated = (
+            cross_origin_isolated or os.environ.get("ARP_BROWSER_CONTRACT_CROSS_ORIGIN_ISOLATED") == "1"
+        )
         self.request_handler = request_handler
         # Explicit test routes keep large original system inputs in place. A
         # declared missing route is a 404 and never falls through to disk.

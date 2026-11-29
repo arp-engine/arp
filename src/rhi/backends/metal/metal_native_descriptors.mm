@@ -15,22 +15,6 @@ id<MTLDevice> defaultMetalDevice()
     return reinterpret_cast<id<MTLDevice>>(metalRhiNativeDeviceHandle());
 }
 
-MetalRhiArgumentKind argumentKindFor(rhi::DescriptorType type)
-{
-    switch (type) {
-    case rhi::DescriptorType::UniformBuffer:
-    case rhi::DescriptorType::StorageBuffer:
-    case rhi::DescriptorType::ReadOnlyStorageBuffer:
-        return MetalRhiArgumentKind::Buffer;
-    case rhi::DescriptorType::SampledTexture:
-    case rhi::DescriptorType::StorageTexture:
-        return MetalRhiArgumentKind::Texture;
-    case rhi::DescriptorType::Sampler:
-        return MetalRhiArgumentKind::Sampler;
-    }
-    return MetalRhiArgumentKind::Texture;
-}
-
 rhi::DescriptorResourceKind resourceKindFor(rhi::DescriptorType type)
 {
     switch (type) {
@@ -50,34 +34,14 @@ rhi::DescriptorResourceKind resourceKindFor(rhi::DescriptorType type)
 
 } // namespace
 
-std::shared_ptr<MetalRhiNativeDescriptorGroupPayload> createMetalRhiNativeDescriptorGroupPayload(
-    const rhi::DescriptorLayoutDesc&,
-    const std::pmr::vector<MetalRhiNativeDescriptorBindingInput>& bindings)
+void finalizeMetalRhiNativeDescriptorGroupPayload(MetalRhiNativeDescriptorGroupPayload& payload)
 {
-    auto payload = arp::core::makeShared<MetalRhiNativeDescriptorGroupPayload>();
-    payload->nativeDevice = metalRhiNativeDeviceIdentity();
-    payload->bindings.reserve(bindings.size());
+    payload.nativeDevice = metalRhiNativeDeviceIdentity();
 
     bool allResourcesNative = true;
-    const auto device = payload->nativeDevice;
-    for (const auto& binding : bindings) {
-        const auto argumentKind = argumentKindFor(binding.binding.type);
-        payload->bindings.push_back({
-            binding.binding.binding,
-            binding.binding.arrayCount,
-            binding.arrayElement,
-            binding.binding.type,
-            binding.binding.stages,
-            binding.binding.depthTexture,
-            binding.write.resourceKind,
-            argumentKind,
-            binding.buffer,
-            binding.textureView,
-            binding.sampler,
-            binding.dynamicOffsetIndex,
-            binding.write.resource,
-        });
-
+    const auto& device = payload.nativeDevice;
+    for (const auto& binding : payload.bindings) {
+        const auto argumentKind = binding.argumentKind;
         allResourcesNative = allResourcesNative
             && (argumentKind == MetalRhiArgumentKind::Buffer
                     ? binding.buffer && binding.buffer->resource.nativeRuntimeBacked
@@ -91,12 +55,11 @@ std::shared_ptr<MetalRhiNativeDescriptorGroupPayload> createMetalRhiNativeDescri
     // This payload uses direct encoder setBuffer/setTexture/setSampler calls.
     // Argument-buffer encoding is a different lowering and must not be mixed
     // with the direct binding contract.
-    payload->nativeRuntimeBacked = allResourcesNative && defaultMetalDevice() != nil;
-    payload->nativeRuntimeDiagnosticOnly = !payload->nativeRuntimeBacked;
-    if (!payload->nativeRuntimeBacked) {
-        payload->diagnostics = "Metal RHI failed to create native direct descriptor bindings";
+    payload.nativeRuntimeBacked = allResourcesNative && defaultMetalDevice() != nil;
+    payload.nativeRuntimeDiagnosticOnly = !payload.nativeRuntimeBacked;
+    if (!payload.nativeRuntimeBacked) {
+        payload.diagnostics = "Metal RHI failed to create native direct descriptor bindings";
     }
-    return payload;
 }
 
 std::shared_ptr<MetalRhiNativeDescriptorTablePayload> createMetalRhiNativeDescriptorTablePayload(

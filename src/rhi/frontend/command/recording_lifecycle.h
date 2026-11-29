@@ -128,6 +128,23 @@ public:
     // Observe the already-owned counter; no parallel command ledger or owner.
     void observeCommandCount(std::uint32_t& count) noexcept { recordedCommands_ = &count; }
 
+    Status initializeGraphicsSection(
+        RecordingLifecycle& section, std::uint32_t& count, std::uint32_t capacity) const noexcept
+    {
+        const auto status = availability(0u);
+        if (!status)
+            return status;
+        if (!active() || section.state_ != CommandRecordingState::Recording || !capacity)
+            return Status::failure("RHI-GRAPHICS-SECTION-LIFECYCLE");
+        section.device_ = device_;
+        section.deviceGeneration_ = deviceGeneration_;
+        section.validationMode_ = validationMode_;
+        section.observeCommandCount(count);
+        section.maxRecordedCommands_ = capacity;
+        section.state_ = CommandRecordingState::PassActive;
+        return Status::success();
+    }
+
     Status commandCapacity(std::uint32_t additionalCommands) const noexcept
     {
         const auto used = recordedCommands_ ? *recordedCommands_ : 0u;
@@ -229,6 +246,18 @@ public:
     bool active() const noexcept { return !closed_ && owner_.active(); }
 
     CommandValidationMode validationMode() const noexcept { return owner_.validationMode(); }
+
+    Status initializeGraphicsSection(
+        RecordingLifecycle& section, std::uint32_t& count, std::uint32_t capacity) const noexcept
+    {
+        return active() ? owner_.initializeGraphicsSection(section, count, capacity)
+                        : Status::failure("RHI-GRAPHICS-SECTION-LIFECYCLE");
+    }
+
+    Status commandCapacity(std::uint32_t count) const noexcept
+    {
+        return owner_.commandCapacity(count);
+    }
 
     Status validate(std::string_view inactiveDiagnostic = "RHI-COMMAND-PASS-NOT-ACTIVE",
         std::uint32_t additionalCommands = 1u) const noexcept

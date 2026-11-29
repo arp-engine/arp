@@ -93,7 +93,7 @@ void ownedAffineGeometry()
     RenderScene scene(2, &resources);
     RenderSceneUpdateBatch batch(2);
     batch.revision = 1;
-    batch.upserts = captured.proxies;
+    batch.upserts.assign(captured.proxies.begin(), captured.proxies.end());
     assert(scene.apply(batch) == RenderSceneStatus::Success);
     RenderView view;
     view.cull = false;

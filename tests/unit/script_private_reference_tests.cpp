@@ -275,7 +275,9 @@ int main()
         Vm defaultVm;
         require(!defaultVm.privateReferenceDomainsEnabled(), "production default remains opt-in");
 #ifdef _WIN64
-        static_assert(sizeof(ExecutionSlot) == 48);
+        // The callable route is part of ScriptMethod. Slots still pay for only
+        // the largest payload plus its aligned tag, never two payloads.
+        static_assert(sizeof(ExecutionSlot) == sizeof(ScriptMethod) + alignof(ScriptMethod));
 #endif
         std::printf("layout slot=%zu frame=%zu\n", sizeof(ExecutionSlot), sizeof(Frame));
         slotBoundaries();

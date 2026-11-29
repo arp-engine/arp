@@ -28,6 +28,7 @@
 //                          empty.
 
 #include "core/memory/cpu_allocator.h"
+#include "platform/common/window_event_drain.h"
 #include "platform/window.h"
 #include "platform/window_input_mapping.h"
 
@@ -37,6 +38,56 @@
 #import <IOKit/hidsystem/IOLLEvent.h>
 #import <QuartzCore/QuartzCore.h>
 #include <utility>
+
+@interface ArpWindowContentView : NSView {
+    NSCursor* transparentCursor_;
+    BOOL hidesSystemCursor_;
+}
+- (void)setSystemCursorVisible:(BOOL)visible;
+@end
+
+@implementation ArpWindowContentView
+
+- (void)dealloc
+{
+    [transparentCursor_ release];
+    [super dealloc];
+}
+
+- (void)resetCursorRects
+{
+    [super resetCursorRects];
+    if (hidesSystemCursor_)
+        [self addCursorRect:self.visibleRect cursor:transparentCursor_];
+}
+
+- (void)setSystemCursorVisible:(BOOL)visible
+{
+    if (hidesSystemCursor_ == !visible)
+        return;
+    if (!visible && transparentCursor_ == nil) {
+        NSImage* image = [NSImage imageWithSize:NSMakeSize(1, 1)
+                                        flipped:NO
+                                 drawingHandler:^BOOL(NSRect) {
+                                     return YES;
+                                 }];
+        transparentCursor_ = [[NSCursor alloc] initWithImage:image hotSpot:NSZeroPoint];
+    }
+    hidesSystemCursor_ = !visible;
+    NSWindow* window = self.window;
+    // A cursor rect lets AppKit restore the arrow on exit or focus changes
+    // without changing the process-wide NSCursor hide count.
+    [window invalidateCursorRectsForView:self];
+    if (NSApp.active && window.isKeyWindow && window.isVisible
+        && NSMouseInRect([self convertPoint:window.mouseLocationOutsideOfEventStream fromView:nil],
+            self.visibleRect,
+            self.isFlipped)) {
+        NSCursor* cursor = visible ? NSCursor.arrowCursor : transparentCursor_;
+        [cursor set];
+    }
+}
+
+@end
 
 @class ArpWindowEventDelegate;
 
@@ -57,7 +108,7 @@ std::pmr::string pmrText(const char* text)
 struct WindowRecord {
     std::uint64_t id = 0;
     NSWindow* window = nullptr;
-    NSView* view = nullptr;
+    ArpWindowContentView* view = nullptr;
     CAMetalLayer* layer = nullptr;
     ArpWindowEventDelegate* delegate = nullptr; // forward-declared ObjC class
     bool gpuSurface = true;
@@ -369,13 +420,12 @@ void reconcileWindow(WindowSystemState& state, WindowRecord& record)
     }
 
     const NSSize contentSize = window.contentView.bounds.size;
-    const CGFloat scale = window.backingScaleFactor;
+    const float scale =
+        record.highPixelDensity ? static_cast<float>(window.backingScaleFactor) : 1.0f;
     if (static_cast<int>(contentSize.width) != record.logicalWidth
         || static_cast<int>(contentSize.height) != record.logicalHeight
-        || static_cast<float>(scale) != record.density) {
-        if (record.highPixelDensity) {
-            record.density = static_cast<float>(scale);
-        }
+        || scale != record.density) {
+        record.density = scale;
         record.logicalWidth = static_cast<int>(contentSize.width);
         record.logicalHeight = static_cast<int>(contentSize.height);
         record.pixelWidthValue = static_cast<int>(contentSize.width * record.density);
@@ -385,21 +435,6 @@ void reconcileWindow(WindowSystemState& state, WindowRecord& record)
         }
         queueResized(state, record);
     }
-}
-
-std::size_t drainQueued(WindowSystemState& state, WindowEventBatch& outBatch)
-{
-    const std::size_t count = state.queued.windowEvents.size() + state.queued.inputEvents.size();
-    if (count == 0)
-        return 0;
-    outBatch.windowEvents.insert(outBatch.windowEvents.end(),
-        std::make_move_iterator(state.queued.windowEvents.begin()),
-        std::make_move_iterator(state.queued.windowEvents.end()));
-    outBatch.inputEvents.insert(outBatch.inputEvents.end(),
-        std::make_move_iterator(state.queued.inputEvents.begin()),
-        std::make_move_iterator(state.queued.inputEvents.end()));
-    state.queued.clear();
-    return count;
 }
 
 void pumpOnce(WindowSystemState& state, NSDate* untilDate)
@@ -420,6 +455,7 @@ void pumpOnce(WindowSystemState& state, NSDate* untilDate)
             }
         }
         [NSApp sendEvent:event];
+        untilDate = [NSDate distantPast];
     }
     for (auto& record : state.records) {
         if (record)
@@ -446,6 +482,7 @@ PlatformWindow::PlatformWindow(PlatformWindow&& other) noexcept
 PlatformWindow& PlatformWindow::operator=(PlatformWindow&& other) noexcept
 {
     if (this != &other) {
+        reset();
         systemState_ = other.systemState_;
         windowId_ = other.windowId_;
         other.systemState_ = nullptr;
@@ -462,6 +499,7 @@ PlatformWindow::~PlatformWindow()
 void PlatformWindow::reset()
 {
     // The NSWindow is owned by WindowSystemState, not by this handle.
+    setCursorVisible(true);
     systemState_ = nullptr;
     windowId_ = 0;
 }
@@ -526,8 +564,13 @@ bool PlatformWindow::hidden() const
     return record != nullptr ? record->hidden : true;
 }
 
-void PlatformWindow::setCursorVisible(bool)
+void PlatformWindow::setCursorVisible(bool visible)
 {
+    if (systemState_ == nullptr)
+        return;
+    auto* record = static_cast<WindowSystemState*>(systemState_)->recordById(windowId_);
+    if (record != nullptr)
+        [record->view setSystemCursorVisible:visible];
 }
 
 PlatformSurfaceKind PlatformWindow::surfaceKind() const
@@ -692,10 +735,14 @@ PlatformWindow WindowSystem::createWindow(const WindowDesc& desc)
     window.tabbingMode = NSWindowTabbingModeDisallowed;
     window.animationBehavior = NSWindowAnimationBehaviorNone;
 
+    ArpWindowContentView* view = [[ArpWindowContentView alloc] initWithFrame:contentRect];
+    window.contentView = view;
+    [view release];
+
     auto record = core::makeUnique<WindowRecord>();
     record->id = state.nextWindowId++;
     record->window = window;
-    record->view = window.contentView;
+    record->view = view;
     record->gpuSurface = desc.gpuSurface;
     record->highPixelDensity = desc.highPixelDensity;
     record->hidden = desc.hidden;
@@ -743,13 +790,15 @@ bool WindowSystem::primaryDisplayBounds(int& outX, int& outY, int& outWidth, int
     return true;
 }
 
-std::size_t WindowSystem::pumpEvents(WindowEventBatch& outBatch)
+std::size_t WindowSystem::pumpEvents(WindowEventBatch& outBatch, WindowPumpTelemetry* telemetry)
 {
+    if (telemetry)
+        *telemetry = {};
     if (!initialized_ || !state_)
         return 0;
     auto& state = *state_;
     pumpOnce(state, [NSDate distantPast]);
-    return drainQueued(state, outBatch);
+    return drainWindowEvents(state.queued, outBatch);
 }
 
 PlatformResult WindowSystem::waitForEvents(std::uint32_t timeoutMs, WindowEventBatch& outBatch)
@@ -757,9 +806,11 @@ PlatformResult WindowSystem::waitForEvents(std::uint32_t timeoutMs, WindowEventB
     if (!initialized_ || !state_) {
         return PlatformResult{false, pmrText("WindowSystem not initialized")};
     }
+    if (drainWindowEvents(state_->queued, outBatch) != 0)
+        return PlatformResult{true, {}};
     auto& state = *state_;
     pumpOnce(state, [NSDate dateWithTimeIntervalSinceNow:timeoutMs / 1000.0]);
-    drainQueued(state, outBatch);
+    drainWindowEvents(state.queued, outBatch);
     return PlatformResult{true, {}};
 }
 

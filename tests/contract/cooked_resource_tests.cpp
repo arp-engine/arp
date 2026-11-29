@@ -1,6 +1,7 @@
 #include "core/encoding/binary_stream.h"
 #include "core/io/blocking_file_reader.h"
 #include "core/io/file_io.h"
+#include "core/io/filesystem_path.h"
 #include "core/io/thread_pool_file_backend.h"
 #include "resource/cooked_resource.h"
 #include "resource/prefab_asset_resources.h"
@@ -44,6 +45,8 @@ struct Probe : ResourceBase {
 struct Counts {
     std::array<std::atomic<unsigned>, 5> prepared{};
     std::atomic<unsigned> metadataRestores{0};
+    const std::thread::id owner = std::this_thread::get_id();
+    std::atomic<unsigned> ownerPayloadPrepares{0};
 };
 
 class Codec final : public ReflectedCookedResourceCodec<Probe> {
@@ -70,6 +73,8 @@ public:
         ResourceBase& base, core::ArrayView<const std::uint8_t> b, std::size_t limit) const override
     {
         auto& p = dynamic_cast<Probe&>(base);
+        if (std::this_thread::get_id() == counts_.owner)
+            ++counts_.ownerPayloadPrepares;
         if (b.size() > limit || b.size() != 65536 || b[0] != p.seed || b[b.size() - 1] != p.seed)
             return {false, "probe payload"};
         p.data.assign(b.begin(), b.end());
@@ -263,6 +268,9 @@ void run(const std::filesystem::path& root)
     }
     check(first.ready() && second.ready() && first.get<Probe>()->data.size() == 65536,
         "payload missing");
+#ifndef __EMSCRIPTEN__
+    check(!counts.ownerPayloadPrepares, "cooked payload prepared on domain owner");
+#endif
     for (unsigned i = 0; i < 4; ++i)
         check(counts.prepared[i] == 1, "diamond duplicate load");
     check(counts.prepared[4] == 0, "unrelated payload loaded");
@@ -313,6 +321,44 @@ void run(const std::filesystem::path& root)
         }
         check(files == 2, "pack did not consolidate files");
         const auto beforeCatalog = core::readBinaryFile(root / "packed-b/catalog.arpbin");
+        core::encoding::BinaryReader compact(
+            {beforeCatalog.bytes.data(), beforeCatalog.bytes.size()});
+        const auto magic = compact.integer();
+        check(compact.integer(4) == 3, "pack did not use compact records");
+        const auto compactSize = compact.integer();
+        compact.raw(core::Sha256::digestByteCount);
+        const auto compactBody = compact.raw(compactSize);
+        const auto packedMetadata = compact.raw(compact.remaining());
+        const auto loose = core::readBinaryFile(root / "a/catalog.arpbin");
+        core::encoding::BinaryReader legacy({loose.bytes.data(), loose.bytes.size()});
+        check(legacy.integer() == magic && legacy.integer(4) == 1, "unexpected loose catalog");
+        const auto legacySize = legacy.integer();
+        legacy.raw(core::Sha256::digestByteCount);
+        const auto legacyBody = legacy.raw(legacySize);
+        check(compactSize < legacySize, "packed records did not shrink");
+        const auto reframe = [&](unsigned format, core::ArrayView<const std::uint8_t> records) {
+            core::Sha256 hash;
+            hash.update({reinterpret_cast<const char*>(records.data()), records.size()});
+            hash.update(
+                {reinterpret_cast<const char*>(packedMetadata.data()), packedMetadata.size()});
+            const auto digest = hash.finalize();
+            core::encoding::BinaryWriter catalog(beforeCatalog.bytes.size() + legacySize);
+            catalog.integer(magic);
+            catalog.integer(format, 4);
+            catalog.integer(records.size());
+            catalog.raw({digest.data(), digest.size()});
+            catalog.raw(records);
+            catalog.raw(packedMetadata);
+            return catalog.take();
+        };
+        const auto v2 = reframe(2, legacyBody);
+        CookedResourceCatalog oldCatalog;
+        check(oldCatalog.read({v2.data(), v2.size()}, *codecs).success,
+            "legacy packed catalog is no longer readable");
+        const auto truncated = reframe(3, {compactBody.data(), compactBody.size() - 1});
+        CookedResourceCatalog invalidCatalog;
+        check(!invalidCatalog.read({truncated.data(), truncated.size()}, *codecs).success,
+            "truncated compact records accepted with valid outer digest");
         check(!ResourceCookService().pack(root / "a", root / "packed-b", codecs).success
                 && core::readBinaryFile(root / "packed-b/catalog.arpbin").bytes
                     == beforeCatalog.bytes,
@@ -364,6 +410,22 @@ void run(const std::filesystem::path& root)
         auto metadata = core::readBinaryFile(root / "packed-a/catalog.arpbin");
         metadata.bytes.back() ^= 1;
         write(root / "packed-a/catalog.arpbin", metadata.bytes);
+        ResourceSourceSet sources;
+        ResourceSourceBuffer corrupt;
+        corrupt.path = core::FilePath::utf8(root / "packed-a/catalog.arpbin");
+        corrupt.pathScope = core::io::FilePathScope::HostFilesystem;
+        corrupt.bytes = std::move(metadata.bytes);
+        check(sources.add(std::move(corrupt)), "damaged catalog source fixture");
+        core::pmr::Vector<ResourceFileReadIntent> intents{&core::defaultCpuMemoryResource()};
+        core::pmr::String diagnostic{&core::defaultCpuMemoryResource()};
+        CookedResourceLoader loader;
+        check(loader.planFileReadIntents(root / "packed-a", sources, intents, diagnostic)
+                && intents.size() == 1,
+            "packed read discovery should not parse or read payload");
+        const auto damagedPlan = loader.planSources(root / "packed-a", sources, codecs);
+        check(!damagedPlan.success && damagedPlan.registrations.empty()
+                && damagedPlan.diagnostics == "COOKED-CATALOG-HASH",
+            "candidate preparation failed to reject damaged catalog");
         check(!CookedResourceLoader().plan(root / "packed-a", packedRuntime, codecs).success,
             "damaged packed metadata accepted");
         std::cout
@@ -506,6 +568,64 @@ void packageSmoke(const std::filesystem::path& root)
         "cooked runtime/controller binding");
 }
 
+void textureMetadataRoundTrip()
+{
+    const auto codec = makePrefabCookedResourceCodecs()->find(TextureResource::resourceTypeName());
+    TextureResource texture;
+    texture.name = "Fixture";
+    texture.sourcePath = "source.png";
+    texture.sourceResourceId = "11111111-1111-4111-8111-111111111111";
+    texture.usage = "test";
+    texture.srgb = true;
+    texture.alpha = true;
+    const auto spec = core::makeShared<CookedResourceSpec>();
+    spec->entry.reference = {"22222222-2222-4222-8222-222222222222",
+        TextureResource::resourceTypeName(),
+        "alias",
+        "Contract Complete",
+        {}};
+    const auto compact = codec->writeMetadata(texture, {});
+    const auto legacy = reflection::serialize_to_binary(reflection::object(texture));
+    check(compact.success && legacy.success && compact.bytes.size() < legacy.bytes.size(),
+        "Texture descriptor did not compact");
+    spec->entry.dependencies.push_back({texture.dependencies().front(), {}});
+    for (const auto* encoding : {&compact, &legacy}) {
+        spec->metadata = encoding->bytes;
+        const auto factory = codec->prepareDescriptorFactory(spec);
+        const auto decoded = factory();
+        const auto& result = dynamic_cast<const TextureResource&>(*decoded);
+        check(result.name == texture.name && result.sourcePath == texture.sourcePath
+                && result.sourceResourceId == texture.sourceResourceId
+                && result.usage == texture.usage && result.srgb == texture.srgb
+                && result.alpha == texture.alpha
+                && result.reference().id == spec->entry.reference.id
+                && result.reference().alias == spec->entry.reference.alias
+                && decoded->dependencies().size() == 1,
+            "Texture descriptor roundtrip differs");
+    }
+    const auto rejected = [&](const char* diagnostic) {
+        try {
+            codec->prepareDescriptorFactory(spec);
+        } catch (const std::runtime_error& error) {
+            return std::string_view(error.what()) == diagnostic;
+        }
+        return false;
+    };
+    spec->metadata = compact.bytes;
+    spec->metadata.push_back(1);
+    check(rejected("COOKED-TEXTURE-DESCRIPTOR-TRAILING"), "Texture accepted trailing metadata");
+    spec->metadata = compact.bytes;
+    spec->metadata.pop_back();
+    check(rejected("BINARY-TRUNCATED"), "Texture accepted truncated metadata");
+    spec->metadata = compact.bytes;
+    spec->entry.dependencies.clear();
+    check(rejected("COOKED-UNDECLARED-FIELD-DEPENDENCY"), "Texture accepted undeclared dependency");
+    reflection::SerializationOptions limited;
+    limited.maxBytes = compact.bytes.size() - 1;
+    check(!codec->writeMetadata(texture, limited).success,
+        "Texture descriptor exceeded write budget");
+}
+
 void texturePayloadBudget(const std::filesystem::path& root)
 {
     const auto codecs = makePrefabCookedResourceCodecs();
@@ -520,13 +640,30 @@ void texturePayloadBudget(const std::filesystem::path& root)
     budget.maxDecodedBytes = 32 * 16 * 4;
     budget.maxPayloadBytes = budget.maxDecodedBytes + 15;
     auto payload = codec->cookPayload(texture, root, budget);
-    check(payload.size() == budget.maxPayloadBytes, "RGBA8 header must fit beside decoded pixels");
+    check(payload.size() < budget.maxPayloadBytes && payload.front() == 3,
+        "Compressible PNG should use the lossless texture payload");
     check(codec->preparePayload(texture, {payload.data(), payload.size()}, budget.maxDecodedBytes)
                 .success
             && texture.decodedWidth == 32 && texture.decodedHeight == 16
             && texture.decodedRgba8.size() == budget.maxDecodedBytes,
         "full decoded image budget rejected");
-    --budget.maxPayloadBytes;
+    const auto expectedPixels = texture.decodedRgba8;
+    CookedBytes raw(payload.begin(), payload.begin() + 15, &core::defaultCpuMemoryResource());
+    raw[0] = 2;
+    raw.insert(raw.end(), expectedPixels.begin(), expectedPixels.end());
+    check(codec->preparePayload(texture, {raw.data(), raw.size()}, budget.maxDecodedBytes).success
+            && texture.decodedRgba8 == expectedPixels,
+        "Previously cooked RGBA8 is no longer readable");
+    check(
+        !codec->preparePayload(
+                  texture, {payload.data(), payload.size()}, budget.maxDecodedBytes - 1)
+            .success,
+        "Compressed texture bypassed decoded budget");
+    payload[15] = 0;
+    check(!codec->preparePayload(texture, {payload.data(), payload.size()}, budget.maxDecodedBytes)
+              .success,
+        "Corrupt PNG payload was admitted");
+    budget.maxPayloadBytes = payload.size() - 1;
     bool rejected = false;
     try {
         codec->cookPayload(texture, root, budget);
@@ -549,6 +686,7 @@ int main(int argc, char**)
     std::filesystem::create_directories(root);
     try {
         sourceRangeIdentity();
+        textureMetadataRoundTrip();
         texturePayloadBudget(root);
         run(root);
         if (argc > 1)

@@ -759,6 +759,45 @@ public:
         return validateCurrentBindingElement(binding, arrayElement);
     }
 
+    rhi::ValidationResult validateResources(
+        rhi::DescriptorContentRequirement content) const override
+    {
+        if (content != rhi::DescriptorContentRequirement::WrittenElements || originalSynchronous_
+            || !completedTextures_.empty())
+            return DescriptorSet::validateResources(content);
+        if (!isCurrentAllocation())
+            return {false, "RHI-DESCRIPTOR-ALLOCATION-STALE: descriptor set bind"};
+
+        for (const auto& binding : layout_.bindings) {
+            for (std::uint32_t element = 0; element < binding.arrayCount; ++element) {
+                const auto write =
+                    std::find_if(writes_.begin(), writes_.end(), [&](const auto& entry) {
+                        return entry.binding == binding.binding && entry.arrayElement == element;
+                    });
+                if (write == writes_.end())
+                    continue;
+                const auto result = validateCurrentWrite(binding, *write, nullptr);
+                if (!result.success)
+                    return result;
+            }
+        }
+        return {true, {}};
+    }
+
+    rhi::ValidationResult validateCurrentWrite(const rhi::DescriptorBindingDesc& desc,
+        const rhi::DescriptorBindingWrite& write,
+        const CompletedTexturePublication* completed) const
+    {
+        const auto resource = registry_ ? registry_->find(write.resource) : std::nullopt;
+        return validateRegisteredResource(resource ? &*resource : nullptr,
+            write.type,
+            write.resourceKind,
+            desc.textureViewDimensionConstrained,
+            desc.textureViewDimension,
+            desc.depthTexture,
+            completed);
+    }
+
     rhi::ValidationResult validateCurrentBindingElement(
         std::uint32_t binding, std::uint32_t arrayElement) const
     {
@@ -766,15 +805,8 @@ public:
         for (const auto& write : writes_) {
             if (write.binding != binding || write.arrayElement != arrayElement)
                 continue;
-            const auto resource = registry_ ? registry_->find(write.resource) : std::nullopt;
             return desc
-                ? validateRegisteredResource(resource ? &*resource : nullptr,
-                      write.type,
-                      write.resourceKind,
-                      desc->textureViewDimensionConstrained,
-                      desc->textureViewDimension,
-                      desc->depthTexture,
-                      completedPublication(binding, arrayElement))
+                ? validateCurrentWrite(*desc, write, completedPublication(binding, arrayElement))
                 : rhi::ValidationResult{false, "Metal RHI descriptor binding is not declared"};
         }
         return {false, "Metal RHI descriptor array element is not written"};
@@ -790,23 +822,76 @@ public:
         };
     }
 
-    std::shared_ptr<MetalRhiNativeDescriptorGroupPayload> nativePayload() const
+    std::shared_ptr<MetalRhiNativeDescriptorGroupPayload> nativePayload(
+        std::pmr::string* diagnostics = nullptr) const
     {
-        if (originalSynchronous_)
-            return {};
-        if (!isCurrentAllocation() || !allBindingsWritten(writes_.size())) {
+        if (!isCurrentAllocation()) {
+            if (diagnostics)
+                *diagnostics = "RHI-METAL-DESCRIPTOR-SET-STALE-ALLOCATION";
             return nullptr;
         }
         // Cold Publication/1 owns authentic content provenance. The ordinary
         // descriptor encoder has no original graph/seal/completion authority;
         // only the typed original exporter below may expose these images.
-        if (!completedTextures_.empty())
+        if (originalSynchronous_ || !completedTextures_.empty()) {
+            if (diagnostics) {
+                const auto result =
+                    validateResources(rhi::DescriptorContentRequirement::CompleteLayout);
+                if (!result.success) {
+                    *diagnostics = "RHI-METAL-DESCRIPTOR-SET-INCOMPLETE: ";
+                    *diagnostics += result.diagnostics;
+                    return nullptr;
+                }
+                *diagnostics = "RHI-METAL-DESCRIPTOR-NATIVE-PAYLOAD-MISSING";
+            }
             return nullptr;
+        }
         // DescriptorResourceLiveness/1: a set owns logical IDs, never a
-        // native resource payload. Resolve on the recording path so a local
-        // view may be released after the command has retained its exact
-        // native payload for GPU completion.
-        return createMetalRhiNativeDescriptorGroupPayload(layout_, nativeBindings(writes_));
+        // native resource payload. Validate and retain one registry observation
+        // per binding, with no results shared across commands.
+        auto payload = core::makeShared<MetalRhiNativeDescriptorGroupPayload>();
+        payload->bindings.reserve(writes_.size());
+        const auto fail = [&](std::string_view id) {
+            if (diagnostics) {
+                *diagnostics = "RHI-METAL-DESCRIPTOR-SET-INCOMPLETE: ";
+                *diagnostics += id;
+            }
+            return nullptr;
+        };
+        for (const auto& binding : layout_.bindings) {
+            const auto dynamicIndex = binding.dynamicOffset
+                ? static_cast<std::uint32_t>(std::count_if(layout_.bindings.begin(),
+                      layout_.bindings.end(),
+                      [&](const auto& other) {
+                          return other.dynamicOffset && other.binding < binding.binding;
+                      }))
+                : UINT32_MAX;
+            for (std::uint32_t element = 0; element < binding.arrayCount; ++element) {
+                const auto write = std::find_if(writes_.begin(), writes_.end(), [&](const auto& v) {
+                    return v.binding == binding.binding && v.arrayElement == element;
+                });
+                if (write == writes_.end())
+                    return fail("Metal RHI descriptor array element is not written");
+                const auto resource = registry_ ? registry_->find(write->resource) : std::nullopt;
+                const auto valid = validateRegisteredResource(resource ? &*resource : nullptr,
+                    write->type,
+                    write->resourceKind,
+                    binding.textureViewDimensionConstrained,
+                    binding.textureViewDimension,
+                    binding.depthTexture);
+                if (!valid.success)
+                    return fail(valid.diagnostics);
+                payload->bindings.push_back(makeMetalRhiDirectDescriptorBinding({binding,
+                    *write,
+                    element,
+                    dynamicIndex,
+                    resource->buffer,
+                    resource->textureView,
+                    resource->sampler}));
+            }
+        }
+        finalizeMetalRhiNativeDescriptorGroupPayload(*payload);
+        return payload;
     }
 
     std::shared_ptr<MetalRhiNativeDescriptorGroupPayload> originalOrdinaryGraphicsPayload(
@@ -1646,10 +1731,12 @@ std::shared_ptr<const MetalRhiNativeDescriptorGroupPayload> metalRhiOriginalSync
 }
 
 std::shared_ptr<MetalRhiNativeDescriptorGroupPayload> metalRhiNativePayloadFor(
-    const rhi::DescriptorSet& descriptorSet)
+    const rhi::DescriptorSet& descriptorSet, std::pmr::string* diagnostics)
 {
     const auto* metalDescriptorSet = dynamic_cast<const MetalRhiDescriptorSet*>(&descriptorSet);
-    return metalDescriptorSet ? metalDescriptorSet->nativePayload() : nullptr;
+    if (!metalDescriptorSet && diagnostics)
+        *diagnostics = "RHI-METAL-DESCRIPTOR-NATIVE-PAYLOAD-MISSING";
+    return metalDescriptorSet ? metalDescriptorSet->nativePayload(diagnostics) : nullptr;
 }
 
 std::shared_ptr<MetalRhiNativeDescriptorGroupPayload> prepareMetalOriginalImageCellDescriptors(

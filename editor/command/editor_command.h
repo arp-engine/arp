@@ -749,6 +749,18 @@ enum class EditorDiagnosticCode : std::uint16_t {
     SceneHistoryBudgetExceeded
 };
 
+// Read-only execution evidence projected from the scene's actual script sessions.
+struct EditorHybridExecutionReport {
+    struct Function {
+        core::pmr::String id, backend, reason, nativeArtifact;
+    };
+
+    core::pmr::String moduleId;
+    std::uint64_t version = 0, nativeCalls = 0, interpreterCalls = 0, memoryBytes = 0;
+    core::pmr::Vector<std::uint64_t> retainedVersions;
+    core::pmr::Vector<Function> functions;
+};
+
 struct EditorStateSnapshot {
     EditorSceneTransformSettings sceneTransformSettings;
     core::Vec3 sceneCameraTarget{};
@@ -790,6 +802,7 @@ struct EditorStateSnapshot {
     core::pmr::String workspace{&core::defaultCpuMemoryResource()};
     core::pmr::String scene{&core::defaultCpuMemoryResource()};
     core::pmr::String selection{&core::defaultCpuMemoryResource()};
+    core::pmr::Vector<EditorHybridExecutionReport> hybridExecution;
     core::pmr::String scriptText{&core::defaultCpuMemoryResource()};
     core::pmr::String scriptRelativePath{&core::defaultCpuMemoryResource()};
     std::uint64_t activeDocumentId = 0;

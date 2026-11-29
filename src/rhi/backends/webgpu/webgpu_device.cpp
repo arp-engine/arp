@@ -430,11 +430,17 @@ public:
 
     explicit WebGpuRhiDevice(WebGpuRhiDeviceDesc desc, bool hostDiagnostic = false)
         : rhi::GpuDevice(desc.diagnosticSink), desc_(std::move(desc)),
-          hostDiagnostic_(hostDiagnostic), allocator_({
-                                               desc_.label,
-                                               desc_.memoryBudgetBytes,
-                                               desc_.allowNativeHandleExposureToUpperLayers,
-                                           }),
+          hostDiagnostic_(hostDiagnostic),
+          bundleLimits_(hostDiagnostic ? WebGpuNativeDeviceLimits{} : webGpuNativeDeviceLimits()),
+          timingPayloadSupported_(!hostDiagnostic
+              && rhi::semantics::hasExecutableOptionalNativeFeature(
+                  desc_.capabilityContract, rhi::semantics::NativeBackendFeature::TimestampQueries)
+              && webGpuNativeTimestampQuerySupported()),
+          allocator_({
+              desc_.label,
+              desc_.memoryBudgetBytes,
+              desc_.allowNativeHandleExposureToUpperLayers,
+          }),
           commandStats_(arp::core::makeShared<WebGpuNativeCommandStats>()),
           swapchainStats_(arp::core::makeShared<WebGpuNativeSwapchainStats>()),
           stagingUploadPool_(
@@ -443,6 +449,12 @@ public:
     {
         desc_.capabilityContract.pushConstantUploadRingBudgetBytes =
             resolvePushConstantBudget(desc_).ringByteCapacity;
+        if (!hostDiagnostic_ && desc_.runtimeProfile.browserRuntime
+            && webGpuNativeTimestampCommandPointFacts().supportsPassBoundaryTiming()) {
+            commandStats_->passTiming = core::makeShared<WebGpuPassTimingPublication>();
+            commandStats_->passTiming->latest.availability = rhi::GpuTimingAvailability::Pending;
+            commandStats_->passTiming->latest.diagnostic = "WebGPU pass timing readback pending";
+        }
         bindSubmissionQueue(queue_);
         publishCapabilities(discoverCapabilities());
     }
@@ -503,9 +515,7 @@ public:
 
     bool discoverTimestampQueriesSupported() const
     {
-        return webGpuNativeDeviceAvailable() && !webGpuNativeDeviceLost()
-            && rhi::semantics::hasExecutableOptionalNativeFeature(
-                desc_.capabilityContract, rhi::semantics::NativeBackendFeature::TimestampQueries);
+        return timingPayloadSupported_ && !backendDeviceLost();
     }
 
     bool discoverTransientAliasingSupported() const { return false; }
@@ -525,6 +535,7 @@ public:
         caps.prototypeCommandBatch = webGpuNativePrototypeBatchCapabilities();
         caps.ownedGraphicsCommandBatch = webGpuNativeOwnedGraphicsBatchCapabilities();
         caps.ownedTransferCommandBatch = webGpuNativeOwnedTransferBatchCapabilities();
+        caps.ownedGraphicsCommandBatch.bufferCopies = caps.ownedTransferCommandBatch.bufferCopies;
         // A writable profile can restrict the actual device; it cannot replace it.
         caps.core.graphics = nativeAvailable
             && desc_.runtimeProfile.requiredFeatures.sampledTextures
@@ -693,6 +704,11 @@ public:
     rhi::GpuTimingSample latestGpuTiming() const override
     {
         rhi::GpuTimingSample sample;
+        if (auto* timing = commandStats_->passTiming.get()) {
+            const std::lock_guard lock(timing->mutex);
+            if (timing->requested && !backendDeviceLost())
+                return timing->latest;
+        }
         if (!desc_.runtimeProfile.browserRuntime
             || !desc_.runtimeProfile.requiredFeatures.canvasSwapchain) {
             sample.availability = rhi::GpuTimingAvailability::Unsupported;
@@ -700,8 +716,8 @@ public:
         } else if (!rhi::semantics::hasNativeFeature(desc_.capabilityContract,
                        rhi::semantics::NativeBackendFeature::TimestampQueries)) {
             sample.availability = rhi::GpuTimingAvailability::FeatureNotEnabled;
-            sample.diagnostic = "WebGPU timestamp-query feature was not enabled by the adapter";
-        } else if (!webGpuNativeTimestampQuerySupported()) {
+            sample.diagnostic = "WebGPU command-point timestamp timing was not enabled by RHI";
+        } else if (!timingPayloadSupported_ || backendDeviceLost()) {
             sample.availability = rhi::GpuTimingAvailability::Unsupported;
             sample.diagnostic = "WebGPU timestamp-query payload is unavailable";
         } else {
@@ -1178,11 +1194,15 @@ public:
     executeRenderBundleEncoderCreation(const rhi::RenderBundleDesc& bundleDesc) override
     {
         using Output = ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::RenderBundleEncoder>>;
-        if (hostDiagnostic_ == webGpuNativeDeviceAvailable())
+        const bool nativeAvailable = webGpuNativeDeviceAvailable();
+        if (hostDiagnostic_ == nativeAvailable)
             return Output::failure("RHI-WEBGPU-NATIVE-DEVICE-UNAVAILABLE");
 
-        return createWebGpuRhiRenderBundleEncoder(
-            bundleDesc, nativePayloadPolicy(), desc_.capabilityContract, registry_);
+        return createWebGpuRhiRenderBundleEncoder(bundleDesc,
+            {nativeAvailable && !hostDiagnostic_, !hostDiagnostic_},
+            desc_.capabilityContract,
+            registry_,
+            bundleLimits_);
     }
 
     ::arp::rhi::Result<::arp::core::UniquePtr<::arp::rhi::Swapchain>> executeSwapchainCreation(
@@ -1355,6 +1375,8 @@ private:
 
     WebGpuRhiDeviceDesc desc_;
     const bool hostDiagnostic_;
+    const WebGpuNativeDeviceLimits bundleLimits_;
+    const bool timingPayloadSupported_;
     WebGpuRhiAllocator allocator_;
     std::shared_ptr<WebGpuNativeCommandStats> commandStats_;
     std::shared_ptr<WebGpuNativeSwapchainStats> swapchainStats_;
@@ -1370,7 +1392,9 @@ private:
 public:
     WebGpuNativeCommandStats commandStats() const
     {
-        return commandStats_ ? *commandStats_ : WebGpuNativeCommandStats{};
+        auto snapshot = commandStats_ ? *commandStats_ : WebGpuNativeCommandStats{};
+        snapshot.passTiming.reset();
+        return snapshot;
     }
 
     WebGpuNativeSwapchainStats swapchainStats() const

@@ -11,6 +11,7 @@
 using namespace arp;
 using namespace arp::script;
 extern "C" int arp_register_components_v5(AotRegistrationHostV5*);
+extern "C" int arp_register_components_hybrid_v5(AotRegistrationHostV5*);
 
 namespace {
 
@@ -161,6 +162,12 @@ int main(int argc, char** argv)
     std::ifstream stream(ARP_SOURCE_DIR "/tests/fixtures/script_components.arp");
     const std::string bytes((std::istreambuf_iterator<char>(stream)), {});
     const core::pmr::String source(bytes.c_str());
+    const bool hybrid = argc > 1 && std::string_view(argv[1]) == "--hybrid";
+    ScriptAotPackageRegistry artifacts;
+    artifacts.setPluginDependencyResolver(&resolveAotPluginDependencyFromModuleRegistry, &registry);
+    HybridSessionOptions hybridOptions;
+    hybridOptions.maxRetainedVersions = 8;
+    hybridOptions.maxMemoryBytes = budget.maxMemoryBytes;
     const AotPackageDescriptorV5* package = nullptr;
     if (argc > 1 && std::string(argv[1]) == "--aot") {
         AotRegistrationHostV5 host{kAotContractVersion,
@@ -171,17 +178,70 @@ int main(int argc, char** argv)
             &package};
         assert(arp_register_components_v5(&host) == 1 && package);
     }
-    if (!module.load(
-            source, "components", "test-script", 1, registry, {"arp_scene"}, budget, 32, package)) {
+    if (hybrid) {
+        auto host = artifacts.registrationHost();
+        assert(arp_register_components_hybrid_v5(&host) == 1);
+        package = artifacts.findPackage("components-hybrid@1");
+        assert(package);
+    }
+    if (!module.load(source,
+            "components",
+            "test-script",
+            1,
+            registry,
+            {"arp_scene"},
+            budget,
+            32,
+            package,
+            hybrid ? &artifacts : nullptr,
+            hybrid ? &hybridOptions : nullptr)) {
         std::fprintf(stderr, "%s\n", module.diagnostic().c_str());
         return 1;
+    }
+    if (hybrid) {
+        scene::Scene live;
+        assert(module.bind(live));
+        auto& object = live.createObject("hybrid preserved");
+        auto receiver = object.add_component("Counter");
+        assert(live.update({0.1f, 0, 32}).ok());
+        auto* identity = receiver.ptr<reflection::instance>();
+        assert(identity->slot("count").cast<int>() == 13);
+        Value before;
+        assert(module.session().call("constructor_count", {}, before));
+        auto patched = source;
+        const auto at = patched.find("self.count += 2");
+        assert(at != core::pmr::String::npos);
+        patched.replace(at, 15, "self.count += 20");
+        ScriptHybridSession::PreparedPatch patch;
+        assert(module.session().prepareHybridPatch(ScriptComponentModule::compose(patched), patch));
+        assert(module.session().publishHybridPatch(patch));
+        assert(object.get_component("Counter").ptr<reflection::instance>() == identity);
+        assert(live.update({0.1f, 1, 32}).ok());
+        assert(identity->slot("count").cast<int>() == 33); // on_start never repeats.
+        Value after;
+        assert(module.session().call("constructor_count", {}, after));
+        assert(before.cast<int>() == after.cast<int>());
+        assert(module.liveInstances() == 1);
+        assert(!module.session().prepareHybridPatch(
+            ScriptComponentModule::compose("class Added(ScriptComponent):\n    x: int\n"), patch));
+        std::puts("HYBRID_SCENE_PRESERVED_INSTANCE_FIELDS_LIFECYCLE_PASS");
+        return 0;
     }
     scene::Scene scene;
     assert(module.bind(scene));
     assert(module.bind(scene)); // Same shared execution environment is idempotent.
     ScriptComponentModule conflict;
-    assert(conflict.load(
-        source, "components", "test-script", 1, registry, {"arp_scene"}, budget, 32, package));
+    assert(conflict.load(source,
+        "components",
+        "test-script",
+        1,
+        registry,
+        {"arp_scene"},
+        budget,
+        32,
+        package,
+        hybrid ? &artifacts : nullptr,
+        hybrid ? &hybridOptions : nullptr));
     assert(!conflict.bind(scene)); // A matching resource ID cannot rebind another session.
     passiveLifecycleTests(module);
     const auto passiveBaseline = core::defaultCpuAllocator().stats();

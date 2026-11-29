@@ -9,6 +9,7 @@ namespace arp::rhi {
 class OwnedGraphicsCommandBatchContract final {
 public:
     static constexpr std::uint32_t version = 1u;
+    static constexpr std::uint32_t bufferCopyVersion = 2u;
 
     struct Decision {
         bool executable = false;
@@ -19,7 +20,7 @@ public:
 
     static const char* validate(const OwnedGraphicsCommandBatchBudget& b) noexcept
     {
-        if (b.contractVersion != version)
+        if (b.contractVersion != version && b.contractVersion != bufferCopyVersion)
             return "RHI-OWNED-BATCH-VERSION";
         return semantics::OwnedCommandBatchValidation::nonzeroLimits(b) ? nullptr
                                                                         : "RHI-OWNED-BATCH-BUDGET";
@@ -59,6 +60,12 @@ public:
         }
         if (caps.contractVersion != version || caps.mode != CapabilityMode::Native)
             return r;
+        if (budget.contractVersion == bufferCopyVersion && !caps.bufferCopies)
+            return r;
+        if (budget.renderBundles && !caps.renderBundles) {
+            r.diagnostic = "RHI-OWNED-BATCH-RENDER-BUNDLES-UNAVAILABLE";
+            return r;
+        }
         if (!caps.ownedRecordingPayload || !caps.immutableDescriptorCapture
             || !caps.initializedIndexValidation || !caps.nonblockingFinishSubmit
             || !caps.nativeCompletion || !caps.acquiredImageLeaseValidation) {

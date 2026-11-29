@@ -287,6 +287,23 @@ void execution_caches_only_fixed_completeness()
     assert(runtime.validateForExecution(layout, reflection, ShaderStage::Fragment).success);
     assert(runtime.validateForExecution(layout, reflection, ShaderStage::Vertex).success);
     assert(set.writtenChecks > rebound);
+    // A switch can retain sets even when its shader requires another slot.
+    assert(runtime.preserveSetsForPipeline());
+    auto switchedLayout = layout;
+    switchedLayout.descriptorSets.push_back({1u, "Secondary"});
+    auto switchedReflection = reflection;
+    requirement.set = 1u;
+    switchedReflection.descriptorBindings.push_back(requirement);
+    assert(!runtime.validateForExecution(switchedLayout, switchedReflection, ShaderStage::Vertex)
+            .success);
+    CountingDescriptorSet secondary;
+    assert(runtime.bindSet(1u, secondary, nullptr, 0u).success);
+    assert(runtime.validateForExecution(switchedLayout, switchedReflection, ShaderStage::Vertex)
+            .success);
+    assert(runtime.preserveSetsForPipeline());
+    assert(set.write({}).success);
+    assert(!runtime.validateForExecution(layout, reflection, ShaderStage::Vertex).success);
+    assert(runtime.bindSet(0u, set, nullptr, 0u).success);
     PipelineLayoutDesc changed;
     assert(!runtime.validateForExecution(changed, reflection, ShaderStage::Vertex).success);
     runtime.reset();

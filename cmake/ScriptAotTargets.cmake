@@ -105,6 +105,37 @@ if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
         arp_script_aot_tool_host arp_core)
     add_dependencies(arp_script_aot_v5_dynamic_package_smoke
         arp_script_aotc arp_script_aot_tool_host)
+endif()
+
+if(MINGW)
+    # Hybrid Native packages and the VM share exactly one runtime/allocator DLL.
+    # This is a separate host contract; the AOT-only host remains interpreter-free.
+    add_library(arp_script_hybrid_tool_host SHARED
+        src/engine/script_aot_tool_host.cpp
+        src/script/plugin/aot_dynamic_package.cpp
+        src/script/aot/aot_manifest_runtime.cpp
+        src/script/hybrid/hybrid_session.cpp
+        src/script/hybrid/hybrid_contract.cpp)
+    target_include_directories(arp_script_hybrid_tool_host PUBLIC src)
+    target_compile_definitions(arp_script_hybrid_tool_host PRIVATE ARP_BUILDING_DLL=1)
+    set_target_properties(arp_script_hybrid_tool_host PROPERTIES PREFIX "")
+    target_link_libraries(arp_script_hybrid_tool_host PRIVATE
+        "-Wl,--whole-archive" arp_script_direct_native_runtime arp_script_plugin_build arp_core arp_reflection
+        "-Wl,--no-whole-archive" arp_script_interpreter arp_script_runtime arp_script_ir arp_script_frontend)
+    arp_enable_script_hybrid_host(arp_script_hybrid_tool_host)
+    add_executable(arp_script_hybrid_dynamic_smoke tests/smoke/script_hybrid_dynamic_smoke.cpp)
+    target_link_libraries(arp_script_hybrid_dynamic_smoke PRIVATE arp_script_hybrid_tool_host)
+    target_compile_definitions(arp_script_hybrid_dynamic_smoke PRIVATE
+        ARP_HYBRID_DYNAMIC_ROOT="${CMAKE_CURRENT_BINARY_DIR}/hd"
+        ARP_HYBRID_AOTC="$<TARGET_FILE:arp_script_aotc>"
+        ARP_HYBRID_CXX="${CMAKE_CXX_COMPILER}"
+        ARP_HYBRID_NM="${CMAKE_NM}"
+        ARP_HYBRID_OBJDUMP="${CMAKE_OBJDUMP}"
+        ARP_HYBRID_INCLUDE="${ARP_SCRIPT_AOT_TEST_INCLUDE_ROOT}"
+        ARP_HYBRID_HOST="$<TARGET_FILE:arp_script_hybrid_tool_host>")
+    add_dependencies(arp_script_hybrid_dynamic_smoke arp_script_aotc)
+    arp_add_mingw_static_runtime(arp_script_hybrid_dynamic_smoke)
+    add_test(NAME arp_script_hybrid_dynamic_smoke COMMAND arp_script_hybrid_dynamic_smoke)
     if(CMAKE_NM)
         add_custom_command(TARGET arp_script_aot_v5_dynamic_package_smoke POST_BUILD
             COMMAND "${CMAKE_COMMAND}"

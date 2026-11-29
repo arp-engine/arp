@@ -1,3 +1,4 @@
+#include "core/encoding/binary_stream.h"
 #include "core/io/file_io.h"
 #include "tests/fixtures/unified_io_fixture.h"
 #include "tools/asset_importer/script_runner.h"
@@ -59,18 +60,36 @@ int main()
             "const NEGATIVE: int = -2\nconst POSITIVE: int = +3\n"
             "const WIDE_NEGATIVE: int64 = -5000000000L\n"
             "const WIDE_POSITIVE: int64 = +5000000000L\n"
-            "const FRACTION: float = -0.5\nconst POSITIVE_FRACTION: float = +1.5\n");
+            "const FRACTION: float = -0.5\nconst POSITIVE_FRACTION: float = +1.5\n"
+            "const ENABLED: bool = true\nconst LABEL: string = \"bytecode\"\n");
         workspace.write("signed_entry.arp",
             "import signed_constants\n\ndef main() -> bool:\n"
             "    return signed_constants.NEGATIVE == -2 and signed_constants.POSITIVE == 3 and "
             "signed_constants.WIDE_NEGATIVE == -5000000000L and "
             "signed_constants.WIDE_POSITIVE == 5000000000L and "
-            "signed_constants.FRACTION == -0.5 and signed_constants.POSITIVE_FRACTION == 1.5\n");
+            "signed_constants.FRACTION == -0.5 and signed_constants.POSITIVE_FRACTION == 1.5 and "
+            "signed_constants.ENABLED and signed_constants.LABEL == \"bytecode\"\n");
         const auto signedConstants = runner.runFile(workspace.root / "signed_entry.arp");
         bool signedValues = false;
         require(signedConstants.success, signedConstants.diagnostics.c_str());
         require(arp::script::tryGetBool(signedConstants.value, signedValues) && signedValues,
             "Cross-module signed numeric literal constants were omitted or changed type");
+        const auto compile = [&](const char* name) {
+            const auto prepared = arp::tools::asset_importer::ToolScriptSourceHost::prepareNative(
+                workspace.root / name, workspace.root);
+            require(bool(prepared.sources), prepared.diagnostics.c_str());
+            arp::core::pmr::Vector<std::uint8_t> bytes{&arp::core::defaultCpuMemoryResource()};
+            const auto result = runner.compilePreparedBytecode(*prepared.sources, bytes);
+            require(result.success, result.diagnostics.c_str());
+            return bytes;
+        };
+        const auto execute = [&](const auto& bytes) {
+            return runner.runBytecodeFunction({bytes.data(), bytes.size()}, "main");
+        };
+        const auto archivedConstants = execute(compile("signed_entry.arp"));
+        require(archivedConstants.success, archivedConstants.diagnostics.c_str());
+        require(arp::script::tryGetBool(archivedConstants.value, signedValues) && signedValues,
+            "Archive changed exported constant types or values");
         require(!arp::tools::asset_importer::ToolScriptSourceHost::prepareNative({}, workspace.root)
                     .sources
                 && !arp::tools::asset_importer::ToolScriptSourceHost::prepareNative(
@@ -88,11 +107,36 @@ int main()
         const auto prepared = arp::tools::asset_importer::ToolScriptSourceHost::prepareNative(
             workspace.root / "entry.arp", workspace.root);
         require(bool(prepared.sources), prepared.diagnostics.c_str());
+        const auto archive = compile("entry.arp");
         workspace.write("leaf.arp", leaf(11));
         const auto held = runner.runPreparedFunction(*prepared.sources, "main");
         int original = 0;
         require(held.success && arp::script::tryGetInt(held.value, original) && original == 7,
             "Prepared source reopened a changed dependency after IO retirement");
+        const auto archived = execute(archive);
+        require(archived.success, archived.diagnostics.c_str());
+        require(arp::script::tryGetInt(archived.value, original) && original == 7,
+            "Archive reopened changed source or changed imported class behavior");
+        auto invalid = archive;
+        invalid.pop_back();
+        require(!execute(invalid).success, "Truncated archive executed");
+        invalid = archive;
+        invalid[0] ^= 1;
+        require(!execute(invalid).success, "Invalid archive version executed");
+        arp::core::encoding::BinaryReader originalArchive({archive.data(), archive.size()});
+        arp::core::encoding::BinaryWriter entryOnly(archive.size());
+        entryOnly.integer(originalArchive.integer());
+        while (originalArchive.remaining()) {
+            const auto name = originalArchive.text(1024);
+            const auto image = originalArchive.raw(originalArchive.integer());
+            if (name.empty()) {
+                entryOnly.text(name);
+                entryOnly.integer(image.size());
+                entryOnly.raw(image);
+            }
+        }
+        require(
+            !execute(entryOnly.bytes()).success, "Missing archive dependency resolved from source");
         run(11);
         workspace.write("branch_0.arp", "import branch_20\n");
         const auto cycle = runner.runFile(workspace.root / "entry.arp");

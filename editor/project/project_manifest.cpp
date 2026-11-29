@@ -58,6 +58,13 @@ bool validScriptAuthoring(const ProjectScriptAuthoring& value, ProjectManifestBu
             && bytes <= std::uint64_t(INT64_MAX);
     };
     const auto& execution = value.execution;
+    if ((value.executionMode != ProjectScriptAuthoring::Mode::Interpreter
+            && value.executionMode != ProjectScriptAuthoring::Mode::Hybrid)
+        || (value.executionMode == ProjectScriptAuthoring::Mode::Hybrid
+            && !value.maxRetainedVersions)
+        || (value.executionMode == ProjectScriptAuthoring::Mode::Interpreter
+            && value.maxRetainedVersions))
+        return false;
     if (!representable(value.maxSourceBytes) || !representable(value.preparationBytes)
         || !value.maxInstances || !execution.instructionLimit
         || execution.instructionLimit > std::uint64_t(INT64_MAX) || !execution.recursionLimit
@@ -83,13 +90,24 @@ ProjectScriptAuthoring readScriptAuthoring(const Node& node, ProjectManifestBudg
             "preparationBytes",
             "maxInstances",
             "execution",
-            "imports"});
+            "imports",
+            "executionMode",
+            "maxRetainedVersions"});
     if (Yaml::uint32(node, "contractVersion") != ProjectScriptAuthoring::contractVersion)
         Yaml::fail();
     ProjectScriptAuthoring result;
     result.maxSourceBytes = Yaml::uint64(Yaml::required(node, "maxSourceBytes"));
     result.preparationBytes = Yaml::uint64(Yaml::required(node, "preparationBytes"));
     result.maxInstances = Yaml::uint32(node, "maxInstances");
+    if (node.contains("executionMode")) {
+        const auto mode = Yaml::text(Yaml::required(node, "executionMode"));
+        if (mode == "Hybrid")
+            result.executionMode = ProjectScriptAuthoring::Mode::Hybrid;
+        else if (mode != "Interpreter")
+            Yaml::fail();
+    }
+    if (node.contains("maxRetainedVersions"))
+        result.maxRetainedVersions = Yaml::uint32(node, "maxRetainedVersions");
     const auto& execution = Yaml::required(node, "execution");
     Yaml::onlyKeys(execution,
         {"instructionLimit",
@@ -126,6 +144,10 @@ Node writeScriptAuthoring(const ProjectScriptAuthoring& value)
     node["maxSourceBytes"] = value.maxSourceBytes;
     node["preparationBytes"] = value.preparationBytes;
     node["maxInstances"] = value.maxInstances;
+    if (value.executionMode == ProjectScriptAuthoring::Mode::Hybrid) {
+        node["executionMode"] = "Hybrid";
+        node["maxRetainedVersions"] = value.maxRetainedVersions;
+    }
     auto execution = Node::mapping();
     execution["instructionLimit"] = value.execution.instructionLimit;
     execution["recursionLimit"] = value.execution.recursionLimit;

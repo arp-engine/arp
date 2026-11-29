@@ -283,6 +283,7 @@ String packageIdentity(
 {
     String canonical(package.type, &core::defaultCpuMemoryResource());
     canonical += "\n";
+    canonical += package.hybrid ? "hybrid/1\n" : "aot-only\n";
     canonical += package.packageId;
     canonical += "\n";
     core::appendUnsigned(canonical, package.packageVersion);
@@ -579,6 +580,15 @@ ScriptAotPackageLoadResult ScriptAotPackageBuilder::load(const core::io::FileRea
         || !modules->is_sequence()) {
         result.error = error("AOT package YAML schema is incomplete", result.package.manifestPath);
         return result;
+    }
+    if (const auto* mode = field(root, "execution-mode")) {
+        if (!mode->is_string()
+            || (stringValue(*mode) != "Hybrid" && stringValue(*mode) != "AotOnly")) {
+            result.error =
+                error("execution-mode must be Hybrid or AotOnly", result.package.manifestPath);
+            return result;
+        }
+        result.package.hybrid = stringValue(*mode) == "Hybrid";
     }
     result.package.type = stringValue(*type);
     result.package.packageId = stringValue(*packageId);
@@ -1108,7 +1118,17 @@ DirectNativeGeneratedModuleV5 ScriptAotCompiler::compileModule(
             return result;
         }
     }
+    HybridModuleContract hybridContract;
+    if (package.hybrid) {
+        const auto contract =
+            HybridModuleContract::build(frontend.module, lowered.module, hybridContract);
+        if (!contract.ok()) {
+            result.error = contract.diagnostic();
+            return result;
+        }
+    }
     DirectNativeCodegenOptionsV5 options;
+    options.hybridContract = package.hybrid ? &hybridContract : nullptr;
     options.packageId = package.packageId;
     options.packageVersion = package.packageVersion;
     options.packageIdentity = identity;
@@ -1297,7 +1317,11 @@ ScriptAotPackageBuildResult ScriptAotPackageBuilder::build(
                 }
             }
         }
-        manifest += "\n    functions:\n";
+        if (!generatedModule.hybridCompatibilityHash.empty())
+            manifest +=
+                "\n    hybrid-compatibility-hash: " + generatedModule.hybridCompatibilityHash;
+        manifest +=
+            generatedModule.functions.empty() ? "\n    functions: []\n" : "\n    functions:\n";
         for (const auto& function : generatedModule.functions) {
             manifest += "      - id: ";
             manifest += function.functionId;
@@ -1305,6 +1329,11 @@ ScriptAotPackageBuildResult ScriptAotPackageBuilder::build(
             manifest += function.functionIdentity;
             manifest += "\n        signature-hash: ";
             manifest += function.signatureHash;
+            if (!generatedModule.hybridCompatibilityHash.empty()) {
+                manifest += "\n        implementation-hash: " + function.implementationHash;
+                manifest += "\n        route-slot: ";
+                core::appendUnsigned(manifest, function.routeSlot);
+            }
             manifest += "\n        entry: ";
             manifest += function.entrySymbol;
             manifest += "\n        entry-abi-version: ";

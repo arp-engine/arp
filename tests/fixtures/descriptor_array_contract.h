@@ -82,6 +82,10 @@ inline void verifyDescriptorArrayElements(rhi::DescriptorArena& arena,
     assert(set->validateBindingElement(7u, 1u).success);
     assert(set->validateBindingElement(2u, 0u).success);
     assert(!set->validateBindingElement(7u, 2u).success);
+    const auto orphaned =
+        validateDescriptorResources(*set, DescriptorContentRequirement::WrittenElements);
+    assert(!orphaned.success);
+    assert(orphaned.diagnostics == set->validateBindingElement(7u, 2u).diagnostics);
     auto orphanWrite = write;
     orphanWrite.arrayElement = 2u;
     orphanWrite.resource = oldView;
@@ -97,10 +101,14 @@ inline void verifyDescriptorArrayElements(rhi::DescriptorArena& arena,
     write.arrayElement = 2u;
     assert(set->write(write).success);
     assert(validateDescriptorResources(*set, DescriptorContentRequirement::CompleteLayout).success);
+    assert(
+        validateDescriptorResources(*set, DescriptorContentRequirement::WrittenElements).success);
     assert(set->allocation().descriptorCapacity == 4u);
     assert(arena.stats().allocatedDescriptors == 4u);
     arena.reset();
     assert(!set->validateBindingElement(7u, 2u).success);
+    assert(
+        !validateDescriptorResources(*set, DescriptorContentRequirement::WrittenElements).success);
 
     // Neither capacity failure nor arithmetic overflow may consume a set slot.
     auto tooLarge = layout;

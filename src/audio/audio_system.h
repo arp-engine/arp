@@ -183,6 +183,10 @@ public:
     AudioBatchStatus submitBatches(std::initializer_list<AudioCommandBatch*> batches) noexcept;
     // Deterministic offline rendering path used by unit and hidden-window smoke tests.
     void render(float* outputInterleavedStereo, std::uint32_t frameCount) noexcept;
+    std::uint64_t renderedFrames() const noexcept
+    {
+        return renderedFrames_.load(std::memory_order_relaxed);
+    }
     AudioTelemetry telemetry() const noexcept;
 
 private:

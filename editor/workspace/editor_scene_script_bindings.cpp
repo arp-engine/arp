@@ -2,6 +2,7 @@
 
 #include "editor/workspace/editor_scene_document.h"
 
+#include <algorithm>
 #include <exception>
 
 bool arp_add_arp_scene_static_plugin(arp::script::StaticPluginCatalog&);
@@ -79,7 +80,13 @@ core::SharedPtr<EditorSceneScriptBindings> EditorSceneScriptBindings::prepare(
                     return {};
                 }
                 for (const auto& import : module.authoring->imports)
-                    if (!native.modules().loadModule(import)) {
+                    if (std::find_if(manifest.scriptModules.begin(),
+                            manifest.scriptModules.end(),
+                            [&](const auto& declared) {
+                                return declared.id == import;
+                            })
+                            == manifest.scriptModules.end()
+                        && !native.modules().loadModule(import)) {
                         diagnostic = "EDITOR-SCRIPT-DOMAIN-IMPORT-UNAVAILABLE: ";
                         diagnostic += import;
                         return {};
@@ -87,16 +94,22 @@ core::SharedPtr<EditorSceneScriptBindings> EditorSceneScriptBindings::prepare(
             }
         }
         core::SharedPtr<const EditorScriptModules> modules;
-        const bool prepared = sources
-            ? EditorScriptModules::prepareSources(*sources->snapshot,
-                  *sources->files,
-                  sources->epoch,
-                  manifest,
-                  candidate->scope_.modules(),
-                  modules,
-                  diagnostic)
-            : EditorScriptModules::prepare(
-                  root, manifest, candidate->scope_.modules(), modules, diagnostic);
+        const bool prepared = sources ? EditorScriptModules::prepareSources(*sources->snapshot,
+                                            *sources->files,
+                                            sources->epoch,
+                                            manifest,
+                                            candidate->scope_.modules(),
+                                            modules,
+                                            diagnostic,
+                                            nullptr,
+                                            nullptr,
+                                            budget.hybridBaselines.get())
+                                      : EditorScriptModules::prepare(root,
+                                            manifest,
+                                            candidate->scope_.modules(),
+                                            modules,
+                                            diagnostic,
+                                            budget.hybridBaselines.get());
         if (!prepared
             || !EditorScriptComponentCatalog::prepare(
                 modules, budget.catalog, candidate->catalog_, diagnostic)

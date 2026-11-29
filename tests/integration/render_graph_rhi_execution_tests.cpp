@@ -928,12 +928,12 @@ void test_active_executor_records_graph_passes()
 }
 
 /// Phase 4: verify barrier trace is non-empty after graph execution.
-void test_barrier_emitted_to_encoder()
+void test_barrier_emitted_to_encoder(arp::render_graph::FrameGraph::BarrierTracing tracing)
 {
     using namespace arp::render_graph;
 
     auto device = arp::rhi::createNullDevice();
-    FrameGraph graph(*device);
+    FrameGraph graph(*device, nullptr, tracing);
 
     auto tex = graph.createTransientTexture({
         "BarrierTex",
@@ -955,7 +955,9 @@ void test_barrier_emitted_to_encoder()
 
     // Phase 4 acceptance: at least one barrier was recorded for the
     // transition between ColorAttachment (write) and ShaderRead (read).
-    assert(!graph.barrierTrace().empty());
+    assert(graph.barrierTrace().empty() == (tracing == FrameGraph::BarrierTracing::Disabled));
+    assert(graph.resourceTrace().empty() == graph.barrierTrace().empty());
+    assert(graph.texture(tex).state() == arp::rhi::ResourceState::ShaderRead);
 }
 
 /// Phase 4: Null smoke path still executes independently.
@@ -3021,7 +3023,8 @@ int main()
     test_native_timing_payload_failure_prevents_submit();
     test_timing_observation_failure_prevents_recording();
     test_single_queue_report_retains_acceptance();
-    test_barrier_emitted_to_encoder();
+    test_barrier_emitted_to_encoder(arp::render_graph::FrameGraph::BarrierTracing::Enabled);
+    test_barrier_emitted_to_encoder(arp::render_graph::FrameGraph::BarrierTracing::Disabled);
     test_null_smoke_still_passes();
     test_active_executor_executes_via_rhi_plan();
     test_inline_and_plan_path_barrier_trace_match();

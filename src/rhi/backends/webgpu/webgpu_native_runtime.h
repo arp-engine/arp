@@ -53,6 +53,14 @@ rhi::semantics::WebGpuTimestampCommandPointFacts webGpuNativeTimestampCommandPoi
 
 struct WebGpuNativeSwapchainPayload;
 
+struct WebGpuPassTimingPublication {
+    static constexpr std::uint32_t maxInFlight = 4u;
+    std::mutex mutex;
+    std::uint32_t inFlight = 0;
+    bool requested = false;
+    rhi::GpuTimingSample latest;
+};
+
 struct WebGpuNativeCommandStats {
     bool nativeHandleExposedToUpperLayer = false;
     std::uint32_t nativeCommandEncoderCreateCount = 0;
@@ -88,6 +96,7 @@ struct WebGpuNativeCommandStats {
     std::uint32_t nativeTimestampRecordCount = 0;
     std::uint32_t nativeTimestampResolveCount = 0;
     std::uint32_t nativeTimingReadbackScheduleCount = 0;
+    std::shared_ptr<WebGpuPassTimingPublication> passTiming;
 };
 
 /// Backend-private completion state for a queue callback.  This is a CPU
@@ -434,7 +443,9 @@ std::shared_ptr<WebGpuNativeComputePipelinePayload> createWebGpuNativeComputePip
     const rhi::ComputePipelineDesc& desc);
 
 std::shared_ptr<WebGpuNativeRenderBundlePayload> createWebGpuNativeRenderBundlePayload(
-    const rhi::RenderBundleDesc& desc, std::pmr::string& diagnostics);
+    const rhi::RenderBundleDesc& desc,
+    std::pmr::string& diagnostics,
+    const WebGpuNativeDeviceLimits* deviceLimits = nullptr);
 
 bool recordWebGpuNativeRenderBundlePipeline(
     const std::shared_ptr<WebGpuNativeRenderBundlePayload>& bundle,
@@ -461,6 +472,12 @@ bool recordWebGpuNativeRenderBundleDescriptorSet(
     const std::uint32_t* dynamicOffsets,
     std::uint32_t dynamicOffsetCount,
     std::pmr::string& diagnostics);
+bool recordWebGpuNativeRenderBundlePushConstants(
+    const std::shared_ptr<WebGpuNativeRenderBundlePayload>&,
+    std::uint32_t sizeBytes,
+    const void* data,
+    std::pmr::string& diagnostics);
+
 bool recordWebGpuNativeRenderBundleDrawIndexed(
     const std::shared_ptr<WebGpuNativeRenderBundlePayload>& bundle,
     std::uint32_t indexCount,
@@ -579,7 +596,8 @@ struct WebGpuNativeCommandPayload : core::SharedObjectIdentity {
         const core::pmr::Vector<const WebGpuNativeTexturePayload*>& colorTargets,
         const core::pmr::Vector<const WebGpuNativeTexturePayload*>& resolveTargets,
         const WebGpuNativeTexturePayload* depthTarget,
-        std::pmr::string& diagnostics);
+        std::pmr::string& diagnostics,
+        std::uint64_t timingScopeId = 0u);
     bool recordRenderBundleExecute(const std::shared_ptr<WebGpuNativeRenderBundlePayload>& bundle,
         std::pmr::string& diagnostics);
     // WebGPU core: wgpuRenderPassEncoderSetViewport / SetScissorRect. No
@@ -672,14 +690,16 @@ struct WebGpuNativeCommandPayload : core::SharedObjectIdentity {
         std::pmr::string&,
         const std::shared_ptr<WebGpuNativeCommandPayload>&);
     bool commandBatchPrepared() const noexcept;
+    bool passBoundaryTimingSupported() const noexcept;
     bool commandBatchSubmitted() const noexcept;
     void discardCommandBatch() noexcept;
     std::shared_ptr<const rhi::GpuCompletion> commandBatchCompletion() const;
     bool submitCommandBatch(const std::shared_ptr<WebGpuNativeCommandPayload>&,
         const std::shared_ptr<WebGpuNativeCommandStats>&,
         std::pmr::string&);
-    bool recordGraphicsPipelineBind(
-        const std::shared_ptr<WebGpuNativeRenderPipelinePayload>&, std::pmr::string&);
+    bool recordGraphicsPipelineBind(const std::shared_ptr<WebGpuNativeRenderPipelinePayload>&,
+        std::pmr::string&,
+        bool* preserved = nullptr);
     bool recordComputePipelineBind(
         const std::shared_ptr<WebGpuNativeComputePipelinePayload>&, std::pmr::string&);
 

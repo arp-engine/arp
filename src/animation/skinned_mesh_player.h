@@ -5,7 +5,7 @@
 #include "assets/glb_animated_mesh_importer.h"
 #include "core/api.h"
 #include "core/math/math.h"
-#include "core/memory/cpu_allocator.h"
+#include "core/memory/shared_storage.h"
 
 #include <string>
 #include <vector>
@@ -20,7 +20,10 @@ namespace animation {
 /// no per-frame mesh mutation crosses the logic/render thread boundary.
 class ARP_API SkinnedMeshPlayer {
 public:
-    explicit SkinnedMeshPlayer(const arp::assets::AnimatedMeshAsset& asset);
+    explicit SkinnedMeshPlayer(
+        const arp::assets::AnimatedMeshAsset& asset, arp::core::storage::Storage storage = {});
+    SkinnedMeshPlayer(const SkinnedMeshPlayer& source);
+    SkinnedMeshPlayer(SkinnedMeshPlayer&&) noexcept = default;
 
     /// Copy mutable evaluation state between players retaining the same asset.
     /// The destination owns its pose buffers; the immutable asset is not copied.
@@ -29,6 +32,12 @@ public:
     bool valid() const;
     bool update(const std::pmr::string& clipName, float timeSeconds);
     bool updateLooping(const std::pmr::string& clipName, float timeSeconds);
+
+    // The sampler retains an immutable clip version belonging to this asset.
+    // Static channel validation/search preparation happens once at publication;
+    // asset identity, dynamic time and output capacity remain checked per call.
+    bool update(const PreparedClipSampler& sampler, float timeSeconds);
+    bool updateLooping(const PreparedClipSampler& sampler, float timeSeconds);
 
     /// Evaluate a frame from an externally supplied local-space pose (e.g.
     /// from AnimationStateMachine::blendedPose() or a BlendTree). The pose
@@ -102,16 +111,19 @@ public:
 
 private:
     const arp::assets::AnimatedMeshAsset& asset_;
+    const arp::core::storage::Storage storage_;
     bool valid_ = false;
     std::pmr::vector<JointTransform> sampledPose_{&arp::core::defaultCpuMemoryResource()};
     std::pmr::vector<LocalTransform> localPose_{&arp::core::defaultCpuMemoryResource()};
     std::pmr::vector<Mat4> modelPose_{&arp::core::defaultCpuMemoryResource()};
     std::pmr::vector<Mat4> skinMatrices_{&arp::core::defaultCpuMemoryResource()};
 
-    /// Additive swing overrides: parallel arrays of joint index + extra
-    /// local-space rotation, applied after the clip is sampled.
-    std::pmr::vector<int> overrideJointIndices_{&arp::core::defaultCpuMemoryResource()};
-    std::pmr::vector<Quat> overrideRotations_{&arp::core::defaultCpuMemoryResource()};
+    struct JointOverride {
+        int index;
+        Quat rotation;
+    };
+
+    std::pmr::vector<JointOverride> overrides_;
 
     /// Foot IK configuration. footIkEnabled_ is false when no ground query
     /// is set (default), so finalizeFromLocalPose() skips the IK pass.
@@ -123,6 +135,8 @@ private:
     std::pmr::vector<LocalTransform> footIkScratch_{&arp::core::defaultCpuMemoryResource()};
 
     const AnimationClip* findClip(const std::pmr::string& clipName) const;
+    bool sampleAndFinalize(
+        const AnimationClip& clip, float timeSeconds, const PreparedClipSampler* sampler);
 
     /// Build model-space pose from localPose_ and compute skin matrices.
     /// Shared by both update() overloads. If foot IK is enabled, a first

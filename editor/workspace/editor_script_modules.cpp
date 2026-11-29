@@ -3,6 +3,7 @@
 #include "core/io/blocking_file_reader.h"
 #include "core/io/filesystem_path.h"
 #include "core/text/text_decoder.h"
+#include "editor/workspace/editor_script_hybrid_baselines.h"
 
 #include <algorithm>
 #include <exception>
@@ -37,7 +38,8 @@ bool EditorScriptModules::prepare(const std::filesystem::path& root,
     const ProjectManifest& manifest,
     script::ModuleRegistry& registry,
     core::SharedPtr<const EditorScriptModules>& destination,
-    core::pmr::String& diagnostic)
+    core::pmr::String& diagnostic,
+    EditorScriptHybridBaselines* baselines)
 {
     try {
         // A zero-module project must obey the same root contract as one with
@@ -84,8 +86,17 @@ bool EditorScriptModules::prepare(const std::filesystem::path& root,
         SourceVerifier verify([&](core::pmr::String& issue) {
             return sources.verify(issue);
         });
-        return prepareUsing(
-            manifest, registry, destination, diagnostic, sources, reader, verify, nullptr);
+        return prepareUsing(manifest,
+            registry,
+            destination,
+            diagnostic,
+            sources,
+            reader,
+            verify,
+            nullptr,
+            nullptr,
+            nullptr,
+            baselines);
     } catch (const std::bad_alloc&) {
         diagnostic = "EDITOR-SCRIPT-PREPARATION-MEMORY-BUDGET";
         return false;
@@ -98,9 +109,17 @@ bool EditorScriptModules::prepareSources(const ProjectSourceSnapshot& snapshot,
     const ProjectManifest& manifest,
     script::ModuleRegistry& registry,
     core::SharedPtr<const EditorScriptModules>& destination,
-    core::pmr::String& diagnostic)
+    core::pmr::String& diagnostic,
+    const EditorScriptModules* previous,
+    HybridUpdate* update,
+    EditorScriptHybridBaselines* baselines)
 {
     try {
+        if ((previous == nullptr) != (update == nullptr)
+            || (previous && (!previous->isHybrid() || !previous->matchesManifest(manifest)))) {
+            diagnostic = "EDITOR-SCRIPT-HYBRID-BASELINE-CONTRACT";
+            return false;
+        }
         const char* issue = nullptr;
         if (!snapshot.validate(files, epoch, issue)) {
             diagnostic = issue;
@@ -136,7 +155,10 @@ bool EditorScriptModules::prepareSources(const ProjectSourceSnapshot& snapshot,
             identities,
             reader,
             verify,
-            &snapshot.location());
+            &snapshot.location(),
+            previous,
+            update,
+            baselines);
     } catch (const std::bad_alloc&) {
         diagnostic = "EDITOR-SCRIPT-PREPARATION-MEMORY-BUDGET";
         return false;
@@ -150,7 +172,10 @@ bool EditorScriptModules::prepareUsing(const ProjectManifest& manifest,
     ProjectInputSnapshot& sources,
     SourceReader& readSource,
     SourceVerifier& verifySource,
-    const ProjectSourceLocation* location)
+    const ProjectSourceLocation* location,
+    const EditorScriptModules* previous,
+    HybridUpdate* update,
+    EditorScriptHybridBaselines* baselines)
 {
     diagnostic.clear();
     try {
@@ -167,7 +192,38 @@ bool EditorScriptModules::prepareUsing(const ProjectManifest& manifest,
             diagnostic = issue.code;
             return false;
         }
+        const bool anyHybrid = std::any_of(
+            manifest.scriptModules.begin(), manifest.scriptModules.end(), [](const auto& module) {
+                return module.authoring
+                    && module.authoring->executionMode == ProjectScriptAuthoring::Mode::Hybrid;
+            });
+        if (anyHybrid
+            && !std::all_of(manifest.scriptModules.begin(),
+                manifest.scriptModules.end(),
+                [](const auto& module) {
+                    return module.authoring
+                        && module.authoring->executionMode == ProjectScriptAuthoring::Mode::Hybrid;
+                })) {
+            diagnostic = "EDITOR-SCRIPT-MIXED-EXECUTION-MODES-UNSUPPORTED";
+            return false;
+        }
         auto candidate = core::makeShared<EditorScriptModules>();
+
+        struct ExportPreparation final {
+            script::ModuleRegistry& registry;
+            core::pmr::Vector<std::pair<core::pmr::String, std::shared_ptr<script::ModuleExports>>>
+                installed;
+            bool committed = false;
+
+            ~ExportPreparation()
+            {
+                if (!committed)
+                    for (const auto& [name, table] : installed)
+                        registry.removeSourceModule(name, table);
+            }
+        } exportPreparation{registry};
+
+        HybridUpdate preparedUpdate;
         candidate->entries_.reserve(order.size());
         for (const auto index : order) {
             const auto& declaration = manifest.scriptModules[index];
@@ -182,14 +238,28 @@ bool EditorScriptModules::prepareUsing(const ProjectManifest& manifest,
             // The existing per-component session consumes native ModuleExports.
             // Source-to-source exports need their own engine contract; never
             // pretend ordering/concatenation supplies actual imported symbols.
-            if (!declaration.dependencies.empty())
+            if (!declaration.dependencies.empty() && !anyHybrid)
                 return fail("EDITOR-SCRIPT-SOURCE-IMPORT-CONTRACT-REQUIRED");
             const auto& authoring = *declaration.authoring;
             Entry entry;
             entry.declaration = declaration;
             if (!readSource(declaration, entry.source, sources, diagnostic))
                 return false;
+            for (const auto& dependency : declaration.dependencies)
+                if (std::find(authoring.imports.begin(), authoring.imports.end(), dependency)
+                    == authoring.imports.end())
+                    return fail("EDITOR-SCRIPT-SOURCE-DEPENDENCY-NOT-IMPORTED");
             for (const auto& import : authoring.imports) {
+                const auto declared = std::find_if(manifest.scriptModules.begin(),
+                    manifest.scriptModules.end(),
+                    [&](const auto& module) {
+                        return module.id == import;
+                    });
+                if (declared != manifest.scriptModules.end()
+                    && std::find(
+                           declaration.dependencies.begin(), declaration.dependencies.end(), import)
+                        == declaration.dependencies.end())
+                    return fail("EDITOR-SCRIPT-SOURCE-IMPORT-NOT-DECLARED");
                 const auto exports =
                     location ? registry.findLoadedModule(import) : registry.loadModule(import);
                 if (!exports || !exports->moduleVersion || exports->exportContractHash.empty()
@@ -204,22 +274,74 @@ bool EditorScriptModules::prepareUsing(const ProjectManifest& manifest,
                     exports->reflectionRegistryHash,
                     exports->moduleVersion});
             }
-            auto quota = core::makeShared<core::CpuMemoryQuota>(authoring.preparationBytes);
-            {
-                core::CpuMemoryQuotaScope scope(quota);
-                entry.module = core::makeShared<script::ScriptComponentModule>();
-                if (!entry.module->load(entry.source,
-                        declaration.id,
-                        declaration.resourceId,
-                        declaration.schemaVersion,
-                        registry,
-                        authoring.imports,
-                        authoring.execution,
-                        authoring.maxInstances)) {
-                    fail("EDITOR-SCRIPT-MODULE-PREPARATION-FAILED");
-                    diagnostic += ": ";
-                    diagnostic += entry.module->diagnostic();
+            if (previous) {
+                const auto found = std::find_if(
+                    previous->entries_.begin(), previous->entries_.end(), [&](const Entry& old) {
+                        return old.declaration.id == declaration.id;
+                    });
+                if (found == previous->entries_.end()
+                    || found->imports.size() != entry.imports.size())
+                    return fail("EDITOR-SCRIPT-HYBRID-IMPORT-CHANGED");
+                for (std::size_t i = 0; i < entry.imports.size(); ++i) {
+                    const auto& a = entry.imports[i];
+                    const auto& b = found->imports[i];
+                    if (a.id != b.id || a.version != b.version
+                        || a.exportContractHash != b.exportContractHash
+                        || a.reflectionRegistryHash != b.reflectionRegistryHash)
+                        return fail("EDITOR-SCRIPT-HYBRID-IMPORT-CHANGED");
+                }
+                entry.module = found->module;
+                HybridUpdate::Patch patch;
+                patch.module = entry.module;
+                if (!entry.module->session().prepareHybridPatch(
+                        script::ScriptComponentModule::compose(entry.source), patch.plan)) {
+                    diagnostic = entry.module->session().diagnostic();
                     return false;
+                }
+                preparedUpdate.patches_.push_back(std::move(patch));
+            } else {
+                core::SharedPtr<const EditorScriptHybridBaselines::Artifact> baseline;
+                script::HybridSessionOptions hybridOptions;
+                const script::AotPackageDescriptorV5* native = nullptr;
+                if (authoring.executionMode == ProjectScriptAuthoring::Mode::Hybrid) {
+                    if (!baselines)
+                        return fail("EDITOR-SCRIPT-HYBRID-HOST-UNAVAILABLE");
+                    if (!baselines->request(
+                            declaration, entry.source, registry, baseline, diagnostic))
+                        return false;
+                    native = baseline->registry.findPackage(baseline->identity.c_str());
+                    hybridOptions.maxRetainedVersions = authoring.maxRetainedVersions;
+                    hybridOptions.maxMemoryBytes = authoring.execution.maxMemoryBytes;
+                }
+                auto quota = core::makeShared<core::CpuMemoryQuota>(authoring.preparationBytes);
+                {
+                    core::CpuMemoryQuotaScope scope(quota);
+                    entry.module = core::makeShared<script::ScriptComponentModule>();
+                    if (!entry.module->load(entry.source,
+                            declaration.id,
+                            declaration.resourceId,
+                            declaration.schemaVersion,
+                            registry,
+                            authoring.imports,
+                            authoring.execution,
+                            authoring.maxInstances,
+                            native,
+                            baseline ? &baseline->registry : nullptr,
+                            baseline ? &hybridOptions : nullptr)) {
+                        fail("EDITOR-SCRIPT-MODULE-PREPARATION-FAILED");
+                        diagnostic += ": ";
+                        diagnostic += entry.module->diagnostic();
+                        return false;
+                    }
+                }
+            }
+            if (anyHybrid) {
+                auto exports = entry.module->session().exportHybridModule();
+                if (exports && !exports->symbols.empty()) {
+                    if (!registry.findLoadedModule(declaration.id))
+                        exportPreparation.installed.emplace_back(declaration.id, exports);
+                    if (!registry.installSourceModule(declaration.id, exports))
+                        return fail("EDITOR-SCRIPT-SOURCE-EXPORT-CONTRACT");
                 }
             }
             candidate->entries_.push_back(std::move(entry));
@@ -230,6 +352,9 @@ bool EditorScriptModules::prepareUsing(const ProjectManifest& manifest,
             return false;
         candidate->sources_ = sources.takeBindings();
         destination = std::move(candidate);
+        exportPreparation.committed = true;
+        if (update)
+            *update = std::move(preparedUpdate);
         return true;
     } catch (const std::bad_alloc&) {
         diagnostic = "EDITOR-SCRIPT-PREPARATION-MEMORY-BUDGET";
@@ -239,6 +364,32 @@ bool EditorScriptModules::prepareUsing(const ProjectManifest& manifest,
         diagnostic += error.what();
         return false;
     }
+}
+
+bool EditorScriptModules::isHybrid() const noexcept
+{
+    return !entries_.empty()
+        && std::all_of(entries_.begin(), entries_.end(), [](const Entry& entry) {
+               return entry.module && entry.module->session().hybrid();
+           });
+}
+
+bool EditorScriptModules::HybridUpdate::validate() const
+{
+    return !patches_.empty()
+        && std::all_of(patches_.begin(), patches_.end(), [](const Patch& patch) {
+               return patch.module->session().validateHybridPublication(patch.plan);
+           });
+}
+
+bool EditorScriptModules::HybridUpdate::publish()
+{
+    if (!validate())
+        return false;
+    for (const auto& patch : patches_)
+        if (!patch.module->session().publishHybridPatch(patch.plan))
+            return false;
+    return true;
 }
 
 script::ScriptComponentModule* EditorScriptModules::find(

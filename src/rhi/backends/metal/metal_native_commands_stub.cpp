@@ -557,10 +557,28 @@ bool MetalRhiNativeCommandPayload::recordAliasingBarrier(const rhi::AliasingBarr
 }
 
 bool MetalRhiNativeCommandPayload::recordRenderPassBegin(
-    const rhi::RenderPassDesc&, std::pmr::string& diagnostics)
+    const rhi::RenderPassDesc&, std::pmr::string& diagnostics, const rhi::RenderPassSectionBudget*)
 {
     diagnostics = "RHI-METAL-RENDER-PASS-NATIVE-RUNTIME-UNAVAILABLE";
     return false;
+}
+
+std::shared_ptr<MetalRhiNativeCommandPayload> MetalRhiNativeCommandPayload::graphicsSection(
+    std::uint32_t) const noexcept
+{
+    return {};
+}
+
+bool MetalRhiNativeCommandPayload::executeGraphicsSections(std::pmr::string& diagnostics)
+{
+    diagnostics = "RHI-METAL-PARALLEL-ENCODER-UNAVAILABLE";
+    return false;
+}
+
+rhi::Status MetalRhiNativeCommandPayload::replayGraphicsSection(
+    const rhi::PortableRenderPassCommands&, rhi::RenderPassEncoder&)
+{
+    return rhi::Status::failure("RHI-METAL-PARALLEL-ENCODER-UNAVAILABLE");
 }
 
 bool MetalRhiNativeCommandPayload::recordGraphicsPipelineBind(
@@ -1035,6 +1053,11 @@ std::shared_ptr<MetalRhiNativeQueueStats> createMetalRhiNativeQueueStats()
     stats->backendPayloadPresent = true;
     stats->nativeRuntimeDiagnosticOnly = true;
     return stats;
+}
+
+std::shared_ptr<core::AtomicCapacityBudget> sharedMetalRhiCommandCapacityBudget()
+{
+    return {};
 }
 
 std::shared_ptr<core::AtomicCapacityLease> reserveSharedMetalRhiCommandCapacity(

@@ -74,24 +74,33 @@ def main():
     parser = argparse.ArgumentParser()
     for name in ('directory', 'output', 'browser'):
         parser.add_argument('--' + name, required=True)
+    parser.add_argument('--worker-preparation', action='store_true')
+    parser.add_argument('--recording-threads', action='store_true')
     args = parser.parse_args()
+
+    def run(entry, output):
+        return BrowserContractRunner(args.browser, args.directory, entry, output, 60,
+                                     cross_origin_isolated=args.recording_threads).run()
+
     for mode in (1, 2, 3):
-        retired = BrowserContractRunner(args.browser, args.directory, 'pipeline.html?retirementOnly=' + str(mode), Path(args.output) / ('cpu-retirement-' + str(mode)), 60).run()
+        retired = run('pipeline.html?retirementOnly=' + str(mode), Path(args.output) / ('cpu-retirement-' + str(mode)))
         if (retired.get('type') != 'WebGlCpuRetirementSmoke'
                 or any(retired.get(k) is not True for k in ('success', 'cpuRetirement', 'subscriptionsRetired', 'webGpuUnavailable'))
                 or retired.get('gpuCompletionClaimed') is not False):
             raise RuntimeError('WEBGL-CPU-RETIREMENT: ' + repr(retired))
-    surface_result = BrowserContractRunner(args.browser, args.directory, 'pipeline.html?surfaceOnly=1', Path(args.output) / 'surface-lifecycle', 60).run()
+    surface_result = run('pipeline.html?surfaceOnly=1', Path(args.output) / 'surface-lifecycle')
     if (surface_result.get('type') != 'WebGlSurfaceLifecycleSmoke'
             or any(surface_result.get(k) is not True for k in ('success', 'surfaceLifecycle', 'cpuRetirement', 'subscriptionsRetired', 'webGpuUnavailable'))
             or surface_result.get('surfaceFrames') != 2):
         raise RuntimeError('WEBGL-SURFACE-LIFECYCLE: ' + repr(surface_result))
-    fault_result = BrowserContractRunner(args.browser, args.directory, 'pipeline.html?recoveryFault=1', Path(args.output) / 'requery-failure', 60).run()
+    fault_result = run('pipeline.html?recoveryFault=1', Path(args.output) / 'requery-failure')
     if not fault_result.get('success') or not fault_result.get('contextRecovered') or not fault_result.get('subscriptionsRetired') or fault_result.get('recoveryRequeryFailureValidated') is not True:
         raise RuntimeError('WEBGL-CONTEXT-REQUERY-FAIL-CLOSED: ' + repr(fault_result))
     validate_raf(fault_result)
     validate_quality(fault_result)
-    result = BrowserContractRunner(args.browser, args.directory, 'pipeline.html', args.output, 60).run()
+    page = ('pipeline.html?workerPreparation=1&render-recording=parallel' if args.worker_preparation
+            else 'pipeline.html?render-recording=serial')
+    result = run(page, args.output)
     if result.get('type') != 'WebGlPipelineSmoke' or result.get('contractVersion') != 1:
         raise RuntimeError('WEBGL-PIPELINE-REPORT: ' + repr(result))
     if any(result.get(name) is not True for name in ('success', 'cpuRetirement', 'webGpuUnavailable', 'subscriptionsRetired', 'originalDevice', 'pipelineCatalog', 'multiPass', 'offscreenSampling', 'canvasLease')):
@@ -101,6 +110,10 @@ def main():
         raise RuntimeError('WEBGL-PREPARED-EXECUTION: ' + repr(result))
     if result.get('contextRecovered') is not True or result.get('browserFrames') != 16:
         raise RuntimeError('WEBGL-CONTEXT-RECOVERY-RAF: ' + repr(result))
+    if args.worker_preparation and result.get('workerPreparation') != [list(range(7, 0, -1))] * 2:
+        raise RuntimeError('WEBGL-WORKER-PREPARATION-ORDER-AND-RECOVERY: ' + repr(result))
+    if args.worker_preparation and args.recording_threads and result.get('workerRecording') is not True:
+        raise RuntimeError('WEBGL-RECORDING-WORKER-MISSING')
     if result.get('recoveryBudgetValidated') is not True:
         raise RuntimeError('WEBGL-CONTEXT-RECOVERY-BUDGET: ' + repr(result))
     if result.get('surfaceLifecycle') is not True or result.get('surfaceFrames') != 2:

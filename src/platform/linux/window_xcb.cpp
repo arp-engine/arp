@@ -32,6 +32,7 @@
 //                          createVulkanSurface instead.
 
 #include "core/memory/cpu_allocator.h"
+#include "platform/common/window_event_drain.h"
 #include "platform/window.h"
 #include "platform/window_input_mapping.h"
 
@@ -488,21 +489,6 @@ void dispatchEvent(WindowSystemState& state, xcb_generic_event_t* event)
     }
 }
 
-std::size_t drainQueued(WindowSystemState& state, WindowEventBatch& outBatch)
-{
-    const std::size_t count = state.queued.windowEvents.size() + state.queued.inputEvents.size();
-    if (count == 0)
-        return 0;
-    outBatch.windowEvents.insert(outBatch.windowEvents.end(),
-        std::make_move_iterator(state.queued.windowEvents.begin()),
-        std::make_move_iterator(state.queued.windowEvents.end()));
-    outBatch.inputEvents.insert(outBatch.inputEvents.end(),
-        std::make_move_iterator(state.queued.inputEvents.begin()),
-        std::make_move_iterator(state.queued.inputEvents.end()));
-    state.queued.clear();
-    return count;
-}
-
 void pumpOnce(WindowSystemState& state)
 {
     for (;;) {
@@ -936,13 +922,15 @@ bool WindowSystem::primaryDisplayBounds(int& outX, int& outY, int& outWidth, int
     return true;
 }
 
-std::size_t WindowSystem::pumpEvents(WindowEventBatch& outBatch)
+std::size_t WindowSystem::pumpEvents(WindowEventBatch& outBatch, WindowPumpTelemetry* telemetry)
 {
+    if (telemetry)
+        *telemetry = {};
     if (!initialized_ || !state_)
         return 0;
     auto& state = *state_;
     pumpOnce(state);
-    return drainQueued(state, outBatch);
+    return drainWindowEvents(state.queued, outBatch);
 }
 
 PlatformResult WindowSystem::waitForEvents(std::uint32_t timeoutMs, WindowEventBatch& outBatch)
@@ -950,7 +938,14 @@ PlatformResult WindowSystem::waitForEvents(std::uint32_t timeoutMs, WindowEventB
     if (!initialized_ || !state_) {
         return PlatformResult{false, pmrText("WindowSystem not initialized")};
     }
+    if (drainWindowEvents(state_->queued, outBatch) != 0)
+        return PlatformResult{true, {}};
     auto& state = *state_;
+    // XCB may have buffered events while fetching a reply. Its socket can
+    // already be empty even though an event is ready for delivery.
+    pumpOnce(state);
+    if (drainWindowEvents(state.queued, outBatch) != 0)
+        return PlatformResult{true, {}};
     const int fd = xcb_get_file_descriptor(state.connection);
     pollfd fds{};
     fds.fd = fd;
@@ -960,7 +955,7 @@ PlatformResult WindowSystem::waitForEvents(std::uint32_t timeoutMs, WindowEventB
         return PlatformResult{false, pmrText("xcb poll failed")};
     }
     pumpOnce(state);
-    drainQueued(state, outBatch);
+    drainWindowEvents(state.queued, outBatch);
     return PlatformResult{true, {}};
 }
 

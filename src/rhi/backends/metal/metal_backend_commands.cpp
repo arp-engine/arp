@@ -13,6 +13,8 @@
 #include "rhi/frontend/bindless/bindless_snapshot.h"
 #include "rhi/frontend/command/command_attachment_validation.h"
 #include "rhi/frontend/command/command_encoder_base.h"
+#include "rhi/frontend/command/compatible_pipeline_binding.h"
+#include "rhi/frontend/command/portable_render_pass_commands.h"
 #include "rhi/frontend/descriptor/descriptor_bound_descriptor_slots.h"
 #include "rhi/frontend/descriptor/descriptor_resource_validation.h"
 #include "rhi/frontend/descriptor/descriptor_set_validation.h"
@@ -443,22 +445,6 @@ bool descriptorTableIsComplete(
     return true;
 }
 
-bool descriptorSetIsComplete(const rhi::DescriptorSet& descriptorSet, std::pmr::string& diagnostics)
-{
-    if (!descriptorSet.isCurrentAllocation()) {
-        diagnostics = "RHI-METAL-DESCRIPTOR-SET-STALE-ALLOCATION";
-        return false;
-    }
-    const auto validation = rhi::validateDescriptorResources(
-        descriptorSet, rhi::DescriptorContentRequirement::CompleteLayout);
-    if (!validation.success) {
-        diagnostics = "RHI-METAL-DESCRIPTOR-SET-INCOMPLETE: ";
-        diagnostics += validation.diagnostics;
-        return false;
-    }
-    return true;
-}
-
 bool descriptorSetNeedsArgumentBuffers(const rhi::DescriptorSet& descriptorSet)
 {
     for (const auto& binding : descriptorSet.layout().bindings) {
@@ -537,15 +523,94 @@ private:
 };
 
 class MetalRhiRenderPassEncoder final : public rhi::RenderPassEncoder,
-                                        public rhi::BindlessPassExtension {
+                                        public rhi::CompatiblePipelineBinding,
+                                        public rhi::BindlessPassExtension,
+                                        public rhi::RenderPassSections {
 public:
     std::uint64_t recordingIdentity() const noexcept override { return recordingIdentity_; }
 
     void* queryInterface(std::string_view extension) noexcept override
     {
+        if (sectionBudget_.count && extension == rhi::RenderPassSections::extension)
+            return static_cast<rhi::RenderPassSections*>(this);
+        if (extension == rhi::CompatiblePipelineBinding::extension)
+            return static_cast<rhi::CompatiblePipelineBinding*>(this);
         return graphicsExecutable_ && extension == rhi::kExtensionBindlessCross
             ? static_cast<rhi::BindlessPassExtension*>(this)
             : nullptr;
+    }
+
+    void setSections(const rhi::RenderPassSectionBudget& budget,
+        const std::pmr::vector<rhi::RenderPassColorAttachmentDesc>& colors)
+    {
+        sectionBudget_ = budget;
+        sectionColors_.assign(colors.begin(), colors.end());
+    }
+
+    rhi::Status recordSection(std::uint32_t index, Record callback, void* data) override
+    {
+        if (index >= sectionBudget_.count || !callback || sectionStarted_[index].exchange(true))
+            return rhi::Status::failure("RHI-GRAPHICS-SECTION-RECORD-STATE");
+        auto& count = sectionCommands_[index];
+        rhi::RecordingLifecycle lifecycle;
+        const auto initialized =
+            active_.initializeGraphicsSection(lifecycle, count, sectionBudget_.commandsPerSection);
+        if (!initialized)
+            return initialized;
+        auto native = nativePayload_->graphicsSection(index);
+        if (!native)
+            return rhi::Status::failure("RHI-METAL-PARALLEL-CHILD-ENCODER-UNAVAILABLE");
+
+        // The portable adapter restricts the contract to direct draws and owns scalar
+        // arguments. This producer also lowers its commands into its own Metal encoder.
+        rhi::PortableRenderPassCommands commands(sectionBudget_.commandsPerSection);
+        callback(commands, data);
+        if (const auto status = commands.status(); !status)
+            return status;
+        MetalRhiRenderPassEncoder child(count,
+            lifecycle,
+            native,
+            capabilityContract_,
+            resourceRegistry_,
+            1u,
+            {},
+            sectionColors_,
+            depthStencilFormat_,
+            sampleCount_,
+            false,
+            recordingIdentity_,
+            {},
+            drawLowering_,
+            maxVertexBufferSlots_);
+        if (const auto status = native->replayGraphicsSection(commands, child); !status)
+            return status;
+        sectionSealed_[index].store(true, std::memory_order_release);
+        return rhi::Status::success();
+    }
+
+    rhi::Status executeSections() override
+    {
+        if (const auto status = active_.validate(); !status)
+            return status;
+        if (!sectionBudget_.count || sectionsExecuted_)
+            return rhi::Status::failure("RHI-GRAPHICS-SECTIONS-EXECUTE-STATE");
+        std::uint64_t commands = 0;
+        for (std::uint32_t index = 0; index < sectionBudget_.count; ++index) {
+            if (!sectionSealed_[index].load(std::memory_order_acquire))
+                return rhi::Status::failure("RHI-GRAPHICS-SECTION-NOT-SEALED");
+            commands += sectionCommands_[index];
+        }
+        if (commands >= UINT32_MAX)
+            return rhi::Status::failure("RHI-RECORDING-COMMAND-COUNT-OVERFLOW");
+        if (const auto status = active_.commandCapacity(static_cast<std::uint32_t>(commands) + 1u);
+            !status)
+            return status;
+        core::pmr::String diagnostics;
+        if (!nativePayload_->executeGraphicsSections(diagnostics))
+            return rhi::Status::failure(diagnostics);
+        commandCount_ += static_cast<std::uint32_t>(commands);
+        sectionsExecuted_ = true;
+        return rhi::Status::success();
     }
 
     rhi::CommandValidationResult bindSnapshot(std::shared_ptr<const rhi::BindlessSnapshot>,
@@ -553,7 +618,7 @@ public:
         std::uint64_t,
         const rhi::BindlessAccessDeclarations&) override
     {
-        if (const auto status = active_.validate(); !status)
+        if (const auto status = graphicsAvailability(); !status)
             return rhi::CommandValidationResult::failure(status, commandCount_);
         if (nativePayload_ && nativePayload_->hasOriginalOrdinary())
             return failCommand("RHI-METAL-ORDINARY-COMMAND-PROFILE", commandCount_);
@@ -565,7 +630,7 @@ public:
         std::shared_ptr<const rhi::BindlessPreparedGraphicsBinding> binding,
         const rhi::BindlessAccessDeclarations& accesses) override
     {
-        if (const auto status = active_.validate(); !status)
+        if (const auto status = graphicsAvailability(); !status)
             return rhi::CommandValidationResult::failure(status, commandCount_);
         if (nativePayload_ && nativePayload_->hasOriginalOrdinary())
             return failCommand("RHI-METAL-ORDINARY-COMMAND-PROFILE", commandCount_);
@@ -634,7 +699,20 @@ public:
 
     rhi::CommandValidationResult setPipeline(const rhi::RenderPipeline& pipeline) override
     {
-        if (const auto status = active_.validate(); !status)
+        return switchPipeline(pipeline, nullptr);
+    }
+
+    rhi::CommandValidationResult bindCompatiblePipeline(
+        const rhi::RenderPipeline& pipeline, bool& preserved) override
+    {
+        preserved = false;
+        return switchPipeline(pipeline, &preserved);
+    }
+
+    rhi::CommandValidationResult switchPipeline(
+        const rhi::RenderPipeline& pipeline, bool* preserved)
+    {
+        if (const auto status = graphicsAvailability(); !status)
             return rhi::CommandValidationResult::failure(status, commandCount_);
         if (nativePayload_ && nativePayload_->hasOriginalOrdinary()) {
             core::pmr::String diagnostic;
@@ -719,9 +797,28 @@ public:
             if (!nativePayload_->recordGraphicsPipelineBind(pipelinePayload, diagnostics)) {
                 return failCommand(diagnostics, commandCount_);
             }
+            const auto& old = boundPipelinePayload_;
+            if (preserved && pipelineBound_ && old && !scope_ && !graphicsScope_
+                && active_.validationMode() == rhi::CommandValidationMode::Runtime
+                && ordinaryLayout_.get() && ordinaryLayout_.get() == pipeline.layout()
+                && old->primitiveTopology != rhi::PrimitiveTopology::PatchList
+                && pipelinePayload->primitiveTopology != rhi::PrimitiveTopology::PatchList
+                && old->metalArgumentBuffer.empty() && pipelinePayload->metalArgumentBuffer.empty()
+                && old->metalFramebufferFetch.empty()
+                && pipelinePayload->metalFramebufferFetch.empty()
+                && old->pushConstantMetalBufferIndex
+                    == pipelinePayload->pushConstantMetalBufferIndex
+                && old->vertexStreams.slots == pipelinePayload->vertexStreams.slots
+                && old->nativeBindingStages == pipelinePayload->nativeBindingStages
+                && old->metalBindingSpace == pipelinePayload->metalBindingSpace)
+                *preserved = boundDescriptors_.preserveSetsForPipeline();
             boundPipelinePayload_ = pipelinePayload;
         }
         pipelineLayout_ = pipeline.layout();
+        ordinaryLayout_ = preserved && pipelineLayout_
+            ? core::LifetimeObserver<const rhi::PipelineLayout>{pipelineLayout_,
+                  pipelineLayout_->lifetimeTicket()}
+            : core::LifetimeObserver<const rhi::PipelineLayout>{};
         shaderReflection_ = &pipeline.shaderReflection();
         pushBinding_ = pipeline.pushConstantBinding();
         pipelineBound_ = true;
@@ -731,7 +828,7 @@ public:
 
     rhi::CommandValidationResult setViewport(const rhi::ViewportState& viewport) override
     {
-        if (const auto status = active_.validate(); !status)
+        if (const auto status = graphicsAvailability(); !status)
             return rhi::CommandValidationResult::failure(status, commandCount_);
         if (nativePayload_ && nativePayload_->hasOriginalOrdinary()) {
             core::pmr::String diagnostic;
@@ -772,7 +869,7 @@ public:
 
     rhi::CommandValidationResult setScissor(const rhi::ScissorState& scissor) override
     {
-        if (const auto status = active_.validate(); !status)
+        if (const auto status = graphicsAvailability(); !status)
             return rhi::CommandValidationResult::failure(status, commandCount_);
         if (nativePayload_ && nativePayload_->hasOriginalOrdinary()) {
             core::pmr::String diagnostic;
@@ -814,7 +911,7 @@ public:
     rhi::CommandValidationResult bindVertexBuffer(
         std::uint32_t slot, const rhi::GpuBuffer& buffer, std::uint64_t offsetBytes) override
     {
-        if (const auto status = active_.validate(); !status)
+        if (const auto status = graphicsAvailability(); !status)
             return rhi::CommandValidationResult::failure(status, commandCount_);
         if (nativePayload_ && nativePayload_->hasOriginalOrdinary())
             return failCommand("RHI-METAL-ORDINARY-COMMAND-PROFILE", commandCount_);
@@ -848,7 +945,7 @@ public:
     rhi::CommandValidationResult bindIndexBuffer(
         const rhi::GpuBuffer& buffer, rhi::IndexFormat format, std::uint64_t offsetBytes) override
     {
-        if (const auto status = active_.validate(); !status)
+        if (const auto status = graphicsAvailability(); !status)
             return rhi::CommandValidationResult::failure(status, commandCount_);
         if (nativePayload_ && nativePayload_->hasOriginalOrdinary())
             return failCommand("RHI-METAL-ORDINARY-COMMAND-PROFILE", commandCount_);
@@ -886,7 +983,7 @@ public:
         std::uint64_t offsetBytes,
         std::uint32_t instanceStrideBytes) override
     {
-        if (const auto status = active_.validate(); !status)
+        if (const auto status = graphicsAvailability(); !status)
             return rhi::CommandValidationResult::failure(status, commandCount_);
         if (nativePayload_ && nativePayload_->hasOriginalOrdinary())
             return failCommand("RHI-METAL-ORDINARY-COMMAND-PROFILE", commandCount_);
@@ -938,7 +1035,7 @@ public:
         const std::uint32_t* dynamicOffsets,
         std::uint32_t dynamicOffsetCount) override
     {
-        if (const auto status = active_.validate(); !status)
+        if (const auto status = graphicsAvailability(); !status)
             return rhi::CommandValidationResult::failure(status, commandCount_);
         if (nativePayload_ && nativePayload_->hasOriginalOrdinary()) {
             core::pmr::String diagnostic;
@@ -980,10 +1077,7 @@ public:
         }
         if (nativePayload_) {
             std::pmr::string diagnostics;
-            if (!descriptorSetIsComplete(descriptorSet, diagnostics)) {
-                return failCommand(diagnostics, commandCount_);
-            }
-            const auto nativeDescriptorSet = metalRhiNativePayloadFor(descriptorSet);
+            const auto nativeDescriptorSet = metalRhiNativePayloadFor(descriptorSet, &diagnostics);
             if (!nativeDescriptorSet
                 || !nativePayload_->recordDescriptorSetBind(set,
                     nativeDescriptorSet,
@@ -1004,7 +1098,7 @@ public:
     rhi::CommandValidationResult bindDescriptorTable(
         std::uint32_t set, const rhi::DescriptorTable& descriptorTable) override
     {
-        if (const auto status = active_.validate(); !status)
+        if (const auto status = graphicsAvailability(); !status)
             return rhi::CommandValidationResult::failure(status, commandCount_);
         if (nativePayload_ && nativePayload_->hasOriginalOrdinary())
             return failCommand("RHI-METAL-ORDINARY-COMMAND-PROFILE", commandCount_);
@@ -1056,7 +1150,7 @@ public:
         std::uint32_t sizeBytes,
         const void* data) override
     {
-        if (const auto status = active_.validate(); !status)
+        if (const auto status = graphicsAvailability(); !status)
             return rhi::CommandValidationResult::failure(status, commandCount_);
         if (nativePayload_ && nativePayload_->hasOriginalOrdinary())
             return failCommand("RHI-METAL-ORDINARY-COMMAND-PROFILE", commandCount_);
@@ -1121,7 +1215,7 @@ public:
         std::int32_t vertexOffset,
         std::uint32_t firstInstance) override
     {
-        if (const auto status = active_.validate(); !status)
+        if (const auto status = graphicsAvailability(); !status)
             return rhi::CommandValidationResult::failure(status, commandCount_);
         if (nativePayload_ && nativePayload_->hasOriginalOrdinary())
             return failCommand("RHI-METAL-ORDINARY-COMMAND-PROFILE", commandCount_);
@@ -1178,7 +1272,7 @@ public:
         std::uint32_t drawCount,
         std::uint32_t stride) override
     {
-        if (const auto status = active_.validate(); !status)
+        if (const auto status = graphicsAvailability(); !status)
             return rhi::CommandValidationResult::failure(status, commandCount_);
         if (nativePayload_ && nativePayload_->hasOriginalOrdinary())
             return failCommand("RHI-METAL-ORDINARY-COMMAND-PROFILE", commandCount_);
@@ -1225,7 +1319,7 @@ public:
         std::uint32_t maxDrawCount,
         std::uint32_t stride) override
     {
-        if (const auto status = active_.validate(); !status)
+        if (const auto status = graphicsAvailability(); !status)
             return rhi::CommandValidationResult::failure(status, commandCount_);
         if (nativePayload_ && nativePayload_->hasOriginalOrdinary())
             return failCommand("RHI-METAL-ORDINARY-COMMAND-PROFILE", commandCount_);
@@ -1298,7 +1392,7 @@ public:
         std::uint32_t firstVertex,
         std::uint32_t firstInstance) override
     {
-        if (const auto status = active_.validate(); !status)
+        if (const auto status = graphicsAvailability(); !status)
             return rhi::CommandValidationResult::failure(status, commandCount_);
         if (nativePayload_ && nativePayload_->hasOriginalOrdinary()) {
             core::pmr::String diagnostic;
@@ -1353,7 +1447,7 @@ public:
     rhi::CommandValidationResult writeTimestamp(
         const rhi::QueryPool& pool, std::uint32_t queryIndex) override
     {
-        if (const auto status = active_.validate(); !status)
+        if (const auto status = graphicsAvailability(); !status)
             return rhi::CommandValidationResult::failure(status, commandCount_);
         if (nativePayload_ && nativePayload_->hasOriginalOrdinary())
             return failCommand("RHI-METAL-ORDINARY-COMMAND-PROFILE", commandCount_);
@@ -1379,7 +1473,7 @@ public:
     rhi::CommandValidationResult writePipelineStatistics(
         const rhi::QueryPool& pool, std::uint32_t queryIndex) override
     {
-        if (const auto status = active_.validate(); !status)
+        if (const auto status = graphicsAvailability(); !status)
             return rhi::CommandValidationResult::failure(status, commandCount_);
         if (nativePayload_ && nativePayload_->hasOriginalOrdinary())
             return failCommand("RHI-METAL-ORDINARY-COMMAND-PROFILE", commandCount_);
@@ -1414,7 +1508,7 @@ public:
 
     rhi::CommandValidationResult nextSubpass() override
     {
-        if (const auto status = active_.validate(); !status)
+        if (const auto status = graphicsAvailability(); !status)
             return rhi::CommandValidationResult::failure(status, commandCount_);
         if (nativePayload_ && nativePayload_->hasOriginalOrdinary())
             return failCommand("RHI-METAL-ORDINARY-COMMAND-PROFILE", commandCount_);
@@ -1452,7 +1546,13 @@ public:
     {
         if (const auto status = active_.validate(); !status)
             return rhi::CommandValidationResult::failure(status, commandCount_);
+        if (sectionBudget_.count && !sectionsExecuted_)
+            return failCommand("RHI-PORTABLE-SECTIONS-NOT-EXECUTED", commandCount_);
         auto endAttempt = active_.beginEnd();
+        if (sectionsExecuted_) {
+            endAttempt.commit();
+            return commandOk(++commandCount_);
+        }
         if (nativePayload_ && nativePayload_->hasOriginalOrdinary()) {
             core::pmr::String diagnostic;
             if (!nativePayload_->recordOriginalOrdinaryScope(
@@ -1479,6 +1579,19 @@ public:
     }
 
 private:
+    rhi::Status graphicsAvailability() const noexcept
+    {
+        return sectionBudget_.count ? rhi::Status::failure("RHI-GRAPHICS-SECTION-REQUIRED")
+                                    : active_.validate();
+    }
+
+    rhi::RenderPassSectionBudget sectionBudget_;
+    std::pmr::vector<rhi::RenderPassColorAttachmentDesc> sectionColors_;
+    std::array<std::atomic<bool>, rhi::RenderPassSectionBudget::maxSections> sectionStarted_{};
+    std::array<std::atomic<bool>, rhi::RenderPassSectionBudget::maxSections> sectionSealed_{};
+    std::array<std::uint32_t, rhi::RenderPassSectionBudget::maxSections> sectionCommands_{};
+    bool sectionsExecuted_ = false;
+
     rhi::CommandValidationResult failCommand(std::string_view diagnostic, std::uint32_t count)
     {
         const auto result = commandFail(diagnostic, count);
@@ -1496,6 +1609,7 @@ private:
         rhi::semantics::timestampCommandDiagnostic(capabilityContract_);
 
     std::shared_ptr<MetalRhiNativePipelinePayload> boundPipelinePayload_;
+    core::LifetimeObserver<const rhi::PipelineLayout> ordinaryLayout_;
     const rhi::PipelineLayout* pipelineLayout_ = nullptr;
     const rhi::ShaderReflectionDesc* shaderReflection_ = nullptr;
     rhi::semantics::PushConstantBindingFacts pushBinding_;
@@ -1718,7 +1832,7 @@ public:
         pipelineLayout_ = pipeline.layout();
         shaderReflection_ = &pipeline.shaderReflection();
         pushBinding_ = pipeline.pushConstantBinding();
-        boundDescriptors_.reset();
+        boundDescriptors_.resetBindings();
         activeAuthorization_ = std::move(authorization);
         activePipeline_ = &pipeline;
         return commandOk(++commandCount_);
@@ -1772,10 +1886,7 @@ public:
         }
         if (nativePayload_) {
             std::pmr::string diagnostics;
-            if (!descriptorSetIsComplete(descriptorSet, diagnostics)) {
-                return failCommand(diagnostics, commandCount_);
-            }
-            const auto nativeDescriptorSet = metalRhiNativePayloadFor(descriptorSet);
+            const auto nativeDescriptorSet = metalRhiNativePayloadFor(descriptorSet, &diagnostics);
             if (!nativeDescriptorSet
                 || !nativePayload_->recordDescriptorSetBind(set,
                     nativeDescriptorSet,
@@ -2685,7 +2796,8 @@ private:
     std::shared_ptr<MetalRhiResourceRegistry> registry_;
 };
 
-class MetalRhiCommandEncoder final : public rhi::CommandEncoderBase {
+class MetalRhiCommandEncoder final : public rhi::CommandEncoderBase,
+                                     public rhi::RenderPassSectionEncoding {
 public:
     MetalRhiCommandEncoder(rhi::CommandEncoderDesc desc,
         const rhi::semantics::NativeBackendCapabilityContract& capabilityContract,
@@ -2724,6 +2836,14 @@ public:
           bindlessIssuer_(bindlessIssuer), recordingIdentity_(rhi::allocateGpuResourceId().value),
           stagingUploads_(std::move(stagingUploads))
     {}
+
+    void* queryInterface(std::string_view id) noexcept override
+    {
+        return id == rhi::RenderPassSectionEncoding::extension && nativePayload_
+                && !nativePayload_->hasOriginalOrdinary()
+            ? static_cast<rhi::RenderPassSectionEncoding*>(this)
+            : nullptr;
+    }
 
     bool prepareOriginalOrdinary(std::shared_ptr<const rhi::OriginalCommandStreamProgram> program,
         const rhi::GpuDevice& device,
@@ -2846,6 +2966,25 @@ public:
     }
 
     std::shared_ptr<MetalRhiNativeCommandPayload> nativePayload() const { return nativePayload_; }
+
+    rhi::Result<core::UniquePtr<rhi::RenderPassEncoder>> beginRenderPassSections(
+        const rhi::RenderPassDesc& desc, const rhi::RenderPassSectionBudget& budget) override
+    {
+        using Output = rhi::Result<core::UniquePtr<rhi::RenderPassEncoder>>;
+        if (!nativePayload_ || pendingGraphics_ || nativePayload_->hasOriginalOrdinary()
+            || desc.layeredRendering || desc.subpasses.size() > 1
+            || !rhi::PortableRenderPassSections::validBudget(budget))
+            return Output::failure("RHI-METAL-PARALLEL-PASS-OR-BUDGET");
+
+        struct ScopedBudget {
+            const rhi::RenderPassSectionBudget*& current;
+
+            ~ScopedBudget() { current = nullptr; }
+        } scope{sectionBudget_};
+
+        sectionBudget_ = &budget;
+        return beginRenderPass(desc);
+    }
 
     rhi::ResourceBarrierResult transition(
         rhi::GpuBuffer& buffer, const rhi::ResourceBarrierDesc& desc) override
@@ -3533,7 +3672,7 @@ public:
         }
         std::pmr::string diagnostics;
         passReservation.nativeOperation();
-        if (!nativePayload_->recordRenderPassBegin(desc, diagnostics)) {
+        if (!nativePayload_->recordRenderPassBegin(desc, diagnostics, sectionBudget_)) {
             markCommandFail(diagnostics);
             return rhi::Result<arp::core::UniquePtr<rhi::RenderPassEncoder>>::failure(
                 lastValidation_.status());
@@ -3555,6 +3694,8 @@ public:
             std::move(pendingGraphics_),
             std::move(drawLowering),
             maxVertexBufferSlots_);
+        if (sectionBudget_)
+            publishedPass->setSections(*sectionBudget_, desc.colorAttachments);
         passReservation.commit();
         return rhi::Result<arp::core::UniquePtr<rhi::RenderPassEncoder>>::success(
             std::move(publishedPass));
@@ -3821,6 +3962,7 @@ private:
     }
 
     core::UniquePtr<MetalRhiCommandBuffer> finishedCommand_;
+    const rhi::RenderPassSectionBudget* sectionBudget_ = nullptr;
     core::pmr::Vector<core::UniquePtr<MetalRhiRenderPassEncoder>> coldRenderPasses_{
         &core::defaultCpuMemoryResource()};
     core::pmr::Vector<core::UniquePtr<MetalRhiComputePassEncoder>> coldComputePasses_{

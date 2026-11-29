@@ -61,6 +61,9 @@ public:
     class Observation final {
     public:
         Observation() = default;
+        explicit Observation(Ticket identity) noexcept
+            : identity_(std::move(identity)), state_(identity_.state_.lock().get())
+        {}
 
         bool isCurrent() const noexcept
         {
@@ -117,7 +120,7 @@ public:
 
 private:
     T* object_ = nullptr;
-    LifetimeEpoch::Ticket lifetime_;
+    LifetimeEpoch::Observation lifetime_;
 };
 
 } // namespace arp::core

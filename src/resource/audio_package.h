@@ -1,5 +1,6 @@
 #pragma once
 
+#include "audio/audio_importer.h"
 #include "core/memory/cpu_allocator.h"
 
 #include <cstdint>
@@ -31,5 +32,9 @@ ARP_API AudioPackageResult readAudioPackage(
     const std::filesystem::path& path, std::size_t maxPayloadBytes);
 ARP_API core::pmr::String writeAudioPackage(
     const std::filesystem::path& path, const AudioPackageData& data);
+
+// Store the source bitstream intact. Decode to mixer PCM only at admission.
+ARP_API core::pmr::String writeEncodedAudioPackage(
+    const std::filesystem::path& path, const audio::AudioMemoryImportDesc& source);
 
 } // namespace arp::resource

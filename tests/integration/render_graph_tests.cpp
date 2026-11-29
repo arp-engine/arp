@@ -6,10 +6,12 @@
 #include "rhi/backends/null/null_backend.h"
 #include "rhi_shader_package_test_helpers.h"
 
+#include <array>
 #include <cassert>
 #include <cstdio>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 
 namespace {
@@ -285,6 +287,7 @@ void test_depth_only_shadow_render_pass_records_explicit_attachment_contract()
                 true,
             })
         .executeRenderPass([&](arp::render_graph::RenderPassContext& context) {
+            assert(!context.renderPass().queryInterface(arp::rhi::RenderPassSections::extension));
             renderPassExecuted = true;
             auto secondary =
                 context.device()
@@ -319,6 +322,17 @@ void test_depth_only_shadow_render_pass_records_explicit_attachment_contract()
             assert(!executed.ok()
                 && executed.status().diagnosticIdView()
                     == "RHI-NULL-RESOURCE-OWNER-SECONDARY-UNMODELED");
+            auto& pass = context.renderPass();
+            const std::array<float, 32> constants{};
+            assert(pass.setViewport({0, 0, 2048, 2048, 0, 1}).ok());
+            assert(pass.setScissor({0, 0, 2048, 2048}).ok());
+            assert(
+                pass.pushConstants(arp::rhi::ShaderStage::Vertex | arp::rhi::ShaderStage::Fragment,
+                        0,
+                        sizeof(constants),
+                        constants.data())
+                    .ok());
+            assert(pass.draw(3, 1, 0, 0).ok());
         });
 
     const auto compiled = graph.compile();
@@ -334,6 +348,7 @@ void test_depth_only_shadow_render_pass_records_explicit_attachment_contract()
     graph.execute();
 
     assert(renderPassExecuted);
+    assert(graph.lastExecutionSubmitted());
     assert(recordedCasterCommandCount == 1u);
     assert(graph.executionTrace().size() == 1);
     assert(graph.executionTrace()[0] == std::pmr::string("DepthOnlyShadowContract"));
@@ -346,6 +361,119 @@ void test_depth_only_shadow_render_pass_records_explicit_attachment_contract()
     assert(graph.barrierTrace().size() == 1);
     assert(graph.barrierTrace()[0].after == arp::rhi::ResourceState::DepthAttachment);
     assert(graph.barrierTrace()[0].aspect == arp::rhi::TextureAspect::Depth);
+
+#if !defined(__MINGW32__) || defined(_GLIBCXX_ATOMIC_WORD_BUILTINS)
+    namespace rhi = arp::rhi;
+    namespace rg = arp::render_graph;
+    const auto targetDesc = graph.texture(shadowAtlas).desc();
+    rg::FrameGraph sectionGraph(*device);
+    rhi::BufferDesc indexDesc;
+    const std::array<std::uint16_t, 6> indexData{0u, 1u, 2u, 0u, 2u, 3u};
+    indexDesc.sizeBytes = sizeof(indexData);
+    indexDesc.usage = rhi::ResourceUsage::IndexBuffer | rhi::ResourceUsage::CopyDst;
+    indexDesc.memory = rhi::MemoryUsage::CpuToGpu;
+    indexDesc.initialState = rhi::ResourceState::ShaderRead;
+    auto indices = device->createBuffer(indexDesc).takeValue();
+
+    struct DrawInput {
+        const rhi::RenderPipeline& pipeline;
+        const rhi::GpuBuffer& indices;
+        std::uint32_t firstIndex;
+    };
+
+    const auto recordDraw = [](rhi::RenderPassEncoder& pass, void* data) {
+        const auto& draw = *static_cast<const DrawInput*>(data);
+        const std::array<float, 32> constants{};
+        assert(!pass.queryInterface(rhi::RenderPassSections::extension));
+        assert(pass.setPipeline(draw.pipeline).ok());
+        assert(pass.setViewport({0, 0, 2048, 2048, 0, 1}).ok());
+        assert(pass.setScissor({0, 0, 2048, 2048}).ok());
+        assert(
+            pass.pushConstants(rhi::ShaderStage::Vertex | rhi::ShaderStage::Fragment,
+                    0,
+                    sizeof(constants),
+                    constants.data())
+                .ok());
+        assert(pass.bindIndexBuffer(draw.indices, rhi::IndexFormat::Uint16, 0u).ok());
+        const auto encoded = pass.drawIndexed(3u, 1u, draw.firstIndex, 0, 0u);
+        assert(encoded.ok() && encoded.recordedCommandCount() == 6u);
+    };
+    enum class SectionFault { Unsealed, StaleIndex, None };
+    const auto declare = [&](SectionFault fault) {
+        device
+            ->writeIndexBuffer(*indices,
+                indexData.data(),
+                sizeof(indexData),
+                rhi::IndexFormat::Uint16,
+                static_cast<std::uint32_t>(indexData.size()))
+            .requireSuccess();
+        rhi::CommandEncoderDesc desc{"NullSectionedDepthTest"};
+        desc.maxResourceOwners = 3u;
+        desc.maxIndexContentObservations = 1u;
+        desc.maxIndexContentMetadataBytes =
+            rhi::CommandEncoderDesc::indexContentMetadataBytesRequired(1u);
+        sectionGraph.setCommandEncoderDesc(std::move(desc));
+        sectionGraph.addPass("NullSectionedDepthTest")
+            .externalSideEffects()
+            .writeAttachment(sectionGraph.createTexture(targetDesc),
+                rhi::ResourceState::DepthAttachment,
+                rhi::LoadOp::Clear,
+                rhi::StoreOp::Store)
+            .renderPassSections({2u, 2u, 1u, 6u})
+            .executeRenderPass([&, fault](rg::RenderPassContext& ctx) {
+                auto& pass = ctx.renderPass();
+                auto* sections = static_cast<rhi::RenderPassSections*>(
+                    pass.queryInterface(rhi::RenderPassSections::extension));
+                assert(sections);
+                assert(pass.draw(3u, 1u, 0u, 0u).status().diagnosticIdView()
+                    == "RHI-GRAPHICS-SECTION-REQUIRED");
+                DrawInput later{*pipeline, *indices, 3u};
+            // Publish in reverse order, with an independent recorder on the worker.
+#if !defined(__EMSCRIPTEN__)
+                std::thread worker([&] {
+                    sections->recordSection(1u, recordDraw, &later).requireSuccess();
+                });
+                worker.join();
+#else
+                sections->recordSection(1u, recordDraw, &later).requireSuccess();
+#endif
+                assert(sections->executeSections().diagnosticIdView()
+                    == "RHI-GRAPHICS-SECTION-NOT-SEALED");
+                assert(!sections->recordSection(1u, recordDraw, &later));
+                if (fault == SectionFault::Unsealed) {
+                    const auto invalidDraw = [](rhi::RenderPassEncoder& child, void*) {
+                        assert(!child.draw(3u, 1u, 0u, 0u));
+                    };
+                    const auto rejected = sections->recordSection(0u, invalidDraw, nullptr);
+                    assert(!rejected);
+                    sections->executeSections().requireSuccess();
+                }
+                DrawInput earlier{*pipeline, *indices, 0u};
+                sections->recordSection(0u, recordDraw, &earlier).requireSuccess();
+                sections->executeSections().requireSuccess();
+                assert(!sections->executeSections());
+                if (fault == SectionFault::StaleIndex)
+                    device->writeBuffer(*indices, indexData.data(), sizeof(indexData[0]))
+                        .requireSuccess();
+            });
+    };
+    for (const auto fault : {SectionFault::Unsealed, SectionFault::StaleIndex}) {
+        declare(fault);
+        try {
+            sectionGraph.execute();
+            assert(false);
+        } catch (const arp::core::DiagnosticError& error) {
+            const auto id = fault == SectionFault::Unsealed ? "RHI-GRAPHICS-SECTION-NOT-SEALED"
+                                                            : "RHI-INDEX-CONTENT-STALE";
+            assert(std::string_view(error.what()).find(id) != std::string_view::npos);
+            assert(!sectionGraph.lastExecutionSubmitted());
+        }
+        sectionGraph.resetForNextFrame();
+    }
+    declare(SectionFault::None);
+    sectionGraph.execute();
+    assert(sectionGraph.lastExecutionSubmitted());
+#endif
 }
 
 void test_mobile_pass_metadata_culling_aliasing_and_imported_backbuffer_protection()
@@ -1445,6 +1573,117 @@ void test_compilation_cache_exact_recipe_and_current_callbacks()
     assert(rejected);
 }
 
+void test_parallel_dependency_compile_preserves_order(
+    arp::render_graph::FrameGraphCompileCache::DependencyWorkerYield yield = nullptr)
+{
+    namespace rg = arp::render_graph;
+    namespace rhi = arp::rhi;
+    auto device = rhi::createNullDevice();
+    rg::FrameGraph graph(*device);
+    graph.setPassCullingEnabled(false);
+    const auto color = graph.createTexture(textureDesc("ParallelColor",
+        {32, 32, 1},
+        rhi::TextureFormat::Rgba8Unorm,
+        rhi::TextureUsage::RenderAttachment | rhi::TextureUsage::Sampled));
+    const auto buffer =
+        graph.createBuffer(bufferDesc("ParallelData", 128, rhi::ResourceUsage::StorageBuffer));
+    const auto read = [&](const char* label) {
+        graph.addPass(label)
+            .read(color, rhi::ResourceState::ShaderRead)
+            .read(buffer, rhi::ResourceState::ShaderRead)
+            .execute([](rg::RenderContext&) {});
+    };
+    const auto write = [&](const char* label) {
+        graph.addPass(label)
+            .writeAttachment(
+                color, rhi::ResourceState::ColorAttachment, rhi::LoadOp::Clear, rhi::StoreOp::Store)
+            .write(buffer, rhi::ResourceState::ShaderWrite)
+            .executeRenderPass([](rg::RenderPassContext&) {});
+    };
+    read("EarlyReader");
+    write("Producer");
+    read("MiddleReader");
+    write("Overwrite");
+    read("FinalReader");
+
+    const auto serial = graph.compile();
+    rg::FrameGraphCompileCache cache(*device, 1u, true, yield);
+    const auto dependencyKey = [](const auto& edge) {
+        return std::tie(edge.fromPass,
+            edge.toPass,
+            edge.resourceName,
+            edge.resourceKind,
+            edge.dependency,
+            edge.renderTargetDependency);
+    };
+    const auto barrierKey = [](const auto& barrier) {
+        return std::tie(barrier.passName,
+            barrier.resourceName,
+            barrier.kind,
+            barrier.before,
+            barrier.after,
+            barrier.srcStage,
+            barrier.dstStage,
+            barrier.srcAccess,
+            barrier.dstAccess,
+            barrier.oldLayout,
+            barrier.newLayout,
+            barrier.aspect,
+            barrier.handleId,
+            barrier.memoryOnly,
+            barrier.replaySourceStages,
+            barrier.replaySourceAccess);
+    };
+    for (unsigned i = 0; i < 8u; ++i) {
+        cache.clear();
+        const auto parallel = cache.compile(graph);
+        const auto& edges = serial.dependencies();
+        assert(!edges.empty() && edges.size() == parallel->dependencies().size());
+        for (std::size_t edge = 0; edge < edges.size(); ++edge)
+            assert(dependencyKey(edges[edge]) == dependencyKey(parallel->dependencies()[edge]));
+        assert(serial.executionOrder() == parallel->executionOrder());
+        assert(serial.barrierPlan().size() == parallel->barrierPlan().size());
+        for (std::size_t barrier = 0; barrier < serial.barrierPlan().size(); ++barrier)
+            assert(barrierKey(serial.barrierPlan()[barrier])
+                == barrierKey(parallel->barrierPlan()[barrier]));
+        assert(cache.compile(graph) == parallel);
+    }
+#if defined(__EMSCRIPTEN_PTHREADS__)
+    assert(cache.parallelDependencyCompiles() == (yield ? 8u : 0u));
+#elif defined(__EMSCRIPTEN__)
+    assert(cache.parallelDependencyCompiles() == 0u);
+#else
+    assert(cache.parallelDependencyCompiles() == 8u);
+#endif
+    graph.execute(*cache.compile(graph));
+    assert(graph.lastExecutionSubmitted());
+
+    if (yield) {
+        auto swapchain =
+            device
+                ->createSwapchain(
+                    {"ParallelCompileCanvas", {32, 32}, rhi::TextureFormat::Bgra8Unorm, 2u})
+                .takeValue();
+        assert(swapchain);
+        const auto frame = swapchain->acquireNextFrame();
+        auto image = swapchain->acquiredImage(frame);
+        assert(image.success && image.texture);
+        const auto canvas = graph.importSwapchainTexture(std::move(image.texture), image.ref);
+        graph.addPass("Present")
+            .read(color, rhi::ResourceState::ShaderRead)
+            .writeAttachment(canvas,
+                rhi::ResourceState::ColorAttachment,
+                rhi::LoadOp::Clear,
+                rhi::StoreOp::Store)
+            .executeRenderPass([](rg::RenderPassContext&) {});
+        const auto workerCompiles = cache.parallelDependencyCompiles();
+        cache.clear();
+        const auto compiledCanvas = cache.compile(graph);
+        assert(compiledCanvas->executablePassCount() == 6u);
+        assert(cache.parallelDependencyCompiles() == workerCompiles);
+    }
+}
+
 void test_compilation_cache_preserves_command_reservations()
 {
     auto device = arp::rhi::createNullDevice();
@@ -1583,8 +1822,140 @@ void test_compilation_cache_preserves_command_reservations()
     }
 }
 
+void test_sparse_resource_scope_union_and_pass_reset()
+{
+    namespace rg = arp::render_graph;
+    namespace rhi = arp::rhi;
+    for (const auto mode :
+        {rhi::CommandValidationMode::Runtime, rhi::CommandValidationMode::Full}) {
+        auto device = rhi::createNullDevice();
+        rg::FrameGraph graph(*device);
+        rhi::CommandEncoderDesc encoder{"SparseScopeUnion"};
+        encoder.validationMode = mode;
+        graph.setCommandEncoderDesc(encoder);
+        const auto td = textureDesc("ScopeTexture",
+            {8, 8, 1},
+            rhi::TextureFormat::Rgba8Unorm,
+            rhi::TextureUsage::Sampled | rhi::TextureUsage::CopyDst | rhi::TextureUsage::CopySrc,
+            rhi::ResourceState::ShaderRead);
+        const auto bd = bufferDesc("ScopeBuffer",
+            64,
+            rhi::ResourceUsage::VertexBuffer | rhi::ResourceUsage::IndexBuffer
+                | rhi::ResourceUsage::CopyDst,
+            rhi::ResourceState::ShaderRead);
+        // Deliberately leave holes in both handle spaces. Dense-index metadata
+        // must resolve by full handle, not accidentally use a surviving slot.
+        graph.createTexture(td);
+        auto texture = arp::core::shareUnique(device->createTexture(td).takeValue());
+        const auto t = graph.importTextureRef(texture);
+        graph.createBuffer(bd);
+        auto buffer = arp::core::shareUnique(device->createBuffer(bd).takeValue());
+        const auto b = graph.importBufferRef(buffer);
+        graph.reset();
+        auto read = graph.addPass("ScopeReaders");
+        read.access(t,
+            {rhi::ResourceState::ShaderRead,
+                rhi::PipelineStage::VertexShader,
+                rhi::ResourceAccess::ShaderRead},
+            {0, 1, 0, 1, rhi::TextureAspect::Color});
+        read.access(t,
+            {rhi::ResourceState::ShaderRead,
+                rhi::PipelineStage::FragmentShader,
+                rhi::ResourceAccess::ShaderRead},
+            {0, 1, 0, 1, rhi::TextureAspect::Color});
+        read.access(b,
+            {rhi::ResourceState::ShaderRead,
+                rhi::PipelineStage::VertexInput,
+                rhi::ResourceAccess::VertexAttributeRead},
+            0,
+            64);
+        read.access(b,
+            {rhi::ResourceState::ShaderRead,
+                rhi::PipelineStage::VertexInput,
+                rhi::ResourceAccess::IndexRead},
+            0,
+            64);
+        read.execute([](rg::RenderContext&) {});
+        graph.addPass("ScopeWriter")
+            .kind(rg::PassKind::Copy)
+            .write(t, rhi::ResourceState::CopyDst)
+            .write(b, rhi::ResourceState::CopyDst)
+            .execute([](rg::RenderContext&) {});
+        graph.addPass("ScopeNextReader")
+            .access(t,
+                {rhi::ResourceState::ShaderRead,
+                    rhi::PipelineStage::FragmentShader,
+                    rhi::ResourceAccess::ShaderRead},
+                {0, 1, 0, 1, rhi::TextureAspect::Color})
+            .access(b,
+                {rhi::ResourceState::ShaderRead,
+                    rhi::PipelineStage::VertexInput,
+                    rhi::ResourceAccess::IndexRead},
+                0,
+                64)
+            .execute([](rg::RenderContext&) {});
+        const auto compiled = graph.compile();
+        const auto& batches = compiled.passBarrierBatches();
+        assert(batches.size() == 3);
+        for (const auto& batch : batches) {
+            assert(batch.prePassBarriers.size() == 2);
+            assert(batch.prePassBarriers[0].kind == rg::ResourceKind::Texture);
+            assert(batch.prePassBarriers[0].handleId == t.id);
+            assert(batch.prePassBarriers[1].kind == rg::ResourceKind::Buffer);
+            assert(batch.prePassBarriers[1].handleId == b.id);
+        }
+        const auto textureReaders =
+            rhi::PipelineStage::VertexShader | rhi::PipelineStage::FragmentShader;
+        const auto bufferReaders =
+            rhi::ResourceAccess::VertexAttributeRead | rhi::ResourceAccess::IndexRead;
+        assert(batches[0].prePassBarriers[0].dstStage == textureReaders);
+        assert(batches[0].prePassBarriers[1].dstAccess == bufferReaders);
+        // Initial ShaderRead may conservatively cover additional stages.
+        assert((batches[1].prePassBarriers[0].srcStage & textureReaders) == textureReaders);
+        // A later pass starts its own scope; the first pass's vertex read
+        // must not leak into the post-write reader's destination.
+        assert(batches[2].prePassBarriers[0].dstStage == rhi::PipelineStage::FragmentShader);
+        assert(batches[2].prePassBarriers[1].dstAccess == rhi::ResourceAccess::IndexRead);
+        graph.execute(compiled);
+        graph.reset();
+        graph.addPass("ScopeConflict")
+            .read(t, rhi::ResourceState::ShaderRead)
+            .read(t, rhi::ResourceState::CopySrc)
+            .execute([](rg::RenderContext&) {});
+        bool rejected = false;
+        try {
+            (void)graph.compile();
+        } catch (const std::runtime_error& error) {
+            rejected = std::string(error.what()).find("RG-ACCESS-SAME-PASS-STATE-CONFLICT")
+                != std::string::npos;
+        }
+        assert(rejected);
+        for (const auto invalid : {rg::TextureHandle{0}, rg::TextureHandle{t.id + 100}}) {
+            graph.reset();
+            graph.addPass("MissingTexture")
+                .write(invalid, rhi::ResourceState::CopyDst)
+                .execute([](rg::RenderContext&) {});
+            rejected = false;
+            try {
+                (void)graph.compile();
+            } catch (const std::runtime_error& error) {
+                rejected = std::string(error.what())
+                    == "invalid frame graph texture handle " + std::to_string(invalid.id);
+            }
+            assert(rejected);
+        }
+    }
+}
+
 int main()
 {
+    test_parallel_dependency_compile_preserves_order();
+#if !defined(__EMSCRIPTEN__)
+    test_parallel_dependency_compile_preserves_order([]() noexcept {
+        std::this_thread::yield();
+    });
+#endif
+    test_sparse_resource_scope_union_and_pass_reset();
     test_compilation_cache_preserves_command_reservations();
     test_compiler_metadata_storage_and_value_lifetime();
     test_compilation_cache_exact_recipe_and_current_callbacks();

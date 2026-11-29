@@ -73,6 +73,18 @@ int main()
     arp::resource::registerPrefabAssetReflection();
 
     {
+        auto package = makePackage();
+        for (const char* name : {"9", "true", "model: digit #9"}) {
+            package.name = text(name);
+            const auto path = packagePath("scalar-name");
+            const auto written = arp::resource::InternalAssetPackageWriter().write(package, path);
+            assert(written.success);
+            const auto read = arp::resource::InternalAssetPackageReader().read(path);
+            assert(read.success && read.package.name == text(name));
+        }
+    }
+
+    {
         const auto package = makePackage();
         const auto written =
             arp::resource::InternalAssetPackageWriter().write(package, packagePath("valid"));

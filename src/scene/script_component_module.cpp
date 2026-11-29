@@ -18,14 +18,19 @@ bool ScriptComponentModule::load(const core::pmr::String& source,
     const core::pmr::Vector<core::pmr::String>& dependencies,
     AotExecutionBudgetV5 budget,
     std::uint32_t maximum,
-    const AotPackageDescriptorV5* nativePackage)
+    const AotPackageDescriptorV5* nativePackage,
+    const ScriptAotPackageRegistry* hybridArtifacts,
+    const HybridSessionOptions* hybridOptions)
 {
     if (!types_.empty() || resourceId.empty() || !schemaVersion || !maximum)
         return fail("ARP-SCRIPT-COMPONENT-MODULE-CONTRACT");
     auto registry = core::makeShared<ModuleRegistry>();
     for (const auto& dependency : dependencies) {
         auto exports = modules.loadModule(dependency);
-        if (!exports || !registry->installPluginModule(dependency, std::move(exports)))
+        if (!exports
+            || !(exports->scriptFunctionContracts.empty()
+                    ? registry->installPluginModule(dependency, exports)
+                    : registry->installSourceModule(dependency, exports)))
             return fail("ARP-SCRIPT-COMPONENT-DEPENDENCY");
     }
     session_->retainModules(registry);
@@ -35,7 +40,19 @@ bool ScriptComponentModule::load(const core::pmr::String& source,
         diagnostic_ = parsed.error.message;
         return false;
     }
-    if (nativePackage) {
+    if (hybridOptions || hybridArtifacts) {
+        if (!hybridOptions || !hybridArtifacts || !nativePackage)
+            return fail("ARP-SCRIPT-COMPONENT-HYBRID-CONFIGURATION");
+        if (!session_->bindHybrid(*hybridArtifacts,
+                nativePackage->packageIdentity,
+                moduleId,
+                *registry,
+                composed,
+                *hybridOptions)) {
+            diagnostic_ = session_->diagnostic();
+            return false;
+        }
+    } else if (nativePackage) {
         if (!session_->bindNative(*nativePackage, moduleId.c_str(), *registry, composed)) {
             diagnostic_ = session_->diagnostic();
             return false;

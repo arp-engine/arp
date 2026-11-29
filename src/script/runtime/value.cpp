@@ -198,6 +198,36 @@ IntegerValueCacheBorrow IntegerValueCacheBorrow::current() noexcept
     return IntegerValueCacheBorrow(intValueCache().entries.data());
 }
 
+Value makeInt64(std::int64_t value)
+{
+    return Value{value};
+}
+
+Value makeFloat(double value)
+{
+    return Value{value};
+}
+
+Value makeScriptClosure(ScriptClosure value)
+{
+    return Value{std::move(value)};
+}
+
+Value makeScriptMethod(ScriptMethod value)
+{
+    return Value{std::move(value)};
+}
+
+Value makeScriptPointer(ScriptPointer value)
+{
+    return Value{std::move(value)};
+}
+
+std::shared_ptr<ScriptCell> makeScriptCell(Value value)
+{
+    return core::makeShared<ScriptCell>(std::move(value));
+}
+
 Value makeBool(bool v)
 {
     static const std::array<Value, 2> values = [] {

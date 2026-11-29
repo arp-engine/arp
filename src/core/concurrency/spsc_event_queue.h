@@ -1,6 +1,6 @@
 #pragma once
 
-#include "core/memory/cpu_allocator.h"
+#include "core/memory/shared_storage.h"
 
 #include <atomic>
 #include <limits>
@@ -13,7 +13,8 @@ namespace arp::core {
 // waiting/back-pressure policy belong to the domain, not this container.
 template <typename T> class SpscEventQueue final {
 public:
-    explicit SpscEventQueue(std::size_t capacity) : slots_(&defaultCpuMemoryResource())
+    explicit SpscEventQueue(std::size_t capacity, storage::Storage owner = {})
+        : slots_(storage::StorageAllocator<T>{storage::cpuStorage(std::move(owner))})
     {
         if (!capacity || capacity == std::numeric_limits<std::size_t>::max())
             throw std::invalid_argument("CORE-SPSC-EVENT-CAPACITY");
@@ -65,7 +66,7 @@ private:
         return value + 1 == slots_.size() ? 0 : value + 1;
     }
 
-    pmr::Vector<T> slots_;
+    storage::Vector<T> slots_;
     std::atomic<std::size_t> head_{0};
     std::atomic<std::size_t> tail_{0};
 };

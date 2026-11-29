@@ -158,7 +158,8 @@ private:
             {
                 // clang-format off
                     const device = Module.preinitializedWebGPUDevice;
-                    const source = new TextDecoder("utf-8", {fatal : true}).decode(HEAPU8.subarray($0, $0 + $1));
+                    const bytes = HEAPU8.buffer instanceof ArrayBuffer ? HEAPU8.subarray($0, $0 + $1) : HEAPU8.slice($0, $0 + $1);
+                    const source = new TextDecoder("utf-8", {fatal : true}).decode(bytes);
                     const stage = UTF8ToString($2);
                     Module.arpArrayShaderProbeDone = 0;
                     device.pushErrorScope("validation");

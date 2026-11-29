@@ -19,6 +19,7 @@ function(arp_add_webgl_component_libraries)
         "${arp_component_root}/src/core/text/text_decoder.cpp"
         "${arp_component_root}/src/core/time/deadline_waiter.cpp"
         "${arp_component_root}/src/core/memory/cpu_allocator.cpp"
+        "${arp_component_root}/src/core/memory/shared_fixed_storage.cpp"
         "${arp_component_root}/src/core/runtime/completion_queue.cpp"
         "${arp_component_root}/src/core/runtime/work_service.cpp"
         "${arp_component_root}/src/core/hash/sha256.cpp"

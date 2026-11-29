@@ -1,4 +1,7 @@
 #include "script/interpreter/bytecode.h"
+#if defined(ARP_SCRIPT_TRACY)
+#include "script/interpreter/vm_tracy.h"
+#endif
 
 #include "core/hash/sha256.h"
 #include "reflection/instance.h"
@@ -2321,6 +2324,15 @@ ScriptResult ValidatedInterpreterProgram::create(
         const auto stackProofs = InterpreterBytecodeLowerer::analyzeProgramStacks(*snapshot);
         for (std::size_t index = 0; index < snapshot->functions.size(); ++index) {
             auto& function = snapshot->functions[index];
+#if defined(ARP_SCRIPT_TRACY)
+            const auto position = std::find_if(
+                function.code.begin(), function.code.end(), [](const auto& instruction) {
+                    return instruction.pos.valid();
+                });
+            function.profileSourceIndex_ =
+                static_cast<std::size_t>(position - function.code.begin());
+            function.profileLocation_ = prepareVmProfileLocation(function);
+#endif
             function.handlerFilters_ = InterpreterHandlerFilterPlan::prepare(function);
             const auto& proof = stackProofs[index];
             // This is a qualification proof, not a second language validator:

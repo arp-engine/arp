@@ -23,12 +23,15 @@ struct ProjectManifestBudget {
 // Explicit opt-in for cold ScriptComponent preparation. Absence is a legacy
 // source declaration, not permission to synthesize execution/instance budgets.
 struct ProjectScriptAuthoring {
+    enum class Mode { Interpreter, Hybrid };
     static constexpr std::uint32_t contractVersion = 1;
     std::uint64_t maxSourceBytes = 0;
     std::uint64_t preparationBytes = 0;
     std::uint32_t maxInstances = 0;
     script::AotExecutionBudgetV5 execution;
     core::pmr::Vector<core::pmr::String> imports;
+    Mode executionMode = Mode::Interpreter;
+    std::uint32_t maxRetainedVersions = 0;
 };
 
 struct ProjectScriptModule {
