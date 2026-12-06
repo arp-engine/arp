@@ -22,6 +22,8 @@ class RegistrationTransaction;
 
 class ARP_API class_info final {
 public:
+    using DeclaredFields = core::pmr::Map<core::pmr::String, object, NameLess>;
+
     explicit class_info(NameView name);
     class_info(NameView name, value_t type, std::size_t size, std::size_t alignment);
     class_info(NameView name,
@@ -60,10 +62,7 @@ public:
     object get_field(NameView name) const;
     core::pmr::Map<core::pmr::String, object> get_all_fields() const;
 
-    const core::pmr::Map<core::pmr::String, object>& declaredFields() const noexcept
-    {
-        return dict_;
-    }
+    const DeclaredFields& declaredFields() const noexcept { return dict_; }
 
     core::pmr::Map<core::pmr::String, object> get_all_properties() const;
     object get_attr(const object& inst, NameView name) const;
@@ -131,7 +130,7 @@ private:
     core::pmr::Vector<class_info*> bases_{&core::defaultCpuMemoryResource()};
     core::pmr::Vector<cast_func> castFuncs_{&core::defaultCpuMemoryResource()};
     get_derived_info_func getDerivedInfo_ = nullptr;
-    core::pmr::Map<core::pmr::String, object> dict_{&core::defaultCpuMemoryResource()};
+    DeclaredFields dict_{&core::defaultCpuMemoryResource()};
 };
 
 } // namespace arp::reflection

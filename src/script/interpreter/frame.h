@@ -96,6 +96,7 @@ public:
     core::pmr::Vector<int> integerScratch{storage_.resource()};
     core::pmr::Vector<double> floatScratch{storage_.resource()};
     PrivateDictionaryWriteScratch dictionaryScratch{storage_.resource()};
+    core::pmr::Vector<Value> hostArgumentScratch{storage_.resource()};
     arp::core::pmr::Vector<HandlerInfo> handlers{storage_.resource()};
     // MakeInstance may need a script constructor's internal return to be
     // replaced by its preallocated receiver. This travels with a suspended

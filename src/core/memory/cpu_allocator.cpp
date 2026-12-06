@@ -8,11 +8,11 @@
 #include <cstring>
 #include <exception>
 #include <limits>
-#include <map>
 #include <mutex>
 #include <new>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 #if !defined(ARP_HAS_MIMALLOC) || !ARP_HAS_MIMALLOC
 #error "arp_core requires mimalloc for DefaultCpuAllocator raw allocation"
@@ -339,13 +339,85 @@ struct AllocationLedgerRecord final {
 };
 
 struct AllocationLedger final {
-    using Entry = std::pair<const std::uintptr_t, AllocationLedgerRecord>;
-    std::mutex mutex;
-    std::map<std::uintptr_t,
-        AllocationLedgerRecord,
-        std::less<std::uintptr_t>,
-        AllocationLedgerAllocator<Entry>>
-        allocations;
+    struct Bucket {
+        struct Entry {
+            std::uintptr_t address;
+            AllocationLedgerRecord record;
+        };
+
+        std::mutex mutex;
+        std::vector<Entry, AllocationLedgerAllocator<Entry>> allocations;
+
+        auto lowerBound(std::uintptr_t address) noexcept
+        {
+            return std::lower_bound(allocations.begin(),
+                allocations.end(),
+                address,
+                [](const Entry& entry, std::uintptr_t key) {
+                    return entry.address < key;
+                });
+        }
+
+        CpuAllocationChargeInfo inspect(std::uintptr_t address, bool exact) const noexcept
+        {
+            auto found = std::upper_bound(allocations.begin(),
+                allocations.end(),
+                address,
+                [](std::uintptr_t key, const Entry& entry) {
+                    return key < entry.address;
+                });
+            if (found == allocations.begin())
+                return {};
+            --found;
+            const auto base = found->address;
+            const auto& record = found->record;
+            if ((exact && address != base) || address - base >= record.sizeBytes)
+                return {};
+            return {true, reinterpret_cast<const void*>(base), record.sizeBytes, record.quota};
+        }
+    };
+
+    // Keep the buckets for short-lived objects small. A record that crosses a
+    // small region boundary still has a single owner in a coarser bucket.
+    static constexpr std::size_t smallRegionBytes = 1024u;
+    static constexpr std::size_t regionBytes = 16u * 1024u;
+    std::array<Bucket, 32768> smallRegions{};
+    std::array<Bucket, 8192> regions{};
+    Bucket spanning;
+
+    Bucket& smallRegion(std::uintptr_t address) noexcept
+    {
+        const auto regionIndex = address / smallRegionBytes;
+        const auto index = regionIndex ^ (regionIndex / smallRegions.size());
+        return smallRegions[index % smallRegions.size()];
+    }
+
+    Bucket& region(std::uintptr_t address) noexcept
+    {
+        return regions[(address / regionBytes) % regions.size()];
+    }
+
+    Bucket& bucket(std::uintptr_t address, std::size_t sizeBytes) noexcept
+    {
+        if (sizeBytes <= smallRegionBytes - address % smallRegionBytes)
+            return smallRegion(address);
+        return sizeBytes <= regionBytes - address % regionBytes ? region(address) : spanning;
+    }
+
+    CpuAllocationChargeInfo inspect(std::uintptr_t address, bool exact) noexcept
+    {
+        auto& small = smallRegion(address);
+        std::lock_guard<std::mutex> smallLock(small.mutex);
+        if (auto result = small.inspect(address, exact); result.found)
+            return result;
+        auto& local = region(address);
+        std::lock_guard<std::mutex> lock(local.mutex);
+        if (auto result = local.inspect(address, exact); result.found)
+            return result;
+        // Writers acquire only the bucket that owns the record.
+        std::lock_guard<std::mutex> spanningLock(spanning.mutex);
+        return spanning.inspect(address, exact);
+    }
 };
 
 AllocationLedger* allocationLedger() noexcept
@@ -366,34 +438,44 @@ bool registerAllocationLedger(
         auto* ledger = allocationLedger();
         if (ledger == nullptr)
             return false;
-        std::lock_guard<std::mutex> lock(ledger->mutex);
-        return ledger->allocations
-            .emplace(reinterpret_cast<std::uintptr_t>(allocation),
-                AllocationLedgerRecord{sizeBytes, quota})
-            .second;
+        const auto address = reinterpret_cast<std::uintptr_t>(allocation);
+        auto& bucket = ledger->bucket(address, sizeBytes);
+        std::lock_guard<std::mutex> lock(bucket.mutex);
+        const auto position = bucket.lowerBound(address);
+        if (position != bucket.allocations.end() && position->address == address)
+            return false;
+        bucket.allocations.insert(position, {address, {sizeBytes, quota}});
+        return true;
     } catch (...) {
         return false;
     }
 }
 
-void unregisterAllocationLedger(void* allocation) noexcept
+void unregisterAllocationLedger(void* allocation, std::size_t sizeBytes) noexcept
 {
     auto* ledger = allocationLedger();
     if (ledger == nullptr)
         return;
-    std::lock_guard<std::mutex> lock(ledger->mutex);
-    ledger->allocations.erase(reinterpret_cast<std::uintptr_t>(allocation));
+    const auto address = reinterpret_cast<std::uintptr_t>(allocation);
+    auto& bucket = ledger->bucket(address, sizeBytes);
+    std::lock_guard<std::mutex> lock(bucket.mutex);
+    const auto found = bucket.lowerBound(address);
+    if (found != bucket.allocations.end() && found->address == address)
+        bucket.allocations.erase(found);
 }
 
-void updateAllocationLedgerQuota(void* allocation, const CpuMemoryQuota* quota) noexcept
+void updateAllocationLedgerQuota(
+    void* allocation, std::size_t sizeBytes, const CpuMemoryQuota* quota) noexcept
 {
     auto* ledger = allocationLedger();
     if (ledger == nullptr)
         return;
-    std::lock_guard<std::mutex> lock(ledger->mutex);
-    const auto found = ledger->allocations.find(reinterpret_cast<std::uintptr_t>(allocation));
-    if (found != ledger->allocations.end())
-        found->second.quota = quota;
+    const auto address = reinterpret_cast<std::uintptr_t>(allocation);
+    auto& bucket = ledger->bucket(address, sizeBytes);
+    std::lock_guard<std::mutex> lock(bucket.mutex);
+    const auto found = bucket.lowerBound(address);
+    if (found != bucket.allocations.end() && found->address == address)
+        found->record.quota = quota;
 }
 
 } // namespace
@@ -484,30 +566,19 @@ bool CpuMemoryQuotaLease::transferReservation(
 
 CpuAllocationChargeInfo inspectCpuAllocationCharge(const void* exactAllocation) noexcept
 {
-    const auto result = inspectCpuAllocationContaining(exactAllocation);
-    if (!result.found || result.allocationIdentity != exactAllocation)
-        return {};
-    return result;
+    auto* ledger = exactAllocation ? allocationLedger() : nullptr;
+    return ledger ? ledger->inspect(reinterpret_cast<std::uintptr_t>(exactAllocation), true)
+                  : CpuAllocationChargeInfo{};
 }
 
 CpuAllocationChargeInfo inspectCpuAllocationContaining(const void* address) noexcept
 {
     if (address == nullptr)
         return {};
-    const auto target = reinterpret_cast<std::uintptr_t>(address);
     auto* ledger = allocationLedger();
     if (ledger == nullptr)
         return {};
-    std::lock_guard<std::mutex> lock(ledger->mutex);
-    auto found = ledger->allocations.upper_bound(target);
-    if (found == ledger->allocations.begin())
-        return {};
-    --found;
-    const auto base = found->first;
-    if (target < base || target - base >= found->second.sizeBytes)
-        return {};
-    return CpuAllocationChargeInfo{
-        true, reinterpret_cast<const void*>(base), found->second.sizeBytes, found->second.quota};
+    return ledger->inspect(reinterpret_cast<std::uintptr_t>(address), false);
 }
 
 bool cpuAllocationOverlapsQuotaOwner(
@@ -546,8 +617,8 @@ bool transferCpuAllocationCharge(void* chargedAllocation, void* deferredAllocati
     target->quota = std::move(quota);
     if (source->sizeBytes > target->sizeBytes)
         target->quota->release(source->sizeBytes - target->sizeBytes);
-    updateAllocationLedgerQuota(chargedAllocation, nullptr);
-    updateAllocationLedgerQuota(deferredAllocation, target->quota.get());
+    updateAllocationLedgerQuota(chargedAllocation, source->sizeBytes, nullptr);
+    updateAllocationLedgerQuota(deferredAllocation, target->sizeBytes, target->quota.get());
     return true;
 }
 
@@ -772,7 +843,7 @@ void DefaultCpuAllocator::deallocate(void* ptr, const CpuAllocationDesc& desc) n
     const auto intent = trailer->intent;
     auto quota = std::move(header->quota);
     void* raw = header->raw;
-    unregisterAllocationLedger(ptr);
+    unregisterAllocationLedger(ptr, sizeBytes);
     trailer->magic = 0u;
 
     {

@@ -218,7 +218,7 @@ void class_info::invalidateBuiltinComparisons(NameView name)
 
 object class_info::get_field(NameView name) const
 {
-    auto found = dict_.find(detail::makeString(name));
+    auto found = dict_.find(name);
     if (found != dict_.end() && !found->second.is_undefined()) {
         return found->second;
     }

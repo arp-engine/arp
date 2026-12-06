@@ -11,14 +11,17 @@
 #include "reflection/reflection.h"
 #include "script/interpreter/bytecode.h"
 #include "script/interpreter/eval.h"
+#include "script/plugin/plugin_registrar.h"
 #include "script/runtime/module_registry.h"
 #include "script/runtime/value.h"
 #include "tests/script_interpreter_test_fixture.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <iterator>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 
@@ -973,6 +976,97 @@ void testReflectionMagicDispatch()
     auto compareResult = runFunction(program, 2, args);
     require(compareResult.ok(), "reflection __lt__ dispatch ok");
     requireBool(compareResult.value, true, "reflection __lt__ dispatch uses host magic");
+}
+
+void testImmediateReflectedMethodCall()
+{
+    using arp::reflection::registration::class_;
+
+    struct Receiver {
+        int value = 0;
+
+        int combine(int first, int second) const
+        {
+            if (first < 0)
+                throw std::runtime_error("native exception");
+            return value + first * 10 + second;
+        }
+    };
+
+    auto reflected = class_<Receiver>("ImmediateReflectedReceiver");
+    reflected.property("value", &Receiver::value).method("combine", &Receiver::combine);
+    ScriptPluginRegistrar registrar("immediate_reflection");
+    require(
+        registrar.bindType("ImmediateReflectedReceiver", reflected.info()), "bind receiver type");
+    ModuleRegistry registry;
+    require(registry.installPluginModule("immediate_reflection", registrar.build()),
+        "install receiver type");
+    const auto compiled =
+        test::buildInterpreter("from immediate_reflection import ImmediateReflectedReceiver\n"
+                               "def run(receiver: ImmediateReflectedReceiver, first: int) -> int:\n"
+                               "    receiver.value = 9\n"
+                               "    return receiver.combine(first, 3)\n",
+            "immediate-reflection.arp",
+            "immediate-reflection",
+            &registry);
+    require(compiled.ok(), "immediate reflected call compiles");
+    ValidatedInterpreterProgram validated;
+    require(ValidatedInterpreterProgram::create(compiled.program, validated).ok(),
+        "immediate reflected call validates");
+    const auto& program = validated.program();
+    const int index = program.funcIndex.at("run");
+    const auto& code = program.functions[index].code;
+    require(std::adjacent_find(code.begin(),
+                code.end(),
+                [](const auto& load, const auto& call) {
+                    return load.op == Opcode::LoadField && load.s == "combine"
+                        && call.op == Opcode::CallValue;
+                })
+            != code.end(),
+        "fixture exercises the adjacent instructions");
+    Vm reference, optimized;
+    reference.setModuleRegistry(&registry);
+    optimized.setModuleRegistry(&registry);
+    require(optimized.bindProgram(validated).ok(), "bind the validated reflected call");
+    for (int first : {2, -1}) {
+        for (int budget = 0; budget <= static_cast<int>(code.size()); ++budget) {
+            Receiver left, right;
+            const auto leftRef = Value::native_reference(&left);
+            const auto rightRef = Value::native_reference(&right);
+            reference.setInstructionBudget(budget);
+            optimized.setInstructionBudget(budget);
+            VmError referenceError, optimizedError;
+            const auto expected =
+                reference.runFunction(program, index, {leftRef, Value{first}}, &referenceError);
+            const auto actual =
+                optimized.runFunction(program, index, {rightRef, Value{first}}, &optimizedError);
+            require(referenceError.code == optimizedError.code
+                    && referenceError.message == optimizedError.message
+                    && referenceError.traceback == optimizedError.traceback
+                    && left.value == right.value,
+                "immediate reflected call preserves limits, side effects and traceback");
+            if (referenceError.code == ScriptDiagnosticCode::None) {
+                requireInt(expected, 32, "reference call receives ordered arguments");
+                requireInt(actual, 32, "optimized call receives ordered arguments");
+            }
+        }
+    }
+    reflected.method("combine", [](const Receiver& receiver, int first, int second) {
+        return receiver.value + first + second;
+    });
+    Receiver receiver;
+    const auto live = Value::native_reference(&receiver);
+    VmError error;
+    optimized.setInstructionBudget(-1);
+    auto result = optimized.runFunction(program, index, {live, Value{2}}, &error);
+    require(error.code == ScriptDiagnosticCode::None, "reflection replacement dispatch succeeds");
+    requireInt(result, 14, "immediate call sees replacement and forwards static receiver");
+    receiver.value = 0;
+    live.invalidate_native_reference();
+    error = {};
+    result = optimized.runFunction(program, index, {live, Value{2}}, &error);
+    require(result.is_undefined() && receiver.value == 0,
+        "expired native receiver cannot invoke the member or property setter");
 }
 
 void testBitwiseAndShift()
@@ -2498,6 +2592,8 @@ int main()
         std::printf("PASSED: testStringConcat\n");
         testReflectionMagicDispatch();
         std::printf("PASSED: testReflectionMagicDispatch\n");
+        testImmediateReflectedMethodCall();
+        std::printf("PASSED: testImmediateReflectedMethodCall\n");
         testMakeInstanceUsesReflectedConstructor();
         std::printf("PASSED: testMakeInstanceUsesReflectedConstructor\n");
         testScriptInstanceMethodsReleaseWithoutReferenceCycle();

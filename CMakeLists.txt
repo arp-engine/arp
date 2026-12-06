@@ -5892,6 +5892,66 @@ if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
     target_compile_definitions(arp_script_vm_tests PRIVATE ARP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 endif()
 
+option(ARP_BUILD_QUICKJS_PROTOTYPE "Build the QuickJS TypeScript scene prototype" OFF)
+if(ARP_BUILD_QUICKJS_PROTOTYPE AND MINGW AND NOT CMAKE_CROSSCOMPILING)
+    include(FetchContent)
+    FetchContent_Declare(arp_quickjs
+        URL "https://codeload.github.com/quickjs-ng/quickjs/tar.gz/refs/tags/v0.13.0"
+        URL_HASH SHA256=13ed1d22cd4b2b693a94a234e752d1ea6a0064434a740031ff90439679257c6c
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+        SOURCE_SUBDIR arp-unused)
+    FetchContent_Declare(arp_typescript
+        URL "https://registry.npmjs.org/typescript/-/typescript-5.9.3.tgz"
+        URL_HASH SHA256=10e108c9cf7d5f2879053dff18515fb405abf2ccef63eaaf017d9c571687a1d3
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+    FetchContent_MakeAvailable(arp_quickjs arp_typescript)
+    add_subdirectory("${arp_quickjs_SOURCE_DIR}" "${arp_quickjs_BINARY_DIR}" EXCLUDE_FROM_ALL)
+    find_program(ARP_QUICKJS_NODE NAMES node REQUIRED)
+
+    add_library(arp_quickjs_binding STATIC src/script/bindings/quickjs_binding.cpp)
+    target_compile_features(arp_quickjs_binding PRIVATE cxx_std_20)
+    target_link_libraries(arp_quickjs_binding PUBLIC arp_reflection PRIVATE qjs)
+
+    add_executable(arp_quickjs_scene_demo
+        tests/smoke/quickjs_scene_demo.cpp
+        "${CMAKE_CURRENT_BINARY_DIR}/generated/reflection/arp_core/arp_core.reflection.gen.cpp"
+        "${CMAKE_CURRENT_BINARY_DIR}/generated/reflection/arp_scene/arp_scene.reflection.gen.cpp")
+    add_dependencies(arp_quickjs_scene_demo
+        arp_script_plugin_core_arp_core_reflection_generated
+        arp_script_plugin_scene_arp_scene_reflection_generated)
+    target_link_libraries(arp_quickjs_scene_demo PRIVATE
+        arp_quickjs_binding arp_scene arp_script_runtime)
+    target_compile_options(arp_quickjs_scene_demo PRIVATE "-Wa,-mbig-obj")
+
+    set(_quickjs_output "${CMAKE_CURRENT_BINARY_DIR}/quickjs-typescript")
+    set(_quickjs_demo "${CMAKE_CURRENT_SOURCE_DIR}/examples/script/quickjs_scene.mts")
+    set(_quickjs_contract "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/quickjs_scene_contract.mts")
+    add_custom_command(
+        OUTPUT "${_quickjs_output}/arp.d.ts" "${_quickjs_output}/quickjs_scene.mjs"
+            "${_quickjs_output}/quickjs_scene_contract.mjs"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${_quickjs_output}"
+        COMMAND arp_quickjs_scene_demo --emit-types "${_quickjs_output}/arp.d.ts"
+        COMMAND "${ARP_QUICKJS_NODE}" "${arp_typescript_SOURCE_DIR}/lib/tsc.js"
+            --strict --noEmitOnError --target ES2020 --lib ES2020 --module ES2020
+            --outDir "${_quickjs_output}" "${_quickjs_output}/arp.d.ts"
+            "${_quickjs_demo}"
+        COMMAND "${ARP_QUICKJS_NODE}" "${arp_typescript_SOURCE_DIR}/lib/tsc.js"
+            --strict --noEmitOnError --target ES2020 --lib ES2020 --module ES2020
+            --outDir "${_quickjs_output}" "${_quickjs_output}/arp.d.ts"
+            "${_quickjs_contract}"
+        DEPENDS arp_quickjs_scene_demo "${_quickjs_demo}" "${_quickjs_contract}"
+        VERBATIM)
+    add_custom_target(arp_quickjs_prototype ALL DEPENDS "${_quickjs_output}/quickjs_scene.mjs"
+        "${_quickjs_output}/quickjs_scene_contract.mjs")
+    add_test(NAME arp_quickjs_binding_contract
+        COMMAND arp_quickjs_scene_demo --contract "${_quickjs_output}/quickjs_scene_contract.mjs")
+    add_test(NAME arp_quickjs_scene_smoke
+        COMMAND arp_quickjs_scene_demo "${_quickjs_output}/quickjs_scene.mjs")
+    set_tests_properties(arp_quickjs_binding_contract arp_quickjs_scene_smoke PROPERTIES TIMEOUT 10)
+elseif(ARP_BUILD_QUICKJS_PROTOTYPE)
+    message(FATAL_ERROR "The QuickJS TypeScript prototype requires host MinGW")
+endif()
+
 add_executable(arp_script_domain_plugin_tests
     tests/unit/script_domain_plugin_tests.cpp
     modules/core/core_module.cpp

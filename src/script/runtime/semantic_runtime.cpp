@@ -1863,13 +1863,14 @@ SemanticOperationResult ScriptSemanticRuntime::storeField(
                 diagnostic.diagnostic.message += fieldName;
                 return diagnostic;
             }
-            if (member.cast<arp::reflection::property&>().is_readonly()) {
+            const auto& property = member.cast<const arp::reflection::property&>();
+            if (property.is_readonly()) {
                 auto diagnostic =
                     failure(ScriptDiagnosticCode::ImmutableAssign, "field is readonly: ");
                 diagnostic.diagnostic.message += fieldName;
                 return diagnostic;
             }
-            base.class_()->set_attr(base, fieldName, value);
+            property.set_value(base, value);
         } else {
             return failure(ScriptDiagnosticCode::NoMember, "field store failed");
         }

@@ -430,6 +430,44 @@ void allocationLedgerPreservesMixedQuotaOwnership()
     assert(innerQuota->liveBytes() == 0u);
 }
 
+void allocationLedgerFindsAddressesAcrossRegions()
+{
+    constexpr std::size_t regionBytes = 64u * 1024u;
+    constexpr std::size_t bytes = 2 * regionBytes + 1;
+    auto quota = arp::core::makeShared<arp::core::CpuMemoryQuota>(bytes);
+    arp::core::CpuMemoryQuotaScope quotaScope{quota};
+    auto& resource = arp::core::defaultCpuMemoryResource();
+    auto* base = static_cast<std::byte*>(resource.allocate(bytes));
+    const auto exact = arp::core::inspectCpuAllocationCharge(base);
+    assert(exact.found && exact.allocationIdentity == base && exact.sizeBytes == bytes
+        && exact.quota == quota.get());
+    const auto interior = arp::core::inspectCpuAllocationContaining(base + 2 * regionBytes);
+    assert(interior.found && interior.allocationIdentity == base && interior.sizeBytes == bytes
+        && interior.quota == quota.get());
+    assert(!arp::core::inspectCpuAllocationCharge(base + regionBytes).found);
+    resource.deallocate(base, bytes);
+    assert(quota->liveBytes() == 0);
+}
+
+void allocationLedgerFindsAddressesAcrossSmallRegions()
+{
+    constexpr std::size_t alignment = 4096u;
+    constexpr std::size_t smallBytes = 64u;
+    constexpr std::size_t crossingBytes = 1025u;
+    auto& resource = arp::core::defaultCpuMemoryResource();
+    auto* small = static_cast<std::byte*>(resource.allocate(smallBytes, alignment));
+    auto* crossing = static_cast<std::byte*>(resource.allocate(crossingBytes, alignment));
+    assert(arp::core::inspectCpuAllocationContaining(small + smallBytes - 1).allocationIdentity
+        == small);
+    assert(arp::core::inspectCpuAllocationCharge(crossing).sizeBytes == crossingBytes);
+    assert(
+        arp::core::inspectCpuAllocationContaining(crossing + crossingBytes - 1).allocationIdentity
+        == crossing);
+    assert(!arp::core::inspectCpuAllocationCharge(crossing + crossingBytes - 1).found);
+    resource.deallocate(crossing, crossingBytes, alignment);
+    resource.deallocate(small, smallBytes, alignment);
+}
+
 } // namespace
 
 int main()
@@ -443,6 +481,8 @@ int main()
     quotaLeaseIsAtomicAndTransferable();
     allocationLedgerFindsInteriorAddresses();
     allocationLedgerPreservesMixedQuotaOwnership();
+    allocationLedgerFindsAddressesAcrossRegions();
+    allocationLedgerFindsAddressesAcrossSmallRegions();
     exerciseThreadExit();
 
     std::thread worker([] {

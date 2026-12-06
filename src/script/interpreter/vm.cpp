@@ -590,6 +590,41 @@ struct FrameResult {
     bool returned = false; // true if this frame executed a top-level Return
 };
 
+// Each call owns its values across host re-entry. A pooled frame can lend its
+// buffer to a small, uncharged call. Suspended frame moves leave the scratch
+// in the executing frame so the call can return the buffer on scope exit.
+class HostCallArguments final {
+public:
+    HostCallArguments(core::pmr::Vector<Value>& scratch,
+        std::pmr::memory_resource* resource,
+        std::size_t arity,
+        bool reuse)
+        : scratch_(
+              reuse && arity <= maxCachedArity && scratch.get_allocator().resource() == resource
+                  ? &scratch
+                  : nullptr),
+          values_(resource)
+    {
+        if (scratch_)
+            values_.swap(*scratch_);
+    }
+
+    ~HostCallArguments()
+    {
+        if (scratch_) {
+            values_.clear();
+            values_.swap(*scratch_);
+        }
+    }
+
+    core::pmr::Vector<Value>& values() noexcept { return values_; }
+
+private:
+    static constexpr std::size_t maxCachedArity = 16;
+    core::pmr::Vector<Value>* scratch_;
+    core::pmr::Vector<Value> values_;
+};
+
 inline double bitsToDouble(std::int64_t bits)
 {
     double d;
@@ -2817,6 +2852,35 @@ Value Vm::executeFrameImpl(const Program& program,
     // live through synchronous host reentry; cold entries still use makeInt.
     const auto integerValues = quotaBinding_ != nullptr ? quotaBinding_->integerCache()
                                                         : IntegerValueCacheBorrow::current();
+    const auto collectHostArguments = [&](core::pmr::Vector<Value>& args, int count) {
+        args.reserve(count);
+        for (int i = 0; i < count; ++i) {
+            if (stackInvalid(frame.stack.empty())) {
+                err.code = ScriptDiagnosticCode::StackUnderflow;
+                err.message = "stack underflow on callvalue args";
+                return false;
+            }
+            args.push_back(frame.pop<StackProven>(&integerValues));
+        }
+        std::reverse(args.begin(), args.end());
+        return true;
+    };
+    const auto invokeReflectedMethod = [&](const arp::reflection::function& method,
+                                           const Value& receiver,
+                                           core::pmr::Vector<Value>& args) {
+        try {
+            if (method.is_static() && method.parameter_count() == args.size() + 1u)
+                args.insert(args.begin(), receiver);
+            frame.push(method.call_v(receiver, args));
+            return true;
+        } catch (const std::bad_alloc&) {
+            throw;
+        } catch (...) {
+            err.code = ScriptDiagnosticCode::HostError;
+            err.message = "host callable threw";
+            return false;
+        }
+    };
     const auto* constructionPlan =
         StaticValidated ? validatedProgram_.constructionPlanOwned(frame.function) : nullptr;
     const auto* fieldSpans =
@@ -3927,18 +3991,13 @@ dispatch:
             }
             // Foreign closures, generators and host calls retain the Value ABI.
             Value callee = calleeSlot.takeValue();
-            arp::core::pmr::Vector<Value> args(
-                (arp::core::pmr::Vector<Value>::allocator_type(storage_.resource())));
-            args.reserve(argC);
-            for (int i = 0; i < argC; ++i) {
-                if (stackInvalid(frame.stack.empty())) {
-                    err.code = ScriptDiagnosticCode::StackUnderflow;
-                    err.message = "stack underflow on callvalue args";
-                    goto error_exit;
-                }
-                args.push_back(frame.pop<StackProven>(&integerValues));
-            }
-            std::reverse(args.begin(), args.end());
+            HostCallArguments arguments(frame.hostArgumentScratch,
+                storage_.resource(),
+                static_cast<std::size_t>(argC),
+                !memoryQuota_ && !core::currentCpuMemoryQuota());
+            auto& args = arguments.values();
+            if (!collectHostArguments(args, argC))
+                goto error_exit;
             if (isScriptClosure(callee)) {
                 const auto& cl = asScriptClosure(callee);
                 const bool foreignAot = cl.aotModule != nullptr;
@@ -4087,25 +4146,8 @@ dispatch:
                 frame.push(std::move(reflected));
             } else if (callee.is<ReflectedMethod>()) {
                 const auto& method = callee.cast<ReflectedMethod&>();
-                try {
-                    if (method.function.is_static()) {
-                        if (method.function.parameter_count() == args.size() + 1u) {
-                            args.insert(args.begin(), method.receiver);
-                        }
-                    }
-                    auto reflected = method.function.call_v(method.receiver, args);
-                    frame.push(std::move(reflected));
-                } catch (const std::bad_alloc&) {
-                    throw;
-                } catch (const std::exception&) {
-                    err.code = ScriptDiagnosticCode::HostError;
-                    err.message = "host callable threw";
+                if (!invokeReflectedMethod(method.function, method.receiver, args))
                     goto error_exit;
-                } catch (...) {
-                    err.code = ScriptDiagnosticCode::HostError;
-                    err.message = "host callable threw";
-                    goto error_exit;
-                }
             } else if (callee.is<arp::reflection::property>()) {
                 if (args.size() < 1u || args.size() > 2u) {
                     err.code = ScriptDiagnosticCode::WrongArgCount;
@@ -4199,8 +4241,11 @@ dispatch:
                 err.message = "host function argument count does not match its contract";
                 goto error_exit;
             }
-            arp::core::pmr::Vector<Value> hostArgs(
-                (arp::core::pmr::Vector<Value>::allocator_type(storage_.resource())));
+            HostCallArguments arguments(frame.hostArgumentScratch,
+                storage_.resource(),
+                static_cast<std::size_t>(argC),
+                !memoryQuota_ && !core::currentCpuMemoryQuota());
+            auto& hostArgs = arguments.values();
             hostArgs.reserve(argC);
             for (int i = 0; i < argC; ++i) {
                 if (stackInvalid(frame.stack.empty())) {
@@ -4642,8 +4687,37 @@ dispatch:
             }
             if (result.is<arp::reflection::function>() && base.class_() != nullptr
                 && !base.is<arp::reflection::instance>() && !isReflectedTypeBinding(base)
-                && !base.is<arp::reflection::enumeration>() && !isModuleObject(base))
-                result = Value{ReflectedMethod{result.cast<arp::reflection::function&>(), base}};
+                && !base.is<arp::reflection::enumeration>() && !isModuleObject(base)) {
+                const auto& method = result.cast<const arp::reflection::function&>();
+                if constexpr (StaticValidated) {
+                    // The next opcode consumes this bound method immediately.
+                    // Preserve the original dispatch when it could hit a limit.
+                    if (frame.ip < codeSize && code[frame.ip].op == Opcode::CallValue
+                        && remainingInstructions != 0 && invocationAudit_ == nullptr
+                        && !memoryQuota_ && !core::currentCpuMemoryQuota()
+                        && frame.stack.size() < maxFrameValues_
+                        && !stackInvalid(frame.handlers.size() > maxFrameValues_
+                            || frame.stack.size() >= static_cast<std::size_t>(
+                                   std::max(0, frame.function->maxStack)))) {
+                        const int count = code[frame.ip].b;
+                        if (count >= 0 && static_cast<std::size_t>(count) <= maxCallArguments_
+                            && static_cast<std::size_t>(count) <= frame.stack.size()) {
+                            frame.lastIp = frame.ip++;
+                            if (remainingInstructions > 0)
+                                --remainingInstructions;
+                            HostCallArguments arguments(frame.hostArgumentScratch,
+                                storage_.resource(),
+                                static_cast<std::size_t>(count),
+                                true);
+                            if (!collectHostArguments(arguments.values(), count)
+                                || !invokeReflectedMethod(method, base, arguments.values()))
+                                goto error_exit;
+                            break;
+                        }
+                    }
+                }
+                result = Value{ReflectedMethod{method, std::move(base)}};
+            }
             frame.push(std::move(result));
             break;
         }
