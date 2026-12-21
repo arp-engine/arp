@@ -6,6 +6,7 @@
 #include "core/runtime/async_runtime.h"
 #include "resource/mesh_asset_resources.h"
 #include "resource/resource_graph_executor.h"
+#include "tests/fixtures/animated_mesh_source_fixture.h"
 #include "tests/fixtures/static_glb_geometry.h"
 #include "tests/fixtures/ui_atlas_pixels.h"
 #include "tests/fixtures/unified_io_fixture.h"
@@ -20,15 +21,16 @@ using namespace resource;
 constexpr const char* meshId = "00000000-0000-4000-8000-000000000060";
 constexpr std::size_t sourceBudget = 65536;
 
-core::pmr::Vector<std::uint8_t> fixture(bool repeated = false)
+core::pmr::Vector<std::uint8_t> fixture(bool repeated = false, bool ascii = false)
 {
     auto json = tests::StaticGlbGeometryFixture::document();
     const auto at = json.find("external-slot-zero");
-    json.replace(at, 18, "\\u4e2d\\u6587\\ud83d\\udc7d");
+    const std::string label = ascii ? "Swatch" : "\\u4e2d\\u6587\\ud83d\\udc7d";
+    json.replace(at, 18, label);
     const core::ByteBuffer png(
         std::begin(tests::uiAtlasPngBytes), std::end(tests::uiAtlasPngBytes));
     const auto encoded = core::Base64::encode(png);
-    const std::string material = "\"name\":\"\\u4e2d\\u6587\\ud83d\\udc7d\"";
+    const std::string material = "\"name\":\"" + label + "\"";
     const auto name = json.find(material);
     assert(name != std::string::npos);
     json.insert(name + material.size(),
@@ -55,7 +57,7 @@ MeshGlbSourceDesc descriptor(ResourceFileOrigin origin = {})
     return desc;
 }
 
-void check(ResourceManager& manager, bool identity)
+void check(ResourceManager& manager, bool identity, std::string_view label = u8"中文👽")
 {
     const auto handle = manager.find<MeshAssetResource>(meshId);
     assert(handle.ready());
@@ -63,7 +65,7 @@ void check(ResourceManager& manager, bool identity)
     assert(resource.mesh()->vertices.size() == 3 && resource.mesh()->indices.size() == 3
         && resource.mesh()->vertices[0].position[0] == 1.25f
         && resource.mesh()->vertices[2].position[2] == -.75f);
-    assert(resource.materials().size() == 1 && resource.materials()[0].name == u8"中文👽"
+    assert(resource.materials().size() == 1 && resource.materials()[0].name == label
         && resource.materials()[0].baseColorFactor[1] == .4f
         && resource.materials()[0].baseColorTexture == 0);
     assert(resource.images().size() == 1
@@ -103,7 +105,120 @@ void jsonContracts()
 void contracts()
 {
     jsonContracts();
+    using Rig = tests::AnimatedMeshSourceFixture;
+    for (unsigned test = 0; test < 6; ++test) {
+        ResourceSourceBuffer input;
+        input.path = "rig.glb";
+        input.pathScope = FilePathScope::HostFilesystem;
+        input.bytes = test == 3 ? fixture() : Rig::bytes();
+        ResourceSourceSet sources;
+        if (test != 1)
+            assert(sources.add(std::move(input)));
+        auto limits = Rig::limits();
+        if (test == 2)
+            limits.selectedScene = UINT32_MAX;
+        if (test == 4)
+            limits.maxSourceBytes = 1;
+        ResourceLoadContext context;
+        context.sources = &sources;
+        context.requirePreloadedSources = true;
+        if (test == 5)
+            context.maxDecodedBytes = 1;
+        ResourceManager manager;
+        auto resource = core::makeUnique<AnimatedMeshSourceResource>(meshId, "rig.glb", limits);
+        core::pmr::Vector<ResourceFileReadIntent> intents;
+        core::pmr::String diagnostic;
+        const bool planned = resource->collectFileReadIntents(manager, intents, diagnostic);
+        assert(planned == (test != 2));
+        if (planned)
+            assert(intents.size() == 1 && intents[0].path == "rig.glb"
+                && intents[0].maxBytes == limits.maxSourceBytes
+                && intents[0].role == "animated-glb");
+        const auto loaded = manager.loadResource(std::move(resource), context);
+        const auto handle = manager.find<AnimatedMeshSourceResource>(meshId);
+        if (test != 0) {
+            assert(!loaded.success && !loaded.diagnostics.empty() && !handle.ready());
+            continue;
+        }
+        assert(loaded.success && handle.ready() && handle.get()->processedByteCount() > 0);
+        const auto* rig = handle.get()->asset();
+        assert(rig && rig->skeleton.jointCount() == 7 && rig->clips.size() == 1
+            && rig->skinnedVertices.size() == 9);
+        const auto clip = handle.get()->clip(0);
+        assert(clip.get() == &rig->clips[0] && !handle.get()->clip(1));
+        const auto duration = clip->durationSeconds;
+        const auto generation = manager.generationOf(meshId);
+        const auto same = manager.reloadResource(
+            core::makeUnique<AnimatedMeshSourceResource>(meshId, "rig.glb", limits), context);
+        assert(same.success && same.unchangedContent && !same.telemetry.committed);
+        assert(handle.ready() && handle.get()->asset() == rig
+            && manager.generationOf(meshId) == generation);
+        context.maxDecodedBytes = 1;
+        const auto rejected = manager.reloadResource(
+            core::makeUnique<AnimatedMeshSourceResource>(meshId, "rig.glb", limits), context);
+        assert(!rejected.success && !rejected.diagnostics.empty() && !rejected.telemetry.committed);
+        assert(handle.ready() && handle.get()->asset() == rig
+            && manager.generationOf(meshId) == generation);
+        assert(manager.unload(meshId).success);
+        assert(!manager.find<AnimatedMeshSourceResource>(meshId).ready());
+        assert(clip->durationSeconds == duration && clip.get() == &rig->clips[0]);
+    }
     const auto bytes = fixture();
+    {
+        ResourceSourceSet inputs;
+        ResourceSourceBuffer model;
+        model.path = "model.glb";
+        model.pathScope = FilePathScope::HostFilesystem;
+        model.bytes = fixture(false, true);
+        assert(inputs.add(std::move(model)));
+        ResourceLoadContext load;
+        load.sources = &inputs;
+        load.requirePreloadedSources = true;
+        for (int test = 0; test < 5; ++test) {
+            ResourceManager resources;
+            const auto desc = descriptor();
+            assets::StaticMeshSceneSourceImportLimits limits{desc.limits,
+                desc.maxImportBytes,
+                sourceBudget,
+                8,
+                8,
+                assets::StaticMeshVertexColorPolicy::RejectColor0};
+            if (test == 1)
+                limits.maxNodeDepth = 0;
+            if (test == 2)
+                limits.maxDecodedBytes = 1;
+            if (test == 3)
+                limits.geometry.strictGeometryOnly = true;
+            auto candidate = core::makeUnique<MeshAssetResource>(meshId, desc.path, limits);
+            candidate->setRetainSourceIdentity(test == 4);
+            auto result = resources.loadResource(std::move(candidate), load);
+            if (test == 0) {
+                if (!result.success)
+                    std::fprintf(stderr, "%s\n", result.diagnostics.c_str());
+                assert(result.success);
+                check(resources, false, "Swatch");
+            } else {
+                assert(!result.success && !resources.find<MeshAssetResource>(meshId).ready());
+                const auto expected = test == 4 ? "MESH-SCENE-IDENTITY-UNSUPPORTED"
+                    : test == 2                 ? "ASSET-STATIC-SCENE-DECODE-BUDGET"
+                                                : "ASSET-STATIC-SCENE-LIMITS";
+                assert(result.diagnostics.find(expected) != core::pmr::String::npos);
+            }
+        }
+    }
+    {
+        const auto desc = descriptor();
+        assets::StaticMeshSceneSourceImportLimits limits{desc.limits,
+            desc.maxImportBytes,
+            sourceBudget,
+            8,
+            8,
+            assets::StaticMeshVertexColorPolicy::RejectColor0};
+        const auto rejected =
+            assets::importStaticMeshSceneFromGlbBytes({bytes.data(), bytes.size()}, limits);
+        assert(!rejected.geometry.success
+            && rejected.geometry.diagnostics == "GLB JSON could not be parsed");
+    }
     auto backend = core::makeShared<MemoryFileBackend>(
         MemoryFileBackendDesc{1, sourceBudget, 1, sourceBudget, 128});
     MountedFileBackend mounts({1, 1, sourceBudget, 32, 128});

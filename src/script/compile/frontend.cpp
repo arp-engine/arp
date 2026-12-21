@@ -751,17 +751,18 @@ private:
         // A function can mutate a module global after this lowering pass has
         // finished. Track lexical locals first, then invalidate only facts
         // whose target is actually a module global.
-        std::function<void(const core::pmr::Vector<StmtPtr>&, std::vector<std::string>&)>
+        std::function<void(
+            const core::pmr::Vector<StmtPtr>&, core::pmr::Vector<core::pmr::String>&)>
             collectLocals;
         collectLocals = [&collectLocals](const core::pmr::Vector<StmtPtr>& body,
-                            std::vector<std::string>& locals) {
+                            core::pmr::Vector<core::pmr::String>& locals) {
             for (const auto& stmt : body) {
                 if (!stmt)
                     continue;
                 if (stmt->kind == StmtKind::VarDecl)
-                    locals.push_back(stmt->varName.c_str());
+                    locals.push_back(stmt->varName);
                 else if (stmt->kind == StmtKind::FuncDecl)
-                    locals.push_back(stmt->funcName.c_str());
+                    locals.push_back(stmt->funcName);
                 else if (stmt->kind == StmtKind::If) {
                     collectLocals(stmt->body, locals);
                     for (const auto& branch : stmt->elifBodies)
@@ -776,95 +777,30 @@ private:
                 }
             }
         };
-        std::function<bool(const core::pmr::Vector<StmtPtr>&, const std::vector<std::string>&)>
-            writesGlobal;
-        writesGlobal = [this, &writesGlobal](const core::pmr::Vector<StmtPtr>& body,
-                           const std::vector<std::string>& locals) {
-            const auto isLocal = [&locals](const core::pmr::String& name) {
-                return std::find(locals.begin(), locals.end(), name.c_str()) != locals.end();
-            };
-            for (const auto& stmt : body) {
-                if (!stmt)
-                    continue;
-                if (stmt->kind == StmtKind::Assign && stmt->target != nullptr
-                    && stmt->target->kind == ExprKind::Ident
-                    && globals_.find(stmt->target->name.c_str()) != globals_.end()
-                    && !isLocal(stmt->target->name))
-                    return true;
-                if (stmt->kind == StmtKind::VarDecl
-                    && globals_.find(stmt->varName.c_str()) != globals_.end()
-                    && !isLocal(stmt->varName))
-                    return true;
-                if (stmt->kind == StmtKind::If) {
-                    if (writesGlobal(stmt->body, locals) || writesGlobal(stmt->elseBody, locals))
-                        return true;
-                    for (const auto& branch : stmt->elifBodies)
-                        if (writesGlobal(branch, locals))
-                            return true;
-                } else if (stmt->kind == StmtKind::While || stmt->kind == StmtKind::For) {
-                    if (writesGlobal(stmt->body, locals))
-                        return true;
-                } else if (stmt->kind == StmtKind::Try) {
-                    if (writesGlobal(stmt->tryBody, locals))
-                        return true;
-                    for (const auto& clause : stmt->exceptClauses)
-                        if (writesGlobal(clause.body, locals))
-                            return true;
-                }
+        const auto invalidateFunctionWrites = [&](const StmtPtr& function) {
+            core::pmr::Vector<core::pmr::String> locals(
+                function->paramNames, &core::defaultCpuMemoryResource());
+            collectLocals(function->body, locals);
+            for (const auto& stmt : function->body) {
+                visitBindingWrites(stmt, [&](const core::pmr::String& name) {
+                    if (std::find(locals.begin(), locals.end(), name) == locals.end())
+                        clearGlobalBinding(name);
+                });
             }
-            return false;
         };
-        bool hasUnknownGlobalWrite = false;
         for (const auto& decl : module_->decls) {
             if (decl->kind == StmtKind::FuncDecl) {
-                std::vector<std::string> locals;
-                for (const auto& parameter : decl->paramNames)
-                    locals.push_back(parameter.c_str());
-                collectLocals(decl->body, locals);
-                if (writesGlobal(decl->body, locals)) {
-                    hasUnknownGlobalWrite = true;
-                    break;
-                }
-            }
-            if (decl->kind == StmtKind::ClassDecl) {
-                for (const auto& method : decl->methods) {
-                    std::vector<std::string> locals;
-                    for (const auto& parameter : method->paramNames)
-                        locals.push_back(parameter.c_str());
-                    collectLocals(method->body, locals);
-                    if (writesGlobal(method->body, locals)) {
-                        hasUnknownGlobalWrite = true;
-                        break;
-                    }
-                }
-                if (hasUnknownGlobalWrite)
-                    break;
-            }
-            bool topLevelControlWrite = false;
-            if (decl->kind == StmtKind::If) {
-                const std::vector<std::string> noLocals;
-                topLevelControlWrite =
-                    writesGlobal(decl->body, noLocals) || writesGlobal(decl->elseBody, noLocals);
-                for (const auto& branch : decl->elifBodies)
-                    topLevelControlWrite = topLevelControlWrite || writesGlobal(branch, noLocals);
-            }
-            if (topLevelControlWrite) {
-                hasUnknownGlobalWrite = true;
-                break;
-            }
-            if ((decl->kind == StmtKind::While || decl->kind == StmtKind::For)
-                && writesGlobal(decl->body, std::vector<std::string>{})) {
-                hasUnknownGlobalWrite = true;
-                break;
-            }
-            if (decl->kind == StmtKind::Try
-                && writesGlobal(decl->tryBody, std::vector<std::string>{})) {
-                hasUnknownGlobalWrite = true;
-                break;
+                invalidateFunctionWrites(decl);
+            } else if (decl->kind == StmtKind::ClassDecl) {
+                for (const auto& method : decl->methods)
+                    invalidateFunctionWrites(method);
+            } else if (decl->kind == StmtKind::If || decl->kind == StmtKind::While
+                || decl->kind == StmtKind::For || decl->kind == StmtKind::Try) {
+                visitBindingWrites(decl, [this](const auto& name) {
+                    clearGlobalBinding(name);
+                });
             }
         }
-        if (hasUnknownGlobalWrite)
-            globalBindingProvenance_.clear();
     }
 
     int ensureGlobal(const core::pmr::String& name)
@@ -1687,38 +1623,38 @@ private:
             clearGlobalBinding(name);
     }
 
+    static void visitBindingWrites(const StmtPtr& stmt, const auto& written)
+    {
+        if (!stmt)
+            return;
+        if (stmt->kind == StmtKind::Assign && stmt->target && stmt->target->kind == ExprKind::Ident)
+            written(stmt->target->name);
+        else if (stmt->kind == StmtKind::VarDecl)
+            written(stmt->varName);
+        else if (stmt->kind == StmtKind::If || stmt->kind == StmtKind::While
+            || stmt->kind == StmtKind::For) {
+            for (const auto& child : stmt->body)
+                visitBindingWrites(child, written);
+            for (const auto& branch : stmt->elifBodies)
+                for (const auto& child : branch)
+                    visitBindingWrites(child, written);
+            for (const auto& child : stmt->elseBody)
+                visitBindingWrites(child, written);
+        } else if (stmt->kind == StmtKind::Try) {
+            for (const auto& child : stmt->tryBody)
+                visitBindingWrites(child, written);
+            for (const auto& clause : stmt->exceptClauses)
+                for (const auto& child : clause.body)
+                    visitBindingWrites(child, written);
+        }
+    }
+
     void clearBindingsWritten(DirectFunction& function, const core::pmr::Vector<StmtPtr>& body)
     {
-        std::function<void(const StmtPtr&)> visit = [&](const StmtPtr& stmt) {
-            if (!stmt)
-                return;
-            if (stmt->kind == StmtKind::Assign && stmt->target != nullptr
-                && stmt->target->kind == ExprKind::Ident) {
-                clearBindingTarget(function, stmt->target->name);
-            } else if (stmt->kind == StmtKind::VarDecl) {
-                clearBindingTarget(function, stmt->varName);
-            }
-            if (stmt->kind == StmtKind::If) {
-                for (const auto& child : stmt->body)
-                    visit(child);
-                for (const auto& branch : stmt->elifBodies)
-                    for (const auto& child : branch)
-                        visit(child);
-                for (const auto& child : stmt->elseBody)
-                    visit(child);
-            } else if (stmt->kind == StmtKind::While || stmt->kind == StmtKind::For
-                || stmt->kind == StmtKind::Try) {
-                for (const auto& child : stmt->body)
-                    visit(child);
-                for (const auto& child : stmt->tryBody)
-                    visit(child);
-                for (const auto& clause : stmt->exceptClauses)
-                    for (const auto& child : clause.body)
-                        visit(child);
-            }
-        };
         for (const auto& stmt : body)
-            visit(stmt);
+            visitBindingWrites(stmt, [&](const auto& name) {
+                clearBindingTarget(function, name);
+            });
     }
 
     void emitConversion(DirectFunction& function,
@@ -2800,21 +2736,25 @@ private:
                         stmt->target->name,
                         stmt->pos);
                 } else {
-                    // Store the receiver and result so a compound property write
-                    // evaluates the receiver exactly once and preserves StoreField's
-                    // base-then-value stack order.
-                    const int receiverSlot =
-                        function.allocTemporary(stmt->target->left->inferredType);
-                    const int resultSlot = function.allocTemporary(stmt->target->inferredType);
+                    // Keep the base below the read/modify expression, just as
+                    // for a plain field write. Only a direct local load can
+                    // be repeated without evaluating the receiver twice.
+                    const auto start = function.operations.size();
                     compileExpr(function, stmt->target->left);
-                    function.pop();
-                    emit(function, TypedIrOpcode::StoreLocal, receiverSlot, 0, 0, {}, stmt->pos);
+                    int receiverSlot;
+                    if (function.operations.size() == start + 1
+                        && function.operations.back().opcode == TypedIrOpcode::LoadLocal) {
+                        receiverSlot = function.operations.back().a;
+                    } else {
+                        receiverSlot = function.allocTemporary(stmt->target->left->inferredType);
+                        emit(
+                            function, TypedIrOpcode::StoreLocal, receiverSlot, 0, 0, {}, stmt->pos);
+                        emit(function, TypedIrOpcode::LoadLocal, receiverSlot, 0, 0, {}, stmt->pos);
+                    }
                     emit(function, TypedIrOpcode::LoadLocal, receiverSlot, 0, 0, {}, stmt->pos);
                     function.push();
-                    function.pop();
                     emit(
                         function, TypedIrOpcode::LoadField, 0, 0, 0, stmt->target->name, stmt->pos);
-                    function.push();
                     compileExpr(function, stmt->value);
                     function.pop(2);
                     const TypedIrOpcode opcode = stmt->assignOp[0] == '+' ? TypedIrOpcode::Add
@@ -2828,12 +2768,6 @@ private:
                         stmt->target->inferredType,
                         stmt->target->inferredType,
                         stmt->pos);
-                    function.pop();
-                    emit(function, TypedIrOpcode::StoreLocal, resultSlot, 0, 0, {}, stmt->pos);
-                    emit(function, TypedIrOpcode::LoadLocal, receiverSlot, 0, 0, {}, stmt->pos);
-                    function.push();
-                    emit(function, TypedIrOpcode::LoadLocal, resultSlot, 0, 0, {}, stmt->pos);
-                    function.push();
                     function.pop(2);
                     emit(function,
                         TypedIrOpcode::StoreField,

@@ -188,6 +188,8 @@ struct PhysicsTelemetry {
     std::uint64_t ticks = 0, thirdPartyBytes = 0, thirdPartyPeakBytes = 0;
     // Process-wide allocator-hook counter, including allocations later freed.
     std::uint64_t thirdPartyAllocations = 0;
+    // Per world, including zero-hit casts. Failed queries do not count.
+    std::uint64_t completedShapeCasts = 0;
 };
 // Single owner thread. No backend types escape. Native shape IDs are private.
 // Config fixes all engine container capacities. Box2D's own growth is measured
@@ -204,6 +206,24 @@ struct PhysicsQueryHit {
     APROP()
     float fraction = 0;
 };
+
+// A caller-owned snapshot. Only a query targeting this buffer replaces it;
+// hit() copies the selected record, never a pointer into reusable storage.
+ASTRUCT(Construct = Default, Ownership = Value, Lifecycle = Value)
+
+struct PhysicsQueryBuffer {
+    AFUNC()
+    int count() const;
+    AFUNC()
+    PhysicsQueryHit hit(int index) const;
+
+    const core::pmr::Vector<PhysicsQueryHit>& records() const noexcept { return records_; }
+
+private:
+    friend class PhysicsWorld2D;
+    core::pmr::Vector<PhysicsQueryHit> records_{&core::defaultCpuMemoryResource()};
+};
+
 ACLASS(Export = "physics_world", Ownership = Engine, Lifecycle = Explicit)
 
 class PhysicsWorld2D final {
@@ -228,6 +248,25 @@ public:
     AFUNC()
     reflection::hlist raycast_hits(
         core::Vec2 position, core::Vec2 translation, CollisionFilter filter);
+    // Failure empties the destination and reports the original query diagnostic.
+    AFUNC()
+    void overlap_into(const ShapeDesc& shape,
+        core::Vec2 position,
+        float angle,
+        CollisionFilter filter,
+        PhysicsQueryBuffer& output);
+    AFUNC()
+    void shape_cast_into(const ShapeDesc& shape,
+        core::Vec2 position,
+        float angle,
+        core::Vec2 translation,
+        CollisionFilter filter,
+        PhysicsQueryBuffer& output);
+    AFUNC()
+    void raycast_into(core::Vec2 position,
+        core::Vec2 translation,
+        CollisionFilter filter,
+        PhysicsQueryBuffer& output);
     BodyHandle createBody(const BodyDesc&);
     ColliderHandle createCollider(BodyHandle, const ShapeDesc&);
     // Creates the replacement within the configured collider/native-shape
@@ -261,7 +300,9 @@ public:
     const char* diagnostic() const;
 
 private:
+    PhysicsQueryHit scriptHit(const QueryHit& hit) const;
     reflection::hlist scriptHits() const;
+    void writeHits(bool succeeded, PhysicsQueryBuffer& output) const;
     reflection::object reflection_ = reflection::object::native_reference(this);
     struct Impl;
     core::UniquePtr<Impl> impl_;

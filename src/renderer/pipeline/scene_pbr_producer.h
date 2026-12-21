@@ -1,5 +1,6 @@
 #pragma once
 
+#include "renderer/pipeline/render_pipeline.h"
 #include "renderer/pipeline/scene_opaque_producer.h"
 #include "renderer/pipeline/scene_pbr_texture_publication.h"
 #include "renderer/scene/skin_mesh_resource.h"
@@ -58,6 +59,7 @@ public:
         std::shared_ptr<const resource::MaterialResource> material;
     };
 
+    static std::array<std::string_view, 5> textureIds(const resource::MaterialResource&) noexcept;
     static const char* material(const resource::MaterialResource&,
         const resource::ShaderPackageResource&,
         std::string_view shaderId,
@@ -79,6 +81,8 @@ public:
     core::ArrayView<ScenePbrInfluences> influences() const noexcept { return influences_; }
 
     std::size_t paletteSize() const noexcept { return paletteSize_; }
+
+    std::size_t paletteBytes() const noexcept { return paletteSize_ * sizeof(core::Mat4); }
 
 private:
     std::shared_ptr<core::CpuMemoryQuota> quota_;
@@ -211,5 +215,31 @@ private:
     core::pmr::Vector<std::shared_ptr<const rhi::OriginalCommandBufferLease>> materialBuffers_;
     core::pmr::Vector<ScenePbrMaterialBinding> bindings_;
     mutable core::pmr::Vector<core::Mat4> poseScratch_{&core::defaultCpuMemoryResource()};
+};
+
+// Immutable geometry with optional per-frame skin poses on the public FrameGraph.
+// This profile owns its uploads, views and per-frame descriptor sets end to end.
+class ARP_API ScenePbrWindowPipeline final {
+public:
+    using Budget = ScenePbrWindowAssets::Budget;
+
+    ScenePbrWindowPipeline() = default;
+    ScenePbrWindowPipeline(const ScenePbrWindowPipeline&) = delete;
+    ScenePbrWindowPipeline& operator=(const ScenePbrWindowPipeline&) = delete;
+    RendererResult create(
+        const RenderPipelineCreateContext&, const core::SharedPtr<const ScenePbrWindowAssets>&);
+    bool frameInputsReady(std::uint32_t frame) const;
+    RendererResult addPass(render_graph::FrameGraph&,
+        render_graph::TextureHandle hdr,
+        std::uint32_t frame,
+        const core::Mat4&,
+        const BasicForwardLighting&,
+        const ScenePbrView&,
+        rhi::Color clear,
+        const RenderDrawPacket* animatedPacket = nullptr);
+
+private:
+    struct State;
+    core::SharedPtr<State> state_;
 };
 } // namespace arp::renderer

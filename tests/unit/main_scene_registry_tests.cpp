@@ -101,6 +101,39 @@ void direct_scene_factory_keeps_engine_owned_identity()
     assert(registry.active() == nullptr);
 }
 
+void refused_destruction_preserves_membership_and_switch()
+{
+    Scene first;
+    Scene candidate;
+    MainSceneRegistry registry;
+    first.bindMainSceneRegistry(&registry);
+    assert(registry.registerScene(first));
+    assert(registry.registerScene(candidate));
+    registry.bindFactory({}, [&](Scene& refused) {
+        auto& retained = &refused == &first ? candidate : first;
+        assert(!registry.registerScene(refused));
+        assert(!registry.unregisterScene(retained));
+        assert(!registry.request(retained));
+        assert(!registry.commit());
+        assert(!registry.destroyScene(retained));
+        return false;
+    });
+    assert(registry.request(candidate));
+    const auto initial = registry.generation();
+    for (auto* scene : {&first, &candidate}) {
+        assert(!first.destroy_scene(scene));
+        assert(registry.contains(first) && registry.contains(candidate));
+        assert(registry.active() == &first && registry.pending() == &candidate);
+        assert(registry.generation() == initial);
+    }
+    assert(registry.commit());
+    assert(registry.active() == &candidate && registry.generation() == initial + 1);
+    assert(registry.unregisterScene(candidate));
+    assert(!first.destroy_scene(&first));
+    assert(!registry.active() && registry.contains(first));
+    assert(registry.request(first) && registry.commit() && registry.active() == &first);
+}
+
 void invalid_requests_and_candidate_rollback_are_deterministic()
 {
     Scene first;
@@ -199,6 +232,7 @@ int main()
 {
     register_request_and_commit_are_frame_bounded();
     direct_scene_factory_keeps_engine_owned_identity();
+    refused_destruction_preserves_membership_and_switch();
     invalid_requests_and_candidate_rollback_are_deterministic();
     only_the_committed_scene_is_updated();
     failed_script_lifecycle_is_fail_closed();

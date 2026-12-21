@@ -11,8 +11,10 @@
 #include "reflection/reflection.h"
 #include "script/interpreter/bytecode.h"
 #include "script/interpreter/eval.h"
+#include "script/interpreter/vm_profiling.h"
 #include "script/plugin/plugin_registrar.h"
 #include "script/runtime/module_registry.h"
+#include "script/runtime/semantic_runtime.h"
 #include "script/runtime/value.h"
 #include "tests/script_interpreter_test_fixture.h"
 
@@ -978,29 +980,676 @@ void testReflectionMagicDispatch()
     requireBool(compareResult.value, true, "reflection __lt__ dispatch uses host magic");
 }
 
+void testDiscardedEntryReturn()
+{
+    namespace core = arp::core;
+    const auto source = test::buildInterpreter(
+        "def hook():\n    return\ndef outer() -> int:\n    hook()\n    return 3\n",
+        "procedures.arp",
+        "procedures");
+    require(source.ok(), "procedure fixture compiles");
+    if (!source.ok())
+        return;
+    ValidatedInterpreterProgram snapshot;
+    const auto valid = ValidatedInterpreterProgram::create(source.program, snapshot);
+    require(valid.ok(), "procedure fixture validates");
+    if (!valid.ok())
+        return;
+    const auto& program = snapshot.program();
+    const auto hook = program.funcIndex.at("hook");
+    const auto outer = program.funcIndex.at("outer");
+    std::uint64_t required = 0;
+    for (int scenario = 0; scenario < 4; ++scenario) {
+        const int index = scenario == 3 ? outer : hook;
+        const auto limit = scenario == 1 ? required - 1 : 1u << 20;
+        std::uint64_t allocations[2]{}, peaks[2]{};
+        for (int discard = 0; discard <= 1; ++discard) {
+            // Quota rejection can retire a pooled frame. Start each trial
+            // with the same successful warmup and no inherited failures.
+            Vm vm;
+            require(vm.bindProgram(snapshot).ok(), "bind procedure fixture");
+            VmError warmup;
+            vm.runFunction(program, index, {}, &warmup);
+            require(warmup.code == ScriptDiagnosticCode::None, "warm procedure frames");
+            vm.setInstructionBudget(scenario == 2 ? 0 : -1);
+            auto quota = core::makeShared<core::CpuMemoryQuota>(limit);
+            vm.setMemoryQuota(quota);
+            {
+                VmError error;
+                const auto before = core::defaultCpuAllocator().stats().allocationCount;
+                if (discard)
+                    vm.runProcedure(program, index, {}, error);
+                else {
+                    const auto result = vm.runFunction(program, index, {}, &error);
+                    if (scenario == 3)
+                        requireInt(result, 3, "ordinary non-void result survives nested call");
+                    else if (error.code == ScriptDiagnosticCode::None)
+                        require(result.is<arp::reflection::hlist>()
+                                && result.ptr<arp::reflection::hlist>()->empty(),
+                            "observed void return remains an owned list");
+                }
+                allocations[discard] = core::defaultCpuAllocator().stats().allocationCount - before;
+                const auto expected = scenario == 1 ? ScriptDiagnosticCode::ResourceLimitExceeded
+                    : scenario == 2                 ? ScriptDiagnosticCode::ExecutionBudgetExceeded
+                                                    : ScriptDiagnosticCode::None;
+                require(error.code == expected,
+                    "discarded result preserves memory and instruction limits");
+            }
+            peaks[discard] = quota->peakBytes();
+            require(quota->liveBytes() == 0, "discarded result quota retires with the entry");
+            vm.setMemoryQuota(nullptr);
+        }
+        require(
+            peaks[0] == peaks[1], "empty result has the same logical peak with or without boxing");
+        if (scenario == 0) {
+            required = peaks[0];
+            require(required > 1 && allocations[0] == allocations[1] + 2,
+                "only the unused empty result's carrier and list disappear");
+        }
+        if (scenario == 3)
+            require(allocations[0] == allocations[1],
+                "nested calls cannot inherit discarded result mode");
+    }
+    // Compare a real Call/Pop against the unvalidated interpreter at every
+    // instruction boundary, including exhaustion immediately before Pop.
+    const auto steps = program.functions[outer].code.size() + program.functions[hook].code.size();
+    for (int budget = -1; budget <= int(steps); ++budget) {
+        for (const auto limit : {required, required - 1, std::uint64_t{1} << 20}) {
+            core::SharedPtr<core::CpuMemoryQuota> quotas[2];
+            {
+                VmError errors[2];
+                std::uint64_t allocations[2]{};
+                for (int fast = 0; fast <= 1; ++fast) {
+                    Vm vm;
+                    if (fast)
+                        require(vm.bindProgram(snapshot).ok(), "bind nested procedure");
+                    VmError warm;
+                    vm.runFunction(program, outer, {}, &warm);
+                    require(warm.code == ScriptDiagnosticCode::None, "warm nested call");
+                    quotas[fast] = core::makeShared<core::CpuMemoryQuota>(limit);
+                    vm.setMemoryQuota(quotas[fast]);
+                    vm.setInstructionBudget(budget);
+                    {
+                        const auto before = core::defaultCpuAllocator().stats().allocationCount;
+                        const auto result = vm.runFunction(program, outer, {}, &errors[fast]);
+                        allocations[fast] =
+                            core::defaultCpuAllocator().stats().allocationCount - before;
+                        if (errors[fast].code == ScriptDiagnosticCode::None)
+                            requireInt(result, 3, "nested discard preserves subsequent return");
+                    }
+                }
+                require(errors[0].code == errors[1].code && errors[0].message == errors[1].message
+                        && errors[0].traceback == errors[1].traceback
+                        && quotas[0]->peakBytes() == quotas[1]->peakBytes(),
+                    "nested discard matches ordinary pop errors and peak charge");
+                if (budget == -1 && limit == required)
+                    require(errors[1].code == ScriptDiagnosticCode::None && allocations[1] == 0
+                            && quotas[1]->peakBytes() == required,
+                        "immediate pop charges the empty list without allocating");
+                if (budget == -1 && limit < required)
+                    require(errors[1].code == ScriptDiagnosticCode::ResourceLimitExceeded,
+                        "nested discard still rejects one byte below the list charge");
+            }
+            // The diagnostic strings also own charged storage until destruction.
+            require(!quotas[0]->liveBytes() && !quotas[1]->liveBytes(),
+                "nested discard quota retires on every exit");
+        }
+    }
+}
+
+void testReflectedFloatMembers()
+{
+    using namespace arp;
+
+    struct Point {
+        float x = 0.0f;
+        float y = 2.5f;
+    };
+
+    auto binding = reflection::registration::class_<Point>("DirectPoint");
+    binding.property("x", &Point::x).property("y", &Point::y);
+    ScriptPluginRegistrar registrar("direct_point");
+    require(registrar.bindType("DirectPoint", binding.info()), "register direct float fixture");
+    ModuleRegistry registry;
+    require(
+        registry.installPluginModule("direct_point", registrar.build()), "install direct point");
+    const auto compiled =
+        test::buildInterpreter("from direct_point import DirectPoint\n"
+                               "class PointSample:\n"
+                               "    height: float\n"
+                               "    width: float\n"
+                               "    def copy_offset(self, dt: float):\n"
+                               "        self.width = self.height - dt\n"
+                               "    def take(self, p: DirectPoint):\n"
+                               "        self.height = p.y\n"
+                               "    def project(self, p: DirectPoint):\n"
+                               "        p.x = self.height\n"
+                               "    def advance(self, p: DirectPoint, dt: float):\n"
+                               "        self.height += p.y\n"
+                               "        self.height -= dt\n"
+                               "        self.height *= dt\n"
+                               "def write(p: DirectPoint):\n"
+                               "    p.x = 0.125\n"
+                               "    p.x = 3.0 + p.y\n"
+                               "    p.y = 4.0 - p.x\n"
+                               "    p.x = 2.0 * p.y\n"
+                               "def read(p: DirectPoint) -> float:\n    return p.y\n",
+            "direct-point.arp",
+            "direct-point",
+            &registry);
+    ValidatedInterpreterProgram validated;
+    require(compiled.ok() && ValidatedInterpreterProgram::create(compiled.program, validated).ok(),
+        "direct float program validates");
+    if (!validated.valid())
+        return;
+    const auto& program = validated.program();
+    const int index = program.funcIndex.at("write");
+    Vm raw, fast;
+    raw.setModuleRegistry(&registry);
+    fast.setModuleRegistry(&registry);
+    require(fast.bindProgram(validated).ok(), "bind direct float program");
+    const int instructions = static_cast<int>(program.functions[index].code.size());
+    for (int budget = 0; budget <= instructions; ++budget) {
+        const Value left{Point{}}, right{Point{}};
+        raw.setInstructionBudget(budget);
+        fast.setInstructionBudget(budget);
+        VmError expected, actual;
+        raw.runProcedure(program, index, {left}, expected);
+        fast.runProcedure(program, index, {right}, actual);
+        require(expected.code == actual.code && expected.message == actual.message
+                && expected.traceback == actual.traceback
+                && left.ptr<Point>()->x == right.ptr<Point>()->x
+                && left.ptr<Point>()->y == right.ptr<Point>()->y,
+            "float members match unfused execution across instruction boundaries");
+    }
+    fast.setInstructionBudget(-1);
+    const core::pmr::Vector<Value> args{Value{Point{}}};
+    auto* point = args[0].ptr<Point>();
+    require(binding.info()->directFloatMember(args[0], "x") == &point->x,
+        "float metadata is bound to the exact owner and member");
+    VmError warm;
+    fast.runProcedure(program, index, args, warm);
+    *point = {};
+    auto quota = core::makeShared<core::CpuMemoryQuota>();
+    fast.setMemoryQuota(quota);
+    VmError error;
+    const auto before = core::defaultCpuAllocator().stats().allocationCount;
+    fast.runProcedure(program, index, args, error);
+    const auto allocations = core::defaultCpuAllocator().stats().allocationCount - before;
+    require(error.code == ScriptDiagnosticCode::None && point->x == -3.0f && point->y == -1.5f,
+        "registered float arithmetic uses independent member addresses");
+    if constexpr (reflection::isStackAllocV<double>)
+        require(allocations == 0, "closed arithmetic and float writes avoid temporary carriers");
+    require(!quota->liveBytes() && quota->peakBytes() > 0, "temporary control charges retire");
+    using Carrier = reflection::detail::ObjectRef<reflection::variant>;
+    quota->setLimitBytes(Carrier::controlBytes() - 1);
+    VmError rejected;
+    fast.runProcedure(program, index, args, rejected);
+    require(rejected.code == ScriptDiagnosticCode::ResourceLimitExceeded && point->x == -3.0f,
+        "float write fails before mutation if boxing would exceed quota");
+    fast.setMemoryQuota(nullptr);
+    VmError observed;
+    const auto result = fast.runFunction(program, program.funcIndex.at("read"), args, &observed);
+    require(observed.code == ScriptDiagnosticCode::None && result.is<float>()
+            && *result.ptr<float>() == -1.5f && result.ptr<float>() != &point->y,
+        "escaping member keeps its reflected float carrier and independent lifetime");
+    auto sample = ScriptSemanticRuntime::makeScriptInstance(
+        "PointSample", {}, validated.fieldLayout("PointSample"));
+    auto& height = sample.value.ptr<reflection::instance>()->slot("height");
+    const int take = program.methodSets.at("PointSample").at("take");
+    const auto& body = program.functions[take].code;
+    require(std::adjacent_find(body.begin(),
+                body.end(),
+                [](const auto& load, const auto& store) {
+                    return load.op == Opcode::LoadField && load.s == "y"
+                        && store.op == Opcode::StoreField && store.s == "height";
+                })
+            != body.end(),
+        "sample must project directly into a script field");
+    const core::pmr::Vector<Value> inputs{sample.value, args.front()};
+    const int advance = program.methodSets.at("PointSample").at("advance");
+    height = Value{7.0};
+    VmError copied;
+    fast.runProcedure(program,
+        program.methodSets.at("PointSample").at("copy_offset"),
+        {sample.value, Value{0.5}},
+        copied);
+    require(copied.code == ScriptDiagnosticCode::None && *height.ptr<double>() == 7.0
+            && *sample.value.ptr<reflection::instance>()->slot("width").ptr<double>() == 6.5,
+        "a different field is not a compound update of the source");
+    const auto& updates = program.functions[advance].code;
+    require(std::count_if(updates.begin(),
+                updates.end(),
+                [](const auto& op) {
+                    return op.op == Opcode::StoreField && op.s == "height";
+                })
+            == 3,
+        "compound test exercises all three field writes");
+    const core::pmr::Vector<Value> motion{sample.value, args.front(), Value{0.5}};
+    point->y = 2.5f;
+    for (int step = 0; step <= static_cast<int>(updates.size()); ++step) {
+        raw.setInstructionBudget(step);
+        fast.setInstructionBudget(step);
+        height = Value{5.0};
+        VmError expected, actual;
+        raw.runProcedure(program, advance, motion, expected);
+        const auto reference = *height.ptr<double>();
+        height = Value{5.0};
+        fast.runProcedure(program, advance, motion, actual);
+        require(expected.code == actual.code && expected.message == actual.message
+                && expected.traceback == actual.traceback && *height.ptr<double>() == reference,
+            "compound float writes match the original VM at every instruction limit");
+    }
+    fast.setInstructionBudget(-1);
+    raw.setInstructionBudget(-1);
+    height = Value{5.0};
+    const Value retained = height;
+    VmError advanced;
+    fast.runProcedure(program, advance, motion, advanced);
+    require(advanced.code == ScriptDiagnosticCode::None && *height.ptr<double>() == 3.5
+            && *retained.ptr<double>() == 5.0
+            && height.storageIdentity() != retained.storageIdentity(),
+        "compound writes preserve the value retained by another owner");
+    const auto previous = height.storageIdentity();
+    fast.runProcedure(program, advance, motion, advanced);
+    require(advanced.code == ScriptDiagnosticCode::None && *height.ptr<double>() == 2.75
+            && height.storageIdentity() == previous,
+        "unaliased float retains its carrier");
+    for (const auto limit : {Carrier::controlBytes() - 1, Carrier::controlBytes()}) {
+        for (auto* vm : {&raw, &fast}) {
+            // A failed trial can retire the frame. Exclude cold frame allocation.
+            height = Value{5.0};
+            VmError ready;
+            vm->runProcedure(program, advance, motion, ready);
+            require(ready.code == ScriptDiagnosticCode::None, "warm compound update frame");
+            auto owner = core::makeShared<core::CpuMemoryQuota>();
+            owner->setLimitBytes(limit);
+            height = Value{5.0};
+            vm->setMemoryQuota(owner);
+            VmError limited;
+            vm->runProcedure(program, advance, motion, limited);
+            vm->setMemoryQuota(nullptr);
+            require(limited.code == ScriptDiagnosticCode::ResourceLimitExceeded
+                    && *height.ptr<double>() == (limit < Carrier::controlBytes() ? 5.0 : 7.5),
+                "getter or replacement quota rejects before the next field write");
+        }
+    }
+    height = Value::undefined();
+    VmError missing;
+    fast.runProcedure(program, advance, motion, missing);
+    require(missing.code == ScriptDiagnosticCode::NoMember && height.is_undefined(),
+        "an absent field must not be initialized by a compound update");
+    const auto project = program.methodSets.at("PointSample").at("project");
+    const auto& projection = program.functions[project].code;
+    require(std::adjacent_find(projection.begin(),
+                projection.end(),
+                [](const auto& read, const auto& write) {
+                    return read.op == Opcode::LoadField && read.s == "height"
+                        && write.op == Opcode::StoreField && write.s == "x";
+                })
+            != projection.end(),
+        "script float is projected into a direct member");
+    const Value source{16777217.0};
+    const auto destination = inputs.back();
+    for (const auto& value : {source, Value{2.5f}, Value::undefined()}) {
+        height = value;
+        for (int step = 0; step <= static_cast<int>(projection.size()); ++step) {
+            raw.setInstructionBudget(step);
+            fast.setInstructionBudget(step);
+            point->x = -1;
+            VmError expected, actual;
+            raw.runProcedure(program, project, inputs, expected);
+            const float reference = point->x;
+            point->x = -1;
+            fast.runProcedure(program, project, inputs, actual);
+            require(expected.code == actual.code && expected.message == actual.message
+                    && expected.traceback == actual.traceback
+                    && destination.ptr<Point>()->x == reference
+                    && height.storageIdentity() == value.storageIdentity(),
+                "member projection preserves aliases and instruction failures");
+        }
+    }
+    height = source;
+    fast.setInstructionBudget(-1);
+    raw.setInstructionBudget(-1);
+    const std::size_t resultCharge = Carrier::controlBytes() + sizeof(reflection::hlist);
+    for (const auto limit : {std::size_t{1}, resultCharge}) {
+        for (auto* vm : {&raw, &fast}) {
+            // A rejected return can retire the frame. Warm each trial alike.
+            VmError ready;
+            vm->runProcedure(program, project, inputs, ready);
+            require(ready.code == ScriptDiagnosticCode::None, "warm projection frame");
+            point->x = -1;
+            auto tight = core::makeShared<core::CpuMemoryQuota>(limit);
+            vm->setMemoryQuota(tight);
+            VmError projected;
+            vm->runProcedure(program, project, inputs, projected);
+            const bool fits = limit == resultCharge;
+            require(projected.code
+                        == (fits ? ScriptDiagnosticCode::None
+                                 : ScriptDiagnosticCode::ResourceLimitExceeded)
+                    && tight->peakBytes() == (fits ? resultCharge : 0) && point->x == 16777216.0f
+                    && *source.ptr<double>() == 16777217.0,
+                "owned input narrows before the discarded result's quota admission");
+            vm->setMemoryQuota(nullptr);
+        }
+    }
+    for (int step = 0; step <= static_cast<int>(body.size()); ++step) {
+        raw.setInstructionBudget(step);
+        fast.setInstructionBudget(step);
+        height = Value{9.0f};
+        VmError expected, actual;
+        raw.runProcedure(program, take, inputs, expected);
+        if (expected.code == ScriptDiagnosticCode::None)
+            require(exactValuePayload<const float>(height) && !exactValuePayload<float>(height),
+                "the reflected getter stores its own cv-qualified float selector");
+        const float reference = *height.ptr<float>();
+        height = Value{9.0f};
+        fast.runProcedure(program, take, inputs, actual);
+        require(expected.code == actual.code && expected.message == actual.message
+                && expected.traceback == actual.traceback && *height.ptr<float>() == reference,
+            "direct field projection preserves partial execution and failure location");
+    }
+    fast.setInstructionBudget(-1);
+    auto fieldQuota = core::makeShared<core::CpuMemoryQuota>();
+    fast.setMemoryQuota(fieldQuota);
+    VmError stored;
+    fast.runProcedure(program, take, inputs, stored);
+    const auto bytes = fieldQuota->liveBytes();
+    const auto original = height.storageIdentity();
+    point->y = 6.0f;
+    const auto calls = core::defaultCpuAllocator().stats().allocationCount;
+    fast.runProcedure(program, take, inputs, stored);
+    const auto added = core::defaultCpuAllocator().stats().allocationCount - calls;
+    require(stored.code == ScriptDiagnosticCode::None && exactValuePayload<const float>(height)
+            && *height.ptr<float>() == 6.0f,
+        "projected value keeps its float type");
+    require(bytes == Carrier::controlBytes(), "projected value retains one control charge");
+    require(height.storageIdentity() == original,
+        "a unique projected float reuses storage under its original quota");
+    require(added == 0, "warmed projection allocates no temporary carriers");
+    point->y = 7.5f;
+    fieldQuota->setLimitBytes(2 * bytes - 1);
+    VmError insufficient;
+    fast.runProcedure(program, take, inputs, insufficient);
+    require(insufficient.code == ScriptDiagnosticCode::ResourceLimitExceeded
+            && *height.ptr<float>() == 6.0f,
+        "getter and previous field overlap must fit before mutation");
+    fieldQuota->setLimitBytes(0);
+    const auto alias = height;
+    fast.runProcedure(program, take, inputs, stored);
+    require(stored.code == ScriptDiagnosticCode::None && *height.ptr<float>() == 7.5f
+            && *alias.ptr<float>() == 6.0f && alias.storageIdentity() != height.storageIdentity(),
+        "shared float projections do not mutate a retained result");
+    fast.setMemoryQuota(nullptr);
+    Point native;
+    auto ref = Value::native_reference(&native);
+    require(
+        !binding.info()->directFloatMember(ref, "x"), "native controls never expose raw fields");
+    ref.invalidate_native_reference();
+    require(!binding.info()->directFloatMember(ref, "x"), "stale controls stay rejected");
+    binding.property("x", &Point::y);
+    require(binding.info()->directFloatMember(args[0], "x") == &point->y,
+        "re-registration replaces the member binding");
+    binding.method("__getitem__", [](Point*, const core::pmr::String&) {
+        return 7.0f;
+    });
+    require(!binding.info()->directFloatMember(args[0], "x"),
+        "custom item access takes precedence over direct reads");
+    height = Value{5.0};
+    VmError custom;
+    fast.runProcedure(program, advance, motion, custom);
+    require(custom.code == ScriptDiagnosticCode::None && *height.ptr<double>() == 5.75,
+        "compound update honors a replacement getter");
+}
+
+void testStaticReflectionArguments()
+{
+    using namespace arp;
+    const auto source = test::buildInterpreter(
+        "def run(f: (float) -> float, x: float) -> float:\n    return f(x)\n",
+        "static.arp",
+        "static_call");
+    ValidatedInterpreterProgram snapshot;
+    require(source.ok() && ValidatedInterpreterProgram::create(source.program, snapshot).ok(),
+        "static call validates");
+    if (!snapshot.valid())
+        return;
+    const auto entry = snapshot.program().funcIndex.at("run");
+    std::uint64_t charged = 0;
+    const Value target{reflection::function("square", [&charged](double value) {
+        if (const auto owner = core::currentCpuMemoryQuota())
+            charged = owner->liveBytes();
+        if (value < 0)
+            throw std::runtime_error("negative");
+        return value * value;
+    })};
+    // Plugin registration copies the function out of a const module binding.
+    const Value exported{target.cast<const reflection::function&>()};
+    require(exactValuePayload<const reflection::function>(exported)
+            && !exactValuePayload<reflection::function>(exported),
+        "module export preserves the const function selector");
+    const auto call =
+        [&](Vm& vm, const Value& fn, double number, std::uint64_t limit, VmError& error) {
+            const auto quota = core::makeShared<core::CpuMemoryQuota>(limit);
+            vm.setMemoryQuota(quota);
+            const core::pmr::Vector<Value> args{fn, Value{number}};
+            charged = 0;
+            const auto before = core::defaultCpuAllocator().stats().allocationCount;
+            std::uint64_t allocations;
+            {
+                VmError observed;
+                auto result = vm.runFunction(snapshot.program(), entry, args, &observed);
+                allocations = core::defaultCpuAllocator().stats().allocationCount - before;
+                if (observed.code == ScriptDiagnosticCode::None)
+                    require(*result.ptr<double>() == number * number, "static reflected result");
+                error = observed;
+            }
+            vm.setMemoryQuota(nullptr);
+            require(!quota->liveBytes(), "static arguments retire after return or error");
+            return std::array<std::uint64_t, 3>{charged, quota->peakBytes(), allocations};
+        };
+    for (const auto* fn : {&target, &exported}) {
+        Vm raw, fast;
+        require(fast.bindProgram(snapshot).ok(), "static call binds");
+        VmError a, b;
+        // Warm both frames outside the argument quota for each selector.
+        const core::pmr::Vector<Value> args{*fn, Value{2.0}};
+        raw.runFunction(snapshot.program(), entry, args, &a);
+        fast.runFunction(snapshot.program(), entry, args, &b);
+        for (int scenario = 0; scenario < 3; ++scenario) {
+            const auto limit = scenario == 2 ? sizeof(Value) - 1 : 0;
+            const auto number = scenario == 1 ? -2.0 : 2.0;
+            const auto slow = call(raw, *fn, number, limit, a);
+            VmTimingScope::Totals costs;
+            const auto optimized = [&] {
+                VmTimingScope scope(costs);
+                return call(fast, *fn, number, limit, b);
+            }();
+            require(costs.entry.visits == 1 && costs.bytecode.visits == 1
+                    && costs.reflection.visits == (scenario == 2 ? 0u : 1u)
+                    && costs.host.visits == 0,
+                "timings count the reflected call only after argument admission");
+            require(a.code == b.code && a.message == b.message && a.traceback == b.traceback
+                    && slow[0] == optimized[0] && slow[1] == optimized[1],
+                "static reflection keeps argument admission, peak and diagnostics");
+            if (!scenario) {
+                require(a.code == ScriptDiagnosticCode::None && slow[0] == sizeof(Value),
+                    "static callback sees the full argument reservation");
+                if constexpr (reflection::isStackAllocV<double>)
+                    require(optimized[2] == 1 && optimized[2] < slow[2],
+                        "only the escaping reflected result allocates after warmup");
+            } else if (scenario == 1)
+                require(a.code == ScriptDiagnosticCode::HostError && slow[0] == sizeof(Value),
+                    "throwing static callback sees the argument charge");
+            else
+                require(a.code == ScriptDiagnosticCode::ResourceLimitExceeded && !slow[0],
+                    "low static argument budget fails before dispatch");
+        }
+    }
+}
+
+void testInlineReflectionOperand()
+{
+    using namespace arp;
+    const auto source = test::buildInterpreter(
+        "def run(f: (float) -> float, x: float) -> float:\n    return f(x * 2.0)\n",
+        "operand.arp",
+        "inline_operand");
+    ValidatedInterpreterProgram snapshot;
+    require(source.ok() && ValidatedInterpreterProgram::create(source.program, snapshot).ok(),
+        "inline reflected operand validates");
+    if (!snapshot.valid())
+        return;
+    const auto entry = snapshot.program().funcIndex.at("run");
+    static std::uint64_t inCall;
+    const auto square = +[](double value) -> double {
+        if (auto owner = core::currentCpuMemoryQuota())
+            inCall = owner->liveBytes();
+        if (value < 0)
+            throw std::runtime_error("negative");
+        return value * value;
+    };
+    const reflection::function registered("square", square);
+    const Value exported{registered};
+    using Carrier = reflection::detail::ObjectRef<reflection::variant>;
+    constexpr auto input = sizeof(Value) + Carrier::controlBytes();
+    constexpr auto peak = input + Carrier::controlBytes();
+    for (const auto limit : {sizeof(Value) - 1, input - 1, peak - 1, peak, std::size_t(0)}) {
+        for (const double x : {1.5, -1.5}) {
+            Vm raw, fast;
+            require(fast.bindProgram(snapshot).ok(), "inline reflected operand binds");
+            const core::pmr::Vector<Value> args{exported, Value{x}};
+            const auto run = [&](Vm& vm, VmError& error) {
+                VmError warm;
+                // Warm the same cv-qualified input and reflection metadata outside the quota.
+                vm.runFunction(snapshot.program(), entry, args, &warm);
+                require(warm.code
+                        == (x < 0 ? ScriptDiagnosticCode::HostError : ScriptDiagnosticCode::None),
+                    "inline operand warmup");
+                const auto quota = core::makeShared<core::CpuMemoryQuota>(limit);
+                vm.setMemoryQuota(quota);
+                inCall = 0;
+                const auto before = core::defaultCpuAllocator().stats().allocationCount;
+                std::uint64_t allocations;
+                {
+                    VmError observed;
+                    auto result = vm.runFunction(snapshot.program(), entry, args, &observed);
+                    allocations = core::defaultCpuAllocator().stats().allocationCount - before;
+                    error = observed;
+                    if (error.code == ScriptDiagnosticCode::None)
+                        require(result.is<double>() && *result.ptr<double>() == 9
+                                && quota->liveBytes() == Carrier::controlBytes(),
+                            "only the escaped result retains a quota charge");
+                }
+                vm.setMemoryQuota(nullptr);
+                require(!quota->liveBytes(), "inline call releases all reservations");
+                return std::array<std::uint64_t, 3>{inCall, quota->peakBytes(), allocations};
+            };
+            VmError a, b;
+            const auto slow = run(raw, a);
+            const auto optimized = run(fast, b);
+            require(a.code == b.code && a.message == b.message && a.traceback == b.traceback
+                    && slow[0] == optimized[0] && slow[1] == optimized[1],
+                "inline reflected value preserves admission order, peak and diagnostics");
+            if (!limit || limit == peak) {
+                require(slow[0] == input
+                        && a.code
+                            == (x < 0 ? ScriptDiagnosticCode::HostError
+                                      : ScriptDiagnosticCode::None),
+                    "callback sees original argument charge");
+                if (x > 0)
+                    require(optimized[2] == 1 && slow[2] >= optimized[2] + 2,
+                        "inline arguments require neither an array nor a temporary carrier");
+            } else if (limit < input || x > 0)
+                require(a.code == ScriptDiagnosticCode::ResourceLimitExceeded,
+                    "argument and result limits remain observable");
+        }
+    }
+}
+
 void testImmediateReflectedMethodCall()
 {
     using arp::reflection::registration::class_;
 
+    struct Pose {
+        int x = 0;
+    };
+
     struct Receiver {
         int value = 0;
+        Pose pose{42};
+        mutable std::uint64_t chargedAtCall = 0;
 
         int combine(int first, int second) const
         {
+            if (const auto quota = arp::core::currentCpuMemoryQuota())
+                chargedAtCall = quota->liveBytes();
             if (first < 0)
                 throw std::runtime_error("native exception");
             return value + first * 10 + second;
         }
     };
 
+    auto pose = class_<Pose>("ImmediatePose");
+    pose.construct<>().property("x", &Pose::x);
     auto reflected = class_<Receiver>("ImmediateReflectedReceiver");
-    reflected.property("value", &Receiver::value).method("combine", &Receiver::combine);
+    reflected.property("value", &Receiver::value)
+        .property("pose", &Receiver::pose)
+        .method("combine", &Receiver::combine);
     ScriptPluginRegistrar registrar("immediate_reflection");
+    require(registrar.bindType("ImmediatePose", pose.info()), "bind pose value");
     require(
         registrar.bindType("ImmediateReflectedReceiver", reflected.info()), "bind receiver type");
     ModuleRegistry registry;
     require(registry.installPluginModule("immediate_reflection", registrar.build()),
         "install receiver type");
+    {
+        Receiver receiver;
+        receiver.value = 13;
+        const auto reference = Value::native_reference(&receiver);
+        auto read = ScriptSemanticRuntime::findField(reference, "value");
+        require(read.ok(), "native field lookup succeeds");
+        requireInt(read.value, 13, "native getter reads the live receiver");
+        auto missing = ScriptSemanticRuntime::findField(reference, "absent");
+        require(missing.ok() && missing.value.is_undefined(), "missing native field is undefined");
+        auto callable = ScriptSemanticRuntime::findField(reference, "combine");
+        require(callable.ok() && callable.value.is<arp::reflection::function>(),
+            "native method lookup preserves the unbound function");
+        auto alias = reference;
+        alias.invalidate_native_reference();
+        auto stale = ScriptSemanticRuntime::findField(reference, "value");
+        require(stale.ok() && stale.value.is_undefined(), "invalidated native field is not read");
+    }
+    const auto badRead =
+        test::buildInterpreter("from immediate_reflection import ImmediateReflectedReceiver\n"
+                               "def run(receiver: ImmediateReflectedReceiver) -> int:\n"
+                               "    return receiver.pose().x\n",
+            "property-call.arp",
+            "property-call",
+            &registry);
+    require(badRead.error.code == ScriptDiagnosticCode::NotCallable
+            && badRead.error.message.find("pose") != arp::core::pmr::String::npos,
+        "calling a class-valued property cannot silently construct a fresh instance");
+    const auto read =
+        test::buildInterpreter("import immediate_reflection as api\n"
+                               "from immediate_reflection import ImmediateReflectedReceiver\n"
+                               "def run(receiver: ImmediateReflectedReceiver) -> int:\n"
+                               "    return receiver.pose.x + api.ImmediatePose().x\n",
+            "property-read.arp",
+            "property-read",
+            &registry);
+    require(read.ok(), "a module-qualified reflected constructor remains callable");
+    if (read.ok()) {
+        Receiver receiver;
+        Vm vm;
+        vm.setModuleRegistry(&registry);
+        VmError error;
+        auto result =
+            vm.runFunctionByName(read.program, "run", {Value::native_reference(&receiver)}, &error);
+        require(error.code == ScriptDiagnosticCode::None, "property and constructor execute");
+        requireInt(result, 42, "class property preserves receiver state");
+    }
     const auto compiled =
         test::buildInterpreter("from immediate_reflection import ImmediateReflectedReceiver\n"
                                "def run(receiver: ImmediateReflectedReceiver, first: int) -> int:\n"
@@ -1051,6 +1700,61 @@ void testImmediateReflectedMethodCall()
             }
         }
     }
+    // Compare warmed, quota-bound execution against unfused bytecode, including
+    // the point where the receiver could first observe a native side effect.
+    reference.setInstructionBudget(-1);
+    optimized.setInstructionBudget(-1);
+    auto quotaCall = [&](Vm& vm,
+                         Receiver& target,
+                         int first,
+                         std::uint64_t limit,
+                         VmError& failure,
+                         std::uint64_t& allocations) {
+        auto quota = arp::core::makeShared<arp::core::CpuMemoryQuota>(limit);
+        vm.setMemoryQuota(quota);
+        const arp::core::pmr::Vector<Value> args{Value::native_reference(&target), Value{first}};
+        const auto before = arp::core::defaultCpuAllocator().stats().allocationCount;
+        {
+            // A thrown host call may retain its charged diagnostic until the
+            // error itself dies. Copy it out before checking for leaked bytes.
+            VmError observed;
+            const auto value = vm.runFunction(program, index, args, &observed);
+            allocations = arp::core::defaultCpuAllocator().stats().allocationCount - before;
+            failure = observed;
+            if (failure.code == ScriptDiagnosticCode::None)
+                requireInt(value, 32, "quota-bound reflected return value");
+        }
+        vm.setMemoryQuota(nullptr);
+        require(quota->liveBytes() == 0, "temporary reflected call charges retire");
+        return quota->peakBytes();
+    };
+    std::uint64_t required = 0;
+    for (int scenario = 0; scenario < 3; ++scenario) {
+        const auto limit = scenario == 2 ? required - 1 : 1u << 20u;
+        const int first = scenario == 1 ? -1 : 2;
+        Receiver left, right;
+        VmError rawError, fastError;
+        std::uint64_t rawAllocations, fastAllocations;
+        const auto rawPeak = quotaCall(reference, left, first, limit, rawError, rawAllocations);
+        const auto fastPeak = quotaCall(optimized, right, first, limit, fastError, fastAllocations);
+        require(rawError.code == fastError.code && rawError.message == fastError.message
+                && rawError.traceback == fastError.traceback && left.value == right.value
+                && left.chargedAtCall == right.chargedAtCall && rawPeak == fastPeak,
+            "fused calls preserve quota, diagnostic and mutation boundaries");
+        if (scenario == 0) {
+            required = left.chargedAtCall;
+            require(required > 1 && rawError.code == ScriptDiagnosticCode::None
+                    && fastAllocations + 3 <= rawAllocations,
+                "quota-bound immediate call avoids binding and argument buffer allocations");
+        } else if (scenario == 1) {
+            require(rawError.code == ScriptDiagnosticCode::HostError && left.chargedAtCall,
+                "throwing native call observes the same binding charge");
+        } else {
+            require(
+                rawError.code == ScriptDiagnosticCode::ResourceLimitExceeded && !left.chargedAtCall,
+                "insufficient binding and argument budget rejects before the native call");
+        }
+    }
     reflected.method("combine", [](const Receiver& receiver, int first, int second) {
         return receiver.value + first + second;
     });
@@ -1067,6 +1771,36 @@ void testImmediateReflectedMethodCall()
     result = optimized.runFunction(program, index, {live, Value{2}}, &error);
     require(result.is_undefined() && receiver.value == 0,
         "expired native receiver cannot invoke the member or property setter");
+
+    // A lookup may override a registered method per receiver. Never reuse
+    // the function observed at the previous invocation of this bytecode.
+    const Value overrideMethod{arp::reflection::function(
+        "overrideCombine", [](const Receiver& target, int first, int second) {
+            return target.value + first - second;
+        })};
+    reflected.method("__getitem__",
+        [overrideMethod](const Receiver& target, const arp::core::pmr::String& name) -> Value {
+            if (name != "combine")
+                return Value::undefined();
+            if (target.pose.x < 0)
+                throw std::runtime_error("native getter failure");
+            return target.pose.x == 0 ? overrideMethod : Value::undefined();
+        });
+    Receiver dynamic;
+    const auto dynamicRef = Value::native_reference(&dynamic);
+    for (int selector : {0, 1, -1, 0}) {
+        dynamic.pose.x = selector;
+        error = {};
+        result = optimized.runFunction(program, index, {dynamicRef, Value{2}}, &error);
+        if (selector < 0)
+            require(result.is_undefined() && error.code == ScriptDiagnosticCode::HostError
+                    && error.message == "field getter threw",
+                "getter diagnostics precede method binding");
+        else {
+            require(error.code == ScriptDiagnosticCode::None, "dynamic method lookup succeeds");
+            requireInt(result, selector == 0 ? 8 : 14, "getter or registered method selected");
+        }
+    }
 }
 
 void testBitwiseAndShift()
@@ -1281,6 +2015,126 @@ void testGeneratorFailedAwaitUnwindsCallerHandler(arp::core::storage::Storage st
     require(tryGetInt(vm.resumeGeneratorValue(*state, error), result) && result == 99
             && error.code == ScriptDiagnosticCode::None && state->done && polls == 2,
         "failed await unwinds into the generator caller handler without replay");
+}
+
+void testGlobalStorageBindingLifetime()
+{
+    auto program = arp::core::makeShared<Program>();
+    program->globalCount = 1;
+    Function& main = program->functions.emplace_back("main");
+    main.maxStack = 1;
+    main.code.emplace_back(Opcode::LoadGlobal, 0);
+    main.code.emplace_back(Opcode::Return, 1);
+    program->entry = 0;
+    program->funcIndex["main"] = 0;
+    arp::core::pmr::Vector<Value> shared{&arp::core::defaultCpuMemoryResource()};
+    shared.push_back(makeInt(9));
+    Vm vm;
+    vm.setSharedGlobals(&shared);
+    const auto expect = [&](int value) {
+        VmError error;
+        const auto result = vm.run(*program, &error);
+        require(error.code == ScriptDiagnosticCode::None, "bound global access succeeds");
+        requireInt(result, value, "global read follows the current program binding");
+    };
+    auto storage = arp::core::makeShared<ScriptModuleGlobalStorage>();
+    storage->values.push_back(makeInt(42));
+    storage->initialized = true;
+    std::weak_ptr<ScriptModuleGlobalStorage> previous = storage;
+    vm.setProgramGlobalStorage(program, storage);
+    storage.reset();
+    expect(42);
+    storage = arp::core::makeShared<ScriptModuleGlobalStorage>();
+    storage->values.push_back(makeInt(73));
+    storage->initialized = true;
+    vm.setProgramGlobalStorage(program, storage, true);
+    require(previous.expired(), "rebinding releases owned storage");
+    expect(73);
+    storage.reset();
+    expect(9);
+}
+
+void testProgramOwnerAcrossHostReentry()
+{
+    auto program = arp::core::makeShared<Program>();
+    program->globalCount = 1;
+    program->entry = 0;
+    program->funcIndex["main"] = 0;
+    auto& main = program->functions.emplace_back("main");
+    main.maxStack = 1;
+    main.code.emplace_back(Opcode::LoadGlobal, 0);
+    main.code.emplace_back(Opcode::CallValue, 0, 0);
+    main.code.emplace_back(Opcode::Return, 1);
+    main.id = "arp-fn:test/main";
+    program->functions.push_back(main);
+    program->functions.back().name = "inner";
+    program->functions.back().id = "arp-fn:test/inner";
+    program->funcIndex["inner"] = 1;
+    auto globals = arp::core::makeShared<ScriptModuleGlobalStorage>();
+    Vm vm;
+    vm.setProgramGlobalStorage(program, globals);
+    long outer = 0, inner = 0, restored = 0;
+    bool nested = false;
+    globals->values.push_back(Value{HostCallable{[&](const arp::core::pmr::Vector<Value>&) {
+        if (nested) {
+            inner = program.use_count();
+            return makeInt(37);
+        }
+        outer = program.use_count();
+        nested = true;
+        VmError error;
+        auto value = vm.runFunction(*program, 1, {}, &error);
+        nested = false;
+        restored = program.use_count();
+        require(error.code == ScriptDiagnosticCode::None, "nested host reentry succeeds");
+        return value;
+    }}});
+    VmError error;
+    VmTimingScope::Totals parent, child;
+    VmTimingScope::Entries entries{{"arp-fn:test/main", {}}, {"arp-fn:test/inner", {}}};
+    VmTimingScope::Entries wrong{{"arp-fn:test/moved", {}}};
+    const auto start = std::chrono::steady_clock::now();
+    {
+        VmTimingScope timing(parent, &entries);
+        {
+            VmTimingScope nestedTiming(child, &wrong);
+            vm.runProcedure(*program, 0, {}, error);
+        }
+        vm.runProcedure(*program, 0, {}, error);
+    }
+    const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now() - start)
+                             .count();
+    std::uint64_t accounted = 0;
+    for (const auto* costs : {&parent, &child}) {
+        require(costs->outside.visits == 1 && costs->entry.visits == 2
+                && costs->bytecode.visits == 2 && costs->host.visits == 2
+                && costs->reflection.visits == 0,
+            "nested scopes and host reentry count each call once");
+        accounted += costs->outside.nanoseconds + costs->entry.nanoseconds
+            + costs->bytecode.nanoseconds + costs->host.nanoseconds;
+    }
+    require(accounted <= static_cast<std::uint64_t>(elapsed), "elapsed time is not counted twice");
+    require(!wrong[0].totals.entry.visits && !wrong[0].totals.host.visits,
+        "unknown and mismatched function IDs are never attributed to stale entries");
+    for (const auto& row : entries)
+        require(row.totals.entry.visits == 1 && row.totals.bytecode.visits == 1
+                && row.totals.host.visits == 1 && row.totals.outside.visits == 0,
+            "reentry starts a new entry and restores its parent on return");
+    for (auto phase : {&VmTimingScope::Totals::entry,
+             &VmTimingScope::Totals::bytecode,
+             &VmTimingScope::Totals::host})
+        require((entries[0].totals.*phase).nanoseconds + (entries[1].totals.*phase).nanoseconds
+                == (parent.*phase).nanoseconds,
+            "entry costs exactly partition the enclosing scope");
+    require(error.code == ScriptDiagnosticCode::None, "bound procedure returns");
+    const auto idle = program.use_count();
+    requireInt(vm.runFunction(*program, 0, {}, &error), 37, "nested entry publishes its result");
+    require(parent.host.visits == 2 && child.host.visits == 2,
+        "unscoped calls cannot modify previous measurements");
+    require(
+        outer == idle + 1 && inner == outer + 1 && restored == outer && program.use_count() == idle,
+        "one retained program per active frame, restored on exit");
 }
 
 void testMetadataHostCallableWrongArity()
@@ -2025,16 +2879,112 @@ void testPointerAddressingParitySurface()
     }
 }
 
+void testInlineFloatOverwrite()
+{
+    using namespace arp;
+    auto compiled = test::buildInterpreter(
+        "class FloatingPointReceiver:\n"
+        "    x: float\n"
+        "    def __init__(self):\n        self.x = 1.0\n"
+        "def create() -> FloatingPointReceiver:\n    return FloatingPointReceiver()\n"
+        "def change(p: FloatingPointReceiver):\n    p.x = 2.75\n",
+        "float-write.arp",
+        "float-write");
+    ValidatedInterpreterProgram snapshot;
+    require(compiled.ok() && ValidatedInterpreterProgram::create(compiled.program, snapshot).ok(),
+        "float overwrite program validates");
+    if (!snapshot.valid())
+        return;
+    const auto& program = snapshot.program();
+    const int index = program.funcIndex.at("change");
+    auto made = runFunctionByName(snapshot, "create", {});
+    require(made.ok(), "float receiver constructs");
+    auto* receiver = made.value.ptr<reflection::instance>();
+    auto& field = receiver->slot("x");
+    core::pmr::Vector<Value> args{made.value};
+    Vm vm;
+    require(vm.bindProgram(snapshot).ok(), "bind float overwrite");
+    const auto run = [&] {
+        VmError err;
+        vm.runProcedure(program, index, args, err);
+        return err.code;
+    };
+    // The constructor may group its allocations; the first write must leave that group.
+    require(run() == ScriptDiagnosticCode::None && *field.ptr<double>() == 2.75,
+        "initial float write succeeds");
+    const auto* original = field.storageIdentity();
+    require(core::inspectCpuAllocationCharge(original).found, "standalone float storage");
+    *field.ptr<double>() = 1.25;
+    const auto before = core::defaultCpuAllocator().stats().allocationCount;
+    require(run() == ScriptDiagnosticCode::None && field.storageIdentity() == original
+            && *field.ptr<double>() == 2.75
+            && core::defaultCpuAllocator().stats().allocationCount == before,
+        "validated long-name receiver and inline field write allocate nothing after warmup");
+    *field.ptr<double>() = 3.25;
+    Value alias = field;
+    require(run() == ScriptDiagnosticCode::None
+            && field.storageIdentity() != alias.storageIdentity() && *alias.ptr<double>() == 3.25
+            && *field.ptr<double>() == 2.75,
+        "external alias retains the old value");
+
+    auto quota = core::makeShared<core::CpuMemoryQuota>();
+    vm.setMemoryQuota(quota);
+    require(run() == ScriptDiagnosticCode::None, "write under new quota");
+    const auto* charged = field.storageIdentity();
+    const auto owner = core::inspectCpuAllocationCharge(charged);
+    require(owner.found && owner.quota == quota.get(), "new owner receives a real allocation");
+    *field.ptr<double>() = 4.5;
+    quota->setLimitBytes(quota->liveBytes() + owner.sizeBytes - 1);
+    require(run() == ScriptDiagnosticCode::ResourceLimitExceeded
+            && field.storageIdentity() == charged && *field.ptr<double>() == 4.5,
+        "insufficient overlap leaves the original value intact");
+    quota->setLimitBytes(0);
+    require(run() == ScriptDiagnosticCode::None && field.storageIdentity() == charged
+            && *field.ptr<double>() == 2.75,
+        "successful retry keeps the same charged carrier");
+    const auto beforeRelease = quota->liveBytes();
+    vm.setMemoryQuota(nullptr);
+    require(run() == ScriptDiagnosticCode::None && field.storageIdentity() != charged
+            && !core::inspectCpuAllocationCharge(field.storageIdentity()).quota
+            && quota->liveBytes() + owner.sizeBytes == beforeRelease,
+        "returning to uncharged execution retires the carrier");
+    args[0] = makeInt(5);
+    require(
+        run() == ScriptDiagnosticCode::TypeMismatch, "borrowed receiver name still checks type");
+}
+
 void testConstructionSnapshotAndFieldSpans()
 {
-    auto compiled =
-        test::buildInterpreter("class FieldSpanPair:\n"
-                               "    left: float\n    right: float\n"
-                               "    def __init__(self, value: float):\n"
-                               "        self.left = value\n        self.right = value\n"
-                               "def build() -> FieldSpanPair:\n    return FieldSpanPair(2.5)\n",
-            "field-spans.arp",
-            "field-spans");
+    auto compiled = test::buildInterpreter(
+        "class FieldSpanPair:\n"
+        "    left: float\n    right: float\n    active: bool\n"
+        "    def __init__(self, value: float):\n"
+        "        self.left = value\n        self.right = value\n"
+        "    def read_left(self) -> float:\n        return self.left\n"
+        "class FieldSpanHolder:\n    target: FieldSpanPair\n    origin: float\n"
+        "    def read(self) -> float:\n        return self.target.left\n"
+        "    def via_local(self) -> float:\n"
+        "        var captured: float = self.target.left\n        return captured\n"
+        "    def select(self) -> float:\n"
+        "        if self.target.active:\n            return 1.0\n        return 2.0\n"
+        "    def inverse(self) -> bool:\n        return not self.target.active\n"
+        "    def distance(self) -> float:\n"
+        "        return self.target.left - self.target.right\n"
+        "    def offset(self) -> float:\n"
+        "        var dx: float = self.origin - self.target.left\n"
+        "        var dy: float = self.target.right - self.origin\n"
+        "        return dx + dy\n"
+        "    def scaled(self) -> float:\n"
+        "        var sum: float = self.target.left + self.target.right\n"
+        "        var product: float = self.origin * self.target.right\n"
+        "        return sum + product\n"
+        "    def step(self, dt: float) -> float:\n"
+        "        return self.target.right * dt\n"
+        "    def math(self) -> float:\n"
+        "        return (2.0 + self.target.left) * self.target.right - self.target.left\n"
+        "def build() -> FieldSpanPair:\n    return FieldSpanPair(2.5)\n",
+        "field-spans.arp",
+        "field-spans");
     require(compiled.ok(), "field span source compiles");
     if (!compiled.ok())
         return;
@@ -2063,6 +3013,217 @@ void testConstructionSnapshotAndFieldSpans()
     require(*right.ptr<double>() == 2.5, "float source materialization never introduces aliases");
     require(computeInterpreterBytecodeFingerprint(snapshot.program()) == fingerprint,
         "construction plans leave bytecode identity unchanged");
+    const int read = snapshot.program().methodSets.at("FieldSpanHolder").at("read");
+    const auto& instructions = snapshot.program().functions[read].code;
+    require(instructions.size() >= 3 && instructions[0].op == Opcode::LoadLocal
+            && instructions[1].op == Opcode::LoadField && instructions[2].op == Opcode::LoadField,
+        "nested field test exercises consecutive loads");
+    auto holder = ScriptSemanticRuntime::makeScriptInstance(
+        "FieldSpanHolder", {}, snapshot.fieldLayout("FieldSpanHolder"));
+    auto& target = holder.value.ptr<arp::reflection::instance>()->slot("target");
+    Vm reference, validated;
+    require(validated.bindProgram(snapshot).ok(), "nested fields bind snapshot");
+    reference.setMemoryQuota(arp::core::makeShared<arp::core::CpuMemoryQuota>(1u << 20));
+    validated.setMemoryQuota(arp::core::makeShared<arp::core::CpuMemoryQuota>(1u << 20));
+    const auto checkNested = [&](const Value* expected) {
+        for (int budget = 0; budget <= static_cast<int>(instructions.size()); ++budget) {
+            reference.setInstructionBudget(budget);
+            validated.setInstructionBudget(budget);
+            VmError a, b;
+            const auto raw = reference.runFunction(snapshot.program(), read, {holder.value}, &a);
+            const auto fast = validated.runFunction(snapshot.program(), read, {holder.value}, &b);
+            require(a.code == b.code && a.message == b.message && a.traceback == b.traceback,
+                "nested load preserves quota, instruction boundary and stale diagnostics");
+            if (a.code == ScriptDiagnosticCode::None)
+                require(expected && fast.storageIdentity() == expected->storageIdentity()
+                        && raw.storageIdentity() == fast.storageIdentity(),
+                    "nested field preserves the mutable result carrier");
+            if (budget == static_cast<int>(instructions.size()))
+                require((a.code == ScriptDiagnosticCode::None) == (expected != nullptr),
+                    "only a live defined field can complete a nested read");
+        }
+    };
+    checkNested(nullptr);
+    target = made.value;
+    checkNested(&left);
+    const int viaLocal = snapshot.program().methodSets.at("FieldSpanHolder").at("via_local");
+    const auto& localCode = snapshot.program().functions[viaLocal].code;
+    require(localCode.size() >= 4 && localCode[3].op == Opcode::StoreLocal,
+        "nested read is stored in a local");
+    for (int budget = 0; budget <= static_cast<int>(localCode.size()); ++budget) {
+        reference.setInstructionBudget(budget);
+        validated.setInstructionBudget(budget);
+        VmError a, b;
+        const auto raw = reference.runFunction(snapshot.program(), viaLocal, {holder.value}, &a);
+        const auto fast = validated.runFunction(snapshot.program(), viaLocal, {holder.value}, &b);
+        require(a.code == b.code && a.message == b.message && a.traceback == b.traceback,
+            "direct local store preserves partial instruction budgets");
+        if (budget == static_cast<int>(localCode.size()))
+            require(a.code == ScriptDiagnosticCode::None
+                    && raw.storageIdentity() == left.storageIdentity()
+                    && fast.storageIdentity() == raw.storageIdentity(),
+                "local assignment retains the actual field carrier");
+    }
+    const auto checkCondition = [&](const char* method, const bool* expected) {
+        const int entry = snapshot.program().methodSets.at("FieldSpanHolder").at(method);
+        const auto& code = snapshot.program().functions[entry].code;
+        const bool inverse = std::string_view(method) == "inverse";
+        require(code.size() > 3 && code[0].op == Opcode::LoadLocal
+                && code[1].op == Opcode::LoadField && code[2].op == Opcode::LoadField
+                && code[3].op == (inverse ? Opcode::Not : Opcode::JumpIfFalse),
+            "condition consumes the nested field immediately");
+        for (int budget = 0; budget <= static_cast<int>(code.size()); ++budget) {
+            reference.setInstructionBudget(budget);
+            validated.setInstructionBudget(budget);
+            VmError a, b;
+            const auto raw = reference.runFunction(snapshot.program(), entry, {holder.value}, &a);
+            const auto fast = validated.runFunction(snapshot.program(), entry, {holder.value}, &b);
+            require(a.code == b.code && a.message == b.message && a.traceback == b.traceback,
+                "field condition preserves every instruction boundary and diagnostic");
+            if (a.code == ScriptDiagnosticCode::None) {
+                if (inverse)
+                    require(expected && *fast.ptr<bool>() == !*expected
+                            && fast.storageIdentity() == raw.storageIdentity(),
+                        "logical not keeps the runtime boolean carrier");
+                else
+                    require(expected && *raw.ptr<double>() == *fast.ptr<double>()
+                            && *fast.ptr<double>() == (*expected ? 1.0 : 2.0),
+                        "both field branch outcomes agree");
+            }
+            if (budget == static_cast<int>(code.size()))
+                require((a.code == ScriptDiagnosticCode::None) == (expected != nullptr),
+                    "only live, convertible conditions succeed");
+        }
+    };
+    auto& active = pair->slot("active");
+    for (const char* method : {"select", "inverse"}) {
+        active = Value::undefined();
+        checkCondition(method, nullptr);
+        for (const bool enabled : {false, true}) {
+            active = Value{enabled ? 2.5 : 0.0};
+            checkCondition(method, &enabled);
+        }
+        active = Value{false};
+        auto alias = active;
+        for (const bool enabled : {false, true}) {
+            *alias.ptr<bool>() = enabled;
+            checkCondition(method, &enabled);
+            require(active.storageIdentity() == alias.storageIdentity()
+                    && *alias.ptr<bool>() == enabled,
+                "field condition observes alias writes and never changes the carrier");
+        }
+    }
+    const int math = snapshot.program().methodSets.at("FieldSpanHolder").at("math");
+    const int total = static_cast<int>(snapshot.program().functions[math].code.size());
+    const auto original = left.storageIdentity();
+    for (int budget = 0; budget <= total; ++budget) {
+        reference.setInstructionBudget(budget);
+        validated.setInstructionBudget(budget);
+        VmError a, b;
+        const auto raw = reference.runFunction(snapshot.program(), math, {holder.value}, &a);
+        const auto fast = validated.runFunction(snapshot.program(), math, {holder.value}, &b);
+        require(a.code == b.code && a.message == b.message && a.traceback == b.traceback,
+            "closed field arithmetic preserves every instruction budget boundary");
+        if (a.code == ScriptDiagnosticCode::None)
+            require(*fast.ptr<double>() == *raw.ptr<double>() && *fast.ptr<double>() == 15.5
+                    && fast.storageIdentity() != original,
+                "field arithmetic produces a fresh result");
+        if (budget == total)
+            require(a.code == ScriptDiagnosticCode::None, "field arithmetic completes");
+        require(left.storageIdentity() == original && *left.ptr<double>() == 7.0,
+            "closed arithmetic never mutates a borrowed field");
+    }
+    const auto checkPair = [&](const char* method,
+                               const arp::core::pmr::Vector<Value>& arguments,
+                               double expected,
+                               bool completes) {
+        const int entry = snapshot.program().methodSets.at("FieldSpanHolder").at(method);
+        const auto& body = snapshot.program().functions[entry].code;
+        require(body.size() >= 6 && body[0].op == Opcode::LoadLocal
+                && body[1].op == Opcode::LoadField && body[2].op == Opcode::LoadField
+                && body[3].op == Opcode::LoadLocal,
+            "paired read has a closed operand prefix");
+        for (int budget = 0; budget <= static_cast<int>(body.size()); ++budget) {
+            reference.setInstructionBudget(budget);
+            validated.setInstructionBudget(budget);
+            VmError a, b;
+            const auto raw = reference.runFunction(snapshot.program(), entry, arguments, &a);
+            const auto fast = validated.runFunction(snapshot.program(), entry, arguments, &b);
+            require(a.code == b.code && a.message == b.message && a.traceback == b.traceback,
+                "paired operands preserve every partial budget and lookup failure");
+            if (a.code == ScriptDiagnosticCode::None)
+                require(completes && *raw.ptr<double>() == expected
+                        && *fast.ptr<double>() == expected
+                        && fast.storageIdentity() != left.storageIdentity()
+                        && fast.storageIdentity() != right.storageIdentity(),
+                    "paired operands never expose a borrowed reference");
+            if (budget == static_cast<int>(body.size()))
+                require(
+                    (a.code == ScriptDiagnosticCode::None) == completes, "paired read completion");
+        }
+    };
+    checkPair("distance", {holder.value}, 4.5, true);
+    checkPair("step", {holder.value, Value{0.5}}, 1.25, true);
+    const auto offset = snapshot.program().methodSets.at("FieldSpanHolder").at("offset");
+    const auto& offsets = snapshot.program().functions[offset].code;
+    require(offsets.size() >= 14 && offsets[5].op == Opcode::Sub
+            && offsets[6].op == Opcode::StoreLocal && offsets[12].op == Opcode::Sub
+            && offsets[13].op == Opcode::StoreLocal,
+        "offset computes both field orders directly into locals");
+    auto& origin = holder.value.ptr<arp::reflection::instance>()->slot("origin");
+    const auto checkOffset = [&](bool completes, bool scaled = false) {
+        const int index =
+            scaled ? snapshot.program().methodSets.at("FieldSpanHolder").at("scaled") : offset;
+        const int count = static_cast<int>(snapshot.program().functions[index].code.size());
+        const auto original = origin.storageIdentity();
+        for (int budget = 0; budget <= count; ++budget) {
+            reference.setInstructionBudget(budget);
+            validated.setInstructionBudget(budget);
+            VmError a, b;
+            const auto raw = reference.runFunction(snapshot.program(), index, {holder.value}, &a);
+            const auto fast = validated.runFunction(snapshot.program(), index, {holder.value}, &b);
+            require(a.code == b.code && a.message == b.message && a.traceback == b.traceback
+                    && origin.storageIdentity() == original,
+                "local differences preserve partial-budget errors, lookup and source alias");
+            if (budget == count) {
+                require((a.code == ScriptDiagnosticCode::None) == completes,
+                    "only live and defined field chains complete");
+                if (completes)
+                    require(raw.is<double>() && fast.is<double>()
+                            && *raw.ptr<double>() == (scaled ? 12.625 : -4.5)
+                            && *fast.ptr<double>() == *raw.ptr<double>(),
+                        "mixed field carriers preserve operand order");
+            }
+        }
+    };
+    origin = left;
+    checkOffset(true);
+    origin = Value{1.25f};
+    checkOffset(true);
+    checkOffset(true, true);
+    origin = makeInt(5);
+    checkOffset(true);
+    origin = makeString(std::string_view("bad"));
+    checkOffset(false);
+    origin = Value::undefined();
+    checkOffset(false);
+    origin = Value{3.25};
+    const auto savedRight = right;
+    right = left;
+    checkPair("distance", {holder.value}, 0.0, true);
+    right = Value::undefined();
+    checkPair("distance", {holder.value}, 0.0, false);
+    checkOffset(false);
+    right = savedRight;
+    target = Value{arp::reflection::instance{pair->class_()}};
+    checkNested(nullptr);
+    target.ptr<arp::reflection::instance>()->slot("left") = right;
+    checkNested(&right);
+    target.ptr<arp::reflection::instance>()->invalidate();
+    checkOffset(false);
+    checkNested(nullptr);
+    checkCondition("select", nullptr);
+    checkCondition("inverse", nullptr);
     for (int cleanupCase = 0; cleanupCase < 2; ++cleanupCase) {
         // Overwriting a field may run native cleanup which reenters the same
         // instance and inserts a dynamic field. Match the reflection setter's
@@ -2146,6 +3307,33 @@ void testConstructionSnapshotAndFieldSpans()
                     require(rawValue.storageIdentity() == supplied.storageIdentity()
                             && fastValue.storageIdentity() == supplied.storageIdentity(),
                         "imported mutable float aliases survive field spans");
+            }
+            const int reader = snapshot.program().methodSets.at("FieldSpanPair").at("read_left");
+            raw.setMemoryQuota(arp::core::makeShared<arp::core::CpuMemoryQuota>(1u << 20));
+            fast.setMemoryQuota(arp::core::makeShared<arp::core::CpuMemoryQuota>(1u << 20));
+            baseline.ptr<arp::reflection::instance>()->__setitem__("left", supplied);
+            candidate.ptr<arp::reflection::instance>()->__setitem__("left", supplied);
+            for (bool stale : {false, true}) {
+                if (stale) {
+                    baseline.ptr<arp::reflection::instance>()->invalidate();
+                    candidate.ptr<arp::reflection::instance>()->invalidate();
+                }
+                VmError refError, spanError;
+                const auto ref = raw.runFunction(snapshot.program(), reader, {baseline}, &refError);
+                const auto span =
+                    fast.runFunction(snapshot.program(), reader, {candidate}, &spanError);
+                require(refError.code == spanError.code && refError.message == spanError.message
+                        && refError.traceback == spanError.traceback,
+                    "quota-bound field load preserves instruction and stale-instance failures");
+                if (refError.code == ScriptDiagnosticCode::None)
+                    require(!stale && span.storageIdentity() == ref.storageIdentity()
+                            && span.storageIdentity() == supplied.storageIdentity(),
+                        "quota-bound field load preserves dynamic and declared carrier identity");
+                if (budget == 7)
+                    require(spanError.code
+                            == (stale ? ScriptDiagnosticCode::HostError
+                                      : ScriptDiagnosticCode::None),
+                        "only live field receivers can succeed with full instruction budget");
             }
         }
     }
@@ -2420,6 +3608,87 @@ private:
     }
 };
 
+void testPublicArgumentReuse()
+{
+    const auto compiled =
+        test::buildInterpreter("def tick(dt: float, count: int) -> float:\n    return dt\n"
+                               "class Actor:\n    x: float\n"
+                               "def update(actor: Actor, dt: float) -> Actor:\n"
+                               "    actor.x = dt\n    return actor\n",
+            "public-arguments.arp",
+            "public-arguments");
+    ValidatedInterpreterProgram validated;
+    require(compiled.ok() && ValidatedInterpreterProgram::create(compiled.program, validated).ok(),
+        "typed entry point validates");
+    if (!validated.valid())
+        return;
+    auto storage = arp::core::makeShared<ExecutionStorageProbe>();
+    Vm vm(storage);
+    vm.setMemoryQuota(arp::core::makeShared<arp::core::CpuMemoryQuota>(1024 * 1024));
+    require(vm.bindProgram(validated).ok(), "bind typed entry point");
+    const auto& program = validated.program();
+    const auto index = program.funcIndex.at("tick");
+    arp::core::pmr::Vector<Value> args{makeInt(1), makeInt(2)};
+    VmError error;
+    const auto first = vm.runFunction(program, index, args, &error);
+    require(error.code == ScriptDiagnosticCode::None && first.is<double>()
+            && *first.ptr<double>() == 1.0 && args[0].is<int>(),
+        "typed entry normalizes without modifying the caller");
+    args[1] = makeBool(false);
+    vm.runFunction(program, index, args, &error);
+    require(error.code == ScriptDiagnosticCode::TypeMismatch
+            && error.message == "argument 2 argument does not match the function parameter type"
+            && args[0].is<int>() && args[1].is<bool>(),
+        "second argument failure preserves ordinal");
+    args[1] = makeInt(7);
+    const auto before = storage->calls;
+    for (int i = 0; i < 256; ++i) {
+        args[0] = makeInt(i);
+        VmError callError;
+        const auto value = vm.runFunction(program, index, args, &callError);
+        require(callError.code == ScriptDiagnosticCode::None && value.is<double>()
+                && *value.ptr<double>() == i,
+            "typed entry does not retain values after failure or return");
+    }
+    require(storage->calls == before, "warmed typed scalar calls do not allocate argument vectors");
+    const auto caller = arp::core::makeShared<arp::core::CpuMemoryQuota>(sizeof(Value));
+    bool refused = false;
+    {
+        arp::core::CpuMemoryQuotaScope scope(caller);
+        try {
+            VmError bounded;
+            vm.runFunction(program, index, args, &bounded);
+        } catch (const std::bad_alloc&) {
+            refused = true;
+        }
+    }
+    require(refused && !caller->liveBytes(),
+        "a warmed entry must not bypass the caller's argument storage quota");
+
+    const auto update = program.funcIndex.at("update");
+    auto receiver = ScriptSemanticRuntime::makeScriptInstance("Actor", {"x"});
+    auto other = ScriptSemanticRuntime::makeScriptInstance("OtherActor", {"x"});
+    require(receiver.ok() && other.ok(), "typed entry receivers");
+    for (int n = 0; n < 4; ++n) {
+        const bool correct = n % 2 == 0;
+        args[0] = correct ? receiver.value : other.value;
+        args[1] = makeFloat(n + 0.5);
+        VmError status;
+        const auto result = vm.runFunction(program, update, args, &status);
+        if (correct)
+            require(status.code == ScriptDiagnosticCode::None
+                    && result.storageIdentity() == args[0].storageIdentity()
+                    && *result.ptr<arp::reflection::instance>()->findSlot("x")->ptr<double>()
+                        == n + 0.5,
+                "typed entry mutates and returns the original receiver after a rejected call");
+        else
+            require(status.code == ScriptDiagnosticCode::TypeMismatch
+                    && status.message.find("argument 1") != arp::core::pmr::String::npos
+                    && other.value.ptr<arp::reflection::instance>()->findSlot("x")->is_undefined(),
+                "typed entry checks each class before executing the body");
+    }
+}
+
 void testPhysicalExecutionStorage()
 {
     namespace core = arp::core;
@@ -2569,7 +3838,11 @@ int main()
     try {
         testPhysicalExecutionStorage();
         testFunctionIndexBorrowedLookup();
+        testGlobalStorageBindingLifetime();
+        testProgramOwnerAcrossHostReentry();
+        testPublicArgumentReuse();
         testConstructionSnapshotAndFieldSpans();
+        testInlineFloatOverwrite();
         testContiguousFieldInitialization();
         testLocalNilComparison();
         testScalarArithmetic();
@@ -2592,7 +3865,11 @@ int main()
         std::printf("PASSED: testStringConcat\n");
         testReflectionMagicDispatch();
         std::printf("PASSED: testReflectionMagicDispatch\n");
+        testDiscardedEntryReturn();
+        testStaticReflectionArguments();
+        testInlineReflectionOperand();
         testImmediateReflectedMethodCall();
+        testReflectedFloatMembers();
         std::printf("PASSED: testImmediateReflectedMethodCall\n");
         testMakeInstanceUsesReflectedConstructor();
         std::printf("PASSED: testMakeInstanceUsesReflectedConstructor\n");

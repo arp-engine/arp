@@ -8,6 +8,7 @@
 #include <box2d/box2d.h>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <mutex>
 #include <stdexcept>
 
@@ -204,6 +205,7 @@ struct PhysicsWorld2D::Impl {
     const char* diagnostic = nullptr;
     bool terminal = false;
     std::uint64_t ticks = 0;
+    std::uint64_t completedShapeCasts = 0;
 
     Impl(const WorldConfig& d)
         : config(d), bodies(d.maxBodies), colliders(d.maxColliders), joints(d.maxJoints)
@@ -374,20 +376,79 @@ PhysicsWorld2D::~PhysicsWorld2D()
     reflection_.invalidate_native_reference();
 }
 
+int PhysicsQueryBuffer::count() const
+{
+    return static_cast<int>(records_.size());
+}
+
+PhysicsQueryHit PhysicsQueryBuffer::hit(int index) const
+{
+    if (index < 0 || static_cast<std::size_t>(index) >= records_.size())
+        throw std::out_of_range("ARP-PHYSICS2D-QUERY-INDEX");
+    return records_[static_cast<std::size_t>(index)];
+}
+
+PhysicsQueryHit PhysicsWorld2D::scriptHit(const QueryHit& hit) const
+{
+    PhysicsQueryHit value;
+    value.point = hit.point;
+    value.normal = hit.normal;
+    value.fraction = hit.fraction;
+    if (!objectId(hit.collider, value.objectId))
+        throw std::runtime_error("ARP-PHYSICS2D-QUERY-STALE");
+    return value;
+}
+
 reflection::hlist PhysicsWorld2D::scriptHits() const
 {
     reflection::hlist result;
     result.reserve(queryResults().size());
-    for (const auto& hit : queryResults()) {
-        PhysicsQueryHit value;
-        value.point = hit.point;
-        value.normal = hit.normal;
-        value.fraction = hit.fraction;
-        if (!objectId(hit.collider, value.objectId))
-            throw std::runtime_error("ARP-PHYSICS2D-QUERY-STALE");
-        result.emplace_back(value);
-    }
+    for (const auto& hit : queryResults())
+        result.emplace_back(scriptHit(hit));
     return result;
+}
+
+void PhysicsWorld2D::writeHits(bool succeeded, PhysicsQueryBuffer& output) const
+{
+    auto& records = output.records_;
+    records.clear();
+    if (!succeeded)
+        throw std::runtime_error(diagnostic());
+    const auto& hits = queryResults();
+    if (hits.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()))
+        throw std::runtime_error("ARP-PHYSICS2D-QUERY-CAPACITY");
+    // Query admission already enforced maxQueryResults. Grow only to an
+    // observed count, and never expose a prefix if a handle has gone stale.
+    records.reserve(hits.size());
+    try {
+        for (const auto& hit : hits)
+            records.push_back(scriptHit(hit));
+    } catch (...) {
+        records.clear();
+        throw;
+    }
+}
+
+void PhysicsWorld2D::overlap_into(
+    const ShapeDesc& s, core::Vec2 p, float a, CollisionFilter f, PhysicsQueryBuffer& output)
+{
+    writeHits(overlap(s, p, a, f), output);
+}
+
+void PhysicsWorld2D::shape_cast_into(const ShapeDesc& s,
+    core::Vec2 p,
+    float a,
+    core::Vec2 t,
+    CollisionFilter f,
+    PhysicsQueryBuffer& output)
+{
+    writeHits(shapeCast(s, p, a, t, f), output);
+}
+
+void PhysicsWorld2D::raycast_into(
+    core::Vec2 p, core::Vec2 t, CollisionFilter f, PhysicsQueryBuffer& output)
+{
+    writeHits(raycast(p, t, f), output);
 }
 
 reflection::hlist PhysicsWorld2D::overlap_hits(
@@ -892,7 +953,10 @@ bool PhysicsWorld2D::shapeCast(const ShapeDesc& shape,
         return p.fail("ARP-PHYSICS2D-QUERY-CONFIG");
     auto proxy = p.proxy(shape, position, angle);
     b2World_CastShape(p.world, &proxy, native(translation), queryFilter(f), Impl::castCallback, &p);
-    return p.finishQuery();
+    if (!p.finishQuery())
+        return false;
+    ++p.completedShapeCasts;
+    return true;
 }
 
 const core::pmr::Vector<QueryHit>& PhysicsWorld2D::queryResults() const
@@ -913,6 +977,7 @@ PhysicsTelemetry PhysicsWorld2D::telemetry() const
         impl_->ticks,
         bytes.load(),
         peak.load(),
-        allocations.load()};
+        allocations.load(),
+        impl_->completedShapeCasts};
 }
 } // namespace arp::physics2d

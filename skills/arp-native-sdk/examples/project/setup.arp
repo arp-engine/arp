@@ -1,0 +1,13 @@
+from arp_scene import GameObject, main_scene
+
+var reward: int = 42
+
+def setup():
+    var marker: GameObject = main_scene.create_object_ref("Checkpoint")
+    marker.set_active(false)
+    reward = 73
+
+def create() -> int:
+    var actor: GameObject = main_scene.create_object_ref("Actor")
+    actor.set_active(false)
+    return reward

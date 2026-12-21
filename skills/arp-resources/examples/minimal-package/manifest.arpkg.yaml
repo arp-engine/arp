@@ -1,0 +1,15 @@
+format: ArpInternalAssetPackage
+version: 1
+name: "Example Material"
+status: Contract Complete
+closure:
+  contractVersion: "resource.package.closure/v1"
+  path: "closure.arpkg.yaml"
+entries:
+  - resourceId: 33c5dcdf-4f06-482a-94eb-26baf7c937fb
+    resourceType: MaterialResource
+    alias: material/example
+    envelopePath: resources/material.arpres.yaml
+    status: Contract Complete
+    contentHash: 1270703289
+    dependencies: []

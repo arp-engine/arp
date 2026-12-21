@@ -32,12 +32,9 @@ public:
 
 private:
     const rhi::GpuDevice* ownerDevice_ = nullptr;
-    core::UniquePtr<rhi::GpuTexture> colorTarget_;
+    core::SharedPtr<rhi::GpuTexture> colorTarget_;
     core::UniquePtr<rhi::GpuTexture> depthTarget_;
-    core::UniquePtr<rhi::GpuTextureView> colorView_;
-    core::UniquePtr<rhi::GpuSampler> sampler_;
-    core::UniquePtr<rhi::DescriptorArena> descriptorArena_;
-    core::UniquePtr<rhi::DescriptorSet> guiDescriptorSet_;
+    core::UniquePtr<renderer::GuiExternalImage> guiImage_;
 };
 
 } // namespace arp::editor

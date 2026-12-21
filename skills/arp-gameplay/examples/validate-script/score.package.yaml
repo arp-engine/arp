@@ -1,0 +1,22 @@
+type: arp.script.aot-package/v1
+package: score
+version: 1
+platforms: [windows]
+budget:
+  instructions: 100000
+  recursion: 8
+  frame-values: 1024
+  container-values: 4096
+  call-arguments: 128
+  continuation-frames: 128
+  memory-bytes: 1048576
+contracts:
+  dependency-graph-hash: sha256:5406c2a307aab511d1e6f86c0074aa2109c800e847feb22a913dda4c32e1d221
+  reflection-registry-hash: sha256:de438e8cedcbf984e8e2d952f3ce90d13aecc9c5d3996e879582fd7c3d9a6880
+  host-contract-hash: sha256:1d0b72fb08c477507cc7701b4c8e0cfdff7a99ae54cc6f652ab0468e2b1580d1
+modules:
+  - id: score
+    version: 1
+    source: score.arp
+    entries: [add_points]
+    dependencies: []

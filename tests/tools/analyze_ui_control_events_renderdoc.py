@@ -54,7 +54,7 @@ def main():
     if before[:2] != after[:2]:
         raise RuntimeError("capture extents differ")
     width, height = before[:2]
-    # Regions come directly from examples/ui/control_events.arpui, not image heuristics.
+    # Regions come directly from skills/arp-ui/examples/control_events.arpui, not image heuristics.
     regions = [("button_status", 220, 20, 480, 36),
                ("slider_status", 220, 85, 480, 36),
                ("text_status", 220, 150, 480, 36),

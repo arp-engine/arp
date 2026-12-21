@@ -56,6 +56,7 @@ function(arp_add_native_gui_shader_source_validation)
         VERBATIM)
     add_custom_target(arp_native_gui_shader_source_fixture DEPENDS "${publication}")
     add_executable(arp_renderer_prepared_shader_tests tests/contract/renderer_prepared_shader_tests.cpp)
+    target_link_libraries(arp_renderer_prepared_shader_tests PRIVATE arp_2d_renderer)
     target_include_directories(arp_renderer_prepared_shader_tests PRIVATE . src)
     if(APPLE)
         target_link_libraries(arp_renderer_prepared_shader_tests PRIVATE

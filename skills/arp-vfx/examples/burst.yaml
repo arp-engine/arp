@@ -1,0 +1,7 @@
+type: arp.burst-preview/1
+capacity: 16
+burstCount: 8
+lifetimeSeconds: 0.25
+stepSeconds: 0.125
+steps: 4
+seed: 42

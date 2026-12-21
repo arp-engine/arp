@@ -116,10 +116,18 @@ PoolHandle AtomicFileService::replace(
 PoolHandle AtomicFileService::replaceIfUnchanged(
     pmr::String path, pmr::Vector<std::uint8_t> bytes, FileReplacePrecondition expected)
 {
+    return replaceIfUnchanged(std::move(path), std::move(bytes), std::move(expected), nullptr);
+}
+
+PoolHandle AtomicFileService::replaceIfUnchanged(pmr::String path,
+    pmr::Vector<std::uint8_t> bytes,
+    FileReplacePrecondition expected,
+    FileContentValidator validator)
+{
     return submit(AtomicFileOperation::Replace,
         std::move(path),
         std::move(bytes),
-        nullptr,
+        validator,
         std::move(expected));
 }
 
@@ -218,11 +226,13 @@ runtime::WorkStatus AtomicFileService::execute(void* data)
                         result.diagnostic = "ARP-FILE-PRECONDITION-CHANGED";
                         return runtime::WorkStatus::Failed;
                     }
+                    if (request.validator && !request.validator(previous.bytes, result.diagnostic))
+                        return runtime::WorkStatus::Failed;
                 }
             }
             if (request.validator && !request.validator(result.bytes, result.diagnostic))
                 return runtime::WorkStatus::Failed;
-            if (exists && request.validator) {
+            if (exists && request.validator && !request.expected) {
                 auto previous = readBinaryFile(path, request.maxBytes);
                 if (!previous.success) {
                     result.diagnostic = previous.diagnostics;

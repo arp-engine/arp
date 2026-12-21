@@ -1,0 +1,17 @@
+{
+  "radius": 0.35,
+  "steps": ["down", "right"],
+  "expectX": 6.5,
+  "expectY": 2.5,
+  "expectBlocked": 0,
+  "portal": {
+    "destinationId": "8df20518-b4e9-4efc-9b21-8e9b2c420008",
+    "sensorRadius": 0.35,
+    "wallMask": 2,
+    "objective": {
+      "id": "Exit",
+      "spriteId": "8df20518-b4e9-4efc-9b21-8e9b2c420005",
+      "sensorRadius": 0.35
+    }
+  }
+}

@@ -290,15 +290,15 @@ public:
         RenderResourceKind kind,
         RenderResourceValidation validation = RenderResourceValidation::Published) const
     {
-        if (!owned() || !lease.valid(kind) || !validData(*lease.data))
-            return false;
-        if (lease.storageSlot >= versions_.size())
+        if (!owned() || !lease.id.valid() || !lease.data || lease.storageSlot >= versions_.size())
             return false;
         const auto& version = versions_[lease.storageSlot];
         const auto id = version.id;
         if (!version.active || id.slot != lease.id.slot || id.generation != lease.id.generation
-            || id.version != lease.id.version || version.data.lock() != lease.data
-            || version.data.owner_before(lease.data) || lease.data.owner_before(version.data))
+            || id.version != lease.id.version || version.data.owner_before(lease.data)
+            || lease.data.owner_before(version.data) || version.identity != lease.data.get())
+            return false;
+        if (lease.data->kind() != kind || !validData(*lease.data))
             return false;
         if (version.published)
             return true;
@@ -383,7 +383,7 @@ private:
         const auto storage = freeVersions_.back();
         freeVersions_.pop_back();
         const auto bytes = data->ownedBytes();
-        versions_[storage] = {id, data, bytes, true, published, !published};
+        versions_[storage] = {id, data, data.get(), bytes, true, published, !published};
         liveBytes_ += bytes;
         return {id, std::move(data), storage};
     }
@@ -412,6 +412,9 @@ private:
     struct Version {
         RenderResourceId id;
         std::weak_ptr<const RenderResourceData> data;
+        // Comparison only. A matching strong owner in the lease proves
+        // liveness without acquiring and releasing a second strong reference.
+        const RenderResourceData* identity = nullptr;
         std::size_t bytes = 0;
         bool active = false;
         bool published = false;

@@ -2,10 +2,15 @@
 
 #include "reflection/db.h"
 #include "scene/scene.h"
+#include "scene/script_behavior_component.h"
 
 namespace arp::scene {
 
-Component::Component() : reflectionObject_(arp::reflection::object::native_reference(this))
+Component::Component() : Component(UpdateHooks{true, true, true})
+{}
+
+Component::Component(UpdateHooks updates)
+    : updates_(updates), reflectionObject_(arp::reflection::object::native_reference(this))
 {}
 
 Component::~Component()
@@ -23,6 +28,8 @@ void Component::setEnabled(bool enabled)
 {
     if (enabled_ != enabled) {
         notifyRenderContextChanged();
+        if (owner_ && owner_->scene())
+            owner_->scene()->lifecycleDirty_ = true;
         enabled_ = enabled;
     }
 }
@@ -30,7 +37,10 @@ void Component::setEnabled(bool enabled)
 void Component::bindNativeReflectionObject()
 {
     auto* mostDerived = dynamic_cast<void*>(this);
-    auto* dynamicClass = arp::reflection::db::instance().find_class(scriptTypeName());
+    // A script class name identifies the script instance, not its native receiver.
+    auto* dynamicClass = dynamic_cast<ScriptBehaviorComponent*>(this)
+        ? arp::reflection::class_of<ScriptBehaviorComponent>()
+        : arp::reflection::db::instance().find_class(scriptTypeName());
     if (dynamicClass == nullptr) {
         dynamicClass = arp::reflection::class_of<Component>();
     }

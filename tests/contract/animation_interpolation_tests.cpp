@@ -1,4 +1,6 @@
 #include "animation/animation.h"
+#include "animation/animator_controller.h"
+#include "animation/blend_tree.h"
 #include "animation/skinned_mesh_player.h"
 #include "assets/avatar_retargeter.h"
 #include "core/diagnostics/diagnostic_error.h"
@@ -28,6 +30,61 @@ animation::AnimationClip rotation(Mode mode = Mode::GltfLinear)
     auto clip = std::move(asset.clips.front());
     clip.channels.front().interpolation = mode;
     return clip;
+}
+
+void skinnedBlendContracts()
+{
+    auto asset = makeRuntimeAsset(Mode::GltfLinear);
+    asset.bindPose[0].translation = {0, 2, 0};
+    animation::Joint child;
+    child.name = "Child";
+    child.parentIndex = 0;
+    asset.skeleton.joints.push_back(child);
+    asset.bindPose.push_back({{0, 3, 0}});
+    asset.clips.resize(2);
+    for (unsigned i = 0; i < 2; ++i) {
+        auto& clip = asset.clips[i];
+        clip.name = i ? "Lift" : "Rise";
+        clip.durationSeconds = i ? 2.f : 1.f;
+        clip.channels.resize(1);
+        auto& channel = clip.channels.front();
+        channel.jointIndex = i;
+        channel.targetPath = "translation";
+        channel.interpolation = Mode::GltfLinear;
+        channel.keyframes = {{0.f, {{0, 0, 0}}}, {clip.durationSeconds, {{0, i ? 10.f : 8.f, 0}}}};
+    }
+    animation::AnimatorControllerAsset controller;
+    controller.defaultStateName = "Motion";
+    controller.states.push_back({"Motion", "Rise", 1});
+    controller.parameters.push_back({"Amount", animation::AnimatorParameterType::Float});
+    controller.parameters.push_back({"Flag", animation::AnimatorParameterType::Bool});
+    animation::AnimatorControllerRuntime runtime(controller);
+    animation::BlendTree1D tree;
+    tree.parameter = "Amount";
+    tree.nodes = {{&asset.clips[0], 0}, {&asset.clips[1], 1}};
+    animation::SkinnedMeshPlayer player(asset);
+    assert(runtime.setFloat("Amount", .5f));
+    runtime.advance(.5f);
+    const auto before = core::defaultCpuAllocator().stats().allocationCount;
+    assert(!player.updateBlendTree(tree, runtime));
+    // Root averages 4 and bind 2. Child averages bind 3 and 5, then inherits root.
+    near(animation::transformPoint(player.modelPose()[0], {}).y, 3);
+    near(animation::transformPoint(player.modelPose()[1], {}).y, 7);
+    assert(core::defaultCpuAllocator().stats().allocationCount == before);
+    assert(runtime.setFloat("Amount", 1));
+    assert(!player.updateBlendTree(tree, runtime));
+    near(animation::transformPoint(player.modelPose()[0], {}).y, 2);
+    near(animation::transformPoint(player.modelPose()[1], {}).y, 7);
+    tree.parameter = "Flag";
+    assert(std::string_view(player.updateBlendTree(tree, runtime)) == "ANIMATION-BLEND-PARAMETER");
+    tree.parameter = "Amount";
+    auto foreign = asset.clips[0];
+    tree.nodes[0].clip = &foreign;
+    assert(std::string_view(player.updateBlendTree(tree, runtime)) == "ANIMATION-BLEND-RIG");
+    tree.nodes[0].clip = &asset.clips[0];
+    tree.nodes[1].threshold = NAN;
+    assert(!tree.valid() && player.updateBlendTree(tree, runtime));
+    near(animation::transformPoint(player.modelPose()[0], {}).y, 2);
 }
 
 void mathContracts()
@@ -591,6 +648,7 @@ int main(int argc, char** argv)
     const auto before = core::defaultCpuAllocator().stats();
     const int cycles = argc > 2 ? 20 : 1;
     for (int i = 0; i < cycles; ++i) {
+        skinnedBlendContracts();
         samplingContracts();
         failureContracts();
         retargetContracts();

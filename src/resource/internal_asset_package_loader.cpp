@@ -121,8 +121,12 @@ public:
         if (!admission(this))
             return;
         ++result.telemetry.plans;
-        auto planned = InternalAssetPackageReader().planSourceReads(
-            request.directory, context(), request.budget, request.codecs);
+        auto planned = InternalAssetPackageReader().planSourceReads(request.directory,
+            context(),
+            request.budget,
+            request.codecs,
+            AssetPackageReadPhase::Complete,
+            request.requiredClosurePath);
         if (!planned.success) {
             result.resource.diagnostics = std::move(planned.diagnostics);
             fail(FileIoStatus::InvalidRequest, "PACKAGE-IO-PLAN");

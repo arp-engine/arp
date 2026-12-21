@@ -1,4 +1,5 @@
 #include "renderer/gui/gui_ordered_renderer.h"
+#include "renderer/ui/gui_renderer.h"
 #include "rhi/backends/null/null_backend.h"
 
 #include <cassert>
@@ -28,6 +29,11 @@ int main()
         assert(!renderer::buildGuiDrawPlan(commands, {64, 32}, renderer::GuiCoordinateMapping{})
                 .success);
         auto device = rhi::createNullDevice();
+        renderer::GuiRenderer gui(*device);
+        render_graph::FrameGraph graph(*device);
+        auto pass = graph.addPass("UnpreparedGui");
+        const auto inputs = gui.declareGraphInputs(graph, pass);
+        assert(!inputs.success && inputs.diagnostics == "GUI-GRAPH-NOT-READY");
         renderer::GuiOrderedRenderer ordered(*device);
         assert(!ordered.create({}).success && !ordered.readyForFrame(0));
         assert(!ordered.registerTexture({}).success);

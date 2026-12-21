@@ -5,7 +5,7 @@
 #include "3d/components.h"
 #include "assets/glb_importer_common.h"
 #include "assets/image_decoder.h"
-#include "editor/viewport/editor_gltf_material_mapping.h"
+#include "core/io/filesystem_path.h"
 #include "editor/viewport/editor_scene_component_gizmos.h"
 #include "editor/viewport/editor_scene_viewport_contract.h"
 #include "editor/viewport/editor_scene_viewport_frame_builder.h"
@@ -13,13 +13,12 @@
 #include "editor/viewport/editor_scene_viewport_mesh_cache.h"
 #include "editor/viewport/editor_scene_viewport_resource_resolver.h"
 #include "editor/viewport/editor_scene_viewport_session.h"
-#include "editor/viewport/editor_scene_viewport_texture_admission.h"
 #include "editor/viewport/editor_scene_viewport_texture_cache.h"
-#include "editor/viewport/editor_scene_viewport_texture_source.h"
 #include "editor/workspace/editor_scene_document.h"
 #include "physics/3d/physics_types.h"
 #include "renderer/gui/gui_rhi_draw_commands.h"
 #include "renderer/materials/texture_upload.h"
+#include "resource/gltf_material_resources.h"
 #include "resource/mesh_asset_resources.h"
 #include "resource/prefab_asset_resources.h"
 #include "resource/terrain_asset_resource.h"
@@ -639,10 +638,10 @@ int main()
         resource::ShaderPackageResource shader;
         shader.materialInterfaceContract = resource::kPbrMetallicRoughnessContract;
         shader.materialInterfaceVersion = resource::kPbrMetallicRoughnessContractVersion;
-        const auto mapped = editor::mapGltfPbrMaterial(
+        const auto mapped = resource::mapGltfPbrMaterial(
             imported, textures, textureIds, kSourceId, kShaderId, shader);
         assert(mapped.success);
-        assert(mapped.diagnostic == editor::EditorGltfMaterialMappingDiagnostic::None);
+        assert(mapped.diagnostic == resource::GltfMaterialMappingDiagnostic::None);
         assert(mapped.material.sourceResourceId == kSourceId);
         assert(mapped.material.shaderPackageId == kShaderId);
         assert(mapped.material.baseColorR == 0.2f);
@@ -653,66 +652,67 @@ int main()
         assert(mapped.material.alphaCutoff == 0.4f);
         assert(mapped.material.doubleSided);
         assert(mapped.material.baseColorTextureId == kTextureId);
+        assert(mapped.material.textureBindingCount == 1);
 
         auto incompleteMetadata = imported;
         incompleteMetadata.hasCompleteMaterialImportMetadata = false;
-        auto rejected = editor::mapGltfPbrMaterial(
+        auto rejected = resource::mapGltfPbrMaterial(
             incompleteMetadata, textures, textureIds, kSourceId, kShaderId, shader);
         assert(rejected.diagnostic
-            == editor::EditorGltfMaterialMappingDiagnostic::MaterialMetadataIncomplete);
+            == resource::GltfMaterialMappingDiagnostic::MaterialMetadataIncomplete);
 
         auto invalidReference = imported;
         invalidReference.baseColorTexture = 1;
-        rejected = editor::mapGltfPbrMaterial(
+        rejected = resource::mapGltfPbrMaterial(
             invalidReference, textures, textureIds, kSourceId, kShaderId, shader);
         assert(!rejected.success);
         assert(rejected.diagnostic
-            == editor::EditorGltfMaterialMappingDiagnostic::InvalidTextureReference);
+            == resource::GltfMaterialMappingDiagnostic::InvalidTextureReference);
 
         auto unsupportedUv = imported;
         unsupportedUv.baseColorTextureCoordinateSet = 1;
-        rejected = editor::mapGltfPbrMaterial(
+        rejected = resource::mapGltfPbrMaterial(
             unsupportedUv, textures, textureIds, kSourceId, kShaderId, shader);
         assert(rejected.diagnostic
-            == editor::EditorGltfMaterialMappingDiagnostic::UnsupportedTextureCoordinateSet);
+            == resource::GltfMaterialMappingDiagnostic::UnsupportedTextureCoordinateSet);
 
         auto explicitSampler = textures;
         explicitSampler[0].sampler = 0;
-        rejected = editor::mapGltfPbrMaterial(
+        rejected = resource::mapGltfPbrMaterial(
             imported, explicitSampler, textureIds, kSourceId, kShaderId, shader);
         assert(rejected.diagnostic
-            == editor::EditorGltfMaterialMappingDiagnostic::UnsupportedTextureSampler);
+            == resource::GltfMaterialMappingDiagnostic::UnsupportedTextureSampler);
 
         auto unsupportedExtension = imported;
         unsupportedExtension.clearcoatFactor = 0.5f;
-        rejected = editor::mapGltfPbrMaterial(
+        rejected = resource::mapGltfPbrMaterial(
             unsupportedExtension, textures, textureIds, kSourceId, kShaderId, shader);
         assert(rejected.diagnostic
-            == editor::EditorGltfMaterialMappingDiagnostic::UnsupportedMaterialSemantics);
+            == resource::GltfMaterialMappingDiagnostic::UnsupportedMaterialSemantics);
 
         unsupportedExtension = imported;
         unsupportedExtension.hasUnsupportedMaterialExtensions = true;
-        rejected = editor::mapGltfPbrMaterial(
+        rejected = resource::mapGltfPbrMaterial(
             unsupportedExtension, textures, textureIds, kSourceId, kShaderId, shader);
         assert(rejected.diagnostic
-            == editor::EditorGltfMaterialMappingDiagnostic::UnsupportedMaterialSemantics);
+            == resource::GltfMaterialMappingDiagnostic::UnsupportedMaterialSemantics);
 
         core::pmr::Vector<core::pmr::String> incompleteTextureIds{
             &core::defaultCpuMemoryResource()};
-        rejected = editor::mapGltfPbrMaterial(
+        rejected = resource::mapGltfPbrMaterial(
             imported, textures, incompleteTextureIds, kSourceId, kShaderId, shader);
         assert(rejected.diagnostic
-            == editor::EditorGltfMaterialMappingDiagnostic::TextureTableSizeMismatch);
+            == resource::GltfMaterialMappingDiagnostic::TextureTableSizeMismatch);
 
-        rejected = editor::mapGltfPbrMaterial(
+        rejected = resource::mapGltfPbrMaterial(
             imported, textures, textureIds, "not-a-uuid", kShaderId, shader);
-        assert(rejected.diagnostic == editor::EditorGltfMaterialMappingDiagnostic::MissingIdentity);
+        assert(rejected.diagnostic == resource::GltfMaterialMappingDiagnostic::MissingIdentity);
 
         shader.materialInterfaceVersion++;
-        rejected = editor::mapGltfPbrMaterial(
+        rejected = resource::mapGltfPbrMaterial(
             imported, textures, textureIds, kSourceId, kShaderId, shader);
-        assert(rejected.diagnostic
-            == editor::EditorGltfMaterialMappingDiagnostic::InvalidShaderInterface);
+        assert(
+            rejected.diagnostic == resource::GltfMaterialMappingDiagnostic::InvalidShaderInterface);
     }
 
     {
@@ -746,10 +746,10 @@ int main()
         texture.alpha = sourcePixels.image.alpha;
         core::StableHash64 emptyTextureFingerprint;
         texture.appendContentFingerprint(emptyTextureFingerprint);
-        const auto decoded = editor::decodeEditorViewportTextureSource(
+        const auto decoded = resource::decodeGltfTextureSource(
             texture, 0u, textureTable, imageTable, textureIds, 16u * 1024u * 1024u);
         assert(decoded.success);
-        assert(decoded.diagnostic == editor::EditorViewportTextureSourceDiagnostic::None);
+        assert(decoded.diagnostic == resource::GltfTextureSourceDiagnostic::None);
         assert(texture.decodedWidth == sourcePixels.image.width);
         assert(texture.decodedHeight == sourcePixels.image.height);
         assert(texture.decodedHasAlpha == sourcePixels.image.alpha);
@@ -767,46 +767,43 @@ int main()
         assert(decodedTextureFingerprint.value() != emptyTextureFingerprint.value());
 
         const auto pixelCount = texture.decodedRgba8.size();
-        const auto overBudget = editor::decodeEditorViewportTextureSource(
+        const auto overBudget = resource::decodeGltfTextureSource(
             texture, 0u, textureTable, imageTable, textureIds, 4u);
-        assert(overBudget.diagnostic
-            == editor::EditorViewportTextureSourceDiagnostic::ImageDecodeFailed);
+        assert(overBudget.diagnostic == resource::GltfTextureSourceDiagnostic::ImageDecodeFailed);
         assert(texture.decodedRgba8.size() == pixelCount);
 
         auto mismatchedMime = imageTable;
         mismatchedMime[0].mimeType = "image/jpeg";
-        const auto mimeFailure = editor::decodeEditorViewportTextureSource(
+        const auto mimeFailure = resource::decodeGltfTextureSource(
             texture, 0u, textureTable, mismatchedMime, textureIds, 16u * 1024u * 1024u);
-        assert(mimeFailure.diagnostic
-            == editor::EditorViewportTextureSourceDiagnostic::ImageDecodeFailed);
+        assert(mimeFailure.diagnostic == resource::GltfTextureSourceDiagnostic::ImageDecodeFailed);
         assert(mimeFailure.detail == "image MIME type does not match encoded payload");
 
         auto invalidBinding = textureTable;
         invalidBinding[0].sourceImage = assets::invalidImportedImageIndex;
-        const auto missingImage = editor::decodeEditorViewportTextureSource(
+        const auto missingImage = resource::decodeGltfTextureSource(
             texture, 0u, invalidBinding, imageTable, textureIds, 16u * 1024u * 1024u);
-        assert(missingImage.diagnostic
-            == editor::EditorViewportTextureSourceDiagnostic::InvalidImageBinding);
+        assert(
+            missingImage.diagnostic == resource::GltfTextureSourceDiagnostic::InvalidImageBinding);
         assert(texture.decodedRgba8.size() == pixelCount);
 
         auto mismatchedIds = textureIds;
         mismatchedIds[0] = kMaterialId;
-        const auto wrongId = editor::decodeEditorViewportTextureSource(
+        const auto wrongId = resource::decodeGltfTextureSource(
             texture, 0u, textureTable, imageTable, mismatchedIds, 16u * 1024u * 1024u);
-        assert(wrongId.diagnostic
-            == editor::EditorViewportTextureSourceDiagnostic::InvalidTextureBinding);
+        assert(wrongId.diagnostic == resource::GltfTextureSourceDiagnostic::InvalidTextureBinding);
 
         texture.srgb = false;
-        const auto wrongColorSpace = editor::decodeEditorViewportTextureSource(
+        const auto wrongColorSpace = resource::decodeGltfTextureSource(
             texture, 0u, textureTable, imageTable, textureIds, 16u * 1024u * 1024u);
         assert(wrongColorSpace.diagnostic
-            == editor::EditorViewportTextureSourceDiagnostic::ColorSpaceMismatch);
+            == resource::GltfTextureSourceDiagnostic::ColorSpaceMismatch);
         texture.srgb = true;
         texture.alpha = !sourcePixels.image.alpha;
-        const auto wrongAlpha = editor::decodeEditorViewportTextureSource(
+        const auto wrongAlpha = resource::decodeGltfTextureSource(
             texture, 0u, textureTable, imageTable, textureIds, 16u * 1024u * 1024u);
-        assert(wrongAlpha.diagnostic
-            == editor::EditorViewportTextureSourceDiagnostic::AlphaMetadataMismatch);
+        assert(
+            wrongAlpha.diagnostic == resource::GltfTextureSourceDiagnostic::AlphaMetadataMismatch);
     }
 
     {
@@ -830,12 +827,22 @@ int main()
         assert(mesh.get()->textureResourceIds()[0]
             != resource::deriveResourceUuid(kMeshId, "TextureResource/glb", std::uint64_t{1u}));
         const auto sourceGeneration = importedResources.generationOf(kMeshId);
-        const auto stale = editor::admitEditorViewportGlbTextures(
+        resource::ResourceManager secondManager;
+        assert(secondManager
+                .loadResource(
+                    core::makeUnique<resource::MeshAssetResource>(text(kMeshId), meshPath))
+                .success);
+        const auto foreign = resource::admitGlbTextures(
+            secondManager, *mesh.get(), secondManager.generationOf(kMeshId), 16u * 1024u * 1024u);
+        assert(!foreign.success
+            && foreign.diagnostic == resource::GltfTextureAdmissionDiagnostic::SourceNotReady);
+        assert(!secondManager.find<resource::TextureResource>(mesh.get()->textureResourceIds()[0])
+                .ready());
+        const auto stale = resource::admitGlbTextures(
             importedResources, *mesh.get(), sourceGeneration + 1u, 16u * 1024u * 1024u);
         assert(!stale.success);
-        assert(
-            stale.diagnostic == editor::EditorViewportTextureAdmissionDiagnostic::SourceNotReady);
-        const auto admitted = editor::admitEditorViewportGlbTextures(
+        assert(stale.diagnostic == resource::GltfTextureAdmissionDiagnostic::SourceNotReady);
+        const auto admitted = resource::admitGlbTextures(
             importedResources, *mesh.get(), sourceGeneration, 16u * 1024u * 1024u);
         assert(admitted.success);
         assert(admitted.admittedCount == 1u);
@@ -844,9 +851,10 @@ int main()
         assert(texture.ready());
         assert(texture.get()->sourceResourceId == kMeshId);
         assert(texture.get()->sourceGeneration == sourceGeneration);
+        assert(texture.get()->sourcePath == core::FilePath::utf8(meshPath));
         assert(texture.get()->decodedRgba8.size()
             == texture.get()->decodedWidth * texture.get()->decodedHeight * 4u);
-        const auto repeated = editor::admitEditorViewportGlbTextures(
+        const auto repeated = resource::admitGlbTextures(
             importedResources, *mesh.get(), sourceGeneration, 16u * 1024u * 1024u);
         assert(repeated.success && repeated.reusedCount == 1u);
     }
@@ -878,7 +886,7 @@ int main()
             }
         }
         assert(usedTextureIndices.size() > 1u);
-        const auto validAdmission = editor::admitEditorViewportGlbTextures(validResources,
+        const auto validAdmission = resource::admitGlbTextures(validResources,
             *validMesh.get(),
             validResources.generationOf(kMeshId),
             64u * 1024u * 1024u);
@@ -898,13 +906,13 @@ int main()
             const_cast<std::pmr::vector<assets::ImportedImageAsset>&>(failingMesh.get()->images());
         mutableImages[imageIndex].encodedBytes.clear();
 
-        const auto rejectedAdmission = editor::admitEditorViewportGlbTextures(failingResources,
+        const auto rejectedAdmission = resource::admitGlbTextures(failingResources,
             *failingMesh.get(),
             failingResources.generationOf(kMeshId),
             64u * 1024u * 1024u);
         assert(!rejectedAdmission.success);
-        assert(rejectedAdmission.diagnostic
-            == editor::EditorViewportTextureAdmissionDiagnostic::DecodeFailed);
+        assert(
+            rejectedAdmission.diagnostic == resource::GltfTextureAdmissionDiagnostic::DecodeFailed);
         for (const auto index : usedTextureIndices)
             assert(failingResources.stateOf(failingMesh.get()->textureResourceIds()[index])
                 == resource::ResourceState::Unloaded);

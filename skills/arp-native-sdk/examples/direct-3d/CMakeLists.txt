@@ -1,0 +1,25 @@
+cmake_minimum_required(VERSION 3.24)
+project(ModelRoom LANGUAGES CXX)
+find_package(ArpGame 1 CONFIG REQUIRED)
+if(NOT MINGW)
+    message(FATAL_ERROR "MODEL-ROOM-TOOLCHAIN: Windows MinGW required")
+endif()
+
+add_executable(ModelRoom main.cpp)
+target_link_libraries(ModelRoom PRIVATE ARP::Game)
+# This host uses wmain and does not ship the MinGW C++ runtime DLLs.
+target_link_options(ModelRoom PRIVATE -municode -static-libgcc -static-libstdc++)
+install(TARGETS ModelRoom RUNTIME DESTINATION .)
+install(FILES ${ARP_GAME_RUNTIME_FILES} DESTINATION .)
+install(FILES model.glb DESTINATION assets)
+
+# Both static and skinned scenes use the same display transfer.
+foreach(program IN ITEMS scene_pbr scene_pbr_skinned display_transfer)
+    foreach(ext IN ITEMS slang spv metal wgsl reflection.yaml artifact-set.yaml)
+        set(artifact "${ARP_GAME_SHADER_DIR}/${program}.${ext}")
+        if(NOT EXISTS "${artifact}")
+            message(FATAL_ERROR "MODEL-ROOM-SHADER: ${program}.${ext}")
+        endif()
+        install(FILES "${artifact}" DESTINATION shaders)
+    endforeach()
+endforeach()

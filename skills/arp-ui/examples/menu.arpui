@@ -1,0 +1,48 @@
+type: ui.document
+contractVersion: ui.document/v1
+canvas: { id: pause, width: 640, height: 360, dpi: 96 }
+root:
+  id: root
+  type: Panel
+  layer: root
+  rect: { x: 0, y: 0, width: 640, height: 360 }
+  style: background
+  state: enabled
+  event: none
+  children:
+    - id: title
+      type: Label
+      layer: title
+      rect: { x: 64, y: 48, width: 260, height: 40 }
+      style: title
+      fontToken: ui.menu
+      state: enabled
+      event: none
+      text: PAUSED
+    - id: score
+      type: Label
+      layer: score
+      rect: { x: 384, y: 48, width: 224, height: 40 }
+      style: score
+      fontToken: ui.menu
+      state: enabled
+      event: none
+      text: Score {score}
+    - id: resume
+      type: Button
+      layer: resume
+      rect: { x: 64, y: 126, width: 512, height: 64 }
+      style: option
+      fontToken: ui.menu
+      state: enabled
+      event: continue
+      text: Resume
+    - id: restart
+      type: Button
+      layer: restart
+      rect: { x: 64, y: 210, width: 512, height: 64 }
+      style: option
+      fontToken: ui.menu
+      state: enabled
+      event: reset
+      text: Restart

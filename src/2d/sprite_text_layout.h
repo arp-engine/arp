@@ -45,10 +45,11 @@ public:
         }
         renderer::ui::TextLayoutKey key;
         key.text = core::pmr::String(text);
-        key.script = renderer::ui::TextScript::Latin;
+        // The engine's Han label profile also accepts Latin and digits.
+        key.script = renderer::ui::TextScript::Han;
         key.direction = renderer::ui::TextDirection::LeftToRight;
         renderer::ui::TextShapingService shaping(
-            renderer::ui::TextShapingCapability::BasicLatinUtf8);
+            renderer::ui::TextShapingCapability::BasicUnicodeUtf8);
         auto result = shaping.shape(key);
         if (!result.success) {
             diagnostic_ = "ARP-SPRITE-TEXT-SHAPING";
@@ -59,12 +60,13 @@ public:
                 return f.codepoint == glyph.codepoint;
             });
             if (found == font.end() || !found->sprite.ready() || !std::isfinite(found->advance)
-                || found->advance <= 0) {
+                || found->advance <= 0 || !std::isfinite(found->pivotOffset.x)
+                || !std::isfinite(found->pivotOffset.y)) {
                 glyphs_.clear();
                 diagnostic_ = "ARP-SPRITE-TEXT-GLYPH";
                 return false;
             }
-            glyphs_.push_back({found->sprite, width_});
+            glyphs_.push_back({found->sprite, width_ + found->pivotOffset.x, found->pivotOffset.y});
             width_ += found->advance;
         }
         return true;
@@ -86,7 +88,7 @@ public:
             scene2d::SpriteDrawItem item;
             item.sprite = glyph.sprite;
             item.color = color;
-            item.world.translation = {topLeft.x + glyph.x * scale, topLeft.y, 0};
+            item.world.translation = {topLeft.x + glyph.x * scale, topLeft.y + glyph.y * scale, 0};
             item.world.scale = {scale, scale, 1};
             item.sorting = {layer, 0, false, 0, objectId++};
             output.push_back(std::move(item));
@@ -103,7 +105,7 @@ public:
 private:
     struct Glyph {
         resource::ResourceHandle<scene2d::SpriteResource> sprite;
-        float x = 0;
+        float x = 0, y = 0;
     };
 
     std::uint32_t capacity_;

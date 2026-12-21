@@ -2,6 +2,7 @@
 
 #include "core/api.h"
 #include "core/memory/cpu_allocator.h"
+#include "renderer/particles/prepared_particle_frame.h"
 #include "renderer/pipeline/owned_render_payload.h"
 #include "renderer/render_graph/render_graph.h"
 #include "renderer/renderer_result.h"
@@ -15,6 +16,8 @@
 #include <string>
 
 namespace arp::renderer {
+
+class GuiRenderer;
 
 struct RenderPipelineDesc {
     std::pmr::string name = "RenderPipeline";
@@ -84,6 +87,9 @@ struct RenderPipelineFrameFeatures {
         particlesWithColor;
     render_graph::FrameGraph::ExecuteCallback gui;
     render_graph::FrameGraph::ExecuteCallback debugOverlay;
+    PreparedParticleFrame particleInputs;
+    // Borrowed during composition only. The graph retains the imported atlas and index buffer.
+    const GuiRenderer* guiInputs = nullptr;
 };
 
 class ARP_API RenderPipeline {

@@ -443,6 +443,9 @@ add_library(arp_core
     src/core/io/detail/native_directory_access.cpp
     src/core/runtime/async_runtime.cpp
 )
+if(EMSCRIPTEN)
+    target_sources(arp_core PRIVATE src/core/io/browser_save_slot.cpp)
+endif()
 target_include_directories(arp_core PUBLIC src)
 target_include_directories(arp_core PRIVATE 3rd/assimp-6.0.5/contrib/rapidjson/include)
 target_link_libraries(arp_core PUBLIC arp_core_foundation arp_network_http_transport)
@@ -1057,7 +1060,9 @@ add_library(arp_resource
     src/resource/shader_artifact_resource.cpp
     src/resource/asset_package_payload.cpp
     src/resource/asset_package_closure.cpp
+    src/resource/sealed_asset_sources.cpp
     src/resource/mesh_asset_resources.cpp
+    src/resource/gltf_material_resources.cpp
     src/resource/material_content_fingerprint.cpp
     src/resource/particle_asset_resources.cpp
     src/resource/prefab_asset_resources.cpp
@@ -1498,7 +1503,7 @@ if(NOT APPLE AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
         target_sources(arp_platform PRIVATE src/platform/windows/window_win32.cpp)
         # vulkan/vulkan.h (with VK_USE_PLATFORM_WIN32_KHR) for the Win32
         # surface path in window_win32.cpp.
-        target_link_libraries(arp_platform PUBLIC arp_vulkan_headers gdi32)
+        target_link_libraries(arp_platform PUBLIC arp_vulkan_headers gdi32 xinput9_1_0)
     else()
         target_sources(arp_platform PRIVATE src/platform/linux/window_xcb.cpp)
         find_package(X11 QUIET)
@@ -1950,6 +1955,10 @@ if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
 endif()
 
 add_executable(arp_terrain_asset_tool tools/terrain_asset/main.cpp)
+if(MINGW)
+    target_link_options(arp_terrain_asset_tool PRIVATE -municode)
+    arp_add_mingw_static_runtime(arp_terrain_asset_tool)
+endif()
 if(NOT EMSCRIPTEN)
     add_executable(arp_staged_directory_tests tests/unit/staged_directory_tests.cpp)
     target_link_libraries(arp_staged_directory_tests PRIVATE arp_core)
@@ -6034,6 +6043,11 @@ add_executable(arp_scene_script_behavior_tests
 )
 target_include_directories(arp_scene_script_behavior_tests PRIVATE . src)
 target_link_libraries(arp_scene_script_behavior_tests PRIVATE arp_scene)
+if(MSVC)
+    target_compile_options(arp_scene_script_behavior_tests PRIVATE /UNDEBUG)
+else()
+    target_compile_options(arp_scene_script_behavior_tests PRIVATE -UNDEBUG)
+endif()
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
     target_compile_definitions(arp_scene_script_behavior_tests PRIVATE ARP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 endif()
@@ -6570,6 +6584,14 @@ if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
     target_link_libraries(arp_cpu_allocator_lifetime_tests PRIVATE arp_core)
     target_compile_options(arp_cpu_allocator_lifetime_tests PRIVATE -UNDEBUG)
 
+    add_executable(arp_core_atomic_file_precondition_tests tests/unit/atomic_file_precondition_tests.cpp)
+    target_include_directories(arp_core_atomic_file_precondition_tests PRIVATE . src)
+    target_link_libraries(arp_core_atomic_file_precondition_tests PRIVATE arp_core arp_fkyaml_headers)
+    target_compile_options(arp_core_atomic_file_precondition_tests PRIVATE -UNDEBUG)
+    arp_add_mingw_static_runtime(arp_core_atomic_file_precondition_tests)
+    add_test(NAME arp_core_atomic_file_precondition_tests COMMAND arp_core_atomic_file_precondition_tests)
+    add_test(NAME arp_core_atomic_file_precondition_smoke COMMAND arp_core_atomic_file_precondition_tests --smoke)
+
     add_executable(arp_interactive_thread_scope_tests tests/unit/interactive_thread_scope_tests.cpp)
     target_include_directories(arp_interactive_thread_scope_tests PRIVATE src)
     target_link_libraries(arp_interactive_thread_scope_tests PRIVATE arp_core_foundation)
@@ -6603,6 +6625,11 @@ add_executable(arp_main_scene_registry_tests
 )
 target_include_directories(arp_main_scene_registry_tests PRIVATE . src)
 target_link_libraries(arp_main_scene_registry_tests PRIVATE arp_scene)
+if(MSVC)
+    target_compile_options(arp_main_scene_registry_tests PRIVATE /UNDEBUG)
+else()
+    target_compile_options(arp_main_scene_registry_tests PRIVATE -UNDEBUG)
+endif()
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
     target_compile_definitions(arp_main_scene_registry_tests PRIVATE ARP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 endif()
@@ -6767,6 +6794,8 @@ if(SLANGC_EXECUTABLE)
             --spirv-reflect "${SPIRV_REFLECT_EXECUTABLE}")
     endif()
     set(ARP_SHADER_SOURCE_ARTIFACTS
+        "${CMAKE_BINARY_DIR}/shaders/basic_shadow_depth.slang"
+        "${CMAKE_BINARY_DIR}/shaders/basic_shadow_lit.slang"
         "${CMAKE_BINARY_DIR}/shaders/queen_scene.slang"
         "${CMAKE_BINARY_DIR}/shaders/queen_skinned.slang"
         "${CMAKE_BINARY_DIR}/shaders/queen_sky.slang"
@@ -6810,6 +6839,12 @@ if(SLANGC_EXECUTABLE)
     endif()
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/scripts/compile_shaders.py")
     set(ARP_SHADER_SET_ARTIFACTS)
+    foreach(shader_prefix IN ITEMS basic_forward basic_shadow_depth basic_shadow_lit)
+        foreach(suffix IN ITEMS spv metal wgsl reflection.yaml)
+            list(APPEND ARP_SHADER_SET_ARTIFACTS "${CMAKE_BINARY_DIR}/shaders/${shader_prefix}.${suffix}")
+        endforeach()
+    endforeach()
+    list(APPEND ARP_SHADER_SOURCE_ARTIFACTS "${CMAKE_BINARY_DIR}/shaders/basic_forward.slang")
     foreach(shader_prefix IN LISTS ARP_SHADER_SET_PREFIXES)
         list(APPEND ARP_SHADER_SET_ARTIFACTS "${CMAKE_BINARY_DIR}/shaders/${shader_prefix}.artifact-set.yaml")
     endforeach()
@@ -7010,6 +7045,9 @@ if(SLANGC_EXECUTABLE)
             "${CMAKE_CURRENT_SOURCE_DIR}/shaders/samples/fog_demo_plain_glass.slang"
             "${CMAKE_CURRENT_SOURCE_DIR}/shaders/samples/fog_demo_present.slang"
             "${CMAKE_CURRENT_SOURCE_DIR}/shaders/renderer/forward_plus_cull.slang"
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/basic/forward.slang"
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/basic/shadow_depth.slang"
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/basic/shadow_lit.slang"
             "${CMAKE_CURRENT_SOURCE_DIR}/shaders/renderer/forward_plus_debug.slang"
             "${CMAKE_CURRENT_SOURCE_DIR}/shaders/wocc/fxaa.slang"
             "${CMAKE_CURRENT_SOURCE_DIR}/shaders/gui/overlay.slang"
@@ -7621,7 +7659,7 @@ add_test(NAME arp_ui_control_event_routing_tests COMMAND arp_ui_control_event_ro
 if(WIN32)
     add_executable(arp_ui_control_input_hidden_smoke tests/smoke/ui_control_input_hidden_smoke.cpp src/platform/windows/window_win32.cpp)
     target_include_directories(arp_ui_control_input_hidden_smoke PRIVATE . src)
-    target_link_libraries(arp_ui_control_input_hidden_smoke PRIVATE arp_ui_runtime arp_platform_window_mapping arp_rhi_vulkan gdi32)
+    target_link_libraries(arp_ui_control_input_hidden_smoke PRIVATE arp_ui_runtime arp_platform_window_mapping arp_rhi_vulkan gdi32 xinput9_1_0)
     target_compile_options(arp_ui_control_input_hidden_smoke PRIVATE -UNDEBUG)
     arp_add_mingw_static_runtime(arp_ui_control_input_hidden_smoke)
     add_test(NAME arp_ui_control_input_hidden_smoke COMMAND arp_ui_control_input_hidden_smoke)
@@ -7904,4 +7942,5 @@ include(cmake/ArpSceneRuntimePlanning.cmake)
 include(cmake/ArpUiDrawInput.cmake)
 include(cmake/ArpParticleDrawInput.cmake)
 include(cmake/ArpRenderWorldSdk.cmake)
+include(cmake/ArpGameDevelopment.cmake)
 include(cmake/ArpGpuAnimation.cmake)

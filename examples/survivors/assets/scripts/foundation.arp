@@ -2,7 +2,7 @@
 from arp_scene import GameObject, Component, Transform, Scene, SpriteRendererComponent, main_scene
 from arp_scene2d import Vec2, Vec3, Vec4, Quat, BodyDesc, BodyType, BodyState
 from arp_scene2d import ShapeDesc, ShapeType, CollisionFilter, JointDesc, JointType
-from arp_scene2d import PhysicsWorld2D, PhysicsQueryHit, physics_world, RigidBody2DComponent
+from arp_scene2d import PhysicsWorld2D, PhysicsQueryHit, PhysicsQueryBuffer, physics_world, RigidBody2DComponent
 from arp_scene2d import Joint2DComponent, SpriteAnimationComponent, TimerComponent, TweenComponent
 from arp_scene2d import SpriteTextComponent, ScreenCanvas2DComponent, ParticleEmitter2DComponent
 from arp_scene2d import AudioResourceSourceComponent, SeededRandom, GameClock
@@ -36,7 +36,7 @@ def color(r: float, g: float, b: float, a: float) -> Vec4:
     return v
 
 def pose(obj: GameObject, x: float, y: float, sx: float, sy: float, angle: float):
-    var t: Transform = obj.local_transform()
+    var t: Transform = obj.local_transform
     t.set_translation(x, y, t.translation.z)
     var scale: Vec3 = t.scale
     scale.x = sx

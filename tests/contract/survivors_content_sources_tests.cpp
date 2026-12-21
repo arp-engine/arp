@@ -1,4 +1,5 @@
 #include "core/io/file_io.h"
+#include "core/io/filesystem_path.h"
 #include "core/io/memory_file_backend.h"
 #include "core/io/native_directory_file_backend.h"
 #include "examples/survivors/content_source_task.h"

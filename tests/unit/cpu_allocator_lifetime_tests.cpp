@@ -1,4 +1,6 @@
+#include "core/concurrency/callback.h"
 #include "core/memory/cpu_allocator.h"
+#include "core/memory/scoped_cpu_charge.h"
 #include "core/memory/shared_fixed_storage.h"
 
 #include <array>
@@ -11,6 +13,93 @@
 #include <thread>
 
 namespace {
+
+void sharedCallbacksStoreOneTarget()
+{
+    using namespace arp::core;
+    auto quota = makeShared<CpuMemoryQuota>();
+    SharedCallback<int(int&)> retained;
+    int calls = 0;
+    {
+        CpuMemoryQuotaScope scope(quota);
+        auto state = makeUnique<int>(10);
+        const auto before = defaultCpuAllocator().stats().allocationCount;
+        SharedCallback<int(int&)> first([owned = std::move(state)](int& count) mutable {
+            ++count;
+            return ++*owned;
+        });
+        retained = first;
+        assert(first(calls) == 11 && retained(calls) == 12 && calls == 2);
+        assert(defaultCpuAllocator().stats().allocationCount == before + 1);
+    }
+    assert(quota->liveBytes() && retained(calls) == 13);
+    retained = nullptr;
+    assert(!quota->liveBytes());
+
+    // Detect another by-value hop inside the erased call for move-only payloads.
+    struct Payload {
+        int moves = 0;
+        Payload() = default;
+
+        Payload(Payload&& from) noexcept : moves(from.moves + 1) {}
+    };
+
+    const auto consume = [](Payload payload) {
+        return payload.moves;
+    };
+    Callback<int(Payload)> direct(consume);
+    SharedCallback<int(Payload)> shared(consume);
+    assert(direct(Payload{}) == 1 && shared(Payload{}) == 1);
+
+    Callback<int()> single([] {
+        return 42;
+    });
+    SharedCallback<int()> promoted(std::move(single));
+    SharedCallback<int()> empty(std::move(single));
+    assert(promoted && promoted() == 42 && !empty);
+    quota->setLimitBytes(1);
+    CpuMemoryQuotaScope scope(quota);
+    try {
+        SharedCallback<void()> refused([] {});
+        assert(false);
+    } catch (const std::bad_alloc&) {
+        assert(!quota->liveBytes());
+    }
+}
+
+void scopedChargesKeepTheAdmittingQuota()
+{
+    using namespace arp::core;
+    auto outer = makeShared<CpuMemoryQuota>(32);
+    auto inner = makeShared<CpuMemoryQuota>(8);
+    CpuMemoryQuotaScope scope(outer);
+    const auto references = outer.use_count();
+    {
+        ScopedCpuCharge local(&scope, outer);
+        assert(local.active() && outer.use_count() == references);
+        assert(local.add(20) && local.add(12) && !local.add(1));
+        assert(outer->liveBytes() == 32 && outer->peakBytes() == 32);
+        {
+            CpuMemoryQuotaScope nested(inner);
+            const auto pinned = inner.use_count();
+            ScopedCpuCharge reentered(&scope, outer);
+            assert(inner.use_count() == pinned + 1);
+            assert(reentered.add(8) && !reentered.add(1));
+            assert(inner->liveBytes() == 8 && outer->liveBytes() == 32);
+        }
+        assert(!inner->liveBytes() && outer->liveBytes() == 32);
+        CpuMemoryQuotaScope disabled(nullptr);
+        ScopedCpuCharge uncharged(&scope, outer);
+        assert(!uncharged.active() && uncharged.add(16));
+    }
+    assert(!outer->liveBytes());
+    {
+        ScopedCpuCharge changed(&scope, inner);
+        assert(outer.use_count() == references + 1);
+        assert(changed.add(12) && outer->liveBytes() == 12 && !inner->liveBytes());
+    }
+    assert(!outer->liveBytes() && outer.use_count() == references);
+}
 
 void fixedStorageSplitsAndCoalescesOutOfOrder()
 {
@@ -225,6 +314,45 @@ void allocationGroupsKeepQuotaAndFailureContracts()
     assert(defaultCpuAllocator().stats().liveBytes == before);
 }
 
+void replacementLeasePreservesOverlapAndOwner()
+{
+    using namespace arp::core;
+    constexpr auto bytes = sizeof(double);
+    auto quota = makeShared<CpuMemoryQuota>(2 * bytes);
+    auto other = makeShared<CpuMemoryQuota>();
+    auto& resource = defaultCpuMemoryResource();
+    CpuMemoryQuotaScope scope(quota);
+    auto* value = static_cast<std::byte*>(resource.allocate(bytes));
+    {
+        CpuMemoryQuotaLease lease;
+        assert(!lease.acquireReplacement(value, bytes - 1));
+        assert(!lease.acquireReplacement(value + 1, bytes));
+        {
+            CpuMemoryQuotaScope alias(std::shared_ptr<CpuMemoryQuota>(other, quota.get()));
+            assert(!lease.acquireReplacement(value, bytes));
+        }
+        {
+            CpuMemoryQuotaScope alias(std::shared_ptr<CpuMemoryQuota>(quota, other.get()));
+            assert(!lease.acquireReplacement(value, bytes));
+        }
+        {
+            CpuMemoryQuotaScope noCharge(nullptr);
+            assert(!lease.acquireReplacement(value, bytes));
+        }
+        assert(quota->peakBytes() == bytes);
+        const auto before = defaultCpuAllocator().stats().allocationCount;
+        assert(lease.acquireReplacement(value, bytes));
+        assert(quota->liveBytes() == 2 * bytes && quota->peakBytes() == 2 * bytes);
+        CpuMemoryQuotaLease denied;
+        assert(!denied.acquireReplacement(value, bytes));
+        assert(!lease.acquireReplacement(value, bytes));
+        assert(defaultCpuAllocator().stats().allocationCount == before);
+    }
+    assert(quota->liveBytes() == bytes);
+    resource.deallocate(value, bytes);
+    assert(quota->liveBytes() == 0);
+}
+
 void scopeMatchesExactQuotaOwnership()
 {
     using namespace arp::core;
@@ -430,6 +558,51 @@ void allocationLedgerPreservesMixedQuotaOwnership()
     assert(innerQuota->liveBytes() == 0u);
 }
 
+void allocationLedgerTracksConcurrentCrossThreadFrees()
+{
+    using namespace arp::core;
+    constexpr std::size_t workers = 4, count = 64, bytes = 128;
+    DefaultCpuAllocator allocator{"ConcurrentLedger"};
+    CpuMemoryResource resource{allocator, CpuAllocationIntent::General, "ConcurrentBlocks"};
+    auto quota = makeShared<CpuMemoryQuota>(workers * count * bytes);
+    std::array<std::array<void*, count>, workers> blocks{};
+    std::array<std::thread, workers> threads;
+    for (std::size_t i = 0; i < workers; ++i) {
+        threads[i] = std::thread([&, i] {
+            CpuMemoryQuotaScope scope{quota};
+            for (auto& block : blocks[i]) {
+                block = resource.allocate(bytes);
+                const auto charge = inspectCpuAllocationCharge(block);
+                assert(charge.found && charge.quota == quota.get() && charge.sizeBytes == bytes);
+            }
+        });
+    }
+    for (auto& thread : threads)
+        thread.join();
+    const auto full = allocator.stats();
+    assert(full.liveBytes == workers * count * bytes && full.allocationCount == workers * count);
+    assert(full.liveBytes == quota->liveBytes());
+    for (std::size_t i = 0; i < workers; ++i) {
+        threads[i] = std::thread([&, i] {
+            for (auto* block : blocks[i]) {
+                const auto interior =
+                    inspectCpuAllocationContaining(static_cast<std::byte*>(block) + bytes - 1);
+                assert(interior.found && interior.allocationIdentity == block
+                    && interior.quota == quota.get());
+                resource.deallocate(block, bytes);
+                const auto stats = allocator.stats();
+                assert(
+                    stats.liveBytes == (stats.allocationCount - stats.deallocationCount) * bytes);
+            }
+        });
+    }
+    for (auto& thread : threads)
+        thread.join();
+    const auto empty = allocator.stats();
+    assert(
+        !empty.liveBytes && !quota->liveBytes() && empty.deallocationCount == full.allocationCount);
+}
+
 void allocationLedgerFindsAddressesAcrossRegions()
 {
     constexpr std::size_t regionBytes = 64u * 1024u;
@@ -472,12 +645,16 @@ void allocationLedgerFindsAddressesAcrossSmallRegions()
 
 int main()
 {
+    allocationLedgerTracksConcurrentCrossThreadFrees();
     fixedStorageSplitsAndCoalescesOutOfOrder();
     allocationScopeStateIsThreadIsolated();
     allocationGroupsPreserveMixedPayloadsAndTransferredBackingCharge();
     allocationGroupsPreserveIndependentLifetimes();
     allocationGroupsKeepQuotaAndFailureContracts();
     scopeMatchesExactQuotaOwnership();
+    replacementLeasePreservesOverlapAndOwner();
+    scopedChargesKeepTheAdmittingQuota();
+    sharedCallbacksStoreOneTarget();
     quotaLeaseIsAtomicAndTransferable();
     allocationLedgerFindsInteriorAddresses();
     allocationLedgerPreservesMixedQuotaOwnership();

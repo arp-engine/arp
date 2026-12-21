@@ -133,6 +133,7 @@ public:
     const typeinfo* return_type() const override { return return_type_; }
 
 private:
+    friend class ::arp::reflection::function;
     F func_;
     core::pmr::Vector<parameter> params_info_{&core::defaultCpuMemoryResource()};
     const typeinfo* return_type_ = nullptr;

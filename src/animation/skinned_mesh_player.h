@@ -12,6 +12,9 @@
 
 namespace animation {
 
+struct BlendTree1D;
+class AnimatorControllerRuntime;
+
 /// Skinned mesh player. GPU-skinning-only: evaluates clip pose, applies additive
 /// overrides and foot IK, then exposes skinMatrices() / modelPose() for the
 /// renderer to pack into a GPU skinning palette. The CPU vertex-baking path
@@ -38,6 +41,11 @@ public:
     // asset identity, dynamic time and output capacity remain checked per call.
     bool update(const PreparedClipSampler& sampler, float timeSeconds);
     bool updateLooping(const PreparedClipSampler& sampler, float timeSeconds);
+
+    /// Explicit state-local blend, no implicit cross-fade or retargeting.
+    /// Returns nullptr on success or a stable diagnostic on failure.
+    const char* updateBlendTree(
+        const BlendTree1D& tree, const AnimatorControllerRuntime& controller);
 
     /// Evaluate a frame from an externally supplied local-space pose (e.g.
     /// from AnimationStateMachine::blendedPose() or a BlendTree). The pose
@@ -130,13 +138,14 @@ private:
     bool footIkEnabled_ = false;
     FootIKRequest footIkRequest_;
     arp::core::Vec3 rootWorldPos_{0.0f, 0.0f, 0.0f};
-    /// Scratch buffer for applyFootIK output (reused per frame to avoid
-    /// per-frame allocation -- hot-path invariant, AGENTS.md §6).
-    std::pmr::vector<LocalTransform> footIkScratch_{&arp::core::defaultCpuMemoryResource()};
+    /// Upper blend input is consumed before optional IK reuses this storage.
+    arp::core::pmr::Vector<LocalTransform> poseScratch_{&arp::core::defaultCpuMemoryResource()};
 
     const AnimationClip* findClip(const std::pmr::string& clipName) const;
-    bool sampleAndFinalize(
-        const AnimationClip& clip, float timeSeconds, const PreparedClipSampler* sampler);
+    bool sampleLocal(const AnimationClip& clip,
+        float timeSeconds,
+        arp::core::pmr::Vector<LocalTransform>& pose,
+        const PreparedClipSampler* sampler = nullptr);
 
     /// Build model-space pose from localPose_ and compute skin matrices.
     /// Shared by both update() overloads. If foot IK is enabled, a first

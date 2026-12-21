@@ -5,6 +5,7 @@
 #include "scene/component.h"
 #include "scene/ids.h"
 
+#include <array>
 #include <cstddef>
 
 namespace arp::scene {
@@ -150,6 +151,8 @@ enum class InputDiagnosticCode {
     InvalidPlayerSlot,
     InvalidEventConsumption,
     InvalidEventMetadata,
+    InvalidBinding,
+    DeviceUnavailable,
 };
 
 struct InputDiagnostic {
@@ -172,6 +175,39 @@ private:
     InputDiagnostic diagnostic_;
 };
 
+enum class GamepadButton {
+    South,
+    East,
+    West,
+    North,
+    Up,
+    Down,
+    Left,
+    Right,
+    Start,
+    Back,
+    LeftShoulder,
+    RightShoulder,
+    LeftStick,
+    RightStick,
+    Count
+};
+enum class GamepadAxis { LeftX, LeftY, RightX, RightY, LeftTrigger, RightTrigger, Count };
+
+// Complete samples, not deltas. Positive stick Y points up, triggers are unipolar.
+struct GamepadSample {
+    bool connected = false;
+    std::array<bool, static_cast<size_t>(GamepadButton::Count)> buttons{};
+    std::array<float, static_cast<size_t>(GamepadAxis::Count)> axes{};
+};
+
+enum class TouchPhase { Begin, Move, End, Cancel };
+
+struct TouchContact {
+    uint32_t id;
+    float x, y;
+};
+
 enum class InputEventKind {
     KeyPressed,
     KeyReleased,
@@ -182,6 +218,8 @@ enum class InputEventKind {
     PointerMoved,
     TextInput,
     FocusLost,
+    Gamepad,
+    Touch,
 };
 
 struct InputEvent {
@@ -195,6 +233,10 @@ struct InputEvent {
     float x = 0.0f;
     float y = 0.0f;
     arp::core::pmr::String text;
+    uint32_t deviceSlot = 0;
+    GamepadSample sample;
+    uint32_t contactId = 0;
+    TouchPhase phase = TouchPhase::Begin;
 
     static InputEvent keyPressed(InputKey key);
     static InputEvent keyReleased(InputKey key);
@@ -204,6 +246,8 @@ struct InputEvent {
     static InputEvent mouseWheel(float delta);
     static InputEvent pointerMoved(float x, float y);
     static InputEvent textInput(arp::core::pmr::String text);
+    static InputEvent gamepad(uint32_t slot, const GamepadSample& sample);
+    static InputEvent touch(uint32_t id, TouchPhase phase, float x, float y);
 };
 
 class InputFrame {
@@ -222,6 +266,8 @@ enum class InputBindingKind {
     MouseDeltaX,
     MouseDeltaY,
     MouseWheel,
+    GamepadButton,
+    GamepadAxis,
 };
 
 struct InputBinding {
@@ -229,12 +275,17 @@ struct InputBinding {
     InputKey keyCode = InputKey::W;
     InputKey negativeKey = InputKey::A;
     InputKey positiveKey = InputKey::D;
+    uint32_t deviceSlot = 0;
+    GamepadButton button = GamepadButton::South;
+    GamepadAxis axis = GamepadAxis::LeftX;
 
     static InputBinding key(InputKey key);
     static InputBinding axis1D(InputKey negativeKey, InputKey positiveKey);
     static InputBinding mouseDeltaX();
     static InputBinding mouseDeltaY();
     static InputBinding mouseWheel();
+    static InputBinding gamepadButton(uint32_t slot, GamepadButton button);
+    static InputBinding gamepadAxis(uint32_t slot, GamepadAxis axis);
 };
 
 class InputActionMap {
@@ -252,6 +303,7 @@ public:
     }
 
 private:
+    friend class InputSystem;
     InputResult bind(arp::core::pmr::String action, InputBinding binding);
 
     arp::core::pmr::String id_;
@@ -310,23 +362,33 @@ public:
     void consumeKeyboard();
     void consumeText();
 
+    void consumeGamepad() { gamepadConsumed_ = true; }
+
+    bool gamepadConsumed() const { return gamepadConsumed_; }
+
     bool pointerConsumed() const { return pointerConsumed_; }
 
     bool keyboardConsumed() const { return keyboardConsumed_; }
 
     bool textConsumed() const { return textConsumed_; }
 
-    bool anyConsumed() const { return pointerConsumed_ || keyboardConsumed_ || textConsumed_; }
+    bool anyConsumed() const
+    {
+        return pointerConsumed_ || keyboardConsumed_ || textConsumed_ || gamepadConsumed_;
+    }
 
 private:
     bool pointerConsumed_ = false;
     bool keyboardConsumed_ = false;
     bool textConsumed_ = false;
+    bool gamepadConsumed_ = false;
 };
 
 struct InputSystemDesc {
     size_t maxPlayers = 1;
     uint64_t windowId = 0;
+    size_t maxGamepads = 0;
+    size_t maxTouches = 0;
 };
 
 class InputSystem {
@@ -334,13 +396,20 @@ public:
     explicit InputSystem(InputSystemDesc desc);
 
     InputResult registerActionMap(InputActionMap map);
+    // Shared by all players bound to this map. Takes effect at the next beginFrame.
+    InputResult rebindAction(
+        const core::pmr::String& mapId, const core::pmr::String& action, InputBinding binding);
     InputResult bindPlayerActionMap(size_t playerSlot, const arp::core::pmr::String& actionMapId);
     InputResult beginFrame(const InputFrame& frame);
     InputResult beginFrame(
         const InputFrame& frame, const arp::core::pmr::Vector<InputConsumption>& eventConsumption);
     InputResult applyConsumption(const InputConsumption& consumption);
     InputActionState actionState(size_t playerSlot) const;
+    InputActionState actionState(size_t playerSlot, const core::pmr::String& expectedMap) const;
     InputPointerSnapshot pointer() const;
+    bool gamepadConnected(uint32_t slot) const;
+
+    const core::pmr::Vector<TouchContact>& touches() const { return touches_; }
 
     const arp::core::pmr::String& textInput() const { return textInput_; }
 
@@ -352,6 +421,17 @@ private:
         InputActionState state = InputActionState::failure(
             InputDiagnosticCode::MissingActionMap, "Player has no action map binding.");
     };
+
+    struct Gamepad {
+        GamepadSample physical, visible;
+        decltype(GamepadSample::buttons) pressed{}, released{};
+        void apply(const GamepadSample& sample, bool consumed);
+    };
+
+    core::pmr::Vector<Gamepad> gamepads_;
+    size_t maxTouches_ = 0;
+    core::pmr::Vector<uint32_t> contactIds_, stagedIds_;
+    core::pmr::Vector<TouchContact> touches_;
 
     InputResult beginFrameImpl(
         const InputFrame& frame, const arp::core::pmr::Vector<InputConsumption>* eventConsumption);
@@ -387,6 +467,7 @@ private:
 struct PlayerInputComponentDesc {
     InputSystem* inputSystem = nullptr;
     size_t playerSlot = 0;
+    // Empty follows the slot. A named map rejects input from other contexts.
     arp::core::pmr::String actionMapId;
 };
 

@@ -30,6 +30,9 @@ void rendererFailureRecovery(arp::rhi::GpuDevice& device,
     for (const auto* label : {"Scene2D", "SpriteNearest", "SpriteInstances"}) {
         proxy.failObjectCreation(label);
         const auto failed = renderer.create(desc);
+        if (failed.success || failed.diagnostics != "TEST-OBJECT-CREATE-FAILED")
+            std::fprintf(
+                stderr, "%s failure injection returned: %s\n", label, failed.diagnostics.c_str());
         assert(!failed.success && failed.diagnostics == "TEST-OBJECT-CREATE-FAILED");
         assert(proxy.objectCreationsAfterFailure() == 0u && !renderer.readyForFrame(0u));
     }
@@ -38,6 +41,9 @@ void rendererFailureRecovery(arp::rhi::GpuDevice& device,
     for (const auto* label : {"SpriteAtlasView", "SpriteAtlasArena"}) {
         proxy.failObjectCreation(label);
         const auto failed = renderer.prepareAtlas(atlas);
+        if (failed.success || failed.diagnostics != "TEST-OBJECT-CREATE-FAILED")
+            std::fprintf(
+                stderr, "%s failure injection returned: %s\n", label, failed.diagnostics.c_str());
         assert(!failed.success && failed.diagnostics == "TEST-OBJECT-CREATE-FAILED");
         assert(proxy.objectCreationsAfterFailure() == 0u);
     }
@@ -176,7 +182,14 @@ int main(int argc, char** argv)
     auto window = platform.createWindow({"Scene2D Vulkan", 1280, 720, true, true});
     if (!window.valid())
         return 1;
-    auto system = platform::createDefaultRenderSystem(platform, window, "Scene2D");
+    constexpr rhi::semantics::UploadStagingMetadataBudget stagingMetadata{1u, 64u * 1024u};
+    auto system = platform::createDefaultRenderSystem(platform,
+        window,
+        "Scene2D",
+        rhi::PresentationMode::Auto,
+        nullptr,
+        nullptr,
+        &stagingMetadata);
     if (!system.valid() || system.backend() != rhi::Backend::Vulkan) {
         std::fprintf(stderr, "%s\n", system.diagnostics().c_str());
         return 1;
@@ -188,6 +201,17 @@ int main(int argc, char** argv)
     desc.maxInstances = 16;
     desc.maxAtlases = 2;
     desc.frameSlots = 2;
+    // An explicit owning profile cannot silently become ordinary recording.
+    {
+        auto owned = desc;
+        owned.ownedBatch = rhi::OwnedGraphicsCommandBatchBudget{1u, 32u, 1048576u, 64u, 16777216u};
+        renderer::Scene2DRenderer probe(device);
+        const auto unavailable = probe.create(owned);
+        assert(!unavailable.success && unavailable.diagnostics == "RHI-OWNED-BATCH-UNAVAILABLE");
+        owned.ownedBatch->maxCommands = 0;
+        const auto invalid = probe.create(owned);
+        assert(!invalid.success && invalid.diagnostics == "RHI-OWNED-BATCH-BUDGET");
+    }
     if (!physics && !animation && !tiles)
         rendererFailureRecovery(device,
             desc,

@@ -63,6 +63,42 @@ inline RendererResult validateFxaaDrawDesc(const FxaaRhiDrawDesc& desc)
     return RendererResult{true, ""};
 }
 
+inline RendererResult recordFxaaDraw(rhi::RenderPassEncoder& pass, const FxaaRhiDrawDesc& desc)
+{
+    const auto pipeline = desc.dynamicViewportScissor
+        ? bindRasterPipeline(pass,
+              desc.pipeline,
+              {desc.outputColor.desc().extent.width, desc.outputColor.desc().extent.height})
+        : pass.setPipeline(desc.pipeline);
+    if (!pipeline.ok()) {
+        return RendererResult{false,
+            arp::core::pmr::String(
+                pipeline.status().diagnosticIdView(), &arp::core::defaultCpuMemoryResource())};
+    }
+    const auto descriptor = pass.bindDescriptorSet(kFxaaInputSetIndex, desc.descriptorSet);
+    if (!descriptor.ok()) {
+        return RendererResult{false,
+            arp::core::pmr::String(
+                descriptor.status().diagnosticIdView(), &arp::core::defaultCpuMemoryResource())};
+    }
+    const auto push = pass.pushConstants(rhi::ShaderStage::Vertex | rhi::ShaderStage::Fragment,
+        0,
+        sizeof(FxaaPushConstants),
+        &desc.pushConstants);
+    if (!push.ok()) {
+        return RendererResult{false,
+            arp::core::pmr::String(
+                push.status().diagnosticIdView(), &arp::core::defaultCpuMemoryResource())};
+    }
+    const auto draw = pass.draw(3, 1, 0, 0);
+    if (!draw.ok()) {
+        return RendererResult{false,
+            arp::core::pmr::String(
+                draw.status().diagnosticIdView(), &arp::core::defaultCpuMemoryResource())};
+    }
+    return {true, {}};
+}
+
 // FrameGraph owns its input transitions; standalone recording owns them here.
 inline RendererResult recordFxaaPass(
     rhi::CommandEncoder& encoder, const FxaaRhiDrawDesc& desc, bool transitionInputs = true)
@@ -95,43 +131,10 @@ inline RendererResult recordFxaaPass(
             arp::core::pmr::String(
                 pass.status().diagnosticIdView(), &arp::core::defaultCpuMemoryResource())};
     }
-    const auto pipeline = desc.dynamicViewportScissor
-        ? bindRasterPipeline(*pass.value(),
-              desc.pipeline,
-              {desc.outputColor.desc().extent.width, desc.outputColor.desc().extent.height})
-        : pass.value()->setPipeline(desc.pipeline);
-    if (!pipeline.ok()) {
-        pass.value()->end();
-        return RendererResult{false,
-            arp::core::pmr::String(
-                pipeline.status().diagnosticIdView(), &arp::core::defaultCpuMemoryResource())};
-    }
-    const auto descriptor = pass.value()->bindDescriptorSet(kFxaaInputSetIndex, desc.descriptorSet);
-    if (!descriptor.ok()) {
-        pass.value()->end();
-        return RendererResult{false,
-            arp::core::pmr::String(
-                descriptor.status().diagnosticIdView(), &arp::core::defaultCpuMemoryResource())};
-    }
-    const auto push =
-        pass.value()->pushConstants(rhi::ShaderStage::Vertex | rhi::ShaderStage::Fragment,
-            0,
-            sizeof(FxaaPushConstants),
-            &desc.pushConstants);
-    if (!push.ok()) {
-        pass.value()->end();
-        return RendererResult{false,
-            arp::core::pmr::String(
-                push.status().diagnosticIdView(), &arp::core::defaultCpuMemoryResource())};
-    }
-    const auto draw = pass.value()->draw(3, 1, 0, 0);
-    if (!draw.ok()) {
-        pass.value()->end();
-        return RendererResult{false,
-            arp::core::pmr::String(
-                draw.status().diagnosticIdView(), &arp::core::defaultCpuMemoryResource())};
-    }
+    const auto recorded = recordFxaaDraw(*pass.value(), desc);
     const auto end = pass.value()->end();
+    if (!recorded.success)
+        return recorded;
     return RendererResult{end.ok(),
         core::pmr::String(end.status().diagnosticIdView(), &core::defaultCpuMemoryResource())};
 }

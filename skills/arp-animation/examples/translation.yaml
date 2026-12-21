@@ -1,0 +1,6 @@
+type: arp.clip-preview/1
+durationSeconds: 1.0
+sampleSeconds: 0.25
+keys:
+  - {seconds: 0.0, x: 0.0}
+  - {seconds: 1.0, x: 4.0}

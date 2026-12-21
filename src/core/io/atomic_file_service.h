@@ -47,6 +47,10 @@ public:
     // External writers can still race between that check and OS replacement.
     PoolHandle replaceIfUnchanged(
         pmr::String path, pmr::Vector<std::uint8_t> bytes, FileReplacePrecondition expected);
+    PoolHandle replaceIfUnchanged(pmr::String path,
+        pmr::Vector<std::uint8_t> bytes,
+        FileReplacePrecondition expected,
+        FileContentValidator validator);
     void poll();
     bool take(PoolHandle, AtomicFileResult&);
 

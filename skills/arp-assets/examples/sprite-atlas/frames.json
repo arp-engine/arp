@@ -1,0 +1,13 @@
+{
+  "type": "arp.sprite-frames",
+  "contractVersion": 1,
+  "resourceId": "59d0abde-766e-442c-bfdd-54b78e6933b9",
+  "srgb": false,
+  "columns": 2,
+  "frames": [
+    {"file": "ship0.png", "name": "ship0", "pivot": [0.5, 0.5], "pixelsPerUnit": 1},
+    {"file": "ship1.png", "name": "ship1", "pivot": [0.5, 0.5], "pixelsPerUnit": 1},
+    {"file": "ship2.png", "name": "ship2", "pivot": [0.5, 0.5], "pixelsPerUnit": 1},
+    {"file": "beacon.png", "name": "beacon", "pivot": [0.5, 0.5], "pixelsPerUnit": 1}
+  ]
+}

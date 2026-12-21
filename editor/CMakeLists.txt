@@ -257,9 +257,6 @@ add_library(arp_editor_shell STATIC
     viewport/editor_scene_selection_focus.cpp
     viewport/editor_scene_transform_frame.cpp
     viewport/editor_scene_transform_batch.cpp
-    viewport/editor_gltf_material_mapping.cpp
-    viewport/editor_scene_viewport_texture_source.cpp
-    viewport/editor_scene_viewport_texture_admission.cpp
     viewport/editor_scene_viewport_resource_resolver.cpp
     workspace/script_document_session.cpp
     workspace/script_document_source_recovery.cpp
@@ -1584,6 +1581,13 @@ endforeach()
 # conservatively includes every declared graphics entry.
 set(editor_environment_program_dir "${CMAKE_BINARY_DIR}/shaders/editor_environment")
 add_custom_command(OUTPUT "${editor_environment_program_dir}/editor_viewport_environment.graphics.module.yaml"
+    BYPRODUCTS
+        "${editor_environment_program_dir}/editor_viewport_environment.slang"
+        "${editor_environment_program_dir}/editor_viewport_environment.spv"
+        "${editor_environment_program_dir}/editor_viewport_environment.metal"
+        "${editor_environment_program_dir}/editor_viewport_environment.wgsl"
+        "${editor_environment_program_dir}/editor_viewport_environment.reflection.yaml"
+        "${editor_environment_program_dir}/editor_viewport_environment.artifact-set.yaml"
     COMMAND "${Python3_EXECUTABLE}" -X utf8 "${ARP_EDITOR_ENGINE_ROOT}/scripts/compile_shaders.py" ${ARP_SHADER_TOOL_INPUT_ARGS}
         --slangc "${SLANGC_EXECUTABLE}" --spirv-reflect "${SPIRV_REFLECT_EXECUTABLE}"
         --out-dir "${editor_environment_program_dir}" --module editor_viewport_environment --graphics-module
@@ -1763,15 +1767,25 @@ if(NOT EMSCRIPTEN AND NOT ANDROID AND NOT IOS AND NOT CMAKE_SYSTEM_NAME STREQUAL
         TIMEOUT 60 LABELS "editor;cli;io;smoke")
     add_executable(arp_editor_cli cli/main.cpp)
     target_include_directories(arp_editor_cli PRIVATE "${ARP_EDITOR_ENGINE_ROOT}" "${ARP_EDITOR_ENGINE_ROOT}/src")
-    target_compile_definitions(arp_editor_cli PRIVATE ARP_SOURCE_DIR="${ARP_EDITOR_ENGINE_ROOT}")
+    # Ship the interpreter program with its executable so the CLI and its
+    # command implementation always have the same version.
+    set(_arp_editor_cli_source "${CMAKE_CURRENT_SOURCE_DIR}/cli/arp_editor_cli.arp")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_arp_editor_cli_source}")
+    file(READ "${_arp_editor_cli_source}" _arp_editor_cli_program)
+    string(FIND "${_arp_editor_cli_program}" ")ARP_CLI_SOURCE\"" _arp_editor_cli_delimiter)
+    if(NOT _arp_editor_cli_delimiter EQUAL -1)
+        message(FATAL_ERROR "The ARP Editor CLI source contains its C++ embedding delimiter")
+    endif()
+    file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/arp_editor_cli_program.h" CONTENT
+        "inline constexpr auto kEditorCliProgram = R\"ARP_CLI_SOURCE(@_arp_editor_cli_program@)ARP_CLI_SOURCE\";\n" @ONLY)
+    target_include_directories(arp_editor_cli PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
     target_link_libraries(arp_editor_cli PRIVATE
-        arp_editor_cli_source
         arp_script_editor_runtime
         arp_script_host_plugin_runtime
         arp_script_plugin_network_static
         arp_network)
     if(WIN32 AND MINGW)
-        target_link_options(arp_editor_cli PRIVATE -static-libstdc++ -static-libgcc)
+        arp_add_mingw_static_runtime(arp_editor_cli)
     endif()
     set_target_properties(arp_editor_cli PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/..")
@@ -1984,7 +1998,10 @@ else()
                     BYPRODUCTS "${CMAKE_CURRENT_BINARY_DIR}/../arp_editor.exe.debug"
                     COMMAND "${CMAKE_OBJCOPY}" --only-keep-debug "$<TARGET_FILE:arp_editor>" "$<TARGET_FILE:arp_editor>.debug"
                     COMMAND "${CMAKE_OBJCOPY}" --strip-debug "$<TARGET_FILE:arp_editor>"
-                    COMMAND "${CMAKE_OBJCOPY}" "--add-gnu-debuglink=$<TARGET_FILE:arp_editor>.debug" "$<TARGET_FILE:arp_editor>"
+                    # MinGW objcopy can fail while replacing the PE in place.
+                    COMMAND "${CMAKE_OBJCOPY}" "--add-gnu-debuglink=$<TARGET_FILE:arp_editor>.debug"
+                        "$<TARGET_FILE:arp_editor>" "$<TARGET_FILE:arp_editor>.linked"
+                    COMMAND "${CMAKE_COMMAND}" -E rename "$<TARGET_FILE:arp_editor>.linked" "$<TARGET_FILE:arp_editor>"
                     VERBATIM)
             endif()
         endif()

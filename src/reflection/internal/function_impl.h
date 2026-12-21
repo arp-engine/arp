@@ -15,6 +15,13 @@
 
 namespace arp::reflection {
 
+template <class F> F function::staticTarget() const noexcept
+{
+    static_assert(std::is_pointer_v<F> && std::is_function_v<std::remove_pointer_t<F>>);
+    const auto* bound = dynamic_cast<const detail::basic_function_wrapper<F>*>(wrapper_.get());
+    return bound ? bound->func_ : nullptr;
+}
+
 namespace detail {
 template <std::size_t Offset, std::size_t Size, std::size_t... Indices>
 object invokeFixedFunction(function_wrapper& wrapper,

@@ -1,0 +1,60 @@
+# At 60 Hz, the next signal moves one logical pixel per tick.
+# Lanes run from 0 (high) to 2 (low). Three misses end the flight.
+var route: [int] = [1, 0, 2, 1, 2, 0, 1, 0]
+
+
+class Flight:
+    ticks: int
+    lane: int
+    score: int
+    missed: int
+    phase: int
+
+    def reset(self):
+        self.ticks = 0
+        self.lane = 1
+        self.score = 0
+        self.missed = 0
+        self.phase = 0
+
+
+def create() -> Flight:
+    var flight: Flight = Flight()
+    flight.reset()
+    return flight
+
+
+def step(flight: Flight, direction: int, toggle: bool) -> [int]:
+    var cue: int = 0
+    if toggle:
+        if flight.phase >= 2:
+            flight.reset()
+        else:
+            flight.phase = 1 - flight.phase
+    if flight.phase == 0:
+        if direction < 0 and flight.lane > 0:
+            flight.lane -= 1
+        if direction > 0 and flight.lane < 2:
+            flight.lane += 1
+        flight.ticks += 1
+        var index: int = flight.score + flight.missed
+        if flight.ticks == 144 + index * 96:
+            if flight.lane == route[index]:
+                flight.score += 1
+                cue = 1
+            else:
+                flight.missed += 1
+                cue = -1
+            if flight.missed == 3:
+                flight.phase = 3
+            elif index + 1 == len(route):
+                flight.phase = 2
+
+    # Host ABI: phase, lane, score, misses, cue, followed by visible x/lane pairs.
+    var view: [int] = [flight.phase, flight.lane, flight.score, flight.missed, cue]
+    for i in range(flight.score + flight.missed, len(route)):
+        var x: int = 52 + 144 + i * 96 - flight.ticks
+        if x < 330:
+            append(view, x)
+            append(view, route[i])
+    return view

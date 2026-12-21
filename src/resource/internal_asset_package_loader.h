@@ -11,6 +11,8 @@ struct AssetPackageLoadRequest {
     ResourceLoadPolicy policy;
     core::runtime::CancellationToken cancellation;
     core::SharedPtr<const AssetPackageCodecRegistry> codecs;
+    // Nonempty means the manifest must declare this exact file closure.
+    core::pmr::String requiredClosurePath{&core::defaultCpuMemoryResource()};
 };
 
 struct AssetPackageLoadTelemetry {

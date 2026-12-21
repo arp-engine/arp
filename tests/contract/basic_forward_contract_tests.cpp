@@ -1,5 +1,6 @@
 #include "renderer/pipeline/basic_forward_contract.h"
 #include "renderer/pipeline/basic_forward_pipeline.h"
+#include "renderer/postprocess/fxaa_renderer.h"
 #include "rhi/backends/null/null_backend.h"
 
 #include <cassert>
@@ -35,6 +36,30 @@ int main()
                 .success);
         assert(!pipeline.resize({64, 64}).success);
         render_graph::FrameGraph graph(*device);
+        FxaaRenderer post(*device);
+        const auto color = [&](rhi::TextureUsage usage) {
+            auto texture = device->createTexture({"PostInput",
+                {64, 64, 1},
+                rhi::TextureFormat::Rgba8Unorm,
+                usage,
+                rhi::MemoryUsage::GpuOnly,
+                rhi::ResourceState::Undefined});
+            assert(texture);
+            return graph.importTextureRef(core::shareUnique(std::move(texture).takeValue()));
+        };
+        const auto input = color(rhi::TextureUsage::RenderAttachment | rhi::TextureUsage::Sampled);
+        const auto output = color(rhi::TextureUsage::RenderAttachment);
+        assert(post.prepareInput(0, graph.texture(output)).diagnostics == "FXAA-INPUT-USAGE");
+        assert(post.addPass(graph, input, input, 0).diagnostics == "FXAA-TARGET-ALIAS");
+        assert(post.addPass(graph, input, output, 0, {false}).diagnostics == "FXAA-SETTINGS");
+        assert(
+            post.addPass(graph, input, output, 0, {true, std::numeric_limits<float>::quiet_NaN()})
+                .diagnostics
+            == "FXAA-SETTINGS");
+        assert(post.addPass(graph, input, output, 0, {true, 1.1f}).diagnostics == "FXAA-SETTINGS");
+        assert(post.addPass(graph, input, output, 0).diagnostics == "FXAA-INPUT-NOT-PREPARED");
+        assert(post.addPass(graph, input, output, FxaaRenderer::kFxaaDescriptorSetSlots).diagnostics
+            == "FXAA-INPUT-NOT-PREPARED");
         RenderPipelineGraphCompositionContext untyped;
         untyped.sceneEnabled = true;
         const auto rejected = pipeline.composeGraph(graph, {}, untyped, {});
@@ -42,6 +67,26 @@ int main()
         std::uint32_t id = 0;
         resource::ShaderPackageResource shader;
         assert(!pipeline.registerMesh({}, {}, {}, shader, {}, {}, id).success && id == UINT32_MAX);
+        const RenderPipelineCreateContext graphContext{
+            *device, rhi::TextureFormat::Rgba8Unorm, rhi::TextureFormat::D32Float, {64, 64}};
+        BasicForwardPipelineDesc desc;
+        desc.contractVersion = desc.maxMaterialsPerMesh = desc.maxMeshes = 1;
+        desc.maxSectionsPerFrame = desc.frameSlots = 1;
+        desc.maxCpuMetadataBytes = 1024 * 1024;
+        desc.quota = core::makeShared<core::CpuMemoryQuota>(desc.maxCpuMetadataBytes);
+        desc.shaderPackageId = "9899157c-684c-4ff4-a52c-dc94d572a293";
+        BasicForwardRenderPipeline ordinary(desc);
+        assert(!ordinary.create(graphContext).success);
+        assert(
+            ordinary.createGraph(graphContext, {}).diagnostics == "BASIC-FORWARD-SHADER-RESOURCE");
+        assert(!ordinary.frameInputsReady(0));
+        desc.shadows = BasicForwardShadowDesc{1, 512, 512 * 512 * 4 - 1, {}};
+        BasicForwardRenderPipeline underBudget(desc);
+        assert(
+            underBudget.createGraph(graphContext, {}).diagnostics == "BASIC-FORWARD-SHADOW-BUDGET");
+        desc.shadows->maxDepthBytes++;
+        BasicForwardRenderPipeline noCaster(desc);
+        assert(noCaster.createGraph(graphContext, {}).diagnostics == "BASIC-FORWARD-SHADOW-CASTER");
     }
     resource::MaterialResource material;
     resource::ShaderPackageResource shader;
@@ -54,6 +99,26 @@ int main()
     material.alphaMode = "Opaque";
     BasicForwardLighting light{1, 1, 1, {0, 0, -2}, .5f, {1, 1, 1}, {.25f, .25f, .25f}};
     BasicForwardMaterialConstants push;
+    {
+        BasicForwardShadowView v{{1, 2, 3}, {2, 150, 200}, .001f};
+        core::Mat4 matrix;
+        BasicForwardLightingConstants validated;
+        assert(!BasicForwardContract::shadowProjection(v, light, validated, matrix));
+        const auto center = core::transformPoint(matrix, v.focus);
+        const auto closer = core::transformPoint(matrix, {1, 2, 4});
+        assert(center.z > closer.z && closer.z > 0 && center.z < 1);
+        auto invalid = light;
+        invalid.direction = {0, 1, 0};
+        assert(BasicForwardContract::shadowProjection(v, invalid, validated, matrix));
+        v.frustum.nearPlane = 180;
+        assert(BasicForwardContract::shadowProjection(v, light, validated, matrix));
+        v.frustum.nearPlane = 150;
+        v.depthBias = -.01f;
+        assert(BasicForwardContract::shadowProjection(v, light, validated, matrix));
+        v.depthBias = 0;
+        v.frustum.halfExtent = std::numeric_limits<float>::epsilon();
+        assert(BasicForwardContract::shadowProjection(v, light, validated, matrix));
+    }
     const auto valid = [&] {
         return BasicForwardContract::material(material, shader, shaderId, light, push);
     };

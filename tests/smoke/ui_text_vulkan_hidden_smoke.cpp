@@ -207,8 +207,8 @@ int main()
     const auto& canvas = imported.runtime().canvas();
 #else
     arp::examples::ControlEventsExample example;
-    const auto loaded =
-        example.load(std::filesystem::path(ARP_SOURCE_DIR) / "examples/ui/control_events.arpui");
+    const auto loaded = example.load(
+        std::filesystem::path(ARP_SOURCE_DIR) / "skills/arp-ui/examples/control_events.arpui");
     if (!loaded.ok()) {
         std::fprintf(stderr, "UI example load failed: %s\n", loaded.diagnostic().message.c_str());
         return 1;

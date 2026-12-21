@@ -1,7 +1,7 @@
 include_guard(GLOBAL)
 
 add_executable(arp_particle_scene_draw_input_tests tests/contract/particle_scene_draw_input_tests.cpp)
-target_link_libraries(arp_particle_scene_draw_input_tests PRIVATE arp_renderer arp_rhi_null)
+target_link_libraries(arp_particle_scene_draw_input_tests PRIVATE arp_2d_renderer arp_renderer arp_rhi_null)
 target_include_directories(arp_particle_scene_draw_input_tests PRIVATE .)
 target_compile_definitions(arp_particle_scene_draw_input_tests PRIVATE
     ARP_STATIC_LINK=1 ARP_SHADER_DIR="${CMAKE_BINARY_DIR}/shaders")

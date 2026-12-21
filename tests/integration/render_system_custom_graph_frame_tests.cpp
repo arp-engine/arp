@@ -191,10 +191,12 @@ void assertPlatformSourceUsesRhiFrameContract(
     forbidText(text, "recordGraphScenePass");
     forbidText(text, "PiKa");
     requireText(text, "particleRenderer->prepareFrame(");
+    requireText(text, "frameFeatures.particleInputs = preparedParticles;");
     requireText(text, "particlePayload->preparation");
     requireText(text, "preparedParticles = std::move(preparedParticles)");
     requireText(text, "impl_->particleRenderer->recordPass");
     requireText(text, "impl_->guiRenderer->recordPass");
+    requireText(text, "frameFeatures.guiInputs = impl_->guiRenderer.get();");
     requireText(text, "graph.execute()");
     requireText(text, "Custom graph RHI composition/execution failed: ");
     requireText(text, "presented.recoverable");

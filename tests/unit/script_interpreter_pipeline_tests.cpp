@@ -524,6 +524,45 @@ void testCompoundAssign()
     require(r.ok(), "compound: ok");
     // (5+3-1)*2 = 14
     requireInt(r.value, 14, "compound: (5+3-1)*2=14");
+
+    auto built = arp::script::test::buildInterpreter("class Counter:\n"
+                                                     "    value: int\n"
+                                                     "    visits: int\n"
+                                                     "def receiver(c: Counter) -> Counter:\n"
+                                                     "    c.visits += 1\n"
+                                                     "    return c\n"
+                                                     "def operand(c: Counter) -> int:\n"
+                                                     "    c.value = 99\n"
+                                                     "    return c.visits * 3\n"
+                                                     "def change(c: Counter):\n"
+                                                     "    c.value += 5\n"
+                                                     "    c.value *= 2\n"
+                                                     "    c.value -= 1\n"
+                                                     "def test() -> int:\n"
+                                                     "    var c: Counter = Counter()\n"
+                                                     "    c.value = 2\n"
+                                                     "    c.visits = 0\n"
+                                                     "    change(c)\n"
+                                                     "    receiver(c).value += operand(c)\n"
+                                                     "    return c.visits * 1000 + c.value\n",
+        "field-compound.arp",
+        "field-compound");
+    ValidatedInterpreterProgram artifact;
+    require(built.ok() && ValidatedInterpreterProgram::create(built.program, artifact).ok(),
+        "compound fields: typed IR and bytecode validate");
+    if (!artifact.valid())
+        return;
+    const auto& program = artifact.program();
+    const auto& change = program.functions[program.funcIndex.at("change")];
+    require(change.locals == change.params && change.maxStack == 3,
+        "compound fields: local writes retain only the operand stack base");
+    Vm vm;
+    require(vm.bindProgram(artifact).ok(), "compound fields: bind");
+    VmError error;
+    requireInt(vm.runFunctionByName(program, "test", {}, &error),
+        1016,
+        "compound fields: evaluate receiver once and read old value before RHS mutation");
+    require(error.code == ScriptDiagnosticCode::None, "compound fields: call succeeds");
 }
 
 void testListConstruction()

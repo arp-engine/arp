@@ -15,6 +15,41 @@ sys.path.insert(0, str(root / 'tests/tools'))
 from analyze_ui_text_renderdoc import descriptor_resource, flatten, rgba8_pixels, texture_bytes, write_bmp
 
 
+def check_sampled_inputs(controller, report, case):
+    textures = {t.resourceId: t for t in controller.GetTextures()}
+    expected = [(255, 0, 0, 255), (255, 0, 0, 255), (255, 255, 255, 255)]
+    if case == 'particle-main':
+        expected.append((73, 0, 0, 255))
+    for action in flatten(controller.GetRootActions()):
+        if not action.flags & rd.ActionFlags.Drawcall:
+            continue
+        controller.SetFrameEvent(action.eventId, True)
+        pipe = controller.GetPipelineState()
+        fragment = pipe.GetShaderReflection(rd.ShaderStage.Fragment)
+        sampled = {fragment.readOnlyResources[d.access.index].name: descriptor_resource(d.descriptor)
+                   for d in pipe.GetReadOnlyResources(rd.ShaderStage.Fragment)}
+        if case == 'dynamic-atlas':
+            atlas = textures[sampled['GuiAtlasTexture']]
+            assert (atlas.width, atlas.height) == (2, 1)
+            pixels = list(rgba8_pixels(texture_bytes(controller, atlas.resourceId), atlas.format.Name()))
+            report['draws'].append(dict(event=action.eventId, atlas=str(atlas.resourceId), pixels=pixels))
+            assert pixels == [(255, 255, 255, 255), (31, 97, 173, 211)], pixels
+        else:
+            color = textures[sampled['MainTexture']]
+            depth = textures[sampled['DepthTexture']]
+            assert (color.width, color.height, depth.width, depth.height) == (1, 1, 1, 1)
+            pixel, = rgba8_pixels(texture_bytes(controller, color.resourceId), color.format.Name())
+            far, = struct.unpack('<f', texture_bytes(controller, depth.resourceId))
+            report['draws'].append(dict(event=action.eventId, color=str(color.resourceId),
+                                        depth=str(depth.resourceId), pixel=pixel, far=far))
+            assert far == 1.0 and pixel == expected[len(report['draws']) - 1], report['draws']
+    assert len(report['draws']) == (2 if case == 'dynamic-atlas' else len(expected)), report['draws']
+    errors = [str(m) for m in controller.GetDebugMessages()
+              if 'Error' in str(m.severity) or 'High' in str(m.severity)]
+    assert not errors, errors
+    report.update(success=True, measurementsFromRenderDoc=True, replayErrors=errors)
+
+
 def main():
     path = Path(os.environ['ARP_RENDERER_PREPARED_CAPTURE'])
     report = dict(success=False, productionReady=False, capture=str(path), draws=[])
@@ -25,6 +60,10 @@ def main():
         status, controller = cap.OpenCapture(rd.ReplayOptions(), None)
         assert status.code == rd.ResultCode.Succeeded
         assert controller.GetAPIProperties().pipelineType == rd.GraphicsAPI.Vulkan
+        case = os.environ.get('ARP_RENDERER_PREPARED_CASE')
+        if case in ('dynamic-atlas', 'particle-texture', 'particle-main'):
+            check_sampled_inputs(controller, report, case)
+            return report['success']
         names = ('fxaa', 'wocc_taa', 'ssao', 'display_transfer', 'scene_2d_sprites')
         modules = {}
         build = Path(os.environ.get('ARP_RENDERER_PREPARED_BUILD', root / 'build/win-vulkan-debug'))

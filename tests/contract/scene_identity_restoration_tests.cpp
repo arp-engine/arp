@@ -293,6 +293,18 @@ void candidateWorldTransform()
 
 void run()
 {
+    scene::Scene world;
+    const auto& view = world;
+    auto& first = world.createObject("first");
+    const auto removed = world.createObject("removed").id();
+    auto& last = world.createObject("last");
+    assert(view.findObject(world.id()) == &world && !view.findObject({}));
+    assert(world.findObject(first.id()) == &first && view.findObject(last.id()) == &last);
+    assert(world.destroyObject(removed).ok());
+    auto& appended = world.createObject("appended");
+    assert(!view.findObject(removed) && !world.findObject(removed));
+    assert(world.findObject(last.id()) == &last && view.findObject(appended.id()) == &appended);
+    assert(!view.findObject(ObjectId::fromValue(std::numeric_limits<std::uint64_t>::max())));
     candidateWorldTransform();
     identities();
     invalidAndRollback();

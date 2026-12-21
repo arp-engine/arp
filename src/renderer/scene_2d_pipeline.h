@@ -15,18 +15,13 @@ public:
 
     RendererResult create(const RenderPipelineCreateContext& context) override
     {
-        if (renderer_)
-            return {false, "ARP-2D-PIPELINE-ALREADY-CREATED"};
-        configuration_.colorFormat = context.colorFormat;
-        renderer_ = core::makeUnique<Scene2DRenderer>(context.device);
-        auto result = renderer_->create(configuration_);
-        if (!result.success) {
-            renderer_.reset();
-            return result;
-        }
-        desc_.colorFormat = context.colorFormat;
-        desc_.extent = context.extent;
-        return {true, {}};
+        return create(context, nullptr);
+    }
+
+    RendererResult create(
+        const RenderPipelineCreateContext& context, const ShaderPackagePreparationDesc& preparation)
+    {
+        return create(context, &preparation);
     }
 
     RendererResult prepareAtlas(SpriteAtlasLease atlas)
@@ -72,7 +67,38 @@ public:
             request.view.frameIndex);
     }
 
+    RendererResult renderGraphFrame(render_graph::FrameGraph& graph,
+        rhi::AcquiredSwapchainImage image,
+        const SpriteDrawPacket& sprites,
+        const Viewport2DMapping& mapping,
+        core::Vec2 camera,
+        float pixelsPerUnit,
+        std::uint64_t frameIndex)
+    {
+        if (!renderer_)
+            return {false, "ARP-2D-PIPELINE-NOT-CREATED"};
+        return renderer_->drawGraph(
+            graph, std::move(image), sprites, mapping, camera, pixelsPerUnit, frameIndex);
+    }
+
 private:
+    RendererResult create(
+        const RenderPipelineCreateContext& context, const ShaderPackagePreparationDesc* preparation)
+    {
+        if (renderer_)
+            return {false, "ARP-2D-PIPELINE-ALREADY-CREATED"};
+        configuration_.colorFormat = context.colorFormat;
+        auto renderer = core::makeUnique<Scene2DRenderer>(context.device);
+        auto result = preparation ? renderer->create(configuration_, *preparation)
+                                  : renderer->create(configuration_);
+        if (!result.success)
+            return result;
+        renderer_ = std::move(renderer);
+        desc_.colorFormat = context.colorFormat;
+        desc_.extent = context.extent;
+        return {true, {}};
+    }
+
     Scene2DRendererDesc configuration_;
     RenderPipelineDesc desc_;
     core::UniquePtr<Scene2DRenderer> renderer_;

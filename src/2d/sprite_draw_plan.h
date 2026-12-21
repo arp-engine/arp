@@ -26,7 +26,7 @@ class SpriteDrawPlan final {
 public:
     explicit SpriteDrawPlan(std::uint32_t capacity) : capacity_(capacity)
     {
-        items_.reserve(capacity);
+        order_.reserve(capacity);
         instances_.reserve(capacity);
         batches_.reserve(capacity);
         ids_.reserve(capacity);
@@ -38,7 +38,7 @@ public:
         const core::Rect2<float>* visibleWorld = nullptr)
     {
         diagnostic_ = nullptr;
-        items_.clear();
+        order_.clear();
         instances_.clear();
         batches_.clear();
         ids_.clear();
@@ -71,21 +71,24 @@ public:
                     return fail("ARP-2D-DRAW-NONFINITE");
             if (i.color.w < 0 || i.color.w > 1)
                 return fail("ARP-2D-DRAW-ALPHA");
-            items_.push_back(i);
+            order_.push_back(static_cast<std::uint32_t>(order_.size()));
             ids_.push_back(i.sorting.objectId);
         }
         std::sort(ids_.begin(), ids_.end());
         if (std::adjacent_find(ids_.begin(), ids_.end()) != ids_.end())
             return fail("ARP-2D-DUPLICATE-OBJECT-ID");
-        std::sort(items_.begin(), items_.end(), [](const auto& a, const auto& b) {
-            return spriteOrderLess(a.sorting, b.sorting);
+        std::sort(order_.begin(), order_.end(), [&](auto a, auto b) {
+            return spriteOrderLess(input[a].sorting, input[b].sorting);
         });
-        for (std::size_t i = 1; i < items_.size(); ++i)
-            if (items_[i].sorting.layer == items_[i - 1].sorting.layer
-                && items_[i].sorting.ySort != items_[i - 1].sorting.ySort)
+        for (std::size_t i = 1; i < order_.size(); ++i) {
+            const auto& current = input[order_[i]].sorting;
+            const auto& prior = input[order_[i - 1]].sorting;
+            if (current.layer == prior.layer && current.ySort != prior.ySort)
                 return fail("ARP-2D-YSORT-LAYER-POLICY");
-        for (const auto& item : items_) {
-            auto atlas = item.sprite.get()->atlas();
+        }
+        for (const auto index : order_) {
+            const auto& item = input[index];
+            const auto& atlas = item.sprite.get()->atlas();
             if (!atlas.ready())
                 return fail("ARP-2D-DRAW-ATLAS-STALE");
             auto* s = item.sprite.get()->slice();
@@ -175,7 +178,7 @@ private:
     std::uint32_t capacity_;
     std::uint32_t culled_ = 0;
     const char* diagnostic_ = nullptr;
-    core::pmr::Vector<SpriteDrawItem> items_{&core::defaultCpuMemoryResource()};
+    core::pmr::Vector<std::uint32_t> order_{&core::defaultCpuMemoryResource()};
     core::pmr::Vector<SpriteInstance> instances_{&core::defaultCpuMemoryResource()};
     core::pmr::Vector<SpriteBatch> batches_{&core::defaultCpuMemoryResource()};
     core::pmr::Vector<std::uint64_t> ids_{&core::defaultCpuMemoryResource()};

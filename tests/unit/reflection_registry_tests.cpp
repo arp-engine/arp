@@ -748,6 +748,36 @@ void fixedCallsPreserveContractsWithoutArgumentAllocations()
 
     const object owned(FixedCallProbe{});
     assert(owned.cast<FixedCallProbe*>() == owned.ptr<FixedCallProbe>());
+    assert(owned.can_safe_cast<FixedCallProbe>() && owned.can_safe_cast<FixedCallProbe&>()
+        && owned.can_safe_cast<const FixedCallProbe&>());
+    assert(&owned.cast<const FixedCallProbe&>() == owned.ptr<FixedCallProbe>());
+    assert(!receiver.can_safe_cast<FixedCallProbe>() && receiver.can_safe_cast<FixedCallProbe&>());
+    assert(!one.can_safe_cast<FixedCallProbe&>() && !owned.can_safe_cast<float>());
+    const object precise(16777217.0), negative(-3.25f);
+    assert(precise.can_safe_cast<float>() && precise.cast<float>() == 16777216.0f);
+    assert(negative.cast<float>() == -3.25f && negative.cast<double>() == -3.25);
+    assert(two.cast<float>() == 2.0f && object(true).cast<float>() == 1.0f);
+    const object output(FixedCallProbe{});
+    owned.cast<FixedCallProbe&>().value = 4;
+    int calls = 0;
+    function project("project",
+        [&](const FixedCallProbe& source,
+            FixedCallProbe copy,
+            float scale,
+            FixedCallProbe& result) {
+            ++calls;
+            copy.value += source.value;
+            result.value = static_cast<int>(copy.value * scale);
+        });
+    project.call(owned, owned, negative, output);
+    assert(calls == 1 && output.ptr<FixedCallProbe>()->value == -26
+        && owned.ptr<FixedCallProbe>()->value == 4);
+    project.call(receiver, owned, two, output);
+    assert(calls == 2 && output.ptr<FixedCallProbe>()->value == 12);
+    project.call(owned, receiver, negative, output);
+    project.call(owned, owned, output, output);
+    project.call(owned, owned, negative, one);
+    assert(calls == 2 && output.ptr<FixedCallProbe>()->value == 12);
     assert(class_of<FixedCallProbe>() == type_of<FixedCallProbe>()->class_());
     assert(db::instance().find_class(detail::typeName<FixedCallProbe>())
         == class_of<FixedCallProbe>());
@@ -791,6 +821,9 @@ void fixedCallsPreserveContractsWithoutArgumentAllocations()
     assert(large.call(one).cast<int>() == 21);
 
     receiver.invalidate_native_reference();
+    project.call(receiver, owned, two, output);
+    project.call(owned, owned, two, receiver);
+    assert(calls == 2 && !receiver.can_safe_cast<const FixedCallProbe&>());
     assert(member.call(receiver, one, two, three, four, five).is_undefined());
     assert(field.set_value(receiver, one).is_undefined() && probe.value == 2);
 }

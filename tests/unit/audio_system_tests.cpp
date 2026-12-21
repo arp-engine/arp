@@ -301,4 +301,20 @@ int main()
     system.render(loopOutput.data(), 5u);
     assert(loopOutput[0] == 0.1f && loopOutput[2] == 0.2f && loopOutput[4] == 0.3f
         && loopOutput[6] == 0.2f && loopOutput[8] == 0.3f);
+    arp::audio::AudioSystem mixer({3, false});
+    assert(mixer.setBusVolume(arp::audio::AudioBus::Master, .5f) == AudioStatus::Ready);
+    assert(mixer.setBusVolume(arp::audio::AudioBus::Ui, .25f) == AudioStatus::Ready);
+    auto layer = loopingSignal();
+    layer.bus = AudioBus::Master;
+    assert(mixer.play(layer).valid());
+    layer.bus = AudioBus::Ui;
+    assert(mixer.play(layer).valid());
+    layer.bus = AudioBus::Sfx;
+    layer.spatial = {{2, 0, 0}, 1, 3, 1};
+    assert(mixer.play(layer).valid());
+    mixer.render(output.data(), 1);
+    assert(output[0] == .625f && output[1] == .875f);
+    assert(mixer.setListener({{4, 0, 0}}) == AudioStatus::Ready);
+    mixer.render(output.data(), 1);
+    assert(output[0] == .875f && output[1] == .625f);
 }

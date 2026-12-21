@@ -1,11 +1,16 @@
 #include "editor/app/game_preview.h"
 
+#include "core/encoding/yaml_contract.h"
+#include "core/io/file_io.h"
+#include "core/io/filesystem_path.h"
 #include "core/text/number_format.h"
 #include "editor/workspace/editor_shell.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cwchar>
 #include <string_view>
 #include <thread>
@@ -55,6 +60,100 @@ struct GamePreviewHost::Impl final {
 public:
     ~Impl() { close(); }
 
+    bool startPlayer(const std::filesystem::path& root,
+        const std::filesystem::path& executable,
+        const std::filesystem::path& boot,
+        arp::core::pmr::String& error)
+    {
+        if (process_)
+            return false;
+        SECURITY_ATTRIBUTES inherit{sizeof(inherit), nullptr, TRUE};
+        ready_ = CreateEventW(&inherit, TRUE, FALSE, nullptr);
+        stop_ = CreateEventW(&inherit, TRUE, FALSE, nullptr);
+        HANDLE writer = nullptr;
+        if (!ready_ || !stop_ || !CreatePipe(&playerErrors_, &writer, &inherit, errorLimit)) {
+            error = "EDITOR-PLAYER-SESSION-CREATE";
+            releaseHandles();
+            return false;
+        }
+        const HANDLE nullDevice = CreateFileW(L"NUL",
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            &inherit,
+            OPEN_EXISTING,
+            0,
+            nullptr);
+        HANDLE inherited[]{ready_, stop_, writer, nullDevice};
+        SIZE_T size = 0;
+        InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
+        arp::core::pmr::Vector<std::uint8_t> memory(size);
+        STARTUPINFOEXW startup{};
+        startup.StartupInfo.cb = sizeof(startup);
+        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        startup.StartupInfo.hStdInput = startup.StartupInfo.hStdOutput = nullDevice;
+        startup.StartupInfo.hStdError = writer;
+        startup.lpAttributeList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(memory.data());
+        if (nullDevice == INVALID_HANDLE_VALUE || !size
+            || !InitializeProcThreadAttributeList(startup.lpAttributeList, 1, 0, &size)) {
+            if (nullDevice != INVALID_HANDLE_VALUE)
+                CloseHandle(nullDevice);
+            CloseHandle(writer);
+            error = "EDITOR-PLAYER-SESSION-CREATE";
+            releaseHandles();
+            return false;
+        }
+        arp::core::pmr::Vector<wchar_t> command;
+        const auto append = [&](std::wstring_view value) {
+            command.insert(command.end(), value.begin(), value.end());
+        };
+        append(L"\"");
+        append(executable.native());
+        append(L"\" --run-window \"");
+        append(boot.native());
+        wchar_t handles[128]{};
+        std::swprintf(handles,
+            sizeof(handles) / sizeof(handles[0]),
+            L"\" --session-v1 %llu %llu",
+            static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(ready_)),
+            static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(stop_)));
+        append(handles);
+        command.push_back(L'\0');
+        PROCESS_INFORMATION info{};
+        const bool started = UpdateProcThreadAttribute(startup.lpAttributeList,
+                                 0,
+                                 PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                 inherited,
+                                 sizeof(inherited),
+                                 nullptr,
+                                 nullptr)
+            && CreateProcessW(executable.c_str(),
+                command.data(),
+                nullptr,
+                nullptr,
+                TRUE,
+                EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW,
+                nullptr,
+                root.c_str(),
+                &startup.StartupInfo,
+                &info);
+        DeleteProcThreadAttributeList(startup.lpAttributeList);
+        CloseHandle(writer);
+        CloseHandle(nullDevice);
+        if (!started) {
+            error = "EDITOR-PLAYER-SESSION-LAUNCH";
+            releaseHandles();
+            return false;
+        }
+        CloseHandle(info.hThread);
+        startedAt_ = std::chrono::steady_clock::now();
+        process_ = info.hProcess;
+        processId_ = info.dwProcessId;
+        playerExit_ = false;
+        playerDiagnostic_.clear();
+        errorTail_.clear();
+        return true;
+    }
+
     bool start(const std::filesystem::path& projectRoot,
         const std::filesystem::path& executable,
         arp::core::pmr::String& error)
@@ -103,6 +202,8 @@ public:
             return false;
         stopping_ = true;
         stopRequestedAt_ = std::chrono::steady_clock::now();
+        if (stop_)
+            return SetEvent(stop_) != FALSE;
         if (window_ && IsWindow(window_))
             PostMessageW(window_, WM_CLOSE, 0, 0);
         return true;
@@ -112,6 +213,12 @@ public:
 
     bool hasProcess() const { return process_ != nullptr; }
 
+    bool playerSession() const { return ready_ != nullptr; }
+
+    bool playerExit() const { return playerExit_; }
+
+    const auto& playerDiagnostic() const { return playerDiagnostic_; }
+
     Update update(const arp::ui::LayoutRect* viewport,
         unsigned pixelWidth,
         unsigned pixelHeight,
@@ -120,6 +227,8 @@ public:
         const auto editorWindow = editorWindow_;
         if (!process_)
             return Update::Idle;
+        if (ready_)
+            return updatePlayer();
         // The exit code can become visible before Windows has finished process
         // teardown. Only the signalled process handle proves normal exit.
         if (WaitForSingleObject(process_, 0) == WAIT_OBJECT_0) {
@@ -210,10 +319,73 @@ public:
     }
 
 private:
+    // Read only available bytes, including after exit. Keep child output separate
+    // from the Editor's state lines and bound both storage and work per update.
+    static constexpr DWORD errorLimit = 4096;
+
+    void collectPlayerErrors()
+    {
+        DWORD available = 0;
+        if (!PeekNamedPipe(playerErrors_, nullptr, 0, nullptr, &available, nullptr))
+            return;
+        char buffer[errorLimit];
+        DWORD count = 0;
+        if (!available
+            || !ReadFile(playerErrors_, buffer, std::min(available, errorLimit), &count, nullptr))
+            return;
+        for (DWORD i = 0; i < count; ++i) {
+            if (static_cast<unsigned char>(buffer[i]) < ' ')
+                buffer[i] = ' ';
+        }
+        if (errorTail_.size() + count > errorLimit)
+            errorTail_.erase(0, errorTail_.size() + count - errorLimit);
+        errorTail_.append(buffer, count);
+    }
+
+    Update updatePlayer()
+    {
+        const auto now = std::chrono::steady_clock::now();
+        const bool exited = WaitForSingleObject(process_, 0) == WAIT_OBJECT_0;
+        collectPlayerErrors();
+        if (exited) {
+            DWORD code = 1;
+            GetExitCodeProcess(process_, &code);
+            if ((code || !playerDiagnostic_.empty()) && !errorTail_.empty()) {
+                std::fprintf(stderr, "PLAYER-STDERR: %s\n", errorTail_.c_str());
+                std::fflush(stderr);
+            }
+            if (playerDiagnostic_.empty()) {
+                playerDiagnostic_ = code == 0 ? "EDITOR-PLAYER-EXITED" : "EDITOR-PLAYER-EXIT-ERROR";
+                playerDiagnostic_ += " ";
+                core::appendUnsigned(playerDiagnostic_, code);
+            }
+            playerExit_ = true;
+            releaseHandles();
+            return Update::Exited;
+        }
+        if (stopping_) {
+            if (now - stopRequestedAt_ > std::chrono::seconds(12)) {
+                if (playerDiagnostic_.empty())
+                    playerDiagnostic_ = "EDITOR-PLAYER-STOP-TIMEOUT";
+                TerminateProcess(process_, 1);
+            }
+            return Update::Starting;
+        }
+        if (WaitForSingleObject(ready_, 0) == WAIT_OBJECT_0)
+            return Update::Running;
+        if (now - startedAt_ > std::chrono::seconds(30)) {
+            playerDiagnostic_ = "EDITOR-PLAYER-READY-TIMEOUT";
+            requestStop();
+        }
+        return Update::Starting;
+    }
+
     void close()
     {
         if (process_) {
-            if (window_ && IsWindow(window_))
+            if (stop_)
+                SetEvent(stop_);
+            else if (window_ && IsWindow(window_))
                 PostMessageW(window_, WM_CLOSE, 0, 0);
             if (WaitForSingleObject(process_, 5000) == WAIT_TIMEOUT)
                 TerminateProcess(process_, 1);
@@ -227,6 +399,14 @@ private:
             AttachThreadInput(editorThreadId_, gameThreadId_, FALSE);
         if (process_)
             CloseHandle(process_);
+        if (ready_)
+            CloseHandle(ready_);
+        if (stop_)
+            CloseHandle(stop_);
+        if (playerErrors_)
+            CloseHandle(playerErrors_);
+        playerErrors_ = nullptr;
+        ready_ = stop_ = nullptr;
         process_ = nullptr;
         processId_ = 0;
         window_ = nullptr;
@@ -240,6 +420,12 @@ private:
 
     HWND editorWindow_ = findProcessWindow(GetCurrentProcessId());
     HANDLE process_ = nullptr;
+    HANDLE ready_ = nullptr, stop_ = nullptr;
+    HANDLE playerErrors_ = nullptr;
+    core::pmr::String errorTail_;
+    std::chrono::steady_clock::time_point startedAt_{};
+    core::pmr::String playerDiagnostic_;
+    bool playerExit_ = false;
     DWORD processId_ = 0;
     DWORD editorThreadId_ = 0, gameThreadId_ = 0;
     HWND window_ = nullptr;
@@ -440,7 +626,50 @@ bool GamePreviewHost::synchronize(
     const auto command = shell.consumeGamePreviewCommand();
     if (command == GamePreviewModel::Request::Start) {
         core::pmr::String diagnostic{&core::defaultCpuMemoryResource()};
-        if (!legacyWoccExecutable_.empty() && shell.projectManifest()) {
+#if defined(_WIN32)
+        const auto* playerExecutable = std::getenv("ARP_PLAYER_EXECUTABLE");
+        const auto* playerBoot = std::getenv("ARP_PLAYER_BOOT");
+        if (playerExecutable || playerBoot) {
+            bool started = false;
+            try {
+                using Y = core::YamlContract;
+                if (legacyWoccExecutable_.empty() && playerExecutable && playerBoot
+                    && shell.projectManifest() && !shell.sceneDirty()
+                    && std::filesystem::u8path(playerExecutable).is_absolute()
+                    && std::filesystem::u8path(playerBoot).is_absolute()) {
+                    const auto executable =
+                        std::filesystem::canonical(std::filesystem::u8path(playerExecutable));
+                    const auto boot =
+                        std::filesystem::canonical(std::filesystem::u8path(playerBoot));
+                    const auto root = std::filesystem::canonical(shell.projectRoot());
+                    if (core::FilePath::contains(root, boot)
+                        && std::filesystem::is_regular_file(executable)
+                        && std::filesystem::is_regular_file(boot)) {
+                        const auto source = core::readTextFile(boot, 64 * 1024);
+                        if (source.success) {
+                            const auto data = Y::parseSingleDocument(source.text);
+                            if (Y::text(data, "type") == "arp.player-boot"
+                                && Y::uint32(data, "contractVersion") == 1
+                                && Y::text(data, "presentation") == "Window2D"
+                                && Y::text(data, "applicationId") == shell.projectManifest()->id)
+                                started = impl_->startPlayer(root, executable, boot, diagnostic);
+                        }
+                    }
+                }
+            } catch (...) {
+                diagnostic = "EDITOR-PLAYER-BOOT-READ";
+            }
+            if (!started && diagnostic.empty())
+                diagnostic = "EDITOR-PLAYER-PUBLISHED-SCENE-REQUIRED";
+            shell.setGamePreviewState(
+                false, started, started ? "EDITOR-PLAYER-STARTING" : diagnostic.c_str());
+            if (!started) {
+                std::fprintf(stderr, "%s\n", diagnostic.c_str());
+                std::fflush(stderr);
+            }
+        } else
+#endif
+            if (!legacyWoccExecutable_.empty() && shell.projectManifest()) {
             shell.setGamePreviewState(false,
                 false,
                 "EDITOR-LEGACY-PREVIEW-PROJECT-CONFLICT: Legacy WOCC cannot run an Editor project.");
@@ -474,12 +703,26 @@ bool GamePreviewHost::synchronize(
         viewport ? &rect : nullptr, width, height, shell.workspace() == "Game" && !minimized);
 #if defined(_WIN32)
     if (state == Update::Running && !shell.gamePreviewRunning()) {
-        shell.setGamePreviewState(
-            true, false, "Legacy WOCC: external game window embedded; no Player handshake.");
+        if (impl_->playerSession()) {
+            shell.setGamePreviewState(true, false, "EDITOR-PLAYER-READY");
+            std::fputs("EDITOR-PLAYER-READY\n", stdout);
+            std::fflush(stdout);
+        } else {
+            shell.setGamePreviewState(
+                true, false, "Legacy WOCC: external game window embedded; no Player handshake.");
+        }
         dirty = true;
     }
 #endif
     if (state == Update::Exited) {
+#if defined(_WIN32)
+        if (impl_->playerExit()) {
+            shell.setGamePreviewState(false, false, impl_->playerDiagnostic().c_str());
+            std::printf("%s\n", impl_->playerDiagnostic().c_str());
+            std::fflush(stdout);
+            return true;
+        }
+#endif
         shell.setGamePreviewState(
             false, false, "Legacy WOCC process exited; no Player shutdown handshake.");
         dirty = true;

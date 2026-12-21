@@ -1,0 +1,21 @@
+{
+  "contractVersion": 1,
+  "files": [
+    "game.yaml",
+    "script-package.yaml",
+    "scripts/foundation.arp",
+    "scripts/flow.arp",
+    "scripts/combat.arp",
+    "scripts/weapons.arp",
+    "scripts/waves_hud.arp",
+    "scripts/physics_area.arp",
+    "scripts/entrypoints.arp",
+    "content.yaml",
+    "dungeon.atlas.yaml",
+    "dungeon.png",
+    "dungeon.tileset.yaml",
+    "dungeon.tilemap.yaml",
+    "orbit.prefab.yaml"
+  ],
+  "audio": ["hit.wav", "upgrade.wav", "menu.wav", "music.wav"]
+}

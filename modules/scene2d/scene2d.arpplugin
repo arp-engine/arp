@@ -4,7 +4,7 @@ module: arp_scene2d
 moduleVersion: 1
 source: scene2d_module.cpp
 entry: arp_register_arp_scene2d
-exportContractHash: sha256:bf344278596b8b49ab7ddb765919f29ddd5f470624e60e76db9af42fa3782e25
+exportContractHash: sha256:acf13d6a03cfbf0bbf74c544f1e6fe3f18509483da2e36dc64cbab3f95944b36
 requiredServices:
   - id: arp.physics2d.world
     version: 1

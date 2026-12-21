@@ -1,6 +1,10 @@
 """Replay the shipped Survivors draw stream and export its final color target."""
 import os,sys,math,struct
-sys.path.insert(0,os.path.join(os.environ.get('ARP_REPO_ROOT','D:/arp'),'tests/tools'))
+tools_dir = os.environ.get('ARP_RENDERDOC_TOOLS')
+if not tools_dir:
+    tools_dir = (os.path.dirname(os.path.abspath(__file__)) if '__file__' in globals()
+                 else os.path.join(os.environ.get('ARP_REPO_ROOT', '.'), 'tests/tools'))
+sys.path.insert(0, tools_dir)
 import renderdoc as rd
 from analyze_ui_text_renderdoc import flatten,action_name,descriptor_resource,texture_bytes,rgba8_pixels,write_bmp
 

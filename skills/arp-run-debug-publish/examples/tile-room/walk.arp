@@ -1,0 +1,24 @@
+from arp_scene import GameObject, Component, Transform, SpriteRendererComponent, composeTransforms
+
+class DemoBehaviour(ScriptComponent):
+    def on_start(self):
+        var sprite: SpriteRendererComponent = self.game_object.add_component("SpriteRendererComponent")
+        sprite.set_sprite_resource("8df20518-b4e9-4efc-9b21-8e9b2c420004")
+        var pose: Transform = self.game_object.world_transform()
+        pose.set_translation(1.5, 2.5, 0.0)
+        self.game_object.set_local_transform(pose)
+
+    def on_event(self, name: string, payload: any):
+        if name != "player.key":
+            return
+        var t: Transform = Transform()
+        if payload == "right":
+            t.set_translation(1.0, 0.0, 0.0)
+        elif payload == "left":
+            t.set_translation(-1.0, 0.0, 0.0)
+        elif payload == "up":
+            t.set_translation(0.0, 1.0, 0.0)
+        elif payload == "down":
+            t.set_translation(0.0, -1.0, 0.0)
+        if not self.game_object.set_world_transform(composeTransforms(self.game_object.world_transform(), t)):
+            raise "ROOM-MOVE-REJECTED"

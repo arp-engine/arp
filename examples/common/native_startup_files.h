@@ -6,7 +6,7 @@
 
 namespace arp::examples {
 
-enum class NativeStartupSource { Directory, Http };
+enum class NativeStartupSource { Directory, Http, Sealed };
 
 struct NativeStartupFileDesc {
     NativeStartupSource source = NativeStartupSource::Directory;
@@ -17,6 +17,7 @@ struct NativeStartupFileDesc {
     // Explicit local record-storage profile; HTTP sources stay read-only.
     bool allowObservedBaselineReplace = false;
     std::size_t maxBackendSaveScratchBytes = 0;
+    core::SharedPtr<core::io::ManagedFileBackend> sealedBackend;
 };
 
 // IDs must be nonempty static-lifetime strings. Hosts retain their existing

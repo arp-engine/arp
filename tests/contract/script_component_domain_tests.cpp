@@ -95,8 +95,23 @@ int main(int argc, char**)
     }
     assert(instance->slot("events").cast<int>() == 2);
     assert(instance->slot("hits").cast<int>() == 1);
+    const auto& buffer = instance->slot("buffer");
+    const auto& results = buffer.cast<const physics2d::PhysicsQueryBuffer&>();
+    assert(results.count() == 0 && results.records().capacity() >= 1);
+    ScriptValueMemoryDescriptor retainedBuffer{};
+    assert(scene2d::describeScriptValueMemory(nullptr, buffer, retainedBuffer));
+    assert(retainedBuffer.allocationIdentity == results.records().data());
+    assert(retainedBuffer.retainedBytes
+        == results.records().capacity() * sizeof(physics2d::PhysicsQueryHit));
     assert(body->body_state().position.x > 3.09f && body->body_state().position.y == 2);
     assert(object.getComponent<scene::TweenComponent>()->completed());
+    // A script field retained by the host must not change when the next
+    // lifecycle call refreshes the component's private delta argument.
+    assert(fixture.mainScene.update({0.125f, 7, 4, 32}).ok());
+    const auto retained = instance->slot("frame_time");
+    assert(fixture.mainScene.update({0.25f, 8, 4, 32}).ok());
+    assert(retained.cast<double>() == 0.125);
+    assert(instance->slot("frame_time").cast<double>() == 0.25);
     auto ref = body->nativeReflectionObject();
     assert(fixture.mainScene.destroyObject(object.id()).ok());
     assert(world->telemetry().bodies == 0 && world->telemetry().colliders == 0);

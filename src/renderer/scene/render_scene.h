@@ -8,6 +8,7 @@
 #include "renderer/sprites/sprite_draw_packet.h"
 
 #include <thread>
+#include <utility>
 #include <variant>
 
 namespace arp::renderer {
@@ -165,6 +166,8 @@ private:
 
     bool owned() const noexcept { return owner_ == std::this_thread::get_id(); }
 
+    void emitDrawOrder(RenderDrawPacket& packet, bool candidate) const;
+
     core::storage::Vector<Slot> slots_;
     core::storage::Vector<Slot> scratch_;
     core::storage::Vector<std::uint8_t> touched_;
@@ -173,6 +176,8 @@ private:
     core::storage::Vector<std::uint32_t> changedSlots_;
     core::storage::Vector<std::uint32_t> activeSlots_;
     core::storage::Vector<std::uint32_t> activePositions_;
+    // Per-view ordering never owns a proxy or any of its resource leases.
+    mutable core::storage::Vector<std::pair<std::uint64_t, std::uint32_t>> drawOrder_;
     core::SharedPtr<RenderSpatialIndex> spatial_;
     RenderEnvironment environment_, preparedEnvironment_;
     RenderResourceRegistry* resources_ = nullptr;

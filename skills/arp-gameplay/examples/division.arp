@@ -1,0 +1,8 @@
+def reward(score: int, count: int) -> int:
+    return score / count
+
+def create() -> int:
+    return reward(42, 0)
+
+def setup():
+    reward(42, 0)

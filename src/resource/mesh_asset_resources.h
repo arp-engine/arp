@@ -1,6 +1,7 @@
 #pragma once
 
 #include "3d/terrain/terrain_mesh_samples.h"
+#include "assets/animated_mesh_source_import.h"
 #include "assets/asset_pipeline.h"
 #include "assets/glb_static_mesh_importer.h"
 #include "assets/mesh_section_grouping.h"
@@ -16,6 +17,56 @@
 #include <optional>
 
 namespace arp::resource {
+
+// Source import owns the immutable rig, bind mesh and clips as one unit.
+// Per-instance playback state belongs to animation::SkinnedMeshPlayer.
+class ARP_API AnimatedMeshSourceResource final : public ResourceBase {
+public:
+    static constexpr const char* resourceTypeName() noexcept
+    {
+        return "AnimatedMeshSourceResource";
+    }
+
+    AnimatedMeshSourceResource(core::pmr::String id,
+        core::pmr::String path,
+        assets::AnimatedMeshSourceImportLimits limits,
+        ResourceFileOrigin origin = {});
+    ResourceLoadResult load(ResourceManager&, const ResourceLoadContext&) override;
+    bool collectFileReadIntents(ResourceManager&,
+        core::pmr::Vector<ResourceFileReadIntent>&,
+        core::pmr::String&) const override;
+
+    const assets::AnimatedMeshAsset* asset() const noexcept { return asset_.get(); }
+
+    // PreparedClipSampler checks ownership by address; retain the immutable
+    // imported version, never a detached copy of a similarly named clip.
+    core::SharedPtr<const animation::AnimationClip> clip(std::size_t index) const noexcept
+    {
+        if (!asset_ || index >= asset_->clips.size())
+            return {};
+        return core::SharedPtr<const animation::AnimationClip>(asset_, &asset_->clips[index]);
+    }
+
+    const core::pmr::String& sourcePath() const noexcept { return path_; }
+
+    const core::pmr::Vector<core::pmr::String>& textureResourceIds() const noexcept
+    {
+        return textureResourceIds_;
+    }
+
+    std::size_t processedByteCount() const noexcept override { return decodedBytes_; }
+
+    void appendContentFingerprint(core::StableHash64&) const noexcept override;
+
+private:
+    core::pmr::String path_;
+    assets::AnimatedMeshSourceImportLimits limits_;
+    ResourceFileOrigin origin_;
+    core::SharedPtr<const assets::AnimatedMeshAsset> asset_;
+    core::pmr::Vector<core::pmr::String> textureResourceIds_{&core::defaultCpuMemoryResource()};
+    core::ByteBuffer digest_;
+    std::size_t decodedBytes_ = 0;
+};
 
 // ---------------------------------------------------------------------------
 // Contract descriptor for mesh asset resources.
@@ -75,6 +126,18 @@ public:
           sourcePath_(std::filesystem::u8path(source.path.begin(), source.path.end())),
           glbSource_(std::move(source))
     {}
+
+    /// static-glb-scene-source/1 preserves node occurrences and PBR metadata.
+    /// Unlike the geometry identity profile it admits repeated scene nodes.
+    MeshAssetResource(core::pmr::String resourceId,
+        core::pmr::String path,
+        assets::StaticMeshSceneSourceImportLimits limits,
+        ResourceFileOrigin origin = {})
+        : MeshAssetResource(std::move(resourceId),
+              MeshGlbSourceDesc{std::move(path), origin, limits.geometry, limits.maxImportBytes})
+    {
+        sceneLimits_ = limits;
+    }
 
     /// Explicit Legacy procedural-grid API. Selecting this overload opts into
     /// the historical sine demo surface; production terrain uses baked assets.
@@ -341,6 +404,7 @@ private:
     assets::MeshSectionSpatialPartition sectionSpatialPartition_;
     std::filesystem::path sourcePath_;
     std::optional<MeshGlbSourceDesc> glbSource_;
+    std::optional<assets::StaticMeshSceneSourceImportLimits> sceneLimits_;
 
     // Procedural grid parameters
     std::size_t gridX_ = 0;

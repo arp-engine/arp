@@ -1,6 +1,7 @@
 #include "editor/workspace/editor_scene_export.h"
 
 #include "core/io/filesystem_path.h"
+#include "scene/script_component_persistence.h"
 
 namespace arp::editor {
 
@@ -67,7 +68,8 @@ bool EditorSceneExport::start(const std::filesystem::path& root,
     std::string_view authoringHash,
     ProjectSceneAuthoring::Snapshot snapshot,
     core::pmr::String& diagnostic,
-    SceneExportResult* acceptance)
+    SceneExportResult* acceptance,
+    core::SharedPtr<script::ScriptComponentModule> module)
 {
     if (pending()) {
         diagnostic = "EDITOR-SCENE-EXPORT-BUSY";
@@ -104,6 +106,12 @@ bool EditorSceneExport::start(const std::filesystem::path& root,
         ProjectSceneAuthoring::factory(candidate->resources, candidate->world, diagnostic);
     if (!candidate->factory)
         return false;
+    // The closure inspector uses the module's immutable descriptors only.
+    if (module
+        && !script::registerScriptComponentPersistence(*candidate->factory, std::move(module))) {
+        diagnostic = "EDITOR-SCENE-EXPORT-SCRIPT-PERSISTENCE";
+        return false;
+    }
     candidate->snapshot = std::move(snapshot);
     candidate->result.taskId = nextTaskId_;
     candidate->result.status = SceneExportStatus::Pending;

@@ -448,6 +448,19 @@ WindowInputBridgeStats applyWindowInputToInputFrame(
             input.kind = arp::input::InputEventKind::FocusLost;
             ++stats.forwardedLifecycleEvents;
             break;
+        case WindowInputEvent::Kind::TouchBegin:
+        case WindowInputEvent::Kind::TouchMove:
+        case WindowInputEvent::Kind::TouchEnd:
+        case WindowInputEvent::Kind::TouchCancel:
+            input = arp::input::InputEvent::touch(event.contactId,
+                event.kind == WindowInputEvent::Kind::TouchBegin ? arp::input::TouchPhase::Begin
+                    : event.kind == WindowInputEvent::Kind::TouchMove ? arp::input::TouchPhase::Move
+                    : event.kind == WindowInputEvent::Kind::TouchEnd
+                    ? arp::input::TouchPhase::End
+                    : arp::input::TouchPhase::Cancel,
+                event.x,
+                event.y);
+            break;
         }
         if (!forwarded)
             continue;

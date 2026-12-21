@@ -1,0 +1,13 @@
+from arp_scene import GameObject, main_scene
+
+var ready: bool = false
+
+def setup():
+    var actor: GameObject = main_scene.create_object_ref("Actor")
+    actor.set_active(false)
+    ready = true
+
+def create() -> int:
+    if not ready:
+        raise "ARP-EXAMPLE-SETUP-REQUIRED"
+    return 42

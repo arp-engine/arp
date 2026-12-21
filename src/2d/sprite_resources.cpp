@@ -2,6 +2,7 @@
 
 #include "core/encoding/yaml_contract.h"
 #include "core/io/file_io.h"
+#include "renderer/ui/ui_text_layout.h"
 #include "resource/prefab_asset_resources.h"
 #include "resource/resource_source_io.h"
 
@@ -38,6 +39,94 @@ float number(const core::YamlContract::Node& n, const char* key)
     return result;
 }
 } // namespace
+
+bool SpriteParticleEffectResource::validProperties(
+    const ParticleEmitter2DEditorProperties& properties) noexcept
+{
+    if (properties.spriteId.size() > 512u || !std::isfinite(properties.lifetimeSeconds)
+        || properties.lifetimeSeconds <= 0.0f || !std::isfinite(properties.size)
+        || properties.size <= 0.0f || !std::isfinite(properties.velocitySpread.x)
+        || !std::isfinite(properties.velocitySpread.y) || properties.velocitySpread.x < 0.0f
+        || properties.velocitySpread.y < 0.0f || !std::isfinite(properties.color.x)
+        || !std::isfinite(properties.color.y) || !std::isfinite(properties.color.z)
+        || !std::isfinite(properties.color.w) || properties.color.w < 0.0f
+        || properties.color.w > 1.0f)
+        return false;
+    return true;
+}
+
+SpriteParticleEffectResource::SpriteParticleEffectResource(core::pmr::String id,
+    core::pmr::String spriteId,
+    core::pmr::String path,
+    std::size_t maxBytes,
+    resource::ResourceFileOrigin origin)
+    : ResourceBase(makeReference(std::move(id), "SpriteParticleEffectResource")),
+      path_(std::move(path)), maxBytes_(maxBytes), origin_(origin)
+{
+    properties_.spriteId = std::move(spriteId);
+    addDependency({properties_.spriteId, "particle-sprite"});
+}
+
+bool SpriteParticleEffectResource::collectFileReadIntents(resource::ResourceManager&,
+    core::pmr::Vector<resource::ResourceFileReadIntent>& intents,
+    core::pmr::String& diagnostic) const
+{
+    if (!resource::appendResourceReadIntent(path_, maxBytes_, intents, diagnostic, origin_))
+        return false;
+    intents.back().role = "sprite-particle-effect";
+    return true;
+}
+
+resource::ResourceLoadResult SpriteParticleEffectResource::load(
+    resource::ResourceManager& manager, const resource::ResourceLoadContext& context)
+{
+    if (!maxBytes_ || !resource::isResourceUuid(reference().id)
+        || !resource::isResourceUuid(properties_.spriteId)
+        || !manager.find<SpriteResource>(properties_.spriteId).ready())
+        return outcome(*this, "ARP-2D-EFFECT-BINDING");
+    const auto valid = resource::validateResourceReadIntent(path_, maxBytes_, origin_);
+    if (valid.diagnostic)
+        return outcome(*this, valid.diagnostic);
+    auto source = resource::readResourceText(path_, context, maxBytes_, &origin_);
+    if (!source.success)
+        return outcome(*this, source.diagnostics.c_str());
+    try {
+        using Y = core::YamlContract;
+        const auto node = Y::parseSingleDocument(source.text);
+        Y::onlyKeys(node,
+            {"type",
+                "contractVersion",
+                "resourceId",
+                "spriteId",
+                "lifetimeSeconds",
+                "size",
+                "velocitySpread",
+                "color",
+                "seed",
+                "layer",
+                "order"});
+        if (Y::text(node, "type") != "arp.sprite-particle-effect"
+            || Y::uint32(node, "contractVersion") != 1
+            || Y::text(node, "resourceId") != reference().id
+            || Y::text(node, "spriteId") != properties_.spriteId)
+            return outcome(*this, "ARP-2D-EFFECT-CONTRACT");
+        auto& p = properties_;
+        p.lifetimeSeconds = number(node, "lifetimeSeconds");
+        p.size = number(node, "size");
+        const auto spread = Y::floatArray<2>(node, "velocitySpread");
+        const auto color = Y::floatArray<4>(node, "color");
+        p.velocitySpread = {spread[0], spread[1]};
+        p.color = {color[0], color[1], color[2], color[3]};
+        p.seed = Y::uint32(node, "seed");
+        p.layer = Y::int32(node, "layer");
+        p.order = Y::int32(node, "order");
+        if (!validProperties(p))
+            return outcome(*this, "ARP-2D-EFFECT-PROPERTIES");
+    } catch (...) {
+        return outcome(*this, "ARP-2D-EFFECT-YAML");
+    }
+    return manager.admitResourceMetadata(*this, context.policy);
+}
 
 SpriteAtlasResource::SpriteAtlasResource(core::pmr::String id,
     core::pmr::String metadataPath,
@@ -169,11 +258,15 @@ resource::ResourceLoadResult SpriteFontResource::load(
     resolved.reserve(desc_.glyphs.size());
     for (std::size_t glyphIndex = 0; glyphIndex < desc_.glyphs.size(); ++glyphIndex) {
         const auto& glyph = desc_.glyphs[glyphIndex];
-        if (glyph.codepoint < 32u || glyph.codepoint > 126u
+        if (glyph.codepoint < 32u || (glyph.codepoint >= 127u && glyph.codepoint < 160u)
+            || !renderer::ui::TextShapingService::supportsHanLabelCodepoint(glyph.codepoint)
+            || !std::isfinite(glyph.pivotOffset.x) || !std::isfinite(glyph.pivotOffset.y)
             || !resource::isResourceUuid(glyph.spriteResourceId) || !std::isfinite(glyph.advance)
             || glyph.advance <= 0.0f
             || std::any_of(
-                desc_.glyphs.begin(), desc_.glyphs.begin() + glyphIndex, [&](const auto& previous) {
+                desc_.glyphs.begin(),
+                desc_.glyphs.begin() + glyphIndex,
+                [&](const auto& previous) {
                     return glyph.codepoint == previous.codepoint;
                 }))
             return outcome(*this, "ARP-2D-SPRITE-FONT-GLYPH");
@@ -182,7 +275,7 @@ resource::ResourceLoadResult SpriteFontResource::load(
         if (!sprite.ready())
             return outcome(*this, "ARP-2D-SPRITE-FONT-SPRITE-NOT-READY");
         addDependency({glyph.spriteResourceId, "sprite-font-glyph"});
-        resolved.push_back({glyph.codepoint, sprite, glyph.advance});
+        resolved.push_back({glyph.codepoint, sprite, glyph.advance, glyph.pivotOffset});
     }
 
     resolvedGlyphs_ = std::move(resolved);

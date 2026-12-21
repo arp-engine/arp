@@ -869,7 +869,8 @@ AssetPackageReadPlan InternalAssetPackageReader::planSourceReads(
     const AssetPackageSourceContext& sources,
     const AssetPackageReadBudget& budget,
     core::SharedPtr<const AssetPackageCodecRegistry> codecs,
-    AssetPackageReadPhase phase) const
+    AssetPackageReadPhase phase,
+    NameView requiredClosurePath) const
 {
     AssetPackageReadPlan result;
     if (phase != AssetPackageReadPhase::Complete && phase != AssetPackageReadPhase::Metadata) {
@@ -919,6 +920,10 @@ AssetPackageReadPlan InternalAssetPackageReader::planSourceReads(
         || !parseManifest(text.text, metadata, result.diagnostics, budget.maxResources)) {
         if (!text.success)
             result.diagnostics = std::move(text.diagnostics);
+        return result;
+    }
+    if (!requiredClosurePath.empty() && metadata.closurePath != requiredClosurePath) {
+        result.diagnostics = "PACKAGE-IO-CLOSURE-REQUIRED";
         return result;
     }
     bool missing = false;

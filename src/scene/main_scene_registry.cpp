@@ -13,6 +13,8 @@ bool MainSceneRegistry::contains(const Scene& scene) const noexcept
 
 bool MainSceneRegistry::registerScene(Scene& scene) noexcept
 {
+    if (destroying_)
+        return false;
     if (contains(scene))
         return true;
     if (sceneCount_ >= kMaxScenes)
@@ -27,6 +29,8 @@ bool MainSceneRegistry::registerScene(Scene& scene) noexcept
 
 bool MainSceneRegistry::unregisterScene(Scene& scene) noexcept
 {
+    if (destroying_)
+        return false;
     const auto it = std::find(scenes_, scenes_ + sceneCount_, &scene);
     if (it == scenes_ + sceneCount_)
         return false;
@@ -47,7 +51,7 @@ bool MainSceneRegistry::unregisterScene(Scene& scene) noexcept
 
 bool MainSceneRegistry::request(Scene& scene) noexcept
 {
-    if (!contains(scene))
+    if (destroying_ || !contains(scene))
         return false;
     pending_ = &scene;
     return true;
@@ -55,7 +59,7 @@ bool MainSceneRegistry::request(Scene& scene) noexcept
 
 Scene* MainSceneRegistry::createScene(const arp::core::pmr::String& name)
 {
-    if (!factory_ || !destroyer_)
+    if (destroying_ || !factory_ || !destroyer_)
         return nullptr;
     auto* scene = factory_(name);
     if (scene == nullptr)
@@ -72,15 +76,31 @@ Scene* MainSceneRegistry::createScene(const arp::core::pmr::String& name)
 
 bool MainSceneRegistry::destroyScene(Scene& scene) noexcept
 {
-    if (!contains(scene) || !destroyer_)
+    if (!destroyer_)
         return false;
+    auto* previousActive = active_;
+    auto* previousPending = pending_;
+    const auto previousGeneration = generation_;
     if (!unregisterScene(scene))
         return false;
-    return destroyer_(scene);
+    destroying_ = true;
+    const bool destroyed = destroyer_(scene);
+    destroying_ = false;
+    if (destroyed)
+        return true;
+
+    // A refused release must not cancel a queued switch or promote an idle scene.
+    scenes_[sceneCount_++] = &scene;
+    active_ = previousActive;
+    pending_ = previousPending;
+    generation_ = previousGeneration;
+    return false;
 }
 
 bool MainSceneRegistry::commit() noexcept
 {
+    if (destroying_)
+        return false;
     if (pending_ == nullptr)
         return true;
     if (!contains(*pending_)) {

@@ -1,0 +1,47 @@
+from arp_scene import GameObject, SpriteRendererComponent, Transform, main_scene
+
+class PickupGame(ScriptComponent):
+    sprite_id: string
+    score: int
+    click_x: float
+    target_x: float
+    target_y: float
+
+    def attach_sprite(self, item: GameObject):
+        var sprite: SpriteRendererComponent = item.add_component("SpriteRendererComponent")
+        sprite.set_sprite_resource(self.sprite_id)
+    def on_start(self):
+        var target: GameObject = main_scene.create_object_ref("Pickup")
+        var pose: Transform = target.local_transform
+        pose.set_translation(self.target_x, self.target_y, 0.0)
+        target.set_local_transform(pose)
+        self.attach_sprite(target)
+        var bar: GameObject = main_scene.create_object_ref("Score bar")
+        pose = bar.local_transform
+        pose.set_translation(-2.0, 2.0, 0.0)
+        bar.set_local_transform(pose)
+        self.attach_sprite(bar)
+
+    def on_event(self, name: string, payload: any):
+        if name == "player.click.x":
+            self.click_x = payload as float
+            return
+        if name != "player.click.y" and name != "player.collect":
+            return
+        var target: GameObject = main_scene.find_object_by_name_ref("Pickup")
+        if not target.is_active():
+            return
+        if name == "player.click.y":
+            var dx: float = self.click_x - self.target_x
+            var dy: float = (payload as float) - self.target_y
+            if dx * dx + dy * dy > 0.25:
+                return
+        target.set_active(false)
+        self.score += 1
+        var marker: GameObject = main_scene.create_object_ref("Collected score")
+        var pose: Transform = marker.local_transform
+        pose.set_translation(-1.0, 2.0, 0.0)
+        marker.set_local_transform(pose)
+        self.attach_sprite(marker)
+        if self.score == 1:
+            main_scene.set_object_name("Pickup score 1")

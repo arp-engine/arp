@@ -391,6 +391,12 @@ public:
 
     const ScriptHybridSession* hybrid() const noexcept { return hybrid_.get(); }
 
+    core::SharedPtr<const reflection::InstanceFieldLayout> interpreterFieldLayout(
+        const core::pmr::String& className) const noexcept
+    {
+        return native_ || hybrid_ ? nullptr : program_.fieldLayout(className);
+    }
+
     std::shared_ptr<ModuleExports> exportHybridModule()
     {
         return hybrid_ ? hybrid_->exportModule() : nullptr;
@@ -515,15 +521,33 @@ public:
 
     bool invoke(const Entry& entry, const core::pmr::Vector<Value>& arguments, Value& result)
     {
+        return invokeEntry(entry, arguments, &result);
+    }
+
+    bool invokeProcedure(const Entry& entry, const core::pmr::Vector<Value>& arguments)
+    {
+        return invokeEntry(entry, arguments, nullptr);
+    }
+
+private:
+    bool invokeEntry(const Entry& entry, const core::pmr::Vector<Value>& arguments, Value* output)
+    {
         vm_.setInstructionBudget(budget_.instructionLimit);
         VmError error;
-        if (hybrid_)
-            result = hybrid_->invoke(entry.id, arguments.data(), arguments.size(), &error);
-        else if (native_) {
-            native_->clearTelemetry();
-            result = native_->invoke(entry.id.c_str(), arguments.data(), arguments.size(), &error);
-        } else
-            result = vm_.runFunction(program_.program(), entry.index, arguments, &error);
+        if (!output && !hybrid_ && !native_) {
+            vm_.runProcedure(program_.program(), entry.index, arguments, error);
+        } else {
+            Value ignored = Value::undefined();
+            auto& result = output ? *output : ignored;
+            if (hybrid_)
+                result = hybrid_->invoke(entry.id, arguments.data(), arguments.size(), &error);
+            else if (native_) {
+                native_->clearTelemetry();
+                result =
+                    native_->invoke(entry.id.c_str(), arguments.data(), arguments.size(), &error);
+            } else
+                result = vm_.runFunction(program_.program(), entry.index, arguments, &error);
+        }
         if (error.code != ScriptDiagnosticCode::None) {
             diagnostic_ = entry.id + ": " + error.message + "\n" + error.traceback;
             return false;
@@ -531,7 +555,6 @@ public:
         return true;
     }
 
-private:
     ScriptValueMemoryDescriptorFn descriptor_ = nullptr;
     void* descriptorContext_ = nullptr;
     AotExecutionBudgetV5 budget_;

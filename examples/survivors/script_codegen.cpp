@@ -1,5 +1,7 @@
 #include "codegen_io.h"
-#include "native_plugins.h"
+#include "physics/2d/physics_world_2d.h"
+#include "scene/script_component_module.h"
+#include "scene/script_world_bindings.h"
 #include "script/aot/aot_codegen_v5.h"
 #include "script/plugin/plugin_runtime_scope.h"
 #include "script/runtime/script_session.h"
@@ -69,7 +71,7 @@ public:
         scene::Scene scene;
         scene::MainSceneRegistry scenes;
         script::ScriptPluginRuntimeScope scope;
-        if (!survivors::installNativePlugins(scope, scene, scenes, world))
+        if (!scene::ScriptWorldBindings::install2D(scope, scene, scenes, world))
             return 1;
         auto& modules = scope.modules();
         script::ScriptComponentModule module;

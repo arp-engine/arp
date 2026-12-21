@@ -261,6 +261,12 @@ public:
         const arp::core::pmr::Vector<Value>& args,
         VmError* err = nullptr);
 
+    // Synchronous callbacks whose caller never consumes a return value.
+    void runProcedure(const Program& program,
+        int funcIndex,
+        const core::pmr::Vector<Value>& args,
+        VmError& error);
+
     // Execute a specific function by name.
     Value runFunctionByName(const Program& program,
         core::pmr::String name,
@@ -328,6 +334,11 @@ public:
 
 private:
     bool hybridInterpreterOnly_ = false;
+    Value runEntry(const Program& program,
+        int funcIndex,
+        const core::pmr::Vector<Value>& args,
+        VmError* err,
+        core::CpuMemoryQuotaLease* discardedResult);
     bool validateForExecution(const Program& program, VmError& error) const;
     ValidatedInterpreterProgram validatedProgram_;
     // Core executor: returns one Value. Multiple return values are represented
@@ -498,7 +509,8 @@ private:
         VmError* err,
         bool* produced,
         ExecutionSlot* slotResult,
-        bool provenStaticCall);
+        bool provenStaticCall,
+        core::CpuMemoryQuotaLease* discardedResult = nullptr);
     void runStaticFunctionSlots(const Program& program,
         int funcIndex,
         const ExecutionArgumentsView& args,
@@ -557,6 +569,8 @@ private:
     // Avoids per-call PMR vector allocation.
     arp::core::pmr::Vector<Value> callArgs_ = arp::core::pmr::Vector<Value>(
         arp::core::pmr::Vector<Value>::allocator_type(storage_.resource()));
+    // Entry normalization cannot borrow callArgs_: opcodes may overwrite it during dispatch.
+    core::pmr::Vector<Value> entryArgumentScratch_{storage_.resource()};
 
     // Host registry (optional, set by caller for CallHost support).
     GeneratorExecutionScope generatorExecutionScope_ = nullptr;
@@ -579,11 +593,10 @@ private:
     class ActiveProgramScope final {
     public:
         ActiveProgramScope(Vm& vm, const Program& program)
-            : vm_(vm), previous_(vm.activeProgram_), previousOwner_(vm.activeProgramOwner_),
-              previousRuntime_(vm.activeRuntime_)
+            : vm_(vm), previous_(vm.activeProgram_),
+              previousOwner_(std::move(vm.activeProgramOwner_)), previousRuntime_(vm.activeRuntime_)
         {
             vm_.activeProgram_ = &program;
-            vm_.activeProgramOwner_.reset();
             for (const auto& binding : vm_.programGlobalBindings_)
                 if (binding.program.get() == &program) {
                     vm_.activeProgramOwner_ = binding.program;
@@ -648,8 +661,10 @@ private:
     // changing the quota or its ownership invalidates inheritance.
     class ExecutionQuotaBinding final {
     public:
-        explicit ExecutionQuotaBinding(Vm& vm) noexcept
-            : vm_(vm), previous_(vm.quotaBinding_), scope_(vm.memoryQuota_)
+        explicit ExecutionQuotaBinding(
+            Vm& vm, core::CpuMemoryQuotaLease* discarded = nullptr) noexcept
+            : vm_(vm), previous_(vm.quotaBinding_), scope_(vm.memoryQuota_), discarded_(discarded),
+              entryDepth_(vm.frames_.size() + 1u)
         {
             vm_.quotaBinding_ = this;
         }
@@ -668,6 +683,17 @@ private:
             return scope_.matchesQuota(quota);
         }
 
+        const core::CpuMemoryQuotaScope& scope() const noexcept { return scope_; }
+
+        core::CpuMemoryQuotaLease* discardedResult(const Frame& frame) const noexcept
+        {
+            // Private bytecode calls may inherit our quota, never the
+            // outer caller's decision to ignore a return.
+            return discarded_ && vm_.frames_.size() == entryDepth_ && vm_.frames_.back() == &frame
+                ? discarded_
+                : nullptr;
+        }
+
         const IntegerValueCacheBorrow& integerCache() noexcept
         {
             // Bind at the first actual cached-integer ABI edge, after ordinary
@@ -681,6 +707,8 @@ private:
         Vm& vm_;
         ExecutionQuotaBinding* previous_;
         core::CpuMemoryQuotaScope scope_;
+        core::CpuMemoryQuotaLease* discarded_;
+        std::size_t entryDepth_;
         IntegerValueCacheBorrow integerCache_;
     };
 

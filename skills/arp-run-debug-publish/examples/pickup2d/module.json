@@ -1,0 +1,17 @@
+{
+  "id": "pickup",
+  "resourceId": "2a34f226-8b0b-41da-bb57-812b3cda2163",
+  "schemaVersion": 1,
+  "source": "pickup.arp",
+  "maxSourceBytes": 65536,
+  "maxInstances": 8,
+  "execution": {
+    "instructionLimit": 100000,
+    "recursionLimit": 8,
+    "maxFrameValues": 1024,
+    "maxContainerValues": 4096,
+    "maxCallArguments": 128,
+    "maxContinuationFrames": 128,
+    "maxMemoryBytes": 1048576
+  }
+}

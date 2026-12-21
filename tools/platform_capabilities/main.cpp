@@ -1,7 +1,11 @@
 #include <iostream>
 
-int main()
+int main(int argc, char**)
 {
+    if (argc != 1) {
+        std::cerr << "Usage: arp_platform_capabilities\n";
+        return 2;
+    }
     std::cout << "Platform Capability Report\n";
     std::cout << "Windows: Vulkan desktop validation target\n";
     std::cout << "Android: Vulkan mobile production target\n";

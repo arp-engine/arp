@@ -1,0 +1,17 @@
+type: arp.tile-map
+contractVersion: 1
+resourceId: 30000000-0000-4000-8000-000000003001
+tileSetId: 30000000-0000-4000-8000-000000003000
+originX: 0.0
+originY: 0.0
+chunkTiles: 4
+chunks:
+  - x: 0
+    y: 0
+    layers:
+      - name: floor
+        sortingLayer: 0
+        sortingOrder: 0
+        cells:
+          - {x: 0, y: 0, tileId: 1, quarterTurns: 0, flipX: false, flipY: false}
+          - {x: 1, y: 0, tileId: 2, quarterTurns: 0, flipX: false, flipY: false}

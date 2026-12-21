@@ -118,6 +118,27 @@ void testScriptConstructionStorage()
 
 void testOwnedNativeClassArgument()
 {
+    const auto source = makeInt(23);
+    auto argument = source;
+    require(
+        !ScriptSemanticRuntime::normalizeArgumentInPlace(argument, RuntimeType::Int64, false, {})
+            && argument.is<std::int64_t>() && *argument.ptr<std::int64_t>() == 23
+            && source.is<int>() && *source.ptr<int>() == 23,
+        "normalizing a snapshot widens the destination only");
+    require(
+        !ScriptSemanticRuntime::normalizeArgumentInPlace(argument, RuntimeType::Float, false, {})
+            && argument.is<double>() && *argument.ptr<double>() == 23.0,
+        "a widened integer can be passed to a floating parameter");
+    const auto identity = argument.storageIdentity();
+    const auto refused =
+        ScriptSemanticRuntime::normalizeArgumentInPlace(argument, RuntimeType::Bool, true, {});
+    require(refused && refused->code == ScriptDiagnosticCode::TypeMismatch
+            && refused->message == "argument does not match the function parameter type"
+            && argument.storageIdentity() == identity
+            && !ScriptSemanticRuntime::normalizeArgumentInPlace(
+                argument, RuntimeType::Float, false, {})
+            && argument.storageIdentity() == identity,
+        "rejection and exact acceptance preserve the snapshot carrier");
     Value value{NativeArgumentValue{}};
     const auto name = value.class_()->name();
     require(!value.is_object(), "native value is not a script instance carrier");
@@ -149,11 +170,27 @@ void testOwnedNativeClassArgument()
         !ScriptSemanticRuntime::normalizeArgument(reference, RuntimeType::Class, false, name).ok(),
         "invalidated native reference remains rejected");
     auto instance = ScriptSemanticRuntime::makeScriptInstance("NormalizedScriptInstance", {});
-    require(instance.ok()
-            && ScriptSemanticRuntime::normalizeArgument(
-                instance.value, RuntimeType::Class, false, "NormalizedScriptInstance")
-                .ok(),
-        "ordinary script instance normalization is unchanged");
+    const auto named = ScriptSemanticRuntime::normalizeArgument(
+        instance.value, RuntimeType::Class, false, "NormalizedScriptInstance");
+    const auto unnamed =
+        ScriptSemanticRuntime::normalizeArgument(instance.value, RuntimeType::Class, false, {});
+    require(instance.ok() && named.ok() && unnamed.ok()
+            && named.value.storageIdentity() == instance.value.storageIdentity()
+            && unnamed.value.storageIdentity() == instance.value.storageIdentity(),
+        "script arguments retain their exact receiver with or without a class name");
+    const auto mismatch = ScriptSemanticRuntime::normalizeArgument(
+        instance.value, RuntimeType::Class, true, "DifferentScriptInstance");
+    require(mismatch.diagnostic.code == ScriptDiagnosticCode::TypeMismatch,
+        "nullable class parameters still reject a different script class");
+    for (const auto& nil : {makeNil(), Value{nullptr}}) {
+        auto accepted = ScriptSemanticRuntime::normalizeArgument(
+            nil, RuntimeType::Class, true, "NormalizedScriptInstance");
+        require(accepted.ok() && accepted.value.storageIdentity() == nil.storageIdentity()
+                && ScriptSemanticRuntime::normalizeArgument(nil, RuntimeType::Any, false, {}).ok()
+                && !ScriptSemanticRuntime::normalizeArgument(nil, RuntimeType::Class, false, {})
+                    .ok(),
+            "nil retains its carrier for nullable and any parameters only");
+    }
 }
 
 void testComparisonContract()
@@ -176,6 +213,36 @@ void testComparisonContract()
         SemanticCompareOperation::Greater, makeInt64(5), makeInt64(0));
     require(integerGreater.ok() && tryGetBool(integerGreater.value, value) && value,
         "int64 ordering compares scalar payloads");
+    // Reflected IDs arrive as separate uint64 payloads, including above INT64_MAX.
+    const auto high = std::uint64_t{1} << 63;
+    const auto compareId = [&](SemanticCompareOperation op, std::uint64_t a, std::uint64_t b) {
+        const auto comparison = ScriptSemanticRuntime::compare(op, Value{a}, Value{b});
+        bool actual = false;
+        require(
+            comparison.ok() && tryGetBool(comparison.value, actual), "uint64 comparison failed");
+        return actual;
+    };
+    require(compareId(SemanticCompareOperation::Equal, 2, 2)
+            && !compareId(SemanticCompareOperation::NotEqual, high, high)
+            && compareId(SemanticCompareOperation::NotEqual, high, high + 1)
+            && !compareId(SemanticCompareOperation::Equal, 1, high + 1),
+        "reflected uint64 identity must compare all bits by value");
+    const arp::reflection::function getter([&high]() -> const std::uint64_t& {
+        return high;
+    });
+    const auto field = getter.call();
+    const auto sameId =
+        ScriptSemanticRuntime::compare(SemanticCompareOperation::Equal, field, Value{high});
+    const auto nextId =
+        ScriptSemanticRuntime::compare(SemanticCompareOperation::Greater, Value{high + 1}, field);
+    require(sameId.ok() && tryGetBool(sameId.value, value) && value && nextId.ok()
+            && tryGetBool(nextId.value, value) && value,
+        "reflected uint64 field getter and method result must compare by value");
+    require(compareId(SemanticCompareOperation::Less, high, high + 1)
+            && compareId(SemanticCompareOperation::LessEqual, high, high)
+            && compareId(SemanticCompareOperation::Greater, high, high - 1)
+            && !compareId(SemanticCompareOperation::GreaterEqual, 0, high),
+        "reflected uint64 ordering must preserve unsigned precision");
     auto floatingLess = ScriptSemanticRuntime::compare(
         SemanticCompareOperation::Less, makeFloat(0.25), makeFloat(0.5));
     require(floatingLess.ok() && tryGetBool(floatingLess.value, value) && value,

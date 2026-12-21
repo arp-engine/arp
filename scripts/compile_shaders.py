@@ -3362,6 +3362,8 @@ SHADER_SOURCES = [
     ("JimaoSky", "jimao_sky", "examples/jimao_sky.slang", ["vertexMain", "fragmentMain"]),
     ("BasicDepthReceiver", "basic_depth_receiver", "basic/depth_receiver.slang", ["vertexMain", "fragmentMain"]),
     ("BasicForward", "basic_forward", "basic/forward.slang", ["vertexMain", "fragmentMain"]),
+    ("BasicShadowDepth", "basic_shadow_depth", "basic/shadow_depth.slang", ["vertexMain", "fragmentMain"]),
+    ("BasicShadowLit", "basic_shadow_lit", "basic/shadow_lit.slang", ["vertexMain", "fragmentMain"]),
     ("GuiBitmap", "gui_bitmap", "gui/bitmap.slang", ["vertexMain", "fragmentMain"]),
     ("GuiUnified", "gui_unified", "gui/unified.slang", ["vertexMain", "fragmentMain"]),
     ("Scene2DSprites", "scene_2d_sprites", "2d/sprites.slang", ["vertexMain", "fragmentMain"]),
@@ -3543,6 +3545,8 @@ WGSL_PUSH_CONSTANT_SHADERS = {
     "queen_portable",
     "basic_depth_receiver",
     "basic_forward",
+    "basic_shadow_depth",
+    "basic_shadow_lit",
     "gui_bitmap",
     "webgl1_graphics",
     "scene_2d_sprites",
@@ -3600,6 +3604,8 @@ WGSL_VERTEX_LOCATION_SHADERS = {
     "queen_portable_sky",
     "basic_depth_receiver",
     "basic_forward",
+    "basic_shadow_depth",
+    "basic_shadow_lit",
     "gui_bitmap",
     "scene_2d_sprites",
     "scene_2d_vertices",
@@ -3762,6 +3768,8 @@ def main():
     parser.add_argument("--bindless-entry", action="append", help="Entry to compile (repeatable)")
     parser.add_argument("--bindless-mode", choices=["Native", "Emulated"])
     parser.add_argument("--module", help="Select one authoritative shader manifest prefix")
+    parser.add_argument("--project-source", help="Standalone project Slang module, with explicit entry profile")
+    parser.add_argument("--project-profile", choices=["graphics", "compute"])
     parser.add_argument("--graphics-module", action="store_true", help="Publish original combined GraphicsShaderModuleArtifact/1 and sealed selected entries")
     parser.add_argument("--preserve-implicit-sampling", action="store_true",
                         help="Preserve real textureSample derivatives in an explicit ordinary publication; native validation must reject non-uniform use")
@@ -3814,6 +3822,19 @@ def main():
          ["noopIndexMain", "noopInstanceMain"] if args.fixture == "ordinary_indirect_noop" else
          ["computeMain"] if args.fixture in ("compute_dispatch_grid_probe", "gpu_visibility_layout", "conformance_storage_fill", "runtime_length_structured", "runtime_length_rwstructured", "runtime_length_byteaddress", "runtime_length_rwbyteaddress", "descriptor_compute", "descriptor_depth_compute", "descriptor_state_slots", "buffer_layout_probe", "buffer_matrix_probe", "ordinary_indirect_producer", "original_general_shader_resources", "original_general_readonly_shader_resources", "ddgi_atlas_fill", "ddgi_atlas_consumer", "ddgi_uniform_consumer", "ddgi_shared_input_consumer", "ddgi_bvh_input_consumer", "ddgi_bvh_trace_consumer")
          else ["vertexMain", "fragmentMain"])]
+    if args.project_source or args.project_profile:
+        if not (args.project_source and args.project_profile) or any((
+                args.module, args.fixture, args.single_entry, args.graphics_module, args.bindless_variant)):
+            parser.error("SHADER-PROJECT-OPTIONS")
+        source = os.path.abspath(args.project_source)
+        prefix, extension = os.path.splitext(os.path.basename(source))
+        if extension != ".slang" or not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", prefix) or not os.path.isfile(source):
+            parser.error("SHADER-PROJECT-SOURCE")
+        entries = ["vertexMain", "fragmentMain"] if args.project_profile == "graphics" else ["computeMain"]
+        declared = [item for item in SHADER_SOURCES if item[1] == prefix]
+        if declared and (len(declared) != 1 or declared[0][3] != entries):
+            parser.error("SHADER-PROJECT-ENTRY-CONTRACT")
+        shader_sources = [(declared[0][0] if declared else prefix, prefix, source, entries)]
     if args.module:
         if args.fixture:
             parser.error("--module and --fixture are mutually exclusive")

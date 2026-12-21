@@ -1,0 +1,5 @@
+{
+  "initial": {"has_key": false, "stage": 0, "coins": 10},
+  "expectArrival": {"has_key": true, "stage": 1, "coins": 15},
+  "expectFinish": {"has_key": false, "stage": 2, "coins": 15}
+}

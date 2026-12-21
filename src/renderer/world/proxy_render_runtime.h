@@ -127,7 +127,7 @@ public:
             }
         } release{*this};
 
-        if (!validateState(state, validation))
+        if (state.objects.size() > desc_.maxObjects)
             return false;
         if (!std::isfinite(state.stamp.simulationTime)
             || state.stamp.simulationTime < simulationSeconds_ || scene_.revision() == UINT64_MAX)
@@ -154,7 +154,7 @@ public:
                 }
             }
         }
-        scratch_ = slots_;
+        stagedInterpolations_ = 0;
         batch_.upserts.clear();
         batch_.removals.clear();
         batch_.revision = scene_.revision() + 1;
@@ -162,15 +162,19 @@ public:
         std::fill(present_.begin(), present_.end(), false);
         for (const auto& object : state.objects) {
             const auto id = object.id;
+            if (!validPresentation(object) || present_[id.slot])
+                return false;
             const auto& life = stagedLifecycle_[id.slot];
             if (!life.active || life.generation != id.generation)
                 return false;
+            const auto& previous = slots_[id.slot];
             auto& slot = scratch_[id.slot];
-            const bool replaced = !slot.active || slot.presentation != id;
+            const bool replaced = !previous.active || previous.presentation != id;
+            slot.render = previous.render;
             if (replaced) {
                 if (slot.render.generation == UINT32_MAX)
                     return false;
-                if (slot.active)
+                if (previous.active)
                     batch_.removals.push_back(slot.render);
                 slot.render = {id.slot, slot.render.generation + 1};
             }
@@ -178,33 +182,48 @@ public:
             slot.presentation = id;
             auto properties = object.properties;
             properties.id = slot.render;
-            const auto previous = slot.target;
-            slot.start = translation(previous.worldTransform);
+            slot.start = translation(previous.target.worldTransform);
             slot.duration = state.stamp.simulationTime - simulationSeconds_;
             slot.elapsed = 0;
             slot.interpolating = !replaced && object.positionMode == RenderPositionMode::Interpolate
-                && slot.positionMode == RenderPositionMode::Interpolate
-                && slot.motionEpoch == object.motionEpoch && slot.duration > 0
+                && previous.positionMode == RenderPositionMode::Interpolate
+                && previous.motionEpoch == object.motionEpoch && slot.duration > 0
                 && !samePosition(slot.start, translation(properties.worldTransform));
             slot.target = properties;
             slot.positionMode = object.positionMode;
             slot.motionEpoch = object.motionEpoch;
-            if (slot.interpolating)
+            if (slot.interpolating) {
+                // Scene preparation validates the environment and the actual
+                // batch. Only interpolation replaces the original endpoint.
+                if (scene_.validateProxy({properties, object.payload}, validation)
+                    != renderer::RenderSceneStatus::Success)
+                    return false;
+                ++stagedInterpolations_;
                 properties = sample(slot, 0);
+            }
             batch_.upserts.push_back({properties, object.payload});
             present_[id.slot] = true;
         }
         for (std::size_t i = 0; i < slots_.size(); ++i) {
             if (stagedLifecycle_[i].active != bool(present_[i]))
                 return false;
-            if (!present_[i] && slots_[i].active) {
-                batch_.removals.push_back(slots_[i].render);
+            if (!present_[i]) {
+                if (slots_[i].active)
+                    batch_.removals.push_back(slots_[i].render);
+                // Inactive slots retain only the committed render generation.
+                scratch_[i].render = slots_[i].render;
                 scratch_[i].active = false;
             }
         }
-        lastSceneStatus_ = scene_.prepare(batch_, validation);
-        if (lastSceneStatus_ != renderer::RenderSceneStatus::Success)
+        const auto status = scene_.prepare(batch_, validation);
+        if (status != renderer::RenderSceneStatus::Success) {
+            // Invalid input previously failed before scene preparation. Keep
+            // the previous status unless the sampled scene itself failed.
+            if (validateState(state, validation))
+                lastSceneStatus_ = status;
             return false;
+        }
+        lastSceneStatus_ = status;
         for (const auto& batch : events)
             stagedInbox_.insert(stagedInbox_.end(), batch.records.begin(), batch.records.end());
         preparedSimulationSeconds_ = state.stamp.simulationTime;
@@ -232,6 +251,7 @@ public:
         // point. Reserved value copies and swaps cannot allocate or fail.
         inbox_.insert(inbox_.end(), stagedInbox_.begin(), stagedInbox_.end());
         slots_.swap(scratch_);
+        interpolations_ = stagedInterpolations_;
         lifecycle_.swap(stagedLifecycle_);
         simulationSeconds_ = preparedSimulationSeconds_;
         lastSceneStatus_ = renderer::RenderSceneStatus::Success;
@@ -293,6 +313,14 @@ public:
             lastSceneStatus_ = renderer::RenderSceneStatus::CapacityExceeded;
             return false;
         }
+        preparedDisplayDelta_ = delta;
+        preparedDisplayRevision_ = scene_.revision();
+        // Clock-only commits must not swap in a discarded scratch candidate.
+        if (overrides.empty() && (!interpolations_ || delta == 0)) {
+            displayPrepared_ = true;
+            cleanup.keep = true;
+            return true;
+        }
         std::fill(present_.begin(), present_.end(), false);
         std::size_t changeIndex = 0;
         for (const auto& change : overrides) {
@@ -307,6 +335,7 @@ public:
             overrideIndices_[change.id.slot] = changeIndex++;
         }
         scratch_ = slots_;
+        stagedInterpolations_ = interpolations_;
         batch_.upserts.clear();
         batch_.removals.clear();
         batch_.environment.reset();
@@ -333,8 +362,10 @@ public:
                 if (change.payload)
                     next.payload = *change.payload;
             }
-            if (slot.elapsed >= slot.duration)
+            if (slot.interpolating && slot.elapsed >= slot.duration) {
                 slot.interpolating = false;
+                --stagedInterpolations_;
+            }
         }
         if (!batch_.upserts.empty()) {
             if (scene_.revision() == UINT64_MAX) {
@@ -346,8 +377,6 @@ public:
             if (lastSceneStatus_ != renderer::RenderSceneStatus::Success)
                 return false;
         }
-        preparedDisplayDelta_ = delta;
-        preparedDisplayRevision_ = scene_.revision();
         displayPrepared_ = true;
         cleanup.keep = true;
         return true;
@@ -358,11 +387,14 @@ public:
         requireOwner();
         if (!displayPrepared_ || scene_.revision() != preparedDisplayRevision_)
             return false;
-        if (!batch_.upserts.empty() && !scene_.commitPrepared()) {
-            lastSceneStatus_ = renderer::RenderSceneStatus::InvalidResource;
-            return false;
+        if (!batch_.upserts.empty()) {
+            if (!scene_.commitPrepared()) {
+                lastSceneStatus_ = renderer::RenderSceneStatus::InvalidResource;
+                return false;
+            }
+            slots_.swap(scratch_);
+            interpolations_ = stagedInterpolations_;
         }
-        slots_.swap(scratch_);
         displaySeconds_ += preparedDisplayDelta_;
         ++displayFrames_;
         discardPrepared();
@@ -446,16 +478,21 @@ public:
     std::uint64_t displayFrames() const { return displayFrames_; }
 
 private:
-    bool validObject(
-        const RenderProxyState& object, renderer::RenderResourceValidation validation) const
+    bool validPresentation(const RenderProxyState& object) const
     {
         if (!object.id.valid() || object.id.slot >= desc_.maxObjects || object.properties.id.valid()
             || (object.positionMode != RenderPositionMode::Snap
                 && object.positionMode != RenderPositionMode::Interpolate))
             return false;
         const auto& matrix = object.properties.worldTransform.m;
-        if (object.positionMode == RenderPositionMode::Interpolate
-            && (matrix[12] != 0 || matrix[13] != 0 || matrix[14] != 0 || matrix[15] != 1))
+        return object.positionMode != RenderPositionMode::Interpolate
+            || (matrix[12] == 0 && matrix[13] == 0 && matrix[14] == 0 && matrix[15] == 1);
+    }
+
+    bool validObject(
+        const RenderProxyState& object, renderer::RenderResourceValidation validation) const
+    {
+        if (!validPresentation(object))
             return false;
         auto properties = object.properties;
         properties.id = {object.id.slot, 1};
@@ -541,6 +578,7 @@ private:
     double displaySeconds_ = 0, simulationSeconds_ = 0;
     std::uint64_t displayFrames_ = 0;
     bool prepared_ = false, displayPrepared_ = false;
+    std::size_t interpolations_ = 0, stagedInterpolations_ = 0;
     double preparedDisplayDelta_ = 0;
     std::uint64_t preparedDisplayRevision_ = 0;
     double preparedSimulationSeconds_ = 0;

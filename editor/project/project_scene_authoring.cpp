@@ -13,6 +13,8 @@
 #include "scene/scene_asset_package.h"
 #include "scene/scene_component_persistence.h"
 
+#include <chrono>
+
 #if !defined(__EMSCRIPTEN__)
 #include "tools/io/native_tool_outputs.h"
 #endif
@@ -140,32 +142,19 @@ bool ProjectSceneAuthoring::exportSnapshot(const Snapshot& value,
     diagnostic = "ARP-DIRECTORY-EXCLUSIVE-PUBLISH-UNSUPPORTED";
     return false;
 #else
-    auto payload = Y::Node::mapping();
-    payload["type"] = "arp.scene-package";
-    payload["contractVersion"] = 1;
-    payload["documentPath"] = "scene.yaml";
-    payload["maxDocumentBytes"] = static_cast<std::int64_t>(maxSceneBytes);
-    payload["maxObjects"] = maxObjects;
-    resource::ResourceEnvelopeBuildDesc desc;
-    desc.resourceId = value.resourceId;
-    desc.resourceType = "SceneAssetResource";
-    desc.status = "Contract Complete";
-    const auto envelope = resource::buildResourceEnvelopeFromYaml(desc, Y::serialize(payload));
-    if (!envelope.success) {
-        diagnostic = envelope.diagnostics;
+    resource::InternalAssetPackageEntry entry;
+    if (!scene::buildSceneAssetPackageEntry(value.resourceId,
+            value.document,
+            factory,
+            maxSceneBytes,
+            maxObjects,
+            entry,
+            diagnostic))
         return false;
-    }
     resource::InternalAssetPackageDesc package;
     package.name = "EditorScene/1";
     package.status = "Contract Complete";
     package.closurePath = "closure.yaml";
-    resource::InternalAssetPackageEntry entry;
-    entry.resourceId = value.resourceId;
-    entry.resourceType = desc.resourceType;
-    entry.status = desc.status;
-    entry.contentHash = envelope.contentHash;
-    entry.envelopeYaml = envelope.envelopeYaml;
-    entry.envelopePath = "resources/scene.arpres.yaml";
     package.entries.push_back(std::move(entry));
     const auto codecs =
         packageCodecs(core::makeShared<scene::SceneComponentFactory>(factory), diagnostic);
@@ -220,7 +209,7 @@ bool ProjectSceneAuthoring::exportSnapshot(const Snapshot& value,
         diagnostic = saved.diagnosticId ? saved.diagnosticId : "EDITOR-SCENE-EXPORT-SAVE";
         return false;
     }
-    const bool published = staging.publish();
+    const bool published = staging.publish(std::chrono::milliseconds(500));
     diagnostic = staging.diagnostic();
     return published;
 #endif

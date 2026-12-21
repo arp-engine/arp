@@ -263,19 +263,33 @@ core::pmr::Map<core::pmr::String, object> class_info::get_all_properties() const
     return fields;
 }
 
+float* class_info::directFloatMember(const object& receiver, NameView name) const noexcept
+{
+    if (!getitem_.is_undefined())
+        return nullptr;
+    const auto found = dict_.find(name);
+    if (found == dict_.end())
+        return nullptr;
+    const auto& carrier = found->second.cast<const detail::ObjectRef<variant>&>();
+    const auto* prop = carrier->exactPayloadPointer<property>();
+    return prop && prop->floatAddress_ && prop->floatMember_
+        ? prop->floatAddress_(receiver, prop->floatMember_.get())
+        : nullptr;
+}
+
 object class_info::get_attr(const object& inst, NameView name) const
 {
-    object attr = object::undefined();
-    if (getitem_.is_function()) {
-        attr = getitem_.cast<function&>().call(inst, detail::makeString(name));
-    }
-    if (attr.is_undefined()) {
-        attr = get_field(name);
-    }
-    if (attr.is_property()) {
-        return attr.cast<property&>().get_value(inst);
-    }
+    auto attr = [&]() {
+        if (!getitem_.is_undefined() && getitem_.is_function()) {
+            auto value = getitem_.cast<function&>().call(inst, detail::makeString(name));
+            if (!value.is_undefined())
+                return value;
+        }
+        return get_field(name);
+    }();
     if (!attr.is_undefined()) {
+        if (attr.is_property())
+            return attr.cast<property&>().get_value(inst);
         return attr;
     }
     if (inst.is_object() && !inst.is_native_reference()) {

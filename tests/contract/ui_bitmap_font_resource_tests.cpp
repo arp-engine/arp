@@ -1,3 +1,4 @@
+#include "2d/sprite_text_layout.h"
 #include "core/encoding/yaml_contract.h"
 #include "core/io/file_io.h"
 #include "ui/ui_bitmap_font_resource.h"
@@ -85,6 +86,33 @@ int main()
             .success);
     const auto font = manager.find<ui::UiBitmapFontResource>(fontId);
     assert(font.ready() && font.get()->glyph(65));
+    constexpr auto spriteId = "00000000-0000-4000-8000-000000000008";
+    constexpr auto textId = "00000000-0000-4000-8000-000000000009";
+    assert(manager.load<scene2d::SpriteResource>({}, spriteId, atlasId, "glyph_65").success);
+    const auto sprite = manager.find<scene2d::SpriteResource>(spriteId);
+    scene2d::SpriteFontResourceDesc desc;
+    desc.maxTextBytes = 8;
+    assert(!font.get()->appendSpriteGlyph(66, sprite, desc) && desc.glyphs.empty());
+    assert(font.get()->appendSpriteGlyph(65, sprite, desc));
+    assert(desc.glyphs[0].advance == .75f && desc.glyphs[0].pivotOffset.y == -1);
+    // A synthetic second mapping tests UTF-8 decoding independently of rasterization.
+    desc.glyphs.push_back({0x5206, spriteId, 1, {.25f, -.5f}});
+    assert(manager.load<scene2d::SpriteFontResource>({}, textId, std::move(desc)).success);
+    const auto mapped = manager.find<scene2d::SpriteFontResource>(textId);
+    assert(mapped.ready());
+    scene2d::SpriteTextLayout layout(4);
+    const auto& glyphs = mapped.get()->resolvedGlyphs();
+    assert(layout.prepare("A\xe5\x88\x86", glyphs));
+    assert(layout.glyphCount() == 2 && layout.width() == 1.75f);
+    core::pmr::Vector<scene2d::SpriteDrawItem> items;
+    std::uint64_t id = 1;
+    assert(layout.append(items, 2, {5, 6}, 2, {}, 1, id));
+    assert(items[0].world.translation.y == 4 && items[1].world.translation.x == 7
+        && items[1].world.translation.y == 5);
+    assert(!layout.prepare("AA\xe5\x88\x86", glyphs));
+    assert(!layout.prepare("\xe5\x88", glyphs));
+    assert(!layout.prepare("B", glyphs));
+    assert(!layout.prepare("A\xcc\x81", glyphs));
     const auto before = core::defaultCpuAllocator().stats().allocationCount;
     for (unsigned i = 0; i < 100; ++i)
         assert(font.get()->glyph(65));

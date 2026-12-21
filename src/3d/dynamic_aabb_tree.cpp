@@ -20,14 +20,15 @@ bool equal(const Aabb& a, const Aabb& b)
         && a.max.y == b.max.y && a.max.z == b.max.z;
 }
 
-void validate(const Aabb& b)
+} // namespace
+
+void DynamicAabbTree::validateBounds(const Aabb& b)
 {
     if (!std::isfinite(b.min.x) || !std::isfinite(b.min.y) || !std::isfinite(b.min.z)
         || !std::isfinite(b.max.x) || !std::isfinite(b.max.y) || !std::isfinite(b.max.z)
         || b.min.x > b.max.x || b.min.y > b.max.y || b.min.z > b.max.z)
         throw core::DiagnosticError("SCENE3D-SPATIAL-BOUNDS-INVALID");
 }
-} // namespace
 
 void DynamicAabbTree::reserve(std::size_t leaves)
 {
@@ -59,7 +60,7 @@ void DynamicAabbTree::release(std::uint32_t node)
 
 std::uint32_t DynamicAabbTree::insert(const BvhLeaf& leaf)
 {
-    validate(leaf.bounds);
+    validateBounds(leaf.bounds);
     const auto proxy = allocate();
     nodes_[proxy].leaf = leaf;
     insertLeaf(proxy);
@@ -78,7 +79,7 @@ void DynamicAabbTree::remove(std::uint32_t proxy)
 
 bool DynamicAabbTree::update(std::uint32_t proxy, const Aabb& bounds)
 {
-    validate(bounds);
+    validateBounds(bounds);
     if (proxy >= nodes_.size() || nodes_[proxy].height != 0)
         throw core::DiagnosticError("SCENE3D-SPATIAL-PROXY-INVALID");
     if (equal(nodes_[proxy].leaf.bounds, bounds))

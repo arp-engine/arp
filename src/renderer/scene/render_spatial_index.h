@@ -37,7 +37,12 @@ public:
         if (!id.valid() || id.slot >= entries_.size() || entries_[id.slot].active)
             throw core::DiagnosticError("RENDER-SPATIAL-IDENTITY");
         auto& entry = entries_[id.slot];
-        entry = {id, bounds, tree_.insert({bounds, id.slot, 0}), true, true, outsideView};
+        auto proxy = scene3d::DynamicAabbTree::invalid;
+        if (treeActive_)
+            proxy = tree_.insert({bounds, id.slot, 0});
+        else
+            scene3d::DynamicAabbTree::validateBounds(bounds);
+        entry = {id, bounds, proxy, true, true, outsideView};
         ++telemetry_.objects;
         dirty_ = true;
     }
@@ -45,7 +50,9 @@ public:
     void update(RenderObjectId id, const scene3d::Aabb& bounds)
     {
         auto& entry = require(id);
-        if (tree_.update(entry.proxy, bounds))
+        if (!treeActive_)
+            scene3d::DynamicAabbTree::validateBounds(bounds);
+        else if (tree_.update(entry.proxy, bounds))
             ++telemetry_.dynamicUpdates;
         entry.bounds = bounds;
         dirty_ = true;
@@ -54,7 +61,8 @@ public:
     void erase(RenderObjectId id)
     {
         auto& entry = require(id);
-        tree_.remove(entry.proxy);
+        if (treeActive_)
+            tree_.remove(entry.proxy);
         entry.active = false;
         --telemetry_.objects;
         dirty_ = true;
@@ -78,6 +86,15 @@ public:
                 entry.visible = !matrix;
         telemetry_.visible = telemetry_.nodeTests = telemetry_.candidateLeaves = 0;
         if (clip) {
+            // Unculled views only need the identity and bounds registry. Build
+            // from current generations on the first clipped view, then refit
+            // incrementally even when alternating between view types.
+            if (!treeActive_) {
+                for (auto& entry : entries_)
+                    if (entry.active)
+                        entry.proxy = tree_.insert({entry.bounds, entry.id.slot, 0});
+                treeActive_ = true;
+            }
             Query query(*clip, telemetry_);
             Sink sink(entries_);
             tree_.query(query, sink);
@@ -155,6 +172,7 @@ private:
 
     core::storage::Vector<Entry> entries_;
     scene3d::DynamicAabbTree tree_;
+    bool treeActive_ = false;
     RenderSpatialTelemetry telemetry_;
     std::optional<std::array<float, 16>> lastMatrix_;
     bool dirty_ = true;

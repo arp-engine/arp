@@ -337,6 +337,10 @@ bool MiniaudioBackend::start() noexcept
     if (ma_device_init(nullptr, &config, &state_->device) != MA_SUCCESS)
         return false;
     state_->initialized = true;
+    if (state_->device.pContext->backend == ma_backend_null) {
+        stop();
+        return false;
+    }
     if (ma_device_start(&state_->device) != MA_SUCCESS) {
         stop();
         return false;

@@ -264,6 +264,9 @@ public:
 
     const void* identity() const noexcept { return control_; }
 
+    // Logical charge for the control allocation, excluding out-of-line payloads.
+    static constexpr std::size_t controlBytes() noexcept { return sizeof(Control); }
+
     // A momentary observation, never an exclusive payload-write permission.
     bool unique() const noexcept
     {

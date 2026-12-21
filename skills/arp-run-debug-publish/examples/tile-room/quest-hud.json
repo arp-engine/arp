@@ -1,0 +1,5 @@
+[
+  {"field": "coins", "label": "COINS", "max": 99},
+  {"field": "has_key", "label": "KEY"},
+  {"field": "stage", "label": "STAGE", "max": 9}
+]

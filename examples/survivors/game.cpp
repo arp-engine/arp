@@ -1,10 +1,17 @@
 #include "game.h"
 
+#include "2d/scene_component_persistence.h"
 #include "2d/script_value_memory.h"
-#include "native_plugins.h"
+#include "scene/scene_component_persistence.h"
+#include "scene/script_world_bindings.h"
 #include "script/runtime/script_value_yaml.h"
 
+#include <algorithm>
 #include <cfloat>
+#include <cstdio>
+#if defined(_WIN32)
+#include <windows.h>
+#endif
 extern "C" int arp_register_survivors_v5(arp::script::AotRegistrationHostV5*);
 
 namespace arp::survivors {
@@ -15,7 +22,8 @@ GameRun::GameRun(resource::ResourceManager& resources,
     Rules& rules,
     const GameConfig& config,
     std::uint64_t seed,
-    audio::AudioSystem* audio)
+    audio::AudioSystem* audio,
+    const scene::SceneAssetResource* authoredScene)
     : world_(core::makeShared<physics2d::PhysicsWorld2D>(config.physics)),
       tiles_(resources,
           content.map,
@@ -23,10 +31,10 @@ GameRun::GameRun(resource::ResourceManager& resources,
           {config.maxResidentChunks, config.maxTileCells, 1000000}),
       random_(seed), factory_(core::makeShared<scene::SceneComponentFactory>()),
       extractor_(resources, config.maxDrawItems), objectBudget_(config.maxSceneObjects),
-      componentBudget_(config.maxSceneComponents), drawBudget_(config.maxDrawItems),
+      componentBudget_(config.maxSceneComponents), physicsEvents_(config.physics.maxEvents),
       scene_(core::makeUnique<scene::Scene>())
 {
-    physicsEvents_.reserve(std::size_t(config.physics.maxEvents) * 2);
+    stepBindings_.reserve(objectBudget_);
     if (!world_->valid()) {
         diagnostic_ = world_->diagnostic();
         return;
@@ -41,7 +49,17 @@ GameRun::GameRun(resource::ResourceManager& resources,
     scene_->setComponentFactory([factory = factory_](auto&, const auto& name) {
         return factory->create(name);
     });
-    if (!installNativePlugins(scope_, *scene_, scenes_, *world_)) {
+    if (authoredScene) {
+        if (!scene::registerScenePersistence(*factory_)
+            || !scene2d::registerScene2DPersistence(*factory_, resources, world_)) {
+            diagnostic_ = "ARP-SURVIVORS-SCENE-PERSISTENCE";
+            return;
+        }
+        if (!authoredScene->restoreRuntimeRoot(*scene_, resources, *factory_, diagnostic_))
+            return;
+        std::printf("authoredSceneObjects: %zu\n", scene_->objects().size());
+    }
+    if (!scene::ScriptWorldBindings::install2D(scope_, *scene_, scenes_, *world_)) {
         diagnostic_ = "ARP-SURVIVORS-PLUGIN-INSTALL";
         return;
     }
@@ -181,10 +199,146 @@ bool GameRun::refresh()
     return true;
 }
 
-bool GameRun::update(const RunInput& in, double real, bool autoPlay)
+namespace {
+// Sample the calling thread, not process time or elapsed time. A missing
+// boundary invalidates the whole phase rather than biasing its average.
+std::optional<std::uint64_t> threadCpuTime()
+{
+#if defined(_WIN32)
+    FILETIME creation, exit, kernel, user;
+    if (GetThreadTimes(GetCurrentThread(), &creation, &exit, &kernel, &user)) {
+        const auto ticks = [](FILETIME value) {
+            return (std::uint64_t(value.dwHighDateTime) << 32u) | value.dwLowDateTime;
+        };
+        return ticks(kernel) + ticks(user);
+    }
+#endif
+    return std::nullopt;
+}
+
+// GetThreadTimes may not advance inside a short fixed step. Record cycles
+// separately, never convert them to elapsed time using an assumed clock rate.
+std::optional<std::uint64_t> threadCycles()
+{
+#if defined(_WIN32)
+    ULONG64 cycles;
+    if (QueryThreadCycleTime(GetCurrentThread(), &cycles))
+        return cycles;
+#endif
+    return std::nullopt;
+}
+} // namespace
+
+void CombatProfile::Cursor::begin()
+{
+    allocations_ = core::defaultCpuAllocator().stats().allocationCount;
+    cpuStart_ = threadCpuTime();
+    cycleStart_ = threadCycles();
+    start_ = Clock::now();
+}
+
+void CombatProfile::Cursor::end(Phase& phase)
+{
+    const auto now = Clock::now();
+    const auto accumulate = [](auto& total, auto& start, const auto current) {
+        if (total && start && current && *current >= *start)
+            *total += *current - *start;
+        else
+            total.reset();
+        start = current;
+    };
+    accumulate(phase.threadCpu100ns, cpuStart_, threadCpuTime());
+    accumulate(phase.threadCycles, cycleStart_, threadCycles());
+    const auto count = core::defaultCpuAllocator().stats().allocationCount;
+    phase.milliseconds += std::chrono::duration<double, std::milli>(now - start_).count();
+    phase.allocations += count - allocations_;
+    ++phase.visits;
+    allocations_ = count;
+    start_ = now;
+}
+
+bool CombatProfile::report() const
+{
+    bool complete = true;
+    const auto write = [&](const char* name, const Phase& phase) {
+        std::printf(
+            "%s: {\"visits\":%llu,\"totalMs\":%.6f,\"allocations\":%llu,\"threadCpu100ns\":",
+            name,
+            static_cast<unsigned long long>(phase.visits),
+            phase.milliseconds,
+            static_cast<unsigned long long>(phase.allocations));
+        const auto counter = [&](const auto& value) {
+            if (value)
+                std::printf("%llu", static_cast<unsigned long long>(*value));
+            else {
+                std::printf("null");
+                complete = false;
+            }
+        };
+        counter(phase.threadCpu100ns);
+        std::printf(",\"threadCycles\":");
+        counter(phase.threadCycles);
+        std::puts("}");
+    };
+    write("gameplayWork", gameplay);
+    write("extractWork", extract);
+    write("packetWork", packet);
+    write("packetPlanWork", packetPlan);
+    write("packetPublishWork", packetPublish);
+    write("packetBuildWork", packetBuild);
+    write("submitWork", submit);
+    write("variableWork", variable);
+    write("stepPrepareWork", prepare);
+    write("fixedSceneWork", fixedScene);
+    write("physicsStepWork", physics);
+    write("bodySyncWork", sync);
+    write("stepEventsWork", events);
+    complete = complete && gameplay.threadCycles.value_or(0) != 0;
+    std::puts(complete ? "threadCpuSource: Win32.GetThreadTimes" : "threadCpuSource: unavailable");
+    std::puts(complete ? "threadCycleSource: Win32.QueryThreadCycleTime"
+                       : "threadCycleSource: unavailable");
+    return complete;
+}
+
+bool GameRun::refreshStepBindings()
+{
+    // The run owns one scene. Revalidate after every possible script dispatch,
+    // including between preparing a body and synchronizing the finished step.
+    const auto revision = scene_->structureRevision();
+    if (bindingRevision_ == revision)
+        return true;
+    if (scene_->objects().size() > objectBudget_) {
+        diagnostic_ = "ARP-SURVIVORS-STEP-OBJECT-BUDGET";
+        return false;
+    }
+    stepBindings_.clear();
+    for (const auto& object : scene_->objects()) {
+        auto* body = object->getComponent<physics2d::RigidBody2DComponent>();
+        auto* canvas = object->getComponent<scene2d::ScreenCanvas2DComponent>();
+        if (body || canvas)
+            stepBindings_.push_back({body, canvas});
+    }
+    bindingRevision_ = revision;
+    return true;
+}
+
+void GameRun::prepareScriptTiming(CombatProfile& profile) const
+{
+    const auto& functions = module_.session().typedIr().functions;
+    profile.entries.clear();
+    profile.entries.reserve(functions.size());
+    for (const auto& function : functions)
+        profile.entries.push_back({function.id, {}});
+    profile.fixedScript.emplace();
+}
+
+bool GameRun::update(const RunInput& in, double real, bool autoPlay, CombatProfile* profile)
 {
     if (!valid() || !std::isfinite(real) || real < 0 || real > FLT_MAX)
         return false;
+    CombatProfile::Cursor cost;
+    if (profile)
+        cost.begin();
     auto* fields = state_.ptr<reflection::instance>();
     fields->slot("start") = makeBool(in.start);
     fields->slot("pause") = makeBool(in.pause);
@@ -213,70 +367,72 @@ bool GameRun::update(const RunInput& in, double real, bool autoPlay)
         return false;
     }
     interpolation_ = float(frame.interpolation);
+    if (profile)
+        cost.end(profile->variable);
     for (std::uint32_t i = 0; i < frame.steps; ++i) {
         if (!tiles_.updateResidency({player_.x - 16, player_.y - 16, 32, 32})) {
             diagnostic_ = tiles_.diagnostic();
             return false;
         }
-        for (const auto& object : scene_->objects())
-            if (auto* body = object->getComponent<physics2d::RigidBody2DComponent>())
-                body->beforeStep();
-        if (!checked(scene_->fixedUpdate({1.f / 60,
-                clock_.ticks() - frame.steps + i + 1,
-                objectBudget_ + 1,
-                componentBudget_})))
+        if (!refreshStepBindings())
             return false;
+        for (const auto& binding : stepBindings_)
+            if (binding.body)
+                binding.body->beforeStep();
+        if (profile)
+            cost.end(profile->prepare);
+        const auto beforeCasts = profile ? world_->telemetry().completedShapeCasts : 0;
+        {
+            std::optional<script::VmTimingScope> timing;
+            if (profile && profile->fixedScript)
+                timing.emplace(*profile->fixedScript, &profile->entries);
+            if (!checked(scene_->fixedUpdate({1.f / 60,
+                    clock_.ticks() - frame.steps + i + 1,
+                    objectBudget_ + 1,
+                    componentBudget_})))
+                return false;
+        }
+        if (profile) {
+            const auto casts = world_->telemetry().completedShapeCasts - beforeCasts;
+            profile->shapeCasts += casts;
+            profile->minCastsPerStep =
+                profile->fixedScene.visits ? std::min(profile->minCastsPerStep, casts) : casts;
+            profile->maxCastsPerStep = std::max(profile->maxCastsPerStep, casts);
+            cost.end(profile->fixedScene);
+        }
         if (!world_->step()) {
             diagnostic_ = world_->diagnostic();
             return false;
         }
-        for (const auto& object : scene_->objects())
-            if (auto* body = object->getComponent<physics2d::RigidBody2DComponent>()) {
+        if (profile)
+            cost.end(profile->physics);
+        if (!refreshStepBindings())
+            return false;
+        for (const auto& binding : stepBindings_)
+            if (auto* body = binding.body) {
                 if (!body->afterStep() || !body->synchronize(*scene_, 1)) {
                     diagnostic_ = "ARP-SURVIVORS-BODY-SYNCHRONIZE";
                     return false;
                 }
             }
-        physicsEvents_.clear();
-        for (const auto& event : world_->events()) {
-            const char* hook = nullptr;
-            switch (event.type) {
-            case physics2d::EventType::ContactBegin:
-                hook = "on_collision_enter";
-                break;
-            case physics2d::EventType::ContactEnd:
-                hook = "on_collision_exit";
-                break;
-            case physics2d::EventType::SensorBegin:
-                hook = "on_trigger_enter";
-                break;
-            case physics2d::EventType::SensorEnd:
-                hook = "on_trigger_exit";
-                break;
-            }
-            std::uint64_t objectA = 0, objectB = 0;
-            if (hook == nullptr || !world_->objectId(event.a, objectA)
-                || !world_->objectId(event.b, objectB)) {
-                diagnostic_ = world_->diagnostic();
-                return false;
-            }
-            const scene::GameObjectId a = scene::GameObjectId::fromValue(objectA);
-            const scene::GameObjectId b = scene::GameObjectId::fromValue(objectB);
-            if (scene_->findObject(a) == nullptr || scene_->findObject(b) == nullptr) {
-                diagnostic_ = "ARP-SURVIVORS-PHYSICS-EVENT-OBJECT";
-                return false;
-            }
-            physicsEvents_.push_back({a, b, hook});
-            physicsEvents_.push_back({b, a, hook});
+        if (profile)
+            cost.end(profile->sync);
+        if (const auto* issue = physicsEvents_.collect(*world_, *scene_)) {
+            diagnostic_ = core::StringView(issue) == physics2d::SceneContactBatch::missingObject
+                ? "ARP-SURVIVORS-PHYSICS-EVENT-OBJECT"
+                : issue;
+            return false;
         }
-        if (!physicsEvents_.empty()
+        if (!physicsEvents_.events().empty()
             && !checked(scene_->dispatchPhysicsEvents(
-                physicsEvents_, {0, clock_.ticks(), objectBudget_ + 1, componentBudget_})))
+                physicsEvents_.events(), {0, clock_.ticks(), objectBudget_ + 1, componentBudget_})))
             return false;
         if (!checked(
                 scene_->dispatchEvents({0, clock_.ticks(), objectBudget_ + 1, componentBudget_}))
             || !refresh())
             return false;
+        if (profile)
+            cost.end(profile->events);
         if (clock_.paused()) {
             if (!clock_.returnUnexecutedSteps(frame.steps - i - 1)) {
                 diagnostic_ = "ARP-SURVIVORS-CLOCK-RETURN";
@@ -293,36 +449,32 @@ bool GameRun::extract(core::Vec2 camera, float interpolation)
 {
     if (!valid() || !std::isfinite(interpolation) || interpolation < 0 || interpolation > 1)
         return false;
-    for (const auto& object : scene_->objects()) {
-        if (auto* body = object->getComponent<physics2d::RigidBody2DComponent>())
-            if (!body->synchronize(*scene_, interpolation)) {
-                diagnostic_ = "ARP-SURVIVORS-EXTRACT-BODY";
-                return false;
-            }
-        if (auto* canvas = object->getComponent<scene2d::ScreenCanvas2DComponent>())
-            if (!canvas->applyCamera(camera)) {
-                diagnostic_ = "ARP-SURVIVORS-CANVAS";
-                return false;
-            }
+    if (!refreshStepBindings())
+        return false;
+    for (const auto& [body, canvas] : stepBindings_) {
+        if (body && !body->synchronize(*scene_, interpolation)) {
+            diagnostic_ = "ARP-SURVIVORS-EXTRACT-BODY";
+            return false;
+        }
+        if (canvas && !canvas->applyCamera(camera)) {
+            diagnostic_ = "ARP-SURVIVORS-CANVAS";
+            return false;
+        }
     }
     if (!tiles_.updateResidency({camera.x - 16, camera.y - 16, 32, 32})
         || !tiles_.extract(telemetry_.seconds)) {
         diagnostic_ = tiles_.diagnostic();
         return false;
     }
-    auto snapshot = scene_->extractTraversalSnapshot({objectBudget_ + 1});
-    if (!extractor_.extract(*scene_, snapshot)) {
+    if (!extractor_.extractLive(*scene_, objectBudget_ + 1, &tiles_.items())) {
         diagnostic_ = extractor_.diagnostic();
+        if (!tiles_.items().empty()
+            && (diagnostic_ == "ARP-2D-EXTRACT-CAPACITY"
+                || diagnostic_ == "ARP-2D-TEXT-EXTRACT-CAPACITY"
+                || diagnostic_ == "ARP-2D-PARTICLE-EXTRACT-CAPACITY"))
+            diagnostic_ = "ARP-SURVIVORS-DRAW-CAPACITY";
         return false;
     }
-    items_.clear();
-    if (tiles_.items().size() + extractor_.items().size() > drawBudget_) {
-        diagnostic_ = "ARP-SURVIVORS-DRAW-CAPACITY";
-        return false;
-    }
-    items_.reserve(drawBudget_);
-    items_.insert(items_.end(), tiles_.items().begin(), tiles_.items().end());
-    items_.insert(items_.end(), extractor_.items().begin(), extractor_.items().end());
     return true;
 }
 

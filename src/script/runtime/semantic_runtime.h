@@ -13,6 +13,7 @@
 
 #include <cmath>
 #include <limits>
+#include <optional>
 
 namespace arp::script {
 
@@ -412,6 +413,10 @@ public:
     // RuntimeType contract. This is used by both VM and AOT entry paths.
     static SemanticOperationResult normalizeArgument(
         Value argument, RuntimeType expected, bool nullable, const core::pmr::String& className);
+    // Normalize a caller-owned snapshot. Only widening replaces the carrier;
+    // exact arguments and failures retain the original value.
+    [[nodiscard]] static std::optional<ScriptDiagnostic> normalizeArgumentInPlace(
+        Value& argument, RuntimeType expected, bool nullable, const core::pmr::String& className);
     static SemanticOperationResult length(Value value);
     static SemanticOperationResult append(Value list, Value value, std::size_t maxContainerValues);
     static SemanticOperationResult erase(Value dictionary, Value key);

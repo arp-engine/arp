@@ -4,7 +4,9 @@
 #include "core/memory/cpu_allocator.h"
 #include "renderer/gui/gui_draw_plan.h"
 #include "renderer/renderer_result.h"
+#include "rhi/frontend/descriptor/descriptor_set_validation.h"
 #include "rhi/gpu_commands.h"
+#include "rhi/gpu_device.h"
 #include "rhi/gpu_pipeline.h"
 #include "rhi/gpu_resources.h"
 
@@ -50,6 +52,100 @@ inline rhi::DescriptorLayoutDesc guiAtlasDescriptorLayout()
 struct GuiExternalTextureSetBinding {
     arp::core::pmr::String resourceId{&arp::core::defaultCpuMemoryResource()};
     const rhi::DescriptorSet* descriptorSet = nullptr;
+    // Graph composition pins the parent used to create the descriptor's sampled view.
+    core::SharedPtr<rhi::GpuTexture> sampledTexture;
+    const rhi::GpuTextureView* sampledView = nullptr;
+
+    const char* graphDiagnostic() const
+    {
+        if (resourceId.empty() || !descriptorSet || !sampledTexture || !sampledView)
+            return "GUI-GRAPH-EXTERNAL-BINDING";
+        if (sampledView->textureId() != sampledTexture->id())
+            return "GUI-GRAPH-EXTERNAL-PARENT";
+        const char* diagnostic = nullptr;
+        const auto observed = descriptorSet->observeSuccessfulBindingWrite(0, 0, diagnostic);
+        if (!observed)
+            return diagnostic;
+        const auto& write = observed->write();
+        if (write.type != rhi::DescriptorType::SampledTexture
+            || write.resourceKind != rhi::DescriptorResourceKind::TextureView
+            || write.resourceState != rhi::ResourceState::ShaderRead
+            || write.resource != sampledView->id())
+            return "GUI-GRAPH-EXTERNAL-VIEW";
+        return nullptr;
+    }
+};
+
+// One immutable atlas-compatible set per image. The view, sampler and descriptor
+// must outlive both graph declaration and recording; a binding only borrows them.
+class GuiExternalImage final {
+public:
+    RendererResult create(rhi::GpuDevice& device,
+        const core::SharedPtr<rhi::GpuTexture>& texture,
+        rhi::SamplerFilter filter)
+    {
+        if (set_ || !texture)
+            return {false, "GUI-IMAGE-INPUT"};
+        auto view = device.createTextureView(*texture,
+            {"GuiExternalImage",
+                texture->desc().format,
+                rhi::TextureUsage::Sampled,
+                rhi::TextureViewDimension::Texture2D});
+        if (!view)
+            return {false, view.status().diagnosticId()};
+        rhi::SamplerDesc sampling;
+        sampling.label = "GuiExternalSampler";
+        sampling.minFilter = sampling.magFilter = filter;
+        sampling.mipFilter = rhi::SamplerMipFilter::None;
+        auto sampler = device.createSampler(sampling);
+        if (!sampler)
+            return {false, sampler.status().diagnosticId()};
+        auto arena = device.createDescriptorArena({"GuiExternalArena", 1, 2});
+        if (!arena)
+            return {false, arena.status().diagnosticId()};
+        const auto layout = detail::guiAtlasDescriptorLayout();
+        auto set = arena.value()->allocateDescriptorSet({"GuiExternalSet", layout});
+        if (!set)
+            return {false, set.status().diagnosticId()};
+        if (!rhi::descriptorLayoutDefinitionMatches(layout, set.value()->layout()))
+            return {false, "GUI-IMAGE-LAYOUT"};
+        const auto imageWrite = set.value()->write({0,
+            rhi::DescriptorType::SampledTexture,
+            view.value()->id(),
+            rhi::DescriptorResourceKind::TextureView,
+            rhi::ResourceState::ShaderRead});
+        if (!imageWrite.success)
+            return {false, imageWrite.diagnostics};
+        const auto samplerWrite = set.value()->write({1,
+            rhi::DescriptorType::Sampler,
+            sampler.value()->id(),
+            rhi::DescriptorResourceKind::Sampler});
+        if (!samplerWrite.success)
+            return {false, samplerWrite.diagnostics};
+        texture_ = texture;
+        view_ = std::move(view).takeValue();
+        sampler_ = std::move(sampler).takeValue();
+        arena_ = std::move(arena).takeValue();
+        set_ = std::move(set).takeValue();
+        return {true, {}};
+    }
+
+    GuiExternalTextureSetBinding binding(std::string_view id) const
+    {
+        GuiExternalTextureSetBinding result;
+        result.resourceId.assign(id);
+        result.descriptorSet = set_.get();
+        result.sampledTexture = texture_;
+        result.sampledView = view_.get();
+        return result;
+    }
+
+private:
+    core::SharedPtr<rhi::GpuTexture> texture_;
+    core::UniquePtr<rhi::GpuTextureView> view_;
+    core::UniquePtr<rhi::GpuSampler> sampler_;
+    core::UniquePtr<rhi::DescriptorArena> arena_;
+    core::UniquePtr<rhi::DescriptorSet> set_;
 };
 
 inline constexpr std::uint32_t kGuiQuadIndexCount = 6u;

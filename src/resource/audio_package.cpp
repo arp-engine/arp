@@ -137,17 +137,32 @@ core::pmr::String writeEncodedAudioPackage(
     return writeBytes(path, header, source.bytes);
 }
 
-AudioPackageResult readAudioPackage(const std::filesystem::path& path, std::size_t maxPayloadBytes)
+namespace {
+class AudioPackageBytes final {
+public:
+    explicit AudioPackageBytes(core::ArrayView<const std::uint8_t> bytes) : bytes_(bytes) {}
+
+    bool read(char* destination, std::size_t size)
+    {
+        if (size > bytes_.size() - position_)
+            return false;
+        if (size)
+            std::memcpy(destination, bytes_.data() + position_, size);
+        position_ += size;
+        return true;
+    }
+
+private:
+    core::ArrayView<const std::uint8_t> bytes_;
+    std::size_t position_ = 0;
+};
+
+template <class Reader>
+AudioPackageResult decodeAudioPackage(
+    Reader& input, std::uint64_t size, std::size_t maxPayloadBytes)
 {
     AudioPackageResult result;
-    std::ifstream input(path, std::ios::binary | std::ios::ate);
-    if (!input) {
-        result.diagnostics = "cannot open audio package";
-        return result;
-    }
-    const auto size = input.tellg();
     PackageHeader bytes{};
-    input.seekg(0);
     if (!input.read(reinterpret_cast<char*>(bytes.data()), bytes.size())) {
         result.diagnostics = "audio package header is truncated";
         return result;
@@ -170,15 +185,13 @@ AudioPackageResult readAudioPackage(const std::filesystem::path& path, std::size
         return result;
     }
     if (headerBytes != kHeaderBytes || rate != audio::kAudioSampleRate
-        || channels != audio::kAudioOutputChannels
-        || size < static_cast<std::streamoff>(kHeaderBytes)
+        || channels != audio::kAudioOutputChannels || size < kHeaderBytes
         || frames > maxPayloadBytes / kFrameBytes
         || frames > std::numeric_limits<std::streamsize>::max() / kFrameBytes) {
         result.diagnostics = "audio package header or payload contract is invalid";
         return result;
     }
-    const auto payloadBytes =
-        static_cast<std::uint64_t>(size - static_cast<std::streamoff>(kHeaderBytes));
+    const auto payloadBytes = size - kHeaderBytes;
     if (version == kEncodedVersion) {
         if ((reserved != kWave && reserved != kMp3) || flags || loopStart || !frames
             || !payloadBytes || payloadBytes != loopEnd || payloadBytes > maxPayloadBytes
@@ -239,6 +252,27 @@ AudioPackageResult readAudioPackage(const std::filesystem::path& path, std::size
     result.data.playback = {(flags & 1u) != 0u, loopStart, loopEnd};
     result.success = true;
     return result;
+}
+} // namespace
+
+AudioPackageResult readAudioPackage(const std::filesystem::path& path, std::size_t maxPayloadBytes)
+{
+    std::ifstream input(path, std::ios::binary | std::ios::ate);
+    const auto size = input.tellg();
+    if (size < 0) {
+        AudioPackageResult result;
+        result.diagnostics = "cannot open audio package";
+        return result;
+    }
+    input.seekg(0);
+    return decodeAudioPackage(input, static_cast<std::uint64_t>(size), maxPayloadBytes);
+}
+
+AudioPackageResult readAudioPackage(
+    core::ArrayView<const std::uint8_t> bytes, std::size_t maxPayloadBytes)
+{
+    AudioPackageBytes input(bytes);
+    return decodeAudioPackage(input, bytes.size(), maxPayloadBytes);
 }
 
 } // namespace arp::resource

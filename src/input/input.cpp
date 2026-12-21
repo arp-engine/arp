@@ -3,6 +3,7 @@
 #include "scene/scene.h"
 
 #include <algorithm>
+#include <cmath>
 #include <utility>
 
 namespace arp::input {
@@ -14,14 +15,44 @@ bool containsValue(const arp::core::pmr::Vector<Value>& values, Value value)
     return std::find(values.begin(), values.end(), value) != values.end();
 }
 
-void eraseValue(arp::core::pmr::Vector<InputKey>& values, InputKey value)
+template <typename Value> void eraseValue(arp::core::pmr::Vector<Value>& values, Value value)
 {
     values.erase(std::remove(values.begin(), values.end(), value), values.end());
 }
 
-void eraseValue(arp::core::pmr::Vector<InputMouseButton>& values, InputMouseButton value)
+bool isButton(InputBindingKind kind)
 {
-    values.erase(std::remove(values.begin(), values.end(), value), values.end());
+    return kind == InputBindingKind::KeyButton || kind == InputBindingKind::GamepadButton;
+}
+
+bool validBinding(const InputBinding& binding)
+{
+    const auto validKey = [](InputKey key) {
+        return static_cast<size_t>(key) <= static_cast<size_t>(InputKey::F24);
+    };
+    switch (binding.kind) {
+    case InputBindingKind::KeyButton:
+        return validKey(binding.keyCode);
+    case InputBindingKind::Axis1D:
+        return validKey(binding.negativeKey) && validKey(binding.positiveKey)
+            && binding.negativeKey != binding.positiveKey;
+    case InputBindingKind::GamepadButton:
+        return static_cast<size_t>(binding.button) < static_cast<size_t>(GamepadButton::Count);
+    case InputBindingKind::GamepadAxis:
+        return static_cast<size_t>(binding.axis) < static_cast<size_t>(GamepadAxis::Count);
+    case InputBindingKind::MouseDeltaX:
+    case InputBindingKind::MouseDeltaY:
+    case InputBindingKind::MouseWheel:
+        return true;
+    }
+    return false;
+}
+
+bool slotAvailable(const InputBinding& binding, size_t count)
+{
+    return (binding.kind != InputBindingKind::GamepadButton
+               && binding.kind != InputBindingKind::GamepadAxis)
+        || binding.deviceSlot < count;
 }
 
 } // namespace
@@ -105,9 +136,30 @@ InputEvent InputEvent::textInput(arp::core::pmr::String textValue)
     return event;
 }
 
+InputEvent InputEvent::gamepad(uint32_t slot, const GamepadSample& sample)
+{
+    InputEvent event;
+    event.kind = InputEventKind::Gamepad;
+    event.deviceSlot = slot;
+    event.sample = sample;
+    return event;
+}
+
+InputEvent InputEvent::touch(uint32_t id, TouchPhase phase, float x, float y)
+{
+    InputEvent event;
+    event.kind = InputEventKind::Touch;
+    event.contactId = id;
+    event.phase = phase;
+    event.hasPosition = true;
+    event.pointerX = event.x = x;
+    event.pointerY = event.y = y;
+    return event;
+}
+
 void InputFrame::add(InputEvent event)
 {
-    events_.push_back(event);
+    events_.push_back(std::move(event));
 }
 
 InputBinding InputBinding::key(InputKey keyValue)
@@ -148,22 +200,45 @@ InputBinding InputBinding::mouseWheel()
     return binding;
 }
 
+InputBinding InputBinding::gamepadButton(uint32_t slot, GamepadButton value)
+{
+    InputBinding binding;
+    binding.kind = InputBindingKind::GamepadButton;
+    binding.deviceSlot = slot;
+    binding.button = value;
+    return binding;
+}
+
+InputBinding InputBinding::gamepadAxis(uint32_t slot, GamepadAxis value)
+{
+    InputBinding binding;
+    binding.kind = InputBindingKind::GamepadAxis;
+    binding.deviceSlot = slot;
+    binding.axis = value;
+    return binding;
+}
+
 InputActionMap::InputActionMap(arp::core::pmr::String id) : id_(std::move(id))
 {}
 
 InputResult InputActionMap::bindButton(arp::core::pmr::String action, InputBinding binding)
 {
-    binding.kind = InputBindingKind::KeyButton;
+    if (!isButton(binding.kind))
+        return InputResult::failure(InputDiagnosticCode::InvalidBinding, "INPUT-BINDING-KIND");
     return bind(std::move(action), binding);
 }
 
 InputResult InputActionMap::bindAxis1D(arp::core::pmr::String action, InputBinding binding)
 {
+    if (isButton(binding.kind))
+        return InputResult::failure(InputDiagnosticCode::InvalidBinding, "INPUT-BINDING-KIND");
     return bind(std::move(action), binding);
 }
 
 InputResult InputActionMap::bind(arp::core::pmr::String action, InputBinding binding)
 {
+    if (action.empty() || !validBinding(binding))
+        return InputResult::failure(InputDiagnosticCode::InvalidBinding, "INPUT-BINDING-INVALID");
     if (bindings_.find(action) != bindings_.end()) {
         return InputResult::failure(
             InputDiagnosticCode::DuplicateBinding, "InputActionMap action already has a binding.");
@@ -246,8 +321,34 @@ void InputConsumption::consumeText()
     textConsumed_ = true;
 }
 
-InputSystem::InputSystem(InputSystemDesc desc) : players_(desc.maxPlayers), windowId_(desc.windowId)
+void InputSystem::Gamepad::apply(const GamepadSample& sample, bool consumed)
 {
+    visible.connected = sample.connected;
+    visible.axes = consumed ? decltype(visible.axes){} : sample.axes;
+    for (size_t i = 0; i < physical.buttons.size(); ++i) {
+        if (!sample.buttons[i] || consumed) {
+            released[i] |= visible.buttons[i];
+            visible.buttons[i] = false;
+        } else if (!physical.buttons[i]) {
+            pressed[i] = true;
+            visible.buttons[i] = true;
+        }
+    }
+    physical = sample;
+}
+
+bool InputSystem::gamepadConnected(uint32_t slot) const
+{
+    return slot < gamepads_.size() && gamepads_[slot].physical.connected;
+}
+
+InputSystem::InputSystem(InputSystemDesc desc)
+    : gamepads_(desc.maxGamepads), maxTouches_(desc.maxTouches), windowId_(desc.windowId),
+      players_(desc.maxPlayers)
+{
+    contactIds_.reserve(maxTouches_);
+    stagedIds_.reserve(maxTouches_);
+    touches_.reserve(maxTouches_);
     const auto keyCount = static_cast<size_t>(InputKey::F24) + 1u;
     physicalHeldKeys_.reserve(keyCount);
     heldKeys_.reserve(keyCount);
@@ -261,7 +362,29 @@ InputSystem::InputSystem(InputSystemDesc desc) : players_(desc.maxPlayers), wind
 
 InputResult InputSystem::registerActionMap(InputActionMap map)
 {
+    if (map.id().empty())
+        return InputResult::failure(InputDiagnosticCode::MissingActionMap, "INPUT-MAP-ID");
+    for (const auto& entry : map.bindings())
+        if (!slotAvailable(entry.second, gamepads_.size()))
+            return InputResult::failure(InputDiagnosticCode::InvalidBinding, "INPUT-GAMEPAD-SLOT");
     maps_.insert_or_assign(map.id(), std::move(map));
+    return InputResult::success();
+}
+
+InputResult InputSystem::rebindAction(
+    const core::pmr::String& mapId, const core::pmr::String& action, InputBinding binding)
+{
+    auto map = maps_.find(mapId);
+    if (map == maps_.end())
+        return InputResult::failure(InputDiagnosticCode::MissingActionMap, "INPUT-MAP-MISSING");
+    auto current = map->second.bindings_.find(action);
+    if (current == map->second.bindings_.end())
+        return InputResult::failure(InputDiagnosticCode::InvalidBinding, "INPUT-ACTION-MISSING");
+    if (!validBinding(binding) || !slotAvailable(binding, gamepads_.size()))
+        return InputResult::failure(InputDiagnosticCode::InvalidBinding, "INPUT-BINDING-INVALID");
+    if (isButton(current->second.kind) != isButton(binding.kind))
+        return InputResult::failure(InputDiagnosticCode::InvalidBinding, "INPUT-BINDING-KIND");
+    current->second = binding;
     return InputResult::success();
 }
 
@@ -298,7 +421,54 @@ InputResult InputSystem::beginFrameImpl(
     if (consumption && consumption->size() != frame.events().size())
         return InputResult::failure(
             InputDiagnosticCode::InvalidEventConsumption, "INPUT-CONSUMPTION-COUNT-MISMATCH");
+    // Validate the complete contact sequence before replacing any live state.
+    stagedIds_ = contactIds_;
     for (const auto& event : frame.events()) {
+        if (event.windowId != windowId_)
+            continue;
+        if (static_cast<size_t>(event.kind) > static_cast<size_t>(InputEventKind::Touch))
+            return InputResult::failure(
+                InputDiagnosticCode::InvalidEventMetadata, "INPUT-EVENT-KIND");
+        if (event.kind == InputEventKind::FocusLost)
+            stagedIds_.clear();
+        if (event.kind == InputEventKind::Gamepad) {
+            if (event.deviceSlot >= gamepads_.size())
+                return InputResult::failure(
+                    InputDiagnosticCode::InvalidEventMetadata, "INPUT-GAMEPAD-SLOT");
+            for (size_t i = 0; i < event.sample.axes.size(); ++i) {
+                const float value = event.sample.axes[i];
+                const float minimum =
+                    i < static_cast<size_t>(GamepadAxis::LeftTrigger) ? -1.0f : 0.0f;
+                if (!std::isfinite(value) || value < minimum || value > 1
+                    || (!event.sample.connected && value != 0))
+                    return InputResult::failure(
+                        InputDiagnosticCode::InvalidEventMetadata, "INPUT-GAMEPAD-AXIS");
+            }
+            if (!event.sample.connected
+                && std::any_of(
+                    event.sample.buttons.begin(), event.sample.buttons.end(), [](bool held) {
+                        return held;
+                    }))
+                return InputResult::failure(
+                    InputDiagnosticCode::InvalidEventMetadata, "INPUT-GAMEPAD-DISCONNECTED");
+        }
+        if (event.kind == InputEventKind::Touch) {
+            if (!event.hasPosition || !std::isfinite(event.x) || !std::isfinite(event.y)
+                || static_cast<size_t>(event.phase) > static_cast<size_t>(TouchPhase::Cancel))
+                return InputResult::failure(
+                    InputDiagnosticCode::InvalidEventMetadata, "INPUT-TOUCH-METADATA");
+            const bool known = containsValue(stagedIds_, event.contactId);
+            if (known == (event.phase == TouchPhase::Begin))
+                return InputResult::failure(
+                    InputDiagnosticCode::InvalidEventMetadata, "INPUT-TOUCH-SEQUENCE");
+            if (event.phase == TouchPhase::Begin) {
+                if (stagedIds_.size() >= maxTouches_)
+                    return InputResult::failure(
+                        InputDiagnosticCode::InvalidEventMetadata, "INPUT-TOUCH-CAPACITY");
+                stagedIds_.push_back(event.contactId);
+            } else if (event.phase != TouchPhase::Move)
+                eraseValue(stagedIds_, event.contactId);
+        }
         if ((event.kind == InputEventKind::KeyPressed || event.kind == InputEventKind::KeyReleased)
             && static_cast<size_t>(event.key) > static_cast<size_t>(InputKey::F24))
             return InputResult::failure(
@@ -309,6 +479,11 @@ InputResult InputSystem::beginFrameImpl(
                 > static_cast<size_t>(InputMouseButton::Middle))
             return InputResult::failure(
                 InputDiagnosticCode::InvalidEventMetadata, "INPUT-MOUSE-BUTTON-INVALID");
+    }
+    contactIds_.swap(stagedIds_);
+    for (auto& pad : gamepads_) {
+        pad.pressed.fill(false);
+        pad.released.fill(false);
     }
     pressedKeys_.clear();
     releasedKeys_.clear();
@@ -324,6 +499,28 @@ InputResult InputSystem::beginFrameImpl(
             continue;
         const auto consumed = consumption ? (*consumption)[index] : InputConsumption::none();
         switch (event.kind) {
+        case InputEventKind::Gamepad:
+            gamepads_[event.deviceSlot].apply(event.sample, consumed.gamepadConsumed());
+            break;
+        case InputEventKind::Touch: {
+            // Routing belongs to the contact's begin event until end/cancel.
+            if (event.phase == TouchPhase::Begin) {
+                if (!consumed.pointerConsumed())
+                    touches_.push_back({event.contactId, event.x, event.y});
+            } else {
+                const auto found =
+                    std::find_if(touches_.begin(), touches_.end(), [&](const auto& entry) {
+                        return entry.id == event.contactId;
+                    });
+                if (found != touches_.end()) {
+                    if (event.phase == TouchPhase::Move)
+                        *found = {event.contactId, event.x, event.y};
+                    else
+                        touches_.erase(found);
+                }
+            }
+            break;
+        }
         case InputEventKind::KeyPressed:
             if (std::find(physicalHeldKeys_.begin(), physicalHeldKeys_.end(), event.key)
                 == physicalHeldKeys_.end()) {
@@ -379,6 +576,9 @@ InputResult InputSystem::beginFrameImpl(
                 textInput_ += event.text;
             break;
         case InputEventKind::FocusLost:
+            touches_.clear();
+            for (auto& pad : gamepads_)
+                pad.apply({}, false);
             for (const auto key : heldKeys_)
                 if (!keyReleased(key))
                     releasedKeys_.push_back(key);
@@ -399,7 +599,14 @@ InputResult InputSystem::beginFrameImpl(
 
 InputResult InputSystem::applyConsumption(const InputConsumption& consumption)
 {
+    if (consumption.gamepadConsumed())
+        for (auto& pad : gamepads_) {
+            pad.visible = {};
+            pad.pressed.fill(false);
+            pad.released.fill(false);
+        }
     if (consumption.pointerConsumed()) {
+        touches_.clear();
         pressedMouseButtons_.clear();
         releasedMouseButtons_.clear();
         mouseDeltaX_ = 0.0f;
@@ -426,6 +633,19 @@ InputActionState InputSystem::actionState(size_t playerSlot) const
             "Player slot is outside the configured input player range.");
     }
     return players_[playerSlot].state;
+}
+
+InputActionState InputSystem::actionState(
+    size_t playerSlot, const core::pmr::String& expectedMap) const
+{
+    if (playerSlot < players_.size() && !expectedMap.empty()) {
+        const auto& player = players_[playerSlot];
+        if (player.state.ok() && player.actionMapId != expectedMap) {
+            return InputActionState::failure(
+                InputDiagnosticCode::InvalidBinding, "INPUT-ACTION-MAP-MISMATCH");
+        }
+    }
+    return actionState(playerSlot);
 }
 
 InputPointerSnapshot InputSystem::pointer() const
@@ -475,6 +695,18 @@ InputActionState InputSystem::buildActionState(const InputActionMap& map) const
     auto state = InputActionState::success();
     for (const auto& binding : map.bindings()) {
         switch (binding.second.kind) {
+        case InputBindingKind::GamepadButton: {
+            const auto& pad = gamepads_[binding.second.deviceSlot];
+            const auto index = static_cast<size_t>(binding.second.button);
+            state.setButton(binding.first,
+                {pad.pressed[index], pad.visible.buttons[index], pad.released[index]});
+            break;
+        }
+        case InputBindingKind::GamepadAxis:
+            state.setAxis(binding.first,
+                gamepads_[binding.second.deviceSlot]
+                    .visible.axes[static_cast<size_t>(binding.second.axis)]);
+            break;
         case InputBindingKind::KeyButton:
             state.setButton(binding.first,
                 InputActionState::ButtonState{
@@ -531,7 +763,7 @@ void PlayerInputComponent::onUpdate(const arp::scene::SceneUpdateContext&)
             InputDiagnosticCode::MissingActionMap, "PlayerInputComponent requires an InputSystem.");
         return;
     }
-    actionState_ = desc_.inputSystem->actionState(desc_.playerSlot);
+    actionState_ = desc_.inputSystem->actionState(desc_.playerSlot, desc_.actionMapId);
 }
 
 CharacterControllerComponent::CharacterControllerComponent(CharacterControllerComponentDesc desc)

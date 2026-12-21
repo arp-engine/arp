@@ -21,8 +21,10 @@ GameObject::~GameObject()
 void GameObject::setActive(bool active)
 {
     if (active_ != active) {
-        if (scene_)
+        if (scene_) {
             scene_->invalidateRenderContexts();
+            scene_->lifecycleDirty_ = true;
+        }
         active_ = active;
     }
 }
@@ -45,7 +47,7 @@ bool GameObject::activeInHierarchy() const
     if (!parentId_.valid() || scene_ == nullptr) {
         return true;
     }
-    const auto* parent = scene_->findObject(parentId_);
+    const auto* parent = parentId_ == scene_->rootId() ? scene_ : scene_->findObject(parentId_);
     return parent != nullptr && parent->activeInHierarchy();
 }
 
@@ -111,7 +113,7 @@ bool GameObject::destroy_self()
 
 bool GameObject::set_parent_object(GameObject* parent)
 {
-    return scene_ != nullptr && parent != nullptr && scene_->reparent(id_, parent->id_).ok();
+    return scene_ != nullptr && scene_->reparent_objects(this, parent);
 }
 
 TransformComponent& GameObject::transform()
@@ -159,9 +161,10 @@ bool GameObject::removeComponent(ComponentId componentId)
     if ((*found)->pendingDestroy())
         return true;
     if (scene_)
-        scene_->invalidateRenderContexts();
+        scene_->invalidateStructure();
     if (scene_ && scene_->dispatching_) {
         (*found)->pendingDestroy_ = true;
+        scene_->destructionPending_ = true;
         return true;
     }
     auto owned = std::move(*found);
@@ -205,7 +208,7 @@ Component& GameObject::attachComponent(arp::core::UniquePtr<Component> component
     const auto componentId = scene_->allocateComponentId();
     component->bind(componentId, id_, this);
     auto* attached = component.get();
-    scene_->invalidateRenderContexts();
+    scene_->invalidateStructure();
     componentIds_.push_back(componentId);
     components_.push_back(std::move(component));
     return *attached;

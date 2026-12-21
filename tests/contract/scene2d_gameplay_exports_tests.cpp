@@ -32,7 +32,9 @@ bool cycle()
     tests::ScriptComponentFixture fixture;
     assert(fixture.installDomains());
     auto& modules = fixture.scope.modules();
-    if (!exported(modules, "Joint2DComponent", "initialize_joint", 3)
+    if (!exported(modules, "RigidBody2DComponent", "position_into", 1)
+        || !exported(modules, "ParticleEmitter2DComponent", "configureEffect", 2)
+        || !exported(modules, "Joint2DComponent", "initialize_joint", 3)
         || !exported(modules, "TweenComponent", "value", 0))
         return false;
 
@@ -51,6 +53,16 @@ bool cycle()
     assert(anchor.initialize(transform));
     transform.translation.x = 1;
     assert(moving.initialize(transform));
+    const auto position = modules.findType("arp_scene2d", "RigidBody2DComponent")
+                              ->get_field("position_into")
+                              .cast<reflection::function>();
+    core::pmr::Vector<reflection::object> scratch{reflection::object(core::Vec2{})};
+    auto* coordinates = scratch.front().ptr<core::Vec2>();
+    position.call_v(moving.nativeReflectionObject(), scratch);
+    assert(coordinates->x == 1 && coordinates->y == 0);
+    position.call_v(anchor.nativeReflectionObject(), scratch);
+    assert(scratch.front().ptr<core::Vec2>() == coordinates && coordinates->x == 0
+        && coordinates->y == 0);
     auto& joint = jointObject.addComponent<physics2d::Joint2DComponent>(fixture.world);
     auto& authoring = authoringObject.addComponent<physics2d::Joint2DComponent>(
         fixture.world, physics2d::ComponentUsage::Authoring);

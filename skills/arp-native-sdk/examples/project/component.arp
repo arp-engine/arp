@@ -1,0 +1,441 @@
+from arp_core import Vec3, Quat, Mat4
+import arp_core as math3d
+from arp_scene import GameObject, Component, Transform, Scene, main_scene
+from arp_scene import TransformComponent, ScriptBehaviorComponent
+from arp_scene import SceneRuntimeProfileComponent, CameraTemporalComponent
+import arp_scene as space
+
+# Project-level log survives removal of the component instance.
+var trace: string = ""
+
+def history() -> string:
+    return trace
+
+# Keep the native ID intact. Slot numbers are not stable after edits.
+def component_by_id(owner: GameObject, wanted: any) -> Component:
+    var count: int = owner.component_count() as int
+    for index in range(count):
+        var entry: Component = owner.component_at(index)
+        if entry != nil and entry.component_id() == wanted:
+            return entry
+    raise "ARP-COMPONENT-STALE"
+
+# Check the project's level requirements before creating any scene objects.
+def check_level(profile: SceneRuntimeProfileComponent, physics_required: bool):
+    if physics_required and not profile.supports_physics():
+        raise "ARP-PROFILE-PHYSICS"
+    if profile.shadows_enabled() and not profile.supports_rendering():
+        raise "ARP-PROFILE-SHADOWS"
+    if profile.is_server() and profile.prototype_mode():
+        raise "ARP-PROFILE-PROTOTYPE"
+    if not profile.environment_zone_configured():
+        return
+    if profile.minimal_baseline():
+        raise "ARP-PROFILE-BASELINE"
+    var dx: float = profile.lighting_key_direction_x()
+    var dy: float = profile.lighting_key_direction_y()
+    var dz: float = profile.lighting_key_direction_z()
+    if dx == 0.0 and dy == 0.0 and dz == 0.0:
+        raise "ARP-PROFILE-DIRECTION"
+    if profile.lighting_key_intensity() < 0.0 or profile.lighting_ambient_factor() < 0.0:
+        raise "ARP-PROFILE-ENERGY"
+    if profile.lighting_color_r() < 0.0 or profile.lighting_color_g() < 0.0 or profile.lighting_color_b() < 0.0:
+        raise "ARP-PROFILE-COLOR"
+
+def spawn_from_profile(physics_required: bool, paused: bool) -> int:
+    var profile: SceneRuntimeProfileComponent = main_scene.get_component("SceneRuntimeProfileComponent")
+    if profile == nil:
+        raise "ARP-PROFILE-MISSING"
+    var root: GameObject = main_scene.find_object(profile.owner_id())
+    if root == nil:
+        raise "ARP-PROFILE-OWNER"
+    var settings: Component = component_by_id(root, profile.component_id())
+    if paused:
+        profile.set_enabled(false)
+    if not settings.is_enabled():
+        raise "ARP-PROFILE-PAUSED"
+    check_level(profile, physics_required)
+    if not profile.spawn_point_available():
+        raise "ARP-PROFILE-SPAWN"
+    # Local players control the first friendly entry; the server owns the entire roster.
+    var created: int = 0
+    var count: int = profile.creature_count() as int
+    for index in range(count):
+        if profile.is_server() or not profile.creature_hostile(index):
+            var name: string = profile.creature_name(index)
+            if name == "" or main_scene.find_object_by_name_ref(name) != nil:
+                raise "ARP-PROFILE-NAME"
+            var unit: GameObject = main_scene.create_object_ref(name)
+            var spawn: Transform = unit.local_transform
+            spawn.set_translation(profile.spawn_point_x(), profile.spawn_point_y(), profile.spawn_point_z())
+            unit.set_local_transform(spawn)
+            created += 1
+            if not profile.is_server():
+                return created
+    if created == 0:
+        raise "ARP-PROFILE-ROSTER"
+    return created
+
+def level_seed() -> int:
+    var settings: SceneRuntimeProfileComponent = main_scene.get_component("SceneRuntimeProfileComponent")
+    return settings.world_seed() as int
+
+def save_camera(view: GameObject, focus: GameObject, near: float, far: float):
+    var history_data: CameraTemporalComponent = view.get_component("CameraTemporalComponent")
+    if history_data == nil:
+        raise "ARP-CAMERA-MISSING"
+    if near <= 0.0 or far <= near:
+        raise "ARP-CAMERA-PROJECTION"
+    var eye: Transform = view.world_transform()
+    var target: Transform = focus.world_transform()
+    history_data.set_previous_projection(60.0, 1.5, near, far)
+    history_data.setPreviousPose(eye.translation, target.translation)
+    history_data.setPoseValid(true)
+
+def read_camera(view: GameObject, focus: GameObject, cut: bool, aspect: float, paused: bool) -> string:
+    var prior: CameraTemporalComponent = view.get_component("CameraTemporalComponent")
+    if prior == nil:
+        raise "ARP-CAMERA-MISSING"
+    var history_slot: Component = component_by_id(view, prior.component_id())
+    if paused:
+        prior.set_enabled(false)
+    if not history_slot.is_enabled():
+        return "paused"
+    if cut or not prior.poseValid():
+        prior.setPoseValid(false)
+        return "reset"
+    var lens_changed: bool = prior.previousFovDegrees() != 60.0 or prior.previousAspectRatio() != aspect
+    if lens_changed or prior.previousNearPlane() != 0.25 or prior.previousFarPlane() != 100.0:
+        prior.setPoseValid(false)
+        return "projection"
+    var camera: GameObject = main_scene.find_object(prior.owner_id())
+    if camera == nil:
+        raise "ARP-CAMERA-OWNER"
+    var current: Transform = camera.world_transform()
+    var target: Transform = focus.world_transform()
+    var old_eye: Vec3 = prior.previous_position()
+    var old_target: Vec3 = prior.previous_target()
+    var eye: Vec3 = current.translation
+    var aim: Vec3 = target.translation
+    if old_eye.x != eye.x or old_eye.y != eye.y or old_eye.z != eye.z:
+        return "moved"
+    if old_target.x != aim.x or old_target.y != aim.y or old_target.z != aim.z:
+        return "panned"
+    return "still"
+
+class DropPin(ScriptComponent):
+    def on_event(self, action: string, payload: any):
+        if action == "mark":
+            var pin: GameObject = main_scene.find_object_by_name_ref("Pin")
+            if pin == nil:
+                raise "ARP-DRIVE-PIN"
+            var marked: Transform = self.game_object.world_transform()
+            if not pin.set_world_transform(marked):
+                raise "ARP-DRIVE-TRANSFORM"
+
+class Drift(ScriptComponent):
+    distance: float
+
+    def __init__(self):
+        self.distance = 0.0
+        if trace != "":
+            trace += " "
+        trace += "create"
+
+    def on_enable(self):
+        trace += " enable"
+
+    def on_start(self):
+        trace += " start"
+
+    def on_fixed_update(self, dt: float):
+        self.distance += 4.0 * dt
+        self.game_object.set_local_xy(self.distance, 0.0)
+        trace += " fixed"
+
+    def on_update(self, dt: float):
+        trace += " update"
+
+    def on_late_update(self, dt: float):
+        trace += " late"
+
+    def on_disable(self):
+        trace += " disable"
+
+    def on_destroy(self):
+        trace += " destroy"
+
+def attach_motion(owner: GameObject):
+    var motion: Component = owner.create_component("Drift")
+    if motion == nil:
+        raise "ARP-MOTION-ATTACH"
+
+# The native behavior controls dispatch; the Drift instance stores gameplay state.
+def toggle_motion(owner: GameObject, behavior: ScriptBehaviorComponent, pose_only: bool, active: bool):
+    var pose: TransformComponent = owner.get_component("TransformComponent")
+    if pose == nil or pose.owner_id() != owner.object_id() or behavior.owner_id() != owner.object_id():
+        raise "ARP-MOTION-OWNER"
+    var transform_slot: Component = component_by_id(owner, pose.component_id())
+    var behavior_slot: Component = component_by_id(owner, behavior.component_id())
+    if pose_only:
+        pose.set_enabled(active)
+        if transform_slot.is_enabled() != active or not behavior_slot.is_enabled():
+            raise "ARP-MOTION-POSE"
+    else:
+        behavior.set_enabled(active)
+        if behavior_slot.is_enabled() != active or not transform_slot.is_enabled():
+            raise "ARP-MOTION-ENABLED"
+
+def motion_frame(owner: GameObject, frame: int, remove_transform: bool):
+    var count: int = owner.component_count() as int
+    if frame == 0:
+        # This new object has only its mandatory Transform.
+        if count != 1:
+            raise "ARP-MOTION-LAYOUT"
+        if remove_transform:
+            var pose: Component = owner.component_at(0)
+            if not owner.remove_component(pose.component_id()):
+                raise "ARP-MOTION-REQUIRED"
+            raise "ARP-MOTION-UNEXPECTED"
+        attach_motion(owner)
+        return
+    if count != 2:
+        raise "ARP-MOTION-LAYOUT"
+    var motion: Component = owner.component_at(1)
+    if motion == nil:
+        raise "ARP-MOTION-MISSING"
+    if frame == 3:
+        var actor: GameObject = main_scene.find_object(motion.owner_id())
+        if actor == nil or not actor.remove_component(motion.component_id()):
+            raise "ARP-MOTION-REMOVE"
+        # The old component reference is invalid after removal.
+        attach_motion(actor)
+        return
+    var enabled: bool = frame == 2
+    motion.set_enabled(enabled)
+    if motion.is_enabled() != enabled or not owner.is_active():
+        raise "ARP-MOTION-ENABLED"
+
+class RoundLimit(ScriptComponent):
+    seconds: int
+
+    def on_update(self, dt: float):
+        if self.seconds <= 0:
+            raise "ARP-ROUND-DURATION"
+
+def prepare_round(behavior: ScriptBehaviorComponent, seconds: int):
+    var owner: GameObject = main_scene.find_object(behavior.owner_id())
+    if owner == nil:
+        raise "ARP-ROUND-OWNER"
+    var limit: RoundLimit = owner.get_component("RoundLimit")
+    limit.seconds = seconds
+
+def fault_state(behavior: ScriptBehaviorComponent) -> string:
+    if behavior.failed():
+        return behavior.failure_hook()
+    return "ok"
+
+class Mailbox(ScriptComponent):
+    points: int
+
+    def __init__(self):
+        self.points = 0
+
+    def on_event(self, name: string, payload: any):
+        var amount: int = payload as int
+        if name == "forward":
+            var receiver: GameObject = main_scene.find_object_by_name_ref("Receiver")
+            if receiver == nil:
+                raise "ARP-MAIL-MISSING"
+            if not receiver.send_event("credit", amount):
+                raise "ARP-MAIL-QUEUE"
+        elif name == "credit":
+            if amount <= 0:
+                raise "ARP-MAIL-AMOUNT"
+            self.points += amount
+
+def points_for(owner: GameObject) -> int:
+    var box: Mailbox = owner.get_component("Mailbox")
+    return box.points
+
+# Keep shared state on the scene rather than the replaceable object.
+def replace_token(by_self: bool, use_stale: bool) -> int:
+    if by_self:
+        var base: Component = main_scene.create_component("Mailbox")
+        if base == nil:
+            raise "ARP-IDENTITY-MAILBOX"
+    else:
+        var attached: Mailbox = main_scene.add_component("Mailbox")
+        if attached == nil:
+            raise "ARP-IDENTITY-MAILBOX"
+    var board: Mailbox = main_scene.get_component("Mailbox")
+    if board == nil:
+        raise "ARP-IDENTITY-MAILBOX"
+    board.points = 7
+    var token: GameObject = main_scene.create_object_ref("Token")
+    var saved: int = token.object_id() as int
+    token.set_object_name("Collected")
+    var renamed: GameObject = main_scene.find_object(saved)
+    if renamed == nil or main_scene.find_object_by_name_ref("Token") != nil:
+        raise "ARP-IDENTITY-RENAME"
+    if by_self:
+        if not renamed.destroy_self():
+            raise "ARP-IDENTITY-REMOVE"
+    elif not main_scene.destroy_object_ref(renamed):
+        raise "ARP-IDENTITY-REMOVE"
+    var replacement: GameObject = main_scene.create_object_ref("Collected")
+    if main_scene.find_object(saved) != nil or (replacement.object_id() as int) == saved:
+        raise "ARP-IDENTITY-REUSED"
+    var selected: int = replacement.object_id() as int
+    if use_stale:
+        selected = saved
+    if main_scene.find_object(selected) == nil:
+        raise "ARP-IDENTITY-STALE"
+    var retained: Mailbox = main_scene.get_component("Mailbox")
+    return retained.points
+
+# Place a marker on a rotated platform. Return the expected world pose to the host.
+def setup_pose(use_world: bool, wrong_space: bool) -> Transform:
+    var platform: GameObject = main_scene.create_object_ref("Platform")
+    var marker: GameObject = main_scene.create_object_ref("Marker")
+    if not marker.set_parent_object(platform):
+        raise "ARP-POSE-PARENT"
+    var pivot: TransformComponent = platform.get_component("TransformComponent")
+    var mount: TransformComponent = marker.get_component("TransformComponent")
+    if pivot == nil or mount == nil:
+        raise "ARP-POSE-COMPONENT"
+    platform.set_local_xy(10.0, 0.0)
+    pivot.set_local_yaw_pitch(90.0, 0.0)
+    var parent_world: Transform = pivot.world_transform()
+    var target: Transform = marker.local_transform
+    if not use_world:
+        target.set_translation(0.0, 0.0, 2.0)
+        mount.set_local_translation(target.translation)
+        return space.composeTransforms(parent_world, target)
+    target.set_translation(16.0, 0.0, 0.0)
+    if wrong_space:
+        mount.set_local_transform(target)
+    else:
+        var relative: Transform = space.deriveLocalTransform(parent_world, target)
+        mount.set_local_transform(relative)
+    return target
+
+# Project the cursor onto the rail; the slide and turn share the same progress.
+def slide_platform(cursor: Vec3, heading: float, distance: float, roll: Quat) -> float:
+    var rail: Vec3 = Vec3()
+    rail.x = math3d.scalar_cos(heading) * distance
+    rail.y = math3d.scalar_sin(heading) * distance
+    var length: float = math3d.vec3_length(rail)
+    if length <= 0.0:
+        raise "ARP-RAIL-EMPTY"
+    var along: float = math3d.vec3_dot(cursor, math3d.vec3_normalize(rail))
+    var t: float = along / length
+    if t < 0.0 or t > 1.0:
+        raise "ARP-RAIL-OUTSIDE"
+    var delta: Vec3 = math3d.vec3_lerp(Vec3(), rail, t)
+    var base: GameObject = main_scene.find_object_by_name_ref("Platform")
+    var start: Transform = base.local_transform
+    var origin: Vec3 = start.translation
+    base.set_local_xy(origin.x + delta.x, origin.y + delta.y)
+    var pivot: TransformComponent = base.get_component("TransformComponent")
+    var turn: Quat = math3d.quat_slerp(Quat(), roll, t)
+    pivot.set_local_rotation(math3d.quat_mul(turn, start.rotation))
+    return t
+
+def rail_point(move: Mat4, spin: Mat4, offset: Vec3, local: bool) -> Vec3:
+    var basis: Mat4 = math3d.mat4_identity()
+    if not local:
+        basis = math3d.mat4_multiply(move, spin)
+    return math3d.mat4_transform_point(basis, offset)
+
+# Observe actual component callbacks while the parent is inactive.
+class Sign(ScriptComponent):
+    def on_enable(self):
+        trace += "E"
+
+    def on_start(self):
+        trace += "S"
+
+    def on_update(self, dt: float):
+        trace += "U"
+
+    def on_disable(self):
+        trace += "D"
+
+def setup_sign():
+    var dock: GameObject = main_scene.create_object_ref("Dock")
+    var lift: GameObject = main_scene.create_object_ref("Lift")
+    var sign: GameObject = main_scene.create_object_ref("Sign")
+    dock.set_local_xy(10.0, 0.0)
+    lift.set_local_xy(30.0, 0.0)
+    var offset: Transform = sign.local_transform
+    offset.set_translation(2.0, 0.0, 0.0)
+    sign.set_local_transform(offset)
+    if not sign.set_parent_object(dock):
+        raise "ARP-HIERARCHY-ATTACH"
+    sign.add_component("Sign")
+
+def transfer_sign(keep_world: bool, cycle: bool):
+    var dock: GameObject = main_scene.find_object_by_name_ref("Dock")
+    var lift: GameObject = main_scene.find_object_by_name_ref("Lift")
+    var sign: GameObject = dock.child_at(0)
+    if sign == nil:
+        raise "ARP-HIERARCHY-CHILD"
+    if cycle:
+        if not dock.set_parent_object(sign):
+            raise "ARP-HIERARCHY-CYCLE"
+        raise "ARP-HIERARCHY-UNEXPECTED"
+    var before: Transform = sign.world_transform()
+    if not main_scene.reparent_objects(sign, lift):
+        raise "ARP-HIERARCHY-TRANSFER"
+    if keep_world:
+        if not sign.set_world_transform(before):
+            raise "ARP-HIERARCHY-POSE"
+    var dock_count: int = dock.child_count() as int
+    var lift_count: int = lift.child_count() as int
+    if dock_count != 0 or lift_count != 1:
+        raise "ARP-HIERARCHY-COUNT"
+
+def move_lift(active: bool):
+    var sign: GameObject = main_scene.find_object_by_name_ref("Sign")
+    var lift: GameObject = sign.parent_object()
+    if lift == nil:
+        raise "ARP-HIERARCHY-PARENT"
+    lift.set_active(active)
+    if not sign.is_active() or sign.is_active_in_hierarchy() != active:
+        raise "ARP-HIERARCHY-ACTIVE"
+    if active:
+        lift.set_local_xy(35.0, 0.0)
+
+var origin_generation: int = 0
+
+def request_visit():
+    origin_generation = main_scene.main_scene_generation() as int
+    var visit: Scene = main_scene.create_scene("Visit")
+    if visit == nil:
+        raise "ARP-VISIT-FACTORY"
+    if (visit.scene_id_value() as int) == (main_scene.scene_id_value() as int):
+        raise "ARP-VISIT-DUPLICATE"
+    var actor: GameObject = visit.create_object_ref("Actor")
+    attach_motion(actor)
+    if not visit.request_main_scene():
+        raise "ARP-VISIT-REQUEST"
+    # The initial scene is borrowed; the host refuses to release it.
+    if main_scene.destroy_scene(main_scene):
+        raise "ARP-VISIT-OWNERSHIP"
+    if not main_scene.is_main_scene() or visit.is_main_scene():
+        raise "ARP-VISIT-EARLY"
+
+def request_return(visit: Scene):
+    # The module export still refers to its initial scene.
+    if not visit.is_main_scene() or main_scene.is_main_scene():
+        raise "ARP-VISIT-ACTIVE"
+    var active_generation: int = visit.main_scene_generation() as int
+    if active_generation != (main_scene.main_scene_generation() as int) or active_generation != origin_generation + 1:
+        raise "ARP-VISIT-GENERATION"
+    if not main_scene.request_main_scene():
+        raise "ARP-VISIT-RETURN"
+
+def release_visit(visit: Scene):
+    if visit.is_main_scene() or not main_scene.destroy_scene(visit):
+        raise "ARP-VISIT-RELEASE"

@@ -61,7 +61,11 @@ NativeStartupFiles::NativeStartupFiles(
         desc.cancellationPollMs = 10;
         desc.maxDnsAddresses = 16;
         backend = core::makeShared<HttpFileBackend>(std::move(desc));
-    } else
+    } else if (config.source == NativeStartupSource::Sealed && config.sealedBackend
+        && config.directory.empty() && config.baseUrl.empty()
+        && !config.allowObservedBaselineReplace)
+        backend = std::move(config.sealedBackend);
+    else
         throw core::DiagnosticError(diagnostics.configuration);
 
     auto mounts = core::makeShared<MountedFileBackend>(

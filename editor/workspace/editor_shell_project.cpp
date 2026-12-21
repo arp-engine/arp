@@ -8,6 +8,7 @@
 #include "editor/workspace/editor_shell.h"
 
 #include <algorithm>
+#include <chrono>
 #include <system_error>
 
 namespace arp::editor {
@@ -289,7 +290,7 @@ EditorCommandOutcome EditorShell::createProject(const CreateProjectCommand& comm
             written.success ? validated.lastLoad().diagnostics : written.diagnostic;
         return {false, false, EditorDiagnosticCode::ProjectOperationFailed};
     }
-    if (!staging.publish()) {
+    if (!staging.publish(std::chrono::milliseconds(500))) {
         projectDiagnostic_ = staging.diagnostic();
         return {false, false, EditorDiagnosticCode::ProjectOperationFailed};
     }

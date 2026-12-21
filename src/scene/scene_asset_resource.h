@@ -54,6 +54,10 @@ public:
         const SceneComponentFactory&,
         core::pmr::String&,
         SceneExecutionMode) const;
+    // Restore the root of a new runtime Scene whose address has already been
+    // registered with its script services. No child wrapper or root replacement.
+    bool restoreRuntimeRoot(
+        Scene&, resource::ResourceManager&, const SceneComponentFactory&, core::pmr::String&) const;
     GameObjectId instantiateInto(Scene&,
         GameObjectId,
         resource::ResourceManager&,

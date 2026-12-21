@@ -1,0 +1,38 @@
+type: VegetationCatalogAuthoring
+contractVersion: vegetation.catalog.authoring/v1
+resourceId: 3ea4c197-d012-4e64-8f5f-6a415ec2c109
+alias: vegetation/example
+inputContract: static-glb-geometry/v1
+maxSourceBytes: 1048576
+maxTotalSourceBytes: 2097152
+maxImportBytes: 4194304
+maxDecodedBytes: 204
+maxTemplates: 4
+maxVertices: 32
+maxIndices: 64
+maxPrimitives: 4
+maxJsonDepth: 16
+maxJsonValues: 256
+dependencyPackage: materials
+packageBudget:
+  maxResources: 16
+  maxFiles: 64
+  maxFileBytes: 1048576
+  maxTotalFileBytes: 4194304
+  maxDecodedBytes: 1048576
+assets:
+  - assetId: grass-a
+    source: plant.glb
+    role: ground_cover
+    category: ground_cover
+    heightClass: low
+    templateCategory: foliage_grass
+    templateId: 1
+    variantIndex: 0
+    lodIndex: 0
+    metersPerUnit: 2.0
+    baseColor: [0.125, 0.25, 0.5, 1.0]
+    wind: [0.25, 0.5, 0.75]
+    materials:
+      - slot: 0
+        resourceId: 33c5dcdf-4f06-482a-94eb-26baf7c937fb

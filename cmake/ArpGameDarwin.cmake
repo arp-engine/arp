@@ -1,0 +1,27 @@
+# Shared by the SDK producer and find_package(ArpGame). Both sides must
+# declare their target slices: a 64-bit pointer does not distinguish them.
+function(arp_game_check_darwin sdk_archs sdk_minimum error)
+    set(${error} "" PARENT_SCOPE)
+    if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang")
+        set(${error} "ARP-SDK-MACOS-COMPILER: expected AppleClang" PARENT_SCOPE)
+        return()
+    endif()
+    foreach(archs IN ITEMS sdk_archs CMAKE_OSX_ARCHITECTURES)
+        if(NOT "${${archs}}" MATCHES "^(arm64|x86_64|arm64;x86_64|x86_64;arm64)$")
+            set(${error} "ARP-SDK-MACOS-ARCH: specify arm64, x86_64 or both in CMAKE_OSX_ARCHITECTURES" PARENT_SCOPE)
+            return()
+        endif()
+    endforeach()
+    foreach(arch IN LISTS CMAKE_OSX_ARCHITECTURES)
+        if(NOT arch IN_LIST sdk_archs)
+            set(${error} "ARP-SDK-MACOS-ARCH: missing ${arch} in SDK [${sdk_archs}]" PARENT_SCOPE)
+            return()
+        endif()
+    endforeach()
+    set(version "^[1-9][0-9]*[.][0-9]+([.][0-9]+)?$")
+    if(NOT "${sdk_minimum}" MATCHES "${version}"
+            OR NOT "${CMAKE_OSX_DEPLOYMENT_TARGET}" MATCHES "${version}"
+            OR CMAKE_OSX_DEPLOYMENT_TARGET VERSION_LESS sdk_minimum)
+        set(${error} "ARP-SDK-MACOS-DEPLOYMENT: set CMAKE_OSX_DEPLOYMENT_TARGET (SDK minimum ${sdk_minimum})" PARENT_SCOPE)
+    endif()
+endfunction()

@@ -1,12 +1,17 @@
 #pragma once
 #include "2d/scene_component_factory.h"
+#include "2d/scene_contact_batch.h"
 #include "2d/scene_sprite_extractor.h"
 #include "content.h"
 #include "core/math/seeded_random.h"
 #include "core/time/game_clock.h"
 #include "records.h"
 #include "scene/script_component_module.h"
+#include "script/interpreter/vm_profiling.h"
 #include "script/plugin/plugin_runtime_scope.h"
+
+#include <chrono>
+#include <optional>
 
 namespace arp::survivors {
 enum class RunState { Menu, Fighting, Upgrade, Paused, Victory, Defeat };
@@ -46,6 +51,38 @@ struct RunLiveCounts {
     }
 };
 
+// One cursor per nesting level. Allocator counters are process-wide deltas, not ownership.
+struct CombatProfile {
+    struct Phase {
+        double milliseconds = 0;
+        std::uint64_t allocations = 0;
+        std::uint64_t visits = 0;
+        std::optional<std::uint64_t> threadCpu100ns = 0;
+        std::optional<std::uint64_t> threadCycles = 0;
+    };
+
+    class Cursor {
+    public:
+        void begin();
+        void end(Phase&);
+
+    private:
+        using Clock = std::chrono::steady_clock;
+        Clock::time_point start_{};
+        std::uint64_t allocations_ = 0;
+        std::optional<std::uint64_t> cpuStart_;
+        std::optional<std::uint64_t> cycleStart_;
+    };
+
+    Phase gameplay, extract, packet, submit;
+    Phase packetPlan, packetPublish, packetBuild;
+    Phase variable, prepare, fixedScene, physics, sync, events;
+    std::uint64_t shapeCasts = 0, minCastsPerStep = 0, maxCastsPerStep = 0;
+    std::optional<script::VmTimingScope::Totals> fixedScript;
+    script::VmTimingScope::Entries entries{&core::defaultCpuMemoryResource()};
+    bool report() const;
+};
+
 // Platform host schedules Scene and native systems; attached script components own gameplay.
 class GameRun final {
 public:
@@ -54,7 +91,8 @@ public:
         Rules&,
         const GameConfig&,
         std::uint64_t,
-        audio::AudioSystem*);
+        audio::AudioSystem*,
+        const scene::SceneAssetResource* authoredScene = nullptr);
 
     ~GameRun()
     {
@@ -68,13 +106,14 @@ public:
         return diagnostic_.empty() && world_ && world_->valid() && !state_.is_undefined();
     }
 
-    bool update(const RunInput&, double, bool autopilot = false);
+    bool update(const RunInput&, double, bool autopilot = false, CombatProfile* profile = nullptr);
+    void prepareScriptTiming(CombatProfile&) const;
     bool extract(core::Vec2, float);
     bool populateStress();
 
     RunTelemetry telemetry() const { return telemetry_; }
 
-    const auto& items() const { return items_; }
+    const auto& items() const { return extractor_.items(); }
 
     const auto& diagnostic() const { return diagnostic_; }
 
@@ -122,6 +161,16 @@ private:
     bool call(const char*, std::initializer_list<script::Value> args = {});
     bool refresh();
     bool hostUpdate(const RunInput&);
+
+    // One entry per participating object, preserving body-before-canvas order.
+    struct StepBinding {
+        physics2d::RigidBody2DComponent* body;
+        scene2d::ScreenCanvas2DComponent* canvas;
+    };
+
+    bool refreshStepBindings();
+    core::pmr::Vector<StepBinding> stepBindings_;
+    std::uint64_t bindingRevision_ = 0;
     core::SharedPtr<physics2d::PhysicsWorld2D> world_;
     scene2d::TileMapRuntime tiles_;
     core::SeededRandom random_;
@@ -130,9 +179,8 @@ private:
     script::ScriptComponentModule module_;
     core::SharedPtr<scene::SceneComponentFactory> factory_;
     scene2d::SceneSpriteExtractor extractor_;
-    std::uint32_t objectBudget_ = 0, componentBudget_ = 0, drawBudget_ = 0;
-    core::pmr::Vector<scene2d::SpriteDrawItem> items_;
-    core::pmr::Vector<scene::ScriptPhysicsEvent> physicsEvents_;
+    std::uint32_t objectBudget_ = 0, componentBudget_ = 0;
+    physics2d::SceneContactBatch physicsEvents_;
     script::Value state_, result_;
     core::pmr::Vector<script::Value> arguments_;
     core::GameClock clock_{1.0 / 60, 4};

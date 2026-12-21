@@ -59,7 +59,7 @@ if(NOT ARP_SCRIPT_AOT_ONLY_RELEASE)
     add_custom_command(
         OUTPUT "${http_aot_dir}/http_server.gen.cpp" "${http_aot_dir}/script_aot_v5.gen.h"
         COMMAND $<TARGET_FILE:arp_script_http_server_smoke> --generate-aot "${http_aot_dir}"
-        DEPENDS arp_script_http_server_smoke examples/network/http_server.arp
+        DEPENDS arp_script_http_server_smoke skills/arp-network/examples/http_server.arp
         VERBATIM)
     arp_http_test(arp_script_http_server_aot_smoke tests/smoke/script_http_server_smoke.cpp)
     target_sources(arp_script_http_server_aot_smoke PRIVATE "${http_aot_dir}/http_server.gen.cpp")

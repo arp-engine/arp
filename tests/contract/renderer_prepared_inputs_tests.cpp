@@ -50,6 +50,80 @@ void atlasRowPacking()
         !renderer::packRgba8TextureRows(atlas.data(), atlas.size(), 2u, 2u, 2u * pitch).success());
 }
 
+void graphAtlasRowRequests()
+{
+    auto device = rhi::createNullDevice();
+    tests::SubmissionOutcomeQueue queue(device->queue());
+    tests::CapabilityOverrideDevice observed(*device, nullptr);
+    observed.overrideQueue(&queue);
+    constexpr auto pitch = rhi::kTextureUploadRowPitchAlignment;
+    std::array<std::uint8_t, 3 * 5 * 4> pixels{};
+    auto packed = renderer::packRgba8TextureRows(pixels.data(), pixels.size(), 3, 5, 5 * pitch);
+    assert(packed.success());
+    auto narrow = renderer::packRgba8TextureRows(pixels.data(), 2 * 5 * 4, 2, 5, 5 * pitch);
+    assert(narrow.success() && narrow.pixels.size() == packed.pixels.size());
+    {
+        auto candidate = core::shareUnique(device
+                ->createTexture({"PaddedParticle",
+                    {3, 4, 1},
+                    rhi::TextureFormat::Rgba8Unorm,
+                    rhi::TextureUsage::Sampled | rhi::TextureUsage::CopyDst,
+                    rhi::MemoryUsage::GpuOnly,
+                    rhi::ResourceState::Undefined})
+                .takeValue());
+        const auto attempts = queue.attempts;
+        const auto upload = [&](std::uint32_t rows) {
+            return renderer::uploadTextureRgba8Graph(
+                observed, candidate, packed.pixels, 3, 4, pitch, rows);
+        };
+        assert(upload(3).diagnostics == "RGBA8-GRAPH-LAYOUT");
+        assert(upload(4).diagnostics == "RGBA8-GRAPH-LAYOUT");
+        assert(queue.attempts == attempts);
+        assert(upload(5).success && candidate->state() == rhi::ResourceState::ShaderRead);
+        assert(queue.attempts == attempts + 1);
+    }
+    for (const auto format : {rhi::TextureFormat::Rgba8Unorm, rhi::TextureFormat::Rgba8UnormSrgb}) {
+        for (const auto rows : {0u, 1u, 2u, 5u, 6u}) {
+            auto candidate = core::shareUnique(device
+                    ->createTexture({"GraphRows",
+                        {3, 5, 1},
+                        format,
+                        rhi::TextureUsage::Sampled | rhi::TextureUsage::CopyDst,
+                        rhi::MemoryUsage::GpuOnly,
+                        rhi::ResourceState::Undefined})
+                    .takeValue());
+            core::SharedPtr<const rhi::GpuCompletion> completion;
+            const auto attempts = queue.attempts;
+            const auto mismatch =
+                renderer::uploadTextureRgba8Graph(observed, candidate, narrow, &completion, rows);
+            assert(!mismatch.success && mismatch.diagnostics == "RGBA8-GRAPH-LAYOUT");
+            assert(!completion && queue.attempts == attempts);
+            packed.pixels.pop_back();
+            assert(
+                !renderer::uploadTextureRgba8Graph(observed, candidate, packed, &completion, rows)
+                    .success);
+            assert(!completion && queue.attempts == attempts);
+            packed.pixels.push_back(0);
+            queue.reject = true;
+            const auto rejected =
+                renderer::uploadTextureRgba8Graph(observed, candidate, packed, &completion, rows);
+            assert(!rejected.success && rejected.diagnostics == "test-submit-rejected");
+            assert(!completion && candidate->state() == rhi::ResourceState::Undefined);
+            queue.reject = false;
+            queue.failAfterAcceptance = rows == 2;
+            const auto uploaded =
+                renderer::uploadTextureRgba8Graph(observed, candidate, packed, &completion, rows);
+            assert(uploaded.success != queue.failAfterAcceptance);
+            if (queue.failAfterAcceptance)
+                assert(uploaded.diagnostics == "test-post-submit-report-failed");
+            assert(completion && completion->completed());
+            assert(candidate->state() == rhi::ResourceState::ShaderRead);
+            assert(queue.lastCommandCount == 4u + (rows && rows < 5u ? 1u + 4u / rows : 1u));
+            queue.failAfterAcceptance = false;
+        }
+    }
+}
+
 void explicitAtlasRowRequests()
 {
     auto device = rhi::createNullDevice();
@@ -607,6 +681,7 @@ int main(int argc, char** argv)
 {
     atlasRowPacking();
     explicitAtlasRowRequests();
+    graphAtlasRowRequests();
     assert(argc >= 2);
     const bool http = std::strcmp(argv[1], "--http") == 0;
     const std::filesystem::path root = http ? ARP_PREPARED_FIXTURE_DIR : argv[1];

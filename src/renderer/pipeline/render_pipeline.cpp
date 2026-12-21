@@ -2,6 +2,7 @@
 
 #include "core/memory/cpu_allocator.h"
 #include "renderer/render_frame.h"
+#include "renderer/ui/gui_renderer.h"
 
 #include <stdexcept>
 #include <utility>
@@ -124,6 +125,7 @@ RendererResult RenderPipeline::composeGraph(render_graph::FrameGraph& graph,
     if (frameFeatures.particlesWithColor) {
         auto particles = graph.addPass("Particles");
         particles.read(backbuffer, rhi::ResourceState::ColorAttachment);
+        frameFeatures.particleInputs.declareSampledReads(graph, particles);
         writeColorAttachment(particles, backbuffer)
             .execute([&graph, backbuffer, callback = std::move(frameFeatures.particlesWithColor)](
                          render_graph::RenderContext& graphContext) {
@@ -134,6 +136,11 @@ RendererResult RenderPipeline::composeGraph(render_graph::FrameGraph& graph,
     if (frameFeatures.gui) {
         auto gui = graph.addPass("Gui");
         gui.read(backbuffer, rhi::ResourceState::ColorAttachment);
+        if (frameFeatures.guiInputs) {
+            const auto inputs = frameFeatures.guiInputs->declareGraphInputs(graph, gui);
+            if (!inputs.success)
+                return inputs;
+        }
         writeColorAttachment(gui, backbuffer).execute(std::move(frameFeatures.gui));
     }
 

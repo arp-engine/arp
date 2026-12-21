@@ -73,6 +73,10 @@ public:
         return renderContextIdentity_;
     }
 
+    // Valid only within this Scene lifetime. Membership and traversal order,
+    // not transforms, activation or component enablement.
+    std::uint64_t structureRevision() const noexcept { return structureRevision_; }
+
     // Domain plugins install an allow-listed native component factory during
     // runtime setup. Script calls still invoke GameObject directly; this is
     // not a script service/facade dispatch path.
@@ -208,12 +212,36 @@ public:
         const arp::core::pmr::Vector<ScriptPhysicsEvent>& events,
         const SceneUpdateOptions& options);
     SceneTraversalSnapshot extractTraversalSnapshot(const SceneTraversalOptions& options);
+    // Replaces the caller's snapshot, retaining its node capacity even on a budget failure.
+    bool refreshTraversalSnapshot(
+        const SceneTraversalOptions& options, SceneTraversalSnapshot& destination);
+
+    // Synchronous read-only extraction. Resolve the entire hierarchy before
+    // the first callback so sibling transforms are current. Do not retain
+    // borrowed objects or transforms after the visit.
+    template <class Visitor> bool visitRenderObjects(std::size_t maxNodes, Visitor&& visit)
+    {
+        if (!refreshTraversal(maxNodes))
+            return false;
+        const auto revision = renderContextIdentity_->revision();
+        for (const auto& entry : traversal_) {
+            if (!entry.activeInHierarchy)
+                continue;
+            const auto& object = static_cast<const GameObject&>(*entry.object);
+            if (!visit(object, object.transform().worldTransform())
+                || renderContextIdentity_->revision() != revision)
+                return false;
+        }
+        return true;
+    }
 
 private:
     friend class GameObject;
     friend class Component;
+    friend class ScriptBehaviorComponent;
 
     void invalidateRenderContexts();
+    void invalidateStructure();
 
     void requireIdentityIdle() const;
     ComponentId allocateComponentId();
@@ -221,14 +249,9 @@ private:
     GameObject* requireMutableObject(GameObjectId objectId);
     bool parentChainContains(GameObjectId startParentId, GameObjectId childId) const;
     Transform computeWorldTransform(GameObjectId objectId) const;
-    bool collectTraversal(GameObject& object,
-        const Transform& parentWorld,
-        bool parentActiveInHierarchy,
-        const SceneTraversalOptions& options,
-        arp::core::pmr::Vector<SceneTraversalNode>& nodes);
-    bool collectUpdateOrder(GameObject& object,
-        const SceneUpdateOptions& options,
-        arp::core::pmr::Vector<GameObject*>& objects);
+    bool collectTraversalOrder(GameObject& object, std::size_t parent, std::size_t maximum);
+    bool prepareTraversalOrder(std::size_t maximum);
+    bool refreshTraversal(std::size_t maximum);
     SceneUpdateResult dispatch(const SceneUpdateOptions& options, bool fixed);
     void flushDestroyed(const SceneUpdateContext& context);
     void markDestroyed(GameObject& object);
@@ -254,10 +277,33 @@ private:
 
     arp::core::pmr::Map<arp::core::pmr::String, ScriptFactory> scriptFactories_;
     bool dispatching_ = false, shuttingDown_ = false;
+    bool destructionPending_ = false;
+    bool lifecycleDirty_ = true;
     bool restoringIdentity_ = false;
     std::size_t restorationDepth_ = 0;
-    arp::core::pmr::Vector<GameObject*> updateObjects_;
-    arp::core::pmr::Vector<Component*> updateComponents_;
+
+    // The scene owns both pointers. A structural edit invalidates the next
+    // dispatch, never the snapshot currently being walked by callbacks.
+    struct ScheduledComponent {
+        Component* component;
+        ScriptBehaviorComponent* script;
+        Component::UpdateHooks updates;
+    };
+
+    // DFS parent indices are valid only for the current structure. Component
+    // dispatch keeps its own snapshot across structural edits inside hooks.
+    struct TraversalEntry {
+        GameObject* object;
+        std::size_t parent;
+        bool activeInHierarchy;
+    };
+
+    std::uint64_t structureRevision_ = 1;
+    std::uint64_t traversalRevision_ = 0;
+    std::uint64_t scheduleRevision_ = 0;
+    arp::core::pmr::Vector<TraversalEntry> traversal_;
+    arp::core::pmr::Vector<ScheduledComponent> updateComponents_;
+    arp::core::pmr::Vector<Component*> eventComponents_;
     std::size_t maxEvents_ = 0;
     arp::core::pmr::Vector<SceneEvent> events_, dispatchEvents_;
 };

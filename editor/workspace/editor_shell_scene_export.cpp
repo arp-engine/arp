@@ -1,4 +1,7 @@
+#include "editor/workspace/editor_scene_script_codec.h"
+#include "editor/workspace/editor_scene_script_policy.h"
 #include "editor/workspace/editor_shell.h"
+#include "scene/script_component_persistence.h"
 
 namespace arp::editor {
 
@@ -48,8 +51,37 @@ EditorCommandOutcome EditorShell::exportScene(std::string_view relativeDirectory
     ProjectSceneAuthoring::Snapshot snapshot;
     const auto factory = ProjectSceneAuthoring::factory(
         projectResources_.manager(), projectResources_.physicsWorld2D(), projectDiagnostic_);
+    core::SharedPtr<script::ScriptComponentModule> module;
+    const auto catalog = sceneDocument_.scriptCatalog();
+    if (factory && catalog) {
+        const auto& modules = catalog->modules();
+        const auto& entries = modules.entries();
+        if (modules.isHybrid() || entries.size() != 1
+            || !modules.matchesManifest(*projectManifest_)) {
+            projectDiagnostic_ = "EDITOR-SCENE-EXPORT-SCRIPT-PROFILE-UNSUPPORTED";
+            return {false, false, EditorDiagnosticCode::ProjectOperationFailed};
+        }
+        auto inputs = EditorSceneScriptPolicy::inputs(projectRoot(), *projectManifest_);
+        inputs.sources = sceneDocument_.retainedScriptSources();
+        if (!EditorSceneScriptCodec::contentHash(sceneDocument_, inputs, hash, projectDiagnostic_))
+            return {false, false, EditorDiagnosticCode::ProjectOperationFailed};
+        const auto& scene = sceneDocument_.scene();
+        if (std::any_of(
+                scene.components().begin(), scene.components().end(), [&](const auto& item) {
+                    return item.get() != &scene.transform();
+                })) {
+            projectDiagnostic_ = "EDITOR-SCENE-EXPORT-ROOT-COMPONENTS-UNSUPPORTED";
+            return {false, false, EditorDiagnosticCode::ProjectOperationFailed};
+        }
+        module = entries.front().module;
+        if (!script::registerScriptComponentPersistence(*factory, module)) {
+            projectDiagnostic_ = "EDITOR-SCENE-EXPORT-SCRIPT-PERSISTENCE";
+            return {false, false, EditorDiagnosticCode::ProjectOperationFailed};
+        }
+    }
     if (!factory
-        || !EditorSceneAuthoringCodec::contentHash(sceneDocument_, hash, projectDiagnostic_)
+        || (!catalog
+            && !EditorSceneAuthoringCodec::contentHash(sceneDocument_, hash, projectDiagnostic_))
         || !ProjectSceneAuthoring::snapshot(
             sceneDocument_.scene(), *factory, id, snapshot, projectDiagnostic_)
         || !sceneExport_.start(projectRoot(),
@@ -59,7 +91,8 @@ EditorCommandOutcome EditorShell::exportScene(std::string_view relativeDirectory
             hash,
             std::move(snapshot),
             projectDiagnostic_,
-            &result.snapshot.sceneExportTask))
+            &result.snapshot.sceneExportTask,
+            std::move(module)))
         return {false, false, EditorDiagnosticCode::ProjectOperationFailed};
     // Acceptance changes observable task/busy state, not the authoring save point.
     result.snapshot.sceneExportPending = true;

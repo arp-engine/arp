@@ -115,7 +115,8 @@ public:
     RigidBody2DComponent(core::SharedPtr<PhysicsWorld2D> world,
         BodyDesc desc,
         ComponentUsage usage = ComponentUsage::Simulation)
-        : world_(std::move(world)), desc_(desc), usage_(requireComponentUsage(usage))
+        : Component(UpdateHooks{}), world_(std::move(world)), desc_(desc),
+          usage_(requireComponentUsage(usage))
     {
         if (usage_ == ComponentUsage::Authoring)
             if (const auto* diagnostic = validateBodyDesc(desc_))
@@ -124,7 +125,7 @@ public:
 
     explicit RigidBody2DComponent(
         core::SharedPtr<PhysicsWorld2D> world, ComponentUsage usage = ComponentUsage::Simulation)
-        : world_(std::move(world)), usage_(requireComponentUsage(usage))
+        : Component(UpdateHooks{}), world_(std::move(world)), usage_(requireComponentUsage(usage))
     {}
     AFUNC()
 
@@ -165,6 +166,13 @@ public:
             throw std::runtime_error("ARP-PHYSICS2D-BODY-STALE");
         return result;
     }
+
+    // Script callers can reuse a vector without boxing a BodyState and
+    // projecting a second reflected object. Failure leaves output untouched.
+    AFUNC()
+
+    void position_into(core::Vec2& output) const { output = body_state().position; }
+
     AFUNC()
     Collider2DComponent* add_collider(const ShapeDesc& desc);
 

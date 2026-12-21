@@ -1,4 +1,6 @@
 #include "renderer/particles/particle_renderer.h"
+#include "renderer/render_graph/compiled_frame_graph.h"
+#include "renderer/scene_2d_pipeline.h"
 #include "rhi/backends/null/null_backend.h"
 #include "tests/fixtures/capability_override_device.h"
 #include "tests/fixtures/prepared_particle_input.h"
@@ -680,6 +682,31 @@ void recordThirtySourceIndependentFrames()
     const auto beforeWarm = device->queue().submitCount();
     assert(renderer.prepareFrame(input, preparationDesc(), later).success);
     assert(device->queue().submitCount() == beforeWarm);
+    {
+        render_graph::FrameGraph graph(observed);
+        graph.setPassCullingEnabled(false);
+        const auto target = graph.importTexture(device
+                ->createTexture({"ParticleBackbuffer",
+                    {desc.extent.width, desc.extent.height, 1},
+                    desc.colorFormat,
+                    rhi::TextureUsage::RenderAttachment,
+                    rhi::MemoryUsage::GpuOnly,
+                    rhi::ResourceState::Present})
+                .takeValue());
+        Scene2DRenderPipeline pipeline({});
+        RenderPipelineFrameFeatures features;
+        features.particleInputs = prepared;
+        features.particlesWithColor = [](render_graph::RenderContext&,
+                                          const RenderGraphColorTargetContext&) {};
+        assert(pipeline.composeGraph(graph, target, {}, std::move(features)).success);
+        const auto compiled = graph.compile();
+        assert(compiled.passes().front().name == "Particles");
+        const auto& uses = compiled.passResourceUses().front();
+        assert(std::count_if(uses.begin(), uses.end(), [](const auto& use) {
+            return use.access == render_graph::ResourceAccess::Read
+                && use.state == rhi::ResourceState::ShaderRead;
+        }) == 4);
+    }
     input = {};
     const auto writesBefore = observed.bufferWriteAttempts();
     observed.failDescriptorWrites();
@@ -712,8 +739,9 @@ void recordThirtySourceIndependentFrames()
                 auto pass = context.commands().beginRenderPass(clear);
                 assert(pass && pass.value()->end().ok());
             });
-        graph.addPass("OwnedParticleFrame")
-            .write(target, rhi::ResourceState::ColorAttachment)
+        auto particlePass = graph.addPass("OwnedParticleFrame");
+        prepared.declareSampledReads(graph, particlePass);
+        particlePass.write(target, rhi::ResourceState::ColorAttachment)
             .execute([prepared, &renderer, &graph, target, frame, &desc](
                          render_graph::RenderContext& context) {
                 RenderFrameContext view;
@@ -730,7 +758,24 @@ void recordThirtySourceIndependentFrames()
                         stderr, "prepared particle record: %s\n", recorded.diagnostics.c_str());
                 assert(recorded.success);
             });
-        graph.execute();
+        const auto compiled = graph.compile();
+        assert(compiled.passes().back().name == "OwnedParticleFrame");
+        unsigned images = 0, white = 0, depth = 0;
+        for (const auto& use : compiled.passResourceUses().back()) {
+            if (use.state != rhi::ResourceState::ShaderRead)
+                continue;
+            assert(use.access == render_graph::ResourceAccess::Read);
+            if (use.resourceName == "PreparedParticleImage")
+                ++images;
+            else if (use.resourceName == "ParticleFallbackWhiteTexture")
+                ++white;
+            else if (use.resourceName == "ParticleDepthFallbackTexture")
+                ++depth;
+            else
+                assert(false);
+        }
+        assert(images == 2 && white == 1 && depth == 1);
+        graph.execute(compiled);
     }
     assert(device->queue().submitCount() == before + 30);
     assert(observed.bufferWriteAttempts() == writesBefore && observed.descriptorWriteMask() == 0);

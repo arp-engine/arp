@@ -37,13 +37,14 @@ public:
     {}
 
     SpriteAnimationComponent(resource::ResourceManager* resources, std::uint32_t events)
-        : animator_(events), speed_(1), paused_(false), eventBudget_(events), resources_(resources)
+        : Component(UpdateHooks{false, true, false}), animator_(events), speed_(1), paused_(false),
+          eventBudget_(events), resources_(resources)
     {}
 
     SpriteAnimationComponent(
         core::SharedCallback<resource::ResourceManager*()> provider, std::uint32_t events)
-        : animator_(events), speed_(1), paused_(false), eventBudget_(events),
-          resourcesProvider_(std::move(provider)),
+        : Component(UpdateHooks{false, true, false}), animator_(events), speed_(1), paused_(false),
+          eventBudget_(events), resourcesProvider_(std::move(provider)),
           resources_(resourcesProvider_ ? resourcesProvider_() : nullptr)
     {}
     AFUNC()

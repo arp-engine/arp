@@ -17,29 +17,36 @@ public:
         items_.reserve(capacity);
     }
 
-    bool extract(const scene::Scene& scene, const scene::SceneTraversalSnapshot& snapshot)
+    bool extract(const scene::Scene& scene,
+        const scene::SceneTraversalSnapshot& snapshot,
+        const core::pmr::Vector<SpriteDrawItem>* prefix = nullptr)
     {
-        items_.clear();
-        diagnostic_ = nullptr;
         if (!snapshot.ok())
             return fail("ARP-2D-SNAPSHOT-INVALID");
+        if (!begin(prefix))
+            return false;
         for (const auto& node : snapshot.nodes()) {
             if (!node.activeInHierarchy)
                 continue;
             auto* object = scene.findObject(node.objectId);
             if (!object)
                 return fail("ARP-2D-SNAPSHOT-OBJECT-MISSING");
-            scene::RenderExtractContext context{object, &node.worldTransform, true};
-            std::uint64_t ordinal = 0;
-            for (const auto& component : object->components()) {
-                if (++ordinal > UINT16_MAX || object->id().value() > UINT32_MAX)
-                    return fail("ARP-2D-EXTRACT-ID-RANGE");
-                extractionId_ = (object->id().value() << 32) | (ordinal << 16);
-                component->extract(context, *this);
-                if (diagnostic_)
-                    return false;
-            }
+            if (!extractObject(*object, node.worldTransform))
+                return false;
         }
+        return true;
+    }
+
+    bool extractLive(scene::Scene& scene,
+        std::size_t maxNodes,
+        const core::pmr::Vector<SpriteDrawItem>* prefix = nullptr)
+    {
+        if (!begin(prefix))
+            return false;
+        if (!scene.visitRenderObjects(maxNodes, [this](const auto& object, const auto& world) {
+                return extractObject(object, world);
+            }))
+            return fail(diagnostic_ ? diagnostic_ : "ARP-2D-SNAPSHOT-INVALID");
         return true;
     }
 
@@ -48,6 +55,35 @@ public:
     const char* diagnostic() const { return diagnostic_; }
 
 private:
+    bool begin(const core::pmr::Vector<SpriteDrawItem>* prefix)
+    {
+        items_.clear();
+        diagnostic_ = nullptr;
+        if (!prefix)
+            return true;
+        if (prefix == &items_)
+            return fail("ARP-2D-EXTRACT-PREFIX-ALIAS");
+        if (prefix->size() > capacity_)
+            return fail("ARP-2D-EXTRACT-CAPACITY");
+        items_.insert(items_.end(), prefix->begin(), prefix->end());
+        return true;
+    }
+
+    bool extractObject(const scene::GameObject& object, const scene::Transform& world)
+    {
+        scene::RenderExtractContext context{&object, &world, true};
+        std::uint64_t ordinal = 0;
+        for (const auto& component : object.components()) {
+            if (++ordinal > UINT16_MAX || object.id().value() > UINT32_MAX)
+                return fail("ARP-2D-EXTRACT-ID-RANGE");
+            extractionId_ = (object.id().value() << 32) | (ordinal << 16);
+            component->extract(context, *this);
+            if (diagnostic_)
+                return false;
+        }
+        return true;
+    }
+
     bool fail(const char* id)
     {
         diagnostic_ = id;
@@ -88,7 +124,8 @@ private:
             return;
         }
         if (payload.typeId == "scene2d.particle-sprites/1") {
-            if (!payload.data || !context.owner || context.owner->id().value() > UINT32_MAX) {
+            if (!payload.data || !context.owner || !context.worldTransform
+                || context.owner->id().value() > UINT32_MAX) {
                 fail("ARP-2D-PARTICLE-EXTRACT-CONTRACT");
                 return;
             }
@@ -106,6 +143,8 @@ private:
                 item.world.scale = {particle.size, particle.size, 1};
                 item.world.rotation = {
                     0, 0, std::sin(particle.rotation * .5f), std::cos(particle.rotation * .5f)};
+                if (emitter.space() == ParticleSpace2D::OwnerLocal)
+                    item.world = scene::composeTransforms(*context.worldTransform, item.world);
                 item.color = {
                     particle.color.r, particle.color.g, particle.color.b, particle.color.a};
                 item.sorting = {emitter.layer(), emitter.order(), false, 0, id++};

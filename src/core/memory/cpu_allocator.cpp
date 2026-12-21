@@ -1,6 +1,7 @@
 #include "core/memory/cpu_allocator.h"
 
 #include "core/memory/atomic_capacity.h"
+#include "core/memory/scoped_cpu_charge.h"
 
 #include <algorithm>
 #include <array>
@@ -208,8 +209,28 @@ RawCpuAllocationBackend& defaultRawAllocationBackend()
     return *backend;
 }
 
+#if defined(_WIN32) && defined(__MINGW32__)
+// These private recorder and ledger locks only need exclusive, nonrecursive
+// ownership. Avoid winpthreads mutex setup and dispatch on each allocation.
+class AllocationMutex final {
+public:
+    AllocationMutex() = default;
+    AllocationMutex(const AllocationMutex&) = delete;
+    AllocationMutex& operator=(const AllocationMutex&) = delete;
+
+    void lock() noexcept { AcquireSRWLockExclusive(&lock_); }
+
+    void unlock() noexcept { ReleaseSRWLockExclusive(&lock_); }
+
+private:
+    SRWLOCK lock_ = SRWLOCK_INIT;
+};
+#else
+using AllocationMutex = std::mutex;
+#endif
+
 struct StatsRecorder {
-    mutable std::mutex mutex;
+    mutable AllocationMutex mutex;
     CpuMemoryStats stats;
     std::string lastFailureDiagnostics;
 };
@@ -290,7 +311,7 @@ void recordFailure(CpuMemoryStats& stats,
 CpuAllocationResult failAllocation(
     StatsRecorder& recorder, const CpuAllocationDesc& desc, const std::string& diagnostics)
 {
-    std::lock_guard<std::mutex> lock(recorder.mutex);
+    std::lock_guard lock(recorder.mutex);
     recordFailure(recorder.stats, recorder.lastFailureDiagnostics, desc.intent, diagnostics);
     return CpuAllocationResult{nullptr, diagnostics};
 }
@@ -345,7 +366,7 @@ struct AllocationLedger final {
             AllocationLedgerRecord record;
         };
 
-        std::mutex mutex;
+        AllocationMutex mutex;
         std::vector<Entry, AllocationLedgerAllocator<Entry>> allocations;
 
         auto lowerBound(std::uintptr_t address) noexcept
@@ -407,15 +428,15 @@ struct AllocationLedger final {
     CpuAllocationChargeInfo inspect(std::uintptr_t address, bool exact) noexcept
     {
         auto& small = smallRegion(address);
-        std::lock_guard<std::mutex> smallLock(small.mutex);
+        std::lock_guard smallLock(small.mutex);
         if (auto result = small.inspect(address, exact); result.found)
             return result;
         auto& local = region(address);
-        std::lock_guard<std::mutex> lock(local.mutex);
+        std::lock_guard lock(local.mutex);
         if (auto result = local.inspect(address, exact); result.found)
             return result;
         // Writers acquire only the bucket that owns the record.
-        std::lock_guard<std::mutex> spanningLock(spanning.mutex);
+        std::lock_guard spanningLock(spanning.mutex);
         return spanning.inspect(address, exact);
     }
 };
@@ -440,7 +461,7 @@ bool registerAllocationLedger(
             return false;
         const auto address = reinterpret_cast<std::uintptr_t>(allocation);
         auto& bucket = ledger->bucket(address, sizeBytes);
-        std::lock_guard<std::mutex> lock(bucket.mutex);
+        std::lock_guard lock(bucket.mutex);
         const auto position = bucket.lowerBound(address);
         if (position != bucket.allocations.end() && position->address == address)
             return false;
@@ -458,7 +479,7 @@ void unregisterAllocationLedger(void* allocation, std::size_t sizeBytes) noexcep
         return;
     const auto address = reinterpret_cast<std::uintptr_t>(allocation);
     auto& bucket = ledger->bucket(address, sizeBytes);
-    std::lock_guard<std::mutex> lock(bucket.mutex);
+    std::lock_guard lock(bucket.mutex);
     const auto found = bucket.lowerBound(address);
     if (found != bucket.allocations.end() && found->address == address)
         bucket.allocations.erase(found);
@@ -472,7 +493,7 @@ void updateAllocationLedgerQuota(
         return;
     const auto address = reinterpret_cast<std::uintptr_t>(allocation);
     auto& bucket = ledger->bucket(address, sizeBytes);
-    std::lock_guard<std::mutex> lock(bucket.mutex);
+    std::lock_guard lock(bucket.mutex);
     const auto found = bucket.lowerBound(address);
     if (found != bucket.allocations.end() && found->address == address)
         found->record.quota = quota;
@@ -581,6 +602,20 @@ CpuAllocationChargeInfo inspectCpuAllocationContaining(const void* address) noex
     return ledger->inspect(reinterpret_cast<std::uintptr_t>(address), false);
 }
 
+bool CpuMemoryQuotaLease::acquireReplacement(const void* allocation, std::size_t bytes) noexcept
+{
+    const auto& thread = currentAllocationThreadState();
+    if (charged() || thread.prechargeScope || thread.group || bytes == 0)
+        return false;
+    const auto charge = inspectCpuAllocationCharge(allocation);
+    if (!charge.found || charge.sizeBytes != bytes)
+        return false;
+    const auto& original = headerFromAllocation(const_cast<void*>(allocation))->quota;
+    if (thread.quotaScope ? !thread.quotaScope->matchesQuota(original) : original.use_count() != 0)
+        return false;
+    return !original || acquire(original, bytes);
+}
+
 bool cpuAllocationOverlapsQuotaOwner(
     const void* exactAllocation, const std::shared_ptr<CpuMemoryQuota>& quota) noexcept
 {
@@ -631,6 +666,21 @@ CpuMemoryQuotaScope::CpuMemoryQuotaScope(std::shared_ptr<CpuMemoryQuota> quota) 
 CpuMemoryQuotaScope::~CpuMemoryQuotaScope()
 {
     currentAllocationThreadState().quotaScope = previous_;
+}
+
+ScopedCpuCharge::ScopedCpuCharge(
+    const CpuMemoryQuotaScope* enclosing, const SharedPtr<CpuMemoryQuota>& expected) noexcept
+{
+    const auto* current = currentAllocationThreadState().quotaScope;
+    if (!current)
+        return;
+    if (current == enclosing && current->matchesQuota(expected)) {
+        quota_ = expected.get();
+    } else {
+        // A nested caller may have selected a different quota, including null.
+        pinned_ = currentCpuMemoryQuota();
+        quota_ = pinned_.get();
+    }
 }
 
 CpuQuotaPrechargedAllocationScope::CpuQuotaPrechargedAllocationScope(
@@ -804,7 +854,7 @@ CpuAllocationResult DefaultCpuAllocator::allocate(const CpuAllocationDesc& desc)
     }
 
     {
-        std::lock_guard<std::mutex> lock(impl_->recorder.mutex);
+        std::lock_guard lock(impl_->recorder.mutex);
         recordAllocation(impl_->recorder.stats, desc);
     }
     return CpuAllocationResult{
@@ -822,7 +872,7 @@ void DefaultCpuAllocator::deallocate(void* ptr, const CpuAllocationDesc& desc) n
     auto* trailer = trailerFromAllocation(ptr);
     if (trailer->magic != kAllocationHeaderMagic
         || (trailer->group == nullptr && !headerFromAllocation(ptr)->raw)) {
-        std::lock_guard<std::mutex> lock(impl_->recorder.mutex);
+        std::lock_guard lock(impl_->recorder.mutex);
         recordFailure(impl_->recorder.stats,
             impl_->recorder.lastFailureDiagnostics,
             desc.intent,
@@ -847,7 +897,7 @@ void DefaultCpuAllocator::deallocate(void* ptr, const CpuAllocationDesc& desc) n
     trailer->magic = 0u;
 
     {
-        std::lock_guard<std::mutex> lock(impl_->recorder.mutex);
+        std::lock_guard lock(impl_->recorder.mutex);
         recordDeallocation(impl_->recorder.stats, sizeBytes, intent);
     }
     if (quota != nullptr)
@@ -862,7 +912,7 @@ CpuMemoryStats DefaultCpuAllocator::stats() const
     if (!impl_) {
         return {};
     }
-    std::lock_guard<std::mutex> lock(impl_->recorder.mutex);
+    std::lock_guard lock(impl_->recorder.mutex);
     return impl_->recorder.stats;
 }
 
@@ -881,7 +931,7 @@ std::string DefaultCpuAllocator::lastFailureDiagnostics() const
     if (!impl_) {
         return "allocator implementation is unavailable";
     }
-    std::lock_guard<std::mutex> lock(impl_->recorder.mutex);
+    std::lock_guard lock(impl_->recorder.mutex);
     return impl_->recorder.lastFailureDiagnostics;
 }
 

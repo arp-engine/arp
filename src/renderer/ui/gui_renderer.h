@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/diagnostics/diagnostic_error.h"
 #include "core/memory/cpu_allocator.h"
 #include "renderer/gui/gui_draw_plan.h"
 #include "renderer/gui/gui_rhi_draw_commands.h"
@@ -160,7 +161,7 @@ public:
             });
             if (!bufferCreation1)
                 return RendererResult{false, bufferCreation1.status().diagnosticId()};
-            indexBuffer_ = std::move(bufferCreation1).takeValue();
+            indexBuffer_ = core::shareUnique(std::move(bufferCreation1).takeValue());
             const auto indexWritten = device_.writeIndexBuffer(*indexBuffer_,
                 detail::kGuiQuadIndices,
                 sizeof(detail::kGuiQuadIndices),
@@ -209,21 +210,16 @@ public:
                     device_, atlasDesc, {1, pitch, pixels.size(), pixels});
                 if (!initialized)
                     return {false, initialized.status().diagnosticId()};
-                fallbackAtlasTexture_ = std::move(initialized).takeValue();
+                fallbackAtlasTexture_ = core::shareUnique(std::move(initialized).takeValue());
             } else {
                 auto textureCreation0 = device_.createTexture(atlasDesc);
                 if (!textureCreation0)
                     return RendererResult{false, textureCreation0.status().diagnosticId()};
-                fallbackAtlasTexture_ = std::move(textureCreation0).takeValue();
-                const auto uploadedAtlas = uploadTextureRgba8(device_,
-                    *fallbackAtlasTexture_,
-                    pixels.data(),
-                    atlasExtent.width,
-                    atlasExtent.height,
-                    pitch,
-                    atlasExtent.height,
+                fallbackAtlasTexture_ = core::shareUnique(std::move(textureCreation0).takeValue());
+                const auto uploadedAtlas = uploadTextureRgba8Graph(device_,
+                    fallbackAtlasTexture_,
+                    packed,
                     nullptr,
-                    0u,
                     desc.atlasUploadRowsPerRequest);
                 if (!uploadedAtlas.success) {
                     return uploadedAtlas;
@@ -399,6 +395,36 @@ public:
         return detail::submitEncodedFrame(device_, std::move(encoder));
     }
 
+    // The pass samples the renderer's prepared atlas and reads immutable quad indices.
+    RendererResult declareGraphInputs(render_graph::FrameGraph& graph,
+        render_graph::PassBuilder& pass,
+        core::ArrayView<GuiExternalTextureSetBinding> bindings = {}) const
+    {
+        if (!pipeline_ || !atlasDescriptorSet_ || !fallbackAtlasTexture_ || !indexBuffer_)
+            return {false, "GUI-GRAPH-NOT-READY"};
+        for (const auto& binding : bindings) {
+            if (const auto* diagnostic = binding.graphDiagnostic())
+                return {false, diagnostic};
+        }
+        pass.access(graph.importBufferRef(indexBuffer_),
+            {rhi::ResourceState::ShaderRead,
+                rhi::PipelineStage::VertexInput,
+                rhi::ResourceAccess::IndexRead},
+            0,
+            indexBuffer_->desc().sizeBytes);
+        const auto sample = [&](const core::SharedPtr<rhi::GpuTexture>& texture) {
+            pass.access(graph.importTextureRef(texture),
+                {rhi::ResourceState::ShaderRead,
+                    rhi::PipelineStage::FragmentShader,
+                    rhi::ResourceAccess::ShaderRead},
+                {});
+        };
+        sample(fallbackAtlasTexture_);
+        for (const auto& binding : bindings)
+            sample(binding.sampledTexture);
+        return {true, {}};
+    }
+
     RendererResult recordPass(render_graph::RenderContext& context,
         const RenderFrameContext& frame,
         const gui::DebugDrawData& DebugDrawData) override
@@ -426,6 +452,12 @@ public:
         const arp::core::pmr::Vector<ui::UiDrawCommand>& commands,
         const arp::core::pmr::Vector<GuiExternalTextureSetBinding>& bindings)
     {
+        for (const auto& binding : bindings) {
+            if (const auto* diagnostic = binding.graphDiagnostic())
+                return {false, diagnostic};
+            if (!context.readsFragmentTexture(*binding.sampledTexture))
+                return {false, "GUI-GRAPH-EXTERNAL-UNDECLARED"};
+        }
         return recordFrame(context.commands(), frame, commands, bindings);
     }
 
@@ -508,93 +540,58 @@ public:
                 desc_.atlasUpdatePrototype,
                 desc_.atlasUpdateOwned))
             return {false, id};
-        auto objectCreation5 = device_.createCommandEncoder(commandDesc);
-        if (!objectCreation5)
-            return RendererResult{false, objectCreation5.status().diagnosticId()};
-        auto encoder = std::move(objectCreation5).takeValue();
-        rhi::TextureSubresourceRange range;
-        // The atlas texture is in ShaderRead after create()'s initial upload
-        // (uploadTextureRgba8 transitions Undefined -> CopyDst ->
-        // ShaderRead and submits). Dynamic updates must transition out of
-        // ShaderRead (not Undefined) to CopyDst, upload, then transition back
-        // to ShaderRead so the next draw can sample it. Transitioning from
-        // Undefined here would fail validation ("texture transition state
-        // mismatch") because the tracked state is ShaderRead.
-        const auto transitionedToCopy = encoder->transition(*fallbackAtlasTexture_,
-            range,
-            rhi::ResourceState::ShaderRead,
-            rhi::ResourceState::CopyDst);
-        if (!transitionedToCopy.ok()) {
-            return RendererResult{false,
-                arp::core::pmr::String(transitionedToCopy.status().diagnosticIdView(),
-                    &arp::core::defaultCpuMemoryResource())};
-        }
-        auto transfer = encoder->beginTransferPass({"GuiAtlasDynamicUpload"});
-        if (!transfer) {
-            return RendererResult{false,
-                arp::core::pmr::String(
-                    transfer.status().diagnosticIdView(), &arp::core::defaultCpuMemoryResource())};
-        }
+        // A region update preserves all other glyphs. Never start from an undefined atlas.
+        if (fallbackAtlasTexture_->state() != rhi::ResourceState::ShaderRead)
+            return {false, "GUI-ATLAS-UPDATE-STATE"};
+        const auto record = [&](rhi::TransferPassEncoder& transfer) {
+            for (const auto& upload : uploads) {
+                const auto x = static_cast<std::uint32_t>(upload.atlasRect.x);
+                const auto y = static_cast<std::uint32_t>(upload.atlasRect.y);
+                const auto width = static_cast<std::uint32_t>(upload.atlasRect.width);
+                const auto height = static_cast<std::uint32_t>(upload.atlasRect.height);
+                if (width == 0u || height == 0u) {
+                    continue;
+                }
+                const auto sourceOffset =
+                    (static_cast<std::size_t>(y) * atlas.extent.width + x) * 4u;
+                const auto packed = packRgba8TextureRows(atlas.rgba8.data() + sourceOffset,
+                    atlas.rgba8.size() - sourceOffset,
+                    width,
+                    height,
+                    UINT32_MAX,
+                    atlas.extent.width * 4u);
+                if (!packed.success())
+                    throw core::DiagnosticError(packed.diagnostics);
 
-        for (const auto& upload : uploads) {
-            const auto x = static_cast<std::uint32_t>(upload.atlasRect.x);
-            const auto y = static_cast<std::uint32_t>(upload.atlasRect.y);
-            const auto width = static_cast<std::uint32_t>(upload.atlasRect.width);
-            const auto height = static_cast<std::uint32_t>(upload.atlasRect.height);
-            if (width == 0u || height == 0u) {
-                continue;
+                rhi::UploadTextureDesc uploadDesc;
+                uploadDesc.label = fallbackAtlasTexture_->desc().label + "DynamicUpload";
+                uploadDesc.destinationTexture = fallbackAtlasTexture_->id();
+                uploadDesc.extent = rhi::Extent3D{width, height, 1u};
+                // Destination origin must match the glyph's atlas slot (the same
+                // (x,y) we read pixels from). Without this, the native
+                // buffer-to-image copy defaults to (0,0,0) and every dynamic glyph
+                // overwrites the texture's top-left corner.
+                uploadDesc.destinationOffset = rhi::Extent3D{x, y, 0u};
+                uploadDesc.format = fallbackAtlasTexture_->desc().format;
+                uploadDesc.bytesPerRow = packed.bytesPerRow;
+                uploadDesc.rowsPerImage = height;
+                uploadDesc.subresources = rhi::TextureSubresourceRange{};
+                uploadDesc.pixelData = packed.pixels.data();
+                uploadDesc.pixelDataSize = static_cast<std::uint32_t>(packed.pixels.size());
+                uploadDesc.backendOwnedStaging = true;
+                const auto uploaded = transfer.uploadTexture(uploadDesc);
+                if (!uploaded.ok())
+                    return uploaded;
             }
-            const auto sourceOffset = (static_cast<std::size_t>(y) * atlas.extent.width + x) * 4u;
-            const auto packed = packRgba8TextureRows(atlas.rgba8.data() + sourceOffset,
-                atlas.rgba8.size() - sourceOffset,
-                width,
-                height,
-                UINT32_MAX,
-                atlas.extent.width * 4u);
-            if (!packed.success())
-                return {false, packed.diagnostics};
-
-            rhi::UploadTextureDesc uploadDesc;
-            uploadDesc.label = fallbackAtlasTexture_->desc().label + "DynamicUpload";
-            uploadDesc.destinationTexture = fallbackAtlasTexture_->id();
-            uploadDesc.extent = rhi::Extent3D{width, height, 1u};
-            // Destination origin must match the glyph's atlas slot (the same
-            // (x,y) we read pixels from). Without this, the native
-            // buffer-to-image copy defaults to (0,0,0) and every dynamic glyph
-            // overwrites the texture's top-left corner.
-            uploadDesc.destinationOffset = rhi::Extent3D{x, y, 0u};
-            uploadDesc.format = fallbackAtlasTexture_->desc().format;
-            uploadDesc.bytesPerRow = packed.bytesPerRow;
-            uploadDesc.rowsPerImage = height;
-            uploadDesc.subresources = range;
-            uploadDesc.pixelData = packed.pixels.data();
-            uploadDesc.pixelDataSize = static_cast<std::uint32_t>(packed.pixels.size());
-            uploadDesc.backendOwnedStaging = true;
-            const auto uploaded = transfer.value()->uploadTexture(uploadDesc);
-            if (!uploaded.ok()) {
-                return RendererResult{false,
-                    arp::core::pmr::String(uploaded.status().diagnosticIdView(),
-                        &arp::core::defaultCpuMemoryResource())};
-            }
-        }
-
-        const auto ended = transfer.value()->end();
-        if (!ended.ok()) {
-            return RendererResult{false,
-                arp::core::pmr::String(
-                    ended.status().diagnosticIdView(), &arp::core::defaultCpuMemoryResource())};
-        }
-        const auto transitionedToShader = encoder->transition(*fallbackAtlasTexture_,
-            range,
-            rhi::ResourceState::CopyDst,
-            rhi::ResourceState::ShaderRead);
-        if (!transitionedToShader.ok()) {
-            return RendererResult{false,
-                arp::core::pmr::String(transitionedToShader.status().diagnosticIdView(),
-                    &arp::core::defaultCpuMemoryResource())};
-        }
+            return transfer.end();
+        };
         core::SharedPtr<const rhi::GpuCompletion> completion;
-        auto submitted = detail::submitEncodedFrame(device_, std::move(encoder), &completion);
+        auto submitted = detail::submitRgba8Graph(device_,
+            fallbackAtlasTexture_,
+            "GuiAtlasDynamicUpload",
+            std::move(commandDesc),
+            record,
+            &completion);
         if (completion && (desc_.atlasUpdatePrototype || desc_.atlasUpdateOwned))
             pendingAtlasUpdates_.push_back(std::move(completion));
         return submitted;
@@ -703,8 +700,8 @@ private:
     arp::core::UniquePtr<rhi::RenderPipeline> pipeline_;
     arp::core::UniquePtr<rhi::DescriptorArena> descriptorArena_;
     arp::core::UniquePtr<rhi::DescriptorSet> atlasDescriptorSet_;
-    arp::core::UniquePtr<rhi::GpuBuffer> indexBuffer_;
-    arp::core::UniquePtr<rhi::GpuTexture> fallbackAtlasTexture_;
+    core::SharedPtr<rhi::GpuBuffer> indexBuffer_;
+    core::SharedPtr<rhi::GpuTexture> fallbackAtlasTexture_;
     arp::core::UniquePtr<rhi::GpuTextureView> fallbackAtlasView_;
     arp::core::UniquePtr<rhi::GpuSampler> fallbackAtlasSampler_;
     mutable UiResourceRecoveryTelemetry recoveryTelemetry_;

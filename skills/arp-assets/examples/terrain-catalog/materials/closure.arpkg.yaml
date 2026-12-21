@@ -1,0 +1,9 @@
+contractVersion: "resource.package.closure/v1"
+files: []
+maxDecodedBytes: 1048576
+maxFileBytes: 1048576
+maxFiles: 64
+maxResources: 16
+maxTotalFileBytes: 4194304
+status: "Contract Complete"
+type: "AssetPackageClosure"

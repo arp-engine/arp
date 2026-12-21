@@ -53,7 +53,7 @@ bool validResource(const RenderProxyPayload& payload,
             else if constexpr (std::is_same_v<T, SpriteProxy>)
                 return resources
                     && resources->validates(p.texture, RenderResourceKind::Texture, validation)
-                    && std::dynamic_pointer_cast<const SpriteAtlasImage>(p.texture.data)
+                    && dynamic_cast<const SpriteAtlasImage*>(p.texture.data.get())
                     && !validateSpriteInstance(p.instance);
             else {
                 if (!(resources
@@ -131,7 +131,7 @@ RenderScene::RenderScene(
     : slots_(core::storage::cpuStorage(std::move(storage))), scratch_(slots_.get_allocator()),
       touched_(slots_.get_allocator()), changedSlots_(slots_.get_allocator()),
       activeSlots_(slots_.get_allocator()), activePositions_(slots_.get_allocator()),
-      resources_(resources), owner_(std::this_thread::get_id())
+      drawOrder_(slots_.get_allocator()), resources_(resources), owner_(std::this_thread::get_id())
 {
     if (!capacity || capacity > UINT32_MAX)
         throw std::invalid_argument("RENDER-SCENE-CAPACITY");
@@ -140,6 +140,7 @@ RenderScene::RenderScene(
     touched_.resize(capacity);
     changedSlots_.reserve(capacity);
     activeSlots_.reserve(capacity);
+    drawOrder_.reserve(capacity);
     activePositions_.resize(capacity, UINT32_MAX);
     const auto owner = slots_.get_allocator().storage();
     spatial_ = core::storage::makeStored<RenderSpatialIndex>(owner, capacity, owner);
@@ -236,7 +237,10 @@ RenderSceneStatus RenderScene::prepare(
 
     const auto touch = [&](std::uint32_t index) -> Slot& {
         if (!touched_[index]) {
-            scratch_[index] = slots_[index];
+            // The live slot owns the old proxy until commit. A removal needs
+            // only its identity; an upsert always supplies the entire payload.
+            scratch_[index].generation = slots_[index].generation;
+            scratch_[index].active = slots_[index].active;
             changedSlots_.push_back(index);
         }
         return scratch_[index];
@@ -253,7 +257,6 @@ RenderSceneStatus RenderScene::prepare(
         if (!slot.active || slot.generation != id.generation)
             return RenderSceneStatus::StaleIdentity;
         slot.active = false;
-        slot.proxy = {};
         --nextSize;
     }
     for (std::size_t i = 0; i < batch.upserts.size(); ++i) {
@@ -304,9 +307,18 @@ bool RenderScene::commitPrepared()
         return false;
     // A scene prepared against reserved versions cannot become live until the
     // same owner publishes those versions. No index or slot changes on failure.
-    for (const auto i : changedSlots_)
-        if ((touched_[i] & 2) && validateProxy(scratch_[i].proxy) != RenderSceneStatus::Success)
+    for (const auto i : changedSlots_) {
+        if (!(touched_[i] & 2))
+            continue;
+        const auto& proxy = scratch_[i].proxy;
+        // Sprite transforms and instance fields are private value copies.
+        // Only the atlas lease can change publication state after prepare.
+        if (const auto* sprite = std::get_if<SpriteProxy>(&proxy.payload)) {
+            if (!resources_ || !resources_->validates(sprite->texture, RenderResourceKind::Texture))
+                return false;
+        } else if (validateProxy(proxy) != RenderSceneStatus::Success)
             return false;
+    }
     if (validateEnvironment(preparedEnvironment_) != RenderSceneStatus::Success)
         return false;
     // All checks precede index mutation. The tree reserves two nodes per slot;
@@ -349,6 +361,36 @@ bool RenderScene::commitPrepared()
     return true;
 }
 
+void RenderScene::emitDrawOrder(RenderDrawPacket& packet, bool candidate) const
+{
+    // Sprite draw plans already supply a permutation of [0, count). Each
+    // swap fixes one key permanently. A gap or tie needs the general order.
+    for (std::size_t i = 0; i < drawOrder_.size();) {
+        const auto target = drawOrder_[i].first;
+        if (target == i) {
+            ++i;
+        } else if (target < drawOrder_.size() && drawOrder_[target].first != target) {
+            std::swap(drawOrder_[i], drawOrder_[target]);
+        } else {
+            std::sort(drawOrder_.begin(), drawOrder_.end());
+            break;
+        }
+    }
+    // Assign the complete value even for a stable slot. Existing shared
+    // leases need not be dropped and reacquired for unchanged owners.
+    std::size_t written = 0;
+    for (const auto& key : drawOrder_) {
+        const auto slot = key.second;
+        const auto& proxy = (candidate && touched_[slot] ? scratch_[slot] : slots_[slot]).proxy;
+        if (written < packet.proxies.size())
+            packet.proxies[written] = proxy;
+        else
+            packet.proxies.push_back(proxy);
+        ++written;
+    }
+    packet.proxies.erase(packet.proxies.begin() + written, packet.proxies.end());
+}
+
 RenderSceneStatus RenderScene::buildPreparedDrawPacket(RenderDrawPacket& packet) const
 {
     if (!owned())
@@ -357,21 +399,17 @@ RenderSceneStatus RenderScene::buildPreparedDrawPacket(RenderDrawPacket& packet)
         return RenderSceneStatus::PrepareRequired;
     if (packet.proxies.capacity() < preparedSize_)
         return RenderSceneStatus::CapacityExceeded;
-    packet.proxies.clear();
+    drawOrder_.clear();
     const auto append = [&](const Slot& slot) {
         if (slot.active && slot.proxy.properties.visible && slot.proxy.properties.layers)
-            packet.proxies.push_back(slot.proxy);
+            drawOrder_.emplace_back(slot.proxy.properties.sortKey, slot.proxy.properties.id.slot);
     };
     for (const auto i : activeSlots_)
         append(touched_[i] ? scratch_[i] : slots_[i]);
     for (const auto i : changedSlots_)
         if (!slots_[i].active)
             append(scratch_[i]);
-    std::sort(packet.proxies.begin(), packet.proxies.end(), [](const auto& a, const auto& b) {
-        if (a.properties.sortKey != b.properties.sortKey)
-            return a.properties.sortKey < b.properties.sortKey;
-        return a.properties.id.slot < b.properties.id.slot;
-    });
+    emitDrawOrder(packet, true);
     packet.environment = preparedEnvironment_;
     packet.revision = preparedRevision_;
     return RenderSceneStatus::Success;
@@ -400,7 +438,7 @@ RenderSceneStatus RenderScene::buildDrawPacket(
     } catch (const core::DiagnosticError&) {
         return RenderSceneStatus::InvalidTransform;
     }
-    packet.proxies.clear();
+    drawOrder_.clear();
     for (const auto i : activeSlots_) {
         const auto& slot = slots_[i];
         const auto& p = slot.proxy.properties;
@@ -408,13 +446,9 @@ RenderSceneStatus RenderScene::buildDrawPacket(
             continue;
         if (!spatial_->extractable(p.id))
             continue;
-        packet.proxies.push_back(slot.proxy);
+        drawOrder_.emplace_back(p.sortKey, i);
     }
-    std::sort(packet.proxies.begin(), packet.proxies.end(), [](const auto& a, const auto& b) {
-        if (a.properties.sortKey != b.properties.sortKey)
-            return a.properties.sortKey < b.properties.sortKey;
-        return a.properties.id.slot < b.properties.id.slot;
-    });
+    emitDrawOrder(packet, false);
     packet.environment = environment_;
     packet.revision = revision_;
     return RenderSceneStatus::Success;

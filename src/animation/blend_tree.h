@@ -26,11 +26,15 @@ struct BlendTree1DNode {
 };
 
 struct BlendTree1D {
-    std::pmr::string parameter;              ///< Driving parameter name.
-    std::pmr::vector<BlendTree1DNode> nodes; ///< >=2 nodes, ascending threshold.
+    arp::core::pmr::String parameter{&arp::core::defaultCpuMemoryResource()};
+    arp::core::pmr::Vector<BlendTree1DNode> nodes{&arp::core::defaultCpuMemoryResource()};
 
     /// Valid when: >=2 nodes, all clips non-null, thresholds strictly ascending.
     bool valid() const;
+
+    /// Shared bracketing for clip-only and bind-pose-aware sampling.
+    bool select(
+        float value, const AnimationClip*& lower, const AnimationClip*& upper, float& weight) const;
 };
 
 /// Evaluate the blend tree at a given parameter value and normalised time.

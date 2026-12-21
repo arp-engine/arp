@@ -3,6 +3,7 @@
 #include "content_bindings.h"
 #include "core/hash/sha256.h"
 #include "core/io/file_io.h"
+#include "resource/audio_package.h"
 #include "resource/resource_source_io.h"
 
 #include <algorithm>
@@ -104,7 +105,8 @@ bool Content::planSourceReads(const resource::ResourceLoadContext& context,
     resource::ResourceFileOrigin origin,
     const GameConfig& config,
     core::pmr::Vector<resource::ResourceFileReadIntent>& reads,
-    core::pmr::String& diagnostic)
+    core::pmr::String& diagnostic,
+    bool cooked)
 try {
     if (!resource::appendResourceReadIntent(
             ContentBindings::manifest, config.maxSourceBytes, reads, diagnostic, origin))
@@ -127,8 +129,11 @@ try {
                 path, config.maxSourceBytes, reads, diagnostic, origin))
             return false;
     for (const auto& sound : ContentBindings::sounds)
-        if (!resource::appendResourceReadIntent(
-                sound.path, config.maxSourceBytes, reads, diagnostic, origin))
+        if (!resource::appendResourceReadIntent(cooked ? sound.cookedPath : sound.path,
+                config.maxSourceBytes,
+                reads,
+                diagnostic,
+                origin))
             return false;
     return true;
 } catch (...) {
@@ -236,7 +241,7 @@ bool Content::loadImpl(const core::pmr::String& root,
         orbitPrefab = resources_.find<scene::ScenePrefabResource>(prefabId);
         std::size_t index = 0;
         for (const auto& sound : ContentBindings::sounds) {
-            const auto path = contentPath(root, sound.path, origin);
+            const auto path = contentPath(root, cooked_ ? sound.cookedPath : sound.path, origin);
             audio::DecodedAudioPcm decoded;
             if (context.requirePreloadedSources) {
                 auto source = resource::readResourceSource(
@@ -244,6 +249,24 @@ bool Content::loadImpl(const core::pmr::String& root,
                 if (!source.success) {
                     diagnostic = std::move(source.diagnostics);
                     return false;
+                }
+                if (cooked_) {
+                    auto binary = resource::readAudioPackage(
+                        {source.bytes.data(), source.bytes.size()}, config.maxSourceBytes);
+                    if (!binary.success) {
+                        diagnostic = std::move(binary.diagnostics);
+                        return false;
+                    }
+                    result = resources_.load<resource::AudioClipResource>(context,
+                        core::pmr::String(sound.id),
+                        std::move(binary.data.samples),
+                        binary.data.channels);
+                    if (!result.success) {
+                        diagnostic = result.diagnostics;
+                        return false;
+                    }
+                    sounds[index++] = resources_.find<resource::AudioClipResource>(sound.id);
+                    continue;
                 }
                 decoded = audio::importAudioMemory({{source.bytes.data(), source.bytes.size()},
                     audio::AudioSourceFormat::Wave,

@@ -4,7 +4,16 @@
 #include "renderer/pipeline/render_pipeline.h"
 #include "rhi/frontend/command/ordered_graphics_execution.h"
 
+#include <optional>
+
 namespace arp::renderer {
+// Frame slots own sampled D32 maps; maxDepthBytes bounds their aggregate texel payload.
+struct BasicForwardShadowDesc {
+    std::uint32_t contractVersion = 0, resolution = 0;
+    std::uint64_t maxDepthBytes = 0;
+    resource::ResourceHandle<resource::ShaderPackageResource> caster;
+};
+
 struct BasicForwardPipelineDesc {
     std::uint32_t contractVersion = 0, maxMeshes = 0, maxMaterialsPerMesh = 0;
     std::uint32_t maxSectionsPerFrame = 0, frameSlots = 0;
@@ -15,6 +24,7 @@ struct BasicForwardPipelineDesc {
     std::array<std::shared_ptr<rhi::RenderPipeline>, 4> pipelines;
     core::pmr::String shaderSourceSha256{&core::defaultCpuMemoryResource()};
     core::pmr::String shaderPackageId{&core::defaultCpuMemoryResource()};
+    std::optional<BasicForwardShadowDesc> shadows;
 };
 
 struct BasicForwardMaterialBinding {
@@ -32,6 +42,9 @@ struct BasicForwardFrame {
     std::shared_ptr<rhi::GpuTexture> depth;
     rhi::LoadOp colorLoad = rhi::LoadOp::Clear;
     rhi::Color clear;
+    // Absent keeps the light supplied at mesh registration.
+    std::optional<BasicForwardLighting> lighting;
+    std::optional<BasicForwardShadowView> shadowView;
 };
 
 // addPass consumes BasicForwardFrame synchronously and records the inputs into
@@ -43,6 +56,9 @@ public:
     const RenderPipelineDesc& desc() const override { return desc_; }
 
     RendererResult create(const RenderPipelineCreateContext&) override;
+    // Ordinary graph recording owns its pipelines, layout and completion-gated camera slots.
+    RendererResult createGraph(const RenderPipelineCreateContext&,
+        const resource::ResourceHandle<resource::ShaderPackageResource>&);
     RendererResult resize(rhi::Extent2D) override;
     bool frameInputsReady(std::uint32_t) const override;
     RendererResult render(RenderPipelineContext&) override;
@@ -62,6 +78,8 @@ public:
 
 private:
     struct State;
+    RendererResult createImpl(const RenderPipelineCreateContext&,
+        const resource::ResourceHandle<resource::ShaderPackageResource>*);
     BasicForwardPipelineDesc config_;
     RenderPipelineDesc desc_;
     rhi::GpuDevice* device_ = nullptr;

@@ -19,6 +19,48 @@
 using namespace arp;
 
 namespace {
+void spatialActivation()
+{
+    using namespace renderer;
+    RenderSpatialIndex index(2);
+    const scene3d::Aabb inside{{0, 0, .25f}, {.5f, .5f, .5f}};
+    const scene3d::Aabb outside{{2, 0, .25f}, {3, .5f, .5f}};
+    const auto clip = core::Mat4::identity();
+    const RenderObjectId first{0, 1}, retired{1, 1}, next{1, 2};
+    index.insert(first, inside);
+    index.insert(retired, outside);
+    index.query(nullptr);
+    index.update(first, outside);
+    index.erase(retired);
+    index.insert(next, inside);
+    index.query(nullptr);
+    assert(index.visible(first) && index.visible(next) && !index.visible(retired));
+    assert(index.telemetry().dynamicUpdates == 0 && !index.telemetry().nodeTests);
+    auto invalid = inside;
+    invalid.min.x = 1;
+    bool rejected = false;
+    try {
+        index.update(first, invalid);
+    } catch (const core::DiagnosticError& error) {
+        rejected = core::StringView(error.what()) == "SCENE3D-SPATIAL-BOUNDS-INVALID";
+    }
+    assert(rejected);
+    const auto allocations = core::defaultCpuAllocator().stats().allocationCount;
+    index.query(&clip.m);
+    assert(!index.visible(first) && index.visible(next) && index.telemetry().nodeTests);
+    index.setOutsideView(first, true);
+    index.query(&clip.m);
+    assert(index.telemetry().cacheHits == 1 && index.extractable(first) && !index.visible(first));
+    index.query(nullptr);
+    assert(index.visible(first) && index.visible(next));
+    index.update(first, inside);
+    index.erase(next);
+    index.query(&clip.m);
+    assert(index.visible(first) && !index.visible(next) && index.telemetry().visible == 1);
+    assert(index.telemetry().dynamicUpdates == 1);
+    assert(core::defaultCpuAllocator().stats().allocationCount == allocations);
+}
+
 void transport()
 {
     core::SpscLatestValue<int> mailbox;
@@ -259,19 +301,34 @@ void sparseSceneTransactions()
     a.properties.id = {16383, 1};
     b.properties.id = {8192, 1};
     c.properties.id = {5, 1};
+    a.properties.sortKey = UINT64_MAX;
+    b.properties.sortKey = 5;
+    c.properties.sortKey = 5;
     batch.revision = 1;
     batch.upserts = {a, b, c};
     assert(scene.apply(batch) == RenderSceneStatus::Success);
+    const auto allocations = core::defaultCpuAllocator().stats().allocationCount;
+    assert(scene.buildDrawPacket(view, packet) == RenderSceneStatus::Success);
+    assert(packet.proxies.size() == 3 && packet.proxies[0].properties.id == c.properties.id
+        && packet.proxies[1].properties.id == b.properties.id
+        && packet.proxies[2].properties.id == a.properties.id);
+    assert(core::defaultCpuAllocator().stats().allocationCount == allocations);
     // Candidate contains untouched b, removes a, and replaces c's generation.
     batch.revision = 2;
     batch.removals = {a.properties.id, c.properties.id};
     c.properties.id.generation = 2;
+    c.properties.sortKey = 0;
     batch.upserts = {c};
     assert(scene.prepare(batch) == RenderSceneStatus::Success);
     assert(scene.buildPreparedDrawPacket(packet) == RenderSceneStatus::Success);
     assert(packet.proxies.size() == 2 && packet.proxies[0].properties.id == c.properties.id
         && packet.proxies[1].properties.id == b.properties.id);
     assert(scene.size() == 3 && scene.find(a.properties.id));
+    RenderDrawPacket live(4);
+    assert(scene.buildDrawPacket(view, live) == RenderSceneStatus::Success);
+    assert(live.proxies.size() == 3 && live.proxies.front().properties.id.generation == 1
+        && live.proxies.front().properties.sortKey == 5 && live.revision == 1);
+    assert(packet.proxies.front().properties.sortKey == 0 && packet.revision == 2);
     scene.discardPrepared();
     assert(!scene.hasPrepared() && scene.find({5, 1}));
     assert(scene.buildDrawPacket(view, packet) == RenderSceneStatus::Success
@@ -415,6 +472,50 @@ void boundedResourceCollection()
     assert(resources.liveBytes() == 0);
 }
 
+void drawPacketReuse()
+{
+    using namespace renderer;
+    RenderScene scene(3);
+    RenderSceneUpdateBatch batch(3);
+    RenderDrawPacket packet(3), small(1);
+    RenderView view;
+    view.cull = false;
+    for (std::uint32_t i = 0; i < 3; ++i) {
+        auto& proxy = batch.upserts.emplace_back();
+        proxy.properties.id = {i, 1};
+        proxy.properties.sortKey = (i + 1) % 3;
+        proxy.payload = LightProxy{};
+    }
+    batch.revision = 1;
+    assert(scene.apply(batch) == RenderSceneStatus::Success);
+    const auto allocations = core::defaultCpuAllocator().stats().allocationCount;
+    assert(scene.buildDrawPacket(view, packet) == RenderSceneStatus::Success);
+    assert(packet.proxies.size() == 3);
+    for (std::size_t i = 0; i < 3; ++i)
+        assert(packet.proxies[i].properties.id.slot == (i + 2) % 3);
+    // A collision after partial permutation still sorts ties by slot.
+    batch.revision = 2;
+    batch.upserts[2].properties.sortKey = 1;
+    assert(scene.prepare(batch) == RenderSceneStatus::Success);
+    small.revision = 7;
+    assert(scene.buildPreparedDrawPacket(small) == RenderSceneStatus::CapacityExceeded);
+    assert(small.proxies.empty() && small.revision == 7);
+    assert(scene.buildPreparedDrawPacket(packet) == RenderSceneStatus::Success);
+    assert(packet.revision == 2 && packet.proxies.size() == 3
+        && packet.proxies[0].properties.id.slot == 0 && packet.proxies[1].properties.id.slot == 2
+        && packet.proxies[2].properties.id.slot == 1);
+    scene.discardPrepared();
+    view.viewProjection.m[5] = std::numeric_limits<float>::quiet_NaN();
+    assert(scene.buildDrawPacket(view, packet) == RenderSceneStatus::InvalidTransform);
+    assert(scene.buildPreparedDrawPacket(packet) == RenderSceneStatus::PrepareRequired);
+    assert(packet.revision == 2 && packet.proxies.size() == 3
+        && packet.proxies[0].properties.id.slot == 0);
+    view.viewProjection = core::Mat4::identity();
+    assert(scene.buildDrawPacket(view, packet) == RenderSceneStatus::Success);
+    assert(packet.revision == 1 && packet.proxies[0].properties.id.slot == 2);
+    assert(core::defaultCpuAllocator().stats().allocationCount == allocations);
+}
+
 void resourceLifetime()
 {
     using namespace renderer;
@@ -449,16 +550,34 @@ void resourceLifetime()
     std::get<MeshProxy>(batch.upserts.front().payload).mesh = forged;
     assert(scene.apply(batch) == RenderSceneStatus::InvalidResource && scene.revision() == 1);
     std::weak_ptr<const RenderResourceData> old = mesh.lease.data;
-    // Model an in-flight submission retaining the draw packet after scene removal.
+    // A retained packet must outlive replacement of the same output slot.
+    RenderDrawPacket retained(packet);
+    auto& next = batch.upserts.front();
+    std::get<MeshProxy>(next.payload).mesh = reloaded.lease;
+    next.properties.worldTransform = core::Mat4::translation({3, 0, 0});
+    assert(scene.prepare(batch) == RenderSceneStatus::Success);
+    assert(scene.buildPreparedDrawPacket(packet) == RenderSceneStatus::Success);
+    assert(std::get<MeshProxy>(packet.proxies.front().payload).mesh.data == reloaded.lease.data
+        && packet.proxies.front().properties.worldTransform.m[3] == 3);
+    assert(std::get<MeshProxy>(retained.proxies.front().payload).mesh.data == mesh.lease.data
+        && retained.proxies.front().properties.worldTransform.m[3] == 0);
+    assert(scene.commitPrepared());
     mesh.lease = {};
     forged = {};
     proxy = {};
+    batch.revision = 3;
+    next.payload = LightProxy{};
+    assert(scene.apply(batch) == RenderSceneStatus::Success);
+    assert(scene.buildDrawPacket({}, packet) == RenderSceneStatus::Success);
+    assert(std::holds_alternative<LightProxy>(packet.proxies.front().payload));
+    batch.revision = 4;
     batch.upserts.clear();
     batch.removals = {{0, 1}};
     assert(scene.apply(batch) == RenderSceneStatus::Success);
     resources.collect();
     assert(!old.expired());
-    packet.proxies.clear();
+    assert(scene.buildDrawPacket({}, retained) == RenderSceneStatus::Success);
+    assert(retained.proxies.empty() && retained.revision == 4);
     resources.collect();
     assert(old.expired() && resources.liveBytes() == 32);
 }
@@ -612,6 +731,11 @@ void preparedResourceAndProxyTransaction()
         forged.data = input[0].data;
         assert(!resources.validates(
             forged, RenderResourceKind::Mesh, RenderResourceValidation::PreparedOrPublished));
+        // An alias may share the published control block but point at another
+        // valid object of the same kind. Check ownership and address separately.
+        forged.data = {leases[0].data, original.lease.data.get()};
+        assert(!resources.validates(
+            forged, RenderResourceKind::Mesh, RenderResourceValidation::PreparedOrPublished));
         forged = {};
         assert(resources.publish({0, 1, 3}, input[0].data).status
             == RenderResourceStatus::PreparationPending);
@@ -680,6 +804,27 @@ void preparedResourceAndProxyTransaction()
     assert(resources.prepareBatch({input.data(), input.size()}, leases)
         == RenderResourceStatus::InvalidData);
     assert(!resources.commitPrepared() && resources.acquire({0, 1, 2}).data);
+
+    // Reuse the same slot within one revision. Neither failed validation
+    // nor discarding a candidate may retire the previous live lease.
+    batch.removals = {{0, 1}};
+    batch.upserts = {proxy};
+    assert(live.proxies.size() == 1);
+    const auto& prior = std::get<MeshProxy>(live.proxies.front().payload).mesh;
+    const auto retained = prior.data.use_count();
+    assert(scene.prepare(batch) == RenderSceneStatus::StaleIdentity);
+    assert(prior.data.use_count() == retained && scene.find({0, 1}));
+    batch.upserts[0].properties.id = {0, 2};
+    assert(scene.prepare(batch) == RenderSceneStatus::Success);
+    assert(scene.buildPreparedDrawPacket(candidate) == RenderSceneStatus::Success);
+    assert(
+        candidate.proxies.size() == 1 && candidate.proxies.front().properties.id.generation == 2);
+    assert(!scene.find({0, 2}) && prior.data.use_count() == retained);
+    scene.discardPrepared();
+    assert(scene.find({0, 1}) && scene.size() == 1 && prior.data.use_count() == retained);
+    assert(scene.apply(batch) == RenderSceneStatus::Success);
+    assert(!scene.find({0, 1}) && scene.find({0, 2}) && scene.size() == 1);
+    assert(prior.data.use_count() == retained - 1);
 }
 
 void preparedPresentationTransaction()
@@ -716,7 +861,33 @@ void preparedPresentationTransaction()
     runtime.acknowledgeLifecycleEvents(1);
     state.objects.push_back(object);
     state.stamp.simulationTime = .15;
-    state.objects[0].properties.worldTransform.m[3] = 10;
+    // The endpoint is invalid, but subtracting the large translation at
+    // alpha zero rounds both bounds to the same representable float.
+    auto& target = state.objects.front();
+    target.properties.worldTransform.m[3] = 1.0e12f;
+    target.properties.boundsMin.x = 2;
+    target.properties.boundsMax.x = 1;
+    assert(!runtime.prepare(state, {}) && !runtime.commitPrepared());
+    target = object;
+    target.positionMode = RenderPositionMode::Snap;
+    target.properties.worldTransform.m[3] = std::numeric_limits<float>::infinity();
+    assert(!runtime.prepare(state, {}) && !runtime.commitPrepared());
+    assert(runtime.lastSceneStatus() == RenderSceneStatus::Success);
+    target = object;
+    target.properties.worldTransform.m[3] = -std::numeric_limits<float>::max();
+    target.properties.boundsMax.x = std::numeric_limits<float>::max();
+    assert(runtime.validateState(state));
+    assert(!runtime.prepare(state, {}) && !runtime.commitPrepared());
+    assert(runtime.lastSceneStatus() == RenderSceneStatus::InvalidTransform);
+    target = object;
+    target.id.slot = 1;
+    assert(!runtime.prepare(state, {}) && !runtime.commitPrepared());
+    target = object;
+    target.properties.id = {0, 1};
+    assert(!runtime.prepare(state, {}) && !runtime.commitPrepared());
+    assert(runtime.renderScene().revision() == 1 && runtime.simulationSeconds() == .05);
+    target = object;
+    target.properties.worldTransform.m[3] = 10;
     std::array<RenderResourcePublication, 1> input{
         {{{0, 1, 2}, core::makeShared<TestResource>(RenderResourceKind::Mesh)}}};
     core::pmr::Vector<RenderResourceLease> leases{&core::defaultCpuMemoryResource()};
@@ -778,6 +949,8 @@ void preparedPresentationTransaction()
     assert(runtime.commitPrepared());
     assert(core::defaultCpuAllocator().stats().allocationCount == allocations);
     assert(runtime.simulationSeconds() == .15 && runtime.renderScene().revision() == 2);
+    runtime.updateDisplay(0, state.stamp);
+    assert(runtime.renderScene().revision() == 2);
     // A discarded candidate must not become the interpolation start endpoint.
     runtime.updateDisplay(.05, state.stamp);
     assert(
@@ -810,6 +983,28 @@ void preparedPresentationTransaction()
     state.objects[0].id.generation = 0;
     assert(!runtime.prepare(state, {}) && !runtime.hasPrepared() && !runtime.commitPrepared());
     state.objects[0].id.generation = 1;
+    // Rejecting a snap candidate must not cancel the live interval.
+    state.stamp.simulationTime = .15;
+    assert(runtime.prepareDisplay(.1, state.stamp));
+    runtime.discardPrepared();
+    runtime.updateDisplay(.1, state.stamp);
+    assert(runtime.renderScene().find({0, 1})->properties.worldTransform.m[3] == 10);
+    const auto revision = runtime.renderScene().revision();
+    const auto frames = runtime.displayFrames();
+    const auto seconds = runtime.displaySeconds();
+    assert(runtime.prepareDisplay(.125, state.stamp));
+    runtime.discardPrepared();
+    assert(!runtime.commitDisplayPrepared() && runtime.displayFrames() == frames);
+    runtime.updateDisplay(.125, state.stamp);
+    assert(runtime.renderScene().revision() == revision && runtime.displayFrames() == frames + 1
+        && runtime.displaySeconds() == seconds + .125);
+    edit.properties = state.objects.front().properties;
+    edit.properties->worldTransform.m[3] = 11;
+    assert(runtime.prepareDisplay(0, state.stamp, {&edit, 1}) && runtime.commitDisplayPrepared());
+    runtime.updateDisplay(.01, state.stamp);
+    assert(runtime.renderScene().revision() == revision + 1
+        && runtime.renderScene().find({0, 1})->properties.worldTransform.m[3] == 11);
+    state.stamp.simulationTime = .2;
     // Death/birth/death between skipped snapshots retains full birth context.
     RenderEvents skipped;
     skipped.firstSequence = 2;
@@ -1030,12 +1225,14 @@ void invalidEventClock()
 int main(int argc, char** argv)
 {
     transport();
+    spatialActivation();
     concurrent();
     proxyScene();
     exchange();
     presentationObjects();
     spatialTransactions();
     sparseSceneTransactions();
+    drawPacketReuse();
     resourceLifetime();
     boundedResourceCollection();
     transportResourceRetirement();

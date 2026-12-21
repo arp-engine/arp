@@ -1,0 +1,2 @@
+def add_points(current: int, points: int) -> int:
+    return current + points

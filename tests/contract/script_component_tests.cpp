@@ -262,6 +262,26 @@ int main(int argc, char** argv)
     if (av.is_undefined() || bv.is_undefined())
         std::fprintf(stderr, "%s\n", module.diagnostic().c_str());
     assert(av.is<reflection::instance>() && bv.is<reflection::instance>());
+    const auto updates = a.getComponent<scene::ScriptBehaviorComponent>()->updateHooks();
+    assert(updates.variable && updates.fixed && !updates.late);
+    if (!package) {
+        auto* first = av.ptr<reflection::instance>();
+        auto* second = bv.ptr<reflection::instance>();
+        const auto layout = module.session().interpreterFieldLayout("Counter");
+        assert(layout && layout.get() == first->fieldLayoutAllocation());
+        assert(second->fieldLayoutAllocation() == layout.get());
+        assert(first->fieldStorageAllocation() != second->fieldStorageAllocation());
+        for (const char* field : {"game_object", "component", "count"}) {
+            auto* slot = first->findDeclaredSlot(layout.get(), layout->find(field));
+            assert(slot && slot == first->findSlot(field) && slot != second->findSlot(field));
+        }
+        auto other = conflict.session().interpreterFieldLayout("Counter");
+        assert(other && other->names() == layout->names());
+        assert(!first->findDeclaredSlot(other.get(), other->find("count")));
+        assert(!module.session().interpreterFieldLayout("MissingType"));
+    } else {
+        assert(!module.session().interpreterFieldLayout("Counter"));
+    }
     assert(
         a.get_component("Counter").ptr<reflection::instance>() == av.ptr<reflection::instance>());
     assert(a.add_component("Counter").is_undefined());
@@ -309,8 +329,12 @@ int main(int argc, char** argv)
     auto objectRef = removed.nativeReflectionObject();
     auto removal = removed.add_component("Remover");
     assert(!removal.is_undefined());
+    auto behaviorRef = removal.ptr<reflection::instance>()->slot("component");
+    assert(behaviorRef.native_reference_alive());
+    assert(behaviorRef.class_() == reflection::class_of<scene::ScriptBehaviorComponent>());
     assert(scene.update({0.1f, 4, 32}).ok());
     assert(!objectRef.native_reference_alive());
+    assert(!behaviorRef.native_reference_alive());
     assert(module.liveInstances() == 2);
     const auto id = a.id();
     assert(scene.destroyObject(id).ok());

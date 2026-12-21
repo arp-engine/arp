@@ -342,67 +342,82 @@ bool ScriptSemanticRuntime::scalarCompare(SemanticCompareOperation operation,
 SemanticOperationResult ScriptSemanticRuntime::normalizeArgument(
     Value argument, RuntimeType expected, bool nullable, const core::pmr::String& className)
 {
-    auto success = [](Value value) {
-        SemanticOperationResult result;
-        result.value = std::move(value);
-        return result;
-    };
-    if (isNil(argument)) {
-        if (nullable || expected == RuntimeType::Any)
-            return success(std::move(argument));
-    }
+    if (auto error = normalizeArgumentInPlace(argument, expected, nullable, className))
+        return {Value::undefined(), std::move(*error)};
+    return {std::move(argument), {}};
+}
+
+std::optional<ScriptDiagnostic> ScriptSemanticRuntime::normalizeArgumentInPlace(
+    Value& argument, RuntimeType expected, bool nullable, const core::pmr::String& className)
+{
+    if (nullable && isNil(argument))
+        return std::nullopt;
     switch (expected) {
     case RuntimeType::Any:
-        return success(std::move(argument));
+        return std::nullopt;
     case RuntimeType::Int:
         if (argument.is<int>())
-            return success(std::move(argument));
+            return std::nullopt;
         break;
     case RuntimeType::Int64:
         if (argument.is<std::int64_t>())
-            return success(std::move(argument));
-        if (argument.is<int>())
-            return success(makeInt64(*argument.ptr<int>()));
+            return std::nullopt;
+        if (argument.is<int>()) {
+            argument = makeInt64(*argument.ptr<int>());
+            return std::nullopt;
+        }
         break;
     case RuntimeType::Float:
         if (argument.is<double>())
-            return success(std::move(argument));
-        if (argument.is<int>())
-            return success(makeFloat(*argument.ptr<int>()));
-        if (argument.is<std::int64_t>())
-            return success(makeFloat(*argument.ptr<std::int64_t>()));
+            return std::nullopt;
+        if (argument.is<int>()) {
+            argument = makeFloat(*argument.ptr<int>());
+            return std::nullopt;
+        }
+        if (argument.is<std::int64_t>()) {
+            argument = makeFloat(*argument.ptr<std::int64_t>());
+            return std::nullopt;
+        }
         break;
     case RuntimeType::Bool:
         if (argument.is<bool>())
-            return success(std::move(argument));
+            return std::nullopt;
         break;
     case RuntimeType::String:
         if (argument.is<core::pmr::String>())
-            return success(std::move(argument));
+            return std::nullopt;
         break;
     case RuntimeType::Bytes:
         if (argument.is<ScriptBytes>())
-            return success(std::move(argument));
+            return std::nullopt;
         break;
     case RuntimeType::Object:
         if (argument.is_list() || argument.is_dict() || argument.is_object()
             || argument.is_function() || argument.is_class() || argument.is_property())
-            return success(std::move(argument));
+            return std::nullopt;
         break;
     case RuntimeType::List:
         if (argument.is_list())
-            return success(std::move(argument));
+            return std::nullopt;
         break;
     case RuntimeType::Dict:
         if (argument.is_dict())
-            return success(std::move(argument));
+            return std::nullopt;
         break;
     case RuntimeType::Function:
         if (argument.is_function() || argument.is<ScriptClosure>() || argument.is<HostCallable>()
             || argument.is<ScriptMethod>() || argument.is<ReflectedMethod>())
-            return success(std::move(argument));
+            return std::nullopt;
         break;
     case RuntimeType::Class: {
+        // An owned script instance carries its own class, never a native
+        // pointer or a managed reference requiring control resolution.
+        if (const auto* script = exactValuePayload<arp::reflection::instance>(argument)) {
+            const auto* cls = script->class_();
+            if (cls && (className.empty() || cls->name() == className))
+                return std::nullopt;
+            break;
+        }
         // Reflected C++ values use others_t, while script instances use
         // instance_t. An exact named, owned native value is a valid class
         // argument too. This does not admit boxed pointers or turn an unnamed
@@ -414,12 +429,13 @@ SemanticOperationResult ScriptSemanticRuntime::normalizeArgument(
         const bool live = !argument.is_native_reference() || argument.native_reference_alive();
         if (live && (argument.is_object() || nativeValue) && argument.class_() != nullptr
             && (className.empty() || argument.class_()->name() == className))
-            return success(std::move(argument));
+            return std::nullopt;
         break;
     }
     }
-    return failure(
-        ScriptDiagnosticCode::TypeMismatch, "argument does not match the function parameter type");
+    return ScriptDiagnostic{ScriptDiagnosticCode::TypeMismatch,
+        core::pmr::String{"argument does not match the function parameter type",
+            &core::defaultCpuMemoryResource()}};
 }
 
 bool ScriptSemanticRuntime::compareStrings(
@@ -575,6 +591,11 @@ SemanticOperationResult ScriptSemanticRuntime::compare(
             : operation == SemanticCompareOperation::NotEqual            ? !equal
                                                                          : false;
         return {makeBool(result), {}};
+    }
+    // Field getters may return const references; methods return owned unsigned IDs.
+    if (const auto* a = checkedValuePayload<std::uint64_t>(lhs)) {
+        if (const auto* b = checkedValuePayload<std::uint64_t>(rhs))
+            return {makeBool(compareScalarPayload(operation, *a, *b)), {}};
     }
     if (!normalizeNumeric(lhs, rhs))
         return failure(ScriptDiagnosticCode::BadCast, "numeric comparison conversion failed");
@@ -1754,29 +1775,37 @@ SemanticOperationResult ScriptSemanticRuntime::findField(
     Value base, const core::pmr::String& fieldName)
 {
     try {
-        Value result = Value::undefined();
+        // The exact native carrier is disjoint from module, enum and script
+        // storage. Its reflected getters still check the receiver's lifetime.
+        if (const auto* native =
+                exactValuePayload<arp::reflection::detail::NativeObjectReference>(base)) {
+            const auto* control = native->control();
+            if (control && control->dynamicClass())
+                return {control->dynamicClass()->get_attr(base, fieldName), {}};
+        }
         if (auto* actual = checkedValuePayload<arp::reflection::instance>(base)) {
             if (!actual->alive())
                 return failure(
                     ScriptDiagnosticCode::HostError, "ARP-SCRIPT-COMPONENT-STALE-INSTANCE");
-            result = actual->__getitem__(fieldName);
+            return {actual->__getitem__(fieldName), {}};
         } else if (isReflectedTypeBinding(base)) {
             const auto* classInfo = asReflectedTypeBinding(base);
             if (classInfo != nullptr)
-                result = classInfo->get_field(fieldName);
+                return {classInfo->get_field(fieldName), {}};
         } else if (base.is<arp::reflection::enumeration>()) {
-            result = makeInt(base.cast<arp::reflection::enumeration&>().get_enum_value(fieldName));
+            return {
+                makeInt(base.cast<arp::reflection::enumeration&>().get_enum_value(fieldName)), {}};
         } else if (isModuleObject(base)) {
             const auto exports = asModuleObject(base);
             if (exports != nullptr) {
                 const auto found = exports->symbols.find(fieldName);
                 if (found != exports->symbols.end())
-                    result = found->second;
+                    return {found->second, {}};
             }
-        } else if (base.class_() != nullptr) {
-            result = base.class_()->get_attr(base, fieldName);
+        } else if (const auto* type = base.class_()) {
+            return {type->get_attr(base, fieldName), {}};
         }
-        return {std::move(result), {}};
+        return {Value::undefined(), {}};
     } catch (const std::bad_alloc&) {
         throw;
     } catch (...) {
@@ -1850,8 +1879,8 @@ SemanticOperationResult ScriptSemanticRuntime::storeField(
                 return failure(
                     ScriptDiagnosticCode::HostError, "ARP-SCRIPT-COMPONENT-STALE-INSTANCE");
             base.ptr<arp::reflection::instance>()->__setitem__(fieldName, value);
-        } else if (base.class_() != nullptr) {
-            const auto member = base.class_()->get_field(fieldName);
+        } else if (const auto* type = base.class_()) {
+            const auto member = type->get_field(fieldName);
             if (member.is_undefined()) {
                 auto diagnostic = failure(ScriptDiagnosticCode::NoMember, "field store failed: ");
                 diagnostic.diagnostic.message += fieldName;

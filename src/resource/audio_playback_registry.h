@@ -15,6 +15,8 @@ public:
     bool beforeRetiredResourcesRelease() noexcept override;
 
 private:
+    friend class AudioResourceSourceComponent;
+
     struct Entry {
         core::pmr::String resourceId{&core::defaultCpuMemoryResource()};
         ResourceGeneration generation = 0u;
@@ -22,6 +24,7 @@ private:
         bool stopRequested = false;
     };
 
+    Entry* reserve(const ResourceHandle<AudioClipResource>& clip) noexcept;
     void stop(Entry& entry) noexcept;
     ResourceManager& manager_;
     audio::AudioSystem& audio_;

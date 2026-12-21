@@ -1,5 +1,6 @@
 #include "2d/bounds.h"
 #include "2d/camera_2d.h"
+#include "2d/scene_component_factory.h"
 #include "2d/scene_sprite_extractor.h"
 #include "2d/sprite_vertex_draw_plan.h"
 #include "tests/fixtures/scene_2d_fixture.h"
@@ -7,6 +8,133 @@
 #include <cmath>
 
 namespace {
+void spriteOnlyFactory()
+{
+    using namespace arp;
+    resource::ResourceManager resources;
+    scene::SceneComponentFactory factory;
+    assert(!scene2d::registerSpriteComponents(factory, resources, 0, 16));
+    assert(!scene2d::registerSpriteComponents(factory, resources, 4, 0));
+    assert(!factory.contains("SpriteRendererComponent"));
+    assert(scene2d::registerSpriteComponents(factory, resources, 4, 16));
+    assert(!scene2d::registerSpriteComponents(factory, resources, 4, 16));
+    assert(!factory.contains("SpriteTextComponent") && !factory.contains("RigidBody2DComponent"));
+    auto sprite = factory.create("SpriteRendererComponent");
+    auto animation = factory.create("SpriteAnimationComponent");
+    auto particles = factory.create("ParticleEmitter2DComponent");
+    assert(sprite && animation && particles);
+    assert(static_cast<scene2d::SpriteAnimationComponent&>(*animation).eventBudget() == 4);
+    assert(!static_cast<scene2d::ParticleEmitter2DComponent&>(*particles)
+            .configureEffect("missing", scene2d::ParticleSpace2D::OwnerLocal));
+}
+
+void liveExtraction()
+{
+    using namespace arp;
+    resource::ResourceManager resources;
+    assert(tests::loadSpriteFixture(resources));
+    scene::Scene scene;
+    auto& child = scene.createObject("child");
+    auto& parent = scene.createObject("parent");
+    scene2d::SpriteRendererComponentDesc desc;
+    desc.spriteResourceId = tests::spriteA;
+    child.addComponent<scene2d::SpriteRendererComponent>(desc);
+    parent.addComponent<scene2d::SpriteRendererComponent>(desc);
+    child.set_local_xy(3, 0);
+    parent.set_local_xy(4, 0);
+    scene2d::SceneSpriteExtractor live(resources, 3), frozen(resources, 3);
+    assert(scene.update({0, 0, 3, 5}).ok());
+    assert(live.extractLive(scene, 3) && live.items().size() == 2);
+    const auto before = live.items().front().sorting.objectId;
+    const auto first = scene.extractTraversalSnapshot({3, false});
+    assert(scene.reparent(child.id(), parent.id()).ok());
+    assert(!live.extractLive(scene, 2) && live.items().empty());
+    assert(std::string_view(live.diagnostic()) == "ARP-2D-SNAPSHOT-INVALID");
+    assert(live.extractLive(scene, 3) && live.items().size() == 2);
+    assert(live.items()[1].sorting.objectId == before && live.items()[1].world.translation.x == 7);
+    assert(frozen.extract(scene, first) && frozen.items()[0].world.translation.x == 3);
+    const auto allocations = core::defaultCpuAllocator().stats().allocationCount;
+    for (int i = 1; i <= 100; ++i) {
+        parent.set_local_xy(float(i), 0);
+        parent.setActive(i % 2 != 0);
+        assert(live.extractLive(scene, 3));
+        assert(live.items().size() == (i % 2 ? 2u : 0u));
+        assert(child.transform().worldTransform().translation.x == i + 3);
+        if (i % 2)
+            assert(live.items()[1].world.translation.x == i + 3);
+    }
+    assert(core::defaultCpuAllocator().stats().allocationCount == allocations);
+    parent.setActive(true);
+    assert(!scene.fixedUpdate({0, 1, 3, 4}).ok());
+    assert(scene.fixedUpdate({0, 1, 3, 5}).ok());
+    const auto next = scene.extractTraversalSnapshot({3});
+    assert(frozen.extract(scene, next) && frozen.items().size() == 2);
+    assert(live.extractLive(scene, 3) && live.items().size() == 2);
+    for (std::size_t i = 0; i < 2; ++i) {
+        assert(live.items()[i].sorting.objectId == frozen.items()[i].sorting.objectId);
+        assert(live.items()[i].world.translation.x == frozen.items()[i].world.translation.x);
+    }
+    assert(!live.extractLive(scene, 3, &frozen.items()) && live.items().empty());
+    assert(scene.destroyObject(child.id()).ok());
+    assert(live.extractLive(scene, 2, &frozen.items()) && live.items().size() == 3);
+    assert(!frozen.extract(scene, next) && frozen.items().empty());
+    assert(std::string_view(frozen.diagnostic()) == "ARP-2D-SNAPSHOT-OBJECT-MISSING");
+    assert(scene.update({0, 2, 2, 3}).ok());
+    assert(!live.extractLive(scene, 1) && live.items().empty());
+}
+
+void particleBinding()
+{
+    using namespace arp;
+    using namespace scene2d;
+    resource::ResourceManager resources;
+    assert(tests::loadSpriteFixture(resources));
+    constexpr auto effectId = "00000000-0000-4000-8000-000000000005";
+    constexpr auto file = ARP_SOURCE_DIR "/skills/arp-vfx/examples/spark.yaml";
+    constexpr auto spriteId = "00000000-0000-4000-8000-000000000003";
+    const auto bound = resources.find<SpriteResource>(spriteId);
+    assert(bound.ready());
+    assert(
+        resources.load<SpriteParticleEffectResource>({}, effectId, spriteId, file, 4096u).success);
+    const auto effect = resources.find<SpriteParticleEffectResource>(effectId);
+    assert(effect.ready() && effect.get()->properties().layer == 1);
+    for (const auto space : {ParticleSpace2D::World, ParticleSpace2D::OwnerLocal}) {
+        scene::Scene scene;
+        auto& owner = scene.createObject("effect");
+        auto& emitter = owner.addComponent<ParticleEmitter2DComponent>(resources, 2);
+        assert(emitter.configureEffect(effectId, space));
+        assert(!emitter.burst({NAN, 0}, 1));
+        assert(emitter.burst({.25f, 0}, 3));
+        assert(scene.fixedUpdate({.125f, 0}).ok());
+        const auto stats = emitter.telemetry();
+        assert(
+            stats.aliveParticles == 2 && stats.spawnedThisFrame == 2 && stats.droppedSpawns == 1);
+        auto transform = owner.local_transform();
+        transform.translation = {2, 0, 0};
+        transform.scale = {2, 2, 1};
+        owner.set_local_transform(transform);
+        assert(scene.fixedUpdate({.125f, 1}).ok());
+        SceneSpriteExtractor small(resources, 1), extractor(resources, 2);
+        const auto snapshot = scene.extractTraversalSnapshot({2});
+        assert(snapshot.ok());
+        assert(!small.extract(scene, snapshot));
+        assert(small.items().empty()
+            && std::string_view(small.diagnostic()) == "ARP-2D-PARTICLE-EXTRACT-CAPACITY");
+        assert(extractor.extract(scene, snapshot));
+        assert(extractor.items().size() == 2);
+        const auto& item = extractor.items().front();
+        assert(item.world.translation.x == (space == ParticleSpace2D::OwnerLocal ? 2.5f : .25f));
+        assert(item.world.scale.x == (space == ParticleSpace2D::OwnerLocal ? 1.f : .5f));
+        assert(extractor.extractLive(scene, 2) && extractor.items().size() == 2);
+        assert(extractor.items().front().world.translation.x
+            == (space == ParticleSpace2D::OwnerLocal ? 2.5f : .25f));
+        assert(!small.extractLive(scene, 2) && small.items().empty());
+        assert(std::string_view(small.diagnostic()) == "ARP-2D-PARTICLE-EXTRACT-CAPACITY");
+        assert(scene.fixedUpdate({.125f, 2}).ok());
+        assert(emitter.telemetry().retiredThisFrame == 2 && emitter.particles().empty());
+    }
+}
+
 void detachedPacketLifetime()
 {
     using namespace arp;
@@ -66,6 +194,9 @@ void detachedPacketLifetime()
 
 int main()
 {
+    spriteOnlyFactory();
+    liveExtraction();
+    particleBinding();
     using namespace arp;
     detachedPacketLifetime();
     resource::ResourceManager manager;
@@ -79,8 +210,43 @@ int main()
     description.spriteResourceId = tests::spriteA;
     object.addComponent<scene2d::SpriteRendererComponent>(description);
     scene2d::SceneSpriteExtractor extractor(manager, 4);
-    assert(extractor.extract(scene, scene.extractTraversalSnapshot({4}))
-        && extractor.items().size() == 1);
+    const auto snapshot = scene.extractTraversalSnapshot({4});
+    assert(extractor.extract(scene, snapshot) && extractor.items().size() == 1);
+    const auto beforeExtract = core::defaultCpuAllocator().stats().allocationCount;
+    for (int frame = 0; frame < 100; ++frame) {
+        assert(extractor.extract(scene, snapshot) && extractor.items().size() == 1);
+        assert(extractor.items().front().sprite.get() == a.get());
+    }
+    assert(core::defaultCpuAllocator().stats().allocationCount == beforeExtract);
+    auto reusable = scene.extractTraversalSnapshot({2, false});
+    const auto prefix = extractor.items();
+    const auto beforeRefresh = core::defaultCpuAllocator().stats().allocationCount;
+    for (int frame = 1; frame <= 100; ++frame) {
+        auto pose = object.local_transform();
+        pose.translation.x = float(frame);
+        object.set_local_transform(pose);
+        assert(scene.refreshTraversalSnapshot({2, false}, reusable));
+        assert(reusable.nodes().size() == 2 && reusable.nodes()[1].componentIds.empty());
+        assert(extractor.extract(scene, reusable, &prefix));
+        assert(extractor.items().size() == 2 && extractor.items()[0].world.translation.x == 0
+            && extractor.items()[1].world.translation.x == frame);
+    }
+    assert(core::defaultCpuAllocator().stats().allocationCount == beforeRefresh);
+    assert(snapshot.nodes()[1].worldTransform.translation.x == 0);
+    assert(!scene.refreshTraversalSnapshot({1, false}, reusable));
+    assert(!reusable.ok() && reusable.nodes().empty()
+        && reusable.diagnostic().code == scene::SceneDiagnosticCode::TraversalBudgetExceeded);
+    assert(!extractor.extract(scene, reusable, &prefix) && extractor.items().empty());
+    assert(scene.refreshTraversalSnapshot({2}, reusable) && reusable.ok()
+        && !reusable.nodes()[1].componentIds.empty());
+    scene2d::SceneSpriteExtractor tight(manager, 1);
+    assert(!tight.extract(scene, reusable, &prefix) && tight.items().empty());
+    assert(std::string_view(tight.diagnostic()) == "ARP-2D-EXTRACT-CAPACITY");
+    assert(tight.extract(scene, reusable));
+    assert(!tight.extract(scene, reusable, &tight.items()) && tight.items().empty());
+    assert(std::string_view(tight.diagnostic()) == "ARP-2D-EXTRACT-PREFIX-ALIAS");
+    object.set_local_transform(snapshot.nodes()[1].localTransform);
+    assert(extractor.extract(scene, snapshot));
     scene2d::Camera2D camera;
     core::Vec2 aligned;
     assert(camera.setPosition({.123f, .234f}) && camera.alignedPosition(16, 2, aligned));

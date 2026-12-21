@@ -471,6 +471,23 @@ struct Sema {
         return ok();
     }
 
+    // A bound object is not a constructor. Only use the receiver identity
+    // if the same module exports its exact reflected class.
+    TypePtr exportedObjectType(
+        const core::pmr::String& moduleName, const core::pmr::String& name) const
+    {
+        const auto* value = moduleRegistry->findExport(moduleName, name);
+        if (!value || !value->is_native_reference() || !value->native_reference_alive())
+            return {};
+        const auto* info = value->class_();
+        if (!info || moduleRegistry->findType(moduleName, info->name()) != info)
+            return {};
+        auto type = makeType(TypeKind::Class);
+        type->name = moduleName + "." + info->name();
+        type->reflectedClass = info;
+        return type;
+    }
+
     TypePtr typeFromReflection(const arp::reflection::typeinfo* typeInfo) const
     {
         if (typeInfo == nullptr || typeInfo->class_() == nullptr) {
@@ -1070,6 +1087,23 @@ TypePtr Sema::inferExprImpl(const ExprPtr& expr)
             if (calleeType->kind == TypeKind::Func) {
                 return checkFunctionCall(calleeType, expr->args, expr->pos);
             }
+            // Only an exported class symbol denotes a qualified constructor.
+            // A property with that same value type must not lower to MakeInstance.
+            if (calleeType->kind == TypeKind::Class && calleeType->reflectedClass) {
+                const auto& owner = expr->left->left;
+                const auto* module = currentScope && owner && owner->kind == ExprKind::Ident
+                    ? currentScope->find(owner->name)
+                    : nullptr;
+                if (!module || !module->isModuleRef || !moduleRegistry
+                    || moduleRegistry->findType(module->importModule, expr->left->name)
+                        != calleeType->reflectedClass) {
+                    setError(ScriptDiagnosticCode::NotCallable,
+                        core::pmr::String("property '", &core::defaultCpuMemoryResource())
+                            + expr->left->name + "' is not callable; read it without parentheses",
+                        expr->pos);
+                    return nullptr;
+                }
+            }
             TypePtr receiverType = inferExpr(expr->left->left);
             if (!receiverType)
                 return nullptr;
@@ -1160,6 +1194,8 @@ TypePtr Sema::inferExprImpl(const ExprPtr& expr)
                     type->reflectedClass = reflectedType;
                     return type;
                 }
+                if (auto object = exportedObjectType(moduleSymbol->importModule, expr->name))
+                    return object;
                 if (!moduleRegistry->hasExport(moduleSymbol->importModule, expr->name)) {
                     setError(ScriptDiagnosticCode::UndeclaredName,
                         core::pmr::String("module '", &core::defaultCpuMemoryResource())
@@ -1816,6 +1852,8 @@ void Sema::analyzeImport(const StmtPtr& stmt)
                     typeSymbol->isClass = true;
                     typeSymbol->importName = item.name;
                 }
+            } else if (auto object = exportedObjectType(stmt->importModule, item.name)) {
+                currentScope->findLocal(binding)->type = std::move(object);
             }
         }
     }

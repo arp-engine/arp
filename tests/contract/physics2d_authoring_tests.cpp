@@ -43,6 +43,22 @@ void authoringCycle()
         refused = std::string_view(e.what()) == "ARP-PHYSICS2D-AUTHORING-NOT-SIMULATED";
     }
     assert(refused && !bodyA.handle());
+    core::Vec2 output{17, -3};
+    refused = false;
+    try {
+        bodyA.position_into(output);
+    } catch (const std::logic_error& e) {
+        refused = std::string_view(e.what()) == "ARP-PHYSICS2D-AUTHORING-NOT-SIMULATED";
+    }
+    assert(refused && output.x == 17 && output.y == -3);
+    RigidBody2DComponent uninitialized(world);
+    refused = false;
+    try {
+        uninitialized.position_into(output);
+    } catch (const std::runtime_error& e) {
+        refused = std::string_view(e.what()) == "ARP-PHYSICS2D-BODY-STALE";
+    }
+    assert(refused && output.x == 17 && output.y == -3);
     ShapeDesc circle;
     circle.radius = .5f;
     auto& collider =

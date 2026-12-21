@@ -2,9 +2,13 @@
 #include "../common/native_startup_wait.h"
 #include "../common/null_smoke_shader_package.h"
 #include "2d/camera_2d.h"
+#include "2d/scene_component_persistence.h"
 #include "content_source_task.h"
+#include "core/diagnostics/diagnostic_error.h"
 #include "core/diagnostics/frame_time_statistics.h"
 #include "core/hash/sha256.h"
+#include "core/io/filesystem_path.h"
+#include "core/io/memory_file_backend.h"
 #include "game.h"
 #include "gameplay_source_task.h"
 #include "platform/render_system.h"
@@ -12,9 +16,16 @@
 #include "record_session.h"
 #include "render_session.h"
 #include "renderer/scene_2d_pipeline.h"
+#include "resource/asset_package_closure.h"
+#include "resource/asset_package_payload.h"
+#include "resource/sealed_asset_sources.h"
 #include "rhi/backends/null/null_backend.h"
+#include "scene/scene_asset_package.h"
+#include "scene/scene_component_persistence.h"
+#include "shader_source_task.h"
 #include "tests/fixtures/null_hidden_frame_fixture.h"
 
+#include <algorithm>
 #include <array>
 #include <charconv>
 #include <chrono>
@@ -23,12 +34,87 @@
 #include <thread>
 
 namespace {
+using arp::resource::SealedAssetSources;
+constexpr SealedAssetSources::Budget bundleBudget{64 * 1024, 64, 4 * 1024 * 1024, 24 * 1024 * 1024};
+
+void useSealedSources(arp::examples::NativeStartupFileDesc& desc,
+    const SealedAssetSources* bundle,
+    std::string_view prefix)
+{
+    if (!bundle)
+        return;
+    using namespace arp::core;
+    auto backend = makeShared<io::MemoryFileBackend>(io::MemoryFileBackendDesc{
+        bundleBudget.files, bundleBudget.totalBytes, 1, desc.maxFileBytes, 512});
+    pmr::Vector<std::string_view> directories;
+    const auto& sources = bundle->sources();
+    for (std::size_t index = 0; index < sources.size(); ++index) {
+        const auto& source = *sources.sourceAt(index);
+        const std::string_view bound(source.path);
+        if (bound.substr(0, prefix.size()) != prefix)
+            continue;
+        const auto path = bound.substr(prefix.size());
+        for (auto separator = path.find('/'); separator != path.npos;
+            separator = path.find('/', separator + 1)) {
+            const auto directory = path.substr(0, separator);
+            if (std::find(directories.begin(), directories.end(), directory) != directories.end())
+                continue;
+            if (backend->registerDirectory(directory) != io::FileIoStatus::Success)
+                throw DiagnosticError(backend->diagnostic());
+            directories.push_back(directory);
+        }
+        if (backend->registerFile(path, source.bytes.data(), source.bytes.size())
+            != io::FileIoStatus::Success)
+            throw DiagnosticError(backend->diagnostic());
+    }
+    desc.directory.clear();
+    desc.source = arp::examples::NativeStartupSource::Sealed;
+    desc.sealedBackend = std::move(backend);
+}
+
+arp::resource::ResourceHandle<arp::scene::SceneAssetResource> loadPublishedScene(
+    const SealedAssetSources& bundle, arp::resource::ResourceManager& resources)
+{
+    using namespace arp;
+    const std::filesystem::path directory = "scene";
+    auto factory = core::makeShared<scene::SceneComponentFactory>();
+    auto codecs = core::makeShared<resource::AssetPackageCodecRegistry>(2);
+    core::pmr::String diagnostic;
+    if (!scene::initializeSceneAuthoringReflection() || !scene::registerScenePersistence(*factory)
+        || !scene2d::registerSpritePersistence(*factory)
+        || !scene::registerSceneAssetPackageCodecs(*codecs, factory, diagnostic)
+        || !codecs->freeze(diagnostic))
+        throw core::DiagnosticError("ARP-SURVIVORS-SCENE-CODECS");
+    resource::AssetPackageSourceContext context;
+    context.resources.sources = &bundle.sources();
+    context.resources.requirePreloadedSources = true;
+    context.resources.maxDecodedBytes = bundleBudget.fileBytes;
+    const auto closing = resource::AssetPackageClosureService(codecs).inspectSources(directory,
+        context,
+        {1,
+            bundleBudget.files,
+            bundleBudget.fileBytes,
+            bundleBudget.totalBytes,
+            bundleBudget.fileBytes});
+    core::requireSuccessfulResult(closing, "ARP-SURVIVORS-SCENE-CLOSURE");
+    if (closing.package.entries.size() != 1
+        || closing.package.entries.front().resourceType != "SceneAssetResource")
+        throw core::DiagnosticError("ARP-SURVIVORS-SCENE-ENTRY");
+    const auto result = resource::InternalAssetPackageReader{}.loadSources(
+        directory, resources, context, bundleBudget.metadataBytes, 1, codecs);
+    core::requireSuccessfulResult(result, "ARP-SURVIVORS-SCENE-LOAD");
+    const auto& entry = closing.package.entries.front();
+    std::printf("authoredScene: %s\n", entry.resourceId.c_str());
+    return resources.find<scene::SceneAssetResource>(entry.resourceId);
+}
+
 bool prepareGameplay(const arp::core::pmr::String& root,
     bool remote,
     std::string_view url,
     arp::survivors::GameConfig& config,
     arp::survivors::Rules& rules,
-    arp::core::pmr::String& diagnostic)
+    arp::core::pmr::String& diagnostic,
+    const SealedAssetSources* bundle)
 try {
     using namespace arp;
     examples::NativeStartupFileDesc desc;
@@ -40,6 +126,7 @@ try {
         desc.directory = std::filesystem::path(root.c_str());
     desc.mountName = "survivors-gameplay";
     desc.maxFileBytes = survivors::GameplayTextLimits::maxSourceBytes;
+    useSealedSources(desc, bundle, "assets/");
     examples::NativeStartupFiles startup(std::move(desc),
         {"SURVIVORS-GAMEPLAY-SOURCE-CONFIG",
             "SURVIVORS-GAMEPLAY-SOURCE-MOUNT",
@@ -68,7 +155,9 @@ try {
     const auto configHash = core::Sha256::hexDigest(core::StringView(rules.configYaml()));
     std::printf(
         "gameplaySource: %s\ngameplayReads: %llu\ngameplayIoRetired: true\ngameplayScriptSha256: %s\ngameplayConfigSha256: %s\n",
-        remote ? "HTTP" : "NativeDirectory",
+        bundle       ? "SealedBundle"
+            : remote ? "HTTP"
+                     : "NativeDirectory",
         static_cast<unsigned long long>(task.readCount()),
         sourceHash.c_str(),
         configHash.c_str());
@@ -86,7 +175,8 @@ arp::core::SharedPtr<arp::survivors::PreparedContent> prepareContent(
     bool remote,
     std::string_view url,
     const arp::survivors::GameConfig& config,
-    arp::core::pmr::String& diagnostic)
+    arp::core::pmr::String& diagnostic,
+    const SealedAssetSources* bundle)
 try {
     using namespace arp;
     examples::NativeStartupFileDesc desc;
@@ -98,12 +188,17 @@ try {
         desc.directory = std::filesystem::path(root.c_str());
     desc.mountName = "survivors-content";
     desc.maxFileBytes = survivors::ContentSourceTask::maxSourceFileBytes;
+    useSealedSources(desc, bundle, "assets/");
     examples::NativeStartupFiles files(std::move(desc),
         {"SURVIVORS-CONTENT-SOURCE-CONFIG",
             "SURVIVORS-CONTENT-SOURCE-MOUNT",
             "SURVIVORS-CONTENT-SOURCE-RUNTIME"});
-    survivors::ContentSourceTask task(
-        files.runtime().fileService(), files.runtime().completionQueue(), files.mount(), config);
+    survivors::ContentSourceTask task(files.runtime().fileService(),
+        files.runtime().completionQueue(),
+        files.mount(),
+        config,
+        {},
+        bundle != nullptr);
     if (!examples::waitForNativeStartup(files,
             task,
             std::chrono::seconds(20),
@@ -119,7 +214,9 @@ try {
     }
     std::printf(
         "contentSource: %s\ncontentReads: %llu\ncontentIoRetired: true\ncontentSourceIdentity: %s\n",
-        remote ? "HTTP" : "NativeDirectory",
+        bundle       ? "SealedBundle"
+            : remote ? "HTTP"
+                     : "NativeDirectory",
         (unsigned long long)task.readCount(),
         prepared->sourceIdentity().c_str());
     std::printf("contentAudioDecoderPeakBytes: %llu\n",
@@ -130,6 +227,44 @@ try {
     return {};
 } catch (...) {
     diagnostic = "SURVIVORS-CONTENT-STARTUP-EXCEPTION";
+    return {};
+}
+
+arp::renderer::ShaderPackagePreparationDesc prepareShader(const std::filesystem::path& directory,
+    arp::core::pmr::String& diagnostic,
+    const SealedAssetSources* bundle)
+try {
+    using namespace arp;
+    examples::NativeStartupFileDesc desc;
+    desc.directory = directory;
+    desc.mountName = "survivors-sprite-shader";
+    desc.maxFileBytes = survivors::SceneShaderSources::maxFileBytes;
+    useSealedSources(desc, bundle, "shaders/");
+    examples::NativeStartupFiles files(std::move(desc),
+        {"SURVIVORS-SHADER-SOURCE-CONFIG",
+            "SURVIVORS-SHADER-SOURCE-MOUNT",
+            "SURVIVORS-SHADER-SOURCE-RUNTIME"});
+    survivors::ShaderSourceTask task(
+        files.runtime().fileService(), files.runtime().completionQueue(), files.mount());
+    if (!examples::waitForNativeStartup(files,
+            task,
+            std::chrono::seconds(20),
+            {"SURVIVORS-SHADER-STARTUP-TIMEOUT",
+                "SURVIVORS-SHADER-STARTUP-DISPATCH",
+                "SURVIVORS-SHADER-STARTUP-NOT-RETIRED"},
+            diagnostic))
+        return {};
+    auto result = task.preparation();
+    if (!result.prepared) {
+        diagnostic = "SURVIVORS-SHADER-PREPARATION";
+        return {};
+    }
+    std::printf("shaderSource: %s\nshaderReads: %llu\nshaderIoRetired: true\n",
+        bundle ? "SealedBundle" : "NativeDirectory",
+        static_cast<unsigned long long>(task.readCount()));
+    return result;
+} catch (const std::exception& error) {
+    diagnostic = error.what();
     return {};
 }
 
@@ -182,6 +317,8 @@ int main(int argc, char** argv)
     std::uint32_t width = 1280, height = 720, resultHold = 0, startDelay = 0, captureEveryMs = 1000;
     double secondsLimit = 0, endedAt = -1;
     core::pmr::String captureSeries, gameplayBaseUrl, contentBaseUrl;
+    std::filesystem::path bundlePath;
+    bool assetsOverride = false, profile = false, vmTiming = false;
     std::uint32_t seriesCount = 0;
     const auto executable = std::filesystem::absolute(std::filesystem::path(argv[0])).parent_path();
     core::pmr::String root((executable / "assets").string().c_str()),
@@ -212,6 +349,10 @@ int main(int argc, char** argv)
             simulate = true;
         else if (arg == "--stress")
             stress = true;
+        else if (arg == "--vm-timing")
+            vmTiming = true;
+        else if (arg == "--profile")
+            profile = true;
         else if (arg == "--resize-check")
             resizeCheck = true;
         else if (arg == "--integer-scale")
@@ -244,9 +385,12 @@ int main(int argc, char** argv)
             valid = integerArgument(i, captureEveryMs);
         else if (arg == "--capture-series" && i + 1 < argc)
             captureSeries = argv[++i];
-        else if (arg == "--assets" && i + 1 < argc)
+        else if (arg == "--asset-bundle" && i + 1 < argc)
+            bundlePath = std::filesystem::u8path(argv[++i]);
+        else if (arg == "--assets" && i + 1 < argc) {
+            assetsOverride = true;
             root = argv[++i];
-        else if (arg == "--gameplay-base-url" && i + 1 < argc) {
+        } else if (arg == "--gameplay-base-url" && i + 1 < argc) {
             remoteGameplay = true;
             gameplayBaseUrl = argv[++i];
         } else if (arg == "--content-base-url" && i + 1 < argc) {
@@ -267,6 +411,13 @@ int main(int argc, char** argv)
             return 2;
         }
     }
+    if (vmTiming
+        && (!stress || !scriptInterpreter || null || framesLimit || secondsLimit <= 1 || restarts
+            || normalRestarts || !scenario.empty() || !capturePath.empty()
+            || !captureSeries.empty())) {
+        std::fputs("ARP-SURVIVORS-VM-TIMING-ARGUMENTS\n", stderr);
+        return 2;
+    }
     if (null)
         return nullSmoke(seed, executable);
     if (!scenario.empty() && scenario != "death" && scenario != "pause" && scenario != "upgrades"
@@ -279,6 +430,12 @@ int main(int argc, char** argv)
         std::fputs("ARP-SURVIVORS-STRESS-REQUIRES-REAL-TIME-NATIVE-RENDERING\n", stderr);
         return 2;
     }
+    if (profile
+        && (stress || fixed || simulate || secondsLimit <= 1 || framesLimit || restarts
+            || normalRestarts || !capturePath.empty() || !captureSeries.empty())) {
+        std::fputs("ARP-SURVIVORS-PROFILE-REQUIRES-REAL-TIME-SECONDS\n", stderr);
+        return 2;
+    }
     if (normalRestarts
         && (stress || restarts || framesLimit || secondsLimit || !scenario.empty())) {
         std::fputs("ARP-SURVIVORS-NORMAL-RESTART-ARGUMENT-CONFLICT\n", stderr);
@@ -286,19 +443,42 @@ int main(int argc, char** argv)
     }
     GameConfig config;
     core::pmr::String diagnostic;
+    SealedAssetSources sealed;
+    const auto* bundle = bundlePath.empty() ? nullptr : &sealed;
+    if (bundle && (assetsOverride || remoteGameplay || remoteContent || !scriptInterpreter)) {
+        std::fputs("ARP-SURVIVORS-SEALED-PROFILE\n", stderr);
+        return 2;
+    }
+    if (bundle && !sealed.load(bundlePath, bundleBudget, diagnostic)) {
+        std::fprintf(stderr, "%s\n", diagnostic.c_str());
+        return 1;
+    }
     Rules rules;
-    if (!prepareGameplay(root, remoteGameplay, gameplayBaseUrl, config, rules, diagnostic)) {
+    if (!prepareGameplay(
+            root, remoteGameplay, gameplayBaseUrl, config, rules, diagnostic, bundle)) {
         std::fprintf(stderr, "%s\n", diagnostic.c_str());
         return 1;
     }
     rules.useInterpreter(scriptInterpreter);
     std::printf("scriptExecution: %s\n", scriptInterpreter ? "Interpreter" : "DirectNativeV5");
-    auto preparedContent = prepareContent(root, remoteContent, contentBaseUrl, config, diagnostic);
+    auto preparedContent =
+        prepareContent(root, remoteContent, contentBaseUrl, config, diagnostic, bundle);
     if (!preparedContent) {
         std::fprintf(stderr, "%s\n", diagnostic.c_str());
         return 1;
     }
     auto& resources = preparedContent->resources();
+    resource::ResourceHandle<scene::SceneAssetResource> authoredScene;
+    if (bundle) {
+        try {
+            authoredScene = loadPublishedScene(*bundle, resources);
+            if (!authoredScene.ready())
+                throw core::DiagnosticError("ARP-SURVIVORS-SCENE-ENTRY");
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "%s\n", error.what());
+            return 1;
+        }
+    }
     auto& content = preparedContent->content();
     std::error_code filesystemError;
     std::filesystem::create_directories(std::filesystem::path(saveRoot.c_str()), filesystemError);
@@ -350,7 +530,16 @@ int main(int argc, char** argv)
             return 1;
         }
     }
-    auto game = core::makeUnique<GameRun>(resources, content, rules, config, seed, audio.get());
+    const auto createGame = [&]() {
+        return core::makeUnique<GameRun>(resources,
+            content,
+            rules,
+            config,
+            seed,
+            audio.get(),
+            authoredScene.ready() ? authoredScene.get() : nullptr);
+    };
+    auto game = createGame();
     if (!game->setRecord(record)) {
         std::fprintf(stderr, "%s\n", game->diagnostic().c_str());
         return 1;
@@ -379,8 +568,14 @@ int main(int argc, char** argv)
     platform::WindowSystem windowSystem;
     platform::PlatformWindow window;
     platform::RenderSystem renderSystem;
+    core::UniquePtr<render_graph::FrameGraph> spriteGraph;
     core::UniquePtr<renderer::Scene2DRenderPipeline> pipeline;
     if (!simulate) {
+        const auto shader = prepareShader(executable / "shaders", diagnostic, bundle);
+        if (!shader.prepared) {
+            std::fprintf(stderr, "ARP-SURVIVORS-SHADER %s\n", diagnostic.c_str());
+            return 1;
+        }
         if (!windowSystem.initialize().success)
             return 1;
         window = windowSystem.createWindow(
@@ -401,24 +596,29 @@ int main(int argc, char** argv)
             std::fprintf(stderr, "%s\n", renderSystem.diagnostics().c_str());
             return 1;
         }
+        constexpr std::uint32_t atlasCapacity = 1;
         renderer::Scene2DRendererDesc description;
-        description.shaderPath =
-            core::pmr::String((executable / "shaders/scene_2d_sprites.slang").string().c_str());
+        description.shaderPath = SceneShaderSources::module;
         description.colorFormat = renderSystem.colorFormat();
         description.maxInstances = config.maxDrawItems;
-        description.maxAtlases = 1;
+        description.maxAtlases = atlasCapacity;
         description.frameSlots = 3;
         pipeline = core::makeUnique<renderer::Scene2DRenderPipeline>(std::move(description));
         auto result = pipeline->create({*renderSystem.gpuDevice(),
-            renderSystem.colorFormat(),
-            rhi::TextureFormat::Unknown,
-            {width, height}});
+                                           renderSystem.colorFormat(),
+                                           rhi::TextureFormat::Unknown,
+                                           {width, height}},
+            shader);
         if (result.success)
             result = pipeline->prepareAtlas(content.atlas.get()->renderImage());
         if (!result.success) {
             std::fprintf(stderr, "%s\n", result.diagnostics.c_str());
             return 1;
         }
+        spriteGraph = core::makeUnique<render_graph::FrameGraph>(
+            *renderSystem.gpuDevice(), nullptr, render_graph::FrameGraph::BarrierTracing::Disabled);
+        spriteGraph->reserveBuildStorage(atlasCapacity + 1, 1, 1);
+        std::puts("renderPath: RenderGraph");
     }
     scene2d::Viewport2DMapping mapping;
     scene2d::Camera2D camera;
@@ -462,10 +662,17 @@ int main(int argc, char** argv)
     core::FrameTimeStatistics frameTimes(config.maxFrameSamples), cpuTimes(config.maxFrameSamples),
         gpuTimes(config.maxFrameSamples);
     std::uint64_t lastGpuSerial = 0;
+    arp::survivors::CombatProfile work;
+    if (vmTiming)
+        game->prepareScriptTiming(work);
+    arp::survivors::CombatProfile::Cursor frameCost;
+    bool sampleFinished = false;
     std::uint32_t maximumDraws = 0, maximumInstances = 0;
     const auto memoryBaseline = core::defaultCpuAllocator().stats();
     auto sampleBaseline = memoryBaseline;
     bool sampling = false;
+    const double sampleStart = profile || vmTiming ? 1.0 : config.warmup;
+    const double sampleEnd = profile || vmTiming ? secondsLimit : config.warmup + config.sample;
     std::uint64_t sampledThirdPartyBytes = 0, sampledThirdPartyPeakBytes = 0;
     if (stress && secondsLimit == 0)
         secondsLimit = config.warmup + config.sample;
@@ -475,7 +682,9 @@ int main(int argc, char** argv)
     while (!close) {
         const auto begin = Clock::now();
         const double elapsed = std::chrono::duration<double>(begin - started).count();
-        if (stress && !sampling && elapsed >= config.warmup) {
+        sampleFinished = elapsed >= sampleEnd;
+        const bool measure = (stress || profile) && elapsed >= sampleStart && !sampleFinished;
+        if ((stress || profile) && !sampling && elapsed >= sampleStart) {
             sampling = true;
             sampleBaseline = core::defaultCpuAllocator().stats();
             const auto p = game->physics().telemetry();
@@ -525,8 +734,12 @@ int main(int argc, char** argv)
                     frames == 20       ? 1080
                         : frames == 40 ? 1000
                                        : 720);
-                if (!window.sync().success)
+                const auto synced = window.sync();
+                if (!synced.success) {
+                    std::fprintf(
+                        stderr, "ARP-SURVIVORS-WINDOW-RESIZE: %s\n", synced.diagnostics.c_str());
                     return 1;
+                }
             }
             events.clear();
             windowSystem.pumpEvents(events);
@@ -538,9 +751,14 @@ int main(int argc, char** argv)
                     ++resizeEvents;
                     width = window.pixelWidth();
                     height = window.pixelHeight();
+                    spriteGraph->resetForNextFrame();
                     auto result = renderSystem.resize({width, height});
-                    if (!result.success)
+                    if (!result.success) {
+                        std::fprintf(stderr,
+                            "ARP-SURVIVORS-SWAPCHAIN-RESIZE: %s\n",
+                            result.diagnostics.c_str());
                         return 1;
+                    }
                     pipeline->resize({width, height});
                 }
             }
@@ -579,11 +797,17 @@ int main(int argc, char** argv)
                 float(key(platform::WindowKey::W) || key(platform::WindowKey::ArrowUp))
                     - float(key(platform::WindowKey::S) || key(platform::WindowKey::ArrowDown))};
         }
-        if (!game->update(
-                input, delta, normalRestarts || (autoplay && !stress && elapsed >= startDelay))) {
+        if (measure)
+            frameCost.begin();
+        if (!game->update(input,
+                delta,
+                normalRestarts || (autoplay && !stress && elapsed >= startDelay),
+                measure ? &work : nullptr)) {
             std::fprintf(stderr, "%s\n", game->diagnostic().c_str());
             return 1;
         }
+        if (measure)
+            frameCost.end(work.gameplay);
         const auto t = game->telemetry();
         const bool ended = t.state == RunState::Victory || t.state == RunState::Defeat;
         if (ended && endedAt < 0) {
@@ -598,7 +822,7 @@ int main(int argc, char** argv)
         }
         if (game->restartRequested()) {
             game.reset();
-            game = core::makeUnique<GameRun>(resources, content, rules, config, seed, audio.get());
+            game = createGame();
             if (!game->valid() || !game->setRecord(record))
                 return 1;
             savedRevision = 0;
@@ -614,8 +838,18 @@ int main(int argc, char** argv)
             core::Vec2 aligned;
             if (!camera.alignedPosition(config.ppu, mapping.scale(), aligned))
                 return 1;
-            if (!game->extract(aligned, game->interpolation())
-                || !plan.build(resources, game->items())
+            if (measure)
+                frameCost.begin();
+            const bool extracted = game->extract(aligned, game->interpolation());
+            if (measure)
+                frameCost.end(work.extract);
+            arp::survivors::CombatProfile::Cursor packetCost;
+            if (measure)
+                packetCost.begin();
+            const bool planned = extracted && plan.build(resources, game->items());
+            if (measure)
+                packetCost.end(work.packetPlan);
+            if (!planned
                 || !presentation->publishState(
                     plan, game->simulationTicks(), game->simulationSeconds())) {
                 std::fprintf(stderr,
@@ -624,11 +858,17 @@ int main(int argc, char** argv)
                     plan.diagnostic() ? plan.diagnostic() : "");
                 return 1;
             }
+            if (measure)
+                packetCost.end(work.packetPublish);
             if (const auto* diagnostic = presentation->update(delta)) {
                 std::fprintf(stderr, "%s\n", diagnostic);
                 return 1;
             }
             const auto& packet = presentation->packet();
+            if (measure) {
+                packetCost.end(work.packetBuild);
+                frameCost.end(work.packet);
+            }
             // Keep pumping input/simulation while a frame slot is in flight.
             // No hostWait or busy retry of render()/acquire in the hot path.
             if (!pipeline->readyForFrame(frames)) {
@@ -675,28 +915,32 @@ int main(int argc, char** argv)
                 return 1;
             }
             auto frame = renderSystem.swapchain()->acquireNextFrame();
-            if (!frame.success)
+            if (!frame.success) {
+                std::fprintf(stderr, "ARP-SURVIVORS-ACQUIRE: %s\n", frame.diagnostics.c_str());
                 return 1;
+            }
             auto image = renderSystem.swapchain()->acquiredImage(frame);
             if (!image.success || !image.texture)
                 return 1;
-            renderer::RenderFrameRequest request;
-            request.view.frameIndex = frames;
-            renderer::RenderPipelineContext context{
-                frame, {}, nullptr, image.texture.get(), nullptr, request};
-            auto result = pipeline->renderFrame(context, packet, mapping, aligned, config.ppu);
+            auto result = pipeline->renderGraphFrame(
+                *spriteGraph, std::move(image), packet, mapping, aligned, config.ppu, frames);
             if (!result.success) {
                 std::fprintf(stderr, "%s\n", result.diagnostics.c_str());
                 return 1;
             }
-            if (!renderSystem.swapchain()->present(frame).success)
+            const auto presented =
+                renderSystem.swapchain()->present(frame, {spriteGraph->submissionCompletion()});
+            if (!presented.success) {
+                std::fprintf(stderr, "ARP-SURVIVORS-PRESENT: %s\n", presented.diagnostics.c_str());
                 return 1;
+            }
             maximumDraws = std::max(maximumDraws, pipeline->lastDrawCount());
             maximumInstances = std::max(maximumInstances, std::uint32_t(plan.instances().size()));
-            if (stress && elapsed >= config.warmup && elapsed < config.warmup + config.sample) {
+            if (measure) {
+                frameCost.end(work.submit);
                 const auto gpu = renderSystem.gpuDevice()->latestGpuTiming();
                 if (gpu.availability == rhi::GpuTimingAvailability::Available
-                    && gpu.completedFrameSerial != lastGpuSerial) {
+                    && gpu.completedFrameSerial > lastGpuSerial) {
                     lastGpuSerial = gpu.completedFrameSerial;
                     for (std::uint32_t i = 0; i < gpu.scopeCount; ++i)
                         if (gpu.scopes[i].scopeId == 0 && !gpuTimes.add(gpu.scopes[i].elapsedMs))
@@ -722,7 +966,7 @@ int main(int argc, char** argv)
         const double presentationMs =
             std::chrono::duration<double, std::milli>(completed - lastPresented).count();
         lastPresented = completed;
-        if (stress && elapsed >= config.warmup && elapsed < config.warmup + config.sample) {
+        if (measure) {
             if (!frameTimes.add(presentationMs) || !cpuTimes.add(milliseconds)) {
                 std::fputs("ARP-SURVIVORS-SAMPLE-CAPACITY\n", stderr);
                 return 1;
@@ -752,7 +996,7 @@ int main(int argc, char** argv)
                     renderSystem.waitGpuIdle();
             }
             game.reset();
-            game = core::makeUnique<GameRun>(resources, content, rules, config, seed, audio.get());
+            game = createGame();
             if (!game->valid() || !game->setRecord(record))
                 return 1;
             resetPresentation();
@@ -911,11 +1155,125 @@ int main(int argc, char** argv)
             || !weapons.boltBounces || weapons.orbitBlades <= config.baseOrbitBlades
             || weapons.pulseRadiusPercent <= 100))
         return 1;
-    if (stress && secondsLimit >= config.warmup + config.sample) {
-        const bool accepted = frameTimes.count() > 0 && gpuTimes.count() > 0 && p95 <= 16.67
-            && p99 <= 33.33 && final.enemies == config.stressEnemies
+    if (audio) {
+        const auto mixer = audio->telemetry();
+        std::printf(
+            "audioOutput: Device\naudioRenderedFrames: %llu\naudioSubmittedCommands: %llu\n",
+            static_cast<unsigned long long>(mixer.renderedFrames),
+            static_cast<unsigned long long>(mixer.submittedCommands));
+    }
+    const bool threadCpuAvailable = (profile || stress) && work.report();
+    if (profile && (!frameTimes.count() || !gpuTimes.count())) {
+        std::fputs("ARP-SURVIVORS-PROFILE-SAMPLES-UNAVAILABLE\n", stderr);
+        return 1;
+    }
+    if (stress && (vmTiming || secondsLimit >= config.warmup + config.sample)) {
+        std::printf(
+            "shapeCastWork: {\"version\":1,\"total\":%llu,\"minPerStep\":%llu,\"maxPerStep\":%llu}\n",
+            static_cast<unsigned long long>(work.shapeCasts),
+            static_cast<unsigned long long>(work.minCastsPerStep),
+            static_cast<unsigned long long>(work.maxCastsPerStep));
+        if (!work.fixedScene.visits || work.minCastsPerStep != config.stressProjectiles
+            || work.maxCastsPerStep != config.stressProjectiles
+            || work.shapeCasts != work.fixedScene.visits * config.stressProjectiles) {
+            std::fputs("ARP-SURVIVORS-SHAPE-CAST-WORKLOAD\n", stderr);
+            return 1;
+        }
+    }
+    if (vmTiming) {
+        const auto& totals = *work.fixedScript;
+        if (!sampleFinished || !frameTimes.count() || !gpuTimes.count() || !work.fixedScene.visits
+            || totals.outside.visits != work.fixedScene.visits || !totals.entry.visits
+            || !totals.bytecode.visits || !totals.reflection.visits) {
+            std::fputs("ARP-SURVIVORS-VM-TIMING-INCOMPLETE\n", stderr);
+            return 1;
+        }
+        std::printf("vmTiming: {\"version\":2,\"width\":%u,\"height\":%u,\"seed\":%llu,"
+                    "\"warmupSeconds\":%.0f,\"sampleSeconds\":%.0f",
+            width,
+            height,
+            static_cast<unsigned long long>(seed),
+            sampleStart,
+            sampleEnd - sampleStart);
+        const auto writeTiming = [](const char* name, const script::VmTimingScope::Phase& phase) {
+            std::printf(",\"%s\":{\"visits\":%llu,\"nanoseconds\":%llu}",
+                name,
+                static_cast<unsigned long long>(phase.visits),
+                static_cast<unsigned long long>(phase.nanoseconds));
+        };
+        writeTiming("outside", totals.outside);
+        const auto writeCalls = [&](const script::VmTimingScope::Totals& calls) {
+            writeTiming("entry", calls.entry);
+            writeTiming("bytecode", calls.bytecode);
+            writeTiming("reflection", calls.reflection);
+            writeTiming("host", calls.host);
+        };
+        writeCalls(totals);
+        std::printf(",\"entries\":[");
+        bool first = true;
+        std::uint64_t visits = 0;
+        for (const auto& row : work.entries) {
+            if (!row.totals.entry.visits)
+                continue;
+            if (row.id.empty() || std::any_of(row.id.begin(), row.id.end(), [](unsigned char c) {
+                    return c < 0x20 || c == '"' || c == '\\';
+                })) {
+                std::fputs("ARP-SURVIVORS-VM-TIMING-ID\n", stderr);
+                return 1;
+            }
+            std::printf("%s{\"id\":\"%s\"", first ? "" : ",", row.id.c_str());
+            writeCalls(row.totals);
+            std::printf("}");
+            first = false;
+            visits += row.totals.entry.visits;
+        }
+        if (visits != totals.entry.visits) {
+            std::fputs("ARP-SURVIVORS-VM-TIMING-INCOMPLETE\n", stderr);
+            return 1;
+        }
+        std::puts("]}");
+    } else if (stress && secondsLimit >= config.warmup + config.sample) {
+        if (!threadCpuAvailable) {
+            std::fputs("ARP-SURVIVORS-THREAD-CPU-UNAVAILABLE\n", stderr);
+            return 1;
+        }
+        const bool accepted = sampleFinished && frameTimes.count() > 0 && gpuTimes.count() > 0
+            && p95 <= 16.67 && p99 <= 33.33 && final.enemies == config.stressEnemies
             && final.projectiles == config.stressProjectiles
             && final.pickups == config.stressPickups;
+#if ARP_COPPERLIGHT_RELEASE
+        constexpr auto releaseBuild = "true";
+#else
+        constexpr auto releaseBuild = "false";
+#endif
+        std::printf(
+            "stressRun: {\"version\":3,\"release\":%s,\"completed\":%s,\"width\":%u,\"height\":%u,"
+            "\"warmupSeconds\":%.0f,\"sampleSeconds\":%.0f,\"seed\":%llu,"
+            "\"enemies\":%u,\"projectiles\":%u,\"pickups\":%u,"
+            "\"samples\":%zu,\"gpuSamples\":%zu,\"frameP95Ms\":%.6f,\"frameP99Ms\":%.6f,"
+            "\"cpuP95Ms\":%.6f,\"gpuP95Ms\":%.6f,\"maxDraws\":%u,\"maxInstances\":%u,"
+            "\"allocations\":%llu,\"catchupDebtSeconds\":%.6f}\n",
+            releaseBuild,
+            sampleFinished ? "true" : "false",
+            width,
+            height,
+            static_cast<double>(config.warmup),
+            static_cast<double>(config.sample),
+            static_cast<unsigned long long>(seed),
+            final.enemies,
+            final.projectiles,
+            final.pickups,
+            frameTimes.count(),
+            gpuTimes.count(),
+            p95,
+            p99,
+            cpu95,
+            gpu95,
+            maximumDraws,
+            maximumInstances,
+            static_cast<unsigned long long>(
+                memory.allocationCount - sampleBaseline.allocationCount),
+            final.catchupDebtSeconds);
         std::printf("performanceAcceptance: %s\n", accepted ? "Passed" : "Failed");
         if (!accepted)
             return 1;

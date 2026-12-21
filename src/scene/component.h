@@ -48,6 +48,16 @@ class ARP_API Component {
 public:
     virtual ~Component();
 
+    // Fixed at construction. These flags only select per-frame callbacks;
+    // lifecycle, events, extraction and component budgets are independent.
+    struct UpdateHooks {
+        bool variable;
+        bool fixed;
+        bool late;
+    };
+
+    UpdateHooks updateHooks() const noexcept { return updates_; }
+
     virtual const char* scriptTypeName() const { return "Component"; }
 
     ComponentId id() const { return id_; }
@@ -151,6 +161,7 @@ public:
 
 protected:
     Component();
+    explicit Component(UpdateHooks updates);
     void notifyRenderContextChanged();
 
 private:
@@ -179,6 +190,7 @@ private:
     bool started_ = false;
     bool pendingDestroy_ = false;
     bool restoring_ = false;
+    const UpdateHooks updates_;
     GameObject* owner_ = nullptr;
     arp::reflection::object reflectionObject_;
 };

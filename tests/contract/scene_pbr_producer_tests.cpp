@@ -27,6 +27,7 @@ void geometryAndMaterials()
     tests::ScenePbrFixture f;
     auto& m = *f.opaque.material;
     m.metallicFactor = .4f;
+    m.sourceResourceId = "dd543b6c-a07c-4ade-a271-8a4f1750f53f";
     m.roughnessFactor = .7f;
     m.alphaMode = "MASK";
     m.doubleSided = true;
@@ -62,6 +63,8 @@ void geometryAndMaterials()
     assert(!original->validateCurrent(originalPacket));
     assert(original->vertices()[0].uv.x == .25f);
     assert(original->sections()[0].material->roughnessFactor == .7f);
+    assert(original->sections()[0].material->sourceResourceId
+        == "dd543b6c-a07c-4ade-a271-8a4f1750f53f");
     auto changed = originalPacket;
     std::get<MeshProxy>(changed.proxies[0].payload).mesh =
         std::get<MeshProxy>(f.opaque.packet().proxies[0].payload).mesh;
@@ -179,6 +182,29 @@ void skinningGeometry()
     assert(
         !ScenePbrGeometry::create(packet, f.opaque.shader, f.opaque.shaderId, f.budget, geometry));
     assert(geometry->paletteSize() == 3 && geometry->influences().size() == 6);
+    auto nullDevice = rhi::createNullDevice();
+    resource::ResourceManager resources;
+    ScenePbrWindowPipeline window;
+    core::SharedPtr<const ScenePbrWindowAssets> assets;
+    ScenePbrWindowPipeline::Budget windowBudget{2,
+        true,
+        2,
+        2,
+        4096,
+        4096,
+        6 * sizeof(ScenePbrVertex) + 6 * sizeof(ScenePbrInfluences)
+            + 2 * sizeof(ScenePbrMaterialConstants) + 2 * sizeof(ScenePbrFrameConstants)
+            + 6 * sizeof(core::Mat4) - 1,
+        core::makeShared<core::CpuMemoryQuota>(65536)};
+    RenderPipelineCreateContext context{
+        *nullDevice, rhi::TextureFormat::Rgba16Float, rhi::TextureFormat::D32Float, {32, 24}};
+    assert(ScenePbrWindowAssets::capture(resources, geometry, windowBudget, assets).diagnostics
+        == "SCENE-PBR-WINDOW-BUFFER-BUDGET");
+    ++windowBudget.maxBufferBytes;
+    assert(ScenePbrWindowAssets::capture(resources, geometry, windowBudget, assets).diagnostics
+        == "SCENE-PBR-WINDOW-SHADER");
+    assert(!assets && !window.frameInputsReady(0));
+    assert(window.create(context, assets).diagnostics == "SCENE-PBR-WINDOW-PROFILE");
     assert(geometry->influences()[0].weights[0] == 1 && geometry->influences()[0].joints[0] == 0);
     assert(geometry->influences()[3].joints[0] == 1 && geometry->influences()[3].joints[1] == 2);
     // Cold geometry holds bind data, never the first live pose version.
@@ -343,6 +369,29 @@ void nullSmoke()
     assert(!f.create(geometry));
     auto device = rhi::createNullDevice();
     ScenePbrProducer producer;
+    ScenePbrWindowPipeline window;
+    core::SharedPtr<const ScenePbrWindowAssets> assets;
+    resource::ResourceManager resources;
+    RenderPipelineCreateContext context{
+        *device, rhi::TextureFormat::Rgba16Float, rhi::TextureFormat::D32Float, {32, 24}};
+    ScenePbrWindowPipeline::Budget windowBudget{
+        2, false, 2, 1, 4096, 4096, 65536, core::makeShared<core::CpuMemoryQuota>(65536)};
+    assert(!window.frameInputsReady(0));
+    assert(ScenePbrWindowAssets::capture(resources, geometry, windowBudget, assets).diagnostics
+        == "SCENE-PBR-WINDOW-OPT-IN");
+    windowBudget.prototypeOptIn = true;
+    windowBudget.contractVersion = 1;
+    assert(ScenePbrWindowAssets::capture(resources, geometry, windowBudget, assets).diagnostics
+        == "SCENE-PBR-WINDOW-OPT-IN");
+    windowBudget.contractVersion = 2;
+    windowBudget.maxBufferBytes = 1;
+    assert(ScenePbrWindowAssets::capture(resources, geometry, windowBudget, assets).diagnostics
+        == "SCENE-PBR-WINDOW-BUFFER-BUDGET");
+    windowBudget.maxBufferBytes = 65536;
+    assert(ScenePbrWindowAssets::capture(resources, geometry, windowBudget, assets).diagnostics
+        == "SCENE-PBR-WINDOW-SHADER");
+    assert(!assets && !window.frameInputsReady(0));
+    assert(window.create(context, assets).diagnostics == "SCENE-PBR-WINDOW-PROFILE");
     SceneOpaqueProducerBudget b;
     b.contractVersion = 1u;
     b.prototypeOptIn = true;

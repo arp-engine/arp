@@ -1,0 +1,16 @@
+type: arp.editor-scene
+contractVersion: 3
+runtimeSceneId: 98a83625-35a6-4148-a57b-7b4ff85df13e
+name: Pickup score 0
+objects:
+  - id: 1
+    name: Game
+    active: true
+    parent: 0
+    childIndex: 0
+    transform:
+      translation: {type: Vec3, fields: {x: 0.0, y: 0.0, z: 0.0}}
+      scale: {type: Vec3, fields: {x: 1.0, y: 1.0, z: 1.0}}
+      rotation: {type: Quat, fields: {x: 0.0, y: 0.0, z: 0.0, w: 1.0}}
+    components: []
+selected: 1

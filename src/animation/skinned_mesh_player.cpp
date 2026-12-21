@@ -1,6 +1,9 @@
 #include "animation/skinned_mesh_player.h"
 
+#include "animation/animator_controller.h"
+#include "animation/blend_tree.h"
 #include "animation/foot_ik.h"
+#include "animation/pose_blend.h"
 #include "core/math/math.h"
 #include "core/memory/cpu_allocator.h"
 
@@ -41,7 +44,7 @@ SkinnedMeshPlayer::SkinnedMeshPlayer(
     const arp::assets::AnimatedMeshAsset& asset, arp::core::storage::Storage storage)
     : asset_(asset), storage_(arp::core::storage::cpuStorage(std::move(storage))),
       sampledPose_(storage_.get()), localPose_(storage_.get()), modelPose_(storage_.get()),
-      skinMatrices_(storage_.get()), overrides_(storage_.get()), footIkScratch_(storage_.get())
+      skinMatrices_(storage_.get()), overrides_(storage_.get()), poseScratch_(storage_.get())
 {
     const auto jointCount = asset_.skeleton.jointCount();
     valid_ = asset_.mesh.validForIndexedDraw()
@@ -55,7 +58,7 @@ SkinnedMeshPlayer::SkinnedMeshPlayer(
     localPose_.assign(asset_.bindPose.begin(), asset_.bindPose.end());
     modelPose_.resize(jointCount);
     skinMatrices_.resize(jointCount);
-    footIkScratch_.resize(jointCount);
+    poseScratch_.resize(jointCount);
     overrides_.reserve(jointCount);
 }
 
@@ -79,7 +82,7 @@ bool SkinnedMeshPlayer::copyStateFrom(const SkinnedMeshPlayer& source)
     modelPose_ = source.modelPose_;
     skinMatrices_ = source.skinMatrices_;
     overrides_ = source.overrides_;
-    footIkScratch_ = source.footIkScratch_;
+    poseScratch_ = source.poseScratch_;
     footIkRequest_ = source.footIkRequest_;
     footIkEnabled_ = source.footIkEnabled_;
     rootWorldPos_ = source.rootWorldPos_;
@@ -90,7 +93,7 @@ bool SkinnedMeshPlayer::copyStateFrom(const SkinnedMeshPlayer& source)
 bool SkinnedMeshPlayer::update(const std::pmr::string& clipName, const float timeSeconds)
 {
     const auto* clip = findClip(clipName);
-    return clip && sampleAndFinalize(*clip, timeSeconds, nullptr);
+    return clip && sampleLocal(*clip, timeSeconds, localPose_) && finalizeFromLocalPose();
 }
 
 bool SkinnedMeshPlayer::update(const PreparedClipSampler& sampler, const float timeSeconds)
@@ -101,26 +104,28 @@ bool SkinnedMeshPlayer::update(const PreparedClipSampler& sampler, const float t
             return &owned == &clip;
         }))
         return false;
-    return sampleAndFinalize(clip, timeSeconds, &sampler);
+    return sampleLocal(clip, timeSeconds, localPose_, &sampler) && finalizeFromLocalPose();
 }
 
-bool SkinnedMeshPlayer::sampleAndFinalize(
-    const AnimationClip& clip, const float timeSeconds, const PreparedClipSampler* sampler)
+bool SkinnedMeshPlayer::sampleLocal(const AnimationClip& clip,
+    const float timeSeconds,
+    arp::core::pmr::Vector<LocalTransform>& pose,
+    const PreparedClipSampler* sampler)
 {
     if (!valid_) {
         return false;
     }
 
     const auto jointCount = asset_.skeleton.jointCount();
-    if (sampledPose_.size() != jointCount || localPose_.size() != jointCount) {
+    if (sampledPose_.size() != jointCount || pose.size() != jointCount) {
         return false;
     }
 
     for (std::size_t index = 0; index < jointCount; ++index) {
-        localPose_[index] = asset_.bindPose[index];
-        sampledPose_[index].translation = localPose_[index].translation;
-        sampledPose_[index].rotation = localPose_[index].rotation;
-        sampledPose_[index].scale = localPose_[index].scale;
+        const auto& bind = asset_.bindPose[index];
+        sampledPose_[index].translation = bind.translation;
+        sampledPose_[index].rotation = bind.rotation;
+        sampledPose_[index].scale = bind.scale;
     }
 
     if (!(sampler ? sampler->sample(timeSeconds, sampledPose_)
@@ -128,12 +133,45 @@ bool SkinnedMeshPlayer::sampleAndFinalize(
         return false;
     }
     for (std::size_t index = 0; index < jointCount; ++index) {
-        localPose_[index].translation = sampledPose_[index].translation;
-        localPose_[index].rotation = sampledPose_[index].rotation;
-        localPose_[index].scale = sampledPose_[index].scale;
+        pose[index].translation = sampledPose_[index].translation;
+        pose[index].rotation = sampledPose_[index].rotation;
+        pose[index].scale = sampledPose_[index].scale;
     }
 
-    return finalizeFromLocalPose();
+    return true;
+}
+
+const char* SkinnedMeshPlayer::updateBlendTree(
+    const BlendTree1D& tree, const AnimatorControllerRuntime& controller)
+{
+    if (!valid_ || controller.currentStateName().empty())
+        return "ANIMATION-BLEND-STATE";
+    const auto& parameters = controller.parameters();
+    const auto driver =
+        std::find_if(parameters.begin(), parameters.end(), [&](const auto& parameter) {
+            return parameter.name == tree.parameter;
+        });
+    if (tree.parameter.empty() || driver == parameters.end()
+        || driver->type != AnimatorParameterType::Float || !std::isfinite(driver->floatValue))
+        return "ANIMATION-BLEND-PARAMETER";
+    // Verify identity before dereferencing any node, including unselected clips.
+    for (const auto& node : tree.nodes)
+        if (std::none_of(asset_.clips.begin(), asset_.clips.end(), [&](const auto& owned) {
+                return node.clip == &owned;
+            }))
+            return "ANIMATION-BLEND-RIG";
+    const AnimationClip *lower, *upper;
+    float weight;
+    if (!tree.select(driver->floatValue, lower, upper, weight))
+        return "ANIMATION-BLEND-TREE";
+    const float phase = controller.normalizedTime();
+    if (!std::isfinite(phase) || !sampleLocal(*lower, phase * lower->durationSeconds, localPose_))
+        return "ANIMATION-BLEND-SAMPLE";
+    if (lower != upper
+        && (!sampleLocal(*upper, phase * upper->durationSeconds, poseScratch_)
+            || !blendPoses(localPose_, poseScratch_, weight, localPose_)))
+        return "ANIMATION-BLEND-SAMPLE";
+    return finalizeFromLocalPose() ? nullptr : "ANIMATION-BLEND-FINALIZE";
 }
 
 bool SkinnedMeshPlayer::updateLooping(const std::pmr::string& clipName, const float timeSeconds)
@@ -199,22 +237,22 @@ bool SkinnedMeshPlayer::finalizeFromLocalPose()
 
     // ---- Foot IK pass (optional) ----
     // applyFootIK reads modelPose_ (ankle positions) and writes a corrected
-    // local-space pose into footIkScratch_. We then copy it back and rebuild
+    // local-space pose into poseScratch_. We then copy it back and rebuild
     // modelPose_/skinMatrices_ so the skin uses the IK-corrected joints.
     // The scratch buffer is sized once in the constructor and reused per
     // frame (no per-frame allocation -- AGENTS.md hot-path invariant).
     if (footIkEnabled_ && footIkRequest_.ground.sampleHeight != nullptr) {
-        if (footIkScratch_.size() != jointCount) {
-            footIkScratch_.resize(jointCount);
+        if (poseScratch_.size() != jointCount) {
+            poseScratch_.resize(jointCount);
         }
         if (applyFootIK(asset_.skeleton,
                 localPose_,
                 modelPose_,
                 rootWorldPos_,
                 footIkRequest_,
-                footIkScratch_)) {
+                poseScratch_)) {
             for (std::size_t i = 0; i < jointCount; ++i) {
-                localPose_[i] = footIkScratch_[i];
+                localPose_[i] = poseScratch_[i];
             }
             // Rebuild model pose with IK-corrected local pose.
             if (!buildModelPose(asset_.skeleton, localPose_, modelPose_)) {

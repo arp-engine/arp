@@ -17,12 +17,20 @@ inline bool describeScalarScriptValue(
 }
 
 // Owned native values embed scalar fields in their allocator-accounted Value
-// carrier. ShapeDesc additionally owns one explicit PMR point buffer.
+// carrier. Shape and query buffers also own their retained PMR capacity.
 inline bool describeScriptValueMemory(
     void*, const script::Value& value, script::ScriptValueMemoryDescriptor& out) noexcept
 {
     if (value.is_native_reference())
         return false;
+    if (const auto* query =
+            script::checkedOwnedValuePayload<physics2d::PhysicsQueryBuffer>(value)) {
+        const auto& records = query->records();
+        out.allocationIdentity = records.capacity() ? static_cast<const void*>(records.data())
+                                                    : static_cast<const void*>(query);
+        out.retainedBytes = records.capacity() * sizeof(physics2d::PhysicsQueryHit);
+        return true;
+    }
     if (const auto* shape = script::checkedOwnedValuePayload<physics2d::ShapeDesc>(value)) {
         out.allocationIdentity = shape->points.capacity()
             ? static_cast<const void*>(shape->points.data())

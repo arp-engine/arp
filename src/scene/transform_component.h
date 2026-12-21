@@ -29,6 +29,8 @@ ACLASS(Ownership = Engine, Lifecycle = Explicit)
 
 class ARP_API TransformComponent final : public Component {
 public:
+    TransformComponent() : Component(UpdateHooks{}) {}
+
     const char* scriptTypeName() const override { return "TransformComponent"; }
     AFUNC()
 

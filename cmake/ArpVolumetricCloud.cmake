@@ -35,7 +35,7 @@ target_sources(arp_renderer PRIVATE src/renderer/volumetric_cloud/cloud_contract
 target_sources(arp_renderer PRIVATE src/renderer/volumetric_cloud/cloud_scene_binding.cpp)
 
 add_executable(arp_cloud_scene_binding_tests tests/contract/cloud_scene_binding_tests.cpp)
-target_link_libraries(arp_cloud_scene_binding_tests PRIVATE arp_renderer arp_rhi)
+target_link_libraries(arp_cloud_scene_binding_tests PRIVATE arp_3d arp_scene arp_renderer arp_rhi)
 target_link_libraries(arp_cloud_scene_binding_tests PRIVATE arp_rhi_null)
 target_include_directories(arp_cloud_scene_binding_tests PRIVATE .)
 target_compile_options(arp_cloud_scene_binding_tests PRIVATE -UNDEBUG)

@@ -20,6 +20,16 @@
 
 namespace arp::reflection {
 
+namespace detail {
+// A selector match proves an owned class value, never pointer compatibility
+// or the validity of a managed reference. Selector misses (including a
+// different module) still use the full conversion and control checks.
+template <typename T>
+inline constexpr bool directClassPayload =
+    std::is_class_v<T> && !std::is_same_v<std::remove_cv_t<T>, NativeObjectReference>
+    && !std::is_same_v<std::remove_cv_t<T>, object>;
+} // namespace detail
+
 // ---------------------------------------------------------------------------
 // Template constructor: wrap any value in a shared variant.
 // ---------------------------------------------------------------------------
@@ -73,6 +83,10 @@ template <typename T> bool object::can_safe_cast() const
     if constexpr (std::is_same_v<std::remove_cv_t<std::remove_reference_t<T>>, object>) {
         return true;
     }
+    if constexpr (detail::directClassPayload<std::remove_reference_t<T>>) {
+        if (value_->template exactPayloadPointer<Raw>())
+            return true;
+    }
     if (auto* control = native_control()) {
         if constexpr (std::is_pointer_v<T> || std::is_reference_v<T>) {
             return control->pointerFor(class_of<Raw>()) != nullptr;
@@ -87,7 +101,8 @@ template <typename T> bool object::can_safe_cast() const
         // engine APIs commonly use float/int/bool parameters. Treat the
         // numeric family as a checked conversion domain instead of requiring
         // exact C++ storage types at every generated call site.
-        return type() == boolean_t || type() == integer_t || type() == float_t;
+        const auto kind = type();
+        return kind == boolean_t || kind == integer_t || kind == float_t;
     } else if (is<T>() || is<Raw>()) {
         return true;
     } else if constexpr (std::is_pointer_v<T> || std::is_reference_v<T>) {
@@ -125,6 +140,10 @@ template <typename T> std::enable_if_t<std::is_reference_v<T>, T> object::cast()
 {
     using Raw = std::remove_reference_t<T>;
     using RawNoCv = std::remove_cv_t<Raw>;
+    if constexpr (detail::directClassPayload<RawNoCv> && std::is_lvalue_reference_v<T>) {
+        if (const auto* owned = value_->template exactPayloadPointer<RawNoCv>())
+            return *const_cast<RawNoCv*>(owned);
+    }
     if constexpr (std::is_same_v<RawNoCv, object>) {
         return *const_cast<object*>(this);
     } else if constexpr (std::is_enum_v<RawNoCv>) {
@@ -192,6 +211,10 @@ template <typename T> std::enable_if_t<std::is_reference_v<T>, T> object::cast()
 template <typename T> std::enable_if_t<!std::is_reference_v<T>, T> object::cast() const
 {
     using Raw = detail::raw_type_t<T>;
+    if constexpr (detail::directClassPayload<T>) {
+        if (const auto* owned = value_->template exactPayloadPointer<T>())
+            return *const_cast<T*>(owned);
+    }
     if constexpr (std::is_same_v<std::remove_cv_t<T>, object>) {
         return *this;
     } else if constexpr (std::is_enum_v<Raw> && !std::is_pointer_v<T>) {
@@ -203,6 +226,12 @@ template <typename T> std::enable_if_t<!std::is_reference_v<T>, T> object::cast(
             return static_cast<T>(*ptr<std::int64_t>());
         throw std::bad_cast();
     } else if constexpr (std::is_arithmetic_v<Raw> && !std::is_pointer_v<T>) {
+        if (const auto* owned = value_->template exactPayloadPointer<Raw>())
+            return *owned;
+        if constexpr (std::is_same_v<Raw, float>) {
+            if (const auto* number = value_->template exactPayloadPointer<double>())
+                return static_cast<float>(*number);
+        }
         if (is<Raw>())
             return static_cast<T>(*ptr<Raw>());
         if (is<bool>())

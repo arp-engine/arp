@@ -31,7 +31,9 @@ public:
         core::pmr::String name;
         core::pmr::Vector<Field> fields;
         core::pmr::Vector<core::pmr::String> fieldNames;
+        core::SharedPtr<const reflection::InstanceFieldLayout> layout;
         core::pmr::Vector<Hook> hooks;
+        scene::ScriptBehaviorComponent::UpdateHooks updates{};
         core::pmr::Vector<PhysicsHook> physicsHooks;
         ScriptSession::Entry constructor;
         bool hasConstructor = false;

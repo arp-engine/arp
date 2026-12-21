@@ -1,3 +1,7 @@
+# Immutable for the run. Reflected calls take these two scalar inputs by value.
+var ENEMY_ANGULAR_SPEED: float = 0.0
+var PROJECTILE_CAST_ANGLE: float = 0.0
+
 # Reads player movement input and applies temporary invulnerability after contact damage.
 class PlayerController(ScriptComponent):
     flow: RunFlow
@@ -47,6 +51,8 @@ class PlayerController(ScriptComponent):
 class Enemy(ScriptComponent):
     flow: RunFlow
     body: RigidBody2DComponent
+    motion: Vec2
+    base_speed: float
     sprite: SpriteRendererComponent
     animation: SpriteAnimationComponent
     hp: float
@@ -58,6 +64,8 @@ class Enemy(ScriptComponent):
 
     def setup(self, flow: RunFlow, kind: int, boss: bool):
         self.flow = flow
+        self.motion = Vec2()
+        self.base_speed = settings["enemySpeed"] * (1.0 + kind * 0.25)
         self.kind = kind
         self.boss = boss
         self.hp = settings["enemyHealth"] + flow.seconds / 60.0 * 2.0
@@ -67,6 +75,7 @@ class Enemy(ScriptComponent):
         var radius: float = 0.23
         if boss:
             self.hp = settings["bossHealth"]
+            self.base_speed = settings["bossSpeed"]
             radius = 0.65
         var t: Transform = self.game_object.world_transform()
         self.x = t.translation.x
@@ -82,26 +91,31 @@ class Enemy(ScriptComponent):
                 delete(self.flow.enemies, self.game_object.object_id() as int)
                 self.game_object.destroy_self()
             return
-        var state: BodyState = self.body.body_state()
-        self.x = state.position.x
-        self.y = state.position.y
+        var motion: Vec2 = self.motion
+        self.body.position_into(motion)
+        self.x = motion.x
+        self.y = motion.y
         var dx: float = self.flow.x - self.x
         var dy: float = self.flow.y - self.y
         var distance: float = math.sqrt(dx * dx + dy * dy)
-        var speed: float = settings["enemySpeed"] * (1.0 + self.kind * 0.25)
-        if self.boss:
-            speed = settings["bossSpeed"]
+        var speed: float = self.base_speed
         if self.flow.stress:
             speed = 0.05
         if distance > 0.000001:
             dx = dx / distance * speed
             dy = dy / distance * speed
-        require(self.body.set_velocity(v2(dx, dy), 0.0))
+        # Position has been consumed. set_velocity copies this vector.
+        motion.x = dx
+        motion.y = dy
+        require(self.body.set_velocity(motion, ENEMY_ANGULAR_SPEED))
         if distance < 0.7:
             self.flow.player.hurt()
-        self.flash = math.clamp(self.flash - dt, 0.0, 1.0)
         self.sprite.set_flip(dx < 0.0, false)
-        self.sprite.set_tint(color(1.0, 1.0 - self.flash * 6.0, 1.0 - self.flash * 6.0, 1.0))
+        # The last active step also restores the default white tint.
+        if self.flash > 0.0:
+            self.flash = math.clamp(self.flash - dt, 0.0, 1.0)
+            var channel: float = 1.0 - self.flash * 6.0
+            self.sprite.set_tint(color(1.0, channel, channel, 1.0))
 
     def damage(self, amount: int):
         if self.hp <= 0.0 or self.flow.stress:
@@ -137,6 +151,11 @@ class Projectile(ScriptComponent):
     pierce: int
     bounce: int
     history: [int]
+    cast_shape: ShapeDesc
+    cast_filter: CollisionFilter
+    cast_hits: PhysicsQueryBuffer
+    cast_origin: Vec2
+    travel: Vec2
 
     def setup(
         self,
@@ -161,6 +180,17 @@ class Projectile(ScriptComponent):
         self.pierce = pierce
         self.bounce = bounce
         self.history = []
+        # Cast inputs belong to this component. Only the two vectors change per step.
+        var shape: ShapeDesc = ShapeDesc()
+        shape.radius = 0.08
+        self.cast_shape = shape
+        var filter: CollisionFilter = CollisionFilter()
+        filter.category = 16
+        filter.mask = 4
+        self.cast_filter = filter
+        self.cast_hits = PhysicsQueryBuffer()
+        self.cast_origin = Vec2()
+        self.travel = Vec2()
         add_sprite(self.game_object, "spark", 3, false)
         pose(self.game_object, x, y, 0.3, 0.3, math.atan2(vy, vx))
 
@@ -175,6 +205,7 @@ class Projectile(ScriptComponent):
         self.game_object.destroy_self()
 
     def on_fixed_update(self, dt: float):
+        var turned: bool = false
         if self.target >= 0 and self.life <= (
             settings["projectileLifeSeconds"] - settings["projectileHomingDelaySeconds"]
         ):
@@ -183,17 +214,22 @@ class Projectile(ScriptComponent):
                 var enemy: Enemy = object.get_component("Enemy")
                 if enemy.hp > 0.0:
                     self.aim(enemy.x, enemy.y)
-        var translation: Vec2 = v2(self.vx * dt, self.vy * dt)
-        var shape: ShapeDesc = ShapeDesc()
-        shape.radius = 0.08
-        var filter: CollisionFilter = CollisionFilter()
-        filter.category = 16
-        filter.mask = 4
-        var hits: [any] = world.shape_cast_hits(shape, v2(self.x, self.y), 0.0, translation, filter)
+                    turned = true
+        var translation: Vec2 = self.travel
+        translation.x = self.vx * dt
+        translation.y = self.vy * dt
+        var origin: Vec2 = self.cast_origin
+        origin.x = self.x
+        origin.y = self.y
+        var hits: PhysicsQueryBuffer = self.cast_hits
+        world.shape_cast_into(
+            self.cast_shape, origin, PROJECTILE_CAST_ANGLE, translation, self.cast_filter, hits
+        )
         var redirected: bool = false
         if not self.flow.stress:
-            for raw in hits:
-                var hit: PhysicsQueryHit = raw
+            var hit_count: int = hits.count()
+            for hit_index in range(hit_count):
+                var hit: PhysicsQueryHit = hits.hit(hit_index)
                 var id: int = hit.objectId as int
                 var object: GameObject = scene.find_object(id)
                 if object == nil or self.seen(id):
@@ -236,7 +272,10 @@ class Projectile(ScriptComponent):
             else:
                 self.remove()
                 return
-        pose(self.game_object, self.x, self.y, 0.3, 0.3, math.atan2(self.vy, self.vx))
+        if turned or redirected:
+            pose(self.game_object, self.x, self.y, 0.3, 0.3, math.atan2(self.vy, self.vx))
+        else:
+            self.game_object.set_local_xy(self.x, self.y)
 
     def aim(self, x: float, y: float):
         var dx: float = x - self.x

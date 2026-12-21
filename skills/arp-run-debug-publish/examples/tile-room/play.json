@@ -1,0 +1,7 @@
+{
+  "radius": 0.35,
+  "steps": ["right", "right"],
+  "expectX": 2.5,
+  "expectY": 2.5,
+  "expectBlocked": 1
+}

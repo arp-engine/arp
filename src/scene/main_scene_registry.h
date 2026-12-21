@@ -29,14 +29,20 @@ public:
 
     // Host-only ownership hooks. The registry never owns the returned Scene;
     // the host factory remains responsible for storage and destruction.
+    // Scene mutations are rejected inside a destroyer. Returning false means
+    // refusal: the scene and all of its references must still be alive.
     void bindFactory(SceneFactory factory, SceneDestroyer destroyer)
     {
+        if (destroying_)
+            return;
         factory_ = std::move(factory);
         destroyer_ = std::move(destroyer);
     }
 
     void clearFactory() noexcept
     {
+        if (destroying_)
+            return;
         factory_ = {};
         destroyer_ = {};
     }
@@ -61,6 +67,7 @@ private:
     std::uint64_t generation_ = 0u;
     SceneFactory factory_;
     SceneDestroyer destroyer_;
+    bool destroying_ = false;
 };
 
 } // namespace arp::scene

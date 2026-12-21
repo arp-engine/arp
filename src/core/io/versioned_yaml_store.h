@@ -20,6 +20,18 @@ public:
         return files_.replace(std::move(path), std::move(bytes), validate);
     }
 
+    // Use the exact bytes returned by load, not a reserialized copy of the document.
+    PoolHandle saveIfUnchanged(
+        pmr::String path, const pmr::String& yaml, pmr::Vector<std::uint8_t> previous)
+    {
+        FileReplacePrecondition expected(FileReplacePrecondition::Kind::MatchBytes);
+        expected.expectedBytes = std::move(previous);
+        return files_.replaceIfUnchanged(std::move(path),
+            pmr::Vector<std::uint8_t>(yaml.begin(), yaml.end()),
+            std::move(expected),
+            validate);
+    }
+
     bool take(PoolHandle handle, AtomicFileResult& result) { return files_.take(handle, result); }
 
     // Borrowed, finite input admission. Shares the exact schema validator used

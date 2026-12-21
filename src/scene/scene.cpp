@@ -45,12 +45,14 @@ SceneUpdateResult SceneUpdateResult::failure(
 
 bool Scene::destroy_object_ref(GameObject* object)
 {
-    return object != nullptr && destroyObject(object->id()).ok();
+    return object && object->scene() == this && destroyObject(object->id()).ok();
 }
 
 bool Scene::reparent_objects(GameObject* child, GameObject* parent)
 {
-    return child != nullptr && parent != nullptr && reparent(child->id(), parent->id()).ok();
+    // Object IDs are local to a scene; a foreign ID can name an unrelated object here.
+    return child && parent && child->scene() == this && parent->scene() == this
+        && reparent(child->id(), parent->id()).ok();
 }
 
 Scene* Scene::create_scene(const arp::core::pmr::String& name)
@@ -137,6 +139,13 @@ void Scene::invalidateRenderContexts()
     ++renderContextIdentity_->revision_;
 }
 
+void Scene::invalidateStructure()
+{
+    invalidateRenderContexts();
+    structureRevision_ = renderContextIdentity_->revision();
+    lifecycleDirty_ = true;
+}
+
 Scene::Scene(arp::core::pmr::String name, SceneId sceneId, SceneExecutionMode mode)
     : GameObject(GameObjectId::fromValue(1), std::move(name), this), sceneId_(sceneId),
       executionMode_(mode)
@@ -151,15 +160,16 @@ Scene::Scene(arp::core::pmr::String name, SceneId sceneId, SceneExecutionMode mo
 
 Scene::~Scene()
 {
-    invalidateRenderContexts();
+    invalidateStructure();
     dispatching_ = true;
     const SceneUpdateContext context{};
     shuttingDown_ = true;
+    destructionPending_ = true;
     for (auto& object : objects_)
         object->pendingDestroy_ = true;
     flushDestroyed(context);
     while (!components_.empty()) {
-        invalidateRenderContexts();
+        invalidateStructure();
         auto owned = std::move(components_.back());
         components_.pop_back();
         dispatchComponentDestruction(*owned, context);
@@ -182,7 +192,7 @@ GameObject& Scene::createObject(arp::core::pmr::String name)
     // Newly created script objects belong to the canonical Scene root by
     // default. Scripts may still reparent them explicitly; keeping the
     // default rooted makes an object immediately participate in traversal.
-    invalidateRenderContexts();
+    invalidateStructure();
     result.setParentId(id_);
     appendChild(result.id());
     objectLookup_[objectId.value()] = &result;
@@ -192,12 +202,20 @@ GameObject& Scene::createObject(arp::core::pmr::String name)
 
 GameObject* Scene::findObject(GameObjectId objectId)
 {
-    const auto found = objectLookup_.find(objectId.value());
-    return found != objectLookup_.end() ? found->second : nullptr;
+    return const_cast<GameObject*>(std::as_const(*this).findObject(objectId));
 }
 
 const GameObject* Scene::findObject(GameObjectId objectId) const
 {
+    if (objectId == id())
+        return this;
+    // Creation order is dense until removal or identity restoration. Never
+    // accept a vector position without checking the object's complete ID.
+    if (!objects_.empty()) {
+        const auto index = objectId.value() - objects_.front()->id().value();
+        if (index < objects_.size() && objects_[index]->id() == objectId)
+            return objects_[index].get();
+    }
     const auto found = objectLookup_.find(objectId.value());
     return found != objectLookup_.end() ? found->second : nullptr;
 }
@@ -280,7 +298,7 @@ SceneResult Scene::reparent(GameObjectId childId, GameObjectId parentId, std::si
 
     auto success = SceneResult::success();
     if (oldParentId == parentId && oldParent) {
-        invalidateRenderContexts();
+        invalidateStructure();
         if (!oldParent->reorderChild(childId, childIndex))
             return SceneResult::failure(SceneDiagnosticCode::InvalidObjectId,
                 "Child is missing from its parent's sibling list.");
@@ -291,7 +309,7 @@ SceneResult Scene::reparent(GameObjectId childId, GameObjectId parentId, std::si
     if (!parent->prepareChildInsertion(childId, childIndex))
         return SceneResult::failure(SceneDiagnosticCode::InvalidChildIndex,
             "Child insertion index is outside the target sibling list.");
-    invalidateRenderContexts();
+    invalidateStructure();
     if (oldParentId.valid() && oldParent)
         oldParent->removeChild(childId);
     child->setParentId(parentId);
@@ -357,84 +375,100 @@ SceneUpdateResult Scene::dispatch(const SceneUpdateOptions& options, bool fixed)
     if (dispatching_)
         return SceneUpdateResult::failure(
             SceneDiagnosticCode::ScriptExecutionFailed, "ARP-SCENE-REENTRANT-DISPATCH");
-    auto& objects = updateObjects_;
-    objects.clear();
-    objects.reserve(options.maxObjectCount);
-    if (!collectUpdateOrder(*this, options, objects))
+    // Structural edits rebuild membership. Active/enabled changes only
+    // invalidate lifecycle state, including changes made inside callbacks.
+    const auto revision = structureRevision();
+    if (!prepareTraversalOrder(options.maxObjectCount))
         return SceneUpdateResult::failure(SceneDiagnosticCode::TraversalBudgetExceeded,
             "Scene update exceeded the configured object budget.");
-    // Snapshot pointer ownership, never iterators into mutable component arrays.
-    // New attachments become eligible at the next scheduler boundary.
-    updateComponents_.clear();
-    updateComponents_.reserve(options.maxComponentCount);
-    for (auto* object : objects)
-        for (const auto& component : object->components()) {
-            if (updateComponents_.size() >= options.maxComponentCount)
-                return SceneUpdateResult::failure(
-                    SceneDiagnosticCode::TraversalBudgetExceeded, "ARP-SCENE-COMPONENT-BUDGET");
-            updateComponents_.push_back(component.get());
-        }
+    if (scheduleRevision_ != revision) {
+        updateComponents_.clear();
+        updateComponents_.reserve(options.maxComponentCount);
+        for (const auto& entry : traversal_)
+            for (const auto& component : entry.object->components()) {
+                if (updateComponents_.size() >= options.maxComponentCount)
+                    return SceneUpdateResult::failure(
+                        SceneDiagnosticCode::TraversalBudgetExceeded, "ARP-SCENE-COMPONENT-BUDGET");
+                updateComponents_.push_back({component.get(),
+                    dynamic_cast<ScriptBehaviorComponent*>(component.get()),
+                    component->updateHooks()});
+            }
+        scheduleRevision_ = revision;
+    } else if (updateComponents_.size() > options.maxComponentCount) {
+        return SceneUpdateResult::failure(
+            SceneDiagnosticCode::TraversalBudgetExceeded, "ARP-SCENE-COMPONENT-BUDGET");
+    }
     dispatching_ = true;
     const SceneUpdateContext context{
         options.deltaSeconds, options.frameIndex, options.unscaledDeltaSeconds};
     const auto eligible = [](const Component& component) {
-        return !component.pendingDestroy() && component.gameObject()->activeInHierarchy()
-            && component.enabled();
+        return !component.pendingDestroy() && component.enabled()
+            && component.gameObject()->activeInHierarchy();
     };
-    SceneUpdateResult result = SceneUpdateResult::success(objects.size());
-    const auto failed = [&](Component* component) {
-        const auto* script = dynamic_cast<ScriptBehaviorComponent*>(component);
+    SceneUpdateResult result = SceneUpdateResult::success(traversal_.size());
+    const auto failed = [&](const ScriptBehaviorComponent* script) {
         if (script && script->failed()) {
             result = scriptFailureResult(script);
             return true;
         }
         return false;
     };
+    const auto ready = [&](const Component& component) {
+        return component.activeInScene() && component.started()
+            && (!lifecycleDirty_ || eligible(component));
+    };
     try {
-        for (auto* component : updateComponents_) {
-            const bool active = eligible(*component);
-            if (active != component->activeInScene()) {
-                component->setActiveInScene(active);
-                if (active)
-                    component->onEnable(context);
-                else
-                    component->onDisable(context);
-            }
-            if (failed(component))
-                break;
-        }
-        if (result.ok())
-            for (auto* component : updateComponents_) {
-                if (eligible(*component) && component->activeInScene() && !component->started()) {
-                    component->setStarted(true);
-                    component->onStart(context);
+        if (lifecycleDirty_) {
+            // Clear before calling hooks: a mutation may affect an earlier
+            // component and must schedule another reconciliation next time.
+            lifecycleDirty_ = false;
+            for (const auto& [component, script, updates] : updateComponents_) {
+                const bool active = eligible(*component);
+                if (active != component->activeInScene()) {
+                    component->setActiveInScene(active);
+                    if (active)
+                        component->onEnable(context);
+                    else
+                        component->onDisable(context);
                 }
-                if (failed(component))
+                if (failed(script))
                     break;
             }
+            if (result.ok())
+                for (const auto& [component, script, updates] : updateComponents_) {
+                    if (!component->started() && component->activeInScene()
+                        && eligible(*component)) {
+                        component->setStarted(true);
+                        component->onStart(context);
+                    }
+                    if (failed(script))
+                        break;
+                }
+        }
         if (result.ok())
-            for (auto* component : updateComponents_) {
-                if (eligible(*component) && component->activeInScene() && component->started()) {
+            for (const auto& [component, script, updates] : updateComponents_) {
+                if ((fixed ? updates.fixed : updates.variable) && ready(*component)) {
                     if (fixed)
                         component->onFixedUpdate(context);
                     else
                         component->onUpdate(context);
                 }
-                if (failed(component))
+                if (failed(script))
                     break;
             }
         if (!fixed && result.ok())
-            for (auto* component : updateComponents_) {
-                if (eligible(*component) && component->activeInScene() && component->started())
+            for (const auto& [component, script, updates] : updateComponents_) {
+                if (updates.late && ready(*component))
                     component->onLateUpdate(context);
-                if (failed(component))
+                if (failed(script))
                     break;
             }
     } catch (const std::exception& error) {
         result = SceneUpdateResult::failure(
             SceneDiagnosticCode::ScriptExecutionFailed, core::pmr::String(error.what()));
     }
-    updateComponents_.clear();
+    if (!result.ok())
+        lifecycleDirty_ = true;
     flushDestroyed(context);
     dispatching_ = false;
     return result;
@@ -469,15 +503,15 @@ SceneUpdateResult Scene::dispatchEvents(const SceneUpdateOptions& options)
             auto* object = findObject(event.target);
             if (!object || !object->activeInHierarchy())
                 continue;
-            updateComponents_.clear();
+            eventComponents_.clear();
             if (object->components().size() > options.maxComponentCount) {
                 result = SceneUpdateResult::failure(
                     SceneDiagnosticCode::TraversalBudgetExceeded, "ARP-SCENE-COMPONENT-BUDGET");
                 break;
             }
             for (const auto& component : object->components())
-                updateComponents_.push_back(component.get());
-            for (auto* component : updateComponents_) {
+                eventComponents_.push_back(component.get());
+            for (auto* component : eventComponents_) {
                 if (!component->pendingDestroy() && !object->pendingDestroy()
                     && component->enabled() && component->activeInScene() && component->started())
                     component->onEvent(event);
@@ -494,7 +528,7 @@ SceneUpdateResult Scene::dispatchEvents(const SceneUpdateOptions& options)
         result = SceneUpdateResult::failure(
             SceneDiagnosticCode::ScriptExecutionFailed, core::pmr::String(error.what()));
     }
-    updateComponents_.clear();
+    eventComponents_.clear();
     dispatchEvents_.clear();
     flushDestroyed({options.deltaSeconds, options.frameIndex});
     dispatching_ = false;
@@ -530,10 +564,10 @@ SceneUpdateResult Scene::dispatchPhysicsEvents(
                     SceneDiagnosticCode::TraversalBudgetExceeded, "ARP-SCENE-COMPONENT-BUDGET");
                 break;
             }
-            updateComponents_.clear();
+            eventComponents_.clear();
             for (const auto& component : object->components())
-                updateComponents_.push_back(component.get());
-            for (auto* component : updateComponents_) {
+                eventComponents_.push_back(component.get());
+            for (auto* component : eventComponents_) {
                 if (!component->pendingDestroy() && !object->pendingDestroy()
                     && component->enabled() && component->activeInScene() && component->started()) {
                     auto* script = dynamic_cast<ScriptBehaviorComponent*>(component);
@@ -553,7 +587,7 @@ SceneUpdateResult Scene::dispatchPhysicsEvents(
         result = SceneUpdateResult::failure(
             SceneDiagnosticCode::ScriptExecutionFailed, core::pmr::String(error.what()));
     }
-    updateComponents_.clear();
+    eventComponents_.clear();
     if (result.ok())
         result = SceneUpdateResult::success(invoked);
     flushDestroyed({options.deltaSeconds, options.frameIndex});
@@ -563,7 +597,8 @@ SceneUpdateResult Scene::dispatchPhysicsEvents(
 
 void Scene::markDestroyed(GameObject& object)
 {
-    invalidateRenderContexts();
+    invalidateStructure();
+    destructionPending_ = true;
     object.pendingDestroy_ = true;
     for (const auto child : object.childIds())
         if (auto* value = findObject(child))
@@ -583,6 +618,8 @@ void Scene::dispatchComponentDestruction(Component& component, const SceneUpdate
 
 void Scene::flushDestroyed(const SceneUpdateContext& context)
 {
+    if (!destructionPending_)
+        return;
     const auto destroyComponent = [&](core::UniquePtr<Component> owned) {
         dispatchComponentDestruction(*owned, context);
     };
@@ -606,7 +643,7 @@ void Scene::flushDestroyed(const SceneUpdateContext& context)
                 continue;
             if (auto* parent = findObject(object->parentId()))
                 parent->removeChild(object->id());
-            invalidateRenderContexts();
+            invalidateStructure();
             auto owned = std::move(objects_[i]);
             objects_.erase(objects_.begin() + i);
             objectLookup_.erase(owned->id().value());
@@ -625,7 +662,7 @@ void Scene::flushDestroyed(const SceneUpdateContext& context)
                 if (!object.components_[i]->pendingDestroy())
                     continue;
                 const auto id = object.components_[i]->id();
-                invalidateRenderContexts();
+                invalidateStructure();
                 auto owned = std::move(object.components_[i]);
                 object.components_.erase(object.components_.begin() + i);
                 object.componentIds_.erase(
@@ -646,17 +683,44 @@ void Scene::flushDestroyed(const SceneUpdateContext& context)
         if (!changed)
             break;
     }
+    destructionPending_ = false;
 }
 
 SceneTraversalSnapshot Scene::extractTraversalSnapshot(const SceneTraversalOptions& options)
 {
-    arp::core::pmr::Vector<SceneTraversalNode> nodes;
-    nodes.reserve(options.maxNodeCount);
-    if (!collectTraversal(*this, Transform::identity(), true, options, nodes)) {
-        return SceneTraversalSnapshot::failure(SceneDiagnosticCode::TraversalBudgetExceeded,
-            "Scene traversal exceeded the configured node budget.");
+    auto snapshot = SceneTraversalSnapshot::success({});
+    refreshTraversalSnapshot(options, snapshot);
+    return snapshot;
+}
+
+bool Scene::refreshTraversalSnapshot(
+    const SceneTraversalOptions& options, SceneTraversalSnapshot& destination)
+{
+    if (!refreshTraversal(options.maxNodeCount)) {
+        destination.nodes_.clear();
+        destination.diagnostic_ = {SceneDiagnosticCode::TraversalBudgetExceeded,
+            "Scene traversal exceeded the configured node budget."};
+        return false;
     }
-    return SceneTraversalSnapshot::success(std::move(nodes));
+    destination.nodes_.resize(traversal_.size());
+    for (std::size_t i = 0; i < traversal_.size(); ++i) {
+        const auto& entry = traversal_[i];
+        const auto& object = *entry.object;
+        auto& node = destination.nodes_[i];
+        node.objectId = object.id();
+        node.parentId = object.parentId();
+        node.transformComponentId = object.transform().id();
+        node.localTransform = object.transform().localTransform();
+        node.worldTransform = object.transform().worldTransform();
+        node.active = object.active();
+        node.activeInHierarchy = entry.activeInHierarchy;
+        if (options.includeComponentIds)
+            node.componentIds = object.componentIds();
+        else
+            node.componentIds.clear();
+    }
+    destination.diagnostic_ = {};
+    return true;
 }
 
 void Scene::requireIdentityIdle() const
@@ -707,56 +771,44 @@ Transform Scene::computeWorldTransform(GameObjectId objectId) const
         computeWorldTransform(object->parentId()), object->transform().localTransform());
 }
 
-bool Scene::collectTraversal(GameObject& object,
-    const Transform& parentWorld,
-    bool parentActiveInHierarchy,
-    const SceneTraversalOptions& options,
-    arp::core::pmr::Vector<SceneTraversalNode>& nodes)
+bool Scene::prepareTraversalOrder(std::size_t maximum)
 {
-    if (nodes.size() >= options.maxNodeCount) {
+    if (traversalRevision_ == structureRevision_)
+        return traversal_.size() <= maximum;
+    traversal_.clear();
+    traversal_.reserve(std::min(maximum, objects_.capacity() + 1));
+    if (!collectTraversalOrder(*this, SIZE_MAX, maximum))
         return false;
-    }
+    traversalRevision_ = structureRevision_;
+    return true;
+}
 
-    const auto worldTransform = object.parentId().valid()
-        ? composeTransforms(parentWorld, object.transform().localTransform())
-        : object.transform().localTransform();
-    object.transform().setWorldTransformForTraversal(worldTransform);
-
-    const auto activeInHierarchy = parentActiveInHierarchy && object.active();
-    SceneTraversalNode node;
-    node.objectId = object.id();
-    node.parentId = object.parentId();
-    node.transformComponentId = object.transform().id();
-    node.localTransform = object.transform().localTransform();
-    node.worldTransform = worldTransform;
-    node.active = object.active();
-    node.activeInHierarchy = activeInHierarchy;
-    node.componentIds = object.componentIds();
-    nodes.push_back(std::move(node));
-
+bool Scene::collectTraversalOrder(GameObject& object, std::size_t parent, std::size_t maximum)
+{
+    if (traversal_.size() >= maximum)
+        return false;
+    const auto index = traversal_.size();
+    traversal_.push_back({&object, parent, false});
     for (const auto childId : object.childIds()) {
         auto* child = requireMutableObject(childId);
-        if (child != nullptr
-            && !collectTraversal(*child, worldTransform, activeInHierarchy, options, nodes)) {
+        if (child && !collectTraversalOrder(*child, index, maximum))
             return false;
-        }
     }
     return true;
 }
 
-bool Scene::collectUpdateOrder(GameObject& object,
-    const SceneUpdateOptions& options,
-    arp::core::pmr::Vector<GameObject*>& objects)
+bool Scene::refreshTraversal(std::size_t maximum)
 {
-    if (objects.size() >= options.maxObjectCount) {
+    if (!prepareTraversalOrder(maximum))
         return false;
-    }
-    objects.push_back(&object);
-    for (const auto childId : object.childIds()) {
-        auto* child = requireMutableObject(childId);
-        if (child != nullptr && !collectUpdateOrder(*child, options, objects)) {
-            return false;
-        }
+    for (auto& entry : traversal_) {
+        auto& transform = entry.object->transform();
+        const auto* parent = entry.parent == SIZE_MAX ? nullptr : &traversal_[entry.parent];
+        transform.setWorldTransformForTraversal(parent
+                ? composeTransforms(
+                      parent->object->transform().worldTransform(), transform.localTransform())
+                : transform.localTransform());
+        entry.activeInHierarchy = (!parent || parent->activeInHierarchy) && entry.object->active();
     }
     return true;
 }

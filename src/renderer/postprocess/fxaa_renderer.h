@@ -6,6 +6,7 @@
 #include "renderer/renderer_common.h"
 
 #include <array>
+#include <cmath>
 #include <memory>
 
 namespace arp::renderer {
@@ -111,6 +112,7 @@ private:
             if (!samplerCreation)
                 return {false, samplerCreation.status().diagnosticId()};
             sampler_ = std::move(samplerCreation).takeValue();
+            colorFormat_ = desc.colorFormat;
 
             return RendererResult{true, ""};
         }();
@@ -120,6 +122,68 @@ private:
     }
 
 public:
+    // Bind persistent inputs at setup. A slot must not be rebound until the
+    // graph submission using it completes; keep this renderer alive through execution.
+    RendererResult prepareInput(std::uint32_t slot, rhi::GpuTexture& source)
+    {
+        if ((source.desc().usage & rhi::TextureUsage::Sampled) == rhi::TextureUsage::None)
+            return {false, "FXAA-INPUT-USAGE"};
+        return ensureInputDescriptor(source, slot);
+    }
+
+    RendererResult addPass(render_graph::FrameGraph& graph,
+        render_graph::TextureHandle input,
+        render_graph::TextureHandle output,
+        std::uint32_t slot,
+        FxaaSettings settings = {})
+    {
+        if (!settings.enabled || !std::isfinite(settings.contrastThreshold)
+            || settings.contrastThreshold < 0 || settings.contrastThreshold > 1)
+            return {false, "FXAA-SETTINGS"};
+        auto& source = graph.texture(input);
+        auto& target = graph.texture(output);
+        if (source.id() == target.id())
+            return {false, "FXAA-TARGET-ALIAS"};
+        if (!pipeline_ || slot >= kFxaaDescriptorSetSlots || !inputViews_[slot]
+            || boundInputColors_[slot] != source.id())
+            return {false, "FXAA-INPUT-NOT-PREPARED"};
+        if (target.desc().format != colorFormat_
+            || (target.desc().usage & rhi::TextureUsage::RenderAttachment)
+                == rhi::TextureUsage::None)
+            return {false, "FXAA-OUTPUT-TARGET"};
+        settings.inputUvYTransform =
+            rhi::semantics::textureUvYTransformForBackend(device_.backend());
+        const FxaaRhiDrawDesc draw{source,
+            target,
+            *pipeline_,
+            *descriptorSets_[slot],
+            buildFxaaPushConstants(detail::extent2D(source.desc().extent), settings),
+            true};
+        if (auto valid = validateFxaaDrawDesc(draw); !valid.success)
+            return valid;
+        graph.addPass("Fxaa")
+            .access(input,
+                {rhi::ResourceState::ShaderRead,
+                    rhi::PipelineStage::FragmentShader,
+                    rhi::ResourceAccess::ShaderRead},
+                rhi::defaultTextureSubresourceRange(source.desc()))
+            .writeAttachment(output,
+                rhi::ResourceState::ColorAttachment,
+                rhi::LoadOp::DontCare,
+                rhi::StoreOp::Store)
+            .executeRenderPass([this, slot, draw](render_graph::RenderPassContext& context) {
+                if (!pipeline_ || !inputViews_[slot]
+                    || boundInputColors_[slot] != draw.inputColor.id()
+                    || pipeline_.get() != &draw.pipeline
+                    || descriptorSets_[slot].get() != &draw.descriptorSet)
+                    throw core::DiagnosticError("FXAA-INPUT-NOT-PREPARED");
+                const auto result = recordFxaaDraw(context.renderPass(), draw);
+                if (!result.success)
+                    throw core::DiagnosticError(result.diagnostics.c_str());
+            });
+        return {true, {}};
+    }
+
     RendererResult drawFrame(const RenderFrameContext& frame,
         rhi::GpuTexture& sourceColor,
         const FxaaSettings& settings = {})
@@ -263,6 +327,7 @@ private:
     }
 
     rhi::GpuDevice& device_;
+    rhi::TextureFormat colorFormat_ = rhi::TextureFormat::Unknown;
     rhi::ShaderPackageDesc shaderPackage_;
     arp::core::UniquePtr<rhi::PipelineLayout> pipelineLayout_;
     arp::core::UniquePtr<rhi::RenderPipeline> pipeline_;

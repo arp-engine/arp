@@ -18,7 +18,8 @@ bool BlendTree1D::valid() const
         return false;
     }
     for (const auto& node : nodes) {
-        if (node.clip == nullptr) {
+        if (!node.clip || !std::isfinite(node.threshold)
+            || !std::isfinite(node.clip->durationSeconds) || node.clip->durationSeconds <= 0) {
             return false;
         }
     }
@@ -30,110 +31,58 @@ bool BlendTree1D::valid() const
     return true;
 }
 
+bool BlendTree1D::select(
+    float value, const AnimationClip*& lower, const AnimationClip*& upper, float& weight) const
+{
+    if (!std::isfinite(value) || !valid())
+        return false;
+
+    auto right = std::lower_bound(
+        nodes.begin(), nodes.end(), value, [](const BlendTree1DNode& node, float v) {
+            return node.threshold < v;
+        });
+    if (right == nodes.end() || right == nodes.begin() || right->threshold == value) {
+        lower = upper = (right == nodes.end() ? nodes.back() : *right).clip;
+        weight = 0;
+        return true;
+    }
+    const auto& left = *(right - 1);
+    lower = left.clip;
+    upper = right->clip;
+    weight = static_cast<float>(
+        (double(value) - left.threshold) / (double(right->threshold) - left.threshold));
+    return true;
+}
+
 bool evaluateBlendTree1D(const BlendTree1D& tree,
     const float parameterValue,
     const float normalizedTime,
     std::pmr::vector<LocalTransform>& outPose)
 {
-    if (!tree.valid()) {
+    const AnimationClip *lower, *upper;
+    float weight;
+    if (!std::isfinite(normalizedTime) || !tree.select(parameterValue, lower, upper, weight))
         return false;
-    }
-
-    const auto clampPhase = std::max(0.0f, std::min(1.0f, normalizedTime));
-
-    // Clamp to first node when below the lowest threshold.
-    if (parameterValue <= tree.nodes.front().threshold) {
-        std::pmr::vector<JointTransform> sampled;
-        const auto jointCount = jointCountOf(*tree.nodes.front().clip);
-        if (jointCount == 0) {
+    const auto count = jointCountOf(*lower);
+    if (!count || count != jointCountOf(*upper))
+        return false;
+    const auto phase = std::clamp(normalizedTime, 0.f, 1.f);
+    auto* memory = &arp::core::defaultCpuMemoryResource();
+    arp::core::pmr::Vector<JointTransform> sampled(count, memory);
+    const auto sample = [&](const AnimationClip& clip,
+                            arp::core::pmr::Vector<LocalTransform>& pose) {
+        std::fill(sampled.begin(), sampled.end(), JointTransform{});
+        if (!sampleClip(clip, phase * clip.durationSeconds, sampled))
             return false;
-        }
-        sampled.resize(jointCount);
-        if (!sampleClip(*tree.nodes.front().clip,
-                clampPhase * tree.nodes.front().clip->durationSeconds,
-                sampled)) {
-            return false;
-        }
-        if (outPose.size() != jointCount) {
-            outPose.resize(jointCount);
-        }
-        for (std::size_t i = 0; i < jointCount; ++i) {
-            outPose[i].translation = sampled[i].translation;
-            outPose[i].rotation = sampled[i].rotation;
-            outPose[i].scale = sampled[i].scale;
-        }
+        pose.resize(count);
+        for (std::size_t i = 0; i < count; ++i)
+            pose[i] = {sampled[i].translation, sampled[i].rotation, sampled[i].scale};
         return true;
-    }
-
-    // Clamp to last node when above the highest threshold.
-    if (parameterValue >= tree.nodes.back().threshold) {
-        std::pmr::vector<JointTransform> sampled;
-        const auto jointCount = jointCountOf(*tree.nodes.back().clip);
-        if (jointCount == 0) {
-            return false;
-        }
-        sampled.resize(jointCount);
-        if (!sampleClip(*tree.nodes.back().clip,
-                clampPhase * tree.nodes.back().clip->durationSeconds,
-                sampled)) {
-            return false;
-        }
-        if (outPose.size() != jointCount) {
-            outPose.resize(jointCount);
-        }
-        for (std::size_t i = 0; i < jointCount; ++i) {
-            outPose[i].translation = sampled[i].translation;
-            outPose[i].rotation = sampled[i].rotation;
-            outPose[i].scale = sampled[i].scale;
-        }
-        return true;
-    }
-
-    // Find the bracketing pair [i-1, i].
-    std::size_t hi = 1;
-    while (hi < tree.nodes.size() && tree.nodes[hi].threshold <= parameterValue) {
-        ++hi;
-    }
-    const auto lo = hi - 1;
-    const float t0 = tree.nodes[lo].threshold;
-    const float t1 = tree.nodes[hi].threshold;
-    const float range = t1 - t0;
-    const float localT = range > 0.0f ? (parameterValue - t0) / range : 0.0f;
-
-    // Sample both clips at phase-synchronised times.
-    const auto jointCount = jointCountOf(*tree.nodes[lo].clip);
-    if (jointCount == 0 || jointCountOf(*tree.nodes[hi].clip) != jointCount) {
-        return false;
-    }
-
-    std::pmr::vector<JointTransform> sampledLo;
-    std::pmr::vector<JointTransform> sampledHi;
-    sampledLo.resize(jointCount);
-    sampledHi.resize(jointCount);
-
-    if (!sampleClip(
-            *tree.nodes[lo].clip, clampPhase * tree.nodes[lo].clip->durationSeconds, sampledLo)) {
-        return false;
-    }
-    if (!sampleClip(
-            *tree.nodes[hi].clip, clampPhase * tree.nodes[hi].clip->durationSeconds, sampledHi)) {
-        return false;
-    }
-
-    std::pmr::vector<LocalTransform> poseLo;
-    std::pmr::vector<LocalTransform> poseHi;
-    poseLo.resize(jointCount);
-    poseHi.resize(jointCount);
-    for (std::size_t i = 0; i < jointCount; ++i) {
-        poseLo[i].translation = sampledLo[i].translation;
-        poseLo[i].rotation = sampledLo[i].rotation;
-        poseLo[i].scale = sampledLo[i].scale;
-        poseHi[i].translation = sampledHi[i].translation;
-        poseHi[i].rotation = sampledHi[i].rotation;
-        poseHi[i].scale = sampledHi[i].scale;
-    }
-
-    return blendPoses(poseLo, poseHi, localT, outPose);
+    };
+    if (lower == upper)
+        return sample(*lower, outPose);
+    arp::core::pmr::Vector<LocalTransform> a(memory), b(memory);
+    return sample(*lower, a) && sample(*upper, b) && blendPoses(a, b, weight, outPose);
 }
 
 } // namespace animation

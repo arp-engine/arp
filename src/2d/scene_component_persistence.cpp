@@ -14,26 +14,36 @@ bool register_scene2d_authoring_reflection(arp::script::ModuleRegistration*);
 }
 
 namespace arp::scene2d {
+bool registerSpritePersistence(scene::SceneComponentFactory& factory)
+{
+    static const bool schema =
+        reflection::generated::register_scene2d_authoring_reflection(nullptr);
+    return schema && scene::initializeSceneAuthoringReflection()
+        && (factory.contains("SpriteRendererComponent")
+            || factory.add("SpriteRendererComponent",
+                [] {
+                    return core::makeUnique<SpriteRendererComponent>(SpriteRendererComponentDesc{});
+                }))
+        && factory.persist<SpriteRendererComponent>("arp.sprite/1", "SpriteRendererComponent")
+        && factory.setInspectionState("arp.sprite/1", [] {
+               return reflection::object(SpriteRendererComponentDesc{});
+           });
+}
+
 bool registerScene2DPersistence(scene::SceneComponentFactory& factory,
     resource::ResourceManager& resources,
     core::SharedPtr<physics2d::PhysicsWorld2D> world,
     physics2d::ComponentUsage usage)
 {
-    static const bool schema =
-        reflection::generated::register_scene2d_authoring_reflection(nullptr);
-    if (!schema || !scene::initializeSceneAuthoringReflection() || !world || !world->valid())
+    if (!world || !world->valid() || !registerSpritePersistence(factory))
         return false;
     auto add = [&](const char* name, scene::SceneComponentFactory::Create create) {
         return factory.contains(name) || factory.add(name, std::move(create));
     };
-    return add("SpriteRendererComponent",
-               [] {
-                   return core::makeUnique<SpriteRendererComponent>(SpriteRendererComponentDesc{});
+    return add("RigidBody2DComponent",
+               [world, usage] {
+                   return core::makeUnique<physics2d::RigidBody2DComponent>(world, usage);
                })
-        && add("RigidBody2DComponent",
-            [world, usage] {
-                return core::makeUnique<physics2d::RigidBody2DComponent>(world, usage);
-            })
         && add("Collider2DComponent",
             [world, usage] {
                 return core::makeUnique<physics2d::Collider2DComponent>(world, usage);
@@ -62,7 +72,6 @@ bool registerScene2DPersistence(scene::SceneComponentFactory& factory,
             [] {
                 return core::makeUnique<scene::ObjectLinksComponent>();
             })
-        && factory.persist<SpriteRendererComponent>("arp.sprite/1", "SpriteRendererComponent")
         && factory.persist<physics2d::RigidBody2DComponent>(
             "arp.rigid-body2d/1", "RigidBody2DComponent")
         && factory.persist<physics2d::Collider2DComponent>(
@@ -83,10 +92,6 @@ bool registerScene2DPersistence(scene::SceneComponentFactory& factory,
             })
         && factory.persist<scene::ObjectLinksComponent>(
             "arp.object-links/1", "ObjectLinksComponent")
-        && factory.setInspectionState("arp.sprite/1",
-            [] {
-                return reflection::object(SpriteRendererComponentDesc{});
-            })
         && factory.setInspectionState("arp.rigid-body2d/1",
             [] {
                 return reflection::object(physics2d::RigidBody2DEditorProperties{});

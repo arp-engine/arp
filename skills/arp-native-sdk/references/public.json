@@ -1,0 +1,23 @@
+{
+  "contractVersion": 1,
+  "package": "ArpGame",
+  "target": "ARP::Game",
+  "targetOnly": {"core/io/browser_save_slot.h": "Emscripten"},
+  "headers": {
+    "core": ["core/io/filesystem_path.h", "core/time/timer_service.h", "core/io/versioned_yaml_store.h", "core/io/browser_save_slot.h", "core/container/generation_pool.h", "core/diagnostics/frame_time_statistics.h", "core/memory/cpu_allocator.h", "core/concurrency/callback.h", "core/time/game_clock.h", "core/io/file_io.h", "core/encoding/json_document.h", "core/hash/sha256.h", "core/text/utf8.h", "core/math.h", "core/math/seeded_random.h", "core/encoding/yaml_contract.h", "core/io/atomic_file_service.h", "core/io/staged_directory.h", "core/io/file_service.h", "core/io/native_directory_file_backend.h", "core/io/mounted_file_backend.h", "core/runtime/completion_queue.h"],
+    "rhi": ["rhi/gpu_device.h"],
+    "scene": ["scene/scene.h", "scene/game_object.h", "scene/transform.h", "scene/runtime_components.h", "scene/component.h", "scene/scene_state_machine.h", "scene/component_factory.h", "scene/script_component_module.h", "scene/script_world_bindings.h", "scene/camera.h", "scene/camera_temporal_component.h", "scene/scene_runtime_profile_component.h", "scene/main_scene_registry.h", "scene/scene_asset_resource.h", "scene/scene_component_persistence.h", "scene/scene_asset_package.h"],
+    "resource": ["resource/resource_manager.h", "resource/mesh_asset_resources.h", "resource/gltf_material_resources.h", "resource/prefab_asset_resources.h", "resource/cooked_resource.h", "resource/resource_domain.h", "resource/internal_asset_package.h", "resource/terrain_asset_resource.h", "resource/asset_package_closure.h", "resource/internal_asset_package_loader.h"],
+    "renderer": ["renderer/render_graph/render_graph.h", "renderer/scene/render_scene.h", "renderer/scene/render_view.h", "renderer/scene_2d_pipeline.h", "renderer/pipeline/basic_forward_contract.h", "renderer/pipeline/basic_forward_pipeline.h", "renderer/pipeline/scene_pbr_producer.h", "renderer/scene/surface_mesh_resource_capture.h", "renderer/scene/skin_mesh_resource.h", "renderer/world/animation/animation_pose_capture.h", "renderer/postprocess/display_transfer_renderer.h", "shader/generated_shader_artifact_set.h", "renderer/materials/texture_upload.h", "renderer/postprocess/fxaa_renderer.h"],
+    "platform": ["platform/render_system.h", "platform/input_bridge.h", "platform/window.h", "platform/renderdoc_capture_scope.h"],
+    "2d": ["2d/sprite_resources.h", "2d/tile_map_runtime.h", "2d/scene_2d_streaming.h", "2d/sprite_draw_plan.h", "2d/sprite_animator.h", "2d/particle_emitter_component.h", "2d/scene_sprite_extractor.h", "2d/physics_components.h", "2d/sprite_animation_component.h", "2d/sprite_text_component.h", "2d/tile_resources.h", "2d/scene_contact_batch.h", "2d/scene_component_factory.h", "2d/screen_canvas_component.h"],
+    "3d": ["3d/camera_parameters.h", "3d/terrain/terrain_streamer.h", "3d/components.h", "3d/scene_component_persistence.h"],
+    "animation": ["animation/animation.h", "animation/animator_controller.h", "animation/blend_tree.h", "animation/skinned_mesh_player.h", "assets/animated_mesh_source_import.h"],
+    "physics": ["physics/2d/physics_world_2d.h", "physics/3d/physics_world.h", "3d/terrain/terrain_physics_binding.h"],
+    "ui": ["ui/ui_document.h", "ui/ui_document_resource.h", "ui/ui_bitmap_font_resource.h", "ui/ui.h", "ui/draw_plan_lowerer.h", "renderer/gui/bitmap_text_resolver.h", "renderer/ui/gui_renderer.h", "renderer/sprites/sprite_view.h"],
+    "audio": ["audio/audio_importer.h", "audio/audio_system.h", "audio/audio_components.h", "audio/audio_cue_presenter.h", "resource/audio_clip_resource.h", "resource/audio_package.h", "resource/audio_playback_registry.h", "resource/audio_source_component.h"],
+    "input": ["input/input.h"],
+    "network": ["network/socket_runtime.h", "network/io_service.h", "network/io_context.h", "network/socket.h", "network/transport.h", "network/http/message.h", "network/http/session.h", "network/http/server.h","network/http/client.h", "core/encoding/binary_stream.h"],
+    "script": ["script/runtime/script_session.h", "script/plugin/plugin_runtime_scope.h"]
+  }
+}

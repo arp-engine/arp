@@ -418,6 +418,8 @@ void AudioSystem::apply(const Command& command) noexcept
                 return;
             }
         droppedCommands_.fetch_add(1u, std::memory_order_relaxed);
+        // The accepted play can no longer consume its borrowed samples.
+        recordCompletion(command.voice);
         return;
     }
     if (command.type == CommandType::SetBusVolume) {
@@ -476,8 +478,11 @@ void AudioSystem::renderVoice(Voice& voice, float* output, std::uint32_t frames)
     const auto pan = range > 0.0001f ? offsetX / range : 0.0f;
     const auto spatialLeft = std::sqrt(0.5f * (1.0f - pan));
     const auto spatialRight = std::sqrt(0.5f * (1.0f + pan));
-    const auto gain =
-        voice.volume * busVolumes_[busIndex(AudioBus::Master)] * busVolumes_[busIndex(voice.bus)];
+    const auto master = busVolumes_[busIndex(AudioBus::Master)].load(std::memory_order_relaxed);
+    const auto bus = voice.bus == AudioBus::Master
+        ? 1.f
+        : busVolumes_[busIndex(voice.bus)].load(std::memory_order_relaxed);
+    const auto gain = voice.volume * master * bus;
     const auto leftGain = gain
         * ((1.0f - voice.spatial.spatialBlend)
             + voice.spatial.spatialBlend * attenuated * spatialLeft);
@@ -513,12 +518,14 @@ void AudioSystem::recordCompletion(VoiceId voice) noexcept
 
 AudioTelemetry AudioSystem::telemetry() const noexcept
 {
-    return {activeVoices_.load(),
+    AudioTelemetry result{activeVoices_.load(),
         submittedCommands_.load(),
         droppedCommands_.load(),
         renderedFrames_.load(),
-        backend_ && backend_->running(),
-        busVolumes_};
+        backend_ && backend_->running()};
+    for (std::size_t i = 0; i < busVolumes_.size(); ++i)
+        result.busVolumes[i] = busVolumes_[i].load(std::memory_order_relaxed);
+    return result;
 }
 
 } // namespace arp::audio

@@ -703,6 +703,7 @@ renderer::RendererResult RenderSystem::renderGraphFrame(const rhi::AcquiredFrame
             particlePayload->draws, particlePayload->preparation, preparedParticles);
         if (!particlePrepared.success)
             return rendererResult(false, particlePrepared.diagnostics);
+        frameFeatures.particleInputs = preparedParticles;
         frameFeatures.particlesWithColor =
             [&, preparedParticles = std::move(preparedParticles)](
                 render_graph::RenderContext& graphContext,
@@ -733,6 +734,8 @@ renderer::RendererResult RenderSystem::renderGraphFrame(const rhi::AcquiredFrame
             return rendererResult(false, "UI renderer is not ready");
         }
         auto draws = guiPayload ? guiPayload->draws : uiPayload->draws;
+        if (!draws.blocks().empty())
+            frameFeatures.guiInputs = impl_->guiRenderer.get();
         frameFeatures.gui = [&, draws = std::move(draws)](
                                 render_graph::RenderContext& graphContext) {
             const auto frameContext =

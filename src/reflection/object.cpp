@@ -136,7 +136,9 @@ value_t object::type() const
     if (is<instance>()) {
         return instance_t;
     }
-    return class_()->valueType();
+    // Both dynamic object kinds have been handled above. class_() would
+    // repeat those same checks before consulting the payload's type.
+    return value_->type()->class_()->valueType();
 }
 
 const typeinfo* object::typeinfo_() const

@@ -133,7 +133,8 @@ public:
         const AssetPackageSourceContext& sources,
         const AssetPackageReadBudget& budget,
         core::SharedPtr<const AssetPackageCodecRegistry> codecs,
-        AssetPackageReadPhase phase) const;
+        AssetPackageReadPhase phase,
+        NameView requiredClosurePath = {}) const;
 
     // Source-only, registry-free CPU preparation. Initialize reflection schemas
     // and freeze codecs before calling from a worker. Publication is separate.

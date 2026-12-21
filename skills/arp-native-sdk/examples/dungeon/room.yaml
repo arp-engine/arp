@@ -1,0 +1,22 @@
+type: arp.skill.tile-room
+contractVersion: 2
+atlasId: 20000000-0000-4000-8000-000000000001
+sprites:
+  - {resourceId: 20000000-0000-4000-8000-000000000051, slice: tile_0049}
+  - {resourceId: 20000000-0000-4000-8000-000000000053, slice: tile_0051}
+  - {resourceId: 20000000-0000-4000-8000-000000000066, slice: tile_0064}
+  - {resourceId: 20000000-0000-4000-8000-000000000079, slice: tile_0077}
+  - {resourceId: 20000000-0000-4000-8000-000000000031, slice: tile_0029}
+  - {resourceId: 20000000-0000-4000-8000-000000000034, slice: tile_0032}
+animations:
+  - resourceId: 20000000-0000-4000-8000-000000002005
+    loop: true
+    frames:
+      - {spriteId: 20000000-0000-4000-8000-000000000031, seconds: 0.16, eventId: 1}
+      - {spriteId: 20000000-0000-4000-8000-000000000034, seconds: 0.16, eventId: 1}
+tileSetId: 20000000-0000-4000-8000-000000003000
+mapId: 20000000-0000-4000-8000-000000003001
+view: {x: -16, y: -16, width: 32, height: 32}
+probes:
+  - {x: -15.5, y: -15.5, radius: 0.2, hits: 1}
+  - {x: 0.5, y: 0.5, radius: 0.2, hits: 0}

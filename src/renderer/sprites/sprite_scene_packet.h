@@ -54,15 +54,21 @@ public:
             if (scratch_.instances.size() == scratch_.capacity()
                 || scratch_.instances.size() == destination.capacity())
                 return "ARP-2D-PACKET-CAPACITY";
-            const auto atlas =
-                std::dynamic_pointer_cast<const SpriteAtlasImage>(sprite->texture.data);
-            if (!sprite->texture.valid(RenderResourceKind::Texture) || !atlas)
+            if (!sprite->texture.valid(RenderResourceKind::Texture))
                 return "ARP-2D-PROXY-ATLAS";
+            const bool newBatch = scratch_.batches.empty()
+                || scratch_.batches.back().atlas.get() != sprite->texture.data.get();
+            if (newBatch) {
+                auto atlas =
+                    std::dynamic_pointer_cast<const SpriteAtlasImage>(sprite->texture.data);
+                if (!atlas)
+                    return "ARP-2D-PROXY-ATLAS";
+                scratch_.batches.push_back(
+                    {std::move(atlas), std::uint32_t(scratch_.instances.size()), 0});
+            }
             SpriteInstance instance;
             if (!solveSpriteInstance(proxy.properties, sprite->instance, instance))
                 return "ARP-2D-PROXY-TRANSFORM";
-            if (scratch_.batches.empty() || scratch_.batches.back().atlas != atlas)
-                scratch_.batches.push_back({atlas, std::uint32_t(scratch_.instances.size()), 0});
             ++scratch_.batches.back().count;
             scratch_.instances.push_back(instance);
         }

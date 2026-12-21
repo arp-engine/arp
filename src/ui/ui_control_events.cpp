@@ -1107,6 +1107,11 @@ UiInputFrameDispatchResult UiControlRuntime::dispatchFrame(
         case arp::input::InputEventKind::FocusLost:
             event.kind = UiInputEventKind::WindowFocusLost;
             break;
+        case arp::input::InputEventKind::Touch:
+        case arp::input::InputEventKind::Gamepad:
+            // No implicit conversion from a contact or controller to the UI mouse.
+            route = false;
+            break;
         case arp::input::InputEventKind::MouseMoved:
             if (capturedControl_.valid())
                 output.eventConsumption.back().consumePointer();

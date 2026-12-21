@@ -4,6 +4,7 @@
 #include "assets/mesh/index_buffer_encoding.h"
 #include "core/math/math.h"
 #include "renderer/scene/surface_mesh_profile.h"
+#include "renderer/shadow_system.h"
 #include "resource/prefab_asset_resources.h"
 
 namespace arp::renderer {
@@ -29,6 +30,13 @@ struct BasicForwardLighting {
 
 enum class BasicForwardLightingRange { Ldr1, LinearHdr1 };
 
+// One world-space orthographic shadow volume, with normalized depth bias.
+struct BasicForwardShadowView {
+    core::Vec3 focus;
+    ShadowFrustumDesc frustum;
+    float depthBias = 0;
+};
+
 struct BasicForwardLightingConstants {
     core::Vec4 directionIntensity, lightColor, ambientColor;
 };
@@ -51,5 +59,9 @@ public:
     static const char* meshData(const assets::MeshAsset&, const BasicWorldMeshProfile&);
     static const char* mesh(const assets::MeshAsset&, const BasicWorldMeshProfile&);
     static const char* camera(const core::Mat4&) noexcept;
+    static const char* shadowProjection(const BasicForwardShadowView&,
+        const BasicForwardLighting&,
+        BasicForwardLightingConstants&,
+        core::Mat4&) noexcept;
 };
 } // namespace arp::renderer

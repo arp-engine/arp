@@ -69,6 +69,43 @@ public:
         verifyTransforms();
     }
 
+    void moveChildXY()
+    {
+        const auto revision = world.renderContextIdentity()->revision();
+        const auto structure = world.structureRevision();
+        const auto allocations = core::defaultCpuAllocator().stats().allocationCount;
+        objects[4]->set_local_xy(-8.5f, 3.75f);
+        assert(core::defaultCpuAllocator().stats().allocationCount == allocations);
+        assert(world.renderContextIdentity()->revision() == revision + 1);
+        assert(world.structureRevision() == structure);
+        transforms[4].translation.x = -8.5f;
+        transforms[4].translation.y = 3.75f;
+        verifyUnchanged();
+    }
+
+    void rejectForeignReferences()
+    {
+        scene::Scene other("other");
+        auto& foreignChild = other.createObject("foreign child");
+        auto& foreignParent = other.createObject("foreign parent");
+        assert(foreignChild.id() == objects[1]->id());
+        assert(foreignParent.id() == objects[2]->id());
+        const auto revision = world.structureRevision();
+        assert(!world.reparent_objects(&foreignChild, objects[2]));
+        assert(!world.reparent_objects(objects[4], &foreignParent));
+        assert(!objects[4]->set_parent_object(&foreignParent));
+        assert(!world.destroy_object_ref(&foreignChild));
+        assert(!world.reparent_objects(nullptr, objects[2]));
+        assert(!objects[4]->set_parent_object(nullptr));
+        assert(!world.destroy_object_ref(nullptr));
+        assert(world.structureRevision() == revision);
+        verifyUnchanged();
+        assert(other.reparent_objects(&foreignChild, &foreignParent));
+        assert(foreignChild.parent_object() == &foreignParent);
+        assert(foreignChild.set_parent_object(&other));
+        assert(other.destroy_object_ref(&foreignParent));
+    }
+
     void allocationAndRetry()
     {
         const auto child = objects[4]->id(), old = objects[1]->id(), target = objects[2]->id();
@@ -167,7 +204,9 @@ void run()
     static_assert(std::is_nothrow_move_constructible_v<scene::SceneResult>);
     for (auto mode : {scene::SceneExecutionMode::Passive, scene::SceneExecutionMode::Runtime}) {
         HierarchyFixture fixture(mode);
+        fixture.moveChildXY();
         fixture.invalidRequests();
+        fixture.rejectForeignReferences();
         fixture.allocationAndRetry();
     }
 }

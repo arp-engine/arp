@@ -1,0 +1,63 @@
+type: arp.tile-map
+contractVersion: 1
+resourceId: 8df20518-b4e9-4efc-9b21-8e9b2c420007
+tileSetId: 8df20518-b4e9-4efc-9b21-8e9b2c420006
+originX: 0.0
+originY: 0.0
+chunkTiles: 8
+chunks:
+  - x: 0
+    y: 0
+    layers:
+      - name: deck
+        sortingLayer: -1
+        sortingOrder: 0
+        cells:
+          - {x: 0, y: 0, tileId: 2, quarterTurns: 0, flipX: false, flipY: false}
+          - {x: 1, y: 0, tileId: 2, quarterTurns: 0, flipX: false, flipY: false}
+          - {x: 2, y: 0, tileId: 2, quarterTurns: 0, flipX: false, flipY: false}
+          - {x: 3, y: 0, tileId: 2, quarterTurns: 0, flipX: false, flipY: false}
+          - {x: 4, y: 0, tileId: 2, quarterTurns: 0, flipX: false, flipY: false}
+          - {x: 5, y: 0, tileId: 2, quarterTurns: 0, flipX: false, flipY: false}
+          - {x: 6, y: 0, tileId: 2, quarterTurns: 0, flipX: false, flipY: false}
+          - {x: 7, y: 0, tileId: 2, quarterTurns: 0, flipX: false, flipY: false}
+          - {x: 0, y: 1, tileId: 2, quarterTurns: 0, flipX: false, flipY: false}
+          - {x: 1, y: 1, tileId: 5, quarterTurns: 0, flipX: false, flipY: false}
+          - {x: 2, y: 1, tileId: 1, quarterTurns: 0, flipX: false, flipY: false}
+          - {x: 3, y: 1, tileId: 1, quarterTurns: 0, flipX: false, flipY: false}
+          - {x: 4, y: 1, tileId: 1, quarterTurns: 0, flipX: false, flipY: false}
+          - {x: 5, y: 1, tileId: 2, quarterTurns: 0, flipX: false, flipY: false}
+          - {x: 6, y: 1, tileId: 1, quarterTurns: 0, flipX: false, flipY: false}
+          - {x: 7, y: 1, tileId: 2, quarterTurns: 0, flipX: false, flipY: false}
+          - {x: 0, y: 2, tileId: 2, quarterTurns: 0, flipX: false, flipY: false}
+          - {x: 1, y: 2, tileId: 1, quarterTurns: 0, flipX: false, flipY: false}
+          - {x: 2, y: 2, tileId: 1, quarterTurns: 0, flipX: false, flipY: false}
+          - {x: 3, y: 2, tileId: 2, quarterTurns: 0, flipX: false, flipY: false}
+          - {x: 4, y: 2, tileId: 1, quarterTurns: 0, flipX: false, flipY: false}
+          - {x: 5, y: 2, tileId: 1, quarterTurns: 0, flipX: false, flipY: false}
+          - {x: 6, y: 2, tileId: 3, quarterTurns: 0, flipX: false, flipY: false}
+          - {x: 7, y: 2, tileId: 2, quarterTurns: 0, flipX: false, flipY: false}
+          - {x: 0, y: 3, tileId: 2, quarterTurns: 0, flipX: false, flipY: false}
+          - {x: 1, y: 3, tileId: 3, quarterTurns: 0, flipX: false, flipY: false}
+          - {x: 2, y: 3, tileId: 1, quarterTurns: 0, flipX: false, flipY: false}
+          - {x: 3, y: 3, tileId: 2, quarterTurns: 0, flipX: false, flipY: false}
+          - {x: 4, y: 3, tileId: 1, quarterTurns: 0, flipX: false, flipY: false}
+          - {x: 5, y: 3, tileId: 2, quarterTurns: 0, flipX: false, flipY: false}
+          - {x: 6, y: 3, tileId: 1, quarterTurns: 0, flipX: false, flipY: false}
+          - {x: 7, y: 3, tileId: 2, quarterTurns: 0, flipX: false, flipY: false}
+          - {x: 0, y: 4, tileId: 2, quarterTurns: 0, flipX: false, flipY: false}
+          - {x: 1, y: 4, tileId: 1, quarterTurns: 0, flipX: false, flipY: false}
+          - {x: 2, y: 4, tileId: 1, quarterTurns: 0, flipX: false, flipY: false}
+          - {x: 3, y: 4, tileId: 1, quarterTurns: 0, flipX: false, flipY: false}
+          - {x: 4, y: 4, tileId: 3, quarterTurns: 0, flipX: false, flipY: false}
+          - {x: 5, y: 4, tileId: 1, quarterTurns: 0, flipX: false, flipY: false}
+          - {x: 6, y: 4, tileId: 1, quarterTurns: 0, flipX: false, flipY: false}
+          - {x: 7, y: 4, tileId: 2, quarterTurns: 0, flipX: false, flipY: false}
+          - {x: 0, y: 5, tileId: 2, quarterTurns: 0, flipX: false, flipY: false}
+          - {x: 1, y: 5, tileId: 2, quarterTurns: 0, flipX: false, flipY: false}
+          - {x: 2, y: 5, tileId: 2, quarterTurns: 0, flipX: false, flipY: false}
+          - {x: 3, y: 5, tileId: 2, quarterTurns: 0, flipX: false, flipY: false}
+          - {x: 4, y: 5, tileId: 2, quarterTurns: 0, flipX: false, flipY: false}
+          - {x: 5, y: 5, tileId: 2, quarterTurns: 0, flipX: false, flipY: false}
+          - {x: 6, y: 5, tileId: 2, quarterTurns: 0, flipX: false, flipY: false}
+          - {x: 7, y: 5, tileId: 2, quarterTurns: 0, flipX: false, flipY: false}

@@ -23,7 +23,7 @@ public:
             "ARP-2D-PRESENTATION-BUDGET");
         slots_.resize(desc.maxSprites);
         scratch_.resize(desc.maxSprites);
-        present_.resize(desc.maxSprites);
+        published_.reserve(desc.maxSprites);
         lookup_.reserve(desc.maxSprites);
         nextLookup_.reserve(desc.maxSprites);
         state_.objects.reserve(desc.maxSprites);
@@ -52,61 +52,68 @@ public:
             "ARP-2D-PRESENTATION-CLOCK");
         if (exchange_.cancelled())
             return false;
-        scratch_ = slots_;
-        std::fill(present_.begin(), present_.end(), false);
         nextLookup_.clear();
         state_.objects.clear();
         events_.records.clear();
-        for (std::size_t i = 0; i < plan.instanceIds().size(); ++i)
-            nextLookup_.push_back({plan.instanceIds()[i], i});
-        std::sort(nextLookup_.begin(), nextLookup_.end(), less);
-        for (std::size_t i = 0; i < nextLookup_.size(); ++i) {
-            require(nextLookup_[i].key && (!i || nextLookup_[i - 1].key != nextLookup_[i].key),
-                "ARP-2D-PRESENTATION-DUPLICATE");
-            const auto retained = find(nextLookup_[i].key);
-            if (retained != SIZE_MAX)
-                present_[retained] = true;
-        }
-        for (std::size_t i = 0; i < scratch_.size(); ++i)
-            if (scratch_[i].active && !present_[i]) {
-                events_.records.push_back(
-                    {renderer::RenderLifecycleKind::Removed, scratch_[i].value});
-                scratch_[i].active = false;
-                scratch_[i].value = {};
-            }
-        std::size_t free = 0;
-        for (auto& entry : nextLookup_) {
-            const auto index = entry.slot;
-            auto slot = find(entry.key);
-            const bool created = slot == SIZE_MAX;
-            if (created) {
-                while (free < scratch_.size()
-                    && (scratch_[free].active || scratch_[free].generation == UINT32_MAX))
-                    ++free;
-                require(free < scratch_.size(), "ARP-2D-PRESENTATION-ID-EXHAUSTED");
-                slot = free++;
-                ++scratch_[slot].generation;
-            }
-            entry.slot = slot;
-            auto& target = scratch_[slot];
-            const auto& instance = plan.instances()[index];
-            require(!renderer::validateSpriteInstance(instance), "ARP-2D-PRESENTATION-INSTANCE");
-            const auto batch =
-                std::find_if(plan.batches().begin(), plan.batches().end(), [index](const auto& b) {
-                    return index >= b.first && index - b.first < b.count;
-                });
-            require(
-                batch != plan.batches().end() && batch->atlas.ready(), "ARP-2D-PRESENTATION-ATLAS");
-            const auto atlas = batch->atlas.get()->renderImage();
+        // Batches partition draw order. Resolve each atlas once, retaining
+        // only indices into this call's texture view while sorting by ID.
+        for (const auto& batch : plan.batches()) {
+            require(batch.first == nextLookup_.size() && batch.count
+                    && batch.count <= plan.instances().size() - nextLookup_.size()
+                    && batch.atlas.ready(),
+                "ARP-2D-PRESENTATION-ATLAS");
+            const auto& atlas = batch.atlas.get()->renderImage();
             const auto texture = std::find_if(textures.begin(), textures.end(), [&](const auto& t) {
                 return t.valid(renderer::RenderResourceKind::Texture)
                     && t.data.get() == atlas.get();
             });
             require(atlas && texture != textures.end(), "ARP-2D-PRESENTATION-TEXTURE-VERSION");
-            target.active = true;
-            target.value = {};
-            target.value.id = {std::uint32_t(slot), target.generation};
-            auto& p = target.value.properties;
+            const auto textureIndex = static_cast<std::size_t>(texture - textures.begin());
+            for (std::size_t offset = 0; offset < batch.count; ++offset) {
+                const auto index = batch.first + offset;
+                nextLookup_.push_back({plan.instanceIds()[index], index, textureIndex});
+            }
+        }
+        require(nextLookup_.size() == plan.instances().size(), "ARP-2D-PRESENTATION-ATLAS");
+        std::sort(nextLookup_.begin(), nextLookup_.end(), less);
+        // Merge the two sorted ID sets before reusing any released slots.
+        for (std::size_t i = 0; i < slots_.size(); ++i)
+            scratch_[i] = {slots_[i].generation};
+        auto previous = lookup_.begin();
+        for (std::size_t i = 0; i < nextLookup_.size(); ++i) {
+            auto& entry = nextLookup_[i];
+            require(entry.key && (!i || nextLookup_[i - 1].key != entry.key),
+                "ARP-2D-PRESENTATION-DUPLICATE");
+            while (previous != lookup_.end() && previous->key < entry.key)
+                ++previous;
+            if (previous != lookup_.end() && previous->key == entry.key) {
+                entry.slot = previous->slot;
+                scratch_[entry.slot].stateIndex = i;
+            }
+        }
+        for (std::size_t i = 0; i < scratch_.size(); ++i)
+            if (slots_[i].stateIndex != SIZE_MAX && scratch_[i].stateIndex == SIZE_MAX)
+                events_.records.push_back(
+                    {renderer::RenderLifecycleKind::Removed, published_[slots_[i].stateIndex]});
+        std::size_t free = 0;
+        for (auto& entry : nextLookup_) {
+            const auto index = entry.index;
+            const bool created = entry.slot == SIZE_MAX;
+            if (created) {
+                while (free < scratch_.size()
+                    && (scratch_[free].stateIndex != SIZE_MAX
+                        || scratch_[free].generation == UINT32_MAX))
+                    ++free;
+                require(free < scratch_.size(), "ARP-2D-PRESENTATION-ID-EXHAUSTED");
+                entry.slot = free++;
+                ++scratch_[entry.slot].generation;
+                scratch_[entry.slot].stateIndex = state_.objects.size();
+            }
+            const auto& instance = plan.instances()[index];
+            require(!renderer::validateSpriteInstance(instance), "ARP-2D-PRESENTATION-INSTANCE");
+            auto& target = state_.objects.emplace_back();
+            target.id = {std::uint32_t(entry.slot), scratch_[entry.slot].generation};
+            auto& p = target.properties;
             p.worldTransform =
                 core::Mat4::translation({instance.origin.x, instance.origin.y, instance.origin.z});
             p.sortKey = index;
@@ -126,10 +133,9 @@ public:
                 "ARP-2D-PRESENTATION-BOUNDS");
             auto local = instance;
             local.origin.x = local.origin.y = local.origin.z = 0;
-            target.value.payload = renderer::SpriteProxy{*texture, local};
-            state_.objects.push_back(target.value);
+            target.payload = renderer::SpriteProxy{textures[entry.texture], local};
             if (created)
-                events_.records.push_back({renderer::RenderLifecycleKind::Created, target.value});
+                events_.records.push_back({renderer::RenderLifecycleKind::Created, target});
         }
         require(events_.records.size() <= UINT64_MAX - sequence_,
             "ARP-2D-PRESENTATION-SEQUENCE-EXHAUSTED");
@@ -159,8 +165,9 @@ public:
         tick_ = tick;
         time_ = simulationTime;
         sequence_ = watermark;
-        for (auto& slot : scratch_)
-            slot.value = {};
+        // The next removal needs the last committed value, not a copy of
+        // every proxy in every slot of the scratch transaction.
+        published_.swap(state_.objects);
         state_.objects.clear();
         events_.records.clear();
         return true;
@@ -169,22 +176,17 @@ public:
 private:
     struct Slot {
         std::uint32_t generation = 0;
-        bool active = false;
-        renderer::RenderProxyState value;
+        std::size_t stateIndex = SIZE_MAX;
     };
 
     struct Lookup {
         std::uint64_t key;
-        std::size_t slot;
+        std::size_t index;
+        std::size_t texture;
+        std::size_t slot = SIZE_MAX;
     };
 
     static bool less(const Lookup& a, const Lookup& b) { return a.key < b.key; }
-
-    std::size_t find(std::uint64_t key) const
-    {
-        const auto found = std::lower_bound(lookup_.begin(), lookup_.end(), Lookup{key, 0}, less);
-        return found != lookup_.end() && found->key == key ? found->slot : SIZE_MAX;
-    }
 
     static void require(bool condition, const char* diagnostic)
     {
@@ -198,7 +200,7 @@ private:
         scratch_{&core::defaultCpuMemoryResource()};
     core::pmr::Vector<Lookup> lookup_{&core::defaultCpuMemoryResource()},
         nextLookup_{&core::defaultCpuMemoryResource()};
-    core::pmr::Vector<std::uint8_t> present_{&core::defaultCpuMemoryResource()};
+    core::pmr::Vector<renderer::RenderProxyState> published_{&core::defaultCpuMemoryResource()};
     renderer::RenderState state_;
     renderer::RenderEvents events_;
     std::thread::id owner_ = std::this_thread::get_id();

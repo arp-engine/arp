@@ -10,7 +10,7 @@ namespace arp::survivors {
 // retirement the game may mutate this registry through its existing services.
 class PreparedContent final {
 public:
-    PreparedContent() : content_(resources_) {}
+    explicit PreparedContent(bool cooked = false) : content_(resources_, cooked) {}
 
     PreparedContent(const PreparedContent&) = delete;
     PreparedContent& operator=(const PreparedContent&) = delete;
@@ -18,7 +18,8 @@ public:
     static core::SharedPtr<PreparedContent> prepare(const resource::ResourceLoadContext&,
         resource::ResourceFileOrigin,
         const GameConfig&,
-        core::pmr::String& diagnostic);
+        core::pmr::String& diagnostic,
+        bool cooked = false);
 
     resource::ResourceManager& resources() noexcept { return resources_; }
 
@@ -43,7 +44,8 @@ public:
         core::runtime::CompletionQueue&,
         core::PoolHandle mount,
         const GameConfig&,
-        core::runtime::CancellationToken = {});
+        core::runtime::CancellationToken = {},
+        bool cooked = false);
 
     void advance() noexcept { task_.advance(); }
 

@@ -1,4 +1,5 @@
 from arp_scene import GameObject, Component, Transform, main_scene
+from arp_scene2d import PhysicsQueryBuffer, PhysicsQueryHit
 from arp_scene2d import BodyDesc, BodyType, BodyState, ShapeDesc, ShapeType, Vec2, Vec4, CollisionFilter, PhysicsWorld2D, physics_world, RigidBody2DComponent, TimerComponent, TweenComponent
 
 def require(ok: bool):
@@ -11,10 +12,13 @@ class Mover(ScriptComponent):
     tween: TweenComponent
     events: int
     hits: int
+    buffer: PhysicsQueryBuffer
+    frame_time: float
     def __init__(self):
         self.events = 0
         self.hits = 0
-        var transform: Transform = self.game_object.local_transform()
+        self.buffer = PhysicsQueryBuffer()
+        var transform: Transform = self.game_object.local_transform
         transform.set_translation(1.0, 1.0, 0.0)
         self.game_object.set_local_transform(transform)
         self.body = self.game_object.add_component("RigidBody2DComponent")
@@ -37,6 +41,8 @@ class Mover(ScriptComponent):
         require(self.timer.start_timer(0.05, true, "fire"))
         self.tween = self.game_object.add_component("TweenComponent")
         require(self.tween.start_tween(0.1, 2.0, 4.0, false))
+    def on_update(self, dt: float):
+        self.frame_time = dt
     def on_fixed_update(self, dt: float):
         var shape: ShapeDesc = ShapeDesc()
         shape.radius = 1.0
@@ -46,7 +52,18 @@ class Mover(ScriptComponent):
         var world: PhysicsWorld2D = physics_world
         var state: BodyState = self.body.body_state()
         var hits: [any] = world.overlap_hits(shape, state.position, 0.0, filter)
-        self.hits = len(hits)
+        world.overlap_into(shape, state.position, 0.0, filter, self.buffer)
+        self.hits = self.buffer.count()
+        require(self.hits == len(hits))
+        var first: PhysicsQueryHit = self.buffer.hit(0)
+        var original: PhysicsQueryHit = hits[0]
+        var outside: Vec2 = Vec2()
+        outside.x = 100.0
+        var offset: Vec2 = Vec2()
+        offset.x = 1.0
+        world.shape_cast_into(shape, outside, 0.0, offset, filter, self.buffer)
+        require(self.buffer.count() == 0)
+        require((first.objectId as int) == (original.objectId as int))
     def on_event(self, name: string, payload: any):
         if name == "fire":
             self.events += 1

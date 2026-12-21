@@ -16,6 +16,7 @@ public:
         : nodes_(core::storage::cpuStorage(std::move(storage)))
     {}
 
+    static void validateBounds(const Aabb& bounds);
     void reserve(std::size_t leaves);
     std::uint32_t insert(const BvhLeaf& leaf);
     void remove(std::uint32_t proxy);

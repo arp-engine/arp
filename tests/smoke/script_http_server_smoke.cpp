@@ -165,7 +165,7 @@ public:
     explicit Runner(ScriptServerFixture& fixture)
     {
         std::ifstream file(
-            std::filesystem::path(ARP_SOURCE_DIR) / "examples/network/http_server.arp");
+            std::filesystem::path(ARP_SOURCE_DIR) / "skills/arp-network/examples/http_server.arp");
         String source;
         for (String line; std::getline(file, line);) {
             source += line;

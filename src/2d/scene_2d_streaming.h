@@ -80,6 +80,12 @@ private:
 // the component + sink pair.
 class Scene2DStreamingPlanner {
 public:
+    // Plan one world-space grid before its resource handles exist. No render items are emitted.
+    Scene2DStreamingResult planGrid(const Scene2DChunkGrid& grid,
+        const Viewport2D& viewport,
+        const Scene2DStreamingPolicy& policy,
+        const arp::core::pmr::Vector<ChunkCoord>& residentChunks) const;
+
     Scene2DStreamingResult plan(const arp::scene::Scene& scene,
         const arp::scene::SceneTraversalSnapshot& snapshot,
         const Scene2DStreamingRequest& request) const;

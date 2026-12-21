@@ -36,7 +36,8 @@ public:
         std::string_view authoringHash,
         ProjectSceneAuthoring::Snapshot snapshot,
         core::pmr::String& diagnostic,
-        SceneExportResult* acceptance = nullptr);
+        SceneExportResult* acceptance = nullptr,
+        core::SharedPtr<script::ScriptComponentModule> module = {});
     bool ready();
     bool finish();
 

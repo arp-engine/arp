@@ -14,6 +14,11 @@
 
 namespace arp::platform {
 
+#if defined(_WIN32)
+/// A disconnected controller produces a successful neutral, disconnected sample.
+arp::input::InputResult readGamepad(std::uint32_t slot, arp::input::GamepadSample& sample);
+#endif
+
 struct WindowInputBridgeStats {
     /// Events appended to the input frame.
     std::uint32_t forwardedEvents = 0;

@@ -1,0 +1,13 @@
+type: "arp.scene-asset"
+contractVersion: 2
+resourceId: "90373d07-9322-49d0-8e69-13e7933ff9cd"
+name: "Station"
+objects:
+  - id: 1
+    parent: 0
+    properties: {name: "Spawn", active: true}
+    transform:
+      rotation: {type: "Quat", fields: {x: 0.0, y: 0.0, z: 0.0, w: 1.0}}
+      scale: {type: "Vec3", fields: {x: 1.0, y: 1.0, z: 1.0}}
+      translation: {type: "Vec3", fields: {x: -3.0, y: 0.0, z: 0.0}}
+    components: []

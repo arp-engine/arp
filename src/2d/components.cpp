@@ -38,7 +38,7 @@ bool TileMapMetadata::valid() const
 }
 
 SpriteRendererComponent::SpriteRendererComponent(SpriteRendererComponentDesc desc)
-    : desc_(std::move(desc))
+    : Component(UpdateHooks{}), desc_(std::move(desc))
 {}
 
 bool SpriteRendererComponent::applyEditorAuthoringProperties(const arp::reflection::object& value)
@@ -85,10 +85,16 @@ void SpriteRendererComponent::extract(
     }
     Scene2DSpriteExtractPayload domain{
         desc_.sprite, desc_.material, desc_.texture, desc_.localBounds};
+    // The sink consumes this tag synchronously, like the domain payload.
+    // Keep its storage local even when the resource tag exceeds string SSO.
+    constexpr char resourceTag[] = "scene2d.resource-sprite/1";
+    char buffer[sizeof(resourceTag)];
+    std::pmr::monotonic_buffer_resource tags(
+        buffer, sizeof(buffer), &core::defaultCpuMemoryResource());
+    core::pmr::String tag(desc_.spriteResourceId.empty() ? "scene2d.sprite" : resourceTag, &tags);
     arp::scene::RenderExtractPayload payload;
     payload.kind = arp::scene::RenderExtractKind::Custom;
-    payload.typeId =
-        desc_.spriteResourceId.empty() ? "scene2d.sprite" : "scene2d.resource-sprite/1";
+    core::replaceCpuObjectByMove(payload.typeId, tag);
     payload.data = desc_.spriteResourceId.empty() ? static_cast<const void*>(&domain)
                                                   : static_cast<const void*>(&desc_);
     sink.accept(ctx, payload);

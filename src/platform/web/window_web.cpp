@@ -10,7 +10,7 @@
 //                          into the internal queue between frames; pump
 //                          drains the queue. waitForEvents sleeps via
 //                          emscripten_sleep.
-//   Input               -> key/mouse/wheel DOM callbacks are translated
+//   Input               -> key/mouse/wheel and opt-in canvas touch callbacks are translated
 //                          through the neutral WindowKey table. Status:
 //                          Prototype (Editor WebGL pointer/ASCII path validated;
 //                          full IME and platform input coverage remain open).
@@ -28,9 +28,11 @@
 
 #if defined(__EMSCRIPTEN__)
 
+#include <algorithm>
 #include <cstdio>
 #include <emscripten/emscripten.h>
 #include <emscripten/html5.h>
+#include <optional>
 #include <utility>
 
 namespace arp::platform {
@@ -50,6 +52,7 @@ struct WindowSystemState {
     float lastPointerY = 0.0f;
     bool hasLastPointer = false;
     bool pointerMappingFailed = false;
+    core::pmr::Vector<std::optional<int>> touchIds;
     std::uint64_t nextWindowId = kCanvasWindowId;
     WindowEventBatch queued;
 };
@@ -250,11 +253,95 @@ EM_BOOL handleWheel(int eventType, const EmscriptenWheelEvent* event, void* user
     return EM_FALSE;
 }
 
+EM_JS(int, canvasTouchCapacity, (), {
+    // clang-format off
+    const canvas = Module.canvas;
+    const count = navigator.maxTouchPoints;
+    return canvas && canvas.isConnected && canvas === document.getElementById("canvas")
+        && "TouchEvent" in window && Number.isSafeInteger(count) && count > 0 ? count : 0;
+    // clang-format on
+});
+
+EM_JS(int, canvasTouchBounds, (float* bounds), {
+    // clang-format off
+    const canvas = Module.canvas;
+    if (!canvas || !canvas.isConnected) return 0;
+    const r = canvas.getBoundingClientRect();
+    if (![r.left, r.top, r.width, r.height].every(Number.isFinite)
+        || r.width <= 0 || r.height <= 0) return 0;
+    HEAPF32.set([r.left, r.top, r.width, r.height], bounds >> 2);
+    return 1;
+    // clang-format on
+});
+
+EM_BOOL handleTouch(int eventType, const EmscriptenTouchEvent* event, void* userData)
+{
+    auto& state = callbackState(userData);
+    auto& ids = state.touchIds;
+    float bounds[4]{};
+    const bool mapped = canvasTouchBounds(bounds) != 0;
+    for (int i = 0; i < event->numTouches; ++i) {
+        const auto& point = event->touches[i];
+        if (!point.isChanged)
+            continue;
+        auto slot = std::find(ids.begin(), ids.end(), point.identifier);
+        WindowInputEvent input;
+        if (eventType == EMSCRIPTEN_EVENT_TOUCHSTART) {
+            if (!mapped || !point.onTarget || slot != ids.end())
+                continue;
+            slot = std::find(ids.begin(), ids.end(), std::nullopt);
+            if (slot == ids.end()) {
+                std::fputs("WINDOW-WEB-TOUCH-CAPACITY\n", stderr);
+                continue;
+            }
+            *slot = point.identifier;
+            input.kind = WindowInputEvent::Kind::TouchBegin;
+        } else {
+            // Blur clears the active set. Ignore any trailing move/end from it.
+            if (slot == ids.end())
+                continue;
+            if (!mapped || eventType == EMSCRIPTEN_EVENT_TOUCHCANCEL)
+                input.kind = WindowInputEvent::Kind::TouchCancel;
+            else if (eventType == EMSCRIPTEN_EVENT_TOUCHEND)
+                input.kind = WindowInputEvent::Kind::TouchEnd;
+            else
+                input.kind = WindowInputEvent::Kind::TouchMove;
+            if (input.kind != WindowInputEvent::Kind::TouchMove)
+                slot->reset();
+        }
+        input.windowId = kCanvasWindowId;
+        // DOM identifiers may be zero; ARP reserves zero for no contact.
+        input.contactId = static_cast<std::uint32_t>(slot - ids.begin()) + 1;
+        if (mapped) {
+            input.x = (point.clientX - bounds[0]) * state.logicalWidth / bounds[2];
+            input.y = (point.clientY - bounds[1]) * state.logicalHeight / bounds[3];
+            input.hasPosition = true;
+        }
+        queueInputEvent(state, std::move(input));
+    }
+    // Suppress compatibility mouse events at the start. touchcancel is not
+    // cancelable and scrolling is governed by the canvas touch-action rule.
+    return eventType == EMSCRIPTEN_EVENT_TOUCHSTART;
+}
+
+bool setTouchCallbacks(WindowSystemState* state)
+{
+    const auto callback = state ? handleTouch : nullptr;
+    const auto begin = emscripten_set_touchstart_callback("#canvas", state, EM_TRUE, callback);
+    const auto move = emscripten_set_touchmove_callback("#canvas", state, EM_TRUE, callback);
+    const auto end = emscripten_set_touchend_callback("#canvas", state, EM_TRUE, callback);
+    const auto cancel = emscripten_set_touchcancel_callback("#canvas", state, EM_TRUE, callback);
+    return begin == EMSCRIPTEN_RESULT_SUCCESS && move == EMSCRIPTEN_RESULT_SUCCESS
+        && end == EMSCRIPTEN_RESULT_SUCCESS && cancel == EMSCRIPTEN_RESULT_SUCCESS;
+}
+
 EM_BOOL handleFocus(int eventType, const EmscriptenFocusEvent*, void* userData)
 {
     auto& state = callbackState(userData);
-    if (eventType == EMSCRIPTEN_EVENT_BLUR)
+    if (eventType == EMSCRIPTEN_EVENT_BLUR) {
+        std::fill(state.touchIds.begin(), state.touchIds.end(), std::nullopt);
         setCanvasCursorVisible(state, true);
+    }
     queueWindowEvent(state,
         WindowEvent{eventType == EMSCRIPTEN_EVENT_BLUR ? WindowEventType::FocusLost
                                                        : WindowEventType::FocusGained,
@@ -315,6 +402,10 @@ PlatformWindow::~PlatformWindow()
 
 void PlatformWindow::reset()
 {
+    if (valid() && !systemState_->touchIds.empty()) {
+        setTouchCallbacks(nullptr);
+        systemState_->touchIds.clear();
+    }
     setCursorVisible(true);
     systemState_ = nullptr;
     windowId_ = 0;
@@ -361,6 +452,26 @@ bool PlatformWindow::hidden() const
 {
     const auto* state = static_cast<const WindowSystemState*>(systemState_);
     return state != nullptr ? state->hidden : true;
+}
+
+std::uint32_t PlatformWindow::enableTouchInput()
+{
+    if (!valid())
+        return 0;
+    auto& ids = systemState_->touchIds;
+    if (!ids.empty())
+        return static_cast<std::uint32_t>(ids.size());
+    const int count = canvasTouchCapacity();
+    // Emscripten delivers a fixed-size array. Do not advertise a capacity
+    // for which the bridge could silently drop a terminal event.
+    if (count <= 0 || static_cast<std::size_t>(count) > std::size(EmscriptenTouchEvent{}.touches))
+        return 0;
+    if (!setTouchCallbacks(systemState_)) {
+        setTouchCallbacks(nullptr);
+        return 0;
+    }
+    ids.resize(count);
+    return static_cast<std::uint32_t>(count);
 }
 
 void PlatformWindow::setCursorVisible(bool visible)

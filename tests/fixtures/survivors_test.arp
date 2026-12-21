@@ -5,6 +5,10 @@ def spawn_enemy(s: RunFlow, kind: int, boss: bool, x: float, y: float) -> int:
 def test_enemy_health(s: RunFlow, id: int) -> float:
     return s.enemies[id].hp
 
+def test_update_enemy(s: RunFlow, id: int, dt: float):
+    var enemy: Enemy = s.enemies[id]
+    enemy.on_fixed_update(dt)
+
 def test_bolt(s: RunFlow, pierces: int, bounces: int) -> int:
     return s.bolt(0.0, 0.0, 8.0, 0.0, 10, -1, pierces, bounces)
 

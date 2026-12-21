@@ -135,63 +135,49 @@ inline void applyParticlePipelineDefaults(rhi::RenderPipelineDesc& desc)
 // backends, so publish a real far-depth value through the normal RHI render
 // pass path before exposing it as a sampled texture.
 inline RendererResult initializeParticleDepthFallback(
-    rhi::GpuDevice& device, rhi::GpuTexture& texture)
+    rhi::GpuDevice& device, const core::SharedPtr<rhi::GpuTexture>& texture)
 {
-    rhi::CommandEncoderDesc recording{texture.desc().label + "Clear"};
+    if (!texture || texture->state() != rhi::ResourceState::Undefined)
+        return {false, "PARTICLE-DEPTH-INITIAL-STATE"};
+    rhi::CommandEncoderDesc recording{texture->desc().label + "Clear"};
     recording.maxVertexBufferSlots = 0u;
     // Two transitions and the clearing render pass's begin/end.
     recording.maxRecordedCommandCount = 2u + 2u;
     if (device.capabilities().explicitFeatures.ordinaryResourceOwnerReservation)
         recording.maxResourceOwners = 1u; // The depth target, also sampled after the clear.
     recording.maxDescriptorStorageBytes = 0u;
-    auto objectCreation0 = device.createCommandEncoder(recording);
-    if (!objectCreation0)
-        return RendererResult{false, objectCreation0.status().diagnosticId()};
-    auto encoder = std::move(objectCreation0).takeValue();
-
-    rhi::TextureSubresourceRange range;
-    range.aspect = rhi::TextureAspect::Depth;
-    const auto toDepth = encoder->transition(
-        texture, range, rhi::ResourceState::Undefined, rhi::ResourceState::DepthAttachment);
-    if (!toDepth.ok()) {
-        return RendererResult{false,
-            arp::core::pmr::String(
-                toDepth.status().diagnosticIdView(), &arp::core::defaultCpuMemoryResource())};
+    render_graph::FrameGraph graph(
+        device, nullptr, render_graph::FrameGraph::BarrierTracing::Disabled);
+    try {
+        graph.setCommandEncoderDesc(std::move(recording));
+        const auto target = graph.importTextureRef(texture);
+        graph.setExternalFinalState(target, rhi::ResourceState::ShaderRead);
+        graph.addPass("PrepareParticleDepth")
+            .write(target, rhi::ResourceState::DepthAttachment)
+            .externalSideEffects()
+            .execute([&texture](render_graph::RenderContext& context) {
+                rhi::RenderPassDesc passDesc;
+                passDesc.label = texture->desc().label + "Clear";
+                passDesc.hasDepthStencilAttachment = true;
+                passDesc.depthStencilAttachment = {texture->desc().label,
+                    texture->id(),
+                    texture->desc().format,
+                    rhi::LoadOp::Clear,
+                    rhi::StoreOp::Store,
+                    rhi::LoadOp::DontCare,
+                    rhi::StoreOp::DontCare,
+                    1.0f};
+                auto pass = context.commands().beginRenderPass(passDesc);
+                pass.status().requireSuccess();
+                pass.value()->end().status().requireSuccess();
+            });
+        graph.execute();
+    } catch (const std::exception& error) {
+        return {false, error.what()};
     }
-
-    rhi::RenderPassDesc passDesc;
-    passDesc.label = texture.desc().label + "Clear";
-    passDesc.hasDepthStencilAttachment = true;
-    passDesc.depthStencilAttachment = rhi::RenderPassDepthStencilAttachmentDesc{
-        texture.desc().label,
-        texture.id(),
-        texture.desc().format,
-        rhi::LoadOp::Clear,
-        rhi::StoreOp::Store,
-        rhi::LoadOp::DontCare,
-        rhi::StoreOp::DontCare,
-    };
-    auto pass = encoder->beginRenderPass(passDesc);
-    if (!pass) {
-        return RendererResult{false,
-            arp::core::pmr::String(
-                pass.status().diagnosticIdView(), &arp::core::defaultCpuMemoryResource())};
-    }
-    const auto passEnded = pass.value()->end();
-    if (!passEnded.ok()) {
-        return RendererResult{false,
-            arp::core::pmr::String(
-                passEnded.status().diagnosticIdView(), &arp::core::defaultCpuMemoryResource())};
-    }
-
-    const auto toShader = encoder->transition(
-        texture, range, rhi::ResourceState::DepthAttachment, rhi::ResourceState::ShaderRead);
-    if (!toShader.ok()) {
-        return RendererResult{false,
-            arp::core::pmr::String(
-                toShader.status().diagnosticIdView(), &arp::core::defaultCpuMemoryResource())};
-    }
-    return submitEncodedFrame(device, std::move(encoder));
+    if (!graph.submissionCompletion())
+        return {false, "PARTICLE-DEPTH-NO-COMPLETION"};
+    return {true, {}};
 }
 
 } // namespace detail
@@ -318,7 +304,7 @@ public:
             });
             if (!textureCreation0)
                 return RendererResult{false, textureCreation0.status().diagnosticId()};
-            fallbackTexture_ = std::move(textureCreation0).takeValue();
+            fallbackTexture_ = core::shareUnique(std::move(textureCreation0).takeValue());
             static constexpr std::array<std::uint8_t, rhi::kTextureUploadRowPitchAlignment>
                 kFallbackWhitePixels = [] {
                     std::array<std::uint8_t, rhi::kTextureUploadRowPitchAlignment> pixels{};
@@ -328,9 +314,9 @@ public:
                     pixels[3] = 255u;
                     return pixels;
                 }();
-            const auto fallbackUploaded = uploadTextureRgba8(device_,
-                *fallbackTexture_,
-                kFallbackWhitePixels.data(),
+            const auto fallbackUploaded = uploadTextureRgba8Graph(device_,
+                fallbackTexture_,
+                kFallbackWhitePixels,
                 1u,
                 1u,
                 rhi::kTextureUploadRowPitchAlignment,
@@ -348,9 +334,9 @@ public:
             });
             if (!textureCreation1)
                 return RendererResult{false, textureCreation1.status().diagnosticId()};
-            depthFallbackTexture_ = std::move(textureCreation1).takeValue();
+            depthFallbackTexture_ = core::shareUnique(std::move(textureCreation1).takeValue());
             const auto depthFallbackInitialized =
-                detail::initializeParticleDepthFallback(device_, *depthFallbackTexture_);
+                detail::initializeParticleDepthFallback(device_, depthFallbackTexture_);
             if (!depthFallbackInitialized.success) {
                 return depthFallbackInitialized;
             }
@@ -490,7 +476,7 @@ public:
     RendererResult prepareFrame(const particles::ParticleSceneDrawInput& input,
         const ParticleFramePreparationDesc& desc,
         PreparedParticleFrame& output,
-        rhi::GpuTexture* depthTexture = nullptr,
+        const core::SharedPtr<rhi::GpuTexture>& depthTexture = {},
         bool sortBackToFront = true);
 
     RendererResult recordPass(render_graph::RenderContext& context,
@@ -525,8 +511,8 @@ private:
     arp::core::UniquePtr<rhi::PipelineLayout> pipelineLayoutMeshParticle_;
     core::UniquePtr<rhi::GpuSampler> sampler_;
     core::UniquePtr<rhi::GpuSampler> depthSampler_;
-    core::UniquePtr<rhi::GpuTexture> fallbackTexture_;
-    core::UniquePtr<rhi::GpuTexture> depthFallbackTexture_;
+    core::SharedPtr<rhi::GpuTexture> fallbackTexture_;
+    core::SharedPtr<rhi::GpuTexture> depthFallbackTexture_;
     assets::MeshAsset fallbackMeshParticleAsset_;
     core::pmr::String meshParticleUnavailableDiagnostics_{&core::defaultCpuMemoryResource()};
     std::uint32_t maxParticles_ = 0;

@@ -103,23 +103,27 @@ int EditorApplication::run(bool hidden,
     std::string_view inspectorSafetySmoke,
     bool sourceWrites,
     std::optional<std::string_view> viewportShaderBaseUrl,
-    std::optional<std::string_view> uiBaseUrl)
+    std::optional<std::string_view> uiBaseUrl,
+    const std::filesystem::path& installedData,
+    bool hiddenRemote)
 {
     using namespace arp;
 #if defined(ARP_EDITOR_HYBRID_HOST)
-    EditorScriptHybridBaselines::Config hybridConfig;
-    hybridConfig.toolchain.cacheRoot = ARP_EDITOR_HYBRID_CACHE;
-    hybridConfig.toolchain.aotCompiler = ARP_EDITOR_HYBRID_AOTC;
-    hybridConfig.toolchain.cxxCompiler = ARP_EDITOR_HYBRID_CXX;
-    hybridConfig.toolchain.symbolInspector = ARP_EDITOR_HYBRID_NM;
-    hybridConfig.toolchain.objectInspector = ARP_EDITOR_HYBRID_OBJDUMP;
-    hybridConfig.toolchain.includeRoot = ARP_EDITOR_HYBRID_INCLUDE;
-    hybridConfig.toolchain.hostLibrary = ARP_EDITOR_HYBRID_HOST;
-    hybridConfig.toolchain.currentExecutableHost = true;
-    hybridConfig.maxPackages = 256;
-    hybridConfig.maxBuildBytes = 256 * 1024 * 1024;
-    EditorSceneScriptPolicy::hybridBaselines =
-        core::makeShared<EditorScriptHybridBaselines>(std::move(hybridConfig));
+    if (installedData.empty()) {
+        EditorScriptHybridBaselines::Config hybridConfig;
+        hybridConfig.toolchain.cacheRoot = ARP_EDITOR_HYBRID_CACHE;
+        hybridConfig.toolchain.aotCompiler = ARP_EDITOR_HYBRID_AOTC;
+        hybridConfig.toolchain.cxxCompiler = ARP_EDITOR_HYBRID_CXX;
+        hybridConfig.toolchain.symbolInspector = ARP_EDITOR_HYBRID_NM;
+        hybridConfig.toolchain.objectInspector = ARP_EDITOR_HYBRID_OBJDUMP;
+        hybridConfig.toolchain.includeRoot = ARP_EDITOR_HYBRID_INCLUDE;
+        hybridConfig.toolchain.hostLibrary = ARP_EDITOR_HYBRID_HOST;
+        hybridConfig.toolchain.currentExecutableHost = true;
+        hybridConfig.maxPackages = 256;
+        hybridConfig.maxBuildBytes = 256 * 1024 * 1024;
+        EditorSceneScriptPolicy::hybridBaselines =
+            core::makeShared<EditorScriptHybridBaselines>(std::move(hybridConfig));
+    }
 
     struct RetireHybridHost {
         ~RetireHybridHost() { EditorSceneScriptPolicy::hybridBaselines.reset(); }
@@ -140,7 +144,11 @@ int EditorApplication::run(bool hidden,
     core::SharedPtr<const EditorUiSources> uiSources;
     std::shared_ptr<void> hybridCaptureFixture;
     editor::EditorShell shell;
-    const auto root = std::filesystem::path(ARP_SOURCE_DIR) / "editor/resources";
+    const auto root = installedData.empty()
+        ? std::filesystem::path(ARP_SOURCE_DIR) / "editor/resources"
+        : installedData / "editor";
+    const auto shaderRoot =
+        installedData.empty() ? std::filesystem::path(ARP_SHADER_DIR) : installedData / "shaders";
 #if !defined(__EMSCRIPTEN__)
 #if defined(_WIN32)
     const bool prepareUi = true;
@@ -152,7 +160,7 @@ int EditorApplication::run(bool hidden,
     core::pmr::String uiSourceDiagnostic;
     if (prepareUi
         && !EditorUiSourceHost::prepare(
-            root, fontRoot, ARP_SHADER_DIR, uiBaseUrl, uiSources, uiSourceDiagnostic))
+            root, fontRoot, shaderRoot, uiBaseUrl, uiSources, uiSourceDiagnostic))
         return fail("UI-SOURCES", uiSourceDiagnostic);
 #endif
     auto effectiveProjectRoot = projectRoot;
@@ -1528,7 +1536,6 @@ int EditorApplication::run(bool hidden,
         std::printf(
             "PASS: resolved TerrainAsset, authoring extent and CritterField bounds reach the viewport gizmo overlay\n");
     }
-    const auto shaderRoot = std::filesystem::path(ARP_SHADER_DIR);
 #if !defined(__EMSCRIPTEN__)
     EditorViewportShaderSources viewportShaderSources;
     core::pmr::String viewportSourceDiagnostic;
@@ -1566,7 +1573,7 @@ int EditorApplication::run(bool hidden,
     if (!assets.ok())
         return fail(assets.stage(), assets.diagnostic());
     auto& atlas = assets.atlas();
-    if (hidden) {
+    if (hidden && !hiddenRemote) {
         ScopedTemporaryDirectory directory{std::filesystem::temp_directory_path()
             / ("arp-editor-reflection-smoke-"
                 + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()))};
@@ -2138,8 +2145,7 @@ int EditorApplication::run(bool hidden,
         desc.shaderPublication = core::FilePath::utf8(uiSources->guiShader.publication);
         desc.preparedShaderArtifacts = uiSources->guiShader.prepared;
     } else {
-        desc.shaderPath =
-            (std::filesystem::path(ARP_SHADER_DIR) / "gui_overlay.slang").generic_string();
+        desc.shaderPath = (shaderRoot / "gui_overlay.slang").generic_string();
     }
     desc.colorFormat = system.colorFormat();
     desc.extent = {unsigned(window.pixelWidth()), unsigned(window.pixelHeight())};
@@ -2279,13 +2285,13 @@ int EditorApplication::run(bool hidden,
                                                           : std::string_view{});
         if (!authored.ok())
             return fail("DRAW", authored.diagnostics());
-        if (viewportPipelineSmoke
-            && std::none_of(
-                authored.commands().begin(), authored.commands().end(), [](const auto& command) {
-                    return command.kind == renderer::ui::UiDrawCommandKind::Image
-                        && command.textureSource == renderer::ui::UiTextureSource::External
-                        && command.textureResourceId == editor::kEditorSceneViewportTextureId;
-                }))
+        const bool usesViewport = std::any_of(
+            authored.commands().begin(), authored.commands().end(), [](const auto& command) {
+                return command.kind == renderer::ui::UiDrawCommandKind::Image
+                    && command.textureSource == renderer::ui::UiTextureSource::External
+                    && command.textureResourceId == editor::kEditorSceneViewportTextureId;
+            });
+        if (viewportPipelineSmoke && !usesViewport)
             return fail("VIEWPORT-COMPOSITE",
                 "3D workspace did not author the external scene viewport image");
         if (hidden && after && shell.workspace() == "3D" && !viewportAvailableThisFrame)
@@ -2337,7 +2343,7 @@ int EditorApplication::run(bool hidden,
         uiRecording.maxVertexBufferSlots = 0u;
         // Target, pipeline and immutable index buffer; each texture set owns
         // its sampled view, parent texture and sampler (atlas plus viewport).
-        const std::uint32_t textureSets = 1u + (viewportSession.valid() ? 1u : 0u);
+        const std::uint32_t textureSets = 1u + (usesViewport ? 1u : 0u);
         uiRecording.maxResourceOwners = 3u + 3u * textureSets;
         uiRecording.maxDescriptorStorageBytes = 0u;
         uiRecording.maxIndexContentObservations = 1u;
@@ -2353,39 +2359,43 @@ int EditorApplication::run(bool hidden,
         graph.setCommandEncoderDesc(std::move(uiRecording));
         auto target = graph.importSwapchainTexture(std::move(image.texture), image.ref);
         renderer::RendererResult recorded;
-        graph.addPass("ArpEditorUI")
-            .writeAttachment(target,
-                rhi::ResourceState::ColorAttachment,
-                rhi::LoadOp::Clear,
-                rhi::StoreOp::Store,
-                {},
-                {0.08f, 0.08f, 0.08f, 1})
-            .execute([&](render_graph::RenderContext& ctx) {
-                renderer::RenderFrameContext frame;
-                frame.frame = acquired;
-                frame.colorTexture = &graph.texture(target);
-                frame.colorTarget = {"EditorSwapchain",
-                    graph.texture(target).id(),
-                    desc.extent,
-                    system.colorFormat(),
-                    rhi::ResourceState::Present};
-                if (viewportSession.valid()) {
-                    core::pmr::Vector<renderer::GuiExternalTextureSetBinding> bindings{
-                        &core::defaultCpuMemoryResource()};
-                    bindings.push_back(viewportSession.guiBinding());
-                    recorded =
-                        renderer.recordPassWithExternalTextures(ctx, frame, commands, bindings);
-                } else {
-                    recorded = renderer.recordPass(ctx, frame, commands);
-                }
-                // A refused recording is abandoned before finish/submit. Keep
-                // its first diagnostic instead of replacing it with pass state.
-                if (!recorded.success)
-                    throw core::DiagnosticError(recorded.diagnostics);
-            });
+        core::pmr::Vector<renderer::GuiExternalTextureSetBinding> bindings{
+            &core::defaultCpuMemoryResource()};
+        if (usesViewport)
+            bindings.push_back(viewportSession.guiBinding());
         try {
+            auto pass = graph.addPass("ArpEditorUI");
+            const auto inputs = renderer.declareGraphInputs(graph, pass, bindings);
+            if (!inputs.success)
+                throw core::DiagnosticError(inputs.diagnostics);
+            pass.writeAttachment(target,
+                    rhi::ResourceState::ColorAttachment,
+                    rhi::LoadOp::Clear,
+                    rhi::StoreOp::Store,
+                    {},
+                    {0.08f, 0.08f, 0.08f, 1})
+                .execute([&](render_graph::RenderContext& ctx) {
+                    renderer::RenderFrameContext frame;
+                    frame.frame = acquired;
+                    frame.colorTexture = &graph.texture(target);
+                    frame.colorTarget = {"EditorSwapchain",
+                        graph.texture(target).id(),
+                        desc.extent,
+                        system.colorFormat(),
+                        rhi::ResourceState::Present};
+                    if (usesViewport) {
+                        recorded =
+                            renderer.recordPassWithExternalTextures(ctx, frame, commands, bindings);
+                    } else {
+                        recorded = renderer.recordPass(ctx, frame, commands);
+                    }
+                    // A refused recording is abandoned before finish/submit. Keep
+                    // its first diagnostic instead of replacing it with pass state.
+                    if (!recorded.success)
+                        throw core::DiagnosticError(recorded.diagnostics);
+                });
             graph.execute();
-        } catch (const core::DiagnosticError& error) {
+        } catch (const std::exception& error) {
             swapchain->discardFrame(acquired);
             return fail("PASS", error.what());
         }

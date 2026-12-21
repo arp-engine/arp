@@ -1,0 +1,13 @@
+type: "arp.scene-asset"
+contractVersion: 2
+resourceId: "59a2f2c3-6937-4f93-ba01-377654a8edfb"
+name: "Garden"
+objects:
+  - id: 1
+    parent: 0
+    properties: {name: "Spawn", active: true}
+    transform:
+      rotation: {type: "Quat", fields: {x: 0.0, y: 0.0, z: 0.0, w: 1.0}}
+      scale: {type: "Vec3", fields: {x: 1.0, y: 1.0, z: 1.0}}
+      translation: {type: "Vec3", fields: {x: 6.0, y: 0.0, z: 0.0}}
+    components: []

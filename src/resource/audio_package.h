@@ -30,6 +30,8 @@ struct AudioPackageResult {
 
 ARP_API AudioPackageResult readAudioPackage(
     const std::filesystem::path& path, std::size_t maxPayloadBytes);
+ARP_API AudioPackageResult readAudioPackage(
+    core::ArrayView<const std::uint8_t> bytes, std::size_t maxPayloadBytes);
 ARP_API core::pmr::String writeAudioPackage(
     const std::filesystem::path& path, const AudioPackageData& data);
 

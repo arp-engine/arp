@@ -46,6 +46,9 @@ public:
     std::size_t parameter_count() const;
     const typeinfo* return_type() const;
     std::size_t default_argument_count() const;
+    // Exact free-function signature only. Borrow while the registered
+    // function and its owning module are live; never cache across reloads.
+    template <class F> F staticTarget() const noexcept;
     // Stable only for copies of the same registered function wrapper. This
     // intentionally exposes no invocation internals; contract registries use
     // it to distinguish same-name reflection functions without guessing.

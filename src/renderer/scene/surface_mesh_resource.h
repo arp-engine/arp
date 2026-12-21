@@ -23,6 +23,7 @@ public:
             frozen->textureBindingCount = material->textureBindingCount;
             frozen->propertyCount = material->propertyCount;
             frozen->shaderPackageId = material->shaderPackageId;
+            frozen->sourceResourceId = material->sourceResourceId;
             frozen->surfaceModel = material->surfaceModel;
             frozen->baseColorR = material->baseColorR;
             frozen->baseColorG = material->baseColorG;
@@ -58,6 +59,7 @@ public:
                 continue;
             bytes += sizeof(*m);
             for (const auto* s : {&m->shaderPackageId,
+                     &m->sourceResourceId,
                      &m->surfaceModel,
                      &m->alphaMode,
                      &m->baseColorTextureId,

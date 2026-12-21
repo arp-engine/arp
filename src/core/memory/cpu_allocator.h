@@ -125,6 +125,10 @@ public:
     CpuMemoryQuotaLease& operator=(CpuMemoryQuotaLease&& other) noexcept;
 
     bool acquire(std::shared_ptr<CpuMemoryQuota> quota, std::size_t bytes) noexcept;
+    // Admit an in-place replacement of an exclusively held, live core allocation.
+    // Preserve the old + new peak until the caller finishes the overwrite. A
+    // different quota owner, precharge or allocation group requires a real allocation.
+    bool acquireReplacement(const void* allocation, std::size_t bytes) noexcept;
     bool resize(std::size_t bytes) noexcept;
     void release() noexcept;
 

@@ -3,6 +3,7 @@
 #include "core/math/geometry.h"
 
 #include <algorithm>
+#include <cmath>
 #include <utility>
 
 namespace arp::scene2d {
@@ -27,34 +28,53 @@ bool spriteVisible(const Bounds2D& bounds, const Viewport2D& viewport)
         rectFromMinMax(viewport.minX(), viewport.minY(), viewport.maxX(), viewport.maxY()));
 }
 
-arp::core::pmr::Vector<ChunkCoord> wantedChunksFor(const Scene2DChunkGrid& grid,
-    const arp::scene::Transform& worldTransform,
+Scene2DDiagnostic appendGridPlan(const Scene2DChunkGrid& grid,
     const Viewport2D& viewport,
-    int preloadMarginChunks)
+    const Scene2DStreamingPolicy& policy,
+    const arp::core::pmr::Vector<ChunkCoord>& resident,
+    Scene2DChunkPlan& plan)
 {
-    const auto margin = static_cast<float>(preloadMarginChunks) * grid.chunkWorldSize;
+    if (!policy.valid())
+        return {Scene2DDiagnosticCode::InvalidResidentChunkBudget,
+            "An explicit preload margin and positive resident budget are required."};
+    if (!grid.valid() || !std::isfinite(grid.origin.x) || !std::isfinite(grid.origin.y)
+        || !std::isfinite(grid.origin.x + grid.chunkWorldSize * grid.chunkCountX)
+        || !std::isfinite(grid.origin.y + grid.chunkWorldSize * grid.chunkCountY))
+        return {Scene2DDiagnosticCode::MissingChunkGrid,
+            "The world-space chunk grid must have finite bounds."};
+    const auto margin = static_cast<float>(policy.preloadMarginChunks) * grid.chunkWorldSize;
     const auto minX = viewport.minX() - margin;
     const auto maxX = viewport.maxX() + margin;
     const auto minY = viewport.minY() - margin;
     const auto maxY = viewport.maxY() + margin;
+    if (!viewport.valid() || !std::isfinite(maxX - minX) || !std::isfinite(maxY - minY))
+        return {Scene2DDiagnosticCode::MissingBounds,
+            "The streaming viewport and preload area must have finite bounds."};
     const auto wantedRect = rectFromMinMax(minX, minY, maxX, maxY);
-    const auto originX = worldTransform.translation.x + grid.origin.x;
-    const auto originY = worldTransform.translation.y + grid.origin.y;
 
-    arp::core::pmr::Vector<ChunkCoord> chunks;
+    auto& chunks = plan.allWantedChunks;
+    chunks.clear();
     for (int y = 0; y < grid.chunkCountY; ++y) {
         for (int x = 0; x < grid.chunkCountX; ++x) {
-            const auto chunkMinX = originX + static_cast<float>(x) * grid.chunkWorldSize;
-            const auto chunkMinY = originY + static_cast<float>(y) * grid.chunkWorldSize;
+            const auto chunkMinX = grid.origin.x + static_cast<float>(x) * grid.chunkWorldSize;
+            const auto chunkMinY = grid.origin.y + static_cast<float>(y) * grid.chunkWorldSize;
             const auto chunkMaxX = chunkMinX + grid.chunkWorldSize;
             const auto chunkMaxY = chunkMinY + grid.chunkWorldSize;
             if (arp::core::rectsIntersect(
                     wantedRect, rectFromMinMax(chunkMinX, chunkMinY, chunkMaxX, chunkMaxY))) {
-                chunks.push_back(ChunkCoord{x, y});
+                if (chunks.size() == policy.residentChunkBudget)
+                    return {Scene2DDiagnosticCode::ResidentChunkBudgetExceeded,
+                        "Viewport chunk demand exceeds the explicit resident chunk budget."};
+                const ChunkCoord chunk{x, y};
+                chunks.push_back(chunk);
+                (containsChunk(resident, chunk) ? plan.keep : plan.load).push_back(chunk);
             }
         }
     }
-    return chunks;
+    for (const auto chunk : resident)
+        if (!containsChunk(chunks, chunk))
+            plan.unload.push_back(chunk);
+    return {};
 }
 
 Viewport2D viewportFromCamera(const arp::scene::ResolvedCamera& camera)
@@ -187,30 +207,17 @@ private:
 
         const auto worldTransform =
             ctx.worldTransform ? *ctx.worldTransform : arp::scene::Transform{};
-        auto wanted =
-            wantedChunksFor(domain->grid, worldTransform, viewport_, policy_.preloadMarginChunks);
-        if (wanted.size() > policy_.residentChunkBudget) {
-            failure_ = Scene2DDiagnostic{
-                Scene2DDiagnosticCode::ResidentChunkBudgetExceeded,
-                arp::core::pmr::String(
-                    "Viewport chunk demand exceeds the explicit resident chunk budget.",
-                    &arp::core::defaultCpuMemoryResource()),
-            };
+        auto grid = domain->grid;
+        grid.origin.x += worldTransform.translation.x;
+        grid.origin.y += worldTransform.translation.y;
+        failure_ = appendGridPlan(grid, viewport_, policy_, residentChunks_, chunkPlan_);
+        if (failure_.code != Scene2DDiagnosticCode::None)
             return;
-        }
-
-        chunkPlan_.allWantedChunks = wanted;
-        for (const auto chunk : wanted) {
-            if (containsChunk(residentChunks_, chunk)) {
-                chunkPlan_.keep.push_back(chunk);
-            } else {
-                chunkPlan_.load.push_back(chunk);
-            }
-
-            const auto chunkMinX = worldTransform.translation.x + domain->grid.origin.x
-                + static_cast<float>(chunk.x) * domain->grid.chunkWorldSize;
-            const auto chunkMinY = worldTransform.translation.y + domain->grid.origin.y
-                + static_cast<float>(chunk.y) * domain->grid.chunkWorldSize;
+        for (const auto chunk : chunkPlan_.allWantedChunks) {
+            const auto chunkMinX =
+                grid.origin.x + static_cast<float>(chunk.x) * grid.chunkWorldSize;
+            const auto chunkMinY =
+                grid.origin.y + static_cast<float>(chunk.y) * grid.chunkWorldSize;
             Scene2DRenderItem item;
             item.kind = Scene2DRenderItemKind::TileMapChunk;
             item.objectId = ctx.owner ? ctx.owner->id() : arp::scene::GameObjectId{};
@@ -225,12 +232,6 @@ private:
                     {domain->grid.chunkWorldSize * 0.5f, domain->grid.chunkWorldSize * 0.5f, 0.0f});
             item.sortKey = nextSortKey_++;
             queue_.addTileMapChunk(std::move(item));
-        }
-
-        for (const auto resident : residentChunks_) {
-            if (!containsChunk(wanted, resident)) {
-                chunkPlan_.unload.push_back(resident);
-            }
         }
     }
 
@@ -290,6 +291,18 @@ Scene2DStreamingResult Scene2DStreamingResult::failure(
 {
     return Scene2DStreamingResult(
         Scene2DDiagnostic{code, std::move(message)}, Scene2DRenderQueue{}, Scene2DChunkPlan{});
+}
+
+Scene2DStreamingResult Scene2DStreamingPlanner::planGrid(const Scene2DChunkGrid& grid,
+    const Viewport2D& viewport,
+    const Scene2DStreamingPolicy& policy,
+    const arp::core::pmr::Vector<ChunkCoord>& residentChunks) const
+{
+    Scene2DChunkPlan plan;
+    auto diagnostic = appendGridPlan(grid, viewport, policy, residentChunks, plan);
+    if (diagnostic.code != Scene2DDiagnosticCode::None)
+        return Scene2DStreamingResult::failure(diagnostic.code, std::move(diagnostic.message));
+    return Scene2DStreamingResult::success({}, std::move(plan));
 }
 
 Scene2DStreamingResult Scene2DStreamingPlanner::plan(const arp::scene::Scene& scene,

@@ -1,4 +1,5 @@
 #include "3d/camera_parameters.h"
+#include "renderer/render_graph/compiled_frame_graph.h"
 #include "rhi/backends/null/null_backend.h"
 #include "tests/fixtures/capability_override_device.h"
 #include "tests/fixtures/prepared_particle_input.h"
@@ -106,7 +107,7 @@ core::UniquePtr<rhi::CommandEncoder> encoder(rhi::GpuDevice& device)
 PreparedParticleFrame prepare(ParticleRenderer& renderer,
     ParticleVisualFamily family,
     bool textured = false,
-    rhi::GpuTexture* depth = nullptr)
+    const core::SharedPtr<rhi::GpuTexture>& depth = {})
 {
     auto values = instances(family, textured);
     if (depth)
@@ -132,15 +133,16 @@ void testPreparedFamiliesAndBindings()
     assert(renderer.create(rendererDesc()).success);
     auto color = colorTarget(*device);
     auto frame = frameContext(*color);
-    auto depth = device
-                     ->createTexture({"PreparedParticleSmoke.Depth",
-                         {kWidth, kHeight, 1},
-                         rhi::TextureFormat::D32Float,
-                         rhi::TextureUsage::Sampled | rhi::TextureUsage::RenderAttachment,
-                         rhi::MemoryUsage::GpuOnly,
-                         rhi::ResourceState::Undefined})
-                     .takeValue();
-    assert(detail::initializeParticleDepthFallback(*device, *depth).success);
+    auto depth = core::shareUnique(device
+            ->createTexture({"PreparedParticleSmoke.Depth",
+                {kWidth, kHeight, 1},
+                rhi::TextureFormat::D32Float,
+                rhi::TextureUsage::Sampled | rhi::TextureUsage::RenderAttachment,
+                rhi::MemoryUsage::GpuOnly,
+                rhi::ResourceState::Undefined})
+            .takeValue());
+    assert(detail::initializeParticleDepthFallback(*device, depth).success);
+    assert(depth->state() == rhi::ResourceState::ShaderRead);
     tests::ParticleRecordingTrace trace;
     unsigned draws = 0;
     const auto record = [&](const PreparedParticleFrame& prepared,
@@ -207,7 +209,7 @@ void testPreparedFamiliesAndBindings()
         record(prepare(renderer, family), family);
         record(prepare(renderer, family, true), family, true);
     }
-    record(prepare(renderer, ParticleVisualFamily::SpriteAlpha, false, depth.get()),
+    record(prepare(renderer, ParticleVisualFamily::SpriteAlpha, false, depth),
         ParticleVisualFamily::SpriteAlpha,
         false,
         true);
@@ -265,28 +267,42 @@ void testPreparationFailureRecovery()
     assert(renderer.prepareFrame(input, budget, accepted).diagnostics
         == "PARTICLE-PREPARE-DEPTH-REQUIRED");
     assert(device->queue().submitCount() == submits);
-    auto depth = device
-                     ->createTexture({"PreparedParticleSmoke.FailureDepth",
-                         {kWidth, kHeight, 1},
-                         rhi::TextureFormat::D32Float,
-                         rhi::TextureUsage::Sampled | rhi::TextureUsage::RenderAttachment,
-                         rhi::MemoryUsage::GpuOnly,
-                         rhi::ResourceState::Undefined})
-                     .takeValue();
-    assert(detail::initializeParticleDepthFallback(*device, *depth).success);
+    auto depth = core::shareUnique(device
+            ->createTexture({"PreparedParticleSmoke.FailureDepth",
+                {kWidth, kHeight, 1},
+                rhi::TextureFormat::D32Float,
+                rhi::TextureUsage::Sampled | rhi::TextureUsage::RenderAttachment,
+                rhi::MemoryUsage::GpuOnly,
+                rhi::ResourceState::Undefined})
+            .takeValue());
+    assert(detail::initializeParticleDepthFallback(*device, depth).success);
+    assert(depth->state() == rhi::ResourceState::ShaderRead);
     const auto before = device->memoryStats();
     observed.failObjectCreation("PreparedParticleDepth");
-    assert(renderer.prepareFrame(input, budget, accepted, depth.get()).diagnostics
+    assert(renderer.prepareFrame(input, budget, accepted, depth).diagnostics
         == "TEST-OBJECT-CREATE-FAILED");
     observed.failObjectCreation({});
     observed.failDescriptorWrites(0);
-    assert(renderer.prepareFrame(input, budget, accepted, depth.get()).diagnostics
+    assert(renderer.prepareFrame(input, budget, accepted, depth).diagnostics
         == "TEST-DESCRIPTOR-WRITE-FAILED");
     observed.failDescriptorWrites();
     assert(recordedVertices(accepted) == buffer);
     assert(device->memoryStats().allocatedBytes == before.allocatedBytes
         && device->memoryStats().liveResourceCount == before.liveResourceCount);
-    assert(renderer.prepareFrame(input, budget, accepted, depth.get()).success);
+    assert(renderer.prepareFrame(input, budget, accepted, depth).success);
+    const auto depthId = depth->id();
+    depth.reset();
+    {
+        render_graph::FrameGraph graph(observed);
+        auto pass = graph.addPass("PreparedExternalDepth");
+        accepted.declareSampledReads(graph, pass);
+        pass.externalSideEffects().execute([](render_graph::RenderContext&) {});
+        const auto compiled = graph.compile();
+        const auto& uses = compiled.passResourceUses().front();
+        assert(uses.size() == 2);
+        assert(uses.back().resourceName == "PreparedParticleSmoke.FailureDepth");
+        assert(graph.texture(render_graph::TextureHandle{uses.back().handleId}).id() == depthId);
+    }
     input = tests::particleTestInput(instances(ParticleVisualFamily::MeshParticle), makeScene());
     const auto valid = recordedVertices(accepted);
     observed.failBufferCreation("PreparedParticleIndices");
@@ -391,6 +407,31 @@ void testSubmissionOutcomes()
     observed.observeDescriptorWrites();
     const auto baseline = device->memoryStats();
     for (const bool accepted : {false, true}) {
+        {
+            auto depth = core::shareUnique(device
+                    ->createTexture({"Particle.RejectedDepth",
+                        {1, 1, 1},
+                        rhi::TextureFormat::D32Float,
+                        rhi::TextureUsage::Sampled | rhi::TextureUsage::RenderAttachment,
+                        rhi::MemoryUsage::GpuOnly,
+                        rhi::ResourceState::Undefined})
+                    .takeValue());
+            queue.reject = !accepted;
+            queue.failAfterAcceptance = accepted;
+            const auto failed = detail::initializeParticleDepthFallback(observed, depth);
+            assert(!failed.success
+                && failed.diagnostics
+                    == (accepted ? "test-post-submit-report-failed" : "test-submit-rejected"));
+            assert(depth->state()
+                == (accepted ? rhi::ResourceState::ShaderRead : rhi::ResourceState::Undefined));
+            queue.reject = queue.failAfterAcceptance = false;
+            if (!accepted)
+                assert(detail::initializeParticleDepthFallback(observed, depth).success);
+            const auto attempts = queue.attempts;
+            assert(detail::initializeParticleDepthFallback(observed, depth).diagnostics
+                == "PARTICLE-DEPTH-INITIAL-STATE");
+            assert(queue.attempts == attempts);
+        }
         core::SharedPtr<const rhi::GpuCompletion> completion;
         {
             auto renderer = core::makeUnique<ParticleRenderer>(observed);
@@ -487,7 +528,8 @@ int testNativeSubmissionCustody()
     tests::CapabilityOverrideDevice submissionDomain(*device, nullptr);
     submissionDomain.overrideQueue(&queue);
     tests::RenderDocCaptureScope capture;
-    for (const bool reportFailure : {false, true}) {
+    for (const auto& [textured, reportFailure] :
+        {std::pair{true, false}, std::pair{true, true}, std::pair{false, false}}) {
         core::SharedPtr<const rhi::GpuCompletion> completion;
         auto timeline = device->createTimelineSemaphore(0).takeValue();
         using Owners = std::array<std::weak_ptr<VulkanRhiNativeResourcePayload>, 4>;
@@ -501,7 +543,8 @@ int testNativeSubmissionCustody()
             // and indexed streams keep their existing separate smoke coverage.
             desc.meshParticleShaderPath.clear();
             assert(renderer.create(desc).success);
-            auto prepared = prepare(renderer, ParticleVisualFamily::SpriteAlpha, true);
+            // Exercise the project texture and the untextured white binding in the same capture.
+            auto prepared = prepare(renderer, ParticleVisualFamily::SpriteAlpha, textured);
             auto color = device
                              ->createTexture({"PreparedParticleNative.Target",
                                  {kWidth, kHeight, 1},
@@ -577,6 +620,66 @@ int testNativeSubmissionCustody()
             return owner.expired();
         }));
         queue.failAfterAcceptance = false;
+    }
+    // Use a distinct sampled color for the graph path, separate from the custody probes.
+    {
+        ParticleRenderer renderer(*device);
+        auto desc = rendererDesc();
+        desc.meshParticleShaderPath.clear();
+        assert(renderer.create(desc).success);
+        PreparedParticleFrame prepared;
+        auto input = tests::particleTestInput(instances(ParticleVisualFamily::SpriteAlpha, true),
+            makeScene(),
+            tests::particleTestImage(73));
+        assert(renderer.prepareFrame(input, tests::particlePreparationBudget(), prepared).success);
+        render_graph::FrameGraph graph(*device);
+        const auto target = graph.importTexture(device
+                ->createTexture({"ParticleGraph.Target",
+                    {kWidth, kHeight, 1},
+                    desc.colorFormat,
+                    rhi::TextureUsage::RenderAttachment,
+                    rhi::MemoryUsage::GpuOnly,
+                    rhi::ResourceState::Undefined})
+                .takeValue());
+        graph.addPass("ParticleGraph.Clear")
+            .write(target, rhi::ResourceState::ColorAttachment)
+            .execute([&graph, target](render_graph::RenderContext& context) {
+                const auto& color = graph.texture(target);
+                rhi::RenderPassDesc clear;
+                clear.colorAttachments.push_back({color.desc().label,
+                    color.id(),
+                    color.desc().format,
+                    rhi::LoadOp::Clear,
+                    rhi::StoreOp::Store});
+                auto pass = context.commands().beginRenderPass(clear);
+                assert(pass && pass.value()->end().ok());
+            });
+        auto pass = graph.addPass("Particles");
+        prepared.declareSampledReads(graph, pass);
+        pass.read(target, rhi::ResourceState::ColorAttachment)
+            .write(target, rhi::ResourceState::ColorAttachment)
+            .externalSideEffects()
+            .execute([&](render_graph::RenderContext& context) {
+                const auto recorded =
+                    renderer.recordPass(context, frameContext(graph.texture(target)), prepared);
+                if (!recorded.success)
+                    std::fprintf(
+                        stderr, "Particle graph record: %s\n", recorded.diagnostics.c_str());
+                assert(recorded.success);
+            });
+        auto compiled = graph.compile();
+        // Clear and draw share the color target. Each graph barrier can retain another owner.
+        const auto barriers = static_cast<std::uint32_t>(compiled.barrierPlan().size());
+        rhi::CommandEncoderDesc budget{"ParticleGraph"};
+        budget.maxResourceOwners = 5 + barriers;
+        budget.maxDescriptorStorageBytes = 0;
+        budget.maxVertexBufferSlots = 1;
+        budget.maxRecordedCommandCount = barriers + 2 + 2 + 3 + 1 + 2 + 1 + 1;
+        compiled.setCommandEncoderDesc(std::move(budget));
+        graph.execute(compiled);
+        const auto& completion = graph.submissionCompletion();
+        assert(completion && completion->kind() == rhi::GpuCompletionKind::Native
+            && completion->wait().ok());
     }
     std::puts(
         "Particle Vulkan custody: real pending submissions retained product payloads through native completion");

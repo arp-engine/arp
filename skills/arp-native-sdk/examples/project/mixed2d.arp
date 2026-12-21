@@ -1,0 +1,528 @@
+from arp_scene import GameObject, Component, main_scene
+from arp_scene2d import Vec2, ShapeDesc, CollisionFilter, PhysicsQueryBuffer, PhysicsQueryHit, physics_world
+from arp_scene2d import BodyDesc, BodyType, RigidBody2DComponent
+from arp_scene2d import BodyState, Joint2DComponent, JointDesc, JointType
+from arp_scene2d import ShapeType
+from arp_scene import SpriteRendererComponent
+from arp_scene2d import SpriteAnimationComponent, ParticleEmitter2DComponent, ParticleSpace2D
+from arp_scene2d import AudioResourceSourceComponent
+from arp_scene2d import SpriteTextComponent, Vec4
+from arp_scene2d import GameClock, TimerComponent, TweenComponent
+from arp_scene import Transform, TransformComponent
+from arp_scene2d import SeededRandom, Vec3, Quat, Mat4
+from arp_scene2d import ScreenCanvas2DComponent
+from arp_scene2d import Joint2DEditorProperties, TimerComponentEditorProperties, TweenComponentEditorProperties
+import arp_scene2d as math2d
+
+def place_marker(ppu: float, target: Vec3, rotate: bool, turn: Mat4):
+    var hud: GameObject = main_scene.create_object_ref("HUD")
+    var canvas: ScreenCanvas2DComponent = hud.add_component("ScreenCanvas2DComponent")
+    if canvas == nil or not canvas.set_pixels_per_unit(ppu):
+        raise "ARP-CANVAS-PPU"
+    var marker: GameObject = main_scene.create_object_ref("Marker")
+    if not marker.set_parent_object(hud):
+        raise "ARP-CANVAS-PARENT"
+    # Map coordinates are logical pixels, positive Y up. Clamp only distant points.
+    var basis: Mat4 = math2d.mat4_identity()
+    if rotate:
+        basis = turn
+    var point: Vec3 = math2d.mat4_transform_point(basis, target)
+    var distance: float = math2d.sqrt(point.x * point.x + point.y * point.y)
+    var radius: float = 100.0
+    if distance > radius:
+        var angle: float = math2d.atan2(point.y, point.x)
+        point.x = math2d.scalar_cos(angle) * radius
+        point.y = math2d.scalar_sin(angle) * radius
+    marker.set_local_xy(point.x, point.y)
+
+def turn_mount(progress: float, goal: Quat):
+    var pivot: GameObject = main_scene.create_object_ref("Pivot")
+    var tip: GameObject = main_scene.create_object_ref("Tip")
+    if not tip.set_parent_object(pivot):
+        raise "ARP-TURN-PARENT"
+    pivot.set_local_xy(3.0, 4.0)
+    var mount: TransformComponent = pivot.get_component("TransformComponent")
+    if mount == nil:
+        raise "ARP-TURN-MOUNT"
+    mount.set_local_yaw_pitch(90.0, 0.0)
+    var base: Transform = pivot.local_transform
+    var sweep: Quat = math2d.quat_slerp(Quat(), goal, progress)
+    mount.set_local_rotation(math2d.quat_mul(sweep, base.rotation))
+    var tip_pose: Transform = tip.local_transform
+    tip_pose.set_translation(0.0, 0.0, 2.0)
+    tip.set_local_transform(tip_pose)
+
+def project_tip(translation: Mat4, rotation: Mat4, offset: Vec3, reverse: bool) -> Vec3:
+    if reverse:
+        return math2d.mat4_transform_point(math2d.mat4_multiply(rotation, translation), offset)
+    var world: Mat4 = math2d.mat4_multiply(translation, rotation)
+    return math2d.mat4_transform_point(world, offset)
+
+# One sample per destination, not per movement tick.
+def steer(random: SeededRandom, radius: float, travel: float) -> float:
+    var angle: float = random.unit() * 6.283185307179586
+    var start: Vec3 = Vec3()
+    var target: Vec3 = Vec3()
+    target.x = math2d.cos(angle) * radius
+    target.y = math2d.sin(angle) * radius
+    var length: float = math2d.vec3_length(target)
+    if length <= 0.0:
+        raise "ARP-STEER-COINCIDENT"
+    var direction: Vec3 = math2d.vec3_normalize(target)
+    if not (math2d.vec3_dot(direction, target) > 0.0):
+        raise "ARP-STEER-DIRECTION"
+    var progress: float = math2d.clamp(travel / length, 0.0, 1.0)
+    var point: Vec3 = math2d.vec3_lerp(start, target, progress)
+    var actor: GameObject = main_scene.create_object_ref("Courier")
+    actor.set_local_xy(point.x, point.y)
+    return math2d.atan2(direction.y, direction.x)
+
+class Countdown(ScriptComponent):
+    clock: GameClock
+    pulses: int
+    interrupt: bool
+
+    def on_event(self, name: string, payload: any):
+        if name == "pulse":
+            self.pulses += 1
+            if self.interrupt and self.pulses == 1:
+                self.clock.setPaused(true)
+
+def setup_clock(clock: GameClock, mode: string) -> bool:
+    var actor: GameObject = main_scene.create_object_ref("Cooldown")
+    var counter: Countdown = actor.add_component("Countdown")
+    counter.clock = clock
+    counter.pulses = 0
+    counter.interrupt = mode == "interrupt"
+    var scale: float = 1.0
+    if mode == "slow":
+        scale = 0.5
+    if not clock.setTimeScale(scale):
+        raise "ARP-MIXED2D-TIME-SCALE"
+    var interval: float = 0.25
+    if counter.interrupt:
+        interval = 0.125
+    if mode == "invalid":
+        interval = 0.0
+    var timer: TimerComponent = actor.add_component("TimerComponent")
+    var game: TweenComponent = actor.add_component("TweenComponent")
+    var panel: GameObject = main_scene.create_object_ref("Panel")
+    var ui: TweenComponent = panel.add_component("TweenComponent")
+    # This project starts the clock itself. Check authored flags before starting anything.
+    var schedule: TimerComponentEditorProperties = timer.editorAuthoringProperties()
+    var motion: TweenComponentEditorProperties = game.editorAuthoringProperties()
+    var panel_motion: TweenComponentEditorProperties = ui.editorAuthoringProperties()
+    if schedule.startOnEnable:
+        raise "ARP-CLOCK-AUTO-TIMER"
+    if motion.startOnEnable or panel_motion.startOnEnable:
+        raise "ARP-CLOCK-AUTO-TWEEN"
+    if not timer.start_timer(interval, mode != "once", "pulse"):
+        raise "ARP-MIXED2D-TIMER"
+    if not game.start_tween(1.0, 0.0, 100.0, false):
+        raise "ARP-MIXED2D-GAME-TWEEN"
+    return ui.start_tween(1.0, 0.0, 100.0, true)
+
+def clock_input(clock: GameClock, mode: string, frame: int) -> bool:
+    if mode == "pause":
+        clock.setPaused(frame == 1 or frame == 2)
+    if mode == "interrupt" and frame == 3:
+        clock.setPaused(false)
+    return true
+
+def clock_report() -> string:
+    var actor: GameObject = main_scene.find_object_by_name_ref("Cooldown")
+    var counter: Countdown = actor.get_component("Countdown")
+    var game: TweenComponent = actor.get_component("TweenComponent")
+    var panel: GameObject = main_scene.find_object_by_name_ref("Panel")
+    var ui: TweenComponent = panel.get_component("TweenComponent")
+    var state: string = "running"
+    if counter.clock.paused():
+        state = "paused"
+    var done: string = "none"
+    if ui.completed():
+        done = "ui"
+        if game.completed():
+            done = "both"
+    return (
+        state + " ticks=" + ((counter.clock.ticks() as int) as string)
+        + " pulses=" + (counter.pulses as string)
+        + " game=" + ((game.value() as int) as string)
+        + " ui=" + ((ui.value() as int) as string)
+        + " done=" + done
+    )
+
+def score_prefix() -> string:
+    return "SCORE "
+
+def score_characters() -> string:
+    return score_prefix() + "0123456789"
+
+def create_score() -> bool:
+    var sign: GameObject = main_scene.create_object_ref("Score")
+    var label: SpriteTextComponent = sign.add_component("SpriteTextComponent")
+    label.set_layer(3)
+    return label.set_text(score_prefix() + "0")
+
+def update_score(score: int, missing: bool) -> bool:
+    var sign: GameObject = main_scene.find_object_by_name_ref("Score")
+    var label: SpriteTextComponent = sign.get_component("SpriteTextComponent")
+    var text: string = score_prefix() + (score as string)
+    if missing:
+        text = text + "!"
+    if not label.set_text(text):
+        raise "ARP-MIXED2D-TEXT"
+    var tint: Vec4 = Vec4()
+    tint.x = 1.0
+    tint.y = 1.0
+    tint.z = 1.0
+    tint.w = 1.0
+    if score > 0:
+        tint.y = 0.75
+        tint.z = 0.25
+    label.set_tint(tint)
+    return true
+
+def start_sound(clip_id: string, bus: int) -> bool:
+    var actor: GameObject = main_scene.create_object_ref("Beacon")
+    var source: AudioResourceSourceComponent = actor.add_component("AudioResourceSourceComponent")
+    if not source.set_bus_volume(bus, 0.5):
+        raise "ARP-MIXED2D-BUS"
+    if not source.play_resource(clip_id, 1.0, bus, true):
+        raise "ARP-MIXED2D-PLAY"
+    return true
+
+def end_sound(destroy: bool) -> bool:
+    var actor: GameObject = main_scene.find_object_by_name_ref("Beacon")
+    if destroy:
+        return actor.destroy_self()
+    var source: AudioResourceSourceComponent = actor.get_component("AudioResourceSourceComponent")
+    source.stop_playback()
+    return true
+
+def setup_visual(mode: string, sprite_id: string, clip_id: string, effect_id: string) -> bool:
+    var actor: GameObject = main_scene.create_object_ref("Actor")
+    var sprite: SpriteRendererComponent = actor.add_component("SpriteRendererComponent")
+    sprite.set_sprite_resource(sprite_id)
+    sprite.set_sorting(0, 0, false)
+    var animation: SpriteAnimationComponent = actor.add_component("SpriteAnimationComponent")
+    if not animation.play_resource(clip_id):
+        raise "ARP-MIXED2D-CLIP"
+    if not animation.set_speed(1.0):
+        raise "ARP-MIXED2D-RATE"
+    animation.set_paused(mode == "paused")
+    var emitter: ParticleEmitter2DComponent = actor.add_component("ParticleEmitter2DComponent")
+    var space: ParticleSpace2D = ParticleSpace2D.OwnerLocal
+    if mode == "world":
+        space = ParticleSpace2D.World
+    if mode == "missing":
+        effect_id = sprite_id
+    if not emitter.configureEffect(effect_id, space):
+        raise "ARP-MIXED2D-EFFECT"
+    if mode == "tune" or mode == "bad-life":
+        # Reconfigure before the first burst; use the already loaded actor sprite.
+        var life: float = 1.0
+        if mode == "bad-life":
+            life = 0.0
+        var color: Vec4 = Vec4()
+        color.x = 1.0
+        color.y = 1.0
+        color.z = 1.0
+        color.w = 1.0
+        if not emitter.configure(sprite_id, life, 0.5, Vec2(), color, 73):
+            raise "ARP-MIXED2D-PARAMETERS"
+    if mode == "front" or mode == "behind" or mode == "loop":
+        return true
+    var offset: Vec2 = Vec2()
+    offset.x = -1.25
+    return emitter.burst(offset, 1)
+
+# Check after the fixed update. Completion is a state, not a new event every tick.
+def finish_visual(rest_clip: string, behind: bool) -> bool:
+    var actor: GameObject = main_scene.find_object_by_name_ref("Actor")
+    var animation: SpriteAnimationComponent = actor.get_component("SpriteAnimationComponent")
+    if not animation.completed():
+        return false
+    var emitter: ParticleEmitter2DComponent = actor.get_component("ParticleEmitter2DComponent")
+    var order: int = 1
+    if behind:
+        order = -1
+    emitter.set_sorting(0, order)
+    if not emitter.burst(Vec2(), 1):
+        raise "ARP-MIXED2D-BURST"
+    # Return to the first frame and hold it while the particle ages.
+    if not animation.play_resource(rest_clip):
+        raise "ARP-MIXED2D-REST"
+    animation.set_paused(true)
+    return true
+
+def move_visual() -> bool:
+    var actor: GameObject = main_scene.find_object_by_name_ref("Actor")
+    actor.set_local_xy(1.0, 0.0)
+    return true
+
+def count_targets(x: float) -> int:
+    var center: Vec2 = Vec2()
+    center.x = x
+    center.y = 0.0
+    var probe: ShapeDesc = ShapeDesc()
+    probe.radius = 0.25
+    var filter: CollisionFilter = CollisionFilter()
+    filter.category = 1
+    filter.mask = 2
+    var hits: PhysicsQueryBuffer = PhysicsQueryBuffer()
+    physics_world.overlap_into(probe, center, 0.0, filter, hits)
+    return hits.count()
+
+class Listener(ScriptComponent):
+    trace: string
+    peer_id: int
+    moving: bool
+
+    def __init__(self):
+        self.trace = ""
+        self.peer_id = 0
+        self.moving = false
+
+    def record(self, other: GameObject, tag: string):
+        var id: int = other.object_id() as int
+        if id != self.peer_id:
+            raise "ARP-MIXED2D-PEER"
+        self.trace += tag
+
+    def on_collision_enter(self, other: GameObject):
+        self.record(other, "collision+")
+        if self.moving:
+            var body: RigidBody2DComponent = self.game_object.get_component("RigidBody2DComponent")
+            var reverse: Vec2 = Vec2()
+            reverse.x = -4.0
+            if not body.set_velocity(reverse, 0.0):
+                raise "ARP-MIXED2D-REVERSE"
+
+    def on_collision_exit(self, other: GameObject):
+        self.record(other, "collision-")
+
+    def on_trigger_enter(self, other: GameObject):
+        self.record(other, "trigger+")
+
+    def on_trigger_exit(self, other: GameObject):
+        self.record(other, "trigger-")
+
+def listen(owner: GameObject, peer: GameObject, moving: bool):
+    var listener: Listener = owner.add_component("Listener")
+    listener.peer_id = peer.object_id() as int
+    listener.moving = moving
+
+def history(owner: GameObject) -> string:
+    var listener: Listener = owner.get_component("Listener")
+    return listener.trace
+
+def add_circle(name: string, x: float, moving: bool, speed: float, radius: float, sensor: bool) -> GameObject:
+    var obj: GameObject = main_scene.create_object_ref(name)
+    obj.set_local_xy(x, 0.0)
+    var body: RigidBody2DComponent = obj.add_component("RigidBody2DComponent")
+    var desc: BodyDesc = BodyDesc()
+    desc.type = BodyType.Static
+    if moving:
+        desc.type = BodyType.Dynamic
+        var velocity: Vec2 = Vec2()
+        velocity.x = speed
+        desc.velocity = velocity
+    if not body.initialize_body(desc):
+        raise "ARP-MIXED2D-INITIALIZE"
+    var circle: ShapeDesc = ShapeDesc()
+    circle.radius = radius
+    circle.sensor = sensor
+    if body.add_collider(circle) == nil:
+        raise "ARP-MIXED2D-COLLIDER"
+    return obj
+
+def setup_joint(mode: string) -> bool:
+    var root: GameObject = add_circle("Anchor", 0.0, false, 0.0, 0.1, false)
+    var item: GameObject = add_circle("Carriage", 2.0, true, 1.0, 0.2, false)
+    var anchor: RigidBody2DComponent = root.get_component("RigidBody2DComponent")
+    var body: RigidBody2DComponent = item.get_component("RigidBody2DComponent")
+    var start: Vec2 = Vec2()
+    start.x = 1.0
+    if not body.set_pose(start, 0.0):
+        raise "ARP-MIXED2D-POSE"
+    if mode == "free":
+        return true
+    var link: Joint2DComponent = item.add_component("Joint2DComponent")
+    var desc: JointDesc = JointDesc()
+    if mode == "distance":
+        desc.type = JointType.Distance
+        desc.length = 1.0
+    elif mode == "hinge":
+        desc.type = JointType.Revolute
+        desc.localAnchorA = start
+        desc.enableMotor = true
+        desc.motorSpeed = 1.0
+        desc.maxMotorForce = 10.0
+    else:
+        desc.type = JointType.Prismatic
+        desc.localAnchorA = start
+        var axis: Vec2 = Vec2()
+        if mode != "invalid":
+            axis.x = 1.0
+        desc.localAxisA = axis
+        desc.enableLimit = true
+        desc.lowerLimit = 0.0
+        desc.upperLimit = 0.5
+    if not link.initialize_joint(anchor, body, desc):
+        raise "ARP-MIXED2D-JOINT-INIT"
+    var saved: Joint2DEditorProperties = link.editorAuthoringProperties()
+    if saved.bodyA != root.object_id() or saved.bodyB != item.object_id():
+        raise "ARP-MIXED2D-JOINT-ENDPOINTS"
+    return true
+
+def read_joint() -> BodyState:
+    var item: GameObject = main_scene.find_object_by_name_ref("Carriage")
+    var body: RigidBody2DComponent = item.get_component("RigidBody2DComponent")
+    var state: BodyState = body.body_state()
+    var position: Vec2 = Vec2()
+    body.position_into(position)
+    if state.position.x != position.x or state.position.y != position.y:
+        raise "ARP-MIXED2D-POSITION-MISMATCH"
+    return state
+
+def mark_joint(sprite_id: string) -> bool:
+    var root: GameObject = main_scene.find_object_by_name_ref("Anchor")
+    var fixed: SpriteRendererComponent = root.add_component("SpriteRendererComponent")
+    fixed.set_sprite_resource(sprite_id)
+    var shade: Vec4 = Vec4()
+    shade.x = 0.5
+    shade.y = 0.5
+    shade.z = 0.5
+    shade.w = 1.0
+    fixed.set_tint(shade)
+    fixed.set_sorting(0, 0, false)
+    var item: GameObject = main_scene.find_object_by_name_ref("Carriage")
+    var moving: SpriteRendererComponent = item.add_component("SpriteRendererComponent")
+    moving.set_sprite_resource(sprite_id)
+    moving.set_flip(false, true)
+    moving.set_sorting(1, 0, false)
+    return true
+
+def setup_contact(speed: float, hooks: bool, sensor: bool) -> int:
+    var target: GameObject = add_circle("Target", 0.0, false, 0.0, 0.5, sensor)
+    var mover: GameObject = add_circle("Mover", -2.0, true, speed, 0.25, false)
+    if hooks:
+        listen(mover, target, true)
+        listen(target, mover, false)
+    return 2
+
+def contact_points(tick: int) -> int:
+    if tick <= 30:
+        return 7
+    return 3
+
+def point2(x: float, y: float) -> Vec2:
+    var p: Vec2 = Vec2()
+    p.x = x
+    p.y = y
+    return p
+
+def add_ramp(mode: string):
+    var ramp: GameObject = main_scene.create_object_ref("Ramp")
+    ramp.set_local_xy(2.0, 0.0)
+    var body: RigidBody2DComponent = ramp.add_component("RigidBody2DComponent")
+    var desc: BodyDesc = BodyDesc()
+    desc.type = BodyType.Static
+    if not body.initialize_body(desc):
+        raise "ARP-MIXED2D-INITIALIZE"
+    var triangle: ShapeDesc = ShapeDesc()
+    triangle.type = ShapeType.Convex
+    var category: CollisionFilter = CollisionFilter()
+    category.category = 2
+    triangle.filter = category
+    var left: Vec2 = point2(-0.5, -0.5)
+    var right: Vec2 = point2(0.5, -0.5)
+    var top: Vec2 = point2(0.0, 0.5)
+    var points: [any] = [left, right, top]
+    if mode == "winding":
+        points = [right, left, top]
+    if mode == "short":
+        points = [left, right]
+    if not triangle.set_points(points):
+        raise "ARP-MIXED2D-POINTS"
+    if body.add_collider(triangle) == nil:
+        raise "ARP-MIXED2D-COLLIDER"
+
+def hit_names(records: [any]) -> string:
+    var names: string = ""
+    for raw in records:
+        var hit: PhysicsQueryHit = raw
+        var owner: GameObject = main_scene.find_object(hit.objectId)
+        if owner == nil:
+            raise "ARP-MIXED2D-OWNER"
+        if names != "":
+            names += ","
+        names += owner.object_name
+    if names == "":
+        return "none"
+    return names
+
+def polygon_queries(mode: string) -> string:
+    add_circle("Gate", 4.0, false, 0.0, 1.0, false)
+    add_ramp(mode)
+    var filter: CollisionFilter = CollisionFilter()
+    if mode == "filtered":
+        filter.mask = 1
+    var height: float = 0.75
+    if mode == "miss":
+        height = 2.0
+    var origin: Vec2 = point2(0.0, height)
+    var travel: Vec2 = point2(6.0, 0.0)
+    if mode == "zero":
+        travel.x = 0.0
+    var probe: ShapeDesc = ShapeDesc()
+    probe.radius = 0.375
+    # Keep all three snapshots and read them only after the last query.
+    var overlap: [any] = physics_world.overlap_hits(probe, point2(2.0, height), 0.0, filter)
+    var ray: [any] = physics_world.raycast_hits(origin, travel, filter)
+    var sweep: [any] = physics_world.shape_cast_hits(probe, origin, 0.0, travel, filter)
+    return "overlap=" + hit_names(overlap) + " ray=" + hit_names(ray) + " sweep=" + hit_names(sweep)
+
+def scan_path(mode: string, selection: int) -> string:
+    # Insert the far object first. Hits are sorted by travel fraction.
+    add_circle("Far", 4.0, false, 0.0, 0.75, false)
+    var near: GameObject = add_circle("Near", 2.0, false, 0.0, 0.25, false)
+    var origin: Vec2 = Vec2()
+    origin.y = 0.6
+    if mode == "miss":
+        origin.y = 2.0
+    var travel: Vec2 = Vec2()
+    travel.x = 6.0
+    var filter: CollisionFilter = CollisionFilter()
+    var hits: PhysicsQueryBuffer = PhysicsQueryBuffer()
+    if mode == "ray" or mode == "miss":
+        physics_world.raycast_into(origin, travel, filter, hits)
+    else:
+        var probe: ShapeDesc = ShapeDesc()
+        probe.radius = 0.5
+        physics_world.shape_cast_into(probe, origin, 0.0, travel, filter, hits)
+    var count: int = hits.count()
+    var first: int = 0
+    var end: int = count
+    if mode == "pick":
+        if selection < 0 or selection >= count:
+            raise "ARP-MIXED2D-INDEX"
+        first = selection
+        end = selection + 1
+    if mode == "stale":
+        if not near.destroy_self():
+            raise "ARP-MIXED2D-REMOVE"
+        add_circle("Near", 2.0, false, 0.0, 0.25, false)
+    if count == 0:
+        return "none"
+    var names: string = ""
+    for index in range(first, end):
+        var hit: PhysicsQueryHit = hits.hit(index)
+        var owner: GameObject = main_scene.find_object(hit.objectId)
+        if index > first:
+            names += ","
+        if owner == nil:
+            names += "missing"
+        else:
+            names += owner.object_name
+    return names

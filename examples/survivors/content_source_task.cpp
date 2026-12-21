@@ -9,14 +9,15 @@ core::SharedPtr<PreparedContent> PreparedContent::prepare(
     const resource::ResourceLoadContext& context,
     resource::ResourceFileOrigin origin,
     const GameConfig& config,
-    core::pmr::String& diagnostic)
+    core::pmr::String& diagnostic,
+    bool cooked)
 {
     if (!context.sources || !context.requirePreloadedSources
         || context.sources->size() != ContentBindings::maxFiles) {
         diagnostic = "SURVIVORS-CONTENT-SOURCE-CONTEXT";
         return {};
     }
-    auto candidate = core::makeShared<PreparedContent>();
+    auto candidate = core::makeShared<PreparedContent>(cooked);
     if (!candidate->content_.loadPrepared(context, origin, config, diagnostic))
         return {};
     // Composite identity uses original bytes in the graph's explicit input
@@ -50,9 +51,9 @@ bool validProfile(const GameConfig& config) noexcept
 
 class ContentResource final : public resource::ResourceBase {
 public:
-    ContentResource(core::PoolHandle mount, const GameConfig& config)
+    ContentResource(core::PoolHandle mount, const GameConfig& config, bool cooked)
         : ResourceBase({rootId, "SurvivorsContent", {}, "Prototype Complete", {}}),
-          origin_{core::io::FilePathScope::MountedResource, mount}, config_(config)
+          origin_{core::io::FilePathScope::MountedResource, mount}, config_(config), cooked_(cooked)
     {}
 
     bool planFileReadIntents(resource::ResourceManager&,
@@ -64,14 +65,14 @@ public:
             diagnostic = "SURVIVORS-CONTENT-SOURCE-PROFILE";
             return false;
         }
-        return Content::planSourceReads(context, origin_, config_, reads, diagnostic);
+        return Content::planSourceReads(context, origin_, config_, reads, diagnostic, cooked_);
     }
 
     resource::ResourceLoadResult load(
         resource::ResourceManager& manager, const resource::ResourceLoadContext& context) override
     {
         core::pmr::String diagnostic;
-        auto candidate = PreparedContent::prepare(context, origin_, config_, diagnostic);
+        auto candidate = PreparedContent::prepare(context, origin_, config_, diagnostic, cooked_);
         if (!candidate)
             return resource::resourceLoadFailure(*this, diagnostic.c_str());
         prepared_ = std::move(candidate);
@@ -95,15 +96,17 @@ public:
 private:
     resource::ResourceFileOrigin origin_;
     GameConfig config_;
+    bool cooked_;
     core::SharedPtr<PreparedContent> prepared_;
 };
 
-resource::ResourceGraphExecutionRequest request(core::PoolHandle mount, const GameConfig& config)
+resource::ResourceGraphExecutionRequest request(
+    core::PoolHandle mount, const GameConfig& config, bool cooked)
 {
     resource::ResourceGraphExecutionRequest result;
     result.graph.rootResourceId = rootId;
     resource::ResourceGraphNode node;
-    node.resource = core::makeUnique<ContentResource>(mount, config);
+    node.resource = core::makeUnique<ContentResource>(mount, config, cooked);
     result.graph.nodes.push_back(std::move(node));
     // Admission constants belong to ContentBindings/1; invalid caller configs
     // are rejected by planning before any read, not multiplied unchecked here.
@@ -120,8 +123,9 @@ ContentSourceTask::ContentSourceTask(core::io::FileService& files,
     core::runtime::CompletionQueue& queue,
     core::PoolHandle mount,
     const GameConfig& config,
-    core::runtime::CancellationToken cancellation)
-    : task_(files, queue, request(mount, config), diagnostics, std::move(cancellation))
+    core::runtime::CancellationToken cancellation,
+    bool cooked)
+    : task_(files, queue, request(mount, config, cooked), diagnostics, std::move(cancellation))
 {}
 
 core::SharedPtr<PreparedContent> ContentSourceTask::preparation() const

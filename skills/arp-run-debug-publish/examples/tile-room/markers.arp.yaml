@@ -1,0 +1,26 @@
+type: arp.editor-scene
+contractVersion: 3
+runtimeSceneId: 8df20518-b4e9-4efc-9b21-8e9b2c420009
+name: Portal markers
+objects:
+  - id: 1
+    name: Portal
+    active: true
+    parent: 0
+    childIndex: 0
+    transform:
+      translation: {type: Vec3, fields: {x: 1.5, y: 1.5, z: 0.0}}
+      scale: {type: Vec3, fields: {x: 1.0, y: 1.0, z: 1.0}}
+      rotation: {type: Quat, fields: {x: 0.0, y: 0.0, z: 0.0, w: 1.0}}
+    components: []
+  - id: 2
+    name: Arrival
+    active: true
+    parent: 0
+    childIndex: 1
+    transform:
+      translation: {type: Vec3, fields: {x: 5.5, y: 2.5, z: 0.0}}
+      scale: {type: Vec3, fields: {x: 1.0, y: 1.0, z: 1.0}}
+      rotation: {type: Quat, fields: {x: 0.0, y: 0.0, z: 0.0, w: 1.0}}
+    components: []
+selected: 1

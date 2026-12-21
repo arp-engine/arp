@@ -45,6 +45,7 @@ class ARP_API RenderContext {
 public:
     RenderContext(rhi::GpuDevice& device, rhi::CommandEncoder& commands);
 
+    bool readsFragmentTexture(const rhi::GpuTexture& texture) const;
     rhi::GpuDevice& device();
     rhi::CommandEncoder& commands();
     const rhi::QueryPool* gpuTimingPool() const;
@@ -183,8 +184,8 @@ public:
     /// The caller may provide a device-owned transient pool.  FrameGraph only
     /// borrows that pool for one graph lifetime; this keeps cache ownership
     /// independent from per-frame graph construction.
-    explicit FrameGraph(
-        rhi::GpuDevice& device, std::shared_ptr<FrameGraphResourcePool> resourcePool = nullptr,
+    explicit FrameGraph(rhi::GpuDevice& device,
+        std::shared_ptr<FrameGraphResourcePool> resourcePool = nullptr,
         BarrierTracing barrierTracing = BarrierTracing::Enabled);
     ~FrameGraph();
 
@@ -301,12 +302,19 @@ public:
     /// Requests timestamp measurements for named graphics passes.
     /// Unsupported backends simply omit the samples; recording remains valid.
     void setGpuTimingPassScopes(std::pmr::vector<GpuTimingPassScope> scopes);
+
     struct CpuExecutionTiming {
         double prepareMs{}, setupMs{}, passesMs{}, finishMs{}, submitMs{};
     };
+
     /// Capture CPU wall times for the ordinary compiled execution path.
     void enableCpuExecutionTiming() noexcept { cpuExecutionTiming_.emplace(); }
-    const std::optional<CpuExecutionTiming>& cpuExecutionTiming() const noexcept { return cpuExecutionTiming_; }
+
+    const std::optional<CpuExecutionTiming>& cpuExecutionTiming() const noexcept
+    {
+        return cpuExecutionTiming_;
+    }
+
     void execute();
     /// Execute a graph that has already been compiled by this FrameGraph.
     /// This avoids compiling the same topology twice when callers need the

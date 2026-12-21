@@ -731,8 +731,27 @@ public:
 
     template <typename T> ResourceHandle<std::remove_cv_t<T>> find(NameView resourceId) const
     {
+        return handleForRecord<T>(resourceId, findRecord(resourceId));
+    }
+
+    // C++17 unordered_map cannot look up a view without constructing a key.
+    // Borrow a caller's existing PMR key without changing literal/view overloads.
+    template <typename T,
+        typename Key,
+        std::enable_if_t<std::is_same_v<Key, core::pmr::String>, int> = 0>
+    ResourceHandle<std::remove_cv_t<T>> find(const Key& resourceId) const
+    {
+        const auto found = records_.find(resourceId);
+        return handleForRecord<T>(
+            resourceId, found == records_.end() ? nullptr : found->second.get());
+    }
+
+private:
+    template <typename T>
+    ResourceHandle<std::remove_cv_t<T>> handleForRecord(
+        NameView resourceId, const ResourceRecord* record) const
+    {
         using Raw = std::remove_cv_t<T>;
-        const ResourceRecord* record = findRecord(resourceId);
         if (record == nullptr) {
             return ResourceHandle<Raw>(
                 nullptr, nullptr, makeDiagnostic("resource not found: ", resourceId), 0u);
@@ -755,6 +774,7 @@ public:
             record->generation);
     }
 
+public:
     template <typename T> ResourceHandle<std::remove_cv_t<T>> findByAlias(NameView alias) const
     {
         using Raw = std::remove_cv_t<T>;

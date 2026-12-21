@@ -13,8 +13,13 @@
 // - the OS window is owned by WindowSystemState (destroyed in its dtor);
 //   PlatformWindow is a movable {state pointer, window id} handle.
 
+// Declare the Win8 pointer ABI here only. Resolve its optional entry points at startup.
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0602
+#endif
 #include "core/memory/cpu_allocator.h"
 #include "platform/common/window_event_drain.h"
+#include "platform/input_bridge.h"
 #include "platform/window.h"
 #include "platform/window_input_mapping.h"
 #include "platform/windows/windows_application_icon.h"
@@ -26,6 +31,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <xinput.h>
 
 #define VK_USE_PLATFORM_WIN32_KHR
 #include "rhi/backends/vulkan/vulkan_runtime.h"
@@ -90,6 +96,8 @@ struct WindowRecord {
     float lastPointerY = 0.0f;
     std::uint8_t heldMouseButtons = 0;
     std::uint16_t pendingHighSurrogate = 0;
+    std::uint32_t touchCapacity = 0;
+    core::pmr::Vector<input::TouchContact> contacts;
     UINT dpi = kWindowsReferenceDpi;
     float density = 1.0f;
     int logicalWidth = 0;
@@ -121,6 +129,8 @@ struct WindowSystemState {
     std::uint64_t nextWindowId = 1;
     std::pmr::vector<core::UniquePtr<WindowRecord>> records{&core::defaultCpuMemoryResource()};
     GetDpiForWindowFn getDpiForWindow = nullptr;
+    decltype(&GetPointerType) getPointerType = nullptr;
+    decltype(&GetPointerInfo) getPointerInfo = nullptr;
     GetDpiForSystemFn getDpiForSystem = nullptr;
 };
 
@@ -416,13 +426,69 @@ LRESULT CALLBACK windowProcedure(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
     WindowSystemState& state = *record->system;
 
     switch (message) {
+    case WM_POINTERDOWN:
+    case WM_POINTERUPDATE:
+    case WM_POINTERUP:
+    case WM_POINTERCAPTURECHANGED: {
+        if (!record->touchCapacity)
+            break;
+        const auto id = GET_POINTERID_WPARAM(wParam);
+        auto& contacts = record->contacts;
+        const auto found = std::find_if(contacts.begin(), contacts.end(), [id](const auto& c) {
+            return c.id == id;
+        });
+        if (found == contacts.end()) {
+            POINTER_INPUT_TYPE type{};
+            if (!state.getPointerType(id, &type) || type != PT_TOUCH)
+                break;
+            if (message != WM_POINTERDOWN || contacts.size() >= record->touchCapacity)
+                return 0;
+        }
+        WindowInputEvent event;
+        event.windowId = record->id;
+        event.contactId = id;
+        event.hasPosition = true;
+        POINTER_INFO info{};
+        POINT point{};
+        bool cancel = message == WM_POINTERCAPTURECHANGED || !state.getPointerInfo(id, &info)
+            || (info.pointerFlags & POINTER_FLAG_CANCELED);
+        if (!cancel) {
+            point = info.ptPixelLocation;
+            cancel = !ScreenToClient(hwnd, &point);
+        }
+        if (cancel) {
+            if (found == contacts.end())
+                return 0;
+            event.kind = WindowInputEvent::Kind::TouchCancel;
+            event.x = found->x;
+            event.y = found->y;
+            contacts.erase(found);
+        } else {
+            event.x = static_cast<float>(point.x) / record->density;
+            event.y = static_cast<float>(point.y) / record->density;
+            if (message == WM_POINTERUP) {
+                event.kind = WindowInputEvent::Kind::TouchEnd;
+                contacts.erase(found);
+            } else if (found == contacts.end()) {
+                event.kind = WindowInputEvent::Kind::TouchBegin;
+                contacts.push_back({id, event.x, event.y});
+            } else {
+                event.kind = WindowInputEvent::Kind::TouchMove;
+                *found = {id, event.x, event.y};
+            }
+        }
+        queueInputEvent(state, std::move(event));
+        return 0;
+    }
     case WM_CLOSE:
+        record->contacts.clear();
         queueWindowEvent(state, WindowEvent{WindowEventType::CloseRequested, record->id});
         return 0;
     case WM_SIZE:
         if (wParam == SIZE_MINIMIZED) {
             if (!record->minimized) {
                 record->minimized = true;
+                record->contacts.clear();
                 queueWindowEvent(state, WindowEvent{WindowEventType::Minimized, record->id});
             }
         } else if (LOWORD(lParam) != 0 || HIWORD(lParam) != 0) {
@@ -449,6 +515,7 @@ LRESULT CALLBACK windowProcedure(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
         queueFocus(state, *record, true);
         break;
     case WM_KILLFOCUS:
+        record->contacts.clear();
         if (!record->cursorVisible)
             SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(32512)));
         queueFocus(state, *record, false);
@@ -732,6 +799,70 @@ void PlatformWindow::setCursorVisible(bool visible)
         SetCursor(visible ? LoadCursorW(nullptr, MAKEINTRESOURCEW(32512)) : nullptr);
 }
 
+std::uint32_t PlatformWindow::enableTouchInput()
+{
+    if (!valid())
+        return 0;
+    auto* state = static_cast<WindowSystemState*>(systemState_);
+    if (!state->getPointerType || !state->getPointerInfo)
+        return 0;
+    auto* record = state->recordById(windowId_);
+    const int devices = GetSystemMetrics(SM_DIGITIZER);
+    const int capacity = GetSystemMetrics(SM_MAXIMUMTOUCHES);
+    if (!(devices & NID_READY) || !(devices & (NID_INTEGRATED_TOUCH | NID_EXTERNAL_TOUCH))
+        || capacity <= 0)
+        return 0;
+    record->contacts.reserve(capacity);
+    record->touchCapacity = static_cast<std::uint32_t>(capacity);
+    return record->touchCapacity;
+}
+
+input::InputResult readGamepad(std::uint32_t slot, input::GamepadSample& sample)
+{
+    if (slot >= XUSER_MAX_COUNT)
+        return input::InputResult::failure(
+            input::InputDiagnosticCode::InvalidEventMetadata, "INPUT-GAMEPAD-SLOT");
+    XINPUT_STATE state{};
+    const auto status = XInputGetState(slot, &state);
+    if (status == ERROR_DEVICE_NOT_CONNECTED) {
+        sample = {};
+        return input::InputResult::success();
+    }
+    if (status != ERROR_SUCCESS)
+        return input::InputResult::failure(
+            input::InputDiagnosticCode::DeviceUnavailable, "INPUT-XINPUT-READ");
+    const auto& pad = state.Gamepad;
+    sample.connected = true;
+    using Button = input::GamepadButton;
+    const auto bind = [&](Button button, WORD flag) {
+        sample.buttons[static_cast<size_t>(button)] = (pad.wButtons & flag) != 0;
+    };
+    bind(Button::South, XINPUT_GAMEPAD_A);
+    bind(Button::East, XINPUT_GAMEPAD_B);
+    bind(Button::West, XINPUT_GAMEPAD_X);
+    bind(Button::North, XINPUT_GAMEPAD_Y);
+    bind(Button::Up, XINPUT_GAMEPAD_DPAD_UP);
+    bind(Button::Down, XINPUT_GAMEPAD_DPAD_DOWN);
+    bind(Button::Left, XINPUT_GAMEPAD_DPAD_LEFT);
+    bind(Button::Right, XINPUT_GAMEPAD_DPAD_RIGHT);
+    bind(Button::Start, XINPUT_GAMEPAD_START);
+    bind(Button::Back, XINPUT_GAMEPAD_BACK);
+    bind(Button::LeftShoulder, XINPUT_GAMEPAD_LEFT_SHOULDER);
+    bind(Button::RightShoulder, XINPUT_GAMEPAD_RIGHT_SHOULDER);
+    bind(Button::LeftStick, XINPUT_GAMEPAD_LEFT_THUMB);
+    bind(Button::RightStick, XINPUT_GAMEPAD_RIGHT_THUMB);
+    const auto stick = [](SHORT value) {
+        return value / (value < 0 ? 32768.0f : 32767.0f);
+    };
+    sample.axes = {stick(pad.sThumbLX),
+        stick(pad.sThumbLY),
+        stick(pad.sThumbRX),
+        stick(pad.sThumbRY),
+        pad.bLeftTrigger / 255.0f,
+        pad.bRightTrigger / 255.0f};
+    return input::InputResult::success();
+}
+
 void* PlatformWindow::nativeWindowHandle() const
 {
     if (systemState_ == nullptr)
@@ -912,6 +1043,10 @@ PlatformResult WindowSystem::initialize()
     } else {
         SetProcessDPIAware();
     }
+    state.getPointerType = reinterpret_cast<decltype(state.getPointerType)>(
+        reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetPointerType")));
+    state.getPointerInfo = reinterpret_cast<decltype(state.getPointerInfo)>(
+        reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetPointerInfo")));
     state.getDpiForWindow = reinterpret_cast<GetDpiForWindowFn>(reinterpret_cast<void*>(
         GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow")));
     state.getDpiForSystem = reinterpret_cast<GetDpiForSystemFn>(reinterpret_cast<void*>(

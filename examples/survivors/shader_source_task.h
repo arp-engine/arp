@@ -28,6 +28,8 @@ public:
 
     examples::StartupResourcePhase phase() const noexcept { return task_.phase(); }
 
+    const char* diagnosticId() const noexcept { return task_.diagnosticId(); }
+
     std::string_view diagnostic() const noexcept { return task_.diagnostic(); }
 
     std::uint64_t readCount() const noexcept { return task_.readCount(); }

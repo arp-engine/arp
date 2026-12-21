@@ -218,7 +218,12 @@ public:
                 value->*member = static_cast<T>(rhs);
             }));
         }
-        return def_property(name,
+        constexpr bool direct =
+            std::is_same_v<T, float> && std::is_same_v<C, D> && std::is_trivially_destructible_v<C>;
+        core::SharedPtr<const void> binding;
+        if constexpr (direct)
+            binding = core::makeShared<float D::*>(member);
+        def_property(name,
             type_of<T>(),
             getter,
             setter,
@@ -230,6 +235,20 @@ public:
             indirectResultOwned,
             doc,
             hints);
+        if constexpr (direct) {
+            using Member = float C::*;
+            auto field = cls_->get_field(name);
+            auto& property = field.template cast<reflection::property&>();
+            property.floatMember_ = std::move(binding);
+            property.floatAddress_ = [](const object& receiver,
+                                         const void* binding) noexcept -> float* {
+                const auto& carrier = receiver.cast<const detail::ObjectRef<variant>&>();
+                const auto* owner = carrier->template exactPayloadPointer<C>();
+                const auto member = *static_cast<const Member*>(binding);
+                return owner && member ? &(const_cast<C*>(owner)->*member) : nullptr;
+            };
+        }
+        return *this;
     }
 
     template <typename T, typename D = std::conditional_t<std::is_class_v<C>, C, none_struct>>

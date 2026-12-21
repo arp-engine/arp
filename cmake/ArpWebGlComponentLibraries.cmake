@@ -117,6 +117,7 @@ function(arp_add_webgl_component_libraries)
     add_library(arp_sprite_product STATIC
         "${arp_component_root}/src/renderer/pipeline/basic_forward_contract.cpp"
         "${arp_component_root}/src/renderer/pipeline/basic_forward_pipeline.cpp"
+        "${arp_component_root}/src/renderer/shader_package_reflection.cpp"
         "${arp_component_root}/src/renderer/pipeline/render_pipeline.cpp"
         "${arp_component_root}/src/ui/ui_bitmap_font_resource.cpp"
         "${arp_component_root}/src/renderer/gui/gui_ordered_renderer.cpp"

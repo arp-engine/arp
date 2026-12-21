@@ -1,5 +1,7 @@
 #include "scene/script_component_module.h"
 
+#include "script/runtime/scalar_value.h"
+
 namespace arp::script {
 core::pmr::String ScriptComponentModule::compose(const core::pmr::String& source)
 {
@@ -119,6 +121,14 @@ bool ScriptComponentModule::load(const core::pmr::String& source,
             for (const auto& method : (*it)->methods)
                 methods[method->funcName] = *it;
         }
+        if (!nativePackage) {
+            // Only the validated snapshot can authorize indexed self-field accesses.
+            type->layout = session_->interpreterFieldLayout(type->name);
+            if (!type->layout
+                || type->layout->names()
+                    != reflection::InstanceFieldLayout(type->fieldNames).names())
+                return fail("ARP-SCRIPT-COMPONENT-FIELD-LAYOUT");
+        }
         const char* names[] = {"on_enable",
             "on_start",
             "on_update",
@@ -149,6 +159,9 @@ bool ScriptComponentModule::load(const core::pmr::String& source,
                 return fail("ARP-SCRIPT-COMPONENT-HOOK-ENTRY");
             type->hooks.push_back(std::move(hook));
         }
+        type->updates = {methods.count("on_update") != 0,
+            methods.count("on_fixed_update") != 0,
+            methods.count("on_late_update") != 0};
         const char* physicsNames[] = {
             "on_collision_enter", "on_collision_exit", "on_trigger_enter", "on_trigger_exit"};
         for (const auto* name : physicsNames) {
@@ -320,7 +333,8 @@ core::UniquePtr<scene::Component> ScriptComponentModule::createInstance(scene::G
         ~ConstructionLease() { counters.constructing.pop_back(); }
     } construction{*counters_};
 
-    auto made = ScriptSemanticRuntime::makeScriptInstance(type->name, type->fieldNames);
+    auto made =
+        ScriptSemanticRuntime::makeScriptInstance(type->name, type->fieldNames, type->layout);
     if (!made.ok()) {
         diagnostic_ = made.diagnostic.message;
         return {};
@@ -329,8 +343,7 @@ core::UniquePtr<scene::Component> ScriptComponentModule::createInstance(scene::G
     auto* instance = receiver.ptr<reflection::instance>();
     instance->slot("game_object") = owner.nativeReflectionObject();
     if (runConstructor && type->hasConstructor) {
-        Value result = Value::undefined();
-        if (!session_->invoke(type->constructor, {receiver}, result)) {
+        if (!session_->invokeProcedure(type->constructor, {receiver})) {
             instance->invalidate();
             diagnostic_ = session_->diagnostic();
             return {};
@@ -338,25 +351,38 @@ core::UniquePtr<scene::Component> ScriptComponentModule::createInstance(scene::G
     }
     core::pmr::Vector<Value> arguments;
     arguments.reserve(2);
+    arguments.push_back(receiver);
     // The callback owns the shared module and type, never the module binder.
     // Thus components remain safe if host-side registration is released first.
-    auto invoke = [session = session_, type, receiver, lease, arguments = std::move(arguments)](
-                      const char* name, const scene::SceneUpdateContext& context) mutable {
-        bool ok = true;
-        for (const auto& hook : type->hooks)
-            if (hook.name == name) {
-                arguments.clear();
-                arguments.push_back(receiver);
-                if (hook.delta)
-                    arguments.push_back(makeFloat(context.deltaSeconds));
-                Value result = Value::undefined();
-                ok = session->invoke(hook.entry, arguments, result);
-                break;
-            }
-        return ok;
-    };
-    auto component =
-        core::makeUnique<scene::ScriptBehaviorComponent>(type->name, receiver, std::move(invoke));
+    auto invoke =
+        [session = session_, type, lease, arguments = std::move(arguments), reusableDelta = false](
+            const char* name, const scene::SceneUpdateContext& context) mutable {
+            bool ok = true;
+            for (const auto& hook : type->hooks)
+                if (hook.name == name) {
+                    if (!hook.delta) {
+                        if (arguments.size() == 2)
+                            arguments.pop_back();
+                    } else {
+                        // Reuse only an unshared, component-private double. Never
+                        // move a charge between callers or hide a quota failure.
+                        const bool uncharged = !core::currentCpuMemoryQuota();
+                        if (arguments.size() != 2 || !reusableDelta || !uncharged
+                            || !ScriptScalar(double(context.deltaSeconds))
+                                .replaceUniqueCarrier(arguments.back())) {
+                            if (arguments.size() == 2)
+                                arguments.pop_back();
+                            arguments.push_back(makeFloat(context.deltaSeconds));
+                            reusableDelta = uncharged;
+                        }
+                    }
+                    ok = session->invokeProcedure(hook.entry, arguments);
+                    break;
+                }
+            return ok;
+        };
+    auto component = core::makeUnique<scene::ScriptBehaviorComponent>(
+        type->name, receiver, std::move(invoke), type->updates);
     component->setDiagnosticProvider([session = session_]() {
         return session->diagnostic();
     });
@@ -371,8 +397,7 @@ core::UniquePtr<scene::Component> ScriptComponentModule::createInstance(scene::G
                 eventArgs.push_back(receiver);
                 eventArgs.push_back(makeString(event.name));
                 eventArgs.push_back(event.payload);
-                Value result = Value::undefined();
-                return session->invoke(type->event, eventArgs, result);
+                return session->invokeProcedure(type->event, eventArgs);
             });
     }
     if (!type->physicsHooks.empty()) {
@@ -388,12 +413,12 @@ core::UniquePtr<scene::Component> ScriptComponentModule::createInstance(scene::G
                         physicsArgs.clear();
                         physicsArgs.push_back(receiver);
                         physicsArgs.push_back(other->nativeReflectionObject());
-                        Value result = Value::undefined();
-                        return session->invoke(hook.entry, physicsArgs, result);
+                        return session->invokeProcedure(hook.entry, physicsArgs);
                     }
                 return true;
             });
     }
+    component->bindNativeReflectionObject();
     instance->slot("component") = component->nativeReflectionObject();
     return component;
 }

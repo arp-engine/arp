@@ -65,9 +65,19 @@ int main()
     frames.push_back({core::pmr::String(tests::spriteB), .125, 2});
     const core::pmr::String id = "00000000-0000-4000-8000-000000000010";
     assert(manager.load<scene2d::SpriteAnimationResource>({}, id, frames, true).success);
+    scene2d::SpriteAnimator limited(1);
+    assert(limited.play(manager.find<scene2d::SpriteAnimationResource>(id)));
+    assert(limited.advance(.125) && limited.frame() == 1 && limited.events().size() == 1
+        && limited.events()[0].eventId == 2);
+    assert(!limited.advance(.125) && limited.events().empty() && limited.frame() == 1);
+    assert(std::string_view(limited.diagnostic()) == "ARP-2D-ANIMATION-EVENT-CAPACITY");
+    assert(limited.advance(.0625) && limited.frame() == 1 && limited.events().empty());
     scene2d::SpriteAnimator animator(8);
     assert(animator.play(manager.find<scene2d::SpriteAnimationResource>(id)));
     assert(animator.advance(.5) && animator.events().size() == 6 && animator.frame() == 0);
+    assert(animator.events()[1].kind == scene2d::SpriteAnimationEventKind::Loop
+        && animator.events()[2].kind == scene2d::SpriteAnimationEventKind::Frame
+        && animator.events()[2].frame == 0 && animator.events()[2].eventId == 1);
     animator.setPaused(true);
     assert(animator.advance(1) && animator.frame() == 0 && animator.events().empty());
     animator.setPaused(false);

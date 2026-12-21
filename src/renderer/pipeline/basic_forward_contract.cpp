@@ -1,6 +1,43 @@
 #include "renderer/pipeline/basic_forward_contract.h"
 
 namespace arp::renderer {
+const char* BasicForwardContract::shadowProjection(const BasicForwardShadowView& view,
+    const BasicForwardLighting& light,
+    BasicForwardLightingConstants& validated,
+    core::Mat4& output) noexcept
+{
+    const auto& f = view.frustum;
+    // Reject ranges that core::orthographic would otherwise clamp.
+    constexpr float minimumProjectionRange = .0001f;
+    if (!std::isfinite(view.focus.x) || !std::isfinite(view.focus.y) || !std::isfinite(view.focus.z)
+        || !std::isfinite(f.halfExtent) || f.halfExtent < minimumProjectionRange
+        || !std::isfinite(f.nearPlane) || f.nearPlane < 0 || !std::isfinite(f.farPlane)
+        || f.farPlane - f.nearPlane < minimumProjectionRange || !std::isfinite(view.depthBias)
+        || view.depthBias < 0 || view.depthBias >= 1)
+        return "BASIC-FORWARD-SHADOW-VOLUME";
+    if (const auto* id = lighting(light, BasicForwardLightingRange::Ldr1, validated))
+        return id;
+    if (!light.lightCount || (!validated.directionIntensity.x && !validated.directionIntensity.z))
+        return "BASIC-FORWARD-SHADOW-LIGHT";
+    const core::Vec3 direction{validated.directionIntensity.x,
+        validated.directionIntensity.y,
+        validated.directionIntensity.z};
+    core::Mat4 matrix;
+    computeShadowLightViewProjection(
+        view.focus.x, view.focus.y, view.focus.z, f, matrix.m.data(), direction);
+    if (camera(matrix))
+        return "BASIC-FORWARD-SHADOW-VOLUME";
+    for (unsigned i : {0u, 4u, 8u}) {
+        if (matrix.m[i] == 0 && matrix.m[i + 1] == 0 && matrix.m[i + 2] == 0)
+            return "BASIC-FORWARD-SHADOW-VOLUME";
+    }
+    const auto center = core::transformPoint(matrix, view.focus);
+    if (!std::isfinite(center.z) || center.z < 0 || center.z > 1)
+        return "BASIC-FORWARD-SHADOW-FOCUS";
+    output = matrix;
+    return nullptr;
+}
+
 const char* BasicForwardContract::camera(const core::Mat4& matrix) noexcept
 {
     for (const auto v : matrix.m)

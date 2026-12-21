@@ -1,0 +1,5 @@
+from arp_scene import main_scene
+
+class DemoBehaviour(ScriptComponent):
+    def on_update(self, dt: float):
+        main_scene.set_object_name("Script tick validated")

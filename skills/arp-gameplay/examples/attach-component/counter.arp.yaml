@@ -1,0 +1,16 @@
+type: arp.editor-scene
+contractVersion: 3
+runtimeSceneId: "71eb5ac0-8ddf-4f7b-87cb-89297cafc299"
+name: Counter Scene
+objects:
+  - id: 1
+    name: Counter Owner
+    active: true
+    parent: 0
+    childIndex: 0
+    transform:
+      translation: {type: Vec3, fields: {x: 0.0, y: 0.0, z: 0.0}}
+      scale: {type: Vec3, fields: {x: 1.0, y: 1.0, z: 1.0}}
+      rotation: {type: Quat, fields: {x: 0.0, y: 0.0, z: 0.0, w: 1.0}}
+    components: []
+selected: 1

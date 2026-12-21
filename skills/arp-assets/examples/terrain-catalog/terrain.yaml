@@ -1,0 +1,38 @@
+type: TerrainAssetAuthoring
+contractVersion: terrain.authoring/v2
+resourceId: 3f6fbcca-17d2-46a6-9817-2af357399301
+alias: terrain/example
+minX: 0.0
+minZ: 0.0
+tileCountX: 1
+tileCountZ: 1
+samplesPerEdge: 2
+tileWorldSize: 2.0
+maxDecodedBytes: 96
+input:
+  type: r32-float-le/v1
+  path: heights.f32le
+  width: 2
+  height: 2
+  rowDirection: increasing-z
+  scale: 1.0
+  offset: 0.0
+dependencyPackage: catalog.arpkg
+packageBudget:
+  maxResources: 16
+  maxFiles: 64
+  maxFileBytes: 1048576
+  maxTotalFileBytes: 4194304
+  maxDecodedBytes: 1048576
+surface: {type: none}
+vegetation:
+  type: static-instances/v1
+  catalogResourceId: 3ea4c197-d012-4e64-8f5f-6a415ec2c109
+  instances:
+    - tileX: 0
+      tileZ: 0
+      prototypeId: 1
+      position: [1.0, 4.0, 1.0]
+      rotation: [0.0, 0.0, 0.0, 1.0]
+      scale: [1.0, 1.0, 1.0]
+      variationSeed: 42

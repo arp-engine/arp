@@ -66,6 +66,9 @@ public:
 
     core::pmr::Map<core::pmr::String, object> get_all_properties() const;
     object get_attr(const object& inst, NameView name) const;
+    // Synchronous access only; the exact owned receiver must outlive the borrow.
+    // A miss requires the ordinary reflected lookup, including native lifetime checks.
+    float* directFloatMember(const object& receiver, NameView name) const noexcept;
     object set_attr(const object& inst, NameView name, const object& value) const;
 
     template <typename... Args>

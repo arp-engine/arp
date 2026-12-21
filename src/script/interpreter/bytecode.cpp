@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cstring>
 #include <limits>
+#include <optional>
 #include <string_view>
 
 namespace arp::script {
@@ -2287,16 +2288,34 @@ ScriptResult ValidatedInterpreterProgram::create(
                                 && source.a < function.locals)
                             || (source.op >= Opcode::LoadNil && source.op <= Opcode::LoadFloat)
                             || source.op == Opcode::LoadString);
-                    if (store || source.op == Opcode::LoadField) {
+                    // obj.f = obj.f <op> local[.member]. Never combine two
+                    // different receivers or a read and write of different fields.
+                    using Kind = InterpreterFieldSpanPlan::Kind;
+                    const auto& code = function.code;
+                    const auto update = [&]() -> std::optional<Kind> {
+                        if (source.op != Opcode::LoadLocal || source.a != instruction.a
+                            || code.size() - pc < 6 || code[pc + 2].op != Opcode::LoadField
+                            || code[pc + 3].op != Opcode::LoadLocal || code[pc + 3].a < 0
+                            || code[pc + 3].a >= function.locals)
+                            return {};
+                        const bool member = code[pc + 4].op == Opcode::LoadField;
+                        const auto opPc = pc + (member ? 5 : 4);
+                        const auto op = code[opPc].op;
+                        if ((op != Opcode::Add && op != Opcode::Sub && op != Opcode::Mul)
+                            || opPc + 1 >= code.size() || code[opPc + 1].op != Opcode::StoreField
+                            || code[opPc + 1].s != code[pc + 2].s)
+                            return {};
+                        return member ? Kind::UpdateMember : Kind::UpdateLocal;
+                    }();
+                    if (store || source.op == Opcode::LoadField || update) {
                         if (spans.entries.empty())
                             spans.entries.assign(function.code.size(), -1);
                         InterpreterFieldSpanPlan::Site site;
                         site.receiver = instruction.a;
-                        site.kind = store ? InterpreterFieldSpanPlan::Kind::Store
-                                          : InterpreterFieldSpanPlan::Kind::Load;
+                        site.kind = update.value_or(store ? Kind::Store : Kind::Load);
                         if (instruction.a == 0) {
                             const auto* layout = selfLayouts[index].layout;
-                            const auto& name = function.code[pc + (store ? 2 : 1)].s;
+                            const auto& name = code[pc + (site.kind == Kind::Load ? 1 : 2)].s;
                             const auto field = layout ? layout->find(name) : 0;
                             if (layout && field < layout->names().size()) {
                                 site.layout = layout;

@@ -5,6 +5,9 @@
 #include "renderer/sprites/sprite_draw_packet.h"
 #include "renderer/sprites/sprite_view.h"
 #include "rhi/frontend/command/ordered_graphics_execution.h"
+#include "rhi/gpu_swapchain.h"
+
+#include <optional>
 
 namespace arp::renderer {
 struct Scene2DRendererDesc {
@@ -12,6 +15,7 @@ struct Scene2DRendererDesc {
     rhi::TextureFormat colorFormat = rhi::TextureFormat::Unknown;
     std::uint32_t maxInstances = 0, maxAtlases = 0, frameSlots = 0;
     bool preserveColorAttachment = false;
+    std::optional<rhi::OwnedGraphicsCommandBatchBudget> ownedBatch;
 };
 
 struct Scene2DOrderedRendererDesc {
@@ -51,6 +55,13 @@ public:
         core::Vec2 camera,
         float pixelsPerUnit,
         std::uint64_t frameIndex);
+    RendererResult drawGraph(render_graph::FrameGraph&,
+        rhi::AcquiredSwapchainImage,
+        const SpriteDrawPacket&,
+        const Viewport2DMapping&,
+        core::Vec2 camera,
+        float pixelsPerUnit,
+        std::uint64_t frameIndex);
 
     bool readyForFrame(std::uint64_t frameIndex) const
     {
@@ -79,18 +90,27 @@ private:
 
     struct Atlas {
         SpriteAtlasLease source;
-        core::UniquePtr<rhi::GpuTexture> texture;
+        core::SharedPtr<rhi::GpuTexture> texture;
         core::UniquePtr<rhi::GpuTextureView> view;
         core::UniquePtr<rhi::DescriptorArena> arena;
         core::UniquePtr<rhi::DescriptorSet> set;
     };
 
     struct Slot {
-        core::UniquePtr<rhi::GpuBuffer> instances;
+        core::SharedPtr<rhi::GpuBuffer> instances;
         std::shared_ptr<const rhi::GpuCompletion> completion;
         core::UniquePtr<rhi::CommandBuffer> commands;
         bool pending = false;
     };
+
+    RendererResult prepareFrame(Slot&, const SpriteDrawPacket&);
+    rhi::CommandValidationResult recordSprites(rhi::RenderPassEncoder&,
+        Slot&,
+        const SpriteDrawPacket&,
+        const Viewport2DMapping&,
+        core::Vec2,
+        float,
+        rhi::Extent2D);
 
     rhi::GpuDevice& device_;
     Scene2DRendererDesc desc_;

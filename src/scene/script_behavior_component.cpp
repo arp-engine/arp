@@ -28,18 +28,25 @@ bool ScriptBehaviorComponent::rejectPassiveExecution(const char* hook)
     return true;
 }
 
+void ScriptBehaviorComponent::fail(const char* hook)
+{
+    failed_ = true;
+    failureHook_ = hook;
+    // Direct and event callbacks can fail between two scheduled updates.
+    if (auto* owner = gameObject(); owner && owner->scene())
+        owner->scene()->lifecycleDirty_ = true;
+    if (diagnosticProvider_)
+        failureDiagnostic_ = diagnosticProvider_();
+}
+
 void ScriptBehaviorComponent::invoke(const char* hook, const SceneUpdateContext& context)
 {
     if (rejectPassiveExecution(hook))
         return;
     if (failed_ || !invoke_)
         return;
-    if (!invoke_(hook, context)) {
-        failed_ = true;
-        failureHook_ = hook;
-        if (diagnosticProvider_)
-            failureDiagnostic_ = diagnosticProvider_();
-    }
+    if (!invoke_(hook, context))
+        fail(hook);
 }
 
 bool ScriptBehaviorComponent::dispatchPhysicsEvent(const char* hook, GameObject* other)
@@ -47,12 +54,8 @@ bool ScriptBehaviorComponent::dispatchPhysicsEvent(const char* hook, GameObject*
     if (rejectPassiveExecution(hook))
         return false;
     if (failed_ || !physicsEventInvoke_ || !physicsEventInvoke_(hook, other)) {
-        if (!failed_ && physicsEventInvoke_) {
-            failed_ = true;
-            failureHook_ = hook;
-            if (diagnosticProvider_)
-                failureDiagnostic_ = diagnosticProvider_();
-        }
+        if (!failed_ && physicsEventInvoke_)
+            fail(hook);
         return !failed_;
     }
     return true;

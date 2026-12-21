@@ -1,0 +1,11 @@
+type: arp.sprite-particle-effect
+contractVersion: 1
+resourceId: 15d66a38-f602-4599-87f5-4c9c93b88a19
+spriteId: 15d66a38-f602-4599-87f5-4c9c93b88a17
+lifetimeSeconds: 0.55
+size: 1
+velocitySpread: [63, 57]
+color: [1, 1, 1, 1]
+seed: 169
+layer: 5
+order: 0

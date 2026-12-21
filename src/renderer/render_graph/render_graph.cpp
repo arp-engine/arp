@@ -289,6 +289,22 @@ private:
 };
 } // namespace
 
+bool RenderContext::readsFragmentTexture(const rhi::GpuTexture& texture) const
+{
+    if (!graph_ || !passUses_)
+        return false;
+    for (const auto& use : *passUses_) {
+        if (use.kind == ResourceKind::Texture && use.access == ResourceAccess::Read
+            && use.state == rhi::ResourceState::ShaderRead
+            && (use.stages & rhi::PipelineStage::FragmentShader) != rhi::PipelineStage::None
+            && (use.resourceAccess & rhi::ResourceAccess::ShaderRead) != rhi::ResourceAccess::None
+            && use.textureRange == rhi::defaultTextureSubresourceRange(texture.desc())
+            && &graph_->texture({use.handleId}) == &texture)
+            return true;
+    }
+    return false;
+}
+
 rhi::CommandValidationResult RenderContext::bindSnapshot(rhi::BindlessPassExtension& pass,
     std::shared_ptr<const rhi::BindlessSnapshot> snapshot,
     const rhi::BindlessLoweringPlan& plan,
@@ -438,13 +454,15 @@ rhi::ValidationResult RenderPassContext::writeSubpassInputDescriptors(
     return {true, {}};
 }
 
-FrameGraph::FrameGraph(rhi::GpuDevice& device, std::shared_ptr<FrameGraphResourcePool> resourcePool,
+FrameGraph::FrameGraph(rhi::GpuDevice& device,
+    std::shared_ptr<FrameGraphResourcePool> resourcePool,
     BarrierTracing barrierTracing)
     : device_(device),
       resourcePool_(resourcePool ? std::move(resourcePool)
                                  : arp::core::makeShared<FrameGraphResourcePool>(device)),
       graphPoolLease_(resourcePool_->retainGraphOwner(resourcePool_, device)),
-      timestampQueriesSupported_(device.timestampQueriesSupported()), barrierTracing_(barrierTracing)
+      timestampQueriesSupported_(device.timestampQueriesSupported()),
+      barrierTracing_(barrierTracing)
 {
     if (!graphPoolLease_.charged())
         throw core::DiagnosticError("RG-POOL-GRAPH-OWNER-CAPACITY");
@@ -3184,7 +3202,8 @@ void FrameGraph::execute(const CompiledFrameGraph& compiled)
     prepareSubpassInputViews();
     const auto viewsPrepared = diagnosticTime();
     if (cpuExecutionTiming_)
-        cpuExecutionTiming_->prepareMs = std::chrono::duration<double, std::milli>(viewsPrepared - outerStart).count();
+        cpuExecutionTiming_->prepareMs =
+            std::chrono::duration<double, std::milli>(viewsPrepared - outerStart).count();
     FrameGraphExecutor executor(*this);
     executor.execute(compiled);
     const auto executed = diagnosticTime();
@@ -3980,14 +3999,19 @@ void FrameGraph::replayPassBarriers(rhi::CommandEncoder& commands,
     const bool traceBarriers = barrierTracing_ == BarrierTracing::Enabled || transitionDependencies
         || retirementSourceState_ || originalIntentEpoch_;
     auto* textMemory = &core::defaultCpuMemoryResource();
-    if (traceBarriers && !transitionDependencies && !retirementSourceState_ && !originalIntentEpoch_) {
+    if (traceBarriers && !transitionDependencies && !retirementSourceState_
+        && !originalIntentEpoch_) {
         if (!traceTextMemory_)
             traceTextMemory_ = core::makeUnique<std::pmr::unsynchronized_pool_resource>(
                 std::pmr::pool_options{}, &core::defaultCpuMemoryResource());
         textMemory = traceTextMemory_.get();
     }
-    const auto recordTrace = [&](const BarrierTraceRecord& barrier, const auto& target,
-                                 ResourceAccess access, auto before, auto stages, auto sourceAccess) {
+    const auto recordTrace = [&](const BarrierTraceRecord& barrier,
+                                 const auto& target,
+                                 ResourceAccess access,
+                                 auto before,
+                                 auto stages,
+                                 auto sourceAccess) {
         if (!traceBarriers)
             return;
         if (reuseCompiledTrace_ && resourceTraceCursor_ < resourceTrace_.size()) {
@@ -3996,10 +4020,12 @@ void FrameGraph::replayPassBarriers(rhi::CommandEncoder& commands,
             trace.access = access;
             trace.state = barrier.after;
         } else {
-            resourceTrace_.push_back(ResourceTraceRecord{
-                core::pmr::String(barrier.passName, textMemory),
-                core::pmr::String(target.desc().label, textMemory),
-                barrier.kind, access, barrier.after});
+            resourceTrace_.push_back(
+                ResourceTraceRecord{core::pmr::String(barrier.passName, textMemory),
+                    core::pmr::String(target.desc().label, textMemory),
+                    barrier.kind,
+                    access,
+                    barrier.after});
         }
         ++resourceTraceCursor_;
         if (!reuseCompiledTrace_ || barrierTraceCursor_ >= barrierTrace_.size())
@@ -4056,8 +4082,12 @@ void FrameGraph::replayPassBarriers(rhi::CommandEncoder& commands,
                     runtimeSourceStages = runtimeSourceStages | barrier.replaySourceStages;
                     runtimeSourceAccess = runtimeSourceAccess | barrier.replaySourceAccess;
                 }
-                recordTrace(barrier, target, access, runtimeBefore,
-                    runtimeSourceStages, runtimeSourceAccess);
+                recordTrace(barrier,
+                    target,
+                    access,
+                    runtimeBefore,
+                    runtimeSourceStages,
+                    runtimeSourceAccess);
                 const bool memoryOnly = runtimeBefore == barrier.after;
                 // An unused external release can already be in its final
                 // state on replay. No earlier graph access needs ordering.
@@ -4098,8 +4128,12 @@ void FrameGraph::replayPassBarriers(rhi::CommandEncoder& commands,
                     runtimeSourceStages = runtimeSourceStages | barrier.replaySourceStages;
                     runtimeSourceAccess = runtimeSourceAccess | barrier.replaySourceAccess;
                 }
-                recordTrace(barrier, target, access, runtimeBefore,
-                    runtimeSourceStages, runtimeSourceAccess);
+                recordTrace(barrier,
+                    target,
+                    access,
+                    runtimeBefore,
+                    runtimeSourceStages,
+                    runtimeSourceAccess);
                 const bool memoryOnly = runtimeBefore == barrier.after;
                 // An unused external release can already be in its final
                 // state on replay. No earlier graph access needs ordering.

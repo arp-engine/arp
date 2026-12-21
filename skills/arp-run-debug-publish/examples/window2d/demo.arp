@@ -1,0 +1,20 @@
+from arp_scene import GameObject, Component, Transform, SpriteRendererComponent
+
+class DemoBehaviour(ScriptComponent):
+    def on_start(self):
+        var sprite: SpriteRendererComponent = self.game_object.add_component("SpriteRendererComponent")
+        sprite.set_sprite_resource("00000000-0000-4000-8000-000000000003")
+
+    def on_event(self, name: string, payload: any):
+        if name != "player.key":
+            return
+        var t: Transform = self.game_object.local_transform
+        if payload == "right":
+            t.set_translation(t.translation.x + 1.0, t.translation.y, t.translation.z)
+        elif payload == "left":
+            t.set_translation(t.translation.x - 1.0, t.translation.y, t.translation.z)
+        elif payload == "up":
+            t.set_translation(t.translation.x, t.translation.y + 1.0, t.translation.z)
+        elif payload == "down":
+            t.set_translation(t.translation.x, t.translation.y - 1.0, t.translation.z)
+        self.game_object.set_local_transform(t)

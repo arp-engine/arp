@@ -29,6 +29,12 @@ public:
 
     const UiBitmapGlyph* glyph(std::uint32_t codepoint) const;
 
+    // Bind an already loaded glyph sprite from this exact atlas. Placement is
+    // derived from the cooked bearings and pivot, never from pixel content.
+    bool appendSpriteGlyph(std::uint32_t codepoint,
+        const resource::ResourceHandle<scene2d::SpriteResource>& sprite,
+        scene2d::SpriteFontResourceDesc& target) const;
+
     const auto& atlas() const { return atlas_; }
 
     const auto& fontToken() const { return fontToken_; }

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <limits>
 
 namespace {
 
@@ -104,6 +105,26 @@ void planner_builds_chunk_plan_and_render_queue_from_components()
     assert(containsChunk(plan.load, ChunkCoord{1, 0}));
     assert(containsChunk(plan.load, ChunkCoord{0, 1}));
     assert(containsChunk(plan.load, ChunkCoord{1, 1}));
+    const auto request = requestFor(camera);
+    const auto viewport = Viewport2D::fromCenterSize({8, 8, 0}, 8, 8);
+    const auto grid = tileMapDesc().grid;
+    const auto direct =
+        Scene2DStreamingPlanner().planGrid(grid, viewport, request.policy, request.residentChunks);
+    assert(direct.ok() && direct.queue().items().empty());
+    assert(direct.chunkPlan().load == plan.load && direct.chunkPlan().keep == plan.keep
+        && direct.chunkPlan().unload == plan.unload
+        && direct.chunkPlan().allWantedChunks == plan.allWantedChunks);
+    const auto overflow = Scene2DStreamingPlanner().planGrid(
+        grid, viewport, Scene2DStreamingPolicy::explicitPolicy(1, 3), {});
+    assert(!overflow.ok()
+        && overflow.diagnostic().code == Scene2DDiagnosticCode::ResidentChunkBudgetExceeded);
+    assert(overflow.chunkPlan().load.empty());
+    auto invalid = viewport;
+    invalid.center.x = std::numeric_limits<float>::quiet_NaN();
+    assert(Scene2DStreamingPlanner().planGrid(grid, invalid, request.policy, {}).diagnostic().code
+        == Scene2DDiagnosticCode::MissingBounds);
+    assert(Scene2DStreamingPlanner().planGrid({}, viewport, request.policy, {}).diagnostic().code
+        == Scene2DDiagnosticCode::MissingChunkGrid);
 
     const auto& queue = result.queue();
     assert(queue.participationSource() == Scene2DParticipationSource::ComponentDriven);

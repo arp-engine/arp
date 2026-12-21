@@ -12,6 +12,9 @@ namespace arp::survivors {
 struct GameRunTestAccess {
     static void pickupContract(GameRun& game)
     {
+        checked(game, game.refreshStepBindings());
+        const auto originalBindings = game.stepBindings_.size();
+        const auto* buffer = game.stepBindings_.data();
         const auto before = game.liveCounts();
         const auto physics = game.physics().telemetry();
         checked(game, game.call("test_pickup", {script::makeFloat(2), script::makeFloat(3)}));
@@ -24,14 +27,30 @@ struct GameRunTestAccess {
         const auto* collider = object->getComponent<physics2d::Collider2DComponent>();
         assert(body && body->handle() && collider && collider->handle());
         assert(body->body_state().position.x == 2 && body->body_state().position.y == 3);
+        core::Vec2 output{};
+        const auto calls = core::defaultCpuAllocator().stats().allocationCount;
+        body->position_into(output);
+        assert(output.x == 2 && output.y == 3);
+        output = {-9, -8};
+        body->position_into(output);
+        assert(output.x == 2 && output.y == 3);
+        assert(core::defaultCpuAllocator().stats().allocationCount == calls);
         assert(collider->desc().radius == .2f && collider->desc().sensor);
         auto* visual = game.scene_->findObject(object->childIds()[0]);
         assert(visual && visual->getComponent<scene2d::SpriteRendererComponent>());
         const auto scale = visual->world_transform().scale;
         assert(std::abs(scale.x - .7f) < .00001f && std::abs(scale.y - .7f) < .00001f);
         assert(game.physics().telemetry().bodies == physics.bodies + 1);
+        checked(game, game.refreshStepBindings());
+        assert(game.stepBindings_.size() == originalBindings + 1);
+        assert(game.stepBindings_.back().body == body && game.stepBindings_.data() == buffer);
+        const auto populated = game.bindingRevision_;
         checked(game, game.call("test_remove_pickup", {script::makeInt(id)}));
         checked(game, game.update({}, 0));
+        checked(game, game.refreshStepBindings());
+        assert(game.bindingRevision_ != populated && game.stepBindings_.size() == originalBindings);
+        assert(game.bindingRevision_ == game.scene_->structureRevision());
+        assert(game.stepBindings_.data() == buffer);
         assert(game.liveCounts() == before);
         assert(game.physics().telemetry().bodies == physics.bodies
             && game.physics().telemetry().colliders == physics.colliders);
@@ -69,6 +88,22 @@ struct GameRunTestAccess {
         return game.result_.cast<double>();
     }
 
+    static void checkEnemyStep(GameRun& game, Handle enemy, float dt, float expectedChannel)
+    {
+        checked(game,
+            game.call("test_update_enemy", {script::makeInt(enemy.ticket), script::makeFloat(dt)}));
+        const auto* object = game.scene_->findObject(scene::GameObjectId::fromValue(enemy.ticket));
+        assert(object);
+        const auto* body = object->getComponent<physics2d::RigidBody2DComponent>();
+        const auto* sprite = object->getComponent<scene2d::SpriteRendererComponent>();
+        assert(body && sprite);
+        const auto state = body->body_state();
+        assert(state.velocity.x < 0 && state.velocity.y == 0 && sprite->desc().flipX);
+        const auto tint = sprite->desc().tint;
+        assert(tint.x == 1 && tint.w == 1 && tint.y == tint.z
+            && std::abs(tint.y - expectedChannel) < 1.e-6f);
+    }
+
     static Handle bolt(GameRun& game, std::uint32_t pierces, std::uint32_t bounces)
     {
         checked(game, game.call("test_bolt", {script::makeInt(pierces), script::makeInt(bounces)}));
@@ -78,6 +113,13 @@ struct GameRunTestAccess {
     static bool advanceBolts(GameRun& game, float dt)
     {
         return game.call("update_projectiles", {script::makeFloat(dt)}) && game.refresh();
+    }
+
+    static scene::Transform projectileTransform(GameRun& game, Handle shot)
+    {
+        auto* obj = game.scene_->findObject(scene::GameObjectId::fromValue(shot.ticket));
+        assert(obj);
+        return obj->local_transform();
     }
 
     static bool fire(GameRun& game, std::uint32_t kind)
@@ -235,9 +277,47 @@ int main(int argc, char** argv)
             std::fprintf(stderr, "run: %s\n", game.diagnostic().c_str());
             return 1;
         }
-        assert(game.update({{}, true}, 1.0 / 60));
+        survivors::CombatProfile profile;
+        survivors::CombatProfile::Cursor outer;
+        outer.begin();
+        assert(game.update({{}, true}, 1.0 / 60, false, &profile));
+        const auto started = game.simulationTicks();
+        assert(game.update({}, 0.1, false, &profile));
+        outer.end(profile.gameplay);
+        const auto advanced = game.simulationTicks();
+        assert(advanced == started + 4);
+        assert(profile.variable.visits == 2 && profile.fixedScene.visits == advanced
+            && profile.prepare.visits == advanced && profile.physics.visits == advanced
+            && profile.sync.visits == advanced && profile.events.visits == advanced);
+#if defined(_WIN32)
+        assert(profile.gameplay.threadCpu100ns);
+        assert(profile.gameplay.threadCycles && profile.fixedScene.threadCycles.value_or(0) > 0);
+        std::uint64_t nestedCpu = 0;
+        std::uint64_t nestedCycles = 0;
+        for (const auto* phase : {&profile.variable,
+                 &profile.prepare,
+                 &profile.fixedScene,
+                 &profile.physics,
+                 &profile.sync,
+                 &profile.events}) {
+            assert(phase->threadCpu100ns);
+            nestedCpu += *phase->threadCpu100ns;
+            assert(phase->threadCycles);
+            nestedCycles += *phase->threadCycles;
+        }
+        assert(nestedCpu <= *profile.gameplay.threadCpu100ns);
+        assert(nestedCycles <= *profile.gameplay.threadCycles);
+#else
+        assert(!profile.fixedScene.threadCpu100ns);
+        assert(!profile.fixedScene.threadCycles);
+#endif
+        const auto simulatedCpu = profile.fixedScene.threadCpu100ns;
+        const auto simulatedCycles = profile.fixedScene.threadCycles;
         const auto before = game.telemetry().seconds;
-        assert(game.update({{}, false, true}, 10));
+        assert(game.update({{}, false, true}, 10, false, &profile));
+        assert(profile.variable.visits == 3 && profile.fixedScene.visits == advanced);
+        assert(profile.fixedScene.threadCpu100ns == simulatedCpu);
+        assert(profile.fixedScene.threadCycles == simulatedCycles);
         assert(game.telemetry().state == survivors::RunState::Paused
             && game.telemetry().seconds == before);
         assert(game.update({{}, false, true}, 0));
@@ -340,6 +420,10 @@ int main(int argc, char** argv)
         for (int tick = 0; tick < 60; ++tick)
             assert(Access::advanceBolts(game, 1.f / 60));
         assert(Access::health(game, a) == 980 && Access::health(game, b) == 990);
+        Access::checkEnemyStep(game, a, .02f, .4f);
+        Access::checkEnemyStep(game, c, .02f, 1.f);
+        Access::checkEnemyStep(game, a, .11f, 1.f);
+        Access::checkEnemyStep(game, a, .02f, 1.f);
     }
     {
         auto combat = config;
@@ -349,7 +433,32 @@ int main(int argc, char** argv)
         using Access = survivors::GameRunTestAccess;
         const auto a = Access::enemy(game, {2, 0}), b = Access::enemy(game, {2, 2}),
                    c = Access::enemy(game, {4, 2});
-        Access::bolt(game, 0, 1);
+        const auto shot = Access::bolt(game, 0, 1);
+        bool turned = false;
+        for (int tick = 0; tick < 30; ++tick) {
+            assert(Access::advanceBolts(game, 1.f / 60));
+            const auto pose = Access::projectileTransform(game, shot);
+            if (pose.scale.x != .3f || pose.scale.y != .3f || pose.translation.z != 0.f)
+                std::fprintf(stderr,
+                    "step %d pos %.8f %.8f %.8f scale %.8f %.8f\n",
+                    tick,
+                    pose.translation.x,
+                    pose.translation.y,
+                    pose.translation.z,
+                    pose.scale.x,
+                    pose.scale.y);
+            assert(pose.scale.x == .3f && pose.scale.y == .3f && pose.translation.z == 0.f);
+            if (tick == 0) {
+                assert(std::abs(pose.translation.x - 8.f / 60) < 1.e-6f);
+                assert(pose.translation.y == 0 && pose.rotation.z == 0 && pose.rotation.w == 1);
+            }
+            if (pose.translation.y > 0) {
+                assert(pose.rotation.z > 0 && pose.rotation.w > 0);
+                turned = true;
+                break;
+            }
+        }
+        assert(turned);
         for (int tick = 0; tick < 120; ++tick)
             assert(Access::advanceBolts(game, 1.f / 60));
         assert(Access::health(game, a) == 990 && Access::health(game, b) == 990

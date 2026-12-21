@@ -54,6 +54,10 @@ arp_add_script_plugin(
     MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/modules/scene2d/scene2d.arpplugin"
     TARGET arp_script_plugin_scene2d
     LINK_LIBRARIES arp_2d_resources arp_2d arp_scene_assets arp_audio arp_script_runtime)
+add_test(NAME arp_scene2d_export_contract_hash
+    COMMAND "${Python3_EXECUTABLE}" -X utf8 "${CMAKE_CURRENT_SOURCE_DIR}/scripts/reflection_contract_hash.py"
+        --manifest "${CMAKE_CURRENT_SOURCE_DIR}/modules/scene2d/scene2d.arpplugin"
+        --reflection "${CMAKE_CURRENT_BINARY_DIR}/generated/reflection/arp_scene2d/arp_scene2d.reflection.json")
 add_library(arp_scene2d_script_reflection STATIC $<TARGET_OBJECTS:arp_script_plugin_scene2d_static>)
 target_link_libraries(arp_scene2d_script_reflection PUBLIC arp_2d_resources arp_2d arp_scene_assets arp_audio arp_script_runtime)
 target_link_libraries(arp_physics2d_tests PRIVATE arp_scene2d_script_reflection)

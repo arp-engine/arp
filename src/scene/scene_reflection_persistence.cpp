@@ -3,6 +3,8 @@
 #include "resource/serialization_reference_resolver.h"
 #include "scene/scene_asset_resource.h"
 
+#include <algorithm>
+
 namespace arp::script {
 class ModuleRegistration;
 }
@@ -235,6 +237,35 @@ core::UniquePtr<Scene> SceneDocumentResource::instantiate(resource::ResourceMana
     } catch (...) {
         diagnostic = "ARP-SCENE-REFLECTION-INSTANTIATE";
         return {};
+    }
+}
+
+bool SceneDocumentResource::restoreRuntimeRoot(Scene& target,
+    resource::ResourceManager& resources,
+    const SceneComponentFactory& factory,
+    core::pmr::String& diagnostic) const
+{
+    diagnostic.clear();
+    if (target.executionMode() != SceneExecutionMode::Runtime || !target.objects().empty()
+        || std::any_of(
+            target.components().begin(), target.components().end(), [&](const auto& item) {
+                return item.get() != &target.transform();
+            })) {
+        diagnostic = "ARP-SCENE-RUNTIME-ROOT-NOT-EMPTY";
+        return false;
+    }
+    try {
+        const auto root = Y::parseSingleDocument(yaml_);
+        const auto name = Y::text(root, "name");
+        Scene::RestorationTransaction transaction(target);
+        if (!populate(target, target.rootId(), resources, factory, diagnostic))
+            return false;
+        target.setName(name);
+        transaction.commit();
+        return true;
+    } catch (...) {
+        diagnostic = "ARP-SCENE-RUNTIME-ROOT-RESTORE";
+        return false;
     }
 }
 

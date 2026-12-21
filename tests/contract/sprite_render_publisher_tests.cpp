@@ -112,8 +112,24 @@ int main(int argc, char**)
             assert(packet.batches[i].atlas == expected.batches[i].atlas);
         originalId = proxies.proxies[1].properties.id;
         runtime.acknowledgeLifecycleEvents(runtime.lifecycleEvents().size());
+        // A different atlas in the second batch must reject the entire
+        // transaction, including any new identity from the first batch.
+        items[1].sorting.objectId = 300;
+        assert(plan.build(source, items));
+        bool rejected = false;
+        try {
+            publisher.publishState(plan, {&textures[1], 1}, 2, .1);
+        } catch (const core::DiagnosticError& error) {
+            rejected = std::string_view(error.what()) == "ARP-2D-PRESENTATION-TEXTURE-VERSION";
+        }
+        assert(rejected && world.update(0) == renderer::RenderWorldUpdateStatus::NoNewState);
+        assert(world.committed().tick == 1 && runtime.renderScene().find(originalId));
+        assert(runtime.lifecycleEvents().empty());
+        items[1].sorting.objectId = 200;
         const auto warmed = core::defaultCpuAllocator().stats().allocationCount;
         for (std::uint64_t tick = 2; tick <= 61; ++tick) {
+            // Draw order can change without changing the retained identities.
+            items[1].sorting.layer = tick % 2 ? -1 : 1;
             assert(plan.build(source, items));
             assert(
                 publisher.publishState(plan, {textures.data(), textures.size()}, tick, tick * .05));
@@ -121,6 +137,9 @@ int main(int argc, char**)
             assert(runtime.renderScene().buildDrawPacket(view, proxies)
                 == renderer::RenderSceneStatus::Success);
             assert(!packets.buildDrawPacket(proxies, packet));
+            assert(runtime.lifecycleEvents().empty() && runtime.renderScene().find(originalId));
+            assert(packet.batches.size() == 2
+                && packet.batches[0].atlas == expected.batches[tick % 2 ? 0 : 1].atlas);
         }
         assert(core::defaultCpuAllocator().stats().allocationCount == warmed);
 
@@ -196,6 +215,15 @@ int main(int argc, char**)
     other.join();
     assert(wrongThread && std::string_view(wrongThread) == "ARP-2D-PACKET-WRONG-THREAD");
     assert(packet.instances.size() == 1);
+    assert(!packets.buildDrawPacket(proxies, packet));
+    assert(packet.instances.size() == 2 && packet.batches.size() == 1
+        && packet.batches.front().count == 2);
+    const auto atlas = packet.batches.front().atlas;
+    std::get<renderer::SpriteProxy>(proxies.proxies.back().payload).texture.id.version = 0;
+    const auto* stale = packets.buildDrawPacket(proxies, packet);
+    assert(stale && std::string_view(stale) == "ARP-2D-PROXY-ATLAS");
+    assert(packet.instances.size() == 2 && packet.batches.size() == 1
+        && packet.batches.front().atlas == atlas && packet.batches.front().count == 2);
     if (argc > 1) {
         auto device = rhi::createNullDevice();
         assert(device && test::NullHiddenFrameFixture::run(*device).success);

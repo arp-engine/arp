@@ -18,13 +18,14 @@ struct ContentBindings final {
 
     struct Sound {
         const char* path;
+        const char* cookedPath;
         const char* id;
     };
 
     static constexpr std::array<Sound, 4> sounds{
-        {{"hit.wav", "20000000-0000-4000-8000-000000004000"},
-            {"upgrade.wav", "20000000-0000-4000-8000-000000004001"},
-            {"menu.wav", "20000000-0000-4000-8000-000000004002"},
-            {"music.wav", "20000000-0000-4000-8000-000000004003"}}};
+        {{"hit.wav", "hit.arpaudio", "20000000-0000-4000-8000-000000004000"},
+            {"upgrade.wav", "upgrade.arpaudio", "20000000-0000-4000-8000-000000004001"},
+            {"menu.wav", "menu.arpaudio", "20000000-0000-4000-8000-000000004002"},
+            {"music.wav", "music.arpaudio", "20000000-0000-4000-8000-000000004003"}}};
 };
 } // namespace arp::survivors

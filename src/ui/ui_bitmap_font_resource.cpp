@@ -8,6 +8,24 @@
 #include <algorithm>
 
 namespace arp::ui {
+bool UiBitmapFontResource::appendSpriteGlyph(std::uint32_t codepoint,
+    const resource::ResourceHandle<scene2d::SpriteResource>& sprite,
+    scene2d::SpriteFontResourceDesc& target) const
+{
+    const auto* metric = glyph(codepoint);
+    if (!metric || !sprite.ready() || !atlas_.ready())
+        return false;
+    const auto* slice = sprite.get()->slice();
+    if (!slice || slice != atlas_.get()->slice(metric->sliceName)
+        || slice->pixelsPerUnit != sizePx_)
+        return false;
+    const auto units = slice->pixelsPerUnit;
+    const core::Vec2 pivot{(metric->bearingX + slice->width * slice->pivot.x) / units,
+        -(metric->bearingY + slice->height * (1.f - slice->pivot.y)) / units};
+    target.glyphs.push_back({codepoint, sprite.id(), metric->advanceX / units, pivot});
+    return true;
+}
+
 UiBitmapFontResource::UiBitmapFontResource(core::pmr::String id,
     core::pmr::String path,
     core::pmr::String atlasId,

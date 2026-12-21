@@ -2,16 +2,20 @@
 
 #include "core/diagnostics/log.h"
 #include "core/memory/cpu_allocator.h"
+#include "core/memory/scoped_cpu_charge.h"
 #include "reflection/reflection.h"
 #include "script/interpreter/vm_profiling.h"
 #include "script/ir/typed_ir.h"
 #include "script/runtime/semantic_runtime.h"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cassert>
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <memory_resource>
 #include <new>
 #include <optional>
 #include <string_view>
@@ -525,17 +529,17 @@ bool appendValidatedArgument(const Value& argument,
     std::size_t index,
     VmError& err)
 {
-    const auto result =
-        ScriptSemanticRuntime::normalizeArgument(argument, expected, nullable, className);
-    if (result.ok()) {
-        normalized.push_back(result.value);
+    normalized.push_back(argument);
+    auto error = ScriptSemanticRuntime::normalizeArgumentInPlace(
+        normalized.back(), expected, nullable, className);
+    if (!error)
         return true;
-    }
-    err.code = result.diagnostic.code;
+    normalized.pop_back();
+    err.code = error->code;
     err.message = "argument ";
     err.message += std::to_string(index + 1u);
     err.message += " ";
-    err.message += result.diagnostic.message;
+    err.message += error->message;
     return false;
 }
 
@@ -553,6 +557,7 @@ bool normalizePublicArguments(const Function& function,
         return true; // Hand-authored bytecode without a parameter contract.
 
     normalized.reserve(args.size());
+    const core::pmr::String emptyClassName{&core::defaultCpuMemoryResource()};
     for (int i = 0; i < fixedParams; ++i) {
         if (!appendValidatedArgument(args[static_cast<std::size_t>(i)],
                 function.paramTypes[static_cast<std::size_t>(i)],
@@ -560,7 +565,7 @@ bool normalizePublicArguments(const Function& function,
                     && function.nullableParams[static_cast<std::size_t>(i)] != 0,
                 i < static_cast<int>(function.paramClassNames.size())
                     ? function.paramClassNames[static_cast<std::size_t>(i)]
-                    : core::pmr::String{},
+                    : emptyClassName,
                 normalized,
                 static_cast<std::size_t>(i),
                 err)) {
@@ -595,6 +600,8 @@ struct FrameResult {
 // in the executing frame so the call can return the buffer on scope exit.
 class HostCallArguments final {
 public:
+    static constexpr std::size_t maxCachedArity = 16;
+
     HostCallArguments(core::pmr::Vector<Value>& scratch,
         std::pmr::memory_resource* resource,
         std::size_t arity,
@@ -620,16 +627,68 @@ public:
     core::pmr::Vector<Value>& values() noexcept { return values_; }
 
 private:
-    static constexpr std::size_t maxCachedArity = 16;
     core::pmr::Vector<Value>* scratch_;
     core::pmr::Vector<Value> values_;
 };
+
+// A nonescaping payload can skip physical boxing, but the control block
+// and heap payload must still be admitted in the original order.
+template <class T>
+void chargeTemporaryBox(
+    core::CpuMemoryQuotaLease& charge, core::SharedPtr<core::CpuMemoryQuota> quota)
+{
+    using Carrier = arp::reflection::detail::ObjectRef<arp::reflection::variant>;
+    static_assert(!arp::reflection::isStackAllocV<T>);
+    if (quota
+        && (!charge.acquire(std::move(quota), Carrier::controlBytes())
+            || !charge.resize(Carrier::controlBytes() + sizeof(T))))
+        throw std::bad_alloc();
+}
 
 inline double bitsToDouble(std::int64_t bits)
 {
     double d;
     std::memcpy(&d, &bits, sizeof(d));
     return d;
+}
+
+// The nonescaping getter/setter argument still contributes a whole scalar
+// control to the same execution quota, including its peak and rejection point.
+void chargeFloatCarrier(core::ScopedCpuCharge& charge)
+{
+    using Carrier = arp::reflection::detail::ObjectRef<arp::reflection::variant>;
+    if (!charge.add(Carrier::controlBytes()))
+        throw std::bad_alloc();
+}
+
+// Only an unaliased, same-type carrier can stand in for a newly boxed value.
+// Reserve the overlap with the old carrier at its original allocation owner.
+template <class T> bool replaceFloatCarrier(Value* field, T value)
+{
+    // A heap-backed scalar (notably double on wasm32) needs the normal
+    // allocation path so that both its payload and its control are charged.
+    if constexpr (!arp::reflection::isStackAllocV<T>)
+        return false;
+    const auto* number =
+        field && field->hasUniqueStorage() ? exactValuePayload<T>(*field) : nullptr;
+    if (!number)
+        return false;
+    using Carrier = arp::reflection::detail::ObjectRef<arp::reflection::variant>;
+    core::CpuMemoryQuotaLease overlap;
+    if (!overlap.acquireReplacement(field->storageIdentity(), Carrier::controlBytes()))
+        return false;
+    // The reflected selector retains cv, while variant_policy_default owns
+    // the unqualified inline payload. Never change the selector on reuse.
+    *const_cast<std::remove_cv_t<T>*>(number) = value;
+    return true;
+}
+
+template <class T> bool replaceFloatField(const Value* base, const core::pmr::String& name, T value)
+{
+    const auto* receiver = base ? exactValuePayload<arp::reflection::instance>(*base) : nullptr;
+    return receiver && receiver->alive()
+        && replaceFloatCarrier<T>(
+            const_cast<arp::reflection::instance*>(receiver)->findSlot(name), value);
 }
 
 inline std::int64_t doubleToBits(double d)
@@ -755,6 +814,86 @@ Value Vm::invokeCurrentValue(
     auto value = vm.runFunctionInternal(program, index, arguments, *captures, &err, &produced);
     return err.code == ScriptDiagnosticCode::None && produced ? value : makeNil();
 }
+
+namespace {
+// On MinGW even a thread_local read can lock. Don't touch TLS or a clock
+// on the ordinary path when no thread has opted into timing.
+std::atomic<unsigned> timingScopes{0};
+thread_local VmTimingScope* activeTiming = nullptr;
+} // namespace
+
+VmTimingScope::VmTimingScope(Totals& totals, Entries* entries) noexcept
+    : totals_(totals), entries_(entries), previous_(std::exchange(activeTiming, this)),
+      start_(Clock::now())
+{
+    timingScopes.fetch_add(1, std::memory_order_relaxed);
+    if (previous_)
+        previous_->record(start_);
+    ++totals_.outside.visits;
+}
+
+VmTimingScope::~VmTimingScope()
+{
+    assert(activeTiming == this && current_ == &Totals::outside && !activeEntry_);
+    record(Clock::now());
+    if (previous_)
+        previous_->start_ = start_;
+    activeTiming = previous_;
+    timingScopes.fetch_sub(1, std::memory_order_relaxed);
+}
+
+void VmTimingScope::record(Clock::time_point now) noexcept
+{
+    const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now - start_).count();
+    (totals_.*current_).nanoseconds += ns;
+    if (activeEntry_)
+        (activeEntry_->*current_).nanoseconds += ns;
+    start_ = now;
+}
+
+// Restore the interrupted phase even if a host throws or reenters the VM.
+class VmTimingScope::Zone final {
+public:
+    explicit Zone(Phase Totals::* phase, const Program* program = nullptr, int index = -1) noexcept
+        : scope_(timingScopes.load(std::memory_order_relaxed) ? activeTiming : nullptr)
+    {
+        if (scope_) {
+            scope_->record(Clock::now());
+            previous_ = std::exchange(scope_->current_, phase);
+            previousEntry_ = scope_->activeEntry_;
+            if (program) {
+                scope_->activeEntry_ = nullptr;
+                const auto slot = static_cast<std::size_t>(index);
+                if (scope_->entries_ && slot < scope_->entries_->size()
+                    && slot < program->functions.size()) {
+                    auto& row = (*scope_->entries_)[slot];
+                    if (!row.id.empty() && row.id == program->functions[slot].id)
+                        scope_->activeEntry_ = &row.totals;
+                }
+            }
+            ++(scope_->totals_.*phase).visits;
+            if (scope_->activeEntry_)
+                ++(scope_->activeEntry_->*phase).visits;
+        }
+    }
+
+    ~Zone()
+    {
+        if (scope_) {
+            scope_->record(Clock::now());
+            scope_->current_ = previous_;
+            scope_->activeEntry_ = previousEntry_;
+        }
+    }
+
+    Zone(const Zone&) = delete;
+    Zone& operator=(const Zone&) = delete;
+
+private:
+    VmTimingScope* scope_;
+    Phase Totals::* previous_ = nullptr;
+    Totals* previousEntry_ = nullptr;
+};
 
 VmProfilingScope::VmProfilingScope(bool enabled, std::string_view rootFilter) noexcept
 {
@@ -906,9 +1045,12 @@ void Vm::setProgramGlobalStorage(std::shared_ptr<const Program> program,
 arp::core::pmr::Vector<Value>& Vm::globalStorage(const Program& program)
 {
     for (const auto& binding : programGlobalBindings_) {
-        if (binding.program.get() == &program)
-            if (auto storage = binding.lock())
-                return storage->values;
+        if (binding.program.get() != &program)
+            continue;
+        if (binding.storage)
+            return binding.storage->values;
+        if (auto storage = binding.borrowed.lock())
+            return storage->values;
     }
     return sharedGlobals_ != nullptr ? *sharedGlobals_ : globals_;
 }
@@ -1284,6 +1426,9 @@ Vm::InternalReturn<SlotReturn> Vm::runFunctionInternalImpl(const Program& progra
         if constexpr (ProvenStaticCall) {
             assert(validatedProgram_.owner().get() == &program
                 && validatedProgram_.hasVerifiedStackBoundOwned(&fn));
+            // Direct bytecode calls bypass executeFrameRef. Each path binds
+            // the program once, including scalar dispatch and its slow exit.
+            ActiveProgramScope runtimeScope(*this, program);
             if (invocationAudit_ == nullptr && validatedProgram_.hasScalarDispatchOwned(&fn)) {
                 // The private call publishes only to the real ExecutionSlot.
                 // Do not acquire a second undefined Value carrier per call.
@@ -1728,7 +1873,7 @@ Value Vm::resumeGenerator(ScriptGenerator& generator, VmError& err, bool injectE
     }
 
     bool produced = false;
-    Value result;
+    Value result = Value::undefined();
     {
 #if defined(ARP_SCRIPT_TRACY)
         const VmProfileZone profile(*frame->function);
@@ -2719,6 +2864,7 @@ Value Vm::executeFrameImpl(const Program& program,
     bool injectError,
     ExecutionSlot* slotResult)
 {
+    const VmTimingScope::Zone frameTime(&VmTimingScope::Totals::bytecode);
     const auto* handlerFilters =
         StaticValidated ? validatedProgram_.handlerFiltersOwned(frame.function) : nullptr;
     const auto handlerFilter = [&](int handlerPc, bool& valid, int* unobservedLocal = nullptr) {
@@ -2813,6 +2959,35 @@ Value Vm::executeFrameImpl(const Program& program,
         frame.push(semantic.value);
         return true;
     };
+    // A field consumed by the very next arithmetic instruction cannot
+    // escape as a mutable carrier. Reflected getters still owe their charge;
+    // an existing script slot would have been copied by reference.
+    const auto floatOperation = [](Opcode op) {
+        return op == Opcode::Add || op == Opcode::Sub || op == Opcode::Mul;
+    };
+    const auto* executionScope = quotaBinding_ ? &quotaBinding_->scope() : nullptr;
+    const auto consumeFloat = [&frame, executionScope, this](
+                                  Opcode next, double rhs, bool reflected) {
+        const auto& left = frame.stack.back();
+        const auto* inlineLeft = left.inlineScalar();
+        const auto* boxedLeft = left.boxedCarrier();
+        const auto* number = boxedLeft ? exactValuePayload<double>(*boxedLeft) : nullptr;
+        if (!number && (!inlineLeft || !inlineLeft->numeric()))
+            return false;
+        const auto lhs = number ? ScriptScalar(*number) : *inlineLeft;
+        const auto op = next == Opcode::Add ? SemanticBinaryOperation::Add
+            : next == Opcode::Sub           ? SemanticBinaryOperation::Sub
+                                            : SemanticBinaryOperation::Mul;
+        std::optional<core::ScopedCpuCharge> charge;
+        if (reflected)
+            chargeFloatCarrier(charge.emplace(executionScope, memoryQuota_));
+        ScalarOperationResult computed;
+        if (!ScriptSemanticRuntime::scalarBinary(op, lhs, ScriptScalar(rhs), computed)
+            || !computed.ok())
+            return false;
+        frame.stack.back() = computed.value;
+        return true;
+    };
     const auto arithmetic = [&frame, &err](auto operation) {
         constexpr auto op = decltype(operation)::value;
         ScriptScalar left, right;
@@ -2871,6 +3046,7 @@ Value Vm::executeFrameImpl(const Program& program,
         try {
             if (method.is_static() && method.parameter_count() == args.size() + 1u)
                 args.insert(args.begin(), receiver);
+            const VmTimingScope::Zone callTime(&VmTimingScope::Totals::reflection);
             frame.push(method.call_v(receiver, args));
             return true;
         } catch (const std::bad_alloc&) {
@@ -2881,6 +3057,47 @@ Value Vm::executeFrameImpl(const Program& program,
             return false;
         }
     };
+    // Exact reflected calls never append defaults or insert a receiver.
+    // Keep the array private to this invocation through synchronous reentry.
+    const auto invokeExact = [&](const arp::reflection::function& target,
+                                 const Value& receiver,
+                                 int count,
+                                 core::ScopedCpuCharge& charge) {
+        // Only an exact by-value parameter cannot retain the temporary
+        // argument. Admit both original allocations before entering the host.
+        if constexpr (arp::reflection::isStackAllocV<double>) {
+            const auto* scalar = count == 1 ? frame.stack.back().inlineScalar() : nullptr;
+            if (scalar && scalar->kind() == ScriptScalar::Kind::Float) {
+                if (const auto call = target.staticTarget<double (*)(double)>()) {
+                    if (!charge.add(sizeof(Value)))
+                        throw std::bad_alloc();
+                    const double argument = scalar->floating();
+                    frame.stack.pop_back();
+                    chargeFloatCarrier(charge);
+                    try {
+                        const VmTimingScope::Zone callTime(&VmTimingScope::Totals::reflection);
+                        frame.push(Value{call(argument)});
+                        return true;
+                    } catch (const std::bad_alloc&) {
+                        throw;
+                    } catch (...) {
+                        err.code = ScriptDiagnosticCode::HostError;
+                        err.message = "host callable threw";
+                        return false;
+                    }
+                }
+            }
+        }
+        alignas(Value) std::array<std::byte, HostCallArguments::maxCachedArity * sizeof(Value)>
+            buffer;
+        std::pmr::monotonic_buffer_resource local(
+            buffer.data(), buffer.size(), std::pmr::null_memory_resource());
+        core::pmr::Vector<Value> args(&local);
+        args.reserve(count);
+        if (!charge.add(args.capacity() * sizeof(Value)))
+            throw std::bad_alloc();
+        return collectHostArguments(args, count) && invokeReflectedMethod(target, receiver, args);
+    };
     const auto* constructionPlan =
         StaticValidated ? validatedProgram_.constructionPlanOwned(frame.function) : nullptr;
     const auto* fieldSpans =
@@ -2890,9 +3107,112 @@ Value Vm::executeFrameImpl(const Program& program,
     if (frames_.empty() && executionSession_ == nullptr)
         remainingInstructions_ = instructionBudget_ >= 0 ? instructionBudget_ : -1;
 
-    ActiveProgramScope activeProgramScope(*this, program);
+    assert(activeProgram_ == &program);
     const auto& code = frame.function->code;
     const int codeSize = static_cast<int>(code.size());
+    const auto projectedArithmetic = [](Opcode op, double a, double b) {
+        using Runtime = ScriptSemanticRuntime;
+        return op == Opcode::Sub ? Runtime::floatBinary<SemanticBinaryOperation::Sub>(a, b)
+            : op == Opcode::Add  ? Runtime::floatBinary<SemanticBinaryOperation::Add>(a, b)
+                                 : Runtime::floatBinary<SemanticBinaryOperation::Mul>(a, b);
+    };
+    using FieldKind = InterpreterFieldSpanPlan::Kind;
+    const auto updateProjectedField = [&](FieldKind kind,
+                                          Value* field,
+                                          std::size_t limit,
+                                          std::int64_t& budget) {
+        const int pc = frame.ip;
+        const bool member = kind == FieldKind::UpdateMember;
+        const int cost = member ? 7 : 6;
+        const int slot = code[pc + 3].a;
+        // The original stack must accommodate receiver, old value and operand.
+        if ((budget >= 0 && budget < cost) || static_cast<std::size_t>(slot) >= frame.locals.size()
+            || frame.stack.size() + 3 > std::min(limit, frame.stack.capacity()) || !field
+            || !field->hasUniqueStorage())
+            return false;
+        const auto* left = exactValuePayload<double>(*field);
+        if (!left)
+            return false;
+        const auto& operand = frame.locals[slot];
+        const auto* source = operand.boxedCarrier();
+        double right;
+        if (member) {
+            const auto* type =
+                source && arp::reflection::isStackAllocV<float> ? source->class_() : nullptr;
+            const auto* address = type ? type->directFloatMember(*source, code[pc + 4].s) : nullptr;
+            if (!address)
+                return false;
+            // The getter's temporary expires before the result replaces the
+            // old field. Replay on refusal so the original PC reports it.
+            using Carrier = arp::reflection::detail::ObjectRef<arp::reflection::variant>;
+            core::ScopedCpuCharge charge(executionScope, memoryQuota_);
+            if (!charge.add(Carrier::controlBytes()))
+                return false;
+            right = *address;
+        } else {
+            const auto* scalar = operand.inlineScalar();
+            const auto* value = scalar ? scalar->ptr<double>()
+                : source               ? exactValuePayload<double>(*source)
+                                       : nullptr;
+            if (!value)
+                return false;
+            right = *value;
+        }
+        const auto computed = projectedArithmetic(code[pc + cost - 2].op, *left, right);
+        if (!replaceFloatCarrier(field, computed.value.floating()))
+            return false;
+        frame.ip += cost;
+        frame.lastIp = frame.ip - 1;
+        if (budget > 0)
+            budget -= cost;
+        return true;
+    };
+    // Both operands belong to the same live script receiver. No getter,
+    // materialization or user code may intervene before the local store.
+    const auto storeProjectedPair = [&](int local,
+                                        arp::reflection::instance& receiver,
+                                        const Value& left,
+                                        std::size_t limit,
+                                        std::int64_t& budget) {
+        const int pc = frame.ip;
+        if (codeSize - pc < 4 || code[pc].op != Opcode::LoadLocal || code[pc].a != local
+            || code[pc + 1].op != Opcode::LoadField || limit - frame.stack.size() < 2
+            || frame.stack.capacity() - frame.stack.size() < 2)
+            return false;
+        const bool nested = code[pc + 2].op == Opcode::LoadField;
+        const int opPc = pc + (nested ? 3 : 2);
+        const int cost = opPc - pc + 2;
+        if (opPc + 1 >= codeSize || code[opPc + 1].op != Opcode::StoreLocal
+            || !floatOperation(code[opPc].op) || (budget >= 0 && budget < cost))
+            return false;
+        const auto* right = receiver.findSlot(code[pc + 1].s);
+        if (nested && right) {
+            auto* instance = const_cast<arp::reflection::instance*>(
+                exactValuePayload<arp::reflection::instance>(*right));
+            right = instance && instance->alive() ? instance->findSlot(code[pc + 2].s) : nullptr;
+        }
+        const auto number = [](const Value& input, double& value) {
+            if (const auto* x = exactValuePayload<double>(input))
+                value = *x;
+            else if (const auto* x = exactValuePayload<float>(input))
+                value = *x;
+            else if (const auto* x = exactValuePayload<const float>(input))
+                value = *x;
+            else
+                return false;
+            return true;
+        };
+        double a, b;
+        if (!right || !number(left, a) || !number(*right, b))
+            return false;
+        const auto result = projectedArithmetic(code[opPc].op, a, b);
+        frame.lastIp = opPc + 1;
+        frame.ip = opPc + 2;
+        if (budget > 0)
+            budget -= cost;
+        frame.assignLocalForVm(code[frame.lastIp].a, ExecutionSlot(result.value));
+        return true;
+    };
     const ScalarExpressionPlan* integerPlan = nullptr;
     if constexpr (StaticValidated && StackProven)
         integerPlan = validatedProgram_.scalarExpressionsOwned(frame.function);
@@ -2944,8 +3264,7 @@ dispatch:
             // stack. A nil destination cannot release a user-owned destructor.
             const int pc = frame.ip;
             const auto* site = fieldSpans ? fieldSpans->lookup(pc) : nullptr;
-            if (site && memoryQuota_ == nullptr
-                && static_cast<std::size_t>(site->receiver) < frame.locals.size()) {
+            if (site && static_cast<std::size_t>(site->receiver) < frame.locals.size()) {
                 const auto* carrier = frame.locals[site->receiver].boxedCarrier();
                 auto* receiver = carrier
                     ? const_cast<arp::reflection::instance*>(
@@ -2959,22 +3278,87 @@ dispatch:
                         : nullptr;
                     return field ? field : receiver->findSlot(name);
                 };
+                if constexpr (arp::reflection::isStackAllocV<double>) {
+                    if ((site->kind == FieldKind::UpdateLocal
+                            || site->kind == FieldKind::UpdateMember)
+                        && receiver && receiver->alive()
+                        && updateProjectedField(
+                            site->kind, findField(code[pc + 2].s), limit, remainingInstructions))
+                        continue;
+                }
                 if (receiver && receiver->alive() && frame.stack.size() < limit
                     && site->kind == InterpreterFieldSpanPlan::Kind::Load
                     && (remainingInstructions < 0 || remainingInstructions >= 2)
-                    && core::currentCpuMemoryQuota() == nullptr) {
+                    && frame.stack.size() < frame.stack.capacity()) {
                     const auto* field = findField(code[pc + 1].s);
                     if (field && !field->is_undefined()) {
-                        frame.lastIp = pc + 1;
-                        frame.ip = pc + 2;
+                        int consumed = 2;
+                        // A second exact field read cannot call user code. Keep
+                        // the intermediate object owned by its enclosing slot.
+                        if (pc + 2 < codeSize && code[pc + 2].op == Opcode::LoadField
+                            && (remainingInstructions < 0 || remainingInstructions >= 3)) {
+                            auto* nested = const_cast<arp::reflection::instance*>(
+                                exactValuePayload<arp::reflection::instance>(*field));
+                            const auto* member = nested && nested->alive()
+                                ? nested->findSlot(code[pc + 2].s)
+                                : nullptr;
+                            if (member && !member->is_undefined()) {
+                                field = member;
+                                consumed = 3;
+                            }
+                        }
+                        frame.ip = pc + consumed;
+                        frame.lastIp = frame.ip - 1;
                         if (remainingInstructions > 0)
-                            remainingInstructions -= 2;
+                            remainingInstructions -= consumed;
+                        if (storeProjectedPair(
+                                site->receiver, *receiver, *field, limit, remainingInstructions))
+                            continue;
+                        if (frame.ip < codeSize && remainingInstructions != 0
+                            && code[frame.ip].op == Opcode::StoreLocal) {
+                            const auto local = code[frame.ip].a;
+                            // Pin first: the assigned local may own the receiver.
+                            ExecutionSlot value(*field);
+                            frame.lastIp = frame.ip++;
+                            if (remainingInstructions > 0)
+                                --remainingInstructions;
+                            frame.assignLocalForVm(local, std::move(value));
+                            continue;
+                        }
+                        if (frame.ip < codeSize && remainingInstructions != 0
+                            && !frame.stack.empty()) {
+                            const auto& next = code[frame.ip];
+                            const bool store = next.op == Opcode::StoreField;
+                            const auto* number = store || floatOperation(next.op)
+                                ? exactValuePayload<double>(*field)
+                                : nullptr;
+                            // A script slot already owns its carrier. A direct
+                            // member copies the narrowed value, never its alias.
+                            float* member = nullptr;
+                            if (number && store) {
+                                const auto* target = frame.stack.back().boxedCarrier();
+                                const auto* type = target ? target->class_() : nullptr;
+                                if (type)
+                                    member = type->directFloatMember(*target, next.s);
+                            }
+                            if (member
+                                || (number && !store && consumeFloat(next.op, *number, false))) {
+                                if (member) {
+                                    *member = static_cast<float>(*number);
+                                    frame.stack.pop_back();
+                                }
+                                frame.lastIp = frame.ip++;
+                                if (remainingInstructions > 0)
+                                    --remainingInstructions;
+                                continue;
+                            }
+                        }
                         frame.push(*field);
                         continue;
                     }
                 }
                 if (receiver && receiver->alive()
-                    && site->kind == InterpreterFieldSpanPlan::Kind::Store
+                    && site->kind == InterpreterFieldSpanPlan::Kind::Store && !memoryQuota_
                     && frame.stack.size() <= limit && limit - frame.stack.size() >= 2u
                     && (remainingInstructions < 0 || remainingInstructions >= 3)
                     && core::currentCpuMemoryQuota() == nullptr) {
@@ -3433,6 +3817,16 @@ dispatch:
                     *produced = true;
                 goto normal_exit;
             }
+            if (n == 0 && !frame.replaceReturnValue && !invocationAudit_ && quotaBinding_
+                && (!slotResult || remainingInstructions != 0)) {
+                if (auto* charge = quotaBinding_->discardedResult(frame)) {
+                    chargeTemporaryBox<arp::reflection::hlist>(
+                        *charge, core::currentCpuMemoryQuota());
+                    if (produced)
+                        *produced = true;
+                    goto normal_exit;
+                }
+            }
             // MakeInstance always publishes its receiver and discards the
             // constructor's normal return. With no active allocation quota,
             // an empty return list need not cross that unobservable edge.
@@ -3724,28 +4118,46 @@ dispatch:
                 ExecutionSlot returnedSlot;
                 bool resultProduced = false;
                 Value callResult = Value::undefined();
+                // A direct call followed by Pop cannot expose its empty list.
+                // Hold the two logical reservations through callee cleanup.
+                // Non-empty returns still take the ordinary slot path.
+                std::optional<core::CpuMemoryQuotaLease> discarded;
+                if constexpr (StaticValidated) {
+                    if (memoryQuota_ && !invocationAudit_ && frame.ip < codeSize
+                        && code[frame.ip].op == Opcode::Pop
+                        && static_cast<std::size_t>(argC) <= frame.stack.size()) {
+                        const auto depth = frame.stack.size() - static_cast<std::size_t>(argC);
+                        if (depth < frame.stack.capacity() && depth < maxFrameValues_
+                            && depth < static_cast<std::size_t>(frame.function->maxStack)
+                            && frame.handlers.size() <= maxFrameValues_)
+                            discarded.emplace();
+                    }
+                }
                 if constexpr (StackProven) {
                     assert(static_cast<std::size_t>(argC) <= frame.stack.size());
                     const ExecutionArgumentsView arguments(
                         frame.stack, static_cast<std::size_t>(argC));
-                    callResult = runFunctionInternal(program,
+                    callResult = runFunctionInternalBoundary<false>(program,
                         inst.a,
                         arguments,
                         emptyCaptures(),
                         &err,
                         &resultProduced,
                         &returnedSlot,
-                        true);
+                        true,
+                        discarded ? &*discarded : nullptr);
                 } else {
                     if (!collectSlotArguments(frame, argC, err, "stack underflow on call args"))
                         goto error_exit;
-                    callResult = runFunctionInternal(program,
+                    callResult = runFunctionInternalBoundary<false>(program,
                         inst.a,
                         ExecutionArgumentsView(callSlots_),
                         emptyCaptures(),
                         &err,
                         &resultProduced,
-                        &returnedSlot);
+                        &returnedSlot,
+                        false,
+                        discarded ? &*discarded : nullptr);
                 }
                 if (err.code == ScriptDiagnosticCode::Suspended) {
                     result = std::move(callResult);
@@ -3756,7 +4168,12 @@ dispatch:
                 }
                 if (err.code != ScriptDiagnosticCode::None)
                     goto error_exit;
-                if (resultProduced)
+                if (discarded && discarded->charged()) {
+                    assert(resultProduced && remainingInstructions != 0);
+                    frame.lastIp = frame.ip++;
+                    if (remainingInstructions > 0)
+                        --remainingInstructions;
+                } else if (resultProduced)
                     frame.push(std::move(returnedSlot));
                 break;
             }
@@ -3991,6 +4408,27 @@ dispatch:
             }
             // Foreign closures, generators and host calls retain the Value ABI.
             Value callee = calleeSlot.takeValue();
+            if constexpr (StaticValidated) {
+                const auto arity = static_cast<std::size_t>(argC);
+                if (arity && arity <= HostCallArguments::maxCachedArity
+                    && arity <= frame.stack.size()
+                    && storage_.resource() == &core::defaultCpuMemoryResource()
+                    && invocationAudit_ == nullptr) {
+                    const auto* target = exactValuePayload<arp::reflection::function>(callee);
+                    // Module exports retain the const selector of their binding.
+                    // Invocation is read-only for either owned function payload.
+                    if (!target)
+                        target = exactValuePayload<const arp::reflection::function>(callee);
+                    if (target && target->is_static() && target->parameter_count() == arity) {
+                        core::ScopedCpuCharge charge(executionScope, memoryQuota_);
+                        if (charge.active()) {
+                            if (!invokeExact(*target, Value::undefined(), argC, charge))
+                                goto error_exit;
+                            break;
+                        }
+                    }
+                }
+            }
             HostCallArguments arguments(frame.hostArgumentScratch,
                 storage_.resource(),
                 static_cast<std::size_t>(argC),
@@ -4059,6 +4497,7 @@ dispatch:
                     const VmProfileZone profile(inst.pos,
                         profileName.empty() ? std::string_view{"ARP host callable"} : profileName);
 #endif
+                    const VmTimingScope::Zone callTime(&VmTimingScope::Totals::host);
                     frame.push(hc.fn(args));
                 } catch (const std::bad_alloc&) {
                     throw;
@@ -4091,6 +4530,7 @@ dispatch:
                 }
                 std::optional<Value> nativeInstance;
                 try {
+                    const VmTimingScope::Zone callTime(&VmTimingScope::Totals::reflection);
                     nativeInstance.emplace(newFunction.cast<arp::reflection::function&>().call_v(
                         Value::undefined(), args));
                 } catch (const std::bad_alloc&) {
@@ -4116,6 +4556,7 @@ dispatch:
                 Value reflected = Value::undefined();
                 try {
                     if (function.is_static()) {
+                        const VmTimingScope::Zone callTime(&VmTimingScope::Totals::reflection);
                         reflected = function.call_v(Value::undefined(), args);
                     } else {
                         if (args.empty()) {
@@ -4130,6 +4571,7 @@ dispatch:
                         for (std::size_t index = 1; index < args.size(); ++index) {
                             memberArgs.push_back(args[index]);
                         }
+                        const VmTimingScope::Zone callTime(&VmTimingScope::Totals::reflection);
                         reflected = function.call_v(receiver, memberArgs);
                     }
                 } catch (const std::bad_alloc&) {
@@ -4156,6 +4598,7 @@ dispatch:
                 }
                 auto& property = callee.cast<arp::reflection::property&>();
                 try {
+                    const VmTimingScope::Zone callTime(&VmTimingScope::Totals::reflection);
                     Value reflected = args.size() == 1u ? property.get_value(args.front())
                                                         : property.set_value(args.front(), args[1]);
                     frame.push(std::move(reflected));
@@ -4262,6 +4705,7 @@ dispatch:
                     inst.s.empty() ? std::string_view{"ARP registered host function"}
                                    : std::string_view{inst.s});
 #endif
+                const VmTimingScope::Zone callTime(&VmTimingScope::Totals::host);
                 frame.push((*fn)(hostArgs));
             } catch (const std::bad_alloc&) {
                 throw;
@@ -4471,6 +4915,7 @@ dispatch:
                 }
                 std::optional<Value> nativeInstance;
                 try {
+                    const VmTimingScope::Zone callTime(&VmTimingScope::Totals::reflection);
                     nativeInstance.emplace(newFunction.cast<arp::reflection::function&>().call_v(
                         Value::undefined(), initArgs));
                 } catch (const std::bad_alloc&) {
@@ -4650,28 +5095,52 @@ dispatch:
                 err.message += fname;
                 goto error_exit;
             }
-            auto semantic = ScriptSemanticRuntime::findField(base, fname);
-            Value result = Value::undefined();
-            if (semantic.ok() && !semantic.value.is_undefined()) {
-                result = std::move(semantic.value);
-            } else if (const auto* actual = checkedValuePayload<arp::reflection::instance>(base);
-                actual != nullptr && actual->class_() != nullptr) {
-                // Script methods are held in Program metadata rather than the
-                // reflection class. Keep this lookup in the Interpreter while
-                // field storage itself remains shared with AOT.
-                const auto methods = program.methodSets.find(actual->class_()->name());
-                if (methods != program.methodSets.end()) {
-                    const auto method = methods->second.find(fname);
-                    if (method != methods->second.end()) {
-                        Value callable{ScriptMethod{method->second, std::move(base)}};
-                        if (callableRetainer_)
-                            callableRetainer_(callableRetainerContext_, program, callable);
-                        frame.push(std::move(callable));
-                        break;
+            if constexpr (StaticValidated && arp::reflection::isStackAllocV<float>) {
+                // A getter may feed a closed arithmetic pair or an exact float
+                // field. A last-owned source could run cleanup before StoreField.
+                if (frame.ip < codeSize && remainingInstructions != 0 && !frame.stack.empty()) {
+                    const auto next = code[frame.ip].op;
+                    if (floatOperation(next)
+                        || (next == Opcode::StoreField && !base.hasUniqueStorage())) {
+                        const auto* type = base.class_();
+                        const auto* value = type ? type->directFloatMember(base, fname) : nullptr;
+                        const bool store = next == Opcode::StoreField;
+                        if (value
+                            && (store ? replaceFloatField<const float>(
+                                            frame.stack.back().boxedCarrier(),
+                                            code[frame.ip].s,
+                                            *value)
+                                      : consumeFloat(next, *value, true))) {
+                            frame.lastIp = frame.ip++;
+                            if (remainingInstructions > 0)
+                                --remainingInstructions;
+                            if (store)
+                                frame.stack.pop_back();
+                            break;
+                        }
                     }
                 }
             }
-            if (result.is_undefined()) {
+            auto semantic = ScriptSemanticRuntime::findField(base, fname);
+            auto& result = semantic.value;
+            if (!semantic.ok() || result.is_undefined()) {
+                if (const auto* actual = checkedValuePayload<arp::reflection::instance>(base);
+                    actual != nullptr && actual->class_() != nullptr) {
+                    // Script methods are held in Program metadata rather than the
+                    // reflection class. Keep this lookup in the Interpreter while
+                    // field storage itself remains shared with AOT.
+                    const auto methods = program.methodSets.find(actual->class_()->name());
+                    if (methods != program.methodSets.end()) {
+                        const auto method = methods->second.find(fname);
+                        if (method != methods->second.end()) {
+                            Value callable{ScriptMethod{method->second, std::move(base)}};
+                            if (callableRetainer_)
+                                callableRetainer_(callableRetainerContext_, program, callable);
+                            frame.push(std::move(callable));
+                            break;
+                        }
+                    }
+                }
                 err.code =
                     semantic.ok() ? ScriptDiagnosticCode::NoMember : semantic.diagnostic.code;
                 if (semantic.ok()) {
@@ -4681,20 +5150,28 @@ dispatch:
                     err.message = semantic.diagnostic.message;
                 goto error_exit;
             }
-            if (exactValuePayload<arp::reflection::instance>(base) != nullptr) {
+            // An exact native carrier cannot also be a module, enum or script
+            // instance. Keep dynamic lookup and lifetime checks in reflection.
+            const auto* function = exactValuePayload<arp::reflection::function>(result);
+            if (!function && !result.is<arp::reflection::function>()) {
                 frame.push(std::move(result));
                 break;
             }
-            if (result.is<arp::reflection::function>() && base.class_() != nullptr
-                && !base.is<arp::reflection::instance>() && !isReflectedTypeBinding(base)
-                && !base.is<arp::reflection::enumeration>() && !isModuleObject(base)) {
-                const auto& method = result.cast<const arp::reflection::function&>();
+            const auto* native =
+                exactValuePayload<arp::reflection::detail::NativeObjectReference>(base);
+            const bool bind = native ? native->control() && native->control()->dynamicClass()
+                                     : base.class_() != nullptr
+                    && !base.is<arp::reflection::instance>() && !isReflectedTypeBinding(base)
+                    && !base.is<arp::reflection::enumeration>() && !isModuleObject(base);
+            if (bind) {
+                const auto& method =
+                    function ? *function : result.cast<const arp::reflection::function&>();
                 if constexpr (StaticValidated) {
                     // The next opcode consumes this bound method immediately.
                     // Preserve the original dispatch when it could hit a limit.
                     if (frame.ip < codeSize && code[frame.ip].op == Opcode::CallValue
                         && remainingInstructions != 0 && invocationAudit_ == nullptr
-                        && !memoryQuota_ && !core::currentCpuMemoryQuota()
+                        && frame.stack.size() < frame.stack.capacity()
                         && frame.stack.size() < maxFrameValues_
                         && !stackInvalid(frame.handlers.size() > maxFrameValues_
                             || frame.stack.size() >= static_cast<std::size_t>(
@@ -4702,15 +5179,39 @@ dispatch:
                         const int count = code[frame.ip].b;
                         if (count >= 0 && static_cast<std::size_t>(count) <= maxCallArguments_
                             && static_cast<std::size_t>(count) <= frame.stack.size()) {
+                            // Keep the original binding's copy and two quota
+                            // reservations live through host re-entry, without
+                            // allocating a carrier that cannot escape this pair.
+                            std::optional<arp::reflection::function> bound;
+                            core::ScopedCpuCharge bindingCharge(executionScope, memoryQuota_);
+                            if (bindingCharge.active()) {
+                                bound.emplace(method);
+                                using Carrier =
+                                    arp::reflection::detail::ObjectRef<arp::reflection::variant>;
+                                static_assert(!arp::reflection::isStackAllocV<ReflectedMethod>);
+                                if (!bindingCharge.add(Carrier::controlBytes())
+                                    || !bindingCharge.add(sizeof(ReflectedMethod)))
+                                    throw std::bad_alloc();
+                            }
                             frame.lastIp = frame.ip++;
                             if (remainingInstructions > 0)
                                 --remainingInstructions;
+                            const auto arity = static_cast<std::size_t>(count);
+                            const auto& target = bound ? *bound : method;
+                            if (bindingCharge.active() && arity
+                                && arity <= HostCallArguments::maxCachedArity
+                                && storage_.resource() == &core::defaultCpuMemoryResource()
+                                && !target.is_static() && target.parameter_count() == arity) {
+                                if (!invokeExact(target, base, count, bindingCharge))
+                                    goto error_exit;
+                                break;
+                            }
                             HostCallArguments arguments(frame.hostArgumentScratch,
                                 storage_.resource(),
-                                static_cast<std::size_t>(count),
-                                true);
+                                arity,
+                                !memoryQuota_ && !bindingCharge.active());
                             if (!collectHostArguments(arguments.values(), count)
-                                || !invokeReflectedMethod(method, base, arguments.values()))
+                                || !invokeReflectedMethod(target, base, arguments.values()))
                                 goto error_exit;
                             break;
                         }
@@ -4723,6 +5224,35 @@ dispatch:
         }
         case Opcode::StoreField: {
             // A = field index (unused), S = field name.
+            if constexpr (StaticValidated && arp::reflection::isStackAllocV<double>) {
+                // An inline float has no incoming carrier to preserve. This
+                // closed write has no host edge or user destructor. Never
+                // overwrite a shared value, a native reference or a foreign charge.
+                const auto depth = frame.stack.size();
+                const auto* scalar = depth >= 2 ? frame.stack.back().inlineScalar() : nullptr;
+                if (scalar && scalar->kind() == ScriptScalar::Kind::Float) {
+                    const auto* base = frame.stack[depth - 2].boxedCarrier();
+                    const auto* receiver =
+                        base ? exactValuePayload<arp::reflection::instance>(*base) : nullptr;
+                    if (base && !receiver) {
+                        const auto* type = base->class_();
+                        if (auto* member =
+                                type ? type->directFloatMember(*base, inst.s) : nullptr) {
+                            core::ScopedCpuCharge charge(executionScope, memoryQuota_);
+                            chargeFloatCarrier(charge);
+                            *member = static_cast<float>(scalar->floating());
+                            frame.stack.pop_back();
+                            frame.stack.pop_back();
+                            break;
+                        }
+                    }
+                    if (receiver && replaceFloatField(base, inst.s, scalar->floating())) {
+                        frame.stack.pop_back();
+                        frame.stack.pop_back();
+                        break;
+                    }
+                }
+            }
             Value val = frame.pop<StackProven>(&integerValues);
             Value base = frame.pop<StackProven>(&integerValues);
             const auto& fname = inst.s;
@@ -5610,7 +6140,8 @@ Vm::InternalReturn<SlotReturn> Vm::runFunctionInternalBoundary(const Program& pr
     VmError* err,
     bool* produced,
     ExecutionSlot* slotResult,
-    bool provenStaticCall)
+    bool provenStaticCall,
+    core::CpuMemoryQuotaLease* discardedResult)
 {
     const auto execute = [&]() -> InternalReturn<SlotReturn> {
         if constexpr (SlotReturn) {
@@ -5626,7 +6157,8 @@ Vm::InternalReturn<SlotReturn> Vm::runFunctionInternalBoundary(const Program& pr
         }
     };
     try {
-        if (provenStaticCall && quotaBinding_ && quotaBinding_->matches(memoryQuota_)) {
+        if (provenStaticCall && !discardedResult && quotaBinding_
+            && quotaBinding_->matches(memoryQuota_)) {
             // This call is a synchronous private bytecode edge, after the
             // parent's public/bridge boundary established the same binding.
             // It cannot observe another scope object: only its quota identity
@@ -5635,7 +6167,7 @@ Vm::InternalReturn<SlotReturn> Vm::runFunctionInternalBoundary(const Program& pr
             assert(quotaBinding_->matches(core::currentCpuMemoryQuota()));
             return execute();
         }
-        ExecutionQuotaBinding quotaScope(*this);
+        ExecutionQuotaBinding quotaScope(*this, discardedResult);
         return execute();
     } catch (const std::bad_alloc&) {
         core::CpuMemoryQuotaScope diagnosticsScope(nullptr);
@@ -5679,10 +6211,18 @@ void Vm::runStaticFunctionSlots(const Program& program,
 
 bool Vm::ensureProgramInitialized(const Program& program, VmError& error)
 {
-    for (const auto& binding : programGlobalBindings_)
-        if (binding.program.get() == &program)
-            if (auto storage = binding.lock(); storage && storage->initialized)
+    for (const auto& binding : programGlobalBindings_) {
+        if (binding.program.get() != &program)
+            continue;
+        // No callback can rebind storage during this read. A borrowed module
+        // still needs a live owner; pin it only until the flag is checked.
+        if (binding.storage) {
+            if (binding.storage->initialized)
                 return true;
+        } else if (const auto owner = binding.borrowed.lock(); owner && owner->initialized)
+            return true;
+        break;
+    }
     for (const auto* initialized : initializedPrograms_) {
         if (initialized == &program)
             return true;
@@ -5808,14 +6348,36 @@ Value Vm::invokeCaptured(const Program& program,
 Value Vm::runFunction(
     const Program& program, int funcIndex, const arp::core::pmr::Vector<Value>& args, VmError* err)
 {
+    return runEntry(program, funcIndex, args, err, nullptr);
+}
+
+void Vm::runProcedure(
+    const Program& program, int funcIndex, const core::pmr::Vector<Value>& args, VmError& error)
+{
+    core::CpuMemoryQuotaLease discardedResult;
+    runEntry(program, funcIndex, args, &error, &discardedResult);
+}
+
+Value Vm::runEntry(const Program& program,
+    int funcIndex,
+    const core::pmr::Vector<Value>& args,
+    VmError* err,
+    core::CpuMemoryQuotaLease* discardedResult)
+{
+    const VmTimingScope::Zone entryTime(&VmTimingScope::Totals::entry, &program, funcIndex);
     VmError localErr;
     VmError* e = err ? err : &localErr;
     if (!validateForExecution(program, *e))
         return makeNil();
     if (!ensureProgramInitialized(program, *e))
         return makeNil();
-    arp::core::pmr::Vector<Value> normalizedArgs(
-        (arp::core::pmr::Vector<Value>::allocator_type(storage_.resource())));
+    // The caller owns normalization. The configured execution quota is bound
+    // later, by runFunctionInternalBoundary. Never lend storage across an active quota.
+    HostCallArguments entry(entryArgumentScratch_,
+        storage_.resource(),
+        args.size(),
+        frames_.empty() && !quotaBinding_ && !core::currentCpuMemoryQuota());
+    auto& normalizedArgs = entry.values();
     const arp::core::pmr::Vector<Value>* callArgs = &args;
     if (funcIndex >= 0 && funcIndex < static_cast<int>(program.functions.size())) {
         const Function& function = program.functions[funcIndex];
@@ -5831,8 +6393,15 @@ Value Vm::runFunction(
         }
     }
     bool produced = false;
-    Value result =
-        runFunctionInternal(program, funcIndex, *callArgs, emptyCaptures(), e, &produced);
+    Value result = runFunctionInternalBoundary<false>(program,
+        funcIndex,
+        *callArgs,
+        emptyCaptures(),
+        e,
+        &produced,
+        nullptr,
+        false,
+        discardedResult);
     // Suspended is not an error: the yielded value is in result.
     if (e->code != ScriptDiagnosticCode::None && e->code != ScriptDiagnosticCode::Suspended)
         return makeNil();

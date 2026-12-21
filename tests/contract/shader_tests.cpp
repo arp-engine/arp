@@ -795,6 +795,40 @@ targets:
     // SPV decoration ids (declared here, outside the guarded block, because
     // later sections - wocc_sky, pbr_scene, etc. - also consume them).
     constexpr uint32_t spirvDecorationMatrixStride = 7u;
+    for (const auto depth : {true, false}) {
+        const auto prefix = std::pmr::string("shaders/basic_shadow_") + (depth ? "depth" : "lit");
+        const auto source = readTextFile(
+            depth ? "shaders/basic/shadow_depth.slang" : "shaders/basic/shadow_lit.slang");
+        assert(source.find("row_major float4x4") == source.npos);
+        assert(source.find("column_major float4x4") == source.npos);
+        const auto binary = readBinaryFile((prefix + ".spv").c_str());
+        const auto type =
+            depth ? "BasicShadowDepthPushConstants_std430" : "BasicShadowFrameConstants_std140";
+        for (const auto* member : {"lightViewProjection", "viewProjection"}) {
+            if (depth && std::strcmp(member, "viewProjection") == 0)
+                continue;
+            assert(source.find(std::pmr::string("    float4x4 ") + member + ";") != source.npos);
+            assert(spirvMemberHasDecoration(binary, type, member, spirvDecorationColMajor));
+            assert(!spirvMemberHasDecoration(binary, type, member, spirvDecorationRowMajor));
+        }
+        const auto loaded = arp::shader::ShaderReflectionCache::loadFromYaml(
+            readTextFile((prefix + ".reflection.yaml").c_str()));
+        assert(loaded.success
+            && loaded.module.reflection.pushConstantSizeBytes == (depth ? 64u : 80u));
+        assert(loaded.module.reflection.bindings.size() == (depth ? 0u : 4u));
+        if (!depth) {
+            bool sampledDepth = false;
+            for (const auto& binding : loaded.module.reflection.bindings)
+                if (binding.name == "ShadowMap")
+                    sampledDepth = binding.depthTexture && binding.binding == 3 && binding.set == 0;
+            assert(sampledDepth);
+        }
+        assert(fileExists((prefix + ".metal").c_str()) && fileExists((prefix + ".wgsl").c_str()));
+        arp::core::Mat4 matrix{};
+        matrix.m = {.5f, .125f, 0, .125f, .0625f, -.5f, 0, .0625f, 0, 0, .5f, .25f, 0, 0, 0, 1};
+        const auto value = arp::core::transformPoint(matrix, {.25f, -.5f, .75f});
+        assert(value.x == .1875f && value.y == .328125f && value.z == .625f);
+    }
 #ifdef ARP_SCENE_OPAQUE_MODULE_DIR
     {
         const auto source = readTextFile("shaders/renderer/scene_opaque.slang");

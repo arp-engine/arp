@@ -17,6 +17,10 @@
 
 namespace arp::reflection {
 
+namespace registration {
+template <class C> class class_;
+}
+
 class typeinfo;
 
 enum class PropertyHint : std::uint8_t {
@@ -94,6 +98,13 @@ public:
 
 private:
     friend class db;
+    friend class class_info;
+    template <class C> friend class registration::class_;
+
+    // Only registration of an actual mutable data member may supply this
+    // binding. Custom accessors and readonly properties have no direct path.
+    core::SharedPtr<const void> floatMember_;
+    float* (*floatAddress_)(const object&, const void*) noexcept = nullptr;
     const typeinfo* type_ = nullptr;
     std::uint8_t hints_ = 0;
     core::pmr::String name_{&core::defaultCpuMemoryResource()};

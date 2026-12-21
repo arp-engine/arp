@@ -1,0 +1,38 @@
+format: ArpRuntimeResource
+version: 1
+resourceId: 33c5dcdf-4f06-482a-94eb-26baf7c937fb
+resourceType: MaterialResource
+alias: material/example
+displayName: Example Material
+status: Contract Complete
+contentHash: 1270703289
+dependencies: []
+payload:
+  fields:
+    alphaCutoff: 0.5
+    alphaMode: ""
+    baseColorA: 1.0
+    baseColorB: 1.0
+    baseColorG: 1.0
+    baseColorR: 1.0
+    baseColorTextureId: ""
+    doubleSided: false
+    emissiveB: 0.0
+    emissiveG: 0.0
+    emissiveR: 0.0
+    emissiveTextureId: ""
+    materialContractVersion: 0
+    metallicFactor: 1.0
+    metallicRoughnessTextureId: ""
+    name: ""
+    normalTextureId: ""
+    occlusionTextureId: ""
+    propertyCount: 0
+    roughnessFactor: 1.0
+    shaderPackageId: ""
+    sourcePath: ""
+    sourceResourceId: ""
+    surfaceModel: ""
+    textureBindingCount: 0
+  type: "MaterialResource"
+  

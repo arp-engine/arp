@@ -171,7 +171,27 @@ void cycle(FileFixture& files)
     files.write(valid);
     expectFailure(finish(service, store.save(files.path(), "invalid: [")), "ARP-SAVE-CORRUPT-YAML");
     assert(finish(service, store.save(files.path(), valid)).committed);
-    assert(finish(service, store.load(files.path())).success);
+    auto snapshot = finish(service, store.load(files.path()));
+    assert(snapshot.success);
+    const pmr::String newer("type: arp.test\ncontractVersion: 1\n# next\n");
+    files.write(newer);
+    expectFailure(
+        finish(service, store.saveIfUnchanged(files.path(), valid, std::move(snapshot.bytes))),
+        "ARP-FILE-PRECONDITION-CHANGED");
+    files.expect(newer);
+    expectFailure(finish(service, store.saveIfUnchanged(files.path(), "invalid: [", bytes(newer))),
+        "ARP-SAVE-CORRUPT-YAML");
+    files.expect(newer);
+    files.write("invalid: [");
+    expectFailure(finish(service, store.saveIfUnchanged(files.path(), valid, bytes("invalid: ["))),
+        "ARP-SAVE-CORRUPT-YAML");
+    files.expect("invalid: [");
+    files.write(newer);
+    snapshot = finish(service, store.load(files.path()));
+    assert(snapshot.success);
+    assert(finish(service, store.saveIfUnchanged(files.path(), valid, std::move(snapshot.bytes)))
+            .committed);
+    files.expect(valid);
     files.noTemporaryFiles();
 }
 

@@ -49,6 +49,7 @@ def main():
 
     indexed_draws = [chunk for chunk in chunks if chunk.get("name") == "vkCmdDrawIndexed"]
     viewport_samples = []
+    atlas_samples = []
     for index, chunk in enumerate(chunks):
         if chunk.get("name") != "vkCmdBindDescriptorSets":
             continue
@@ -60,7 +61,7 @@ def main():
             for view_id in descriptor_views.get(set_id, []):
                 image_id = views.get(view_id)
                 image = images.get(image_id)
-                if not image or image["format"] != "VK_FORMAT_R16G16B16A16_SFLOAT":
+                if not image or image["format"] not in ("VK_FORMAT_R16G16B16A16_SFLOAT", "VK_FORMAT_R8G8B8A8_UNORM"):
                     continue
                 draw = next((
                     action for action in chunks[index + 1:index + 5]
@@ -68,11 +69,17 @@ def main():
                     and child_id(action, "ResourceId", "commandBuffer") == command_buffer
                 ), None)
                 if draw is not None:
-                    viewport_samples.append((chunk, draw, set_id, image_id, image))
+                    samples = viewport_samples if image["format"] == "VK_FORMAT_R16G16B16A16_SFLOAT" else atlas_samples
+                    samples.append((chunk, draw, set_id, image_id, image))
 
     if not viewport_samples:
         raise RuntimeError("no UI descriptor set sampled the RGBA16F viewport target before an indexed draw")
+    if not atlas_samples:
+        raise RuntimeError("no UI descriptor set sampled the RGBA8 atlas before an indexed draw")
     bind, draw, set_id, image_id, image = viewport_samples[0]
+    atlas_bind, atlas_draw, atlas_set, atlas_id, atlas = atlas_samples[0]
+    if set_id == atlas_set or image_id == atlas_id:
+        raise RuntimeError("the editor viewport and GUI atlas must be distinct bindings")
     report_path = os.path.splitext(xml_path)[0] + "_composition_analysis.txt"
     with open(report_path, "w", encoding="ascii") as report:
         report.write("capture_xml=%s\n" % xml_path)
@@ -82,6 +89,10 @@ def main():
         report.write("external_descriptor_set=%s first_set=1 bind_chunk=%s draw_chunk=%s\n" % (
             set_id, bind.get("chunkIndex"), draw.get("chunkIndex")
         ))
+        report.write("gui_atlas_image=%s format=%s extent=%sx%s\n" % (
+            atlas_id, atlas["format"], atlas["width"], atlas["height"]))
+        report.write("atlas_descriptor_set=%s first_set=1 bind_chunk=%s draw_chunk=%s\n" % (
+            atlas_set, atlas_bind.get("chunkIndex"), atlas_draw.get("chunkIndex")))
         report.write("ui_indexed_draws=%d\n" % len(indexed_draws))
         report.write("structural_result=PASS\n")
     with open(report_path, "r", encoding="ascii") as report:

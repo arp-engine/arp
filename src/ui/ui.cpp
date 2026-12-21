@@ -1741,19 +1741,24 @@ WorldAnchorProjectionResult WorldAnchorProjector::project(const arp::scene::Scen
             if (!component->enabled()) {
                 continue;
             }
-            const auto* anchor = dynamic_cast<const WorldAnchorComponent*>(component.get());
-            if (anchor == nullptr) {
+            const WorldAnchorComponentDesc* desc;
+            if (const auto* anchor = dynamic_cast<const WorldAnchorComponent*>(component.get()))
+                desc = &anchor->desc();
+            else if (const auto* anchor2d =
+                         dynamic_cast<const World2DAnchorComponent*>(component.get()))
+                desc = &anchor2d->desc();
+            else {
                 continue;
             }
-            if (canvas.findWidget(anchor->desc().widget) == nullptr) {
+            if (canvas.findWidget(desc->widget) == nullptr) {
                 return WorldAnchorProjectionResult::failure(
                     UiDiagnosticCode::MissingWorldAnchorTarget,
                     "World UI anchor references an unknown widget.");
             }
             anchors.push_back(WorldAnchorProjection{
                 node.objectId,
-                anchor->desc().widget,
-                projectAnchor(node, camera, canvas, anchor->desc()),
+                desc->widget,
+                projectAnchor(node, camera, canvas, *desc),
             });
         }
     }

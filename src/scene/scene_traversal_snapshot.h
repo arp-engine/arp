@@ -15,6 +15,9 @@ ASTRUCT(Construct = Default)
 struct SceneTraversalOptions {
     APROP(Runtime)
     size_t maxNodeCount = 1024;
+    // Transform-only consumers can omit the per-node component list.
+    APROP(Runtime)
+    bool includeComponentIds = true;
 };
 
 ASTRUCT(Construct = Default)
@@ -61,6 +64,7 @@ public:
     size_t rawVertexBufferCount() const { return 0; }
 
 private:
+    friend class Scene;
     SceneTraversalSnapshot(
         SceneDiagnostic diagnostic, arp::core::pmr::Vector<SceneTraversalNode> nodes);
 

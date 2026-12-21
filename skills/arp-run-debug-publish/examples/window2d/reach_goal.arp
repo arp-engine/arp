@@ -1,0 +1,37 @@
+from arp_scene import GameObject, Component, Transform, SpriteRendererComponent, Scene, main_scene
+
+def add_piece(object: GameObject):
+    var sprite: SpriteRendererComponent = object.add_component("SpriteRendererComponent")
+    sprite.set_sprite_resource("00000000-0000-4000-8000-000000000003")
+
+class DemoBehaviour(ScriptComponent):
+    def on_start(self):
+        add_piece(self.game_object)
+        var goal: GameObject = main_scene.create_object_ref("Goal")
+        add_piece(goal)
+        var pose: Transform = goal.local_transform
+        pose.set_translation(2.0, 1.0, 0.0)
+        goal.set_local_transform(pose)
+
+    def on_event(self, name: string, payload: any):
+        if name != "player.key":
+            return
+        var goal: GameObject = main_scene.find_object_by_name_ref("Goal")
+        if not goal.is_active():
+            return
+        var t: Transform = self.game_object.local_transform
+        var x: float = t.translation.x
+        var y: float = t.translation.y
+        if payload == "right" and x < 3.0:
+            x += 1.0
+        elif payload == "left" and x > -3.0:
+            x -= 1.0
+        elif payload == "up" and y < 2.0:
+            y += 1.0
+        elif payload == "down" and y > -2.0:
+            y -= 1.0
+        t.set_translation(x, y, 0.0)
+        self.game_object.set_local_transform(t)
+        if x == 2.0 and y == 1.0:
+            goal.set_active(false)
+            main_scene.set_object_name("Goal reached")

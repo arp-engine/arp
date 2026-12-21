@@ -1,0 +1,10 @@
+{
+  "type": "arp.sprite-frames",
+  "contractVersion": 1,
+  "resourceId": "59e1f310-4638-467b-a8e4-cb41d2987f2c",
+  "srgb": false,
+  "columns": 1,
+  "frames": [
+    {"file": "beacon.png", "name": "badge", "pivot": [0.5, 0.5], "pixelsPerUnit": 1}
+  ]
+}

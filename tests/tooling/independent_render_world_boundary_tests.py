@@ -319,6 +319,7 @@ class IndependentRenderWorldBoundaryTests(unittest.TestCase):
         for name in ('scene_pbr_producer.h', 'scene_pbr_producer.cpp'):
             source = (ROOT / 'src/renderer/pipeline' / name).read_text(encoding='utf-8')
             self.assertNotIn('ResourceManager', source)
+            self.assertNotIn('ResourceHandle<', source)
             self.assertNotIn('publication->validateCurrent(', source)
 
     def test_cloud_gpu_input_has_no_logical_world_or_source_queries(self):

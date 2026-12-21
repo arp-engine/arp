@@ -1,4 +1,6 @@
 #include "core/io/filesystem_path.h"
+#include "renderer/render_graph/compiled_frame_graph.h"
+#include "renderer/scene_2d_pipeline.h"
 #include "renderer/ui/gui_renderer.h"
 #include "renderer/ui/ui_glyph_atlas.h"
 #include "rhi/backends/null/null_backend.h"
@@ -240,6 +242,88 @@ void guiLifecycleContracts(rhi::GpuDevice& device, const renderer::GuiRendererDe
     const auto initial = gui.passTelemetry();
     assert(!initial.requested && !initial.recorded && initial.atlasReady
         && initial.commandCount == 0u);
+    {
+        render_graph::FrameGraph graph(device);
+        auto pass = graph.addPass("MissingExternal");
+        renderer::GuiExternalTextureSetBinding missing;
+        missing.resourceId = "unbound";
+        const auto refused = gui.declareGraphInputs(graph, pass, {&missing, 1});
+        assert(!refused.success && refused.diagnostics == "GUI-GRAPH-EXTERNAL-BINDING");
+    }
+    {
+        renderer::GuiExternalImage first, second;
+        const auto makeImage = [&](renderer::GuiExternalImage& image) {
+            auto texture = core::shareUnique(device
+                    .createTexture({"Gui.External",
+                        {2, 2, 1},
+                        rhi::TextureFormat::Rgba8Unorm,
+                        rhi::TextureUsage::Sampled,
+                        rhi::MemoryUsage::GpuOnly,
+                        rhi::ResourceState::ShaderRead})
+                    .takeValue());
+            assert(image.create(device, texture, rhi::SamplerFilter::Linear).success);
+        };
+        makeImage(first);
+        makeImage(second);
+        const auto other = second.binding("other");
+        core::pmr::Vector<renderer::GuiExternalTextureSetBinding> images;
+        images.push_back(first.binding("icon"));
+        render_graph::FrameGraph graph(device);
+        auto pass = graph.addPass("ExternalIdentity");
+        images[0].sampledTexture = other.sampledTexture;
+        assert(
+            gui.declareGraphInputs(graph, pass, images).diagnostics == "GUI-GRAPH-EXTERNAL-PARENT");
+        images[0] = first.binding("icon");
+        images[0].descriptorSet = other.descriptorSet;
+        assert(
+            gui.declareGraphInputs(graph, pass, images).diagnostics == "GUI-GRAPH-EXTERNAL-VIEW");
+        images[0] = first.binding("icon");
+        assert(gui.declareGraphInputs(graph, pass, images).success);
+        pass.externalSideEffects().execute([&](render_graph::RenderContext& context) {
+            assert(context.readsFragmentTexture(*images[0].sampledTexture));
+            images[0] = other;
+            const auto result = gui.recordPassWithExternalTextures(context, {}, {}, images);
+            assert(result.diagnostics == "GUI-GRAPH-EXTERNAL-UNDECLARED");
+        });
+        graph.execute();
+        assert(images[0].resourceId == "other");
+    }
+    for (bool enabled : {false, true}) {
+        render_graph::FrameGraph graph(device);
+        graph.setPassCullingEnabled(false);
+        const auto target = graph.importTexture(device
+                .createTexture({"GuiBackbuffer",
+                    {desc.extent.width, desc.extent.height, 1},
+                    desc.colorFormat,
+                    rhi::TextureUsage::RenderAttachment,
+                    rhi::MemoryUsage::GpuOnly,
+                    rhi::ResourceState::Present})
+                .takeValue());
+        renderer::Scene2DRenderPipeline pipeline({});
+        renderer::RenderPipelineFrameFeatures features;
+        features.guiInputs = &gui;
+        if (enabled)
+            features.gui = [](render_graph::RenderContext&) {};
+        assert(pipeline.composeGraph(graph, target, {}, std::move(features)).success);
+        const auto compiled = graph.compile();
+        unsigned indexReads = 0, atlasReads = 0;
+        for (const auto& use : compiled.passResourceUses().front()) {
+            if (use.access != render_graph::ResourceAccess::Read
+                || use.state != rhi::ResourceState::ShaderRead)
+                continue;
+            assert(compiled.passes().front().name == "Gui");
+            if (use.kind == render_graph::ResourceKind::Buffer) {
+                assert(use.resourceAccess == rhi::ResourceAccess::IndexRead);
+                assert(use.stages == rhi::PipelineStage::VertexInput && use.bufferSize);
+                ++indexReads;
+            } else {
+                assert(use.resourceAccess == rhi::ResourceAccess::ShaderRead);
+                assert(use.stages == rhi::PipelineStage::FragmentShader);
+                ++atlasReads;
+            }
+        }
+        assert(indexReads == unsigned(enabled) && atlasReads == unsigned(enabled));
+    }
 
     core::pmr::Vector<renderer::ui::GlyphAtlasUploadSchedule> uploads;
     uploads.emplace_back();
@@ -267,6 +351,23 @@ void guiLifecycleContracts(rhi::GpuDevice& device, const renderer::GuiRendererDe
     assert(core::defaultCpuAllocator().stats().allocationCount == allocations);
     uploads.clear();
     assert(gui.updateAtlasTexture(desc.atlasTexture, uploads).success);
+    auto batch = desc;
+    batch.atlasTexture.extent = {4, 3};
+    batch.atlasTexture.rgba8.assign(48, 255);
+    renderer::GuiRenderer regions(device);
+    assert(regions.create(batch).success);
+    uploads.resize(3);
+    uploads[0].atlasRect = ui::LayoutRect::fromOriginSize(1, 1, 2, 2);
+    uploads[1].atlasRect = ui::LayoutRect::fromOriginSize(0, 0, 0, 1);
+    uploads[2].atlasRect = ui::LayoutRect::fromOriginSize(3, 0, 2, 1);
+    const auto beforeBatch = device.queue().submitCount();
+    assert(!regions.updateAtlasTexture(batch.atlasTexture, uploads).success);
+    assert(device.queue().submitCount() == beforeBatch);
+    uploads[2].atlasRect.width = 1;
+    assert(regions.updateAtlasTexture(batch.atlasTexture, uploads).success);
+    assert(regions.updateAtlasTexture(batch.atlasTexture, uploads).success);
+    assert(device.queue().submitCount() == beforeBatch + 2);
+    uploads.clear();
     auto atlas = desc.atlasTexture;
     atlas.extent = {2, 2};
     atlas.rgba8.assign(16, 255);
@@ -567,12 +668,14 @@ int nativeGuiCustody(const shader_source_fixture::Files& files)
             desc.colorFormat = rhi::TextureFormat::Rgba8Unorm;
             desc.hasAtlasTexture = true;
             desc.atlasTexture.resourceId = "PreparedGui.NativeWhite";
-            desc.atlasTexture.extent = {1, 1};
-            desc.atlasTexture.rgba8 = {255, 255, 255, 255};
+            desc.atlasTexture.extent = {2, 1};
+            desc.atlasTexture.rgba8 = {255, 255, 255, 255, 0, 0, 0, 0};
             assert(gui.create(desc).success);
+            // Only the second texel changes. Replay must retain the white origin.
+            desc.atlasTexture.rgba8 = {0, 0, 0, 0, 31, 97, 173, 211};
             core::pmr::Vector<renderer::ui::GlyphAtlasUploadSchedule> updates;
             renderer::ui::GlyphAtlasUploadSchedule update;
-            update.atlasRect = arp::ui::LayoutRect::fromOriginSize(0, 0, 1, 1);
+            update.atlasRect = arp::ui::LayoutRect::fromOriginSize(1, 0, 1, 1);
             updates.push_back(update);
             assert(gui.updateAtlasTexture(desc.atlasTexture, updates).success);
             auto target = device

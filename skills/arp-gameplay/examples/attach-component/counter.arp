@@ -1,0 +1,8 @@
+from arp_scene import main_scene
+
+class Counter(ScriptComponent):
+    value: int
+
+    def on_update(self, dt: float):
+        self.value += 1
+        main_scene.set_object_name("Counter Tick")

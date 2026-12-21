@@ -8,30 +8,10 @@
 #include <cmath>
 
 namespace arp::scene2d {
-ASTRUCT(Construct = Default, Ownership = Value, Lifecycle = Value)
-
-struct ParticleEmitter2DEditorProperties {
-    APROP(Serialize,
-        Editor,
-        ResourceReference,
-        OptionalReference,
-        ReferenceTarget = "SpriteResource",
-        Doc = "resource:SpriteResource:optional")
-    core::pmr::String spriteId{&core::defaultCpuMemoryResource()};
-    APROP(Serialize, Editor)
-    float lifetimeSeconds = 1.0f;
-    APROP(Serialize, Editor)
-    float size = 1.0f;
-    APROP(Serialize, Editor)
-    core::Vec2 velocitySpread{};
-    APROP(Serialize, Editor, Doc = "color:rgba")
-    core::Vec4 color{1.0f, 1.0f, 1.0f, 1.0f};
-    APROP(Serialize, Editor)
-    std::uint32_t seed = 1u;
-    APROP(Serialize, Editor)
-    std::int32_t layer = 0;
-    APROP(Serialize, Editor)
-    std::int32_t order = 0;
+AENUM()
+enum class ParticleSpace2D {
+    World,
+    OwnerLocal,
 };
 
 ACLASS(Ownership = Engine, Lifecycle = Explicit)
@@ -65,14 +45,7 @@ public:
         if (!value.is<ParticleEmitter2DEditorProperties>())
             return false;
         const auto& properties = value.cast<const ParticleEmitter2DEditorProperties&>();
-        if (properties.spriteId.size() > 512u || !std::isfinite(properties.lifetimeSeconds)
-            || properties.lifetimeSeconds <= 0.0f || !std::isfinite(properties.size)
-            || properties.size <= 0.0f || !std::isfinite(properties.velocitySpread.x)
-            || !std::isfinite(properties.velocitySpread.y) || properties.velocitySpread.x < 0.0f
-            || properties.velocitySpread.y < 0.0f || !std::isfinite(properties.color.x)
-            || !std::isfinite(properties.color.y) || !std::isfinite(properties.color.z)
-            || !std::isfinite(properties.color.w) || properties.color.w < 0.0f
-            || properties.color.w > 1.0f)
+        if (!SpriteParticleEffectResource::validProperties(properties))
             return false;
 
         if (properties.spriteId.empty()) {
@@ -90,6 +63,31 @@ public:
             return false;
         return configureRuntime(properties, nextSprite);
     }
+
+    // Snapshot the authored settings. Reapply explicitly after a resource
+    // replacement; successful configuration starts a fresh simulation.
+    AFUNC()
+
+    bool configureEffect(const core::pmr::String& id, ParticleSpace2D space)
+    {
+        refreshResourceBinding();
+        if (!resources_
+            || (space != ParticleSpace2D::World && space != ParticleSpace2D::OwnerLocal))
+            return false;
+        const auto effect = resources_->find<SpriteParticleEffectResource>(id);
+        if (!effect.ready())
+            return false;
+        const auto& properties = effect.get()->properties();
+        auto sprite = resources_->find<SpriteResource>(properties.spriteId);
+        if (!sprite.ready() || !configureRuntime(properties, std::move(sprite)))
+            return false;
+        space_ = space;
+        return true;
+    }
+
+    ParticleSpace2D space() const { return space_; }
+
+    auto telemetry() const { return system_.telemetry(); }
 
     AFUNC()
 
@@ -127,7 +125,8 @@ public:
     bool burst(core::Vec2 position, std::uint32_t count)
     {
         refreshResourceBinding();
-        if (!valid_ || !emitter_.valid())
+        if (!spriteReady() || !emitter_.valid() || !count || !std::isfinite(position.x)
+            || !std::isfinite(position.y))
             return false;
         system_.setEmitterOrigin(emitter_, {position.x, position.y, 0});
         system_.triggerBurst(emitter_, count);
@@ -231,6 +230,7 @@ private:
     }
 
     std::uint32_t capacity_;
+    ParticleSpace2D space_ = ParticleSpace2D::World;
     renderer::ParticleSystem system_;
     core::SharedCallback<resource::ResourceManager*()> resourcesProvider_;
     resource::ResourceManager* resources_ = nullptr;

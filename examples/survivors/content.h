@@ -22,7 +22,9 @@ struct NamedAnimation {
 
 class Content final {
 public:
-    Content(resource::ResourceManager& resources) : resources_(resources) {}
+    Content(resource::ResourceManager& resources, bool cooked = false)
+        : resources_(resources), cooked_(cooked)
+    {}
 
     bool load(const core::pmr::String& root, const GameConfig&, core::pmr::String& diagnostic);
     bool loadPrepared(const resource::ResourceLoadContext&,
@@ -33,7 +35,8 @@ public:
         resource::ResourceFileOrigin,
         const GameConfig&,
         core::pmr::Vector<resource::ResourceFileReadIntent>&,
-        core::pmr::String& diagnostic);
+        core::pmr::String& diagnostic,
+        bool cooked = false);
     std::size_t processedByteCount() const noexcept;
 
     std::uint64_t audioDecoderPeakBytes() const noexcept { return audioDecoderPeakBytes_; }
@@ -56,6 +59,7 @@ private:
         resource::ResourceFileOrigin,
         core::pmr::String& diagnostic);
     resource::ResourceManager& resources_;
+    bool cooked_;
     core::pmr::Vector<NamedSprite> sprites_;
     core::pmr::Vector<NamedAnimation> animations_;
     std::uint64_t audioDecoderPeakBytes_ = 0;

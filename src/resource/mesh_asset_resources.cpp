@@ -2,8 +2,10 @@
 
 #include "assets/glb_static_mesh_importer.h"
 #include "assets/mesh_section_grouping.h"
+#include "core/hash/sha256.h"
 #include "resource/resource_source_io.h"
 
+#include <algorithm>
 #include <cmath>
 #include <iostream>
 #include <sstream>
@@ -11,6 +13,16 @@
 namespace arp::resource {
 
 namespace {
+
+void assignGlbTextureIds(
+    std::string_view meshId, std::size_t count, core::pmr::Vector<core::pmr::String>& ids)
+{
+    ids.clear();
+    ids.reserve(count);
+    for (std::size_t index = 0; index < count; ++index)
+        ids.push_back(
+            deriveResourceUuid(meshId, "TextureResource/glb", static_cast<std::uint64_t>(index)));
+}
 
 void flattenSubmeshes(assets::MeshAsset& mesh)
 {
@@ -20,6 +32,65 @@ void flattenSubmeshes(assets::MeshAsset& mesh)
 }
 
 } // anonymous namespace
+
+AnimatedMeshSourceResource::AnimatedMeshSourceResource(core::pmr::String id,
+    core::pmr::String path,
+    assets::AnimatedMeshSourceImportLimits limits,
+    ResourceFileOrigin origin)
+    : ResourceBase(authoredResourceReference(std::move(id), resourceTypeName())),
+      path_(std::move(path)), limits_(limits), origin_(origin),
+      digest_(&core::defaultCpuMemoryResource())
+{}
+
+bool AnimatedMeshSourceResource::collectFileReadIntents(ResourceManager&,
+    core::pmr::Vector<ResourceFileReadIntent>& intents,
+    core::pmr::String& diagnostic) const
+{
+    if (const auto* issue = assets::validateAnimatedMeshSourceImportLimits(limits_)) {
+        diagnostic = issue;
+        return false;
+    }
+    if (!appendResourceReadIntent(path_, limits_.maxSourceBytes, intents, diagnostic, origin_))
+        return false;
+    intents.back().role = "animated-glb";
+    return true;
+}
+
+ResourceLoadResult AnimatedMeshSourceResource::load(
+    ResourceManager& manager, const ResourceLoadContext& context)
+try {
+    auto limits = limits_;
+    if (const auto* issue = assets::validateAnimatedMeshSourceImportLimits(limits))
+        return resourceLoadFailure(*this, issue);
+    if (const auto* issue =
+            validateResourceReadIntent(path_, limits.maxSourceBytes, origin_).diagnostic)
+        return resourceLoadFailure(*this, issue);
+    auto source = readResourceSource(path_, context, limits.maxSourceBytes, false, &origin_);
+    if (!source.success)
+        return resourceLoadFailure(*this, source.diagnostics.c_str());
+    if (context.maxDecodedBytes)
+        limits.maxDecodedBytes =
+            std::min<std::uint64_t>(limits.maxDecodedBytes, context.maxDecodedBytes);
+    auto imported =
+        assets::importAnimatedMeshFromGlbBytes({source.bytes.data(), source.bytes.size()}, limits);
+    if (!imported.success)
+        return resourceLoadFailure(*this, imported.diagnosticId);
+    digest_ = core::Sha256::digest(
+        {reinterpret_cast<const char*>(source.bytes.data()), source.bytes.size()});
+    asset_ = core::makeShared<assets::AnimatedMeshAsset>(std::move(imported.asset));
+    assignGlbTextureIds(reference().id, asset_->textures.size(), textureResourceIds_);
+    decodedBytes_ = imported.decodedBytes;
+    return ResourceBase::load(manager, context);
+} catch (const std::bad_alloc&) {
+    return resourceLoadFailure(*this, "MESH-ANIMATED-IMPORT-BUDGET");
+}
+
+void AnimatedMeshSourceResource::appendContentFingerprint(core::StableHash64& hash) const noexcept
+{
+    hash.appendString("animated-glb-source/1");
+    hash.appendU64(limits_.selectedScene);
+    hash.appendBytes(digest_.data(), digest_.size());
+}
 
 ResourceLoadResult MeshAssetResource::load(
     ResourceManager& manager, const ResourceLoadContext& context)
@@ -78,6 +149,12 @@ const char* MeshAssetResource::validateGlbSource() const
         return "MESH-GLB-EXPLICIT-SOURCE-REQUIRED";
     const auto& source = *glbSource_;
     const auto& limits = source.limits;
+    if (sceneLimits_) {
+        if (retainSourceIdentity_)
+            return "MESH-SCENE-IDENTITY-UNSUPPORTED";
+        if (const auto* issue = assets::validateStaticMeshSceneSourceImportLimits(*sceneLimits_))
+            return issue;
+    }
     if (!source.maxImportBytes || source.maxImportBytes == UINT64_MAX || !limits.maxVertices
         || !limits.maxIndices || !limits.maxPrimitives || !limits.maxJsonDepth
         || limits.maxJsonDepth > 64 || !limits.maxJsonValues || limits.maxSourceBytes > UINT32_MAX)
@@ -133,7 +210,13 @@ void MeshAssetResource::loadFromGlb(const ResourceLoadContext& context)
         if (!bytes.success)
             throw core::DiagnosticError(bytes.diagnostics);
         const core::ArrayView<const std::uint8_t> input(bytes.bytes.data(), bytes.bytes.size());
-        if (retainSourceIdentity_) {
+        if (sceneLimits_) {
+            auto limits = *sceneLimits_;
+            if (context.maxDecodedBytes)
+                limits.maxDecodedBytes =
+                    std::min<std::uint64_t>(limits.maxDecodedBytes, context.maxDecodedBytes);
+            result = assets::importStaticMeshSceneFromGlbBytes(input, limits).geometry;
+        } else if (retainSourceIdentity_) {
             auto identified =
                 assets::importStaticMeshWithSourceIdentityFromGlbBytes(input, glbSource_->limits);
             sourceIdentityVersion_ = identified.identityVersion;
@@ -171,12 +254,7 @@ void MeshAssetResource::loadFromGlb(const ResourceLoadContext& context)
         materials_ = std::move(result.materials);
         textures_ = std::move(result.textures);
         images_ = std::move(result.images);
-        textureResourceIds_.reserve(textures_.size());
-        const std::string_view meshResourceId(reference().id.data(), reference().id.size());
-        for (std::size_t index = 0u; index < textures_.size(); ++index) {
-            textureResourceIds_.push_back(deriveResourceUuid(
-                meshResourceId, "TextureResource/glb", static_cast<std::uint64_t>(index)));
-        }
+        assignGlbTextureIds(reference().id, textures_.size(), textureResourceIds_);
         flattenSubmeshes(*mesh_);
         if (context.maxDecodedBytes && processedByteCount() > context.maxDecodedBytes)
             throw core::DiagnosticError("MESH-GLB-DECODE-BUDGET");

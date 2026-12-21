@@ -388,11 +388,11 @@ struct InterpreterConstructionPlan {
     }
 };
 
-// These spans contain only original local/field instructions. Preparation
+// These spans use the original instructions, including field arithmetic. Preparation
 // resolves their shape and, for an unambiguous self receiver, a declared index.
 // Runtime still admits exact live receivers, stack space, quota and budget.
 struct InterpreterFieldSpanPlan {
-    enum class Kind : std::uint8_t { Load, Store };
+    enum class Kind : std::uint8_t { Load, Store, UpdateLocal, UpdateMember };
 
     struct Site {
         const reflection::InstanceFieldLayout* layout = nullptr;

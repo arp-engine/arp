@@ -3,11 +3,17 @@
 #include <cassert>
 #include <cstdio>
 
-int main()
+int main(int argc, char** argv)
 {
+    if (argc > 2) {
+        std::fprintf(stderr, "Usage: arp_ui_control_events_example [arpui-file]\n");
+        return 2;
+    }
     arp::examples::ControlEventsExample example;
-    auto loaded =
-        example.load(std::filesystem::path(ARP_SOURCE_DIR) / "examples/ui/control_events.arpui");
+    const auto path = argc == 2
+        ? std::filesystem::u8path(argv[1])
+        : std::filesystem::path(ARP_SOURCE_DIR) / "skills/arp-ui/examples/control_events.arpui";
+    auto loaded = example.load(path);
     if (!loaded.ok()) {
         std::fprintf(stderr, "%s\n", loaded.diagnostic().message.c_str());
         return 1;

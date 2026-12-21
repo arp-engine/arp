@@ -145,6 +145,44 @@ void anchor_components_reference_ids_by_value()
     assert(screen.widget() == widget);
 }
 
+void world_2d_anchor_uses_the_orthographic_camera_and_checks_the_canvas()
+{
+    using namespace arp;
+    ui::CanvasDesc desc;
+    desc.viewport = ui::UiViewport::explicitPixels(640, 360);
+    desc.safeArea = ui::UiSafeArea::none();
+    desc.scalePolicy = ui::UiScalePolicy::fixed(1);
+    ui::Canvas canvas("hud", desc);
+    ui::WidgetDesc label;
+    label.name = "label";
+    label.localRect = {0, 0, 80, 20};
+    const auto id = canvas.createWidget(label).id();
+    scene::Scene scene;
+    auto& owner = scene.createObject("label owner");
+    owner.transform().setLocalTranslation({2, 1, 0});
+    ui::WorldAnchorComponentDesc binding{id, {80, 20}, {0, -4}};
+    owner.addComponent<ui::World2DAnchorComponent>(binding);
+    owner.addComponent<ui::ScreenAnchorComponent>(id);
+    const auto snapshot = scene.extractTraversalSnapshot({2});
+    assert(snapshot.ok());
+    scene::ResolvedCamera camera;
+    camera.projection = scene::CameraProjection::Orthographic;
+    camera.orthographicWidth = 16;
+    camera.orthographicHeight = 9;
+    camera.camera.position.x = 1;
+    const auto result = ui::WorldAnchorProjector().project(scene, snapshot, camera, canvas);
+    assert(result.ok() && result.anchors().size() == 1);
+    const auto& projected = result.anchors().front();
+    assert(projected.widgetId == id && projected.objectId == owner.id());
+    assert(projected.screenRect.x == 320 && projected.screenRect.y == 126);
+    ui::Canvas other("missing", desc);
+    const auto missing = ui::WorldAnchorProjector().project(scene, snapshot, camera, other);
+    assert(!missing.ok()
+        && missing.diagnostic().code == ui::UiDiagnosticCode::MissingWorldAnchorTarget);
+    camera.projection = scene::CameraProjection::Perspective;
+    assert(!ui::WorldAnchorProjector().project(scene, snapshot, camera, canvas).ok());
+}
+
 } // namespace
 
 int main()
@@ -152,5 +190,6 @@ int main()
     mounts_document_component_and_produces_runtime_handle();
     diagnostics_are_deterministic_for_missing_source_invalid_contract_and_route();
     anchor_components_reference_ids_by_value();
+    world_2d_anchor_uses_the_orthographic_camera_and_checks_the_canvas();
     return 0;
 }

@@ -9,10 +9,22 @@
 
 namespace arp::renderer {
 
+void PreparedParticleFrame::declareSampledReads(
+    render_graph::FrameGraph& graph, render_graph::PassBuilder& pass) const
+{
+    if (!storage_)
+        return;
+    // Preparation deduplicates bindings and pins the exact parents of the sampled views.
+    for (const auto& binding : storage_->textures)
+        pass.read(graph.importTextureRef(binding->image), rhi::ResourceState::ShaderRead);
+    if (storage_->depthImage)
+        pass.read(graph.importTextureRef(storage_->depthImage), rhi::ResourceState::ShaderRead);
+}
+
 RendererResult ParticleRenderer::prepareFrame(const particles::ParticleSceneDrawInput& input,
     const ParticleFramePreparationDesc& desc,
     PreparedParticleFrame& output,
-    rhi::GpuTexture* depthTexture,
+    const core::SharedPtr<rhi::GpuTexture>& depthTexture,
     bool sortBackToFront)
 try {
     if (std::this_thread::get_id() != ownerThread_)
@@ -277,7 +289,6 @@ try {
         if (!arena)
             return {false, arena.status().diagnosticId()};
         texture.arena = std::move(arena).takeValue();
-        auto* image = fallbackTexture_.get();
         if (texture.source) {
             const auto& metadata = texture.source->desc();
             auto created = device_.createTexture({"PreparedParticleImage",
@@ -288,21 +299,22 @@ try {
                 rhi::ResourceState::Undefined});
             if (!created)
                 return {false, created.status().diagnosticId()};
-            texture.image = std::move(created).takeValue();
-            const auto uploaded = uploadTextureRgba8(device_,
-                *texture.image,
-                texture.source->bytes().data(),
+            texture.image = core::shareUnique(std::move(created).takeValue());
+            const auto uploaded = uploadTextureRgba8Graph(device_,
+                texture.image,
+                texture.source->bytes(),
                 metadata.width,
                 metadata.height,
                 metadata.bytesPerRow,
                 metadata.rowsPerImage);
             if (!uploaded.success)
                 return uploaded;
-            image = texture.image.get();
+        } else {
+            texture.image = fallbackTexture_;
         }
-        auto view = device_.createTextureView(*image,
+        auto view = device_.createTextureView(*texture.image,
             {"PreparedParticleView",
-                image->desc().format,
+                texture.image->desc().format,
                 rhi::TextureUsage::Sampled,
                 rhi::TextureViewDimension::Texture2D});
         if (!view)
@@ -332,12 +344,10 @@ try {
         if (!set)
             return {false, set.status().diagnosticId()};
         next->depthSet = std::move(set).takeValue();
-        auto* depth = depthFallbackTexture_.get();
-        if (needsDepth)
-            depth = depthTexture;
-        auto view = device_.createTextureView(*depth,
+        next->depthImage = needsDepth ? depthTexture : depthFallbackTexture_;
+        auto view = device_.createTextureView(*next->depthImage,
             {"PreparedParticleDepth",
-                depth->desc().format,
+                next->depthImage->desc().format,
                 rhi::TextureUsage::Sampled,
                 rhi::TextureViewDimension::Texture2D,
                 0,

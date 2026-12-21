@@ -1,0 +1,4 @@
+#pragma once
+// clang-format off
+constexpr const char* gameScript = R"ARP_SCRIPT(@GAME_SCRIPT@)ARP_SCRIPT";
+// clang-format on

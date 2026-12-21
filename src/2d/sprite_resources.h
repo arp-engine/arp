@@ -1,10 +1,63 @@
 #pragma once
 #include "assets/image_decoder.h"
 #include "core/math/math.h"
+#include "core/meta/annotations.h"
 #include "renderer/sprites/sprite_draw_packet.h"
 #include "resource/resource_manager.h"
 
 namespace arp::scene2d {
+ASTRUCT(Construct = Default, Ownership = Value, Lifecycle = Value)
+
+struct ParticleEmitter2DEditorProperties {
+    APROP(Serialize,
+        Editor,
+        ResourceReference,
+        OptionalReference,
+        ReferenceTarget = "SpriteResource",
+        Doc = "resource:SpriteResource:optional")
+    core::pmr::String spriteId{&core::defaultCpuMemoryResource()};
+    APROP(Serialize, Editor)
+    float lifetimeSeconds = 1.0f;
+    APROP(Serialize, Editor)
+    float size = 1.0f;
+    APROP(Serialize, Editor)
+    core::Vec2 velocitySpread{};
+    APROP(Serialize, Editor, Doc = "color:rgba")
+    core::Vec4 color{1.0f, 1.0f, 1.0f, 1.0f};
+    APROP(Serialize, Editor)
+    std::uint32_t seed = 1u;
+    APROP(Serialize, Editor)
+    std::int32_t layer = 0;
+    APROP(Serialize, Editor)
+    std::int32_t order = 0;
+};
+
+// A sprite effect owns the authored emitter settings, not the simulation or the
+// project's per-instance particle budget. The sprite is a declared dependency.
+class SpriteParticleEffectResource final : public resource::ResourceBase {
+public:
+    SpriteParticleEffectResource(core::pmr::String id,
+        core::pmr::String spriteId,
+        core::pmr::String path,
+        std::size_t maxBytes,
+        resource::ResourceFileOrigin origin = {});
+    resource::ResourceLoadResult load(
+        resource::ResourceManager&, const resource::ResourceLoadContext&) override;
+    bool collectFileReadIntents(resource::ResourceManager&,
+        core::pmr::Vector<resource::ResourceFileReadIntent>&,
+        core::pmr::String&) const override;
+
+    const auto& properties() const noexcept { return properties_; }
+
+    static bool validProperties(const ParticleEmitter2DEditorProperties& properties) noexcept;
+
+private:
+    core::pmr::String path_;
+    std::size_t maxBytes_;
+    resource::ResourceFileOrigin origin_;
+    ParticleEmitter2DEditorProperties properties_;
+};
+
 struct SpriteSlice {
     core::pmr::String name{&core::defaultCpuMemoryResource()};
     std::uint32_t x = 0, y = 0, width = 0, height = 0;
@@ -78,6 +131,9 @@ struct SpriteFontGlyphDesc {
     core::pmr::String spriteResourceId{&core::defaultCpuMemoryResource()};
     APROP(Serialize)
     float advance = 0.0f;
+    // World units from the text pen to this slice's pivot, Y up.
+    APROP(Serialize)
+    core::Vec2 pivotOffset{};
 };
 
 ASTRUCT(Construct = Default, Ownership = Value, Lifecycle = Value)
@@ -93,6 +149,7 @@ struct SpriteFontGlyph {
     std::uint32_t codepoint = 0;
     resource::ResourceHandle<SpriteResource> sprite;
     float advance = 0.0f;
+    core::Vec2 pivotOffset{};
 };
 
 class SpriteFontResource final : public resource::ResourceBase {

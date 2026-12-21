@@ -4,6 +4,7 @@
 #include <array>
 #include <cassert>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -98,13 +99,15 @@ void scene_update_dispatches_script_components_and_fails_closed()
     assert(!failed.ok());
     assert(failed.diagnostic().code == arp::scene::SceneDiagnosticCode::ScriptExecutionFailed);
     assert(failed.diagnostic().message.find("on_update") != arp::core::pmr::String::npos);
+    assert(!failedScene.fixedUpdate({}).ok());
 }
 
 // Native teardown must release ownership even when no gameplay hook is allowed.
 class LifecycleProbe final : public arp::scene::Component {
 public:
-    LifecycleProbe(std::array<int, 8>& calls, int& destructors)
-        : calls_(calls), destructors_(destructors)
+    LifecycleProbe(
+        std::array<int, 8>& calls, int& destructors, UpdateHooks updates = {true, true, true})
+        : Component(updates), calls_(calls), destructors_(destructors)
     {}
 
     ~LifecycleProbe() override { ++destructors_; }
@@ -129,6 +132,196 @@ private:
     std::array<int, 8>& calls_;
     int& destructors_;
 };
+
+void native_phase_selection_preserves_lifecycle_and_events()
+{
+    using namespace arp::scene;
+    std::array<int, 8> fixed{}, display{}, idle{};
+    int destructors = 0;
+    Scene scene;
+    scene.configureEventCapacity(1);
+    auto& owner = scene.createObject("phases");
+    owner.addComponent<LifecycleProbe>(
+        fixed, destructors, Component::UpdateHooks{false, true, false});
+    owner.addComponent<LifecycleProbe>(
+        display, destructors, Component::UpdateHooks{true, false, true});
+    owner.addComponent<LifecycleProbe>(idle, destructors, Component::UpdateHooks{});
+    assert(scene.update({}).ok() && scene.fixedUpdate({}).ok());
+    assert(!scene.update({0, 0, 2, 4}).ok());
+    assert(owner.send_event("event", {}) && scene.dispatchEvents({}).ok());
+    owner.setActive(false);
+    assert(scene.fixedUpdate({}).ok() && scene.update({}).ok());
+    owner.setActive(true);
+    assert(scene.fixedUpdate({}).ok() && scene.update({}).ok());
+    assert(scene.destroyObject(owner.id()).ok());
+    assert((fixed == std::array<int, 8>{2, 1, 0, 2, 0, 1, 2, 1}));
+    assert((display == std::array<int, 8>{2, 1, 2, 0, 2, 1, 2, 1}));
+    assert((idle == std::array<int, 8>{2, 1, 0, 0, 0, 1, 2, 1}));
+    assert(destructors == 3);
+}
+
+void scheduler_rechecks_budgets_and_observes_mutations_at_the_right_boundary()
+{
+    using namespace arp::scene;
+    std::array<int, 8> oldCalls{}, newCalls{};
+    int destructors = 0;
+    Scene scene;
+    auto& first = scene.createObject("first");
+    auto& second = scene.createObject("second");
+    auto& parent = scene.createObject("parent");
+    const auto oldId = second.addComponent<LifecycleProbe>(oldCalls, destructors).id();
+    bool mutate = false;
+    first.addComponent<ScriptBehaviorComponent>([&](const char* hook, const SceneUpdateContext&) {
+        if (mutate && std::string(hook) == "on_fixed_update") {
+            mutate = false;
+            assert(second.removeComponent(oldId));
+            second.addComponent<LifecycleProbe>(newCalls, destructors);
+            // Refreshing the new traversal must not replace this dispatch's
+            // component list or advance its lifecycle.
+            assert(scene.extractTraversalSnapshot({4, false}).ok());
+            assert(newCalls[0] == 0 && newCalls[3] == 0);
+        }
+        return true;
+    });
+    assert(scene.update({}).ok());
+    const auto initialOrder = scene.structureRevision();
+    const auto rendered = scene.renderContextIdentity()->revision();
+    second.transform().setLocalTranslation({1, 2, 3});
+    assert(scene.renderContextIdentity()->revision() != rendered);
+    assert(scene.structureRevision() == initialOrder);
+    assert(!scene.update({0, 0, 3, 6}).ok());
+    assert(!scene.fixedUpdate({0, 0, 4, 5}).ok());
+    assert(oldCalls[2] == 1 && oldCalls[3] == 0);
+    scene.configureEventCapacity(1);
+    assert(second.send_event("event", {}));
+    assert(scene.dispatchEvents({}).ok() && oldCalls[5] == 1);
+    mutate = true;
+    assert(scene.fixedUpdate({0, 0, 4, 6}).ok());
+    assert(scene.structureRevision() != initialOrder);
+    assert(!mutate && oldCalls[3] == 0 && oldCalls[6] == 1 && oldCalls[7] == 1);
+    assert(destructors == 1 && newCalls[0] == 0 && newCalls[3] == 0);
+    assert(scene.fixedUpdate({}).ok());
+    assert(newCalls[0] == 1 && newCalls[1] == 1 && newCalls[3] == 1);
+    assert(second.getComponent<LifecycleProbe>() != nullptr);
+    assert(second.getComponent<Component>() == &second.transform());
+    const auto full = scene.extractTraversalSnapshot({4});
+    const auto compact = scene.extractTraversalSnapshot({4, false});
+    assert(full.ok() && compact.ok() && full.nodes().size() == compact.nodes().size());
+    assert(full.requireNode(second.id()).componentIds == second.componentIds());
+    assert(compact.requireNode(second.id()).componentIds.empty());
+    assert(compact.requireNode(second.id()).transformComponentId == second.transform().id());
+    assert(!scene.extractTraversalSnapshot({3, false}).ok());
+    const auto beforeReparent = scene.structureRevision();
+    parent.setActive(false);
+    parent.transform().setEnabled(false);
+    assert(scene.structureRevision() == beforeReparent);
+    assert(scene.reparent(second.id(), parent.id()).ok());
+    assert(scene.structureRevision() != beforeReparent);
+    assert(scene.update({}).ok() && newCalls[6] == 1 && newCalls[2] == 0);
+    assert(scene.reparent(second.id(), scene.rootId()).ok());
+    assert(scene.update({}).ok() && newCalls[0] == 2 && newCalls[1] == 1 && newCalls[2] == 1);
+    const auto beforeDestroy = scene.structureRevision();
+    assert(scene.destroyObject(second.id()).ok());
+    assert(scene.structureRevision() != beforeDestroy);
+    assert(scene.update({0, 0, 3, 4}).ok() && destructors == 2);
+    int visited = 0;
+    assert(!scene.visitRenderObjects(3, [&](const GameObject& object, const Transform&) {
+        ++visited;
+        assert(object.id() == scene.rootId());
+        first.setActive(false);
+        return true;
+    }));
+    assert(visited == 1);
+    assert(scene.visitRenderObjects(3, [&](const GameObject& object, const Transform&) {
+        ++visited;
+        return object.id() == scene.rootId();
+    }));
+    assert(visited == 2);
+}
+
+void settled_scheduler_observes_activation_and_failures()
+{
+    using namespace arp::scene;
+    std::array<int, 8> calls{};
+    int destructors = 0;
+    Scene scene;
+    auto& writer = scene.createObject("writer");
+    auto& parent = scene.createObject("parent");
+    auto& child = scene.createObject("child");
+    assert(scene.reparent(child.id(), parent.id()).ok());
+    auto& probe = child.addComponent<LifecycleProbe>(calls, destructors);
+    bool disable = false;
+    bool hide = false;
+    writer.addComponent<ScriptBehaviorComponent>([&](const char* hook, const SceneUpdateContext&) {
+        if (disable && std::string_view(hook) == "on_fixed_update")
+            probe.setEnabled(false);
+        if (hide && std::string_view(hook) == "on_update")
+            parent.setActive(false);
+        return true;
+    });
+    assert(scene.update({}).ok());
+    const auto revision = scene.structureRevision();
+    disable = true;
+    assert(scene.fixedUpdate({}).ok());
+    assert(calls[3] == 0 && calls[6] == 0);
+    assert(scene.fixedUpdate({}).ok() && calls[6] == 1);
+    disable = false;
+    probe.setEnabled(true);
+    assert(scene.fixedUpdate({}).ok() && calls[0] == 2 && calls[3] == 1);
+    hide = true;
+    assert(scene.update({}).ok() && calls[2] == 1 && calls[4] == 1);
+    assert(scene.update({}).ok() && calls[6] == 2);
+    hide = false;
+    parent.setActive(true);
+    assert(scene.update({}).ok() && calls[0] == 3 && calls[1] == 1 && calls[4] == 2);
+    assert(scene.structureRevision() == revision);
+
+    int declaredCalls = 0;
+    writer.addComponent<ScriptBehaviorComponent>(
+        "FixedOnly",
+        arp::reflection::object::undefined(),
+        [&](const char* hook, const SceneUpdateContext&) {
+            const std::string_view name(hook);
+            assert(name != "on_update" && name != "on_late_update");
+            if (name == "on_fixed_update")
+                ++declaredCalls;
+            return true;
+        },
+        ScriptBehaviorComponent::UpdateHooks{false, true, false});
+    assert(scene.update({}).ok() && scene.fixedUpdate({}).ok() && scene.update({}).ok());
+    assert(declaredCalls == 1);
+
+    for (int path = 0; path < 3; ++path) {
+        Scene world;
+        int ticks = 0;
+        world.createObject("before").addComponent<ScriptBehaviorComponent>(
+            [&](const char* hook, const SceneUpdateContext&) {
+                if (std::string_view(hook) == "on_fixed_update")
+                    ++ticks;
+                return true;
+            });
+        auto& later = world.createObject("later").addComponent<ScriptBehaviorComponent>(
+            [](const char* hook, const SceneUpdateContext&) {
+                return std::string_view(hook) != "on_update";
+            });
+        later.setEventInvoke([](const SceneEvent&) {
+            return false;
+        });
+        later.setPhysicsEventInvoke([](const char*, GameObject*) {
+            return false;
+        });
+        assert(world.fixedUpdate({}).ok() && ticks == 1);
+        if (path == 0)
+            later.onUpdate({});
+        else if (path == 1)
+            later.onEvent({later.ownerId(), "event", {}});
+        else
+            assert(!later.dispatchPhysicsEvent("on_collision_enter", nullptr));
+        assert(later.failed());
+        assert(!world.fixedUpdate({}).ok() && ticks == 1);
+        assert(!world.fixedUpdate({}).ok() && ticks == 1);
+    }
+}
 
 void passive_scene_rejects_dispatch_and_cleans_up_without_hooks()
 {
@@ -212,6 +405,9 @@ int main()
     failed_hook_stops_later_dispatch();
     missing_callback_is_a_noop();
     scene_update_dispatches_script_components_and_fails_closed();
+    scheduler_rechecks_budgets_and_observes_mutations_at_the_right_boundary();
+    native_phase_selection_preserves_lifecycle_and_events();
+    settled_scheduler_observes_activation_and_failures();
     passive_scene_rejects_dispatch_and_cleans_up_without_hooks();
     return 0;
 }

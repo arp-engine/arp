@@ -95,6 +95,48 @@ void diagnostics_are_deterministic_for_invalid_input_contracts()
     assert(duplicateBinding.diagnostic().code == InputDiagnosticCode::DuplicateBinding);
 }
 
+void changing_the_bound_map_does_not_feed_menu_actions_to_the_character()
+{
+    InputSystem system({1});
+    InputActionMap menu("menu");
+    assert(menu.bindAxis1D("move_x", InputBinding::axis1D(InputKey::A, InputKey::D)).ok());
+    assert(system.registerActionMap(std::move(menu)).ok());
+    assert(system.registerActionMap(gameplayMap()).ok());
+    assert(system.bindPlayerActionMap(0, "gameplay").ok());
+
+    Scene scene("switch_maps");
+    auto& player = scene.createObject("player");
+    auto& pinned =
+        player.addComponent<PlayerInputComponent>(PlayerInputComponentDesc{&system, 0, "gameplay"});
+    auto& movement = player.addComponent<CharacterControllerComponent>(
+        CharacterControllerComponentDesc{&scene, &pinned, "move_x", "move_y", 4.0f});
+    auto& current = scene.createObject("menu").addComponent<PlayerInputComponent>(
+        PlayerInputComponentDesc{&system, 0, {}});
+    InputFrame frame;
+    frame.add(InputEvent::keyPressed(InputKey::D));
+    assert(system.beginFrame(frame).ok());
+    assert(scene.update({0.25f, 1, 8, 8}).ok());
+    assert(nearly(movement.lastMovement().x, 1.0f));
+    assert(system.bindPlayerActionMap(0, "menu").ok());
+    assert(system.beginFrame({}).ok());
+    assert(scene.update({0.25f, 2, 8, 8}).ok());
+    assert(current.actionState().ok() && nearly(current.actionState().axis("move_x"), 1.0f));
+    assert(!pinned.actionState().ok());
+    assert(pinned.actionState().diagnostic().code == InputDiagnosticCode::InvalidBinding);
+    assert(pinned.actionState().diagnostic().message == "INPUT-ACTION-MAP-MISMATCH");
+    assert(nearly(movement.lastMovement().x, 0.0f));
+    assert(nearly(player.local_transform().translation.x, 1.0f));
+    assert(system.bindPlayerActionMap(0, "gameplay").ok());
+    assert(system.beginFrame({}).ok());
+    assert(scene.update({0.25f, 3, 8, 8}).ok());
+    assert(pinned.actionState().ok() && nearly(player.local_transform().translation.x, 2.0f));
+    assert(
+        system.actionState(1, "menu").diagnostic().code == InputDiagnosticCode::InvalidPlayerSlot);
+    InputSystem unbound({1});
+    assert(
+        unbound.actionState(0, "menu").diagnostic().code == InputDiagnosticCode::MissingActionMap);
+}
+
 void scene_components_consume_actions_without_raw_input_or_camera_projection_coupling()
 {
     Scene scene("input_controller_scene");
@@ -178,6 +220,7 @@ int main()
 {
     action_state_tracks_edges_holds_and_mouse_accumulation();
     diagnostics_are_deterministic_for_invalid_input_contracts();
+    changing_the_bound_map_does_not_feed_menu_actions_to_the_character();
     scene_components_consume_actions_without_raw_input_or_camera_projection_coupling();
     return 0;
 }

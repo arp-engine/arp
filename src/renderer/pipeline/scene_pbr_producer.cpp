@@ -1,19 +1,16 @@
 #include "renderer/pipeline/scene_pbr_producer.h"
 
+#include "renderer/materials/texture_upload.h"
 #include "renderer/pipeline/detail/scene_raster_contract.h"
 #include "renderer/pipeline/detail/surface_mesh_transform.h"
+#include "renderer/renderer_common.h"
 #include "rhi/frontend/pipeline/pipeline_creation_authority.h"
 #include "rhi/frontend/transfer/transfer_upload_recording_validation.h"
 #include "rhi/semantics/ordinary_sampled_color.h"
 
 namespace arp::renderer {
-namespace {
-using namespace rhi;
-using Buffer = OriginalCommandBufferLease;
-using MeshContract = detail::SceneMeshContract;
-using RasterContract = detail::SceneRasterContract;
-
-std::array<std::string_view, 5u> textureIds(const resource::MaterialResource& m) noexcept
+std::array<std::string_view, 5u> ScenePbrGeometry::textureIds(
+    const resource::MaterialResource& m) noexcept
 {
     return {m.baseColorTextureId,
         m.normalTextureId,
@@ -21,6 +18,12 @@ std::array<std::string_view, 5u> textureIds(const resource::MaterialResource& m)
         m.occlusionTextureId,
         m.emissiveTextureId};
 }
+
+namespace {
+using namespace rhi;
+using Buffer = OriginalCommandBufferLease;
+using MeshContract = detail::SceneMeshContract;
+using RasterContract = detail::SceneRasterContract;
 
 constexpr std::array<DescriptorType, 9u> descriptorTypes{DescriptorType::UniformBuffer,
     DescriptorType::ReadOnlyStorageBuffer,
@@ -355,7 +358,7 @@ const char* ScenePbrGeometry::prepareSkinMatrices(
 const char* ScenePbrProducer::validateMaterialBinding(
     const resource::MaterialResource& material, const ScenePbrMaterialBinding& binding)
 {
-    const auto ids = textureIds(material);
+    const auto ids = ScenePbrGeometry::textureIds(material);
     for (std::size_t i = 0u; i < ids.size(); ++i) {
         const auto& b = binding.textures[i];
         if (std::string_view(b.resourceId) != ids[i] || !resource::isResourceUuid(b.resourceId))
@@ -598,7 +601,7 @@ try {
     return Status::failure("SCENE-PBR-CPU-BUDGET");
 }
 
-const char* ScenePbrProducer::validatePipeline(const RenderPipelineDesc& d, bool skinning)
+const char* ScenePbrProducer::validatePipeline(const rhi::RenderPipelineDesc& d, bool skinning)
 {
     if (const auto* id = RasterContract::validateState(d))
         return id;
@@ -800,5 +803,348 @@ try {
     return "SCENE-PBR-GRAPH-CPU-BUDGET";
 } catch (const std::out_of_range&) {
     return "SCENE-PBR-GRAPH-HANDLE";
+}
+
+// The window graph owns these resources through the submitted frame. There is
+// no public entry accepting an unverified texture view from project code.
+struct ScenePbrWindowPipeline::State {
+    struct Texture {
+        core::SharedPtr<rhi::GpuTexture> image;
+        core::UniquePtr<rhi::GpuTextureView> view;
+        core::SharedPtr<const rhi::GpuCompletion> uploaded;
+    };
+
+    struct Material {
+        core::SharedPtr<rhi::GpuBuffer> vertices, constants, influences;
+        std::array<std::size_t, 5> textures;
+    };
+
+    struct Slot final : render_graph::PassSubmissionObserver {
+        core::SharedPtr<rhi::GpuBuffer> camera, poses;
+        core::pmr::Vector<core::UniquePtr<rhi::DescriptorSet>> sets{
+            &core::defaultCpuMemoryResource()};
+        core::SharedPtr<const rhi::GpuCompletion> completion;
+
+        void onSubmitted(render_graph::PassSubmissionToken,
+            const core::SharedPtr<const rhi::GpuCompletion>& value) noexcept override
+        {
+            completion = value;
+        }
+    };
+
+    Budget budget;
+    rhi::GpuDevice* device = nullptr;
+    rhi::Extent2D extent;
+    core::SharedPtr<const ScenePbrGeometry> geometry;
+    core::pmr::Vector<core::Mat4> palette{&core::defaultCpuMemoryResource()};
+    rhi::ShaderPackageDesc package;
+    core::UniquePtr<rhi::PipelineLayout> layout;
+    core::UniquePtr<rhi::RenderPipeline> pipeline;
+    core::UniquePtr<rhi::GpuSampler> sampler;
+    core::pmr::Vector<Texture> textures{&core::defaultCpuMemoryResource()};
+    core::pmr::Vector<Material> materials{&core::defaultCpuMemoryResource()};
+    core::UniquePtr<rhi::DescriptorArena> arena;
+    core::pmr::Vector<core::SharedPtr<Slot>> slots{&core::defaultCpuMemoryResource()};
+
+    RendererResult uploadTexture(const ScenePbrWindowAssets::Texture& source)
+    {
+        Texture texture;
+        const auto& packed = source.rows;
+        const auto format = source.srgb ? TextureFormat::Rgba8UnormSrgb : TextureFormat::Rgba8Unorm;
+        auto image = device->createTexture({"ScenePbr.Sampled",
+            {source.width, source.height, 1},
+            format,
+            TextureUsage::Sampled | TextureUsage::CopyDst,
+            MemoryUsage::GpuOnly,
+            ResourceState::Undefined});
+        if (!image)
+            return {false, image.status().diagnosticId()};
+        texture.image = core::shareUnique(std::move(image).takeValue());
+        auto view = device->createTextureView(*texture.image,
+            {"ScenePbr.View", format, TextureUsage::Sampled, TextureViewDimension::Texture2D});
+        if (!view)
+            return {false, view.status().diagnosticId()};
+        texture.view = std::move(view).takeValue();
+        auto uploaded = uploadTextureRgba8Graph(*device, texture.image, packed, &texture.uploaded);
+        if (!uploaded.success)
+            return uploaded;
+        if (!texture.uploaded)
+            return {false, "SCENE-PBR-WINDOW-UPLOAD-COMPLETION"};
+        textures.emplace_back(std::move(texture));
+        return {true, {}};
+    }
+};
+
+RendererResult ScenePbrWindowPipeline::create(const RenderPipelineCreateContext& context,
+    const core::SharedPtr<const ScenePbrWindowAssets>& assets)
+try {
+    if (state_ || !assets || !context.extent.width || !context.extent.height
+        || context.colorFormat != TextureFormat::Rgba16Float
+        || context.depthFormat != TextureFormat::D32Float)
+        return {false, "SCENE-PBR-WINDOW-PROFILE"};
+    const auto& geometry = assets->geometry_;
+    const auto& b = assets->budget_;
+    const auto bindingCount = geometry->skinning() ? 11u : 9u;
+    core::CpuMemoryQuotaScope scope(b.quota);
+    auto state = core::makeShared<State>();
+    state->budget = b;
+    state->geometry = geometry;
+    state->palette.reserve(geometry->paletteSize());
+    state->extent = context.extent;
+    auto& device = context.device;
+    state->device = &device;
+    auto& package = state->package;
+    package = detail::makeGraphicsShaderPackage("ScenePbr", assets->slangPath_, 0);
+    if (!package.generatedReflectionHydrated || package.artifacts.spirvPath != assets->spirvPath_
+        || package.artifacts.mslPath != assets->mslPath_
+        || package.artifacts.reflectionPath != assets->reflectionPath_)
+        return {false, "SCENE-PBR-WINDOW-SHADER-ARTIFACTS"};
+    PipelineLayoutDesc definition;
+    DescriptorLayoutDesc setLayout{"ScenePbr", {}};
+    for (std::uint32_t i = 0; i < bindingCount; ++i) {
+        setLayout.bindings.push_back({i, descriptorType(i), descriptorStages(i)});
+        package.reflection.descriptorBindings.push_back(
+            makeShaderReflectionBinding(0, setLayout.bindings.back()));
+    }
+    definition.descriptorLayouts.push_back(setLayout);
+    definition.descriptorSets.push_back({0, setLayout.name});
+    auto layout = device.createPipelineLayout(definition);
+    if (!layout)
+        return {false, layout.status().diagnosticId()};
+    state->layout = std::move(layout).takeValue();
+    auto desc = detail::makeRenderPipelineDesc(
+        "ScenePbr", *state->layout, package, context.colorFormat, context.extent);
+    desc.hasViewport = desc.hasScissor = false;
+    desc.dynamicViewportScissor = true;
+    desc.cullMode = CullMode::None;
+    desc.frontFace = FrontFace::CounterClockwise;
+    desc.topology = PrimitiveTopology::TriangleList;
+    desc.depthFormat = desc.depthStencil.format = context.depthFormat;
+    desc.depthStencil.depthTestEnabled = desc.depthStencil.depthWriteEnabled = true;
+    desc.depthStencil.depthCompare = CompareOp::Less;
+    desc.depthStencil.stencilEnabled = desc.depthStencil.depthBiasEnabled = false;
+    desc.multisample.sampleCount = 1;
+    desc.multisample.alphaToCoverageEnabled = false;
+    ColorTargetState color;
+    color.format = context.colorFormat;
+    color.blendEnabled = false;
+    color.colorBlend = {BlendFactor::One, BlendFactor::Zero, BlendOp::Add};
+    color.alphaBlend = color.colorBlend;
+    color.writeMask = ColorWriteMask::All;
+    color.resolveTargetRequired = false;
+    desc.colorTargets.push_back(color);
+    if (auto* issue = ScenePbrProducer::validatePipeline(desc, geometry->skinning()))
+        return {false, issue};
+    auto pipeline = device.createRenderPipeline(desc);
+    if (!pipeline)
+        return {false, pipeline.status().diagnosticId()};
+    state->pipeline = std::move(pipeline).takeValue();
+    SamplerDesc sampling;
+    sampling.label = "ScenePbr.GLTF";
+    sampling.addressU = sampling.addressV = SamplerAddressMode::Repeat;
+    sampling.minFilter = sampling.magFilter = SamplerFilter::Linear;
+    sampling.mipFilter = SamplerMipFilter::None;
+    auto sampler = device.createSampler(sampling);
+    if (!sampler)
+        return {false, sampler.status().diagnosticId()};
+    state->sampler = std::move(sampler).takeValue();
+    const auto buffer = [&](core::SharedPtr<GpuBuffer>& output,
+                            ResourceUsage usage,
+                            const void* data,
+                            std::uint64_t size) -> RendererResult {
+        auto result = device.createBuffer({"ScenePbr.Data",
+            size,
+            usage | ResourceUsage::CopyDst,
+            MemoryUsage::CpuToGpu,
+            ResourceState::ShaderRead});
+        if (!result)
+            return {false, result.status().diagnosticId()};
+        output = core::shareUnique(std::move(result).takeValue());
+        if (data) {
+            const auto written = device.writeBuffer(*output, data, size);
+            if (!written.ok())
+                return {false, written.diagnosticId()};
+            output->sealWrites();
+        }
+        return {true, {}};
+    };
+    state->textures.reserve(assets->textures_.size());
+    for (const auto& texture : assets->textures_) {
+        if (auto result = state->uploadTexture(texture); !result.success)
+            return result;
+    }
+    for (const auto& section : geometry->sections()) {
+        State::Material material;
+        material.textures = assets->bindings_[state->materials.size()];
+        // Slang SV_VertexID is draw-local (VertexIndex - BaseVertex). Each
+        // section owns its exact vertex slice and starts at zero on every backend.
+        if (auto result = buffer(material.vertices,
+                ResourceUsage::StorageBuffer,
+                geometry->vertices().data() + section.firstVertex,
+                section.vertexCount * sizeof(ScenePbrVertex));
+            !result.success)
+            return result;
+        if (geometry->skinning()) {
+            if (auto result = buffer(material.influences,
+                    ResourceUsage::StorageBuffer,
+                    geometry->influences().data() + section.firstVertex,
+                    section.vertexCount * sizeof(ScenePbrInfluences));
+                !result.success)
+                return result;
+        }
+        if (auto result = buffer(material.constants,
+                ResourceUsage::UniformBuffer,
+                &section.constants,
+                sizeof(section.constants));
+            !result.success)
+            return result;
+        state->materials.emplace_back(std::move(material));
+    }
+    const auto sets = b.frameSlots * std::uint32_t(state->materials.size());
+    auto arena = device.createDescriptorArena({"ScenePbr.Sets", sets, sets * bindingCount});
+    if (!arena)
+        return {false, arena.status().diagnosticId()};
+    state->arena = std::move(arena).takeValue();
+    for (std::uint32_t i = 0; i < b.frameSlots; ++i) {
+        auto slot = core::makeShared<State::Slot>();
+        if (auto result = buffer(slot->camera,
+                ResourceUsage::UniformBuffer,
+                nullptr,
+                sizeof(ScenePbrFrameConstants));
+            !result.success)
+            return result;
+        if (geometry->skinning()) {
+            if (auto result = buffer(
+                    slot->poses, ResourceUsage::StorageBuffer, nullptr, geometry->paletteBytes());
+                !result.success)
+                return result;
+        }
+        for (const auto& material : state->materials) {
+            auto allocation = state->arena->allocateDescriptorSet({setLayout.name, setLayout});
+            if (!allocation)
+                return {false, allocation.status().diagnosticId()};
+            auto set = std::move(allocation).takeValue();
+            for (std::uint32_t j = 0; j < bindingCount; ++j) {
+                DescriptorBindingWrite write{j, descriptorType(j)};
+                if (j < 3 || j >= 9) {
+                    const auto& binding = j == 0 ? slot->camera
+                        : j == 1                 ? material.vertices
+                        : j == 2                 ? material.constants
+                        : j == 9                 ? material.influences
+                                                 : slot->poses;
+                    write.resource = binding->id();
+                    write.resourceKind = DescriptorResourceKind::Buffer;
+                    write.bufferBindingRange = {1, 0, 0};
+                } else if (j == 8) {
+                    write.resource = state->sampler->id();
+                    write.resourceKind = DescriptorResourceKind::Sampler;
+                } else {
+                    write.resource = state->textures[material.textures[j - 3]].view->id();
+                    write.resourceKind = DescriptorResourceKind::TextureView;
+                }
+                const auto status = set->write(write);
+                if (!status.success)
+                    return {false, status.diagnostics};
+            }
+            slot->sets.push_back(std::move(set));
+        }
+        state->slots.emplace_back(std::move(slot));
+    }
+    state_ = std::move(state);
+    return {true, {}};
+} catch (const std::bad_alloc&) {
+    return {false, "SCENE-PBR-WINDOW-CPU-BUDGET"};
+}
+
+bool ScenePbrWindowPipeline::frameInputsReady(std::uint32_t frame) const
+{
+    if (!state_)
+        return false;
+    const auto& slot = state_->slots[frame % state_->slots.size()];
+    if (slot.use_count() != 1 || (slot->completion && !slot->completion->completed()))
+        return false;
+    for (const auto& texture : state_->textures)
+        if (!texture.uploaded->completed())
+            return false;
+    return true;
+}
+
+RendererResult ScenePbrWindowPipeline::addPass(render_graph::FrameGraph& graph,
+    render_graph::TextureHandle hdr,
+    std::uint32_t frame,
+    const core::Mat4& vp,
+    const BasicForwardLighting& lighting,
+    const ScenePbrView& view,
+    rhi::Color clear,
+    const RenderDrawPacket* animatedPacket)
+{
+    if (!frameInputsReady(frame))
+        return {false, "SCENE-PBR-WINDOW-NOT-READY"};
+    auto& s = *state_;
+    const auto& color = graph.texture(hdr).desc();
+    if (color.format != TextureFormat::Rgba16Float
+        || color.extent != Extent3D{s.extent.width, s.extent.height, 1})
+        return {false, "SCENE-PBR-WINDOW-TARGET"};
+    ScenePbrFrameConstants values;
+    if (const auto* id = ScenePbrProducer::frameConstants(vp, lighting, view, *s.geometry, values))
+        return {false, id};
+    auto slot = s.slots[frame % s.slots.size()];
+    if (s.geometry->skinning() != bool(animatedPacket))
+        return {false, "SCENE-PBR-WINDOW-POSE-REQUIRED"};
+    if (animatedPacket) {
+        if (auto* issue = s.geometry->prepareSkinMatrices(*animatedPacket, s.palette))
+            return {false, issue};
+        const auto updated = s.device->writeBuffer(
+            *slot->poses, s.palette.data(), s.palette.size() * sizeof(core::Mat4));
+        if (!updated.ok())
+            return {false, updated.diagnosticId()};
+    }
+    auto write = s.device->writeBuffer(*slot->camera, &values, sizeof(values));
+    if (!write.ok())
+        return {false, write.diagnosticId()};
+    auto depth = graph.createTransientTexture({"ScenePbr.Depth",
+        color.extent,
+        TextureFormat::D32Float,
+        TextureUsage::RenderAttachment,
+        MemoryUsage::GpuOnly,
+        ResourceState::Undefined});
+    auto pass = graph.addPass(animatedPacket ? "ScenePbr.Skinned" : "ScenePbr.Static");
+    pass.onSubmitted(*slot);
+    pass.writeAttachment(
+            hdr, ResourceState::ColorAttachment, LoadOp::Clear, StoreOp::Store, {}, clear)
+        .writeAttachment(depth, ResourceState::DepthAttachment, LoadOp::Clear, StoreOp::Store);
+    const auto read = [&](const core::SharedPtr<GpuBuffer>& buffer, std::uint32_t binding) {
+        pass.access(graph.importBufferRef(buffer),
+            {ResourceState::ShaderRead, accessStages(binding), rhi::ResourceAccess::ShaderRead},
+            0,
+            buffer->desc().sizeBytes);
+    };
+    read(slot->camera, 0);
+    if (slot->poses)
+        read(slot->poses, 10);
+    for (const auto& material : s.materials) {
+        read(material.vertices, 1);
+        read(material.constants, 2);
+        if (material.influences)
+            read(material.influences, 9);
+    }
+    for (const auto& texture : s.textures)
+        pass.read(graph.importTextureRef(texture.image), ResourceState::ShaderRead);
+    pass.executeRenderPass(
+        [slot = std::move(slot), state = state_](render_graph::RenderPassContext& context) {
+            auto& encoder = context.renderPass();
+            const auto extent = state->extent;
+            encoder.setPipeline(*state->pipeline).status().requireSuccess();
+            encoder.setViewport({0, 0, float(extent.width), float(extent.height), 0, 1})
+                .status()
+                .requireSuccess();
+            encoder.setScissor({0, 0, extent.width, extent.height}).status().requireSuccess();
+            std::size_t i = 0;
+            for (const auto& section : state->geometry->sections()) {
+                encoder.bindDescriptorSet(0, *slot->sets[i++]).status().requireSuccess();
+                encoder.draw(section.vertexCount, 1, 0, 0).status().requireSuccess();
+            }
+        });
+    return {true, {}};
 }
 } // namespace arp::renderer

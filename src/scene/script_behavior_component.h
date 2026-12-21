@@ -28,9 +28,12 @@ public:
 
     explicit ScriptBehaviorComponent(Invoke invoke = {}) : invoke_(std::move(invoke)) {}
 
-    ScriptBehaviorComponent(
-        arp::core::pmr::String type, arp::reflection::object instance, Invoke invoke)
-        : invoke_(std::move(invoke)), type_(std::move(type)), instance_(std::move(instance))
+    ScriptBehaviorComponent(arp::core::pmr::String type,
+        arp::reflection::object instance,
+        Invoke invoke,
+        UpdateHooks updates = {true, true, true})
+        : Component(updates), invoke_(std::move(invoke)), type_(std::move(type)),
+          instance_(std::move(instance))
     {}
 
     ~ScriptBehaviorComponent() override;
@@ -67,12 +70,8 @@ public:
     {
         if (rejectPassiveExecution("on_event"))
             return;
-        if (!failed_ && eventInvoke_ && !eventInvoke_(event)) {
-            failed_ = true;
-            failureHook_ = "on_event";
-            if (diagnosticProvider_)
-                failureDiagnostic_ = diagnosticProvider_();
-        }
+        if (!failed_ && eventInvoke_ && !eventInvoke_(event))
+            fail("on_event");
     }
 
     AFUNC()
@@ -110,6 +109,7 @@ public:
     const char* failureHook() const { return failureHook_; }
 
 private:
+    void fail(const char* hook);
     void invoke(const char* hook, const SceneUpdateContext& context);
     bool rejectPassiveExecution(const char* hook);
     void invalidateInstance() noexcept;

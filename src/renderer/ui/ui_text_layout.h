@@ -220,9 +220,7 @@ public:
             // Han labels commonly contain Latin digits and neutral punctuation.
             // These ranges need no contextual shaping; combining marks and other
             // scripts still fail above/below rather than being silently accepted.
-            const bool hanLabelCodepoint = codepoint <= 0x024Fu || isHanCodepoint(codepoint)
-                || (codepoint >= 0x2000u && codepoint <= 0x206Fu);
-            if (hanText ? !hanLabelCodepoint : codepoint > 0x024Fu) {
+            if (hanText ? !supportsHanLabelCodepoint(codepoint) : codepoint > 0x024Fu) {
                 result.diagnostics = hanText
                     ? text("UI text layout shaping supports Han codepoints only.")
                     : text("UI text layout shaping supports declared Latin text only.");
@@ -238,6 +236,12 @@ public:
 
         result.success = true;
         return result;
+    }
+
+    static bool supportsHanLabelCodepoint(std::uint32_t codepoint) noexcept
+    {
+        return codepoint <= 0x024Fu || isHanCodepoint(codepoint)
+            || (codepoint >= 0x2000u && codepoint <= 0x206Fu);
     }
 
 private:

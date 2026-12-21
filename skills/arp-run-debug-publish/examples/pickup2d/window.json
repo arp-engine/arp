@@ -1,0 +1,56 @@
+{
+  "width": 640,
+  "height": 480,
+  "pixelsPerUnit": 64,
+  "maxSprites": 16,
+  "keyboardTarget": "Game",
+  "collectKey": "Space",
+  "hud": {
+    "directory": "hud",
+    "notices": ["NOTICE.txt", "Apache-2.0.txt"],
+    "fontId": "5cb8fc7c-4ea2-4c37-b702-3dd4722a8fee",
+    "atlasId": "36236de0-5cd5-42b1-a6e1-9f25554dbcc5",
+    "fontToken": "ui.hud",
+    "object": "Pickup",
+    "activeText": "SCORE 0",
+    "inactiveText": "SCORE 1",
+    "x": 24, "y": 20
+  },
+  "atlasId": "00000000-0000-4000-8000-000000000001",
+  "atlasMetadata": "atlas.yaml",
+  "atlasImage": "atlas.png",
+  "atlasBytes": 65536,
+  "stagingMetadataBytes": 65536,
+  "spriteId": "7396d609-680f-40ab-97a8-78129e7ab717",
+  "slice": "left",
+  "extraSprites": [
+    {"resourceId": "7396d609-680f-40ab-97a8-78129e7ab718", "slice": "right"}
+  ],
+  "animation": {
+    "object": "Score bar",
+    "resourceId": "7396d609-680f-40ab-97a8-78129e7ab719",
+    "loop": true,
+    "frames": [
+      {"spriteId": "7396d609-680f-40ab-97a8-78129e7ab717", "seconds": 0.15, "eventId": 0},
+      {"spriteId": "7396d609-680f-40ab-97a8-78129e7ab718", "seconds": 0.15, "eventId": 0}
+    ]
+  },
+  "burst": {
+    "onDeactivated": "Pickup",
+    "spriteId": "7396d609-680f-40ab-97a8-78129e7ab718",
+    "count": 6, "lifetimeSeconds": 0.5, "size": 0.18,
+    "spreadX": 2.0, "spreadY": 2.0, "seed": 42
+  },
+  "audio": {
+    "resourceId": "655d70f7-1451-4efb-bf08-fc90d6dcd14d",
+    "source": "cue.wav",
+    "format": "wav",
+    "onDeactivated": "Pickup",
+    "maxBytes": 2097152
+  },
+  "smoke": {
+    "frames": 12,
+    "clicks": [{"x": 320, "y": 240}, {"x": 448, "y": 176}, {"x": 448, "y": 176}],
+    "expectSceneName": "Pickup score 1"
+  }
+}

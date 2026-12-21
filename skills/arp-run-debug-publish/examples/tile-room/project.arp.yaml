@@ -1,0 +1,11 @@
+type: arp.project
+contractVersion: 1
+id: f0057408-853e-4208-ae6f-07ff64000200
+name: Tile Room
+engineContract: arp.scene-asset/2
+entryScene: null
+editorMetadata: null
+physics2d: null
+execution: Interpreter
+assetPackages: []
+scriptModules: []

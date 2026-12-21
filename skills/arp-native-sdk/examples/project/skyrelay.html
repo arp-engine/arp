@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sky Relay</title>
+<link rel="icon" href="data:,">
+<style>
+  body { margin: 0; background: #131d38; display: grid; place-items: center; height: 100dvh; }
+  canvas { width: min(100vw, 177.77778dvh); height: auto; image-rendering: pixelated; touch-action: none; }
+  output { position: fixed; color: white; font: 16px monospace; max-width: 90vw; overflow-wrap: anywhere; }
+</style>
+<canvas id="canvas" width="960" height="540" aria-label="Sky Relay"></canvas>
+<output id="error"></output>
+<script>
+  const replay = new URLSearchParams(location.search).get("replay");
+  function failure(message) {
+    document.getElementById("error").textContent = message;
+    console.error(message);
+  }
+  var Module = {
+    canvas: document.getElementById("canvas"),
+    arguments: replay === null ? [] : [replay],
+    printErr: failure,
+    onAbort: failure
+  };
+</script>
+{{{ SCRIPT }}}
+</html>

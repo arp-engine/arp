@@ -1,0 +1,65 @@
+type: arp.sprite-atlas
+contractVersion: 1
+resourceId: 15d66a38-f602-4599-87f5-4c9c93b88a10
+width: 320
+height: 224
+filter: nearest
+alpha: straight
+srgb: false
+slices:
+  - name: harbor
+    x: 0
+    y: 0
+    width: 320
+    height: 180
+    pivotX: 0.5
+    pivotY: 0.5
+    pixelsPerUnit: 1
+  - name: ship0
+    x: 0
+    y: 184
+    width: 44
+    height: 30
+    pivotX: 0.5
+    pivotY: 0.5
+    pixelsPerUnit: 1
+  - name: ship1
+    x: 44
+    y: 184
+    width: 44
+    height: 30
+    pivotX: 0.5
+    pivotY: 0.5
+    pixelsPerUnit: 1
+  - name: ship2
+    x: 88
+    y: 184
+    width: 44
+    height: 30
+    pivotX: 0.5
+    pivotY: 0.5
+    pixelsPerUnit: 1
+  - name: ship3
+    x: 132
+    y: 184
+    width: 44
+    height: 30
+    pivotX: 0.5
+    pivotY: 0.5
+    pixelsPerUnit: 1
+  - name: beacon
+    x: 182
+    y: 185
+    width: 19
+    height: 23
+    pivotX: 0.5
+    pivotY: 0.5
+    pixelsPerUnit: 1
+  - name: spark
+    x: 204
+    y: 186
+    width: 5
+    height: 5
+    pivotX: 0.5
+    pivotY: 0.5
+    pixelsPerUnit: 1

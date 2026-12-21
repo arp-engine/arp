@@ -183,10 +183,12 @@ public:
     AudioBatchStatus submitBatches(std::initializer_list<AudioCommandBatch*> batches) noexcept;
     // Deterministic offline rendering path used by unit and hidden-window smoke tests.
     void render(float* outputInterleavedStereo, std::uint32_t frameCount) noexcept;
+
     std::uint64_t renderedFrames() const noexcept
     {
         return renderedFrames_.load(std::memory_order_relaxed);
     }
+
     AudioTelemetry telemetry() const noexcept;
 
 private:
@@ -219,7 +221,7 @@ private:
     std::atomic<std::uint32_t> activeVoices_{0u};
     std::array<std::atomic<std::uint64_t>, kMaxAudioVoices> completedVoices_{};
     std::atomic<std::uint32_t> completionWrite_{0u};
-    std::array<float, static_cast<std::size_t>(AudioBus::Count)> busVolumes_{
+    std::array<std::atomic<float>, static_cast<std::size_t>(AudioBus::Count)> busVolumes_{
         1.0f, 1.0f, 1.0f, 1.0f};
     AudioListenerState listener_{};
     bool suspended_ = false;

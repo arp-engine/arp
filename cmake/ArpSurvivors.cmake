@@ -51,6 +51,11 @@ target_compile_definitions(arp_scene_2d_resource_tests PRIVATE ARP_SOURCE_DIR="$
 target_compile_options(arp_scene_2d_resource_tests PRIVATE -UNDEBUG)
 target_link_libraries(arp_scene_2d_resource_tests PRIVATE arp_2d_resources arp_2d)
 add_test(NAME arp_scene_2d_resource_tests COMMAND arp_scene_2d_resource_tests)
+add_executable(arp_scene_2d_streaming_tests tests/integration/scene_2d_streaming_tests.cpp)
+target_compile_options(arp_scene_2d_streaming_tests PRIVATE -UNDEBUG)
+target_link_libraries(arp_scene_2d_streaming_tests PRIVATE arp_2d)
+arp_add_mingw_static_runtime(arp_scene_2d_streaming_tests)
+add_test(NAME arp_scene_2d_streaming_tests COMMAND arp_scene_2d_streaming_tests)
 add_executable(arp_sprite_render_publisher_tests tests/contract/sprite_render_publisher_tests.cpp)
 target_include_directories(arp_sprite_render_publisher_tests PRIVATE . src)
 target_compile_definitions(arp_sprite_render_publisher_tests PRIVATE ARP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
@@ -64,7 +69,7 @@ set_tests_properties(arp_sprite_render_publisher_contract arp_sprite_render_publ
 add_executable(arp_gui_ordered_plan_tests tests/contract/gui_ordered_plan_tests.cpp
     src/renderer/gui/gui_ordered_renderer.cpp)
 target_include_directories(arp_gui_ordered_plan_tests PRIVATE src)
-target_link_libraries(arp_gui_ordered_plan_tests PRIVATE arp_render_graph arp_rhi arp_rhi_semantics arp_2d_resources)
+target_link_libraries(arp_gui_ordered_plan_tests PRIVATE arp_renderer arp_render_graph arp_rhi arp_rhi_semantics arp_2d_resources)
 target_link_libraries(arp_gui_ordered_plan_tests PRIVATE arp_rhi_null arp_test_null_hidden_frame)
 target_compile_options(arp_gui_ordered_plan_tests PRIVATE -UNDEBUG)
 arp_add_mingw_static_runtime(arp_gui_ordered_plan_tests)
@@ -77,10 +82,8 @@ arp_add_mingw_static_runtime(arp_ui_bitmap_font_resource_tests)
 add_test(NAME arp_ui_bitmap_font_resource_tests COMMAND arp_ui_bitmap_font_resource_tests)
 add_test(NAME arp_ui_bitmap_font_cook_tests
     COMMAND "${Python3_EXECUTABLE}" -X utf8 "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/ui_bitmap_font_cook_test.py")
-add_executable(arp_basic_forward_contract_tests tests/contract/basic_forward_contract_tests.cpp
-    src/renderer/pipeline/basic_forward_contract.cpp
-    src/renderer/pipeline/basic_forward_pipeline.cpp src/renderer/pipeline/render_pipeline.cpp)
-target_link_libraries(arp_basic_forward_contract_tests PRIVATE arp_resource arp_render_graph arp_rhi arp_rhi_semantics arp_script_runtime)
+add_executable(arp_basic_forward_contract_tests tests/contract/basic_forward_contract_tests.cpp)
+target_link_libraries(arp_basic_forward_contract_tests PRIVATE arp_renderer arp_rhi arp_rhi_semantics arp_script_runtime)
 target_link_libraries(arp_basic_forward_contract_tests PRIVATE arp_rhi_null arp_test_null_hidden_frame)
 target_compile_options(arp_basic_forward_contract_tests PRIVATE -UNDEBUG)
 arp_add_mingw_static_runtime(arp_basic_forward_contract_tests)
@@ -211,6 +214,7 @@ target_include_directories(arp_survivors_records PUBLIC src)
 target_link_libraries(arp_survivors_records PUBLIC arp_core arp_fkyaml_headers)
 include(cmake/ArpSurvivorsRecordValidation.cmake)
 add_executable(arp_survivors examples/survivors/main.cpp)
+target_compile_definitions(arp_survivors PRIVATE ARP_COPPERLIGHT_RELEASE=$<CONFIG:Release>)
 add_executable(arp_survivors_game_tests tests/contract/survivors_game_tests.cpp)
 target_compile_definitions(arp_survivors_game_tests PRIVATE ARP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 target_compile_options(arp_survivors_game_tests PRIVATE -UNDEBUG)
@@ -233,7 +237,8 @@ add_test(NAME arp_survivors_full_memory_tests COMMAND arp_survivors_game_tests -
 set_tests_properties(arp_survivors_full_memory_tests PROPERTIES TIMEOUT 1200)
 target_include_directories(arp_survivors PRIVATE src)
 target_link_libraries(arp_survivors PRIVATE arp_survivors_game arp_rhi arp_rhi_semantics arp_core
-    arp_survivors_gameplay_sources arp_survivors_content_sources arp_example_startup_files arp_survivors_records
+    arp_survivors_gameplay_sources arp_survivors_content_sources arp_survivors_shader_sources
+    arp_example_startup_files arp_survivors_records
     arp_render_world_contracts)
 target_link_libraries(arp_survivors PRIVATE arp_rhi_null arp_test_null_hidden_frame)
 if(APPLE)

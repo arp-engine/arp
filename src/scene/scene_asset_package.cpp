@@ -217,6 +217,73 @@ private:
     resource::AssetPackagePayloadIndex& result_;
 };
 
+// Authoring and admission must derive the same dependency set from typed fields.
+bool inspectDocument(const core::pmr::String& text,
+    const SceneComponentFactory& factory,
+    bool prefab,
+    const core::pmr::String& id,
+    std::uint32_t maxObjects,
+    resource::AssetPackagePayloadIndex& result)
+{
+    const auto document = Y::parseSingleDocument(text);
+    require(SceneDocumentResource::validateDocument(
+                document, prefab ? "arp.scene-prefab" : "arp.scene-asset", id, maxObjects),
+        "ARP-SCENE-PACKAGE-DOCUMENT-TYPE-ID-OR-CONTRACT");
+    core::pmr::Vector<InspectedComponent> components;
+    reflection::SerializationArchive configurationArchive;
+    for (const auto& object : Y::sequence(document, "objects"))
+        for (const auto& c : Y::sequence(object, "components")) {
+            const auto* e = factory.persistence(Y::text(c, "type"));
+            require(e && (e->inspectConfiguration || (e->inspectionState && !e->descriptor)),
+                "ARP-SCENE-PACKAGE-COMPONENT-INSPECTION-CONTRACT-REQUIRED");
+            InspectedComponent candidate;
+            candidate.object = Y::uint64(Y::required(object, "id"));
+            candidate.entry = e;
+            candidate.fields = &Y::required(c, "fields");
+            if (e->inspectConfiguration) {
+                reflection::object configuration;
+                if (e->configuration) {
+                    configuration = e->configuration(nullptr);
+                    if (!configurationArchive.readFields(
+                            Y::required(c, "configuration"), configuration)) {
+                        result.diagnostics = configurationArchive.diagnostics();
+                        return false;
+                    }
+                } else
+                    require(Y::required(c, "configuration").is_null(),
+                        "ARP-SCENE-PACKAGE-CONFIGURATION-INSPECTION-UNSUPPORTED");
+                if (!e->inspectConfiguration(configuration, candidate.schema, result.diagnostics))
+                    return false;
+                require(!candidate.schema.state.is_undefined()
+                        && !candidate.schema.componentType.empty(),
+                    "ARP-SCENE-PACKAGE-COMPONENT-INSPECTION-STATE");
+            } else {
+                require(Y::required(c, "configuration").is_null(),
+                    "ARP-SCENE-PACKAGE-CONFIGURATION-INSPECTION-UNSUPPORTED");
+                candidate.schema.state = e->inspectionState();
+                candidate.schema.componentType = e->nativeType;
+                candidate.schema.componentClass = e->nativeClass;
+            }
+            components.push_back(std::move(candidate));
+        }
+    PackageReferences references(document, factory, components, result);
+    reflection::SerializationArchive archive({}, &references);
+    for (auto& component : components) {
+        const auto& descriptor = component.schema.descriptor;
+        const bool read = descriptor
+            ? archive.readValue(*descriptor, *component.fields, component.schema.state)
+            : archive.readFields(*component.fields, component.schema.state);
+        if (!read) {
+            result.diagnostics = archive.diagnostics();
+            return false;
+        }
+        require(!component.entry->validateState
+                || component.entry->validateState(component.schema.state),
+            "ARP-SCENE-PACKAGE-COMPONENT-STATE");
+    }
+    return true;
+}
+
 class ScenePackageCodec final : public resource::AssetPackageCodec {
 public:
     ScenePackageCodec(bool prefab, core::SharedPtr<const SceneComponentFactory> factory)
@@ -271,66 +338,9 @@ public:
             const auto source = resource::readResourceText(
                 b.absolute, sources ? sources->resources : host, b.bytes, &origin);
             require(source.success, "ARP-SCENE-PACKAGE-DOCUMENT-READ-OR-BUDGET");
-            const auto document = Y::parseSingleDocument(source.text);
-            require(SceneDocumentResource::validateDocument(document,
-                        prefab_ ? "arp.scene-prefab" : "arp.scene-asset",
-                        entry.resourceId,
-                        b.objects),
-                "ARP-SCENE-PACKAGE-DOCUMENT-TYPE-ID-OR-CONTRACT");
-            core::pmr::Vector<InspectedComponent> components;
-            reflection::SerializationArchive configurationArchive;
-            for (const auto& object : Y::sequence(document, "objects"))
-                for (const auto& c : Y::sequence(object, "components")) {
-                    const auto* e = factory_->persistence(Y::text(c, "type"));
-                    require(
-                        e && (e->inspectConfiguration || (e->inspectionState && !e->descriptor)),
-                        "ARP-SCENE-PACKAGE-COMPONENT-INSPECTION-CONTRACT-REQUIRED");
-                    InspectedComponent candidate;
-                    candidate.object = Y::uint64(Y::required(object, "id"));
-                    candidate.entry = e;
-                    candidate.fields = &Y::required(c, "fields");
-                    if (e->inspectConfiguration) {
-                        reflection::object configuration;
-                        if (e->configuration) {
-                            configuration = e->configuration(nullptr);
-                            if (!configurationArchive.readFields(
-                                    Y::required(c, "configuration"), configuration)) {
-                                result.diagnostics = configurationArchive.diagnostics();
-                                return result;
-                            }
-                        } else
-                            require(Y::required(c, "configuration").is_null(),
-                                "ARP-SCENE-PACKAGE-CONFIGURATION-INSPECTION-UNSUPPORTED");
-                        if (!e->inspectConfiguration(
-                                configuration, candidate.schema, result.diagnostics))
-                            return result;
-                        require(!candidate.schema.state.is_undefined()
-                                && !candidate.schema.componentType.empty(),
-                            "ARP-SCENE-PACKAGE-COMPONENT-INSPECTION-STATE");
-                    } else {
-                        require(Y::required(c, "configuration").is_null(),
-                            "ARP-SCENE-PACKAGE-CONFIGURATION-INSPECTION-UNSUPPORTED");
-                        candidate.schema.state = e->inspectionState();
-                        candidate.schema.componentType = e->nativeType;
-                        candidate.schema.componentClass = e->nativeClass;
-                    }
-                    components.push_back(std::move(candidate));
-                }
-            PackageReferences references(document, *factory_, components, result);
-            reflection::SerializationArchive archive({}, &references);
-            for (auto& component : components) {
-                const auto& descriptor = component.schema.descriptor;
-                const bool read = descriptor
-                    ? archive.readValue(*descriptor, *component.fields, component.schema.state)
-                    : archive.readFields(*component.fields, component.schema.state);
-                if (!read) {
-                    result.diagnostics = archive.diagnostics();
-                    return result;
-                }
-                require(!component.entry->validateState
-                        || component.entry->validateState(component.schema.state),
-                    "ARP-SCENE-PACKAGE-COMPONENT-STATE");
-            }
+            if (!inspectDocument(
+                    source.text, *factory_, prefab_, entry.resourceId, b.objects, result))
+                return result;
             require(result.dependencies.size() == entry.dependencies.size(),
                 "ARP-SCENE-PACKAGE-DEPENDENCY-BINDINGS");
             for (const auto& d : result.dependencies)
@@ -399,6 +409,59 @@ private:
     core::SharedPtr<const SceneComponentFactory> factory_;
 };
 } // namespace
+
+bool buildSceneAssetPackageEntry(const core::pmr::String& id,
+    const core::pmr::String& document,
+    const SceneComponentFactory& factory,
+    std::size_t maxBytes,
+    std::uint32_t maxObjects,
+    resource::InternalAssetPackageEntry& destination,
+    core::pmr::String& diagnostic)
+{
+    diagnostic.clear();
+    try {
+        require(maxBytes && maxBytes < SIZE_MAX && maxBytes <= INT64_MAX && maxObjects,
+            "ARP-SCENE-PACKAGE-BUDGET");
+        require(document.size() <= maxBytes, "ARP-SCENE-PACKAGE-DOCUMENT-READ-OR-BUDGET");
+        resource::AssetPackagePayloadIndex index;
+        if (!inspectDocument(document, factory, false, id, maxObjects, index)) {
+            diagnostic = index.diagnostics;
+            return false;
+        }
+        auto payload = Y::Node::mapping();
+        payload["type"] = "arp.scene-package";
+        payload["contractVersion"] = 1;
+        payload["documentPath"] = "scene.yaml";
+        payload["maxDocumentBytes"] = static_cast<std::int64_t>(maxBytes);
+        payload["maxObjects"] = maxObjects;
+        resource::ResourceEnvelopeBuildDesc desc;
+        desc.resourceId = id;
+        desc.resourceType = "SceneAssetResource";
+        desc.status = "Contract Complete";
+        for (auto& dependency : index.dependencies)
+            desc.dependencies.push_back(std::move(dependency.binding));
+        auto envelope = resource::buildResourceEnvelopeFromYaml(desc, Y::serialize(payload));
+        if (!envelope.success) {
+            diagnostic = envelope.diagnostics;
+            return false;
+        }
+        resource::InternalAssetPackageEntry entry;
+        entry.resourceId = id;
+        entry.resourceType = desc.resourceType;
+        entry.status = desc.status;
+        entry.contentHash = envelope.contentHash;
+        entry.envelopeYaml = std::move(envelope.envelopeYaml);
+        entry.envelopePath = "resources/scene.arpres.yaml";
+        entry.dependencies = std::move(desc.dependencies);
+        destination = std::move(entry);
+        return true;
+    } catch (const core::YamlContractError& error) {
+        diagnostic = error.diagnostic;
+    } catch (...) {
+        diagnostic = "ARP-SCENE-PACKAGE-INVALID";
+    }
+    return false;
+}
 
 bool registerSceneAssetPackageCodecs(resource::AssetPackageCodecRegistry& registry,
     core::SharedPtr<const SceneComponentFactory> factory,

@@ -1,0 +1,15 @@
+type: arp.skill.tile-room
+contractVersion: 1
+atlasId: 8df20518-b4e9-4efc-9b21-8e9b2c420000
+sprites:
+  - {resourceId: 8df20518-b4e9-4efc-9b21-8e9b2c420001, slice: deck}
+  - {resourceId: 8df20518-b4e9-4efc-9b21-8e9b2c420002, slice: wall}
+  - {resourceId: 8df20518-b4e9-4efc-9b21-8e9b2c420003, slice: vent}
+  - {resourceId: 8df20518-b4e9-4efc-9b21-8e9b2c420004, slice: actor}
+  - {resourceId: 8df20518-b4e9-4efc-9b21-8e9b2c420005, slice: lamp}
+tileSetId: 8df20518-b4e9-4efc-9b21-8e9b2c420006
+mapId: 8df20518-b4e9-4efc-9b21-8e9b2c420007
+view: {x: 0, y: 0, width: 8, height: 6}
+probes:
+  - {x: 1.5, y: 2.5, radius: 0.35, hits: 0}
+  - {x: 0.5, y: 2.5, radius: 0.35, hits: 1}

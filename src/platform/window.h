@@ -236,6 +236,10 @@ struct WindowInputEvent {
         MouseWheel,
         TextInput,
         FocusLost,
+        TouchBegin,
+        TouchMove,
+        TouchEnd,
+        TouchCancel,
     };
 
     Kind kind = Kind::KeyDown;
@@ -254,6 +258,7 @@ struct WindowInputEvent {
     float wheelDelta = 0.0f;
     /// TextInput: UTF-8 text produced by the platform key translation.
     std::pmr::string text;
+    std::uint32_t contactId = 0;
 };
 
 // Optional fixed-storage diagnostics. Native call ticks are measured only when
@@ -319,6 +324,11 @@ public:
     bool hidden() const;
     /// Show or hide the native pointer while it is over this window.
     void setCursorVisible(bool visible);
+#if defined(_WIN32) || defined(__EMSCRIPTEN__)
+    /// Opt in to separate touch contacts. Zero means touch input is unavailable.
+    /// Web: the target is Module.canvas (#canvas); use touch-action: none.
+    std::uint32_t enableTouchInput();
+#endif
 #if defined(_WIN32)
     /// Borrowed HWND, valid until this window is destroyed.
     void* nativeWindowHandle() const;

@@ -1,0 +1,12 @@
+type: arp.skill.tile-room
+contractVersion: 1
+atlasId: 00000000-0000-4000-8000-000000000001
+sprites:
+  - {resourceId: 7396d609-680f-40ab-97a8-78129e7ab717, slice: left}
+  - {resourceId: 7396d609-680f-40ab-97a8-78129e7ab718, slice: right}
+tileSetId: 30000000-0000-4000-8000-000000003000
+mapId: 30000000-0000-4000-8000-000000003001
+view: {x: 0, y: 0, width: 4, height: 4}
+probes:
+  - {x: 0.5, y: 0.5, radius: 0.2, hits: 0}
+  - {x: 1.5, y: 0.5, radius: 0.2, hits: 1}

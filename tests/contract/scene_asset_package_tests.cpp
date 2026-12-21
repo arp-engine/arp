@@ -293,8 +293,22 @@ void contracts(Fixture& f)
     materialDesc.status = "Contract Complete";
     const auto materialEntry = material.buildPackageEntry(materialDesc);
     check(materialEntry.success, materialEntry.diagnostics);
-    auto boundPackage = f.package(f.withPayload(
-        sceneId, "SceneAssetResource", payload, {{meshId, "scene/resource/MaterialResource"}}));
+    const auto encoded = Y::serialize(document);
+    resource::InternalAssetPackageEntry built;
+    check(scene::buildSceneAssetPackageEntry(
+              sceneId, encoded, *f.factory, 65536, 16, built, f.diagnostic),
+        f.diagnostic);
+    check(built.dependencies.size() == 1 && built.dependencies.front().id == meshId
+        && built.dependencies.front().usage == "scene/resource/MaterialResource");
+    const auto retained = built.envelopeYaml;
+    check(!scene::buildSceneAssetPackageEntry(
+        secondId, encoded, *f.factory, 65536, 16, built, f.diagnostic));
+    check(f.diagnostic == "ARP-SCENE-PACKAGE-DOCUMENT-TYPE-ID-OR-CONTRACT");
+    check(!scene::buildSceneAssetPackageEntry(
+        sceneId, encoded, *f.factory, encoded.size() - 1, 16, built, f.diagnostic));
+    check(f.diagnostic == "ARP-SCENE-PACKAGE-DOCUMENT-READ-OR-BUDGET");
+    check(built.envelopeYaml == retained);
+    auto boundPackage = f.package(std::move(built));
     boundPackage.entries.push_back(materialEntry.entry);
     f.store(boundPackage, Y::serialize(document));
     resource::ResourceManager bound;
@@ -454,6 +468,15 @@ void sourceContracts(Fixture& f, bool report = true, bool closed = true)
         request.origin = {FilePathScope::MountedResource, mount};
         request.codecs = f.registry;
         request.budget = {65536, 4, 8, 65536, 262144, 65536};
+        const auto denied = InternalAssetPackageReader().planSourceReads(logicalRoot,
+            context,
+            request.budget,
+            f.registry,
+            AssetPackageReadPhase::Complete,
+            "wrong-closure.yaml");
+        check(!denied.success && denied.diagnostics == "PACKAGE-IO-CLOSURE-REQUIRED");
+        if (closed)
+            request.requiredClosurePath = p.closurePath;
 
         struct Completion {
             unsigned calls = 0;

@@ -11,6 +11,7 @@
 
 #include <cassert>
 #include <type_traits>
+#include <typeinfo>
 #include <utility>
 
 namespace arp::scene {
@@ -83,6 +84,13 @@ public:
 
     void set_local_transform(const Transform& value) { transform().setLocalTransform(value); }
     AFUNC()
+
+    void set_local_xy(float x, float y)
+    {
+        auto& local = transform();
+        local.setLocalTranslation({x, y, local.localTransform().translation.z});
+    }
+    AFUNC()
     bool set_world_transform(const Transform& value);
 
     const arp::core::pmr::Vector<ComponentId>& componentIds() const { return componentIds_; }
@@ -137,14 +145,7 @@ public:
 
     template <typename ComponentType> ComponentType* getComponent()
     {
-        static_assert(std::is_base_of<Component, ComponentType>::value,
-            "ComponentType must derive from Component");
-        for (auto& component : components_) {
-            if (auto* typed = dynamic_cast<ComponentType*>(component.get())) {
-                return typed;
-            }
-        }
-        return nullptr;
+        return const_cast<ComponentType*>(std::as_const(*this).getComponent<ComponentType>());
     }
 
     template <typename ComponentType> const ComponentType* getComponent() const
@@ -152,6 +153,11 @@ public:
         static_assert(std::is_base_of<Component, ComponentType>::value,
             "ComponentType must derive from Component");
         for (const auto& component : components_) {
+            // Only a final type can rule out a match by exact type alone.
+            if constexpr (std::is_final_v<ComponentType>) {
+                if (typeid(*component) != typeid(ComponentType))
+                    continue;
+            }
             if (const auto* typed = dynamic_cast<const ComponentType*>(component.get())) {
                 return typed;
             }

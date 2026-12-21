@@ -1,0 +1,14 @@
+type: arp.sprite-atlas
+contractVersion: 1
+resourceId: 8df20518-b4e9-4efc-9b21-8e9b2c420000
+width: 160
+height: 32
+filter: nearest
+alpha: straight
+srgb: false
+slices:
+  - {name: deck, x: 0, y: 0, width: 32, height: 32, pivotX: 0.5, pivotY: 0.5, pixelsPerUnit: 32}
+  - {name: wall, x: 32, y: 0, width: 32, height: 32, pivotX: 0.5, pivotY: 0.5, pixelsPerUnit: 32}
+  - {name: vent, x: 64, y: 0, width: 32, height: 32, pivotX: 0.5, pivotY: 0.5, pixelsPerUnit: 32}
+  - {name: actor, x: 96, y: 0, width: 32, height: 32, pivotX: 0.5, pivotY: 0.5, pixelsPerUnit: 32}
+  - {name: lamp, x: 128, y: 0, width: 32, height: 32, pivotX: 0.5, pivotY: 0.5, pixelsPerUnit: 32}

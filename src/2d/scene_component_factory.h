@@ -14,6 +14,25 @@ struct Scene2DComponentBudget {
     std::uint32_t animationEvents = 0, timerEvents = 0, glyphs = 0, particles = 0;
 };
 
+// Sprite-only projects do not need the text, audio, timer or physics services.
+inline bool registerSpriteComponents(scene::SceneComponentFactory& factory,
+    resource::ResourceManager& resources,
+    std::uint32_t animationEvents,
+    std::uint32_t particles)
+{
+    if (!animationEvents || !particles || factory.contains("SpriteRendererComponent")
+        || factory.contains("SpriteAnimationComponent")
+        || factory.contains("ParticleEmitter2DComponent"))
+        return false;
+    return factory.add("SpriteRendererComponent", [] {
+        return core::makeUnique<SpriteRendererComponent>(SpriteRendererComponentDesc{});
+    }) && factory.add("SpriteAnimationComponent", [&resources, animationEvents] {
+        return core::makeUnique<SpriteAnimationComponent>(resources, animationEvents);
+    }) && factory.add("ParticleEmitter2DComponent", [&resources, particles] {
+        return core::makeUnique<ParticleEmitter2DComponent>(resources, particles);
+    });
+}
+
 inline bool registerScene2DComponents(scene::SceneComponentFactory& factory,
     resource::ResourceManager& resources,
     core::SharedPtr<physics2d::PhysicsWorld2D> world,
@@ -24,26 +43,33 @@ inline bool registerScene2DComponents(scene::SceneComponentFactory& factory,
     if (!world || !world->valid() || !font || !budget.animationEvents || !budget.timerEvents
         || !budget.glyphs || !budget.particles)
         return false;
-    return factory.add("SpriteRendererComponent", [] {
-        return core::makeUnique<SpriteRendererComponent>(SpriteRendererComponentDesc{});
-    }) && factory.add("RigidBody2DComponent", [world] {
-        return core::makeUnique<physics2d::RigidBody2DComponent>(world);
-    }) && factory.add("Joint2DComponent", [world] {
-        return core::makeUnique<physics2d::Joint2DComponent>(world);
-    }) && factory.add("SpriteAnimationComponent", [&resources, budget] {
-        return core::makeUnique<SpriteAnimationComponent>(resources, budget.animationEvents);
-    }) && factory.add("SpriteTextComponent", [font, budget] {
-        return core::makeUnique<SpriteTextComponent>(font, budget.glyphs);
-    }) && factory.add("ParticleEmitter2DComponent", [&resources, budget] {
-        return core::makeUnique<ParticleEmitter2DComponent>(resources, budget.particles);
-    }) && factory.add("AudioResourceSourceComponent", [&resources, audio] {
-        return core::makeUnique<resource::AudioResourceSourceComponent>(resources, audio);
-    }) && factory.add("ScreenCanvas2DComponent", [] {
-        return core::makeUnique<ScreenCanvas2DComponent>();
-    }) && factory.add("TimerComponent", [budget] {
-        return core::makeUnique<scene::TimerComponent>(budget.timerEvents);
-    }) && factory.add("TweenComponent", [] {
-        return core::makeUnique<scene::TweenComponent>();
-    });
+    return registerSpriteComponents(factory, resources, budget.animationEvents, budget.particles)
+        && factory.add("RigidBody2DComponent",
+            [world] {
+                return core::makeUnique<physics2d::RigidBody2DComponent>(world);
+            })
+        && factory.add("Joint2DComponent",
+            [world] {
+                return core::makeUnique<physics2d::Joint2DComponent>(world);
+            })
+        && factory.add("SpriteTextComponent",
+            [font, budget] {
+                return core::makeUnique<SpriteTextComponent>(font, budget.glyphs);
+            })
+        && factory.add("AudioResourceSourceComponent",
+            [&resources, audio] {
+                return core::makeUnique<resource::AudioResourceSourceComponent>(resources, audio);
+            })
+        && factory.add("ScreenCanvas2DComponent",
+            [] {
+                return core::makeUnique<ScreenCanvas2DComponent>();
+            })
+        && factory.add("TimerComponent",
+            [budget] {
+                return core::makeUnique<scene::TimerComponent>(budget.timerEvents);
+            })
+        && factory.add("TweenComponent", [] {
+               return core::makeUnique<scene::TweenComponent>();
+           });
 }
 } // namespace arp::scene2d

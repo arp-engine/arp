@@ -7,6 +7,11 @@
 
 #include <variant>
 
+namespace arp::render_graph {
+class FrameGraph;
+class PassBuilder;
+} // namespace arp::render_graph
+
 namespace arp::renderer {
 
 inline constexpr std::uint32_t kParticleTextureSetIndex = 1u;
@@ -54,7 +59,7 @@ class PreparedParticleFrame final {
     struct Texture {
         core::SharedPtr<const particles::ParticleTextureImage> source;
         core::UniquePtr<rhi::DescriptorArena> arena;
-        core::UniquePtr<rhi::GpuTexture> image;
+        core::SharedPtr<rhi::GpuTexture> image;
         core::UniquePtr<rhi::GpuTextureView> view;
         core::UniquePtr<rhi::DescriptorSet> descriptors;
     };
@@ -74,6 +79,7 @@ class PreparedParticleFrame final {
         core::pmr::Vector<core::SharedPtr<const Texture>> textures{
             &core::defaultCpuMemoryResource()};
         core::pmr::Vector<Draw> draws{&core::defaultCpuMemoryResource()};
+        core::SharedPtr<rhi::GpuTexture> depthImage;
         core::UniquePtr<rhi::GpuTextureView> depthView;
         core::UniquePtr<rhi::DescriptorSet> depthSet;
         std::uint64_t revision = 0;
@@ -83,6 +89,9 @@ public:
     bool valid() const noexcept { return bool(storage_); }
 
     std::uint64_t revision() const noexcept { return storage_ ? storage_->revision : 0; }
+
+    void declareSampledReads(
+        render_graph::FrameGraph& graph, render_graph::PassBuilder& pass) const;
 
 private:
     core::SharedPtr<const Storage> storage_;

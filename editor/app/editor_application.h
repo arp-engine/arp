@@ -26,7 +26,9 @@ public:
         std::string_view inspectorSafetySmoke = {},
         bool sourceWrites = false,
         std::optional<std::string_view> viewportShaderBaseUrl = {},
-        std::optional<std::string_view> uiBaseUrl = {});
+        std::optional<std::string_view> uiBaseUrl = {},
+        const std::filesystem::path& installedData = {},
+        bool hiddenRemote = false);
 };
 
 } // namespace arp::editor
