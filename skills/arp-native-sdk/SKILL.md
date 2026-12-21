@@ -7,17 +7,18 @@ description: Create and build an independent MinGW C++ ARP game host from the in
 
 ## 从安装根运行完整游戏
 
-Windows、Vulkan、Python 3、CMake 3.24+、Ninja 和与 sdkTarget 匹配的 MinGW g++（同目录含 objdump.exe）。在包含 skills 和 share 的安装根打开 PowerShell。下列命令每次使用独立工作区，不要求事先创建游戏目录：
+在包含 skills 和 share 的 Windows SDK 安装根打开 PowerShell。准备环境并保留 `$ArpEnv`，或复用部署阶段的结果。项目工具使用返回的绝对路径，并检查 MinGW 是否与 sdkTarget 匹配。[arp-environment](../arp-environment/SKILL.md)
 
 ```powershell
 $ArpRoot = (Get-Location).Path
 $native = Join-Path $ArpRoot "skills/arp-native-sdk"
 $tool = Join-Path $native "scripts/project.py"
+$toolchain = @("--cmake", $ArpEnv.CMake, "--ninja", $ArpEnv.Ninja, "--compiler", $ArpEnv.Gxx)
 $work = Join-Path $HOME ("ARP Games/" + [guid]::NewGuid().ToString("N"))
 $game = Join-Path $work "Sky Relay"
-$check = python "$tool" "$ArpRoot" --check | ConvertFrom-Json
+$check = & $ArpEnv.Python "$tool" "$ArpRoot" --check @toolchain | ConvertFrom-Json
 if ($LASTEXITCODE -or $check.linkedProfile -ne "minimal") { throw "SDK check failed" }
-python "$tool" "$ArpRoot" "$game" --profile skyrelay
+& $ArpEnv.Python "$tool" "$ArpRoot" "$game" --profile skyrelay @toolchain
 if ($LASTEXITCODE) { throw "Build failed" }
 & "$game/release/MyGame.exe" --record "$work/test.yaml" --replay clear --offline
 if ($LASTEXITCODE) { throw "Replay failed" }
@@ -29,13 +30,16 @@ $game
 ```powershell
 $out = Join-Path $work "Delivery"
 $receipt = Join-Path $work "Delivery.json"
-$json = python "$tool" "$ArpRoot" "$game" --profile skyrelay --publish "$out" --receipt
+$json = & $ArpEnv.Python "$tool" "$ArpRoot" "$game" --profile skyrelay --publish "$out" --receipt @toolchain
 if ($LASTEXITCODE) { throw "Publish failed" }
 $json | Set-Content -Encoding utf8 -LiteralPath $receipt
-python "$native/scripts/verify_release.py" "$out" "$receipt"
+& $ArpEnv.Python "$native/scripts/verify_release.py" "$out" "$receipt"
 if ($LASTEXITCODE) { throw "Package mismatch" }
-& "$out/MyGame.exe" --record "$work/published.yaml"
+& "$out/MyGame.exe" --record "$work/published.yaml" --replay clear --offline
+if ($LASTEXITCODE) { throw "Published replay failed" }
 ```
+
+AI 用新的存档复跑修改后的接取与漏接用例，检查退出码和 JSON 字段。对 Sky Relay 的画面验收，使用下方项目指南的 RenderDoc 流程，把可执行路径指向发行目录，使用 `$ArpEnv.RenderDoc` 和它同目录的 `qrenderdoc.exe`，把分析器目录指向 `$native/scripts`。按当前玩法和资源配置确认 JSON 与 BMP 的预期，再交付实际捕获路径。[Sky Relay 画面验证](examples/project/README.md#sky-relay)
 
 只分发整个 Delivery 目录。回执和存档放在包外。交付目录移动后更新 $out 再校验并启动。ARP-PROJECT-LOCATION 表示目标在 SDK 或 Skill 内，换到外部工作区；ARP-PROJECT-EXISTS 表示已建项，使用 --publish 发到新的空路径。其他模板和命令以下均从本 Skill 目录运行。
 

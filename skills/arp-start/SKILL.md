@@ -1,9 +1,20 @@
 ---
 name: arp-start
-description: Start an ARP game project from the installed development kit, check the installed tools, and find the ARP skill for the requested task.
+description: Take an ARP game request from a source checkout or installed SDK through environment setup, project creation, automated verification, and delivery.
 ---
 
 # ARP 游戏开发入口
+
+## 从游戏需求到交付
+
+AI 负责执行命令和处理结果。从用户描述中提取核心玩法、输入、胜负和交付目标，选择模板并记录可验证的结果。选择工作区时将源码、安装包、项目和发行目录分开。
+
+1. 判断入口。源码根有 `CMakePresets.json`，安装根有 `share/ArpGame/target.json`。Windows 源码入口先准备环境，再编译、部署并验证 SDK。[arp-environment](../arp-environment/SKILL.md) · [arp-deploy-sdk](../arp-deploy-sdk/SKILL.md)
+2. 已有 Windows SDK 时检查安装清单，准备缺失工具，用同一编译器跑 `project.py --check`。将环境阶段解析出的 Python、CMake、Ninja 和 MinGW 绝对路径用于后续命令。其他目标根据 SDK 清单进入对应平台流程。[arp-native-sdk](../arp-native-sdk/SKILL.md)
+3. 查询模板并在新目录建项，按任务读领域 Skill，修改项目代码和素材。运行一轮原版回放，再用可重复的输入验证修改。用有效与无效输入检查关键规则，涉及画面时由 AI 捕获并回放 RenderDoc 帧。[arp-gameplay](../arp-gameplay/SKILL.md) · [arp-rendering](../arp-rendering/SKILL.md)
+4. 发布到新目录，校验发布文件，从发布目录独立启动并复跑关键验收。交付项目与发行目录、启动入口和结果证据。[arp-run-debug-publish](../arp-run-debug-publish/SKILL.md)
+
+## 检查已安装的 SDK
 
 从安装根开始时，在包含 skills 和 share 的目录打开 PowerShell。安装包移到新位置后重新执行：
 

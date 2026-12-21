@@ -60,6 +60,8 @@ def main():
                       capabilityIndex="skills/arp-start/references/capabilities.md")
         required.extend(["bin/arp_editor.exe", cli, compiler, "bin/libwinpthread-1.dll",
                          "share/arp/editor/windows-ui.sources.yaml", "share/arp/shaders/gui_overlay.artifact-set.yaml",
+                         "skills/arp-environment/SKILL.md", "skills/arp-environment/scripts/prepare.ps1",
+                         "skills/arp-deploy-sdk/SKILL.md", "skills/arp-deploy-sdk/scripts/deploy.ps1",
                          report["capabilityIndex"]])
     elif target["system"] == "Emscripten":
         required.append("share/ArpGame/wasm_random_get.js")

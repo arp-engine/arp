@@ -16,6 +16,8 @@
 
 | 目标 | 可直接使用的输入 | 不要假定 |
 |---|---|---|
+| 准备 Windows 制作环境 | [arp-environment](../../arp-environment/SKILL.md) 探测工具链并安装缺失组件 | 当前终端的 PATH 可能未更新，后续使用脚本返回的路径。 |
+| 从源码部署 SDK | [arp-deploy-sdk](../../arp-deploy-sdk/SKILL.md) 构建、安装并编译链接独立宿主 | 构建目标成功后，还要验证安装内容和 SDK 消费端。 |
 | 从空项目制作小型 2D 游戏 | [Sky Relay](../../arp-native-sdk/SKILL.md)：项目 C++ + Interpreter，组合输入、Resource、RenderGraph、动画、粒子、音频、字体与存档 | 独立宿主使用自己的游戏循环。点击拾取与双房间只回归 Window2D，Editor Play 不运行此项目宿主。 |
 | 在完整游戏上改玩法 | [Copperlight](../../arp-run-debug-publish/SKILL.md)：专用宿主、地图、战斗脚本、像素 HUD、多音效、持续帧采样 | 自有的资源清单、脚本全局变量和组件预算不是所有项目的 API。 |
 | 验证单项数据 | 字体 Cook、控件事件、ActionMap、关键帧插值、粒子容量、离线混音 | 单项通过不等于游戏接入。尤其不能把 UI 位图字体当作 Sprite 字体，或自行重做字体 atlas。 |
